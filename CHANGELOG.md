@@ -14,6 +14,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### New Features
 
+- CodeGraph now indexes **Fortran** (`.f90`, `.f95`, `.f03`, `.f08`, `.f18`, `.fpp`, and legacy fixed-form `.f`, `.for`, `.f77`, `.ftn`), extracting modules, programs, subroutines, functions, derived types with type-bound procedures (`PROCEDURE :: Bind => Impl`, `GENERIC`, `DEFERRED`), generic interfaces, `PARAMETER` constants, and `use` imports — with case-insensitive name matching, receiver-typed `%` member calls, and polymorphic override dispatch across `EXTENDS` hierarchies.
 - Nix files now parse in the native Rust engine, so indexing Nix projects such as nixpkgs and NixOS configurations is faster.
 - Visual Basic .NET now parses in the native Rust engine, so indexing VB.NET projects is faster.
 - Terraform and OpenTofu files now parse in the native Rust engine, so indexing infrastructure projects is faster.

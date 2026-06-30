@@ -114,6 +114,7 @@ export const LANGUAGES = [
   'r',
   'solidity',
   'nix',
+  'fortran',
   'yaml',
   'twig',
   'xml',
