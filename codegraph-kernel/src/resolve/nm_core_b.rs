@@ -2161,7 +2161,8 @@ pub fn ruby_methods_of_kind_first(methods: &[Rc<Node>], kind: Option<&str>) -> V
     let Some(kind) = kind.filter(|_| methods.len() >= 2) else {
         return methods.to_vec();
     };
-    let fits = |m: &Node| m.language == "ruby" && ((m.is_static == Some(true)) == (kind == "class"));
+    // Crystal's `def self.x` and `def x` are split as Ruby's are.
+    let fits = |m: &Node| (m.language == "ruby" || m.language == "crystal") && ((m.is_static == Some(true)) == (kind == "class"));
     let first: Vec<Rc<Node>> = methods.iter().filter(|m| fits(m)).cloned().collect();
     if first.is_empty() || first.len() == methods.len() {
         return methods.to_vec();
