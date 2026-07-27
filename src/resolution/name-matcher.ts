@@ -212,7 +212,7 @@ const CODE_FAMILY: Record<string, string> = {
   ...LANGUAGE_FAMILY,
   python: 'python', go: 'go', rust: 'rust', php: 'php', ruby: 'ruby', dart: 'dart',
   lua: 'lua', luau: 'lua', r: 'r', erlang: 'erlang', pascal: 'pascal', solidity: 'solidity',
-  nix: 'nix', cobol: 'cobol',
+  nix: 'nix', cobol: 'cobol', crystal: 'crystal',
 };
 
 export function crossesCodeBoundary(a: string, b: string): boolean {
@@ -10164,9 +10164,10 @@ function rubyFirstInAncestry(candidates: Node[], ref: UnresolvedRef, context: Re
 function rubyMethodsOfCallerKind(candidates: Node[], ref: UnresolvedRef, context: ResolutionContext): Node[] {
   if (candidates.length < 2) return candidates;
   const caller = context.getNodeById?.(ref.fromNodeId);
-  if (!caller || caller.kind !== 'method' || caller.language !== 'ruby') return candidates;
+  // Crystal splits a class's two methods of one name the same way.
+  if (!caller || caller.kind !== 'method' || (caller.language !== 'ruby' && caller.language !== 'crystal')) return candidates;
   const wantClass = caller.isStatic === true;
-  const isRubyMethod = (n: Node): boolean => n.kind === 'method' && n.language === 'ruby';
+  const isRubyMethod = (n: Node): boolean => n.kind === 'method' && n.language === caller.language;
   // Per qualified name, which kinds the candidates declare: 1 class, 2 instance.
   const kinds = new Map<string, number>();
   for (const n of candidates) {
@@ -16652,7 +16653,8 @@ function innerScopeShadows(nodes: Node[], ref: UnresolvedRef, context: Resolutio
  * C#, Swift, Dart and Ruby filter a bare call to what is in reach, and C++
  * has its own class lookup (matchCppImplicitThisCall).
  */
-const IMPLICIT_THIS_LANGUAGES = new Set<string>(['java', 'scala']);
+// Crystal's bare call is a call on `self`, as Ruby's: `hook` in `Child < Base` is Base's.
+const IMPLICIT_THIS_LANGUAGES = new Set<string>(['java', 'scala', 'crystal']);
 /** Languages whose extractor drops a `this.`/`self.` receiver but where a bare call never means a member. */
 const EXPLICIT_THIS_LANGUAGES = new Set<string>(['python', 'typescript', 'tsx', 'javascript', 'jsx']);
 const MEMBER_OWNER_KINDS = new Set<Node['kind']>(['class', 'struct', 'interface', 'trait', 'protocol', 'enum', 'union', 'module']);
@@ -17062,6 +17064,8 @@ export function matchByExactName(
   const kotlinCall = ref.language === 'kotlin' && ref.referenceKind === 'calls' && /^[A-Za-z_$][\w$]*$/.test(ref.referenceName);
   const kotlinBare = kotlinCall && isReceiverLessKotlinCall(ref, context);
   const rubyBare = ref.language === 'ruby' && ref.referenceKind === 'calls' && /^[A-Za-z_]\w*[?!]?$/.test(ref.referenceName);
+  const crystalBare = ref.language === 'crystal' && ref.referenceKind === 'calls' && /^[A-Za-z_]\w*[?!]?$/.test(ref.referenceName);
+  const crystalType = ref.language === 'crystal' && (ref.referenceKind === 'instantiates' || ref.referenceKind === 'extends') && /^[A-Z]\w*$/.test(ref.referenceName);
   const cfmlBare = (ref.language === 'cfml' || ref.language === 'cfscript') && ref.referenceKind === 'calls' && /^[A-Za-z_]\w*$/.test(ref.referenceName);
   const vbReceiver = ref.language === 'vbnet' && (ref.referenceKind === 'calls' || ref.referenceKind === 'instantiates') && /^\w+$/.test(ref.referenceName)
     ? vbReceiverOf(ref, context) : null;
@@ -17210,7 +17214,8 @@ export function matchByExactName(
     : dartTypeRef && dartPrefix === null ? preferOwnDartLibrary(filtered, ref, context)
     : swiftShape && swiftShape.shape !== 'chained' ? nearestSwiftMembers(filtered, ref, context)
     : kotlinBare ? lexicalKotlinMembers(filtered, ref, context)
-    : rubyBare ? rubyMethodsOfCallerKind(filtered, ref, context)
+    : rubyBare || crystalBare ? rubyMethodsOfCallerKind(filtered, ref, context)
+    : crystalType ? crystalLexicalScope(filtered, ref, context)
     : ref.language === 'ruby' ? rubyConstantPool(filtered, ref, context)
     : objcDeclaredType ? objcTypeDeclarations(filtered, ref) : cppSpecializationPool(filtered, ref, context);
   // (Above the ceiling below nothing is picked, so no translation unit is read.)
@@ -19313,6 +19318,51 @@ function jvmSupertypeChains(
   return out;
 }
 
+/**
+ * Crystal finds a constant written bare in the namespaces around the
+ * reference, innermost first, then at the top level: `Store` in `module B`
+ * is `B::Store`, never `A::Store`. How deep in the caller's namespaces a
+ * declaration sits; -1 when that lookup never reaches it.
+ */
+function crystalLexicalDepth(decl: Node, ref: UnresolvedRef, context: ResolutionContext): number {
+  return crystalNamespaceDepth(decl.qualifiedName, ref, context);
+}
+
+/** crystalLexicalDepth for the declaration with this qualified name. */
+function crystalNamespaceDepth(qualifiedName: string, ref: UnresolvedRef, context: ResolutionContext): number {
+  const scopes = context.getNodeById?.(ref.fromNodeId)?.qualifiedName.split('::') ?? [];
+  const ns = qualifiedName.split('::').slice(0, -1);
+  return ns.length <= scopes.length && ns.every((part, i) => scopes[i] === part) ? ns.length : -1;
+}
+
+/** The declarations named, those the lookup reaches first ahead, the rest behind them in their own order. */
+function crystalLexicalFirst(decls: Node[], ref: UnresolvedRef, context: ResolutionContext): Node[] {
+  if (decls.length < 2 || ref.language !== 'crystal') return decls;
+  return decls.map((n, i) => ({ n, i, d: crystalLexicalDepth(n, ref, context) })).sort((a, b) => b.d - a.d || a.i - b.i).map((x) => x.n);
+}
+
+/**
+ * Of the declarations a bare Crystal type name can mean (`Store.new`,
+ * `class Cached < Store`), only those the lookup reaches first; all of them
+ * when it reaches none.
+ */
+function crystalLexicalScope(decls: Node[], ref: UnresolvedRef, context: ResolutionContext): Node[] {
+  if (decls.length < 2) return decls;
+  const depths = decls.map((n) => crystalLexicalDepth(n, ref, context));
+  let best = -1;
+  for (const d of depths) if (d > best) best = d;
+  return best < 0 ? decls : decls.filter((_, i) => depths[i] === best);
+}
+
+/**
+ * Whether a node is a method a call on its type can reach. A Crystal accessor
+ * macro (`getter x`, `property? y`) defines methods, which the index holds as
+ * `property` nodes named as they are called.
+ */
+export function definesMethod(node: Node): boolean {
+  return node.kind === 'method' || (node.kind === 'property' && node.language === 'crystal');
+}
+
 // Exported for the precedence unit tests (#1079): they assert the
 // preferredFqn → same-file → matches[0] ordering directly.
 export function resolveMethodOnType(
@@ -19358,7 +19408,7 @@ export function resolveMethodOnType(
     const want = `${typeName}::${methodName}`;
     matches = [];
     for (const m of methodCandidates) {
-      if (m.kind !== 'method') continue;
+      if (!definesMethod(m)) continue;
       if (!sameLanguageFamily(m.language, ref.language)) continue;
       const qn = m.qualifiedName;
       if (qn === want || qn.endsWith(`::${want}`)) {
@@ -19375,6 +19425,20 @@ export function resolveMethodOnType(
   // its package puts it in scope. A member of the type is always reachable.
   if (ref.language === 'kotlin' && matches.some((m) => !isKotlinExtensionInScope(m, ref, context))) {
     matches = matches.filter((m) => isKotlinExtensionInScope(m, ref, context));
+  }
+  // A call on a Crystal value is a call on an instance: `r.build` is `def
+  // build`, not the class's `def self.build` declared before it. A type it
+  // names bare (`s : Store` in `module B`) is the one the lookup reaches
+  // first (crystalLexicalDepth), so only that class's methods stay.
+  if (ref.language === 'crystal') {
+    matches = rubyMethodsOfKindFirst(matches, 'instance');
+    if (!typeName.includes('::') && matches.length > 1) {
+      const owner = (m: Node): string => m.qualifiedName.slice(0, m.qualifiedName.lastIndexOf('::'));
+      const depths = matches.map((m) => crystalNamespaceDepth(owner(m), ref, context));
+      let best = -1;
+      for (const d of depths) if (d > best) best = d;
+      if (best >= 0) matches = matches.filter((_, i) => depths[i] === best);
+    }
   }
   if (matches.length === 0) {
     // A Ruby value's supertypes are its class's real ones, or none the project has.
@@ -26003,6 +26067,17 @@ function buildLocalReceiverTypePatterns(language: Language, r: string): RegExp[]
       return [
         new RegExp(`\\b${r}\\b\\s*=\\s*([A-Z][\\w:]*)\\.new\\b`), // lg = Logger.new
       ];
+    // A Crystal parameter or variable says its type (`handler : Proc(String, Nil)`,
+    // `lg : Logger = …`), or is made by one (`lg = Logger.new`, `b = Box(Int32).new`).
+    case 'crystal':
+      return [
+        // A proc type written with an arrow (`&h : Job -> Nil`, `h : Job, Int32 -> Nil`)
+        // is no `Job`: its first argument type is not the parameter's.
+        new RegExp(`\\b${r}\\s+:\\s*([A-Z][\\w:]*)(?![\\w:]|(?:\\([^()]*\\))?\\s*(?:->|,\\s*[A-Z][\\w:]*(?:\\([^()]*\\))?\\s*(?:,\\s*[A-Z][\\w:]*(?:\\([^()]*\\))?\\s*)*->))`), // handler : Proc(String, Nil) / lg : Logger
+        new RegExp(`\\b${r}\\b\\s*=\\s*([A-Z][\\w:]*)(?:\\([^()]*\\))?\\.new\\b`), // lg = Logger.new
+        // That arrow itself, read as the `Proc` it spells (inferLocalReceiverType).
+        new RegExp(`\\b${r}\\s+:\\s*(?:(?:[A-Z][\\w:]*(?:\\([^()]*\\))?\\s*,\\s*)*[A-Z][\\w:]*(?:\\([^()]*\\))?\\s*)?(->)`), // &h : Job -> Nil / h : -> Nil
+      ];
     case 'scala':
       return [
         new RegExp(`\\b${r}\\b\\s*=\\s*(?:new\\s+)?([A-Z][\\w.]*)`), // val lg = new Logger / Logger(...)
@@ -26309,6 +26384,9 @@ function readDeclaredSupertypes(cls: Node, context: ResolutionContext): string[]
       return names(bases?.replace(/\w+\s*=\s*[\w.]+/g, '').replace(/([A-Za-z_][\w.]*)\.\w+\s*\(/g, '$1 ('));
     }
     case 'ruby': return names(/\bclass\s+[\w:]+\s*<\s*([\w:]+)/.exec(head)?.[1]);
+    // `class Child < Base`, `abstract struct Point(T) < Value`: the declaration's own line.
+    case 'crystal':
+      return names(/\b(?:class|struct)\s+[\w:]+(?:\([^)]*\))?\s*<\s*([\w:]+)/.exec(lines[cls.startLine - 1] ?? '')?.[1]);
     case 'php': return names(/\bextends\s+([\w.\\]+)/.exec(head)?.[1]);
     case 'typescript': case 'tsx': case 'javascript': case 'jsx':
       return names(/\bextends\s+([\w.\\]+)/.exec(tsClassHead(lines, cls))?.[1]);
@@ -26372,7 +26450,7 @@ function fileMethodMap(file: string, context: ResolutionContext): Map<string, No
       else methods!.set(key, [n]);
     };
     for (const n of context.getNodesInFile(file)) {
-      if (n.kind !== 'method') continue;
+      if (!definesMethod(n)) continue;
       add(n.name, n);
       // Keyed apart from any real name: `\0` starts no identifier.
       if (n.language === 'php') add(`\0${n.name.toLowerCase()}`, n);
@@ -26488,7 +26566,7 @@ function supertypeWalks(context: ResolutionContext): SupertypeWalks {
 function methodMayExist(state: SupertypeWalks, name: string, context: ResolutionContext): boolean {
   const known = state.mayExist.get(name);
   if (known !== undefined) return known;
-  let may = context.getNodesByName(name).some((n) => n.kind === 'method');
+  let may = context.getNodesByName(name).some(definesMethod);
   if (!may) {
     if (state.phpMethods === undefined) {
       const php = context.getNodeNamesOfLanguageKinds?.('php', ['method']);
@@ -27250,7 +27328,12 @@ export function inferLocalReceiverType(
       const m = re.exec(input);
       if (m && m[2]) {
         if (ref.language === 'python' && !pythonPatternTypeHolds(m[0], m[2], ref, context)) continue;
-        let type = ref.language === 'java' ? javaTypeName(m[2]) : normalizeInferredTypeName(m[2]);
+        let type = ref.language === 'java' ? javaTypeName(m[2])
+          : ref.language === 'crystal' && m[2] === '->' ? 'Proc'
+          // A Crystal type keeps the module it is written with: `s : A::Store`
+          // is A's Store, wherever the call sits (resolveMethodOnType).
+          : ref.language === 'crystal' ? m[2].replace(/^::/, '')
+          : normalizeInferredTypeName(m[2]);
         // Delphi dereferences a pointer for a member (`P.Method` is
         // `P^.Method`), and a class reference reaches its class's methods.
         if (type && ref.language === 'pascal') type = pascalPointee(type, context) ?? type;
@@ -30020,10 +30103,12 @@ function matchMethodCallOn(
   // A JS/TS method name may carry `$`, which `\w` doesn't: an RxJS-style
   // `this.organizationService.organizations$()`, vscode's RPC
   // `this._proxy.$acceptModelChanged()`.
-  // A Ruby method name may end in `!` or `?`: `writer.flush!`, `writer.ready?` (#684).
+  // A Ruby or Crystal method name may end in `!` or `?`: `writer.flush!`, `writer.ready?` (#684).
   const dotMatch =
     (JS_FAMILY.has(ref.language) ? ref.referenceName.match(/^([\w.]+)\.([\w$]+)$/) : null) ??
-    (ref.language === 'ruby' ? ref.referenceName.match(/^([\w.]+)\.(\w+[!?])$/) : null) ??
+    (ref.language === 'ruby' || ref.language === 'crystal'
+      ? ref.referenceName.match(/^([\w.]+)\.(\w+[!?])$/)
+      : null) ??
     ref.referenceName.match(/^([\w.]+)\.(\w+:?(?:\w+:)*)$/) ??
     (ref.language === 'cpp'
       ? ref.referenceName.match(/^([\w.]+)\.(operator[^\w\s.]+)$/)
@@ -30908,6 +30993,7 @@ function matchMethodCallOn(
     }
     // The Java class the file sees under that name, or the one its package names.
     if (javaClass) classCandidates = [javaClass];
+    if (ref.language === 'crystal') classCandidates = crystalLexicalFirst(classCandidates, ref, context);
 
     const productionCaller = !isTestPath(ref.filePath);
     for (const classNode of classCandidates) {
@@ -30933,9 +31019,11 @@ function matchMethodCallOn(
         return { original: ref, targetNodeId: method.id, confidence: own ? 0.85 : 0.8, resolvedBy: 'qualified-name' };
       }
 
-      // A Ruby call on a class is a call of its class method: `Widget.build`
-      // reaches `def self.build`, not `def build`, whichever comes first.
+      // A Ruby or Crystal call on a class is a call of its class method:
+      // `Widget.build` reaches `def self.build`, not `def build`, whichever
+      // comes first.
       const methodNode = ref.language === 'ruby' ? classStrategyMethod(classNode, methodName!, context, 'class', ref.filePath)
+        : ref.language === 'crystal' ? classStrategyMethod(classNode, methodName!, context, 'class')
         : classStrategyMethod(classNode, methodName!, context);
 
       // A Kotlin extension beside the class (`fun Modes.shared()`) needs an
@@ -38006,7 +38094,7 @@ function tsFieldCall(
  * and `def m`, which share one qualified name (rubyMethodsOfKindFirst).
  */
 function findOwnMethod(nodesInFile: Node[], classNode: Node, methodName: string, kind?: RubyMethodKind): Node | undefined {
-  const methods = rubyMethodsOfKindFirst(nodesInFile.filter((n) => n.kind === 'method' && n.name === methodName), kind);
+  const methods = rubyMethodsOfKindFirst(nodesInFile.filter((n) => definesMethod(n) && n.name === methodName), kind);
   const exact = `${classNode.qualifiedName}::${methodName}`;
   const byName = `${classNode.name}::${methodName}`;
   const found =
@@ -38054,11 +38142,14 @@ export type RubyMethodKind = 'class' | 'instance';
 /**
  * `methods` with the ones of `kind` first, in their own order: a pick of the
  * first then takes one of the kind wherever there is one, and still the
- * first otherwise. Methods of other languages are never static-split.
+ * first otherwise. Methods of languages other than Ruby and Crystal (whose
+ * `def self.build` and `def build` are split the same way) are never
+ * static-split.
  */
 export function rubyMethodsOfKindFirst<T extends Node>(methods: T[], kind: RubyMethodKind | undefined): T[] {
   if (!kind || methods.length < 2) return methods;
-  const fits = (m: T): boolean => m.language === 'ruby' && (m.isStatic === true) === (kind === 'class');
+  const fits = (m: T): boolean =>
+    (m.language === 'ruby' || m.language === 'crystal') && (m.isStatic === true) === (kind === 'class');
   const first = methods.filter(fits);
   return first.length === 0 || first.length === methods.length ? methods : [...first, ...methods.filter((m) => !fits(m))];
 }
@@ -38700,9 +38791,11 @@ function namesExternalType(receiver: string, language: string): boolean {
  * not the one component method named `keyExists`; Objective-C's
  * `image.respondsToSelector:` is NSObject's, not a proxy class's override;
  * PHP's `$request->has()` is the framework request's, not a settings
- * service's.
+ * service's; Crystal's `names.size` on an `Array(String)` is the standard
+ * library's, not a project queue's `size` (the index types no receiver there
+ * either).
  */
-const UNTYPED_RECEIVER_LANGUAGES: ReadonlySet<string> = new Set(['ruby', 'cfml', 'cfscript', 'objc', 'php']);
+const UNTYPED_RECEIVER_LANGUAGES: ReadonlySet<string> = new Set(['ruby', 'cfml', 'cfscript', 'objc', 'php', 'crystal']);
 
 /**
  * Lua's standard and host libraries: a call through one of these tables is

@@ -199,10 +199,10 @@ pub fn guarded_run_gate(id: u32, input: &seam_gates::GateInput, r: &Ref, context
 /// The languages `resolveImportPath`'s gate passes (`LANGUAGES` of types.ts):
 /// any other string would index `EXTENSION_RESOLUTION` with a name such as
 /// `constructor`, which the reference reads from `Object.prototype`.
-pub const KNOWN_LANGUAGES: [&str; 42] = [
+pub const KNOWN_LANGUAGES: [&str; 43] = [
     "typescript", "javascript", "tsx", "jsx", "arkts", "python", "go", "rust", "java", "c", "cpp", "csharp", "razor", "php", "ruby", "swift",
     "kotlin", "dart", "svelte", "vue", "astro", "liquid", "pascal", "scala", "lua", "luau", "objc", "r", "solidity", "nix", "yaml", "twig", "xml",
-    "properties", "cfml", "cfscript", "cfquery", "cobol", "vbnet", "erlang", "terraform", "unknown",
+    "properties", "cfml", "cfscript", "cfquery", "cobol", "vbnet", "erlang", "terraform", "crystal", "unknown",
 ];
 
 /// The functions of `RESOLVE` of the JSON form (the rest of the import resolver; `routedJson` in
