@@ -212,7 +212,7 @@ const CODE_FAMILY: Record<string, string> = {
   ...LANGUAGE_FAMILY,
   python: 'python', go: 'go', rust: 'rust', php: 'php', ruby: 'ruby', dart: 'dart',
   lua: 'lua', luau: 'lua', r: 'r', erlang: 'erlang', pascal: 'pascal', solidity: 'solidity',
-  nix: 'nix', cobol: 'cobol',
+  nix: 'nix', cobol: 'cobol', crystal: 'crystal',
 };
 
 export function crossesCodeBoundary(a: string, b: string): boolean {
@@ -19313,6 +19313,15 @@ function jvmSupertypeChains(
   return out;
 }
 
+/**
+ * Whether a node is a method a call on its type can reach. A Crystal accessor
+ * macro (`getter x`, `property? y`) defines methods, which the index holds as
+ * `property` nodes named as they are called.
+ */
+export function definesMethod(node: Node): boolean {
+  return node.kind === 'method' || (node.kind === 'property' && node.language === 'crystal');
+}
+
 // Exported for the precedence unit tests (#1079): they assert the
 // preferredFqn → same-file → matches[0] ordering directly.
 export function resolveMethodOnType(
@@ -19358,7 +19367,7 @@ export function resolveMethodOnType(
     const want = `${typeName}::${methodName}`;
     matches = [];
     for (const m of methodCandidates) {
-      if (m.kind !== 'method') continue;
+      if (!definesMethod(m)) continue;
       if (!sameLanguageFamily(m.language, ref.language)) continue;
       const qn = m.qualifiedName;
       if (qn === want || qn.endsWith(`::${want}`)) {
@@ -26309,6 +26318,9 @@ function readDeclaredSupertypes(cls: Node, context: ResolutionContext): string[]
       return names(bases?.replace(/\w+\s*=\s*[\w.]+/g, '').replace(/([A-Za-z_][\w.]*)\.\w+\s*\(/g, '$1 ('));
     }
     case 'ruby': return names(/\bclass\s+[\w:]+\s*<\s*([\w:]+)/.exec(head)?.[1]);
+    // `class Child < Base`, `abstract struct Point(T) < Value`: the declaration's own line.
+    case 'crystal':
+      return names(/\b(?:class|struct)\s+[\w:]+(?:\([^)]*\))?\s*<\s*([\w:]+)/.exec(lines[cls.startLine - 1] ?? '')?.[1]);
     case 'php': return names(/\bextends\s+([\w.\\]+)/.exec(head)?.[1]);
     case 'typescript': case 'tsx': case 'javascript': case 'jsx':
       return names(/\bextends\s+([\w.\\]+)/.exec(tsClassHead(lines, cls))?.[1]);
@@ -26372,7 +26384,7 @@ function fileMethodMap(file: string, context: ResolutionContext): Map<string, No
       else methods!.set(key, [n]);
     };
     for (const n of context.getNodesInFile(file)) {
-      if (n.kind !== 'method') continue;
+      if (!definesMethod(n)) continue;
       add(n.name, n);
       // Keyed apart from any real name: `\0` starts no identifier.
       if (n.language === 'php') add(`\0${n.name.toLowerCase()}`, n);
@@ -26488,7 +26500,7 @@ function supertypeWalks(context: ResolutionContext): SupertypeWalks {
 function methodMayExist(state: SupertypeWalks, name: string, context: ResolutionContext): boolean {
   const known = state.mayExist.get(name);
   if (known !== undefined) return known;
-  let may = context.getNodesByName(name).some((n) => n.kind === 'method');
+  let may = context.getNodesByName(name).some(definesMethod);
   if (!may) {
     if (state.phpMethods === undefined) {
       const php = context.getNodeNamesOfLanguageKinds?.('php', ['method']);
@@ -30020,10 +30032,12 @@ function matchMethodCallOn(
   // A JS/TS method name may carry `$`, which `\w` doesn't: an RxJS-style
   // `this.organizationService.organizations$()`, vscode's RPC
   // `this._proxy.$acceptModelChanged()`.
-  // A Ruby method name may end in `!` or `?`: `writer.flush!`, `writer.ready?` (#684).
+  // A Ruby or Crystal method name may end in `!` or `?`: `writer.flush!`, `writer.ready?` (#684).
   const dotMatch =
     (JS_FAMILY.has(ref.language) ? ref.referenceName.match(/^([\w.]+)\.([\w$]+)$/) : null) ??
-    (ref.language === 'ruby' ? ref.referenceName.match(/^([\w.]+)\.(\w+[!?])$/) : null) ??
+    (ref.language === 'ruby' || ref.language === 'crystal'
+      ? ref.referenceName.match(/^([\w.]+)\.(\w+[!?])$/)
+      : null) ??
     ref.referenceName.match(/^([\w.]+)\.(\w+:?(?:\w+:)*)$/) ??
     (ref.language === 'cpp'
       ? ref.referenceName.match(/^([\w.]+)\.(operator[^\w\s.]+)$/)
@@ -38006,7 +38020,7 @@ function tsFieldCall(
  * and `def m`, which share one qualified name (rubyMethodsOfKindFirst).
  */
 function findOwnMethod(nodesInFile: Node[], classNode: Node, methodName: string, kind?: RubyMethodKind): Node | undefined {
-  const methods = rubyMethodsOfKindFirst(nodesInFile.filter((n) => n.kind === 'method' && n.name === methodName), kind);
+  const methods = rubyMethodsOfKindFirst(nodesInFile.filter((n) => definesMethod(n) && n.name === methodName), kind);
   const exact = `${classNode.qualifiedName}::${methodName}`;
   const byName = `${classNode.name}::${methodName}`;
   const found =
