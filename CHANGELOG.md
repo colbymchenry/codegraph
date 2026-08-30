@@ -15,6 +15,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### New Features
 
 - `CODEGRAPH_EXPLORE_MAX_CHARS` sets a smaller size for a `codegraph_explore` answer, for a host whose agents ask often and pay for every answer on each later turn. It is the size an answer is built to: the finished text can be up to one and a half times that number (12,000 characters for 8,000). The default answer size is unchanged.
+- CodeGraph now indexes **Protocol Buffers** (`.proto`). Messages, nested messages, enums and their values, fields, `oneof` members, services and their `rpc`s all become symbols, named the way protobuf names them — so `acme.reporting.v1.Measurement.observed_at` is something you can look up, and asking what depends on a message lists the fields and RPCs that use it. Two details are modelled on purpose: a field keeps its **tag number**, because renaming a field at the same tag is harmless while changing its type at the same tag is a silent wire break; and `reserved` numbers, ranges and names are kept as symbols, so a retired field is still findable instead of vanishing from the graph.
 
 ### Fixes
 
