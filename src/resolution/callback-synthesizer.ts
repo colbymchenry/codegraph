@@ -41,6 +41,7 @@ import { tanstackLinkEdges } from './tanstack-router-synthesizer';
 import { vueRouterLinkEdges } from './vue-router-synthesizer';
 import { angularTemplateEdges } from './angular-template-synthesizer';
 import { svelteKitLinkEdges, svelteKitPageComponentEdges } from './sveltekit-synthesizer';
+import { inertiaPropEdges } from './inertia-prop-synthesizer';
 import { createYielder, type MaybeYield } from './cooperative-yield';
 import { crossTierEdges, hasCrossTierPattern, hasTestRequestPattern, testRequestEdges } from './tier-synthesizer';
 import { hasTauriPattern, tauriEdges } from './tauri-synthesizer';
@@ -5445,6 +5446,10 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'svelteKitPageEdges', gate: (has) => has('svelte'), run: (_q, c, y) => svelteKitPageComponentEdges(c, y) },
   { name: 'svelteKitLinkEdges', gate: (has) => has('svelte'), run: (_q, c, y) => svelteKitLinkEdges(c, y) },
   { name: 'nixOptionEdges', gate: (has) => has('nix'), run: (q, _c, y) => nixOptionPathEdges(q, y) },
+  // Inertia prop map to the page component that reads it. ALWAYS gated: the
+  // server half may be PHP, Ruby or Elixir and the client half TSX/Vue/Svelte,
+  // and the pass is a no-op unless the framework resolver emitted prop nodes.
+  { name: 'inertiaPropEdges', gate: ALWAYS, run: (_q, c, y) => inertiaPropEdges(c, y) },
 ];
 
 /**
