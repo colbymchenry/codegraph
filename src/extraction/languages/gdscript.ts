@@ -212,13 +212,14 @@ function enclosingClass(node: SyntaxNode): SyntaxNode | null {
 /**
  * Whether a binding is given a value of another type than `made`, its
  * initializer's: anything but `null` or what makes the same. A local's
- * assignments are the rest of its block; a member's are anywhere in its class,
- * as `x` or `self.x`.
+ * assignments are the rest of its block, a parameter's its function's body; a
+ * member's are anywhere in its class, as `x` or `self.x`.
  */
 function isReassigned(binding: SyntaxNode, made: string, ctx: ExtractorContext): boolean {
-  const id = getChildByField(binding, 'name');
+  const parameter = binding.parent?.type === 'parameters';
+  const id = parameter ? binding.namedChildren.find((c) => c.type === 'identifier') : getChildByField(binding, 'name');
   const member = binding.parent?.type === 'class_body' || binding.parent?.type === 'source';
-  const scope = member ? enclosingClass(binding) : binding.parent;
+  const scope = member ? enclosingClass(binding) : parameter ? binding.parent!.parent : binding.parent;
   if (!id || !scope) return false;
   const from = member ? scope.startIndex : binding.endIndex;
   return assignmentsTo(text(id, ctx), binding, ctx).some((assignment) => {
@@ -247,7 +248,8 @@ function bindingType(node: SyntaxNode, ctx: ExtractorContext): string | null {
   try {
     // The binding's own statement: it is not in view of its value.
     const made = loadedPath(value, ctx) ?? expressionType(value, node, ctx);
-    return made && node.type === 'variable_statement' && isReassigned(node, made, ctx) ? null : made;
+    const variable = node.type === 'variable_statement' || node.parent?.type === 'parameters';
+    return made && variable && isReassigned(node, made, ctx) ? null : made;
   } finally {
     typingBindings.delete(node.id);
   }
