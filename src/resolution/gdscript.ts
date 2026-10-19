@@ -471,7 +471,12 @@ function matchScopedReference(ref: UnresolvedRef, ctx: ResolutionContext): Resol
   const receiver = dot < 0 ? 'self' : written.slice(0, dot);
   const name = written.slice(dot + 1);
   const target = memberOf(receiverClass(receiver, ref, ctx), name, ref, ctx);
-  return resolved(ref, target ? [target] : []);
+  if (target || !use) return resolved(ref, target ? [target] : []);
+  // `out.emit(v)` with no signal there: a method of the project's named `emit`
+  // or `connect` on what `out` is, which the call runs.
+  const call = { ...ref, referenceKind: 'calls' as const };
+  const method = memberOf(receiverClass(written, call, ctx), use, call, ctx);
+  return method ? { ...resolved(ref, [method])!, edgeKind: 'calls' } : null;
 }
 
 /** A scene's `[connection]` handler, a `res://` path, or a resource's `script_class`. */

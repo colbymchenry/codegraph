@@ -414,3 +414,132 @@ describe('gdscript resolution', () => {
     expect(g.edges('calls')).toEqual([]);
   });
 });
+
+describe('gdscript resolution: review regressions', () => {
+  it('an engine-typed signal never lands on a project signal of the same name', async () => {
+    const g = await index({
+      'countdown.gd': lines('class_name Countdown', 'signal timeout', 'func tick() -> void:', '\ttimeout.emit()'),
+      'holder.gd': lines(
+        'extends Node',
+        'var t: Timer',
+        'func wire() -> void:',
+        '\tt.timeout.connect(_on_t)',
+        '\tget_tree().create_timer(1.0).timeout.connect(_on_t)',
+        'func _on_t() -> void:',
+        '\tpass',
+      ),
+    });
+    expect(g.callers('Countdown::timeout')).toEqual(['Countdown::tick']);
+    expect(g.callers('holder::_on_t')).toEqual(['holder::wire']);
+  });
+
+  it('a local is visible only in its own block, loop or lambda', async () => {
+    const g = await index({
+      'model.gd': lines('class_name MapModel', 'func add_wall() -> void:', '\tpass'),
+      'other.gd': lines('class_name Other', 'func add_wall() -> void:', '\tpass', 'func area() -> void:', '\tpass'),
+      'user.gd': lines(
+        'extends Node',
+        'var model: MapModel',
+        'var items: Array[Other] = []',
+        'func run(flag: bool) -> void:',
+        '\tvar cb = func(model: Other): model.area()',
+        '\tmodel.add_wall()',
+        '\tif flag:',
+        '\t\tvar model := Other.new()',
+        '\t\tmodel.add_wall()',
+        '\tmodel.add_wall()',
+        '\tfor it in items:',
+        '\t\tit.area()',
+      ),
+    });
+    expect(g.edges('calls').filter((e) => e.endsWith('::add_wall'))).toEqual([
+      'user::run -> MapModel::add_wall',
+      'user::run -> MapModel::add_wall',
+      'user::run -> Other::add_wall',
+    ]);
+    expect(g.edges('calls').filter((e) => e.endsWith('::area'))).toEqual(Array(2).fill('user::run -> Other::area'));
+  });
+
+  it('a preloaded scene is a PackedScene whose instantiate() is its root script', async () => {
+    const g = await index({
+      'project.godot': lines('config_version=5'),
+      'enemy.tscn': lines(
+        '[gd_scene load_steps=2 format=3]',
+        '[ext_resource type="Script" path="res://enemy.gd" id="1_e"]',
+        '[node name="Enemy" type="Node2D"]',
+        'script = ExtResource("1_e")',
+      ),
+      'enemy.gd': lines('class_name Enemy', 'extends Node2D', 'func attack() -> void:', '\tpass', 'func get_state() -> int:', '\treturn 0'),
+      'spawner.gd': lines(
+        'extends Node',
+        'const Scene = preload("res://enemy.tscn")',
+        'func spawn() -> void:',
+        '\tScene.get_state()',
+        '\tvar e = Scene.instantiate()',
+        '\te.attack()',
+      ),
+    });
+    expect(g.callers('Enemy::attack')).toEqual(['spawner::spawn']);
+    expect(g.callers('Enemy::get_state')).toEqual([]);
+  });
+
+  it('a project method named emit or connect is a call, not a signal operation', async () => {
+    const g = await index({
+      'project.godot': lines('config_version=5', '[autoload]', 'Events="*res://events.gd"'),
+      'events.gd': lines('extends Node', 'func emit(evt: String, data) -> void:', '\tpass'),
+      'pipe.gd': lines(
+        'class_name Pipe',
+        'var out: Pipe',
+        'func emit(v) -> void:',
+        '\tpass',
+        'func push(v) -> void:',
+        '\tout.emit(v)',
+        '\tEvents.emit("died", 1)',
+      ),
+    });
+    expect(g.edges('calls')).toEqual(['Pipe::push -> Pipe::emit', 'Pipe::push -> events::emit']);
+    expect(g.edges('references')).toEqual([]);
+  });
+
+  it('class_name lookups stay inside their own Godot project', async () => {
+    const g = await index({
+      'a/project.godot': lines('config_version=5'),
+      'a/player.gd': lines('class_name Player', 'func jump() -> void:', '\tpass'),
+      'a/main.gd': lines('class_name Hero extends Player', 'var p: Player', 'func run() -> void:', '\tp.jump()', '\tjump()'),
+      'b/project.godot': lines('config_version=5'),
+      'b/player.gd': lines('class_name Player', 'func jump() -> void:', '\tpass'),
+    });
+    expect(g.edges('extends')).toEqual(['Hero -> Player']);
+    expect(g.edges('calls')).toEqual(['Hero::run -> Player::jump', 'Hero::run -> Player::jump']);
+    const jumps = (g.cg as any).db.db
+      .prepare(`SELECT DISTINCT t.file_path f FROM edges e JOIN nodes t ON t.id = e.target WHERE e.kind = 'calls'`)
+      .all()
+      .map((r: any) => r.f);
+    expect(jumps).toEqual(['a/player.gd']);
+  });
+
+  it('two connects on one line keep their own handlers; a string payload is not a signal', async () => {
+    const g = await index({
+      'user.gd': lines(
+        'extends Node',
+        'signal changed',
+        'signal other_changed',
+        'var payload: int',
+        'func wire(sig_var: StringName) -> void:',
+        '\tchanged.connect(_on_a); other_changed.connect(_on_b)',
+        '\temit_signal(sig_var, "payload")',
+        'func emitter() -> void:',
+        '\tchanged.emit()',
+        'func _on_a() -> void:',
+        '\tpass',
+        'func _on_b() -> void:',
+        '\tpass',
+      ),
+    });
+    expect(g.callers('user::_on_a')).toEqual(['user::emitter', 'user::wire']);
+    expect(g.callers('user::_on_b')).toEqual(['user::wire']);
+    expect(g.callers('user::payload')).toEqual([]);
+    const synth = g.cg.getCallers(g.node('user::_on_a').id).find((c) => c.node.name === 'emitter')!.edge;
+    expect(synth.line).toBe(9);
+  });
+});
