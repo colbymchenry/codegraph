@@ -1,0 +1,3 @@
+config_version=5
+[autoload]
+Bus="*res://core/bus.gd"

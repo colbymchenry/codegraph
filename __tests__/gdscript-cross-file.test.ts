@@ -1,0 +1,416 @@
+/**
+ * GDScript cross-file call resolution.
+ *
+ * Every script is a class (named by `class_name`, or by its file name when it
+ * has none), so its methods, `var`s and `const`s have an owner. Member calls
+ * carry the receiver's static type — a typed member, a typed or inferred
+ * local, a method's `-> T`, an `Array[T]` element, a `preload` alias, an
+ * autoload — and resolve onto that class or a class it extends. A receiver
+ * whose type the project does not declare (an engine class) resolves to
+ * nothing rather than to a same-named method elsewhere.
+ */
+import { describe, it, expect, afterEach } from 'vitest';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import * as os from 'node:os';
+import { CodeGraph } from '../src';
+
+const FIXTURE = path.join(__dirname, 'fixtures', 'gdscript-cgtest4');
+
+let dirs: string[] = [];
+let graphs: CodeGraph[] = [];
+afterEach(() => {
+  // Close before removing: Windows refuses to delete an open database.
+  for (const cg of graphs) {
+    try { cg.destroy(); } catch { /* already closed */ }
+  }
+  graphs = [];
+  for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
+  dirs = [];
+});
+
+function copyDir(from: string, to: string): void {
+  fs.mkdirSync(to, { recursive: true });
+  for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
+    const src = path.join(from, entry.name);
+    const dst = path.join(to, entry.name);
+    if (entry.isDirectory()) copyDir(src, dst);
+    else fs.copyFileSync(src, dst);
+  }
+}
+
+interface Indexed {
+  cg: CodeGraph;
+  /** `source -> target` qualified names of every edge of `kind`. */
+  edges(kind: string): string[];
+  /** Qualified names of what reaches `qualifiedName` (calls, references, instantiates). */
+  callers(qualifiedName: string): string[];
+  node(qualifiedName: string): any;
+}
+
+async function index(files: Record<string, string>, base?: string): Promise<Indexed> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gdscript-resolution-'));
+  dirs.push(dir);
+  if (base) copyDir(base, dir);
+  for (const [rel, content] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(dir, rel), content);
+  }
+  const cg = await CodeGraph.init(dir, { silent: true });
+  graphs.push(cg);
+  await cg.indexAll();
+  const db = (cg as any).db.db;
+  const node = (qn: string) => db.prepare("SELECT * FROM nodes WHERE qualified_name = ? AND kind != 'file'").get(qn);
+  return {
+    cg,
+    node,
+    edges: (kind) =>
+      db
+        .prepare(
+          `SELECT s.qualified_name AS s, t.qualified_name AS t FROM edges e
+           JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+           WHERE e.kind = ? ORDER BY s.qualified_name, t.qualified_name`
+        )
+        .all(kind)
+        .map((r: any) => `${r.s} -> ${r.t}`),
+    callers: (qn) => {
+      const target = node(qn);
+      if (!target) throw new Error(`no node ${qn}`);
+      return [...new Set(cg.getCallers(target.id).map((c) => c.node.qualifiedName))].sort();
+    },
+  };
+}
+
+const lines = (...l: string[]) => l.join('\n') + '\n';
+
+describe('gdscript resolution: cgtest4 fixture', () => {
+  it('links every cross-file call, signal and handler in the fixture', async () => {
+    const g = await index({}, FIXTURE);
+    expect(g.callers('MapModel::add_wall')).toEqual(['tool::_ready']);
+    expect(g.callers('MapModel::total')).toEqual(['tool::_ready']);
+    expect(g.callers('Wall::make')).toEqual(['tool::_ready']);
+    expect(g.callers('Shape::describe')).toEqual(['tool::_ready']);
+    expect(g.callers('bus::notify_changed')).toEqual(['MapModel::add_wall']);
+    // Connected in _ready, run by the signal notify_changed emits.
+    expect(g.callers('tool::_on_changed')).toEqual(['bus::notify_changed', 'tool::_ready']);
+    expect(g.callers('bus::map_changed')).toEqual(['bus::notify_changed', 'tool::_ready']);
+    expect(g.callers('Wall::area')).toEqual(['MapModel::total']);
+    expect(g.edges('extends')).toEqual(['Wall -> Shape']);
+    expect(g.edges('instantiates')).toEqual([
+      'Wall::make -> Wall',
+      'tool::_ready -> MapModel', // MapModel.new()
+      'tool::_ready -> MapModel', // ModelScript.new()
+    ]);
+  });
+});
+
+describe('gdscript resolution', () => {
+  it('1. global class_name: static method and .new() with _init', async () => {
+    const g = await index({
+      'a/item.gd': lines(
+        'class_name Item',
+        'extends RefCounted',
+        'func _init() -> void:',
+        '\tpass',
+        'static func create() -> Item:',
+        '\treturn Item.new()',
+      ),
+      'b/user.gd': lines(
+        'extends Node',
+        'func run() -> void:',
+        '\tItem.create()',
+        '\tItem.new()',
+      ),
+    });
+    expect(g.callers('Item::create')).toEqual(['user::run']);
+    expect(g.edges('instantiates')).toEqual([
+      'Item::create -> Item',
+      'Item::create -> Item::_init',
+      'user::run -> Item',
+      'user::run -> Item::_init',
+    ]);
+  });
+
+  it('2. a script without class_name is a class owning its members', async () => {
+    const g = await index({
+      'tool.gd': lines(
+        'extends Node',
+        'var count: int = 0',
+        'func helper() -> void:',
+        '\tpass',
+        'func run() -> void:',
+        '\thelper()',
+        '\tself.helper()',
+      ),
+    });
+    expect(g.node('tool')).toMatchObject({ kind: 'class', file_path: 'tool.gd', start_line: 1 });
+    expect(g.node('tool::count')).toMatchObject({ kind: 'field', return_type: 'int' });
+    expect(g.node('tool::helper')).toMatchObject({ kind: 'method' });
+    expect(g.edges('calls')).toEqual(['tool::run -> tool::helper', 'tool::run -> tool::helper']);
+  });
+
+  it('3. typed members: plain, @onready, @export, with and without self', async () => {
+    const g = await index({
+      'model.gd': lines('class_name Model', 'func save() -> void:', '\tpass'),
+      'view.gd': lines('class_name View', 'extends Control', 'func refresh() -> void:', '\tpass'),
+      'cfg.gd': lines('class_name Cfg', 'extends Resource', 'func apply() -> void:', '\tpass'),
+      'ui.gd': lines(
+        'extends Control',
+        'var model: Model',
+        '@onready var view: View = $Panel/View',
+        '@export var cfg: Cfg',
+        'func run() -> void:',
+        '\tmodel.save()',
+        '\tself.view.refresh()',
+        '\tview.refresh()',
+        '\tself.cfg.apply()',
+      ),
+    });
+    expect(g.callers('Model::save')).toEqual(['ui::run']);
+    expect(g.callers('View::refresh')).toEqual(['ui::run']);
+    expect(g.callers('Cfg::apply')).toEqual(['ui::run']);
+    expect(g.node('ui::view')).toMatchObject({ kind: 'field', return_type: 'View' });
+    expect(JSON.parse(g.node('ui::cfg').decorators)).toEqual(['@export']);
+  });
+
+  it('4. typed and inferred locals, including a static factory`s -> T', async () => {
+    const g = await index({
+      'wall.gd': lines(
+        'class_name Wall',
+        'static func make() -> Wall:',
+        '\treturn Wall.new()',
+        'func area() -> float:',
+        '\treturn 1.0',
+      ),
+      'other.gd': lines('class_name Other', 'func area() -> float:', '\treturn 2.0'),
+      'user.gd': lines(
+        'extends Node',
+        'func typed(w: Wall) -> void:',
+        '\tw.area()',
+        'func locals() -> void:',
+        '\tvar a: Wall = null',
+        '\ta.area()',
+        '\tvar b := Wall.new()',
+        '\tb.area()',
+        '\tvar c := Wall.make()',
+        '\tc.area()',
+        '\tvar d = Wall.make()',
+        '\td.area()',
+        '\tWall.make().area()',
+      ),
+    });
+    expect(g.node('Wall::make')).toMatchObject({ return_type: 'Wall', is_static: 1 });
+    // Every receiver is a Wall, so `area` never lands on Other's namesake.
+    expect(g.edges('calls').filter((e) => e.endsWith('::area'))).toEqual([
+      'user::locals -> Wall::area',
+      'user::locals -> Wall::area',
+      'user::locals -> Wall::area',
+      'user::locals -> Wall::area',
+      'user::locals -> Wall::area',
+      'user::typed -> Wall::area',
+    ]);
+  });
+
+  it('5. inherited methods through extends by name and by path, and super', async () => {
+    const g = await index({
+      'project.godot': lines('config_version=5'),
+      'shapes/shape.gd': lines(
+        'class_name Shape',
+        'func describe() -> String:',
+        '\treturn ""',
+        'func area() -> float:',
+        '\treturn 0.0',
+      ),
+      'shapes/wall.gd': lines(
+        'class_name Wall extends Shape',
+        'func area() -> float:',
+        '\treturn super.area() + 1.0',
+      ),
+      'shapes/door.gd': lines(
+        'extends "res://shapes/wall.gd"',
+        'func run() -> void:',
+        '\tdescribe()',
+        '\tarea()',
+      ),
+      'user.gd': lines('extends Node', 'func run(w: Wall) -> void:', '\tw.describe()'),
+    });
+    expect(g.edges('extends')).toEqual(['Wall -> Shape', 'door -> Wall']);
+    expect(g.callers('Shape::describe')).toEqual(['door::run', 'user::run']);
+    expect(g.callers('Wall::area')).toEqual(['door::run']);
+    expect(g.callers('Shape::area')).toEqual(['Wall::area']);
+  });
+
+  it('6. autoload singletons from project.godot, script and scene', async () => {
+    const g = await index({
+      'game/project.godot': lines(
+        'config_version=5',
+        '',
+        '[autoload]',
+        '',
+        'Bus="*res://core/bus.gd"',
+        'Hud="*res://ui/hud.tscn"',
+      ),
+      'game/core/bus.gd': lines('extends Node', 'signal changed', 'func notify() -> void:', '\tchanged.emit()'),
+      'game/ui/hud.tscn': lines(
+        '[gd_scene load_steps=2 format=3]',
+        '',
+        '[ext_resource type="Script" path="res://ui/hud.gd" id="1_a"]',
+        '',
+        '[node name="Hud" type="CanvasLayer"]',
+        'script = ExtResource("1_a")',
+      ),
+      'game/ui/hud.gd': lines('extends CanvasLayer', 'func flash() -> void:', '\tpass'),
+      'game/user.gd': lines(
+        'extends Node',
+        'func run() -> void:',
+        '\tBus.notify()',
+        '\tHud.flash()',
+        '\tBus.changed.connect(_on_changed)',
+        'func _on_changed() -> void:',
+        '\tpass',
+      ),
+    });
+    expect(g.callers('bus::notify')).toEqual(['user::run']);
+    expect(g.callers('hud::flash')).toEqual(['user::run']);
+    expect(g.callers('bus::changed')).toEqual(['bus::notify', 'user::run']);
+  });
+
+  it('7. preload / load aliases and their .new()', async () => {
+    const g = await index({
+      'project.godot': lines('config_version=5'),
+      'lib/model.gd': lines('extends RefCounted', 'func total() -> int:', '\treturn 0'),
+      'user.gd': lines(
+        'extends Node',
+        'const Model = preload("res://lib/model.gd")',
+        'var held: Model',
+        'func run() -> void:',
+        '\tvar m = Model.new()',
+        '\tm.total()',
+        '\tModel.new().total()',
+        '\theld.total()',
+        '\tvar n := load("res://lib/model.gd").new() as Model',
+        '\tn.total()',
+        '\tvar o = load("lib/model.gd").new()',
+        '\to.total()',
+      ),
+    });
+    expect(g.edges('calls').filter((e) => e.endsWith('::total'))).toEqual(
+      Array(5).fill('user::run -> model::total'),
+    );
+    expect(g.edges('instantiates')).toEqual(Array(4).fill('user::run -> model'));
+    // Each load is filed from where it is written and from the file, whose imports list it.
+    expect(g.edges('imports')).toEqual([
+      'user -> lib/model.gd',
+      'user.gd -> lib/model.gd',
+      'user.gd -> lib/model.gd',
+      'user.gd -> lib/model.gd',
+      'user::run -> lib/model.gd',
+      'user::run -> lib/model.gd',
+    ]);
+  });
+
+  it('8. signal handlers connected by Callable, string, bind and Callable()', async () => {
+    const g = await index({
+      'emitter.gd': lines('class_name Emitter', 'signal fired(x: int)', 'func fire() -> void:', '\tfired.emit(1)'),
+      'user.gd': lines(
+        'extends Node',
+        'signal local_sig',
+        'var em: Emitter',
+        'func wire() -> void:',
+        '\tem.fired.connect(_a)',
+        '\tlocal_sig.connect(_b.bind(1))',
+        '\tconnect("local_sig", _c)',
+        '\tem.connect("fired", Callable(self, "_d"))',
+        '\tem.fired.connect(func(x): _e())',
+        'func _a(x: int) -> void:',
+        '\tpass',
+        'func _b(y: int) -> void:',
+        '\tpass',
+        'func _c() -> void:',
+        '\tpass',
+        'func _d(x: int) -> void:',
+        '\tpass',
+        'func _e() -> void:',
+        '\tpass',
+      ),
+    });
+    for (const h of ['_b', '_c', '_e']) {
+      expect(g.callers(`user::${h}`), h).toEqual(['user::wire']);
+    }
+    // Handlers of Emitter.fired also run when fire() emits it.
+    for (const h of ['_a', '_d']) {
+      expect(g.callers(`user::${h}`), h).toEqual(['Emitter::fire', 'user::wire']);
+    }
+    const synth = g.cg.getCallers(g.node('user::_a').id).find((c) => c.node.name === 'fire')!.edge;
+    expect(synth).toMatchObject({ kind: 'calls', provenance: 'heuristic' });
+    expect(synth.metadata).toMatchObject({ synthesizedBy: 'gdscript-signal', event: 'fired', registeredAt: 'user.gd:5' });
+    expect(g.callers('Emitter::fired')).toEqual(['Emitter::fire', 'user::wire']);
+    expect(g.callers('user::local_sig')).toEqual(['user::wire']);
+  });
+
+  it('9. loop variables take the element type of Array[T] / Dictionary[K, V]', async () => {
+    const g = await index({
+      'wall.gd': lines('class_name Wall', 'func area() -> float:', '\treturn 1.0'),
+      'key.gd': lines('class_name Key', 'func id() -> int:', '\treturn 1'),
+      'user.gd': lines(
+        'extends Node',
+        'var walls: Array[Wall] = []',
+        'var by_key: Dictionary[Key, Wall] = {}',
+        'func run(more: Array[Wall]) -> void:',
+        '\tfor w in walls:',
+        '\t\tw.area()',
+        '\tfor m in more:',
+        '\t\tm.area()',
+        '\tfor k in by_key:',
+        '\t\tk.id()',
+        '\t\tby_key[k].area()',
+        '\twalls[0].area()',
+        '\twalls.back().area()',
+        '\tfor i: Wall in walls.duplicate():',
+        '\t\ti.area()',
+      ),
+    });
+    expect(g.edges('calls').filter((e) => e.endsWith('::area'))).toEqual(Array(6).fill('user::run -> Wall::area'));
+    expect(g.callers('Key::id')).toEqual(['user::run']);
+  });
+
+  it('inner classes are classes with members of their own', async () => {
+    const g = await index({
+      'outer.gd': lines(
+        'class_name Outer',
+        'class Inner extends RefCounted:',
+        '\tfunc f() -> int:',
+        '\t\treturn 1',
+        'func make() -> Inner:',
+        '\treturn Inner.new()',
+      ),
+      'user.gd': lines(
+        'extends Node',
+        'func run(o: Outer) -> void:',
+        '\to.make().f()',
+        '\tvar i := Outer.Inner.new()',
+        '\ti.f()',
+      ),
+    });
+    expect(g.node('Outer::Inner')).toMatchObject({ kind: 'class', signature: 'extends RefCounted' });
+    expect(g.callers('Outer::Inner::f')).toEqual(['user::run']);
+    expect(g.edges('calls').filter((e) => e.endsWith('::f'))).toHaveLength(2);
+  });
+
+  it('never links engine-typed or untyped receivers to a project namesake', async () => {
+    const g = await index({
+      'list.gd': lines('class_name MyList', 'func append(x: int) -> void:', '\tpass', 'func clear() -> void:', '\tpass'),
+      'user.gd': lines(
+        'extends Node',
+        'var ints: Array[int] = []',
+        'func run(anything, node: Node) -> void:',
+        '\tints.append(1)',
+        '\tanything.clear()',
+        '\tnode.clear()',
+        '\tget_tree().quit()',
+        '\tprint("x")',
+      ),
+    });
+    expect(g.edges('calls')).toEqual([]);
+  });
+});
