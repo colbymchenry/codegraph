@@ -123,9 +123,10 @@ const MAX_CHAIN_LINKS = 3;
 
 /**
  * The receiver a chain's links before `end` make, as the resolver walks it: the
- * head's type, then `.field` for a member read and `.method()` for a call's
- * result, so `play.battle` is `Play.battle` and `_make()` is `self._make()`.
- * Null when a link is anything else, a subscript among them.
+ * head's type, then `.field` for a member read, `.method()` for a call's result
+ * and `[]` for an element of a typed collection, so `play.battle` is
+ * `Play.battle`, `_make()` is `self._make()` and `walls[0]` is `Array[Wall][]`.
+ * Null when a link is anything else.
  */
 function chainType(children: SyntaxNode[], end: number, at: SyntaxNode, ctx: ExtractorContext): string | null {
   if (end - 1 > MAX_CHAIN_LINKS) return null;
@@ -133,16 +134,21 @@ function chainType(children: SyntaxNode[], end: number, at: SyntaxNode, ctx: Ext
   for (let i = 1; i < end && type; i++) {
     const link = children[i]!;
     const method = link.type === 'attribute_call' ? link.namedChild(0) : null;
+    const indexed = link.type === 'attribute_subscript' ? link.namedChild(0) : null;
     if (link.type === 'identifier') type += `.${text(link, ctx)}`;
     // `.new()` makes an instance of the class it is called on, not a method's result.
     else if (method?.type === 'identifier' && text(method, ctx) === 'new') continue;
     else if (method?.type === 'identifier') type += `.${text(method, ctx)}()`;
+    else if (indexed?.type === 'identifier') type += `.${text(indexed, ctx)}[]`;
     else return null;
   }
   return type;
 }
 
-/** What a receiver expression is: a binding, a cast, a loaded file, a call on self, or a chain of those. */
+/**
+ * What a receiver expression is: a binding, a cast, a loaded file, a call on
+ * self, an element of a typed collection, or a chain of those.
+ */
 function expressionType(node: SyntaxNode | undefined, at: SyntaxNode, ctx: ExtractorContext): string | null {
   if (!node) return null;
   if (node.type === 'identifier') return receiverName(node, at, ctx);
@@ -154,38 +160,42 @@ function expressionType(node: SyntaxNode | undefined, at: SyntaxNode, ctx: Extra
     const name = text(callee, ctx);
     return name === 'super' || GDSCRIPT_BUILTIN_CALLS.has(name) ? null : `self.${name}()`;
   }
-  if (node.type === 'attribute') {
-    const children = node.namedChildren;
-    return children[children.length - 1]?.type === 'attribute_call' ? chainType(children, children.length, at, ctx) : null;
+  if (node.type === 'attribute') return chainType(node.namedChildren, node.namedChildCount, at, ctx);
+  if (node.type === 'subscript') {
+    const collection = expressionType(node.namedChild(0) ?? undefined, at, ctx);
+    return collection && `${collection}[]`;
   }
-  return castType(node, ctx);
+  const cast = castType(node, ctx);
+  if (cast || node.type !== 'parenthesized_expression') return cast;
+  return expressionType(node.namedChild(0) ?? undefined, at, ctx);
 }
 
+/** A type as written, without the spaces `Dictionary[Key, Wall]` may have: the resolver reads it as one name. */
+function writtenType(type: SyntaxNode, ctx: ExtractorContext): string {
+  return text(type, ctx).replace(/\s+/g, '');
+}
+
+/** Bindings whose type is being worked out: `var a = b.f()` and `var b = a.g()` read each other. */
+const typingBindings = new Set<number>();
+
 /**
- * A static binding's type, or the exact script a preload/load names. Godot
- * infers a `:=` binding's type from a cast, and a local's also from a call's
- * result; a binding with `=` alone can be given anything later.
+ * A static binding's type, or the exact script a preload/load names. Without a
+ * written type, a binding is what its initializer makes, as a receiver the
+ * resolver walks from where the binding is: a class, a cast, a call's result,
+ * an element of a typed collection.
  */
-function bindingType(node: SyntaxNode, ctx: ExtractorContext, local = false): string | null {
+function bindingType(node: SyntaxNode, ctx: ExtractorContext): string | null {
   const type = getChildByField(node, 'type');
-  if (type?.type === 'type') return text(type, ctx);
+  if (type?.type === 'type') return writtenType(type, ctx);
   const value = getChildByField(node, 'value');
-  const loaded = loadedPath(value, ctx);
-  if (loaded) return loaded;
-  if (value?.type === 'attribute') {
-    const children = value.namedChildren;
-    const last = children[children.length - 1];
-    const method = last?.type === 'attribute_call' ? last.namedChild(0) : null;
-    const path = children.slice(0, -1);
-    if (path.length > 0 && path.every((c) => c.type === 'identifier') && method && text(method, ctx) === 'new') {
-      return path.map((c) => text(c, ctx)).join('.');
-    }
+  if (!value || typingBindings.has(node.id)) return null;
+  typingBindings.add(node.id);
+  try {
+    // The binding's own statement: it is not in view of its value.
+    return loadedPath(value, ctx) ?? expressionType(value, node, ctx);
+  } finally {
+    typingBindings.delete(node.id);
   }
-  if (type?.type !== 'inferred_type') return null;
-  const cast = castType(value, ctx);
-  if (cast || !local || (value?.type !== 'call' && value?.type !== 'attribute')) return cast;
-  // The binding's own statement: it is not in view of its value.
-  return expressionType(value, node, ctx);
 }
 
 /** Keep receiver evidence rather than reducing every object call to a bare name. */
@@ -205,13 +215,10 @@ function receiverName(receiver: SyntaxNode, at: SyntaxNode, ctx: ExtractorContex
   while (scope) {
     if (scope.type === 'for_statement' && named(scope, 'left')) {
       const explicit = getChildByField(scope, 'type');
-      if (explicit) return text(explicit, ctx);
-      const collection = getChildByField(scope, 'right');
-      if (collection?.type === 'identifier') {
-        const type = receiverName(collection, scope, ctx);
-        return type ? /^Array\[(.+)\]$/.exec(type)?.[1] ?? null : null;
-      }
-      return null;
+      if (explicit) return writtenType(explicit, ctx);
+      // `[*]`: what iterating gives, an Array's element or a Dictionary's key.
+      const collection = expressionType(getChildByField(scope, 'right') ?? undefined, scope, ctx);
+      return collection && `${collection}[*]`;
     }
     if (scope.type === 'function_definition' || scope.type === 'lambda') {
       const params = getChildByField(scope, 'parameters');
@@ -224,7 +231,7 @@ function receiverName(receiver: SyntaxNode, at: SyntaxNode, ctx: ExtractorContex
       for (const child of [...scope.namedChildren].reverse()) {
         if (scope.type === 'body' && child.startIndex >= at.startIndex) continue;
         const inView = child.type === 'const_statement' || (child.type === 'variable_statement' && !pastClass);
-        if (inView && named(child, 'name')) return bindingType(child, ctx, scope.type === 'body');
+        if (inView && named(child, 'name')) return bindingType(child, ctx);
       }
     }
     if (scope.type === 'class_definition') pastClass = true;
@@ -233,22 +240,31 @@ function receiverName(receiver: SyntaxNode, at: SyntaxNode, ctx: ExtractorContex
   return name; // a globally registered class, or an unresolved dynamic receiver
 }
 
-/** The method a callable names: `m`, `self.m`, either with `.bind(...)`, or `Callable(self, "m")`. */
+/**
+ * The method a callable names: `m`, `self.m` or `a.b.m`, each maybe with
+ * `.bind(...)` or `.unbind(n)`, or `Callable(o, "m")`. A method on another
+ * object is filed on what the links before it make, as a call is.
+ */
 function callableMethod(node: SyntaxNode | undefined, ctx: ExtractorContext): string | null {
   if (node?.type === 'identifier') return text(node, ctx);
   if (node?.type === 'attribute') {
     const parts = node.namedChildren;
-    const isSelf = parts[0] !== undefined && text(parts[0], ctx) === 'self';
-    if (parts.length === 2 && isSelf && parts[1]?.type === 'identifier') return `self.${text(parts[1], ctx)}`;
     const last = parts[parts.length - 1];
-    if (last?.type === 'attribute_call' && last.namedChild(0) && text(last.namedChild(0)!, ctx) === 'bind') {
-      if (parts.length === 2 && parts[0]?.type === 'identifier') return text(parts[0], ctx);
-      if (parts.length === 3 && isSelf && parts[1]?.type === 'identifier') return `self.${text(parts[1], ctx)}`;
-    }
+    const bound = last?.type === 'attribute_call' ? last.namedChild(0) : null;
+    const end = bound && (text(bound, ctx) === 'bind' || text(bound, ctx) === 'unbind') ? parts.length - 1 : parts.length;
+    const method = parts[end - 1];
+    if (method?.type !== 'identifier') return null;
+    if (end === 1) return text(method, ctx);
+    const owner = chainType(parts, end - 1, node, ctx);
+    return owner && `${owner}.${text(method, ctx)}`;
   }
   if (node?.type === 'call' && node.namedChild(0) && text(node.namedChild(0)!, ctx) === 'Callable') {
-    const args = argumentsOf(node);
-    if (args[0] && text(args[0], ctx) === 'self') return stringValue(args[1], ctx);
+    const [target, name] = argumentsOf(node);
+    const method = stringValue(name, ctx);
+    if (!target || !method) return null;
+    if (text(target, ctx) === 'self') return method;
+    const owner = expressionType(target, node, ctx);
+    return owner && `${owner}.${method}`;
   }
   return null;
 }
@@ -335,6 +351,10 @@ function expression(node: SyntaxNode, ctx: ExtractorContext): boolean {
     } else if (name === 'super') {
       const owner = ctx.nodes.find((n) => n.id === ctx.nodeStack[ctx.nodeStack.length - 1]);
       if (owner?.kind === 'method') addRef(ctx, node, `super.${owner.name}`, 'calls');
+    } else if (name === 'Callable') {
+      // `Callable(o, "m")` holds o's method m, wherever it is written.
+      const method = callableMethod(node, ctx);
+      if (method) addRef(ctx, node, method, 'function_ref');
     } else {
       addRef(ctx, node, name, 'calls');
     }
@@ -400,8 +420,10 @@ function expression(node: SyntaxNode, ctx: ExtractorContext): boolean {
 }
 
 export const gdscriptExtractor: LanguageExtractor = {
-  functionTypes: ['function_definition'],
-  methodTypes: ['function_definition'],
+  // `func _init()` parses as a constructor_definition, which has no name of its own.
+  functionTypes: ['function_definition', 'constructor_definition'],
+  methodTypes: ['function_definition', 'constructor_definition'],
+  resolveName: (node) => (node.type === 'constructor_definition' ? '_init' : undefined),
   classTypes: ['class_definition'],
   interfaceTypes: [], structTypes: [], enumTypes: [], typeAliasTypes: [],
   // The generic walk is off: `expression` below files every call, since the
@@ -425,7 +447,7 @@ export const gdscriptExtractor: LanguageExtractor = {
   // A call's result is a receiver: `_make().plan()`, `var b := _make()`.
   getReturnType: (node, source) => {
     const result = getChildByField(node, 'return_type');
-    const type = result ? getNodeText(result, source) : undefined;
+    const type = result ? getNodeText(result, source).replace(/\s+/g, '') : undefined;
     return type === 'void' ? undefined : type;
   },
   isStatic: (node) => node.namedChildren.some((c) => c.type === 'static_keyword'),
@@ -475,10 +497,15 @@ export const gdscriptExtractor: LanguageExtractor = {
       // `const Foo = preload("foo.gd")`: the script is the binding's type. A
       // subclass reads it from here, as it can't see the declaration.
       const script = node.type === 'signal_statement' ? null : loadedPath(value, ctx) ?? bindingType(node, ctx);
+      // `@export`, `@onready`, `@export_range(...)`: by name, as written.
+      const annotations = node.namedChildren.filter((c) => c.type === 'annotations').flatMap((a) => a.namedChildren)
+        .map((a) => text(a, ctx).split('(')[0]!.trim()).filter(Boolean);
+      const decorators = [...(node.type === 'signal_statement' ? ['signal'] : []), ...annotations];
       const member = name && ctx.createNode(accessors ? 'property' : node.type === 'const_statement' ? 'constant' : 'field', text(name, ctx), node, {
         signature: text(node, ctx).split(/\r?\n/)[0],
-        ...(node.type === 'signal_statement' ? { decorators: ['signal'] } : {}),
+        ...(decorators.length > 0 ? { decorators } : {}),
         ...(script ? { returnType: script } : {}),
+        ...(node.namedChildren.some((c) => c.type === 'static_keyword') ? { isStatic: true } : {}),
       });
       // Initializer calls belong to the enclosing class, and use the body
       // walker so nested lambdas keep the normal function boundary behavior.

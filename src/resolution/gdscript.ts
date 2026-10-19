@@ -164,28 +164,85 @@ function scriptClass(file: string, ctx: ResolutionContext): Node | undefined {
 
 const isBinding = (n: Node): boolean => n.kind === 'constant' || n.kind === 'field' || n.kind === 'property';
 
+/** A type as written, read where it is written. */
+interface Written { type: string; from: UnresolvedRef }
+
 /**
- * The class a binding's type or a method's return type says: a script path, or
- * a name as seen from where it is declared.
+ * What a value is as a receiver chain walks it: an instance of a class, or a
+ * typed Array or Dictionary, whose element types are read where they are written.
  */
-function bindingClass(binding: Node, ref: UnresolvedRef, ctx: ResolutionContext): Node | undefined {
+type Walked = { cls: Node } | { elements: Written } | { keys: Written; values: Written };
+
+const classOf = (walked: Walked | undefined): Node | undefined => (walked && 'cls' in walked ? walked.cls : undefined);
+
+/** Split at the `separator`s outside brackets: `Key, Array[Wall]`, `Dictionary[K, T.Inner][].area`. */
+function splitOutsideBrackets(written: string, separator: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < written.length; i++) {
+    const ch = written[i];
+    if (ch === '[') depth++;
+    else if (ch === ']') depth--;
+    else if (ch === separator && depth === 0) {
+      parts[parts.length] = written.slice(start, i);
+      start = i + 1;
+    }
+  }
+  parts[parts.length] = written.slice(start);
+  return parts;
+}
+
+/** `Array[T]` and `Dictionary[K, V]` as written; null for any other type. */
+function collectionType(written: string, from: UnresolvedRef): Walked | null {
+  const generic = /^(Array|Dictionary)\[([\s\S]*)\]$/.exec(written.trim());
+  if (!generic) return null;
+  const args = splitOutsideBrackets(generic[2]!, ',').map((a) => a.trim());
+  if (generic[1] === 'Array' && args.length === 1) return { elements: { type: args[0]!, from } };
+  if (generic[1] === 'Dictionary' && args.length === 2) return { keys: { type: args[0]!, from }, values: { type: args[1]!, from } };
+  return null;
+}
+
+/** How deep bindings may read each other's types: `var a = b.f()` where `b` is inherited. */
+const MAX_BINDING_DEPTH = 16;
+let bindingDepth = 0;
+
+/**
+ * What a binding holds or a method returns, as seen from where it is declared:
+ * a written type, a script path, or the receiver the extractor read off its
+ * initializer (`self._make()`, `Wall`, `Array[Wall][]`).
+ */
+function bindingType(binding: Node, ref: UnresolvedRef, ctx: ResolutionContext): Walked | undefined {
   const type = binding.returnType;
-  if (!type) return undefined;
+  if (!type || bindingDepth >= MAX_BINDING_DEPTH) return undefined;
   const from = { ...ref, fromNodeId: binding.id, filePath: binding.filePath };
-  return classNamed(type, from, ctx, false);
+  bindingDepth++;
+  try {
+    return receiverType(type, from, ctx, false);
+  } finally {
+    bindingDepth--;
+  }
 }
 
 /** `name`, seen from `ref`. Only `inherited` looks in base classes, which finding a base class itself must not. */
 function classNamed(name: string, ref: UnresolvedRef, ctx: ResolutionContext, inherited = true): Node | undefined {
+  return classOf(typeNamed(name, ref, ctx, inherited));
+}
+
+/** What `name` is, seen from `ref`: a class, a typed collection, or what a binding of that name holds. */
+function typeNamed(name: string, ref: UnresolvedRef, ctx: ResolutionContext, inherited = true): Walked | undefined {
+  const collection = collectionType(name, ref);
+  if (collection) return collection;
+  const found = (cls: Node | undefined): Walked | undefined => cls && { cls };
   // `res://a.gd`, and `res://a.gd.Inner` for `extends "res://a.gd".Inner`.
-  const scriptPath = /^(.*\.gd)((?:\.\w+)*)$/.exec(name);
+  const scriptPath = /^(.*\.gd)((?:\.[\p{L}\p{N}_]+)*)$/u.exec(name);
   if (scriptPath || name.includes('/')) {
     const file = gdscriptPath(scriptPath?.[1] ?? name, ref.filePath, ctx);
-    return innerClass(file ? scriptClass(file, ctx) : undefined, scriptPath?.[2]?.slice(1), ctx);
+    return found(innerClass(file ? scriptClass(file, ctx) : undefined, scriptPath?.[2]?.slice(1), ctx));
   }
   // `Types.Foo`: an inner class of what the first name is.
   const dot = name.indexOf('.');
-  if (dot > 0) return innerClass(classNamed(name.slice(0, dot), ref, ctx, inherited), name.slice(dot + 1), ctx);
+  if (dot > 0) return found(innerClass(classNamed(name.slice(0, dot), ref, ctx, inherited), name.slice(dot + 1), ctx));
   // A class sees its own bindings and inner classes, then each outer class's
   // constants and inner classes: never an outer class's instance fields.
   const inFile = ctx.getNodesInFile(ref.filePath);
@@ -194,24 +251,24 @@ function classNamed(name: string, ref: UnresolvedRef, ctx: ResolutionContext, in
   const script = scriptClass(ref.filePath, ctx);
   for (let scope = own; scope; scope = inFileClasses.get(scope.qualifiedName.slice(0, scope.qualifiedName.lastIndexOf('::')))) {
     const inner = inFileClasses.get(`${scope.qualifiedName}::${name}`);
-    if (inner) return inner;
+    if (inner) return { cls: inner };
     // A script without class_name has no name: its node's is only its file's.
-    if (scope.name === name && (scope !== script || scope.isExported)) return scope;
+    if (scope.name === name && (scope !== script || scope.isExported)) return { cls: scope };
     const binding = inFile.find((n) => n.qualifiedName === `${scope!.qualifiedName}::${name}` &&
       (n.kind === 'constant' || (isBinding(n) && scope === own)));
-    if (binding) return bindingClass(binding, ref, ctx);
+    if (binding) return bindingType(binding, ref, ctx);
   }
   const config = ctx.readFile(path.posix.join(projectDir(ref.filePath, ctx), GODOT_PROJECT_FILE));
   for (const line of config ? godotAutoloadSection(config).split(/\r?\n/) : []) {
     const eq = line.indexOf('=');
     if (eq > 0 && line.slice(0, eq).trim() === name) {
       const file = autoloadScript(line.slice(eq + 1).trim(), ref, ctx);
-      return file ? scriptClass(file, ctx) : undefined;
+      return found(file ? scriptClass(file, ctx) : undefined);
     }
   }
   const classes = ctx.getNodesByName(name).filter((n) => n.language === 'gdscript' && n.kind === 'class' && n.isExported &&
     projectDir(n.filePath, ctx) === projectDir(ref.filePath, ctx));
-  if (classes.length === 1) return classes[0];
+  if (classes.length === 1) return { cls: classes[0]! };
   if (!inherited || classes.length > 1) return undefined;
   // What a base class declares, after the global names so that finding a base can't come back here.
   const seen = new Set<string>();
@@ -219,7 +276,7 @@ function classNamed(name: string, ref: UnresolvedRef, ctx: ResolutionContext, in
     seen.add(base.id);
     const qualified = `${base.qualifiedName}::${name}`;
     const binding = ctx.getNodesInFile(base.filePath).find((n) => n.qualifiedName === qualified && isBinding(n));
-    if (binding) return bindingClass(binding, ref, ctx);
+    if (binding) return bindingType(binding, ref, ctx);
   }
   return undefined;
 }
@@ -241,15 +298,65 @@ function parentOf(cls: Node, ref: UnresolvedRef, ctx: ResolutionContext): Node |
 }
 
 /** What `name` read on an object of `cls` is: an inner class, or the type of a binding, its bases' included. */
-function memberClass(cls: Node, name: string, ref: UnresolvedRef, ctx: ResolutionContext): Node | undefined {
+function memberType(cls: Node, name: string, ref: UnresolvedRef, ctx: ResolutionContext): Walked | undefined {
   const seen = new Set<string>();
   for (let base: Node | undefined = cls; base && !seen.has(base.id) && seen.size < 32; base = parentOf(base, ref, ctx)) {
     seen.add(base.id);
     const qualified = `${base.qualifiedName}::${name}`;
     const found = ctx.getNodesInFile(base.filePath).find((n) => n.qualifiedName === qualified && (n.kind === 'class' || isBinding(n)));
-    if (found) return found.kind === 'class' ? found : bindingClass(found, ref, ctx);
+    if (found) return found.kind === 'class' ? { cls: found } : bindingType(found, ref, ctx);
   }
   return undefined;
+}
+
+/** The Array methods that give an element, and those that give an Array of the same elements. */
+const ARRAY_ELEMENT_METHODS: ReadonlySet<string> = new Set(['front', 'back', 'get', 'max', 'min', 'pick_random', 'pop_at', 'pop_back', 'pop_front']);
+const ARRAY_SAME_METHODS: ReadonlySet<string> = new Set(['duplicate', 'filter', 'slice']);
+
+function writtenAt(written: Written, ctx: ResolutionContext): Walked | undefined {
+  return typeNamed(written.type, written.from, ctx, false);
+}
+
+/** What calling `name` on what `walked` is gives. */
+function callType(walked: Walked, name: string, ref: UnresolvedRef, ctx: ResolutionContext): Walked | undefined {
+  if ('cls' in walked) {
+    if (name === 'new') return walked;
+    const method = memberOf(walked.cls, name, { ...ref, referenceKind: 'calls' }, ctx);
+    return method && bindingType(method, ref, ctx);
+  }
+  if (ARRAY_SAME_METHODS.has(name)) return walked;
+  if ('elements' in walked) return ARRAY_ELEMENT_METHODS.has(name) ? writtenAt(walked.elements, ctx) : undefined;
+  if (name === 'get' || name === 'get_or_add') return writtenAt(walked.values, ctx);
+  if (name === 'keys') return { elements: walked.keys };
+  if (name === 'values') return { elements: walked.values };
+  return undefined;
+}
+
+/** `[]` takes an Array's element or a Dictionary's value; `[*]`, what iterating gives, a Dictionary's key instead. */
+function elementType(walked: Walked | undefined, iterated: boolean, ctx: ResolutionContext): Walked | undefined {
+  if (!walked || 'cls' in walked) return undefined;
+  if ('elements' in walked) return writtenAt(walked.elements, ctx);
+  return writtenAt(iterated ? walked.keys : walked.values, ctx);
+}
+
+/** Each `[]` and `[*]` a link or a head ends with. */
+function elementSteps(link: string): { name: string; steps: boolean[] } {
+  const steps: boolean[] = [];
+  let name = link;
+  for (let step = /\[\*?\]$/.exec(name); step; step = /\[\*?\]$/.exec(name)) {
+    steps.unshift(step[0] === '[*]');
+    name = name.slice(0, step.index);
+  }
+  return { name, steps };
+}
+
+/** One link of a receiver chain: `x` reads a member, `m()` calls a method, then each `[]` or `[*]` takes an element. */
+function linkType(walked: Walked | undefined, link: string, ref: UnresolvedRef, ctx: ResolutionContext): Walked | undefined {
+  const { name, steps } = elementSteps(link);
+  if (name.endsWith('()')) walked = walked && callType(walked, name.slice(0, -2), ref, ctx);
+  else if (name) walked = walked && 'cls' in walked ? memberType(walked.cls, name, ref, ctx) : undefined;
+  for (const iterated of steps) walked = elementType(walked, iterated, ctx);
+  return walked;
 }
 
 /** A receiver chain longer than this, in links after its head, is never walked. */
@@ -264,32 +371,34 @@ function sceneInstanceClass(scene: string, ref: UnresolvedRef, ctx: ResolutionCo
   return script ? scriptClass(script, ctx) : undefined;
 }
 
+function receiverClass(receiver: string, ref: UnresolvedRef, ctx: ResolutionContext): Node | undefined {
+  return classOf(receiverType(receiver, ref, ctx));
+}
+
 /**
- * The class a receiver as the extractor files it is: a head, then `.field` for
- * a member read and `.method()` for what a call returns (`Play.battle`,
- * `self._make()`, `res://a.gd.Inner`, `res://a.tscn.instantiate()`). A link
+ * What a receiver as the extractor files it is: a head, then `.field` for a
+ * member read, `.method()` for what a call returns, and `[]` or `[*]` for an
+ * element of a typed collection (`Play.battle`, `self._make()`,
+ * `res://a.gd.Inner`, `res://a.tscn.instantiate()`, `Array[Wall][]`). A link
  * that ends in an engine or unknown type ends the walk with nothing.
  */
-function receiverClass(receiver: string, ref: UnresolvedRef, ctx: ResolutionContext): Node | undefined {
-  const filePath = /^(.*\.(?:gd|tscn))((?:\.\w+(?:\(\))?)*)$/.exec(receiver);
-  if (!filePath && receiver.includes('/')) return classNamed(receiver, ref, ctx);
-  const [head, ...links] = filePath ? [filePath[1]!, ...filePath[2]!.split('.').slice(1)] : receiver.split('.');
+function receiverType(receiver: string, ref: UnresolvedRef, ctx: ResolutionContext, inherited = true): Walked | undefined {
+  const filePath = /^(.*\.(?:gd|tscn))((?:\.[\p{L}\p{N}_]+(?:\(\))?(?:\[\*?\])*)*)$/u.exec(receiver);
+  if (!filePath && receiver.includes('/') && !receiver.includes('[')) return typeNamed(receiver, ref, ctx, inherited);
+  const [written, ...links] = filePath ? [filePath[1]!, ...splitOutsideBrackets(filePath[2]!, '.').slice(1)] : splitOutsideBrackets(receiver, '.');
   if (links.length > MAX_RECEIVER_LINKS) return undefined;
+  // `walls[0]` on a typed `walls`: the head's own `[]`s are taken after it.
+  const { name: head, steps } = elementSteps(written!);
   const own = ownerOf(ref, ctx);
   // A scene itself is a PackedScene, which has no members of the project's.
-  const scene = head!.endsWith('.tscn');
+  const scene = head.endsWith('.tscn');
   if (scene && links.shift() !== 'instantiate()') return undefined;
-  let cls = head === 'self' ? own : head === 'super' ? own && parentOf(own, ref, ctx)
-    : scene ? sceneInstanceClass(head!, ref, ctx) : classNamed(head!, ref, ctx);
-  for (const link of links) {
-    if (!cls) return undefined;
-    if (!link.endsWith('()')) cls = memberClass(cls, link, ref, ctx);
-    else {
-      const method = memberOf(cls, link.slice(0, -2), { ...ref, referenceKind: 'calls' }, ctx);
-      cls = method && bindingClass(method, ref, ctx);
-    }
-  }
-  return cls;
+  const cls = head === 'self' ? own : head === 'super' ? own && parentOf(own, ref, ctx)
+    : scene ? sceneInstanceClass(head, ref, ctx) : undefined;
+  let walked: Walked | undefined = cls ? { cls } : head === 'self' || head === 'super' || scene ? undefined : typeNamed(head, ref, ctx, inherited);
+  for (const iterated of steps) walked = elementType(walked, iterated, ctx);
+  for (const link of links) walked = linkType(walked, link, ref, ctx);
+  return walked;
 }
 
 function memberOf(cls: Node | undefined, name: string, ref: UnresolvedRef, ctx: ResolutionContext, seen = new Set<string>()): Node | undefined {
@@ -341,9 +450,15 @@ function fileNodeAt(specifier: string, ref: UnresolvedRef, ctx: ResolutionContex
 
 function matchScopedReference(ref: UnresolvedRef, ctx: ResolutionContext): ResolvedRef | null {
   if (ref.referenceKind === 'imports') return fileNodeAt(ref.referenceName, ref, ctx);
-  if (ref.referenceKind === 'extends' || ref.referenceKind === 'instantiates') {
+  if (ref.referenceKind === 'extends') {
     const cls = classNamed(ref.referenceName, ref, ctx);
     return resolved(ref, cls ? [cls] : []);
+  }
+  if (ref.referenceKind === 'instantiates') {
+    // `.new()` makes one of the class and runs the `_init` it has, its own or inherited.
+    const cls = receiverClass(ref.referenceName, ref, ctx);
+    const init = cls && memberOf(cls, '_init', { ...ref, referenceKind: 'calls' }, ctx);
+    return resolved(ref, cls ? [cls, ...(init ? [init] : [])] : []);
   }
   if (ref.referenceKind === 'references' && ref.referenceName.startsWith(SCENE_PATH_PREFIX)) {
     return resolved(ref, nodesAtScenePath(ref, ctx));

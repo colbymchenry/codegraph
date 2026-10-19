@@ -4,9 +4,10 @@
 
 A script is one class, with or without `class_name`. Its methods, fields,
 properties, enums and inner classes have that owner. Calls go by that ownership,
-declared receiver types, typed array loop items, literal script imports,
-inheritance, a script's and its outer classes' constants, and enabled autoloads,
-`.gd` or `.tscn`. A named RPC call keeps the method it invokes.
+declared receiver types, the elements of a typed `Array[T]` or `Dictionary[K, V]`,
+literal script imports, inheritance, a script's and its outer classes' constants,
+and enabled autoloads, `.gd` or `.tscn`. `T.new()` reaches the class and the
+`_init` it runs. A named RPC call keeps the method it invokes.
 
 A signal's emissions and subscriptions are joined by the signal's declaration, so
 same-named signals in different classes stay apart. Those edges are heuristic and
@@ -17,8 +18,8 @@ when the node has no script.
 ## Limits
 
 - An untyped receiver is not followed, nor a chain of more than three members
-  and calls, nor a call on a subscript. A local takes a call's return type only
-  through `:=` or a written type: `var b = f()` can be given anything later.
+  and calls, nor a subscript of anything but a typed `Array` or `Dictionary`.
+  `var b = f()` takes what `f` returns, as `var b := f()` does.
 - A type test does not narrow: `if o is T: o.m()` has no edge.
 - Engine signals, and a signal behind a chain longer than one member, are not
   bridged. A named handler still gets a reference from where it was registered,

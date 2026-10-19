@@ -2680,12 +2680,12 @@ export class TreeSitterExtractor {
    * Each default, and a computed key in a destructured parameter, is walked as
    * the body is, with the same scope on the stack, so its calls and `new`
    * attribute to the function. The names a parameter binds and its type
-   * annotation are not walked. TS/JS only: elsewhere a default may run once,
-   * when the definition does (Python). A function with no body never runs.
-   * Mirrored in the kernel (tsjs/extractors.rs visit_parameter_defaults).
+   * annotation are not walked. TS/JS and GDScript only: elsewhere a default may
+   * run once, when the definition does (Python). A function with no body never
+   * runs. Mirrored in the kernel for TS/JS (tsjs/extractors.rs visit_parameter_defaults).
    */
   private visitParameterDefaults(fn: SyntaxNode, body: SyntaxNode | null | undefined): void {
-    if (!body || !TS_JS_CHAIN_LANGUAGES.has(this.language)) return;
+    if (!body || (!TS_JS_CHAIN_LANGUAGES.has(this.language) && this.language !== 'gdscript')) return;
     // A class field holds its function: `onPick = (item = first()) => {…}`.
     const owner = fn.type === 'public_field_definition' || fn.type === 'field_definition' ? body.parent : fn;
     const params = owner ? getChildByField(owner, 'parameters') : null;
@@ -2726,6 +2726,15 @@ export class TreeSitterExtractor {
         if (value) this.visitPatternDefaults(value);
         return;
       }
+      // GDScript: `func f(a = make(), b := Wall.new(), c: int = 1)`.
+      case 'parameters':
+        if (this.language !== 'gdscript') return;
+        for (const child of node.namedChildren) {
+          const value = child.type === 'default_parameter' || child.type === 'typed_default_parameter'
+            ? getChildByField(child, 'value') : null;
+          if (value) this.visitFunctionBody(value, '');
+        }
+        return;
     }
   }
 

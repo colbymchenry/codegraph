@@ -517,7 +517,7 @@ describe('receivers a call infers, casts or reaches through a field', () => {
     expect(callers(graph, 'battle.gd', 'plan')).toEqual(['in_parentheses', 'local_chain', 'local_field', 'on_self', 'typed_call']);
   });
 
-  it('reads no type into `=` without a colon, an untyped or Variant result, or an engine type', async () => {
+  it('reads no type from an untyped or Variant result, or an engine type', async () => {
     const graph = await index({
       'battle.gd': battle,
       'caller.gd': [
@@ -544,7 +544,8 @@ describe('receivers a call infers, casts or reaches through a field', () => {
         '\t_missing().plan()',
       ].join('\n'),
     });
-    expect(callers(graph, 'battle.gd', 'plan')).toEqual([]);
+    // `=` alone holds what `_make()` returns as long as nothing else is assigned.
+    expect(callers(graph, 'battle.gd', 'plan')).toEqual(['assigned']);
   });
 
   it('keeps a namesake method of another class out, and reaches a base class method through `-> Base`', async () => {
@@ -779,5 +780,26 @@ describe('a scene\'s instance', () => {
       'caller.gd': caller,
     });
     expect(callers(graph, 'child.gd', 'initiate')).toEqual([]);
+  });
+});
+
+describe('a constructor', () => {
+  it('is `_init`, whose parameter defaults run as its own code', async () => {
+    const graph = await index({
+      'image.gd': ['class_name Img', 'func _init() -> void:', '\tpass'].join('\n'),
+      'cel.gd': [
+        'class_name Cel',
+        'func _init(img := Img.new(), n = count()) -> void:',
+        '\tpass',
+        'func count() -> int:',
+        '\treturn 1',
+      ].join('\n'),
+    });
+    const edges = (graph as any).db.db
+      .prepare(`SELECT e.kind k, t.qualified_name t FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+        WHERE s.qualified_name = 'Cel::_init' AND e.kind != 'contains' ORDER BY 1, 2`)
+      .all()
+      .map((r: any) => `${r.k} ${r.t}`);
+    expect(edges).toEqual(['calls Cel::count', 'instantiates Img', 'instantiates Img::_init']);
   });
 });
