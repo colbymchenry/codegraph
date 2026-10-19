@@ -543,3 +543,205 @@ describe('gdscript resolution: review regressions', () => {
     expect(synth.line).toBe(9);
   });
 });
+
+describe('gdscript resolution: incremental sync converges with a full index', () => {
+  async function syncedVsFresh(
+    files: Record<string, string>,
+    edit: (dir: string) => void,
+  ): Promise<{ synced: string[]; fresh: string[] }> {
+    const g = await index(files);
+    const dir = g.cg.getProjectRoot();
+    edit(dir);
+    await g.cg.sync();
+    const synced = [...g.edges('calls'), ...g.edges('instantiates'), ...g.edges('references')];
+    const copy = fs.mkdtempSync(path.join(os.tmpdir(), 'gdscript-resolution-'));
+    dirs.push(copy);
+    copyDir(dir, copy);
+    fs.rmSync(path.join(copy, '.codegraph'), { recursive: true, force: true });
+    const fresh = await index({}, copy);
+    return { synced, fresh: [...fresh.edges('calls'), ...fresh.edges('instantiates'), ...fresh.edges('references')] };
+  }
+
+  const base = {
+    'project.godot': lines('config_version=5', '[autoload]', 'Svc="*res://svc_a.gd"'),
+    'svc_a.gd': lines('extends Node', 'func serve() -> void:', '\tpass'),
+    'svc_b.gd': lines('extends Node', 'func serve() -> void:', '\tpass'),
+    'wall.gd': lines('class_name Wall', 'func hit() -> void:', '\tpass'),
+    'door.gd': lines('class_name Door', 'func hit() -> void:', '\tpass'),
+    'factory.gd': lines('class_name Factory', 'static func make() -> Wall:', '\treturn null'),
+    'user.gd': lines(
+      'extends Node',
+      'func run() -> void:',
+      '\tvar m := Factory.make()',
+      '\tm.hit()',
+      '\tSvc.serve()',
+      '\tCrate.new()',
+    ),
+  };
+
+  it('follows a changed return type in another file', async () => {
+    const r = await syncedVsFresh(base, (dir) =>
+      fs.writeFileSync(path.join(dir, 'factory.gd'), lines('class_name Factory', 'static func make() -> Door:', '\treturn null')));
+    expect(r.synced).toContain('user::run -> Door::hit');
+    expect(r.synced).toEqual(r.fresh);
+  });
+
+  it('follows a repointed autoload', async () => {
+    const r = await syncedVsFresh(base, (dir) =>
+      fs.writeFileSync(path.join(dir, 'project.godot'), lines('config_version=5', '[autoload]', 'Svc="*res://svc_b.gd"')));
+    expect(r.synced).toContain('user::run -> svc_b::serve');
+    expect(r.synced).toEqual(r.fresh);
+  });
+
+  it('links a .new() of a class added later', async () => {
+    const r = await syncedVsFresh(base, (dir) =>
+      fs.writeFileSync(path.join(dir, 'crate.gd'), lines('class_name Crate', 'func _init() -> void:', '\tpass')));
+    expect(r.synced).toContain('user::run -> Crate');
+    expect(r.synced).toEqual(r.fresh);
+  });
+
+  it('drops edges onto a renamed class_name', async () => {
+    const r = await syncedVsFresh(base, (dir) =>
+      fs.writeFileSync(path.join(dir, 'wall.gd'), lines('class_name Barrier', 'func hit() -> void:', '\tpass')));
+    expect(r.synced.filter((e) => e.includes('hit'))).toEqual([]);
+    expect(r.synced).toEqual(r.fresh);
+  });
+});
+
+describe('gdscript resolution: chaos regressions', () => {
+  it('a signal on an engine-typed receiver, Object, Node and RefCounted among them, is not found by its name', async () => {
+    const g = await index({
+      'health.gd': lines('class_name Health', 'extends Node', 'signal changed', 'signal visibility_changed', 'func damage() -> void:', '\tchanged.emit()'),
+      'user.gd': lines(
+        'extends Node',
+        'var r: Resource',
+        'var ctl: Control',
+        'var n: Node',
+        'var rc: RefCounted',
+        'var unt',
+        'func wire() -> void:',
+        '\tr.changed.connect(_h)',
+        '\tctl.visibility_changed.connect(_h)',
+        '\tunt.changed.connect(_h)',
+        '\trc.changed.connect(_h)',
+        '\tn.changed.connect(_h)',
+        'func _h() -> void:',
+        '\tpass',
+      ),
+    });
+    // A receiver is followed only by the type it declares: `n: Node` says
+    // nothing of Health, so its connect on line 12 is not linked by the name.
+    const refs = (g.cg as any).db.db
+      .prepare(`SELECT e.line FROM edges e JOIN nodes t ON t.id = e.target WHERE e.kind = 'references' AND t.name = 'changed'`)
+      .all()
+      .map((r: any) => r.line)
+      .sort((a: number, b: number) => a - b);
+    expect(refs).toEqual([6]);
+    expect(g.callers('Health::visibility_changed')).toEqual([]);
+  });
+
+  it('super() calls the base version of the method it is written in', async () => {
+    const g = await index({
+      'base.gd': lines('class_name Base', 'func _init() -> void:', '\tpass', 'func attack(n: int) -> int:', '\treturn n'),
+      'child.gd': lines(
+        'class_name Child',
+        'extends Base',
+        'func _init() -> void:',
+        '\tsuper()',
+        'func attack(n: int) -> int:',
+        '\treturn super(n) + 1',
+      ),
+    });
+    expect(g.edges('calls')).toEqual(['Child::_init -> Base::_init', 'Child::attack -> Base::attack']);
+  });
+
+  it('an untyped variable reassigned to another type is a Variant', async () => {
+    const g = await index({
+      'idle.gd': lines('class_name IdleState', 'func update(dt: float) -> void:', '\tpass'),
+      'run.gd': lines('class_name RunState', 'func update(dt: float) -> void:', '\tpass'),
+      'machine.gd': lines(
+        'extends Node',
+        'var state = IdleState.new()',
+        'var steady = IdleState.new()',
+        'func change() -> void:',
+        '\tstate = RunState.new()',
+        '\tsteady = IdleState.new()',
+        'func _process(dt: float) -> void:',
+        '\tstate.update(dt)',
+        '\tsteady.update(dt)',
+        '\tvar x = IdleState.new()',
+        '\tx = RunState.new()',
+        '\tx.update(dt)',
+      ),
+    });
+    expect(g.edges('calls')).toEqual(['machine::_process -> IdleState::update']);
+  });
+
+  it('a local enum shadows a global class; an inner class cannot call the outer instance', async () => {
+    const g = await index({
+      'door.gd': lines('class_name Door', 'func open() -> void:', '\tpass'),
+      'host.gd': lines(
+        'class_name Host',
+        'enum Door { OPEN, CLOSED }',
+        'var member: Door',
+        'func reset() -> void:',
+        '\tpass',
+        'static func make() -> void:',
+        '\tpass',
+        'func run() -> void:',
+        '\tmember.open()',
+        'class Inner:',
+        '\tfunc f() -> void:',
+        '\t\treset()',
+        '\t\tmake()',
+      ),
+    });
+    // Godot 4.7 rejects a bare call of the outer class's static function as well:
+    // `Function "make()" not found in base self.` An inner class sees only its
+    // outer classes' constants and enums.
+    expect(g.edges('calls')).toEqual([]);
+  });
+
+  it('extends a class inside a script by path; unicode names; only * autoloads', async () => {
+    const g = await index({
+      'project.godot': lines('config_version=5', '[autoload]', 'Raw="res://raw.gd"', 'Star="*res://raw.gd"'),
+      'raw.gd': lines('extends Node', 'func ping() -> void:', '\tpass'),
+      'outer.gd': lines('class_name Outer', 'class Inner:', '\tfunc both() -> void:', '\t\tpass', 'func both() -> void:', '\tpass'),
+      'ext.gd': lines('extends "res://outer.gd".Inner', 'func run() -> void:', '\tboth()'),
+      'café.gd': lines('class_name Café', 'func ñame() -> void:', '\tpass'),
+      'user.gd': lines(
+        'extends Node',
+        'func run() -> void:',
+        '\tvar vär: Café = Café.new()',
+        '\tvär.ñame()',
+        '\tRaw.ping()',
+        '\tStar.ping()',
+      ),
+    });
+    expect(g.edges('extends')).toEqual(['ext -> Outer::Inner']);
+    expect(g.edges('calls')).toEqual([
+      'ext::run -> Outer::Inner::both',
+      'user::run -> Café::ñame',
+      'user::run -> raw::ping',
+    ]);
+  });
+
+  it('only the emit call itself makes a function an emitter', async () => {
+    const g = await index({
+      'user.gd': lines(
+        'extends Node',
+        'signal c',
+        'signal unrelated',
+        'func not_emitter() -> void:',
+        '\tc.connect(_on_c); emit_signal("unrelated")',
+        'func emitter() -> void:',
+        '\tc.emit()',
+        'func _on_c() -> void:',
+        '\tpass',
+      ),
+    });
+    expect(g.callers('user::_on_c')).toEqual(['user::emitter', 'user::not_emitter']);
+    const synth = g.cg.getCallers(g.node('user::_on_c').id).filter((c) => c.edge.provenance === 'heuristic');
+    expect(synth.map((c) => c.node.name)).toEqual(['emitter']);
+  });
+});

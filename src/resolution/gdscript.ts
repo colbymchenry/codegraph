@@ -254,9 +254,10 @@ function typeNamed(name: string, ref: UnresolvedRef, ctx: ResolutionContext, inh
     if (inner) return { cls: inner };
     // A script without class_name has no name: its node's is only its file's.
     if (scope.name === name && (scope !== script || scope.isExported)) return { cls: scope };
+    // An enum of that name, the scope's own or an outer class's, is no class: `enum Door` hides `class_name Door`.
     const binding = inFile.find((n) => n.qualifiedName === `${scope!.qualifiedName}::${name}` &&
-      (n.kind === 'constant' || (isBinding(n) && scope === own)));
-    if (binding) return bindingType(binding, ref, ctx);
+      (n.kind === 'constant' || n.kind === 'enum' || (isBinding(n) && scope === own)));
+    if (binding) return binding.kind === 'enum' ? undefined : bindingType(binding, ref, ctx);
   }
   const config = ctx.readFile(path.posix.join(projectDir(ref.filePath, ctx), GODOT_PROJECT_FILE));
   for (const line of config ? godotAutoloadSection(config).split(/\r?\n/) : []) {

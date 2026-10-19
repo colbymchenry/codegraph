@@ -178,11 +178,65 @@ function writtenType(type: SyntaxNode, ctx: ExtractorContext): string {
 /** Bindings whose type is being worked out: `var a = b.f()` and `var b = a.g()` read each other. */
 const typingBindings = new Set<number>();
 
+/** Every assignment of a file, by the name it assigns: `x = v`, `x += v` and `self.x = v`. */
+const assignmentsByTree = new WeakMap<object, Map<string, SyntaxNode[]>>();
+
+function assignmentsTo(name: string, node: SyntaxNode, ctx: ExtractorContext): SyntaxNode[] {
+  let byName = assignmentsByTree.get(node.tree);
+  if (!byName) {
+    assignmentsByTree.set(node.tree, byName = new Map());
+    const pending = [node.tree.rootNode];
+    for (let next = pending.pop(); next; next = pending.pop()) {
+      for (const child of next.namedChildren) pending[pending.length] = child;
+      if (next.type !== 'assignment' && next.type !== 'augmented_assignment') continue;
+      const left = getChildByField(next, 'left');
+      const parts = left?.type === 'attribute' ? left.namedChildren : [];
+      const target = left?.type === 'identifier' ? left
+        : parts.length === 2 && text(parts[0]!, ctx) === 'self' && parts[1]!.type === 'identifier' ? parts[1]! : null;
+      if (!target) continue;
+      const list = byName.get(text(target, ctx));
+      if (list) list[list.length] = next;
+      else byName.set(text(target, ctx), [next]);
+    }
+  }
+  return byName.get(name) ?? [];
+}
+
+/** The class a node is in: a class_definition, or the script's source. */
+function enclosingClass(node: SyntaxNode): SyntaxNode | null {
+  let scope = node.parent;
+  while (scope && scope.type !== 'class_definition' && scope.type !== 'source') scope = scope.parent;
+  return scope;
+}
+
+/**
+ * Whether a binding is given a value of another type than `made`, its
+ * initializer's: anything but `null` or what makes the same. A local's
+ * assignments are the rest of its block; a member's are anywhere in its class,
+ * as `x` or `self.x`.
+ */
+function isReassigned(binding: SyntaxNode, made: string, ctx: ExtractorContext): boolean {
+  const id = getChildByField(binding, 'name');
+  const member = binding.parent?.type === 'class_body' || binding.parent?.type === 'source';
+  const scope = member ? enclosingClass(binding) : binding.parent;
+  if (!id || !scope) return false;
+  const from = member ? scope.startIndex : binding.endIndex;
+  return assignmentsTo(text(id, ctx), binding, ctx).some((assignment) => {
+    if (assignment.startIndex < from || assignment.endIndex > scope.endIndex) return false;
+    const self = getChildByField(assignment, 'left')?.type === 'attribute';
+    if ((self && !member) || (member && enclosingClass(assignment)?.id !== scope.id)) return false;
+    const value = getChildByField(assignment, 'right');
+    if (assignment.type === 'augmented_assignment') return true;
+    return value?.type !== 'null' && expressionType(value ?? undefined, assignment, ctx) !== made;
+  });
+}
+
 /**
  * A static binding's type, or the exact script a preload/load names. Without a
  * written type, a binding is what its initializer makes, as a receiver the
  * resolver walks from where the binding is: a class, a cast, a call's result,
- * an element of a typed collection.
+ * an element of a typed collection. A variable given a value of another type
+ * later is a Variant.
  */
 function bindingType(node: SyntaxNode, ctx: ExtractorContext): string | null {
   const type = getChildByField(node, 'type');
@@ -192,7 +246,8 @@ function bindingType(node: SyntaxNode, ctx: ExtractorContext): string | null {
   typingBindings.add(node.id);
   try {
     // The binding's own statement: it is not in view of its value.
-    return loadedPath(value, ctx) ?? expressionType(value, node, ctx);
+    const made = loadedPath(value, ctx) ?? expressionType(value, node, ctx);
+    return made && node.type === 'variable_statement' && isReassigned(node, made, ctx) ? null : made;
   } finally {
     typingBindings.delete(node.id);
   }
