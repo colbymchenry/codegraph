@@ -87,6 +87,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Indexing a project that ships a large compiled JavaScript bundle, such as a Flutter web build, no longer takes minutes.
 - In PHP, an attribute such as `#[AsCommand]`, `#[ORM\Entity]` or `#[Route]` on a class, method or function now links to the attribute's class, so attribute classes show who uses them.
 
+
 ## [1.6.7] - 2026-11-30
 
 ### Highlights
