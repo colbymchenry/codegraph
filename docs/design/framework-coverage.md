@@ -110,9 +110,9 @@ table; the resolver half is one `Astro.redirect` reader.
 
 ### 2. Server-rendered frameworks — a redirect is a transition, not just a response
 
-**Sixteen frameworks** have route nodes and no navigation: Django, Flask,
-FastAPI, Express, Elysia, NestJS, Laravel, CodeIgniter 3, Drupal, Rails, Spring,
-Play, Gin/chi/gorilla, Axum/actix/Rocket, ASP.NET, Vapor.
+**Seventeen frameworks** have route nodes and no navigation: Django, Flask,
+FastAPI, Express, Elysia, NestJS, Laravel, CodeIgniter 3, Drupal, Symfony, Rails,
+Spring, Play, Gin/chi/gorilla, Axum/actix/Rocket, ASP.NET, Vapor.
 
 Be precise about what is missing. `redirect_to`, `HttpResponseRedirect`,
 `res.redirect`, PHP's `redirect()` are **already recognised as `response`
