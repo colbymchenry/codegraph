@@ -61,6 +61,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Objective-C files with syntax errors are now read by the native engine as well, with the same results as before.
 - Solidity files with syntax errors are now read by the native engine as well, with the same results as before.
 - Python, Java, Go, C, Objective-C and Pascal files with syntax errors are now parsed once instead of twice, so projects with many of them, Pascal and Delphi code most of all, index faster.
+- CodeGraph now indexes GDScript and Godot's text scenes and resources, so `codegraph_explore` and `codegraph callers` follow calls through typed receivers, inheritance and autoloads, signals to their handlers, and node paths and scene connections to the scripts they reach. Thanks @cosmicnag, @i-snyder and @tien226anh. (#1218)
 
 ### Fixes
 
