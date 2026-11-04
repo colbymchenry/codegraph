@@ -82,7 +82,7 @@ describe('a character outside the BMP is never split between two parser reads', 
   });
 
   const parse = (language: Language, source: string) => {
-    const tree = parseWithinBudget(getParser(language)!, source, 30_000);
+    const tree = parseWithinBudget(getParser(language)!, source, language, 30_000);
     expect(tree).not.toBeNull();
     return tree!;
   };
@@ -148,7 +148,7 @@ describe('parseWithinBudget reads', () => {
       },
       reset() {},
     } as unknown as Parser;
-    parseWithinBudget(parser, source);
+    parseWithinBudget(parser, source, 'python');
     return reads;
   }
 
@@ -175,7 +175,7 @@ describe('parseWithinBudget reads', () => {
       },
       reset() {},
     } as unknown as Parser;
-    parseWithinBudget(parser, source);
+    parseWithinBudget(parser, source, 'python');
     expect(read!(10)).toBe(source.slice(10));
   });
 });

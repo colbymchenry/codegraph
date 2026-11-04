@@ -1178,7 +1178,7 @@ export class TreeSitterExtractor {
       }
       // Within the file's budget: a parse that never ends (#3274) is cancelled.
       const budgetMs = indexParseBudgetMs(parsed.length);
-      this.tree = parseWithinBudget(parser, parsed, budgetMs);
+      this.tree = parseWithinBudget(parser, parsed, this.language, budgetMs);
       if (!this.tree) {
         throw new ParseTimeoutError(budgetMs);
       }
