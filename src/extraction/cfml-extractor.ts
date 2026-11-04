@@ -228,7 +228,7 @@ export class CfmlExtractor {
 
     // Within the file's budget, as every indexing parse (#3274).
     const budgetMs = indexParseBudgetMs(this.source.length);
-    let tree = parseWithinBudget(parser, this.source, budgetMs);
+    let tree = parseWithinBudget(parser, this.source, 'cfml', budgetMs);
     if (!tree) {
       this.errors.push({
         message: parseTimeoutMessage(budgetMs),
@@ -320,7 +320,7 @@ export class CfmlExtractor {
   private reparseTagText(parser: Parser, budgetMs: number): Tree | null {
     if (this.reparses >= MAX_SCRIPT_REPARSES) return null;
     this.reparses++;
-    return parseWithinBudget(parser, this.tagText, budgetMs);
+    return parseWithinBudget(parser, this.tagText, 'cfml', budgetMs);
   }
 
   /** A walk of a (new) tag tree starts from nothing: what an abandoned walk made is dropped. */
@@ -349,7 +349,7 @@ export class CfmlExtractor {
     const script = getParser('cfscript');
     if (!script) return -1;
     const body = this.source.substring(content.startIndex, content.endIndex);
-    const tree = parseWithinBudget(script, body, indexParseBudgetMs(body.length));
+    const tree = parseWithinBudget(script, body, 'cfscript', indexParseBudgetMs(body.length));
     if (!tree) return -1;
     const ranOver = tree.rootNode.hasError;
     tree.delete();
