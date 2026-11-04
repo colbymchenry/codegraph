@@ -14,6 +14,11 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### New Features
 
+- CodeGraph now indexes **F#** (`.fs`, `.fsx`), so its namespaces, modules, functions, unions, records and classes with their members are searchable, and `codegraph_explore` can trace F# code.
+- A `.fs` file that reads as a GLSL shader or as Forth is left out, so those repositories index as before, and `"extensions": { ".fs": "fsharp" }` in `codegraph.json` treats every `.fs` file as F#.
+- In F#, calls through pipes, operators and qualified names, `inherit`, `interface ... with`, `open` and `#load` now link, so callers, impact and `codegraph_explore` follow F# code across files.
+- In F#, a name now links to what the F# compiler binds it to, following `open`s, the `.fsproj` compile order and `.fsi` signatures, so a same-named function elsewhere no longer draws its calls.
+- In a solution that mixes C# or Razor with F#, a name written in C# or Razor now reaches the F# module, type or member it means, so `codegraph callers` on F# code lists its C# and Razor callers too.
 - Nix files now parse in the native Rust engine, so indexing Nix projects such as nixpkgs and NixOS configurations is faster.
 - Visual Basic .NET now parses in the native Rust engine, so indexing VB.NET projects is faster.
 - Terraform and OpenTofu files now parse in the native Rust engine, so indexing infrastructure projects is faster.
