@@ -944,6 +944,7 @@ export class TreeSitterExtractor {
   }
 
   private filePath: string;
+  private projectRoot: string | undefined;
   private language: Language;
   private source: string;
   private tree: Tree | null = null;
@@ -1079,9 +1080,10 @@ export class TreeSitterExtractor {
     filePath: string,
     source: string,
     language?: Language,
-    options?: { sourceIsPreParsed?: boolean; sourceAsWritten?: string }
+    options?: { sourceIsPreParsed?: boolean; sourceAsWritten?: string; projectRoot?: string }
   ) {
     this.filePath = filePath;
+    this.projectRoot = options?.projectRoot;
     this.source = source;
     this.language = language || detectLanguage(filePath, source);
     this.extractor = EXTRACTORS[this.language] || null;
@@ -2434,6 +2436,7 @@ export class TreeSitterExtractor {
       pushScope: (nodeId) => self.nodeStack.push(nodeId),
       popScope: () => self.nodeStack.pop(),
       get filePath() { return self.filePath; },
+      get projectRoot() { return self.projectRoot; },
       get source() { return self.source; },
       get nodeStack() { return self.nodeStack; },
       get nodes() { return self.nodes; },
@@ -8311,16 +8314,17 @@ export class TreeSitterExtractor {
       } else if (this.language === 'kotlin' && nodeType === 'infix_expression') {
         this.extractKotlinInfixCall(node);
       } else if (this.extractor!.extractBareCall) {
-        const calleeName = this.extractor!.extractBareCall(node, this.source);
-        if (calleeName && this.nodeStack.length > 0) {
+        const bare = this.extractor!.extractBareCall(node, this.source);
+        const call = typeof bare === 'string' ? { name: bare, at: node } : bare;
+        if (call && call.name && this.nodeStack.length > 0) {
           const callerId = this.nodeStack[this.nodeStack.length - 1];
           if (callerId) {
             this.unresolvedReferences.push({
               fromNodeId: callerId,
-              referenceName: calleeName,
+              referenceName: call.name,
               referenceKind: 'calls',
-              line: node.startPosition.row + 1,
-              column: node.startPosition.column,
+              line: call.at.startPosition.row + 1,
+              column: call.at.startPosition.column,
             });
           }
         }
@@ -11003,7 +11007,7 @@ class ParseTimeoutError extends Error {
  * language and null when not routed or available or on a kernel error, and
  * by the wasm TreeSitterExtractor otherwise, the fallback either way.
  */
-function extractWithGrammar(filePath: string, source: string, language: Language): ExtractionResult {
+function extractWithGrammar(filePath: string, source: string, language: Language, projectRoot?: string): ExtractionResult {
   const kernelResult = tryKernelExtract(filePath, source, language);
   if (kernelResult) return kernelResult;
   // A kernel-deferred file already paid the (offset-preserving) preParse
@@ -11013,7 +11017,7 @@ function extractWithGrammar(filePath: string, source: string, language: Language
     filePath,
     deferredPre ?? source,
     language,
-    deferredPre != null ? { sourceIsPreParsed: true, sourceAsWritten: source } : undefined
+    deferredPre != null ? { sourceIsPreParsed: true, sourceAsWritten: source, projectRoot } : { projectRoot }
   );
   return extractor.extract();
 }
@@ -11029,7 +11033,8 @@ export function extractFromSource(
   filePath: string,
   source: string,
   language?: Language,
-  frameworkNames?: string[]
+  frameworkNames?: string[],
+  projectRoot?: string
 ): ExtractionResult {
   const detectedLanguage = language || detectLanguage(filePath, source);
   const fileExtension = path.extname(filePath).toLowerCase();
@@ -11093,9 +11098,9 @@ export function extractFromSource(
     // in it, and it is read as Objective-C alone, like a `.m` file.
     const objcpp =
       detectedLanguage === 'objc' && fileExtension === '.mm' && isGrammarLoaded('cpp')
-        ? extractObjcpp(filePath, source, (text, language) => extractWithGrammar(filePath, text, language))
+        ? extractObjcpp(filePath, source, (text, language) => extractWithGrammar(filePath, text, language, projectRoot))
         : null;
-    result = objcpp ?? extractWithGrammar(filePath, source, detectedLanguage);
+    result = objcpp ?? extractWithGrammar(filePath, source, detectedLanguage, projectRoot);
     // C++ methods the file's own macros define, read from the original source
     // after either extractor so both mint them (cpp-macro-methods.ts).
     if (detectedLanguage === 'cpp') {
