@@ -64,6 +64,11 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Solidity files with syntax errors are now read by the native engine as well, with the same results as before.
 - Python, Java, Go, C, Objective-C and Pascal files with syntax errors are now parsed once instead of twice, so projects with many of them, Pascal and Delphi code most of all, index faster.
 
+### New Features
+
+- QML, the declarative language used with the Qt framework, is now indexed, including component structure, module imports and flows from QML handlers into C++ through Qt signals, slots, invokable methods and properties.
+- Qt macros in C++ files no longer disturb the parser: source positions stay exact, comments and string literals are untouched, and QML objects, bindings and multi-line functions keep their place in the component hierarchy with their full bodies.
+
 ### Fixes
 
 - ColdFusion tag names with adjacent expressions now show changed calls in the closing tag without repeating matching calls.
