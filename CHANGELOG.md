@@ -12,6 +12,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixes
+
+- In TypeScript, an arrow function assigned to a `const` written with a function type, like `const onChange: OnChange = ({ scene }) => …`, now gives its parameters, destructured ones included, the types that function type declares, so a method call on them links to the right class instead of one picked by name; re-index TypeScript projects after upgrading (#3443).
 
 ## [1.6.5] - 2026-11-28
 

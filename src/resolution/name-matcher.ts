@@ -27129,15 +27129,25 @@ function jsReceiverCandidates(filePath: string, language: Language, context: Res
   // A function at `fnStart` with parameters in source[open..close], when a
   // call by a bare name the file imports or declares takes it: its untyped
   // ones. The call is read only for a list with one not yet found.
+  // A function a `const` written with a type is the value of
+  // (jsTypedArrowParameterReading) types every name its list binds,
+  // destructured ones too: all its words are kept.
   const add = (fnStart: number, open: number, close: number): void => {
     let found: string[] | undefined;
-    for (const part of source.slice(open + 1, close).split(',')) {
-      const m = /^\s*([A-Za-z_$][\w$]*)\s*\??\s*$/.exec(part);
-      if (m) (found ??= []).push(m[1]!);
+    const typedConst = jsTypedConstType(source, fnStart) !== null;
+    if (typedConst) {
+      for (const m of source.slice(open + 1, close).matchAll(/[A-Za-z_$][\w$]*/g)) (found ??= []).push(m[0]);
+    } else {
+      for (const part of source.slice(open + 1, close).split(',')) {
+        const m = /^\s*([A-Za-z_$][\w$]*)\s*\??\s*$/.exec(part);
+        if (m) (found ??= []).push(m[1]!);
+      }
     }
     if (!found || found.every((n) => names.has(n))) return;
-    const call = jsCallbackCall(source, fnStart);
-    if (!call || !callees.has(call.callee)) return;
+    if (!typedConst) {
+      const call = jsCallbackCall(source, fnStart);
+      if (!call || !callees.has(call.callee)) return;
+    }
     for (const n of found) names.add(n);
   };
   const asyncBefore = (at: number): number => {
@@ -27205,7 +27215,7 @@ function jsReceiverReadElsewhere(name: string, ref: UnresolvedRef, context: Reso
   if (site.elsewhere === undefined) {
     const read = site.kind === 'declaration'
       ? (candidates.calls.has(name) ? jsCallResultReading(name, site, file, ref, context) : null)
-      : (param ? jsCallbackParameterReading(name, site, file, ref, context) : null);
+      : (param ? jsCallbackParameterReading(name, site, file, ref, context) ?? jsTypedArrowParameterReading(name, site, file, ref, context) : null);
     site.elsewhere = read;
   }
   // An assignment between the binding and the call gives the receiver what it assigns, which this doesn't read.
@@ -27319,6 +27329,186 @@ function jsCallbackParameterReading(
       from: callee.filePath === ref.filePath ? [] : [callee.filePath],
     },
     from: body,
+  };
+}
+
+/**
+ * The type a `const`/`let`/`var` is written with when the JS/TS function
+ * starting at `fnStart` is its whole value, `const f: OnScene = (scene) =>`:
+ * `OnScene`, as written up to the `=`. Null for any other function: an
+ * argument, a default, a member, or a declaration written with no type.
+ */
+function jsTypedConstType(code: string, fnStart: number): string | null {
+  const eq = jsPrevNonSpace(code, fnStart);
+  if (code[eq] !== '=' || /[=!<>+\-*/%&|^?]/.test(code[eq - 1] ?? '')) return null;
+  // A function type's `=>` is the only `=` the type may hold.
+  const m = /(?:^|[^\w$.])(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*:\s*((?:[^;=]|=>)+?)\s*$/.exec(code.slice(Math.max(0, eq - 2000), eq));
+  return m ? m[1]! : null;
+}
+
+/** The text a TS type alias stands for, past its own `=`, comments dropped, or null when it can't be read. */
+function tsAliasValueText(alias: Node, context: ResolutionContext): string | null {
+  const lines = (context.getFileLines?.(alias.filePath) ?? context.readFile(alias.filePath)?.split(/\r?\n/) ?? [])
+    .slice(alias.startLine - 1, alias.endLine);
+  if (lines.length === 0) return null;
+  lines[lines.length - 1] = lines[lines.length - 1]!.slice(0, alias.endColumn);
+  const text = stripCommentsForRegex(lines.join('\n').slice(alias.startColumn), 'typescript');
+  // Past the `=` outside every `<…>`: a type parameter may have a default, `type T<A = string> = …`.
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === '<') depth++;
+    else if (ch === '>' && text[i - 1] !== '=') depth--;
+    else if (depth === 0 && ch === '=' && text[i + 1] !== '>') return text.slice(i + 1).replace(/;\s*$/, '').trim() || null;
+    if (depth < 0) return null;
+  }
+  return null;
+}
+
+/** The one TS type alias named `name` a JS/TS file declares, or the one its import of the name leads to; null for anything else. */
+function tsTypeAliasNamed(name: string, at: number, file: JsScopeFile, ref: UnresolvedRef, context: ResolutionContext): Node | null {
+  const own = (context.getNodesInFileNamed?.(ref.filePath, name) ?? context.getNodesInFile(ref.filePath))
+    .filter((n) => n.name === name && n.kind === 'type_alias');
+  if (own.length > 0) return own.length === 1 ? own[0]! : null;
+  if (!(context.getImportMappings?.(ref.filePath, ref.language) ?? []).some((m) => m.localName === name)) return null;
+  const line = jsLineOf(file, at);
+  const resolved = context.resolveImport?.({ ...ref, referenceName: name, referenceKind: 'references', line, column: at - file.lineStarts[line - 1]! });
+  const node = resolved ? context.getNodeById?.(resolved.targetNodeId) : undefined;
+  return node && node.kind === 'type_alias' && ESM_FAMILY.has(node.language) ? node : null;
+}
+
+/**
+ * The type an object type literal (`{ scene: Scene; value: number }`) gives
+ * its property `name`, as written, or null when it gives none: no such
+ * property, a method, or a text that is no object type.
+ */
+function tsObjectTypeMember(type: string, name: string): string | null {
+  const text = type.trim();
+  if (!text.startsWith('{')) return null;
+  const close = jsCloseOf(text, 0);
+  if (close !== text.length - 1) return null;
+  let depth = 0;
+  let from = 1;
+  const body = text.slice(0, close);
+  for (let i = 1; i <= body.length; i++) {
+    const c = body[i];
+    if (c === '(' || c === '[' || c === '{' || c === '<') depth++;
+    else if (c === ')' || c === ']' || c === '}' || (c === '>' && body[i - 1] !== '=')) depth--;
+    else if (i === body.length || (depth === 0 && (c === ';' || c === ',' || c === '\n'))) {
+      const member = new RegExp(`^(?:readonly\\s+)?${escapeRegExp(name)}\\s*\\??\\s*:([\\s\\S]*)$`).exec(body.slice(from, i).trim());
+      if (member) return member[1]!.trim() || null;
+      from = i + 1;
+    }
+  }
+  return null;
+}
+
+/** The innermost `(`, `[` or `{` that is open at `at` in `code`, or -1 (a statement's `;` ends the search). */
+function jsInnermostOpener(code: string, at: number): number {
+  let depth = 0;
+  for (let i = at - 1; i >= 0 && at - i <= 2000; i--) {
+    const c = code[i];
+    if (c === ')' || c === ']' || c === '}') depth++;
+    else if (c === '(' || c === '[' || c === '{') {
+      if (depth === 0) return i;
+      depth--;
+    } else if (c === ';' && depth === 0) return -1;
+  }
+  return -1;
+}
+
+/**
+ * A TS arrow's or function expression's own parameter with no type written,
+ * as the checker types it from the function type of the `const` the function
+ * is the value of (#3443): `const f: OnScene = (scene) => …` with `type
+ * OnScene = (scene: Scene) => void`, or a property of a destructured
+ * parameter, `const g: OnChange = ({ scene }) => …` with `type OnChange =
+ * (props: { scene: Scene }) => void`. The type is an alias the file declares
+ * or imports (read in the alias's file), generic or not, or a function type
+ * written in place. Read only where that is exact: the parameter at the same
+ * position, a destructured property written alone (no rename, no default),
+ * the alias's own type parameters naming nothing; anything else reads as
+ * nothing and the receiver is read as before.
+ */
+function jsTypedArrowParameterReading(
+  name: string, site: JsBindingSite, file: JsScopeFile, ref: UnresolvedRef, context: ResolutionContext,
+): { read: JsReadElsewhere; from: number } | null {
+  const { code } = file;
+  let list: number;
+  let close: number;
+  let position: number;
+  let fnStart: number;
+  let destructured = false;
+  if (site.kind === 'other' && code.startsWith(name, site.at) && /^\s*=>/.test(code.slice(site.at + name.length, site.at + name.length + 40))) {
+    // A lone arrow parameter, `scene => …`.
+    const lead = jsWordEndingAt(code, jsPrevNonSpace(code, site.at));
+    fnStart = lead.word === 'async' && code[jsPrevNonSpace(code, lead.start)] !== '.' ? lead.start : site.at;
+    list = site.at - 1;
+    close = site.at + name.length;
+    position = 0;
+  } else {
+    let opener = site.kind === 'parameter' || site.kind === 'other' ? jsInnermostOpener(code, site.at) : -1;
+    if (opener < 0) return null;
+    if (code[opener] === '{') {
+      // A property of a destructured parameter, written alone: `{ a, scene, b }`.
+      const braceClose = jsCloseOf(code, opener);
+      const props = braceClose < site.at ? null : tsTopLevelParts(code.slice(opener + 1, braceClose));
+      if (!props || !props.includes(name)) return null;
+      destructured = true;
+      const brace = opener;
+      opener = jsInnermostOpener(code, brace);
+      if (opener < 0 || code[opener] !== '(') return null;
+      list = opener;
+      close = jsCloseOf(code, list);
+      if (close < braceClose) return null;
+      const params = tsTopLevelParts(code.slice(list + 1, close));
+      // The pattern alone: no type after it (a written type is the annotation's reading), no default.
+      position = params ? params.indexOf(code.slice(brace, braceClose + 1).trim()) : -1;
+    } else {
+      if (code[opener] !== '(') return null;
+      list = opener;
+      close = jsCloseOf(code, list);
+      if (close < site.at) return null;
+      const params = tsTopLevelParts(code.slice(list + 1, close));
+      position = params ? params.findIndex((p) => p === name || p === `${name}?`) : -1;
+      if (position >= 0 && params!.slice(0, position).some((p) => p.startsWith('...') || /^this\s*[?:]/.test(p))) return null;
+    }
+    if (position < 0) return null;
+    fnStart = jsFunctionExpressionStart(code, list, close);
+    if (fnStart < 0) return null;
+  }
+  const written = jsTypedConstType(code, fnStart);
+  if (!written) return null;
+  let alias: Node | null = null;
+  let fnType = written;
+  if (!written.startsWith('(')) {
+    const head = /^([A-Za-z_$][\w$]*)\s*(?:<[\s\S]*>)?$/.exec(written)?.[1];
+    alias = head ? tsTypeAliasNamed(head, fnStart, file, ref, context) : null;
+    const value = alias ? tsAliasValueText(alias, context) : null;
+    if (!value) return null;
+    fnType = value;
+  }
+  const inner = tsFunctionTypeParameters(fnType);
+  if (!inner || position >= inner.length || inner.slice(0, position + 1).some((p) => p.startsWith('...'))) return null;
+  const declared = tsParameterType(inner[position]!);
+  const type = declared && destructured ? tsObjectTypeMember(declared, name) : declared;
+  const raw = type && !tsHidesMembers(type, context) ? new RegExp(`^${TS_ANNOTATED_TYPE}`).exec(type)?.[1] : undefined;
+  // An array or an indexed type is read through the call's file's names (matchMethodCall), not the alias's.
+  if (!raw || raw.endsWith(']') || !tsOneType(type!, raw)) return null;
+  if (alias && tsClassTypeParameter(alias, raw.split(/[.<\s]/)[0]!, context)) return null;
+  const resolvedType = normalizeInferredTypeName(raw);
+  if (!resolvedType) return null;
+  return {
+    read: {
+      type: resolvedType,
+      raw,
+      line: alias?.startLine ?? jsLineOf(file, fnStart),
+      file: alias?.filePath ?? ref.filePath,
+      language: alias?.language ?? ref.language,
+      bound: jsLineOf(file, site.at),
+      from: alias && alias.filePath !== ref.filePath ? [alias.filePath] : [],
+    },
+    from: close + 1,
   };
 }
 
