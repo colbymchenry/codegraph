@@ -27339,11 +27339,30 @@ function jsCallbackParameterReading(
  * argument, a default, a member, or a declaration written with no type.
  */
 function jsTypedConstType(code: string, fnStart: number): string | null {
-  const eq = jsPrevNonSpace(code, fnStart);
+  let eq = jsPrevNonSpace(code, fnStart);
+  // Past a block comment between the `=` and the function (raw text keeps it; the scope file blanks it).
+  while (eq > 0 && code[eq] === '/' && code[eq - 1] === '*') {
+    const open = code.lastIndexOf('/*', eq - 2);
+    if (open < 0) return null;
+    eq = jsPrevNonSpace(code, open);
+  }
   if (code[eq] !== '=' || /[=!<>+\-*/%&|^?]/.test(code[eq - 1] ?? '')) return null;
   // A function type's `=>` is the only `=` the type may hold.
   const m = /(?:^|[^\w$.])(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*:\s*((?:[^;=]|=>)+?)\s*$/.exec(code.slice(Math.max(0, eq - 2000), eq));
-  return m ? m[1]! : null;
+  const type = m?.[1];
+  if (!type) return null;
+  // The type of this declarator alone: no top-level `,` (another declarator
+  // before this one), nor a line that starts another statement — code with
+  // no semicolons lets `let done: (r: R) => void` run on into the next line.
+  if ((tsTopLevelParts(type)?.length ?? 0) !== 1) return null;
+  let depth = 0;
+  for (let i = 0; i < type.length; i++) {
+    const c = type[i];
+    if (c === '(' || c === '[' || c === '{' || c === '<') depth++;
+    else if (c === ')' || c === ']' || c === '}' || (c === '>' && type[i - 1] !== '=')) depth--;
+    else if (c === '\n' && depth === 0 && /^\s*(?:export|const|let|var|function|class|import|type|interface|enum|declare)\b/.test(type.slice(i + 1))) return null;
+  }
+  return type;
 }
 
 /** The text a TS type alias stands for, past its own `=`, comments dropped, or null when it can't be read. */
@@ -27359,7 +27378,11 @@ function tsAliasValueText(alias: Node, context: ResolutionContext): string | nul
     const ch = text[i]!;
     if (ch === '<') depth++;
     else if (ch === '>' && text[i - 1] !== '=') depth--;
-    else if (depth === 0 && ch === '=' && text[i + 1] !== '>') return text.slice(i + 1).replace(/;\s*$/, '').trim() || null;
+    else if (depth === 0 && ch === '=' && text[i + 1] !== '>') {
+      // A string literal type's text is blanked, so a `,` or `|` inside one splits nothing.
+      return text.slice(i + 1).replace(/;\s*$/, '').trim()
+        .replace(/'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"/g, (q) => q[0] + ' '.repeat(q.length - 2) + q[0]) || null;
+    }
     if (depth < 0) return null;
   }
   return null;
@@ -27394,13 +27417,21 @@ function tsObjectTypeMember(type: string, name: string): string | null {
     const c = body[i];
     if (c === '(' || c === '[' || c === '{' || c === '<') depth++;
     else if (c === ')' || c === ']' || c === '}' || (c === '>' && body[i - 1] !== '=')) depth--;
-    else if (i === body.length || (depth === 0 && (c === ';' || c === ',' || c === '\n'))) {
+    else if (i === body.length || (depth === 0 && (c === ';' || c === ',' ||
+      // A line break ends a member unless a `|` or `&` carries the type on.
+      (c === '\n' && !/[|&]\s*$/.test(body.slice(from, i)) && !/^\s*[|&]/.test(body.slice(i + 1)))))) {
       const member = new RegExp(`^(?:readonly\\s+)?${escapeRegExp(name)}\\s*\\??\\s*:([\\s\\S]*)$`).exec(body.slice(from, i).trim());
       if (member) return member[1]!.trim() || null;
       from = i + 1;
     }
   }
   return null;
+}
+
+/** A parameter list's top-level parts past a leading `this` parameter, which takes no position (tsTopLevelParts). */
+function jsPositionalParameters(list: string): string[] | null {
+  const parts = tsTopLevelParts(list);
+  return parts && /^this\s*[?:]/.test(parts[0] ?? '') ? parts.slice(1) : parts;
 }
 
 /** The innermost `(`, `[` or `{` that is open at `at` in `code`, or -1 (a statement's `;` ends the search). */
@@ -27425,7 +27456,8 @@ function jsInnermostOpener(code: string, at: number): number {
  * parameter, `const g: OnChange = ({ scene }) => …` with `type OnChange =
  * (props: { scene: Scene }) => void`. The type is an alias the file declares
  * or imports (read in the alias's file), generic or not, or a function type
- * written in place. Read only where that is exact: the parameter at the same
+ * written in place; a destructured property only where that function type
+ * writes its parameter's object type in place (not through a named type). Read only where that is exact: the parameter at the same
  * position, a destructured property written alone (no rename, no default),
  * the alias's own type parameters naming nothing; anything else reads as
  * nothing and the receiver is read as before.
@@ -27461,17 +27493,18 @@ function jsTypedArrowParameterReading(
       list = opener;
       close = jsCloseOf(code, list);
       if (close < braceClose) return null;
-      const params = tsTopLevelParts(code.slice(list + 1, close));
+      const params = jsPositionalParameters(code.slice(list + 1, close));
       // The pattern alone: no type after it (a written type is the annotation's reading), no default.
       position = params ? params.indexOf(code.slice(brace, braceClose + 1).trim()) : -1;
+      if (position >= 0 && params!.slice(0, position).some((p) => p.startsWith('...'))) return null;
     } else {
       if (code[opener] !== '(') return null;
       list = opener;
       close = jsCloseOf(code, list);
       if (close < site.at) return null;
-      const params = tsTopLevelParts(code.slice(list + 1, close));
+      const params = jsPositionalParameters(code.slice(list + 1, close));
       position = params ? params.findIndex((p) => p === name || p === `${name}?`) : -1;
-      if (position >= 0 && params!.slice(0, position).some((p) => p.startsWith('...') || /^this\s*[?:]/.test(p))) return null;
+      if (position >= 0 && params!.slice(0, position).some((p) => p.startsWith('...'))) return null;
     }
     if (position < 0) return null;
     fnStart = jsFunctionExpressionStart(code, list, close);
@@ -27488,7 +27521,8 @@ function jsTypedArrowParameterReading(
     if (!value) return null;
     fnType = value;
   }
-  const inner = tsFunctionTypeParameters(fnType);
+  const listed = tsFunctionTypeParameters(fnType);
+  const inner = listed && /^this\s*[?:]/.test(listed[0] ?? '') ? listed.slice(1) : listed;
   if (!inner || position >= inner.length || inner.slice(0, position + 1).some((p) => p.startsWith('...'))) return null;
   const declared = tsParameterType(inner[position]!);
   const type = declared && destructured ? tsObjectTypeMember(declared, name) : declared;
@@ -35361,25 +35395,19 @@ function tsMethodOwnerIsSubtype(method: Node, type: Node, at: UnresolvedRef, con
  * (a union of two types, an object type, a function type, `Bridge[]`).
  */
 function tsAliasValueName(alias: Node, context: ResolutionContext): string | null {
-  const lines = (context.getFileLines?.(alias.filePath) ?? context.readFile(alias.filePath)?.split(/\r?\n/) ?? [])
-    .slice(alias.startLine - 1, alias.endLine);
-  if (lines.length === 0) return null;
-  lines[lines.length - 1] = lines[lines.length - 1]!.slice(0, alias.endColumn);
-  const text = stripCommentsForRegex(lines.join('\n').slice(alias.startColumn), 'typescript');
-  // What is outside every `<…>`, past the `=` of the declaration itself: a
-  // type parameter may have a default of its own, `type T<A = string> = …`.
+  const text = tsAliasValueText(alias, context);
+  if (text === null) return null;
+  // What is outside every `<…>` of the value.
   let depth = 0;
-  let value: string | null = null;
+  let value = '';
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!;
     if (ch === '<') depth++;
     else if (ch === '>' && text[i - 1] !== '=') depth--;
-    else if (depth > 0) continue;
-    else if (value !== null) value += ch;
-    else if (ch === '=' && text[i + 1] !== '>') value = '';
+    else if (depth === 0) value += ch;
     if (depth < 0) return null;
   }
-  const parts = value?.replace(/;\s*$/, '').split('|').map((p) => p.trim()).filter((p) => p !== '' && p !== 'null' && p !== 'undefined') ?? [];
+  const parts = value.split('|').map((p) => p.trim()).filter((p) => p !== '' && p !== 'null' && p !== 'undefined');
   const name = parts.length === 1 ? parts[0]!.replace(/^\?\s*/, '') : '';
   return /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(name) ? name : null;
 }

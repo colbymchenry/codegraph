@@ -176,6 +176,102 @@ export const h: Cb<Scene> = ({ scene }) => {
     }
   });
 
+  // Three classes with a `go`, so a call nothing types links nothing by name.
+  const ABG = `export class Alpha { go(): void {} }
+export class Beta { go(): void {} }
+export class Gamma { go(): void {} }
+`;
+
+  it("skips a `this` parameter on either side, as positions don't count it", async () => {
+    const { cg } = await indexed({
+      'src/abg.ts': ABG,
+      'src/use.ts': `import { Alpha, Beta } from './abg';
+type H = (this: Window, x: Alpha, y: Beta) => void;
+export const h: H = (x, y) => {
+  y.go();
+};
+type F = (p: { s: Alpha }, q: { s: Beta }) => void;
+export const f: F = function (this: Window, { s }) {
+  s.go();
+};
+`,
+    });
+    try {
+      const calls = callsFrom(cg, 'src/use.ts');
+      expect(calls).toContain('h -> abg.ts:Beta::go');
+      expect(calls).not.toContain('h -> abg.ts:Alpha::go');
+      expect(calls).toContain('f -> abg.ts:Alpha::go');
+      expect(calls).not.toContain('f -> abg.ts:Beta::go');
+    } finally {
+      cg.close();
+    }
+  });
+
+  it('reads only the declaration the function is the value of (no semicolons)', async () => {
+    const { cg } = await indexed({
+      'src/abg.ts': ABG,
+      'src/use.ts': `import { Alpha } from './abg'
+let done: (r: Alpha) => void
+export const handler = (r) => {
+  r.go()
+}
+`,
+    });
+    try {
+      expect(callsFrom(cg, 'src/use.ts')).not.toContain('handler -> abg.ts:Alpha::go');
+    } finally {
+      cg.close();
+    }
+  });
+
+  it('reads a member type written over several lines whole', async () => {
+    const { cg } = await indexed({
+      'src/abg.ts': ABG,
+      'src/use.ts': `import { Alpha, Beta } from './abg';
+type H = (p: {
+  s: Alpha
+    | Beta
+  t: Alpha |
+    Beta
+}) => void;
+export const h: H = ({ s, t }) => {
+  s.go();
+  t.go();
+};
+`,
+    });
+    try {
+      // \`Alpha | Beta\` is no one type: the reading gives nothing.
+      expect(callsFrom(cg, 'src/use.ts').filter((c) => c.startsWith('h -> '))).toEqual([]);
+    } finally {
+      cg.close();
+    }
+  });
+
+  it('reads past a comment before the arrow, and a comma inside a string literal type', async () => {
+    const { cg } = await indexed({
+      'src/abg.ts': ABG,
+      'src/use.ts': `import { Alpha, Beta, Gamma } from './abg';
+type OnAlpha = (a: Alpha) => void;
+export const commented: OnAlpha = /* handler */ (a) => {
+  a.go();
+};
+type F = (a: 'x,y', b: Beta, c: Gamma) => void;
+export const quoted: F = (a, b, c) => {
+  c.go();
+};
+`,
+    });
+    try {
+      const calls = callsFrom(cg, 'src/use.ts');
+      expect(calls).toContain('commented -> abg.ts:Alpha::go');
+      expect(calls).toContain('quoted -> abg.ts:Gamma::go');
+      expect(calls).not.toContain('quoted -> abg.ts:Beta::go');
+    } finally {
+      cg.close();
+    }
+  });
+
   it('follows the alias after a sync of its file', async () => {
     const { cg, root } = await indexed({
       'src/scene.ts': SCENE_TS,
