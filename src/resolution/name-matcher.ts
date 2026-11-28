@@ -27340,27 +27340,49 @@ function jsCallbackParameterReading(
  */
 function jsTypedConstType(code: string, fnStart: number): string | null {
   let eq = jsPrevNonSpace(code, fnStart);
-  // Past a block comment between the `=` and the function (raw text keeps it; the scope file blanks it).
-  while (eq > 0 && code[eq] === '/' && code[eq - 1] === '*') {
-    const open = code.lastIndexOf('/*', eq - 2);
-    if (open < 0) return null;
-    eq = jsPrevNonSpace(code, open);
+  // Past block or line comments between the `=` and the function (raw text keeps them; the scope file blanks them).
+  while (eq >= 0 && code[eq] !== '=') {
+    if (eq > 0 && code[eq] === '/' && code[eq - 1] === '*') {
+      const open = code.lastIndexOf('/*', eq - 2);
+      if (open < 0) return null;
+      eq = jsPrevNonSpace(code, open);
+      continue;
+    }
+    const lineStart = code.lastIndexOf('\n', eq) + 1;
+    const lineComment = code.indexOf('//', lineStart);
+    if (lineComment >= 0 && lineComment <= eq) {
+      eq = jsPrevNonSpace(code, lineComment);
+      continue;
+    }
+    break;
   }
   if (code[eq] !== '=' || /[=!<>+\-*/%&|^?]/.test(code[eq - 1] ?? '')) return null;
-  // A function type's `=>` is the only `=` the type may hold.
-  const m = /(?:^|[^\w$.])(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*:\s*((?:[^;=]|=>)+?)\s*$/.exec(code.slice(Math.max(0, eq - 2000), eq));
-  const type = m?.[1];
+  // A function type's `=>` is the only `=` the type may hold. Match the nearest
+  // declarator so an earlier uninitialized `let x: number` without `;` cannot
+  // hide `const onChange: OnChange = ...` below it.
+  const slice = code.slice(Math.max(0, eq - 2000), eq);
+  let lastDeclEnd = -1;
+  const declRe = /(?:^|[^\w$.])(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*:\s*/g;
+  for (let dm = declRe.exec(slice); dm; dm = declRe.exec(slice)) {
+    lastDeclEnd = dm.index + dm[0].length;
+  }
+  if (lastDeclEnd < 0) return null;
+  const tail = slice.slice(lastDeclEnd);
+  if (!/^(?:[^;=]|=>)+\s*$/.test(tail)) return null;
+  const type = tail.trim();
   if (!type) return null;
   // The type of this declarator alone: no top-level `,` (another declarator
-  // before this one), nor a line that starts another statement — code with
-  // no semicolons lets `let done: (r: R) => void` run on into the next line.
+  // before this one), nor a depth-0 newline where neither side continues a type
+  // — semicolon-free code lets `let done: (r: R) => void` run into `this.cb =`.
   if ((tsTopLevelParts(type)?.length ?? 0) !== 1) return null;
   let depth = 0;
   for (let i = 0; i < type.length; i++) {
     const c = type[i];
     if (c === '(' || c === '[' || c === '{' || c === '<') depth++;
     else if (c === ')' || c === ']' || c === '}' || (c === '>' && type[i - 1] !== '=')) depth--;
-    else if (c === '\n' && depth === 0 && /^\s*(?:export|const|let|var|function|class|import|type|interface|enum|declare)\b/.test(type.slice(i + 1))) return null;
+    else if (c === '\n' && depth === 0 &&
+      !/(?:[|&?:,<([{]|=>)\s*$/.test(type.slice(0, i)) &&
+      !/^\s*(?:[|&?:.\[]|=>)/.test(type.slice(i + 1, i + 40))) return null;
   }
   return type;
 }
@@ -27379,9 +27401,9 @@ function tsAliasValueText(alias: Node, context: ResolutionContext): string | nul
     if (ch === '<') depth++;
     else if (ch === '>' && text[i - 1] !== '=') depth--;
     else if (depth === 0 && ch === '=' && text[i + 1] !== '>') {
-      // A string literal type's text is blanked, so a `,` or `|` inside one splits nothing.
+      // A string or template literal type's text is blanked, so a `,` or `|` inside one splits nothing.
       return text.slice(i + 1).replace(/;\s*$/, '').trim()
-        .replace(/'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"/g, (q) => q[0] + ' '.repeat(q.length - 2) + q[0]) || null;
+        .replace(/'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\\n]|\\.)*`/g, (q) => q[0] + ' '.repeat(q.length - 2) + q[0]) || null;
     }
     if (depth < 0) return null;
   }
@@ -27413,14 +27435,15 @@ function tsObjectTypeMember(type: string, name: string): string | null {
   let depth = 0;
   let from = 1;
   const body = text.slice(0, close);
+  const propRe = new RegExp(`^(?:readonly\\s+)?${escapeRegExp(name)}\\s*\\??\\s*:([\\s\\S]*)$`);
   for (let i = 1; i <= body.length; i++) {
     const c = body[i];
     if (c === '(' || c === '[' || c === '{' || c === '<') depth++;
     else if (c === ')' || c === ']' || c === '}' || (c === '>' && body[i - 1] !== '=')) depth--;
     else if (i === body.length || (depth === 0 && (c === ';' || c === ',' ||
       // A line break ends a member unless a `|` or `&` carries the type on.
-      (c === '\n' && !/[|&]\s*$/.test(body.slice(from, i)) && !/^\s*[|&]/.test(body.slice(i + 1)))))) {
-      const member = new RegExp(`^(?:readonly\\s+)?${escapeRegExp(name)}\\s*\\??\\s*:([\\s\\S]*)$`).exec(body.slice(from, i).trim());
+      (c === '\n' && !/[|&]\s*$/.test(body.slice(from, i)) && !/^\s*[|&]/.test(body.slice(i + 1, i + 40)))))) {
+      const member = propRe.exec(body.slice(from, i).trim());
       if (member) return member[1]!.trim() || null;
       from = i + 1;
     }
@@ -27515,7 +27538,23 @@ function jsTypedArrowParameterReading(
   let alias: Node | null = null;
   let fnType = written;
   if (!written.startsWith('(')) {
-    const head = /^([A-Za-z_$][\w$]*)\s*(?:<[\s\S]*>)?$/.exec(written)?.[1];
+    const headMatch = /^([A-Za-z_$][\w$]*)\s*(?:(<)|$)/.exec(written);
+    let head: string | undefined;
+    if (headMatch) {
+      if (!headMatch[2]) {
+        head = headMatch[1];
+      } else {
+        let depth = 0;
+        for (let i = headMatch[0].length - 1; i < written.length; i++) {
+          const c = written[i];
+          if (c === '<') depth++;
+          else if (c === '>' && written[i - 1] !== '=' && --depth === 0) {
+            if (i === written.length - 1) head = headMatch[1];
+            break;
+          }
+        }
+      }
+    }
     alias = head ? tsTypeAliasNamed(head, fnStart, file, ref, context) : null;
     const value = alias ? tsAliasValueText(alias, context) : null;
     if (!value) return null;

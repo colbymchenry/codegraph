@@ -210,15 +210,46 @@ export const f: F = function (this: Window, { s }) {
   it('reads only the declaration the function is the value of (no semicolons)', async () => {
     const { cg } = await indexed({
       'src/abg.ts': ABG,
-      'src/use.ts': `import { Alpha } from './abg'
-let done: (r: Alpha) => void
+      'src/use.ts': `import { Alpha, Beta } from './abg'
+type OnBeta = (b: Beta) => void
+let done: (x: Alpha) => void
 export const handler = (r) => {
   r.go()
+}
+export const box = { onClick: null as unknown }
+let fallback: (x: Alpha) => void
+box.onClick = (r) => {
+  r.go()
+}
+let count: number
+export const kept: OnBeta = (b) => {
+  b.go()
 }
 `,
     });
     try {
-      expect(callsFrom(cg, 'src/use.ts')).not.toContain('handler -> abg.ts:Alpha::go');
+      const calls = callsFrom(cg, 'src/use.ts');
+      expect(calls).not.toContain('handler -> abg.ts:Alpha::go');
+      expect(calls.filter((c) => c.endsWith('Alpha::go'))).toEqual([]);
+      expect(calls).toContain('kept -> abg.ts:Beta::go');
+    } finally {
+      cg.close();
+    }
+  });
+
+  it('reads nothing for a union or intersection of generic aliases', async () => {
+    const { cg } = await indexed({
+      'src/abg.ts': ABG,
+      'src/use.ts': `import { Alpha, Beta } from './abg';
+type OnAlpha<T> = (a: Alpha, x: T) => void;
+type OnBeta<T> = (a: Beta, x: T) => void;
+export const unioned: OnAlpha<string> | OnBeta<number> = (a) => {
+  a.go();
+};
+`,
+    });
+    try {
+      expect(callsFrom(cg, 'src/use.ts').filter((c) => c.startsWith('unioned -> '))).toEqual([]);
     } finally {
       cg.close();
     }
@@ -248,7 +279,7 @@ export const h: H = ({ s, t }) => {
     }
   });
 
-  it('reads past a comment before the arrow, and a comma inside a string literal type', async () => {
+  it('reads past a comment before the arrow, and a comma inside a string or template literal type', async () => {
     const { cg } = await indexed({
       'src/abg.ts': ABG,
       'src/use.ts': `import { Alpha, Beta, Gamma } from './abg';
@@ -256,8 +287,16 @@ type OnAlpha = (a: Alpha) => void;
 export const commented: OnAlpha = /* handler */ (a) => {
   a.go();
 };
+export const lineCommented: OnAlpha = // handler
+  (a) => {
+    a.go();
+  };
 type F = (a: 'x,y', b: Beta, c: Gamma) => void;
 export const quoted: F = (a, b, c) => {
+  c.go();
+};
+type G = (a: \`x,y\`, b: Beta, c: Gamma) => void;
+export const templated: G = (a, b, c) => {
   c.go();
 };
 `,
@@ -265,8 +304,11 @@ export const quoted: F = (a, b, c) => {
     try {
       const calls = callsFrom(cg, 'src/use.ts');
       expect(calls).toContain('commented -> abg.ts:Alpha::go');
+      expect(calls).toContain('lineCommented -> abg.ts:Alpha::go');
       expect(calls).toContain('quoted -> abg.ts:Gamma::go');
       expect(calls).not.toContain('quoted -> abg.ts:Beta::go');
+      expect(calls).toContain('templated -> abg.ts:Gamma::go');
+      expect(calls).not.toContain('templated -> abg.ts:Beta::go');
     } finally {
       cg.close();
     }
