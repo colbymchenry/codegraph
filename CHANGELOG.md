@@ -12,6 +12,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixes
+
+- Python method calls on values unpacked from a context manager or taken from a list now use those values' types, so standard-library objects no longer link to unrelated project methods. (#3446)
 
 ## [1.6.5] - 2026-11-28
 

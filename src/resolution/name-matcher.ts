@@ -633,10 +633,12 @@ function isPythonModuleGlobal(node: Node, context: ResolutionContext): boolean {
       n.startLine <= node.startLine && n.endLine >= node.startLine);
 }
 
-/** How one line binds a name: `global`, a plain `name = value` / `name: T`, an import, or any other binding. */
+/** How one line binds a name, including the values a `with` or `for` target receives. */
 type PythonBinding =
   | { kind: 'global' }
   | { kind: 'assign'; type: string | null; value: string; line: number }
+  | { kind: 'with'; value: string; position: number | null; arity: number; line: number }
+  | { kind: 'for'; value: string; line: number }
   | { kind: 'import'; key: string }
   | { kind: 'other' };
 
@@ -766,8 +768,24 @@ function pythonLineBindings(lines: string[], index: number, statements: boolean[
       else if (new RegExp(`^\\s*del\\b`).test(line)) out.push({ kind: 'other' });
     }
   }
-  if (new RegExp(`\\b${escapeRegExp(name)}[ \\t]*:=|\\bas[ \\t]+${escapeRegExp(name)}\\b`).test(line)) out.push({ kind: 'other' });
-  for (const loop of line.matchAll(/\bfor\s+([^:]+?)\s+in\b/g)) if (word.test(loop[1]!)) out.push({ kind: 'other' });
+  const withHeader = statements[index] && /^\s*with\s+([\s\S]+):\s*$/.exec(line);
+  if (withHeader) {
+    for (const item of pythonExpressionParts(withHeader[1]!)) {
+      const m = /^([\s\S]+)\s+as\s+([\s\S]+)$/.exec(item.trim());
+      if (!m || !word.test(m[2]!)) continue;
+      const target = m[2]!.trim();
+      const tuple = target.startsWith('(') && target.endsWith(')');
+      const names = tuple ? pythonExpressionParts(target.slice(1, -1)).map(s => s.trim()).filter(Boolean) : [target];
+      out.push(names.every(s => /^[A-Za-z_]\w*$/.test(s)) && names.filter(s => s === name).length === 1
+        ? { kind: 'with', value: m[1]!.trim(), position: tuple ? names.indexOf(name) : null, arity: names.length, line: index }
+        : { kind: 'other' });
+    }
+  }
+  if (new RegExp(`\\b${escapeRegExp(name)}[ \\t]*:=`).test(line) ||
+      (!withHeader && new RegExp(`\\bas[ \\t]+${escapeRegExp(name)}\\b`).test(line))) out.push({ kind: 'other' });
+  const forHeader = statements[index] && /^\s*for\s+([A-Za-z_]\w*)\s+in\s+([\s\S]+):\s*$/.exec(line);
+  if (forHeader && forHeader[1] === name) out.push({ kind: 'for', value: forHeader[2]!.trim(), line: index });
+  else for (const loop of line.matchAll(/\bfor\s+([^:]+?)\s+in\b/g)) if (word.test(loop[1]!)) out.push({ kind: 'other' });
   for (const lambda of line.matchAll(/\blambda\b([^:]*):/g)) if (word.test(lambda[1]!)) out.push({ kind: 'other' });
   return out;
 }
@@ -32939,6 +32957,100 @@ function pythonAgree(answers: PythonTypeAnswer[]): PythonTypeAnswer {
   return keys.size === 1 ? answers[0]! : null;
 }
 
+/** Top-level comma-separated expressions, preserving commas inside strings. */
+function pythonExpressionParts(value: string): string[] {
+  let start = 0;
+  return pythonTopLevelParts(pythonBlankStrings(value)).map(part => {
+    const text = value.slice(start, start + part.length);
+    start += part.length + 1;
+    return text;
+  });
+}
+
+/** The explicit elements of a list, or the element expression of a comprehension. */
+function pythonListElements(value: string): string[] | null {
+  const v = value.trim();
+  if (!v.startsWith('[') || !v.endsWith(']') || pythonExprShape(v) !== '[]') return null;
+  const inner = v.slice(1, -1);
+  const blank = pythonBlankStrings(inner);
+  let depth = 0;
+  for (let i = 0; i < blank.length; i++) {
+    const c = blank[i]!;
+    if ('([{'.includes(c)) depth++;
+    else if (')]}'.includes(c)) depth--;
+    else if (depth === 0 && /^\sfor\s/.test(blank.slice(i, i + 5))) {
+      const element = inner.slice(0, i).trim();
+      // A comprehension can shadow the constructor it spells as its element.
+      if (pythonValueCallees(element).some(callee =>
+        new RegExp(`\\bfor\\s+[^:]*\\b${escapeRegExp(callee.split('.')[0]!)}\\b\\s+in\\b`).test(blank.slice(i)))) return [];
+      return [element];
+    }
+  }
+  return pythonExpressionParts(inner).map(s => s.trim()).filter(Boolean);
+}
+
+/** Every local assignment to a loop's iterable must give an explicit list. */
+function pythonLoopElements(scope: Node, value: string, context: ResolutionContext): string[] | null {
+  if (!/^[A-Za-z_]\w*$/.test(value)) return pythonListElements(value);
+  const { param, bindings } = pythonScopeBindings(scope, value, context);
+  if (param !== undefined || bindings.length === 0) return null;
+  const elements: string[] = [];
+  for (const b of bindings) {
+    if (b.kind !== 'assign') return null;
+    const list = pythonListElements(b.value);
+    if (!list) return null;
+    for (const element of list) elements.push(element);
+  }
+  return elements;
+}
+
+/** What a contextlib contextmanager yields to this target; all yields must agree. */
+function pythonWithType(
+  binding: Extract<PythonBinding, { kind: 'with' }>,
+  at: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): PythonTypeAnswer {
+  const shape = pythonExprShape(binding.value);
+  const callee = shape && /^([A-Za-z_][\w.]*) ?\(\)$/.exec(shape)?.[1];
+  if (!callee || pythonBindsLocally(callee.split('.')[0]!, at, context, false)) return null;
+  const fn = pythonClassNamed(callee, at.filePath, context, 'function');
+  if (!fn) return null;
+  read.add(fn.filePath);
+  const lines = pythonMemberLines(fn.filePath, context);
+  const imports = context.getImportMappings(fn.filePath, 'python');
+  // Only contextlib's decorator makes the yielded value the `with` target.
+  let decorated = false;
+  for (let i = fn.startLine - 2; i >= 0 && /^\s*@/.test(lines[i]!); i--) {
+    const decorator = /^\s*@([\w.]+)\s*$/.exec(lines[i]!)?.[1];
+    if (!decorator || !importsBoundTo(imports, decorator.split('.')[0]!).some(imp => imp.source === 'contextlib' &&
+      (imp.isNamespace ? decorator === `${imp.localName}.contextmanager` :
+        imp.exportedName === 'contextmanager' && decorator === imp.localName))) return null;
+    decorated = true;
+  }
+  if (!decorated) return null;
+  const answers: PythonTypeAnswer[] = [];
+  const statements = pythonStatementStarts(fn.filePath, context);
+  for (const i of pythonOwnLines(fn, fn.filePath, context)) {
+    if (!statements[i] || i < fn.startLine) continue;
+    const code = pythonBlankStrings(lines[i]!);
+    const yielded = /(?:^\s*|[:;]\s*)yield\b\s*/.exec(code);
+    if (!yielded) {
+      if (/\byield\b/.test(code)) return null;
+      continue;
+    }
+    const expr = pythonJoinedValue(lines, i + 1, lines[i]!.slice(yielded.index + yielded[0].length), fn.endLine).text.trim();
+    const tuple = expr.startsWith('(') && expr.endsWith(')') && pythonExprShape(expr) === '()';
+    const parts = pythonExpressionParts(tuple ? expr.slice(1, -1) : expr).map(s => s.trim()).filter(Boolean);
+    if (binding.position !== null && parts.length !== binding.arity) return null;
+    const value = binding.position === null ? expr : parts[binding.position]!;
+    const ev = pythonValueEvidence(value, null);
+    if (!ev || pythonValueCallees(value).some(c => pythonBoundInDef(lines, fn.startLine, i + 1, c.split('.')[0]!))) return null;
+    answers.push(pythonEvidenceClass(ev, fn.filePath, context, read, 0, null));
+  }
+  return pythonAgree(answers);
+}
+
 /**
  * The class one piece of evidence comes to, read from `fromFile`: a named type
  * through the file's imports, a factory by what it produces, a conditional
@@ -33316,7 +33428,13 @@ function matchPythonLocalClassCall(receiver: string, methodName: string, ref: Un
   if (!scope) return undefined;
   const read = new Set<string>();
   const cls = pythonLocalClass(scope, receiver, ref, context, read);
-  if (cls === null) return undefined;
+  if (cls === null) {
+    // These targets have explicit value evidence. If it disagrees or cannot
+    // be read, a same-named project method is not a substitute for its type.
+    const { bindings } = pythonScopeBindings(scope, receiver, context);
+    return bindings.some(b => b.kind === 'with' ||
+      (b.kind === 'for' && pythonLoopElements(scope, b.value, context) !== null)) ? null : undefined;
+  }
   if (cls === 'runtime') return null;
   const hit = pythonMethodOnClass(cls, methodName, ref, context, read) ?? pythonSubclassMethod(cls, methodName, ref, context);
   if (!hit) return null;
@@ -33452,13 +33570,15 @@ const PY_LOCAL_CLASS_MEMO = new WeakMap<ResolutionContext, Map<string, { answer:
  * annotation names, or else what its whole value makes — a class's
  * constructor, or a factory, typed by its `-> T` or by what it returns
  * (pythonValueEvidence, pythonFactoryType) — or what an annotated parameter it
- * copies holds; `name = None` says nothing either way. Each class is the one
+ * copies holds; `name = None` says nothing either way. A `with` target reads
+ * its contextmanager's yields, a loop target its explicit list's elements.
+ * Each class is the one
  * the file's imports name (pythonClassNamed), so one from outside the project,
  * as `from queue import Queue` gives, is none of the project's ('runtime').
  *
  * Anything else that binds the name leaves its type unknown (null): a
- * parameter without an annotation, a `for` / `with` / `except` / comprehension
- * target, a tuple or augmented assignment, a walrus, an import, `del`, a
+ * parameter without an annotation, an unreadable `for` / `with` target, an
+ * `except` / comprehension target, a tuple or augmented assignment, a walrus, an import, `del`, a
  * nested `def` or `class` of the name, a `nonlocal` write from a def nested in
  * the scope. So does a value that names no class — `{}` is a dict, and
  * `json.load(p)`, `Foo().data()` or a union are unknown — and a callee the
@@ -33503,6 +33623,21 @@ function pythonLocalClassUncached(
     evidence.push(ev);
   }
   for (const b of bindings) {
+    if (b.kind === 'with') {
+      made.push(pythonWithType(b, { ...ref, line: b.line + 1 }, context, read));
+      continue;
+    }
+    if (b.kind === 'for') {
+      const elements = pythonLoopElements(scope, b.value, context);
+      if (!elements) return null;
+      const at = { ...ref, line: b.line + 1 };
+      made.push(pythonAgree(elements.map(value => {
+        const ev = pythonValueEvidence(value, null);
+        if (!ev || pythonValueCallees(value).some(c => pythonBindsLocally(c.split('.')[0]!, at, context, false))) return null;
+        return pythonEvidenceClass(ev, filePath, context, read, 0, null);
+      })));
+      continue;
+    }
     if (b.kind !== 'assign') return null;
     let ev: PythonAttrEvidence;
     if (b.type) {
@@ -33540,8 +33675,7 @@ function pythonLocalClassUncached(
   }
 
   // A def or class of the name nested in the scope binds it there, a def
-  // nested in it can rebind the scope's own through `nonlocal`, and `with … as
-  // (a, name)` binds it in a way pythonLineBindings doesn't read.
+  // nested in it can rebind the scope's own through `nonlocal`.
   if (pythonFileDefs(filePath, context).some((n) => n.id !== scope.id && n.name === name &&
       n.startLine > scope.startLine && n.endLine <= scope.endLine) ||
       pythonFileClasses(filePath, context).some((n) => n.name === name &&
@@ -33550,9 +33684,11 @@ function pythonLocalClassUncached(
   const n = escapeRegExp(name);
   const nonlocal = new RegExp(`^\\s*nonlocal\\b.*(?<![\\w.])${n}\\b`);
   const asTuple = new RegExp(`\\bas\\s*\\([^)]*(?<![\\w.])${n}\\b`);
+  const withLines = new Set(bindings.filter(b => b.kind === 'with').map(b => b.line));
   for (let i = scope.startLine - 1; i < Math.min(scope.endLine, lines.length); i++) {
     const line = lines[i]!;
-    if (line.includes(name) && (nonlocal.test(line) || asTuple.test(line))) return null;
+    if (line.includes(name) && (nonlocal.test(line) ||
+        (asTuple.test(line) && !withLines.has(i)))) return null;
   }
   return pythonAgree([...evidence.map((ev) => pythonEvidenceClass(ev, filePath, context, read, 0, null)), ...made]);
 }
