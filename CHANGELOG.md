@@ -12,6 +12,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixes
+
+- In Python, method calls on loop and comprehension variables now follow the iterable's annotated element type, and calls through decorated functions follow the decorator's annotated result instead of guessing an unrelated class by name. (#3445)
 
 ## [1.6.5] - 2026-11-28
 

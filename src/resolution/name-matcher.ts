@@ -637,6 +637,7 @@ function isPythonModuleGlobal(node: Node, context: ResolutionContext): boolean {
 type PythonBinding =
   | { kind: 'global' }
   | { kind: 'assign'; type: string | null; value: string; line: number }
+  | { kind: 'iterate'; value: string; line: number; endLine: number; comprehension: boolean }
   | { kind: 'import'; key: string }
   | { kind: 'other' };
 
@@ -723,7 +724,11 @@ function pythonAssignment(line: string): { targets: string[]; value: string; aug
  */
 function pythonLineBindings(lines: string[], index: number, statements: boolean[], name: string): PythonBinding[] {
   let line = lines[index]!;
-  if (statements[index]) for (let j = index + 1; j < lines.length && !statements[j]; j++) line += '\n' + lines[j];
+  let endLine = index + 1;
+  if (statements[index]) for (let j = index + 1; j < lines.length && !statements[j]; j++) {
+    line += '\n' + lines[j];
+    endLine = j + 1;
+  }
   const out: PythonBinding[] = [];
   // An import statement can name `name` on a continuation line: `from x import (\n    name,\n)`.
   const imported = statements[index] && line.includes('import') ? line.match(/^\s*(?:from\s+([\w.]+)\s+)?import\s+([\s\S]*)$/) : null;
@@ -754,20 +759,26 @@ function pythonLineBindings(lines: string[], index: number, statements: boolean[
     const assignment = pythonAssignment(line);
     if (assignment) {
       const target = assignment.targets.length === 1 && !assignment.augmented ? assignment.targets[0]!.trim() : '';
-      const annotated = target.match(new RegExp(`^${escapeRegExp(name)}\\s*:\\s*["']?([\\w.]+)["']?$`));
+      const annotated = target.match(new RegExp(`^${escapeRegExp(name)}\\s*:\\s*(.+)$`));
       if (target === name || annotated) {
         out.push({ kind: 'assign', type: annotated?.[1] ?? null, value: assignment.value.trim(), line: index });
       } else if (assignment.targets.some(t => word.test(t))) {
         out.push({ kind: 'other' });
       }
     } else {
-      const annotated = line.match(new RegExp(`^\\s*${escapeRegExp(name)}\\s*:\\s*["']?([\\w.]+)["']?\\s*$`));
+      const annotated = line.match(new RegExp(`^\\s*${escapeRegExp(name)}\\s*:\\s*(.+)$`));
       if (annotated) out.push({ kind: 'assign', type: annotated[1]!, value: '', line: index });
       else if (new RegExp(`^\\s*del\\b`).test(line)) out.push({ kind: 'other' });
     }
   }
   if (new RegExp(`\\b${escapeRegExp(name)}[ \\t]*:=|\\bas[ \\t]+${escapeRegExp(name)}\\b`).test(line)) out.push({ kind: 'other' });
-  for (const loop of line.matchAll(/\bfor\s+([^:]+?)\s+in\b/g)) if (word.test(loop[1]!)) out.push({ kind: 'other' });
+  for (const loop of statements[index] ? pythonBlankStrings(line).matchAll(/\bfor\s+([^:]+?)\s+in\s+/g) : []) {
+    if (!word.test(loop[1]!)) continue;
+    out.push(loop[1]!.trim() === name
+      ? { kind: 'iterate', value: pythonIterableExpression(line.slice(loop.index! + loop[0].length)), line: index,
+        endLine, comprehension: !/^\s*(?:async\s+)?for\b/.test(line) }
+      : { kind: 'other' });
+  }
   for (const lambda of line.matchAll(/\blambda\b([^:]*):/g)) if (word.test(lambda[1]!)) out.push({ kind: 'other' });
   return out;
 }
@@ -28310,6 +28321,17 @@ function matchMethodCallOn(
   // A C# keyword type: an extension method is the only project method it has.
   let csharpBuiltInReceiver = false;
   if (inferableReceiver) {
+    if (ref.language === 'python' && dotMatch && /^[A-Za-z_]\w*$/.test(objectOrClass!)) {
+      const decorated = matchPythonDecoratedReceiverCall(objectOrClass!, methodName!, ref, context);
+      if (decorated !== undefined) return decorated;
+      // A comprehension's target can shadow an annotated parameter of the
+      // same name. Its element evidence must precede the unscoped inferrer.
+      const scope = pythonBindingScope(objectOrClass!, ref, context);
+      if (scope && pythonBindingsAt(scope, objectOrClass!, ref, context).bindings.some(b => b.kind === 'iterate')) {
+        const iterated = matchPythonLocalClassCall(objectOrClass!, methodName!, ref, context);
+        if (iterated !== undefined) return iterated;
+      }
+    }
     // A VB.NET receiver's declared type decides the call, or that there is no
     // project method to call: SCrawler's `ThumbnailFile.Delete(…)` on an
     // external `SFile` went to a nested class's `Delete` by a shared word.
@@ -32301,6 +32323,142 @@ function pythonAnnotationEvidence(raw: string): PythonAttrEvidence {
   return { type: t };
 }
 
+/** A for-clause's iterable, stopping before its colon, filter or enclosing comprehension. */
+function pythonIterableExpression(raw: string): string {
+  const code = pythonBlankStrings(raw);
+  let depth = 0;
+  for (let i = 0; i < code.length; i++) {
+    const c = code[i]!;
+    if (depth === 0 && (c === ':' || c === ')' || c === ']' || c === '}' ||
+        /\s/.test(c) && /^(?:if|for)\b/.test(code.slice(i + 1, i + 5)))) return raw.slice(0, i).trim();
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+  }
+  return raw.trim();
+}
+
+/** Only homogeneous, known iterable annotations name an element class; never dict keys or unions. */
+function pythonElementAnnotation(raw: string, filePath: string, context: ResolutionContext): PythonAttrEvidence {
+  const text = raw.trim().replace(/^['"]|['"]$/g, '').trim();
+  const m = /^([\w.]+)\s*\[\s*([^\[\]]+)\s*\]$/.exec(text);
+  if (!m) return null;
+  const parts = m[1]!.split('.');
+  const container = parts.pop()!;
+  if (!/^(?:list|List|Sequence|Iterable|set|Set|frozenset|FrozenSet|tuple|Tuple)$/.test(container)) return null;
+  if (parts.length && !((parts.join('.') === 'typing') || importsBoundTo(context.getImportMappings(filePath, 'python'), parts[0]!)
+    .some(i => i.isNamespace && i.source === 'typing' && parts.length === 1))) return null;
+  const element = /^(?:tuple|Tuple)$/.test(container)
+    ? /^\s*([^,]+),\s*\.\.\.\s*$/.exec(m[2]!)?.[1]
+    : m[2]!.includes(',') ? null : m[2];
+  return element ? pythonAnnotationEvidence(element) : null;
+}
+
+/** The element of an annotated local/parameter, or a function/self-method's annotated result. */
+function pythonIterableElement(
+  value: string, scope: Node, at: UnresolvedRef, context: ResolutionContext, read: Set<string>,
+): PythonTypeAnswer {
+  let annotation: string | null | undefined;
+  let fromFile = scope.filePath;
+  if (/^[A-Za-z_]\w*$/.test(value)) {
+    const owner = pythonBindingScope(value, at, context);
+    if (!owner) return null;
+    const { param, bindings } = pythonScopeBindings(owner, value, context);
+    const annotations: string[] = [];
+    if (param !== undefined) {
+      if (!param) return null;
+      annotations.push(param);
+    }
+    for (const b of bindings) {
+      if (b.kind !== 'assign' || !b.type) return null;
+      annotations.push(b.type);
+    }
+    return pythonAgree(annotations.map(a => {
+      const ev = pythonElementAnnotation(a, fromFile, context);
+      return ev ? pythonEvidenceClass(ev, fromFile, context, read, 0, null) : null;
+    }));
+  }
+  const shape = pythonExprShape(value);
+  const call = shape && /^([A-Za-z_][\w.]*)\s*\(\)$/.exec(shape);
+  if (!call) return null;
+  const callee = call[1]!;
+  let fn: Node | null;
+  if (/^self\.\w+$/.test(callee)) {
+    const cls = nodesAroundLine(context, at.filePath, at.line)
+      .filter(n => n.kind === 'class' && n.startLine <= at.line && n.endLine >= at.line)
+      .sort((a, b) => b.startLine - a.startLine)[0];
+    fn = cls ? pythonFindMethod(cls, callee.slice(5), context, read)?.method ?? null : null;
+  } else {
+    if (pythonBindsLocally(callee.split('.')[0]!, at, context, false)) return null;
+    fn = pythonClassNamed(callee, fromFile, context, 'function');
+  }
+  if (!fn) return null;
+  read.add(fn.filePath);
+  fromFile = fn.filePath;
+  // An async function produces a coroutine, not the annotated iterable.
+  if (/^\s*async\s+def\b/.test(pythonMemberLines(fromFile, context)[fn.startLine - 1] ?? '')) return null;
+  annotation = /->\s*(.+)$/.exec(fn.signature ?? '')?.[1];
+  const ev = annotation ? pythonElementAnnotation(annotation, fromFile, context) : null;
+  return ev ? pythonEvidenceClass(ev, fromFile, context, read, 0, null) : null;
+}
+
+/** A decorated def binds its transformed value. An unknown decorator must never invite a name guess. */
+function matchPythonDecoratedReceiverCall(
+  receiver: string, method: string, ref: UnresolvedRef, context: ResolutionContext,
+): ResolvedRef | null | undefined {
+  const definitions = nodesNamed(context, ref.filePath, receiver)
+    .filter(n => n.name === receiver && (n.kind === 'function' || n.kind === 'method'));
+  if (!definitions.length) return undefined;
+  const scopes: Array<Node | null> = [...pythonScopesAround(ref, context), null];
+  for (const scope of scopes) {
+    if (scope) {
+      const { param, bindings } = pythonScopeBindings(scope, receiver, context);
+      if (param !== undefined || bindings.length) return undefined;
+    } else if (pythonGlobalBindings(receiver, ref.filePath, context).length) {
+      return undefined;
+    }
+    const defs = definitions.filter(n => {
+      const parent = nodesAroundLine(context, n.filePath, n.startLine)
+        .filter(p => p.id !== n.id && (p.kind === 'function' || p.kind === 'method' || p.kind === 'class') &&
+          p.startLine < n.startLine && p.endLine >= n.endLine)
+        .sort((a, b) => b.startLine - a.startLine)[0];
+      return (parent?.id ?? null) === (scope?.id ?? null);
+    });
+    if (!defs.length) continue;
+    const fn = defs[0]!;
+    const decorators = pythonNameScan(context, `decorators\0${fn.id}`, () => {
+      const lines = pythonMemberLines(ref.filePath, context);
+      const starts = pythonStatementStarts(ref.filePath, context);
+      const found: string[] = [];
+      for (let i = fn.startLine - 2; i >= 0; i--) {
+        if (!lines[i]!.trim()) continue;
+        const end = i;
+        while (i > 0 && !starts[i]) i--;
+        if (!/^\s*@/.test(lines[i]!)) break;
+        found.push(lines.slice(i, end + 1).join(' ').trim());
+      }
+      return found;
+    });
+    if (!decorators.length) return undefined;
+    if (defs.length !== 1 || decorators.length !== 1) return null;
+    const direct = /^@([A-Za-z_][\w.]*)$/.exec(decorators[0]!);
+    if (!direct) return null; // A decorator factory returns the decorator, not its transformed value.
+    const at = { ...ref, line: fn.startLine };
+    if (pythonBindsLocally(direct[1]!.split('.')[0]!, at, context, false)) return null;
+    const decorator = pythonClassNamed(direct[1]!, ref.filePath, context, 'function');
+    if (!decorator) return null;
+    const read = new Set<string>([decorator.filePath]);
+    const annotation = /->\s*(.+)$/.exec(decorator.signature ?? '')?.[1];
+    const ev = annotation ? pythonAnnotationEvidence(annotation) : null;
+    const cls = ev ? pythonEvidenceClass(ev, decorator.filePath, context, read, 0, null) : null;
+    if (!cls || cls === 'runtime') return null;
+    const hit = pythonMethodOnClass(cls, method, ref, context, read);
+    if (!hit) return null;
+    read.delete(ref.filePath);
+    return { ...hit, confidence: 0.9, ...(read.size ? { metadata: { typeFrom: [...read].sort() } } : {}) };
+  }
+  return undefined;
+}
+
 /**
  * The top-level shape of a python expression: string literals collapse to
  * `S` and everything inside brackets is dropped, so `Client(a, f(b))` reads
@@ -33292,6 +33450,8 @@ export function matchPythonTypedLocalCall(ref: UnresolvedRef, context: Resolutio
   const m = /^([A-Za-z_]\w*)\.(\w+)$/.exec(ref.referenceName);
   if (!m || m[1] === 'self' || m[1] === 'cls') return null;
   const receiver = m[1]!;
+  const decorated = matchPythonDecoratedReceiverCall(receiver, m[2]!, ref, context);
+  if (decorated !== undefined) return decorated;
   const scope = pythonBindingScope(receiver, ref, context);
   if (!scope) return null;
   const read = new Set<string>();
@@ -33299,6 +33459,7 @@ export function matchPythonTypedLocalCall(ref: UnresolvedRef, context: Resolutio
   if (!cls || cls === 'runtime') return null;
   const hit = pythonMethodOnClass(cls, m[2]!, ref, context, read);
   if (!hit) return null;
+  if (pythonBindingsAt(scope, receiver, ref, context).bindings.some(b => b.kind === 'iterate')) hit.confidence = 0.9;
   read.delete(ref.filePath);
   return read.size > 0 ? { ...hit, metadata: { typeFrom: [...read].sort() } } : hit;
 }
@@ -33320,6 +33481,7 @@ function matchPythonLocalClassCall(receiver: string, methodName: string, ref: Un
   if (cls === 'runtime') return null;
   const hit = pythonMethodOnClass(cls, methodName, ref, context, read) ?? pythonSubclassMethod(cls, methodName, ref, context);
   if (!hit) return null;
+  if (pythonBindingsAt(scope, receiver, ref, context).bindings.some(b => b.kind === 'iterate')) hit.confidence = 0.9;
   read.delete(ref.filePath);
   return read.size > 0 ? { ...hit, metadata: { typeFrom: [...read].sort() } } : hit;
 }
@@ -33390,12 +33552,22 @@ function pythonScopeBindings(scope: Node, name: string, context: ResolutionConte
 function pythonBindingScope(name: string, ref: UnresolvedRef, context: ResolutionContext): Node | null {
   // The defs around the reference, innermost first: those of the file's defs that hold its line.
   for (const scope of pythonScopesAround(ref, context)) {
-    const { param, bindings } = pythonScopeBindings(scope, name, context);
+    const { param, bindings } = pythonBindingsAt(scope, name, ref, context);
     if (param !== undefined) return scope;
     if (bindings.some((b) => b.kind === 'global')) return null;
     if (bindings.length > 0) return scope;
   }
   return null;
+}
+
+/** A comprehension's target shadows the enclosing def's binding only inside that expression. */
+function pythonBindingsAt(scope: Node, name: string, ref: UnresolvedRef, context: ResolutionContext) {
+  const { param, bindings } = pythonScopeBindings(scope, name, context);
+  const active = bindings.filter(b => b.kind === 'iterate' && b.comprehension &&
+    b.line < ref.line && b.endLine >= ref.line);
+  return active.length ? { param: undefined, bindings: active } : {
+    param, bindings: bindings.filter(b => b.kind !== 'iterate' || !b.comprehension),
+  };
 }
 
 /**
@@ -33455,10 +33627,12 @@ const PY_LOCAL_CLASS_MEMO = new WeakMap<ResolutionContext, Map<string, { answer:
  * copies holds; `name = None` says nothing either way. Each class is the one
  * the file's imports name (pythonClassNamed), so one from outside the project,
  * as `from queue import Queue` gives, is none of the project's ('runtime').
+ * A loop or comprehension target holds the one element class its iterable's
+ * annotation names, directly or through a function/self-method return type.
  *
  * Anything else that binds the name leaves its type unknown (null): a
- * parameter without an annotation, a `for` / `with` / `except` / comprehension
- * target, a tuple or augmented assignment, a walrus, an import, `del`, a
+ * parameter without an annotation, an untyped iterable target, a `with` /
+ * `except` target, a tuple or augmented assignment, a walrus, an import, `del`, a
  * nested `def` or `class` of the name, a `nonlocal` write from a def nested in
  * the scope. So does a value that names no class — `{}` is a dict, and
  * `json.load(p)`, `Foo().data()` or a union are unknown — and a callee the
@@ -33472,7 +33646,9 @@ function pythonLocalClass(
   read: Set<string>,
 ): PythonTypeAnswer {
   const memo = pyMemo(PY_LOCAL_CLASS_MEMO, context);
-  const key = `${scope.id}\0${name}`;
+  const active = pythonBindingsAt(scope, name, ref, context).bindings
+    .flatMap(b => b.kind === 'iterate' && b.comprehension ? [b.line] : []).join(',');
+  const key = `${scope.id}\0${name}\0${active}`;
   let hit = memo.get(key);
   if (!hit) {
     const own = new Set<string>();
@@ -33493,7 +33669,7 @@ function pythonLocalClassUncached(
   viaLocalCalls = true,
 ): PythonTypeAnswer {
   const filePath = scope.filePath;
-  const { param, bindings } = pythonScopeBindings(scope, name, context);
+  const { param, bindings } = pythonBindingsAt(scope, name, ref, context);
   const evidence: PythonEvidence[] = [];
   // Answers read through another local's method (`s = store.stage()`), already classes.
   const made: PythonTypeAnswer[] = [];
@@ -33503,12 +33679,19 @@ function pythonLocalClassUncached(
     evidence.push(ev);
   }
   for (const b of bindings) {
+    if (b.kind === 'iterate') {
+      const result = pythonIterableElement(b.value, scope, { ...ref, line: b.line + 1 }, context, read);
+      if (result === null) return null;
+      made.push(result);
+      continue;
+    }
     if (b.kind !== 'assign') return null;
     let ev: PythonAttrEvidence;
     if (b.type) {
       // `reg: Base = make()` trusts the annotation; `reg: A = B()` contradicts it.
       const constructor = b.value && b.value !== 'None' ? pythonConstructorCall(b.value) : null;
-      if (constructor && constructor.split('.').pop() !== b.type.split('.').pop()) return null;
+      const annotated = b.type.trim().replace(/^['"]|['"]$/g, '');
+      if (constructor && constructor.split('.').pop() !== annotated.split('.').pop()) return null;
       ev = pythonAnnotationEvidence(b.type);
     } else if (b.value === 'None') {
       continue;
