@@ -1048,6 +1048,7 @@ export function preloadLanguagesForFiles(
 export class ScopeIgnore {
   private embedded: Array<{ root: string; matcher: Ignore }>;
   private defaults: Ignore = defaultsOnlyIgnore();
+  private worktreeDirCache = new Map<string, boolean>();
   constructor(
     private rootMatcher: Ignore,
     embedded: Array<{ root: string; matcher: Ignore }>,
@@ -1077,9 +1078,35 @@ export class ScopeIgnore {
      * folder named `[draft]` or `a[b` read as a glob (or did not compile).
      */
     private gitIgnoredDirs: ReadonlySet<string> = new Set(),
+    private rootDir?: string,
+    private cacheWorktreeProbes = false,
   ) {
     // Longest root first so paths in nested embedded repos hit the innermost matcher.
     this.embedded = [...embedded].sort((a, b) => b.root.length - a.root.length);
+  }
+
+  /**
+   * True when `rel` sits inside (or names) a linked git worktree under `rootDir`.
+   * Mirrors `findNestedGitRepos` / `scanDirectoryWalk` so the watcher and scoped
+   * sync skip linked worktrees in non-git workspaces (#3495).
+   */
+  private isInsideWorktree(rel: string): boolean {
+    if (!this.rootDir) return false;
+    for (let slash = rel.indexOf('/'); slash !== -1; slash = rel.indexOf('/', slash + 1)) {
+      const dirRel = rel.slice(0, slash);
+      if (!dirRel) continue;
+      const cached = this.worktreeDirCache.get(dirRel);
+      if (cached !== undefined) {
+        if (cached) return true;
+        continue;
+      }
+      const isWorktree = classifyGitDir(path.join(this.rootDir, dirRel)) === 'worktree';
+      if (isWorktree || this.cacheWorktreeProbes) {
+        this.worktreeDirCache.set(dirRel, isWorktree);
+      }
+      if (isWorktree) return true;
+    }
+    return false;
   }
 
   /** True when `rel` is one of {@link gitIgnoredDirs} or lies inside one. */
@@ -1096,6 +1123,7 @@ export class ScopeIgnore {
     // path: it must drop git-TRACKED paths (which `.gitignore` can't) and apply
     // everywhere, including ancestors of embedded repos.
     if (this.exclude && this.exclude.ignores(rel)) return true;
+    if (this.isInsideWorktree(rel)) return true;
     // User `include`: force first-party source in despite `.gitignore`. Never
     // resurfaces a built-in default-ignored dir (node_modules/dist/…), so an
     // include pattern can't accidentally pull in dependency/build trees.
@@ -1131,7 +1159,12 @@ export class ScopeIgnore {
  * embedded roots (the scanner discovers them during collection), pass them to
  * skip rediscovery; otherwise they're discovered here (the watcher path).
  */
-export function buildScopeIgnore(rootDir: string, embeddedRoots?: Iterable<string>, ignoredEntries?: string[]): ScopeIgnore {
+export function buildScopeIgnore(
+  rootDir: string,
+  embeddedRoots?: Iterable<string>,
+  ignoredEntries?: string[],
+  cacheWorktreeProbes = false,
+): ScopeIgnore {
   const roots = embeddedRoots ? [...embeddedRoots] : discoverEmbeddedRepoRoots(rootDir);
   const include = loadIncludeMatcher(rootDir);
   // The root matcher has defaults + root `.gitignore` + info/exclude +
@@ -1145,6 +1178,8 @@ export function buildScopeIgnore(rootDir: string, embeddedRoots?: Iterable<strin
     include,
     include ? includeStaticRoots(loadIncludePatterns(rootDir)) : [],
     new Set(listGitIgnoredDirectories(rootDir, ignoredEntries)),
+    rootDir,
+    cacheWorktreeProbes,
   );
 }
 
@@ -1586,7 +1621,7 @@ function getGitVisibleFiles(rootDir: string, onManifestEvidence?: (evidence: Man
     // not the parent's: the parent's .gitignore hides the child repo from git,
     // not from the index. (#514)
     const ignoredEntries: string[] | undefined = onManifestEvidence ? [] : undefined;
-    const ig = buildScopeIgnore(rootDir, embeddedRoots, ignoredEntries);
+    const ig = buildScopeIgnore(rootDir, embeddedRoots, ignoredEntries, true);
     // What git's listings say about the package manifests the workspace walk
     // reads, taken from the lists this scan made anyway: every file git
     // lists, before any scope rule, and what it ignores. A full sync compares
@@ -2033,6 +2068,11 @@ function scanDirectoryWalk(
       return;
     }
     visitedDirs.add(realDir);
+
+    if (dir !== rootDir && classifyGitDir(realDir) === 'worktree') {
+      logDebug('Skipping linked git worktree during directory walk', { dir, realDir });
+      return;
+    }
 
     // This directory's own .gitignore (if present) applies to everything below it.
     // The root's .gitignore is already merged into the seeded base matcher (so a

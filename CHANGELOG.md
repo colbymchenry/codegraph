@@ -20,6 +20,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Indexing no longer stalls on a minified JavaScript file that registers event listeners, such as a vendored build of echarts. A project with a folder of such bundles could spend minutes on each one, or be stopped as unresponsive. Thanks @jerryskyr for the report. (#3501)
 - `codegraph_explore` and `codegraph explore` answer a query that names two or more symbols with those symbols and the code around them, sized to what was named, instead of filling the whole answer with code that only shares a word with the names. Words beside the names no longer widen the search. A symbol the query names is never left out to make the answer smaller: every file one is defined in has a place in the answer, and where the smaller answer still cannot show one that the full-size answer does, you get the full-size answer. `CODEGRAPH_EXPLORE_NAMED_SIZING=0` restores the old answer for every query.
+- Non-git workspaces now skip linked git worktrees when indexing and watching files, so sibling or nested worktrees are not indexed as duplicate copies.
 
 
 ## [1.6.5] - 2026-11-28

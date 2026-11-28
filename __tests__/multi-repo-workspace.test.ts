@@ -366,6 +366,49 @@ describe('multi-repo workspaces (#514) + .gitignore-respect default (#970, #976)
       expect(files.some((f) => f.includes('build/'))).toBe(false);
     });
 
+    it('non-git workspace: skips linked git worktrees during scan, indexing, and sync (#3495)', async () => {
+      write(path.join(ws, 'app/src/a.ts'), 'export function helloFromApp() { return 1; }\n');
+      write(path.join(ws, 'api/src/b.ts'), 'export function helloFromApi() { return 2; }\n');
+      makeRepo(path.join(ws, 'app'));
+      makeRepo(path.join(ws, 'api'));
+
+      const wt = path.join(ws, 'app-feature');
+      git(path.join(ws, 'app'), 'worktree', 'add', '-q', '--detach', wt);
+
+      // Full scan skips the linked worktree while indexing both real repos.
+      const files = scanDirectory(ws);
+      expect(files).toContain('app/src/a.ts');
+      expect(files).toContain('api/src/b.ts');
+      expect(files.some((f) => f.startsWith('app-feature/'))).toBe(false);
+
+      // Symlinked directories pointing to a worktree are skipped too.
+      const wtLink = path.join(ws, 'app-link');
+      try {
+        fs.symlinkSync(wt, wtLink, 'dir');
+        expect(scanDirectory(ws).some((f) => f.startsWith('app-link/'))).toBe(false);
+      } catch {
+        // Symlink creation may require elevated privileges on some Windows setups.
+      }
+
+      // ScopeIgnore and scoped sync also exclude the worktree.
+      const scope = buildScopeIgnore(ws);
+      expect(scope.ignores('app-feature/')).toBe(true);
+      expect(scope.ignores('app-feature/src/a.ts')).toBe(true);
+      expect(scope.ignores('app/src/a.ts')).toBe(false);
+
+      const cg = CodeGraph.initSync(ws);
+      try {
+        await cg.indexAll();
+        expect(cg.searchNodes('helloFromApp')).toHaveLength(1);
+        expect(cg.searchNodes('helloFromApi')).toHaveLength(1);
+
+        await cg.sync(['app-feature/src/a.ts']);
+        expect(cg.searchNodes('helloFromApp')).toHaveLength(1);
+      } finally {
+        cg.destroy();
+      }
+    });
+
     it('does not search beyond the embedded-repo depth cap (opted-in dir)', () => {
       // Repo buried 5 levels under the ignored dir — past EMBEDDED_REPO_SEARCH_DEPTH (4).
       const deep = path.join(ws, 'pkgs/a/b/c/d/e');

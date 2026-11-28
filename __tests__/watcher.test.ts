@@ -721,6 +721,40 @@ describe('FileWatcher', () => {
       watcher.stop();
     });
 
+    it('ignores linked git worktrees in a non-git workspace, including worktrees added after start (#3495)', async () => {
+      const { execFileSync } = await import('child_process');
+      const appDir = path.join(testDir, 'app');
+      fs.mkdirSync(path.join(appDir, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(appDir, 'src', 'main.ts'), 'export const mainVal = 1;\n');
+      execFileSync('git', ['init', '-q'], { cwd: appDir, stdio: 'pipe' });
+      execFileSync('git', ['add', '-A'], { cwd: appDir, stdio: 'pipe' });
+      execFileSync(
+        'git',
+        ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'init'],
+        { cwd: appDir, stdio: 'pipe' },
+      );
+
+      const syncFn = vi.fn().mockResolvedValue({ filesChanged: 0, durationMs: 0 });
+      const watcher = newWatcher(syncFn, { debounceMs: 100 });
+      watcher.start();
+      await watcher.waitUntilReady();
+
+      const wtDir = path.join(testDir, 'app-wt');
+      execFileSync('git', ['worktree', 'add', '-q', '--detach', wtDir], { cwd: appDir, stdio: 'pipe' });
+
+      __emitWatchEventForTests(testDir, 'app-wt/src/main.ts');
+      expect(watcher.getPendingFiles().map((p) => p.path)).not.toContain('app-wt/src/main.ts');
+      await new Promise((r) => setTimeout(r, 300));
+      expect(syncFn).not.toHaveBeenCalled();
+
+      fs.writeFileSync(path.join(appDir, 'src', 'main.ts'), 'export const mainVal = 2;\n');
+      __emitWatchEventForTests(testDir, 'app/src/main.ts');
+      await waitFor(() => syncFn.mock.calls.length > 0);
+      expect(syncFn.mock.calls[0]![0]).toEqual(['app/src/main.ts']);
+
+      watcher.stop();
+    });
+
     it('a nested .gitignore inside the scope forces a full sync', async () => {
       const syncFn = vi.fn().mockResolvedValue({ filesChanged: 0, durationMs: 0 });
       const watcher = newWatcher(syncFn, { debounceMs: 100 });
