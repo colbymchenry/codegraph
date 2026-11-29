@@ -94,7 +94,10 @@ still to come.
 minutes of each run. It goes first: a database that stops purging grows until D1's size cap
 refuses every write. `machine_days` and `machine_first_seen` are never purged — retention
 cohorts need the full history and they are two orders of magnitude smaller. Rollups are kept
-forever, so shortening the window costs ad-hoc drill-back, never a chart.
+forever, so shortening the window costs ad-hoc drill-back, never a chart. It takes one day
+at a time, oldest first, and before a day's rows go it records what they say about each
+machine for good: the day it first indexed and the day it became a user. Rows stored while
+the cron was not running are therefore not deleted with what only they could tell.
 
 **Rolls up** the day that just ended into `daily_machines`, `daily_event_counts`,
 `daily_dim_counts` and `machine_first_seen.first_index_day`, and comes back to it: again
@@ -120,10 +123,21 @@ unnested with `json_each`, one row per element. Before rolling up a day it folds
 50k rows per transaction. Adding a breakdown is a line in `DIM_STATEMENTS`, never a migration
 — that is what the generic `(dim, value)` shape buys.
 
+**Knows who is a user** (migration `0006`). A machine id is new for every fresh container,
+so most ids are seen on one day only. `machine_first_seen.installed_day` is the earliest day
+on record that the installer ran on a machine or an agent started the engine on it; a
+machine that only ever indexed has none and is not a user. The ingest path sets it as each
+batch is stored. For the rows stored before it did, the cron reads the retained days once,
+oldest first, and counts nothing until it has: every count below is a count of users.
+`machine_days.container` holds the engine's own word that it ran in a container (schema 3
+on), and a container seen once is counted as a run and not as a user.
+
 **Counts** what the dashboard would otherwise scan `machine_days` for on every page load
-(migration `0005`): the distinct machines of each trailing window (`window_machines`: 7, 14,
-30 and 90 days, with how many of them were seen on two or more days), and each cohort's
-retention curve and activation funnel (`cohort_retention`, `cohort_activation`). The windows
+(migrations `0005` and `0006`): the users and the machines of each trailing window
+(`window_machines`: 7, 14, 30 and 90 days, with how many came back on a second day), the
+users of each day (`daily_machines.user_machines`), and the retention curve and activation
+funnel of the machines that became users on each day (`cohort_retention`,
+`cohort_activation`). The windows
 are counted a 256th of the machine ids at a time, nightly, for the days four to seven back.
 The newest window ends four days back on purpose: a window is only as whole as its last days,
 and counted two days after it ends, the machines seen on five days of a week read a quarter

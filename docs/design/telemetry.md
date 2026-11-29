@@ -207,7 +207,9 @@ with the npm package (excluded by the `files` allowlist):
   (`daily_machines`, `daily_event_counts`, `daily_dim_counts`) on its first run after
   midnight UTC and comes back to each day for a week, and later whenever it has fallen short
   of the machines now known for it, since a client ships a day's usage only after that day is
-  over, the next time it runs; it also counts the distinct machines of each trailing window and each
+  over, the next time it runs. It records the day each machine became a user (the installer
+  ran on it, or an agent started the engine on it: a machine id is new for every fresh
+  container, and one that only ever indexed is not a user), and it also counts the distinct machines of each trailing window and each
   cohort's retention and activation, so the dashboard never scans `machine_days`. The other
   runs of the day finish whatever an earlier one could not. Aggregation is `INSERT … SELECT
   … ON CONFLICT DO UPDATE` inside D1, a few statements at a time with a pause after each —

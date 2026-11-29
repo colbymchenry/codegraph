@@ -75,15 +75,23 @@ For the same reason the headline's window **ends four days back**, and says whic
 is. A window is only as whole as its last days: counted two days after it ends, the machines
 seen on five days of a week read a quarter low every Sunday and Monday.
 
-### Machines are not people
+### Who is a user
 
 A machine id is a random UUID in the home directory, so every fresh container, cloud
-sandbox, CI job that does not set `CI`, and install that was tried once is a new machine.
-Counting every id seen in a range therefore overstates how many people use the tool, and
-the longer the range the more it does. The headline tile is **returning machines**
-(outside CI, seen on two or more days of the window), with every machine seen and the
-share seen on one day only as its caption, and "production users" is no longer a label
-anywhere on the page.
+sandbox and CI job that does not say it is one is a new machine. Counting every id seen in a
+range therefore overstates how many people use the tool, and the longer the range the more
+it does.
+
+**A user is a machine CodeGraph has been installed on for an AI agent**: the installer ran
+on it, or an agent has started the engine on it (the MCP server, a tool call, the prompt
+hook), which cannot happen before it is set up for that agent. A machine that only ever
+indexed, which is what a sandbox does, is not a user. Nor is a CI run, or a container that
+was seen once whatever was installed in its image; a container that comes back on a second
+day is somebody's working environment and counts as any machine does.
+
+The headline tile, the daily chart, and the new-user, retention and first-use panels all
+count users. Every machine seen stays on the page beside them, named as machines, and
+"production users" is no longer a label anywhere on it.
 
 ### Two numbers that are easy to misread
 

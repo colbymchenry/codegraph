@@ -120,8 +120,22 @@ SELECT machine_id, min(day) FROM events GROUP BY machine_id;
 -- These mirror ROLLUP_STATEMENTS in telemetry-worker/src/rollup.ts, with the
 -- single-day filter dropped so one pass seeds the whole fixture range.
 
-INSERT INTO daily_machines (day, machines, prod_machines)
-SELECT day, count(*), coalesce(sum(prod), 0) FROM machine_days GROUP BY day;
+-- The day each machine became a user (INSTALLED_DAY): the first day the installer
+-- ran on it or an agent started the engine on it.
+UPDATE machine_first_seen
+   SET installed_day = (SELECT min(e.day) FROM events e
+                         WHERE e.machine_id = machine_first_seen.machine_id
+                           AND (e.event = 'install'
+                                OR (e.event = 'usage_rollup'
+                                    AND (json_extract(e.props, '$.kind') = 'mcp_tool'
+                                         OR json_extract(e.props, '$.name') = 'serve'
+                                         OR json_extract(e.props, '$.name') LIKE 'prompt-hook%'))));
+
+INSERT INTO daily_machines (day, machines, prod_machines, user_machines)
+SELECT d.day, count(*), coalesce(sum(d.prod), 0),
+       count(CASE WHEN d.prod = 1 AND f.installed_day <= d.day THEN 1 END)
+  FROM machine_days d LEFT JOIN machine_first_seen f ON f.machine_id = d.machine_id
+ GROUP BY d.day;
 
 -- The activation funnel's input: each machine's earliest index day (FIRST_INDEX_DAY).
 -- m04 and m06 never index, so theirs stays NULL.
@@ -228,11 +242,18 @@ SELECT day, event, 'name_error', CAST(json_extract(props, '$.name') AS TEXT),
 -- 8 of those seen on two or more days (m01 m03 m04 m05 m06 m08 m09 m11) and none on
 -- five (m01, the most regular, was seen on four). The 7-day window (07-04 … 07-10)
 -- holds 8 machines, 7 outside CI, 3 of them seen on two or more of its days.
-INSERT INTO window_machines (day, window_days, machines, prod_machines, returning_machines, regular_machines)
+INSERT INTO window_machines (day, window_days, machines, prod_machines, returning_machines, regular_machines,
+                             user_machines, returning_users, regular_users, container_machines)
 SELECT '2026-07-10', w.days, count(*), count(CASE WHEN m.p > 0 THEN 1 END),
-       count(CASE WHEN m.p > 0 AND m.d >= 2 THEN 1 END), count(CASE WHEN m.p > 0 AND m.d >= 5 THEN 1 END)
+       count(CASE WHEN m.p > 0 AND m.d >= 2 THEN 1 END), count(CASE WHEN m.p > 0 AND m.d >= 5 THEN 1 END),
+       count(CASE WHEN m.p > 0 AND m.inst AND (m.c < m.d OR m.d >= 2) THEN 1 END),
+       count(CASE WHEN m.p > 0 AND m.inst AND m.d >= 2 THEN 1 END),
+       count(CASE WHEN m.p > 0 AND m.inst AND m.d >= 5 THEN 1 END),
+       count(CASE WHEN m.c > 0 THEN 1 END)
   FROM (SELECT 7 AS days UNION ALL SELECT 14 UNION ALL SELECT 30 UNION ALL SELECT 90) w
-  JOIN (SELECT w2.days, d.machine_id, count(*) AS d, sum(d.prod) AS p
+  JOIN (SELECT w2.days, d.machine_id, count(*) AS d, sum(d.prod) AS p, sum(d.container) AS c,
+               coalesce((SELECT f.installed_day <= '2026-07-10' FROM machine_first_seen f
+                          WHERE f.machine_id = d.machine_id), 0) AS inst
           FROM (SELECT 7 AS days UNION ALL SELECT 14 UNION ALL SELECT 30 UNION ALL SELECT 90) w2
           JOIN machine_days d ON d.day <= '2026-07-10' AND d.day > date('2026-07-10', '-' || w2.days || ' days')
          GROUP BY w2.days, d.machine_id) m ON m.days = w.days
@@ -240,21 +261,22 @@ SELECT '2026-07-10', w.days, count(*), count(CASE WHEN m.p > 0 THEN 1 END),
 
 -- The retention curve of each cohort (COHORT_RETENTION).
 INSERT INTO cohort_retention (first_day, k, machines)
-SELECT f.first_day, CAST(julianday(d.day) - julianday(f.first_day) AS INTEGER), count(*)
+SELECT f.installed_day, CAST(julianday(d.day) - julianday(f.installed_day) AS INTEGER), count(*)
   FROM machine_first_seen f
   JOIN machine_days d ON d.machine_id = f.machine_id
- WHERE d.day >= f.first_day AND d.day <= date(f.first_day, '+14 days')
+ WHERE d.day >= f.installed_day AND d.day <= date(f.installed_day, '+14 days')
  GROUP BY 1, 2;
 
 -- Each cohort by the days to its machines' first index run, -1 for none
 -- (COHORT_ACTIVATION), and a row of zero for a day with no new machine at all, which
 -- is how a counted day is told from one the cron has not reached.
 INSERT INTO cohort_activation (first_day, delay, machines)
-SELECT first_day,
+SELECT installed_day,
        CASE WHEN first_index_day IS NULL THEN -1
-            ELSE max(0, CAST(julianday(first_index_day) - julianday(first_day) AS INTEGER)) END,
+            ELSE max(0, CAST(julianday(first_index_day) - julianday(installed_day) AS INTEGER)) END,
        count(*)
   FROM machine_first_seen
+ WHERE installed_day IS NOT NULL
  GROUP BY 1, 2;
 INSERT OR IGNORE INTO cohort_activation (first_day, delay, machines)
 SELECT day, -1, 0 FROM daily_machines;

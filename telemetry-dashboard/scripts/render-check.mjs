@@ -444,6 +444,7 @@ async function main() {
   const byId = Object.fromEntries(view.panels.map((p) => [p.id, p]));
   // Machines are counted for the 7-, 14-, 30- and 90-day windows; the fixture's ten days are none of them.
   same('no machine count is shown for a range that is not a counted window', '—', byId['production-users'].stat);
+  same('the headline tile is users', 'Users', byId['production-users'].title);
   same('installs is 12', '12', byId['installs'].stat);
   same('uninstalls is 2', '2', byId['uninstalls'].stat);
   same('indexing runs is 13', '13', byId['indexing-runs'].stat);
@@ -474,8 +475,11 @@ async function main() {
   );
   const edge = Object.fromEntries((await cdp.evaluate(sessionId, PROBE)).panels.map((p) => [p.id, p]));
   same(
-    'daily machines ends in gaps after Jul 10',
-    [[2, 3, 2, 1, 1, 1, null, null, null, null]],
+    'daily users, and every machine beside them, end in gaps after Jul 10',
+    [
+      [2, 3, 2, 1, 1, 1, null, null, null, null],
+      [2, 3, 2, 1, 1, 1, null, null, null, null],
+    ],
     edge['daily-production-users'].chart?.datasets.map((d) => d.data),
   );
   same(

@@ -17,7 +17,7 @@
  *   and then deletes the rows behind it (rollup.ts)
  */
 
-import { handleAdminRollup, retentionDays, runScheduled } from './rollup';
+import { handleAdminRollup, isAgentRun, retentionDays, runScheduled } from './rollup';
 
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_EVENTS_PER_BATCH = 100;
@@ -133,6 +133,8 @@ const ENVELOPE_PROPS: Record<string, Sanitize> = {
   arch: token(16),
   node_major: nonNegInt(99),
   ci: (v) => (typeof v === 'boolean' ? v : undefined),
+  // Inside a container or a cloud workspace (engine schema 3 on). One boolean.
+  container: (v) => (typeof v === 'boolean' ? v : undefined),
   schema_version: nonNegInt(99),
 };
 
@@ -197,8 +199,10 @@ const INSERT_EVENT = `INSERT INTO events (
 
 // prod = 0 only if EVERY event this machine sent that day carried ci = 1, so a later
 // non-CI batch flips the day to production and never back (max, not overwrite).
-const UPSERT_MACHINE_DAY = `INSERT INTO machine_days (machine_id, day, prod) VALUES (?, ?, ?)
-  ON CONFLICT (machine_id, day) DO UPDATE SET prod = max(machine_days.prod, excluded.prod)`;
+// container = 1 once any batch for the day came from inside one (migrations/0006).
+const UPSERT_MACHINE_DAY = `INSERT INTO machine_days (machine_id, day, prod, container) VALUES (?, ?, ?, ?)
+  ON CONFLICT (machine_id, day) DO UPDATE SET prod = max(machine_days.prod, excluded.prod),
+                                              container = max(machine_days.container, excluded.container)`;
 
 // A late-arriving offline buffer can move a machine's first day earlier, never later —
 // and its first index day (the activation funnel's input) the same way. That one is set
@@ -207,11 +211,18 @@ const UPSERT_MACHINE_DAY = `INSERT INTO machine_days (machine_id, day, prod) VAL
 // week late would otherwise never count. SQLite's multi-argument min() is NULL when
 // either side is, hence the coalesce: a batch with no index run leaves the stored day
 // alone, and the first index run on record sets it.
-const UPSERT_FIRST_SEEN = `INSERT INTO machine_first_seen (machine_id, first_day, first_index_day) VALUES (?, ?, ?)
+//
+// `installed_day` is the day the machine became a user (migrations/0006), kept the
+// same way: the earliest day on record that the installer ran on it or an agent
+// started the engine on it, and NULL until one has.
+const UPSERT_FIRST_SEEN = `INSERT INTO machine_first_seen (machine_id, first_day, first_index_day, installed_day)
+  VALUES (?, ?, ?, ?)
   ON CONFLICT (machine_id) DO UPDATE SET
     first_day = min(machine_first_seen.first_day, excluded.first_day),
     first_index_day = coalesce(min(machine_first_seen.first_index_day, excluded.first_index_day),
-                               machine_first_seen.first_index_day, excluded.first_index_day)`;
+                               machine_first_seen.first_index_day, excluded.first_index_day),
+    installed_day = coalesce(min(machine_first_seen.installed_day, excluded.installed_day),
+                             machine_first_seen.installed_day, excluded.installed_day)`;
 
 // usage_rollup counters ADD into one row per machine × day × tool (migrations/0003):
 // clients upload the same counter many times over — once per process — so storing
@@ -289,12 +300,19 @@ async function writeToD1(
     // machine_days gets one row per distinct day rather than one per batch.
     const days = new Set<string>();
 
+    // The earliest day this batch shows the machine installed for an agent, if it does.
+    let installedDay: string | null = null;
+    const installedOn = (day: string): void => {
+      if (installedDay === null || day < installedDay) installedDay = day;
+    };
+
     const usage = batch.filter((e) => e.event === 'usage_rollup');
     if (usage.length > 0) {
       const upsertUsage = env.DB.prepare(UPSERT_USAGE);
       const [version, os, arch, nodeMajor] = envelopeCols;
       for (const u of foldUsage(usage, receivedAt)) {
         days.add(u.day);
+        if (isAgentRun(u.kind, u.name)) installedOn(u.day);
         stmts.push(
           upsertUsage.bind(
             u.day,
@@ -321,6 +339,7 @@ async function writeToD1(
       const day = (e.ts ?? receivedAt).slice(0, 10);
       days.add(day);
       if (e.event === 'index' && (firstIndexDay === null || day < firstIndexDay)) firstIndexDay = day;
+      if (e.event === 'install') installedOn(day);
       stmts.push(
         insertEvent.bind(
           receivedAt,
@@ -335,12 +354,13 @@ async function writeToD1(
     }
 
     const prod = common.ci === true ? 0 : 1;
+    const container = common.container === true ? 1 : 0;
     const upsertDay = env.DB.prepare(UPSERT_MACHINE_DAY);
-    for (const day of days) stmts.push(upsertDay.bind(machineId, day, prod));
+    for (const day of days) stmts.push(upsertDay.bind(machineId, day, prod, container));
 
     const firstDay = [...days].sort()[0];
     if (firstDay !== undefined) {
-      stmts.push(env.DB.prepare(UPSERT_FIRST_SEEN).bind(machineId, firstDay, firstIndexDay));
+      stmts.push(env.DB.prepare(UPSERT_FIRST_SEEN).bind(machineId, firstDay, firstIndexDay, installedDay));
     }
 
     await env.DB.batch(stmts);

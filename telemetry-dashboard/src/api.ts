@@ -396,6 +396,10 @@ interface WindowRow {
   prod_machines: number;
   returning_machines: number;
   regular_machines: number;
+  user_machines: number;
+  returning_users: number;
+  regular_users: number;
+  container_machines: number;
 }
 
 /**
@@ -409,22 +413,25 @@ interface WindowRow {
  * numbers, and says so: counting them here is the 10-million-row scan this
  * endpoint used to run.
  *
- * `returning_machines` is the number to read as people: machines outside CI seen
- * on two or more days of the window. Most machine ids are seen on one day only (a
- * fresh container, a cloud sandbox, an install tried once), so `production_users`,
- * every id outside CI, counts several times as many "users" as there are.
+ * `users` is the number to read as people: machines outside CI on which CodeGraph
+ * has been installed for an AI agent (the installer ran, or an agent started the
+ * engine; telemetry-worker/migrations/0006). Most machine ids are seen on one day
+ * only, a fresh container or a cloud sandbox that indexed once, so
+ * `production_users`, every id outside CI, counts several times as many as there
+ * are users.
  */
 async function summary(env: Env, range: Range): Promise<ApiResult> {
   const { from, to } = range;
   const isWindow = WINDOW_DAYS.includes(range.days);
   const batch = await env.DB.batch([
     env.DB.prepare(
-      `SELECT day, machines, prod_machines, returning_machines, regular_machines
+      `SELECT day, machines, prod_machines, returning_machines, regular_machines,
+              user_machines, returning_users, regular_users, container_machines
          FROM window_machines
         WHERE window_days = ? AND day <= ? AND day >= ?
         ORDER BY day DESC LIMIT 1`,
     ).bind(isWindow ? range.days : -1, to, addDays(to, -WINDOW_LAG_DAYS)),
-    env.DB.prepare(`SELECT day, machines, prod_machines FROM daily_machines WHERE day = ?`).bind(
+    env.DB.prepare(`SELECT day, machines, prod_machines, user_machines FROM daily_machines WHERE day = ?`).bind(
       range.days === 1 ? to : '',
     ),
     env.DB.prepare(
@@ -439,11 +446,11 @@ async function summary(env: Env, range: Range): Promise<ApiResult> {
   ]);
 
   const window = firstOf<WindowRow>(batch[0]);
-  const single = firstOf<{ day: string; machines: number; prod_machines: number }>(batch[1]);
+  const single = firstOf<{ day: string; machines: number; prod_machines: number; user_machines: number | null }>(batch[1]);
   const cohorts = firstOf<{ through: string | null; n: number }>(batch[2]);
   const lastCohort = firstOf<{ day: string | null }>(batch[4])?.day ?? null;
 
-  // Machines first seen after the newest counted cohort (today, as a rule) are not
+  // Machines that became users after the newest counted cohort (today, as a rule) are not
   // in `cohort_activation` yet. A few days of them are read off the index; more
   // than that means the cron is behind, and the count stops where the cohorts do.
   let newMachines = cohorts?.n ?? 0;
@@ -451,7 +458,7 @@ async function summary(env: Env, range: Range): Promise<ApiResult> {
   const liveFrom = lastCohort !== null && lastCohort >= from ? addDays(lastCohort, 1) : from;
   if (liveFrom <= to && daysApart(liveFrom, to) < LIVE_COHORT_DAYS) {
     const live = await env.DB.prepare(
-      `SELECT count(*) AS n FROM machine_first_seen WHERE first_day BETWEEN ? AND ?`,
+      `SELECT count(*) AS n FROM machine_first_seen WHERE installed_day BETWEEN ? AND ?`,
     )
       .bind(liveFrom, to)
       .first<{ n: number }>();
@@ -480,16 +487,29 @@ async function summary(env: Env, range: Range): Promise<ApiResult> {
           : null,
       /** The window lengths that are counted, for the page to name when the range is not one. */
       counted_windows: WINDOW_DAYS,
-      /** Machines outside CI seen on any day of the window. Most are seen on one day only. */
+      /**
+       * Machines outside CI with CodeGraph installed for an AI agent, seen in the
+       * window. Null for a range that is not counted, and for a day rolled up before
+       * users were.
+       */
+      users: window?.user_machines ?? single?.user_machines ?? null,
+      /** Of `users`, those seen on two or more days of the window; null for a single day. */
+      returning_users: window?.returning_users ?? null,
+      /** …and on five or more. */
+      regular_users: window?.regular_users ?? null,
+      /** Machines that reported from inside a container or a cloud workspace (engine schema 3 on). */
+      container_machines: window?.container_machines ?? null,
+      /** Every machine id outside CI seen on any day of the window. Most are seen on one day only. */
       production_users: machines?.prod_machines ?? null,
       active_machines: machines?.machines ?? null,
       /** Of `production_users`, those seen on two or more days of the window; null for a single day. */
       returning_machines: window?.returning_machines ?? null,
       /** …and on five or more. */
       regular_machines: window?.regular_machines ?? null,
-      new_machines: newMachines,
-      /** The last first-seen day in `new_machines`; earlier than the range's end when the cron is behind. */
-      new_machines_through: newThrough,
+      /** Machines that became users in the range. */
+      new_users: newMachines,
+      /** The last day counted in `new_users`; earlier than the range's end when the cron is behind. */
+      new_users_through: newThrough,
       installs: eventCount('install'),
       uninstalls: eventCount('uninstall'),
       index_runs: eventCount('index'),
@@ -522,6 +542,8 @@ interface SeriesSpec {
   live?: boolean;
   /** The last day this series has numbers for, when that is not the event rollup's. */
   coverage?: string;
+  /** The first value can be NULL for a day that was rolled up before it was counted: a gap, not a zero. */
+  gaps?: boolean;
 }
 
 /**
@@ -544,10 +566,11 @@ const SERIES: Record<string, SeriesSpec> = {
     binds: (r) => [r.from, r.to],
   },
   new_installs: {
-    title: 'New installs',
-    labels: ['New machines'],
-    // Counted per cohort by the cron: a range of `machine_first_seen` is half a
-    // million rows a month. The newest cohort is yesterday's, so today is a gap.
+    title: 'New users',
+    labels: ['New users'],
+    // Machines by the day they became users. Counted per cohort by the cron: a range
+    // of `machine_first_seen` is half a million rows a month. The newest cohort is
+    // yesterday's, so today is a gap.
     sql: `SELECT first_day AS day, sum(machines) AS a, NULL AS b
             FROM cohort_activation
            WHERE first_day BETWEEN ? AND ?
@@ -556,11 +579,12 @@ const SERIES: Record<string, SeriesSpec> = {
     coverage: COHORT_COVERAGE_SQL,
   },
   production_users: {
-    title: 'Daily machines',
-    labels: ['Machines outside CI'],
-    sql: `SELECT day, prod_machines AS a, NULL AS b
+    title: 'Daily users',
+    labels: ['Users', 'All machines outside CI'],
+    sql: `SELECT day, user_machines AS a, prod_machines AS b
             FROM daily_machines WHERE day BETWEEN ? AND ?`,
     binds: (r) => [r.from, r.to],
+    gaps: true,
   },
   indexing_activity: {
     title: 'Daily indexing activity',
@@ -602,14 +626,17 @@ async function timeseries(env: Env, url: URL, range: Range): Promise<ApiResult> 
   const labels = dayList(range);
   const a = new Map<string, number>();
   const b = new Map<string, number>();
+  const notCounted = new Set<string>();
   for (const row of results) {
+    if (row.a === null && spec.gaps) notCounted.add(row.day);
     a.set(row.day, row.a ?? 0);
     b.set(row.day, row.b ?? 0);
   }
 
   const fill = (byDay: Map<string, number>): (number | null)[] =>
     spec.live ? densify(labels, byDay) : densifyCovered(labels, byDay, coveredThrough);
-  const datasets = [{ label: spec.labels[0], data: fill(a) }];
+  const first = fill(a).map((value, i) => (notCounted.has(labels[i]!) ? null : value));
+  const datasets = [{ label: spec.labels[0], data: first }];
   if (spec.labels.length === 2) datasets.push({ label: spec.labels[1], data: fill(b) });
 
   return {
