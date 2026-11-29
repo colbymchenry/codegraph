@@ -15,6 +15,11 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### New Features
 
 - The repository now ships an agent plugin with CodeGraph skills and the MCP server config, installable from any agent that reads `.agents` plugin marketplaces, including Codex and Claude Code.
+- `CODEGRAPH_EXPLORE_MAX_CHARS` caps the size of a `codegraph_explore` answer, for a host whose agents ask often and pay for every answer on each later turn. The default answer size is unchanged.
+
+### Fixes
+
+- `codegraph_explore` and `codegraph explore` answer a query that names two or more symbols with those symbols and the code around them, sized to what was named, instead of filling the whole answer with code that only shares a word with the names. Words beside the names no longer widen the search. `CODEGRAPH_EXPLORE_NAMED_SIZING=0` restores the old answer.
 
 
 ## [1.6.5] - 2026-11-28

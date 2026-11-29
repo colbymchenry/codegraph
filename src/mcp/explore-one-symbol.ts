@@ -77,6 +77,67 @@ export function oneSymbolQueryName(query: string): string | null {
   return name !== undefined && isQueryNameToken(name) ? name : null;
 }
 
+/**
+ * A token written the way code names things: a capital, a digit, an underscore
+ * or a qualifier in it (`Router`, `goValueIsCall`, `parse_args`, `pkg::run`). A
+ * lowercase word may as well be English (`router`, `dispatch`), and is never
+ * taken for a name here even when a symbol has that name.
+ */
+const WRITTEN_AS_CODE = /[\p{Lu}\p{N}_$]|\.|::/u;
+
+/** Symbols a query may be anchored on: more is a survey of an area. */
+export const MAX_NAMED_SYMBOLS = 8;
+
+/** The tokens of `query` written like code, in the order written, once each. */
+export function codeShapedQueryTokens(query: string): string[] {
+  const tokens: string[] = [];
+  for (const raw of query.split(/[\s,;?!]+/)) {
+    const token = raw
+      .replace(/^[`'"([{<]+/, '')
+      .replace(/(?:\(\))?[`'")\]}>.:]*$/, '')
+      .replace(/\(\)$/, '');
+    if (!token || !isQueryNameToken(token) || !WRITTEN_AS_CODE.test(token)) continue;
+    if (!tokens.includes(token)) tokens.push(token);
+  }
+  return tokens;
+}
+
+/** The symbols a query names: the names as written, and what they define. */
+export interface NamedSymbolAnchors {
+  names: string[];
+  defs: Node[];
+}
+
+/**
+ * The symbols a query is ANCHORED on: its tokens that are written like code
+ * and that the index defines ({@link oneSymbolDefinitions}: one to three
+ * hand-written definitions each), when there are two to
+ * {@link MAX_NAMED_SYMBOLS} of them.
+ *
+ * The query may hold other things beside them, and usually does: words for
+ * what is wanted of those symbols (`getCallSites getIncomingEdges callers
+ * order`), a name the index does not have, a name with more definitions than
+ * one symbol has. None of that makes the code asked about any less the code
+ * named. Such a word or name is still matched as before where it is a symbol's
+ * exact name; it is only no anchor, so the answer is not sized to it.
+ *
+ * Null with fewer than two anchors: one name and question words is the
+ * one-symbol answer, one name among other words describes an area, and so does
+ * a query with no name. Null past the cap, which is a survey.
+ */
+export function namedSymbolAnchors(cg: CodeGraph, query: string): NamedSymbolAnchors | null {
+  const names: string[] = [];
+  const defs = new Map<string, Node>();
+  for (const token of codeShapedQueryTokens(query)) {
+    const found = oneSymbolDefinitions(cg, token);
+    if (!found) continue;
+    names.push(token);
+    if (names.length > MAX_NAMED_SYMBOLS) return null;
+    for (const def of found) defs.set(def.id, def);
+  }
+  return names.length >= 2 ? { names, defs: [...defs.values()] } : null;
+}
+
 /** Node kinds that are a definition a one-symbol answer can be about. */
 const DEFINITION_KINDS: ReadonlySet<NodeKind> = new Set<NodeKind>([
   'function', 'method', 'component', 'class', 'struct', 'interface', 'trait', 'protocol',
