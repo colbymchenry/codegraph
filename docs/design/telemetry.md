@@ -61,8 +61,9 @@ Common envelope on every batch (identity revalidated before each request):
 | `codegraph_version` | `0.9.12` | from package.json |
 | `os` / `arch` | `darwin` / `arm64` | `process.platform` / `process.arch` |
 | `node_major` | `22` | major only |
-| `ci` | `false` | `CI` env var present |
-| `schema_version` | `2` | bump when the schema changes (v2 dropped `index.sqlite_backend`) |
+| `ci` | `false` | `CI`, or a variable a CI system sets (`inCi` in `src/telemetry/index.ts`) |
+| `container` | `false` | inside a container or a cloud workspace (`inContainer`): the platform's own variables, Docker's and Podman's marker files, the runtime named in `/proc/1/cgroup`, or `/etc/hostname` mounted from the runtime's store. A fresh container mints a new machine id, so the dashboard has to be able to tell them from people's machines |
+| `schema_version` | `3` | bump when the schema changes (v2 dropped `index.sqlite_backend`; v3 added `container`) |
 
 Event types:
 

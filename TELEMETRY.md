@@ -63,8 +63,9 @@ Every payload carries this envelope:
 | `codegraph_version` | `0.9.9` | |
 | `os` / `arch` | `darwin` / `arm64` | platform identifiers only |
 | `node_major` | `22` | major version only |
-| `ci` | `false` | whether the `CI` env var was set |
-| `schema_version` | `2` | bumped when this page changes (v2 dropped the `index` event's `sqlite_backend` field) |
+| `ci` | `false` | whether this is a CI run: the `CI` env var, or one a CI system sets (`GITHUB_ACTIONS`, `JENKINS_URL`, `TF_BUILD`, …) |
+| `container` | `false` | whether CodeGraph is running inside a container or a cloud workspace (Docker, Podman, Kubernetes, Codespaces, Gitpod, a dev container). One true/false: nothing about the container is sent |
+| `schema_version` | `3` | bumped when this page changes (v2 dropped the `index` event's `sqlite_backend` field; v3 added `container`) |
 
 And one of four events:
 
