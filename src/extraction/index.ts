@@ -37,7 +37,7 @@ import { createYielder, type MaybeYield } from '../resolution/cooperative-yield'
 import { resurrectRefFromDroppedEdge } from '../resolution/resurrect-ref';
 import { createImportReader, reopenReferencesThroughRemovedFiles } from '../resolution/module-importers';
 import { manifestEvidence, type ManifestEvidence } from '../resolution/workspace-packages';
-import { MAX_SOURCE_FILE_SIZE_BYTES, oversizeStamp, readBoundedSource, readBoundedSourceSync } from '../file-limits';
+import { MAX_SOURCE_FILE_SIZE_BYTES, oversizeStamp, readBoundedSource, readBoundedSourceSync, readRegularFileSync } from '../file-limits';
 export { oversizeStamp };
 
 /**
@@ -458,9 +458,9 @@ function isValidUtf8(buf: Buffer): boolean {
 function readGitignorePatterns(giPath: string): string {
   let buf: Buffer;
   try {
-    buf = fs.readFileSync(giPath);
+    buf = readRegularFileSync(giPath);
   } catch {
-    return ''; // unreadable (permissions / race) — treat as absent
+    return ''; // unreadable (permissions / race), or no regular file — treat as absent
   }
   // A NUL byte never appears in real gitignore text, and a fatal UTF-8 decode
   // catches the rest. Such a file isn't ignore patterns at all.
@@ -542,7 +542,7 @@ function sparseCheckoutStamp(dir: string): string {
   if (!gitDir) return '';
   let patterns: string;
   try {
-    patterns = fs.readFileSync(path.join(gitDir, 'info', 'sparse-checkout'), 'utf8');
+    patterns = readRegularFileSync(path.join(gitDir, 'info', 'sparse-checkout'), 'utf8');
   } catch {
     return '';
   }
@@ -550,7 +550,7 @@ function sparseCheckoutStamp(dir: string): string {
   // linked worktree's git dir holds only its own `config.worktree`.
   const switches = ['config', 'config.worktree'].flatMap((name) => {
     try {
-      return fs.readFileSync(path.join(gitDir, name), 'utf8').split('\n').filter((line) => /sparsecheckout/i.test(line));
+      return readRegularFileSync(path.join(gitDir, name), 'utf8').split('\n').filter((line) => /sparsecheckout/i.test(line));
     } catch {
       return [];
     }
@@ -2454,7 +2454,7 @@ export class ExtractionOrchestrator {
     const rel = dir ? `${dir}/package.json` : 'package.json';
     if (this.detectionInputs && !this.detectionInputs.diskPaths.has(rel)) this.detectionInputs.diskPaths.set(rel, diskSignature(manifest));
     try {
-      const pkg = JSON.parse(fs.readFileSync(manifest, 'utf8')) as Record<string, unknown>;
+      const pkg = JSON.parse(readRegularFileSync(manifest, 'utf8')) as Record<string, unknown>;
       declared = new Set();
       for (const field of ['dependencies', 'devDependencies', 'peerDependencies']) {
         const group = pkg[field];
