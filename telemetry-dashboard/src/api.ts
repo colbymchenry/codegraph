@@ -280,7 +280,7 @@ async function meta(env: Env): Promise<ApiResult> {
         const run = JSON.parse(state.value) as Record<string, unknown>;
         const count = (key: string): number => (typeof run[key] === 'number' ? (run[key] as number) : 0);
         const left = {
-          days: count('deferred') + count('short_left') + count('failed'),
+          days: count('days_left'),
           windows: count('windows_left'),
           cohorts: run.cohorts_complete === false,
         };

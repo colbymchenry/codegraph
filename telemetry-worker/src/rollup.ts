@@ -1065,9 +1065,11 @@ export async function runScheduled(env: Env, atMs: number): Promise<void> {
   // The week that is still arriving, yesterday first.
   const lookback: string[] = [];
   for (let back = 1; back <= ROLLUP_LOOKBACK_DAYS; back++) lookback.push(utcDay(atMs - back * DAY_MS));
+  let weekLeft = 0;
   for (const day of lookback) {
     if (!dueAgain(state.regular[day], atMs, day === yesterday)) continue;
     if (await roll(day)) state.regular[day] = stamp;
+    else weekLeft++;
   }
   const lookbackMoved = firstIndexMoved;
   // Only the days a run comes back to are remembered; older keys have done their job.
@@ -1136,6 +1138,8 @@ export async function runScheduled(env: Env, atMs: number): Promise<void> {
     deferred: deferred.length,
     /** Older days found missing or short and not rolled up yet. */
     short_left: shortLeft,
+    /** Every day still due a rollup after this run, of the week and older: what the dashboard says is to come. */
+    days_left: weekLeft + shortLeft,
     rows,
     failed: failed.length,
     /** Days whose windows this run counted, and days whose windows are still due. */

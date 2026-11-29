@@ -558,7 +558,8 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
       d1.onBatch = null;
 
       expect(failed.error?.message).toMatch(/rollup run incomplete/);
-      expect(failed.summary).toMatchObject({ days: [], failed: AGAIN.length });
+      // Every day of the week is still to come, and the summary says so once each.
+      expect(failed.summary).toMatchObject({ days: [], failed: AGAIN.length, days_left: AGAIN.length });
       // Three waits, then the statement is given up on: the run does not sit on it.
       expect(pauses.filter((ms) => ms >= 3_000).length).toBe(3 * AGAIN.length);
       // No day is presented as counted: its markers are written last.
@@ -715,8 +716,9 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
       expect((first.summary!.days as string[]).slice(0, AGAIN.length)).toEqual(AGAIN);
       expect(first.summary).toMatchObject({ windows: 4, windows_left: 0, cohorts_recounted: 61, failed: 0 });
       // Not every older day is, and the page is told how many are left.
-      const left = Number(first.summary!.short_left) + Number(first.summary!.deferred);
+      const left = Number(first.summary!.days_left);
       expect(left).toBeGreaterThan(0);
+      expect(left).toBe(Number(first.summary!.short_left));
       expect(Number(first.summary!.caught_up)).toBeGreaterThan(20);
       at('2026-10-05T01:00:00Z');
       const during = await api('/api/meta');

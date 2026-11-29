@@ -345,7 +345,7 @@ field "…with when it happened"                  rollup_error.at      2026-07-1
 field "nothing is said to be catching up"       rollup_catching_up   null "$META"
 # What a run after an outage leaves for the next ones: the page says how much is not counted yet.
 npx wrangler d1 execute codegraph-telemetry --local \
-  --command "INSERT INTO rollup_state (key, value, updated_at) VALUES ('last_run', '{\"msg\":\"rollup run\",\"deferred\":2,\"short_left\":17,\"failed\":0,\"windows_left\":1,\"cohorts_complete\":true}', '2026-07-11T00:41:00.000Z')" >/dev/null 2>&1
+  --command "INSERT INTO rollup_state (key, value, updated_at) VALUES ('last_run', '{\"msg\":\"rollup run\",\"deferred\":2,\"short_left\":17,\"days_left\":19,\"failed\":0,\"windows_left\":1,\"cohorts_complete\":true}', '2026-07-11T00:41:00.000Z')" >/dev/null 2>&1
 META="$(get "/api/meta")"
 field "days a run left for the next are counted" rollup_catching_up.days    19    "$META"
 field "…and windows not counted yet"            rollup_catching_up.windows 1     "$META"

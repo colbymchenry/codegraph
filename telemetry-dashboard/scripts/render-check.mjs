@@ -515,7 +515,7 @@ async function main() {
     execFileSync('npx', ['wrangler', 'd1', 'execute', 'codegraph-telemetry', '--local', '--command', sql], { cwd: root, stdio: 'ignore' });
   d1(
     `INSERT INTO rollup_state (key, value, updated_at) VALUES
-       ('last_run', '{"deferred":3,"short_left":20,"failed":0,"windows_left":0,"cohorts_complete":true}', '2026-07-11T00:41:00.000Z'),
+       ('last_run', '{"deferred":3,"short_left":23,"days_left":23,"failed":0,"windows_left":0,"cohorts_complete":true}', '2026-07-11T00:41:00.000Z'),
        ('last_error', '{"at":"2026-07-11T00:41:00.000Z","message":"window count of 2026-07-07: D1_ERROR: D1 DB is overloaded."}', '2026-07-11T00:41:00.000Z')`,
   );
   try {
