@@ -97,6 +97,8 @@ import {
   symbolsInSpans,
 } from './explore-dedup';
 import {
+  namedSymbolAnchors,
+  type NamedSymbolAnchors,
   oneSymbolDefinitions,
   oneSymbolQueryName,
   renderOneSymbolAnswer,
@@ -318,6 +320,83 @@ export interface ExploreOutputBudget {
    * advisory — the server NEVER rejects or rate-limits extra explore calls.
    */
   includeBudgetNote: boolean;
+}
+
+/**
+ * Below this an answer is framed as the small tiers frame theirs: no
+ * relationships section, no list of further files, no advisory note on how
+ * many calls a project takes. Those are 3,000 characters and more whatever the
+ * query, which a 24,000-character answer carries easily and a 9,000-character
+ * one is a third of. The note that says what was shown whole and what was cut
+ * stays: it is what the answer owes the reader, at any size.
+ */
+const LEAN_FRAME_BELOW_CHARS = 18000;
+
+/** `budget` held to `chars`, with the small tiers' frame when that is a small answer. */
+function heldTo(budget: ExploreOutputBudget, chars: number): ExploreOutputBudget {
+  const lean = chars < LEAN_FRAME_BELOW_CHARS
+    ? { includeRelationships: false, includeAdditionalFiles: false, includeBudgetNote: false }
+    : {};
+  return { ...budget, ...lean, maxOutputChars: chars, maxCharsPerFile: Math.min(budget.maxCharsPerFile, chars) };
+}
+
+/**
+ * What a small answer holds beside source once it is framed lean: the blast
+ * radius and the file headers.
+ */
+const NAMED_SIZING_FRAME_CHARS = 2500;
+/** The least such an answer keeps for the code around the named symbols. */
+const NAMED_SIZING_MIN_CONTEXT_CHARS = 4000;
+/** A rendered source line, with its number: measured mean across the README repos. */
+const NAMED_SIZING_CHARS_PER_LINE = 60;
+
+/**
+ * `budget` for a query anchored on named symbols, sized to the code those
+ * names stand for: the answer's frame, the symbols' own source, and as much
+ * again for the code around them (the path between them, their callers), never
+ * less than 4,000 characters of it. Never more than the tier's budget, so
+ * naming large symbols changes nothing, and a larger project never gets less
+ * than a smaller one for the same names. A small answer is framed lean (see
+ * `LEAN_FRAME_BELOW_CHARS`).
+ *
+ * Without it every such answer was filled to the tier's ceiling: four helper
+ * functions of 58 lines came back as 483 lines, most of it code the query had
+ * not named. An agent that gets 25,000 characters for a question grep answers
+ * in 350 stops asking, and runs grep for the next thirty lookups.
+ *
+ * The frame is counted because it is spent first: sized without it, two
+ * ten-line functions left 500 characters for their own file.
+ */
+export function sizedToNamedSymbols(budget: ExploreOutputBudget, defs: readonly Node[]): ExploreOutputBudget {
+  const lines = defs.reduce((sum, def) => sum + Math.max(1, (def.endLine ?? def.startLine) - def.startLine + 1), 0);
+  const source = lines * NAMED_SIZING_CHARS_PER_LINE;
+  const sized = NAMED_SIZING_FRAME_CHARS + source + Math.max(source, NAMED_SIZING_MIN_CONTEXT_CHARS);
+  if (sized >= budget.maxOutputChars) return budget;
+  return heldTo(budget, sized);
+}
+
+/** The least a capped answer may be: its frame, and a function or two of source. */
+export const MIN_EXPLORE_CAP_CHARS = 6000;
+
+/**
+ * `budget` with its answer held to `cap` characters, as a host sets it in
+ * `CODEGRAPH_EXPLORE_MAX_CHARS`. The tiers are sized for an agent that answers a
+ * question from one or two explore calls and reads nothing else. An agent that
+ * edits code asks more often and for less, and pays for every answer again on
+ * each later turn: measured on such agents, three answers a run at the tier's
+ * ceiling brought in four times the text they saved in file reads. A host that
+ * pays that way can ask for smaller answers; the default is unchanged.
+ *
+ * A cap is never less than {@link MIN_EXPLORE_CAP_CHARS} and never raises a
+ * tier. Anything that is not a whole number leaves the budget as it is. Like
+ * a tier's own budget it bounds what the answer shows; the notes that close an
+ * answer are written after it, so the text runs a thousand or two past.
+ */
+export function cappedExploreBudget(budget: ExploreOutputBudget, cap: string | undefined): ExploreOutputBudget {
+  if (cap === undefined || !/^\d+$/.test(cap.trim())) return budget;
+  const chars = Math.max(MIN_EXPLORE_CAP_CHARS, Number(cap.trim()));
+  if (chars >= budget.maxOutputChars) return budget;
+  return heldTo(budget, chars);
 }
 
 export function getExploreOutputBudget(fileCount: number): ExploreOutputBudget {
@@ -4498,6 +4577,7 @@ export class ToolHandler {
     } catch {
       budget = getExploreOutputBudget(Infinity);
     }
+    budget = cappedExploreBudget(budget, process.env.CODEGRAPH_EXPLORE_MAX_CHARS);
     const maxFiles = clamp((args.maxFiles as number) || budget.defaultMaxFiles, 1, 20);
 
     // File paths named in the query become PINNED files: guaranteed admission,
@@ -4558,6 +4638,24 @@ export class ToolHandler {
       const oneSymbol = this.exploreOneSymbol(cg, matchQuery, query, projectRoot, budget, maxFiles, indexedFileCount);
       if (oneSymbol) return oneSymbol;
     }
+
+    // A query that names two or more symbols the index defines —
+    // `goStatementEnd goHeaderValueEnd goValueIsCall`, or `getCallSites
+    // getIncomingEdges callers order` — asks about that code, whatever other
+    // words it holds. The answer is gathered from those definitions and sized
+    // to them (see `sizedToNamedSymbols`). Null for every other query, which
+    // keeps the tier's budget and the word search. A pinned file or line is
+    // the general path's, as it is for the one-symbol answer.
+    let anchors: NamedSymbolAnchors | null = null;
+    if (
+      pinnedFiles.length === 0 && unresolvedPathSpans.length === 0 && lineAnchors.length === 0
+      && process.env.CODEGRAPH_EXPLORE_NAMED_SIZING !== '0'
+    ) {
+      try {
+        anchors = namedSymbolAnchors(cg, matchQuery);
+      } catch { /* never fail an explore call: the query keeps the general answer */ }
+    }
+    if (anchors) budget = sizedToNamedSymbols(budget, anchors.defs);
 
     // A same-named file the span did not pin is named in the summary line, so
     // an agent that did mean it sees where it went instead of a silent drop.
@@ -4632,6 +4730,13 @@ export class ToolHandler {
       traversalDepth: 3,
       maxNodes: 200,
       minScore: 0.2,
+      // The query's words are then matched as exact names and no other way.
+      // Looked up by its parts, `goValueIsCall` ("value", "is", "call") seeded
+      // `Call` in the C++ resolver and `head` in another language's, and a word
+      // beside the names ("order", "statement") seeded every symbol with that
+      // word in it: all of it took the budget from the code asked for. The
+      // words still rank what the graph gathers around the names.
+      ...(anchors ? { seedNames: [], exactNamesOnly: true } : {}),
     });
 
     // Pinned files' symbols enter the gather unconditionally — the agent named

@@ -756,4 +756,14 @@ export interface FindRelevantContextOptions {
    * SEGMENTS the query's words name are seeded here instead.
    */
   seedNames?: string[];
+
+  /**
+   * The query is anchored on names the index defines, so its words are matched
+   * as exact names and no other way: no stem or prefix of a name, no text
+   * search, no camelCase part of a name. Each of those widens a description
+   * into the code it may mean; around an exact name they only add code that
+   * shares a word with it (`goValueIsCall` → a C++ `Call`). The graph around
+   * the matched definitions is gathered as for any query.
+   */
+  exactNamesOnly?: boolean;
 }
