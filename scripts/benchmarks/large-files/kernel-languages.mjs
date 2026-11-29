@@ -9,6 +9,7 @@
 // the file was given up on, or the shape has none to yield). Cases over 2 seconds a megabyte
 // are marked and listed at the end. Set CODEGRAPH_KERNEL=0 to time the wasm extractor.
 // BENCH_WRITE=<folder> writes the files out instead of timing them (for compare-graphs.mjs).
+// BENCH_CASES=<language/shape,…> runs exactly those cases, and BENCH_LIST=1 prints the cases and stops.
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -193,6 +194,20 @@ const LANGUAGES = {
 
 for (const [language, shapes] of Object.entries(more(fill, bytes))) Object.assign(LANGUAGES[language], shapes);
 
+// BENCH_CASES=<language/shape,…> runs exactly those; BENCH_LIST=1 prints the cases and stops. The
+// regression gate uses both, to run what is left after a case that hung (scripts/regression).
+const exactly = process.env.BENCH_CASES ? process.env.BENCH_CASES.split(',') : null;
+if (process.env.BENCH_LIST) {
+  for (const language of onlyLanguages ? onlyLanguages.split(',') : Object.keys(LANGUAGES)) {
+    const { ext, ...shapes } = LANGUAGES[language];
+    for (const shape of Object.keys(shapes)) {
+      if (onlyShapes && !onlyShapes.split(',').includes(shape)) continue;
+      if (!exactly || exactly.includes(`${language}/${shape}`)) console.log(`${language}/${shape}`);
+    }
+  }
+  process.exit(0);
+}
+
 if (process.env.BENCH_WRITE) {
   for (const [language, { ext, ...shapes }] of Object.entries(LANGUAGES)) {
     for (const [shape, text] of Object.entries(shapes)) {
@@ -220,6 +235,7 @@ for (const language of languages) {
   const { ext, ...shapes } = LANGUAGES[language];
   for (const [shape, text] of Object.entries(shapes)) {
     if (onlyShapes && !onlyShapes.split(',').includes(shape)) continue;
+    if (exactly && !exactly.includes(`${language}/${shape}`)) continue;
     const dir = mkdtempSync(join(tmpdir(), 'cg-bench-big-'));
     mkdirSync(join(dir, 'src'));
     const source = text();

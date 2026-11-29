@@ -10,7 +10,8 @@
 // routes or edges gave the engine nothing to link, so it measured nothing. A case with a file
 // over the engine's size limit is marked NOT MEASURED, because the engine leaves that file out.
 // Set CODEGRAPH_KERNEL=0 to time the wasm extractor. BENCH_WRITE=<folder> writes the projects
-// out instead of timing them (for compare-graphs.mjs).
+// out instead of timing them (for compare-graphs.mjs). BENCH_CASES=<name,name…> runs exactly those
+// cases, and BENCH_LIST=1 prints the names of the cases and stops.
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -395,7 +396,14 @@ Object.assign(CASES, {
 });
 
 const wanted = only ? only.split(',') : null;
-const names = Object.keys(CASES).filter((name) => !wanted || wanted.some((w) => name === w || name.startsWith(w)));
+// BENCH_CASES=<name,name…> runs exactly those; BENCH_LIST=1 prints the names and stops. The
+// regression gate uses both, to run what is left after a case that hung (scripts/regression).
+const exactly = process.env.BENCH_CASES ? process.env.BENCH_CASES.split(',') : null;
+const names = Object.keys(CASES).filter((name) => (!wanted || wanted.some((w) => name === w || name.startsWith(w))) && (!exactly || exactly.includes(name)));
+if (process.env.BENCH_LIST) {
+  console.log(names.join('\n'));
+  process.exit(0);
+}
 
 // A small first run, so the first case timed does not pay for loading the engine.
 {
