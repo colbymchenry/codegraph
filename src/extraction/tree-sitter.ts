@@ -25,7 +25,7 @@ import { stripCppTemplateArgs, isCppConstructorDeclaration, cAliasTypeNames, cDe
 import { NestedIntervals, scanCppBraceScopes, type CppBraceScopes } from './languages/cpp-brace-scopes';
 import { appendCppMacroMethods } from './languages/cpp-macro-methods';
 import { rustImplItemOwner, rustImplTypeName } from './languages/rust';
-import { rustMacroArgRefs } from './languages/rust-macro-calls';
+import { rustDeclaredExpressionMacros, rustMacroArgRefs } from './languages/rust-macro-calls';
 import { goAliasTypeNames, goEmbeddedTypeName, goInterfaceMethodTypeNames, goStructFieldTypeNames } from './languages/go';
 import {
   dartMisparsedCtor, dartMisparsedCtorIn, dartMisparsedGenericCall, dartReceiverOf, dartTypeArgumentsType,
@@ -974,6 +974,15 @@ export class TreeSitterExtractor {
   // A Go candidate also keeps the value container it came from: the flush
   // reads its scope from there when the function shadows the name (#2596).
   private fnRefCandidates: Array<FnRefCandidate & { fromNodeId: string; goNode?: SyntaxNode }> = [];
+  /** The Rust macros this file declares to take Rust code (rustDeclaredExpressionMacros); null until a macro is met. */
+  private rustDeclaredMacros: ReadonlySet<string> | null = null;
+  /**
+   * Function values read from Rust macro tokens (#3484). They join
+   * fnRefCandidates behind the syntax tree's own at the flush, which keeps
+   * one reference per function and name: a value plain code writes stays
+   * the one kept, where it was, whatever a macro before it names.
+   */
+  private rustMacroFnRefCandidates: Array<FnRefCandidate & { fromNodeId: string }> = [];
   // Memoized "is this a Vue store file" verdict (per-extractor = per-file).
   private vueStoreFile: boolean | null = null;
   // An object literal hung on a path (`window.App = {…}`, `ns.mod = {…}`) is
@@ -1260,6 +1269,10 @@ export class TreeSitterExtractor {
    * callback + same-file ops struct) — is.
    */
   private flushFnRefCandidates(): void {
+    if (this.rustMacroFnRefCandidates.length > 0) {
+      pushAll(this.fnRefCandidates, this.rustMacroFnRefCandidates);
+      this.rustMacroFnRefCandidates = [];
+    }
     if (this.fnRefCandidates.length === 0) return;
     const candidates = this.fnRefCandidates;
     this.fnRefCandidates = [];
@@ -7601,13 +7614,33 @@ export class TreeSitterExtractor {
    * `format!("{}", label())`, `assert_eq!(count(), 3)`, `vec![x; size()]`,
    * `write!(f, "{}", self.code.as_str())`, `matches!(c, Code::A | Code::B)`
    * (#3251) — read from its token tree as the call extractor names them
-   * (rustMacroArgRefs). Mirrored by the kernel's extract_rust_macro_refs.
+   * (rustMacroArgRefs), and the functions those arguments pass as values
+   * (#3484), which join the file's other candidates, behind them, for the
+   * gate at its end (flushFnRefCandidates). A macro the file declares to
+   * take Rust code is read like the listed ones. Mirrored by the kernel's
+   * extract_rust_macro_refs.
    */
   private extractRustMacroCalls(node: SyntaxNode): void {
     if (this.language !== 'rust') return;
     const fromId = this.nodeStack[this.nodeStack.length - 1];
     if (!fromId) return;
-    for (const r of rustMacroArgRefs(node, this.source)) {
+    if (this.rustDeclaredMacros === null) {
+      this.rustDeclaredMacros = this.tree && this.source.includes('macro_rules!')
+        ? rustDeclaredExpressionMacros(this.tree.rootNode, this.source)
+        : new Set();
+    }
+    for (const r of rustMacroArgRefs(node, this.source, this.rustDeclaredMacros)) {
+      if (r.kind === 'function_ref') {
+        this.rustMacroFnRefCandidates.push({
+          name: r.name,
+          line: r.at.startPosition.row + 1,
+          column: r.at.startPosition.column,
+          mode: r.mode ?? 'args',
+          explicitRef: r.name.includes('::'),
+          fromNodeId: fromId,
+        });
+        continue;
+      }
       this.unresolvedReferences.push({
         fromNodeId: fromId,
         referenceName: r.name,

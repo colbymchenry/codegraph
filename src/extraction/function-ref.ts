@@ -29,6 +29,10 @@
  * receiver isn't `this`/`self` (`pool.submit(obj.method)`, `Submit(c.store.Fetch)`)
  * retain their receiver (#1820), so resolution can use type/import scope
  * before considering a unique method name.
+ *
+ * A Rust macro's arguments are a flat token tree with none of these
+ * containers in it: the values written there are read from the tokens by
+ * `languages/rust-macro-calls.ts` (#3484) and join the candidates here.
  */
 
 import type { Node as SyntaxNode } from 'web-tree-sitter';
@@ -121,7 +125,7 @@ export interface FnRefSpec {
 }
 
 /** Names that are never function references even when grammars call them identifiers. */
-const NAME_STOPLIST = new Set([
+export const NAME_STOPLIST: ReadonlySet<string> = new Set([
   'this',
   'self',
   'super',

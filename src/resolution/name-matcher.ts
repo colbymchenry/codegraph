@@ -29,7 +29,7 @@ import { ambientModuleDeclarations, declaringFileAnswers, inBlock, isDeclaration
 import { leavesWorkspaceRoot } from './workspace-packages';
 import { isMinifiedContent } from '../extraction/generated-detection';
 import { getCargoWorkspaceCrateMap, parsePackageName, parseTargetPaths, parseWorkspaceMembers } from './frameworks/cargo-workspace';
-import { blankRustCode, readRustScopes, rustBindingAt, rustInnerBlockAt, rustBoundsOf, rustFnAt, rustImplAt, splitRustTopLevel, type RustBinding, type RustClosureCallee, type RustPatternSite, type RustScopes } from './rust-scopes';
+import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInnerBlockAt, rustBoundsOf, rustFnAt, rustImplAt, splitRustTopLevel, type RustBinding, type RustClosureCallee, type RustPatternSite, type RustScopes } from './rust-scopes';
 import { lineAt, linesOf } from './synth-utils';
 import { nodesAroundLine, nodesNamed, nodesAroundLineIn } from './nodes-around';
 /**
@@ -12882,6 +12882,14 @@ export function matchRustUseBoundName(ref: UnresolvedRef, context: ResolutionCon
       scoped.add(ref);
       return { original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: 'import' };
     }
+  }
+  // A value read back from a macro's tokens (#3484) may be the name a pattern
+  // binds there, which the tokens can't tell from a call's argument: the
+  // `count` of `assert!(xs.iter().all(|x| if let Some(count) = x { … }))`.
+  // A name written to bind it is no function's.
+  if (ref.referenceKind === 'function_ref') {
+    const scopes = rustScopesOf(ref.filePath, context);
+    if (scopes && rustBindsNameAt(scopes, name, offset)) return null;
   }
   const visible = rustVisibleUse(name, ref.filePath, offset, context);
   const local = ref.referenceKind === 'references' ? null : rustShadowingLocal(name, ref, offset, visible, context);
