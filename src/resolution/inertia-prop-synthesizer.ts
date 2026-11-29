@@ -35,75 +35,125 @@
 import type { Edge, Node } from '../types';
 import type { ResolutionContext } from './types';
 import type { MaybeYield } from './cooperative-yield';
-import { INERTIA_PROP_MARKER, clientCandidates } from './frameworks/inertia';
-import { isPropConsumer } from './inertia-props';
+import { INERTIA_PROP_MARKER, clientCandidates, inertiaResolver } from './frameworks/inertia';
+import { nodesAroundLineIn } from './nodes-around';
+import { isPropConsumer, isTypeDeclaration } from './inertia-props';
 
 /** Backstop only. */
 const FANOUT_CAP = 20000;
 
-/** Client component extensions Inertia resolves a page name to. */
+/** Client component extensions Inertia resolves a page name to, most likely first. */
 const PAGE_EXTENSIONS = ['.tsx', '.jsx', '.vue', '.svelte', '.ts', '.js'];
 
+/** Every `pages/` directory segment in a path, case-insensitively. */
+const PAGES_SEGMENT = /(?:^|\/)pages\//gi;
+
 /**
- * The file a page name renders into. Inertia resolves `"Reports/Index"` against
- * a pages directory by convention, so match on the path tail rather than
- * guessing a root — that works for `assets/js/Pages/`, `resources/js/Pages/`,
- * `app/javascript/Pages/` and anything else a project chose.
+ * Every page component in the project, by the page name that renders it.
+ *
+ * Inertia resolves `"Reports/Index"` against a pages directory, by
+ * convention, so a file's page name is its path below a `pages/` segment,
+ * without its extension — `assets/js/Pages/`, `resources/js/Pages/`,
+ * `app/javascript/Pages/` and anything else a project chose. Requiring the
+ * segment keeps an unrelated same-named module from being mistaken for the
+ * page component.
+ *
+ * Built once from the file list, so a page is found with one lookup instead
+ * of a pass over every file for each of six extensions. Where two files
+ * claim a name, the more likely extension wins, then the shorter path —
+ * deeper paths are usually variants (a `__tests__` copy, a storybook story).
+ * Keys are lower-cased: the old tail match was case-insensitive and a page
+ * name's case is the server author's, not the file system's.
  */
-export function findPageFile(page: string, files: readonly string[]): string | null {
-  const wanted = page.replace(/\\/g, '/').replace(/^\/+/, '');
-  const candidates: string[] = [];
-  for (const ext of PAGE_EXTENSIONS) {
-    const tail = `/${wanted}${ext}`.toLowerCase();
-    for (const file of files) {
-      const lower = file.toLowerCase();
-      if (!lower.endsWith(tail)) continue;
-      // Require a `pages/` segment so an unrelated same-named module cannot be
-      // mistaken for the page component.
-      if (!/(^|\/)pages\//i.test(file)) continue;
-      candidates.push(file);
+export function pageIndex(files: Iterable<string>): Map<string, string> {
+  const best = new Map<string, { file: string; rank: number }>();
+  for (const file of files) {
+    const dot = file.lastIndexOf('.');
+    if (dot < 0) continue;
+    const rank = PAGE_EXTENSIONS.indexOf(file.slice(dot).toLowerCase());
+    if (rank < 0) continue;
+    PAGES_SEGMENT.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = PAGES_SEGMENT.exec(file)) !== null) {
+      const key = file.slice(m.index + m[0].length, dot).toLowerCase();
+      if (key) {
+        const held = best.get(key);
+        if (!held || rank < held.rank || (rank === held.rank && file.length < held.file.length)) {
+          best.set(key, { file, rank });
+        }
+      }
+      // A `pages/` nested under another (`Pages/admin/pages/X`) names the file again.
+      PAGES_SEGMENT.lastIndex = m.index + m[0].length - 1;
     }
-    if (candidates.length > 0) break;
   }
-  if (candidates.length === 0) return null;
-  // Shortest path wins when a project has more than one match — deeper paths
-  // are usually variants (a `__tests__` copy, a storybook story).
-  return candidates.sort((a, b) => a.length - b.length)[0]!;
+  const out = new Map<string, string>();
+  for (const [key, { file }] of best) out.set(key, file);
+  return out;
 }
 
-/** The innermost node whose line range contains `line`. */
-function innermostAt(nodes: readonly Node[], line: number): Node | null {
+/** The index key a page name is looked up under. */
+function pageKey(page: string): string {
+  return page.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+}
+
+/** The file a page name renders into, or null. One-off form of `pageIndex`. */
+export function findPageFile(page: string, files: readonly string[]): string | null {
+  return pageIndex(files).get(pageKey(page)) ?? null;
+}
+
+/**
+ * The symbol that reads a name on `line`: the innermost node holding the
+ * line, or null when any node holding it is a type-level declaration. A
+ * TypeScript interface's members are nodes of their own, so the innermost
+ * node of `neverDrawn: string` inside `interface Props` is the member — a
+ * `property`, which would count as a consumer — and the declaration would
+ * make every typed prop look read. Being inside the declaration at all is
+ * what decides.
+ */
+function consumerAt(nodes: readonly Node[], line: number): Node | null {
   let best: Node | null = null;
-  for (const node of nodes) {
+  for (const node of nodesAroundLineIn(nodes, line)) {
     if (node.kind === 'file') continue;
     const end = node.endLine ?? node.startLine;
     if (node.startLine > line || end < line) continue;
+    if (isTypeDeclaration(node.kind)) return null;
     if (!best) { best = node; continue; }
     const bestSpan = (best.endLine ?? best.startLine) - best.startLine;
     if (end - node.startLine < bestSpan) best = node;
   }
-  return best;
+  return best && isPropConsumer(best.kind) ? best : null;
 }
 
-/** 1-based line numbers where `name` occurs as a whole identifier. */
-function occurrenceLines(source: string, name: string): number[] {
-  const lines: number[] = [];
-  const re = new RegExp(`(?<![\\w$])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w$])`, 'g');
+/**
+ * The 1-based lines each identifier of a page's source occurs on, read in
+ * one pass. A page is asked about each of its props, in both spellings, so
+ * reading the source again per name made a page cost its props times its
+ * length.
+ */
+function identifierLines(source: string): Map<string, number[]> {
+  const out = new Map<string, number[]>();
+  const re = /[A-Za-z_$][\w$]*/g;
   let line = 1;
   let last = 0;
   let m: RegExpExecArray | null;
   while ((m = re.exec(source)) !== null) {
-    for (let i = last; i < m.index; i++) if (source[i] === '\n') line++;
+    for (let i = source.indexOf('\n', last); i !== -1 && i < m.index; i = source.indexOf('\n', i + 1)) line++;
     last = m.index;
-    lines.push(line);
+    const lines = out.get(m[0]);
+    if (!lines) out.set(m[0], [line]);
+    else if (lines[lines.length - 1] !== line) lines.push(line);
   }
-  return lines;
+  return out;
 }
 
 export async function inertiaPropEdges(
   ctx: ResolutionContext,
   onYield: MaybeYield
 ): Promise<Edge[]> {
+  // Only a project that declares Inertia gets the pass at all; everything
+  // below reads the graph and the file list.
+  if (!inertiaResolver.detect(ctx)) return [];
+
   const props: Node[] = [];
   let scanned = 0;
   for (const node of ctx.iterateNodesByKind?.('property') ?? ctx.getNodesByKind('property')) {
@@ -112,8 +162,8 @@ export async function inertiaPropEdges(
   }
   if (props.length === 0) return [];
 
-  const files = ctx.getAllFiles();
-  const pageFileCache = new Map<string, string | null>();
+  const pages = pageIndex(ctx.getAllFiles());
+  const pageCache = new Map<string, { file: string; nodes: readonly Node[]; idents: Map<string, number[]> } | null>();
   const edges: Edge[] = [];
   const seen = new Set<string>();
 
@@ -122,25 +172,23 @@ export async function inertiaPropEdges(
     const page = prop.decorators?.find((d) => d.startsWith('page='))?.slice(5);
     if (!page) continue;
 
-    let pageFile = pageFileCache.get(page);
-    if (pageFile === undefined) {
-      pageFile = findPageFile(page, files);
-      pageFileCache.set(page, pageFile);
+    let entry = pageCache.get(page);
+    if (entry === undefined) {
+      const file = pages.get(pageKey(page));
+      const source = file ? ctx.readFile(file) : null;
+      entry = file && source ? { file, nodes: ctx.getNodesInFile(file), idents: identifierLines(source) } : null;
+      pageCache.set(page, entry);
     }
-    if (!pageFile) continue;
-
-    const source = ctx.readFile(pageFile);
-    if (!source) continue;
-    const pageNodes = ctx.getNodesInFile(pageFile);
+    if (!entry) continue;
     const preserved = prop.decorators?.includes('preserve_case') ?? false;
 
     for (const candidate of clientCandidates(prop.name, preserved)) {
-      for (const line of occurrenceLines(source, candidate)) {
-        const owner = innermostAt(pageNodes, line);
+      for (const line of entry.idents.get(candidate) ?? []) {
+        const owner = consumerAt(entry.nodes, line);
         // An occurrence outside every symbol (a bare import line, module-level
         // JSX) has no consumer to attribute — counting it would reintroduce the
         // "named somewhere in the file" fallacy this pass exists to avoid.
-        if (!owner || !isPropConsumer(owner.kind)) continue;
+        if (!owner) continue;
         const key = `${owner.id}>${prop.id}`;
         if (seen.has(key) || edges.length >= FANOUT_CAP) continue;
         seen.add(key);
@@ -159,7 +207,7 @@ export async function inertiaPropEdges(
             // Which spelling actually matched, so a camelizing project and a
             // verbatim one are distinguishable without knowing the setting.
             clientKey: candidate,
-            registeredAt: `${pageFile}:${line}`,
+            registeredAt: `${entry.file}:${line}`,
           },
         });
       }

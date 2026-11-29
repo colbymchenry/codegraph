@@ -5446,10 +5446,10 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'svelteKitPageEdges', gate: (has) => has('svelte'), run: (_q, c, y) => svelteKitPageComponentEdges(c, y) },
   { name: 'svelteKitLinkEdges', gate: (has) => has('svelte'), run: (_q, c, y) => svelteKitLinkEdges(c, y) },
   { name: 'nixOptionEdges', gate: (has) => has('nix'), run: (q, _c, y) => nixOptionPathEdges(q, y) },
-  // Inertia prop map to the page component that reads it. ALWAYS gated: the
-  // server half may be PHP, Ruby or Elixir and the client half TSX/Vue/Svelte,
-  // and the pass is a no-op unless the framework resolver emitted prop nodes.
-  { name: 'inertiaPropEdges', gate: ALWAYS, run: (_q, c, y) => inertiaPropEdges(c, y) },
+  // Inertia prop map to the page component that reads it. The render call is
+  // PHP, Ruby or Elixir, so a project with none of them is skipped here; the
+  // pass itself returns at once unless the project declares Inertia.
+  { name: 'inertiaPropEdges', gate: (has) => has('php', 'ruby', 'elixir'), run: (_q, c, y) => inertiaPropEdges(c, y) },
 ];
 
 /**

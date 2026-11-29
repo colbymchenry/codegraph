@@ -20,7 +20,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { initGrammars, loadAllGrammars } from '../src/extraction/grammars';
 import { propKeysFromMap, clientCandidates, inertiaResolver } from '../src/resolution/frameworks/inertia';
-import { findPageFile } from '../src/resolution/inertia-prop-synthesizer';
+import { findPageFile, inertiaPropEdges, pageIndex } from '../src/resolution/inertia-prop-synthesizer';
 
 beforeAll(async () => {
   await initGrammars();
@@ -107,6 +107,43 @@ describe('findPageFile — Inertia page-name convention', () => {
 
   it('returns null for a page with no component', () => {
     expect(findPageFile('Missing/Page', files)).toBeNull();
+  });
+
+  it('names a page by its whole path below pages/, not by a matching tail', () => {
+    // Inertia resolves `Index` to `Pages/Index`, never to `Pages/Reports/Index`.
+    expect(findPageFile('Index', files)).toBeNull();
+  });
+
+  it('prefers the likelier extension, then the shorter path', () => {
+    const index = pageIndex([
+      'resources/js/Pages/Users/Show.vue',
+      'resources/js/Pages/Users/Show.tsx',
+      'resources/js/__tests__/fixtures/Pages/Users/Show.tsx',
+    ]);
+    expect(index.get('users/show')).toBe('resources/js/Pages/Users/Show.tsx');
+  });
+
+  it('builds the whole index in one pass over the file list', () => {
+    let reads = 0;
+    const files = Array.from({ length: 2000 }, (_, i) => `resources/js/Pages/Area${i}/Index.tsx`);
+    const counted = { [Symbol.iterator]: function* () { for (const f of files) { reads++; yield f; } } };
+    const index = pageIndex(counted);
+    expect(reads).toBe(files.length);
+    expect(index.get('area1999/index')).toBe('resources/js/Pages/Area1999/Index.tsx');
+  });
+});
+
+describe('inertia prop pass — gated to projects that declare Inertia', () => {
+  it('returns at once, reading no nodes, when no manifest names Inertia', async () => {
+    let nodeReads = 0;
+    const ctx = {
+      readFile: (p: string) => (p === 'composer.json' ? '{"require":{"laravel/framework":"^11"}}' : null),
+      getAllFiles: () => ['composer.json', 'app/Http/Controllers/HomeController.php'],
+      getNodesByKind: () => { nodeReads++; return []; },
+      iterateNodesByKind: () => { nodeReads++; return []; },
+    } as any;
+    expect(await inertiaPropEdges(ctx, async () => {})).toEqual([]);
+    expect(nodeReads).toBe(0);
   });
 });
 
@@ -286,7 +323,8 @@ export function formatTotal(total: number): string {
 
   it('creates a node per emitted prop, named as the server wrote it', () => {
     const props = (cg as any).db.db
-      .prepare(`SELECT name, qualified_name q FROM nodes WHERE kind='property' ORDER BY name`)
+      // Server-side props only: TypeScript interface members are `property` nodes too.
+      .prepare(`SELECT name, qualified_name q FROM nodes WHERE kind='property' AND language='ruby' ORDER BY name`)
       .all();
     expect(props.map((p: any) => p.name)).toEqual(['never_drawn', 'total', 'user_display_name']);
     expect(props.find((p: any) => p.name === 'total').q).toBe('Reports/Index.total');
@@ -337,7 +375,7 @@ export function formatTotal(total: number): string {
     const dead = (cg as any).db.db
       .prepare(
         `SELECT n.name FROM nodes n
-          WHERE n.kind = 'property'
+          WHERE n.kind = 'property' AND n.language = 'ruby'
             AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.target = n.id)`
       )
       .all();

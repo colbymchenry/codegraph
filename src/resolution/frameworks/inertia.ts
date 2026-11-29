@@ -32,6 +32,7 @@ import type { Node } from '../../types';
 import { detectLanguage } from '../../extraction/grammars';
 import { stripCommentsForRegex, type CommentLang } from '../strip-comments';
 import { phoenixCamelizeLower, stripPreserveCase } from '../inertia-props';
+import { lineAt } from '../synth-utils';
 
 /** Marks a node this resolver created, and carries the page it belongs to. */
 export const INERTIA_PROP_MARKER = 'inertia-prop';
@@ -214,7 +215,7 @@ export const inertiaResolver: FrameworkResolver = {
         const mapText = balancedSlice(safe, braceAt);
         for (const { key, preserved, offset } of propKeysFromMap(mapText)) {
           const absolute = braceAt + offset;
-          const line = safe.slice(0, absolute).split('\n').length;
+          const line = lineAt(safe, absolute);
           nodes.push({
             id: `inertia-prop:${filePath}:${line}:${page}:${key}`,
             kind: 'property',

@@ -124,6 +124,10 @@ const DECLARATION_KINDS = new Set(['interface', 'type_alias', 'trait', 'protocol
  * reaches a server-rendered string and the test has to call the composer
  * directly. Excluding those would make a genuinely consumed export look dead.
  */
+export function isTypeDeclaration(kind: string): boolean {
+  return DECLARATION_KINDS.has(kind);
+}
+
 export function isPropConsumer(kind: string): boolean {
   if (DECLARATION_KINDS.has(kind)) return false;
   return CONSUMER_KINDS.has(kind);

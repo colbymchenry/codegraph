@@ -92,6 +92,12 @@ export function describeSynthesizedHop(edge: Edge | null | undefined): Synthesiz
       // Go: a call through a struct field holding a function, `d.refreshf(ctx)`;
       // `via` is the field it was copied from, which the wiring site writes.
       return hop(`func field ${quoted(m.field, 'a func field')}${m.via ? ` (set from \`${String(m.via)}\`)` : ''}`);
+    case 'inertia-prop':
+      // Inertia: a page component reading a prop its server render call hands it.
+      return hop(
+        `Inertia prop ${quoted(m.serverKey, 'a prop')} of ${quoted(m.page, 'a page')}`,
+        m.clientKey && m.clientKey !== m.serverKey ? ` — read as \`${String(m.clientKey)}\`` : '',
+      );
     default:
       // redux-thunk, cpp-override, gin-middleware-chain, flutter-build, …
       return hop(by.replace(/-/g, ' '));
