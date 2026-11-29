@@ -23713,11 +23713,16 @@ export function tsImportedTypeFile(written: string, ref: UnresolvedRef, context:
  *
  * Returns the bare type name (generics stripped, dotted package stripped) or
  * null when no matching field is in the enclosing class.
+ *
+ * `depth` is how many Kotlin aliases (`val a = b`) were followed to get here
+ * (kotlinDeclaredTypeIn), handed on so a property's initializer goes on
+ * counting where the caller stopped.
  */
 function inferJavaFieldReceiverType(
   receiverName: string,
   ref: UnresolvedRef,
   context: ResolutionContext,
+  depth = 0,
 ): string | null {
   const inFile = context.getNodesInFile(ref.filePath);
   if (inFile.length === 0) return null;
@@ -23743,7 +23748,7 @@ function inferJavaFieldReceiverType(
     const anon: Node = enclosing;
     const own = inFile.find((n) => (n.kind === 'field' || n.kind === 'constant' || n.kind === 'variable') &&
       n.qualifiedName === `${anon.qualifiedName}::${receiverName}`);
-    if (own) return inferKotlinPropertyType(receiverName, own, anon, inFile, ref, context);
+    if (own) return inferKotlinPropertyType(receiverName, own, anon, inFile, ref, context, depth);
     let outer: Node | null = null;
     for (const n of inFile) {
       if ((n.kind !== 'class' && n.kind !== 'interface') || n.language !== ref.language) continue;
@@ -23772,7 +23777,7 @@ function inferJavaFieldReceiverType(
   // property (`class A(private val repo: Repo)`) is no node at all, so the
   // declared type has to be read from the declaration itself.
   if (ref.language === 'kotlin') {
-    return inferKotlinPropertyType(receiverName, field ?? null, enclosing, inFile, ref, context);
+    return inferKotlinPropertyType(receiverName, field ?? null, enclosing, inFile, ref, context, depth);
   }
   return field ? fieldSignatureType(field) : null;
 }
@@ -24225,6 +24230,13 @@ function javaReceiverDeclaredType(
  * header is the class's lines before its first member, so a same-named local
  * inside a method body is never read as the property. Returns null when no
  * declaration names a type; resolveMethodOnType still validates the method.
+ *
+ * The declaration is read where it is written, not where the call is: what
+ * `private val _prefs = prefs` names is the class's `prefs` (a constructor
+ * parameter), whatever local a method calling through `_prefs` has under
+ * that name. Read from the call, a local `val prefs = _prefs` there and the
+ * property named each other without end (#3527). `depth` is the count of
+ * aliases followed so far, which the initializer goes on from.
  */
 function inferKotlinPropertyType(
   name: string,
@@ -24233,15 +24245,17 @@ function inferKotlinPropertyType(
   inFile: Node[],
   ref: UnresolvedRef,
   context: ResolutionContext,
+  depth = 0,
 ): string | null {
   const lines = kotlinFileLines(ref.filePath, context);
   if (!lines) return null;
 
   if (property) {
     const text = lines.slice(Math.max(0, property.startLine - 1), Math.min(lines.length, property.endLine ?? property.startLine));
-    return kotlinDeclaredTypeIn(text.join('\n'), name, ref, context);
+    const at: UnresolvedRef = property.startLine === ref.line ? ref : { ...ref, line: property.startLine };
+    return kotlinDeclaredTypeIn(text.join('\n'), name, at, context, depth);
   }
-  return kotlinDeclaredTypeIn(kotlinClassHeader(owner, inFile, lines), name, ref, context);
+  return kotlinDeclaredTypeIn(kotlinClassHeader(owner, inFile, lines), name, ref, context, depth);
 }
 
 /** A file's lines through the context's per-file cache; null when unreadable. */
@@ -24320,6 +24334,7 @@ function kotlinOwnPropertyType(
   owner: Node,
   ref: UnresolvedRef,
   context: ResolutionContext,
+  depth = 0,
 ): string | null | undefined {
   const inFile = context.getNodesInFile(owner.filePath);
   const qualified = `${owner.qualifiedName}::${name}`;
@@ -24335,7 +24350,7 @@ function kotlinOwnPropertyType(
   }
   // Read the declaration in the owner's file, as if the ref sat there.
   const at: UnresolvedRef = { ...ref, filePath: owner.filePath, line: property?.startLine ?? owner.startLine };
-  return inferKotlinPropertyType(name, property, owner, inFile, at, context);
+  return inferKotlinPropertyType(name, property, owner, inFile, at, context, depth);
 }
 
 /**
@@ -24350,10 +24365,11 @@ function kotlinInheritedPropertyType(
   owner: Node,
   ref: UnresolvedRef,
   context: ResolutionContext,
+  depth = 0,
 ): string | null {
   const seen = new Set<string>([owner.id]);
   let level: Node[] = [owner];
-  for (let depth = 0; depth < 4 && level.length > 0; depth++) {
+  for (let up = 0; up < 4 && level.length > 0; up++) {
     const next: Node[] = [];
     for (const cls of level) {
       const lines = kotlinFileLines(cls.filePath, context);
@@ -24368,7 +24384,7 @@ function kotlinInheritedPropertyType(
         if (supers.length !== 1 || seen.has(supers[0]!.id)) continue;
         const sup = supers[0]!;
         seen.add(sup.id);
-        const type = kotlinOwnPropertyType(name, sup, ref, context);
+        const type = kotlinOwnPropertyType(name, sup, ref, context, depth);
         if (type !== undefined) return type;
         next.push(sup);
       }
@@ -24424,6 +24440,12 @@ export const KOTLIN_EXTERNAL_TYPE = '\u0000external';
  * constructor call `name = Type(…)`, or a call `name = Owner.fn(…)` /
  * `name = fn(…)`, typed by `fn`'s declared return type. KOTLIN_EXTERNAL_TYPE
  * when the owner is not a project type; null when nothing names a type.
+ *
+ * `ref` sits on the declaration's line: an alias (`val old = ws`) is read
+ * from there, as the value in scope where it is written. `depth` counts the
+ * aliases followed to reach this declaration, and at most three are, on
+ * every path: each one that goes through a property or a superclass (#3527)
+ * counts with those that go through a local.
  */
 function kotlinDeclaredTypeIn(
   text: string,
@@ -24559,13 +24581,15 @@ function kotlinReceiverDeclaredType(
     for (const i of kotlinLocalScanLines(ref, context, lines.length)) {
       const line = lines[i];
       if (!line || line.length > 10_000 || !declares.test(line)) continue;
-      const local = kotlinDeclaredTypeIn(line, name, ref, context, depth);
+      // Read where it is written: what `val a = b` names is the `b` in scope
+      // on that line, not a local `b` declared between it and the call.
+      const local = kotlinDeclaredTypeIn(line, name, i + 1 === ref.line ? ref : { ...ref, line: i + 1 }, context, depth);
       if (local) return local;
       localDeclared = true;
       break;
     }
   }
-  const property = inferJavaFieldReceiverType(name, ref, context);
+  const property = inferJavaFieldReceiverType(name, ref, context, depth);
   if (property) return property;
   // A typed parameter of the enclosing function or lambda (`webSocket:
   // WebSocket` in an overridden callback).
@@ -24577,8 +24601,8 @@ function kotlinReceiverDeclaredType(
   // declares the name itself.
   const around = kotlinEnclosingClasses(ref, context);
   const owner = around[around.length - 1];
-  if (!owner || around.some((c) => kotlinOwnPropertyType(name, c, ref, context) !== undefined)) return null;
-  return kotlinInheritedPropertyType(name, owner, ref, context);
+  if (!owner || around.some((c) => kotlinOwnPropertyType(name, c, ref, context, depth) !== undefined)) return null;
+  return kotlinInheritedPropertyType(name, owner, ref, context, depth);
 }
 
 /** The tightest Kotlin class or interface enclosing `ref`'s line. */
@@ -24607,6 +24631,48 @@ function kotlinEnclosingClasses(ref: UnresolvedRef, context: ResolutionContext):
   return out;
 }
 
+/** Node kinds whose lines are a Kotlin class's own. */
+const KOTLIN_CLASS_KINDS = new Set<Node['kind']>(['class', 'interface', 'enum']);
+
+/**
+ * A Kotlin file's lines by scope: whether each (0-based) is inside a
+ * function, and the innermost class around each (1-based, as latestAround
+ * gives them). Read once per file.
+ */
+function kotlinLineScopes(filePath: string, context: ResolutionContext): { inFunction: Uint8Array; classAt: Array<Node | undefined> } {
+  return fileScan(context, `kotlin-line-scopes\0${filePath}`, () => {
+    const nodes = context.getNodesInFile(filePath).filter((n) => n.language === 'kotlin');
+    const fns = nodes.filter((n) => n.kind === 'function' || n.kind === 'method');
+    const inFunction = new Uint8Array(fns.reduce((most, n) => Math.max(most, n.endLine ?? n.startLine), 0) + 1);
+    for (const n of fns) inFunction.fill(1, Math.max(0, n.startLine - 1), n.endLine ?? n.startLine);
+    return { inFunction, classAt: latestAround(nodes.filter((n) => KOTLIN_CLASS_KINDS.has(n.kind))) };
+  });
+}
+
+/**
+ * For Kotlin code on `ref`'s line that is in no function — a property's
+ * initializer, a class header, top-level code — whether a (0-based) line
+ * above it declares nothing such code can name: a line inside a function
+ * (its parameters and locals are its own) or inside a class that isn't one
+ * around the code (its constructor parameters and properties are that
+ * class's). Null when `ref` is inside a function, whose scans are bounded by
+ * the function.
+ *
+ * A property's initializer is read on the property's line (#3527), so these
+ * are the lines `private val held = item` can take `item` from: the class's
+ * header and the properties above, not `fun first(item: Other)` written
+ * above the property, nor `class Before(val item: Other)` above the class.
+ */
+function kotlinHiddenOutsideFunctions(ref: UnresolvedRef, context: ResolutionContext): ((i: number) => boolean) | null {
+  const { inFunction, classAt } = kotlinLineScopes(ref.filePath, context);
+  if (ref.line < 1 || inFunction[ref.line - 1]) return null;
+  return (i: number): boolean => {
+    if (inFunction[i]) return true;
+    const cls = classAt[i + 1];
+    return cls !== undefined && !(cls.startLine <= ref.line && (cls.endLine ?? cls.startLine) >= ref.line);
+  };
+}
+
 /**
  * The 0-based lines a Kotlin local visible at `ref` may be declared on,
  * nearest first: the enclosing function above the call, then — when that
@@ -24614,7 +24680,9 @@ function kotlinEnclosingClasses(ref: UnresolvedRef, context: ResolutionContext):
  * function) — each outer function above the nested one, whose locals it
  * captures. Lines of a function nested in a scanned one that does not
  * enclose `ref` are skipped: its locals are not visible. Outside any
- * function, every line above the call.
+ * function (a property's initializer, top-level code), the lines above the
+ * call that such code sees (kotlinHiddenOutsideFunctions): a property of its
+ * class above it, never a local of a method written above it.
  */
 function kotlinLocalScanLines(ref: UnresolvedRef, context: ResolutionContext, lineCount: number): number[] {
   const callIdx = Math.max(0, Math.min(lineCount - 1, ref.line - 1));
@@ -24626,7 +24694,8 @@ function kotlinLocalScanLines(ref: UnresolvedRef, context: ResolutionContext, li
     .sort((a, b) => b.startLine - a.startLine);
   const out: number[] = [];
   if (enclosing.length === 0) {
-    for (let i = callIdx; i >= 0; i--) out.push(i);
+    const hidden = kotlinHiddenOutsideFunctions(ref, context);
+    for (let i = callIdx; i >= 0; i--) if (!hidden?.(i)) out.push(i);
     return out;
   }
   let hi = callIdx;
@@ -26055,7 +26124,10 @@ export function inferLocalReceiverType(
   // A Pascal routine nested in another declares its names for itself, and the
   // calling routine's own declarations name a receiver in a name list too
   // (`Doc, Doc2: TDocVariantData`), unlike another routine's above it (#2550).
-  const nestedElsewhere = ref.language === 'pascal' ? pascalNestedRoutineLines(ref.filePath, startIdx, context) : null;
+  // Kotlin code in no function is scanned from the top of the file, and sees
+  // only its own class's lines there (kotlinHiddenOutsideFunctions).
+  const nestedElsewhere = ref.language === 'pascal' ? pascalNestedRoutineLines(ref.filePath, startIdx, context)
+    : ref.language === 'kotlin' ? kotlinHiddenOutsideFunctions(ref, context) : null;
   const ownFrom = ref.language === 'pascal'
     ? Math.max(startIdx, pascalRoutineHeaderIndex(ref.filePath, lines, callIdx, context))
     : -1;
@@ -26112,7 +26184,13 @@ export function inferLocalReceiverType(
   // semantics.
   if (!componentScoped) {
     const states = getInferScanStates(context);
-    const key = `${ref.filePath}|${startIdx}|${ref.language}|${scanReceiver}`;
+    // What Kotlin code outside any function sees depends on the class it is
+    // in, so its scans are kept by that class, apart from a function's that
+    // starts on the file's first line.
+    const outside = nestedElsewhere && ref.language === 'kotlin'
+      ? `|outside:${kotlinLineScopes(ref.filePath, context).classAt[ref.line]?.startLine ?? 0}`
+      : '';
+    const key = `${ref.filePath}|${startIdx}|${ref.language}|${scanReceiver}${outside}`;
     // query(hi) over [lo..hi] under one memo key (see above).
     const scan = (stateKey: string, lo: number, hi: number): string | null => {
       const state = states.get(stateKey);
