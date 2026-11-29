@@ -645,12 +645,28 @@ function isPythonModuleGlobal(node: Node, context: ResolutionContext): boolean {
       n.startLine <= node.startLine && n.endLine >= node.startLine);
 }
 
-/** How one line binds a name: `global`, a plain `name = value` / `name: T`, an import, or any other binding. */
+/**
+ * What a `for` or `with` target takes its value from, where the statement
+ * gives one plain name one value: the iterable of `for name in <iterable>` (a
+ * loop statement or a comprehension clause), or the context manager of `with
+ * <manager> as name` / `as (a, name)` and the name's place in that tuple.
+ */
+type PythonTargetSource =
+  | { kind: 'loop'; iterable: string }
+  | { kind: 'with'; manager: string; index: number | null };
+
+/**
+ * How one line binds a name: `global`, a plain `name = value` / `name: T`, an
+ * import, or any other binding. A loop or `with` target says what it is bound
+ * from when that can be read (`from`, on the statement's first line), and
+ * `repeated` marks one read again on a continuation line of its statement,
+ * whose first line has already reported it.
+ */
 type PythonBinding =
   | { kind: 'global' }
   | { kind: 'assign'; type: string | null; value: string; line: number }
   | { kind: 'import'; key: string }
-  | { kind: 'other' };
+  | { kind: 'other'; from?: PythonTargetSource; line?: number; repeated?: boolean };
 
 const PYTHON_STATEMENT_STARTS = new WeakMap<ResolutionContext, Map<string, boolean[]>>();
 /** Per line: does it start a statement (bracket depth 0, no `\` continuation)? String contents are skipped. */
@@ -731,9 +747,12 @@ function pythonAssignment(line: string): { targets: string[]; value: string; aug
 /**
  * Every way the statement starting at line `index` binds `name`, read across
  * its continuation lines. Only statement lines can assign or import; any line
- * can bind through `as`, a loop, a lambda or the walrus.
+ * can bind through `as`, a loop, a lambda or the walrus. With `sources`, a
+ * loop or `with` target also says what it is bound from: only the reader that
+ * types a local asks (pythonScopeBindings, kept per def and name), since
+ * whether a name is bound at all is asked for every reference.
  */
-function pythonLineBindings(lines: string[], index: number, statements: boolean[], name: string): PythonBinding[] {
+function pythonLineBindings(lines: string[], index: number, statements: boolean[], name: string, sources = false): PythonBinding[] {
   let line = lines[index]!;
   if (statements[index]) for (let j = index + 1; j < lines.length && !statements[j]; j++) line += '\n' + lines[j];
   const out: PythonBinding[] = [];
@@ -778,10 +797,147 @@ function pythonLineBindings(lines: string[], index: number, statements: boolean[
       else if (new RegExp(`^\\s*del\\b`).test(line)) out.push({ kind: 'other' });
     }
   }
-  if (new RegExp(`\\b${escapeRegExp(name)}[ \\t]*:=|\\bas[ \\t]+${escapeRegExp(name)}\\b`).test(line)) out.push({ kind: 'other' });
-  for (const loop of line.matchAll(/\bfor\s+([^:]+?)\s+in\b/g)) if (word.test(loop[1]!)) out.push({ kind: 'other' });
+  const n = escapeRegExp(name);
+  // A target read from its statement's first line says what it is bound from;
+  // on a continuation line it is that same binding, read a second time.
+  const first = statements[index] === true;
+  const target = (from: PythonTargetSource | undefined): PythonBinding =>
+    first ? (from ? { kind: 'other', from, line: index } : { kind: 'other' }) : { kind: 'other', repeated: true };
+  if (new RegExp(`\\b${n}[ \\t]*:=`).test(line)) out.push({ kind: 'other' });
+  // `as name`, and `as (a, name)` / `as [a, name]`, which a `with` gives one value each.
+  if (new RegExp(`\\bas[ \\t]+${n}\\b|\\bas\\s*[(\\[][^)\\]]*(?<![\\w.])${n}\\b`).test(line)) {
+    out.push(target(sources && first ? pythonWithSource(line, name) : undefined));
+  }
+  // (Only a statement's first few loops over the name are read for what they bind it from.)
+  let read = 0;
+  for (const loop of line.matchAll(/\bfor\s+([^:]+?)\s+in\b/g)) {
+    if (!word.test(loop[1]!)) continue;
+    const plain = sources && first && loop[1]!.trim() === name && read++ < 4;
+    out.push(target(plain ? pythonLoopSource(line, loop.index!, loop.index! + loop[0].length) : undefined));
+  }
   for (const lambda of line.matchAll(/\blambda\b([^:]*):/g)) if (word.test(lambda[1]!)) out.push({ kind: 'other' });
   return out;
+}
+
+/**
+ * The iterable of the `for <name> in` clause at `forAt` of a statement, the
+ * text after its `in` (at `afterIn`): a loop statement's runs to the `:` that
+ * ends its header, a comprehension's to its next `if` / `for` clause or to the
+ * bracket that closes it. Undefined when it cannot be cut out whole, and for
+ * a clause that is text in a string.
+ *
+ * Read a physical line at a time from the clause on, strings blanked as it
+ * goes: a statement can be a table of ten thousand rows, and each of them a
+ * clause.
+ */
+function pythonLoopSource(statement: string, forAt: number, afterIn: number): PythonTargetSource | undefined {
+  let base = statement.lastIndexOf('\n', forAt) + 1;
+  let stop = statement.indexOf('\n', forAt);
+  if (stop < 0) stop = statement.length;
+  if (afterIn > stop) return undefined;
+  let code = pythonBlankStrings(statement.slice(base, stop));
+  if (!code.startsWith('for', forAt - base)) return undefined;
+  const isStatement = base === 0 && /^\s*(?:async\s+)?$/.test(code.slice(0, forAt));
+  let depth = 0;
+  let end = -1;
+  for (let i = afterIn, rows = 0; end < 0; i++) {
+    if (i >= stop) {
+      // The clause goes on, on the next line of the statement.
+      if (stop >= statement.length || ++rows > 64) return undefined;
+      base = stop + 1;
+      stop = statement.indexOf('\n', base);
+      if (stop < 0) stop = statement.length;
+      code = pythonBlankStrings(statement.slice(base, stop));
+      i = base - 1;
+      continue;
+    }
+    const c = code[i - base]!;
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') {
+      if (depth === 0) {
+        if (isStatement) return undefined;
+        end = i;
+      } else depth--;
+    } else if (depth === 0) {
+      if (isStatement ? c === ':' : (i === base || /\s/.test(code[i - base - 1]!)) && /^(?:if|for|async)\b/.test(code.slice(i - base, i - base + 6))) end = i;
+    }
+  }
+  const iterable = statement.slice(afterIn, end).trim();
+  return iterable ? { kind: 'loop', iterable } : undefined;
+}
+
+/**
+ * What a `with` statement binds `name` from: the context manager of the item
+ * whose target is the name itself (`with open(p) as name`), or a flat tuple or
+ * list of plain names holding it once (`as (out, name)`), with its place
+ * there. Undefined for any other statement, and for a target of another
+ * shape (a nested or starred one) or a name the statement binds twice.
+ */
+function pythonWithSource(statement: string, name: string): PythonTargetSource | undefined {
+  const head = /^\s*(?:async\s+)?with\b/.exec(statement);
+  if (!head || statement.length > 4000) return undefined;
+  const code = pythonBlankStrings(statement);
+  // The header runs to the `:` at bracket depth 0.
+  let depth = 0;
+  let end = -1;
+  for (let i = head[0].length; i < code.length && end < 0; i++) {
+    const c = code[i]!;
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (c === ':' && depth === 0) end = i;
+  }
+  if (end < 0) return undefined;
+  let from = head[0].length;
+  let to = end;
+  while (from < to && /\s/.test(code[from]!)) from++;
+  while (to > from && /\s/.test(code[to - 1]!)) to--;
+  // `with (a() as x, b() as y):` wraps its items in one pair of parentheses.
+  if (code[from] === '(' && pythonClosingParen(code, from) === to - 1 && /\sas\s/.test(code.slice(from + 1, to - 1)) &&
+      pythonTopLevelAs(code, from, to) < 0) {
+    from++;
+    to--;
+  }
+  let found: Extract<PythonTargetSource, { kind: 'with' }> | undefined;
+  let start = from;
+  depth = 0;
+  for (let i = from; i <= to; i++) {
+    const c = i < to ? code[i]! : ',';
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    if (c !== ',' || depth !== 0) continue;
+    const as = pythonTopLevelAs(code, start, i);
+    if (as >= 0) {
+      const written = code.slice(as + 2, i).trim();
+      let place: number | null | undefined;
+      if (written === name) place = null;
+      else if (/^[(\[][\s\S]*[)\]]$/.test(written)) {
+        const parts = pythonTopLevelParts(written.slice(1, -1)).map((p) => p.trim());
+        if (parts[parts.length - 1] === '') parts.pop();
+        if (parts.every((p) => /^[A-Za-z_]\w*$/.test(p)) && parts.filter((p) => p === name).length === 1) place = parts.indexOf(name);
+      }
+      if (place !== undefined) {
+        if (found) return undefined;
+        found = { kind: 'with', manager: statement.slice(start, as).trim(), index: place };
+      } else if (pythonTargetBinds(written, name)) {
+        return undefined;
+      }
+    }
+    start = i + 1;
+  }
+  return found && found.manager ? found : undefined;
+}
+
+/** Where the last ` as ` at bracket depth 0 of `code[from, to)` starts, or -1. */
+function pythonTopLevelAs(code: string, from: number, to: number): number {
+  let depth = 0;
+  let at = -1;
+  for (let i = from; i < to; i++) {
+    const c = code[i]!;
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (depth === 0 && c === 'a' && code[i + 1] === 's' && /\s/.test(code[i - 1] ?? '') && /[\s(\[]/.test(code[i + 2] ?? '')) at = i;
+  }
+  return at;
 }
 
 /**
@@ -1838,6 +1994,18 @@ export function matchFunctionRef(
   // test's parameter of its name receives.
   if (ref.language === 'python' && !candidates.some((n) => isFixtureInReach(n, ref.filePath, context)) &&
       isPythonLocallyBound(ref.referenceName, ref, context)) return null;
+  // That scan leaves a name the file imports to the import. Where the code
+  // around the reference binds such a name itself, the import was refused
+  // (isImportShadowedByPythonBinding), and no module-level namesake is meant
+  // either. A def nested where the reference can see it is that binding (#3430).
+  // A class keeps its link: a local named like a class the file imports is
+  // that class as a rule (`BaseModel = import_cached_base_model()`).
+  if (ref.language === 'python' && pythonFromImports(ref.filePath, context).has(ref.referenceName) &&
+      !candidates.some((n) => isFixtureInReach(n, ref.filePath, context)) &&
+      pythonReceiverBinding(ref.referenceName, ref, context) === 'local') {
+    candidates = candidates.filter((n) => n.kind !== 'function' || n.qualifiedName.includes('::'));
+    if (candidates.length === 0) return null;
+  }
   // Likewise a JS/TS parameter or local: lodash's `baseHas(object, key)` passes its own `object`.
   const jsLocal = jsFunctionLocalScope(ref.referenceName, ref, context);
   if (jsLocal) {
@@ -15786,6 +15954,28 @@ function jsForStatementOpenAtEnd(code: string, at: number): boolean {
 }
 
 /**
+ * Whether an import-resolved `result` is the file's import of a Python name
+ * read as a value while the code around the reference binds that name itself
+ * (pythonReceiverBinding): a parameter or a local of the function it is
+ * written in or of one enclosing it, a loop / `with` / `except` target, a
+ * nested `def`, or a lambda parameter or comprehension variable on its own
+ * statement. click's `Option.__init__(self, prompt=False)` reads its parameter
+ * at `prompt_text = prompt`, not the `termui.prompt` its file imports (#3430).
+ * The import answers before matchFunctionRef, whose own rule for this (#2219)
+ * leaves an imported name to the import. Only a function is refused. A local
+ * named like a class the file imports is that class as a rule: pydantic's
+ * `BaseModel = import_cached_base_model()` under an `if TYPE_CHECKING:` import
+ * of `BaseModel`, read by `issubclass(b, BaseModel)`. And a pytest fixture is
+ * what a test's parameter of its name receives, so it stays linked.
+ */
+export function isImportShadowedByPythonBinding(result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  if (ref.language !== 'python' || ref.referenceKind !== 'function_ref' || !/^[A-Za-z_]\w*$/.test(ref.referenceName)) return false;
+  const target = context.getNodeById?.(result.targetNodeId);
+  if (!target || target.kind !== 'function' || isPytestFixture(target, context)) return false;
+  return pythonReceiverBinding(ref.referenceName, ref, context) === 'local';
+}
+
+/**
  * Whether an import-resolved `result` is the file's import of the reference's
  * name while the calling JS/TS function binds that name itself, in a scope
  * that holds at the reference (jsBindingEnclosesReference): bitwarden's
@@ -24897,7 +25087,6 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   PY_BASES_MEMO.delete(context);
   PY_FILE_CLASSES.delete(context);
   PY_ATTR_CALL_MEMO.delete(context);
-  PY_FILE_DEFS.delete(context);
   PY_SCOPE_BINDINGS.delete(context);
   PY_LOCAL_CLASS_MEMO.delete(context);
   SFC_SCRIPT_RANGES.delete(context);
@@ -28809,6 +28998,9 @@ function matchMethodCallOn(
   let javaDeclared: ReturnType<typeof javaReceiverDeclaredType> | undefined;
   // A declaration read for the receiver, so its name names no class (Strategy 2).
   let declaredReceiver = false;
+  // A Python receiver that names a `def` where the call reads it: the name is
+  // the function's, and says nothing of a class (Strategy 2, Strategy 3's scoring).
+  let pythonDefReceiver = false;
   // The TS/JS type the receiver is declared with, when its member of the
   // method's name is a property (tsPropertyOwner): Strategy 3 guesses only
   // among the classes that extend or implement it.
@@ -28905,6 +29097,22 @@ function matchMethodCallOn(
         objectOrClass !== 'self' && objectOrClass !== 'cls') {
       const typed = matchPythonLocalClassCall(objectOrClass!, methodName!, ref, context);
       if (typed !== undefined) return typed;
+      // A receiver that names a `def` is what the def's decorator made of the
+      // function: the class a project decorator's `-> T` names, when it has
+      // one such decorator (#3445). Any other def is a function, or whatever
+      // its decorators return, and a class that only shares a word with the
+      // function's name is no likelier for it: click's `cli.invoke(ctx)` on a
+      // decorated `def cli` reached `CliRunner.invoke`.
+      const read = new Set<string>();
+      const made = pythonDefReceiverClass(objectOrClass!, ref, context, read);
+      if (made === 'runtime') return null;
+      if (made === 'unread') pythonDefReceiver = true;
+      else if (made) {
+        const hit = pythonMethodOnClass(made, methodName!, ref, context, read) ?? pythonSubclassMethod(made, methodName!, ref, context);
+        if (!hit) return null;
+        read.delete(ref.filePath);
+        return read.size > 0 ? { ...hit, metadata: { typeFrom: [...read].sort() } } : hit;
+      }
     }
     // A module-level instance of this file — `_svc = SceneService()` — called
     // from a function: the method its class has or inherits (#2582), as for a
@@ -29630,7 +29838,7 @@ function matchMethodCallOn(
   // Strategy 2: Instance variable receiver - try capitalized form to find class
   // e.g., "permissionEngine" → look for a class named "PermissionEngine"
   const capitalizedReceiver = objectOrClass!.charAt(0).toUpperCase() + objectOrClass!.slice(1);
-  if (capitalizedReceiver !== objectOrClass && !declaredReceiver) {
+  if (capitalizedReceiver !== objectOrClass && !declaredReceiver && !pythonDefReceiver) {
     const strat2 = nmTimedT('mc-capital', ref, (): ResolvedRef | null => {
       let fuzzyClassCandidates = preferCallSiteFile(
         withinCppTranslationUnit(context.getNodesByName(capitalizedReceiver).filter(isMethodOwnerKind), ref, context),
@@ -29925,7 +30133,7 @@ function matchMethodCallOn(
     // `body.respond_to?` to `RackBody#respond_to?`. A constant receiver
     // (`MarshalWithFallback.dumped?`) still names its owner.
     const rubyBangOrPredicate = ref.language === 'ruby' && /[!?]$/.test(methodName!) && /^[a-z_]/.test(receiverLink(objectOrClass!));
-    if (!rubyBangOrPredicate &&
+    if (!rubyBangOrPredicate && !pythonDefReceiver &&
         (targetMethods.length > 1 || (targetMethods.length === 1 && (scopedOut || pythonChain || rubySuiteNarrowed) && !narrowed))) {
       // What the receiver is named after is its last link: `builder.tokeniser`
       // is a Tokeniser, `table.Columns` no kind of table. In a python chain the
@@ -33888,22 +34096,6 @@ function matchPythonLocalClassCall(receiver: string, methodName: string, ref: Un
   return read.size > 0 ? { ...hit, metadata: { typeFrom: [...read].sort() } } : hit;
 }
 
-/** Per context: a python file's functions and methods, the latest-starting first, for the defs around a call. */
-const PY_FILE_DEFS = new WeakMap<ResolutionContext, Map<string, Node[]>>();
-
-function pythonFileDefs(filePath: string, context: ResolutionContext): Node[] {
-  const memo = pyMemo(PY_FILE_DEFS, context);
-  let hit = memo.get(filePath);
-  if (!hit) {
-    hit = context.getNodesInFile(filePath)
-      .filter((n) => n.kind === 'function' || n.kind === 'method')
-      .sort((a, b) => b.startLine - a.startLine);
-    if (memo.size >= PY_MEMO_CAP) memo.clear();
-    memo.set(filePath, hit);
-  }
-  return hit;
-}
-
 /**
  * Per context: a def and a name → what the def's parameter of that name is
  * annotated with (pythonParamAnnotation), and every binding of the name in the
@@ -33936,7 +34128,7 @@ function pythonScopeBindings(scope: Node, name: string, context: ResolutionConte
     };
     const bindings: PythonBinding[] = [];
     for (const i of pythonOwnLines(scope, scope.filePath, context)) {
-      if (names(i)) bindings.push(...pythonLineBindings(lines, i, statements, name));
+      if (names(i)) bindings.push(...pythonLineBindings(lines, i, statements, name, true));
     }
     hit = { param: pythonParamAnnotation(scope.signature ?? '', name), bindings };
     if (memo.size >= PY_MEMO_CAP) memo.clear();
@@ -34019,14 +34211,19 @@ const PY_LOCAL_CLASS_MEMO = new WeakMap<ResolutionContext, Map<string, { answer:
  * copies holds; `name = None` says nothing either way. Each class is the one
  * the file's imports name (pythonClassNamed), so one from outside the project,
  * as `from queue import Queue` gives, is none of the project's ('runtime').
+ * A loop or comprehension target holds an element of an iterable whose
+ * elements are written out or whose annotation names them (`list[T]`, a
+ * callee's `-> list[T]`), and a `with` target what a `contextmanager`
+ * generator yields (pythonTargetClass, #3446, #3445).
  *
  * Anything else that binds the name leaves its type unknown (null): a
- * parameter without an annotation, a `for` / `with` / `except` / comprehension
- * target, a tuple or augmented assignment, a walrus, an import, `del`, a
- * nested `def` or `class` of the name, a `nonlocal` write from a def nested in
- * the scope. So does a value that names no class — `{}` is a dict, and
- * `json.load(p)`, `Foo().data()` or a union are unknown — and a callee the
- * scope or a def around it rebinds (`Store = load(); reg = Store()`).
+ * parameter without an annotation, a loop or `with` target bound from
+ * anything else, an `except` target, a tuple or augmented assignment, a
+ * walrus, an import, `del`, a nested `def` or `class` of the name, a
+ * `nonlocal` write from a def nested in the scope. So does a value that names
+ * no class — `{}` is a dict, and `json.load(p)`, `Foo().data()` or a union
+ * are unknown — and a callee the scope or a def around it rebinds (`Store =
+ * load(); reg = Store()`).
  */
 function pythonLocalClass(
   scope: Node,
@@ -34067,6 +34264,15 @@ function pythonLocalClassUncached(
     evidence.push(ev);
   }
   for (const b of bindings) {
+    if (b.kind === 'other') {
+      if (b.repeated) continue;
+      // A loop or `with` target holds one value of what it is bound from,
+      // where that says what it makes (pythonTargetClass).
+      const held = b.from && viaLocalCalls ? pythonTargetClass(b.from, scope, { ...ref, line: (b.line ?? scope.startLine - 1) + 1 }, context, read) : null;
+      if (held === null) return null;
+      made.push(held);
+      continue;
+    }
     if (b.kind !== 'assign') return null;
     let ev: PythonAttrEvidence;
     if (b.type) {
@@ -34103,20 +34309,19 @@ function pythonLocalClassUncached(
     return evidence.length + made.length > 0 ? 'runtime' : null;
   }
 
-  // A def or class of the name nested in the scope binds it there, a def
-  // nested in it can rebind the scope's own through `nonlocal`, and `with … as
-  // (a, name)` binds it in a way pythonLineBindings doesn't read.
-  if (pythonFileDefs(filePath, context).some((n) => n.id !== scope.id && n.name === name &&
-      n.startLine > scope.startLine && n.endLine <= scope.endLine) ||
-      pythonFileClasses(filePath, context).some((n) => n.name === name &&
+  // A def or class of the name nested in the scope binds it there, and a def
+  // nested in it can rebind the scope's own through `nonlocal`.
+  if (nodesNamed(context, filePath, name).some((n) => n.name === name && n.id !== scope.id &&
+      (n.kind === 'function' || n.kind === 'method' || n.kind === 'class') &&
       n.startLine > scope.startLine && n.endLine <= scope.endLine)) return null;
   const lines = pythonMemberLines(filePath, context);
-  const n = escapeRegExp(name);
-  const nonlocal = new RegExp(`^\\s*nonlocal\\b.*(?<![\\w.])${n}\\b`);
-  const asTuple = new RegExp(`\\bas\\s*\\([^)]*(?<![\\w.])${n}\\b`);
-  for (let i = scope.startLine - 1; i < Math.min(scope.endLine, lines.length); i++) {
-    const line = lines[i]!;
-    if (line.includes(name) && (nonlocal.test(line) || asTuple.test(line))) return null;
+  if (pythonNameScan(context, `nonlocal\0${filePath}`, () => lines.some((line) => line.includes('nonlocal')))) {
+    const n = escapeRegExp(name);
+    const nonlocal = new RegExp(`^\\s*nonlocal\\b.*(?<![\\w.])${n}\\b`);
+    for (let i = scope.startLine - 1; i < Math.min(scope.endLine, lines.length); i++) {
+      const line = lines[i]!;
+      if (line.includes(name) && nonlocal.test(line)) return null;
+    }
   }
   return pythonAgree([...evidence.map((ev) => pythonEvidenceClass(ev, filePath, context, read, 0, null)), ...made]);
 }
@@ -34148,6 +34353,407 @@ function pythonLocalMethodResult(
   const owner = pythonLocalClassUncached(scope, call.head, at, context, read, false);
   if (!owner || owner === 'runtime') return null;
   return pythonFactoryType(`${owner.name}.${call.method}`, call.awaited, owner.filePath, context, read);
+}
+
+/**
+ * The class a loop or `with` target of `scope` holds, read from what it is
+ * bound from (#3446): one element of an iterable whose elements are written
+ * out, or what a context manager hands to `as`. Null when that cannot be read
+ * exactly, and the target stays as unknown as it was.
+ */
+function pythonTargetClass(
+  from: PythonTargetSource,
+  scope: Node,
+  at: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): PythonTypeAnswer {
+  // Kept per def and source: a long body that binds many targets from one
+  // iterable or manager reads it once. Every binding line of the def reads
+  // the same scopes around it, so where it sits changes nothing.
+  const source = from.kind === 'loop' ? `loop\0${from.iterable}` : `with\0${from.index ?? ''}\0${from.manager}`;
+  const hit = pythonNameScan(context, `target\0${scope.id}\0${source}`, () => {
+    const own = new Set<string>();
+    const answer = from.kind === 'loop'
+      ? pythonElementClass(from.iterable, scope, at, context, own)
+      : pythonManagedClass(from.manager, from.index, scope, at, context, own);
+    return { answer, read: [...own] };
+  });
+  for (const f of hit.read) read.add(f);
+  return hit.answer;
+}
+
+/**
+ * The class of each element of `iterable`, an expression of `scope` read at
+ * `at`: a list, tuple or set written out or built by a comprehension, in place
+ * (`for t in [Thread(), Thread()]`) or as the one value of a local the def
+ * never rebinds or adds to (`threads = [Thread(target=f) for f in fs]`), whose
+ * element expressions all make one class; or what an annotation says iterating
+ * it gives (#3445): a parameter's `items: list[T]`, or the `-> list[T]` of the
+ * def a call runs, written in place or assigned once to a local.
+ */
+function pythonElementClass(
+  iterable: string,
+  scope: Node,
+  at: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): PythonTypeAnswer {
+  let v = iterable.trim();
+  for (let inner = pythonParenthesized(v); inner !== null; inner = pythonParenthesized(v)) v = inner;
+  const shown = pythonDisplayElements(v);
+  if (shown) return pythonValuesClass(shown, at, context, read);
+  if (!/^[A-Za-z_]\w*$/.test(v)) return pythonReturnedElementClass(v, scope, at, context, read);
+  const { param, bindings } = pythonScopeBindings(scope, v, context);
+  if (param !== undefined) {
+    // A parameter the def never rebinds: one element of what its annotation says it holds.
+    const element = param && bindings.length === 0 ? pythonElementAnnotation(param, scope.filePath, context) : null;
+    return element ? pythonAnnotationClass(element, scope.filePath, context) : null;
+  }
+  const only = bindings.length === 1 ? bindings[0]! : null;
+  if (!only || only.kind !== 'assign' || only.type) return null;
+  const elements = pythonDisplayElements(only.value);
+  if (elements) return pythonContainerChanged(scope, v, context) ? null : pythonValuesClass(elements, { ...at, line: only.line + 1 }, context, read);
+  return pythonReturnedElementClass(only.value, scope, { ...at, line: only.line + 1 }, context, read);
+}
+
+/**
+ * The class of each element of what a whole call returns (#3445): the `->
+ * list[T]` of the def it runs (pythonCalledDef, pythonElementAnnotation), read
+ * from that def's file. Null for a callee without such an annotation, an
+ * `async def` (it returns a coroutine), and one under a decorator that may
+ * return something else.
+ */
+function pythonReturnedElementClass(
+  value: string,
+  scope: Node,
+  at: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): PythonTypeAnswer {
+  const fn = pythonCalledDef(value, scope, at, context, read)?.fn;
+  const lines = fn ? pythonLines(context, fn.filePath) : null;
+  if (!fn || !lines || /^\s*async\s+def\b/.test(lines[fn.startLine - 1] ?? '')) return null;
+  if (!pythonDecoratorsOf(fn, context).every((d) => PYTHON_SAME_RESULT_DECORATOR.test(d))) return null;
+  const returns = /->\s*(.+)$/.exec(fn.signature ?? '');
+  const element = returns ? pythonElementAnnotation(returns[1]!, fn.filePath, context) : null;
+  return element ? pythonAnnotationClass(element, fn.filePath, context) : null;
+}
+
+/** Decorators under which a call still returns what the def's annotation says. */
+const PYTHON_SAME_RESULT_DECORATOR = /^(?:staticmethod|classmethod|(?:abc\.)?abstractmethod|(?:typing\.|typing_extensions\.|t\.)?(?:override|final)|(?:functools\.)?(?:cache|lru_cache)(?:\(.*\))?)$/;
+
+/**
+ * The decorators written above a def, nearest first, each without its `@` and
+ * joined over the lines it spans. A blank or comment line between them is
+ * skipped, as Python skips it.
+ */
+function pythonDecoratorsOf(fn: Node, context: ResolutionContext): string[] {
+  return pythonNameScan(context, `decorators\0${fn.id}`, () => {
+    const lines = pythonMemberLines(fn.filePath, context);
+    const starts = pythonStatementStarts(fn.filePath, context);
+    const out: string[] = [];
+    for (let end = fn.startLine - 2; end >= 0 && out.length < 16; ) {
+      if (!(lines[end] ?? '').trim()) { end--; continue; }
+      let first = end;
+      while (first > 0 && starts[first] === false) first--;
+      const text = lines.slice(first, end + 1).map((l) => l.trim()).join(' ');
+      if (!text.startsWith('@')) break;
+      out.push(text.slice(1).trim());
+      end = first - 1;
+    }
+    return out;
+  });
+}
+
+/**
+ * The `def` a plain receiver names where a call reads it: the one function of
+ * that name written directly in the innermost def around the call that binds
+ * the name, or else the module's own or the one it imports from a project
+ * module. Null when the name is bound any other way there: a parameter, an
+ * assignment or another target, a class, two defs, a module-level rebinding.
+ */
+function pythonDefNamed(receiver: string, ref: UnresolvedRef, context: ResolutionContext): Node | null {
+  const named = nodesNamed(context, ref.filePath, receiver).filter((n) => n.name === receiver && (n.kind === 'function' || n.kind === 'class'));
+  // Most receivers name no def of the file and no import: nothing more is read for those.
+  if (named.length === 0 && importsBoundTo(context.getImportMappings(ref.filePath, 'python'), receiver).length === 0) return null;
+  // A lambda parameter or comprehension variable of the call's own statement is the receiver instead.
+  if (pythonStatementBindsAt(receiver, ref, context)) return null;
+  for (const scope of pythonScopesAround(ref, context)) {
+    const { param, bindings } = pythonScopeBindings(scope, receiver, context);
+    if (bindings.some((b) => b.kind === 'global')) break;
+    if (param !== undefined || bindings.length > 0) return null;
+    const nested = named.filter((n) => n.qualifiedName === `${scope.qualifiedName}::${receiver}`);
+    if (nested.length > 0) return nested.length === 1 && nested[0]!.kind === 'function' ? nested[0]! : null;
+  }
+  if (pythonGlobalBindings(receiver, ref.filePath, context).some((b) => b.kind !== 'import')) return null;
+  if (named.some((n) => n.kind === 'class' && n.qualifiedName === receiver)) return null;
+  return pythonClassNamed(receiver, ref.filePath, context, 'function');
+}
+
+/**
+ * What a receiver that names a `def` holds (pythonDefNamed): the class the
+ * `-> T` of its one decorator names, when that decorator is written bare and
+ * is a project function (`@command` over `def command(f) -> Command`), with
+ * the files read for it. 'unread' for any other def: undecorated, under a
+ * decorator factory (`@click.command()` returns a callable), several
+ * decorators, or one whose return says nothing usable. Undefined when the
+ * receiver names no def.
+ */
+function pythonDefReceiverClass(
+  receiver: string,
+  ref: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): PythonTypeAnswer | 'unread' | undefined {
+  const fn = pythonDefNamed(receiver, ref, context);
+  if (!fn) return undefined;
+  const decorators = pythonDecoratorsOf(fn, context);
+  if (decorators.length !== 1 || !/^[A-Za-z_][\w.]*$/.test(decorators[0]!)) return 'unread';
+  const decorator = pythonClassNamed(decorators[0]!, fn.filePath, context, 'function');
+  const returns = decorator ? /->\s*(.+)$/.exec(decorator.signature ?? '') : null;
+  if (!decorator || !returns) return 'unread';
+  if (/^\s*async\s+def\b/.test(pythonLines(context, decorator.filePath)?.[decorator.startLine - 1] ?? '')) return 'unread';
+  read.add(fn.filePath);
+  read.add(decorator.filePath);
+  return pythonAnnotationClass(returns[1]!, decorator.filePath, context) ?? 'unread';
+}
+
+/**
+ * The element expressions of a list, tuple or set that is the whole of
+ * `value`: each one written out (`[A(), B()]`), or the one a comprehension
+ * builds (`[A(x) for x in xs]` → `A(x)`). Null for anything else: a dict, a
+ * starred element, a parenthesized expression, an empty display, a long one.
+ */
+function pythonDisplayElements(value: string): string[] | null {
+  const v = value.trim();
+  const code = pythonBlankStrings(v);
+  const open = code[0];
+  if ((open !== '[' && open !== '(' && open !== '{') || pythonClosingParen(code, 0) !== code.length - 1) return null;
+  const cuts: number[] = [0];
+  let depth = 0;
+  for (let i = 1; i < code.length - 1; i++) {
+    const c = code[i]!;
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (depth !== 0) continue;
+    else if (c === ',') cuts.push(i);
+    else if (c === ':') return null; // a dict, a lambda, a walrus
+    else if (/\s/.test(code[i - 1]!) && /^(?:async\s+for|for)\s/.test(code.slice(i, i + 12))) {
+      return cuts.length === 1 && v.slice(1, i).trim() ? [v.slice(1, i).trim()] : null;
+    }
+  }
+  cuts.push(code.length - 1);
+  const parts = cuts.slice(1).map((cut, k) => v.slice(cuts[k]! + 1, cut).trim());
+  if (parts.length > 1 && parts[parts.length - 1] === '') parts.pop();
+  else if (open === '(' && parts.length === 1) return null; // `(a)` is `a`
+  if (parts.length === 0 || parts.length > 32 || parts.some((p) => p === '' || p.startsWith('*'))) return null;
+  return parts;
+}
+
+/** The one class every one of these expressions makes, each read at `at`; null when any is unknown or they differ. */
+function pythonValuesClass(values: string[], at: UnresolvedRef, context: ResolutionContext, read: Set<string>): PythonTypeAnswer {
+  const answers: PythonTypeAnswer[] = [];
+  for (const value of values) {
+    const ev = pythonValueEvidence(value, null);
+    if (!ev) return null;
+    if (pythonValueCallees(value).some((c) => pythonBindsLocally(c.split('.')[0]!, at, context, false))) return null;
+    answers.push(pythonEvidenceClass(ev, at.filePath, context, read, 0, null));
+  }
+  return pythonAgree(answers);
+}
+
+/**
+ * Whether `scope`'s own lines add to or store into the container `name`
+ * (`name.append(x)`, `name[0] = x`): its elements are then not only the ones
+ * its one assignment wrote.
+ */
+function pythonContainerChanged(scope: Node, name: string, context: ResolutionContext): boolean {
+  return pythonNameScan(context, `container\0${scope.id}\0${name}`, () => {
+    const lines = pythonMemberLines(scope.filePath, context);
+    const changed = new RegExp(`(?<![\\w.])${escapeRegExp(name)}\\s*(?:\\.\\s*(?:append|extend|insert|add|update|appendleft|extendleft)\\b|\\[[^\\]]*\\]\\s*=(?!=))`);
+    return pythonOwnLines(scope, scope.filePath, context).some((i) => lines[i]!.includes(name) && changed.test(lines[i]!));
+  });
+}
+
+/**
+ * The def a whole call expression of `scope` runs, read at `at`, with the
+ * class it was found on: a module-level function or `Class.method` as the
+ * file's imports name them (as pythonFactoryType reads a factory), a method of
+ * the class around the calling method (`self.method(…)`), or a method of the
+ * class a local of the def holds (`runner.isolation()`), each the class's own
+ * or a declared base's. Null for any other callee and for one the code around
+ * the call rebinds.
+ */
+function pythonCalledDef(
+  value: string,
+  scope: Node,
+  at: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): { fn: Node; owner: Node | null } | null {
+  const shape = pythonExprShape(value.trim());
+  const callee = shape ? /^([A-Za-z_][\w.]*) ?\(\)$/.exec(shape)?.[1] : undefined;
+  if (!callee) return null;
+  const segs = callee.split('.');
+  const head = segs[0]!;
+  const last = segs[segs.length - 1]!;
+  const onClass = (owner: Node | null): { fn: Node; owner: Node | null } | null => {
+    const hit = owner ? pythonFindMethod(owner, last, context, read) : null;
+    if (hit) read.add(hit.method.filePath);
+    return hit ? { fn: hit.method, owner } : null;
+  };
+  if (head === 'self' || head === 'cls') {
+    // The first parameter of a method is the instance, or the class for a classmethod.
+    if (segs.length !== 2 || scope.kind !== 'method' || !new RegExp(`^\\(\\s*${head}\\s*[,):]`).test(scope.signature ?? '')) return null;
+    return onClass(pythonFileClasses(scope.filePath, context).find((c) => scope.qualifiedName === `${c.qualifiedName}::${scope.name}`) ?? null);
+  }
+  if (pythonBindsLocally(head, at, context, false)) {
+    if (segs.length !== 2) return null;
+    const binder = pythonBindingScope(head, at, context);
+    const owner = binder ? pythonLocalClassUncached(binder, head, at, context, read, false) : null;
+    return owner && owner !== 'runtime' ? onClass(owner) : null;
+  }
+  if (segs.length > 1 && /^[A-Z]/.test(segs[segs.length - 2]!)) return onClass(pythonClassNamed(segs.slice(0, -1).join('.'), scope.filePath, context));
+  const fn = pythonClassNamed(callee, scope.filePath, context, 'function');
+  if (fn) read.add(fn.filePath);
+  return fn ? { fn, owner: null } : null;
+}
+
+/** The typing names whose one type argument is what iterating them gives. */
+const PYTHON_ELEMENT_CONTAINERS: ReadonlySet<string> = new Set([
+  'list', 'List', 'set', 'Set', 'frozenset', 'FrozenSet', 'AbstractSet', 'MutableSet', 'Sequence', 'MutableSequence',
+  'Collection', 'Iterable', 'Iterator', 'Reversible', 'deque', 'Deque', 'AsyncIterable', 'AsyncIterator',
+]);
+
+/**
+ * What iterating a value of the annotation `raw` gives, as written:
+ * `list[T]`, `Sequence[T]`, `t.Iterator[T]`, `tuple[T, ...]`, a generator's
+ * `Generator[T, S, R]`. The container must be the typing or builtin one: a
+ * project class of that name read from `fromFile` is its own business. Null
+ * for anything else, a dict and a fixed-length tuple included.
+ */
+function pythonElementAnnotation(raw: string, fromFile: string, context: ResolutionContext): string | null {
+  const t = raw.trim().replace(/^['"]|['"]$/g, '').trim();
+  const m = /^((?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*)\s*\[([\s\S]*)\]$/.exec(t);
+  // (`list[A] | list[B]` ends in a bracket that is not the first one's.)
+  if (!m || pythonClosingParen(t, t.indexOf('[', m[1]!.length)) !== t.length - 1) return null;
+  const head = m[1]!.split('.').pop()!;
+  const args = pythonTopLevelParts(m[2]!).map((a) => a.trim());
+  if (args[args.length - 1] === '') args.pop();
+  let element: string | null = null;
+  if (PYTHON_ELEMENT_CONTAINERS.has(head) && args.length === 1) element = args[0]!;
+  else if ((head === 'tuple' || head === 'Tuple') && args.length === 2 && args[1] === '...') element = args[0]!;
+  else if ((head === 'Generator' || head === 'AsyncGenerator') && args.length >= 1 && args.length <= 3) element = args[0]!;
+  if (!element || pythonClassNamed(m[1]!, fromFile, context)) return null;
+  return element;
+}
+
+/** The class an annotation written in `fromFile` names: a project class, 'runtime' for a builtin or one from outside, else null. */
+function pythonAnnotationClass(raw: string, fromFile: string, context: ResolutionContext): PythonTypeAnswer {
+  const ann = pythonAnnotationEvidence(raw);
+  if (ann === 'runtime') return 'runtime';
+  if (!ann || !('type' in ann)) return null;
+  return pythonClassNamed(ann.type, fromFile, context) ??
+    (isPythonOutsideModuleName(ann.type.split('.')[0]!, fromFile, context) ? 'runtime' : null);
+}
+
+/**
+ * The class `with <manager> as …` binds, the whole value (`index` null) or
+ * the element at `index` of the tuple it is: what a generator the standard
+ * library's `contextmanager` wraps yields. Its `-> Iterator[T]` annotation
+ * decides when it has one (`Iterator[tuple[A, B]]` for a tuple target); else
+ * every `yield` of its body, which must agree, each a value that says what it
+ * makes or a local of the generator that does. Any other manager is unknown:
+ * a class's `__enter__` returns what it likes, and a function from outside
+ * the project may hand back a value of the project's (`closing(thing)`).
+ */
+function pythonManagedClass(
+  manager: string,
+  index: number | null,
+  scope: Node,
+  at: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): PythonTypeAnswer {
+  const fn = pythonCalledDef(manager, scope, at, context, read)?.fn;
+  const lines = fn ? pythonLines(context, fn.filePath) : null;
+  if (!fn || !lines) return null;
+  // Its one decorator is `contextmanager`, the name its file imports from
+  // outside the project (contextlib's), not a project function called that.
+  const decorators = pythonDecoratorsOf(fn, context);
+  const decorator = decorators.length === 1 ? /^((?:[A-Za-z_]\w*\.)*)((?:async)?contextmanager)$/.exec(decorators[0]!) : null;
+  if (!decorator) return null;
+  if (!isPythonOutsideModuleName(decorator[1] ? decorator[1].split('.')[0]! : decorator[2]!, fn.filePath, context)) return null;
+
+  // Kept per generator and place: every `with` over it, in every def of a
+  // file of thousands, asks the same thing of the same body.
+  const hit = pythonNameScan(context, `yields\0${fn.id}\0${index ?? ''}`, () => {
+    const own = new Set<string>();
+    const answer = pythonYieldedClass(fn, lines, index, at, context, own);
+    return { answer, read: [...own] };
+  });
+  for (const f of hit.read) read.add(f);
+  return hit.answer;
+}
+
+/** pythonManagedClass, once the generator `fn` is known: what it yields, whole or at `index`. */
+function pythonYieldedClass(
+  fn: Node,
+  lines: string[],
+  index: number | null,
+  at: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): PythonTypeAnswer {
+  const returns = /->\s*(.+)$/.exec(fn.signature ?? '');
+  if (returns) {
+    const yielded = pythonElementAnnotation(returns[1]!, fn.filePath, context);
+    if (!yielded) return null;
+    if (index === null) return pythonAnnotationClass(yielded, fn.filePath, context);
+    const tuple = /^(?:[A-Za-z_]\w*\.)*[Tt]uple\s*\[([\s\S]*)\]$/.exec(yielded.replace(/^['"]|['"]$/g, '').trim());
+    const parts = tuple ? pythonTopLevelParts(tuple[1]!).map((p) => p.trim()) : [];
+    if (index >= parts.length || parts.includes('...')) return null;
+    return pythonAnnotationClass(parts[index]!, fn.filePath, context);
+  }
+
+  const nested = context
+    .getNodesInFile(fn.filePath)
+    .filter((n) => n.id !== fn.id && n.startLine > fn.startLine && n.endLine <= fn.endLine &&
+      (n.kind === 'function' || n.kind === 'method' || n.kind === 'class'));
+  const answers: PythonTypeAnswer[] = [];
+  for (let ln = fn.startLine + 1; ln <= fn.endLine; ln++) {
+    if (nested.some((n) => ln >= n.startLine && ln <= n.endLine)) continue;
+    const text = (lines[ln - 1] ?? '').trim();
+    const code = pythonBlankStrings(text);
+    if (!/\byield\b/.test(code)) continue;
+    // Only a `yield` statement hands a value to `as`; one used as an expression, and `yield from`, are not read.
+    const stmt = /^yield\b(?!\s+from\b)\s*/.exec(code);
+    if (!stmt) return null;
+    const yieldLine = ln;
+    const joined = pythonJoinedValue(lines, ln, text.slice(stmt[0].length), fn.endLine);
+    ln = joined.end;
+    let expr = joined.text.trim();
+    if (index !== null) {
+      // The tuple yielded, written with or without its parentheses.
+      const wrapped = expr.startsWith('(') && pythonClosingParen(pythonBlankStrings(expr), 0) === expr.length - 1;
+      const elements = pythonDisplayElements(wrapped ? expr : `(${expr})`);
+      if (!elements || index >= elements.length) return null;
+      expr = elements[index]!;
+    }
+    if (expr === '' || expr === 'None') { answers.push('runtime'); continue; }
+    const here: UnresolvedRef = { ...at, filePath: fn.filePath, line: yieldLine };
+    if (/^[A-Za-z_]\w*$/.test(expr)) {
+      // A local of the generator: what its own bindings there make.
+      answers.push(pythonLocalClassUncached(fn, expr, here, context, read, false));
+      continue;
+    }
+    const ev = pythonValueEvidence(expr, null);
+    if (!ev) return null;
+    if (pythonValueCallees(expr).some((c) => c !== 'cls' && pythonBoundInDef(lines, fn.startLine, yieldLine, c.split('.')[0]!))) return null;
+    answers.push(pythonEvidenceClass(ev, fn.filePath, context, read, 1, null));
+  }
+  return pythonAgree(answers);
 }
 
 /**
