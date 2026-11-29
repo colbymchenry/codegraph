@@ -218,6 +218,7 @@ const DEFAULT_FIND_OPTIONS: Required<FindRelevantContextOptions> = {
   nodeKinds: HIGH_VALUE_NODE_KINDS, // Filter out imports/exports by default
   seedNames: [],         // Segment-vocab supplement — filled by the facade
   exactNamesOnly: false, // Set by a caller whose query is anchored on defined names
+  exactNames: [],        // The names such a caller resolved, matched beside the query's own
 };
 
 // Re-export the low-confidence sentinel (defined in a dependency-free leaf so
@@ -516,7 +517,11 @@ export class ContextBuilder {
 
     // Step 1: Extract potential symbol names from query
     const anchored = opts.exactNamesOnly;
-    const symbolsFromQuery = extractSymbolsFromQuery(query).slice(0, MAX_QUERY_SYMBOLS);
+    // The names an anchored caller resolved come first: the patterns below miss
+    // a name with a digit in it, and nothing else looks one up once the word
+    // search is off.
+    const symbolsFromQuery = [...new Set([...opts.exactNames, ...extractSymbolsFromQuery(query)])]
+      .slice(0, MAX_QUERY_SYMBOLS);
     logDebug('Extracted symbols from query', { query, symbols: symbolsFromQuery });
 
     // Step 2: Look up exact matches for extracted symbols

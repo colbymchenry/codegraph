@@ -42,6 +42,14 @@ import { nodesAroundLineIn, nodesNamedIn } from './nodes-around';
 
 /** `.on('e', handler)`: 1 the event; 2 an inline `function name`, or 3 `this.` and 4 a name. */
 const ON_RE = /\.(?:on|once|addListener)\(\s*['"]([^'"]+)['"]\s*,\s*(?:function\s+(\w+)|(this\.)?(\w+))/g;
+/**
+ * What group 4 reads where the handler is no name at all: `on('e', function
+ * (x) {…})` gives `function`. A word no binding can have names no handler, and
+ * looking for its declaration finds none in every function around the call.
+ */
+const NOT_A_NAME: ReadonlySet<string> = new Set([
+  'function', 'class', 'new', 'typeof', 'void', 'delete', 'null', 'true', 'false',
+]);
 const EMIT_RE = /\.(?:emit|fire|dispatchEvent)\(\s*['"]([^'"]+)['"]/g;
 /** Skip events with more handlers/dispatchers than this, project-wide: the name is too generic to pair on. */
 const EVENT_FANOUT_CAP = 6;
@@ -61,6 +69,24 @@ interface FileFacts {
   lineStarts: number[];
   /** name → the offsets of the file's `const|let|var` declarations of it. */
   declarations: Map<string, number[]>;
+  /** line → the functions around it (see `fnChain`). */
+  chains: Map<number, Node[]>;
+  /**
+   * What a stretch of lines says of a name, by stretch and name (see
+   * `linesKey`). Functions that share their lines share their text, and a
+   * script minified to one line has every function of the file on it: read
+   * once for each function around a registration, that text was the whole
+   * file, some thousand times, for each registration (#3501).
+   */
+  declared: Map<string, HandlerDeclaration>;
+  bindings: Map<string, LocalBinding | null>;
+  /** `line:name` → the handler a registration on that line names so (see `handlerAt`). */
+  handlers: Map<string, Node | null>;
+  /** line → the nodes a reference on it can belong to (see `referenceSources`). */
+  sources: Map<number, string[]>;
+  /** line → what each name's reference resolves to there, for a line with many nodes around it (see `resolvedOnLine`). */
+  resolvedAtLine: Map<number, Map<string, Node>>;
+  resolvedAny: Map<number, Map<string, Node>>;
 }
 
 interface Site {
@@ -117,7 +143,7 @@ export async function eventEmitterEdges(queries: QueryBuilder, ctx: ResolutionCo
       let m: RegExpExecArray | null;
       while ((m = EMIT_RE.exec(content))) {
         const line = lineOf(facts, m.index);
-        const chain = fnChain(facts.nodes, line);
+        const chain = fnChain(facts, line);
         const dispatcher = chain[0];
         if (!dispatcher) continue;
         push(emitsByEvent, m[1]!, { file, index: m.index, line, chain, dispatcher });
@@ -127,9 +153,9 @@ export async function eventEmitterEdges(queries: QueryBuilder, ctx: ResolutionCo
       ON_RE.lastIndex = 0;
       let m: RegExpExecArray | null;
       while ((m = ON_RE.exec(content))) {
-        if (!m[2] && !m[4]) continue;
+        if (!m[2] && (!m[4] || (!m[3] && NOT_A_NAME.has(m[4])))) continue;
         const line = lineOf(facts, m.index);
-        const chain = fnChain(facts.nodes, line);
+        const chain = fnChain(facts, line);
         const handler = handlerAt(env, facts, m, line, chain);
         // A manual mock's function is a handler only test code registers (#2455).
         if (!handler || isManualMockHiddenFrom(handler.filePath, file)) continue;
@@ -161,7 +187,15 @@ export async function eventEmitterEdges(queries: QueryBuilder, ctx: ResolutionCo
   const edges: Edge[] = [];
   const seen = new Set<string>();
   let paired = 0;
-  for (const { event, emits, ons } of channels) {
+  for (const channel of channels) {
+    const { event } = channel;
+    // Sites of one dispatcher (or one handler) on one object in one file pair
+    // alike, and the first pair found for a dispatcher and a handler is the
+    // edge: so the first of each such group stands for the rest. A minified
+    // script emits one event from a thousand sites that are all the same to
+    // this loop, which went through every pair of them.
+    const emits = firstOfEach(channel.emits, (e) => `${e.dispatcher.id}\n${e.file}\n${keysSignature(e.keys)}`);
+    const ons = firstOfEach(channel.ons, (o) => `${o.handler.id}\n${o.file}\n${keysSignature(o.keys)}`);
     for (const e of emits) {
       for (const o of ons) {
         if ((++paired & 255) === 0) await onYield();
@@ -191,6 +225,22 @@ function push<T>(map: Map<string, T[]>, key: string, value: T): void {
   else map.set(key, [value]);
 }
 
+/** The first item for each key, in the order given. */
+function firstOfEach<T>(items: readonly T[], key: (item: T) => string): T[] {
+  const seen = new Set<string>();
+  return items.filter((item) => {
+    const k = key(item);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+
+/** A site's receiver identities as one string: sites with the same one are on the same object to `sameObject`. */
+function keysSignature(keys: readonly string[] | null | undefined): string {
+  return keys ? keys.join('\u0001') : '\u0000';
+}
+
 function distinct<T>(items: readonly T[], key: (item: T) => string): number {
   return new Set(items.map(key)).size;
 }
@@ -200,7 +250,11 @@ function fileFacts(ctx: ResolutionContext, file: string, content: string): FileF
   const language = (nodes.find((n) => n.kind === 'file')?.language ?? 'javascript') as Language;
   const lineStarts = [0];
   for (let i = content.indexOf('\n'); i !== -1; i = content.indexOf('\n', i + 1)) lineStarts.push(i + 1);
-  return { file, language, content, nodes, lineStarts, declarations: new Map() };
+  return {
+    file, language, content, nodes, lineStarts,
+    declarations: new Map(), chains: new Map(), declared: new Map(), bindings: new Map(),
+    handlers: new Map(), sources: new Map(), resolvedAtLine: new Map(), resolvedAny: new Map(),
+  };
 }
 
 function lineOf(facts: FileFacts, index: number): number {
@@ -222,11 +276,31 @@ function textOf(facts: FileFacts, node: Pick<Node, 'startLine' | 'endLine'>): { 
   return { text: facts.content.slice(start, end), start };
 }
 
-/** The function/method nodes whose lines contain `line`, innermost first. */
-function fnChain(nodes: readonly Node[], line: number): Node[] {
-  return nodesAroundLineIn(nodes, line)
-    .filter((n) => FN_KINDS.has(n.kind) && n.startLine <= line && (n.endLine ?? n.startLine) >= line)
-    .sort((a, b) => b.startLine - a.startLine || (a.endLine ?? a.startLine) - (b.endLine ?? b.startLine));
+/**
+ * The function/method nodes whose lines contain `line`, innermost first. Kept
+ * for each line asked about: every call on a line has the same answer, and a
+ * minified script makes its thousands of calls from one line. The list is
+ * shared, so a caller that wants a part of it takes a copy (`slice`).
+ */
+function fnChain(facts: FileFacts, line: number): Node[] {
+  let chain = facts.chains.get(line);
+  if (!chain) {
+    chain = nodesAroundLineIn(facts.nodes, line)
+      .filter((n) => FN_KINDS.has(n.kind) && n.startLine <= line && (n.endLine ?? n.startLine) >= line)
+      .sort((a, b) => b.startLine - a.startLine || (a.endLine ?? a.startLine) - (b.endLine ?? b.startLine));
+    facts.chains.set(line, chain);
+  }
+  return chain;
+}
+
+/** Whether two nodes are on the same lines, and so have the same source as this pass reads it. */
+function sameLines(a: Pick<Node, 'startLine' | 'endLine'>, b: Pick<Node, 'startLine' | 'endLine'>): boolean {
+  return a.startLine === b.startLine && (a.endLine ?? a.startLine) === (b.endLine ?? b.startLine);
+}
+
+/** The key of what `node`'s lines say of `name`: nodes on the same lines have the same text. */
+function linesKey(node: Pick<Node, 'startLine' | 'endLine'>, name: string): string {
+  return `${node.startLine}:${node.endLine ?? node.startLine}:${name}`;
 }
 
 // =============================================================================
@@ -240,8 +314,20 @@ function handlerAt(env: Env, facts: FileFacts, m: RegExpExecArray, line: number,
     const nameLine = lineOf(facts, m.index + m[0].length - inline.length);
     return nodesNamedIn(facts.nodes, inline).find((n) => FN_KINDS.has(n.kind) && n.name === inline && n.startLine === nameLine) ?? null;
   }
-  const name = m[4]!;
-  const viaThis = m[3] !== undefined;
+  // Every registration on one line that names its handler the same way names
+  // the same function: nothing below reads more of the call than its line and
+  // that name. A minified script registers its thousands of handlers from one
+  // line, most of them by a few short names.
+  const key = `${line}:${m[3] !== undefined ? 'this.' : ''}${m[4]!}`;
+  let handler = facts.handlers.get(key);
+  if (handler === undefined) {
+    handler = namedHandlerAt(env, facts, m[4]!, m[3] !== undefined, line, chain);
+    facts.handlers.set(key, handler);
+  }
+  return handler;
+}
+
+function namedHandlerAt(env: Env, facts: FileFacts, name: string, viaThis: boolean, line: number, chain: readonly Node[]): Node | null {
   // The reference the resolver made for this very argument already went
   // through the scope a bare call would: the file's own functions, its
   // imports, `this`'s class and the classes it extends.
@@ -254,24 +340,24 @@ function handlerAt(env: Env, facts: FileFacts, m: RegExpExecArray, line: number,
     // local is no function this pass can name.
     for (let i = 0; i < chain.length; i++) {
       const fn = chain[i]!;
-      const { text } = textOf(facts, fn);
-      const n = escapeRe(name);
-      const bound = new RegExp(String.raw`\b(?:const|let|var)\s+${n}\s*=\s*this\.([A-Za-z_$][\w$]*)\.bind\s*\(`).exec(text);
-      if (bound) return ownMethod(env, facts, bound[1]!, chain.slice(i)) ?? resolvedReference(env, sources, `this.${bound[1]!}`, () => true);
-      if (new RegExp(String.raw`\b(?:const|let|var)\s+${n}\s*=\s*(?:async\s+)?(?:function\b|\([^()]*\)\s*(?::[^=]*)?=>|[\w$]+\s*=>)|\bfunction\s*\*?\s*${n}\s*\(`).test(text)) {
+      const said = handlerDeclaration(facts, fn, name);
+      if (said.kind === 'bound') return ownMethod(env, facts, said.method, chain.slice(i)) ?? resolvedOnLine(env, facts, line, sources, `this.${said.method}`, false);
+      if (said.kind === 'function') {
         const end = fn.endLine ?? fn.startLine;
         return nodesNamedIn(facts.nodes, name).find((x) => x.kind === 'function' && x.name === name && x.startLine >= fn.startLine && (x.endLine ?? x.startLine) <= end) ?? null;
       }
-      const local = localBinding(text, name, '');
+      const local = said.local;
       if (local?.kind === 'import') break;
       if (local?.kind === 'field') {
         // `const onEnd = this.onEnd`: the method, when the class has one.
-        return ownMethod(env, facts, local.name, chain.slice(i)) ?? resolvedReference(env, sources, `this.${local.name}`, () => true);
+        return ownMethod(env, facts, local.name, chain.slice(i)) ?? resolvedOnLine(env, facts, line, sources, `this.${local.name}`, false);
       }
       if (local) return null;
+      // Nothing here, so nothing in any function on the same lines: their source is this one's.
+      while (i + 1 < chain.length && sameLines(chain[i + 1]!, fn)) i++;
     }
   }
-  const atLine = resolvedReference(env, sources, refName, (r) => r.line === line);
+  const atLine = resolvedOnLine(env, facts, line, sources, refName, true);
   if (atLine) return atLine;
   // The extractor keeps one reference per scope and name, at its first use. A
   // later registration names the same function unless the file defines
@@ -279,7 +365,42 @@ function handlerAt(env: Env, facts: FileFacts, m: RegExpExecArray, line: number,
   // definitions are read first.
   const own = viaThis ? ownMethod(env, facts, name, chain) : ownFunction(facts, name, line, chain);
   if (own !== undefined) return own;
-  return resolvedReference(env, sources, refName, () => true) ?? (viaThis ? null : importedFunction(env, facts, name));
+  return resolvedOnLine(env, facts, line, sources, refName, false) ?? (viaThis ? null : importedFunction(env, facts, name));
+}
+
+/** How a function's source declares a name a registration passes as its handler. */
+type HandlerDeclaration =
+  /** `const onPacket = this.onPacket.bind(this)`. */
+  | { kind: 'bound'; method: string }
+  /** `const onReady = () => …`, `function onReady(…)`. */
+  | { kind: 'function' }
+  /** Any other binding (see `localBinding`), or none. */
+  | { kind: 'other'; local: LocalBinding | null };
+
+/** What `fn`'s source says the handler `name` is, read once for its lines and that name. */
+function handlerDeclaration(facts: FileFacts, fn: Node, name: string): HandlerDeclaration {
+  const key = linesKey(fn, name);
+  let said = facts.declared.get(key);
+  if (said) return said;
+  const { text } = textOf(facts, fn);
+  const n = escapeRe(name);
+  const bound = new RegExp(String.raw`\b(?:const|let|var)\s+${n}\s*=\s*this\.([A-Za-z_$][\w$]*)\.bind\s*\(`).exec(text);
+  if (bound) said = { kind: 'bound', method: bound[1]! };
+  else if (new RegExp(String.raw`\b(?:const|let|var)\s+${n}\s*=\s*(?:async\s+)?(?:function\b|\([^()]*\)\s*(?::[^=]*)?=>|[\w$]+\s*=>)|\bfunction\s*\*?\s*${n}\s*\(`).test(text)) said = { kind: 'function' };
+  else said = { kind: 'other', local: localBindingIn(facts, fn, name, '') };
+  facts.declared.set(key, said);
+  return said;
+}
+
+/** `localBinding` of `name` in `fn`'s source, read once for its lines, that name and that doc comment. */
+function localBindingIn(facts: FileFacts, fn: Node, name: string, jsDoc: string): LocalBinding | null {
+  const key = `${linesKey(fn, name)}:${jsDoc}`;
+  let binding = facts.bindings.get(key);
+  if (binding === undefined) {
+    binding = localBinding(textOf(facts, fn).text, name, jsDoc);
+    facts.bindings.set(key, binding);
+  }
+  return binding;
 }
 
 /** The function the first of `sources` with a matching resolved reference to `refName` points at. */
@@ -293,14 +414,50 @@ function resolvedReference(env: Env, sources: readonly string[], refName: string
   return null;
 }
 
+/** Past this many nodes around a line, what their references resolve to is read once for the line. */
+const MANY_SOURCES = 64;
+
+/**
+ * `resolvedReference` for a reference on `line`, `atLine` only or anywhere.
+ * A line of ordinary code has a few nodes around it and they are asked one by
+ * one. A line of a minified script has every node of the file around it, and
+ * asking each of them for each handler registered there is the file times its
+ * registrations: what every name resolves to is read from them once, in the
+ * same order, and looked up.
+ */
+function resolvedOnLine(env: Env, facts: FileFacts, line: number, sources: readonly string[], refName: string, atLine: boolean): Node | null {
+  if (sources.length <= MANY_SOURCES) return resolvedReference(env, sources, refName, atLine ? (r) => r.line === line : () => true);
+  const memo = atLine ? facts.resolvedAtLine : facts.resolvedAny;
+  let byName = memo.get(line);
+  if (!byName) {
+    byName = new Map();
+    for (const sourceId of sources) {
+      for (const [name, refs] of fnRefsOf(env, sourceId)) {
+        // The first source with a reference that points at a function decides, as in `resolvedReference`.
+        if (byName.has(name)) continue;
+        const ref = atLine ? refs.find((r) => r.line === line) : refs[0];
+        if (!ref) continue;
+        const target = env.ctx.getNodeById?.(ref.target) ?? env.queries.getNodeById(ref.target);
+        if (target && (target.kind === 'function' || target.kind === 'method')) byName.set(name, target);
+      }
+    }
+    memo.set(line, byName);
+  }
+  return byName.get(refName) ?? null;
+}
+
 /** The nodes a reference at `line` can be attributed to: the enclosing functions, then whatever else spans the line, then the file. */
 function referenceSources(facts: FileFacts, line: number, chain: readonly Node[]): string[] {
-  const ids = chain.map((n) => n.id);
-  for (const n of nodesAroundLineIn(facts.nodes, line)) {
-    if (n.kind === 'file' || FN_KINDS.has(n.kind)) continue;
-    if (n.startLine <= line && (n.endLine ?? n.startLine) >= line) ids.push(n.id);
+  let ids = facts.sources.get(line);
+  if (!ids) {
+    ids = chain.map((n) => n.id);
+    for (const n of nodesAroundLineIn(facts.nodes, line)) {
+      if (n.kind === 'file' || FN_KINDS.has(n.kind)) continue;
+      if (n.startLine <= line && (n.endLine ?? n.startLine) >= line) ids.push(n.id);
+    }
+    ids.push(`file:${facts.file}`);
+    facts.sources.set(line, ids);
   }
-  ids.push(`file:${facts.file}`);
   return ids;
 }
 
@@ -348,7 +505,7 @@ function ownFunction(facts: FileFacts, name: string, line: number, chain: readon
   if (local.length <= 1) return local[0];
   const scope = chain[0]?.id ?? null;
   const inScope = local
-    .filter((n) => (fnChain(facts.nodes, n.startLine).find((f) => f.id !== n.id)?.id ?? null) === scope)
+    .filter((n) => (fnChain(facts, n.startLine).find((f) => f.id !== n.id)?.id ?? null) === scope)
     .sort((a, b) => a.startLine - b.startLine);
   const before = inScope.filter((n) => n.startLine <= line);
   return before.length > 0 ? before[before.length - 1]! : (inScope[0] ?? null);
@@ -565,9 +722,11 @@ function fieldClass(env: Env, owner: Node, field: string): Node | null {
 function bindingKeys(env: Env, facts: FileFacts, site: Site, name: string, tail: string): readonly string[] | null {
   for (let i = 0; i < site.chain.length; i++) {
     const fn = site.chain[i]!;
-    const { text, start } = textOf(facts, fn);
-    const binding = localBinding(text, name, jsDocBefore(facts, fn));
-    if (binding) return bindingIdentity(env, facts, site, site.chain.slice(i), fn.id, start, binding, name, tail);
+    const binding = localBindingIn(facts, fn, name, jsDocBefore(facts, fn));
+    if (binding) return bindingIdentity(env, facts, site, site.chain.slice(i), fn.id, textOf(facts, fn).start, binding, name, tail);
+    // No binding in this source is none in the same source read for another
+    // function: a doc comment only says what a binding found is.
+    while (i + 1 < site.chain.length && sameLines(site.chain[i + 1]!, fn)) i++;
   }
   const decl = anonymousLocal(facts, site, name);
   if (decl !== null) {

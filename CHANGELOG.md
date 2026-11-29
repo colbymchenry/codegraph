@@ -15,11 +15,12 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### New Features
 
 - The repository now ships an agent plugin with CodeGraph skills and the MCP server config, installable from any agent that reads `.agents` plugin marketplaces, including Codex and Claude Code.
-- `CODEGRAPH_EXPLORE_MAX_CHARS` caps the size of a `codegraph_explore` answer, for a host whose agents ask often and pay for every answer on each later turn. The default answer size is unchanged.
+- `CODEGRAPH_EXPLORE_MAX_CHARS` sets a smaller size for a `codegraph_explore` answer, for a host whose agents ask often and pay for every answer on each later turn. It is the size an answer is built to: the finished text can be up to one and a half times that number (12,000 characters for 8,000). The default answer size is unchanged.
 
 ### Fixes
 
-- `codegraph_explore` and `codegraph explore` answer a query that names two or more symbols with those symbols and the code around them, sized to what was named, instead of filling the whole answer with code that only shares a word with the names. Words beside the names no longer widen the search. `CODEGRAPH_EXPLORE_NAMED_SIZING=0` restores the old answer.
+- Indexing no longer stalls on a minified JavaScript file that registers event listeners, such as a vendored build of echarts. A project with a folder of such bundles could spend minutes on each one, or be stopped as unresponsive. Thanks @jerryskyr for the report. (#3501)
+- `codegraph_explore` and `codegraph explore` answer a query that names two or more symbols with those symbols and the code around them, sized to what was named, instead of filling the whole answer with code that only shares a word with the names. Words beside the names no longer widen the search. A symbol the query names is never left out to make the answer smaller: every file one is defined in has a place in the answer, and where the smaller answer still cannot show one that the full-size answer does, you get the full-size answer. `CODEGRAPH_EXPLORE_NAMED_SIZING=0` restores the old answer for every query.
 
 
 ## [1.6.5] - 2026-11-28

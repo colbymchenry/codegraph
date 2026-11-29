@@ -42,10 +42,12 @@ npm run test:watch                                            # rerun as you edi
 npm test                                                      # everything
 ```
 
-Run the focused tests while you work, then `npm test` before opening a pull request. Tests that run the compiled CLI use `dist/`, and the test setup rebuilds it first when it's stale.
+Run the focused tests while you work, then `npm test` and `npm run gate` before opening a pull request. Nothing runs either for you: there is no check on a pull request, so the description says what you ran. The gate is the [regression gate](scripts/regression/README.md): it indexes a fixed set of projects with your build and fails if one got slower, its graph changed, or `codegraph_explore` lost something it showed. Tests that run the compiled CLI use `dist/`, and the test setup rebuilds it first when it's stale.
 
 - **Tests live in `__tests__/`** and use real files and real SQLite databases, with no database mocking. Create temporary folders with `fs.mkdtempSync` and remove them in `afterEach`.
 - **A bug fix needs a test that fails without the fix.**
+- **A change that alters what is indexed or linked** updates `scripts/regression/expected.json` in the same pull request (`npm run gate -- --update`), and its description says which projects changed and why. A change meant to make something faster, or to tidy, changes no graph: if the gate says it did, that is the bug.
+- **A fix for a report that names a public file** adds that file to the gate (`REAL_FILES` in `scripts/regression/gate.mjs`), so the report cannot come back.
 - **Behavior that differs by platform** gets a gated test, such as `it.runIf(process.platform === 'win32')(...)`, and needs checking on the platforms it affects. See [cross-platform validation](AGENTS.md#cross-platform-validation).
 - **New language or framework support** needs validating on real repositories. Start with the `/add-lang` skill in [`.claude/skills/add-lang/SKILL.md`](.claude/skills/add-lang/SKILL.md), then follow the [validation methodology](docs/AGENTS.md#validation-methodology-required-for-every-new-languageframework) and the [coverage playbook](docs/design/dynamic-dispatch-coverage-playbook.md). Before extending a router or web framework, read [framework coverage](docs/design/framework-coverage.md).
 - **A change to a loop in extraction or resolution** keeps indexing time in proportion to the file's size: a megabyte in about a second. [Large-file performance](docs/design/large-file-performance.md) lists what to look for and how to measure it.
