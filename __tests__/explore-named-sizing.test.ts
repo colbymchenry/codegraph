@@ -22,7 +22,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import CodeGraph from '../src/index';
-import { MIN_EXPLORE_CAP_CHARS, ToolHandler, cappedExploreBudget, getExploreOutputBudget, sizedToNamedSymbols } from '../src/mcp/tools';
+import { MIN_EXPLORE_CAP_CHARS, ToolHandler, cappedExploreBudget, getExploreOutputBudget, namedSymbolsShown, showsEveryNamedSymbol, sizedToNamedSymbols } from '../src/mcp/tools';
 import { MAX_NAMED_SYMBOLS, codeShapedQueryTokens, namedSymbolAnchors } from '../src/mcp/explore-one-symbol';
 import type { Node } from '../src/types';
 
@@ -336,5 +336,325 @@ describe('a flow between two named functions', () => {
     expect(text).toContain('function checkOrder(order: string): string {');
     expect(text).toContain("  if (!order) throw new Error('empty order');");
     expect(text).toContain('  return storeOrder(order);');
+  });
+});
+
+/**
+ * What the sizing must never cost: a definition the query named.
+ *
+ * Measured before a release, over a project for each language, framework,
+ * router and bridge the README lists (412 projects, 668 questions naming two
+ * to eight of a project's own symbols): the sized answer had lost a definition
+ * the unsized one showed in 161 of them, and 89 came back as "No relevant code
+ * found". Each shape below is one of the ways it happened.
+ */
+describe('a named symbol is never lost to the sizing', () => {
+  let p: Project | undefined;
+
+  const ROUTES = Array.from({ length: 8 }, (_, i) => `route${i * 19}`);
+  const PARTS = Array.from({ length: 8 }, (_, i) => `PartShape${i}`);
+
+  /** A name, and the first line of what it defines. */
+  const FIRST_LINE: Record<string, string> = {
+    Thing10: 'export class Thing10 {',
+    Thing42: 'export class Thing42 {',
+    MEMBER_0: '  MEMBER_0,',
+    MEMBER_191: '  MEMBER_191,',
+    Handle3: 'func Handle3(name string) string {',
+    Handle41: 'func Handle41(name string) string {',
+    sha256Hex: 'export function sha256Hex(text: string): string {',
+    base64Url: 'export function base64Url(text: string): string {',
+    Ledger: 'export class Ledger {',
+    entry7: '  entry7(amount: number): number {',
+    entry310: '  entry310(amount: number): number {',
+    Nav: 'export function Nav(router: Router): Router {',
+    go103: "  const go103 = () => router.push('/x103');",
+    parseToken: 'export function parseToken(raw: string): string {',
+    expire_token: 'export function expire_token(raw: string): string {',
+    validate: 'export function validate(raw: string): boolean {',
+    Big: 'object Big {',
+    step8: '  def step8(name: String): String = {',
+    step21: '  def step21(name: String): String = {',
+    ...Object.fromEntries(ROUTES.map((name) => [name, `export const ${name} = makeRoute('/${name}');`])),
+  };
+
+  beforeAll(async () => {
+    p = await project({
+      // Names that are a capital, lowercase letters and a digit: no pattern that
+      // reads names out of a query reads these, and the word search an anchored
+      // query leaves off was all that found them. Each answer was "No relevant
+      // code found".
+      'src/things.ts': Array.from({ length: 80 }, (_, i) => [
+        `export class Thing${i} {`,
+        '  constructor(private readonly name: string) {}',
+        '  label(): string {',
+        `    return this.name + '${i}';`,
+        '  }',
+        '}',
+        '',
+      ].join('\n')).join('\n'),
+      'native/members.c': [
+        'enum member {',
+        ...Array.from({ length: 200 }, (_, i) => `  MEMBER_${i},`),
+        '};',
+        '',
+        'int member_count(void) {',
+        '  return 200;',
+        '}',
+        '',
+      ].join('\n'),
+      'svc/handlers.go': [
+        'package svc',
+        '',
+        ...Array.from({ length: 60 }, (_, i) => [
+          `func Handle${i}(name string) string {`,
+          `\treturn name + "${i}"`,
+          '}',
+          '',
+        ].join('\n')),
+      ].join('\n'),
+      'src/hash.ts': [
+        'export function sha256Hex(text: string): string {',
+        "  return text.split('').reverse().join('');",
+        '}',
+        '',
+        'export function base64Url(text: string): string {',
+        '  return sha256Hex(text).toLowerCase();',
+        '}',
+        '',
+      ].join('\n'),
+      // A class that is most of a file too large to show whole: its range is
+      // never rendered, so nothing showed where it begins.
+      'src/ledger.ts': [
+        'export class Ledger {',
+        ...Array.from({ length: 400 }, (_, i) => [
+          `  entry${i}(amount: number): number {`,
+          `    return amount + ${i};`,
+          '  }',
+          '',
+        ].join('\n')),
+        '}',
+        '',
+      ].join('\n'),
+      // A function that is most of its file, named beside one of the functions in it.
+      'src/nav.ts': [
+        'interface Router { push(path: string): void }',
+        '',
+        'export function Nav(router: Router): Router {',
+        ...Array.from({ length: 220 }, (_, i) => `  const go${i} = () => router.push('/x${i}');`),
+        ...Array.from({ length: 220 }, (_, i) => `  go${i}();`),
+        '  return router;',
+        '}',
+        '',
+      ].join('\n'),
+      // Many one-line definitions in one large file.
+      'src/routes.ts': [
+        'function makeRoute(path: string): { path: string } {',
+        '  return { path };',
+        '}',
+        '',
+        ...Array.from({ length: 160 }, (_, i) => [
+          `export const route${i} = makeRoute('/route${i}');`,
+          `function page${i}(): string { return 'page ${i}'; }`,
+        ].join('\n')),
+        '',
+      ].join('\n'),
+      // Names that are one lowercase word, as C, Go, Python, Ruby and Rust
+      // write them, and one that is a word a question is asked with.
+      'src/tokens.ts': [
+        'export function parseToken(raw: string): string {',
+        '  return raw.trim();',
+        '}',
+        '',
+        'export function expire_token(raw: string): string {',
+        "  return validate(raw) ? '' : raw;",
+        '}',
+        '',
+        'export function validate(raw: string): boolean {',
+        '  return raw.length > 0;',
+        '}',
+        '',
+        'export function use(raw: string): string {',
+        '  return raw;',
+        '}',
+        '',
+      ].join('\n'),
+      // Eight types in eight files, each used by more code than fits beside it.
+      ...Object.fromEntries(PARTS.map((name, i) => [`src/parts/part${i}.ts`, [
+        `export interface ${name} {`,
+        '  id: string;',
+        `  size${i}: number;`,
+        '}',
+        '',
+        ...Array.from({ length: 30 }, (_, k) => [
+          `export function part${i}Step${k}(shape: ${name}): number {`,
+          `  return shape.size${i} + ${k};`,
+          '}',
+          '',
+        ].join('\n')),
+      ].join('\n')])),
+      // A container the index holds as a module, not a class.
+      'app/Big.scala': [
+        'object Big {',
+        ...Array.from({ length: 300 }, (_, i) => [
+          `  def step${i}(name: String): String = {`,
+          `    name + "${i}"`,
+          '  }',
+          '',
+        ].join('\n')),
+        '}',
+        '',
+      ].join('\n'),
+    });
+  }, 120_000);
+
+  afterAll(() => {
+    p?.cg.destroy();
+    if (p) fs.rmSync(p.dir, { recursive: true, force: true });
+  });
+
+  const names = (query: string) => namedSymbolAnchors(p!.cg, query)?.names ?? null;
+  const shown = (answer: string, query: string) => query.split(' ').filter((word) => word in FIRST_LINE && answer.includes(FIRST_LINE[word]!));
+
+  it.each([
+    ['classes named with a digit', 'Thing10 Thing42'],
+    ['the same, among words', 'how does Thing10 differ from Thing42'],
+    ['members of a C enum', 'MEMBER_0 MEMBER_191'],
+    ['exported Go functions named with a digit', 'Handle3 Handle41'],
+    ['a digit inside a camel-case name', 'sha256Hex base64Url'],
+    ['a class that is most of its file', 'Ledger entry7 entry310'],
+    ['a function that is most of its file', 'Nav go103'],
+    ['eight one-line definitions in a large file', ROUTES.join(' ')],
+    ['a lowercase name beside two written like code', 'parseToken expire_token validate'],
+    ['a container the index holds as a module', 'Big step8 step21'],
+  ])('shows every definition named: %s', async (_shape, query) => {
+    const asked = query.split(' ').filter((word) => word in FIRST_LINE);
+    expect(asked.length).toBeGreaterThanOrEqual(2);
+    expect(names(query)).toEqual(expect.arrayContaining(asked));
+    const text = await explore(p!, query);
+    expect(text).not.toContain('No relevant code found');
+    expect(shown(text, query), query).toEqual(asked);
+    // Where the names stand for little code the answer is no larger than the
+    // query had without the sizing. A named container that is most of a large
+    // file keeps the tier's whole budget, as any large named symbol does, and
+    // may use more of it than the word search did.
+    const before = await explore(p!, query, false);
+    if (!asked.some((name) => name === 'Ledger' || name === 'Big')) expect(text.length).toBeLessThanOrEqual(before.length);
+    const tier = getExploreOutputBudget(p!.cg.getStats().fileCount);
+    expect(text.length).toBeLessThanOrEqual(tier.maxOutputChars + 2500);
+  });
+
+  it('takes a module or a namespace for a name, and a lowercase word once a query is anchored', () => {
+    expect(names('Big step8 step21')).toEqual(['Big', 'step8', 'step21']);
+    // A lowercase word the index defines is a name beside two written like code,
+    expect(names('parseToken expire_token validate')).toEqual(['parseToken', 'expire_token', 'validate']);
+    // never the reason a query is anchored,
+    expect(names('parseToken validate')).toBeNull();
+    expect(names('validate use')).toBeNull();
+    // and never a word a question is asked with, though a function has that name.
+    expect(names('how does parseToken use expire_token')).toEqual(['parseToken', 'expire_token']);
+    // It does not count toward the cap on names: the query is as anchored as it was.
+    const eight = Array.from({ length: MAX_NAMED_SYMBOLS }, (_, i) => `Thing${i}`);
+    expect(names([...eight, 'validate'].join(' '))).toEqual([...eight, 'validate']);
+    expect(names([...eight, 'Thing50', 'validate'].join(' '))).toBeNull();
+    // Every token written like code is looked up as an exact name, an anchor or not.
+    expect(namedSymbolAnchors(p!.cg, 'Thing10 Thing42 goMissing9 validate')?.written).toEqual(['Thing10', 'Thing42', 'goMissing9']);
+  });
+
+  it('checks the finished answer for the first line of each name', () => {
+    const def = (name: string, filePath: string, startLine: number): Node => ({ name, filePath, startLine, endLine: startLine + 2 } as Node);
+    const emitted = [{ path: 'a.ts', ranges: [{ start: 10, end: 30 }] }];
+    expect(showsEveryNamedSymbol([def('one', 'a.ts', 10), def('two', 'a.ts', 30)], emitted)).toBe(true);
+    expect(showsEveryNamedSymbol([def('one', 'a.ts', 10), def('two', 'a.ts', 31)], emitted)).toBe(false);
+    expect(showsEveryNamedSymbol([def('one', 'a.ts', 10), def('two', 'b.ts', 12)], emitted)).toBe(false);
+    // A name with two definitions is shown by either.
+    expect(showsEveryNamedSymbol([def('one', 'b.ts', 5), def('one', 'a.ts', 12)], emitted)).toBe(true);
+    // What the session holds of a file counts beside what this answer sends.
+    expect(showsEveryNamedSymbol([def('one', 'a.ts', 10), def('two', 'a.ts', 50)], [...emitted, { path: 'a.ts', ranges: [{ start: 44, end: 60 }] }])).toBe(true);
+    expect(showsEveryNamedSymbol([], emitted)).toBe(true);
+    // Which names an answer shows is what two answers are compared by.
+    expect([...namedSymbolsShown([def('one', 'a.ts', 10), def('two', 'a.ts', 31), def('three', 'b.ts', 1)], emitted)]).toEqual(['one']);
+  });
+
+  it('shows no less of what was named than the answer without the sizing did', async () => {
+    for (const query of [
+      'Nav go103',
+      ROUTES.join(' '),
+      'Ledger entry7 entry310',
+      'Thing10 Thing42',
+      'route0 page80 route159',
+      'MEMBER_0 MEMBER_191 member_count',
+    ]) {
+      const text = await explore(p!, query);
+      const before = await explore(p!, query, false);
+      expect(shown(text, query), query).toEqual(expect.arrayContaining(shown(before, query)));
+    }
+  });
+
+  it('gives every file a named symbol is defined in a place in the answer', async () => {
+    // Eight names defined in eight files, in a project whose answers hold four
+    // files by default: the general answer shows the four it ranks first.
+    const query = PARTS.join(' ');
+    expect(getExploreOutputBudget(p!.cg.getStats().fileCount).defaultMaxFiles).toBeLessThan(PARTS.length);
+    const text = await explore(p!, query);
+    for (const name of PARTS) expect(text, name).toContain(`export interface ${name} {`);
+    const before = await explore(p!, query, false);
+    expect(PARTS.filter((name) => before.includes(`export interface ${name} {`)).length).toBeLessThan(PARTS.length);
+    // Showing all eight costs what eight definitions cost, and no more than the tier allows.
+    expect(text.length).toBeLessThanOrEqual(getExploreOutputBudget(p!.cg.getStats().fileCount).maxOutputChars + 2500);
+    // A file count the caller passes is the caller's to keep.
+    const result = await new ToolHandler(p!.cg).execute('codegraph_explore', { query, maxFiles: 2 });
+    const two = result.content?.[0]?.text ?? '';
+    expect(PARTS.filter((name) => two.includes(`export interface ${name} {`)).length).toBeLessThanOrEqual(2);
+  });
+
+  it('still leaves a query with no name written like code to the general answer', async () => {
+    for (const query of ['validate use', 'parseToken validate', 'how are tokens validated']) {
+      expect(await explore(p!, query)).toBe(await explore(p!, query, false));
+    }
+  });
+});
+
+/**
+ * SECURITY (#383). A key in a properties or YAML file is a symbol, so a query
+ * can name it; its line on disk is `key = <value>`, and the value is routinely
+ * a secret. The first version of "every file a named symbol is defined in has a
+ * place in the answer" gave the key's file a place and printed the value.
+ */
+describe('a config key an anchored query names', () => {
+  let p: Project | undefined;
+  const SECRET = 'sk-live-NEVER-SHOWN-7c1e';
+
+  beforeAll(async () => {
+    p = await project({
+      // Spring is detected from this, and its config files are then read for keys.
+      'pom.xml': '<project><dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter</artifactId></dependency></dependencies></project>',
+      'src/main/java/com/example/TokenConfig.java': [
+        'package com.example;',
+        'import org.springframework.beans.factory.annotation.Value;',
+        'public class TokenConfig {',
+        '  @Value("${app.api.token}") private String apiToken;',
+        '}',
+        '',
+      ].join('\n'),
+      'src/main/resources/application.properties': `server.port=8080\napp.api.token=${SECRET}\n`,
+    });
+  }, 120_000);
+
+  afterAll(() => {
+    p?.cg.destroy();
+    if (p) fs.rmSync(p.dir, { recursive: true, force: true });
+  });
+
+  it('is an anchor to search by, and its file is never rendered', async () => {
+    const query = 'TokenConfig apiToken app.api.token';
+    const anchors = namedSymbolAnchors(p!.cg, query);
+    // Non-vacuous: the key is one of the names the query is anchored on.
+    expect(anchors?.defs.map((def) => def.filePath)).toContain('src/main/resources/application.properties');
+    for (const sizing of [true, false]) {
+      const text = await explore(p!, query, sizing);
+      expect(text).toContain('public class TokenConfig {');
+      expect(text).not.toContain(SECRET);
+    }
   });
 });
