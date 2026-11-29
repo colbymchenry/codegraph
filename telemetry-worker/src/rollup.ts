@@ -17,10 +17,10 @@
  *
  * 2. ROLL UP the just-completed UTC day into `daily_machines`, `daily_event_counts`,
  *    `daily_dim_counts` and `machine_first_seen.first_index_day` — and the six days
- *    before it again, and the days 14 and 31 back, because a client ships a day's
- *    usage only once that day is over, with the first process it runs afterwards: a
- *    day keeps growing for a week and more after it ends. Plus any earlier day a
- *    failed run missed.
+ *    before it again, because a client ships a day's usage only once that day is
+ *    over, with the first process it runs afterwards: a day keeps growing for a week
+ *    and more after it ends. Plus any older day that was missed or has since fallen
+ *    short of the machines now known for it.
  *    Every write is an upsert that OVERWRITES the recomputed value rather than adding
  *    to it (or, for first_index_day, only ever lowers it), so re-running a day is a
  *    no-op and never double-counts.
@@ -45,12 +45,23 @@ export const DEFAULT_RETENTION_DAYS = 90;
  */
 export const ROLLUP_LOOKBACK_DAYS = 7;
 /**
- * Two later passes over a day: at two weeks for most of what a week missed, and at
- * 31 days, when ingest (which takes events up to 30 days old) can add nothing more.
+ * After that week, a day is rolled up again when the machines counted for it are
+ * more than this share short of the machines now known for it. It is how a day
+ * that was never rolled up is found (it is short of all of them), how the few
+ * that report weeks late are counted, and how the days frozen early by the old
+ * three-night schedule are put right, without anyone starting it.
  */
-export const ROLLUP_SETTLE_AGES = [14, 31] as const;
+export const SHORT_SHARE = 0.01;
 /**
- * Yesterday is rolled up again this often, with the windows that end on it. At the
+ * The newest window that is counted ends this many days back, and the dashboard's
+ * headline reads that one. A window is only as whole as its last days, and a
+ * Friday's usage arrives on Monday: counted two days after it ends, a week's
+ * machines seen on five days read a quarter low every Sunday and Monday. At four
+ * days every weekday's window is within a few percent of where it ends up.
+ */
+export const WINDOW_SETTLE_DAYS = 4;
+/**
+ * Yesterday is rolled up again this often. At the
  * first run after midnight it holds little but what long-running processes sent at
  * the turn of the day; the rest arrives as machines are next used.
  */
@@ -389,6 +400,10 @@ export interface DayResult {
   rows: number;
   /** Day is past the retention window — a `reset` on it is ignored (see below). */
   pastRetention: boolean;
+  /** A `reset` was asked for and not done: the day's raw rows are gone, going, or about to. */
+  resetIgnored: boolean;
+  /** Machines whose first index day this rollup moved; their cohorts' activation needs counting again. */
+  firstIndexMoved: number;
   /**
    * The run's time or query allowance ended before the day was finished, so its
    * markers were not written: the next run starts the day again (and carries on
@@ -415,22 +430,41 @@ export interface DayResult {
  * value that no longer exists would otherwise linger. It is IGNORED past the
  * retention window, where it would delete rows and then find no events to rebuild
  * them from: silently blanking a real day is the one irreversible thing this file
- * could do.
+ * could do. It is ignored for the two days before that as well, which the purge
+ * reaches before an interrupted rebuild could be asked for again.
+ *
+ * `purgedBefore` is the cut-off the purge last ran with. The purge takes a backlog
+ * a thousand rows at a time, so a day before it can hold some of its raw rows and
+ * not others: nothing is recomputed from them, or the upserts would write the
+ * smaller counts of what is left over the whole ones the day earned. Its machine
+ * count and its cohort come from `machine_days`, which is never purged.
  */
 export async function rollupDay(
   lane: Lane,
   env: Env,
   day: string,
-  opts: { cutoff: string; reset?: boolean },
+  opts: { cutoff: string; reset?: boolean; purgedBefore?: string },
 ): Promise<DayResult> {
   const pastRetention = day < opts.cutoff;
-  const deferred = (rows: number): DayResult => ({ day, rows, pastRetention, deferred: true });
+  const purged = opts.purgedBefore !== undefined && day < opts.purgedBefore;
+  const reset = opts.reset === true && !purged && day > utcDay(Date.parse(`${opts.cutoff}T00:00:00Z`) + DAY_MS);
+  const resetIgnored = opts.reset === true && !reset;
+  let firstIndexMoved = 0;
+  const deferred = (rows: number): DayResult => ({ day, rows, pastRetention, resetIgnored, firstIndexMoved, deferred: true });
+  // Before the first write: a day the lane is closed for is left exactly as it was.
+  if (!lane.open()) return deferred(0);
+
+  if (purged) {
+    await rollupCohort(lane, env, day);
+    const machines = changesOf(await lane.batch([env.DB.prepare(DAILY_MACHINES).bind(day)]));
+    return { day, rows: machines, pastRetention, resetIgnored, firstIndexMoved, deferred: false };
+  }
 
   const fold = await foldLegacyUsage(lane, env, day);
   if (!fold.complete) return deferred(0);
 
   let rows = 0;
-  if (opts.reset && !pastRetention) {
+  if (reset) {
     await lane.batch(
       [...EVENT_DERIVED_TABLES, 'daily_machines'].map((table) =>
         env.DB.prepare(`DELETE FROM ${table} WHERE day = ?`).bind(day),
@@ -447,9 +481,11 @@ export async function rollupDay(
   // large UPDATE in pieces: one sixteenth of the machines per statement.
   for (const group of chunked(machineIdRanges(1), DAY_BATCH + 1)) {
     if (!lane.open()) return deferred(rows);
-    rows += changesOf(
+    const moved = changesOf(
       await lane.batch(group.map(([from, before]) => env.DB.prepare(FIRST_INDEX_DAY).bind(day, from, before))),
     );
+    firstIndexMoved += moved;
+    rows += moved;
   }
 
   // The machines first seen that day, as a cohort (see "Cohorts" below): counted with
@@ -460,7 +496,7 @@ export async function rollupDay(
 
   if (!lane.open()) return deferred(rows);
   rows += changesOf(await lane.batch(DAY_MARKERS.map((sql) => env.DB.prepare(sql).bind(day))));
-  return { day, rows, pastRetention, deferred: false };
+  return { day, rows, pastRetention, resetIgnored, firstIndexMoved, deferred: false };
 }
 
 // ---------------------------------------------------------------------------
@@ -615,28 +651,54 @@ export async function purgeOldEvents(lane: Lane, env: Env, cutoff: string): Prom
   return { cutoff, deleted, usageDeleted, batches, capped };
 }
 
+/** Days checked per round trip: each is one count over that day's entries in the `machine_days` day index. */
+const CHECK_BATCH = 8;
+
 /**
- * Days that saw activity but never got a rollup: the runs that failed, or the
- * database refused writes. Every active day has `machine_days` rows and every
- * rolled-up day has a `daily_machines` row, so the difference is exactly the missed
- * days — a day nobody was active on is in neither, and needs nothing.
+ * Days inside the retention window, older than the week every night rolls up
+ * again, whose rollup is missing or short: newest first.
  *
- * Without this, the cron only ever looks a week back, so one bad fortnight leaves a
- * permanent hole that someone has to notice and backfill by hand. Bounded below by
- * the retention cutoff, past which the raw events are gone and there is nothing left
- * to roll up.
+ * Every active day has `machine_days` rows, written as its events arrive, and a
+ * rolled-up day has a `daily_machines` row holding how many of them it counted. A
+ * day with no such row was missed (a run failed, or the database refused writes);
+ * a day whose row is more than SHORT_SHARE below the rows there now was rolled up
+ * before its machines had reported. Either is rolled up again, so an outage heals
+ * in the hours after it ends, and a day goes on being corrected for as long as
+ * ingest accepts events for it.
+ *
+ * One small count per day, a few per round trip: asking for all of them in one
+ * statement scans every row of the window, ten million of them.
  */
-async function missedDays(lane: Lane, env: Env, cutoff: string, before: string): Promise<string[]> {
-  const rows = await lane.all<{ day: string }>(
-    env.DB.prepare(
-      `SELECT DISTINCT day FROM machine_days
-        WHERE day >= ? AND day < ?
-          AND day NOT IN (SELECT day FROM daily_machines)
-        ORDER BY day DESC
-        LIMIT ${MAX_CATCHUP_DAYS}`,
-    ).bind(cutoff, before),
+async function shortDays(
+  lane: Lane,
+  env: Env,
+  cutoff: string,
+  before: string,
+): Promise<{ days: string[]; complete: boolean }> {
+  const counted = new Map(
+    (
+      await lane.all<{ day: string; machines: number }>(
+        env.DB.prepare(`SELECT day, machines FROM daily_machines WHERE day >= ? AND day < ?`).bind(cutoff, before),
+      )
+    ).map((r) => [r.day, r.machines]),
   );
-  return rows.map((r) => r.day);
+  const candidates: string[] = [];
+  for (let ms = Date.parse(`${before}T00:00:00Z`) - DAY_MS; utcDay(ms) >= cutoff; ms -= DAY_MS) candidates.push(utcDay(ms));
+
+  const days: string[] = [];
+  for (const group of chunked(candidates, CHECK_BATCH)) {
+    if (!lane.open()) return { days, complete: false };
+    const results = await lane.batch(
+      group.map((day) => env.DB.prepare(`SELECT count(*) AS n FROM machine_days WHERE day = ?`).bind(day)),
+    );
+    results.forEach((result, i) => {
+      const day = group[i]!;
+      const now = Number(((result.results ?? [])[0] as { n?: number } | undefined)?.n ?? 0);
+      const had = counted.get(day);
+      if (now > 0 && (had === undefined || now - had > now * SHORT_SHARE)) days.push(day);
+    });
+  }
+  return { days, complete: true };
 }
 
 // ---------------------------------------------------------------------------
@@ -694,19 +756,11 @@ const WINDOW_UPSERT = `INSERT INTO window_machines
          returning_machines = excluded.returning_machines, regular_machines = excluded.regular_machines`;
 
 /**
- * Count the machines of every window ending on `day`. With `again` false, a day
- * already counted is left as it is. False when the run's allowance ended first:
- * nothing is stored, and the next run starts the count again (a pass is half a
- * minute, so there is nothing to resume).
+ * Count the machines of every window ending on `day`, replacing an earlier count.
+ * False when the run's allowance ended first: nothing is stored, and the next run
+ * starts the count again (a pass is half a minute, so there is nothing to resume).
  */
-export async function rollupWindows(lane: Lane, env: Env, day: string, again = false): Promise<boolean> {
-  const done = again
-    ? null
-    : await lane.first<{ hit: number }>(
-        env.DB.prepare(`SELECT 1 AS hit FROM window_machines WHERE day = ? AND window_days = ?`).bind(day, LONGEST_WINDOW),
-      );
-  if (done) return true;
-
+export async function rollupWindows(lane: Lane, env: Env, day: string): Promise<boolean> {
   const starts = WINDOW_DAYS.map((w) => utcDay(Date.parse(`${day}T00:00:00Z`) - (w - 1) * DAY_MS));
   const totals = new Map<string, number>();
   for (const group of chunked(machineIdRanges(2), WINDOW_BATCH)) {
@@ -746,13 +800,18 @@ export const RETENTION_CURVE_DAYS = 14;
  * How long after its day a cohort is recounted nightly. Ingest takes events up to
  * 30 days old, and one of those can move a machine into an older cohort, add a day
  * to its curve (14 days) or give it a first index run inside the dashboard's
- * longest activation window (30 days): two months covers every case.
+ * longest activation window (30 days): two months and a day covers every case.
  */
-export const COHORT_RECOUNT_DAYS = 60;
+export const COHORT_RECOUNT_DAYS = 61;
 /** Older cohorts with no counts yet that one run fills in, newest first. */
 const MAX_COHORT_BACKFILL = 40;
 
-/** Machines of one cohort active k days after their first, for k = 0 … RETENTION_CURVE_DAYS. */
+/**
+ * Machines of one cohort active k days after their first, for k = 0 … RETENTION_CURVE_DAYS.
+ * Cleared first, like the activation counts below: a late upload can move every
+ * machine of a small bucket to an earlier cohort.
+ */
+const COHORT_RETENTION_CLEAR = `DELETE FROM cohort_retention WHERE first_day = ?1`;
 const COHORT_RETENTION = `INSERT INTO cohort_retention (first_day, k, machines)
    SELECT f.first_day, CAST(julianday(d.day) - julianday(f.first_day) AS INTEGER), count(*)
      FROM machine_first_seen f
@@ -783,7 +842,9 @@ const COHORT_ACTIVATION: readonly string[] = [
 
 /** Count one cohort, its activation and its retention curve, in one transaction. */
 async function rollupCohort(lane: Lane, env: Env, day: string): Promise<void> {
-  await lane.batch([...COHORT_ACTIVATION, COHORT_RETENTION].map((sql) => env.DB.prepare(sql).bind(day)));
+  await lane.batch(
+    [...COHORT_ACTIVATION, COHORT_RETENTION_CLEAR, COHORT_RETENTION].map((sql) => env.DB.prepare(sql).bind(day)),
+  );
 }
 
 export interface CohortResult {
@@ -831,83 +892,112 @@ export async function rollupCohorts(lane: Lane, env: Env, today: string, recount
 // ---------------------------------------------------------------------------
 // The cron fires every hour, and most of what it does is due once a day. A few
 // rows in `rollup_state` say what today's runs have already done, and what the
-// last run ended with, which the dashboard shows when the numbers are behind:
-// the runs that stopped in November 2026 failed for four weeks with their error
-// in a log nobody was reading.
+// last run ended with and left undone, which the dashboard shows: in November
+// 2026 the runs counted nothing for four weeks, and nothing on the page said why.
 
 interface RunState {
-  /** Day → when it was last rolled up (ISO time), for the days a run rolls up again. */
+  /** Day → when it was last rolled up (ISO time), for the week a run comes back to. */
   regular: Record<string, string>;
-  /** The UTC day the recent cohorts were last recounted on. */
-  cohorts: string | null;
+  /** Day → when the windows ending on it were last counted (ISO time). */
+  windows: Record<string, string>;
+  /** The UTC day the recent cohorts were last recounted on; '' when they are due again. */
+  cohorts: string;
+  /** The UTC day the older days were last checked for a short rollup and none was left; '' when due. */
+  checked: string;
+}
+
+/** A stored day → time map; anything unreadable is empty, which costs doing the work again and nothing else. */
+function stamps(value: string | undefined): Record<string, string> {
+  try {
+    const parsed: unknown = JSON.parse(value ?? '{}');
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, string>;
+  } catch {
+    // fall through
+  }
+  return {};
 }
 
 async function loadState(lane: Lane, env: Env): Promise<RunState> {
   const rows = await lane.all<{ key: string; value: string }>(
-    env.DB.prepare(`SELECT key, value FROM rollup_state WHERE key IN ('regular', 'cohorts')`),
+    env.DB.prepare(`SELECT key, value FROM rollup_state WHERE key IN ('regular', 'windows', 'cohorts', 'checked')`),
   );
   const byKey = new Map(rows.map((r) => [r.key, r.value]));
-  let regular: Record<string, string> = {};
-  try {
-    const parsed: unknown = JSON.parse(byKey.get('regular') ?? '{}');
-    if (parsed && typeof parsed === 'object') regular = parsed as Record<string, string>;
-  } catch {
-    // Unreadable: roll the days again, which costs a rollup and nothing else.
-  }
-  return { regular, cohorts: byKey.get('cohorts') ?? null };
+  return {
+    regular: stamps(byKey.get('regular')),
+    windows: stamps(byKey.get('windows')),
+    cohorts: byKey.get('cohorts') ?? '',
+    checked: byKey.get('checked') ?? '',
+  };
 }
 
 const STATE_UPSERT = `INSERT INTO rollup_state (key, value, updated_at) VALUES (?, ?, ?)
    ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`;
+/** The cut-off only ever moves forward: a longer retention later does not bring purged rows back. */
+const PURGED_BEFORE_UPSERT = `INSERT INTO rollup_state (key, value, updated_at) VALUES ('purged_before', ?, ?)
+   ON CONFLICT (key) DO UPDATE SET value = max(value, excluded.value), updated_at = excluded.updated_at`;
 
-/** Store what this run did and how it ended. `error` is null for a clean run. */
+/**
+ * Store what this run did and how it ended. `error` is null for a clean run;
+ * `purgedBefore` is the cut-off the purge ran with, or null if it did not run.
+ */
 async function saveState(
   lane: Lane,
   env: Env,
   state: RunState,
   summary: Record<string, unknown>,
   error: string | null,
+  purgedBefore: string | null,
 ): Promise<void> {
   const at = new Date().toISOString();
   const put = (key: string, value: string): D1PreparedStatement => env.DB.prepare(STATE_UPSERT).bind(key, value, at);
   const statements = [
     put('regular', JSON.stringify(state.regular)),
+    put('windows', JSON.stringify(state.windows)),
+    put('cohorts', state.cohorts),
+    put('checked', state.checked),
     put('last_run', JSON.stringify(summary)),
     // Kept until a run ends clean, with when it happened: the dashboard's banner reads it.
     put('last_error', error === null ? '' : JSON.stringify({ at, message: error.slice(0, 500) })),
   ];
-  if (state.cohorts !== null) statements.push(put('cohorts', state.cohorts));
   if (error === null) statements.push(put('last_ok', at));
+  if (purgedBefore !== null) statements.push(env.DB.prepare(PURGED_BEFORE_UPSERT).bind(purgedBefore, at));
   // Through the lane, closed or not: a refusal here is waited out like any other,
   // or a clean run would end as a failed one for want of its last write.
   await lane.batch(statements);
 }
 
 /**
- * True when a day last rolled up at `last` is due again: yesterday every
- * FRESH_EVERY_MS, any other day once per UTC day.
+ * True when work last done at `last` is due again: every FRESH_EVERY_MS with
+ * `often`, otherwise once per UTC day.
  */
-function dueAgain(last: string | undefined, atMs: number, yesterday: boolean): boolean {
+function dueAgain(last: string | undefined, atMs: number, often: boolean): boolean {
   const lastMs = last === undefined ? Number.NaN : Date.parse(last);
   if (!Number.isFinite(lastMs)) return true;
-  return yesterday ? atMs - lastMs >= FRESH_EVERY_MS : utcDay(lastMs) !== utcDay(atMs);
+  return often ? atMs - lastMs >= FRESH_EVERY_MS : utcDay(lastMs) !== utcDay(atMs);
 }
 
 /**
- * The cron body, once an hour: purge, roll up the days that are still arriving (the
- * last week once per UTC day, yesterday every six hours, and a day again at two
- * weeks and at 31 days), catch up any earlier day a past run missed, then count the
- * machines of each window and the cohorts.
+ * The cron body, once an hour.
  *
- * The purge goes first. It is bounded, it deletes only days past the window (which
- * nothing below reads), and it is the job that must not slip: a database that stops
- * purging grows until D1's size cap refuses every write.
+ * 1. Purge. It is bounded, it deletes only days past the window (which nothing
+ *    below recomputes), and it is the job that must not slip: a database that
+ *    stops purging grows until D1's size cap refuses every write.
+ * 2. Roll up the week that is still arriving: each of its days once per UTC day,
+ *    yesterday every six hours.
+ * 3. Count the machines of the windows ending four to seven days back.
+ * 4. Count the cohorts.
+ * 5. Find the older days whose rollup is missing or short, and roll them up.
  *
- * Everything after it runs until the lane closes, on time (RUN_BUDGET_MS of the 15
- * minutes Cloudflare gives a Cron Trigger) or on queries (D1 allows a thousand an
- * invocation). What did not fit is left exactly as it was and the next hour's run
- * takes it, so a backlog of weeks clears in a morning without anyone starting it.
- * An hour in which nothing is due costs half a dozen small queries.
+ * In that order so that the newest numbers are right first: after an outage of
+ * weeks the first run puts the last week, the headline and the cohorts on the
+ * dashboard, and the following runs fill in the weeks behind them, which the run's
+ * summary counts and the dashboard says while it lasts.
+ *
+ * Everything after the purge runs until the lane closes, on time (RUN_BUDGET_MS of
+ * the 15 minutes Cloudflare gives a Cron Trigger) or on queries (D1 allows a
+ * thousand an invocation). What did not fit is left exactly as it was and the next
+ * hour's run takes it. An hour in which nothing is due costs half a dozen small
+ * queries.
  *
  * Logs one line of counts — never a day's contents, never a machine id — and
  * stores the same line and any error in `rollup_state`. Throws if anything failed
@@ -921,6 +1011,7 @@ export async function runScheduled(env: Env, atMs: number): Promise<void> {
   const cutoff = retentionCutoff(atMs, keepDays);
   const today = utcDay(atMs);
   const yesterday = utcDay(atMs - DAY_MS);
+  const stamp = new Date(atMs).toISOString();
 
   const errors: string[] = [];
   const failure = (step: string, err: unknown): void => {
@@ -928,7 +1019,7 @@ export async function runScheduled(env: Env, atMs: number): Promise<void> {
     console.error(JSON.stringify({ msg: `${step} failed`, err: String(err) }));
   };
 
-  let state: RunState = { regular: {}, cohorts: null };
+  let state: RunState = { regular: {}, windows: {}, cohorts: '', checked: '' };
   try {
     state = await loadState(lane, env);
   } catch (err) {
@@ -942,59 +1033,64 @@ export async function runScheduled(env: Env, atMs: number): Promise<void> {
     failure('purge', err);
   }
 
-  // Yesterday first, back through the week, then the two later passes.
-  const lookback: string[] = [];
-  for (let back = 1; back <= ROLLUP_LOOKBACK_DAYS; back++) lookback.push(utcDay(atMs - back * DAY_MS));
-  const settling = ROLLUP_SETTLE_AGES.map((age) => utcDay(atMs - age * DAY_MS)).filter((day) => day >= cutoff);
-  const again = [...lookback, ...settling];
-  const regular = again.filter((day) => dueAgain(state.regular[day], atMs, day === yesterday));
-  const stamp = new Date(atMs).toISOString();
-
-  // A failure to find the missed days must not cost the regular rollup.
-  let missed: string[] = [];
-  try {
-    const found = await missedDays(lane, env, cutoff, lookback[lookback.length - 1] ?? today);
-    missed = found.filter((day) => !again.includes(day));
-  } catch (err) {
-    failure('missed-day scan', err);
-  }
-
   const rolled: string[] = [];
   const failed: string[] = [];
   const deferred: string[] = [];
-  let caughtUp = 0;
   let rows = 0;
-  for (const day of [...regular, ...missed]) {
+  let firstIndexMoved = 0;
+  /** Roll one day up; false when it was left for a later run or failed. */
+  const roll = async (day: string): Promise<boolean> => {
     if (!lane.open()) {
       deferred.push(day);
-      continue;
+      return false;
     }
     try {
-      const result = await rollupDay(lane, env, day, { cutoff });
+      const result = await rollupDay(lane, env, day, { cutoff, purgedBefore: cutoff });
       rows += result.rows;
+      firstIndexMoved += result.firstIndexMoved;
       if (result.deferred) {
         deferred.push(day);
-        continue;
+        return false;
       }
       rolled.push(day);
-      if (again.includes(day)) state.regular[day] = stamp;
-      else caughtUp++;
+      return true;
     } catch (err) {
       failed.push(day);
       errors.push(`rollup of ${day}: ${String(err)}`);
       console.error(JSON.stringify({ msg: 'rollup day failed', day, err: String(err) }));
+      return false;
+    }
+  };
+
+  // The week that is still arriving, yesterday first.
+  const lookback: string[] = [];
+  for (let back = 1; back <= ROLLUP_LOOKBACK_DAYS; back++) lookback.push(utcDay(atMs - back * DAY_MS));
+  for (const day of lookback) {
+    if (!dueAgain(state.regular[day], atMs, day === yesterday)) continue;
+    if (await roll(day)) state.regular[day] = stamp;
+  }
+  const lookbackMoved = firstIndexMoved;
+  // Only the days a run comes back to are remembered; older keys have done their job.
+  state.regular = Object.fromEntries(Object.entries(state.regular).filter(([day]) => lookback.includes(day)));
+
+  // The windows ending on each of those days that has had time to arrive, newest first.
+  let windows = 0;
+  let windowsLeft = 0;
+  for (const day of lookback.slice(WINDOW_SETTLE_DAYS - 1)) {
+    if (!dueAgain(state.windows[day], atMs, false)) continue;
+    try {
+      if (lane.open() && (await rollupWindows(lane, env, day))) {
+        state.windows[day] = stamp;
+        windows++;
+      } else {
+        windowsLeft++;
+      }
+    } catch (err) {
+      windowsLeft++;
+      failure(`window count of ${day}`, err);
     }
   }
-  // Only the days a run comes back to are remembered; older keys have done their job.
-  state.regular = Object.fromEntries(Object.entries(state.regular).filter(([day]) => again.includes(day)));
-
-  // The windows ending yesterday are counted with it, each time it is rolled up.
-  let windows: boolean | null = null;
-  try {
-    windows = lane.open() ? await rollupWindows(lane, env, yesterday, rolled.includes(yesterday)) : false;
-  } catch (err) {
-    failure('window count', err);
-  }
+  state.windows = Object.fromEntries(Object.entries(state.windows).filter(([day]) => lookback.includes(day)));
 
   let cohorts: CohortResult | null = null;
   try {
@@ -1007,19 +1103,48 @@ export async function runScheduled(env: Env, atMs: number): Promise<void> {
     failure('cohort count', err);
   }
 
+  // Older days whose rollup is missing or short. Looked for once per UTC day, and
+  // again every run for as long as one is left.
+  let caughtUp = 0;
+  let shortLeft = 0;
+  if (state.checked !== today) {
+    try {
+      const found = lane.open() ? await shortDays(lane, env, cutoff, lookback[lookback.length - 1]!) : null;
+      if (found !== null) {
+        shortLeft = found.days.length;
+        for (const day of found.days.slice(0, MAX_CATCHUP_DAYS)) {
+          if (!(await roll(day))) continue;
+          caughtUp++;
+          shortLeft--;
+        }
+        if (found.complete && shortLeft === 0) state.checked = today;
+      }
+    } catch (err) {
+      failure('short-day check', err);
+    }
+  }
+  // A day rolled up after the cohorts were counted that gave machines their first
+  // index day changed the activation of older cohorts: count them again next run.
+  if (firstIndexMoved > lookbackMoved) state.cohorts = '';
+
   const summary = {
     msg: 'rollup run',
     days: rolled,
-    /** Missed days rolled up by this run. */
+    /** Older days rolled up by this run because they were missing or short. */
     caught_up: caughtUp,
-    /** Days left for the next run. */
+    /** Days this run started on or reached and left for the next. */
     deferred: deferred.length,
+    /** Older days found missing or short and not rolled up yet. */
+    short_left: shortLeft,
     rows,
     failed: failed.length,
-    /** The windows ending yesterday are counted (true), left for the next run (false) or failed (null). */
+    /** Days whose windows this run counted, and days whose windows are still due. */
     windows,
+    windows_left: windowsLeft,
     cohorts_recounted: cohorts?.recent ?? 0,
     cohorts_backfilled: cohorts?.backfilled ?? 0,
+    /** False while older cohorts are still to be filled in, or the count did not run. */
+    cohorts_complete: cohorts?.complete ?? false,
     retention_days: keepDays,
     purged_before: cutoff,
     purged: purge?.deleted ?? null,
@@ -1034,7 +1159,7 @@ export async function runScheduled(env: Env, atMs: number): Promise<void> {
 
   const error = errors.length > 0 ? errors.join(' | ') : null;
   try {
-    await saveState(lane, env, state, summary, error);
+    await saveState(lane, env, state, summary, error, purge === null ? null : cutoff);
   } catch (err) {
     console.error(JSON.stringify({ msg: 'state write failed', err: String(err) }));
     if (error === null) throw err;
@@ -1112,8 +1237,13 @@ export async function handleAdminRollup(request: Request, env: Env, url: URL): P
   const lane = new Lane(env, now + MANUAL_BUDGET_MS);
   const days: DayResult[] = [];
   try {
+    // Where the purge has been: a day before it is not recomputed from what is left of it.
+    const purged = await lane.first<{ value: string }>(
+      env.DB.prepare(`SELECT value FROM rollup_state WHERE key = 'purged_before'`),
+    );
+    const purgedBefore = purged?.value;
     for (let back = span - 1; back >= 0; back--) {
-      days.push(await rollupDay(lane, env, utcDay(endMs - back * DAY_MS), { cutoff, reset }));
+      days.push(await rollupDay(lane, env, utcDay(endMs - back * DAY_MS), { cutoff, reset, purgedBefore }));
     }
   } catch (err) {
     console.error(JSON.stringify({ msg: 'manual rollup failed', through: day, err: String(err) }));
@@ -1123,7 +1253,7 @@ export async function handleAdminRollup(request: Request, env: Env, url: URL): P
   const rows = days.reduce((total, d) => total + d.rows, 0);
   // A day past the window kept its rollups but ignored the reset — say so rather than
   // reporting a repair that did not happen.
-  const resetIgnored = reset ? days.filter((d) => d.pastRetention).map((d) => d.day) : [];
+  const resetIgnored = days.filter((d) => d.resetIgnored).map((d) => d.day);
   console.log(
     JSON.stringify({
       msg: 'manual rollup',

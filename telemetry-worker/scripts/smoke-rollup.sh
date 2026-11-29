@@ -211,16 +211,21 @@ is "the cron logs its summary, nothing failed or deferred" "0/0" \
 
 # What the cron counts so that the dashboard does not scan machine_days on every load.
 # Checked against that scan, made here once: the distinct machines of each window
-# ending yesterday, and of them those seen on two or more of its days.
-YESTERDAY=$(day_ago 1)
+# ending four days back (the newest it counts: a day's usage is uploaded the next
+# time the tool runs, so a window is not counted until its last days have arrived),
+# and of them those seen on two or more of its days.
+NEWEST=$(day_ago 4)
 for window in 7 14 30 90; do
   is "machines of the $window-day window match a scan of it" \
      "$(q "select count(*) || '/' || count(case when p > 0 then 1 end) || '/' || count(case when p > 0 and d >= 2 then 1 end)
             from (select count(*) as d, sum(prod) as p from machine_days
-                   where day <= '$YESTERDAY' and day > date('$YESTERDAY', '-$window days') group by machine_id)")" \
+                   where day <= '$NEWEST' and day > date('$NEWEST', '-$window days') group by machine_id)")" \
      "$(q "select machines || '/' || prod_machines || '/' || returning_machines
-            from window_machines where day='$YESTERDAY' and window_days=$window")"
+            from window_machines where day='$NEWEST' and window_days=$window")"
 done
+is "no window ending later than that is counted" 0 "$(q "select count(*) from window_machines where day > '$NEWEST'")"
+is "…and the windows of the three days before it are" 3 \
+   "$(q "select count(distinct day) from window_machines where day < '$NEWEST'")"
 is "a day rolled up by hand has its cohort counted with it" \
    "$(q "select count(*) from machine_first_seen where first_day='$DAY_MAIN'")" \
    "$(q "select machines from cohort_retention where first_day='$DAY_MAIN' and k=0")"
@@ -231,14 +236,21 @@ is "the run ended clean, and says so where the dashboard reads it" "" \
    "$(q "select value from rollup_state where key='last_error'")"
 is "…with the time of its last clean run" 1 "$(q "select count(*) from rollup_state where key='last_ok'")"
 
-# The cron fires every hour. A second run the same day has nothing due: no day is
-# rolled up again, no window counted again.
+# The cron fires every hour. A second run the same day rolls no day up again and
+# counts no window again. It does count the cohorts once more: the catch-up above
+# gave machines their first index day after the first count was taken.
 is "cron trigger again → 200" 200 "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/__scheduled?cron=30+*+*+*+*")"
 sleep 2
-is "a second run of the day rolls up nothing, and asks little" "0/0/true" \
+is "a second run of the day rolls up nothing and counts no window" "0/0/0" \
    "$(grep -ao '{"msg":"rollup run".*}' "$LOG" | tail -1 |
       node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
-        const r=JSON.parse(s||"{}");console.log(`${r.days.length}/${r.rows}/${r.queries <= 10}`);})')"
+        const r=JSON.parse(s||"{}");console.log(`${r.days.length}/${r.rows}/${r.windows}`);})')"
+is "cron trigger a third time → 200" 200 "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/__scheduled?cron=30+*+*+*+*")"
+sleep 2
+is "a third finds nothing due, and asks little" "0/0/true" \
+   "$(grep -ao '{"msg":"rollup run".*}' "$LOG" | tail -1 |
+      node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
+        const r=JSON.parse(s||"{}");console.log(`${r.days.length}/${r.cohorts_recounted}/${r.queries <= 10}`);})')"
 
 # Rolling a purged day with reset=1 must NOT blank the rollups it already has: past
 # the window the reset is ignored, so the delete-then-rebuild can't find zero events.

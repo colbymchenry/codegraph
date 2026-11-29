@@ -255,7 +255,7 @@ export const PANELS = [
   {
     id: 'production-users',
     title: 'Returning machines',
-    note: 'Machines outside CI seen on two or more days of the range. The closest count to people using it.',
+    note: 'Machines outside CI seen on two or more days. The closest count to people using it. It ends four days back, once those days have arrived.',
     span: 3,
     kind: 'stat',
     source: summary,
@@ -267,7 +267,7 @@ export const PANELS = [
           ? { value: compact(d.production_users), caption: 'Machines seen that day; returning needs a longer range' }
           : {
               value: compact(d.returning_machines),
-              caption: `${number(d.production_users)} seen in all, ${percent(1 - d.returning_machines / Math.max(1, d.production_users), 0)} of them on one day only`,
+              caption: `${d.machines_window.days} days to ${shortDay(d.machines_window.through)}: ${number(d.production_users)} seen in all, ${percent(1 - d.returning_machines / Math.max(1, d.production_users), 0)} of them on one day only`,
             },
     table: (d) => ({
       columns: ['Measure', 'Machines'],

@@ -14,8 +14,10 @@
 -- dashboard reads the counts. Nothing here holds a machine id.
 
 -- Machines active in a trailing window: the `window_days` days ending on `day`.
--- Counted for each completed day, and again through the day after it as its usage
--- arrives, for the windows the dashboard's presets ask for (7, 14, 30, 90).
+-- Counted nightly for the days four to seven back, for the windows the dashboard's
+-- presets ask for (7, 14, 30, 90). The newest window ends four days back because a
+-- day's usage is uploaded the next time the tool runs, a Friday's on Monday, and a
+-- window counted sooner reads low.
 --
 -- `returning_machines` is the number to read as people. A machine id is a random
 -- UUID kept in the home directory, so every fresh container, cloud sandbox and
@@ -54,11 +56,12 @@ CREATE TABLE cohort_activation (
 ) WITHOUT ROWID;
 
 -- What the cron remembers between runs, and how its last run ended. A handful of
--- rows: `regular` and `cohorts` (what today's runs have already done), `last_run`
--- (the counts line it also logs), `last_error` (empty after a clean run) and
--- `last_ok`. The dashboard shows `last_error` when the numbers are behind: the
--- runs that stopped on 2026-11-03 failed for four weeks with their error in a log
--- nobody was reading.
+-- rows: `regular`, `windows`, `cohorts` and `checked` (what today's runs have
+-- already done), `purged_before` (the cut-off the purge last ran with), `last_run`
+-- (the counts line it also logs, with what it left for the next run),
+-- `last_error` (empty after a clean run) and `last_ok`. The dashboard shows
+-- `last_error` and what is left: from 2026-11-03 the runs counted nothing for
+-- four weeks, and nothing on the page said why.
 CREATE TABLE rollup_state (
   key        TEXT PRIMARY KEY,
   value      TEXT NOT NULL,

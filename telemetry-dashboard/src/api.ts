@@ -266,13 +266,26 @@ async function meta(env: Env): Promise<ApiResult> {
   // has no such table yet, and must still say everything else.
   let rollupError: { at: string; message: string } | null = null;
   let rollupLastOk: string | null = null;
+  // What the cron's last run left for the next one: after an outage it fills the
+  // weeks behind the newest days over several runs, and until it has, a chart shows
+  // a day not counted yet as a day with nothing on it.
+  let catchingUp: { days: number; windows: number; cohorts: boolean } | null = null;
   try {
     const { results } = await env.DB.prepare(
-      `SELECT key, value FROM rollup_state WHERE key IN ('last_error', 'last_ok')`,
+      `SELECT key, value FROM rollup_state WHERE key IN ('last_error', 'last_ok', 'last_run')`,
     ).all<{ key: string; value: string }>();
     for (const state of results) {
       if (state.key === 'last_ok') rollupLastOk = state.value;
-      else if (state.value !== '') {
+      else if (state.key === 'last_run') {
+        const run = JSON.parse(state.value) as Record<string, unknown>;
+        const count = (key: string): number => (typeof run[key] === 'number' ? (run[key] as number) : 0);
+        const left = {
+          days: count('deferred') + count('short_left') + count('failed'),
+          windows: count('windows_left'),
+          cohorts: run.cohorts_complete === false,
+        };
+        if (left.days > 0 || left.windows > 0 || left.cohorts) catchingUp = left;
+      } else if (state.value !== '') {
         const parsed = JSON.parse(state.value) as { at?: unknown; message?: unknown };
         if (typeof parsed.at === 'string' && typeof parsed.message === 'string') {
           rollupError = { at: parsed.at, message: parsed.message };
@@ -325,6 +338,12 @@ async function meta(env: Env): Promise<ApiResult> {
       latest_ingest_day: latestIngest,
       machines_yesterday: row?.machines_yesterday ?? 0,
       rollup_behind: rollupBehind,
+      /**
+       * What the cron's last run left for the next: days not rolled up yet, days whose
+       * windows are not counted yet, and whether older cohorts are still to fill in.
+       * Null when it left nothing.
+       */
+      rollup_catching_up: catchingUp,
       /** What the cron's last run failed with, and when; null after a clean run. */
       rollup_error: rollupError,
       /** When a run of the cron last ended with nothing failed. */
@@ -362,10 +381,12 @@ function densifyCovered(labels: string[], byDay: Map<string, number>, coveredThr
 const WINDOW_DAYS: readonly number[] = [7, 14, 30, 90];
 /**
  * How far behind the range's last day a counted window may end and still stand
- * for it: the presets end today, and the newest window ends yesterday, or the day
- * before when today's first run has not happened yet.
+ * for it. The presets end today, and the newest window the cron counts ends four
+ * days back (telemetry-worker/src/rollup.ts, WINDOW_SETTLE_DAYS: a day's usage is
+ * uploaded the next time the tool runs, a Friday's on Monday, and a window counted
+ * sooner reads low), or five when today's first run has not happened yet.
  */
-const WINDOW_LAG_DAYS = 2;
+const WINDOW_LAG_DAYS = 5;
 /** New machines after the last counted cohort are read live, for this many days at most. */
 const LIVE_COHORT_DAYS = 3;
 
@@ -383,8 +404,8 @@ interface WindowRow {
  * Machines over a range are not a sum of daily counts: a machine active on five
  * days is one machine. They are counted by the cron for the trailing windows the
  * presets ask for (`window_machines`), so a range of 7, 14, 30 or 90 days that
- * ends on a counted day, or within two days after the newest one, reads that
- * window. A single day reads `daily_machines`. Any other range gets no machine
+ * ends on a counted day, or within five days after the newest one, reads that
+ * window, and says which day it ends on. A single day reads `daily_machines`. Any other range gets no machine
  * numbers, and says so: counting them here is the 10-million-row scan this
  * endpoint used to run.
  *
@@ -910,8 +931,9 @@ async function activation(env: Env, url: URL, range: Range): Promise<ApiResult> 
  * yesterday cannot have a day-7 data point, and dividing by it anyway would
  * bend every recent cohort's curve toward zero. So day k is measured only over
  * the machines that have actually had k days to come back — `eligible[k]`. The
- * numerator needs no matching filter, since a machine with fewer than k days
- * elapsed contributes zero to day k by construction.
+ * numerator takes the same cohorts and no others: a cohort recounted during the
+ * day already has machines on a day k that is today, and counting those over a
+ * denominator that leaves the cohort out reads as a rate above the real one.
  */
 async function retention(env: Env, range: Range): Promise<ApiResult> {
   const batch = await env.DB.batch([
@@ -919,6 +941,7 @@ async function retention(env: Env, range: Range): Promise<ApiResult> {
       `SELECT k, sum(machines) AS machines
          FROM cohort_retention
         WHERE first_day BETWEEN ? AND ? AND k <= ?
+          AND date(first_day, '+' || k || ' days') <= (${COHORT_COVERAGE_SQL})
         GROUP BY k`,
     ).bind(range.from, range.to, RETENTION_DAYS),
     // A cohort's size is its day 0.

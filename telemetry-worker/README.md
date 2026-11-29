@@ -82,8 +82,12 @@ nothing looks broken from the outside. That ran from 2026-08-11 to October 2026.
 
 `src/rollup.ts` runs on a Cron Trigger **every hour at half past**. Most of its work is due
 once a day, and the 00:30 UTC run does it; the other runs find nothing due and cost a few
-small queries, or carry on with what an earlier run could not finish. It does three things,
-the purge first.
+small queries, carry on with what an earlier run could not finish, or (every six hours) roll
+yesterday up again. In order: it purges, rolls up the last week, counts the windows and the
+cohorts, and then looks for older days that are missing or short. The newest numbers go first,
+so after an outage of weeks one run puts the last week, the headline and the cohorts back and
+the following runs fill in the weeks behind them, while the dashboard says how many days are
+still to come.
 
 **Purges** raw `events` and `usage_daily` rows older than `RETENTION_DAYS` (90, a var in
 `wrangler.jsonc`), about a thousand rows per `DELETE`, bounded by round trips and by two
@@ -94,15 +98,20 @@ forever, so shortening the window costs ad-hoc drill-back, never a chart.
 
 **Rolls up** the day that just ended into `daily_machines`, `daily_event_counts`,
 `daily_dim_counts` and `machine_first_seen.first_index_day`, and comes back to it: again
-every six hours while it is yesterday, nightly for a week, and once more at 14 and at 31 days.
+every six hours while it is yesterday, and nightly for a week.
 A day is far from whole when it ends. The client uploads usage for completed days only
 (`src/telemetry/index.ts`), so a machine's counters for a day arrive with the first process it
 runs after that UTC day: the next morning for most, Monday for a Friday, later for a few, and
 never past the 30 days ingest accepts. Re-running the last three days, as this did until
 November 2026, left every day short of its machines and Fridays by about a quarter.
-It then **catches up** on any earlier day that saw activity but never got a rollup (a
-`machine_days` day with no `daily_machines` row), newest first, up to 31 a run. An outage
-heals in the hours after it ends instead of leaving a hole someone has to notice. Every write
+
+After that week a day is **rolled up again whenever it is short**: once per UTC day the run
+compares, for each older day inside the retention window, the machines its rollup counted
+(`daily_machines`) with the `machine_days` rows there now, one small count per day. A day with
+no rollup at all (a run failed, or the database refused writes) and a day more than 1% short
+of its machines are rolled up, newest first, up to 31 a run. That one rule catches up after an
+outage, counts the machines that report weeks late, and put right the days the three-night
+schedule had frozen early, without anyone starting it. Every write
 overwrites the recomputed value rather than adding to it: **re-running a day is a no-op,
 never a double count.** Two things the SQL is careful about — usage figures are sums of
 `usage_daily.count` (calls), not row counts; and `index.languages` / `install.targets` are
@@ -115,10 +124,13 @@ unnested with `json_each`, one row per element. Before rolling up a day it folds
 (migration `0005`): the distinct machines of each trailing window (`window_machines`: 7, 14,
 30 and 90 days, with how many of them were seen on two or more days), and each cohort's
 retention curve and activation funnel (`cohort_retention`, `cohort_activation`). The windows
-are counted a 256th of the machine ids at a time, for the day that just ended and again each
-time that day is rolled up; the cohorts are recounted nightly for two months (ingest takes
-events up to 30 days old, and one of those can still move a machine between cohorts or give
-it its first index run) and filled in once when found missing.
+are counted a 256th of the machine ids at a time, nightly, for the days four to seven back.
+The newest window ends four days back on purpose: a window is only as whole as its last days,
+and counted two days after it ends, the machines seen on five days of a week read a quarter
+low every Sunday and Monday, when Friday has not arrived. The cohorts are recounted nightly
+for two months (ingest takes events up to 30 days old, and one of those can still move a
+machine between cohorts or give it its first index run), again after a catch-up that gave
+machines their first index day, and filled in once when found missing.
 
 ### Why it asks for so little at a time
 
@@ -142,8 +154,8 @@ nothing new once 10 minutes or 900 queries have passed (`RUN_BUDGET_MS`, `MAX_RU
 what did not fit is left exactly as it was for the next hour.
 
 The run ends with one line of counts (`"msg":"rollup run"`), and stores that line and any
-error in `rollup_state`. The dashboard's banner shows the stored error when the numbers are
-behind, so the reason is on the page and not only in the worker's logs.
+error in `rollup_state`. The dashboard's banner shows the stored error, and how many days the
+last run left for the next, so the reason is on the page and not only in the worker's logs.
 
 Backfill or repair without a redeploy, guarded by the `ADMIN_TOKEN` secret:
 
@@ -156,9 +168,16 @@ curl -X POST -H "x-admin-token: $ADMIN_TOKEN" \
 
 `&reset=1` drops the day's rollup rows before recomputing, for when the dimension list itself
 changed and a value that no longer exists would otherwise linger. It is ignored past the
-retention window, where it would delete rows and then find no events to rebuild them from —
-the response says which days it refused. Keep manual ranges to a few days at production volume;
-each day is a full scan of that day's events, and the request has a wall-clock budget.
+retention window and for the two days before it, where it would delete rows and then find no
+events to rebuild them from — the response says which days it refused. A day the request's
+time ran out on comes back `deferred` and untouched; ask again. Keep manual ranges to a few
+days at production volume; each day is a full scan of that day's events.
+
+A day the purge has started on is never recomputed from its raw rows. The purge takes a backlog
+a thousand rows at a time, so such a day can hold some of its events and not others, and an
+upsert would write the smaller counts of what is left over the whole ones the day earned. The
+cron stores the cut-off it last purged with (`rollup_state.purged_before`); a rollup of a day
+before it rebuilds only what comes from `machine_days` (its machine count and its cohort).
 
 ### Backfilling first_index_day
 
@@ -182,9 +201,11 @@ for day in $(node -e 'for (let t = Date.parse("2026-07-04"); t < Date.now() - 86
 done
 ```
 
-Move the start to the earliest day `events` still holds (`/api/meta` on the dashboard
-reports it as `earliest_raw_day`). A machine whose index events were purged before the backfill stays NULL
-and counts as not activated — so run it before the retention window passes those days.
+Move the start to the first day inside the retention window: a day before it is being purged,
+and is not recomputed from what is left of it. A machine whose index events were purged before
+the backfill stays NULL and counts as not activated. (The cron now does this by itself for any
+day it finds missing or short; the loop is for a repair it cannot see, such as a changed
+breakdown.)
 
 ### When the dashboard says ingest stalled or the rollup is behind
 

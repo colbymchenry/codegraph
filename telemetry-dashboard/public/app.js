@@ -427,6 +427,26 @@ function drawDataWarning() {
     ]);
   }
 
+  if (meta && !meta.rollup_behind) {
+    const left = meta.rollup_catching_up;
+    if (left) {
+      const parts = [];
+      if (left.days > 0) parts.push(`${left.days} ${left.days === 1 ? 'day is' : 'days are'} not counted yet`);
+      if (left.windows > 0) parts.push('the machine counts for the newest windows are not in yet');
+      if (left.cohorts) parts.push('older first-seen days are still being filled in');
+      lines.push([
+        'Still catching up.',
+        ` ${parts.join('; ')}. A day that is not counted yet shows as empty on the charts; the hourly rollup carries on by itself.`,
+      ]);
+    }
+    if (meta.rollup_error) {
+      lines.push([
+        `The last counting run failed on ${shortDay(meta.rollup_error.at.slice(0, 10))}.`,
+        ` ${meta.rollup_error.message} The next run, within the hour, tries again.`,
+      ]);
+    }
+  }
+
   for (const [lead, rest] of lines) {
     const p = el('p');
     p.append(el('strong', null, lead), document.createTextNode(rest));

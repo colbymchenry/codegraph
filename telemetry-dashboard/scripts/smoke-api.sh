@@ -138,11 +138,12 @@ field "the events are the range's own"     installs                12         "$
 SUMMARY="$(get "/api/summary?from=2026-07-04&to=$TO")"
 field "the 7-day window"                   production_users         7         "$SUMMARY"
 field "…and who came back within it"       returning_machines       3         "$SUMMARY"
-# A preset ends today; a window that ended two days before still stands for it, an older one does not.
-SUMMARY="$(get "/api/summary?from=2026-07-06&to=2026-07-12")"
-field "a window two days old still answers" machines_window.through 2026-07-10 "$SUMMARY"
-SUMMARY="$(get "/api/summary?from=2026-07-07&to=2026-07-13")"
-field "a window three days old does not"    machines_window         null       "$SUMMARY"
+# A preset ends today, and the newest window the cron counts ends four days back (five
+# before the day's first run): that one stands for it, an older one does not.
+SUMMARY="$(get "/api/summary?from=2026-07-09&to=2026-07-15")"
+field "a window five days old still answers" machines_window.through 2026-07-10 "$SUMMARY"
+SUMMARY="$(get "/api/summary?from=2026-07-10&to=2026-07-16")"
+field "a window six days old does not"       machines_window         null       "$SUMMARY"
 # One day reads that day's own count.
 SUMMARY="$(get "/api/summary?from=2026-07-09&to=2026-07-09")"
 field "a single day: m11 and m12"          active_machines          2         "$SUMMARY"
@@ -341,6 +342,14 @@ npx wrangler d1 execute codegraph-telemetry --local \
 META="$(get "/api/meta")"
 field "the last run's error is passed on"       rollup_error.message 'rollup of 2026-07-10: D1_ERROR: D1 DB is overloaded.' "$META"
 field "…with when it happened"                  rollup_error.at      2026-07-11T00:31:00.000Z "$META"
+field "nothing is said to be catching up"       rollup_catching_up   null "$META"
+# What a run after an outage leaves for the next ones: the page says how much is not counted yet.
+npx wrangler d1 execute codegraph-telemetry --local \
+  --command "INSERT INTO rollup_state (key, value, updated_at) VALUES ('last_run', '{\"msg\":\"rollup run\",\"deferred\":2,\"short_left\":17,\"failed\":0,\"windows_left\":1,\"cohorts_complete\":true}', '2026-07-11T00:41:00.000Z')" >/dev/null 2>&1
+META="$(get "/api/meta")"
+field "days a run left for the next are counted" rollup_catching_up.days    19    "$META"
+field "…and windows not counted yet"            rollup_catching_up.windows 1     "$META"
+field "…and the cohorts, which were"            rollup_catching_up.cohorts false "$META"
 npx wrangler d1 execute codegraph-telemetry --local --command "DELETE FROM rollup_state" >/dev/null 2>&1
 npx wrangler d1 execute codegraph-telemetry --local \
   --command "DELETE FROM machine_days WHERE machine_id = '$STALE_ID'" >/dev/null 2>&1

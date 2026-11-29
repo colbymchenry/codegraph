@@ -68,8 +68,12 @@ which day that is; the machine numbers name the day their window ends on.
 The client uploads usage for completed days only, so a machine's activity on a day reaches
 the database the next time the tool runs on it after that day (UTC): the next morning for
 most, Monday for a Friday. Yesterday reads low until then, and the cron counts each day
-again for a week, then at 14 and at 31 days. A dip at the right-hand edge of a daily chart
-is data that has not arrived, not a drop in use.
+again for a week, and after that whenever it has fallen more than 1% short. A dip at the
+right-hand edge of a daily chart is data that has not arrived, not a drop in use.
+
+For the same reason the headline's window **ends four days back**, and says which day that
+is. A window is only as whole as its last days: counted two days after it ends, the machines
+seen on five days of a week read a quarter low every Sunday and Monday.
 
 ### Machines are not people
 
