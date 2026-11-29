@@ -99,7 +99,7 @@ interface ConfigFile {
 export interface TelemetryStatus {
   enabled: boolean;
   /** What decided the current state — mirrors the precedence order. */
-  decidedBy: 'DO_NOT_TRACK' | 'CODEGRAPH_TELEMETRY' | 'config' | 'default';
+  decidedBy: 'DO_NOT_TRACK' | 'CODEGRAPH_TELEMETRY' | 'dev-build' | 'config' | 'default';
   machineId: string | null;
   configPath: string;
 }
@@ -169,9 +169,34 @@ function parseLines(text: string): BufferLine[] {
   return lines;
 }
 
+/**
+ * True when the code in `root` is a source checkout and not a release: the folder
+ * above `dist/` holds the repository (`.git`, a file in a linked worktree), or the
+ * sources it was built from. Neither is in the npm package (`dist`, `scripts`,
+ * `README.md`) or in a release bundle (`dist` and its dependencies).
+ *
+ * A build someone is working on is not a user. Its runs were counted as usage,
+ * and each one started in a fresh home folder (a test sandbox, an agent's scratch
+ * directory) as a machine never seen before.
+ */
+export function isSourceCheckout(root: string = path.resolve(__dirname, '..', '..')): boolean {
+  try {
+    if (fs.existsSync(path.join(root, '.git'))) return true;
+    return fs.existsSync(path.join(root, 'tsconfig.json')) && fs.existsSync(path.join(root, 'src'));
+  } catch {
+    return false;
+  }
+}
+
 export interface TelemetryOptions {
   /** Global state dir; defaults to ~/.codegraph. Tests inject a temp dir. */
   dir?: string;
+  /**
+   * Whether this is a development build, which sends nothing. Looked up from where
+   * the code sits when omitted (isSourceCheckout); tests of a release's behaviour
+   * pass false, since they run from the repository.
+   */
+  devBuild?: boolean;
   fetchImpl?: typeof globalThis.fetch;
   now?: () => Date;
   env?: NodeJS.ProcessEnv;
@@ -209,8 +234,11 @@ export class Telemetry {
   private exitHookInstalled = false;
   private configCache: ConfigFile | null | undefined; // last observed identity, not a lifetime cache
   private intervalHandle: NodeJS.Timeout | null = null;
+  /** Looked up once, on the first status asked for that the environment does not settle. */
+  private devBuild: boolean | undefined;
 
   constructor(opts: TelemetryOptions = {}) {
+    this.devBuild = opts.devBuild;
     this.dir = opts.dir ?? path.join(os.homedir(), '.codegraph');
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch;
     this.now = opts.now ?? (() => new Date());
@@ -230,7 +258,8 @@ export class Telemetry {
 
   /**
    * Resolution order (first match wins) — keep in sync with TELEMETRY.md:
-   * DO_NOT_TRACK=1 > CODEGRAPH_TELEMETRY=0|1 > stored config > default on.
+   * DO_NOT_TRACK=1 > CODEGRAPH_TELEMETRY=0|1 > development build (off) >
+   * stored config > default on.
    */
   getStatus(): TelemetryStatus {
     const config = this.readConfig();
@@ -245,6 +274,15 @@ export class Telemetry {
       const on = forced !== '0' && forced.toLowerCase() !== 'false';
       if (!on) this.clearPending();
       return { enabled: on, decidedBy: 'CODEGRAPH_TELEMETRY', machineId, configPath: this.configPath };
+    }
+    // After the environment, so that CODEGRAPH_TELEMETRY=1 can still switch a
+    // checkout on to test telemetry itself; before the stored choice, which was made
+    // for the releases that share this home folder. Only what this process holds is
+    // dropped: the queue on disk may be a release's, and is left for it to send.
+    if (this.devBuild === undefined) this.devBuild = isSourceCheckout();
+    if (this.devBuild) {
+      this.clearPending();
+      return { enabled: false, decidedBy: 'dev-build', machineId, configPath: this.configPath };
     }
     if (config) {
       if (!config.enabled) this.clearPending();

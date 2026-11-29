@@ -117,8 +117,13 @@ Resolution order (first match wins):
 
 1. `DO_NOT_TRACK=1` (community standard — always honored) → off
 2. `CODEGRAPH_TELEMETRY=0|1` → forced off/on for that process
-3. Global config `~/.codegraph/telemetry.json` → stored user choice
-4. Default: **on**, gated by the first-run notice below
+3. A development build → off. The code runs from a source checkout: the folder above
+   `dist/` holds `.git`, or `tsconfig.json` and `src/`, none of which is in the npm
+   package or a release bundle. Work on CodeGraph is not use of it, and a build run in a
+   fresh home folder (a test sandbox, an agent's scratch directory) was a machine never
+   seen before each time.
+4. Global config `~/.codegraph/telemetry.json` → stored user choice
+5. Default: **on**, gated by the first-run notice below
 
 Surfaces:
 

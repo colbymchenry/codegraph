@@ -11,7 +11,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { Telemetry, getTelemetry, TELEMETRY_ENDPOINT } from '../src/telemetry';
+import { Telemetry, getTelemetry, isSourceCheckout, TELEMETRY_ENDPOINT } from '../src/telemetry';
 
 type FetchCall = { url: string; body: Record<string, unknown> };
 
@@ -37,6 +37,8 @@ describe('Telemetry', () => {
       env: {},
       stderr: (line) => stderrLines.push(line),
       installExitHook: false,
+      // These pin a release's behaviour, and run from the repository.
+      devBuild: false,
       ...overrides,
     });
 
@@ -77,6 +79,105 @@ describe('Telemetry', () => {
       const t = make();
       t.setEnabled(false, 'installer');
       expect(t.getStatus()).toMatchObject({ enabled: false, decidedBy: 'config' });
+    });
+  });
+
+  // A build someone is working on is not a user: its runs were counted as usage,
+  // and each one started in a fresh home folder as a machine never seen before.
+  describe('a development build', () => {
+    it('is off by default, whatever choice is stored for the releases on the machine', () => {
+      const t = make({ devBuild: true });
+      expect(t.getStatus()).toMatchObject({ enabled: false, decidedBy: 'dev-build' });
+      t.setEnabled(true, 'cli');
+      expect(t.getStatus()).toMatchObject({ enabled: false, decidedBy: 'dev-build' });
+    });
+
+    it('records nothing, sends nothing, and mints no machine id', async () => {
+      const fetchSpy = mockFetch(calls);
+      const t = make({ devBuild: true, fetchImpl: fetchSpy });
+      t.recordUsage('mcp_tool', 'codegraph_explore', true);
+      t.recordLifecycle('index', { languages: ['typescript'] });
+      t.persistSync();
+      nowValue = new Date('2026-06-13T08:00:00.000Z');
+      await t.flushNow();
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(fs.existsSync(t.configPath)).toBe(false);
+      expect(fs.existsSync(t.queuePath)).toBe(false);
+      expect(stderrLines).toEqual([]);
+    });
+
+    it('leaves alone what a release on the same machine has queued', async () => {
+      const release = make();
+      release.recordUsage('cli_command', 'init', true);
+      release.persistSync();
+      const queued = fs.readFileSync(release.queuePath, 'utf8');
+      expect(queued).not.toBe('');
+
+      const dev = make({ devBuild: true });
+      expect(dev.isEnabled()).toBe(false);
+      dev.recordUsage('cli_command', 'index', true);
+      dev.persistSync();
+      nowValue = new Date('2026-06-13T08:00:00.000Z');
+      await dev.flushNow();
+      expect(fs.readFileSync(release.queuePath, 'utf8')).toBe(queued);
+      expect(calls).toEqual([]);
+    });
+
+    it('can be switched on for a test of telemetry itself, and DO_NOT_TRACK still wins', () => {
+      expect(make({ devBuild: true, env: { CODEGRAPH_TELEMETRY: '1' } }).getStatus()).toMatchObject({
+        enabled: true,
+        decidedBy: 'CODEGRAPH_TELEMETRY',
+      });
+      expect(make({ devBuild: true, env: { CODEGRAPH_TELEMETRY: '1', DO_NOT_TRACK: '1' } }).getStatus()).toMatchObject({
+        enabled: false,
+        decidedBy: 'DO_NOT_TRACK',
+      });
+    });
+
+    it('is what this repository is, without being told', () => {
+      const t = new Telemetry({ dir, env: {}, fetchImpl: mockFetch(calls), stderr: () => {}, installExitHook: false });
+      expect(t.getStatus()).toMatchObject({ enabled: false, decidedBy: 'dev-build' });
+    });
+
+    describe('is told from a release by what sits beside dist/', () => {
+      const layout = (entries: string[]): string => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-layout-'));
+        for (const entry of entries) {
+          if (entry.endsWith('/')) fs.mkdirSync(path.join(root, entry), { recursive: true });
+          else fs.writeFileSync(path.join(root, entry), '');
+        }
+        return root;
+      };
+      const roots: string[] = [];
+      const is = (entries: string[]): boolean => {
+        const root = layout(entries);
+        roots.push(root);
+        return isSourceCheckout(root);
+      };
+      afterEach(() => {
+        for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+      });
+
+      it('a clone, a linked worktree and a copy of the sources are development builds', () => {
+        expect(is(['.git/', 'dist/', 'src/', 'tsconfig.json', 'package.json'])).toBe(true);
+        // A linked worktree's .git is a file.
+        expect(is(['.git', 'dist/', 'package.json'])).toBe(true);
+        // Sources copied without their history.
+        expect(is(['dist/', 'src/', 'tsconfig.json', 'package.json'])).toBe(true);
+      });
+
+      it('the npm package and a release bundle are not', () => {
+        // What `files` in package.json publishes, read from it so that a change there is seen here.
+        const published = (JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8')) as { files: string[] }).files;
+        expect(published).not.toContain('src');
+        expect(published).not.toContain('tsconfig.json');
+        expect(is([...published.map((name) => (name.includes('.') ? name : `${name}/`)), 'package.json'])).toBe(false);
+        // scripts/build-bundle.sh: dist, its dependencies and the kernel.
+        expect(is(['dist/', 'node_modules/', 'kernel/', 'package.json', 'package-lock.json'])).toBe(false);
+        // A project that happens to have a tsconfig beside an installed copy, but no src.
+        expect(is(['dist/', 'tsconfig.json', 'package.json'])).toBe(false);
+        expect(isSourceCheckout(path.join(os.tmpdir(), 'codegraph-no-such-folder'))).toBe(false);
+      });
     });
   });
 

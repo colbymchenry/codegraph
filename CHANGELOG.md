@@ -32,6 +32,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 #### Setup and the CLI
 
+- A development build no longer sends telemetry. CodeGraph run from a source checkout (a clone of this repository) recorded and sent usage like a release, and each run in a fresh home folder, such as a test sandbox or an agent's scratch directory, was counted as a machine never seen before. `codegraph telemetry status` says "development build" there, and `CODEGRAPH_TELEMETRY=1` switches one on to test telemetry itself. The npm package and the release bundles are unchanged.
 - The prompt hook reaches the project's running daemon again under a umask of `0002`, the default on Ubuntu. `.codegraph/` is group-writable there, the hook refuses a socket in such a folder, and the daemon kept binding one in it; it now binds the temp-directory socket, which the hook accepts. Thanks @inth3shadows for the report. (#3417)
 - On Windows, `codegraph upgrade` works again when CodeGraph was started from a PowerShell 7 window, or by an agent running in one. It downloaded the new version and then failed to unpack it, leaving the old version in place, with the real error buried under megabytes of progress output. `install.ps1` started that way is fixed too. Thanks @lifei6671 and @satorkain for the reports. (#3436, #3502)
 

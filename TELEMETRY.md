@@ -42,6 +42,12 @@ request chunks and prevents its unsent data from being requeued.
 Environment overrides still apply: `CODEGRAPH_TELEMETRY=1` explicitly forces telemetry
 on for that process even when the stored choice is off; `DO_NOT_TRACK=1` takes precedence.
 
+A development build sends nothing. CodeGraph run from a source checkout (a clone of this
+repository, or a copy of its sources) is not a release: it records and sends nothing, so
+that work on CodeGraph itself is not counted as use, and `codegraph telemetry status` says
+"development build". `CODEGRAPH_TELEMETRY=1` switches such a build on, to test telemetry
+itself. The npm package and the release bundles are not checkouts, and are unaffected.
+
 Separately from telemetry, the MCP server checks GitHub for a newer release in the
 background (at most once a day) so it can tell you an update exists — it fetches a
 version number and sends nothing about you or your machine. `DO_NOT_TRACK=1` disables

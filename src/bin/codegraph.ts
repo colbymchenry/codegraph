@@ -3427,6 +3427,11 @@ program
           `The ${effective.decidedBy} environment variable overrides this choice — ` +
           `effective state right now: ${effective.enabled ? 'enabled' : 'disabled'}.`
         );
+      } else if (effective.decidedBy === 'dev-build') {
+        warn(
+          'This is a development build (it runs from a source checkout), which sends no telemetry. ' +
+          'The choice is saved for the releases on this machine; CODEGRAPH_TELEMETRY=1 switches this build on for a test.'
+        );
       }
       return;
     }
@@ -3440,6 +3445,7 @@ program
     const decidedBy: Record<typeof s.decidedBy, string> = {
       DO_NOT_TRACK: 'DO_NOT_TRACK environment variable',
       CODEGRAPH_TELEMETRY: 'CODEGRAPH_TELEMETRY environment variable',
+      'dev-build': 'development build: a source checkout sends nothing',
       config: 'your saved choice',
       default: 'default',
     };
