@@ -27487,13 +27487,20 @@ function tsValueType(file: JsScopeFile, at: number, where: UnresolvedRef, contex
     return read && { ...read, from: [...read.from, cls.filePath] };
   }
   const reading = site ? jsBindingReading(head!, site, file) : null;
-  const owner = reading ? tsNamedType(reading.raw.replace(/\s*<[\s\S]*$/, ''), { filePath: where.filePath, language: where.language, id: '' }, where, context) : null;
-  if (!owner || owner === 'outside' || owner.kind !== 'class') return null;
-  const methods = tsClassMethods(owner, member!, where, context, 0);
-  const args = tsTopLevelParts(code.slice(open + 1, close));
-  if (methods.length !== 1 || !tsReturnsItsArgument(methods[0]!, context) || !args || args.length !== 1) return null;
-  const inner = tsValueType(file, open + 1, where, context, walk, false);
-  return inner && { ...inner, from: [...inner.from, owner.filePath, methods[0]!.filePath] };
+  if (!reading) return null;
+  const typeName = reading.raw.replace(/\s*<[\s\S]*$/, '');
+  const owner = tsNamedType(typeName, { filePath: where.filePath, language: where.language, id: '' }, where, context);
+  if (owner === 'outside') return null;
+  if (owner?.kind === 'class') {
+    const methods = tsClassMethods(owner, member!, where, context, 0);
+    const args = tsTopLevelParts(code.slice(open + 1, close));
+    if (methods.length === 1 && tsReturnsItsArgument(methods[0]!, context) && args && args.length === 1) {
+      const inner = tsValueType(file, open + 1, where, context, walk, false);
+      return inner && { ...inner, from: [...inner.from, owner.filePath, methods[0]!.filePath] };
+    }
+  }
+  // `recv.make()`: what the one declaration of `make` on recv's type says it returns (#3422).
+  return tsMemberReturnedType(typeName, owner, member!, where, context);
 }
 
 /**
@@ -27552,12 +27559,98 @@ function tsStaticReturnedType(cls: Node, name: string, at: UnresolvedRef, contex
   const signature = stripCommentsForRegex(method.signature ?? '', 'typescript').trim();
   const close = signature.startsWith('(') ? jsCloseOf(signature, 0) : -1;
   const annotation = close < 0 ? undefined : /^\s*:\s*([\s\S]*\S)\s*$/.exec(signature.slice(close + 1))?.[1];
-  if (annotation === undefined || /^(?:asserts\b|(?:this|[A-Za-z_$][\w$]*)\s+is\b)/.test(annotation) || tsHidesMembers(annotation, context)) return null;
-  const raw = new RegExp(`^${TS_ANNOTATED_TYPE}`).exec(annotation)?.[1];
-  if (!raw || raw.endsWith(']') || !tsOneType(annotation, raw) || raw === 'this') return null;
+  const raw = tsOneWrittenType(annotation, context);
+  if (!raw) return null;
   const owner = nodesAroundLine(context, method.filePath, method.startLine).find((n) => n.kind === 'class' && n.startLine <= method.startLine && n.endLine >= method.endLine);
   if (owner && tsClassTypeParameter(owner, raw.split(/[.<\s]/)[0]!, context)) return null;
   return { raw, file: method.filePath, language: method.language, line: method.startLine, from: [method.filePath] };
+}
+
+/**
+ * The one type a written return type names, as tsStaticReturnedType and
+ * tsMemberReturnedType take it: not a type predicate, an array, a union of
+ * two types, `this`, or a type whose members a lookup by its head misses
+ * (tsHidesMembers). Null for anything else, or for none written.
+ */
+function tsOneWrittenType(annotation: string | undefined, context: ResolutionContext): string | null {
+  if (annotation === undefined || /^(?:asserts\b|(?:this|[A-Za-z_$][\w$]*)\s+is\b)/.test(annotation) || tsHidesMembers(annotation, context)) return null;
+  const raw = new RegExp(`^${TS_ANNOTATED_TYPE}`).exec(annotation)?.[1];
+  return !raw || raw.endsWith(']') || !tsOneType(annotation, raw) || raw === 'this' ? null : raw;
+}
+
+/**
+ * The type a TS member `name` says it returns when called on a value of the
+ * type `typeName`, as `at`'s file writes that type (#3422): `const s =
+ * m.make()` with `m: Maker`. Read where that is exact, with
+ * tsStaticReturnedType's limits: the type declares the member once, as an
+ * instance method or a function-typed property, not generic, with a return
+ * type that is one type (tsOneWrittenType) and no type parameter of the
+ * declaring type. `owner` is the class or interface the name names
+ * (tsNamedType), when it names one: the method is its own or the nearest a
+ * supertype declares (tsMethodUpChain), a function-typed property its own.
+ * Otherwise the name is a type alias the file imports or declares: one that
+ * stands for a class or interface (tsAliasedType) is read as that, and any
+ * other for the member it declares itself (`type MakerFn = { make: () =>
+ * Shape }`). Null for anything else, and the local is untyped, as before.
+ */
+function tsMemberReturnedType(typeName: string, owner: Node | null, name: string, at: UnresolvedRef, context: ResolutionContext): TsTypeRead | null {
+  let type = owner;
+  let alias: Node | undefined;
+  if (!type) {
+    if (typeName.includes('.')) return null;
+    const file = tsImportedTypeFile(typeName, at, context) ?? at.filePath;
+    alias = nodesNamed(context, file, typeName).find((n) => n.name === typeName && n.kind === 'type_alias');
+    if (!alias) return null;
+    type = tsAliasedType(typeName, file, at, context);
+  }
+  const from = [...new Set([type?.filePath, alias?.filePath].filter((f): f is string => f !== undefined))];
+  const within = (n: Node, of: Node): boolean =>
+    n.filePath === of.filePath && n.startLine >= of.startLine && n.endLine <= of.endLine &&
+    n.qualifiedName.slice(0, Math.max(0, n.qualifiedName.lastIndexOf('::'))).split(/::|\./).pop() === of.name;
+  let member: Node | undefined;
+  let annotation: string | undefined;
+  if (type) {
+    if (!TS_MEMBER_OWNER_KINDS.has(type.kind)) return null;
+    const method = tsMethodUpChain(type, name, at, context, 0, true).method;
+    if (method) {
+      // Written once and not generic, as tsStaticReturnedType reads it; an accessor is no call.
+      if (fileMethodsNamed(method.filePath, name, context).filter((n) => n.qualifiedName === method.qualifiedName && !n.isStatic).length !== 1) return null;
+      const lines = context.getFileLines?.(method.filePath) ?? context.readFile(method.filePath)?.split(/\r?\n/) ?? [];
+      const head = lines.slice(method.startLine - 1, method.startLine + 2).join('\n');
+      const written = head.match(new RegExp(`(?<![\\w$.])${escapeRegExp(name)}\\s*\\??\\s*([<(])`, 'g')) ?? [];
+      if (written.length !== 1 || written[0]!.endsWith('<') || new RegExp(`\\b(?:get|set)\\s+${escapeRegExp(name)}\\s*\\(`).test(head)) return null;
+      const signature = stripCommentsForRegex(method.signature ?? '', 'typescript').trim();
+      const close = signature.startsWith('(') ? jsCloseOf(signature, 0) : -1;
+      annotation = close < 0 ? undefined : /^\s*:\s*([\s\S]*\S)\s*$/.exec(signature.slice(close + 1))?.[1];
+      member = method;
+    } else {
+      // A function-typed property the type itself declares: `make: () => Shape`,
+      // which the extractor writes as its type and then its name.
+      const properties = nodesNamed(context, type.filePath, name).filter((n) => n.name === name && n.kind === 'property' && !n.isStatic && within(n, type!));
+      if (properties.length !== 1) return null;
+      const signature = stripCommentsForRegex(properties[0]!.signature ?? '', 'typescript').trim();
+      const written = signature.endsWith(name) ? signature.slice(0, -name.length).trim() : '';
+      const close = written.startsWith('(') ? jsCloseOf(written, 0) : -1;
+      annotation = close < 0 ? undefined : /^\s*=>\s*([\s\S]*\S)\s*$/.exec(written.slice(close + 1))?.[1];
+      member = properties[0];
+    }
+  } else {
+    // An alias's own member, whose signature is its text: `make: () => Shape`, `make(): Shape`.
+    const members = fileMethodsNamed(alias!.filePath, name, context).filter((n) => within(n, alias!));
+    if (members.length !== 1) return null;
+    const signature = stripCommentsForRegex(members[0]!.signature ?? '', 'typescript').trim().replace(/[;,]$/, '').trim();
+    const lead = new RegExp(`^(?:readonly\\s+)?${escapeRegExp(name)}\\s*\\??\\s*(:\\s*)?\\(`).exec(signature);
+    const close = lead ? jsCloseOf(signature, lead[0].length - 1) : -1;
+    annotation = close < 0 ? undefined : (lead![1] ? /^\s*=>\s*([\s\S]*\S)\s*$/ : /^\s*:\s*([\s\S]*\S)\s*$/).exec(signature.slice(close + 1))?.[1];
+    member = members[0];
+  }
+  const raw = tsOneWrittenType(annotation, context);
+  if (!raw || !member) return null;
+  // A type parameter of the type that declares the member is whatever the receiver was written with.
+  const declaring = alias && !type ? alias
+    : nodesAroundLine(context, member.filePath, member.startLine).find((n) => TS_MEMBER_OWNER_KINDS.has(n.kind) && within(member!, n));
+  if (!declaring || tsClassTypeParameter(declaring, raw.split(/[.<\s]/)[0]!, context)) return null;
+  return { raw, file: member.filePath, language: member.language, line: member.startLine, from: [...new Set([member.filePath, ...from])] };
 }
 
 /**
