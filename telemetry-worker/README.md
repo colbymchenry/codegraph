@@ -9,7 +9,7 @@ field, and everything that is never collected) is in
 What it does, in one breath: validates incoming batches against a strict allowlist (unknown
 events dropped, unknown properties stripped), never reads or stores the client IP,
 rate-limits per machine ID, and writes the survivors to our own D1 database off the response
-path. A nightly cron rolls each finished day up into anonymous daily counts and deletes the
+path. An hourly cron rolls each finished day up into anonymous daily counts and deletes the
 raw rows behind it. It makes no outbound requests — nothing is forwarded to a third-party
 analytics vendor. It ships nowhere with the npm package — the engine's `files` allowlist
 excludes it.
@@ -78,40 +78,67 @@ so they are lost) and the nightly rollup stops too, while deletes and reads stil
 nothing looks broken from the outside. That ran from 2026-08-11 to October 2026.
 `npx wrangler d1 info codegraph-telemetry` shows the current size.
 
-## Rollups & retention (nightly cron)
+## Rollups & retention (hourly cron)
 
-`src/rollup.ts` runs on a Cron Trigger at **00:30 UTC** and does two things, the purge
-first.
+`src/rollup.ts` runs on a Cron Trigger **every hour at half past**. Most of its work is due
+once a day, and the 00:30 UTC run does it; the other runs find nothing due and cost a few
+small queries, or carry on with what an earlier run could not finish. It does three things,
+the purge first.
+
+**Purges** raw `events` and `usage_daily` rows older than `RETENTION_DAYS` (90, a var in
+`wrangler.jsonc`), about a thousand rows per `DELETE`, bounded by round trips and by two
+minutes of each run. It goes first: a database that stops purging grows until D1's size cap
+refuses every write. `machine_days` and `machine_first_seen` are never purged — retention
+cohorts need the full history and they are two orders of magnitude smaller. Rollups are kept
+forever, so shortening the window costs ad-hoc drill-back, never a chart.
 
 **Rolls up** the day that just ended into `daily_machines`, `daily_event_counts`,
 `daily_dim_counts` and `machine_first_seen.first_index_day`, then re-runs the two days before
 it — offline clients ship completed-day rollups late, so a day keeps growing after it ends.
 It then **catches up** on any earlier day that saw activity but never got a rollup (a
-`machine_days` day with no `daily_machines` row — a night the run failed or the database
-refused writes), newest first, up to 31 a night. An outage heals on the first good night
-instead of leaving a hole someone has to notice. Cloudflare ends a Cron Trigger after 15
-minutes of wall-clock time, and a day that still holds millions of legacy usage rows (below)
-takes minutes, so the run starts no new day and no new fold chunk once 10 minutes have
-passed (`NIGHTLY_BUDGET_MS`). A day it stops partway gets no rollup at all, so it is still a
-missed day the next night, which carries on from the last folded chunk; the summary line
-counts those days as `deferred`. The aggregation is one
-`INSERT … SELECT … ON CONFLICT DO UPDATE` per table or dimension, so it happens inside D1 and
-no event row crosses the wire. Every write overwrites the recomputed value rather than adding
-to it: **re-running a day is a no-op, never a double count.** Two things the SQL is careful
-about — usage figures are sums of `usage_daily.count` (calls), not row counts; and
-`index.languages` / `install.targets` are unnested with `json_each`, one row per element.
-Before rolling up a day it folds any legacy `usage_rollup` rows still in `events` (how usage
-was stored before `0003`) into `usage_daily`, 50k rows per transaction, so re-running the
-rollup over old days is the whole migration. Adding a breakdown is a line in `ROLLUP_STATEMENTS`,
-never a migration — that is what the generic `(dim, value)` shape buys.
+`machine_days` day with no `daily_machines` row), newest first, up to 31 a run. An outage
+heals in the hours after it ends instead of leaving a hole someone has to notice. Every write
+overwrites the recomputed value rather than adding to it: **re-running a day is a no-op,
+never a double count.** Two things the SQL is careful about — usage figures are sums of
+`usage_daily.count` (calls), not row counts; and `index.languages` / `install.targets` are
+unnested with `json_each`, one row per element. Before rolling up a day it folds any legacy
+`usage_rollup` rows still in `events` (how usage was stored before `0003`) into `usage_daily`,
+50k rows per transaction. Adding a breakdown is a line in `DIM_STATEMENTS`, never a migration
+— that is what the generic `(dim, value)` shape buys.
 
-**Purges** raw `events` and `usage_daily` rows older than `RETENTION_DAYS` (90, a var in
-`wrangler.jsonc`) in bounded `DELETE` batches, before any rollup: behind a long catch-up it
-would be the part the 15-minute limit cuts off, night after night, while the database
-grows. The run ends with one line of counts. `machine_days` and `machine_first_seen` are
-never purged — retention cohorts need the full history and they are two orders of magnitude
-smaller. Rollups are kept forever, so shortening the window costs ad-hoc drill-back, never a
-chart.
+**Counts** what the dashboard would otherwise scan `machine_days` for on every page load
+(migration `0005`): the distinct machines of each trailing window (`window_machines`: 7, 14,
+30 and 90 days, with how many of them were seen on two or more days), and each cohort's
+retention curve and activation funnel (`cohort_retention`, `cohort_activation`). The windows
+are counted a 256th of the machine ids at a time, once per completed day; the cohorts are
+recounted nightly for two months (ingest takes events up to 30 days old, and one of those
+can still move a machine between cohorts or give it its first index run) and filled in once
+when found missing.
+
+### Why it asks for so little at a time
+
+D1 runs one query at a time per database, and rate-limits a database that has "consumed
+excessive CPU and memory resources over a ten-second period": every query then fails with
+`D1 DB is overloaded` until it has rested. A day's rollup used to be one `batch()` of two
+dozen aggregations — seconds of scans back to back once the tables had grown, with the
+ingest path writing beside it — and a refusal was taken as final. **From 2026-11-03 to the
+end of that month no run rolled up a day or reached its purge**, and the dashboard's own
+90-day view, which counted 10 million rows of `machine_days` per load, failed on every panel.
+
+So every step is one statement or a batch of at most a handful, the run rests after each for
+twice the time the database spent on it, and a refusal D1 documents as retryable is waited
+out (3 s, 12 s, 25 s) and tried again; every write is an idempotent upsert or a bounded
+delete, so that is always safe. A day's markers — its `daily_event_counts` rows, which the
+dashboard reads as "counted through this day", and its `daily_machines` row, which the
+catch-up reads as "rolled up" — are written last and together, so a day that stops partway
+is still a missed day and is never shown as counted. Cloudflare ends a Cron Trigger after 15
+minutes and D1 allows 1,000 queries per invocation (a batch counts as one), so a run starts
+nothing new once 10 minutes or 900 queries have passed (`RUN_BUDGET_MS`, `MAX_RUN_QUERIES`);
+what did not fit is left exactly as it was for the next hour.
+
+The run ends with one line of counts (`"msg":"rollup run"`), and stores that line and any
+error in `rollup_state`. The dashboard's banner shows the stored error when the numbers are
+behind, so the reason is on the page and not only in the worker's logs.
 
 Backfill or repair without a redeploy, guarded by the `ADMIN_TOKEN` secret:
 
@@ -156,11 +183,20 @@ and counts as not activated — so run it before the retention window passes tho
 
 ### When the dashboard says ingest stalled or the rollup is behind
 
-Both banners mean a writer stopped. In order: `npx wrangler tail codegraph-telemetry` (look
-for `d1 write failed` / `rollup day failed` and the error text), then
-`npx wrangler d1 info codegraph-telemetry` against the plan's database cap (see Storage
-above). Once writes succeed again the next nightly run catches the rollup up on its own; the
-events that arrived while writes were failing are gone.
+Both banners mean a writer stopped. The rollup banner quotes what the cron's last run
+failed with (`rollup_state.last_error`); when it has no error to quote, the runs are not
+starting at all, which is the cron trigger or a deployment. Then, in order:
+`npx wrangler deployments list --name codegraph-telemetry` (is the code that is running the
+code in this repo? from October to November 2026 it was not: a fix sat merged and
+undeployed for eight weeks), `npx wrangler tail codegraph-telemetry` (look for `d1 write
+failed` / `rollup day failed` and the error text), and `npx wrangler d1 info
+codegraph-telemetry` against the plan's database cap (see Storage above). Once the runs
+succeed again the next hours catch the rollup up on their own; events that arrived while
+ingest writes were failing are gone.
+
+A read that takes seconds against the production database (a `GROUP BY` over weeks of
+`machine_days`, say) can itself trip the rate limit and cost ingest its writes for a
+moment. Ask it a day, or a slice of the machine ids, at a time.
 
 ## Deploy
 

@@ -17,7 +17,7 @@
  *   and then deletes the rows behind it (rollup.ts)
  */
 
-import { handleAdminRollup, retentionDays, runNightly } from './rollup';
+import { handleAdminRollup, retentionDays, runScheduled } from './rollup';
 
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_EVENTS_PER_BATCH = 100;
@@ -432,12 +432,13 @@ export default {
   },
 
   /**
-   * Nightly (00:30 UTC, see wrangler.jsonc): roll the completed day up into the
-   * daily_* tables and purge raw events past the retention window. Awaited rather
-   * than backgrounded so a failure marks the cron run failed — everything it does is
-   * an idempotent upsert or a bounded delete, so the retry is safe.
+   * Hourly (see wrangler.jsonc): purge raw events past the retention window, roll
+   * the completed day up into the daily_* tables (the first run after midnight UTC),
+   * and count the machines of each window and cohort. Awaited rather than
+   * backgrounded so a failure marks the cron run failed — everything it does is an
+   * idempotent upsert or a bounded delete, so the next hour repeating it is safe.
    */
   async scheduled(event, env): Promise<void> {
-    await runNightly(env, event.scheduledTime);
+    await runScheduled(env, event.scheduledTime);
   },
 } satisfies ExportedHandler<Env>;

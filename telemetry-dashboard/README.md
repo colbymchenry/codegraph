@@ -41,25 +41,37 @@ renders. Bad input is a `400` with a message, never a guess. Chart data carries
 | Endpoint | Answers |
 |---|---|
 | `/api/meta` | How current the data is: `today`, the rollup's last day (`latest_rollup_day`), the last day ingest stored anything (`latest_ingest_day` — a lifecycle event or a usage counter), machines active yesterday, and two flags — `ingest_stalled` and `rollup_behind` — that put a warning above the panels when either writer stops. Cached 60 s. |
-| `/api/summary` | Big numbers: production users, active machines, new machines, installs, uninstalls, indexing runs, tool calls. |
+| `/api/summary` | Big numbers: machines (returning, seen outside CI, all), new machines, installs, uninstalls, indexing runs, tool calls. Machines are counted for trailing windows of 7, 14, 30 and 90 days and for single days; any other range gets `machines_window: null` and no machine numbers. |
 | `/api/timeseries?metric=` | `installs_uninstalls`, `new_installs`, `production_users`, `indexing_activity`, `tool_calls`, `duration_buckets`. One dense point per day — a day with nothing is a zero, not a gap. Days after the rollup's last day are `null` ("not counted yet") and `covered_through` says where that is; `new_installs` is written live and runs through today. |
 | `/api/breakdown?dim=` | `os`, `arch`, `codegraph_version`, `node_major`, `language`, `file_count_bucket`, `duration_bucket`, `target`, `scope`, `kind`, `name`, `client_name`, `name_error`. Optional `&event=`, `&metric=count\|machines`, `&limit=`. |
 | `/api/activation?window=7` | Install → first index funnel, plus the daily rate. |
 | `/api/retention` | Day 0–14 cohort curve for machines first seen in the range. |
 | `/api/health` | Liveness plus the latest event/rollup day. Uncached. |
 
-Everything reads the `daily_*` rollups, `machine_days` and `machine_first_seen`, which are
-kept forever, so a chart stays correct for days whose raw events have been purged. **No
-panel reads raw `events`.** D1 runs one query at a time per database: the activation funnel
-used to join every cohort machine against `events`, which took ~55 s for one week of
-cohorts in production and failed every panel queued behind it. It now reads
-`machine_first_seen.first_index_day`, which the ingest worker lowers as each index event is
-stored and the nightly rollup re-derives from raw events.
+Everything reads tables the ingest worker's cron has already counted into — the `daily_*`
+rollups, `window_machines`, `cohort_retention` and `cohort_activation` — which are kept
+forever, so a chart stays correct for days whose raw events have been purged, and the
+longest range is a few hundred rows. **No panel reads raw `events`, and none counts
+`machine_days` or `machine_first_seen` over a range.** D1 runs one query at a time per
+database and refuses every query of a database that has scanned too much in ten seconds.
+The activation funnel used to join every cohort machine against `events` (~55 s for one
+week of cohorts); the summary used to count the distinct machines of its range from
+`machine_days` (millions of rows for the longer ranges). Either made every panel queued
+behind it fail, which in November 2026 was every panel of the 90-day view.
 
-The presets end on **today** (UTC — every event and rollup is keyed on the UTC day). Live
-numbers — production users, new machines, retention — run through today; rolled-up ones
-stop at the rollup's last day, normally yesterday, and the filter row says which day that
-is.
+The presets end on **today** (UTC — every event and rollup is keyed on the UTC day).
+Counted numbers stop at the cron's last day, normally yesterday, and the filter row says
+which day that is; the machine numbers name the day their window ends on.
+
+### Machines are not people
+
+A machine id is a random UUID in the home directory, so every fresh container, cloud
+sandbox, CI job that does not set `CI`, and install that was tried once is a new machine.
+Counting every id seen in a range therefore overstates how many people use the tool, and
+the longer the range the more it does. The headline tile is **returning machines**
+(outside CI, seen on two or more days of the window), with every machine seen and the
+share seen on one day only as its caption, and "production users" is no longer a label
+anywhere on the page.
 
 ### Two numbers that are easy to misread
 

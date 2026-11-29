@@ -5,10 +5,11 @@
 --   npm run seed        (writes the LOCAL .wrangler D1 — never the remote one)
 --
 -- Only the raw `events` rows are hand-authored. `machine_days`,
--- `machine_first_seen` and the three `daily_*` rollups are DERIVED from them at
--- the bottom of this file by the same aggregations the writers use in
--- telemetry-worker/ (the ingest path and the nightly cron respectively), so the
--- fixture can never drift into a state production could not produce.
+-- `machine_first_seen`, the three `daily_*` rollups, the machines of each window
+-- and the cohort counts are DERIVED from them at the bottom of this file by the
+-- same aggregations the writers use in telemetry-worker/ (the ingest path and the
+-- cron respectively), so the fixture can never drift into a state production
+-- could not produce.
 --
 -- The machines, and what each one does:
 --
@@ -30,6 +31,10 @@
 -- supposed to lose (12 installs → 10 activated → 83.3%). m12 is the one CI
 -- machine, so "production users" is 11 where "active machines" is 12.
 
+DELETE FROM rollup_state;
+DELETE FROM cohort_activation;
+DELETE FROM cohort_retention;
+DELETE FROM window_machines;
 DELETE FROM daily_dim_counts;
 DELETE FROM daily_event_counts;
 DELETE FROM daily_machines;
@@ -213,3 +218,43 @@ SELECT day, event, 'name_error', CAST(json_extract(props, '$.name') AS TEXT),
  WHERE event = 'usage_rollup' AND json_extract(props, '$.name') IS NOT NULL
    AND coalesce(json_extract(props, '$.error_count'), 0) > 0
  GROUP BY day, event, json_extract(props, '$.name');
+
+-- ---------------------------------------------------------------------------
+-- Derived: what the cron counts so that the dashboard does not have to
+-- ---------------------------------------------------------------------------
+-- Machines of the trailing windows ending on the fixture's last day (WINDOW_SLICE in
+-- rollup.ts, without the slicing of the id space). The fixture is ten days long, so
+-- the 14-, 30- and 90-day windows all hold every machine: 12, of them 11 outside CI,
+-- 8 of those seen on two or more days (m01 m03 m04 m05 m06 m08 m09 m11) and none on
+-- five (m01, the most regular, was seen on four). The 7-day window (07-04 … 07-10)
+-- holds 8 machines, 7 outside CI, 3 of them seen on two or more of its days.
+INSERT INTO window_machines (day, window_days, machines, prod_machines, returning_machines, regular_machines)
+SELECT '2026-07-10', w.days, count(*), count(CASE WHEN m.p > 0 THEN 1 END),
+       count(CASE WHEN m.p > 0 AND m.d >= 2 THEN 1 END), count(CASE WHEN m.p > 0 AND m.d >= 5 THEN 1 END)
+  FROM (SELECT 7 AS days UNION ALL SELECT 14 UNION ALL SELECT 30 UNION ALL SELECT 90) w
+  JOIN (SELECT w2.days, d.machine_id, count(*) AS d, sum(d.prod) AS p
+          FROM (SELECT 7 AS days UNION ALL SELECT 14 UNION ALL SELECT 30 UNION ALL SELECT 90) w2
+          JOIN machine_days d ON d.day <= '2026-07-10' AND d.day > date('2026-07-10', '-' || w2.days || ' days')
+         GROUP BY w2.days, d.machine_id) m ON m.days = w.days
+ GROUP BY w.days;
+
+-- The retention curve of each cohort (COHORT_RETENTION).
+INSERT INTO cohort_retention (first_day, k, machines)
+SELECT f.first_day, CAST(julianday(d.day) - julianday(f.first_day) AS INTEGER), count(*)
+  FROM machine_first_seen f
+  JOIN machine_days d ON d.machine_id = f.machine_id
+ WHERE d.day >= f.first_day AND d.day <= date(f.first_day, '+14 days')
+ GROUP BY 1, 2;
+
+-- Each cohort by the days to its machines' first index run, -1 for none
+-- (COHORT_ACTIVATION), and a row of zero for a day with no new machine at all, which
+-- is how a counted day is told from one the cron has not reached.
+INSERT INTO cohort_activation (first_day, delay, machines)
+SELECT first_day,
+       CASE WHEN first_index_day IS NULL THEN -1
+            ELSE max(0, CAST(julianday(first_index_day) - julianday(first_day) AS INTEGER)) END,
+       count(*)
+  FROM machine_first_seen
+ GROUP BY 1, 2;
+INSERT OR IGNORE INTO cohort_activation (first_day, delay, machines)
+SELECT day, -1, 0 FROM daily_machines;

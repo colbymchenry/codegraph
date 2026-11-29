@@ -205,7 +205,14 @@ function cleanup() {
       /* already gone */
     }
   }
-  if (profileDir) rmSync(profileDir, { recursive: true, force: true });
+  // The browser can still be writing its profile as it exits, for seconds on a busy
+  // machine. A temp folder left behind is not a failed check: this runs inside
+  // `process.exit`, where a throw used to turn a clean run into exit code 1.
+  try {
+    if (profileDir) rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } catch {
+    /* the OS clears its temp folder */
+  }
 }
 process.on('exit', cleanup);
 process.on('SIGINT', () => process.exit(130));
@@ -435,7 +442,8 @@ async function main() {
   // -- a few numbers checked against the fixture by hand --------------------
   console.log('\nSpot checks against the fixture, worked out by hand');
   const byId = Object.fromEntries(view.panels.map((p) => [p.id, p]));
-  same('production users is 11 (m12 is the CI machine)', '11', byId['production-users'].stat);
+  // Machines are counted for the 7-, 14-, 30- and 90-day windows; the fixture's ten days are none of them.
+  same('no machine count is shown for a range that is not a counted window', '—', byId['production-users'].stat);
   same('installs is 12', '12', byId['installs'].stat);
   same('uninstalls is 2', '2', byId['uninstalls'].stat);
   same('indexing runs is 13', '13', byId['indexing-runs'].stat);
@@ -466,13 +474,13 @@ async function main() {
   );
   const edge = Object.fromEntries((await cdp.evaluate(sessionId, PROBE)).panels.map((p) => [p.id, p]));
   same(
-    'daily production users ends in gaps after Jul 10',
+    'daily machines ends in gaps after Jul 10',
     [[2, 3, 2, 1, 1, 1, null, null, null, null]],
     edge['daily-production-users'].chart?.datasets.map((d) => d.data),
   );
   same(
-    'new installs are live, so they stay zero rather than gap',
-    [[2, 0, 0, 1, 2, 0, 0, 0, 0, 0]],
+    'new installs end in gaps after the newest counted cohort, like the rest',
+    [[2, 0, 0, 1, 2, 0, null, null, null, null]],
     edge['new-installs'].chart?.datasets.map((d) => d.data),
   );
 

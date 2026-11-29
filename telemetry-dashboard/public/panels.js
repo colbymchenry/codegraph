@@ -254,18 +254,30 @@ const breakdownTable = (data) => ({
 export const PANELS = [
   {
     id: 'production-users',
-    title: 'Production users',
-    note: 'Distinct machines active in the range, excluding CI runners.',
+    title: 'Returning machines',
+    note: 'Machines outside CI seen on two or more days of the range. The closest count to people using it.',
     span: 3,
     kind: 'stat',
     source: summary,
-    stat: (d) => ({ value: compact(d.production_users), caption: `${number(d.active_machines)} including CI` }),
+    // Machines are counted for the windows the presets ask for; another range has no count.
+    stat: (d) =>
+      d.machines_window === null
+        ? { value: '—', caption: `Counted for the last ${d.counted_windows.join(', ')} days, not for this range` }
+        : d.returning_machines === null
+          ? { value: compact(d.production_users), caption: 'Machines seen that day; returning needs a longer range' }
+          : {
+              value: compact(d.returning_machines),
+              caption: `${number(d.production_users)} seen in all, ${percent(1 - d.returning_machines / Math.max(1, d.production_users), 0)} of them on one day only`,
+            },
     table: (d) => ({
       columns: ['Measure', 'Machines'],
       rows: [
-        ['Production users', number(d.production_users)],
-        ['All active machines', number(d.active_machines)],
+        ['Seen on two or more days, outside CI', number(d.returning_machines)],
+        ['Seen on five or more days, outside CI', number(d.regular_machines)],
+        ['Seen on any day, outside CI', number(d.production_users)],
+        ['Seen on any day, CI included', number(d.active_machines)],
         ['First seen in range', number(d.new_machines)],
+        ['Counted through', d.machines_window ? shortDay(d.machines_window.through) : '—'],
       ],
     }),
   },
@@ -276,7 +288,7 @@ export const PANELS = [
     span: 3,
     kind: 'stat',
     source: summary,
-    stat: (d) => ({ value: compact(d.installs), caption: `${number(d.new_machines)} from machines never seen before` }),
+    stat: (d) => ({ value: compact(d.installs), caption: `${number(d.new_machines)} machines never seen before` }),
     table: (d) => ({
       columns: ['Measure', 'Events'],
       rows: [
@@ -444,8 +456,8 @@ export const PANELS = [
   },
   {
     id: 'daily-production-users',
-    title: 'Daily production users',
-    note: 'Distinct machines active each day, excluding CI runners.',
+    title: 'Daily machines',
+    note: 'Machines active each day, excluding CI runners. About one in six is seen on no other day.',
     span: 6,
     kind: 'chart',
     source: series('production_users'),

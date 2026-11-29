@@ -414,11 +414,16 @@ function drawDataWarning() {
     ]);
   }
   if (meta?.rollup_behind) {
+    // What the cron's last run said, when it said anything: the reason is a
+    // sentence here, not a search through the worker's logs.
+    const why = meta.rollup_error
+      ? ` Its last run failed on ${shortDay(meta.rollup_error.at.slice(0, 10))}: ${meta.rollup_error.message}`
+      : ' Its last run reported no error, so look for runs that never started: the cron trigger and the logs of the worker at telemetry.getcodegraph.com.';
     lines.push([
       meta.latest_rollup_day
-        ? `The nightly rollup has not run since ${shortDay(meta.latest_rollup_day)}.`
-        : 'The nightly rollup has never run.',
-      ' Installs, indexing runs, tool calls and every breakdown stop there. Machine counts, new installs and retention are live.',
+        ? `Nothing has been counted since ${shortDay(meta.latest_rollup_day)}.`
+        : 'Nothing has been counted yet.',
+      ` Every number on this page stops there; the hourly rollup catches up by itself once it runs.${why}`,
     ]);
   }
 

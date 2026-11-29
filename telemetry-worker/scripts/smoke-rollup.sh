@@ -113,6 +113,10 @@ for (const t of ["events", "daily_event_counts", "daily_dim_counts", "daily_mach
   out.push(`DELETE FROM ${t} WHERE day IN (${[main, reset, old, missed, ancient].map(sq).join(", ")});`);
 }
 out.push(`DELETE FROM machine_first_seen WHERE machine_id IN (${M.map(sq).join(", ")});`);
+// What an earlier run of this script (or of another smoke suite) left counted: the
+// cron counts a window once per day and remembers what the runs of a day have done, so a
+// re-run would otherwise be shown the numbers of the first.
+out.push("DELETE FROM window_machines;", "DELETE FROM cohort_retention;", "DELETE FROM cohort_activation;", "DELETE FROM rollup_state;");
 
 // day, machine, event, os, arch, version, node_major, ci, props
 const rows = [
@@ -195,14 +199,45 @@ is "rollup $DAY_RESET with reset → 200" 200 "$(roll "day=$DAY_RESET&reset=1")"
 
 # The cron body: rolls up the last three days, catches up $DAY_MISSED (active, never
 # rolled up), and purges everything past the window.
-is "cron trigger → 200" 200 "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/__scheduled?cron=30+0+*+*+*")"
+is "cron trigger → 200" 200 "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/__scheduled?cron=30+*+*+*+*")"
 sleep 2
 # Its one summary line: written once the purge and every rollup are done, and with
 # nothing this small left for the next night by the time budget.
 is "the cron logs its summary, nothing failed or deferred" "0/0" \
-   "$(grep -ao '{"msg":"nightly rollup".*}' "$LOG" | tail -1 |
+   "$(grep -ao '{"msg":"rollup run".*}' "$LOG" | tail -1 |
       node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
         const r=JSON.parse(s||"{}");console.log(`${r.failed}/${r.deferred}`);})')"
+
+# What the cron counts so that the dashboard does not scan machine_days on every load.
+# Checked against that scan, made here once: the distinct machines of each window
+# ending yesterday, and of them those seen on two or more of its days.
+YESTERDAY=$(day_ago 1)
+for window in 7 14 30 90; do
+  is "machines of the $window-day window match a scan of it" \
+     "$(q "select count(*) || '/' || count(case when p > 0 then 1 end) || '/' || count(case when p > 0 and d >= 2 then 1 end)
+            from (select count(*) as d, sum(prod) as p from machine_days
+                   where day <= '$YESTERDAY' and day > date('$YESTERDAY', '-$window days') group by machine_id)")" \
+     "$(q "select machines || '/' || prod_machines || '/' || returning_machines
+            from window_machines where day='$YESTERDAY' and window_days=$window")"
+done
+is "a day rolled up by hand has its cohort counted with it" \
+   "$(q "select count(*) from machine_first_seen where first_day='$DAY_MAIN'")" \
+   "$(q "select machines from cohort_retention where first_day='$DAY_MAIN' and k=0")"
+is "…and its funnel: every machine of the cohort is in a delay bucket" \
+   "$(q "select count(*) from machine_first_seen where first_day='$DAY_MAIN'")" \
+   "$(q "select sum(machines) from cohort_activation where first_day='$DAY_MAIN'")"
+is "the run ended clean, and says so where the dashboard reads it" "" \
+   "$(q "select value from rollup_state where key='last_error'")"
+is "…with the time of its last clean run" 1 "$(q "select count(*) from rollup_state where key='last_ok'")"
+
+# The cron fires every hour. A second run the same day has nothing due: no day is
+# rolled up again, no window counted again.
+is "cron trigger again → 200" 200 "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/__scheduled?cron=30+*+*+*+*")"
+sleep 2
+is "a second run of the day rolls up nothing, and asks little" "0/0/true" \
+   "$(grep -ao '{"msg":"rollup run".*}' "$LOG" | tail -1 |
+      node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
+        const r=JSON.parse(s||"{}");console.log(`${r.days.length}/${r.rows}/${r.queries <= 10}`);})')"
 
 # Rolling a purged day with reset=1 must NOT blank the rollups it already has: past
 # the window the reset is ignored, so the delete-then-rebuild can't find zero events.
