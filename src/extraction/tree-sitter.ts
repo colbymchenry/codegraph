@@ -1082,14 +1082,28 @@ export class TreeSitterExtractor {
       // this.source so downstream getNodeText reads the same bytes the parser
       // saw (identical outside the blanked directive lines). Skipped when the
       // kernel route point already applied it (sourceIsPreParsed).
-      if (this.extractor?.preParse && !this.sourceIsPreParsed) {
+      //
+      // An extractor that reads as written (`readAsWritten`) gives the
+      // grammar its preParse output and keeps this.source the file's own:
+      // its preParse writes stand-ins, which nothing read from the tree may
+      // be (#3498).
+      let parsed = this.source;
+      if (this.extractor?.readAsWritten) {
+        if (this.sourceIsPreParsed) {
+          if (this.sourceAsWritten !== null) this.source = this.sourceAsWritten;
+        } else if (this.extractor.preParse) {
+          parsed = this.extractor.preParse(this.source, this.filePath);
+        }
+        this.sourceAsWritten = null;
+      } else if (this.extractor?.preParse && !this.sourceIsPreParsed) {
         const preParsed = this.extractor.preParse(this.source, this.filePath);
         if (preParsed !== this.source) this.sourceAsWritten = this.source;
         this.source = preParsed;
+        parsed = preParsed;
       }
       // Within the file's budget: a parse that never ends (#3274) is cancelled.
-      const budgetMs = indexParseBudgetMs(this.source.length);
-      this.tree = parseWithinBudget(parser, this.source, budgetMs);
+      const budgetMs = indexParseBudgetMs(parsed.length);
+      this.tree = parseWithinBudget(parser, parsed, budgetMs);
       if (!this.tree) {
         throw new ParseTimeoutError(budgetMs);
       }
