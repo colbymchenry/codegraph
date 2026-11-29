@@ -28492,6 +28492,9 @@ function matchMethodCallOn(
   let javaDeclared: ReturnType<typeof javaReceiverDeclaredType> | undefined;
   // A declaration read for the receiver, so its name names no class (Strategy 2).
   let declaredReceiver = false;
+  // A Python receiver that names a `def` where the call reads it: the name is
+  // the function's, and says nothing of a class (Strategy 2, Strategy 3's scoring).
+  let pythonDefReceiver = false;
   // The TS/JS type the receiver is declared with, when its member of the
   // method's name is a property (tsPropertyOwner): Strategy 3 guesses only
   // among the classes that extend or implement it.
@@ -28588,6 +28591,22 @@ function matchMethodCallOn(
         objectOrClass !== 'self' && objectOrClass !== 'cls') {
       const typed = matchPythonLocalClassCall(objectOrClass!, methodName!, ref, context);
       if (typed !== undefined) return typed;
+      // A receiver that names a `def` is what the def's decorator made of the
+      // function: the class a project decorator's `-> T` names, when it has
+      // one such decorator (#3445). Any other def is a function, or whatever
+      // its decorators return, and a class that only shares a word with the
+      // function's name is no likelier for it: click's `cli.invoke(ctx)` on a
+      // decorated `def cli` reached `CliRunner.invoke`.
+      const read = new Set<string>();
+      const made = pythonDefReceiverClass(objectOrClass!, ref, context, read);
+      if (made === 'runtime') return null;
+      if (made === 'unread') pythonDefReceiver = true;
+      else if (made) {
+        const hit = pythonMethodOnClass(made, methodName!, ref, context, read) ?? pythonSubclassMethod(made, methodName!, ref, context);
+        if (!hit) return null;
+        read.delete(ref.filePath);
+        return read.size > 0 ? { ...hit, metadata: { typeFrom: [...read].sort() } } : hit;
+      }
     }
     // A module-level instance of this file — `_svc = SceneService()` — called
     // from a function: the method its class has or inherits (#2582), as for a
@@ -29313,7 +29332,7 @@ function matchMethodCallOn(
   // Strategy 2: Instance variable receiver - try capitalized form to find class
   // e.g., "permissionEngine" → look for a class named "PermissionEngine"
   const capitalizedReceiver = objectOrClass!.charAt(0).toUpperCase() + objectOrClass!.slice(1);
-  if (capitalizedReceiver !== objectOrClass && !declaredReceiver) {
+  if (capitalizedReceiver !== objectOrClass && !declaredReceiver && !pythonDefReceiver) {
     const strat2 = nmTimedT('mc-capital', ref, (): ResolvedRef | null => {
       let fuzzyClassCandidates = preferCallSiteFile(
         withinCppTranslationUnit(context.getNodesByName(capitalizedReceiver).filter(isMethodOwnerKind), ref, context),
@@ -29591,7 +29610,7 @@ function matchMethodCallOn(
     // `body.respond_to?` to `RackBody#respond_to?`. A constant receiver
     // (`MarshalWithFallback.dumped?`) still names its owner.
     const rubyBangOrPredicate = ref.language === 'ruby' && /[!?]$/.test(methodName!) && /^[a-z_]/.test(receiverLink(objectOrClass!));
-    if (!rubyBangOrPredicate &&
+    if (!rubyBangOrPredicate && !pythonDefReceiver &&
         (targetMethods.length > 1 || (targetMethods.length === 1 && (scopedOut || pythonChain || rubySuiteNarrowed) && !narrowed))) {
       // What the receiver is named after is its last link: `builder.tokeniser`
       // is a Tokeniser, `table.Columns` no kind of table. In a python chain the
@@ -33629,8 +33648,9 @@ const PY_LOCAL_CLASS_MEMO = new WeakMap<ResolutionContext, Map<string, { answer:
  * the file's imports name (pythonClassNamed), so one from outside the project,
  * as `from queue import Queue` gives, is none of the project's ('runtime').
  * A loop or comprehension target holds an element of an iterable whose
- * elements are written out, and a `with` target what a `contextmanager`
- * generator yields (pythonTargetClass, #3446).
+ * elements are written out or whose annotation names them (`list[T]`, a
+ * callee's `-> list[T]`), and a `with` target what a `contextmanager`
+ * generator yields (pythonTargetClass, #3446, #3445).
  *
  * Anything else that binds the name leaves its type unknown (null): a
  * parameter without an annotation, a loop or `with` target bound from
@@ -33804,7 +33824,9 @@ function pythonTargetClass(
  * `at`: a list, tuple or set written out or built by a comprehension, in place
  * (`for t in [Thread(), Thread()]`) or as the one value of a local the def
  * never rebinds or adds to (`threads = [Thread(target=f) for f in fs]`), whose
- * element expressions all make one class.
+ * element expressions all make one class; or what an annotation says iterating
+ * it gives (#3445): a parameter's `items: list[T]`, or the `-> list[T]` of the
+ * def a call runs, written in place or assigned once to a local.
  */
 function pythonElementClass(
   iterable: string,
@@ -33817,13 +33839,120 @@ function pythonElementClass(
   for (let inner = pythonParenthesized(v); inner !== null; inner = pythonParenthesized(v)) v = inner;
   const shown = pythonDisplayElements(v);
   if (shown) return pythonValuesClass(shown, at, context, read);
-  if (!/^[A-Za-z_]\w*$/.test(v)) return null;
+  if (!/^[A-Za-z_]\w*$/.test(v)) return pythonReturnedElementClass(v, scope, at, context, read);
   const { param, bindings } = pythonScopeBindings(scope, v, context);
-  if (param !== undefined) return null;
+  if (param !== undefined) {
+    // A parameter the def never rebinds: one element of what its annotation says it holds.
+    const element = param && bindings.length === 0 ? pythonElementAnnotation(param, scope.filePath, context) : null;
+    return element ? pythonAnnotationClass(element, scope.filePath, context) : null;
+  }
   const only = bindings.length === 1 ? bindings[0]! : null;
-  if (!only || only.kind !== 'assign' || only.type || pythonContainerChanged(scope, v, context)) return null;
+  if (!only || only.kind !== 'assign' || only.type) return null;
   const elements = pythonDisplayElements(only.value);
-  return elements ? pythonValuesClass(elements, { ...at, line: only.line + 1 }, context, read) : null;
+  if (elements) return pythonContainerChanged(scope, v, context) ? null : pythonValuesClass(elements, { ...at, line: only.line + 1 }, context, read);
+  return pythonReturnedElementClass(only.value, scope, { ...at, line: only.line + 1 }, context, read);
+}
+
+/**
+ * The class of each element of what a whole call returns (#3445): the `->
+ * list[T]` of the def it runs (pythonCalledDef, pythonElementAnnotation), read
+ * from that def's file. Null for a callee without such an annotation, an
+ * `async def` (it returns a coroutine), and one under a decorator that may
+ * return something else.
+ */
+function pythonReturnedElementClass(
+  value: string,
+  scope: Node,
+  at: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): PythonTypeAnswer {
+  const fn = pythonCalledDef(value, scope, at, context, read)?.fn;
+  const lines = fn ? pythonLines(context, fn.filePath) : null;
+  if (!fn || !lines || /^\s*async\s+def\b/.test(lines[fn.startLine - 1] ?? '')) return null;
+  if (!pythonDecoratorsOf(fn, context).every((d) => PYTHON_SAME_RESULT_DECORATOR.test(d))) return null;
+  const returns = /->\s*(.+)$/.exec(fn.signature ?? '');
+  const element = returns ? pythonElementAnnotation(returns[1]!, fn.filePath, context) : null;
+  return element ? pythonAnnotationClass(element, fn.filePath, context) : null;
+}
+
+/** Decorators under which a call still returns what the def's annotation says. */
+const PYTHON_SAME_RESULT_DECORATOR = /^(?:staticmethod|classmethod|(?:abc\.)?abstractmethod|(?:typing\.|typing_extensions\.|t\.)?(?:override|final)|(?:functools\.)?(?:cache|lru_cache)(?:\(.*\))?)$/;
+
+/**
+ * The decorators written above a def, nearest first, each without its `@` and
+ * joined over the lines it spans. A blank or comment line between them is
+ * skipped, as Python skips it.
+ */
+function pythonDecoratorsOf(fn: Node, context: ResolutionContext): string[] {
+  return pythonNameScan(context, `decorators\0${fn.id}`, () => {
+    const lines = pythonMemberLines(fn.filePath, context);
+    const starts = pythonStatementStarts(fn.filePath, context);
+    const out: string[] = [];
+    for (let end = fn.startLine - 2; end >= 0 && out.length < 16; ) {
+      if (!(lines[end] ?? '').trim()) { end--; continue; }
+      let first = end;
+      while (first > 0 && starts[first] === false) first--;
+      const text = lines.slice(first, end + 1).map((l) => l.trim()).join(' ');
+      if (!text.startsWith('@')) break;
+      out.push(text.slice(1).trim());
+      end = first - 1;
+    }
+    return out;
+  });
+}
+
+/**
+ * The `def` a plain receiver names where a call reads it: the one function of
+ * that name written directly in the innermost def around the call that binds
+ * the name, or else the module's own or the one it imports from a project
+ * module. Null when the name is bound any other way there: a parameter, an
+ * assignment or another target, a class, two defs, a module-level rebinding.
+ */
+function pythonDefNamed(receiver: string, ref: UnresolvedRef, context: ResolutionContext): Node | null {
+  const named = nodesNamed(context, ref.filePath, receiver).filter((n) => n.name === receiver && (n.kind === 'function' || n.kind === 'class'));
+  // Most receivers name no def of the file and no import: nothing more is read for those.
+  if (named.length === 0 && importsBoundTo(context.getImportMappings(ref.filePath, 'python'), receiver).length === 0) return null;
+  // A lambda parameter or comprehension variable of the call's own statement is the receiver instead.
+  if (pythonStatementBindsAt(receiver, ref, context)) return null;
+  for (const scope of pythonScopesAround(ref, context)) {
+    const { param, bindings } = pythonScopeBindings(scope, receiver, context);
+    if (bindings.some((b) => b.kind === 'global')) break;
+    if (param !== undefined || bindings.length > 0) return null;
+    const nested = named.filter((n) => n.qualifiedName === `${scope.qualifiedName}::${receiver}`);
+    if (nested.length > 0) return nested.length === 1 && nested[0]!.kind === 'function' ? nested[0]! : null;
+  }
+  if (pythonGlobalBindings(receiver, ref.filePath, context).some((b) => b.kind !== 'import')) return null;
+  if (named.some((n) => n.kind === 'class' && n.qualifiedName === receiver)) return null;
+  return pythonClassNamed(receiver, ref.filePath, context, 'function');
+}
+
+/**
+ * What a receiver that names a `def` holds (pythonDefNamed): the class the
+ * `-> T` of its one decorator names, when that decorator is written bare and
+ * is a project function (`@command` over `def command(f) -> Command`), with
+ * the files read for it. 'unread' for any other def: undecorated, under a
+ * decorator factory (`@click.command()` returns a callable), several
+ * decorators, or one whose return says nothing usable. Undefined when the
+ * receiver names no def.
+ */
+function pythonDefReceiverClass(
+  receiver: string,
+  ref: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): PythonTypeAnswer | 'unread' | undefined {
+  const fn = pythonDefNamed(receiver, ref, context);
+  if (!fn) return undefined;
+  const decorators = pythonDecoratorsOf(fn, context);
+  if (decorators.length !== 1 || !/^[A-Za-z_][\w.]*$/.test(decorators[0]!)) return 'unread';
+  const decorator = pythonClassNamed(decorators[0]!, fn.filePath, context, 'function');
+  const returns = decorator ? /->\s*(.+)$/.exec(decorator.signature ?? '') : null;
+  if (!decorator || !returns) return 'unread';
+  if (/^\s*async\s+def\b/.test(pythonLines(context, decorator.filePath)?.[decorator.startLine - 1] ?? '')) return 'unread';
+  read.add(fn.filePath);
+  read.add(decorator.filePath);
+  return pythonAnnotationClass(returns[1]!, decorator.filePath, context) ?? 'unread';
 }
 
 /**
@@ -33988,12 +34117,9 @@ function pythonManagedClass(
   if (!fn || !lines) return null;
   // Its one decorator is `contextmanager`, the name its file imports from
   // outside the project (contextlib's), not a project function called that.
-  const decorator = /^\s*@((?:[A-Za-z_]\w*\.)*)((?:async)?contextmanager)\s*$/.exec(lines[fn.startLine - 2] ?? '');
+  const decorators = pythonDecoratorsOf(fn, context);
+  const decorator = decorators.length === 1 ? /^((?:[A-Za-z_]\w*\.)*)((?:async)?contextmanager)$/.exec(decorators[0]!) : null;
   if (!decorator) return null;
-  const starts = pythonStatementStarts(fn.filePath, context);
-  let above = fn.startLine - 3;
-  while (above > 0 && starts[above] === false) above--;
-  if (above >= 0 && /^\s*@/.test(lines[above] ?? '')) return null;
   if (!isPythonOutsideModuleName(decorator[1] ? decorator[1].split('.')[0]! : decorator[2]!, fn.filePath, context)) return null;
 
   // Kept per generator and place: every `with` over it, in every def of a
