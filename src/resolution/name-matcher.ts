@@ -7565,6 +7565,25 @@ function receiverLink(receiver: string): string {
   return links.length > 1 && /^[A-Z][A-Z0-9_]+$/.test(last) ? links[links.length - 2]! : last;
 }
 
+/**
+ * Is a TS/JS receiver, by its last link, at best an instance of `method`'s
+ * owner, never the owner itself (#3429)? A lower-case name that only
+ * resembles the owner's (`ky` beside `class Ky`, `userService` beside
+ * `UserService`) is: JavaScript looks a member up on the instance's
+ * prototype chain, where no static method is. The owner's own name is the
+ * owner (`Ky.create()`, and `ky.extend()` for a member assigned on a function
+ * `ky`), a capitalised name may be the class under another, and `this`,
+ * `super`, `self` and `x.constructor` are whatever the code around them makes
+ * them.
+ */
+function jsNamesAtBestAnInstance(link: string, method: Node): boolean {
+  if (/^(?:this|super|self|constructor)$/.test(link)) return false;
+  const first = link.charAt(0);
+  if (first === first.toUpperCase()) return false;
+  const cut = method.qualifiedName.lastIndexOf('::');
+  return cut <= 0 || method.qualifiedName.slice(0, cut).split(/::|\./).pop() !== link;
+}
+
 /** The standard-library method names of a language whose receiver-less guesses need the receiver to name the owner. */
 function stdMethodNames(language: string): ReadonlySet<string> | null {
   switch (language) {
@@ -29210,11 +29229,18 @@ function matchMethodCallOn(
         // two methods of the name is preferred: the first declared is taken.
         // (A standard name a class only inherits, `ToString` on C#'s `year`, says
         // nothing of a receiver that shares a word with the class.)
-        const methodNode = ref.language === 'php' && !phpNamed.includes(classNode)
+        let methodNode = ref.language === 'php' && !phpNamed.includes(classNode)
           ? phpUnnamedClassMethod(classNode, methodName!, fuzzyClassCandidates.filter((c) => c.language === 'php').length === 1, context)
           : ref.language === 'csharp' && isStdMethodName('csharp', methodName!)
             ? findOwnMethod(context.getNodesInFile(classNode.filePath), classNode, methodName!)
             : classStrategyMethod(classNode, methodName!, context, undefined, ref.language === 'ruby' ? ref.filePath : undefined);
+        // A TS/JS value named like a class is at best an instance of it, and
+        // an instance reaches no static method (#3429): ky's `ky.create(…)`,
+        // a `KyInstance`, went to the static `Ky.create`. What the instance
+        // does reach is the class's instance method of the name, or a base's.
+        if (methodNode?.isStatic === true && JS_FAMILY.has(ref.language)) {
+          methodNode = tsMethodUpChain(classNode, methodName!, ref, context, 0, true).method ?? undefined;
+        }
         // Inside the class a PHP variable is named after, it is another
         // instance of that class by its name alone, for what the class declares
         // or takes from its traits: `$model->fill()` in `Model`. Not for what it
@@ -29501,6 +29527,13 @@ function matchMethodCallOn(
       // decides. staxrip's main app and its AutoCrop tool each declare a
       // `ColorHSL`, and the first indexed took about 90 of the app's calls.
       if (ref.language === 'vbnet' && tied.length > 1 && bestScore >= 2) bestMatch = breakVbTie(tied, ref, context) ?? undefined;
+      // Nor does a TS/JS receiver's name hand an instance a static method
+      // (#3429): an equally good instance method is the call's, and otherwise
+      // none is. The class the name points at has no such method for its
+      // instances, and the next class down the scores was never the likelier.
+      if (bestMatch?.isStatic === true && JS_FAMILY.has(ref.language) && jsNamesAtBestAnInstance(link, bestMatch)) {
+        bestMatch = tied.find((m) => m.isStatic !== true);
+      }
       // A C# extension method's overloads tie on the receiver's words; the
       // arguments decide, before the caller is ruled out: jellyfin's
       // `path.NormalizePath(Path.DirectorySeparatorChar)` inside the overload
