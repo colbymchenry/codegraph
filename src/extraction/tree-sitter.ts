@@ -15,7 +15,7 @@ import {
   ExtractionError,
   UnresolvedReference,
 } from '../types';
-import { getParser, detectLanguage, isLanguageSupported, isFileLevelOnlyLanguage } from './grammars';
+import { getParser, detectLanguage, isLanguageSupported, isFileLevelOnlyLanguage, isGrammarLoaded } from './grammars';
 import { NodeIdAllocator, getNodeText, getChildByField, getPrecedingDocstring, BUILTIN_TYPE_NAMES, namedArgCount, namedChildrenOf, childrenOf } from './tree-sitter-helpers';
 import { FN_REF_SPECS, captureFnRefCandidates, goScopedFnRefScopes, type FnRefSpec, type FnRefCandidate } from './function-ref';
 import { isGeneratedFile, isMinifiedContent } from './generated-detection';
@@ -41,6 +41,7 @@ import { PASCAL_SYSTEM_NAMES } from './languages/pascal-system';
 import { VueExtractor } from './vue-extractor';
 import { MyBatisExtractor } from './mybatis-extractor';
 import { CfmlExtractor } from './cfml-extractor';
+import { extractObjcpp } from './objcpp-extractor';
 import { tryKernelExtract, takeDeferredPreParse } from './kernel';
 import { indexParseBudgetMs, parseTimeoutMessage, parseWithinBudget } from './parse-budget';
 import { commonJsRequireRefs } from './commonjs-requires';
@@ -10550,6 +10551,27 @@ class ParseTimeoutError extends Error {
 }
 
 /**
+ * Extract a source with one language's grammar: by the native kernel where it
+ * takes the language (docs/design/rust-kernel-migration-plan.md), gated per
+ * language and null when not routed or available or on a kernel error, and
+ * by the wasm TreeSitterExtractor otherwise, the fallback either way.
+ */
+function extractWithGrammar(filePath: string, source: string, language: Language): ExtractionResult {
+  const kernelResult = tryKernelExtract(filePath, source, language);
+  if (kernelResult) return kernelResult;
+  // A kernel-deferred file already paid the (offset-preserving) preParse
+  // at the route point — reuse those bytes instead of blanking again.
+  const deferredPre = takeDeferredPreParse(filePath, source, language);
+  const extractor = new TreeSitterExtractor(
+    filePath,
+    deferredPre ?? source,
+    language,
+    deferredPre != null ? { sourceIsPreParsed: true, sourceAsWritten: source } : undefined
+  );
+  return extractor.extract();
+}
+
+/**
  * Extract nodes and edges from source code.
  *
  * If `frameworkNames` is provided, framework-specific extractors matching
@@ -10616,24 +10638,14 @@ export function extractFromSource(
     const extractor = new DfmExtractor(filePath, source);
     result = extractor.extract();
   } else {
-    // Native-kernel route (docs/design/rust-kernel-migration-plan.md): gated
-    // per language, null when not routed/available or on a kernel error —
-    // the wasm TreeSitterExtractor below stays the fallback either way.
-    const kernelResult = tryKernelExtract(filePath, source, detectedLanguage);
-    if (kernelResult) {
-      result = kernelResult;
-    } else {
-      // A kernel-deferred file already paid the (offset-preserving) preParse
-      // at the route point — reuse those bytes instead of blanking again.
-      const deferredPre = takeDeferredPreParse(filePath, source, detectedLanguage);
-      const extractor = new TreeSitterExtractor(
-        filePath,
-        deferredPre ?? source,
-        detectedLanguage,
-        deferredPre != null ? { sourceIsPreParsed: true, sourceAsWritten: source } : undefined
-      );
-      result = extractor.extract();
-    }
+    // An Objective-C++ file's C++ is read with the C++ grammar and the rest
+    // with the Objective-C one (objcpp-extractor.ts); null when it has no C++
+    // in it, and it is read as Objective-C alone, like a `.m` file.
+    const objcpp =
+      detectedLanguage === 'objc' && fileExtension === '.mm' && isGrammarLoaded('cpp')
+        ? extractObjcpp(filePath, source, (text, language) => extractWithGrammar(filePath, text, language))
+        : null;
+    result = objcpp ?? extractWithGrammar(filePath, source, detectedLanguage);
     // C++ methods the file's own macros define, read from the original source
     // after either extractor so both mint them (cpp-macro-methods.ts).
     if (detectedLanguage === 'cpp') {

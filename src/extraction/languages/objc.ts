@@ -1,5 +1,5 @@
 import type { Node as SyntaxNode } from 'web-tree-sitter';
-import { getChildByField, getNodeText, namedChildrenOf } from '../tree-sitter-helpers';
+import { childrenOf, getChildByField, getNodeText, namedChildrenOf } from '../tree-sitter-helpers';
 import type { ExtractorContext, LanguageExtractor } from '../tree-sitter-types';
 import {
   blankLoneMacroLines,
@@ -102,6 +102,75 @@ function extractObjcPropertyName(node: SyntaxNode, source: string): string | nul
   return null;
 }
 
+/**
+ * Whether `node` is what the parser left of an Objective-C++ file's
+ * `@implementation` it gave up on. C++ in one method's body can leave the
+ * block, or the whole file, an ERROR node with the `@implementation` keyword,
+ * the class's name and its method definitions as children, instead of a
+ * `class_implementation`. Read as the implementation it is
+ * ({@link visitBrokenImplementations}), its methods are the class's;
+ * otherwise each was a function with no owner.
+ */
+function holdsBrokenImplementation(node: SyntaxNode, filePath: string): boolean {
+  if (node.type !== 'ERROR' || !/\.mm$/i.test(filePath)) return false;
+  for (const child of childrenOf(node)) {
+    if (child.type === '@implementation') return true;
+  }
+  return false;
+}
+
+/**
+ * Walk an ERROR node that holds one or more `@implementation`s (see
+ * {@link holdsBrokenImplementation}): each method definition between an
+ * `@implementation Name` and its `@end` is that class's, and everything else
+ * recovery left there is walked as it was, in the scope the ERROR node is in.
+ */
+function visitBrokenImplementations(node: SyntaxNode, ctx: ExtractorContext): void {
+  const children = node.children.filter((child): child is SyntaxNode => child !== null);
+  let classId: string | null = null;
+  for (let k = 0; k < children.length; k++) {
+    const child = children[k]!;
+    if (child.type === '@implementation') {
+      classId = null;
+      const name = children[k + 1];
+      if (name?.type !== 'identifier') continue;
+      k++;
+      const className = getNodeText(name, ctx.source);
+      // The class ends at its `@end`, or where the last definition before the next block does.
+      let last = name;
+      for (let j = k + 1; j < children.length; j++) {
+        const type = children[j]!.type;
+        if (type === '@implementation') break;
+        if (type === 'implementation_definition' || type === '@end') last = children[j]!;
+        if (type === '@end') break;
+      }
+      const classNode =
+        ctx.nodes.find((n) => n.name === className && n.filePath === ctx.filePath && n.kind === 'class') ??
+        ctx.createNode('class', className, child, { endLine: last.endPosition.row + 1, endColumn: last.endPosition.column });
+      classId = classNode?.id ?? null;
+    } else if (child.type === '@end') {
+      classId = null;
+    } else if (!child.isNamed) {
+      continue;
+    } else if (classId !== null && child.type === 'implementation_definition') {
+      // Only a method is given to the class: recovery can put the rest of the
+      // file, the next class with it, under one definition.
+      for (const implChild of child.namedChildren) {
+        if (!implChild) continue;
+        if (implChild.type !== 'method_definition') {
+          ctx.visitNode(implChild);
+          continue;
+        }
+        ctx.pushScope(classId);
+        ctx.visitNode(implChild);
+        ctx.popScope();
+      }
+    } else if (classId === null || child.type !== 'instance_variables') {
+      ctx.visitNode(child);
+    }
+  }
+}
+
 export const objcExtractor: LanguageExtractor = {
   // A macro alone on its line, like `NS_ASSUME_NONNULL_BEGIN` or
   // `RCT_EXTERN_C_BEGIN`, reads to the parser as the start of a declaration:
@@ -163,7 +232,11 @@ export const objcExtractor: LanguageExtractor = {
   },
   isStatic: (node) => /^\s*\+/.test(node.text),
   visitNode: (node, ctx: ExtractorContext) => {
-    if (node.type !== 'class_implementation') return false;
+    if (node.type !== 'class_implementation') {
+      if (!holdsBrokenImplementation(node, ctx.filePath)) return false;
+      visitBrokenImplementations(node, ctx);
+      return true;
+    }
 
     const classNameNode = node.namedChildren.find((c) => c.type === 'identifier');
     if (!classNameNode) return true;

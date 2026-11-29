@@ -1033,6 +1033,8 @@ export function preloadLanguagesForFiles(
       if (!languages.includes(ambiguous)) languages.push(ambiguous);
     }
   }
+  // An Objective-C++ file's C++ is read with the C++ grammar (objcpp-extractor.ts).
+  if (!languages.includes('cpp') && files.some((f) => f.toLowerCase().endsWith('.mm'))) languages.push('cpp');
   // An `.inc` path-detects as PHP but may read as Pascal (#2279) — unless
   // codegraph.json maps `.inc` explicitly, which detectLanguage never overrides.
   if (
