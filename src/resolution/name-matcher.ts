@@ -3795,6 +3795,27 @@ function goLocalDeclAt(index: GoScopeIndex, name: string, at: number): GoDecl | 
 }
 
 /**
+ * The declaration a Go `:=` assigns to rather than declares. A short variable
+ * declaration only declares the names that are new: one declared earlier in
+ * the same block — the function's parameters and results, for the block that
+ * is its body — is assigned, and keeps its type. `f, err := CreateTemp(…)` in
+ * `func newFile(t *testing.T) (f *File) {…}` assigns the result `f`.
+ * Undefined when `local` is the name's first declaration in its block.
+ */
+function goRedeclared(index: GoScopeIndex, name: string, local: GoDecl): GoDecl | undefined {
+  if (local.kind !== 'local' || !local.value) return undefined;
+  const block = goBlockAt(index, local.at);
+  if (!block) return undefined;
+  let found: GoDecl | undefined;
+  for (const [from, to, d] of goScopesOf(index, name)) {
+    if (d === local || local.at <= from || local.at >= to) continue;
+    const same = d.kind === 'param' ? d.body === block[0] : d.kind === 'local' && goBlockAt(index, d.at)?.[0] === block[0];
+    if (same && (!found || d.at > found.at)) found = d;
+  }
+  return found;
+}
+
+/**
  * The declaration {@link goLocalDecl} reads for `name` at `at` (1-based line,
  * 0-based column): where the declared name is, and the type it is declared
  * with when the declaration writes one — `d *Discovery`, `var o refresh.Options`,
@@ -25718,15 +25739,7 @@ export function inferLocalReceiverType(
     // *v1.Pod`), which the patterns below don't read, each name of `a, b
     // rest.Interface`, a `var (…)` spec. The patterns scan back for the name
     // with no block scope, so they can also read another declaration of it.
-    const local = /^[A-Za-z_]\w*$/.test(scanReceiver) ? goLocalDecl(scanReceiver, ref, context) : undefined;
-    const type = local?.type;
-    if (type !== undefined) {
-      const named = goNamedType(type);
-      decl.declared = named;
-      if (!named) return null;
-      decl.raw = named;
-      return named.slice(named.indexOf('.') + 1);
-    }
+    //
     // A local its declaration in scope gives the result of a call or a
     // conversion — `r := newRing()`, `e, err := NewEngine(1)`, `v1 :=
     // router.Group(…)`, `list := web.Users(names)` — has the type of that
@@ -25737,8 +25750,29 @@ export function inferLocalReceiverType(
     // package hands it out (`c, _ := net.Dial(…)`) or a project function
     // returns it (`*os.File`, `http.RoundTripper`, a `reflect.Value`): a
     // guess by the method's name took a namesake's (#1954).
-    const index = local?.value ? goScopeIndex(ref.filePath, context) : null;
-    if (local?.value && index && goValueIsCall(local, index)) {
+    //
+    // A call whose result can't be read leaves the local untyped. The
+    // patterns below read a literal's type, a `var`'s or a parameter's, never
+    // what a call returns, so what they find for the name is another
+    // declaration of it: for `_, r := split(x)`, the `r *Route` of the
+    // closure `split := func(r *Route) (*Route, *Router) {…}` above (#3448).
+    // One declaration is the same variable's: the one a `:=` assigns to
+    // (goRedeclared), read in its turn.
+    let local = /^[A-Za-z_]\w*$/.test(scanReceiver) ? goLocalDecl(scanReceiver, ref, context) : undefined;
+    for (let assigned = false; local; assigned = true) {
+      const type = local.type;
+      if (type !== undefined) {
+        const named = goNamedType(type);
+        decl.declared = named;
+        if (!named) return null;
+        decl.raw = named;
+        return named.slice(named.indexOf('.') + 1);
+      }
+      const index = local.value ? goScopeIndex(ref.filePath, context) : null;
+      if (!local.value || !index || !goValueIsCall(local, index)) {
+        if (assigned) return null;
+        break;
+      }
       const valued = goDeclaredValueType(local, ref.filePath, index, context, 0);
       if (valued !== undefined) {
         const named = valued && goNamedType(valued.text);
@@ -25751,6 +25785,8 @@ export function inferLocalReceiverType(
         decl.file = valued.file;
         return named.slice(named.indexOf('.') + 1);
       }
+      local = goRedeclared(index, scanReceiver, local);
+      if (!local) return null;
     }
   }
 
@@ -31279,9 +31315,10 @@ export function matchGoIndexedCall(ref: UnresolvedRef, context: ResolutionContex
  * goMethodResultType), a conversion `T(x)` and a composite literal their
  * type. The method is then the one Go selects on that type, or nothing when
  * the type comes from outside the project. A receiver that can't be typed
- * — a func value's call, a generic result, a receiver the index doesn't
- * hold — links nothing either: guessing by the name is what picked the
- * wrong query type. Undefined only when the call is not such a chain link.
+ * — a call of a func value of a named type, a generic result, a receiver
+ * the index doesn't hold — links nothing either: guessing by the name is
+ * what picked the wrong query type. Undefined only when the call is not such
+ * a chain link.
  */
 export function matchGoChainedCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
   if (ref.language !== 'go' || ref.referenceKind !== 'calls' || !/^[A-Za-z_]\w*$/.test(ref.referenceName)) return undefined;
@@ -31544,9 +31581,11 @@ function goReceiverChainType(
     t = goExprType(head.text, at, filePath, index, context, depth + 1);
   } else {
     const decl = index ? goLocalDeclAt(index, head.text, at) : undefined;
-    if (decl && index) {
-      // A func value's call (`run(x).M()`) is not typed here.
-      if (links[1]?.kind === 'call') return undefined;
+    if (decl && index && links[1]?.kind === 'call') {
+      // A call of a local that holds a function: `split(x)`, `mk().M()`.
+      t = goFuncValueResultType(decl, filePath, index, context, resultOf(1));
+      i = 2;
+    } else if (decl && index) {
       t = goDeclaredValueType(decl, filePath, index, context, depth + 1);
     } else if (context.getImportMappings(filePath, 'go').some((m) => m.localName === head.text)) {
       // `pkg.Var`, `pkg.New(…)`, `pkg.T{…}`, `pkg.T(x)`: a package-level
@@ -31687,6 +31726,37 @@ function goFuncFieldResultType(t: GoTypeText, name: string, context: ResolutionC
   if (!field || !/^func\s*\(/.test(field.text)) return undefined;
   const text = goResultText(field.text.replace(/^func\s*/, ''), result);
   return text === undefined ? undefined : { text: goNormalizeType(text), file: field.file, params: field.params };
+}
+
+/**
+ * What calling a Go local that holds a function gives: result `result` of
+ * the `func` literal its declaration gives it (`split := func(r *Route)
+ * (*Route, *Router) {…}`, `var mk = func() *Router {…}`), or of the func type
+ * a parameter is declared with (`mk func() *Router`). Go types the variable
+ * by that signature, so whatever it is assigned later returns the same
+ * (#3448). Only the signature is read, never the literal's body. Undefined
+ * for any other local: one of a named func type, a `var` that writes its
+ * type, one of several a declaration names, and a literal called where it is
+ * written (`func() T {…}()`), which gives the local a T and not a function.
+ */
+function goFuncValueResultType(decl: GoDecl, filePath: string, index: GoScopeIndex, context: ResolutionContext, result = 0): GoTyped {
+  const code = index.code;
+  let signature: string | undefined;
+  if (decl.kind === 'param') {
+    if (decl.type !== undefined && /^func\s*\(/.test(decl.type)) signature = decl.type.replace(/^func\s*/, '');
+  } else if (decl.value?.n === 1) {
+    let p = decl.value.at;
+    while (code[p] === ' ' || code[p] === '\t') p++;
+    if (!code.startsWith('func', p) || isGoIdentChar(code.charCodeAt(p + 4))) return undefined;
+    const sig = goSignature(code, p + 4);
+    if (!sig) return undefined;
+    let end = (index.close.get(sig.body) ?? code.length) + 1;
+    while (code[end] === ' ' || code[end] === '\t' || code[end] === '\r') end++;
+    if (end < code.length && code[end] !== '\n' && code[end] !== ';' && code[end] !== '}') return undefined;
+    signature = code.slice(p + 4, sig.body);
+  }
+  const text = signature === undefined ? undefined : goResultText(signature, result);
+  return text === undefined ? undefined : goTypeTextAt(text, filePath, decl.at, index, context);
 }
 
 /**
