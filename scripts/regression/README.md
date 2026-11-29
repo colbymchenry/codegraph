@@ -105,6 +105,10 @@ npm run gate -- --against ../baseline/dist      # speed, to a third
 # and the explore-answer sweep: scripts/benchmarks/explore-answers/README.md
 ```
 
+A project the last release cannot index in time is printed as a note and the run goes on: there
+is no time of its to compare with. 1.6.5 is that build on the bundle of #3501, which it does not
+finish and the build after it indexes in six seconds.
+
 ## What it does not check
 
 - That the graph is *right*. It checks that it did not change unseen; `npm test` holds what is
