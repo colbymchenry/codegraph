@@ -147,3 +147,4 @@ A test that only bounds the time is half a test. Each case also asserts somethin
 - Ask what the new code does for each symbol, reference or match, and whether that depends on the file's size.
 - A new language, framework or bridge comes with a case in `other-languages.mjs`, timed at 1.2 and 3.9 MB.
 - Run both harnesses on the branch and on `main` for the languages it touches, and `compare-graphs.mjs` if it claims to change nothing.
+- The regression gate (`npm run gate`, `scripts/regression/README.md`) runs both harnesses at 0.3 and 1.2 MB and fails a case that takes more than eight times as long for four times the size, and it indexes the real files that reports named against a time budget. Run it before opening a pull request; nothing runs it for you. It is the floor, not the measurement: it has the shapes in the harnesses and the files in its list, so a new shape still needs its case.
