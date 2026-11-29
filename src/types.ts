@@ -766,4 +766,14 @@ export interface FindRelevantContextOptions {
    * the matched definitions is gathered as for any query.
    */
   exactNamesOnly?: boolean;
+
+  /**
+   * The names an anchored query (`exactNamesOnly`) resolved to definitions,
+   * looked up as exact names beside the ones its words are read as. The
+   * patterns that read a query's words do not read every name the graph holds:
+   * one with a digit in it (`Thing0`, `sha256Hex`, `parseV2`) is none of
+   * camelCase, snake_case or an acronym. The word search used to reach such a
+   * name; with it off, only the caller that resolved the name can hand it in.
+   */
+  exactNames?: string[];
 }
