@@ -430,9 +430,34 @@ function matchMemberFunctionRef(ref: UnresolvedRef, context: ResolutionContext):
   // `device=self.parent.device` is a model field, not the project's one
   // `device` method (a GraphQL filter's). A veto, never a filter — filtering
   // first would promote some other lone match into a new guess.
+  //
+  // A lone function likewise stands only when the receiver is the module that
+  // declares it: `option.prompt`, an attribute a parameter carries, is not the
+  // project's one `prompt()` function, which code reaches as `termui.prompt`
+  // or by its bare name.
   const unique = result(context.getNodesByName(member), 0.8);
   const target = unique ? context.getNodeById?.(unique.targetNodeId) : null;
-  return target && target.kind === 'method' && !sharesReceiverWord(receiverLink(receiver), target) ? null : unique;
+  if (target?.kind === 'method') return sharesReceiverWord(receiverLink(receiver), target) ? unique : null;
+  if (target?.kind === 'function') return namesModuleOf(receiver, target, context) ? unique : null;
+  return unique;
+}
+
+/**
+ * Whether a dotted receiver's last link is the module that declares the
+ * function `fn`, the only thing a module-level function is a member of: in
+ * Python the file (`termui.prompt` for `termui.py`) or, for a package's
+ * `__init__.py`, its folder; in Go the package, by its `package` clause or
+ * else its directory. A function declared inside another is no module's
+ * member.
+ */
+function namesModuleOf(receiver: string, fn: Node, context: ResolutionContext): boolean {
+  if (fn.qualifiedName.includes('::')) return false;
+  const last = receiver.slice(receiver.lastIndexOf('.') + 1);
+  const parts = fn.filePath.split(/[\\/]/).filter(Boolean);
+  const folder = parts[parts.length - 2];
+  if (fn.language === 'go') return last === (goPackageClause(fn.filePath, context) ?? folder);
+  const stem = (parts[parts.length - 1] ?? '').replace(/\.[^.]*$/, '');
+  return last === (stem === '__init__' ? folder : stem);
 }
 
 function pythonRefClass(name: string, ref: UnresolvedRef, context: ResolutionContext): Node | null {
