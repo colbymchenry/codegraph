@@ -43,7 +43,7 @@ import { Language } from '../types';
 import { EXTRACTORS } from './languages';
 import { getParser, loadGrammarsForLanguages } from './grammars';
 import { parseWithinBudget } from './parse-budget';
-import { sfcScriptLanguage, SFC_SCRIPT_ELEMENT } from './sfc-script';
+import { sfcScriptLanguage, SFC_SCRIPT_ELEMENT, sfcMarkupElements, isJavaScriptBlock } from './sfc-script';
 import type { LanguageExtractor } from './tree-sitter-types';
 
 /* ------------------------------------------------------------- the classes -- */
@@ -384,6 +384,20 @@ export function syntaxRegionsFor(source: string, language: Language): SyntaxRegi
       const start = (front[1] as string).length;
       regions.push({ start, end: start + (front[2] as string).length, language: 'typescript' });
     }
+  }
+
+  if (language !== 'vue') {
+    // The elements the Svelte and Astro extractors read: not a `<script>` a
+    // string or an expression spells, and not one that holds data (#3489).
+    for (const element of sfcMarkupElements(source, language)) {
+      if (element.tag !== 'script' || !element.content?.trim() || !isJavaScriptBlock(element.attrs)) continue;
+      regions.push({
+        start: element.contentIndex!,
+        end: element.contentIndex! + element.content.length,
+        language: sfcScriptLanguage(element.attrs, language),
+      });
+    }
+    return regions;
   }
 
   SCRIPT_BLOCK.lastIndex = 0;
