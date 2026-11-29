@@ -311,6 +311,11 @@ Object.assign(CASES, {
   'actix/routes': () => ({ files: { 'Cargo.toml': '[package]\nname = "big"\nversion = "0.1.0"\n\n[dependencies]\nactix-web = "4"\n', 'src/main.rs': fill((i) => `#[get("/x${i}")]\nasync fn handler${i}() -> impl Responder {\n    "x"\n}\n\n`, 'use actix_web::{get, Responder};\n\n', 'fn main() {}\n') }, main: 'src/main.rs' }),
   'rocket/routes': () => ({ files: { 'Cargo.toml': '[package]\nname = "big"\nversion = "0.1.0"\n\n[dependencies]\nrocket = "0.5"\n', 'src/main.rs': fill((i) => `#[get("/x${i}")]\nfn handler${i}() -> &'static str {\n    "x"\n}\n\n`, '#[macro_use]\nextern crate rocket;\n\n', 'fn main() {}\n') }, main: 'src/main.rs' }),
   'js/events': () => ({ files: { 'package.json': '{"name":"big"}\n', 'src/events.js': fill((i) => `function on${i}(x) { return x; }\nemitter.on('e${i}', on${i});\nfunction fire${i}() { emitter.emit('e${i}', ${i}); }\n`, "const { EventEmitter } = require('events');\nconst emitter = new EventEmitter();\n\n") }, main: 'src/events.js' }),
+  // A script a bundler left on one line (#3501): every function of the file is "around" each
+  // call on it. Handlers as minified code passes them: an inline function with no name, a
+  // short name used again and again, a method of `this`, a name nothing in the file declares;
+  // and one event emitted and listened to from every function, which is every pair of them.
+  'js/events-minified': () => ({ files: { 'package.json': '{"name":"big"}\n', 'static/lib/bundle.min.js': fill((i) => `function f${i}(t,e){var n=this;t.on("click",function(t){return e(t)});t.on("move",u);t.on("up",this._end,this);t.on("log",console.log);t.on("change",u);n.emit("change",e)}`, 'function u(t){return t}', '\n') }, main: 'static/lib/bundle.min.js' }),
   'c/fnptr-table': () => {
     const n = count(75);
     return one('src/big.c', `struct op { const char *name; int (*run)(int); };\n\n${Array.from({ length: n }, (_, i) => `static int op${i}(int x) { return x + ${i}; }\n`).join('')}\nstatic const struct op OPS[] = {\n${Array.from({ length: n }, (_, i) => `  {"op${i}", op${i}},\n`).join('')}};\n\nint dispatch(int i, int x) {\n  return OPS[i].run(x);\n}\n`);

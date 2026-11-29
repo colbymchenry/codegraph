@@ -10,7 +10,9 @@
  * its handler. At 1.2 MB an Express file of inline handlers took 58 seconds,
  * Liquid markup 41, a CodeIgniter routes file 31, ArkTS 21, a React Native
  * Fabric spec 20, a file of event listeners 16, and React Router, Angular and
- * Play route tables about 12.
+ * Play route tables about 12. A script minified to one line was worse than any
+ * of them, in the pass that links an emitted event to its listeners: every
+ * function of the file is around every call on that line (#3501).
  *
  * Each case here is one such file at 2 MB or more, where the square was
  * minutes. They pin that it is indexed in seconds, and that what the faster
@@ -232,6 +234,26 @@ describe('a large file indexes in the time its size asks for, beyond the kernel\
     expect(inFile('src/events.js', 'function')).toHaveLength(count * 2);
     expect(into(named('src/events.js', 'on5'), 'calls')).toEqual(['calls from fire5']);
     expect(into(named('src/events.js', `on${count - 1}`), 'calls')).toEqual([`calls from fire${count - 1}`]);
+  });
+
+  it('a script minified to one line, full of event listeners (#3501)', async () => {
+    // A bundler's output: every function of the file is around every call on its
+    // one line. Handlers as minified code passes them: an inline function with
+    // no name, a short name used again and again, a method of `this`, a name
+    // nothing declares; and one event emitted and listened to from every
+    // function. A 0.05 MB file of this took 65 seconds, and the 0.4 MB echarts
+    // build of the report 37 with three such registrations in it.
+    const file = 'static/lib/bundle.min.js';
+    const { text, count } = fill(2 * MB, (i) => `function f${i}(t,e){var n=this;t.on("click",function(t){return e(t)});t.on("move",u);t.on("up",this._end,this);t.on("log",console.log);t.on("change",u);n.emit("change",e)}`,
+      'function u(t){return t}', '\n');
+    expect(await index({ 'package.json': '{"name":"big"}\n', [file]: text })).toBeLessThan(ALLOWED_MS);
+    expect(text.split('\n').filter(Boolean)).toHaveLength(1);
+    expect(inFile(file, 'function').filter((n) => /^f\d+$/.test(n.name))).toHaveLength(count);
+    // What the pass decides is what it decided: `u` is the handler of "change",
+    // linked once from the function the line is read as being in.
+    const linked = into(named(file, 'u', 'function'), 'calls');
+    expect(linked).toHaveLength(1);
+    expect(linked[0]).toMatch(/^calls from f\d+$/);
   });
 
   it('a React Native Fabric spec of many props: each where its name first stands', async () => {

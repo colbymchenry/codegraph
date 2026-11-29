@@ -16,7 +16,10 @@
  * its controller for once per route, for a node's children stepped through
  * with a cursor where they were read by index, and for where each of many
  * names first occurs in a text, which was an `indexOf` from the text's start
- * for each name.
+ * for each name. And for the function, and the value, a line is in, which every
+ * pass asks for every site it finds: on a script minified to one line that was
+ * every node of the file for every site (#3501), and the answer for a line is
+ * now kept.
  *
  * And a list as long as a large file has imports or symbols is added to
  * another without being spread into a call's arguments, which overflowed the
@@ -24,7 +27,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { firstIndexOfEach, lineAt } from '../src/resolution/synth-utils';
+import { enclosingFn, enclosingValue, firstIndexOfEach, lineAt } from '../src/resolution/synth-utils';
 import { importsBoundTo, importsFrom, importsReadBy, pythonMemberImports } from '../src/resolution/import-lookup';
 import { nodesAroundLine, nodesAroundLineIn, nodesNamed, nodesNamedIn, nodesNamedLower, nodesUnder } from '../src/resolution/nodes-around';
 import { childrenOf, namedChildrenOf } from '../src/extraction/tree-sitter-helpers';
@@ -195,6 +198,49 @@ describe('the nodes of a file that hold a line', () => {
     const holds = (n: Node): boolean => n.startLine <= 70 && n.endLine >= 70;
     expect(nodesAroundLine(contextOf(first), 'f', 70).filter(holds).map((n) => n.id)).toEqual(first.filter(holds).map((n) => n.id));
     expect(nodesAroundLine(contextOf(second), 'f', 70).filter(holds).map((n) => n.id)).toEqual(second.filter(holds).map((n) => n.id));
+  });
+});
+
+describe('the function, and the value, a line is in', () => {
+  // What each was before its answers were kept by line (#3501): a pass over the nodes around the line.
+  const written = (nodes: readonly Node[], line: number, kinds: ReadonlySet<string>): Node | null => {
+    let best: Node | null = null;
+    for (const n of nodes) {
+      if (!kinds.has(n.kind)) continue;
+      if (n.startLine <= line && (n.endLine ?? n.startLine) >= line && (!best || n.startLine >= best.startLine)) best = n;
+    }
+    return best;
+  };
+  const FUNCTIONS = new Set(['function', 'method']);
+  const VALUES = new Set(['constant', 'variable']);
+  const fileOf = (count: number, lines: number, seed: number): Node[] => {
+    const next = random(seed);
+    const kinds = ['function', 'method', 'constant', 'variable', 'class'] as const;
+    return Array.from({ length: count }, (_, i) => {
+      const startLine = 1 + Math.floor(next() * lines);
+      return { id: `n${i}`, name: `n${i}`, kind: kinds[i % kinds.length], startLine, endLine: startLine + Math.floor(next() * 12) } as unknown as Node;
+    });
+  };
+
+  for (const [count, lines] of [[5, 40], [63, 200], [64, 200], [900, 1], [900, 3], [4000, 5000]] as const) {
+    it(`is the one a pass over the file's nodes finds, asked once or again (${count} nodes on ${lines} lines)`, () => {
+      const nodes = fileOf(count, lines, count + lines);
+      const next = random(count);
+      for (let ask = 0; ask < 400; ask++) {
+        // A line that was asked about before as often as a new one: a kept answer is the answer.
+        const line = ask % 2 ? 1 + Math.floor(next() * (lines + 14)) : 1 + (ask % 7);
+        expect(enclosingFn(nodes, line), `function around line ${line}`).toBe(written(nodes, line, FUNCTIONS));
+        expect(enclosingValue(nodes, line), `value around line ${line}`).toBe(written(nodes, line, VALUES));
+      }
+    });
+  }
+
+  it('reads the array the context hands out now, not the one it handed out before', () => {
+    const before = fileOf(200, 1, 3);
+    const after = fileOf(200, 1, 4);
+    expect(enclosingFn(before, 1)).toBe(written(before, 1, FUNCTIONS));
+    expect(enclosingFn(after, 1)).toBe(written(after, 1, FUNCTIONS));
+    expect(enclosingFn(after, 1)).not.toBe(enclosingFn(before, 1));
   });
 });
 
