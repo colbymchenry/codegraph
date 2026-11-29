@@ -1,8 +1,15 @@
 import { getNodeText, getChildByField, namedChildrenOf, childrenOf } from '../tree-sitter-helpers';
 import type { LanguageExtractor } from '../tree-sitter-types';
 import { classifyTsClassMember, hasStaticModifier } from './typescript';
+import { holdsJsxStandIn, renameReservedJsxNames } from './jsx-reserved-names';
 
 export const javascriptExtractor: LanguageExtractor = {
+  // A reserved word as a JSX name (`<div class="x">`, `<this.props.as />`),
+  // which this grammar refuses, is parsed under a stand-in and read as the
+  // file writes it (#3498).
+  preParse: renameReservedJsxNames,
+  readAsWritten: true,
+  standInStored: holdsJsxStandIn,
   functionTypes: ['function_declaration', 'generator_function_declaration', 'arrow_function', 'function_expression', 'generator_function'],
   // A named class expression too, as in TypeScript (#2499).
   classTypes: ['class_declaration', 'class'],
