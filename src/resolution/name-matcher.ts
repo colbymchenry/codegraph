@@ -26162,6 +26162,13 @@ interface JsBindingSite {
   elsewhere?: { read: JsReadElsewhere; from: number } | null;
   /** Where the binding's name is assigned within its extent (jsAssignedBetween), read once. */
   assigns?: number[];
+  /**
+   * Whether the declaration's value is one from outside the project
+   * (jsOutsideCallValue), read once for the locals a value is followed
+   * through: where the value starts, and the other file the reading
+   * consulted, when it read one.
+   */
+  outside?: { is: boolean; valueAt: number; from?: string };
 }
 
 /**
@@ -27248,7 +27255,9 @@ export function jsReceiverTypeFile(receiver: string, ref: UnresolvedRef, context
   if (context.isAbsentName?.(ref.referenceName.slice(ref.referenceName.lastIndexOf('.') + 1))) return undefined;
   if (typeof context.getImportMappings !== 'function') return undefined;
   const reading = jsReceiverReadElsewhere(receiver, ref, context);
-  if (!reading) return undefined;
+  // A local holding a value from outside the project, by what a project
+  // function in another file says it returns (#3444): that file's.
+  if (!reading) return jsOutsideValueBinding(receiver, ref, context)?.from;
   const decl: GoReceiverDecl = {};
   if (inferLocalReceiverType(receiver, ref, context, decl) && decl.line !== undefined && decl.line >= reading.bound) return undefined;
   return reading.file !== ref.filePath ? reading.file : reading.from[0];
@@ -27341,8 +27350,8 @@ function jsCallbackParameterReading(
   };
 }
 
-/** A type as a file of the project writes it (`raw`, on `line` of `file`, read as `language`), and every file the reading looked at (`from`). */
-type TsTypeRead = { raw: string; file: string; language: Language; line: number; from: string[] };
+/** A type as a file of the project writes it (`raw`, on `line` of `file`, read as `language`), and every file the reading looked at (`from`); `args` when a declaration wrote it with type arguments, which `raw` leaves out. */
+type TsTypeRead = { raw: string; file: string; language: Language; line: number; from: string[]; args?: boolean };
 
 /** Per context: `<file>\0<start line>\0<name>` → tsReturnedType's answer. */
 const TS_RETURNED_TYPES = new WeakMap<ResolutionContext, Map<string, TsTypeRead | null>>();
@@ -27399,7 +27408,7 @@ function tsReturnedTypeOf(fn: Node, context: ResolutionContext, walk: { depth: n
     if (/^(?:asserts\b|(?:this|[A-Za-z_$][\w$]*)\s+is\b)/.test(annotation) || tsHidesMembers(annotation, context)) return null;
     const raw = new RegExp(`^${TS_ANNOTATED_TYPE}`).exec(annotation)?.[1];
     if (!raw || raw.endsWith(']') || !tsOneType(annotation, raw) || typeParameters.has(raw.split(/[.<\s]/)[0]!)) return null;
-    return { raw, file: fn.filePath, language: fn.language, line: fn.startLine, from: [fn.filePath] };
+    return { raw, file: fn.filePath, language: fn.language, line: fn.startLine, from: [fn.filePath], ...(annotation.includes('<') ? { args: true } : {}) };
   }
   if (typeParameters.size > 0) return null;
   // No type written: the body's one `return`, at the body's own level.
@@ -27563,7 +27572,7 @@ function tsStaticReturnedType(cls: Node, name: string, at: UnresolvedRef, contex
   if (!raw) return null;
   const owner = nodesAroundLine(context, method.filePath, method.startLine).find((n) => n.kind === 'class' && n.startLine <= method.startLine && n.endLine >= method.endLine);
   if (owner && tsClassTypeParameter(owner, raw.split(/[.<\s]/)[0]!, context)) return null;
-  return { raw, file: method.filePath, language: method.language, line: method.startLine, from: [method.filePath] };
+  return { raw, file: method.filePath, language: method.language, line: method.startLine, from: [method.filePath], ...(annotation!.includes('<') ? { args: true } : {}) };
 }
 
 /**
@@ -27650,7 +27659,7 @@ function tsMemberReturnedType(typeName: string, owner: Node | null, name: string
   const declaring = alias && !type ? alias
     : nodesAroundLine(context, member.filePath, member.startLine).find((n) => TS_MEMBER_OWNER_KINDS.has(n.kind) && within(member!, n));
   if (!declaring || tsClassTypeParameter(declaring, raw.split(/[.<\s]/)[0]!, context)) return null;
-  return { raw, file: member.filePath, language: member.language, line: member.startLine, from: [...new Set([member.filePath, ...from])] };
+  return { raw, file: member.filePath, language: member.language, line: member.startLine, from: [...new Set([member.filePath, ...from])], ...(annotation!.includes('<') ? { args: true } : {}) };
 }
 
 /**
@@ -27660,13 +27669,24 @@ function tsMemberReturnedType(typeName: string, owner: Node | null, name: string
  *   react-dom, `createServer()` from `net`);
  * - a member of a module or value the file imports from one
  *   (`net.createServer()`);
+ * - a method of one of the browser's own objects that the file doesn't bind
+ *   (`document.createElement('canvas')`, JS_OUTSIDE_HOST_OBJECTS);
  * - a method of a parameter or local written with a type no project file
  *   declares, with no type arguments (`canvas.getContext('2d')` on an
- *   `HTMLCanvasElement`), past a non-null `!`.
- * The whole value is the call; a generic call (`get<Svc>(…)`), a JS built-in
- * container's method and anything else is not read.
+ *   `HTMLCanvasElement`), past a non-null `!`;
+ * - a method of a local with no type written whose own value is one of these,
+ *   or a project call that says it returns such a type (`const canvas =
+ *   createCanvas()`, jsLocalHoldsOutsideValue), and that nothing assigns
+ *   before the call (#3444).
+ * Calls chained on such a call are that value's own, and what they give is
+ * from outside the project too (`document.createElement('canvas')
+ * .getContext('2d')!`). The whole value is the chain; a generic call
+ * (`get<Svc>(…)`), a JS built-in container's method, a link handed something
+ * of the project's (jsCallMayHandBack) and anything else is not read.
+ * `walk.from` is set to the other file the reading consulted, when it read
+ * one.
  */
-function jsOutsideCallValue(file: JsScopeFile, at: number, where: UnresolvedRef, context: ResolutionContext): boolean {
+function jsOutsideCallValue(file: JsScopeFile, at: number, where: UnresolvedRef, context: ResolutionContext, walk: JsOutsideWalk): boolean {
   const { code } = file;
   const text = code.slice(at, at + 300);
   const lead = /^\s*/.exec(text)![0].length;
@@ -27674,16 +27694,65 @@ function jsOutsideCallValue(file: JsScopeFile, at: number, where: UnresolvedRef,
   if (!called) return false;
   const open = at + lead + called[0].length - 1;
   const close = jsCloseOf(code, open);
-  if (close < 0 || !JS_WHOLE_VALUE_END.test(code.slice(close + 1, close + 200).replace(/^\s*!/, ''))) return false;
+  if (close < 0) return false;
   const [, head, member] = called;
   if (JS_NOT_CALLEE.has(head!) || head === 'this' || head === 'super') return false;
-  // A call handed something of the project's may hand it back: a container's
-  // lookup of a class (`moduleRef.get(Service)`, `TestBed.inject(Service)`,
-  // `accessor.get(IEditorService)`), a context (`useContext(StoreContext)`),
-  // or a hook's callback whose result it returns (`useMemo(() => new Store(),
-  // [])`). Such a call is read as before.
-  const argText = code.slice(open + 1, close);
-  if (/^use[A-Z]/.test(member ?? head!) && /=>|\bfunction\b/.test(argText)) return false;
+  if (jsCallMayHandBack(member ?? head!, code.slice(open + 1, close), context)) return false;
+  // The calls chained on it, each past a non-null `!` or through a `?.`.
+  let end = close + 1;
+  for (let links = 0; ; links++) {
+    const link = /^\s*!?\s*\??\.\s*([A-Za-z_$][\w$]*)\s*\(/.exec(code.slice(end, end + 200));
+    if (!link) break;
+    if (links >= JS_OUTSIDE_CHAIN_LINKS) return false;
+    const linkOpen = end + link[0].length - 1;
+    const linkClose = jsCloseOf(code, linkOpen);
+    if (linkClose < 0 || jsCallMayHandBack(link[1]!, code.slice(linkOpen + 1, linkClose), context)) return false;
+    end = linkClose + 1;
+  }
+  if (!JS_WHOLE_VALUE_END.test(code.slice(end, end + 200).replace(/^\s*!/, ''))) return false;
+  const local = jsBindingAt(head!, file, at);
+  if (!local) {
+    return isOutOfRepoBinding(head!, where, context) ||
+      (member !== undefined && JS_OUTSIDE_HOST_OBJECTS.has(head!) && isBrowserHostGlobal(head!, where, context));
+  }
+  if (!member) return false;
+  const reading = jsBindingReading(head!, local, file);
+  if (!reading) return jsLocalHoldsOutsideValue(head!, local, file, at, where, context, walk);
+  const raw = reading.raw.trim();
+  if (!/^[A-Za-z_$][\w$]*$/.test(raw) || JS_BUILT_INS.has(raw) || TS_PRIMITIVE_TYPES.has(raw)) return false;
+  // A type written with type arguments (`ReadonlyMap<Language, Rules>`) may hand one back: read as before.
+  if (new RegExp(`(?:\\bnew\\s+|:\\s*)${escapeRegExp(raw)}\\s*<`).test(code.slice(local.at, local.at + 300))) return false;
+  return tsImportedTypeFile(raw, where, context) === undefined && isUndeclaredTypeName(raw, where, context);
+}
+
+/** How far a reading of an outside value has gone through locals' own values, whether it ran out, and the other file it read. */
+type JsOutsideWalk = { depth: number; capped: boolean; from?: string };
+
+/** How many locals' own values an outside value is followed through: `context` from `canvas` from `createCanvas()`. */
+const JS_OUTSIDE_VALUE_DEPTH = 4;
+
+/** How many calls may be chained on the first of an outside value. */
+const JS_OUTSIDE_CHAIN_LINKS = 8;
+
+/**
+ * The browser's objects whose methods are the browser's own, so that what
+ * one returns is too: `document.createElement(…)`, `navigator.…`. Not the
+ * global object under its names (`window`, `self`, `globalThis`), whose
+ * members include whatever a project hangs on it.
+ */
+const JS_OUTSIDE_HOST_OBJECTS: ReadonlySet<string> = new Set(
+  [...JS_BROWSER_HOST_GLOBALS].filter((name) => name !== 'window' && name !== 'self' && name !== 'globalThis'));
+
+/**
+ * Whether a call from outside the project may hand back something of the
+ * project's, by what it is handed: a container's lookup of a class
+ * (`moduleRef.get(Service)`, `TestBed.inject(Service)`,
+ * `accessor.get(IEditorService)`), a context (`useContext(StoreContext)`),
+ * or a hook's callback whose result it returns (`useMemo(() => new Store(),
+ * [])`). Such a call is read as before.
+ */
+function jsCallMayHandBack(name: string, argText: string, context: ResolutionContext): boolean {
+  if (/^use[A-Z]/.test(name) && /=>|\bfunction\b/.test(argText)) return true;
   const args: string[] = [];
   for (let depth = 0, from = 0, i = 0; i <= argText.length; i++) {
     const c = argText[i];
@@ -27694,25 +27763,61 @@ function jsOutsideCallValue(file: JsScopeFile, at: number, where: UnresolvedRef,
       from = i + 1;
     }
   }
-  if (args.some((a) => /^\s*[A-Z][\w$]*\s*$/.test(a) &&
-      context.getNodesByName(a.trim()).some((n) => n.qualifiedName === n.name && n.kind !== 'import' && n.kind !== 'file'))) return false;
-  const local = jsBindingAt(head!, file, at);
-  if (!local) return isOutOfRepoBinding(head!, where, context);
-  if (!member) return false;
-  const reading = jsBindingReading(head!, local, file);
-  const raw = reading?.raw.trim();
-  if (!raw || !/^[A-Za-z_$][\w$]*$/.test(raw) || JS_BUILT_INS.has(raw) || TS_PRIMITIVE_TYPES.has(raw)) return false;
-  // A type written with type arguments (`ReadonlyMap<Language, Rules>`) may hand one back: read as before.
-  if (new RegExp(`(?:\\bnew\\s+|:\\s*)${escapeRegExp(raw)}\\s*<`).test(code.slice(local.at, local.at + 300))) return false;
-  return tsImportedTypeFile(raw, where, context) === undefined && isUndeclaredTypeName(raw, where, context);
+  return args.some((a) => /^\s*[A-Z][\w$]*\s*$/.test(a) &&
+    context.getNodesByName(a.trim()).some((n) => n.qualifiedName === n.name && n.kind !== 'import' && n.kind !== 'file'));
+}
+
+/**
+ * Whether the local `name`, bound at `site` with no type written, holds a
+ * value from outside the project where it is used at `at` (#3444): its
+ * declaration's whole value is an outside call (jsOutsideCallValue: `const
+ * canvas = document.createElement('canvas')`), or a project call whose
+ * result the checker types (tsValueType) as a type no project file declares,
+ * written with no type arguments (`const canvas = createCanvas()`, declared
+ * `(): HTMLCanvasElement`), and nothing assigns the local between there and
+ * the use. Read once per binding, unless the walk ran out of depth below it.
+ */
+function jsLocalHoldsOutsideValue(
+  name: string, site: JsBindingSite, file: JsScopeFile, at: number, where: UnresolvedRef, context: ResolutionContext, walk: JsOutsideWalk,
+): boolean {
+  if (site.kind !== 'declaration') return false;
+  if (site.outside === undefined) {
+    if (walk.depth >= JS_OUTSIDE_VALUE_DEPTH) {
+      walk.capped = true;
+      return false;
+    }
+    JS_DECLARATION_HEAD.lastIndex = site.at;
+    const head = JS_DECLARATION_HEAD.exec(file.code);
+    if (!head || head[1] !== name) return false;
+    const valueAt = site.at + head[0].length;
+    const inner: JsOutsideWalk = { depth: walk.depth + 1, capped: false };
+    let is = jsOutsideCallValue(file, valueAt, where, context, inner);
+    if (!is && !inner.capped) {
+      const read = tsValueType(file, valueAt, where, context, { depth: 0, capped: false }, true);
+      if (read && !read.args && /^[A-Za-z_$][\w$]*$/.test(read.raw) && !JS_BUILT_INS.has(read.raw) && !TS_PRIMITIVE_TYPES.has(read.raw)) {
+        const there: UnresolvedRef = { ...where, filePath: read.file, language: read.language };
+        is = tsImportedTypeFile(read.raw, there, context) === undefined && isUndeclaredTypeName(read.raw, there, context);
+        if (is) inner.from = [read.file, ...read.from].find((f) => f !== where.filePath);
+      }
+    }
+    if (inner.capped) {
+      walk.capped = true;
+      return false;
+    }
+    site.outside = { is, valueAt, ...(inner.from ? { from: inner.from } : {}) };
+  }
+  if (!site.outside.is || jsAssignedBetween(name, site, file, site.outside.valueAt, at)) return false;
+  walk.from ??= site.outside.from;
+  return true;
 }
 
 /**
  * A JS/TS receiver whose binding in scope at the call is a `const`/`let`/`var`
  * with no type written that a call of a value from outside the project
- * initializes (jsOutsideCallValue): the line of that binding, or null.
+ * initializes (jsOutsideCallValue): the line of that binding, and the other
+ * file the reading consulted when it read one; or null.
  */
-function jsOutsideValueBinding(name: string, ref: UnresolvedRef, context: ResolutionContext): number | null {
+function jsOutsideValueBinding(name: string, ref: UnresolvedRef, context: ResolutionContext): { line: number; from?: string } | null {
   if (!jsReceiverCandidates(ref.filePath, ref.language, context).calls.has(name)) return null;
   const file = jsScopeFile(ref.filePath, context);
   if (!file) return null;
@@ -27721,7 +27826,9 @@ function jsOutsideValueBinding(name: string, ref: UnresolvedRef, context: Resolu
   JS_DECLARATION_HEAD.lastIndex = site.at;
   const head = JS_DECLARATION_HEAD.exec(file.code);
   if (!head || head[1] !== name) return null;
-  return jsOutsideCallValue(file, site.at + head[0].length, ref, context) ? jsLineOf(file, site.at) : null;
+  const walk: JsOutsideWalk = { depth: 0, capped: false };
+  return jsOutsideCallValue(file, site.at + head[0].length, ref, context, walk)
+    ? { line: jsLineOf(file, site.at), ...(walk.from ? { from: walk.from } : {}) } : null;
 }
 
 /**
@@ -28593,7 +28700,7 @@ function matchMethodCallOn(
     // is the call's, whatever shares its name.
     if (jsPlainReceiver && readersOn && typedAt === undefined) {
       const outside = nmTimedT('mc-jsoutside', ref, () => jsOutsideValueBinding(objectOrClass!, ref, context));
-      if (outside !== null && (!inferredType || decl.line === undefined || decl.line < outside)) return null;
+      if (outside !== null && (!inferredType || decl.line === undefined || decl.line < outside.line)) return null;
       // A local cast where it is declared, `const matcher = fn as Matcher;`,
       // has the type it is cast to (#3035).
       const cast = inferredType ? null : jsCastLocalReading(objectOrClass!, ref, context);
