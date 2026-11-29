@@ -249,11 +249,11 @@ export async function protobufContractEdges(
         // Fall back to the generated TYPE that declares this member.
         //
         // An rpc DOES find its generated method (every generator emits one),
-        // and so does a field in a language whose generator declares one. But
-        // several do not: Go struct fields, Python class annotations and
-        // TypeScript interface members are all deliberately not extracted as
-        // their own nodes, to keep the graph from exploding on member-dense
-        // code. Without this fallback a field has no edge at all in those
+        // and so does a field in a language whose members are extracted (a
+        // TypeScript interface member, an Elixir protobuf `field`). But some
+        // are not: Go struct fields and Python class annotations are
+        // deliberately not extracted as their own nodes, to keep the graph
+        // from exploding on member-dense code. Without this fallback a field has no edge at all in those
         // languages — and "I am changing this field, what else moves" is
         // exactly the question the contract is supposed to answer. Containment
         // does not rescue it either: dependents are traversed along incoming

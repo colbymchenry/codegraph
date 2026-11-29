@@ -75,11 +75,8 @@ export const EXTENSION_MAP: Record<string, Language> = {
   '.jsx': 'jsx',
   '.py': 'python',
   '.pyw': 'python',
-  // Type stubs. Real, checked-in API surface — and for protobuf specifically
-  // the ONLY place per-field Python declarations exist, since a modern
-  // `_pb2.py` is a serialized descriptor blob with no per-field symbols while
-  // its `_pb2.pyi` sibling declares every one.
-  '.pyi': 'python',
+  // (Protobuf's generated `_pb2.pyi` stubs route via isProtobufPythonStub
+  // below; other `.pyi` stubs stay unindexed.)
   '.go': 'go',
   '.rs': 'rust',
   '.java': 'java',
@@ -260,6 +257,7 @@ export function isSourceFile(filePath: string, overrides?: Record<string, Langua
   if (isPlayRoutesFile(filePath)) return true; // Play `conf/routes` is extensionless
   if (isShopifyLiquidJson(filePath, rootDir)) return true; // Shopify OS 2.0 JSON templates / section groups
   if (isErlangAppFile(filePath)) return true; // OTP `.app`/`.app.src` resource files
+  if (isProtobufPythonStub(filePath)) return true; // protoc's `_pb2.pyi` type stubs
   const dot = filePath.lastIndexOf('.');
   if (dot < 0) return false;
   const ext = filePath.slice(dot).toLowerCase();
@@ -327,6 +325,19 @@ export function isShopifyLiquidJson(filePath: string, rootDir?: string): boolean
  */
 export function isErlangAppFile(filePath: string): boolean {
   return /\.app(?:\.src)?$/i.test(filePath);
+}
+
+/**
+ * A Python type stub that protoc generated: `foo_pb2.pyi` (`--pyi_out`, or
+ * mypy-protobuf) and `foo_pb2_grpc.pyi`. Only these `.pyi` files are indexed.
+ * A modern `_pb2.py` is a serialized descriptor with no per-field symbols, so
+ * its stub is the one place a generated message's Python fields are written,
+ * and the protobuf contract pass links them to the `.proto`. Every other stub
+ * (typeshed copies, a library's hand-written `.pyi` beside its `.py`) would
+ * index each declaration twice and is left out, as it always was.
+ */
+export function isProtobufPythonStub(filePath: string): boolean {
+  return /_pb2(?:_grpc)?\.pyi$/i.test(filePath);
 }
 
 /**
@@ -614,6 +625,7 @@ export function detectLanguage(filePath: string, source?: string, overrides?: Re
   // OTP `.app`/`.app.src` resource files — Erlang terms the grammar parses as
   // top-level expressions (last-dot ext `.src` is too generic for the map).
   if (isErlangAppFile(filePath)) return 'erlang';
+  if (isProtobufPythonStub(filePath)) return 'python';
   const lang = (overrides && overrides[ext]) || EXTENSION_MAP[ext] || 'unknown';
 
   // A Flow-typed `.js` (`// @flow` in its leading comments) parses as TSX:

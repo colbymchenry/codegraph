@@ -359,25 +359,52 @@ export class ProtoExtractor {
     });
   }
 
+  /** The line an offset is on, from the line starts read once (`lineStarts`). */
   private lineAt(index: number): number {
-    let line = 1;
-    for (let i = 0; i < index && i < this.code.length; i++) {
-      if (this.code[i] === '\n') line++;
+    const starts = this.lineStarts();
+    if (!(index > 0)) return 1;
+    let low = 0;
+    let high = starts.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (starts[mid]! <= index) low = mid + 1;
+      else high = mid;
     }
-    return line;
+    return low;
+  }
+
+  /**
+   * Where each line starts, read once. Counting newlines from the top of the
+   * file for every declaration, and splitting everything above one to find its
+   * comment, read the file again per statement: the square of its size.
+   * (`code` keeps every newline of `source`, so one table serves both.)
+   */
+  private lineStarts(): number[] {
+    if (!this.starts) {
+      this.starts = [0];
+      for (let at = this.source.indexOf('\n'); at >= 0; at = this.source.indexOf('\n', at + 1)) this.starts.push(at + 1);
+    }
+    return this.starts;
+  }
+
+  private starts: number[] | null = null;
+
+  /** Line `line` (1-based) of the original source, without its newline. */
+  private sourceLine(line: number): string {
+    const starts = this.lineStarts();
+    const end = line < starts.length ? starts[line]! - 1 : this.source.length;
+    return this.source.slice(starts[line - 1]!, end);
   }
 
   /**
    * The `//` or `/* *\/` comment block immediately above a declaration, read
-   * from the ORIGINAL source (the scanning copy has them blanked).
+   * from the ORIGINAL source (the scanning copy has them blanked). Walks back
+   * from the declaration's own line, so it reads the comment and no more.
    */
   private docFor(index: number): string | undefined {
-    const before = this.source.slice(0, index);
-    const lines = before.split('\n');
-    lines.pop(); // the declaration's own (partial) line
     const collected: string[] = [];
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i]!.trim();
+    for (let n = this.lineAt(index) - 1; n >= 1; n--) {
+      const line = this.sourceLine(n).trim();
       if (line === '') { if (collected.length > 0) break; continue; }
       const lineComment = /^\/\/+\s?(.*)$/.exec(line);
       if (lineComment) { collected.unshift(lineComment[1]!); continue; }
@@ -400,7 +427,7 @@ export class ProtoExtractor {
       filePath: this.filePath,
       language: 'proto',
       startLine: 1,
-      endLine: this.source.split('\n').length,
+      endLine: this.lineStarts().length,
       startColumn: 0,
       endColumn: 0,
       isExported: false,

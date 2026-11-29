@@ -17,7 +17,7 @@ import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { initGrammars, loadAllGrammars } from '../src/extraction/grammars';
+import { detectLanguage, initGrammars, isSourceFile, loadAllGrammars } from '../src/extraction/grammars';
 import { generatedPeerStem, nameVariants } from '../src/resolution/protobuf-contract-synthesizer';
 
 beforeAll(async () => {
@@ -36,6 +36,23 @@ function hasSqliteBindings(): boolean {
   }
 }
 const HAS_SQLITE = hasSqliteBindings();
+
+describe('Python type stubs — only the ones protoc generated are indexed', () => {
+  it('reads a `_pb2.pyi` / `_pb2_grpc.pyi` stub as Python', () => {
+    expect(detectLanguage('py/gen/measurement_pb2.pyi')).toBe('python');
+    expect(detectLanguage('py/gen/measurement_pb2_grpc.pyi')).toBe('python');
+    expect(isSourceFile('py/gen/measurement_pb2.pyi')).toBe(true);
+  });
+
+  it('leaves every other `.pyi` out, as before', () => {
+    // A library's hand-written stub beside its `.py`, a typeshed copy: indexing
+    // them would declare each symbol twice.
+    expect(detectLanguage('src/acme/client.pyi')).toBe('unknown');
+    expect(detectLanguage('typings/requests/__init__.pyi')).toBe('unknown');
+    expect(detectLanguage('src/acme/pb2.pyi')).toBe('unknown');
+    expect(isSourceFile('src/acme/client.pyi')).toBe(false);
+  });
+});
 
 describe('generatedPeerStem — discovery by convention, not configuration', () => {
   it('recognises the output names each generator produces', () => {
@@ -175,17 +192,19 @@ export function render(m: Measurement) { return m.id; }
     }
   });
 
-  it('links a field to the generated type that declares it, carrying its tag', () => {
-    // Go struct fields, Python class annotations and TS interface members are
-    // deliberately not extracted as nodes, so a field has no member-level peer
-    // to match; the declaring type is the true and useful fallback.
+  it('links a field to its generated member where one is extracted, else to the declaring type', () => {
+    // TypeScript interface members are extracted as nodes, so ts-proto's
+    // `observedAt` is matched itself. Go struct fields and Python class
+    // annotations are deliberately not extracted, so there the declaring type
+    // is the true and useful fallback. Each language decides on its own
+    // evidence: the precise TypeScript match must not cost Go and Python theirs.
     const forField = edges.filter((e) => e.tgt === 'acme.v1.Measurement.observed_at');
-    expect(forField.length).toBeGreaterThan(0);
-    for (const e of forField) {
-      expect(e.matchKind).toBe('declaring-type');
-      expect(e.tag).toBe(3);
-    }
-    expect(new Set(forField.map((e) => e.slang))).toEqual(new Set(['python', 'typescript', 'go']));
+    const byLanguage = new Map(forField.map((e) => [e.slang, e]));
+    expect(new Set(byLanguage.keys())).toEqual(new Set(['python', 'typescript', 'go']));
+    expect(byLanguage.get('typescript')).toMatchObject({ src: 'observedAt', matchKind: 'symbol' });
+    expect(byLanguage.get('go')).toMatchObject({ src: 'Measurement', matchKind: 'declaring-type' });
+    expect(byLanguage.get('python')).toMatchObject({ src: 'Measurement', matchKind: 'declaring-type' });
+    for (const e of forField) expect(e.tag).toBe(3);
   });
 
   it('points from the generated code to the proto, the direction impact reads', () => {
