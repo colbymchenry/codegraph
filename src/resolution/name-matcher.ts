@@ -1826,6 +1826,18 @@ export function matchFunctionRef(
   // test's parameter of its name receives.
   if (ref.language === 'python' && !candidates.some((n) => isFixtureInReach(n, ref.filePath, context)) &&
       isPythonLocallyBound(ref.referenceName, ref, context)) return null;
+  // That scan leaves a name the file imports to the import. Where the code
+  // around the reference binds such a name itself, the import was refused
+  // (isImportShadowedByPythonBinding), and no module-level namesake is meant
+  // either. A def nested where the reference can see it is that binding (#3430).
+  // A class keeps its link: a local named like a class the file imports is
+  // that class as a rule (`BaseModel = import_cached_base_model()`).
+  if (ref.language === 'python' && pythonFromImports(ref.filePath, context).has(ref.referenceName) &&
+      !candidates.some((n) => isFixtureInReach(n, ref.filePath, context)) &&
+      pythonReceiverBinding(ref.referenceName, ref, context) === 'local') {
+    candidates = candidates.filter((n) => n.kind !== 'function' || n.qualifiedName.includes('::'));
+    if (candidates.length === 0) return null;
+  }
   // Likewise a JS/TS parameter or local: lodash's `baseHas(object, key)` passes its own `object`.
   const jsLocal = jsFunctionLocalScope(ref.referenceName, ref, context);
   if (jsLocal) {
@@ -15731,6 +15743,28 @@ function jsForStatementOpenAtEnd(code: string, at: number): boolean {
     else if ((c === ')' || c === ']' || c === '}') && --depth < 0) return c === ')' && jsBodyOpenAtEnd(code, i + 1);
   }
   return true;
+}
+
+/**
+ * Whether an import-resolved `result` is the file's import of a Python name
+ * read as a value while the code around the reference binds that name itself
+ * (pythonReceiverBinding): a parameter or a local of the function it is
+ * written in or of one enclosing it, a loop / `with` / `except` target, a
+ * nested `def`, or a lambda parameter or comprehension variable on its own
+ * statement. click's `Option.__init__(self, prompt=False)` reads its parameter
+ * at `prompt_text = prompt`, not the `termui.prompt` its file imports (#3430).
+ * The import answers before matchFunctionRef, whose own rule for this (#2219)
+ * leaves an imported name to the import. Only a function is refused. A local
+ * named like a class the file imports is that class as a rule: pydantic's
+ * `BaseModel = import_cached_base_model()` under an `if TYPE_CHECKING:` import
+ * of `BaseModel`, read by `issubclass(b, BaseModel)`. And a pytest fixture is
+ * what a test's parameter of its name receives, so it stays linked.
+ */
+export function isImportShadowedByPythonBinding(result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  if (ref.language !== 'python' || ref.referenceKind !== 'function_ref' || !/^[A-Za-z_]\w*$/.test(ref.referenceName)) return false;
+  const target = context.getNodeById?.(result.targetNodeId);
+  if (!target || target.kind !== 'function' || isPytestFixture(target, context)) return false;
+  return pythonReceiverBinding(ref.referenceName, ref, context) === 'local';
 }
 
 /**
