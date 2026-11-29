@@ -174,6 +174,17 @@ const LANGUAGE_FAMILY: Record<string, string> = {
   svelte: 'web', vue: 'web', astro: 'web',
   cfml: 'cfml', cfscript: 'cfml',
 };
+/**
+ * One language written in two kinds of file: TypeScript in `.ts` and `.tsx`,
+ * JavaScript in `.js` and `.jsx`. Narrower than a family, whose members only
+ * share a runtime.
+ */
+function sameScriptLanguage(a: string, b: string): boolean {
+  if (a === b) return true;
+  return (a === 'typescript' || a === 'tsx') ? (b === 'typescript' || b === 'tsx')
+    : (a === 'javascript' || a === 'jsx') && (b === 'javascript' || b === 'jsx');
+}
+
 export function sameLanguageFamily(a: string, b: string): boolean {
   if (a === b) return true;
   const fa = LANGUAGE_FAMILY[a];
@@ -27152,12 +27163,23 @@ function jsReceiverCandidates(filePath: string, language: Language, context: Res
       JS_CALLED_REQUIRE.test(source.slice(at + m[0].lastIndexOf('require'), at + m[0].length + 300));
     if (m && (calledRequire || !(m[2] && (JS_NOT_TYPED_CALLEE.has(m[2]) || !callees.has(m[2]))))) calls.add(m[1]!);
   }
+  const typedDeclarations = language === 'typescript' || language === 'tsx';
   // A function at `fnStart` with parameters in source[open..close], when a
   // call by a bare name the file imports or declares takes it: its untyped
   // ones. The call is read only for a list with one not yet found.
   const add = (fnStart: number, open: number, close: number): void => {
+    const list = source.slice(open + 1, close);
+    // A function that is the value of a declaration written with a type
+    // (`const f: OnChange = ({ scene }) => …`, #3443): every name in its
+    // list, the ones an object pattern takes included. Only TypeScript
+    // writes one, so a script (a minified bundle's thousands of `a=function(`)
+    // is not read back for it.
+    if (typedDeclarations && jsIsTypedDeclarationValue(source, fnStart)) {
+      for (const m of list.matchAll(/[A-Za-z_$][\w$]*/g)) names.add(m[0]);
+      return;
+    }
     let found: string[] | undefined;
-    for (const part of source.slice(open + 1, close).split(',')) {
+    for (const part of list.split(',')) {
       const m = /^\s*([A-Za-z_$][\w$]*)\s*\??\s*$/.exec(part);
       if (m) (found ??= []).push(m[1]!);
     }
@@ -27231,7 +27253,7 @@ function jsReceiverReadElsewhere(name: string, ref: UnresolvedRef, context: Reso
   if (site.elsewhere === undefined) {
     const read = site.kind === 'declaration'
       ? (candidates.calls.has(name) ? jsCallResultReading(name, site, file, ref, context) : null)
-      : (param ? jsCallbackParameterReading(name, site, file, ref, context) : null);
+      : (param ? jsCallbackParameterReading(name, site, file, ref, context) ?? jsDeclaredFunctionParameterReading(name, site, file, ref, context) : null);
     site.elsewhere = read;
   }
   // An assignment between the binding and the call gives the receiver what it assigns, which this doesn't read.
@@ -27347,6 +27369,234 @@ function jsCallbackParameterReading(
       from: callee.filePath === ref.filePath ? [] : [callee.filePath],
     },
     from: body,
+  };
+}
+
+/**
+ * Whether the function written at `fnStart` is the whole value of a
+ * `const`/`let`/`var` written with a type, `const f: OnChange = (…) => …`:
+ * read back over the `=` to a declaration's annotation, in one statement.
+ * More than jsTypedDeclarationOf accepts, for the names to look at.
+ */
+function jsIsTypedDeclarationValue(code: string, fnStart: number): boolean {
+  const eq = jsPrevNonSpace(code, fnStart);
+  if (code[eq] !== '=' || /[=!<>+\-*/%&|^?]/.test(code[eq - 1] ?? '')) return false;
+  return /\b(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*:[^;]*$/.test(code.slice(Math.max(0, eq - JS_TYPED_DECLARATION_SPAN), eq));
+}
+
+/** How far before its function a typed declaration's keyword may be: the length of the name and the type between them. */
+const JS_TYPED_DECLARATION_SPAN = 600;
+
+/** A `const`/`let`/`var` of one name written with a type, matched at the keyword, up to the type. */
+const JS_TYPED_DECLARATION_HEAD = /(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*:\s*/y;
+
+/**
+ * The type a `const`/`let`/`var` is written with when the function at
+ * `fnStart` is its whole value (`const f: OnChange = (…) => …`), with the
+ * declaration's offset; null for anything else. The declaration is the
+ * file's last before the function, and its type runs to the `=` right
+ * before the function, outside every bracket.
+ */
+function jsTypedDeclarationOf(file: JsScopeFile, fnStart: number): { type: string; at: number } | null {
+  const { code, varDecls } = file;
+  const eq = jsPrevNonSpace(code, fnStart);
+  if (code[eq] !== '=' || /[=!<>+\-*/%&|^?]/.test(code[eq - 1] ?? '')) return null;
+  let lo = 0, hi = varDecls.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (varDecls[mid]! <= eq) lo = mid + 1; else hi = mid;
+  }
+  const at = lo > 0 ? varDecls[lo - 1]! : -1;
+  if (at < 0 || eq - at > JS_TYPED_DECLARATION_SPAN) return null;
+  JS_TYPED_DECLARATION_HEAD.lastIndex = at;
+  const head = JS_TYPED_DECLARATION_HEAD.exec(code);
+  if (!head) return null;
+  let depth = 0;
+  for (let i = at + head[0].length; i <= eq; i++) {
+    const c = code[i];
+    if (c === '(' || c === '[' || c === '{' || c === '<') depth++;
+    else if (c === ')' || c === ']' || c === '}' || (c === '>' && code[i - 1] !== '=')) depth--;
+    else if (c === ';' && depth === 0) return null;
+    else if (c === '=' && depth === 0 && code[i + 1] !== '>') {
+      return i === eq ? { type: code.slice(at + head[0].length, eq).trim(), at } : null;
+    }
+  }
+  return null;
+}
+
+/**
+ * The members of a TS object type written out, `{ scene: Scene; value?:
+ * number }`, by name, each with its type as written: split at the `;`, `,`
+ * and line ends outside every bracket (a line end only where the member
+ * neither goes on past it nor is gone on with). Null when `type` is no
+ * object type written out, or its brackets don't balance. A member that is
+ * no `name: Type` (a method, an index signature, a computed key) is left out.
+ */
+function tsObjectTypeMembers(type: string): Map<string, string> | null {
+  const text = type.trim();
+  if (!text.startsWith('{') || jsCloseOf(text, 0) !== text.length - 1) return null;
+  const body = text.slice(1, -1);
+  const members = new Map<string, string>();
+  const take = (part: string): void => {
+    const m = /^\s*(?:readonly\s+)?([A-Za-z_$][\w$]*)\s*\??\s*:\s*([\s\S]*\S)\s*$/.exec(part);
+    if (m) members.set(m[1]!, m[2]!);
+  };
+  let depth = 0;
+  let from = 0;
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i]!;
+    if (c === '(' || c === '[' || c === '{' || c === '<') depth++;
+    else if (c === ')' || c === ']' || c === '}' || (c === '>' && body[i - 1] !== '=')) {
+      if (--depth < 0) return null;
+    } else if (depth === 0 && (c === ';' || c === ',' ||
+        (c === '\n' && !/[:|&=<,(?]\s*$/.test(body.slice(from, i)) && !/^\s*[|&=<.[?:]/.test(body.slice(i + 1, i + 80))))) {
+      take(body.slice(from, i));
+      from = i + 1;
+    }
+  }
+  if (depth !== 0) return null;
+  take(body.slice(from));
+  return members;
+}
+
+/**
+ * The property an object pattern, `{ scene, value: v = 1, ...rest }`, takes
+ * `name` from: `scene` for `scene`, `value` for `v`. Null when the pattern
+ * binds the name no such way (in a nested pattern, as the rest, under a
+ * computed key) or is no object pattern alone.
+ */
+function jsObjectPatternKey(pattern: string, name: string): string | null {
+  const text = pattern.trim();
+  if (!text.startsWith('{') || jsCloseOf(text, 0) !== text.length - 1) return null;
+  for (const entry of tsTopLevelParts(text.slice(1, -1)) ?? []) {
+    const m = /^([A-Za-z_$][\w$]*)\s*(?::\s*([A-Za-z_$][\w$]*)\s*)?(?:=(?!>)[\s\S]*)?$/.exec(entry);
+    if (m && (m[2] ?? m[1]) === name) return m[1]!;
+  }
+  return null;
+}
+
+/**
+ * The value a TS type alias is declared with, as written (`(props: Props) =>
+ * void` of `type OnChange<P> = (props: Props) => void;`), past its own type
+ * parameters; null when it can't be read.
+ */
+function tsAliasValueText(alias: Node, context: ResolutionContext): string | null {
+  const lines = (context.getFileLines?.(alias.filePath) ?? context.readFile(alias.filePath)?.split(/\r?\n/) ?? [])
+    .slice(alias.startLine - 1, alias.endLine);
+  if (lines.length === 0) return null;
+  lines[lines.length - 1] = lines[lines.length - 1]!.slice(0, alias.endColumn);
+  const text = stripCommentsForRegex(lines.join('\n').slice(alias.startColumn), 'typescript');
+  const named = new RegExp(`\\btype\\s+${escapeRegExp(alias.name)}\\s*`).exec(text);
+  if (!named) return null;
+  let depth = 0;
+  for (let i = named.index + named[0].length; i < text.length; i++) {
+    const c = text[i];
+    if (c === '<') depth++;
+    else if (c === '>' && text[i - 1] !== '=') depth--;
+    else if (c === '=' && depth === 0) return text.slice(i + 1).replace(/;\s*$/, '').trim() || null;
+  }
+  return null;
+}
+
+/**
+ * A TS callback's own parameter with no type written, as the checker types
+ * it from the function type its function is declared with (#3443): `const
+ * onScene: OnScene = (scene) => …` with `type OnScene = (scene: Scene) =>
+ * void` makes `scene` a `Scene`, and `const onChange: OnChange = ({ scene })
+ * => …` with `type OnChange = (props: { scene: Scene }) => void` does too.
+ * Read only where that is exact: the function is an arrow or a function
+ * expression that is the whole value of a `const`/`let`/`var` written with
+ * a type (jsTypedDeclarationOf); the type is a function type written there,
+ * or one type alias, which the file imports or declares, whose value is
+ * (tsAliasValueText; type arguments at the use are the alias's own, and a
+ * parameter typed by one of its type parameters is not read); the parameter
+ * is a plain name, typed by the function type's parameter at its position,
+ * or a name an object pattern alone takes from a property of an object type
+ * written out at that position (jsObjectPatternKey, tsObjectTypeMembers). A
+ * rest parameter on either side, a nested pattern, a named props type, a
+ * union of functions or any other shape reads as nothing, and the receiver
+ * is read as before. The type is the alias's file's to name (`file`).
+ */
+function jsDeclaredFunctionParameterReading(
+  name: string, site: JsBindingSite, file: JsScopeFile, ref: UnresolvedRef, context: ResolutionContext,
+): { read: JsReadElsewhere; from: number } | null {
+  const { code } = file;
+  // The function's parameter list, the parameter's position in it, the property a pattern takes it from, and where the function starts.
+  let position = 0;
+  let key: string | null = null;
+  let fnStart: number;
+  if (site.kind === 'other' && code.startsWith(name, site.at) && /^\s*=>/.test(code.slice(site.at + name.length, site.at + name.length + 40))) {
+    // A lone arrow parameter, `scene => …` or `async scene => …`.
+    const lead = jsWordEndingAt(code, jsPrevNonSpace(code, site.at));
+    fnStart = lead.word === 'async' && code[jsPrevNonSpace(code, lead.start)] !== '.' ? lead.start : site.at;
+  } else if (site.kind === 'parameter' || site.kind === 'other') {
+    // In the list itself, or in an object pattern that is one of its parameters.
+    let list = enclosingOpenParen(code, site.at);
+    if (list < 0 && site.kind === 'other') {
+      let depth = 0;
+      for (let i = site.at - 1; i >= 0 && site.at - i <= 2000; i--) {
+        const c = code[i];
+        if (c === ')' || c === ']' || c === '}') depth++;
+        else if (c === '(' || c === '[' || c === '{') {
+          if (depth > 0) depth--;
+          else if (c === '(') {
+            list = i;
+            break;
+          }
+        } else if (c === ';' && depth === 0) break;
+      }
+    }
+    const close = list < 0 ? -1 : jsCloseOf(code, list);
+    if (close < site.at) return null;
+    const params = tsTopLevelParts(code.slice(list + 1, close));
+    if (!params) return null;
+    if (site.kind === 'parameter') {
+      position = params.findIndex((p) => p === name || p === `${name}?`);
+    } else {
+      position = params.findIndex((p) => (key = jsObjectPatternKey(p, name)) !== null);
+    }
+    if (position < 0 || params.slice(0, position).some((p) => p.startsWith('...') || /^this\s*[?:]/.test(p))) return null;
+    fnStart = jsFunctionExpressionStart(code, list, close);
+    if (fnStart < 0) return null;
+  } else {
+    return null;
+  }
+  const declared = jsTypedDeclarationOf(file, fnStart);
+  if (!declared) return null;
+  // The function type: written at the declaration, or the value of the alias named there.
+  let written = declared.type;
+  let alias: Node | undefined;
+  const named = /^([A-Za-z_$][\w$]*)\s*(?:<[\s\S]*>)?$/.exec(written);
+  if (named) {
+    const aliasFile = tsImportedTypeFile(named[1]!, ref, context) ?? ref.filePath;
+    const aliases = nodesNamed(context, aliasFile, named[1]!).filter((n) => n.name === named[1] && n.kind === 'type_alias');
+    if (aliases.length !== 1) return null;
+    alias = aliases[0]!;
+    const value = tsAliasValueText(alias, context);
+    if (!value) return null;
+    written = value;
+  }
+  const inner = tsFunctionTypeParameters(written);
+  if (!inner || position >= inner.length || inner.slice(0, position + 1).some((p) => p.startsWith('...') || /^this\s*[?:]/.test(p))) return null;
+  let type = tsParameterType(inner[position]!);
+  if (type && key !== null) type = tsObjectTypeMembers(type)?.get(key) ?? null;
+  const raw = type && !tsHidesMembers(type, context) ? new RegExp(`^${TS_ANNOTATED_TYPE}`).exec(type)?.[1] : undefined;
+  // An array or an indexed type is read through the call's file's names (matchMethodCall), not the alias's.
+  if (!raw || raw.endsWith(']') || !tsOneType(type!, raw)) return null;
+  if (alias && tsClassTypeParameter(alias, raw.split(/[.<\s]/)[0]!, context)) return null;
+  const resolvedType = normalizeInferredTypeName(raw);
+  if (!resolvedType) return null;
+  return {
+    read: {
+      type: resolvedType,
+      raw,
+      line: alias ? alias.startLine : jsLineOf(file, declared.at),
+      file: alias ? alias.filePath : ref.filePath,
+      language: alias ? alias.language : ref.language,
+      bound: jsLineOf(file, site.at),
+      from: alias && alias.filePath !== ref.filePath ? [alias.filePath] : [],
+    },
+    from: site.from,
   };
 }
 
@@ -29470,8 +29720,18 @@ function matchMethodCallOn(
         !(ref.language === 'kotlin' && !isKotlinExtensionInScope(n, ref, context))
     );
 
-    // Filter to same-language candidates first
-    const sameLanguageMethods = methods.filter(m => m.language === ref.language);
+    // Filter to same-language candidates first. TypeScript in a `.tsx` file
+    // is the language it is in a `.ts` one, as JavaScript is in `.jsx`
+    // (sameScriptLanguage, #3443): told apart, a `.tsx` component's
+    // `scene.mutateElement()` saw only the one `.tsx` class with the method,
+    // excalidraw's `App`, and took it as the only one there is, past the
+    // `Scene` a `.ts` file declares. So the methods of the caller's own kind
+    // of file are joined by the other kind's; where the caller's kind has
+    // none, every method of the name is scored as before (rnmapbox's
+    // `locationManager.setRequestsAlwaysUse()` in a `.tsx` component is
+    // still the `.ts` `LocationManager`'s by its name).
+    const sameLanguageMethods = methods.some((m) => m.language === ref.language)
+      ? methods.filter((m) => sameScriptLanguage(m.language, ref.language)) : [];
     let targetMethods = sameLanguageMethods.length > 0 ? sameLanguageMethods : methods;
     if (csharpBuiltInReceiver) targetMethods = targetMethods.filter((m) => isCsharpExtensionMethod(m, context));
     // A receiver the file imports is another module's value: never a method
