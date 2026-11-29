@@ -1,6 +1,7 @@
 import type { Node as SyntaxNode } from 'web-tree-sitter';
 import { getNodeText, getChildByField, getPrecedingDocstring } from '../tree-sitter-helpers';
 import type { LanguageExtractor, ExtractorContext } from '../tree-sitter-types';
+import type { Node } from '../../types';
 
 // Node names follow tree-sitter-elixir (ABI 14, the tree-sitter-wasms build).
 //
@@ -223,13 +224,14 @@ let lastDefFile = '';
 let lastDefModule = '';
 let lastDefName = '';
 let lastDefArity = -1;
-let lastDefId = '';
+/** The first clause's node, held directly so a continuation clause extends it without a search. */
+let lastDefNode: Node | null = null;
 
 /**
  * Clear the per-file memos. Called unconditionally on the `source` root — a
  * guaranteed once-per-extract event — because keying on filePath alone leaks
  * state when the SAME file is extracted twice in a row (an incremental sync
- * re-parse): `lastDefId` would still name a node from the previous run, which
+ * re-parse): `lastDefNode` would still be a node from the previous run, which
  * no longer exists in this run's node list, and merging onto it would push a
  * dangling scope id and emit edges to a nonexistent node.
  */
@@ -244,7 +246,7 @@ function resetFileState(filePath: string, force = false): void {
   lastDefModule = '';
   lastDefName = '';
   lastDefArity = -1;
-  lastDefId = '';
+  lastDefNode = null;
 }
 
 function currentModule(): string {
@@ -578,16 +580,10 @@ function handleDef(node: SyntaxNode, defKind: string, ctx: ExtractorContext): bo
     mod === lastDefModule &&
     parsed.name === lastDefName &&
     parsed.arity === lastDefArity &&
-    lastDefId
+    lastDefNode
   ) {
-    for (let i = ctx.nodes.length - 1; i >= 0; i--) {
-      const n = ctx.nodes[i];
-      if (n && n.id === lastDefId) {
-        if (node.endPosition.row + 1 > n.endLine) n.endLine = node.endPosition.row + 1;
-        break;
-      }
-    }
-    walkUnder(lastDefId, ctx, [parsed.params, parsed.guard, body]);
+    if (node.endPosition.row + 1 > lastDefNode.endLine) lastDefNode.endLine = node.endPosition.row + 1;
+    walkUnder(lastDefNode.id, ctx, [parsed.params, parsed.guard, body]);
     return true;
   }
 
@@ -623,7 +619,7 @@ function handleDef(node: SyntaxNode, defKind: string, ctx: ExtractorContext): bo
   lastDefModule = mod;
   lastDefName = parsed.name;
   lastDefArity = parsed.arity;
-  lastDefId = fn.id;
+  lastDefNode = fn;
   return true;
 }
 

@@ -86,6 +86,8 @@ const CASES = {
   'cobol/data': () => one('src/BIG.cbl', fill((i) => `           05 FIELD-${i}         PIC X(10).\n`, '       IDENTIFICATION DIVISION.\n       PROGRAM-ID. BIG.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       01 BIG-RECORD.\n', '       PROCEDURE DIVISION.\n       MAIN-PARA.\n           STOP RUN.\n')),
   'vbnet/members': () => one('src/Big.vb', fill((i) => `  Public Function Thing${i}(name As String) As String\n    Dim value As String = Helper(name)\n    Return Thing${p(i)}(value)\n  End Function\n\n`, 'Public Class Big\n  Public Function Helper(x As String) As String\n    Return x\n  End Function\n\n', 'End Class\n')),
   'erlang/mixed': () => one('src/big.erl', fill((i) => `thing${i}(Name) ->\n    Value = helper(Name),\n    thing${p(i)}(Value).\n\n`, '-module(big).\n-export([thing0/1]).\n\nhelper(X) -> X.\n\n')),
+  'elixir/mixed': () => one('lib/big.ex', fill((i) => `  @doc "Thing ${i}."\n  @spec thing${i}(String.t()) :: String.t()\n  def thing${i}(name) do\n    value = helper(name)\n    thing${p(i)}(value)\n  end\n\n`, 'defmodule Big do\n  defp helper(x), do: x\n\n', 'end\n')),
+  'elixir/clauses': () => one('lib/big.ex', fill((i) => `  def handle(%{kind: :k${i}} = msg), do: helper(msg)\n`, 'defmodule Big do\n  defp helper(x), do: x\n\n', 'end\n')),
   'solidity/members': () => one('src/Big.sol', fill((i) => `  function thing${i}(uint name) public pure returns (uint) {\n    uint value = helper(name);\n    return thing${p(i)}(value);\n  }\n\n`, 'pragma solidity ^0.8.0;\n\ncontract Big {\n  function helper(uint x) internal pure returns (uint) { return x; }\n\n', '}\n')),
   'terraform/resources': () => one('main.tf', fill((i) => `variable "name${i}" {\n  type = string\n}\n\nresource "null_resource" "thing${i}" {\n  triggers = {\n    value = var.name${i}\n    prev  = null_resource.thing${p(i)}.id\n  }\n}\n\n`)),
   'nix/bindings': () => one('default.nix', fill((i) => `  thing${i} = name: let value = helper name; in thing${p(i)} value;\n`, '{ pkgs }:\nlet\n  helper = x: x;\n', 'in { inherit thing0; }\n')),
@@ -102,6 +104,7 @@ const CASES = {
   'vue/hex': () => one('src/Big.vue', `<script setup lang="ts">\nconst BLOB = "${hex()}";\nfunction use() { return BLOB.length; }\n</script>\n<template><div>{{ use() }}</div></template>\n`),
   'svelte/hex': () => one('src/Big.svelte', `<script lang="ts">\n  const BLOB = "${hex()}";\n  function use() { return BLOB.length; }\n</script>\n<div>{use()}</div>\n`),
   'erlang/hex': () => one('src/big.erl', `-module(big).\n-export([use/0]).\n\nblob() -> "${hex()}".\n\nuse() -> length(blob()).\n`),
+  'elixir/hex': () => one('lib/big.ex', `defmodule Big do\n  @blob "${hex()}"\n\n  def use, do: String.length(@blob)\nend\n`),
   'terraform/hex': () => one('main.tf', `locals {\n  blob = "${hex()}"\n}\n\noutput "n" {\n  value = length(local.blob)\n}\n`),
   'nix/hex': () => one('default.nix', `{ pkgs }:\nlet\n  blob = "${hex()}";\nin { inherit blob; }\n`),
   'cobol/comments': () => one('src/BIG.cbl', '       IDENTIFICATION DIVISION.\n       PROGRAM-ID. BIG.\n       PROCEDURE DIVISION.\n       MAIN-PARA.\n           STOP RUN.\n' + fill((i) => `      * a line of commentary, number ${i}\n`)),
@@ -109,6 +112,7 @@ const CASES = {
   'vbnet/comments': () => one('src/Big.vb', 'Public Module Big\n  Public Function Use() As Integer\n    Return 1\n  End Function\nEnd Module\n' + fill((i) => `' a line of commentary, number ${i}\n`)),
   'objc/comments': () => one('src/Big.m', '#import <Foundation/Foundation.h>\nint use(void) { return 1; }\n' + fill((i) => `// a line of commentary, number ${i}\n`)),
   'erlang/comments': () => one('src/big.erl', '-module(big).\n-export([use/0]).\n\nuse() -> 1.\n' + fill((i) => `% a line of commentary, number ${i}\n`)),
+  'elixir/comments': () => one('lib/big.ex', 'defmodule Big do\n  def use, do: 1\nend\n' + fill((i) => `# a line of commentary, number ${i}\n`)),
   'solidity/comments': () => one('src/Big.sol', 'pragma solidity ^0.8.0;\ncontract Big {\n  function use() public pure returns (uint) { return 1; }\n}\n' + fill((i) => `// a line of commentary, number ${i}\n`)),
   'terraform/comments': () => one('main.tf', 'variable "name" {\n  type = string\n}\n' + fill((i) => `# a line of commentary, number ${i}\n`)),
   'nix/comments': () => one('default.nix', '{ pkgs }:\n' + fill((i) => `# a line of commentary, number ${i}\n`) + '{ x = 1; }\n'),
@@ -164,6 +168,14 @@ const CASES = {
       'app/controllers/big_controller.rb': `class BigController < ApplicationController\n${Array.from({ length: n }, (_, i) => `  def x${i}\n  end\n\n`).join('')}end\n`,
       'config/routes.rb': `Rails.application.routes.draw do\n${Array.from({ length: n }, (_, i) => `  get '/x${i}', to: 'big#x${i}'\n`).join('')}end\n`,
     }, main: 'config/routes.rb' };
+  },
+  'phoenix/routes': () => {
+    const n = count(40);
+    return { files: {
+      'mix.exs': 'defmodule Big.MixProject do\n  use Mix.Project\n\n  defp deps, do: [{:phoenix, "~> 1.7"}]\nend\n',
+      'lib/big_web/controllers/big_controller.ex': `defmodule BigWeb.BigController do\n  use BigWeb, :controller\n\n${Array.from({ length: n }, (_, i) => `  def x${i}(conn, _params), do: text(conn, "${i}")\n`).join('')}end\n`,
+      'lib/big_web/router.ex': `defmodule BigWeb.Router do\n  use BigWeb, :router\n\n  pipeline :browser do\n    plug :accepts, ["html"]\n  end\n\n  scope "/", BigWeb do\n    pipe_through :browser\n\n${Array.from({ length: n }, (_, i) => `    get "/x${i}", BigController, :x${i}\n`).join('')}  end\nend\n`,
+    }, main: 'lib/big_web/router.ex' };
   },
   'spring/controller': () => ({ files: { 'pom.xml': '<project><dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency></dependencies></project>\n', 'src/main/java/x/BigController.java': fill((i) => `  @GetMapping("/x${i}")\n  public String x${i}() {\n    return helper(${i});\n  }\n\n`, 'package x;\n\nimport org.springframework.web.bind.annotation.*;\n\n@RestController\n@RequestMapping("/big")\npublic class BigController {\n  static String helper(int x) { return "" + x; }\n\n', '}\n') }, main: 'src/main/java/x/BigController.java' }),
   'play/routes': () => {

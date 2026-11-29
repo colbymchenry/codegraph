@@ -110,9 +110,9 @@ table; the resolver half is one `Astro.redirect` reader.
 
 ### 2. Server-rendered frameworks — a redirect is a transition, not just a response
 
-**Sixteen frameworks** have route nodes and no navigation: Django, Flask,
+**Seventeen frameworks** have route nodes and no navigation: Django, Flask,
 FastAPI, Express, Elysia, NestJS, Laravel, CodeIgniter 3, Drupal, Rails, Spring,
-Play, Gin/chi/gorilla, Axum/actix/Rocket, ASP.NET, Vapor.
+Play, Gin/chi/gorilla, Axum/actix/Rocket, ASP.NET, Vapor, Phoenix.
 
 Be precise about what is missing. `redirect_to`, `HttpResponseRedirect`,
 `res.redirect`, PHP's `redirect()` are **already recognised as `response`
@@ -134,6 +134,7 @@ gets no Screens picture at all today:
 | Spring | `"redirect:/x"`, `RedirectView` | a literal inside a string return value |
 | ASP.NET | `RedirectToAction("Index", "Home")` | controller + action pair, not a path — needs the route table's reverse mapping |
 | Flask | `redirect(url_for('profile'))` | nested call; the name is `url_for`'s argument |
+| Phoenix | `redirect(conn, to: ~p"/users")`, `push_navigate(socket, to: ~p"/x")` | a literal path in a verified-route sigil, the easiest of these; the older `Routes.user_path(conn, :index)` helpers are route names like Rails' |
 
 The Vue name-index (`VueAppRoutes.byName`) is the closest existing precedent for
 all of these.
@@ -158,6 +159,23 @@ so a verb attribute with no template in a controller that has none anywhere
 still names `VERB /`; a template written as a constant (`[HttpGet(ApiRoutes.List)]`);
 an attribute-routed controller's actions that carry no routing attribute; and a
 base class's second template.
+
+**Phoenix's route nodes** are read by the Elixir extractor itself
+(`src/extraction/languages/elixir.ts`), not a framework resolver: a Phoenix
+route is a macro call the AST walk already visits, so it costs one look per
+call and runs only where a call has the route shape (`get "/path", Module, …`
+with a literal path and a module alias; a bare `get(x)` stays a call). Read:
+`get`, `post`, `put`, `patch`, `delete`, `options` and `head`, a `scope "/api", MyAppWeb do` block's path and
+controller alias, nested (an inner alias extends the outer one, as Phoenix
+does), `resources` as the seven REST actions, `forward` onto the plug's
+`call/2`, and `live` onto the LiveView module (its third argument is a
+`live_action` assign, not a function). Each route is a `references` edge to
+`Controller::action`, and `plug :name` / `plug Module` in a pipeline or a
+`Plug.Builder` is a `calls` edge to the function or the plug's `call/2`. Not
+read yet: the keyword form `scope path: "/x", alias: Y`, `pipe_through`
+(a route does not link to its pipeline's plugs), `live_session`, `match`,
+and `resources` options (`only:` / `except:`), so a route that limits its
+actions still names all seven.
 
 **Elysia's route nodes** (`frameworks/elysia.ts`, #3255) read the chains Elysia
 registers routes with, from `new Elysia(…)`, from a name bound to one
@@ -232,7 +250,7 @@ Objective-C.
 the first two inherit the C rules and the third has none.)
 
 **No rules** — boxes draw, arrows carry no condition, and no arguments or
-trigger labels are read: PHP, Ruby, Rust, Scala, Dart, Erlang, Lua, Luau, R,
+trigger labels are read: PHP, Ruby, Rust, Scala, Dart, Erlang, Elixir, Lua, Luau, R,
 Solidity, COBOL, CFML, VB.NET, Nix, Terraform, Pascal/Delphi, Liquid, Razor,
 Twig, ArkTS, and the `.svelte` / `.vue` / `.astro` template languages.
 
