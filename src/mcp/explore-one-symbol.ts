@@ -191,6 +191,15 @@ export const MAX_ONE_SYMBOL_DEFINITIONS = 3;
 /**
  * What `name` defines: its hand-written, non-test definitions when it has any,
  * else all of them. Null for none, or more than {@link MAX_ONE_SYMBOL_DEFINITIONS}.
+ *
+ * Null too for a dotted name that only tests define under that spelling while
+ * the project defines its last part (#3428). `res.send = function send(…)` is
+ * the project's `send`, a node named `send`; a test's `var res = { send:
+ * function (…) {…} }` is a node whose qualified name is `res.send`, and it is
+ * the only one the dotted name finds. That mock was then the whole answer,
+ * "no references outside tests", with the project's function not mentioned.
+ * Which `send` is meant is the ranked answer's to work out, as it did before
+ * there was a one-symbol answer.
  */
 export function oneSymbolDefinitions(
   cg: CodeGraph,
@@ -207,6 +216,10 @@ export function oneSymbolDefinitions(
   if (handWritten.length > 0) nodes = handWritten;
   const nonTest = nodes.filter((n) => !isTestPath(n.filePath));
   if (nonTest.length > 0) nodes = nonTest;
+  else if (qualified) {
+    const last = name.split(/::|[.\/]/).pop() ?? '';
+    if (last && cg.getNodesByName(last).some((n) => kinds.has(n.kind) && !isTestPath(n.filePath))) return null;
+  }
   if (nodes.length > MAX_ONE_SYMBOL_DEFINITIONS) return null;
   return nodes.sort((a, b) => a.filePath.localeCompare(b.filePath) || a.startLine - b.startLine);
 }

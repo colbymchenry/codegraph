@@ -369,3 +369,67 @@ describe('the answer for one Rust function with unit tests', () => {
     expect(text).toMatch(/\*\*In tests\*\* \(1 site, 1 file\)\n- `src\/store\.rs`: `checks_create_note` \(7\)/);
   });
 });
+
+/**
+ * A dotted name that only a test's stand-in defines under that spelling
+ * (#3428). `res.send = function send(body) {…}` is the project's `send`; a test
+ * that builds `var res = { send: function (val) {…} }` defines a `res.send`
+ * of its own, and that is the only node the dotted name finds. Answered as one
+ * symbol, the test's mock was the whole answer and the project's function was
+ * not mentioned.
+ */
+describe('a dotted name that only a test mock spells', () => {
+  let p: Project | undefined;
+
+  beforeAll(async () => {
+    p = await project('codegraph-one-symbol-mock-', {
+      'lib/response.js': [
+        'var res = Object.create(null);',
+        '',
+        'res.send = function send(body) {',
+        '  return body;',
+        '};',
+        '',
+        'res.json = function json(obj) {',
+        '  return this.send(JSON.stringify(obj));',
+        '};',
+        '',
+        'module.exports = res;',
+        '',
+      ].join('\n'),
+      'test/router.js': [
+        'var res = {',
+        '  send: function (val) {',
+        '    return val;',
+        '  }',
+        '};',
+        '',
+        "res.send('x');",
+        '',
+        'var fake = {',
+        '  onlyInTests: function (val) {',
+        '    return val;',
+        '  }',
+        '};',
+        '',
+        "fake.onlyInTests('y');",
+        '',
+      ].join('\n'),
+    });
+  }, 120_000);
+
+  afterAll(() => destroy(p));
+
+  it('answers with the project\'s own definition, not only the mock', async () => {
+    const text = await explore(p!, 'res.send');
+    expect(text).toContain('lib/response.js');
+    expect(text).toContain('res.send = function send(body) {');
+    expect(text).not.toMatch(/defined at `test\/router\.js:\d+`; no references outside tests/);
+  });
+
+  it('still answers a dotted name that really is defined only in tests as that one symbol', async () => {
+    const text = await explore(p!, 'fake.onlyInTests');
+    expect(text).toMatch(/\*\*`fake\.onlyInTests`\*\* \(function\) — defined at `test\/router\.js:\d+`/);
+  });
+});
+
