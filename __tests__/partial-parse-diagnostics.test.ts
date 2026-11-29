@@ -96,7 +96,7 @@ describe('partial parse diagnostics with surviving symbols (#3019)', () => {
     const cg = CodeGraph.openSync(dir, { readOnly: true });
     try {
       expect(cg.getFile('partial.ts')?.errors).toEqual([expect.objectContaining({ code: 'partial_parse' })]);
-      expect(cg.getIndexHealth()).toEqual({ needsReindex: [], parseErrors: [] });
+      expect(cg.getIndexHealth()).toEqual({ needsReindex: [], parseErrors: [], oversize: [] });
     } finally { cg.close(); }
     fs.writeFileSync(path.join(dir, 'partial.ts'), clean);
     run('sync');

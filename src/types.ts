@@ -303,6 +303,13 @@ export interface IndexHealth {
    * they stay this way until the file (or the parser) changes.
    */
   parseErrors: string[];
+  /**
+   * Source files over the size limit (`MAX_SOURCE_FILE_SIZE_BYTES`): tracked,
+   * never parsed, so the graph holds none of their symbols. Empty on purpose,
+   * and nothing to repair, but reported: a search, a caller list or an impact
+   * report says nothing of what is in them, and silence reads as "not there".
+   */
+  oversize: { path: string; size: number }[];
 }
 
 // =============================================================================
@@ -749,4 +756,24 @@ export interface FindRelevantContextOptions {
    * SEGMENTS the query's words name are seeded here instead.
    */
   seedNames?: string[];
+
+  /**
+   * The query is anchored on names the index defines, so its words are matched
+   * as exact names and no other way: no stem or prefix of a name, no text
+   * search, no camelCase part of a name. Each of those widens a description
+   * into the code it may mean; around an exact name they only add code that
+   * shares a word with it (`goValueIsCall` → a C++ `Call`). The graph around
+   * the matched definitions is gathered as for any query.
+   */
+  exactNamesOnly?: boolean;
+
+  /**
+   * The names an anchored query (`exactNamesOnly`) resolved to definitions,
+   * looked up as exact names beside the ones its words are read as. The
+   * patterns that read a query's words do not read every name the graph holds:
+   * one with a digit in it (`Thing0`, `sha256Hex`, `parseV2`) is none of
+   * camelCase, snake_case or an acronym. The word search used to reach such a
+   * name; with it off, only the caller that resolved the name can hand it in.
+   */
+  exactNames?: string[];
 }

@@ -217,6 +217,8 @@ const DEFAULT_FIND_OPTIONS: Required<FindRelevantContextOptions> = {
   edgeKinds: [],
   nodeKinds: HIGH_VALUE_NODE_KINDS, // Filter out imports/exports by default
   seedNames: [],         // Segment-vocab supplement — filled by the facade
+  exactNamesOnly: false, // Set by a caller whose query is anchored on defined names
+  exactNames: [],        // The names such a caller resolved, matched beside the query's own
 };
 
 // Re-export the low-confidence sentinel (defined in a dependency-free leaf so
@@ -514,7 +516,12 @@ export class ContextBuilder {
     // === HYBRID SEARCH ===
 
     // Step 1: Extract potential symbol names from query
-    const symbolsFromQuery = extractSymbolsFromQuery(query).slice(0, MAX_QUERY_SYMBOLS);
+    const anchored = opts.exactNamesOnly;
+    // The names an anchored caller resolved come first: the patterns below miss
+    // a name with a digit in it, and nothing else looks one up once the word
+    // search is off.
+    const symbolsFromQuery = [...new Set([...opts.exactNames, ...extractSymbolsFromQuery(query)])]
+      .slice(0, MAX_QUERY_SYMBOLS);
     logDebug('Extracted symbols from query', { query, symbols: symbolsFromQuery });
 
     // Step 2: Look up exact matches for extracted symbols
@@ -585,7 +592,7 @@ export class ContextBuilder {
     // When the user writes "REST", "bulk", or "allocation", they usually mean classes
     // like RestController, BulkRequest, AllocationService — not nodes named exactly that.
     // Also tries stem variants: "caching" → "cache" finds Cache, CacheBuilder.
-    if (symbolsFromQuery.length > 0) {
+    if (symbolsFromQuery.length > 0 && !anchored) {
       const definitionKinds: NodeKind[] = ['class', 'interface', 'struct', 'union', 'trait',
         'protocol', 'enum', 'type_alias'];
       // Expand symbols with stem variants for broader definition matching
@@ -679,9 +686,11 @@ export class ContextBuilder {
       // only FTS hits are the import nodes this channel excludes, so the search
       // fell through to the fuzzy fallback and returned whatever program name
       // sat within edit distance (`CVACT01Y` → `CBACT01C`).
-      const searchTerms = extractSearchTerms(query)
-        .filter((term) => !copybooks.members.has(term.toUpperCase()))
-        .slice(0, MAX_QUERY_TERMS);
+      const searchTerms = anchored
+        ? []
+        : extractSearchTerms(query)
+          .filter((term) => !copybooks.members.has(term.toUpperCase()))
+          .slice(0, MAX_QUERY_TERMS);
       if (searchTerms.length > 0) {
         // Search each term individually to get broader coverage,
         // then boost results that match multiple terms
@@ -885,7 +894,7 @@ export class ContextBuilder {
     // FTS can't find "Search" inside "TransportSearchAction" (one FTS token).
     // LIKE reliably finds these substring matches. Results are appended with
     // guaranteed slots so they don't compete with higher-scoring prefix matches.
-    if (symbolsFromQuery.length > 0) {
+    if (symbolsFromQuery.length > 0 && !anchored) {
       const camelDefinitionKinds: NodeKind[] = ['class', 'interface', 'struct', 'union', 'trait',
         'protocol', 'enum', 'type_alias'];
       // Callable kinds participate too: in service-layer codebases the
