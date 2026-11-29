@@ -22,8 +22,9 @@
 #     into it (counts added, row deleted) before the day is rolled up
 #   * /admin/rollup does not exist without ADMIN_TOKEN, and rejects a wrong one
 #
-# Re-runnable: it wipes its own synthetic days first, and they are chosen to sit
-# outside the cron's 3-day lookback so the nightly run never rewrites them.
+# Re-runnable: it wipes its own synthetic days first, and they are chosen to be days
+# the cron does not come back to (the last 7, and the ones 14 and 31 days back), so
+# the nightly run never rewrites them.
 #
 #   npm run smoke:rollup        # or: ROLLUP_PORT=8792 ./scripts/smoke-rollup.sh
 set -euo pipefail
@@ -43,8 +44,8 @@ is()   { [ "$2" = "$3" ] && ok "$1" || bad "$1" "$2" "$3"; }
 
 day_ago() { node -e 'console.log(new Date(Date.now()-process.argv[1]*864e5).toISOString().slice(0,10))' "$1"; }
 
-# Synthetic days. MAIN/RESET sit inside the 90-day retention window but outside the
-# cron's 3-day lookback; OLD sits past the window so the purge takes it. MISSED is
+# Synthetic days. MAIN/RESET sit inside the 90-day retention window and are not days
+# the cron comes back to; OLD sits past the window so the purge takes it. MISSED is
 # never rolled up by hand — the cron has to find it on its own.
 DAY_MAIN=$(day_ago 40)
 DAY_RESET=$(day_ago 41)
@@ -197,7 +198,7 @@ is "rollup $DAY_MAIN again → 200" 200 "$(roll "day=$DAY_MAIN")"
 is "rollup $DAY_OLD, whose events are still there → 200" 200 "$(roll "day=$DAY_OLD")"
 is "rollup $DAY_RESET with reset → 200" 200 "$(roll "day=$DAY_RESET&reset=1")"
 
-# The cron body: rolls up the last three days, catches up $DAY_MISSED (active, never
+# The cron body: rolls up the last week again, catches up $DAY_MISSED (active, never
 # rolled up), and purges everything past the window.
 is "cron trigger → 200" 200 "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/__scheduled?cron=30+*+*+*+*")"
 sleep 2

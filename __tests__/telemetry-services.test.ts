@@ -17,7 +17,16 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import worker from '../telemetry-worker/src/index';
-import { Lane, machineIdRanges, pacing, rollupDay, runScheduled } from '../telemetry-worker/src/rollup';
+import {
+  Lane,
+  machineIdRanges,
+  pacing,
+  rollupDay,
+  runScheduled,
+  utcDay,
+  ROLLUP_LOOKBACK_DAYS,
+  ROLLUP_SETTLE_AGES,
+} from '../telemetry-worker/src/rollup';
 import { handleApi } from '../telemetry-dashboard/src/api';
 
 let nodeSqlite: typeof import('node:sqlite') | null = null;
@@ -351,10 +360,14 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
      */
     const CHUNK_MS = 4 * MINUTE;
     const NIGHT_1 = '2026-10-05T00:30:00Z';
-    /** Missed days, newest first — the order catch-up takes them in. Sep 21 needs two chunks. */
-    const MISSED = ['2026-09-23', '2026-09-22', '2026-09-21', '2026-09-20', '2026-09-19', '2026-09-18'];
+    /**
+     * Missed days, newest first — the order catch-up takes them in. Sep 18 needs two
+     * chunks. All are older than the week each night rolls up again, and none is the
+     * day a night comes back to at two weeks or at 31 days.
+     */
+    const MISSED = ['2026-09-20', '2026-09-19', '2026-09-18', '2026-09-17', '2026-09-16', '2026-09-15'];
     const LEGACY_ROWS: Record<string, number> = Object.fromEntries(
-      MISSED.map((day) => [day, day === '2026-09-21' ? CHUNK_ROWS + 3 : 3]),
+      MISSED.map((day) => [day, day === '2026-09-18' ? CHUNK_ROWS + 3 : 3]),
     );
     const PAST_WINDOW = '2026-06-01';
 
@@ -421,7 +434,7 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
     });
 
     it('purges on schedule, stops before the limit, and resumes the backlog the next nights', async () => {
-      // The three days the run re-rolls every night have ordinary, current traffic.
+      // Three of the days the run re-rolls every night have ordinary, current traffic.
       at('2026-10-04T12:00:00Z');
       expect(await post(M1, [install('2026-10-04T11:00:00Z'), usage('2026-10-03', 5)])).toBe(204);
       expect(await post(M2, [index('2026-10-02T11:00:00Z')])).toBe(204);
@@ -436,8 +449,8 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
       for (const day of ['2026-10-04', '2026-10-03', '2026-10-02']) {
         expect(one('SELECT machines FROM daily_machines WHERE day = ?', day), day).toEqual({ machines: 1 });
       }
-      // The backlog did not fit: Sep 21 was left part-folded and un-rolled, the rest untouched.
-      expect(ledger('2026-09-21')).toMatchObject({ folded: CHUNK_ROWS, unfolded: 3, rolledUp: false });
+      // The backlog did not fit: Sep 18 was left part-folded and un-rolled, the rest untouched.
+      expect(ledger('2026-09-18')).toMatchObject({ folded: CHUNK_ROWS, unfolded: 3, rolledUp: false });
       expect(MISSED.filter((day) => !ledger(day).rolledUp)).toEqual(MISSED.slice(2));
       expect(first.summary).toMatchObject({ caught_up: 2, deferred: 4 });
       expectConsistent();
@@ -465,7 +478,14 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
 
   describe('the hourly run under D1 limits', () => {
     const OVERLOADED = 'D1_ERROR: D1 DB is overloaded. Too many resources consumed within a 10 second window';
+    /** The days with traffic. */
     const LOOKBACK = ['2026-10-04', '2026-10-03', '2026-10-02'];
+    /** The days a run at `iso` rolls up: yesterday back through the week, then the two later passes. */
+    const again = (iso: string): string[] =>
+      [...Array.from({ length: ROLLUP_LOOKBACK_DAYS }, (_, i) => i + 1), ...ROLLUP_SETTLE_AGES].map((age) =>
+        utcDay(Date.parse(iso) - age * 24 * 60 * MINUTE),
+      );
+    const AGAIN = again('2026-10-05T00:30:00Z');
 
     /** A run that may fail: what it logged, and what it threw. */
     async function run(iso: string): Promise<{ summary: Row | undefined; error: Error | null }> {
@@ -494,7 +514,7 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
       d1.onBatch = null;
 
       expect(error).toBeNull();
-      expect(summary).toMatchObject({ days: LOOKBACK, failed: 0, retries: 0 });
+      expect(summary).toMatchObject({ days: AGAIN, failed: 0, retries: 0 });
       // The two dozen statements of a day used to be one batch.
       expect(Math.max(...sizes)).toBeLessThanOrEqual(8);
       // Every round trip of the run is followed by a pause in proportion to it. (The
@@ -521,7 +541,7 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
 
       expect(error).toBeNull();
       expect(refusals).toBeGreaterThan(5);
-      expect(summary).toMatchObject({ days: LOOKBACK, failed: 0 });
+      expect(summary).toMatchObject({ days: AGAIN, failed: 0 });
       // The line is written before the run's last write, which may be refused once too.
       expect(refusals - Number(summary!.retries)).toBeLessThanOrEqual(1);
       // Each refusal was waited out, not hammered.
@@ -541,11 +561,11 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
       d1.onBatch = null;
 
       expect(failed.error?.message).toMatch(/rollup run incomplete/);
-      expect(failed.summary).toMatchObject({ days: [], failed: 3 });
+      expect(failed.summary).toMatchObject({ days: [], failed: AGAIN.length });
       // Three waits, then the statement is given up on: the run does not sit on it.
-      expect(pauses.filter((ms) => ms >= 3_000).length).toBe(9);
+      expect(pauses.filter((ms) => ms >= 3_000).length).toBe(3 * AGAIN.length);
       // No day is presented as counted: its markers are written last.
-      for (const day of LOOKBACK) {
+      for (const day of AGAIN) {
         expect(one('SELECT machines FROM daily_machines WHERE day = ?', day), day).toBeUndefined();
         expect(one('SELECT count(*) AS n FROM daily_event_counts WHERE day = ?', day)?.n, day).toBe(0);
       }
@@ -560,25 +580,90 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
       // The next hour D1 answers again. Nobody ran anything by hand.
       const next = await run('2026-10-05T01:30:00Z');
       expect(next.error).toBeNull();
-      expect(next.summary).toMatchObject({ days: LOOKBACK, failed: 0 });
+      expect(next.summary).toMatchObject({ days: AGAIN, failed: 0 });
       expect(await api('/api/meta')).toMatchObject({ latest_rollup_day: '2026-10-04', rollup_behind: false, rollup_error: null });
     });
 
-    it('does the day\'s work once: the other runs of the day find nothing due', async () => {
+    it('does the night\'s work once: the next runs find nothing due until yesterday is, six hours on', async () => {
       const first = await run('2026-10-05T00:30:00Z');
-      expect(first.summary).toMatchObject({ days: LOOKBACK, windows: true, failed: 0 });
+      expect(first.summary).toMatchObject({ days: AGAIN, windows: true, failed: 0 });
       expect(Number(first.summary!.cohorts_recounted)).toBe(60);
 
-      const second = await run('2026-10-05T01:30:00Z');
-      expect(second.error).toBeNull();
-      expect(second.summary).toMatchObject({ days: [], rows: 0, caught_up: 0, cohorts_recounted: 0, cohorts_backfilled: 0 });
-      expect(Number(second.summary!.queries)).toBeLessThanOrEqual(8);
+      for (const iso of ['2026-10-05T01:30:00Z', '2026-10-05T05:30:00Z']) {
+        const idle = await run(iso);
+        expect(idle.error).toBeNull();
+        expect(idle.summary).toMatchObject({ days: [], rows: 0, caught_up: 0, cohorts_recounted: 0, cohorts_backfilled: 0 });
+        expect(Number(idle.summary!.queries)).toBeLessThanOrEqual(8);
+      }
 
-      // A new UTC day: yesterday is rolled up, and the two days before it again.
+      // Six hours on, yesterday alone is rolled up again, and the older days are left.
+      const sixHoursOn = await run('2026-10-05T06:30:00Z');
+      expect(sixHoursOn.summary).toMatchObject({ days: ['2026-10-04'], cohorts_recounted: 0, failed: 0 });
+      expect((await run('2026-10-05T07:30:00Z')).summary).toMatchObject({ days: [] });
+
+      // A new UTC day: its own yesterday, the week before it, and the two later passes.
       at('2026-10-05T12:00:00Z');
       expect(await post(M3, [install('2026-10-05T11:00:00Z')])).toBe(204);
       const nextDay = await run('2026-10-06T00:30:00Z');
-      expect(nextDay.summary).toMatchObject({ days: ['2026-10-05', '2026-10-04', '2026-10-03'], failed: 0 });
+      expect(nextDay.summary).toMatchObject({ days: again('2026-10-06T00:30:00Z'), failed: 0 });
+    });
+
+    // The client uploads usage for completed days only, so a machine's counters for
+    // a day arrive with the first process it runs after that day: the next morning,
+    // or Monday for a Friday. A run that came back to a day for three nights and no
+    // longer left every day short of its machines, and Fridays by a quarter.
+    it('counts the machines of a day that report during the week after it', async () => {
+      const FRIDAY = '2026-10-02';
+      const usageMachines = (): unknown =>
+        one(`SELECT machines FROM daily_dim_counts WHERE day = ? AND dim = 'name' AND event = 'usage_rollup'`, FRIDAY);
+      await run('2026-10-05T00:30:00Z');
+      expect(one('SELECT machines FROM daily_machines WHERE day = ?', FRIDAY)).toEqual({ machines: 1 });
+      expect(usageMachines()).toBeUndefined();
+
+      // A machine used on Friday is next used on Wednesday, and uploads Friday then.
+      at('2026-10-07T15:00:00Z');
+      expect(await post(M3, [usage(FRIDAY, 4)])).toBe(204);
+      const thursday = await run('2026-10-08T00:30:00Z');
+      expect(thursday.summary!.days).toContain(FRIDAY);
+      expect(one('SELECT machines FROM daily_machines WHERE day = ?', FRIDAY)).toEqual({ machines: 2 });
+      // Its breakdowns are counted again with it, not only the day's total.
+      expect(usageMachines()).toEqual({ machines: 1 });
+    });
+
+    it('comes back to a day at two weeks and at 31 days, for what the week missed', async () => {
+      const DAY = '2026-10-02';
+      await run('2026-10-05T00:30:00Z');
+
+      // Ten days on, outside the week: counted by the pass at two weeks.
+      at('2026-10-12T15:00:00Z');
+      expect(await post(M3, [usage(DAY, 1)])).toBe(204);
+      expect((await run('2026-10-13T00:30:00Z')).summary!.days).not.toContain(DAY);
+      expect(one('SELECT machines FROM daily_machines WHERE day = ?', DAY)).toEqual({ machines: 1 });
+      expect((await run('2026-10-16T00:30:00Z')).summary!.days).toContain(DAY);
+      expect(one('SELECT machines FROM daily_machines WHERE day = ?', DAY)).toEqual({ machines: 2 });
+
+      // Four weeks on, the last a client can send: counted by the pass at 31 days.
+      at('2026-10-30T15:00:00Z');
+      expect(await post('00000000-0000-4000-8000-000000000007', [usage(DAY, 1)])).toBe(204);
+      expect((await run('2026-11-02T00:30:00Z')).summary!.days).toContain(DAY);
+      expect(one('SELECT machines FROM daily_machines WHERE day = ?', DAY)).toEqual({ machines: 3 });
+    });
+
+    it('counts the windows ending yesterday again as yesterday arrives', async () => {
+      const windowOf = (): unknown =>
+        one(`SELECT machines, returning_machines FROM window_machines WHERE day = '2026-10-04' AND window_days = 7`);
+      await run('2026-10-05T00:30:00Z');
+      expect(windowOf()).toEqual({ machines: 2, returning_machines: 1 });
+
+      // During the morning two machines upload their usage for yesterday: one new,
+      // and one that was last seen on Friday, which makes it a returning machine.
+      at('2026-10-05T04:00:00Z');
+      expect(await post(M3, [usage('2026-10-04', 2)])).toBe(204);
+      expect(await post(M2, [usage('2026-10-04', 1)])).toBe(204);
+      await run('2026-10-05T05:30:00Z');
+      expect(windowOf()).toEqual({ machines: 2, returning_machines: 1 });
+      await run('2026-10-05T06:30:00Z');
+      expect(windowOf()).toEqual({ machines: 3, returning_machines: 2 });
     });
 
     it('stops at the query allowance between steps, and a later lane finishes the day', async () => {

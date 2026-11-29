@@ -6,7 +6,8 @@
  *
  * Driven by the cron trigger in wrangler.jsonc, once an hour. Most of the work is
  * due once a day and the first run after midnight UTC does it; the other runs find
- * nothing to do, or carry on with what an earlier one could not finish.
+ * nothing to do, carry on with what an earlier one could not finish, or, every six
+ * hours, count yesterday again as it arrives.
  *
  * 1. PURGE raw `events` and `usage_daily` rows past the retention window, in small
  *    bounded batches — first, so nothing else can push it out of a run. Rollups are
@@ -15,9 +16,11 @@
  *    history and they are two orders of magnitude smaller than the raw rows.
  *
  * 2. ROLL UP the just-completed UTC day into `daily_machines`, `daily_event_counts`,
- *    `daily_dim_counts` and `machine_first_seen.first_index_day` — plus the two days
- *    before it, because clients buffer offline and ship completed-day rollups late, so
- *    a day keeps growing after it ends, plus any earlier day a failed run missed.
+ *    `daily_dim_counts` and `machine_first_seen.first_index_day` — and the six days
+ *    before it again, and the days 14 and 31 back, because a client ships a day's
+ *    usage only once that day is over, with the first process it runs afterwards: a
+ *    day keeps growing for a week and more after it ends. Plus any earlier day a
+ *    failed run missed.
  *    Every write is an upsert that OVERWRITES the recomputed value rather than adding
  *    to it (or, for first_index_day, only ever lowers it), so re-running a day is a
  *    no-op and never double-counts.
@@ -33,8 +36,25 @@
 
 /** Raw-event retention when RETENTION_DAYS is unset or nonsense. Storage-bound — see README. */
 export const DEFAULT_RETENTION_DAYS = 90;
-/** The just-completed day, plus the two before it (late offline buffers). */
-export const ROLLUP_LOOKBACK_DAYS = 3;
+/**
+ * How many completed days each night's run rolls up again. A day is not whole when
+ * it ends: the client uploads usage for completed days only, so a machine's counters
+ * for a day arrive with the first process it runs after that UTC day, which is the
+ * next morning for most, Monday for a Friday, and later for a few. Three days, as
+ * this once was, froze every day short of its machines and Fridays by a quarter.
+ */
+export const ROLLUP_LOOKBACK_DAYS = 7;
+/**
+ * Two later passes over a day: at two weeks for most of what a week missed, and at
+ * 31 days, when ingest (which takes events up to 30 days old) can add nothing more.
+ */
+export const ROLLUP_SETTLE_AGES = [14, 31] as const;
+/**
+ * Yesterday is rolled up again this often, with the windows that end on it. At the
+ * first run after midnight it holds little but what long-running processes sent at
+ * the turn of the day; the rest arrives as machines are next used.
+ */
+export const FRESH_EVERY_MS = 6 * 60 * 60_000;
 /** Widest range one manual /admin/rollup call will attempt. */
 export const MAX_MANUAL_DAYS = 31;
 /** How long one manual /admin/rollup call keeps starting days. */
@@ -601,7 +621,7 @@ export async function purgeOldEvents(lane: Lane, env: Env, cutoff: string): Prom
  * rolled-up day has a `daily_machines` row, so the difference is exactly the missed
  * days — a day nobody was active on is in neither, and needs nothing.
  *
- * Without this, the cron only ever looks three days back, so one bad week leaves a
+ * Without this, the cron only ever looks a week back, so one bad fortnight leaves a
  * permanent hole that someone has to notice and backfill by hand. Bounded below by
  * the retention cutoff, past which the raw events are gone and there is nothing left
  * to roll up.
@@ -674,14 +694,17 @@ const WINDOW_UPSERT = `INSERT INTO window_machines
          returning_machines = excluded.returning_machines, regular_machines = excluded.regular_machines`;
 
 /**
- * Count the machines of every window ending on `day`, unless that is already done.
- * False when the run's allowance ended first: nothing is stored, and the next run
- * starts the count again (a pass is half a minute, so there is nothing to resume).
+ * Count the machines of every window ending on `day`. With `again` false, a day
+ * already counted is left as it is. False when the run's allowance ended first:
+ * nothing is stored, and the next run starts the count again (a pass is half a
+ * minute, so there is nothing to resume).
  */
-export async function rollupWindows(lane: Lane, env: Env, day: string): Promise<boolean> {
-  const done = await lane.first<{ hit: number }>(
-    env.DB.prepare(`SELECT 1 AS hit FROM window_machines WHERE day = ? AND window_days = ?`).bind(day, LONGEST_WINDOW),
-  );
+export async function rollupWindows(lane: Lane, env: Env, day: string, again = false): Promise<boolean> {
+  const done = again
+    ? null
+    : await lane.first<{ hit: number }>(
+        env.DB.prepare(`SELECT 1 AS hit FROM window_machines WHERE day = ? AND window_days = ?`).bind(day, LONGEST_WINDOW),
+      );
   if (done) return true;
 
   const starts = WINDOW_DAYS.map((w) => utcDay(Date.parse(`${day}T00:00:00Z`) - (w - 1) * DAY_MS));
@@ -813,7 +836,7 @@ export async function rollupCohorts(lane: Lane, env: Env, today: string, recount
 // in a log nobody was reading.
 
 interface RunState {
-  /** Lookback day → the UTC day it was last rolled up on. */
+  /** Day → when it was last rolled up (ISO time), for the days a run rolls up again. */
   regular: Record<string, string>;
   /** The UTC day the recent cohorts were last recounted on. */
   cohorts: string | null;
@@ -861,8 +884,19 @@ async function saveState(
 }
 
 /**
- * The cron body, once an hour: purge, roll up the completed day and the two before
- * it (once per UTC day), catch up any earlier day a past run missed, then count the
+ * True when a day last rolled up at `last` is due again: yesterday every
+ * FRESH_EVERY_MS, any other day once per UTC day.
+ */
+function dueAgain(last: string | undefined, atMs: number, yesterday: boolean): boolean {
+  const lastMs = last === undefined ? Number.NaN : Date.parse(last);
+  if (!Number.isFinite(lastMs)) return true;
+  return yesterday ? atMs - lastMs >= FRESH_EVERY_MS : utcDay(lastMs) !== utcDay(atMs);
+}
+
+/**
+ * The cron body, once an hour: purge, roll up the days that are still arriving (the
+ * last week once per UTC day, yesterday every six hours, and a day again at two
+ * weeks and at 31 days), catch up any earlier day a past run missed, then count the
  * machines of each window and the cohorts.
  *
  * The purge goes first. It is bounded, it deletes only days past the window (which
@@ -908,15 +942,19 @@ export async function runScheduled(env: Env, atMs: number): Promise<void> {
     failure('purge', err);
   }
 
+  // Yesterday first, back through the week, then the two later passes.
   const lookback: string[] = [];
   for (let back = 1; back <= ROLLUP_LOOKBACK_DAYS; back++) lookback.push(utcDay(atMs - back * DAY_MS));
-  // Each lookback day is rolled up once per UTC day; later runs that day leave it.
-  const regular = lookback.filter((day) => state.regular[day] !== today);
+  const settling = ROLLUP_SETTLE_AGES.map((age) => utcDay(atMs - age * DAY_MS)).filter((day) => day >= cutoff);
+  const again = [...lookback, ...settling];
+  const regular = again.filter((day) => dueAgain(state.regular[day], atMs, day === yesterday));
+  const stamp = new Date(atMs).toISOString();
 
   // A failure to find the missed days must not cost the regular rollup.
   let missed: string[] = [];
   try {
-    missed = await missedDays(lane, env, cutoff, lookback[lookback.length - 1] ?? today);
+    const found = await missedDays(lane, env, cutoff, lookback[lookback.length - 1] ?? today);
+    missed = found.filter((day) => !again.includes(day));
   } catch (err) {
     failure('missed-day scan', err);
   }
@@ -939,7 +977,7 @@ export async function runScheduled(env: Env, atMs: number): Promise<void> {
         continue;
       }
       rolled.push(day);
-      if (lookback.includes(day)) state.regular[day] = today;
+      if (again.includes(day)) state.regular[day] = stamp;
       else caughtUp++;
     } catch (err) {
       failed.push(day);
@@ -947,12 +985,13 @@ export async function runScheduled(env: Env, atMs: number): Promise<void> {
       console.error(JSON.stringify({ msg: 'rollup day failed', day, err: String(err) }));
     }
   }
-  // Only the lookback days are remembered; older keys have done their job.
-  state.regular = Object.fromEntries(Object.entries(state.regular).filter(([day]) => lookback.includes(day)));
+  // Only the days a run comes back to are remembered; older keys have done their job.
+  state.regular = Object.fromEntries(Object.entries(state.regular).filter(([day]) => again.includes(day)));
 
+  // The windows ending yesterday are counted with it, each time it is rolled up.
   let windows: boolean | null = null;
   try {
-    windows = lane.open() ? await rollupWindows(lane, env, yesterday) : false;
+    windows = lane.open() ? await rollupWindows(lane, env, yesterday, rolled.includes(yesterday)) : false;
   } catch (err) {
     failure('window count', err);
   }

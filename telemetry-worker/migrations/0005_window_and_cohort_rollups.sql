@@ -14,8 +14,8 @@
 -- dashboard reads the counts. Nothing here holds a machine id.
 
 -- Machines active in a trailing window: the `window_days` days ending on `day`.
--- Counted once for each completed day, for the windows the dashboard's presets ask
--- for (7, 14, 30, 90).
+-- Counted for each completed day, and again through the day after it as its usage
+-- arrives, for the windows the dashboard's presets ask for (7, 14, 30, 90).
 --
 -- `returning_machines` is the number to read as people. A machine id is a random
 -- UUID kept in the home directory, so every fresh container, cloud sandbox and

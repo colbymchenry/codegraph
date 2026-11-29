@@ -93,8 +93,13 @@ cohorts need the full history and they are two orders of magnitude smaller. Roll
 forever, so shortening the window costs ad-hoc drill-back, never a chart.
 
 **Rolls up** the day that just ended into `daily_machines`, `daily_event_counts`,
-`daily_dim_counts` and `machine_first_seen.first_index_day`, then re-runs the two days before
-it — offline clients ship completed-day rollups late, so a day keeps growing after it ends.
+`daily_dim_counts` and `machine_first_seen.first_index_day`, and comes back to it: again
+every six hours while it is yesterday, nightly for a week, and once more at 14 and at 31 days.
+A day is far from whole when it ends. The client uploads usage for completed days only
+(`src/telemetry/index.ts`), so a machine's counters for a day arrive with the first process it
+runs after that UTC day: the next morning for most, Monday for a Friday, later for a few, and
+never past the 30 days ingest accepts. Re-running the last three days, as this did until
+November 2026, left every day short of its machines and Fridays by about a quarter.
 It then **catches up** on any earlier day that saw activity but never got a rollup (a
 `machine_days` day with no `daily_machines` row), newest first, up to 31 a run. An outage
 heals in the hours after it ends instead of leaving a hole someone has to notice. Every write
@@ -110,10 +115,10 @@ unnested with `json_each`, one row per element. Before rolling up a day it folds
 (migration `0005`): the distinct machines of each trailing window (`window_machines`: 7, 14,
 30 and 90 days, with how many of them were seen on two or more days), and each cohort's
 retention curve and activation funnel (`cohort_retention`, `cohort_activation`). The windows
-are counted a 256th of the machine ids at a time, once per completed day; the cohorts are
-recounted nightly for two months (ingest takes events up to 30 days old, and one of those
-can still move a machine between cohorts or give it its first index run) and filled in once
-when found missing.
+are counted a 256th of the machine ids at a time, for the day that just ended and again each
+time that day is rolled up; the cohorts are recounted nightly for two months (ingest takes
+events up to 30 days old, and one of those can still move a machine between cohorts or give
+it its first index run) and filled in once when found missing.
 
 ### Why it asks for so little at a time
 

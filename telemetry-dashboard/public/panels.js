@@ -457,7 +457,7 @@ export const PANELS = [
   {
     id: 'daily-production-users',
     title: 'Daily machines',
-    note: 'Machines active each day, excluding CI runners. About one in six is seen on no other day.',
+    note: 'Machines active each day, excluding CI runners. The last week is still filling in: a day is uploaded the next time the tool runs.',
     span: 6,
     kind: 'chart',
     source: series('production_users'),

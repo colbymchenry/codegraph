@@ -205,8 +205,8 @@ with the npm package (excluded by the `files` allowlist):
   availability.
 - **Hourly cron (`src/rollup.ts`)** rolls each finished day into anonymous daily counts
   (`daily_machines`, `daily_event_counts`, `daily_dim_counts`) on its first run after
-  midnight UTC and re-runs the two days before it, since offline clients ship completed-day
-  rollups late; it also counts the distinct machines of each trailing window and each
+  midnight UTC and comes back to each day for a week, then at 14 and at 31 days, since a
+  client ships a day's usage only after that day is over, the next time it runs; it also counts the distinct machines of each trailing window and each
   cohort's retention and activation, so the dashboard never scans `machine_days`. The other
   runs of the day finish whatever an earlier one could not. Aggregation is `INSERT … SELECT
   … ON CONFLICT DO UPDATE` inside D1, a few statements at a time with a pause after each —

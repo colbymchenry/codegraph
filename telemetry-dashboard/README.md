@@ -63,6 +63,14 @@ The presets end on **today** (UTC — every event and rollup is keyed on the UTC
 Counted numbers stop at the cron's last day, normally yesterday, and the filter row says
 which day that is; the machine numbers name the day their window ends on.
 
+### Recent days are still filling in
+
+The client uploads usage for completed days only, so a machine's activity on a day reaches
+the database the next time the tool runs on it after that day (UTC): the next morning for
+most, Monday for a Friday. Yesterday reads low until then, and the cron counts each day
+again for a week, then at 14 and at 31 days. A dip at the right-hand edge of a daily chart
+is data that has not arrived, not a drop in use.
+
 ### Machines are not people
 
 A machine id is a random UUID in the home directory, so every fresh container, cloud

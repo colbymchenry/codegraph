@@ -84,8 +84,9 @@ jget() {
 
 day_ago() { node -e 'console.log(new Date(Date.now()-process.argv[1]*864e5).toISOString().slice(0,10))' "$1"; }
 
-# Inside the ingest clamp window (30 days) and outside the cron's 3-day lookback.
-DAY="$(day_ago 5)"
+# Inside the ingest clamp window (30 days) and not a day the cron rolls up again
+# (the last 7, and the ones 14 and 31 days back).
+DAY="$(day_ago 10)"
 RANGE="from=$DAY&to=$DAY"
 
 # ---------------------------------------------------------------------------
