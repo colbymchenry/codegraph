@@ -48,6 +48,9 @@ function isLowValueFile(filePath: string, generated?: ReadonlySet<string>): bool
 
 const SQLITE_PARAM_CHUNK_SIZE = 500;
 
+/** The outgoing edges past which a walk reads only those to the kinds it keeps (getOutgoingEdgesToKinds). */
+const WIDE_NODE_EDGES = 256;
+
 /**
  * How an import names a folder only through where it is written: `.`, or a
  * folder up to twelve levels above (`..`, `../..`, with or without the
@@ -483,6 +486,7 @@ export class QueryBuilder {
     deleteEdgesBySource?: SqliteStatement;
     deleteEdgesByTarget?: SqliteStatement;
     getEdgesBySource?: SqliteStatement;
+    hasEdgesPastBound?: SqliteStatement;
     getEdgesByTarget?: SqliteStatement;
     getDependentEdgesByTarget?: SqliteStatement;
     getUnresolvedFromNode?: SqliteStatement;
@@ -1209,10 +1213,16 @@ export class QueryBuilder {
    *
    * Cache-aware: ids already in the LRU cache are served from memory and
    * the SQL query only touches the misses.
+   *
+   * With `kinds`, only the nodes of those kinds: the rest are left in the
+   * database, never read into a row or a node. For a caller that would drop
+   * them anyway, as a walk over a declaration's members does with those of a
+   * kind it was not asked for.
    */
-  getNodesByIds(ids: readonly string[]): Map<string, Node> {
+  getNodesByIds(ids: readonly string[], kinds?: readonly NodeKind[]): Map<string, Node> {
     const out = new Map<string, Node>();
     if (ids.length === 0) return out;
+    const only = kinds && kinds.length > 0 ? kinds : undefined;
 
     // Serve cache hits first; build the miss list for SQL.
     const misses: string[] = [];
@@ -1222,7 +1232,7 @@ export class QueryBuilder {
         // LRU touch
         this.nodeCache.delete(id);
         this.nodeCache.set(id, cached);
-        out.set(id, cached);
+        if (!only || only.includes(cached.kind)) out.set(id, cached);
       } else {
         misses.push(id);
       }
@@ -1235,9 +1245,13 @@ export class QueryBuilder {
     for (let i = 0; i < misses.length; i += SQLITE_PARAM_CHUNK_SIZE) {
       const chunk = misses.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
       const placeholders = chunk.map(() => '?').join(',');
-      const rows = this.db
-        .prepare(`SELECT * FROM nodes WHERE id IN (${placeholders})`)
-        .all(...chunk) as NodeRow[];
+      const rows = (only
+        ? this.db
+          .prepare(`SELECT * FROM nodes WHERE id IN (${placeholders}) AND kind IN (${only.map(() => '?').join(',')})`)
+          .all(...chunk, ...only)
+        : this.db
+          .prepare(`SELECT * FROM nodes WHERE id IN (${placeholders})`)
+          .all(...chunk)) as NodeRow[];
       for (const row of rows) {
         const node = rowToNode(row);
         out.set(node.id, node);
@@ -2748,6 +2762,44 @@ export class QueryBuilder {
       this.stmts.deleteEdgesBySource = this.db.prepare('DELETE FROM edges WHERE source = ?');
     }
     this.stmts.deleteEdgesBySource.run(sourceId);
+  }
+
+  /**
+   * {@link getOutgoingEdges} for a walk that keeps only neighbours of
+   * `nodeKinds`: the same edges in the same order, without those that lead to
+   * a node of another kind when the node has more than
+   * {@link WIDE_NODE_EDGES} of them.
+   *
+   * A node's id begins with its kind (`field:9f3a…`, generateNodeId), and the
+   * edges of one source are indexed by target (idx_edges_identity), so the
+   * edges to the kinds asked for are a few stretches of that index and the
+   * rest are never read. A declaration with ten thousand members of a kind
+   * the walk was not asked for (the documented fields of a settings object,
+   * #3408; the properties of a generated model) cost 7 ms to read and as much
+   * again to turn into edges, for a walk that kept none of them.
+   *
+   * Below the bound the plain query is quicker than sixteen stretches of an
+   * index, and nearly every node is below it.
+   */
+  getOutgoingEdgesToKinds(sourceId: string, kinds: EdgeKind[] | undefined, nodeKinds: readonly NodeKind[]): Edge[] {
+    if (nodeKinds.length === 0) return this.getOutgoingEdges(sourceId, kinds);
+    if (!this.stmts.hasEdgesPastBound) {
+      this.stmts.hasEdgesPastBound = this.db.prepare(`SELECT 1 AS wide FROM edges WHERE source = ? LIMIT 1 OFFSET ${WIDE_NODE_EDGES}`);
+    }
+    if (this.stmts.hasEdgesPastBound.get(sourceId) === undefined) return this.getOutgoingEdges(sourceId, kinds);
+
+    let sql = 'SELECT * FROM edges WHERE source = ?';
+    const params: string[] = [sourceId];
+    if (kinds && kinds.length > 0) {
+      sql += ` AND kind IN (${kinds.map(() => '?').join(',')})`;
+      params.push(...kinds);
+    }
+    // `;` is the character after `:`, so each stretch is the ids that begin `kind:`.
+    sql += ` AND (${nodeKinds.map(() => '(target >= ? AND target < ?)').join(' OR ')})`;
+    for (const kind of nodeKinds) params.push(`${kind}:`, `${kind};`);
+    sql += ' ORDER BY kind, target, line, col';
+    const rows = this.edgeKindStmt(sql).all(...params) as EdgeRow[];
+    return rows.map(rowToEdge);
   }
 
   /**
