@@ -12,6 +12,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### New Features
+
+- Codex CLI can get CodeGraph context on your prompt, as Claude Code does. With Codex chosen, `codegraph install` offers a prompt hook: when you ask how something works, where it is or what a change affects, Codex is given the relevant code from your index before it picks its first tool. Codex runs a new hook only after you have reviewed it, so open Codex and type `/hooks` once after installing. Your other Codex hooks are kept, and `codegraph uninstall` removes only this one. Thanks @flipcyde101 for the request and a first implementation. (#3335)
 
 ## [1.6.6] - 2026-11-30
 

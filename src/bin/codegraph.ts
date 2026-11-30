@@ -1754,12 +1754,13 @@ program
 /**
  * codegraph prompt-hook  (hidden)
  *
- * A Claude Code `UserPromptSubmit` hook entry point. Reads `{prompt, cwd}` JSON
- * on stdin; for a structural/flow/impact prompt it runs `codegraph_explore` on
- * the indexed project and prints the result to stdout, which Claude injects into
- * the agent's context — so the agent's reflex grep/read has nothing left to find
- * and reliably uses CodeGraph (the adoption problem). Installed by the installer
- * into Claude's settings.json (opt-in, default-yes).
+ * A `UserPromptSubmit` hook entry point, for Claude Code and for Codex CLI
+ * (#3335): both pipe `{prompt, cwd, …}` JSON to the hook and add what it prints
+ * to the agent's context. For a structural/flow/impact prompt it runs
+ * `codegraph_explore` on the indexed project and prints the result to stdout —
+ * so the agent's reflex grep/read has nothing left to find and reliably uses
+ * CodeGraph (the adoption problem). Installed by the installer into Claude's
+ * settings.json or Codex's hooks.json (opt-in, default-yes).
  *
  * LOAD-BEARING: this must NEVER break the user's prompt. Every failure path —
  * kill-switch, non-structural prompt, no index, engine error — exits 0 with no
@@ -1767,7 +1768,7 @@ program
  */
 program
   .command('prompt-hook', { hidden: true })
-  .description('Claude UserPromptSubmit hook: inject CodeGraph context for structural prompts (reads {prompt,cwd} JSON on stdin)')
+  .description('UserPromptSubmit hook (Claude Code, Codex CLI): inject CodeGraph context for structural prompts (reads {prompt,cwd} JSON on stdin)')
   .action(async () => {
     try {
       // Kill-switch: lets a user disable the nudge without uninstalling /
