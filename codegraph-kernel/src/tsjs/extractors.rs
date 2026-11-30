@@ -7,7 +7,9 @@ use crate::textutil as util;
 use super::{
     body_of, is_builtin_type, is_data_member_name, is_host_global_root, is_literal_receiver, is_object_member_function,
     is_react_hoc, is_sfc_script_host, is_static_object_key, is_variable_type, is_vue_collection_name, Extra, Scope,
-    DataMemberHolder, Walker, OBJECT_DATA_MEMBER_MAX_DEPTH, OBJECT_DATA_MEMBER_VALUE_CHARS,
+    object_key_name_of, push_base36, push_indexed_member_name, DataMemberHolder, ObjectMemberList, Walker,
+    INIT_SIGNATURE_CHARS,
+    OBJECT_DATA_MEMBER_MAX_DEPTH, OBJECT_DATA_MEMBER_VALUE_CHARS,
 };
 use crate::buffers::edge_kind_index;
 use std::collections::HashSet;
@@ -1035,23 +1037,50 @@ impl<'t> Walker<'t> {
         at < marks.len() && (marks[at] as usize) < end
     }
 
-    /// extractObjectDataMembers: the documented data members of the literal a
-    /// module-scope owner is initialized with become `field` nodes, each with
-    /// the comment above it as its docstring. Only those: a node for every
-    /// member of a long literal multiplied the index of a project of plain
-    /// settings by seventeen (tree-sitter.ts, OBJECT_DATA_MEMBER_MAX_DEPTH).
-    /// Keys that read as names, no array rows. Nodes only; the calls written in
-    /// a member's value are extracted where they always were. A literal no
-    /// comment is written in is left at once, its members never visited.
+    /// extractObjectDataMembers: the data members of the literal a module-scope
+    /// owner is initialized with. A documented member becomes a `field` node,
+    /// with the comment above it as its docstring. Only those: a node for
+    /// every member of a long literal multiplied the index of a project of
+    /// plain settings by seventeen (tree-sitter.ts,
+    /// OBJECT_DATA_MEMBER_MAX_DEPTH). All of them are listed on the owner by
+    /// name (`objectMembers`, in the row's extraJson), which is what a search
+    /// by name reads. Keys that read as names, no array rows. Nodes and names
+    /// only; the calls written in a member's value are extracted where they
+    /// always were. A literal the owner's signature shows whole lists nothing
+    /// and one no comment is written in gets no nodes: with neither, its
+    /// members are never visited.
     fn extract_object_data_members(&mut self, value: Option<Node<'t>>, row: u32, kind: &'static str, name: &str) {
         let Some(literal) = self.object_literal_of(value) else { return };
-        if !self.owns_object_literals() || !self.may_hold_comment(literal.start_byte(), literal.end_byte()) {
+        let Some(value) = value else { return };
+        if !self.owns_object_literals() {
+            return;
+        }
+        let listed = self.longer_than_units(value, INIT_SIGNATURE_CHARS);
+        if !listed && !self.may_hold_comment(literal.start_byte(), literal.end_byte()) {
             return;
         }
         let rest = self.enter_owner(row, kind, name, false);
         let mut holders: Vec<DataMemberHolder<'t>> = Vec::new();
-        self.walk_object_data_members(literal, 1, &mut holders);
+        let mut list = listed.then(ObjectMemberList::default);
+        self.walk_object_data_members(literal, 1, &mut holders, &mut list);
         self.leave_owner(rest);
+        if let Some(list) = list.filter(|list| !list.names.is_empty()) {
+            // Both strings are of letters, digits and ` . _ $ { } # +`: nothing JSON escapes.
+            let extra = format!(r#"{{"objectMembers":{{"names":"{}","lines":"{}"}}}}"#, list.names, list.lines);
+            let extra_ref = self.arena.put(&extra);
+            self.tables.set_node_extra_json(row, extra_ref);
+        }
+    }
+
+    /// Whether `node`'s text is longer than `units` UTF-16 units, which is how
+    /// tree-sitter.ts measures it. The bytes settle it without a count unless
+    /// they are between one and three times as many.
+    fn longer_than_units(&self, node: Node<'t>, units: usize) -> bool {
+        let bytes = node.end_byte() - node.start_byte();
+        if bytes <= units {
+            return false;
+        }
+        bytes > units * 3 || util::utf16_len(self.text(node)) > units
     }
 
     /// `holders` are the members between the owner and `obj` that have no node
@@ -1059,35 +1088,61 @@ impl<'t> Walker<'t> {
     /// first documented member found under them gives them their nodes, in that
     /// order, and puts them on the stack; a branch with nothing documented in
     /// it leaves no node behind.
-    fn walk_object_data_members(&mut self, obj: Node<'t>, depth: usize, holders: &mut Vec<DataMemberHolder<'t>>) {
+    ///
+    /// `list` takes the name of every member, in source order, with `{` and
+    /// `}` around the members of a nested literal and `#` before one that has
+    /// a node; None when the owner lists none.
+    fn walk_object_data_members(
+        &mut self,
+        obj: Node<'t>,
+        depth: usize,
+        holders: &mut Vec<DataMemberHolder<'t>>,
+        list: &mut Option<ObjectMemberList>,
+    ) {
+        // A listed literal has every member visited, a hundred thousand of
+        // them in a table of data: each is asked for its kind once, for its key
+        // and value by the fields' ids, and nothing of it is copied.
+        let (key_field, value_field) = *self.pair_fields.get_or_init(|| {
+            let language = obj.language();
+            let id = |name: &str| language.field_id_for_name(name).map_or(0, std::num::NonZeroU16::get);
+            (id("key"), id("value"))
+        });
         let mut cursor = obj.walk();
         // Whether the named child before this one is a comment: what
         // prev_named_sibling would say, kept from the pass itself.
         let mut under_comment = false;
         for member in obj.named_children(&mut cursor) {
             let commented = under_comment;
-            under_comment = member.kind() == "comment";
-            if member.kind() != "pair" {
+            let member_kind = member.kind();
+            under_comment = member_kind == "comment";
+            if member_kind != "pair" {
                 continue;
             }
             // Neither a comment above it nor room for one inside it: a plain
-            // value, or a literal of them. Nothing here can have a node.
-            if !commented && !self.may_hold_comment(member.start_byte(), member.end_byte()) {
+            // value, or a literal of them. Nothing here can have a node, so
+            // where nothing is listed either it is left.
+            if list.is_none() && !commented && !self.may_hold_comment(member.start_byte(), member.end_byte()) {
                 continue;
             }
-            if self.owned_member_function(member).is_some() {
-                continue;
-            }
-            let Some(key) = member.child_by_field_name("key") else { continue };
+            let Some(key) = member.child_by_field_id(key_field) else { continue };
             if !matches!(key.kind(), "property_identifier" | "string") {
                 continue;
             }
-            let name = util::object_key_name(self.text(key));
-            if !is_data_member_name(&name) {
+            let value = member.child_by_field_id(value_field);
+            let value_kind = value.map_or("", |v| v.kind());
+            // A function member is the owner's `function` node already (owned_member_function).
+            if is_object_member_function(value_kind) {
                 continue;
             }
-            let value = member.child_by_field_name("value");
-            let nested = if depth < OBJECT_DATA_MEMBER_MAX_DEPTH { self.object_literal_of(value) } else { None };
+            let name = object_key_name_of(self.text(key));
+            if !is_data_member_name(name) {
+                continue;
+            }
+            let nested = if depth < OBJECT_DATA_MEMBER_MAX_DEPTH && matches!(value_kind, "object" | "object_expression" | "as_expression" | "satisfies_expression" | "parenthesized_expression") {
+                self.object_literal_of(value)
+            } else {
+                None
+            };
             // The comment above the member, never the one trailing the member before it.
             let docstring = if commented {
                 crate::docstring::preceding_docstring_skipping_trailing(member, self.src)
@@ -1128,28 +1183,75 @@ impl<'t> Walker<'t> {
                 };
                 held = self.create_node(
                     "field",
-                    &name,
+                    name,
                     member,
                     Extra { docstring, signature, not_value_target: true, ..Extra::default() },
                 );
             }
-            let Some(nested) = nested else { continue };
-            if !self.may_hold_comment(nested.start_byte(), nested.end_byte()) {
-                continue;
+            // Listed before what it holds, and marked below if it has a node
+            // or is given one by a documented member found under it. `before`
+            // is where the list stood, `named` where it stands with the name alone.
+            let before = list.as_ref().map(|l| l.names.len());
+            if let Some(list) = list.as_mut() {
+                Self::list_object_member(list, name, member);
             }
-            if let Some(field_row) = held {
-                self.stack.push(Scope { row: field_row, kind: "field", name: name.clone() });
-                let mut under: Vec<DataMemberHolder<'t>> = Vec::new();
-                self.walk_object_data_members(nested, depth + 1, &mut under);
-                self.stack.pop();
-            } else {
-                holders.push(DataMemberHolder { member, name, made: false });
-                self.walk_object_data_members(nested, depth + 1, holders);
-                if holders.pop().is_some_and(|holder| holder.made) {
-                    self.stack.pop();
+            let named = list.as_ref().map_or(0, |l| l.names.len());
+            let mut has_node = held.is_some();
+            if let Some(nested) = nested {
+                if list.is_some() || self.may_hold_comment(nested.start_byte(), nested.end_byte()) {
+                    if let Some(list) = list.as_mut() {
+                        list.push_token("{");
+                    }
+                    let inner = list.as_ref().map_or(0, |l| l.names.len());
+                    if let Some(field_row) = held {
+                        self.stack.push(Scope { row: field_row, kind: "field", name: name.to_string() });
+                        let mut under: Vec<DataMemberHolder<'t>> = Vec::new();
+                        self.walk_object_data_members(nested, depth + 1, &mut under, list);
+                        self.stack.pop();
+                    } else {
+                        holders.push(DataMemberHolder { member, name: name.to_string(), made: false });
+                        self.walk_object_data_members(nested, depth + 1, holders, list);
+                        if holders.pop().is_some_and(|holder| holder.made) {
+                            self.stack.pop();
+                            has_node = true;
+                        }
+                    }
+                    if let Some(list) = list.as_mut() {
+                        if list.names.len() == inner {
+                            list.names.truncate(named);
+                        } else {
+                            list.push_token("}");
+                        }
+                    }
+                }
+            }
+            if let (Some(list), Some(names_len)) = (list.as_mut(), before) {
+                if has_node {
+                    // The name starts after the space that follows what was there.
+                    list.names.insert(if names_len == 0 { 0 } else { names_len + 1 }, '#');
                 }
             }
         }
+    }
+
+    /// listObjectMember: add `member` to its owner's list, its name as the
+    /// index reads it and where it is.
+    fn list_object_member(list: &mut ObjectMemberList, name: &str, member: Node<'t>) {
+        if !list.names.is_empty() {
+            list.names.push(' ');
+        }
+        push_indexed_member_name(&mut list.names, name);
+        let line = member.start_position().row as u32 + 1;
+        let more = (member.end_position().row - member.start_position().row) as u32;
+        if !list.lines.is_empty() {
+            list.lines.push(' ');
+        }
+        push_base36(&mut list.lines, line - list.line);
+        if more > 0 {
+            list.lines.push('+');
+            push_base36(&mut list.lines, more);
+        }
+        list.line = line;
     }
 
     // --- owned object literals (#2300) ------------------------------------------------

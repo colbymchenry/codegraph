@@ -290,4 +290,59 @@ describe.skipIf(!kernelBuilt)('kernel and wasm extraction agree on files of some
     const python = `${repeat(N, (i) => `v${i} = h("ü😀${i}"); `, 'def h(x): return x\ns = "é😀日本"; ')}\n`;
     assertParity('long.py', python, 'python', N);
   });
+
+  it('TypeScript and JavaScript: the names an object literal lists for its members (#3408)', () => {
+    // Every member is listed by name on the constant, in one string, with a
+    // line for each in another: the two extractors write the same two strings.
+    // One of them reads a plain member from the source and asks the parser
+    // about the rest, so each shape here is one it must tell apart.
+    const member = (ts: boolean) => (i: number): string => {
+      switch (i % 12) {
+        case 0: return `  plainNumber${i}: ${i},\n`;
+        case 1: return `  'quoted_key_${i}': 'a string é😀',\n  "double${i}": \`a template\`,\n`;
+        case 2: return `  truthy${i}: true, falsy${i}: false, nothing${i}: null, negative${i}: -${i}, list${i}: [${i}, { inArray: 1 }],\n`;
+        // Words that begin like the three above and are names, and a name can begin a function.
+        case 3: return `  nullable${i}: nullish, truest${i}: trueValue, arrowOfNull${i}: nulls => nulls,\n`;
+        case 4: return `  nested${i}: {\n    innerOne${i}: 1,\n    innerTwo${i}: { deepest${i}: true },\n  },\n`;
+        case 5: return `  arrow${i}: () => ({ insideArrow: 1 }),\n  method${i}() { return { insideMethod: 1 }; },\n  fn${i}: function () { return 1; },\n  asyncArrow${i}: async (x${ts ? ': number' : ''}) => x,\n`;
+        case 6: return `  parenthesized${i}: ({ inParens${i}: 1 }),\n  called${i}: helper({ inCall: 1 }),\n  logical${i}: { inLogical: 1 } || spread,\n`;
+        case 7: return `  multi${i}: [\n    1,\n    2,\n  ],\n  text${i}: \`line one\nline two\`,\n`;
+        case 8: return `  'en-US-${i}': 1,\n  ${i}: 2,\n  [helper(${i})]: 3,\n  ...spread,\n  spread,\n`;
+        case 9: return `  spaced${i}   :   ${i},\n  tabbed${i}\t:\t'x',\n  newline${i}:\n    ${i},\n  noSpace${i}:${i},\n`;
+        // A comment directly after the colon, which is no mark a literal is searched for.
+        case 10: return `  afterColon${i}:// said here\n    ${i},\n  /** Documented. */\n  documented${i}: ${i},\n  trailing${i}: 1, // its own\n`;
+        default: return `  HTTPServerURL${i}: '', $dollar${i}: 1, _private${i}: 2, a${i}B: 3, wrapped${i}: { asConst${i}: 1 }${ts ? ' as const' : ''},\n`;
+      }
+    };
+    const head = (ts: boolean) => `function helper(x${ts ? ': unknown' : ''}) { return x; }\nconst spread = { a: 1 };\nconst nullish = null, trueValue = true;\n`;
+    const cases: Array<[string, Language, string]> = [
+      ['listed.ts', 'typescript', repeat(N, member(true), `${head(true)}export const TABLE = {\n`, '};\n')],
+      ['listed.js', 'javascript', repeat(N, member(false), `${head(false)}const TABLE = {\n`, '};\nmodule.exports = TABLE;\n')],
+      ['listed-crlf.ts', 'typescript', repeat(N, member(true), `${head(true)}export const TABLE = {\n`, '};\n').replace(/\n/g, '\r\n')],
+      ['listed-one-line.ts', 'typescript', repeat(N, (i) => `k${i}: ${i}, `, 'export const TABLE = { ', '};\n')],
+    ];
+    for (const [file, language, source] of cases) {
+      const result = assertParity(file, source, language, 2);
+      const list = result.nodes.find((n) => n.name === 'TABLE')!.objectMembers!;
+      const names = list.names.split(' ').filter((token) => token !== '{' && token !== '}');
+      // A line for each name, and the braces in pairs.
+      expect(list.lines.split(' '), file).toHaveLength(names.length);
+      expect(list.names.split(' ').filter((token) => token === '{'), file).toHaveLength(list.names.split(' ').filter((token) => token === '}').length);
+      if (file === 'listed-one-line.ts') {
+        expect(names, file).toHaveLength(N);
+        continue;
+      }
+      const has = (name: string) => names.includes(name);
+      // Of each twelve: 1, 2, 5, 2, 4, 0, 4 (with what the parentheses hold), 2, 0, 4, 3, 6.
+      expect(names, file).toHaveLength(N / 12 * 33);
+      for (const listed of ['plain.Number0', 'quoted_key_1', 'double1', 'truthy2', 'nothing2', 'list2', 'nullable3', 'truest3', 'nested4', 'inner.Two4', 'deepest4',
+        'parenthesized6', 'in.Parens6', 'called6', 'logical6', 'multi7', 'text7', 'spaced9', 'tabbed9', 'newline9', 'no.Space9', 'after.Colon10', '#documented10',
+        'trailing10', 'HTTP.Server.URL11', '$dollar11', '_private11', 'a11.B', 'wrapped11', 'as.Const11']) {
+        expect(has(listed), `${file}: ${listed}`).toBe(true);
+      }
+      for (const absent of ['arrow.Of.Null3', 'arrow5', 'method5', 'fn5', 'async.Arrow5', 'inside.Arrow', 'in.Call', 'in.Logical', 'in.Array', 'spread', 'en-US-8']) {
+        expect(has(absent), `${file}: ${absent}`).toBe(false);
+      }
+    }
+  });
 });
