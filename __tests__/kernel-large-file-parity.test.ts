@@ -218,6 +218,67 @@ describe.skipIf(!kernelBuilt)('kernel and wasm extraction agree on files of some
     }
   });
 
+  it('TypeScript and JavaScript: the documented data members of an object literal, flat, nested and wrapped', () => {
+    const member = (ts: boolean) => (i: number): string => {
+      switch (i % 8) {
+        // A comment with characters wider in bytes than in UTF-16 units.
+        case 0: return `  /** Step ${i}: wie lange, in ms. 日本語 😀 */\n  stepTimeout${i}: ${1000 + i},\n`;
+        // A comment trailing a member is that member's, not the next one's.
+        case 1: return `  plain${i}: ${i}, // trails its own member\n  after${i}: ${i},\n`;
+        // Line comments, a quoted key that reads as a name, a value longer than is shown.
+        case 2: return `  // a line comment\n  // of two lines\n  'quoted_${i}': 'é😀 ${'x'.repeat(70)}',\n`;
+        // A comment two members down gives the members that hold it their nodes.
+        case 3: return `  group${i}: {\n    inner: {\n      /** Deep ${i}. */\n      leaf${i}: [${i}, ${i}],\n      unmarked: ${i},\n    },\n    empty: {},\n  },\n`;
+        // A documented member that holds a literal, and a comment on a member's own line.
+        case 4: return `  /** A documented group. */\n  doc${i}: {\n    /** Under it. */\n    under${i}: ${i},\n    other: { /** Same line. */ sameLine${i}: 1 },\n  },\n`;
+        // Function members are the owner's functions, with or without a comment.
+        case 5: return `  /** A function. */\n  load${i}() { return helper(${i}); },\n  /** And another. */\n  arrow${i}: () => helper(${i}),\n`;
+        // Keys that do not read as names.
+        case 6: return `  /** A locale. */\n  'en-US-${i}': ${i},\n  /** A number. */\n  ${i}: ${i},\n  /** Computed. */\n  [helper(${i})]: 1,\n  /** Spread. */\n  ...spread,\n`;
+        // A call in a value stays the constant's.
+        default: return `  /** A call in the value. */\n  computed${i}: helper(${i})${ts ? ' as number' : ''},\n`;
+      }
+    };
+    // The cut of a shown value never splits a pair: sixty units would end between the two of 😀.
+    // (After a first member, so that the hundred characters the constant's own signature keeps end before it.)
+    const cut = `  first: 0,\n  /** Cut before the pair. */\n  cut: '${'y'.repeat(58)}😀 and more',\n`;
+    const head = (ts: boolean) => `function helper(x${ts ? ': number' : ''}) { return x; }\nconst spread = { a: 1 };\n`;
+    const cases: Array<[string, Language, string]> = [
+      ['big.ts', 'typescript', repeat(N, member(true), `${head(true)}export const SETTINGS = {\n${cut}`, '} as const;\n')],
+      ['big.js', 'javascript', repeat(N, member(false), `${head(false)}const SETTINGS = {\n${cut}`, '};\nmodule.exports = SETTINGS;\n')],
+      // As a Windows checkout has it.
+      ['crlf.ts', 'typescript', repeat(N, member(true), `${head(true)}export const SETTINGS = {\n${cut}`, '} as const;\n').replace(/\n/g, '\r\n')],
+      // Through parentheses and `satisfies`, and declared with `let`.
+      ['wrapped.ts', 'typescript', repeat(N, member(true), `${head(true)}export let SETTINGS = ({\n${cut}`, '} satisfies Record<string, unknown>);\n')],
+    ];
+    for (const [file, language, source] of cases) {
+      const result = assertParity(file, source, language, N);
+      const fields = result.nodes.filter((n) => n.kind === 'field');
+      const field = (qualifiedName: string) => {
+        const found = fields.filter((n) => n.qualifiedName === qualifiedName);
+        expect(found, `${file}: ${qualifiedName}`).toHaveLength(1);
+        return found[0]!;
+      };
+      // Of each eight: one, none, one, three, two, none, none, one. And the one at the head.
+      expect(fields, file).toHaveLength(N + 1);
+      expect(field('SETTINGS::cut').signature, file).toBe(`= '${'y'.repeat(58)}...`);
+      expect(field(`SETTINGS::stepTimeout${N - 8}`).docstring, file).toBe(`Step ${N - 8}: wie lange, in ms. 日本語 😀`);
+      expect(field(`SETTINGS::quoted_${N - 6}`), file).toMatchObject({ docstring: 'a line comment\nof two lines', signature: `= 'é😀 ${'x'.repeat(55)}...` });
+      expect(field(`SETTINGS::group${N - 5}::inner::leaf${N - 5}`).signature, file).toBe(`= [${N - 5}, ${N - 5}]`);
+      expect(field(`SETTINGS::group${N - 5}`).docstring ?? null, file).toBeNull();
+      expect(field(`SETTINGS::doc${N - 4}::under${N - 4}`).docstring, file).toBe('Under it.');
+      expect(field(`SETTINGS::computed${N - 1}`).signature, file).toBe(language === 'typescript' ? `= helper(${N - 1}) as number` : `= helper(${N - 1})`);
+      for (const absent of [`after${N - 7}`, `sameLine${N - 4}`, `unmarked`, `empty`, `en-US-${N - 2}`]) {
+        expect(fields.filter((n) => n.name === absent), `${file}: ${absent}`).toEqual([]);
+      }
+      // Each field stands on the line its key is on.
+      const lines = source.split('\n');
+      for (const n of [field(`SETTINGS::stepTimeout${N - 8}`), field(`SETTINGS::group${N - 5}::inner::leaf${N - 5}`)]) {
+        expect(lines[n.startLine - 1], `${file}: ${n.name}`).toContain(`${n.name}:`);
+      }
+    }
+  });
+
   it('a long line: every column counts UTF-16 units, past characters wider in bytes', () => {
     const head = 'var s="é😀日本";function h(x){return x}';
     const source = `${repeat(N, (i) => `function t${i}(n){var v=h("ü${i}");return t${i ? i - 1 : 0}(v)}`, head)}\n`;

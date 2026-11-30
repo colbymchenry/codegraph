@@ -502,6 +502,14 @@ export interface SearchOptions {
   /** Maximum results to return */
   limit?: number;
 
+  /**
+   * Only what the text index holds for the query: no scan of every name for a
+   * substring, and no nearest-name guess, when it holds nothing. For a caller
+   * that asks as a last resort and must not pay for a miss: those two read
+   * every name in the index, tens of milliseconds a word on a large one.
+   */
+  indexedTextOnly?: boolean;
+
   /** Offset for pagination */
   offset?: number;
 

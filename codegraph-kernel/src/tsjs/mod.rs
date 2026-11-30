@@ -153,6 +153,32 @@ fn is_static_object_key(kind: &str) -> bool {
     matches!(kind, "property_identifier" | "string" | "number")
 }
 
+/// OBJECT_DATA_MEMBER_* (tree-sitter.ts, #3408): how deep a named literal's
+/// data members are followed (a bound on the recursion, nothing a person
+/// writes), and how much of a member's value its signature shows.
+const OBJECT_DATA_MEMBER_MAX_DEPTH: usize = 32;
+const OBJECT_DATA_MEMBER_VALUE_CHARS: usize = 60;
+
+/// A member that holds the literal a documented member was found in, and has
+/// no node until one is (walk_object_data_members).
+struct DataMemberHolder<'t> {
+    member: Node<'t>,
+    name: String,
+    made: bool,
+}
+
+/// OBJECT_DATA_MEMBER_NAME (tree-sitter.ts, #3408): a key that reads as a name,
+/// `/^[A-Za-z_$][A-Za-z0-9_$]*$/` — `timeoutMs`, `'timeout_ms'`; not `'en-US'`,
+/// `'/checkout'` or `42`.
+fn is_data_member_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    match bytes.next() {
+        Some(b) if b.is_ascii_alphabetic() || b == b'_' || b == b'$' => {}
+        _ => return false,
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+}
+
 /// HOST_GLOBAL_ROOTS (tree-sitter.ts, #2300): `window.App = {…}` defines the
 /// global `App`. (`self` is usually `var self = this` in page code, not the global.)
 fn is_host_global_root(name: &str) -> bool {
@@ -225,6 +251,9 @@ pub struct Walker<'t> {
     object_path_owners: HashMap<u32, String>,
     /// ownsObjectLiterals: false for a generated or minified bundle (#2300).
     owns_objects: bool,
+    /// commentMarks (tree-sitter.ts, #3408): every byte offset where a comment
+    /// could begin, in order, read from the source the first time a literal asks.
+    comment_marks: std::cell::OnceCell<Vec<u32>>,
     /// The functions and classes each scope declares, by (scope row, name):
     /// what a `Ctor.prototype.m = function () {…}` or `Ctor.m = function () {…}`
     /// written in that scope hangs its method on (#2966). Mirrors
@@ -285,6 +314,7 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
         vue_store_file: None,
         object_path_owners: HashMap::new(),
         owns_objects: !util::is_generated_file(file_path) && !util::is_minified_content(file_path, source),
+        comment_marks: std::cell::OnceCell::new(),
         scope_declarations: HashMap::new(),
         exported_member_fn: None,
         later_exports: std::cell::OnceCell::new(),

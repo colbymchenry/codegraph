@@ -76,6 +76,7 @@ import { logDebug } from '../errors';
 import { stripCommentsForRegex } from './strip-comments';
 import { lexicalPathWithinRoot } from '../utils';
 import type { CrossFileNodes, ReExport } from './types';
+import { iterateWithoutObjectDataMembers, withoutObjectDataMembers } from './object-members';
 import { resurrectRefFromDroppedEdge } from './resurrect-ref';
 import { LRUCache } from './lru-cache';
 import { isTestPath } from '../search/query-utils';
@@ -1030,7 +1031,7 @@ export class ReferenceResolver {
       isIndexedFile: (filePath) => this.isIndexedFile(filePath),
       getNodesInFile: (filePath: string) => {
         if (!this.nodeCache.has(filePath)) {
-          this.nodeCache.set(filePath, this.queries.getNodesByFile(filePath));
+          this.nodeCache.set(filePath, withoutObjectDataMembers(this.queries.getNodesByFile(filePath)));
         }
         return this.nodeCache.get(filePath)!;
       },
@@ -1055,10 +1056,10 @@ export class ReferenceResolver {
           const asked = (this.namedLookups.get(filePath) ?? 0) + 1;
           if (asked <= NAMED_LOOKUPS_BEFORE_READ) {
             this.namedLookups.set(filePath, asked);
-            return this.queries.getNodesByFileAndName(filePath, name);
+            return withoutObjectDataMembers(this.queries.getNodesByFileAndName(filePath, name));
           }
           this.namedLookups.delete(filePath);
-          cached = this.queries.getNodesByFile(filePath);
+          cached = withoutObjectDataMembers(this.queries.getNodesByFile(filePath));
           this.nodeCache.set(filePath, cached);
         }
         let byName = this.namedInFile.get(cached);
@@ -1078,7 +1079,7 @@ export class ReferenceResolver {
       getNodesByName: (name: string) => {
         const cached = this.nameCache.get(name);
         if (cached !== undefined) return cached;
-        const result = this.queries.getNodesByName(name);
+        const result = withoutObjectDataMembers(this.queries.getNodesByName(name));
         this.nameCache.set(name, result);
         return result;
       },
@@ -1093,7 +1094,7 @@ export class ReferenceResolver {
         if (cached !== undefined) return cached;
         let candidates = this.nameCache.get(methodName);
         if (candidates === undefined) {
-          candidates = this.queries.getNodesByName(methodName);
+          candidates = withoutObjectDataMembers(this.queries.getNodesByName(methodName));
           this.nameCache.set(methodName, candidates);
         }
         const want = `${typeName}::${methodName}`;
@@ -1151,7 +1152,7 @@ export class ReferenceResolver {
       getNodesByQualifiedName: (qualifiedName: string) => {
         const cached = this.qualifiedNameCache.get(qualifiedName);
         if (cached !== undefined) return cached;
-        const result = this.queries.getNodesByQualifiedNameExact(qualifiedName);
+        const result = withoutObjectDataMembers(this.queries.getNodesByQualifiedNameExact(qualifiedName));
         this.qualifiedNameCache.set(qualifiedName, result);
         return result;
       },
@@ -1159,7 +1160,7 @@ export class ReferenceResolver {
       getNodesByKind: (kind: Node['kind']) => {
         const cached = this.nodesByKindCache.get(kind);
         if (cached !== undefined) return cached;
-        const result = this.queries.getNodesByKind(kind);
+        const result = withoutObjectDataMembers(this.queries.getNodesByKind(kind));
         this.nodesByKindCache.set(kind, result);
         return result;
       },
@@ -1168,7 +1169,8 @@ export class ReferenceResolver {
       // both the materialized array AND the per-kind cache retention are
       // O(nodes) memory (#1212). Per-ref resolvers keep the cached array
       // variant above.
-      iterateNodesByKind: (kind: Node['kind']) => this.queries.iterateNodesByKind(kind),
+      iterateNodesByKind: (kind: Node['kind']) =>
+        kind === 'field' ? iterateWithoutObjectDataMembers(this.queries.iterateNodesByKind(kind)) : this.queries.iterateNodesByKind(kind),
 
       fileExists: (filePath: string) => {
         // Check pre-built known files set first (O(1))
@@ -1250,7 +1252,7 @@ export class ReferenceResolver {
       getNodesByLowerName: (lowerName: string) => {
         const cached = this.lowerNameCache.get(lowerName);
         if (cached !== undefined) return cached;
-        const result = this.queries.getNodesByLowerName(lowerName);
+        const result = withoutObjectDataMembers(this.queries.getNodesByLowerName(lowerName));
         this.lowerNameCache.set(lowerName, result);
         return result;
       },
@@ -4848,7 +4850,7 @@ export class ReferenceResolver {
     const names = new Set<string>();
     const lowerNames = new Set<string>();
     if (files.length > 0) {
-      for (const n of this.queries.getNodesByFiles(files)) {
+      for (const n of withoutObjectDataMembers(this.queries.getNodesByFiles(files))) {
         names.add(n.name);
         lowerNames.add(n.name.toLowerCase());
       }
@@ -4947,7 +4949,7 @@ export class ReferenceResolver {
         if (n) names.add(n.name);
       }
       for (const name of names) {
-        if (!this.queries.getNodesByName(name).some((n) => !expressions.hiddenIds.has(n.id))) only.add(name);
+        if (!withoutObjectDataMembers(this.queries.getNodesByName(name)).some((n) => !expressions.hiddenIds.has(n.id))) only.add(name);
       }
     }
     this.classExpressionOnlyNameSet = only;
@@ -4992,7 +4994,7 @@ export class ReferenceResolver {
       return cut > 0 ? byKey.get(`${member.filePath}\0${member.qualifiedName.slice(0, cut)}`) : undefined;
     };
     if (files.size > 0) {
-      for (const n of this.queries.getNodesByFiles([...files])) {
+      for (const n of withoutObjectDataMembers(this.queries.getNodesByFiles([...files]))) {
         if ((n.kind === 'method' || n.kind === 'property' || n.kind === 'field') && ownerOf(n)) hiddenIds.add(n.id);
       }
     }
