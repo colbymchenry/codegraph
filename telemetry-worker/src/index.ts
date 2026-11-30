@@ -17,7 +17,15 @@
  *   and then deletes the rows behind it (rollup.ts)
  */
 
-import { handleAdminRollup, isAgentRun, isUpgradeRun, REINSTALL_KINDS, retentionDays, runScheduled } from './rollup';
+import {
+  handleAdminRollup,
+  isAgentRun,
+  isUpgradeRun,
+  pacing,
+  REINSTALL_KINDS,
+  retentionDays,
+  runScheduled,
+} from './rollup';
 
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_EVENTS_PER_BATCH = 100;
@@ -274,6 +282,22 @@ function foldUsage(events: StoredEvent[], receivedAt: string): UsageCounter[] {
 }
 
 /**
+ * What D1 says when it turns a database away for having done too much in the last
+ * ten seconds. It refuses before it runs anything, so the batch was not applied in
+ * part or in whole and can be sent again, the usage counters that add included.
+ * No other failure is retried: one that happened after the commit would add them twice.
+ */
+const OVERLOADED = /D1 DB is overloaded/i;
+/**
+ * How long a refused write waits before it is sent again. The write is off the
+ * response path (ctx.waitUntil), so the client is not kept, and the refusals last
+ * about as long as the ten-second window they are measured over. Without this,
+ * every upload that arrived while the database was turning work away was lost:
+ * 57 of them in the half minute after one night's rollup in November 2026.
+ */
+const WRITE_RETRY_WAITS_MS = [2_000, 9_000] as const;
+
+/**
  * Persist a sanitized batch: one `events` row per lifecycle event, usage counters
  * added into `usage_daily`, plus the machine×day and first-seen bookkeeping the
  * dashboard's retention/activation panels need. One D1 `batch()` = one implicit
@@ -388,7 +412,16 @@ async function writeToD1(
       );
     }
 
-    await env.DB.batch(stmts);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await env.DB.batch(stmts);
+        break;
+      } catch (err) {
+        const wait = WRITE_RETRY_WAITS_MS[attempt];
+        if (wait === undefined || !OVERLOADED.test(String(err))) throw err;
+        await pacing.sleep(wait);
+      }
+    }
   } catch (err) {
     console.error(JSON.stringify({ msg: 'd1 write failed', err: String(err), events: batch.length }));
   }

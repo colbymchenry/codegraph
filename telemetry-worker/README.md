@@ -158,6 +158,14 @@ dozen aggregations — seconds of scans back to back once the tables had grown, 
 ingest path writing beside it — and a refusal was taken as final. **From 2026-11-03 to the
 end of that month no run rolled up a day or reached its purge**, and the dashboard's own
 90-day view, which counted 10 million rows of `machine_days` per load, failed on every panel.
+A run watched on 2026-11-30 ended in seven seconds with every one of its 27 days and the
+purge refused as overloaded.
+
+The refusals reached the ingest path as well. An upload that arrived while the database was
+turning work away was dropped, and a client never sends twice: 57 of them in the half minute
+after that one run. The ingest path now sends a refused write again after 2 and after 9
+seconds. Only that refusal, which D1 makes before it runs anything; any other failure may
+have happened after the commit, and sending it again would add its usage counters twice.
 
 So every step is one statement or a batch of at most a handful, the run rests after each for
 twice the time the database spent on it, and a refusal D1 documents as retryable is waited

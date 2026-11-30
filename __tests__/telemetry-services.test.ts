@@ -1123,6 +1123,43 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
       ]);
     });
 
+    // While the database turns work away, every upload used to be dropped: the client
+    // never sends twice, so a refused write was a machine's day, or its install, gone.
+    it('sends a refused upload again, once the database has rested, and counts it once', async () => {
+      const OVERLOADED = 'D1_ERROR: D1 DB is overloaded. Too many resources consumed within a 10 second window.';
+      at('2026-10-03T12:00:00Z');
+      let refusals = 2;
+      d1.onBatch = () => {
+        if (refusals-- > 0) throw new Error(OVERLOADED);
+      };
+      expect(await post(M1, [install('2026-10-03T11:00:00Z'), usage('2026-10-02', 5)])).toBe(204);
+      d1.onBatch = null;
+      expect(pauses).toEqual([2_000, 9_000]);
+      expect(one('SELECT count(*) AS n FROM events WHERE machine_id = ?', M1)?.n).toBe(1);
+      // The counter adds, so a batch applied twice would read 10.
+      expect(one('SELECT count FROM usage_daily WHERE machine_id = ?', M1)).toEqual({ count: 5 });
+      expect(installedDay(M1)).toBe('2026-10-02');
+
+      // Refused a third time, it is given up on and logged with counts only.
+      refusals = 3;
+      d1.onBatch = () => {
+        if (refusals-- > 0) throw new Error(OVERLOADED);
+      };
+      expect(await post(M2, [install('2026-10-03T11:00:00Z')])).toBe(204);
+      expect(one('SELECT count(*) AS n FROM events WHERE machine_id = ?', M2)?.n).toBe(0);
+      expect(logged.some((line) => line.msg === 'd1 write failed' && line.events === 1)).toBe(true);
+
+      // Any other failure may have happened after the commit, and is not sent again.
+      let attempts = 0;
+      d1.onBatch = () => {
+        attempts++;
+        throw new Error('D1_ERROR: Network connection lost.');
+      };
+      expect(await post(M3, [install('2026-10-03T11:00:00Z')])).toBe(204);
+      d1.onBatch = null;
+      expect(attempts).toBe(1);
+    });
+
     it('stores that a machine reported from a container, for the day', async () => {
       at('2026-10-03T12:00:00Z');
       const container = (machine: string): unknown =>
