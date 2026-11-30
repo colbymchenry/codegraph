@@ -16,6 +16,11 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Codex CLI can get CodeGraph context on your prompt, as Claude Code does. With Codex chosen, `codegraph install` offers a prompt hook: when you ask how something works, where it is or what a change affects, Codex is given the relevant code from your index before it picks its first tool. Codex runs a new hook only after you have reviewed it, so open Codex and type `/hooks` once after installing. Your other Codex hooks are kept, and `codegraph uninstall` removes only this one. Thanks @flipcyde101 for the request and a first implementation. (#3335)
 
+### Fixes
+
+- The CodeGraph server's query workers now open the index read-only. They opened it for writing, so a worker that started while an index was being built or rebuilt could "repair" it part way through: rebuild the search table and put back indexes the build had set aside for speed. Repairs are the writer's job, and stay with it. (#3286)
+- When a tool call such as `codegraph_explore` is answered "busy" after 45 seconds, the message now says which it was: the call was still waiting for a free worker, or a worker had been running it all that time. It used to say "waited in the queue" for both, which sent people looking for traffic when the query itself was slow. The server's log (`.codegraph/daemon.log`) also gets one line for any call slower than 10 seconds, with how long it waited and how long it ran, and one when a call finishes after its caller stopped waiting. A tool's name is logged, never its arguments. Thanks @shenyiheyi for the report and the measurements. (#3286)
+
 ## [1.6.6] - 2026-11-30
 
 ### Highlights
