@@ -21,7 +21,14 @@
  *
  * `lines` holds one entry for each name: how many lines it starts after the
  * name before it (the first, its line), in base 36, then `+` and how many
- * lines it runs past its first when it runs past it.
+ * lines it runs past its first when it runs past it. A file's list takes its
+ * values in the order the walk comes to them, so a step can be back: `-2`.
+ *
+ * The owner is the declaration a literal initializes (`const SETTINGS = {…}`,
+ * `const useCart = defineStore('cart', {…})`, a class property), or the file
+ * for a value no declaration holds (`export default {…}`,
+ * `export default defineConfig({…})`, `module.exports = {…}`). A file keeps
+ * one list for all of those.
  *
  * Written by both extractors (tree-sitter.ts listObjectMember, the kernel's
  * tsjs/extractors.rs list_object_member), which must agree to the byte.

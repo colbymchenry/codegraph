@@ -208,6 +208,12 @@ interface UnresolvedRefRow {
  */
 export interface ObjectMemberScanBudget {
   chars: number;
+  /**
+   * How many lists may still be read from the database; OBJECT_MEMBER_SCAN_LISTS
+   * when not given. A word that is in the names of five thousand small lists
+   * costs a read of each, whatever their length.
+   */
+  rows?: number;
   lists?: Map<number, { lines: string; names: string; lower: string }>;
 }
 
@@ -2644,7 +2650,7 @@ export class QueryBuilder {
     const match = words.map((word, i) => (i === words.length - 1 ? `"${word}"*` : `"${word}"`)).join(' AND ');
     const results: SearchResult[] = [];
     let whole = 0;
-    if (budget.chars <= 0) return results;
+    if (budget.chars <= 0 || (budget.rows ?? 1) <= 0) return results;
     try {
       const rows = this.objectMemberRows().iterate(match) as IterableIterator<NodeRow & { member_list: number }>;
       for (const row of rows) {
@@ -2655,7 +2661,7 @@ export class QueryBuilder {
           if (member.match === 3) whole++;
           results.push({ node: this.memberNode(owner, member), score: member.match * (LISTED_MEMBER_WHOLE_NAME_SCORE / 3) });
         }
-        if (whole >= limit || budget.chars <= 0) break;
+        if (whole >= limit || budget.chars <= 0 || (budget.rows ?? 1) <= 0) break;
       }
     } catch {
       // The text index could not be read: no members, as for a search of nodes.
@@ -2683,7 +2689,7 @@ export class QueryBuilder {
       for (let b = a + 1; b < each.length; b++) pairs.push(`(${each[a]} AND ${each[b]})`);
     }
     const results: SearchResult[] = [];
-    if (budget.chars <= 0) return results;
+    if (budget.chars <= 0 || (budget.rows ?? 1) <= 0) return results;
     try {
       const rows = this.objectMemberRows().iterate(pairs.join(' OR ')) as IterableIterator<NodeRow & { member_list: number }>;
       for (const row of rows) {
@@ -2693,7 +2699,7 @@ export class QueryBuilder {
         for (const member of findListedMembersHoldingTwo(list.names, list.lines, words, limit, list.lower)) {
           results.push({ node: this.memberNode(owner, member), score: 20 + member.match * 10 });
         }
-        if (results.length >= limit || budget.chars <= 0) break;
+        if (results.length >= limit || budget.chars <= 0 || (budget.rows ?? 1) <= 0) break;
       }
     } catch {
       return [];
@@ -2752,6 +2758,7 @@ export class QueryBuilder {
     if (!row) return null;
     const list = { lines: row.lines, names: row.names, lower: row.names.toLowerCase() };
     budget.chars -= list.names.length;
+    budget.rows = (budget.rows ?? QueryBuilder.OBJECT_MEMBER_SCAN_LISTS) - 1;
     (budget.lists ??= new Map()).set(id, list);
     return list;
   }
@@ -2764,6 +2771,13 @@ export class QueryBuilder {
    * and the whole question then reads no more than one call may.
    */
   static readonly OBJECT_MEMBER_SCAN_CHARS = 4_000_000;
+
+  /**
+   * As many lists as one call, or one question, reads from the database. A
+   * name is in few lists and is found among them; a word that is in thousands
+   * (`id`, `name`) gets the closest members of the first of them.
+   */
+  static readonly OBJECT_MEMBER_SCAN_LISTS = 256;
 
   /**
    * Find nodes whose name contains a substring (LIKE-based).

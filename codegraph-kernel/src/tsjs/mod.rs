@@ -330,6 +330,9 @@ pub struct Walker<'t> {
     /// walk_object_data_members asks every member of every listed literal for
     /// both, and a lookup by name finds the id again each time.
     pair_fields: std::cell::OnceCell<(u16, u16)>,
+    /// fileMemberList (tree-sitter.ts): the members the file lists for the
+    /// values no declaration holds, written onto its row when the walk ends.
+    file_member_list: Option<ObjectMemberList>,
     /// The functions and classes each scope declares, by (scope row, name):
     /// what a `Ctor.prototype.m = function () {…}` or `Ctor.m = function () {…}`
     /// written in that scope hangs its method on (#2966). Mirrors
@@ -392,6 +395,7 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
         owns_objects: !util::is_generated_file(file_path) && !util::is_minified_content(file_path, source),
         comment_marks: std::cell::OnceCell::new(),
         pair_fields: std::cell::OnceCell::new(),
+        file_member_list: None,
         scope_declarations: HashMap::new(),
         exported_member_fn: None,
         later_exports: std::cell::OnceCell::new(),
@@ -432,6 +436,9 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
     // End-of-file passes, in the TS extract() order.
     w.flush_fn_ref_candidates();
     w.flush_value_refs(tree.root_node());
+    if let Some(list) = w.file_member_list.take().filter(|list| !list.names.is_empty()) {
+        w.set_object_members(0, &list);
+    }
     w.stack.pop();
 
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;

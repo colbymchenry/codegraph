@@ -291,6 +291,51 @@ describe.skipIf(!kernelBuilt)('kernel and wasm extraction agree on files of some
     assertParity('long.py', python, 'python', N);
   });
 
+  it('TypeScript and JavaScript: the names listed for what a module exports, assigns or hands to a call (#3408)', () => {
+    // The shapes a file of settings or of messages is written in, a few
+    // hundred of each in one file: the file keeps one list for the values no
+    // declaration holds, and both extractors must come to them in one order.
+    const M = 300;
+    const members = (prefix: string, i: number) => `  ${prefix}Plain${i}: ${i},\n  ${prefix}Nested${i}: { ${prefix}Inner${i}: 'x' },\n  /** Documented ${i}. */\n  ${prefix}Doc${i}: ${i},\n`;
+    const unit = (ts: boolean) => (i: number): string => {
+      switch (i % 6) {
+        case 0: return `exports.part${i} = {\n${members('exp', i)}};\n`;
+        case 1: return `module.exports.part${i} = {\n${members('mod', i)}};\n`;
+        case 2: return `window.App.part${i} = {\n${members('win', i)}};\nthis.skipped${i} = { skippedThis${i}: 1 };\n`;
+        case 3: return `const made${i} = make('n', {\n${members('call', i)}}, { second${i}: 1 });\nconst chained${i} = make({ chainedSkipped${i}: 1, long: '${'y'.repeat(100)}' }).build();\n`;
+        case 4: return `class Holder${i} {\n  static defaults = {\n  ${members('cls', i).replace(/\n  /g, '\n    ')}  };\n  plain${ts ? ': number' : ''} = ${i};\n}\n`;
+        default: return `function fn${i}() {\n  const local = {\n${members('loc', i)}  };\n  const api = { apiLong${i}: '${'z'.repeat(100)}', run() { return local; }, apiData${i}: ${i} };\n  return api;\n}\n`;
+      }
+    };
+    const head = "function make(...args) { return args; }\n";
+    const cases: Array<[string, Language, string]> = [
+      ['exported.js', 'javascript', repeat(M, unit(false), head, `module.exports = {\n${members('whole', 0)}};\n`)],
+      ['exported.ts', 'typescript', repeat(M, unit(true), head.replace('...args', '...args: unknown[]'), `export default defineConfig({\n${members('whole', 0)}});\n`)],
+      ['exported-crlf.ts', 'typescript', repeat(M, unit(true), head.replace('...args', '...args: unknown[]'), `export default {\n${members('whole', 0)}} satisfies object;\n`).replace(/\n/g, '\r\n')],
+    ];
+    for (const [file, language, source] of cases) {
+      const result = assertParity(file, source, language, M);
+      const fileList = result.nodes.find((n) => n.kind === 'file')!.objectMembers!;
+      const names = fileList.names.split(' ').filter((token) => token !== '{' && token !== '}');
+      expect(fileList.lines.split(' '), file).toHaveLength(names.length);
+      // Of each six units, three are the file's (four names each), and the last statement's four.
+      expect(names, file).toHaveLength(M / 6 * 3 * 4 + 4);
+      const has = (name: string) => names.includes(name);
+      for (const listed of ['exp.Plain0', 'exp.Nested0', 'exp.Inner0', '#exp.Doc0', 'mod.Plain1', 'win.Inner2', 'whole.Plain0', '#whole.Doc0']) expect(has(listed), `${file}: ${listed}`).toBe(true);
+      for (const absent of ['skipped.This2', 'call.Plain3', 'cls.Plain4', 'loc.Plain5', 'api.Data5']) expect(has(absent), `${file}: ${absent}`).toBe(false);
+      // The declaration, the class property and the local object that owns a function each keep their own.
+      const listOf = (qualifiedName: string) => result.nodes.find((n) => n.qualifiedName === qualifiedName)?.objectMembers?.names;
+      expect(listOf('made3'), file).toBe('call.Plain3 call.Nested3 { call.Inner3 } #call.Doc3 second3');
+      expect(listOf('chained3'), file).toBeUndefined();
+      expect(listOf('Holder4::defaults'), file).toBe('cls.Plain4 cls.Nested4 { cls.Inner4 } #cls.Doc4');
+      expect(listOf('fn5::api'), file).toBe('api.Long5 api.Data5');
+      // A documented member is a node: at file scope for the file's, under its owner for the rest.
+      const fieldNames = new Set(result.nodes.filter((n) => n.kind === 'field').map((n) => n.qualifiedName));
+      for (const field of ['expDoc0', 'modDoc1', 'winDoc2', 'made3::callDoc3', 'Holder4::defaults::clsDoc4', 'wholeDoc0']) expect(fieldNames.has(field), `${file}: ${field}`).toBe(true);
+      expect(fieldNames.has('locDoc5') || fieldNames.has('fn5::local::locDoc5'), file).toBe(false);
+    }
+  });
+
   it('TypeScript and JavaScript: the names an object literal lists for its members (#3408)', () => {
     // Every member is listed by name on the constant, in one string, with a
     // line for each in another: the two extractors write the same two strings.

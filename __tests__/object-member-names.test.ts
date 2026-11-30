@@ -167,6 +167,12 @@ describe('what is found in a list', () => {
     expect(findListedMembersHoldingTwo(names, lines, [['base'], ['url']], 0)).toEqual([]);
   });
 
+  it('a member whose line is a step back from the one before it, as a file\'s list can hold', () => {
+    // A file lists its values in the order they were come to: line 5, then 3, then 7 to 9.
+    expect(findListedMembers('late early last', '5 -2 4+2', ['early'], 5)).toEqual([{ name: 'early', path: [], startLine: 3, endLine: 3, match: 3, hasNode: false }]);
+    expect(findListedMembers('late early last', '5 -2 4+2', ['last'], 5)).toEqual([{ name: 'last', path: [], startLine: 7, endLine: 9, match: 3, hasNode: false }]);
+  });
+
   it('nothing, and no error, from a list whose two strings disagree', () => {
     expect(findListedMembers('a b c', '1', ['c'], 5)).toEqual([]);
     expect(findListedMembers('a b c', '', ['a'], 5)).toEqual([]);
