@@ -12,6 +12,15 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Highlights
+
+- **Codex CLI gets CodeGraph context on your prompt.** `codegraph install` now offers Codex the prompt hook Claude Code has: ask how something works or what a change affects, and Codex is handed the relevant code before it picks a tool. Open Codex and type `/hooks` once after installing to review it.
+- **Settings and translation keys can be found.** In JavaScript and TypeScript, a field of an object is found by its name, by a word of its name, or by the comment above it, and `codegraph_explore` answers with the lines around it. This holds for a `const`, a default export, `module.exports`, an object handed to a call such as `defineConfig({…})`, and a class property. These used to answer "No relevant code found" for code that was there.
+- **A setting is shown beside the code that uses it.** Ask `session idle` and you get the function and the `sessionIdleMinutes` setting, where you used to get the function alone.
+- **Quicker answers about very large classes and objects.** A question that lands on a class of 10,000 methods is answered in about a third of the time.
+- **A slow tool call says what it was doing.** A "busy" answer now tells you whether the call was waiting for a free worker or had been running the whole time, and the server's log records where a slow call's time went.
+- **Upgrading:** re-index your projects with `codegraph index` after this release. Fields become findable when a project's files are indexed again.
+
 ### New Features
 
 - Codex CLI can get CodeGraph context on your prompt, as Claude Code does. With Codex chosen, `codegraph install` offers a prompt hook: when you ask how something works, where it is or what a change affects, Codex is given the relevant code from your index before it picks its first tool. Codex runs a new hook only after you have reviewed it, so open Codex and type `/hooks` once after installing. Your other Codex hooks are kept, and `codegraph uninstall` removes only this one. Thanks @flipcyde101 for the request and a first implementation. (#3335)
