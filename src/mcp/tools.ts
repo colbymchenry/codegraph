@@ -4628,6 +4628,8 @@ export class ToolHandler {
     // `+page.svelte`), starving the very files the agent asked for.
     let pinnedFiles: string[] = [];
     let unresolvedPathSpans: string[] = [];
+    let ambiguousPathNote = '';
+    const ambiguousSpans = new Set<string>();
     let lineAnchors: QueryLineAnchor[] = [];
     let setAsideMatches: QuerySetAsideMatch[] = [];
     let matchQuery = query;
@@ -4645,12 +4647,22 @@ export class ToolHandler {
         if (extraction.pinnedFiles.length > 0 || extraction.unresolvedPathSpans.length > 0) {
           pinnedFiles = extraction.pinnedFiles;
           unresolvedPathSpans = extraction.unresolvedPathSpans;
+          ambiguousPathNote = (extraction.ambiguousPaths ?? []).map(({ span, files, remaining }) => {
+            ambiguousSpans.add(span);
+            const candidates = files.map((file) => "`" + file + "`").join(', ');
+            return ' Candidates for ' + "`" + span + "`" + ': ' + candidates
+              + (remaining > 0 ? ' and ' + remaining + ' more' : '') + '.';
+          }).join('');
           lineAnchors = extraction.lineAnchors;
           setAsideMatches = extraction.setAsideMatches;
           matchQuery = normalizeQuerySpelling(extraction.strippedQuery);
         }
       } catch { /* path pinning must never fail an explore call */ }
     }
+    const missingSpans = unresolvedPathSpans.filter((span) => !ambiguousSpans.has(span));
+    const pathNote = (missingSpans.length > 0
+      ? ' No indexed file uniquely matches ' + missingSpans.map((span) => "`" + span + "`").join(', ') + '.'
+      : '') + ambiguousPathNote;
     // A COBOL copybook the query names (`CVACT01Y`) names its FILE as surely as
     // `app/cpy/CVACT01Y.cpy` would (#2342), so it is pinned the same way: the
     // copybook's own source is admitted, ranked first and funded first. Looked
@@ -4868,10 +4880,10 @@ export class ToolHandler {
 
     if (subgraph.nodes.size === 0) {
       diag?.finishEmpty('no relevant code found — empty subgraph');
-      const missNote = unresolvedPathSpans.length > 0
-        ? ` (no indexed file uniquely matches ${unresolvedPathSpans.map((s) => `\`${s}\``).join(', ')})`
+      const missNote = missingSpans.length > 0
+        ? ` (no indexed file uniquely matches ${missingSpans.map((s) => `\`${s}\``).join(', ')})`
         : '';
-      let explanation = '\n\nExplore matches symbol/file names and indexed code words lexically, not by meaning.';
+      let explanation = ambiguousPathNote + '\n\nExplore matches symbol/file names and indexed code words lexically, not by meaning.';
       if (indexedNodeCount === 0) {
         explanation += '\nThis project has nothing indexed.';
       } else {
@@ -5969,9 +5981,7 @@ export class ToolHandler {
     const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
     const summaryReserve = `Found ${plural(subgraph.nodes.size, 'symbol')} across ${plural(fileGroups.size, 'file')}.`.length
       + (pinnedFiles.length > 0 ? ` ${plural(pinnedFiles.length, 'file')} pinned from the query.`.length : 0)
-      + (unresolvedPathSpans.length > 0
-        ? ` No indexed file uniquely matches ${unresolvedPathSpans.map((sp) => `\`${sp}\``).join(', ')}.`.length
-        : 0)
+      + pathNote.length
       + setAsideNote.length;
     const epilogueFloor = Math.max(
       EXPLORE_FALLBACK_NOTES.lost.complete.length, EXPLORE_FALLBACK_NOTES.lost.trimmed.length,
@@ -8321,9 +8331,7 @@ export class ToolHandler {
     if (pinnedShown > 0) {
       summaryLine += ` ${pinnedShown} file${pinnedShown === 1 ? '' : 's'} pinned from the query.`;
     }
-    if (unresolvedPathSpans.length > 0) {
-      summaryLine += ` No indexed file uniquely matches ${unresolvedPathSpans.map((s) => `\`${s}\``).join(', ')}.`;
-    }
+    summaryLine += pathNote;
     summaryLine += setAsideNote;
     finalText = finalText.replace(SUMMARY_SENTINEL, summaryLine);
 

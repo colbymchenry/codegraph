@@ -30,6 +30,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- Explore lists candidate paths when too many indexed files share the requested name.
+
 #### Setup and the CLI
 
 - A development build no longer sends telemetry. CodeGraph run from a source checkout (a clone of this repository) recorded and sent usage like a release, and each run in a fresh home folder, such as a test sandbox or an agent's scratch directory, was counted as a machine never seen before. `codegraph telemetry status` says "development build" there, and `CODEGRAPH_TELEMETRY=1` switches one on to test telemetry itself. The npm package and the release bundles are unchanged.
