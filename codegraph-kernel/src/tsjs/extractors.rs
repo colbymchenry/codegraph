@@ -5,9 +5,9 @@
 
 use crate::textutil as util;
 use super::{
-    body_of, is_builtin_type, is_host_global_root, is_literal_receiver, is_object_member_function,
+    body_of, is_builtin_type, is_data_member_name, is_host_global_root, is_literal_receiver, is_object_member_function,
     is_react_hoc, is_sfc_script_host, is_static_object_key, is_variable_type, is_vue_collection_name, Extra, Scope,
-    Walker,
+    DataMemberHolder, Walker, OBJECT_DATA_MEMBER_MAX_DEPTH, OBJECT_DATA_MEMBER_VALUE_CHARS,
 };
 use crate::buffers::edge_kind_index;
 use std::collections::HashSet;
@@ -861,6 +861,8 @@ impl<'t> Walker<'t> {
             );
             if let Some(row) = var_row {
                 self.extract_variable_type_annotation(child, row);
+                // The literal's documented data members, as nodes of their own (#3408).
+                self.extract_object_data_members(value, row, kind, &name);
             }
 
             // A named object literal owns its function members, exported or
@@ -974,6 +976,179 @@ impl<'t> Walker<'t> {
                     ..Extra::default()
                 },
             );
+        }
+    }
+
+    // --- a named object literal's data members (#3408) ----------------------------------
+
+    /// objectLiteralOf: the object literal `value` is, through `as const`,
+    /// `satisfies T` and parentheses.
+    fn object_literal_of(&self, value: Option<Node<'t>>) -> Option<Node<'t>> {
+        let mut node = value?;
+        while matches!(node.kind(), "as_expression" | "satisfies_expression" | "parenthesized_expression") {
+            let mut cursor = node.walk();
+            let inner = node.named_children(&mut cursor).find(|child| child.kind() != "comment");
+            node = inner?;
+        }
+        matches!(node.kind(), "object" | "object_expression").then_some(node)
+    }
+
+    /// commentMarks: every byte offset in the source where a comment could
+    /// begin, each `//` and `/*`, in order; read once for the file. A stretch of
+    /// source with none holds no comment, so a literal of plain values is told
+    /// from one somebody documented without visiting a member. More than the
+    /// comments (`'a//b'` in a string is one), never fewer. The `//` of
+    /// `https://` is left out: no comment that documents a member follows a `:`
+    /// directly, and a table of URLs is the commonest literal with a `//`.
+    fn comment_marks(&self) -> &[u32] {
+        self.comment_marks.get_or_init(|| {
+            let src = self.src;
+            let bytes = src.as_bytes();
+            let mut marks = Vec::new();
+            let mut from = 0usize;
+            // `/`, `*` and `:` are single bytes that no longer character holds,
+            // so every `from` is a character boundary.
+            while let Some(found) = src[from..].find('/') {
+                let at = from + found;
+                match bytes.get(at + 1) {
+                    Some(b'*') => {
+                        marks.push(at as u32);
+                        from = at + 2;
+                    }
+                    Some(b'/') => {
+                        if at == 0 || bytes[at - 1] != b':' {
+                            marks.push(at as u32);
+                        }
+                        from = at + 2;
+                    }
+                    _ => from = at + 1,
+                }
+            }
+            marks
+        })
+    }
+
+    /// mayHoldComment: whether a comment could begin in `[start, end)`.
+    fn may_hold_comment(&self, start: usize, end: usize) -> bool {
+        let marks = self.comment_marks();
+        let at = marks.partition_point(|&mark| (mark as usize) < start);
+        at < marks.len() && (marks[at] as usize) < end
+    }
+
+    /// extractObjectDataMembers: the documented data members of the literal a
+    /// module-scope owner is initialized with become `field` nodes, each with
+    /// the comment above it as its docstring. Only those: a node for every
+    /// member of a long literal multiplied the index of a project of plain
+    /// settings by seventeen (tree-sitter.ts, OBJECT_DATA_MEMBER_MAX_DEPTH).
+    /// Keys that read as names, no array rows. Nodes only; the calls written in
+    /// a member's value are extracted where they always were. A literal no
+    /// comment is written in is left at once, its members never visited.
+    fn extract_object_data_members(&mut self, value: Option<Node<'t>>, row: u32, kind: &'static str, name: &str) {
+        let Some(literal) = self.object_literal_of(value) else { return };
+        if !self.owns_object_literals() || !self.may_hold_comment(literal.start_byte(), literal.end_byte()) {
+            return;
+        }
+        let rest = self.enter_owner(row, kind, name, false);
+        let mut holders: Vec<DataMemberHolder<'t>> = Vec::new();
+        self.walk_object_data_members(literal, 1, &mut holders);
+        self.leave_owner(rest);
+    }
+
+    /// `holders` are the members between the owner and `obj` that have no node
+    /// yet, outermost first: each holds the literal the next is written in. The
+    /// first documented member found under them gives them their nodes, in that
+    /// order, and puts them on the stack; a branch with nothing documented in
+    /// it leaves no node behind.
+    fn walk_object_data_members(&mut self, obj: Node<'t>, depth: usize, holders: &mut Vec<DataMemberHolder<'t>>) {
+        let mut cursor = obj.walk();
+        // Whether the named child before this one is a comment: what
+        // prev_named_sibling would say, kept from the pass itself.
+        let mut under_comment = false;
+        for member in obj.named_children(&mut cursor) {
+            let commented = under_comment;
+            under_comment = member.kind() == "comment";
+            if member.kind() != "pair" {
+                continue;
+            }
+            // Neither a comment above it nor room for one inside it: a plain
+            // value, or a literal of them. Nothing here can have a node.
+            if !commented && !self.may_hold_comment(member.start_byte(), member.end_byte()) {
+                continue;
+            }
+            if self.owned_member_function(member).is_some() {
+                continue;
+            }
+            let Some(key) = member.child_by_field_name("key") else { continue };
+            if !matches!(key.kind(), "property_identifier" | "string") {
+                continue;
+            }
+            let name = util::object_key_name(self.text(key));
+            if !is_data_member_name(&name) {
+                continue;
+            }
+            let value = member.child_by_field_name("value");
+            let nested = if depth < OBJECT_DATA_MEMBER_MAX_DEPTH { self.object_literal_of(value) } else { None };
+            // The comment above the member, never the one trailing the member before it.
+            let docstring = if commented {
+                crate::docstring::preceding_docstring_skipping_trailing(member, self.src)
+            } else {
+                None
+            };
+            let mut held: Option<u32> = None;
+            if docstring.as_deref().is_some_and(|d| !d.is_empty()) {
+                for holder in holders.iter_mut() {
+                    if holder.made {
+                        continue;
+                    }
+                    let made = self.create_node(
+                        "field",
+                        &holder.name,
+                        holder.member,
+                        Extra { not_value_target: true, ..Extra::default() },
+                    );
+                    if let Some(holder_row) = made {
+                        self.stack.push(Scope { row: holder_row, kind: "field", name: holder.name.clone() });
+                    }
+                    holder.made = made.is_some();
+                }
+                let signature = match (nested, value) {
+                    (None, Some(v)) => {
+                        // Only the start of the value is read: a member can hold a megabyte of rows.
+                        let text = self.text(v);
+                        let (shown, truncated) = util::slice_utf16(text, OBJECT_DATA_MEMBER_VALUE_CHARS);
+                        if text.is_empty() {
+                            None
+                        } else if truncated {
+                            Some(format!("= {shown}..."))
+                        } else {
+                            Some(format!("= {shown}"))
+                        }
+                    }
+                    _ => None,
+                };
+                held = self.create_node(
+                    "field",
+                    &name,
+                    member,
+                    Extra { docstring, signature, not_value_target: true, ..Extra::default() },
+                );
+            }
+            let Some(nested) = nested else { continue };
+            if !self.may_hold_comment(nested.start_byte(), nested.end_byte()) {
+                continue;
+            }
+            if let Some(field_row) = held {
+                self.stack.push(Scope { row: field_row, kind: "field", name: name.clone() });
+                let mut under: Vec<DataMemberHolder<'t>> = Vec::new();
+                self.walk_object_data_members(nested, depth + 1, &mut under);
+                self.stack.pop();
+            } else {
+                holders.push(DataMemberHolder { member, name, made: false });
+                self.walk_object_data_members(nested, depth + 1, holders);
+                if holders.pop().is_some_and(|holder| holder.made) {
+                    self.stack.pop();
+                }
+            }
         }
     }
 

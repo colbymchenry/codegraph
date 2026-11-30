@@ -23,6 +23,7 @@ import { parseQuery, boundedEditDistance, type ParsedQuery } from '../search/que
 import { isGeneratedFile } from '../extraction/generated-detection';
 import { splitIdentifierSegments } from '../search/identifier-segments';
 import { isModuleKey, referenceNameTail, MEMBER_TAIL_SQL, MODULE_PARKED_SQL } from './reference-tail';
+import { OBJECT_DATA_MEMBER_SQL } from '../resolution/object-members';
 import { ParameterFlowQueries } from './parameter-flow-queries';
 import { NAME_SUBSTRING_KINDS, buildNameSubstringIndex, searchNameSubstring, type NameSubstringIndex, type ScanOrder } from './name-substring-index';
 
@@ -1929,7 +1930,7 @@ export class QueryBuilder {
       : this.searchAllByFilters({ kinds, languages, limit: limit * 5, offset }, filters);
 
     // If no FTS results, try LIKE-based substring search
-    if (results.length === 0 && text.length >= 2) {
+    if (results.length === 0 && text.length >= 2 && !options.indexedTextOnly) {
       results = this.searchNodesLike(text, { kinds, languages, limit, offset }, filters);
     }
 
@@ -1937,7 +1938,7 @@ export class QueryBuilder {
     // a tight Levenshtein distance. Only fires when both FTS and LIKE
     // returned nothing AND there's a text portion long enough to be
     // worth fuzzing (1-char queries would match too much).
-    if (results.length === 0 && text.length >= 3) {
+    if (results.length === 0 && text.length >= 3 && !options.indexedTextOnly) {
       results = this.searchNodesFuzzy(text, { kinds, languages, limit }, filters);
     }
 
@@ -5847,6 +5848,10 @@ export class QueryBuilder {
    * definition genuinely appeared or vanished and every reference to that name
    * repo-wide may now bind elsewhere. Keying by file makes each definition its
    * own fact, so the move is seen as one removal plus one addition.
+   *
+   * Without an object literal's data members (#3408): no reference binds to
+   * one, so a comment written above a field named `id` must not send every
+   * reference to an `id` in the project back to be resolved.
    */
   getNodeNamePairsByFiles(filePaths: string[]): Set<string> {
     const pairs = new Set<string>();
@@ -5856,7 +5861,7 @@ export class QueryBuilder {
       const placeholders = chunk.map(() => '?').join(',');
       const rows = this.db
         .prepare(`SELECT file_path, name, SUM(language = 'python' AND kind IN ('function', 'method')) AS python_defs
-                    FROM nodes WHERE file_path IN (${placeholders}) GROUP BY file_path, name`)
+                    FROM nodes WHERE file_path IN (${placeholders}) AND NOT ${OBJECT_DATA_MEMBER_SQL} GROUP BY file_path, name`)
         .all(...chunk) as Array<{ file_path: string; name: string; python_defs: number }>;
       // NUL-joined: a path or a symbol name can contain a space, never a NUL.
       // A Python name a file defines more than once (typing.overload stubs and

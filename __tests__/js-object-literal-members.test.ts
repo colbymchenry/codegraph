@@ -18,6 +18,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src';
 import { getKernel, resetKernelForTests } from '../src/extraction/kernel';
+import { buildDeadCodeReport } from '../src/graph/dead-code';
 
 const kernelBuilt = fs.existsSync(path.join(__dirname, '../codegraph-kernel/prebuilds',
   `${process.platform}-${process.arch}`, 'codegraph-kernel.node'));
@@ -66,6 +67,460 @@ describe.each(['native', 'wasm'].filter((backend) => backend === 'wasm' || kerne
       .sort();
   const callers = (g: CodeGraph, qn: string, file?: string) => calls(g, node(g, qn, file).id, 'in');
   const callees = (g: CodeGraph, qn: string, file?: string) => calls(g, node(g, qn, file).id, 'out');
+
+  describe('documented data members of a named literal (#3408)', () => {
+    /** The data-member nodes of a file, in source order. */
+    const members = (g: CodeGraph, file: string) =>
+      g.getNodesInFile(file).filter((n) => n.kind === 'field')
+        .sort((a, b) => a.startLine - b.startLine || a.startColumn - b.startColumn);
+    const names = (g: CodeGraph, file: string) => members(g, file).map((n) => n.qualifiedName);
+    const padding = (count: number) => Array.from({ length: count }, (_, i) => `  padding${i}: ${i},`);
+
+    it('finds the issue\'s member by its comment and by its name, past the owner\'s signature', async () => {
+      const g = await index({
+        'a.ts': [
+          'export const LONG_CFG = {',
+          '  alphaField: 1,', '  betaField: 2,', '  gammaField: 3,', '  deltaField: 4,', '  epsilonField: 5,', '  zetaField: 6,',
+          '  /** zzdeeptoken 深在对象字面量里 */',
+          '  omegaField: 7,',
+          '} as const;',
+        ].join('\n'),
+      });
+      const omega = node(g, 'LONG_CFG::omegaField');
+      expect(omega).toMatchObject({ kind: 'field', name: 'omegaField', startLine: 9, signature: '= 7' });
+      expect(omega.docstring).toBe('zzdeeptoken 深在对象字面量里');
+      for (const query of ['zzdeeptoken', 'omegaField', '深在对象字面量里']) {
+        expect(g.searchNodes(query).map(({ node: n }) => n.qualifiedName), query).toContain('LONG_CFG::omegaField');
+      }
+      // Explore reaches it by its comment, though members are not what it looks for first.
+      expect((await g.findRelevantContext('zzdeeptoken')).nodes.has(omega.id)).toBe(true);
+      expect((await g.findRelevantContext('深在对象字面量里')).nodes.has(omega.id)).toBe(true);
+      // Only the member someone wrote a comment for, and the owner keeps its short signature.
+      expect(names(g, 'a.ts')).toEqual(['LONG_CFG::omegaField']);
+      expect(node(g, 'LONG_CFG').signature!.length).toBeLessThanOrEqual(105);
+    });
+
+    it('gives a node to a commented member only, however long the literal', async () => {
+      const g = await index({
+        'plain.ts': [
+          'export const SHORT_CFG = {',
+          '  /** zzshallowtoken */',
+          '  alphaField: 1,',
+          '  betaField: 2,',
+          '} as const;',
+          'export const PLAIN = { one: 1, two: 2 };',
+          'export const LONG_PLAIN = {',
+          ...padding(300),
+          '};',
+        ].join('\n'),
+      });
+      expect(names(g, 'plain.ts')).toEqual(['SHORT_CFG::alphaField']);
+      expect(node(g, 'SHORT_CFG::alphaField').docstring).toBe('zzshallowtoken');
+    });
+
+    it('keeps a nested member\'s whole path, giving a node to what holds it only when something under it has one', async () => {
+      const g = await index({
+        'settings.ts': [
+          'export const SETTINGS = {',
+          '  featureFlags: {',
+          '    /** Show the new billing page. */',
+          '    billingRedesignEnabled: false,',
+          '    limits: {',
+          '      burst: {',
+          '        /** How many at once. */',
+          '        size: 5,',
+          '        other: 1,',
+          '      },',
+          '    },',
+          '    /** Second of its level, under the holder the first one made. */',
+          '    searchV2Enabled: true,',
+          '  },',
+          '  plainGroup: { nothing: { documented: 1 } },',
+          '  /** A commented member that holds a literal. */',
+          '  retry: {',
+          '    /** Attempts before giving up. */',
+          '    attempts: 3,',
+          '    delayMs: 200,',
+          '  },',
+          '};',
+        ].join('\n'),
+      });
+      expect(names(g, 'settings.ts')).toEqual([
+        'SETTINGS::featureFlags',
+        'SETTINGS::featureFlags::billingRedesignEnabled',
+        'SETTINGS::featureFlags::limits',
+        'SETTINGS::featureFlags::limits::burst',
+        'SETTINGS::featureFlags::limits::burst::size',
+        'SETTINGS::featureFlags::searchV2Enabled',
+        'SETTINGS::retry',
+        'SETTINGS::retry::attempts',
+      ]);
+      expect(node(g, 'SETTINGS::featureFlags::billingRedesignEnabled').docstring).toBe('Show the new billing page.');
+      // A holder has no comment and no value of its own to show; a member with a value shows it.
+      expect(node(g, 'SETTINGS::featureFlags')).toMatchObject({ kind: 'field', startLine: 2 });
+      expect(node(g, 'SETTINGS::featureFlags').docstring ?? null).toBeNull();
+      expect(node(g, 'SETTINGS::featureFlags').signature ?? null).toBeNull();
+      expect(node(g, 'SETTINGS::retry').docstring).toBe('A commented member that holds a literal.');
+      expect(node(g, 'SETTINGS::featureFlags::limits::burst::size').signature).toBe('= 5');
+      // Each node is contained by the one above it.
+      const parentOf = (qn: string) => g.getIncomingEdges(node(g, qn).id).filter((e) => e.kind === 'contains').map((e) => g.getNode(e.source)!.qualifiedName);
+      expect(parentOf('SETTINGS::featureFlags::limits::burst::size')).toEqual(['SETTINGS::featureFlags::limits::burst']);
+      expect(parentOf('SETTINGS::featureFlags::searchV2Enabled')).toEqual(['SETTINGS::featureFlags']);
+      expect(parentOf('SETTINGS::featureFlags')).toEqual(['SETTINGS']);
+    });
+
+    it('follows a literal nested deep, and every commented member of a long one', async () => {
+      const levels = 20;
+      const deep = [
+        'export const DEEP = {',
+        ...Array.from({ length: levels }, (_, i) => `${'  '.repeat(i + 1)}level${i}: {`),
+        `${'  '.repeat(levels + 1)}/** zzbottom */`,
+        `${'  '.repeat(levels + 1)}bottom: 1,`,
+        ...Array.from({ length: levels }, (_, i) => `${'  '.repeat(levels - i)}},`),
+        '};',
+      ].join('\n');
+      const many = ['export const MANY = {', ...Array.from({ length: 600 }, (_, i) => `  /** Step ${i}. */\n  step${i}: ${i},`), '};'].join('\n');
+      const g = await index({ 'deep.ts': deep, 'many.ts': many });
+      const path20 = Array.from({ length: levels }, (_, i) => `level${i}`).join('::');
+      expect(node(g, `DEEP::${path20}::bottom`).docstring).toBe('zzbottom');
+      expect(names(g, 'deep.ts')).toHaveLength(levels + 1);
+      // No count is too many: each is a comment somebody wrote.
+      const all = names(g, 'many.ts');
+      expect(all).toHaveLength(600);
+      expect([all[0], all[599]]).toEqual(['MANY::step0', 'MANY::step599']);
+      expect(node(g, 'MANY::step599').docstring).toBe('Step 599.');
+    });
+
+    it('reads a literal through `as const`, `satisfies` and parentheses', async () => {
+      const g = await index({
+        'wrapped.ts': [
+          'type T = Record<string, number>;',
+          'export const A = {', '  /** zzaswrapped */', '  one: 1,', '} as const;',
+          'export const B = {', '  /** zzsatisfies */', '  two: 2,', '} satisfies T;',
+          'export const C = ({', '  /** zzparens */', '  three: 3,', '});',
+          'export const D = ({', '  /** zzboth */', '  four: 4,', '} as const) satisfies T;',
+          'let E = {', '  // zzlinecomment', '  five: 5,', '};',
+        ].join('\n'),
+        'plain.js': ['var F = {', '  /** zzjavascript */', '  six: 6,', '};', 'module.exports = F;'].join('\n'),
+      });
+      expect(names(g, 'wrapped.ts')).toEqual(['A::one', 'B::two', 'C::three', 'D::four', 'E::five']);
+      expect(node(g, 'E::five').docstring).toBe('zzlinecomment');
+      expect(names(g, 'plain.js')).toEqual(['F::six']);
+    });
+
+    it('takes only keys that read as names, and never a function member, a row of an array or a local', async () => {
+      const doc = (line: string) => [`  /** zzdoc for ${line.trim().slice(0, 12).replace(/[^A-Za-z]/g, '')} */`, line];
+      const g = await index({
+        'keys.ts': [
+          'const other = { z: 1 };',
+          'export const TABLE = {',
+          ...doc("  'snake_case_key': 1,"),
+          ...doc("  'en-US': 2,"),
+          ...doc("  '/checkout': 3,"),
+          ...doc('  42: 4,'),
+          ...doc('  [other.z]: 5,'),
+          ...doc('  ...other,'),
+          ...doc('  other,'),
+          ...doc('  handler() { return 1; },'),
+          ...doc('  arrow: () => 2,'),
+          "  rows: [",
+          "    /** zzrowdoc */",
+          "    { pathInRow: '/', /** zzinrow */ nameInRow: 'home' },",
+          "  ],",
+          ...doc('  $dollar: 6,'),
+          '};',
+          'export function local() {',
+          '  const INNER = {',
+          '    /** zzlocaltoken */',
+          '    innerField: 1,',
+          '  };',
+          '  return INNER;',
+          '}',
+        ].join('\n'),
+      });
+      expect(names(g, 'keys.ts')).toEqual(['TABLE::snake_case_key', 'TABLE::$dollar']);
+      // The function members are the function nodes they always were (#2300), and nothing else.
+      expect(node(g, 'TABLE::handler').kind).toBe('function');
+      expect(node(g, 'TABLE::arrow').kind).toBe('function');
+      expect(g.getNodesInFile('keys.ts').filter((n) => /InRow|innerField/.test(n.name))).toEqual([]);
+    });
+
+    it('tells a comment from the `//` of a URL, a string or a pattern, and reads one written comma-first', async () => {
+      const g = await index({
+        'urls.ts': [
+          // No comment anywhere in it: never walked.
+          'export const PLAIN_LINKS = {',
+          "  home: 'https://example.test/home',",
+          "  docs: 'http://example.test/docs',",
+          '};',
+          'export const LINKS = {',
+          "  home: 'https://example.test/home',",
+          "  cdn: '//cdn.example.test/a.js',",
+          '  pattern: /\\/\\/+/,',
+          "  glob: 'src/**/*.ts',",
+          '  /** Where the documentation lives. */',
+          "  docs: 'https://example.test/docs',",
+          '  nested: {',
+          "    api: 'https://api.example.test',",
+          "    mirror: '//mirror.example.test',",
+          '    inner: {',
+          '      // The upstream every request goes to.',
+          "      upstream: 'https://up.example.test',",
+          '    },',
+          '  },',
+          '  handlers: {',
+          '    // A comment inside a function is not a member\'s.',
+          '    run() { /* nor this */ return 1; },',
+          '  },',
+          '};',
+          'var COMMA_FIRST = {',
+          '    alpha: 1',
+          '    // The second one.',
+          '  , beta: 2',
+          '  , gamma: 3',
+          '};',
+          'export const SAME_LINE = { /** Not above it. */ inline: 1, block: 2 /* trailing */ };',
+        ].join('\n'),
+      });
+      expect(names(g, 'urls.ts')).toEqual([
+        'LINKS::docs', 'LINKS::nested', 'LINKS::nested::inner', 'LINKS::nested::inner::upstream', 'COMMA_FIRST::beta',
+      ]);
+      expect(node(g, 'LINKS::docs')).toMatchObject({ docstring: 'Where the documentation lives.', signature: "= 'https://example.test/docs'" });
+      expect(node(g, 'LINKS::nested::inner::upstream').docstring).toBe('The upstream every request goes to.');
+      expect(node(g, 'COMMA_FIRST::beta').docstring).toBe('The second one.');
+    });
+
+    it('answers a question only a field\'s comment matches with the field and what holds it, not the object\'s other members', async () => {
+      const g = await index({
+        'settings.ts': [
+          'export const SETTINGS = {',
+          ...padding(40),
+          '  /** Another documented setting. zztopleveltoken */',
+          '  retries: 3,',
+          '  limits: {',
+          '    /** zzidletoken: minutes a session may sit idle. */',
+          '    sessionIdleMinutes: 30,',
+          '    /** Its sibling. */',
+          '    sessionMaxHours: 12,',
+          '  },',
+          '};',
+          'export function readSettings() { return SETTINGS; }',
+        ].join('\n'),
+        'use.ts': "import { readSettings } from './settings';\nexport function caller() { return readSettings(); }\n",
+      });
+      const answer = await g.findRelevantContext('zzidletoken');
+      expect([...answer.nodes.values()].map((n) => n.qualifiedName).sort()).toEqual([
+        'SETTINGS', 'SETTINGS::limits', 'SETTINGS::limits::sessionIdleMinutes',
+      ]);
+      expect(answer.roots).toEqual([node(g, 'SETTINGS::limits::sessionIdleMinutes').id]);
+      // Each is joined to the one that holds it.
+      expect(answer.edges.map((e) => `${g.getNode(e.source)!.name} ${e.kind} ${g.getNode(e.target)!.name}`).sort()).toEqual([
+        'SETTINGS contains limits', 'limits contains sessionIdleMinutes',
+      ]);
+      // A member is not walked out of, however far the caller lets a walk go:
+      // what uses the object is not what was asked about.
+      for (const query of ['zzidletoken', 'zztopleveltoken']) {
+        const walked = await g.findRelevantContext(query, { traversalDepth: 3 });
+        expect([...walked.nodes.values()].map((n) => n.name), query).not.toContain('readSettings');
+        expect([...walked.nodes.values()].map((n) => n.name), query).not.toContain('caller');
+      }
+    });
+
+    it('does not take the comment trailing one member for the documentation of the next', async () => {
+      const g = await index({
+        'trailing.ts': [
+          'export const TIMING = {',
+          '  retries: 3, // zztrailingtoken per request',
+          '  timeoutMs: 9,',
+          '  /** zzleadingtoken */',
+          '  idleMinutes: 30, // zzaftertoken',
+          '  last: 1,',
+          '};',
+        ].join('\n'),
+      });
+      expect(members(g, 'trailing.ts').map((n) => [n.name, n.docstring])).toEqual([['idleMinutes', 'zzleadingtoken']]);
+      expect(g.searchNodes('zztrailingtoken').map(({ node: n }) => n.name)).not.toContain('timeoutMs');
+    });
+
+    it('shows sixty characters of a long value', async () => {
+      const long = 'x'.repeat(80);
+      const g = await index({ 'value.ts': `export const V = {\n  /** doc */\n  text: '${long}',\n  /** doc */\n  short: 'ok',\n};\n` });
+      expect(node(g, 'V::text').signature).toBe(`= '${'x'.repeat(59)}...`);
+      expect(node(g, 'V::short').signature).toBe("= 'ok'");
+    });
+
+    it('leaves the calls written in a member\'s value with the constant, as before', async () => {
+      const g = await index({
+        'calls.ts': [
+          'export function computeTimeout() { return 5; }',
+          'export const CONF = {',
+          '  /** How long to wait. */',
+          '  timeoutMs: computeTimeout(),',
+          '};',
+        ].join('\n'),
+      });
+      expect(callers(g, 'computeTimeout')).toEqual(['CONF']);
+      expect(g.getOutgoingEdges(node(g, 'CONF::timeoutMs').id).filter((e) => e.kind === 'calls')).toEqual([]);
+    });
+
+    it('is never what a reference resolves to: the links are what they were without it', async () => {
+      // A member sharing a name with something code does refer to. Offered to the
+      // resolver as one more node of that name, `ParseError` made each
+      // `new ParseError()` a choice between two, `new URL(…)` was linked to
+      // a settings field named `URL`, and a class or a type that a package
+      // declares was linked to the field of its name: `new Widget()`, `: Shape`.
+      const member = (line: string, on: boolean) => (on ? ['  /** Documented. */', line] : [line]);
+      const files = (documented: boolean): Record<string, string> => ({
+        'errors.ts': 'export class ParseError extends Error {}\nexport function fmt(x: string) { return x; }\n',
+        'codes.ts': [
+          'export const ErrorCodes = {',
+          ...member('  ParseError: -32700,', documented),
+          ...member("  URL: 'https://example.test',", documented),
+          ...member('  fmt: 1,', documented),
+          ...member('  helper: 2,', documented),
+          ...member('  Widget: 3,', documented),
+          ...member('  Shape: 4,', documented),
+          '};',
+        ].join('\n'),
+        'use.ts': [
+          "import { ParseError, fmt } from './errors';",
+          // Declared in no file of the project: the member is the only node of the name.
+          "import { Widget } from 'some-package';",
+          "import type { Shape } from 'other-package';",
+          'export function helper() { return 1; }',
+          "export function fail() { fmt('x'); helper(); return new ParseError('bad'); }",
+          "export function link() { return new URL('https://example.test'); }",
+          'export function later() { return typeof ParseError; }',
+          'export function make(shape: Shape) { return new Widget(shape); }',
+        ].join('\n'),
+      });
+      /** Every link in the project that is not a `contains`, by what it joins and how sure it is. */
+      const links = (g: CodeGraph): string[] => ['errors.ts', 'codes.ts', 'use.ts']
+        .flatMap((file) => g.getNodesInFile(file))
+        .flatMap((n) => g.getOutgoingEdges(n.id).filter((e) => e.kind !== 'contains').map((e) => {
+          const target = g.getNode(e.target)!;
+          return `${n.qualifiedName} -${e.kind}-> ${target.kind} ${target.qualifiedName} ${JSON.stringify(e.metadata ?? null)}`;
+        }))
+        .sort();
+      const without = links(await index(files(false)));
+      expect(names(cg!, 'codes.ts')).toEqual([]);
+      cg!.close();
+      cg = undefined;
+      fs.rmSync(dir, { recursive: true, force: true });
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-2300-'));
+      const g = await index(files(true));
+      expect(names(g, 'codes.ts')).toEqual(['ErrorCodes::ParseError', 'ErrorCodes::URL', 'ErrorCodes::fmt', 'ErrorCodes::helper', 'ErrorCodes::Widget', 'ErrorCodes::Shape']);
+      expect(links(g)).toEqual(without);
+      expect(without.some((l) => l.includes('-instantiates-> class ParseError'))).toBe(true);
+      // Nothing points at a field but the `contains` edge from what holds it.
+      for (const field of members(g, 'codes.ts')) {
+        expect(g.getIncomingEdges(field.id).map((e) => e.kind)).toEqual(['contains']);
+      }
+    });
+
+    it('is no changed definition to a sync: a comment written above a field sends no reference back to be resolved', async () => {
+      const settings = (documented: boolean) => [
+        'export const SETTINGS = {',
+        ...(documented ? ['  /** The record this belongs to. */'] : []),
+        '  id: 1,',
+        '  name: 2,',
+        '};',
+      ].join('\n');
+      const g = await index({
+        'settings.ts': settings(false),
+        'model.ts': 'export function id() { return 1; }\nexport function use() { return id(); }\n',
+      });
+      expect(names(g, 'settings.ts')).toEqual([]);
+      const edgesTo = () => g.getIncomingEdges(node(g, 'id', 'model.ts').id).map((e) => `${e.kind} from ${g.getNode(e.source)!.name}`).sort();
+      const before = edgesTo();
+      expect(before).toContain('calls from use');
+
+      fs.writeFileSync(path.join(dir, 'settings.ts'), settings(true));
+      const added = await g.sync();
+      expect(added.filesModified).toBe(1);
+      expect(names(g, 'settings.ts')).toEqual(['SETTINGS::id']);
+      // `id` is the name of a function every caller is bound to. Nothing about it changed.
+      expect(added.definitionDelta).toBeUndefined();
+      expect(edgesTo()).toEqual(before);
+
+      fs.writeFileSync(path.join(dir, 'settings.ts'), settings(false));
+      const removed = await g.sync();
+      expect(removed.definitionDelta).toBeUndefined();
+      expect(names(g, 'settings.ts')).toEqual([]);
+      expect(edgesTo()).toEqual(before);
+    });
+
+    it('is never reported as dead code, having no link to it by design', async () => {
+      const g = await index({
+        'cfg.ts': [
+          'const CFG = {',
+          '  /** Read nowhere in the project. */',
+          '  unreadSetting: 1,',
+          '};',
+          'function unusedHelper() { return CFG; }',
+          'export const keep = 1;',
+        ].join('\n'),
+      });
+      expect(node(g, 'CFG::unreadSetting').kind).toBe('field');
+      const fields = buildDeadCodeReport(g, { kinds: ['field'] });
+      expect(fields.entries).toEqual([]);
+      expect(fields.candidates).toBe(1);
+      expect(fields.excluded.declarations).toBe(1);
+    });
+
+    it('cuts a shown value before a surrogate pair, never through it', async () => {
+      const g = await index({ 'pair.ts': `export const P = {\n  /** doc */\n  cut: '${'y'.repeat(58)}😀 and more',\n  /** doc */\n  whole: '${'y'.repeat(57)}😀 and more',\n};\n` });
+      expect(node(g, 'P::cut').signature).toBe(`= '${'y'.repeat(58)}...`);
+      expect(node(g, 'P::whole').signature).toBe(`= '${'y'.repeat(57)}😀...`);
+    });
+
+    it('a lookup made as a last resort reads the text index only, never every name for a part of one', async () => {
+      const g = await index({
+        'a.ts': 'export const C = {\n  /** How long a session may sit idle. */\n  sessionIdleMinutes: 30,\n};\n',
+      });
+      // A part of a name is found by reading every name in the index.
+      expect(g.searchNodes('IdleMin').map((r) => r.node.name)).toContain('sessionIdleMinutes');
+      // A caller that asks only because nothing else matched does not pay for that.
+      expect(g.searchNodes('IdleMin', { indexedTextOnly: true })).toEqual([]);
+      expect(g.searchNodes('sessionIdleMinutez', { indexedTextOnly: true })).toEqual([]);
+      // What the text index holds is found either way: the name, a word of the comment.
+      for (const query of ['sessionIdleMinutes', 'idle']) {
+        expect(g.searchNodes(query, { indexedTextOnly: true }).map((r) => r.node.name), query).toContain('sessionIdleMinutes');
+      }
+    });
+
+    it('gives a minified or generated bundle no member nodes', async () => {
+      const line = `var CFG={/** zzbundledoc */k0:0,${Array.from({ length: 400 }, (_, i) => `k${i + 1}:${i}`).join(',')}};` + 'function a(){return CFG}'.repeat(40);
+      const g = await index({ 'vendor/app.min.js': line });
+      expect(members(g, 'vendor/app.min.js')).toEqual([]);
+    });
+
+    it('lets explore find an interface member and a class field by a word of its comment too', async () => {
+      const g = await index({
+        'shape.ts': [
+          'export interface Shape {',
+          '  /** zzinterfacetoken */',
+          '  width: number;',
+          '}',
+          'export class Account {',
+          '  /** zzclasstoken */',
+          '  balanceCents = 0;',
+          '}',
+        ].join('\n'),
+      });
+      const width = g.getNodesInFile('shape.ts').find((n) => n.name === 'width')!;
+      const balance = g.getNodesInFile('shape.ts').find((n) => n.name === 'balanceCents')!;
+      const held = async (query: string) => [...(await g.findRelevantContext(query)).nodes.values()].map((n) => `${n.kind} ${n.name}`).sort();
+      expect((await g.findRelevantContext('zzinterfacetoken')).nodes.has(width.id)).toBe(true);
+      expect((await g.findRelevantContext('zzclasstoken')).nodes.has(balance.id)).toBe(true);
+      // The member, and the declaration it is a member of.
+      expect(await held('zzinterfacetoken')).toEqual(['interface Shape', 'property width']);
+      expect(await held('zzclasstoken')).toEqual(['class Account', 'property balanceCents']);
+      // A word that is in nothing finds nothing, and a declaration still comes before a member.
+      expect((await g.findRelevantContext('zzabsenttoken')).nodes.size).toBe(0);
+      expect((await g.findRelevantContext('Shape')).nodes.has(g.getNodesInFile('shape.ts').find((n) => n.name === 'Shape')!.id)).toBe(true);
+    });
+  });
 
   it('gives every container shape from the issue its members, and the calls in a member to that member', async () => {
     const g = await index({

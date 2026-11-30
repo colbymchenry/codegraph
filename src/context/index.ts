@@ -207,6 +207,15 @@ const HIGH_VALUE_NODE_KINDS: NodeKind[] = [
 ];
 
 /**
+ * The kinds that are members of a declaration, not declarations: what the
+ * default search leaves out, and what it falls back to when a query matches
+ * nothing else (#3408).
+ */
+const MEMBER_NODE_KINDS: NodeKind[] = ['property', 'field', 'enum_member'];
+/** Members a member can be held by before its declaration: an object literal nests no deeper (extraction's own bound, and one more for the declaration). */
+const MEMBER_OWNER_MAX_LEVELS = 33;
+
+/**
  * Default options for finding relevant context
  */
 const DEFAULT_FIND_OPTIONS: Required<FindRelevantContextOptions> = {
@@ -1078,6 +1087,36 @@ export class ContextBuilder {
     // Filter by minimum score
     let filteredResults = searchResults.filter((r) => r.score >= opts.minScore);
 
+    // A member can be the only thing a query matches (#3408): a field of a
+    // settings object, an interface member, a class field, found by its name
+    // or by a word of the comment above it. Members are left out of the search
+    // above, which looks for the declarations a question is about, so they are
+    // looked for only when it found nothing, and only when the caller named
+    // no kinds of its own.
+    let memberEntryIds: Set<string> | null = null;
+    if (filteredResults.length === 0 && options.nodeKinds === undefined && !anchored &&
+        exactFileMatches.length === 0 && copybooks.entries.length === 0) {
+      const members = new Map<string, SearchResult>();
+      for (const term of extractSearchTerms(query).slice(0, MAX_QUERY_TERMS)) {
+        const needle = term.toLowerCase();
+        // From the text index alone. This runs when nothing else matched, which
+        // for a pasted log is every word of it: the scans a search falls back
+        // to read every name, and a project has as many members as anything.
+        const found = this.queries.searchNodes(term, { kinds: MEMBER_NODE_KINDS, limit: opts.searchLimit * 2, indexedTextOnly: true });
+        for (const r of found) {
+          if (r.score < opts.minScore) continue;
+          if (isTestFile(r.node.filePath) && !isTestQuery) continue;
+          // The word itself, in the member's name or its comment.
+          if (!r.node.name.toLowerCase().includes(needle) && !r.node.docstring?.toLowerCase().includes(needle)) continue;
+          const seen = members.get(r.node.id);
+          if (seen) seen.score += r.score;
+          else members.set(r.node.id, { ...r });
+        }
+      }
+      filteredResults = [...members.values()].sort((a, b) => b.score - a.score).slice(0, opts.searchLimit);
+      memberEntryIds = new Set(filteredResults.map((r) => r.node.id));
+    }
+
     // Resolve imports/exports to their actual definitions
     // If someone searches "terminal" and finds `import { TerminalPanel }`,
     // they want the TerminalPanel class, not the import statement
@@ -1159,6 +1198,30 @@ export class ContextBuilder {
     for (const result of filteredResults) {
       nodes.set(result.node.id, result.node);
       roots.push(result.node.id);
+    }
+
+    // A member the fallback above found is not walked (#3408). Around it is
+    // the declaration that holds it and that declaration's other members, and
+    // the walk read every one of those to keep none: 50 ms for one field of an
+    // object of ten thousand. What says where a member belongs is what holds
+    // it, so that is added: the nodes above it, up to the declaration.
+    if (memberEntryIds) {
+      for (const result of filteredResults) {
+        if (!memberEntryIds.has(result.node.id)) continue;
+        leafEntryIds.add(result.node.id);
+        let id = result.node.id;
+        for (let level = 0; level < MEMBER_OWNER_MAX_LEVELS; level++) {
+          const held = this.queries.getIncomingEdges(id, ['contains'])[0];
+          const owner = held ? this.queries.getNodeById(held.source) : null;
+          if (!held || !owner || owner.kind === 'file') break;
+          if (!nodes.has(owner.id)) {
+            nodes.set(owner.id, owner);
+            edges.push(held);
+          }
+          if (!MEMBER_NODE_KINDS.includes(owner.kind)) break;
+          id = owner.id;
+        }
+      }
     }
 
     // Expand type hierarchy for class/interface entry points.

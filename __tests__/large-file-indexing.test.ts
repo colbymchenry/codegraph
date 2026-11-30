@@ -266,6 +266,33 @@ describe('a large file indexes in the time its size asks for', () => {
     const actions = inFile('src/big.js').filter((n) => /^act\d+$/.test(n.name)).map((n) => n.name).sort();
     expect(actions).toEqual(['act11', 'act7', 'act9']);
   });
+
+  it('TypeScript objects of settings: a field for each comment, none for a member without one', async () => {
+    const documented = fill(1.2 * MB, (i) => `  /** How long step ${i} may take, in milliseconds. */\n  stepTimeout${i}: ${1000 + i},\n`,
+      'export const SETTINGS = {\n', '} as const;\n');
+    const plain = fill(1.2 * MB, (i) => `  stepTimeout${i}: ${1000 + i},\n`, 'export const PLAIN = {\n', '};\n');
+    // One comment at the bottom of each of some thousand groups, three members down.
+    const areas = fill(0.6 * MB, (i) => `  area${i}: {\n    limits: {\n      burst: {\n        /** How many of area ${i} run at once. */\n        size${i}: ${i},\n        other${i}: ${i},\n      },\n    },\n  },\n`,
+      'export const AREAS = {\n', '};\n');
+    expect(await index({ 'src/settings.ts': documented.text, 'src/plain.ts': plain.text, 'src/areas.ts': areas.text })).toBeLessThan(ALLOWED_MS);
+
+    expect(inFile('src/settings.ts', 'field')).toHaveLength(documented.count);
+    const last = documented.count - 1;
+    expect(named('src/settings.ts', `stepTimeout${last}`)).toMatchObject({
+      qualifiedName: `SETTINGS::stepTimeout${last}`,
+      docstring: `How long step ${last} may take, in milliseconds.`,
+      signature: `= ${1000 + last}`,
+    });
+    // What nobody wrote a comment for costs the index nothing: the constant, and no more.
+    expect(inFile('src/plain.ts').map((n) => n.name)).toEqual(['PLAIN']);
+    // A comment gives the member a node, and the three that hold it one each.
+    expect(inFile('src/areas.ts', 'field')).toHaveLength(areas.count * 4);
+    expect(named('src/areas.ts', `size${areas.count - 1}`).qualifiedName)
+      .toBe(`AREAS::area${areas.count - 1}::limits::burst::size${areas.count - 1}`);
+    // Found by a word of its comment, among some ten thousand that share the others.
+    const hits = cg!.searchNodes(`area ${areas.count - 1}`).map((r) => r.node.name);
+    expect(hits).toContain(`size${areas.count - 1}`);
+  });
 });
 
 describe('the runs of name characters a pattern is not given', () => {
