@@ -17,11 +17,14 @@
 
   "observability": { "enabled": true, "head_sampling_rate": 1 },
 
-  // Nightly rollup + retention purge (src/rollup.ts). 00:30 UTC — half an hour after
-  // the day it rolls up closed, so straggling writes for it have landed. It also
-  // re-runs the two days before that, because offline clients ship completed-day
-  // rollups late; the writes are idempotent upserts, so re-running is free.
-  "triggers": { "crons": ["30 0 * * *"] },
+  // Rollups + retention purge (src/rollup.ts), every hour at half past. The run at
+  // 00:30 UTC — half an hour after the day it rolls up closed, so straggling writes
+  // for it have landed — does the day's work; it also re-runs the two days before
+  // that, because offline clients ship completed-day rollups late. The other runs
+  // carry on with whatever an earlier one could not finish (a backlog, a night D1
+  // refused it) and otherwise cost a few small queries. The writes are idempotent
+  // upserts, so re-running is free.
+  "triggers": { "crons": ["30 * * * *"] },
 
   // How many days of RAW events are kept. Rollups are kept forever, so shortening
   // this costs ad-hoc drill-back, never a chart. 90 is a storage limit, not a policy
