@@ -12,6 +12,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+
+## [1.6.6] - 2026-11-30
+
 ### Highlights
 
 - **Indexing no longer stops on ordinary code.** A common Kotlin pattern ended the whole index build with "Maximum call stack size exceeded", and a minified JavaScript file that registers event listeners could stall it for minutes.
@@ -78,7 +81,6 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Go: a local assigned from a call of a local closure (`_, r := split(x)`) takes the type the closure's signature returns, not the type of a closure parameter that shares its name. A local whose call can't be read is left untyped instead of taking another variable's type. Thanks @inth3shadows for the report. (#3448)
 - Kotlin: indexing no longer fails with "Maximum call stack size exceeded" on a class that keeps a constructor parameter in a backing property and reads it back through a local of the parameter's name (`private val _prefs = prefs`, then `val prefs = _prefs`); this had stopped the whole index build since 1.6.3. A property's initializer is now read where it is written, so such a call links to the method of the parameter's type. Thanks @b3er for the report. (#3527)
 - Objective-C++: C++ written in a `.mm` file outside `@interface` / `@implementation` blocks is now read as C++. An out-of-line method such as `int Counter::increment() { … }` is a method of its class and keeps its callers, a namespace or a class is no longer a function named after its keyword, and a brace initializer in a body (`Block<int, 2> b{1, 2};`) no longer makes every definition after it part of that function. Re-index projects with `.mm` files after upgrading. Thanks @CG911 for the report. (#3505)
-
 
 ## [1.6.5] - 2026-11-28
 
@@ -2121,3 +2123,4 @@ Thanks @andreinknv for the substantive draft this release was based on.
 [1.6.3]: https://github.com/colbymchenry/codegraph/releases/tag/v1.6.3
 [1.6.4]: https://github.com/colbymchenry/codegraph/releases/tag/v1.6.4
 [1.6.5]: https://github.com/colbymchenry/codegraph/releases/tag/v1.6.5
+[1.6.6]: https://github.com/colbymchenry/codegraph/releases/tag/v1.6.6
