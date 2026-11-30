@@ -22,6 +22,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Objective-C++ is read as two languages.** The C++ in a `.mm` file is read as C++, so its classes, methods and callers are there.
 - **More accurate links in TypeScript, Python, Rust and Go.** Calls reach the method they mean in more cases, and fewer land on an unrelated symbol that only shares a name.
 - **Safer in shared and scripted setups.** Starting a second build while one is running no longer damages the index, a git worktree beside its repository is no longer indexed twice, and tests link to Python code in the folders a project declares for pytest or Pyright.
+- **Telemetry tells people from machines.** One new true/false field says whether CodeGraph is running inside a container, more CI systems are recognised as CI, and a build run from a source checkout sends nothing at all. `TELEMETRY.md` lists the new field, and turning telemetry off works as before.
 - **Upgrading:** re-index your projects with `codegraph index` after this release. Most of these fixes are written while indexing.
 
 ### New Features
