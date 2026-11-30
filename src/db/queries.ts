@@ -16,6 +16,7 @@ import {
   GraphStats,
   SearchOptions,
   SearchResult,
+  NODE_KINDS,
 } from '../types';
 import { safeJsonParse } from '../utils';
 import { isTestFile, kindBonus, nameMatchBonus, scorePathRelevance } from '../search/query-utils';
@@ -51,6 +52,8 @@ const SQLITE_PARAM_CHUNK_SIZE = 500;
 
 /** The outgoing edges past which a walk reads only those to the kinds it keeps (getOutgoingEdgesToKinds). */
 const WIDE_NODE_EDGES = 256;
+/** Sorts after every id: the last character there is, twice. */
+const LAST_ID = '\u{10FFFF}\u{10FFFF}';
 
 /**
  * How an import names a folder only through where it is written: `.`, or a
@@ -3018,16 +3021,24 @@ export class QueryBuilder {
    * a node of another kind when the node has more than
    * {@link WIDE_NODE_EDGES} of them.
    *
-   * A node's id begins with its kind (`field:9f3a…`, generateNodeId), and the
-   * edges of one source are indexed by target (idx_edges_identity), so the
-   * edges to the kinds asked for are a few stretches of that index and the
-   * rest are never read. A declaration with ten thousand members of a kind
-   * the walk was not asked for (the documented fields of a settings object,
-   * #3408; the properties of a generated model) cost 7 ms to read and as much
-   * again to turn into edges, for a walk that kept none of them.
+   * An id that begins with a kind's name is a node of that kind (`field:9f3a…`,
+   * generateNodeId), and the edges of one source are indexed by target
+   * (idx_edges_identity). So the edges to the kinds NOT asked for are a few
+   * stretches of that index, and those are what is left unread. A declaration
+   * with ten thousand members of a kind the walk was not asked for (the
+   * documented fields of a settings object, #3408; the properties of a
+   * generated model) cost 7 ms to read and as much again to turn into edges,
+   * for a walk that kept none of them.
    *
-   * Below the bound the plain query is quicker than sixteen stretches of an
-   * index, and nearly every node is below it.
+   * Everything else is read, whatever its id begins with. A bridge makes ids
+   * of its own (`expo-module:…`, `rn-export:…`, `fabric-prop:…`): they begin
+   * with no kind's name and say nothing of the node's kind, which the caller
+   * learns when it reads the node. Reading only the stretches of the kinds
+   * asked for, as this first did, left those out: a function that called 285
+   * methods of an Expo module walked to none of them.
+   *
+   * Below the bound the plain query is quicker than some twenty stretches of
+   * an index, and nearly every node is below it.
    */
   getOutgoingEdgesToKinds(sourceId: string, kinds: EdgeKind[] | undefined, nodeKinds: readonly NodeKind[]): Edge[] {
     if (nodeKinds.length === 0) return this.getOutgoingEdges(sourceId, kinds);
@@ -3042,9 +3053,25 @@ export class QueryBuilder {
       sql += ` AND kind IN (${kinds.map(() => '?').join(',')})`;
       params.push(...kinds);
     }
-    // `;` is the character after `:`, so each stretch is the ids that begin `kind:`.
-    sql += ` AND (${nodeKinds.map(() => '(target >= ? AND target < ?)').join(' OR ')})`;
-    for (const kind of nodeKinds) params.push(`${kind}:`, `${kind};`);
+    // The stretches of the kinds not asked for, in the order the index holds
+    // them. `;` is the character after `:`, so a stretch is the ids that begin
+    // `kind:`, and what is read is what lies before, between and after them.
+    const skipped = NODE_KINDS.filter((kind) => !nodeKinds.includes(kind)).map((kind) => `${kind}:`).sort();
+    if (skipped.length === 0) return this.getOutgoingEdges(sourceId, kinds);
+    // Each written as a stretch with both its ends, the first from the empty
+    // string and the last to the highest character there is: with an end left
+    // open SQLite reads every edge of the source and tests each (2.3 ms for
+    // ten thousand), and with both it seeks each stretch (0.005 ms).
+    const read: string[] = [];
+    let from = '';
+    for (const stretch of skipped) {
+      read.push('(target >= ? AND target < ?)');
+      params.push(from, stretch);
+      from = `${stretch.slice(0, -1)};`;
+    }
+    read.push('(target >= ? AND target < ?)');
+    params.push(from, LAST_ID);
+    sql += ` AND (${read.join(' OR ')})`;
     sql += ' ORDER BY kind, target, line, col';
     const rows = this.edgeKindStmt(sql).all(...params) as EdgeRow[];
     return rows.map(rowToEdge);
