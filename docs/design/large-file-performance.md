@@ -51,6 +51,21 @@ The helpers above keep an index per file. A new one follows the same rules, and 
 4. **Small inputs take the old path.** Under a few dozen items the plain pass is as quick, and it keeps ordinary files on the code that has always run. Test both sides of the threshold.
 5. **It changes nothing else.** One of these fixes changed what is read (`withoutLongRuns`); every other is the same answer reached without reading again. Keep a speed fix and a behaviour change in separate pull requests.
 
+## A node for each of something
+
+Time is not the only cost. A node is about a kilobyte of index (its row, the seven indexes on it, its line in the text index), a `contains` edge, one more name for every search that falls back to reading names, and one more candidate for every reference of that name.
+
+Before an extraction gives a node to each of something a project can hold by the hundred thousand (the members of an object literal, the rows of a table, the keys of a locale file), measure it these ways. #3408 is the worked example: it set out to give every member of a long object literal a node, and ended with a node for the members somebody wrote a comment for, which is what could not be found before.
+
+1. **Many small files, not only one large one.** With a node for every member, one large file showed nothing: 0 to 4% at every size. A project of a thousand small settings files grew to seventeen times its index (5.5 to 96 MB) and took three times as long to build, and a query that matched nothing went from 3 to 28 ms.
+2. **Count them on real code.** Index a real project before and after and count the new kind (`SELECT kind, count(*) FROM nodes GROUP BY kind`). The form that was kept adds 98 nodes to this repository's own source.
+3. **Every edge that was there is still there.** `scripts/dump-graph.mjs` before and after, on real code, on both extractors. A node of a new kind is offered to the resolver as one more node of its name: a settings field named `URL` took `new URL(…)`, and one named `ParseError` halved the confidence of every `new ParseError()`. A node that exists to be searched, not referred to, is kept out of the resolver's lookups, out of a sync's list of changed definitions, and out of the dead-code report (`src/resolution/object-members.ts`).
+4. **What it costs where there is nothing to find.** Most literals hold no comment. Visiting every member to learn that made a plain object of 100,000 values 16 to 35% slower to index, for no node. Ask the text first: the offsets where a comment could begin are read once for the file (`commentMarks`), and a literal or a member with none in its stretch of the source is left without a visit.
+5. **What an answer does with it.** `codegraph_explore` walks out from each match, and the walk read every edge and every neighbour of a node to keep a few. One field of an object of 10,000 cost 50 ms, all of it reading the other 9,999, and so did any question that landed on the object. The walk now fetches a step's neighbours a batch at a time and only while it can still keep one, and reads the edges of a wide node by the kinds it keeps: a node's id begins with its kind, so those edges are a few stretches of the edge index (`getOutgoingEdgesToKinds`, `__tests__/node-id-kind.test.ts`). 50 ms became 6, and a walk out of a class of 10,000 methods went from 59 ms to 21. A match that is itself a member is not walked at all; what holds it is added instead.
+6. **What a search does with it.** A word of a query visits every row of the text index that holds it, and a member's row holds its owner's name. An object of 10,000 documented fields adds about 5 ms to a question that names the object, and a class of 10,000 documented methods costs 12 to 27 ms for the same questions. That is the floor without a change to the text index, and it is why a node for every member was not affordable.
+
+A lookup made as a last resort, when nothing else matched, reads the text index only (`SearchOptions.indexedTextOnly`). The substring scan and the nearest-name guess a search falls back to read every name, and a pasted log is fifty words that match nothing.
+
 ## Measuring
 
 The benchmarks are in `scripts/benchmarks/large-files/`. Each takes a built engine and a size in megabytes, writes one generated project a case, indexes it, and marks what is over 2 seconds a megabyte.
@@ -146,5 +161,6 @@ A test that only bounds the time is half a test. Each case also asserts somethin
 - Look in the diff for the left column of the table. A new `getNodesInFile(...).find`, a new `split('\n')`, a new index loop over children, a new pattern built from a name: each is fine at 300 lines and seconds at a megabyte.
 - Ask what the new code does for each symbol, reference or match, and whether that depends on the file's size.
 - A new language, framework or bridge comes with a case in `other-languages.mjs`, timed at 1.2 and 3.9 MB.
+- A new kind of node, or a node for something that had none: see "A node for each of something". Count them on real code and on a project of many small files before reading any timing.
 - Run both harnesses on the branch and on `main` for the languages it touches, and `compare-graphs.mjs` if it claims to change nothing.
 - The regression gate (`npm run gate`, `scripts/regression/README.md`) runs both harnesses at 0.3 and 1.2 MB and fails a case that takes more than eight times as long for four times the size, and it indexes the real files that reports named against a time budget. Run it before opening a pull request; nothing runs it for you. It is the floor, not the measurement: it has the shapes in the harnesses and the files in its list, so a new shape still needs its case.
