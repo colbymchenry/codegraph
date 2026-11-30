@@ -143,6 +143,65 @@ class KLoader {
     }
 }
 `,
+    'src/Probe/Scanner.cs': `namespace Probe
+{
+    public class Scanner
+    {
+        public static string Read(string a) => "s";
+        public static string Read(string a, string b) => "ss";
+        public static string Read(string a, int b) => "si";
+    }
+
+    public class U
+    {
+        public static void Go() { Scanner.Read("a", 5); }
+    }
+}
+`,
+    'src/main/kotlin/app/Dsl.kt': `package app
+
+class Router {
+    fun route(path: String, build: () -> Unit) { }
+    fun route(path: String, method: String, build: () -> Unit) { }
+    fun route(path: Int, build: () -> Unit) { }
+    fun route(build: () -> Unit) { }
+    fun route(build: (Int) -> Unit) { }
+}
+
+class Site(val r: Router) {
+    fun setup() {
+        r.route("/x") { }
+    }
+
+    fun brace() {
+        r.route { }
+        r.route("/y", "GET") { }
+    }
+}
+`,
+    'src/main/kotlin/app/Pager.kt': `package app
+
+class Pager {
+    fun page(n: Int) { }
+    fun page(n: Int, build: () -> Unit) { }
+}
+
+class Book(val p: Pager) {
+    fun open() {
+        p.page(1) { }
+    }
+}
+`,
+    'src/main/kotlin/app/Walker.kt': `package app
+
+object Walker {
+    fun walk(n: Int, f: (Int) -> Unit) {
+        walk(n - 1) { f(it) }
+    }
+    fun walk(n: Int) { }
+    fun walk(s: String) { }
+}
+`,
     'src/Json/Convert.cs': `namespace App
 {
     public static class Convert
@@ -224,20 +283,36 @@ describe('a method calling its own name', () => {
     expect(lines).toEqual([5]);
   });
 
-  it('C#: with several overloads the arguments fit, a self-call leaves itself for the first of them', () => {
-    expect(selfNamed('src/Json/Reader.cs', 'Read')).toEqual(['5 -> 10']);
+  // Argument types aren't compared outside Java, so when several overloads fit
+  // the argument count and the one found can't take it, the call links none.
+  it('C#: with several overloads the arguments fit, a self-call links none of them, nor itself', () => {
+    expect(selfNamed('src/Json/Reader.cs', 'Read')).toEqual([]);
   });
 
-  it('C#: from another class, with several overloads the arguments fit, not the first declared', () => {
-    expect(callsFrom('src/App/Util.cs', 'Run', 'Load')).toEqual([6]);
+  it('C#: from another class, with several overloads the arguments fit, links none of them', () => {
+    expect(callsFrom('src/App/Util.cs', 'Run', 'Load')).toEqual([]);
   });
 
-  it('Kotlin: with several overloads the arguments fit, a self-call leaves itself for the first of them', () => {
-    expect(selfNamed('src/main/kotlin/app/Reader.kt', 'read')).toEqual(['4 -> 8']);
+  it('C#: Read("a", 5) among Read(string, string) and Read(string, int) links neither', () => {
+    expect(callsFrom('src/Probe/Scanner.cs', 'Go', 'Read')).toEqual([]);
   });
 
-  it('Kotlin: from another class, with several overloads the arguments fit, not the first declared', () => {
-    expect(callsFrom('src/main/kotlin/app/KUtil.kt', 'run', 'load')).toEqual([5]);
+  it('Kotlin: with several overloads the arguments fit, a self-call links none of them, nor itself', () => {
+    expect(selfNamed('src/main/kotlin/app/Reader.kt', 'read')).toEqual([]);
+  });
+
+  it('Kotlin: from another class, with several overloads the arguments fit, links none of them', () => {
+    expect(callsFrom('src/main/kotlin/app/KUtil.kt', 'run', 'load')).toEqual([]);
+  });
+
+  it('Kotlin: a trailing lambda is an argument', () => {
+    expect(callsFrom('src/main/kotlin/app/Dsl.kt', 'setup', 'route')).toEqual([4]);
+    expect(callsFrom('src/main/kotlin/app/Pager.kt', 'open', 'page')).toEqual([5]);
+    expect(selfNamed('src/main/kotlin/app/Walker.kt', 'walk')).toEqual(['4 -> 4']);
+  });
+
+  it('Kotlin: a call of only a lambda takes no parentheses from the next line', () => {
+    expect(callsFrom('src/main/kotlin/app/Dsl.kt', 'brace', 'route')).toEqual([5]);
   });
 
   // C++ lookup has already moved these calls off the caller by the time

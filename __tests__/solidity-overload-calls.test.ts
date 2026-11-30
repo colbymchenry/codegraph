@@ -61,9 +61,9 @@ describe('Solidity overloads', () => {
     expect(targets).toEqual([8]);
   });
 
-  it('with several overloads the argument count fits, a self-call leaves itself for the first of them', () => {
+  it('with several overloads the argument count fits, a self-call links none of them, nor itself', () => {
     const ids = cg.getNodesInFile('contracts/Token.sol').map((n) => n.id);
     const targets = cg.getOutgoingEdgesFrom(ids).filter((e) => e.kind === 'calls' && e.line === 5).map((e) => cg.getNode(e.target)!.startLine);
-    expect(targets).toEqual([8]);
+    expect(targets).toEqual([]);
   });
 });
