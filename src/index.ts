@@ -33,7 +33,7 @@ import {
 import { DatabaseConnection, getDatabasePath, removeDatabaseFiles } from './db';
 import { WalCheckpointValve, resolveWalValveMb } from './db/wal-valve';
 import { logWarn } from './errors';
-import { QueryBuilder, type DeprioritizedPathMatcher } from './db/queries';
+import { QueryBuilder, type DeprioritizedPathMatcher, type ObjectMemberScanBudget } from './db/queries';
 import { importPathKeys, moduleReferenceKeys } from './db/reference-tail';
 import {
   isInitialized,
@@ -2766,6 +2766,15 @@ export class CodeGraph {
    */
   searchNodes(query: string, options?: SearchOptions): SearchResult[] {
     return this.queries.searchNodes(query, options);
+  }
+
+  /**
+   * The members of object literals that are listed by name and hold `term`'s
+   * words, each as a `field` node (#3408; QueryBuilder.findObjectMembers).
+   * `budget` bounds how much list is read across the calls it is handed to.
+   */
+  findObjectMembers(term: string, options?: { limit?: number; budget?: ObjectMemberScanBudget }): SearchResult[] {
+    return this.queries.findObjectMembers(term, options);
   }
 
   /** Lexical evidence for an empty explore result; does not alter retrieval. */

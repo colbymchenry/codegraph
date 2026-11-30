@@ -159,12 +159,84 @@ fn is_static_object_key(kind: &str) -> bool {
 const OBJECT_DATA_MEMBER_MAX_DEPTH: usize = 32;
 const OBJECT_DATA_MEMBER_VALUE_CHARS: usize = 60;
 
+/// INIT_SIGNATURE_CHARS (tree-sitter-helpers.ts): as much of an initializer as its
+/// owner's signature shows, in UTF-16 units. The members of a longer literal
+/// are listed for the owner by name.
+const INIT_SIGNATURE_CHARS: usize = 100;
+
 /// A member that holds the literal a documented member was found in, and has
 /// no node until one is (walk_object_data_members).
 struct DataMemberHolder<'t> {
     member: Node<'t>,
     name: String,
     made: bool,
+}
+
+/// ObjectMemberList (tree-sitter.ts): the members being listed for one owner,
+/// as the two strings src/search/object-member-names.ts describes, built in
+/// place. `line` is the last listed member's.
+#[derive(Default)]
+struct ObjectMemberList {
+    names: String,
+    lines: String,
+    line: u32,
+}
+
+impl ObjectMemberList {
+    /// A token of `names`, after a space unless it is the first.
+    fn push_token(&mut self, token: &str) {
+        if !self.names.is_empty() {
+            self.names.push(' ');
+        }
+        self.names.push_str(token);
+    }
+}
+
+/// `Number.prototype.toString(36)` of a line count.
+fn push_base36(out: &mut String, mut n: u32) {
+    let mut digits = [0u8; 7];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b"0123456789abcdefghijklmnopqrstuvwxyz"[(n % 36) as usize];
+        n /= 36;
+        if n == 0 {
+            break;
+        }
+    }
+    out.push_str(std::str::from_utf8(&digits[at..]).unwrap_or("0"));
+}
+
+/// objectKeyName (tree-sitter.ts) without the copy: `text` less one leading
+/// and one trailing quote character (`'`, `"`, or backtick).
+fn object_key_name_of(text: &str) -> &str {
+    let is_quote = |b: u8| b == b'\'' || b == b'"' || b == b'`';
+    let bytes = text.as_bytes();
+    let from = usize::from(bytes.first().is_some_and(|&b| is_quote(b)));
+    let to = bytes.len() - usize::from(bytes.len() > from && bytes.last().is_some_and(|&b| is_quote(b)));
+    &text[from..to]
+}
+
+/// indexedMemberName (object-member-names.ts): `name` with a `.` before each
+/// word a capital begins, `apiBaseUrl` → `api.Base.Url`, `HTMLParser` →
+/// `HTML.Parser`. ASCII, as every listed name is (is_data_member_name).
+fn push_indexed_member_name(out: &mut String, name: &str) {
+    let bytes = name.as_bytes();
+    let mut from = 0;
+    for i in 1..bytes.len() {
+        if !bytes[i].is_ascii_uppercase() {
+            continue;
+        }
+        let before = bytes[i - 1];
+        let after_lower_or_digit = before.is_ascii_lowercase() || before.is_ascii_digit();
+        let ends_run = before.is_ascii_uppercase() && bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase);
+        if after_lower_or_digit || ends_run {
+            out.push_str(&name[from..i]);
+            out.push('.');
+            from = i;
+        }
+    }
+    out.push_str(&name[from..]);
 }
 
 /// OBJECT_DATA_MEMBER_NAME (tree-sitter.ts, #3408): a key that reads as a name,
@@ -254,6 +326,10 @@ pub struct Walker<'t> {
     /// commentMarks (tree-sitter.ts, #3408): every byte offset where a comment
     /// could begin, in order, read from the source the first time a literal asks.
     comment_marks: std::cell::OnceCell<Vec<u32>>,
+    /// The grammar's ids for a pair's `key` and `value` fields, looked up once:
+    /// walk_object_data_members asks every member of every listed literal for
+    /// both, and a lookup by name finds the id again each time.
+    pair_fields: std::cell::OnceCell<(u16, u16)>,
     /// The functions and classes each scope declares, by (scope row, name):
     /// what a `Ctor.prototype.m = function () {…}` or `Ctor.m = function () {…}`
     /// written in that scope hangs its method on (#2966). Mirrors
@@ -315,6 +391,7 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
         object_path_owners: HashMap::new(),
         owns_objects: !util::is_generated_file(file_path) && !util::is_minified_content(file_path, source),
         comment_marks: std::cell::OnceCell::new(),
+        pair_fields: std::cell::OnceCell::new(),
         scope_declarations: HashMap::new(),
         exported_member_fn: None,
         later_exports: std::cell::OnceCell::new(),

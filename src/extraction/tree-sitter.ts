@@ -16,7 +16,7 @@ import {
   UnresolvedReference,
 } from '../types';
 import { getParser, detectLanguage, isLanguageSupported, isFileLevelOnlyLanguage, isGrammarLoaded } from './grammars';
-import { NodeIdAllocator, getNodeText, getChildByField, getPrecedingDocstring, BUILTIN_TYPE_NAMES, namedArgCount, namedChildrenOf, childrenOf, sliceUnits, initSignature as initSignatureOf } from './tree-sitter-helpers';
+import { NodeIdAllocator, getNodeText, getChildByField, getPrecedingDocstring, BUILTIN_TYPE_NAMES, namedArgCount, namedChildrenOf, childrenOf, sliceUnits, initSignature as initSignatureOf, INIT_SIGNATURE_CHARS } from './tree-sitter-helpers';
 import { FN_REF_SPECS, captureFnRefCandidates, goScopedFnRefScopes, type FnRefSpec, type FnRefCandidate } from './function-ref';
 import { isGeneratedFile, isMinifiedContent } from './generated-detection';
 import type { LanguageExtractor, ExtractorContext } from './tree-sitter-types';
@@ -47,6 +47,7 @@ import { indexParseBudgetMs, parseTimeoutMessage, parseWithinBudget } from './pa
 import { commonJsRequireRefs } from './commonjs-requires';
 import { frameworks } from './lazy-frameworks';
 import { pushAll } from '../utils';
+import { indexedMemberName } from '../search/object-member-names';
 
 // Re-export for backward compatibility
 export { generateNodeId } from './tree-sitter-helpers';
@@ -501,7 +502,7 @@ const TS_JS_CHAIN_RECEIVER_TYPES = new Set(['member_expression', 'subscript_expr
 const OBJECT_MEMBER_FUNCTION_TYPES: ReadonlySet<string> = new Set(['arrow_function', 'function_expression', 'generator_function']);
 const STATIC_OBJECT_KEY_TYPES: ReadonlySet<string> = new Set(['property_identifier', 'string', 'number']);
 /**
- * A named object literal's documented data members (#3408):
+ * A named object literal's data members (#3408):
  *
  *     const SETTINGS = {
  *       /** How long a session may sit idle. *\/
@@ -519,15 +520,20 @@ const STATIC_OBJECT_KEY_TYPES: ReadonlySet<string> = new Set(['property_identifi
  * holds a nested literal gets one too when something under it does, so that a
  * nested member keeps its whole path (`SETTINGS::flags::billing`).
  *
- * Only members with a comment. Giving every member of a long literal a node was
- * measured: a project of a thousand files of plain settings grew to seventeen
- * times its index and took three times as long to build, for names an agent
- * finds with a text search. A comment is something a person wrote to be found.
+ * A node only for members with a comment. Giving every member of a long
+ * literal a node was measured: a project of a thousand files of plain settings
+ * grew to seventeen times its index and took three times as long to build.
+ *
+ * Every member is listed by name on the owner instead (`objectMembers`:
+ * search/object-member-names.ts), when the literal is longer than the owner's
+ * signature shows, and a search by name reads that list. Thirty bytes a member
+ * where a node is a thousand, so a member without a comment is found by its
+ * name too, and any member by a word of its name.
  *
  * A key has to read as a name (`timeoutMs`, `'timeout_ms'`; not `'en-US'` or
  * `42`), and an array's rows are not followed. Function members are the
  * owner's `function` nodes already (#2300). The resolver is never shown these
- * nodes (resolution/object-members.ts).
+ * nodes (resolution/object-members.ts), and a listed member is no node at all.
  * Mirrored in the kernel (tsjs/extractors.rs extract_object_data_members).
  */
 const OBJECT_LITERAL_WRAPPER_TYPES: ReadonlySet<string> = new Set(['as_expression', 'satisfies_expression', 'parenthesized_expression']);
@@ -536,6 +542,24 @@ const OBJECT_DATA_MEMBER_MAX_DEPTH = 32;
 const OBJECT_DATA_MEMBER_NAME = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 /** As much of a data member's value as its signature shows. */
 const OBJECT_DATA_MEMBER_VALUE_CHARS = 60;
+/** The words a value can be that no function and no object literal begins with (plainLeafMemberName). */
+const PLAIN_LEAF_WORDS = ['true', 'false', 'null'] as const;
+/** A space, a tab or a line break: what stands between a key, its colon and its value. Anything rarer is left to the tree. */
+function isPlainSpace(c: number): boolean {
+  return c === 32 || c === 9 || c === 10 || c === 13;
+}
+/**
+ * The members being listed for one owner: `line` is the last listed member's.
+ * `newline` is the first line break at or after `newlineFrom` (-1 for none),
+ * which is kept between members.
+ */
+interface ObjectMemberList {
+  names: string[];
+  lines: string[];
+  line: number;
+  newline: number;
+  newlineFrom: number;
+}
 /**
  * Path roots that are the global object: `window.App = {…}` defines the global
  * `App`. (`self` is the global only in a worker; in page code it is far more
@@ -3683,23 +3707,31 @@ export class TreeSitterExtractor {
   }
 
   /**
-   * Give the documented data members of the literal a module-scope owner is
-   * initialized with their `field` nodes (#3408; see
-   * OBJECT_DATA_MEMBER_MAX_DEPTH for which, and why only those). Nodes only:
-   * the calls and references written in a member's value are extracted where
-   * they always were.
+   * The data members of the literal a module-scope owner is initialized with
+   * (#3408; see OBJECT_DATA_MEMBER_MAX_DEPTH for which). A documented member
+   * gets a `field` node. All of them are listed on the owner by name
+   * (`objectMembers`, see ObjectMemberNames), so one without a node is found
+   * without costing one, and any of them by a word of its name. Nodes and
+   * names only: the calls and references written in a member's value are
+   * extracted where they always were.
    *
-   * A literal no comment is written in is left at once, and that is nearly
-   * every literal: its members are never visited.
+   * A literal the owner's signature shows whole lists nothing, and one no
+   * comment is written in gets no nodes. With neither, which is most literals,
+   * no member is visited.
    */
-  private extractObjectDataMembers(value: SyntaxNode | null, ownerId: string): void {
+  private extractObjectDataMembers(value: SyntaxNode | null, owner: Node): void {
     const literal = this.objectLiteralOf(value);
-    if (!literal || !this.ownsObjectLiterals()) return;
-    if (!this.mayHoldComment(literal.startIndex, literal.endIndex)) return;
+    if (!literal || !value || !this.ownsObjectLiterals()) return;
+    const listed = value.endIndex - value.startIndex > INIT_SIGNATURE_CHARS;
+    if (!listed && !this.mayHoldComment(literal.startIndex, literal.endIndex)) return;
     const enclosing = this.nodeStack;
-    this.nodeStack = [...enclosing, ownerId];
-    this.walkObjectDataMembers(literal, 1, []);
+    this.nodeStack = [...enclosing, owner.id];
+    const list: ObjectMemberList | null = listed ? { names: [], lines: [], line: 0, newline: -1, newlineFrom: Infinity } : null;
+    this.walkObjectDataMembers(literal, 1, [], list);
     this.nodeStack = enclosing;
+    if (list && list.names.length > 0) {
+      owner.objectMembers = { names: list.names.join(' '), lines: list.lines.join(' ') };
+    }
   }
 
   /**
@@ -3708,11 +3740,16 @@ export class TreeSitterExtractor {
    * first documented member found under them gives them their nodes, in that
    * order, and puts them on the stack; a branch with nothing documented in it
    * leaves no node behind.
+   *
+   * `list` takes the name of every member, in source order, with `{` and `}`
+   * around the members of a nested literal and `#` before one that has a
+   * node; null when the owner lists none.
    */
   private walkObjectDataMembers(
     obj: SyntaxNode,
     depth: number,
     holders: Array<{ member: SyntaxNode; name: string; made: boolean }>,
+    list: ObjectMemberList | null,
   ): void {
     // Whether the named child before this one is a comment: what
     // `previousNamedSibling` would say, kept from the pass itself.
@@ -3720,11 +3757,24 @@ export class TreeSitterExtractor {
     for (const member of obj.namedChildren) {
       if (!member) continue;
       const commented = underComment;
-      underComment = member.type === 'comment';
-      if (member.type !== 'pair') continue;
+      const type = member.type;
+      underComment = type === 'comment';
+      if (type !== 'pair') continue;
       // Neither a comment above it nor room for one inside it: a plain value,
       // or a literal of them. Nothing here can have a node.
-      if (!commented && !this.mayHoldComment(member.startIndex, member.endIndex)) continue;
+      const end = member.endIndex;
+      const plain = !commented && !this.mayHoldComment(member.startIndex, end);
+      if (plain) {
+        if (!list) continue;
+        // Most members of a listed literal are a name and a number or a
+        // string, and are listed from the source without another question
+        // of the parser.
+        const name = this.plainLeafMemberName(member.startIndex, end);
+        if (name !== null) {
+          this.listObjectMember(list, name, member, end);
+          continue;
+        }
+      }
       if (this.ownedMemberFunction(member)) continue;
       const key = getChildByField(member, 'key');
       if (!key || (key.type !== 'property_identifier' && key.type !== 'string')) continue;
@@ -3759,19 +3809,107 @@ export class TreeSitterExtractor {
             : undefined,
         }, false);
       }
-      if (!nested || !this.mayHoldComment(nested.startIndex, nested.endIndex)) continue;
-      if (node) {
-        this.nodeStack.push(node.id);
-        this.walkObjectDataMembers(nested, depth + 1, []);
-        this.nodeStack.pop();
-      } else {
-        const holder = { member, name, made: false };
-        holders.push(holder);
-        this.walkObjectDataMembers(nested, depth + 1, holders);
-        holders.pop();
-        if (holder.made) this.nodeStack.pop();
+      // Listed before what it holds, and marked below if it has a node or
+      // is given one by a documented member found under it.
+      const at = list ? list.names.length : 0;
+      if (list) this.listObjectMember(list, name, member, end);
+      const holder = node ? null : { member, name, made: false };
+      if (nested && (list || this.mayHoldComment(nested.startIndex, nested.endIndex))) {
+        const inner = list ? list.names.push('{') : 0;
+        if (node) {
+          this.nodeStack.push(node.id);
+          this.walkObjectDataMembers(nested, depth + 1, [], list);
+          this.nodeStack.pop();
+        } else {
+          holders.push(holder!);
+          this.walkObjectDataMembers(nested, depth + 1, holders, list);
+          holders.pop();
+          if (holder!.made) this.nodeStack.pop();
+        }
+        if (list) {
+          if (list.names.length === inner) list.names.pop();
+          else list.names.push('}');
+        }
+      }
+      if (list && (node || holder?.made)) list.names[at] = `#${list.names[at]}`;
+    }
+  }
+
+  /**
+   * The name of the member written in `[start, end)` of the source, when its
+   * text alone says it is a data member that holds no literal: a key that
+   * reads as a name, a colon, and a value that begins as no function and no
+   * object literal can (a digit, a quote, `[`, a sign, `true`, `false`,
+   * `null`). Null for every other member, which the tree is asked about. The
+   * member has no comment above it or in it.
+   *
+   * What this says of a member is what walkObjectDataMembers finds by asking:
+   * a function begins with a name, `(` or `<`, an object literal with `{` or
+   * `(`, and both are left to it.
+   */
+  private plainLeafMemberName(start: number, end: number): string | null {
+    const source = this.source;
+    let at = start;
+    const first = source.charCodeAt(at);
+    let name: string;
+    if (first === 39 /* ' */ || first === 34 /* " */) {
+      const close = source.indexOf(first === 39 ? "'" : '"', at + 1);
+      if (close === -1 || close >= end) return null;
+      name = source.substring(at + 1, close);
+      at = close + 1;
+    } else {
+      let to = at;
+      for (let c = first; (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95 || c === 36; c = source.charCodeAt(to)) to++;
+      if (to === at) return null;
+      name = source.substring(at, to);
+      at = to;
+    }
+    if (!OBJECT_DATA_MEMBER_NAME.test(name)) return null;
+    while (at < end && isPlainSpace(source.charCodeAt(at))) at++;
+    if (source.charCodeAt(at) !== 58 /* : */) return null;
+    at++;
+    while (at < end && isPlainSpace(source.charCodeAt(at))) at++;
+    if (at >= end) return null;
+    const c = source.charCodeAt(at);
+    if ((c >= 48 && c <= 57) || c === 39 || c === 34 || c === 96 /* ` */ || c === 91 /* [ */ || c === 45 /* - */ || c === 43 /* + */) {
+      return name;
+    }
+    for (const word of PLAIN_LEAF_WORDS) {
+      if (source.startsWith(word, at)) {
+        const after = source.charCodeAt(at + word.length);
+        // The whole word: `nullable` and `true$` are names, and a name can begin a function.
+        if (at + word.length >= end || !((after >= 97 && after <= 122) || (after >= 65 && after <= 90) || (after >= 48 && after <= 57) || after === 95 || after === 36 || after === 92 || after >= 128)) return name;
       }
     }
+    return null;
+  }
+
+  /** Add `member`, which ends at `end`, to its owner's list: its name as the index reads it, and where it is. */
+  private listObjectMember(list: ObjectMemberList, name: string, member: SyntaxNode, end: number): void {
+    list.names.push(indexedMemberName(name));
+    const line = member.startPosition.row + 1;
+    // The lines the member runs past its first, counted in the source: nearly
+    // every member has none. The next line break is looked for once it is
+    // passed and not for each member: a literal written on one line has none
+    // to find, and looking from each of its members reads to the end of the
+    // file every time.
+    // What is kept answers for a member that starts between where it was
+    // looked for and where it was found: the next member, and not one inside
+    // a member already counted, which starts before.
+    const start = member.startIndex;
+    if (start < list.newlineFrom || (list.newline !== -1 && list.newline < start)) {
+      list.newline = this.source.indexOf('\n', start);
+      list.newlineFrom = start;
+    }
+    let more = 0;
+    while (list.newline !== -1 && list.newline < end) {
+      more++;
+      list.newlineFrom = list.newline + 1;
+      list.newline = this.source.indexOf('\n', list.newlineFrom);
+    }
+    const delta = (line - list.line).toString(36);
+    list.lines.push(more > 0 ? `${delta}+${more.toString(36)}` : delta);
+    list.line = line;
   }
 
   /** `value` when it is an object literal that owns at least one function member, else null. */
@@ -4449,8 +4587,9 @@ export class TreeSitterExtractor {
             // Extract type annotation references (e.g., const x: ITextModel = ...)
             if (varNode) {
               this.extractVariableTypeAnnotation(child, varNode.id);
-              // The literal's documented data members, as nodes of their own (#3408).
-              this.extractObjectDataMembers(valueNode ?? null, varNode.id);
+              // The literal's data members: a node for each documented one,
+              // and the names of the rest (#3408).
+              this.extractObjectDataMembers(valueNode ?? null, varNode);
             }
 
             // A named object literal owns its function members, exported or

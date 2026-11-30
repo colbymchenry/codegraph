@@ -3537,6 +3537,9 @@ export class ToolHandler {
     const results = cg.searchNodes(query, {
       limit,
       kinds: kind ? [kind as NodeKind] : undefined,
+      // A field of an object literal with no node of its own (#3408) is a
+      // match to list like any other: name, file and line.
+      listedMembers: true,
     });
 
     if (results.length === 0) {
@@ -4591,6 +4594,16 @@ export class ToolHandler {
    * `getExploreOutputBudget` — see #185 for why a fixed 35k cap was a
    * tax on small projects while earning its keep on large ones.
    */
+  /** Whether an object literal lists a member of exactly this name (#3408): it is then in the index, though no node has the name. */
+  private isListedMemberName(cg: CodeGraph, name: string): boolean {
+    try {
+      const lower = name.toLowerCase();
+      return cg.findObjectMembers(name, { limit: 1 }).some((r) => r.node.name.toLowerCase() === lower);
+    } catch {
+      return false;
+    }
+  }
+
   private async handleExplore(args: Record<string, unknown>, namedSizing = true): Promise<ToolResult> {
     const rawQuery = this.validateString(args.query, 'query');
     if (typeof rawQuery !== 'string') return rawQuery;
@@ -4981,6 +4994,17 @@ export class ToolHandler {
       return owned;
     };
 
+    // The members the search matched as members (#3408; Subgraph.memberRoots),
+    // and by their names in small letters.
+    const matchedMemberIds = new Set(subgraph.memberRoots ?? []);
+    const matchedMembersByName = new Map<string, Node[]>();
+    for (const id of matchedMemberIds) {
+      const member = subgraph.nodes.get(id);
+      if (!member) continue;
+      const key = member.name.toLowerCase();
+      matchedMembersByName.set(key, [...(matchedMembersByName.get(key) ?? []), member]);
+    }
+
     const namedSeedIds = new Set<string>();
     // The subset of named seeds that earns the named-FIRST sort tier. We still
     // SEED every ≤3-def name (so RWR / flow ranking is unchanged), but only the
@@ -5118,7 +5142,17 @@ export class ToolHandler {
             .sort((a, b) => a.name.length - b.name.length)
             .slice(0, 3);
         }
-        if (raw.length === 0 && cands.length === 0 && isIdentifierShapedToken(t)) unresolvedNamedTokens.push(t);
+        // A member the query names, which the search matched as one (#3408):
+        // an interface's property, a class's field, an object literal's field
+        // with a node or listed by name. The agent asked for it by name as
+        // surely as for a function.
+        const namedMembers = isPreciseToken(t) ? matchedMembersByName.get(t.toLowerCase()) ?? [] : [];
+        for (const member of namedMembers) {
+          namedSeedIds.add(member.id);
+          tierSeedIds.add(member.id);
+        }
+        if (raw.length === 0 && cands.length === 0 && namedMembers.length === 0 && isIdentifierShapedToken(t)
+          && !this.isListedMemberName(cg, t)) unresolvedNamedTokens.push(t);
         // Bare lowercase words only seed defs their query-siblings corroborate
         // (see the NL-stopword guard above). Filtering CANDS (not picks) applies
         // the guard uniformly to both branches below, including the >3-def
@@ -5261,6 +5295,9 @@ export class ToolHandler {
         ? TYPE_MEMBER_RELEVANCE_WEIGHT
         : RELEVANCE_KIND_WEIGHT[node.kind] ?? DEFAULT_RELEVANCE_KIND_WEIGHT;
       if (!probeIsolation || !(signatureOnly || WEAK_RELEVANCE_KINDS.has(node.kind))) return weight;
+      // A member the query matched as a member is evidence by that match:
+      // nothing uses a field of an object literal as far as the graph records.
+      if (matchedMemberIds.has(node.id)) return weight;
       return isUsageIsolated(node) ? ISOLATED_WEAK_KIND_WEIGHT : weight;
     };
 
@@ -9392,6 +9429,11 @@ export class ToolHandler {
         const isGen = cg.generatedFilePredicate(exact.map((n) => n.filePath));
         return [...exact].sort((a, b) => (isGen(a.filePath) ? 1 : 0) - (isGen(b.filePath) ? 1 : 0));
       }
+      // A field of an object literal that has no node (#3408) is defined all
+      // the same: every member of that name its object lists, each where it is.
+      const lower = symbol.toLowerCase();
+      const listed = cg.findObjectMembers(symbol, { limit: 10 }).map((r) => r.node).filter((n) => n.name.toLowerCase() === lower);
+      if (listed.length > 0) return listed;
       // No exact match — use the single top fuzzy result (e.g. a file basename).
       const fuzzy = cg.searchNodes(symbol, { limit: 10 });
       return fuzzy[0] ? [fuzzy[0].node] : [];

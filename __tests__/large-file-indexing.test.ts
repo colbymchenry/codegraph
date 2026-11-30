@@ -267,7 +267,7 @@ describe('a large file indexes in the time its size asks for', () => {
     expect(actions).toEqual(['act11', 'act7', 'act9']);
   });
 
-  it('TypeScript objects of settings: a field for each comment, none for a member without one', async () => {
+  it('TypeScript objects of settings: a field for each comment, and for a member without one its name in a list', async () => {
     const documented = fill(1.2 * MB, (i) => `  /** How long step ${i} may take, in milliseconds. */\n  stepTimeout${i}: ${1000 + i},\n`,
       'export const SETTINGS = {\n', '} as const;\n');
     const plain = fill(1.2 * MB, (i) => `  stepTimeout${i}: ${1000 + i},\n`, 'export const PLAIN = {\n', '};\n');
@@ -283,8 +283,14 @@ describe('a large file indexes in the time its size asks for', () => {
       docstring: `How long step ${last} may take, in milliseconds.`,
       signature: `= ${1000 + last}`,
     });
-    // What nobody wrote a comment for costs the index nothing: the constant, and no more.
+    // What nobody wrote a comment for costs the index no node: the constant, and no more.
     expect(inFile('src/plain.ts').map((n) => n.name)).toEqual(['PLAIN']);
+    // Each is found by its name all the same, from the list the constant keeps
+    // of them: the last of some forty thousand, with the line it is on.
+    const lastPlain = plain.count - 1;
+    expect(cg!.findObjectMembers(`stepTimeout${lastPlain}`, { limit: 3 }).map((r) => `${r.node.qualifiedName}:${r.node.startLine}`))
+      .toEqual([`PLAIN::stepTimeout${lastPlain}:${lastPlain + 2}`]);
+    expect((await cg!.findRelevantContext(`stepTimeout${lastPlain}`)).memberRoots).toHaveLength(1);
     // A comment gives the member a node, and the three that hold it one each.
     expect(inFile('src/areas.ts', 'field')).toHaveLength(areas.count * 4);
     expect(named('src/areas.ts', `size${areas.count - 1}`).qualifiedName)
