@@ -148,6 +148,11 @@ the cron reads the days that still have raw rows once, oldest first, then works 
 machine's day out, and counts nothing until it has: every count below is a count of users.
 Its place is saved after each day, so a failure or the end of a run costs the day in hand.
 
+When that pass ends, and again whenever `USER_RECORDS_FROM` is moved, every count of users
+is due: the days and the cohorts are counted again, and so are the windows of the last week.
+A window that ended longer ago is dropped, because it is not counted twice and is better
+missing than dated by another rule. On a first deploy there is nothing to drop.
+
 One rule says who is counted (`COUNTS_AS_USER_SQL`), and the windows, the days and the
 cohorts all apply it: a machine with an installed day, unless it was only ever seen in CI, or
 is a container seen on a single day (`machine_days.container` holds the engine's own word
@@ -197,7 +202,9 @@ nothing new once 10 minutes or 900 queries have passed (`RUN_BUDGET_MS`, `MAX_RU
 what did not fit is left exactly as it was for the next hour.
 
 The run ends with one line of counts (`"msg":"rollup run"`), and stores that line and any
-error in `rollup_state`. The dashboard's banner shows the stored error, and how many days the
+error in `rollup_state`, beside what it has to remember between runs. A run that cannot read
+that table does not start: on a blank state it would read the stored rows for proof of
+install all over again, and save the blank over the real one. The dashboard's banner shows the stored error, and how many days the
 last run left for the next, so the reason is on the page and not only in the worker's logs.
 
 Backfill or repair without a redeploy, guarded by the `ADMIN_TOKEN` secret:

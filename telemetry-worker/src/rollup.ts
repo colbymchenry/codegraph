@@ -243,7 +243,7 @@ export function isAgentRun(kind: string, name: string): boolean {
   return kind === 'mcp_tool' || name === 'serve' || name.startsWith('prompt-hook');
 }
 /** isAgentRun, over `usage_daily`. */
-const AGENT_RUN_SQL = `(kind = 'mcp_tool' OR name = 'serve' OR name LIKE 'prompt-hook%')`;
+const AGENT_RUN_SQL = `(kind = 'mcp_tool' OR name = 'serve' OR substr(name, 1, 11) = 'prompt-hook')`;
 
 /** Usage that shows CodeGraph was installed before that day: the upgrade command. */
 export function isUpgradeRun(kind: string, name: string): boolean {
@@ -856,8 +856,13 @@ export async function purgeOldEvents(lane: Lane, env: Env, cutoff: string): Prom
       if (!more()) return result(true);
       await keepWhatOutlives(lane, env, day);
 
+      let eventsLeft = false;
       for (let removed = PURGE_STATEMENTS * PURGE_EVENT_ROWS; removed === PURGE_STATEMENTS * PURGE_EVENT_ROWS; eventTrips++) {
-        if (eventTrips >= PURGE_MAX_ROUND_TRIPS || !more()) return result(true);
+        if (!more()) return result(true);
+        if (eventTrips >= PURGE_MAX_ROUND_TRIPS) {
+          eventsLeft = true;
+          break;
+        }
         removed = changesOf(await lane.batch(times(() => delEvents.bind(day))));
         deleted += removed;
       }
@@ -866,6 +871,8 @@ export async function purgeOldEvents(lane: Lane, env: Env, cutoff: string): Prom
         removed = changesOf(await lane.batch(times(() => delUsage.bind(day))));
         usageDeleted += removed;
       }
+      // The day still has events: the next run takes it up again.
+      if (eventsLeft) return result(true);
     }
   } catch (err) {
     return result(true, String(err));
@@ -1200,7 +1207,9 @@ interface RunState {
   /**
    * Where the one pass that records proof of install from stored rows has got to:
    * '' before it starts, the last day read while it reads, 'sweep' while it works
-   * the installed days out, 'done' after.
+   * the installed days out, 'done' after. Kept under a key of its own
+   * (`proof_scan`): the pass of #3542 used `installed_scan`, and a 'done' left
+   * there by it would have this one skipped with every proof column still empty.
    */
   installedScan: string;
 }
@@ -1219,16 +1228,21 @@ function stamps(value: string | undefined): Record<string, string> {
 async function loadState(lane: Lane, env: Env): Promise<RunState> {
   const rows = await lane.all<{ key: string; value: string }>(
     env.DB.prepare(
-      `SELECT key, value FROM rollup_state WHERE key IN ('regular', 'windows', 'cohorts', 'checked', 'installed_scan')`,
+      `SELECT key, value FROM rollup_state
+        WHERE key IN ('regular', 'windows', 'cohorts', 'checked', 'proof_scan', 'proof_records_from')`,
     ),
   );
   const byKey = new Map(rows.map((r) => [r.key, r.value]));
+  let installedScan = byKey.get('proof_scan') ?? '';
+  // The installed days were worked out with another beginning of the records
+  // (USER_RECORDS_FROM was moved): the proof stands, and the days are worked out again.
+  if (installedScan === 'done' && byKey.get('proof_records_from') !== userRecordsFrom(env)) installedScan = 'sweep';
   return {
     regular: stamps(byKey.get('regular')),
     windows: stamps(byKey.get('windows')),
     cohorts: byKey.get('cohorts') ?? '',
     checked: byKey.get('checked') ?? '',
-    installedScan: byKey.get('installed_scan') ?? '',
+    installedScan,
   };
 }
 
@@ -1257,11 +1271,12 @@ async function saveState(
     put('windows', JSON.stringify(state.windows)),
     put('cohorts', state.cohorts),
     put('checked', state.checked),
-    put('installed_scan', state.installedScan),
+    put('proof_scan', state.installedScan),
     put('last_run', JSON.stringify(summary)),
     // Kept until a run ends clean, with when it happened: the dashboard's banner reads it.
     put('last_error', error === null ? '' : JSON.stringify({ at, message: error.slice(0, 500) })),
   ];
+  if (state.installedScan === 'done') statements.push(put('proof_records_from', userRecordsFrom(env)));
   if (error === null) statements.push(put('last_ok', at));
   if (purgedBefore !== null) statements.push(env.DB.prepare(PURGED_BEFORE_UPSERT).bind(purgedBefore, at));
   // Through the lane, closed or not: a refusal here is waited out like any other,
@@ -1325,11 +1340,15 @@ export async function runScheduled(env: Env, atMs: number): Promise<void> {
     console.error(JSON.stringify({ msg: `${step} failed`, err: String(err) }));
   };
 
-  let state: RunState = { regular: {}, windows: {}, cohorts: '', checked: '', installedScan: '' };
+  // Without the state nothing says what is done. A run on a blank one would read
+  // the stored rows for proof of install all over again, count every day again, and
+  // save that blank over the real one: the next hour reads it instead.
+  let state: RunState;
   try {
     state = await loadState(lane, env);
   } catch (err) {
-    failure('state read', err);
+    console.error(JSON.stringify({ msg: 'state read failed', err: String(err) }));
+    throw new Error(`rollup run not started: state read: ${String(err)}`);
   }
 
   let purge: PurgeResult | null = null;
@@ -1350,6 +1369,29 @@ export async function runScheduled(env: Env, atMs: number): Promise<void> {
       failure('install-proof pass', err);
     }
     state.installedScan = scan.at;
+    if (scan.at === 'done') {
+      // Every installed day has just been worked out, so every count of users made
+      // before now (by an earlier dating, if there was one) is due again. The older
+      // days lose their user count, which the check below reads as due; the cohorts
+      // and the windows are emptied, small tables all three, and counted afresh (a
+      // window that ended more than a week ago is not counted again, and is better
+      // missing than dated by another rule). On a first deploy none of it exists yet.
+      try {
+        await lane.batch([
+          env.DB.prepare(`UPDATE daily_machines SET user_machines = NULL WHERE user_machines IS NOT NULL`),
+          env.DB.prepare(`DELETE FROM cohort_retention`),
+          env.DB.prepare(`DELETE FROM cohort_activation`),
+          env.DB.prepare(`DELETE FROM window_machines`),
+        ]);
+        state.regular = {};
+        state.windows = {};
+        state.cohorts = '';
+        state.checked = '';
+      } catch (err) {
+        failure('user-count reset', err);
+        state.installedScan = 'sweep';
+      }
+    }
   }
   const usersKnown = state.installedScan === 'done';
 
