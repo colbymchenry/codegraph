@@ -146,4 +146,69 @@ describe.each(['native', 'wasm'].filter((backend) => backend === 'wasm' || kerne
     expect([...fromSettings.nodes.values()].filter((n) => n.kind === 'field')).toEqual([]);
     expect(fromSettings.nodes.has(one('readSettings').id)).toBe(true);
   });
+
+  it('a walk reads the edges to what a bridge made, whose ids begin with no kind\'s name', async () => {
+    // An Expo module of 300 functions, and one function that calls them all.
+    // The bridge gives each function a node with an id of its own
+    // (`expo-module:<file>:<module>:<name>:<line>`), kind `method`. A walk that
+    // read only the stretches of the edge index its kinds' names begin went
+    // to none of them: the release sweep found it, in a question that named
+    // one of them and was answered without the class that holds it.
+    const count = 300;
+    fs.mkdirSync(path.join(dir, 'ios'));
+    fs.mkdirSync(path.join(dir, 'src'));
+    fs.writeFileSync(path.join(dir, 'package.json'), '{"name":"big","dependencies":{"expo":"^51.0.0","expo-modules-core":"^1.12.0"}}\n');
+    fs.writeFileSync(path.join(dir, 'ios', 'BigModule.swift'),
+      `import ExpoModulesCore\n\npublic class BigModule: Module {\n  public func definition() -> ModuleDefinition {\n    Name("Big")\n${Array.from({ length: count }, (_, i) => `    AsyncFunction("fn${i}") { (x: Int) -> Int in\n      return x\n    }\n`).join('')}  }\n}\n`);
+    fs.writeFileSync(path.join(dir, 'src', 'use.ts'),
+      `import { requireNativeModule } from 'expo-modules-core';\n\nconst Big = requireNativeModule('Big');\n\nexport function use() {\n${Array.from({ length: count }, (_, i) => `  Big.fn${i}(1);\n`).join('')}}\n`);
+    cg = await CodeGraph.init(dir, { index: true });
+    const g = cg;
+    const nodes = everyNode(g);
+    const bridged = nodes.filter((n) => !n.id.startsWith(`${n.kind}:`));
+    expect(bridged.length).toBeGreaterThanOrEqual(count);
+    expect(new Set(bridged.map((n) => n.kind))).toEqual(new Set(['method']));
+    // The rule a bridge is held to: an id that begins with a kind's name is a node of that kind.
+    for (const n of nodes) {
+      const named = NODE_KINDS.find((kind) => n.id.startsWith(`${kind}:`));
+      if (named !== undefined) expect(n.kind, n.id).toBe(named);
+    }
+
+    const use = nodes.filter((n) => n.name === 'use' && n.kind === 'function');
+    expect(use).toHaveLength(1);
+    expect(g.getOutgoingEdges(use[0]!.id).length).toBeGreaterThan(256);
+    const queries = (g as unknown as { queries: Record<string, unknown> }).queries;
+    const toKinds = (kinds: NodeKind[]): Edge[] =>
+      (queries.getOutgoingEdgesToKinds as (id: string, edgeKinds: undefined, nodeKinds: NodeKind[]) => Edge[]).call(queries, use[0]!.id, undefined, kinds);
+    // Asked for methods, every call to a bridged method is read; so is it when asked for what explore keeps.
+    expect(toKinds(['method']).filter((e) => e.kind === 'calls')).toHaveLength(count);
+    const kept: NodeKind[] = ['function', 'method', 'class', 'interface', 'type_alias', 'struct', 'trait', 'component', 'route', 'variable', 'constant', 'enum', 'module', 'namespace'];
+    expect(toKinds(kept)).toEqual(g.getOutgoingEdges(use[0]!.id));
+    // Asked only for kinds it has no edge to, nothing; the caller is told nothing it would drop.
+    expect(toKinds(['field', 'property'])).toEqual(g.getOutgoingEdges(use[0]!.id).filter((e) => !g.getNode(e.target)!.id.startsWith('constant:') && !g.getNode(e.target)!.id.startsWith('function:') && !g.getNode(e.target)!.id.startsWith('class:')));
+
+    // And the walk itself: what it returned when it read every edge.
+    const readingEveryEdge = new GraphTraverser(new Proxy(queries, {
+      get(target, property, receiver) {
+        if (property === 'getOutgoingEdgesToKinds') {
+          return (id: string, kinds: unknown) => (target.getOutgoingEdges as (id: string, kinds: unknown) => Edge[]).call(target, id, kinds);
+        }
+        const value = Reflect.get(target, property, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    }) as never);
+    const shown = (sub: { nodes: Map<string, Node>; edges: Edge[] }) => ({
+      nodes: [...sub.nodes.keys()],
+      edges: sub.edges.map((e) => `${e.source}|${e.target}|${e.kind}|${e.line ?? -1}|${e.column ?? -1}`),
+    });
+    for (const options of [
+      { direction: 'both', nodeKinds: kept, limit: 100, maxDepth: 3 },
+      { direction: 'outgoing', nodeKinds: ['method'], limit: 1000, maxDepth: 1 },
+      { direction: 'both', nodeKinds: kept, limit: 25, maxDepth: 1 },
+    ] as TraversalOptions[]) {
+      const got = shown(g.traverse(use[0]!.id, options));
+      expect(got, JSON.stringify(options)).toEqual(shown(readingEveryEdge.traverseBFS(use[0]!.id, options)));
+      expect(got.nodes.filter((id) => id.startsWith('expo-module:')).length, JSON.stringify(options)).toBeGreaterThan(20);
+    }
+  });
 });
