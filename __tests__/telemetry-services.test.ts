@@ -513,9 +513,10 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
 
       expect(error).toBeNull();
       expect(summary).toMatchObject({ days: AGAIN, failed: 0, retries: 0 });
-      // The two dozen statements of a day used to be one batch. (The largest now is
-      // the run's own state: nine one-row writes.)
-      expect(Math.max(...sizes)).toBeLessThanOrEqual(9);
+      // The two dozen statements of a day used to be one batch. (The largest now are
+      // the sixteen small index statements that record, for a sixteenth of the machines
+      // each, who was installed on a day.)
+      expect(Math.max(...sizes)).toBeLessThanOrEqual(16);
       // Every round trip of the run is followed by a pause in proportion to it. (The
       // summary line is written before the run's last write, of its own state.)
       expect(sizes).toHaveLength(Number(summary!.queries) + 1);
@@ -1051,6 +1052,75 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
       at('2026-10-04T12:00:00Z');
       expect(await post(M1, [usage('2026-09-30', 1), install('2026-10-04T11:00:00Z')])).toBe(204);
       expect(installedDay(M1)).toBe('2026-09-30');
+    });
+
+    // Nobody upgrades what is not installed. An existing user who moves to a new
+    // version without running the installer again is still a user, and is not a new
+    // one on the day of the upgrade.
+    it('takes an upgrade as proof of an install older than itself: counted, and not as a new user', async () => {
+      const install = (ts: string, kind: string): Row => ({ event: 'install', ts, props: { scope: 'global', kind } });
+      const OLD_HAND = '00000000-0000-4000-8000-0000000000c1';
+      const REFRESHED = '00000000-0000-4000-8000-0000000000c2';
+      const KNOWN = '00000000-0000-4000-8000-0000000000c3';
+      const NEW_ID = '00000000-0000-4000-8000-0000000000c4';
+
+      // Used from the command line since September, never through the installer or an agent.
+      at('2026-09-21T12:00:00Z');
+      expect(await post(OLD_HAND, [index('2026-09-20T11:00:00Z')])).toBe(204);
+      expect(await post(REFRESHED, [index('2026-09-20T11:00:00Z')])).toBe(204);
+      expect(installedDay(OLD_HAND)).toBeNull();
+
+      // It runs `codegraph upgrade` on Oct 3: a user since its first day on record.
+      at('2026-10-04T12:00:00Z');
+      expect(await post(OLD_HAND, [usageOf('2026-10-03', 'cli_command', 'upgrade')])).toBe(204);
+      expect(installedDay(OLD_HAND)).toBe('2026-09-20');
+      // The installer finding an earlier setup to refresh says the same.
+      expect(await post(REFRESHED, [install('2026-10-04T11:00:00Z', 'upgrade')])).toBe(204);
+      expect(installedDay(REFRESHED)).toBe('2026-09-20');
+
+      // A machine known to have installed on Oct 1 keeps that day when it upgrades later,
+      // though it was first seen (indexing, before it installed) in September.
+      at('2026-09-26T12:00:00Z');
+      expect(await post(KNOWN, [index('2026-09-25T11:00:00Z')])).toBe(204);
+      at('2026-10-01T12:00:00Z');
+      expect(await post(KNOWN, [install('2026-10-01T11:00:00Z', 'fresh')])).toBe(204);
+      at('2026-10-04T12:00:00Z');
+      expect(await post(KNOWN, [usageOf('2026-10-03', 'cli_command', 'upgrade'), install('2026-10-04T11:00:00Z', 'reinstall')])).toBe(204);
+      expect(installedDay(KNOWN)).toBe('2026-10-01');
+
+      // An id never seen before whose first word is an upgrade: a user from that day, which is all that is known.
+      expect(await post(NEW_ID, [install('2026-10-04T11:30:00Z', 'reinstall')])).toBe(204);
+      expect(installedDay(NEW_ID)).toBe('2026-10-04');
+
+      // None of the first three is a new user on the day it upgraded.
+      await nightly(RUN);
+      expect(one(`SELECT coalesce(sum(machines), 0) AS n FROM cohort_activation WHERE first_day = '2026-10-03'`)?.n).toBe(0);
+      expect(one(`SELECT coalesce(sum(machines), 0) AS n FROM cohort_activation WHERE first_day = '2026-10-04'`)?.n).toBe(1);
+      expect(one(`SELECT coalesce(sum(machines), 0) AS n FROM cohort_activation WHERE first_day = '2026-09-20'`)?.n).toBe(2);
+    });
+
+    it('reads an upgrade the same way from rows stored before it was recorded', async () => {
+      const event = db.prepare(
+        `INSERT INTO events (received_at, ts, day, event, machine_id, props) VALUES (?1 || 'T10:00:00.000Z', NULL, ?1, ?2, ?3, ?4)`,
+      );
+      const counter = db.prepare(`INSERT INTO usage_daily (day, machine_id, kind, name, count) VALUES (?, ?, 'cli_command', ?, 1)`);
+      const seen = db.prepare('INSERT INTO machine_first_seen (machine_id, first_day) VALUES (?, ?)');
+      for (const machine of [M1, M2, M3, SANDBOX]) seen.run(machine, '2026-09-10');
+      // M1 upgrades with the command, M2's installer refreshes an earlier setup, and
+      // M3 installed for the first time on Sep 15 and upgraded on the 28th.
+      counter.run('2026-09-28', M1, 'upgrade');
+      event.run('2026-09-28', 'install', M2, '{"kind":"reinstall"}');
+      event.run('2026-09-15', 'install', M3, '{"kind":"fresh"}');
+      counter.run('2026-09-28', M3, 'upgrade');
+      event.run('2026-09-28', 'index', SANDBOX, '{}');
+
+      await nightly(RUN);
+      expect([installedDay(M1), installedDay(M2), installedDay(M3), installedDay(SANDBOX)]).toEqual([
+        '2026-09-10',
+        '2026-09-10',
+        '2026-09-15',
+        null,
+      ]);
     });
 
     it('stores that a machine reported from a container, for the day', async () => {

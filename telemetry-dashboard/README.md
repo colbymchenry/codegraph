@@ -89,6 +89,12 @@ indexed, which is what a sandbox does, is not a user. Nor is a CI run, or a cont
 was seen once whatever was installed in its image; a container that comes back on a second
 day is somebody's working environment and counts as any machine does.
 
+An upgrade counts as an install, and as an older one than the day it is seen on: nobody
+upgrades what is not installed. A machine that runs `codegraph upgrade`, or whose installer
+finds an earlier setup to refresh, has been a user for as long as it has been on record. So
+an existing user who moves to a new version without running the installer again is counted,
+and is not a new user on the day of the upgrade.
+
 The headline tile, the daily chart, and the new-user, retention and first-use panels all
 count users. Every machine seen stays on the page beside them, named as machines, and
 "production users" is no longer a label anywhere on it.

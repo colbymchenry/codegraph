@@ -15,7 +15,10 @@
 -- over rows that do not exist yet: none of them reads or rewrites a table.
 
 -- The day a machine became a user, lowered as earlier evidence arrives and never
--- raised. NULL until it is one. Set by the ingest path as events are stored, and
+-- raised. NULL until it is one. An upgrade is proof of an install older than
+-- itself, so it sets a machine not already known to be installed to its first
+-- day on record: an existing user who upgrades is counted, and is not a new
+-- user on the day of the upgrade. Set by the ingest path as events are stored, and
 -- once by the cron for what was stored before this column existed.
 ALTER TABLE machine_first_seen ADD COLUMN installed_day TEXT;
 -- Cohorts are read by the day machines became users. Partial, so creating it

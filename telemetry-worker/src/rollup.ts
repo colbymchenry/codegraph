@@ -217,6 +217,12 @@ const DAILY_MACHINES = `INSERT INTO daily_machines (day, machines, prod_machines
 // engine on it, which cannot happen before it is set up for that agent. A machine
 // that only ever indexed is not one. `machine_first_seen.installed_day` is the
 // earliest day on record that either happened (migrations/0006).
+//
+// An upgrade is proof of an install too, and of an older one than the day it is
+// seen on: nobody upgrades what is not installed. A machine that runs `codegraph
+// upgrade`, or whose installer found an earlier setup to refresh, has been a user
+// for as long as it has been on record, so its `installed_day` is its first day
+// and not the day of the upgrade. It is counted, and it is not a new user that day.
 
 /** Usage only a machine set up for an agent produces: the MCP server, a tool call, the prompt hook. */
 export function isAgentRun(kind: string, name: string): boolean {
@@ -225,23 +231,50 @@ export function isAgentRun(kind: string, name: string): boolean {
 /** isAgentRun, over `usage_daily`. */
 const AGENT_RUN_SQL = `(kind = 'mcp_tool' OR name = 'serve' OR name LIKE 'prompt-hook%')`;
 
+/** Usage that shows CodeGraph was installed before that day: the upgrade command. */
+export function isUpgradeRun(kind: string, name: string): boolean {
+  return kind === 'cli_command' && name === 'upgrade';
+}
+/** isUpgradeRun, over `usage_daily`. */
+const UPGRADE_RUN_SQL = `(kind = 'cli_command' AND name = 'upgrade')`;
+
+/** The installer's own word for what it found: `fresh` on a machine with no setup, these on one that had one. */
+export const REINSTALL_KINDS: readonly string[] = ['upgrade', 'reinstall'];
+/** An `install` event's kind is one of REINSTALL_KINDS, over `events`. */
+const REINSTALL_SQL = `coalesce(json_extract(props, '$.kind'), '') IN (${REINSTALL_KINDS.map((kind) => `'${kind}'`).join(', ')})`;
+
 /**
- * Lower `installed_day` to this day for the machines of one id range that the
- * day's rows show installed: `?1` the day, `?2` and `?3` the range. The ingest
- * path does the same as each batch is stored (src/index.ts); these are for rows
- * stored before it did, and for a day's rows before the purge takes them.
+ * Lower `installed_day` for the machines of one id range that the day's rows show
+ * installed: `?1` the day, `?2` and `?3` the range. To that day for a first
+ * install or an agent start, and to the machine's first day for an upgrade. The
+ * ingest path does the same as each batch is stored (src/index.ts); these are for
+ * rows stored before it did, and for a day's rows before the purge takes them.
  */
 const INSTALLED_DAY: readonly string[] = [
   `UPDATE machine_first_seen
       SET installed_day = ?1
     WHERE (installed_day IS NULL OR installed_day > ?1)
       AND machine_id IN (SELECT machine_id FROM events
-                          WHERE day = ?1 AND event = 'install' AND machine_id >= ?2 AND machine_id < ?3)`,
+                          WHERE day = ?1 AND event = 'install' AND machine_id >= ?2 AND machine_id < ?3
+                            AND NOT ${REINSTALL_SQL})`,
   `UPDATE machine_first_seen
       SET installed_day = ?1
     WHERE (installed_day IS NULL OR installed_day > ?1)
       AND machine_id IN (SELECT machine_id FROM usage_daily
                           WHERE day = ?1 AND machine_id >= ?2 AND machine_id < ?3 AND ${AGENT_RUN_SQL})`,
+  // An upgrade says "installed before today", so it moves a machine not known to
+  // have been: one with an install on record from that day or earlier keeps it.
+  `UPDATE machine_first_seen
+      SET installed_day = first_day
+    WHERE (installed_day IS NULL OR installed_day > ?1)
+      AND machine_id IN (SELECT machine_id FROM events
+                          WHERE day = ?1 AND event = 'install' AND machine_id >= ?2 AND machine_id < ?3
+                            AND ${REINSTALL_SQL})`,
+  `UPDATE machine_first_seen
+      SET installed_day = first_day
+    WHERE (installed_day IS NULL OR installed_day > ?1)
+      AND machine_id IN (SELECT machine_id FROM usage_daily
+                          WHERE day = ?1 AND machine_id >= ?2 AND machine_id < ?3 AND ${UPGRADE_RUN_SQL})`,
 ];
 
 /**
@@ -633,8 +666,12 @@ export interface PurgeResult {
   capped: boolean;
 }
 
-/** Statements per round trip when a day's rows are read for what a machine keeps. */
-const KEEP_BATCH = 8;
+/**
+ * Statements per round trip when a day's rows are read for what a machine keeps.
+ * Each is small (one sixteenth of the machines of one day, by index), and the
+ * one-time pass over every retained day makes thousands of them.
+ */
+const KEEP_BATCH = 16;
 
 /** One day's statements, each over a sixteenth of the machines, a few to a round trip. */
 async function perMachineRange(lane: Lane, env: Env, day: string, statements: readonly string[]): Promise<void> {

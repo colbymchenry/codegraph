@@ -126,7 +126,10 @@ unnested with `json_each`, one row per element. Before rolling up a day it folds
 **Knows who is a user** (migration `0006`). A machine id is new for every fresh container,
 so most ids are seen on one day only. `machine_first_seen.installed_day` is the earliest day
 on record that the installer ran on a machine or an agent started the engine on it; a
-machine that only ever indexed has none and is not a user. The ingest path sets it as each
+machine that only ever indexed has none and is not a user. An upgrade (the `upgrade`
+command, or an installer run that found an earlier setup) is proof of an install older than
+itself, so it dates a machine not already known to be installed to its first day on record:
+counted, and not as a new user that day. The ingest path sets it as each
 batch is stored. For the rows stored before it did, the cron reads the retained days once,
 oldest first, and counts nothing until it has: every count below is a count of users.
 `machine_days.container` holds the engine's own word that it ran in a container (schema 3
