@@ -12,6 +12,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+
+## [1.6.7] - 2026-11-30
+
 ### Highlights
 
 - **Codex CLI gets CodeGraph context on your prompt.** `codegraph install` now offers Codex the prompt hook Claude Code has: ask how something works or what a change affects, and Codex is handed the relevant code before it picks a tool. Open Codex and type `/hooks` once after installing to review it.
@@ -2144,3 +2147,4 @@ Thanks @andreinknv for the substantive draft this release was based on.
 [1.6.4]: https://github.com/colbymchenry/codegraph/releases/tag/v1.6.4
 [1.6.5]: https://github.com/colbymchenry/codegraph/releases/tag/v1.6.5
 [1.6.6]: https://github.com/colbymchenry/codegraph/releases/tag/v1.6.6
+[1.6.7]: https://github.com/colbymchenry/codegraph/releases/tag/v1.6.7
