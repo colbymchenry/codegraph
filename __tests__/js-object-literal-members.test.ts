@@ -649,7 +649,9 @@ describe.each(['native', 'wasm'].filter((backend) => backend === 'wasm' || kerne
       expect(listed(g, 'mutableTwo')).toEqual(['MUTABLE::mutableTwo:3']);
       expect(listed(g, 'legacyTwo')).toEqual(['LEGACY::legacyTwo:4']);
       expect(listed(g, 'wrappedDeep')).toEqual(['WRAPPED::wrappedTwo::wrappedDeep:5']);
-      for (const term of ['tinyOne', 'rowTwo', 'calledTwo', 'localTwo', 'a'.repeat(60)]) expect(listed(g, term), term).toEqual([]);
+      // A literal handed to the call a declaration is initialized with is the declaration's.
+      expect(listed(g, 'calledTwo')).toEqual(['CALLED::calledTwo:7']);
+      for (const term of ['tinyOne', 'rowTwo', 'localTwo', 'a'.repeat(60)]) expect(listed(g, term), term).toEqual([]);
       // What the signature shows whole is found through the owner, as it always was.
       expect(g.searchNodes('tinyTwo').map((r) => r.node.name)).toContain('TINY');
       expect(node(g, 'NEARLY').signature!.endsWith('...')).toBe(false);
@@ -838,6 +840,208 @@ describe.each(['native', 'wasm'].filter((backend) => backend === 'wasm' || kerne
       const line = `var CFG={${Array.from({ length: 400 }, (_, i) => `k${i + 1}:${i}`).join(',')}};` + 'function a(){return CFG}'.repeat(40);
       const g = await index({ 'vendor/app.min.js': line });
       expect(listed(g, 'k200')).toEqual([]);
+    });
+  });
+
+  describe('members of what a module exports, assigns or hands to a call (#3408)', () => {
+    /** What a term finds in the lists: `path:line`, closest first. */
+    const listed = (g: CodeGraph, term: string) =>
+      g.findObjectMembers(term, { limit: 10 }).map(({ node: n }) => `${n.qualifiedName}:${n.startLine}`);
+    const fields = (g: CodeGraph, file: string) => g.getNodesInFile(file).filter((n) => n.kind === 'field').map((n) => n.qualifiedName);
+    const long = "'a value long enough to pass the hundred characters a signature shows, yes it is that long'";
+
+    it('lists the members of a default export on its file, whatever the export is wrapped in', async () => {
+      const g = await index({
+        'locales/en.ts': ['export default {', "  greetingTitle: 'Hello',", '  farewell: {', "    farewellNote: 'Bye',", '  },', '};', ''].join('\n'),
+        'typed.ts': "export default {\n  typedOption: 1,\n} satisfies Record<string, number>;\n",
+        'frozen.ts': 'export default ({\n  frozenOption: 1,\n} as const);\n',
+        'vite.config.ts': ["import { defineConfig } from 'vite';", 'export default defineConfig({', '  server: {', '    strictPort: true,', '  },', '  chunkSizeLimit: 900,', '});', ''].join('\n'),
+        // Short enough that a signature would show it whole: the file has no signature, so it is listed.
+        'tiny.ts': 'export default { tinyOption: 1 };\n',
+      });
+      expect(listed(g, 'greetingTitle')).toEqual(['locales/en.ts::greetingTitle:2']);
+      expect(listed(g, 'farewellNote')).toEqual(['locales/en.ts::farewell::farewellNote:4']);
+      expect(listed(g, 'typedOption')).toEqual(['typed.ts::typedOption:2']);
+      expect(listed(g, 'frozenOption')).toEqual(['frozen.ts::frozenOption:2']);
+      expect(listed(g, 'strictPort')).toEqual(['vite.config.ts::server::strictPort:4']);
+      expect(listed(g, 'chunkSizeLimit')).toEqual(['vite.config.ts::chunkSizeLimit:6']);
+      expect(listed(g, 'tinyOption')).toEqual(['tiny.ts::tinyOption:1']);
+      // No node is added for any of it: the files hold what they held.
+      for (const file of ['locales/en.ts', 'typed.ts', 'frozen.ts', 'tiny.ts']) {
+        expect(g.getNodesInFile(file).map((n) => n.kind), file).toEqual(['file']);
+      }
+      // The listed member is read back by its id, and its source with it.
+      const found = g.findObjectMembers('strictPort')[0]!.node;
+      expect(g.getNode(found.id)).toEqual(found);
+      expect(await g.getCode(found.id)).toContain('strictPort: true');
+    });
+
+    it('lists what a module assigns to a name at its top level, and nothing assigned elsewhere', async () => {
+      const g = await index({
+        'config.js': [
+          'module.exports = {',          // 1
+          '  retryCeiling: 5,',          // 2
+          '};',                          // 3
+          'exports.limits = { limitOne: 1 };',            // 4
+          'module.exports.extra = { extraOne: 1 };',      // 5
+          "window.APP_CONFIG = { windowKey: 'x' };",      // 6
+          'globalSettings = { globalKey: 1 };',           // 7
+          'this.notListed = { thisKey: 1 };',             // 8
+          'table[key] = { computedKey: 1 };',             // 9
+          'function setup() {',                           // 10
+          '  module.exports.late = { lateKey: 1 };',      // 11
+          '  options = { reassignedKey: 1 };',            // 12
+          '}',
+          '',
+        ].join('\n'),
+      });
+      expect(listed(g, 'retryCeiling')).toEqual(['config.js::retryCeiling:2']);
+      expect(listed(g, 'limitOne')).toEqual(['config.js::limitOne:4']);
+      expect(listed(g, 'extraOne')).toEqual(['config.js::extraOne:5']);
+      expect(listed(g, 'windowKey')).toEqual(['config.js::windowKey:6']);
+      expect(listed(g, 'globalKey')).toEqual(['config.js::globalKey:7']);
+      for (const term of ['thisKey', 'computedKey', 'lateKey', 'reassignedKey']) expect(listed(g, term), term).toEqual([]);
+    });
+
+    it('lists the literals handed to the call or the `new` a declaration is initialized with, under the declaration', async () => {
+      const g = await index({
+        'store.ts': [
+          "import { defineStore } from 'pinia';",                      // 1
+          "export const useCart = defineStore('cart', {",              // 2
+          '  // How many items the cart holds before it refuses more.',// 3
+          '  cartItemLimit: 50,',                                      // 4
+          "  cartCurrencyCode: 'USD',",                                // 5
+          "  nestedCartOptions: { cartRoundingMode: 'half-even' },",   // 6
+          '});',                                                       // 7
+          `export const store = new Store({ storeOption: ${long} }, { secondLiteralKey: 1 });`, // 8
+          `export const chained = make({ innerOnly: ${long} }).build();`,                       // 9
+          `export const nestedCall = outer(inner({ twoCallsDeep: ${long} }));`,                 // 10
+          '',
+        ].join('\n'),
+      });
+      expect(listed(g, 'cartCurrencyCode')).toEqual(['useCart::cartCurrencyCode:5']);
+      expect(listed(g, 'cartRoundingMode')).toEqual(['useCart::nestedCartOptions::cartRoundingMode:6']);
+      expect(listed(g, 'storeOption')).toEqual(['store::storeOption:8']);
+      expect(listed(g, 'secondLiteralKey')).toEqual(['store::secondLiteralKey:8']);
+      // A documented member of a literal handed to a call is a node under the declaration.
+      expect(fields(g, 'store.ts')).toEqual(['useCart::cartItemLimit']);
+      expect(node(g, 'useCart::cartItemLimit').docstring).toBe('How many items the cart holds before it refuses more.');
+      // Only what is handed to the call the value is: not a call it is made on, nor a call inside it.
+      for (const term of ['innerOnly', 'twoCallsDeep']) expect(listed(g, term), term).toEqual([]);
+    });
+
+    it('lists the members of a class property, and of an object that owns functions, under what holds them', async () => {
+      const g = await index({
+        'service.ts': [
+          'export class Service {',                 // 1
+          '  static defaults = {',                  // 2
+          '    requestBudgetMs: 800,',              // 3
+          '    // Documented in a class property.', // 4
+          '    documentedBudget: 2,',               // 5
+          '  };',
+          '  instanceOptions = { instanceKey: 1 };',// 7
+          '  plain = 3;',
+          '}',
+          '',
+        ].join('\n'),
+        'api.ts': [
+          'export default {',                                    // 1
+          `  apiBaseLabel: ${long},`,                            // 2
+          '  load() { return 1; },',                             // 3
+          '  apiRetryCount: 3,',                                 // 4
+          '};',
+          '',
+        ].join('\n'),
+        'legacy.js': [
+          'module.exports = {',                                  // 1
+          `  legacyLabel: ${long},`,                             // 2
+          '  start() { return 1; },',                            // 3
+          '  legacyRetryCount: 3,',                              // 4
+          '};',
+          'function build() {',                                  // 6
+          `  const api = { localLabel: ${long}, run() { return 1; }, localRetryCount: 2 };`, // 7
+          `  const plain = { plainLocalLabel: ${long}, plainLocalCount: 2 };`,               // 8
+          '  return [api, plain];',
+          '}',
+          '',
+        ].join('\n'),
+      });
+      expect(listed(g, 'requestBudgetMs')).toEqual(['Service::defaults::requestBudgetMs:3']);
+      expect(listed(g, 'instanceKey')).toEqual(['Service::instanceOptions::instanceKey:7']);
+      expect(fields(g, 'service.ts')).toEqual(['Service::defaults::documentedBudget']);
+      // The owner an object with functions already has holds its other members too.
+      expect(listed(g, 'apiRetryCount')).toEqual(['default::apiRetryCount:4']);
+      expect(listed(g, 'legacyRetryCount')).toEqual(['module.exports::legacyRetryCount:4']);
+      expect(listed(g, 'localRetryCount')).toEqual(['build::api::localRetryCount:7']);
+      // An object of values written inside a function is a working value, and is not listed.
+      for (const term of ['plainLocalLabel', 'plainLocalCount']) expect(listed(g, term), term).toEqual([]);
+    });
+
+    it('gives a documented member of an exported object a node at file scope, found by its comment', async () => {
+      const g = await index({
+        'messages.ts': [
+          'export default {',                                   // 1
+          "  plainMessage: 'x',",                               // 2
+          '  /** zzexportedtoken shown when the cart is empty */', // 3
+          "  emptyCartMessage: 'Nothing here yet',",            // 4
+          '  group: {',                                         // 5
+          '    // zznestedexporttoken',                         // 6
+          '    nestedMessage: 1,',                              // 7
+          '  },',
+          '};',
+          '',
+        ].join('\n'),
+      });
+      expect(fields(g, 'messages.ts')).toEqual(['emptyCartMessage', 'group', 'group::nestedMessage']);
+      expect(node(g, 'emptyCartMessage')).toMatchObject({ kind: 'field', startLine: 4, signature: "= 'Nothing here yet'" });
+      expect((await g.findRelevantContext('zzexportedtoken')).nodes.has(node(g, 'emptyCartMessage').id)).toBe(true);
+      expect((await g.findRelevantContext('zznestedexporttoken')).nodes.has(node(g, 'group::nestedMessage').id)).toBe(true);
+      // Listed too, marked as having their nodes, and answered with them.
+      expect(g.findObjectMembers('emptyCartMessage').map((r) => r.node.id)).toEqual([node(g, 'emptyCartMessage').id]);
+      expect(listed(g, 'plainMessage')).toEqual(['messages.ts::plainMessage:2']);
+    });
+
+    it('keeps one list for a file, each value where it is written, and none for a component', async () => {
+      const g = await index({
+        'two.js': ['exports.first = {', '  firstKey: 1,', '};', '', 'exports.second = {', '  secondKey: 2,', '};', 'module.exports.third = { thirdKey: 3 };', ''].join('\n'),
+        'Card.vue': ['<script>', 'export default {', "  name: 'Card',", '  cardPadding: 4,', '};', '</script>', '<template><div /></template>', ''].join('\n'),
+      });
+      expect(listed(g, 'firstKey')).toEqual(['two.js::firstKey:2']);
+      expect(listed(g, 'secondKey')).toEqual(['two.js::secondKey:6']);
+      expect(listed(g, 'thirdKey')).toEqual(['two.js::thirdKey:8']);
+      // A single-file component's default export is the component: its options are not settings.
+      expect(listed(g, 'cardPadding')).toEqual([]);
+    });
+
+    it('reads no more lists for a word than a lookup may, and still finds a name among thousands of them', async () => {
+      // Three hundred files, each a list of two names that share a word.
+      const files: Record<string, string> = {};
+      for (let i = 0; i < 300; i++) files[`locales/part${i}.ts`] = `export default {\n  sharedWord${i}: ${i},\n  otherKey${i}: ${i},\n};\n`;
+      const g = await index(files);
+      const budget: { chars: number; rows?: number } = { chars: 1_000_000 };
+      expect(g.findObjectMembers('shared', { limit: 5, budget })).toHaveLength(5);
+      // Every list holds the word: 256 of the 300 are read, and no more.
+      expect(budget.rows).toBe(0);
+      expect(g.findObjectMembers('shared', { limit: 5, budget })).toEqual([]);
+      // A name is in one list, wherever it is.
+      expect(listed(g, 'sharedWord299')).toEqual(['locales/part299.ts::sharedWord299:2']);
+      expect(listed(g, 'otherKey0')).toEqual(['locales/part0.ts::otherKey0:3']);
+    });
+
+    it('lets explore find such a member, and a sync follow the file', async () => {
+      const g = await index({
+        'vite.config.ts': ["import { defineConfig } from 'vite';", 'export default defineConfig({', '  chunkSizeLimit: 900,', '});', ''].join('\n'),
+      });
+      const sub = await g.findRelevantContext('chunkSizeLimit');
+      expect(sub.memberRoots).toHaveLength(1);
+      expect(sub.nodes.get(sub.roots[0]!)).toMatchObject({ kind: 'field', name: 'chunkSizeLimit', filePath: 'vite.config.ts', startLine: 3 });
+      fs.writeFileSync(path.join(dir, 'vite.config.ts'), ["import { defineConfig } from 'vite';", '', 'export default defineConfig({', '  assetInlineLimit: 4096,', '});', ''].join('\n'));
+      await g.sync();
+      expect(listed(g, 'chunkSizeLimit')).toEqual([]);
+      expect(listed(g, 'assetInlineLimit')).toEqual(['vite.config.ts::assetInlineLimit:4']);
+      fs.writeFileSync(path.join(dir, 'vite.config.ts'), 'export const nothing = 1;\n');
+      await g.sync();
+      expect(listed(g, 'assetInlineLimit')).toEqual([]);
     });
   });
 

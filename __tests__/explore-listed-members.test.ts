@@ -51,6 +51,10 @@ const FILES: Record<string, string> = {
     '}',
     '',
   ].join('\n'),
+  // A file of messages and a tool's configuration: the two shapes a setting is
+  // most often written in, neither of them a declaration.
+  'src/locales/en.ts': `export default {\n${Array.from({ length: 1500 }, (_, i) => (i === 900 ? "  cartEmptyNotice: 'Your cart is empty'," : `  message${i}: 'Text ${i}',`)).join('\n')}\n};\n`,
+  'vite.config.ts': "import { defineConfig } from 'vite';\n\nexport default defineConfig({\n  server: { strictPort: true },\n  chunkSizeWarningLimit: 900,\n});\n",
   'package.json': '{"name":"listed-members","version":"1.0.0"}\n',
 };
 
@@ -126,6 +130,19 @@ describe('explore and search answer for a field with no comment (#3408)', () => 
     const grace = await explore('invoice grace');
     expect(grace).toContain('\t    invoiceGraceDays: 14,');
     expect(grace).toContain('export function invoiceIsLate');
+  });
+
+  it('answers for a key of a default export and of an object handed to a call', async () => {
+    const messages = await explore('cartEmptyNotice');
+    expect(messages).toContain("902\t  cartEmptyNotice: 'Your cart is empty',");
+    expect(messages).not.toContain('Not in the index');
+    // The lines around it, of a file of fifteen hundred messages.
+    expect([...messages.matchAll(/^(\d+)\t/gm)].length).toBeLessThan(40);
+    const config = await explore('chunkSizeWarningLimit');
+    expect(config).toContain('5\t  chunkSizeWarningLimit: 900,');
+    expect(config).not.toContain('Not in the index');
+    const nested = await explore('strict port');
+    expect(nested).toContain('4\t  server: { strictPort: true },');
   });
 
   it('still says so of a name that is in no list and no node', async () => {

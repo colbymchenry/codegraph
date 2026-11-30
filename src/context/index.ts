@@ -555,9 +555,16 @@ export class ContextBuilder {
     // A name as the query writes it is read by its words (`maxRetries` is
     // `max` then `retries`), which the terms above, in small letters, no
     // longer say: the member of that name is found whole.
-    for (const name of namesWritten(query, symbols)) {
+    const written = namesWritten(query, symbols);
+    for (const name of written) {
       for (const r of this.queries.findObjectMembers(name, { limit: opts.searchLimit, budget })) add(r);
     }
+    // A member the question names, letter for letter, is the answer: the
+    // members that only share a word with that name (`invoiceGraceNotice` and
+    // every `invoice…`) are not shown beside it.
+    const names = new Set(written);
+    const named = [...members.values()].filter((r) => names.has(r.node.name));
+    if (named.length > 0) return named.sort((a, b) => b.score - a.score).slice(0, opts.searchLimit);
     return [...members.values()].sort((a, b) => b.score - a.score).slice(0, opts.searchLimit);
   }
 

@@ -1059,6 +1059,8 @@ export class TreeSitterExtractor {
   private exportedMemberFn: number | null = null;
   // Memoized ownsObjectLiterals verdict (per-extractor = per-file).
   private ownsObjects: boolean | null = null;
+  // The members a file lists for the values no declaration holds (extractModuleValueMembers).
+  private fileMemberList: ObjectMemberList | null = null;
   // Where a comment could begin in the source, in order: commentMarks().
   private commentMarkOffsets: Int32Array | null = null;
   // Source already went through the extractor's preParse at the kernel route
@@ -1223,6 +1225,9 @@ export class TreeSitterExtractor {
       // nodes and import refs are complete and the file node is still pushed.
       this.flushFnRefCandidates();
       this.flushValueRefs();
+      if (this.fileMemberList && this.fileMemberList.names.length > 0) {
+        fileNode.objectMembers = { names: this.fileMemberList.names.join(' '), lines: this.fileMemberList.lines.join(' ') };
+      }
       this.flushPascalReads();
 
       if (packageNodeId) this.nodeStack.pop();
@@ -3427,6 +3432,12 @@ export class TreeSitterExtractor {
       // type annotation (#381). The generic walker handles TS-style
       // `type_annotation` children; the C# branch walks the `type` field.
       this.extractTypeAnnotations(node, propNode.id);
+      // A class property that holds an object literal (`static defaults = {…}`)
+      // has its members as a declaration's are (#3408). Its signature is its
+      // type and shows nothing of the literal, so every member is listed.
+      if (node.type === 'public_field_definition' || node.type === 'field_definition') {
+        this.extractObjectDataMembers(getChildByField(node, 'value'), propNode, 0);
+      }
     }
     return propNode;
   }
@@ -3718,20 +3729,75 @@ export class TreeSitterExtractor {
    * A literal the owner's signature shows whole lists nothing, and one no
    * comment is written in gets no nodes. With neither, which is most literals,
    * no member is visited.
+   *
+   * The owner is the declaration the value initializes, or the file for a
+   * value no declaration holds (extractModuleValueMembers).
    */
-  private extractObjectDataMembers(value: SyntaxNode | null, owner: Node): void {
-    const literal = this.objectLiteralOf(value);
-    if (!literal || !value || !this.ownsObjectLiterals()) return;
-    const listed = value.endIndex - value.startIndex > INIT_SIGNATURE_CHARS;
-    if (!listed && !this.mayHoldComment(literal.startIndex, literal.endIndex)) return;
+  private extractObjectDataMembers(value: SyntaxNode | null, owner: Node, shown = INIT_SIGNATURE_CHARS): void {
+    if (!value || !this.ownsObjectLiterals()) return;
+    const literals = this.memberLiteralsOf(value);
+    if (literals.length === 0) return;
+    // `shown` is how much of the value the owner's signature shows: a hundred
+    // characters for a declaration, none for the file.
+    const listed = value.endIndex - value.startIndex > shown;
+    const ofFile = owner.kind === 'file';
+    const newList = (): ObjectMemberList => ({ names: [], lines: [], line: 0, newline: -1, newlineFrom: Infinity });
+    // A file keeps one list for everything it holds with no declaration of its own.
+    const list = !listed ? null : ofFile ? (this.fileMemberList ??= newList()) : newList();
     const enclosing = this.nodeStack;
-    this.nodeStack = [...enclosing, owner.id];
-    const list: ObjectMemberList | null = listed ? { names: [], lines: [], line: 0, newline: -1, newlineFrom: Infinity } : null;
-    this.walkObjectDataMembers(literal, 1, [], list);
+    if (!ofFile) this.nodeStack = [...enclosing, owner.id];
+    for (const literal of literals) {
+      if (!list && !this.mayHoldComment(literal.startIndex, literal.endIndex)) continue;
+      this.walkObjectDataMembers(literal, 1, [], list);
+    }
     this.nodeStack = enclosing;
-    if (list && list.names.length > 0) {
+    if (list && !ofFile && list.names.length > 0) {
       owner.objectMembers = { names: list.names.join(' '), lines: list.lines.join(' ') };
     }
+  }
+
+  /**
+   * The object literals whose members a value gives its owner: the value
+   * itself, through `as const`, `satisfies` and parentheses, or the literals
+   * handed directly to the call or the `new` it is (`defineConfig({…})`,
+   * `defineStore('cart', {…})`, `new Vuex.Store({…})`). A configuration is
+   * as often written the second way as the first.
+   */
+  private memberLiteralsOf(value: SyntaxNode): SyntaxNode[] {
+    let node: SyntaxNode | null = value;
+    while (node && OBJECT_LITERAL_WRAPPER_TYPES.has(node.type)) {
+      node = node.namedChildren.find((child) => child !== null && child.type !== 'comment') ?? null;
+    }
+    if (!node) return [];
+    if (node.type === 'object' || node.type === 'object_expression') return [node];
+    if (node.type !== 'call_expression' && node.type !== 'new_expression') return [];
+    const literals: SyntaxNode[] = [];
+    for (const argument of getChildByField(node, 'arguments')?.namedChildren ?? []) {
+      const literal = argument ? this.objectLiteralOf(argument) : null;
+      if (literal) literals.push(literal);
+    }
+    return literals;
+  }
+
+  /**
+   * The members of what a module exports or assigns with no declaration to
+   * hold them: `export default {…}`, `export default defineConfig({…})`,
+   * `module.exports = {…}`, `window.APP_CONFIG = {…}`. They are listed on the
+   * file, and a documented one is a `field` node at file scope. Not in a
+   * single-file component, whose default export is the component: every one
+   * of them has a `name`, a `props` and a `data`.
+   */
+  private extractModuleValueMembers(value: SyntaxNode | null): void {
+    if (!value || SFC_SCRIPT_HOST_FILE.test(this.filePath)) return;
+    const file = this.nodesById.get(`file:${this.filePath}`);
+    if (file) this.extractObjectDataMembers(value, file, 0);
+  }
+
+  /** Whether an assignment's target is a name or a path of names (`config`, `module.exports`, `window.App.config`), not `this.x` or `a[k]`. */
+  private assignsToNames(left: SyntaxNode | null): boolean {
+    if (!left || (left.type !== 'identifier' && left.type !== 'member_expression')) return false;
+    const text = getNodeText(left, this.source);
+    return /^[A-Za-z_$][A-Za-z0-9_$]*(\.[A-Za-z_$][A-Za-z0-9_$]*)*$/.test(text) && !text.startsWith('this.');
   }
 
   /**
@@ -3975,6 +4041,7 @@ export class TreeSitterExtractor {
     }, false);
     if (!owner) return false;
     this.extractVariableTypeAnnotation(declarator, owner.id);
+    this.extractObjectDataMembers(obj, owner);
     this.extractOwnedObjectMembers(obj, owner.id, false, false);
     return true;
   }
@@ -3996,12 +4063,18 @@ export class TreeSitterExtractor {
    * assignment.
    */
   private extractAssignedObjectOwner(node: SyntaxNode, moduleLevel: boolean): boolean {
-    const obj = this.ownedObjectValue(getChildByField(node, 'right'));
-    if (!obj) return false;
-    const path = this.objectOwnerPath(getChildByField(node, 'left'));
+    const right = getChildByField(node, 'right');
+    const obj = this.ownedObjectValue(right);
+    const path = obj ? this.objectOwnerPath(getChildByField(node, 'left')) : null;
     // A plain name assigned at module level is a global (`dw_page = {…}`); in
     // a function it is a local being reassigned (`e = {…}` in a bundle's IIFE).
-    if (!path || (path.length === 1 && !moduleLevel)) return false;
+    if (!obj || !path || (path.length === 1 && !moduleLevel)) {
+      // An object that owns no function gets no node here. Assigned to a name
+      // at module level it is a module's settings all the same
+      // (`module.exports = {…}`): its members are the file's (#3408).
+      if (moduleLevel && this.assignsToNames(getChildByField(node, 'left'))) this.extractModuleValueMembers(right);
+      return false;
+    }
     const qualifiedName = path.length > 1 ? path.join('.') : undefined;
     const global = path.length > 1 && HOST_GLOBAL_ROOTS.has(path[0]!);
     const saved = this.nodeStack;
@@ -4019,6 +4092,7 @@ export class TreeSitterExtractor {
     this.nodeStack = saved;
     if (!owner) return false;
     if (qualifiedName !== undefined) this.objectPathOwners.set(owner.id, qualifiedName);
+    this.extractObjectDataMembers(obj, owner);
     this.extractOwnedObjectMembers(obj, owner.id, false, global, qualifiedName === 'module.exports');
     return true;
   }
@@ -4046,10 +4120,19 @@ export class TreeSitterExtractor {
    */
   private extractDefaultExportObject(statement: SyntaxNode): boolean {
     const value = getChildByField(statement, 'value');
-    if (value?.type !== 'object' && value?.type !== 'object_expression') return false;
+    if (value?.type !== 'object' && value?.type !== 'object_expression') {
+      // `export default defineConfig({…})`, `export default {…} satisfies Config`:
+      // no node of its own, and its members are the file's (#3408).
+      this.extractModuleValueMembers(value);
+      return false;
+    }
     if (this.looksLikeVueStoreFile() && this.extractStoreCollectionMethods(value)) return true;
     const obj = SFC_SCRIPT_HOST_FILE.test(this.filePath) ? null : this.ownedObjectValue(value);
-    if (!obj) return this.looksLikeVueStoreFile();
+    if (!obj) {
+      // An object of values, as a file of settings or of messages exports.
+      this.extractModuleValueMembers(value);
+      return this.looksLikeVueStoreFile();
+    }
     const initSignature = initSignatureOf(getNodeText(obj, this.source));
     const owner = this.createNode('constant', 'default', statement, {
       docstring: this.docstringFor(statement),
@@ -4057,6 +4140,7 @@ export class TreeSitterExtractor {
       isExported: true,
     });
     if (!owner) return this.looksLikeVueStoreFile();
+    this.extractObjectDataMembers(obj, owner);
     this.extractOwnedObjectMembers(obj, owner.id, true, false);
     return true;
   }

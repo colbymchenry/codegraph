@@ -687,6 +687,12 @@ impl<'t> Walker<'t> {
         )?;
         self.extract_decorators_for(node, row);
         self.extract_type_annotations(node, row);
+        // A class property that holds an object literal (`static defaults =
+        // {…}`) has its members as a declaration's are (#3408). Its signature
+        // is its type and shows nothing of the literal.
+        if matches!(node.kind(), "public_field_definition" | "field_definition") {
+            self.extract_object_data_members(node.child_by_field_name("value"), row, "property", &name, 0);
+        }
         Some((row, name))
     }
 
@@ -864,7 +870,7 @@ impl<'t> Walker<'t> {
             if let Some(row) = var_row {
                 self.extract_variable_type_annotation(child, row);
                 // The literal's documented data members, as nodes of their own (#3408).
-                self.extract_object_data_members(value, row, kind, &name);
+                self.extract_object_data_members(value, row, kind, &name, INIT_SIGNATURE_CHARS);
             }
 
             // A named object literal owns its function members, exported or
@@ -1049,27 +1055,109 @@ impl<'t> Walker<'t> {
     /// always were. A literal the owner's signature shows whole lists nothing
     /// and one no comment is written in gets no nodes: with neither, its
     /// members are never visited.
-    fn extract_object_data_members(&mut self, value: Option<Node<'t>>, row: u32, kind: &'static str, name: &str) {
-        let Some(literal) = self.object_literal_of(value) else { return };
+    ///
+    /// `shown` is how much of the value the owner's signature shows, in UTF-16
+    /// units: a hundred for a declaration, none for the file. The owner is the
+    /// declaration the value initializes, or the file (row 0) for a value no
+    /// declaration holds (extract_module_value_members), which keeps one list
+    /// for all of them.
+    fn extract_object_data_members(&mut self, value: Option<Node<'t>>, row: u32, kind: &'static str, name: &str, shown: usize) {
         let Some(value) = value else { return };
         if !self.owns_object_literals() {
             return;
         }
-        let listed = self.longer_than_units(value, INIT_SIGNATURE_CHARS);
-        if !listed && !self.may_hold_comment(literal.start_byte(), literal.end_byte()) {
+        let literals = self.member_literals_of(value);
+        if literals.is_empty() {
             return;
         }
-        let rest = self.enter_owner(row, kind, name, false);
-        let mut holders: Vec<DataMemberHolder<'t>> = Vec::new();
-        let mut list = listed.then(ObjectMemberList::default);
-        self.walk_object_data_members(literal, 1, &mut holders, &mut list);
-        self.leave_owner(rest);
-        if let Some(list) = list.filter(|list| !list.names.is_empty()) {
-            // Both strings are of letters, digits and ` . _ $ { } # +`: nothing JSON escapes.
-            let extra = format!(r#"{{"objectMembers":{{"names":"{}","lines":"{}"}}}}"#, list.names, list.lines);
-            let extra_ref = self.arena.put(&extra);
-            self.tables.set_node_extra_json(row, extra_ref);
+        let listed = self.longer_than_units(value, shown);
+        let of_file = kind == "file";
+        let mut list = if !listed {
+            None
+        } else if of_file {
+            Some(self.file_member_list.take().unwrap_or_default())
+        } else {
+            Some(ObjectMemberList::default())
+        };
+        let rest = (!of_file).then(|| self.enter_owner(row, kind, name, false));
+        for literal in literals {
+            if list.is_none() && !self.may_hold_comment(literal.start_byte(), literal.end_byte()) {
+                continue;
+            }
+            let mut holders: Vec<DataMemberHolder<'t>> = Vec::new();
+            self.walk_object_data_members(literal, 1, &mut holders, &mut list);
         }
+        if let Some(rest) = rest {
+            self.leave_owner(rest);
+        }
+        if of_file {
+            if list.is_some() {
+                self.file_member_list = list;
+            }
+        } else if let Some(list) = list.filter(|list| !list.names.is_empty()) {
+            self.set_object_members(row, &list);
+        }
+    }
+
+    /// Write a list onto its owner's row, as the `objectMembers` of its extraJson.
+    pub(super) fn set_object_members(&mut self, row: u32, list: &ObjectMemberList) {
+        // Both strings are of letters, digits and ` . _ $ { } # + -`: nothing JSON escapes.
+        let extra = format!(r#"{{"objectMembers":{{"names":"{}","lines":"{}"}}}}"#, list.names, list.lines);
+        let extra_ref = self.arena.put(&extra);
+        self.tables.set_node_extra_json(row, extra_ref);
+    }
+
+    /// memberLiteralsOf: the object literals whose members a value gives its
+    /// owner. The value itself, through `as const`, `satisfies` and
+    /// parentheses, or the literals handed directly to the call or the `new`
+    /// it is (`defineConfig({…})`, `new Vuex.Store({…})`).
+    fn member_literals_of(&self, value: Node<'t>) -> Vec<Node<'t>> {
+        let mut node = value;
+        while matches!(node.kind(), "as_expression" | "satisfies_expression" | "parenthesized_expression") {
+            let mut cursor = node.walk();
+            let inner = node.named_children(&mut cursor).find(|child| child.kind() != "comment");
+            let Some(inner) = inner else { return Vec::new() };
+            node = inner;
+        }
+        if matches!(node.kind(), "object" | "object_expression") {
+            return vec![node];
+        }
+        if !matches!(node.kind(), "call_expression" | "new_expression") {
+            return Vec::new();
+        }
+        let Some(arguments) = node.child_by_field_name("arguments") else { return Vec::new() };
+        let mut cursor = arguments.walk();
+        arguments.named_children(&mut cursor).filter_map(|argument| self.object_literal_of(Some(argument))).collect()
+    }
+
+    /// extractModuleValueMembers: the members of what a module exports or
+    /// assigns with no declaration to hold them (`export default {…}`,
+    /// `export default defineConfig({…})`, `module.exports = {…}`). They are
+    /// listed on the file, and a documented one is a `field` node at file
+    /// scope. Not in a single-file component, whose default export is the
+    /// component.
+    fn extract_module_value_members(&mut self, value: Option<Node<'t>>) {
+        if value.is_none() || is_sfc_script_host(self.file_path) {
+            return;
+        }
+        self.extract_object_data_members(value, 0, "file", "", 0);
+    }
+
+    /// assignsToNames: an assignment's target that is a name or a path of
+    /// names (`config`, `module.exports`, `window.App.config`), not `this.x`
+    /// or `a[k]`.
+    fn assigns_to_names(&self, left: Option<Node<'t>>) -> bool {
+        let Some(left) = left else { return false };
+        if !matches!(left.kind(), "identifier" | "member_expression") {
+            return false;
+        }
+        let text = self.text(left);
+        !text.starts_with("this.")
+            && text.split('.').all(|link| {
+                let mut bytes = link.bytes();
+                matches!(bytes.next(), Some(b) if b.is_ascii_alphabetic() || b == b'_' || b == b'$')
+                    && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+            })
     }
 
     /// Whether `node`'s text is longer than `units` UTF-16 units, which is how
@@ -1246,7 +1334,12 @@ impl<'t> Walker<'t> {
         if !list.lines.is_empty() {
             list.lines.push(' ');
         }
-        push_base36(&mut list.lines, line - list.line);
+        // A file's list takes each value where the walk comes to it, which is
+        // not always further down: the step back is written with its sign.
+        if line < list.line {
+            list.lines.push('-');
+        }
+        push_base36(&mut list.lines, line.abs_diff(list.line));
         if more > 0 {
             list.lines.push('+');
             push_base36(&mut list.lines, more);
@@ -1368,6 +1461,7 @@ impl<'t> Walker<'t> {
         };
         let Some(row) = self.create_node(kind, &name, declarator, extra) else { return false };
         self.extract_variable_type_annotation(declarator, row);
+        self.extract_object_data_members(Some(obj), row, kind, &name, INIT_SIGNATURE_CHARS);
         self.extract_owned_object_members(obj, row, kind, &name, false, false, false);
         true
     }
@@ -1379,13 +1473,20 @@ impl<'t> Walker<'t> {
     /// path on the global object is global wherever it is written, so it is
     /// contained by the file. False (nothing extracted) for any other assignment.
     pub(super) fn extract_assigned_object_owner(&mut self, node: Node<'t>, module_level: bool) -> bool {
-        let Some(obj) = self.owned_object_value(node.child_by_field_name("right")) else { return false };
-        let Some(path) = self.object_owner_path(node.child_by_field_name("left")) else { return false };
+        let right = node.child_by_field_name("right");
+        let obj = self.owned_object_value(right);
+        let path = if obj.is_some() { self.object_owner_path(node.child_by_field_name("left")) } else { None };
         // A plain name assigned at module level is a global (`dw_page = {…}`);
         // in a function it is a local being reassigned.
-        if path.len() == 1 && !module_level {
+        let (Some(obj), Some(path)) = (obj, path.filter(|path| path.len() > 1 || module_level)) else {
+            // An object that owns no function gets no node here. Assigned to a
+            // name at module level it is a module's settings all the same
+            // (`module.exports = {…}`): its members are the file's (#3408).
+            if module_level && self.assigns_to_names(node.child_by_field_name("left")) {
+                self.extract_module_value_members(right);
+            }
             return false;
-        }
+        };
         let qualified_name = (path.len() > 1).then(|| path.join("."));
         let global = path.len() > 1 && is_host_global_root(&path[0]);
         let rest = if global { self.stack.split_off(1) } else { Vec::new() };
@@ -1407,6 +1508,7 @@ impl<'t> Walker<'t> {
         if let Some(qualified_name) = qualified_name {
             self.object_path_owners.insert(row, qualified_name);
         }
+        self.extract_object_data_members(Some(obj), row, "variable", &name, INIT_SIGNATURE_CHARS);
         self.extract_owned_object_members(obj, row, "variable", &name, false, global, exported);
         true
     }
@@ -1755,13 +1857,20 @@ impl<'t> Walker<'t> {
     pub(super) fn extract_default_export_object(&mut self, statement: Node<'t>) -> bool {
         let Some(value) = statement.child_by_field_name("value") else { return false };
         if !matches!(value.kind(), "object" | "object_expression") {
+            // `export default defineConfig({…})`, `export default {…} satisfies Config`:
+            // no node of its own, and its members are the file's (#3408).
+            self.extract_module_value_members(Some(value));
             return false;
         }
         if self.looks_like_vue_store_file() && self.extract_store_collection_methods(value) {
             return true;
         }
         let obj = if is_sfc_script_host(self.file_path) { None } else { self.owned_object_value(Some(value)) };
-        let Some(obj) = obj else { return self.looks_like_vue_store_file() };
+        let Some(obj) = obj else {
+            // An object of values, as a file of settings or of messages exports.
+            self.extract_module_value_members(Some(value));
+            return self.looks_like_vue_store_file();
+        };
         let extra = Extra {
             docstring: crate::docstring::preceding_docstring(statement, self.src),
             signature: Some(util::init_signature(self.text(obj))),
@@ -1771,6 +1880,7 @@ impl<'t> Walker<'t> {
         let Some(row) = self.create_node("constant", "default", statement, extra) else {
             return self.looks_like_vue_store_file();
         };
+        self.extract_object_data_members(Some(obj), row, "constant", "default", INIT_SIGNATURE_CHARS);
         self.extract_owned_object_members(obj, row, "constant", "default", true, false, false);
         true
     }
