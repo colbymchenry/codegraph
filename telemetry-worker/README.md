@@ -123,17 +123,40 @@ unnested with `json_each`, one row per element. Before rolling up a day it folds
 50k rows per transaction. Adding a breakdown is a line in `DIM_STATEMENTS`, never a migration
 — that is what the generic `(dim, value)` shape buys.
 
-**Knows who is a user** (migration `0006`). A machine id is new for every fresh container,
-so most ids are seen on one day only. `machine_first_seen.installed_day` is the earliest day
-on record that the installer ran on a machine or an agent started the engine on it; a
-machine that only ever indexed has none and is not a user. An upgrade (the `upgrade`
-command, or an installer run that found an earlier setup) is proof of an install older than
-itself, so it dates a machine not already known to be installed to its first day on record:
-counted, and not as a new user that day. The ingest path sets it as each
-batch is stored. For the rows stored before it did, the cron reads the retained days once,
-oldest first, and counts nothing until it has: every count below is a count of users.
-`machine_days.container` holds the engine's own word that it ran in a container (schema 3
-on), and a container seen once is counted as a run and not as a user.
+**Knows who is a user** (migrations `0006` and `0007`). A machine id is new for every fresh
+container, so most ids are seen on one day only. A machine is a user once the installer has
+run on it or an agent has started the engine on it; one that only ever indexed is not.
+
+What is stored is the proof, each kind by its earliest day: a first-time install
+(`fresh_install_day`), an agent start (`agent_day`) and an upgrade (`upgrade_day`: the
+`upgrade` command, or an installer run that found a setup to refresh). The day a machine
+became a user, `installed_day`, is worked out from them by one rule (`installedDayOf` and
+its SQL twin in `src/rollup.ts`), so the same events give the same day in whatever order
+they arrive, from the ingest path and from the cron alike:
+
+- A machine first seen before `USER_RECORDS_FROM` (the day the records now held begin, a var
+  in `wrangler.jsonc`) has been a user since its first day: the rows that could say when it
+  was installed are gone, and dating it to its first proof would make every long-standing
+  user a new one on the day the records start.
+- An upgrade is proof of an install older than itself. With no first-time install on or
+  before it and no agent start before it, the machine is dated to its first day on record:
+  counted, and not as a new user on the day it upgraded.
+- Otherwise it is the earlier of the first-time install and the first agent start.
+
+The ingest path stores the proof as each batch arrives. For the rows stored before it did,
+the cron reads the days that still have raw rows once, oldest first, then works every
+machine's day out, and counts nothing until it has: every count below is a count of users.
+Its place is saved after each day, so a failure or the end of a run costs the day in hand.
+
+When that pass ends, and again whenever `USER_RECORDS_FROM` is moved, every count of users
+is due: the days and the cohorts are counted again, and so are the windows of the last week.
+A window that ended longer ago is dropped, because it is not counted twice and is better
+missing than dated by another rule. On a first deploy there is nothing to drop.
+
+One rule says who is counted (`COUNTS_AS_USER_SQL`), and the windows, the days and the
+cohorts all apply it: a machine with an installed day, unless it was only ever seen in CI, or
+is a container seen on a single day (`machine_days.container` holds the engine's own word
+that it ran in one, schema 3 on), whatever was installed in its image.
 
 **Counts** what the dashboard would otherwise scan `machine_days` for on every page load
 (migrations `0005` and `0006`): the users and the machines of each trailing window
@@ -179,7 +202,9 @@ nothing new once 10 minutes or 900 queries have passed (`RUN_BUDGET_MS`, `MAX_RU
 what did not fit is left exactly as it was for the next hour.
 
 The run ends with one line of counts (`"msg":"rollup run"`), and stores that line and any
-error in `rollup_state`. The dashboard's banner shows the stored error, and how many days the
+error in `rollup_state`, beside what it has to remember between runs. A run that cannot read
+that table does not start: on a blank state it would read the stored rows for proof of
+install all over again, and save the blank over the real one. The dashboard's banner shows the stored error, and how many days the
 last run left for the next, so the reason is on the page and not only in the worker's logs.
 
 Backfill or repair without a redeploy, guarded by the `ADMIN_TOKEN` secret:

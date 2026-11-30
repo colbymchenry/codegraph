@@ -22,7 +22,8 @@
 #     into it (counts added, row deleted) before the day is rolled up
 #   * /admin/rollup does not exist without ADMIN_TOKEN, and rejects a wrong one
 #
-# Re-runnable: it wipes its own synthetic days first, and they are chosen to be days
+# Re-runnable, on the same day or a later one: it wipes its own synthetic days and its
+# own machines first, and the days are chosen to be days
 # the cron does not come back to (the last 7, and the ones 14 and 31 days back), so
 # the nightly run never rewrites them.
 #
@@ -112,6 +113,12 @@ const out = [];
 // Re-runnable: every table this script touches, scoped to its own synthetic days.
 for (const t of ["events", "daily_event_counts", "daily_dim_counts", "daily_machines", "machine_days", "usage_daily"]) {
   out.push(`DELETE FROM ${t} WHERE day IN (${[main, reset, old, missed, ancient].map(sq).join(", ")});`);
+}
+// …and its own machines on every day. The synthetic days move with the date, so a run
+// on a later day finds the rows of an earlier one a day off, and the cron catches up
+// on any day that has rows and no rollup: it would date these machines by them.
+for (const t of ["events", "machine_days", "usage_daily"]) {
+  out.push(`DELETE FROM ${t} WHERE machine_id IN (${M.map(sq).join(", ")});`);
 }
 out.push(`DELETE FROM machine_first_seen WHERE machine_id IN (${M.map(sq).join(", ")});`);
 // What an earlier run of this script (or of another smoke suite) left counted: the
@@ -226,12 +233,19 @@ done
 is "no window ending later than that is counted" 0 "$(q "select count(*) from window_machines where day > '$NEWEST'")"
 is "…and the windows of the three days before it are" 3 \
    "$(q "select count(distinct day) from window_machines where day < '$NEWEST'")"
+# The cohort of a day is the machines that became users on it: installed that day,
+# seen outside CI, and not a container seen once (COUNTS_AS_USER_SQL in rollup.ts).
+USERS_OF_MAIN="select count(*) from machine_first_seen f where f.installed_day='$DAY_MAIN'
+                 and (select sum(u.prod) > 0 and not (count(*) = 1 and sum(u.container) = 1)
+                        from machine_days u where u.machine_id = f.machine_id)"
 is "a day rolled up by hand has its cohort counted with it" \
-   "$(q "select count(*) from machine_first_seen where first_day='$DAY_MAIN'")" \
+   "$(q "$USERS_OF_MAIN")" \
    "$(q "select machines from cohort_retention where first_day='$DAY_MAIN' and k=0")"
 is "…and its funnel: every machine of the cohort is in a delay bucket" \
-   "$(q "select count(*) from machine_first_seen where first_day='$DAY_MAIN'")" \
+   "$(q "$USERS_OF_MAIN")" \
    "$(q "select sum(machines) from cohort_activation where first_day='$DAY_MAIN'")"
+is "…which leaves out the machine only ever seen in CI" 1 \
+   "$(q "select (select count(*) from machine_first_seen where installed_day='$DAY_MAIN') - ($USERS_OF_MAIN)")"
 is "the run ended clean, and says so where the dashboard reads it" "" \
    "$(q "select value from rollup_state where key='last_error'")"
 is "…with the time of its last clean run" 1 "$(q "select count(*) from rollup_state where key='last_ok'")"

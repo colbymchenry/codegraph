@@ -389,6 +389,27 @@ const WINDOW_DAYS: readonly number[] = [7, 14, 30, 90];
 const WINDOW_LAG_DAYS = 5;
 /** New machines after the last counted cohort are read live, for this many days at most. */
 const LIVE_COHORT_DAYS = 3;
+/**
+ * How long after the records begin a machine that was already a user cannot be
+ * told from a new one: each is dated to its first proof of install on record, and
+ * someone who uses the tool once a month takes a month to show it. Cohorts of
+ * those days are mostly existing users, and their retention and first use read
+ * far better than a new user's.
+ */
+const NEW_USER_WARMUP_DAYS = 30;
+/** The first day whose cohort is of new users; '' when the records have no stated beginning. */
+function newUsersFrom(env: Env): string {
+  const raw = (env as { USER_RECORDS_FROM?: unknown }).USER_RECORDS_FROM;
+  return typeof raw === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw) ? addDays(raw, NEW_USER_WARMUP_DAYS) : '';
+}
+/**
+ * A machine with an installed day counts as a user unless it was only ever seen in
+ * CI, or is a container seen on a single day. The same rule, in the same words, as
+ * COUNTS_AS_USER_SQL in telemetry-worker/src/rollup.ts, which the cohorts are
+ * counted with; a test holds the two equal.
+ */
+export const COUNTS_AS_USER_SQL = `(SELECT sum(u.prod) > 0 AND NOT (count(*) = 1 AND sum(u.container) = 1)
+                                      FROM machine_days u WHERE u.machine_id = f.machine_id)`;
 
 interface WindowRow {
   day: string;
@@ -422,6 +443,9 @@ interface WindowRow {
  */
 async function summary(env: Env, range: Range): Promise<ApiResult> {
   const { from, to } = range;
+  // New users are counted from where the records can tell them from existing ones.
+  const usersFrom = newUsersFrom(env);
+  const newFrom = usersFrom > from ? usersFrom : from;
   const isWindow = WINDOW_DAYS.includes(range.days);
   const batch = await env.DB.batch([
     env.DB.prepare(
@@ -437,7 +461,7 @@ async function summary(env: Env, range: Range): Promise<ApiResult> {
     env.DB.prepare(
       `SELECT max(first_day) AS through, coalesce(sum(machines), 0) AS n
          FROM cohort_activation WHERE first_day BETWEEN ? AND ?`,
-    ).bind(from, to),
+    ).bind(newFrom, to),
     env.DB.prepare(
       `SELECT event, sum(count) AS events, sum(machines) AS machines
          FROM daily_event_counts WHERE day BETWEEN ? AND ? GROUP BY event`,
@@ -455,10 +479,10 @@ async function summary(env: Env, range: Range): Promise<ApiResult> {
   // than that means the cron is behind, and the count stops where the cohorts do.
   let newMachines = cohorts?.n ?? 0;
   let newThrough: string | null = cohorts?.through ?? null;
-  const liveFrom = lastCohort !== null && lastCohort >= from ? addDays(lastCohort, 1) : from;
+  const liveFrom = lastCohort !== null && lastCohort >= newFrom ? addDays(lastCohort, 1) : newFrom;
   if (liveFrom <= to && daysApart(liveFrom, to) < LIVE_COHORT_DAYS) {
     const live = await env.DB.prepare(
-      `SELECT count(*) AS n FROM machine_first_seen WHERE installed_day BETWEEN ? AND ?`,
+      `SELECT count(*) AS n FROM machine_first_seen f WHERE f.installed_day BETWEEN ? AND ? AND ${COUNTS_AS_USER_SQL}`,
     )
       .bind(liveFrom, to)
       .first<{ n: number }>();
@@ -506,8 +530,14 @@ async function summary(env: Env, range: Range): Promise<ApiResult> {
       returning_machines: window?.returning_machines ?? null,
       /** …and on five or more. */
       regular_machines: window?.regular_machines ?? null,
-      /** Machines that became users in the range. */
-      new_users: newMachines,
+      /** Machines that became users in the range; null when the whole range is before `new_users_from`. */
+      new_users: newFrom > to ? null : newMachines,
+      /**
+       * The first day new users are counted from, when that is after the start of the
+       * range: before it, machines already using the tool when the records began
+       * cannot be told from new ones. Null when the whole range is counted.
+       */
+      new_users_from: usersFrom > from ? usersFrom : null,
       /** The last day counted in `new_users`; earlier than the range's end when the cron is behind. */
       new_users_through: newThrough,
       installs: eventCount('install'),
@@ -544,6 +574,8 @@ interface SeriesSpec {
   coverage?: string;
   /** The first value can be NULL for a day that was rolled up before it was counted: a gap, not a zero. */
   gaps?: boolean;
+  /** A series of new users: days before newUsersFrom() are not known, and are gaps. */
+  newUsers?: boolean;
 }
 
 /**
@@ -577,6 +609,7 @@ const SERIES: Record<string, SeriesSpec> = {
            GROUP BY first_day`,
     binds: (r) => [r.from, r.to],
     coverage: COHORT_COVERAGE_SQL,
+    newUsers: true,
   },
   production_users: {
     title: 'Daily users',
@@ -635,7 +668,8 @@ async function timeseries(env: Env, url: URL, range: Range): Promise<ApiResult> 
 
   const fill = (byDay: Map<string, number>): (number | null)[] =>
     spec.live ? densify(labels, byDay) : densifyCovered(labels, byDay, coveredThrough);
-  const first = fill(a).map((value, i) => (notCounted.has(labels[i]!) ? null : value));
+  const usersFrom = spec.newUsers ? newUsersFrom(env) : '';
+  const first = fill(a).map((value, i) => (notCounted.has(labels[i]!) || labels[i]! < usersFrom ? null : value));
   const datasets = [{ label: spec.labels[0], data: first }];
   if (spec.labels.length === 2) datasets.push({ label: spec.labels[1], data: fill(b) });
 
@@ -646,6 +680,8 @@ async function timeseries(env: Env, url: URL, range: Range): Promise<ApiResult> 
       title: spec.title,
       /** Last day with real numbers; null for a live series, which runs through today. */
       covered_through: spec.live ? null : coveredThrough,
+      /** The first day this series is counted from, when that is after the start of the range. */
+      counted_from: usersFrom > range.from ? usersFrom : null,
       labels,
       datasets,
       rows: labels.map((day, i) => ({
@@ -895,7 +931,11 @@ async function activation(env: Env, url: URL, range: Range): Promise<ApiResult> 
   // week of a conversion chart is its own kind of lie.
   const coveredThrough = firstOf<{ day: string | null }>(batch[1])?.day ?? null;
   const incompleteFrom = addDays(coveredThrough ?? utcDay(Date.now()), -(window - 1));
-  const counted = (day: string): boolean => coveredThrough !== null && day <= coveredThrough;
+  // Nor is a cohort from before new users can be told from existing ones: a machine
+  // that had been using the tool for months "indexed within a day" of the records
+  // starting, and a funnel of such machines reads as near-perfect.
+  const usersFrom = newUsersFrom(env);
+  const counted = (day: string): boolean => coveredThrough !== null && day <= coveredThrough && day >= usersFrom;
 
   let installs = 0;
   let activated = 0;
@@ -929,6 +969,8 @@ async function activation(env: Env, url: URL, range: Range): Promise<ApiResult> 
       incomplete_from: incompleteFrom,
       /** The last cohort day in the totals: later cohorts have no conversions counted yet. */
       covered_through: coveredThrough,
+      /** The first cohort day in the totals, when that is after the start of the range. */
+      cohorts_from: usersFrom > range.from ? usersFrom : null,
       labels,
       datasets: [
         {
@@ -963,6 +1005,10 @@ async function activation(env: Env, url: URL, range: Range): Promise<ApiResult> 
  * denominator that leaves the cohort out reads as a rate above the real one.
  */
 async function retention(env: Env, range: Range): Promise<ApiResult> {
+  // Cohorts from before new users can be told from existing ones are left out: they
+  // are mostly machines that had been using the tool for months, and they come back.
+  const usersFrom = newUsersFrom(env);
+  const from = usersFrom > range.from ? usersFrom : range.from;
   const batch = await env.DB.batch([
     env.DB.prepare(
       `SELECT k, sum(machines) AS machines
@@ -970,12 +1016,12 @@ async function retention(env: Env, range: Range): Promise<ApiResult> {
         WHERE first_day BETWEEN ? AND ? AND k <= ?
           AND date(first_day, '+' || k || ' days') <= (${COHORT_COVERAGE_SQL})
         GROUP BY k`,
-    ).bind(range.from, range.to, RETENTION_DAYS),
+    ).bind(from, range.to, RETENTION_DAYS),
     // A cohort's size is its day 0.
     env.DB.prepare(
       `SELECT first_day AS day, machines
          FROM cohort_retention WHERE first_day BETWEEN ? AND ? AND k = 0`,
-    ).bind(range.from, range.to),
+    ).bind(from, range.to),
     // The newest day the cron counted cohorts for (a day with no new machine has a
     // row in `cohort_activation` all the same). Every cohort young enough to still
     // move was recounted in that run, so the counts are whole through this day and
@@ -1008,6 +1054,8 @@ async function retention(env: Env, range: Range): Promise<ApiResult> {
     body: {
       range,
       cohort: cohortSize,
+      /** The first cohort day counted, when that is after the start of the range. */
+      cohorts_from: usersFrom > range.from ? usersFrom : null,
       window_days: RETENTION_DAYS,
       labels: rows.map((r) => `Day ${r.day}`),
       datasets: [

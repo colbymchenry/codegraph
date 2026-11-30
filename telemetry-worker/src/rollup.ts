@@ -198,7 +198,10 @@ function arrayDimStatement(dim: string, path: string, events: readonly string[])
  */
 const DAILY_MACHINES = `INSERT INTO daily_machines (day, machines, prod_machines, user_machines)
    SELECT d.day, count(*), coalesce(sum(d.prod), 0),
-          count(CASE WHEN d.prod = 1 AND f.installed_day <= d.day THEN 1 END)
+          count(CASE WHEN d.prod = 1 AND f.installed_day <= d.day
+                      AND (d.container = 0
+                           OR EXISTS (SELECT 1 FROM machine_days o WHERE o.machine_id = d.machine_id AND o.day <> d.day))
+                     THEN 1 END)
      FROM machine_days d
      LEFT JOIN machine_first_seen f ON f.machine_id = d.machine_id
     WHERE d.day = ?
@@ -224,12 +227,23 @@ const DAILY_MACHINES = `INSERT INTO daily_machines (day, machines, prod_machines
 // for as long as it has been on record, so its `installed_day` is its first day
 // and not the day of the upgrade. It is counted, and it is not a new user that day.
 
+/**
+ * A machine with an installed day is counted as a user unless it is one of two
+ * things the headline has always left out: a machine only ever seen in CI, and a
+ * container seen on a single day, whatever was installed in its image. Over
+ * `machine_first_seen f`; one primary-key range per machine. Every count of users
+ * applies it (the windows, the days, the cohorts, the dashboard's live tail), so
+ * that "new users" cannot hold a machine that "users" refuses.
+ */
+export const COUNTS_AS_USER_SQL = `(SELECT sum(u.prod) > 0 AND NOT (count(*) = 1 AND sum(u.container) = 1)
+                                      FROM machine_days u WHERE u.machine_id = f.machine_id)`;
+
 /** Usage only a machine set up for an agent produces: the MCP server, a tool call, the prompt hook. */
 export function isAgentRun(kind: string, name: string): boolean {
   return kind === 'mcp_tool' || name === 'serve' || name.startsWith('prompt-hook');
 }
 /** isAgentRun, over `usage_daily`. */
-const AGENT_RUN_SQL = `(kind = 'mcp_tool' OR name = 'serve' OR name LIKE 'prompt-hook%')`;
+const AGENT_RUN_SQL = `(kind = 'mcp_tool' OR name = 'serve' OR substr(name, 1, 11) = 'prompt-hook')`;
 
 /** Usage that shows CodeGraph was installed before that day: the upgrade command. */
 export function isUpgradeRun(kind: string, name: string): boolean {
@@ -243,39 +257,117 @@ export const REINSTALL_KINDS: readonly string[] = ['upgrade', 'reinstall'];
 /** An `install` event's kind is one of REINSTALL_KINDS, over `events`. */
 const REINSTALL_SQL = `coalesce(json_extract(props, '$.kind'), '') IN (${REINSTALL_KINDS.map((kind) => `'${kind}'`).join(', ')})`;
 
+// The day is worked out from the proof, and the proof is what is stored: the
+// earliest first-time install, the earliest agent start and the earliest upgrade
+// (migrations/0007). Kept as one moving day, it depended on the order the events
+// arrived in, and the ingest path and the pass over stored rows disagreed about a
+// machine that upgraded and ran its agent on the same day.
+
+/** A machine's proof of install, each kind by its earliest day. */
+export interface InstallProof {
+  /** The first day the machine was seen at all. */
+  first: string;
+  /** The installer set it up where there was no setup. */
+  fresh: string | null;
+  /** An agent started the engine. */
+  agent: string | null;
+  /** An upgrade: the command, or an installer run that found a setup to refresh. */
+  upgrade: string | null;
+}
+
 /**
- * Lower `installed_day` for the machines of one id range that the day's rows show
- * installed: `?1` the day, `?2` and `?3` the range. To that day for a first
- * install or an agent start, and to the machine's first day for an upgrade. The
- * ingest path does the same as each batch is stored (src/index.ts); these are for
- * rows stored before it did, and for a day's rows before the purge takes them.
+ * The day a machine became a user, or null if nothing shows it installed.
+ * INSTALLED_DAY_SQL is this rule in SQL; the two are tested against each other.
+ *
+ * `recordsFrom` is the day the records now held begin ('' when they have no
+ * beginning to speak of). A machine first seen before it has been a user since
+ * its first day: the rows that could say when it was installed are gone, and
+ * dating it to its first proof would make every long-standing user a new one on
+ * the day the records start.
  */
-const INSTALLED_DAY: readonly string[] = [
+export function installedDayOf(proof: InstallProof, recordsFrom: string): string | null {
+  const { first, fresh, agent, upgrade } = proof;
+  if (fresh === null && agent === null && upgrade === null) return null;
+  if (first < recordsFrom) return first;
+  // An upgrade proves an install older than itself, unless one is on record by then:
+  // a first-time install that day or before, or an agent start before that day. (An
+  // agent start on the day of the upgrade is the upgraded build being used.)
+  if (upgrade !== null && !(fresh !== null && fresh <= upgrade) && !(agent !== null && agent < upgrade)) return first;
+  if (fresh === null) return agent;
+  if (agent === null) return fresh;
+  return fresh < agent ? fresh : agent;
+}
+
+/** installedDayOf over a `machine_first_seen` row; `recordsFrom` is the placeholder for the day the records begin. */
+export function installedDaySql(recordsFrom: string): string {
+  return `CASE
+      WHEN fresh_install_day IS NULL AND agent_day IS NULL AND upgrade_day IS NULL THEN NULL
+      WHEN first_day < ${recordsFrom} THEN first_day
+      WHEN upgrade_day IS NOT NULL
+           AND (fresh_install_day IS NULL OR fresh_install_day > upgrade_day)
+           AND (agent_day IS NULL OR agent_day >= upgrade_day) THEN first_day
+      WHEN fresh_install_day IS NULL THEN agent_day
+      WHEN agent_day IS NULL THEN fresh_install_day
+      ELSE min(fresh_install_day, agent_day)
+    END`;
+}
+
+/** The day the records now held begin, from USER_RECORDS_FROM; '' when unset or not a day. */
+export function userRecordsFrom(env: Env): string {
+  const raw = (env as { USER_RECORDS_FROM?: unknown }).USER_RECORDS_FROM;
+  return typeof raw === 'string' && isValidDay(raw) ? raw : '';
+}
+
+/**
+ * Lower each kind of proof to this day for the machines of one id range that the
+ * day's rows show it for: `?1` the day, `?2` and `?3` the range. The ingest path
+ * does the same as each batch is stored (src/index.ts); these are for rows stored
+ * before it did, and for a day's rows before the purge takes them. Each only ever
+ * lowers a day, so reading a day twice, or days in any order, changes nothing.
+ */
+const INSTALL_PROOF: readonly string[] = [
   `UPDATE machine_first_seen
-      SET installed_day = ?1
-    WHERE (installed_day IS NULL OR installed_day > ?1)
+      SET fresh_install_day = ?1
+    WHERE (fresh_install_day IS NULL OR fresh_install_day > ?1)
       AND machine_id IN (SELECT machine_id FROM events
                           WHERE day = ?1 AND event = 'install' AND machine_id >= ?2 AND machine_id < ?3
                             AND NOT ${REINSTALL_SQL})`,
   `UPDATE machine_first_seen
-      SET installed_day = ?1
-    WHERE (installed_day IS NULL OR installed_day > ?1)
+      SET agent_day = ?1
+    WHERE (agent_day IS NULL OR agent_day > ?1)
       AND machine_id IN (SELECT machine_id FROM usage_daily
                           WHERE day = ?1 AND machine_id >= ?2 AND machine_id < ?3 AND ${AGENT_RUN_SQL})`,
-  // An upgrade says "installed before today", so it moves a machine not known to
-  // have been: one with an install on record from that day or earlier keeps it.
   `UPDATE machine_first_seen
-      SET installed_day = first_day
-    WHERE (installed_day IS NULL OR installed_day > ?1)
+      SET upgrade_day = ?1
+    WHERE (upgrade_day IS NULL OR upgrade_day > ?1)
       AND machine_id IN (SELECT machine_id FROM events
                           WHERE day = ?1 AND event = 'install' AND machine_id >= ?2 AND machine_id < ?3
-                            AND ${REINSTALL_SQL})`,
-  `UPDATE machine_first_seen
-      SET installed_day = first_day
-    WHERE (installed_day IS NULL OR installed_day > ?1)
-      AND machine_id IN (SELECT machine_id FROM usage_daily
+                            AND ${REINSTALL_SQL}
+                         UNION
+                         SELECT machine_id FROM usage_daily
                           WHERE day = ?1 AND machine_id >= ?2 AND machine_id < ?3 AND ${UPGRADE_RUN_SQL})`,
 ];
+
+/**
+ * Work the installed day out again for the machines of one id range that a day's
+ * rows hold proof for: `?1` the day, `?2` and `?3` the range, `?4` the day the
+ * records begin. Only rows whose day changes are written.
+ */
+const INSTALLED_DAY_FOR_DAY = `UPDATE machine_first_seen
+      SET installed_day = ${installedDaySql('?4')}
+    WHERE machine_id IN (SELECT machine_id FROM events
+                          WHERE day = ?1 AND event = 'install' AND machine_id >= ?2 AND machine_id < ?3
+                         UNION
+                         SELECT machine_id FROM usage_daily
+                          WHERE day = ?1 AND machine_id >= ?2 AND machine_id < ?3
+                            AND (${AGENT_RUN_SQL} OR ${UPGRADE_RUN_SQL}))
+      AND installed_day IS NOT ${installedDaySql('?4')}`;
+
+/** The same for every machine of an id range: `?1` and `?2` the range, `?3` the day the records begin. */
+const INSTALLED_DAY_FOR_RANGE = `UPDATE machine_first_seen
+      SET installed_day = ${installedDaySql('?3')}
+    WHERE machine_id >= ?1 AND machine_id < ?2
+      AND installed_day IS NOT ${installedDaySql('?3')}`;
 
 /**
  * The activation funnel's input: each machine's first index day, lowered to this day
@@ -664,6 +756,8 @@ export interface PurgeResult {
   batches: number;
   /** Stopped at this run's ceiling with rows still due — the next run takes them. */
   capped: boolean;
+  /** What stopped it part way, if something did: the counts above are what was done before it. */
+  error?: string;
 }
 
 /**
@@ -674,22 +768,31 @@ export interface PurgeResult {
 const KEEP_BATCH = 16;
 
 /** One day's statements, each over a sixteenth of the machines, a few to a round trip. */
-async function perMachineRange(lane: Lane, env: Env, day: string, statements: readonly string[]): Promise<void> {
+async function perMachineRange(
+  lane: Lane,
+  env: Env,
+  day: string,
+  statements: ReadonlyArray<{ sql: string; extra?: readonly string[] }>,
+): Promise<void> {
   const bound = machineIdRanges(1).flatMap(([from, before]) =>
-    statements.map((sql) => env.DB.prepare(sql).bind(day, from, before)),
+    statements.map(({ sql, extra = [] }) => env.DB.prepare(sql).bind(day, from, before, ...extra)),
   );
   for (const group of chunked(bound, KEEP_BATCH)) await lane.batch(group);
 }
 
 /**
  * Record, from one day's raw rows, the two things about a machine that are kept
- * after those rows are gone: the day it first indexed, and the day it became a
- * user. The purge calls it for a day before deleting that day, so that rows
- * stored while the cron was not running (or before a column existed) are not
- * deleted with what they alone could tell.
+ * after those rows are gone: the day it first indexed, and its proof of install
+ * (with the installed day worked out again from it). The purge calls it for a day
+ * before deleting that day, so that rows stored while the cron was not running
+ * (or before a column existed) are not deleted with what they alone could tell.
  */
 async function keepWhatOutlives(lane: Lane, env: Env, day: string): Promise<void> {
-  await perMachineRange(lane, env, day, [FIRST_INDEX_DAY, ...INSTALLED_DAY]);
+  await perMachineRange(lane, env, day, [
+    { sql: FIRST_INDEX_DAY },
+    ...INSTALL_PROOF.map((sql) => ({ sql })),
+    { sql: INSTALLED_DAY_FOR_DAY, extra: [userRecordsFrom(env)] },
+  ]);
 }
 
 /**
@@ -706,7 +809,9 @@ async function keepWhatOutlives(lane: Lane, env: Env, day: string): Promise<void
  * next run, which is harmless: the days only ever move earlier.
  *
  * Bounded by round trips and by time, so a backlog is worked off over the next
- * runs instead of taking this one's allowance from the rollups.
+ * runs instead of taking this one's allowance from the rollups. A failure part
+ * way through is returned with what was deleted before it, not thrown: the
+ * counts of a run that purged three days and failed on the fourth are still true.
  */
 export async function purgeOldEvents(lane: Lane, env: Env, cutoff: string): Promise<PurgeResult> {
   const until = Math.min(lane.deadline, Date.now() + PURGE_BUDGET_MS);
@@ -726,62 +831,94 @@ export async function purgeOldEvents(lane: Lane, env: Env, cutoff: string): Prom
         AND machine_id IN (SELECT DISTINCT machine_id FROM usage_daily WHERE day = ?1 LIMIT ${PURGE_USAGE_MACHINES})`,
   );
 
+  const queriesBefore = lane.queries;
   let deleted = 0;
   let usageDeleted = 0;
-  let batches = 0;
-  let trips = 0;
-  const spent = (): boolean => trips >= PURGE_MAX_ROUND_TRIPS || !more();
-  for (;;) {
-    if (spent()) return { cutoff, deleted, usageDeleted, batches, capped: true };
-    batches++;
-    const found = await lane.batch(oldestDay.map((statement) => statement.bind(cutoff)));
-    const days = found.map((result) => ((result.results ?? [])[0] as { day?: string | null } | undefined)?.day ?? null);
-    const day = days.filter((d): d is string => d !== null).sort()[0];
-    if (day === undefined) return { cutoff, deleted, usageDeleted, batches, capped: false };
+  // Each table has its own allowance of deleting round trips, as it always had.
+  let eventTrips = 0;
+  let usageTrips = 0;
+  const result = (capped: boolean, error?: string): PurgeResult => ({
+    cutoff,
+    deleted,
+    usageDeleted,
+    batches: lane.queries - queriesBefore,
+    capped,
+    ...(error === undefined ? {} : { error }),
+  });
+  try {
+    for (;;) {
+      if (!more()) return result(true);
+      const found = await lane.batch(oldestDay.map((statement) => statement.bind(cutoff)));
+      const days = found.map((r) => ((r.results ?? [])[0] as { day?: string | null } | undefined)?.day ?? null);
+      const day = days.filter((d): d is string => d !== null).sort()[0];
+      if (day === undefined) return result(false);
 
-    if (spent()) return { cutoff, deleted, usageDeleted, batches, capped: true };
-    await keepWhatOutlives(lane, env, day);
+      if (!more()) return result(true);
+      await keepWhatOutlives(lane, env, day);
 
-    for (let removed = PURGE_STATEMENTS * PURGE_EVENT_ROWS; removed === PURGE_STATEMENTS * PURGE_EVENT_ROWS; trips++) {
-      if (spent()) return { cutoff, deleted, usageDeleted, batches, capped: true };
-      batches++;
-      removed = changesOf(await lane.batch(times(() => delEvents.bind(day))));
-      deleted += removed;
+      let eventsLeft = false;
+      for (let removed = PURGE_STATEMENTS * PURGE_EVENT_ROWS; removed === PURGE_STATEMENTS * PURGE_EVENT_ROWS; eventTrips++) {
+        if (!more()) return result(true);
+        if (eventTrips >= PURGE_MAX_ROUND_TRIPS) {
+          eventsLeft = true;
+          break;
+        }
+        removed = changesOf(await lane.batch(times(() => delEvents.bind(day))));
+        deleted += removed;
+      }
+      for (let removed = -1; removed !== 0; usageTrips++) {
+        if (usageTrips >= PURGE_MAX_ROUND_TRIPS || !more()) return result(true);
+        removed = changesOf(await lane.batch(times(() => delUsage.bind(day))));
+        usageDeleted += removed;
+      }
+      // The day still has events: the next run takes it up again.
+      if (eventsLeft) return result(true);
     }
-    for (let removed = -1; removed !== 0; trips++) {
-      if (spent()) return { cutoff, deleted, usageDeleted, batches, capped: true };
-      batches++;
-      removed = changesOf(await lane.batch(times(() => delUsage.bind(day))));
-      usageDeleted += removed;
-    }
+  } catch (err) {
+    return result(true, String(err));
   }
 }
 
+/** Id ranges whose installed day is worked out per round trip, when the pass below ends. */
+const INSTALLED_SWEEP_BATCH = 16;
+
 /**
- * The day each machine became a user, for what was stored before the ingest path
- * recorded it: one pass over the days that still have raw rows, oldest first, so
- * that a machine is written once, on its earliest day, and not again for each day
- * after it. `after` is the last day done ('' before the first); returns the last
- * day done when the lane closed, or null when there is no later day with rows.
- * Every count of users waits for it (runScheduled).
+ * Who is a user, for what was stored before the ingest path recorded it: one pass
+ * over the days that still have raw rows, oldest first, lowering each machine's
+ * proof of install, and then one sweep that works every machine's installed day
+ * out from its proof. Every count of users waits for it (runScheduled).
+ *
+ * `scan` is where it has got to, and is moved on as each day is done, so that a
+ * failure or the end of a run costs the day in hand and no more: '' before the
+ * first day, the last day read while it reads, 'sweep' once the days are read,
+ * 'done' at the end. The sweep is a few hundred small statements and is simply
+ * made again if a run ends in the middle of it.
  */
-async function recordInstalledDays(lane: Lane, env: Env, after: string): Promise<string | null> {
+async function recordInstallProof(lane: Lane, env: Env, scan: { at: string }): Promise<void> {
   const nextDay = [
     env.DB.prepare(`SELECT min(day) AS day FROM events WHERE day > ?`),
     env.DB.prepare(`SELECT min(day) AS day FROM usage_daily WHERE day > ?`),
   ];
-  let done = after;
-  for (;;) {
-    if (!lane.open()) return done;
-    const found = await lane.batch(nextDay.map((statement) => statement.bind(done)));
+  while (scan.at !== 'sweep') {
+    if (!lane.open()) return;
+    const found = await lane.batch(nextDay.map((statement) => statement.bind(scan.at)));
     const day = found
-      .map((result) => ((result.results ?? [])[0] as { day?: string | null } | undefined)?.day ?? null)
+      .map((r) => ((r.results ?? [])[0] as { day?: string | null } | undefined)?.day ?? null)
       .filter((d): d is string => d !== null)
       .sort()[0];
-    if (day === undefined) return null;
-    await perMachineRange(lane, env, day, INSTALLED_DAY);
-    done = day;
+    if (day === undefined) {
+      scan.at = 'sweep';
+      break;
+    }
+    await perMachineRange(lane, env, day, INSTALL_PROOF.map((sql) => ({ sql })));
+    scan.at = day;
   }
+  const recordsFrom = userRecordsFrom(env);
+  for (const group of chunked(machineIdRanges(2), INSTALLED_SWEEP_BATCH)) {
+    if (!lane.open()) return;
+    await lane.batch(group.map(([from, before]) => env.DB.prepare(INSTALLED_DAY_FOR_RANGE).bind(from, before, recordsFrom)));
+  }
+  scan.at = 'done';
 }
 
 /** Days checked per round trip: each is one count over that day's entries in the `machine_days` day index. */
@@ -808,12 +945,17 @@ async function shortDays(
   cutoff: string,
   before: string,
 ): Promise<{ days: string[]; complete: boolean }> {
+  // A day rolled up before users were counted has no user count (NULL): it is due
+  // too, or the daily chart keeps a gap there that nothing would ever fill.
   const counted = new Map(
     (
-      await lane.all<{ day: string; machines: number }>(
-        env.DB.prepare(`SELECT day, machines FROM daily_machines WHERE day >= ? AND day < ?`).bind(cutoff, before),
+      await lane.all<{ day: string; machines: number; user_machines: number | null }>(
+        env.DB.prepare(`SELECT day, machines, user_machines FROM daily_machines WHERE day >= ? AND day < ?`).bind(
+          cutoff,
+          before,
+        ),
       )
-    ).map((r) => [r.day, r.machines]),
+    ).map((r) => [r.day, r.user_machines === null ? -1 : r.machines]),
   );
   const candidates: string[] = [];
   for (let ms = Date.parse(`${before}T00:00:00Z`) - DAY_MS; utcDay(ms) >= cutoff; ms -= DAY_MS) candidates.push(utcDay(ms));
@@ -828,7 +970,7 @@ async function shortDays(
       const day = group[i]!;
       const now = Number(((result.results ?? [])[0] as { n?: number } | undefined)?.n ?? 0);
       const had = counted.get(day);
-      if (now > 0 && (had === undefined || now - had > now * SHORT_SHARE)) days.push(day);
+      if (now > 0 && (had === undefined || had < 0 || now - had > now * SHORT_SHARE)) days.push(day);
     });
   }
   return { days, complete: true };
@@ -872,14 +1014,16 @@ const WINDOW_BATCH = 8;
  *
  * And the users: `u` machines outside CI that had become users by the window's
  * last day (`installed_day`, one primary-key lookup per machine), `ur` of them on
- * two or more days and `ug` on five or more. A machine seen only in a container
- * and only once is a run, not a user, whatever was installed in its image.
+ * two or more days and `ug` on five or more. A container seen on a single day in
+ * all its history up to the window's end (`once`) is a run, not a user, whatever
+ * was installed in its image: the same rule as COUNTS_AS_USER_SQL, taken from
+ * the rows this statement is already reading.
  */
 const WINDOW_SLICE = `SELECT ${WINDOW_DAYS.map(
   (w) =>
     `count(CASE WHEN d${w} > 0 THEN 1 END) AS m${w}, count(CASE WHEN p${w} > 0 THEN 1 END) AS p${w}, ` +
     `count(CASE WHEN p${w} > 0 AND d${w} >= 2 THEN 1 END) AS r${w}, count(CASE WHEN p${w} > 0 AND d${w} >= 5 THEN 1 END) AS g${w}, ` +
-    `count(CASE WHEN p${w} > 0 AND inst AND (c${w} < d${w} OR d${w} >= 2) THEN 1 END) AS u${w}, ` +
+    `count(CASE WHEN p${w} > 0 AND inst AND NOT once THEN 1 END) AS u${w}, ` +
     `count(CASE WHEN p${w} > 0 AND inst AND d${w} >= 2 THEN 1 END) AS ur${w}, ` +
     `count(CASE WHEN p${w} > 0 AND inst AND d${w} >= 5 THEN 1 END) AS ug${w}, ` +
     `count(CASE WHEN c${w} > 0 THEN 1 END) AS c${w}`,
@@ -889,11 +1033,13 @@ const WINDOW_SLICE = `SELECT ${WINDOW_DAYS.map(
        `sum(day >= ?${i + 4}) AS d${w}, sum(CASE WHEN day >= ?${i + 4} THEN prod ELSE 0 END) AS p${w}, ` +
        `sum(CASE WHEN day >= ?${i + 4} THEN container ELSE 0 END) AS c${w}`,
    ).join(', ')},
+                count(*) = 1 AND sum(container) = 1 AS once,
                 coalesce((SELECT f.installed_day <= ?1 FROM machine_first_seen f
                            WHERE f.machine_id = machine_days.machine_id), 0) AS inst
            FROM machine_days
-          WHERE machine_id >= ?2 AND machine_id < ?3 AND day >= ?${WINDOW_DAYS.indexOf(LONGEST_WINDOW as (typeof WINDOW_DAYS)[number]) + 4} AND day <= ?1
-          GROUP BY machine_id)`;
+          WHERE machine_id >= ?2 AND machine_id < ?3 AND day <= ?1
+          GROUP BY machine_id
+         HAVING sum(day >= ?${WINDOW_DAYS.indexOf(LONGEST_WINDOW as (typeof WINDOW_DAYS)[number]) + 4}) > 0)`;
 
 const WINDOW_UPSERT = `INSERT INTO window_machines
      (day, window_days, machines, prod_machines, returning_machines, regular_machines,
@@ -970,6 +1116,7 @@ const COHORT_RETENTION = `INSERT INTO cohort_retention (first_day, k, machines)
      FROM machine_first_seen f
      JOIN machine_days d ON d.machine_id = f.machine_id
     WHERE f.installed_day = ?1 AND d.day >= ?1 AND d.day <= date(?1, '+${RETENTION_CURVE_DAYS} days')
+      AND ${COUNTS_AS_USER_SQL}
     GROUP BY 1, 2
    ON CONFLICT (first_day, k) DO UPDATE SET machines = excluded.machines`;
 
@@ -983,12 +1130,12 @@ const COHORT_RETENTION = `INSERT INTO cohort_retention (first_day, k, machines)
 const COHORT_ACTIVATION: readonly string[] = [
   `DELETE FROM cohort_activation WHERE first_day = ?1`,
   `INSERT INTO cohort_activation (first_day, delay, machines)
-   SELECT installed_day,
-          CASE WHEN first_index_day IS NULL THEN -1
-               ELSE max(0, CAST(julianday(first_index_day) - julianday(installed_day) AS INTEGER)) END,
+   SELECT f.installed_day,
+          CASE WHEN f.first_index_day IS NULL THEN -1
+               ELSE max(0, CAST(julianday(f.first_index_day) - julianday(f.installed_day) AS INTEGER)) END,
           count(*)
-     FROM machine_first_seen
-    WHERE installed_day = ?1
+     FROM machine_first_seen f
+    WHERE f.installed_day = ?1 AND ${COUNTS_AS_USER_SQL}
     GROUP BY 1, 2`,
   `INSERT OR IGNORE INTO cohort_activation (first_day, delay, machines) VALUES (?1, -1, 0)`,
 ];
@@ -1058,8 +1205,11 @@ interface RunState {
   /** The UTC day the older days were last checked for a short rollup and none was left; '' when due. */
   checked: string;
   /**
-   * Where the one pass that records `installed_day` from stored rows has got to:
-   * '' before it starts, the last day read while it runs, 'done' after.
+   * Where the one pass that records proof of install from stored rows has got to:
+   * '' before it starts, the last day read while it reads, 'sweep' while it works
+   * the installed days out, 'done' after. Kept under a key of its own
+   * (`proof_scan`): the pass of #3542 used `installed_scan`, and a 'done' left
+   * there by it would have this one skipped with every proof column still empty.
    */
   installedScan: string;
 }
@@ -1078,16 +1228,21 @@ function stamps(value: string | undefined): Record<string, string> {
 async function loadState(lane: Lane, env: Env): Promise<RunState> {
   const rows = await lane.all<{ key: string; value: string }>(
     env.DB.prepare(
-      `SELECT key, value FROM rollup_state WHERE key IN ('regular', 'windows', 'cohorts', 'checked', 'installed_scan')`,
+      `SELECT key, value FROM rollup_state
+        WHERE key IN ('regular', 'windows', 'cohorts', 'checked', 'proof_scan', 'proof_records_from')`,
     ),
   );
   const byKey = new Map(rows.map((r) => [r.key, r.value]));
+  let installedScan = byKey.get('proof_scan') ?? '';
+  // The installed days were worked out with another beginning of the records
+  // (USER_RECORDS_FROM was moved): the proof stands, and the days are worked out again.
+  if (installedScan === 'done' && byKey.get('proof_records_from') !== userRecordsFrom(env)) installedScan = 'sweep';
   return {
     regular: stamps(byKey.get('regular')),
     windows: stamps(byKey.get('windows')),
     cohorts: byKey.get('cohorts') ?? '',
     checked: byKey.get('checked') ?? '',
-    installedScan: byKey.get('installed_scan') ?? '',
+    installedScan,
   };
 }
 
@@ -1116,11 +1271,12 @@ async function saveState(
     put('windows', JSON.stringify(state.windows)),
     put('cohorts', state.cohorts),
     put('checked', state.checked),
-    put('installed_scan', state.installedScan),
+    put('proof_scan', state.installedScan),
     put('last_run', JSON.stringify(summary)),
     // Kept until a run ends clean, with when it happened: the dashboard's banner reads it.
     put('last_error', error === null ? '' : JSON.stringify({ at, message: error.slice(0, 500) })),
   ];
+  if (state.installedScan === 'done') statements.push(put('proof_records_from', userRecordsFrom(env)));
   if (error === null) statements.push(put('last_ok', at));
   if (purgedBefore !== null) statements.push(env.DB.prepare(PURGED_BEFORE_UPSERT).bind(purgedBefore, at));
   // Through the lane, closed or not: a refusal here is waited out like any other,
@@ -1184,27 +1340,57 @@ export async function runScheduled(env: Env, atMs: number): Promise<void> {
     console.error(JSON.stringify({ msg: `${step} failed`, err: String(err) }));
   };
 
-  let state: RunState = { regular: {}, windows: {}, cohorts: '', checked: '', installedScan: '' };
+  // Without the state nothing says what is done. A run on a blank one would read
+  // the stored rows for proof of install all over again, count every day again, and
+  // save that blank over the real one: the next hour reads it instead.
+  let state: RunState;
   try {
     state = await loadState(lane, env);
   } catch (err) {
-    failure('state read', err);
+    console.error(JSON.stringify({ msg: 'state read failed', err: String(err) }));
+    throw new Error(`rollup run not started: state read: ${String(err)}`);
   }
 
   let purge: PurgeResult | null = null;
   try {
     purge = await purgeOldEvents(lane, env, cutoff);
+    if (purge.error !== undefined) failure('purge', purge.error);
   } catch (err) {
     failure('purge', err);
   }
 
-  // Who is a user, for what was stored before the ingest path recorded it.
+  // Who is a user, for what was stored before the ingest path recorded it. What it
+  // got through is kept whether it finishes, runs out of time or fails.
   if (state.installedScan !== 'done') {
+    const scan = { at: state.installedScan };
     try {
-      const through = await recordInstalledDays(lane, env, state.installedScan);
-      state.installedScan = through === null ? 'done' : through;
+      await recordInstallProof(lane, env, scan);
     } catch (err) {
-      failure('installed-day pass', err);
+      failure('install-proof pass', err);
+    }
+    state.installedScan = scan.at;
+    if (scan.at === 'done') {
+      // Every installed day has just been worked out, so every count of users made
+      // before now (by an earlier dating, if there was one) is due again. The older
+      // days lose their user count, which the check below reads as due; the cohorts
+      // and the windows are emptied, small tables all three, and counted afresh (a
+      // window that ended more than a week ago is not counted again, and is better
+      // missing than dated by another rule). On a first deploy none of it exists yet.
+      try {
+        await lane.batch([
+          env.DB.prepare(`UPDATE daily_machines SET user_machines = NULL WHERE user_machines IS NOT NULL`),
+          env.DB.prepare(`DELETE FROM cohort_retention`),
+          env.DB.prepare(`DELETE FROM cohort_activation`),
+          env.DB.prepare(`DELETE FROM window_machines`),
+        ]);
+        state.regular = {};
+        state.windows = {};
+        state.cohorts = '';
+        state.checked = '';
+      } catch (err) {
+        failure('user-count reset', err);
+        state.installedScan = 'sweep';
+      }
     }
   }
   const usersKnown = state.installedScan === 'done';
