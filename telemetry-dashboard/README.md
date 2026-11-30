@@ -96,8 +96,18 @@ an existing user who moves to a new version without running the installer again 
 and is not a new user on the day of the upgrade.
 
 The headline tile, the daily chart, and the new-user, retention and first-use panels all
-count users. Every machine seen stays on the page beside them, named as machines, and
-"production users" is no longer a label anywhere on it.
+count users, by the one rule, so "new users" cannot hold a machine that "users" refuses.
+Every machine seen stays on the page beside them, named as machines, and "production users"
+is no longer a label anywhere on it.
+
+**New users are counted from the 31st day of the records.** `USER_RECORDS_FROM` in
+`wrangler.jsonc` is the day the records now held begin (the ingest worker has the same
+value). For the month after it, a machine that was already a user cannot be told from a new
+one: each is dated to its first proof on record, and someone who uses the tool once a month
+takes a month to show it. Cohorts of those days are mostly existing users, whose retention
+and first use read far better than a new user's. So the new-users chart draws those days as
+gaps, the tiles say which day their count starts on, and retention and the first-use funnel
+leave those cohorts out. The users of a window or a day are not affected.
 
 ### Two numbers that are easy to misread
 

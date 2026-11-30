@@ -226,12 +226,19 @@ done
 is "no window ending later than that is counted" 0 "$(q "select count(*) from window_machines where day > '$NEWEST'")"
 is "…and the windows of the three days before it are" 3 \
    "$(q "select count(distinct day) from window_machines where day < '$NEWEST'")"
+# The cohort of a day is the machines that became users on it: installed that day,
+# seen outside CI, and not a container seen once (COUNTS_AS_USER_SQL in rollup.ts).
+USERS_OF_MAIN="select count(*) from machine_first_seen f where f.installed_day='$DAY_MAIN'
+                 and (select sum(u.prod) > 0 and not (count(*) = 1 and sum(u.container) = 1)
+                        from machine_days u where u.machine_id = f.machine_id)"
 is "a day rolled up by hand has its cohort counted with it" \
-   "$(q "select count(*) from machine_first_seen where first_day='$DAY_MAIN'")" \
+   "$(q "$USERS_OF_MAIN")" \
    "$(q "select machines from cohort_retention where first_day='$DAY_MAIN' and k=0")"
 is "…and its funnel: every machine of the cohort is in a delay bucket" \
-   "$(q "select count(*) from machine_first_seen where first_day='$DAY_MAIN'")" \
+   "$(q "$USERS_OF_MAIN")" \
    "$(q "select sum(machines) from cohort_activation where first_day='$DAY_MAIN'")"
+is "…which leaves out the machine only ever seen in CI" 1 \
+   "$(q "select (select count(*) from machine_first_seen where installed_day='$DAY_MAIN') - ($USERS_OF_MAIN)")"
 is "the run ended clean, and says so where the dashboard reads it" "" \
    "$(q "select value from rollup_state where key='last_error'")"
 is "…with the time of its last clean run" 1 "$(q "select count(*) from rollup_state where key='last_ok'")"

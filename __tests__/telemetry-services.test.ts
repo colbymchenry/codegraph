@@ -18,6 +18,9 @@ import * as fs from 'fs';
 import * as path from 'path';
 import worker from '../telemetry-worker/src/index';
 import {
+  COUNTS_AS_USER_SQL,
+  installedDayOf,
+  installedDaySql,
   Lane,
   machineIdRanges,
   pacing,
@@ -25,8 +28,9 @@ import {
   runScheduled,
   utcDay,
   ROLLUP_LOOKBACK_DAYS,
+  type InstallProof,
 } from '../telemetry-worker/src/rollup';
-import { handleApi } from '../telemetry-dashboard/src/api';
+import { COUNTS_AS_USER_SQL as DASHBOARD_COUNTS_AS_USER_SQL, handleApi } from '../telemetry-dashboard/src/api';
 
 let nodeSqlite: typeof import('node:sqlite') | null = null;
 try {
@@ -975,7 +979,9 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
       });
       // One round trip of small reads, and no scan of machine_days.
       expect(d1.batches - queries).toBe(1);
-      expect(reads.filter((sql) => /machine_days/.test(sql))).toEqual([]);
+      // (The one mention of it is a lookup per machine that became a user in the last
+      // few days, to leave out CI and one-day containers.)
+      expect(reads.filter((sql) => /machine_days/.test(sql) && !/u\.machine_id = f\.machine_id/.test(sql))).toEqual([]);
 
       const quarter = await api('/api/summary?from=2026-07-11&to=2026-10-08');
       expect(quarter).toMatchObject({ machines_window: { days: 90, through: END } });
@@ -1160,6 +1166,246 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
       expect(attempts).toBe(1);
     });
 
+    // The day used to be one column moved by each event as it arrived, and the same
+    // events gave different days by the order they came in: an upgrade stored before
+    // that day's agent start dated a machine to its first day, the other way round to
+    // the day of the upgrade, as a new user. It is now worked out from the proof.
+    describe('the installed day, worked out from the proof', () => {
+      const CASES: Array<[string, InstallProof, string | null]> = [
+        ['nothing shows it installed', { first: '2026-10-01', fresh: null, agent: null, upgrade: null }, null],
+        ['a first-time install', { first: '2026-10-01', fresh: '2026-10-05', agent: null, upgrade: null }, '2026-10-05'],
+        ['an agent start', { first: '2026-10-01', fresh: null, agent: '2026-10-03', upgrade: null }, '2026-10-03'],
+        ['the earlier of the two', { first: '2026-10-01', fresh: '2026-10-05', agent: '2026-10-03', upgrade: null }, '2026-10-03'],
+        ['an upgrade alone: installed all along', { first: '2026-10-01', fresh: null, agent: null, upgrade: '2026-10-05' }, '2026-10-01'],
+        ['an upgrade, and the agent used that day', { first: '2026-10-01', fresh: null, agent: '2026-10-05', upgrade: '2026-10-05' }, '2026-10-01'],
+        ['an upgrade, and an agent start after it', { first: '2026-10-01', fresh: null, agent: '2026-10-08', upgrade: '2026-10-05' }, '2026-10-01'],
+        ['an agent start before the upgrade', { first: '2026-10-01', fresh: null, agent: '2026-10-03', upgrade: '2026-10-05' }, '2026-10-03'],
+        ['installed and run again the same day', { first: '2026-10-01', fresh: '2026-10-05', agent: null, upgrade: '2026-10-05' }, '2026-10-05'],
+        ['installed, then upgraded later', { first: '2026-10-01', fresh: '2026-10-05', agent: '2026-10-06', upgrade: '2026-10-10' }, '2026-10-05'],
+        ['upgraded, then set up afresh', { first: '2026-10-01', fresh: '2026-10-10', agent: null, upgrade: '2026-10-05' }, '2026-10-01'],
+      ];
+
+      it.each(CASES)('%s', (_name, proof, expected) => {
+        expect(installedDayOf(proof, '')).toBe(expected);
+        // The statement the database runs says the same.
+        db.prepare(
+          `INSERT INTO machine_first_seen (machine_id, first_day, fresh_install_day, agent_day, upgrade_day) VALUES ('m', ?, ?, ?, ?)`,
+        ).run(proof.first, proof.fresh, proof.agent, proof.upgrade);
+        expect(one(`SELECT ${installedDaySql('?1')} AS day FROM machine_first_seen WHERE machine_id = 'm'`, '')?.day).toBe(expected);
+      });
+
+      it('dates a machine seen before the records begin to its first day, and one seen after to its proof', () => {
+        const before: InstallProof = { first: '2026-07-20', fresh: null, agent: '2026-10-02', upgrade: null };
+        const after: InstallProof = { first: '2026-10-02', fresh: null, agent: '2026-10-02', upgrade: null };
+        expect(installedDayOf(before, '2026-10-01')).toBe('2026-07-20');
+        expect(installedDayOf(after, '2026-10-01')).toBe('2026-10-02');
+        // With no proof it is not a user, whenever it was first seen.
+        expect(installedDayOf({ ...before, agent: null }, '2026-10-01')).toBeNull();
+      });
+
+      it('is the same whatever order the events arrive in, and the same again read back from stored rows', async () => {
+        // A fixed sequence of random numbers, so that a failure can be run again.
+        let seed = 20261130;
+        const random = (): number => {
+          seed = (seed + 0x6d2b79f5) | 0;
+          let x = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+          x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x;
+          return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+        };
+        const day = (n: number): string => `2026-10-${String(n).padStart(2, '0')}`;
+        const pick = (): string => day(1 + Math.floor(random() * 14));
+        const installEvent = (on: string, kind: string): Row => ({ event: 'install', ts: `${on}T10:00:00Z`, props: { scope: 'global', kind } });
+        const expected = new Map<string, string | null>();
+        const uploads: Array<[string, Row]> = [];
+        for (let i = 0; i < 160; i++) {
+          const machine = `00000000-0000-4000-8000-${String(900000 + i).padStart(12, '0')}`;
+          const proof: InstallProof = { first: pick(), fresh: null, agent: null, upgrade: null };
+          const seen = (on: string): void => void (on < proof.first && (proof.first = on));
+          const lower = (key: 'fresh' | 'agent' | 'upgrade', on: string): void => {
+            if (proof[key] === null || on < proof[key]!) proof[key] = on;
+            seen(on);
+          };
+          uploads.push([machine, index(`${proof.first}T09:00:00Z`)]);
+          for (let n = Math.floor(random() * 5); n > 0; n--) {
+            const on = pick();
+            const what = Math.floor(random() * 5);
+            if (what === 0) (lower('fresh', on), uploads.push([machine, installEvent(on, 'fresh')]));
+            else if (what === 1) (lower('agent', on), uploads.push([machine, usageOf(on, 'cli_command', 'serve')]));
+            else if (what === 2) (lower('upgrade', on), uploads.push([machine, usageOf(on, 'cli_command', 'upgrade')]));
+            else if (what === 3) (lower('upgrade', on), uploads.push([machine, installEvent(on, 'reinstall')]));
+            else (seen(on), uploads.push([machine, usageOf(on, 'cli_command', 'init')]));
+          }
+          expected.set(machine, installedDayOf(proof, ''));
+        }
+        // Shuffled: every upload on its own, in an order that has nothing to do with its day.
+        for (let i = uploads.length - 1; i > 0; i--) {
+          const j = Math.floor(random() * (i + 1));
+          [uploads[i], uploads[j]] = [uploads[j]!, uploads[i]!];
+        }
+        at('2026-10-16T12:00:00Z');
+        for (const [machine, event] of uploads) expect(await post(machine, [event])).toBe(204);
+        const stored = (): Map<string, string | null> =>
+          new Map(
+            (db.prepare(`SELECT machine_id, installed_day FROM machine_first_seen WHERE machine_id LIKE '00000000-0000-4000-8000-0000009%'`).all() as Array<{
+              machine_id: string;
+              installed_day: string | null;
+            }>).map((r) => [r.machine_id, r.installed_day]),
+          );
+        expect(stored()).toEqual(expected);
+        expect([...expected.values()].filter((d) => d === null).length).toBeGreaterThan(10);
+
+        // As it stood before the proof was kept: the rows on record, and nothing worked out from them.
+        db.exec(`UPDATE machine_first_seen SET installed_day = NULL, fresh_install_day = NULL, agent_day = NULL, upgrade_day = NULL`);
+        await nightly('2026-10-17T00:30:00Z');
+        expect(one(`SELECT value FROM rollup_state WHERE key = 'installed_scan'`)).toEqual({ value: 'done' });
+        expect(stored()).toEqual(expected);
+      });
+
+      it('does not make a new user of a machine that upgrades and uses its agent on the same day', async () => {
+        const installEvent = (ts: string, kind: string): Row => ({ event: 'install', ts, props: { scope: 'global', kind } });
+        // First seen on Oct 1, indexing from the command line.
+        at('2026-10-01T12:00:00Z');
+        expect(await post(M1, [index('2026-10-01T11:00:00Z')])).toBe(204);
+        // Oct 5: the installer finds its setup and refreshes it, which is sent at once.
+        // That day's agent usage is sent the day after, as usage always is.
+        at('2026-10-05T12:00:00Z');
+        expect(await post(M1, [installEvent('2026-10-05T11:00:00Z', 'upgrade')])).toBe(204);
+        at('2026-10-06T08:00:00Z');
+        expect(await post(M1, [usageOf('2026-10-05', 'cli_command', 'serve')])).toBe(204);
+        expect(installedDay(M1)).toBe('2026-10-01');
+
+        // A first-time install on Oct 5 stays the day, when a later upload carries an
+        // older counter that is no proof of anything and an upgrade from Oct 10.
+        at('2026-10-05T12:00:00Z');
+        expect(await post(M2, [installEvent('2026-10-05T11:00:00Z', 'fresh')])).toBe(204);
+        at('2026-10-11T12:00:00Z');
+        expect(await post(M2, [usageOf('2026-10-02', 'cli_command', 'init'), usageOf('2026-10-10', 'cli_command', 'upgrade')])).toBe(204);
+        expect(installedDay(M2)).toBe('2026-10-05');
+      });
+    });
+
+    // New users, the cohorts and the daily chart counted machines that the headline
+    // refuses: a CI job and a container seen once, each with the installer in its image.
+    it('counts the same machines as users everywhere: not a CI run, and not a container seen once', async () => {
+      expect(DASHBOARD_COUNTS_AS_USER_SQL).toBe(COUNTS_AS_USER_SQL);
+      const LAPTOP = '00000000-0000-4000-8000-0000000000d1';
+      const CI_JOB = '00000000-0000-4000-8000-0000000000d2';
+      const IMAGE = '00000000-0000-4000-8000-0000000000d3';
+      const DEV_BOX = '00000000-0000-4000-8000-0000000000d4';
+      at('2026-10-01T12:00:00Z');
+      expect(await post(LAPTOP, [install('2026-10-01T11:00:00Z')])).toBe(204);
+      expect(await post(CI_JOB, [install('2026-10-01T11:00:00Z')], { ci: true })).toBe(204);
+      expect(await post(IMAGE, [install('2026-10-01T11:00:00Z')], { container: true })).toBe(204);
+      // A container somebody works in: back the next day.
+      expect(await post(DEV_BOX, [install('2026-10-01T11:00:00Z')], { container: true })).toBe(204);
+      at('2026-10-02T12:00:00Z');
+      expect(await post(DEV_BOX, [index('2026-10-02T11:00:00Z')], { container: true })).toBe(204);
+
+      await nightly('2026-10-06T00:30:00Z');
+      at('2026-10-06T09:00:00Z');
+      const summary = await api('/api/summary?from=2026-09-30&to=2026-10-06');
+      expect(summary).toMatchObject({ machines_window: { days: 7, through: '2026-10-02' }, users: 2, new_users: 2, active_machines: 4 });
+      const daily = await api('/api/timeseries?metric=production_users&from=2026-10-01&to=2026-10-02');
+      expect((daily.datasets as Array<{ data: unknown[] }>)[0]!.data).toEqual([2, 1]);
+      const fresh = await api('/api/timeseries?metric=new_installs&from=2026-10-01&to=2026-10-02');
+      expect((fresh.datasets as Array<{ data: unknown[] }>)[0]!.data).toEqual([2, 0]);
+      expect(await api('/api/retention?from=2026-09-30&to=2026-10-06')).toMatchObject({ cohort: 2 });
+    });
+
+    it('counts users again for a day that was rolled up before users were counted', async () => {
+      // An older day, with its machine count right and no user count: as every day stood at first.
+      const DAY = '2026-09-15';
+      db.prepare('INSERT INTO machine_days (machine_id, day, prod) VALUES (?, ?, 1)').run(M1, DAY);
+      db.prepare('INSERT INTO machine_first_seen (machine_id, first_day, agent_day, installed_day) VALUES (?, ?, ?, ?)').run(M1, DAY, DAY, DAY);
+      db.prepare('INSERT INTO daily_machines (day, machines, prod_machines) VALUES (?, 1, 1)').run(DAY);
+      db.prepare(`INSERT INTO rollup_state (key, value, updated_at) VALUES ('installed_scan', 'done', '')`).run();
+      expect(one('SELECT user_machines FROM daily_machines WHERE day = ?', DAY)).toEqual({ user_machines: null });
+
+      const { summary } = await nightly(RUN);
+      expect(summary).toMatchObject({ caught_up: 1, short_left: 0, failed: 0 });
+      expect(one('SELECT machines, user_machines FROM daily_machines WHERE day = ?', DAY)).toEqual({ machines: 1, user_machines: 1 });
+    });
+
+    it('keeps what it got through when a step fails, in the pass and in the purge', async () => {
+      const event = db.prepare(
+        `INSERT INTO events (received_at, ts, day, event, machine_id, props) VALUES (?1 || 'T10:00:00.000Z', NULL, ?1, 'install', ?2, '{}')`,
+      );
+      const seen = db.prepare('INSERT INTO machine_first_seen (machine_id, first_day) VALUES (?, ?)');
+      // Two days past the window, for the purge, and three inside it, for the pass.
+      for (const [machine, on] of [[M1, '2026-06-10'], [M2, '2026-06-11'], [M3, '2026-09-20'], [SANDBOX, '2026-09-21'], [BY_HAND, '2026-09-22']] as const) {
+        seen.run(machine, on);
+        event.run(on, machine);
+      }
+      // The database fails, in a way that is not to be retried: for the purge on its
+      // second old day (the round trip that also records first index days), and for
+      // the pass on its second day inside the window.
+      d1.onBatch = (statements) => {
+        const dayOf = (s: SqliteD1Statement): string => String((s as unknown as { params: unknown[] }).params[0]);
+        const keeping = statements.some((s) => /SET first_index_day/.test(s.sql));
+        if (statements.some((s) => /SET fresh_install_day/.test(s.sql) && (keeping ? dayOf(s) === '2026-06-11' : dayOf(s) === '2026-09-21'))) {
+          throw new Error('D1_ERROR: internal error');
+        }
+      };
+      const first = await (async () => {
+        try {
+          return await nightly(RUN);
+        } catch {
+          return { summary: logged.filter((line) => line.msg === 'rollup run').at(-1) };
+        }
+      })();
+      d1.onBatch = null;
+      // The first old day was recorded and deleted, and the count says so though the purge then failed.
+      expect(first.summary).toMatchObject({ purged: 1, users_known: false });
+      expect(installedDay(M1)).toBe('2026-06-10');
+      expect(one(`SELECT count(*) AS n FROM events WHERE day = '2026-06-11'`)?.n).toBe(1);
+      // The pass got through its first day, and says where it is.
+      expect(one(`SELECT value FROM rollup_state WHERE key = 'installed_scan'`)).toEqual({ value: '2026-09-20' });
+      at('2026-10-05T01:00:00Z');
+      expect(((await api('/api/meta')).rollup_error as Row).message).toMatch(/purge: .*internal error.*install-proof pass: .*internal error/);
+
+      // The next run carries on from there.
+      const second = await nightly('2026-10-05T01:30:00Z');
+      expect(second.summary).toMatchObject({ purged: 1, users_known: true, failed: 0 });
+      expect([installedDay(M2), installedDay(M3), installedDay(SANDBOX), installedDay(BY_HAND)]).toEqual([
+        '2026-06-11',
+        '2026-09-20',
+        '2026-09-21',
+        '2026-09-22',
+      ]);
+    });
+
+    it('tells new users from existing ones only once the records have run a month', async () => {
+      // The records now held begin on Oct 1: nothing was stored for seven weeks before it.
+      (env as { USER_RECORDS_FROM?: string }).USER_RECORDS_FROM = '2026-10-01';
+      const OLD_HAND = '00000000-0000-4000-8000-0000000000e1';
+      const NEWCOMER = '00000000-0000-4000-8000-0000000000e2';
+      // Seen in July, when the rows that would show its agent were still kept.
+      db.prepare('INSERT INTO machine_days (machine_id, day, prod) VALUES (?, ?, 1)').run(OLD_HAND, '2026-07-20');
+      db.prepare('INSERT INTO machine_first_seen (machine_id, first_day) VALUES (?, ?)').run(OLD_HAND, '2026-07-20');
+      at('2026-10-03T12:00:00Z');
+      expect(await post(OLD_HAND, [usageOf('2026-10-02', 'cli_command', 'serve')])).toBe(204);
+      // It has been a user since July, and is not a new one on the day the records start.
+      expect(installedDay(OLD_HAND)).toBe('2026-07-20');
+      expect(await post(M1, [install('2026-10-03T11:00:00Z')])).toBe(204);
+      at('2026-11-02T12:00:00Z');
+      expect(await post(NEWCOMER, [install('2026-11-02T11:00:00Z'), index('2026-11-02T11:05:00Z')])).toBe(204);
+
+      await nightly('2026-11-04T00:30:00Z');
+      at('2026-11-04T09:00:00Z');
+      // The first thirty days of the records are a gap, not a count of everyone who was already there.
+      const series = await api('/api/timeseries?metric=new_installs&from=2026-10-01&to=2026-11-03');
+      const data = (series.datasets as Array<{ data: Array<number | null> }>)[0]!.data;
+      expect(series).toMatchObject({ counted_from: '2026-10-31' });
+      expect(data.slice(0, 30)).toEqual(Array.from({ length: 30 }, () => null));
+      expect(data.slice(30)).toEqual([0, 0, 1, 0]);
+      expect(await api('/api/summary?from=2026-10-05&to=2026-11-03')).toMatchObject({ new_users: 1, new_users_from: '2026-10-31' });
+      expect(await api('/api/summary?from=2026-10-05&to=2026-10-20')).toMatchObject({ new_users: null, new_users_from: '2026-10-31' });
+      expect(await api('/api/summary?from=2026-11-01&to=2026-11-03')).toMatchObject({ new_users: 1, new_users_from: null });
+      // Retention and first use are of the newcomer alone.
+      expect(await api('/api/retention?from=2026-10-01&to=2026-11-03')).toMatchObject({ cohort: 1, cohorts_from: '2026-10-31' });
+      expect(await api('/api/activation?from=2026-10-01&to=2026-11-03&window=7')).toMatchObject({ installs: 1, activated: 1, cohorts_from: '2026-10-31' });
+    });
+
     it('stores that a machine reported from a container, for the day', async () => {
       at('2026-10-03T12:00:00Z');
       const container = (machine: string): unknown =>
@@ -1197,15 +1443,17 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
         if (++lookups === 1) vi.setSystemTime(Date.now() + 11 * MINUTE);
       };
       d1.onStatement = (sql) => {
-        if (/SET installed_day/.test(sql)) marked.push(sql);
+        if (/SET (installed_day|agent_day|fresh_install_day|upgrade_day)/.test(sql) && !/machine_id = \?1/.test(sql)) marked.push(sql);
       };
       const first = await nightly(RUN);
       d1.onBatch = null;
       expect(first.summary).toMatchObject({ users_known: false, days: [], windows: 0, cohorts_recounted: 0, failed: 0 });
       expect(Number(first.summary!.days_left)).toBeGreaterThan(0);
-      // Oldest first: M1 is marked on its earliest day and is not written again for a later one.
-      expect(installedDay(M1)).toBe('2026-09-20');
-      expect(installedDay(M2)).toBeNull();
+      // The first day's proof is in, and no installed day is worked out until all of it is.
+      expect(one('SELECT agent_day FROM machine_first_seen WHERE machine_id = ?', M1)).toEqual({ agent_day: '2026-09-20' });
+      expect(one('SELECT agent_day FROM machine_first_seen WHERE machine_id = ?', M2)).toEqual({ agent_day: null });
+      expect([installedDay(M1), installedDay(M2)]).toEqual([null, null]);
+      expect(one(`SELECT value FROM rollup_state WHERE key = 'installed_scan'`)).toEqual({ value: '2026-09-20' });
       at('2026-10-05T01:00:00Z');
       expect((await api('/api/meta')).rollup_catching_up).not.toBeNull();
 
@@ -1223,7 +1471,7 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
       // It is not read again.
       const before = marked.length;
       d1.onStatement = (sql) => {
-        if (/SET installed_day/.test(sql)) marked.push(sql);
+        if (/SET (installed_day|agent_day|fresh_install_day|upgrade_day)/.test(sql) && !/machine_id = \?1/.test(sql)) marked.push(sql);
       };
       await nightly('2026-10-05T02:30:00Z');
       await nightly('2026-10-06T00:30:00Z');
@@ -1311,7 +1559,8 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
       const daily = await api(`/api/timeseries?metric=production_users&from=${back(3)}&to=${back(1)}`);
       expect(daily).toMatchObject({ title: 'Daily users' });
       expect((daily.datasets as Array<{ label: string; data: unknown[] }>).map((d) => [d.label, d.data])).toEqual([
-        ['Users', [null, 2, 2]],
+        // The container run on the last of the three days is a machine that day, and not a user.
+        ['Users', [null, 2, 1]],
         ['All machines outside CI', [3, 3, 4]],
       ]);
     });
@@ -1456,8 +1705,9 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
       // reaches: active, rolled up, never counted.
       const OLD = '2026-07-20';
       db.prepare('INSERT INTO machine_days (machine_id, day, prod) VALUES (?, ?, 1)').run('00000000-0000-4000-8000-000000000008', OLD);
-      db.prepare('INSERT INTO machine_first_seen (machine_id, first_day, installed_day) VALUES (?, ?, ?)').run(
+      db.prepare('INSERT INTO machine_first_seen (machine_id, first_day, fresh_install_day, installed_day) VALUES (?, ?, ?, ?)').run(
         '00000000-0000-4000-8000-000000000008',
+        OLD,
         OLD,
         OLD,
       );

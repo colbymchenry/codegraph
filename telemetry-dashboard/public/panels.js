@@ -293,7 +293,15 @@ export const PANELS = [
     span: 3,
     kind: 'stat',
     source: summary,
-    stat: (d) => ({ value: compact(d.installs), caption: `${number(d.new_users)} new users` }),
+    stat: (d) => ({
+      value: compact(d.installs),
+      caption:
+        d.new_users === null
+          ? `New users are counted from ${shortDay(d.new_users_from)}`
+          : d.new_users_from
+            ? `${number(d.new_users)} new users since ${shortDay(d.new_users_from)}`
+            : `${number(d.new_users)} new users`,
+    }),
     table: (d) => ({
       columns: ['Measure', 'Events'],
       rows: [
@@ -341,7 +349,7 @@ export const PANELS = [
   {
     id: 'activation-funnel',
     title: 'Install to first use',
-    note: 'Machines that became users in the range, and ran an index within 7 days.',
+    note: 'Machines that became users in the range, and ran an index within 7 days. The first 30 days of the records are left out: users already there cannot be told from new ones.',
     span: 4,
     kind: 'funnel',
     source: activation,
@@ -440,7 +448,7 @@ export const PANELS = [
   {
     id: 'new-installs',
     title: 'New users over time',
-    note: 'Machines that had CodeGraph installed for an AI agent for the first time, by day.',
+    note: 'Machines that had CodeGraph installed for an AI agent for the first time, by day. The first 30 days of the records are a gap: users already there cannot be told from new ones.',
     span: 6,
     kind: 'chart',
     source: series('new_installs'),
@@ -486,7 +494,7 @@ export const PANELS = [
   {
     id: 'retention',
     title: 'Daily retention cohorts',
-    note: 'Machines that became users in the range, and the share still active k days later.',
+    note: 'Machines that became users in the range, and the share still active k days later. The first 30 days of the records are left out: users already there cannot be told from new ones.',
     span: 6,
     kind: 'chart',
     source: retention,

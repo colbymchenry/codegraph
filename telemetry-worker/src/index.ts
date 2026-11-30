@@ -19,12 +19,14 @@
 
 import {
   handleAdminRollup,
+  installedDaySql,
   isAgentRun,
   isUpgradeRun,
   pacing,
   REINSTALL_KINDS,
   retentionDays,
   runScheduled,
+  userRecordsFrom,
 } from './rollup';
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -220,23 +222,28 @@ const UPSERT_MACHINE_DAY = `INSERT INTO machine_days (machine_id, day, prod, con
 // either side is, hence the coalesce: a batch with no index run leaves the stored day
 // alone, and the first index run on record sets it.
 //
-// `installed_day` is the day the machine became a user (migrations/0006), kept the
-// same way: the earliest day on record that the installer ran on it or an agent
-// started the engine on it, and NULL until one has. `?5` is the day of an upgrade
-// the batch shows, or NULL. An upgrade is proof of an install older than itself: a
-// machine not known to have been installed by then has been a user since its first
-// day on record, and is not a new one on the day it upgraded.
-const UPSERT_FIRST_SEEN = `INSERT INTO machine_first_seen (machine_id, first_day, first_index_day, installed_day)
-  VALUES (?1, ?2, ?3, ?4)
+// The proof that a machine has CodeGraph installed is kept the same way, each kind
+// by its earliest day (migrations/0007): a first-time install, an agent start, an
+// upgrade. The day it became a user is worked out from them by the statement after
+// this one, in the same transaction, so the same events give the same day in
+// whatever order they arrive.
+const UPSERT_FIRST_SEEN = `INSERT INTO machine_first_seen
+    (machine_id, first_day, first_index_day, fresh_install_day, agent_day, upgrade_day)
+  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
   ON CONFLICT (machine_id) DO UPDATE SET
     first_day = min(machine_first_seen.first_day, excluded.first_day),
     first_index_day = coalesce(min(machine_first_seen.first_index_day, excluded.first_index_day),
                                machine_first_seen.first_index_day, excluded.first_index_day),
-    installed_day = CASE
-      WHEN ?5 IS NOT NULL AND (machine_first_seen.installed_day IS NULL OR machine_first_seen.installed_day > ?5)
-      THEN min(machine_first_seen.first_day, excluded.first_day)
-      ELSE coalesce(min(machine_first_seen.installed_day, excluded.installed_day),
-                    machine_first_seen.installed_day, excluded.installed_day) END`;
+    fresh_install_day = coalesce(min(machine_first_seen.fresh_install_day, excluded.fresh_install_day),
+                                 machine_first_seen.fresh_install_day, excluded.fresh_install_day),
+    agent_day = coalesce(min(machine_first_seen.agent_day, excluded.agent_day),
+                         machine_first_seen.agent_day, excluded.agent_day),
+    upgrade_day = coalesce(min(machine_first_seen.upgrade_day, excluded.upgrade_day),
+                           machine_first_seen.upgrade_day, excluded.upgrade_day)`;
+// `?2` is the day the records now held begin (USER_RECORDS_FROM). Only a day that changes is written.
+const SET_INSTALLED_DAY = `UPDATE machine_first_seen
+     SET installed_day = ${installedDaySql('?2')}
+   WHERE machine_id = ?1 AND installed_day IS NOT ${installedDaySql('?2')}`;
 
 // usage_rollup counters ADD into one row per machine × day × tool (migrations/0003):
 // clients upload the same counter many times over — once per process — so storing
@@ -330,15 +337,15 @@ async function writeToD1(
     // machine_days gets one row per distinct day rather than one per batch.
     const days = new Set<string>();
 
-    // The earliest day this batch shows the machine installed for an agent, if it does,
-    // and whether it shows an upgrade, which dates the install to the machine's first day.
-    let installedDay: string | null = null;
-    let upgradedDay: string | null = null;
-    const installedOn = (day: string): void => {
-      if (installedDay === null || day < installedDay) installedDay = day;
+    // The proof of install this batch carries, each kind by its earliest day.
+    const proof: { fresh: string | null; agent: string | null; upgrade: string | null } = {
+      fresh: null,
+      agent: null,
+      upgrade: null,
     };
-    const upgradedOn = (day: string): void => {
-      if (upgradedDay === null || day < upgradedDay) upgradedDay = day;
+    const shows = (kind: keyof typeof proof, day: string): void => {
+      const known = proof[kind];
+      if (known === null || day < known) proof[kind] = day;
     };
 
     const usage = batch.filter((e) => e.event === 'usage_rollup');
@@ -347,8 +354,8 @@ async function writeToD1(
       const [version, os, arch, nodeMajor] = envelopeCols;
       for (const u of foldUsage(usage, receivedAt)) {
         days.add(u.day);
-        if (isAgentRun(u.kind, u.name)) installedOn(u.day);
-        if (isUpgradeRun(u.kind, u.name)) upgradedOn(u.day);
+        if (isAgentRun(u.kind, u.name)) shows('agent', u.day);
+        if (isUpgradeRun(u.kind, u.name)) shows('upgrade', u.day);
         stmts.push(
           upsertUsage.bind(
             u.day,
@@ -376,8 +383,8 @@ async function writeToD1(
       days.add(day);
       if (e.event === 'index' && (firstIndexDay === null || day < firstIndexDay)) firstIndexDay = day;
       if (e.event === 'install') {
-        if (typeof e.props.kind === 'string' && REINSTALL_KINDS.includes(e.props.kind)) upgradedOn(day);
-        else installedOn(day);
+        const found = typeof e.props.kind === 'string' && REINSTALL_KINDS.includes(e.props.kind);
+        shows(found ? 'upgrade' : 'fresh', day);
       }
       stmts.push(
         insertEvent.bind(
@@ -400,15 +407,8 @@ async function writeToD1(
     const firstDay = [...days].sort()[0];
     if (firstDay !== undefined) {
       stmts.push(
-        env.DB.prepare(UPSERT_FIRST_SEEN).bind(
-          machineId,
-          firstDay,
-          firstIndexDay,
-          // What a machine never seen before gets: its first day if the batch shows an
-          // upgrade and no install before it, else the day the batch shows it installed.
-          upgradedDay !== null && (installedDay === null || installedDay > upgradedDay) ? firstDay : installedDay,
-          upgradedDay,
-        ),
+        env.DB.prepare(UPSERT_FIRST_SEEN).bind(machineId, firstDay, firstIndexDay, proof.fresh, proof.agent, proof.upgrade),
+        env.DB.prepare(SET_INSTALLED_DAY).bind(machineId, userRecordsFrom(env)),
       );
     }
 
