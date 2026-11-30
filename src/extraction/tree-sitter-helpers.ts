@@ -34,6 +34,33 @@ export function generateNodeId(
   return `${kind}:${hash}`;
 }
 
+/**
+ * The first `units` characters of `text`, as `text.slice(0, units)` gives
+ * them, except that the cut never leaves half of a surrogate pair. Half of one
+ * is no character: the index stores a replacement mark for it, and the kernel
+ * (textutil.rs slice_utf16), which cannot hold a half, stops before the pair.
+ * Every length-limited piece of source text a node keeps is cut with this, so
+ * both extractors keep the same text.
+ */
+export function sliceUnits(text: string, units: number): string {
+  if (text.length <= units) return text;
+  const last = text.charCodeAt(units - 1);
+  return text.slice(0, last >= 0xd800 && last <= 0xdbff ? units - 1 : units);
+}
+
+/** As much of an initializer as its declaration's signature shows. */
+export const INIT_SIGNATURE_CHARS = 100;
+
+/**
+ * A declaration's signature from its initializer: `= ` and the first hundred
+ * characters, then `...` when the initializer is that long (the kernel's
+ * init_signature). Undefined for no text.
+ */
+export function initSignature(text: string | undefined): string | undefined {
+  if (!text) return undefined;
+  return `= ${sliceUnits(text, INIT_SIGNATURE_CHARS)}${text.length >= INIT_SIGNATURE_CHARS ? '...' : ''}`;
+}
+
 /** Per-extraction identities: preserve legacy IDs unless distinct source positions collide. */
 export class NodeIdAllocator {
   private firstColumns = new Map<string, number>();

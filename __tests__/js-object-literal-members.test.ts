@@ -522,6 +522,31 @@ describe.each(['native', 'wasm'].filter((backend) => backend === 'wasm' || kerne
     });
   });
 
+  describe('a cut value keeps whole characters (#3408)', () => {
+    it('stops a constant\'s signature before a surrogate pair the cut would split, and marks it cut', async () => {
+      const g = await index({
+        'cut.ts': [
+          // The hundredth character of the value is the first half of the pair.
+          `export const SPLIT = "${'y'.repeat(98)}😀 and more text after the pair";`,
+          // The pair ends at the hundredth: kept whole.
+          `export const WHOLE = "${'z'.repeat(97)}😀 and more text after the pair";`,
+          `export const EXACT = "${'w'.repeat(98)}";`,
+          `export const SHORT = "${'v'.repeat(97)}";`,
+          '',
+        ].join('\n'),
+      });
+      expect(node(g, 'SPLIT').signature).toBe(`= "${'y'.repeat(98)}...`);
+      expect(node(g, 'WHOLE').signature).toBe(`= "${'z'.repeat(97)}😀...`);
+      // What it was: a hundred characters are marked, ninety-nine are not.
+      expect(node(g, 'EXACT').signature).toBe(`= "${'w'.repeat(98)}"...`);
+      expect(node(g, 'SHORT').signature).toBe(`= "${'v'.repeat(97)}"`);
+      // No half of a pair, which the index stores as a replacement mark.
+      // A first half with no second after it, a second with no first before it, or the mark.
+      const halfOfAPair = new RegExp('[\\ud800-\\udbff](?![\\udc00-\\udfff])|(?<![\\ud800-\\udbff])[\\udc00-\\udfff]|\\ufffd');
+      for (const n of g.getNodesInFile('cut.ts')) expect(halfOfAPair.test(n.signature ?? ''), n.name).toBe(false);
+    });
+  });
+
   it('gives every container shape from the issue its members, and the calls in a member to that member', async () => {
     const g = await index({
       'src/a_export.ts': 'export const objTsExp = { tsExpM() { return 1; }, tsExpProp: () => 1 };\n',

@@ -16,7 +16,7 @@ import {
   UnresolvedReference,
 } from '../types';
 import { getParser, detectLanguage, isLanguageSupported, isFileLevelOnlyLanguage, isGrammarLoaded } from './grammars';
-import { NodeIdAllocator, getNodeText, getChildByField, getPrecedingDocstring, BUILTIN_TYPE_NAMES, namedArgCount, namedChildrenOf, childrenOf } from './tree-sitter-helpers';
+import { NodeIdAllocator, getNodeText, getChildByField, getPrecedingDocstring, BUILTIN_TYPE_NAMES, namedArgCount, namedChildrenOf, childrenOf, sliceUnits, initSignature as initSignatureOf } from './tree-sitter-helpers';
 import { FN_REF_SPECS, captureFnRefCandidates, goScopedFnRefScopes, type FnRefSpec, type FnRefCandidate } from './function-ref';
 import { isGeneratedFile, isMinifiedContent } from './generated-detection';
 import type { LanguageExtractor, ExtractorContext } from './tree-sitter-types';
@@ -3828,11 +3828,11 @@ export class TreeSitterExtractor {
     if (!obj) return false;
     const declaration = declarator.parent;
     const isConst = declaration ? (this.extractor?.isConst?.(declaration) ?? false) : false;
-    const initValue = getNodeText(obj, this.source).slice(0, 100);
+    const initSignature = initSignatureOf(getNodeText(obj, this.source));
     // A local: never the target of another scope's value read.
     const owner = this.createNode(isConst ? 'constant' : 'variable', getNodeText(nameNode, this.source), declarator, {
       docstring: this.docstringFor(declarator),
-      signature: `= ${initValue}${initValue.length >= 100 ? '...' : ''}`,
+      signature: initSignature,
       isExported: false,
     }, false);
     if (!owner) return false;
@@ -3868,13 +3868,13 @@ export class TreeSitterExtractor {
     const global = path.length > 1 && HOST_GLOBAL_ROOTS.has(path[0]!);
     const saved = this.nodeStack;
     if (global) this.nodeStack = saved.slice(0, 1);
-    const initValue = getNodeText(obj, this.source).slice(0, 100);
+    const initSignature = initSignatureOf(getNodeText(obj, this.source));
     const statement = node.parent?.type === 'expression_statement' ? node.parent : node;
     // `App.utils` is read as `App.utils`, never as a bare `utils`: only a name
     // the code reads by that name is a value-read target.
     const owner = this.createNode('variable', path[path.length - 1]!, node, {
       docstring: this.docstringFor(statement),
-      signature: `= ${initValue}${initValue.length >= 100 ? '...' : ''}`,
+      signature: initSignature,
       isExported: false,
       ...(qualifiedName !== undefined ? { qualifiedName } : {}),
     }, path.length === 1 || global);
@@ -3912,10 +3912,10 @@ export class TreeSitterExtractor {
     if (this.looksLikeVueStoreFile() && this.extractStoreCollectionMethods(value)) return true;
     const obj = SFC_SCRIPT_HOST_FILE.test(this.filePath) ? null : this.ownedObjectValue(value);
     if (!obj) return this.looksLikeVueStoreFile();
-    const initValue = getNodeText(obj, this.source).slice(0, 100);
+    const initSignature = initSignatureOf(getNodeText(obj, this.source));
     const owner = this.createNode('constant', 'default', statement, {
       docstring: this.docstringFor(statement),
-      signature: `= ${initValue}${initValue.length >= 100 ? '...' : ''}`,
+      signature: initSignature,
       isExported: true,
     });
     if (!owner) return this.looksLikeVueStoreFile();
@@ -4150,7 +4150,7 @@ export class TreeSitterExtractor {
         // the generated hook still bridges to it, and walk the call so its handler
         // factory (and any inline transform) is captured as an outgoing edge.
         const epNode = this.createNode('function', this.objectKeyName(key), value, {
-          signature: getNodeText(value, this.source).slice(0, 80),
+          signature: sliceUnits(getNodeText(value, this.source), 80),
         });
         if (epNode) {
           this.nodeStack.push(epNode.id);
@@ -4417,8 +4417,7 @@ export class TreeSitterExtractor {
             }
 
             // Capture first 100 chars of initializer for context (stored in signature for searchability)
-            const initValue = valueNode ? getNodeText(valueNode, this.source).slice(0, 100) : undefined;
-            const initSignature = initValue ? `= ${initValue}${initValue.length >= 100 ? '...' : ''}` : undefined;
+            const initSignature = initSignatureOf(valueNode ? getNodeText(valueNode, this.source) : undefined);
 
             // React HOC-wrapped components (`forwardRef`/`memo`/`styled`) — see
             // reactComponentHoc. The initializer is a call / tagged-template (not
@@ -4579,8 +4578,7 @@ export class TreeSitterExtractor {
         const name = getNodeText(left, this.source);
         // Skip if name starts with lowercase and looks like a function call result
         // Python constants are usually UPPER_CASE
-        const initValue = right ? getNodeText(right, this.source).slice(0, 100) : undefined;
-        const initSignature = initValue ? `= ${initValue}${initValue.length >= 100 ? '...' : ''}` : undefined;
+        const initSignature = initSignatureOf(right ? getNodeText(right, this.source) : undefined);
 
         assigned = this.createNode(kind, name, node, {
           docstring,
@@ -4615,8 +4613,7 @@ export class TreeSitterExtractor {
         if (nameNode && nameNode.type === 'identifier') {
           const name = getNodeText(nameNode, this.source);
           const valueNode = spec.namedChildCount > 1 ? spec.namedChild(spec.namedChildCount - 1) : null;
-          const initValue = valueNode ? getNodeText(valueNode, this.source).slice(0, 100) : undefined;
-          const initSignature = initValue ? `= ${initValue}${initValue.length >= 100 ? '...' : ''}` : undefined;
+          const initSignature = initSignatureOf(valueNode ? getNodeText(valueNode, this.source) : undefined);
 
           // A member of a `const ( … )` or `var ( … )` group has its own doc
           // comment beside it in the parentheses; one without keeps the group's.
@@ -4661,8 +4658,7 @@ export class TreeSitterExtractor {
 
           for (const id of identifiers) {
             const name = getNodeText(id, this.source);
-            const initValue = right ? getNodeText(right, this.source).slice(0, 100) : undefined;
-            const initSignature = initValue ? `= ${initValue}${initValue.length >= 100 ? '...' : ''}` : undefined;
+            const initSignature = initSignatureOf(right ? getNodeText(right, this.source) : undefined);
 
             this.createNode('variable', name, node, {
               docstring,
@@ -4698,8 +4694,7 @@ export class TreeSitterExtractor {
         // variable node. Function-valued members were handled above.
         if (target.receiver || node.type === 'assignment_statement') return;
 
-        const initValue = valueNode ? getNodeText(valueNode, this.source).slice(0, 100) : undefined;
-        const initSignature = initValue ? `= ${initValue}${initValue.length >= 100 ? '...' : ''}` : undefined;
+        const initSignature = initSignatureOf(valueNode ? getNodeText(valueNode, this.source) : undefined);
         this.createNode(kind, target.name, nameNode, { docstring, signature: initSignature, isExported });
       });
     } else if (this.language === 'c' || this.language === 'objc') {
@@ -4743,10 +4738,7 @@ export class TreeSitterExtractor {
           if (!name) continue;
           const valueNode =
             child.type === 'init_declarator' ? getChildByField(child, 'value') : null;
-          const initValue = valueNode ? getNodeText(valueNode, this.source).slice(0, 100) : undefined;
-          const initSignature = initValue
-            ? `= ${initValue}${initValue.length >= 100 ? '...' : ''}`
-            : undefined;
+          const initSignature = initSignatureOf(valueNode ? getNodeText(valueNode, this.source) : undefined);
           this.createNode(kind, name, child, { docstring, signature: initSignature, isExported });
         }
       }
@@ -5180,7 +5172,7 @@ export class TreeSitterExtractor {
             .replace(/^['"`]/, '')
             .replace(/['"`]$/, '');
           if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name)) continue;
-          const signature = getNodeText(entry, this.source).replace(/\s+/g, ' ').trim().slice(0, 120);
+          const signature = sliceUnits(getNodeText(entry, this.source).replace(/\s+/g, ' ').trim(), 120);
           this.createNode('method', name, entry, {
             signature,
             qualifiedName: `${typeAliasNode.name}::${name}`,

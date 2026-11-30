@@ -240,12 +240,13 @@ pub fn object_key_name(s: &str) -> String {
     out.to_string()
 }
 
-/// The `= <first 100 UTF-16 units>[...]` initializer signature used by
-/// extractVariable (its `.length >= 100` check fires exactly when the slice
-/// hit the cap).
+/// The `= <first 100 UTF-16 units>[...]` initializer signature
+/// (tree-sitter-helpers.ts initSignature): `...` when the initializer is a
+/// hundred units or longer. That is every cut, and the one that stops a unit
+/// short of the hundred so as not to split a surrogate pair is still a cut.
 pub fn init_signature(value_text: &str) -> String {
-    let (sliced, _) = slice_utf16(value_text, 100);
-    if utf16_len(&sliced) >= 100 {
+    let (sliced, truncated) = slice_utf16(value_text, 100);
+    if truncated || utf16_len(&sliced) >= 100 {
         format!("= {sliced}...")
     } else {
         format!("= {sliced}")
@@ -293,6 +294,21 @@ mod tests {
         assert!(sig.starts_with("= "));
         assert!(sig.ends_with("..."));
         assert_eq!(utf16_len(&sig[2..sig.len() - 3]), 100);
+    }
+
+    /// A cut that would split a surrogate pair stops before it, and is still
+    /// marked as a cut: what tree-sitter-helpers.ts initSignature writes.
+    #[test]
+    fn init_sig_never_splits_a_pair() {
+        // 99 units, then a character of two: the hundredth unit is its first half.
+        let long = format!("{}😀 and more", "x".repeat(99));
+        assert_eq!(init_signature(&long), format!("= {}...", "x".repeat(99)));
+        // The pair ends exactly at the hundred: kept whole.
+        let exact = format!("{}😀 and more", "x".repeat(98));
+        assert_eq!(init_signature(&exact), format!("= {}😀...", "x".repeat(98)));
+        // A hundred units and no more: the old mark, kept.
+        assert_eq!(init_signature(&"x".repeat(100)), format!("= {}...", "x".repeat(100)));
+        assert_eq!(init_signature(&"x".repeat(99)), format!("= {}", "x".repeat(99)));
     }
 
     #[test]
