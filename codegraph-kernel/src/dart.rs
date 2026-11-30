@@ -824,14 +824,7 @@ impl<'t> Walker<'t> {
             if let Some(name_node) = name_node {
                 // signature = first value sibling's text, sliced to 100
                 // UTF-16 units (a flattened chain captures just its head).
-                let signature = name_node.next_named_sibling().map(|v| {
-                    let (sliced, _) = util::slice_utf16(self.text(v), 100);
-                    if util::utf16_len(&sliced) >= 100 {
-                        format!("= {sliced}...")
-                    } else {
-                        format!("= {sliced}")
-                    }
-                });
+                let signature = name_node.next_named_sibling().map(|v| util::init_signature(self.text(v)));
                 let name = self.text(name_node).to_string();
                 let constant = self.create_node("constant", &name, node, Extra { signature, ..Default::default() });
                 // The initializer is code the constant runs — its calls,

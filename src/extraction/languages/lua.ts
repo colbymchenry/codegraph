@@ -1,5 +1,5 @@
 import type { Node as SyntaxNode } from 'web-tree-sitter';
-import { getNodeText, getChildByField } from '../tree-sitter-helpers';
+import { getNodeText, getChildByField, sliceUnits } from '../tree-sitter-helpers';
 import type { LanguageExtractor } from '../tree-sitter-types';
 import { pushAll } from '../../utils';
 
@@ -113,7 +113,7 @@ export const luaExtractor: LanguageExtractor = {
       const mod = requireModule(callNode, source);
       if (!mod) return;
       const imp = ctx.createNode('import', mod, callNode, {
-        signature: getNodeText(callNode, source).trim().slice(0, 100),
+        signature: sliceUnits(getNodeText(callNode, source).trim(), 100),
       });
       if (imp && ctx.nodeStack.length > 0) {
         const parentId = ctx.nodeStack[ctx.nodeStack.length - 1];
