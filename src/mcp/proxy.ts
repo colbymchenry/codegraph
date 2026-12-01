@@ -32,7 +32,7 @@ import { treatStdoutFailureAsShutdown } from './stdout-teardown';
 import { CodeGraphPackageVersion, isOlderRelease } from './version';
 import {
   SERVER_INFO, LEGACY_PROTOCOL_VERSION, instructionsForClient, toolsForClient, toolCallArguments,
-  TOOL_ARGUMENTS_NOT_OBJECT, discoverResult, parseStatelessRequestMetadata, formatStatelessResult,
+  TOOL_ARGUMENTS_NOT_OBJECT, discoverResult, validateRequestMeta, formatStatelessResult,
 } from './session';
 import { SERVER_INSTRUCTIONS } from './server-instructions';
 import { getStaticTools } from './tools';
@@ -401,7 +401,7 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
         return;
       }
       try {
-        const statelessMetadata = parseStatelessRequestMetadata(msg.params);
+        const statelessMetadata = validateRequestMeta(msg.params);
         if (statelessMetadata && 'error' in statelessMetadata) {
           writeClient({ jsonrpc: '2.0', id, error: statelessMetadata.error });
           return;
@@ -451,7 +451,7 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
       stdinBuf = stdinBuf.slice(idx + 1);
       if (!line) continue;
       let msg: JsonRpc; try { msg = JSON.parse(line) as JsonRpc; } catch { routeToDaemon(line); continue; }
-      const statelessMetadata = msg.id !== undefined ? parseStatelessRequestMetadata(msg.params) : null;
+      const statelessMetadata = msg.id !== undefined ? validateRequestMeta(msg.params) : null;
       if (statelessMetadata && 'error' in statelessMetadata) {
         writeClient({ jsonrpc: '2.0', id: msg.id, error: statelessMetadata.error });
         continue;

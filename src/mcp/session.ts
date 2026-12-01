@@ -13,7 +13,7 @@
  */
 
 import * as path from 'path';
-import { JsonRpcRequest, JsonRpcNotification, JsonRpcTransport, ErrorCodes } from './transport';
+import { JsonRpcRequest, JsonRpcNotification, JsonRpcTransport, ErrorCodes, type JsonRpcError } from './transport';
 import { MCPEngine } from './engine';
 import { NOT_STARTED, tools, type ToolDefinition } from './tools';
 import { PROMPT_EXPLORE_BUSY, PROMPT_EXPLORE_METHOD } from './prompt-explore';
@@ -133,8 +133,8 @@ function record(value: unknown): Record<string, unknown> | undefined {
 
 type StatelessRequestMetadata = { clientInfo?: ClientInfo };
 
-/** Return null for legacy requests, including probes with no per-request MCP metadata. */
-export function parseStatelessRequestMetadata(params: unknown): StatelessRequestMetadata | { error: { code: number; message: string; data?: unknown } } | null {
+/** Validate per-request MCP `_meta`; return null for legacy probes and requests. */
+export function validateRequestMeta(params: unknown): StatelessRequestMetadata | { error: JsonRpcError } | null {
   const meta = record(record(params)?._meta);
   if (!meta || !(PROTOCOL_KEY in meta || CAPABILITIES_KEY in meta || CLIENT_KEY in meta)) return null;
   const version = meta[PROTOCOL_KEY];
@@ -287,7 +287,7 @@ export class MCPSession {
 
   private async handleMessage(message: JsonRpcRequest | JsonRpcNotification): Promise<void> {
     const isRequest = 'id' in message;
-    const statelessMetadata = isRequest ? parseStatelessRequestMetadata(message.params) : null;
+    const statelessMetadata = isRequest ? validateRequestMeta(message.params) : null;
     if (statelessMetadata && 'error' in statelessMetadata) {
       const { code, message: reason, data } = statelessMetadata.error;
       if (isRequest) this.transport.sendError(message.id, code, reason, data);
