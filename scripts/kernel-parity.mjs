@@ -55,6 +55,7 @@ const KERNEL_LANGS = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'java', 
   'arkts',
   'solidity',
   'erlang',
+  'objc',
 ]);
 const EXTS = new Map([
   ['.ts', 'typescript'], ['.mts', 'typescript'], ['.cts', 'typescript'],
@@ -85,6 +86,9 @@ const EXTS = new Map([
   // detectLanguage reads (isErlangAppFile); any other `.src` resolves to
   // `unknown` there and is skipped.
   ['.src', 'detect'],
+  // Objective-C: `.h` is content-detected (above); a `.mm` takes the engine's
+  // own path (extractFromSource, the Objective-C++ split) on both arms.
+  ['.m', 'objc'], ['.mm', 'objc'],
 ]);
 
 /** Collect candidate files. */
@@ -109,7 +113,7 @@ function collect(p, out) {
     // it rides along when tsx is requested and is re-detected per file below.
     const passes =
       !langFilter ||
-      (lang === 'detect' ? langFilter.has('c') || langFilter.has('cpp') || langFilter.has('erlang') : langFilter.has(lang)) ||
+      (lang === 'detect' ? langFilter.has('c') || langFilter.has('cpp') || langFilter.has('erlang') || langFilter.has('objc') : langFilter.has(lang)) ||
       ((lang === 'javascript' || lang === 'jsx') && langFilter.has('tsx'));
     if (passes) out.push({ file: p, lang });
   }
@@ -214,6 +218,28 @@ let totals = { nodes: 0, edges: 0, refs: 0 };
 
 process.env.CODEGRAPH_KERNEL_LANGS = 'all';
 
+// An Objective-C++ `.mm` file is read by extractFromSource, in parts when the
+// Objective-C++ splitter finds C++ in it (objcpp-extractor.ts), each part
+// through the kernel where its language routes. Its kernel arm is that path,
+// not a whole-file kernel call; how many of its Objective-C kernel calls
+// deferred is counted by wrapping the kernel's entry point.
+const objcCalls = { calls: 0, deferred: 0 };
+{
+  const k = kernel.getKernel();
+  const extractFile = k.extractFile.bind(k);
+  k.extractFile = (filePath, content, language, budgetMs) => {
+    if (language !== 'objc') return extractFile(filePath, content, language, budgetMs);
+    objcCalls.calls++;
+    try {
+      return extractFile(filePath, content, language, budgetMs);
+    } catch (err) {
+      if (String(err?.message ?? err).includes('defer:')) objcCalls.deferred++;
+      throw err;
+    }
+  };
+}
+let engineMm = 0;
+
 for (const { file, lang: extLang } of files) {
   const source = fs.readFileSync(file, 'utf8');
   const rel = path.relative(ROOT, file);
@@ -228,7 +254,21 @@ for (const { file, lang: extLang } of files) {
   processed++;
 
   delete process.env.CODEGRAPH_KERNEL; // kernel path on
-  const kres = kernel.tryKernelExtract(rel, source, lang);
+  let kres;
+  if (lang === 'objc' && path.extname(file).toLowerCase() === '.mm') {
+    // The engine's path (see objcCalls), compared whole: a part the kernel
+    // deferred is the wasm extractor's on both arms. (Counted apart from the
+    // per-file deferrals below; the summary line reports them.)
+    engineMm++;
+    const before = { ...objcCalls };
+    kres = extractFromSource(rel, source, lang);
+    const calls = objcCalls.calls - before.calls;
+    if (calls > 0 && objcCalls.deferred - before.deferred === calls) {
+      report('mm-objc-parts-all-deferred', rel);
+    }
+  } else {
+    kres = kernel.tryKernelExtract(rel, source, lang);
+  }
   if (!kres) {
     // Expected: files with parse errors defer to wasm (parity by
     // construction — both arms run the same extractor). Counted, and
@@ -286,7 +326,9 @@ for (const { file, lang: extLang } of files) {
 }
 
 console.log(`\n=== kernel parity: ${filesOk}/${processed} files byte-parity` +
-  ` (${filesWithDiffs} with diffs, ${deferred} deferred-to-wasm)` +
+  ` (${filesWithDiffs} with diffs, ${deferred} deferred-to-wasm` +
+  (engineMm > 0 ? `; ${engineMm} .mm on the engine path, ${objcCalls.deferred}/${objcCalls.calls} Objective-C kernel calls deferred` : '') +
+  `)` +
   ` | wasm totals: ${totals.nodes} nodes / ${totals.edges} edges / ${totals.refs} refs ===\n`);
 
 const sorted = [...buckets.entries()].sort((a, b) => b[1].count - a[1].count);
