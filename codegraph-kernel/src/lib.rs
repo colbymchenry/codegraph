@@ -54,6 +54,7 @@ mod textutil;
 mod python;
 mod tsjs;
 mod nix;
+mod vbnet;
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -260,6 +261,7 @@ pub fn extract_file(
         "scala" => scala::extract(&file_path, &content),
         "dart" => dart::extract(&file_path, &content),
         "nix" => nix::extract(&file_path, &content),
+        "vbnet" => vbnet::extract(&file_path, &content),
         _ => tsjs::extract(&file_path, &content, &language),
     }))
     .map_err(Error::from_reason)?;

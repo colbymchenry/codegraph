@@ -45,13 +45,20 @@ extern "C" {
 extern "C" {
     fn tree_sitter_nix() -> *const ();
 }
+// Vendored vbnet grammar (build.rs-compiled C — govindbanura@538b708 plus
+// docs/grammars/tree-sitter-vbnet.patch, regenerated; the shipped wasm
+// rebuilds byte-identical from the same sources; see grammars/vbnet).
+extern "C" {
+    fn tree_sitter_vbnet() -> *const ();
+}
 
 /// Languages this kernel binary can extract (reported by contractInfo;
 /// TS-side routing policy decides what actually routes).
-pub const LANGUAGES: [&str; 21] = [
+pub const LANGUAGES: [&str; 22] = [
     "typescript", "tsx", "javascript", "jsx", "java", "python", "go", "c", "cpp", "rust",
     "csharp", "ruby", "php", "swift", "kotlin", "r", "lua", "luau", "scala", "dart",
     "nix",
+    "vbnet",
 ];
 
 pub fn grammar_for(language: &str) -> Option<Language> {
@@ -115,6 +122,12 @@ pub fn grammar_for(language: &str) -> Option<Language> {
         // vendored wasm was built from (nix checklist §Grammar prep).
         "nix" => {
             Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_nix) }.into())
+        }
+        // govindbanura 538b708 + this repo's patch, generated with
+        // tree-sitter-cli 0.25.10, vendored C compiled in build.rs — the
+        // sources the shipped wasm rebuilds byte-identical from.
+        "vbnet" => {
+            Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_vbnet) }.into())
         }
         _ => None,
     }
