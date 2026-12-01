@@ -67,10 +67,17 @@ extern "C" {
 extern "C" {
     fn tree_sitter_objc() -> *const ();
 }
+// Vendored COBOL grammar (build.rs-compiled C — yutaro-sakamoto e99dbdc3 plus
+// docs/grammars/tree-sitter-cobol.patch, regenerated at ABI 14; table-identical
+// to the shipped wasm; see grammars/cobol and the cobol checklist). The C
+// symbol keeps upstream's grammar name, COBOL.
+extern "C" {
+    fn tree_sitter_COBOL() -> *const ();
+}
 
 /// Languages this kernel binary can extract (reported by contractInfo;
 /// TS-side routing policy decides what actually routes).
-pub const LANGUAGES: [&str; 28] = [
+pub const LANGUAGES: [&str; 29] = [
     "typescript", "tsx", "javascript", "jsx", "java", "python", "go", "c", "cpp", "rust",
     "csharp", "ruby", "php", "swift", "kotlin", "r", "lua", "luau", "scala", "dart",
     "nix",
@@ -81,6 +88,7 @@ pub const LANGUAGES: [&str; 28] = [
     "erlang",
     "objc",
     "pascal",
+    "cobol",
 ];
 
 pub fn grammar_for(language: &str) -> Option<Language> {
@@ -179,6 +187,12 @@ pub fn grammar_for(language: &str) -> Option<Language> {
         // crate =0.10.2: its parser.c is Isopod/tree-sitter-pascal 042119e's,
         // the revision the vendored wasm was built from (table-identical).
         "pascal" => Some(tree_sitter_pascal::LANGUAGE.into()),
+        // yutaro-sakamoto e99dbdc3 + this repo's patch, generated at ABI 14 by
+        // tree-sitter-cli 0.25.10, vendored C compiled in build.rs —
+        // table-identical to the shipped wasm (cobol checklist).
+        "cobol" => {
+            Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_COBOL) }.into())
+        }
         _ => None,
     }
 }

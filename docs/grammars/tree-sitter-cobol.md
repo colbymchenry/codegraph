@@ -103,6 +103,43 @@ npx tree-sitter build --wasm -o tree-sitter-cobol.wasm   # needs emscripten or D
 The patches are written to be upstreamable — each is independent and comes
 with the failing construct documented above.
 
+## Native build (codegraph-kernel)
+
+The native kernel compiles the same grammar from
+`codegraph-kernel/grammars/cobol/` (`build.rs`): `parser.c` is
+`tree-sitter generate --abi 14` from tree-sitter-cli 0.25.10 on the patched
+`grammar.js` above (sha256 `b36ffd31…`, 39,534,142 bytes; 0.25.10 rather than
+0.24.5, since its tables come out the same: every nextState row and lookahead
+set of the 9,362 states, the 1,178 node kinds and the 112 fields equal the
+shipped wasm's), and `scanner.c` is the patch's (sha256 `04a7feb8…` as the
+patch leaves it, LF) with two changes for the native build only. The shipped
+wasm is unchanged and is not built from the changed file.
+
+1. **The scanner's wide-character classifiers.** `iswspace`, `towlower` and
+   `towupper` come from the runtime that loads the grammar: for the wasm that
+   is web-tree-sitter's `tree-sitter.wasm`, built with emscripten, whose C
+   library is musl. A native C library answers differently outside ASCII:
+   MSVC's C locale counts U+00A0 as a space and lowercases only A-Z, its
+   `wint_t` is 16 bits (U+10020 becomes a space), and glibc and macOS have
+   tables of their own. Those characters reach the scanner between words, in
+   EXEC blocks (its `END-EXEC` search lowercases each character) and in
+   comment entries, and a native parser then tokenizes a file the wasm does
+   not: with the platform's functions, 13 of 168 probe files came out
+   different. `cg_wctype.h` answers as the runtime does, from tables taken
+   from it: every code point from 0 to 0x10FFFF passed through the runtime's
+   own `iswspace`, `towlower` and `towupper` (web-tree-sitter 0.25.10; 21
+   spaces, 1,364 lowercase and 1,382 uppercase mappings; reach the runtime's
+   exports with a copy of `tree-sitter.cjs` that hands out its module, call
+   `_iswspace` / `_towlower` / `_towupper`, write the code points that are
+   spaces and the pairs that map elsewhere as sorted C arrays). `scanner.c`
+   includes it and points the three names at it (`#undef`, then `#define`; MSVC defines `iswspace` as a macro). Re-take the tables when
+   web-tree-sitter is upgraded.
+2. **No variable-length arrays.** MSVC's C compiler has none, so
+   `start_with_word`'s two arrays get a fixed bound of 9, the word count its
+   one caller passes.
+
+The edited `scanner.c` is sha256 `bb59d0e8…`.
+
 ## Upstreaming
 
 Sent as [yutaro-sakamoto/tree-sitter-cobol#41](https://github.com/yutaro-sakamoto/tree-sitter-cobol/pull/41)

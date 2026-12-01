@@ -57,6 +57,7 @@ const KERNEL_LANGS = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'java', 
   'erlang',
   'objc',
   'pascal',
+  'cobol',
 ]);
 const EXTS = new Map([
   ['.ts', 'typescript'], ['.mts', 'typescript'], ['.cts', 'typescript'],
@@ -91,6 +92,7 @@ const EXTS = new Map([
   // own path (extractFromSource, the Objective-C++ split) on both arms.
   ['.m', 'objc'], ['.mm', 'objc'],
   ['.pas', 'pascal'], ['.dpr', 'pascal'], ['.dpk', 'pascal'], ['.lpr', 'pascal'], // milestone 1 — never .dfm/.fmx (DfmExtractor's); a Pascal .inc rides the .inc detect below
+  ['.cbl', 'cobol'], ['.cob', 'cobol'], ['.cobol', 'cobol'], ['.cpy', 'cobol'], // Rust port M1 (`.CBL`/`.CPY` too: extname lowercased below)
 ]);
 
 /** Collect candidate files. */

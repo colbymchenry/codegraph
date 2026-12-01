@@ -60,6 +60,7 @@ mod solidity;
 mod erlang;
 mod objc;
 mod pascal;
+mod cobol;
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -281,6 +282,7 @@ pub fn extract_file(
         "erlang" => erlang::extract(&file_path, &content),
         "objc" => objc::extract(&file_path, &content),
         "pascal" => pascal::extract(&file_path, &content, source_as_written.as_deref()),
+        "cobol" => cobol::extract(&file_path, &content),
         _ => tsjs::extract(&file_path, &content, &language),
     }))
     .map_err(Error::from_reason)?;

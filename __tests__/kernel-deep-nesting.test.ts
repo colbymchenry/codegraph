@@ -64,13 +64,14 @@ const CANDIDATES: Language[] = [
   'erlang',
   'objc',
   'pascal',
+  'cobol',
 ];
 
 /**
  * In the kernel but not routed by default (kernel/index.ts says why). They are
  * covered all the same: each one's cases route it explicitly (`routeFor`).
  */
-const OPT_IN: ReadonlySet<Language> = new Set<Language>(['objc', 'pascal']);
+const OPT_IN: ReadonlySet<Language> = new Set<Language>(['objc', 'pascal', 'cobol']);
 
 const EXT: Record<string, string> = {
   typescript: 'ts', tsx: 'tsx', javascript: 'js', jsx: 'jsx', java: 'java', python: 'py',
@@ -84,6 +85,7 @@ const EXT: Record<string, string> = {
   erlang: 'erl',
   objc: 'm',
   pascal: 'pas',
+  cobol: 'cbl',
 };
 
 /** A function `f` whose body is a `depth`-deep parenthesized expression. */
@@ -141,6 +143,27 @@ function deepParens(language: Language, depth: number): string {
       return `int f(void) { return ${open}1${close}; }\n`;
     case 'pascal':
       return `procedure f;\nbegin\n  X := ${open}1${close};\nend;\n`;
+    case 'cobol': {
+      // Fixed format: the parentheses run over lines (the code area ends at
+      // column 72), in an IF condition, which collectRefs walks.
+      const wrap = (s: string) => (s.match(/.{1,60}/g) ?? []).join('\n           ');
+      return [
+        '       IDENTIFICATION DIVISION.',
+        '       PROGRAM-ID. DEEP.',
+        '       DATA DIVISION.',
+        '       WORKING-STORAGE SECTION.',
+        '       01  X PIC 9.',
+        '       PROCEDURE DIVISION.',
+        '       f.',
+        '           IF',
+        `           ${wrap(open)}`,
+        '           X = 1',
+        `           ${wrap(close)}`,
+        "              CALL 'DEEPCALL'",
+        '           END-IF.',
+        '',
+      ].join('\n');
+    }
     default:
       throw new Error(`no deep fixture for ${language}`);
   }
