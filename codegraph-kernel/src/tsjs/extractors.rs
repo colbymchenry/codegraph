@@ -11,6 +11,7 @@ use super::{
     INIT_SIGNATURE_CHARS,
     OBJECT_DATA_MEMBER_MAX_DEPTH, OBJECT_DATA_MEMBER_VALUE_CHARS,
 };
+use super::Variant;
 use crate::buffers::edge_kind_index;
 use std::collections::HashSet;
 use tree_sitter::Node;
@@ -110,6 +111,10 @@ impl<'t> Walker<'t> {
     /// are not. A function with no body never runs. Mirrors
     /// TreeSitterExtractor.visitParameterDefaults.
     fn visit_parameter_defaults(&mut self, func: Node<'t>, body: Option<Node<'t>>) {
+        // TS_JS_CHAIN_LANGUAGES only: ArkTS walks no parameter default.
+        if self.variant == Variant::Arkts {
+            return;
+        }
         let Some(body) = body else { return };
         // A class field holds its function: `onPick = (item = first()) => {…}`.
         let owner = if matches!(func.kind(), "public_field_definition" | "field_definition") {
@@ -166,6 +171,10 @@ impl<'t> Walker<'t> {
     /// other assignment. The node must be the assignment's whole right-hand
     /// side. Mirrors TreeSitterExtractor.commonJsExportName.
     fn common_js_export_name(&self, assignment: Node<'t>, value: Node<'t>) -> Option<String> {
+        // JS-family only (commonJsExportName): never ArkTS.
+        if self.variant == Variant::Arkts {
+            return None;
+        }
         let right = assignment.child_by_field_name("right")?;
         if right.start_byte() != value.start_byte() || right.end_byte() != value.end_byte() {
             return None;
@@ -473,6 +482,10 @@ impl<'t> Walker<'t> {
     /// attributed to the component — never the component the call wraps.
     /// Mirrors captureWrapperArgumentRefs.
     fn capture_wrapper_argument_refs(&mut self, args: Node<'t>, base: Option<Node<'t>>) {
+        // FN_REF_SPECS has no ArkTS entry: nothing is captured.
+        if self.variant == Variant::Arkts {
+            return;
+        }
         let Some(mode) = super::fnref::dispatch(args.kind()) else { return };
         if self.stack.is_empty() {
             return;
@@ -1855,6 +1868,10 @@ impl<'t> Walker<'t> {
     /// (#3393) under a constant named for the export, `default` (members
     /// `default::fetchUser`), exported, its other members walked under it.
     pub(super) fn extract_default_export_object(&mut self, statement: Node<'t>) -> bool {
+        // TS/JS only (dispatchNode): ArkTS walks `export default {…}` as children.
+        if self.variant == Variant::Arkts {
+            return false;
+        }
         let Some(value) = statement.child_by_field_name("value") else { return false };
         if !matches!(value.kind(), "object" | "object_expression") {
             // `export default defineConfig({…})`, `export default {…} satisfies Config`:
@@ -2174,6 +2191,12 @@ impl<'t> Walker<'t> {
         if self.stack.is_empty() {
             return;
         }
+        // ArkTS takes extractCall's ArkTS branch and its generic path, none
+        // of the TS/JS chain rules below (tsjs/arkts.rs).
+        if self.variant == Variant::Arkts {
+            self.extract_arkts_call(node);
+            return;
+        }
         let raw = node.child_by_field_name("function").or_else(|| node.named_child(0));
         let func = raw.map(|f| self.peel_await_callee(f));
         // Where the reference sits: the call, or the callee an `await` was
@@ -2453,6 +2476,11 @@ impl<'t> Walker<'t> {
         // Walked back from the declaration itself. Finding its place first, by counting the
         // parent's children from the start, cost each declaration as much as it has
         // siblings before it: a file of twenty thousand took minutes.
+        // ArkTS reads the run of decorators before it from the pre-pass.
+        if self.variant == Variant::Arkts {
+            self.consider_preceding_decorators(decl, decorated_row);
+            return;
+        }
         let mut sibling = decl.prev_named_sibling();
         while let Some(sib) = sibling {
             if !matches!(sib.kind(), "decorator" | "annotation" | "marker_annotation") {
@@ -2460,6 +2488,21 @@ impl<'t> Walker<'t> {
             }
             self.consider_decorator(sib, decorated_row);
             sibling = sib.prev_named_sibling();
+        }
+    }
+
+    /// ArkTS: extract_decorators_for's second pass, the `decorator` siblings
+    /// right before the declaration, nearest first, read from the pre-pass
+    /// instead of walking prev_named_sibling (which rescans the parent's
+    /// children from the root each time). The grammar has no `annotation` or
+    /// `marker_annotation`, so a run of `decorator`s is what the walk stops at.
+    fn consider_preceding_decorators(&mut self, decl: Node<'t>, decorated_row: u32) {
+        let run: Vec<Node<'t>> = match self.arkts.as_ref() {
+            Some(tree) => tree.decorators_before(decl).to_vec(),
+            None => return,
+        };
+        for sib in run.into_iter().rev() {
+            self.consider_decorator(sib, decorated_row);
         }
     }
 

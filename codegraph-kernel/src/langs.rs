@@ -59,12 +59,13 @@ extern "C" {
 
 /// Languages this kernel binary can extract (reported by contractInfo;
 /// TS-side routing policy decides what actually routes).
-pub const LANGUAGES: [&str; 23] = [
+pub const LANGUAGES: [&str; 24] = [
     "typescript", "tsx", "javascript", "jsx", "java", "python", "go", "c", "cpp", "rust",
     "csharp", "ruby", "php", "swift", "kotlin", "r", "lua", "luau", "scala", "dart",
     "nix",
     "vbnet",
     "terraform",
+    "arkts",
 ];
 
 pub fn grammar_for(language: &str) -> Option<Language> {
@@ -142,6 +143,10 @@ pub fn grammar_for(language: &str) -> Option<Language> {
         "terraform" => {
             Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_terraform) }.into())
         }
+        // crate =0.2.0: the sources of the npm 0.2.0 release the shipped wasm
+        // is the artifact of (parser.c bbee17f3…, scanner.c 07d8c0ab…; tables
+        // identical to the wasm's — arkts checklist §Grammar provenance).
+        "arkts" => Some(tree_sitter_arkts::LANGUAGE.into()),
         _ => None,
     }
 }
