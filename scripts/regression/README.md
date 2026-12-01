@@ -115,7 +115,8 @@ finish and the build after it indexes in six seconds.
   right.
 - Whether an agent does better with the answers. That is the agent comparison in
   `docs/AGENTS.md`, which runs a model.
-- Windows. What is kept was recorded on macOS and is the same in a Linux container; Windows
-  has not been run, and `npm test` is where a platform difference shows.
+- A difference between platforms. What is kept was recorded on macOS and is the same in a Linux
+  container and on Windows 11, where the whole gate passes; `npm test` is where a platform
+  difference shows.
 - Times on your machine against times on another. Budgets are wide on purpose; `--against` is
   the precise comparison.

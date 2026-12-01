@@ -117,6 +117,13 @@ const notes = [];
 const fail = (check, project, what) => failures.push({ check, project, what });
 const run = (command, commandArgs, options = {}) =>
   spawnSync(command, commandArgs, { encoding: 'utf8', maxBuffer: 2 ** 30, ...options, env: { ...env, ...(options.env ?? {}) } });
+/**
+ * The tar that unpacks the real projects. On Windows it is Windows' own (bsdtar, in System32),
+ * by its full path: started from Git Bash, `tar` on PATH is Git for Windows' GNU tar, which reads
+ * `C:\…` as a remote `host:path` and fails. Elsewhere, and on a Windows without it, `tar`.
+ */
+const windowsTar = process.platform === 'win32' && process.env.SystemRoot ? join(process.env.SystemRoot, 'System32', 'tar.exe') : null;
+const tar = windowsTar && existsSync(windowsTar) ? windowsTar : 'tar';
 const folders = (dir) => (existsSync(dir) ? readdirSync(dir).filter((name) => statSync(join(dir, name)).isDirectory()).sort() : []);
 const sha = (algorithm, data) => createHash(algorithm).update(data).digest('hex');
 
@@ -139,9 +146,12 @@ function engineProject() {
   const dir = join(work, 'real', `engine-${ENGINE_TAG}`);
   mkdirSync(dir, { recursive: true });
   const archive = join(work, 'engine.tar');
-  const made = run('git', ['-C', repo, 'archive', '--format=tar', '-o', archive, ENGINE_TAG]);
+  // The files as committed, whatever the user's git config: core.autocrlf=true (Git for
+  // Windows' default) writes text files with CRLF, and core.eol=crlf does too for any path a
+  // user's own attributes file marks as text. expected.json was recorded from LF sources.
+  const made = run('git', ['-C', repo, '-c', 'core.autocrlf=false', '-c', 'core.eol=lf', 'archive', '--format=tar', '-o', archive, ENGINE_TAG]);
   if (made.status !== 0) return null;
-  if (run('tar', ['-xf', archive, '-C', dir]).status !== 0) return null;
+  if (run(tar, ['-xf', archive, '-C', dir]).status !== 0) return null;
   return { id: `real/engine-${ENGINE_TAG}`, dir, real: true };
 }
 
@@ -162,7 +172,7 @@ async function realFileProjects() {
       }
       const unpacked = join(work, 'unpacked', real.sha1);
       mkdirSync(unpacked, { recursive: true });
-      if (run('tar', ['-xzf', tarball, '-C', unpacked, ...Object.keys(real.files)]).status !== 0) throw new Error(`could not unpack ${tarball}`);
+      if (run(tar, ['-xzf', tarball, '-C', unpacked, ...Object.keys(real.files)]).status !== 0) throw new Error(`could not unpack ${tarball}`);
       const dir = join(work, real.project);
       mkdirSync(dir, { recursive: true });
       for (const [path, sha256] of Object.entries(real.files)) {
