@@ -607,5 +607,14 @@
       "files": "~3390",
       "question": "How does programs.git.enable produce the final git config file in the user's home directory? Trace the flow from the git program module to the home-files machinery that links generated files into place."
     }
+  ],
+  "Tcl": [
+    {
+      "name": "tcllib",
+      "repo": "https://github.com/tcltk/tcllib",
+      "size": "Medium",
+      "files": "~1100",
+      "question": "How does a tcllib module reach the helpers another module defines? Trace one command from the package that registers it in pkgIndex.tcl down to the private procs it calls in other modules and namespaces."
+    }
   ]
 }

@@ -6594,4 +6594,142 @@ func (n *Node) Size() int {
       expect(selfLoops(cg, 'node.go')).toEqual(['Size']);
     }, 30000);
   });
+
+  describe('Tcl resolution', () => {
+    /** `calls` targets of the function or method `name` in `filePath`. */
+    function callees(filePath: string, name: string): string[] {
+      const from = cg.getNodesInFile(filePath).find((n) => n.name === name);
+      expect(from, `${name} in ${filePath}`).toBeDefined();
+      return cg
+        .getCallees(from!.id)
+        .filter((r) => r.edge.kind === 'calls')
+        .map((r) => r.node.qualifiedName)
+        .sort();
+    }
+
+    /** Files `filePath` imports, as project paths. */
+    function imports(filePath: string): string[] {
+      const source = cg.getNodesByKind('file').find((n) => n.filePath === filePath);
+      expect(source, `${filePath} file node`).toBeDefined();
+      return cg
+        .getOutgoingEdges(source!.id)
+        .filter((edge) => edge.kind === 'imports')
+        .map((edge) => cg.getNode(edge.target)?.filePath ?? '')
+        .filter(Boolean)
+        .sort();
+    }
+
+    it('links an absolute command name to the proc its namespace declares, across files', async () => {
+      // `::utils::log` is how Tcl spells an absolute command. The name reached
+      // the resolver's pre-filter with its leading `::`, which read no name at
+      // all — the ref was dropped before any strategy saw it (#2445 for C/C++,
+      // gated to Tcl here). Two namespaces declare `log`; only the one the call
+      // names may be linked.
+      fs.writeFileSync(path.join(tempDir, 'utils.tcl'), [
+        'namespace eval ::utils {',
+        '    proc log {msg} { puts $msg }',
+        '}',
+        'namespace eval ::other {',
+        '    proc log {msg} { return $msg }',
+        '}',
+        '',
+      ].join('\n'));
+      fs.writeFileSync(path.join(tempDir, 'main.tcl'), [
+        'proc helper {x} { return $x }',
+        'proc run {} {',
+        '    helper 1',
+        '    ::utils::log "go"',
+        '    return 0',
+        '}',
+        '',
+      ].join('\n'));
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      expect(callees('main.tcl', 'run')).toEqual(['::utils::log', 'helper']);
+    });
+
+    it('links it whether the namespace is written with or without the root separator', async () => {
+      // `namespace eval utils { … }` and a call written `::utils::ping` name the
+      // same proc: a bare level is still the root namespace, and the node's
+      // qualified name is composed as the absolute path a call writes.
+      fs.writeFileSync(path.join(tempDir, 'ping.tcl'), [
+        'namespace eval utils2 {',
+        '    proc ping {} { return 1 }',
+        '}',
+        '',
+      ].join('\n'));
+      fs.writeFileSync(path.join(tempDir, 'caller.tcl'), [
+        'proc call_ping {} { ::utils2::ping }',
+        '',
+      ].join('\n'));
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      expect(callees('caller.tcl', 'call_ping')).toEqual(['::utils2::ping']);
+    });
+
+    it('composes a nested namespace, and reaches a proc declared with its own absolute path', async () => {
+      fs.writeFileSync(path.join(tempDir, 'nested.tcl'), [
+        'namespace eval ::a {',
+        '    namespace eval ::b {',
+        '        proc x {} { return 1 }',
+        '    }',
+        '}',
+        'proc ::abs::f {} { return 2 }',
+        '',
+      ].join('\n'));
+      fs.writeFileSync(path.join(tempDir, 'calls.tcl'), [
+        'proc call_nested {} {',
+        '    ::a::b::x',
+        '    ::abs::f',
+        '}',
+        '',
+      ].join('\n'));
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      expect(callees('calls.tcl', 'call_nested')).toEqual(['::a::b::x', '::abs::f']);
+    });
+
+    it('mints no edge for a builtin, a dynamic command word or a name nothing declares', async () => {
+      fs.writeFileSync(path.join(tempDir, 'noise.tcl'), [
+        'proc quiet {} {',
+        '    puts hi',
+        '    close $chan',
+        '    set handler ::utils::log',
+        '    $handler "go"',
+        '    ::missing::proc 1',
+        '    return 0',
+        '}',
+        '',
+      ].join('\n'));
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      expect(callees('noise.tcl', 'quiet')).toEqual([]);
+    });
+
+    it('links a `source` to the file it names, and mints no call for either command', async () => {
+      fs.writeFileSync(path.join(tempDir, 'compat.tcl'), 'proc compat_init {} { return 1 }\n');
+      fs.writeFileSync(path.join(tempDir, 'main.tcl'), [
+        'source compat.tcl',
+        'package require Tk',
+        '',
+      ].join('\n'));
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      expect(imports('main.tcl')).toEqual(['compat.tcl']);
+      // `package require Tk` names a package, not a file or a symbol: neither a
+      // file edge nor a call edge, and `source` is an import, not a call.
+      const fileNode = cg.getNodesByKind('file').find((n) => n.filePath === 'main.tcl')!;
+      expect(cg.getOutgoingEdges(fileNode.id).filter((e) => e.kind === 'calls')).toEqual([]);
+    });
+  });
 });

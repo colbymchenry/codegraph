@@ -20,11 +20,13 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - ArkTS now parses in the native Rust engine, so indexing HarmonyOS and OpenHarmony projects is faster.
 - Solidity now parses in the native Rust engine, so indexing Solidity projects is faster.
 - Erlang now parses in the native Rust engine, so indexing Erlang projects is faster.
+- **Tcl is indexed** (`.tcl`, `.tm`): `proc` definitions, procs inside `namespace eval` qualified by their full namespace path (nested levels composed), `source`/`package require` imports, call edges between procs across files — including calls written with an absolute name (`::utils::log`) — and `set` assignments as variables. Tcl has no classes: a namespace's members are reported as methods, and TclOO class bodies are not read yet. Core commands (`puts`, `return`, `lsort`, …) are not reported as calls to a symbol that does not exist. Run `codegraph index` on a Tcl project to build its graph.
 
 ### Fixes
 
 - Indexing no longer runs out of memory on a file with an extremely long chain of nested calls.
 - A doc comment that begins or ends with an invisible character such as a byte-order mark is now indexed without it.
+
 
 
 ## [1.6.7] - 2026-11-30
