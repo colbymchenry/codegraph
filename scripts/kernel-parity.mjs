@@ -54,6 +54,7 @@ const KERNEL_LANGS = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'java', 
   'terraform',
   'arkts',
   'solidity',
+  'erlang',
 ]);
 const EXTS = new Map([
   ['.ts', 'typescript'], ['.mts', 'typescript'], ['.cts', 'typescript'],
@@ -79,6 +80,11 @@ const EXTS = new Map([
   ['.tf', 'terraform'], ['.tfvars', 'terraform'], ['.tofu', 'terraform'], // milestone 1 — every routed extension (grammars.ts EXTENSION_MAP)
   ['.ets', 'arkts'],
   ['.sol', 'solidity'], // rust-port milestone 1
+  ['.erl', 'erlang'], ['.hrl', 'erlang'], ['.escript', 'erlang'], ['.app', 'erlang'], // Rust port M1
+  // `<app>.app.src` (OTP resource file) is Erlang by its full suffix, which
+  // detectLanguage reads (isErlangAppFile); any other `.src` resolves to
+  // `unknown` there and is skipped.
+  ['.src', 'detect'],
 ]);
 
 /** Collect candidate files. */
@@ -103,7 +109,7 @@ function collect(p, out) {
     // it rides along when tsx is requested and is re-detected per file below.
     const passes =
       !langFilter ||
-      (lang === 'detect' ? langFilter.has('c') || langFilter.has('cpp') : langFilter.has(lang)) ||
+      (lang === 'detect' ? langFilter.has('c') || langFilter.has('cpp') || langFilter.has('erlang') : langFilter.has(lang)) ||
       ((lang === 'javascript' || lang === 'jsx') && langFilter.has('tsx'));
     if (passes) out.push({ file: p, lang });
   }

@@ -64,7 +64,7 @@ extern "C" {
 
 /// Languages this kernel binary can extract (reported by contractInfo;
 /// TS-side routing policy decides what actually routes).
-pub const LANGUAGES: [&str; 25] = [
+pub const LANGUAGES: [&str; 26] = [
     "typescript", "tsx", "javascript", "jsx", "java", "python", "go", "c", "cpp", "rust",
     "csharp", "ruby", "php", "swift", "kotlin", "r", "lua", "luau", "scala", "dart",
     "nix",
@@ -72,6 +72,7 @@ pub const LANGUAGES: [&str; 25] = [
     "terraform",
     "arkts",
     "solidity",
+    "erlang",
 ];
 
 pub fn grammar_for(language: &str) -> Option<Language> {
@@ -158,6 +159,10 @@ pub fn grammar_for(language: &str) -> Option<Language> {
         "solidity" => {
             Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_solidity) }.into())
         }
+        // Milestone 1 (Rust port): crate =0.19.0, sha-identical to the
+        // WhatsApp/tree-sitter-erlang 0.19 tag the vendored wasm was built
+        // from (erlang checklist §Grammar prep).
+        "erlang" => Some(tree_sitter_erlang::LANGUAGE.into()),
         _ => None,
     }
 }
