@@ -235,9 +235,8 @@ pub fn slice_utf16(s: &str, n: usize) -> (String, bool) {
 /// Only for a reference that cuts with a bare `.slice(0, n)` or
 /// `.substring(0, n)`. One that cuts with `sliceUnits`
 /// (tree-sitter-helpers.ts), as `init_signature` ports, stops a unit short
-/// itself, and `slice_utf16` is its port. No walker in the crate cuts that way
-/// yet: Erlang's and Solidity's references do (erlang.ts, solidity.ts).
-#[allow(dead_code)]
+/// itself, and `slice_utf16` is its port. Erlang's and Solidity's references
+/// cut with a bare slice (erlang.ts, solidity.ts).
 pub fn slice_utf16_stored(s: &str, n: usize) -> String {
     let (mut out, _) = slice_utf16(s, n);
     // slice_utf16 stops short of n only before a pair whose first half is unit n.

@@ -30,7 +30,9 @@ use crate::buffers::{
     RefRow, Tables, FLAG_IS_EXPORTED, FLAG_IS_STATIC, NONE, NONE_STR,
 };
 use crate::ids;
+use crate::docstring::{clean_comment_markers, preceding_docstring};
 use crate::textutil as util;
+use crate::textutil::{is_js_space, js_trim, slice_utf16_stored};
 use tree_sitter::{Node, Parser, TreeCursor};
 
 /// INSTANTIATION_KINDS (tree-sitter.ts). Solidity's own are `new_expression`
@@ -100,152 +102,11 @@ fn is_literal_receiver(kind: &str) -> bool {
     )
 }
 
-/// JS `\s` / String.prototype.trim's set (WhiteSpace ∪ LineTerminator):
-/// differs from Rust's `char::is_whitespace` on U+FEFF (JS: yes) and U+0085
-/// (JS: no).
-fn is_js_space(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n' | '\x0B' | '\x0C' | '\r' | ' ' | '\u{00A0}' | '\u{1680}'
-            | '\u{2000}'..='\u{200A}' | '\u{2028}' | '\u{2029}' | '\u{202F}' | '\u{205F}'
-            | '\u{3000}' | '\u{FEFF}'
-    )
-}
-
-fn js_trim(s: &str) -> &str {
-    s.trim_matches(is_js_space)
-}
-
-// --- getPrecedingDocstring / cleanCommentMarkers with JS whitespace --------
-// (tree-sitter-helpers.ts:186, :238). The shared docstring.rs trims with
-// Rust's `str::trim` and matches the regex crate's `\s`, which count U+0085
-// as a space and U+FEFF as none, the reverse of JS: a doc comment beginning
-// or ending with either stored a different docstring (verification round 2,
-// finding 1). These are local, as erlang.rs's are, until the shared module
-// takes the JS set for every walker. The comment run itself is carried by
-// `Walker::visit_children` instead of the shared sibling walk, which is
-// quadratic in a run's length (verification round 3, finding 1).
-
-fn is_js_line_terminator(c: char) -> bool {
-    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
-}
-
-/// One `^<pat>` line strip of cleanCommentMarkers at the start of `s`: the
-/// byte length it matches, or None. None of them can match empty.
-type LineStrip = fn(&str) -> Option<usize>;
-
-/// A pattern's trailing `\s?` (JS `\s`) after the `at` bytes matched so far.
-fn js_opt_space(s: &str, at: usize) -> usize {
-    match s[at..].chars().next() {
-        Some(c) if is_js_space(c) => at + c.len_utf8(),
-        _ => at,
-    }
-}
-
-/// `^\/\/[/!]?\s?`
-fn strip_slashes(s: &str) -> Option<usize> {
-    if !s.starts_with("//") {
-        return None;
-    }
-    let at = if s[2..].starts_with(['/', '!']) { 3 } else { 2 };
-    Some(js_opt_space(s, at))
-}
-
-/// `^--\s?`
-fn strip_dashes(s: &str) -> Option<usize> {
-    s.starts_with("--").then(|| js_opt_space(s, 2))
-}
-
-/// `^#\s?`
-fn strip_hash(s: &str) -> Option<usize> {
-    s.starts_with('#').then(|| js_opt_space(s, 1))
-}
-
-/// `^%+\s?`
-fn strip_percent(s: &str) -> Option<usize> {
-    let run = s.len() - s.trim_start_matches('%').len();
-    (run > 0).then(|| js_opt_space(s, run))
-}
-
-/// `^\s*\*\s?`: the greedy `\s*` may cross line terminators (the CRLF shape
-/// that leaves a bare `\r`); `*` is no space, so it needs no backtracking.
-fn strip_star(s: &str) -> Option<usize> {
-    let ws = s.len() - s.trim_start_matches(is_js_space).len();
-    s[ws..].starts_with('*').then(|| js_opt_space(s, ws + 1))
-}
-
-/// JS `s.replace(/^<pat>/gm, '')`: the pattern tried at 0 and after every
-/// JS line terminator of the ORIGINAL string (`\n`, `\r`, U+2028, U+2029),
-/// resuming after each match.
-fn js_multiline_strip(s: &str, pat: LineStrip) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut last = 0usize;
-    let mut pos = 0usize;
-    let mut prev: Option<char> = None;
-    while pos <= s.len() {
-        if pos == 0 || prev.is_some_and(is_js_line_terminator) {
-            if let Some(len) = pat(&s[pos..]) {
-                out.push_str(&s[last..pos]);
-                last = pos + len;
-                prev = s[..last].chars().next_back();
-                pos = last;
-                continue;
-            }
-        }
-        match s[pos..].chars().next() {
-            Some(c) => {
-                pos += c.len_utf8();
-                prev = Some(c);
-            }
-            None => break,
-        }
-    }
-    out.push_str(&s[last..]);
-    out
-}
-
-/// cleanCommentMarkers, JS `trim()` and `\s`. A Solidity comment is `//…` or
-/// `/*…*/`, so only the `/*` opener can fire; the other three openers are
-/// ported anyway (none of them involves `\s`). Each `replace` runs on the
-/// previous one's result, as the JS chain does.
-fn clean_comment_markers(comment: &str) -> String {
-    let mut s: &str = js_trim(comment);
-    if s.starts_with("/*") {
-        // `^\/\*+!?` then `\*+\/$`
-        s = s[1..].trim_start_matches('*');
-        s = s.strip_prefix('!').unwrap_or(s);
-        if let Some(rest) = s.strip_suffix('/') {
-            if rest.ends_with('*') {
-                s = rest.trim_end_matches('*');
-            }
-        }
-    } else if s.starts_with("--[") {
-        // `^--\[=*\[` then `\]=*\]$`
-        let after = s[3..].trim_start_matches('=');
-        if let Some(rest) = after.strip_prefix('[') {
-            s = rest;
-        }
-        if let Some(rest) = s.strip_suffix(']') {
-            if let Some(rest) = rest.trim_end_matches('=').strip_suffix(']') {
-                s = rest;
-            }
-        }
-    } else if s.starts_with("(*") {
-        // `^\(\*` then `\*\)$`
-        s = &s[2..];
-        s = s.strip_suffix("*)").unwrap_or(s);
-    } else if s.starts_with('{') {
-        // `^\{` then `\}$`
-        s = &s[1..];
-        s = s.strip_suffix('}').unwrap_or(s);
-    }
-    let mut out = s.to_string();
-    let strips: [LineStrip; 5] = [strip_slashes, strip_dashes, strip_hash, strip_percent, strip_star];
-    for pat in strips {
-        out = js_multiline_strip(&out, pat);
-    }
-    js_trim(&out).to_string()
-}
+// --- getPrecedingDocstring (tree-sitter-helpers.ts:238) ---------------------
+// The comment run is carried by `Walker::visit_children` instead of the
+// shared sibling walk (`docstring::preceding_docstring`, the fallback), which
+// is quadratic in a run's length (verification round 3, finding 1). Each
+// comment is cleaned by the shared `docstring::clean_comment_markers`.
 
 /// DOCSTRING_WRAPPER_TYPES (tree-sitter-helpers.ts). Solidity has a
 /// `variable_declaration`, but never as the parent of a declaration that
@@ -281,34 +142,6 @@ fn docstring_of_run(comments: &[Node], src: &str) -> Option<String> {
         joined.push_str(&clean_comment_markers(&src[c.byte_range()]));
     }
     Some(js_trim(&joined).to_string())
-}
-
-/// getPrecedingDocstring with its default options, by the reference's own
-/// tree walk: the wrapper climb, then the run of comment named siblings
-/// right before the anchor. Only the fallback of [`Walker::docstring`]: each
-/// `parent()` and `prev_named_sibling()` scans the parent's children, so this
-/// walk is quadratic in a run's length (verification round 3, finding 1).
-fn preceding_docstring(node: Node, src: &str) -> Option<String> {
-    let mut anchor = node;
-    while let Some(parent) = anchor.parent() {
-        if is_docstring_wrapper(parent.kind()) {
-            anchor = parent;
-        } else {
-            break;
-        }
-    }
-    let mut comments: Vec<Node> = Vec::new();
-    let mut sibling = anchor.prev_named_sibling();
-    while let Some(s) = sibling {
-        if is_comment_kind(s.kind()) {
-            comments.push(s);
-            sibling = s.prev_named_sibling();
-        } else {
-            break;
-        }
-    }
-    comments.reverse();
-    docstring_of_run(&comments, src)
 }
 
 /// Where the source's `<`, `.` and `::` are, so an instantiation's name is
@@ -396,10 +229,6 @@ pub struct Walker<'t> {
     /// A branch the reference reaches only on a tree the grammar cannot
     /// produce cleanly was met: the file is handed to the wasm extractor.
     unsupported: bool,
-    /// The arena may hold at most this many bytes (see [`arena_cap`]).
-    arena_cap: usize,
-    /// The arena passed `arena_cap`: the walk stops and the file defers.
-    over_budget: bool,
     /// Built on the first instantiation (see [`Punct`]).
     punct: Option<Punct>,
     /// The comment named children seen by the open child scans of
@@ -422,41 +251,6 @@ struct DocRun<'t> {
     lo: usize,
     hi: usize,
     parent_wrapper: bool,
-}
-
-/// The most the arena may hold for a source of `len` bytes before the walk
-/// stops and the file is handed to the wasm extractor.
-///
-/// A call's callee and an instantiation's constructor are the text of a
-/// subtree, and nesting makes each level's text the whole remaining chain:
-/// `f{value: 1}{value: 1}…()` with D levels stores about 11·D²/2 bytes (a
-/// 2.2 MB file asked for 32 GB and aborted the process, which no
-/// `catch_unwind` survives), and curried `f()()()…` does the same at 2 bytes a
-/// level. The reference keeps those names as slices of the source and
-/// overflows its own stack near depth 2,150, so deferring hands such a file
-/// to the reference's own result. Real code stays far below the cap: over the
-/// four gate repos' 1,647 clean files the arena is at most 2.3 times the
-/// source (124 KB at most), and generated declaration-dense files reach about
-/// 10 times (one-to-four-character enum values). 64 MiB plus 32 bytes per
-/// source byte leaves that a wide margin, and the ceiling keeps every offset
-/// inside the arena's `u32` well short of wrapping.
-fn arena_cap(len: usize) -> usize {
-    const FLOOR: usize = 64 << 20;
-    const CEILING: usize = 3 << 30;
-    FLOOR.saturating_add(len.saturating_mul(32)).min(CEILING)
-}
-
-/// `.slice(0, n)` as the database stores it. Where the cut splits a surrogate
-/// pair, JS keeps the lone high surrogate, which the wire's UTF-8 cannot carry
-/// and which SQLite's UTF-8 encoding stores as U+FFFD (EF BF BD); the shared
-/// `slice_utf16` stops a unit short instead. Appending U+FFFD makes the
-/// stored row byte-identical to the reference's.
-fn js_slice_stored(s: &str, n: usize) -> String {
-    let (mut out, _) = util::slice_utf16(s, n);
-    if out.len() < s.len() && util::utf16_len(&out) < n {
-        out.push('\u{FFFD}');
-    }
-    out
 }
 
 /// The extras a created node carries — the `extra` object of createNode.
@@ -491,8 +285,6 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
         tables: Tables::default(),
         stack: Vec::new(),
         unsupported: false,
-        arena_cap: arena_cap(source.len()),
-        over_budget: false,
         punct: None,
         comments: Vec::new(),
         doc_run: None,
@@ -535,9 +327,8 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     w.visit(&mut cursor);
     w.stack.pop();
 
-    if w.over_budget {
-        return Err("defer: solidity names outgrew the arena budget (nested call text) — wasm is canonical".to_string());
-    }
+    // A nested chain whose names pass the arena budget (each level's callee
+    // is the rest of the chain) is deferred by `stack::run_guarded`.
     if w.unsupported {
         return Err("defer: solidity shape outside the ported surface — wasm is canonical".to_string());
     }
@@ -565,14 +356,6 @@ impl<'t> Walker<'t> {
     }
     fn end_col_of(&self, node: Node) -> u32 {
         util::col16(self.src, &self.line_starts, node.end_position().row, node.end_byte())
-    }
-    /// Checked at the head of every node the walk visits: between two checks
-    /// the arena grows by a node's names, each at most the source's length.
-    fn out_of_budget(&mut self) -> bool {
-        if !self.over_budget && self.arena.len() as usize > self.arena_cap {
-            self.over_budget = true;
-        }
-        self.over_budget
     }
     fn top_row(&self) -> u32 {
         self.stack.last().map(|s| s.row).unwrap_or(0)
@@ -875,9 +658,6 @@ impl<'t> Walker<'t> {
     /// is allocated per node.
     fn visit(&mut self, cursor: &mut TreeCursor<'t>) {
         stack_guard!();
-        if self.out_of_budget() {
-            return;
-        }
         if self.hook(cursor) {
             return;
         }
@@ -981,7 +761,7 @@ impl<'t> Walker<'t> {
                 let name = self.text(name_node);
                 // `getNodeText(node).trim().slice(0, 200)` — UTF-16 units,
                 // a split surrogate pair stored as SQLite stores it.
-                let sig = js_slice_stored(js_trim(self.text(node)), 200);
+                let sig = slice_utf16_stored(js_trim(self.text(node)), 200);
                 self.create_node("field", name, node, Extra { signature: Some(&sig), ..Extra::default() });
                 true
             }
@@ -1434,9 +1214,6 @@ impl<'t> Walker<'t> {
     /// The cursor is on the node, and is left there.
     fn visit_body(&mut self, cursor: &mut TreeCursor<'t>) {
         stack_guard!();
-        if self.out_of_budget() {
-            return;
-        }
         let node = cursor.node();
         let kind = node.kind();
         match kind {
@@ -1486,35 +1263,31 @@ mod tests {
     fn slice_keeps_a_split_pair_as_sqlite_stores_it() {
         let s = format!("{}😀b", "a".repeat(199));
         // JS keeps `a…a\uD83D`; SQLite stores that unit as U+FFFD.
-        assert_eq!(js_slice_stored(&s, 200), format!("{}\u{FFFD}", "a".repeat(199)));
+        assert_eq!(slice_utf16_stored(&s, 200), format!("{}\u{FFFD}", "a".repeat(199)));
         // A cut after the pair, before it, or no cut at all is unchanged.
-        assert_eq!(js_slice_stored(&s, 201), format!("{}😀", "a".repeat(199)));
-        assert_eq!(js_slice_stored(&s, 199), "a".repeat(199));
-        assert_eq!(js_slice_stored("a😀", 200), "a😀");
-        assert_eq!(js_slice_stored(&"a".repeat(300), 200), "a".repeat(200));
+        assert_eq!(slice_utf16_stored(&s, 201), format!("{}😀", "a".repeat(199)));
+        assert_eq!(slice_utf16_stored(&s, 199), "a".repeat(199));
+        assert_eq!(slice_utf16_stored("a😀", 200), "a😀");
+        assert_eq!(slice_utf16_stored(&"a".repeat(300), 200), "a".repeat(200));
     }
 
-    #[test]
-    fn arena_cap_has_a_floor_and_a_ceiling() {
-        assert_eq!(arena_cap(0), 64 << 20);
-        assert_eq!(arena_cap(1 << 20), (64 << 20) + (32 << 20));
-        assert_eq!(arena_cap(usize::MAX), 3 << 30);
-    }
-
+    /// Each level's callee is the rest of the chain, so the names grow with
+    /// the square of the depth: the shared arena budget (`stack::run_guarded`,
+    /// checked in `Arena::put`) defers the file.
     #[test]
     fn nested_call_options_defer_instead_of_growing_the_arena() {
         // 11·D²/2 bytes uncapped: about 400 MB at D = 8,500.
         let src = format!("contract C {{ function f() public {{ f{}(); }} }}\n", "{value: 1}".repeat(8_500));
-        let err = extract("x.sol", &src).err().expect("defers");
-        assert!(err.starts_with("defer:") && err.contains("arena budget"), "{err}");
+        let err = crate::stack::run_guarded(src.len(), || extract("x.sol", &src)).err().expect("defers");
+        assert!(err.starts_with("defer: the walk passed its arena budget"), "{err}");
         // A shallow chain still extracts.
         let src = format!("contract C {{ function f() public {{ f{}(); }} }}\n", "{value: 1}".repeat(50));
-        assert!(extract("x.sol", &src).is_ok());
+        assert!(crate::stack::run_guarded(src.len(), || extract("x.sol", &src)).is_ok());
     }
 
-    /// cleanCommentMarkers with JS whitespace: U+0085 is no space, U+FEFF is
-    /// one (verification round 2, finding 1; each expected value is what the
-    /// wasm extractor stores).
+    /// The shared cleanCommentMarkers on Solidity's comment shapes, with JS
+    /// whitespace: U+0085 is no space, U+FEFF is one (verification round 2,
+    /// finding 1; each expected value is what the wasm extractor stores).
     #[test]
     fn comment_cleaning_uses_js_whitespace() {
         assert_eq!(clean_comment_markers("/// a\u{85}"), "a\u{85}");
@@ -1639,11 +1412,5 @@ mod tests {
             assert!(full <= parse * 3 + std::time::Duration::from_millis(20), "walk {full:?} against parse {parse:?}");
         };
         std::thread::Builder::new().stack_size(64 << 20).spawn(run).unwrap().join().unwrap();
-    }
-
-    #[test]
-    fn js_trim_set() {
-        assert_eq!(js_trim("\u{FEFF} a \u{3000}"), "a");
-        assert_eq!(js_trim("\u{85}a"), "\u{85}a");
     }
 }

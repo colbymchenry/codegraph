@@ -99,40 +99,12 @@ fn is_import_type(kind: &str) -> bool {
     matches!(kind, "import_attribute" | "pp_include" | "pp_include_lib")
 }
 
-/// JS `\s` (and what String.prototype.trim strips): WhiteSpace plus
-/// LineTerminator. Not `char::is_whitespace`, which adds U+0085 and lacks
-/// U+FEFF.
-fn is_js_space(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n'
-            | '\u{000B}'
-            | '\u{000C}'
-            | '\r'
-            | ' '
-            | '\u{00A0}'
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200A}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202F}'
-            | '\u{205F}'
-            | '\u{3000}'
-            | '\u{FEFF}'
-    )
-}
-
-/// JS `s.trim()`.
-fn js_trim(s: &str) -> &str {
-    s.trim_matches(is_js_space)
-}
-
 /// collapseWs (erlang.ts:41): `text.replace(/\s+/g, ' ').trim()`.
 fn collapse_ws(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_ws = false;
     for c in text.chars() {
-        if is_js_space(c) {
+        if util::is_js_space(c) {
             if !in_ws {
                 out.push(' ');
                 in_ws = true;
@@ -144,132 +116,6 @@ fn collapse_ws(text: &str) -> String {
     }
     // Every whitespace run is now one ' ', so trimming ' ' is JS trim().
     out.trim_matches(' ').to_string()
-}
-
-/// `.slice(0, n)` in UTF-16 units, as it reaches the database. Where the cut
-/// falls inside a surrogate pair, the reference keeps the lone high
-/// surrogate, which no Rust string (and no UTF-8 arena) can hold, and which
-/// node:sqlite stores as U+FFFD: so the walker ends the slice with U+FFFD,
-/// and the stored bytes are the reference's (checklist Q9). The decoded
-/// ExtractionResult still differs in that one code unit (U+FFFD against a
-/// lone U+D83D), which only a wire change could carry.
-fn slice16(s: &str, n: usize) -> String {
-    let (mut out, _) = util::slice_utf16(s, n);
-    if let Some(next) = s[out.len()..].chars().next() {
-        if next.len_utf16() == 2 && out.encode_utf16().count() + 1 == n {
-            out.push('\u{FFFD}');
-        }
-    }
-    out
-}
-
-/// A pattern's trailing `\s?`, after the `at` bytes it has matched so far:
-/// the byte length of the whole match.
-fn js_opt_space(s: &str, at: usize) -> usize {
-    match s[at..].chars().next() {
-        Some(c) if is_js_space(c) => at + c.len_utf8(),
-        _ => at,
-    }
-}
-
-/// `^\/\/[/!]?\s?`
-fn strip_slashes(s: &str) -> Option<usize> {
-    if !s.starts_with("//") {
-        return None;
-    }
-    let at = if s[2..].starts_with(['/', '!']) { 3 } else { 2 };
-    Some(js_opt_space(s, at))
-}
-
-/// `^--\s?`
-fn strip_dashes(s: &str) -> Option<usize> {
-    s.starts_with("--").then(|| js_opt_space(s, 2))
-}
-
-/// `^#\s?`
-fn strip_hash(s: &str) -> Option<usize> {
-    s.starts_with('#').then(|| js_opt_space(s, 1))
-}
-
-/// `^%+\s?`
-fn strip_percent(s: &str) -> Option<usize> {
-    let run = s.len() - s.trim_start_matches('%').len();
-    (run > 0).then(|| js_opt_space(s, run))
-}
-
-/// `^\s*\*\s?` at byte `pos` of `s` — the greedy `\s*` may cross line
-/// terminators (the CRLF shape that leaves a bare `\r`, see docstring.rs);
-/// `*` is not a space, so greedy-then-`\*` needs no backtracking.
-///
-/// `run` is the last whitespace run scanned, `(start, end)` in bytes. The
-/// pattern is tried after every line terminator, and a run of n terminators
-/// holds n line starts whose `\s*` all end at the same place: scanning it
-/// again from each would cost n^2. Every character in `start..end` is a JS
-/// space, so from any `pos` in `start..=end` the run ends at `end`.
-fn strip_star_at(s: &str, pos: usize, run: &mut Option<(usize, usize)>) -> Option<usize> {
-    let end = match *run {
-        Some((start, end)) if start <= pos && pos <= end => end,
-        _ => {
-            let end = pos + (s[pos..].len() - s[pos..].trim_start_matches(is_js_space).len());
-            *run = Some((pos, end));
-            end
-        }
-    };
-    s[end..].starts_with('*').then(|| js_opt_space(s, end + 1) - pos)
-}
-
-fn is_js_line_terminator(c: char) -> bool {
-    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
-}
-
-/// JS `s.replace(/^<pat>/gm, '')`: the pattern tried at 0 and after every
-/// JS line terminator of the ORIGINAL string, resuming after each match.
-/// No strip matches empty, so there is no empty-match step. `pat(s, pos)` is
-/// one `^<pat>` tried at byte `pos` of `s`, with JS `\s` (`is_js_space`): the
-/// length in bytes it matches from `pos`.
-fn js_multiline_strip(s: &str, mut pat: impl FnMut(&str, usize) -> Option<usize>) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut last = 0usize;
-    let mut pos = 0usize;
-    let mut prev: Option<char> = None;
-    while pos <= s.len() {
-        if pos == 0 || prev.is_some_and(is_js_line_terminator) {
-            if let Some(len) = pat(s, pos) {
-                out.push_str(&s[last..pos]);
-                last = pos + len;
-                prev = s[..last].chars().next_back();
-                pos = last;
-                continue;
-            }
-        }
-        match s[pos..].chars().next() {
-            Some(c) => {
-                pos += c.len_utf8();
-                prev = Some(c);
-            }
-            None => break,
-        }
-    }
-    out.push_str(&s[last..]);
-    out
-}
-
-/// cleanCommentMarkers (tree-sitter-helpers.ts:186) for an Erlang comment,
-/// with JS `trim()` and `\s` — the shared docstring::clean_comment_markers
-/// uses Rust's, which count U+0085 as a space and U+FEFF as none, the
-/// reverse of JS. An Erlang comment is `%[^\n]*` (grammar.js), so after
-/// trim() it starts with `%` and none of the block-opener branches
-/// (`/*`, `--[`, `(*`, `{`) can fire; the five line strips all can, after
-/// any `\r`, U+2028 or U+2029 inside the comment.
-fn clean_comment_markers(comment: &str) -> String {
-    let s = js_trim(comment);
-    let s = js_multiline_strip(s, |t, p| strip_slashes(&t[p..]));
-    let s = js_multiline_strip(&s, |t, p| strip_dashes(&t[p..]));
-    let s = js_multiline_strip(&s, |t, p| strip_hash(&t[p..]));
-    let s = js_multiline_strip(&s, |t, p| strip_percent(&t[p..]));
-    let mut run = None;
-    let s = js_multiline_strip(&s, |t, p| strip_star_at(t, p, &mut run));
-    js_trim(&s).to_string()
 }
 
 fn is_app_file(file_path: &str) -> bool {
@@ -591,7 +437,11 @@ impl<'t> Walker<'t> {
 
     /// getPrecedingDocstring(node, source) with default options
     /// (tree-sitter-helpers.ts:256). No DOCSTRING_WRAPPER_TYPES parent is an
-    /// Erlang kind, so the anchor is the node itself.
+    /// Erlang kind, so the anchor is the node itself. The cleaning is the
+    /// shared `docstring::clean_comment_markers`; the sibling walk stays here,
+    /// by form index: the shared `preceding_docstring` asks tree-sitter for
+    /// `parent()` and `prev_named_sibling()` per symbol, which on 80,000
+    /// documented forms cost 478 ms beside an 805 ms extraction.
     fn preceding_docstring(&self, node: Node<'t>) -> Option<String> {
         // `prev_named` is tree-sitter's own walk for a node that is not a
         // top-level form.
@@ -611,10 +461,10 @@ impl<'t> Walker<'t> {
         comments.reverse();
         let joined = comments
             .iter()
-            .map(|c| clean_comment_markers(self.text(*c)))
+            .map(|c| crate::docstring::clean_comment_markers(self.text(*c)))
             .collect::<Vec<_>>()
             .join("\n");
-        Some(js_trim(&joined).to_string())
+        Some(util::js_trim(&joined).to_string())
     }
 
     // --- the dispatch walk (tree-sitter.ts:1749-2230) ----------------------
@@ -791,7 +641,7 @@ impl<'t> Walker<'t> {
         };
         let docstring = self.preceding_docstring(spec.unwrap_or(node));
         let signature = match spec {
-            Some(s) => Some(slice16(&collapse_ws(self.text(s)), 300)),
+            Some(s) => Some(util::slice_utf16_stored(&collapse_ws(self.text(s)), 300)),
             None => self.clause_header(first),
         };
         let suffix = format!("/{arity}");
@@ -829,7 +679,7 @@ impl<'t> Walker<'t> {
         };
         let name = self.atom_text(name_node).to_string();
         let docstring = self.preceding_docstring(node);
-        let signature = Some(slice16(&collapse_ws(self.text(node)), 300));
+        let signature = Some(util::slice_utf16_stored(&collapse_ws(self.text(node)), 300));
         let rec = self.create_node("struct", &name, node, NodeExtras { docstring, signature, is_exported: None }, None);
         if let Some(row) = rec {
             self.stack.push(Scope { row, kind: "struct", name });
@@ -854,7 +704,7 @@ impl<'t> Walker<'t> {
         let name_node = node.child_by_field_name("name").and_then(|t| t.child_by_field_name("name"));
         if let Some(n) = name_node {
             let name = self.atom_text(n).to_string();
-            let signature = Some(slice16(&collapse_ws(self.text(node)), 200));
+            let signature = Some(util::slice_utf16_stored(&collapse_ws(self.text(node)), 200));
             self.create_node("type_alias", &name, node, NodeExtras::sig(signature), None);
         }
         true
@@ -869,7 +719,7 @@ impl<'t> Walker<'t> {
             None => return true,
         };
         let name = self.text(name_node).to_string();
-        let signature = Some(slice16(&collapse_ws(self.text(node)), 200));
+        let signature = Some(util::slice_utf16_stored(&collapse_ws(self.text(node)), 200));
         let row = self.create_node("constant", &name, node, NodeExtras::sig(signature), None);
         let replacement = node.child_by_field_name("replacement");
         if let (Some(row), Some(replacement)) = (row, replacement) {
@@ -951,7 +801,7 @@ impl<'t> Walker<'t> {
                 Some(m) => m,
                 None => return,
             };
-            (self.atom_text(module).to_string(), slice16(&collapse_ws(self.text(node)), 200))
+            (self.atom_text(module).to_string(), util::slice_utf16_stored(&collapse_ws(self.text(node)), 200))
         } else {
             // pp_include / pp_include_lib: the FIRST `file` child.
             let file = match node.child_by_field_name("file") {
@@ -968,7 +818,7 @@ impl<'t> Walker<'t> {
             if header.is_empty() {
                 return;
             }
-            (header.to_string(), js_trim(self.text(node)).to_string())
+            (header.to_string(), util::js_trim(self.text(node)).to_string())
         };
         self.create_node("import", &module_name, node, NodeExtras::sig(Some(signature)), None);
         if !module_name.is_empty() && !self.stack.is_empty() {
