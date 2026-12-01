@@ -51,14 +51,20 @@ extern "C" {
 extern "C" {
     fn tree_sitter_vbnet() -> *const ();
 }
+// Vendored terraform grammar (build.rs-compiled C — tree-sitter-hcl v1.2.0's
+// terraform dialect; see grammars/terraform and the terraform checklist).
+extern "C" {
+    fn tree_sitter_terraform() -> *const ();
+}
 
 /// Languages this kernel binary can extract (reported by contractInfo;
 /// TS-side routing policy decides what actually routes).
-pub const LANGUAGES: [&str; 22] = [
+pub const LANGUAGES: [&str; 23] = [
     "typescript", "tsx", "javascript", "jsx", "java", "python", "go", "c", "cpp", "rust",
     "csharp", "ruby", "php", "swift", "kotlin", "r", "lua", "luau", "scala", "dart",
     "nix",
     "vbnet",
+    "terraform",
 ];
 
 pub fn grammar_for(language: &str) -> Option<Language> {
@@ -128,6 +134,13 @@ pub fn grammar_for(language: &str) -> Option<Language> {
         // sources the shipped wasm rebuilds byte-identical from.
         "vbnet" => {
             Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_vbnet) }.into())
+        }
+        // tree-sitter-hcl v1.2.0's terraform dialect, vendored C compiled in
+        // build.rs: no crate carries the dialect (crates.io tree-sitter-hcl
+        // is 1.1.0 and HCL-only). parser.c is the tag's grammar regenerated
+        // at ABI 14, as upstream's npm release built the shipped wasm.
+        "terraform" => {
+            Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_terraform) }.into())
         }
         _ => None,
     }
