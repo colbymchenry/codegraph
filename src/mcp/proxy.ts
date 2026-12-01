@@ -250,8 +250,8 @@ export interface LocalHandshakeDeps {
  * client asks — tools register in ~process-startup time instead of waiting
  * ~600ms for the daemon to spawn+bind, which is what produced the "No such tool
  * available" race that made headless agents flail into grep/Read. Tool CALLS are
- * forwarded to the shared daemon (connected in the background); the daemon's
- * response to the forwarded `initialize` is suppressed (the client already got
+ * forwarded to the shared daemon, connected on the first call. The daemon's
+ * response to the replayed `initialize` is suppressed (the client already got
  * the local one). If the daemon never comes up (version mismatch / spawn fail),
  * a lazily-created in-process engine serves the calls — so the handshake speedup
  * never costs the old fall-back-to-direct robustness.
@@ -263,11 +263,10 @@ export interface LocalHandshakeDeps {
  * and proxies again once one answers.
  */
 export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<void> {
-  // The proxy is long-lived and can serve fallback tool calls in-process. Match
-  // direct/daemon mode by killing this launcher if its main thread wedges, so an
-  // MCP host retry cannot accumulate abandoned `serve --mcp` wrapper processes.
-  const livenessWatchdog: WatchdogHandle | null = installMainThreadWatchdog();
-  let daemonStatus: 'connecting' | 'ready' | 'failed' = 'connecting';
+  // Like direct mode, only arm the watchdog child when backend work begins.
+  // EOF, startup timeout and parent checks still supervise discovery-only clients.
+  let livenessWatchdog: WatchdogHandle | null = null;
+  let daemonStatus: 'dormant' | 'connecting' | 'ready' | 'failed' = 'dormant';
   let daemonSocket: net.Socket | null = null;
   let clientInitId: unknown = undefined;   // suppress the daemon's reply to the forwarded initialize
   let clientInitLine: string | undefined;  // replayed to a daemon that comes up mid-session (#2277)
@@ -440,7 +439,19 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
       const line = stdinBuf.slice(0, idx).trim();
       stdinBuf = stdinBuf.slice(idx + 1);
       if (!line) continue;
-      let msg: JsonRpc; try { msg = JSON.parse(line) as JsonRpc; } catch { routeToDaemon(line); continue; }
+      let msg: JsonRpc;
+      try { msg = JSON.parse(line) as JsonRpc; } catch {
+        if (daemonStatus === 'dormant') {
+          writeClient({ jsonrpc: '2.0', id: null, error: { code: ErrorCodes.ParseError, message: 'Parse error: invalid JSON' } });
+        } else {
+          routeToDaemon(line);
+        }
+        continue;
+      }
+      if (daemonStatus === 'dormant' && msg?.jsonrpc !== '2.0') {
+        writeClient({ jsonrpc: '2.0', id: null, error: { code: ErrorCodes.InvalidRequest, message: 'Invalid Request: not a valid JSON-RPC 2.0 message' } });
+        continue;
+      }
       if (msg.method === 'initialize') {
         clientInitId = msg.id;
         clientInitLine = line;
@@ -452,7 +463,8 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
           };
         }
         writeClient({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions: instructionsForClient(SERVER_INSTRUCTIONS, clientInfo?.name) } });
-        routeToDaemon(line); // prime the daemon so it resolves the project (its reply is suppressed below)
+        // A fresh connection replays initialize before forwarding any calls.
+        if (daemonStatus === 'ready') routeToDaemon(line);
       } else if (msg.method === 'tools/list') {
         writeClient({ jsonrpc: '2.0', id: msg.id, result: { tools: toolsForClient(getStaticTools(), clientInfo?.name) } });
       } else if (msg.method === 'resources/list') {
@@ -469,7 +481,20 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
         // them on to `initialize`. Answer locally — forwarded, it waited on the
         // daemon connection and was lost if the client closed stdin first. (#2084)
         writeClient({ jsonrpc: '2.0', id: msg.id, error: { code: ErrorCodes.MethodNotFound, message: 'Method not found: server/discover' } });
+      } else if (msg.method === 'ping' && msg.id !== undefined) {
+        writeClient({ jsonrpc: '2.0', id: msg.id, result: {} });
       } else {
+        if (daemonStatus === 'dormant') {
+          if (msg.method !== 'tools/call' || msg.id === undefined) {
+            if (typeof msg.method === 'string' && msg.id !== undefined) {
+              writeClient({ jsonrpc: '2.0', id: msg.id, error: { code: ErrorCodes.MethodNotFound, message: `Method not found: ${msg.method}` } });
+            }
+            continue;
+          }
+          daemonStatus = 'connecting';
+          livenessWatchdog = installMainThreadWatchdog();
+          void openDaemon();
+        }
         routeToDaemon(line);
       }
     }
@@ -536,7 +561,7 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
     if (shuttingDown) return;
     if (socket) {
       process.stderr.write('[CodeGraph MCP] Shared daemon reachable; proxying this session to it instead of serving in-process.\n');
-      attachDaemon(socket, true);
+      attachDaemon(socket);
       // A read-only engine holds no lock: let its calls finish, then close it.
       if (!handover) void retireEngine();
       return;
@@ -546,7 +571,7 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
     scheduleDaemonRetry();
   };
 
-  const attachDaemon = (socket: net.Socket, replayInitialize: boolean): void => {
+  const attachDaemon = (socket: net.Socket): void => {
     daemonSocket = socket;
     daemonStatus = 'ready';
     attachedAt = Date.now();
@@ -595,10 +620,9 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
     };
     socket.on('close', onDaemonLost);
     socket.on('error', onDaemonLost);
-    // A daemon that came up mid-session has never seen this client: prime its
-    // session with the client's own initialize, whose reply is suppressed
-    // above like the first one.
-    if (replayInitialize && clientInitLine !== undefined) {
+    // Replay the client's own initialize before any calls so project and client
+    // negotiation work even when discovery finished before the daemon existed.
+    if (clientInitLine !== undefined) {
       try { socket.write(clientInitLine + '\n'); } catch { /* close path */ }
     }
     for (const line of pending) {
@@ -609,15 +633,17 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
     pending.length = 0;
   };
 
-  const socket = await connectDaemon();
-  if (socket) {
-    attachDaemon(socket, false);
-  } else if (!shuttingDown) {
-    daemonStatus = 'failed';
-    process.stderr.write('[CodeGraph MCP] Shared daemon unavailable; serving this session in-process (degraded).\n');
-    serveBufferedLocally();
-    scheduleDaemonRetry();
-  }
+  const openDaemon = async (): Promise<void> => {
+    const socket = await connectDaemon();
+    if (socket) {
+      attachDaemon(socket);
+    } else if (!shuttingDown) {
+      daemonStatus = 'failed';
+      process.stderr.write('[CodeGraph MCP] Shared daemon unavailable; serving this session in-process (degraded).\n');
+      serveBufferedLocally();
+      scheduleDaemonRetry();
+    }
+  };
 
   await new Promise<void>(() => { /* stdin keeps the loop alive; exit via shutdown() */ });
 }

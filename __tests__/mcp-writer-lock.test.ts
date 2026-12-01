@@ -169,6 +169,9 @@ describe('issue #1740 — direct-mode writer lock', () => {
     const a = spawnMcp(realRoot, env);
     const b = spawnMcp(realRoot, env);
     children.push(a.child, b.child);
+    for (const { child } of [a, b]) {
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'codegraph_status', arguments: {} } }) + '\n');
+    }
 
     const lockPath = getWriterPidPath(realRoot);
     const deadline = Date.now() + 15000;
