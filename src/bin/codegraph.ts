@@ -1797,6 +1797,16 @@ program
       // exit before any project lookup or explore work (#1832, #2184, #2635).
       if (!prompt || isTaskNotification(prompt) || isAgentMessage(prompt) || isCrossSessionMessage(prompt)) return;
 
+      // Other harnesses can send plain-text notices through the same prompt event.
+      const configuredPrefixes = process.env.CODEGRAPH_PROMPT_HOOK_SKIP_PREFIXES;
+      if (configuredPrefixes) {
+        let prefixes: unknown;
+        try { prefixes = JSON.parse(configuredPrefixes); } catch { /* keep the hook working with malformed settings */ }
+        if (Array.isArray(prefixes) && prefixes.some(
+          (prefix) => typeof prefix === 'string' && prefix.trim() && prompt.startsWith(prefix),
+        )) return;
+      }
+
       // Gate telemetry: how often each tier fires vs. no-ops — counter names
       // only, NEVER prompt content (see TELEMETRY.md). This is the data that
       // turns "is the gate any good" from vibes into a measured recall rate.

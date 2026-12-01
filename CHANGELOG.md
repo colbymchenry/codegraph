@@ -12,6 +12,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### New Features
+
+- The prompt hook can skip automated messages that start with prefixes supplied by the user. (#3550)
 
 ## [1.6.7] - 2026-11-30
 
