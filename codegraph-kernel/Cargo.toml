@@ -62,6 +62,12 @@ tree-sitter-luau = "=1.2.0"
 # native grammar matches the wasm's (arkts checklist §Grammar provenance).
 # Bump crate + wasm together.
 tree-sitter-arkts = "=0.2.0"
+# erlang: the vendored wasm IS WhatsApp/tree-sitter-erlang tag 0.19
+# (836aa2b6) and this crate's tarball (published by Meta) ships parser.c /
+# scanner.c sha-identical to the tag (c8c83443… / bcb05457… — erlang
+# checklist §Grammar prep). ABI 14. NEVER the npm package of the same name
+# (hijacked, #1165). Bump crate + wasm together.
+tree-sitter-erlang = "=0.19.0"
 
 # tree-sitter-language: the version-agnostic LanguageFn shim for the vendored
 # grammar C (kotlin, lua, scala, dart, swift — see build.rs).

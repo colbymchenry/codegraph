@@ -19,6 +19,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Terraform and OpenTofu files now parse in the native Rust engine, so indexing infrastructure projects is faster.
 - ArkTS now parses in the native Rust engine, so indexing HarmonyOS and OpenHarmony projects is faster.
 - Solidity now parses in the native Rust engine, so indexing Solidity projects is faster.
+- Erlang now parses in the native Rust engine, so indexing Erlang projects is faster.
 
 ### Fixes
 
