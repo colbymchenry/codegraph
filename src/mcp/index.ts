@@ -531,7 +531,7 @@ export class MCPServer {
     try {
       // Answer the MCP handshake LOCALLY (instant tool registration — no waiting
       // ~600ms for the daemon to spawn+bind, which produced the cold-start race)
-      // and forward tool CALLS to the shared daemon, connected in the background.
+      // and connect to the shared daemon only once a tool is called.
       // Runs until the host disconnects; the proxy installs its own watchdog and
       // falls back to an in-process engine if the daemon never comes up.
       this.mode = 'proxy';

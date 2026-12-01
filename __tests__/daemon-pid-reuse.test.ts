@@ -102,6 +102,7 @@ function sendInitialize(child: ChildProcessWithoutNullStreams, rootUri: string, 
       rootUri,
     },
   });
+  sendMessage(child, { jsonrpc: '2.0', id: 100, method: 'tools/call', params: { name: 'codegraph_status', arguments: {} } });
 }
 
 /** Find a JSON-RPC response with the given id (result OR error) on stdout. */

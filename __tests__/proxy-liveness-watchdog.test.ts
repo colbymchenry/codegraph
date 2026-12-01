@@ -69,9 +69,7 @@ async function exercise(mode: 'connecting-wedge' | 'fallback-wedge' | 'slow-fall
   const watchdogPid = () => Number(/armed \(child pid (\d+)\)/.exec(stderr)?.[1]);
   try {
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n');
-    if (mode !== 'connecting-wedge') {
-      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'test', arguments: {} } }) + '\n');
-    }
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'test', arguments: {} } }) + '\n');
     if (mode === 'slow-fallback') {
       await until(() => stdout.includes('finished') || exited());
       expect(stdout, stderr).toContain('finished');
