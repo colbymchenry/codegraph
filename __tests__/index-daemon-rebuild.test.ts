@@ -7,6 +7,8 @@ import { CodeGraph } from '../src';
 import { stopDaemonAt, isProcessAlive } from '../src/mcp/daemon-registry';
 import { readWriterLock, releaseWriterLock, tryAcquireWriterLock } from '../src/mcp/writer-lock';
 import { recordedPids, recordSpawns, removeSpawnLog } from './daemon-candidates';
+import { EXTRACTION_VERSION } from '../src/extraction/extraction-version';
+import { INDEX_VERSION_WARNING_PREFIX } from '../src/mcp/index-version-warning';
 
 const bin = path.resolve(__dirname, '../dist/bin/codegraph.js');
 let root: string;
@@ -23,11 +25,11 @@ async function until<T>(fn: () => T, timeout = 20000): Promise<NonNullable<T>> {
   }
   throw new Error('Timed out waiting for process/response');
 }
-function start(args: string[]) {
+function start(args: string[], extraEnv: NodeJS.ProcessEnv = {}) {
   // Record the daemons a launcher spawns, for the teardown.
   const recorder = recordSpawns(root);
   const child = spawn(process.execPath, ['--liftoff-only', ...recorder.args, bin, ...args],
-    { cwd: root, env: { ...env, ...recorder.env } });
+    { cwd: root, env: { ...env, ...extraEnv, ...recorder.env } });
   children.push(child);
   let out = '', err = '';
   child.stdout.on('data', b => out += b);
@@ -121,6 +123,71 @@ it('keeps an active client from reopening SQLite during rebuild and serves the n
   expect(reply.error).toBeUndefined();
   expect(reply.result.isError).not.toBe(true);
   expect(JSON.stringify(reply.result)).toContain('replacementSymbol');
+}, 90000);
+
+it('rebuilds an out-of-date index the agent was told about while its session stays up, and the next answer has no note', async () => {
+  // What the one-time note tells an agent to do on the user's yes: run
+  // `codegraph index` from its own shell while this MCP session has the
+  // project open through the shared daemon.
+  const stale = CodeGraph.openSync(root);
+  const writer = stale as unknown as { queries: { setMetadata(key: string, value: string): void } };
+  writer.queries.setMetadata('indexed_with_version', '0.1.0');
+  writer.queries.setMetadata('indexed_with_extraction_version', String(EXTRACTION_VERSION - 1));
+  stale.close();
+
+  const server = start(['serve', '--mcp', '--path', root]);
+  send(server, 1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {},
+    clientInfo: { name: 'rebuild-test', version: '1' } });
+  await response(server, 1);
+  send(server, 2, 'tools/call', { name: 'codegraph_explore', arguments: { query: 'originalSymbol' } });
+  const first = await response(server, 2);
+  expect(first.result.isError).not.toBe(true);
+  expect(first.result.content[0].text.startsWith(INDEX_VERSION_WARNING_PREFIX)).toBe(true);
+  expect(first.result.content[0].text).toContain('`codegraph index`');
+
+  await rebuild();
+
+  send(server, 3, 'tools/call', { name: 'codegraph_explore', arguments: { query: 'originalSymbol' } });
+  const next = await response(server, 3);
+  expect(next.error).toBeUndefined();
+  expect(next.result.isError).not.toBe(true);
+  expect(next.result.content[0].text).not.toContain(INDEX_VERSION_WARNING_PREFIX);
+  expect(next.result.content[0].text).toContain('originalSymbol');
+  // Answered from the rebuilt index: it carries the running engine's stamp.
+  send(server, 4, 'tools/call', { name: 'codegraph_status', arguments: {} });
+  const status = (await response(server, 4)).result.content[0].text;
+  expect(status).toContain(`(extraction ${EXTRACTION_VERSION})`);
+  expect(status).toContain('**Re-index recommended:** no');
+}, 90000);
+
+it('tells the agent the rebuild must wait when its own server holds the project without the daemon', async () => {
+  // CODEGRAPH_NO_DAEMON=1: this session's server is the project's writer, and
+  // `codegraph index` is refused while it runs, so the note must not tell the
+  // agent to run it.
+  const stale = CodeGraph.openSync(root);
+  const writer = stale as unknown as { queries: { setMetadata(key: string, value: string): void } };
+  writer.queries.setMetadata('indexed_with_version', '0.1.0');
+  writer.queries.setMetadata('indexed_with_extraction_version', String(EXTRACTION_VERSION - 1));
+  stale.close();
+
+  const server = start(['serve', '--mcp', '--path', root], { CODEGRAPH_NO_DAEMON: '1' });
+  send(server, 1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {},
+    clientInfo: { name: 'rebuild-test', version: '1' } });
+  await response(server, 1);
+  send(server, 2, 'tools/call', { name: 'codegraph_explore', arguments: { query: 'originalSymbol' } });
+  const first = await response(server, 2);
+  expect(first.result.isError).not.toBe(true);
+  const note = first.result.content[0].text.split('\n\n')[0];
+  expect(note.startsWith(INDEX_VERSION_WARNING_PREFIX)).toBe(true);
+  expect(note).toContain('do not run the rebuild yourself');
+  expect(note).toContain("this session's CodeGraph server");
+  expect(note).not.toContain('If they say yes, run `codegraph index`');
+
+  // What the wording guards against: the rebuild is refused while it runs.
+  const cmd = start(['index', '--quiet']);
+  await until(() => cmd.child.exitCode !== null, 60000);
+  expect(cmd.child.exitCode).toBe(1);
+  expect(cmd.errors()).toContain('writer lock held');
 }, 90000);
 
 it('preserves a foreign writer and the existing database', async () => {

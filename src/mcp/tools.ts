@@ -72,10 +72,13 @@ import { validateAnswerFiles, type AnswerFile } from './answer-freshness';
 import { ExploreDiagnostics } from './explore-diagnostics';
 import {
   IndexVersionWarningState,
+  blockingServer,
   formatIndexBuildVersion,
   formatIndexVersionWarning,
   formatRunningVersion,
+  type RebuildBlocker,
 } from './index-version-warning';
+import { writerBlockingRebuild } from './writer-lock';
 import {
   EXPLORE_EMISSION_KEY,
   EXPLORE_SESSION_VIEW_ARG,
@@ -117,6 +120,28 @@ import {
  * malfunctions.
  */
 export class NotIndexedError extends Error {}
+
+/**
+ * The server that would make `codegraph index` refuse to run for `root` right
+ * now (a direct-mode or in-process fallback writer, possibly this process), or
+ * null when a rebuild can run. Read when the note or status is built, so it
+ * follows the session from daemon to fallback and back.
+ */
+function rebuildBlockerFor(root: string): RebuildBlocker | null {
+  try {
+    const lock = writerBlockingRebuild(root);
+    return lock ? { pid: lock.pid, self: lock.pid === process.pid } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** `codegraph_status`'s re-index advice, worded like the one-time note. */
+function reindexAdvice(blocker: RebuildBlocker | null): string {
+  if (!blocker) return 'yes — ask the user; on a yes, run `codegraph index` in the project root';
+  return `yes — ask the user; the rebuild has to wait until ${blockingServer(blocker)} stops ` +
+    '(it serves the project without the shared daemon), then they run `codegraph index` in the project root';
+}
 
 /**
  * The Windows/WSL shared-index failure (#995) phrased for the agent. It is an
@@ -3200,7 +3225,9 @@ export class ToolHandler {
     }
     if (!state.claim(root)) return result;
 
-    const warning = formatIndexVersionWarning(cg.getIndexBuildInfo());
+    // Worded for who holds the project now: a rebuild the agent would run is
+    // refused while a direct or in-process fallback server holds it.
+    const warning = formatIndexVersionWarning(cg.getIndexBuildInfo(), root, rebuildBlockerFor(root));
     return {
       ...result,
       content: [{ type: 'text', text: `${warning}\n\n${first.text}` }, ...rest],
@@ -9075,7 +9102,7 @@ export class ToolHandler {
     lines.push(
       `**Index built with:** ${indexBuildLabel}`,
       `**Running CodeGraph:** ${formatRunningVersion()}`,
-      `**Re-index recommended:** ${reindexRecommended ? 'yes — the user can run `codegraph index`' : 'no'}`,
+      `**Re-index recommended:** ${reindexRecommended ? reindexAdvice(rebuildBlockerFor(cg.getProjectRoot())) : 'no'}`,
     );
 
     // Effective journal mode. 'wal' ⇒ concurrent reads never block on a writer;

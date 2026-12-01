@@ -261,6 +261,23 @@ export function assertNoRebuild(root: string): void {
   if (isRebuildInProgress(root)) throw new RebuildInProgressError();
 }
 
+/**
+ * The live writer that would make `codegraph index` refuse to run right now,
+ * or null. The rebuild stops a shared daemon and takes its place, but it never
+ * stops a direct-mode server (`CODEGRAPH_NO_DAEMON=1`) or a launcher serving
+ * in-process because the daemon was unreachable (`fallback`): it fails with
+ * {@link writerLockHeldMessage} until that process exits. The holder may be
+ * the calling process itself.
+ */
+export function writerBlockingRebuild(root: string): WriterLockInfo | null {
+  const lock = readWriterLock(root);
+  if (!lock || lock.pid <= 0) return null;
+  // A daemon is stopped by the rebuild; 'rebuild', 'cleanup' and 'handover'
+  // are short-lived holders, not a server that stays.
+  if (lock.mode !== 'direct' && lock.mode !== 'fallback') return null;
+  return lock.pid === process.pid || isProcessAlive(lock.pid) ? lock : null;
+}
+
 /** Whether another live process holds the project's rebuild lock (`codegraph index`). */
 export function isRebuildInProgress(root: string): boolean {
   const lock = readWriterLock(root, 'rebuild.pid');
