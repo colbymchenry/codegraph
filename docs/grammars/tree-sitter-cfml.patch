@@ -1,0 +1,38 @@
+diff --git a/cfquery/src/scanner.c b/cfquery/src/scanner.c
+index 7963816..aac9f66 100644
+--- a/cfquery/src/scanner.c
++++ b/cfquery/src/scanner.c
+@@ -6,7 +6,16 @@ void *tree_sitter_cfquery_external_scanner_create() {
+ }
+ 
+ bool tree_sitter_cfquery_external_scanner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols) {
+-    return external_scanner_scan(payload, lexer, valid_symbols, CF_ELSE_TAG_NAME + 1, true);
++    if (!external_scanner_scan(payload, lexer, valid_symbols, CF_ELSE_TAG_NAME + 1, true)) {
++        return false;
++    }
++    // The cfquery grammar has only the external tokens up to CF_OUTPUT_START_TAG_NAME, but the
++    // shared tag scanner also returns the cfml grammar's own tokens (<cfscript>, <cfquery>,
++    // <cffunction>, <cfsavecontent>, <cfxml>, <cfcomponent>, </cfcomponent>, </#expr#>, ...).
++    // Such a symbol indexes past this grammar's external symbol map. Refuse it: the runtime
++    // restores the scanner's state before its next call, so whatever this scan pushed onto the
++    // tag stacks is dropped with it.
++    return lexer->result_symbol <= CF_OUTPUT_START_TAG_NAME;
+ }
+ 
+ unsigned tree_sitter_cfquery_external_scanner_serialize(void *payload, char *buffer) {
+diff --git a/cfscript/src/scanner.c b/cfscript/src/scanner.c
+index a922266..55a4546 100644
+--- a/cfscript/src/scanner.c
++++ b/cfscript/src/scanner.c
+@@ -376,6 +376,11 @@ static bool scan_query_text(TSLexer *lexer) {
+     bool at_newline = false;
+ 
+     while (lexer->lookahead != '"') {
++        // advance() does not move at the end of the input: without a closing quote there is
++        // no query text, so let the parser read the string some other way.
++        if (lexer->eof(lexer)) {
++            return false;
++        }
+         bool is_wspace = iswspace(lexer->lookahead);
+         if (lexer->lookahead == '\n') {
+             at_newline = true;
