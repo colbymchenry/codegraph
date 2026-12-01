@@ -1553,6 +1553,12 @@ export class ReferenceResolver {
       }
     }
     const colonIdx = name.indexOf('::');
+    // `> 0`, not `>= 0`: a name that STARTS with `::` names the global scope
+    // (`::ns::proc`), and the languages that write one (`tcl`, C/C++) reach the
+    // filter with the separator already stripped — see the `existenceName`
+    // gate in `resolveOneInner`. Widening this to `>= 0` instead would let a
+    // root-qualified name past the pre-filter for EVERY language (Ruby's
+    // `::Foo` included), which nothing here measures.
     if (colonIdx > 0) {
       const receiver = name.substring(0, colonIdx);
       const member = name.substring(colonIdx + 2);
@@ -2053,7 +2059,15 @@ export class ReferenceResolver {
     if (ref.language === 'erlang') existenceName = existenceName.replace(/\/\d{1,3}$/, '');
     // A C or C++ name written from the global scope (`::_pbi::PrivateAccess::
     // GenerateParseTable`, `::memset`) exists when the name under the `::` does.
-    if ((ref.language === 'cpp' || ref.language === 'c') && existenceName.startsWith('::')) {
+    // Tcl's absolute command names are written the same way (`::utils::log`,
+    // `::close`), and every Tcl proc is registered at the root of its
+    // namespace, so the same strip answers both. Gated to those three
+    // languages: the ref keeps its `::` for the matcher, and no other language
+    // gains a way past the pre-filter it did not have (#2445 for C/C++).
+    if (
+      (ref.language === 'cpp' || ref.language === 'c' || ref.language === 'tcl') &&
+      existenceName.startsWith('::')
+    ) {
       existenceName = existenceName.slice(2);
     }
     const tPre = this.profileStages ? process.hrtime.bigint() : 0n;

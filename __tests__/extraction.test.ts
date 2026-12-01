@@ -14609,3 +14609,256 @@ describe('C++ COM interface declarations (#1519)', () => {
     expect(Buffer.byteLength(expected)).toBe(Buffer.byteLength(source));
   });
 });
+
+describe('Tcl Extraction', () => {
+  describe('Language detection', () => {
+    it('should detect Tcl files', () => {
+      expect(detectLanguage('main.tcl')).toBe('tcl');
+      expect(detectLanguage('pkgIndex.tcl')).toBe('tcl');
+      expect(detectLanguage('module.tm')).toBe('tcl');
+    });
+
+    it('should report Tcl as supported', () => {
+      expect(isLanguageSupported('tcl')).toBe(true);
+      expect(getSupportedLanguages()).toContain('tcl');
+    });
+  });
+
+  describe('Function extraction', () => {
+    it('should extract top-level procs as functions', () => {
+      const code = `
+proc main {argv} {
+    helper_process $argv
+    return 0
+}
+
+proc helper_process {data} {
+    puts "processing $data"
+}
+`;
+      const result = extractFromSource('main.tcl', code);
+      const funcs = result.nodes.filter((n) => n.kind === 'function').map((n) => n.name);
+      expect(funcs).toContain('main');
+      expect(funcs).toContain('helper_process');
+      const main = result.nodes.find((n) => n.name === 'main');
+      expect(main?.language).toBe('tcl');
+      expect(main?.signature).toBe('{argv}');
+    });
+
+    it('should qualify procs inside a namespace eval as methods', () => {
+      const code = `
+namespace eval ::utils {
+    proc log {msg} {
+        puts $msg
+    }
+    proc incr_counter {} {
+        return 1
+    }
+}
+`;
+      const result = extractFromSource('main.tcl', code);
+      const methods = result.nodes.filter((n) => n.kind === 'method');
+      const log = methods.find((m) => m.name === 'log');
+      expect(log?.qualifiedName).toBe('::utils::log');
+      const incr = methods.find((m) => m.name === 'incr_counter');
+      expect(incr?.qualifiedName).toBe('::utils::incr_counter');
+    });
+  });
+
+  describe('Import extraction', () => {
+    it('should emit import nodes for source and package require', () => {
+      const code = `
+source compat.tcl
+package require Tk
+`;
+      const result = extractFromSource('main.tcl', code);
+      const imports = result.nodes.filter((n) => n.kind === 'import').map((n) => n.name);
+      expect(imports).toContain('compat.tcl');
+      expect(imports).toContain('Tk');
+    });
+  });
+
+  describe('Call and builtin filtering', () => {
+    it('should mint call refs for user procs but claim builtins', () => {
+      const code = `
+proc helper_process {data} {
+    puts "processing $data"
+    return 1
+}
+
+proc main {argv} {
+    helper_process $argv
+    ::utils::log "go"
+    return 0
+}
+`;
+      const result = extractFromSource('main.tcl', code);
+      const callRefs = result.unresolvedReferences.filter((r) => r.referenceKind === 'calls').map((r) => r.referenceName);
+      expect(callRefs).toContain('helper_process');
+      expect(callRefs).toContain('::utils::log');
+      expect(callRefs).not.toContain('puts');
+      expect(callRefs).not.toContain('return');
+    });
+
+    it('should claim absolute builtin invocations (::puts, ::set)', () => {
+      const code = `
+::set x 1
+::puts "hi"
+::utils::log "go"
+`;
+      const result = extractFromSource('main.tcl', code);
+      const callRefs = result.unresolvedReferences.filter((r) => r.referenceKind === 'calls').map((r) => r.referenceName);
+      expect(callRefs).not.toContain('::set');
+      expect(callRefs).not.toContain('::puts');
+      expect(callRefs).toContain('::utils::log');
+    });
+
+    it('should not mint call refs for dynamic command names', () => {
+      const code = `
+set handler ::utils::log
+$handler "go"
+0 1
+[$obj method] arg
+`;
+      const result = extractFromSource('main.tcl', code);
+      const callRefs = result.unresolvedReferences.filter((r) => r.referenceKind === 'calls').map((r) => r.referenceName);
+      expect(callRefs).not.toContain('$handler');
+      expect(callRefs).not.toContain('0');
+      expect(callRefs).not.toContain('$obj');
+    });
+
+    it('should claim TclOO class commands instead of minting call refs', () => {
+      // A class body is one braced word, so its `method`/`constructor` commands
+      // never become nodes — but each is a `command` node on the way in, and an
+      // unclaimed one made every project with a TclOO class look like it called
+      // something named `method`.
+      const code = `
+oo::class create Foo {
+    method bar {} { return 1 }
+    constructor {} { }
+}
+`;
+      const result = extractFromSource('main.tcl', code);
+      const callRefs = result.unresolvedReferences.filter((r) => r.referenceKind === 'calls').map((r) => r.referenceName);
+      expect(callRefs).not.toContain('oo::class');
+      expect(callRefs).not.toContain('method');
+      expect(callRefs).not.toContain('constructor');
+    });
+  });
+
+  describe('Namespace qualification', () => {
+    it('should qualify a proc by its own absolute path', () => {
+      // `proc ::a::b::f` and `namespace eval ::a { namespace eval ::b { proc f
+      // … } }` are the same proc, so both are `f` at `::a::b::f`; before this,
+      // the first was a function named `::a::b::f` that no call could reach.
+      const code = `
+proc ::abs::f {} { return 1 }
+`;
+      const result = extractFromSource('main.tcl', code);
+      const f = result.nodes.find((n) => n.kind === 'method' || n.kind === 'function');
+      expect(f?.name).toBe('f');
+      expect(f?.qualifiedName).toBe('::abs::f');
+    });
+
+    it('should compose every enclosing namespace, however each level is spelled', () => {
+      // `namespace eval utils` is the root namespace `::utils` — a call writes
+      // the absolute path — and a nested level is cumulative, not the nearest
+      // name alone.
+      const code = `
+namespace eval utils {
+    proc ping {} { return 1 }
+}
+
+namespace eval ::a {
+    namespace eval ::b {
+        proc x {} { return 2 }
+    }
+}
+`;
+      const result = extractFromSource('main.tcl', code);
+      const byName = (name: string) => result.nodes.find((n) => n.name === name);
+      expect(byName('ping')?.qualifiedName).toBe('::utils::ping');
+      expect(byName('x')?.qualifiedName).toBe('::a::b::x');
+    });
+
+    it('should not qualify a proc by a `namespace` command that evaluates nothing', () => {
+      // `namespace export …` is the same node type; it must not become a receiver.
+      const code = `
+namespace export log
+proc log {msg} { puts $msg }
+`;
+      const result = extractFromSource('main.tcl', code);
+      const log = result.nodes.find((n) => n.name === 'log');
+      expect(log?.kind).toBe('function');
+      expect(log?.qualifiedName).toBe('log');
+    });
+  });
+
+  describe('Assignments and separators', () => {
+    it('should extract `set` assignments and skip a bare read', () => {
+      const code = `
+set x 1
+set y [expr {$x + 1}]
+set z 3
+proc read_one {} { set z }
+`;
+      const result = extractFromSource('main.tcl', code);
+      const variables = result.nodes.filter((n) => n.kind === 'variable').map((n) => n.name);
+      // File-scope assignments only — the `set z` read inside the proc is a
+      // read, and a proc-local assignment is not a file symbol.
+      expect(variables).toEqual(['x', 'y', 'z']);
+    });
+
+    it('should read a `;`-separated command and a CRLF line', () => {
+      // The vendored grammar carries a one-line scanner patch for exactly this
+      // (`;` glued to a word is a terminator, not word continuation) — see
+      // docs/grammars/tree-sitter-tcl.md. Both separators are everyday Tcl.
+      const semicolons = extractFromSource('a.tcl', 'set a 1;set b 2\nproc f {} { return 1 }\n');
+      expect(semicolons.errors).toEqual([]);
+      expect(semicolons.nodes.filter((n) => n.kind === 'variable').map((n) => n.name)).toEqual(['a', 'b']);
+
+      const crlf = extractFromSource('b.tcl', 'set a 1\r\nproc f {} { return 1 }\r\n');
+      expect(crlf.errors).toEqual([]);
+      expect(crlf.nodes.filter((n) => n.kind === 'function').map((n) => n.name)).toEqual(['f']);
+    });
+
+    it('should keep the definitions around a command the grammar cannot read', () => {
+      // `$arr(key)` (array-element substitution) is still an ERROR in the
+      // upstream grammar, so that command yields nothing — but it must not take
+      // the file's procs with it. Fixed upstream, then the wasm is rebuilt; the
+      // gap and its measured size are in docs/grammars/tree-sitter-tcl.md.
+      const code = `
+proc before {} {
+    puts $colors(-frame)
+    return 1
+}
+proc after {} { return 2 }
+`;
+      const result = extractFromSource('main.tcl', code);
+      const funcs = result.nodes.filter((n) => n.kind === 'function').map((n) => n.name);
+      expect(funcs).toEqual(['before', 'after']);
+    });
+  });
+
+  describe('Commands inside a function body', () => {
+    it('should import a `source` written inside a proc body, and not call it', () => {
+      // `bodyWalkerUsesVisitNode`: the body walker used to dispatch `callTypes`
+      // straight to a call, so a `source`/builtin inside a body still minted a
+      // call edge the top level claimed.
+      const code = `
+proc load_compat {} {
+    source compat.tcl
+    puts hi
+}
+`;
+      const result = extractFromSource('main.tcl', code);
+      const calls = result.unresolvedReferences.filter((r) => r.referenceKind === 'calls').map((r) => r.referenceName);
+      const imports = result.unresolvedReferences.filter((r) => r.referenceKind === 'imports').map((r) => r.referenceName);
+      expect(imports).toContain('compat.tcl');
+      expect(calls).not.toContain('source');
+      expect(calls).not.toContain('compat.tcl');
+      expect(calls).not.toContain('puts');
+    });
+  });
+});
+
