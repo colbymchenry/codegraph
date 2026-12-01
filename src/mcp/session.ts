@@ -119,8 +119,48 @@ export function toolsForClient(defs: ToolDefinition[], clientName: string | unde
   }));
 }
 
-/** MCP Protocol Version (latest the server claims). */
-export const PROTOCOL_VERSION = '2024-11-05';
+/** Version negotiated by the legacy initialize handshake. */
+export const LEGACY_PROTOCOL_VERSION = '2024-11-05';
+const PROTOCOL_VERSION_2026_07_28 = '2026-07-28';
+const SUPPORTED_VERSIONS = [PROTOCOL_VERSION_2026_07_28, LEGACY_PROTOCOL_VERSION];
+const PROTOCOL_KEY = 'io.modelcontextprotocol/protocolVersion';
+const CAPABILITIES_KEY = 'io.modelcontextprotocol/clientCapabilities';
+const CLIENT_KEY = 'io.modelcontextprotocol/clientInfo';
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+type ModernRequest = { clientInfo?: ClientInfo };
+
+/** No modern markers means a legacy message, including pre-initialize probes. */
+export function modernRequest(params: unknown): ModernRequest | { error: { code: number; message: string; data?: unknown } } | null {
+  const meta = record(record(params)?._meta);
+  if (!meta || !(PROTOCOL_KEY in meta || CAPABILITIES_KEY in meta || CLIENT_KEY in meta)) return null;
+  const version = meta[PROTOCOL_KEY];
+  if (typeof version === 'string' && version !== PROTOCOL_VERSION_2026_07_28) {
+    return { error: { code: -32022, message: 'Unsupported protocol version', data: { requested: version, supported: SUPPORTED_VERSIONS } } } as const;
+  }
+  const client = record(meta[CLIENT_KEY]);
+  if (typeof version !== 'string' || !record(meta[CAPABILITIES_KEY]) ||
+      (CLIENT_KEY in meta && (typeof client?.name !== 'string' || typeof client?.version !== 'string'))) {
+    return { error: { code: ErrorCodes.InvalidParams, message: 'Invalid MCP request metadata' } } as const;
+  }
+  return { clientInfo: client ? { name: client.name as string, version: client.version as string } : undefined };
+}
+
+export function modernResult(result: object, cacheable = false) {
+  return {
+    ...result,
+    resultType: 'complete',
+    _meta: { 'io.modelcontextprotocol/serverInfo': SERVER_INFO },
+    ...(cacheable ? { ttlMs: 0, cacheScope: 'private' } : {}),
+  };
+}
+
+export function discoverResult(instructions: string) {
+  return modernResult({ supportedVersions: SUPPORTED_VERSIONS, capabilities: { tools: {} }, instructions }, true);
+}
 
 /** The invalid-params message for {@link toolCallArguments}' null. */
 export const TOOL_ARGUMENTS_NOT_OBJECT = 'Tool arguments must be an object';
@@ -247,37 +287,58 @@ export class MCPSession {
 
   private async handleMessage(message: JsonRpcRequest | JsonRpcNotification): Promise<void> {
     const isRequest = 'id' in message;
+    const modern = isRequest ? modernRequest(message.params) : null;
+    if (modern && 'error' in modern) {
+      const { code, message: reason, data } = modern.error;
+      if (isRequest) this.transport.sendError(message.id, code, reason, data);
+      return;
+    }
+    const reply = (result: object, cacheable = false): void => {
+      if (isRequest) this.transport.sendResult(message.id, modern ? modernResult(result, cacheable) : result);
+    };
     switch (message.method) {
+      case 'server/discover':
+        if (isRequest && modern) {
+          const indexed = this.engine.hasDefaultCodeGraph();
+          this.transport.sendResult(message.id, discoverResult(instructionsForClient(
+            indexed ? SERVER_INSTRUCTIONS : SERVER_INSTRUCTIONS_NO_ROOT_INDEX, modern.clientInfo?.name,
+          )));
+        } else if (isRequest) {
+          this.transport.sendError(message.id, ErrorCodes.MethodNotFound, 'Method not found: server/discover');
+        }
+        break;
       case 'initialize':
-        if (isRequest) await this.handleInitialize(message as JsonRpcRequest);
+        if (isRequest && modern) {
+          this.transport.sendError(message.id, ErrorCodes.MethodNotFound, 'Method not found: initialize');
+        } else if (isRequest) await this.handleInitialize(message);
         break;
       case 'initialized':
         // Notification that client has finished initialization — no action needed.
         break;
       case 'tools/list':
-        if (isRequest) await this.handleToolsList(message as JsonRpcRequest);
+        if (isRequest) await this.handleToolsList(message, modern);
         break;
       case 'tools/call':
-        if (isRequest) await this.handleToolsCall(message as JsonRpcRequest);
+        if (isRequest) await this.handleToolsCall(message, modern);
         break;
       case PROMPT_EXPLORE_METHOD:
         if (isRequest) await this.handlePromptExplore(message as JsonRpcRequest);
         break;
       case 'ping':
-        if (isRequest) this.transport.sendResult((message as JsonRpcRequest).id, {});
+        reply({});
         break;
       case 'resources/list':
         // We expose no MCP resources, but some clients (opencode, Codex) probe
         // for them on connect; reply with an empty list instead of a
         // MethodNotFound error that surfaces as a scary `-32601` log line. (#621)
-        if (isRequest) this.transport.sendResult((message as JsonRpcRequest).id, { resources: [] });
+        reply({ resources: [] }, true);
         break;
       case 'resources/templates/list':
-        if (isRequest) this.transport.sendResult((message as JsonRpcRequest).id, { resourceTemplates: [] });
+        reply({ resourceTemplates: [] }, true);
         break;
       case 'prompts/list':
         // Likewise — no prompts exposed, but answer the probe cleanly. (#621)
-        if (isRequest) this.transport.sendResult((message as JsonRpcRequest).id, { prompts: [] });
+        reply({ prompts: [] }, true);
         break;
       default:
         if (isRequest) {
@@ -341,7 +402,7 @@ export class MCPSession {
 
     // Respond to the handshake BEFORE doing any heavy init — see issue #172.
     this.transport.sendResult(request.id, {
-      protocolVersion: PROTOCOL_VERSION,
+      protocolVersion: LEGACY_PROTOCOL_VERSION,
       capabilities: { tools: {} },
       serverInfo: SERVER_INFO,
       instructions: instructionsForClient(indexed ? SERVER_INSTRUCTIONS : SERVER_INSTRUCTIONS_NO_ROOT_INDEX, this.clientInfo?.name),
@@ -355,8 +416,8 @@ export class MCPSession {
     }
   }
 
-  private async handleToolsList(request: JsonRpcRequest): Promise<void> {
-    await this.retryInitIfNeeded();
+  private async handleToolsList(request: JsonRpcRequest, modern: ModernRequest | null): Promise<void> {
+    if (!modern) await this.retryInitIfNeeded();
     // Always expose the tools — even when the server root has no index. Gating
     // availability on whether `./` is indexed (the old behavior) breaks the
     // monorepo case where only sub-projects carry a `.codegraph/` (the agent
@@ -369,12 +430,11 @@ export class MCPSession {
     // teach the agent to abandon codegraph. `getTools()` returns the default
     // surface even before a project is open. The handler is shared by every
     // client of a daemon; `toolsForClient` copies what it changes (#1267).
-    this.transport.sendResult(request.id, {
-      tools: toolsForClient(this.engine.getToolHandler().getTools(), this.clientInfo?.name),
-    });
+    const result = { tools: toolsForClient(this.engine.getToolHandler().getTools(), (modern ? modern.clientInfo : this.clientInfo)?.name) };
+    this.transport.sendResult(request.id, modern ? modernResult(result, true) : result);
   }
 
-  private async handleToolsCall(request: JsonRpcRequest): Promise<void> {
+  private async handleToolsCall(request: JsonRpcRequest, modern: ModernRequest | null): Promise<void> {
     const params = request.params as {
       name: string;
       arguments?: Record<string, unknown>;
@@ -407,20 +467,26 @@ export class MCPSession {
     // covers this call from its start (#3250). Optional: an engine stand-in
     // that predates the hook still serves calls.
     this.engine.noteToolCall?.();
-    await this.retryInitIfNeeded();
+    if (modern) {
+      // Modern requests do not inherit roots or the client's previous tool calls.
+      const root = this.explicitProjectPath ?? process.cwd();
+      await this.engine.ensureInitialized(root);
+    } else {
+      await this.retryInitIfNeeded();
+    }
 
     if (process.env.CODEGRAPH_MCP_DEBUG) process.stderr.write(`[mcp-debug] toolsCall ${toolName} id=${String(request.id)} dispatch\n`);
     const result = await this.engine.getToolHandler().execute(
       toolName,
       toolArgs,
-      this.exploreSession,
-      this.indexVersionWarnings,
+      modern ? undefined : this.exploreSession,
+      modern ? undefined : this.indexVersionWarnings,
     );
     if (process.env.CODEGRAPH_MCP_DEBUG) process.stderr.write(`[mcp-debug] toolsCall ${toolName} id=${String(request.id)} done\n`);
-    this.transport.sendResult(request.id, result);
+    this.transport.sendResult(request.id, modern ? modernResult(result) : result);
     // After the reply is on the wire — telemetry must never delay a tool
     // response (in-memory increment only; see src/telemetry).
-    getTelemetry().recordUsage('mcp_tool', toolName, !result.isError, this.clientInfo);
+    getTelemetry().recordUsage('mcp_tool', toolName, !result.isError, modern ? modern.clientInfo : this.clientInfo);
   }
 
   private async handlePromptExplore(request: JsonRpcRequest): Promise<void> {

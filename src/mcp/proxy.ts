@@ -30,7 +30,10 @@ import { armStartupHandshakeTimeout } from './startup-handshake';
 import { treatStdinFailureAsShutdown } from './stdin-teardown';
 import { treatStdoutFailureAsShutdown } from './stdout-teardown';
 import { CodeGraphPackageVersion, isOlderRelease } from './version';
-import { SERVER_INFO, PROTOCOL_VERSION, instructionsForClient, toolsForClient, toolCallArguments, TOOL_ARGUMENTS_NOT_OBJECT } from './session';
+import {
+  SERVER_INFO, LEGACY_PROTOCOL_VERSION, instructionsForClient, toolsForClient, toolCallArguments,
+  TOOL_ARGUMENTS_NOT_OBJECT, discoverResult, modernRequest, modernResult,
+} from './session';
 import { SERVER_INSTRUCTIONS } from './server-instructions';
 import { getStaticTools } from './tools';
 import { ErrorCodes } from './transport';
@@ -398,10 +401,17 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
         return;
       }
       try {
+        const modern = modernRequest(msg.params);
+        if (modern && 'error' in modern) {
+          writeClient({ jsonrpc: '2.0', id, error: modern.error });
+          return;
+        }
         const local = await ensureEngine();
-        const result = await local.getToolHandler().execute(params.name, args, exploreSession, indexVersionWarnings);
-        writeClient({ jsonrpc: '2.0', id, result });
-        getTelemetry().recordUsage('mcp_tool', params.name, !result.isError, clientInfo);
+        const result = await local.getToolHandler().execute(
+          params.name, args, modern ? undefined : exploreSession, modern ? undefined : indexVersionWarnings,
+        );
+        writeClient({ jsonrpc: '2.0', id, result: modern ? modernResult(result) : result });
+        getTelemetry().recordUsage('mcp_tool', params.name, !result.isError, modern ? modern.clientInfo : clientInfo);
       } catch (err) {
         writeClient({ jsonrpc: '2.0', id, error: { code: -32603, message: err instanceof Error ? err.message : String(err) } });
       }
@@ -441,6 +451,18 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
       stdinBuf = stdinBuf.slice(idx + 1);
       if (!line) continue;
       let msg: JsonRpc; try { msg = JSON.parse(line) as JsonRpc; } catch { routeToDaemon(line); continue; }
+      const modern = msg.id !== undefined ? modernRequest(msg.params) : null;
+      if (modern && 'error' in modern) {
+        writeClient({ jsonrpc: '2.0', id: msg.id, error: modern.error });
+        continue;
+      }
+      if (modern && msg.method === 'initialize') {
+        writeClient({ jsonrpc: '2.0', id: msg.id, error: { code: ErrorCodes.MethodNotFound, message: 'Method not found: initialize' } });
+        continue;
+      }
+      const reply = (result: object, cacheable = false): void => {
+        if (msg.id !== undefined) writeClient({ jsonrpc: '2.0', id: msg.id, result: modern ? modernResult(result, cacheable) : result });
+      };
       if (msg.method === 'initialize') {
         clientInitId = msg.id;
         clientInitLine = line;
@@ -451,24 +473,26 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
             version: typeof initParams.clientInfo.version === 'string' ? initParams.clientInfo.version : undefined,
           };
         }
-        writeClient({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions: instructionsForClient(SERVER_INSTRUCTIONS, clientInfo?.name) } });
+        writeClient({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: LEGACY_PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions: instructionsForClient(SERVER_INSTRUCTIONS, clientInfo?.name) } });
         routeToDaemon(line); // prime the daemon so it resolves the project (its reply is suppressed below)
       } else if (msg.method === 'tools/list') {
-        writeClient({ jsonrpc: '2.0', id: msg.id, result: { tools: toolsForClient(getStaticTools(), clientInfo?.name) } });
+        reply({ tools: toolsForClient(getStaticTools(), (modern ? modern.clientInfo : clientInfo)?.name) }, true);
       } else if (msg.method === 'resources/list') {
-        // No resources exposed — answer the probe locally so it never reaches
-        // the daemon as an unhandled method and logs `-32601`. (#621)
-        writeClient({ jsonrpc: '2.0', id: msg.id, result: { resources: [] } });
+        // Keep answering capability probes locally (#621).
+        reply({ resources: [] }, true);
       } else if (msg.method === 'resources/templates/list') {
-        writeClient({ jsonrpc: '2.0', id: msg.id, result: { resourceTemplates: [] } });
+        reply({ resourceTemplates: [] }, true);
       } else if (msg.method === 'prompts/list') {
-        writeClient({ jsonrpc: '2.0', id: msg.id, result: { prompts: [] } });
+        reply({ prompts: [] }, true);
+      } else if (msg.method === 'ping' && modern) {
+        reply({});
       } else if (msg.method === 'server/discover' && msg.id !== undefined) {
-        // Newer clients (Antigravity 2.5) probe this before `initialize` and wait
-        // for the answer. We don't implement it; Method-not-found is what sends
-        // them on to `initialize`. Answer locally — forwarded, it waited on the
-        // daemon connection and was lost if the client closed stdin first. (#2084)
-        writeClient({ jsonrpc: '2.0', id: msg.id, error: { code: ErrorCodes.MethodNotFound, message: 'Method not found: server/discover' } });
+        // Reply without waiting for the daemon, including for legacy probes (#2084).
+        if (modern) {
+          writeClient({ jsonrpc: '2.0', id: msg.id, result: discoverResult(instructionsForClient(SERVER_INSTRUCTIONS, modern.clientInfo?.name)) });
+        } else {
+          writeClient({ jsonrpc: '2.0', id: msg.id, error: { code: ErrorCodes.MethodNotFound, message: 'Method not found: server/discover' } });
+        }
       } else {
         routeToDaemon(line);
       }
