@@ -95,4 +95,8 @@ states, 376 node kinds and 33 fields (cfquery), with every next-state row and lo
 | `tree-sitter-cfscript.wasm` | `7f1201dd7ad2ce35ed448a7c38714f97ab9c53d5f2a28d826e6b45011baa752a` |
 | `tree-sitter-cfquery.wasm` | `e1877795ac0c35f2ef82202c54439788264e0d171b655c183a7fae9d3febfe5a` |
 
+The source hashes are of the files with LF line endings, as upstream's git objects have them. On
+Windows a checkout or a `git apply` with `core.autocrlf` on writes CRLF and the hashes differ
+(the built wasm does not): use `git -c core.autocrlf=false` to reproduce them.
+
 A native build of these grammars must compile the same scanner bytes.
