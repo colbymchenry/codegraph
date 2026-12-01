@@ -135,6 +135,18 @@ itself, one pins the default (a clean environment never calls the kernel for Pas
    2,000 links in one expression still extracts; from about 3,000 it defers (it did from about
    6,500 when only the arena counted), and the wasm path then gives the same result. Real code
    is orders of magnitude below the budget (64 MiB plus 32 bytes per source byte).
+   Review round 2 charged the other strings the walk holds whose size is not bounded by their
+   own text, each before it is made, with the loop that makes them left once the budget is
+   passed: the `uses` clause each unit holds as its signature (`extract_uses`; a copy per unit,
+   so 20,000 units held about 5 GB before the file deferred at `emit`), qualified names, which
+   hold their ancestors' names (`create_node`, which makes no node past the budget; a type of a
+   50 KB name with 20,000 members held 1.2 GB), and a parameter or local group's type held per
+   name (`routine_params`, `declare_local`; these never reach the arena, so 20,000 names of a
+   50 KB type extracted holding 1 to 2 GB, where the reference itself fails on the parameter
+   case with "Invalid string length"). A uses clause or a type's members charged this way end
+   up in the arena, so on their own they defer only a file whose arena already passed the
+   budget; the parameter and local charges can defer a file whose arena did not, which only
+   such a file reaches (no file of the parity sweeps changed outcome).
 
 ## What a clean Pascal file reaches (`tools/reach.mjs` over the 2,535 clean files)
 

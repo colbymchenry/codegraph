@@ -401,7 +401,12 @@ pub struct Walker<'t> {
     /// to: a chain of N links names the rest of the chain at every link, so
     /// its names grow with N squared. Charged as they are built, the walk is
     /// cut short (and the file deferred) when they pass the budget, instead
-    /// of when `emit` puts them in the arena after the whole walk.
+    /// of when `emit` puts them in the arena after the whole walk. The other
+    /// strings held for the walk whose size is not bounded by their own text
+    /// are charged the same way: qualified names (`create_node`), a `uses`
+    /// clause copied to each unit (`extract_uses`), a parameter group's type
+    /// copied to each name (`routine_params`) and a local group's
+    /// (`declare_local`).
     name_bytes: usize,
     name_budget: usize,
     file_path: &'t str,
@@ -701,9 +706,31 @@ impl<'t> Walker<'t> {
         self.refs.push(r);
     }
 
-    /// createNode.
+    /// createNode. A qualified name holds its ancestors' names, which are not
+    /// in the node's own text: a type of a long name and N members holds that
+    /// name N times until `emit`. So the name is charged (counted before it is
+    /// built), and past the budget no node is made: the walk is being cut
+    /// short, and loops over members with no `stack_guard!()` of their own (an
+    /// enum's values) stop holding more.
     fn create_node(&mut self, kind: &'static str, name: &str, node: Node<'t>, extra: Extra, sib: Option<Node<'t>>) -> Option<usize> {
         if name.is_empty() {
+            return None;
+        }
+        let qn_len = match &extra.qualified_name {
+            Some(q) => q.len(),
+            None => {
+                let mut len = name.len();
+                for &row in &self.stack {
+                    let n = &self.nodes[row];
+                    if n.kind != "file" {
+                        len += n.name.len() + 2;
+                    }
+                }
+                len
+            }
+        };
+        self.charge_names(qn_len);
+        if self.name_bytes > self.name_budget {
             return None;
         }
         let start_line = self.line_of(node);
@@ -1228,13 +1255,23 @@ impl<'t> Walker<'t> {
         }
     }
 
-    /// extractPascalUses.
+    /// extractPascalUses. Every unit's node holds the whole clause as its
+    /// signature, a copy each (the reference shares one string), so a clause
+    /// of N units holds N times the clause until `emit`: each copy is charged
+    /// before it is made, and past the budget the loop (which has no
+    /// `stack_guard!()` of its own) stops copying.
     fn extract_uses(&mut self, node: Node<'t>) {
         let import_text = util::js_trim(self.text(node)).to_string();
         let kids = self.named_kids(node);
         for c in kids.iter() {
             if c.kind() == "moduleName" {
                 let unit = self.text(*c).to_string();
+                if !unit.is_empty() {
+                    self.charge_names(import_text.len());
+                }
+                if self.name_bytes > self.name_budget {
+                    break;
+                }
                 let extra = Extra { signature: Some(import_text.clone()), ..Extra::default() };
                 self.create_node("import", &unit, *c, extra, None);
                 let from = self.top();
@@ -1305,7 +1342,11 @@ impl<'t> Walker<'t> {
 
     // --- the routine index (#3453) ------------------------------------------------------
 
-    /// pascalRoutineParams.
+    /// pascalRoutineParams. One string per parameter name, each holding its
+    /// group's type: `P(a0, …, aN: T)` holds T N times (and the candidate's
+    /// signature joins them again), for the whole walk. Each is charged before
+    /// it is made, and past the budget the list stops (the walk is being cut
+    /// short, so its length no longer matters).
     fn routine_params(&mut self, header: Node<'t>) -> Vec<String> {
         let mut out = Vec::new();
         let Some(args) = header.child_by_field_name("args") else {
@@ -1325,10 +1366,17 @@ impl<'t> Walker<'t> {
             let ty = self.type_tokens(arg.child_by_field_name("type"));
             for c in kids.iter() {
                 if c.kind() == "identifier" {
+                    self.charge_names(modifier.len() + 1 + ty.len());
+                    if self.name_bytes > self.name_budget {
+                        break;
+                    }
                     out.push(format!("{modifier}:{ty}"));
                 }
             }
             self.recycle(kids);
+            if self.name_bytes > self.name_budget {
+                break;
+            }
         }
         self.recycle(args_kids);
         out
@@ -1749,13 +1797,19 @@ impl<'t> Walker<'t> {
         names
     }
 
-    /// declarePascalLocal.
+    /// declarePascalLocal. Every name of `var a0, …, aN: T` holds its own copy
+    /// of T in the scope table, for the routine's walk: each copy is charged
+    /// before it is made, and past the budget the names stop.
     fn declare_local(&mut self, names: &mut HashMap<String, Option<String>>, decl: Node<'t>) {
         let t = self.first_named2(decl, "type", "typeref");
         let ty = self.local_type_name(t);
         let kids = self.named_kids(decl);
         for &c in kids.iter() {
             if c.kind() == "identifier" {
+                self.charge_names(ty.as_ref().map_or(0, |t| t.len()));
+                if self.name_bytes > self.name_budget {
+                    break;
+                }
                 names.insert(self.text(c).to_lowercase(), ty.clone());
             }
         }
@@ -2835,5 +2889,61 @@ mod tests {
         assert!(err.contains("arena budget"), "{err}");
         let full = crate::stack::run_guarded(src.len(), || extract("C.pas", &src, None));
         assert!(full.is_ok(), "the same file under the real budget extracts");
+    }
+
+    /// The walker's own result under `budget` (whether the walk itself stopped,
+    /// before `emit`), and the guarded result.
+    fn walk_under_budget(budget: usize, src: &str) -> (Result<(), String>, Result<(), String>) {
+        let mut inner = Ok(());
+        let outer = crate::stack::run_guarded_with_arena_budget(budget, || {
+            let r = extract("U.pas", src, None);
+            inner = r.as_ref().map(|_| ()).map_err(|e| e.clone());
+            r
+        });
+        (inner, outer.map(|_| ()))
+    }
+
+    /// Strings held for the walk that are not bounded by their own text: past
+    /// the budget the walk itself stops and defers (before the fix the walk
+    /// built them all and only `emit` deferred, or, for the strings that never
+    /// reach the arena, the file extracted with all of them held).
+    fn assert_defers_early(what: &str, src: &str) {
+        let (inner, outer) = walk_under_budget(16 << 10, src);
+        assert_eq!(inner.err().as_deref(), Some("defer: the walk passed its arena budget"), "{what}: the walk must stop");
+        let err = outer.err().unwrap_or_else(|| panic!("{what}: must defer"));
+        assert!(err.contains("arena budget"), "{what}: {err}");
+        let full = crate::stack::run_guarded(src.len(), || extract("U.pas", src, None));
+        assert!(full.is_ok(), "{what}: the same file under the real budget extracts: {:?}", full.err());
+    }
+
+    /// Each unit of a `uses` clause holds the whole clause as its signature.
+    #[test]
+    fn a_long_uses_clause_defers_on_the_arena_budget() {
+        let mut src = String::from("unit U;\ninterface\nuses\n");
+        for i in 0..300 {
+            src.push_str(&format!("  Unit{i},\n"));
+        }
+        src.push_str("  Last;\nimplementation\nend.\n");
+        assert_defers_early("uses clause", &src);
+    }
+
+    /// A long type name repeated in every member's qualified name, and a long
+    /// type repeated for every name of a parameter or local group.
+    #[test]
+    fn names_repeated_per_member_defer_on_the_arena_budget() {
+        let long = format!("T{}", "a".repeat(2000));
+        let names = |prefix: &str| (0..300).map(|i| format!("{prefix}{i}")).collect::<Vec<_>>();
+        let enum_src = format!("unit U;\ninterface\ntype\n  {long} = ({});\nimplementation\nend.\n", names("e").join(", "));
+        let fields: String = names("F").iter().map(|f| format!("    {f}: Integer;\n")).collect();
+        let class_src = format!("unit U;\ninterface\ntype\n  {long} = class\n{fields}  end;\nimplementation\nend.\n");
+        let params_src = format!("unit U;\ninterface\nprocedure P({}: {long});\nimplementation\nend.\n", names("a").join(", "));
+        let locals_src = format!(
+            "unit U;\ninterface\nimplementation\nprocedure P;\nvar\n  {}: {long};\nbegin\nend;\nend.\n",
+            names("a").join(", ")
+        );
+        assert_defers_early("enum values", &enum_src);
+        assert_defers_early("class fields", &class_src);
+        assert_defers_early("parameter group", &params_src);
+        assert_defers_early("local group", &locals_src);
     }
 }

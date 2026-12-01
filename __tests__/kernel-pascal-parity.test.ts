@@ -286,6 +286,47 @@ describe.skipIf(!kernelBuilt)('kernel Pascal extraction parity', () => {
     expect(() => getKernel()!.extractFile('src/C.pas', long, 'pascal')).toThrow(/defer:/);
   });
 
+  // Review round 2: every unit of a `uses` clause holds the whole clause as its
+  // signature, a copy each in the walker, so a clause of N units held N times
+  // the clause until the end of the walk (20,000 units: about 5 GB before the
+  // file deferred). The copies are now charged against the arena budget as
+  // they are made, so such a clause defers while the walk builds them.
+  it('a uses clause stays at parity, and one past the budget defers early', () => {
+    const clause = (n: number) =>
+      `unit U;\ninterface\nuses\n${Array.from({ length: n }, (_, i) => `  Unit${i},\n`).join('')}  Last;\nimplementation\nend.\n`;
+    const result = assertParity('src/U.pas', clause(300), 300);
+    const imports = result.nodes.filter((n) => n.kind === 'import');
+    expect(imports).toHaveLength(301);
+    expect(new Set(imports.map((n) => n.signature)).size).toBe(1);
+    expect(imports[300].signature).toMatch(/^uses\s+Unit0,[\s\S]*\bLast\b/);
+    assertParity('src/U.pas', crlf(clause(300)), 300);
+
+    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+    expect(() => getKernel()!.extractFile('src/U.pas', clause(20_000), 'pascal')).toThrow(/defer:/);
+  });
+
+  // The same shape elsewhere: a qualified name holds its ancestors' names (a
+  // type of a long name and N members holds the name N times), and each name
+  // of a parameter or local group holds the group's type. Charged the same way.
+  it('names repeated per member stay at parity, and past the budget defer early', () => {
+    const shapes = (long: string, n: number) => {
+      const names = (p: string) => Array.from({ length: n }, (_, i) => `${p}${i}`);
+      return {
+        enum: `unit U;\ninterface\ntype\n  ${long} = (${names('e').join(', ')});\nimplementation\nend.\n`,
+        fields: `unit U;\ninterface\ntype\n  ${long} = class\n${names('F').map((f) => `    ${f}: Integer;\n`).join('')}  end;\nimplementation\nend.\n`,
+        params: `unit U;\ninterface\nprocedure P(${names('a').join(', ')}: ${long});\nimplementation\nprocedure P(${names('a').join(', ')}: ${long});\nbegin\n  P(a0);\nend;\nend.\n`,
+        locals: `unit U;\ninterface\nimplementation\nprocedure P;\nvar\n  ${names('a').join(', ')}: ${long};\nbegin\n  a0.Run;\nend;\nend.\n`,
+      };
+    };
+    for (const [shape, source] of Object.entries(shapes(`T${'a'.repeat(100)}`, 300))) {
+      assertParity(`src/${shape}.pas`, source, 3);
+    }
+    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+    for (const [shape, source] of Object.entries(shapes(`T${'a'.repeat(10_000)}`, 10_000))) {
+      expect(() => getKernel()!.extractFile(`src/${shape}.pas`, source, 'pascal'), shape).toThrow(/defer:/);
+    }
+  });
+
   // The routing decision (2026-12-01): the walker is at parity but Pascal is
   // not routed by default, because a file with parse errors pays a native
   // parse before the wasm one and here the native Pascal parse costs more than
