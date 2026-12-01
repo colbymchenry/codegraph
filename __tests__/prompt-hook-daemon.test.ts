@@ -141,10 +141,10 @@ describe('the daemon answers a prompt hook explore (#3284)', () => {
     const viaHook = resultText(transport.results[0] as ToolResult);
     const viaTool = resultText(transport.results[1] as ToolResult);
     expect(viaHook).toContain('placeOrder');
-    expect(viaHook).not.toMatch(/index predates the running extraction engine/i);
+    expect(viaHook).not.toMatch(/index is out of date/i);
     // The hook's request left the client's one warning unclaimed, and left its
     // explore history alone: the tool call still warns and still shows the source.
-    expect(viaTool).toMatch(/index predates the running extraction engine/i);
+    expect(viaTool).toMatch(/index is out of date/i);
     expect(viaTool).toContain(viaHook.trim());
     expect(usage.mock.calls.filter(([kind]) => kind === 'mcp_tool')).toHaveLength(1);
   });

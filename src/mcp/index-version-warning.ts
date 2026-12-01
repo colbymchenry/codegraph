@@ -7,8 +7,9 @@ export interface IndexBuildInfo {
   extractionVersion: number | null;
 }
 
+/** How the note opens, whatever the versions and root: the proxy recognises a daemon's note by it. */
 export const INDEX_VERSION_WARNING_PREFIX =
-  "⚠️ This project's CodeGraph index predates the running extraction engine.";
+  "⚠️ This project's CodeGraph index is out of date:";
 
 /** Per-MCP-client bookkeeping for the one-time stale-index warning. */
 export class IndexVersionWarningState {
@@ -38,13 +39,56 @@ export function formatRunningVersion(): string {
   return `v${CodeGraphPackageVersion.replace(/^v/, '')} (extraction ${EXTRACTION_VERSION})`;
 }
 
-/** Actionable warning prepended to the first successful response for a stale project. */
-export function formatIndexVersionWarning(build: IndexBuildInfo): string {
+/**
+ * The note prepended, once per client per project, to the first successful
+ * response for a project whose index an older engine built. Rebuilding is the
+ * user's decision, so the agent is told to ask now and, on a yes, to run the
+ * rebuild itself; never to rebuild unasked. `projectRoot` is the directory the
+ * rebuild runs in. Keep it in step with the bullet in `server-instructions.ts`.
+ *
+ * `blocker` is the server that would make `codegraph index` refuse to run
+ * (`writerBlockingRebuild`): a direct-mode or in-process fallback server that
+ * holds the project without the shared daemon, often the one answering this
+ * call. The agent is then never told to run the rebuild, only to tell the user
+ * it has to wait until that server stops.
+ */
+export function formatIndexVersionWarning(
+  build: IndexBuildInfo,
+  projectRoot: string,
+  blocker: RebuildBlocker | null = null,
+): string {
+  const outOfDate =
+    `${INDEX_VERSION_WARNING_PREFIX} it was built with ${formatIndexBuildVersion(build)} and the ` +
+    `running engine is CodeGraph ${formatRunningVersion()}, so answers can miss symbols and ` +
+    'relationships this engine adds. Ask the user now whether to rebuild it. ';
+  const onNo = 'If they say no, carry on with the answers as they are; this note is not repeated.';
+  if (!blocker) {
+    return (
+      outOfDate +
+      `If they say yes, run \`codegraph index\` in the project root (${projectRoot}), let it finish, ` +
+      "and carry on with the task. Never rebuild without the user's yes. " + onNo
+    );
+  }
+  const server = blockingServer(blocker);
   return (
-    `${INDEX_VERSION_WARNING_PREFIX} ` +
-    `It was built with ${formatIndexBuildVersion(build)}; the running engine is ` +
-    `CodeGraph ${formatRunningVersion()}. Answers can miss symbols and relationships this ` +
-    "engine adds. Indexing is the user's decision: they can run `codegraph index` in the " +
-    'project to rebuild it.'
+    outOfDate +
+    `If they say yes, do not run the rebuild yourself: tell them it has to wait until ${server} ` +
+    'stops (it is serving the project on its own, without the shared daemon, and `codegraph index` ' +
+    `is refused while it runs), and that they then run \`codegraph index\` in the project root ` +
+    `(${projectRoot}). Carry on with the task. ` + onNo
   );
+}
+
+/** The server holding a project's writer lock in a mode `codegraph index` cannot stop. */
+export interface RebuildBlocker {
+  pid: number;
+  /** True when it is the process answering this tool call. */
+  self: boolean;
+}
+
+/** How the note and `codegraph_status` name the server a rebuild waits for. */
+export function blockingServer(blocker: RebuildBlocker): string {
+  return blocker.self
+    ? "this session's CodeGraph server"
+    : `the CodeGraph server with PID ${blocker.pid}`;
 }

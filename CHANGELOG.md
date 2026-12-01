@@ -20,6 +20,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - ArkTS now parses in the native Rust engine, so indexing HarmonyOS and OpenHarmony projects is faster.
 - Solidity now parses in the native Rust engine, so indexing Solidity projects is faster.
 - Erlang now parses in the native Rust engine, so indexing Erlang projects is faster.
+- When a project's index was built by an older version, `codegraph status` offers to rebuild it on the spot, and your AI agent now asks you whether to rebuild it and can run the rebuild for you.
 
 ### Fixes
 

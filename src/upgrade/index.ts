@@ -411,7 +411,7 @@ export function reindexAdvisory(): string {
     c.dim('Your existing project indexes keep working, but were built by the previous version.'),
     c.dim('To pick up this version’s extraction improvements, rebuild each project:'),
     `  ${c.cyan('codegraph index')}    ${c.dim('# full rebuild')}`,
-    c.dim('(`codegraph status` flags any index that predates the engine you’re running.)'),
+    c.dim('(`codegraph status` in a project says when its index predates the engine you’re running, and offers the rebuild.)'),
   ].join('\n');
 }
 
