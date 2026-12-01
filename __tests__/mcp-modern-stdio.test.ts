@@ -163,6 +163,9 @@ describe.each(['direct', 'daemon proxy'] as const)('MCP stdio (%s)', (mode) => {
 
     await client.request('tools/list', { _meta: { 'io.modelcontextprotocol/protocolVersion': VERSION } }, { code: -32602 });
     await client.request('server/discover', {
+      _meta: { 'io.modelcontextprotocol/protocolVersion': '2099-01-01' },
+    }, { code: -32602 });
+    await client.request('server/discover', {
       _meta: { ...modern._meta, 'io.modelcontextprotocol/protocolVersion': '2099-01-01' },
     }, { code: -32022, data: { requested: '2099-01-01', supported: expect.arrayContaining([VERSION]) } });
 
