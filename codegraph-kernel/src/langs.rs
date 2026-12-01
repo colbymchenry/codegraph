@@ -70,7 +70,7 @@ extern "C" {
 
 /// Languages this kernel binary can extract (reported by contractInfo;
 /// TS-side routing policy decides what actually routes).
-pub const LANGUAGES: [&str; 27] = [
+pub const LANGUAGES: [&str; 28] = [
     "typescript", "tsx", "javascript", "jsx", "java", "python", "go", "c", "cpp", "rust",
     "csharp", "ruby", "php", "swift", "kotlin", "r", "lua", "luau", "scala", "dart",
     "nix",
@@ -80,6 +80,7 @@ pub const LANGUAGES: [&str; 27] = [
     "solidity",
     "erlang",
     "objc",
+    "pascal",
 ];
 
 pub fn grammar_for(language: &str) -> Option<Language> {
@@ -175,6 +176,9 @@ pub fn grammar_for(language: &str) -> Option<Language> {
         "objc" => {
             Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_objc) }.into())
         }
+        // crate =0.10.2: its parser.c is Isopod/tree-sitter-pascal 042119e's,
+        // the revision the vendored wasm was built from (table-identical).
+        "pascal" => Some(tree_sitter_pascal::LANGUAGE.into()),
         _ => None,
     }
 }

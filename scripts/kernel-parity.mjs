@@ -56,6 +56,7 @@ const KERNEL_LANGS = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'java', 
   'solidity',
   'erlang',
   'objc',
+  'pascal',
 ]);
 const EXTS = new Map([
   ['.ts', 'typescript'], ['.mts', 'typescript'], ['.cts', 'typescript'],
@@ -89,6 +90,7 @@ const EXTS = new Map([
   // Objective-C: `.h` is content-detected (above); a `.mm` takes the engine's
   // own path (extractFromSource, the Objective-C++ split) on both arms.
   ['.m', 'objc'], ['.mm', 'objc'],
+  ['.pas', 'pascal'], ['.dpr', 'pascal'], ['.dpk', 'pascal'], ['.lpr', 'pascal'], // milestone 1 — never .dfm/.fmx (DfmExtractor's); a Pascal .inc rides the .inc detect below
 ]);
 
 /** Collect candidate files. */
@@ -114,7 +116,8 @@ function collect(p, out) {
     const passes =
       !langFilter ||
       (lang === 'detect' ? langFilter.has('c') || langFilter.has('cpp') || langFilter.has('erlang') || langFilter.has('objc') : langFilter.has(lang)) ||
-      ((lang === 'javascript' || lang === 'jsx') && langFilter.has('tsx'));
+      ((lang === 'javascript' || lang === 'jsx') && langFilter.has('tsx')) ||
+      (path.extname(p).toLowerCase() === '.inc' && langFilter.has('pascal'));
     if (passes) out.push({ file: p, lang });
   }
 }
@@ -227,11 +230,12 @@ const objcCalls = { calls: 0, deferred: 0 };
 {
   const k = kernel.getKernel();
   const extractFile = k.extractFile.bind(k);
-  k.extractFile = (filePath, content, language, budgetMs) => {
-    if (language !== 'objc') return extractFile(filePath, content, language, budgetMs);
+  // Every argument is passed on: Pascal's signatures read a fifth (the source as written).
+  k.extractFile = (...args) => {
+    if (args[2] !== 'objc') return extractFile(...args);
     objcCalls.calls++;
     try {
-      return extractFile(filePath, content, language, budgetMs);
+      return extractFile(...args);
     } catch (err) {
       if (String(err?.message ?? err).includes('defer:')) objcCalls.deferred++;
       throw err;

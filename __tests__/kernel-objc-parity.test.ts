@@ -162,9 +162,9 @@ describe.skipIf(!kernelBuilt)('kernel Objective-C extraction parity', () => {
     expect(kernel).not.toBeNull();
     const calls: string[] = [];
     const extractFile = kernel!.extractFile.bind(kernel);
-    kernel!.extractFile = ((filePath: string, content: string, language: string, budget?: number) => {
+    kernel!.extractFile = ((filePath: string, content: string, language: string, budget?: number, asWritten?: string) => {
       calls.push(language);
-      return extractFile(filePath, content, language, budget);
+      return extractFile(filePath, content, language, budget, asWritten);
     }) as typeof kernel.extractFile;
     try {
       const source = read('torture.m');
@@ -229,9 +229,9 @@ describe.skipIf(!kernelBuilt)('kernel Objective-C extraction parity', () => {
     expect(kernel).not.toBeNull();
     const calls: string[] = [];
     const extractFile = kernel!.extractFile.bind(kernel);
-    kernel!.extractFile = ((filePath: string, content: string, language: string, budget?: number) => {
+    kernel!.extractFile = ((filePath: string, content: string, language: string, budget?: number, asWritten?: string) => {
       calls.push(language);
-      return extractFile(filePath, content, language, budget);
+      return extractFile(filePath, content, language, budget, asWritten);
     }) as typeof kernel.extractFile;
     try {
       // The split file: its C++ part, its Objective-C part, and its message

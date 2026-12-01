@@ -83,8 +83,22 @@ export interface KernelModule {
   /**
    * `parseBudgetMs`: how long the native parse may run before it is cancelled,
    * with a `timeout:` error (#3274). An older binary ignores it.
+   *
+   * `sourceAsWritten`: the file's text before the language's preParse, passed
+   * only when preParse changed it and the language's signatures read the
+   * source as written (`signatureAsWritten`: Pascal). `content` stays the
+   * preParsed text the tree is built from; positions agree between the two
+   * in UTF-16 units (every blank is an equal-length replacement), so the
+   * kernel reads a signature from it by row and UTF-16 column. Absent, every
+   * language extracts exactly as before. An older binary ignores it.
    */
-  extractFile(filePath: string, content: string, language: string, parseBudgetMs?: number): KernelBuffers;
+  extractFile(
+    filePath: string,
+    content: string,
+    language: string,
+    parseBudgetMs?: number,
+    sourceAsWritten?: string
+  ): KernelBuffers;
   contractInfo(): KernelContractInfo;
   grammarInfo(language: string): KernelGrammarInfo | null;
   /** Batched cFnPtr extraction sweep (task #5 step 2). OPTIONAL: absent on
