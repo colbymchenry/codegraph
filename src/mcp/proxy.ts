@@ -32,7 +32,7 @@ import { treatStdoutFailureAsShutdown } from './stdout-teardown';
 import { CodeGraphPackageVersion, isOlderRelease } from './version';
 import {
   SERVER_INFO, LEGACY_PROTOCOL_VERSION, instructionsForClient, toolsForClient, toolCallArguments,
-  TOOL_ARGUMENTS_NOT_OBJECT, discoverResult, modernRequest, modernResult,
+  TOOL_ARGUMENTS_NOT_OBJECT, discoverResult, parseStatelessRequestMetadata, formatStatelessResult,
 } from './session';
 import { SERVER_INSTRUCTIONS } from './server-instructions';
 import { getStaticTools } from './tools';
@@ -401,17 +401,17 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
         return;
       }
       try {
-        const modern = modernRequest(msg.params);
-        if (modern && 'error' in modern) {
-          writeClient({ jsonrpc: '2.0', id, error: modern.error });
+        const statelessMetadata = parseStatelessRequestMetadata(msg.params);
+        if (statelessMetadata && 'error' in statelessMetadata) {
+          writeClient({ jsonrpc: '2.0', id, error: statelessMetadata.error });
           return;
         }
         const local = await ensureEngine();
         const result = await local.getToolHandler().execute(
-          params.name, args, modern ? undefined : exploreSession, modern ? undefined : indexVersionWarnings,
+          params.name, args, statelessMetadata ? undefined : exploreSession, statelessMetadata ? undefined : indexVersionWarnings,
         );
-        writeClient({ jsonrpc: '2.0', id, result: modern ? modernResult(result) : result });
-        getTelemetry().recordUsage('mcp_tool', params.name, !result.isError, modern ? modern.clientInfo : clientInfo);
+        writeClient({ jsonrpc: '2.0', id, result: statelessMetadata ? formatStatelessResult(result) : result });
+        getTelemetry().recordUsage('mcp_tool', params.name, !result.isError, statelessMetadata ? statelessMetadata.clientInfo : clientInfo);
       } catch (err) {
         writeClient({ jsonrpc: '2.0', id, error: { code: -32603, message: err instanceof Error ? err.message : String(err) } });
       }
@@ -451,17 +451,17 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
       stdinBuf = stdinBuf.slice(idx + 1);
       if (!line) continue;
       let msg: JsonRpc; try { msg = JSON.parse(line) as JsonRpc; } catch { routeToDaemon(line); continue; }
-      const modern = msg.id !== undefined ? modernRequest(msg.params) : null;
-      if (modern && 'error' in modern) {
-        writeClient({ jsonrpc: '2.0', id: msg.id, error: modern.error });
+      const statelessMetadata = msg.id !== undefined ? parseStatelessRequestMetadata(msg.params) : null;
+      if (statelessMetadata && 'error' in statelessMetadata) {
+        writeClient({ jsonrpc: '2.0', id: msg.id, error: statelessMetadata.error });
         continue;
       }
-      if (modern && msg.method === 'initialize') {
+      if (statelessMetadata && msg.method === 'initialize') {
         writeClient({ jsonrpc: '2.0', id: msg.id, error: { code: ErrorCodes.MethodNotFound, message: 'Method not found: initialize' } });
         continue;
       }
       const reply = (result: object, cacheable = false): void => {
-        if (msg.id !== undefined) writeClient({ jsonrpc: '2.0', id: msg.id, result: modern ? modernResult(result, cacheable) : result });
+        if (msg.id !== undefined) writeClient({ jsonrpc: '2.0', id: msg.id, result: statelessMetadata ? formatStatelessResult(result, cacheable) : result });
       };
       if (msg.method === 'initialize') {
         clientInitId = msg.id;
@@ -476,7 +476,7 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
         writeClient({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: LEGACY_PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: SERVER_INFO, instructions: instructionsForClient(SERVER_INSTRUCTIONS, clientInfo?.name) } });
         routeToDaemon(line); // prime the daemon so it resolves the project (its reply is suppressed below)
       } else if (msg.method === 'tools/list') {
-        reply({ tools: toolsForClient(getStaticTools(), (modern ? modern.clientInfo : clientInfo)?.name) }, true);
+        reply({ tools: toolsForClient(getStaticTools(), (statelessMetadata ? statelessMetadata.clientInfo : clientInfo)?.name) }, true);
       } else if (msg.method === 'resources/list') {
         // Keep answering capability probes locally (#621).
         reply({ resources: [] }, true);
@@ -484,12 +484,12 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
         reply({ resourceTemplates: [] }, true);
       } else if (msg.method === 'prompts/list') {
         reply({ prompts: [] }, true);
-      } else if (msg.method === 'ping' && modern) {
+      } else if (msg.method === 'ping' && statelessMetadata) {
         reply({});
       } else if (msg.method === 'server/discover' && msg.id !== undefined) {
         // Reply without waiting for the daemon, including for legacy probes (#2084).
-        if (modern) {
-          writeClient({ jsonrpc: '2.0', id: msg.id, result: discoverResult(instructionsForClient(SERVER_INSTRUCTIONS, modern.clientInfo?.name)) });
+        if (statelessMetadata) {
+          writeClient({ jsonrpc: '2.0', id: msg.id, result: discoverResult(instructionsForClient(SERVER_INSTRUCTIONS, statelessMetadata.clientInfo?.name)) });
         } else {
           writeClient({ jsonrpc: '2.0', id: msg.id, error: { code: ErrorCodes.MethodNotFound, message: 'Method not found: server/discover' } });
         }

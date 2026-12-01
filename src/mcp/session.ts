@@ -131,10 +131,10 @@ function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
-type ModernRequest = { clientInfo?: ClientInfo };
+type StatelessRequestMetadata = { clientInfo?: ClientInfo };
 
-/** No modern markers means a legacy message, including pre-initialize probes. */
-export function modernRequest(params: unknown): ModernRequest | { error: { code: number; message: string; data?: unknown } } | null {
+/** Return null for legacy requests, including probes with no per-request MCP metadata. */
+export function parseStatelessRequestMetadata(params: unknown): StatelessRequestMetadata | { error: { code: number; message: string; data?: unknown } } | null {
   const meta = record(record(params)?._meta);
   if (!meta || !(PROTOCOL_KEY in meta || CAPABILITIES_KEY in meta || CLIENT_KEY in meta)) return null;
   const version = meta[PROTOCOL_KEY];
@@ -149,7 +149,7 @@ export function modernRequest(params: unknown): ModernRequest | { error: { code:
   return { clientInfo: client ? { name: client.name as string, version: client.version as string } : undefined };
 }
 
-export function modernResult(result: object, cacheable = false) {
+export function formatStatelessResult(result: object, cacheable = false) {
   return {
     ...result,
     resultType: 'complete',
@@ -159,7 +159,7 @@ export function modernResult(result: object, cacheable = false) {
 }
 
 export function discoverResult(instructions: string) {
-  return modernResult({ supportedVersions: SUPPORTED_VERSIONS, capabilities: { tools: {} }, instructions }, true);
+  return formatStatelessResult({ supportedVersions: SUPPORTED_VERSIONS, capabilities: { tools: {} }, instructions }, true);
 }
 
 /** The invalid-params message for {@link toolCallArguments}' null. */
@@ -287,28 +287,28 @@ export class MCPSession {
 
   private async handleMessage(message: JsonRpcRequest | JsonRpcNotification): Promise<void> {
     const isRequest = 'id' in message;
-    const modern = isRequest ? modernRequest(message.params) : null;
-    if (modern && 'error' in modern) {
-      const { code, message: reason, data } = modern.error;
+    const statelessMetadata = isRequest ? parseStatelessRequestMetadata(message.params) : null;
+    if (statelessMetadata && 'error' in statelessMetadata) {
+      const { code, message: reason, data } = statelessMetadata.error;
       if (isRequest) this.transport.sendError(message.id, code, reason, data);
       return;
     }
     const reply = (result: object, cacheable = false): void => {
-      if (isRequest) this.transport.sendResult(message.id, modern ? modernResult(result, cacheable) : result);
+      if (isRequest) this.transport.sendResult(message.id, statelessMetadata ? formatStatelessResult(result, cacheable) : result);
     };
     switch (message.method) {
       case 'server/discover':
-        if (isRequest && modern) {
+        if (isRequest && statelessMetadata) {
           const indexed = this.engine.hasDefaultCodeGraph();
           this.transport.sendResult(message.id, discoverResult(instructionsForClient(
-            indexed ? SERVER_INSTRUCTIONS : SERVER_INSTRUCTIONS_NO_ROOT_INDEX, modern.clientInfo?.name,
+            indexed ? SERVER_INSTRUCTIONS : SERVER_INSTRUCTIONS_NO_ROOT_INDEX, statelessMetadata.clientInfo?.name,
           )));
         } else if (isRequest) {
           this.transport.sendError(message.id, ErrorCodes.MethodNotFound, 'Method not found: server/discover');
         }
         break;
       case 'initialize':
-        if (isRequest && modern) {
+        if (isRequest && statelessMetadata) {
           this.transport.sendError(message.id, ErrorCodes.MethodNotFound, 'Method not found: initialize');
         } else if (isRequest) await this.handleInitialize(message);
         break;
@@ -316,10 +316,10 @@ export class MCPSession {
         // Notification that client has finished initialization — no action needed.
         break;
       case 'tools/list':
-        if (isRequest) await this.handleToolsList(message, modern);
+        if (isRequest) await this.handleToolsList(message, statelessMetadata);
         break;
       case 'tools/call':
-        if (isRequest) await this.handleToolsCall(message, modern);
+        if (isRequest) await this.handleToolsCall(message, statelessMetadata);
         break;
       case PROMPT_EXPLORE_METHOD:
         if (isRequest) await this.handlePromptExplore(message as JsonRpcRequest);
@@ -416,8 +416,8 @@ export class MCPSession {
     }
   }
 
-  private async handleToolsList(request: JsonRpcRequest, modern: ModernRequest | null): Promise<void> {
-    if (!modern) await this.retryInitIfNeeded();
+  private async handleToolsList(request: JsonRpcRequest, statelessMetadata: StatelessRequestMetadata | null): Promise<void> {
+    if (!statelessMetadata) await this.retryInitIfNeeded();
     // Always expose the tools — even when the server root has no index. Gating
     // availability on whether `./` is indexed (the old behavior) breaks the
     // monorepo case where only sub-projects carry a `.codegraph/` (the agent
@@ -430,11 +430,11 @@ export class MCPSession {
     // teach the agent to abandon codegraph. `getTools()` returns the default
     // surface even before a project is open. The handler is shared by every
     // client of a daemon; `toolsForClient` copies what it changes (#1267).
-    const result = { tools: toolsForClient(this.engine.getToolHandler().getTools(), (modern ? modern.clientInfo : this.clientInfo)?.name) };
-    this.transport.sendResult(request.id, modern ? modernResult(result, true) : result);
+    const result = { tools: toolsForClient(this.engine.getToolHandler().getTools(), (statelessMetadata ? statelessMetadata.clientInfo : this.clientInfo)?.name) };
+    this.transport.sendResult(request.id, statelessMetadata ? formatStatelessResult(result, true) : result);
   }
 
-  private async handleToolsCall(request: JsonRpcRequest, modern: ModernRequest | null): Promise<void> {
+  private async handleToolsCall(request: JsonRpcRequest, statelessMetadata: StatelessRequestMetadata | null): Promise<void> {
     const params = request.params as {
       name: string;
       arguments?: Record<string, unknown>;
@@ -467,7 +467,7 @@ export class MCPSession {
     // covers this call from its start (#3250). Optional: an engine stand-in
     // that predates the hook still serves calls.
     this.engine.noteToolCall?.();
-    if (modern) {
+    if (statelessMetadata) {
       // Modern requests do not inherit roots or the client's previous tool calls.
       const root = this.explicitProjectPath ?? process.cwd();
       await this.engine.ensureInitialized(root);
@@ -479,14 +479,14 @@ export class MCPSession {
     const result = await this.engine.getToolHandler().execute(
       toolName,
       toolArgs,
-      modern ? undefined : this.exploreSession,
-      modern ? undefined : this.indexVersionWarnings,
+      statelessMetadata ? undefined : this.exploreSession,
+      statelessMetadata ? undefined : this.indexVersionWarnings,
     );
     if (process.env.CODEGRAPH_MCP_DEBUG) process.stderr.write(`[mcp-debug] toolsCall ${toolName} id=${String(request.id)} done\n`);
-    this.transport.sendResult(request.id, modern ? modernResult(result) : result);
+    this.transport.sendResult(request.id, statelessMetadata ? formatStatelessResult(result) : result);
     // After the reply is on the wire — telemetry must never delay a tool
     // response (in-memory increment only; see src/telemetry).
-    getTelemetry().recordUsage('mcp_tool', toolName, !result.isError, modern ? modern.clientInfo : this.clientInfo);
+    getTelemetry().recordUsage('mcp_tool', toolName, !result.isError, statelessMetadata ? statelessMetadata.clientInfo : this.clientInfo);
   }
 
   private async handlePromptExplore(request: JsonRpcRequest): Promise<void> {
