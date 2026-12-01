@@ -26,6 +26,7 @@ const fixtures: Array<[Language, string]> = [
   ['luau', 'local label = "é😀"; local x = 1; local x = 2'],
   ['r', 'label <- "é😀"; x <- function() {}; x <- function() {}'],
   ['nix', '/* é😀 */ { x = 1; y = { x = 2; }; }'],
+  ['solidity', '/* é😀 */ contract A { function x() public {} function x(uint n) public {} }'],
 ];
 
 function canon(result: ExtractionResult) {

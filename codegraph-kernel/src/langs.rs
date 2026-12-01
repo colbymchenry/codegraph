@@ -56,16 +56,22 @@ extern "C" {
 extern "C" {
     fn tree_sitter_terraform() -> *const ();
 }
+// Vendored solidity grammar (build.rs-compiled C — JoranHonig b239a95f, the
+// revision tree-sitter-wasms 0.1.13 pins; see grammars/solidity).
+extern "C" {
+    fn tree_sitter_solidity() -> *const ();
+}
 
 /// Languages this kernel binary can extract (reported by contractInfo;
 /// TS-side routing policy decides what actually routes).
-pub const LANGUAGES: [&str; 24] = [
+pub const LANGUAGES: [&str; 25] = [
     "typescript", "tsx", "javascript", "jsx", "java", "python", "go", "c", "cpp", "rust",
     "csharp", "ruby", "php", "swift", "kotlin", "r", "lua", "luau", "scala", "dart",
     "nix",
     "vbnet",
     "terraform",
     "arkts",
+    "solidity",
 ];
 
 pub fn grammar_for(language: &str) -> Option<Language> {
@@ -147,6 +153,11 @@ pub fn grammar_for(language: &str) -> Option<Language> {
         // is the artifact of (parser.c bbee17f3…, scanner.c 07d8c0ab…; tables
         // identical to the wasm's — arkts checklist §Grammar provenance).
         "arkts" => Some(tree_sitter_arkts::LANGUAGE.into()),
+        // JoranHonig b239a95f vendored C compiled in build.rs, the revision
+        // the shipped tree-sitter-wasms wasm pins (table-identical).
+        "solidity" => {
+            Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_solidity) }.into())
+        }
         _ => None,
     }
 }

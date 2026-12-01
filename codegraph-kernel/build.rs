@@ -175,4 +175,23 @@ fn main() {
     terraform.flag_if_supported("-utf-8"); // msvc
     terraform.compile("tree-sitter-terraform");
     println!("cargo:rerun-if-changed=grammars/terraform");
+    // Solidity grammar — vendored C. The shipped wasm is tree-sitter-wasms
+    // 0.1.13's tree-sitter-solidity.wasm, whose package.json pins
+    // JoranHonig/tree-sitter-solidity b239a95f94cfcc6e7b3e961bc73a28d55e214f02;
+    // these are that commit's checked-in generated artifacts, byte-identical
+    // to the upstream blobs (no scanner — the grammar has no external
+    // tokens). ABI 14, 815 states, 512 node kinds, 33 fields: table-identical
+    // to the wasm (solidity checklist §Grammar). No crates.io release carries
+    // this revision (1.2.2+ are later and differ in their tables).
+    //   parser.c             f247baf0dd98d45efe90220a6d49a0c6b2dcedbf2d642bb4169d44bf91e8ef03
+    //   tree_sitter/parser.h 8e819abdeba5866bf1aaf6e7b97522241c903d94a18395c6a75ed02984270ee8
+    let mut solidity = cc::Build::new();
+    solidity.include("grammars/solidity");
+    solidity.file("grammars/solidity/parser.c");
+    solidity.flag_if_supported("-Wno-unused-parameter");
+    solidity.flag_if_supported("-Wno-unused-but-set-variable");
+    solidity.flag_if_supported("-Wno-trigraphs");
+    solidity.flag_if_supported("-utf-8"); // msvc
+    solidity.compile("tree-sitter-solidity");
+    println!("cargo:rerun-if-changed=grammars/solidity");
 }

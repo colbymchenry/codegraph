@@ -59,6 +59,7 @@ const CANDIDATES: Language[] = [
   'vbnet',
   'terraform',
   'arkts',
+  'solidity',
 ];
 
 const EXT: Record<string, string> = {
@@ -69,6 +70,7 @@ const EXT: Record<string, string> = {
   vbnet: 'vb',
   terraform: 'tf',
   arkts: 'ets',
+  solidity: 'sol',
 };
 
 /** A function `f` whose body is a `depth`-deep parenthesized expression. */
@@ -118,6 +120,8 @@ function deepParens(language: Language, depth: number): string {
       return `locals {\n  f = ${open}1${close}\n}\n\nwrapper {\n  g = ${open}1${close}\n}\n`;
     case 'arkts':
       return `function f() { return ${open}1${close}; }\n`;
+    case 'solidity':
+      return `function f() pure returns (uint) { return ${open}1${close}; }\n`;
     default:
       throw new Error(`no deep fixture for ${language}`);
   }
