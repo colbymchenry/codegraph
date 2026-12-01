@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { CodeGraph } from '../src';
 import { WASM_RUNTIME_FLAGS } from '../src/extraction/wasm-runtime-flags';
@@ -176,6 +177,33 @@ describe.each(['direct', 'daemon proxy'] as const)('MCP stdio (%s)', (mode) => {
     // Request metadata is not connection state.
     expect(await client.request('ping')).toEqual({});
     await client.expectPathway();
+  });
+
+  it.runIf(mode === 'direct')('does not use a legacy workspace for modern calls without a project path', async () => {
+    const legacyRoot = path.join(root, 'legacy');
+    fs.mkdirSync(legacyRoot);
+    fs.writeFileSync(path.join(legacyRoot, 'legacy.ts'), 'export function legacyFixture() { return 21; }\n');
+    const graph = await CodeGraph.init(legacyRoot);
+    try { await graph.indexAll(); } finally { graph.close(); }
+
+    const client = start();
+    await client.request('initialize', { protocolVersion: '2024-11-05', rootUri: pathToFileURL(legacyRoot).href });
+    const legacyCall = { name: 'codegraph_explore', arguments: { query: 'legacyFixture' } };
+    const expectedLegacySource = expect.arrayContaining([
+      expect.objectContaining({ text: expect.stringContaining('export function legacyFixture') }),
+    ]);
+    expect((await client.request('tools/call', legacyCall)).content).toEqual(expectedLegacySource);
+
+    for (const projectPath of [undefined, null, '']) {
+      const call = await client.request('tools/call', {
+        ...exploreCall, ...modern, arguments: { ...exploreCall.arguments, projectPath },
+      });
+      expectComplete(call);
+      expectExplore(call);
+    }
+    expect((await client.request('tools/call', {
+      ...legacyCall, ...modern, arguments: { ...legacyCall.arguments, projectPath: legacyRoot },
+    })).content).toEqual(expectedLegacySource);
   });
 
   it('preserves metadata-free legacy probes and tool responses', async () => {

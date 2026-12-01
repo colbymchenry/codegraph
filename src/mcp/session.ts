@@ -15,7 +15,7 @@
 import * as path from 'path';
 import { JsonRpcRequest, JsonRpcNotification, JsonRpcTransport, ErrorCodes, type JsonRpcError } from './transport';
 import { MCPEngine } from './engine';
-import { NOT_STARTED, tools, type ToolDefinition } from './tools';
+import { NOT_STARTED, getStaticTools, tools, type ToolDefinition } from './tools';
 import { PROMPT_EXPLORE_BUSY, PROMPT_EXPLORE_METHOD } from './prompt-explore';
 import { SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS_NO_ROOT_INDEX, openCodeInstructions } from './server-instructions';
 import { isOpenCodeClient, withOpenCodeToolNames } from './opencode-tool-names';
@@ -309,7 +309,7 @@ export class MCPSession {
     switch (message.method) {
       case 'server/discover':
         if (isRequest && modernRequest) {
-          const indexed = this.engine.hasDefaultCodeGraph();
+          const indexed = resolveServerRoot(this.explicitProjectPath ?? process.cwd()).root !== null;
           this.transport.sendResult(message.id, discoverResult(instructionsForClient(
             indexed ? SERVER_INSTRUCTIONS : SERVER_INSTRUCTIONS_NO_ROOT_INDEX, modernRequest.clientInfo?.name,
           )));
@@ -440,7 +440,8 @@ export class MCPSession {
     // teach the agent to abandon codegraph. `getTools()` returns the default
     // surface even before a project is open. The handler is shared by every
     // client of a daemon; `toolsForClient` copies what it changes (#1267).
-    const result = { tools: toolsForClient(this.engine.getToolHandler().getTools(), (modernRequest ? modernRequest.clientInfo : this.clientInfo)?.name) };
+    const definitions = modernRequest ? getStaticTools() : this.engine.getToolHandler().getTools();
+    const result = { tools: toolsForClient(definitions, (modernRequest ? modernRequest.clientInfo : this.clientInfo)?.name) };
     this.transport.sendResult(request.id, modernRequest ? formatStatelessResult(result, true) : result);
   }
 
@@ -477,10 +478,16 @@ export class MCPSession {
     // covers this call from its start (#3250). Optional: an engine stand-in
     // that predates the hook still serves calls.
     this.engine.noteToolCall?.();
+    let dispatchArgs = toolArgs;
     if (modernRequest) {
-      // Modern requests do not inherit roots or the client's previous tool calls.
-      const root = this.explicitProjectPath ?? process.cwd();
-      await this.engine.ensureInitialized(root);
+      // An earlier legacy handshake can set the engine's default. Bind modern
+      // calls to the launch workspace unless the request supplies a project.
+      if (toolArgs.projectPath == null || toolArgs.projectPath === '') {
+        const launchPath = this.explicitProjectPath ?? process.cwd();
+        const projectPath = resolveServerRoot(launchPath).root ?? launchPath;
+        await this.engine.ensureInitialized(projectPath);
+        dispatchArgs = { ...toolArgs, projectPath };
+      }
     } else {
       await this.retryInitIfNeeded();
     }
@@ -488,7 +495,7 @@ export class MCPSession {
     if (process.env.CODEGRAPH_MCP_DEBUG) process.stderr.write(`[mcp-debug] toolsCall ${toolName} id=${String(request.id)} dispatch\n`);
     const result = await this.engine.getToolHandler().execute(
       toolName,
-      toolArgs,
+      dispatchArgs,
       modernRequest ? undefined : this.exploreSession,
       modernRequest ? undefined : this.indexVersionWarnings,
     );
