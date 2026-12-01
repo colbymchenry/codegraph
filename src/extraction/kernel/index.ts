@@ -142,6 +142,15 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // wasm. Error incidence 0-0.3% both-arm: a deferral JUMP is the bug
   // signal. preParse (TypeScript's, offset-preserving) rides the hoist.
   'arkts',
+  // Rust-port milestone 1 (2026-11-30): parity swept 0-diff on v3-core/
+  // openzeppelin-contracts/chainlink-evm/optimism contracts-bedrock + the
+  // solc compiler's own semantic/syntax test corpus (6,017 clean files) +
+  // full-init dump-diffs byte-identical ×3. Error incidence is the 2024
+  // grammar's lag behind the language (named mapping parameters, file-level
+  // events, `using … global`): 0% on v3-core, 3% chainlink, 13% OZ, both
+  // arms — sweeps over OZ-style code use --max-deferral 0.2; a JUMP past the
+  // wasm arm's own hasError count is the bug signal.
+  'solidity',
 ]);
 
 /**

@@ -56,6 +56,7 @@ mod tsjs;
 mod nix;
 mod vbnet;
 mod terraform;
+mod solidity;
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -268,6 +269,7 @@ pub fn extract_file(
         "vbnet" => vbnet::extract(&file_path, &content),
         "terraform" => terraform::extract(&file_path, &content),
         "arkts" => tsjs::extract(&file_path, &content, &language),
+        "solidity" => solidity::extract(&file_path, &content),
         _ => tsjs::extract(&file_path, &content, &language),
     }))
     .map_err(Error::from_reason)?;

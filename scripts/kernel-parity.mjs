@@ -53,6 +53,7 @@ const KERNEL_LANGS = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'java', 
   'vbnet',
   'terraform',
   'arkts',
+  'solidity',
 ]);
 const EXTS = new Map([
   ['.ts', 'typescript'], ['.mts', 'typescript'], ['.cts', 'typescript'],
@@ -77,6 +78,7 @@ const EXTS = new Map([
   ['.vb', 'vbnet'],
   ['.tf', 'terraform'], ['.tfvars', 'terraform'], ['.tofu', 'terraform'], // milestone 1 — every routed extension (grammars.ts EXTENSION_MAP)
   ['.ets', 'arkts'],
+  ['.sol', 'solidity'], // rust-port milestone 1
 ]);
 
 /** Collect candidate files. */
