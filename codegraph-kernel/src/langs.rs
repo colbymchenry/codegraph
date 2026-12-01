@@ -74,10 +74,18 @@ extern "C" {
 extern "C" {
     fn tree_sitter_COBOL() -> *const ();
 }
+// Vendored CFML grammars (build.rs-compiled C — cfmleditor v0.26.29 plus
+// docs/grammars/tree-sitter-cfml.patch, the sources the shipped
+// tree-sitter-cfscript.wasm and tree-sitter-cfquery.wasm are built from; see
+// grammars/cfml and the cfml checklist).
+extern "C" {
+    fn tree_sitter_cfscript() -> *const ();
+    fn tree_sitter_cfquery() -> *const ();
+}
 
 /// Languages this kernel binary can extract (reported by contractInfo;
 /// TS-side routing policy decides what actually routes).
-pub const LANGUAGES: [&str; 29] = [
+pub const LANGUAGES: [&str; 31] = [
     "typescript", "tsx", "javascript", "jsx", "java", "python", "go", "c", "cpp", "rust",
     "csharp", "ruby", "php", "swift", "kotlin", "r", "lua", "luau", "scala", "dart",
     "nix",
@@ -89,6 +97,8 @@ pub const LANGUAGES: [&str; 29] = [
     "objc",
     "pascal",
     "cobol",
+    "cfscript",
+    "cfquery",
 ];
 
 pub fn grammar_for(language: &str) -> Option<Language> {
@@ -192,6 +202,14 @@ pub fn grammar_for(language: &str) -> Option<Language> {
         // table-identical to the shipped wasm (cobol checklist).
         "cobol" => {
             Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_COBOL) }.into())
+        }
+        // cfmleditor v0.26.29 + this repo's scanner patch, vendored C compiled
+        // in build.rs — the sources the shipped wasm files are built from.
+        "cfscript" => {
+            Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_cfscript) }.into())
+        }
+        "cfquery" => {
+            Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_cfquery) }.into())
         }
         _ => None,
     }

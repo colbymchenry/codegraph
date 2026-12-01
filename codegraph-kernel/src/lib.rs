@@ -61,9 +61,24 @@ mod erlang;
 mod objc;
 mod pascal;
 mod cobol;
+mod cfscript;
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
+
+// Windows: a failed C assertion (tree-sitter's runtime, a grammar's scanner)
+// prints to stderr and ends the process instead of opening a modal dialog
+// nobody sees (src/crt_error_mode.c says why). Set once, when the addon loads.
+#[cfg(windows)]
+extern "C" {
+    fn cg_crt_errors_to_stderr();
+}
+
+#[cfg(windows)]
+#[napi_derive::module_init]
+fn crt_errors_to_stderr() {
+    unsafe { cg_crt_errors_to_stderr() }
+}
 
 /// The five flat tables for one file. See buffers.rs for the byte layout;
 /// `src/extraction/kernel/layout.ts` is the TS mirror.
@@ -283,6 +298,7 @@ pub fn extract_file(
         "objc" => objc::extract(&file_path, &content),
         "pascal" => pascal::extract(&file_path, &content, source_as_written.as_deref()),
         "cobol" => cobol::extract(&file_path, &content),
+        "cfscript" | "cfquery" => cfscript::extract(&file_path, &content, &language),
         _ => tsjs::extract(&file_path, &content, &language),
     }))
     .map_err(Error::from_reason)?;

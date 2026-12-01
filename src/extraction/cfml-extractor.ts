@@ -43,6 +43,15 @@ const TAG_EXPRESSION_TYPES: ReadonlySet<string> = new Set([
   'arrow_function',
 ]);
 
+/**
+ * Extract a source with one grammar, as any file of that language is: the
+ * native kernel where it takes the language, the wasm extractor otherwise
+ * (tree-sitter.ts extractWithGrammar). The source is a part of the file — the
+ * whole of a bare-script file, a `<cfscript>` or `<cfquery>` body, the tag
+ * expressions — read under the file's own path.
+ */
+export type ExtractGrammar = (text: string, language: 'cfscript' | 'cfquery') => ExtractionResult;
+
 /** An expression in tag markup and the scope (function, component or file node) that owns its calls. */
 interface TagExpression {
   startIndex: number;
@@ -80,12 +89,17 @@ export class CfmlExtractor {
   private unresolvedReferences: UnresolvedReference[] = [];
   private errors: ExtractionError[] = [];
   private tagExpressions: TagExpression[] = [];
+  private extractGrammar: ExtractGrammar;
 
-  /** `language` is the file's detected language — `'cfml'` for `.cfc`/`.cfm`, `'cfscript'` for `.cfs`. Both dialect-switch internally; this only controls the language tag stamped onto emitted nodes/refs. */
-  constructor(filePath: string, source: string, language: Language = 'cfml') {
+  /**
+   * `language` is the file's detected language — `'cfml'` for `.cfc`/`.cfm`, `'cfscript'` for `.cfs`. Both dialect-switch internally; this only controls the language tag stamped onto emitted nodes/refs.
+   * `extractGrammar` extracts each part of the file the cfscript or cfquery grammar reads; by default the wasm extractor.
+   */
+  constructor(filePath: string, source: string, language: Language = 'cfml', extractGrammar?: ExtractGrammar) {
     this.filePath = filePath;
     this.source = source;
     this.language = language;
+    this.extractGrammar = extractGrammar ?? ((text, grammar) => new TreeSitterExtractor(filePath, text, grammar).extract());
   }
 
   extract(): ExtractionResult {
@@ -116,8 +130,7 @@ export class CfmlExtractor {
 
   /** Modern bare-script `.cfc`/`.cfm`: delegate the whole file to the cfscript grammar. */
   private extractBareScript(): void {
-    const extractor = new TreeSitterExtractor(this.filePath, this.source, 'cfscript');
-    const result = extractor.extract();
+    const result = this.extractGrammar(this.source, 'cfscript');
 
     // cfscript's `component`/`interface` node has no `name` field — a CFC's
     // component name is always implicit from its file name, never declared
@@ -516,7 +529,7 @@ export class CfmlExtractor {
       pos = expr.endIndex;
     }
 
-    const result = new TreeSitterExtractor(this.filePath, parts.join(''), 'cfscript').extract();
+    const result = this.extractGrammar(parts.join(''), 'cfscript');
     for (const ref of result.unresolvedReferences) {
       const expr = this.tagExpressionAt(ref.line - 1, ref.column);
       // Only an expression's first line moved; its later lines are verbatim.
@@ -639,8 +652,7 @@ export class CfmlExtractor {
     const inner = this.source.substring(content.startIndex, content.endIndex);
     const startLine = content.startPosition.row;
 
-    const extractor = new TreeSitterExtractor(this.filePath, inner, 'cfscript');
-    const result = extractor.extract();
+    const result = this.extractGrammar(inner, 'cfscript');
 
     // The inner TreeSitterExtractor always synthesizes its own `file`-kind
     // node scoped to just this snippet — drop it (and any edges touching it)
@@ -749,8 +761,7 @@ export class CfmlExtractor {
     const sql = this.source.substring(content.startIndex, content.endIndex);
     const startLine = content.startPosition.row;
 
-    const extractor = new TreeSitterExtractor(this.filePath, sql, 'cfquery');
-    const result = extractor.extract();
+    const result = this.extractGrammar(sql, 'cfquery');
 
     const innerFileNodeId = result.nodes.find((n) => n.kind === 'file')?.id;
     for (const ref of result.unresolvedReferences) {

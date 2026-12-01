@@ -74,6 +74,11 @@ tree-sitter-erlang = "=0.19.0"
 # The wasm rebuilt from it is table-identical to the shipped one (pascal
 # checklist §Grammar). ABI 14. Bump crate + wasm together.
 tree-sitter-pascal = "=0.10.2"
+# cfscript + cfquery: NOT a crate dep — the kernel compiles cfmleditor/
+# tree-sitter-cfml v0.26.29's sources itself (grammars/cfml, build.rs), with
+# the scanner patch the shipped wasm files are built from
+# (docs/grammars/tree-sitter-cfml.md). The crate (0.26.30) carries the
+# unpatched scanners.
 
 # tree-sitter-language: the version-agnostic LanguageFn shim for the vendored
 # grammar C (kotlin, lua, scala, dart, swift — see build.rs).
