@@ -448,7 +448,9 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
         }
         continue;
       }
-      if (daemonStatus === 'dormant' && msg?.jsonrpc !== '2.0') {
+      if (daemonStatus === 'dormant' && (msg?.jsonrpc !== '2.0' || typeof msg.method !== 'string')) {
+        // There cannot be a pending server request before we connect.
+        if (msg?.jsonrpc === '2.0' && 'id' in msg && ('result' in msg || 'error' in msg)) continue;
         writeClient({ jsonrpc: '2.0', id: null, error: { code: ErrorCodes.InvalidRequest, message: 'Invalid Request: not a valid JSON-RPC 2.0 message' } });
         continue;
       }

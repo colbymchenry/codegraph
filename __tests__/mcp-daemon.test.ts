@@ -303,11 +303,15 @@ describe('Shared MCP daemon (issue #411)', () => {
     sendInitialize(server.child, `file://${tempDir}`, 1);
     sendMessage(server.child, { jsonrpc: '2.0', method: 'notifications/initialized' });
     sendMessage(server.child, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
-    sendMessage(server.child, { jsonrpc: '2.0', id: 3, method: 'ping' });
+    sendMessage(server.child, { jsonrpc: '2.0', id: 3 }); // Invalid request, not a response.
+    sendMessage(server.child, { jsonrpc: '2.0', id: 5, method: 'ping' });
 
     expect((await waitFor(() => findResponse(server.stdout, 1), 8000)).result.serverInfo).toEqual(SERVER_INFO);
     expect((await waitFor(() => findResponse(server.stdout, 2), 8000)).result.tools).not.toHaveLength(0);
-    expect((await waitFor(() => findResponse(server.stdout, 3), 8000)).result).toEqual({});
+    expect((await waitFor(() => findResponse(server.stdout, 5), 8000)).result).toEqual({});
+    expect(server.stdout.map(line => JSON.parse(line))).toContainEqual({
+      jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request: not a valid JSON-RPC 2.0 message' },
+    });
     expect(readLockPid(realRoot)).toBeNull();
     expect(server.stderr.join('\n')).not.toContain('armed (child pid');
 
