@@ -15,13 +15,110 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### New Features
 
 - The repository now ships an agent plugin with CodeGraph skills and the MCP server config, installable from any agent that reads `.agents` plugin marketplaces, including Codex and Claude Code.
+- Nix files now parse in the native Rust engine, so indexing Nix projects such as nixpkgs and NixOS configurations is faster.
+- Visual Basic .NET now parses in the native Rust engine, so indexing VB.NET projects is faster.
+- Terraform and OpenTofu files now parse in the native Rust engine, so indexing infrastructure projects is faster.
+- ArkTS now parses in the native Rust engine, so indexing HarmonyOS and OpenHarmony projects is faster.
+- Solidity now parses in the native Rust engine, so indexing Solidity projects is faster.
+- Erlang now parses in the native Rust engine, so indexing Erlang projects is faster.
+
+### Fixes
+
+- Indexing no longer runs out of memory on a file with an extremely long chain of nested calls.
+- A doc comment that begins or ends with an invisible character such as a byte-order mark is now indexed without it.
+
+
+## [1.6.7] - 2026-11-30
+
+### Highlights
+
+- **Codex CLI gets CodeGraph context on your prompt.** `codegraph install` now offers Codex the prompt hook Claude Code has: ask how something works or what a change affects, and Codex is handed the relevant code before it picks a tool. Open Codex and type `/hooks` once after installing to review it.
+- **Settings and translation keys can be found.** In JavaScript and TypeScript, a field of an object is found by its name, by a word of its name, or by the comment above it, and `codegraph_explore` answers with the lines around it. This holds for a `const`, a default export, `module.exports`, an object handed to a call such as `defineConfig({…})`, and a class property. These used to answer "No relevant code found" for code that was there.
+- **A setting is shown beside the code that uses it.** Ask `session idle` and you get the function and the `sessionIdleMinutes` setting, where you used to get the function alone.
+- **Quicker answers about very large classes and objects.** A question that lands on a class of 10,000 methods is answered in about a third of the time.
+- **A slow tool call says what it was doing.** A "busy" answer now tells you whether the call was waiting for a free worker or had been running the whole time, and the server's log records where a slow call's time went.
+- **Upgrading:** re-index your projects with `codegraph index` after this release. Fields become findable when a project's files are indexed again.
+
+### New Features
+
+- Codex CLI can get CodeGraph context on your prompt, as Claude Code does. With Codex chosen, `codegraph install` offers a prompt hook: when you ask how something works, where it is or what a change affects, Codex is given the relevant code from your index before it picks its first tool. Codex runs a new hook only after you have reviewed it, so open Codex and type `/hooks` once after installing. Your other Codex hooks are kept, and `codegraph uninstall` removes only this one. Thanks @flipcyde101 for the request and a first implementation. (#3335)
+
+### Fixes
+
+- In JavaScript and TypeScript, a field of a settings-style object can now be found: by its name, by a word of its name, and by the comment above it. CodeGraph kept only the first 100 characters of such an object for search, so asking for a field written further down, or for a word of its comment, answered "No relevant code found" for code that was there. `codegraph_explore` now answers with the lines around the field, nested objects included, through `as const` and `satisfies`. The object can be a `const`, a default export (`export default {…}`, as a file of messages is written), `module.exports = {…}`, an object handed to a call (`export default defineConfig({…})`, `defineStore('cart', {…})`), or a property of a class. It also shows the field beside a function your question matches when the question names the field or says two words of its name, where it used to show the function alone, and does the same for a class property or an interface member the question names (`BATCH_SIZES`). `codegraph_search` and `codegraph query` list the field with its file and line, and `codegraph_node` shows it. A field with a comment is a symbol in the index (`SETTINGS.sessionIdleMinutes`). One without is found from a list of names kept with its object, which costs about 25 bytes a field where a symbol costs a thousand. `codegraph_explore` also finds an interface member or a class field by a word of its comment when nothing else matches. Run `codegraph index` to pick this up in a project indexed earlier. Thanks @easonlao for the report and @danusha2345 for a first implementation. (#3408)
+- `codegraph_explore` no longer reads every member of a very large class or object to answer a question that lands on it. Walking out from a match, it read all of a declaration's members and kept a handful: the lookup behind a question that landed on a class of 10,000 methods took 59 ms and now takes 21. The answers are the same. (#3408)
+- A long value cut short for display no longer ends in half a character. A constant shows the first 100 characters of its value. When the cut fell in the middle of an emoji, one of CodeGraph's two extractors kept half of it, which is stored as a replacement mark, and the other dropped it and left out the `...` that says the value goes on, so the same file could be indexed two ways. Both now stop before the character and mark the cut. This holds for every length-limited value in every language. (#3408)
+- The CodeGraph server's query workers now open the index read-only. They opened it for writing, so a worker that started while an index was being built or rebuilt could "repair" it part way through: rebuild the search table and put back indexes the build had set aside for speed. Repairs are the writer's job, and stay with it. (#3286)
+- When a tool call such as `codegraph_explore` is answered "busy" after 45 seconds, the message now says which it was: the call was still waiting for a free worker, or a worker had been running it all that time. It used to say "waited in the queue" for both, which sent people looking for traffic when the query itself was slow. The server's log (`.codegraph/daemon.log`) also gets one line for any call slower than 10 seconds, with how long it waited and how long it ran, and one when a call finishes after its caller stopped waiting. A tool's name is logged, never its arguments. Thanks @shenyiheyi for the report and the measurements. (#3286)
+
+## [1.6.6] - 2026-11-30
+
+### Highlights
+
+- **Indexing no longer stops on ordinary code.** A common Kotlin pattern ended the whole index build with "Maximum call stack size exceeded", and a minified JavaScript file that registers event listeners could stall it for minutes.
+- **`codegraph upgrade` works from PowerShell 7 on Windows.** It downloaded the new version and then failed to unpack it. If you are on 1.6.5 or older, run this one upgrade from Windows PowerShell or `cmd`: the fix is in the version you are upgrading to.
+- **Answers stay on what you asked for.** `codegraph_explore` asked about two or more symbols answers with those symbols and the code around them, and a question about one symbol no longer lists lines that only read a field of the same name.
+- **Express apps get their routes whatever the router is called.** Routes were found only on a variable named `app` or `router`.
+- **Preact, Solid and Vue JSX components are no longer missing.** An element with `class="…"` or `for="…"` made the component around it disappear from the graph without a warning.
+- **Objective-C++ is read as two languages.** The C++ in a `.mm` file is read as C++, so its classes, methods and callers are there.
+- **More accurate links in TypeScript, Python, Rust and Go.** Calls reach the method they mean in more cases, and fewer land on an unrelated symbol that only shares a name.
+- **Safer in shared and scripted setups.** Starting a second build while one is running no longer damages the index, a git worktree beside its repository is no longer indexed twice, and tests link to Python code in the folders a project declares for pytest or Pyright.
+- **Telemetry tells people from machines.** One new true/false field says whether CodeGraph is running inside a container, more CI systems are recognised as CI, and a build run from a source checkout sends nothing at all. `TELEMETRY.md` lists the new field, and turning telemetry off works as before.
+- **Upgrading:** re-index your projects with `codegraph index` after this release. Most of these fixes are written while indexing.
+
+### New Features
+
 - `CODEGRAPH_EXPLORE_MAX_CHARS` sets a smaller size for a `codegraph_explore` answer, for a host whose agents ask often and pay for every answer on each later turn. It is the size an answer is built to: the finished text can be up to one and a half times that number (12,000 characters for 8,000). The default answer size is unchanged.
 
 ### Fixes
 
-- Indexing no longer stalls on a minified JavaScript file that registers event listeners, such as a vendored build of echarts. A project with a folder of such bundles could spend minutes on each one, or be stopped as unresponsive. Thanks @jerryskyr for the report. (#3501)
+#### Setup and the CLI
+
+- A development build no longer sends telemetry. CodeGraph run from a source checkout (a clone of this repository) recorded and sent usage like a release, and each run in a fresh home folder, such as a test sandbox or an agent's scratch directory, was counted as a machine never seen before. `codegraph telemetry status` says "development build" there, and `CODEGRAPH_TELEMETRY=1` switches one on to test telemetry itself. The npm package and the release bundles are unchanged.
+- Telemetry now says whether CodeGraph is running inside a container or a cloud workspace (Docker, Podman, Kubernetes, Codespaces, Gitpod, a dev container), as one true/false field named `container`, and recognises CI systems that do not set `CI` (Jenkins, TeamCity, Azure Pipelines and others). A fresh container starts with an empty home folder and so a new anonymous machine id, and the usage numbers counted each one as a machine never seen before. Nothing about the container is read or sent beyond whether there is one. `TELEMETRY.md` lists the field, and turning telemetry off works as before.
+- The prompt hook reaches the project's running daemon again under a umask of `0002`, the default on Ubuntu. `.codegraph/` is group-writable there, the hook refuses a socket in such a folder, and the daemon kept binding one in it; it now binds the temp-directory socket, which the hook accepts. Thanks @inth3shadows for the report. (#3417)
+- On Windows, `codegraph upgrade` works again when CodeGraph was started from a PowerShell 7 window, or by an agent running in one. It downloaded the new version and then failed to unpack it, leaving the old version in place, with the real error buried under megabytes of progress output. `install.ps1` started that way is fixed too. Thanks @lifei6671 and @satorkain for the reports. (#3436, #3502)
+
+#### Answers from `codegraph_explore`
+
+- `codegraph_explore` asked for a dotted name such as `res.send` no longer answers with only a test's mock of it when the project defines that function itself. Thanks @inth3shadows for the report. (#3428)
+- `codegraph_explore` asked about one function, class or constant no longer lists a line that only reads an attribute or a field spelled the same (`self.prompt` for a function `prompt`, `box.MAX_ITEMS` for a constant `MAX_ITEMS`) under "Used by", or counts it in "N sites depend on it". Thanks @inth3shadows for the report. (#3431)
 - `codegraph_explore` and `codegraph explore` answer a query that names two or more symbols with those symbols and the code around them, sized to what was named, instead of filling the whole answer with code that only shares a word with the names. Words beside the names no longer widen the search. A symbol the query names is never left out to make the answer smaller: every file one is defined in has a place in the answer, and where the smaller answer still cannot show one that the full-size answer does, you get the full-size answer. `CODEGRAPH_EXPLORE_NAMED_SIZING=0` restores the old answer for every query.
 
+#### Indexing and sync
+
+- Indexing no longer stalls on a minified JavaScript file that registers event listeners, such as a vendored build of echarts. A project with a folder of such bundles could spend minutes on each one, or be stopped as unresponsive. Thanks @jerryskyr for the report. (#3501)
+- `codegraph init` and `codegraph sync` no longer hang on a named pipe (FIFO) that has the name of a file CodeGraph reads, such as `package.json`, `.gitignore`, `go.mod`, `tsconfig.json` or `codegraph.json`. It is skipped like a file that can't be read and is never written to; a link to a regular file is still read. Thanks @inth3shadows for the report. (#3308)
+- Running `codegraph index` while `codegraph init` is still building that project's index no longer breaks the first build: `index` reports the lock and stops before it touches the database, so `init` finishes with a complete index instead of failing and leaving an empty one. Thanks @jonjomckay for the report and the fix. (#3494)
+- A linked git worktree is no longer indexed as duplicate code when the indexed folder is not itself a git repository, such as a folder holding several repos with `git worktree add ../<repo>-<topic>` beside them. The watcher and scoped syncs also skip a worktree made while the daemon runs. Worktree files an earlier version indexed leave the index at the next full sync. Thanks @mrobst for the report. (#3495)
+
+#### JavaScript, TypeScript, Vue, Svelte and Astro
+
+- TypeScript's variance annotations on a type parameter (`interface Effect<out A, in E>`, `class Box<in out T>`) are read without a parse error, so a file that uses them is parsed by the native kernel like any other. Thanks @inth3shadows for the report. (#3276)
+- TypeScript and JavaScript: a method call on a value that is only named like a class (`ky.create()` beside `class Ky`) is no longer linked to that class's static method, which an instance can't reach. Thanks @inth3shadows for the report. (#3429)
+- TypeScript: a local filled in by a method call (`const s = m.make()`) takes the type that method declares it returns, on a class, an interface or a type alias, so a call on it links to that type's method even when another class has a method of the same name. Thanks @inth3shadows for the report. (#3422)
+- TypeScript and JavaScript: a call on a browser value held in a local, reached through a chain, another local or a project function that returns a DOM type (`const canvas = createCanvas(); const ctx = canvas.getContext('2d')!; ctx.translate(…)`), is no longer linked to the project's only method of that name. Thanks @inth3shadows for the report. (#3444)
+- TypeScript: a callback's parameter typed only by the function type its function is declared with (`const onChange: OnChange = ({ scene }) => …`) takes that type, and a `.tsx` file's by-name fallback also considers methods declared in `.ts` files, so `scene.mutateElement()` links to `Scene` and not to another class with a method of that name. Thanks @inth3shadows for the report. (#3443)
+- JavaScript, JSX and Vue: an element that writes a reserved word as an attribute or in its name (`<div class="title">`, `<label for="name">`, `<this.props.component />`), as Preact, Solid and Vue's JSX do, is now read. A Vue `<script>` with one was reported as a file that could not be parsed, and in a `.jsx` or `.js` file the component around the element and the calls it made were missing without a warning; re-index such projects after upgrading. Thanks @alexblair for the report. (#3498)
+- Svelte and Astro: a `<script>` written inside a template expression, a string, an HTML comment or a quoted attribute, such as ``{@html `<script type="application/ld+json">${JSON.stringify(schema)}</script>`}``, is no longer read as a script block, so the file is no longer reported as "could not be parsed" and, when the closing tag is escaped, the component's own script keeps its symbols. A `<script>` whose `type` is not JavaScript is treated as data. Thanks @wxhou for the report. (#3489)
+- Express: routes registered on a router or an app under any name are now found, not only on one named `app` or `router`: `const routes = Router()`, `export const usersRouter = express.Router()`, a class field, or a parameter typed `Router` or `Application`. A project that names its routers this way had almost none of its routes; re-index Express projects after upgrading. Thanks @iagomdb for the report. (#3473)
+- A client request, or a test's request, is no longer linked to a route made only of wildcards or parameters (`/**`, `/*splat`, `/[...slug]`, `/:bucket/:object`), which every unmatched request used to land on. A route with a real prefix (`/api/*`) still serves what is under it.
+
+#### Python
+
+- Python: a parameter or local named like a function the file imports is no longer linked to that function when it is read as a value (`prompt_text = prompt` inside `def __init__(self, prompt=False)`). Thanks @inth3shadows for the report. (#3430)
+- Python: a method call on a `with … as (out, err)` target or a loop variable that holds a standard-library object (an `io.BytesIO`, a `threading.Thread`) is no longer linked to the project's only method of that name. Thanks @inth3shadows for the report. (#3446)
+- Python: a loop or comprehension variable takes the element type of what it runs over (`for widget in items` with `items: list[Parameter]`), and a decorated function used as a value takes its decorator's declared return type, instead of the class their name resembles. Thanks @inth3shadows for the report. (#3445)
+- Python and Go: an attribute or a field read as a value (`prompt(option.prompt)`, `label = option.prompt`, `run(tt.req)`) is no longer linked to an unrelated function that happens to be the only one of that name in the project. Such a link now stands only when the value is read through the function's own module or package (`termui.prompt`).
+- Python: a module under a folder the project declares as an import root for its tools is now found, so `import helpers` in a test links to `server/helpers.py` when `pyproject.toml` says `pythonpath = ["server"]`, and `callers`, `affected` and the blast radius list that test. pytest's `pythonpath` and Pyright's and BasedPyright's `extraPaths` are read wherever those tools read them. Thanks @justinbuhler for the report. (#3470)
+
+#### Rust, Go, Kotlin and Objective-C++
+
+- In Rust, a chain of method calls that starts from a parameter or variable written with a dependency's or std's type, like `resp.status().is_success()` on a `resp: reqwest::blocking::Response`, no longer links its last call to a project type's method of the same name. Thanks @Egrn for the report and @maxmilian for the fix. (#3483)
+- Rust: a function passed as a value inside a macro's arguments (`assert!(xs.iter().all(pred))`, `vec![on_a, on_b]`, `json!({ "rows": items.iter().filter_map(row).collect::<Vec<_>>() })`) is now referenced as it is outside one, so its callers and impact include that use. A macro the file declares with `macro_rules!` whose rules take Rust code is read as well, its calls included; re-index Rust projects after upgrading. Thanks @Egrn for the report. (#3484)
+- Go: a local assigned from a call of a local closure (`_, r := split(x)`) takes the type the closure's signature returns, not the type of a closure parameter that shares its name. A local whose call can't be read is left untyped instead of taking another variable's type. Thanks @inth3shadows for the report. (#3448)
+- Kotlin: indexing no longer fails with "Maximum call stack size exceeded" on a class that keeps a constructor parameter in a backing property and reads it back through a local of the parameter's name (`private val _prefs = prefs`, then `val prefs = _prefs`); this had stopped the whole index build since 1.6.3. A property's initializer is now read where it is written, so such a call links to the method of the parameter's type. Thanks @b3er for the report. (#3527)
+- Objective-C++: C++ written in a `.mm` file outside `@interface` / `@implementation` blocks is now read as C++. An out-of-line method such as `int Counter::increment() { … }` is a method of its class and keeps its callers, a namespace or a class is no longer a function named after its keyword, and a brace initializer in a body (`Block<int, 2> b{1, 2};`) no longer makes every definition after it part of that function. Re-index projects with `.mm` files after upgrading. Thanks @CG911 for the report. (#3505)
 
 ## [1.6.5] - 2026-11-28
 
@@ -2064,3 +2161,5 @@ Thanks @andreinknv for the substantive draft this release was based on.
 [1.6.3]: https://github.com/colbymchenry/codegraph/releases/tag/v1.6.3
 [1.6.4]: https://github.com/colbymchenry/codegraph/releases/tag/v1.6.4
 [1.6.5]: https://github.com/colbymchenry/codegraph/releases/tag/v1.6.5
+[1.6.6]: https://github.com/colbymchenry/codegraph/releases/tag/v1.6.6
+[1.6.7]: https://github.com/colbymchenry/codegraph/releases/tag/v1.6.7

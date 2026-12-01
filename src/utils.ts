@@ -33,6 +33,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { threadId } from 'worker_threads';
+import { readRegularFileSync } from './file-limits';
 
 // ============================================================
 // SECURITY UTILITIES
@@ -590,9 +591,10 @@ export class FileLock {
   private readHolder(): LockHolder {
     let content: string;
     try {
-      content = fs.readFileSync(this.lockPath, 'utf-8').trim();
+      content = readRegularFileSync(this.lockPath, 'utf-8').trim();
     } catch (err) {
-      // Unreadable is not proof the holder is gone: leave it to `codegraph unlock`.
+      // Unreadable (or no regular file: a FIFO would park the read) is not proof
+      // the holder is gone: leave it to `codegraph unlock`.
       return (err as NodeJS.ErrnoException).code === 'ENOENT' ? { state: 'free' } : { state: 'held' };
     }
     if (content === '') {
@@ -617,7 +619,7 @@ export class FileLock {
     if (!this.held) return;
     try {
       // Only remove if we still own it (check PID)
-      const content = fs.readFileSync(this.lockPath, 'utf-8').trim();
+      const content = readRegularFileSync(this.lockPath, 'utf-8').trim();
       if (parseInt(content, 10) === process.pid) {
         fs.unlinkSync(this.lockPath);
       }

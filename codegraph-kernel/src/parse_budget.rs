@@ -57,6 +57,48 @@ pub fn parse(parser: &mut Parser, source: &str) -> Result<Tree, String> {
     })
 }
 
+/// [`parse`], for a walker that defers any tree with an error: it also stops
+/// the parse once tree-sitter reports every version of it in error
+/// (`ParseState::has_error`, set when an error is pushed while no version is
+/// left outside one), and returns `Ok(None)` then. From that point every tree
+/// the parse could still build holds an ERROR or MISSING node, since later
+/// versions only split from the ones in error and recovery keeps what it skips
+/// inside an ERROR. So the file would defer anyway, and its native parse ends
+/// at its first such error instead of running to the end and through the
+/// error recovery after it, which costs a deferring file as much as the wasm
+/// parse it then gets. A stop is only ever a deferral: the wasm extractor reads
+/// the file, as it does every file that defers. The flag is read when
+/// tree-sitter reports progress, every 100 operations, and a later recovery
+/// that leaves a version outside an error clears it again, so a parse whose
+/// error is recovered by inserting a missing token, or a small file that ends
+/// between two reports, still runs to the end and defers on its tree.
+pub fn parse_unless_in_error(parser: &mut Parser, source: &str) -> Result<Option<Tree>, String> {
+    let deadline = DEADLINE.with(Cell::get);
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut read = |i: usize, _: Point| (i < len).then(|| &bytes[i..]).unwrap_or_default();
+    let in_error = Cell::new(false);
+    let mut cancel = |state: &ParseState| {
+        if deadline.is_some_and(|(d, _)| Instant::now() >= d) {
+            return true;
+        }
+        if state.has_error() {
+            in_error.set(true);
+            return true;
+        }
+        false
+    };
+    let tree = parser.parse_with_options(&mut read, None, Some(ParseOptions::new().progress_callback(&mut cancel)));
+    match tree {
+        Some(tree) => Ok(Some(tree)),
+        None if in_error.get() => Ok(None),
+        None => Err(match deadline {
+            Some((d, ms)) if Instant::now() >= d => format!("timeout: the parse ran past its {ms}ms budget"),
+            _ => "parser returned null tree".to_string(),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

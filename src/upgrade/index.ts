@@ -31,6 +31,7 @@ import * as path from 'path';
 import * as https from 'https';
 import { spawnSync } from 'child_process';
 import { ansiColorsEnabled } from '../ui/color';
+import { IMPORT_OWN_ARCHIVE_MODULE, windowsPowerShellEnv } from '../windows-powershell';
 
 export const REPO = 'colbymchenry/codegraph';
 export const NPM_PACKAGE = '@colbymchenry/codegraph';
@@ -789,6 +790,10 @@ export function buildWindowsUpgradeScript(bundleRoot: string, version: string, a
   // WINDOWS_UPGRADE_DAMAGED when the rollback could not restore every file.
   return [
     `$ErrorActionPreference='Stop'`,
+    // With no console to draw on (an agent, a pipe), PowerShell writes every
+    // progress update to stderr as CLIXML: about 30 KB for each megabyte
+    // downloaded, around the one line that says what went wrong (#3502).
+    `if ([Console]::IsOutputRedirected -or [Console]::IsErrorRedirected) { $ProgressPreference='SilentlyContinue' }`,
     WINDOWS_SWAP_FUNCTION,
     `$dest=${psQuote(bundleRoot)}`,
     `$url=${psQuote(url)}`,
@@ -796,14 +801,16 @@ export function buildWindowsUpgradeScript(bundleRoot: string, version: string, a
     `$stage=Join-Path (Split-Path -Parent $dest) ('.staging-'+[guid]::NewGuid().ToString('N').Substring(0,8))`,
     `$code=0`,
     `try {`,
-    `  Write-Host "Downloading $url"`,
+    // Not Write-Host: with no console its text also goes to stderr as a CLIXML record.
+    `  [Console]::Out.WriteLine("Downloading $url")`,
     `  New-Item -ItemType Directory -Force -Path $tmp | Out-Null`,
     `  $zip=Join-Path $tmp 'cg.zip'`,
     `  Invoke-WebRequest -Uri $url -OutFile $zip`,
+    ...IMPORT_OWN_ARCHIVE_MODULE.map((line) => `  ${line}`),
     `  Expand-Archive -Path $zip -DestinationPath $stage -Force`,
     `  $inner=Join-Path $stage 'codegraph-${target}'`,
     `  Install-CodeGraphFiles $(if(Test-Path $inner){$inner}else{$stage}) $dest`,
-    `  Write-Host "Installed CodeGraph ${version} to $dest"`,
+    `  [Console]::Out.WriteLine("Installed CodeGraph ${version} to $dest")`,
     `} catch {`,
     `  [Console]::Error.WriteLine($_.Exception.Message)`,
     `  $code=if($_.Exception.Data['codegraphDamaged']){${WINDOWS_UPGRADE_DAMAGED}}else{1}`,
@@ -825,7 +832,9 @@ function upgradeWindowsBundle(
   // parses it. Encoding sidesteps all shell quoting — the canonical approach.
   const encoded = Buffer.from(script, 'utf16le').toString('base64');
   deps.log(c.dim(`Downloading and installing ${latest}…`));
-  const code = deps.run('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded]);
+  // Without the module path a PowerShell 7 parent leaves in the environment
+  // (#3436): see windowsPowerShellEnv.
+  const code = deps.run('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded], windowsPowerShellEnv());
   if (code !== 0) {
     // The script has already printed what went wrong and what to do.
     if (code === WINDOWS_UPGRADE_DAMAGED) {

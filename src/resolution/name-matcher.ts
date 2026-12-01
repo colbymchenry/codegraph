@@ -7,6 +7,7 @@
 import { importsBoundTo } from './import-lookup';
 import * as fs from 'fs';
 import * as path from 'path';
+import { readRegularFileSync } from '../file-limits';
 import { Language, Node, IMPLICIT_RECORD_ACCESSOR_DOC } from '../types';
 import { escapeRegExp, escapesRoot, maxOf, minOf } from '../utils';
 import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, isSupertypeTarget, CPP_DEFINE_SIGNATURE, isInheritanceRef, isImportableKind } from './types';
@@ -28,7 +29,7 @@ import { ambientModuleDeclarations, declaringFileAnswers, inBlock, isDeclaration
 import { leavesWorkspaceRoot } from './workspace-packages';
 import { isMinifiedContent } from '../extraction/generated-detection';
 import { getCargoWorkspaceCrateMap, parsePackageName, parseTargetPaths, parseWorkspaceMembers } from './frameworks/cargo-workspace';
-import { blankRustCode, readRustScopes, rustBindingAt, rustInnerBlockAt, rustBoundsOf, rustFnAt, rustImplAt, splitRustTopLevel, type RustBinding, type RustClosureCallee, type RustPatternSite, type RustScopes } from './rust-scopes';
+import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInnerBlockAt, rustBoundsOf, rustFnAt, rustImplAt, splitRustTopLevel, type RustBinding, type RustClosureCallee, type RustPatternSite, type RustScopes } from './rust-scopes';
 import { lineAt, linesOf } from './synth-utils';
 import { nodesAroundLine, nodesNamed, nodesAroundLineIn } from './nodes-around';
 /**
@@ -174,6 +175,17 @@ const LANGUAGE_FAMILY: Record<string, string> = {
   svelte: 'web', vue: 'web', astro: 'web',
   cfml: 'cfml', cfscript: 'cfml',
 };
+/**
+ * One language written in two kinds of file: TypeScript in `.ts` and `.tsx`,
+ * JavaScript in `.js` and `.jsx`. Narrower than a family, whose members only
+ * share a runtime.
+ */
+function sameScriptLanguage(a: string, b: string): boolean {
+  if (a === b) return true;
+  return (a === 'typescript' || a === 'tsx') ? (b === 'typescript' || b === 'tsx')
+    : (a === 'javascript' || a === 'jsx') && (b === 'javascript' || b === 'jsx');
+}
+
 export function sameLanguageFamily(a: string, b: string): boolean {
   if (a === b) return true;
   const fa = LANGUAGE_FAMILY[a];
@@ -418,9 +430,34 @@ function matchMemberFunctionRef(ref: UnresolvedRef, context: ResolutionContext):
   // `device=self.parent.device` is a model field, not the project's one
   // `device` method (a GraphQL filter's). A veto, never a filter — filtering
   // first would promote some other lone match into a new guess.
+  //
+  // A lone function likewise stands only when the receiver is the module that
+  // declares it: `option.prompt`, an attribute a parameter carries, is not the
+  // project's one `prompt()` function, which code reaches as `termui.prompt`
+  // or by its bare name.
   const unique = result(context.getNodesByName(member), 0.8);
   const target = unique ? context.getNodeById?.(unique.targetNodeId) : null;
-  return target && target.kind === 'method' && !sharesReceiverWord(receiverLink(receiver), target) ? null : unique;
+  if (target?.kind === 'method') return sharesReceiverWord(receiverLink(receiver), target) ? unique : null;
+  if (target?.kind === 'function') return namesModuleOf(receiver, target, context) ? unique : null;
+  return unique;
+}
+
+/**
+ * Whether a dotted receiver's last link is the module that declares the
+ * function `fn`, the only thing a module-level function is a member of: in
+ * Python the file (`termui.prompt` for `termui.py`) or, for a package's
+ * `__init__.py`, its folder; in Go the package, by its `package` clause or
+ * else its directory. A function declared inside another is no module's
+ * member.
+ */
+function namesModuleOf(receiver: string, fn: Node, context: ResolutionContext): boolean {
+  if (fn.qualifiedName.includes('::')) return false;
+  const last = receiver.slice(receiver.lastIndexOf('.') + 1);
+  const parts = fn.filePath.split(/[\\/]/).filter(Boolean);
+  const folder = parts[parts.length - 2];
+  if (fn.language === 'go') return last === (goPackageClause(fn.filePath, context) ?? folder);
+  const stem = (parts[parts.length - 1] ?? '').replace(/\.[^.]*$/, '');
+  return last === (stem === '__init__' ? folder : stem);
 }
 
 function pythonRefClass(name: string, ref: UnresolvedRef, context: ResolutionContext): Node | null {
@@ -633,12 +670,28 @@ function isPythonModuleGlobal(node: Node, context: ResolutionContext): boolean {
       n.startLine <= node.startLine && n.endLine >= node.startLine);
 }
 
-/** How one line binds a name: `global`, a plain `name = value` / `name: T`, an import, or any other binding. */
+/**
+ * What a `for` or `with` target takes its value from, where the statement
+ * gives one plain name one value: the iterable of `for name in <iterable>` (a
+ * loop statement or a comprehension clause), or the context manager of `with
+ * <manager> as name` / `as (a, name)` and the name's place in that tuple.
+ */
+type PythonTargetSource =
+  | { kind: 'loop'; iterable: string }
+  | { kind: 'with'; manager: string; index: number | null };
+
+/**
+ * How one line binds a name: `global`, a plain `name = value` / `name: T`, an
+ * import, or any other binding. A loop or `with` target says what it is bound
+ * from when that can be read (`from`, on the statement's first line), and
+ * `repeated` marks one read again on a continuation line of its statement,
+ * whose first line has already reported it.
+ */
 type PythonBinding =
   | { kind: 'global' }
   | { kind: 'assign'; type: string | null; value: string; line: number }
   | { kind: 'import'; key: string }
-  | { kind: 'other' };
+  | { kind: 'other'; from?: PythonTargetSource; line?: number; repeated?: boolean };
 
 const PYTHON_STATEMENT_STARTS = new WeakMap<ResolutionContext, Map<string, boolean[]>>();
 /** Per line: does it start a statement (bracket depth 0, no `\` continuation)? String contents are skipped. */
@@ -719,9 +772,12 @@ function pythonAssignment(line: string): { targets: string[]; value: string; aug
 /**
  * Every way the statement starting at line `index` binds `name`, read across
  * its continuation lines. Only statement lines can assign or import; any line
- * can bind through `as`, a loop, a lambda or the walrus.
+ * can bind through `as`, a loop, a lambda or the walrus. With `sources`, a
+ * loop or `with` target also says what it is bound from: only the reader that
+ * types a local asks (pythonScopeBindings, kept per def and name), since
+ * whether a name is bound at all is asked for every reference.
  */
-function pythonLineBindings(lines: string[], index: number, statements: boolean[], name: string): PythonBinding[] {
+function pythonLineBindings(lines: string[], index: number, statements: boolean[], name: string, sources = false): PythonBinding[] {
   let line = lines[index]!;
   if (statements[index]) for (let j = index + 1; j < lines.length && !statements[j]; j++) line += '\n' + lines[j];
   const out: PythonBinding[] = [];
@@ -766,10 +822,147 @@ function pythonLineBindings(lines: string[], index: number, statements: boolean[
       else if (new RegExp(`^\\s*del\\b`).test(line)) out.push({ kind: 'other' });
     }
   }
-  if (new RegExp(`\\b${escapeRegExp(name)}[ \\t]*:=|\\bas[ \\t]+${escapeRegExp(name)}\\b`).test(line)) out.push({ kind: 'other' });
-  for (const loop of line.matchAll(/\bfor\s+([^:]+?)\s+in\b/g)) if (word.test(loop[1]!)) out.push({ kind: 'other' });
+  const n = escapeRegExp(name);
+  // A target read from its statement's first line says what it is bound from;
+  // on a continuation line it is that same binding, read a second time.
+  const first = statements[index] === true;
+  const target = (from: PythonTargetSource | undefined): PythonBinding =>
+    first ? (from ? { kind: 'other', from, line: index } : { kind: 'other' }) : { kind: 'other', repeated: true };
+  if (new RegExp(`\\b${n}[ \\t]*:=`).test(line)) out.push({ kind: 'other' });
+  // `as name`, and `as (a, name)` / `as [a, name]`, which a `with` gives one value each.
+  if (new RegExp(`\\bas[ \\t]+${n}\\b|\\bas\\s*[(\\[][^)\\]]*(?<![\\w.])${n}\\b`).test(line)) {
+    out.push(target(sources && first ? pythonWithSource(line, name) : undefined));
+  }
+  // (Only a statement's first few loops over the name are read for what they bind it from.)
+  let read = 0;
+  for (const loop of line.matchAll(/\bfor\s+([^:]+?)\s+in\b/g)) {
+    if (!word.test(loop[1]!)) continue;
+    const plain = sources && first && loop[1]!.trim() === name && read++ < 4;
+    out.push(target(plain ? pythonLoopSource(line, loop.index!, loop.index! + loop[0].length) : undefined));
+  }
   for (const lambda of line.matchAll(/\blambda\b([^:]*):/g)) if (word.test(lambda[1]!)) out.push({ kind: 'other' });
   return out;
+}
+
+/**
+ * The iterable of the `for <name> in` clause at `forAt` of a statement, the
+ * text after its `in` (at `afterIn`): a loop statement's runs to the `:` that
+ * ends its header, a comprehension's to its next `if` / `for` clause or to the
+ * bracket that closes it. Undefined when it cannot be cut out whole, and for
+ * a clause that is text in a string.
+ *
+ * Read a physical line at a time from the clause on, strings blanked as it
+ * goes: a statement can be a table of ten thousand rows, and each of them a
+ * clause.
+ */
+function pythonLoopSource(statement: string, forAt: number, afterIn: number): PythonTargetSource | undefined {
+  let base = statement.lastIndexOf('\n', forAt) + 1;
+  let stop = statement.indexOf('\n', forAt);
+  if (stop < 0) stop = statement.length;
+  if (afterIn > stop) return undefined;
+  let code = pythonBlankStrings(statement.slice(base, stop));
+  if (!code.startsWith('for', forAt - base)) return undefined;
+  const isStatement = base === 0 && /^\s*(?:async\s+)?$/.test(code.slice(0, forAt));
+  let depth = 0;
+  let end = -1;
+  for (let i = afterIn, rows = 0; end < 0; i++) {
+    if (i >= stop) {
+      // The clause goes on, on the next line of the statement.
+      if (stop >= statement.length || ++rows > 64) return undefined;
+      base = stop + 1;
+      stop = statement.indexOf('\n', base);
+      if (stop < 0) stop = statement.length;
+      code = pythonBlankStrings(statement.slice(base, stop));
+      i = base - 1;
+      continue;
+    }
+    const c = code[i - base]!;
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') {
+      if (depth === 0) {
+        if (isStatement) return undefined;
+        end = i;
+      } else depth--;
+    } else if (depth === 0) {
+      if (isStatement ? c === ':' : (i === base || /\s/.test(code[i - base - 1]!)) && /^(?:if|for|async)\b/.test(code.slice(i - base, i - base + 6))) end = i;
+    }
+  }
+  const iterable = statement.slice(afterIn, end).trim();
+  return iterable ? { kind: 'loop', iterable } : undefined;
+}
+
+/**
+ * What a `with` statement binds `name` from: the context manager of the item
+ * whose target is the name itself (`with open(p) as name`), or a flat tuple or
+ * list of plain names holding it once (`as (out, name)`), with its place
+ * there. Undefined for any other statement, and for a target of another
+ * shape (a nested or starred one) or a name the statement binds twice.
+ */
+function pythonWithSource(statement: string, name: string): PythonTargetSource | undefined {
+  const head = /^\s*(?:async\s+)?with\b/.exec(statement);
+  if (!head || statement.length > 4000) return undefined;
+  const code = pythonBlankStrings(statement);
+  // The header runs to the `:` at bracket depth 0.
+  let depth = 0;
+  let end = -1;
+  for (let i = head[0].length; i < code.length && end < 0; i++) {
+    const c = code[i]!;
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (c === ':' && depth === 0) end = i;
+  }
+  if (end < 0) return undefined;
+  let from = head[0].length;
+  let to = end;
+  while (from < to && /\s/.test(code[from]!)) from++;
+  while (to > from && /\s/.test(code[to - 1]!)) to--;
+  // `with (a() as x, b() as y):` wraps its items in one pair of parentheses.
+  if (code[from] === '(' && pythonClosingParen(code, from) === to - 1 && /\sas\s/.test(code.slice(from + 1, to - 1)) &&
+      pythonTopLevelAs(code, from, to) < 0) {
+    from++;
+    to--;
+  }
+  let found: Extract<PythonTargetSource, { kind: 'with' }> | undefined;
+  let start = from;
+  depth = 0;
+  for (let i = from; i <= to; i++) {
+    const c = i < to ? code[i]! : ',';
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    if (c !== ',' || depth !== 0) continue;
+    const as = pythonTopLevelAs(code, start, i);
+    if (as >= 0) {
+      const written = code.slice(as + 2, i).trim();
+      let place: number | null | undefined;
+      if (written === name) place = null;
+      else if (/^[(\[][\s\S]*[)\]]$/.test(written)) {
+        const parts = pythonTopLevelParts(written.slice(1, -1)).map((p) => p.trim());
+        if (parts[parts.length - 1] === '') parts.pop();
+        if (parts.every((p) => /^[A-Za-z_]\w*$/.test(p)) && parts.filter((p) => p === name).length === 1) place = parts.indexOf(name);
+      }
+      if (place !== undefined) {
+        if (found) return undefined;
+        found = { kind: 'with', manager: statement.slice(start, as).trim(), index: place };
+      } else if (pythonTargetBinds(written, name)) {
+        return undefined;
+      }
+    }
+    start = i + 1;
+  }
+  return found && found.manager ? found : undefined;
+}
+
+/** Where the last ` as ` at bracket depth 0 of `code[from, to)` starts, or -1. */
+function pythonTopLevelAs(code: string, from: number, to: number): number {
+  let depth = 0;
+  let at = -1;
+  for (let i = from; i < to; i++) {
+    const c = code[i]!;
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (depth === 0 && c === 'a' && code[i + 1] === 's' && /\s/.test(code[i - 1] ?? '') && /[\s(\[]/.test(code[i + 2] ?? '')) at = i;
+  }
+  return at;
 }
 
 /**
@@ -1826,6 +2019,18 @@ export function matchFunctionRef(
   // test's parameter of its name receives.
   if (ref.language === 'python' && !candidates.some((n) => isFixtureInReach(n, ref.filePath, context)) &&
       isPythonLocallyBound(ref.referenceName, ref, context)) return null;
+  // That scan leaves a name the file imports to the import. Where the code
+  // around the reference binds such a name itself, the import was refused
+  // (isImportShadowedByPythonBinding), and no module-level namesake is meant
+  // either. A def nested where the reference can see it is that binding (#3430).
+  // A class keeps its link: a local named like a class the file imports is
+  // that class as a rule (`BaseModel = import_cached_base_model()`).
+  if (ref.language === 'python' && pythonFromImports(ref.filePath, context).has(ref.referenceName) &&
+      !candidates.some((n) => isFixtureInReach(n, ref.filePath, context)) &&
+      pythonReceiverBinding(ref.referenceName, ref, context) === 'local') {
+    candidates = candidates.filter((n) => n.kind !== 'function' || n.qualifiedName.includes('::'));
+    if (candidates.length === 0) return null;
+  }
   // Likewise a JS/TS parameter or local: lodash's `baseHas(object, key)` passes its own `object`.
   const jsLocal = jsFunctionLocalScope(ref.referenceName, ref, context);
   if (jsLocal) {
@@ -3791,6 +3996,27 @@ function goLocalDeclAt(index: GoScopeIndex, name: string, at: number): GoDecl | 
     if (at > scope[0] && at < scope[1] && (!found || scope[0] > found[0])) found = scope;
   }
   return found?.[2];
+}
+
+/**
+ * The declaration a Go `:=` assigns to rather than declares. A short variable
+ * declaration only declares the names that are new: one declared earlier in
+ * the same block — the function's parameters and results, for the block that
+ * is its body — is assigned, and keeps its type. `f, err := CreateTemp(…)` in
+ * `func newFile(t *testing.T) (f *File) {…}` assigns the result `f`.
+ * Undefined when `local` is the name's first declaration in its block.
+ */
+function goRedeclared(index: GoScopeIndex, name: string, local: GoDecl): GoDecl | undefined {
+  if (local.kind !== 'local' || !local.value) return undefined;
+  const block = goBlockAt(index, local.at);
+  if (!block) return undefined;
+  let found: GoDecl | undefined;
+  for (const [from, to, d] of goScopesOf(index, name)) {
+    if (d === local || local.at <= from || local.at >= to) continue;
+    const same = d.kind === 'param' ? d.body === block[0] : d.kind === 'local' && goBlockAt(index, d.at)?.[0] === block[0];
+    if (same && (!found || d.at > found.at)) found = d;
+  }
+  return found;
 }
 
 /**
@@ -7543,6 +7769,25 @@ function receiverLink(receiver: string): string {
   return links.length > 1 && /^[A-Z][A-Z0-9_]+$/.test(last) ? links[links.length - 2]! : last;
 }
 
+/**
+ * Is a TS/JS receiver, by its last link, at best an instance of `method`'s
+ * owner, never the owner itself (#3429)? A lower-case name that only
+ * resembles the owner's (`ky` beside `class Ky`, `userService` beside
+ * `UserService`) is: JavaScript looks a member up on the instance's
+ * prototype chain, where no static method is. The owner's own name is the
+ * owner (`Ky.create()`, and `ky.extend()` for a member assigned on a function
+ * `ky`), a capitalised name may be the class under another, and `this`,
+ * `super`, `self` and `x.constructor` are whatever the code around them makes
+ * them.
+ */
+function jsNamesAtBestAnInstance(link: string, method: Node): boolean {
+  if (/^(?:this|super|self|constructor)$/.test(link)) return false;
+  const first = link.charAt(0);
+  if (first === first.toUpperCase()) return false;
+  const cut = method.qualifiedName.lastIndexOf('::');
+  return cut <= 0 || method.qualifiedName.slice(0, cut).split(/::|\./).pop() !== link;
+}
+
 /** The standard-library method names of a language whose receiver-less guesses need the receiver to name the owner. */
 function stdMethodNames(language: string): ReadonlySet<string> | null {
   switch (language) {
@@ -8848,7 +9093,7 @@ function csharpProjectStaticUsings(dir: string, context: ResolutionContext, memo
     if (!/\.(?:csproj|props)$/i.test(entry)) continue;
     let text = '';
     try {
-      text = fs.readFileSync(path.join(context.getProjectRoot(), dir === '.' ? '' : dir, entry), 'utf8');
+      text = readRegularFileSync(path.join(context.getProjectRoot(), dir === '.' ? '' : dir, entry), 'utf8');
     } catch {
       continue;
     }
@@ -8914,7 +9159,7 @@ function csharpProjectUsings(dir: string, context: ResolutionContext, memo: Map<
     if (!/\.(?:csproj|props)$/i.test(entry)) continue;
     let text = '';
     try {
-      text = fs.readFileSync(path.join(context.getProjectRoot(), root ? '' : dir, entry), 'utf8');
+      text = readRegularFileSync(path.join(context.getProjectRoot(), root ? '' : dir, entry), 'utf8');
     } catch {
       continue;
     }
@@ -12638,6 +12883,14 @@ export function matchRustUseBoundName(ref: UnresolvedRef, context: ResolutionCon
       return { original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: 'import' };
     }
   }
+  // A value read back from a macro's tokens (#3484) may be the name a pattern
+  // binds there, which the tokens can't tell from a call's argument: the
+  // `count` of `assert!(xs.iter().all(|x| if let Some(count) = x { … }))`.
+  // A name written to bind it is no function's.
+  if (ref.referenceKind === 'function_ref') {
+    const scopes = rustScopesOf(ref.filePath, context);
+    if (scopes && rustBindsNameAt(scopes, name, offset)) return null;
+  }
   const visible = rustVisibleUse(name, ref.filePath, offset, context);
   const local = ref.referenceKind === 'references' ? null : rustShadowingLocal(name, ref, offset, visible, context);
   let target: Node | null | undefined;
@@ -13272,13 +13525,129 @@ export function isRustCallUnreachable(target: Node, ref: UnresolvedRef, guessed:
       isRustProjectNamed(named, RUST_OWNER_TYPE_KINDS, context);
   }
   const trait = rustImplTraitOf(target, context);
-  if (trait === '' || isRustProjectNamed(trait, RUST_TRAIT_KIND, context)) return false;
+  if (trait === '') return rustTraitOf(target, context) === null && rustReceiverIsOutsideOnly(target, ref, context);
+  if (isRustProjectNamed(trait, RUST_TRAIT_KIND, context)) return false;
   // The receiver: the last link of a kept chain, else the one written before the name.
   const chain = RUST_CHAINED_CALLS.get(ref);
   const dot = ref.referenceName.lastIndexOf('.');
   const receiver = chain ? chain[chain.length - 1]!.replace(/\(\)$/, '') : dot > 0 ? receiverLink(ref.referenceName.slice(0, dot)) : '';
   // (`self` is the impl's own type, which the self strategies read.)
   return receiver !== 'self' && (receiver === '' || !sharesReceiverWord(receiver, target));
+}
+
+/**
+ * Whether the receiver of a Rust method call holds only what std or a
+ * dependency makes, so a project type's own (inherent) method can't be what
+ * the call reaches (#3483): `resp.status().is_success()` on a `resp:
+ * reqwest::blocking::Response`, or `status.is_success()` after `let status =
+ * resp.status();`, is reqwest's `StatusCode::is_success`, never a project
+ * `LocalResp::is_success`. An outside crate can't name the project's types,
+ * so a value of an outside type that isn't generic, and what its methods
+ * return when a chain calls them with no arguments and no turbofish, holds
+ * none of them: a link in a chain has its type where it is written, so a
+ * generic return (`s.parse()`, `r.into()`) can't be fixed by a later use
+ * there, as it can for a `let` local, which is read only by the type it is
+ * written with. A link a project trait could provide (`resp.local()` through
+ * `impl Wrap for Response`) may hand out a project value, and ends the
+ * reading; so does a crate the manifests depend on by `path`, which may be
+ * one of the project's own, a module the file declares under the crate's
+ * name (`mod ext { … }` beside an `ext` dependency), which Rust reads the
+ * path through, and a `target` in a dependency's source indexed with the
+ * project (a `[patch]`ed or vendored copy, or a crate one depends on).
+ */
+function rustReceiverIsOutsideOnly(target: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  const scopes = rustScopesOf(ref.filePath, context);
+  const lineStart = scopes?.lineStarts[ref.line - 1];
+  if (!scopes || lineStart === undefined || ref.column < 0) return false;
+  const start = lineStart + ref.column;
+  const chain = RUST_CHAINED_CALLS.get(ref);
+  const dot = ref.referenceName.lastIndexOf('.');
+  const receiver = chain ? rustChainedReceiver(scopes, start, chain, ref.referenceName) : dot > 0 ? ref.referenceName.slice(0, dot) : null;
+  return receiver !== null && rustOutsideOnlyValue(receiver, start, scopes, target, ref, context, 0);
+}
+
+/** Whether a Rust value, as written at `at`, holds only std's or a dependency's types (rustReceiverIsOutsideOnly). */
+function rustOutsideOnlyValue(value: string, at: number, scopes: RustScopes, target: Node, ref: UnresolvedRef, context: ResolutionContext, depth: number): boolean {
+  if (depth > 6) return false;
+  const v = value.trim().replace(/\?$/, '').trimEnd();
+  const call = /^([\s\S]+?)\s*\.\s*([a-z_]\w*)\s*\(\s*\)$/.exec(v);
+  if (call) {
+    const name = call[2]!;
+    const projectTrait = context.getNodesByName(name).some((n) => n.language === 'rust' && n.kind === 'method' && n.name === name &&
+      (rustTraitOf(n, context) !== null || isRustTraitImplMethod(n, context)));
+    return !projectTrait && rustOutsideOnlyValue(call[1]!, at, scopes, target, ref, context, depth + 1);
+  }
+  if (!/^[a-z_]\w*$/.test(v) || v === 'self') return false;
+  const found = rustBindingAt(scopes, v, at);
+  if (!found || found.ambiguous || found.binding.type === undefined) return false;
+  if (rustInDependencySource(target, context)) return false;
+  const { binding } = found;
+  const read = rustReadType({ text: binding.type!, file: ref.filePath, at: binding.at }, ref, context);
+  if (read.kind !== 'named' || read.args !== '' || read.wrappers.length > 0) return false;
+  const root = read.path.length > 0
+    ? rustUsePath(read.path[0]!, ref.filePath, binding.at, context)?.[0] ?? read.path[0]
+    : rustUsePath(read.name, ref.filePath, binding.at, context)?.[0];
+  if (root !== undefined) {
+    if (rustPathDependencies(context).has(root)) return false;
+    if ([...rustUsesOf(ref.filePath, context).modDecls.keys()].some((k) => k.endsWith(`\0${root}`))) return false;
+  }
+  return rustTypeLookup(read.name, read.path, read.written.file, context, read.written.at).outside;
+}
+
+const RUST_PATH_DEPENDENCIES = new WeakMap<ResolutionContext, Set<string>>();
+
+const RUST_DEPENDENCY_SOURCE = new WeakMap<ResolutionContext, Map<string, boolean>>();
+
+/**
+ * Whether `node` lies in a crate indexed with the project that isn't one of
+ * the project's own — a `[patch]`ed or vendored dependency checked out in
+ * the tree, or one such a crate depends on — by the package of the nearest
+ * manifest above its file. Such a crate's types are what a dependency's
+ * value holds, so a call on that value can reach them.
+ */
+function rustInDependencySource(node: Node, context: ResolutionContext): boolean {
+  let memo = RUST_DEPENDENCY_SOURCE.get(context);
+  if (!memo) RUST_DEPENDENCY_SOURCE.set(context, (memo = new Map()));
+  const start = path.posix.dirname(node.filePath.replace(/\\/g, '/'));
+  const hit = memo.get(start);
+  if (hit !== undefined) return hit;
+  let found = false;
+  for (let dir = start; ; dir = path.posix.dirname(dir)) {
+    const top = dir === '.' || dir === '' || dir === '/';
+    const text = context.readFile(top ? 'Cargo.toml' : `${dir}/Cargo.toml`);
+    if (text) {
+      const name = parsePackageName(text)?.replace(/-/g, '_');
+      found = name !== undefined && !rustProjectCrates(context).has(name);
+      break;
+    }
+    if (top) break;
+  }
+  memo.set(start, found);
+  return found;
+}
+
+/**
+ * The crates the project's manifests depend on by a `path` inside the
+ * project, by the name code writes them: one that is no workspace member
+ * (`shared = { path = "shared" }`) or a member under another key (`core2 = {
+ * package = "mycore", path = "core" }`) is indexed with the project, though
+ * the crates it counts as its own leave it out. A `path` that leaves the
+ * project (`../ext`) is a dependency like any other.
+ */
+function rustPathDependencies(context: ResolutionContext): Set<string> {
+  const hit = RUST_PATH_DEPENDENCIES.get(context);
+  if (hit) return hit;
+  const deps = new Set<string>();
+  const manifests = ['Cargo.toml', ...[...getCargoWorkspaceCrateMap(context).values()].map((dir) => `${dir}/Cargo.toml`)];
+  for (const manifest of new Set(manifests)) {
+    for (const dep of rustManifestDependencies(context.readFile(manifest) ?? '')) {
+      if (dep.path === undefined) continue;
+      const at = path.posix.normalize(path.posix.join(path.posix.dirname(manifest), dep.path));
+      if (at !== '..' && !at.startsWith('../') && !path.posix.isAbsolute(at)) deps.add(dep.key);
+    }
+  }
+  RUST_PATH_DEPENDENCIES.set(context, deps);
+  return deps;
 }
 
 /**
@@ -15731,6 +16100,28 @@ function jsForStatementOpenAtEnd(code: string, at: number): boolean {
     else if ((c === ')' || c === ']' || c === '}') && --depth < 0) return c === ')' && jsBodyOpenAtEnd(code, i + 1);
   }
   return true;
+}
+
+/**
+ * Whether an import-resolved `result` is the file's import of a Python name
+ * read as a value while the code around the reference binds that name itself
+ * (pythonReceiverBinding): a parameter or a local of the function it is
+ * written in or of one enclosing it, a loop / `with` / `except` target, a
+ * nested `def`, or a lambda parameter or comprehension variable on its own
+ * statement. click's `Option.__init__(self, prompt=False)` reads its parameter
+ * at `prompt_text = prompt`, not the `termui.prompt` its file imports (#3430).
+ * The import answers before matchFunctionRef, whose own rule for this (#2219)
+ * leaves an imported name to the import. Only a function is refused. A local
+ * named like a class the file imports is that class as a rule: pydantic's
+ * `BaseModel = import_cached_base_model()` under an `if TYPE_CHECKING:` import
+ * of `BaseModel`, read by `issubclass(b, BaseModel)`. And a pytest fixture is
+ * what a test's parameter of its name receives, so it stays linked.
+ */
+export function isImportShadowedByPythonBinding(result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  if (ref.language !== 'python' || ref.referenceKind !== 'function_ref' || !/^[A-Za-z_]\w*$/.test(ref.referenceName)) return false;
+  const target = context.getNodeById?.(result.targetNodeId);
+  if (!target || target.kind !== 'function' || isPytestFixture(target, context)) return false;
+  return pythonReceiverBinding(ref.referenceName, ref, context) === 'local';
 }
 
 /**
@@ -23446,11 +23837,16 @@ export function tsImportedTypeFile(written: string, ref: UnresolvedRef, context:
  *
  * Returns the bare type name (generics stripped, dotted package stripped) or
  * null when no matching field is in the enclosing class.
+ *
+ * `depth` is how many Kotlin aliases (`val a = b`) were followed to get here
+ * (kotlinDeclaredTypeIn), handed on so a property's initializer goes on
+ * counting where the caller stopped.
  */
 function inferJavaFieldReceiverType(
   receiverName: string,
   ref: UnresolvedRef,
   context: ResolutionContext,
+  depth = 0,
 ): string | null {
   const inFile = context.getNodesInFile(ref.filePath);
   if (inFile.length === 0) return null;
@@ -23476,7 +23872,7 @@ function inferJavaFieldReceiverType(
     const anon: Node = enclosing;
     const own = inFile.find((n) => (n.kind === 'field' || n.kind === 'constant' || n.kind === 'variable') &&
       n.qualifiedName === `${anon.qualifiedName}::${receiverName}`);
-    if (own) return inferKotlinPropertyType(receiverName, own, anon, inFile, ref, context);
+    if (own) return inferKotlinPropertyType(receiverName, own, anon, inFile, ref, context, depth);
     let outer: Node | null = null;
     for (const n of inFile) {
       if ((n.kind !== 'class' && n.kind !== 'interface') || n.language !== ref.language) continue;
@@ -23505,7 +23901,7 @@ function inferJavaFieldReceiverType(
   // property (`class A(private val repo: Repo)`) is no node at all, so the
   // declared type has to be read from the declaration itself.
   if (ref.language === 'kotlin') {
-    return inferKotlinPropertyType(receiverName, field ?? null, enclosing, inFile, ref, context);
+    return inferKotlinPropertyType(receiverName, field ?? null, enclosing, inFile, ref, context, depth);
   }
   return field ? fieldSignatureType(field) : null;
 }
@@ -23958,6 +24354,13 @@ function javaReceiverDeclaredType(
  * header is the class's lines before its first member, so a same-named local
  * inside a method body is never read as the property. Returns null when no
  * declaration names a type; resolveMethodOnType still validates the method.
+ *
+ * The declaration is read where it is written, not where the call is: what
+ * `private val _prefs = prefs` names is the class's `prefs` (a constructor
+ * parameter), whatever local a method calling through `_prefs` has under
+ * that name. Read from the call, a local `val prefs = _prefs` there and the
+ * property named each other without end (#3527). `depth` is the count of
+ * aliases followed so far, which the initializer goes on from.
  */
 function inferKotlinPropertyType(
   name: string,
@@ -23966,15 +24369,17 @@ function inferKotlinPropertyType(
   inFile: Node[],
   ref: UnresolvedRef,
   context: ResolutionContext,
+  depth = 0,
 ): string | null {
   const lines = kotlinFileLines(ref.filePath, context);
   if (!lines) return null;
 
   if (property) {
     const text = lines.slice(Math.max(0, property.startLine - 1), Math.min(lines.length, property.endLine ?? property.startLine));
-    return kotlinDeclaredTypeIn(text.join('\n'), name, ref, context);
+    const at: UnresolvedRef = property.startLine === ref.line ? ref : { ...ref, line: property.startLine };
+    return kotlinDeclaredTypeIn(text.join('\n'), name, at, context, depth);
   }
-  return kotlinDeclaredTypeIn(kotlinClassHeader(owner, inFile, lines), name, ref, context);
+  return kotlinDeclaredTypeIn(kotlinClassHeader(owner, inFile, lines), name, ref, context, depth);
 }
 
 /** A file's lines through the context's per-file cache; null when unreadable. */
@@ -24053,6 +24458,7 @@ function kotlinOwnPropertyType(
   owner: Node,
   ref: UnresolvedRef,
   context: ResolutionContext,
+  depth = 0,
 ): string | null | undefined {
   const inFile = context.getNodesInFile(owner.filePath);
   const qualified = `${owner.qualifiedName}::${name}`;
@@ -24068,7 +24474,7 @@ function kotlinOwnPropertyType(
   }
   // Read the declaration in the owner's file, as if the ref sat there.
   const at: UnresolvedRef = { ...ref, filePath: owner.filePath, line: property?.startLine ?? owner.startLine };
-  return inferKotlinPropertyType(name, property, owner, inFile, at, context);
+  return inferKotlinPropertyType(name, property, owner, inFile, at, context, depth);
 }
 
 /**
@@ -24083,10 +24489,11 @@ function kotlinInheritedPropertyType(
   owner: Node,
   ref: UnresolvedRef,
   context: ResolutionContext,
+  depth = 0,
 ): string | null {
   const seen = new Set<string>([owner.id]);
   let level: Node[] = [owner];
-  for (let depth = 0; depth < 4 && level.length > 0; depth++) {
+  for (let up = 0; up < 4 && level.length > 0; up++) {
     const next: Node[] = [];
     for (const cls of level) {
       const lines = kotlinFileLines(cls.filePath, context);
@@ -24101,7 +24508,7 @@ function kotlinInheritedPropertyType(
         if (supers.length !== 1 || seen.has(supers[0]!.id)) continue;
         const sup = supers[0]!;
         seen.add(sup.id);
-        const type = kotlinOwnPropertyType(name, sup, ref, context);
+        const type = kotlinOwnPropertyType(name, sup, ref, context, depth);
         if (type !== undefined) return type;
         next.push(sup);
       }
@@ -24157,6 +24564,12 @@ export const KOTLIN_EXTERNAL_TYPE = '\u0000external';
  * constructor call `name = Type(…)`, or a call `name = Owner.fn(…)` /
  * `name = fn(…)`, typed by `fn`'s declared return type. KOTLIN_EXTERNAL_TYPE
  * when the owner is not a project type; null when nothing names a type.
+ *
+ * `ref` sits on the declaration's line: an alias (`val old = ws`) is read
+ * from there, as the value in scope where it is written. `depth` counts the
+ * aliases followed to reach this declaration, and at most three are, on
+ * every path: each one that goes through a property or a superclass (#3527)
+ * counts with those that go through a local.
  */
 function kotlinDeclaredTypeIn(
   text: string,
@@ -24292,13 +24705,15 @@ function kotlinReceiverDeclaredType(
     for (const i of kotlinLocalScanLines(ref, context, lines.length)) {
       const line = lines[i];
       if (!line || line.length > 10_000 || !declares.test(line)) continue;
-      const local = kotlinDeclaredTypeIn(line, name, ref, context, depth);
+      // Read where it is written: what `val a = b` names is the `b` in scope
+      // on that line, not a local `b` declared between it and the call.
+      const local = kotlinDeclaredTypeIn(line, name, i + 1 === ref.line ? ref : { ...ref, line: i + 1 }, context, depth);
       if (local) return local;
       localDeclared = true;
       break;
     }
   }
-  const property = inferJavaFieldReceiverType(name, ref, context);
+  const property = inferJavaFieldReceiverType(name, ref, context, depth);
   if (property) return property;
   // A typed parameter of the enclosing function or lambda (`webSocket:
   // WebSocket` in an overridden callback).
@@ -24310,8 +24725,8 @@ function kotlinReceiverDeclaredType(
   // declares the name itself.
   const around = kotlinEnclosingClasses(ref, context);
   const owner = around[around.length - 1];
-  if (!owner || around.some((c) => kotlinOwnPropertyType(name, c, ref, context) !== undefined)) return null;
-  return kotlinInheritedPropertyType(name, owner, ref, context);
+  if (!owner || around.some((c) => kotlinOwnPropertyType(name, c, ref, context, depth) !== undefined)) return null;
+  return kotlinInheritedPropertyType(name, owner, ref, context, depth);
 }
 
 /** The tightest Kotlin class or interface enclosing `ref`'s line. */
@@ -24340,6 +24755,48 @@ function kotlinEnclosingClasses(ref: UnresolvedRef, context: ResolutionContext):
   return out;
 }
 
+/** Node kinds whose lines are a Kotlin class's own. */
+const KOTLIN_CLASS_KINDS = new Set<Node['kind']>(['class', 'interface', 'enum']);
+
+/**
+ * A Kotlin file's lines by scope: whether each (0-based) is inside a
+ * function, and the innermost class around each (1-based, as latestAround
+ * gives them). Read once per file.
+ */
+function kotlinLineScopes(filePath: string, context: ResolutionContext): { inFunction: Uint8Array; classAt: Array<Node | undefined> } {
+  return fileScan(context, `kotlin-line-scopes\0${filePath}`, () => {
+    const nodes = context.getNodesInFile(filePath).filter((n) => n.language === 'kotlin');
+    const fns = nodes.filter((n) => n.kind === 'function' || n.kind === 'method');
+    const inFunction = new Uint8Array(fns.reduce((most, n) => Math.max(most, n.endLine ?? n.startLine), 0) + 1);
+    for (const n of fns) inFunction.fill(1, Math.max(0, n.startLine - 1), n.endLine ?? n.startLine);
+    return { inFunction, classAt: latestAround(nodes.filter((n) => KOTLIN_CLASS_KINDS.has(n.kind))) };
+  });
+}
+
+/**
+ * For Kotlin code on `ref`'s line that is in no function — a property's
+ * initializer, a class header, top-level code — whether a (0-based) line
+ * above it declares nothing such code can name: a line inside a function
+ * (its parameters and locals are its own) or inside a class that isn't one
+ * around the code (its constructor parameters and properties are that
+ * class's). Null when `ref` is inside a function, whose scans are bounded by
+ * the function.
+ *
+ * A property's initializer is read on the property's line (#3527), so these
+ * are the lines `private val held = item` can take `item` from: the class's
+ * header and the properties above, not `fun first(item: Other)` written
+ * above the property, nor `class Before(val item: Other)` above the class.
+ */
+function kotlinHiddenOutsideFunctions(ref: UnresolvedRef, context: ResolutionContext): ((i: number) => boolean) | null {
+  const { inFunction, classAt } = kotlinLineScopes(ref.filePath, context);
+  if (ref.line < 1 || inFunction[ref.line - 1]) return null;
+  return (i: number): boolean => {
+    if (inFunction[i]) return true;
+    const cls = classAt[i + 1];
+    return cls !== undefined && !(cls.startLine <= ref.line && (cls.endLine ?? cls.startLine) >= ref.line);
+  };
+}
+
 /**
  * The 0-based lines a Kotlin local visible at `ref` may be declared on,
  * nearest first: the enclosing function above the call, then — when that
@@ -24347,7 +24804,9 @@ function kotlinEnclosingClasses(ref: UnresolvedRef, context: ResolutionContext):
  * function) — each outer function above the nested one, whose locals it
  * captures. Lines of a function nested in a scanned one that does not
  * enclose `ref` are skipped: its locals are not visible. Outside any
- * function, every line above the call.
+ * function (a property's initializer, top-level code), the lines above the
+ * call that such code sees (kotlinHiddenOutsideFunctions): a property of its
+ * class above it, never a local of a method written above it.
  */
 function kotlinLocalScanLines(ref: UnresolvedRef, context: ResolutionContext, lineCount: number): number[] {
   const callIdx = Math.max(0, Math.min(lineCount - 1, ref.line - 1));
@@ -24359,7 +24818,8 @@ function kotlinLocalScanLines(ref: UnresolvedRef, context: ResolutionContext, li
     .sort((a, b) => b.startLine - a.startLine);
   const out: number[] = [];
   if (enclosing.length === 0) {
-    for (let i = callIdx; i >= 0; i--) out.push(i);
+    const hidden = kotlinHiddenOutsideFunctions(ref, context);
+    for (let i = callIdx; i >= 0; i--) if (!hidden?.(i)) out.push(i);
     return out;
   }
   let hi = callIdx;
@@ -24669,6 +25129,8 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   RUST_GLOB_ITEMS.delete(context);
   RUST_CRATES.delete(context);
   RUST_DEPENDENCIES.delete(context);
+  RUST_PATH_DEPENDENCIES.delete(context);
+  RUST_DEPENDENCY_SOURCE.delete(context);
   RUST_CRATE_GRAPHS.delete(context);
   RUST_IMPL_HEADERS.delete(context);
   RUST_SCOPES.delete(context);
@@ -24845,7 +25307,6 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   PY_BASES_MEMO.delete(context);
   PY_FILE_CLASSES.delete(context);
   PY_ATTR_CALL_MEMO.delete(context);
-  PY_FILE_DEFS.delete(context);
   PY_SCOPE_BINDINGS.delete(context);
   PY_LOCAL_CLASS_MEMO.delete(context);
   SFC_SCRIPT_RANGES.delete(context);
@@ -25717,15 +26178,7 @@ export function inferLocalReceiverType(
     // *v1.Pod`), which the patterns below don't read, each name of `a, b
     // rest.Interface`, a `var (…)` spec. The patterns scan back for the name
     // with no block scope, so they can also read another declaration of it.
-    const local = /^[A-Za-z_]\w*$/.test(scanReceiver) ? goLocalDecl(scanReceiver, ref, context) : undefined;
-    const type = local?.type;
-    if (type !== undefined) {
-      const named = goNamedType(type);
-      decl.declared = named;
-      if (!named) return null;
-      decl.raw = named;
-      return named.slice(named.indexOf('.') + 1);
-    }
+    //
     // A local its declaration in scope gives the result of a call or a
     // conversion — `r := newRing()`, `e, err := NewEngine(1)`, `v1 :=
     // router.Group(…)`, `list := web.Users(names)` — has the type of that
@@ -25736,8 +26189,29 @@ export function inferLocalReceiverType(
     // package hands it out (`c, _ := net.Dial(…)`) or a project function
     // returns it (`*os.File`, `http.RoundTripper`, a `reflect.Value`): a
     // guess by the method's name took a namesake's (#1954).
-    const index = local?.value ? goScopeIndex(ref.filePath, context) : null;
-    if (local?.value && index && goValueIsCall(local, index)) {
+    //
+    // A call whose result can't be read leaves the local untyped. The
+    // patterns below read a literal's type, a `var`'s or a parameter's, never
+    // what a call returns, so what they find for the name is another
+    // declaration of it: for `_, r := split(x)`, the `r *Route` of the
+    // closure `split := func(r *Route) (*Route, *Router) {…}` above (#3448).
+    // One declaration is the same variable's: the one a `:=` assigns to
+    // (goRedeclared), read in its turn.
+    let local = /^[A-Za-z_]\w*$/.test(scanReceiver) ? goLocalDecl(scanReceiver, ref, context) : undefined;
+    for (let assigned = false; local; assigned = true) {
+      const type = local.type;
+      if (type !== undefined) {
+        const named = goNamedType(type);
+        decl.declared = named;
+        if (!named) return null;
+        decl.raw = named;
+        return named.slice(named.indexOf('.') + 1);
+      }
+      const index = local.value ? goScopeIndex(ref.filePath, context) : null;
+      if (!local.value || !index || !goValueIsCall(local, index)) {
+        if (assigned) return null;
+        break;
+      }
       const valued = goDeclaredValueType(local, ref.filePath, index, context, 0);
       if (valued !== undefined) {
         const named = valued && goNamedType(valued.text);
@@ -25750,6 +26224,8 @@ export function inferLocalReceiverType(
         decl.file = valued.file;
         return named.slice(named.indexOf('.') + 1);
       }
+      local = goRedeclared(index, scanReceiver, local);
+      if (!local) return null;
     }
   }
 
@@ -25774,7 +26250,10 @@ export function inferLocalReceiverType(
   // A Pascal routine nested in another declares its names for itself, and the
   // calling routine's own declarations name a receiver in a name list too
   // (`Doc, Doc2: TDocVariantData`), unlike another routine's above it (#2550).
-  const nestedElsewhere = ref.language === 'pascal' ? pascalNestedRoutineLines(ref.filePath, startIdx, context) : null;
+  // Kotlin code in no function is scanned from the top of the file, and sees
+  // only its own class's lines there (kotlinHiddenOutsideFunctions).
+  const nestedElsewhere = ref.language === 'pascal' ? pascalNestedRoutineLines(ref.filePath, startIdx, context)
+    : ref.language === 'kotlin' ? kotlinHiddenOutsideFunctions(ref, context) : null;
   const ownFrom = ref.language === 'pascal'
     ? Math.max(startIdx, pascalRoutineHeaderIndex(ref.filePath, lines, callIdx, context))
     : -1;
@@ -25831,7 +26310,13 @@ export function inferLocalReceiverType(
   // semantics.
   if (!componentScoped) {
     const states = getInferScanStates(context);
-    const key = `${ref.filePath}|${startIdx}|${ref.language}|${scanReceiver}`;
+    // What Kotlin code outside any function sees depends on the class it is
+    // in, so its scans are kept by that class, apart from a function's that
+    // starts on the file's first line.
+    const outside = nestedElsewhere && ref.language === 'kotlin'
+      ? `|outside:${kotlinLineScopes(ref.filePath, context).classAt[ref.line]?.startLine ?? 0}`
+      : '';
+    const key = `${ref.filePath}|${startIdx}|${ref.language}|${scanReceiver}${outside}`;
     // query(hi) over [lo..hi] under one memo key (see above).
     const scan = (stateKey: string, lo: number, hi: number): string | null => {
       const state = states.get(stateKey);
@@ -26143,6 +26628,13 @@ interface JsBindingSite {
   elsewhere?: { read: JsReadElsewhere; from: number } | null;
   /** Where the binding's name is assigned within its extent (jsAssignedBetween), read once. */
   assigns?: number[];
+  /**
+   * Whether the declaration's value is one from outside the project
+   * (jsOutsideCallValue), read once for the locals a value is followed
+   * through: where the value starts, and the other file the reading
+   * consulted, when it read one.
+   */
+  outside?: { is: boolean; valueAt: number; from?: string };
 }
 
 /**
@@ -27126,12 +27618,23 @@ function jsReceiverCandidates(filePath: string, language: Language, context: Res
       JS_CALLED_REQUIRE.test(source.slice(at + m[0].lastIndexOf('require'), at + m[0].length + 300));
     if (m && (calledRequire || !(m[2] && (JS_NOT_TYPED_CALLEE.has(m[2]) || !callees.has(m[2]))))) calls.add(m[1]!);
   }
+  const typedDeclarations = language === 'typescript' || language === 'tsx';
   // A function at `fnStart` with parameters in source[open..close], when a
   // call by a bare name the file imports or declares takes it: its untyped
   // ones. The call is read only for a list with one not yet found.
   const add = (fnStart: number, open: number, close: number): void => {
+    const list = source.slice(open + 1, close);
+    // A function that is the value of a declaration written with a type
+    // (`const f: OnChange = ({ scene }) => …`, #3443): every name in its
+    // list, the ones an object pattern takes included. Only TypeScript
+    // writes one, so a script (a minified bundle's thousands of `a=function(`)
+    // is not read back for it.
+    if (typedDeclarations && jsIsTypedDeclarationValue(source, fnStart)) {
+      for (const m of list.matchAll(/[A-Za-z_$][\w$]*/g)) names.add(m[0]);
+      return;
+    }
     let found: string[] | undefined;
-    for (const part of source.slice(open + 1, close).split(',')) {
+    for (const part of list.split(',')) {
       const m = /^\s*([A-Za-z_$][\w$]*)\s*\??\s*$/.exec(part);
       if (m) (found ??= []).push(m[1]!);
     }
@@ -27205,7 +27708,7 @@ function jsReceiverReadElsewhere(name: string, ref: UnresolvedRef, context: Reso
   if (site.elsewhere === undefined) {
     const read = site.kind === 'declaration'
       ? (candidates.calls.has(name) ? jsCallResultReading(name, site, file, ref, context) : null)
-      : (param ? jsCallbackParameterReading(name, site, file, ref, context) : null);
+      : (param ? jsCallbackParameterReading(name, site, file, ref, context) ?? jsDeclaredFunctionParameterReading(name, site, file, ref, context) : null);
     site.elsewhere = read;
   }
   // An assignment between the binding and the call gives the receiver what it assigns, which this doesn't read.
@@ -27229,7 +27732,9 @@ export function jsReceiverTypeFile(receiver: string, ref: UnresolvedRef, context
   if (context.isAbsentName?.(ref.referenceName.slice(ref.referenceName.lastIndexOf('.') + 1))) return undefined;
   if (typeof context.getImportMappings !== 'function') return undefined;
   const reading = jsReceiverReadElsewhere(receiver, ref, context);
-  if (!reading) return undefined;
+  // A local holding a value from outside the project, by what a project
+  // function in another file says it returns (#3444): that file's.
+  if (!reading) return jsOutsideValueBinding(receiver, ref, context)?.from;
   const decl: GoReceiverDecl = {};
   if (inferLocalReceiverType(receiver, ref, context, decl) && decl.line !== undefined && decl.line >= reading.bound) return undefined;
   return reading.file !== ref.filePath ? reading.file : reading.from[0];
@@ -27322,8 +27827,236 @@ function jsCallbackParameterReading(
   };
 }
 
-/** A type as a file of the project writes it (`raw`, on `line` of `file`, read as `language`), and every file the reading looked at (`from`). */
-type TsTypeRead = { raw: string; file: string; language: Language; line: number; from: string[] };
+/**
+ * Whether the function written at `fnStart` is the whole value of a
+ * `const`/`let`/`var` written with a type, `const f: OnChange = (…) => …`:
+ * read back over the `=` to a declaration's annotation, in one statement.
+ * More than jsTypedDeclarationOf accepts, for the names to look at.
+ */
+function jsIsTypedDeclarationValue(code: string, fnStart: number): boolean {
+  const eq = jsPrevNonSpace(code, fnStart);
+  if (code[eq] !== '=' || /[=!<>+\-*/%&|^?]/.test(code[eq - 1] ?? '')) return false;
+  return /\b(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*:[^;]*$/.test(code.slice(Math.max(0, eq - JS_TYPED_DECLARATION_SPAN), eq));
+}
+
+/** How far before its function a typed declaration's keyword may be: the length of the name and the type between them. */
+const JS_TYPED_DECLARATION_SPAN = 600;
+
+/** A `const`/`let`/`var` of one name written with a type, matched at the keyword, up to the type. */
+const JS_TYPED_DECLARATION_HEAD = /(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*:\s*/y;
+
+/**
+ * The type a `const`/`let`/`var` is written with when the function at
+ * `fnStart` is its whole value (`const f: OnChange = (…) => …`), with the
+ * declaration's offset; null for anything else. The declaration is the
+ * file's last before the function, and its type runs to the `=` right
+ * before the function, outside every bracket.
+ */
+function jsTypedDeclarationOf(file: JsScopeFile, fnStart: number): { type: string; at: number } | null {
+  const { code, varDecls } = file;
+  const eq = jsPrevNonSpace(code, fnStart);
+  if (code[eq] !== '=' || /[=!<>+\-*/%&|^?]/.test(code[eq - 1] ?? '')) return null;
+  let lo = 0, hi = varDecls.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (varDecls[mid]! <= eq) lo = mid + 1; else hi = mid;
+  }
+  const at = lo > 0 ? varDecls[lo - 1]! : -1;
+  if (at < 0 || eq - at > JS_TYPED_DECLARATION_SPAN) return null;
+  JS_TYPED_DECLARATION_HEAD.lastIndex = at;
+  const head = JS_TYPED_DECLARATION_HEAD.exec(code);
+  if (!head) return null;
+  let depth = 0;
+  for (let i = at + head[0].length; i <= eq; i++) {
+    const c = code[i];
+    if (c === '(' || c === '[' || c === '{' || c === '<') depth++;
+    else if (c === ')' || c === ']' || c === '}' || (c === '>' && code[i - 1] !== '=')) depth--;
+    else if (c === ';' && depth === 0) return null;
+    else if (c === '=' && depth === 0 && code[i + 1] !== '>') {
+      return i === eq ? { type: code.slice(at + head[0].length, eq).trim(), at } : null;
+    }
+  }
+  return null;
+}
+
+/**
+ * The members of a TS object type written out, `{ scene: Scene; value?:
+ * number }`, by name, each with its type as written: split at the `;`, `,`
+ * and line ends outside every bracket (a line end only where the member
+ * neither goes on past it nor is gone on with). Null when `type` is no
+ * object type written out, or its brackets don't balance. A member that is
+ * no `name: Type` (a method, an index signature, a computed key) is left out.
+ */
+function tsObjectTypeMembers(type: string): Map<string, string> | null {
+  const text = type.trim();
+  if (!text.startsWith('{') || jsCloseOf(text, 0) !== text.length - 1) return null;
+  const body = text.slice(1, -1);
+  const members = new Map<string, string>();
+  const take = (part: string): void => {
+    const m = /^\s*(?:readonly\s+)?([A-Za-z_$][\w$]*)\s*\??\s*:\s*([\s\S]*\S)\s*$/.exec(part);
+    if (m) members.set(m[1]!, m[2]!);
+  };
+  let depth = 0;
+  let from = 0;
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i]!;
+    if (c === '(' || c === '[' || c === '{' || c === '<') depth++;
+    else if (c === ')' || c === ']' || c === '}' || (c === '>' && body[i - 1] !== '=')) {
+      if (--depth < 0) return null;
+    } else if (depth === 0 && (c === ';' || c === ',' ||
+        (c === '\n' && !/[:|&=<,(?]\s*$/.test(body.slice(from, i)) && !/^\s*[|&=<.[?:]/.test(body.slice(i + 1, i + 80))))) {
+      take(body.slice(from, i));
+      from = i + 1;
+    }
+  }
+  if (depth !== 0) return null;
+  take(body.slice(from));
+  return members;
+}
+
+/**
+ * The property an object pattern, `{ scene, value: v = 1, ...rest }`, takes
+ * `name` from: `scene` for `scene`, `value` for `v`. Null when the pattern
+ * binds the name no such way (in a nested pattern, as the rest, under a
+ * computed key) or is no object pattern alone.
+ */
+function jsObjectPatternKey(pattern: string, name: string): string | null {
+  const text = pattern.trim();
+  if (!text.startsWith('{') || jsCloseOf(text, 0) !== text.length - 1) return null;
+  for (const entry of tsTopLevelParts(text.slice(1, -1)) ?? []) {
+    const m = /^([A-Za-z_$][\w$]*)\s*(?::\s*([A-Za-z_$][\w$]*)\s*)?(?:=(?!>)[\s\S]*)?$/.exec(entry);
+    if (m && (m[2] ?? m[1]) === name) return m[1]!;
+  }
+  return null;
+}
+
+/**
+ * The value a TS type alias is declared with, as written (`(props: Props) =>
+ * void` of `type OnChange<P> = (props: Props) => void;`), past its own type
+ * parameters; null when it can't be read.
+ */
+function tsAliasValueText(alias: Node, context: ResolutionContext): string | null {
+  const lines = (context.getFileLines?.(alias.filePath) ?? context.readFile(alias.filePath)?.split(/\r?\n/) ?? [])
+    .slice(alias.startLine - 1, alias.endLine);
+  if (lines.length === 0) return null;
+  lines[lines.length - 1] = lines[lines.length - 1]!.slice(0, alias.endColumn);
+  const text = stripCommentsForRegex(lines.join('\n').slice(alias.startColumn), 'typescript');
+  const named = new RegExp(`\\btype\\s+${escapeRegExp(alias.name)}\\s*`).exec(text);
+  if (!named) return null;
+  let depth = 0;
+  for (let i = named.index + named[0].length; i < text.length; i++) {
+    const c = text[i];
+    if (c === '<') depth++;
+    else if (c === '>' && text[i - 1] !== '=') depth--;
+    else if (c === '=' && depth === 0) return text.slice(i + 1).replace(/;\s*$/, '').trim() || null;
+  }
+  return null;
+}
+
+/**
+ * A TS callback's own parameter with no type written, as the checker types
+ * it from the function type its function is declared with (#3443): `const
+ * onScene: OnScene = (scene) => …` with `type OnScene = (scene: Scene) =>
+ * void` makes `scene` a `Scene`, and `const onChange: OnChange = ({ scene })
+ * => …` with `type OnChange = (props: { scene: Scene }) => void` does too.
+ * Read only where that is exact: the function is an arrow or a function
+ * expression that is the whole value of a `const`/`let`/`var` written with
+ * a type (jsTypedDeclarationOf); the type is a function type written there,
+ * or one type alias, which the file imports or declares, whose value is
+ * (tsAliasValueText; type arguments at the use are the alias's own, and a
+ * parameter typed by one of its type parameters is not read); the parameter
+ * is a plain name, typed by the function type's parameter at its position,
+ * or a name an object pattern alone takes from a property of an object type
+ * written out at that position (jsObjectPatternKey, tsObjectTypeMembers). A
+ * rest parameter on either side, a nested pattern, a named props type, a
+ * union of functions or any other shape reads as nothing, and the receiver
+ * is read as before. The type is the alias's file's to name (`file`).
+ */
+function jsDeclaredFunctionParameterReading(
+  name: string, site: JsBindingSite, file: JsScopeFile, ref: UnresolvedRef, context: ResolutionContext,
+): { read: JsReadElsewhere; from: number } | null {
+  const { code } = file;
+  // The function's parameter list, the parameter's position in it, the property a pattern takes it from, and where the function starts.
+  let position = 0;
+  let key: string | null = null;
+  let fnStart: number;
+  if (site.kind === 'other' && code.startsWith(name, site.at) && /^\s*=>/.test(code.slice(site.at + name.length, site.at + name.length + 40))) {
+    // A lone arrow parameter, `scene => …` or `async scene => …`.
+    const lead = jsWordEndingAt(code, jsPrevNonSpace(code, site.at));
+    fnStart = lead.word === 'async' && code[jsPrevNonSpace(code, lead.start)] !== '.' ? lead.start : site.at;
+  } else if (site.kind === 'parameter' || site.kind === 'other') {
+    // In the list itself, or in an object pattern that is one of its parameters.
+    let list = enclosingOpenParen(code, site.at);
+    if (list < 0 && site.kind === 'other') {
+      let depth = 0;
+      for (let i = site.at - 1; i >= 0 && site.at - i <= 2000; i--) {
+        const c = code[i];
+        if (c === ')' || c === ']' || c === '}') depth++;
+        else if (c === '(' || c === '[' || c === '{') {
+          if (depth > 0) depth--;
+          else if (c === '(') {
+            list = i;
+            break;
+          }
+        } else if (c === ';' && depth === 0) break;
+      }
+    }
+    const close = list < 0 ? -1 : jsCloseOf(code, list);
+    if (close < site.at) return null;
+    const params = tsTopLevelParts(code.slice(list + 1, close));
+    if (!params) return null;
+    if (site.kind === 'parameter') {
+      position = params.findIndex((p) => p === name || p === `${name}?`);
+    } else {
+      position = params.findIndex((p) => (key = jsObjectPatternKey(p, name)) !== null);
+    }
+    if (position < 0 || params.slice(0, position).some((p) => p.startsWith('...') || /^this\s*[?:]/.test(p))) return null;
+    fnStart = jsFunctionExpressionStart(code, list, close);
+    if (fnStart < 0) return null;
+  } else {
+    return null;
+  }
+  const declared = jsTypedDeclarationOf(file, fnStart);
+  if (!declared) return null;
+  // The function type: written at the declaration, or the value of the alias named there.
+  let written = declared.type;
+  let alias: Node | undefined;
+  const named = /^([A-Za-z_$][\w$]*)\s*(?:<[\s\S]*>)?$/.exec(written);
+  if (named) {
+    const aliasFile = tsImportedTypeFile(named[1]!, ref, context) ?? ref.filePath;
+    const aliases = nodesNamed(context, aliasFile, named[1]!).filter((n) => n.name === named[1] && n.kind === 'type_alias');
+    if (aliases.length !== 1) return null;
+    alias = aliases[0]!;
+    const value = tsAliasValueText(alias, context);
+    if (!value) return null;
+    written = value;
+  }
+  const inner = tsFunctionTypeParameters(written);
+  if (!inner || position >= inner.length || inner.slice(0, position + 1).some((p) => p.startsWith('...') || /^this\s*[?:]/.test(p))) return null;
+  let type = tsParameterType(inner[position]!);
+  if (type && key !== null) type = tsObjectTypeMembers(type)?.get(key) ?? null;
+  const raw = type && !tsHidesMembers(type, context) ? new RegExp(`^${TS_ANNOTATED_TYPE}`).exec(type)?.[1] : undefined;
+  // An array or an indexed type is read through the call's file's names (matchMethodCall), not the alias's.
+  if (!raw || raw.endsWith(']') || !tsOneType(type!, raw)) return null;
+  if (alias && tsClassTypeParameter(alias, raw.split(/[.<\s]/)[0]!, context)) return null;
+  const resolvedType = normalizeInferredTypeName(raw);
+  if (!resolvedType) return null;
+  return {
+    read: {
+      type: resolvedType,
+      raw,
+      line: alias ? alias.startLine : jsLineOf(file, declared.at),
+      file: alias ? alias.filePath : ref.filePath,
+      language: alias ? alias.language : ref.language,
+      bound: jsLineOf(file, site.at),
+      from: alias && alias.filePath !== ref.filePath ? [alias.filePath] : [],
+    },
+    from: site.from,
+  };
+}
+
+/** A type as a file of the project writes it (`raw`, on `line` of `file`, read as `language`), and every file the reading looked at (`from`); `args` when a declaration wrote it with type arguments, which `raw` leaves out. */
+type TsTypeRead = { raw: string; file: string; language: Language; line: number; from: string[]; args?: boolean };
 
 /** Per context: `<file>\0<start line>\0<name>` → tsReturnedType's answer. */
 const TS_RETURNED_TYPES = new WeakMap<ResolutionContext, Map<string, TsTypeRead | null>>();
@@ -27380,7 +28113,7 @@ function tsReturnedTypeOf(fn: Node, context: ResolutionContext, walk: { depth: n
     if (/^(?:asserts\b|(?:this|[A-Za-z_$][\w$]*)\s+is\b)/.test(annotation) || tsHidesMembers(annotation, context)) return null;
     const raw = new RegExp(`^${TS_ANNOTATED_TYPE}`).exec(annotation)?.[1];
     if (!raw || raw.endsWith(']') || !tsOneType(annotation, raw) || typeParameters.has(raw.split(/[.<\s]/)[0]!)) return null;
-    return { raw, file: fn.filePath, language: fn.language, line: fn.startLine, from: [fn.filePath] };
+    return { raw, file: fn.filePath, language: fn.language, line: fn.startLine, from: [fn.filePath], ...(annotation.includes('<') ? { args: true } : {}) };
   }
   if (typeParameters.size > 0) return null;
   // No type written: the body's one `return`, at the body's own level.
@@ -27468,13 +28201,20 @@ function tsValueType(file: JsScopeFile, at: number, where: UnresolvedRef, contex
     return read && { ...read, from: [...read.from, cls.filePath] };
   }
   const reading = site ? jsBindingReading(head!, site, file) : null;
-  const owner = reading ? tsNamedType(reading.raw.replace(/\s*<[\s\S]*$/, ''), { filePath: where.filePath, language: where.language, id: '' }, where, context) : null;
-  if (!owner || owner === 'outside' || owner.kind !== 'class') return null;
-  const methods = tsClassMethods(owner, member!, where, context, 0);
-  const args = tsTopLevelParts(code.slice(open + 1, close));
-  if (methods.length !== 1 || !tsReturnsItsArgument(methods[0]!, context) || !args || args.length !== 1) return null;
-  const inner = tsValueType(file, open + 1, where, context, walk, false);
-  return inner && { ...inner, from: [...inner.from, owner.filePath, methods[0]!.filePath] };
+  if (!reading) return null;
+  const typeName = reading.raw.replace(/\s*<[\s\S]*$/, '');
+  const owner = tsNamedType(typeName, { filePath: where.filePath, language: where.language, id: '' }, where, context);
+  if (owner === 'outside') return null;
+  if (owner?.kind === 'class') {
+    const methods = tsClassMethods(owner, member!, where, context, 0);
+    const args = tsTopLevelParts(code.slice(open + 1, close));
+    if (methods.length === 1 && tsReturnsItsArgument(methods[0]!, context) && args && args.length === 1) {
+      const inner = tsValueType(file, open + 1, where, context, walk, false);
+      return inner && { ...inner, from: [...inner.from, owner.filePath, methods[0]!.filePath] };
+    }
+  }
+  // `recv.make()`: what the one declaration of `make` on recv's type says it returns (#3422).
+  return tsMemberReturnedType(typeName, owner, member!, where, context);
 }
 
 /**
@@ -27533,12 +28273,98 @@ function tsStaticReturnedType(cls: Node, name: string, at: UnresolvedRef, contex
   const signature = stripCommentsForRegex(method.signature ?? '', 'typescript').trim();
   const close = signature.startsWith('(') ? jsCloseOf(signature, 0) : -1;
   const annotation = close < 0 ? undefined : /^\s*:\s*([\s\S]*\S)\s*$/.exec(signature.slice(close + 1))?.[1];
-  if (annotation === undefined || /^(?:asserts\b|(?:this|[A-Za-z_$][\w$]*)\s+is\b)/.test(annotation) || tsHidesMembers(annotation, context)) return null;
-  const raw = new RegExp(`^${TS_ANNOTATED_TYPE}`).exec(annotation)?.[1];
-  if (!raw || raw.endsWith(']') || !tsOneType(annotation, raw) || raw === 'this') return null;
+  const raw = tsOneWrittenType(annotation, context);
+  if (!raw) return null;
   const owner = nodesAroundLine(context, method.filePath, method.startLine).find((n) => n.kind === 'class' && n.startLine <= method.startLine && n.endLine >= method.endLine);
   if (owner && tsClassTypeParameter(owner, raw.split(/[.<\s]/)[0]!, context)) return null;
-  return { raw, file: method.filePath, language: method.language, line: method.startLine, from: [method.filePath] };
+  return { raw, file: method.filePath, language: method.language, line: method.startLine, from: [method.filePath], ...(annotation!.includes('<') ? { args: true } : {}) };
+}
+
+/**
+ * The one type a written return type names, as tsStaticReturnedType and
+ * tsMemberReturnedType take it: not a type predicate, an array, a union of
+ * two types, `this`, or a type whose members a lookup by its head misses
+ * (tsHidesMembers). Null for anything else, or for none written.
+ */
+function tsOneWrittenType(annotation: string | undefined, context: ResolutionContext): string | null {
+  if (annotation === undefined || /^(?:asserts\b|(?:this|[A-Za-z_$][\w$]*)\s+is\b)/.test(annotation) || tsHidesMembers(annotation, context)) return null;
+  const raw = new RegExp(`^${TS_ANNOTATED_TYPE}`).exec(annotation)?.[1];
+  return !raw || raw.endsWith(']') || !tsOneType(annotation, raw) || raw === 'this' ? null : raw;
+}
+
+/**
+ * The type a TS member `name` says it returns when called on a value of the
+ * type `typeName`, as `at`'s file writes that type (#3422): `const s =
+ * m.make()` with `m: Maker`. Read where that is exact, with
+ * tsStaticReturnedType's limits: the type declares the member once, as an
+ * instance method or a function-typed property, not generic, with a return
+ * type that is one type (tsOneWrittenType) and no type parameter of the
+ * declaring type. `owner` is the class or interface the name names
+ * (tsNamedType), when it names one: the method is its own or the nearest a
+ * supertype declares (tsMethodUpChain), a function-typed property its own.
+ * Otherwise the name is a type alias the file imports or declares: one that
+ * stands for a class or interface (tsAliasedType) is read as that, and any
+ * other for the member it declares itself (`type MakerFn = { make: () =>
+ * Shape }`). Null for anything else, and the local is untyped, as before.
+ */
+function tsMemberReturnedType(typeName: string, owner: Node | null, name: string, at: UnresolvedRef, context: ResolutionContext): TsTypeRead | null {
+  let type = owner;
+  let alias: Node | undefined;
+  if (!type) {
+    if (typeName.includes('.')) return null;
+    const file = tsImportedTypeFile(typeName, at, context) ?? at.filePath;
+    alias = nodesNamed(context, file, typeName).find((n) => n.name === typeName && n.kind === 'type_alias');
+    if (!alias) return null;
+    type = tsAliasedType(typeName, file, at, context);
+  }
+  const from = [...new Set([type?.filePath, alias?.filePath].filter((f): f is string => f !== undefined))];
+  const within = (n: Node, of: Node): boolean =>
+    n.filePath === of.filePath && n.startLine >= of.startLine && n.endLine <= of.endLine &&
+    n.qualifiedName.slice(0, Math.max(0, n.qualifiedName.lastIndexOf('::'))).split(/::|\./).pop() === of.name;
+  let member: Node | undefined;
+  let annotation: string | undefined;
+  if (type) {
+    if (!TS_MEMBER_OWNER_KINDS.has(type.kind)) return null;
+    const method = tsMethodUpChain(type, name, at, context, 0, true).method;
+    if (method) {
+      // Written once and not generic, as tsStaticReturnedType reads it; an accessor is no call.
+      if (fileMethodsNamed(method.filePath, name, context).filter((n) => n.qualifiedName === method.qualifiedName && !n.isStatic).length !== 1) return null;
+      const lines = context.getFileLines?.(method.filePath) ?? context.readFile(method.filePath)?.split(/\r?\n/) ?? [];
+      const head = lines.slice(method.startLine - 1, method.startLine + 2).join('\n');
+      const written = head.match(new RegExp(`(?<![\\w$.])${escapeRegExp(name)}\\s*\\??\\s*([<(])`, 'g')) ?? [];
+      if (written.length !== 1 || written[0]!.endsWith('<') || new RegExp(`\\b(?:get|set)\\s+${escapeRegExp(name)}\\s*\\(`).test(head)) return null;
+      const signature = stripCommentsForRegex(method.signature ?? '', 'typescript').trim();
+      const close = signature.startsWith('(') ? jsCloseOf(signature, 0) : -1;
+      annotation = close < 0 ? undefined : /^\s*:\s*([\s\S]*\S)\s*$/.exec(signature.slice(close + 1))?.[1];
+      member = method;
+    } else {
+      // A function-typed property the type itself declares: `make: () => Shape`,
+      // which the extractor writes as its type and then its name.
+      const properties = nodesNamed(context, type.filePath, name).filter((n) => n.name === name && n.kind === 'property' && !n.isStatic && within(n, type!));
+      if (properties.length !== 1) return null;
+      const signature = stripCommentsForRegex(properties[0]!.signature ?? '', 'typescript').trim();
+      const written = signature.endsWith(name) ? signature.slice(0, -name.length).trim() : '';
+      const close = written.startsWith('(') ? jsCloseOf(written, 0) : -1;
+      annotation = close < 0 ? undefined : /^\s*=>\s*([\s\S]*\S)\s*$/.exec(written.slice(close + 1))?.[1];
+      member = properties[0];
+    }
+  } else {
+    // An alias's own member, whose signature is its text: `make: () => Shape`, `make(): Shape`.
+    const members = fileMethodsNamed(alias!.filePath, name, context).filter((n) => within(n, alias!));
+    if (members.length !== 1) return null;
+    const signature = stripCommentsForRegex(members[0]!.signature ?? '', 'typescript').trim().replace(/[;,]$/, '').trim();
+    const lead = new RegExp(`^(?:readonly\\s+)?${escapeRegExp(name)}\\s*\\??\\s*(:\\s*)?\\(`).exec(signature);
+    const close = lead ? jsCloseOf(signature, lead[0].length - 1) : -1;
+    annotation = close < 0 ? undefined : (lead![1] ? /^\s*=>\s*([\s\S]*\S)\s*$/ : /^\s*:\s*([\s\S]*\S)\s*$/).exec(signature.slice(close + 1))?.[1];
+    member = members[0];
+  }
+  const raw = tsOneWrittenType(annotation, context);
+  if (!raw || !member) return null;
+  // A type parameter of the type that declares the member is whatever the receiver was written with.
+  const declaring = alias && !type ? alias
+    : nodesAroundLine(context, member.filePath, member.startLine).find((n) => TS_MEMBER_OWNER_KINDS.has(n.kind) && within(member!, n));
+  if (!declaring || tsClassTypeParameter(declaring, raw.split(/[.<\s]/)[0]!, context)) return null;
+  return { raw, file: member.filePath, language: member.language, line: member.startLine, from: [...new Set([member.filePath, ...from])], ...(annotation!.includes('<') ? { args: true } : {}) };
 }
 
 /**
@@ -27548,13 +28374,24 @@ function tsStaticReturnedType(cls: Node, name: string, at: UnresolvedRef, contex
  *   react-dom, `createServer()` from `net`);
  * - a member of a module or value the file imports from one
  *   (`net.createServer()`);
+ * - a method of one of the browser's own objects that the file doesn't bind
+ *   (`document.createElement('canvas')`, JS_OUTSIDE_HOST_OBJECTS);
  * - a method of a parameter or local written with a type no project file
  *   declares, with no type arguments (`canvas.getContext('2d')` on an
- *   `HTMLCanvasElement`), past a non-null `!`.
- * The whole value is the call; a generic call (`get<Svc>(…)`), a JS built-in
- * container's method and anything else is not read.
+ *   `HTMLCanvasElement`), past a non-null `!`;
+ * - a method of a local with no type written whose own value is one of these,
+ *   or a project call that says it returns such a type (`const canvas =
+ *   createCanvas()`, jsLocalHoldsOutsideValue), and that nothing assigns
+ *   before the call (#3444).
+ * Calls chained on such a call are that value's own, and what they give is
+ * from outside the project too (`document.createElement('canvas')
+ * .getContext('2d')!`). The whole value is the chain; a generic call
+ * (`get<Svc>(…)`), a JS built-in container's method, a link handed something
+ * of the project's (jsCallMayHandBack) and anything else is not read.
+ * `walk.from` is set to the other file the reading consulted, when it read
+ * one.
  */
-function jsOutsideCallValue(file: JsScopeFile, at: number, where: UnresolvedRef, context: ResolutionContext): boolean {
+function jsOutsideCallValue(file: JsScopeFile, at: number, where: UnresolvedRef, context: ResolutionContext, walk: JsOutsideWalk): boolean {
   const { code } = file;
   const text = code.slice(at, at + 300);
   const lead = /^\s*/.exec(text)![0].length;
@@ -27562,16 +28399,65 @@ function jsOutsideCallValue(file: JsScopeFile, at: number, where: UnresolvedRef,
   if (!called) return false;
   const open = at + lead + called[0].length - 1;
   const close = jsCloseOf(code, open);
-  if (close < 0 || !JS_WHOLE_VALUE_END.test(code.slice(close + 1, close + 200).replace(/^\s*!/, ''))) return false;
+  if (close < 0) return false;
   const [, head, member] = called;
   if (JS_NOT_CALLEE.has(head!) || head === 'this' || head === 'super') return false;
-  // A call handed something of the project's may hand it back: a container's
-  // lookup of a class (`moduleRef.get(Service)`, `TestBed.inject(Service)`,
-  // `accessor.get(IEditorService)`), a context (`useContext(StoreContext)`),
-  // or a hook's callback whose result it returns (`useMemo(() => new Store(),
-  // [])`). Such a call is read as before.
-  const argText = code.slice(open + 1, close);
-  if (/^use[A-Z]/.test(member ?? head!) && /=>|\bfunction\b/.test(argText)) return false;
+  if (jsCallMayHandBack(member ?? head!, code.slice(open + 1, close), context)) return false;
+  // The calls chained on it, each past a non-null `!` or through a `?.`.
+  let end = close + 1;
+  for (let links = 0; ; links++) {
+    const link = /^\s*!?\s*\??\.\s*([A-Za-z_$][\w$]*)\s*\(/.exec(code.slice(end, end + 200));
+    if (!link) break;
+    if (links >= JS_OUTSIDE_CHAIN_LINKS) return false;
+    const linkOpen = end + link[0].length - 1;
+    const linkClose = jsCloseOf(code, linkOpen);
+    if (linkClose < 0 || jsCallMayHandBack(link[1]!, code.slice(linkOpen + 1, linkClose), context)) return false;
+    end = linkClose + 1;
+  }
+  if (!JS_WHOLE_VALUE_END.test(code.slice(end, end + 200).replace(/^\s*!/, ''))) return false;
+  const local = jsBindingAt(head!, file, at);
+  if (!local) {
+    return isOutOfRepoBinding(head!, where, context) ||
+      (member !== undefined && JS_OUTSIDE_HOST_OBJECTS.has(head!) && isBrowserHostGlobal(head!, where, context));
+  }
+  if (!member) return false;
+  const reading = jsBindingReading(head!, local, file);
+  if (!reading) return jsLocalHoldsOutsideValue(head!, local, file, at, where, context, walk);
+  const raw = reading.raw.trim();
+  if (!/^[A-Za-z_$][\w$]*$/.test(raw) || JS_BUILT_INS.has(raw) || TS_PRIMITIVE_TYPES.has(raw)) return false;
+  // A type written with type arguments (`ReadonlyMap<Language, Rules>`) may hand one back: read as before.
+  if (new RegExp(`(?:\\bnew\\s+|:\\s*)${escapeRegExp(raw)}\\s*<`).test(code.slice(local.at, local.at + 300))) return false;
+  return tsImportedTypeFile(raw, where, context) === undefined && isUndeclaredTypeName(raw, where, context);
+}
+
+/** How far a reading of an outside value has gone through locals' own values, whether it ran out, and the other file it read. */
+type JsOutsideWalk = { depth: number; capped: boolean; from?: string };
+
+/** How many locals' own values an outside value is followed through: `context` from `canvas` from `createCanvas()`. */
+const JS_OUTSIDE_VALUE_DEPTH = 4;
+
+/** How many calls may be chained on the first of an outside value. */
+const JS_OUTSIDE_CHAIN_LINKS = 8;
+
+/**
+ * The browser's objects whose methods are the browser's own, so that what
+ * one returns is too: `document.createElement(…)`, `navigator.…`. Not the
+ * global object under its names (`window`, `self`, `globalThis`), whose
+ * members include whatever a project hangs on it.
+ */
+const JS_OUTSIDE_HOST_OBJECTS: ReadonlySet<string> = new Set(
+  [...JS_BROWSER_HOST_GLOBALS].filter((name) => name !== 'window' && name !== 'self' && name !== 'globalThis'));
+
+/**
+ * Whether a call from outside the project may hand back something of the
+ * project's, by what it is handed: a container's lookup of a class
+ * (`moduleRef.get(Service)`, `TestBed.inject(Service)`,
+ * `accessor.get(IEditorService)`), a context (`useContext(StoreContext)`),
+ * or a hook's callback whose result it returns (`useMemo(() => new Store(),
+ * [])`). Such a call is read as before.
+ */
+function jsCallMayHandBack(name: string, argText: string, context: ResolutionContext): boolean {
+  if (/^use[A-Z]/.test(name) && /=>|\bfunction\b/.test(argText)) return true;
   const args: string[] = [];
   for (let depth = 0, from = 0, i = 0; i <= argText.length; i++) {
     const c = argText[i];
@@ -27582,25 +28468,61 @@ function jsOutsideCallValue(file: JsScopeFile, at: number, where: UnresolvedRef,
       from = i + 1;
     }
   }
-  if (args.some((a) => /^\s*[A-Z][\w$]*\s*$/.test(a) &&
-      context.getNodesByName(a.trim()).some((n) => n.qualifiedName === n.name && n.kind !== 'import' && n.kind !== 'file'))) return false;
-  const local = jsBindingAt(head!, file, at);
-  if (!local) return isOutOfRepoBinding(head!, where, context);
-  if (!member) return false;
-  const reading = jsBindingReading(head!, local, file);
-  const raw = reading?.raw.trim();
-  if (!raw || !/^[A-Za-z_$][\w$]*$/.test(raw) || JS_BUILT_INS.has(raw) || TS_PRIMITIVE_TYPES.has(raw)) return false;
-  // A type written with type arguments (`ReadonlyMap<Language, Rules>`) may hand one back: read as before.
-  if (new RegExp(`(?:\\bnew\\s+|:\\s*)${escapeRegExp(raw)}\\s*<`).test(code.slice(local.at, local.at + 300))) return false;
-  return tsImportedTypeFile(raw, where, context) === undefined && isUndeclaredTypeName(raw, where, context);
+  return args.some((a) => /^\s*[A-Z][\w$]*\s*$/.test(a) &&
+    context.getNodesByName(a.trim()).some((n) => n.qualifiedName === n.name && n.kind !== 'import' && n.kind !== 'file'));
+}
+
+/**
+ * Whether the local `name`, bound at `site` with no type written, holds a
+ * value from outside the project where it is used at `at` (#3444): its
+ * declaration's whole value is an outside call (jsOutsideCallValue: `const
+ * canvas = document.createElement('canvas')`), or a project call whose
+ * result the checker types (tsValueType) as a type no project file declares,
+ * written with no type arguments (`const canvas = createCanvas()`, declared
+ * `(): HTMLCanvasElement`), and nothing assigns the local between there and
+ * the use. Read once per binding, unless the walk ran out of depth below it.
+ */
+function jsLocalHoldsOutsideValue(
+  name: string, site: JsBindingSite, file: JsScopeFile, at: number, where: UnresolvedRef, context: ResolutionContext, walk: JsOutsideWalk,
+): boolean {
+  if (site.kind !== 'declaration') return false;
+  if (site.outside === undefined) {
+    if (walk.depth >= JS_OUTSIDE_VALUE_DEPTH) {
+      walk.capped = true;
+      return false;
+    }
+    JS_DECLARATION_HEAD.lastIndex = site.at;
+    const head = JS_DECLARATION_HEAD.exec(file.code);
+    if (!head || head[1] !== name) return false;
+    const valueAt = site.at + head[0].length;
+    const inner: JsOutsideWalk = { depth: walk.depth + 1, capped: false };
+    let is = jsOutsideCallValue(file, valueAt, where, context, inner);
+    if (!is && !inner.capped) {
+      const read = tsValueType(file, valueAt, where, context, { depth: 0, capped: false }, true);
+      if (read && !read.args && /^[A-Za-z_$][\w$]*$/.test(read.raw) && !JS_BUILT_INS.has(read.raw) && !TS_PRIMITIVE_TYPES.has(read.raw)) {
+        const there: UnresolvedRef = { ...where, filePath: read.file, language: read.language };
+        is = tsImportedTypeFile(read.raw, there, context) === undefined && isUndeclaredTypeName(read.raw, there, context);
+        if (is) inner.from = [read.file, ...read.from].find((f) => f !== where.filePath);
+      }
+    }
+    if (inner.capped) {
+      walk.capped = true;
+      return false;
+    }
+    site.outside = { is, valueAt, ...(inner.from ? { from: inner.from } : {}) };
+  }
+  if (!site.outside.is || jsAssignedBetween(name, site, file, site.outside.valueAt, at)) return false;
+  walk.from ??= site.outside.from;
+  return true;
 }
 
 /**
  * A JS/TS receiver whose binding in scope at the call is a `const`/`let`/`var`
  * with no type written that a call of a value from outside the project
- * initializes (jsOutsideCallValue): the line of that binding, or null.
+ * initializes (jsOutsideCallValue): the line of that binding, and the other
+ * file the reading consulted when it read one; or null.
  */
-function jsOutsideValueBinding(name: string, ref: UnresolvedRef, context: ResolutionContext): number | null {
+function jsOutsideValueBinding(name: string, ref: UnresolvedRef, context: ResolutionContext): { line: number; from?: string } | null {
   if (!jsReceiverCandidates(ref.filePath, ref.language, context).calls.has(name)) return null;
   const file = jsScopeFile(ref.filePath, context);
   if (!file) return null;
@@ -27609,7 +28531,9 @@ function jsOutsideValueBinding(name: string, ref: UnresolvedRef, context: Resolu
   JS_DECLARATION_HEAD.lastIndex = site.at;
   const head = JS_DECLARATION_HEAD.exec(file.code);
   if (!head || head[1] !== name) return null;
-  return jsOutsideCallValue(file, site.at + head[0].length, ref, context) ? jsLineOf(file, site.at) : null;
+  const walk: JsOutsideWalk = { depth: 0, capped: false };
+  return jsOutsideCallValue(file, site.at + head[0].length, ref, context, walk)
+    ? { line: jsLineOf(file, site.at), ...(walk.from ? { from: walk.from } : {}) } : null;
 }
 
 /**
@@ -28303,6 +29227,9 @@ function matchMethodCallOn(
   let javaDeclared: ReturnType<typeof javaReceiverDeclaredType> | undefined;
   // A declaration read for the receiver, so its name names no class (Strategy 2).
   let declaredReceiver = false;
+  // A Python receiver that names a `def` where the call reads it: the name is
+  // the function's, and says nothing of a class (Strategy 2, Strategy 3's scoring).
+  let pythonDefReceiver = false;
   // The TS/JS type the receiver is declared with, when its member of the
   // method's name is a property (tsPropertyOwner): Strategy 3 guesses only
   // among the classes that extend or implement it.
@@ -28399,6 +29326,22 @@ function matchMethodCallOn(
         objectOrClass !== 'self' && objectOrClass !== 'cls') {
       const typed = matchPythonLocalClassCall(objectOrClass!, methodName!, ref, context);
       if (typed !== undefined) return typed;
+      // A receiver that names a `def` is what the def's decorator made of the
+      // function: the class a project decorator's `-> T` names, when it has
+      // one such decorator (#3445). Any other def is a function, or whatever
+      // its decorators return, and a class that only shares a word with the
+      // function's name is no likelier for it: click's `cli.invoke(ctx)` on a
+      // decorated `def cli` reached `CliRunner.invoke`.
+      const read = new Set<string>();
+      const made = pythonDefReceiverClass(objectOrClass!, ref, context, read);
+      if (made === 'runtime') return null;
+      if (made === 'unread') pythonDefReceiver = true;
+      else if (made) {
+        const hit = pythonMethodOnClass(made, methodName!, ref, context, read) ?? pythonSubclassMethod(made, methodName!, ref, context);
+        if (!hit) return null;
+        read.delete(ref.filePath);
+        return read.size > 0 ? { ...hit, metadata: { typeFrom: [...read].sort() } } : hit;
+      }
     }
     // A module-level instance of this file — `_svc = SceneService()` — called
     // from a function: the method its class has or inherits (#2582), as for a
@@ -28481,7 +29424,7 @@ function matchMethodCallOn(
     // is the call's, whatever shares its name.
     if (jsPlainReceiver && readersOn && typedAt === undefined) {
       const outside = nmTimedT('mc-jsoutside', ref, () => jsOutsideValueBinding(objectOrClass!, ref, context));
-      if (outside !== null && (!inferredType || decl.line === undefined || decl.line < outside)) return null;
+      if (outside !== null && (!inferredType || decl.line === undefined || decl.line < outside.line)) return null;
       // A local cast where it is declared, `const matcher = fn as Matcher;`,
       // has the type it is cast to (#3035).
       const cast = inferredType ? null : jsCastLocalReading(objectOrClass!, ref, context);
@@ -29124,7 +30067,7 @@ function matchMethodCallOn(
   // Strategy 2: Instance variable receiver - try capitalized form to find class
   // e.g., "permissionEngine" → look for a class named "PermissionEngine"
   const capitalizedReceiver = objectOrClass!.charAt(0).toUpperCase() + objectOrClass!.slice(1);
-  if (capitalizedReceiver !== objectOrClass && !declaredReceiver) {
+  if (capitalizedReceiver !== objectOrClass && !declaredReceiver && !pythonDefReceiver) {
     const strat2 = nmTimedT('mc-capital', ref, (): ResolvedRef | null => {
       let fuzzyClassCandidates = preferCallSiteFile(
         withinCppTranslationUnit(context.getNodesByName(capitalizedReceiver).filter(isMethodOwnerKind), ref, context),
@@ -29173,11 +30116,18 @@ function matchMethodCallOn(
         // two methods of the name is preferred: the first declared is taken.
         // (A standard name a class only inherits, `ToString` on C#'s `year`, says
         // nothing of a receiver that shares a word with the class.)
-        const methodNode = ref.language === 'php' && !phpNamed.includes(classNode)
+        let methodNode = ref.language === 'php' && !phpNamed.includes(classNode)
           ? phpUnnamedClassMethod(classNode, methodName!, fuzzyClassCandidates.filter((c) => c.language === 'php').length === 1, context)
           : ref.language === 'csharp' && isStdMethodName('csharp', methodName!)
             ? findOwnMethod(context.getNodesInFile(classNode.filePath), classNode, methodName!)
             : classStrategyMethod(classNode, methodName!, context, undefined, ref.language === 'ruby' ? ref.filePath : undefined);
+        // A TS/JS value named like a class is at best an instance of it, and
+        // an instance reaches no static method (#3429): ky's `ky.create(…)`,
+        // a `KyInstance`, went to the static `Ky.create`. What the instance
+        // does reach is the class's instance method of the name, or a base's.
+        if (methodNode?.isStatic === true && JS_FAMILY.has(ref.language)) {
+          methodNode = tsMethodUpChain(classNode, methodName!, ref, context, 0, true).method ?? undefined;
+        }
         // Inside the class a PHP variable is named after, it is another
         // instance of that class by its name alone, for what the class declares
         // or takes from its traits: `$model->fill()` in `Model`. Not for what it
@@ -29244,8 +30194,18 @@ function matchMethodCallOn(
         !(ref.language === 'kotlin' && !isKotlinExtensionInScope(n, ref, context))
     );
 
-    // Filter to same-language candidates first
-    const sameLanguageMethods = methods.filter(m => m.language === ref.language);
+    // Filter to same-language candidates first. TypeScript in a `.tsx` file
+    // is the language it is in a `.ts` one, as JavaScript is in `.jsx`
+    // (sameScriptLanguage, #3443): told apart, a `.tsx` component's
+    // `scene.mutateElement()` saw only the one `.tsx` class with the method,
+    // excalidraw's `App`, and took it as the only one there is, past the
+    // `Scene` a `.ts` file declares. So the methods of the caller's own kind
+    // of file are joined by the other kind's; where the caller's kind has
+    // none, every method of the name is scored as before (rnmapbox's
+    // `locationManager.setRequestsAlwaysUse()` in a `.tsx` component is
+    // still the `.ts` `LocationManager`'s by its name).
+    const sameLanguageMethods = methods.some((m) => m.language === ref.language)
+      ? methods.filter((m) => sameScriptLanguage(m.language, ref.language)) : [];
     let targetMethods = sameLanguageMethods.length > 0 ? sameLanguageMethods : methods;
     if (csharpBuiltInReceiver) targetMethods = targetMethods.filter((m) => isCsharpExtensionMethod(m, context));
     // A receiver the file imports is another module's value: never a method
@@ -29402,7 +30362,7 @@ function matchMethodCallOn(
     // `body.respond_to?` to `RackBody#respond_to?`. A constant receiver
     // (`MarshalWithFallback.dumped?`) still names its owner.
     const rubyBangOrPredicate = ref.language === 'ruby' && /[!?]$/.test(methodName!) && /^[a-z_]/.test(receiverLink(objectOrClass!));
-    if (!rubyBangOrPredicate &&
+    if (!rubyBangOrPredicate && !pythonDefReceiver &&
         (targetMethods.length > 1 || (targetMethods.length === 1 && (scopedOut || pythonChain || rubySuiteNarrowed) && !narrowed))) {
       // What the receiver is named after is its last link: `builder.tokeniser`
       // is a Tokeniser, `table.Columns` no kind of table. In a python chain the
@@ -29464,6 +30424,13 @@ function matchMethodCallOn(
       // decides. staxrip's main app and its AutoCrop tool each declare a
       // `ColorHSL`, and the first indexed took about 90 of the app's calls.
       if (ref.language === 'vbnet' && tied.length > 1 && bestScore >= 2) bestMatch = breakVbTie(tied, ref, context) ?? undefined;
+      // Nor does a TS/JS receiver's name hand an instance a static method
+      // (#3429): an equally good instance method is the call's, and otherwise
+      // none is. The class the name points at has no such method for its
+      // instances, and the next class down the scores was never the likelier.
+      if (bestMatch?.isStatic === true && JS_FAMILY.has(ref.language) && jsNamesAtBestAnInstance(link, bestMatch)) {
+        bestMatch = tied.find((m) => m.isStatic !== true);
+      }
       // A C# extension method's overloads tie on the receiver's words; the
       // arguments decide, before the caller is ruled out: jellyfin's
       // `path.NormalizePath(Path.DirectorySeparatorChar)` inside the overload
@@ -31278,9 +32245,10 @@ export function matchGoIndexedCall(ref: UnresolvedRef, context: ResolutionContex
  * goMethodResultType), a conversion `T(x)` and a composite literal their
  * type. The method is then the one Go selects on that type, or nothing when
  * the type comes from outside the project. A receiver that can't be typed
- * — a func value's call, a generic result, a receiver the index doesn't
- * hold — links nothing either: guessing by the name is what picked the
- * wrong query type. Undefined only when the call is not such a chain link.
+ * — a call of a func value of a named type, a generic result, a receiver
+ * the index doesn't hold — links nothing either: guessing by the name is
+ * what picked the wrong query type. Undefined only when the call is not such
+ * a chain link.
  */
 export function matchGoChainedCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
   if (ref.language !== 'go' || ref.referenceKind !== 'calls' || !/^[A-Za-z_]\w*$/.test(ref.referenceName)) return undefined;
@@ -31543,9 +32511,11 @@ function goReceiverChainType(
     t = goExprType(head.text, at, filePath, index, context, depth + 1);
   } else {
     const decl = index ? goLocalDeclAt(index, head.text, at) : undefined;
-    if (decl && index) {
-      // A func value's call (`run(x).M()`) is not typed here.
-      if (links[1]?.kind === 'call') return undefined;
+    if (decl && index && links[1]?.kind === 'call') {
+      // A call of a local that holds a function: `split(x)`, `mk().M()`.
+      t = goFuncValueResultType(decl, filePath, index, context, resultOf(1));
+      i = 2;
+    } else if (decl && index) {
       t = goDeclaredValueType(decl, filePath, index, context, depth + 1);
     } else if (context.getImportMappings(filePath, 'go').some((m) => m.localName === head.text)) {
       // `pkg.Var`, `pkg.New(…)`, `pkg.T{…}`, `pkg.T(x)`: a package-level
@@ -31686,6 +32656,37 @@ function goFuncFieldResultType(t: GoTypeText, name: string, context: ResolutionC
   if (!field || !/^func\s*\(/.test(field.text)) return undefined;
   const text = goResultText(field.text.replace(/^func\s*/, ''), result);
   return text === undefined ? undefined : { text: goNormalizeType(text), file: field.file, params: field.params };
+}
+
+/**
+ * What calling a Go local that holds a function gives: result `result` of
+ * the `func` literal its declaration gives it (`split := func(r *Route)
+ * (*Route, *Router) {…}`, `var mk = func() *Router {…}`), or of the func type
+ * a parameter is declared with (`mk func() *Router`). Go types the variable
+ * by that signature, so whatever it is assigned later returns the same
+ * (#3448). Only the signature is read, never the literal's body. Undefined
+ * for any other local: one of a named func type, a `var` that writes its
+ * type, one of several a declaration names, and a literal called where it is
+ * written (`func() T {…}()`), which gives the local a T and not a function.
+ */
+function goFuncValueResultType(decl: GoDecl, filePath: string, index: GoScopeIndex, context: ResolutionContext, result = 0): GoTyped {
+  const code = index.code;
+  let signature: string | undefined;
+  if (decl.kind === 'param') {
+    if (decl.type !== undefined && /^func\s*\(/.test(decl.type)) signature = decl.type.replace(/^func\s*/, '');
+  } else if (decl.value?.n === 1) {
+    let p = decl.value.at;
+    while (code[p] === ' ' || code[p] === '\t') p++;
+    if (!code.startsWith('func', p) || isGoIdentChar(code.charCodeAt(p + 4))) return undefined;
+    const sig = goSignature(code, p + 4);
+    if (!sig) return undefined;
+    let end = (index.close.get(sig.body) ?? code.length) + 1;
+    while (code[end] === ' ' || code[end] === '\t' || code[end] === '\r') end++;
+    if (end < code.length && code[end] !== '\n' && code[end] !== ';' && code[end] !== '}') return undefined;
+    signature = code.slice(p + 4, sig.body);
+  }
+  const text = signature === undefined ? undefined : goResultText(signature, result);
+  return text === undefined ? undefined : goTypeTextAt(text, filePath, decl.at, index, context);
 }
 
 /**
@@ -33324,22 +34325,6 @@ function matchPythonLocalClassCall(receiver: string, methodName: string, ref: Un
   return read.size > 0 ? { ...hit, metadata: { typeFrom: [...read].sort() } } : hit;
 }
 
-/** Per context: a python file's functions and methods, the latest-starting first, for the defs around a call. */
-const PY_FILE_DEFS = new WeakMap<ResolutionContext, Map<string, Node[]>>();
-
-function pythonFileDefs(filePath: string, context: ResolutionContext): Node[] {
-  const memo = pyMemo(PY_FILE_DEFS, context);
-  let hit = memo.get(filePath);
-  if (!hit) {
-    hit = context.getNodesInFile(filePath)
-      .filter((n) => n.kind === 'function' || n.kind === 'method')
-      .sort((a, b) => b.startLine - a.startLine);
-    if (memo.size >= PY_MEMO_CAP) memo.clear();
-    memo.set(filePath, hit);
-  }
-  return hit;
-}
-
 /**
  * Per context: a def and a name → what the def's parameter of that name is
  * annotated with (pythonParamAnnotation), and every binding of the name in the
@@ -33372,7 +34357,7 @@ function pythonScopeBindings(scope: Node, name: string, context: ResolutionConte
     };
     const bindings: PythonBinding[] = [];
     for (const i of pythonOwnLines(scope, scope.filePath, context)) {
-      if (names(i)) bindings.push(...pythonLineBindings(lines, i, statements, name));
+      if (names(i)) bindings.push(...pythonLineBindings(lines, i, statements, name, true));
     }
     hit = { param: pythonParamAnnotation(scope.signature ?? '', name), bindings };
     if (memo.size >= PY_MEMO_CAP) memo.clear();
@@ -33455,14 +34440,19 @@ const PY_LOCAL_CLASS_MEMO = new WeakMap<ResolutionContext, Map<string, { answer:
  * copies holds; `name = None` says nothing either way. Each class is the one
  * the file's imports name (pythonClassNamed), so one from outside the project,
  * as `from queue import Queue` gives, is none of the project's ('runtime').
+ * A loop or comprehension target holds an element of an iterable whose
+ * elements are written out or whose annotation names them (`list[T]`, a
+ * callee's `-> list[T]`), and a `with` target what a `contextmanager`
+ * generator yields (pythonTargetClass, #3446, #3445).
  *
  * Anything else that binds the name leaves its type unknown (null): a
- * parameter without an annotation, a `for` / `with` / `except` / comprehension
- * target, a tuple or augmented assignment, a walrus, an import, `del`, a
- * nested `def` or `class` of the name, a `nonlocal` write from a def nested in
- * the scope. So does a value that names no class — `{}` is a dict, and
- * `json.load(p)`, `Foo().data()` or a union are unknown — and a callee the
- * scope or a def around it rebinds (`Store = load(); reg = Store()`).
+ * parameter without an annotation, a loop or `with` target bound from
+ * anything else, an `except` target, a tuple or augmented assignment, a
+ * walrus, an import, `del`, a nested `def` or `class` of the name, a
+ * `nonlocal` write from a def nested in the scope. So does a value that names
+ * no class — `{}` is a dict, and `json.load(p)`, `Foo().data()` or a union
+ * are unknown — and a callee the scope or a def around it rebinds (`Store =
+ * load(); reg = Store()`).
  */
 function pythonLocalClass(
   scope: Node,
@@ -33503,6 +34493,15 @@ function pythonLocalClassUncached(
     evidence.push(ev);
   }
   for (const b of bindings) {
+    if (b.kind === 'other') {
+      if (b.repeated) continue;
+      // A loop or `with` target holds one value of what it is bound from,
+      // where that says what it makes (pythonTargetClass).
+      const held = b.from && viaLocalCalls ? pythonTargetClass(b.from, scope, { ...ref, line: (b.line ?? scope.startLine - 1) + 1 }, context, read) : null;
+      if (held === null) return null;
+      made.push(held);
+      continue;
+    }
     if (b.kind !== 'assign') return null;
     let ev: PythonAttrEvidence;
     if (b.type) {
@@ -33539,20 +34538,19 @@ function pythonLocalClassUncached(
     return evidence.length + made.length > 0 ? 'runtime' : null;
   }
 
-  // A def or class of the name nested in the scope binds it there, a def
-  // nested in it can rebind the scope's own through `nonlocal`, and `with … as
-  // (a, name)` binds it in a way pythonLineBindings doesn't read.
-  if (pythonFileDefs(filePath, context).some((n) => n.id !== scope.id && n.name === name &&
-      n.startLine > scope.startLine && n.endLine <= scope.endLine) ||
-      pythonFileClasses(filePath, context).some((n) => n.name === name &&
+  // A def or class of the name nested in the scope binds it there, and a def
+  // nested in it can rebind the scope's own through `nonlocal`.
+  if (nodesNamed(context, filePath, name).some((n) => n.name === name && n.id !== scope.id &&
+      (n.kind === 'function' || n.kind === 'method' || n.kind === 'class') &&
       n.startLine > scope.startLine && n.endLine <= scope.endLine)) return null;
   const lines = pythonMemberLines(filePath, context);
-  const n = escapeRegExp(name);
-  const nonlocal = new RegExp(`^\\s*nonlocal\\b.*(?<![\\w.])${n}\\b`);
-  const asTuple = new RegExp(`\\bas\\s*\\([^)]*(?<![\\w.])${n}\\b`);
-  for (let i = scope.startLine - 1; i < Math.min(scope.endLine, lines.length); i++) {
-    const line = lines[i]!;
-    if (line.includes(name) && (nonlocal.test(line) || asTuple.test(line))) return null;
+  if (pythonNameScan(context, `nonlocal\0${filePath}`, () => lines.some((line) => line.includes('nonlocal')))) {
+    const n = escapeRegExp(name);
+    const nonlocal = new RegExp(`^\\s*nonlocal\\b.*(?<![\\w.])${n}\\b`);
+    for (let i = scope.startLine - 1; i < Math.min(scope.endLine, lines.length); i++) {
+      const line = lines[i]!;
+      if (line.includes(name) && nonlocal.test(line)) return null;
+    }
   }
   return pythonAgree([...evidence.map((ev) => pythonEvidenceClass(ev, filePath, context, read, 0, null)), ...made]);
 }
@@ -33584,6 +34582,407 @@ function pythonLocalMethodResult(
   const owner = pythonLocalClassUncached(scope, call.head, at, context, read, false);
   if (!owner || owner === 'runtime') return null;
   return pythonFactoryType(`${owner.name}.${call.method}`, call.awaited, owner.filePath, context, read);
+}
+
+/**
+ * The class a loop or `with` target of `scope` holds, read from what it is
+ * bound from (#3446): one element of an iterable whose elements are written
+ * out, or what a context manager hands to `as`. Null when that cannot be read
+ * exactly, and the target stays as unknown as it was.
+ */
+function pythonTargetClass(
+  from: PythonTargetSource,
+  scope: Node,
+  at: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): PythonTypeAnswer {
+  // Kept per def and source: a long body that binds many targets from one
+  // iterable or manager reads it once. Every binding line of the def reads
+  // the same scopes around it, so where it sits changes nothing.
+  const source = from.kind === 'loop' ? `loop\0${from.iterable}` : `with\0${from.index ?? ''}\0${from.manager}`;
+  const hit = pythonNameScan(context, `target\0${scope.id}\0${source}`, () => {
+    const own = new Set<string>();
+    const answer = from.kind === 'loop'
+      ? pythonElementClass(from.iterable, scope, at, context, own)
+      : pythonManagedClass(from.manager, from.index, scope, at, context, own);
+    return { answer, read: [...own] };
+  });
+  for (const f of hit.read) read.add(f);
+  return hit.answer;
+}
+
+/**
+ * The class of each element of `iterable`, an expression of `scope` read at
+ * `at`: a list, tuple or set written out or built by a comprehension, in place
+ * (`for t in [Thread(), Thread()]`) or as the one value of a local the def
+ * never rebinds or adds to (`threads = [Thread(target=f) for f in fs]`), whose
+ * element expressions all make one class; or what an annotation says iterating
+ * it gives (#3445): a parameter's `items: list[T]`, or the `-> list[T]` of the
+ * def a call runs, written in place or assigned once to a local.
+ */
+function pythonElementClass(
+  iterable: string,
+  scope: Node,
+  at: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): PythonTypeAnswer {
+  let v = iterable.trim();
+  for (let inner = pythonParenthesized(v); inner !== null; inner = pythonParenthesized(v)) v = inner;
+  const shown = pythonDisplayElements(v);
+  if (shown) return pythonValuesClass(shown, at, context, read);
+  if (!/^[A-Za-z_]\w*$/.test(v)) return pythonReturnedElementClass(v, scope, at, context, read);
+  const { param, bindings } = pythonScopeBindings(scope, v, context);
+  if (param !== undefined) {
+    // A parameter the def never rebinds: one element of what its annotation says it holds.
+    const element = param && bindings.length === 0 ? pythonElementAnnotation(param, scope.filePath, context) : null;
+    return element ? pythonAnnotationClass(element, scope.filePath, context) : null;
+  }
+  const only = bindings.length === 1 ? bindings[0]! : null;
+  if (!only || only.kind !== 'assign' || only.type) return null;
+  const elements = pythonDisplayElements(only.value);
+  if (elements) return pythonContainerChanged(scope, v, context) ? null : pythonValuesClass(elements, { ...at, line: only.line + 1 }, context, read);
+  return pythonReturnedElementClass(only.value, scope, { ...at, line: only.line + 1 }, context, read);
+}
+
+/**
+ * The class of each element of what a whole call returns (#3445): the `->
+ * list[T]` of the def it runs (pythonCalledDef, pythonElementAnnotation), read
+ * from that def's file. Null for a callee without such an annotation, an
+ * `async def` (it returns a coroutine), and one under a decorator that may
+ * return something else.
+ */
+function pythonReturnedElementClass(
+  value: string,
+  scope: Node,
+  at: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): PythonTypeAnswer {
+  const fn = pythonCalledDef(value, scope, at, context, read)?.fn;
+  const lines = fn ? pythonLines(context, fn.filePath) : null;
+  if (!fn || !lines || /^\s*async\s+def\b/.test(lines[fn.startLine - 1] ?? '')) return null;
+  if (!pythonDecoratorsOf(fn, context).every((d) => PYTHON_SAME_RESULT_DECORATOR.test(d))) return null;
+  const returns = /->\s*(.+)$/.exec(fn.signature ?? '');
+  const element = returns ? pythonElementAnnotation(returns[1]!, fn.filePath, context) : null;
+  return element ? pythonAnnotationClass(element, fn.filePath, context) : null;
+}
+
+/** Decorators under which a call still returns what the def's annotation says. */
+const PYTHON_SAME_RESULT_DECORATOR = /^(?:staticmethod|classmethod|(?:abc\.)?abstractmethod|(?:typing\.|typing_extensions\.|t\.)?(?:override|final)|(?:functools\.)?(?:cache|lru_cache)(?:\(.*\))?)$/;
+
+/**
+ * The decorators written above a def, nearest first, each without its `@` and
+ * joined over the lines it spans. A blank or comment line between them is
+ * skipped, as Python skips it.
+ */
+function pythonDecoratorsOf(fn: Node, context: ResolutionContext): string[] {
+  return pythonNameScan(context, `decorators\0${fn.id}`, () => {
+    const lines = pythonMemberLines(fn.filePath, context);
+    const starts = pythonStatementStarts(fn.filePath, context);
+    const out: string[] = [];
+    for (let end = fn.startLine - 2; end >= 0 && out.length < 16; ) {
+      if (!(lines[end] ?? '').trim()) { end--; continue; }
+      let first = end;
+      while (first > 0 && starts[first] === false) first--;
+      const text = lines.slice(first, end + 1).map((l) => l.trim()).join(' ');
+      if (!text.startsWith('@')) break;
+      out.push(text.slice(1).trim());
+      end = first - 1;
+    }
+    return out;
+  });
+}
+
+/**
+ * The `def` a plain receiver names where a call reads it: the one function of
+ * that name written directly in the innermost def around the call that binds
+ * the name, or else the module's own or the one it imports from a project
+ * module. Null when the name is bound any other way there: a parameter, an
+ * assignment or another target, a class, two defs, a module-level rebinding.
+ */
+function pythonDefNamed(receiver: string, ref: UnresolvedRef, context: ResolutionContext): Node | null {
+  const named = nodesNamed(context, ref.filePath, receiver).filter((n) => n.name === receiver && (n.kind === 'function' || n.kind === 'class'));
+  // Most receivers name no def of the file and no import: nothing more is read for those.
+  if (named.length === 0 && importsBoundTo(context.getImportMappings(ref.filePath, 'python'), receiver).length === 0) return null;
+  // A lambda parameter or comprehension variable of the call's own statement is the receiver instead.
+  if (pythonStatementBindsAt(receiver, ref, context)) return null;
+  for (const scope of pythonScopesAround(ref, context)) {
+    const { param, bindings } = pythonScopeBindings(scope, receiver, context);
+    if (bindings.some((b) => b.kind === 'global')) break;
+    if (param !== undefined || bindings.length > 0) return null;
+    const nested = named.filter((n) => n.qualifiedName === `${scope.qualifiedName}::${receiver}`);
+    if (nested.length > 0) return nested.length === 1 && nested[0]!.kind === 'function' ? nested[0]! : null;
+  }
+  if (pythonGlobalBindings(receiver, ref.filePath, context).some((b) => b.kind !== 'import')) return null;
+  if (named.some((n) => n.kind === 'class' && n.qualifiedName === receiver)) return null;
+  return pythonClassNamed(receiver, ref.filePath, context, 'function');
+}
+
+/**
+ * What a receiver that names a `def` holds (pythonDefNamed): the class the
+ * `-> T` of its one decorator names, when that decorator is written bare and
+ * is a project function (`@command` over `def command(f) -> Command`), with
+ * the files read for it. 'unread' for any other def: undecorated, under a
+ * decorator factory (`@click.command()` returns a callable), several
+ * decorators, or one whose return says nothing usable. Undefined when the
+ * receiver names no def.
+ */
+function pythonDefReceiverClass(
+  receiver: string,
+  ref: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): PythonTypeAnswer | 'unread' | undefined {
+  const fn = pythonDefNamed(receiver, ref, context);
+  if (!fn) return undefined;
+  const decorators = pythonDecoratorsOf(fn, context);
+  if (decorators.length !== 1 || !/^[A-Za-z_][\w.]*$/.test(decorators[0]!)) return 'unread';
+  const decorator = pythonClassNamed(decorators[0]!, fn.filePath, context, 'function');
+  const returns = decorator ? /->\s*(.+)$/.exec(decorator.signature ?? '') : null;
+  if (!decorator || !returns) return 'unread';
+  if (/^\s*async\s+def\b/.test(pythonLines(context, decorator.filePath)?.[decorator.startLine - 1] ?? '')) return 'unread';
+  read.add(fn.filePath);
+  read.add(decorator.filePath);
+  return pythonAnnotationClass(returns[1]!, decorator.filePath, context) ?? 'unread';
+}
+
+/**
+ * The element expressions of a list, tuple or set that is the whole of
+ * `value`: each one written out (`[A(), B()]`), or the one a comprehension
+ * builds (`[A(x) for x in xs]` → `A(x)`). Null for anything else: a dict, a
+ * starred element, a parenthesized expression, an empty display, a long one.
+ */
+function pythonDisplayElements(value: string): string[] | null {
+  const v = value.trim();
+  const code = pythonBlankStrings(v);
+  const open = code[0];
+  if ((open !== '[' && open !== '(' && open !== '{') || pythonClosingParen(code, 0) !== code.length - 1) return null;
+  const cuts: number[] = [0];
+  let depth = 0;
+  for (let i = 1; i < code.length - 1; i++) {
+    const c = code[i]!;
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (depth !== 0) continue;
+    else if (c === ',') cuts.push(i);
+    else if (c === ':') return null; // a dict, a lambda, a walrus
+    else if (/\s/.test(code[i - 1]!) && /^(?:async\s+for|for)\s/.test(code.slice(i, i + 12))) {
+      return cuts.length === 1 && v.slice(1, i).trim() ? [v.slice(1, i).trim()] : null;
+    }
+  }
+  cuts.push(code.length - 1);
+  const parts = cuts.slice(1).map((cut, k) => v.slice(cuts[k]! + 1, cut).trim());
+  if (parts.length > 1 && parts[parts.length - 1] === '') parts.pop();
+  else if (open === '(' && parts.length === 1) return null; // `(a)` is `a`
+  if (parts.length === 0 || parts.length > 32 || parts.some((p) => p === '' || p.startsWith('*'))) return null;
+  return parts;
+}
+
+/** The one class every one of these expressions makes, each read at `at`; null when any is unknown or they differ. */
+function pythonValuesClass(values: string[], at: UnresolvedRef, context: ResolutionContext, read: Set<string>): PythonTypeAnswer {
+  const answers: PythonTypeAnswer[] = [];
+  for (const value of values) {
+    const ev = pythonValueEvidence(value, null);
+    if (!ev) return null;
+    if (pythonValueCallees(value).some((c) => pythonBindsLocally(c.split('.')[0]!, at, context, false))) return null;
+    answers.push(pythonEvidenceClass(ev, at.filePath, context, read, 0, null));
+  }
+  return pythonAgree(answers);
+}
+
+/**
+ * Whether `scope`'s own lines add to or store into the container `name`
+ * (`name.append(x)`, `name[0] = x`): its elements are then not only the ones
+ * its one assignment wrote.
+ */
+function pythonContainerChanged(scope: Node, name: string, context: ResolutionContext): boolean {
+  return pythonNameScan(context, `container\0${scope.id}\0${name}`, () => {
+    const lines = pythonMemberLines(scope.filePath, context);
+    const changed = new RegExp(`(?<![\\w.])${escapeRegExp(name)}\\s*(?:\\.\\s*(?:append|extend|insert|add|update|appendleft|extendleft)\\b|\\[[^\\]]*\\]\\s*=(?!=))`);
+    return pythonOwnLines(scope, scope.filePath, context).some((i) => lines[i]!.includes(name) && changed.test(lines[i]!));
+  });
+}
+
+/**
+ * The def a whole call expression of `scope` runs, read at `at`, with the
+ * class it was found on: a module-level function or `Class.method` as the
+ * file's imports name them (as pythonFactoryType reads a factory), a method of
+ * the class around the calling method (`self.method(…)`), or a method of the
+ * class a local of the def holds (`runner.isolation()`), each the class's own
+ * or a declared base's. Null for any other callee and for one the code around
+ * the call rebinds.
+ */
+function pythonCalledDef(
+  value: string,
+  scope: Node,
+  at: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): { fn: Node; owner: Node | null } | null {
+  const shape = pythonExprShape(value.trim());
+  const callee = shape ? /^([A-Za-z_][\w.]*) ?\(\)$/.exec(shape)?.[1] : undefined;
+  if (!callee) return null;
+  const segs = callee.split('.');
+  const head = segs[0]!;
+  const last = segs[segs.length - 1]!;
+  const onClass = (owner: Node | null): { fn: Node; owner: Node | null } | null => {
+    const hit = owner ? pythonFindMethod(owner, last, context, read) : null;
+    if (hit) read.add(hit.method.filePath);
+    return hit ? { fn: hit.method, owner } : null;
+  };
+  if (head === 'self' || head === 'cls') {
+    // The first parameter of a method is the instance, or the class for a classmethod.
+    if (segs.length !== 2 || scope.kind !== 'method' || !new RegExp(`^\\(\\s*${head}\\s*[,):]`).test(scope.signature ?? '')) return null;
+    return onClass(pythonFileClasses(scope.filePath, context).find((c) => scope.qualifiedName === `${c.qualifiedName}::${scope.name}`) ?? null);
+  }
+  if (pythonBindsLocally(head, at, context, false)) {
+    if (segs.length !== 2) return null;
+    const binder = pythonBindingScope(head, at, context);
+    const owner = binder ? pythonLocalClassUncached(binder, head, at, context, read, false) : null;
+    return owner && owner !== 'runtime' ? onClass(owner) : null;
+  }
+  if (segs.length > 1 && /^[A-Z]/.test(segs[segs.length - 2]!)) return onClass(pythonClassNamed(segs.slice(0, -1).join('.'), scope.filePath, context));
+  const fn = pythonClassNamed(callee, scope.filePath, context, 'function');
+  if (fn) read.add(fn.filePath);
+  return fn ? { fn, owner: null } : null;
+}
+
+/** The typing names whose one type argument is what iterating them gives. */
+const PYTHON_ELEMENT_CONTAINERS: ReadonlySet<string> = new Set([
+  'list', 'List', 'set', 'Set', 'frozenset', 'FrozenSet', 'AbstractSet', 'MutableSet', 'Sequence', 'MutableSequence',
+  'Collection', 'Iterable', 'Iterator', 'Reversible', 'deque', 'Deque', 'AsyncIterable', 'AsyncIterator',
+]);
+
+/**
+ * What iterating a value of the annotation `raw` gives, as written:
+ * `list[T]`, `Sequence[T]`, `t.Iterator[T]`, `tuple[T, ...]`, a generator's
+ * `Generator[T, S, R]`. The container must be the typing or builtin one: a
+ * project class of that name read from `fromFile` is its own business. Null
+ * for anything else, a dict and a fixed-length tuple included.
+ */
+function pythonElementAnnotation(raw: string, fromFile: string, context: ResolutionContext): string | null {
+  const t = raw.trim().replace(/^['"]|['"]$/g, '').trim();
+  const m = /^((?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*)\s*\[([\s\S]*)\]$/.exec(t);
+  // (`list[A] | list[B]` ends in a bracket that is not the first one's.)
+  if (!m || pythonClosingParen(t, t.indexOf('[', m[1]!.length)) !== t.length - 1) return null;
+  const head = m[1]!.split('.').pop()!;
+  const args = pythonTopLevelParts(m[2]!).map((a) => a.trim());
+  if (args[args.length - 1] === '') args.pop();
+  let element: string | null = null;
+  if (PYTHON_ELEMENT_CONTAINERS.has(head) && args.length === 1) element = args[0]!;
+  else if ((head === 'tuple' || head === 'Tuple') && args.length === 2 && args[1] === '...') element = args[0]!;
+  else if ((head === 'Generator' || head === 'AsyncGenerator') && args.length >= 1 && args.length <= 3) element = args[0]!;
+  if (!element || pythonClassNamed(m[1]!, fromFile, context)) return null;
+  return element;
+}
+
+/** The class an annotation written in `fromFile` names: a project class, 'runtime' for a builtin or one from outside, else null. */
+function pythonAnnotationClass(raw: string, fromFile: string, context: ResolutionContext): PythonTypeAnswer {
+  const ann = pythonAnnotationEvidence(raw);
+  if (ann === 'runtime') return 'runtime';
+  if (!ann || !('type' in ann)) return null;
+  return pythonClassNamed(ann.type, fromFile, context) ??
+    (isPythonOutsideModuleName(ann.type.split('.')[0]!, fromFile, context) ? 'runtime' : null);
+}
+
+/**
+ * The class `with <manager> as …` binds, the whole value (`index` null) or
+ * the element at `index` of the tuple it is: what a generator the standard
+ * library's `contextmanager` wraps yields. Its `-> Iterator[T]` annotation
+ * decides when it has one (`Iterator[tuple[A, B]]` for a tuple target); else
+ * every `yield` of its body, which must agree, each a value that says what it
+ * makes or a local of the generator that does. Any other manager is unknown:
+ * a class's `__enter__` returns what it likes, and a function from outside
+ * the project may hand back a value of the project's (`closing(thing)`).
+ */
+function pythonManagedClass(
+  manager: string,
+  index: number | null,
+  scope: Node,
+  at: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): PythonTypeAnswer {
+  const fn = pythonCalledDef(manager, scope, at, context, read)?.fn;
+  const lines = fn ? pythonLines(context, fn.filePath) : null;
+  if (!fn || !lines) return null;
+  // Its one decorator is `contextmanager`, the name its file imports from
+  // outside the project (contextlib's), not a project function called that.
+  const decorators = pythonDecoratorsOf(fn, context);
+  const decorator = decorators.length === 1 ? /^((?:[A-Za-z_]\w*\.)*)((?:async)?contextmanager)$/.exec(decorators[0]!) : null;
+  if (!decorator) return null;
+  if (!isPythonOutsideModuleName(decorator[1] ? decorator[1].split('.')[0]! : decorator[2]!, fn.filePath, context)) return null;
+
+  // Kept per generator and place: every `with` over it, in every def of a
+  // file of thousands, asks the same thing of the same body.
+  const hit = pythonNameScan(context, `yields\0${fn.id}\0${index ?? ''}`, () => {
+    const own = new Set<string>();
+    const answer = pythonYieldedClass(fn, lines, index, at, context, own);
+    return { answer, read: [...own] };
+  });
+  for (const f of hit.read) read.add(f);
+  return hit.answer;
+}
+
+/** pythonManagedClass, once the generator `fn` is known: what it yields, whole or at `index`. */
+function pythonYieldedClass(
+  fn: Node,
+  lines: string[],
+  index: number | null,
+  at: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): PythonTypeAnswer {
+  const returns = /->\s*(.+)$/.exec(fn.signature ?? '');
+  if (returns) {
+    const yielded = pythonElementAnnotation(returns[1]!, fn.filePath, context);
+    if (!yielded) return null;
+    if (index === null) return pythonAnnotationClass(yielded, fn.filePath, context);
+    const tuple = /^(?:[A-Za-z_]\w*\.)*[Tt]uple\s*\[([\s\S]*)\]$/.exec(yielded.replace(/^['"]|['"]$/g, '').trim());
+    const parts = tuple ? pythonTopLevelParts(tuple[1]!).map((p) => p.trim()) : [];
+    if (index >= parts.length || parts.includes('...')) return null;
+    return pythonAnnotationClass(parts[index]!, fn.filePath, context);
+  }
+
+  const nested = context
+    .getNodesInFile(fn.filePath)
+    .filter((n) => n.id !== fn.id && n.startLine > fn.startLine && n.endLine <= fn.endLine &&
+      (n.kind === 'function' || n.kind === 'method' || n.kind === 'class'));
+  const answers: PythonTypeAnswer[] = [];
+  for (let ln = fn.startLine + 1; ln <= fn.endLine; ln++) {
+    if (nested.some((n) => ln >= n.startLine && ln <= n.endLine)) continue;
+    const text = (lines[ln - 1] ?? '').trim();
+    const code = pythonBlankStrings(text);
+    if (!/\byield\b/.test(code)) continue;
+    // Only a `yield` statement hands a value to `as`; one used as an expression, and `yield from`, are not read.
+    const stmt = /^yield\b(?!\s+from\b)\s*/.exec(code);
+    if (!stmt) return null;
+    const yieldLine = ln;
+    const joined = pythonJoinedValue(lines, ln, text.slice(stmt[0].length), fn.endLine);
+    ln = joined.end;
+    let expr = joined.text.trim();
+    if (index !== null) {
+      // The tuple yielded, written with or without its parentheses.
+      const wrapped = expr.startsWith('(') && pythonClosingParen(pythonBlankStrings(expr), 0) === expr.length - 1;
+      const elements = pythonDisplayElements(wrapped ? expr : `(${expr})`);
+      if (!elements || index >= elements.length) return null;
+      expr = elements[index]!;
+    }
+    if (expr === '' || expr === 'None') { answers.push('runtime'); continue; }
+    const here: UnresolvedRef = { ...at, filePath: fn.filePath, line: yieldLine };
+    if (/^[A-Za-z_]\w*$/.test(expr)) {
+      // A local of the generator: what its own bindings there make.
+      answers.push(pythonLocalClassUncached(fn, expr, here, context, read, false));
+      continue;
+    }
+    const ev = pythonValueEvidence(expr, null);
+    if (!ev) return null;
+    if (pythonValueCallees(expr).some((c) => c !== 'cls' && pythonBoundInDef(lines, fn.startLine, yieldLine, c.split('.')[0]!))) return null;
+    answers.push(pythonEvidenceClass(ev, fn.filePath, context, read, 1, null));
+  }
+  return pythonAgree(answers);
 }
 
 /**

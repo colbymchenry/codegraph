@@ -2,7 +2,7 @@ import { Node, Edge, ExtractionResult, ExtractionError, UnresolvedReference } fr
 import { generateNodeId } from './tree-sitter-helpers';
 import { TreeSitterExtractor } from './tree-sitter';
 import { isLanguageSupported } from './grammars';
-import { foldScriptResult, sfcFileNode, SFC_SCRIPT_ELEMENT, sfcBlockLineRanges } from './sfc-script';
+import { foldScriptResult, sfcFileNode, sfcMarkupElements, sfcElementLineRanges, isJavaScriptBlock, type SfcMarkupElement } from './sfc-script';
 
 /**
  * Astro built-in components — compiler-provided (`<Fragment>`) or shipped by
@@ -33,10 +33,19 @@ export class AstroExtractor {
   private edges: Edge[] = [];
   private unresolvedReferences: UnresolvedReference[] = [];
   private errors: ExtractionError[] = [];
+  private markupElements: SfcMarkupElement[] | null = null;
 
   constructor(filePath: string, source: string) {
     this.filePath = filePath;
     this.source = source;
+  }
+
+  /**
+   * The `<script>` and `<style>` elements of the markup: not what the
+   * frontmatter, a string, a template literal or a comment spells (#3489).
+   */
+  private elements(): SfcMarkupElement[] {
+    return (this.markupElements ??= sfcMarkupElements(this.source, 'astro'));
   }
 
   /**
@@ -160,23 +169,17 @@ export class AstroExtractor {
     const blocks: Array<{ content: string; startLine: number }> = [];
 
     // A self-closing `<script ... />` (e.g. `is:inline set:html={...}`) has no
-    // body; match it on its own so it cannot run on to the next `</script>`.
-    const scriptRegex = new RegExp(SFC_SCRIPT_ELEMENT);
-    let match;
+    // body, and one whose `type` is not JavaScript (`application/ld+json`,
+    // a `text/template`) holds data.
+    for (const element of this.elements()) {
+      if (element.tag !== 'script' || element.content === undefined || !isJavaScriptBlock(element.attrs)) continue;
+      const content = element.content;
 
-    while ((match = scriptRegex.exec(this.source)) !== null) {
-      if (match.groups?.content === undefined) continue;
-      const content = match.groups.content;
-
-      // Calculate the 0-indexed line where the content begins. The content
-      // starts right after the opening tag's `>` — its leading `\n` is part
-      // of the content, so relative line 1 sits ON the tag's closing line
-      // (do not add 1 here; that double-counts the embedded newline).
-      const beforeScript = this.source.substring(0, match.index);
-      const scriptTagLine = (beforeScript.match(/\n/g) || []).length;
-      const openingTag = match[0].substring(0, match[0].indexOf('>') + 1);
-      const openingTagLines = (openingTag.match(/\n/g) || []).length;
-      const contentStartLine = scriptTagLine + openingTagLines; // 0-indexed
+      // The 0-indexed line where the content begins. The content starts right
+      // after the opening tag's `>` — its leading `\n` is part of the content,
+      // so relative line 1 sits ON the tag's closing line (do not add 1 here;
+      // that double-counts the embedded newline).
+      const contentStartLine = (this.source.substring(0, element.contentIndex).match(/\n/g) || []).length;
 
       blocks.push({ content, startLine: contentStartLine });
     }
@@ -230,7 +233,7 @@ export class AstroExtractor {
 
     // A self-closing tag covers nothing: its attributes
     // (`set:html={serializeJsonLd(schema)}`) are template expressions.
-    coveredRanges.push(...sfcBlockLineRanges(this.source));
+    coveredRanges.push(...sfcElementLineRanges(this.source, this.elements()));
 
     return coveredRanges;
   }

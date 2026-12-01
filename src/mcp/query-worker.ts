@@ -61,12 +61,29 @@ if (parentPort) {
   // opened lazily on first cross-project (projectPath) call by the ToolHandler's
   // own per-handler cache. openSync does not start a watcher — workers are pure
   // readers; the single watcher/writer stays on the daemon's main thread.
+  //
+  // Read-only, both of them (#3286). A writable open migrates the schema,
+  // rebuilds the search table and the indexes an interrupted bulk load left
+  // out, and truncates an oversized WAL: the writer's work, which a concurrent
+  // reader must leave to it (#1963). The main thread is that writer. It opens
+  // every project before it sends a call here, the default one and each
+  // `projectPath`, so by now the repairs are done, or under way on the thread
+  // that owns them. A worker that started in the middle of the writer's bulk
+  // load used to find the search triggers gone and "repair" them itself.
+  const openToRead = (projectRoot: string): import('../index').default =>
+    loadCodeGraph().openSync(projectRoot, { readOnly: true });
   let cg: import('../index').default | null = null;
   let handler: InstanceType<typeof import('./tools').ToolHandler> | null = null;
   let initError: string | null = null;
   try {
-    cg = root ? loadCodeGraph().openSync(root) : null;
+    cg = root ? openToRead(root) : null;
     handler = new (loadToolHandler())(cg);
+    handler.setProjectLifecycle({
+      open: (projectRoot) => openToRead(projectRoot),
+      // No watcher and no catch-up here: the main thread ran both before the call.
+      activate: async () => {},
+      release: (project) => { project.close(); },
+    });
   } catch (err) {
     initError = err instanceof Error ? err.message : String(err);
   }

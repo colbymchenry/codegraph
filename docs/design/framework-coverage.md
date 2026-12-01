@@ -528,7 +528,8 @@ Each of these cost real debugging time; they are not hypothetical.
    on the 344 entries of 157 real proxies: 339 read, all agreeing on 27
    addresses, and 5 left unread, which link nothing.
 23. **Two readers, one registration.** Express's reader takes `app.get('/x', …)`
-   wherever the receiver is named `app` or `router`, and an Elysia `.group()`
+   wherever the receiver is named `app` or `router` (or is shown to be an app
+   or a router, trap 25), and an Elysia `.group()`
    callback's parameter usually is: on Elysia's own examples, where Express is
    detected by its content scan, it named `GET /ok` a route Elysia serves under
    `/v2`. A file that imports Elysia or makes an instance is the Elysia
@@ -551,6 +552,29 @@ Each of these cost real debugging time; they are not hypothetical.
    root is the root whatever it is given, so it is read in each form it is
    written; a route other than the root still needs its options written out,
    since they are where its path is.
+25. **A router is one by what the file makes it, not by what it is called.**
+   Express's reader took a route only from a receiver named `app` or `router`,
+   so `const routes = Router()` and `export const usersRouter = express.Router()`
+   gave no route: one real backend of 118 route files had routes from 1
+   (#3473). And a registration on a router named like a client
+   (`api.get('/users', listUsers)` inside a function) was read by the
+   cross-tier pass as a request to `GET /users`. A receiver is now also any
+   name the file shows to be an app or a router (`routeReceivers` in
+   `frameworks/express.ts`): bound to `express()`, `Router()` or any
+   `x.Router()`, under the names the file imports them as and as TypeScript and
+   Babel compile them, or written with the type `Router`, `IRouter`, `Express`
+   or `Application` (a variable, a field, a parameter, a JSDoc `@param`). The
+   evidence must be in the file, because the same call on anything else is a
+   request or a lookup: firebase-tools has `apiClient.post('/v1/…', …)`,
+   `client.get('/o/oauth2/revoke', …)` and `config.get('extensions', {})`
+   beside its routers, and none may become a route. Validated on Express's own repository (51 more
+   routes, on `blog`, `app1`, `sub`, `apiv1` and others), firebase-tools (17),
+   the MCP SDK (2) and a private backend (24): every added route read, none
+   wrong, none lost, and nothing changed in four projects with no other
+   receiver to find. Not read yet: a router made in another file and imported
+   under another name, the value of a wrapper (`addAsync(express())`) or of a
+   chain (`Router().use(auth)`), and the other frameworks this reader sees by
+   the two names only (`new Hono()`, `fastify()`, h3's `createRouter()`).
 
 ---
 

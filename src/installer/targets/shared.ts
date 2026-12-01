@@ -99,6 +99,21 @@ export function readJsonFile(filePath: string): Record<string, any> {
 }
 
 /**
+ * Every spelling of the front-load prompt-hook command an installer has
+ * written: the launcher on PATH is `codegraph.cmd` on Windows, and a config
+ * file can carry the other platform's form across a sync.
+ */
+export const PROMPT_HOOK_FORMS = ['codegraph prompt-hook', 'codegraph.cmd prompt-hook'];
+
+/**
+ * Whether a hook command runs `codegraph prompt-hook`. Matched by substring so
+ * an `npx @colbymchenry/codegraph prompt-hook` form is recognized too.
+ */
+export function isPromptHookCommand(command: unknown): boolean {
+  return typeof command === 'string' && PROMPT_HOOK_FORMS.some((f) => command.includes(f));
+}
+
+/**
  * Write a file atomically: write to `<path>.tmp.<pid>`, then rename.
  *
  * Prevents corruption if the process crashes mid-write. The temp

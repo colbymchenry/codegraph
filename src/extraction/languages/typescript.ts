@@ -103,6 +103,133 @@ export function blanksExportTypeStar(source: string): boolean {
   return EXPORT_TYPE_STAR_HINT.test(source) && blankExportTypeStar(source) !== source;
 }
 
+/** Whether the file may write a variance annotation: most files don't, and skip the scan. */
+const VARIANCE_HINT = /[<,]\s*(?:const\s+)?(?:in|out)\s+[A-Za-z_$]/;
+/**
+ * The head of a declaration whose type parameters may carry variance
+ * annotations (a class, an interface or a type alias, and a function, where
+ * TypeScript reports them but the code is still code), where a statement
+ * starts (a line's first word, or after `;`, `{`, `}` or the end of a block
+ * comment), up to the `<` that opens the type parameters.
+ */
+const VARIANCE_HEAD = /(?:^|[;{}]|\*\/)[ \t]*(?:(?:export|default|declare|abstract|async)\s+)*(?:interface|class|type|function\*?)\s+[A-Za-z_$][\w$]*\s*</gm;
+/** A word of a type parameter: a modifier or its name. */
+const TYPE_PARAMETER_WORD = /[A-Za-z_$][\w$]*/y;
+/** Most characters read for one type parameter list; a real one is far shorter. */
+const MAX_TYPE_PARAMETERS_SPAN = 8000;
+
+/**
+ * TypeScript 4.7's variance annotations on a type parameter (`interface
+ * Effect<out A, in E>`, `class Box<in out T>`, `type Sink<const in T>`) with
+ * each `in` and `out` blanked to spaces, offsets kept. The grammar has no rule
+ * for them (upstream tree-sitter-typescript#370): the modifier parsed as an
+ * error, and although the declaration itself was still read, references later
+ * in a file with many of them were lost, and the kernel handed every such file
+ * to the wasm parser (#3276). Variance changes nothing the graph records, so
+ * the list reads as `<A, E>` to both engines (the kernel's preParse hoist).
+ *
+ * Only the type parameter list of a declaration that starts a statement is
+ * read, so prose in a comment, a string or JSX text (`in, out there,`) keeps
+ * its words. Within a list a parameter's last word is its name
+ * (`<in out>` declares `out`, contravariant) and `const` stays, which the
+ * grammar reads.
+ */
+export function blankVarianceAnnotations(source: string): string {
+  if (!VARIANCE_HINT.test(source)) return source;
+  const blanks: Array<[number, number]> = [];
+  VARIANCE_HEAD.lastIndex = 0;
+  for (let head = VARIANCE_HEAD.exec(source); head; head = VARIANCE_HEAD.exec(source)) {
+    collectVarianceWords(source, VARIANCE_HEAD.lastIndex, blanks);
+  }
+  if (blanks.length === 0) return source;
+  blanks.sort((a, b) => a[0] - b[0]);
+  let out = '';
+  let at = 0;
+  for (const [start, end] of blanks) {
+    if (start < at) continue;
+    out += source.slice(at, start) + ' '.repeat(end - start);
+    at = end;
+  }
+  return out + source.slice(at);
+}
+
+/**
+ * The `in` and `out` modifiers of the type parameter list that opens just
+ * before `from`, as spans to blank. Stops at the list's closing `>`, or at
+ * the first sign that it was not a list (a stray closer, a `;`).
+ */
+function collectVarianceWords(source: string, from: number, blanks: Array<[number, number]>): void {
+  const end = Math.min(source.length, from + MAX_TYPE_PARAMETERS_SPAN);
+  let angle = 1; // depth in <…>
+  let other = 0; // depth in (…), […] and {…} of a constraint or a default
+  let atParameter = true;
+  let i = from;
+  while (i < end && angle > 0) {
+    const ch = source[i]!;
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') { i++; continue; }
+    if (ch === '/' && source[i + 1] === '/') {
+      const eol = source.indexOf('\n', i);
+      i = eol < 0 ? end : eol + 1;
+      continue;
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      const close = source.indexOf('*/', i + 2);
+      i = close < 0 ? end : close + 2;
+      continue;
+    }
+    if (atParameter) {
+      atParameter = false;
+      i = varianceWordsOfParameter(source, i, end, blanks);
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      let j = i + 1;
+      while (j < end && source[j] !== ch) j += source[j] === '\\' ? 2 : 1;
+      i = j + 1;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') other++;
+    else if (ch === ')' || ch === ']' || ch === '}') {
+      if (other === 0) return;
+      other--;
+    } else if (other === 0) {
+      if (ch === ';') return;
+      if (ch === '<') angle++;
+      else if (ch === '>' && source[i - 1] !== '=') angle--;
+      else if (ch === ',' && angle === 1) atParameter = true;
+    }
+    i++;
+  }
+}
+
+/**
+ * Reads the words a type parameter starts with at `at` (`in out T`, `const
+ * T`, `T`) and records each `in` and `out` before the last one, which is
+ * the parameter's name. Returns where the name ends, or `at` when no word
+ * starts there.
+ */
+function varianceWordsOfParameter(source: string, at: number, end: number, blanks: Array<[number, number]>): number {
+  const words: Array<[number, number, string]> = [];
+  let i = at;
+  while (i < end) {
+    TYPE_PARAMETER_WORD.lastIndex = i;
+    const word = TYPE_PARAMETER_WORD.exec(source)?.[0];
+    // `extends` after a word is the constraint: the word before it is the name.
+    if (!word || (word === 'extends' && words.length > 0)) break;
+    words.push([i, i + word.length, word]);
+    i += word.length;
+    let next = i;
+    while (next < end && /\s/.test(source[next]!)) next++;
+    if (next === i) break;
+    i = next;
+  }
+  if (words.length === 0) return at;
+  for (const [start, stop, word] of words.slice(0, -1)) {
+    if (word === 'in' || word === 'out') blanks.push([start, stop]);
+  }
+  return words[words.length - 1]![1];
+}
+
 /**
  * Whether `node` is declared in a `declare module 'x' { … }` or `declare
  * global { … }` body, which exports it without an `export` keyword.
@@ -180,7 +307,7 @@ export function isAmbientFunctionSignature(node: SyntaxNode, filePath: string): 
 }
 
 export const typescriptExtractor: LanguageExtractor = {
-  preParse: (source, filePath) => blankExportTypeStar(blankFlowSyntax(source, filePath)),
+  preParse: (source, filePath) => blankVarianceAnnotations(blankExportTypeStar(blankFlowSyntax(source, filePath))),
   reExportAsWritten: blanksExportTypeStar,
   functionTypes: ['function_declaration', 'generator_function_declaration', 'arrow_function', 'function_expression', 'generator_function'],
   isAmbientFunction: isAmbientFunctionSignature,

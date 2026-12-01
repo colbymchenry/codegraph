@@ -141,6 +141,22 @@ const OBJECT = {
   c: [(i) => `  {"thing${i}", helper},\n`, 'int helper(int x) { return x; }\n\nstruct entry { const char *name; int (*fn)(int); };\n\nstatic const struct entry table[] = {\n', '};\n'],
 };
 
+// One object of named values: each under a comment, and one in ten a group that holds a
+// documented value two members down. A documented member is a node of its own (#3408).
+const settings = (ts) => (i) => (i % 10
+  ? `  /** How long step ${i} may take, in milliseconds. */\n  stepTimeout${i}: ${1000 + i},\n`
+  : `  group${i}: {\n    limits: {\n      /** How many of step ${i} run at once. */\n      burst${i}: ${i},\n      plain${i}: ${ts ? `${i} as number` : i},\n    },\n  },\n`);
+const SETTINGS = {
+  typescript: [settings(true), 'export const SETTINGS = {\n', '} as const;\n'],
+  javascript: [settings(false), 'const SETTINGS = {\n', '};\nmodule.exports = SETTINGS;\n'],
+};
+
+// The same with no comment anywhere: values nobody documented, which get no node.
+const PLAIN_SETTINGS = {
+  typescript: [(i) => `  stepTimeout${i}: ${1000 + i},\n`, 'export const SETTINGS = {\n', '} as const;\n'],
+  javascript: [(i) => `  stepTimeout${i}: ${1000 + i},\n`, 'const SETTINGS = {\n', '};\nmodule.exports = SETTINGS;\n'],
+};
+
 // A test file: one suite holding many small tests.
 const TESTS = {
   typescript: [(i) => `  it('does thing ${i}', () => {\n    const value = helper(${i});\n    expect(value).toBe(${i});\n  });\n\n`, "import { describe, it, expect } from 'vitest';\nfunction helper(x: number) { return x; }\n\ndescribe('big', () => {\n", '});\n'],
@@ -175,6 +191,8 @@ export function more(fill, bytes) {
   add('commented', COMMENTED);
   add('object', OBJECT);
   add('tests', TESTS);
+  add('settings', SETTINGS);
+  add('plainsettings', PLAIN_SETTINGS);
   // A script on one line, as a bundler leaves it.
   out.javascript.minified = () => fill((i) => `function t${i}(n){var v=h(n);return t${p(i)}(v)}`, 'function h(x){return x}', '\n');
   // One long string, as an embedded asset is.

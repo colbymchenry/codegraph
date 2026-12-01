@@ -66,7 +66,11 @@ direction is known, the `event` / `queue` / `method` / `href` it paired on, `lin
   argument (`new URL('/x', base)` and `{ url, method }` configs read too) → the ONE route `METHOD path` in the index it
   denotes. A hole fills a `:param` / `{id}` / `[id]` / catch-all segment and never a literal one; a hole in front of the path
   (`${API_URL}/users`) matches by the route's tail; a line a framework resolver made a route node on is a registration, not a
-  client call; a tie between routes is nothing. No fan-out cap — the match is exact.
+  client call; a tie between routes is nothing. A route matches only when one of its literal segments is a segment the
+  request spells: a route of nothing but wildcards and parameters (`/**`, `/*splat`, `/[...slug]`, `/:bucket/:object`,
+  `/{any}`) has the shape of every request of its length, so it is evidence of none (every call firebase-tools makes to
+  Google's APIs landed on its storage emulator's `ALL /**`), while `/api/*` still serves what is under `/api` and `/` is
+  `/`. The same matcher serves the `test-request` pass. No fan-out cap — the match is exact.
 - **`queue-job`** — `<queue>.add('job', …)` where the queue is named (`new Queue('email')`, `@InjectQueue('email') x`, in the
   file or its import) or queue-shaped → the `@Process('job')` method of the `@Processor('email')` class (a WorkerHost's
   `process` when there is none), `new Worker('email', handler)` (an inline handler → the enclosing function, else the

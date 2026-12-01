@@ -42,6 +42,12 @@ request chunks and prevents its unsent data from being requeued.
 Environment overrides still apply: `CODEGRAPH_TELEMETRY=1` explicitly forces telemetry
 on for that process even when the stored choice is off; `DO_NOT_TRACK=1` takes precedence.
 
+A development build sends nothing. CodeGraph run from a source checkout (a clone of this
+repository, or a copy of its sources) is not a release: it records and sends nothing, so
+that work on CodeGraph itself is not counted as use, and `codegraph telemetry status` says
+"development build". `CODEGRAPH_TELEMETRY=1` switches such a build on, to test telemetry
+itself. The npm package and the release bundles are not checkouts, and are unaffected.
+
 Separately from telemetry, the MCP server checks GitHub for a newer release in the
 background (at most once a day) so it can tell you an update exists — it fetches a
 version number and sends nothing about you or your machine. `DO_NOT_TRACK=1` disables
@@ -57,8 +63,9 @@ Every payload carries this envelope:
 | `codegraph_version` | `0.9.9` | |
 | `os` / `arch` | `darwin` / `arm64` | platform identifiers only |
 | `node_major` | `22` | major version only |
-| `ci` | `false` | whether the `CI` env var was set |
-| `schema_version` | `2` | bumped when this page changes (v2 dropped the `index` event's `sqlite_backend` field) |
+| `ci` | `false` | whether this is a CI run: the `CI` env var, or one a CI system sets (`GITHUB_ACTIONS`, `JENKINS_URL`, `TF_BUILD`, …) |
+| `container` | `false` | whether CodeGraph is running inside a container or a cloud workspace (Docker, Podman, Kubernetes, Codespaces, Gitpod, a dev container). One true/false: nothing about the container is sent |
+| `schema_version` | `3` | bumped when this page changes (v2 dropped the `index` event's `sqlite_backend` field; v3 added `container`) |
 
 And one of four events:
 

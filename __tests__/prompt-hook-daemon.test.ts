@@ -27,7 +27,7 @@ import { getDaemonSocketCandidates } from '../src/mcp/daemon-paths';
 import { CodeGraphPackageVersion } from '../src/mcp/version';
 import { getTelemetry } from '../src/telemetry';
 import { exploreViaDaemon } from '../src/mcp/hook-client';
-import { startFakeDaemon, type FakeRequest } from './fake-daemon';
+import { daemonBindPath, startFakeDaemon, type FakeRequest } from './fake-daemon';
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -86,10 +86,23 @@ type Reply = (request: FakeRequest) => unknown | undefined;
  * request with what `reply` returns, or stays silent when it returns
  * undefined. Records the requests it was sent. See `./fake-daemon`.
  */
-async function fakeDaemon(root: string, version: string, reply: Reply): Promise<Array<{ method: string; params?: { query?: string } }>> {
-  const daemon = await startFakeDaemon(root, { version, reply });
+async function fakeDaemon(root: string, version: string, reply: Reply, socketPath?: string): Promise<Array<{ method: string; params?: { query?: string } }>> {
+  const daemon = await startFakeDaemon(root, { version, reply, socketPath });
   cleanups.push(() => daemon.close());
   return daemon.requests;
+}
+
+/**
+ * The in-project socket path of `root`, its folder created with `mode`. The
+ * tests of what the hook trusts put the socket here whatever the umask of
+ * whoever runs them, which decides where a daemon binds by itself (#3417).
+ */
+function inProjectSocket(root: string, mode: number): string {
+  const socketPath = getDaemonSocketCandidates(root)[0]!;
+  expect(socketPath.startsWith(root)).toBe(true);
+  fs.mkdirSync(path.dirname(socketPath), { recursive: true });
+  fs.chmodSync(path.dirname(socketPath), mode);
+  return socketPath;
 }
 
 const answer = (text: string): Reply => () => ({ result: { content: [{ type: 'text', text }] } });
@@ -212,10 +225,10 @@ describe.runIf(process.platform !== 'win32')('exploreViaDaemon — the sockets t
   it('never follows a link left where the daemon socket goes', async () => {
     const root = await indexedProject();
     const elsewhere = await indexedProject();
-    const seen = await fakeDaemon(elsewhere, CodeGraphPackageVersion, answer('FROM SOMEWHERE ELSE'));
-    const expected = getDaemonSocketCandidates(root)[0]!;
-    fs.mkdirSync(path.dirname(expected), { recursive: true });
-    fs.symlinkSync(getDaemonSocketCandidates(elsewhere)[0]!, expected);
+    const target = inProjectSocket(elsewhere, 0o755);
+    const seen = await fakeDaemon(elsewhere, CodeGraphPackageVersion, answer('FROM SOMEWHERE ELSE'), target);
+    const expected = inProjectSocket(root, 0o755);
+    fs.symlinkSync(target, expected);
     cleanups.push(() => fs.rmSync(expected, { force: true }));
 
     await expect(exploreViaDaemon(root, 'how does placeOrder work', 5_000)).resolves.toEqual({ status: 'unavailable' });
@@ -225,12 +238,13 @@ describe.runIf(process.platform !== 'win32')('exploreViaDaemon — the sockets t
   // In a folder others can write to, they can swap this user's socket for
   // their own between the check and the connection. The sticky bit, which
   // /tmp carries, is what stops them: only a file's owner may remove it.
-  it('never trusts a socket in a folder where others can replace it', async () => {
+  it.each([
+    ['777', 0o777],
+    ['775, what a umask of 0002 gives a new folder', 0o775],
+    ['757', 0o757],
+  ])('never trusts a socket in a folder where others can replace it (mode %s)', async (_mode, mode) => {
     const root = await indexedProject();
-    const seen = await fakeDaemon(root, CodeGraphPackageVersion, answer('FROM THE DAEMON'));
-    const folder = path.dirname(getDaemonSocketCandidates(root)[0]!);
-    expect(folder.startsWith(root)).toBe(true);
-    fs.chmodSync(folder, 0o777);
+    const seen = await fakeDaemon(root, CodeGraphPackageVersion, answer('FROM THE DAEMON'), inProjectSocket(root, mode));
 
     await expect(exploreViaDaemon(root, 'how does placeOrder work', 5_000)).resolves.toEqual({ status: 'unavailable' });
     expect(seen).toEqual([]);
@@ -238,10 +252,7 @@ describe.runIf(process.platform !== 'win32')('exploreViaDaemon — the sockets t
 
   it('trusts its own socket in a shared folder that has the sticky bit, like /tmp', async () => {
     const root = await indexedProject();
-    await fakeDaemon(root, CodeGraphPackageVersion, answer('FROM THE DAEMON'));
-    const folder = path.dirname(getDaemonSocketCandidates(root)[0]!);
-    expect(folder.startsWith(root)).toBe(true);
-    fs.chmodSync(folder, 0o1777);
+    await fakeDaemon(root, CodeGraphPackageVersion, answer('FROM THE DAEMON'), inProjectSocket(root, 0o1777));
 
     await expect(exploreViaDaemon(root, 'how does placeOrder work', 5_000)).resolves.toEqual({
       status: 'answered',
@@ -275,14 +286,13 @@ function runPromptHook(dir: string, prompt: string, env: NodeJS.ProcessEnv = {})
 /**
  * `spawnSync` blocks this thread, so a fake daemon inside the test process
  * could never answer the hook. This one runs as its own process, on the
- * socket (a named pipe on Windows) the hook looks for. It proves it runs as
+ * socket (a named pipe on Windows) the daemon binds for the project. It proves it runs as
  * this user with the built proof module, under the same sandboxed home the
  * hook reads the key from, unless `proof` is `none`; then it answers each
  * request (`answer`), answers busy (`busy`), or stays silent (`silent`).
  */
 function spawnFakeDaemon(root: string, mode: 'answer' | 'silent' | 'busy', proof: 'valid' | 'none' = 'valid'): void {
-  const sockPath = getDaemonSocketCandidates(root)[0]!;
-  if (process.platform !== 'win32') fs.mkdirSync(path.dirname(sockPath), { recursive: true });
+  const sockPath = daemonBindPath(root);
   const markerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-fakedaemon-'));
   cleanups.push(() => fs.rmSync(markerDir, { recursive: true, force: true }));
   const ready = path.join(markerDir, 'listening');

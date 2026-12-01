@@ -145,6 +145,11 @@ $stage = Join-Path $installDir ('.staging-' + [guid]::NewGuid().ToString('N').Su
 try {
   Invoke-WebRequest -Uri $url -OutFile $zip
   New-Item -ItemType Directory -Force -Path $stage | Out-Null
+  # Use the Archive module of the PowerShell running this script. Started from
+  # a PowerShell 7 session, Windows PowerShell 5.1 inherits its module path
+  # and loads PowerShell 7's copy, which fails here (#3436).
+  $archive = Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Archive\Microsoft.PowerShell.Archive.psd1'
+  if (Test-Path -LiteralPath $archive) { Import-Module $archive -Force }
   Expand-Archive -Path $zip -DestinationPath $stage -Force
   # Archives contain a top-level codegraph-<target>\ dir.
   $inner = Join-Path $stage "codegraph-$target"

@@ -2,7 +2,9 @@
  * `codegraph serve --mcp --no-telemetry` records nothing (#1908).
  *
  * Drives the real stdio server (direct mode, a temp HOME holding an opted-in
- * telemetry config, an unreachable endpoint so nothing leaves the machine) and
+ * telemetry config, an unreachable endpoint so nothing leaves the machine;
+ * switched on by CODEGRAPH_TELEMETRY=1, since the server is built from this
+ * checkout and a development build sends nothing unless told to) and
  * reads the telemetry queue the server leaves behind on exit. The same run
  * without the flag is the control: it must queue the tool call, or the
  * flagged run's empty queue would prove nothing.
@@ -29,8 +31,8 @@ async function runOneToolCall(
     CODEGRAPH_NO_DAEMON: '1',
     CODEGRAPH_NO_UPDATE_CHECK: '1',
     CODEGRAPH_TELEMETRY_ENDPOINT: 'http://127.0.0.1:9/',
+    CODEGRAPH_TELEMETRY: '1',
   };
-  delete env.CODEGRAPH_TELEMETRY;
   delete env.DO_NOT_TRACK;
   const child = spawn(process.execPath, [...WASM_RUNTIME_FLAGS, BIN, 'serve', '--mcp', '--no-watch', '--path', project, ...extraArgs], {
     env,

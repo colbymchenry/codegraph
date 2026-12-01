@@ -218,6 +218,67 @@ describe.skipIf(!kernelBuilt)('kernel and wasm extraction agree on files of some
     }
   });
 
+  it('TypeScript and JavaScript: the documented data members of an object literal, flat, nested and wrapped', () => {
+    const member = (ts: boolean) => (i: number): string => {
+      switch (i % 8) {
+        // A comment with characters wider in bytes than in UTF-16 units.
+        case 0: return `  /** Step ${i}: wie lange, in ms. 日本語 😀 */\n  stepTimeout${i}: ${1000 + i},\n`;
+        // A comment trailing a member is that member's, not the next one's.
+        case 1: return `  plain${i}: ${i}, // trails its own member\n  after${i}: ${i},\n`;
+        // Line comments, a quoted key that reads as a name, a value longer than is shown.
+        case 2: return `  // a line comment\n  // of two lines\n  'quoted_${i}': 'é😀 ${'x'.repeat(70)}',\n`;
+        // A comment two members down gives the members that hold it their nodes.
+        case 3: return `  group${i}: {\n    inner: {\n      /** Deep ${i}. */\n      leaf${i}: [${i}, ${i}],\n      unmarked: ${i},\n    },\n    empty: {},\n  },\n`;
+        // A documented member that holds a literal, and a comment on a member's own line.
+        case 4: return `  /** A documented group. */\n  doc${i}: {\n    /** Under it. */\n    under${i}: ${i},\n    other: { /** Same line. */ sameLine${i}: 1 },\n  },\n`;
+        // Function members are the owner's functions, with or without a comment.
+        case 5: return `  /** A function. */\n  load${i}() { return helper(${i}); },\n  /** And another. */\n  arrow${i}: () => helper(${i}),\n`;
+        // Keys that do not read as names.
+        case 6: return `  /** A locale. */\n  'en-US-${i}': ${i},\n  /** A number. */\n  ${i}: ${i},\n  /** Computed. */\n  [helper(${i})]: 1,\n  /** Spread. */\n  ...spread,\n`;
+        // A call in a value stays the constant's.
+        default: return `  /** A call in the value. */\n  computed${i}: helper(${i})${ts ? ' as number' : ''},\n`;
+      }
+    };
+    // The cut of a shown value never splits a pair: sixty units would end between the two of 😀.
+    // (After a first member, so that the hundred characters the constant's own signature keeps end before it.)
+    const cut = `  first: 0,\n  /** Cut before the pair. */\n  cut: '${'y'.repeat(58)}😀 and more',\n`;
+    const head = (ts: boolean) => `function helper(x${ts ? ': number' : ''}) { return x; }\nconst spread = { a: 1 };\n`;
+    const cases: Array<[string, Language, string]> = [
+      ['big.ts', 'typescript', repeat(N, member(true), `${head(true)}export const SETTINGS = {\n${cut}`, '} as const;\n')],
+      ['big.js', 'javascript', repeat(N, member(false), `${head(false)}const SETTINGS = {\n${cut}`, '};\nmodule.exports = SETTINGS;\n')],
+      // As a Windows checkout has it.
+      ['crlf.ts', 'typescript', repeat(N, member(true), `${head(true)}export const SETTINGS = {\n${cut}`, '} as const;\n').replace(/\n/g, '\r\n')],
+      // Through parentheses and `satisfies`, and declared with `let`.
+      ['wrapped.ts', 'typescript', repeat(N, member(true), `${head(true)}export let SETTINGS = ({\n${cut}`, '} satisfies Record<string, unknown>);\n')],
+    ];
+    for (const [file, language, source] of cases) {
+      const result = assertParity(file, source, language, N);
+      const fields = result.nodes.filter((n) => n.kind === 'field');
+      const field = (qualifiedName: string) => {
+        const found = fields.filter((n) => n.qualifiedName === qualifiedName);
+        expect(found, `${file}: ${qualifiedName}`).toHaveLength(1);
+        return found[0]!;
+      };
+      // Of each eight: one, none, one, three, two, none, none, one. And the one at the head.
+      expect(fields, file).toHaveLength(N + 1);
+      expect(field('SETTINGS::cut').signature, file).toBe(`= '${'y'.repeat(58)}...`);
+      expect(field(`SETTINGS::stepTimeout${N - 8}`).docstring, file).toBe(`Step ${N - 8}: wie lange, in ms. 日本語 😀`);
+      expect(field(`SETTINGS::quoted_${N - 6}`), file).toMatchObject({ docstring: 'a line comment\nof two lines', signature: `= 'é😀 ${'x'.repeat(55)}...` });
+      expect(field(`SETTINGS::group${N - 5}::inner::leaf${N - 5}`).signature, file).toBe(`= [${N - 5}, ${N - 5}]`);
+      expect(field(`SETTINGS::group${N - 5}`).docstring ?? null, file).toBeNull();
+      expect(field(`SETTINGS::doc${N - 4}::under${N - 4}`).docstring, file).toBe('Under it.');
+      expect(field(`SETTINGS::computed${N - 1}`).signature, file).toBe(language === 'typescript' ? `= helper(${N - 1}) as number` : `= helper(${N - 1})`);
+      for (const absent of [`after${N - 7}`, `sameLine${N - 4}`, `unmarked`, `empty`, `en-US-${N - 2}`]) {
+        expect(fields.filter((n) => n.name === absent), `${file}: ${absent}`).toEqual([]);
+      }
+      // Each field stands on the line its key is on.
+      const lines = source.split('\n');
+      for (const n of [field(`SETTINGS::stepTimeout${N - 8}`), field(`SETTINGS::group${N - 5}::inner::leaf${N - 5}`)]) {
+        expect(lines[n.startLine - 1], `${file}: ${n.name}`).toContain(`${n.name}:`);
+      }
+    }
+  });
+
   it('a long line: every column counts UTF-16 units, past characters wider in bytes', () => {
     const head = 'var s="é😀日本";function h(x){return x}';
     const source = `${repeat(N, (i) => `function t${i}(n){var v=h("ü${i}");return t${i ? i - 1 : 0}(v)}`, head)}\n`;
@@ -228,5 +289,105 @@ describe.skipIf(!kernelBuilt)('kernel and wasm extraction agree on files of some
     }
     const python = `${repeat(N, (i) => `v${i} = h("ü😀${i}"); `, 'def h(x): return x\ns = "é😀日本"; ')}\n`;
     assertParity('long.py', python, 'python', N);
+  });
+
+  it('TypeScript and JavaScript: the names listed for what a module exports, assigns or hands to a call (#3408)', () => {
+    // The shapes a file of settings or of messages is written in, a few
+    // hundred of each in one file: the file keeps one list for the values no
+    // declaration holds, and both extractors must come to them in one order.
+    const M = 300;
+    const members = (prefix: string, i: number) => `  ${prefix}Plain${i}: ${i},\n  ${prefix}Nested${i}: { ${prefix}Inner${i}: 'x' },\n  /** Documented ${i}. */\n  ${prefix}Doc${i}: ${i},\n`;
+    const unit = (ts: boolean) => (i: number): string => {
+      switch (i % 6) {
+        case 0: return `exports.part${i} = {\n${members('exp', i)}};\n`;
+        case 1: return `module.exports.part${i} = {\n${members('mod', i)}};\n`;
+        case 2: return `window.App.part${i} = {\n${members('win', i)}};\nthis.skipped${i} = { skippedThis${i}: 1 };\n`;
+        case 3: return `const made${i} = make('n', {\n${members('call', i)}}, { second${i}: 1 });\nconst chained${i} = make({ chainedSkipped${i}: 1, long: '${'y'.repeat(100)}' }).build();\n`;
+        case 4: return `class Holder${i} {\n  static defaults = {\n  ${members('cls', i).replace(/\n  /g, '\n    ')}  };\n  plain${ts ? ': number' : ''} = ${i};\n}\n`;
+        default: return `function fn${i}() {\n  const local = {\n${members('loc', i)}  };\n  const api = { apiLong${i}: '${'z'.repeat(100)}', run() { return local; }, apiData${i}: ${i} };\n  return api;\n}\n`;
+      }
+    };
+    const head = "function make(...args) { return args; }\n";
+    const cases: Array<[string, Language, string]> = [
+      ['exported.js', 'javascript', repeat(M, unit(false), head, `module.exports = {\n${members('whole', 0)}};\n`)],
+      ['exported.ts', 'typescript', repeat(M, unit(true), head.replace('...args', '...args: unknown[]'), `export default defineConfig({\n${members('whole', 0)}});\n`)],
+      ['exported-crlf.ts', 'typescript', repeat(M, unit(true), head.replace('...args', '...args: unknown[]'), `export default {\n${members('whole', 0)}} satisfies object;\n`).replace(/\n/g, '\r\n')],
+    ];
+    for (const [file, language, source] of cases) {
+      const result = assertParity(file, source, language, M);
+      const fileList = result.nodes.find((n) => n.kind === 'file')!.objectMembers!;
+      const names = fileList.names.split(' ').filter((token) => token !== '{' && token !== '}');
+      expect(fileList.lines.split(' '), file).toHaveLength(names.length);
+      // Of each six units, three are the file's (four names each), and the last statement's four.
+      expect(names, file).toHaveLength(M / 6 * 3 * 4 + 4);
+      const has = (name: string) => names.includes(name);
+      for (const listed of ['exp.Plain0', 'exp.Nested0', 'exp.Inner0', '#exp.Doc0', 'mod.Plain1', 'win.Inner2', 'whole.Plain0', '#whole.Doc0']) expect(has(listed), `${file}: ${listed}`).toBe(true);
+      for (const absent of ['skipped.This2', 'call.Plain3', 'cls.Plain4', 'loc.Plain5', 'api.Data5']) expect(has(absent), `${file}: ${absent}`).toBe(false);
+      // The declaration, the class property and the local object that owns a function each keep their own.
+      const listOf = (qualifiedName: string) => result.nodes.find((n) => n.qualifiedName === qualifiedName)?.objectMembers?.names;
+      expect(listOf('made3'), file).toBe('call.Plain3 call.Nested3 { call.Inner3 } #call.Doc3 second3');
+      expect(listOf('chained3'), file).toBeUndefined();
+      expect(listOf('Holder4::defaults'), file).toBe('cls.Plain4 cls.Nested4 { cls.Inner4 } #cls.Doc4');
+      expect(listOf('fn5::api'), file).toBe('api.Long5 api.Data5');
+      // A documented member is a node: at file scope for the file's, under its owner for the rest.
+      const fieldNames = new Set(result.nodes.filter((n) => n.kind === 'field').map((n) => n.qualifiedName));
+      for (const field of ['expDoc0', 'modDoc1', 'winDoc2', 'made3::callDoc3', 'Holder4::defaults::clsDoc4', 'wholeDoc0']) expect(fieldNames.has(field), `${file}: ${field}`).toBe(true);
+      expect(fieldNames.has('locDoc5') || fieldNames.has('fn5::local::locDoc5'), file).toBe(false);
+    }
+  });
+
+  it('TypeScript and JavaScript: the names an object literal lists for its members (#3408)', () => {
+    // Every member is listed by name on the constant, in one string, with a
+    // line for each in another: the two extractors write the same two strings.
+    // One of them reads a plain member from the source and asks the parser
+    // about the rest, so each shape here is one it must tell apart.
+    const member = (ts: boolean) => (i: number): string => {
+      switch (i % 12) {
+        case 0: return `  plainNumber${i}: ${i},\n`;
+        case 1: return `  'quoted_key_${i}': 'a string é😀',\n  "double${i}": \`a template\`,\n`;
+        case 2: return `  truthy${i}: true, falsy${i}: false, nothing${i}: null, negative${i}: -${i}, list${i}: [${i}, { inArray: 1 }],\n`;
+        // Words that begin like the three above and are names, and a name can begin a function.
+        case 3: return `  nullable${i}: nullish, truest${i}: trueValue, arrowOfNull${i}: nulls => nulls,\n`;
+        case 4: return `  nested${i}: {\n    innerOne${i}: 1,\n    innerTwo${i}: { deepest${i}: true },\n  },\n`;
+        case 5: return `  arrow${i}: () => ({ insideArrow: 1 }),\n  method${i}() { return { insideMethod: 1 }; },\n  fn${i}: function () { return 1; },\n  asyncArrow${i}: async (x${ts ? ': number' : ''}) => x,\n`;
+        case 6: return `  parenthesized${i}: ({ inParens${i}: 1 }),\n  called${i}: helper({ inCall: 1 }),\n  logical${i}: { inLogical: 1 } || spread,\n`;
+        case 7: return `  multi${i}: [\n    1,\n    2,\n  ],\n  text${i}: \`line one\nline two\`,\n`;
+        case 8: return `  'en-US-${i}': 1,\n  ${i}: 2,\n  [helper(${i})]: 3,\n  ...spread,\n  spread,\n`;
+        case 9: return `  spaced${i}   :   ${i},\n  tabbed${i}\t:\t'x',\n  newline${i}:\n    ${i},\n  noSpace${i}:${i},\n`;
+        // A comment directly after the colon, which is no mark a literal is searched for.
+        case 10: return `  afterColon${i}:// said here\n    ${i},\n  /** Documented. */\n  documented${i}: ${i},\n  trailing${i}: 1, // its own\n`;
+        default: return `  HTTPServerURL${i}: '', $dollar${i}: 1, _private${i}: 2, a${i}B: 3, wrapped${i}: { asConst${i}: 1 }${ts ? ' as const' : ''},\n`;
+      }
+    };
+    const head = (ts: boolean) => `function helper(x${ts ? ': unknown' : ''}) { return x; }\nconst spread = { a: 1 };\nconst nullish = null, trueValue = true;\n`;
+    const cases: Array<[string, Language, string]> = [
+      ['listed.ts', 'typescript', repeat(N, member(true), `${head(true)}export const TABLE = {\n`, '};\n')],
+      ['listed.js', 'javascript', repeat(N, member(false), `${head(false)}const TABLE = {\n`, '};\nmodule.exports = TABLE;\n')],
+      ['listed-crlf.ts', 'typescript', repeat(N, member(true), `${head(true)}export const TABLE = {\n`, '};\n').replace(/\n/g, '\r\n')],
+      ['listed-one-line.ts', 'typescript', repeat(N, (i) => `k${i}: ${i}, `, 'export const TABLE = { ', '};\n')],
+    ];
+    for (const [file, language, source] of cases) {
+      const result = assertParity(file, source, language, 2);
+      const list = result.nodes.find((n) => n.name === 'TABLE')!.objectMembers!;
+      const names = list.names.split(' ').filter((token) => token !== '{' && token !== '}');
+      // A line for each name, and the braces in pairs.
+      expect(list.lines.split(' '), file).toHaveLength(names.length);
+      expect(list.names.split(' ').filter((token) => token === '{'), file).toHaveLength(list.names.split(' ').filter((token) => token === '}').length);
+      if (file === 'listed-one-line.ts') {
+        expect(names, file).toHaveLength(N);
+        continue;
+      }
+      const has = (name: string) => names.includes(name);
+      // Of each twelve: 1, 2, 5, 2, 4, 0, 4 (with what the parentheses hold), 2, 0, 4, 3, 6.
+      expect(names, file).toHaveLength(N / 12 * 33);
+      for (const listed of ['plain.Number0', 'quoted_key_1', 'double1', 'truthy2', 'nothing2', 'list2', 'nullable3', 'truest3', 'nested4', 'inner.Two4', 'deepest4',
+        'parenthesized6', 'in.Parens6', 'called6', 'logical6', 'multi7', 'text7', 'spaced9', 'tabbed9', 'newline9', 'no.Space9', 'after.Colon10', '#documented10',
+        'trailing10', 'HTTP.Server.URL11', '$dollar11', '_private11', 'a11.B', 'wrapped11', 'as.Const11']) {
+        expect(has(listed), `${file}: ${listed}`).toBe(true);
+      }
+      for (const absent of ['arrow.Of.Null3', 'arrow5', 'method5', 'fn5', 'async.Arrow5', 'inside.Arrow', 'in.Call', 'in.Logical', 'in.Array', 'spread', 'en-US-8']) {
+        expect(has(absent), `${file}: ${absent}`).toBe(false);
+      }
+    }
   });
 });

@@ -94,6 +94,20 @@ export interface LanguageExtractor {
    * (#2474). The kernel route reads the same answer (kernel/index.ts).
    */
   reExportAsWritten?: (source: string) => boolean;
+  /**
+   * Give `preParse`'s output to the grammar only, and read every text from the
+   * source as the file has it: for a `preParse` that writes a stand-in where
+   * the file writes something the grammar refuses (a reserved word as a JSX
+   * name, #3498), so that nothing read from the tree is a stand-in. Offsets
+   * are the same in both.
+   */
+  readAsWritten?: boolean;
+  /**
+   * With `readAsWritten`: whether the kernel, which reads the bytes it parsed,
+   * stored one of `preParse`'s stand-ins, given every string of its tables.
+   * Such a file is read by the wasm extractor instead (kernel/index.ts).
+   */
+  standInStored?: (stored: Buffer) => boolean;
 
   // --- Node type mappings ---
 

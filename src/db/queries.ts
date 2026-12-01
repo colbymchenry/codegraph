@@ -16,6 +16,7 @@ import {
   GraphStats,
   SearchOptions,
   SearchResult,
+  NODE_KINDS,
 } from '../types';
 import { safeJsonParse } from '../utils';
 import { isTestFile, kindBonus, nameMatchBonus, scorePathRelevance } from '../search/query-utils';
@@ -23,6 +24,8 @@ import { parseQuery, boundedEditDistance, type ParsedQuery } from '../search/que
 import { isGeneratedFile } from '../extraction/generated-detection';
 import { splitIdentifierSegments } from '../search/identifier-segments';
 import { isModuleKey, referenceNameTail, MEMBER_TAIL_SQL, MODULE_PARKED_SQL } from './reference-tail';
+import { OBJECT_DATA_MEMBER_SQL } from '../resolution/object-members';
+import { findListedMembers, findListedMembersHoldingTwo, listedMemberId, memberNameWords, parseListedMemberId, type ListedMember } from '../search/object-member-names';
 import { ParameterFlowQueries } from './parameter-flow-queries';
 import { NAME_SUBSTRING_KINDS, buildNameSubstringIndex, searchNameSubstring, type NameSubstringIndex, type ScanOrder } from './name-substring-index';
 
@@ -46,6 +49,11 @@ function isLowValueFile(filePath: string, generated?: ReadonlySet<string>): bool
 }
 
 const SQLITE_PARAM_CHUNK_SIZE = 500;
+
+/** The outgoing edges past which a walk reads only those to the kinds it keeps (getOutgoingEdgesToKinds). */
+const WIDE_NODE_EDGES = 256;
+/** Sorts after every id: the last character there is, twice. */
+const LAST_ID = '\u{10FFFF}\u{10FFFF}';
 
 /**
  * How an import names a folder only through where it is written: `.`, or a
@@ -195,6 +203,43 @@ interface UnresolvedRefRow {
 /**
  * Convert database row to Node object
  */
+/**
+ * How much listed-name text may still be read, in characters: what
+ * findObjectMembers counts down, across the calls it is handed to. The lists
+ * read under it are kept with it, in small letters as the scan wants them, so
+ * the second word of a question does not read a long list again.
+ */
+export interface ObjectMemberScanBudget {
+  chars: number;
+  /**
+   * How many lists may still be read from the database; OBJECT_MEMBER_SCAN_LISTS
+   * when not given. A word that is in the names of five thousand small lists
+   * costs a read of each, whatever their length.
+   */
+  rows?: number;
+  lists?: Map<number, { lines: string; names: string; lower: string }>;
+}
+
+/** The score findObjectMembers gives a member whose whole name the term is; two thirds of it for one that begins with the term, a third for one that holds it. */
+const LISTED_MEMBER_WHOLE_NAME_SCORE = 30;
+
+/** A listed member that has no node, as the `field` node a documented member has: what its owner's list says of it (#3408). */
+function listedMemberNode(owner: Node, member: ListedMember): Node {
+  return {
+    id: listedMemberId(owner.id, member),
+    kind: 'field',
+    name: member.name,
+    qualifiedName: [owner.qualifiedName, ...member.path, member.name].join('::'),
+    filePath: owner.filePath,
+    language: owner.language,
+    startLine: member.startLine,
+    endLine: member.endLine,
+    startColumn: 0,
+    endColumn: 0,
+    updatedAt: owner.updatedAt,
+  };
+}
+
 function rowToNode(row: NodeRow): Node {
   return {
     id: row.id,
@@ -474,7 +519,11 @@ export class QueryBuilder {
     updateNode?: SqliteStatement;
     deleteNode?: SqliteStatement;
     deleteNodesByFile?: SqliteStatement;
+    findObjectMembers?: SqliteStatement;
+    getObjectMemberList?: SqliteStatement;
+    getObjectMembersOfOwner?: SqliteStatement;
     getNodeById?: NodeStatement;
+    getFieldAt?: NodeStatement;
     getNodesByFile?: NodeStatement;
     getNodesByKind?: NodeStatement;
     insertEdge?: SqliteStatement;
@@ -482,6 +531,7 @@ export class QueryBuilder {
     deleteEdgesBySource?: SqliteStatement;
     deleteEdgesByTarget?: SqliteStatement;
     getEdgesBySource?: SqliteStatement;
+    hasEdgesPastBound?: SqliteStatement;
     getEdgesByTarget?: SqliteStatement;
     getDependentEdgesByTarget?: SqliteStatement;
     getUnresolvedFromNode?: SqliteStatement;
@@ -788,7 +838,20 @@ export class QueryBuilder {
     // import-only name can never be surfaced (getSegmentMatches requires a
     // real definition), so its rows would only inflate the rarity statistics.
     if (this.isSegmentableKind(node.kind)) this.insertNameSegments(node.name);
+    if (node.objectMembers) {
+      this.runBatched('insertObjectMembers', QueryBuilder.INSERT_OBJECT_MEMBERS, '(?,?,?)', [
+        [node.id, node.objectMembers.lines, node.objectMembers.names],
+      ]);
+    }
   }
+
+  /**
+   * A declaration's listed members go in beside its node (#3408). The node was
+   * written just before, by INSERT OR REPLACE: a row the node had is gone with
+   * the node it replaced (the foreign key's cascade, which also clears the
+   * text index), so this is always an insert.
+   */
+  private static readonly INSERT_OBJECT_MEMBERS = 'INSERT INTO object_members (owner, lines, names) VALUES ';
 
   /** Which node kinds contribute their name to the segment vocabulary — the
    *  single gate shared by insertNode, updateNode, the rebuild page query
@@ -820,6 +883,7 @@ export class QueryBuilder {
       // per-.run() call overhead dominates the store phase on full indexes.
       const rows: unknown[][] = [];
       const segmentRows: unknown[][] = [];
+      const memberRows: unknown[][] = [];
       for (const node of nodes) {
         if (!node.id || !node.kind || !node.name || !node.filePath || !node.language) {
           console.error('[CodeGraph] Skipping node with missing required fields:', {
@@ -856,6 +920,7 @@ export class QueryBuilder {
           node.updatedAt ?? Date.now(),
         ]);
         if (this.isSegmentableKind(node.kind)) this.collectNameSegmentRows(node.name, segmentRows);
+        if (node.objectMembers) memberRows.push([node.id, node.objectMembers.lines, node.objectMembers.names]);
       }
       this.runBatched(
         'insertNodes',
@@ -875,6 +940,7 @@ export class QueryBuilder {
         '(?,?)',
         segmentRows
       );
+      this.runBatched('insertObjectMembers', QueryBuilder.INSERT_OBJECT_MEMBERS, '(?,?,?)', memberRows);
     })();
   }
 
@@ -1187,11 +1253,37 @@ export class QueryBuilder {
     }
     const node = this.stmts.getNodeById.get(id);
     if (!node) {
-      return null;
+      // No row: the id of a member an object literal lists by name (#3408) is
+      // read back from the list, so what a search handed out can be asked for.
+      return this.getListedMemberById(id);
     }
 
     this.cacheNode(node);
     return node;
+  }
+
+  /**
+   * The listed member `id` names, as findObjectMembers gave it: found again in
+   * its owner's list, by its name, its path and its line. Null for any other
+   * id, and for a member the list no longer holds there.
+   */
+  private getListedMemberById(id: string): Node | null {
+    const listed = parseListedMemberId(id);
+    if (!listed || !this.hasSchema('object_members')) return null;
+    const owner = this.getNodeById(listed.owner);
+    if (!owner) return null;
+    this.stmts.getObjectMembersOfOwner ??= this.db.prepare('SELECT lines, names FROM object_members WHERE owner = ?');
+    const row = this.stmts.getObjectMembersOfOwner.get(listed.owner) as { lines: string; names: string } | undefined;
+    if (!row) return null;
+    const name = listed.path[listed.path.length - 1]!;
+    const holders = listed.path.slice(0, -1).join('.');
+    // Every member of that name in the list: the one on that line, under those names.
+    for (const member of findListedMembers(row.names, row.lines, memberNameWords(name), Number.MAX_SAFE_INTEGER)) {
+      if (member.match === 3 && member.name === name && member.startLine === listed.line && member.path.join('.') === holders) {
+        return this.memberNode(owner, member);
+      }
+    }
+    return null;
   }
 
   /**
@@ -1208,10 +1300,16 @@ export class QueryBuilder {
    *
    * Cache-aware: ids already in the LRU cache are served from memory and
    * the SQL query only touches the misses.
+   *
+   * With `kinds`, only the nodes of those kinds: the rest are left in the
+   * database, never read into a row or a node. For a caller that would drop
+   * them anyway, as a walk over a declaration's members does with those of a
+   * kind it was not asked for.
    */
-  getNodesByIds(ids: readonly string[]): Map<string, Node> {
+  getNodesByIds(ids: readonly string[], kinds?: readonly NodeKind[]): Map<string, Node> {
     const out = new Map<string, Node>();
     if (ids.length === 0) return out;
+    const only = kinds && kinds.length > 0 ? kinds : undefined;
 
     // Serve cache hits first; build the miss list for SQL.
     const misses: string[] = [];
@@ -1221,7 +1319,7 @@ export class QueryBuilder {
         // LRU touch
         this.nodeCache.delete(id);
         this.nodeCache.set(id, cached);
-        out.set(id, cached);
+        if (!only || only.includes(cached.kind)) out.set(id, cached);
       } else {
         misses.push(id);
       }
@@ -1234,9 +1332,13 @@ export class QueryBuilder {
     for (let i = 0; i < misses.length; i += SQLITE_PARAM_CHUNK_SIZE) {
       const chunk = misses.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
       const placeholders = chunk.map(() => '?').join(',');
-      const rows = this.db
-        .prepare(`SELECT * FROM nodes WHERE id IN (${placeholders})`)
-        .all(...chunk) as NodeRow[];
+      const rows = (only
+        ? this.db
+          .prepare(`SELECT * FROM nodes WHERE id IN (${placeholders}) AND kind IN (${only.map(() => '?').join(',')})`)
+          .all(...chunk, ...only)
+        : this.db
+          .prepare(`SELECT * FROM nodes WHERE id IN (${placeholders})`)
+          .all(...chunk)) as NodeRow[];
       for (const row of rows) {
         const node = rowToNode(row);
         out.set(node.id, node);
@@ -1929,15 +2031,26 @@ export class QueryBuilder {
       : this.searchAllByFilters({ kinds, languages, limit: limit * 5, offset }, filters);
 
     // If no FTS results, try LIKE-based substring search
-    if (results.length === 0 && text.length >= 2) {
+    if (results.length === 0 && text.length >= 2 && !options.indexedTextOnly) {
       results = this.searchNodesLike(text, { kinds, languages, limit, offset }, filters);
+    }
+
+    // The members object literals list by name (#3408), for a caller that
+    // asked for them. Beside nodes that matched, only the members the query
+    // names whole; when nothing matched, any it finds, and before the guess
+    // below: a listed name is a match, the nearest spelling is not.
+    let listed: SearchResult[] = [];
+    if (options.listedMembers && text && (!kinds || kinds.length === 0 || kinds.includes('field'))) {
+      listed = this.findObjectMembers(text, { limit })
+        .filter((r) => !languages || languages.length === 0 || languages.includes(r.node.language));
+      if (results.length > 0) listed = listed.filter((r) => r.score >= LISTED_MEMBER_WHOLE_NAME_SCORE);
     }
 
     // Final fuzzy fallback: scan all known names and keep those within
     // a tight Levenshtein distance. Only fires when both FTS and LIKE
     // returned nothing AND there's a text portion long enough to be
     // worth fuzzing (1-char queries would match too much).
-    if (results.length === 0 && text.length >= 3) {
+    if (results.length === 0 && listed.length === 0 && text.length >= 3 && !options.indexedTextOnly) {
       results = this.searchNodesFuzzy(text, { kinds, languages, limit }, filters);
     }
 
@@ -1988,9 +2101,11 @@ export class QueryBuilder {
       }
     }
 
+    if (listed.length > 0) results = [...results, ...listed];
+
     // The filters once more, before the cut below: every source above has
     // applied them already, so this only guards against a candidate source
-    // that someday doesn't.
+    // that someday doesn't. (The listed members above are such a source.)
     if (filters) {
       results = results.filter((r) => passesFieldFilters(r.node.name, r.node.filePath, filters));
     }
@@ -2517,6 +2632,157 @@ export class QueryBuilder {
   }
 
   /**
+   * The members of object literals that are listed by name and hold `term`'s
+   * words (#3408), each as the `field` node a documented member has: its name,
+   * the path of what holds it, its file and its lines. Read from the list the
+   * owner keeps (object_members), so none of them is a row of `nodes` and no
+   * edge reaches one. `getNodeById` reads one back by the id given here.
+   *
+   * Closest names first. The text index says which lists hold the words and
+   * each list is then read for the members, so the work is bounded by how much
+   * list is read ({@link QueryBuilder.OBJECT_MEMBER_SCAN_CHARS}), whatever the
+   * word and however many lists hold it.
+   */
+  findObjectMembers(term: string, options: { limit?: number; budget?: ObjectMemberScanBudget } = {}): SearchResult[] {
+    const limit = options.limit ?? 20;
+    const budget = options.budget ?? { chars: QueryBuilder.OBJECT_MEMBER_SCAN_CHARS };
+    if (limit <= 0 || this._fts5Available === false || !this.hasSchema('object_members_fts')) return [];
+    const words = memberNameWords(term);
+    if (words.length === 0) return [];
+    // Every word but the last whole, the last as the start of one: `"session" AND "idle"*`.
+    const match = words.map((word, i) => (i === words.length - 1 ? `"${word}"*` : `"${word}"`)).join(' AND ');
+    const results: SearchResult[] = [];
+    let whole = 0;
+    if (budget.chars <= 0 || (budget.rows ?? 1) <= 0) return results;
+    try {
+      const rows = this.objectMemberRows().iterate(match) as IterableIterator<NodeRow & { member_list: number }>;
+      for (const row of rows) {
+        const list = this.objectMemberList(row.member_list, budget);
+        if (!list) continue;
+        const owner = rowToNode(row);
+        for (const member of findListedMembers(list.names, list.lines, words, limit, list.lower)) {
+          if (member.match === 3) whole++;
+          results.push({ node: this.memberNode(owner, member), score: member.match * (LISTED_MEMBER_WHOLE_NAME_SCORE / 3) });
+        }
+        if (whole >= limit || budget.chars <= 0 || (budget.rows ?? 1) <= 0) break;
+      }
+    } catch {
+      // The text index could not be read: no members, as for a search of nodes.
+      return [];
+    }
+    // Stable, so equals stay in the order of their lists and of the source.
+    return results.sort((a, b) => b.score - a.score).slice(0, limit);
+  }
+
+  /**
+   * The listed members whose names hold two or more of `terms`, as
+   * {@link findObjectMembers} gives one term's (#3408): those that hold the
+   * most terms first. The text index gives the lists that hold two of the
+   * terms anywhere, and each is read for the names that hold two themselves.
+   */
+  findObjectMembersHoldingTwo(terms: readonly string[], options: { limit?: number; budget?: ObjectMemberScanBudget } = {}): SearchResult[] {
+    const limit = options.limit ?? 20;
+    const budget = options.budget ?? { chars: QueryBuilder.OBJECT_MEMBER_SCAN_CHARS };
+    if (limit <= 0 || this._fts5Available === false || !this.hasSchema('object_members_fts')) return [];
+    const words = terms.map(memberNameWords).filter((w) => w.length > 0);
+    if (words.length < 2) return [];
+    const each = words.map((w) => `(${w.map((word, i) => (i === w.length - 1 ? `"${word}"*` : `"${word}"`)).join(' AND ')})`);
+    const pairs: string[] = [];
+    for (let a = 0; a < each.length; a++) {
+      for (let b = a + 1; b < each.length; b++) pairs.push(`(${each[a]} AND ${each[b]})`);
+    }
+    const results: SearchResult[] = [];
+    if (budget.chars <= 0 || (budget.rows ?? 1) <= 0) return results;
+    try {
+      const rows = this.objectMemberRows().iterate(pairs.join(' OR ')) as IterableIterator<NodeRow & { member_list: number }>;
+      for (const row of rows) {
+        const list = this.objectMemberList(row.member_list, budget);
+        if (!list) continue;
+        const owner = rowToNode(row);
+        for (const member of findListedMembersHoldingTwo(list.names, list.lines, words, limit, list.lower)) {
+          results.push({ node: this.memberNode(owner, member), score: 20 + member.match * 10 });
+        }
+        if (results.length >= limit || budget.chars <= 0 || (budget.rows ?? 1) <= 0) break;
+      }
+    } catch {
+      return [];
+    }
+    return results.slice(0, limit);
+  }
+
+  /**
+   * The node a member found in a list is answered with: its own `field` node
+   * when it has one, read by where the list says it is, and otherwise what
+   * the list says of it.
+   */
+  private memberNode(owner: Node, member: ListedMember): Node {
+    if (member.hasNode) {
+      this.stmts.getFieldAt ??= prepareNodeStatement(
+        this.db,
+        "SELECT * FROM nodes WHERE file_path = ? AND name = ? AND start_line = ? AND kind = 'field' ORDER BY start_column, id LIMIT 1"
+      );
+      const stored = this.stmts.getFieldAt.get(owner.filePath, member.name, member.startLine) as Node | undefined;
+      if (stored) return stored;
+    }
+    return listedMemberNode(owner, member);
+  }
+
+  /**
+   * The lists a text-index query matches, each with its owner's row: joined
+   * on rowid, as searchNodesFTS is, the list's row the outer loop. The two
+   * strings of a list are megabytes for a table of data, and are read apart
+   * ({@link objectMemberList}), once for a question.
+   */
+  private objectMemberRows(): SqliteStatement {
+    this.stmts.findObjectMembers ??= this.db.prepare(`
+      SELECT object_members.id AS member_list, nodes.*
+      FROM object_members_fts
+      CROSS JOIN object_members ON object_members.id = object_members_fts.rowid
+      CROSS JOIN nodes ON nodes.id = object_members.owner
+      WHERE object_members_fts MATCH ?
+      ORDER BY object_members_fts.rowid
+    `);
+    return this.stmts.findObjectMembers;
+  }
+
+  /**
+   * One list's two strings, and its names in small letters. Read from the
+   * database the first time under `budget`, which is charged its length;
+   * a later read costs the scan alone and is charged a quarter of it.
+   */
+  private objectMemberList(id: number, budget: ObjectMemberScanBudget): { lines: string; names: string; lower: string } | null {
+    const kept = budget.lists?.get(id);
+    if (kept) {
+      budget.chars -= kept.names.length >> 2;
+      return kept;
+    }
+    this.stmts.getObjectMemberList ??= this.db.prepare('SELECT lines, names FROM object_members WHERE id = ?');
+    const row = this.stmts.getObjectMemberList.get(id) as { lines: string; names: string } | undefined;
+    if (!row) return null;
+    const list = { lines: row.lines, names: row.names, lower: row.names.toLowerCase() };
+    budget.chars -= list.names.length;
+    budget.rows = (budget.rows ?? QueryBuilder.OBJECT_MEMBER_SCAN_LISTS) - 1;
+    (budget.lists ??= new Map()).set(id, list);
+    return list;
+  }
+
+  /**
+   * As much listed-name text as one {@link findObjectMembers} call reads: a
+   * few milliseconds of it. A word that is in the names of more lists than
+   * this gets the closest members of the first lists read. A caller that asks
+   * for several terms hands each call the same {@link ObjectMemberScanBudget},
+   * and the whole question then reads no more than one call may.
+   */
+  static readonly OBJECT_MEMBER_SCAN_CHARS = 4_000_000;
+
+  /**
+   * As many lists as one call, or one question, reads from the database. A
+   * name is in few lists and is found among them; a word that is in thousands
+   * (`id`, `name`) gets the closest members of the first of them.
+   */
+  static readonly OBJECT_MEMBER_SCAN_LISTS = 256;
+
+  /**
    * Find nodes whose name contains a substring (LIKE-based).
    * Useful for CamelCase-part matching where FTS fails because
    * e.g. "TransportSearchAction" is one FTS token, not matchable by "Search"*.
@@ -2747,6 +3013,68 @@ export class QueryBuilder {
       this.stmts.deleteEdgesBySource = this.db.prepare('DELETE FROM edges WHERE source = ?');
     }
     this.stmts.deleteEdgesBySource.run(sourceId);
+  }
+
+  /**
+   * {@link getOutgoingEdges} for a walk that keeps only neighbours of
+   * `nodeKinds`: the same edges in the same order, without those that lead to
+   * a node of another kind when the node has more than
+   * {@link WIDE_NODE_EDGES} of them.
+   *
+   * An id that begins with a kind's name is a node of that kind (`field:9f3a…`,
+   * generateNodeId), and the edges of one source are indexed by target
+   * (idx_edges_identity). So the edges to the kinds NOT asked for are a few
+   * stretches of that index, and those are what is left unread. A declaration
+   * with ten thousand members of a kind the walk was not asked for (the
+   * documented fields of a settings object, #3408; the properties of a
+   * generated model) cost 7 ms to read and as much again to turn into edges,
+   * for a walk that kept none of them.
+   *
+   * Everything else is read, whatever its id begins with. A bridge makes ids
+   * of its own (`expo-module:…`, `rn-export:…`, `fabric-prop:…`): they begin
+   * with no kind's name and say nothing of the node's kind, which the caller
+   * learns when it reads the node. Reading only the stretches of the kinds
+   * asked for, as this first did, left those out: a function that called 285
+   * methods of an Expo module walked to none of them.
+   *
+   * Below the bound the plain query is quicker than some twenty stretches of
+   * an index, and nearly every node is below it.
+   */
+  getOutgoingEdgesToKinds(sourceId: string, kinds: EdgeKind[] | undefined, nodeKinds: readonly NodeKind[]): Edge[] {
+    if (nodeKinds.length === 0) return this.getOutgoingEdges(sourceId, kinds);
+    if (!this.stmts.hasEdgesPastBound) {
+      this.stmts.hasEdgesPastBound = this.db.prepare(`SELECT 1 AS wide FROM edges WHERE source = ? LIMIT 1 OFFSET ${WIDE_NODE_EDGES}`);
+    }
+    if (this.stmts.hasEdgesPastBound.get(sourceId) === undefined) return this.getOutgoingEdges(sourceId, kinds);
+
+    let sql = 'SELECT * FROM edges WHERE source = ?';
+    const params: string[] = [sourceId];
+    if (kinds && kinds.length > 0) {
+      sql += ` AND kind IN (${kinds.map(() => '?').join(',')})`;
+      params.push(...kinds);
+    }
+    // The stretches of the kinds not asked for, in the order the index holds
+    // them. `;` is the character after `:`, so a stretch is the ids that begin
+    // `kind:`, and what is read is what lies before, between and after them.
+    const skipped = NODE_KINDS.filter((kind) => !nodeKinds.includes(kind)).map((kind) => `${kind}:`).sort();
+    if (skipped.length === 0) return this.getOutgoingEdges(sourceId, kinds);
+    // Each written as a stretch with both its ends, the first from the empty
+    // string and the last to the highest character there is: with an end left
+    // open SQLite reads every edge of the source and tests each (2.3 ms for
+    // ten thousand), and with both it seeks each stretch (0.005 ms).
+    const read: string[] = [];
+    let from = '';
+    for (const stretch of skipped) {
+      read.push('(target >= ? AND target < ?)');
+      params.push(from, stretch);
+      from = `${stretch.slice(0, -1)};`;
+    }
+    read.push('(target >= ? AND target < ?)');
+    params.push(from, LAST_ID);
+    sql += ` AND (${read.join(' OR ')})`;
+    sql += ' ORDER BY kind, target, line, col';
+    const rows = this.edgeKindStmt(sql).all(...params) as EdgeRow[];
+    return rows.map(rowToEdge);
   }
 
   /**
@@ -5847,6 +6175,10 @@ export class QueryBuilder {
    * definition genuinely appeared or vanished and every reference to that name
    * repo-wide may now bind elsewhere. Keying by file makes each definition its
    * own fact, so the move is seen as one removal plus one addition.
+   *
+   * Without an object literal's data members (#3408): no reference binds to
+   * one, so a comment written above a field named `id` must not send every
+   * reference to an `id` in the project back to be resolved.
    */
   getNodeNamePairsByFiles(filePaths: string[]): Set<string> {
     const pairs = new Set<string>();
@@ -5856,7 +6188,7 @@ export class QueryBuilder {
       const placeholders = chunk.map(() => '?').join(',');
       const rows = this.db
         .prepare(`SELECT file_path, name, SUM(language = 'python' AND kind IN ('function', 'method')) AS python_defs
-                    FROM nodes WHERE file_path IN (${placeholders}) GROUP BY file_path, name`)
+                    FROM nodes WHERE file_path IN (${placeholders}) AND NOT ${OBJECT_DATA_MEMBER_SQL} GROUP BY file_path, name`)
         .all(...chunk) as Array<{ file_path: string; name: string; python_defs: number }>;
       // NUL-joined: a path or a symbol name can contain a space, never a NUL.
       // A Python name a file defines more than once (typing.overload stubs and

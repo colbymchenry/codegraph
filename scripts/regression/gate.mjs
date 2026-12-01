@@ -117,6 +117,13 @@ const notes = [];
 const fail = (check, project, what) => failures.push({ check, project, what });
 const run = (command, commandArgs, options = {}) =>
   spawnSync(command, commandArgs, { encoding: 'utf8', maxBuffer: 2 ** 30, ...options, env: { ...env, ...(options.env ?? {}) } });
+/**
+ * The tar that unpacks the real projects. On Windows it is Windows' own (bsdtar, in System32),
+ * by its full path: started from Git Bash, `tar` on PATH is Git for Windows' GNU tar, which reads
+ * `C:\…` as a remote `host:path` and fails. Elsewhere, and on a Windows without it, `tar`.
+ */
+const windowsTar = process.platform === 'win32' && process.env.SystemRoot ? join(process.env.SystemRoot, 'System32', 'tar.exe') : null;
+const tar = windowsTar && existsSync(windowsTar) ? windowsTar : 'tar';
 const folders = (dir) => (existsSync(dir) ? readdirSync(dir).filter((name) => statSync(join(dir, name)).isDirectory()).sort() : []);
 const sha = (algorithm, data) => createHash(algorithm).update(data).digest('hex');
 
@@ -139,9 +146,12 @@ function engineProject() {
   const dir = join(work, 'real', `engine-${ENGINE_TAG}`);
   mkdirSync(dir, { recursive: true });
   const archive = join(work, 'engine.tar');
-  const made = run('git', ['-C', repo, 'archive', '--format=tar', '-o', archive, ENGINE_TAG]);
+  // The files as committed, whatever the user's git config: core.autocrlf=true (Git for
+  // Windows' default) writes text files with CRLF, and core.eol=crlf does too for any path a
+  // user's own attributes file marks as text. expected.json was recorded from LF sources.
+  const made = run('git', ['-C', repo, '-c', 'core.autocrlf=false', '-c', 'core.eol=lf', 'archive', '--format=tar', '-o', archive, ENGINE_TAG]);
   if (made.status !== 0) return null;
-  if (run('tar', ['-xf', archive, '-C', dir]).status !== 0) return null;
+  if (run(tar, ['-xf', archive, '-C', dir]).status !== 0) return null;
   return { id: `real/engine-${ENGINE_TAG}`, dir, real: true };
 }
 
@@ -162,7 +172,7 @@ async function realFileProjects() {
       }
       const unpacked = join(work, 'unpacked', real.sha1);
       mkdirSync(unpacked, { recursive: true });
-      if (run('tar', ['-xzf', tarball, '-C', unpacked, ...Object.keys(real.files)]).status !== 0) throw new Error(`could not unpack ${tarball}`);
+      if (run(tar, ['-xzf', tarball, '-C', unpacked, ...Object.keys(real.files)]).status !== 0) throw new Error(`could not unpack ${tarball}`);
       const dir = join(work, real.project);
       mkdirSync(dir, { recursive: true });
       for (const [path, sha256] of Object.entries(real.files)) {
@@ -406,12 +416,23 @@ try {
       if (seconds > kept.budget) fail('SPEED', project.id, `${seconds.toFixed(1)} s, over its budget of ${kept.budget} s`);
     }
     if (against) {
-      // The other build is given the time it needs: it is the measure, not what is measured.
-      const theirs = Math.min(indexed(against, project, false).seconds, indexed(against, project, false).seconds);
-      let seconds = mine.seconds;
-      const limit = theirs * AGAINST_TIMES + AGAINST_SLACK_SECONDS;
-      if (seconds > limit) seconds = Math.min(seconds, indexed(dist, project, false).seconds);
-      if (seconds > limit) fail('SPEED', project.id, `${seconds.toFixed(1)} s against ${theirs.toFixed(1)} s for the other build`);
+      // The other build is the measure, not what is measured. One that does not finish a project
+      // this build finished, or cannot index it at all, sets no time to compare with: the release
+      // before a fix for a hang is exactly that build (1.6.5 on the bundle of #3501). It is said,
+      // and the run goes on.
+      let theirs = null;
+      try {
+        theirs = Math.min(indexed(against, project, false).seconds, indexed(against, project, false).seconds);
+      } catch (error) {
+        const why = error instanceof Stopped ? error.message : `could not index it: ${String(error?.message ?? error).split('\n')[0].slice(0, 160)}`;
+        notes.push(`${project.id}: the other build ${why}; this build took ${mine.seconds.toFixed(1)} s`);
+      }
+      if (theirs !== null) {
+        let seconds = mine.seconds;
+        const limit = theirs * AGAINST_TIMES + AGAINST_SLACK_SECONDS;
+        if (seconds > limit) seconds = Math.min(seconds, indexed(dist, project, false).seconds);
+        if (seconds > limit) fail('SPEED', project.id, `${seconds.toFixed(1)} s against ${theirs.toFixed(1)} s for the other build`);
+      }
     }
 
     if (!project.noQuestions) {

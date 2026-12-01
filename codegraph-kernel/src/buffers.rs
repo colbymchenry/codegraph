@@ -140,16 +140,42 @@ pub const NONE_STR: StrRef = (NONE, 0);
 
 /// UTF-8 string arena. Strings are appended verbatim; no dedup (per-file
 /// buffers are transient and small — intern later if profiling says so).
-#[derive(Default)]
+///
+/// It holds at most `limit` bytes, the budget `stack::run_guarded` arms for
+/// the extraction (read once, when the walker makes its arena). A string that
+/// would take it past the budget is not copied: `put` returns an empty
+/// reference and trips the guard, which unwinds every walker and defers the
+/// file (stack.rs). The budget is under 4 GiB, so an offset never wraps.
 pub struct Arena {
     buf: Vec<u8>,
+    limit: usize,
+}
+
+impl Default for Arena {
+    fn default() -> Self {
+        Arena { buf: Vec::new(), limit: crate::stack::arena_limit() }
+    }
 }
 
 impl Arena {
     pub fn put(&mut self, s: &str) -> StrRef {
         let off = self.buf.len() as u32;
+        if !self.fits(s.len()) {
+            return (off, 0);
+        }
         self.buf.extend_from_slice(s.as_bytes());
         (off, s.len() as u32)
+    }
+
+    /// Whether `len` more bytes stay within the budget; trips the guard when
+    /// they would not.
+    #[inline]
+    fn fits(&self, len: usize) -> bool {
+        if len <= self.limit - self.buf.len() {
+            return true;
+        }
+        crate::stack::pass_arena_budget();
+        false
     }
 
     /// Not used by the seed emitter yet — R2 (docstring/signature/etc.). Kept
@@ -168,6 +194,11 @@ impl Arena {
     pub fn put_list(&mut self, items: &[String]) -> StrRef {
         if items.is_empty() {
             return NONE_STR;
+        }
+        // Checked before the join, so an over-budget list is never built.
+        let joined_len = items.iter().map(String::len).sum::<usize>() + items.len() - 1;
+        if !self.fits(joined_len) {
+            return (self.buf.len() as u32, 0);
         }
         let joined = items.join("\0");
         self.put(&joined)
@@ -294,6 +325,15 @@ impl Tables {
         let idx = self.node_count;
         self.node_count += 1;
         idx
+    }
+
+    /// Set the `extraJson` of a node row already written: what is known of a
+    /// node only after the nodes under it are made (its listed members, #3408).
+    pub fn set_node_extra_json(&mut self, row: u32, extra_json: StrRef) {
+        // The str slot at byte 84 of the row (see the layout at the top).
+        let at = row as usize * NODE_ROW_SIZE + 84;
+        self.nodes[at..at + 4].copy_from_slice(&extra_json.0.to_le_bytes());
+        self.nodes[at + 4..at + 8].copy_from_slice(&extra_json.1.to_le_bytes());
     }
 
     pub fn push_edge(&mut self, r: &EdgeRow) {

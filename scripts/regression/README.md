@@ -105,13 +105,18 @@ npm run gate -- --against ../baseline/dist      # speed, to a third
 # and the explore-answer sweep: scripts/benchmarks/explore-answers/README.md
 ```
 
+A project the last release cannot index in time is printed as a note and the run goes on: there
+is no time of its to compare with. 1.6.5 is that build on the bundle of #3501, which it does not
+finish and the build after it indexes in six seconds.
+
 ## What it does not check
 
 - That the graph is *right*. It checks that it did not change unseen; `npm test` holds what is
   right.
 - Whether an agent does better with the answers. That is the agent comparison in
   `docs/AGENTS.md`, which runs a model.
-- Windows. What is kept was recorded on macOS and is the same in a Linux container; Windows
-  has not been run, and `npm test` is where a platform difference shows.
+- A difference between platforms. What is kept was recorded on macOS and is the same in a Linux
+  container and on Windows 11, where the whole gate passes; `npm test` is where a platform
+  difference shows.
 - Times on your machine against times on another. Budgets are wide on purpose; `--against` is
   the precise comparison.

@@ -14,6 +14,7 @@
  *   CODEGRAPH_KERNEL=0                  (kill switch, everything → wasm).
  */
 
+import * as path from 'path';
 import type { ExtractionResult, Language } from '../../types';
 import { commonJsRequireRefs } from '../commonjs-requires';
 import { indexParseBudgetMs, parseTimeoutResult } from '../parse-budget';
@@ -113,6 +114,76 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // --max-deferral 0.3; the RATE, not the count, is the signal (flutter
   // HEAD drifts).
   'dart',
+  // Milestone 1 of the all-Rust engine (2026-11-30): parity swept 0-diff on
+  // nix-darwin / home-manager / ALL of nixpkgs + full-init dump-diffs
+  // byte-identical. Nix error incidence is 0.00% (0 of ~50,000 files across
+  // the three) — any deferral on a nix sweep is a walker-bug signal.
+  'nix',
+  // Rust-port milestone 1 (2026-11-30): parity swept 0-diff on CompactGUI/
+  // PolicyPlus/PCL/staxrip/SCrawler + roslyn's VB compiler (1,552 clean files,
+  // full objects in order) + full-init dump-diffs byte-identical. The native
+  // grammar is the patched govindbanura revision the shipped wasm rebuilds
+  // byte-identical from. Error incidence 0–13% both-arm grammar reality
+  // (column-0 GoTo labels, `x!Key` dictionary access, unsupported `Default`
+  // members) — SCrawler/PCL sweeps use --max-deferral 0.2; a deferral JUMP is
+  // the bug signal. preParse (the appended final newline) rides the hoist.
+  'vbnet',
+  // Milestone 1 (2026-11-30): parity swept 0-diff on terraform-aws-vpc /
+  // terraform-google-kubernetes-engine / cloudposse terraform-aws-components
+  // + terraform-aws-eks and opentofu's .tf/.tfvars/.tofu files (4,004 clean
+  // files byte-parity of 4,007) + full-init dump-diffs byte-identical ×4. Error incidence is
+  // ~0% (the only deferrals are opentofu's deliberately invalid testdata,
+  // both-arm): any deferral on an ordinary module sweep is a walker-bug signal.
+  'terraform',
+  // Rust-port milestone 1 (2026-11-30): a dialect of the TS/JS walker (the
+  // reference is TypeScript's extractor plus the ArkUI shapes). Parity swept
+  // 0-diff on HarmoneyOpenEye / CoolMallArkTS / the OpenHarmony samples
+  // monorepo + full-init dump-diffs byte-identical; the native grammar is
+  // crate tree-sitter-arkts =0.2.0, every table identical to the shipped
+  // wasm. Error incidence 0-0.3% both-arm: a deferral JUMP is the bug
+  // signal. preParse (TypeScript's, offset-preserving) rides the hoist.
+  'arkts',
+  // Rust-port milestone 1 (2026-11-30): parity swept 0-diff on v3-core/
+  // openzeppelin-contracts/chainlink-evm/optimism contracts-bedrock + the
+  // solc compiler's own semantic/syntax test corpus (6,017 clean files) +
+  // full-init dump-diffs byte-identical ×3. Error incidence is the 2024
+  // grammar's lag behind the language (named mapping parameters, file-level
+  // events, `using … global`): 0% on v3-core, 3% chainlink, 13% OZ, both
+  // arms — sweeps over OZ-style code use --max-deferral 0.2; a JUMP past the
+  // wasm arm's own hasError count is the bug signal.
+  'solidity',
+  // Rust port milestone 1 (2026-11-30): parity swept 0-diff on cowboy/
+  // ejabberd/emqx (3,112 clean files incl. the OTP .app/.app.src resource
+  // files) + full-init dump-diffs byte-identical ×3. Erlang error incidence
+  // is 0% on cowboy/ejabberd and 0.51% on emqx (newer syntax the 0.19
+  // grammar lacks, both arms): any deferral on cowboy/ejabberd-style code is
+  // a walker-bug signal.
+  'erlang',
+  // Not 'objc' (2026-12-01): the kernel has an Objective-C walker at parity
+  // (0-diff on AFNetworking / SDWebImage / react-native), reachable with
+  // CODEGRAPH_KERNEL_LANGS=objc or =all. It is not routed by default: a
+  // quarter to a third of real Objective-C files have parse errors, each pays
+  // a native parse before the wasm one, and the two cost the same here, so
+  // extraction measured 1.33x/1.07x/1.04x of the reference on AFNetworking/
+  // SDWebImage/iTerm2 but 0.89x/0.80x/0.75x on YYKit/react-native/realm-swift.
+  // It joins this set once the kernel extracts trees with errors itself, or
+  // the native parse is faster than the wasm one.
+  // Not 'pascal' (2026-12-01): the kernel has a Pascal / Delphi walker at
+  // parity (0-diff on SynEdit / HeidiSQL / mORMot2 / DelphiMVCFramework /
+  // DWScript and doublecmd, full-init dumps byte-identical), reachable with
+  // CODEGRAPH_KERNEL_LANGS=pascal or =all. It is not routed by default: 24-84%
+  // of real Pascal files have parse errors on BOTH arms (Delphi syntax the
+  // grammar lacks even after preParse; every deferral equals the wasm's own
+  // error count, sweeps use --max-deferral 0.9), each pays a native parse
+  // before the wasm one, and the native Pascal parse costs 1.35-2x the wasm
+  // parse here. So extraction measured slower than the reference on mORMot2
+  // (11.3 vs 8.8 s), doublecmd, DelphiMVCFramework, HeidiSQL, jcl (7.4 vs
+  // 6.3 s), graphics32 and horse, though clean files alone are 23-31% faster.
+  // It joins this set once the kernel extracts trees with errors itself, or
+  // stops a parse sure to hold an error early enough to close that gap.
+  // Signatures read the source as written: the route point passes it when
+  // preParse changed the file (signatureSourceFor). A `.dfm`/`.fmx` form never
+  // reaches the walker (isDelphiForm).
 ]);
 
 /**
@@ -144,6 +215,28 @@ function preParsedSource(filePath: string, source: string, language: Language): 
 }
 
 /**
+ * The source as written, for the kernel to read signatures from, when the
+ * language's signatures read it (`signatureAsWritten`: Pascal, whose preParse
+ * blanks parameter attributes a signature still shows) and preParse changed
+ * the file. Undefined otherwise, which leaves the kernel call as it was.
+ */
+function signatureSourceFor(source: string, pre: string, language: Language): string | undefined {
+  return pre !== source && EXTRACTORS[language]?.signatureAsWritten === true ? source : undefined;
+}
+
+/**
+ * A Delphi form (`.dfm`, `.fmx`) is language `pascal` but is no Pascal source:
+ * extractFromSource hands it to DfmExtractor before any grammar is asked. The
+ * parse worker's undecoded fast path is tried first, so it must step aside
+ * for one too, or the Pascal walker would parse the form.
+ */
+function isDelphiForm(filePath: string, language: Language): boolean {
+  if (language !== 'pascal') return false;
+  const ext = path.extname(filePath).toLowerCase();
+  return ext === '.dfm' || ext === '.fmx';
+}
+
+/**
  * Whether the file's re-exports keep their statements as written while the
  * kernel reads the preParsed bytes (`reExportAsWritten`: TypeScript's
  * `export type *`, #2474). The decoded result then takes those import nodes'
@@ -152,6 +245,19 @@ function preParsedSource(filePath: string, source: string, language: Language): 
  */
 function keepsReExportsAsWritten(source: string, pre: string, language: Language): boolean {
   return pre !== source && EXTRACTORS[language]?.reExportAsWritten?.(source) === true;
+}
+
+/**
+ * Whether the kernel stored a stand-in that the language's `preParse` wrote
+ * where the file writes something else (`readAsWritten`: a reserved word as a
+ * JSX name, #3498). The kernel reads the bytes it parsed, so the file is then
+ * the wasm extractor's, which reads it as written. Nearly every such file
+ * stores none: the renamed word is an attribute's name in a function's body.
+ */
+function storesStandIn(source: string, pre: string, language: Language, arena: Buffer): boolean {
+  if (pre === source) return false;
+  const extractor = EXTRACTORS[language];
+  return extractor?.standInStored?.(arena) === true;
 }
 
 /** Each re-export import node's signature, read from `source` by the node's span. */
@@ -255,7 +361,7 @@ export function tryKernelExtractRaw(
   source: string,
   language: Language
 ): KernelRawResult | null {
-  if (!kernelRoutes(language) || POST_PASSES[language]) return null;
+  if (!kernelRoutes(language) || POST_PASSES[language] || isDelphiForm(filePath, language)) return null;
   const kernel = getKernel();
   if (!kernel) return null;
   if (takeDeferredPreParse(filePath, source, language) !== null) return null; // already deferred
@@ -265,10 +371,14 @@ export function tryKernelExtractRaw(
   if (keepsReExportsAsWritten(source, pre, language)) return null;
   const budgetMs = indexParseBudgetMs(pre.length);
   try {
-    const buffers = kernel.extractFile(filePath, pre, language, budgetMs);
+    const buffers = kernel.extractFile(filePath, pre, language, budgetMs, signatureSourceFor(source, pre, language));
     const meta = buffers.meta;
     if (meta.readUInt8(LAYOUT_META.version) !== LAYOUT_ABI) {
       throw new Error(`kernel buffer ABI ${meta.readUInt8(0)} != expected ${LAYOUT_ABI}`);
+    }
+    if (storesStandIn(source, pre, language, buffers.arena)) {
+      deferSlot = { filePath, source, language, pre };
+      return null;
     }
     const counts = {
       nodes: meta.readUInt32LE(LAYOUT_META.nodeCount),
@@ -341,7 +451,7 @@ export function tryKernelExtract(
   source: string,
   language: Language
 ): ExtractionResult | null {
-  if (!kernelRoutes(language)) return null;
+  if (!kernelRoutes(language) || isDelphiForm(filePath, language)) return null;
   const kernel = getKernel();
   if (!kernel) return null;
   if (takeDeferredPreParse(filePath, source, language) !== null) return null; // already deferred
@@ -351,7 +461,11 @@ export function tryKernelExtract(
   const pre = preParsedSource(filePath, source, language);
   const budgetMs = indexParseBudgetMs(pre.length);
   try {
-    const buffers = kernel.extractFile(filePath, pre, language, budgetMs);
+    const buffers = kernel.extractFile(filePath, pre, language, budgetMs, signatureSourceFor(source, pre, language));
+    if (storesStandIn(source, pre, language, buffers.arena)) {
+      deferSlot = { filePath, source, language, pre };
+      return null;
+    }
     const result = decodeExtractBuffers(buffers, filePath, language);
     if (keepsReExportsAsWritten(source, pre, language)) restoreReExportSignatures(result, source);
     POST_PASSES[language]?.(result, source);

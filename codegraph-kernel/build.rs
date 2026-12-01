@@ -109,4 +109,109 @@ fn main() {
     swift.flag_if_supported("-utf-8"); // msvc
     swift.compile("tree-sitter-swift");
     println!("cargo:rerun-if-changed=grammars/swift");
+
+    // Nix grammar — vendored C. The vendored wasm is nix-community/
+    // tree-sitter-nix @ 3d0173d903e6 REGENERATED with tree-sitter-cli 0.25.10
+    // (ABI 15 — the commit's checked-in parser.c, and crates.io 0.3.0's, are
+    // the ABI-13 generation). These are that regeneration: `tree-sitter
+    // generate` on the commit's grammar.js + tree-sitter.json, with its
+    // unmodified scanner (nix checklist §Grammar prep — table-identical to
+    // the wasm, every nextState and lookahead set compared):
+    //   parser.c  0f185844da0e8e033127ebaa625554994eab6ef5d1a9629dd41b579fb41a8792
+    //   scanner.c 45e12521e8be62ea47525417c64d9372fa34e9e12bff643c430b8b3607be9d56
+    let mut nix = cc::Build::new();
+    nix.include("grammars/nix");
+    nix.file("grammars/nix/parser.c");
+    nix.file("grammars/nix/scanner.c");
+    nix.flag_if_supported("-Wno-unused-parameter");
+    nix.flag_if_supported("-Wno-unused-but-set-variable");
+    nix.flag_if_supported("-Wno-trigraphs");
+    nix.flag_if_supported("-utf-8"); // msvc
+    nix.compile("tree-sitter-nix");
+    println!("cargo:rerun-if-changed=grammars/nix");
+    // VB.NET grammar — vendored C. govindbanura/tree-sitter-vbnet at
+    // 538b7087bf80e86004531b392fe1186379c0a2b5 with
+    // docs/grammars/tree-sitter-vbnet.patch applied (grammar.js edits + a new
+    // external scanner); upstream checks in no generated sources, so parser.c
+    // is `tree-sitter generate` output from tree-sitter-cli 0.25.10 (the `u`
+    // regex flag needs >= 0.25). Built to wasm with emsdk 4.0.4, these exact
+    // sources reproduce src/extraction/wasm/tree-sitter-vbnet.wasm byte for
+    // byte (sha256 5a8aa2911e28…; docs/grammars/tree-sitter-vbnet.md):
+    //   parser.c  d0c29e9a77416fb24e60c8e7f832d60b0cbbf7f40e375f179b119790b0ff0d78
+    //   scanner.c 51a81d6616e6499bdce1ee58aacd7798b34623a098a3d7d5a89bd1d61c7842a5
+    // parser.c is ~41 MB.
+    let mut vbnet = cc::Build::new();
+    vbnet.include("grammars/vbnet");
+    vbnet.file("grammars/vbnet/parser.c");
+    vbnet.file("grammars/vbnet/scanner.c");
+    vbnet.flag_if_supported("-Wno-unused-parameter");
+    vbnet.flag_if_supported("-Wno-unused-but-set-variable");
+    vbnet.flag_if_supported("-Wno-trigraphs");
+    vbnet.flag_if_supported("-utf-8"); // msvc
+    vbnet.compile("tree-sitter-vbnet");
+    println!("cargo:rerun-if-changed=grammars/vbnet");
+    // Terraform grammar — vendored C (sixth vendored-grammar-C language): the
+    // terraform dialect of tree-sitter-grammars/tree-sitter-hcl v1.2.0 (tag
+    // fad991865fee927dd1de5e172fb3f08ac674d914). The shipped wasm is the npm
+    // 1.2.0 tarball's tree-sitter-terraform.wasm, which upstream's release
+    // built from the dialect regenerated at ABI 14; crates.io carries only
+    // tree-sitter-hcl 1.1.0, HCL alone. parser.c is the tag's
+    // dialects/terraform/grammar.js regenerated the same way
+    // (tree-sitter-cli 0.25.10 `generate --abi 14`) — its tables are
+    // identical to the tag's checked-in ABI-15 parser.c (176fe15a6cf1b395…);
+    // scanner.c and tree_sitter/ are the tag's, unchanged (terraform
+    // checklist §Grammar prep):
+    //   parser.c  6382ff71a14a444556ba1384a79c9d44bb5b7cb3e9194e9479dd1ed41d215c51
+    //   scanner.c 78490613b129dd9eb8de7ddc79a676479a9c35600790b4efa1523bc0cf25b956
+    // The scanner is C. Flags crib the tag's bindings/rust/build.rs (c11).
+    let mut terraform = cc::Build::new();
+    terraform.std("c11");
+    terraform.include("grammars/terraform");
+    terraform.file("grammars/terraform/parser.c");
+    terraform.file("grammars/terraform/scanner.c");
+    terraform.flag_if_supported("-Wno-unused-parameter");
+    terraform.flag_if_supported("-Wno-unused-but-set-variable");
+    terraform.flag_if_supported("-Wno-trigraphs");
+    terraform.flag_if_supported("-utf-8"); // msvc
+    terraform.compile("tree-sitter-terraform");
+    println!("cargo:rerun-if-changed=grammars/terraform");
+    // Solidity grammar — vendored C. The shipped wasm is tree-sitter-wasms
+    // 0.1.13's tree-sitter-solidity.wasm, whose package.json pins
+    // JoranHonig/tree-sitter-solidity b239a95f94cfcc6e7b3e961bc73a28d55e214f02;
+    // these are that commit's checked-in generated artifacts, byte-identical
+    // to the upstream blobs (no scanner — the grammar has no external
+    // tokens). ABI 14, 815 states, 512 node kinds, 33 fields: table-identical
+    // to the wasm (solidity checklist §Grammar). No crates.io release carries
+    // this revision (1.2.2+ are later and differ in their tables).
+    //   parser.c             f247baf0dd98d45efe90220a6d49a0c6b2dcedbf2d642bb4169d44bf91e8ef03
+    //   tree_sitter/parser.h 8e819abdeba5866bf1aaf6e7b97522241c903d94a18395c6a75ed02984270ee8
+    let mut solidity = cc::Build::new();
+    solidity.include("grammars/solidity");
+    solidity.file("grammars/solidity/parser.c");
+    solidity.flag_if_supported("-Wno-unused-parameter");
+    solidity.flag_if_supported("-Wno-unused-but-set-variable");
+    solidity.flag_if_supported("-Wno-trigraphs");
+    solidity.flag_if_supported("-utf-8"); // msvc
+    solidity.compile("tree-sitter-solidity");
+    println!("cargo:rerun-if-changed=grammars/solidity");
+
+    // Objective-C grammar — vendored C. The wasm the fallback loads is
+    // tree-sitter-wasms 0.1.13's, built by tree-sitter-cli 0.20.8 from the
+    // npm package tree-sitter-objc 2.1.0 (its pnpm lockfile; amaanq/
+    // tree-sitter-objc dea2b2d6a125). crates.io's tree-sitter-objc 2.1.0
+    // ships the same parser.c but pins `tree-sitter ~0.20.10`, so these are
+    // that release's checked-in src/ (no scanner), table-identical to the
+    // wasm (objc checklist §Grammar prep):
+    //   parser.c  5e49451fb32c3b8668750762ce9a2b5ccc2c09115ebb0a1b1872ab3922a8dfb7
+    //   parser.h  83a7aebb8067b898fa0975e4c627148ec2407617865b42edc91537f6bf651591
+    // parser.c is ~43 MB, the biggest grammar here: a clean build's cc step is slow.
+    let mut objc = cc::Build::new();
+    objc.include("grammars/objc");
+    objc.file("grammars/objc/parser.c");
+    objc.flag_if_supported("-Wno-unused-parameter");
+    objc.flag_if_supported("-Wno-unused-but-set-variable");
+    objc.flag_if_supported("-Wno-trigraphs");
+    objc.flag_if_supported("-utf-8"); // msvc
+    objc.compile("tree-sitter-objc");
+    println!("cargo:rerun-if-changed=grammars/objc");
 }

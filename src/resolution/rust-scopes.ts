@@ -896,6 +896,14 @@ export function rustBindingAt(scopes: RustScopes, name: string, offset: number):
   return { binding: best, ambiguous };
 }
 
+/**
+ * Whether `offset` is where a pattern writes `name` to bind it: the `count`
+ * of `if let Some(count) = it`, of a closure's `|count|`, of a match arm.
+ */
+export function rustBindsNameAt(scopes: RustScopes, name: string, offset: number): boolean {
+  return (scopes.bindings ??= readRustBindings(scopes)).get(name)?.some((b) => b.at === offset) ?? false;
+}
+
 /** The innermost function with a body around `offset`, if any. */
 export function rustFnAt(scopes: RustScopes, offset: number): RustFn | undefined {
   let best: RustFn | undefined;

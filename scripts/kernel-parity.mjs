@@ -48,7 +48,16 @@ if (paths.length === 0) {
   process.exit(2);
 }
 
-const KERNEL_LANGS = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'java', 'python', 'go', 'c', 'cpp', 'rust', 'csharp', 'ruby', 'php', 'swift', 'kotlin', 'r', 'lua', 'luau', 'scala', 'dart']);
+const KERNEL_LANGS = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'java', 'python', 'go', 'c', 'cpp', 'rust', 'csharp', 'ruby', 'php', 'swift', 'kotlin', 'r', 'lua', 'luau', 'scala', 'dart',
+  'nix',
+  'vbnet',
+  'terraform',
+  'arkts',
+  'solidity',
+  'erlang',
+  'objc',
+  'pascal',
+]);
 const EXTS = new Map([
   ['.ts', 'typescript'], ['.mts', 'typescript'], ['.cts', 'typescript'],
   ['.tsx', 'tsx'], ['.js', 'javascript'], ['.mjs', 'javascript'],
@@ -68,6 +77,20 @@ const EXTS = new Map([
   ['.lua', 'lua'], ['.luau', 'luau'], // R7b batch 4
   ['.scala', 'scala'], ['.sc', 'scala'], // R7b batch 4
   ['.dart', 'dart'], // R7b batch 4
+  ['.nix', 'nix'], // milestone 1 (all-Rust engine)
+  ['.vb', 'vbnet'],
+  ['.tf', 'terraform'], ['.tfvars', 'terraform'], ['.tofu', 'terraform'], // milestone 1 — every routed extension (grammars.ts EXTENSION_MAP)
+  ['.ets', 'arkts'],
+  ['.sol', 'solidity'], // rust-port milestone 1
+  ['.erl', 'erlang'], ['.hrl', 'erlang'], ['.escript', 'erlang'], ['.app', 'erlang'], // Rust port M1
+  // `<app>.app.src` (OTP resource file) is Erlang by its full suffix, which
+  // detectLanguage reads (isErlangAppFile); any other `.src` resolves to
+  // `unknown` there and is skipped.
+  ['.src', 'detect'],
+  // Objective-C: `.h` is content-detected (above); a `.mm` takes the engine's
+  // own path (extractFromSource, the Objective-C++ split) on both arms.
+  ['.m', 'objc'], ['.mm', 'objc'],
+  ['.pas', 'pascal'], ['.dpr', 'pascal'], ['.dpk', 'pascal'], ['.lpr', 'pascal'], // milestone 1 — never .dfm/.fmx (DfmExtractor's); a Pascal .inc rides the .inc detect below
 ]);
 
 /** Collect candidate files. */
@@ -92,8 +115,9 @@ function collect(p, out) {
     // it rides along when tsx is requested and is re-detected per file below.
     const passes =
       !langFilter ||
-      (lang === 'detect' ? langFilter.has('c') || langFilter.has('cpp') : langFilter.has(lang)) ||
-      ((lang === 'javascript' || lang === 'jsx') && langFilter.has('tsx'));
+      (lang === 'detect' ? langFilter.has('c') || langFilter.has('cpp') || langFilter.has('erlang') || langFilter.has('objc') : langFilter.has(lang)) ||
+      ((lang === 'javascript' || lang === 'jsx') && langFilter.has('tsx')) ||
+      (path.extname(p).toLowerCase() === '.inc' && langFilter.has('pascal'));
     if (passes) out.push({ file: p, lang });
   }
 }
@@ -197,6 +221,29 @@ let totals = { nodes: 0, edges: 0, refs: 0 };
 
 process.env.CODEGRAPH_KERNEL_LANGS = 'all';
 
+// An Objective-C++ `.mm` file is read by extractFromSource, in parts when the
+// Objective-C++ splitter finds C++ in it (objcpp-extractor.ts), each part
+// through the kernel where its language routes. Its kernel arm is that path,
+// not a whole-file kernel call; how many of its Objective-C kernel calls
+// deferred is counted by wrapping the kernel's entry point.
+const objcCalls = { calls: 0, deferred: 0 };
+{
+  const k = kernel.getKernel();
+  const extractFile = k.extractFile.bind(k);
+  // Every argument is passed on: Pascal's signatures read a fifth (the source as written).
+  k.extractFile = (...args) => {
+    if (args[2] !== 'objc') return extractFile(...args);
+    objcCalls.calls++;
+    try {
+      return extractFile(...args);
+    } catch (err) {
+      if (String(err?.message ?? err).includes('defer:')) objcCalls.deferred++;
+      throw err;
+    }
+  };
+}
+let engineMm = 0;
+
 for (const { file, lang: extLang } of files) {
   const source = fs.readFileSync(file, 'utf8');
   const rel = path.relative(ROOT, file);
@@ -211,7 +258,21 @@ for (const { file, lang: extLang } of files) {
   processed++;
 
   delete process.env.CODEGRAPH_KERNEL; // kernel path on
-  const kres = kernel.tryKernelExtract(rel, source, lang);
+  let kres;
+  if (lang === 'objc' && path.extname(file).toLowerCase() === '.mm') {
+    // The engine's path (see objcCalls), compared whole: a part the kernel
+    // deferred is the wasm extractor's on both arms. (Counted apart from the
+    // per-file deferrals below; the summary line reports them.)
+    engineMm++;
+    const before = { ...objcCalls };
+    kres = extractFromSource(rel, source, lang);
+    const calls = objcCalls.calls - before.calls;
+    if (calls > 0 && objcCalls.deferred - before.deferred === calls) {
+      report('mm-objc-parts-all-deferred', rel);
+    }
+  } else {
+    kres = kernel.tryKernelExtract(rel, source, lang);
+  }
   if (!kres) {
     // Expected: files with parse errors defer to wasm (parity by
     // construction — both arms run the same extractor). Counted, and
@@ -269,7 +330,9 @@ for (const { file, lang: extLang } of files) {
 }
 
 console.log(`\n=== kernel parity: ${filesOk}/${processed} files byte-parity` +
-  ` (${filesWithDiffs} with diffs, ${deferred} deferred-to-wasm)` +
+  ` (${filesWithDiffs} with diffs, ${deferred} deferred-to-wasm` +
+  (engineMm > 0 ? `; ${engineMm} .mm on the engine path, ${objcCalls.deferred}/${objcCalls.calls} Objective-C kernel calls deferred` : '') +
+  `)` +
   ` | wasm totals: ${totals.nodes} nodes / ${totals.edges} edges / ${totals.refs} refs ===\n`);
 
 const sorted = [...buckets.entries()].sort((a, b) => b[1].count - a[1].count);

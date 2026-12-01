@@ -56,6 +56,24 @@ tree-sitter-r = "=1.2.0"
 # a157bb52… — lua-luau checklist §Grammar prep). ABI 14. Lua itself is
 # vendored C (build.rs) — its v0.4.1 revision is not on crates.io.
 tree-sitter-luau = "=1.2.0"
+# arkts: the crate's src/parser.c, src/scanner.c and common/scanner.h are
+# sha-identical to the npm tree-sitter-arkts 0.2.0 tarball the shipped wasm
+# is the artifact of (bbee17f3… / 07d8c0ab… / da66ef2b…); every table of the
+# native grammar matches the wasm's (arkts checklist §Grammar provenance).
+# Bump crate + wasm together.
+tree-sitter-arkts = "=0.2.0"
+# erlang: the vendored wasm IS WhatsApp/tree-sitter-erlang tag 0.19
+# (836aa2b6) and this crate's tarball (published by Meta) ships parser.c /
+# scanner.c sha-identical to the tag (c8c83443… / bcb05457… — erlang
+# checklist §Grammar prep). ABI 14. NEVER the npm package of the same name
+# (hijacked, #1165). Bump crate + wasm together.
+tree-sitter-erlang = "=0.19.0"
+# pascal: the vendored wasm (src/extraction/wasm/tree-sitter-pascal.wasm) is
+# Isopod/tree-sitter-pascal 042119e (v0.10.2), and this crate's tarball ships
+# its src/parser.c identical to the tag's (LF; sha256 d7a5f5c0…, no scanner).
+# The wasm rebuilt from it is table-identical to the shipped one (pascal
+# checklist §Grammar). ABI 14. Bump crate + wasm together.
+tree-sitter-pascal = "=0.10.2"
 
 # tree-sitter-language: the version-agnostic LanguageFn shim for the vendored
 # grammar C (kotlin, lua, scala, dart, swift — see build.rs).

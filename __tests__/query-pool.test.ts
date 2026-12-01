@@ -478,6 +478,122 @@ describe('QueryPool', () => {
     await pool.destroy();
   });
 
+  describe('a call the backstop answers says whether it was waiting or running (#3286)', () => {
+    const text = (r: ToolResult): string => r.content[0]!.text;
+
+    it('a call no worker reached is told it waited in the queue, and the log says no worker was free', async () => {
+      const lines: string[] = [];
+      // One worker, and the first call never comes back from it.
+      const pool = new QueryPool({ root: '/x', size: 1, softTimeoutMs: 80, log: (l) => lines.push(l), createWorker: () => new FakeWorker(() => ({ hang: true })) });
+      const first = pool.run('codegraph_explore', { query: 'first' });
+      await sleep(20);
+      const second = await pool.run('codegraph_search', { query: 'second' });
+      expect(second.isError).toBeFalsy();
+      expect(text(second)).toMatch(/busy serving other concurrent requests right now \(this call waited \d+s in the queue\)/);
+      expect(text(second)).not.toMatch(/still working on this call/);
+      expect(lines.find((l) => l.startsWith('codegraph_search'))).toMatch(
+        /^codegraph_search was answered "busy" after \d+\.\ds in the queue: no worker was free \(1 of 1 running a call, 1 waiting\)\.$/,
+      );
+      await first;
+      await pool.destroy();
+    });
+
+    it('a call a worker is still on is told it is running, not that it waited in a queue', async () => {
+      const lines: string[] = [];
+      const pool = new QueryPool({ root: '/x', size: 4, softTimeoutMs: 80, log: (l) => lines.push(l), createWorker: () => new FakeWorker(() => ({ hang: true })) });
+      const res = await pool.run('codegraph_explore', { query: 'ScheduleRuntimeTask' });
+      expect(res.isError).toBeFalsy(); // success-shaped still: the abandonment rule
+      expect(text(res)).toMatch(/^CodeGraph is still working on this call: it has run for \d+s without finishing\. This is NOT an error/);
+      expect(text(res)).toMatch(/retry this exact call/);
+      // The words that sent a reader looking for traffic that was not there.
+      expect(text(res)).not.toMatch(/in the queue|busy serving other concurrent requests/);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatch(
+        /^codegraph_explore was answered "busy" after \d+\.\ds: it waited 0\.\ds for a worker and has been running for \d+\.\ds\. The worker stays on it until it finishes\.$/,
+      );
+      await pool.destroy();
+    });
+
+    it('a call that ran after a wait for a worker says both', async () => {
+      // One worker: the first call holds it for 60 ms, the second then runs past the backstop.
+      let release!: (r: ToolResult) => void;
+      const held = new Promise<ToolResult>((resolve) => { release = resolve; });
+      let calls = 0;
+      const pool = new QueryPool({
+        root: '/x', size: 1, softTimeoutMs: 1300, log: () => {},
+        createWorker: () => new FakeWorker(() => (calls++ === 0 ? { wait: held } : { hang: true })),
+      });
+      const first = pool.run('codegraph_search', { query: 'first' });
+      const second = pool.run('codegraph_explore', { query: 'second' });
+      await sleep(1050);
+      release(ok('first'));
+      expect(text(await first)).toBe('first');
+      expect(text(await second)).toMatch(/it has run for 1s without finishing, after 1s waiting for a free worker\./);
+      await pool.destroy();
+    });
+
+    it('logs when a call its caller stopped waiting for finishes at last', async () => {
+      const lines: string[] = [];
+      let release!: (r: ToolResult) => void;
+      const slow = new Promise<ToolResult>((resolve) => { release = resolve; });
+      const pool = new QueryPool({ root: '/x', size: 1, softTimeoutMs: 60, log: (l) => lines.push(l), createWorker: () => new FakeWorker(() => ({ wait: slow })) });
+      const res = await pool.run('codegraph_explore', { query: 'q' });
+      expect(text(res)).toMatch(/still working on this call/);
+      await sleep(40);
+      release(ok('late'));
+      await vi.waitFor(() => expect(lines).toHaveLength(2));
+      expect(lines[1]).toMatch(/^codegraph_explore finished after running \d+\.\ds; its caller had been answered "busy" \d+\.\ds earlier\.$/);
+      // The worker is free again and the next call is served.
+      await pool.destroy();
+    });
+
+    it('logs a slow call that did answer, with its time split, and says nothing of a quick one', async () => {
+      const lines: string[] = [];
+      let release!: (r: ToolResult) => void;
+      const slow = new Promise<ToolResult>((resolve) => { release = resolve; });
+      let calls = 0;
+      const pool = new QueryPool({
+        root: '/x', size: 1, softTimeoutMs: 5000, slowCallLogMs: 50, log: (l) => lines.push(l),
+        createWorker: () => new FakeWorker(() => (calls++ === 0 ? { result: ok('quick') } : { wait: slow })),
+      });
+      expect(text(await pool.run('codegraph_search', { query: 'q' }))).toBe('quick');
+      expect(lines).toEqual([]);
+      const pending = pool.run('codegraph_explore', { query: 'q' });
+      await sleep(90);
+      release(ok('slow'));
+      expect(text(await pending)).toBe('slow');
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatch(/^Slow call: codegraph_explore took \d+\.\ds \(waited 0\.\ds for a worker, ran \d+\.\ds\)\.$/);
+      await pool.destroy();
+    });
+
+    it('never puts a call\'s arguments in the log: a query can be the user\'s code', async () => {
+      const lines: string[] = [];
+      const pool = new QueryPool({ root: '/x', size: 1, softTimeoutMs: 60, log: (l) => lines.push(l), createWorker: () => new FakeWorker(() => ({ hang: true })) });
+      await Promise.all([
+        pool.run('codegraph_explore', { query: 'SECRET_INTERNAL_NAME', projectPath: '/home/me/private-repo' }),
+        pool.run('codegraph_search', { query: 'OTHER_SECRET_NAME' }),
+      ]);
+      expect(lines).toHaveLength(2);
+      expect(lines.join('\n')).not.toMatch(/SECRET|private-repo/);
+      await pool.destroy();
+    });
+
+    it('a call retried after its worker crashed counts as waiting again until a worker takes it', async () => {
+      const lines: string[] = [];
+      let made = 0;
+      // The first worker crashes on the call; no second worker ever becomes ready.
+      const pool = new QueryPool({
+        root: '/x', size: 1, softTimeoutMs: 80, log: (l) => lines.push(l),
+        createWorker: () => (made++ === 0 ? new FakeWorker(() => ({ crash: true })) : new FakeWorker(() => ({ hang: true }), null)),
+      });
+      const res = await pool.run('codegraph_explore', { query: 'q' });
+      expect(text(res)).toMatch(/waited \d+s in the queue/);
+      expect(lines[0]).toMatch(/in the queue: no worker was free/);
+      await pool.destroy();
+    });
+  });
+
   it('destroy settles outstanding calls instead of hanging', async () => {
     const pool = new QueryPool({ root: '/x', size: 1, softTimeoutMs: 10_000, createWorker: () => new FakeWorker(() => ({ hang: true })) });
     const pending = pool.run('codegraph_explore', { query: 'q' });
@@ -771,6 +887,54 @@ describe('MCP query pool with real projects (#1465)', () => {
       await pool.destroy();
       await Promise.all(exits);
     }
+  }, 30000);
+
+  it('a real worker reads without repairing: the search triggers a bulk load dropped stay dropped (#3286)', async () => {
+    const alpha = await indexProject('alpha', 'alphaSymbol');
+    const beta = await indexProject('beta', 'betaSymbol');
+    const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
+    const triggers = (root: string): number => {
+      const db = new DatabaseSync(path.join(root, '.codegraph', 'codegraph.db'), { readOnly: true });
+      try {
+        return Number((db.prepare(`SELECT count(*) AS c FROM sqlite_master WHERE type = 'trigger' AND name IN ('nodes_ai','nodes_ad','nodes_au')`).get() as { c: number }).c);
+      } finally { db.close(); }
+    };
+    // As the index stands while its writer is inside a bulk load: the per-row
+    // search triggers are dropped until the load ends. A writable open takes
+    // that for a crash and rebuilds the search table to put them back.
+    for (const root of [alpha, beta]) {
+      expect(triggers(root)).toBe(3);
+      const db = new DatabaseSync(path.join(root, '.codegraph', 'codegraph.db'));
+      try { db.exec('DROP TRIGGER nodes_ai; DROP TRIGGER nodes_ad; DROP TRIGGER nodes_au;'); } finally { db.close(); }
+      expect(triggers(root)).toBe(0);
+    }
+    const exits: Promise<unknown>[] = [];
+    pool = new QueryPool({
+      root: alpha, size: 1,
+      createWorker: () => {
+        const worker = new Worker(path.resolve(__dirname, '../dist/mcp/query-worker.js'), { workerData: { root: alpha } });
+        exits.push(new Promise((resolve) => worker.once('exit', resolve)));
+        return worker;
+      },
+    });
+    try {
+      // The project the worker opens as it starts, and one it reaches through projectPath.
+      for (const [projectPath, symbol] of [[alpha, 'alphaSymbol'], [beta, 'betaSymbol']] as const) {
+        const result = await pool.run('codegraph_search', { projectPath, query: symbol });
+        expect(result.isError).toBeFalsy();
+        expect(result.content[0].text).toContain(symbol);
+        const explored = await pool.run('codegraph_explore', { projectPath, query: symbol });
+        expect(explored.isError).toBeFalsy();
+        expect(explored.content[0].text).toContain(symbol);
+      }
+      expect([triggers(alpha), triggers(beta)]).toEqual([0, 0]);
+    } finally {
+      await pool.destroy();
+      await Promise.all(exits);
+    }
+    // The writer still repairs it, as it always did: the next writable open.
+    BuiltGraph.openSync(alpha).close();
+    expect(triggers(alpha)).toBe(3);
   }, 30000);
 
   it('retires an idle real worker that exits by itself with code 0', async () => {
