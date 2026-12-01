@@ -111,6 +111,10 @@ function sendInitialize(child: ChildProcessWithoutNullStreams, rootUri: string, 
   });
 }
 
+function sendStatus(child: ChildProcessWithoutNullStreams, id = 100): void {
+  sendMessage(child, { jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'codegraph_status', arguments: {} } });
+}
+
 /** Find a JSON-RPC response with the given id (result OR error) on stdout. */
 function findResponse(stdout: string[], id: number): any | null {
   for (const line of stdout) {
@@ -244,6 +248,7 @@ describe('Shared MCP daemon (issue #411)', () => {
     const server = spawnServer(tempDir);
     servers.push(server);
     sendInitialize(server.child, `file://${tempDir}`, 1);
+    sendStatus(server.child);
     await waitFor(() => findResponse(server.stdout, 1), 10000);
     // The lock is written before the socket is bound; an attached proxy proves
     // the daemon is listening (#1773).
@@ -271,6 +276,7 @@ describe('Shared MCP daemon (issue #411)', () => {
     });
     servers.push(server);
     sendInitialize(server.child, `file://${tempDir}`, 1);
+    sendStatus(server.child);
     await waitFor(() => findResponse(server.stdout, 1), 10000);
     await waitFor(() => server.stderr.some((l) => l.includes('Attached to shared daemon')), 10000);
     const pid = await waitFor(() => readLockPid(realRoot), 10000);
@@ -288,12 +294,42 @@ describe('Shared MCP daemon (issue #411)', () => {
     } finally { raw.destroy(); }
   }, 20000);
 
+  it('serves discovery and ping without a daemon or liveness watchdog until the first tool call', async () => {
+    const server = spawnServer(tempDir, {
+      CODEGRAPH_MCP_DEBUG: '1',
+      CODEGRAPH_NO_WATCHDOG: '0',
+    });
+    servers.push(server);
+    sendInitialize(server.child, `file://${tempDir}`, 1);
+    sendMessage(server.child, { jsonrpc: '2.0', method: 'notifications/initialized' });
+    sendMessage(server.child, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
+    sendMessage(server.child, { jsonrpc: '2.0', id: 3, method: 'ping' });
+
+    expect((await waitFor(() => findResponse(server.stdout, 1), 8000)).result.serverInfo).toEqual(SERVER_INFO);
+    expect((await waitFor(() => findResponse(server.stdout, 2), 8000)).result.tools).not.toHaveLength(0);
+    expect((await waitFor(() => findResponse(server.stdout, 3), 8000)).result).toEqual({});
+    expect(readLockPid(realRoot)).toBeNull();
+    expect(server.stderr.join('\n')).not.toContain('armed (child pid');
+
+    sendMessage(server.child, {
+      jsonrpc: '2.0', id: 4, method: 'tools/call',
+      params: { name: 'codegraph_status', arguments: {} },
+    });
+    const response = await waitFor(() => findResponse(server.stdout, 4), 10000);
+    expect(response.result?.isError).not.toBe(true);
+    expect(JSON.stringify(response.result)).toContain('CodeGraph Status');
+    expect(await waitFor(() => readLockPid(realRoot), 8000)).toBeGreaterThan(0);
+    expect(server.stderr.join('\n')).toContain('armed (child pid');
+    expect(countListeningLines(realRoot)).toBe(1);
+  }, 30000);
+
   it('two invocations share ONE detached daemon; both attach as proxies', async () => {
     const env = { CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS: '15000' };
 
     const first = spawnServer(tempDir, env);
     servers.push(first);
     sendInitialize(first.child, `file://${tempDir}`, 1);
+    sendStatus(first.child);
     const firstResp = await waitFor(() => findResponse(first.stdout, 1), 10000);
     expect(firstResp.result.serverInfo).toEqual(SERVER_INFO);
 
@@ -318,6 +354,7 @@ describe('Shared MCP daemon (issue #411)', () => {
     const second = spawnServer(tempDir, env);
     servers.push(second);
     sendInitialize(second.child, `file://${tempDir}`, 2);
+    sendStatus(second.child);
     const secondResp = await waitFor(() => findResponse(second.stdout, 2), 10000);
     expect(secondResp.result.serverInfo.name).toBe('codegraph');
     await waitFor(() => second.stderr.some((l) => l.includes('Attached to shared daemon')), 8000);
@@ -339,7 +376,9 @@ describe('Shared MCP daemon (issue #411)', () => {
     const second = spawnServer(tempDir, env);
     servers.push(first, second);
     sendInitialize(first.child, `file://${tempDir}`, 1);
+    sendStatus(first.child);
     sendInitialize(second.child, `file://${tempDir}`, 1);
+    sendStatus(second.child);
     await waitFor(() => findResponse(first.stdout, 1), 10000);
     await waitFor(() => findResponse(second.stdout, 1), 10000);
     await waitFor(() => first.stderr.some((line) => line.includes('Attached to shared daemon')), 8000);
@@ -388,6 +427,7 @@ describe('Shared MCP daemon (issue #411)', () => {
     const server = spawnServer(tempDir, env);
     servers.push(server);
     sendInitialize(server.child, `file://${tempDir}`, 1);
+    sendStatus(server.child);
     await waitFor(() => findResponse(server.stdout, 1), 10000);
     await waitFor(() => server.stderr.some((line) => line.includes('Attached to shared daemon')), 8000);
     await waitFor(() => (readLockPid(realRoot) ?? 0) > 0, 8000);
@@ -432,7 +472,7 @@ describe('Shared MCP daemon (issue #411)', () => {
     // Fire three launchers as close to simultaneously as possible — this is the
     // race window where the old code could end up with two daemons.
     const procs = [spawnServer(tempDir, env), spawnServer(tempDir, env), spawnServer(tempDir, env)];
-    procs.forEach((p, i) => { servers.push(p); sendInitialize(p.child, `file://${tempDir}`, i + 1); });
+    procs.forEach((p, i) => { servers.push(p); sendInitialize(p.child, `file://${tempDir}`, i + 1); sendStatus(p.child); });
 
     // All three get a valid initialize response...
     for (let i = 0; i < procs.length; i++) {
@@ -460,6 +500,7 @@ describe('Shared MCP daemon (issue #411)', () => {
     const first = spawnServer(tempDir, env);
     servers.push(first);
     sendInitialize(first.child, `file://${tempDir}`, 1);
+    sendStatus(first.child);
     await waitFor(() => findResponse(first.stdout, 1), 10000);
     await waitFor(() => (readLockPid(realRoot) ?? 0) > 0, 8000);
     const daemonPid = readLockPid(realRoot)!;
@@ -468,6 +509,7 @@ describe('Shared MCP daemon (issue #411)', () => {
     const second = spawnServer(tempDir, env);
     servers.push(second);
     sendInitialize(second.child, `file://${tempDir}`, 1);
+    sendStatus(second.child);
     await waitFor(() => findResponse(second.stdout, 1), 10000);
     await waitFor(() => second.stderr.some((l) => l.includes('Attached to shared daemon')), 8000);
 
@@ -480,10 +522,9 @@ describe('Shared MCP daemon (issue #411)', () => {
     expect(isAlive(daemonPid)).toBe(true);
 
     // And the second client can still drive a real tool call through it.
-    sendMessage(second.child, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
-    const toolsResp = await waitFor(() => findResponse(second.stdout, 2), 10000);
-    expect(Array.isArray(toolsResp.result.tools)).toBe(true);
-    expect(toolsResp.result.tools.length).toBeGreaterThan(0);
+    sendStatus(second.child, 2);
+    const reply = await waitFor(() => findResponse(second.stdout, 2), 10000);
+    expect(JSON.stringify(reply.result)).toContain('CodeGraph Status');
   }, 45000);
 
   it('CODEGRAPH_NO_DAEMON=1 keeps each process independent (no socket/pidfile)', async () => {
@@ -610,6 +651,7 @@ describe('Shared MCP daemon (issue #411)', () => {
     const server = spawnServer(tempDir, env);
     servers.push(server);
     sendInitialize(server.child, `file://${tempDir}`, 1);
+    sendStatus(server.child);
     const resp = await waitFor(() => findResponse(server.stdout, 1), 10000).catch((e) => {
       throw new Error(`${(e as Error).message}\nstderr:\n${server.stderr.join('\n')}\ndaemon.log:\n${readDaemonLog(realRoot)}`);
     });
@@ -627,13 +669,8 @@ describe('Shared MCP daemon (issue #411)', () => {
     servers.push(first);
     sendInitialize(first.child, `file://${tempDir}`, 1);
     await waitFor(() => findResponse(first.stdout, 1), 10000);
-    await waitFor(() => countListeningLines(realRoot) >= 1, 10000);
-    // Listening precedes engine initialization. Do not kill SQLite while its
-    // initial connection is still being configured for this fixture.
-    sendMessage(first.child, {
-      jsonrpc: '2.0', id: 10, method: 'tools/call',
-      params: { name: 'codegraph_status', arguments: {} },
-    });
+    // Do not kill SQLite while its initial connection is still being configured.
+    sendStatus(first.child, 10);
     const ready = await waitFor(() => findResponse(first.stdout, 10), 10000);
     expect(ready.result?.isError).not.toBe(true);
     expect(JSON.stringify(ready.result)).toContain('CodeGraph Status');
@@ -673,6 +710,7 @@ describe('Shared MCP daemon (issue #411)', () => {
     sendInitialize(second.child, `file://${tempDir}`, 2);
     const response = await waitFor(() => findResponse(second.stdout, 2), 12000);
     expect(response.result.serverInfo.name).toBe('codegraph');
+    sendStatus(second.child, 3);
     await waitFor(
       () => second.stderr.some((line) =>
         line.includes('Attached to shared daemon') || line.includes('Shared daemon unavailable')
@@ -688,12 +726,6 @@ describe('Shared MCP daemon (issue #411)', () => {
     expect(fs.readFileSync(writerPath, 'utf8')).toBe(staleWriterLock);
     expect(isAlive(process.pid)).toBe(true);
 
-    sendMessage(second.child, {
-      jsonrpc: '2.0',
-      id: 3,
-      method: 'tools/call',
-      params: { name: 'codegraph_status', arguments: {} },
-    });
     const toolResponse = await waitFor(() => findResponse(second.stdout, 3), 5000);
     expect(toolResponse.error).toBeUndefined();
     expect(toolResponse.result?.isError).not.toBe(true);
@@ -715,6 +747,7 @@ describe('Shared MCP daemon (issue #411)', () => {
     const response = await waitFor(() => findResponse(server.stdout, 1), 12000);
     expect(response.result.serverInfo.name).toBe('codegraph');
 
+    sendStatus(server.child, 2);
     await waitFor(
       () => server.stderr.some((line) =>
         line.includes('Attached to shared daemon') || line.includes('Shared daemon unavailable')
@@ -729,12 +762,6 @@ describe('Shared MCP daemon (issue #411)', () => {
     expect(countListeningLines(realRoot)).toBe(0);
     expect(isAlive(process.pid)).toBe(true);
 
-    sendMessage(server.child, {
-      jsonrpc: '2.0',
-      id: 2,
-      method: 'tools/call',
-      params: { name: 'codegraph_status', arguments: {} },
-    });
     const toolResponse = await waitFor(() => findResponse(server.stdout, 2), 5000);
     expect(toolResponse).toMatchObject({
       error: { message: expect.stringContaining('live legacy daemon') },
@@ -748,6 +775,7 @@ describe('Shared MCP daemon (issue #411)', () => {
     const server = spawnServer(tempDir);
     servers.push(server);
     sendInitialize(server.child, `file://${tempDir}`, 1);
+    sendStatus(server.child, 2);
     await waitFor(
       () => server.stderr.some((line) => line.includes('Shared daemon unavailable')),
       30000, // The nominal 6s retry loop takes up to 26s on the Windows VM.
@@ -755,12 +783,6 @@ describe('Shared MCP daemon (issue #411)', () => {
       'the proxy to fall back',
     );
 
-    sendMessage(server.child, {
-      jsonrpc: '2.0',
-      id: 2,
-      method: 'tools/call',
-      params: { name: 'codegraph_status', arguments: {} },
-    });
     const toolResponse = await waitFor(() => findResponse(server.stdout, 2), 5000);
     expect(toolResponse).toMatchObject({
       error: { message: expect.stringContaining('daemon lock could not be read') },
@@ -799,17 +821,12 @@ describe('Shared MCP daemon (issue #411)', () => {
       // attach across the version mismatch, serves the session in-process.
       const resp = await waitFor(() => findResponse(server.stdout, 1), 10000);
       expect(resp.result.serverInfo.name).toBe('codegraph');
+      sendStatus(server.child, 2);
       await waitFor(
         () => server.stderr.some((l) => l.includes('serving this session in-process')),
         6000,
       );
 
-      sendMessage(server.child, {
-        jsonrpc: '2.0',
-        id: 2,
-        method: 'tools/call',
-        params: { name: 'codegraph_status', arguments: {} },
-      });
       const toolResponse = await waitFor(() => findResponse(server.stdout, 2), 5000);
       expect(toolResponse.error).toBeUndefined();
       expect(toolResponse.result?.isError).not.toBe(true);
@@ -866,14 +883,9 @@ describe('Shared MCP daemon (issue #411)', () => {
       sendInitialize(server.child, `file://${tempDir}`, 1);
       const resp = await waitFor(() => findResponse(server.stdout, 1), 10000);
       expect(resp.result.serverInfo.name).toBe('codegraph');
+      sendStatus(server.child, 2);
       await waitFor(() => server.stderr.some((l) => l.includes('could not prove it runs as this user')), 10000);
 
-      sendMessage(server.child, {
-        jsonrpc: '2.0',
-        id: 2,
-        method: 'tools/call',
-        params: { name: 'codegraph_status', arguments: {} },
-      });
       const toolResponse = await waitFor(() => findResponse(server.stdout, 2), 5000);
       expect(toolResponse.error).toBeUndefined();
       expect(JSON.stringify(toolResponse.result)).toContain('CodeGraph Status');
@@ -908,14 +920,11 @@ describe('Shared MCP daemon (issue #411)', () => {
     await waitFor(() => findResponse(server.stdout, 1), 10000);
     // initialize is answered locally, and a PID file can belong to a daemon
     // still starting. Establish a real live session before measuring silence.
+    sendStatus(server.child, 2);
     const attached = await waitFor(
       () => server.stderr.find((line) => line.includes('Attached to shared daemon')),
       10000,
     );
-    sendMessage(server.child, {
-      jsonrpc: '2.0', id: 2, method: 'tools/call',
-      params: { name: 'codegraph_status', arguments: {} },
-    });
     const status = await waitFor(() => findResponse(server.stdout, 2), 10000);
     expect(status.error).toBeUndefined();
     expect(status.result?.isError).not.toBe(true);
@@ -938,6 +947,7 @@ describe('Shared MCP daemon (issue #411)', () => {
     const server = spawnServer(tempDir, env);
     servers.push(server);
     sendInitialize(server.child, `file://${tempDir}`, 1);
+    sendStatus(server.child);
     await waitFor(() => findResponse(server.stdout, 1), 10000);
     await waitFor(() => (readLockPid(realRoot) ?? 0) > 0, 8000);
     const daemonPid = readLockPid(realRoot)!;
@@ -959,12 +969,12 @@ describe('Shared MCP daemon (issue #411)', () => {
     servers.push(server);
     sendInitialize(server.child, `file://${tempDir}`, 1);
     await waitFor(() => findResponse(server.stdout, 1), 20000, 25, 'initialize response');
+    sendStatus(server.child, 2);
     await waitFor(() => server.stderr.some((l) => l.includes('Attached to shared daemon')), 8000, 25, 'daemon attach log');
     await waitFor(() => (readLockPid(realRoot) ?? 0) > 0, 8000, 25, 'daemon pidfile');
     const daemonPid = readLockPid(realRoot)!;
 
     // A warm call goes through the daemon.
-    sendMessage(server.child, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'codegraph_status', arguments: {} } });
     try {
       await waitFor(() => findResponse(server.stdout, 2), 30000, 25, 'warm tools/call via daemon');
     } catch (e) {
@@ -1008,8 +1018,8 @@ describe('Shared MCP daemon (issue #411)', () => {
     const proxyPid = a.child.pid!;
     sendInitialize(a.child, `file://${tempDir}`, 1);
     await waitFor(() => findResponse(a.stdout, 1), 20000, 25, 'initialize response');
+    sendStatus(a.child, 2);
     await waitFor(() => a.stderr.some((l) => l.includes('Attached to shared daemon')), 8000, 25, 'first daemon attach');
-    sendMessage(a.child, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'codegraph_status', arguments: {} } });
     await waitFor(() => findResponse(a.stdout, 2), 30000, 25, 'warm tools/call via daemon');
     const firstDaemon = readLockPid(realRoot)!;
 
@@ -1027,6 +1037,8 @@ describe('Shared MCP daemon (issue #411)', () => {
     servers.push(b);
     sendInitialize(b.child, `file://${tempDir}`, 1);
     await waitFor(() => findResponse(b.stdout, 1), 20000, 25, 'second session initialize');
+
+    sendStatus(b.child, 2);
 
     // Keep calling through the handover: every request gets exactly one reply.
     let nextId = 4;
@@ -1064,8 +1076,8 @@ describe('Shared MCP daemon (issue #411)', () => {
       () => b.stderr.some((l) => l.includes('Attached to shared daemon') && l.includes(`(pid ${daemonWriter!.pid},`)),
       30000, 25, 'the second session to attach',
     );
-    sendMessage(b.child, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'codegraph_status', arguments: {} } });
-    const bReply = await waitFor(() => findResponse(b.stdout, 2), 15000, 25, 'second session tools/call');
+    sendStatus(b.child, 3);
+    const bReply = await waitFor(() => findResponse(b.stdout, 3), 15000, 25, 'second session tools/call');
     expect(bReply.error).toBeUndefined();
   }, 90000);
 
@@ -1089,8 +1101,8 @@ describe('Shared MCP daemon (issue #411)', () => {
       });
       servers.push(server);
       sendInitialize(server.child, `file://${tempDir}`, 1);
+      sendStatus(server.child, 2);
       await waitFor(() => server.stderr.some((l) => l.includes('serving this session in-process')), 10000, 25, 'in-process fallback');
-      sendMessage(server.child, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'codegraph_status', arguments: {} } });
       const local = await waitFor(() => findResponse(server.stdout, 2), 10000, 25, 'read-only tools/call');
       expect(local.error).toBeUndefined();
       expect(server.stderr.some((l) => l.includes('Serving reads in-process without auto-sync'))).toBe(true);
