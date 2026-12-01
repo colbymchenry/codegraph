@@ -63,13 +63,14 @@ const CANDIDATES: Language[] = [
   'solidity',
   'erlang',
   'objc',
+  'pascal',
 ];
 
 /**
  * In the kernel but not routed by default (kernel/index.ts says why). They are
  * covered all the same: each one's cases route it explicitly (`routeFor`).
  */
-const OPT_IN: ReadonlySet<Language> = new Set<Language>(['objc']);
+const OPT_IN: ReadonlySet<Language> = new Set<Language>(['objc', 'pascal']);
 
 const EXT: Record<string, string> = {
   typescript: 'ts', tsx: 'tsx', javascript: 'js', jsx: 'jsx', java: 'java', python: 'py',
@@ -82,6 +83,7 @@ const EXT: Record<string, string> = {
   solidity: 'sol',
   erlang: 'erl',
   objc: 'm',
+  pascal: 'pas',
 };
 
 /** A function `f` whose body is a `depth`-deep parenthesized expression. */
@@ -137,6 +139,8 @@ function deepParens(language: Language, depth: number): string {
       return `-module(deep).\nf() -> ${open}1${close}.\n`;
     case 'objc':
       return `int f(void) { return ${open}1${close}; }\n`;
+    case 'pascal':
+      return `procedure f;\nbegin\n  X := ${open}1${close};\nend;\n`;
     default:
       throw new Error(`no deep fixture for ${language}`);
   }
