@@ -129,4 +129,25 @@ fn main() {
     nix.flag_if_supported("-utf-8"); // msvc
     nix.compile("tree-sitter-nix");
     println!("cargo:rerun-if-changed=grammars/nix");
+    // VB.NET grammar — vendored C. govindbanura/tree-sitter-vbnet at
+    // 538b7087bf80e86004531b392fe1186379c0a2b5 with
+    // docs/grammars/tree-sitter-vbnet.patch applied (grammar.js edits + a new
+    // external scanner); upstream checks in no generated sources, so parser.c
+    // is `tree-sitter generate` output from tree-sitter-cli 0.25.10 (the `u`
+    // regex flag needs >= 0.25). Built to wasm with emsdk 4.0.4, these exact
+    // sources reproduce src/extraction/wasm/tree-sitter-vbnet.wasm byte for
+    // byte (sha256 5a8aa2911e28…; docs/grammars/tree-sitter-vbnet.md):
+    //   parser.c  d0c29e9a77416fb24e60c8e7f832d60b0cbbf7f40e375f179b119790b0ff0d78
+    //   scanner.c 51a81d6616e6499bdce1ee58aacd7798b34623a098a3d7d5a89bd1d61c7842a5
+    // parser.c is ~41 MB.
+    let mut vbnet = cc::Build::new();
+    vbnet.include("grammars/vbnet");
+    vbnet.file("grammars/vbnet/parser.c");
+    vbnet.file("grammars/vbnet/scanner.c");
+    vbnet.flag_if_supported("-Wno-unused-parameter");
+    vbnet.flag_if_supported("-Wno-unused-but-set-variable");
+    vbnet.flag_if_supported("-Wno-trigraphs");
+    vbnet.flag_if_supported("-utf-8"); // msvc
+    vbnet.compile("tree-sitter-vbnet");
+    println!("cargo:rerun-if-changed=grammars/vbnet");
 }

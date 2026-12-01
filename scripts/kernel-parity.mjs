@@ -50,6 +50,7 @@ if (paths.length === 0) {
 
 const KERNEL_LANGS = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'java', 'python', 'go', 'c', 'cpp', 'rust', 'csharp', 'ruby', 'php', 'swift', 'kotlin', 'r', 'lua', 'luau', 'scala', 'dart',
   'nix',
+  'vbnet',
 ]);
 const EXTS = new Map([
   ['.ts', 'typescript'], ['.mts', 'typescript'], ['.cts', 'typescript'],
@@ -71,6 +72,7 @@ const EXTS = new Map([
   ['.scala', 'scala'], ['.sc', 'scala'], // R7b batch 4
   ['.dart', 'dart'], // R7b batch 4
   ['.nix', 'nix'], // milestone 1 (all-Rust engine)
+  ['.vb', 'vbnet'],
 ]);
 
 /** Collect candidate files. */

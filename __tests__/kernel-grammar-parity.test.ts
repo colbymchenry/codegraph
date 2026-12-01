@@ -38,6 +38,7 @@ const kernelBuilt = fs.existsSync(KERNEL_PATH);
 // paths (langs.rs mirrors WASM_GRAMMAR_FILES), so the distinct grammars are:
 const GRAMMAR_LANGUAGES: Language[] = ['typescript', 'tsx', 'javascript', 'java', 'python', 'go', 'c', 'cpp', 'rust', 'csharp', 'ruby', 'php', 'swift', 'kotlin', 'r', 'lua', 'luau', 'scala', 'dart',
   'nix',
+  'vbnet',
 ];
 
 describe.skipIf(!kernelBuilt)('kernel↔wasm grammar parity', () => {

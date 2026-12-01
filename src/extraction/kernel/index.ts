@@ -118,6 +118,15 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // byte-identical. Nix error incidence is 0.00% (0 of ~50,000 files across
   // the three) — any deferral on a nix sweep is a walker-bug signal.
   'nix',
+  // Rust-port milestone 1 (2026-11-30): parity swept 0-diff on CompactGUI/
+  // PolicyPlus/PCL/staxrip/SCrawler + roslyn's VB compiler (1,552 clean files,
+  // full objects in order) + full-init dump-diffs byte-identical. The native
+  // grammar is the patched govindbanura revision the shipped wasm rebuilds
+  // byte-identical from. Error incidence 0–13% both-arm grammar reality
+  // (column-0 GoTo labels, `x!Key` dictionary access, unsupported `Default`
+  // members) — SCrawler/PCL sweeps use --max-deferral 0.2; a deferral JUMP is
+  // the bug signal. preParse (the appended final newline) rides the hoist.
+  'vbnet',
 ]);
 
 /**
