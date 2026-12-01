@@ -56,6 +56,12 @@ tree-sitter-r = "=1.2.0"
 # a157bb52… — lua-luau checklist §Grammar prep). ABI 14. Lua itself is
 # vendored C (build.rs) — its v0.4.1 revision is not on crates.io.
 tree-sitter-luau = "=1.2.0"
+# arkts: the crate's src/parser.c, src/scanner.c and common/scanner.h are
+# sha-identical to the npm tree-sitter-arkts 0.2.0 tarball the shipped wasm
+# is the artifact of (bbee17f3… / 07d8c0ab… / da66ef2b…); every table of the
+# native grammar matches the wasm's (arkts checklist §Grammar provenance).
+# Bump crate + wasm together.
+tree-sitter-arkts = "=0.2.0"
 
 # tree-sitter-language: the version-agnostic LanguageFn shim for the vendored
 # grammar C (kotlin, lua, scala, dart, swift — see build.rs).

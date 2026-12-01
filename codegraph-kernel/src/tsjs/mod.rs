@@ -11,6 +11,7 @@
 
 mod extractors;
 mod fnref;
+mod arkts;
 use crate::textutil as util;
 
 use crate::buffers::{
@@ -29,6 +30,9 @@ pub enum Variant {
     Tsx,
     Javascript,
     Jsx,
+    /// ArkTS (`.ets`): TypeScript's walk plus the ArkUI shapes, with the
+    /// TypeScript-only language sets left out (tsjs/arkts.rs).
+    Arkts,
 }
 
 impl Variant {
@@ -38,13 +42,14 @@ impl Variant {
             "tsx" => Some(Variant::Tsx),
             "javascript" => Some(Variant::Javascript),
             "jsx" => Some(Variant::Jsx),
+            "arkts" => Some(Variant::Arkts),
             _ => None,
         }
     }
     /// TS-family (typescript/tsx): type annotations, interfaces, enums,
     /// aliases, visibility. The JS family lacks all of those hooks.
     fn is_ts(self) -> bool {
-        matches!(self, Variant::Typescript | Variant::Tsx)
+        matches!(self, Variant::Typescript | Variant::Tsx | Variant::Arkts)
     }
 }
 
@@ -344,6 +349,9 @@ pub struct Walker<'t> {
     /// The names a later statement exports, read from the source the first
     /// time one is asked for. See `is_exported_later`.
     later_exports: std::cell::OnceCell<HashSet<&'t str>>,
+    /// What ArkTS reads from a node's parent and siblings, recorded by one
+    /// pass over the tree (tsjs/arkts.rs). None for the other variants.
+    arkts: Option<arkts::ArktsTree<'t>>,
 }
 
 const MAX_VALUE_REF_NODES: usize = 20_000;
@@ -399,7 +407,14 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
         scope_declarations: HashMap::new(),
         exported_member_fn: None,
         later_exports: std::cell::OnceCell::new(),
+        arkts: None,
     };
+    // ArkTS is not one of TS_JS_CHAIN_LANGUAGES: it owns no object literals
+    // (ownsObjectLiterals), and its parents and siblings are read up front.
+    if variant == Variant::Arkts {
+        w.owns_objects = false;
+        w.arkts = Some(arkts::ArktsTree::read(tree.root_node(), source));
+    }
 
     // File node (TreeSitterExtractor.extract): id `file:<path>`, endLine =
     // newline count + 1, isExported explicitly false.
@@ -573,6 +588,8 @@ impl<'t> Walker<'t> {
         let id_ref = self.arena.put(&id);
         let doc_ref = opt_str(&mut self.arena, extra.docstring.as_deref());
         let sig_ref = opt_str(&mut self.arena, extra.signature.as_deref());
+        // ArkTS's extractModifiers: the node's decorator names (NONE elsewhere).
+        let decorators_ref = self.arkts_decorators(node);
         let row = self.tables.push_node(&NodeRow {
             kind: node_kind_index(kind).unwrap(),
             visibility: extra.visibility.unwrap_or(0),
@@ -586,7 +603,7 @@ impl<'t> Walker<'t> {
             id: id_ref,
             docstring: doc_ref,
             signature: sig_ref,
-            decorators: NONE_STR,
+            decorators: decorators_ref,
             type_parameters: NONE_STR,
             return_type: NONE_STR,
             extra_json: NONE_STR,
@@ -738,6 +755,10 @@ impl<'t> Walker<'t> {
     // --- function-as-value refs (#756) -----------------------------------------
 
     fn maybe_capture_fn_refs(&mut self, node: Node<'t>) {
+        // FN_REF_SPECS has no ArkTS entry: nothing is captured.
+        if self.variant == Variant::Arkts {
+            return;
+        }
         let Some(mode) = fnref::dispatch(node.kind()) else { return };
         if self.stack.is_empty() {
             return;
@@ -857,6 +878,10 @@ impl<'t> Walker<'t> {
         } else if self.variant.is_ts() && kind == "interface_declaration" {
             self.extract_interface(node);
             skip_children = true;
+        } else if self.variant == Variant::Arkts && kind == "struct_declaration" {
+            // arktsExtractor.structTypes, after the interface arm (dispatchNode).
+            self.extract_struct(node);
+            skip_children = true;
         } else if self.variant.is_ts() && kind == "enum_declaration" {
             self.extract_enum(node);
             skip_children = true;
@@ -882,6 +907,9 @@ impl<'t> Walker<'t> {
             // function members (#3393).
             skip_children = true;
         } else if kind == "call_expression" {
+            self.extract_call(node);
+        } else if self.variant == Variant::Arkts && matches!(kind, "arkui_component_expression" | "leading_dot_expression") {
+            // arktsExtractor.callTypes: the build() DSL's call shapes.
             self.extract_call(node);
         } else if kind == "new_expression" {
             self.extract_instantiation(node);
@@ -936,6 +964,10 @@ impl<'t> Walker<'t> {
         } else if kind == "new_expression" {
             self.extract_instantiation(node);
         }
+        // arktsExtractor.callTypes: the build() DSL's call shapes.
+        if self.variant == Variant::Arkts && matches!(kind, "arkui_component_expression" | "leading_dot_expression") {
+            self.extract_call(node);
+        }
 
         // Local variable type annotations (TS family only).
         if self.variant.is_ts() && kind == "variable_declarator" {
@@ -988,6 +1020,11 @@ impl<'t> Walker<'t> {
             self.extract_class(node);
             return;
         }
+        // arktsExtractor.structTypes (visitFunctionBody: after the class arm).
+        if self.variant == Variant::Arkts && kind == "struct_declaration" {
+            self.extract_struct(node);
+            return;
+        }
         if self.variant.is_ts() && kind == "enum_declaration" {
             self.extract_enum(node);
             return;
@@ -1008,6 +1045,10 @@ impl<'t> Walker<'t> {
     /// `variable_declarator` with a plain identifier name —
     /// `const NAME = () => {…}` / `= function () {…}`.
     fn declarator_bound_function(&self, node: Node<'t>) -> bool {
+        // JS-family only (declaratorBoundFunction): never ArkTS.
+        if self.variant == Variant::Arkts {
+            return false;
+        }
         if !matches!(node.kind(), "arrow_function" | "function_expression") {
             return false;
         }
@@ -1031,6 +1072,10 @@ impl<'t> Walker<'t> {
     /// must be the call's FIRST argument and the call's value must be bound
     /// directly by a `variable_declarator`.
     fn react_hook_bound_name(&self, node: Node<'t>) -> Option<String> {
+        // JS-family only (reactHookBoundName): never ArkTS.
+        if self.variant == Variant::Arkts {
+            return None;
+        }
         if !matches!(node.kind(), "arrow_function" | "function_expression") {
             return None;
         }
@@ -1082,6 +1127,10 @@ impl<'t> Walker<'t> {
     ///
     /// Mirrors TreeSitterExtractor's curriedWrapperBoundName.
     fn curried_wrapper_bound_name(&self, node: Node<'t>) -> Option<String> {
+        // JS-family only (curriedWrapperBoundName): never ArkTS.
+        if self.variant == Variant::Arkts {
+            return None;
+        }
         if !matches!(
             node.kind(),
             "arrow_function" | "function_expression" | "generator_function"

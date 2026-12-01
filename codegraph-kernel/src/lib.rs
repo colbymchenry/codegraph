@@ -267,6 +267,7 @@ pub fn extract_file(
         "nix" => nix::extract(&file_path, &content),
         "vbnet" => vbnet::extract(&file_path, &content),
         "terraform" => terraform::extract(&file_path, &content),
+        "arkts" => tsjs::extract(&file_path, &content, &language),
         _ => tsjs::extract(&file_path, &content, &language),
     }))
     .map_err(Error::from_reason)?;

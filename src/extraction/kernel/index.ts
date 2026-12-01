@@ -134,6 +134,14 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // ~0% (the only deferrals are opentofu's deliberately invalid testdata,
   // both-arm): any deferral on an ordinary module sweep is a walker-bug signal.
   'terraform',
+  // Rust-port milestone 1 (2026-11-30): a dialect of the TS/JS walker (the
+  // reference is TypeScript's extractor plus the ArkUI shapes). Parity swept
+  // 0-diff on HarmoneyOpenEye / CoolMallArkTS / the OpenHarmony samples
+  // monorepo + full-init dump-diffs byte-identical; the native grammar is
+  // crate tree-sitter-arkts =0.2.0, every table identical to the shipped
+  // wasm. Error incidence 0-0.3% both-arm: a deferral JUMP is the bug
+  // signal. preParse (TypeScript's, offset-preserving) rides the hoist.
+  'arkts',
 ]);
 
 /**
