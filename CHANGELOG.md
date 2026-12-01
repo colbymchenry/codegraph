@@ -86,6 +86,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Indexing a project that ships a large compiled JavaScript bundle, such as a Flutter web build, no longer takes minutes.
 - Opening an indexed workspace no longer starts the shared CodeGraph daemon just to list tools. The first tool use starts or connects to the daemon instead. (#3250)
 
+
 ## [1.6.7] - 2026-11-30
 
 ### Highlights
