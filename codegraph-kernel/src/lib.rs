@@ -246,7 +246,10 @@ pub fn extract_file(
     // instead of a SIGSEGV that kills the entire indexer process. And its
     // parse is cancelled past `parse_budget_ms` (parse_budget.rs, #3274), a
     // `timeout:` error, instead of a thread that spins until the process dies.
-    let out = parse_budget::with_budget(parse_budget_ms, || stack::run_guarded(|| match language.as_str() {
+    // The same guard holds the arena to a budget set by the source's length
+    // (stack.rs): a long nested chain whose callee names grow with the square
+    // of its depth defers instead of asking for more memory than there is.
+    let out = parse_budget::with_budget(parse_budget_ms, || stack::run_guarded(content.len(), || match language.as_str() {
         "java" => java::extract(&file_path, &content),
         "python" => python::extract(&file_path, &content),
         "go" => go::extract(&file_path, &content),

@@ -29,6 +29,18 @@
 //! `resourceLimits.stackSizeMb` alike. Where the bounds are unavailable the
 //! guard falls back to a fixed descent budget measured from the entry stack
 //! pointer. Hot path: one thread-local load and one compare.
+//!
+//! The same guard holds each extraction's string arena to a budget
+//! (`arena_budget_for`): a chain nested D levels deep stores the rest of the
+//! chain as a callee name at every level in several walkers, so its arena
+//! grows with D squared, and a 2 MB file asked for tens of gigabytes — an
+//! allocation failure, which is not a panic and aborts the process.
+//! `run_guarded` arms the budget for the thread, `Arena::put` checks it before
+//! copying, and a string past it trips the guard by setting the stack
+//! threshold above every stack pointer: the walkers unwind through the
+//! `stack_guard!()` they already start with, with no second check on the hot
+//! path, and the file defers. Every piece of this is per thread and reset at
+//! the start of each extraction, so extractions may run on many threads.
 
 use std::cell::Cell;
 
@@ -42,15 +54,30 @@ const RED_ZONE: usize = 256 * 1024;
 /// on anything from Node's 4 MiB worker default upwards.
 const FALLBACK_BUDGET: usize = 1024 * 1024;
 
+/// The arena budget of one extraction (see `arena_budget_for`): a fixed
+/// allowance, plus so many arena bytes per source byte, never past the cap.
+pub const ARENA_BUDGET_BASE: usize = 64 << 20;
+pub const ARENA_BUDGET_PER_SOURCE_BYTE: usize = 32;
+/// Under 4 GiB, so an arena offset (a `u32`) can never wrap.
+pub const ARENA_BUDGET_CAP: usize = 3 << 30;
+
 thread_local! {
     /// Lowest stack-pointer value the walker may reach before the guard
-    /// trips. `0` = not computed yet for this thread.
+    /// trips. `0` = not computed yet for this thread. `usize::MAX` once the
+    /// arena budget is passed: every stack pointer is below it, so the
+    /// guard's one compare unwinds the walk with no second check.
     static THRESHOLD: Cell<usize> = const { Cell::new(0) };
-    /// `true` when the thread's threshold came from real OS bounds (fixed
-    /// for the thread's lifetime) rather than the per-call fallback budget.
-    static THRESHOLD_IS_OS: Cell<bool> = const { Cell::new(false) };
+    /// The threshold from the thread's real OS bounds, fixed for its
+    /// lifetime; `0` while not computed, or where the OS can't say (the
+    /// per-call fallback budget is used then).
+    static OS_THRESHOLD: Cell<usize> = const { Cell::new(0) };
     /// Latched by `exhausted()`; read by `run_guarded` after the walk.
     static OVERFLOWED: Cell<bool> = const { Cell::new(false) };
+    /// The arena budget of the extraction running on this thread, read once
+    /// when its `Arena` is made. Outside `run_guarded`, the cap.
+    static ARENA_LIMIT: Cell<usize> = const { Cell::new(ARENA_BUDGET_CAP) };
+    /// Latched by `pass_arena_budget()`; read by `run_guarded` after the walk.
+    static ARENA_PASSED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Approximate current stack pointer: the address of a local. Stacks grow
@@ -123,22 +150,59 @@ fn os_stack_low() -> Option<usize> {
 /// Arm the guard for one extraction on the calling thread: clear the latch
 /// and (re)compute the threshold. OS bounds are computed once per thread;
 /// the fallback budget is re-anchored at every call's entry stack pointer.
+/// The threshold is written at every call, so a budget passed in the last
+/// extraction (which set it to `usize::MAX`) never outlives it.
 pub fn begin() {
     OVERFLOWED.with(|o| o.set(false));
-    let cached = THRESHOLD.with(|t| t.get());
-    if cached != 0 && THRESHOLD_IS_OS.with(|f| f.get()) {
+    let os = OS_THRESHOLD.with(|t| t.get());
+    if os != 0 {
+        THRESHOLD.with(|t| t.set(os));
         return;
     }
     match os_stack_low() {
         Some(low) => {
-            THRESHOLD.with(|t| t.set(low.saturating_add(RED_ZONE)));
-            THRESHOLD_IS_OS.with(|f| f.set(true));
+            let threshold = low.saturating_add(RED_ZONE);
+            OS_THRESHOLD.with(|t| t.set(threshold));
+            THRESHOLD.with(|t| t.set(threshold));
         }
         None => {
             THRESHOLD.with(|t| t.set(current_sp().saturating_sub(FALLBACK_BUDGET).max(1)));
-            THRESHOLD_IS_OS.with(|f| f.set(false));
         }
     }
+}
+
+/// The arena budget of one extraction: 64 MiB, plus 32 bytes per byte of
+/// source, capped at 3 GiB. A callee name is the text of a subtree, so a
+/// chain nested D levels deep (`f()()()…`, `a.b().c().d()…`) stores the rest
+/// of the chain at every level and its arena grows with D squared; the budget
+/// turns that into a deferral where it would otherwise end in an allocation
+/// failure, which aborts the process. Real code stays far below it.
+pub fn arena_budget_for(source_len: usize) -> usize {
+    ARENA_BUDGET_BASE
+        .saturating_add(source_len.saturating_mul(ARENA_BUDGET_PER_SOURCE_BYTE))
+        .min(ARENA_BUDGET_CAP)
+}
+
+/// The arena budget of the extraction running on this thread. Read by
+/// `Arena::default()`, once per extraction, so `Arena::put` checks a field of
+/// its own and never a thread-local.
+pub fn arena_limit() -> usize {
+    ARENA_LIMIT.with(|l| l.get())
+}
+
+/// Called by `Arena::put` when a string would take the arena past its budget:
+/// latch it, and set the stack threshold above every stack pointer, so the
+/// next `stack_guard!()` in any walker returns at once and the walk unwinds as
+/// it does on a stack overflow. `begin()` restores the threshold.
+#[cold]
+pub fn pass_arena_budget() {
+    ARENA_PASSED.with(|p| p.set(true));
+    THRESHOLD.with(|t| t.set(usize::MAX));
+}
+
+/// Whether the arena budget was passed since the last `run_guarded` began.
+pub fn arena_budget_passed() -> bool {
+    ARENA_PASSED.with(|p| p.get())
 }
 
 /// `true` once the walker has descended to within `RED_ZONE` of the stack
@@ -165,12 +229,37 @@ pub fn overflowed() -> bool {
     OVERFLOWED.with(|o| o.get())
 }
 
-/// Run one extraction under the guard. A walk that tripped the guard returns
-/// a `defer:` error — the TS side's routine "take the wasm path" signal —
+/// Run one extraction of a `source_len`-byte source under the guard and the
+/// arena budget (`arena_budget_for`). A walk that tripped either returns a
+/// `defer:` error — the TS side's routine "take the wasm path" signal —
 /// regardless of what the truncated walk produced.
-pub fn run_guarded<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+pub fn run_guarded<T>(source_len: usize, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    run_guarded_with_arena_budget(arena_budget_for(source_len), f)
+}
+
+/// `run_guarded` with the arena budget given. Both latches are reset when it
+/// begins, the budget is armed for this thread while `f` runs, and the
+/// thread is left with the cap and its real stack threshold afterwards, so a
+/// direct walker call later on the same thread (a unit test) is not cut short
+/// by this run's budget.
+pub fn run_guarded_with_arena_budget<T>(
+    arena_budget: usize,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
     begin();
+    ARENA_PASSED.with(|p| p.set(false));
+    ARENA_LIMIT.with(|l| l.set(arena_budget.min(ARENA_BUDGET_CAP)));
     let out = f();
+    ARENA_LIMIT.with(|l| l.set(ARENA_BUDGET_CAP));
+    if arena_budget_passed() {
+        // The threshold was set above every stack pointer; `begin()` puts
+        // the real one back (and leaves the overflow latch cleared).
+        begin();
+        return Err(
+            "defer: the walk passed its arena budget (a long nested chain) — wasm recovery handles it"
+                .to_string(),
+        );
+    }
     if overflowed() {
         return Err(
             "defer: nesting too deep for the native walker — wasm recovery handles it".to_string(),
@@ -230,7 +319,7 @@ mod tests {
     #[test]
     fn deep_braces_c_defer_instead_of_crashing() {
         let src = format!("void foo(void) {{\n{}{}\n}}\n", "{".repeat(DEPTH), "}".repeat(DEPTH));
-        let r = on_small_stack(move || run_guarded(|| crate::ccpp::extract("deep.c", &src, "c")));
+        let r = on_small_stack(move || run_guarded(src.len(), || crate::ccpp::extract("deep.c", &src, "c")));
         let err = r.err().expect("deep nesting must defer");
         assert!(err.starts_with("defer:"), "unexpected error: {err}");
     }
@@ -246,7 +335,7 @@ mod tests {
             ("deep.py", |s| crate::python::extract("deep.py", s), nested_parens("def f():\n    return ", "\n")),
         ];
         for (name, extract, src) in cases {
-            let r = on_small_stack(move || run_guarded(|| extract(&src)));
+            let r = on_small_stack(move || run_guarded(src.len(), || extract(&src)));
             let err = r.err().unwrap_or_else(|| panic!("{name}: deep nesting must defer"));
             assert!(err.starts_with("defer:"), "{name}: unexpected error: {err}");
         }
@@ -255,7 +344,7 @@ mod tests {
     #[test]
     fn normal_files_are_untouched_by_the_guard() {
         let src = "int add(int a, int b) { return a + b; }\nint main(void) { return add(1, 2); }\n";
-        let r = on_small_stack(move || run_guarded(|| crate::ccpp::extract("ok.c", src, "c")));
+        let r = on_small_stack(move || run_guarded(src.len(), || crate::ccpp::extract("ok.c", src, "c")));
         assert!(r.is_ok(), "a shallow file must not defer: {:?}", r.err());
         assert!(!overflowed());
     }
@@ -264,10 +353,170 @@ mod tests {
     fn latch_resets_between_runs() {
         let deep = format!("void foo(void) {{\n{}{}\n}}\n", "{".repeat(DEPTH), "}".repeat(DEPTH));
         on_small_stack(move || {
-            assert!(run_guarded(|| crate::ccpp::extract("deep.c", &deep, "c")).is_err());
+            assert!(run_guarded(deep.len(), || crate::ccpp::extract("deep.c", &deep, "c")).is_err());
             // The latch from the deep file must not poison the next, shallow one.
-            let ok = run_guarded(|| crate::ccpp::extract("ok.c", "int x;\n", "c"));
+            let ok = run_guarded(7, || crate::ccpp::extract("ok.c", "int x;\n", "c"));
             assert!(ok.is_ok(), "latch leaked into the next run: {:?}", ok.err());
         });
+    }
+
+    // --- the arena budget -----------------------------------------------------
+
+    /// Node's worker default, the stack every production extraction runs on.
+    const WORKER_STACK: usize = 4 << 20;
+    const ARENA_DEFER: &str = "defer: the walk passed its arena budget";
+    const NESTING_DEFER: &str = "defer: nesting too deep";
+
+    fn on_worker_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(WORKER_STACK)
+            .spawn(f)
+            .expect("spawn")
+            .join()
+            .expect("walker thread panicked")
+    }
+
+    /// `prefix` + `unit` × n + `suffix`, `bytes` long or a little under.
+    fn chain(prefix: &str, unit: &str, suffix: &str, bytes: usize) -> String {
+        let n = (bytes - prefix.len() - suffix.len()) / unit.len();
+        format!("{prefix}{}{suffix}", unit.repeat(n))
+    }
+
+    /// The chains the walkers store as one callee name per level, 100 KB
+    /// each. Without the budget each asks for gigabytes (measured on the base
+    /// kernel in a 4 MiB worker: a peak of 1.5 to 3 GB before the stack guard
+    /// stopped the walk; at 2 MB, past 4 GB in two seconds).
+    fn quadratic_chains() -> Vec<(&'static str, Extract, String)> {
+        const KB100: usize = 100_000;
+        vec![
+            ("python f()()…", |s| crate::python::extract("x.py", s), chain("def g():\n    return f", "()", "\n", KB100)),
+            ("lua f()()…", |s| crate::lua::extract("x.lua", s, "lua"), chain("function g()\n  return f", "()", "\nend\n", KB100)),
+            ("lua a:b():b()…", |s| crate::lua::extract("x.lua", s, "lua"), chain("function g()\n  return a", ":b()", "\nend\n", KB100)),
+            ("java a.b().b()…", |s| crate::java::extract("X.java", s), chain("class X { void m() { a", ".b()", "; } }\n", KB100)),
+            ("r f()()…", |s| crate::rlang::extract("x.R", s), chain("x <- f", "()", "\n", KB100)),
+            ("scala f()()…", |s| crate::scala::extract("x.scala", s), chain("object O { val x = f", "()", " }\n", KB100)),
+        ]
+    }
+
+    /// Small files of the same languages, and their arenas with no budget.
+    fn normal_files() -> Vec<(&'static str, Extract, &'static str)> {
+        vec![
+            ("python", |s| crate::python::extract("ok.py", s), "def f(a):\n    return g(a).h()\n"),
+            ("lua", |s| crate::lua::extract("ok.lua", s, "lua"), "function f(a)\n  return g(a):h()\nend\n"),
+            ("java", |s| crate::java::extract("Ok.java", s), "class Ok { int f(int a) { return g(a).h(); } }\n"),
+            ("typescript", |s| crate::tsjs::extract("ok.ts", s, "typescript"), "export function f(a: number) { return g(a).h(); }\n"),
+        ]
+    }
+
+    #[test]
+    fn quadratic_chains_defer_on_the_arena_budget() {
+        for (name, extract, src) in quadratic_chains() {
+            let r = on_worker_stack(move || {
+                let r = run_guarded(src.len(), || extract(&src));
+                (r.err(), arena_budget_passed())
+            });
+            let err = r.0.unwrap_or_else(|| panic!("{name}: a chain past the budget must defer"));
+            assert!(err.starts_with(ARENA_DEFER), "{name}: unexpected error: {err}");
+            assert!(r.1, "{name}: the budget latch must be set");
+        }
+    }
+
+    /// TypeScript stores a call chain only while it is a dotted name, so its
+    /// arena grows with the square of a chain's depth on nested named
+    /// functions instead (each signature holds the rest), and that shape is
+    /// slow to build past the real budget in the TS walker itself. The same
+    /// path is shown with a budget below what the file needs.
+    #[test]
+    fn typescript_defers_on_a_budget_it_passes() {
+        // `function a(p = function a(p = … 0){}){}`: 60 levels.
+        let src = format!("const z = {}0{};\n", "function a(p = ".repeat(60), "){}".repeat(60));
+        let full = on_worker_stack({
+            let src = src.clone();
+            move || run_guarded(src.len(), || crate::tsjs::extract("x.ts", &src, "typescript"))
+        })
+        .expect("under the real budget the file extracts");
+        assert!(full.arena.len() > 16 * 1024, "the file needs {} arena bytes", full.arena.len());
+        let r = on_worker_stack(move || {
+            run_guarded_with_arena_budget(16 * 1024, || crate::tsjs::extract("x.ts", &src, "typescript")).err()
+        });
+        let err = r.expect("past its budget the file must defer");
+        assert!(err.starts_with(ARENA_DEFER), "unexpected error: {err}");
+    }
+
+    /// A file far under the budget gives byte for byte what the walker gives
+    /// with no budget armed at all.
+    #[test]
+    fn normal_files_are_untouched_by_the_arena_budget() {
+        for (name, extract, src) in normal_files() {
+            let (guarded, passed, direct) = on_worker_stack(move || {
+                let guarded = run_guarded(src.len(), || extract(src)).expect("a normal file extracts");
+                let passed = arena_budget_passed();
+                let direct = extract(src).expect("a normal file extracts");
+                (guarded, passed, direct)
+            });
+            assert!(!passed, "{name}: the budget latch must stay clear");
+            assert_eq!(guarded.arena, direct.arena, "{name}: arena");
+            assert_eq!(guarded.nodes, direct.nodes, "{name}: nodes");
+            assert_eq!(guarded.edges, direct.edges, "{name}: edges");
+            assert_eq!(guarded.refs, direct.refs, "{name}: refs");
+        }
+    }
+
+    /// After a file passes its budget, the next file on the thread extracts
+    /// normally, the stack guard is back at its real threshold (a deep file
+    /// still defers for nesting, not for the arena), and a direct walker call
+    /// outside `run_guarded` is not cut short.
+    #[test]
+    fn arena_latch_resets_between_runs() {
+        let (python, _, deep_chain) = quadratic_chains().into_iter().next().unwrap();
+        let deep = format!("void foo(void) {{\n{}{}\n}}\n", "{".repeat(DEPTH), "}".repeat(DEPTH));
+        on_worker_stack(move || {
+            let r = run_guarded(deep_chain.len(), || crate::python::extract("x.py", &deep_chain));
+            assert!(r.err().is_some_and(|e| e.starts_with(ARENA_DEFER)), "{python}: must defer");
+            assert!(!exhausted(), "the threshold must not outlive the run");
+            assert_eq!(arena_limit(), ARENA_BUDGET_CAP, "the budget must not outlive the run");
+            for (name, extract, src) in normal_files() {
+                let ok = run_guarded(src.len(), || extract(src));
+                assert!(ok.is_ok(), "{name}: the latch leaked into the next run: {:?}", ok.err());
+                assert!(!arena_budget_passed(), "{name}: the latch must be clear");
+            }
+            assert!(crate::python::extract("ok.py", "def f():\n    return g()\n").is_ok());
+            let r = run_guarded(deep.len(), || crate::ccpp::extract("deep.c", &deep, "c"));
+            assert!(r.err().is_some_and(|e| e.starts_with(NESTING_DEFER)), "deep nesting must still defer as nesting");
+        });
+    }
+
+    /// `Arena::put` checks before it copies: past the budget it copies
+    /// nothing, returns an empty reference at the current end, and trips the
+    /// guard; `put_list` checks the joined length before it joins.
+    #[test]
+    fn arena_put_stops_at_the_budget() {
+        on_worker_stack(|| {
+            let r: Result<(), String> = run_guarded_with_arena_budget(10, || {
+                let mut a = crate::buffers::Arena::default();
+                assert_eq!(a.put("12345678"), (0, 8));
+                assert!(!exhausted());
+                assert_eq!(a.put("abc"), (8, 0), "past the budget: an empty reference");
+                assert_eq!(a.len(), 8, "nothing copied");
+                assert!(arena_budget_passed());
+                assert!(exhausted(), "the guard unwinds every walker from here");
+                assert_eq!(a.put_list(&["a".to_string(), "b".to_string()]), (8, 0));
+                assert_eq!(a.put("xy"), (8, 2), "a string that fits still fits");
+                assert_eq!(a.into_vec(), b"12345678xy");
+                Ok(())
+            });
+            assert!(r.err().is_some_and(|e| e.starts_with(ARENA_DEFER)));
+            let mut a = crate::buffers::Arena::default();
+            assert_eq!(a.put_list(&["a".to_string(), "b".to_string()]), (0, 3));
+        });
+    }
+
+    #[test]
+    fn arena_budget_formula() {
+        assert_eq!(arena_budget_for(0), 64 << 20);
+        assert_eq!(arena_budget_for(1_000_000), (64 << 20) + 32_000_000);
+        assert_eq!(arena_budget_for(usize::MAX), 3 << 30);
+        assert_eq!(arena_budget_for(100 << 20), 3 << 30);
+        assert!(ARENA_BUDGET_CAP < u32::MAX as usize);
     }
 }
