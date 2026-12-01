@@ -55,6 +55,7 @@ mod python;
 mod tsjs;
 mod nix;
 mod vbnet;
+mod terraform;
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -262,6 +263,7 @@ pub fn extract_file(
         "dart" => dart::extract(&file_path, &content),
         "nix" => nix::extract(&file_path, &content),
         "vbnet" => vbnet::extract(&file_path, &content),
+        "terraform" => terraform::extract(&file_path, &content),
         _ => tsjs::extract(&file_path, &content, &language),
     }))
     .map_err(Error::from_reason)?;

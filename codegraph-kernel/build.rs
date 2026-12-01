@@ -150,4 +150,29 @@ fn main() {
     vbnet.flag_if_supported("-utf-8"); // msvc
     vbnet.compile("tree-sitter-vbnet");
     println!("cargo:rerun-if-changed=grammars/vbnet");
+    // Terraform grammar — vendored C (sixth vendored-grammar-C language): the
+    // terraform dialect of tree-sitter-grammars/tree-sitter-hcl v1.2.0 (tag
+    // fad991865fee927dd1de5e172fb3f08ac674d914). The shipped wasm is the npm
+    // 1.2.0 tarball's tree-sitter-terraform.wasm, which upstream's release
+    // built from the dialect regenerated at ABI 14; crates.io carries only
+    // tree-sitter-hcl 1.1.0, HCL alone. parser.c is the tag's
+    // dialects/terraform/grammar.js regenerated the same way
+    // (tree-sitter-cli 0.25.10 `generate --abi 14`) — its tables are
+    // identical to the tag's checked-in ABI-15 parser.c (176fe15a6cf1b395…);
+    // scanner.c and tree_sitter/ are the tag's, unchanged (terraform
+    // checklist §Grammar prep):
+    //   parser.c  6382ff71a14a444556ba1384a79c9d44bb5b7cb3e9194e9479dd1ed41d215c51
+    //   scanner.c 78490613b129dd9eb8de7ddc79a676479a9c35600790b4efa1523bc0cf25b956
+    // The scanner is C. Flags crib the tag's bindings/rust/build.rs (c11).
+    let mut terraform = cc::Build::new();
+    terraform.std("c11");
+    terraform.include("grammars/terraform");
+    terraform.file("grammars/terraform/parser.c");
+    terraform.file("grammars/terraform/scanner.c");
+    terraform.flag_if_supported("-Wno-unused-parameter");
+    terraform.flag_if_supported("-Wno-unused-but-set-variable");
+    terraform.flag_if_supported("-Wno-trigraphs");
+    terraform.flag_if_supported("-utf-8"); // msvc
+    terraform.compile("tree-sitter-terraform");
+    println!("cargo:rerun-if-changed=grammars/terraform");
 }

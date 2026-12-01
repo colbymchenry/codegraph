@@ -127,6 +127,13 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // members) — SCrawler/PCL sweeps use --max-deferral 0.2; a deferral JUMP is
   // the bug signal. preParse (the appended final newline) rides the hoist.
   'vbnet',
+  // Milestone 1 (2026-11-30): parity swept 0-diff on terraform-aws-vpc /
+  // terraform-google-kubernetes-engine / cloudposse terraform-aws-components
+  // + terraform-aws-eks and opentofu's .tf/.tfvars/.tofu files (4,004 clean
+  // files byte-parity of 4,007) + full-init dump-diffs byte-identical ×4. Error incidence is
+  // ~0% (the only deferrals are opentofu's deliberately invalid testdata,
+  // both-arm): any deferral on an ordinary module sweep is a walker-bug signal.
+  'terraform',
 ]);
 
 /**

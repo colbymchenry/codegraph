@@ -57,6 +57,7 @@ const CANDIDATES: Language[] = [
   'rust', 'csharp', 'ruby', 'php', 'swift', 'kotlin', 'r', 'lua', 'luau', 'scala', 'dart',
   'nix',
   'vbnet',
+  'terraform',
 ];
 
 const EXT: Record<string, string> = {
@@ -65,6 +66,7 @@ const EXT: Record<string, string> = {
   swift: 'swift', kotlin: 'kt', r: 'R', lua: 'lua', luau: 'luau', scala: 'scala', dart: 'dart',
   nix: 'nix',
   vbnet: 'vb',
+  terraform: 'tf',
 };
 
 /** A function `f` whose body is a `depth`-deep parenthesized expression. */
@@ -108,6 +110,10 @@ function deepParens(language: Language, depth: number): string {
       return `{\n  f = x: ${open}1${close};\n}\n`;
     case 'vbnet':
       return `Class A\n  Function f() As Integer\n    Return ${open}1${close}\n  End Function\nEnd Class\n`;
+    case 'terraform':
+      // A local holds one expression (read breadth-first, no recursion); an
+      // unrecognized block holds another, which the walker recurses into.
+      return `locals {\n  f = ${open}1${close}\n}\n\nwrapper {\n  g = ${open}1${close}\n}\n`;
     default:
       throw new Error(`no deep fixture for ${language}`);
   }
@@ -155,7 +161,8 @@ describe.skipIf(!kernelBuilt || process.env.CODEGRAPH_KERNEL === '0')('kernel de
       // big enough for the walk), or the wasm fallback's partial result with
       // its parse_error. A native overflow would have killed this process.
       const result = extractFromSource(file, source, language);
-      const fn = result.nodes.find((n) => n.name === 'f' && (n.kind === 'function' || n.kind === 'method'));
+      // Terraform declares no functions: its `f` is a local (`constant`).
+      const fn = result.nodes.find((n) => n.name === 'f' && (n.kind === 'function' || n.kind === 'method' || (language === 'terraform' && n.kind === 'constant')));
       // R's wasm walker mints `f <- function()` only after walking the
       // assignment's value, so its partial result for a file this deep holds
       // just the file node — the same shape main's wasm-only path produces
