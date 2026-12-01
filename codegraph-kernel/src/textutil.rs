@@ -200,10 +200,11 @@ pub fn col16(_src: &str, starts: &LineStarts, row: usize, byte_pos: usize) -> u3
     (byte_pos - ls - (starts.spare_before(byte_pos) - starts.spare_before(ls))) as u32
 }
 
-/// JS `String.prototype.slice(0, n)` in UTF-16 units, without splitting a
-/// surrogate pair (when the cut would split one, we stop one code unit short —
-/// a lone surrogate isn't representable in Rust and never round-trips through
-/// SQLite anyway). Returns (sliced, was_truncated_at_or_beyond_n).
+/// A cut to `n` UTF-16 units that never splits a surrogate pair: when the cut
+/// would split one, it stops one unit short. That is the reference's
+/// `sliceUnits` (tree-sitter-helpers.ts) exactly. A bare JS `.slice(0, n)`
+/// keeps the lone half instead, which the database stores as U+FFFD: port
+/// that with `slice_utf16_stored`. Returns (sliced, was_truncated_at_or_beyond_n).
 pub fn slice_utf16(s: &str, n: usize) -> (String, bool) {
     let mut used = 0usize;
     let mut out = String::new();
@@ -222,6 +223,66 @@ pub fn slice_utf16(s: &str, n: usize) -> (String, bool) {
     }
     (out, false)
 }
+
+/// JS `.slice(0, n)` in UTF-16 units as the database stores it. Where the cut
+/// falls inside a surrogate pair, the JS string ends in the lone high
+/// surrogate, which no Rust string (and no UTF-8 arena) can hold and which
+/// node:sqlite stores as U+FFFD (EF BF BD); so this is `slice_utf16` plus
+/// U+FFFD in that one case, and the stored row is the reference's. (The
+/// decoded result still differs in that unit, U+FFFD against a lone U+D83D:
+/// only the stored bytes can be made equal.)
+///
+/// Only for a reference that cuts with a bare `.slice(0, n)` or
+/// `.substring(0, n)`. One that cuts with `sliceUnits`
+/// (tree-sitter-helpers.ts), as `init_signature` ports, stops a unit short
+/// itself, and `slice_utf16` is its port. No walker in the crate cuts that way
+/// yet: Erlang's and Solidity's references do (erlang.ts, solidity.ts).
+#[allow(dead_code)]
+pub fn slice_utf16_stored(s: &str, n: usize) -> String {
+    let (mut out, _) = slice_utf16(s, n);
+    // slice_utf16 stops short of n only before a pair whose first half is unit n.
+    if let Some(next) = s[out.len()..].chars().next() {
+        if next.len_utf16() == 2 && utf16_len(&out) + 1 == n {
+            out.push('\u{FFFD}');
+        }
+    }
+    out
+}
+
+/// JavaScript's whitespace: what `String.prototype.trim()` strips and what a
+/// regex `\s` matches, WhiteSpace plus LineTerminator. Not
+/// `char::is_whitespace` (Unicode White_Space, also the `regex` crate's
+/// `\s`), which counts U+0085 as a space and U+FEFF as none: the reverse of
+/// JS for both.
+pub fn is_js_space(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\r'
+            | ' '
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200A}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+            | '\u{FEFF}'
+    )
+}
+
+/// JS `s.trim()`.
+pub fn js_trim(s: &str) -> &str {
+    s.trim_matches(is_js_space)
+}
+
+/// JS regex `\s` as a `regex`-crate character class (the set `is_js_space`
+/// tests), for porting a pattern that uses it.
+pub const JS_SPACE_CLASS: &str =
+    r"[\t\n\x0B\x0C\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}]";
 
 /// objectKeyName (tree-sitter.ts): strip ONE leading and ONE trailing quote
 /// character (`'`, `"`, or backtick).
@@ -309,6 +370,44 @@ mod tests {
         // A hundred units and no more: the old mark, kept.
         assert_eq!(init_signature(&"x".repeat(100)), format!("= {}...", "x".repeat(100)));
         assert_eq!(init_signature(&"x".repeat(99)), format!("= {}", "x".repeat(99)));
+    }
+
+    /// What a bare JS `.slice(0, n)` becomes once SQLite has stored it: the
+    /// lone high surrogate of a split pair is U+FFFD. Every other cut is
+    /// `slice_utf16`'s. (`kernel-surrogate-cut.test.ts` stores the same JS
+    /// slices through node:sqlite and pins these bytes.)
+    #[test]
+    fn stored_slice_ends_a_split_pair_in_u_fffd() {
+        let s = format!("{}😀b", "a".repeat(99));
+        assert_eq!(slice_utf16_stored(&s, 100), format!("{}\u{FFFD}", "a".repeat(99)));
+        assert_eq!(slice_utf16_stored(&s, 101), format!("{}😀", "a".repeat(99)));
+        assert_eq!(slice_utf16_stored(&s, 99), "a".repeat(99));
+        assert_eq!(slice_utf16_stored(&s, 500), s);
+        assert_eq!(slice_utf16_stored("😀😀", 1), "\u{FFFD}");
+        assert_eq!(slice_utf16_stored("😀😀", 3), "😀\u{FFFD}");
+        assert_eq!(slice_utf16_stored("😀😀", 0), "");
+        assert_eq!(slice_utf16_stored("é😀", 2), "é\u{FFFD}");
+        assert_eq!(slice_utf16_stored("", 5), "");
+        // slice_utf16 itself still stops short, with its truncation flag.
+        assert_eq!(slice_utf16(&s, 100), ("a".repeat(99), true));
+    }
+
+    #[test]
+    fn js_whitespace_is_not_rusts() {
+        for c in ['\t', '\n', '\u{B}', '\u{C}', '\r', ' ', '\u{A0}', '\u{1680}', '\u{2000}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}', '\u{FEFF}'] {
+            assert!(is_js_space(c), "{:04X}", c as u32);
+        }
+        for c in ['\u{85}', '\u{180E}', '\u{200B}', 'a', '\u{0}'] {
+            assert!(!is_js_space(c), "{:04X}", c as u32);
+        }
+        assert_eq!(js_trim("\u{FEFF} a \u{3000}"), "a");
+        assert_eq!(js_trim("\u{85}a\u{85}"), "\u{85}a\u{85}");
+        let class = Regex::new(&format!("^{JS_SPACE_CLASS}+$")).unwrap();
+        for cp in 0..=0x3000u32 {
+            let Some(c) = char::from_u32(cp) else { continue };
+            assert_eq!(class.is_match(&c.to_string()), is_js_space(c), "{cp:04X}");
+        }
+        assert!(class.is_match("\u{FEFF}"));
     }
 
     #[test]

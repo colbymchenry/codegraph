@@ -1,6 +1,7 @@
 //! getPrecedingDocstring / cleanCommentMarkers — faithful port of
 //! src/extraction/tree-sitter-helpers.ts (#780 wrapper-climb semantics).
 
+use crate::textutil::{js_trim, JS_SPACE_CLASS};
 use regex::Regex;
 use std::sync::OnceLock;
 use tree_sitter::Node;
@@ -45,6 +46,9 @@ struct Cleaners {
 
 fn cleaners() -> &'static Cleaners {
     static C: OnceLock<Cleaners> = OnceLock::new();
+    // The line strips' `\s` is JS `\s` (JS_SPACE_CLASS), not the regex
+    // crate's: that one counts U+0085 and not U+FEFF, the reverse of JS.
+    let s = JS_SPACE_CLASS;
     C.get_or_init(|| Cleaners {
         block_open: Regex::new(r"^/\*+!?").unwrap(),
         block_close: Regex::new(r"\*+/$").unwrap(),
@@ -54,11 +58,11 @@ fn cleaners() -> &'static Cleaners {
         paren_star_close: Regex::new(r"\*\)$").unwrap(),
         brace_open: Regex::new(r"^\{").unwrap(),
         brace_close: Regex::new(r"\}$").unwrap(),
-        slashes: Regex::new(r"\A//[/!]?\s?").unwrap(),
-        dashes: Regex::new(r"\A--\s?").unwrap(),
-        hash: Regex::new(r"\A#\s?").unwrap(),
-        percent: Regex::new(r"\A%+\s?").unwrap(),
-        star_cont: Regex::new(r"\A\s*\*\s?").unwrap(),
+        slashes: Regex::new(&format!(r"\A//[/!]?{s}?")).unwrap(),
+        dashes: Regex::new(&format!(r"\A--{s}?")).unwrap(),
+        hash: Regex::new(&format!(r"\A#{s}?")).unwrap(),
+        percent: Regex::new(&format!(r"\A%+{s}?")).unwrap(),
+        star_cont: Regex::new(&format!(r"\A{s}*\*{s}?")).unwrap(),
     })
 }
 
@@ -74,9 +78,8 @@ fn is_js_line_terminator(ch: char) -> bool {
 
 /// JS-semantics `str.replace(/^<pat>/gm, "")`: try the \A-anchored `pat` at
 /// position 0 and after every JS line terminator, left to right, resuming
-/// after each match's end — a faithful /g replace. (Remaining known
-/// divergence: JS `\s` includes U+FEFF, Rust's does not; an embedded BOM
-/// inside a comment is accepted as unreachable.)
+/// after each match's end — a faithful /g replace. `pat` spells JS `\s` out
+/// (`JS_SPACE_CLASS`), so U+FEFF is a space and U+0085 is not, as in JS.
 fn js_multiline_strip(s: &str, pat: &Regex) -> String {
     let mut out = String::with_capacity(s.len());
     let mut last = 0usize;
@@ -103,10 +106,11 @@ fn js_multiline_strip(s: &str, pat: &Regex) -> String {
     out
 }
 
-/// cleanCommentMarkers — strip comment syntax, keep the prose.
+/// cleanCommentMarkers — strip comment syntax, keep the prose. Both trims are
+/// JS `trim()` (`js_trim`).
 pub fn clean_comment_markers(comment: &str) -> String {
     let c = cleaners();
-    let mut s = comment.trim().to_string();
+    let mut s = js_trim(comment).to_string();
     if s.starts_with("/*") {
         s = c.block_open.replace(&s, "").into_owned();
         s = c.block_close.replace(&s, "").into_owned();
@@ -125,7 +129,7 @@ pub fn clean_comment_markers(comment: &str) -> String {
     s = js_multiline_strip(&s, &c.hash);
     s = js_multiline_strip(&s, &c.percent);
     s = js_multiline_strip(&s, &c.star_cont);
-    s.trim().to_string()
+    js_trim(&s).to_string()
 }
 
 /// getPrecedingDocstring — collect the comment run immediately preceding the
@@ -240,15 +244,12 @@ fn preceding_docstring_with(
     if doc_comments.is_empty() {
         return None;
     }
-    Some(
-        doc_comments
-            .iter()
-            .map(|c| clean_comment_markers(&src[c.byte_range()]))
-            .collect::<Vec<_>>()
-            .join("\n")
-            .trim()
-            .to_string(),
-    )
+    let joined = doc_comments
+        .iter()
+        .map(|c| clean_comment_markers(&src[c.byte_range()]))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(js_trim(&joined).to_string())
 }
 
 /// isDirective (tree-sitter-helpers.ts) — a comment directive Go tools read,
@@ -304,6 +305,24 @@ mod tests {
             clean_comment_markers("// a\r\n// b"),
             "a\r\nb"
         );
+    }
+
+    /// Whitespace is JavaScript's in both trims and in every line strip's
+    /// `\s`: U+FEFF and U+3000 are stripped, U+0085 is kept (it is no JS
+    /// space), on line, block, hash and dash comments alike. Expected values
+    /// are what cleanCommentMarkers returns under node for the same inputs.
+    #[test]
+    fn whitespace_is_javascripts() {
+        let (bom, nel) = ('\u{FEFF}', '\u{85}');
+        assert_eq!(clean_comment_markers(&format!("{bom}// a{bom}")), "a");
+        assert_eq!(clean_comment_markers(&format!("//{bom}a")), "a");
+        assert_eq!(clean_comment_markers(&format!("{nel}// a{nel}")), format!("{nel}// a{nel}"));
+        assert_eq!(clean_comment_markers(&format!("//{nel}a")), format!("{nel}a"));
+        assert_eq!(clean_comment_markers(&format!("#{bom}a\n#{nel}b")), format!("a\n{nel}b"));
+        assert_eq!(clean_comment_markers("--\u{3000}a"), "a");
+        assert_eq!(clean_comment_markers(&format!("/**\n{bom}* a\n{nel}* b\n */")), format!("a\n{nel}* b"));
+        assert_eq!(clean_comment_markers(&format!("/* a{nel} */")), format!("a{nel}"));
+        assert_eq!(clean_comment_markers(&format!("/* a{bom} */")), "a");
     }
 
     /// A `step_over` kind is passed without ending the run, and the comments

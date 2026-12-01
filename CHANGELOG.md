@@ -18,6 +18,11 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Visual Basic .NET now parses in the native Rust engine, so indexing VB.NET projects is faster.
 - Terraform and OpenTofu files now parse in the native Rust engine, so indexing infrastructure projects is faster.
 
+### Fixes
+
+- Indexing no longer runs out of memory on a file with an extremely long chain of nested calls.
+- A doc comment that begins or ends with an invisible character such as a byte-order mark is now indexed without it.
+
 
 ## [1.6.7] - 2026-11-30
 
