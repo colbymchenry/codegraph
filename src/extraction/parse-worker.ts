@@ -11,6 +11,7 @@
 import '../compile-cache';
 
 import { parentPort } from 'worker_threads';
+import * as path from 'path';
 import { extractFromSource } from './tree-sitter';
 import { detectLanguage, loadGrammarsForLanguages, resetParser } from './grammars';
 import { tryKernelExtractRaw } from './kernel';
@@ -89,7 +90,10 @@ parentPort!.on('message', async (msg: { type: string; id?: number; filePath?: st
       // an extract() hook: those merge extra nodes/refs into the DECODED
       // result inside extractFromSource, so such files keep the decoded path.
       // So does a C++ file that may define methods with its own macros: they
-      // are minted after the kernel, in extractFromSource.
+      // are minted after the kernel, in extractFromSource. And so does an
+      // Objective-C++ `.mm` file: extractFromSource reads its C++ with the C++
+      // grammar and the rest with the Objective-C one (objcpp-extractor.ts),
+      // each through the kernel, where the fast path would read it whole.
       let result: ExtractionResult | undefined;
       const frameworksNeedDecode =
         frameworkNames && frameworkNames.length > 0
@@ -98,7 +102,11 @@ parentPort!.on('message', async (msg: { type: string; id?: number; filePath?: st
               language
             ).some((fw) => !!fw.extract)
           : false;
-      if (!frameworksNeedDecode && !(language === 'cpp' && mayDefineCppMacroMethods(content!))) {
+      if (
+        !frameworksNeedDecode &&
+        !(language === 'cpp' && mayDefineCppMacroMethods(content!)) &&
+        !(language === 'objc' && path.extname(filePath!).toLowerCase() === '.mm')
+      ) {
         const raw = tryKernelExtractRaw(filePath!, content!, language);
         if (raw) {
           result = {

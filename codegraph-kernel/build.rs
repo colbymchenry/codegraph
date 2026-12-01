@@ -194,4 +194,24 @@ fn main() {
     solidity.flag_if_supported("-utf-8"); // msvc
     solidity.compile("tree-sitter-solidity");
     println!("cargo:rerun-if-changed=grammars/solidity");
+
+    // Objective-C grammar — vendored C. The wasm the fallback loads is
+    // tree-sitter-wasms 0.1.13's, built by tree-sitter-cli 0.20.8 from the
+    // npm package tree-sitter-objc 2.1.0 (its pnpm lockfile; amaanq/
+    // tree-sitter-objc dea2b2d6a125). crates.io's tree-sitter-objc 2.1.0
+    // ships the same parser.c but pins `tree-sitter ~0.20.10`, so these are
+    // that release's checked-in src/ (no scanner), table-identical to the
+    // wasm (objc checklist §Grammar prep):
+    //   parser.c  5e49451fb32c3b8668750762ce9a2b5ccc2c09115ebb0a1b1872ab3922a8dfb7
+    //   parser.h  83a7aebb8067b898fa0975e4c627148ec2407617865b42edc91537f6bf651591
+    // parser.c is ~43 MB, the biggest grammar here: a clean build's cc step is slow.
+    let mut objc = cc::Build::new();
+    objc.include("grammars/objc");
+    objc.file("grammars/objc/parser.c");
+    objc.flag_if_supported("-Wno-unused-parameter");
+    objc.flag_if_supported("-Wno-unused-but-set-variable");
+    objc.flag_if_supported("-Wno-trigraphs");
+    objc.flag_if_supported("-utf-8"); // msvc
+    objc.compile("tree-sitter-objc");
+    println!("cargo:rerun-if-changed=grammars/objc");
 }

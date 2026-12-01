@@ -158,6 +158,15 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // grammar lacks, both arms): any deferral on cowboy/ejabberd-style code is
   // a walker-bug signal.
   'erlang',
+  // Not 'objc' (2026-12-01): the kernel has an Objective-C walker at parity
+  // (0-diff on AFNetworking / SDWebImage / react-native), reachable with
+  // CODEGRAPH_KERNEL_LANGS=objc or =all. It is not routed by default: a
+  // quarter to a third of real Objective-C files have parse errors, each pays
+  // a native parse before the wasm one, and the two cost the same here, so
+  // extraction measured 1.33x/1.07x/1.04x of the reference on AFNetworking/
+  // SDWebImage/iTerm2 but 0.89x/0.80x/0.75x on YYKit/react-native/realm-swift.
+  // It joins this set once the kernel extracts trees with errors itself, or
+  // the native parse is faster than the wasm one.
 ]);
 
 /**

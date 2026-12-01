@@ -61,10 +61,16 @@ extern "C" {
 extern "C" {
     fn tree_sitter_solidity() -> *const ();
 }
+// Vendored objc grammar (build.rs-compiled C — tree-sitter-objc 2.1.0's
+// parser.c, the wasm's revision; the 2.1.0 crate pins tree-sitter 0.20; see
+// grammars/objc and the objc checklist).
+extern "C" {
+    fn tree_sitter_objc() -> *const ();
+}
 
 /// Languages this kernel binary can extract (reported by contractInfo;
 /// TS-side routing policy decides what actually routes).
-pub const LANGUAGES: [&str; 26] = [
+pub const LANGUAGES: [&str; 27] = [
     "typescript", "tsx", "javascript", "jsx", "java", "python", "go", "c", "cpp", "rust",
     "csharp", "ruby", "php", "swift", "kotlin", "r", "lua", "luau", "scala", "dart",
     "nix",
@@ -73,6 +79,7 @@ pub const LANGUAGES: [&str; 26] = [
     "arkts",
     "solidity",
     "erlang",
+    "objc",
 ];
 
 pub fn grammar_for(language: &str) -> Option<Language> {
@@ -163,6 +170,11 @@ pub fn grammar_for(language: &str) -> Option<Language> {
         // WhatsApp/tree-sitter-erlang 0.19 tag the vendored wasm was built
         // from (erlang checklist §Grammar prep).
         "erlang" => Some(tree_sitter_erlang::LANGUAGE.into()),
+        // tree-sitter-objc 2.1.0's parser.c (ABI 14) compiled in build.rs, the
+        // revision tree-sitter-wasms 0.1.13 built its wasm from.
+        "objc" => {
+            Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_objc) }.into())
+        }
         _ => None,
     }
 }

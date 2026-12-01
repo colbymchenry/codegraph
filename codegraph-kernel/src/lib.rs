@@ -58,6 +58,7 @@ mod vbnet;
 mod terraform;
 mod solidity;
 mod erlang;
+mod objc;
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -272,6 +273,7 @@ pub fn extract_file(
         "arkts" => tsjs::extract(&file_path, &content, &language),
         "solidity" => solidity::extract(&file_path, &content),
         "erlang" => erlang::extract(&file_path, &content),
+        "objc" => objc::extract(&file_path, &content),
         _ => tsjs::extract(&file_path, &content, &language),
     }))
     .map_err(Error::from_reason)?;
