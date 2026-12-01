@@ -53,6 +53,7 @@ mod swift;
 mod textutil;
 mod python;
 mod tsjs;
+mod nix;
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -258,6 +259,7 @@ pub fn extract_file(
         "lua" | "luau" => lua::extract(&file_path, &content, &language),
         "scala" => scala::extract(&file_path, &content),
         "dart" => dart::extract(&file_path, &content),
+        "nix" => nix::extract(&file_path, &content),
         _ => tsjs::extract(&file_path, &content, &language),
     }))
     .map_err(Error::from_reason)?;

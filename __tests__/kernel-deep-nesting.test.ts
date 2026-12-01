@@ -55,12 +55,14 @@ const BRACES_DEPTH = 16_384;
 const CANDIDATES: Language[] = [
   'typescript', 'tsx', 'javascript', 'jsx', 'java', 'python', 'go', 'c', 'cpp',
   'rust', 'csharp', 'ruby', 'php', 'swift', 'kotlin', 'r', 'lua', 'luau', 'scala', 'dart',
+  'nix',
 ];
 
 const EXT: Record<string, string> = {
   typescript: 'ts', tsx: 'tsx', javascript: 'js', jsx: 'jsx', java: 'java', python: 'py',
   go: 'go', c: 'c', cpp: 'cpp', rust: 'rs', csharp: 'cs', ruby: 'rb', php: 'php',
   swift: 'swift', kotlin: 'kt', r: 'R', lua: 'lua', luau: 'luau', scala: 'scala', dart: 'dart',
+  nix: 'nix',
 };
 
 /** A function `f` whose body is a `depth`-deep parenthesized expression. */
@@ -100,6 +102,8 @@ function deepParens(language: Language, depth: number): string {
       return `object A {\n  def f(): Int = ${open}1${close}\n}\n`;
     case 'dart':
       return `int f() { return ${open}1${close}; }\n`;
+    case 'nix':
+      return `{\n  f = x: ${open}1${close};\n}\n`;
     default:
       throw new Error(`no deep fixture for ${language}`);
   }

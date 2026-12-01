@@ -113,6 +113,11 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // --max-deferral 0.3; the RATE, not the count, is the signal (flutter
   // HEAD drifts).
   'dart',
+  // Milestone 1 of the all-Rust engine (2026-11-30): parity swept 0-diff on
+  // nix-darwin / home-manager / ALL of nixpkgs + full-init dump-diffs
+  // byte-identical. Nix error incidence is 0.00% (0 of ~50,000 files across
+  // the three) — any deferral on a nix sweep is a walker-bug signal.
+  'nix',
 ]);
 
 /**

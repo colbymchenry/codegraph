@@ -39,12 +39,19 @@ extern "C" {
 extern "C" {
     fn tree_sitter_swift() -> *const ();
 }
+// Vendored nix grammar (build.rs-compiled C — 3d0173d regenerated at ABI 15,
+// the generation the vendored wasm was built from; see grammars/nix and the
+// nix checklist).
+extern "C" {
+    fn tree_sitter_nix() -> *const ();
+}
 
 /// Languages this kernel binary can extract (reported by contractInfo;
 /// TS-side routing policy decides what actually routes).
-pub const LANGUAGES: [&str; 20] = [
+pub const LANGUAGES: [&str; 21] = [
     "typescript", "tsx", "javascript", "jsx", "java", "python", "go", "c", "cpp", "rust",
     "csharp", "ruby", "php", "swift", "kotlin", "r", "lua", "luau", "scala", "dart",
+    "nix",
 ];
 
 pub fn grammar_for(language: &str) -> Option<Language> {
@@ -102,6 +109,12 @@ pub fn grammar_for(language: &str) -> Option<Language> {
         // the vendored wasm is built from (#3270).
         "dart" => {
             Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_dart) }.into())
+        }
+        // nix-community 3d0173d regenerated at ABI 15 (tree-sitter-cli
+        // 0.25.10), vendored C compiled in build.rs — the parser.c the
+        // vendored wasm was built from (nix checklist §Grammar prep).
+        "nix" => {
+            Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_nix) }.into())
         }
         _ => None,
     }

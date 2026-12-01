@@ -109,4 +109,24 @@ fn main() {
     swift.flag_if_supported("-utf-8"); // msvc
     swift.compile("tree-sitter-swift");
     println!("cargo:rerun-if-changed=grammars/swift");
+
+    // Nix grammar — vendored C. The vendored wasm is nix-community/
+    // tree-sitter-nix @ 3d0173d903e6 REGENERATED with tree-sitter-cli 0.25.10
+    // (ABI 15 — the commit's checked-in parser.c, and crates.io 0.3.0's, are
+    // the ABI-13 generation). These are that regeneration: `tree-sitter
+    // generate` on the commit's grammar.js + tree-sitter.json, with its
+    // unmodified scanner (nix checklist §Grammar prep — table-identical to
+    // the wasm, every nextState and lookahead set compared):
+    //   parser.c  0f185844da0e8e033127ebaa625554994eab6ef5d1a9629dd41b579fb41a8792
+    //   scanner.c 45e12521e8be62ea47525417c64d9372fa34e9e12bff643c430b8b3607be9d56
+    let mut nix = cc::Build::new();
+    nix.include("grammars/nix");
+    nix.file("grammars/nix/parser.c");
+    nix.file("grammars/nix/scanner.c");
+    nix.flag_if_supported("-Wno-unused-parameter");
+    nix.flag_if_supported("-Wno-unused-but-set-variable");
+    nix.flag_if_supported("-Wno-trigraphs");
+    nix.flag_if_supported("-utf-8"); // msvc
+    nix.compile("tree-sitter-nix");
+    println!("cargo:rerun-if-changed=grammars/nix");
 }
