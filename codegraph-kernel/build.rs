@@ -214,4 +214,32 @@ fn main() {
     objc.flag_if_supported("-utf-8"); // msvc
     objc.compile("tree-sitter-objc");
     println!("cargo:rerun-if-changed=grammars/objc");
+
+    // COBOL grammar — vendored C. yutaro-sakamoto/tree-sitter-cobol at
+    // e99dbdc3d800d5fa2796476efd60af91f6b43d93 with
+    // docs/grammars/tree-sitter-cobol.patch applied (grammar.js + scanner.c);
+    // parser.c is `tree-sitter generate --abi 14` output from tree-sitter-cli
+    // 0.25.10 (the shipped wasm's generation is ABI 14). Its tables are
+    // identical to the shipped src/extraction/wasm/tree-sitter-cobol.wasm:
+    // every nextState and lookahead set of 9,362 states, 1,178 node kinds,
+    // 112 fields (cobol checklist §Grammar provenance):
+    //   parser.c  b36ffd31113eb1092e55f4997da493ad471680ad7cfb28825b20a98798df1776
+    //   scanner.c 04a7feb8eaee7381f14dde24fd45ee798ad79f2ecc0807328897bc17d7df311b (the patch's)
+    //   scanner.c bb59d0e86f9dabf862495d8860cc29654e0ee28e5131878ad133dc950811f373 (as vendored)
+    // The vendored scanner.c differs from the patch's in two native-only ways
+    // (docs/grammars/tree-sitter-cobol.md, "Native build"): its iswspace /
+    // towlower / towupper answer from cg_wctype.h, tables taken from the
+    // runtime the shipped wasm runs in (a native C library classifies
+    // non-ASCII characters differently), and its two variable-length arrays
+    // (which MSVC lacks) have a fixed bound. parser.c is ~40 MB.
+    let mut cobol = cc::Build::new();
+    cobol.include("grammars/cobol");
+    cobol.file("grammars/cobol/parser.c");
+    cobol.file("grammars/cobol/scanner.c");
+    cobol.flag_if_supported("-Wno-unused-parameter");
+    cobol.flag_if_supported("-Wno-unused-but-set-variable");
+    cobol.flag_if_supported("-Wno-trigraphs");
+    cobol.flag_if_supported("-utf-8"); // msvc
+    cobol.compile("tree-sitter-cobol");
+    println!("cargo:rerun-if-changed=grammars/cobol");
 }

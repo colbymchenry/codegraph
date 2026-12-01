@@ -184,6 +184,19 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // Signatures read the source as written: the route point passes it when
   // preParse changed the file (signatureSourceFor). A `.dfm`/`.fmx` form never
   // reaches the walker (isDelphiForm).
+  // Not 'cobol' (2026-12-01): the kernel has a COBOL walker at parity (0-diff
+  // on cics-genapp / CardDemo / CobolCraft / beg-cobol / proleap's NIST and
+  // dialect corpus), reachable with CODEGRAPH_KERNEL_LANGS=cobol or =all. A
+  // quarter to a half of real COBOL files have parse errors, and each pays a
+  // native parse before the wasm one. Extraction measured 3.66x/1.89x/1.40x/
+  // 1.16x of the reference on CardDemo/CobolCraft/proleap/cics-genapp but
+  // 0.95x on beg-cobol (57% of its files defer, each a small one whose error
+  // the parse recovers from, so the native parse runs to the end). The review
+  // measured twelve more: 3.55x to 1.26x on six, but 0.84x to 0.91x on five
+  // repositories of small files of which 28-67% defer (mapa, cobol-check,
+  // cobol-unit-test, COBOL-Roguelike, cobol-programming-course). It joins
+  // this set once the kernel extracts trees with errors itself, or the
+  // native parse of a deferring file stops early enough to cost less.
 ]);
 
 /**
