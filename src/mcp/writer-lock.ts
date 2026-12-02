@@ -151,17 +151,50 @@ export function tryAcquireWriterLock(
   return result;
 }
 
-/** Publish catch-up readiness without exposing a partially-written pidfile. */
-export function markWriterReady(projectRoot: string): void {
+/**
+ * Waits between retries of the readiness publish refused by Windows, each plus
+ * a random 0–24 ms. Whoever waits for `ready` reads writer.pid every 25 ms and
+ * has it open for a good part of each period, so a retry a whole number of
+ * those periods after a refused one can meet the same read again; the random
+ * part puts each retry at an unrelated point of the reader's cycle. Under
+ * 300 ms in all: this runs on the server's main thread, and what these leave
+ * refused the next `ready()` tries again.
+ */
+const READY_RETRY_DELAYS_MS = [10, 15, 25, 45, 80];
+
+/**
+ * Publish catch-up readiness without exposing a partially-written pidfile.
+ * Returns whether the record now says `ready: true`; a record that is not this
+ * process's is left alone. Never throws: a publish that did not go through is
+ * the caller's to try again. Windows refuses the rename while another process
+ * has writer.pid open, even only to read it; there a refusal is retried while
+ * the record is still this process's.
+ */
+export function markWriterReady(projectRoot: string): boolean {
   const pidPath = getWriterPidPath(projectRoot);
-  const info = readWriterLock(projectRoot);
-  if (!info || info.pid !== process.pid) return;
   const tmp = `${pidPath}.${process.pid}.ready.tmp`;
   try {
+    const info = readWriterLock(projectRoot);
+    if (!info || info.pid !== process.pid) return false;
     fs.writeFileSync(tmp, encode({ ...info, ready: true }), { mode: 0o600 });
-    fs.renameSync(tmp, pidPath);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        fs.renameSync(tmp, pidPath);
+        return true;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        const delay = READY_RETRY_DELAYS_MS[attempt];
+        if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(code ?? '') || delay === undefined) {
+          return false;
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay + Math.floor(Math.random() * 25));
+        if (readWriterLock(projectRoot)?.pid !== process.pid) return false;
+      }
+    }
+  } catch {
+    return false;
   } finally {
-    try { fs.unlinkSync(tmp); } catch { /* best-effort */ }
+    try { fs.unlinkSync(tmp); } catch { /* renamed, or never written */ }
   }
 }
 
