@@ -1577,6 +1577,10 @@ impl<'t> Walker<'t> {
             let value = child.child_by_field_name("value");
             let child_ctx = Ctx { parent: Some(node), doc: ctx.doc, after_decorator: false };
 
+            // The reference's test, kept as written: cfscript never names a declarator with an
+            // `object_pattern` (tree-sitter-cfml 0.26.29 allowed only `identifier` and
+            // `array_pattern`; 0.26.46 removed the kind and added `member_expression` and
+            // `subscript_expression`, which take the plain-name path below with their text).
             if matches!(name_node.kind(), "object_pattern" | "array_pattern") {
                 if name_node.kind() == "object_pattern" && value.is_some_and(|v| v.kind() == "identifier") {
                     self.extract_rtk_hook_bindings(name_node, is_exported);
@@ -2525,11 +2529,12 @@ mod tests {
     }
 
     /// The grammar's first fault (docs/grammars/tree-sitter-cfml.md): after
-    /// `queryExecute(` and a quote, the cfscript scanner read the query up to
-    /// the next `"` with no test for the end of the input, so each of these
-    /// never returned. Now a single-quoted query with no `"` after it is a
-    /// plain call, and the unterminated forms parse with an error (deferred:
-    /// the wasm extractor reads them).
+    /// `queryExecute(` and a quote, the cfscript scanner of v0.26.29 read the
+    /// query up to the next `"` with no test for the end of the input, so each
+    /// of these never returned. Since v0.26.38 (upstream's own fix) a
+    /// single-quoted query is a `query_expression`, as a double-quoted one
+    /// always was, with no reference, and the unterminated forms parse with an
+    /// error (deferred: the wasm extractor reads them).
     #[test]
     fn query_execute_with_no_double_quote_after_it_returns() {
         let component = |body: &str| format!("component {{\n\tfunction list() {{\n{body}\n\t}}\n}}\n");
@@ -2540,7 +2545,7 @@ mod tests {
             ("page.cfm#cfscript", "\n\tx = queryExecute( 'SELECT 1' );\n".to_string()),
         ] {
             let out = run(name, &text, "cfscript").unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert_eq!(counts(&out).1, 1, "{name}: the call to queryExecute");
+            assert_eq!(counts(&out).1, 0, "{name}: a query, not a call to queryExecute");
         }
         for (name, text) in [
             ("dq.cfs", "x = queryExecute( \"SELECT 1 );".to_string()),
@@ -2605,8 +2610,8 @@ mod tests {
     /// The scanners' wide-character calls answer as the wasm runtime's
     /// (grammars/cfml/cg_wctype.h), not as the platform C library's: each text
     /// parses to the tree the shipped wasm grammar gives it (taken from
-    /// web-tree-sitter). With MSVC's functions each of these came out
-    /// different: U+00A0 and U+202F are spaces there, U+00B2 a digit, U+02B9
+    /// web-tree-sitter, tree-sitter-cfml 0.26.46). With MSVC's functions each of these came out
+    /// different on 0.26.29: U+00A0 and U+202F are spaces there, U+00B2 a digit, U+02B9
     /// and U+0E2F letters, U+10020 and U+10030 (a 16-bit wint_t) ' ' and '0',
     /// and U+017F does not uppercase to 'S'.
     #[test]
@@ -2614,21 +2619,34 @@ mod tests {
         let cases = [
             ("cfscript", "x = 1\u{A0}\ny = 2", "(program (expression_statement (assignment_expression left: (identifier) (ERROR (number)) right: (assignment_expression left: (identifier) right: (number)))))"),
             ("cfscript", "x = a\u{A0}\n.5", "(program (expression_statement (assignment_expression left: (identifier) right: (member_expression object: (identifier) property: (property_identifier)))))"),
-            ("cfscript", "x = 1\u{A0}", "(program (ERROR (identifier) (number)))"),
+            ("cfscript", "x = 1\u{A0}", "(program (ERROR (assignment_expression left: (identifier) right: (number))))"),
             ("cfscript", "x = a\n.\u{10030}5;", "(program (expression_statement (assignment_expression left: (identifier) right: (member_expression object: (identifier) property: (property_identifier)))))"),
             ("cfquery", "SELECT a <cfoutput\u{A0}>#x#</cfoutput>", "(program (query_keyword) (query_identifier) (cf_output_tag (cf_attribute (cf_attribute_name)) (hash_expression (identifier))))"),
-            ("cfquery", "SELECT a <cfif x>b<cfelse\u{202F}>c</cfif>", "(program (query_keyword) (query_identifier) (cf_if_tag (identifier) (query_identifier) (ERROR (html_text)) (query_operator) (query_identifier)))"),
-            ("cfquery", "SELECT a <cf\u{B2}queryparam value=\"1\">", "(program (query_keyword) (query_identifier) (ERROR (identifier) (html_text)) (query_operator))"),
+            ("cfquery", "SELECT a <cfif x>b<cfelse\u{202F}>c</cfif>", "(program (query_keyword) (query_identifier) (cf_if_tag (identifier) (query_identifier) (cf_if_alt (cf_else_tag (MISSING \">\")) (query_operator) (query_identifier))))"),
+            ("cfquery", "SELECT a <cf\u{B2}queryparam value=\"1\">", "(program (query_keyword) (query_identifier) (ERROR (identifier) (identifier)) (query_operator) (query_comparison_expression left: (double_quoted_query_value (query_value)) right: (MISSING text)))"),
             ("cfquery", "SELECT a <cfquer\u{10020} name=\"q\">", "(program (query_keyword) (query_identifier) (cf_tag (cf_start_tag (cf_tag_name) (cf_tag_attributes (cf_attribute (cf_attribute_name) (quoted_cf_attribute_value (attribute_value))))) (implicit_cf_end_tag)))"),
             ("cfquery", "SELECT a </cf\u{2B9}uery>", "(program (query_keyword) (query_identifier) (erroneous_cf_end_tag (erroneous_cf_end_tag_name)))"),
             ("cfquery", "SELECT a <cfqueryparam\u{E2F}value=\"#x#\">", "(program (query_keyword) (query_identifier) (cf_selfclose_tag (cf_attribute (cf_attribute_name) (quoted_cf_attribute_value (hash_expression (identifier)))) (cf_selfclose_void_tag_end)))"),
             ("cfquery", "SELECT a <cf\u{17F}cript>x = 1;</cfscript>", "(program (query_keyword) (query_identifier) (ERROR (identifier)) (query_operator) (query_assignment_expression left: (query_identifier) right: (query_number (number))) (query_semicolon) (erroneous_cf_end_tag (erroneous_cf_end_tag_name)))"),
         ];
+        // The wasm parses UTF-16 and tree-sitter weighs error recovery in bytes, so a tree with
+        // an error can recover differently from a UTF-8 parse of a non-ASCII text: on 0.26.46
+        // the `<cfelse\u{202F}>` case does (U+202F is three bytes in UTF-8, one unit in UTF-16),
+        // and the kernel defers it, an error tree either way. Every case is checked on the
+        // wasm's own input, UTF-16, and every other one on the UTF-8 the kernel parses as well.
+        let recovers_by_encoding = "SELECT a <cfif x>b<cfelse\u{202F}>c</cfif>";
         for (language, text, wasm) in cases {
             let mut parser = Parser::new();
             parser.set_language(&crate::langs::grammar_for(language).unwrap()).unwrap();
+            let utf16: Vec<u16> = text.encode_utf16().collect();
+            let tree = parser.parse_utf16_le(&utf16, None).unwrap();
+            assert_eq!(tree.root_node().to_sexp(), wasm, "{language} {text:?} (UTF-16)");
             let tree = parser.parse(text, None).unwrap();
-            assert_eq!(tree.root_node().to_sexp(), wasm, "{language} {text:?}");
+            if text == recovers_by_encoding {
+                assert!(tree.root_node().has_error(), "{language} {text:?}: an error tree in UTF-8 too");
+            } else {
+                assert_eq!(tree.root_node().to_sexp(), wasm, "{language} {text:?}");
+            }
         }
     }
 

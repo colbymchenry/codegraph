@@ -244,20 +244,20 @@ fn main() {
     println!("cargo:rerun-if-changed=grammars/cobol");
 
     // CFML grammars (cfscript, cfquery) — vendored C. cfmleditor/
-    // tree-sitter-cfml at tag v0.26.29 (5279bde9b31d54efa68efb77a4b18ee9508518e4)
-    // with docs/grammars/tree-sitter-cfml.patch applied to the two scanners:
+    // tree-sitter-cfml at tag v0.26.46 (0e5d3c34a9219d5a4cad466f83aa3ca3cc3f0a70)
+    // with docs/grammars/tree-sitter-cfml.patch applied to the cfquery scanner:
     // the bytes src/extraction/wasm/tree-sitter-cfscript.wasm and
     // tree-sitter-cfquery.wasm are built from (docs/grammars/tree-sitter-cfml.md).
     // The layout is upstream's, so cfquery/src/scanner.c's
     // `#include "../../common/scanner.h"` resolves as it does there. The crate
-    // tree-sitter-cfml (0.26.30) builds the unpatched scanners and cannot be
-    // patched, hence the vendoring.
-    //   cfscript/src/parser.c  5b1b2548cdfe4990b56863c5c829797e3b2a5d73e0f0b198d42ef4666d4a1c99 (upstream's)
-    //   cfscript/src/scanner.c 8f5fa904fa2b25ec5182eeb184d89ae37aae9a330a7d5b13081310db7d5a5f51 (patched)
-    //   cfquery/src/parser.c   bb550c3e1df1d9ed6819aa3850d62d748c861d00ed8a8fae122b954568570eb9 (upstream's)
+    // tree-sitter-cfml builds the unpatched scanners and cannot be patched,
+    // hence the vendoring.
+    //   cfscript/src/parser.c  edcbffa53d87ab4a885406a40de00e2a66aa65b1720711142027ea34beea7c8a (upstream's)
+    //   cfscript/src/scanner.c 4a550bdc7cedf2f4f487314f83f52cacec4b1017a50492ebe87cb850c4543f0b (upstream's)
+    //   cfquery/src/parser.c   f3f323d93763df6f361bf9c9ba9f9bb16dbe3cf2b36a893b66d1a5bf03cf3aa9 (upstream's)
     //   cfquery/src/scanner.c  95a1baf363785e205e9b3198bbbdba56b3bac766ae08aa2856b7e964b6cb9280 (patched)
-    //   common/scanner.h       cf6ed3b2b1f6adce2710f32ca23548a2e04f1b8adf4c3fa6ec7441828b87d69b (upstream's)
-    //   common/tag.h           91421857a1e4039c365f42221dd5243990b668c58932a2fe31d0f99b3d547b66 (upstream's)
+    //   common/scanner.h       03d59ea0b8891effe7b29d9f9c913338a21ae377687da437dd00e3b18f91bbc7 (upstream's)
+    //   common/tag.h           2a68876866d9e73ddbc0d921572e1f23e1784ea3c002f72d1c56f0fc5e5a2753 (upstream's)
     // The scanners are compiled through cg_cfscript_scanner.c /
     // cg_cfquery_scanner.c, which include cg_wctype.h and then the scanner
     // unchanged: the wide-character functions the scanners call answer from
