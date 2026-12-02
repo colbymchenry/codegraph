@@ -53,9 +53,32 @@ mod swift;
 mod textutil;
 mod python;
 mod tsjs;
+mod nix;
+mod vbnet;
+mod terraform;
+mod solidity;
+mod erlang;
+mod objc;
+mod pascal;
+mod cobol;
+mod cfscript;
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
+
+// Windows: a failed C assertion (tree-sitter's runtime, a grammar's scanner)
+// prints to stderr and ends the process instead of opening a modal dialog
+// nobody sees (src/crt_error_mode.c says why). Set once, when the addon loads.
+#[cfg(windows)]
+extern "C" {
+    fn cg_crt_errors_to_stderr();
+}
+
+#[cfg(windows)]
+#[napi_derive::module_init]
+fn crt_errors_to_stderr() {
+    unsafe { cg_crt_errors_to_stderr() }
+}
 
 /// The five flat tables for one file. See buffers.rs for the byte layout;
 /// `src/extraction/kernel/layout.ts` is the TS mirror.
@@ -230,12 +253,17 @@ pub fn cfnptr_strip_c(text: String) -> String {
     String::from_utf8_lossy(&cfnptr::strip_c(text.as_bytes())).into_owned()
 }
 
+/// `source_as_written`: the file's text before the language's preParse, passed
+/// only when preParse changed it. Only the Pascal walker reads it (its
+/// signatures read the source as written, `signatureAsWritten`); with it
+/// absent every language extracts exactly as before.
 #[napi]
 pub fn extract_file(
     file_path: String,
     content: String,
     language: String,
     parse_budget_ms: Option<u32>,
+    source_as_written: Option<String>,
 ) -> Result<ExtractBuffers> {
     // The whole walk runs under the stack guard (stack.rs, #1581): a file
     // nested deeply enough to overflow this thread's stack comes back as a
@@ -243,7 +271,10 @@ pub fn extract_file(
     // instead of a SIGSEGV that kills the entire indexer process. And its
     // parse is cancelled past `parse_budget_ms` (parse_budget.rs, #3274), a
     // `timeout:` error, instead of a thread that spins until the process dies.
-    let out = parse_budget::with_budget(parse_budget_ms, || stack::run_guarded(|| match language.as_str() {
+    // The same guard holds the arena to a budget set by the source's length
+    // (stack.rs): a long nested chain whose callee names grow with the square
+    // of its depth defers instead of asking for more memory than there is.
+    let out = parse_budget::with_budget(parse_budget_ms, || stack::run_guarded(content.len(), || match language.as_str() {
         "java" => java::extract(&file_path, &content),
         "python" => python::extract(&file_path, &content),
         "go" => go::extract(&file_path, &content),
@@ -258,6 +289,16 @@ pub fn extract_file(
         "lua" | "luau" => lua::extract(&file_path, &content, &language),
         "scala" => scala::extract(&file_path, &content),
         "dart" => dart::extract(&file_path, &content),
+        "nix" => nix::extract(&file_path, &content),
+        "vbnet" => vbnet::extract(&file_path, &content),
+        "terraform" => terraform::extract(&file_path, &content),
+        "arkts" => tsjs::extract(&file_path, &content, &language),
+        "solidity" => solidity::extract(&file_path, &content),
+        "erlang" => erlang::extract(&file_path, &content),
+        "objc" => objc::extract(&file_path, &content),
+        "pascal" => pascal::extract(&file_path, &content, source_as_written.as_deref()),
+        "cobol" => cobol::extract(&file_path, &content),
+        "cfscript" | "cfquery" => cfscript::extract(&file_path, &content, &language),
         _ => tsjs::extract(&file_path, &content, &language),
     }))
     .map_err(Error::from_reason)?;

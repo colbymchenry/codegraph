@@ -15,7 +15,8 @@
 //   - a small generated project for every language, framework, router and bridge the README
 //     lists (the generators of scripts/benchmarks/large-files);
 //   - the engine's own source at a release tag, as a real codebase;
-//   - real files that reports named, fetched from the npm registry by checksum.
+//   - real files that reports named, fetched by checksum from the npm registry or, one file on
+//     its own, from a URL pinned to a commit.
 // and checks four things:
 //   GRAPH    every node, edge and unresolved reference is what expected.json has (a hash of
 //            scripts/dump-graph.mjs). A change that means to alter the graph updates the file
@@ -73,6 +74,10 @@ const ENGINE_TAG = 'v1.6.5';
  * Real files that reports named. Each is the fault of one issue, kept so it cannot come back:
  * a generated file has the shapes someone thought of, and these have the ones nobody did.
  * Add the file of every report of slow or wrong indexing that names a public one.
+ *
+ * Two kinds: files out of an npm tarball (`tarball`, checked by its `sha1`, then each of `files`
+ * by its sha256), and one file on its own (`url`, pinned to a commit, checked by its `sha256`),
+ * for a project that is not on npm. Each is fetched once and kept in the cache.
  */
 const REAL_FILES = [
   {
@@ -84,6 +89,12 @@ const REAL_FILES = [
       'package/dist/echarts.common.min.js': '091b70e29517cc5a2c76de2b9e37f664fc951c7e3c46c77975d5deea367a88f3',
       'package/dist/echarts.min.js': 'a28aebd5961c57d2491bab230de0a6c45c0c6fa766ccbad2bc7c6c0d3df7e5e1',
     },
+  },
+  {
+    project: 'real/lucee-ldev5143',
+    why: "#3576: a valid queryExecute( '…' ) with no double quote after it, which hung the CFML parser",
+    url: 'https://raw.githubusercontent.com/lucee/Lucee/79375dc4ff4428802c4827ba6ba7b48b33b18c62/test/tickets/LDEV5143.cfc',
+    sha256: '8b94a4531ba6adc8d1340c4ae8bf5d0add76c7aff7811320e1422659a290386d',
   },
 ];
 /** A project may take this many times what it took when its budget was set, and never under 5 s. */
@@ -117,6 +128,13 @@ const notes = [];
 const fail = (check, project, what) => failures.push({ check, project, what });
 const run = (command, commandArgs, options = {}) =>
   spawnSync(command, commandArgs, { encoding: 'utf8', maxBuffer: 2 ** 30, ...options, env: { ...env, ...(options.env ?? {}) } });
+/**
+ * The tar that unpacks the real projects. On Windows it is Windows' own (bsdtar, in System32),
+ * by its full path: started from Git Bash, `tar` on PATH is Git for Windows' GNU tar, which reads
+ * `C:\…` as a remote `host:path` and fails. Elsewhere, and on a Windows without it, `tar`.
+ */
+const windowsTar = process.platform === 'win32' && process.env.SystemRoot ? join(process.env.SystemRoot, 'System32', 'tar.exe') : null;
+const tar = windowsTar && existsSync(windowsTar) ? windowsTar : 'tar';
 const folders = (dir) => (existsSync(dir) ? readdirSync(dir).filter((name) => statSync(join(dir, name)).isDirectory()).sort() : []);
 const sha = (algorithm, data) => createHash(algorithm).update(data).digest('hex');
 
@@ -139,9 +157,12 @@ function engineProject() {
   const dir = join(work, 'real', `engine-${ENGINE_TAG}`);
   mkdirSync(dir, { recursive: true });
   const archive = join(work, 'engine.tar');
-  const made = run('git', ['-C', repo, 'archive', '--format=tar', '-o', archive, ENGINE_TAG]);
+  // The files as committed, whatever the user's git config: core.autocrlf=true (Git for
+  // Windows' default) writes text files with CRLF, and core.eol=crlf does too for any path a
+  // user's own attributes file marks as text. expected.json was recorded from LF sources.
+  const made = run('git', ['-C', repo, '-c', 'core.autocrlf=false', '-c', 'core.eol=lf', 'archive', '--format=tar', '-o', archive, ENGINE_TAG]);
   if (made.status !== 0) return null;
-  if (run('tar', ['-xf', archive, '-C', dir]).status !== 0) return null;
+  if (run(tar, ['-xf', archive, '-C', dir]).status !== 0) return null;
   return { id: `real/engine-${ENGINE_TAG}`, dir, real: true };
 }
 
@@ -151,6 +172,27 @@ async function realFileProjects() {
   mkdirSync(cache, { recursive: true });
   const projects = [];
   for (const real of REAL_FILES) {
+    if (real.url) {
+      // One file on its own, kept in the cache under its checksum and written under its own name.
+      const name = real.url.split('/').pop();
+      const file = join(cache, `${real.sha256}-${name}`);
+      try {
+        if (!existsSync(file) || sha('sha256', readFileSync(file)) !== real.sha256) {
+          const response = await fetch(real.url);
+          if (!response.ok) throw new Error(`${response.status}`);
+          const bytes = Buffer.from(await response.arrayBuffer());
+          if (sha('sha256', bytes) !== real.sha256) throw new Error('not the file this gate was written against (its sha256 differs)');
+          writeFileSync(file, bytes);
+        }
+        const dir = join(work, real.project);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, name), readFileSync(file));
+        projects.push({ id: real.project, dir, real: true, noQuestions: true });
+      } catch (error) {
+        projects.push({ id: real.project, missing: `${real.url}: ${String(error?.message ?? error)}` });
+      }
+      continue;
+    }
     const tarball = join(cache, `${real.sha1}.tgz`);
     try {
       if (!existsSync(tarball) || sha('sha1', readFileSync(tarball)) !== real.sha1) {
@@ -162,7 +204,7 @@ async function realFileProjects() {
       }
       const unpacked = join(work, 'unpacked', real.sha1);
       mkdirSync(unpacked, { recursive: true });
-      if (run('tar', ['-xzf', tarball, '-C', unpacked, ...Object.keys(real.files)]).status !== 0) throw new Error(`could not unpack ${tarball}`);
+      if (run(tar, ['-xzf', tarball, '-C', unpacked, ...Object.keys(real.files)]).status !== 0) throw new Error(`could not unpack ${tarball}`);
       const dir = join(work, real.project);
       mkdirSync(dir, { recursive: true });
       for (const [path, sha256] of Object.entries(real.files)) {

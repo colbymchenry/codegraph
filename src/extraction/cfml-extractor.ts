@@ -1,4 +1,4 @@
-import type { Node as SyntaxNode } from 'web-tree-sitter';
+import type { Node as SyntaxNode, Parser, Tree } from 'web-tree-sitter';
 import { Node, Edge, ExtractionResult, ExtractionError, UnresolvedReference, Language } from '../types';
 import { generateNodeId, NodeIdAllocator } from './tree-sitter-helpers';
 import { TreeSitterExtractor } from './tree-sitter';
@@ -30,6 +30,8 @@ const TAG_EXPRESSION_TYPES: ReadonlySet<string> = new Set([
   'augmented_assignment_expression',
   'binary_expression',
   'unary_expression',
+  // `NOT x` / `!x`: its own node since tree-sitter-cfml 0.26.37, a `unary_expression` before.
+  'not_expression',
   'update_expression',
   'ternary_expression',
   'elvis_expression',
@@ -42,6 +44,52 @@ const TAG_EXPRESSION_TYPES: ReadonlySet<string> = new Set([
   'function_expression',
   'arrow_function',
 ]);
+
+/** Re-parses of a tag file at most, for `<cfscript>` blocks the tag grammar read past a close tag (closeUnclosedScriptBlocks). */
+const MAX_SCRIPT_REPARSES = 16;
+
+/**
+ * The `cf_script_content` nodes an ERROR holds: a `<cfscript>` block the tag
+ * grammar did not close. Only subtrees that hold an error are entered, so a
+ * clean part of the tree costs nothing.
+ */
+function unclosedScriptContents(root: SyntaxNode): SyntaxNode[] {
+  const found: SyntaxNode[] = [];
+  const cursor = root.walk();
+  const parents: string[] = [];
+  for (;;) {
+    const node = cursor.currentNode;
+    if (node.type === 'cf_script_content' && parents[parents.length - 1] === 'ERROR') found.push(node);
+    if (node.hasError && cursor.gotoFirstChild()) {
+      parents.push(node.type);
+      continue;
+    }
+    while (!cursor.gotoNextSibling()) {
+      if (!cursor.gotoParent()) {
+        cursor.delete();
+        return found;
+      }
+      parents.pop();
+    }
+  }
+}
+
+/** `needle` (ASCII, lowercase, led by `<`) in `text` between `from` and `to`, ASCII case ignored; -1 when absent. */
+function indexOfIgnoreCase(text: string, needle: string, from: number, to: number): number {
+  for (let at = text.indexOf('<', from); at !== -1 && at + needle.length <= to; at = text.indexOf('<', at + 1)) {
+    if (text.slice(at, at + needle.length).toLowerCase() === needle) return at;
+  }
+  return -1;
+}
+
+/**
+ * Extract a source with one grammar, as any file of that language is: the
+ * native kernel where it takes the language, the wasm extractor otherwise
+ * (tree-sitter.ts extractWithGrammar). The source is a part of the file — the
+ * whole of a bare-script file, a `<cfscript>` or `<cfquery>` body, the tag
+ * expressions — read under the file's own path.
+ */
+export type ExtractGrammar = (text: string, language: 'cfscript' | 'cfquery') => ExtractionResult;
 
 /** An expression in tag markup and the scope (function, component or file node) that owns its calls. */
 interface TagExpression {
@@ -80,12 +128,32 @@ export class CfmlExtractor {
   private unresolvedReferences: UnresolvedReference[] = [];
   private errors: ExtractionError[] = [];
   private tagExpressions: TagExpression[] = [];
+  private extractGrammar: ExtractGrammar;
+  /**
+   * `<cfscript>` bodies the tag grammar could not close, blanked for its parse
+   * (see closeUnclosedScriptBlocks): keyed by where the body ends (its
+   * `</cfscript>`), the body's own start and row in the file.
+   */
+  private blankedScriptBodies = new Map<number, { start: number; row: number }>();
+  /** The text the tag grammar parses: the source with the blanked bodies. */
+  private tagText: string;
+  /** Re-parses of the tag text so far (MAX_SCRIPT_REPARSES at most). */
+  private reparses = 0;
+  /** Closed `<cfscript>` blocks whose body ran over a close tag, found by this walk (overrunClose). */
+  private overrunScriptBodies: Array<{ start: number; row: number; close: number }> = [];
+  /** False once the text can be parsed no more: the tag grammar's reading of every block stands. */
+  private overrunChecks = true;
 
-  /** `language` is the file's detected language — `'cfml'` for `.cfc`/`.cfm`, `'cfscript'` for `.cfs`. Both dialect-switch internally; this only controls the language tag stamped onto emitted nodes/refs. */
-  constructor(filePath: string, source: string, language: Language = 'cfml') {
+  /**
+   * `language` is the file's detected language — `'cfml'` for `.cfc`/`.cfm`, `'cfscript'` for `.cfs`. Both dialect-switch internally; this only controls the language tag stamped onto emitted nodes/refs.
+   * `extractGrammar` extracts each part of the file the cfscript or cfquery grammar reads; by default the wasm extractor.
+   */
+  constructor(filePath: string, source: string, language: Language = 'cfml', extractGrammar?: ExtractGrammar) {
     this.filePath = filePath;
     this.source = source;
+    this.tagText = source;
     this.language = language;
+    this.extractGrammar = extractGrammar ?? ((text, grammar) => new TreeSitterExtractor(filePath, text, grammar).extract());
   }
 
   extract(): ExtractionResult {
@@ -116,8 +184,7 @@ export class CfmlExtractor {
 
   /** Modern bare-script `.cfc`/`.cfm`: delegate the whole file to the cfscript grammar. */
   private extractBareScript(): void {
-    const extractor = new TreeSitterExtractor(this.filePath, this.source, 'cfscript');
-    const result = extractor.extract();
+    const result = this.extractGrammar(this.source, 'cfscript');
 
     // cfscript's `component`/`interface` node has no `name` field — a CFC's
     // component name is always implicit from its file name, never declared
@@ -161,7 +228,7 @@ export class CfmlExtractor {
 
     // Within the file's budget, as every indexing parse (#3274).
     const budgetMs = indexParseBudgetMs(this.source.length);
-    const tree = parseWithinBudget(parser, this.source, budgetMs);
+    let tree = parseWithinBudget(parser, this.source, budgetMs);
     if (!tree) {
       this.errors.push({
         message: parseTimeoutMessage(budgetMs),
@@ -172,13 +239,135 @@ export class CfmlExtractor {
     }
 
     try {
-      const fileNode = this.createFileNode();
-      this.walkProgram(tree.rootNode, fileNode.id);
+      // A file whose tag tree has no error and no <cfscript> block read past a
+      // close tag is walked once, as it was before tree-sitter-cfml 0.26.38.
+      for (;;) {
+        let warnings: ExtractionError[] = [];
+        if (tree.rootNode.hasError) ({ tree, warnings } = this.closeUnclosedScriptBlocks(parser, tree, budgetMs));
+        this.startWalk(warnings);
+        const fileNode = this.createFileNode();
+        this.walkProgram(tree.rootNode, fileNode.id);
+        const overrun = this.overrunScriptBodies;
+        if (overrun.length === 0) break;
+        // Blocks the tag grammar read past their first `</cfscript>`: end each
+        // there, parse again, and walk the new tree from nothing.
+        for (const body of overrun) this.blankScriptBody(body.start, body.row, body.close);
+        const next = this.reparseTagText(parser, budgetMs);
+        if (next) {
+          tree.delete();
+          tree = next;
+        } else {
+          // Past the bound or the budget: the tag grammar's reading stands.
+          this.overrunChecks = false;
+        }
+      }
     } finally {
       // Trees hold wasm heap memory V8's GC never sees — free it per file.
       tree.delete();
     }
     this.extractTagExpressions();
+  }
+
+  /**
+   * Since tree-sitter-cfml 0.26.38 the tag grammar reads the strings of a
+   * `<cfscript>` body (so a `</cfscript>` inside a string no longer ends it,
+   * upstream's #56), and an unterminated string never ends for it. Depending
+   * on the quotes in the rest of the file, the block then either becomes an
+   * ERROR running to the end of the file (handled here) or is closed by a
+   * LATER block's `</cfscript>`, one `cf_script_tag` holding the markup
+   * between them (found by delegateScriptTag, which records it in
+   * overrunScriptBodies). One rule for both, v0.26.29's reading: such a body
+   * ends at its first textual `</cfscript>`. It is blanked up to there (every
+   * character but a line terminator made a space, so nothing after it moves),
+   * the tag grammar parses the text again, and delegateScriptTag hands the
+   * ORIGINAL body to the cfscript grammar, which reports the block's error. A
+   * file whose tag tree has neither shape is parsed once. At most
+   * MAX_SCRIPT_REPARSES more parses per file; past that, a block still under
+   * an ERROR is only warned about and a closed one is read as the tag grammar
+   * read it.
+   */
+  private closeUnclosedScriptBlocks(parser: Parser, first: Tree, budgetMs: number): { tree: Tree; warnings: ExtractionError[] } {
+    let tree = first;
+    for (;;) {
+      const unclosed = unclosedScriptContents(tree.rootNode);
+      const left: SyntaxNode[] = [];
+      let blanked = false;
+      for (const content of unclosed) {
+        const close = this.reparses < MAX_SCRIPT_REPARSES ? indexOfIgnoreCase(this.source, '</cfscript', content.startIndex, this.source.length) : -1;
+        if (close === -1 || content.endIndex <= close || this.blankedScriptBodies.has(close)) {
+          left.push(content);
+          continue;
+        }
+        this.blankScriptBody(content.startIndex, content.startPosition.row, close);
+        blanked = true;
+      }
+      const next = blanked ? this.reparseTagText(parser, budgetMs) : null;
+      if (!next) return { tree, warnings: left.map((content) => this.unclosedScriptWarning(content)) };
+      tree.delete();
+      tree = next;
+    }
+  }
+
+  /** Blank a `<cfscript>` body, from its start up to its first `</cfscript>`, in the text the tag grammar parses next. */
+  private blankScriptBody(start: number, row: number, close: number): void {
+    if (this.blankedScriptBodies.has(close)) return;
+    this.blankedScriptBodies.set(close, { start, row });
+    const text = this.tagText;
+    this.tagText = text.slice(0, start) + text.slice(start, close).replace(/[^\r\n\u2028\u2029]/g, ' ') + text.slice(close);
+  }
+
+  /** The tag grammar's tree of the blanked text, or null past MAX_SCRIPT_REPARSES or the parse budget. */
+  private reparseTagText(parser: Parser, budgetMs: number): Tree | null {
+    if (this.reparses >= MAX_SCRIPT_REPARSES) return null;
+    this.reparses++;
+    return parseWithinBudget(parser, this.tagText, budgetMs);
+  }
+
+  /** A walk of a (new) tag tree starts from nothing: what an abandoned walk made is dropped. */
+  private startWalk(warnings: ExtractionError[]): void {
+    this.nodes = [];
+    this.nodeIds = new NodeIdAllocator();
+    this.edges = [];
+    this.unresolvedReferences = [];
+    this.errors = [...warnings];
+    this.tagExpressions = [];
+    this.overrunScriptBodies = [];
+  }
+
+  /**
+   * Whether a closed `<cfscript>` block's body ran over a close tag (see
+   * closeUnclosedScriptBlocks): it holds a textual `</cfscript` before its
+   * end, and the cfscript grammar's tree of the whole body has an error. Upstream's
+   * #56 case, `</cfscript>` in a terminated string, parses clean and stays.
+   * A body without one costs one search of its own text; the script parse
+   * runs only for a body that holds one, within the parse budget. Without the
+   * cfscript grammar or past the budget the tag grammar's reading stands.
+   */
+  private overrunClose(content: SyntaxNode): number {
+    const close = indexOfIgnoreCase(this.source, '</cfscript', content.startIndex, content.endIndex);
+    if (close === -1) return -1;
+    const script = getParser('cfscript');
+    if (!script) return -1;
+    const body = this.source.substring(content.startIndex, content.endIndex);
+    const tree = parseWithinBudget(script, body, indexParseBudgetMs(body.length));
+    if (!tree) return -1;
+    const ranOver = tree.rootNode.hasError;
+    tree.delete();
+    return ranOver ? close : -1;
+  }
+
+  /** The `partial_parse` warning of a `<cfscript>` block the tag grammar left unclosed, at the block's own tag. */
+  private unclosedScriptWarning(content: SyntaxNode): ExtractionError {
+    const tagStart = this.source.lastIndexOf('<', content.startIndex - 1);
+    let row = content.startPosition.row;
+    for (let at = this.source.indexOf('\n', tagStart); at !== -1 && at < content.startIndex; at = this.source.indexOf('\n', at + 1)) row--;
+    const line = row + 1;
+    return {
+      message: `${this.filePath}: <cfscript> at line ${line} has a syntax error — the rest of the file is indexed, but calls inside that block may be missing from the graph`,
+      line,
+      severity: 'warning',
+      code: 'partial_parse',
+    };
   }
 
   /** Build the file's own `kind:'file'` node, spanning the whole source. Tag-based files need this explicitly — unlike `extractBareScript` (which delegates the whole file to `TreeSitterExtractor` and inherits its file node), `extractTagBased` walks the tree itself and has no other source of one. */
@@ -516,7 +705,7 @@ export class CfmlExtractor {
       pos = expr.endIndex;
     }
 
-    const result = new TreeSitterExtractor(this.filePath, parts.join(''), 'cfscript').extract();
+    const result = this.extractGrammar(parts.join(''), 'cfscript');
     for (const ref of result.unresolvedReferences) {
       const expr = this.tagExpressionAt(ref.line - 1, ref.column);
       // Only an expression's first line moved; its later lines are verbatim.
@@ -636,11 +825,20 @@ export class CfmlExtractor {
     const content = scriptTag.namedChildren.find((c: SyntaxNode) => c.type === 'cf_script_content');
     if (!content) return;
 
-    const inner = this.source.substring(content.startIndex, content.endIndex);
-    const startLine = content.startPosition.row;
+    // A body blanked for the tag grammar (closeUnclosedScriptBlocks) is read as written.
+    const blanked = this.blankedScriptBodies.get(content.endIndex);
+    if (!blanked && this.overrunChecks && this.reparses < MAX_SCRIPT_REPARSES) {
+      const close = this.overrunClose(content);
+      if (close !== -1) {
+        // Read past its close tag: the walk starts over once it is done (extractTagBased).
+        this.overrunScriptBodies.push({ start: content.startIndex, row: content.startPosition.row, close });
+        return;
+      }
+    }
+    const inner = this.source.substring(blanked?.start ?? content.startIndex, content.endIndex);
+    const startLine = blanked?.row ?? content.startPosition.row;
 
-    const extractor = new TreeSitterExtractor(this.filePath, inner, 'cfscript');
-    const result = extractor.extract();
+    const result = this.extractGrammar(inner, 'cfscript');
 
     // The inner TreeSitterExtractor always synthesizes its own `file`-kind
     // node scoped to just this snippet — drop it (and any edges touching it)
@@ -749,8 +947,7 @@ export class CfmlExtractor {
     const sql = this.source.substring(content.startIndex, content.endIndex);
     const startLine = content.startPosition.row;
 
-    const extractor = new TreeSitterExtractor(this.filePath, sql, 'cfquery');
-    const result = extractor.extract();
+    const result = this.extractGrammar(sql, 'cfquery');
 
     const innerFileNodeId = result.nodes.find((n) => n.kind === 'file')?.id;
     for (const ref of result.unresolvedReferences) {

@@ -557,7 +557,10 @@ export class CodeGraph {
 
     try {
       try {
-        removeDatabaseFiles(dbPath);
+        // On Windows, give a server that holds the project only to read it,
+        // and so has no writer lock the rebuild could wait on, time to see the
+        // rebuild and close the database (it looks once a second).
+        removeDatabaseFiles(dbPath, { heldRetryMs: 10_000 });
       } catch (err) {
         // POSIX unlinks an open file fine; this fires mainly on Windows when a
         // live daemon/MCP server still holds the database. Turn the raw EBUSY into

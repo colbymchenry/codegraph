@@ -1,0 +1,423 @@
+/**
+ * A server that holds a project on its own — a direct-mode session
+ * (`CODEGRAPH_NO_DAEMON=1`) or a launcher serving in-process because the
+ * daemon was unreachable — steps aside for `codegraph index` and comes back.
+ *
+ * The rebuild never stops such a server: it is the MCP host's own process, and
+ * stopping it would end the user's session. The server sees the rebuild's lock,
+ * answers calls for the project with guidance (never an error), closes every
+ * handle on the database, lets the writer lock go, and takes it back once the
+ * rebuild is over. The rebuild waits a bounded time for that. End to end, with
+ * real processes and the descriptors a server holds, in
+ * `index-daemon-rebuild.test.ts`; the pieces here.
+ */
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { spawn, type ChildProcess } from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import CodeGraph from '../src/index';
+import { NOT_STARTED, ToolHandler, __setLoadCodeGraphForTests, type ToolResult } from '../src/mcp/tools';
+import {
+  acquireWriterLockForRebuild,
+  getWriterPidPath,
+  isRebuildRunning,
+  readWriterLock,
+  rebuildHandoverWaitMs,
+  releaseWriterLock,
+  tryAcquireWriterLock,
+  REBUILD_HANDOVER_WAIT_MS,
+} from '../src/mcp/writer-lock';
+
+const DIST = path.resolve(__dirname, '../dist');
+// The engine as it ships: it loads the rest of the engine with require().
+const { MCPEngine } = require(path.join(DIST, 'mcp', 'engine.js')) as typeof import('../src/mcp/engine');
+
+const children: ChildProcess[] = [];
+const roots: string[] = [];
+
+/** A process that stays alive until it is stopped, to stand in for another server or a rebuild. */
+function liveProcess(script = 'setInterval(() => {}, 1000);'): ChildProcess & { said: () => string } {
+  const child = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'inherit'] });
+  children.push(child);
+  let said = '';
+  child.stdout!.on('data', (b) => { said += b; });
+  return Object.assign(child, { said: () => said });
+}
+
+/** A rebuild in another process: it takes `rebuild.pid`, as `codegraph index` does first. */
+function rebuildHolding(root: string): ReturnType<typeof liveProcess> {
+  const lock = path.join(DIST, 'mcp', 'writer-lock.js');
+  return liveProcess([
+    `const lock = require(${JSON.stringify(lock)});`,
+    `lock.tryAcquireWriterLock(${JSON.stringify(root)}, 'rebuild', 'rebuild.pid');`,
+    "console.log('holding');",
+    'setInterval(() => {}, 1000);',
+  ].join('\n'));
+}
+
+function writeWriterLock(root: string, pid: number, mode: string): void {
+  const pidPath = getWriterPidPath(root);
+  fs.mkdirSync(path.dirname(pidPath), { recursive: true });
+  fs.writeFileSync(pidPath, JSON.stringify({ pid, mode, startedAt: Date.now() }) + '\n');
+}
+
+async function until<T>(fn: () => T, timeout = 20000): Promise<NonNullable<T>> {
+  const end = Date.now() + timeout;
+  while (Date.now() < end) {
+    const value = fn();
+    if (value) return value as NonNullable<T>;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error('Timed out');
+}
+
+function text(result: ToolResult): string {
+  const first = result.content[0];
+  return first?.type === 'text' ? first.text : '';
+}
+
+async function project(symbol: string): Promise<string> {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cg-handover-')));
+  roots.push(root);
+  fs.writeFileSync(path.join(root, 'app.ts'), `export function ${symbol}() { return 1; }\n`);
+  const cg = await CodeGraph.init(root, { index: false });
+  await cg.indexAll();
+  cg.close();
+  return root;
+}
+
+afterEach(async () => {
+  for (const child of children.splice(0)) {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await until(() => child.exitCode !== null || child.signalCode !== null);
+  }
+  for (const root of roots.splice(0)) {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+});
+
+describe('the rebuild waits for a server to step aside', () => {
+  let root: string;
+  beforeEach(() => {
+    root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cg-handover-lock-')));
+    roots.push(root);
+  });
+
+  it('takes the writer lock once a direct-mode or fallback server lets it go', async () => {
+    for (const mode of ['direct', 'fallback']) {
+      const server = liveProcess();
+      writeWriterLock(root, server.pid!, mode);
+      setTimeout(() => fs.unlinkSync(getWriterPidPath(root)), 300);
+      const told: number[] = [];
+      const started = Date.now();
+      const result = await acquireWriterLockForRebuild(root, 10_000, (holder) => told.push(holder.pid), { pollMs: 25 });
+      expect(result.kind).toBe('acquired');
+      expect(readWriterLock(root)).toMatchObject({ pid: process.pid, mode: 'rebuild' });
+      expect(Date.now() - started).toBeGreaterThanOrEqual(250);
+      // One line saying whom it waits for, not one per poll.
+      expect(told).toEqual([server.pid]);
+      releaseWriterLock(root);
+    }
+  });
+
+  it('gives up at its deadline on a server that never lets go, and names it', async () => {
+    const server = liveProcess();
+    writeWriterLock(root, server.pid!, 'direct');
+    const told: number[] = [];
+    const started = Date.now();
+    const result = await acquireWriterLockForRebuild(root, 400, (holder) => told.push(holder.pid), { pollMs: 25 });
+    expect(result.kind).toBe('taken');
+    expect(result.kind === 'taken' && result.existing?.pid).toBe(server.pid);
+    expect(told).toEqual([server.pid]);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(400);
+  });
+
+  it('does not wait for a holder that does not step aside', async () => {
+    // A daemon is stopped by the rebuild before this, and is never waited for.
+    const daemon = liveProcess();
+    writeWriterLock(root, daemon.pid!, 'daemon');
+    let told = false;
+    const sleeps: number[] = [];
+    const result = await acquireWriterLockForRebuild(root, 10_000, () => { told = true; },
+      { sleep: async (ms) => { sleeps.push(ms); } });
+    expect(result.kind).toBe('taken');
+    expect(result.kind === 'taken' && result.existing?.pid).toBe(daemon.pid);
+    expect(told).toBe(false);
+    expect(sleeps).toEqual([]);
+  });
+
+  it('sleeps between tries on a lock that is taken but cannot be read, instead of spinning', async () => {
+    // A lock file that cannot be read or taken: on Windows a deleted file a
+    // handle still has open stays like this until the handle closes. A folder
+    // in its place behaves the same way on every platform.
+    const pidPath = getWriterPidPath(root);
+    fs.mkdirSync(pidPath, { recursive: true });
+    const sleeps: number[] = [];
+    let told = false;
+    const result = await acquireWriterLockForRebuild(root, 60_000, () => { told = true; }, {
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        // It goes away after the third wait; every try before then slept first.
+        if (sleeps.length === 3) fs.rmdirSync(pidPath);
+      },
+    });
+    expect(result.kind).toBe('acquired');
+    expect(sleeps).toHaveLength(3);
+    expect(sleeps.every((ms) => ms > 0 && ms <= 5)).toBe(true);
+    expect(told).toBe(false);
+    releaseWriterLock(root);
+  });
+
+  it('waits a minute unless CODEGRAPH_REBUILD_WAIT_MS says otherwise', () => {
+    const saved = process.env.CODEGRAPH_REBUILD_WAIT_MS;
+    try {
+      delete process.env.CODEGRAPH_REBUILD_WAIT_MS;
+      expect(rebuildHandoverWaitMs()).toBe(REBUILD_HANDOVER_WAIT_MS);
+      expect(REBUILD_HANDOVER_WAIT_MS).toBe(60_000);
+      process.env.CODEGRAPH_REBUILD_WAIT_MS = '1500';
+      expect(rebuildHandoverWaitMs()).toBe(1500);
+      process.env.CODEGRAPH_REBUILD_WAIT_MS = 'soon';
+      expect(rebuildHandoverWaitMs()).toBe(REBUILD_HANDOVER_WAIT_MS);
+    } finally {
+      if (saved === undefined) delete process.env.CODEGRAPH_REBUILD_WAIT_MS;
+      else process.env.CODEGRAPH_REBUILD_WAIT_MS = saved;
+    }
+  });
+
+  it('counts a rebuild whose process is gone as over, so no server stays aside for ever', async () => {
+    const gone = spawn(process.execPath, ['-e', '']);
+    await until(() => gone.exitCode !== null);
+    // A killed rebuild leaves both locks naming its process.
+    expect(tryAcquireWriterLock(root, 'rebuild', 'rebuild.pid').kind).toBe('acquired');
+    fs.writeFileSync(getWriterPidPath(root, 'rebuild.pid'), JSON.stringify({ pid: gone.pid, mode: 'rebuild', startedAt: 1 }) + '\n');
+    writeWriterLock(root, gone.pid!, 'rebuild');
+    expect(isRebuildRunning(root)).toBe(false);
+    // A live one is running, by either lock.
+    const rebuild = liveProcess();
+    writeWriterLock(root, rebuild.pid!, 'rebuild');
+    expect(isRebuildRunning(root)).toBe(true);
+    fs.writeFileSync(getWriterPidPath(root, 'rebuild.pid'), JSON.stringify({ pid: rebuild.pid, mode: 'rebuild', startedAt: 1 }) + '\n');
+    fs.unlinkSync(getWriterPidPath(root));
+    expect(isRebuildRunning(root)).toBe(true);
+  });
+});
+
+describe('calls while the server has stepped aside', () => {
+  let handler: ToolHandler | null = null;
+  let graphs: CodeGraph[] = [];
+
+  beforeEach(() => { __setLoadCodeGraphForTests(CodeGraph); });
+  afterEach(async () => {
+    __setLoadCodeGraphForTests(null);
+    await handler?.closeAll();
+    handler = null;
+    for (const graph of graphs.splice(0)) graph.close();
+  });
+
+  it('answer with guidance for the project being rebuilt, and serve every other project', async () => {
+    const rebuilt = await project('rebuiltOne');
+    const other = await project('otherOne');
+    const cg = CodeGraph.openSync(rebuilt);
+    graphs.push(cg);
+    handler = new ToolHandler(cg);
+    handler.setRebuildFence(rebuilt);
+
+    for (const args of [{ query: 'rebuiltOne' }, { query: 'rebuiltOne', projectPath: rebuilt }, { query: 'rebuiltOne', projectPath: path.join(rebuilt, 'app.ts') }]) {
+      const result = await handler.execute('codegraph_search', args);
+      expect(result.isError).not.toBe(true);
+      expect(text(result)).toContain('rebuild is in progress');
+      expect(text(result)).toContain('Ask again in a few seconds');
+    }
+    const elsewhere = await handler.execute('codegraph_search', { query: 'otherOne', projectPath: other });
+    expect(elsewhere.isError).not.toBe(true);
+    expect(text(elsewhere)).toContain('otherOne');
+    // The prompt hook has its own explore to fall back on: nothing to inject.
+    expect(await handler.execute('codegraph_explore', { query: 'rebuiltOne' }, undefined, undefined, { startNow: true })).toBe(NOT_STARTED);
+
+    handler.setRebuildFence(null);
+    const back = await handler.execute('codegraph_search', { query: 'rebuiltOne' });
+    expect(text(back)).toContain('rebuiltOne');
+    expect(text(back)).not.toContain('rebuild is in progress');
+  });
+});
+
+describe('an engine that holds the project on its own', () => {
+  let engine: InstanceType<typeof MCPEngine> | null = null;
+  afterEach(async () => {
+    await engine?.stop();
+    engine = null;
+  });
+
+  it('steps aside for a rebuild, answers meanwhile, and comes back in the mode it held the writer lock', async () => {
+    const root = await project('heldSymbol');
+    engine = new MCPEngine({ writerLockRoot: root, rebuildHandover: { root } });
+    await engine.ensureInitialized(root);
+    await until(() => readWriterLock(root)?.ready);
+    expect(readWriterLock(root)).toMatchObject({ pid: process.pid, mode: 'fallback' });
+
+    const rebuild = rebuildHolding(root);
+    await until(() => rebuild.said().includes('holding'));
+    // Noticed on the next call even before the monitor looks.
+    const during = await engine.getToolHandler().execute('codegraph_search', { query: 'heldSymbol' });
+    expect(during.isError).not.toBe(true);
+    expect(text(during)).toContain('rebuild is in progress');
+    expect(engine.isSteppedAside()).toBe(true);
+    // Nothing is held for the rebuild to wait on.
+    await until(() => readWriterLock(root) === null);
+    expect(engine.hasDefaultCodeGraph()).toBe(false);
+
+    rebuild.kill('SIGKILL');
+    await until(() => !engine!.isSteppedAside(), 20000);
+    expect(readWriterLock(root)).toMatchObject({ pid: process.pid, mode: 'fallback' });
+    const after = await engine.getToolHandler().execute('codegraph_search', { query: 'heldSymbol' });
+    expect(after.isError).not.toBe(true);
+    expect(text(after)).toContain('heldSymbol');
+    expect(engine.getToolHandler().hasDefaultCodeGraph()).toBe(true);
+  });
+
+  it('releases everything when stopped while aside, and never comes back', async () => {
+    const root = await project('stoppedSymbol');
+    engine = new MCPEngine({ writerLockRoot: root, rebuildHandover: { root } });
+    await engine.ensureInitialized(root);
+    await until(() => readWriterLock(root)?.ready);
+
+    const rebuild = rebuildHolding(root);
+    await until(() => rebuild.said().includes('holding'));
+    await until(() => engine!.isSteppedAside() && readWriterLock(root) === null);
+    await engine.stop();
+    engine = null;
+
+    rebuild.kill('SIGKILL');
+    await until(() => rebuild.exitCode !== null || rebuild.signalCode !== null);
+    // Longer than the way back takes: it must not take the writer lock again.
+    await new Promise((r) => setTimeout(r, 1000));
+    expect(readWriterLock(root)).toBeNull();
+  });
+
+  it('is not the shared daemon: an engine without the hand-over never steps aside for its default project', async () => {
+    const root = await project('daemonSymbol');
+    engine = new MCPEngine({ watch: false });
+    await engine.ensureInitialized(root);
+    const rebuild = rebuildHolding(root);
+    await until(() => rebuild.said().includes('holding'));
+    await new Promise((r) => setTimeout(r, 500));
+    expect(engine.isSteppedAside()).toBe(false);
+    expect(engine.hasDefaultCodeGraph()).toBe(true);
+  });
+});
+
+describe('a project held by projectPath', () => {
+  let engine: InstanceType<typeof MCPEngine> | null = null;
+  afterEach(async () => {
+    await engine?.stop();
+    engine = null;
+  });
+
+  it('is closed alone for its rebuild, by any engine, and reopened by the next call that names it', async () => {
+    // The shared daemon's kind of engine: no hand-over for its default project.
+    const own = await project('ownSymbol');
+    const second = await project('secondSymbol');
+    engine = new MCPEngine({ watch: true });
+    await engine.ensureInitialized(own);
+    const handler = engine.getToolHandler();
+    const first = await handler.execute('codegraph_search', { query: 'secondSymbol', projectPath: second });
+    expect(text(first)).toContain('secondSymbol');
+    // Its lease holds that project's writer lock, in fallback mode: what the rebuild waits on.
+    await until(() => readWriterLock(second)?.ready);
+    expect(readWriterLock(second)).toMatchObject({ pid: process.pid, mode: 'fallback' });
+
+    const rebuild = rebuildHolding(second);
+    await until(() => rebuild.said().includes('holding'));
+    // The monitor sees it with nobody calling, and lets that project go.
+    await until(() => readWriterLock(second) === null, 20000);
+    expect(handler.heldProjectRoots()).toEqual([]);
+    // Same handler: nothing the session knows is reset, and its own project is served.
+    expect(engine.getToolHandler()).toBe(handler);
+    expect(engine.isSteppedAside()).toBe(false);
+    const ownDuring = await handler.execute('codegraph_search', { query: 'ownSymbol' });
+    expect(text(ownDuring)).toContain('ownSymbol');
+    const during = await handler.execute('codegraph_search', { query: 'secondSymbol', projectPath: second });
+    expect(during.isError).not.toBe(true);
+    expect(text(during)).toContain('rebuild is in progress');
+
+    rebuild.kill('SIGKILL');
+    await until(() => rebuild.exitCode !== null || rebuild.signalCode !== null);
+    const after = await handler.execute('codegraph_search', { query: 'secondSymbol', projectPath: second });
+    expect(after.isError).not.toBe(true);
+    expect(text(after)).toContain('secondSymbol');
+    expect(handler.heldProjectRoots()).toEqual([second]);
+    await until(() => readWriterLock(second)?.pid === process.pid);
+  });
+
+  it('a call that names it while its rebuild starts is answered with the guidance at once', async () => {
+    const own = await project('ownSymbol');
+    const second = await project('secondSymbol');
+    engine = new MCPEngine({ watch: true });
+    await engine.ensureInitialized(own);
+    const handler = engine.getToolHandler();
+    await handler.execute('codegraph_search', { query: 'secondSymbol', projectPath: second });
+    // Taken here, in a process of its own, right before the call.
+    const rebuild = rebuildHolding(second);
+    await until(() => rebuild.said().includes('holding'));
+    const during = await handler.execute('codegraph_search', { query: 'secondSymbol', projectPath: second });
+    expect(during.isError).not.toBe(true);
+    expect(text(during)).toContain('rebuild is in progress');
+    await until(() => readWriterLock(second) === null, 20000);
+  });
+});
+
+describe('a query pool letting a project go', () => {
+  /** A stand-in worker: ready at once; answers a release unless told not to. */
+  function fakeWorker(answers: boolean) {
+    const posted: Array<{ type?: string; id?: number; root?: string }> = [];
+    let onMessage: ((m: unknown) => void) | null = null;
+    let onExit: ((code: number) => void) | null = null;
+    const worker = {
+      posted,
+      exit: () => onExit?.(1),
+      on(event: string, cb: (arg: never) => void) {
+        if (event === 'message') onMessage = cb as (m: unknown) => void;
+        if (event === 'exit') onExit = cb as (code: number) => void;
+      },
+      postMessage(msg: unknown) {
+        const m = msg as { type?: string; id?: number; root?: string };
+        posted.push(m);
+        if (m.type === 'release' && answers) setTimeout(() => onMessage?.({ type: 'released', id: m.id }), 0);
+        if (m.type === 'close') setTimeout(() => onExit?.(0), 0);
+      },
+      terminate() { setTimeout(() => onExit?.(0), 0); return Promise.resolve(0); },
+    };
+    setTimeout(() => onMessage?.({ type: 'ready', ok: true }), 0);
+    return worker;
+  }
+
+  it('asks every worker to close it and waits for each to say so', async () => {
+    const { QueryPool } = await import('../src/mcp/query-pool');
+    const worker = fakeWorker(true);
+    const pool = new QueryPool({ root: null, size: 1, createWorker: () => worker });
+    await pool.releaseRoot('/some/project');
+    expect(worker.posted).toContainEqual(expect.objectContaining({ type: 'release', root: '/some/project' }));
+    await pool.destroy();
+  });
+
+  it('goes on without a worker that never answers, and says so', async () => {
+    const { QueryPool } = await import('../src/mcp/query-pool');
+    const lines: string[] = [];
+    const worker = fakeWorker(false);
+    const pool = new QueryPool({ root: null, size: 1, createWorker: () => worker, log: (l) => lines.push(l) });
+    await pool.releaseRoot('/some/project', 50);
+    expect(lines.join('\n')).toContain('did not close /some/project');
+    await pool.destroy();
+  });
+
+  it('counts a worker that goes away as done', async () => {
+    const { QueryPool } = await import('../src/mcp/query-pool');
+    const worker = fakeWorker(false);
+    const pool = new QueryPool({ root: null, size: 1, createWorker: () => worker, log: () => {} });
+    const released = pool.releaseRoot('/some/project', 60_000);
+    worker.exit();
+    await released;
+    await pool.destroy();
+  });
+});

@@ -1,6 +1,7 @@
 //! getPrecedingDocstring / cleanCommentMarkers — faithful port of
 //! src/extraction/tree-sitter-helpers.ts (#780 wrapper-climb semantics).
 
+use crate::textutil::{is_js_space, js_trim, JS_SPACE_CLASS};
 use regex::Regex;
 use std::sync::OnceLock;
 use tree_sitter::Node;
@@ -40,11 +41,13 @@ struct Cleaners {
     dashes: Regex,
     hash: Regex,
     percent: Regex,
-    star_cont: Regex,
 }
 
 fn cleaners() -> &'static Cleaners {
     static C: OnceLock<Cleaners> = OnceLock::new();
+    // The line strips' `\s` is JS `\s` (JS_SPACE_CLASS), not the regex
+    // crate's: that one counts U+0085 and not U+FEFF, the reverse of JS.
+    let s = JS_SPACE_CLASS;
     C.get_or_init(|| Cleaners {
         block_open: Regex::new(r"^/\*+!?").unwrap(),
         block_close: Regex::new(r"\*+/$").unwrap(),
@@ -54,12 +57,45 @@ fn cleaners() -> &'static Cleaners {
         paren_star_close: Regex::new(r"\*\)$").unwrap(),
         brace_open: Regex::new(r"^\{").unwrap(),
         brace_close: Regex::new(r"\}$").unwrap(),
-        slashes: Regex::new(r"\A//[/!]?\s?").unwrap(),
-        dashes: Regex::new(r"\A--\s?").unwrap(),
-        hash: Regex::new(r"\A#\s?").unwrap(),
-        percent: Regex::new(r"\A%+\s?").unwrap(),
-        star_cont: Regex::new(r"\A\s*\*\s?").unwrap(),
+        slashes: Regex::new(&format!(r"\A//[/!]?{s}?")).unwrap(),
+        dashes: Regex::new(&format!(r"\A--{s}?")).unwrap(),
+        hash: Regex::new(&format!(r"\A#{s}?")).unwrap(),
+        percent: Regex::new(&format!(r"\A%+{s}?")).unwrap(),
     })
+}
+
+/// One of the line strips above, tried at byte `pos` of `s`: the bytes it
+/// matches. None of them matches empty.
+fn regex_at(pat: &Regex) -> impl FnMut(&str, usize) -> Option<usize> + '_ {
+    move |s, pos| pat.find(&s[pos..]).filter(|m| !m.is_empty()).map(|m| m.end())
+}
+
+/// The block-continuation strip `^\s*\*\s?` (JS `\s`) tried at byte `pos` of
+/// `s`: the bytes it matches. The greedy `\s*` may cross line terminators
+/// (the CRLF shape that leaves a bare `\r`, see `js_multiline_strip`); `*` is
+/// not a space, so greedy-then-`\*` needs no backtracking.
+///
+/// It is tried after every line terminator, and a run of n terminators holds
+/// n line starts whose `\s*` all end where the run ends: scanning the run
+/// again from each, as a regex does, costs n² (a comment of 160,000 blank
+/// lines took a minute). `run` is the last whitespace run scanned, `(start,
+/// end)` in bytes: every character in `start..end` is a JS space and the one
+/// at `end` is not, so from any `pos` in `start..=end` the run ends at `end`.
+fn star_continuation_at(s: &str, pos: usize, run: &mut Option<(usize, usize)>) -> Option<usize> {
+    let end = match *run {
+        Some((start, end)) if start <= pos && pos <= end => end,
+        _ => {
+            let end = s.len() - s[pos..].trim_start_matches(is_js_space).len();
+            *run = Some((pos, end));
+            end
+        }
+    };
+    if !s[end..].starts_with('*') {
+        return None;
+    }
+    let after = end + 1;
+    let opt_space = s[after..].chars().next().filter(|c| is_js_space(*c)).map_or(0, char::len_utf8);
+    Some(after + opt_space - pos)
 }
 
 /// JS multiline `^` anchors after \n, \r, U+2028, U+2029; the regex crate's
@@ -72,12 +108,13 @@ fn is_js_line_terminator(ch: char) -> bool {
     matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
-/// JS-semantics `str.replace(/^<pat>/gm, "")`: try the \A-anchored `pat` at
-/// position 0 and after every JS line terminator, left to right, resuming
-/// after each match's end — a faithful /g replace. (Remaining known
-/// divergence: JS `\s` includes U+FEFF, Rust's does not; an embedded BOM
-/// inside a comment is accepted as unreachable.)
-fn js_multiline_strip(s: &str, pat: &Regex) -> String {
+/// JS-semantics `str.replace(/^<pat>/gm, "")`: try `pat` at position 0 and
+/// after every JS line terminator, left to right, resuming after each match's
+/// end — a faithful /g replace. `pat(s, pos)` is one `^<pat>` tried at byte
+/// `pos` of `s`, the bytes it matches, never empty; it spells JS `\s` out
+/// (`JS_SPACE_CLASS`, `is_js_space`), so U+FEFF is a space and U+0085 is not,
+/// as in JS.
+fn js_multiline_strip(s: &str, mut pat: impl FnMut(&str, usize) -> Option<usize>) -> String {
     let mut out = String::with_capacity(s.len());
     let mut last = 0usize;
     let mut pos = 0usize;
@@ -85,13 +122,11 @@ fn js_multiline_strip(s: &str, pat: &Regex) -> String {
         let at_line_start = pos == 0
             || s[..pos].chars().next_back().is_some_and(is_js_line_terminator);
         if at_line_start {
-            if let Some(m) = pat.find(&s[pos..]) {
-                if !m.is_empty() {
-                    out.push_str(&s[last..pos]);
-                    last = pos + m.end();
-                    pos = last;
-                    continue;
-                }
+            if let Some(len) = pat(s, pos) {
+                out.push_str(&s[last..pos]);
+                last = pos + len;
+                pos = last;
+                continue;
             }
         }
         match s[pos..].chars().next() {
@@ -103,10 +138,11 @@ fn js_multiline_strip(s: &str, pat: &Regex) -> String {
     out
 }
 
-/// cleanCommentMarkers — strip comment syntax, keep the prose.
+/// cleanCommentMarkers — strip comment syntax, keep the prose. Both trims are
+/// JS `trim()` (`js_trim`).
 pub fn clean_comment_markers(comment: &str) -> String {
     let c = cleaners();
-    let mut s = comment.trim().to_string();
+    let mut s = js_trim(comment).to_string();
     if s.starts_with("/*") {
         s = c.block_open.replace(&s, "").into_owned();
         s = c.block_close.replace(&s, "").into_owned();
@@ -120,12 +156,13 @@ pub fn clean_comment_markers(comment: &str) -> String {
         s = c.brace_open.replace(&s, "").into_owned();
         s = c.brace_close.replace(&s, "").into_owned();
     }
-    s = js_multiline_strip(&s, &c.slashes);
-    s = js_multiline_strip(&s, &c.dashes);
-    s = js_multiline_strip(&s, &c.hash);
-    s = js_multiline_strip(&s, &c.percent);
-    s = js_multiline_strip(&s, &c.star_cont);
-    s.trim().to_string()
+    s = js_multiline_strip(&s, regex_at(&c.slashes));
+    s = js_multiline_strip(&s, regex_at(&c.dashes));
+    s = js_multiline_strip(&s, regex_at(&c.hash));
+    s = js_multiline_strip(&s, regex_at(&c.percent));
+    let mut run = None;
+    s = js_multiline_strip(&s, |t, p| star_continuation_at(t, p, &mut run));
+    js_trim(&s).to_string()
 }
 
 /// getPrecedingDocstring — collect the comment run immediately preceding the
@@ -240,15 +277,12 @@ fn preceding_docstring_with(
     if doc_comments.is_empty() {
         return None;
     }
-    Some(
-        doc_comments
-            .iter()
-            .map(|c| clean_comment_markers(&src[c.byte_range()]))
-            .collect::<Vec<_>>()
-            .join("\n")
-            .trim()
-            .to_string(),
-    )
+    let joined = doc_comments
+        .iter()
+        .map(|c| clean_comment_markers(&src[c.byte_range()]))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(js_trim(&joined).to_string())
 }
 
 /// isDirective (tree-sitter-helpers.ts) — a comment directive Go tools read,
@@ -304,6 +338,73 @@ mod tests {
             clean_comment_markers("// a\r\n// b"),
             "a\r\nb"
         );
+    }
+
+    /// Whitespace is JavaScript's in both trims and in every line strip's
+    /// `\s`: U+FEFF and U+3000 are stripped, U+0085 is kept (it is no JS
+    /// space), on line, block, hash and dash comments alike. Expected values
+    /// are what cleanCommentMarkers returns under node for the same inputs.
+    #[test]
+    fn whitespace_is_javascripts() {
+        let (bom, nel) = ('\u{FEFF}', '\u{85}');
+        assert_eq!(clean_comment_markers(&format!("{bom}// a{bom}")), "a");
+        assert_eq!(clean_comment_markers(&format!("//{bom}a")), "a");
+        assert_eq!(clean_comment_markers(&format!("{nel}// a{nel}")), format!("{nel}// a{nel}"));
+        assert_eq!(clean_comment_markers(&format!("//{nel}a")), format!("{nel}a"));
+        assert_eq!(clean_comment_markers(&format!("#{bom}a\n#{nel}b")), format!("a\n{nel}b"));
+        assert_eq!(clean_comment_markers("--\u{3000}a"), "a");
+        assert_eq!(clean_comment_markers(&format!("/**\n{bom}* a\n{nel}* b\n */")), format!("a\n{nel}* b"));
+        assert_eq!(clean_comment_markers(&format!("/* a{nel} */")), format!("a{nel}"));
+        assert_eq!(clean_comment_markers(&format!("/* a{bom} */")), "a");
+    }
+
+    /// The block-continuation strip across runs of line terminators: each
+    /// line start in a run reads to the run's end, and the run is scanned
+    /// once. Expected values are cleanCommentMarkers under node.
+    #[test]
+    fn continuation_strip_across_terminator_runs() {
+        assert_eq!(clean_comment_markers("%\r\r\rx"), "x");
+        assert_eq!(clean_comment_markers("%\u{2028}\u{2028}\u{2028}x"), "x");
+        assert_eq!(clean_comment_markers("%\r\r\r*x"), "x");
+        assert_eq!(clean_comment_markers("%\r \r \r *  x"), "x");
+        assert_eq!(clean_comment_markers("%a\r\r*b"), "a\rb");
+        assert_eq!(clean_comment_markers("%a\r\r\rb\r *c"), "a\r\r\rb\rc");
+        assert_eq!(clean_comment_markers("/*a\r\n\r\n*b*/"), "a\rb");
+        assert_eq!(clean_comment_markers("/**a\r\n \r\n * b\r\n\r\nc */"), "a\rb\r\n\r\nc");
+        assert_eq!(clean_comment_markers("/*a\u{2029}\u{2029} \u{2029}*b\u{2028}c*/"), "a\u{2029}b\u{2028}c");
+        assert_eq!(clean_comment_markers("/*\r\n\r\n\r\nx */"), "x");
+        assert_eq!(clean_comment_markers("/**\n\n\n * a\n\n\n * b\n */"), "a\nb");
+        assert_eq!(clean_comment_markers("//\n\n\nx"), "x");
+        assert_eq!(clean_comment_markers("/*\n \n \n*/"), "");
+    }
+
+    /// A comment holding a long run of line terminators: the continuation
+    /// strip, tried at every line start, read the rest of the run from each
+    /// (a regex `^\s*\*`), so 160,000 terminators took 16 to 63 s (Erlang
+    /// verification round 3). Now it costs about what a comment of as many
+    /// spaces does, which has one line start. Timed in release only, against
+    /// that comment, with a wide margin.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn a_long_run_of_line_terminators_cleans_in_linear_time() {
+        let time = |s: &str| {
+            (0..3)
+                .map(|_| {
+                    let t0 = std::time::Instant::now();
+                    std::hint::black_box(clean_comment_markers(s));
+                    t0.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let n = 160_000;
+        let spaces = time(&format!("/*{}x */", " ".repeat(n)));
+        for t in ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}"] {
+            for s in [format!("/*{}x */", t.repeat(n)), format!("%{}x", t.repeat(n)), format!("%{}x", format!("{t} ").repeat(n))] {
+                let runs = time(&s);
+                assert!(runs <= spaces * 10 + std::time::Duration::from_millis(50), "{t:?}: {runs:?} against {spaces:?}");
+            }
+        }
     }
 
     /// A `step_over` kind is passed without ending the run, and the comments

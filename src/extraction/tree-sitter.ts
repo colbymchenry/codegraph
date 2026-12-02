@@ -11069,7 +11069,10 @@ export function extractFromSource(
     // filename fallback as a bare-script `.cfc` — without it a `.cfs` whose
     // `component { ... }` declares no name (the grammar has no `name` field;
     // CFML never spells one in source) stays `<anonymous>`.
-    const extractor = new CfmlExtractor(filePath, source, detectedLanguage);
+    // Each part a grammar reads goes through the kernel where its language
+    // routes, as an Objective-C++ file's parts do (extractObjcpp, below).
+    const extractor = new CfmlExtractor(filePath, source, detectedLanguage,
+      (text, language) => extractWithGrammar(filePath, text, language));
     result = extractor.extract();
   } else if (isFileLevelOnlyLanguage(detectedLanguage)) {
     // No symbol extraction at this stage — files are tracked at the file-record
