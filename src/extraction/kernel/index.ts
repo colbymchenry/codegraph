@@ -40,8 +40,8 @@ export { decodeExtractBuffers } from './decode';
  * the language's error-tree policy lets the kernel parse the file again as
  * UTF-16, which builds the reference's own tree, and read that
  * (codegraph-kernel/src/tree.rs, docs/design/kernel-error-trees.md). Python,
- * Java, Go, C, Objective-C and Pascal do so, and C++ for its all-ASCII files;
- * the rest still defer.
+ * Java, Go, C, Objective-C, Pascal and Solidity do so, and C++ for its all-ASCII
+ * files; the rest still defer.
  */
 const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   'typescript',
@@ -168,8 +168,10 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // full-init dump-diffs byte-identical ×3. Error incidence is the 2024
   // grammar's lag behind the language (named mapping parameters, file-level
   // events, `using … global`): 0% on v3-core, 3% chainlink, 13% OZ, both
-  // arms — sweeps over OZ-style code use --max-deferral 0.2; a JUMP past the
-  // wasm arm's own hasError count is the bug signal.
+  // arms. Solidity reads those files natively too (2026-12-02), on the same
+  // UTF-16 parse as Python and Java, at parity in emission order
+  // (docs/design/kernel-error-trees.md): no Solidity file defers for a parse
+  // error, so any Solidity deferral is the bug signal.
   'solidity',
   // Rust port milestone 1 (2026-11-30): parity swept 0-diff on cowboy/
   // ejabberd/emqx (3,112 clean files incl. the OTP .app/.app.src resource

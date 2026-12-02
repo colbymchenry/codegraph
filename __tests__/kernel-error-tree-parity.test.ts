@@ -23,6 +23,7 @@
  *    the parser gave up on in a `.mm` is read as the class's.
  * 2f. Pascal (policy All): the same on the pre-parsed text, and a text per
  *    shape the reference reads from a broken file's source text.
+ * 2g. Solidity (policy All): as Python.
  * 3. A language on policy Defer still defers a broken file.
  * 4. Policy Ascii, set per thread through the test-support export, on
  *    languages that ship on All.
@@ -862,6 +863,80 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
     });
   });
 
+  describe('2g. Solidity reads its trees with errors natively', () => {
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertSolidityParity(filePath: string, source: string, minNodes = 1): ExtractionResult {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'solidity';
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('solidity', source, 'utf8', BUDGET_MS).startsWith('E'), `${filePath}: a tree with an error`).toBe(true);
+      const viaKernel = tryKernelExtract(filePath, source, 'solidity');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'solidity');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = canon(viaKernel!);
+      const w = canon(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    for (const [name, minNodes] of [['broken-shapes.sol', 30], ['broken-wide.sol', 6]] as const) {
+      it(`${name}, LF and CRLF`, () => {
+        assertSolidityParity(`src/${name}`, read(name), minNodes);
+        assertSolidityParity(`src/crlf-${name}`, crlf(read(name)), minNodes);
+      });
+    }
+
+    // One shape per text (kernel-error-trees.md, Solidity's table).
+    const SHAPES: Record<string, string> = {
+      'an ERROR child of the source unit (a file-level event)': 'event FileEvent(address indexed who);\ncontract C { function f() public { emit FileEvent(msg.sender); } }\n',
+      'an ERROR child of a contract body': 'contract C {\n  uint transient lock;\n  function f() public { g(); }\n}\n',
+      'an ERROR child of a function body': 'contract C {\n  function f() public {\n    g(1;\n    h();\n  }\n}\n',
+      'a broken heritage list (ancestors still emitted)': 'contract C is A, B.D, {\n  function f() public {}\n}\ncontract E is { }\n',
+      'a contract with storage at a layout': 'contract C layout at 0x10 {\n  uint x;\n}\n',
+      'a broken struct and enum': 'struct S { uint a uint b; }\nenum E { A, , C }\ncontract C { struct T { uint ; } }\n',
+      'a broken event and error': 'contract C {\n  event E(uint a, );\n  error Err(address who;\n  function f() public { revert Err(msg.sender); }\n}\n',
+      'modifier invocations that never close': 'contract C {\n  constructor(uint s) Base(s onlyOwner {}\n  function f() public whenNotPaused( onlyOwner {}\n}\n',
+      'calls, emits and reverts that never close': 'contract C {\n  function f() public {\n    emit E(1;\n    revert Err(2;\n    t.call{value: 1}(;\n    new A(;\n    this.g(;\n  }\n}\n',
+      'imports without a source': 'import ;\nimport {A} from ;\nimport "";\nimport "a.sol";\n',
+      'a constant without a value, a type without a name': 'uint constant K = ;\nuint constant L = M;\ntype = uint;\ntype T is uint;\n',
+      'broken inline assembly': 'contract C {\n  function f() public {\n    assembly {\n      let x := add(1,\n    }\n    g();\n  }\n}\n',
+      'a stray character no Solidity file holds': 'contract C {\n  function f() public { g(#1); h(`x`); k(\\); }\n}\n',
+      'a stray character outside ASCII': 'contract É { function 漢() public {} }\ncontract C { function f() public { g(1) 😀; } }\n',
+      'a string that never closes': 'contract C {\n  function f() public { g(); }\n  string s = "never closed;\n}\n',
+      // JavaScript's `\s` in the parenthesized-callee pattern: U+FEFF is a space, U+0085 is not.
+      'a BOM and a NEXT LINE in a parenthesized callee': 'contract C {\n  function f() public {\n    (\ufeffa)();\n    (\u0085b)();\n    g(1;\n  }\n}\n',
+      'nothing but an error (no symbol: the parse warning)': '$$$ ( ( (\n',
+      'a pragma and an error (a pragma is no symbol)': 'pragma solidity ^0.8.0;\n$$$ ( ( (\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertSolidityParity('src/Shape.sol', text);
+        assertSolidityParity('src/ShapeCrlf.sol', crlf(text));
+      });
+    }
+
+    it('the parse warning of a file with no symbol is the reference\'s; an import is a symbol', () => {
+      const result = assertSolidityParity('src/OnlyErrors.sol', 'pragma solidity ^0.8.0;\n$$$ ( ( (\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'src/OnlyErrors.sol: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertSolidityParity('src/ImportOnly.sol', 'import "a.sol";\n$$$ ( ( (\n').errors).toEqual([]);
+    });
+  });
+
   describe('3. a language on policy Defer still defers a broken file', () => {
     for (const language of Object.keys(SNIPPETS)) {
       it(language, () => {
@@ -876,8 +951,8 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
       });
     }
 
-    it('every language but python, java, go, c, cpp, objc and pascal is on Defer', () => {
-      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all' };
+    it('every language but python, java, go, c, cpp, objc, pascal and solidity is on Defer', () => {
+      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all' };
       const policies = Object.fromEntries(Object.keys(SNIPPETS).map((l) => [l, kernel.debugErrorTreePolicy(l)]));
       for (const [language, policy] of Object.entries(policies)) {
         expect(policy, language).toBe(shipped[language] ?? 'defer');

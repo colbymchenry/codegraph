@@ -29,6 +29,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Java files with syntax errors are now read by the native engine as well, with the same results as before.
 - C and C++ files with syntax errors are now read by the native engine as well, with the same results as before.
 - Objective-C files with syntax errors are now read by the native engine as well, with the same results as before.
+- Solidity files with syntax errors are now read by the native engine as well, with the same results as before.
 
 ### Fixes
 

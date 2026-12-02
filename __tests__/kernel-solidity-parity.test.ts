@@ -292,15 +292,15 @@ describe.skipIf(!kernelBuilt)('kernel Solidity extraction parity', () => {
     }
   });
 
-  it('files with parse errors defer to the wasm extractor (recovery is encoding-dependent)', () => {
-    // A file-level event is newer than the 2024 grammar: an ERROR node.
+  it('files with parse errors are read by the kernel, with the reference\'s result', () => {
+    // A file-level event is newer than the 2024 grammar: an ERROR node. The
+    // kernel reads its UTF-16 tree, the reference's own (kernel-error-trees.md).
     const broken = 'event FileEvent(address indexed who);\ncontract C { function f() public {} }\n';
-    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
-    delete process.env.CODEGRAPH_KERNEL;
-    expect(tryKernelExtract('src/Broken.sol', broken, 'solidity')).toBeNull();
+    const result = assertParity('src/Broken.sol', broken, 2);
     process.env.CODEGRAPH_KERNEL = '0';
     const viaWasm = extractFromSource('src/Broken.sol', broken, 'solidity');
     delete process.env.CODEGRAPH_KERNEL;
-    expect(viaWasm.nodes.some((n) => n.kind === 'file')).toBe(true);
+    expect(result.errors).toEqual(viaWasm.errors);
+    expect(result.nodes.some((n) => n.kind === 'file')).toBe(true);
   });
 });
