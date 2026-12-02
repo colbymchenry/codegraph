@@ -58,6 +58,8 @@ const KERNEL_LANGS = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'java', 
   'objc',
   'pascal',
   'cobol',
+  'cfscript',
+  'cfquery',
 ]);
 const EXTS = new Map([
   ['.ts', 'typescript'], ['.mts', 'typescript'], ['.cts', 'typescript'],
@@ -93,7 +95,13 @@ const EXTS = new Map([
   ['.m', 'objc'], ['.mm', 'objc'],
   ['.pas', 'pascal'], ['.dpr', 'pascal'], ['.dpk', 'pascal'], ['.lpr', 'pascal'], // milestone 1 — never .dfm/.fmx (DfmExtractor's); a Pascal .inc rides the .inc detect below
   ['.cbl', 'cobol'], ['.cob', 'cobol'], ['.cobol', 'cobol'], ['.cpy', 'cobol'], // Rust port M1 (`.CBL`/`.CPY` too: extname lowercased below)
+  // CFML: every file takes the engine's own path (extractFromSource, the CFML
+  // extractor) on both arms; its bare script, `<cfscript>` and `<cfquery>`
+  // bodies and tag expressions reach the kernel as cfscript / cfquery parts.
+  ['.cfc', 'cfml'], ['.cfm', 'cfml'], ['.cfs', 'cfscript'],
 ]);
+/** The languages of a CFML file, and the parts the kernel reads in one. */
+const CFML_FAMILY = new Set(['cfml', 'cfscript', 'cfquery']);
 
 /** Collect candidate files. */
 function collect(p, out) {
@@ -119,7 +127,8 @@ function collect(p, out) {
       !langFilter ||
       (lang === 'detect' ? langFilter.has('c') || langFilter.has('cpp') || langFilter.has('erlang') || langFilter.has('objc') : langFilter.has(lang)) ||
       ((lang === 'javascript' || lang === 'jsx') && langFilter.has('tsx')) ||
-      (path.extname(p).toLowerCase() === '.inc' && langFilter.has('pascal'));
+      (path.extname(p).toLowerCase() === '.inc' && langFilter.has('pascal')) ||
+      (CFML_FAMILY.has(lang) && [...CFML_FAMILY].some((l) => langFilter.has(l)));
     if (passes) out.push({ file: p, lang });
   }
 }
@@ -139,7 +148,9 @@ const { initGrammars, loadGrammarsForLanguages, detectLanguage } = await import(
 const kernel = await import(pathToFileURL(dist('extraction/kernel/index.js')).href);
 
 await initGrammars();
-await loadGrammarsForLanguages([...KERNEL_LANGS]);
+// `cfml`: the tag-based CFML grammar the CFML extractor walks itself (not a
+// kernel language), so a tag-based file's parts reach the kernel at all.
+await loadGrammarsForLanguages([...KERNEL_LANGS, 'cfml']);
 
 if (!kernel.getKernel()) {
   console.error('kernel .node not found — run: npm run build:kernel');
@@ -229,22 +240,29 @@ process.env.CODEGRAPH_KERNEL_LANGS = 'all';
 // not a whole-file kernel call; how many of its Objective-C kernel calls
 // deferred is counted by wrapping the kernel's entry point.
 const objcCalls = { calls: 0, deferred: 0 };
+// A CFML file is read the same way (cfml-extractor.ts): its parts reach the
+// kernel as cfscript and cfquery calls, counted here per language.
+const cfmlCalls = { cfscript: { calls: 0, deferred: 0 }, cfquery: { calls: 0, deferred: 0 } };
 {
   const k = kernel.getKernel();
   const extractFile = k.extractFile.bind(k);
   // Every argument is passed on: Pascal's signatures read a fifth (the source as written).
   k.extractFile = (...args) => {
-    if (args[2] !== 'objc') return extractFile(...args);
-    objcCalls.calls++;
+    const counter = args[2] === 'objc' ? objcCalls : cfmlCalls[args[2]];
+    if (!counter) return extractFile(...args);
+    counter.calls++;
     try {
       return extractFile(...args);
     } catch (err) {
-      if (String(err?.message ?? err).includes('defer:')) objcCalls.deferred++;
+      if (String(err?.message ?? err).includes('defer:')) counter.deferred++;
       throw err;
     }
   };
 }
 let engineMm = 0;
+let engineCfml = 0;
+const cfmlParts = () => cfmlCalls.cfscript.calls + cfmlCalls.cfquery.calls;
+const cfmlDeferredParts = () => cfmlCalls.cfscript.deferred + cfmlCalls.cfquery.deferred;
 
 for (const { file, lang: extLang } of files) {
   const source = fs.readFileSync(file, 'utf8');
@@ -255,13 +273,27 @@ for (const { file, lang: extLang } of files) {
     extLang === 'detect' || extLang === 'javascript' || extLang === 'jsx' || path.extname(file).toLowerCase() === '.inc'
       ? detectLanguage(rel, source)
       : extLang;
-  if (!KERNEL_LANGS.has(lang)) continue;
-  if (langFilter && !langFilter.has(lang)) continue;
+  const cfml = CFML_FAMILY.has(lang);
+  if (!KERNEL_LANGS.has(lang) && !cfml) continue;
+  if (langFilter && !langFilter.has(lang) && !(cfml && [...CFML_FAMILY].some((l) => langFilter.has(l)))) continue;
   processed++;
 
   delete process.env.CODEGRAPH_KERNEL; // kernel path on
   let kres;
-  if (lang === 'objc' && path.extname(file).toLowerCase() === '.mm') {
+  if (cfml) {
+    // The engine's path (see cfmlCalls), compared whole: a part the kernel
+    // deferred is the wasm extractor's on both arms. A file whose every
+    // part deferred is counted as a deferred file (and still compared).
+    engineCfml++;
+    const calls = cfmlParts();
+    const deferredBefore = cfmlDeferredParts();
+    kres = extractFromSource(rel, source, lang);
+    const made = cfmlParts() - calls;
+    if (made > 0 && cfmlDeferredParts() - deferredBefore === made) {
+      deferred++;
+      report('cfml-parts-all-deferred', rel);
+    }
+  } else if (lang === 'objc' && path.extname(file).toLowerCase() === '.mm') {
     // The engine's path (see objcCalls), compared whole: a part the kernel
     // deferred is the wasm extractor's on both arms. (Counted apart from the
     // per-file deferrals below; the summary line reports them.)
@@ -334,6 +366,9 @@ for (const { file, lang: extLang } of files) {
 console.log(`\n=== kernel parity: ${filesOk}/${processed} files byte-parity` +
   ` (${filesWithDiffs} with diffs, ${deferred} deferred-to-wasm` +
   (engineMm > 0 ? `; ${engineMm} .mm on the engine path, ${objcCalls.deferred}/${objcCalls.calls} Objective-C kernel calls deferred` : '') +
+  (engineCfml > 0
+    ? `; ${engineCfml} CFML on the engine path, kernel calls deferred: cfscript ${cfmlCalls.cfscript.deferred}/${cfmlCalls.cfscript.calls}, cfquery ${cfmlCalls.cfquery.deferred}/${cfmlCalls.cfquery.calls}`
+    : '') +
   `)` +
   ` | wasm totals: ${totals.nodes} nodes / ${totals.edges} edges / ${totals.refs} refs ===\n`);
 
@@ -347,7 +382,11 @@ for (const [cat, { count, samples }] of sorted) {
 // languages, routine for macro-heavy C/C++ — see --max-deferral above). A
 // rate past the threshold means the kernel is broken and hiding behind the
 // fallback — fail loudly.
-const deferralRate = deferred / Math.max(processed, 1);
+const deferralRate = Math.max(
+  deferred / Math.max(processed, 1),
+  // A CFML file's parts: a kernel that defers them all hides behind the engine path.
+  cfmlDeferredParts() / Math.max(cfmlParts(), 1)
+);
 if (deferralRate > maxDeferral) {
   console.error(
     `deferral rate ${(deferralRate * 100).toFixed(1)}% exceeds ${(maxDeferral * 100).toFixed(0)}% — kernel likely broken`

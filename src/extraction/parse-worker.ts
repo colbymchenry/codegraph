@@ -93,7 +93,10 @@ parentPort!.on('message', async (msg: { type: string; id?: number; filePath?: st
       // are minted after the kernel, in extractFromSource. And so does an
       // Objective-C++ `.mm` file: extractFromSource reads its C++ with the C++
       // grammar and the rest with the Objective-C one (objcpp-extractor.ts),
-      // each through the kernel, where the fast path would read it whole.
+      // each through the kernel, where the fast path would read it whole. So
+      // does a CFScript `.cfs` file: extractFromSource hands it to the CFML
+      // extractor (cfml-extractor.ts), which names its component after the
+      // file, and reaches the kernel from there.
       let result: ExtractionResult | undefined;
       const frameworksNeedDecode =
         frameworkNames && frameworkNames.length > 0
@@ -105,7 +108,8 @@ parentPort!.on('message', async (msg: { type: string; id?: number; filePath?: st
       if (
         !frameworksNeedDecode &&
         !(language === 'cpp' && mayDefineCppMacroMethods(content!)) &&
-        !(language === 'objc' && path.extname(filePath!).toLowerCase() === '.mm')
+        !(language === 'objc' && path.extname(filePath!).toLowerCase() === '.mm') &&
+        language !== 'cfscript'
       ) {
         const raw = tryKernelExtractRaw(filePath!, content!, language);
         if (raw) {

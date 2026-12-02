@@ -100,3 +100,56 @@ Windows a checkout or a `git apply` with `core.autocrlf` on writes CRLF and the 
 (the built wasm does not): use `git -c core.autocrlf=false` to reproduce them.
 
 A native build of these grammars must compile the same scanner bytes.
+
+## Native build (codegraph-kernel)
+
+The native kernel compiles the cfscript and cfquery grammars from
+`codegraph-kernel/grammars/cfml/` (`build.rs`), laid out as upstream lays them out
+(`cfscript/src/`, `cfquery/src/`, `common/`), so `cfquery/src/scanner.c`'s
+`#include "../../common/scanner.h"` resolves as it does upstream. Every vendored grammar file is
+byte-identical (LF, as git stores it) to the one above: both `parser.c` files, both `scanner.c`
+files as the patch leaves them, `common/scanner.h`, and also `common/tag.h`
+(`91421857a1e4039c365f42221dd5243990b668c58932a2fe31d0f99b3d547b66`) and the three
+`tree_sitter/` headers of each grammar (`alloc.h` `b29c1c9f…`, `array.h` `31e60a1b…`, `parser.h`
+`180b893c…`), with the tag's `LICENSE` (`7e17ba5e…`). The crate `tree-sitter-cfml` (0.26.30, the
+same sources unpatched) is not used: a crate's sources cannot be patched.
+
+One thing differs natively, and it is not in those files: **the scanners' wide-character
+functions.** `iswspace`, `iswalpha`, `iswalnum`, `iswdigit`, `iswxdigit`, `towlower` and
+`towupper` come from the runtime that loads the grammar. For the wasm that is web-tree-sitter's
+`tree-sitter.wasm` (emscripten, so musl), which the two wasm files import six of them from
+(`iswdigit` is inlined: musl's header makes it an ASCII test). MSVC's C library answers
+differently for most of the code space: over every code point it counts 442 spaces where musl
+counts 21 (U+00A0, U+1680, U+2007, U+202F among them), 811,189 letters where musl counts 132,549,
+5,321 digits where musl counts 10 (U+00B2, U+0660), 748 hex digits where musl counts 22, and its
+`wint_t` is 16 bits, so U+10020 is a space, U+10030 a digit and U+10043 uppercases to `C`;
+`towlower` and `towupper` differ for about 1.05 million code points. glibc and macOS have tables
+of their own. These characters reach the scanners between tokens, in tag names and in keywords,
+and a native parser then reads text the wasm one reads differently: of 1,519 probes (31
+characters in 49 places a scanner looks at a character), 111 trees came out different with
+MSVC's functions, and in 49 of them the native tree was clean, so the kernel would have
+extracted it where the reference reads another tree (in 35 the wasm tree has an error, in 14
+both are clean and different).
+
+`cg_wctype.h` answers as the runtime does, from tables taken from it: every code point from 0 to
+0x10FFFF passed through the runtime's own `_iswspace`, `_iswalpha`, `_iswalnum`, `_iswxdigit`,
+`_iswdigit`, `_towlower` and `_towupper` (web-tree-sitter 0.25.10; reach them with a copy of
+`tree-sitter.cjs` that hands out its module, as for COBOL); 21 spaces, 132,549 letters in 710
+ranges, 1,364 lowercase and 1,382 uppercase mappings; the runtime's `iswalnum` is `iswalpha` or
+an ASCII digit and its `iswdigit` and `iswxdigit` are ASCII only, which the generator checks. A
+probe compiled against the header answers as the runtime for every code point and for -1. The
+scanners are compiled through `cg_cfscript_scanner.c` and `cg_cfquery_scanner.c`, which include
+the header (it includes every standard header the grammar sources use, then points the seven
+names at its functions as macros) and then the scanner, so the scanner files stay
+byte-identical to the patched ones. With it, the 1,519 probes give the wasm tree in every case
+but 14, and those 14 are error trees on both arms (a non-ASCII letter after a number:
+`x = 1 é` and a newline) whose recovery differs because tree-sitter's error costs count bytes
+and the wasm parses UTF-16: a native parse of the same text as UTF-16 gives the wasm tree in all
+1,519. The kernel defers an error tree to the wasm extractor, so those never reach the graph.
+Re-take the tables when web-tree-sitter is upgraded.
+
+Also native only: the tree-sitter runtime's assertions are live in the kernel (no `NDEBUG`),
+and on Windows the kernel sets its C runtime's error mode to stderr when it loads
+(`codegraph-kernel/src/crt_error_mode.c`), so a failed one prints and ends the process instead
+of opening a dialog. The second fault above was one: before the patch, five of the nine tags
+made a native cfquery parse fail `symbol < self->token_count` (`language.c`).

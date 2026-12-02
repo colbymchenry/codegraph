@@ -197,6 +197,24 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // cobol-unit-test, COBOL-Roguelike, cobol-programming-course). It joins
   // this set once the kernel extracts trees with errors itself, or the
   // native parse of a deferring file stops early enough to cost less.
+  // Not 'cfscript' / 'cfquery' (2026-12-01): the kernel has a CFScript /
+  // CFQuery walker at parity for the parts of a CFML file the CFML extractor
+  // hands a grammar (a bare-script file, `<cfscript>` bodies and tag
+  // expressions as cfscript, `<cfquery>` bodies as cfquery), reached through
+  // extractWithGrammar: engine-path parity 0-diff on fw1 / coldbox-platform /
+  // Preside-CMS / cfwheels / farcrycore / Lucee and eight more repositories,
+  // full-init dumps byte-identical. Reachable with
+  // CODEGRAPH_KERNEL_LANGS=cfscript,cfquery or =all. A part with a parse
+  // error pays a native parse before the wasm one. Extraction (every CFML
+  // file on the engine path) measured 1.17x-2.01x the reference's speed on
+  // the port's six repositories and 1.09x-1.60x on six of eight more, but
+  // 0.93x on commandbox (13% of its kernel calls defer, and their native
+  // parse costs what the other files gain) and 0.79x on MasaCMS (one 1.5 MB
+  // zip archive named .cfm takes 3 s of native parse before 4.4 s of wasm;
+  // 1.19x without it). Re-measured on the vendored native grammars (the
+  // patched scanners): commandbox 0.95x, MasaCMS 0.76x, 1.25x without the
+  // archive. They join this set once the kernel extracts trees with errors
+  // itself, or a parse sure to hold an error stops early enough to cost less.
 ]);
 
 /**
