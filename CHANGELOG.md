@@ -29,6 +29,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A file that uses a rare character in a name, such as a mathematical letter or an uncommon CJK character, could be indexed with a parse error and lose symbols depending on where the character fell in the file; it now parses correctly.
 - Indexing a ColdFusion project could stall for over a minute on, and then skip, a file that calls `queryExecute` with a single-quoted string, and a sync or the file watcher could stop on it for good; such files now index with their symbols.
 - `codegraph index` now works while your agent's CodeGraph server is running without the shared daemon (with `CODEGRAPH_NO_DAEMON=1`, or when the daemon could not start): the server steps aside for the rebuild and picks up the rebuilt index when it is done, where before the rebuild was refused until that session ended; the same now holds for a project your agent reached by `projectPath`, such as a sub-project of a workspace, while every other project keeps answering.
+- In a Drupal project, an event subscriber's methods now show up when you ask who calls them, instead of looking unused. (#3492)
 
 
 ## [1.6.7] - 2026-11-30
