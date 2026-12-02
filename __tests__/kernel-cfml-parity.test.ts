@@ -543,7 +543,9 @@ const canon = (r) => JSON.stringify({ nodes: r.nodes.map(sorted), edges: r.edges
       });
       for (const [file, arms] of Object.entries(out)) {
         expect(arms.deferred, `${file}: the clean part is the kernel's`).toBe(0);
-        expect(refNames(arms), file).toContain('queryExecute');
+        // A `query_expression` since tree-sitter-cfml 0.26.38, as the double-quoted form always
+        // was: no reference on either arm (it was a plain call to queryExecute before).
+        expect(refNames(arms), file).toEqual([]);
       }
     }, DEADLINE_MS + 10_000);
 
@@ -555,9 +557,56 @@ const canon = (r) => JSON.stringify({ nodes: r.nodes.map(sorted), edges: r.edges
         'bare.cfs': 'queryExecute("x',
         'then-code.cfs': 'x = queryExecute( "SELECT 1 ); y = 2; function f() {}',
         'svc.cfc': component('\t\treturn queryExecute( "SELECT 1 );'),
-        'page.cfm': '<cfoutput>hi</cfoutput>\n<cfscript>\n\tqueryExecute( "x\n</cfscript>\n',
+        'page.cfm': '<cfoutput>#before()#</cfoutput>\n<cfscript>\n\tqueryExecute( "x\n</cfscript>\n<cfset z = after()>\n',
       });
       for (const [file, arms] of Object.entries(out)) expect(arms.deferred, file).toBeGreaterThan(0);
+      // The tag grammar cannot close that <cfscript> block (an unterminated string, read by the
+      // tag grammar since 0.26.38): it is blanked and parsed again, so its body still reaches the
+      // script grammar (and defers) and the tag expressions after it are read.
+      expect(refNames(out['page.cfm']!)).toEqual(['before', 'after']);
+    }, DEADLINE_MS + 10_000);
+
+    it('<cfscript> blocks the tag grammar cannot close: the reference result on both arms', () => {
+      const out = bothArmsInChild({
+        'dq.cfm': '<cfset a = before()>\n<cfscript>\nx = "oops;\ny = inside();\n</cfscript>\n<cfset z = after()>\n',
+        'crlf.cfm': "<cfset a = before()>\r\n<cfscript>\r\nx = 'oops;\r\n</cfscript>\r\n<cfset z = after()>\r\n",
+        'query-after.cfm': '<cfset a = before()>\n<cfscript>\nx = "oops;\n</cfscript>\n<cfquery name="q">SELECT a FROM t WHERE id = #getId()#</cfquery>\n',
+        'two.cfm': '<cfset a = before()>\n<cfscript>\nx = "one;\n</cfscript>\n<cfset m = middle()>\n<cfscript>\ny = \'two;\n</cfscript>\n<cfset z = after()>\n',
+        'Svc.cfc':
+          '<cfcomponent>\n<cffunction name="f">\n<cfscript>\nx = "oops;\n</cfscript>\n</cffunction>\n<cffunction name="g"><cfreturn other()></cffunction>\n</cfcomponent>\n',
+        'last.cfm': '<cfset a = before()>\n<cfscript>\nx = "oops;\ny = inside();\n',
+      });
+      for (const [file, arms] of Object.entries(out)) {
+        const errors = (JSON.parse(arms.reference) as { errors: string[] }).errors.map((e) => JSON.parse(e) as { code: string });
+        expect(errors.map((e) => e.code), file).toContain('partial_parse');
+      }
+      for (const file of ['dq.cfm', 'crlf.cfm', 'query-after.cfm', 'two.cfm', 'Svc.cfc']) expect(out[file]!.deferred, file).toBeGreaterThan(0);
+      expect(refNames(out['dq.cfm']!)).toEqual(['before', 'after']);
+      expect(refNames(out['query-after.cfm']!)).toEqual(['getId', 'before']);
+      expect(refNames(out['two.cfm']!)).toEqual(['before', 'middle', 'after']);
+      expect(refNames(out['Svc.cfc']!)).toEqual(['other']);
+      expect(refNames(out['last.cfm']!)).toEqual(['before']);
+    }, DEADLINE_MS + 10_000);
+
+    it('<cfscript> blocks a later block closed (no error in the tag tree): the reference result on both arms', () => {
+      const bad = (text: string) => `<cfscript>\n${text}\n</cfscript>\n`;
+      const out = bothArmsInChild({
+        'prose.cfm': `${bad('x = "oops;\ny = lost();')}<cfset m = middle()>\n<p>it"s here</p>\n<cfscript>\nfunction later() { return deep(); }\n</cfscript>\n<cfset z = after()>\n`,
+        'Fn.cfc': `<cfcomponent>\n<cffunction name="f">\n${bad('x = "oops;\ny = lost();')}</cffunction>\n<cffunction name="g"><cfreturn other()></cffunction>\n<!--- it"s --->\n<cffunction name="h">\n<cfscript>\nreturn third();\n</cfscript>\n</cffunction>\n</cfcomponent>\n`,
+        'two-same.cfm': `${bad("x = 'one;")}<cfset m = middle()>\n${bad("y = 'two;")}<cfset z = after()>\n`,
+        'three-other.cfm': `${bad('x = "a0;')}<cfset m0 = mid0()>\n${bad("x = 'a1;")}<cfset m1 = mid1()>\n${bad('x = "a2;')}<cfset m2 = mid2()>\n<cfset z = after()>\n`,
+        'close-in-string-and-error.cfm': '<cfset a = before()>\n<cfscript>\nx = "</cfscript>"; y = (;\nz = inside();\n</cfscript>\n<cfset w = after()>\n',
+      });
+      for (const [file, arms] of Object.entries(out)) {
+        const errors = (JSON.parse(arms.reference) as { errors: string[] }).errors.map((e) => JSON.parse(e) as { code: string });
+        expect(errors.map((e) => e.code), file).toContain('partial_parse');
+        expect(arms.deferred, file).toBeGreaterThan(0);
+      }
+      expect(refNames(out['prose.cfm']!)).toEqual(['deep', 'middle', 'after']);
+      expect(refNames(out['Fn.cfc']!)).toEqual(['third', 'other']);
+      expect(refNames(out['two-same.cfm']!)).toEqual(['middle', 'after']);
+      expect(refNames(out['three-other.cfm']!)).toEqual(['mid0', 'mid1', 'mid2', 'after']);
+      expect(refNames(out['close-in-string-and-error.cfm']!)).toEqual(['before', 'after']);
     }, DEADLINE_MS + 10_000);
 
     it('a <cfquery> body holding each CFML tag the query grammar has no token for: the reference result', () => {

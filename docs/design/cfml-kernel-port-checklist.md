@@ -65,7 +65,83 @@ Plumbing facts checked:
 
 ## Grammar provenance (verified, not assumed)
 
-**Route B, vendored C (fix round, 2026-12-01).** The port first took route A
+**Now: tree-sitter-cfml v0.26.46** (`0e5d3c34a9219d5a4cad466f83aa3ca3cc3f0a70`, upgrade
+of 2026-12-01). The three wasm files and the vendored C are built from that tag; the patch is
+the cfquery scanner's guard only (the cfscript hunk went: upstream fixed the hang itself). The
+provenance, the rebuild and every hash are in `docs/grammars/tree-sitter-cfml.md`. Vendored
+under `codegraph-kernel/grammars/cfml/`, byte-identical (LF) to the tag or the patched scanner:
+
+| file | sha256 | from |
+|---|---|---|
+| `cfscript/src/parser.c` | `edcbffa53d87ab4a885406a40de00e2a66aa65b1720711142027ea34beea7c8a` | tag |
+| `cfscript/src/scanner.c` | `4a550bdc7cedf2f4f487314f83f52cacec4b1017a50492ebe87cb850c4543f0b` | tag |
+| `cfquery/src/parser.c` | `f3f323d93763df6f361bf9c9ba9f9bb16dbe3cf2b36a893b66d1a5bf03cf3aa9` | tag |
+| `cfquery/src/scanner.c` | `95a1baf363785e205e9b3198bbbdba56b3bac766ae08aa2856b7e964b6cb9280` | tag + patch |
+| `common/scanner.h` | `03d59ea0b8891effe7b29d9f9c913338a21ae377687da437dd00e3b18f91bbc7` | tag |
+| `common/tag.h` | `2a68876866d9e73ddbc0d921572e1f23e1784ea3c002f72d1c56f0fc5e5a2753` | tag |
+| `{cfscript,cfquery}/src/tree_sitter/alloc.h` | `b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea` | tag |
+| `{cfscript,cfquery}/src/tree_sitter/array.h` | `20e6ba85abb9d5b7e2e6dedf675c9424a057a06feee03aa3e2dd48a1cb4bf8a2` | tag |
+| `{cfscript,cfquery}/src/tree_sitter/parser.h` | `180b893c8734778fd32f372dfbc27bd6ad1cd2221f26150b31256ff6716320d2` | tag |
+| `LICENSE` | `7e17ba5e26b0438ca04ebf2d9e7931da3080509da6625e117f6feb943ecf767a` | tag |
+
+Fingerprint (parser.c = wasm, all ABI 15): cfscript 4,710 states (5,167 before), 339 symbols +
+5 aliases, 41 fields, 16 external tokens (9 before); cfquery 3,403 states (4,363), 365 + 4, 37
+fields, 23 external tokens; cfml 4,507 states, 423 + 5, 37 fields, 57 external tokens.
+
+### The survey: every kind and field this code names, v0.26.29 against v0.26.46
+
+From both tags' `node-types.json` and `grammar.json`, against every string literal of
+`languages/cfscript.ts`, `languages/cfquery.ts`, `cfml-extractor.ts`, `cfscript.rs` and the
+`tree-sitter.ts` / `tree-sitter-helpers.ts` paths these grammars take. Named kinds: cfscript
+120 → 127 (+13: `array_return_suffix`, `cf_comment`, `colon_assignment_statement`,
+`else_if_clause`, `function_listener_expression`, `java_class_block`, `java_class_content`,
+`not_expression`, `not_operator`, `prefixed_type`, `savecontent_expression`, `slice_expression`,
+`type_prefix`; −6: `import`, `meta_property`, `object_assignment_pattern`, `object_pattern`,
+`pair_pattern`, `shorthand_property_identifier_pattern`); cfquery 154 → 152 and cfml 173 → 171
+(+5: `array_return_suffix`, `not_expression`, `not_operator`, `slice_expression`, `type_prefix`;
+−7: the same six and `cf_var`, which no code here names). Every kind
+and field below is one our code names and the new grammar changed; every other one our code
+names (all of `cfml-extractor.ts`'s `cf_*` tag kinds, `component`, `component_body`,
+`method_definition`, `function_expression`, `arrow_function`, `import_statement`,
+`import_path`, `string`, `string_fragment`, `access_type`, `identifier`, the fields `name`,
+`body`, `parameters`, `function`, `arguments`, `object`, `property`, `constructor`, `source`,
+`left`, `right`, `key`, `value` on the kinds we read them from) is unchanged.
+
+| kind / field (grammar) | v0.26.29 | v0.26.46 | what the code reads now |
+|---|---|---|---|
+| `unary_expression` for `!` / `NOT` (all three) | `unary_expression` | **`not_expression`** / `not_operator` (0.26.37, a precedence level of its own); `unary_expression` keeps `-`, `+`, `~` | **A silent loss, fixed.** `cfml-extractor.ts`'s positive list of tag-expression kinds had `unary_expression` and not the new kind, so `<cfif NOT f()>`, `<cfreturn not f()>` and `#NOT f()#` dropped their calls. `not_expression` added to `TAG_EXPRESSION_TYPES`. The cfscript / cfquery walk recurses into it as into any expression. |
+| `object_pattern`, `shorthand_property_identifier_pattern` (cfscript) | kinds; never a `variable_declarator`'s name (`identifier`, `array_pattern` only) | **gone** (0.26.46); `{ a = 1 }` is an `object` with a `cf_pair` | The reference's (and `cfscript.rs`'s) object-pattern branch of extractVariable and the RTK hook bindings were unreachable for cfscript before and are now: no change; noted at the walker's test. |
+| `pair_pattern`, `object_assignment_pattern`, `import`, `meta_property` | kinds | **gone** | Named only on TS/JS paths (parameter defaults, the `import` callee) cfscript never takes. No change. |
+| `variable_declarator.name` (cfscript) | `identifier`, `array_pattern` | + `member_expression`, `subscript_expression` (`var local.x = …`, `var m[k] = …`); new field `operator` (`var x += …`) | The name's text, as before: such a declaration was an error tree whose name was the first identifier (`local`); it is now named `local.x`. A top-level `var` mints a `variable` (quirk 6). |
+| `property_declaration.name` (cfscript) | `identifier` | + `path` (`property struct variables.displays;`, 0.26.45) | The name's text: `variables.displays` (an error tree named `variables` before). |
+| `include_statement` children (cfscript) | `expression`, `parameter_attribute`, `sequence_expression` | + `string`; trailing `parameter_attribute`s (`include "x.cfm" runonce=true;`) | The hook still takes the first `string` child or a `template=` `assignment_expression`. `include template="x" runonce=true;` is `parameter_attribute`s in both versions (an error tree before) and still yields no import: unchanged. |
+| `function_declaration` children (all) | `access_type`, `assignment_expression`, `identifier`, `path`, `tag_linefeed` | + `array_return_suffix`, `component_attribute` (`my:role="x"`) | Visibility reads `access_type`; signature reads the `parameters` field: unchanged. |
+| `component_attribute` children (cfscript) | `attribute_label`, `component_attribute`, `expression`, `identifier` | + `false`, `number`, `string`, `true` named explicitly | The inheritance branch reads the first `identifier` and the first other named child: the same nodes. |
+| `new_expression.prefix` (all) | anonymous `java` / `cfml` / `:` | named `type_prefix` (`java:`, `class:`, `cfml:`, `cfc:`, any case) | Instantiation reads the `constructor` field first: unchanged (`new java:java.io.File(p)` parsed before too; the prefix is now a node of its own, and `class:` / `cfc:` / any casing parse). |
+| `arguments` children (all) | `expression` (which held `pair`), `spread_element` | + `pair` explicitly | `createObject`'s named-argument test reads `assignment_expression`s; a `pair` argument was there before through `expression`: unchanged. |
+| `assignment_expression.right` (cfscript) | `expression` | + literals and `identifier` / `member_expression` named explicitly | `template=` reads `right`: unchanged. |
+| `call_expression.function`, `member_expression.object` (all) | + `import` | − `import` | No change. |
+| `binary_expression.operator` (all) | symbols only (word operators hidden) | + the word operators as anonymous nodes (`and`, `eq`, `contains`, …) | The walker reads the operator only for `<` / `>` (styled templates): unchanged. |
+| `subscript_expression` (all) | `index` | `index` + `slice_expression`; new field `static_chain` (cfscript) | In `TAG_EXPRESSION_TYPES` by kind; otherwise recursed: unchanged. |
+| `pair.key`, `cf_pair.key` (all) | property names, strings, numbers, hashes | + `path` (`{ a.b = 1 }`, 0.26.38) | The JS-family helpers take the key's text: `a.b`. No CFML store shape writes one. |
+| `parenthesized_expression` (all) | expressions | + `variable_declaration` (`while( ( var n = r.read() ) != -1 )`, 0.26.42) | Dispatch reaches the `variable_declaration` as anywhere else (quirk 6 at a part's top level). |
+| `if_statement.alternative` (cfscript) | `else_clause` | + `else_if_clause` (`elseif`, 0.26.36) | Recursed. Before, `elseif ( … ) { }` was a `tag_statement` named `elseif` or an error. |
+| `try_statement.body` (cfscript) | `statement_block` | + `expression_statement` (brace-less `try`) | Recursed. |
+| `variable_declaration` children (cfscript) | `variable_declarator` | + `access_type` (`public final X = 1;`) | extractVariable reads only the declarators: unchanged. |
+| `true`, `false`, `null`, `this`, `super`, `undefined` (all) | leaves | the same kinds with one anonymous child (case-insensitive keywords, 0.26.37) | Read by kind and text: unchanged. `SUPER.init()` is now a `super` node like `super.init()` (quirk 9: `init`). |
+| `expression`, `primary_expression`, `statement`, `program` (supertypes and containers, cfscript) | — | + `function_listener_expression`, `savecontent_expression`, `java_class_block`, `prefixed_type`, `cf_comment`, `colon_assignment_statement`, `static_initializer` at the top level | Recursed by the dispatch ladder like any unlisted kind. `cf_comment` (`<!--- … --->` in script) is not a `comment`, so it is not a docstring, as its ERROR was not. |
+| `queryExecute( … )` with a literal query (cfscript) | a `query_expression` only for lowercase `queryExecute( "…" )` (the scanner matched the name case-sensitively and could not finish a single-quoted query); a plain `call_expression` otherwise (`queryExecute( '…' )`, `QueryExecute( "…" )`) | `query_expression` with `query_text` for every spelling and both quotes (0.26.38) | No `calls queryExecute`, and a `#f()#` in the SQL is no longer reached: the query text is one token. **A known loss** (Results): six calls in eleven repositories. |
+| `cf_query_content`, `cf_script_content`, `hash_expression` (cfml) | — | unchanged kinds; fewer `hash_expression`s (0.26.38: `#` in a `<cffunction>` / `<cfcomponent>` body is an expression only inside `<cfoutput>`, `<cfmail>`, `<cfquery>`, `<cfobjectcache>` or with `output` true, as Lucee evaluates it); a `</cfscript>` inside a script string no longer closes the block | The walk is unchanged; it reads what the grammar marks as an expression. |
+
+Upstream's `CHANGELOG.md` between the tags (0.26.30 to 0.26.46) lists, besides the above: case
+insensitive keywords throughout, CFML operator precedence and the word operators (`EQV`, `IMP`,
+`XOR`), `<!--- … --->` comments and the statement-head `{` as a block, dynamic tag names with a
+static prefix, the `<cfimport>` custom-tag prefix, the tag-stack budget for unpaired custom
+tags, `queryExecute`'s two query-text tokens, `savecontent` and function-listener expressions,
+Java class blocks, static-call prefixes, comma-less parameters, the `param` shorthand, array
+parameter types, and the state-count reductions of 0.26.37, 0.26.38 and 0.26.46.
+
+**Route B, vendored C (fix round, 2026-12-01; v0.26.29, history).** The port first took route A
 (the crate `tree-sitter-cfml =0.26.30`, history below). The review found two
 faults in the grammar's scanners, one of them fatal natively, and they were
 fixed in the sources (colbymchenry/codegraph#3576,
@@ -103,7 +179,11 @@ MSVC's C library answers differently for most non-ASCII code points (and its
 from the wasm ones with MSVC's functions (49 of them clean natively, a graph
 difference), 0 with the tables apart from 14 error trees whose recovery
 depends on the input encoding (`docs/grammars/tree-sitter-cfml.md`, "Native
-build", has the counts and the method). Flags: the crate's own
+build", has the counts and the method). On v0.26.46 the scanners cast a code
+point to `wint_t` before these calls; MSVC's is 16 bits, so the header also
+makes `wint_t` a 32-bit type for the scanner sources (found by the first MSVC
+build: U+10020 read as a space, the kernel arm extracting a tree the
+reference has an error in). Flags: the crate's own
 (`-std=c11`, `-Wno-unused-parameter`, `-Wno-unused-value`,
 `-Wno-implicit-fallthrough`) plus `-Wno-unused-function` and MSVC's `-utf-8`.
 
@@ -416,8 +496,35 @@ fixture, and is a candidate for a fix made on both sides together.
     is at parity, every tag shape returns, and the kernel suite pins both on
     the kernel arm in a child process. The port first swept Lucee without
     that file (`repos/Lucee-nohang`); the fix round sweeps all of Lucee.
+    Since the v0.26.46 upgrade (a) is upstream's own fix (two query-text
+    tokens, each ending at the end of the input) and the patch is (b) alone;
+    every shape both pinned still returns on both arms.
 
 ## Error incidence on the gate repos (wasm, per fragment)
+
+On v0.26.46 (2026-12-01), every distinct part the engine hands a grammar, old wasm against new
+on the parts the v0.26.29 engine makes, and new wasm on the parts this engine makes:
+
+| repo | cfscript parts (now) | parts with an error, v0.26.29 → v0.26.46 | cfquery parts (now) | with an error |
+|---|---|---|---|---|
+| fw1 | 286 | 6 → 3 | — | — |
+| coldbox-platform | 710 | 9 → 2 | — | — |
+| commandbox | 480 | 62 → 1 | — | — |
+| ContentBox | 725 | 19 → 2 | — | — |
+| farcrycore | 863 | 8 → 4 | 772 | 3 → 3 |
+| MasaCMS | 1,059 | 11 → 6 | 1,965 | 7 → 0 |
+| Lucee (all of it) | 4,718 | 183 → 39 | 131 | 0 → 0 |
+| Preside-CMS | 2,493 | 30 → 1 | 4 | 0 → 0 |
+| cfwheels | 2,388 | 29 → 13 | 69 | 0 → 0 |
+| TestBox | 209 | 3 → 0 | 2 | 0 → 0 |
+| qb | 156 | 1 → 0 | — | — |
+
+Of the 14,075 cfscript and 2,939 cfquery parts the old engine makes, 286 + 7 went from an error
+to a clean tree and one from clean to an error: cfwheels'
+`tools/vscode-ext/assets/templates/view-index.cfm`, a VS Code snippet template whose
+`#{itemsVar}.recordcount#` is not CFML (a `{` that starts a statement is a block since 0.26.38).
+
+The v0.26.29 incidence, as the port measured it:
 
 | repo | bare script | `<cfscript>` | tag expressions | `<cfquery>` |
 |---|---|---|---|---|
@@ -428,6 +535,109 @@ fixture, and is a candidate for a fix made on both sides together.
 | farcrycore | 1/2 | 0/216 | 7/635 (1.1%) | 3/768 (0.4%) |
 
 ## Results (gates on the final tree)
+
+### tree-sitter-cfml v0.26.46 (2026-12-01, macOS, Apple silicon)
+
+Base main `1e09f1e9` (its own build and kernel) against this build. Eleven repositories:
+the six of the port and fix round (fw1 `12e24885`, coldbox-platform `7680fe9a`, farcrycore
+`fa63721d`, commandbox `4471d2b8`, ContentBox `a2eece99`, MasaCMS `ed9c418c`, Lucee `79375dc4`)
+and Preside-CMS `28b01bed`, cfwheels `5f0bbe6e`, TestBox `2f8821d1`, qb `7a94191f`; 12,937 CFML
+files.
+
+**The reference against the base** (each repository indexed whole by both builds, the graphs
+dumped and paired by kind, name and file for nodes, by call site and target for edges and
+references, positions set aside). fw1, ContentBox and TestBox change nothing or only gain; the
+rest change in a few files each, and every lost key was looked at:
+
+- *Relocations and resolution:* a nested function the old error recovery made of a method is a
+  method again (coldbox's `InterceptorState`, Lucee's `Insert.cfc`), so calls to it resolve; a
+  call `directoryCreate(…)` in Lucee's tests now resolves to the test component
+  `DirectoryCreate.cfc`, which parses now (the resolver's call-to-component rule).
+- *Artifacts of the old misparse, gone:* `#…#` in a `<cffunction>` without `output` true or a
+  `<cfsavecontent>` outside `<cfoutput>` is text, as the engine prints it (farcrycore's
+  `file.cfc` JavaScript, MasaCMS's mail templates in `contentUtility.cfc`, Lucee's
+  `debug/Simple.cfc`); a CFML comment inside script or a `<script>` block is no longer code
+  (Lucee's `DateDiff.cfc` `days`/`w`/`ww`, MasaCMS's `imagedetails.cfm`); `elseif`, `Throw(…)`
+  with arguments (now a throw statement: cfwheels loses 40 builtin `throw` references), `SUPER.x`
+  (now `x`, as `super.x` always was), an arrow function read as a callee (`(root) => new X`).
+- *Known loss: a `queryExecute` with a literal query is a query, not a call, whatever its
+  spelling.* On v0.26.29 only the lowercase, double-quoted `queryExecute( "…" )` was a
+  `query_expression`; a single-quoted query and any other casing (cfwheels writes
+  `QueryExecute( "…" )` 237 times) were plain calls, and the calls in the `#…#` of their SQL
+  were read. Now the builtin's `calls` reference goes (in coldbox, commandbox, Lucee, cfwheels,
+  qb) and so do six calls inside such SQL: cfwheels `$q(…)` four times
+  (`OrderReservedWordSpec.cfc`) and `rec.key()` once (`sqliteDateColumnSpec.cfc`), coldbox
+  `getTable()` once (`DBAppender.cfc`). Reading the `#…#` spans of a query text needs the SQL
+  read with the cfquery grammar on both engines: a change of its own.
+- *Known loss: a call inside a dynamic tag name.* `<h#field.getLevel()#>…</h#field.getLevel()#>`
+  in `<cfoutput>` (Lucee's admin `*.create.cfm` templates: ten references in five files): the
+  engine evaluates that expression, v0.26.29 read the call, and v0.26.38's tag-name scan makes
+  the whole name one `tag_name` token, so the call is text now. A loss of the new grammar, by
+  upstream's design (#132); not recoverable without reading the tag name's text again.
+- *Error in both versions, recovered differently:* farcrycore's `tags/webskin/view.cfm` (a
+  dynamic tag `<#x#` split across `<cfoutput>`s) loses two calls, MasaCMS's
+  `comments/index.cfm` a few, Lucee's `LDEV3069.cfc` an `include … cachedwithin=f(…)`, and
+  cfwheels' `DeployConfigTokenValidationSpec.cfc` (a computed struct key
+  `{("web" & chr(10)): …}`, not CFML) its component and method: the one file of the eleven that
+  lost a declaration.
+- *A loss the walk had to make up for:* a `<cfscript>` block whose body holds an unterminated
+  string. Since v0.26.38 the tag grammar reads a script body's strings, and such a string never
+  ends for it. Two trees, depending on the quotes in the rest of the file: the block and the
+  rest of the file become one ERROR, or one more quote of its kind later (prose, a CFML
+  comment, a second unterminated string) ends the string and a later block's `</cfscript>`
+  closes the first block, with no error anywhere. Either way the markup after the block was
+  lost silently. One rule, in `CfmlExtractor`: a body holding a textual `</cfscript` before its
+  end keeps the tag grammar's reading only when the cfscript grammar's tree of the whole body is
+  clean (upstream's #56); otherwise it ends at that `</cfscript`, as on v0.26.29
+  (`closeUnclosedScriptBlocks` for the ERROR tree, `overrunClose` from `delegateScriptTag` for
+  the closed one; `blankScriptBody`, `reparseTagText`, and `startWalk` to walk the new tree from
+  nothing). At most sixteen re-parses a file. Checked against main on 50 shapes (an
+  unterminated string of either quote in 25 surroundings) and 28 tiny bodies: never worse; on
+  the eleven repositories every file gives the previous build's per-file result but Lucee's
+  `LDEV6377_regression.cfm` (one unclosed block, no `</cfscript>`), which now carries the
+  warning, and `LDEV0869.cfc` (strings holding whole blocks) is unchanged. Review: 3,000
+  generated tag files with ONE unterminated string each (markup calls, prose and CFML comments
+  with apostrophes and quotes, valid script blocks, functions of a component) give main's
+  nodes, references and warnings exactly, and 1,850 such files (up to three unterminated
+  strings) give the reference's result on the kernel arm in emission order. **A limit that
+  stays:** two unterminated strings of the same quote in two blocks, when the text from the
+  first quote to the second is one valid string for the cfscript grammar, cannot be told from
+  #56's case and are read as one string holding the markup between them, which is how
+  ColdFusion reads the file (12 of 600 generated files with two such strings; main warned about
+  both blocks and kept the markup between).
+- *One silent loss, fixed:* `not_expression` (the survey's first row). Without the fix every
+  call of a tag expression negated at its top (`<cfif NOT f()>`, `<cfreturn not f()>`,
+  `#NOT f()#`) is dropped; with it they are kept (the case pinned in `cfml-tag-calls.test.ts`,
+  which fails without the fix).
+- *Gains:* files that parse now (coldbox's `eventCachingCollisions/Application.cfc`, commandbox's
+  `TablePrinter.cfc` and `Bootstrap.cfm`'s `getBanner`, Lucee's admin and test files, MasaCMS's
+  `pluginManager.cfc`), `new java:…` instantiations, 9 class and 23 function or method nodes in Lucee.
+
+**The kernel, opted in** (`CODEGRAPH_KERNEL_LANGS=cfscript,cfquery`): no change to
+`cfscript.rs` was needed (the reference's TypeScript paths for cfscript / cfquery did not change;
+the two fixes are in the tag walk both arms share). In emission order on the engine's own path, 0
+differences on the review's inputs (111 files, 283 kernel calls, 1 deferred), the JavaScript
+family set (6,380, 0), the `queryExecute` shapes (252 files, 412, 52), the query bodies holding
+tags (74, 146, 26) and every repository: fw1 286/3, coldbox-platform 710/2, farcrycore 1,635/7,
+commandbox 480/1, ContentBox 725/2, MasaCMS 3,024/6, Lucee 4,849/39, Preside-CMS 2,497/1,
+cfwheels 2,457/13, TestBox 211/0, qb 156/0 (calls/deferred). Every repository's deferrals equal
+the wasm grammar's own error count for the same parts (the table above); on v0.26.29 they were
+3 to 183 per repository (commandbox 62). Native trees against wasm trees, node for node, on
+every distinct part (16,247 from the repositories, 12.9 million nodes, and 6,934 from the input
+sets): 3 differ, all error trees on both arms (Lucee 1, MasaCMS 2). `kernel-fuzz.cjs`, 11,745
+damaged inputs (bare script, tag files as cfscript and as cfquery text, TypeScript as both): no
+crash, no error other than a deferral. The nine tags in a query body return natively, with the
+wasm tree; built without the guard the native grammar gives another tree for eight of them. Whole-index dumps (`dump-graph.mjs`) opted in and with the reference are byte-identical on all eleven repositories (Lucee 621,934 lines).
+
+**Speed** (`repo-speed-cfml2.cjs`, forced gc, arms alternated, median of 7, opted in against
+the reference): fw1 1.85×, coldbox-platform 1.80×, Lucee 1.63×, ContentBox 1.51×, farcrycore
+1.34×, commandbox 1.77× (1.02× on v0.26.29), Preside-CMS 1.70×, cfwheels 1.85×, TestBox 1.80×,
+qb 1.86×, MasaCMS 0.74× (1.31× without `core/templates/theme.zip.cfm`). Not routed by default
+still: the routing rule is unchanged and a flip is its own change. A run of 1,000 / 2,000 /
+4,000 statements `f( a, b );`, quadratic on v0.26.29 (wasm 95 / 315 / 1,215 ms), is linear on
+v0.26.46: wasm 21 / 31 / 54 ms, native 21 / 26 / 44 ms (a whole console process).
+
+### tree-sitter-cfml v0.26.29 (the port and the fix round)
 
 Windows 11 x64. Fix round (2026-12-01): rebased onto main `7c838508` (the grammar fix,
 #3576), vendored grammars, not routed by default. Every kernel-arm gate below sets
