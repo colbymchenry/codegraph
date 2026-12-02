@@ -77,9 +77,9 @@ be patched, so the kernel compiles the same sources itself:
 `cfquery/src`, `common/`, so `#include "../../common/scanner.h"` resolves as
 upstream's does), compiled in `build.rs`; the crate is gone from
 `Cargo.toml` and `Cargo.lock`. Every file byte-identical (LF, as git stores
-it) to the tag's or to the patch's output, reproduced twice (the review's
-`cfmlfix\review\rebuild\src` and `git apply` of the patch blob on the tag's
-blobs in the fix kit):
+it) to the tag's or to the patch's output, reproduced three times: by the
+grammar fix's review, by `git apply` of the patch on the tag's blobs in the
+fix round, and at landing from a fresh clone of the tag on macOS:
 
 | file | sha256 | from |
 |---|---|---|
@@ -431,10 +431,10 @@ fixture, and is a candidate for a fix made on both sides together.
 
 Windows 11 x64. Fix round (2026-12-01): rebased onto main `7c838508` (the grammar fix,
 #3576), vendored grammars, not routed by default. Every kernel-arm gate below sets
-`CODEGRAPH_KERNEL_LANGS` (`kernel-parity.mjs` and `ordered-check.cjs` route `all`
-themselves); the base arm for `compare-graphs` is a build of `7c838508` with its kernel
-(`D:\cgwork\rkport\cfmlfix\review-wt`). The port's own first results were taken on base `10ac57e0` with
-the crate (its commit, `refs/rkport/cfml-port`); where a number did not change it is the same here.
+`CODEGRAPH_KERNEL_LANGS` (`kernel-parity.mjs` and the review's emission-order comparison
+route `all` themselves); the base arm for `compare-graphs` is a build of `7c838508` with its
+kernel. The port's own first results were taken on base `10ac57e0` with the crate; where a
+number did not change it is the same here.
 
 **Gate repositories** (shallow clones, data only):
 
@@ -480,8 +480,9 @@ defers an error tree, so none reaches the graph. 1,519 non-ASCII probes: the sam
 trees of that kind; 0 with a UTF-16 native parse); with the platform C library's
 wide-character functions instead of `cg_wctype.h`, 111 (Grammar provenance).
 
-**The orchestrator's inputs, in emission order** (`orch\tools\ordered-check.cjs <worktree>
-detect <dir> cfc,cfm,cfs --engine`): review `inputs` 111 files, 0 differences (283 kernel calls,
+**The review's inputs, in emission order** (a review tool, not in this repository: the
+engine's own path on both arms, every row compared in the order it is emitted, kernel calls
+and deferrals counted): review `inputs` 111 files, 0 differences (283 kernel calls,
 3 deferred); `jsfamily` 6,380 files, 0 (6,380 calls, 0 deferred); the grammar fix's `eof` 252
 files, 0 (412 calls, 44 deferred) and `fault2` 74 files, 0 (146 calls, 26 deferred: every
 query body holding a tag defers, and returns); commandbox 416, 0 (480 calls, 62 deferred);
@@ -538,3 +539,21 @@ kernel imports the dynamic UCRT, so the mode it sets reaches only modules on tha
 **Regression gate, kernel suites, unit tests, clippy and the full suite:** in the commit
 message (they run on the committed tree). The CFML kernel suite now also runs the two grammar
 faults and 182 non-ASCII cases on the kernel arm in a child process under a deadline.
+
+**macOS at landing** (2026-12-01, Apple silicon, clang: the review's own runs on the rebased
+tree, kernel arm opted in). Build and kernel build clean; `cargo test --release` 81 passed, and
+the walker's nine in a debug build, the wide-character trees among them. In emission order, 0
+differences, with the same counts of kernel calls and deferrals as on Windows for every input:
+the review's inputs (283 calls, 3 deferred), the JavaScript-family set (6,380, 0), the
+`queryExecute` shapes (412, 44), the query bodies holding tags (146, 26), fw1 (286, 6),
+coldbox-platform (709, 9), farcrycore (1,621, 11), commandbox (480, 62), ContentBox (725, 19),
+MasaCMS (3,023, 18) and all of Lucee (4,850, 183; `kernel-parity.mjs`: cfscript 183 / 4,719,
+cfquery 0 / 131, 164 files with every part deferred). `compare-graphs.mjs` against a build of
+main (fw1, coldbox-platform, farcrycore, commandbox, `__tests__/fixtures`): 5 the same by
+default and 5 opted in. `cg_wctype.h` against the wasm runtime, by a probe compiled from the
+header as a scanner uses it: every code point and -1 equal. macOS's own C library in the C
+locale counts 6 spaces and 52 letters (U+0085 no space, U+00E9 no letter), so the tables matter
+there as they do against MSVC. 8,145 damaged inputs straight into the kernel (bare script, tag
+files as cfscript and as cfquery text, TypeScript as cfscript): no crash, no error other than
+a deferral or a parse-budget timeout. The kernel suites, the full suite and the regression
+gate on macOS are in the pull request.

@@ -600,7 +600,7 @@ const canon = (r) => JSON.stringify({ nodes: r.nodes.map(sorted), edges: r.edges
       // U+212A and U+017F do not fold to 'k' and 'S', and its 16-bit wint_t
       // reads U+10020 / U+10030 / U+10043 as ' ' / '0' / 'C'. (A <cfquery> body
       // holding `<cfſcript>` reaches the second fault's guard, hence the child.)
-      const CHARS = [' ', ' ', ' ', ' ', '²', 'ฯ', 'ʹ', 'K', 'ſ', 'é', '\u{10020}', '\u{10030}', '\u{10043}'];
+      const CHARS = ['\u00A0', '\u1680', '\u2007', '\u202F', '\u00B2', '\u0E2F', '\u02B9', '\u212A', '\u017F', '\u00E9', '\u{10020}', '\u{10030}', '\u{10043}'];
       const SCRIPT = [
         (c: string) => `x = 1${c}\ny = 2`,
         (c: string) => `x = 1 ${c}\n++y;`,
