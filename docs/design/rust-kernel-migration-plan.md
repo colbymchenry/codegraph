@@ -223,8 +223,8 @@ init twice (kernel arm vs `CODEGRAPH_KERNEL=0`), `dump-graph.mjs` each, `cmp`.
   (every ASCII text of 15,000 checked over all 31 language ids), so a walker can
   read its own error trees: `codegraph-kernel/src/tree.rs` parses again as
   UTF-16 by a per-language policy (`Defer` / `Ascii` / `All`) and translates the
-  offsets back for the walkers. Python is on `All`; every other language still
-  defers. Mechanism, evidence and the recipe for the next language:
+  offsets back for the walkers. Python and Java are on `All`; every other
+  language still defers. Mechanism, evidence and the recipe for the next language:
   `docs/design/kernel-error-trees.md`.
 - **Node IDs collide** for same-(kind,name,line) — routine in minified one-liners.
   Any dedupe/self-check that the TS side keys on node IDs must compare ID STRINGS,
@@ -420,7 +420,7 @@ in a different emission order would shift rowids and change resolution — and
    per-file) — parity by construction on erroring files, 99.6%+ keep the fast path,
    and the harness fails if deferrals exceed 10% (a broken kernel can't hide).
    **Update 2026-12-02:** the deferral is now a per-language policy, and Python
-   reads its error trees natively from a UTF-16 parse, which is the reference's
+   and Java read their error trees natively from a UTF-16 parse, which is the reference's
    tree; see `docs/design/kernel-error-trees.md`.
    The same signal carries a second, rarer case (#1581): the walkers recurse per
    AST level, and a pathologically nested file (clang's 16,384-brace
@@ -633,7 +633,7 @@ parity before porting the language.
 | Language(s) | Today | Tier | Grammar source | Migration notes / known traps | Status |
 |---|---|---|---|---|---|
 | typescript, tsx, javascript, jsx | `languages/typescript.ts`, `javascript.ts` + shared branches | T1 | crates.io | First target. Value-reference edges (#895/#897) and component recognition (#841 forwardRef/memo/styled) must survive — they're extraction-side. Largest test surface; gate is strictest here. **PORTED + GATE PASSED + DEFAULT-ON (§4a/§4b); erroring files defer to wasm per-file.** | ✅ |
-| java | `languages/java.ts` | T1 | crates.io | Second target; unlocks the dubbo-parity claim. Lombok member synthesis (#912) is a NODE synthesizer hook in extraction (`synthesizeMembers`) — port or keep as TS post-pass. **PORTED incl. Lombok + gate passed + DEFAULT-ON (§4c).** | ✅ |
+| java | `languages/java.ts` | T1 | crates.io | Second target; unlocks the dubbo-parity claim. Lombok member synthesis (#912) is a NODE synthesizer hook in extraction (`synthesizeMembers`) — port or keep as TS post-pass. **PORTED incl. Lombok + gate passed + DEFAULT-ON (§4c).** **Reads its trees with errors natively (2026-12-02):** policy `All` in `codegraph-kernel/src/tree.rs`; no Java file defers for a parse error; parity 0-diff in emission order on real, damaged and scrambled files, and six differences the walker had on clean trees fixed on the way (`docs/design/kernel-error-trees.md`). | ✅ |
 | python | `languages/python.ts` | T1 | crates.io | Third. Decorator extraction feeds framework route detection — parity required. **PORTED + DEFAULT-ON (§4e).** **Reads its trees with errors natively (2026-12-02):** policy `All` in `codegraph-kernel/src/tree.rs`, the first language off `Defer`; no Python file defers for a parse error; parity 0-diff in emission order on real and damaged files (`docs/design/kernel-error-trees.md`). | ✅ |
 | go | `languages/go.ts` | T1 | crates.io | Third (tie). Value-reference edges ship here too (#897). **PORTED + DEFAULT-ON (§4e).** | ✅ |
 | ruby | `languages/ruby.ts` | T1 | crates.io | **DONE (R7b #3, 2026-07-20)** — `ruby.rs` walker; grammar bumped to v0.23.1 (crate + vendored wasm together; content bump, ABI stays 14; standalone gate: old-vs-new dumps byte-identical on sinatra/jekyll, rails = exactly the one classified `&.!=` misparse-fix hunk). Parity 0-diff on sinatra/jekyll/rails (3,763 files, 0 deferrals) + dump byte-identical ×3. Introduced the **v2 ref-flag wire slot** (REF_FLAG_FILE_PATH): the visitNode hook's mixin `implements` refs carry `filePath: ctx.filePath` — the one extraction-ref denormalized field; php's trait-use refs need the same bit. Quirk list: docs/design/ruby-kernel-port-checklist.md. | ☑ |

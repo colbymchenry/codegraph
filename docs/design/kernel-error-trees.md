@@ -1,8 +1,8 @@
 # The native kernel reads a tree with errors itself
 
-**Status:** the mechanism is in every walker; Python is the first language that
-uses it (policy `All`); every other language still defers a tree with an error
-(policy `Defer`). This document is the design, the evidence, and the recipe for
+**Status:** the mechanism is in every walker; Python and Java use it (policy
+`All`); every other language still defers a tree with an error (policy
+`Defer`). This document is the design, the evidence, and the recipe for
 moving one more language over.
 
 ## Why
@@ -322,6 +322,119 @@ differences, and per language the same deferrals as the previous build.
   the size, against 113 / 440 / 1,463 ms and 119 / 478 / 1,587 ms for the
   reference.
 
+## Java (policy `All`)
+
+tree-sitter-java has no external scanner, so its UTF-16 tree is the
+reference's for every text. Java has no branch of its own that tests
+`hasError`: the work was the walker read against `languages/java.ts` and every
+path of `tree-sitter.ts`, `function-ref.ts` and `tree-sitter-helpers.ts` a Java
+file reaches, function by function. Six of the differences it found were on
+clean trees, there before the walker read trees with errors (marked *clean*
+below; the sixth, the Lombok log annotation, was found by the review). Every one is pinned in `kernel-error-tree-parity.test.ts`.
+
+| Shape | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse | warns `parse produced no symbols (tree has errors)`; the package's `namespace` node is a symbol | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| an `ERROR` child of a class body, an enum body, a block, the program | recursed into like any node | `visitNode`, `visitFunctionBody` | the same | none |
+| a class, a method or a field named by a zero-width MISSING identifier | `createNode` returns null for an empty name: no node, and a class's body is not walked | `createNode`, `extractClass` | the same | none |
+| a declaration error recovery leaves at file level (a class whose opening is broken) | `local_variable_declaration` → `variable`/`constant` with `isExported: false`; `method_declaration` → `function` | `extractVariable`, `extractMethod` | no `isExported` on variables (*clean*: tree-sitter-java takes statements at file level, `int x = 1;` alone is a clean tree) | `isExported: false` on each |
+| an empty field type (a zero-width MISSING type) | ``typeText ? `${typeText} ${name}` : name`` | `extractField` | wrote ` name` | the name alone |
+| a method reference with U+FEFF or U+0085 before `::` | `/^([A-Z][A-Za-z0-9_]*)\s*::/`, JavaScript's `\s` | `normalizeSpecial` | the `regex` crate's `\s` | `JS_SPACE_CLASS` |
+| a type cut at `<` that ends in U+0085 (`new A\u0085<B>()`) | `trim()`: JavaScript's, which keeps U+0085 | `extractInstantiation`, `extractAnonymousClass`, `extractDecoratorsFor` | Rust's `trim` | `js_trim`, here and at every other trim the reference makes (package, import statement, `normalizeJavaType`, Lombok and record names and types, the foreign-field qualifier, the stored-parameter check) |
+| an enum constant without a `name` field; an assignment without `left` | identifier children, else the leaf; `lhs` ?? `target` ?? the first of two named children | `extractEnumMembers`, `captureFnRefCandidates` | no fallback | the fallbacks (the grammar never takes them: `name` and `left` are required) |
+| an instance initializer (a `block`) right after a method | the method's value-reference scope takes in the next named sibling when it is a `block` or `function_body` | `flushValueRefs` | the method alone (*clean*) | the sibling, walked first |
+| `static` or `final` after a letter outside ASCII (`@B("éstatic final")`) | `/\bstatic\b/`: an ASCII `\b` | `isConst`, Lombok | a Unicode `\b` (*clean*) | `(?-u:\b)` |
+| a return or field type outside ASCII (`Café`) | `/^[A-Za-z_]\w*$/`: an ASCII `\w`, no `returnType` | `normalizeJavaType` | a Unicode `\w` (*clean*) | `[A-Za-z0-9_]` |
+| a Lombok name starting outside the BMP | `charAt(0).toUpperCase()`: one UTF-16 unit, half a surrogate pair, which has no case | `capitalizeJava` | upper-cased the whole character (*clean*) | left as written. The case mapping of a BMP letter is a table: the kernel's is the toolchain's (Unicode 17 with Rust 1.98), the reference's its runtime's; the shipped runtime (Node 24.22.1, ICU 78.3) is Unicode 17 too. A development Node 22 on ICU 77 (Unicode 16) differs in U+A7CF, U+A7D3 and U+A7D5 and in no other BMP scalar value (every one compared, `toUpperCase` against `char::to_uppercase`), so no test pins those three |
+| several Lombok log annotations on a class (`@Log4j2 @XSlf4j @Slf4j`) | `[...classAnns].find(…)` over a `Set`, which keeps insertion order: the first as written names the `log` field's docstring | `synthesizeLombokMembers` | a `HashSet`: a per-process hash order picked one (*clean*) | the names in source order (a `Vec` of distinct names) |
+| template placeholders (`${package}`, `#set(…)`), unclosed strings and comments, broken generics, `record`s and `enum`s | `ERROR` nodes and loose tokens, walked as above | — | — | none |
+
+Shapes left deferring: none. No Java file defers for a parse error.
+
+Reference bugs met and kept: none new (the anonymous class's `extends` ref on
+the 0-based row is listed at the top of `java.rs`). The reference's
+`capitalizeJava` follows the runtime's ICU: parity is with the shipped runtime
+(see the traps below).
+
+### Results for Java
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Parity, real code** (`kernel-parity.mjs --lang java`, then the emission-order
+check over the same files): gson 271 files (0 with an error tree), commons-lang
+656 (1), javaparser 2,072 (3), lombok 1,952 (100: Lombok's own test inputs),
+checkstyle 8,430 (153: its non-compilable and newest-Java test inputs), Maven's
+archetypes 13 (4: `${package}` templates). Every file compared, none deferred,
+0 differences, 0 kernel failures, in either compare.
+
+**Parity, damaged and scrambled code** (the six repositories, 13,394 files):
+`--damage 3` with seeds 101 and 202, 80,364 damaged texts, 32,095 on a tree
+with an error; `--scramble 5` with seeds 303 and 404, 133,940 scrambled texts,
+133,541 on a tree with an error; 0 differences, 0 kernel failures, 0 timeouts,
+no hang. Random-token and hand-built texts with characters outside ASCII and
+the characters no clean Java file holds (`#`, a backtick, `\`, U+FEFF, U+0085,
+an unpaired `"""`), 60,850 of them over three seeds: every tree equal to the
+wasm tree, 0 differences, 0 failures, 0 deferrals. A deliberately broken build
+(the method-reference pattern, the empty field type and the trims set back)
+gave 36 differences on one seed's texts and 51 on the hand-built texts alone:
+they reach the method-reference and trimmed-type paths (not the empty field
+type, which no text reached). The crash check (the Java walker fed
+cut and damaged Java, Python, C++, TypeScript and Kotlin files through
+`extractFile`): 9,999 cases, 0 crashes, 0 errors that were neither `defer:`
+nor `timeout:`.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build, both
+parsers, on one repository per kernel language, four CFML repositories, the
+test fixtures and the five Java repositories above: 36 of 36 graphs identical
+each way (the clean-tree fixes reach no file of them). The emission-order check
+with every language routed over one repository per language: 9,812 files, 0
+differences, and per language the same deferrals as the previous build.
+
+**Speed** (interleaved medians of five rounds; the machine was NOT idle: load
+average 10 to 27 from system services and another task's builds, so these are
+noisy):
+
+- Clean path against the previous build: gson 264 → 265 ms; commons-lang
+  1,077 → 1,169 ms in that run, and in a kernel-only rerun (each arm's best of
+  25 passes over the folder, arms alternated) 968 → 959 ms, gson 241 → 247 ms.
+  The one clean-path cost the change adds is the reference's own lookup of a
+  value-reference scope's next sibling, made only in a file that has a
+  constant: on a synthetic class of one constant and 10k / 20k / 40k / 80k
+  methods it adds about 1 µs per method (0–2 / 10–30 / 30–45 / 60–95 ms),
+  linear in their number.
+- Error files: lombok (100 of 1,952 files with errors) kernel arm 794 ms,
+  reference 1,489 ms, the previous build's kernel arm (which deferred the 100)
+  864 ms; checkstyle's non-compilable test inputs (89 of 763 files with errors) 111 ms, reference 162 ms, previous kernel arm 108 ms.
+- Large broken files (three local errors each, two shapes): 0.3 / 1.2 / 3.9 MB
+  take 91 / 365 / 1,094 ms (methods) and 106 / 451 / 1,818 ms (classes) on the
+  kernel arm, against 153 / 569 / 2,142 ms and 209 / 860 / 3,043 ms for the
+  reference; the kernel alone on the classes shape, best of seven, 79 / 312 /
+  1,142 ms (4.0× and 3.7× for 4× and 3.25× the size).
+
+**The review's own runs** (another build of this change, macOS, a quiet
+machine, repositories the numbers above did not use: jackson-core, junit4 and
+spring-petclinic beside gson, commons-lang and javaparser): `--damage 3` with
+two seeds, 31,743 texts, 11,437 from a tree with an error; `--scramble 8` with
+two seeds, 63,904 scrambled texts; 82,508 random-token and hand-built texts (34
+of them one per doubt of the reading, with their mutations), every tree equal
+to the wasm tree; 0 differences in all three. Whole-project graphs against the
+previous build with the kernel, one repository per language and the six Java
+repositories: 32 of 32 identical. Clean path against the previous build, nine
+interleaved rounds: gson +0.4%, commons-lang -1.6%, jackson-core -1.4%, junit4
+-0.2%, javaparser +1.3%. The large broken files again, best of seven: 81 / 331
+/ 1,117 ms (classes) and 67 / 275 / 903 ms (methods) against 150 / 599 / 2,042
+ms and 104 / 409 / 1,356 ms for the reference: 4.1× and 3.4× the time for 4×
+and 3.25× the size, as the reference's.
+
+**Windows 11 (ARM64, MSVC), the same commit:** the kernel builds; `cargo test
+--release` 95 passed; the kernel suites (641 tests) and the error-tree and
+function-pointer test files (127 tests) pass. Java against the reference in
+emission order: four repositories with damage, 5,034 texts, 1,995 from a tree
+with an error, and 21,244 random-token and hand-built texts, 0 differences.
+`kernel-parity.mjs --damage 1 --scramble 4` with one seed gives macOS's counts
+line for line (7,596 texts). The full suite: 1,027 files passed and 5 skipped,
+13,370 tests passed, 0 failed. Linux was not run.
+
 ## The recipe: moving one more language off `Defer`
 
 1. **Read the reference with one question**: what does each step do when a
@@ -376,7 +489,14 @@ port that asks only whether a NODE exists differs on a zero-width MISSING node;
 a reference pattern or character class can admit what no clean tree holds
 (`$`, JavaScript's `\s` and `trim()`, ASCII `\w`), and a port narrowed to what
 clean trees hold differs on trees with errors; and damaged copies of real
-files do not reach every shape, which is what `--scramble` is for.
+files do not reach every shape, which is what `--scramble` is for. Two that the
+Java review found: a reference result that depends on the runtime's Unicode
+tables (`toUpperCase`, `toLowerCase`, `\p{…}`, `normalize`, `localeCompare`)
+is defined by the SHIPPED runtime, the Node that `scripts/build-bundle.sh`
+bundles, not by the Node of the day, and no test may pin a character whose
+answer differs between the two; and a JavaScript `Set` or `Map` iterates in
+insertion order, so a port that keeps one in a `HashSet` or `HashMap` and then
+iterates it hands out a per-process hash order.
 
 ## What was run where
 

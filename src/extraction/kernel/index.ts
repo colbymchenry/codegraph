@@ -40,13 +40,16 @@ export { decodeExtractBuffers } from './decode';
  * the language's error-tree policy lets the kernel parse the file again as
  * UTF-16, which builds the reference's own tree, and read that
  * (codegraph-kernel/src/tree.rs, docs/design/kernel-error-trees.md). Python
- * is the one language that does so far; the rest still defer.
+ * and Java do so; the rest still defer.
  */
 const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   'typescript',
   'tsx',
   'javascript',
   'jsx',
+  // Java reads its files with parse errors natively too (2026-12-02), on the
+  // same UTF-16 parse as Python, at parity in emission order
+  // (docs/design/kernel-error-trees.md): no Java file defers for a parse error.
   'java',
   // Python reads its files with parse errors natively too (2026-12-02): the
   // kernel parses them again as UTF-16, the reference's own tree, and is at

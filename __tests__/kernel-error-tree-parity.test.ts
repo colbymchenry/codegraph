@@ -10,6 +10,8 @@
  * 2. Python (policy All): broken files extract through the kernel without
  *    deferring and equal the reference in full objects, in emission order,
  *    errors included; LF, CRLF and a text outside ASCII.
+ * 2b. Java (policy All): the same, and the differences its walker had on
+ *    clean trees before it read trees with errors.
  * 3. A language on policy Defer still defers a broken file.
  * 4. Policy Ascii, set per thread through the test-support export (no
  *    language ships with it).
@@ -300,6 +302,132 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
     });
   });
 
+  describe('2b. Java reads its trees with errors natively', () => {
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertJavaParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'java';
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('java', source, 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'java');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'java');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = canon(viaKernel!);
+      const w = canon(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    for (const [name, minNodes] of [['broken-shapes.java', 30], ['broken-template.java', 6], ['broken-wide.java', 12]] as const) {
+      it(`${name}, LF and CRLF`, () => {
+        assertJavaParity(`pkg/${name}`, read(name), 'E', minNodes);
+        assertJavaParity(`pkg/crlf-${name}`, crlf(read(name)), 'E', minNodes);
+      });
+    }
+
+    // One shape per text (kernel-error-trees.md, Java's table).
+    const SHAPES: Record<string, string> = {
+      'an ERROR child of a class body': 'class A {\n  int x = 1;\n  # ;\n  void f() { g(x); }\n}\n',
+      'a parameter list that never closes': 'class A {\n  void f(int a {\n    g(a);\n  }\n  void h() { f(1); }\n}\n',
+      'a method without a body': 'class A {\n  int f(int x)\n  void g() { f(1); }\n}\n',
+      'a field without a value': 'class A {\n  int x = ;\n  static final int MAX = ;\n  int y = 1, z = ;\n}\n',
+      'a field whose name is a zero-width MISSING node': 'class A {\n  private x = 1;\n  static final y;\n  void f() {}\n}\n',
+      'a class without a name': 'class {\n  void f() { g(); }\n}\nclass B { void h() {} }\n',
+      'supertype clauses with nothing in them': 'class B extends { }\nclass C implements , D { }\ninterface I extends J, { }\n',
+      'imports and a package with nothing to import': 'package ;\nimport ;\nimport static a.;\nimport a.b.C\nclass A {}\n',
+      'a call whose arguments never close': 'class A {\n  void f() {\n    g(1;\n    a.b().c(;\n  }\n}\n',
+      'method references with a missing side': 'class A {\n  void f() {\n    run(A::, ::g, this::h, B::new);\n  }\n  void h() {}\n}\n',
+      'an anonymous class that never closes': 'class A {\n  Runnable r = new Runnable() {\n    public void run() { g(; }\n  ;\n  void k() {}\n}\n',
+      'enum constants with broken arguments and bodies': 'enum E {\n  A, B(1, C { int f() { return MAX; } ;\n  static final int MAX = 1;\n}\n',
+      'a record whose components never close': 'record R(int x, String y {\n  R { check(x); }\n}\n',
+      'Lombok members of a broken class': '@lombok.Data @Builder @Slf4j\nclass A {\n  int count;\n  boolean isOn;\n  final String name = f(;\n}\n',
+      'a class body error recovery leaves at file level': 'class A\n  static final int MAX = 1;\n  int y = MAX;\n  void f() { g(MAX); }\n}\n',
+      'archetype placeholders': 'package ${package};\n\npublic class ${className} {\n  void run() { ${call}(); }\n}\n',
+      'nothing but an error (no symbol: the parse warning)': '$$$ ( ( (\n',
+      'a stray character outside ASCII': 'class A {\n  void f() { return g(1) 漢; }\n  static final int NAME_😀 = f();\n}\n',
+      // JavaScript's `\s` (U+FEFF yes, U+0085 no) between a method reference's type and `::`.
+      'a BOM or a NEXT LINE before `::`': 'class A {\n  void f() {\n    run(A﻿::g);\n    run(B\u0085::h);\n  }\n}\n',
+      // JavaScript's `trim()` on a type cut at `<`: U+0085 is not trimmed there.
+      'a NEXT LINE before a type\'s `<`': 'class X {\n  Object o = new A\u0085<B>();\n  Object p = new C\u0085<D>() { };\n}\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertJavaParity('Shape.java', text);
+        assertJavaParity('ShapeCrlf.java', crlf(text));
+      });
+    }
+
+    // Differences the walker had on CLEAN trees before it read trees with errors.
+    const CLEAN: Record<string, string> = {
+      // extractVariable passes `isExported ?? false`: a file-level variable carries `isExported: false`.
+      'a file-level variable': 'int x = 1;\nfinal String S = "a";\nvoid f() { int y = 2; }\nclass A { int z = 3; }\n',
+      // flushValueRefs takes in a `block` that follows the scope's node: an instance initializer.
+      'an instance initializer after a method': 'class A {\n  void f() {}\n  { int k = MAXV; }\n  static final int MAXV = 3;\n}\n',
+      // `/\bstatic\b/`: JavaScript's `\b` is ASCII, so `é` is no word character.
+      'a modifier word after a letter outside ASCII': 'class A {\n  @B("éstatic éfinal") int XV = 1;\n  void f() { int y = XV; }\n}\n',
+      // normalizeJavaType's `/^[A-Za-z_]\w*$/`: an ASCII `\w`.
+      'a return type outside ASCII': 'class A {\n  Café get() { return null; }\n  a.b.Ünit u() { return null; }\n}\n',
+      // capitalizeJava upper-cases one UTF-16 unit: a name that starts outside the BMP stays
+      // as written. (No letter whose case differs between Unicode versions: that is the
+      // runtime's table, not the reference's code.)
+      'Lombok names that start outside the BMP': '@lombok.Getter @lombok.Setter\nclass A {\n  int 𐐨x;\n  boolean 𐐨b;\n  int ßz;\n}\n',
+      // `[...classAnns].find(…)`: of several log annotations, the first as written.
+      'several Lombok log annotations': '@Log4j2 @XSlf4j @CommonsLog @Slf4j @Flogger\nclass A {\n  int x;\n}\n',
+    };
+    for (const [shape, text] of Object.entries(CLEAN)) {
+      it(`clean tree: ${shape}, and the same text broken`, () => {
+        assertJavaParity('Clean.java', text, 'C');
+        assertJavaParity('CleanCrlf.java', crlf(text), 'C');
+        assertJavaParity('Broken.java', `${text}class Z { void f( }\n`);
+      });
+    }
+
+    it('the first Lombok log annotation as written names the log field, on every run', () => {
+      // A hash order would pick one of the five at random: twenty runs, each with fresh
+      // sets in the kernel, all name the first as written (not the first alphabetically).
+      const texts = [
+        '@Log4j2 @XSlf4j @CommonsLog @Slf4j @Flogger\nclass A {\n  int x;\n}\n',
+        '@lombok.extern.slf4j.XSlf4j @Flogger @CommonsLog @Log4j2 @Slf4j\nclass B {\n  int y;\n  void f( {}\n}\n',
+      ];
+      for (let run = 0; run < 20; run++) {
+        for (const [i, text] of texts.entries()) {
+          const result = assertJavaParity(`Log${run}-${i}.java`, text, i === 0 ? 'C' : 'E');
+          const log = result.nodes.find((n) => n.name === 'log');
+          expect(log?.docstring, `run ${run}`).toBe(i === 0 ? 'Lombok-generated (@Log4j2)' : 'Lombok-generated (@XSlf4j)');
+        }
+      }
+    });
+
+    it('a file-level variable carries isExported: false, a file-level method none', () => {
+      const result = assertJavaParity('Top.java', 'int x = 1;\nvoid f() { g(x; }\n');
+      const byName = Object.fromEntries(result.nodes.map((n) => [n.name, n]));
+      expect(byName.x!.isExported).toBe(false);
+      expect(byName.f!.kind).toBe('function');
+      expect(byName.f!.isExported).toBeUndefined();
+    });
+
+    it('the parse warning of a file with no symbol is the reference\'s; a package is a symbol', () => {
+      const result = assertJavaParity('pkg/OnlyErrors.java', '$$$ ( ( (\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'pkg/OnlyErrors.java: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertJavaParity('pkg/PackageOnly.java', 'package a.b;\n$$$ ( ( (\n').errors).toEqual([]);
+    });
+  });
+
   describe('3. a language on policy Defer still defers a broken file', () => {
     for (const language of Object.keys(SNIPPETS)) {
       it(language, () => {
@@ -314,10 +442,11 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
       });
     }
 
-    it('every language but python is on Defer', () => {
+    it('every language but python and java is on Defer', () => {
+      const ALL = new Set(['python', 'java']);
       const policies = Object.fromEntries(Object.keys(SNIPPETS).map((l) => [l, kernel.debugErrorTreePolicy(l)]));
       for (const [language, policy] of Object.entries(policies)) {
-        expect(policy, language).toBe(language === 'python' ? 'all' : 'defer');
+        expect(policy, language).toBe(ALL.has(language) ? 'all' : 'defer');
       }
     });
   });
@@ -341,13 +470,13 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
       expect(canon(viaKernel!)).toEqual(canon(viaWasm));
       expect(() => kernel.extractFile('wide.py', wide, 'python', BUDGET_MS)).toThrow(/^defer: parse tree contains errors/);
 
-      // A language that ships on Defer walks its ASCII error trees under Ascii.
+      // Java, which ships on All, walks its ASCII error trees under Ascii and defers one outside ASCII.
       expect(kernel.debugSetErrorTreePolicy('java', 'ascii')).toBe('ascii');
       expect(() => kernel.extractFile('A.java', 'class A {\n  void f( {\n  }\n}\n', 'java', BUDGET_MS)).not.toThrow();
       expect(() => kernel.extractFile('A.java', 'class A {\n  void f( { "é" }\n}\n', 'java', BUDGET_MS)).toThrow(/defer:/);
 
       // Cleared: the shipped policies again.
-      expect(kernel.debugSetErrorTreePolicy('java')).toBe('defer');
+      expect(kernel.debugSetErrorTreePolicy('java')).toBe('all');
       expect(kernel.debugSetErrorTreePolicy('python')).toBe('all');
     });
   });
