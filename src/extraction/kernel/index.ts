@@ -215,25 +215,29 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // cobol-unit-test, COBOL-Roguelike, cobol-programming-course). It joins
   // this set once the kernel extracts trees with errors itself, or the
   // native parse of a deferring file stops early enough to cost less.
-  // Not 'cfscript' / 'cfquery' (2026-12-01): the kernel has a CFScript /
-  // CFQuery walker at parity for the parts of a CFML file the CFML extractor
-  // hands a grammar (a bare-script file, `<cfscript>` bodies and tag
-  // expressions as cfscript, `<cfquery>` bodies as cfquery), reached through
-  // extractWithGrammar: engine-path parity 0-diff on fw1 / coldbox-platform /
-  // Preside-CMS / cfwheels / farcrycore / Lucee and eight more repositories,
-  // full-init dumps byte-identical. Reachable with
-  // CODEGRAPH_KERNEL_LANGS=cfscript,cfquery or =all. A part with a parse
-  // error pays a native parse before the wasm one. Extraction (every CFML
-  // file on the engine path) re-measured on tree-sitter-cfml 0.26.46, whose
-  // trees hold far fewer errors (commandbox's deferrals went from 62 of 480
-  // kernel calls to 1): 1.34x-1.86x the reference's speed on ten of eleven
-  // repositories (fw1 1.85x, coldbox-platform 1.80x, Lucee 1.63x, ContentBox
-  // 1.51x, farcrycore 1.34x, commandbox 1.77x, Preside-CMS 1.70x, cfwheels
-  // 1.85x, TestBox 1.80x, qb 1.86x), but 0.74x on MasaCMS: one 1.5 MB zip
-  // archive named .cfm pays a native parse before the wasm one (1.31x
-  // without it). They join this set once the kernel extracts trees with
-  // errors itself, or a parse sure to hold an error stops early enough to
-  // cost less.
+  // CFScript and CFQuery: routed by default by the maintainer's decision
+  // (2026-12-02: the native engine is the default, not the TypeScript one).
+  // One walker reads the parts of a CFML file the CFML extractor hands a
+  // grammar (a bare-script file, `<cfscript>` bodies and tag expressions as
+  // cfscript, `<cfquery>` bodies as cfquery), reached through
+  // extractWithGrammar; the tag walk (`cfml`) stays TypeScript. Engine-path
+  // parity 0-diff in emission order on fw1 / coldbox-platform / Preside-CMS /
+  // cfwheels / farcrycore / all of Lucee and five more repositories, full-init
+  // dumps byte-identical, graphs identical to the reference's routed or not.
+  // Extraction of every CFML file, routed against the reference
+  // (tree-sitter-cfml 0.26.46, re-measured 2026-12-02 on macOS): 1.23x-1.89x
+  // the reference's speed on ten of eleven repositories (fw1 1.84x,
+  // coldbox-platform 1.82x, Lucee 1.65x, ContentBox 1.58x, farcrycore 1.23x,
+  // commandbox 1.73x, Preside-CMS 1.74x, cfwheels 1.88x, TestBox 1.89x, qb
+  // 1.85x), but 0.76x on MasaCMS (1.31x without the file below). A part
+  // with a parse error still pays a native parse before the wasm one until
+  // the kernel reads CFScript and CFQuery trees with errors itself
+  // (docs/design/kernel-error-trees.md). That is what MasaCMS pays for: its
+  // `core/templates/theme.zip.cfm`, a 1.5 MB zip archive with a .cfm name,
+  // is read as one bare script, parsed natively for about 2 s, defers, and
+  // is parsed again by the wasm grammar.
+  'cfscript',
+  'cfquery',
 ]);
 
 /**

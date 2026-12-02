@@ -15,7 +15,7 @@ skips in bytes, web-tree-sitter hands the grammar UTF-16 while the kernel parsed
 UTF-8, and the two encodings build different trees for some broken files.
 
 The fallback costs a deferring file two parses, keeps the TypeScript walkers
-alive, and is why four languages are not routed by default. A native parse of
+alive, and is why three languages are not routed by default. A native parse of
 the same text **as UTF-16** builds the reference's own tree, so the kernel can
 read it.
 
