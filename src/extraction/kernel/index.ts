@@ -40,7 +40,7 @@ export { decodeExtractBuffers } from './decode';
  * the language's error-tree policy lets the kernel parse the file again as
  * UTF-16, which builds the reference's own tree, and read that
  * (codegraph-kernel/src/tree.rs, docs/design/kernel-error-trees.md). Python,
- * Java and C do so, and C++ for its all-ASCII files; the rest still defer.
+ * Java, Go and C do so, and C++ for its all-ASCII files; the rest still defer.
  */
 const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   'typescript',
@@ -56,6 +56,9 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // parity on them in emission order (docs/design/kernel-error-trees.md), so
   // no Python file defers for a parse error.
   'python',
+  // Go reads its files with parse errors natively too (2026-12-02), on the
+  // same UTF-16 parse, at parity in emission order
+  // (docs/design/kernel-error-trees.md): no Go file defers for a parse error.
   'go',
   // R7a (2026-07-17): parity swept 0-diff on redis/git/fmt/protobuf/ALS
   // (2,389 files compared) + full-init dump-diffs byte-identical. C and C++

@@ -1,6 +1,6 @@
 # The native kernel reads a tree with errors itself
 
-**Status:** the mechanism is in every walker; Python, Java and C use it for
+**Status:** the mechanism is in every walker; Python, Java, Go and C use it for
 every file (policy `All`) and C++ for every all-ASCII file (policy `Ascii`);
 every other language still defers a tree with an error (policy `Defer`). This document is the design, the evidence, and the recipe for
 moving one more language over.
@@ -640,6 +640,187 @@ function-pointer test files 159 tests. `kernel-parity.mjs --damage 1 --scramble
 Java, C and C++ (two repositories each). The full suite: 13,489 tests passed
 and 2 failed, both `bundle-launcher` tests that call `zip`, which the test
 image lacked; with `zip` installed that file passes (8 passed, 3 skipped).
+
+## Go (policy `All`)
+
+tree-sitter-go's scanner asks the platform nothing, so its UTF-16 tree is the
+reference's for every text. Go has no branch of its own that tests `hasError`:
+the work was the walker read against `languages/go.ts` and every path of
+`tree-sitter.ts`, `function-ref.ts` and `tree-sitter-helpers.ts` a Go file
+reaches, function by function. Four of the differences it found were on clean
+trees, there before the walker read trees with errors (marked *clean* below):
+Go names are routinely letters outside ASCII and tree-sitter-go takes
+statements at file level, so each of the four is a shape real code can hold.
+Every one is pinned in `kernel-error-tree-parity.test.ts`.
+
+| Shape | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse | warns `parse produced no symbols (tree has errors)`; every node but the file is a symbol, an import too | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| an `ERROR` child of the file, a block, a struct body | recursed into like any node | `dispatchNode`, `visitFunctionBody` | the same | none |
+| a function, method, type or spec named by a zero-width MISSING identifier | `createNode` returns null for an empty name: no node, a function's or a struct's body not walked, an alias's children walked | `createNode`, `extractFunction`, `extractTypeAlias` | the same | none |
+| a nested function declaration with an empty name, in a body | `nestedName && nestedName !== '<anonymous>'` is false: no extraction, the declaration walked as any node, its calls the enclosing function's | `visitFunctionBody` | called the extractor, which made no node and walked nothing | an empty name is no name |
+| `new( )` or `make()` whose type is a zero-width MISSING node | ``written ? `${builtin}(${written}).${m}` : m``: an empty type is falsy | `extractCall` | wrote `new().Host` | the bare method name |
+| a selector callee without a `field` child | `property \|\| field`, else the second named child | `extractCall` | no reference | the fallback (the grammar's `field` is required, so a MISSING node keeps it present) |
+| a keyed element (`T{A: f}`), its key or value missing | GO_SPEC's rule names no field: the value is the last named child | `captureFnRefCandidates` | the `value` field first | the last named child |
+| an assignment without a `left` | `left` ?? `lhs` ?? `target` ?? the first of two named children | `captureFnRefCandidates` | `left` only | the fallbacks |
+| a member value that is a selector without `field` | the first named child, an identifier by its name, else its trimmed text, through the name gate | `normalizeSpecial` | dropped it; and the flush let every dotted name past the gate, where the reference lets a member value (`skipGate`) past | the reference's path; the gate keys on `skipGate` |
+| a receiver, a return type or a 2-hop call chain with a letter outside ASCII (`func (sé *Foo)`, `Fooé`, `a.bé.Exec()`) | `/\(\s*(?:[A-Za-z_]\w*\s+)?\*?\s*([A-Za-z_]\w*)/`, `/^[A-Za-z_]\w*$/`, `/^[A-Za-z_]\w*\.[A-Za-z_]\w*$/`: an ASCII `\w` | `getReceiverType`, `extractGoReturnType`, `extractCall` | a Unicode `\w`: `(sé *Foo)` read as the receiver `Foo` where the reference reads `s`, `(s *Fooé)` as `Fooé` where it reads `Foo`, `Fooé` a return type, `a.bé.Exec` a chain (*clean*) | `[A-Za-z0-9_]` |
+| U+FEFF or U+0085 in a receiver, a chain, a builtin's type (`new(pkg.\u0085Route)`); both are errors to tree-sitter-go | JavaScript's `\s`: U+FEFF is a space, U+0085 is not | `getReceiverType`, `extractCall`, `goBuiltinNamedType` | the `regex` crate's `\s` and `char::is_whitespace`, the reverse for both | `JS_SPACE_CLASS`, `is_js_space` |
+| U+FEFF at the edge of a return type, an import spec, a composite literal's type, an assignment's value | JavaScript's `trim()`, which strips U+FEFF | `extractGoReturnType`, `extractImport`, `extractInstantiation`, `captureFnRefCandidates` | Rust's `trim` | `js_trim` |
+| a `{ … }` block right after a function, a method or a `:=` at file level | the value-reference scope takes in its node's next named sibling when it is a `block` | `flushValueRefs` | the scope node alone (*clean*: tree-sitter-go takes statements at file level) | the sibling, walked first |
+| a literal receiver of kind `nil_literal` | in `LITERAL_RECEIVER_TYPES` | `extractCall` | not in the list (no kind of tree-sitter-go) | added |
+| a generic alias (`type Set[T any] = …`), which this grammar has no rule for | a `type_spec` around an `ERROR`, read as any declaration | `extractTypeAlias` | the same | none |
+| template placeholders (`{{.Name}}`), unclosed strings and comments, broken generics, imports and groups | `ERROR` nodes and loose tokens, walked as above | — | — | none |
+
+The keys of the flush's one-reference-per-name rule are now the reference's
+strings (`<from>|<name>`, `<from>|<name>|<scope>`) rather than tuples; the two
+can differ only for a name holding `|`, which no Go value the capture reaches
+holds. A scope node's id is the parser's own on each side, so a name holding
+`|` followed by the other side's id could still differ; none can be written.
+
+Which rows a text reaches: each change was set back alone in a build of its
+own and the hand-built and random texts below run against it (2,243 texts a
+build). The receiver, return-type and chain patterns, JavaScript's `\s` in a
+chain and in a builtin's type, the block after a function and the parse
+warning each gave 16 to 1,501 differences. The rest gave none, and are the
+reference's text kept on reading alone: the empty nested name (error recovery
+reads a `func` written in a body as a function literal, so no
+`function_declaration` is ever there), the empty builtin type (no text gave a
+zero-width MISSING type as the first argument), the missing `field`, the
+keyed element's and the assignment's fallbacks, the gate (only the missing
+`field` path could make a dotted name without `skipGate`), the trims (a node's
+text starts and ends on a token) and `nil_literal`.
+
+Shapes left deferring: none. No Go file defers for a parse error.
+
+Reference bugs met and kept: the receiver pattern's ASCII `\w` stops a
+receiver at its first letter outside ASCII, so `func (sé *Foo) M()` is the
+method `s::M`, with no `contains` edge from `Foo`, and `func (s *Fooé) N()` is
+`Foo::N`, contained by a struct `Foo` if the file has one; a return type or a
+2-hop chain with such a letter is no return type and no chain. Both sides now
+do this; a fix belongs to both.
+
+### Results for Go
+
+All measured on the build of this change (macOS, Apple silicon); the damaged
+and scrambled sweeps and the first random-token seed ran on a build that
+differed from it only by four lint fixes with no effect on the result.
+
+**Parity, real code** (`kernel-parity.mjs --lang go`, then the emission-order
+check over the same files): gin 99 files (0 with an error tree), cobra 36 (0),
+yaegi 1,627 (0), golang/tools 1,984 (25), the Go project 12,263 (188, most
+of them its deliberately broken test data), cookiecutter-golang 6
+(3: project templates), and two corpora of the `.go` sections of txtar
+archives: gopls's marker tests 2,114 (668: code written mid-edit for
+completion and diagnostics tests) and the go command's script tests 2,486
+(32). Every file compared, none deferred, 0 differences, 0 kernel failures, in
+either compare.
+
+**Parity, damaged and scrambled code** (12,309 files: the repositories above
+but the Go project's library, plus its `test/` and its parser, syntax and type
+checker test data): `--damage 3` with seeds 101 and 202, 73,854 damaged texts
+(98,472 compares with the files as written), 36,071 on a tree with an error;
+`--scramble 5` with seeds 303 and 404, 123,090 scrambled texts, 123,656 on a
+tree with an error (the count includes the files as written); 0 differences, 0
+kernel failures, 0 timeouts, no hang. Random-token and hand-built texts with
+characters outside ASCII and the characters no clean Go file holds (`$`, `#`,
+`@`, `\`, `?`, U+FEFF, U+0085, text/template markers), 47,208 of them over
+three seeds: every tree equal to the wasm tree, 0 differences, 0 failures, 0
+deferrals. The crash check (the Go walker fed cut and damaged Go, Python, C++,
+TypeScript and Java files through `extractFile`): 9,090 cases, 0 crashes, 0
+errors that were neither `defer:` nor `timeout:` (two `defer:` per set, the
+fuzzer's 20,000-deep parentheses and braces, which the stack guard hands to
+the reference).
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build, both
+parsers, on one repository per kernel language, four CFML repositories, the
+test fixtures, the six Go repositories and the two corpora above: 38 of 38
+graphs identical each way (the clean-tree fixes reach no file of them). The
+emission-order check with every language routed over one repository per
+language: 9,812 files, 0 differences, and per language the same deferrals as
+the previous build.
+
+**Speed** (interleaved medians of seven rounds; the machine was NOT idle: load
+average 9 to 12 from a virtual machine and other tasks, so these are noisy):
+
+- Clean path against the previous build: gin 146.9 → 147.0 ms, cobra 82.0 →
+  78.2 ms, yaegi 3,803 → 3,693 ms. The one clean-path cost the change adds is
+  the reference's own lookup of a value-reference scope's next sibling, made
+  only in a file that has a constant or variable to read: on a file of one
+  constant and 20k / 80k / 160k functions reading it, about 10 / 80 / 100–160
+  ms (about 1 µs a function), linear in their number.
+- Error files: the Go project's `test/` (3,534 files, 91 with errors) kernel
+  arm 1,006 ms, reference 1,606 ms, the previous build's kernel arm (which
+  deferred the 91) 827 ms; in the three quietest rounds 813, 1,567 and 824 ms.
+  gopls's marker files (2,114 small files, 668 with errors): 233, 284 and 317
+  ms; in the quietest rounds 212, 208 and 255 ms: files this small cost the two
+  extractors about the same.
+- Large broken files (three local errors each, two shapes): 0.3 / 1.2 / 3.9 MB
+  take 133 / 464 / 1,428 ms (functions) and 131 / 542 / 1,787 ms (methods) on
+  the kernel arm, against 223 / 900 / 2,711 ms and 254 / 977 / 3,406 ms for the
+  reference: linear in the size, as the reference's.
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use: go-tools, golangci-lint, viper, chi, zap). The whole walker
+was read against `languages/go.ts`, the dispatcher and the body walker branch
+by branch, every extractor a Go node reaches, the function-value capture and
+its flush, the value-reference flush and the doc-comment lookup, with the
+grammar facts checked in tree-sitter-go's node types; no finding. macOS:
+`cargo test --release` 95 passed. Random-token and hand-built texts (85 of
+them written from the reading, each clean and broken): 83,788, every tree equal
+to the wasm tree; `--damage 3`, two seeds: 18,818 texts, 6,952 from a tree with
+an error; `--scramble 8`, two seeds: 43,488 texts; 0 differences and 0 deferred
+in all three. Whole-project graphs against the previous build with the kernel:
+31 of 31 identical. Large files stay linear: 0.3 / 1.2 / 3.9 MB of functions
+reading one constant take 82 / 355 / 1,133 ms clean and 108 / 389 / 1,255 ms
+broken, methods with calls and function values 192 / 764 / 2,368 ms broken,
+about half the reference's time. On that worst case for the next-sibling
+lookup (one constant, 37,000 functions, 3.9 MB) it costs about 4% (850 to 867
+ms before, 897 to 905 ms after, interleaved).
+
+The change was then rebased by the reviewer onto the C and C++ change (the Go
+walker, its fixtures and its alias test byte-identical to the reviewed
+commit). On the rebased commit: kernel suites with the alias test 33 files,
+719 tests; the regression gate PASS (173 projects, 171 growth cases,
+`expected.json` unchanged); the full suite 1,030 files passed and 2 skipped,
+13,529 tests passed, 0 failed. Speed against the previous build, on a busy
+machine, node counts equal: whole folders, medians of seven interleaved
+rounds, go-tools (1,015 files, many of them deliberately broken test data) 848
+→ 755 ms and golangci-lint 508 → 473 ms; clean repositories, the kernel's own
+time as the minimum over passes alternating between the two builds, gin 162.3
+→ 164.0 ms, chi 74.2 → 73.6 ms, zap 112.7 → 107.2 ms, viper 37.5 → 38.5 ms: no
+difference outside the noise.
+
+**Windows 11 (ARM64, MSVC), the rebased commit:** the kernel builds; `cargo
+test --release` 95 passed; the kernel suites 31 files, 701 tests; the Go and
+error-tree test files 54 files, 780 tests. Go against the reference in emission
+order: five repositories with damage, 18,576 texts, 12,058 from a tree with an
+error (the archive of the repositories carried macOS resource-fork files,
+binary text that the sweep read as Go: most of those error trees), and 21,890
+random-token and hand-built texts; 0 differences. `kernel-parity.mjs --damage 1
+--scramble 4` with one seed gives macOS's counts line for line on four of the
+five repositories; the fifth, golangci-lint, holds a symlink loop in its test
+data that the sweep's file walk follows to a depth that differs by platform
+(one file visited 31 more times on Windows, edges and references equal). The
+full suite, run on the commit that stacks the Solidity change and the
+ColdFusion routing change on this one (neither touches the Go walker), with the
+host quiet: 1,027 files passed and 5 skipped, 13,451 tests passed, 0 failed.
+
+Two timing unit tests that this change does not touch
+(`docstring::tests::a_long_run_of_line_terminators_cleans_in_linear_time` and
+`solidity::tests::a_long_comment_run_walks_in_linear_time`) exceed their
+bounds on this four-core machine when the host is busy: 7 of 8 runs of `cargo
+test --release` on this commit in such conditions, none of 12 runs of the
+first test alone, none on a quiet host. Their measurement is being made sturdy in a
+change of its own.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the same stacked commit:** the
+kernel builds; `cargo test --release` 95 passed; the kernel suites 31 files,
+722 tests; the error-tree and function-pointer test files 208 tests.
+`kernel-parity.mjs --damage 1 --scramble 4` with one seed gives macOS's counts
+line for line for Go (two repositories) and, as before, for Python, Java, C and
+C++. The full suite: 1,030 files passed and 2 skipped, 13,540 tests passed, 0
+failed.
 
 ## The recipe: moving one more language off `Defer`
 
