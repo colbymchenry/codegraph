@@ -148,10 +148,48 @@ describe.skipIf(!kernelBuilt)('kernel Erlang extraction parity', () => {
     assertParity('src/torture_bom.erl', '﻿' + read('torture.erl'), 40);
   });
 
-  it('gen_server own module comes from a Windows-style path split on / only', () => {
+  // A path that holds backslashes reaches extraction only through a direct
+  // call: the indexer turns every `\` into `/` before it extracts, on every
+  // platform, so an index never stores one. Both arms take the module's own
+  // name from the path split on `/` alone, so `?MODULE` keeps the backslashes.
+  // The file node's name is the one place the platform shows: the reference
+  // asks path.basename, for which `\` separates only on Windows, and the kernel
+  // splits on both everywhere. Hence one test per platform.
+  it.runIf(process.platform === 'win32')('gen_server own module comes from a Windows-style path split on / only', () => {
     const src = '-module(w).\nf() -> gen_server:call(?MODULE, x).\n';
     const result = assertParity('apps\\a\\src\\w_win.erl', src, 2);
     expect(result.unresolvedReferences.map((r) => r.referenceName)).toContain('apps\\a\\src\\w_win::handle_call/3');
+  });
+
+  it.runIf(process.platform !== 'win32')('gen_server own module comes from a path holding backslashes split on / only (POSIX: the reference names the file node by the whole path)', () => {
+    const src = '-module(w).\nf() -> gen_server:call(?MODULE, x).\n';
+    const filePath = 'apps\\a\\src\\w_win.erl';
+    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+    delete process.env.CODEGRAPH_KERNEL;
+    const viaKernel = tryKernelExtract(filePath, src, 'erlang');
+    expect(viaKernel, `kernel extraction failed for ${filePath}`).not.toBeNull();
+    process.env.CODEGRAPH_KERNEL = '0';
+    const viaWasm = extractFromSource(filePath, src, 'erlang');
+    delete process.env.CODEGRAPH_KERNEL;
+
+    for (const result of [viaKernel!, viaWasm]) {
+      expect(result.unresolvedReferences.map((r) => r.referenceName)).toContain('apps\\a\\src\\w_win::handle_call/3');
+    }
+    // To POSIX's path.basename a backslash is a character of the file's name.
+    const fileName = (result: ExtractionResult) => result.nodes.find((n) => n.kind === 'file')!.name;
+    expect(fileName(viaWasm)).toBe(filePath);
+    expect(fileName(viaKernel!)).toBe('w_win.erl');
+    // Nothing else differs between the arms.
+    const unnamed = (result: ExtractionResult): ExtractionResult => ({
+      ...result,
+      nodes: result.nodes.map((n) => (n.kind === 'file' ? { ...n, name: '' } : n)),
+    });
+    const k = canon(unnamed(viaKernel!));
+    const w = canon(unnamed(viaWasm));
+    expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+    expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+    expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+    expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(3);
   });
 
   it('OTP application resource files: .app.src, .app, and the same text as a module', () => {
