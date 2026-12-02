@@ -1,16 +1,17 @@
 /**
  * CFML: two faults in the external scanners of the bundled cfscript and cfquery grammars
- * (tree-sitter-cfml v0.26.29, patched in docs/grammars/tree-sitter-cfml.patch).
+ * (tree-sitter-cfml; the second is patched in docs/grammars/tree-sitter-cfml.patch).
  *
- * 1. After `queryExecute(` and an opening quote of either kind, the cfscript scanner reads the
- *    query text up to the next double quote, with no test for the end of the input. At the end
- *    `advance()` no longer moves, so when no `"` followed anywhere in the text the scanner spun
- *    forever inside WebAssembly. That made the valid statement `x = queryExecute( 'SELECT 1' );`
- *    hang when nothing after it held a double quote (Lucee's test/tickets/LDEV5143.cfc): `init`
- *    stalled for a minute and a half on the file and then stored it with no symbols, and `sync`
- *    or the watcher, which parse on their own thread, never came back. The scanner now stops at
- *    the end of the input, and the parser reads the string as the plain call it reads when a
- *    double quote does follow.
+ * 1. In v0.26.29, after `queryExecute(` and an opening quote of either kind, the cfscript scanner
+ *    read the query text up to the next double quote, with no test for the end of the input. At
+ *    the end `advance()` no longer moves, so when no `"` followed anywhere in the text the scanner
+ *    spun forever inside WebAssembly. That made the valid statement
+ *    `x = queryExecute( 'SELECT 1' );` hang when nothing after it held a double quote (Lucee's
+ *    test/tickets/LDEV5143.cfc): `init` stalled for a minute and a half on the file and then
+ *    stored it with no symbols, and `sync` or the watcher, which parse on their own thread, never
+ *    came back. Upstream fixed it (v0.26.31) and then rewrote the query text as one token per
+ *    quote, each ending at the end of the input (v0.26.38): a single-quoted query is now a
+ *    `query_expression`, as a double-quoted one always was, so neither is read as a call.
  * 2. The tag scanner is shared by the cfml and cfquery grammars, and named tags (`<cfscript>`,
  *    `<cfquery>`, `<cffunction>`, `<cfsavecontent>`, `<cfxml>`, `<cfcomponent>`, `</#x#>`) with
  *    tokens only the cfml grammar has. Inside a query body (an unclosed `<cfquery>` above another
@@ -83,22 +84,26 @@ const { extractFromSource } = require(path.join(process.argv[1], 'extraction/ind
 const component = (body: string) => `component {\n\tfunction list() {\n${body}\n\t}\n}\n`;
 
 describe('CFML queryExecute with no double quote after it (cfscript scanner)', () => {
-  it('reads a single-quoted queryExecute as a call when no double quote follows it', () => {
+  it('reads a single-quoted queryExecute as the query a double-quoted one is, when no double quote follows it', () => {
+    // Up to v0.26.37 a single-quoted query fell back to a plain call (`calls:queryExecute`);
+    // since v0.26.38 it is a `query_expression` like the double-quoted form, whose SQL is one
+    // opaque token, so neither spelling yields a reference.
     const out = extractInChild({
       'alone.cfs': "x = queryExecute( 'SELECT 1' );",
       'alone-crlf.cfs': "x = queryExecute( 'SELECT 1' );\r\n",
+      'alone-dq.cfs': 'x = queryExecute( "SELECT 1" );',
       'svc.cfc': component("\t\treturn queryExecute( 'SELECT * FROM t WHERE id = :id', { id: 1 } );"),
       'page.cfm': "<cfscript>\n\tx = queryExecute( 'SELECT 1' );\n</cfscript>\n",
     });
-    for (const file of ['alone.cfs', 'alone-crlf.cfs']) {
+    for (const file of ['alone.cfs', 'alone-crlf.cfs', 'alone-dq.cfs']) {
       expect(out[file][0].errors, file).toEqual([]);
-      expect(out[file][0].refs, file).toEqual(['calls:queryExecute@1']);
+      expect(out[file][0].refs, file).toEqual([]);
     }
     expect(out['svc.cfc'][0].errors).toEqual([]);
     expect(out['svc.cfc'][0].nodes).toEqual(['file:svc.cfc', 'class:svc', 'method:list']);
-    expect(out['svc.cfc'][0].refs).toEqual(['calls:queryExecute@3']);
+    expect(out['svc.cfc'][0].refs).toEqual([]);
     expect(out['page.cfm'][0].errors).toEqual([]);
-    expect(out['page.cfm'][0].refs).toEqual(['calls:queryExecute@2']);
+    expect(out['page.cfm'][0].refs).toEqual([]);
   }, DEADLINE_MS + 10_000);
 
   it('returns for an unterminated query string and records the parse error', () => {
@@ -117,10 +122,11 @@ describe('CFML queryExecute with no double quote after it (cfscript scanner)', (
       ]);
     }
 
-    const tag = extractInChild({ 'page.cfm': '<cfoutput>hi</cfoutput>\n<cfscript>\n\tqueryExecute( "x\n</cfscript>\n' });
+    const tag = extractInChild({ 'page.cfm': '<cfoutput>#before()#</cfoutput>\n<cfscript>\n\tqueryExecute( "x\n</cfscript>\n<cfset z = after()>\n' });
     expect(tag['page.cfm'][0].errors).toEqual([
       expect.objectContaining({ severity: 'warning', code: 'partial_parse', line: 2, message: expect.stringContaining('<cfscript> at line 2') }),
     ]);
+    expect(tag['page.cfm'][0].refs).toEqual(['calls:before@1', 'calls:after@5']);
   }, 2 * DEADLINE_MS + 10_000);
 
   describe('indexing a project', () => {
@@ -158,6 +164,95 @@ const cg = CodeGraph.initSync(process.argv[2]);
       expect(result).toEqual({ errored: 0, indexed: 1, added: 1, nodes: ['class:Svc', 'file:Svc.cfc', 'method:list'] });
     }, DEADLINE_MS + 10_000);
   });
+});
+
+/**
+ * Since tree-sitter-cfml 0.26.38 the tag grammar reads the strings of a <cfscript> body (so a
+ * `</cfscript>` inside a string no longer ends the block), and an unterminated string never ends
+ * for it: the block and the rest of the file became one ERROR of the tag tree. The block is
+ * blanked and the tag grammar parses again (CfmlExtractor.reparseUnclosedScriptBlocks), so, as
+ * before the upgrade, the block is warned about and the markup after its `</cfscript>` is read.
+ */
+describe('CFML <cfscript> block the tag grammar cannot close (an unterminated string in its body)', () => {
+  const warning = (line: number) =>
+    expect.objectContaining({ severity: 'warning', code: 'partial_parse', line, message: expect.stringContaining(`<cfscript> at line ${line}`) });
+
+  it('warns about the block and reads what follows it', () => {
+    const out = extractInChild({
+      'dq.cfm': '<cfset a = before()>\n<cfscript>\nx = "oops;\ny = inside();\n</cfscript>\n<cfset z = after()>\n',
+      'sq.cfm': "<cfset a = before()>\n<cfscript>\nx = 'oops;\ny = inside();\n</cfscript>\n<cfset z = after()>\n",
+      'crlf.cfm': '<cfset a = before()>\r\n<cfscript>\r\nx = "oops;\r\n</cfscript>\r\n<cfset z = after()>\r\n',
+      'query-after.cfm': '<cfscript>\nx = "oops;\n</cfscript>\n<cfquery name="q">SELECT a FROM t WHERE id = #getId()#</cfquery>\n',
+      'two.cfm': '<cfscript>\nx = "one;\n</cfscript>\n<cfset m = middle()>\n<cfscript>\ny = \'two;\n</cfscript>\n<cfset z = after()>\n',
+      'Svc.cfc':
+        '<cfcomponent>\n<cffunction name="f">\n<cfscript>\nx = "oops;\n</cfscript>\n</cffunction>\n<cffunction name="g"><cfreturn other()></cffunction>\n</cfcomponent>\n',
+    });
+    for (const file of ['dq.cfm', 'sq.cfm']) {
+      expect(out[file][0].errors, file).toEqual([warning(2)]);
+      expect(out[file][0].refs, file).toEqual(['calls:before@1', 'calls:after@6']);
+    }
+    expect(out['crlf.cfm'][0].errors).toEqual([warning(2)]);
+    expect(out['crlf.cfm'][0].refs).toEqual(['calls:before@1', 'calls:after@5']);
+    expect(out['query-after.cfm'][0].errors).toEqual([warning(1)]);
+    expect(out['query-after.cfm'][0].refs).toEqual(['calls:getId@4']);
+    expect(out['two.cfm'][0].errors).toEqual([warning(1), warning(5)]);
+    expect(out['two.cfm'][0].refs).toEqual(['calls:middle@4', 'calls:after@8']);
+    expect(out['Svc.cfc'][0].nodes).toEqual(['file:Svc.cfc', 'class:Svc', 'method:f', 'method:g']);
+    expect(out['Svc.cfc'][0].errors).toEqual([warning(3)]);
+    expect(out['Svc.cfc'][0].refs).toEqual(['calls:other@7']);
+  }, DEADLINE_MS + 10_000);
+
+  it('warns about a block with no </cfscript> after it, and invents nothing', () => {
+    const out = extractInChild({
+      'last.cfm': '<cfset a = before()>\n<cfscript>\nx = "oops;\ny = inside();\n',
+      'last-closed-in-string.cfm': '<cfset a = before()>\n<cfscript>\nx = "oops </cfscript>\n',
+    });
+    expect(out['last.cfm'][0].errors).toEqual([warning(2)]);
+    expect(out['last.cfm'][0].refs).toEqual(['calls:before@1']);
+    expect(out['last.cfm'][0].nodes).toEqual(['file:last.cfm']);
+    // An unterminated string holding `</cfscript>`: the block ends there, as it did before the
+    // upgrade, and what follows is text of the file.
+    expect(out['last-closed-in-string.cfm'][0].errors).toEqual([warning(2)]);
+    expect(out['last-closed-in-string.cfm'][0].refs).toEqual(['calls:before@1']);
+  }, DEADLINE_MS + 10_000);
+
+  it('leaves a </cfscript> inside a terminated string to the script, as the tag grammar reads it', () => {
+    const out = extractInChild({
+      'in-string.cfm': '<cfset a = before()>\n<cfscript>\nx = "</cfscript>";\ny = inside();\n</cfscript>\n<cfset z = after()>\n',
+    });
+    expect(out['in-string.cfm'][0].errors).toEqual([]);
+    // The script part is read during the tag walk, the tag expressions after it.
+    expect(out['in-string.cfm'][0].refs).toEqual(['calls:inside@4', 'calls:before@1', 'calls:after@6']);
+  }, DEADLINE_MS + 10_000);
+
+  // The other tree an unterminated string gives: one more quote of its kind later in the file (an
+  // apostrophe in prose or a CFML comment, another unterminated string) ends the string, and a
+  // LATER block's `</cfscript>` closes the first block, with no error in the tag tree. The body then
+  // holds a textual `</cfscript>` and its script tree has an error, so it ends there, as it did
+  // before the upgrade.
+  const bad = (text: string) => `<cfscript>\n${text}\n</cfscript>\n`;
+  it('ends a block that a later block closed at its own </cfscript>', () => {
+    const out = extractInChild({
+      'prose.cfm': `${bad('x = "oops;\ny = lost();')}<cfset m = middle()>\n<p>it"s here</p>\n<cfscript>\nfunction later() { return deep(); }\n</cfscript>\n<cfset z = after()>\n`,
+      'Fn.cfc': `<cfcomponent>\n<cffunction name="f">\n${bad('x = "oops;\ny = lost();')}</cffunction>\n<cffunction name="g"><cfreturn other()></cffunction>\n<!--- it"s --->\n<cffunction name="h">\n<cfscript>\nreturn third();\n</cfscript>\n</cffunction>\n</cfcomponent>\n`,
+      'two-same.cfm': `${bad("x = 'one;")}<cfset m = middle()>\n${bad("y = 'two;")}<cfset z = after()>\n`,
+      'three-other.cfm': `${bad('x = "a0;')}<cfset m0 = mid0()>\n${bad("x = 'a1;")}<cfset m1 = mid1()>\n${bad('x = "a2;')}<cfset m2 = mid2()>\n<cfset z = after()>\n`,
+      // A </cfscript> in a terminated string AND a syntax error: v0.26.29's reading, the block ends at it.
+      'close-in-string-and-error.cfm': '<cfset a = before()>\n<cfscript>\nx = "</cfscript>"; y = (;\nz = inside();\n</cfscript>\n<cfset w = after()>\n',
+    });
+    expect(out['prose.cfm'][0].nodes).toEqual(['file:prose.cfm', 'function:later']);
+    expect(out['prose.cfm'][0].refs).toEqual(['calls:deep@8', 'calls:middle@5', 'calls:after@10']);
+    expect(out['prose.cfm'][0].errors).toEqual([warning(1)]);
+    expect(out['Fn.cfc'][0].nodes).toEqual(['file:Fn.cfc', 'class:Fn', 'method:f', 'method:g', 'method:h']);
+    expect(out['Fn.cfc'][0].refs).toEqual(['calls:third@12', 'calls:other@8']);
+    expect(out['Fn.cfc'][0].errors).toEqual([warning(3)]);
+    expect(out['two-same.cfm'][0].refs).toEqual(['calls:middle@4', 'calls:after@8']);
+    expect(out['two-same.cfm'][0].errors).toEqual([warning(1), warning(5)]);
+    expect(out['three-other.cfm'][0].refs).toEqual(['calls:mid0@4', 'calls:mid1@8', 'calls:mid2@12', 'calls:after@13']);
+    expect(out['three-other.cfm'][0].errors).toEqual([warning(1), warning(5), warning(9)]);
+    expect(out['close-in-string-and-error.cfm'][0].refs).toEqual(['calls:before@1', 'calls:after@6']);
+    expect(out['close-in-string-and-error.cfm'][0].errors).toEqual([warning(2)]);
+  }, DEADLINE_MS + 10_000);
 });
 
 describe('CFML tags inside a <cfquery> body that the query grammar has no token for (cfquery scanner)', () => {

@@ -206,15 +206,16 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // full-init dumps byte-identical. Reachable with
   // CODEGRAPH_KERNEL_LANGS=cfscript,cfquery or =all. A part with a parse
   // error pays a native parse before the wasm one. Extraction (every CFML
-  // file on the engine path) measured 1.17x-2.01x the reference's speed on
-  // the port's six repositories and 1.09x-1.60x on six of eight more, but
-  // 0.93x on commandbox (13% of its kernel calls defer, and their native
-  // parse costs what the other files gain) and 0.79x on MasaCMS (one 1.5 MB
-  // zip archive named .cfm takes 3 s of native parse before 4.4 s of wasm;
-  // 1.19x without it). Re-measured on the vendored native grammars (the
-  // patched scanners): commandbox 0.95x, MasaCMS 0.76x, 1.25x without the
-  // archive. They join this set once the kernel extracts trees with errors
-  // itself, or a parse sure to hold an error stops early enough to cost less.
+  // file on the engine path) re-measured on tree-sitter-cfml 0.26.46, whose
+  // trees hold far fewer errors (commandbox's deferrals went from 62 of 480
+  // kernel calls to 1): 1.34x-1.86x the reference's speed on ten of eleven
+  // repositories (fw1 1.85x, coldbox-platform 1.80x, Lucee 1.63x, ContentBox
+  // 1.51x, farcrycore 1.34x, commandbox 1.77x, Preside-CMS 1.70x, cfwheels
+  // 1.85x, TestBox 1.80x, qb 1.86x), but 0.74x on MasaCMS: one 1.5 MB zip
+  // archive named .cfm pays a native parse before the wasm one (1.31x
+  // without it). They join this set once the kernel extracts trees with
+  // errors itself, or a parse sure to hold an error stops early enough to
+  // cost less.
 ]);
 
 /**

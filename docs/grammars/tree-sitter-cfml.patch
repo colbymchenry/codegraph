@@ -20,19 +20,3 @@ index 7963816..aac9f66 100644
  }
  
  unsigned tree_sitter_cfquery_external_scanner_serialize(void *payload, char *buffer) {
-diff --git a/cfscript/src/scanner.c b/cfscript/src/scanner.c
-index a922266..55a4546 100644
---- a/cfscript/src/scanner.c
-+++ b/cfscript/src/scanner.c
-@@ -376,6 +376,11 @@ static bool scan_query_text(TSLexer *lexer) {
-     bool at_newline = false;
- 
-     while (lexer->lookahead != '"') {
-+        // advance() does not move at the end of the input: without a closing quote there is
-+        // no query text, so let the parser read the string some other way.
-+        if (lexer->eof(lexer)) {
-+            return false;
-+        }
-         bool is_wspace = iswspace(lexer->lookahead);
-         if (lexer->lookahead == '\n') {
-             at_newline = true;
