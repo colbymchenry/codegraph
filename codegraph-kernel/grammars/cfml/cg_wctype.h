@@ -676,8 +676,9 @@ static unsigned int cg_towupper(unsigned int c) {
     return cg_map_lookup(cg_upper_map, (int)(sizeof(cg_upper_map) / sizeof(cg_upper_map[0])), c);
 }
 
-/* MSVC defines some of these as macros. The argument is the lexer's int32_t
-   lookahead, taken whole as musl's 32-bit wint_t takes it. */
+/* MSVC defines some of these as macros. The argument is a code point (the
+   lexer's int32_t lookahead, cast to wint_t by the scanners' helpers: see the
+   end of this file), taken whole as musl's 32-bit wint_t takes it. */
 #undef iswspace
 #undef iswalpha
 #undef iswalnum
@@ -692,5 +693,20 @@ static unsigned int cg_towupper(unsigned int c) {
 #define iswxdigit(c) cg_iswxdigit((unsigned int)(c))
 #define towlower(c) cg_towlower((unsigned int)(c))
 #define towupper(c) cg_towupper((unsigned int)(c))
+
+/* Since tree-sitter-cfml 0.26.32 both scanners answer ASCII themselves and
+   call these only for a code point above 127, through helpers that cast it
+   first: `iswspace((wint_t)c)` (common/scanner.h, cfscript/src/scanner.c).
+   MSVC's wint_t is unsigned short, so that cast cut U+10020 to U+0020 before
+   the macros above saw it, and a native parse read a space where the wasm one
+   reads a letter. musl's wint_t, the wasm runtime's, is 32 bits; so is the
+   one glibc and macOS declare. From here on the scanner sources name a 32-bit
+   unsigned type when they write wint_t: every header they include is read
+   above (each is guarded against a second read), and no tree-sitter header
+   or scanner declares anything with wint_t, it only casts. The typedef below
+   fails to compile if the type is ever narrower. */
+#undef wint_t
+#define wint_t uint32_t
+typedef char cg_wint_t_holds_a_code_point[sizeof(wint_t) == 4 ? 1 : -1];
 
 #endif
