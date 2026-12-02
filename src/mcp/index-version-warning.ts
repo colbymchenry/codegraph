@@ -46,49 +46,17 @@ export function formatRunningVersion(): string {
  * rebuild itself; never to rebuild unasked. `projectRoot` is the directory the
  * rebuild runs in. Keep it in step with the bullet in `server-instructions.ts`.
  *
- * `blocker` is the server that would make `codegraph index` refuse to run
- * (`writerBlockingRebuild`): a direct-mode or in-process fallback server that
- * holds the project without the shared daemon, often the one answering this
- * call. The agent is then never told to run the rebuild, only to tell the user
- * it has to wait until that server stops.
+ * The same whoever serves the project, the answering server included:
+ * `codegraph index` stops a shared daemon, and a direct-mode or in-process
+ * fallback server steps aside for it and comes back afterwards (`MCPEngine`).
  */
-export function formatIndexVersionWarning(
-  build: IndexBuildInfo,
-  projectRoot: string,
-  blocker: RebuildBlocker | null = null,
-): string {
-  const outOfDate =
+export function formatIndexVersionWarning(build: IndexBuildInfo, projectRoot: string): string {
+  return (
     `${INDEX_VERSION_WARNING_PREFIX} it was built with ${formatIndexBuildVersion(build)} and the ` +
     `running engine is CodeGraph ${formatRunningVersion()}, so answers can miss symbols and ` +
-    'relationships this engine adds. Ask the user now whether to rebuild it. ';
-  const onNo = 'If they say no, carry on with the answers as they are; this note is not repeated.';
-  if (!blocker) {
-    return (
-      outOfDate +
-      `If they say yes, run \`codegraph index\` in the project root (${projectRoot}), let it finish, ` +
-      "and carry on with the task. Never rebuild without the user's yes. " + onNo
-    );
-  }
-  const server = blockingServer(blocker);
-  return (
-    outOfDate +
-    `If they say yes, do not run the rebuild yourself: tell them it has to wait until ${server} ` +
-    'stops (it is serving the project on its own, without the shared daemon, and `codegraph index` ' +
-    `is refused while it runs), and that they then run \`codegraph index\` in the project root ` +
-    `(${projectRoot}). Carry on with the task. ` + onNo
+    'relationships this engine adds. Ask the user now whether to rebuild it. ' +
+    `If they say yes, run \`codegraph index\` in the project root (${projectRoot}), let it finish, ` +
+    "and carry on with the task. Never rebuild without the user's yes. " +
+    'If they say no, carry on with the answers as they are; this note is not repeated.'
   );
-}
-
-/** The server holding a project's writer lock in a mode `codegraph index` cannot stop. */
-export interface RebuildBlocker {
-  pid: number;
-  /** True when it is the process answering this tool call. */
-  self: boolean;
-}
-
-/** How the note and `codegraph_status` name the server a rebuild waits for. */
-export function blockingServer(blocker: RebuildBlocker): string {
-  return blocker.self
-    ? "this session's CodeGraph server"
-    : `the CodeGraph server with PID ${blocker.pid}`;
 }

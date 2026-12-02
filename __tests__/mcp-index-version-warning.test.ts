@@ -15,7 +15,7 @@ import {
   formatIndexVersionWarning,
 } from '../src/mcp/index-version-warning';
 import { MCPSession } from '../src/mcp/session';
-import { releaseWriterLock, tryAcquireWriterLock, writerBlockingRebuild } from '../src/mcp/writer-lock';
+import { releaseWriterLock, tryAcquireWriterLock } from '../src/mcp/writer-lock';
 import type { MCPEngine } from '../src/mcp/engine';
 import type {
   JsonRpcNotification,
@@ -139,57 +139,32 @@ describe('MCP index extraction-version warning (#1852)', () => {
     expect(resultText(second)).not.toContain(INDEX_VERSION_WARNING_PREFIX);
   });
 
-  it('never tells the agent to run a rebuild this session\'s own server would refuse', async () => {
-    // A direct-mode server (CODEGRAPH_NO_DAEMON=1), or a launcher serving
-    // in-process without the daemon, holds the writer lock, and
-    // `codegraph index` fails while it does.
+  it('tells the agent to run the rebuild whoever holds the project, the answering server included', async () => {
+    // `codegraph index` stops a shared daemon, and a direct-mode server
+    // (CODEGRAPH_NO_DAEMON=1) or a launcher serving in-process steps aside for
+    // it, so no mode makes the agent wait for a server to stop.
     stampStale(cg);
-    for (const mode of ['direct', 'fallback']) {
+    for (const mode of ['direct', 'fallback', 'daemon']) {
       expect(tryAcquireWriterLock(root, mode).kind).toBe('acquired');
       try {
-        expect(writerBlockingRebuild(root)?.pid).toBe(process.pid);
         const state = new IndexVersionWarningState();
         const first = await handler.execute('codegraph_search', { query: 'alpha' }, undefined, state);
         expect(first.isError).not.toBe(true);
         const note = resultText(first).split('\n\n')[0];
         expect(note.startsWith(INDEX_VERSION_WARNING_PREFIX)).toBe(true);
-        expect(note).toContain('Ask the user now whether to rebuild it');
-        expect(note).toContain('do not run the rebuild yourself');
-        expect(note).toContain("has to wait until this session's CodeGraph server stops");
-        expect(note).toContain('without the shared daemon');
-        expect(note).toContain(`they then run \`codegraph index\` in the project root (${cg.getProjectRoot()})`);
-        expect(note).not.toContain('If they say yes, run `codegraph index`');
+        expect(note).toContain(`If they say yes, run \`codegraph index\` in the project root (${cg.getProjectRoot()})`);
+        expect(note).not.toMatch(/wait until|do not run the rebuild yourself|stops/);
         expect(note).toContain('If they say no, carry on');
         const again = await handler.execute('codegraph_search', { query: 'alpha' }, undefined, state);
         expect(resultText(again)).not.toContain(INDEX_VERSION_WARNING_PREFIX);
 
         const status = resultText(await handler.execute('codegraph_status', {}, undefined, state));
-        expect(status).toContain("**Re-index recommended:** yes — ask the user; the rebuild has to wait until this session's CodeGraph server stops");
+        expect(status).toContain('**Re-index recommended:** yes — ask the user; on a yes, run `codegraph index` in the project root');
+        expect(status).not.toContain('has to wait');
       } finally {
         releaseWriterLock(root);
       }
     }
-  });
-
-  it('keeps the run-it-yourself wording while a shared daemon holds the project', async () => {
-    // `codegraph index` stops a daemon and takes its place.
-    stampStale(cg);
-    expect(tryAcquireWriterLock(root, 'daemon').kind).toBe('acquired');
-    try {
-      expect(writerBlockingRebuild(root)).toBeNull();
-      const first = await handler.execute('codegraph_search', { query: 'alpha' }, undefined, new IndexVersionWarningState());
-      expect(resultText(first)).toContain(`If they say yes, run \`codegraph index\` in the project root (${cg.getProjectRoot()})`);
-      expect(resultText(first)).not.toContain('do not run the rebuild yourself');
-    } finally {
-      releaseWriterLock(root);
-    }
-  });
-
-  it('names another process that holds the project without the daemon', () => {
-    const note = formatIndexVersionWarning({ version: '1.2.3', extractionVersion: 1 }, 'C:\\work\\app', { pid: 4242, self: false });
-    expect(note).toContain('has to wait until the CodeGraph server with PID 4242 stops');
-    expect(note).toContain('do not run the rebuild yourself');
-    expect(note).not.toContain('If they say yes, run `codegraph index`');
   });
 
   it('names the project root it was given in the rebuild instruction', () => {
