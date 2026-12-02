@@ -123,6 +123,15 @@ export function detectWorktreeIndexMismatch(
   return { worktreeRoot, indexRoot: resolvedIndexRoot };
 }
 
+/** The requested worktree when an ancestor index would serve another checkout. */
+export function borrowedWorktreeRoot(startPath: string, indexRoot: string): string | null {
+  const dir = nearestExistingDirectory(startPath);
+  // Either checkout may index just a subdirectory of its repository.
+  const indexedTree = gitWorktreeRoot(indexRoot);
+  if (!dir || !indexedTree) return null;
+  return detectWorktreeIndexMismatch(dir, indexedTree)?.worktreeRoot ?? null;
+}
+
 /** A git repository of its own nested below an index root. */
 export interface NestedRepository {
   /** The nested repository's working-tree root. */
@@ -146,14 +155,8 @@ export interface NestedRepository {
  *     common dir): the #155 borrowed-worktree case, warned about, not refused.
  */
 export function nestedRepositoryBelow(startPath: string, indexRoot: string): NestedRepository | null {
-  // git needs an existing directory to run in: a file, or a sub-path that does
-  // not exist yet, belongs to the repository of its nearest existing directory.
-  let dir = path.resolve(startPath);
-  while (!isDirectory(dir)) {
-    const up = path.dirname(dir);
-    if (up === dir) return null;
-    dir = up;
-  }
+  const dir = nearestExistingDirectory(startPath);
+  if (!dir) return null;
   const repoRoot = gitWorktreeRoot(dir);
   if (!repoRoot) return null;
 
@@ -167,6 +170,17 @@ export function nestedRepositoryBelow(startPath: string, indexRoot: string): Nes
   const indexCommon = gitCommonDir(realpath(indexRoot));
   if (indexCommon && sameDirectory(repoCommon, indexCommon)) return null;
   return { root: repoRoot, relPath: rel.split(path.sep).join('/') };
+}
+
+// git needs an existing directory even when the project argument names a file.
+function nearestExistingDirectory(startPath: string): string | null {
+  let dir = path.resolve(startPath);
+  while (!isDirectory(dir)) {
+    const up = path.dirname(dir);
+    if (up === dir) return null;
+    dir = up;
+  }
+  return dir;
 }
 
 function isDirectory(p: string): boolean {
