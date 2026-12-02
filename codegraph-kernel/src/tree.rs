@@ -76,7 +76,7 @@ pub fn policy_for(language: &str) -> Policy {
         "javascript" => Policy::Defer, // scanner asks the platform; walker not yet at parity on error trees
         "jsx" => Policy::Defer,        // scanner asks the platform; walker not yet at parity on error trees
         "arkts" => Policy::Defer,      // scanner asks the platform; walker not yet at parity on error trees
-        "java" => Policy::Defer,       // no platform calls (All possible); walker not yet at parity on error trees
+        "java" => Policy::All,         // no scanner; walker at parity on error trees
         "python" => Policy::All,       // no platform calls; walker at parity on error trees (this module's first)
         "go" => Policy::Defer,         // no platform calls (All possible); walker not yet at parity on error trees
         "c" => Policy::Defer,          // no platform calls (All possible); walker not yet at parity on error trees
@@ -947,12 +947,12 @@ mod tests {
 
     #[test]
     fn overrides_are_per_thread() {
-        assert_eq!(policy_for("java"), Policy::Defer);
+        assert_eq!(policy_for("java"), Policy::All);
         set_policy_override("java", Some(Policy::Ascii));
         assert_eq!(policy_for("java"), Policy::Ascii);
-        std::thread::spawn(|| assert_eq!(policy_for("java"), Policy::Defer)).join().unwrap();
+        std::thread::spawn(|| assert_eq!(policy_for("java"), Policy::All)).join().unwrap();
         set_policy_override("java", None);
-        assert_eq!(policy_for("java"), Policy::Defer);
+        assert_eq!(policy_for("java"), Policy::All);
         assert_eq!(policy_for("python"), Policy::All);
         for l in crate::langs::LANGUAGES {
             let _ = policy_for(l);
