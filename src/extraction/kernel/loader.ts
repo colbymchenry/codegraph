@@ -102,10 +102,24 @@ export interface KernelModule {
   contractInfo(): KernelContractInfo;
   grammarInfo(language: string): KernelGrammarInfo | null;
   /** Batched cFnPtr extraction sweep (task #5 step 2). OPTIONAL: absent on
-   *  older binaries — callers feature-detect and keep their JS path. */
+   *  older binaries — callers feature-detect and keep their JS path. Throws
+   *  (instead of ending the process) if the native scan panics. */
   cfnptrScanFiles?(files: CfnptrFileIn[]): CfnptrFactsOut[];
   /** Native `stripCommentsForRegex(text, 'c')` — differential-oracle hook. */
   cfnptrStripC?(text: string): string;
+  /**
+   * Test support (docs/design/kernel-error-trees.md): the native tree of
+   * `content`, one line per node in pre-order as web-tree-sitter's cursor
+   * reports it, parsed as `encoding` 'utf8' or 'utf16', or 'policy' (as
+   * extractFile parses it).
+   */
+  debugTree?(language: string, content: string, encoding: string, parseBudgetMs?: number): string;
+  /** Test support: a real panic inside the guards extractFile runs under; throws `kernel panic: …`. */
+  debugPanic?(kind: number, parseBudgetMs?: number): void;
+  /** Test support: set or clear a language's error-tree policy on the calling thread only. */
+  debugSetErrorTreePolicy?(language: string, policy?: string): string;
+  /** Test support: a language's error-tree policy on the calling thread ('defer', 'ascii', 'all'). */
+  debugErrorTreePolicy?(language: string): string;
 }
 
 const debugEnabled = () => process.env.CODEGRAPH_KERNEL_DEBUG === '1';

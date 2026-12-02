@@ -29,7 +29,7 @@ use crate::buffers::{
 use crate::docstring::preceding_docstring;
 use crate::ids;
 use crate::textutil as util;
-use tree_sitter::{Node, Parser};
+use crate::tree::{Node, Parser};
 
 const CLASS_TYPES: [&str; 2] = ["class_declaration", "module_declaration"];
 const METHOD_TYPES: [&str; 5] = [
@@ -219,10 +219,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(vbnet) failed: {e}"))?;
-    let tree = crate::parse_budget::parse(&mut parser, source)?;
-    if tree.root_node().has_error() {
-        return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
-    }
+    let tree = crate::tree::parse(&mut parser, source, "vbnet")?;
 
     let mut w = Walker {
         src: source,

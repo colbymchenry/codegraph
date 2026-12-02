@@ -89,7 +89,7 @@ use regex::Regex;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
-use tree_sitter::{Node, Parser};
+use crate::tree::{Node, Parser};
 
 mod brace_scopes;
 use brace_scopes::{BraceScopes, NestedIntervals};
@@ -413,14 +413,15 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language({language}) failed: {e}"))?;
-    let tree = crate::parse_budget::parse(&mut parser, source)?;
     // Measurement hatch (parity sweeps only — never set in production): skip
     // the defer so the sweep can QUANTIFY how often UTF-8 vs UTF-16 error
     // recovery actually diverges on this language's erroring files.
     let no_defer = std::env::var("CODEGRAPH_KERNEL_CCPP_ERROR_EXTRACT").as_deref() == Ok("1");
-    if tree.root_node().has_error() && !no_defer {
-        return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
-    }
+    let tree = if no_defer {
+        crate::tree::parse_utf8(&mut parser, source)?
+    } else {
+        crate::tree::parse(&mut parser, source, language)?
+    };
 
     let brace_scopes = if variant == Variant::Cpp && tree.root_node().has_error() {
         brace_scopes::scan(source)
@@ -1594,7 +1595,7 @@ impl<'t> Walker<'t> {
                 } else {
                     None
                 };
-                let signature = value_node.map(|v| util::init_signature(self.text(v)));
+                let signature = value_node.and_then(|v| util::init_signature(self.text(v)));
                 self.create_node(
                     kind,
                     name,

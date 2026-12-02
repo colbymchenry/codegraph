@@ -31,7 +31,7 @@ use crate::buffers::{
 use crate::ids;
 use crate::textutil as util;
 use std::collections::{HashMap, HashSet};
-use tree_sitter::{Node, Parser};
+use crate::tree::{Node, Parser};
 
 /// ERLANG_PREDEFINED_MACROS (tree-sitter.ts:100).
 fn is_predefined_macro(name: &str) -> bool {
@@ -186,11 +186,8 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(erlang) failed: {e}"))?;
-    let tree = crate::parse_budget::parse(&mut parser, source)?;
+    let tree = crate::tree::parse(&mut parser, source, "erlang")?;
     let root = tree.root_node();
-    if root.has_error() {
-        return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
-    }
 
     let forms: Vec<Node> = {
         let mut cursor = root.walk();

@@ -219,6 +219,13 @@ init twice (kernel arm vs `CODEGRAPH_KERNEL=0`), `dump-graph.mjs` each, `cmp`.
 - **Error recovery is ENCODING-dependent** (UTF-8 native vs UTF-16 web-tree-sitter,
   same grammar bytes + same core) → every walker defers `has_error()` files via
   the `defer:` signal. Incidence 0–0.42%; the harness fails >10% deferral.
+  **Update 2026-12-02:** a native parse *as UTF-16* builds the reference's tree
+  (every ASCII text of 15,000 checked over all 31 language ids), so a walker can
+  read its own error trees: `codegraph-kernel/src/tree.rs` parses again as
+  UTF-16 by a per-language policy (`Defer` / `Ascii` / `All`) and translates the
+  offsets back for the walkers. Python is on `All`; every other language still
+  defers. Mechanism, evidence and the recipe for the next language:
+  `docs/design/kernel-error-trees.md`.
 - **Node IDs collide** for same-(kind,name,line) — routine in minified one-liners.
   Any dedupe/self-check that the TS side keys on node IDs must compare ID STRINGS,
   not table rows (`node_ids` vec in every walker).
@@ -412,6 +419,9 @@ in a different emission order would shift rowids and change resolution — and
    file whose tree `has_error()` to the wasm extractor** (`defer:` signal, silent,
    per-file) — parity by construction on erroring files, 99.6%+ keep the fast path,
    and the harness fails if deferrals exceed 10% (a broken kernel can't hide).
+   **Update 2026-12-02:** the deferral is now a per-language policy, and Python
+   reads its error trees natively from a UTF-16 parse, which is the reference's
+   tree; see `docs/design/kernel-error-trees.md`.
    The same signal carries a second, rarer case (#1581): the walkers recurse per
    AST level, and a pathologically nested file (clang's 16,384-brace
    `parser_overflow.c`, fuzzer corpora) overflowed the native stack — a SIGSEGV
@@ -624,7 +634,7 @@ parity before porting the language.
 |---|---|---|---|---|---|
 | typescript, tsx, javascript, jsx | `languages/typescript.ts`, `javascript.ts` + shared branches | T1 | crates.io | First target. Value-reference edges (#895/#897) and component recognition (#841 forwardRef/memo/styled) must survive — they're extraction-side. Largest test surface; gate is strictest here. **PORTED + GATE PASSED + DEFAULT-ON (§4a/§4b); erroring files defer to wasm per-file.** | ✅ |
 | java | `languages/java.ts` | T1 | crates.io | Second target; unlocks the dubbo-parity claim. Lombok member synthesis (#912) is a NODE synthesizer hook in extraction (`synthesizeMembers`) — port or keep as TS post-pass. **PORTED incl. Lombok + gate passed + DEFAULT-ON (§4c).** | ✅ |
-| python | `languages/python.ts` | T1 | crates.io | Third. Decorator extraction feeds framework route detection — parity required. **PORTED + DEFAULT-ON (§4e).** | ✅ |
+| python | `languages/python.ts` | T1 | crates.io | Third. Decorator extraction feeds framework route detection — parity required. **PORTED + DEFAULT-ON (§4e).** **Reads its trees with errors natively (2026-12-02):** policy `All` in `codegraph-kernel/src/tree.rs`, the first language off `Defer`; no Python file defers for a parse error; parity 0-diff in emission order on real and damaged files (`docs/design/kernel-error-trees.md`). | ✅ |
 | go | `languages/go.ts` | T1 | crates.io | Third (tie). Value-reference edges ship here too (#897). **PORTED + DEFAULT-ON (§4e).** | ✅ |
 | ruby | `languages/ruby.ts` | T1 | crates.io | **DONE (R7b #3, 2026-07-20)** — `ruby.rs` walker; grammar bumped to v0.23.1 (crate + vendored wasm together; content bump, ABI stays 14; standalone gate: old-vs-new dumps byte-identical on sinatra/jekyll, rails = exactly the one classified `&.!=` misparse-fix hunk). Parity 0-diff on sinatra/jekyll/rails (3,763 files, 0 deferrals) + dump byte-identical ×3. Introduced the **v2 ref-flag wire slot** (REF_FLAG_FILE_PATH): the visitNode hook's mixin `implements` refs carry `filePath: ctx.filePath` — the one extraction-ref denormalized field; php's trait-use refs need the same bit. Quirk list: docs/design/ruby-kernel-port-checklist.md. | ☑ |
 | php | `languages/php.ts` | T1 | crates.io | **DONE (R7b #4, 2026-07-20)** — `php.rs` walker (LANGUAGE_PHP, never PHP_ONLY); grammar bumped to v0.24.2 (crate + vendored wasm together; NOT graph-neutral — bump gate = enumerate+classify: anon-class wrapper, grouped nested-clause skip, old-error files, the survey-missed 8.4 `new X()->m()` misparse fix, everything else proven resolution ripple via ref↔edge pairing). Parity 0-diff monolog/laravel-framework/symfony (13,950 files) + dump byte-identical ×3. Trait-use implements refs ride REF_FLAG_FILE_PATH. Quirk list: docs/design/php-kernel-port-checklist.md. | ☑ |

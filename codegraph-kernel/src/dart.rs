@@ -42,7 +42,7 @@ use crate::textutil as util;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use tree_sitter::{Node, Parser};
+use crate::tree::{Node, Parser};
 
 const MAX_VALUE_REF_NODES: usize = 20_000;
 
@@ -277,10 +277,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(dart) failed: {e}"))?;
-    let tree = crate::parse_budget::parse(&mut parser, source)?;
-    if tree.root_node().has_error() {
-        return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
-    }
+    let tree = crate::tree::parse(&mut parser, source, "dart")?;
 
     let mut w = Walker {
         src: source,
@@ -824,7 +821,7 @@ impl<'t> Walker<'t> {
             if let Some(name_node) = name_node {
                 // signature = first value sibling's text, sliced to 100
                 // UTF-16 units (a flattened chain captures just its head).
-                let signature = name_node.next_named_sibling().map(|v| util::init_signature(self.text(v)));
+                let signature = name_node.next_named_sibling().and_then(|v| util::init_signature(self.text(v)));
                 let name = self.text(name_node).to_string();
                 let constant = self.create_node("constant", &name, node, Extra { signature, ..Default::default() });
                 // The initializer is code the constant runs — its calls,

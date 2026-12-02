@@ -36,7 +36,11 @@ export { decodeExtractBuffers } from './decode';
  * per-language tracker in docs/design/rust-kernel-migration-plan.md §4).
  * Per-file safety valve regardless of routing: a file whose parse tree
  * contains ERRORS defers to the wasm extractor (error recovery differs
- * between UTF-8 and UTF-16 parsing — wasm's recovery is canonical).
+ * between UTF-8 and UTF-16 parsing — wasm's recovery is canonical), unless
+ * the language's error-tree policy lets the kernel parse the file again as
+ * UTF-16, which builds the reference's own tree, and read that
+ * (codegraph-kernel/src/tree.rs, docs/design/kernel-error-trees.md). Python
+ * is the one language that does so far; the rest still defer.
  */
 const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   'typescript',
@@ -44,6 +48,10 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   'javascript',
   'jsx',
   'java',
+  // Python reads its files with parse errors natively too (2026-12-02): the
+  // kernel parses them again as UTF-16, the reference's own tree, and is at
+  // parity on them in emission order (docs/design/kernel-error-trees.md), so
+  // no Python file defers for a parse error.
   'python',
   'go',
   // R7a (2026-07-17): parity swept 0-diff on redis/git/fmt/protobuf/ALS

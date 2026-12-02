@@ -33,7 +33,7 @@ use crate::ids;
 use crate::docstring::{clean_comment_markers, preceding_docstring};
 use crate::textutil as util;
 use crate::textutil::{is_js_space, js_trim, slice_utf16_stored};
-use tree_sitter::{Node, Parser, TreeCursor};
+use crate::tree::{Node, Parser, TreeCursor};
 
 /// INSTANTIATION_KINDS (tree-sitter.ts). Solidity's own are `new_expression`
 /// and `struct_expression` (call options, `f{value: 1}`).
@@ -271,10 +271,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(solidity) failed: {e}"))?;
-    let tree = crate::parse_budget::parse(&mut parser, source)?;
-    if tree.root_node().has_error() {
-        return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
-    }
+    let tree = crate::tree::parse(&mut parser, source, "solidity")?;
 
     let mut w = Walker {
         src: source,

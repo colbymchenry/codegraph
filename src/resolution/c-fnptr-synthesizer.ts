@@ -93,6 +93,8 @@ import type { CfnptrFactsOut, CfnptrFileIn } from '../extraction/kernel/loader';
 
 const C_CPP_EXT = /\.(c|h|cc|cpp|cxx|hpp|hh|hxx|cppm|ipp|inl|tcc)$/i;
 const FN_KINDS = new Set(['function', 'method']);
+/** Set once the native cFnPtr scan has failed in this process and said so. */
+let nativeSweepWarned = false;
 const FANOUT_CAP = 300; // a real command table (git ~150) is legitimate fan-out; this only stops pathological cases.
 
 /** A struct field, in declaration order, flagged when it is a function pointer. */
@@ -683,7 +685,8 @@ export async function cFnPointerDispatchEdges(
   };
 
   let tPass = Date.now();
-  if (nativeSweep) {
+  let jsSweep = !nativeSweep;
+  if (nativeSweep) try {
     // Batch of 16 = the tick/onFraction cadence, so yielding and progress
     // reporting keep their shape while the boundary crossing amortizes.
     const BATCH = 16;
@@ -713,9 +716,25 @@ export async function cFnPointerDispatchEdges(
       if (batch.length >= BATCH) flush();
     }
     flush();
+  } catch (err) {
+    // The native scan failed (a panic in the kernel comes back as a thrown
+    // `kernel panic: …`): say so once, forget what its earlier batches merged,
+    // and take the JS sweep over every file, as without a kernel.
+    if (!nativeSweepWarned) {
+      nativeSweepWarned = true;
+      const message = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[codegraph-kernel] cFnPtr scan failed (${message}) — falling back to the JS sweep\n`);
+    }
+    fnPtrTypedefs.clear();
+    fnTypeTypedefs.clear();
+    rawFieldsByNode.clear();
+    factsByFile.clear();
+    inlineTags.clear();
+    aliasNames.clear();
+    jsSweep = true;
   }
   // JS sweep (fallback path — see the stage comment above).
-  if (!nativeSweep) for (const file of files) {
+  if (jsSweep) for (const file of files) {
     await tick();
     const s = src(file);
     if (!s) continue;

@@ -42,6 +42,7 @@ mod java;
 mod kotlin;
 mod langs;
 mod lua;
+mod panic_guard;
 mod parse_budget;
 mod php;
 mod rlang;
@@ -51,6 +52,7 @@ mod scala;
 mod stack;
 mod swift;
 mod textutil;
+mod tree;
 mod python;
 mod tsjs;
 mod nix;
@@ -203,8 +205,16 @@ pub struct CfnptrFacts {
 /// of files and returns their collected facts, amortizing the NAPI boundary.
 /// Feature-detected by the TS loader — absent on older binaries, where the
 /// synthesizer keeps its JS sweep.
+///
+/// A panic in the scan comes back as a thrown error (`panic_guard`) instead of
+/// ending the process; the synthesizer (c-fnptr-synthesizer.ts) then warns once
+/// and takes its JS sweep over every file.
 #[napi]
-pub fn cfnptr_scan_files(files: Vec<CfnptrFileIn>) -> Vec<CfnptrFacts> {
+pub fn cfnptr_scan_files(files: Vec<CfnptrFileIn>) -> Result<Vec<CfnptrFacts>> {
+    panic_guard::catch(|| Ok(cfnptr_scan(files))).map_err(Error::from_reason)
+}
+
+fn cfnptr_scan(files: Vec<CfnptrFileIn>) -> Vec<CfnptrFacts> {
     files
         .into_iter()
         .map(|f| {
@@ -274,7 +284,9 @@ pub fn extract_file(
     // The same guard holds the arena to a budget set by the source's length
     // (stack.rs): a long nested chain whose callee names grow with the square
     // of its depth defers instead of asking for more memory than there is.
-    let out = parse_budget::with_budget(parse_budget_ms, || stack::run_guarded(content.len(), || match language.as_str() {
+    // And a panic anywhere in the walk is this file's error, not the end of
+    // the process (panic_guard.rs).
+    let out = guarded(parse_budget_ms, content.len(), || match language.as_str() {
         "java" => java::extract(&file_path, &content),
         "python" => python::extract(&file_path, &content),
         "go" => go::extract(&file_path, &content),
@@ -300,7 +312,7 @@ pub fn extract_file(
         "cobol" => cobol::extract(&file_path, &content),
         "cfscript" | "cfquery" => cfscript::extract(&file_path, &content, &language),
         _ => tsjs::extract(&file_path, &content, &language),
-    }))
+    })
     .map_err(Error::from_reason)?;
     Ok(ExtractBuffers {
         meta: out.meta.into(),
@@ -309,4 +321,73 @@ pub fn extract_file(
         refs: out.refs.into(),
         arena: out.arena.into(),
     })
+}
+
+/// One extraction as `extract_file` runs it: under the panic guard, the
+/// parse deadline, the stack guard and the arena budget.
+fn guarded<T>(
+    parse_budget_ms: Option<u32>,
+    source_len: usize,
+    f: impl FnOnce() -> std::result::Result<T, String>,
+) -> std::result::Result<T, String> {
+    panic_guard::catch(|| parse_budget::with_budget(parse_budget_ms, || stack::run_guarded(source_len, f)))
+}
+
+/// Test support: a real panic (`kind` 0 to 3, see `panic_guard::provoke`)
+/// raised inside the same guards `extract_file` runs a walker under, so a
+/// test can show the process lives and the next file extracts.
+#[napi]
+pub fn debug_panic(kind: u32, parse_budget_ms: Option<u32>) -> Result<()> {
+    guarded(parse_budget_ms, 0, || panic_guard::provoke(kind)).map_err(Error::from_reason)
+}
+
+/// Test support: the native tree of `content` (`tree::dump`'s format, which
+/// is web-tree-sitter's cursor's), parsed as `encoding` "utf8" or "utf16"
+/// (read through the walkers' node wrapper), "utf16-raw" (columns straight
+/// from tree-sitter), or "policy": the way `extract_file` parses it (the
+/// language's policy; a tree that would defer comes back as the `defer:` error).
+#[napi]
+pub fn debug_tree(language: String, content: String, encoding: String, parse_budget_ms: Option<u32>) -> Result<String> {
+    let grammar = langs::grammar_for(&language).ok_or_else(|| Error::from_reason(format!("no grammar for {language}")))?;
+    guarded(parse_budget_ms, content.len(), || {
+        let mut parser = tree::Parser::new();
+        parser.set_language(&grammar).map_err(|e| e.to_string())?;
+        let tree = match encoding.as_str() {
+            "utf8" => tree::parse_utf8(&mut parser, &content)?,
+            "utf16" | "utf16-raw" => tree::reparse_utf16(&mut parser, &content)?,
+            "policy" => tree::parse(&mut parser, &content, &language)?,
+            other => return Err(format!("unknown encoding {other}")),
+        };
+        Ok(tree::dump(&tree, &content, encoding == "utf16-raw"))
+    })
+    .map_err(Error::from_reason)
+}
+
+/// Test support: set (`policy` "defer", "ascii" or "all") or clear (absent)
+/// the error-tree policy of `language` for extractions on the calling thread
+/// only, so a test can exercise a policy no language ships with. Returns the
+/// policy in force afterwards.
+#[napi]
+pub fn debug_set_error_tree_policy(language: String, policy: Option<String>) -> Result<String> {
+    let p = match policy.as_deref() {
+        None => None,
+        Some("defer") => Some(tree::Policy::Defer),
+        Some("ascii") => Some(tree::Policy::Ascii),
+        Some("all") => Some(tree::Policy::All),
+        Some(other) => return Err(Error::from_reason(format!("unknown policy {other}"))),
+    };
+    tree::set_policy_override(&language, p);
+    Ok(debug_error_tree_policy(language))
+}
+
+/// Test support: the error-tree policy of `language` on the calling thread
+/// ("defer", "ascii" or "all").
+#[napi]
+pub fn debug_error_tree_policy(language: String) -> String {
+    match tree::policy_for(&language) {
+        tree::Policy::Defer => "defer",
+        tree::Policy::Ascii => "ascii",
+        tree::Policy::All => "all",
+    }
+    .to_string()
 }

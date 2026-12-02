@@ -57,6 +57,27 @@ pub fn parse(parser: &mut Parser, source: &str) -> Result<Tree, String> {
     })
 }
 
+/// [`parse`] of a text as UTF-16 (little-endian code units, the encoding
+/// web-tree-sitter hands the grammar), under the same deadline and with the
+/// same errors. `tree::parse` makes it for a tree whose UTF-8 parse has an
+/// error, so the two parses share the extraction's one deadline.
+pub fn parse_utf16(parser: &mut Parser, units: &[u16]) -> Result<Tree, String> {
+    let deadline = DEADLINE.with(Cell::get);
+    let len = units.len();
+    let mut read = |i: usize, _: Point| (i < len).then(|| &units[i..]).unwrap_or_default();
+    let tree = match deadline {
+        None => parser.parse_utf16_le_with_options(&mut read, None, None),
+        Some((d, _)) => {
+            let mut cancel = |_: &ParseState| Instant::now() >= d;
+            parser.parse_utf16_le_with_options(&mut read, None, Some(ParseOptions::new().progress_callback(&mut cancel)))
+        }
+    };
+    tree.ok_or_else(|| match deadline {
+        Some((d, ms)) if Instant::now() >= d => format!("timeout: the parse ran past its {ms}ms budget"),
+        _ => "parser returned null tree".to_string(),
+    })
+}
+
 /// [`parse`], for a walker that defers any tree with an error: it also stops
 /// the parse once tree-sitter reports every version of it in error
 /// (`ParseState::has_error`, set when an error is pushed while no version is
