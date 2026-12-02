@@ -32,7 +32,7 @@ use crate::buffers::{
 };
 use crate::ids;
 use crate::textutil as util;
-use tree_sitter::{Node, Parser};
+use crate::tree::{Node, Parser};
 
 /// JS `String.prototype.trim` whitespace: WhiteSpace (TAB, VT, FF, SP, NBSP,
 /// ZWNBSP/BOM, every Zs) + LineTerminator (LF, CR, LS, PS). Not Rust's
@@ -143,10 +143,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(nix) failed: {e}"))?;
-    let tree = crate::parse_budget::parse(&mut parser, source)?;
-    if tree.root_node().has_error() {
-        return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
-    }
+    let tree = crate::tree::parse(&mut parser, source, "nix")?;
 
     let mut w = Walker {
         src: source,
@@ -422,7 +419,7 @@ impl<'t> Walker<'t> {
             }
         } else {
             let value_text = self.text(value);
-            let signature = if value_text.is_empty() { None } else { Some(util::init_signature(value_text)) };
+            let signature = util::init_signature(value_text);
             let exported = self.is_returned_attrset_member(node, &[]);
             self.create_node("variable", name, node, signature.as_deref(), Some(exported));
 

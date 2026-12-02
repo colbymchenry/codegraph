@@ -20,7 +20,7 @@
 use super::{body_of, is_literal_receiver, Extra, Scope, Walker};
 use crate::buffers::{StrRef, NONE_STR};
 use std::collections::{HashMap, HashSet};
-use tree_sitter::Node;
+use crate::tree::Node;
 
 /// arkts.ts DECORATED_MEMBER_TYPES: the node kinds `extractModifiers` reads.
 fn is_decorated_member_type(kind: &str) -> bool {

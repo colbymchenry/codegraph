@@ -246,15 +246,28 @@ pub fn run_guarded_with_arena_budget<T>(
     arena_budget: usize,
     f: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
+    /// Puts the cap and the real stack threshold back when the walk ends,
+    /// returning or panicking (`panic_guard::catch` turns a panic into the
+    /// file's error, and the thread goes on to the next file).
+    struct Disarm;
+    impl Drop for Disarm {
+        fn drop(&mut self) {
+            ARENA_LIMIT.with(|l| l.set(ARENA_BUDGET_CAP));
+            if arena_budget_passed() {
+                // The threshold was set above every stack pointer; `begin()`
+                // puts the real one back (and leaves the overflow latch cleared).
+                begin();
+            }
+        }
+    }
     begin();
     ARENA_PASSED.with(|p| p.set(false));
     ARENA_LIMIT.with(|l| l.set(arena_budget.min(ARENA_BUDGET_CAP)));
-    let out = f();
-    ARENA_LIMIT.with(|l| l.set(ARENA_BUDGET_CAP));
+    let out = {
+        let _disarm = Disarm;
+        f()
+    };
     if arena_budget_passed() {
-        // The threshold was set above every stack pointer; `begin()` puts
-        // the real one back (and leaves the overflow latch cleared).
-        begin();
         return Err(
             "defer: the walk passed its arena budget (a long nested chain) — wasm recovery handles it"
                 .to_string(),

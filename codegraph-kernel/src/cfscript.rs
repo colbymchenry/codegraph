@@ -36,7 +36,7 @@ use regex::Regex;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use tree_sitter::{Node, Parser, TreeCursor};
+use crate::tree::{Node, Parser, TreeCursor};
 
 /// LITERAL_RECEIVER_TYPES (tree-sitter.ts): a member call on one of these
 /// emits nothing (#1230).
@@ -395,10 +395,7 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language({language}) failed: {e}"))?;
-    let tree = crate::parse_budget::parse(&mut parser, source)?;
-    if tree.root_node().has_error() {
-        return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
-    }
+    let tree = crate::tree::parse(&mut parser, source, language)?;
 
     let mut w = Walker {
         src: source,
@@ -1597,7 +1594,7 @@ impl<'t> Walker<'t> {
                 }
             }
 
-            let init_signature = value.map(|v| util::init_signature(self.text(v)));
+            let init_signature = value.and_then(|v| util::init_signature(self.text(v)));
 
             if let Some(v) = value {
                 if name.as_bytes().first().is_some_and(|b| b.is_ascii_uppercase()) {

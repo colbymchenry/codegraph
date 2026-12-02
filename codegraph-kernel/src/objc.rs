@@ -87,7 +87,7 @@ use crate::textutil as util;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use tree_sitter::{Node, Parser, TreeCursor};
+use crate::tree::{Node, Parser, TreeCursor};
 
 // --- JS text semantics ---------------------------------------------------------
 
@@ -434,12 +434,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     // (`parse_unless_in_error`). A React Native module of `RCT_EXPORT_METHOD`s
     // stops within its first methods (a 460 KB Big.m from rn/legacy-bridge:
     // 427 ms of native parse to 1 ms).
-    let Some(tree) = crate::parse_budget::parse_unless_in_error(&mut parser, source)? else {
-        return Err("defer: parse in error — wasm recovery is canonical".to_string());
-    };
-    if tree.root_node().has_error() {
-        return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
-    }
+    let tree = crate::tree::parse_stopping_in_error(&mut parser, source, "objc", "defer: parse in error — wasm recovery is canonical")?;
 
     let mut w = Walker {
         src: source,
@@ -1481,7 +1476,7 @@ impl<'t> Walker<'t> {
             }
             let value_node = if child.kind() == "init_declarator" { child.child_by_field_name("value") } else { None };
             // initSignature: undefined for no (or empty) text.
-            let signature = value_node.map(|v| self.text(v)).filter(|t| !t.is_empty()).map(util::init_signature);
+            let signature = value_node.and_then(|v| util::init_signature(self.text(v)));
             self.create_node(
                 kind,
                 name,

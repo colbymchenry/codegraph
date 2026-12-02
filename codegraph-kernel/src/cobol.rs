@@ -40,7 +40,7 @@ use regex::Regex;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
-use tree_sitter::{Node, Parser, TreeCursor};
+use crate::tree::{Node, Parser, TreeCursor};
 
 // --- the reference's regular expressions (cobol.ts:37-45, 259) -------------
 // They are non-unicode JS regexes with the `i` flag. Without `u`, `i` folds
@@ -242,11 +242,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(cobol) failed: {e}"))?;
-    let defer = || "defer: parse tree contains errors — wasm recovery is canonical".to_string();
-    let tree = crate::parse_budget::parse_unless_in_error(&mut parser, source)?.ok_or_else(defer)?;
-    if tree.root_node().has_error() {
-        return Err(defer());
-    }
+    let tree = crate::tree::parse_stopping_in_error(&mut parser, source, "cobol", crate::tree::DEFER_ERRORS)?;
 
     let mut w = Walker {
         src: source,

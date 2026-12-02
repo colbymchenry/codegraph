@@ -14,7 +14,7 @@ use super::{
 use super::Variant;
 use crate::buffers::edge_kind_index;
 use std::collections::HashSet;
-use tree_sitter::Node;
+use crate::tree::Node;
 
 /// What `constructor_member` finds (#2966): the owner's row, kind and name,
 /// the method's name, and whether it is static (`Ctor.m`, not `Ctor.prototype.m`).
@@ -844,7 +844,7 @@ impl<'t> Walker<'t> {
                 }
             }
 
-            let init_signature = value.map(|v| util::init_signature(self.text(v)));
+            let init_signature = value.and_then(|v| util::init_signature(self.text(v)));
 
             // React HOC-wrapped components (#841), PascalCase-gated.
             if let Some(v) = value {
@@ -1467,7 +1467,7 @@ impl<'t> Walker<'t> {
         // A local: never the target of another scope's value read.
         let extra = Extra {
             docstring: crate::docstring::preceding_docstring(declarator, self.src),
-            signature: Some(util::init_signature(self.text(obj))),
+            signature: util::init_signature(self.text(obj)),
             is_exported: Some(false),
             not_value_target: true,
             ..Extra::default()
@@ -1508,7 +1508,7 @@ impl<'t> Walker<'t> {
         // `App.utils` is read as `App.utils`, never as a bare `utils`.
         let extra = Extra {
             docstring: crate::docstring::preceding_docstring(statement, self.src),
-            signature: Some(util::init_signature(self.text(obj))),
+            signature: util::init_signature(self.text(obj)),
             is_exported: Some(false),
             qualified_name: qualified_name.clone(),
             not_value_target: !(path.len() == 1 || global),
@@ -1890,7 +1890,7 @@ impl<'t> Walker<'t> {
         };
         let extra = Extra {
             docstring: crate::docstring::preceding_docstring(statement, self.src),
-            signature: Some(util::init_signature(self.text(obj))),
+            signature: util::init_signature(self.text(obj)),
             is_exported: Some(true),
             ..Extra::default()
         };

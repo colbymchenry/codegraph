@@ -22,6 +22,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Erlang now parses in the native Rust engine, so indexing Erlang projects is faster.
 - When a project's index was built by an older version, `codegraph status` offers to rebuild it on the spot, and your AI agent now asks you whether to rebuild it and can run the rebuild for you.
 - ColdFusion files are read with a newer CFML parser, so code it used to stumble over is now indexed: `elseif` chains, brace-less `try`, `savecontent` and function-listener expressions, dotted struct keys and property names, `java:` and `cfml:` static calls, and word operators such as `EQV` in queries; text that ColdFusion itself prints as written, like a `#…#` in a function without `output="true"` or inside a CFML comment, is no longer mistaken for calls.
+- Python files with syntax errors are now read by the native engine as well, with the same results as before.
 
 ### Fixes
 
@@ -31,6 +32,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Indexing a ColdFusion project could stall for over a minute on, and then skip, a file that calls `queryExecute` with a single-quoted string, and a sync or the file watcher could stop on it for good; such files now index with their symbols.
 - `codegraph index` now works while your agent's CodeGraph server is running without the shared daemon (with `CODEGRAPH_NO_DAEMON=1`, or when the daemon could not start): the server steps aside for the rebuild and picks up the rebuilt index when it is done, where before the rebuild was refused until that session ended; the same now holds for a project your agent reached by `projectPath`, such as a sub-project of a workspace, while every other project keeps answering.
 - On Windows a CodeGraph server could fail to record that it had finished catching up when another CodeGraph process read its lock file at that moment, so a second session in the same project waited half a minute before answering; the server now records it.
+- A fault in the native engine on one unusual file no longer stops indexing: that file is read by the fallback parser instead.
 
 
 ## [1.6.7] - 2026-11-30

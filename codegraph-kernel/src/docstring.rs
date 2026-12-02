@@ -4,7 +4,7 @@
 use crate::textutil::{is_js_space, js_trim, JS_SPACE_CLASS};
 use regex::Regex;
 use std::sync::OnceLock;
-use tree_sitter::Node;
+use crate::tree::Node;
 
 /// DOCSTRING_WRAPPER_TYPES (tree-sitter-helpers.ts).
 fn is_wrapper(kind: &str) -> bool {
@@ -416,7 +416,7 @@ mod tests {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&grammar).unwrap();
         let src = "void g() {}\n/// a\n@x\n// b\nvoid f() {}\n";
-        let tree = parser.parse(src, None).unwrap();
+        let tree = crate::tree::parse_utf8(&mut parser, src).unwrap();
         let root = tree.root_node();
         let f = (0..root.named_child_count())
             .filter_map(|i| root.named_child(i))
@@ -439,7 +439,7 @@ mod tests {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&grammar).unwrap();
         let src = "package p\n\nconst n = 4 /* a */ // b\n// c\nfunc f() {}\n\nvar m = 1 // d\nfunc g() {}\n";
-        let tree = parser.parse(src, None).unwrap();
+        let tree = crate::tree::parse_utf8(&mut parser, src).unwrap();
         let root = tree.root_node();
         let func = |name: &str| {
             (0..root.named_child_count())
@@ -467,7 +467,7 @@ mod tests {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&grammar).unwrap();
         let src = "package p\n\n// a\n\n// b\n/*\nc\n*/\n// d\nfunc f() {}\n\n// e\n\nfunc g() {}\n\n/* h */ func h() {}\n";
-        let tree = parser.parse(src, None).unwrap();
+        let tree = crate::tree::parse_utf8(&mut parser, src).unwrap();
         let root = tree.root_node();
         let func = |name: &str| {
             (0..root.named_child_count())
@@ -508,7 +508,7 @@ mod tests {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&grammar).unwrap();
         let src = "package p\n\n// a\n//go:noinline\n// b\nfunc f() {}\n\n//nolint:unparam\nfunc g() {}\n";
-        let tree = parser.parse(src, None).unwrap();
+        let tree = crate::tree::parse_utf8(&mut parser, src).unwrap();
         let root = tree.root_node();
         let func = |name: &str| {
             (0..root.named_child_count())

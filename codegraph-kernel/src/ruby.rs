@@ -27,7 +27,7 @@ use regex::Regex;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use tree_sitter::{Node, Parser};
+use crate::tree::{Node, Parser};
 
 const MAX_VALUE_REF_NODES: usize = 20_000;
 
@@ -144,10 +144,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(ruby) failed: {e}"))?;
-    let tree = crate::parse_budget::parse(&mut parser, source)?;
-    if tree.root_node().has_error() {
-        return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
-    }
+    let tree = crate::tree::parse(&mut parser, source, "ruby")?;
 
     let mut w = Walker {
         src: source,
@@ -737,7 +734,7 @@ impl<'t> Walker<'t> {
             return;
         }
         let name = self.text(left).to_string();
-        let signature = right.map(|r| util::init_signature(self.text(r)));
+        let signature = right.and_then(|r| util::init_signature(self.text(r)));
         self.create_node("variable", &name, node, Extra { docstring, signature, ..Extra::default() });
     }
 

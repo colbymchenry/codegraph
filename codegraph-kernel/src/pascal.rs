@@ -46,7 +46,7 @@ use crate::textutil as util;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use tree_sitter::{Node, Parser, TreeCursor};
+use crate::tree::{Node, Parser, TreeCursor};
 
 const MAX_VALUE_REF_NODES: usize = 20_000;
 
@@ -460,11 +460,8 @@ pub fn extract(file_path: &str, source: &str, as_written: Option<&str>) -> Resul
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(pascal) failed: {e}"))?;
-    let tree = crate::parse_budget::parse(&mut parser, source)?;
+    let tree = crate::tree::parse(&mut parser, source, "pascal")?;
     let root = tree.root_node();
-    if root.has_error() {
-        return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
-    }
 
     let mut w = Walker {
         src: source,

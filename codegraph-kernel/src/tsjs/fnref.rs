@@ -3,7 +3,7 @@
 //! normalization, and the `this.member` special form. The flush-time gate
 //! lives in the walker (it needs the file's nodes and import refs).
 
-use tree_sitter::Node;
+use crate::tree::Node;
 
 /// CaptureMode (function-ref.ts) — gate policy keys on it.
 #[derive(Clone, Copy, PartialEq, Eq)]
