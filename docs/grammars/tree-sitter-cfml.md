@@ -92,6 +92,16 @@ ERROR is only warned about and a closed one keeps the tag grammar's reading. A b
 `</cfscript` costs one search of its own text; a file with neither shape is parsed and walked
 once.
 
+One shape cannot be told from #56's and keeps the tag grammar's reading: two unterminated
+strings of the same quote in two blocks, when the text from the first quote to the second is
+one valid string for the cfscript grammar (`x = "` in both blocks). That is one terminated
+string holding the markup between the blocks, which is how ColdFusion itself reads such a file;
+v0.26.29 ended each block at its own `</cfscript>` and warned about both. With one unterminated
+string in a file the result is v0.26.29's: 3,000 generated tag files (markup calls, prose and
+CFML comments with apostrophes and quotes, valid script blocks, functions of a component, and
+one script block with an unterminated string of either quote) give the same nodes, references
+and warnings on both versions.
+
 ## Rebuild
 
 No `tree-sitter generate`: the patch touches only a scanner. Toolchain: tree-sitter-cli 0.25.10
@@ -201,7 +211,8 @@ number: `x = 1 é` and a newline) whose recovery differs because tree-sitter's e
 bytes and the wasm parses UTF-16. The kernel defers an error tree to the wasm extractor, so
 those never reach the graph. On v0.26.46 the kernel suite's 182 non-ASCII cases give the reference's result on the kernel
 arm, and the scanner test's eleven texts give the wasm tree natively (one error tree of the
-eleven only when parsed as UTF-16, as the wasm parses it); the 1,519 probes were not re-run. Re-take the tables when web-tree-sitter is upgraded.
+eleven only when parsed as UTF-16, as the wasm parses it), on macOS and, with the widened
+`wint_t`, built with MSVC on Windows 11 (ARM64); the 1,519 probes were not re-run. Re-take the tables when web-tree-sitter is upgraded.
 
 Also native only: the tree-sitter runtime's assertions are live in the kernel (no `NDEBUG`),
 and on Windows the kernel sets its C runtime's error mode to stderr when it loads

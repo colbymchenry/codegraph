@@ -595,7 +595,16 @@ rest change in a few files each, and every lost key was looked at:
   unterminated string of either quote in 25 surroundings) and 28 tiny bodies: never worse; on
   the eleven repositories every file gives the previous build's per-file result but Lucee's
   `LDEV6377_regression.cfm` (one unclosed block, no `</cfscript>`), which now carries the
-  warning, and `LDEV0869.cfc` (strings holding whole blocks) is unchanged.
+  warning, and `LDEV0869.cfc` (strings holding whole blocks) is unchanged. Review: 3,000
+  generated tag files with ONE unterminated string each (markup calls, prose and CFML comments
+  with apostrophes and quotes, valid script blocks, functions of a component) give main's
+  nodes, references and warnings exactly, and 1,850 such files (up to three unterminated
+  strings) give the reference's result on the kernel arm in emission order. **A limit that
+  stays:** two unterminated strings of the same quote in two blocks, when the text from the
+  first quote to the second is one valid string for the cfscript grammar, cannot be told from
+  #56's case and are read as one string holding the markup between them, which is how
+  ColdFusion reads the file (12 of 600 generated files with two such strings; main warned about
+  both blocks and kept the markup between).
 - *One silent loss, fixed:* `not_expression` (the survey's first row). Without the fix every
   call of a tag expression negated at its top (`<cfif NOT f()>`, `<cfreturn not f()>`,
   `#NOT f()#`) is dropped; with it they are kept (the case pinned in `cfml-tag-calls.test.ts`,
