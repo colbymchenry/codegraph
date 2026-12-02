@@ -1058,10 +1058,15 @@ program
  * database and index every file, with the progress display and result lines.
  * `codegraph status` runs it too, when the user says yes to rebuilding an
  * out-of-date index, so both print the same thing. Exits 1 when the index
- * fails; throws when a lock or the daemon stands in the way.
+ * fails; throws when a lock or the daemon stands in the way. A server holding
+ * the project without the daemon is waited for, a bounded time, while it steps
+ * aside.
  */
 async function rebuildIndex(projectPath: string, options: { quiet?: boolean; verbose?: boolean }): Promise<void> {
-  const { tryAcquireWriterLock, releaseWriterLock, writerLockHeldMessage } = await import('../mcp/writer-lock');
+  const {
+    tryAcquireWriterLock, releaseWriterLock, writerLockHeldMessage,
+    acquireWriterLockForRebuild, rebuildHandoverWaitMs, writerBlockingRebuild,
+  } = await import('../mcp/writer-lock');
   const rebuild = tryAcquireWriterLock(projectPath, 'rebuild', 'rebuild.pid');
   if (rebuild.kind === 'taken') throw new Error('Another index rebuild is already in progress.');
   try {
@@ -1077,8 +1082,26 @@ async function rebuildIndex(projectPath: string, options: { quiet?: boolean; ver
 
     // Keep the writer slot through recreation AND indexing. A reconnecting
     // proxy/daemon must not open the replacement database halfway through.
-    const writer = tryAcquireWriterLock(projectPath, 'rebuild');
-    if (writer.kind === 'taken') throw new Error(writerLockHeldMessage(writer.existing, writer.pidPath));
+    // A direct-mode or fallback server is the MCP host's own process, so it is
+    // never stopped: it sees rebuild.pid, closes the index and lets the slot
+    // go, and comes back once the rebuild is done. So does any server holding
+    // the project as one it opened by `projectPath` (its lease holds the slot
+    // in fallback mode), the daemon of another project included. Wait a
+    // bounded time for it.
+    const waitMs = rebuildHandoverWaitMs();
+    const writer = await acquireWriterLockForRebuild(projectPath, waitMs, (holder) => {
+      if (!options.quiet) {
+        info(`Waiting up to ${Math.round(waitMs / 1000)}s for the CodeGraph server with PID ${holder.pid} (${holder.mode} mode) to step aside for the rebuild...`);
+      }
+    });
+    if (writer.kind === 'taken') {
+      const held = writerLockHeldMessage(writer.existing, writer.pidPath);
+      const blocker = writerBlockingRebuild(projectPath);
+      throw new Error(blocker
+        ? `${held}. It did not step aside for the rebuild within ${Math.round(waitMs / 1000)}s: it may be a CodeGraph server ` +
+          'older than this one, which never steps aside, or one still finishing a long tool call or sync.'
+        : held);
+    }
     try {
       const { default: CodeGraph, getDatabasePath } = await loadCodeGraph();
       // `index` is a FULL re-index — identical to a fresh `init`. RECREATE the

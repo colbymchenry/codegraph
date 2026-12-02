@@ -243,6 +243,10 @@ export class QueryPool {
   // The worker that answered last, which is the one worth keeping: its caches
   // and its compiled code are what the next call would otherwise rebuild.
   private lastServer?: PoolWorker;
+  // Releases of a `projectPath` project in flight (releaseRoot): the workers
+  // that have not said 'released' yet, and what to call once none is left.
+  private releases = new Map<number, { waiting: Set<PoolWorker>; done: () => void }>();
+  private nextReleaseId = 1;
 
   constructor(opts: QueryPoolOptions) {
     this.root = opts.root;
@@ -308,14 +312,65 @@ export class QueryPool {
     const settled = new Promise<void>((resolve) => { settle = resolve; });
     this.starts.set(w, { settled, settle });
     w.on('message', (m) => this.onMessage(w, (m ?? {}) as WorkerMessage));
-    w.on('error', () => { this.startSettled(w); this.onWorkerGone(w); });
-    w.on('exit', (code) => { this.startSettled(w); this.retired(w); if (code !== 0) this.onWorkerGone(w); });
+    w.on('error', () => { this.startSettled(w); this.releaseAnswered(w); this.onWorkerGone(w); });
+    w.on('exit', (code) => { this.startSettled(w); this.releaseAnswered(w); this.retired(w); if (code !== 0) this.onWorkerGone(w); });
+  }
+
+  /**
+   * Have every worker close its connection to the `projectPath` project at
+   * `root`, and resolve once each has said so (or has gone, or `timeoutMs` has
+   * passed). The main thread releases a project only after this, so a worker
+   * never holds one the main thread let go of: when `codegraph index` rebuilds
+   * it, one handle left open makes its delete of the database fail on Windows.
+   * Workers retiring meanwhile are waited for too. The default project is not
+   * this: the engine stops the whole pool for a rebuild of that one.
+   */
+  releaseRoot(root: string, timeoutMs = 10_000): Promise<void> {
+    if (this.destroyed) return Promise.resolve();
+    const retiring = Promise.all([...this.retiring.values()].map((retirement) => retirement.gone)).then(() => undefined);
+    const waiting = new Set(this.workers);
+    if (waiting.size === 0) return retiring;
+    const id = this.nextReleaseId++;
+    const answered = new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        if (!this.releases.has(id)) return;
+        this.releases.delete(id);
+        this.log(`A query worker did not close ${root} within ${timeoutMs}ms; going on without it.`);
+        resolve();
+      }, timeoutMs);
+      timer.unref?.();
+      this.releases.set(id, { waiting, done: () => { clearTimeout(timer); resolve(); } });
+    });
+    for (const w of [...waiting]) {
+      try {
+        w.postMessage({ type: 'release', id, root });
+      } catch {
+        this.releaseAnswered(w, id); // already gone
+      }
+    }
+    return Promise.all([answered, retiring]).then(() => undefined);
+  }
+
+  /** Worker `w` answered release `id` (or, with no id, went away and answers none). */
+  private releaseAnswered(w: PoolWorker, id?: number): void {
+    for (const [releaseId, release] of this.releases) {
+      if (id !== undefined && releaseId !== id) continue;
+      release.waiting.delete(w);
+      if (release.waiting.size === 0) {
+        this.releases.delete(releaseId);
+        release.done();
+      }
+    }
   }
 
   private onMessage(w: PoolWorker, m: WorkerMessage): void {
     // Before the retired-worker check: destroy() waits on this for a worker
     // it has already let go of.
     if (m?.type === 'ready') this.startSettled(w);
+    if (m?.type === 'released') {
+      this.releaseAnswered(w, m.id);
+      return;
+    }
     if (!m || !this.workers.has(w)) return; // ignore late messages from retired workers
     if (m.type === 'ready') {
       if (!this.pendingWorkers.delete(w)) return; // already handled this handshake
@@ -606,6 +661,9 @@ export class QueryPool {
     }
     this.inflight.clear();
     this.queue = [];
+    // Every worker is ending, and with it every connection a release waits on.
+    for (const release of this.releases.values()) release.done();
+    this.releases.clear();
     await Promise.all([
       ...ws.map((w) => this.terminateStarted(w)),
       ...[...this.retiring.values()].map((retirement) => retirement.gone),
