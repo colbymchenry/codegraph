@@ -12,12 +12,18 @@
  *   node scripts/kernel-parity.mjs <file-or-dir>... [--lang typescript,tsx]
  *        [--max-samples N] [--list-files] [--max-deferral 0.1]
  *
- * --max-deferral: the broken-kernel backstop (default 0.1). For C/C++ pass
- * 0.5: macro-heavy C/C++ trees genuinely parse with errors at 10–40% file
- * rates even after the preParse blanking family (git 19%, protobuf 26%, fmt
- * 42% — measured 2026-07-17), and every erroring file defers BY POLICY, so
- * the 10% bar calibrated on the 0–0.4% incidence of ts/java/py/go would fail
- * healthy sweeps. A broken walker still trips 0.5 (it defers ~everything).
+ * --max-deferral: the broken-kernel backstop (default 0.1). A language on
+ * policy `Defer` defers every file whose tree has an error, and a language on
+ * `Ascii` (C++) every such file with a character outside ASCII: where those
+ * are many, pass a higher bar. Macro-heavy C++ parses with errors at 10–40%
+ * file rates even after the preParse blanking family (protobuf 26%, fmt 42% —
+ * measured 2026-07-17), but only its files outside ASCII still defer (8% of
+ * the files with errors on eight repositories, 2026-12-02), so the default
+ * holds for most real C and C++ code; a repository with many sources outside
+ * ASCII (fmt: 8 of its 76 files) still needs a higher bar, and a damage or
+ * scramble sweep, which puts such characters into its texts, needs
+ * `--max-deferral 1` for C++.
+ * A broken walker still trips the bar (it defers ~everything).
  *
  * --damage K --seed S: besides each file as written, compare K damaged copies
  * of it, each with one random edit (drop a character, drop a span, insert a
@@ -301,6 +307,7 @@ const { extractFromSource } = await import(pathToFileURL(dist('extraction/tree-s
 const { initGrammars, loadGrammarsForLanguages, detectLanguage, getParser } = await import(pathToFileURL(dist('extraction/grammars.js')).href);
 const kernel = await import(pathToFileURL(dist('extraction/kernel/index.js')).href);
 const { EXTRACTORS } = await import(pathToFileURL(dist('extraction/languages/index.js')).href);
+const { appendCppMacroMethods } = await import(pathToFileURL(dist('extraction/languages/cpp-macro-methods.js')).href);
 
 await initGrammars();
 // `cfml`: the tag-based CFML grammar the CFML extractor walks itself (not a
@@ -511,6 +518,12 @@ for (const { file, lang: extLang, root } of files) {
   } else {
     lastKernelError = null;
     kres = kernel.tryKernelExtract(rel, source, lang);
+    // extractFromSource's own post-step for C++ (the methods a file's macros
+    // define), which follows the kernel there as it follows the wasm walker.
+    if (kres && lang === 'cpp') {
+      const preParse = EXTRACTORS.cpp?.preParse;
+      appendCppMacroMethods(kres, rel, source, (text) => (preParse ? preParse(text, rel) : text));
+    }
   }
   if (!kres) {
     // Expected: files with parse errors defer to wasm (parity by

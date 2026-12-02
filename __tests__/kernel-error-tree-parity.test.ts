@@ -12,9 +12,14 @@
  *    errors included; LF, CRLF and a text outside ASCII.
  * 2b. Java (policy All): the same, and the differences its walker had on
  *    clean trees before it read trees with errors.
+ * 2c. C (policy All) and C++ (policy Ascii, the first language that ships
+ *    with it): broken files extract through the kernel without deferring and
+ *    equal the reference in full objects, in order, errors included; LF,
+ *    CRLF, and for C a text outside ASCII. A broken C++ file outside ASCII
+ *    still defers; a clean one does not.
  * 3. A language on policy Defer still defers a broken file.
- * 4. Policy Ascii, set per thread through the test-support export (no
- *    language ships with it).
+ * 4. Policy Ascii, set per thread through the test-support export, on
+ *    languages that ship on All.
  * 5. A panic inside the kernel is one file's error: the process lives and
  *    the next file extracts, and stderr stays quiet.
  *
@@ -428,6 +433,135 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
     });
   });
 
+  describe('2c. C and C++ read their trees with errors natively', () => {
+    function assertParity(filePath: string, source: string, language: 'c' | 'cpp', minNodes = 1): ExtractionResult {
+      process.env.CODEGRAPH_KERNEL_LANGS = language;
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree(language, source, 'utf8', BUDGET_MS).startsWith('E'), `${filePath}: a tree with an error`).toBe(true);
+      const viaKernel = tryKernelExtract(filePath, source, language);
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, language);
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = canon(viaKernel!);
+      const w = canon(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    for (const [name, language, minNodes] of [
+      ['broken-shapes.c', 'c', 20],
+      ['broken-wide.c', 'c', 6],
+      ['broken-shapes.cpp', 'cpp', 15],
+    ] as const) {
+      it(`${name}, LF and CRLF`, () => {
+        assertParity(`src/${name}`, read(name), language, minNodes);
+        assertParity(`src/crlf-${name}`, crlf(read(name)), language, minNodes);
+      });
+    }
+
+    // One shape per text (kernel-error-trees.md, the C and C++ table).
+    const C_SHAPES: Record<string, string> = {
+      'an initializer with nothing after `=` (a zero-width MISSING node)': 'int x = ;\nint y = 1;\nstatic const char *s = ;\n',
+      'a struct member that never ends': 'struct s {\n  int x\n  void (*fn)(int);\n};\nint f(void) { return 1; }\n',
+      'a call whose arguments never close': 'int f(int a) {\n  return g(a;\n}\nint h(void) { return f(1); }\n',
+      'a K&R definition after an error': 'int x = ;\nint f(a, b) int a; char *b; { return a; }\n',
+      'an initializer table with an empty slot': 'void cb(void) {}\nstatic void (*tbl[])(void) = { cb, &cb, , };\n',
+      'a macro defined in a union body': 'union U {\n#define FOOBAR(x) x\n int a;\n};\nint f(void) { return FOOBAR(1) + (; }\n',
+      'a definition named by an empty identifier': 'int (void) { return 1; }\nint f(void) { return g(; }\n',
+      'a function-like macro whose value ends in a NEXT LINE': 'int f(void) { return TRACE(1) + (; }\n#define TRACE(x) x\u0085\n',
+      'a parenthesized callee with a BOM': 'int f(void) { return (﻿*fp)(1) + (; }\n',
+      'a member type with a digit outside ASCII': 'struct s { uint_least٣_t a; uint_least8_t b; };\nint f( { }\n',
+      'nothing but an error (no symbol: the parse warning)': '$$$ ( ( (\n',
+    };
+    const CPP_SHAPES: Record<string, string> = {
+      'a pure-virtual method error recovery leaves outside its class': 'class M {\n#if X\n  void Clear() { y(); }\n#else\n  virtual void Clear() = 0;\n#endif\n  BAD virtual int Size() const = 0;\n};\n',
+      'explicit operator calls in an ERROR child': 'void f(A a, A b, A *p) {\n  a.operator + (b);\n  p->operator<<(b);\n  this->operator()(1);\n  (*p).operator+(b);\n}\n',
+      'namespaces and classes from the braces': 'namespace a {\nclass C {\n  NODISCARD absl::string_view name() const;\n  void g() { h(); }\n};\nvoid C::f() { g(); }\n}\nint broken( { }\n',
+      'braces that do not balance (no brace scopes)': 'namespace n {\nstruct Config { int retries; void apply() {} } config;\n}\nint broken() { return 1;\n',
+      'an out-of-line method after an error': 'namespace a::b {\nstruct S { void m(); };\nvoid S::m() { n( }\n}\n',
+      'stack constructions and a local function pointer': 'void f() {\n  Widget w(1, 2);\n  Widget v{1;\n  auto k = &fn<int>;\n  k(1);\n}\n',
+      'a class whose base list never closes': 'class A : public B, private C< {\n  A();\n  virtual void f() override;\n};\n',
+      'nothing but an error (no symbol: the parse warning)': '$$$ ( ( (\n',
+    };
+    for (const [language, shapes] of [['c', C_SHAPES], ['cpp', CPP_SHAPES]] as const) {
+      for (const [shape, text] of Object.entries(shapes)) {
+        it(`${language} shape: ${shape}`, () => {
+          assertParity(`src/shape.${language}`, text, language);
+          assertParity(`src/shape-crlf.${language}`, crlf(text), language);
+        });
+      }
+    }
+
+    // Texts with a CLEAN tree the walker read differently before this change
+    // (the reference's `\s`, `\d`, `\b` and `trim` are JavaScript's; a macro in
+    // a union body is no value-read target), each also with an error after it.
+    const CLEAN_BEFORE: Array<[string, 'c' | 'cpp', string]> = [
+      ['a macro defined in a union body', 'c', 'union U {\n#define FOOBAR(x) x\n int a;\n};\nint f(void) { return FOOBAR(1); }\n'],
+      ['a member type with a digit outside ASCII (C)', 'c', 'struct s { uint_least٣_t a; uint_least8_t b; };\n'],
+      ['a member type with a digit outside ASCII (C++)', 'cpp', 'struct s { uint_least٣_t a; };\n'],
+      ['a macro whose value ends in a NEXT LINE', 'c', '#define TRACE(x) x\u0085\nint f(void) { return TRACE(1); }\n'],
+      ['a macro whose value ends in a BOM', 'c', '#define TRACE(x) x﻿\nint f(void) { return TRACE(1); }\n'],
+      ['a return type a letter outside ASCII runs into (`\\b`)', 'cpp', 'std::éunique_ptr<Foo> make() { return 0; }\nstd::unique_ptr<Foo> make2() { return 0; }\n'],
+      ['a single-argument macro written with a form feed', 'c', '#define NATIVE_FN(name) int\fname(void)\nNATIVE_FN(ok) { return 2; }\n'],
+      ['a single-argument macro written with a no-break space', 'c', '#define NATIVE_FN(name) int name(void)\nNATIVE_FN(ok) { return 2; }\n'],
+    ];
+    for (const [shape, language, text] of CLEAN_BEFORE) {
+      it(`${language} clean tree read differently before: ${shape}`, () => {
+        process.env.CODEGRAPH_KERNEL_LANGS = language;
+        for (const source of [text, crlf(text)]) {
+          expect(kernel.debugTree(language, source, 'utf8', BUDGET_MS).startsWith('C'), 'a clean tree').toBe(true);
+          const viaKernel = tryKernelExtract(`src/clean.${language}`, source, language);
+          expect(viaKernel).not.toBeNull();
+          process.env.CODEGRAPH_KERNEL = '0';
+          const viaWasm = extractFromSource(`src/clean.${language}`, source, language);
+          delete process.env.CODEGRAPH_KERNEL;
+          expect(canon(viaKernel!)).toEqual(canon(viaWasm));
+        }
+        // The same with an error after it (a C++ text outside ASCII then defers by policy).
+        // eslint-disable-next-line no-control-regex
+        if (language === 'c' || /^[\x00-\x7f]*$/.test(text)) {
+          assertParity(`src/broken.${language}`, `${text}int broken( { }\n`, language);
+          assertParity(`src/broken-crlf.${language}`, crlf(`${text}int broken( { }\n`), language);
+        }
+      });
+    }
+
+    it('the parse warning of a C file with no symbol is the reference\'s', () => {
+      const result = assertParity('src/only-errors.c', '$$$ ( ( (\n', 'c');
+      expect(result.errors).toEqual([
+        {
+          message: 'src/only-errors.c: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+    });
+
+    it('C++ is on policy Ascii: a broken file outside ASCII defers, a clean one does not', () => {
+      expect(kernel.debugErrorTreePolicy('cpp')).toBe('ascii');
+      const wide = read('broken-wide.cpp');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('cpp', source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('src/broken-wide.cpp', source, 'cpp', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      // The same text repaired: clean, outside ASCII, read by the kernel.
+      const clean = wide.replace('g(é;', 'g("é");');
+      expect(kernel.debugTree('cpp', clean, 'utf8', BUDGET_MS).startsWith('C')).toBe(true);
+      expect(() => kernel.extractFile('src/clean-wide.cpp', clean, 'cpp', BUDGET_MS)).not.toThrow();
+    });
+  });
+
   describe('3. a language on policy Defer still defers a broken file', () => {
     for (const language of Object.keys(SNIPPETS)) {
       it(language, () => {
@@ -442,11 +576,11 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
       });
     }
 
-    it('every language but python and java is on Defer', () => {
-      const ALL = new Set(['python', 'java']);
+    it('every language but python, java, c and cpp is on Defer', () => {
+      const shipped: Record<string, string> = { python: 'all', java: 'all', c: 'all', cpp: 'ascii' };
       const policies = Object.fromEntries(Object.keys(SNIPPETS).map((l) => [l, kernel.debugErrorTreePolicy(l)]));
       for (const [language, policy] of Object.entries(policies)) {
-        expect(policy, language).toBe(ALL.has(language) ? 'all' : 'defer');
+        expect(policy, language).toBe(shipped[language] ?? 'defer');
       }
     });
   });

@@ -39,8 +39,8 @@ export { decodeExtractBuffers } from './decode';
  * between UTF-8 and UTF-16 parsing — wasm's recovery is canonical), unless
  * the language's error-tree policy lets the kernel parse the file again as
  * UTF-16, which builds the reference's own tree, and read that
- * (codegraph-kernel/src/tree.rs, docs/design/kernel-error-trees.md). Python
- * and Java do so; the rest still defer.
+ * (codegraph-kernel/src/tree.rs, docs/design/kernel-error-trees.md). Python,
+ * Java and C do so, and C++ for its all-ASCII files; the rest still defer.
  */
 const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   'typescript',
@@ -58,9 +58,13 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   'python',
   'go',
   // R7a (2026-07-17): parity swept 0-diff on redis/git/fmt/protobuf/ALS
-  // (2,389 files compared) + full-init dump-diffs byte-identical; erroring
-  // files defer per-file to wasm (routine for macro-heavy C/C++ — see
-  // scripts/kernel-parity.mjs --max-deferral).
+  // (2,389 files compared) + full-init dump-diffs byte-identical. C and C++
+  // read their files with parse errors natively too (2026-12-02), routine for
+  // macro-heavy code: the kernel parses them again as UTF-16, the reference's
+  // own tree, and is at parity on them in emission order
+  // (docs/design/kernel-error-trees.md). C reads every such file; C++ every
+  // all-ASCII one (its scanner asks the platform about characters), so only
+  // a C++ file with a parse error and a character outside ASCII defers.
   'c',
   'cpp',
   // R7b (2026-07-20): parity swept 0-diff on ripgrep/tokio/rust-analyzer
