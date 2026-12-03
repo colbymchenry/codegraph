@@ -1333,34 +1333,27 @@ mod tests {
     /// `prev_named_sibling` per comment, each a scan of the parent's
     /// children: 20,000 `///` lines took 10.7 s against a 2.0 s reference
     /// (verification round 3, finding 1). The carried run makes the walk
-    /// cost less than the parse; timed in release only, where the debug
-    /// cross-check of the old walk is compiled out.
+    /// linear: the whole run takes about what its parts take
+    /// (`crate::timing`). Timed in release only, where the debug cross-check
+    /// of the old walk is compiled out.
     #[cfg(not(debug_assertions))]
     #[test]
     fn a_long_comment_run_walks_in_linear_time() {
         for wrap in [false, true] {
-            let run = "/// doc line\n".repeat(20_000);
-            let src = if wrap {
-                format!("contract C {{\n{run}function f() public pure {{}}\n}}\n")
-            } else {
-                format!("{run}function f() pure {{}}\n")
+            let text = |lines: usize| {
+                let run = "/// doc line\n".repeat(lines);
+                if wrap {
+                    format!("contract C {{\n{run}function f() public pure {{}}\n}}\n")
+                } else {
+                    format!("{run}function f() pure {{}}\n")
+                }
             };
-            let broken = format!("{src})))\n");
-            let time = |s: &str| {
-                (0..3)
-                    .map(|_| {
-                        let t0 = std::time::Instant::now();
-                        let out = crate::stack::run_guarded(s.len(), || extract("x.sol", s));
-                        (t0.elapsed(), out.err())
-                    })
-                    .min_by_key(|(t, _)| *t)
-                    .unwrap()
+            let walk = |src: &String| {
+                let out = crate::stack::run_guarded(src.len(), || extract("x.sol", src));
+                assert!(out.is_ok(), "{:?}", out.err());
+                out
             };
-            let (parse, parse_err) = time(&broken);
-            assert!(parse_err.is_some_and(|e| e.contains("parse tree contains errors")));
-            let (full, err) = time(&src);
-            assert!(err.is_none(), "{err:?}");
-            assert!(full <= parse * 3 + std::time::Duration::from_millis(20), "walk {full:?} against parse {parse:?}");
+            crate::timing::assert_linear(&format!("comment run (wrapped: {wrap})"), 20_000, text, walk);
         }
     }
 
@@ -1381,32 +1374,27 @@ mod tests {
 
     /// `x = f{value: a.b}{value: a.b}…;` names `b}` at every level; it used to
     /// scan each level's whole constructor text, so 20,000 levels (240 KB)
-    /// took about ten parses' time to walk. Now the walk costs less than the
-    /// parse: the whole extraction is held to three parses (the parse alone
-    /// is timed on the same text made to error).
+    /// took about ten parses' time to walk. Now the walk is linear: the whole
+    /// chain takes about what its parts take (`crate::timing`), the whole and
+    /// a part taking the same path.
     #[test]
     fn dotted_call_option_chains_walk_in_linear_time() {
         let run = || {
-            let src = format!("contract C {{ function f() public {{ x = f{}; }} }}\n", "{value: a.b}".repeat(20_000));
-            let broken = format!("{src})))\n");
-            let time = |s: &str| {
-                (0..3)
-                    .map(|_| {
-                        let t0 = std::time::Instant::now();
-                        let out = crate::stack::run_guarded(s.len(), || extract("x.sol", s));
-                        (t0.elapsed(), out.err())
-                    })
-                    .min_by_key(|(t, _)| *t)
-                    .unwrap()
+            let text = |levels: usize| format!("contract C {{ function f() public {{ x = f{}; }} }}\n", "{value: a.b}".repeat(levels));
+            let walk = |src: &String| {
+                let out = crate::stack::run_guarded(src.len(), || extract("x.sol", src));
+                // It completes, or the nesting guard defers; never the arena budget.
+                if let Err(e) = &out {
+                    assert!(e.starts_with("defer:") && !e.contains("arena budget"), "{e}");
+                }
+                out
             };
-            let (parse, parse_err) = time(&broken);
-            assert!(parse_err.is_some_and(|e| e.contains("parse tree contains errors")));
-            let (full, err) = time(&src);
-            // It completes, or the nesting guard defers; never the arena budget.
-            if let Some(e) = err {
-                assert!(e.starts_with("defer:") && !e.contains("arena budget"), "{e}");
+            // Like for like: the whole chain and a part both complete.
+            for levels in [20_000, 20_000 / crate::timing::PARTS] {
+                let out = walk(&text(levels));
+                assert!(out.is_ok(), "{levels} levels: {:?}", out.err());
             }
-            assert!(full <= parse * 3 + std::time::Duration::from_millis(20), "walk {full:?} against parse {parse:?}");
+            crate::timing::assert_linear("call-option chain", 20_000, text, walk);
         };
         std::thread::Builder::new().stack_size(64 << 20).spawn(run).unwrap().join().unwrap();
     }

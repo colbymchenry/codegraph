@@ -381,28 +381,20 @@ mod tests {
     /// A comment holding a long run of line terminators: the continuation
     /// strip, tried at every line start, read the rest of the run from each
     /// (a regex `^\s*\*`), so 160,000 terminators took 16 to 63 s (Erlang
-    /// verification round 3). Now it costs about what a comment of as many
-    /// spaces does, which has one line start. Timed in release only, against
-    /// that comment, with a wide margin.
+    /// verification round 3). Now it reads the run once: a comment of
+    /// 160,000 terminators takes about what sixteen of 10,000 do
+    /// (`crate::timing`). Timed in release only.
     #[cfg(not(debug_assertions))]
     #[test]
     fn a_long_run_of_line_terminators_cleans_in_linear_time() {
-        let time = |s: &str| {
-            (0..3)
-                .map(|_| {
-                    let t0 = std::time::Instant::now();
-                    std::hint::black_box(clean_comment_markers(s));
-                    t0.elapsed()
-                })
-                .min()
-                .unwrap()
-        };
-        let n = 160_000;
-        let spaces = time(&format!("/*{}x */", " ".repeat(n)));
         for t in ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}"] {
-            for s in [format!("/*{}x */", t.repeat(n)), format!("%{}x", t.repeat(n)), format!("%{}x", format!("{t} ").repeat(n))] {
-                let runs = time(&s);
-                assert!(runs <= spaces * 10 + std::time::Duration::from_millis(50), "{t:?}: {runs:?} against {spaces:?}");
+            let shapes: [(&str, Box<dyn Fn(usize) -> String>); 3] = [
+                ("block", Box::new(move |n| format!("/*{}x */", t.repeat(n)))),
+                ("line", Box::new(move |n| format!("%{}x", t.repeat(n)))),
+                ("spaced line", Box::new(move |n| format!("%{}x", format!("{t} ").repeat(n)))),
+            ];
+            for (shape, make) in shapes {
+                crate::timing::assert_linear(&format!("{t:?} in a {shape} comment"), 160_000, make, |s| clean_comment_markers(s));
             }
         }
     }
