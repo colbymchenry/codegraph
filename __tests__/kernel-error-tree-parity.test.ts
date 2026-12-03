@@ -24,6 +24,8 @@
  * 2f. Pascal (policy All): the same on the pre-parsed text, and a text per
  *    shape the reference reads from a broken file's source text.
  * 2g. Solidity (policy All): as Python.
+ * 2h. Nix (policy All): the same, LF, CRLF and a text outside ASCII, and
+ *    the parse warning of a file with no symbol.
  * 3. A language on policy Defer still defers a broken file.
  * 4. Policy Ascii, set per thread through the test-support export, on
  *    languages that ship on All.
@@ -937,6 +939,89 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
     });
   });
 
+  describe('2h. Nix reads its trees with errors natively', () => {
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertNixParity(filePath: string, source: string, minNodes = 1): ExtractionResult {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'nix';
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('nix', source, 'utf8', BUDGET_MS)[0], `${filePath}: a tree with an error`).toBe('E');
+      const viaKernel = tryKernelExtract(filePath, source, 'nix');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'nix');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = canon(viaKernel!);
+      const w = canon(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    for (const [name, minNodes] of [['broken-shapes.nix', 20], ['broken-template.nix', 5], ['broken-wide.nix', 8]] as const) {
+      it(`${name}, LF and CRLF`, () => {
+        assertNixParity(`pkgs/${name}`, read(name), minNodes);
+        assertNixParity(`pkgs/crlf-${name}`, crlf(read(name)), minNodes);
+      });
+    }
+
+    // One shape per text (kernel-error-trees.md, Nix's table).
+    const SHAPES: Record<string, string> = {
+      'a binding without a value (a zero-width MISSING node)': '{ a = ; b = f 1; }\n',
+      'a binding without a name': '{ = 1; b = f 1; }\n',
+      'an attribute path whose last part is missing': '{ a. = 1; b.c. = f 1; d = g 2; }\n',
+      'keys that are strings and interpolations, beside an error': '{ "a b" = f 1; ${x} = g 2; a.${b}.c = h 3; "" = k 4; c = ; }\n',
+      'function bindings whose body is missing': '{ f = x: ; g = x: y: ; h = { a, b ? }: a; k = x: x; }\n',
+      'formals that never close': '{ f = { a, b ? g 1, ... : a; h = x: x; }\n',
+      'a comment after a curried colon, beside an error': '{ f = x: # c\n  ; g = (x: # c\n  ); h = y: z: # d\n  k y; }\n',
+      'inherit with nothing to inherit': '{ inherit ; inherit (x) ; inherit (y a; b = f 1; }\n',
+      'an inherit list with a comment and a broken item': '{ inherit a # c\n  b $ c; inherit (p) "q" ${r} s; }\n',
+      'import with no path or a broken one': 'let a = import ; b = import ./a.nix { ; c = import (./c.nix; d = builtins.import "./d.nix" x; in { inherit a b c d; }\n',
+      'callPackage with a broken argument set': '{ p = callPackage ./pkg.nix { a = ; }; q = pkgs.callPackage ../tools/q { inherit b; ; r = callPackages ./r.nix; }\n',
+      'an apply chain that never closes': '{ x = f a b (g c; y = h 1; }\n',
+      'applies whose parent is an error': '{ a = (f x) y $ ; b = (g) (h) ; c = $ (k 1) 2; }\n',
+      'a string that never closes': '{ a = f 1; b = "unclosed ${g 2}; c = h 3; }\n',
+      'an interpolation that never closes': '{ a = "x ${f y; b = g 1; }\n',
+      'an indented string that never closes': "{ a = f 1; b = ''\n  text ${g x} more\n; c = h 2; }\n",
+      'a let without its body': 'let a = f 1; b = g a; in\n',
+      'a legacy let attribute set, broken': 'let { a = f 1; body = a; \n',
+      'rec, with and assert, broken': 'rec { a = 1; b = with pkgs; [ a b ; c = assert x; d; e = f a; }\n',
+      'module lists with broken entries': '{ imports = [ ./a.nix ../b ./c${x}.nix (import ./d.nix) $ ]; x.modules = [ ./m.nix ; }\n',
+      'paths and URIs, broken': '{ a = <nixpkgs; b = ./; c = ~/x; d = https://example.com/x; e = f ./g.nix $; }\n',
+      'a comment that never closes': '{ a = f 1; /* never closed\n  b = 2; }\n',
+      'a formal default that holds a binding, broken': '{ a ? { b = f 1; }, c : d\n',
+      'select with or, and has-attr, broken': '{ a = x.y or ; b = x ? ; c = x.${y} or z; d = f x.y; }\n',
+      'nothing but an error (no symbol: the parse warning)': '$$$ ( ( (\n',
+      'a stray character outside ASCII': '{ a = f 1 漢; NAME_😀 = g 2; }\n',
+      // JavaScript's `trim()` and `\s`: U+FEFF is a space there, U+0085 is not; both are errors to tree-sitter-nix.
+      'a BOM and a NEXT LINE in keys and paths': '{ a﻿ = f 1; b = import ./a\u0085.nix; c\u0085 = g; d = import ./e﻿.nix; e = ; }\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertNixParity('shape.nix', text);
+        assertNixParity('shape-crlf.nix', crlf(text));
+      });
+    }
+
+    it('the parse warning of a file with no symbol is the reference\'s; an import is a symbol', () => {
+      const result = assertNixParity('pkgs/only-errors.nix', '$$$ ( ( (\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'pkgs/only-errors.nix: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertNixParity('pkgs/import-only.nix', 'import ./a.nix $$$ ( (\n').errors).toEqual([]);
+    });
+  });
+
   describe('3. a language on policy Defer still defers a broken file', () => {
     for (const language of Object.keys(SNIPPETS)) {
       it(language, () => {
@@ -951,8 +1036,8 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
       });
     }
 
-    it('every language but python, java, go, c, cpp, objc, pascal and solidity is on Defer', () => {
-      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all' };
+    it('every language but python, java, go, c, cpp, objc, pascal, solidity and nix is on Defer', () => {
+      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all' };
       const policies = Object.fromEntries(Object.keys(SNIPPETS).map((l) => [l, kernel.debugErrorTreePolicy(l)]));
       for (const [language, policy] of Object.entries(policies)) {
         expect(policy, language).toBe(shipped[language] ?? 'defer');

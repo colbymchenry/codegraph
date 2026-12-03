@@ -40,8 +40,8 @@ export { decodeExtractBuffers } from './decode';
  * the language's error-tree policy lets the kernel parse the file again as
  * UTF-16, which builds the reference's own tree, and read that
  * (codegraph-kernel/src/tree.rs, docs/design/kernel-error-trees.md). Python,
- * Java, Go, C, Objective-C, Pascal and Solidity do so, and C++ for its all-ASCII
- * files; the rest still defer.
+ * Java, Go, C, Objective-C, Pascal, Solidity and Nix do so, and C++ for its
+ * all-ASCII files; the rest still defer.
  */
 const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   'typescript',
@@ -135,8 +135,10 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   'dart',
   // Milestone 1 of the all-Rust engine (2026-11-30): parity swept 0-diff on
   // nix-darwin / home-manager / ALL of nixpkgs + full-init dump-diffs
-  // byte-identical. Nix error incidence is 0.00% (0 of ~50,000 files across
-  // the three) — any deferral on a nix sweep is a walker-bug signal.
+  // byte-identical. Nix reads its files with parse errors natively too
+  // (2026-12-02), on the same UTF-16 parse as Python, at parity in emission
+  // order (docs/design/kernel-error-trees.md): no Nix file defers for a parse
+  // error, so any deferral on a nix sweep is a walker-bug signal.
   'nix',
   // Rust-port milestone 1 (2026-11-30): parity swept 0-diff on CompactGUI/
   // PolicyPlus/PCL/staxrip/SCrawler + roslyn's VB compiler (1,552 clean files,
