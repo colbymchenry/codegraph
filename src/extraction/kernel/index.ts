@@ -40,8 +40,8 @@ export { decodeExtractBuffers } from './decode';
  * the language's error-tree policy lets the kernel parse the file again as
  * UTF-16, which builds the reference's own tree, and read that
  * (codegraph-kernel/src/tree.rs, docs/design/kernel-error-trees.md). Python,
- * Java, Go, C and Objective-C do so, and C++ for its all-ASCII files; the rest
- * still defer.
+ * Java, Go, C, Objective-C and Pascal do so, and C++ for its all-ASCII files;
+ * the rest still defer.
  */
 const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   'typescript',
@@ -193,22 +193,26 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // on all ten. Extraction measured 1.21x-2.48x faster than the reference on
   // the ten (realm-swift, the most error-heavy, 1.21x).
   'objc',
-  // Not 'pascal' (2026-12-01): the kernel has a Pascal / Delphi walker at
-  // parity (0-diff on SynEdit / HeidiSQL / mORMot2 / DelphiMVCFramework /
-  // DWScript and doublecmd, full-init dumps byte-identical), reachable with
-  // CODEGRAPH_KERNEL_LANGS=pascal or =all. It is not routed by default: 24-84%
-  // of real Pascal files have parse errors on BOTH arms (Delphi syntax the
-  // grammar lacks even after preParse; every deferral equals the wasm's own
-  // error count, sweeps use --max-deferral 0.9), each pays a native parse
-  // before the wasm one, and the native Pascal parse costs 1.35-2x the wasm
-  // parse here. So extraction measured slower than the reference on mORMot2
-  // (11.3 vs 8.8 s), doublecmd, DelphiMVCFramework, HeidiSQL, jcl (7.4 vs
-  // 6.3 s), graphics32 and horse, though clean files alone are 23-31% faster.
-  // It joins this set once the kernel extracts trees with errors itself, or
-  // stops a parse sure to hold an error early enough to close that gap.
+  // Pascal / Delphi (2026-12-02): the walker is at parity (0-diff on SynEdit /
+  // HeidiSQL / mORMot2 / DelphiMVCFramework / DWScript / doublecmd / jcl /
+  // graphics32 / horse, full objects in emission order) and reads the files
+  // with parse errors natively too, a quarter to most of real Pascal code
+  // (Delphi syntax the grammar lacks even after preParse): the kernel parses
+  // them again as UTF-16, the reference's own tree, and reads the routine
+  // headers of the source text where that tree has errors, as the reference
+  // does (docs/design/kernel-error-trees.md). No Pascal file defers for a
+  // parse error. Such a file pays two native parses (the UTF-8 one seldom
+  // stops early on Pascal). Built with clang each costs 0.6x the wasm parse,
+  // and whole-repository extraction measured 1.71x-2.50x the reference's
+  // speed on the nine repositories on macOS (DWScript, 84% of its files
+  // broken, 4.9 vs 8.3 s; mORMot2 6.4 vs 11.5 s). Built with MSVC the native
+  // Pascal parse measured 1.35-2x the wasm one (Windows, 2026-12-01), so
+  // there a broken file can cost more than the reference does: what each
+  // platform measured is in docs/design/kernel-error-trees.md.
   // Signatures read the source as written: the route point passes it when
   // preParse changed the file (signatureSourceFor). A `.dfm`/`.fmx` form never
   // reaches the walker (isDelphiForm).
+  'pascal',
   // Not 'cobol' (2026-12-01): the kernel has a COBOL walker at parity (0-diff
   // on cics-genapp / CardDemo / CobolCraft / beg-cobol / proleap's NIST and
   // dialect corpus), reachable with CODEGRAPH_KERNEL_LANGS=cobol or =all. A

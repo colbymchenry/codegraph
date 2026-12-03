@@ -28,8 +28,8 @@
  * (a stray block, read with its declarations) complete it. TortureOneLine.pas
  * (signatures read as written far along one line) and TortureChains.pas (call
  * chains whose names grow with their length) pin verification round 1's
- * findings. Pascal is not routed by default; every case here routes it
- * itself, and one pins the default. CRLF and BOM
+ * findings. Pascal is routed by default (2026-12-02); every case here routes
+ * it itself all the same, and one pins the default. CRLF and BOM
  * variants are derived in memory (#1329), so no checkout can normalize them
  * away.
  *
@@ -327,12 +327,12 @@ describe.skipIf(!kernelBuilt)('kernel Pascal extraction parity', () => {
     }
   });
 
-  // The routing decision (2026-12-01): the walker is at parity but Pascal is
-  // not routed by default, because a file with parse errors pays a native
-  // parse before the wasm one and here the native Pascal parse costs more than
-  // the wasm one (kernel/index.ts). CODEGRAPH_KERNEL_LANGS=pascal routes it,
-  // and the result is the same.
-  it('is not routed by default; CODEGRAPH_KERNEL_LANGS=pascal routes it to the same result', () => {
+  // The routing decision (2026-12-02): Pascal is routed by default, the native
+  // engine being the default and not the TypeScript one (kernel/index.ts).
+  // With no variable set the file goes to the kernel and the result is the
+  // reference's; CODEGRAPH_KERNEL=0 still sends it to the reference, even with
+  // CODEGRAPH_KERNEL_LANGS=all; routing it by name is the same as the default.
+  it('is routed by default: the default route gives the reference result, and CODEGRAPH_KERNEL=0 is the reference', () => {
     const kernel = getKernel();
     expect(kernel).not.toBeNull();
     const calls: string[] = [];
@@ -342,42 +342,53 @@ describe.skipIf(!kernelBuilt)('kernel Pascal extraction parity', () => {
       return extractFile(filePath, content, language, budget, asWritten);
     }) as typeof kernel.extractFile;
     try {
-      const source = fixture('Torture.pas');
-      process.env.CODEGRAPH_KERNEL = '0';
-      delete process.env.CODEGRAPH_KERNEL_LANGS;
-      const reference = ordered(extractFromSource('src/Torture.pas', source, 'pascal'));
-      expect(reference.nodes.length).toBeGreaterThanOrEqual(60);
+      // A clean file and one whose tree has an error (TortureEdge.pas has a
+      // stray block and a program-level `begin`; the uses clause below does
+      // not parse).
+      const broken = 'unit B;\ninterface\nuses X in \'x.pas\';\nimplementation\nprocedure P;\nbegin\n  Q(1);\nend;\nend.\n';
+      for (const [name, source] of [['Torture.pas', fixture('Torture.pas')], ['broken.pas', broken]] as const) {
+        // The kill switch: the reference path, and the kernel is never called.
+        process.env.CODEGRAPH_KERNEL = '0';
+        delete process.env.CODEGRAPH_KERNEL_LANGS;
+        calls.length = 0;
+        const reference = ordered(extractFromSource(`src/${name}`, source, 'pascal'));
+        expect(reference.nodes.length).toBeGreaterThanOrEqual(name === 'broken.pas' ? 4 : 60);
+        // ... with every language named as well.
+        process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+        expect(kernelRoutes('pascal')).toBe(false);
+        expect(ordered(extractFromSource(`src/${name}`, source, 'pascal'))).toEqual(reference);
+        expect(calls, `${name}: no kernel call with CODEGRAPH_KERNEL=0`).toEqual([]);
 
-      // A clean environment: the reference path, and the kernel is never called.
-      delete process.env.CODEGRAPH_KERNEL;
-      delete process.env.CODEGRAPH_KERNEL_LANGS;
-      expect(kernelRoutes('pascal')).toBe(false);
-      expect(kernelRoutes('typescript')).toBe(true);
-      calls.length = 0;
-      expect(ordered(extractFromSource('src/Torture.pas', source, 'pascal'))).toEqual(reference);
-      expect(tryKernelExtractRaw('src/Torture.pas', source, 'pascal')).toBeNull();
-      expect(calls).toEqual([]);
+        // A clean environment: the kernel reads the file, and the result is the reference's.
+        delete process.env.CODEGRAPH_KERNEL;
+        delete process.env.CODEGRAPH_KERNEL_LANGS;
+        expect(kernelRoutes('pascal')).toBe(true);
+        expect(kernelRoutes('typescript')).toBe(true);
+        calls.length = 0;
+        expect(ordered(extractFromSource(`src/${name}`, source, 'pascal')), name).toEqual(reference);
+        expect(calls, name).toEqual(['pascal']);
+        expect(tryKernelExtractRaw(`src/${name}`, source, 'pascal'), name).not.toBeNull();
 
-      // Routed by name: the same file comes back from the kernel, unchanged.
-      process.env.CODEGRAPH_KERNEL_LANGS = 'pascal';
-      expect(kernelRoutes('pascal')).toBe(true);
-      calls.length = 0;
-      expect(ordered(extractFromSource('src/Torture.pas', source, 'pascal'))).toEqual(reference);
-      expect(calls).toEqual(['pascal']);
-      expect(tryKernelExtractRaw('src/Torture.pas', source, 'pascal')).not.toBeNull();
+        // Routed by name: the same.
+        process.env.CODEGRAPH_KERNEL_LANGS = 'pascal';
+        calls.length = 0;
+        expect(ordered(extractFromSource(`src/${name}`, source, 'pascal')), name).toEqual(reference);
+        expect(calls, name).toEqual(['pascal']);
+      }
     } finally {
       kernel!.extractFile = extractFile;
     }
   });
 
-  it('files with parse errors defer to the wasm extractor (recovery is encoding-dependent)', () => {
+  // Files with parse errors used to defer to the wasm extractor (2026-12-01);
+  // the kernel now reads them from their UTF-16 tree, the reference's own
+  // (docs/design/kernel-error-trees.md), at parity.
+  it('files with parse errors are read by the kernel, at parity', () => {
     const broken = 'unit B;\ninterface\nuses X in \'x.pas\';\nimplementation\nprocedure P;\nbegin\nend;\nend.\n';
-    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
-    delete process.env.CODEGRAPH_KERNEL;
-    expect(tryKernelExtract('src/broken.pas', broken, 'pascal')).toBeNull();
     process.env.CODEGRAPH_KERNEL = '0';
     const viaWasm = extractFromSource('src/broken.pas', broken, 'pascal');
-    delete process.env.CODEGRAPH_KERNEL;
     expect(viaWasm.nodes.some((n) => n.kind === 'file')).toBe(true);
+    assertParity('src/broken.pas', broken, 4);
+    assertParity('src/broken-crlf.pas', crlf(broken), 4);
   });
 });
