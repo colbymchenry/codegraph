@@ -27769,7 +27769,46 @@ function jsReceiverReadElsewhere(name: string, ref: UnresolvedRef, context: Reso
   }
   // An assignment between the binding and the call gives the receiver what it assigns, which this doesn't read.
   const known = site.elsewhere;
-  return known && !jsAssignedBetween(name, site, file, known.from, callAt) ? known.read : null;
+  if (known && !jsAssignedBetween(name, site, file, known.from, callAt)) return known.read;
+  return known ? null : jsAssignedProjectReading(name, site, file, callAt, ref, context);
+}
+
+/**
+ * Read a project value assigned immediately after a browser createElement,
+ * immediately before its member call. The bounded, straight-line shape
+ * avoids both guessing through branches and scanning a file per receiver.
+ */
+function jsAssignedProjectReading(
+  name: string, site: JsBindingSite, file: JsScopeFile, callAt: number,
+  ref: UnresolvedRef, context: ResolutionContext,
+): JsReadElsewhere | null {
+  if (site.kind !== 'declaration') return null;
+  JS_DECLARATION_HEAD.lastIndex = site.at;
+  const head = JS_DECLARATION_HEAD.exec(file.code);
+  if (!head || head[1] !== name) return null;
+  const valueAt = site.at + head[0].length;
+  if (callAt <= valueAt || callAt - valueAt > 4096) return null;
+  const between = file.code.slice(valueAt, callAt);
+  const initial = /^\s*(?:document|window\s*\.\s*document)\s*\.\s*createElement\s*\(/.exec(between);
+  if (!initial || !jsOutsideCallValue(file, valueAt, ref, context, { depth: 0, capped: false })) return null;
+  const initialEnd = jsCloseOf(between, initial[0].length - 1);
+  if (initialEnd < 0) return null;
+  const assignment = new RegExp(`^\\s*;\\s*${escapeRegExp(name)}\\s*=(?![=>])\\s*`).exec(between.slice(initialEnd + 1));
+  if (!assignment) return null;
+  const rhs = initialEnd + 1 + assignment[0].length;
+  const call = /^(?:new\s+)?[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*\s*\(/.exec(between.slice(rhs));
+  if (!call) return null;
+  const end = jsCloseOf(between, rhs + call[0].length - 1);
+  if (end < 0 || !/^\s*;\s*$/.test(between.slice(end + 1))) return null;
+  const read = tsValueType(file, valueAt + rhs, ref, context, { depth: 0, capped: false }, false);
+  const type = read ? normalizeInferredTypeName(read.raw) : null;
+  if (!read || !type) return null;
+  const atType = { ...ref, filePath: read.file, language: read.language };
+  const owner = tsTypeNode(type, read.raw, atType, context);
+  const method = ref.referenceName.slice(ref.referenceName.lastIndexOf('.') + 1);
+  if (!owner || !tsKnownTypeCall(type, owner.filePath, method, ref, atType, context, 0.9, true)) return null;
+  return { type, raw: read.raw, line: read.line, file: read.file, language: read.language,
+    bound: jsLineOf(file, site.at), from: [...new Set(read.from)].filter((f) => f !== ref.filePath) };
 }
 
 /**

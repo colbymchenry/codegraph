@@ -131,3 +131,69 @@ describe('a value the project may have had a hand in is read as before', () => {
     expect(methods(graph, 'ownDocument')).toEqual(['Doc::open 0.9', 'Viewport::translate 0.7']);
   });
 });
+
+describe('a DOM-valued local reassigned before its call (#3607)', () => {
+  it('keeps the browser value suppressed until an assignment to that binding', async () => {
+    const { graph } = await index({
+      'src/a.js': 'export class Viewport { translate() {} }\n' +
+        'function makeViewport() { return new Viewport(); } class Other { translate() {} }\n' +
+        "export function changed() { let v = document.createElement('canvas'); v = makeViewport(); v.translate(); }\n" +
+        "export function unchanged() { let v = document.createElement('canvas'); v.translate(); }\n" +
+        "export function afterCall() { let v = document.createElement('canvas'); v.translate(); v = makeViewport(); }\n" +
+        "export function propertyOnly() { let v = document.createElement('canvas'); v.title = 'x'; v.translate(); }\n" +
+        "export function shadowed() { let v = document.createElement('canvas'); { let v = makeViewport(); v = makeViewport(); } v.translate(); }\n" +
+        "export function commentOnly() { let v = document.createElement('canvas'); /* v = makeViewport(); */ v.translate(); }\n" +
+        "export function falseBlock() { let v = document.createElement('canvas'); if (false) { v = makeViewport(); } v.translate(); }\n" +
+        "export function falseSingle() { let v = document.createElement('canvas'); if (false) v = makeViewport(); v.translate(); }\n" +
+        "export function closureOnly() { let v = document.createElement('canvas'); const later = () => { v = makeViewport(); }; v.translate(); }\n" +
+        "export function otherCase() { let v = document.createElement('canvas'); switch (2) { case 1: console.log('x'); v = makeViewport(); break; case 2: v.translate(); } }\n" +
+        "export function outsideAgain() { let v = document.createElement('canvas'); v = document.createElement('canvas'); v.translate(); }\n" +
+        "export function replacedTwice() { let v = document.createElement('canvas'); v = makeViewport(); v = document.createElement('canvas'); v.translate(); }\n" +
+        "export function unknownValue() { let v = document.createElement('canvas'); v = unknown(); v.translate(); }\n" +
+        "export function unrelatedType() { let v = document.createElement('canvas'); v = new Other(); v.translate(); }\n" +
+        "export function deferCall() { let v = document.createElement('canvas'); v = makeViewport(); return () => v.translate(); }\n" +
+        "export function changedBeforeNestedCall() { let v = document.createElement('canvas'); v = makeViewport(); { v.translate(); } }\n",
+    });
+    expect(methods(graph, 'changed')).toEqual(['Viewport::translate 0.9']);
+    expect(methods(graph, 'changedBeforeNestedCall')).toEqual([]);
+    expect(methods(graph, 'unrelatedType')).toEqual(['Other::translate 0.9']);
+    for (const fn of ['unchanged', 'afterCall', 'propertyOnly', 'shadowed', 'commentOnly', 'falseBlock', 'falseSingle', 'closureOnly', 'otherCase', 'outsideAgain', 'replacedTwice', 'unknownValue', 'deferCall']) expect(methods(graph, fn), fn).toEqual([]);
+  });
+});
+
+describe('sync of a DOM-valued local that is reassigned (#3607)', () => {
+  it('updates the assigned type when an imported factory changes', async () => {
+    const view = "export class Viewport { translate() {} }\n";
+    const factory = (value: string) => view + `export function makeViewport() { return ${value}; }\n`;
+    const run = "import { makeViewport } from './factory.js';\n" +
+      "export function run() { let v = document.createElement('canvas'); v = makeViewport(); v.translate(); }\n";
+    const path = 'src/factory.js';
+    const { graph, root } = await index({ 'src/a.js': run, [path]: factory('new Viewport()') });
+    expect(methods(graph, 'run')).toEqual(['Viewport::translate 0.9']);
+    write(root, { [path]: factory("document.createElement('canvas')") });
+    await graph.sync();
+    const freshOutside = await index({ 'src/a.js': run, [path]: factory("document.createElement('canvas')") });
+    expect(methods(graph, 'run')).toEqual(methods(freshOutside.graph, 'run'));
+    expect(methods(graph, 'run')).toEqual([]);
+    write(root, { [path]: factory('new Viewport()') });
+    await graph.sync();
+    expect(methods(graph, 'run')).toEqual(['Viewport::translate 0.9']);
+  });
+
+  it('agrees with a fresh index after adding and removing the assignment', async () => {
+    const prefix = "export class Viewport { translate() {} }\nfunction makeViewport() { return new Viewport(); }\n";
+    const body = (assignment: string) =>
+      prefix + "export function run() {\n  let v = document.createElement('canvas');\n" + assignment + "  v.translate();\n}\n";
+    const path = 'src/a.js';
+    const { graph, root } = await index({ [path]: body('') });
+    expect(methods(graph, 'run')).toEqual([]);
+    write(root, { [path]: body('  v = makeViewport();\n') });
+    await graph.sync();
+    expect(methods(graph, 'run')).toEqual(['Viewport::translate 0.9']);
+    const fresh = await index({ [path]: body('  v = makeViewport();\n') });
+    expect(methods(fresh.graph, 'run')).toEqual(methods(graph, 'run'));
+    write(root, { [path]: body('') });
+    await graph.sync();
+    expect(methods(graph, 'run')).toEqual([]);
+  }, 90_000);
+});
