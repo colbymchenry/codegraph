@@ -169,3 +169,92 @@ describe('a local a member call fills in takes the type the member returns (#342
     expect(calls(fresh.graph, 'run', 'area')).toEqual(synced);
   }, 90_000);
 });
+
+describe('a member call on an imported const takes the type the member returns (#3572)', () => {
+  const TYPES = 'export type Client = {\n\tcreate: (o?: object) => Client;\n\textend: (o?: object) => Client;\n};\n';
+  const OTHER_EXTEND = 'export class Other {\n\textend(): number {\n\t\treturn 1;\n\t}\n}\n';
+  const CLIENT = "import type {Client} from './types';\n\nconst makeClient = (): Client => ({}) as Client;\n\nexport const client: Client = makeClient();\n";
+  const USE_CLIENT =
+    "import {client} from './client';\nimport type {Client} from './types';\n\n" +
+    'export function viaImport() {\n\tconst parent = client.create({});\n\treturn parent.extend({});\n}\n\n' +
+    'export function viaParam(c: Client) {\n\tconst parent = c.create({});\n\treturn parent.extend({});\n}\n';
+
+  it('links the call on the local as it does for a parameter', async () => {
+    const { graph } = await index({ 'src/types.ts': TYPES, 'src/other.ts': OTHER_EXTEND, 'src/client.ts': CLIENT, 'src/use.ts': USE_CLIENT });
+    expect(calls(graph, 'viaParam', 'extend')).toEqual(['Client::extend (src/types.ts:3) 0.9']);
+    expect(calls(graph, 'viaImport', 'extend')).toEqual(['Client::extend (src/types.ts:3) 0.9']);
+  });
+
+  it('reads nothing new for an imported const with no type written, or a `let` the module may reassign', async () => {
+    const { graph } = await index({
+      'src/types.ts': TYPES,
+      'src/other.ts': OTHER_EXTEND,
+      'src/client.ts': "import type {Client} from './types';\nconst makeClient = (): Client => ({}) as Client;\nexport const untyped = makeClient();\nexport let reassigned: Client = makeClient();\n",
+      'src/use.ts': "import {untyped, reassigned} from './client';\n" +
+        'export function viaUntyped() {\n\tconst parent = untyped.create({});\n\treturn parent.extend({});\n}\n' +
+        'export function viaLet() {\n\tconst parent = reassigned.create({});\n\treturn parent.extend({});\n}\n',
+    });
+    for (const fn of ['viaUntyped', 'viaLet']) expect(calls(graph, fn, 'extend'), fn).toEqual([]);
+  });
+
+  it('links a call on an imported const whose name is capitalized', async () => {
+    const { graph } = await index({
+      'src/types.ts': TYPES,
+      'src/other.ts': OTHER_EXTEND,
+      'src/client.ts': "import type {Client} from './types';\nconst makeClient = (): Client => ({}) as Client;\nexport const API: Client = makeClient();\n",
+      'src/use.ts': "import {API} from './client';\nexport function viaCapital() {\n\tconst parent = API.create({});\n\treturn parent.extend({});\n}\n",
+    });
+    expect(calls(graph, 'viaCapital', 'extend')).toEqual(['Client::extend (src/types.ts:3) 0.9']);
+  });
+
+  it('a sync re-reads a call through a member that returns its argument when the const changes type', async () => {
+    const files = {
+      'src/store.ts': 'export class Store {\n\tadd<T>(o: T): T {\n\t\treturn o;\n\t}\n}\nexport class Store2 {\n\tadd(o: object): number {\n\t\treturn 1;\n\t}\n}\n',
+      'src/widget.ts': 'export class Widget {\n\trender(): void {}\n}\nexport class Gadget {\n\trender(): void {}\n}\n',
+      'src/client.ts': "import {Store} from './store';\nexport const store: Store = new Store();\n",
+      'src/use.ts': "import {store} from './client';\nimport {Widget} from './widget';\nexport function f() {\n\tconst w = store.add(new Widget());\n\treturn w.render();\n}\n",
+    };
+    const { graph, root } = await index(files);
+    expect(calls(graph, 'f', 'render').map((c) => c.replace(/ [\d.]+$/, ''))).toEqual(['Widget::render (src/widget.ts:2)']);
+    const edited = "import {Store2} from './store';\nexport const store: Store2 = new Store2();\n";
+    write(root, { 'src/client.ts': edited });
+    await graph.sync();
+    const fresh = await index({ ...files, 'src/client.ts': edited });
+    expect(calls(fresh.graph, 'f', 'render')).toEqual([]);
+    expect(calls(graph, 'f', 'render')).toEqual(calls(fresh.graph, 'f', 'render'));
+  }, 90_000);
+
+  it('a sync re-reads a local the const once gave an outside value when the const changes type', async () => {
+    const files = {
+      'src/types.ts': 'export type Api = {\n\tget: () => Response;\n};\nexport class Body {\n\tjson(): object {\n\t\treturn {};\n\t}\n}\nexport type ProjApi = {\n\tget: () => Body;\n};\n',
+      'src/client.ts': "import type {Api} from './types';\nconst make = (): Api => ({}) as Api;\nexport const api: Api = make();\n",
+      'src/use.ts': "import {api} from './client';\nexport function g() {\n\tconst r = api.get();\n\treturn r.json();\n}\n",
+    };
+    const { graph, root } = await index(files);
+    expect(calls(graph, 'g', 'json')).toEqual([]);
+    const edited = "import type {ProjApi} from './types';\nconst make = (): ProjApi => ({}) as ProjApi;\nexport const api: ProjApi = make();\n";
+    write(root, { 'src/client.ts': edited });
+    await graph.sync();
+    const fresh = await index({ ...files, 'src/client.ts': edited });
+    expect(calls(fresh.graph, 'g', 'json')).not.toEqual([]);
+    expect(calls(graph, 'g', 'json')).toEqual(calls(fresh.graph, 'g', 'json'));
+  }, 90_000);
+
+  it('a sync re-reads the call when the file declaring the const changes its type', async () => {
+    const files = {
+      'src/types.ts': TYPES + 'export type Svc = {\n\tcreate: () => Svc;\n\textend: () => Svc;\n};\n',
+      'src/other.ts': OTHER_EXTEND,
+      'src/client.ts': CLIENT,
+      'src/use.ts': USE_CLIENT,
+    };
+    const { graph, root } = await index(files);
+    expect(calls(graph, 'viaImport', 'extend')).toEqual(['Client::extend (src/types.ts:3) 0.9']);
+    const edited = "import type {Svc} from './types';\n\nconst makeSvc = (): Svc => ({}) as Svc;\n\nexport const client: Svc = makeSvc();\n";
+    write(root, { 'src/client.ts': edited });
+    await graph.sync();
+    const synced = calls(graph, 'viaImport', 'extend');
+    expect(synced).toEqual(['Svc::extend (src/types.ts:7) 0.9']);
+    const fresh = await index({ ...files, 'src/client.ts': edited });
+    expect(calls(fresh.graph, 'viaImport', 'extend')).toEqual(synced);
+  }, 90_000);
+});
