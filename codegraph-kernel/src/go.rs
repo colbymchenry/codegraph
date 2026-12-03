@@ -10,7 +10,16 @@
 //! top-level var/const specs walk their initializers ATTRIBUTED to the
 //! declared symbol (#693), 2-hop field chains (`t.conn.Exec`) keep the chain
 //! (#1276), and `New().Method()` re-encodes as `New().Method` (#645/#608)
-//! only for bare-identifier factories. Files with parse errors defer to wasm.
+//! only for bare-identifier factories. A file whose tree has an error is read
+//! from its UTF-16 tree, the reference's own (tree.rs, policy `All`), and the
+//! walker is the reference's text on such trees: every absent, empty or
+//! MISSING child is taken as the reference takes it
+//! (docs/design/kernel-error-trees.md, Go's table).
+//!
+//! Reference quirks kept: the receiver pattern's `\w` is ASCII, so it stops at
+//! a receiver's first letter outside ASCII (`func (sé *Foo) M()` is `s::M`,
+//! `func (s *Fooé) N()` is `Foo::N`); a return type or a 2-hop chain with such
+//! a letter is none.
 
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
@@ -26,17 +35,29 @@ use crate::tree::{Node, Parser};
 
 const MAX_VALUE_REF_NODES: usize = 20_000;
 
+// The reference's patterns are JavaScript's: `\w` is ASCII and `\s` is
+// JavaScript's whitespace (U+FEFF yes, U+0085 no). The `regex` crate's are
+// Unicode, so both are spelled out (a Go identifier is routinely a letter
+// outside ASCII: `func (sé *Foo)` named `s` the receiver).
 fn receiver_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\(\s*(?:[A-Za-z_]\w*\s+)?\*?\s*([A-Za-z_]\w*)").unwrap())
+    RE.get_or_init(|| {
+        let s = util::JS_SPACE_CLASS;
+        Regex::new(&format!(r"\({s}*(?:[A-Za-z_][A-Za-z0-9_]*{s}+)?\*?{s}*([A-Za-z_][A-Za-z0-9_]*)")).unwrap()
+    })
 }
 fn simple_ident_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z_]\w*$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").unwrap())
 }
 fn go_two_hop_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z_]\w*\.[A-Za-z_]\w*$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*$").unwrap())
+}
+
+/// `text.replace(/\s+/g, '')` with JavaScript's `\s`.
+fn strip_js_space(text: &str) -> String {
+    text.chars().filter(|c| !util::is_js_space(*c)).collect()
 }
 fn generic_angle_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -71,6 +92,9 @@ struct ValueScope<'t> {
 struct Cand<'t> {
     from: u32,
     name: String,
+    /// FnRefCandidate.skipGate: a member value (`c.store.Fetch`) keeps its
+    /// receiver and passes the name gate.
+    skip_gate: bool,
     line: u32,
     column_byte: usize,
     row: usize,
@@ -165,8 +189,16 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     w.flush_value_refs(tree.root_node());
     w.stack.pop();
 
+    // TreeSitterExtractor.extract: a tree with an error that gave no symbol
+    // carries the reference's parse warning. Every node but the file node is
+    // a symbol (an import node too); Go has no re-export imports to discount.
+    let errors = if tree.root_node().has_error() && w.node_ids.len() <= 1 {
+        w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else {
+        NONE_STR
+    };
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
+    let meta = build_meta(&w.tables, w.arena.len(), errors, duration_ms);
     Ok(EmitOut {
         meta,
         nodes: w.tables.nodes,
@@ -359,11 +391,12 @@ impl<'t> Walker<'t> {
                 .find(|c| matches!(c.kind(), "type_identifier" | "qualified_type" | "generic_type"))
                 .unwrap_or(result);
         }
-        let text = self.text(result).trim();
+        // JavaScript's `trim()`, both times.
+        let text = util::js_trim(self.text(result));
         let text = text.strip_prefix('*').unwrap_or(text);
         let text = generic_angle_re().replace_all(text, "");
         let text = bracket_args_re().replace_all(&text, "");
-        let last = text.rsplit('.').next().unwrap_or("").trim().to_string();
+        let last = util::js_trim(text.rsplit('.').next().unwrap_or("")).to_string();
         if last.is_empty() || !simple_ident_re().is_match(&last) {
             return None;
         }
@@ -462,8 +495,11 @@ impl<'t> Walker<'t> {
         }
 
         if kind == "function_declaration" {
+            // `nestedName && nestedName !== '<anonymous>'`: an empty name (a
+            // zero-width MISSING identifier) is no name, and the declaration
+            // is walked as any other node, its calls the enclosing scope's.
             let name = self.extract_name(node);
-            if name != "<anonymous>" {
+            if !name.is_empty() && name != "<anonymous>" {
                 self.extract_function(node);
                 return;
             }
@@ -517,7 +553,6 @@ impl<'t> Walker<'t> {
             // methodsAreTopLevel: a Go method is a top-level declaration, so
             // extractMethod gives it the function's exportedness (name case).
             is_exported: Some(self.is_exported(node)),
-            ..Extra::default()
         };
         let Some(row) = self.create_node("method", &name, node, extra) else { return };
 
@@ -764,7 +799,7 @@ impl<'t> Walker<'t> {
     fn extract_import(&mut self, node: Node<'t>) {
         let parent = self.top_row();
         let imports_kind = edge_kind_index("imports").unwrap();
-        let mut handle_spec = |w: &mut Self, spec: Node<'t>| {
+        let handle_spec = |w: &mut Self, spec: Node<'t>| {
             let lit = (0..spec.named_child_count())
                 .filter_map(|i| spec.named_child(i))
                 .find(|c| c.kind() == "interpreted_string_literal");
@@ -777,7 +812,7 @@ impl<'t> Walker<'t> {
             if import_path.is_empty() {
                 return;
             }
-            let signature = w.text(spec).trim().to_string();
+            let signature = util::js_trim(w.text(spec)).to_string();
             w.create_node(
                 "import",
                 &import_path,
@@ -817,10 +852,15 @@ impl<'t> Walker<'t> {
         let mut callee_name = String::new();
 
         if let Some(func) = func {
+            // (The reference's other member shapes, `member_expression`,
+            // `attribute`, `navigation_expression` and `field_expression`, are
+            // no kind of tree-sitter-go.)
             if func.kind() == "selector_expression" {
+                // `property || field`, else the second named child.
                 let property = func
                     .child_by_field_name("property")
-                    .or_else(|| func.child_by_field_name("field"));
+                    .or_else(|| func.child_by_field_name("field"))
+                    .or_else(|| func.named_child(1));
                 if let Some(property) = property {
                     let method_name = self.text(property);
                     let receiver = func
@@ -857,6 +897,7 @@ impl<'t> Walker<'t> {
                                     // write (`new(Route).Host`); any other keeps the
                                     // bare name, read at the call by the resolver.
                                     // Mirrors goBuiltinNamedType (tree-sitter.ts).
+                                    // `replace(/\s+/g, '')`: JavaScript's `\s`.
                                     let written = if builtin == "append" {
                                         None
                                     } else {
@@ -868,36 +909,25 @@ impl<'t> Walker<'t> {
                                                     "type_identifier" | "qualified_type" | "generic_type"
                                                 )
                                             })
-                                            .map(|t| {
-                                                self.text(t)
-                                                    .chars()
-                                                    .filter(|c| !c.is_whitespace())
-                                                    .collect::<String>()
-                                            })
+                                            .map(|t| strip_js_space(self.text(t)))
                                     };
-                                    callee_name = match written {
+                                    // `written ? … : methodName`: an empty text
+                                    // (a zero-width MISSING type) is falsy.
+                                    callee_name = match written.filter(|t| !t.is_empty()) {
                                         Some(t) => format!("{builtin}({t}).{method_name}"),
                                         None => method_name.to_string(),
                                     };
-                                } else if inner_fn.map(|f| f.kind() == "identifier").unwrap_or(false) {
-                                    let inner: String = self
-                                        .text(inner_fn.unwrap())
-                                        .replace("->", ".")
-                                        .chars()
-                                        .filter(|c| !c.is_whitespace())
-                                        .collect();
+                                } else if let Some(inner_fn) = inner_fn.filter(|f| f.kind() == "identifier") {
+                                    let inner = strip_js_space(&self.text(inner_fn).replace("->", "."));
                                     callee_name = format!("{inner}().{method_name}");
                                 } else {
                                     callee_name = method_name.to_string();
                                 }
                             }
                             "selector_expression" => {
-                                // 2-hop field chain `t.conn.Exec` (#1276).
-                                let chain: String = self
-                                    .text(r)
-                                    .chars()
-                                    .filter(|c| !c.is_whitespace())
-                                    .collect();
+                                // 2-hop field chain `t.conn.Exec` (#1276),
+                                // JavaScript's `\s` stripped and ASCII `\w`.
+                                let chain = strip_js_space(self.text(r));
                                 if go_two_hop_re().is_match(&chain) {
                                     callee_name = format!("{chain}.{method_name}");
                                 } else {
@@ -942,11 +972,12 @@ impl<'t> Walker<'t> {
         if !matches!(ctor.kind(), "type_identifier" | "qualified_type") {
             return;
         }
-        let mut go_type = self.text(ctor).trim().to_string();
+        // JavaScript's `trim()`, both times.
+        let mut go_type = util::js_trim(self.text(ctor)).to_string();
         if let Some(br) = go_type.find('[') {
             if br > 0 {
                 go_type.truncate(br);
-                go_type = go_type.trim().to_string();
+                go_type = util::js_trim(&go_type).to_string();
             }
         }
         if !go_type.is_empty() {
@@ -1166,29 +1197,31 @@ impl<'t> Walker<'t> {
             }
             "rhs" => {
                 if let Some(rhs) = node.child_by_field_name(field) {
-                    let lhs_text = node
+                    // `left ?? lhs ?? target ?? (two named children or more ?
+                    // the first : null)`.
+                    let lhs = node
                         .child_by_field_name("left")
-                        .map(|l| self.text(l))
-                        .unwrap_or("");
+                        .or_else(|| node.child_by_field_name("lhs"))
+                        .or_else(|| node.child_by_field_name("target"))
+                        .or_else(|| if node.named_child_count() >= 2 { node.named_child(0) } else { None });
+                    let lhs_text = lhs.map(|l| self.text(l)).unwrap_or("");
                     let lhs_last = util::lhs_last_name()
                         .captures(lhs_text)
                         .and_then(|c| c.get(1))
                         .map(|m| m.as_str());
-                    if !(lhs_last.is_some() && lhs_last == Some(self.text(rhs).trim())) {
+                    if !(lhs_last.is_some() && lhs_last == Some(util::js_trim(self.text(rhs)))) {
                         values.push(rhs);
                     }
                 }
             }
             "value" => {
-                let v = node
-                    .child_by_field_name("value")
-                    .or_else(|| {
-                        if node.named_child_count() > 0 {
-                            node.named_child(node.named_child_count() - 1)
-                        } else {
-                            None
-                        }
-                    });
+                // GO_SPEC's keyed_element rule names no field: the value is
+                // the LAST named child (the first is the key).
+                let v = if node.named_child_count() > 0 {
+                    node.named_child(node.named_child_count() - 1)
+                } else {
+                    None
+                };
                 if let Some(v) = v {
                     values.push(v);
                 }
@@ -1220,15 +1253,7 @@ impl<'t> Walker<'t> {
                 if name.is_empty() || is_stoplisted(&name) {
                     return;
                 }
-                let p = v.start_position();
-                self.fn_ref_cands.push(Cand {
-                    from,
-                    name,
-                    line: p.row as u32 + 1,
-                    column_byte: v.start_byte(),
-                    row: p.row,
-                    node: container,
-                });
+                self.push_fn_ref_cand(from, name, false, v, container);
             }
             // #1820: preserve the receiver of a method value. The name is
             // rebuilt from operand and field, as normalizeSpecial does, so a
@@ -1237,26 +1262,38 @@ impl<'t> Walker<'t> {
             // word, so it never drops one: `raft.None` is a candidate even
             // though a bare `None` is not.
             "selector_expression" => {
-                let (Some(operand), Some(field)) =
-                    (v.child_by_field_name("operand"), v.child_by_field_name("field"))
-                else {
+                let Some(field) = v.child_by_field_name("field") else {
+                    // No `field` (Swift's and Objective-C's shape in the
+                    // reference, which a Go tree reaches only if error
+                    // recovery leaves the field out): the first named child,
+                    // an identifier by its name, else its trimmed text.
+                    let Some(inner) = v.named_child(0) else { return };
+                    let name = if matches!(inner.kind(), "identifier" | "simple_identifier") {
+                        self.text(inner).to_string()
+                    } else {
+                        // lastNamedOfType(simple_identifier): no kind of tree-sitter-go.
+                        util::js_trim(self.text(inner)).to_string()
+                    };
+                    if name.is_empty() || is_stoplisted(&name) {
+                        return;
+                    }
+                    self.push_fn_ref_cand(from, name, false, inner, container);
                     return;
                 };
-                let name = format!("{}.{}", self.text(operand), self.text(field));
+                let name = match v.child_by_field_name("operand") {
+                    Some(operand) => format!("{}.{}", self.text(operand), self.text(field)),
+                    None => return, // `''` fails the pattern
+                };
+                // `/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$/`, an ASCII `\w`.
                 if !name.split('.').all(|part| {
                     !part.is_empty() && part.chars().enumerate().all(|(i, c)| {
                         c == '_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit())
                     })
                 }) { return; }
-                let p = field.start_position();
-                self.fn_ref_cands.push(Cand {
-                    from,
-                    name,
-                    line: p.row as u32 + 1,
-                    column_byte: field.start_byte(),
-                    row: p.row,
-                    node: container,
-                });
+                if is_stoplisted(&name) {
+                    return;
+                }
+                self.push_fn_ref_cand(from, name, true, field, container);
             }
             "literal_element" | "expression_list" => {
                 for c in v.named_children(&mut v.walk()) {
@@ -1265,6 +1302,20 @@ impl<'t> Walker<'t> {
             }
             _ => {}
         }
+    }
+
+    /// One candidate at `at` (its line and UTF-16 column), from `container`.
+    fn push_fn_ref_cand(&mut self, from: u32, name: String, skip_gate: bool, at: Node<'t>, container: Node<'t>) {
+        let p = at.start_position();
+        self.fn_ref_cands.push(Cand {
+            from,
+            name,
+            skip_gate,
+            line: p.row as u32 + 1,
+            column_byte: at.start_byte(),
+            row: p.row,
+            node: container,
+        });
     }
 
     fn scan_fn_ref_subtree(&mut self, node: Node<'t>, depth: u32, walked: &HashSet<usize>) {
@@ -1298,24 +1349,33 @@ impl<'t> Walker<'t> {
         if cands.is_empty() || util::is_generated_file(self.file_path) {
             return;
         }
+        // The gate: `this.` and `::` names always pass, a member value
+        // (skipGate) too; any other name must be a function or method of this
+        // file or an imported name.
         let survivors: Vec<Cand<'t>> = cands
             .into_iter()
             .filter(|c| {
                 c.name.starts_with("this.")
-                    || c.name.contains('.')
                     || c.name.contains("::")
+                    || c.skip_gate
                     || self.defined_fn_names.contains(&c.name)
                     || self.imported_names.contains(&c.name)
             })
             .collect();
         // One reference per function and name, at its first use; one per
         // scope where the function binds the name itself (#2596). Mirrors
-        // flushFnRefCandidates / goScopedFnRefKeys.
+        // flushFnRefCandidates / goScopedFnRefScopes, keys spelled as the
+        // reference spells them (`<from>|<name>`, `<from>|<name>|<scope>`).
         let scopes = go_scoped_fn_ref_scopes(&survivors, &self.node_ids, self.src);
-        let mut seen: HashSet<(String, String, Option<usize>)> = HashSet::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for (i, c) in survivors.into_iter().enumerate() {
-            let scope = scopes.get(&i).copied();
-            if !seen.insert((self.node_ids[c.from as usize].clone(), c.name.clone(), scope)) {
+            let from_id = &self.node_ids[c.from as usize];
+            let key = match scopes.get(&i) {
+                None => format!("{from_id}|{}", c.name),
+                Some(&usize::MAX) => format!("{from_id}|{}|-1", c.name),
+                Some(scope) => format!("{from_id}|{}|{scope}", c.name),
+            };
+            if !seen.insert(key) {
                 continue;
             }
             let column = util::col16(self.src, &self.line_starts, c.row, c.column_byte);
@@ -1348,7 +1408,7 @@ impl<'t> Walker<'t> {
         // Shadow prune — Go declarator shapes: const_spec/var_spec (name =
         // first child) and short_var_declaration (left / expression_list).
         let mut decl_counts: HashMap<&str, u32> = HashMap::new();
-        let mut bump = |decl_counts: &mut HashMap<&'t str, u32>, name_node: Option<Node<'t>>, src: &'t str, targets: &HashMap<String, u32>| {
+        let bump = |decl_counts: &mut HashMap<&'t str, u32>, name_node: Option<Node<'t>>, src: &'t str, targets: &HashMap<String, u32>| {
             if let Some(n) = name_node {
                 if matches!(n.kind(), "identifier" | "simple_identifier") {
                     let nm = &src[n.byte_range()];
@@ -1404,6 +1464,17 @@ impl<'t> Walker<'t> {
         for scope in &scopes {
             let mut seen: HashSet<&str> = HashSet::new();
             let mut stack: Vec<Node> = vec![scope.node];
+            // flushValueRefs takes in the scope node's next named sibling
+            // when it is a `block` or a `function_body` (Dart's and Pascal's
+            // bodies). tree-sitter-go accepts statements at file level, so a
+            // `{ … }` block right after a function, a method or a `:=` there
+            // is such a sibling, on a clean tree as on a broken one; walked
+            // first (the stack pops it first).
+            if let Some(sib) = scope.node.next_named_sibling() {
+                if matches!(sib.kind(), "function_body" | "block") {
+                    stack.push(sib);
+                }
+            }
             let mut visited = 0usize;
             while let Some(n) = stack.pop() {
                 if visited >= MAX_VALUE_REF_NODES {
@@ -1460,7 +1531,7 @@ fn is_literal_receiver(kind: &str) -> bool {
             | "float_literal" | "int_literal" | "decimal_integer_literal" | "real_literal"
             | "char_literal" | "character_literal" | "rune_literal" | "regex" | "regex_literal"
             | "true" | "false" | "boolean_literal" | "bool_literal" | "none" | "null" | "nil"
-            | "null_literal" | "undefined"
+            | "nil_literal" | "null_literal" | "undefined"
             | "list" | "list_literal" | "array" | "array_literal" | "array_creation_expression"
             | "dictionary" | "dict_literal" | "object" | "tuple" | "set"
     )
@@ -1560,7 +1631,7 @@ fn go_local_bindings<'t>(units: &[Node<'t>], names: &HashSet<&str>, src: &str) -
             }
         };
         let declares = |n: Node<'t>| {
-            (0..n.child_count()).any(|i| n.child(i).map_or(false, |c| !c.is_named() && c.kind() == ":="))
+            (0..n.child_count()).any(|i| n.child(i).is_some_and(|c| !c.is_named() && c.kind() == ":="))
         };
         let mut stack: Vec<Node<'t>> = vec![*unit];
         while let Some(n) = stack.pop() {
@@ -1613,12 +1684,14 @@ fn go_local_bindings<'t>(units: &[Node<'t>], names: &HashSet<&str>, src: &str) -
 /// function uses at least twice and binds itself. Only those candidates'
 /// positions are read from the tree. Mirrors goScopedFnRefScopes.
 fn go_scoped_fn_ref_scopes<'t>(cands: &[Cand<'t>], node_ids: &[String], src: &str) -> HashMap<usize, usize> {
-    let mut groups: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    // Grouped by `<from>|<name>`, the reference's key. (Only the groups'
+    // contents reach the output, never their order.)
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, c) in cands.iter().enumerate() {
         if c.name.contains('.') {
             continue;
         }
-        groups.entry((node_ids[c.from as usize].as_str(), c.name.as_str())).or_default().push(i);
+        groups.entry(format!("{}|{}", node_ids[c.from as usize], c.name)).or_default().push(i);
     }
     let mut sites: Vec<(usize, usize, Node<'t>)> = Vec::new();
     let mut units: Vec<Node<'t>> = Vec::new();

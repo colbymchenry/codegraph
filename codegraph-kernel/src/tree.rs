@@ -78,7 +78,7 @@ pub fn policy_for(language: &str) -> Policy {
         "arkts" => Policy::Defer,      // scanner asks the platform; walker not yet at parity on error trees
         "java" => Policy::All,         // no scanner; walker at parity on error trees
         "python" => Policy::All,       // no platform calls; walker at parity on error trees (this module's first)
-        "go" => Policy::Defer,         // no platform calls (All possible); walker not yet at parity on error trees
+        "go" => Policy::All,           // no platform calls; walker at parity on error trees
         "c" => Policy::All,            // no platform calls; walker at parity on error trees
         "cpp" => Policy::Ascii,        // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
         "rust" => Policy::Defer,       // scanner asks the platform; walker not yet at parity on error trees

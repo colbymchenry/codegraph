@@ -562,6 +562,102 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
     });
   });
 
+  describe('2d. Go reads its trees with errors natively', () => {
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertGoParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'go';
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('go', source, 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'go');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'go');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = canon(viaKernel!);
+      const w = canon(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    for (const [name, minNodes] of [['broken-shapes.go', 30], ['broken-template.go', 5], ['broken-wide.go', 10]] as const) {
+      it(`${name}, LF and CRLF`, () => {
+        assertGoParity(`pkg/${name}`, read(name), 'E', minNodes);
+        assertGoParity(`pkg/crlf-${name}`, crlf(read(name)), 'E', minNodes);
+      });
+    }
+
+    // One shape per text (kernel-error-trees.md, Go's table).
+    const SHAPES: Record<string, string> = {
+      'an ERROR child of the file and of a block': 'package p\n\nvar x = 1\n# ;\nfunc f() {\n\t$\n\tg(x)\n}\n',
+      'a parameter list that never closes': 'package p\n\nfunc f(a int {\n\tg(a)\n}\n\nfunc h() { f(1) }\n',
+      'a method whose receiver never closes': 'package p\n\ntype T struct{}\n\nfunc (t *T M() {}\nfunc (t *T) N() { t.M() }\n',
+      'a function without a body, beside an error': 'package p\n\nfunc f(x int) int\nfunc g() { f(1) $ }\n',
+      'a function, a type and a spec named by a zero-width MISSING identifier': 'package p\n\nfunc () {}\ntype struct{}\nvar = 1\nconst = 2\nfunc g() {}\n',
+      'a function written in a body, without a name and with one (error recovery reads both as function literals)': 'package p\n\nfunc f() {\n\tfunc () { g() }\n\tfunc h() { k() }\n}\n',
+      'var and const groups with a spec that has no value': 'package p\n\nvar (\n\tA = 1\n\tB =\n\tC, D = f(), g\n)\n\nconst (\n\tX = iota\n\tY\n\tZ =\n)\n',
+      'imports with nothing to import': 'package p\n\nimport (\n\t"a"\n\t"b\n)\n\nimport x\nimport ( "c" "d" )\n',
+      'struct and interface bodies with broken members': 'package p\n\ntype S struct { *Base; pkg.T; A, B int; c\ntype I interface { M(; N() T; Base; ~int | float64 }\n',
+      'a call whose arguments never close': 'package p\n\nfunc f() {\n\tg(1\n\ta.b().c(\n}\n',
+      'a selector call whose field is missing': 'package p\n\nfunc f() {\n\ta.()\n\tb.\n}\n',
+      'new() and make() with no type: an empty type is no type': 'package p\n\nfunc f() {\n\tnew( ).Host()\n\tmake().Add()\n\tnew(Route).Host()\n\tnew(pkg.).H()\n\t$\n}\n',
+      'keyed elements with a missing key or value': 'package p\n\nfunc f() {}\n\nvar x = T{A: f, B: }\nvar y = T{: f}\nvar z = T{A: /*c*/ f}\n',
+      'assignments with a missing side': 'package p\n\nfunc f() {}\n\nfunc g() {\n\tx =\n\t= f\n\th = f\n\tf = f\n}\n',
+      'a generic alias (no rule in the grammar)': 'package p\n\ntype List[T any] struct{ items []T }\ntype Set[T comparable] = map[T]struct{}\ntype Items[T any] = List[T]\n',
+      'a text/template kept as a .go file': 'package {{.Pkg}}\n\nfunc {{.Name}}() {\n\t{{.Call}}()\n}\n\nfunc helper() { run() }\n',
+      'nothing but an error (no symbol: the parse warning)': '$$$ ( ( (\n',
+      'a stray character outside ASCII': 'package p\n\nfunc f() {\n\tg(1) 漢\n}\n\nconst NAME_😀 = 1\n',
+      // JavaScript's `\s` and `trim()`: U+FEFF is a space there, U+0085 is not.
+      'a BOM in a receiver, a return type, a chain and a builtin\'s type': 'package p\n\nfunc (\ufeffs *Foo) M() {}\nfunc K() \ufeffFoo {}\nfunc f() {\n\ta\ufeff.b.Exec()\n\tnew(pkg.\ufeffRoute).H()\n}\n',
+      'a NEXT LINE in a receiver, a chain and a builtin\'s type': 'package p\n\nfunc (s\u0085*Foo) P() {}\n\nfunc f() {\n\ta\u0085.b.Exec()\n\tnew(pkg.\u0085Route).Host()\n}\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertGoParity('shape.go', text);
+        assertGoParity('shape-crlf.go', crlf(text));
+      });
+    }
+
+    // Differences the walker had on CLEAN trees before it read trees with errors.
+    const CLEAN: Record<string, string> = {
+      // getReceiverType's `/\(\s*(?:[A-Za-z_]\w*\s+)?\*?\s*([A-Za-z_]\w*)/`: an ASCII `\w`.
+      'a receiver named or typed outside ASCII': 'package p\n\ntype Foo struct{}\n\nfunc (sé *Foo) M() {}\nfunc (s *Fooé) N() {}\n',
+      // extractGoReturnType's `/^[A-Za-z_]\w*$/`: an ASCII `\w`, no returnType.
+      'a return type outside ASCII': 'package p\n\nfunc F() Fooé { return nil }\nfunc G() *pkg.Bär { return nil }\n',
+      // The 2-hop chain `/^[A-Za-z_]\w*\.[A-Za-z_]\w*$/`: an ASCII `\w`.
+      'a 2-hop call chain outside ASCII': 'package p\n\nfunc f() {\n\ta.bé.Exec()\n}\n',
+      // flushValueRefs takes in a `block` that follows the scope's node: tree-sitter-go accepts
+      // statements at file level.
+      'a block after a function at file level': 'package p\n\nconst MAXV = 3\n\nfunc f() {}\n\n{\n\tg(MAXV)\n}\n\nx := 1\n{\n\th(MAXV)\n}\n',
+    };
+    for (const [shape, text] of Object.entries(CLEAN)) {
+      it(`clean tree: ${shape}, and the same text broken`, () => {
+        assertGoParity('clean.go', text, 'C');
+        assertGoParity('clean-crlf.go', crlf(text), 'C');
+        assertGoParity('broken.go', `${text}func z( {\n}\n`);
+      });
+    }
+
+    it('the parse warning of a file with no symbol is the reference\'s; an import is a symbol', () => {
+      const result = assertGoParity('pkg/only_errors.go', 'package p\n$$$ ( ( (\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'pkg/only_errors.go: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertGoParity('pkg/import_only.go', 'package p\nimport "x"\n$$$ ( ( (\n').errors).toEqual([]);
+    });
+  });
+
   describe('3. a language on policy Defer still defers a broken file', () => {
     for (const language of Object.keys(SNIPPETS)) {
       it(language, () => {
@@ -576,8 +672,8 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
       });
     }
 
-    it('every language but python, java, c and cpp is on Defer', () => {
-      const shipped: Record<string, string> = { python: 'all', java: 'all', c: 'all', cpp: 'ascii' };
+    it('every language but python, java, go, c and cpp is on Defer', () => {
+      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii' };
       const policies = Object.fromEntries(Object.keys(SNIPPETS).map((l) => [l, kernel.debugErrorTreePolicy(l)]));
       for (const [language, policy] of Object.entries(policies)) {
         expect(policy, language).toBe(shipped[language] ?? 'defer');
