@@ -30,6 +30,11 @@
  *    extract through the kernel without deferring and equal the reference in
  *    full objects, in order, errors included, on the preParsed text both arms
  *    parse; LF, CRLF and a text outside ASCII.
+ * 2j. Erlang (policy All): broken modules, headers, escripts and OTP
+ *    application files extract through the kernel without deferring and
+ *    equal the reference in full objects, in order, errors included; LF,
+ *    CRLF and a text outside ASCII. Each reference extraction has a path of
+ *    its own (languages/erlang.ts keeps per-path facts in module state).
  * 3. A language on policy Defer still defers a broken file.
  * 4. Policy Ascii, set per thread through the test-support export, on
  *    languages that ship on All.
@@ -1182,6 +1187,97 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
     });
   });
 
+  describe('2j. Erlang reads its trees with errors natively', () => {
+    // languages/erlang.ts keeps a file's export set and last function in
+    // module state keyed by its path, and reuses them when the next
+    // extraction has the same path: every reference extraction here gets a
+    // folder of its own, and the file's own name (gen_server's `?MODULE`,
+    // `.app.src`) is kept.
+    let unique = 0;
+    const own = (filePath: string): string => `e${++unique}/${filePath}`;
+
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertErlangParity(name: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      const filePath = own(name);
+      process.env.CODEGRAPH_KERNEL_LANGS = 'erlang';
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('erlang', source, 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'erlang');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'erlang');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = canon(viaKernel!);
+      const w = canon(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    for (const [name, minNodes] of [
+      ['broken-shapes.erl', 25],
+      ['broken-wide.erl', 5],
+      ['broken-header.hrl', 6],
+      ['broken-script.escript', 3],
+      ['broken-app.app.src', 1],
+    ] as const) {
+      it(`${name}, LF and CRLF`, () => {
+        assertErlangParity(name, read(name), 'E', minNodes);
+        assertErlangParity(name, crlf(read(name)), 'E', minNodes);
+      });
+    }
+
+    // One shape per text (kernel-error-trees.md, Erlang's table).
+    const SHAPES: Record<string, [string, string]> = {
+      'an ERROR child of the file and of a clause': ['shape.erl', '-module(m).\n)) ;\nf() ->\n    ) g(1).\n'],
+      'a broken clause between two good clauses of one function': ['shape.erl', '-module(m).\nf(1) -> a();\nf(2) -> b(;\nf(3) -> c().\n'],
+      'a clause whose arguments never close, then a good function': ['shape.erl', '-module(m).\nf(A, -> ok.\ng() -> f(1).\n'],
+      'a clause without a name': ['shape.erl', '-module(m).\n(A) -> g(A).\nh() -> ok.\n'],
+      'export and import lists with an empty or malformed arity': ['shape.erl', '-module(m).\n-export([f/, g/x, /1, h]).\n-import(l, [a/, ]).\nf() -> ok.\ng() -> ok.\nh() -> ok.\n'],
+      'fun references with a missing name, module or arity': ['shape.erl', '-module(m).\nf() -> fun g/, fun m:g/, fun :g/1, fun m:/1, fun /0.\n'],
+      'remote calls with a missing module or function': ['shape.erl', '-module(m).\nf() -> :g(1), m:(2), m:g(, ?MODULE:(3).\n'],
+      'an -ifdef around half a function': ['shape.erl', '-module(m).\n-ifdef(TEST).\nf() ->\n    g(1;\n-else.\nf() -> h().\n-endif.\nk() -> f().\n'],
+      'records with broken fields and accesses': ['shape.erl', '-module(m).\n-record(r, {a = , b = g(), }).\nf(X) -> #r{a = }, X#r., #.b, X#r{b = h()}.\n'],
+      'maps, binaries and comprehensions between a call and its arguments': ['shape.erl', '-module(m).\nf() -> g(#{a => }, <<X:>>, [Y || Y <- ]), h().\n'],
+      'macros with an empty name, a broken replacement, an empty atom': ['shape.erl', '-module(m).\n-define(, 1).\n-define(B(X), lists:map(X, ).\n-define(S, \'\').\nf() -> ?, ?B(1), gen_server:call(?S, x).\n'],
+      'a spec and a callback that never close': ['shape.erl', '-module(m).\n-spec f( -> ok.\nf() -> g().\n-callback h(term() -> ok.\n'],
+      'a type and an opaque that never close': ['shape.erl', '-module(m).\n-type t() :: integer(.\n-opaque o() :: #{.\nf() -> ok.\n'],
+      'a header of fragments with a broken record': ['shape.hrl', '-define(T, 1).\n-record(r, {a, b = f()\n-type t() :: #r{}.\n'],
+      'an escript whose main never closes': ['shape.escript', '#!/usr/bin/env escript\nmain(Args) -> io:format(Args.\nusage() -> ok.\n'],
+      'an application term with a hole in its applications': ['shape.app.src', '{application, a, [{mod, {a_app, []}}, {applications, [kernel, , stdlib]}, {vsn, "1"\n'],
+      'a compiled .app file with a broken property': ['shape.app', '{application, a,\n [{mod, {a_app, [}},\n  {applications, [kernel, x]}]}.\n'],
+      'nothing but an error (no symbol: the parse warning)': ['shape.erl', '))) ]]] }}} .\n'],
+      'a stray character outside ASCII': ['shape.erl', '-module(m).\nf() -> g(1) 漢.\n\'h😀\'() -> ok.\n'],
+      // JavaScript's `\s` and `trim()`: U+FEFF is a space there, U+0085 is not.
+      'a BOM and a NEXT LINE in a signature, an include and a docstring': ['shape.erl', '-module(m).\n-include("a.hrl"\ufeff).\n%\ufeff doc\u0085\nf(\ufeffA,\u0085B) -> g(.\n'],
+    };
+    for (const [shape, [name, text]] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertErlangParity(name, text);
+        assertErlangParity(name, crlf(text));
+      });
+    }
+
+    it('the parse warning of a file with no symbol is the reference\'s; a module is a symbol', () => {
+      const result = assertErlangParity('only_errors.erl', '))) ]]] }}} .\n');
+      expect(result.errors).toEqual([
+        {
+          message: `e${unique}/only_errors.erl: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph`,
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertErlangParity('module_only.erl', '-module(m).\n))) ]]] }}} .\n').errors).toEqual([]);
+    });
+  });
+
   describe('3. a language on policy Defer still defers a broken file', () => {
     for (const language of Object.keys(SNIPPETS)) {
       it(language, () => {
@@ -1196,8 +1292,8 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
       });
     }
 
-    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix and cobol is on Defer', () => {
-      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all' };
+    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol and erlang is on Defer', () => {
+      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all' };
       const policies = Object.fromEntries(Object.keys(SNIPPETS).map((l) => [l, kernel.debugErrorTreePolicy(l)]));
       for (const [language, policy] of Object.entries(policies)) {
         expect(policy, language).toBe(shipped[language] ?? 'defer');

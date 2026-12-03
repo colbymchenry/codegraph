@@ -540,6 +540,13 @@ for (const { file, lang: extLang, root } of files) {
     continue;
   }
   process.env.CODEGRAPH_KERNEL = '0'; // wasm path
+  // languages/erlang.ts keeps a file's export set and last function in module
+  // state keyed by its path, and reuses them when the next extraction has the
+  // same path (a known quirk of the reference; the kernel reads each call
+  // afresh). A damaged or scrambled copy is extracted under its file's path,
+  // so another path's extraction comes first: the reference then reads the
+  // copy as an index reads a file.
+  if (lang === 'erlang') extractFromSource('kernel-parity/erlang-memo.erl', 'm() -> ok.\n', 'erlang');
   const wres = extractFromSource(rel, source, lang);
   delete process.env.CODEGRAPH_KERNEL;
   if (wres.errors.some((e) => /^Parse timed out after|ran past its/.test(e.message ?? ''))) wasmTimeouts++;

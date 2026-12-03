@@ -27,7 +27,8 @@
  *     through a macro (redefinitions, ?MODULE first, function-like macros);
  *   - torture_star.erl: docstring comments whose `*` line strip runs over
  *     runs of line terminators (with lone-CR variants and a linear-time pin);
- * plus CRLF and BOM variants derived in memory (#1329) and a defer pin.
+ * plus CRLF and BOM variants derived in memory (#1329) and a broken file,
+ * which the kernel reads itself (kernel-error-tree-parity.test.ts has more).
  *
  * Every wasm extraction here uses a path no other wasm extraction in this
  * process used: languages/erlang.ts keeps its per-file facts in module
@@ -334,14 +335,11 @@ describe.skipIf(!kernelBuilt)('kernel Erlang extraction parity', () => {
     }
   }, 60_000);
 
-  it('files with parse errors defer to the wasm extractor (recovery is encoding-dependent)', () => {
+  it('files with parse errors are read by the kernel, equal to the reference', () => {
+    // The kernel reads the reference's own (UTF-16) tree of a file with an
+    // error (policy All, docs/design/kernel-error-trees.md).
     const broken = '-module(b).\n-export([bad]).\nok() -> ok.\n';
-    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
-    delete process.env.CODEGRAPH_KERNEL;
-    expect(tryKernelExtract('src/broken.erl', broken, 'erlang')).toBeNull();
-    process.env.CODEGRAPH_KERNEL = '0';
-    const viaWasm = extractFromSource('src/broken_wasm.erl', broken, 'erlang');
-    delete process.env.CODEGRAPH_KERNEL;
-    expect(viaWasm.nodes.some((n) => n.kind === 'function' && n.name === 'ok')).toBe(true);
+    const viaKernel = assertParity('src/broken.erl', broken);
+    expect(viaKernel.nodes.some((n) => n.kind === 'function' && n.name === 'ok')).toBe(true);
   });
 });
