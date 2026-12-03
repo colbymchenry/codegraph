@@ -26,6 +26,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Python files with syntax errors are now read by the native engine as well, with the same results as before.
 - Rust files with syntax errors are now read by the native engine as well, with the same results as before.
 - CFScript and CFQuery files with syntax errors are now read by the native engine as well, with the same results as before.
+- TypeScript and JavaScript files with syntax errors are now read by the native engine as well, with the same results as before.
 - Nix files with syntax errors are now read by the native engine as well, with the same results as before.
 - COBOL files with syntax errors are now read by the native engine as well, with the same results as before.
 - Erlang files with syntax errors are now read by the native engine as well, with the same results as before.

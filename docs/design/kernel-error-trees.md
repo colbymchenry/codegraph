@@ -2557,6 +2557,292 @@ BlogCFC5, and on the 23 repositories of the languages landed before; 0
 differences. The full suite: 1,031 files passed and 2 skipped, 13,808 tests
 passed, 0 failed. Speed was not measured on Linux.
 
+## TypeScript, TSX, JavaScript, JSX and ArkTS (policy `Ascii`)
+
+One walker family reads the five ids (`codegraph-kernel/src/tsjs/`: `mod.rs`,
+`extractors.rs`, `fnref.rs`, and `arkts.rs` for the ArkTS dialect). Their
+scanners ask the platform about characters, so the five are on `Ascii`, as
+C++ is: a file with a parse error is read natively when it is all ASCII, and
+one with a character outside ASCII still defers with the ordinary `defer:`
+message. The text the kernel receives is already pre-parsed (TypeScript's Flow,
+`export type *` and variance blanks; JavaScript's stand-ins for reserved JSX
+names, a file that stores one going to the reference as before), so the test
+is made on the text both arms parse.
+
+None of these languages has a branch of its own that tests `hasError`: the
+work was the walker read against `languages/typescript.ts`, `javascript.ts`,
+`arkts.ts` and every path of `tree-sitter.ts`, `function-ref.ts` and
+`tree-sitter-helpers.ts` a file of these ids reaches, function by function
+(most of the generic extractor exists for them). Every difference the reading
+found is one class: a TEXT the reference tests for truthiness (`if (name)`,
+`a ? b : c`, `!override`) that the walker tested as a node, or an empty string
+it kept where the reference drops it; plus JavaScript's `\s`, `trim()` and
+ASCII `\b` where the walker had Rust's.
+
+| Shape | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse | warns `parse produced no symbols (tree has errors)`; the import node of a re-export (`export … from`) is no symbol, so a barrel whose other lines failed to parse still warns; an import is one | `extract` (`reExportImports`) | emitted nothing | `no_symbols_warning` when only the file node and re-export imports were made |
+| a `function` declaration in a body whose name is a zero-width MISSING identifier | `nestedName && nestedName !== '<anonymous>'` is false: the hooks below are asked, then the node is walked as any, its calls the enclosing scope's | `visitFunctionBody` | extracted it: no node, and the body not walked | an empty name is no name |
+| a React handler hook or a curried wrapper bound to an empty name (a MISSING declarator name; a `''` key, on a clean tree too) | `if (hookBound)`, `if (wrapperBound)`: no binding, the function walked as any node | `reactHookBoundName`, `curriedWrapperBoundName` | extracted it under the empty name: no node, its body not walked | empty bound names are none |
+| a CommonJS export whose property is a MISSING node (`exports. = function () {…}`) | `if (exportName)`: the function stays anonymous and its body is walked | `extractFunction`, `commonJsExportName` | named it `''`: no node, body not walked | an empty export name is none |
+| a JavaScript class field whose key is a MISSING node | `resolveName`'s `if (hookName)`: the `name` field, then the first identifier child | `extractNameRaw` | the empty key, no node | the empty key falls through |
+| a class field or property signature whose type is cut short (`x: ;`) | `typeText ? \`${typeText} ${name}\` : name` | `extractProperty` | ` x` | the name alone |
+| an ArkTS decorator whose name is a MISSING identifier | `nameOf` returns `''` and `if (n)` drops it | `collectDecoratorNames` (`extractModifiers`) | `''` in the node's decorators | dropped |
+| a member of a listed literal (no comment above or in it) whose text reads as a plain leaf while its tree does not: an unterminated string whose pair takes the next member's object, function, or literal in parentheses or behind `satisfies` as its `value` | `plainLeafMemberName` reads the SOURCE: a key, `:`, and a value that begins with a digit, a quote, a backtick, `[`, a sign or the whole word `true` / `false` / `null` is listed as a leaf and the tree is not asked | `walkObjectDataMembers` | asked the tree: listed the nested literal's members, or skipped a function | the text read first, as the reference does (found by the review's damage sweep of prettier; the reverse, text not a leaf and tree a leaf, takes the tree in both) |
+| an assignment without `left`, a pair without `value`, a declarator named by `pattern` | `left ?? lhs ?? target ??` the first of two named children; the last named child; `name ?? pattern` | `captureFnRefCandidates` | the field only | the fallbacks (these grammars require the fields, so a MISSING node keeps them present: the reference's text kept on reading alone) |
+| `method_signature` without a `name` | the first identifier of an inner signature (written for Dart) | `extractNameRaw` | `<anonymous>` | ported (the grammar requires `name`) |
+| a return type, a property type after `:` and a BOM or a NEXT LINE (*clean*) | `.replace(/^:\s*/, '')`, only after a `:` | `getSignature`, `extractProperty` | Rust's `trim_start`, with or without a `:` | JavaScript's `\s` |
+| a callee chain, a constructor, an unresolved member chain spelled with a BOM (*clean*) | `.replace(/\s+/g, '')`: JavaScript's `\s`; the chain's `\s` stripped before `?.` is read, and three links or more | `tsJsCalleeName`, `extractCall` | `char::is_whitespace`; any number of links | JavaScript's `\s`, the reference's order and count |
+| a class name, a decorator name, an import's statement, a tuple contract's name and signature, an assignment's right-hand side at their edges (*clean*) | JavaScript's `trim()` and `\s` | `extractInstantiation`, `extractDecoratorsFor`, `extractImport`, `extractTsTupleContractNames`, `captureFnRefCandidates` | Rust's | `js_trim`, `is_js_space` |
+| `styledé.div\`…\`` and a store signal after a letter outside ASCII (*clean*) | `/^styled\b/` and `VUE_STORE_FILE_SIGNAL`: an ASCII `\b` | `reactComponentHoc`, `isTypedStyledTemplate`, `looksLikeVueStoreFile` | a Unicode `\b` | `(?-u:\b)` |
+| `export default NAME` after a BOM, or on a line a LINE SEPARATOR starts (*clean*) | `/^[ \t]*export(?=\s)/gm` and `\s`, `$` under `m`: JavaScript's whitespace, and a line ends at `\n`, `\r`, U+2028 and U+2029 | `isExportedLater` | the `regex` crate's `\s`, lines at `\n` and `\r` | read by hand with JavaScript's rules |
+| an `ERROR` child of the program, a class body, a body, a JSX element, an object | recursed into like any node | `dispatchNode`, `visitFunctionBody` | the same | none |
+| a declaration, a member, an import or an enum member named by a zero-width MISSING node | `createNode` returns null for an empty name | `createNode` | the same | none |
+| templating left in source (`<%= %>`, `{{ }}`), Flow annotations, TypeScript in a `.js` file, JSX in a `.ts` file, a file that is no code | `ERROR` nodes and loose tokens, walked as above | — | — | none |
+| a text with an error and a character outside ASCII | — | — | defers (`Ascii`) | none |
+
+Read against the reference with no change needed: the dispatch ladder and the
+body walker branch by branch (the kinds the other grammars' branches test,
+`block`, `function_body`, `assignment`, `impl_item`, `class_body` under a `new`,
+`type_list` and the rest, are none of these grammars'), `createNode` (the
+field-body end line, the scope declarations, the value-read bookkeeping),
+`extractFunction` / `extractMethod` / `extractClass` / `extractInterface` /
+`extractEnum` / `extractEnumMembers` / `extractAggregate` (ArkTS) /
+`extractTypeAlias` and the type-literal and tuple members, `extractVariable`
+and the object-literal owners (`extractLocalObjectOwner`,
+`extractAssignedObjectOwner`, `extractDefaultExportObject`, the owned members,
+`prototype` and `module.exports` members; the data members and their lists
+but for the plain-leaf row above, which this reading missed: every other
+decision there taken from the text, `mayHoldComment`'s comment marks, the
+listed length, the shown value's cut and the lines a member runs, is the
+walker's from the same text or from the node's rows, which count the same
+line breaks),
+the store paths (RTK Query, Pinia, Vuex), the React paths
+(`reactComponentHoc`, `walkComponentWrapper`, the declarator-bound function),
+`extractCall` (the receiver peel, literal receivers, `this.<field>`,
+`this.<field>[]`, `<inner>().m`, `new C().m`, the unresolved chain, the
+bare-receiver rule, the ArkTS branch and the generic path it falls through
+to), `extractInstantiation`, `extractImport` with `emitImportBindingRefs` and
+`emitReExportRefs`, `extractInheritance`, `extractDecoratorsFor`, the type
+annotations, the function-value capture and its flush, and the value-reference
+capture and flush (its next-sibling pull-in reads `block` and `function_body`,
+which none of these grammars has). No hash container's order reaches the
+output, and no path of these languages asks the runtime's Unicode tables.
+
+ArkTS reads a node's preceding decorators, its parent chain and its parent's
+next named sibling from one cursor pass over the tree (`arkts.rs`) where the
+reference asks tree-sitter: the same answers for any node of non-zero width,
+which every node the pass answers for is (a declaration, a call, a leading-dot
+expression and the statement holding it).
+
+Which rows a text reaches: the error-tree changes were set back together in a
+build of their own and the test file's texts and the hand-built and random
+texts below run against it. The parse warning, the JavaScript field's empty
+key and the empty CommonJS export name gave differences (and the `''` key on a
+clean tree); the empty property type, the nested `function` with a MISSING
+name, the hook bound to a MISSING name and the ArkTS decorator with a MISSING
+name gave none: these grammars' recovery reads each of those texts another way
+(a `function` without a name in a body is a function expression; `x: ;` leaves
+the type out rather than MISSING), so those four are the reference's text kept
+on reading alone. The clean-tree rows were each checked on the previous build:
+all twelve texts of the test file differed there, and none does now.
+
+Shapes left deferring: a file with a parse error and a character outside
+ASCII (policy). On the corpora below, of the files whose tree has an error:
+TypeScript 1,109 of 1,196 read natively (87 defer), TSX 287 of 344 (57),
+JavaScript 2,697 of 2,707 (10); no JSX or ArkTS file of them has an error.
+On the application code alone (excalidraw, outline, React, ESLint, Radix),
+TypeScript 7 of 7, TSX 245 of 300, JavaScript 68 of 76: a component holds
+text outside ASCII more often than any other kind of file here.
+
+A difference neither build can reach: a text outside ASCII whose native trees
+are clean in both encodings while the wasm tree has an error (the scanner's
+answer about a character such as U+0085 differs, "Why some texts differ outside
+ASCII" above). The kernel walks its clean tree, the reference its error tree,
+and the two differ, the parse warning most often. Eleven such texts came out
+of the damaged and scrambled sweeps below; each differs the same way on the
+previous build, which also walks a clean tree. Only a scanner that answers
+from the wasm runtime's tables (and policy `All`) ends it.
+
+Reference bugs met and kept: none new.
+
+Other callers of these extractors: the Vue, Svelte and Astro script blocks and
+Razor's `@code` blocks construct the reference extractor themselves and never
+reach the kernel, broken or not.
+
+### Results for TypeScript, TSX, JavaScript, JSX and ArkTS
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Parity, real code** (`kernel-parity.mjs --lang typescript,tsx,javascript,jsx,arkts`,
+then the emission-order check over the same files, each file's language as
+the engine detects it): excalidraw 771 files (3 read from a tree with an
+error, 2 deferred), express 142 (0), outline 2,563 (95, 29 deferred), React
+4,470 (210, 30 deferred: Flow and compiler fixtures), ESLint 1,482 (8), Radix
+primitives 339 (4, 2 deferred), CoolMallArkTS 528 (0), Babel's parser fixtures
+6,533 (2,844, 2 deferred) and TypeScript 5.8's `tests/cases` 18,979 (929, 89
+deferred): 35,807 files, 4,093 read from a tree with an error, 154 deferred,
+every one of them a file with a parse error and a character outside ASCII; 0
+differences, 0 kernel failures, in either compare.
+
+**Parity, damaged and scrambled code** (the seven repositories above but the
+two compiler corpora): `--damage 3` with seeds 101 and 202, 82,568 compares
+(61,926 damaged texts), 21,216 on a tree with an error; `--scramble 10` with
+seeds 303 and 404, 227,062 compares (206,420 scrambled texts), 105,914 on a
+tree with an error; 0 kernel failures, one parse timeout on each arm (the same
+text), no hang. Eleven texts differ, all eleven outside ASCII with clean native
+trees and an error in the wasm tree, and all eleven differ the same way on the
+previous build (above). Hand-built and random-token texts (`lang-adversarial`
+with a profile for these five ids: the shapes of the table, the doubts of the
+reading, characters outside ASCII at every position class; each id, two
+seeds): 70,055 texts, 69,006 with an error in the reference's tree, every
+tree equal to the wasm tree where the policy reads it, 0 differences, 0
+failures, no deferral outside the policy. The crash check (the walker fed cut
+and damaged files of its own ids and of Python, C and JavaScript as another
+id, through `extractFile`): 10,152 cases, 0 crashes, 0 errors that were
+neither `defer:` nor `timeout:`.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build, both
+parsers (the default environment and `CODEGRAPH_KERNEL=0`), on one repository
+per kernel language, four CFML repositories, the test fixtures and outline,
+React, ESLint, Radix primitives and CoolMallArkTS: 36 of 36 graphs identical
+each way. The sweep with every language routed over one repository per
+language, against the previous build: line for line the same but for
+TypeScript, TSX and JavaScript (excalidraw and express with one damaged copy
+per file: 334 texts read from a tree with an error and 154 deferred, where
+488 deferred).
+
+**Speed** (whole-folder extraction on the engine's path, one process per arm
+per round, arms interleaved, medians of five rounds; load average 5 to 6 from
+other agents):
+
+- Files with errors, this build's kernel arm / the reference / the previous
+  build's kernel arm (which deferred every file with an error): TypeScript's
+  `tests/cases` (992 of 18,635 files with an error) 2,106 / 3,739 / 2,226 ms;
+  outline's TSX (119 of 789) 516 / 802 / 573 ms; Babel's parser fixtures (2,664
+  of 5,691 `.js` files with an error, about a hundred bytes each) 227 / 186 /
+  280 ms. On files that small the kernel's two parses of a file with an error
+  (UTF-8, which only says whether there is one, then UTF-16) and the call
+  itself cost more than the reference's one wasm parse; the previous build,
+  which parsed such a file natively and then deferred it, was slower still.
+- Clean path against the previous build (no shared code changed; `Ascii` asks
+  each text whether it is all ASCII before the parse): excalidraw `.ts` 492 →
+  490 ms, express 92 → 92 ms, CoolMallArkTS 135 → 136 ms, ESLint `lib/` 295 →
+  295 ms.
+- Large broken files (three local errors each, best of five), 0.3 / 1.2 / 3.9
+  MB, kernel against reference: TypeScript functions 74 / 300 / 972 ms against
+  121 / 448 / 1,485 ms; one class of methods 77 / 311 / 1,013 against 125 / 474 /
+  1,527 ms; a minified JavaScript bundle on one line 127 / 510 / 1,699 against
+  190 / 748 / 2,527 ms; TSX components 103 / 414 / 1,364 against 155 / 612 /
+  2,022 ms. Linear in the size (4.0 to 4.1 times the time for 4 times the size,
+  3.2 to 3.3 for 3.25), as the reference's, and two thirds of its time.
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): the change in full and the walker around it against
+`languages/typescript.ts`, `javascript.ts`, `arkts.ts` and the generic paths
+these ids reach: variables and their binding helpers, inheritance, the
+function-value capture, object-literal members, the ArkTS hooks, and the scan
+for a later `export` (checked case by case against the reference's regular
+expression). One finding, fixed before this was pushed: in a file with an
+error the reference decides from a member's text that it is a plain leaf (a
+key, a colon, a value that can begin neither a function nor an object) and
+lists it without asking the tree; the walker asked the tree, which after an
+unterminated string hangs the next member's object on the pair, so the member
+lists differed. The reference's text test is ported and four shapes are
+pinned; the test helper now compares the member lists in full. The stack's
+full suite then found one stale pin outside the kernel's own test files:
+`ts-export-type-star.test.ts` asserted that an all-ASCII file with an error is
+handed to the wasm parser. It is now a parity pin on that text (the kernel
+reads it and equals the wasm extractor in full, the re-export kept as written)
+and a deferral pin on the same text with a character outside ASCII; a search
+of every test file found no other.
+
+The reviewer's own build and repositories the runs above did not use (preact,
+zod, hono, zustand, date-fns, prettier, and three ArkTS applications), macOS,
+on the fixed commit: random-token and hand-built texts (4,961 of them built
+from the reading) 596,866 over two seeds and the five ids, every tree equal to
+the wasm tree where read; `--damage 3`, two seeds, 73,241 texts, 28,090 from a
+tree with an error; `--scramble 8`, two seeds, 78,282 compares on a tree with
+an error; 0 differences but for one scrambled JavaScript text with a character
+outside ASCII, which differs the same way on the previous build (the native
+parser and the wasm parser disagree on whether its tree has an error).
+Whole-project graphs against the previous build, one repository per language
+and the nine above: 35 of 35 identical.
+
+The change was then put on the stack by the reviewer (the shared test file,
+the changelog and the document merged keeping every language, this change's
+section of the test file under the next letter; the walker, its fixtures and
+its parity tests are the reviewed commit's, byte for byte). This change was
+checked as the third of three changes stacked on main in the order they land
+(Rust, CFScript and CFQuery, the TypeScript and JavaScript family): each layer
+on its own tree, and the whole on the head of the stack. The regression gate,
+the sweeps against the reference, the speeds and, on Windows, the kernel's
+build and its own tests were measured on the stack as first built. After them
+its head changed in test files only: the two test corrections the reviews of
+the Rust change and of the TypeScript and JavaScript change name, and #3619 on
+main (the query pool's test file, which this stack's full Windows run had
+shown failing there when run on its own). No source file differs, so those
+measurements stand; on the commits that land, each layer's own tree was run
+again on macOS and every suite on the three platforms. On this change's own
+tree, macOS: the build and the kernel build are clean; `cargo test --release`
+99 passed; the kernel suites 32 files, 969 tests passed. On the head of the
+stack, macOS: the regression gate (`npm run gate`) PASS (174 projects, 171
+growth cases, `expected.json` unchanged); the full suite 1,031 files passed
+and 2 skipped, 13,818 tests passed, 0 failed. The five ids against the
+reference there, full objects in emission order: 198,454 random-token and
+hand-built texts (the reviewer's 4,961 among them), every tree equal to the
+wasm tree where read, 0 differences; `kernel-parity.mjs --damage 1 --scramble
+4` over hono, preact, zod and zustand (TypeScript, TSX, JavaScript; JSX in two
+of them) and three ArkTS applications, 5,661 compares, 3,311 of them on a tree
+with an error, 0 differences. Speed on macOS, whole folders on the engine's
+path, the default route against the reference (medians of seven interleaved
+rounds, node counts equal): TypeScript: zod 1,029 → 529 ms, hono 682 → 380 ms,
+date-fns 766 → 405 ms (1.79 to 1.94 times the reference's speed); TSX: hono
+161 → 89.3 ms, zustand 84.2 → 43.9 ms (1.80 to 1.92 times the reference's
+speed); JavaScript: preact 55.0 → 27.5 ms, prettier 2,515 → 3,314 ms (0.76 to
+2.00 times the reference's speed); ArkTS: interview-handbook-project
+88.8 → 48.4 ms, HarmoneyOpenEye 58.5 → 32.2 ms (1.82 to 1.83 times the
+reference's speed). prettier is the exception: its JavaScript is a folder of
+test fixtures, thousands of very small files most of which do not parse, and
+there the kernel stays slower than the reference, though faster than before
+this change (main's kernel 3,539 ms, this change 3,312 ms, the reference 2,536
+ms; medians of six rounds, the three in turn).
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+966 tests passed; the error-tree test file and the languages' own test files
+87 files, 1,194 tests passed. The five ids against the reference in emission
+order: hono, preact, zod, zustand and three ArkTS applications with damage,
+5,844 texts, 1,533 from a tree with an error, and 198,454 random-token and
+hand-built texts. 9 differences, every one on a text with a character outside
+ASCII that the native parser reads there as a clean tree and the wasm parser
+as a tree with an error (three generated texts across the five ids, one
+damaged copy of a zod file): the scanners ask the platform about characters,
+and Windows answers differently from macOS, where the same texts gave none.
+None is this change's: main's build, run on the same texts there, differs on
+each of them, and on 186 more of the generated ones that this change now reads
+as the reference does. `kernel-parity.mjs --damage 1 --scramble 4` with one
+seed gives macOS's counts line for line on 16 of the 17 sweeps; the other
+(TypeScript, hono) differs by one scrambled text outside ASCII, read from a
+clean tree on Windows and deferred on macOS, equal to the reference on both.
+Speed there, the default route against the reference (medians of three passes,
+arms in turn, twice): TypeScript: zod 1,251 → 627 ms, hono 819 → 454 ms (1.80
+to 1.99 times); TSX: hono 199 → 102 ms (1.95 times); JavaScript: preact
+68.0 → 33.1 ms (2.05 times); ArkTS: interview-handbook-project 111 → 63.5 ms,
+HarmoneyOpenEye 77.6 → 43.0 ms (1.74 to 1.80 times). The full suite: 1,028
+files passed and 5 skipped, 13,719 tests passed, 0 failed;
+`query-pool.test.ts` on its own, three runs, 51 of 51 tests each.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+966 tests passed; the error-tree and function-pointer test files 452 tests
+passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on all 17 sweeps of the five ids (hono, preact,
+zod and zustand for TypeScript, TSX and JavaScript, preact and zustand for
+JSX, three ArkTS applications), and on the 23 repositories of the languages
+landed before; 0 differences. The full suite: 1,031 files passed and 2
+skipped, 13,808 tests passed, 0 failed. Speed was not measured on Linux.
+
 ## The recipe: moving one more language off `Defer`
 
 1. **Read the reference with one question**: what does each step do when a
