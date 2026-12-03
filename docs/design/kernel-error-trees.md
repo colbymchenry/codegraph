@@ -1,6 +1,6 @@
 # The native kernel reads a tree with errors itself
 
-**Status:** the mechanism is in every walker; Python, Java, Go, C, Objective-C, Pascal, Solidity and Nix use it for
+**Status:** the mechanism is in every walker; Python, Java, Go, C, Objective-C, Pascal, Solidity, Nix and COBOL use it for
 every file (policy `All`) and C++ for every all-ASCII file (policy `Ascii`);
 every other language still defers a tree with an error (policy `Defer`). This document is the design, the evidence, and the recipe for
 moving one more language over.
@@ -22,13 +22,13 @@ read it.
 ## The mechanism (`codegraph-kernel/src/tree.rs`)
 
 Every walker gets its tree from one entry, `tree::parse(parser, source,
-language)` (or `tree::parse_stopping_in_error` for the walker whose parse
-stops early on `Defer`, COBOL; Objective-C's did until it moved to `All`). It parses UTF-8 through `parse_budget`
+language)` (a second entry, `tree::parse_stopping_in_error`, served the two
+walkers whose parse stopped early on `Defer`, Objective-C's and COBOL's, until
+both moved to `All`; it is gone). It parses UTF-8 through `parse_budget`
 exactly as before. Then, by the language's policy:
 
 - `Defer`: a tree with an error returns the walker's own `defer:` error, the
-  same bytes as before (`tree::DEFER_ERRORS`, also for a parse COBOL's walker
-  stopped).
+  same bytes as before (`tree::DEFER_ERRORS`).
 - `Ascii`: an all-ASCII text with an error is parsed again as UTF-16 and that
   tree is handed back; a text with any character outside ASCII defers as under
   `Defer`.
@@ -829,7 +829,8 @@ reference's on every text: `objc` is on `All`. Its walker used to stop the
 UTF-8 parse of a file sure to hold an error (`tree::parse_stopping_in_error`)
 so that a deferring file cost little; under `All` that early stop is what
 `tree::parse` does anyway before the UTF-16 parse, so the walker calls
-`tree::parse` and the special entry keeps one caller, COBOL. Objective-C was
+`tree::parse` and the special entry kept one caller, COBOL (until COBOL moved
+to `All` too, and the entry went). Objective-C was
 opt-in until now (a quarter to a third of real files have an error, and each
 paid a native parse before the wasm one); it is routed by default in the same
 change.
@@ -1547,6 +1548,196 @@ the reference (medians of three passes, arms in turn, twice): devshell
 44.6 → 12.7 ms, disko 149 → 40.0 ms, flake-parts 57.9 → 14.5 ms,
 nixos-hardware 251 → 80.9 ms: 3.10 to 3.99 times the reference's speed. The
 full suite: 1,027 files passed and 5 skipped, 13,573 tests passed, 0 failed.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed, and none of 30 further runs
+on a busy machine failed; the kernel suites 31 files, 844 tests passed; the
+error-tree and function-pointer test files 330 tests passed.
+`kernel-parity.mjs --damage 1 --scramble 4` with one seed gives macOS's counts
+line for line on 23 repositories (two each of Solidity, Nix, COBOL, Erlang,
+Python, Java, Go, C, C++ and Pascal, three of Objective-C). The full suite:
+1,030 files passed and 2 skipped, 13,662 tests passed, 0 failed. Speed was not
+measured on Linux.
+
+## COBOL (policy `All`)
+
+tree-sitter-cobol's scanner answers its character questions (`iswspace`,
+`towlower`, `towupper`) from tables taken from the wasm runtime
+(`cg_wctype.h`), so its UTF-16 tree is the reference's on every text. COBOL
+has no branch of `tree-sitter.ts` of its own: every type list of
+`languages/cobol.ts` is empty, so a COBOL file is the file node, the
+`visitNode` hook and the generic walk over named children (no kind of the
+grammar is one the dispatch ladder names: `assignment_expression`,
+`function_signature`, `export_statement`, `impl_item` and the instantiation
+kinds are none of its symbols), and nothing in the hook tests
+`hasError`. The walker's parse used to stop as soon as it was sure to hold an
+error (`tree::parse_stopping_in_error`), and it now takes `tree::parse`, whose
+UTF-8 parse stops the same way under `All`. The text both arms parse is
+`preParse`'s (the free-format shift by 7 columns with `CGWIDE`, the periods
+of single-line SQL includes), applied on the TypeScript side; no COBOL result
+reads the text as written. The work was the walker read against the hook and
+`createNode`, function by function, with one question: what does each step do
+with an `ERROR` node, an absent field, and a zero-width MISSING node, whose
+text is empty.
+
+| Shape (in a tree with an error) | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse | warns `parse produced no symbols (tree has errors)`; every node but the file is a symbol, a `COPY` import too | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| an `ERROR` child of the root, a program, a division, a paragraph's statements, an `IF` | recursed into like any node; a `COPY`, `EXEC`, `PERFORM`, `CALL`, `GO TO` or write inside it is read, from the open paragraph | `visitNode`, `collectRefs` | the same | none |
+| an `ERROR` entry in a run of data entries (working storage, a record) | skipped, not walked: `items[i]` is null for every kind but `data_description`, so a `COPY` inside it is never seen | `walkDataEntries` | the same | none |
+| a section or paragraph header inside an `ERROR` | no node; its statements stay with the open paragraph | `collectRefs` | the same | none |
+| a header without its period, or with JavaScript's spaces in it (U+FEFF, U+0085) | `trim()`, `/\.$/`, the first piece of `split(/\s+/)` | `headerName` | `js_trim`, `is_js_space` | none |
+| a data item named by a zero-width MISSING node, a `FILLER` in any case | `!item.name` and `/^FILLER$/i` (ASCII folding): no node, after the level has closed the open items | `walkDataEntries` | the same order | none |
+| a level number that is MISSING or not a number | `parseInt('')` is NaN, read as level 1 | `walkDataEntries` | `parse_int` gives `None`, read as 1 | none |
+| `PROGRAM-ID.` without a name, or a name that is only quotes and a period | the empty name is no module; the program's children are walked under the file | `programName`, `visitNode` | the same | none |
+| `COPY` without a book, `CALL ''`, `PERFORM` or `GO TO` without a target, a write without a target | an empty name: no node, no reference (`createNode`, `addRef`) | `handleCopy`, `collectRefs`, `emitWriteRefs` | the same | none |
+| an `EXEC` block that never reaches `END-EXEC`, or holds stray tokens | the CICS and SQL patterns over its text: ASCII `\b` and `/i`, JavaScript's `\s`, the first data item of a name for a target | `handleExec`, `derefSameFileValue` | the same patterns, an index of the first data item of each upper-cased name | none |
+| a free-format file whose first marker line is broken; a file with no marker | preParse decides on the text; both arms parse its output | `preParse` | the same text, handed over by the route point | none |
+| a character outside ASCII in a broken file | positions in UTF-16 columns | — | read through the translated offsets | none |
+
+Reading found no difference on clean trees: the port already spelled every
+pattern with JavaScript's classes (ASCII `\b` and `/i` folding as `[Xx]`
+classes, `\s` as JavaScript's spaces, `trim()` as `js_trim`, `parseInt` with
+its whitespace and sign), and its one hash container, the index of the first
+data item of each name, is only read by key. `derefSameFileValue` compares
+names upper-cased (`toUpperCase`, Rust's `to_uppercase`): a table of the
+runtime, so no test pins a name outside ASCII there.
+
+Shapes left deferring: none. No COBOL file defers for a parse error.
+
+Reference bugs met and kept: none new (the quirk list of
+`docs/design/cobol-kernel-port-checklist.md` stands; a broken entry of a data
+run hides a `COPY` written inside it, on both sides).
+
+### Results for COBOL
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Parity, real code** (`kernel-parity.mjs --lang cobol`, then the
+emission-order check over the same files), files read from a clean tree /
+from a tree with an error: CardDemo 105 / 1, cics-genapp 33 / 11, CobolCraft
+201 / 67 (GnuCOBOL free format and its code-generation templates), proleap's
+NIST and dialect corpus 441 / 388, mapa's parser test corpus (CICS, SQL,
+DL/I) 172 / 183, koopa's parser test corpus 229 / 287, dbb-zappbuild 6 / 7,
+beg-cobol 51 / 67 (free format), cobol-check 56 / 22, cobol-unit-test 16 / 11,
+COBOL-Roguelike 14 / 29, cobol-programming-course 13 / 19, gnucobol 3 / 7:
+2,439 files (`.CBL` and `.CPY` among them), 1,093 read from a tree with an
+error, none deferred, 0 differences, 0 kernel failures, in either compare.
+
+**Parity, damaged and scrambled code** (the thirteen repositories):
+`--damage 3` with seeds 101, 202 and 505, 21,951 damaged texts (29,268
+compares with the files as written, 19,328 of them on a tree with an error);
+`--scramble 25` with seeds 303 and 404, 121,950 scrambled texts (126,828
+compares with the files as written, 121,864 of them on a tree with an
+error); 0 differences, 0 kernel failures, 0 timeouts, no hang. Random-token
+and hand-built texts (fixed and free format, copybooks, `EXEC` blocks,
+characters outside ASCII and the spaces JavaScript and Rust disagree on,
+names that upper-case into ASCII such as `ſ`, `ı`, `ß`), 61,081 of them over
+two seeds, each tree compared with the wasm tree of the preParsed text: every
+tree equal, 0 differences, 0 failures, 0 deferrals. The crash check (the
+COBOL walker fed cut and damaged COBOL, Python, Pascal and C files through
+`extractFile`): 9,837 cases, 0 crashes, 0 errors that were neither `defer:`
+nor `timeout:`.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build in
+the default environment (where the previous build did not route COBOL and
+this one does), and with `CODEGRAPH_KERNEL=0`: one repository per kernel
+language, four CFML repositories, the test fixtures and the COBOL
+repositories above, 44 of 44 graphs identical each way. The emission-order
+check with every language routed over one repository per language: per
+language the same deferrals as the previous build, but for COBOL (CardDemo's
+one file with an error read, where it deferred), and no difference but the
+one fmt file both builds show.
+
+**Speed** (whole-folder extraction on the engine's path, medians of five
+interleaved rounds; the machine was shared with macOS's media analysis):
+
+- Routed against the reference, this build's kernel arm / the reference /
+  the previous build's kernel arm (which deferred every file with an error),
+  in ms: mapa 103 / 234 / 228, cobol-check 17 / 45 / 40, cobol-unit-test
+  33 / 127 / 132, COBOL-Roguelike 15 / 49 / 47, cobol-programming-course
+  25 / 92 / 101, beg-cobol 52 / 142 / 140, CardDemo 152 / 951 / 161,
+  CobolCraft 148 / 740 / 308, proleap 2,550 / 14,392 / 8,776, cics-genapp
+  39 / 167 / 116, koopa 3,102 / 18,250 / 11,142, dbb-zappbuild 18 / 82 / 75,
+  gnucobol 9 / 28 / 31: 2.26× to 6.26× the reference's speed. The five
+  repositories of small files that were 0.84× to 0.91× while a file with an
+  error deferred are 2.26× to 3.79×.
+- A file with an error is parsed twice natively (UTF-8, then UTF-16): 25% to
+  67% of the files of these repositories (1% of CardDemo's). Timed alone, its
+  UTF-8 parse is at most 45% to 63% of the kernel's time on those files (the
+  time to defer them under `Defer`, which parses to the end where `All` may
+  stop early): the cost is in the whole-folder times above, which are
+  2.26× to 6.26× the reference's.
+- Large broken files (three local errors each, two shapes, best of seven):
+  0.3 / 1.2 / 3.9 MB take 67 / 235 / 806 ms (paragraphs) and 47 / 180 /
+  594 ms (data items) on the kernel arm, against 296 / 689 / 2,443 ms and
+  380 / 1,307 / 4,358 ms for the reference: linear in the size.
+- Clean path against the previous build (no shared code moved; nine rounds):
+  gin 126.7 → 118.1 ms, gson 268.8 → 273.5 ms, within the noise.
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): the whole COBOL walker against `languages/cobol.ts`
+(programs, the procedure division's sections and paragraphs with their rebuilt
+extents, the data entries nested by level number, `COPY`, the three `EXEC`
+patterns and the lookup of a data item's `VALUE`, write references),
+`createNode`, `extract` and the dispatch ladder (the grammar's kinds were
+checked against every kind the generic extractor names: none reaches a row).
+No finding in the walker. Two findings elsewhere, both fixed before this pull
+request: the rewritten routing test had dropped its "routed by name"
+assertions and had none for the kill switch (it now asserts the kill switch
+alone and with every language named, the default route and the route by name,
+each for a clean and a broken file), and the document gave a wrong symbol
+count.
+
+The reviewer's own build and repositories the runs above did not use (the CICS
+banking sample, superbol-studio, openjensen, COBOL-katas, COBOL-Examples,
+cobol-samples, zopeneditor-sample, zECS, cobol-on-wheelchair: 357 files),
+macOS: random-token and hand-built texts (2,459 of them built from the
+reading: about 180 texts, each as written, broken at its end, at its start, as
+CRLF, behind characters outside ASCII and with a broken line put in at four
+places) 174,336, every tree equal to the wasm tree; `--damage 3`, two seeds,
+2,841 texts, 2,105 from a tree with an error; `--scramble 8`, two seeds, 6,426
+compares, 6,025 on a tree with an error; 0 differences and 0 deferred in all
+three. Whole-project graphs against the previous build in the default
+environment, one repository per language and the nine above: 35 of 35
+identical.
+
+The change was then put on the stack by the reviewer (the shared test file,
+the changelog, the policy table, the routing comment and the document merged
+keeping every language; the deep-nesting test's set emptied and the helper
+without a caller deleted, as said above; the walker, its fixtures and its
+parity test are the reviewed commit's, byte for byte). This change was checked
+as the fifth of seven changes stacked on main in the order they land (the
+small-stack test, the timing tests, Solidity, Nix, COBOL, Erlang, the
+parse-once change): each layer on its own tree, and the whole on the head of
+the stack. On this change's own tree, macOS: the build and the kernel build
+are clean; `cargo test --release` 96 passed; the kernel suites 32 files, 813
+tests passed. On the head of the stack, macOS: the regression gate (`npm run
+gate`) PASS (173 projects, 171 growth cases, `expected.json` unchanged); the
+full suite 1,030 files passed and 2 skipped, 13,672 tests passed, 0 failed.
+Speed on macOS, whole folders on the engine's path, the default route against
+the reference (medians of seven interleaved rounds, node counts equal):
+COBOL-Examples 41.4 → 11.5 ms, COBOL-katas 43.3 → 17.3 ms, the CICS banking
+sample 416 → 98.7 ms, cobol-on-wheelchair 12.0 → 3.2 ms, cobol-samples
+34.5 → 7.7 ms, superbol-studio 149 → 59.6 ms, zECS 97.9 → 20.8 ms,
+zopeneditor-sample 43.9 → 7.8 ms: 2.50 to 5.63 times the reference's speed
+(openjensen, the ninth, was not timed: one of its files is a link to a path
+outside the repository, which the timing tool does not skip).
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+844 tests passed; the error-tree test file and the four languages' own test
+files 9 files, 366 tests passed. COBOL against the reference in emission
+order: nine repositories with damage, 1,422 texts, 1,048 from a tree with an
+error, and 67,173 random-token and hand-built texts; 0 differences.
+`kernel-parity.mjs --damage 1 --scramble 4` with one seed gives macOS's counts
+line for line on all nine repositories. Speed there, the default route against
+the reference (medians of three passes, arms in turn, twice): the CICS banking
+sample 555 → 146 ms, COBOL-Examples 64.6 → 16.5 ms, COBOL-katas 59.6 → 22.6
+ms, cobol-on-wheelchair 16.6 → 4.5 ms, cobol-samples 43.2 → 10.7 ms,
+superbol-studio 204 → 82.0 ms, zECS 126 → 30.7 ms, zopeneditor-sample
+57.8 → 11.5 ms: 2.49 to 5.03 times the reference's speed. The full suite:
+1,027 files passed and 5 skipped, 13,573 tests passed, 0 failed.
 
 **Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
 kernel builds; `cargo test --release` 99 passed, and none of 30 further runs

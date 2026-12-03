@@ -26,6 +26,10 @@
  * 2g. Solidity (policy All): as Python.
  * 2h. Nix (policy All): the same, LF, CRLF and a text outside ASCII, and
  *    the parse warning of a file with no symbol.
+ * 2i. COBOL (policy All): broken programs, free-format files and copybooks
+ *    extract through the kernel without deferring and equal the reference in
+ *    full objects, in order, errors included, on the preParsed text both arms
+ *    parse; LF, CRLF and a text outside ASCII.
  * 3. A language on policy Defer still defers a broken file.
  * 4. Policy Ascii, set per thread through the test-support export, on
  *    languages that ship on All.
@@ -1022,6 +1026,162 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
     });
   });
 
+  describe('2i. COBOL reads its trees with errors natively', () => {
+    // Both arms parse the preParsed text (a free-format file shifted 7 columns, SQL include
+    // periods written in): the tree's state is asked of that text.
+    const pre = (source: string, filePath: string): string => EXTRACTORS.cobol!.preParse!(source, filePath);
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertCobolParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'cobol';
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('cobol', pre(source, filePath), 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'cobol');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'cobol');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = canon(viaKernel!);
+      const w = canon(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    for (const [name, minNodes] of [
+      ['broken-shapes.cbl', 15],
+      ['broken-free.cob', 9],
+      ['broken-wide.cbl', 7],
+      ['BROKEN-COPY.CPY', 8],
+      ['broken-proc.cpy', 4],
+    ] as const) {
+      it(`${name}, LF and CRLF`, () => {
+        assertCobolParity(`app/${name}`, read(name), 'E', minNodes);
+        assertCobolParity(`app/crlf-${name}`, crlf(read(name)), 'E', minNodes);
+      });
+    }
+
+    /** A fixed-format program around `body` (procedure division) and `data` (working storage). */
+    const program = (body: string[], data: string[] = []): string =>
+      [
+        '       IDENTIFICATION DIVISION.',
+        '       PROGRAM-ID. SHAPE.',
+        '       DATA DIVISION.',
+        '       WORKING-STORAGE SECTION.',
+        ...data,
+        '       PROCEDURE DIVISION.',
+        ...body,
+        '',
+      ].join('\n');
+    // One shape per text (kernel-error-trees.md, COBOL's table).
+    const SHAPES: Record<string, string> = {
+      'an ERROR child of a paragraph: walked, its calls the paragraph\'s': program([
+        '       MAIN.',
+        '           MOVE MOVE MOVE.',
+        "           CALL 'AFTER'.",
+        '           STOP RUN.',
+      ]),
+      'an ERROR entry of working storage: skipped, a COPY inside it never seen': program(
+        ['       MAIN.', '           STOP RUN.'],
+        ['       01  WS-A                PIC X.', '           ))) COPY NOTSEEN.', '       01  WS-B                PIC X.']
+      ),
+      'data items without a name, a VALUE without a literal, an 88 without a name': program(
+        ['       MAIN.', "           EXEC CICS LINK PROGRAM(WS-P) END-EXEC", '           STOP RUN.'],
+        [
+          '       01  WS-G.',
+          '           05                  PIC X.',
+          '           05 WS-P             PIC X(8) VALUE.',
+          '              88               VALUE "Y".',
+          "       01  WS-P                PIC X(8) VALUE 'LATER'.",
+        ]
+      ),
+      'a group item whose level runs into an error': program(
+        ['       MAIN.', '           MOVE 1 TO WS-B1.', '           STOP RUN.', '           MOVE MOVE MOVE.'],
+        ['       01  WS-B.', '           05 WS-B1            PIC ((9.', '           05 WS-B2            PIC 9.', '       77  WS-C                PIC 9.']
+      ),
+      'PROGRAM-ID without a name': '       IDENTIFICATION DIVISION.\n       PROGRAM-ID.\n       PROCEDURE DIVISION.\n       MAIN.\n           CALL \'X\'.\n',
+      'COPY without a book, COPY of a quote': program(['       MAIN.', '           COPY .', "           COPY ''.", '           COPY "B".', '           STOP RUN.', '           MOVE MOVE MOVE.']),
+      'PERFORM without a label, THRU without its end': program([
+        '       MAIN.',
+        '           PERFORM THRU EXIT-P.',
+        '           PERFORM MAIN THRU.',
+        '           PERFORM.',
+        '           STOP RUN.',
+        '       EXIT-P.',
+        '           EXIT.',
+      ]),
+      'CALL of an empty string, CALL whose USING never ends': program([
+        '       MAIN.',
+        "           CALL ''.",
+        "           CALL ' '.",
+        "           CALL 'X' USING",
+        '           STOP RUN.',
+        '           MOVE MOVE MOVE.',
+      ]),
+      'GO TO without a target, writes without a target': program([
+        '       MAIN.',
+        '           GO TO.',
+        '           MOVE 1 TO.',
+        '           ADD 1 TO WS-A GIVING.',
+        '           SUBTRACT 1 FROM.',
+        '           COMPUTE = 1.',
+        '           STOP RUN.',
+      ]),
+      'EXEC blocks that never reach END-EXEC': program([
+        '       MAIN.',
+        "           EXEC CICS RETURN TRANSID('ab1')",
+        '           STOP RUN.',
+        '       LAST.',
+        '           EXEC SQL INCLUDE SQLCA',
+      ]),
+      'a paragraph header and a section header without their period': program([
+        '       MAIN',
+        "           CALL 'IN-MAIN'.",
+        '       SEC SECTION',
+        '       P1.',
+        "           CALL 'IN-P1'.",
+      ]),
+      'a free-format file with an error before its first marker': '01 ((\nIDENTIFICATION DIVISION.\nPROGRAM-ID. FREE.\nPROCEDURE DIVISION.\nMAIN.\n    CALL "F".\n',
+      'a file with no marker at all (neither free nor fixed)': 'MAIN.\n    CALL "F".\n    MOVE MOVE.\n',
+      'nothing but an error (no symbol: the parse warning)': '$$$ ( ( (\n',
+      'a stray character outside ASCII and JavaScript\'s spaces in an EXEC block': program(
+        [
+          '       MAIN.',
+          '           MOVE 1 TO WS-É 漢 ((.',
+          '           EXEC CICS LINK﻿PROGRAM(WS-P) END-EXEC',
+          '           EXEC CICS LINK\u0085PROGRAM(WS-P) END-EXEC',
+          '           EXEC SQL INCLUDE﻿MEMBER END-EXEC',
+          '           STOP RUN.',
+        ],
+        ["       01  WS-É                PIC X VALUE 'É'.", "       01  WS-P                PIC X(8)﻿VALUE﻿'P1'."]
+      ),
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertCobolParity('shape.cbl', text);
+        assertCobolParity('shape-crlf.cbl', crlf(text));
+      });
+    }
+
+    it('the parse warning of a file with no symbol is the reference\'s; an import is a symbol', () => {
+      const result = assertCobolParity('app/ONLY-ERRORS.cbl', '$$$ ( ( (\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'app/ONLY-ERRORS.cbl: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertCobolParity('app/COPY-ONLY.cpy', '           COPY BOOK1.\n           $$$ ( ( (\n').errors).toEqual([]);
+    });
+  });
+
   describe('3. a language on policy Defer still defers a broken file', () => {
     for (const language of Object.keys(SNIPPETS)) {
       it(language, () => {
@@ -1036,8 +1196,8 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
       });
     }
 
-    it('every language but python, java, go, c, cpp, objc, pascal, solidity and nix is on Defer', () => {
-      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all' };
+    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix and cobol is on Defer', () => {
+      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all' };
       const policies = Object.fromEntries(Object.keys(SNIPPETS).map((l) => [l, kernel.debugErrorTreePolicy(l)]));
       for (const [language, policy] of Object.entries(policies)) {
         expect(policy, language).toBe(shipped[language] ?? 'defer');

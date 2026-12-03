@@ -16,9 +16,26 @@
 //! point applies it, kernel/index.ts): a free-format file arrives shifted
 //! right by 7 columns with `CGWIDE ` on its first line, exactly the text the
 //! reference parses and reads its positions from. Positions are UTF-16 code
-//! units. A tree with an error defers to wasm (`parse_unless_in_error`: a
-//! parse that is sure to hold one stops early; a quarter to a half of real
-//! COBOL files have one).
+//! units. A tree with an error (a quarter to a half of real COBOL files have
+//! one) is read here too: `tree::parse` parses such a text again as UTF-16,
+//! the reference's own tree (policy `All`: the scanner answers its character
+//! questions from the wasm runtime's tables), and the walker reads it through
+//! the node wrapper's UTF-8 offsets (docs/design/kernel-error-trees.md).
+//!
+//! Read against the reference for trees with errors, step by step: an `ERROR`
+//! node is a named node no hook consumes, so it is walked like any other
+//! (the hook's recursion over named children, `collectRefs`' default
+//! branch); an `ERROR` entry of a data-entry run is skipped, not walked, on
+//! both sides (`items[i]` is null for every kind but `data_description`); a
+//! zero-width MISSING node has the empty text, which every reference test
+//! here takes as absent (`if (!name)`, `name ? … : null`, `addRef`'s
+//! `!referenceName`, `parseInt('')` NaN → level 1), and the walker tests the
+//! text, never only the node; every pattern over a node's text is spelled
+//! with JavaScript's classes (ASCII `\b` and `/i`, `\s`, `trim()`), which a
+//! clean tree needed already. The one thing a tree with an error adds is the
+//! reference's `parse_error` warning when no symbol survived
+//! (`tree::no_symbols_warning`: COBOL has no re-export imports, so the count
+//! is the nodes other than the file).
 //!
 //! Linear where the reference is not: `derefSameFileValue` scans every node
 //! extracted so far for each EXEC block that names its target through a data
@@ -242,7 +259,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(cobol) failed: {e}"))?;
-    let tree = crate::tree::parse_stopping_in_error(&mut parser, source, "cobol", crate::tree::DEFER_ERRORS)?;
+    let tree = crate::tree::parse(&mut parser, source, "cobol")?;
 
     let mut w = Walker {
         src: source,
@@ -294,8 +311,16 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     w.visit(&mut cursor);
     w.stack.pop();
 
+    // TreeSitterExtractor.extract's warning for a tree with an error that
+    // produced no symbol: every node but the file is one (COBOL has no
+    // re-export imports to discount).
+    let errors = if tree.root_node().has_error() && w.tables.node_count <= 1 {
+        w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else {
+        NONE_STR
+    };
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
+    let meta = build_meta(&w.tables, w.arena.len(), errors, duration_ms);
     Ok(EmitOut {
         meta,
         nodes: w.tables.nodes,

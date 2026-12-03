@@ -25,6 +25,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - ColdFusion (CFML) files are now read by the native engine by default, which indexes most CFML projects faster.
 - Python files with syntax errors are now read by the native engine as well, with the same results as before.
 - Nix files with syntax errors are now read by the native engine as well, with the same results as before.
+- COBOL files with syntax errors are now read by the native engine as well, with the same results as before.
 - Go files with syntax errors are now read by the native engine as well, with the same results as before.
 - Pascal files with syntax errors are now read by the native engine as well, with the same results as before.
 - Java files with syntax errors are now read by the native engine as well, with the same results as before.

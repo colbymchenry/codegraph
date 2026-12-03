@@ -40,8 +40,8 @@ export { decodeExtractBuffers } from './decode';
  * the language's error-tree policy lets the kernel parse the file again as
  * UTF-16, which builds the reference's own tree, and read that
  * (codegraph-kernel/src/tree.rs, docs/design/kernel-error-trees.md). Python,
- * Java, Go, C, Objective-C, Pascal, Solidity and Nix do so, and C++ for its
- * all-ASCII files; the rest still defer.
+ * Java, Go, C, Objective-C, Pascal, Solidity, Nix and COBOL do so, and C++
+ * for its all-ASCII files; the rest still defer.
  */
 const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   'typescript',
@@ -217,19 +217,27 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // preParse changed the file (signatureSourceFor). A `.dfm`/`.fmx` form never
   // reaches the walker (isDelphiForm).
   'pascal',
-  // Not 'cobol' (2026-12-01): the kernel has a COBOL walker at parity (0-diff
-  // on cics-genapp / CardDemo / CobolCraft / beg-cobol / proleap's NIST and
-  // dialect corpus), reachable with CODEGRAPH_KERNEL_LANGS=cobol or =all. A
-  // quarter to a half of real COBOL files have parse errors, and each pays a
-  // native parse before the wasm one. Extraction measured 3.66x/1.89x/1.40x/
-  // 1.16x of the reference on CardDemo/CobolCraft/proleap/cics-genapp but
-  // 0.95x on beg-cobol (57% of its files defer, each a small one whose error
-  // the parse recovers from, so the native parse runs to the end). The review
-  // measured twelve more: 3.55x to 1.26x on six, but 0.84x to 0.91x on five
-  // repositories of small files of which 28-67% defer (mapa, cobol-check,
-  // cobol-unit-test, COBOL-Roguelike, cobol-programming-course). It joins
-  // this set once the kernel extracts trees with errors itself, or the
-  // native parse of a deferring file stops early enough to cost less.
+  // COBOL: routed by default by the maintainer's decision (2026-12-02: the
+  // native engine is the default, not the TypeScript one), now that the
+  // kernel reads its files with parse errors itself (a quarter to a half of
+  // real COBOL files have one): it parses them again as UTF-16, the
+  // reference's own tree, at parity in emission order
+  // (docs/design/kernel-error-trees.md), so no COBOL file defers for a parse
+  // error. Not routed before (2026-12-01) because each such file paid a
+  // native parse before the wasm one: 0.95x of the reference on beg-cobol and
+  // 0.84x to 0.91x on five repositories of small files (mapa, cobol-check,
+  // cobol-unit-test, COBOL-Roguelike, cobol-programming-course).
+  // Measured after the change (2026-12-02, macOS, extraction of every COBOL
+  // file routed against the reference, medians of five interleaved rounds):
+  // 2.26x-6.26x the reference's speed on thirteen repositories, those five
+  // among them (mapa 2.26x, cobol-check 2.70x, cobol-unit-test 3.79x,
+  // COBOL-Roguelike 3.27x, cobol-programming-course 3.65x), beg-cobol 2.73x,
+  // CardDemo 6.26x, CobolCraft 5.00x, proleap 5.64x, cics-genapp 4.23x, koopa
+  // 5.88x, with every file that has an error parsed twice natively (UTF-8,
+  // then UTF-16).
+  // preParse (the free-format shift and the SQL include periods) rides the
+  // hoist: both arms parse and report positions in its output.
+  'cobol',
   // CFScript and CFQuery: routed by default by the maintainer's decision
   // (2026-12-02: the native engine is the default, not the TypeScript one).
   // One walker reads the parts of a CFML file the CFML extractor hands a
