@@ -64,6 +64,8 @@ mod objc;
 mod pascal;
 mod cobol;
 mod cfscript;
+#[cfg(test)]
+mod timing;
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
