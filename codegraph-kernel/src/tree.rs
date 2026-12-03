@@ -95,7 +95,7 @@ pub fn policy_for(language: &str) -> Policy {
         "nix" => Policy::Defer,        // no platform calls (All possible); walker not yet at parity on error trees
         "vbnet" => Policy::Defer,      // scanner asks the platform; walker not yet at parity on error trees
         "terraform" => Policy::Defer,  // scanner asks the platform; walker not yet at parity on error trees
-        "solidity" => Policy::Defer,   // no scanner (All possible); walker not yet at parity on error trees
+        "solidity" => Policy::All,     // no scanner; walker at parity on error trees
         "erlang" => Policy::Defer,     // no platform calls (All possible); walker not yet at parity on error trees
         "objc" => Policy::All,         // no platform calls; walker at parity on error trees
         "pascal" => Policy::All,       // no scanner; walker at parity on error trees

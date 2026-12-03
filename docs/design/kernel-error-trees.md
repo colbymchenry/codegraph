@@ -1,6 +1,6 @@
 # The native kernel reads a tree with errors itself
 
-**Status:** the mechanism is in every walker; Python, Java, Go, C, Objective-C and Pascal use it for
+**Status:** the mechanism is in every walker; Python, Java, Go, C, Objective-C, Pascal and Solidity use it for
 every file (policy `All`) and C++ for every all-ASCII file (policy `Ascii`);
 every other language still defers a tree with an error (policy `Defer`). This document is the design, the evidence, and the recipe for
 moving one more language over.
@@ -1217,6 +1217,175 @@ tests; the error-tree and function-pointer test files 223 tests.
 line for line for Pascal (two repositories) and, as before, for Python, Java,
 C, C++, Go and Objective-C. The full suite: 1,030 files passed and 2 skipped,
 13,555 tests passed, 0 failed. Speed was not measured on Linux.
+
+## Solidity (policy `All`)
+
+tree-sitter-solidity has no external scanner, so its UTF-16 tree is the
+reference's for every text. Solidity has no branch of its own that tests
+`hasError`, and its walker is the visitNode hook of `languages/solidity.ts`,
+the generic ladder, the generic `extractCall` and `extractInstantiation`, the
+`modifier_invocation` case of `extractDecoratorsFor` and the body walker. Read
+function by function against those (and against `tree-sitter-helpers.ts`;
+`function-ref.ts` has no Solidity rules), the walker had no difference on
+clean trees. What it lacked were the reference's paths that only a tree with
+an error could reach, each of which it deferred with an `unsupported` flag:
+they are ported, and the flag is gone.
+
+| Shape | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse | warns `parse produced no symbols (tree has errors)`; a pragma is no symbol, an import is one | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| an `ERROR` child of the source unit, a contract body, a function body, a call or a declaration | recursed into like any node | `visitNode`, `visitFunctionBody` | the same | none |
+| a contract, library or interface without a `name` field | the hook declines it; `extractClass` / `extractInterface` take it: the name by `extractName` (`<anonymous>` when nothing names it), a docstring, the class's visibility and modifier-invocation calls, then the body's children, or the node's own | hook, `dispatchNode` | deferred | ported. The grammar requires the field, so error recovery puts a MISSING identifier there instead: never met (see below) |
+| a declaration in a function body | no hook runs there: a named function or modifier is `extractFunction`'s (never a method), one named by nothing or by an empty MISSING identifier has its children walked, a contract or library is `extractClass`'s, an interface `extractInterface`'s, a struct or an enum mints nothing (neither has a `body` field) | `visitFunctionBody` | deferred | ported; never met (see below) |
+| a `variable_declaration` child of a state variable | the fallback all the same: the grammar has no `variable_declarator` | `extractField` | deferred | the fallback |
+| an ancestor or an import source found by `descendantsOfType` | the walk passes over a node ending at row 0, column 0 (its start point), with its subtree | hook, `extractImport` | every node | the same rule; only a zero-width node at the very start of the text ends there |
+| a heritage list that never closes, an ancestor that is a MISSING identifier | the last identifier, an empty name pushed as it is | hook | the same | none |
+| a modifier invocation named by a MISSING identifier, or led by a comment | no `calls` reference | `extractDecoratorsFor` | the same | none |
+| a call, an `emit`, a `revert` whose arguments never close; a member call without its property | `function` ?? the first named child; `property` ?? `field` ?? the second named child | `extractCall` | the same | none |
+| an import without a source, or with an empty one | the hook declines it: nothing | `extractImport` | the same | none |
+| a `new` or call options cut short | `type` ?? `name` ?? the first named child | `extractInstantiation` | the same | none |
+| U+FEFF and U+0085 in a parenthesized callee | JavaScript's `\s` | `extractCall` | already JavaScript's | none |
+| the language newer than the grammar: file-level events, transient storage, `layout at`, named mapping parameters, `using … global`, Yul built-ins | `ERROR` nodes and loose tokens, walked as above | — | — | none |
+| a comment run before a declaration the body walker meets | the run of comment siblings, by `previousNamedSibling` | `getPrecedingDocstring` | the same sibling walk | none: carrying the run as the declaration walk does cost the clean path 2 to 7% (every node of every body), and the walk costs what the reference's does |
+| a character outside ASCII in a broken file | positions in UTF-16 columns | — | read through the translated offsets | none |
+
+Shapes left deferring: none. No Solidity file defers for a parse error.
+
+The ported structural paths were never met: the walker was built once with a
+line printed on each, and 152,364 texts, real, damaged, scrambled, random and
+compositional (declarations put in function bodies, contract bodies,
+modifiers, blocks, interfaces and structs, each cut or given a stray token),
+reached none of them; a second such build, which also printed every node a
+name of no text would have made, saw none in 77,610 texts. A census of the
+wasm trees of 11,198 real and compositional texts found no declaration inside a
+function body and no declaration without its `name`. Those paths are the
+reference's text, not a measured parity.
+
+Reference quirks kept, in those paths: a function named by an empty MISSING
+identifier is dropped with its body by the declaration walk, and walked into by
+the body walk; a contract with nothing to name it would be a class named
+`<anonymous>`.
+
+### Results for Solidity
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Parity, real code** (`kernel-parity.mjs --lang solidity`, then the
+emission-order check over the same files): the Solidity compiler's
+repository 7,209 files (942 with an error tree; its syntax tests alone 3,524
+and 687), slither 857 (29: its test data, file-level `using` and events,
+user-defined operators, `layout at`), v4-core 132 (10: named mapping
+parameters, `using … global`), forge-std 53 (1), solmate 59 (0), v3-core 69
+(0). Every file compared, none deferred, 0 differences, 0 kernel failures, in
+either compare.
+
+**Parity, damaged and scrambled code** (the six repositories, 8,379 files):
+`--damage 3` with seeds 101 and 202, 50,274 damaged texts, 26,332 on a tree
+with an error; `--scramble 6` with seeds 303 and 404, 100,548 scrambled texts,
+100,343 on a tree with an error; 0 differences, 0 kernel failures, 0
+timeouts, no hang. Random-token, hand-built and compositional texts (a
+Solidity profile of the keywords and punctuation, the characters no clean
+Solidity file holds — `#`, a backtick, `\`, `@`, U+FEFF, U+0085 — one text
+per doubt of the reading with its mutations, and 6,000 texts that put
+declarations where the grammar takes none), 155,168 over two seeds: every
+tree equal to the wasm tree, 0 differences, 0 failures, 0 deferrals. A
+deliberately broken build (Rust's whitespace in the parenthesized-callee
+pattern, the visibility trim and the event signature trim) gave 15
+differences on one seed's texts, all from the callee pattern: no text reached
+the other two. The crash check (the Solidity walker fed cut and damaged
+Solidity, Java, TypeScript, C++ and Python files through `extractFile`):
+10,899 cases, 0 crashes, 0 errors that were neither `defer:` nor `timeout:`.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build, both
+parsers, on one repository per kernel language, four CFML repositories, the
+test fixtures and the five Solidity repositories above: 36 of 36 graphs
+identical each way. The emission-order check with every language routed over
+one repository per language: 9,812 files, 0 differences, and per language the
+same deferrals as the previous build.
+
+**Speed** (interleaved medians of five rounds; the machine was NOT idle, load
+average 10 to 36 from other work, so these are noisy):
+
+- Clean path against the previous build: v3-core 18.2 → 17.8 ms, solmate
+  33.5 → 33.4 ms; the kernel alone (best of 25 passes over the folder, eleven
+  rounds, arms alternated) v3-core 19.1 → 19.1 ms, solmate 35.4 → 35.9 ms,
+  1,557 clean files of the compiler's semantic tests 115.7 → 113.0 ms.
+- Error files: the compiler's syntax tests (687 of 3,524 files with errors)
+  kernel arm 215 ms, reference 342 ms, the previous build's kernel arm (which
+  deferred the 687) 276 ms; the whole compiler repository (942 of 7,209)
+  527 ms, 903 ms and 660 ms; v4-core (10 of 132) 82 → 69 ms against the
+  previous kernel arm.
+- Large broken files (three local errors each, two shapes): 0.3 / 1.2 / 3.9 MB
+  take 68 / 261 / 614 ms (one contract of functions) and 61 / 264 / 757 ms
+  (many contracts) on the kernel arm, against 129 / 447 / 1,517 ms and
+  149 / 580 / 2,007 ms for the reference.
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): all of the Solidity walker against `languages/solidity.ts`
+(the hook, the name, signature and visibility helpers, the import hook), the
+dispatcher and the body walker branch by branch, and the generic function,
+method, class, interface, field, variable, type-alias, call, instantiation,
+import and decorator extractors as far as a Solidity node takes them. The
+grammar facts the reading relies on were checked in the grammar's own symbol
+table. No hash container, no regular expression and no case mapping is in the
+walker; every trim is JavaScript's. The review raised no finding. The generic
+class and interface paths and the body walker's declarations are ported by
+reading alone: neither the coding agent's instrumented builds (about 230,000
+texts) and its census of real trees, nor the reviewer's hand-built texts
+written to provoke them, produced a declaration inside a function body or a
+declaration without its name. They replace the walker's old answer to such a
+shape, which was to hand the whole file back.
+
+The reviewer's own build and repositories the runs above did not use
+(openzeppelin-contracts, solady, aave-v3-core, solhint, safe-smart-account),
+macOS: random-token and hand-built texts (88 of them written from the reading,
+each clean and broken) 83,870, every tree equal to the wasm tree; `--damage
+3`, two seeds, 8,179 texts, 3,393 from a tree with an error; `--scramble 8`,
+two seeds, 18,558 texts; 0 differences and 0 deferred in all three.
+Whole-project graphs against the previous build, one repository per language
+and the five above: 31 of 31 identical.
+
+The change was then put on main and on the timing-tests change by the reviewer
+(the shared test file, the changelog and the document merged keeping every
+language; the walker's two linear-time tests are the timing change's, with
+this change's one assertion that the broken comment run is read; the rest of
+the walker, its fixtures and its parity test are the reviewed commit's, byte
+for byte). This change was checked as the third of seven changes stacked on
+main in the order they land (the small-stack test, the timing tests, Solidity,
+Nix, COBOL, Erlang, the parse-once change): each layer on its own tree, and
+the whole on the head of the stack. On this change's own tree, macOS: the
+build and the kernel build are clean; `cargo test --release` 96 passed; the
+kernel suites 32 files, 761 tests passed. On the head of the stack, macOS: the
+regression gate (`npm run gate`) PASS (173 projects, 171 growth cases,
+`expected.json` unchanged); the full suite 1,030 files passed and 2 skipped,
+13,672 tests passed, 0 failed. Speed on macOS, whole folders on the engine's
+path, the default route against the reference (medians of seven interleaved
+rounds, node counts equal): aave-v3-core 78.6 → 34.7 ms,
+openzeppelin-contracts 275 → 152 ms, safe-smart-account 25.5 → 11.1 ms, solady
+664 → 320 ms, solhint 14.2 → 5.1 ms: 1.80 to 2.78 times the reference's speed.
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+844 tests passed; the error-tree test file and the four languages' own test
+files 9 files, 366 tests passed. Solidity against the reference in emission
+order: two repositories with damage, 645 texts, 229 from a tree with an error,
+and 21,932 random-token and hand-built texts; 0 differences.
+`kernel-parity.mjs --damage 1 --scramble 4` with one seed gives macOS's counts
+line for line on both repositories. Speed there, the default route against the
+reference (medians of three passes, arms in turn, twice): safe-smart-account
+40.2 → 17.8 ms, solhint 25.3 → 8.9 ms: 2.26 to 2.84 times the reference's
+speed. The full suite: 1,027 files passed and 5 skipped, 13,573 tests passed,
+0 failed.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed, and none of 30 further runs
+on a busy machine failed; the kernel suites 31 files, 844 tests passed; the
+error-tree and function-pointer test files 330 tests passed.
+`kernel-parity.mjs --damage 1 --scramble 4` with one seed gives macOS's counts
+line for line on 23 repositories (two each of Solidity, Nix, COBOL, Erlang,
+Python, Java, Go, C, C++ and Pascal, three of Objective-C). The full suite:
+1,030 files passed and 2 skipped, 13,662 tests passed, 0 failed. Speed was not
+measured on Linux.
 
 ## The recipe: moving one more language off `Defer`
 

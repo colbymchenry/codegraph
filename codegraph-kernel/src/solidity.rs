@@ -23,7 +23,21 @@
 //! (the `struct_expression` is an INSTANTIATION_KINDS member);
 //! `new T(...)` emits `calls "new T"` beside `instantiates T`; receivers
 //! `this`/`super`/`self`/`cls` are dropped. Positions in UTF-16 code units.
-//! Files with parse errors defer to wasm.
+//!
+//! A tree with an error is read here too (policy `All`: the grammar has no
+//! scanner, so its UTF-16 tree is the reference's). What only such a tree
+//! reaches: a contract, library or interface without a `name` field (the
+//! hook declines it; the generic extractClass / extractInterface take it),
+//! the body walker's structural branches (it runs no hook: a named function
+//! becomes a function, a contract a class, an interface an interface, a
+//! struct or enum nothing, since neither has a `body` field), and the
+//! reference's `parse_error` warning when no symbol survived. Node kinds
+//! the reference tests that this grammar's symbol table does not have
+//! (`variable_declarator`, `property_element`, `composite_literal`,
+//! `instance_expression`, `class_body`, `declaration_list`, `object`,
+//! `decorator`, `annotation`, `attribute`, `modifiers`, `user_type`, the
+//! other grammars' inheritance clauses) are left out; `debugTree`'s parity
+//! with the wasm tree and the grammar-parity suite hold the tables equal.
 
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
@@ -212,6 +226,46 @@ fn paren_conversion(s: &str) -> Option<&str> {
     }
 }
 
+/// web-tree-sitter's `node.descendantsOfType(kind)` (its C side,
+/// `ts_node_descendants_of_type_wasm`), handing each match to `f` in order
+/// until `f` returns false: a pre-order walk from `node` itself over the
+/// visible nodes, which passes over a node (and its subtree) whose end is at
+/// or before the walk's start point, row 0 column 0 by default. Only a
+/// zero-width node at the very start of the text ends there.
+fn descendants_of_kind<'t>(node: Node<'t>, kind: &str, mut f: impl FnMut(Node<'t>) -> bool) {
+    let mut cursor = node.walk();
+    let mut visited_children = false;
+    loop {
+        if !visited_children {
+            let d = cursor.node();
+            let end = d.end_position();
+            if end.row == 0 && end.column == 0 {
+                if !cursor.goto_next_sibling() {
+                    if !cursor.goto_parent() {
+                        return;
+                    }
+                    visited_children = true;
+                }
+                continue;
+            }
+            if d.kind() == kind && !f(d) {
+                return;
+            }
+            if cursor.goto_first_child() || cursor.goto_next_sibling() {
+                continue;
+            }
+            if !cursor.goto_parent() {
+                return;
+            }
+            visited_children = true;
+        } else if cursor.goto_next_sibling() {
+            visited_children = false;
+        } else if !cursor.goto_parent() {
+            return;
+        }
+    }
+}
+
 struct Scope {
     row: u32,
     kind: &'static str,
@@ -226,9 +280,6 @@ pub struct Walker<'t> {
     node_id_allocator: ids::NodeIdAllocator,
     tables: Tables,
     stack: Vec<Scope>,
-    /// A branch the reference reaches only on a tree the grammar cannot
-    /// produce cleanly was met: the file is handed to the wasm extractor.
-    unsupported: bool,
     /// Built on the first instantiation (see [`Punct`]).
     punct: Option<Punct>,
     /// The comment named children seen by the open child scans of
@@ -281,7 +332,6 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
         node_id_allocator: ids::NodeIdAllocator::default(),
         tables: Tables::default(),
         stack: Vec::new(),
-        unsupported: false,
         punct: None,
         comments: Vec::new(),
         doc_run: None,
@@ -326,12 +376,17 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
 
     // A nested chain whose names pass the arena budget (each level's callee
     // is the rest of the chain) is deferred by `stack::run_guarded`.
-    if w.unsupported {
-        return Err("defer: solidity shape outside the ported surface — wasm is canonical".to_string());
-    }
 
+    // TreeSitterExtractor.extract: a tree with an error that gave no symbol
+    // carries the reference's parse warning. Every node but the file node is
+    // a symbol; Solidity has no re-export imports to discount.
+    let errors = if tree.root_node().has_error() && w.tables.node_count <= 1 {
+        w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else {
+        NONE_STR
+    };
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
+    let meta = build_meta(&w.tables, w.arena.len(), errors, duration_ms);
     Ok(EmitOut {
         meta,
         nodes: w.tables.nodes,
@@ -673,12 +728,21 @@ impl<'t> Walker<'t> {
                 }
                 skip_children = true;
             }
-            // classTypes / interfaceTypes / structTypes / enumTypes: the hook
-            // consumes every one with a name (the grammar requires it), so
-            // the generic extractors are reached only on a broken tree.
-            "contract_declaration" | "library_declaration" | "interface_declaration"
-            | "struct_declaration" | "enum_declaration" => {
-                self.unsupported = true;
+            // classTypes, then interfaceTypes: the hook declined one without a
+            // `name` field (a tree with an error) and the generic extractor
+            // takes it.
+            "contract_declaration" | "library_declaration" => {
+                self.extract_class(cursor);
+                skip_children = true;
+            }
+            "interface_declaration" => {
+                self.extract_interface(cursor);
+                skip_children = true;
+            }
+            // structTypes / enumTypes: the hook consumes every one, so this
+            // is never reached; extractStruct / extractEnum would mint
+            // nothing (neither has a `body` field) and skip the children.
+            "struct_declaration" | "enum_declaration" => {
                 skip_children = true;
             }
             // methodTypes not in functionTypes.
@@ -703,13 +767,9 @@ impl<'t> Walker<'t> {
             "call_expression" | "emit_statement" | "revert_statement" | "modifier_invocation" => {
                 self.extract_call(node);
             }
-            _ if is_instantiation_kind(kind) => {
-                self.extract_instantiation(node);
-                if Self::anonymous_class_body(cursor) {
-                    self.unsupported = true;
-                    skip_children = true;
-                }
-            }
+            // (findAnonymousClassBody looks for `class_body` /
+            // `declaration_list`, kinds this grammar does not have.)
+            _ if is_instantiation_kind(kind) => self.extract_instantiation(node),
             _ => {}
         }
         if !skip_children {
@@ -811,31 +871,15 @@ impl<'t> Walker<'t> {
         true
     }
 
-    /// `descendantsOfType('identifier')`'s last element (pre-order; the node
-    /// itself included).
+    /// `descendantsOfType('identifier')`'s last element (see
+    /// [`descendants_of_kind`]).
     fn last_identifier(&self, node: Node<'t>) -> Option<Node<'t>> {
         let mut last = None;
-        let mut cursor = node.walk();
-        loop {
-            let n = cursor.node();
-            if n.kind() == "identifier" {
-                last = Some(n);
-            }
-            if cursor.goto_first_child() {
-                continue;
-            }
-            loop {
-                if cursor.node() == node {
-                    return last;
-                }
-                if cursor.goto_next_sibling() {
-                    break;
-                }
-                if !cursor.goto_parent() {
-                    return last;
-                }
-            }
-        }
+        descendants_of_kind(node, "identifier", |n| {
+            last = Some(n);
+            true
+        });
+        last
     }
 
     // --- extractFunction / extractMethod ----------------------------------
@@ -919,8 +963,8 @@ impl<'t> Walker<'t> {
 
     // --- extractField / extractVariable / extractTypeAlias ----------------
 
-    /// extractField: no variable_declarator / variable_declaration /
-    /// property_element children in this grammar, so the fallback branch —
+    /// extractField: no variable_declarator / property_element kinds in this
+    /// grammar, so the fallback branch —
     /// one `field` named by the `name` field, at the whole declaration. The
     /// initializer is never walked.
     fn extract_field(&mut self, cursor: &mut TreeCursor<'t>) {
@@ -928,20 +972,16 @@ impl<'t> Walker<'t> {
         let docstring = self.docstring(node);
         let visibility = self.visibility(node);
         let mut first_identifier: Option<Node<'t>> = None;
-        let mut declarators = false;
         self.for_each_named_child(cursor, |_, c| {
             let child = c.node();
-            match child.kind() {
-                "identifier" if first_identifier.is_none() => first_identifier = Some(child),
-                "variable_declarator" | "variable_declaration" | "property_element" => declarators = true,
-                _ => {}
+            if first_identifier.is_none() && child.kind() == "identifier" {
+                first_identifier = Some(child);
             }
         });
+        // A `variable_declaration` child would hold no `variable_declarator`
+        // (a kind this grammar does not have), so the reference takes this
+        // fallback whatever the children are.
         let name_node = node.child_by_field_name("name").or(first_identifier);
-        if declarators {
-            self.unsupported = true;
-            return;
-        }
         if let Some(name_node) = name_node {
             let name = self.text(name_node);
             self.create_node(
@@ -961,24 +1001,20 @@ impl<'t> Walker<'t> {
         let node = cursor.node();
         let kind = if node.kind() == "constant_variable_declaration" { "constant" } else { "variable" };
         let docstring = self.docstring(node);
+        // (The reference's `variable_declarator` case: a kind this grammar
+        // does not have.)
         self.for_each_named_child(cursor, |w, c| {
             let child = c.node();
-            match child.kind() {
-                "identifier" => {
-                    let name = w.text(child);
-                    if !name.is_empty() && name != "<anonymous>" {
-                        w.create_node(
-                            kind,
-                            name,
-                            child,
-                            Extra { docstring: docstring.clone(), is_exported: Some(false), ..Extra::default() },
-                        );
-                    }
+            if child.kind() == "identifier" {
+                let name = w.text(child);
+                if !name.is_empty() && name != "<anonymous>" {
+                    w.create_node(
+                        kind,
+                        name,
+                        child,
+                        Extra { docstring: docstring.clone(), is_exported: Some(false), ..Extra::default() },
+                    );
                 }
-                "variable_declarator" => {
-                    w.unsupported = true;
-                }
-                _ => {}
             }
         });
     }
@@ -1029,28 +1065,14 @@ impl<'t> Walker<'t> {
         self.push_ref(parent, &module, "imports", node);
     }
 
+    /// `descendantsOfType(kind)[0]` (see [`descendants_of_kind`]).
     fn first_descendant_of_kind(&self, node: Node<'t>, kind: &str) -> Option<Node<'t>> {
-        let mut cursor = node.walk();
-        loop {
-            let n = cursor.node();
-            if n.kind() == kind {
-                return Some(n);
-            }
-            if cursor.goto_first_child() {
-                continue;
-            }
-            loop {
-                if cursor.node() == node {
-                    return None;
-                }
-                if cursor.goto_next_sibling() {
-                    break;
-                }
-                if !cursor.goto_parent() {
-                    return None;
-                }
-            }
-        }
+        let mut first = None;
+        descendants_of_kind(node, kind, |n| {
+            first = Some(n);
+            false
+        });
+        first
     }
 
     // --- extractCall (tree-sitter.ts) — the generic path ------------------
@@ -1134,11 +1156,8 @@ impl<'t> Walker<'t> {
             Some(c) => c,
             None => return,
         };
-        if matches!(node.kind(), "composite_literal" | "instance_expression") {
-            // Go / Scala shapes; not in this grammar.
-            self.unsupported = true;
-            return;
-        }
+        // (The Go `composite_literal` and Scala `instance_expression`
+        // branches: kinds this grammar does not have.)
         // The constructor's text is `src[start..end]`; every search below is
         // a binary search in the file's punctuation index, never a scan of
         // that text, which on a nested call-option chain is the whole
@@ -1173,29 +1192,12 @@ impl<'t> Walker<'t> {
         }
     }
 
-    /// findAnonymousClassBody: a `class_body` / `declaration_list` child —
-    /// Java/C# only, never in this grammar. The cursor is on the node.
-    fn anonymous_class_body(cursor: &mut TreeCursor<'t>) -> bool {
-        let mut found = false;
-        if cursor.goto_first_child() {
-            loop {
-                let child = cursor.node();
-                if child.is_named() && matches!(child.kind(), "class_body" | "declaration_list") {
-                    found = true;
-                }
-                if !cursor.goto_next_sibling() {
-                    break;
-                }
-            }
-            cursor.goto_parent();
-        }
-        found
-    }
-
     // --- visitFunctionBody -------------------------------------------------
     // callTypes → extractCall (children still walked), INSTANTIATION_KINDS →
-    // extractInstantiation; every other branch of the body walker is gated to
-    // other languages or matches node kinds a function body cannot hold.
+    // extractInstantiation; then the structural branches, which only a tree
+    // with an error reaches (a body's statements hold no declaration): no
+    // hook runs here. Every other branch of the body walker is gated to other
+    // languages.
 
     /// The cursor is on the function; its `body` field, if any, is walked,
     /// and the cursor is left on the function.
@@ -1217,24 +1219,99 @@ impl<'t> Walker<'t> {
             "call_expression" | "emit_statement" | "revert_statement" | "modifier_invocation" => {
                 self.extract_call(node);
             }
-            _ if is_instantiation_kind(kind) => {
-                self.extract_instantiation(node);
-                if Self::anonymous_class_body(cursor) {
-                    self.unsupported = true;
+            // (No anonymous class body: see `visit`.)
+            _ if is_instantiation_kind(kind) => self.extract_instantiation(node),
+            // functionTypes: a named one is a function of its own (never a
+            // method: extractFunction asks nothing of the scope); one named
+            // by nothing or by an empty MISSING identifier falls through to
+            // the walk of its children, its modifier invocations as calls.
+            "function_definition" | "modifier_definition" => {
+                let name = self.extract_name(node);
+                if !name.is_empty() && name != "<anonymous>" {
+                    self.extract_function(cursor);
                     return;
                 }
             }
-            // functionTypes / class-like types inside a body: the grammar's
-            // statements hold none.
-            "function_definition" | "modifier_definition" | "contract_declaration"
-            | "library_declaration" | "interface_declaration" | "struct_declaration"
-            | "enum_declaration" => {
-                self.unsupported = true;
+            // classTypes (no classifyClassNode), then structTypes, enumTypes
+            // (extractStruct / extractEnum: no `body` field, so nothing), and
+            // interfaceTypes; each returns without the children walk.
+            "contract_declaration" | "library_declaration" => {
+                self.extract_class(cursor);
+                return;
+            }
+            "struct_declaration" | "enum_declaration" => return,
+            "interface_declaration" => {
+                self.extract_interface(cursor);
                 return;
             }
             _ => {}
         }
+        // No comment run is carried here: a declaration this walk meets (only
+        // in a tree with an error, and none was ever met) takes its docstring
+        // from `preceding_docstring`, the reference's own sibling walk, which
+        // costs what the reference's does. Carrying the run cost the clean
+        // path 2 to 7% on whole repositories, for every node of every body.
         self.for_each_named_child(cursor, |w, c| w.visit_body(c));
+    }
+
+    // --- extractClass / extractInterface (the generic extractors) ----------
+
+    /// extractClass for a contract or library the hook declined (no `name`
+    /// field), or one the body walker met: the name by extractName, a
+    /// docstring, visibility, no inheritance (extractInheritance knows none
+    /// of this grammar's kinds: its `inheritance_specifier` branch wants a
+    /// Swift `user_type`), the modifier-invocation calls of
+    /// extractDecoratorsFor, then the `body` field's named children, or the
+    /// node's own without one, visited with the class on the stack.
+    fn extract_class(&mut self, cursor: &mut TreeCursor<'t>) {
+        stack_guard!();
+        let node = cursor.node();
+        let body = node.child_by_field_name("body");
+        let name = self.extract_name(node);
+        let docstring = self.docstring(node);
+        let visibility = self.visibility(node);
+        let row = match self.create_node("class", &name, node, Extra { docstring, visibility, ..Extra::default() }) {
+            Some(r) => r,
+            None => return,
+        };
+        self.extract_modifier_calls(cursor, row);
+        self.stack.push(Scope { row, kind: "class", name });
+        self.visit_body_or_node(cursor, body);
+        self.stack.pop();
+    }
+
+    /// extractInterface: the name by extractName, a docstring (no
+    /// visibility, no decorators, no inheritance this grammar has), then the
+    /// `body` field's named children, or the node's own, with the interface
+    /// on the stack.
+    fn extract_interface(&mut self, cursor: &mut TreeCursor<'t>) {
+        stack_guard!();
+        let node = cursor.node();
+        let name = self.extract_name(node);
+        let docstring = self.docstring(node);
+        let row = match self.create_node("interface", &name, node, Extra { docstring, ..Extra::default() }) {
+            Some(r) => r,
+            None => return,
+        };
+        self.stack.push(Scope { row, kind: "interface", name });
+        let body = node.child_by_field_name("body");
+        self.visit_body_or_node(cursor, body);
+        self.stack.pop();
+    }
+
+    /// `visitNode` on each named child of `body`, a child of the cursor's
+    /// node, or of the node itself when there is none. The cursor is left on
+    /// the node.
+    fn visit_body_or_node(&mut self, cursor: &mut TreeCursor<'t>, body: Option<Node<'t>>) {
+        match body {
+            Some(body) => {
+                if Self::goto_child(cursor, body) {
+                    self.visit_children(cursor);
+                    cursor.goto_parent();
+                }
+            }
+            None => self.visit_children(cursor),
+        }
     }
 }
 
@@ -1311,7 +1388,8 @@ mod tests {
     /// declaration, so this runs that check over the run shapes (file level,
     /// contract and struct members, runs cut by a non-comment, block and line
     /// comments, a comment inside a declaration, CRLF) and the parity
-    /// fixtures.
+    /// fixtures, the two with errors among them (read through the UTF-16
+    /// tree, whose runs hold `ERROR` siblings).
     #[test]
     fn carried_comment_runs_agree_with_the_sibling_walk() {
         let shapes = "// a\n/// b\nfunction f() pure {}\n// c\nuint constant K = 1;\n/** d */ type T is uint;\n\
@@ -1323,6 +1401,8 @@ mod tests {
             include_str!("../../__tests__/fixtures/kernel-parity/torture.sol"),
             include_str!("../../__tests__/fixtures/kernel-parity/solidity-surrogate-cut.sol"),
             include_str!("../../__tests__/fixtures/kernel-parity/solidity-doc-run.sol"),
+            include_str!("../../__tests__/fixtures/kernel-parity/broken-shapes.sol"),
+            include_str!("../../__tests__/fixtures/kernel-parity/broken-wide.sol"),
         ];
         for src in [shapes, crlf.as_str()].into_iter().chain(fixtures) {
             assert!(extract("x.sol", src).is_ok());
@@ -1335,7 +1415,8 @@ mod tests {
     /// (verification round 3, finding 1). The carried run makes the walk
     /// linear: the whole run takes about what its parts take
     /// (`crate::timing`). Timed in release only, where the debug cross-check
-    /// of the old walk is compiled out.
+    /// of the old walk is compiled out. The same text broken at its end is now
+    /// read, not deferred (policy `All`).
     #[cfg(not(debug_assertions))]
     #[test]
     fn a_long_comment_run_walks_in_linear_time() {
@@ -1353,6 +1434,10 @@ mod tests {
                 assert!(out.is_ok(), "{:?}", out.err());
                 out
             };
+            // The same text broken at its end is read, not deferred (policy `All`).
+            let broken = format!("{})))\n", text(20_000));
+            let out = crate::stack::run_guarded(broken.len(), || extract("x.sol", &broken));
+            assert!(out.is_ok(), "{:?}", out.err());
             crate::timing::assert_linear(&format!("comment run (wrapped: {wrap})"), 20_000, text, walk);
         }
     }
