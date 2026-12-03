@@ -99,7 +99,7 @@ pub fn policy_for(language: &str) -> Policy {
         "erlang" => Policy::Defer,     // no platform calls (All possible); walker not yet at parity on error trees
         "objc" => Policy::All,         // no platform calls; walker at parity on error trees
         "pascal" => Policy::All,       // no scanner; walker at parity on error trees
-        "cobol" => Policy::Defer,      // wasm's tables (All possible); walker not yet at parity on error trees
+        "cobol" => Policy::All,        // wasm's tables; walker at parity on error trees
         "cfscript" => Policy::Defer,   // wasm's tables (All possible); walker not yet at parity on error trees
         "cfquery" => Policy::Defer,    // wasm's tables (All possible); walker not yet at parity on error trees
         _ => Policy::Defer,
@@ -187,13 +187,6 @@ impl Tree {
 /// `language`'s policy.
 pub fn parse(parser: &mut Parser, source: &str, language: &str) -> Result<Tree, String> {
     parse_with(parser, source, policy_for(language), None)
-}
-
-/// [`parse`] for a walker whose UTF-8 parse stops as soon as it is sure to
-/// hold an error (`parse_budget::parse_unless_in_error`): a stopped parse
-/// defers with `stopped`, the walker's own message, under `Defer`.
-pub fn parse_stopping_in_error(parser: &mut Parser, source: &str, language: &str, stopped: &str) -> Result<Tree, String> {
-    parse_with(parser, source, policy_for(language), Some(stopped))
 }
 
 /// The UTF-8 tree whatever it holds: `parse_budget::parse` and nothing else

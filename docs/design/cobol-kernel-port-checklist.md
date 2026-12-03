@@ -1,9 +1,13 @@
 # COBOL kernel port — the bug-for-bug checklist
 
-**Status: PORTED, NOT ROUTED BY DEFAULT (Rust-port milestone 1, 2026-12-01)** —
-walker `codegraph-kernel/src/cobol.rs`, at parity on every gate (§Results).
-`cobol` is not in `DEFAULT_ROUTED`; `CODEGRAPH_KERNEL_LANGS=cobol` (or `all`)
-routes it (§Routing). This doc stays the quirk reference for the walker.
+**Status: PORTED (Rust-port milestone 1, 2026-12-01), ROUTED BY DEFAULT and
+reading trees with errors itself (2026-12-02)** — walker
+`codegraph-kernel/src/cobol.rs`, at parity on every gate (§Results). Since
+2026-12-02 `cobol` is on error-tree policy `All` (a file with a parse error is
+parsed again as UTF-16, the reference's own tree, and read natively: no COBOL
+file defers for a parse error; `docs/design/kernel-error-trees.md`, COBOL)
+and in `DEFAULT_ROUTED`. §Routing below is the 2026-12-01 decision, kept for
+its numbers. This doc stays the quirk reference for the walker.
 
 Survey basis: every TS-side branch a COBOL file exercises, with file:line
 anchors as of base **`0abcff93`** (main after the Objective-C port). Every
@@ -132,7 +136,9 @@ walker skeleton: file node, hook, one cursor for the walk).
    `parse_budget::parse_unless_in_error` (as objc.rs does): the parse ends
    once tree-sitter reports every version in error. COBOL's recovery usually
    keeps a version outside the error, so most deferring files still parse to
-   the end (§Routing).
+   the end (§Routing). (Since 2026-12-02 the walker takes `tree::parse` on
+   policy `All`: the same early-stopping UTF-8 parse, then a UTF-16 parse of a
+   file with an error, which it reads instead of deferring.)
 6. **Regexes.** The reference's four patterns are non-unicode JS regexes
    with `i`: case folds ASCII only, `\b` is ASCII, `\s` is JS whitespace.
    Ported with explicit `[Xx]` classes (the regex crate's `(?i)` folds U+212A
@@ -280,7 +286,14 @@ preprocessor test inputs plus NIST programs.
 - The quirk list above (paragraph scopes, first-match dereference, COPY
   inside statements unseen).
 
-## Routing (2026-12-01)
+## Routing (2026-12-01; superseded 2026-12-02)
+
+Superseded: the kernel now extracts trees with errors itself, the first of
+the two changes named at the end of this section, and `cobol` is in
+`DEFAULT_ROUTED` by the maintainer's decision (the native engine is the
+default); the measurement after it is in `src/extraction/kernel/index.ts` and
+`docs/design/kernel-error-trees.md` (COBOL). The rest of this section is the
+decision as it was.
 
 The walker lands, at parity, and `cobol` is **not** in `DEFAULT_ROUTED`
 (`src/extraction/kernel/index.ts`): a default index extracts COBOL on the

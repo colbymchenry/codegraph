@@ -29,8 +29,8 @@
  *    column 72); both arms parse and report positions in that text.
  *
  * CRLF variants are derived in memory so no checkout can normalize them away.
- * COBOL is not routed by default (src/extraction/kernel/index.ts says why), so
- * every case routes it by name. The full-repo sweep lives in
+ * COBOL is routed by default (2026-12-02); every case still routes it by name,
+ * so each runs the kernel whatever the environment. The full-repo sweep lives in
  * scripts/kernel-parity.mjs; this suite keeps the invariant in `npm test`.
  * Skips when no kernel binary is staged; CODEGRAPH_KERNEL_EXPECT=1 turns that
  * into a failure (kernel-scaffold.test.ts).
@@ -222,7 +222,7 @@ describe.skipIf(!kernelBuilt)('kernel COBOL extraction parity', () => {
     });
     it(`micro (crlf): ${m.name}`, () => {
       // The CRLF form of the period-less include has a parse error on both
-      // arms; the kernel then defers and the result is the reference's.
+      // arms; the kernel reads that tree too and the result is the reference's.
       const source = crlf(m.source);
       process.env.CODEGRAPH_KERNEL_LANGS = 'cobol';
       const routed = canon(extractFromSource(`micro/${m.name}.cbl`, source, 'cobol'));
@@ -235,8 +235,9 @@ describe.skipIf(!kernelBuilt)('kernel COBOL extraction parity', () => {
   // the native build (grammars/cobol/cg_wctype.h). These characters are
   // where a native C library answers differently (MSVC's C locale counts
   // U+00A0 as a space and lowercases A-Z only; a 16-bit wint_t truncates
-  // U+10020 to a space). Each case must reach the same result, and the
-  // kernel must defer exactly when the wasm grammar's tree has an error.
+  // U+10020 to a space). Each case must reach the same result; the kernel's
+  // tree is in error exactly when the wasm grammar's is, and the kernel reads
+  // it either way (policy All: a tree with an error is parsed again as UTF-16).
   const SCANNER_CASES: Array<[string, string]> = [
     ['U+00A0 between words', '           MOVE 1 TO WS-A.'],
     ['U+202F after a word', '           MOVE 1 TO WS-A .'],
@@ -254,11 +255,18 @@ describe.skipIf(!kernelBuilt)('kernel COBOL extraction parity', () => {
       const tree = getParser('cobol')!.parse(pre)!;
       const wasmHasError = tree.rootNode.hasError;
       tree.delete();
+      const kernel = getKernel() as unknown as { debugTree(l: string, c: string, e: string, b?: number): string };
+      expect(kernel.debugTree('cobol', pre, 'utf8', 10_000)[0], 'the kernel\'s tree is in error exactly when the wasm tree is').toBe(
+        wasmHasError ? 'E' : 'C'
+      );
       process.env.CODEGRAPH_KERNEL_LANGS = 'cobol';
       const viaKernel = tryKernelExtract(`micro/${name}.cbl`, source, 'cobol');
-      expect(viaKernel === null, 'the kernel defers exactly when the wasm tree has an error').toBe(wasmHasError);
+      expect(viaKernel, 'the kernel reads it, broken or not').not.toBeNull();
+      const reference = canon(viaReference(`micro/${name}.cbl`, source));
+      expect(canon(viaKernel!)).toEqual(reference);
+      process.env.CODEGRAPH_KERNEL_LANGS = 'cobol';
       const routed = canon(extractFromSource(`micro/${name}.cbl`, source, 'cobol'));
-      expect(routed).toEqual(canon(viaReference(`micro/${name}.cbl`, source)));
+      expect(routed).toEqual(reference);
     });
   }
 
@@ -302,12 +310,13 @@ describe.skipIf(!kernelBuilt)('kernel COBOL extraction parity', () => {
     db.close();
   });
 
-  // The routing decision (2026-12-01): the walker is at parity but COBOL is
-  // not routed by default, because a file with parse errors pays a native
-  // parse before the wasm one, and on a repository where most files have one
-  // that costs more than the walk saves (kernel/index.ts has the numbers).
-  // CODEGRAPH_KERNEL_LANGS=cobol routes it, and the result is the same.
-  it('is not routed by default; CODEGRAPH_KERNEL_LANGS=cobol routes it to the same result', () => {
+  // The routing decision (2026-12-02): COBOL is routed by default, now that
+  // the kernel reads a file with parse errors itself (kernel/index.ts has the
+  // numbers). With no variable set the kernel extracts it, a clean file and a
+  // broken one alike, and the result is the reference's; CODEGRAPH_KERNEL=0
+  // still sends it to the reference, even with CODEGRAPH_KERNEL_LANGS=all;
+  // routing it by name is the same as the default.
+  it('is routed by default: the default route gives the reference result, broken or not, and CODEGRAPH_KERNEL=0 is the reference', () => {
     const kernel = getKernel();
     expect(kernel).not.toBeNull();
     const calls: string[] = [];
@@ -317,37 +326,53 @@ describe.skipIf(!kernelBuilt)('kernel COBOL extraction parity', () => {
       return extractFile(filePath, content, language, budget);
     }) as typeof kernel.extractFile;
     try {
-      const source = read('torture.cbl');
-      const reference = canon(viaReference('fixtures/torture.cbl', source));
-      expect(reference.nodes.length).toBeGreaterThanOrEqual(35);
+      // A clean file, and one whose tree has an error.
+      const broken = program(['       MAIN.', '           MOVE MOVE MOVE.', '           STOP RUN.']);
+      for (const [file, source, minNodes] of [
+        ['fixtures/torture.cbl', read('torture.cbl'), 35],
+        ['src/BROKEN.cbl', broken, 2],
+      ] as const) {
+        const reference = canon(viaReference(file, source));
+        expect(reference.nodes.length, file).toBeGreaterThanOrEqual(minNodes);
 
-      // A clean environment: the reference path, and the kernel is never called.
-      delete process.env.CODEGRAPH_KERNEL;
-      delete process.env.CODEGRAPH_KERNEL_LANGS;
-      expect(kernelRoutes('cobol')).toBe(false);
-      expect(kernelRoutes('java')).toBe(true);
-      calls.length = 0;
-      expect(canon(extractFromSource('fixtures/torture.cbl', source, 'cobol'))).toEqual(reference);
-      expect(tryKernelExtractRaw('fixtures/torture.cbl', source, 'cobol')).toBeNull();
-      expect(calls).toEqual([]);
+        // The kill switch: the reference path, and the kernel is never called ...
+        process.env.CODEGRAPH_KERNEL = '0';
+        delete process.env.CODEGRAPH_KERNEL_LANGS;
+        expect(kernelRoutes('cobol'), file).toBe(false);
+        calls.length = 0;
+        expect(canon(extractFromSource(file, source, 'cobol')), file).toEqual(reference);
+        expect(calls, `${file}: no kernel call with CODEGRAPH_KERNEL=0`).toEqual([]);
+        // ... with every language named as well.
+        process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+        expect(kernelRoutes('cobol'), file).toBe(false);
+        expect(canon(extractFromSource(file, source, 'cobol')), file).toEqual(reference);
+        expect(calls, `${file}: no kernel call with CODEGRAPH_KERNEL=0 and CODEGRAPH_KERNEL_LANGS=all`).toEqual([]);
 
-      // Routed by name: the same file comes back from the kernel, unchanged.
-      process.env.CODEGRAPH_KERNEL_LANGS = 'cobol';
-      expect(kernelRoutes('cobol')).toBe(true);
-      calls.length = 0;
-      expect(canon(extractFromSource('fixtures/torture.cbl', source, 'cobol'))).toEqual(reference);
-      expect(calls).toEqual(['cobol']);
-      expect(tryKernelExtractRaw('fixtures/torture.cbl', source, 'cobol')).not.toBeNull();
+        // A clean environment: the kernel extracts it, to the reference's result.
+        delete process.env.CODEGRAPH_KERNEL;
+        delete process.env.CODEGRAPH_KERNEL_LANGS;
+        expect(kernelRoutes('cobol')).toBe(true);
+        expect(kernelRoutes('java')).toBe(true);
+        calls.length = 0;
+        expect(canon(extractFromSource(file, source, 'cobol')), file).toEqual(reference);
+        expect(calls, file).toEqual(['cobol']);
+        expect(tryKernelExtractRaw(file, source, 'cobol'), file).not.toBeNull();
+
+        // Routed by name: the same.
+        process.env.CODEGRAPH_KERNEL_LANGS = 'cobol';
+        expect(kernelRoutes('cobol')).toBe(true);
+        calls.length = 0;
+        expect(canon(extractFromSource(file, source, 'cobol')), file).toEqual(reference);
+        expect(calls, file).toEqual(['cobol']);
+      }
     } finally {
       kernel!.extractFile = extractFile;
     }
   });
 
-  it('files with parse errors defer to the wasm extractor (recovery is encoding-dependent)', () => {
+  it('files with parse errors are read by the kernel, as the reference reads them (the UTF-16 tree)', () => {
     const broken = program(['       MAIN.', '           MOVE MOVE MOVE.', '           STOP RUN.']);
-    process.env.CODEGRAPH_KERNEL_LANGS = 'cobol';
-    expect(tryKernelExtract('src/BROKEN.cbl', broken, 'cobol')).toBeNull();
-    const viaWasm = viaReference('src/BROKEN.cbl', broken);
+    const viaWasm = assertParity('src/BROKEN.cbl', broken, 2);
     expect(viaWasm.nodes.some((n) => n.kind === 'file')).toBe(true);
   });
 });
