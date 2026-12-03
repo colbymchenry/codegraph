@@ -18,9 +18,10 @@
  *   against kernel off, with the kernel calls counted so a kernel that defers
  *   every part cannot pass;
  * - the defer pin, the one-slot defer memo across the parts of one file, the
- *   parse worker's fast path stepping aside for `.cfs`, the routing (not by
- *   default, the same result when opted in), and an indexed project (the
- *   worker path);
+ *   parse worker's fast path stepping aside for `.cfs`, the routing (by
+ *   default, to the reference's result; CODEGRAPH_KERNEL=0 sends every part to
+ *   the reference), and an indexed project on the default route (the worker
+ *   path);
  * - the two faults the grammar fix closed (docs/grammars/tree-sitter-cfml.md),
  *   on the kernel arm: a `queryExecute` with no double quote after it, which
  *   never finished parsing, and a `<cfquery>` body holding a CFML tag, which
@@ -28,8 +29,10 @@
  *   process under a deadline: a regression is a native parse that never
  *   returns or an abort, neither of which this worker could survive.
  *
- * cfscript and cfquery are not routed by default (src/extraction/kernel/
- * index.ts says why), so every case routes them by name. The full-repo sweeps
+ * cfscript and cfquery are routed by default (2026-12-02: src/extraction/
+ * kernel/index.ts). The routing pin and the indexed project take the default
+ * route; the other cases still name both languages, so they reach the kernel
+ * whatever the default set holds. The full-repo sweeps
  * live in scripts/kernel-parity.mjs (fw1 / coldbox / Preside / cfwheels /
  * farcry for the §5 gate). Skips when no kernel binary is staged;
  * CODEGRAPH_KERNEL_EXPECT=1 turns that into a failure (kernel-scaffold).
@@ -75,7 +78,10 @@ function canon(result: ExtractionResult): { nodes: string[]; edges: string[]; re
 const ENV_KEYS = ['CODEGRAPH_KERNEL', 'CODEGRAPH_KERNEL_LANGS'] as const;
 let savedEnv: Record<string, string | undefined>;
 
-/** Not routed by default: every case that wants the kernel names both languages. */
+/**
+ * Routed by name, for the cases that are about the walker rather than the
+ * routing: they reach the kernel whatever the default set holds.
+ */
 const OPT_IN = 'cfscript,cfquery';
 
 /**
@@ -420,40 +426,71 @@ describe.skipIf(!kernelBuilt)('kernel CFML (cfscript / cfquery) extraction parit
     expect(kernelRoutes('cfml' as never)).toBe(false);
   });
 
-  // The routing decision (2026-12-01): the walker is at parity but cfscript
-  // and cfquery are not routed by default, because a part with parse errors
-  // pays a native parse before the wasm one, and on some real repositories
-  // that costs more than the walk saves (kernel/index.ts has the numbers).
-  // CODEGRAPH_KERNEL_LANGS=cfscript,cfquery routes them, to the same result.
-  it('is not routed by default; CODEGRAPH_KERNEL_LANGS=cfscript,cfquery routes it to the same result', () => {
-    for (const name of ['torture-template.cfm', 'torture.cfs']) {
+  // The routing decision (2026-12-02): cfscript and cfquery are routed by
+  // default, the native engine being the default and not the TypeScript one
+  // (kernel/index.ts). With no variable set the parts go to the kernel and the
+  // result is the reference's; CODEGRAPH_KERNEL=0 still sends every part to
+  // the reference, even with CODEGRAPH_KERNEL_LANGS=all; routing them by name
+  // is the same as the default.
+  it('is routed by default: the default route gives the reference result, and CODEGRAPH_KERNEL=0 is the reference', () => {
+    const languagesCalled: Record<string, string[]> = {};
+    // A tag file with a <cfscript> body and a <cfquery> body, a bare-script
+    // `.cfs`, a bare-script `.cfc`, and a tag-based component (three
+    // <cfscript> bodies and two <cfquery> bodies, one of each broken).
+    for (const name of ['torture-template.cfm', 'torture.cfs', 'torture.cfc', 'torture-tags.cfc']) {
       const source = read(name);
       countingKernelCalls((calls) => {
+        // The kill switch: the reference path, and the kernel is never called.
         process.env.CODEGRAPH_KERNEL = '0';
-        const reference = canon(extractFromSource(`fixtures/${name}`, source));
-        expect(reference.nodes.length).toBeGreaterThan(1);
-
-        // A clean environment: the reference path, and the kernel is never called.
-        delete process.env.CODEGRAPH_KERNEL;
         delete process.env.CODEGRAPH_KERNEL_LANGS;
         expect(kernelRoutes('cfscript')).toBe(false);
         expect(kernelRoutes('cfquery')).toBe(false);
-        expect(kernelRoutes('java')).toBe(true);
         calls.length = 0;
+        const reference = canon(extractFromSource(`fixtures/${name}`, source));
+        expect(reference.nodes.length).toBeGreaterThan(1);
+        // ... with every language named as well.
+        process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+        expect(kernelRoutes('cfscript')).toBe(false);
         expect(canon(extractFromSource(`fixtures/${name}`, source)), name).toEqual(reference);
+        expect(tryKernelExtract(`fixtures/${name}`, source, 'cfscript')).toBeNull();
         expect(tryKernelExtractRaw(`fixtures/${name}`, source, 'cfscript')).toBeNull();
-        expect(calls).toEqual([]);
+        expect(calls, `${name}: no kernel call with CODEGRAPH_KERNEL=0`).toEqual([]);
 
-        // Routed by name: the parts go to the kernel and the result is the same.
-        process.env.CODEGRAPH_KERNEL_LANGS = OPT_IN;
+        // A clean environment: the parts go to the kernel, and the result is the reference's.
+        delete process.env.CODEGRAPH_KERNEL;
+        delete process.env.CODEGRAPH_KERNEL_LANGS;
         expect(kernelRoutes('cfscript')).toBe(true);
         expect(kernelRoutes('cfquery')).toBe(true);
+        expect(kernelRoutes('java')).toBe(true);
+        // The tag walk stays the CFML extractor's own.
+        expect(kernelRoutes('cfml' as never)).toBe(false);
         calls.length = 0;
         expect(canon(extractFromSource(`fixtures/${name}`, source)), name).toEqual(reference);
         expect(calls.length, name).toBeGreaterThan(0);
         expect(calls.some((c) => !c.deferred), name).toBe(true);
+        const byDefault = calls.map((c) => `${c.language}${c.deferred ? ' deferred' : ''}`);
+        languagesCalled[name] = [...new Set(calls.map((c) => c.language))].sort();
+
+        // Routed by name: the same parts read by the kernel, the same result.
+        // (The one-slot defer memo still holds the last part that deferred, so
+        // that one is not sent again.)
+        process.env.CODEGRAPH_KERNEL_LANGS = OPT_IN;
+        calls.length = 0;
+        expect(canon(extractFromSource(`fixtures/${name}`, source)), name).toEqual(reference);
+        const readParts = (list: string[]) => list.filter((c) => !c.endsWith(' deferred'));
+        expect(readParts(calls.map((c) => `${c.language}${c.deferred ? ' deferred' : ''}`)), name).toEqual(readParts(byDefault));
       });
     }
+    // Each kind of part reaches the kernel on the default route.
+    expect(languagesCalled['torture-template.cfm']).toEqual(['cfquery', 'cfscript']);
+    expect(languagesCalled['torture-tags.cfc']).toEqual(['cfquery', 'cfscript']);
+    expect(languagesCalled['torture.cfs']).toEqual(['cfscript']);
+    expect(languagesCalled['torture.cfc']).toEqual(['cfscript']);
+    // The raw entry point takes a bare script by default too (the parse
+    // worker still hands a `.cfs` file to extractFromSource, above).
+    delete process.env.CODEGRAPH_KERNEL;
+    delete process.env.CODEGRAPH_KERNEL_LANGS;
+    expect(tryKernelExtractRaw('fixtures/torture.cfs', read('torture.cfs'), 'cfscript')).not.toBeNull();
   });
 
   describe('the grammar faults fixed in the scanners, on the kernel arm (child process)', () => {
@@ -680,18 +717,15 @@ const canon = (r) => JSON.stringify({ nodes: r.nodes.map(sorted), edges: r.edges
     }, DEADLINE_MS + 10_000);
   });
 
-  it('an indexed project holds the same CFML graph on both arms (the worker path)', async () => {
+  it('an indexed project holds the same CFML graph on both arms (the worker path, the default route)', async () => {
     const files: Record<string, string> = Object.fromEntries(CFML_FIXTURES.map((n) => [n, read(n)]));
     const graphOf = async (kernelOff: boolean): Promise<string[]> => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kernel-cfml-index-'));
       for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), text);
-      if (kernelOff) {
-        process.env.CODEGRAPH_KERNEL = '0';
-        delete process.env.CODEGRAPH_KERNEL_LANGS;
-      } else {
-        delete process.env.CODEGRAPH_KERNEL;
-        process.env.CODEGRAPH_KERNEL_LANGS = OPT_IN;
-      }
+      // The kernel arm is the environment a user has: no variable set.
+      delete process.env.CODEGRAPH_KERNEL_LANGS;
+      if (kernelOff) process.env.CODEGRAPH_KERNEL = '0';
+      else delete process.env.CODEGRAPH_KERNEL;
       const cg = await CodeGraph.init(dir);
       try {
         await cg.indexAll();
