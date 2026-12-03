@@ -86,7 +86,9 @@ Routing: `.erl`, `.hrl`, `.escript` → `erlang` via EXTENSION_MAP
    `erlangBehaviourDispatchEdges`) reads the graph and raw source after
    extraction — not ported, only needs the same extraction result.
 3. **One walker module, `codegraph-kernel/src/erlang.rs`**, registered in
-   lib.rs and langs.rs; `has_error()` → `defer:` like every walker. Two
+   lib.rs and langs.rs; `has_error()` → `defer:` like every walker (until
+   2026-12-02: since then a tree with an error is read natively, policy
+   `All`, docs/design/kernel-error-trees.md). Two
    walks, matching the reference: `visit` (the hook-consulting
    `dispatchNode` walk — top-level forms and anything outside a function or
    macro body) and `visit_body` (`visitFunctionBody`'s walk — function

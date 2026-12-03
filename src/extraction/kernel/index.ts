@@ -40,8 +40,8 @@ export { decodeExtractBuffers } from './decode';
  * the language's error-tree policy lets the kernel parse the file again as
  * UTF-16, which builds the reference's own tree, and read that
  * (codegraph-kernel/src/tree.rs, docs/design/kernel-error-trees.md). Python,
- * Java, Go, C, Objective-C, Pascal, Solidity, Nix and COBOL do so, and C++
- * for its all-ASCII files; the rest still defer.
+ * Java, Go, C, Objective-C, Pascal, Solidity, Nix, COBOL and Erlang do so,
+ * and C++ for its all-ASCII files; the rest still defer.
  */
 const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   'typescript',
@@ -179,8 +179,10 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // ejabberd/emqx (3,112 clean files incl. the OTP .app/.app.src resource
   // files) + full-init dump-diffs byte-identical ×3. Erlang error incidence
   // is 0% on cowboy/ejabberd and 0.51% on emqx (newer syntax the 0.19
-  // grammar lacks, both arms): any deferral on cowboy/ejabberd-style code is
-  // a walker-bug signal.
+  // grammar lacks, both arms). Since 2026-12-02 a file with a parse error is
+  // read natively too (policy All, docs/design/kernel-error-trees.md): no
+  // Erlang file defers for a parse error, so any deferral is a walker-bug
+  // signal.
   'erlang',
   // Objective-C, routed by default since 2026-12-02. The walker was at parity
   // (0-diff on AFNetworking / SDWebImage / react-native) but opt-in, because

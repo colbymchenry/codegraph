@@ -1,6 +1,6 @@
 # The native kernel reads a tree with errors itself
 
-**Status:** the mechanism is in every walker; Python, Java, Go, C, Objective-C, Pascal, Solidity, Nix and COBOL use it for
+**Status:** the mechanism is in every walker; Python, Java, Go, C, Objective-C, Pascal, Solidity, Nix, COBOL and Erlang use it for
 every file (policy `All`) and C++ for every all-ASCII file (policy `Ascii`);
 every other language still defers a tree with an error (policy `Defer`). This document is the design, the evidence, and the recipe for
 moving one more language over.
@@ -1737,6 +1737,162 @@ sample 555 → 146 ms, COBOL-Examples 64.6 → 16.5 ms, COBOL-katas 59.6 → 22.
 ms, cobol-on-wheelchair 16.6 → 4.5 ms, cobol-samples 43.2 → 10.7 ms,
 superbol-studio 204 → 82.0 ms, zECS 126 → 30.7 ms, zopeneditor-sample
 57.8 → 11.5 ms: 2.49 to 5.03 times the reference's speed. The full suite:
+1,027 files passed and 5 skipped, 13,573 tests passed, 0 failed.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed, and none of 30 further runs
+on a busy machine failed; the kernel suites 31 files, 844 tests passed; the
+error-tree and function-pointer test files 330 tests passed.
+`kernel-parity.mjs --damage 1 --scramble 4` with one seed gives macOS's counts
+line for line on 23 repositories (two each of Solidity, Nix, COBOL, Erlang,
+Python, Java, Go, C, C++ and Pascal, three of Objective-C). The full suite:
+1,030 files passed and 2 skipped, 13,662 tests passed, 0 failed. Speed was not
+measured on Linux.
+
+## Erlang (policy `All`)
+
+tree-sitter-erlang's scanner asks the platform nothing, so its UTF-16 tree is
+the reference's for every text. Erlang has no branch of its own that tests
+`hasError`, and every symbol-bearing form goes through the language's
+`visitNode` hook: the work was the walker read against `languages/erlang.ts`
+and every path of `tree-sitter.ts`, `function-ref.ts` and
+`tree-sitter-helpers.ts` an Erlang node reaches, function by function, with
+the grammar's node kinds checked against every kind those paths test (only
+language-gated paths name one). Two differences came out of the reading; the
+sweeps found none.
+
+| Shape (in a tree with an error) | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse | warns `parse produced no symbols (tree has errors)`; the module's namespace and an import are symbols | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| a `record_decl` inside a function clause or a macro replacement | the body walker hands it to `extractStruct`, which makes nothing of a declaration without a `body` field and returns: none of it is walked | `visitFunctionBody`, `extractAggregate` | walked it | not walked. No text reaches it: `-record(r, {…})` in a clause parses as a negated call of `record`, and 5,655 texts built to nest a form in a clause or a replacement, the sweeps below and the random texts never put a whole form there; kept as the reference's text |
+| a `fun_decl` in the same places | `extractName` finds no name (no `name` field of its own, no identifier-like kind in this grammar): walked like any node, its calls the enclosing function's | `visitFunctionBody` | the same | none |
+| an `ERROR` child of the file, a clause, an attribute, a record | recursed into like any node; the hook runs on every node the dispatcher walks, none in a body | `dispatchNode`, `visitFunctionBody` | the same | none |
+| a clause, record, field, type, macro or module named by a zero-width MISSING atom | `createNode` returns null for an empty name; `handleFunDecl` returns before it | erlang.ts | the same | none |
+| a broken clause between two clauses of one function; a clause whose arguments never close | merged into the last function made when name and arity match, else a function of its own | `handleFunDecl` | the same | none |
+| `-export` / `-import` with an empty or malformed arity (`f/`, `/1`, `f/x`) | the arity's text as written (`name/` for an empty one); a missing `fun` skipped | `moduleExports` | the same | none |
+| `fun f/`, `fun m:f/`, remote calls with an empty module or function | the texts as written, empty ones included; a `fun` without an atom name, a non-atom module other than `?MODULE`: nothing | `extractCall` (erlang) | the same | none |
+| `?` alone, `-behaviour()`, a gen_server target macro defined as `''` | a reference named `''`; an empty target is no target | `extractCall`, `handleBehaviour`, `resolveErlangGenServerTarget` | the same | none |
+| an application term with a hole (`[kernel, , stdlib]`) | each atom of the list, empty ones skipped | `handleAppResourceTuple` | the same | none |
+| headers, escripts, `.app` and `.app.src` files with errors | the same paths; an application tuple only as a direct child of `source_file` (an `ERROR` root is not one) | `visitNode` hook | the parent's kind as the walk passes it | none |
+| characters outside ASCII, U+FEFF and U+0085 in a signature, an include, a docstring | `\s` and `trim()`: JavaScript's | `collapseWs`, `extractImport`, `getPrecedingDocstring` | `is_js_space`, `js_trim` | none |
+
+No difference on clean trees came out of the reading: the patterns the
+reference applies (`/^'([\s\S]*)'$/`, `/\.app(?:\.src)?$/i`, `/\.erl$/`,
+`/\s+/g`, `trim()`) were already ported by their full character classes, no
+hash container's order reaches the output, and no Erlang path asks the
+runtime's Unicode tables.
+
+Shapes left deferring: none. No Erlang file defers for a parse error.
+
+Reference bugs met and kept: none new. One known one (checklist Q1) met the
+sweeps: `languages/erlang.ts` keeps a file's export set and last function in
+module state keyed by its path, and a damaged or scrambled copy is extracted
+under its file's path, so the reference read every copy after the first with
+the stale facts of the file before it. `scripts/kernel-parity.mjs` now
+extracts a small file under another path before each Erlang reference
+extraction, and the reference reads each copy as an index reads a file.
+Without it, two damaged copies of each of cowboy's and recon's files gave 57
+differences in 627 compares, every one the reference's stale facts; with it,
+none.
+
+### Results for Erlang
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Parity, real code** (`kernel-parity.mjs --lang erlang`, then the
+emission-order check over the same files): cowboy 193 files (0 with an error
+tree), ejabberd 404 (0), erlang_ls 277 (15: its diagnostics fixtures), recon
+16 (1), elvis 5 (0), emqx 2,545 (13: syntax newer than the grammar), the
+Erlang/OTP tree 4,318 (69: compiler, linter and preprocessor test data), and
+the Erlang Language Platform's test projects 475 (15). Every file compared,
+none deferred, 0 differences, 0 kernel failures, in either compare.
+
+**Parity, damaged and scrambled code** (5,688 files of the repositories above
+but emqx): `--damage 3` with seeds 101 and 202, 34,128 damaged texts (45,504
+compares with the files as written), 16,156 on a tree with an error;
+`--scramble 10` with seeds 303 and 404, 113,760 scrambled texts, 109,331 on a
+tree with an error (the count includes the files as written); 0 differences, 0 kernel failures, 0 timeouts, no hang.
+Random-token and hand-built texts (modules, headers, escripts, `.app` and
+`.app.src` files; characters outside ASCII, U+FEFF, U+0085, `$`, `?`, `#`),
+42,227 over two seeds and 1,110 more from the hand-built ones alone: every
+tree equal to the wasm tree, 0 differences, 0 failures, 0 deferrals. The
+crash check (the Erlang walker fed cut and damaged Erlang/OTP and ejabberd
+files, and Python and C files, through `extractFile`): 7,056 cases, 0
+crashes, 0 errors that were neither `defer:` nor `timeout:`.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build, both
+parsers, on one repository per kernel language, four CFML repositories, the
+test fixtures and seven Erlang corpora (OTP's `stdlib` and `compiler`): 38 of
+38 graphs identical each way. The every-language sweep over one repository
+per language: the same counts, deferrals and differences per language as the
+previous build (its CFScript row differs on both alike, as noted above).
+
+**Speed** (interleaved medians of five rounds, whole-folder extraction on the
+engine's path; load average 4 to 7 from other tasks):
+
+- Error files: Erlang/OTP's `lib/stdlib/test` (195 files, 19 with an error,
+  among them the linter's and the preprocessor's) kernel arm 786 ms,
+  reference 1,371 ms, the previous build's kernel arm (which deferred the 19)
+  910 ms.
+- Clean path against the previous build: cowboy 211.0 → 208.4 ms, ejabberd
+  627.8 → 630.0 ms (no shared code changed).
+- Large broken files (three local errors each, two shapes, best of seven):
+  0.3 / 1.2 / 3.9 MB take 101 / 420 / 1,299 ms (functions) and 82 / 340 /
+  1,127 ms (records and macros) on the kernel arm, against 153 / 634 / 1,904
+  ms and 107 / 414 / 1,376 ms for the reference: linear in the size, as the
+  reference's.
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): the whole Erlang walker against `languages/erlang.ts`
+(functions merged per name and arity, the spec and the docstring above a
+function, the export set, records, types, macros, behaviours, the application
+term) and against the generic paths an Erlang node reaches: the import
+extractor with its fallbacks, the Erlang branch of the call extractor, the
+gen_server target lookup, the body walker, and the generic name and struct
+extractors for a function or a record nested in a body. The walker passes
+parents down and looks a top-level form's previous sibling up by index where
+the reference asks tree-sitter; both are exact for nodes of non-zero width,
+which every such read starts from. The review raised no finding.
+
+The reviewer's own build and repositories the runs above did not use (rebar3,
+ra, ranch, mochiweb, meck: 524 files), macOS: random-token and hand-built
+texts (1,010 of them built from the reading: about 110 texts, each as written,
+broken at its end, at its start, as CRLF, behind characters outside ASCII and
+with a broken form put in at four places) 120,089, every tree equal to the
+wasm tree; `--damage 3`, two seeds, 3,892 texts, 1,665 from a tree with an
+error; `--scramble 8`, two seeds, 9,432 compares, 8,247 on a tree with an
+error; 0 differences and 0 deferred in all three. Whole-project graphs against
+the previous build, one repository per language and the five above: 31 of 31
+identical.
+
+The change was then put on the stack by the reviewer (the shared test file,
+the changelog, the policy table and the documents merged keeping every
+language; the walker, its fixtures and its parity test are the reviewed
+commit's, byte for byte). This change was checked as the sixth of seven
+changes stacked on main in the order they land (the small-stack test, the
+timing tests, Solidity, Nix, COBOL, Erlang, the parse-once change): each layer
+on its own tree, and the whole on the head of the stack. On this change's own
+tree, macOS: the build and the kernel build are clean; `cargo test --release`
+96 passed; the kernel suites 32 files, 839 tests passed. On the head of the
+stack, macOS: the regression gate (`npm run gate`) PASS (173 projects, 171
+growth cases, `expected.json` unchanged); the full suite 1,030 files passed
+and 2 skipped, 13,672 tests passed, 0 failed. Speed on macOS, whole folders on
+the engine's path, the default route against the reference (medians of seven
+interleaved rounds, node counts equal): meck 45.8 → 22.1 ms, mochiweb
+128 → 63.6 ms, ra 387 → 210 ms, ranch 88.9 → 45.6 ms, rebar3 655 → 349 ms:
+1.84 to 2.07 times the reference's speed.
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+844 tests passed; the error-tree test file and the four languages' own test
+files 9 files, 366 tests passed. Erlang against the reference in emission
+order: five repositories with damage, 1,949 texts, 830 from a tree with an
+error, and 40,056 random-token and hand-built texts; 0 differences.
+`kernel-parity.mjs --damage 1 --scramble 4` with one seed gives macOS's counts
+line for line on all five repositories. Speed there, the default route against
+the reference (medians of three passes, arms in turn, twice): meck 70.2 → 30.0
+ms, mochiweb 195 → 89.1 ms, ra 653 → 318 ms, ranch 156 → 71.4 ms, rebar3
+1,085 → 558 ms: 1.94 to 2.34 times the reference's speed. The full suite:
 1,027 files passed and 5 skipped, 13,573 tests passed, 0 failed.
 
 **Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
