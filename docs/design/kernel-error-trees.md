@@ -1,6 +1,6 @@
 # The native kernel reads a tree with errors itself
 
-**Status:** the mechanism is in every walker; Python, Java, Go, C and Objective-C use it for
+**Status:** the mechanism is in every walker; Python, Java, Go, C, Objective-C and Pascal use it for
 every file (policy `All`) and C++ for every all-ASCII file (policy `Ascii`);
 every other language still defers a tree with an error (policy `Defer`). This document is the design, the evidence, and the recipe for
 moving one more language over.
@@ -15,7 +15,7 @@ skips in bytes, web-tree-sitter hands the grammar UTF-16 while the kernel parsed
 UTF-8, and the two encodings build different trees for some broken files.
 
 The fallback costs a deferring file two parses, keeps the TypeScript walkers
-alive, and is why two languages are not routed by default. A native parse of
+alive, and is why one language is not routed by default. A native parse of
 the same text **as UTF-16** builds the reference's own tree, so the kernel can
 read it.
 
@@ -1008,6 +1008,215 @@ kernel builds; `cargo test --release` 96 passed; the kernel suites 31 files,
 line for line for Objective-C (three repositories, one of them mostly `.mm`)
 and, as before, for Python, Java, C, C++ and Go. The full suite: 1,030 files
 passed and 2 skipped, 13,555 tests passed, 0 failed.
+
+## Pascal (policy `All`)
+
+tree-sitter-pascal has no external scanner, so its UTF-16 tree is the
+reference's on every text. The text the kernel receives is already pre-parsed
+(`preParsePascal` runs on the TypeScript side, on both arms), and a Delphi form
+(`.dfm`, `.fmx`) never reaches the walker. Pascal is the language where the
+mechanism matters most: 24 to 84% of real Pascal and Delphi files have a parse
+error on both arms (Delphi syntax the grammar lacks even after preParse), and
+until this change each of them deferred after paying a native parse. Pascal is
+now routed by default (`DEFAULT_ROUTED`).
+
+The reference reads more of a broken Pascal file than of any other language's:
+where its tree has an error, it reads routine headers and their declarations
+from the source text (a routine whose header did not parse is a block outside
+any routine, or part of the routine above it), and it has its own answers for a
+type the grammar swallowed and for a routine's range around an error. None of
+that was in the walker, which deferred every such file. Its patterns are
+JavaScript's without the `u` flag, so the port spells them out: `\s` is
+JavaScript's whitespace, `\w` and `\b` are ASCII, `/i` folds ASCII letters only
+(`claſs` and a Kelvin sign match nothing, where the `regex` crate's `(?i)`
+would fold them), and `(?!=)` is read by hand.
+
+| Shape (in a tree with an error) | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse | warns `parse produced no symbols (tree has errors)` | `extract` | emitted nothing | `no_symbols_warning` (Pascal has no re-export imports: the count is the nodes other than the file) |
+| a name in a routine whose header the tree did not parse (a routine that never ends swallows the next) | `pascalScopeAt`: the class, the routine and the declarations of the last routine header of the source text above it, unless the tree's own routine starts after it | parenless names, call chains, `inherited`, assignments learnt, an assignment's target | the tree's routine | `scope_at`, `read_text_routines` |
+| a routine's declarations in the text: `a, b: T`, `x := 1`, a type ending in `.` (an empty name), `procedure of object`, comments, a space outside ASCII | `readPascalTextDeclarations`: up to 200 lines or a body, comments blanked, a `matchAll` with a lookahead | the same | — | `read_text_declarations`, `text_declarations` |
+| a nested routine in the text, and its outer routine resumed by a less indented section | `readPascalTextRoutines`: indentation in UTF-16 units, the outer routine's names back | the same | — | ported, the locals shared as the reference shares its `Map` |
+| a routine's header the tree parsed as a statement (`procedure TFoo.Bar;` inside a broken routine), in each spelling `/i` and `\s` admit | `isPascalHeaderName`: no call, no name read, no chain from it | `visitPascalBlock`, `extractPascalParenlessName`, `pushPascalChainCall` | a call and a read | `is_header_name` at the three sites (the line's leading whitespace remembered per line, so a long line is not read again per node) |
+| a type the grammar cannot read that runs into a class, an interface or a helper (`TPercent = 0 .. 100;`) | the last identifier before the `=` that ends the `ERROR` names the type; the declared name stays as an alias; the type starts at its name; its methods are indexed under it | `extractPascalDeclType`, `pascalSwallowedTypeName`, `indexPascalRoutine` | the declared name only | `swallowed_type_name` |
+| an implementation whose tree has an error | its range runs from its own header's keyword (not the routine above, which the error ran into) to the body and its `;`; no body joined: not moved, and the declaration keeps its body | `pascalImplementationRange`, `locatePascalRoutine` | the `defProc`'s own range | `implementation_range` |
+| a broken routine whose parse holds routines at its own column | they are the unit's routines, extracted after it | `walkPascalRoutine` | nested routines | the rule, columns in UTF-16 units |
+| a `declClass` or `declIntf` left outside its `declType` (a member that never ends) | the generic `extractClass` / `extractInterface`: extractName's fallback (`<anonymous>`, a name), the docstring, a class's visibility, every named child walked as the body | `dispatchNode` | deferred | `extract_generic_type` (neither node has a `body` or `name` field; their inheritance, decorator and constructor steps look for kinds this grammar has none of) |
+| a `declEnum` through the ladder | `extractEnum` returns at once: no `body` field (this grammar's `declEnum` has no field at all) | `dispatchNode` | deferred on a `body` field | the unreachable deferral removed |
+| a bare `inherited` in a routine named by an empty name (`procedure TFoo.;`) | `if (!routine) return null`: no call | `pascalRoutineAround` | `{inherited/0@TFoo}.` | an empty name is none (found by reading; no damaged, scrambled or random text had reached it) |
+| `ERROR` children of a section, a class body, a block; MISSING tokens; zero-width names | walked like any node; `createNode` drops an empty name; `uses` still references an empty unit | — | the same | none |
+| a character outside ASCII in a broken file | positions in UTF-16 columns | — | read through the translated offsets | none |
+
+Read against the reference with no change needed: `visitPascalNode` and the
+generic ladder a Pascal node reaches, `extractPascalUses` / `Const` /
+`Inheritance` / `HelperTypes` / `HelperSignature`, the routine index
+(`pascalRoutineParams`, `Result`, `DeclaresOverload`, `TypeTokens`,
+`RoutineName`, `DeclarationOf`, `TwinImplementations`), `extractPascalDefProc`
+and `extractPascalNestedRoutine`, the locals (`pascalRoutineLocals`,
+`declarePascalLocal`, `declarePascalInline`, `pascalTypeName`), the calls
+(`extractPascalCall`, `ReceiverCalls`, `ParenlessCall`, `ChainLinks`),
+`visitPascalBlock`, `pascalNameMode`, `pascalAssignmentTarget`,
+`pascalIdentifierPath`, `pascalDataNames`, `learnPascalVariable`,
+`flushPascalReads`, the function values (`PASCAL_SPEC`) and the value
+references with their Pascal cases. Every truthiness test of a text in these
+paths was checked against the walker (the one that differed is in the table).
+No hash container's order reaches the output (the one `HashMap` the walker
+iterates, the shadow prune's counts, only removes names). A text result type
+(`Result` in the text's declarations) is never asked: every scope of the tree
+declares `Result` first. No reference change to Pascal extraction landed
+after the walker's port (2026-12-01).
+
+Shapes left deferring: none (the arena budget stays). No Pascal file defers for
+a parse error.
+
+Reference bugs met and kept: none new.
+
+## Results for Pascal
+
+All measured on the build of this change (macOS, Apple silicon), on a machine
+shared with other agents.
+
+**The parse cost, first.** The routing comment of 2026-12-01 said the native
+Pascal parse cost 1.35 to 2 times the wasm parse. That was measured on
+Windows x64 with MSVC. With clang here the native parse of the same table
+is faster than the wasm parse on every file: over the pre-parsed sources of
+five repositories (UTF-8, best of three rounds), mORMot2 0.61×, HeidiSQL
+0.61×, doublecmd 0.64×, DWScript 0.66×, SynEdit 0.60× the wasm time, the
+slowest single file 0.77×. Building the tree-sitter runtime and grammar with
+`-DNDEBUG` saves another 5 to 7% natively, runtime-wide, so it is not changed
+here. MSVC's code for this grammar's generated lexer (a 2,900-line
+`ts_lex_keywords`: case-insensitive keywords) is the likely cause on Windows
+and is not measurable on this machine (whole-repository extraction on Windows
+ARM64 is measured below). What the error path does cost: the
+UTF-8 parse, which only has to say whether the tree is clean, seldom stops
+early on Pascal (it stops once every version of the parse is in error, and a
+Pascal error is usually recovered by inserting a token): of the files with an
+error, mORMot2 21 of 231, HeidiSQL 11 of 61, doublecmd 22 of 225, DWScript
+1,451 of 2,100, SynEdit 65 of 107, saving 3 to 15% of that parse. So such a
+file pays two native parses, 1.07 to 1.29 times one wasm parse, before the
+walk, which is faster than the reference's by more than that. (Under `All`
+a clean tree is the same tree in either encoding, so an `All` language could
+parse UTF-16 only; `tree.rs` is shared and parity does not need it.)
+
+**Parity, real code** (`kernel-parity.mjs --lang pascal`, full objects in
+emission order, errors included): SynEdit 246 files (107 with an error tree),
+HeidiSQL 258 (61), mORMot2 599 (231), DelphiMVCFramework 1,028 (306),
+DWScript 2,493 (2,100), doublecmd 941 (225, Free Pascal and Lazarus), jcl
+1,038 (729, heavy conditional compilation), graphics32 444 (218), horse 216
+(54): 7,262 files, 4,031 read from a tree with an error, none deferred, 0
+differences, 0 kernel failures. Before the generic `declClass` path one
+DelphiMVCFramework file deferred; before the source-text paths 140 files of
+eight of these repositories differed.
+
+**Parity, damaged and scrambled code** (the nine repositories, `--damage 3
+--scramble 7`, seeds 101 and 202): 157,906 texts, 141,818 of them on a tree
+with an error (about 43,000 damaged and 100,500 scrambled); 0 differences, 0
+kernel failures, 0 timeouts, no deferral, no hang. Hand-built and random-token
+texts (`lang-adversarial`, a Pascal profile: the shapes of the table, each
+spelling `/i` and `\s` admit or refuse, empty names, characters outside ASCII
+at every position class, each with its mutations), three seeds: 77,125 texts,
+77,099 with an error, every tree equal to the wasm tree of the pre-parsed text,
+0 differences. A build with each ported path switched off in turn: every switch
+but two gave differences on the test's shapes, its fixtures or the hand-built
+texts; the two that gave none are a text routine's `Result` type, which no
+input reaches (every scope of the tree declares `Result` before the text's are
+asked), and an empty class name in `inherited`, which neither arm produces.
+The crash check (the walker fed cut and damaged files of mORMot2, jcl and
+doublecmd, and of flask, redis and excalidraw, as Pascal, through
+`extractFile`): 11,817 cases, 0 crashes, 0 errors that were neither `defer:`
+nor `timeout:`; the six deferrals are the synthetic deep-nesting cases (the
+stack guard).
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build, both
+parsers (the default environment and `CODEGRAPH_KERNEL=0`), on one repository
+per kernel language, four CFML repositories and the test fixtures: 31 of 31
+graphs identical each way; in the default environment, where this build reads
+Pascal natively and the previous one with the reference, the eight Pascal
+repositories above besides SynEdit: 8 of 8 identical. The sweep with every
+language routed over one repository per language: per language the same texts,
+deferrals and differences as the previous build, but for Pascal (SynEdit's 45
+files with an error read, none deferred, where 45 deferred).
+
+**Speed** (whole-folder extraction on the engine's path, one process per arm
+per round, arms interleaved, medians of five rounds; the machine was never
+idle: load average 70 to 90 from other agents' work, so absolute times carry
+noise, the arms of a round alike):
+
+- Every repository, the engine's path routed by default against the
+  reference and against the previous build's kernel arm (which deferred every
+  file with an error): DWScript, the most error-heavy (84% of its files), 4,889
+  / 8,339 / 8,496 ms; SynEdit 1,369 / 3,118 / 2,372 ms; HeidiSQL 2,409 / 6,023 /
+  4,292 ms; mORMot2 6,356 / 11,464 / 13,309 ms; DelphiMVCFramework 3,254 /
+  6,519 / 5,325 ms; doublecmd 3,606 / 7,127 / 5,723 ms; jcl 3,905 / 8,015 /
+  7,574 ms; graphics32 1,830 / 3,722 / 3,669 ms; horse 405 / 773 / 637 ms: 1.71
+  to 2.50 times the reference's speed, 1.57 to 2.09 times the previous kernel
+  arm's, node counts equal on the three arms.
+- Clean path (only the files whose tree is clean), the previous build's kernel
+  arm against this one's: SynEdit 600 → 605 ms, HeidiSQL 907 → 862 ms (no shared
+  code moved: `tree.rs` changed by Pascal's policy line alone).
+
+- Large broken files (three local errors each, two shapes, medians of seven
+  interleaved rounds): free functions 0.3 / 1.2 / 3.9 MB take 124 / 514 /
+  1,968 ms on the kernel arm against 244 / 964 / 3,625 ms for the reference; a
+  class's methods 196 / 763 / 2,462 ms against 460 / 1,456 / 4,794 ms: linear
+  in the size, as the reference's.
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use: DUnitX, OmniThreadLibrary, pasdoc, Indy). Every line of the
+change to the walker was read against the Pascal paths of `tree-sitter.ts`:
+the text-header and declaration patterns class by class, the text scopes and
+their nesting, the scope lookup, the header-name test at its three sites, the
+swallowed type name, the type declaration, the routine walk, the
+implementation range and the locate step, chain calls, `inherited`, bare
+names, variable learning, assignment targets, and the data-name lookup with an
+empty class name. No finding in the code; the routing comment was reworded to
+say which compiler each parse cost was measured with. macOS: `cargo test
+--release` 96 passed. Random-token and hand-built texts (49 of them written
+from the reading, each clean and broken): 83,242, every tree equal to the wasm
+tree; `--damage 3`, two seeds: 10,808 texts, 6,050 from a tree with an error;
+`--scramble 8`, two seeds: 26,428 texts, 24,469 from a tree with an error; 0
+differences and 0 deferred in all three. Whole-project graphs against the
+previous build: 30 of 30 identical.
+
+The change was then rebased by the reviewer onto the Objective-C change (the
+walker, its fixtures and its parity test byte-identical to the reviewed
+commit). On the rebased commit: kernel suites 32 files, 740 tests. The
+regression gate PASS (173 projects, 171 growth cases, `expected.json`
+unchanged); the full suite 1,030 files passed and 2 skipped, 13,565 tests
+passed, 0 failed.
+Speed, whole folders on the engine's path, the default route against the
+reference, medians of seven interleaved rounds, node counts equal:
+OmniThreadLibrary 891 → 380 ms, DUnitX 371 → 194, Indy 2,335 → 1,235, pasdoc
+1,098 → 844: 1.30 to 2.34 times the reference's speed.
+
+**Windows 11 (ARM64, MSVC), the rebased commit, with the host quiet:** the
+kernel builds; `cargo test --release` 96 passed; the kernel suites 31 files,
+737 tests; the Pascal, Objective-C and error-tree test files 34 files, 621
+tests. Pascal against the reference in emission order: four repositories with
+damage, 5,413 texts, 3,025 from a tree with an error, and 21,615 random-token
+and hand-built texts; 0 differences. `kernel-parity.mjs --damage 1 --scramble
+4` with one seed gives macOS's counts line for line on all four repositories.
+The full suite: 1,027 files passed and 5 skipped, 13,466 tests passed, 0
+failed.
+
+**Speed on Windows** (the same machine; whole folders on the engine's path,
+the default route against the reference, medians of three passes, arms in
+turn, twice): OmniThreadLibrary 663 ms against 1,381 ms, DUnitX 342 against
+588, Indy 2,067 against 3,488, pasdoc 1,577 against 1,785: 1.13 to 2.08 times
+the reference's speed. pasdoc gains least: its 336 files hold 4,884 symbols
+between them, so there is little to walk and the two parses of a file with an
+error weigh most. The parse cost alone was not measured again on Windows, so
+the earlier figure for an MSVC build stands as it was measured, on another
+machine; whatever the parse costs there, whole-repository extraction on the
+default route is faster than the reference on all four.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the rebased commit:** the kernel
+builds; `cargo test --release` 96 passed; the kernel suites 31 files, 737
+tests; the error-tree and function-pointer test files 223 tests.
+`kernel-parity.mjs --damage 1 --scramble 4` with one seed gives macOS's counts
+line for line for Pascal (two repositories) and, as before, for Python, Java,
+C, C++, Go and Objective-C. The full suite: 1,030 files passed and 2 skipped,
+13,555 tests passed, 0 failed. Speed was not measured on Linux.
 
 ## The recipe: moving one more language off `Defer`
 

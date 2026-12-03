@@ -21,6 +21,8 @@
  * 2e. Objective-C (policy All): the same, a `.mm` path compared whole and on
  *    the engine's own path (the Objective-C++ split); an `@implementation`
  *    the parser gave up on in a `.mm` is read as the class's.
+ * 2f. Pascal (policy All): the same on the pre-parsed text, and a text per
+ *    shape the reference reads from a broken file's source text.
  * 3. A language on policy Defer still defers a broken file.
  * 4. Policy Ascii, set per thread through the test-support export, on
  *    languages that ship on All.
@@ -760,6 +762,106 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
     });
   });
 
+  describe('2f. Pascal reads its trees with errors natively', () => {
+    function assertParity(filePath: string, source: string, minNodes = 1): ExtractionResult {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'pascal';
+      delete process.env.CODEGRAPH_KERNEL;
+      // The tree both arms parse is the pre-parsed text's.
+      const parsed = EXTRACTORS.pascal!.preParse!(source, filePath);
+      expect(kernel.debugTree('pascal', parsed, 'utf8', BUDGET_MS).startsWith('E'), `${filePath}: a tree with an error`).toBe(true);
+      const viaKernel = tryKernelExtract(filePath, source, 'pascal');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'pascal');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = canon(viaKernel!);
+      const w = canon(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    for (const [name, minNodes] of [
+      ['broken-shapes.pas', 15],
+      ['broken-wide.pas', 6],
+    ] as const) {
+      it(`${name}, LF and CRLF`, () => {
+        assertParity(`src/${name}`, read(name), minNodes);
+        assertParity(`src/crlf-${name}`, crlf(read(name)), minNodes);
+      });
+    }
+
+    // One shape per text (kernel-error-trees.md, the Pascal table).
+    const SHAPES: Record<string, string> = {
+      "a routine's header a broken routine swallowed, parsed as a statement (no call; its class from the text)":
+        "unit U;\ninterface\nimplementation\nprocedure TOne.P;\nbegin\n  x := 1;\nprocedure TFoo.Bar;\nbegin\n  Baz;\n  Qux.Run;\nend;\nend.\n",
+      "a routine the tree did not parse: its class, name, parameters and locals from the source text":
+        "unit U;\ninterface\nimplementation\nprocedure TOne.Run(A: TBar);\nvar\n  L: TList;\nbegin\n  x := 1;\nprocedure TTwo.Other(C: TQ);\nvar M: TM;\nbegin\n  C.Go.On;\n  M.Go.On;\n  L.Go.On;\n  A.Go.On;\n  Helper;\n  Value := 1;\n  Y := Value;\n  inherited;\n  inherited Other;\nend;\nend.\n",
+      "declarations read from the text: lists, a type ending in `.`, `:=`, a routine type, comments, U+3000":
+        "unit U;\ninterface\nimplementation\nprocedure TOne.P;\nbegin\n  x := 1;\nprocedure TTwo.Q(A: TArg; var B, C: TBC): TRes;\nvar\n  a, b: TFoo;\n  c\u3000: TBar.TBaz.;\n  d := 1;\n  f: procedure of object;\n  { i: TNo; } j: (* k: TNo; *) Sys.TYes; // l: TNo\nbegin\n  a.X.Y; b.Y.Z; c.Z.W; d.V.U; f.V.U; j.T.S; i.S.R; k.R.Q; l.W.V; A.B.C; C.D.E; Result.F.G;\n  E := Handler; F := Handler; f := Handler; c := Handler;\nend;\nend.\n",
+      "a nested routine read from the text, and its outer routine resumed after it":
+        "unit U;\ninterface\nimplementation\nprocedure TOne.P;\nbegin\n  x := 1;\nprocedure TFoo.Outer(A: TA);\nvar\n  L: TL;\n  procedure Inner(X: TX);\n  var Y: TY;\n  begin\n    X.Go.On; L.Go.On; A.Go.On; Y.Go.On;\n  end;\nvar M: TM;\nbegin\n  M.Go.On; L.Go.On; A.Go.On; X.Go.On; Y.Go.On;\nend;\nend.\n",
+      "types the grammar cannot read that run into a class and an interface":
+        "unit U;\ninterface\ntype\n  TPercent = 0 .. 100;\n  TArea = class(TBase)\n    procedure Run;\n  end;\n  TBits = set of 0..255;\n  TIntf = interface\n    procedure Go;\n  end;\nimplementation\nprocedure TArea.Run;\nbegin\n  Go;\nend;\nend.\n",
+      "an implementation whose header a parse error ran into":
+        "unit U;\ninterface\nprocedure A;\nprocedure B;\nimplementation\nprocedure A;\nvar x: Integer = ;\nbegin\n  B;\nend;\nprocedure B;\nbegin\n  A;\nend;\nend.\n",
+      "routines a broken routine swallowed, which start their lines where it does":
+        "unit U;\ninterface\nimplementation\nprocedure A;\n  procedure N;\n  begin\n  end;\nbegin\n  x := ;\nprocedure B;\nbegin\n  C;\nend;\nprocedure D;\nbegin\n  B;\nend;\nend.\n",
+      "a declClass error recovery left outside its declType":
+        "unit U;\ninterface\ntype\n  TOrderService = class(TBase)\n  protected\n    FCount: Integer;\n    procedure Run;\n    function Get\n  end;\nimplementation\nend.\n",
+      "a declIntf error recovery left outside its declType":
+        "unit U;\ninterface\ntype\n  IService = interface\n    procedure Run;\n    function Get\n  end;\nimplementation\nend.\n",
+      "empty names (zero-width MISSING identifiers): unit, uses, const, routine":
+        "unit ;\ninterface\nuses A, , B;\nconst\n  = 1;\nimplementation\nprocedure .Run;\nbegin\n  Go;\nend;\nend.\n",
+      "a broken routine whose parse holds a routine at its own column before its body: the unit's, and its range":
+        "unit U;\ninterface\nimplementation\nprocedure A;\nvar x: Integer = ;\nprocedure B;\nbegin\n  C;\nend;\nbegin\n  D;\nend;\nend.\n",
+      "a `class procedure` header the text reads":
+        "unit U;\ninterface\nimplementation\nprocedure TOne.P;\nbegin\n  x := 1;\nclass procedure TTwo.Q;\nbegin\n  Baz;\nend;\nend.\n",
+      "a keyword written with a letter outside ASCII (`claſs`) is no header (`/i` without `u`)":
+        "unit U;\ninterface\nimplementation\nprocedure TOne.P;\nbegin\n  x := 1;\nclaſs procedure TTwo.Q;\nbegin\n  Baz;\nend;\nend.\n",
+      "spaces only JavaScript's `\\s` holds (U+FEFF) and one only Rust's holds (U+0085) after `procedure`":
+        "unit U;\ninterface\nimplementation\nprocedure TOne.P;\nbegin\n  x := 1;\n  procedure\u0085TTwo.Q;\n  procedure\uFEFFTTwo.R;\n  TTwo.S;\nend;\nend.\n",
+      "a bare `inherited` in a routine named by an empty name (`procedure TFoo.;`): no call":
+        "unit U;\nimplementation\nprocedure TFoo.;\nbegin\n  inherited;\n  begin inherited; end;\nend;\nend.\n",
+      "nothing but an error (no symbol: the parse warning)":
+        "$$$ ( ( (\n",
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertParity('src/shape.pas', text);
+        assertParity('src/shape-crlf.pas', crlf(text));
+      });
+    }
+
+    it('reads a broken routine\'s scope from the source text (pinned on the kernel arm)', () => {
+      const result = assertParity('src/text.pas', SHAPES["declarations read from the text: lists, a type ending in `.`, `:=`, a routine type, comments, U+3000"]!);
+      const names = result.unresolvedReferences.map((r) => r.referenceName);
+      // The class and the locals of `TTwo.Q`, whose header the tree did not parse.
+      expect(names).toContain('{call@TTwo}.:TFoo.X.Y');
+      // A type that ends in `.` gives an empty name (`split('.').pop()`).
+      expect(names).toContain('{call@TTwo}.:.Z.W');
+      expect(names).toContain('{ref@TTwo}.Handler');
+    });
+
+    it('the parse warning of a file with no symbol is the reference\'s', () => {
+      const result = assertParity('src/only-errors.pas', '$$$ ( ( (\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'src/only-errors.pas: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+    });
+  });
+
   describe('3. a language on policy Defer still defers a broken file', () => {
     for (const language of Object.keys(SNIPPETS)) {
       it(language, () => {
@@ -774,8 +876,8 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
       });
     }
 
-    it('every language but python, java, go, c, cpp and objc is on Defer', () => {
-      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all' };
+    it('every language but python, java, go, c, cpp, objc and pascal is on Defer', () => {
+      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all' };
       const policies = Object.fromEntries(Object.keys(SNIPPETS).map((l) => [l, kernel.debugErrorTreePolicy(l)]));
       for (const [language, policy] of Object.entries(policies)) {
         expect(policy, language).toBe(shipped[language] ?? 'defer');

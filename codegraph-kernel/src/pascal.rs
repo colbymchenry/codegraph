@@ -6,11 +6,15 @@
 //! path, bug-for-bug, verified by scripts/kernel-parity.mjs and the
 //! full-index dump-diff gate. The authoritative quirk list is
 //! docs/design/pascal-kernel-port-checklist.md. Positions in UTF-16 code
-//! units. Files whose parse tree contains ERRORS defer to the wasm extractor,
-//! so every branch of the reference that a broken tree alone reaches (the
-//! routine headers read from the source text, a type the grammar swallowed,
-//! a routine's range found around an error, a header parsed as a statement)
-//! has no counterpart here.
+//! units. A file whose parse tree has an error is read from its UTF-16 tree,
+//! the reference's own (tree.rs, policy `All`), so the branches of the
+//! reference that a broken tree alone reaches are ported as well: the routine
+//! headers and declarations read from the source text (`read_text_routines`,
+//! `scope_at`, `is_header_name`), a type the grammar swallowed
+//! (`swallowed_type_name`), a routine's range found around an error
+//! (`implementation_range`), the routines a broken one swallowed
+//! (`walk_routine`), a `declClass` or `declIntf` left outside a `declType`
+//! (`extract_generic_type`), and the parse warning of a file with no symbol.
 //!
 //! preParse (languages/pascal-preparse.ts) stays TS-side: the route point
 //! hoists it, so the kernel parses the preParsed text, as the wasm arm does.
@@ -45,6 +49,7 @@ use crate::ids;
 use crate::textutil as util;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::OnceLock;
 use crate::tree::{Node, Parser, TreeCursor};
 
@@ -213,6 +218,263 @@ fn lhs_last_name(s: &str) -> Option<&str> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(&format!(r"([A-Za-z_$][A-Za-z0-9_$]*){}*$", util::JS_SPACE_CLASS)).unwrap());
     re.captures(s).and_then(|c| c.get(1)).map(|m| m.as_str())
+}
+
+// --- the source text of a tree with errors (#2514) --------------------------------
+//
+// Where the reference's tree has an error, it reads routine headers and their
+// declarations from the source text (readPascalTextRoutines, pascalScopeAt,
+// isPascalHeaderName). Its patterns are JavaScript's without the `u` flag:
+// `\s` is JavaScript's whitespace (`util::is_js_space`), `\w` and `\b` are
+// ASCII, and `/i` folds ASCII letters only (a character outside ASCII never
+// matches one inside it without `u`), so they are written out by hand or with
+// ASCII classes here, never with the `regex` crate's Unicode `(?i)`, `\s` or
+// `\w`.
+
+/// The byte length of the run of JavaScript whitespace `s` starts with (`\s*`).
+fn js_space_len(s: &str) -> usize {
+    s.char_indices().find(|&(_, c)| !util::is_js_space(c)).map_or(s.len(), |(i, _)| i)
+}
+
+/// `s` without its first `word.len()` bytes when it starts with `word`
+/// (ASCII, lowercase), ASCII letters compared without case.
+fn strip_ascii_ci<'a>(s: &'a str, word: &str) -> Option<&'a str> {
+    let n = word.len();
+    (s.len() >= n && s.as_bytes()[..n].eq_ignore_ascii_case(word.as_bytes())).then(|| &s[n..])
+}
+
+/// JavaScript's ASCII `\w`.
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// `s` after `word` and an ASCII `\b` (`/^word\b/i` on `s`).
+fn strip_keyword_ci<'a>(s: &'a str, word: &str) -> Option<&'a str> {
+    let rest = strip_ascii_ci(s, word)?;
+    (!rest.as_bytes().first().is_some_and(|b| is_word_byte(*b))).then_some(rest)
+}
+
+const ROUTINE_HEADER_KEYWORDS: [&str; 5] = ["procedure", "function", "constructor", "destructor", "operator"];
+
+/// The routine keyword `s` starts with, and what follows it.
+fn strip_routine_keyword(s: &str) -> Option<&str> {
+    ROUTINE_HEADER_KEYWORDS.iter().find_map(|kw| strip_ascii_ci(s, kw))
+}
+
+/// PASCAL_TEXT_HEADER.exec(line): `/^(\s*)(?:class\s+)?(?:procedure|function|
+/// constructor|destructor|operator)\s+([A-Za-z_]\w*(?:<[^>]*>)?(?:\.[A-Za-z_]\w*
+/// (?:<[^>]*>)?)*)/i`. The indentation's length in UTF-16 units (`m[1].length`),
+/// the dotted name (`m[2]`) and where the match ends, in bytes (`m[0].length`).
+fn text_header(line: &str) -> Option<(usize, &str, usize)> {
+    let ws = js_space_len(line);
+    let indent = line[..ws].chars().map(char::len_utf16).sum();
+    let at = &line[ws..];
+    // `(?:class\s+)?` then the keyword; without `class` when that fails.
+    let after_kw = strip_ascii_ci(at, "class")
+        .and_then(|r| {
+            let sp = js_space_len(r);
+            (sp > 0).then(|| strip_routine_keyword(&r[sp..])).flatten()
+        })
+        .or_else(|| strip_routine_keyword(at))?;
+    let sp = js_space_len(after_kw);
+    if sp == 0 {
+        return None;
+    }
+    let name_at = line.len() - after_kw.len() + sp;
+    let b = line.as_bytes();
+    let ident = |p: usize| -> Option<usize> {
+        let first = *b.get(p)?;
+        if !(first.is_ascii_alphabetic() || first == b'_') {
+            return None;
+        }
+        let mut q = p + 1;
+        while q < b.len() && is_word_byte(b[q]) {
+            q += 1;
+        }
+        // `(?:<[^>]*>)?`
+        if b.get(q) == Some(&b'<') {
+            if let Some(gt) = line[q + 1..].find('>') {
+                q = q + 1 + gt + 1;
+            }
+        }
+        Some(q)
+    };
+    let mut end = ident(name_at)?;
+    while b.get(end) == Some(&b'.') {
+        match ident(end + 1) {
+            Some(q) => end = q,
+            None => break,
+        }
+    }
+    Some((indent, &line[name_at..end], end))
+}
+
+/// `/^\s*(?:class\s+)?(?:procedure|function|constructor|destructor|operator)\s+$/i`
+/// (isPascalHeaderName), on a line's text before a node. `lead` is the
+/// length of the line's leading whitespace, which the caller remembers per
+/// line (a node far into a line would otherwise read it again).
+fn is_header_prefix(prefix: &str, lead: usize) -> bool {
+    let at = &prefix[lead.min(prefix.len())..];
+    let ends_in_space = |r: &str| !r.is_empty() && r.chars().all(util::is_js_space);
+    if let Some(r) = strip_ascii_ci(at, "class") {
+        let sp = js_space_len(r);
+        if sp > 0 && strip_routine_keyword(&r[sp..]).is_some_and(ends_in_space) {
+            return true;
+        }
+    }
+    strip_routine_keyword(at).is_some_and(ends_in_space)
+}
+
+/// `/^(?:end;|\s*(?:initialization|finalization)\b)/i`: a line where the
+/// unit's own code resumes.
+fn is_resume_line(line: &str) -> bool {
+    if strip_ascii_ci(line, "end;").is_some() {
+        return true;
+    }
+    let at = &line[js_space_len(line)..];
+    strip_keyword_ci(at, "initialization").is_some() || strip_keyword_ci(at, "finalization").is_some()
+}
+
+/// `/^(\s*)(var|const|type|label|resourcestring|threadvar|begin|asm)\b/i`: the
+/// indentation's length in UTF-16 units, whether the section is `var` or
+/// `const`, and where the match ends, in bytes.
+fn section_line(line: &str) -> Option<(usize, bool, usize)> {
+    let ws = js_space_len(line);
+    let at = &line[ws..];
+    const SECTIONS: [&str; 8] = ["var", "const", "type", "label", "resourcestring", "threadvar", "begin", "asm"];
+    let (word, rest) = SECTIONS.iter().find_map(|w| strip_keyword_ci(at, w).map(|r| (*w, r)))?;
+    let indent = line[..ws].chars().map(char::len_utf16).sum();
+    Some((indent, word == "var" || word == "const", line.len() - rest.len()))
+}
+
+/// `/^\s*(?:begin|asm)\b/i`.
+fn begins_body(line: &str) -> bool {
+    let at = &line[js_space_len(line)..];
+    strip_keyword_ci(at, "begin").is_some() || strip_keyword_ci(at, "asm").is_some()
+}
+
+/// readPascalTextDeclarations' comments: `/\{[^}]*\}|\(\*[\s\S]*?\*\)|\/\/[^\n]*/g`.
+fn text_comments() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\{[^}]*\}|\(\*(?s:.)*?\*\)|//[^\n]*").unwrap())
+}
+
+/// The head of readPascalTextDeclarations' declarations,
+/// `/([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*:/` (the rest, `(?!=)\s*([A-Za-z_][\w.]*)?`,
+/// is read by hand: the `regex` crate has no lookahead).
+fn text_declaration_head() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        let s = util::JS_SPACE_CLASS;
+        Regex::new(&format!(r"([A-Za-z_][A-Za-z0-9_]*(?:{s}*,{s}*[A-Za-z_][A-Za-z0-9_]*)*){s}*:")).unwrap()
+    })
+}
+
+/// The result type a header's text declares, `/^\s*(?:\([^)]*\))?\s*:\s*([A-Za-z_][\w.]*)/`,
+/// its last dotted part.
+fn text_result_type(decl: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        let s = util::JS_SPACE_CLASS;
+        Regex::new(&format!(r"^{s}*(?:\([^)]*\))?{s}*:{s}*([A-Za-z_][A-Za-z0-9_.]*)")).unwrap()
+    });
+    let m = re.captures(decl)?.get(1)?.as_str();
+    Some(m.rsplit('.').next().unwrap_or("").to_string())
+}
+
+/// The names `decl` declares (`a, b: TFoo`), with their types, into `locals`
+/// (the matchAll loop of readPascalTextDeclarations).
+fn text_declarations(decl: &str, locals: &mut Locals) {
+    let re = text_declaration_head();
+    let b = decl.as_bytes();
+    let mut pos = 0;
+    while pos <= decl.len() {
+        let Some(c) = re.captures_at(decl, pos) else {
+            break;
+        };
+        let whole = c.get(0).unwrap();
+        let colon = whole.end() - 1;
+        if b.get(colon + 1) == Some(&b'=') {
+            // `(?!=)` fails here, and at every start up to the `:`, which
+            // each reads the same list to: the next match starts past it.
+            pos = colon + 1;
+            continue;
+        }
+        let mut end = whole.end() + js_space_len(&decl[whole.end()..]);
+        let mut ty: Option<&str> = None;
+        if b.get(end).is_some_and(|f| f.is_ascii_alphabetic() || *f == b'_') {
+            let start = end;
+            end += 1;
+            while end < b.len() && (is_word_byte(b[end]) || b[end] == b'.') {
+                end += 1;
+            }
+            ty = Some(&decl[start..end]);
+        }
+        let ty = ty.map(|t| {
+            if t.eq_ignore_ascii_case("procedure") || t.eq_ignore_ascii_case("function") || t.eq_ignore_ascii_case("reference") {
+                ROUTINE_TYPE.to_string()
+            } else {
+                t.rsplit('.').next().unwrap_or("").to_string()
+            }
+        });
+        for name in c.get(1).unwrap().as_str().split(',') {
+            locals.insert(util::js_trim(name).to_lowercase(), ty.clone());
+        }
+        pos = end;
+    }
+}
+
+/// readPascalTextDeclarations: the declarations the source text makes from
+/// line `from` on (`text` its part not yet read), up to a body or the next
+/// routine header and for 200 lines at most, added to `locals`. Returns the
+/// text read, its comments blanked.
+fn read_text_declarations(lines: &[&str], from: usize, text: &str, locals: &mut Locals) -> String {
+    let mut decl = text.to_string();
+    let mut j = from + 1;
+    while j < lines.len() && j <= from + 200 && !begins_body(lines[j]) && text_header(lines[j]).is_none() {
+        decl.push('\n');
+        decl.push_str(lines[j]);
+        j += 1;
+    }
+    let decl = text_comments().replace_all(&decl, " ").into_owned();
+    text_declarations(&decl, locals);
+    decl
+}
+
+/// The lines of `src` as `src.split(/\r?\n/)` gives them.
+fn split_lines(src: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = src;
+    while let Some(nl) = rest.find('\n') {
+        let line = &rest[..nl];
+        out.push(line.strip_suffix('\r').unwrap_or(line));
+        rest = &rest[nl + 1..];
+    }
+    out.push(rest);
+    out
+}
+
+/// A routine's names and the type each is declared with (`None`: none a name
+/// stands for).
+type Locals = HashMap<String, Option<String>>;
+
+/// PascalTextRoutine (tree-sitter.ts): a routine header of the source text,
+/// or a line where the unit's own code resumes. A routine's names are shared
+/// with the entries after it that see the same ones, as the reference shares
+/// its `Map` (none is changed once an entry holds it).
+struct TextRoutine {
+    line: u32,
+    class_qn: Option<String>,
+    routine: Option<String>,
+    locals: Rc<Locals>,
+}
+
+/// pascalScopeAt's answer: the class and routine a name belongs to, and the
+/// declarations the source text gives a broken tree's routine.
+struct ScopeAt {
+    class_qn: Option<String>,
+    routine: Option<String>,
+    text_locals: Option<Rc<Locals>>,
 }
 
 /// The comment kinds getPrecedingDocstring collects (only `comment` exists in
@@ -448,9 +710,15 @@ pub struct Walker<'t> {
     fs_value_counts: HashMap<String, u32>,
     /// A parent's children, for the twin-implementation check.
     twin_kids: Option<(usize, Vec<Node<'t>>)>,
-    /// Set when the walk meets a path this port does not take (the file then
-    /// defers to the wasm extractor).
-    defer: Option<&'static str>,
+    /// `this.tree.rootNode.hasError`: the reference reads the source text
+    /// where its tree has an error (isPascalHeaderName, pascalScopeAt).
+    broken: bool,
+    /// `pascalSourceLines`, split once when the text is first read.
+    lines: Option<Vec<&'t str>>,
+    /// Per row asked, the length of the line's leading whitespace.
+    line_lead: HashMap<usize, usize>,
+    /// `pascalTextRoutines`, read once at the first scope asked of a broken tree.
+    text_routines: Option<Vec<TextRoutine>>,
 }
 
 pub fn extract(file_path: &str, source: &str, as_written: Option<&str>) -> Result<EmitOut, String> {
@@ -496,7 +764,10 @@ pub fn extract(file_path: &str, source: &str, as_written: Option<&str>) -> Resul
         fs_values: HashMap::new(),
         fs_value_counts: HashMap::new(),
         twin_kids: None,
-        defer: None,
+        broken: root.has_error(),
+        lines: None,
+        line_lead: HashMap::new(),
+        text_routines: None,
     };
 
     // File node (TreeSitterExtractor.extract): pascal has no getBodyDocstring
@@ -534,10 +805,11 @@ pub fn extract(file_path: &str, source: &str, as_written: Option<&str>) -> Resul
     w.flush_reads();
     w.stack.pop();
 
-    if let Some(why) = w.defer {
-        return Err(format!("defer: {why}"));
-    }
-    Ok(w.emit(t0))
+    // TreeSitterExtractor.extract: a tree with an error that gave no symbol
+    // (the file node is none; Pascal has no re-export imports) carries the
+    // reference's parse warning.
+    let no_symbols = root.has_error() && w.nodes.len() <= 1;
+    Ok(w.emit(t0, no_symbols))
 }
 
 impl<'t> Walker<'t> {
@@ -982,9 +1254,6 @@ impl<'t> Walker<'t> {
 
     fn visit_node(&mut self, node: Node<'t>, sibs: Sibs<'_, 't>) {
         stack_guard!();
-        if self.defer.is_some() {
-            return;
-        }
         if self.visit_pascal_node(node, sibs) {
             return;
         }
@@ -1002,26 +1271,21 @@ impl<'t> Walker<'t> {
                 return;
             }
             // classTypes / interfaceTypes reached by the generic walk: the
-            // reference's extractClass / extractInterface, which no clean
-            // file of the gate corpus reaches (a declClass and a declIntf are
-            // only ever under a declType, which the Pascal hook takes).
+            // reference's extractClass / extractInterface, for a declClass or
+            // a declIntf that error recovery left outside a declType (a clean
+            // tree has them only under one, which the Pascal hook takes).
             "declClass" => {
-                self.defer = Some("a declClass outside a declType (generic extractClass is not ported)");
+                self.extract_generic_type(node, sibs, "class");
                 return;
             }
             "declIntf" => {
-                self.defer = Some("a declIntf outside a declType (generic extractInterface is not ported)");
+                self.extract_generic_type(node, sibs, "interface");
                 return;
             }
             // enumTypes: extractEnum returns at once without a body field,
-            // which this grammar's declEnum never has; the children are not
-            // walked.
-            "declEnum" => {
-                if node.child_by_field_name("body").is_some() {
-                    self.defer = Some("a declEnum with a body field");
-                }
-                return;
-            }
+            // and this grammar's declEnum has no field at all
+            // (node-types.json): the children are not walked.
+            "declEnum" => return,
             _ => {}
         }
         self.visit_children(node);
@@ -1145,6 +1409,28 @@ impl<'t> Walker<'t> {
 
     // --- generic extractFunction / extractMethod for a declProc -----------------------
 
+    /// extractClass (`kind` "class") / extractInterface ("interface") as far
+    /// as a Pascal `declClass` / `declIntf` takes them: neither has a `body`
+    /// or a `name` field (node-types.json), so the name is extractName's
+    /// fallback (the first identifier child, else `<anonymous>`, which is a
+    /// name) and every named child is walked as the body. Their inheritance,
+    /// decorator, C member-type, C#- and Dart-constructor steps look for
+    /// node kinds this grammar has none of, and Pascal has no getClassScope
+    /// or resolveBody hook. Only a class takes a visibility.
+    fn extract_generic_type(&mut self, node: Node<'t>, sibs: Sibs<'_, 't>, kind: &'static str) {
+        stack_guard!();
+        let name = self.extract_name(node);
+        let docstring = self.docstring(node, sibs);
+        let visibility = if kind == "class" { self.visibility() } else { None };
+        let extra = Extra { docstring, visibility, is_exported: Some(false), ..Extra::default() };
+        let Some(row) = self.create_node(kind, &name, node, extra, None) else {
+            return;
+        };
+        self.stack.push(row);
+        self.visit_children(node);
+        self.stack.pop();
+    }
+
     fn extract_function(&mut self, node: Node<'t>, sibs: Sibs<'_, 't>) {
         let name = self.extract_name(node);
         if name == "<anonymous>" {
@@ -1179,14 +1465,61 @@ impl<'t> Walker<'t> {
 
     // --- declarations ------------------------------------------------------------------
 
-    /// extractPascalDeclType (the swallowed-type-name case needs an ERROR
-    /// node, so it never applies here).
+    /// pascalSwallowedTypeName: the class a `declType` declares when a type
+    /// before it that the grammar cannot read ran into it (`TPercent = 0 ..
+    /// 100;` before `TArea = class`): the last identifier before the `=` that
+    /// ends the `ERROR` right before the class body, when only whitespace
+    /// stands between them. `None` for any other declaration.
+    fn swallowed_type_name(&mut self, decl_type: Node<'t>) -> Option<Node<'t>> {
+        let kids = self.named_kids(decl_type);
+        let at = kids.iter().position(|c| matches!(c.kind(), "declClass" | "declHelper" | "declIntf"));
+        let error = at.filter(|&i| i > 0).map(|i| kids[i - 1]);
+        self.recycle(kids);
+        let error = error.filter(|e| e.kind() == "ERROR")?;
+        let eq = self.last_named(error).filter(|e| e.kind() == "kEq")?;
+        // The last identifier in a pre-order walk of the error's named
+        // descendants that start before the `=` (a node that starts at or
+        // after it is left out with its children).
+        let mut name: Option<Node<'t>> = None;
+        let mut todo: Vec<Node<'t>> = vec![error];
+        while let Some(n) = todo.pop() {
+            if n.start_byte() >= eq.start_byte() {
+                continue;
+            }
+            if n.kind() == "identifier" {
+                name = Some(n);
+                continue;
+            }
+            let kids = self.named_kids(n);
+            todo.extend(kids.iter().rev().copied());
+            self.recycle(kids);
+        }
+        let found = name?;
+        let between = self.src.get(found.end_byte()..eq.start_byte()).unwrap_or("");
+        util::js_trim(between).is_empty().then_some(found)
+    }
+
+    /// extractPascalDeclType.
     fn extract_decl_type(&mut self, node: Node<'t>) {
         stack_guard!();
-        let Some(name_node) = node.child_by_field_name("name") else {
+        let declared = node.child_by_field_name("name");
+        let swallowed = self.swallowed_type_name(node);
+        let Some(name_node) = swallowed.or(declared) else {
             return;
         };
         let name = self.text(name_node).to_string();
+        // The type the grammar could not read keeps its name, as an alias,
+        // and the class it ran into starts at its own name.
+        if let (Some(_), Some(d)) = (swallowed, declared) {
+            let alias = self.text(d);
+            self.create_node("type_alias", alias, d, Extra::default(), None);
+        }
+        let start_at_name = |w: &mut Self, row: Option<usize>| {
+            if let (Some(r), Some(s)) = (row, swallowed) {
+                w.nodes[r].start_line = w.line_of(s);
+                w.nodes[r].start_col = w.col_of(s);
+            }
+        };
         let kids = self.named_kids(node);
         let decl_class = kids.iter().find(|c| c.kind() == "declClass").copied();
         let decl_helper = kids.iter().find(|c| c.kind() == "declHelper").copied();
@@ -1202,7 +1535,9 @@ impl<'t> Walker<'t> {
                 Some(h) => Extra { signature: Some(self.helper_signature(h)), ..Extra::default() },
                 None => Extra::default(),
             };
-            if let Some(row) = self.create_node("class", &name, node, extra, None) {
+            let created = self.create_node("class", &name, node, extra, None);
+            start_at_name(self, created);
+            if let Some(row) = created {
                 if let Some(c) = decl_class {
                     self.extract_inheritance(c, row);
                 } else {
@@ -1218,7 +1553,9 @@ impl<'t> Walker<'t> {
                 self.stack.pop();
             }
         } else if let Some(intf) = decl_intf {
-            if let Some(row) = self.create_node("interface", &name, node, Extra::default(), None) {
+            let created = self.create_node("interface", &name, node, Extra::default(), None);
+            start_at_name(self, created);
+            if let Some(row) = created {
                 self.stack.push(row);
                 let type_name = self.routine_name(Some(name_node));
                 self.decl_type_names.push(type_name);
@@ -1605,9 +1942,66 @@ impl<'t> Walker<'t> {
         false
     }
 
-    /// locatePascalRoutine (a clean tree's implementation runs header to body
-    /// end: the defProc's own range).
-    fn locate_routine(&mut self, routine: usize, candidate: Option<usize>, node: Node<'t>) {
+    /// pascalImplementationRange: where an implementation's source runs,
+    /// header to body end, as the nodes whose start and end it takes. `None`
+    /// when the parse joined no body to the header. Where the routine's tree
+    /// has errors, a parse error the routine above ran into starts it at its
+    /// own header's keyword, not the routine above's.
+    fn implementation_range(&mut self, node: Node<'t>, header: Node<'t>) -> Option<(Node<'t>, Node<'t>)> {
+        if !node.has_error() {
+            return Some((node, node));
+        }
+        let own_col = self.col_of(node);
+        let kids = self.named_kids(node);
+        let mut body: Option<Node<'t>> = None;
+        let mut cut = false;
+        for &child in kids.iter() {
+            if child.kind() == "defProc" && (body.is_some() || self.col_of(child) <= own_col) {
+                cut = body.is_none();
+                break;
+            }
+            if body.is_none() && (child.kind() == "block" || child.kind() == "asm") {
+                body = Some(child);
+            }
+        }
+        self.recycle(kids);
+        if cut {
+            return None;
+        }
+        let body = body?;
+        let terminator = body.next_sibling();
+        // The header's own keyword, before its name: what comes before it
+        // there is the routine above, which the error ran into.
+        let parts = self.all_kids(header);
+        let name = header.child_by_field_name("name");
+        let mut at: isize = match name {
+            Some(n) => parts.iter().position(|p| p.start_byte() == n.start_byte()).map_or(-1, |i| i as isize) - 1,
+            None => -1,
+        };
+        if at >= 0 && matches!(parts[at as usize].kind(), "kProcedure" | "kFunction" | "kConstructor" | "kDestructor" | "kOperator") {
+            if at > 0 && parts[at as usize - 1].kind() == "kClass" {
+                at -= 1;
+            }
+        } else {
+            at = 0;
+        }
+        let start = parts.get(at as usize).copied().unwrap_or(header);
+        self.recycle(parts);
+        let end = match terminator {
+            Some(t) if t.kind() == ";" => t,
+            _ => body,
+        };
+        Some((start, end))
+    }
+
+    /// locatePascalRoutine: keep the declaration's identity and metadata,
+    /// but give it its implementation's place. A second implementation
+    /// under `{$IFDEF}` joins the first one's range when only directives and
+    /// comments stand between them.
+    fn locate_routine(&mut self, routine: usize, candidate: Option<usize>, node: Node<'t>, header: Node<'t>) {
+        let Some((start, end)) = self.implementation_range(node, header) else {
+            return;
+        };
         let first = candidate.and_then(|c| self.cands[c].body);
         match first {
             Some(f) if f.start_byte() != node.start_byte() => {
@@ -1616,12 +2010,12 @@ impl<'t> Walker<'t> {
                 }
             }
             _ => {
-                self.nodes[routine].start_line = node.start_position().row as u32 + 1;
-                self.nodes[routine].start_col = self.col_of(node);
+                self.nodes[routine].start_line = start.start_position().row as u32 + 1;
+                self.nodes[routine].start_col = self.col_of(start);
             }
         }
-        self.nodes[routine].end_line = node.end_position().row as u32 + 1;
-        self.nodes[routine].end_col = self.end_col_of(node);
+        self.nodes[routine].end_line = end.end_position().row as u32 + 1;
+        self.nodes[routine].end_col = self.end_col_of(end);
         if let Some(c) = candidate {
             self.cands[c].body = Some(node);
         }
@@ -1667,7 +2061,7 @@ impl<'t> Walker<'t> {
         }
 
         if let Some(r) = routine {
-            self.locate_routine(r, candidate, node);
+            self.locate_routine(r, candidate, node, decl_proc);
         }
         if let Some(c) = candidate {
             self.cands[c].implemented = true;
@@ -1704,6 +2098,8 @@ impl<'t> Walker<'t> {
         self.anc.push(node);
         let mut block: Option<Node<'t>> = None;
         let mut misplaced: Vec<Node<'t>> = Vec::new();
+        let broken = node.has_error();
+        let own_col = self.col_of(node);
         for &c in kids.iter() {
             match c.kind() {
                 "declVars" | "declConsts" => {
@@ -1716,7 +2112,11 @@ impl<'t> Walker<'t> {
                     self.recycle(decls);
                 }
                 "defProc" => {
-                    if block.is_some() {
+                    // A nested routine comes before the body. Where the
+                    // routine's tree has errors, its parse can swallow the
+                    // unit's routines after it, which start their lines where
+                    // it does: those are the unit's.
+                    if block.is_some() || (broken && self.col_of(c) <= own_col) {
                         misplaced.push(c);
                     } else {
                         self.extract_nested_routine(c, class_qn.clone(), &qn);
@@ -1889,18 +2289,138 @@ impl<'t> Walker<'t> {
 
     /// pascalLocalType: Some(declared type) when a routine in scope declares
     /// the name, None when none does.
-    fn local_type(&self, lower: &str) -> Option<Option<String>> {
+    /// `text_locals` are the declarations the source text gives a broken
+    /// tree's routine, asked after every enclosing scope.
+    fn local_type(&self, lower: &str, text_locals: Option<&Locals>) -> Option<Option<String>> {
         for s in self.scopes.iter().rev() {
             if let Some(t) = s.locals.get(lower) {
                 return Some(t.clone());
             }
         }
-        None
+        text_locals.and_then(|l| l.get(lower)).cloned()
     }
 
-    /// pascalScopeAt (a clean tree: the innermost scope).
-    fn scope_at(&self) -> Option<(Option<String>, Option<String>)> {
-        self.scopes.last().map(|s| (s.class_qn.clone(), s.routine.clone()))
+    /// pascalScopeAt: the class and routine a name at `line` belongs to,
+    /// `None` outside any code. Where the tree has errors, a header of the
+    /// source text between the tree's routine and the name is the name's,
+    /// with the declarations the text gives it.
+    fn scope_at(&mut self, line: u32) -> Option<ScopeAt> {
+        let s = self.scopes.last()?;
+        let own = ScopeAt { class_qn: s.class_qn.clone(), routine: s.routine.clone(), text_locals: None };
+        if !self.broken {
+            return Some(own);
+        }
+        let start_line = s.start_line;
+        if self.text_routines.is_none() {
+            let routines = self.read_text_routines();
+            self.text_routines = Some(routines);
+        }
+        let routines = self.text_routines.as_ref().unwrap();
+        // The last header at or above the line (they are in line order).
+        let hit = routines.partition_point(|r| r.line <= line);
+        let Some(text) = hit.checked_sub(1).map(|i| &routines[i]) else {
+            return Some(own);
+        };
+        // Inside a routine the tree parsed, only a later header overrides it.
+        if text.line <= start_line || (start_line > 0 && text.routine.is_none()) {
+            return Some(own);
+        }
+        Some(ScopeAt { class_qn: text.class_qn.clone(), routine: text.routine.clone(), text_locals: Some(text.locals.clone()) })
+    }
+
+    /// `pascalSourceLines`.
+    fn lines(&mut self) -> &[&'t str] {
+        let src = self.src;
+        self.lines.get_or_insert_with(|| split_lines(src))
+    }
+
+    /// readPascalTextRoutines: each routine header of the source text, with
+    /// its class, its name and what it declares before its body, and where
+    /// the unit's own code resumes. An indented header is a routine nested in
+    /// the one above; where that one goes on (a section or a body indented
+    /// less than the nested header), its names are back.
+    fn read_text_routines(&mut self) -> Vec<TextRoutine> {
+        let lines: Vec<&'t str> = self.lines().to_vec();
+        let mut routines: Vec<TextRoutine> = Vec::new();
+        // The outer routine's class and name.
+        let mut outer: Option<(Option<String>, Option<String>)> = None;
+        // The outer routine and those nested in it the text is in: how far
+        // each header is indented (UTF-16 units) and the names it sees.
+        let mut open: Vec<(usize, Rc<Locals>)> = Vec::new();
+        for (i, &text) in lines.iter().enumerate() {
+            let line = i as u32 + 1;
+            if is_resume_line(text) {
+                routines.push(TextRoutine { line, class_qn: None, routine: None, locals: Rc::new(Locals::new()) });
+                outer = None;
+                open.clear();
+                continue;
+            }
+            let Some((indent, name, end)) = text_header(text) else {
+                let section = if open.len() > 1 { section_line(text) } else { None };
+                if let Some((ws, var_or_const, after)) = section {
+                    if ws < open.last().unwrap().0 {
+                        while open.len() > 1 && open.last().unwrap().0 > ws {
+                            open.pop();
+                        }
+                        let resumed = open.last_mut().unwrap();
+                        if var_or_const {
+                            let mut locals = (*resumed.1).clone();
+                            read_text_declarations(&lines, i, &text[after..], &mut locals);
+                            resumed.1 = Rc::new(locals);
+                        }
+                        let (class_qn, routine) = outer.clone().unwrap_or((None, None));
+                        routines.push(TextRoutine { line, class_qn, routine, locals: resumed.1.clone() });
+                    }
+                }
+                continue;
+            };
+            let nested = indent > 0 && outer.is_some();
+            let stripped = strip_angle(name);
+            let mut parts: Vec<&str> = stripped.split('.').collect();
+            let routine = parts.pop().unwrap_or("").to_lowercase();
+            // A sibling's names, or a deeper routine's, are no longer seen.
+            while nested && open.len() > 1 && open.last().unwrap().0 >= indent {
+                open.pop();
+            }
+            let mut locals: Locals = match open.last() {
+                Some((_, l)) if nested => (**l).clone(),
+                _ => Locals::new(),
+            };
+            let decl = read_text_declarations(&lines, i, &text[end..], &mut locals);
+            locals.insert("result".to_string(), text_result_type(&decl));
+            let locals = Rc::new(locals);
+            if nested {
+                // The outer routine's body follows its nested ones: it keeps
+                // the outer routine's class and name.
+                let (class_qn, routine) = outer.clone().unwrap();
+                routines.push(TextRoutine { line, class_qn, routine, locals: locals.clone() });
+                open.push((indent, locals));
+            } else {
+                let class_qn = if parts.is_empty() { None } else { Some(parts.join("::")) };
+                outer = Some((class_qn.clone(), Some(routine.clone())));
+                routines.push(TextRoutine { line, class_qn, routine: Some(routine), locals: locals.clone() });
+                open = vec![(indent, locals)];
+            }
+        }
+        routines
+    }
+
+    /// isPascalHeaderName: whether a node is the name a routine's header
+    /// declares (`TFoo.Bar` in `procedure TFoo.Bar;`), which a tree with
+    /// errors may parse as a statement. The line's text before the node,
+    /// read from the line's start as `line.slice(0, column)` does.
+    fn is_header_name(&mut self, node: Node<'t>) -> bool {
+        if !self.broken {
+            return false;
+        }
+        let row = node.start_position().row;
+        let Some(&line) = self.lines().get(row) else {
+            return false;
+        };
+        let line_start = self.line_starts.get(row).copied().unwrap_or(0);
+        let prefix = &line[..node.start_byte().saturating_sub(line_start).min(line.len())];
+        let lead = *self.line_lead.entry(row).or_insert_with(|| js_space_len(line));
+        is_header_prefix(prefix, lead)
     }
 
     // --- calls -------------------------------------------------------------------------
@@ -2055,8 +2575,13 @@ impl<'t> Walker<'t> {
 
     /// pushPascalChainCall.
     fn push_chain_call(&mut self, callee: Node<'t>, mode: &str, at: Node<'t>) {
+        // Where the tree has errors, `procedure TFoo.Bar;` may parse as a
+        // call chain: a routine's header calls nothing (#2514).
+        if self.is_header_name(callee) {
+            return;
+        }
         let caller = self.top();
-        let Some((class_qn, _)) = self.scope_at() else {
+        let Some(scope) = self.scope_at(self.line_of(at)) else {
             return;
         };
         let Some(mut links) = self.chain_links(callee) else {
@@ -2068,7 +2593,8 @@ impl<'t> Walker<'t> {
         let gathered = Self::links_bytes(&links);
         self.charge_names(gathered);
         let head = links[0].to_lowercase();
-        let local = self.local_type(&head);
+        let local = self.local_type(&head, scope.text_locals.as_deref());
+        let class_qn = scope.class_qn.filter(|q| !q.is_empty());
         if self.with_depth > 0 && local.as_ref().is_none_or(|t| t.as_deref().is_none_or(|s| s.is_empty())) && head != "self" {
             return;
         }
@@ -2115,9 +2641,13 @@ impl<'t> Walker<'t> {
     /// pushPascalInheritedCall. `anc`'s top is the `inherited` node's parent.
     fn push_inherited_call(&mut self, inherited: Node<'t>) {
         let caller = self.top();
-        let Some((Some(class_qn), routine)) = self.scope_at() else {
+        let Some(ScopeAt { class_qn: Some(class_qn), routine, .. }) = self.scope_at(self.line_of(inherited)) else {
             return;
         };
+        // `!scope?.classQn`: an empty name is none.
+        if class_qn.is_empty() {
+            return;
+        }
         let len = self.anc.len();
         let parent = self.anc.last().copied();
         let (target, target_parent) = match parent {
@@ -2148,7 +2678,9 @@ impl<'t> Walker<'t> {
 
     /// pascalRoutineAround, over `anc`.
     fn routine_around(&mut self, routine: Option<&str>) -> Option<(String, Option<usize>)> {
-        let routine = routine?;
+        // `if (!routine) return null`: an empty name (a routine named by a
+        // zero-width MISSING identifier, `procedure TFoo.;`) is none.
+        let routine = routine.filter(|r| !r.is_empty())?;
         let mut i = self.anc.len();
         while i > 0 {
             i -= 1;
@@ -2205,7 +2737,11 @@ impl<'t> Walker<'t> {
                 }
                 "exprDot" => {
                     if node.kind() == "statement" {
-                        self.extract_parenless_call(child);
+                        // Where the tree has errors, `procedure TFoo.Bar;` may
+                        // parse as one: a routine's header calls nothing (#2514).
+                        if !self.is_header_name(child) {
+                            self.extract_parenless_call(child);
+                        }
                     } else {
                         let receiver = child.named_child(0);
                         self.anc.push(child);
@@ -2241,13 +2777,20 @@ impl<'t> Walker<'t> {
 
     /// extractPascalParenlessName. With a parent, `anc`'s top is that parent.
     fn extract_parenless_name(&mut self, name: Node<'t>, parent: Option<Node<'t>>) {
-        let Some((class_qn, _)) = self.scope_at() else {
+        let Some(scope) = self.scope_at(self.line_of(name)) else {
             return;
         };
+        // Where the tree has errors, a routine's header may parse as
+        // statements (`procedure Foo;`): the name it declares is no call.
+        if self.is_header_name(name) {
+            return;
+        }
+        let ScopeAt { class_qn, text_locals, .. } = scope;
+        let text_locals = text_locals.as_deref();
         let caller = self.top();
         if name.kind() == "identifier" {
             let lower = self.text(name).to_lowercase();
-            if is_not_routine(&lower) || self.local_type(&lower).is_some() {
+            if is_not_routine(&lower) || self.local_type(&lower, text_locals).is_some() {
                 return;
             }
             if self.data_has(class_qn.as_deref(), &lower) {
@@ -2267,7 +2810,7 @@ impl<'t> Walker<'t> {
         let mut target = String::new();
         if let Some(p) = parent.filter(|p| p.kind() == "assignment") {
             if self.with_depth == 0 {
-                match self.assignment_target(p.named_child(0)) {
+                match self.assignment_target(p.named_child(0), text_locals) {
                     Some(AssignTarget::Mode(m)) => mode = m,
                     Some(AssignTarget::Target(t)) => target = format!("={t}"),
                     None => {}
@@ -2288,7 +2831,7 @@ impl<'t> Walker<'t> {
         let gathered = Self::links_bytes(&path);
         self.charge_names(gathered);
         let lower = path[0].to_lowercase();
-        let local = self.local_type(&lower);
+        let local = self.local_type(&lower, text_locals);
         let read = mode != Mode::Call && mode != Mode::Ref;
         if read && is_data_name(path.last().unwrap()) {
             return;
@@ -2316,7 +2859,7 @@ impl<'t> Walker<'t> {
         } else if lower != "self" && is_not_routine(&lower) {
             return;
         }
-        let at_class = class_qn.as_deref().map(|q| format!("@{q}")).unwrap_or_default();
+        let at_class = class_qn.as_deref().filter(|q| !q.is_empty()).map(|q| format!("@{q}")).unwrap_or_default();
         let ref_name = format!("{{{}{}{}}}.{}", mode.as_str(), target, at_class, path.join("."));
         self.charge_names(ref_name.len().saturating_sub(gathered));
         let r = RefRec {
@@ -2358,11 +2901,11 @@ impl<'t> Walker<'t> {
         let Some(target) = target.filter(|t| t.kind() == "identifier") else {
             return;
         };
-        let Some((class_qn, routine)) = self.scope_at() else {
+        let Some(ScopeAt { class_qn, routine, text_locals }) = self.scope_at(self.line_of(target)) else {
             return;
         };
         let name = self.text(target).to_lowercase();
-        if routine.as_deref() == Some(name.as_str()) || self.local_type(&name).is_some() {
+        if routine.as_deref() == Some(name.as_str()) || self.local_type(&name, text_locals.as_deref()).is_some() {
             return;
         }
         self.assigned.entry(class_qn.unwrap_or_default()).or_default().insert(name);
@@ -2453,15 +2996,15 @@ impl<'t> Walker<'t> {
         }
     }
 
-    /// pascalAssignmentTarget (a clean tree has no text locals).
-    fn assignment_target(&mut self, target: Option<Node<'t>>) -> Option<AssignTarget> {
+    /// pascalAssignmentTarget.
+    fn assignment_target(&mut self, target: Option<Node<'t>>, text_locals: Option<&Locals>) -> Option<AssignTarget> {
         let target = target?;
         let mut links = match target.kind() {
             "identifier" => vec![self.text(target).to_string()],
             "exprDot" => self.identifier_path(target)?,
             _ => return None,
         };
-        let local = self.local_type(&links[0].to_lowercase());
+        let local = self.local_type(&links[0].to_lowercase(), text_locals);
         if let Some(t) = local {
             let routine_or_none = t.as_deref().is_none_or(|s| s == ROUTINE_TYPE);
             if links.len() == 1 && routine_or_none {
@@ -2719,7 +3262,7 @@ impl<'t> Walker<'t> {
 
     // --- emission ------------------------------------------------------------------------
 
-    fn emit(self, t0: std::time::Instant) -> EmitOut {
+    fn emit(self, t0: std::time::Instant, no_symbols: bool) -> EmitOut {
         let mut arena = Arena::default();
         let mut tables = Tables::default();
         let opt = |arena: &mut Arena, s: &Option<String>| -> StrRef {
@@ -2802,8 +3345,9 @@ impl<'t> Walker<'t> {
                 from_id_str: NONE_STR,
             });
         }
+        let errors = if no_symbols { arena.put(&crate::tree::no_symbols_warning(self.file_path)) } else { NONE_STR };
         let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let meta = build_meta(&tables, arena.len(), NONE_STR, duration_ms);
+        let meta = build_meta(&tables, arena.len(), errors, duration_ms);
         EmitOut { meta, nodes: tables.nodes, edges: tables.edges, refs: tables.refs, arena: arena.into_vec() }
     }
 }
@@ -2828,6 +3372,51 @@ mod tests {
         assert!(is_event_name("OnClick") && is_event_name("FOnClick") && !is_event_name("Onclick"));
         assert_eq!(lhs_last_name("Self.FOnClick "), Some("FOnClick"));
         assert_eq!(collapse_space_trim(" class  helper\r\n for TFoo "), "class helper for TFoo");
+    }
+
+    /// The source-text patterns of a broken tree are JavaScript's without
+    /// `u`: `\s` is JavaScript's whitespace, `\w` and `\b` are ASCII, `/i`
+    /// folds ASCII letters only, and `(?!=)` is read by hand.
+    #[test]
+    fn text_patterns_are_javascripts() {
+        let h = |s: &str| text_header(s).map(|(indent, name, end)| (indent, name.to_string(), s[end..].to_string()));
+        let some = |i: usize, n: &str, rest: &str| Some((i, n.to_string(), rest.to_string()));
+        assert_eq!(h("  class procedure TFoo<T>.Bar<A, B>(x);"), some(2, "TFoo<T>.Bar<A, B>", "(x);"));
+        assert_eq!(h("\u{3000}CLASS  Function A.B;"), some(1, "A.B", ";"));
+        assert_eq!(h("procedure A<T.B;"), some(0, "A", "<T.B;"));
+        assert_eq!(h("procedure A.;"), some(0, "A", ".;"));
+        assert_eq!(h("procedure\u{feff}A;"), some(0, "A", ";"));
+        assert_eq!(h("procedure\u{85}A;"), None, "U+0085 is not JavaScript's \\s");
+        assert_eq!(h("claſs procedure A;"), None, "`/i` without `u` folds ASCII only");
+        assert_eq!(h("procedure Ä;"), None);
+        assert_eq!(h("procedures A;"), None);
+        assert!(is_header_prefix("  procedure ", 2));
+        assert!(is_header_prefix("class  operator\u{3000}", 0));
+        assert!(!is_header_prefix("procedure", 0));
+        assert!(!is_header_prefix("x procedure ", 0));
+        assert!(!is_header_prefix("procedure\u{85}", 0));
+        assert!(is_resume_line("END;") && is_resume_line("  initialization") && is_resume_line("finalization // x"));
+        assert!(!is_resume_line("  end;") && !is_resume_line("initializationX") && !is_resume_line("end"));
+        assert_eq!(section_line("  Var x: T;"), Some((2, true, 5)));
+        assert_eq!(section_line("\tbegin"), Some((1, false, 6)));
+        assert_eq!(section_line("variant"), None);
+        assert!(begins_body("  BEGIN") && begins_body("asm") && !begins_body("beginning"));
+        let mut locals = Locals::new();
+        text_declarations("a, b: TFoo; c: = 1; d := 2; e: TX.TY.; f: Procedure; g\u{3000},h: Sys.TG", &mut locals);
+        let get = |n: &str| locals.get(n).cloned();
+        assert_eq!(get("a"), Some(Some("TFoo".to_string())));
+        assert_eq!(get("b"), Some(Some("TFoo".to_string())));
+        assert_eq!(get("c"), Some(None));
+        assert_eq!(get("d"), None, "`:=` is no declaration");
+        assert_eq!(get("e"), Some(Some(String::new())), "a type ending in `.` names nothing");
+        assert_eq!(get("f"), Some(Some(ROUTINE_TYPE.to_string())));
+        assert_eq!(get("g"), Some(Some("TG".to_string())));
+        assert_eq!(get("h"), Some(Some("TG".to_string())));
+        assert_eq!(text_result_type("(a: (x)): Sys.TRes;"), None);
+        assert_eq!(text_result_type(" (a: Integer)\n : Sys.TRes;"), Some("TRes".to_string()));
+        assert_eq!(text_result_type(": TQ.;"), Some(String::new()));
+        assert_eq!(split_lines("a\r\nb\rc\n"), vec!["a", "b\rc", ""]);
+        assert_eq!(text_comments().replace_all("a { b } (* c\n *) d // e\nf {", " "), "a     d  \nf {");
     }
 
     #[test]
