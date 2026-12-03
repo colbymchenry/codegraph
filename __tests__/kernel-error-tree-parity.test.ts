@@ -17,6 +17,10 @@
  *    equal the reference in full objects, in order, errors included; LF,
  *    CRLF, and for C a text outside ASCII. A broken C++ file outside ASCII
  *    still defers; a clean one does not.
+ * 2d. Go (policy All): as Java.
+ * 2e. Objective-C (policy All): the same, a `.mm` path compared whole and on
+ *    the engine's own path (the Objective-C++ split); an `@implementation`
+ *    the parser gave up on in a `.mm` is read as the class's.
  * 3. A language on policy Defer still defers a broken file.
  * 4. Policy Ascii, set per thread through the test-support export, on
  *    languages that ship on All.
@@ -32,6 +36,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { spawnSync } from 'child_process';
 import { extractFromSource } from '../src/extraction';
+import { TreeSitterExtractor } from '../src/extraction/tree-sitter';
+import { EXTRACTORS } from '../src/extraction/languages';
 import { getParser, initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
 import { getKernel, tryKernelExtract, resetKernelForTests } from '../src/extraction/kernel';
 import { parseWithinBudget } from '../src/extraction/parse-budget';
@@ -658,6 +664,102 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
     });
   });
 
+  describe('2e. Objective-C reads its trees with errors natively', () => {
+    /**
+     * The kernel's reading of `source` as Objective-C equals the wasm walker's
+     * of the same text, in full objects and in order, errors included. A `.mm`
+     * path is compared whole (the kernel was called with the whole text; the
+     * engine's own path splits it, and that path is compared on its own).
+     */
+    function assertParity(filePath: string, source: string, minNodes = 1): ExtractionResult {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'objc';
+      delete process.env.CODEGRAPH_KERNEL;
+      const pre = EXTRACTORS.objc!.preParse!(source, filePath);
+      expect(kernel.debugTree('objc', pre, 'utf8', BUDGET_MS).startsWith('E'), `${filePath}: a tree with an error`).toBe(true);
+      const viaKernel = tryKernelExtract(filePath, source, 'objc');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = filePath.endsWith('.mm')
+        ? new TreeSitterExtractor(filePath, source, 'objc').extract()
+        : extractFromSource(filePath, source, 'objc');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = canon(viaKernel!);
+      const w = canon(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      if (filePath.endsWith('.mm')) {
+        // The engine's path: the Objective-C++ split, each part through the kernel.
+        const viaEngine = canon(extractFromSource(filePath, source, 'objc'));
+        process.env.CODEGRAPH_KERNEL = '0';
+        const viaEngineWasm = canon(extractFromSource(filePath, source, 'objc'));
+        delete process.env.CODEGRAPH_KERNEL;
+        expect(viaEngine, `${filePath}: the engine path`).toEqual(viaEngineWasm);
+      }
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    for (const [name, minNodes] of [
+      ['broken-shapes.m', 20],
+      ['broken-wide.m', 8],
+      ['broken-impl.mm', 5],
+    ] as const) {
+      it(`${name}, LF and CRLF`, () => {
+        assertParity(`src/${name}`, read(name), minNodes);
+        assertParity(`src/crlf-${name}`, crlf(read(name)), minNodes);
+      });
+    }
+
+    it('an @implementation the parser gave up on in a .mm: its methods are the class\'s', () => {
+      // The walker read these as functions with no owner before it took the
+      // reference's holdsBrokenImplementation path.
+      const result = assertParity('src/broken-impl.mm', read('broken-impl.mm'), 5);
+      const methods = result.nodes.filter((n) => n.kind === 'method').map((n) => n.qualifiedName);
+      expect(methods).toEqual(['Engine::engineWithParts:', 'Engine::initWithParts:']);
+      // The same text as a `.m` is not read that way, in either extractor.
+      const asM = assertParity('src/broken-impl.m', read('broken-impl.mm'), 3);
+      expect(asM.nodes.filter((n) => n.kind === 'method')).toEqual([]);
+    });
+
+    // One shape per text (kernel-error-trees.md, the Objective-C table).
+    const OBJC_SHAPES: Record<string, [string, string]> = {
+      'a chained send whose inner selector is one MISSING keyword (`innerSelector ? … : methodName`)': ['src/shape.m', 'void f(void) { x = [[Foo] go]; }\n'],
+      'an initializer with nothing after `=`': ['src/shape.m', 'static NSString *const kKey = ;\nint x = ;\nint y = 1;\n'],
+      'a message whose arguments never close': ['src/shape.m', '@implementation A\n- (void)m { [self n:1 o:; }\n- (void)k { [self m]; }\n@end\n'],
+      'a property and an import with nothing named': ['src/shape.m', '#import \n#import ""\n@interface A\n@property (nonatomic, strong) NSString *;\n@property int x;\n@end\n'],
+      'a class with an empty superclass and protocol list': ['src/shape.m', '@interface A : { }\n@end\n@interface B : NSObject <P, >\n- (void)m;\n@end\n'],
+      'an implementation without a name': ['src/shape.m', '@implementation\n- (void)m { g(); }\n@end\n@implementation C\n- (void)n {}\n@end\n'],
+      'a conditional in an enum body': ['src/shape.m', 'enum E {\n  A,\n#if X\n  B,\n#endif\n};\n@interface Foo : NSObject\n- (void)bar;\n@end\n'],
+      'function values in a call that never closes': ['src/shape.m', 'void f(void) {}\nvoid g(void) { reg(f, &f, @selector(f), @selector(a:b:), ; }\nstatic void (*tbl[])(void) = { f, , g };\n'],
+      'a block that never closes': ['src/shape.m', 'void f(void) { dispatch_async(q, ^{ [self g]; ); }\nvoid h(void) { f(); }\n'],
+      'an @implementation the parser gave up on, two classes': ['src/shape.mm', '@implementation A\n- (void)m { R r = Make({{0,0}, s}); }\n- (void)n { [self m]; }\n@end\n@implementation B\n- (void)z {}\n@end\n'],
+      'nothing but an error (no symbol: the parse warning)': ['src/shape.m', '$$$ ( ( (\n'],
+    };
+    for (const [shape, [file, text]] of Object.entries(OBJC_SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertParity(file, text);
+        assertParity(file.replace('shape', 'shape-crlf'), crlf(text));
+      });
+    }
+
+    it('the parse warning of an Objective-C file with no symbol is the reference\'s', () => {
+      const result = assertParity('src/only-errors.m', '$$$ ( ( (\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'src/only-errors.m: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+    });
+  });
+
   describe('3. a language on policy Defer still defers a broken file', () => {
     for (const language of Object.keys(SNIPPETS)) {
       it(language, () => {
@@ -672,8 +774,8 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
       });
     }
 
-    it('every language but python, java, go, c and cpp is on Defer', () => {
-      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii' };
+    it('every language but python, java, go, c, cpp and objc is on Defer', () => {
+      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all' };
       const policies = Object.fromEntries(Object.keys(SNIPPETS).map((l) => [l, kernel.debugErrorTreePolicy(l)]));
       for (const [language, policy] of Object.entries(policies)) {
         expect(policy, language).toBe(shipped[language] ?? 'defer');

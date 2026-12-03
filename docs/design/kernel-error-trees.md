@@ -1,6 +1,6 @@
 # The native kernel reads a tree with errors itself
 
-**Status:** the mechanism is in every walker; Python, Java, Go and C use it for
+**Status:** the mechanism is in every walker; Python, Java, Go, C and Objective-C use it for
 every file (policy `All`) and C++ for every all-ASCII file (policy `Ascii`);
 every other language still defers a tree with an error (policy `Defer`). This document is the design, the evidence, and the recipe for
 moving one more language over.
@@ -15,20 +15,20 @@ skips in bytes, web-tree-sitter hands the grammar UTF-16 while the kernel parsed
 UTF-8, and the two encodings build different trees for some broken files.
 
 The fallback costs a deferring file two parses, keeps the TypeScript walkers
-alive, and is why three languages are not routed by default. A native parse of
+alive, and is why two languages are not routed by default. A native parse of
 the same text **as UTF-16** builds the reference's own tree, so the kernel can
 read it.
 
 ## The mechanism (`codegraph-kernel/src/tree.rs`)
 
 Every walker gets its tree from one entry, `tree::parse(parser, source,
-language)` (or `tree::parse_stopping_in_error` for the two walkers whose parse
-stops early, Objective-C and COBOL). It parses UTF-8 through `parse_budget`
+language)` (or `tree::parse_stopping_in_error` for the walker whose parse
+stops early on `Defer`, COBOL; Objective-C's did until it moved to `All`). It parses UTF-8 through `parse_budget`
 exactly as before. Then, by the language's policy:
 
 - `Defer`: a tree with an error returns the walker's own `defer:` error, the
-  same bytes as before (`tree::DEFER_ERRORS`, and Objective-C's "parse in error"
-  message for a parse it stopped).
+  same bytes as before (`tree::DEFER_ERRORS`, also for a parse COBOL's walker
+  stopped).
 - `Ascii`: an all-ASCII text with an error is parsed again as UTF-16 and that
   tree is handed back; a text with any character outside ASCII defers as under
   `Defer`.
@@ -821,6 +821,193 @@ kernel builds; `cargo test --release` 95 passed; the kernel suites 31 files,
 line for line for Go (two repositories) and, as before, for Python, Java, C and
 C++. The full suite: 1,030 files passed and 2 skipped, 13,540 tests passed, 0
 failed.
+
+## Objective-C (policy `All`)
+
+tree-sitter-objc's scanner asks the platform nothing, so its UTF-16 tree is the
+reference's on every text: `objc` is on `All`. Its walker used to stop the
+UTF-8 parse of a file sure to hold an error (`tree::parse_stopping_in_error`)
+so that a deferring file cost little; under `All` that early stop is what
+`tree::parse` does anyway before the UTF-16 parse, so the walker calls
+`tree::parse` and the special entry keeps one caller, COBOL. Objective-C was
+opt-in until now (a quarter to a third of real files have an error, and each
+paid a native parse before the wasm one); it is routed by default in the same
+change.
+
+The reference's one path for a tree with an error is the hook's second branch
+(`holdsBrokenImplementation` / `visitBrokenImplementations` in
+`languages/objc.ts`): in a `.mm` file, an `ERROR` node with an
+`@implementation` keyword among its children is what the parser left of an
+`@implementation` it gave up on (C++ in a method body: a brace initializer, a
+lambda), and its methods are read as the class's. A `.mm` reaches the walker
+in parts (`objcpp-extractor.ts`) with the `.mm` path, or whole when the
+Objective-C++ split finds no C++, and on both the path is live: the real
+`.mm` files of Texture and realm-swift hold 20 such parts.
+
+| Shape (in a tree with an error) | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse | warns `parse produced no symbols (tree has errors)`; an import node is a symbol | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| an `ERROR` node of a `.mm` holding `@implementation Name … @end` | the first class of that name, else one minted at the keyword and ending at the class's last definition or `@end`; only a `method_definition` of an `implementation_definition` is the class's; an `instance_variables` block inside a class is skipped; then the subtree is scanned for function values from the outer scope | `visitNode` hook, `visitBrokenImplementations` | walked the `ERROR` node like any other: the methods were functions with no owner | `visit_broken_implementations`, a transcription |
+| a chained send `[[Foo x] y]` whose inner selector is one zero-width MISSING keyword (`x = [[Foo] go];`) | `innerSelector ? … : methodName`: an empty selector is falsy, the call is `go` | `extractCall` (message branch) | `Foo.().go` | the empty selector falls through |
+| an `@interface` with a `compound_statement` child | `resolveBody` takes it as the body to walk | `extractClass` | walked the node | `resolve_body` first, as the reference (no tree seen has one) |
+| an `attribute` (`[[nodiscard]]`) as a direct child of a function, method, class or property | a `decorates` reference from the declaration | `extractDecoratorsFor` | none | transcribed (in every tree seen the grammar puts `attribute` under an `attribute_declaration`, so no text reached it); the walk back over preceding siblings needs `decorator`, `annotation` or `marker_annotation`, which this grammar has none of |
+| a definition, class, protocol, property, import or enumerator named by a zero-width MISSING identifier | `createNode` returns null for an empty name; a property's hook name `''` stops `??` and the property is skipped | `createNode`, `extractProperty` | the same | none |
+| an empty superclass or protocol entry | a reference named `''` | `extractInheritance` | the same | none |
+| a declaration with nothing after `=` | `initSignature('')` is undefined | `extractVariable` | `init_signature` | none (fixed for Python) |
+| an `ERROR` child of the translation unit, a body, an `@implementation` | walked like any node | `visitNode`, `visitFunctionBody` | `named_children` includes it | none |
+| a character outside ASCII in a broken file | positions in UTF-16 columns | — | read through the translated offsets | none |
+
+Read against the reference with no change needed: `createNode` (the
+function/method end-line extension never fires: `resolveBody` gives a child),
+`extractName` (the selector and unnamed-type hooks with `??` and `if
+(hookName)`, the declarator walk, the identifier fallback),
+`extractObjcReturnType`, `extractObjcPropertyName` and `extractProperty`,
+`extractFunction` / `extractMethod`, `extractInterface`, `extractAggregate`,
+`extractEnum` / `extractEnumMembers` (no `class_body` in this grammar),
+`extractTypeAlias` (the struct, union and enum paths, `findChildByTypes`),
+`extractVariable` (C's declarators plus a bare identifier), `extractImport`
+(`/^<|>$/g`, an empty `string_literal`), `extractCall` (the message branch,
+the class-message `references` ref, the generic field branch with its literal
+receivers, the parenthesized-callee pattern), the function-value capture
+(`cFamilySpec` with `selector_expression`, the `rhs` left-hand-side fallback,
+the stoplist) and its flush, `getPrecedingDocstring` and `cleanCommentMarkers`
+(the walker's own copies, JavaScript's `trim`, `\s` and multiline `^`), and
+`extractInheritance` for every kind but `class_interface` (no child kind it
+tests exists in this grammar but `field_declaration_list`, whose children it
+tests the same way). `paren_conversion` and `lhs_last_name` keep the walker's
+private copies, already JavaScript's `\s` and ASCII `\w`. Value reads,
+static-member reads and type annotations are not Objective-C's
+(`VALUE_REF_LANGS`, `STATIC_MEMBER_LANGS`, `TYPE_ANNOTATION_LANGUAGES`); the
+object-literal owners are TypeScript's and JavaScript's. No hash container's
+order reaches the output (the walker's maps and sets are read by key), and no
+path of the reference asks the runtime's Unicode tables.
+
+Shapes left deferring: none. No Objective-C file defers for a parse error.
+
+Reference bugs met and kept: none new. One trap of the review tools, not of
+either extractor: a text whose parse runs past the budget on both arms (a
+429-character random-token text runs more than 150 s in the wasm parser and
+past 60 s natively) leaves the wasm parser holding the stopped parse, and the
+next `parser.parse` resumes it unless `parser.reset()` is called; a harness
+that dumps the wasm tree under its own deadline must reset after a stop.
+
+### Results for Objective-C
+
+All measured on the build of this change (macOS, Apple silicon; the machine
+was shared with other agents' runs and a virtual machine throughout, load
+average 45 to 96, so the speed numbers carry noise, the arms of a round
+equally).
+
+**Parity, real code** (`kernel-parity.mjs --lang objc`, then the
+emission-order check over the same files, a `.h` as the engine detects it and
+a `.mm` on the engine's own path): AFNetworking 74 files (5 read from a tree
+with an error), SDWebImage 243 (18), Texture 808 (60, and 264 `.mm`),
+asi-http-request 110 (3, pre-ARC), YYKit 250 (53, macros), CocoaLumberjack
+211 (12, macros), realm-swift 237 (95, and 50 `.mm`), FLEX 421 (23, 3 `.mm`),
+RestKit 258 (27, 1 `.mm`), ShareKit 702 (68, pre-ARC): 3,314 files, 364 read
+from a tree with an error, none deferred, 0 differences, 0 kernel failures,
+in either compare. The `.mm` files' parts: 343 Objective-C parts (162 with
+an error, 20 of them holding an `@implementation` the parser gave up on), all
+read; 42 C++ parts (5 with an error), 41 read and 1 deferred (C++ on `Ascii`:
+an error and a character outside ASCII); 384 of the 385 parts read natively.
+
+**Parity, damaged and scrambled code** (the ten repositories): `--damage 3`
+with seeds 101, 202 and 303, about 29,500 damaged texts (39,447 compares with
+the files as written), 11,091 on a tree with an error; `--scramble 15` with
+seeds 303 and 404 and `--scramble 40` with seeds 505 and 606, about 163,000
+scrambled texts (176,453 compares), 129,294 on a tree with an error; 0
+differences, 0 kernel failures, two parse timeouts on each arm (the same
+texts), no hang. Random-token and hand-built texts (`@` keywords, selectors,
+blocks, the React Native and Foundation macros, C++ in `@implementation`s,
+characters outside ASCII and the characters no clean file holds), every
+hand-built one as a `.m` and as a `.mm`, 41,977 of them over two seeds, each
+tree compared with the wasm tree of the pre-parsed text and each `.mm` also
+compared on the engine's path: every tree equal, 0 differences, 0 failures, 0
+deferrals. The crash check (the Objective-C walker fed cut and damaged
+Objective-C, Objective-C++, C, C++, TypeScript and Python files through
+`extractFile` in a child process): 8,712 cases, 0 crashes, 0 errors that were
+neither `defer:` nor `timeout:`.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build, both
+parsers, on one repository per kernel language (AFNetworking for
+Objective-C), four CFML repositories, the test fixtures and the nine other
+Objective-C repositories above, in the default environment (where the previous
+build read Objective-C with the reference, it being opt-in there) and with
+`CODEGRAPH_KERNEL=0`: 40 of 40 identical each way. The sweep with every language routed over one
+repository per language, against the previous build: line for line the same
+but for Objective-C (AFNetworking with one damaged copy per file, 26 texts
+read from a tree with an error, none deferred, where 26 deferred).
+
+**Speed** (whole-folder extraction on the engine's path, `.m`, `.mm` and `.h`,
+medians of five interleaved rounds; this build's kernel / the reference / the
+previous build's kernel arm with Objective-C routed by name): realm-swift (95
+of 237 files with an error, and 50 `.mm`) 2,423 / 2,936 / 3,482 ms; Texture
+2,112 / 2,801 / 2,882; YYKit 964 / 1,455 / 1,357; CocoaLumberjack 347 / 615 /
+522; ShareKit 355 / 713 / 437; FLEX 1,054 / 1,798 / 1,109; SDWebImage 593 /
+997 / 661; AFNetworking 181 / 398 / 204; asi-http-request 256 / 636 / 369;
+RestKit (nine rounds) 452 / 849 / 548. The kernel is 1.21 to 2.48 times as fast
+as the reference on all ten. The clean path, the kernel alone over the clean
+files of five of the repositories (521 files), best of fifteen passes,
+alternated: 268 → 267 ms and 488 → 489 ms. Large broken files (three local
+errors each), the kernel arm against the reference: methods of one
+`@implementation` 414 / 1,683 / 11,250 ms against 662 / 2,731 / 9,728 ms at
+0.3 / 1.2 / 3.9 MB; classes 413 / 1,772 / 6,530 against 1,010 / 3,226 /
+15,864 ms; a `.mm` whose `@implementation` the parser gives up on 664 / 2,758 /
+7,488 against 1,113 / 4,810 / 16,054 ms. The 3.9 MB methods file is the one
+case slower than the reference: its UTF-8 parse never finds every version in
+error at a progress report, so it runs to the end (5.7 s) before the UTF-16
+parse (5.7 s), where the 1.2 MB file of the same shape stops early; each parse
+is linear in the size. The previous build's kernel arm took 13.7 s on it (the
+same UTF-8 parse, then a deferral to the reference).
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use: Masonry, fmdb, MBProgressHUD, pop, IGListKit, ReactiveObjC).
+The whole change to the walker was read against `languages/objc.ts` and the
+reference's class and decorator extractors, the broken-implementation branch
+statement by statement; the rest of the walker is the port's, unchanged, and
+rests on the sweeps. No finding in the code. One comment was corrected: a file
+with an error is parsed twice natively (as UTF-8, then as UTF-16); what ended
+is a file being parsed by both engines. macOS: `cargo test --release` 95
+passed. Random-token and hand-built texts (56 of them written from the
+reading, each clean and broken; half run as `.mm`, where the engine's own path
+is compared as well): 84,188, every tree equal to the wasm tree; `--damage 3`,
+two seeds: 6,073 texts, 2,602 from a tree with an error; `--scramble 8`, two
+seeds: 9,179 texts; 0 differences and 0 deferred in all three. Whole-project
+graphs against the previous build: 32 of 32 identical.
+
+The change was then rebased by the reviewer onto main (the walker, its
+fixtures and its parity test byte-identical to the reviewed commit). On the
+rebased commit: kernel suites 33 files, 735 tests. The regression gate
+PASS (173 projects, 171 growth cases, `expected.json` unchanged); the full
+suite 1,030 files passed and 2 skipped, 13,545 tests passed, 0 failed.
+Speed, whole folders on the engine's path, the kernel against the reference,
+medians of seven interleaved rounds, node counts equal: IGListKit 336 → 157
+ms, ReactiveObjC 289 → 152, Masonry 130 → 81, fmdb 89 → 45, pop 49 → 36,
+MBProgressHUD 31 → 17: 1.35 to 2.13 times the reference's speed.
+
+**Windows 11 (ARM64, MSVC), on the commit that stacks the Pascal change on
+this one** (it does not touch the Objective-C walker), with the host quiet:
+the kernel builds; `cargo test --release` 96 passed; the kernel suites 31
+files, 737 tests; the Objective-C, Pascal and error-tree test files 34 files,
+621 tests. Objective-C against the reference in emission order: six
+repositories with damage, 4,014 texts, 1,730 from a tree with an error, and
+22,087 random-token and hand-built texts, half of them as `.mm` with the
+engine's own path compared; 0 differences. `kernel-parity.mjs --damage 1
+--scramble 4` with one seed gives macOS's counts line for line on all six
+repositories. Speed, whole folders on the engine's path, the kernel against
+the reference (medians of three passes, arms in turn, twice): 1.7 to 2.3
+times the reference's speed (IGListKit 255 ms against 574 ms, ReactiveObjC 229
+against 471, Masonry 118 against 219, fmdb 78 against 147, pop 54 against 91,
+MBProgressHUD 27 against 51). The full suite: 1,027 files passed and 5
+skipped, 13,466 tests passed, 0 failed.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the same stacked commit:** the
+kernel builds; `cargo test --release` 96 passed; the kernel suites 31 files,
+737 tests; the error-tree and function-pointer test files 223 tests.
+`kernel-parity.mjs --damage 1 --scramble 4` with one seed gives macOS's counts
+line for line for Objective-C (three repositories, one of them mostly `.mm`)
+and, as before, for Python, Java, C, C++ and Go. The full suite: 1,030 files
+passed and 2 skipped, 13,555 tests passed, 0 failed.
 
 ## The recipe: moving one more language off `Defer`
 
