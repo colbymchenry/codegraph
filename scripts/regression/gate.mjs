@@ -96,6 +96,12 @@ const REAL_FILES = [
     url: 'https://raw.githubusercontent.com/lucee/Lucee/79375dc4ff4428802c4827ba6ba7b48b33b18c62/test/tickets/LDEV5143.cfc',
     sha256: '8b94a4531ba6adc8d1340c4ae8bf5d0add76c7aff7811320e1422659a290386d',
   },
+  {
+    project: 'real/rustfmt-imports-granularity',
+    why: "rustfmt's import tests: Rust `use`s whose paths start with the names they bring in (`use a::{d, e, b, a, f};`), which hung reference resolution",
+    url: 'https://raw.githubusercontent.com/rust-lang/rustfmt/2105c0021af8129eec928dae7590c6f32a99a852/tests/source/imports/imports_granularity_crate.rs',
+    sha256: 'a50bbc8e126ef64b4e540c1b3394955ee984e0a87fed38fe633e24f892140e7d',
+  },
 ];
 /** A project may take this many times what it took when its budget was set, and never under 5 s. */
 const BUDGET_TIMES = 5;
