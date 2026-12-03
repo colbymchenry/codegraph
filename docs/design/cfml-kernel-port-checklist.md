@@ -279,10 +279,15 @@ Checked on the vendored build:
    body, class body and walked initializer gets one cursor of its own (one per
    symbol, never per node). Only the rare JS-store paths (RTK handlers) fall
    back to the shared `docstring::preceding_docstring` tree walk.
-4. **A decorator as a preceding sibling cannot occur** in this grammar
+4. **A decorator as a preceding sibling occurs only in a tree with an error**
    (`decorator` appears only as a field of `method_definition` /
-   `field_definition`). The walker defers the file if it ever meets one, so the
-   preceding-sibling decorator loop of extractDecoratorsFor needs no port.
+   `field_definition`; error recovery can leave `@a function f() {}` as a
+   decorator before the declaration, in an `ERROR`). The walker deferred such a
+   file until it read trees with errors (2026-12-03,
+   `docs/design/kernel-error-trees.md`); it now carries the run of decorators
+   before each child through the child scan, as it carries the comment run, and
+   ports the preceding-sibling loop of extractDecoratorsFor (nearest first,
+   after the declaration's own).
 
 ## The gate table — every language set and `this.language ===` test
 
