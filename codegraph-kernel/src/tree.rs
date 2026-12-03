@@ -9,14 +9,17 @@
 //! language of the kernel, docs/design/kernel-error-trees.md). So [`parse`]
 //! parses UTF-8 as before, and when that tree has an error and the language's
 //! [`Policy`] allows it, parses the text again as UTF-16 and hands back that
-//! tree, which is the reference's own.
+//! tree, which is the reference's own. A language on `All` may instead parse
+//! every file once, as UTF-16 only ([`first_parse_for`]): its UTF-16 tree is
+//! the reference's on every text, so a file with an error is parsed once.
 //!
 //! The walkers keep reading UTF-8 offsets: [`Node`] and [`TreeCursor`] wrap
 //! tree-sitter's with the same methods, and over a UTF-16 tree they translate
 //! every offset and position to the UTF-8 byte offsets and byte columns of the
 //! walker's `&str` (and the other way for the few methods that take one), from
 //! a table built once per file ([`Utf16Map`]). Over a UTF-8 tree they pass
-//! straight through. A clean file takes exactly the path it took before.
+//! straight through. Under UTF-8 first a clean file takes exactly the path it
+//! took before; under UTF-16 only every file is read through the translation.
 //!
 //! Positions of a UTF-16 tree fall on whole characters: tree-sitter's UTF-16
 //! decoder reads a surrogate pair as one code point and its lexer only ever
@@ -40,7 +43,8 @@ pub enum Policy {
     /// Parse an all-ASCII text again as UTF-16 and walk that tree; a text
     /// with any character outside ASCII defers as under `Defer`.
     Ascii,
-    /// Parse the text again as UTF-16 and walk that tree.
+    /// Parse the text again as UTF-16 and walk that tree, or parse every text
+    /// once, as UTF-16 only, by the language's [`FirstParse`].
     All,
 }
 
@@ -106,11 +110,77 @@ pub fn policy_for(language: &str) -> Policy {
     }
 }
 
+/// Which parse a language on policy `All` makes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirstParse {
+    /// UTF-8 first: a clean tree is walked as it is; a tree with an error is
+    /// parsed again as UTF-16 (the UTF-8 parse stops early when it can).
+    Utf8,
+    /// UTF-16 only: every file is parsed once, as UTF-16, and walked through
+    /// the offset-translating wrapper, clean or not.
+    Utf16,
+}
+
+/// The first parse of each language on policy `All` (any other policy always
+/// parses UTF-8 first: an `Ascii` language's UTF-16 tree is the reference's
+/// only on ASCII text). Under `All` the UTF-16 tree is the reference's on
+/// every text, so parsing UTF-16 only changes no result: it saves the UTF-8
+/// parse of a file with an error and costs a clean file its UTF-16 copy, its
+/// offset table (outside ASCII) and the translation of every offset the walker
+/// reads. Chosen per language from measurements on real repositories
+/// (docs/design/kernel-error-trees.md, "Which parse comes first"): UTF-16 only
+/// where it is faster on repositories with errors and costs a clean one less
+/// than it saves; within the noise, UTF-8 first. Measured on macOS (the kernel's
+/// own time, minimum of nine passes, the two in turn): a clean file costs 0 to
+/// 0.9% more under UTF-16 only, a file with an error 30 to 45% less. Each line
+/// gives a clean repository and the files in error of one, UTF-8 first →
+/// UTF-16 only.
+pub fn first_parse_for(language: &str) -> FirstParse {
+    if let Some(f) = first_parse_override_for(language) {
+        return f;
+    }
+    match language {
+        "java" => FirstParse::Utf16,   // gson 224.0 → 224.8 ms; lombok's 100 broken files 42.6 → 27.8 ms (the repository 625 → 612)
+        "python" => FirstParse::Utf16, // flask 66.1 → 66.5 ms; cpython's 100 broken files 517 → 343 ms (the repository 5,900 → 5,766)
+        "go" => FirstParse::Utf16,     // yaegi 2,699 → 2,704 ms; gopls's marker tests, 668 broken files, 154 → 85 ms
+        "c" => FirstParse::Utf16,      // redis's clean files 1,290 → 1,302 ms; its 107 broken ones 995 → 698 ms (FreeRTOS, 65% broken, 1,316 → 972)
+        "objc" => FirstParse::Utf16,   // realm-swift's clean files 78.5 → 79.0 ms; its 14 broken ones 673 → 435 ms
+        "pascal" => FirstParse::Utf16, // mORMot2's clean files 382 → 384 ms; its 218 broken ones 3,088 → 2,152 ms (DWScript, 84% broken, 1,776 → 1,356)
+        // Solidity, Nix, COBOL and Erlang moved to `All` beside this change and are not
+        // measured yet: UTF-8 first, like every language on another policy.
+        _ => FirstParse::Utf8,
+    }
+}
+
 thread_local! {
     /// Test support (`debug_set_error_tree_policy`): policies set on this
     /// thread for some language ids, in place of the table's. Per thread, so
     /// a test changes only the extractions it runs itself.
     static OVERRIDES: RefCell<Vec<(String, Policy)>> = const { RefCell::new(Vec::new()) };
+    /// Test support (`debug_set_first_parse`): first parses set on this
+    /// thread for some language ids, in place of [`first_parse_for`]'s table.
+    static FIRST_OVERRIDES: RefCell<Vec<(String, FirstParse)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn first_parse_override_for(language: &str) -> Option<FirstParse> {
+    FIRST_OVERRIDES.with(|o| {
+        let o = o.borrow();
+        if o.is_empty() {
+            return None;
+        }
+        o.iter().find(|(l, _)| l == language).map(|(_, f)| *f)
+    })
+}
+
+/// Set (`Some`) or clear (`None`) this thread's first parse for `language`.
+pub fn set_first_parse_override(language: &str, first: Option<FirstParse>) {
+    FIRST_OVERRIDES.with(|o| {
+        let mut o = o.borrow_mut();
+        o.retain(|(l, _)| l != language);
+        if let Some(f) = first {
+            o.push((language.to_string(), f));
+        }
+    });
 }
 
 fn override_for(language: &str) -> Option<Policy> {
@@ -176,7 +246,8 @@ impl Tree {
         TreeCursor { c: self.tree.walk(), map: self.map.as_deref() }
     }
 
-    /// Whether this tree was parsed as UTF-16 (its UTF-8 tree had an error).
+    /// Whether this tree was parsed as UTF-16 (its UTF-8 tree had an error, or
+    /// its language parses UTF-16 only).
     pub fn is_utf16(&self) -> bool {
         self.map.is_some()
     }
@@ -184,9 +255,10 @@ impl Tree {
 
 /// The parse every walker makes: UTF-8 through `parse_budget::parse`; a tree
 /// with an error defers (`DEFER_ERRORS`) or is parsed again as UTF-16, by
-/// `language`'s policy.
+/// `language`'s policy. A language on `All` whose first parse is UTF-16 only
+/// is parsed once, as UTF-16, whatever its text holds.
 pub fn parse(parser: &mut Parser, source: &str, language: &str) -> Result<Tree, String> {
-    parse_with(parser, source, policy_for(language), None)
+    parse_with(parser, source, policy_for(language), first_parse_for(language), None)
 }
 
 /// The UTF-8 tree whatever it holds: `parse_budget::parse` and nothing else
@@ -195,7 +267,11 @@ pub fn parse_utf8(parser: &mut Parser, source: &str) -> Result<Tree, String> {
     Ok(Tree { tree: crate::parse_budget::parse(parser, source)?, map: None })
 }
 
-fn parse_with(parser: &mut Parser, source: &str, policy: Policy, stopped: Option<&str>) -> Result<Tree, String> {
+fn parse_with(parser: &mut Parser, source: &str, policy: Policy, first: FirstParse, stopped: Option<&str>) -> Result<Tree, String> {
+    if policy == Policy::All && first == FirstParse::Utf16 {
+        // One parse, the reference's own tree whatever the text holds.
+        return reparse_utf16(parser, source);
+    }
     let reparse = match policy {
         Policy::Defer => false,
         Policy::Ascii => source.is_ascii(),
@@ -231,9 +307,19 @@ pub fn reparse_utf16(parser: &mut Parser, source: &str) -> Result<Tree, String> 
     // parse unless the parser is reset: without this the UTF-16 parse would
     // carry on the stopped UTF-8 one.
     parser.reset();
-    let units: Vec<u16> = source.encode_utf16().collect();
+    let ascii = source.is_ascii();
+    // An ASCII text's units are its bytes, widened: an exact-size copy the
+    // compiler vectorizes (`encode_utf16` sizes its vector by guesses).
+    let units: Vec<u16> = if ascii {
+        source.bytes().map(u16::from).collect()
+    } else {
+        let mut units = Vec::with_capacity(source.len());
+        units.extend(source.encode_utf16());
+        units
+    };
     let tree = crate::parse_budget::parse_utf16(parser, &units)?;
-    Ok(Tree { tree, map: Some(Box::new(Utf16Map::new(source))) })
+    drop(units);
+    Ok(Tree { tree, map: Some(Box::new(if ascii { Utf16Map { at8: Vec::new() } } else { Utf16Map::new(source) })) })
 }
 
 /// Translates the byte offsets of a UTF-16 tree (two bytes per code unit) to
@@ -880,17 +966,17 @@ mod tests {
     fn each_policy_on_clean_broken_ascii_and_broken_wide_texts() {
         let mut p = parser("python");
         for policy in [Policy::Defer, Policy::Ascii, Policy::All] {
-            let t = parse_with(&mut p, clean(), policy, None).expect("a clean text never defers");
+            let t = parse_with(&mut p, clean(), policy, FirstParse::Utf8, None).expect("a clean text never defers");
             assert!(!t.is_utf16(), "{policy:?}: a clean text keeps its UTF-8 tree");
         }
         for (text, ascii) in [(broken_ascii(), true), (broken_wide(), false)] {
-            let defer = parse_with(&mut p, text, Policy::Defer, None).err().expect("Defer defers");
+            let defer = parse_with(&mut p, text, Policy::Defer, FirstParse::Utf8, None).err().expect("Defer defers");
             assert_eq!(defer, DEFER_ERRORS);
-            let stopped = parse_with(&mut p, text, Policy::Defer, Some("defer: stopped")).err().expect("Defer defers");
+            let stopped = parse_with(&mut p, text, Policy::Defer, FirstParse::Utf8, Some("defer: stopped")).err().expect("Defer defers");
             assert!(stopped == "defer: stopped" || stopped == DEFER_ERRORS, "{stopped}");
-            let all = parse_with(&mut p, text, Policy::All, None).expect("All walks it");
+            let all = parse_with(&mut p, text, Policy::All, FirstParse::Utf8, None).expect("All walks it");
             assert!(all.is_utf16() && all.root_node().has_error());
-            match parse_with(&mut p, text, Policy::Ascii, None) {
+            match parse_with(&mut p, text, Policy::Ascii, FirstParse::Utf8, None) {
                 Ok(t) => assert!(ascii && t.is_utf16(), "{text:?}"),
                 Err(e) => assert!(!ascii && e == DEFER_ERRORS, "{text:?}: {e}"),
             }
@@ -911,11 +997,11 @@ mod tests {
     #[test]
     fn both_parses_share_the_deadline() {
         let mut p = parser("python");
-        let ok = crate::parse_budget::with_budget(Some(10_000), || parse_with(&mut p, broken_wide(), Policy::All, None));
+        let ok = crate::parse_budget::with_budget(Some(10_000), || parse_with(&mut p, broken_wide(), Policy::All, FirstParse::Utf8, None));
         assert!(ok.expect("parses within its budget").is_utf16());
         // A text that takes a while, and no budget to speak of.
         let big = "def f(:\n    return [1, 2, 3]\n".repeat(50_000);
-        let err = crate::parse_budget::with_budget(Some(1), || parse_with(&mut p, &big, Policy::All, None)).err();
+        let err = crate::parse_budget::with_budget(Some(1), || parse_with(&mut p, &big, Policy::All, FirstParse::Utf8, None)).err();
         assert!(err.as_deref().is_some_and(|e| e.starts_with("timeout:")), "{err:?}");
     }
 
@@ -929,7 +1015,7 @@ mod tests {
         let text = format!("class :\n{}", "x = 1\n".repeat(20_000));
         let stopped = crate::parse_budget::parse_unless_in_error(&mut p, &text).expect("no timeout");
         assert!(stopped.is_none(), "the UTF-8 parse stops in error");
-        let t = parse_with(&mut p, &text, Policy::All, None).expect("walks");
+        let t = parse_with(&mut p, &text, Policy::All, FirstParse::Utf8, None).expect("walks");
         assert!(t.is_utf16());
         // The stopped UTF-8 parse is not carried on by the UTF-16 one.
         let fresh = reparse_utf16(&mut parser("python"), &text).expect("parses");
@@ -948,6 +1034,71 @@ mod tests {
         assert_eq!(policy_for("python"), Policy::All);
         for l in crate::langs::LANGUAGES {
             let _ = policy_for(l);
+        }
+    }
+
+    /// UTF-16 only under `All`: one parse, as UTF-16, for a clean text and a
+    /// broken one alike, the tree a UTF-16 parse gives; under `Ascii` and
+    /// `Defer` the first parse is UTF-8 whatever the choice says.
+    #[test]
+    fn utf16_only_parses_once_as_utf16_under_all_alone() {
+        let mut p = parser("python");
+        for text in [clean(), broken_ascii(), broken_wide(), "x = 1\n"] {
+            let t = parse_with(&mut p, text, Policy::All, FirstParse::Utf16, None).expect("walks");
+            assert!(t.is_utf16(), "{text:?}");
+            let fresh = reparse_utf16(&mut parser("python"), text).expect("parses");
+            assert_eq!(dump(&t, text, false), dump(&fresh, text, false), "{text:?}");
+        }
+        // A clean text reads the same through both first parses.
+        let u8first = parse_with(&mut p, clean(), Policy::All, FirstParse::Utf8, None).expect("walks");
+        let u16only = parse_with(&mut p, clean(), Policy::All, FirstParse::Utf16, None).expect("walks");
+        assert!(!u8first.is_utf16());
+        assert_eq!(dump(&u8first, clean(), false), dump(&u16only, clean(), false));
+        // `Ascii` and `Defer` keep their behaviour.
+        let t = parse_with(&mut p, clean(), Policy::Ascii, FirstParse::Utf16, None).expect("clean");
+        assert!(!t.is_utf16());
+        assert_eq!(parse_with(&mut p, broken_wide(), Policy::Ascii, FirstParse::Utf16, None).err().as_deref(), Some(DEFER_ERRORS));
+        assert_eq!(parse_with(&mut p, broken_ascii(), Policy::Defer, FirstParse::Utf16, None).err().as_deref(), Some(DEFER_ERRORS));
+        // Under the deadline like any parse.
+        let big = "def f(a):\n    return [1, 2, 3]\n".repeat(50_000);
+        let err = crate::parse_budget::with_budget(Some(1), || parse_with(&mut p, &big, Policy::All, FirstParse::Utf16, None)).err();
+        assert!(err.as_deref().is_some_and(|e| e.starts_with("timeout:")), "{err:?}");
+    }
+
+    /// Both copies of a text a UTF-16 parse makes (the units, the table) are
+    /// the text's: an ASCII text's units are its bytes and it has no table.
+    #[test]
+    fn the_utf16_copy_of_an_ascii_text_is_its_bytes() {
+        let mut p = parser("python");
+        let ascii = "def f(a):\n    return g(a)\n";
+        let t = reparse_utf16(&mut p, ascii).expect("parses");
+        assert!(t.map.as_ref().is_some_and(|m| m.at8.is_empty()));
+        let wide = "def f(a):\n    return g('😀é')\n";
+        let t = reparse_utf16(&mut p, wide).expect("parses");
+        assert_eq!(t.map.as_ref().map(|m| m.at8.len()), Some(wide.encode_utf16().count() + 1));
+        assert_eq!(t.root_node().end_byte(), wide.len());
+    }
+
+    #[test]
+    fn first_parse_overrides_are_per_thread() {
+        let shipped: Vec<(&str, FirstParse)> = crate::langs::LANGUAGES.iter().map(|l| (*l, first_parse_for(l))).collect();
+        set_first_parse_override("java", Some(FirstParse::Utf16));
+        assert_eq!(first_parse_for("java"), FirstParse::Utf16);
+        std::thread::spawn(move || {
+            for (l, f) in shipped {
+                assert_eq!(first_parse_for(l), f, "{l}");
+            }
+        })
+        .join()
+        .unwrap();
+        set_first_parse_override("java", Some(FirstParse::Utf8));
+        assert_eq!(first_parse_for("java"), FirstParse::Utf8);
+        set_first_parse_override("java", None);
+        // Every language on another policy than `All` parses UTF-8 first.
+        for l in crate::langs::LANGUAGES {
+            if policy_for(l) != Policy::All {
+                assert_eq!(first_parse_for(l), FirstParse::Utf8, "{l}");
+            }
         }
     }
 }

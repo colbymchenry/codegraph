@@ -40,6 +40,9 @@
  *    languages that ship on All.
  * 5. A panic inside the kernel is one file's error: the process lives and
  *    the next file extracts, and stderr stays quiet.
+ * 6. Which parse comes first under policy All (UTF-8 first, or UTF-16 only),
+ *    pinned per language; a clean text outside ASCII, and a broken one, equal
+ *    the reference in both, set per thread through the test-support export.
  *
  * Skips when no kernel binary is staged; CODEGRAPH_KERNEL_EXPECT=1 turns that
  * into a failure (kernel-scaffold.test.ts).
@@ -176,6 +179,8 @@ type DebugKernel = {
   debugTree(language: string, content: string, encoding: string, parseBudgetMs?: number): string;
   debugSetErrorTreePolicy(language: string, policy?: string): string;
   debugErrorTreePolicy(language: string): string;
+  debugSetFirstParse(language: string, first?: string): string;
+  debugFirstParse(language: string): string;
 };
 
 const ENV_KEYS = ['CODEGRAPH_KERNEL', 'CODEGRAPH_KERNEL_LANGS'] as const;
@@ -1368,5 +1373,78 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
       expect(after).not.toBeNull();
       expect(canon(after!)).toEqual(canon(before!));
     });
+  });
+
+  describe('6. which parse comes first under policy All', () => {
+    /** The first parse each language on policy All ships with (tree::first_parse_for). */
+    const SHIPPED_FIRST: Record<string, string> = { python: 'utf16', java: 'utf16', go: 'utf16', c: 'utf16', objc: 'utf16', pascal: 'utf16', solidity: 'utf8', nix: 'utf8', cobol: 'utf8', erlang: 'utf8' };
+    /**
+     * A clean text per language outside ASCII: letters, an astral character,
+     * a line of CJK before a call. Under UTF-16 only such a clean file is
+     * walked through the offset-translating wrapper, which until then only a
+     * broken file was.
+     */
+    const CLEAN_WIDE: Array<[string, string, string]> = [
+      ['python', 'pkg/wide.py',
+        "# 漢字のコメント、中文注释\ndef grüße(名前='é😀'):\n    \"\"\"Dökümantasyon 😀.\"\"\"\n    # 这是一行中文\n    return helper(名前).run()\n\n\nclass Café:\n    def méthode(self):\n        x = 'ü😀'\n        # 日本語の行\n        return grüße(x)\n"],
+      ['java', 'src/Café.java',
+        'package app;\n// 漢字のコメント\nclass Café {\n  String grüße(String 名前) {\n    String s = "é😀";\n    // 这是一行中文\n    return helper(s).run();\n  }\n  void méthode() { grüße("ü😀"); }\n}\n'],
+      ['go', 'app/wide.go',
+        'package app\n\n// 漢字のコメント\nfunc Grüße(名前 string) string {\n\ts := "é😀"\n\t// 这是一行中文\n\treturn helper(s).Run()\n}\n\ntype Café struct{ Ñ int }\n\nfunc (c *Café) Méthode() { Grüße("ü😀") }\n'],
+      ['c', 'src/wide.c',
+        '/* 漢字のコメント */\nstatic const char *s = "é😀";\nint grusse(int a) {\n  /* 这是一行中文 */\n  return helper(a, "ü😀");\n}\nstruct Cafe { int x; };\nint run(void) { return grusse(1); }\n'],
+      ['objc', 'src/Wide.m',
+        '// 漢字のコメント\n@interface Cafe : NSObject\n- (NSString *)gruesse:(int)a;\n@end\n\n@implementation Cafe\n- (NSString *)gruesse:(int)a {\n  NSString *s = @"é😀";\n  // 这是一行中文\n  [self helper:s];\n  return [s uppercaseString];\n}\n@end\n'],
+      ['pascal', 'src/Wide.pas',
+        "unit Wide;\ninterface\nfunction Gruesse(A: string): string;\nimplementation\n{ 漢字のコメント }\nfunction Gruesse(A: string): string;\nbegin\n  // 这是一行中文\n  Result := Helper(A + 'é😀');\nend;\nend.\n"],
+    ];
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+    const preParsed = (language: string, filePath: string, s: string): string =>
+      EXTRACTORS[language as Language]?.preParse?.(s, filePath) ?? s;
+
+    afterEach(() => {
+      for (const language of Object.keys(SHIPPED_FIRST)) kernel.debugSetFirstParse(language);
+    });
+
+    it('each language on All ships with its first parse; every other language parses UTF-8 first', () => {
+      for (const language of Object.keys(SNIPPETS)) {
+        const all = kernel.debugErrorTreePolicy(language) === 'all';
+        expect(all, language).toBe(language in SHIPPED_FIRST);
+        expect(kernel.debugFirstParse(language), language).toBe(SHIPPED_FIRST[language] ?? 'utf8');
+      }
+    });
+
+    it('is set on this thread only, and cleared back to the shipped one', () => {
+      expect(kernel.debugSetFirstParse('python', 'utf16')).toBe('utf16');
+      expect(kernel.debugFirstParse('python')).toBe('utf16');
+      expect(kernel.debugSetFirstParse('python', 'utf8')).toBe('utf8');
+      expect(kernel.debugSetFirstParse('python')).toBe(SHIPPED_FIRST.python);
+      expect(() => kernel.debugSetFirstParse('python', 'utf32')).toThrow(/unknown first parse/);
+    });
+
+    for (const [language, filePath, text] of CLEAN_WIDE) {
+      it(`${language}: a clean text outside ASCII, and a broken one, equal the reference in both modes, LF and CRLF`, () => {
+        const broken = text.replace('\n', '\n$ ( é😀\n');
+        for (const [source, tree] of [[text, 'C'], [crlf(text), 'C'], [broken, 'E']] as const) {
+          expect(kernel.debugTree(language, preParsed(language, filePath, source), 'utf8', BUDGET_MS)[0], `${language}: the tree's state`).toBe(tree);
+          process.env.CODEGRAPH_KERNEL = '0';
+          const viaWasm = canon(extractFromSource(filePath, source, language as Language));
+          delete process.env.CODEGRAPH_KERNEL;
+          process.env.CODEGRAPH_KERNEL_LANGS = language;
+          expect(viaWasm.nodes.length, language).toBeGreaterThan(1);
+          for (const first of ['utf8', 'utf16']) {
+            expect(kernel.debugSetFirstParse(language, first)).toBe(first);
+            const viaKernel = tryKernelExtract(filePath, source, language as Language);
+            expect(viaKernel, `${language} ${first}: the kernel extracts it, no deferral`).not.toBeNull();
+            const k = canon(viaKernel!);
+            expect(k.nodes, `${language} ${first}: nodes`).toEqual(viaWasm.nodes);
+            expect(k.edges, `${language} ${first}: edges`).toEqual(viaWasm.edges);
+            expect(k.refs, `${language} ${first}: refs`).toEqual(viaWasm.refs);
+            expect(k.errors, `${language} ${first}: errors`).toEqual(viaWasm.errors);
+          }
+          kernel.debugSetFirstParse(language);
+        }
+      });
+    }
   });
 });

@@ -16,8 +16,8 @@ and a `.inc` that `detectLanguage` calls Pascal by content (grammars.ts:629-721,
 ## Routing: routed by default (2026-12-02)
 
 Pascal is in `DEFAULT_ROUTED` since the kernel reads trees with errors itself
-(`docs/design/kernel-error-trees.md`, the Pascal section): a file whose UTF-8 tree has an error
-is parsed again as UTF-16, the reference's own tree, and walked, the reference's broken-tree
+(`docs/design/kernel-error-trees.md`, the Pascal section): every Pascal file is parsed once, as
+UTF-16 only, the reference's own tree, and walked, the reference's broken-tree
 branches ported (the routine headers and declarations read from the source text, a type the
 grammar swallowed, a routine's range around an error, a `declClass` or `declIntf` left outside
 its `declType`, the parse warning of a file with no symbol). No Pascal file defers for a parse

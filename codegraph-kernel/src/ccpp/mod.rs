@@ -445,7 +445,8 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
     // A tree with an error is parsed again as UTF-16, the reference's own
     // tree, and walked like any other (tree::policy_for: `c` All, `cpp`
     // Ascii, so a C++ file with an error and a character outside ASCII
-    // still defers).
+    // still defers). C parses every file once, as UTF-16 only
+    // (tree::first_parse_for).
     let tree = crate::tree::parse(&mut parser, source, language)?;
 
     let brace_scopes = if variant == Variant::Cpp && tree.root_node().has_error() {

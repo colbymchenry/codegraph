@@ -31,8 +31,8 @@ and the raw bulk path), so no blanking ported to Rust.
   erroring files extract differently across UTF-8/UTF-16), so the defer
   stays. (2026-12-02: the defer is gone and so is the hatch. A file
   with an error is parsed again as UTF-16, the reference's own tree, and read
-  natively: C always, C++ when it is all ASCII; see
-  docs/design/kernel-error-trees.md.) The sweep harness now takes `--max-deferral` (default 0.1; use 0.5
+  natively: C always, C++ when it is all ASCII; C now parses every file
+  once, as UTF-16 only; see docs/design/kernel-error-trees.md.) The sweep harness now takes `--max-deferral` (default 0.1; use 0.5
   for c/cpp — a broken walker still trips it by deferring ~everything).
 - **Seven NEW/extended preParse blanks** cut real incidence (from 32%/52%
   starting points; linux `kernel/`+`mm/` subtrees 79% → 58%), each

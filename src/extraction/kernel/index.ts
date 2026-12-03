@@ -42,6 +42,9 @@ export { decodeExtractBuffers } from './decode';
  * (codegraph-kernel/src/tree.rs, docs/design/kernel-error-trees.md). Python,
  * Java, Go, C, Objective-C, Pascal, Solidity, Nix, COBOL and Erlang do so,
  * and C++ for its all-ASCII files; the rest still defer.
+ * Python, Java, Go, C, Objective-C and Pascal parse every file once, as UTF-16
+ * only (that tree is the reference's on every text for them), so a file with
+ * an error costs them one native parse, not two.
  */
 const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   'typescript',
@@ -53,7 +56,7 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // (docs/design/kernel-error-trees.md): no Java file defers for a parse error.
   'java',
   // Python reads its files with parse errors natively too (2026-12-02): the
-  // kernel parses them again as UTF-16, the reference's own tree, and is at
+  // kernel parses them as UTF-16, the reference's own tree, and is at
   // parity on them in emission order (docs/design/kernel-error-trees.md), so
   // no Python file defers for a parse error.
   'python',
@@ -64,7 +67,7 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // R7a (2026-07-17): parity swept 0-diff on redis/git/fmt/protobuf/ALS
   // (2,389 files compared) + full-init dump-diffs byte-identical. C and C++
   // read their files with parse errors natively too (2026-12-02), routine for
-  // macro-heavy code: the kernel parses them again as UTF-16, the reference's
+  // macro-heavy code: the kernel parses them as UTF-16, the reference's
   // own tree, and is at parity on them in emission order
   // (docs/design/kernel-error-trees.md). C reads every such file; C++ every
   // all-ASCII one (its scanner asks the platform about characters), so only
@@ -204,16 +207,17 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // graphics32 / horse, full objects in emission order) and reads the files
   // with parse errors natively too, a quarter to most of real Pascal code
   // (Delphi syntax the grammar lacks even after preParse): the kernel parses
-  // them again as UTF-16, the reference's own tree, and reads the routine
+  // them as UTF-16, the reference's own tree, and reads the routine
   // headers of the source text where that tree has errors, as the reference
   // does (docs/design/kernel-error-trees.md). No Pascal file defers for a
-  // parse error. Such a file pays two native parses (the UTF-8 one seldom
-  // stops early on Pascal). Built with clang each costs 0.6x the wasm parse,
+  // parse error. Every Pascal file is parsed once, as UTF-16 only (until
+  // 2026-12-03 a broken one paid a UTF-8 parse first, which seldom stopped
+  // early on Pascal). Built with clang the parse costs 0.6x the wasm parse,
   // and whole-repository extraction measured 1.71x-2.50x the reference's
   // speed on the nine repositories on macOS (DWScript, 84% of its files
   // broken, 4.9 vs 8.3 s; mORMot2 6.4 vs 11.5 s). Built with MSVC the native
   // Pascal parse measured 1.35-2x the wasm one (Windows, 2026-12-01), so
-  // there a broken file can cost more than the reference does: what each
+  // there the parse alone can cost more than the reference's: what each
   // platform measured is in docs/design/kernel-error-trees.md.
   // Signatures read the source as written: the route point passes it when
   // preParse changed the file (signatureSourceFor). A `.dfm`/`.fmx` form never
