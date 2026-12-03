@@ -120,6 +120,10 @@ export interface KernelModule {
   debugSetErrorTreePolicy?(language: string, policy?: string): string;
   /** Test support: a language's error-tree policy on the calling thread ('defer', 'ascii', 'all'). */
   debugErrorTreePolicy?(language: string): string;
+  /** Test support: set or clear a language's first parse ('utf8', 'utf16': UTF-16 only, under policy All) on the calling thread only. */
+  debugSetFirstParse?(language: string, first?: string): string;
+  /** Test support: a language's first parse on the calling thread ('utf8', 'utf16'). */
+  debugFirstParse?(language: string): string;
 }
 
 const debugEnabled = () => process.env.CODEGRAPH_KERNEL_DEBUG === '1';

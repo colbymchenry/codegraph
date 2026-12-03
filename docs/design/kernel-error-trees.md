@@ -1,7 +1,8 @@
 # The native kernel reads a tree with errors itself
 
 **Status:** the mechanism is in every walker; Python, Java, Go, C, Objective-C, Pascal, Solidity, Nix, COBOL and Erlang use it for
-every file (policy `All`) and C++ for every all-ASCII file (policy `Ascii`);
+every file (policy `All`; Python, Java, Go, C, Objective-C and Pascal parse
+every file once, as UTF-16 only: "Which parse comes first" below) and C++ for every all-ASCII file (policy `Ascii`);
 every other language still defers a tree with an error (policy `Defer`). This document is the design, the evidence, and the recipe for
 moving one more language over.
 
@@ -25,7 +26,9 @@ Every walker gets its tree from one entry, `tree::parse(parser, source,
 language)` (a second entry, `tree::parse_stopping_in_error`, served the two
 walkers whose parse stopped early on `Defer`, Objective-C's and COBOL's, until
 both moved to `All`; it is gone). It parses UTF-8 through `parse_budget`
-exactly as before. Then, by the language's policy:
+exactly as before (a language on `All` whose first parse is UTF-16 only makes
+no UTF-8 parse at all: see "Which parse comes first" below). Then, by the
+language's policy:
 
 - `Defer`: a tree with an error returns the walker's own `defer:` error, the
   same bytes as before (`tree::DEFER_ERRORS`).
@@ -35,10 +38,12 @@ exactly as before. Then, by the language's policy:
 - `All`: a text with an error is parsed again as UTF-16 and that tree is handed
   back.
 
-Under `Ascii` and `All` the UTF-8 parse only has to say whether the tree is
+Under `Ascii`, and under `All` with UTF-8 first, the UTF-8 parse only has to say whether the tree is
 clean, so it stops as soon as it is sure to hold an error
 (`parse_budget::parse_unless_in_error`: every version of the parse is in error).
 A clean file takes exactly the path it took before and its UTF-8 tree is walked.
+Under `All` with UTF-16 only, every file is parsed once, as UTF-16, and read
+through the node wrapper below, clean or not.
 A UTF-16 tree that comes out clean (the two encodings disagree on whether there
 is an error) is walked like any other.
 
@@ -95,6 +100,216 @@ word); a UTF-8 tree's offsets are one predictable branch. Measured below
 (Results for Python, Speed): the clean path is about 1% slower on whole
 repositories (0.9 to 2.0% over five rounds), at or under the 2% bar.
 
+## Which parse comes first
+
+Under `All` the UTF-16 tree is the reference's on every text, clean ones
+included, so a language on `All` does not need its UTF-8 parse at all. UTF-8
+first (the behaviour until this section) parses a clean file once and walks
+its UTF-8 tree, and parses a file with an error twice: as UTF-8, which seldom
+stops early (Pascal, below), then as UTF-16. UTF-16 only parses every file
+once, as UTF-16, and walks it through the node wrapper, clean or not. What
+that costs a clean file: the UTF-16 copy of the text for the parse (two bytes
+a unit; an ASCII text's bytes widened, an exact-size copy), the offset table
+for a text outside ASCII (four bytes a unit, for the walk), a branch on each
+offset the walker reads, and whatever tree-sitter's UTF-16 decoding costs.
+
+`tree::first_parse_for` holds the choice, one line per language that parses
+UTF-16 only, beside `policy_for`, each with the numbers that decided it; `Ascii` and `Defer`
+languages always parse UTF-8 first (an `Ascii` language's UTF-16 tree is the
+reference's only on ASCII text). `debugSetFirstParse` sets it per thread, so a
+test or a benchmark runs either on one build.
+
+**The rule:** a language parses UTF-16 only when its repositories with files
+in error get faster and its clean files cost less than its files in error
+save; where the two are within the noise, it parses UTF-8 first. The six
+languages on `All` when this was measured met it, by a wide margin: a clean file costs 0 to 0.9% more
+under UTF-16 only (under the 2% bar the clean path was held to above), a file
+in error 30 to 45% less, and every repository with any file in error got
+faster. Python, Java, Go, C, Objective-C and Pascal parse UTF-16 only.
+Solidity, Nix, COBOL and Erlang moved to `All` beside this change and are not
+measured yet: they parse UTF-8 first.
+
+All measured on macOS (Apple silicon), on the build of this change, the two
+modes in turn on one build through the per-thread switch, while other agents
+used the machine (load average 5 to 7 for the kernel's own time, 24 falling
+to 5 for whole-folder extraction).
+
+**The kernel's own time** (every file of a folder through the kernel in one
+process, minimum of nine passes, the modes in turn; the share of files whose
+UTF-8 tree has an error, as the kernel sees the text; UTF-8 first → UTF-16
+only, in ms). The rows marked *clean* and *in error* are the same repository's
+clean files and files in error alone:
+
+| Language | Repository | In error | UTF-8 first | UTF-16 only |
+|---|---|---|---|---|
+| Python | flask | 0 of 83 | 66.1 | 66.5 |
+| | requests | 0 of 37 | 49.8 | 50.1 |
+| | cookiecutter-django | 30 of 73 | 57.6 | 39.9 |
+| | cookiecutter-pylibrary | 9 of 15 | 14.6 | 8.4 |
+| | cpython | 100 of 2,385 | 5,900 | 5,766 |
+| | cpython, *clean* / *in error* | | 5,406 / 517 | 5,441 / 343 |
+| Java | gson | 0 of 271 | 224.0 | 224.8 |
+| | commons-lang | 1 of 656 | 895 | 901 |
+| | lombok | 100 of 1,952 | 625 | 612 |
+| | Maven's archetypes | 4 of 13 | 2.2 | 1.4 |
+| | lombok, *clean* / *in error* | | 580.8 / 42.6 | 582.0 / 27.8 |
+| Go | gin | 0 of 99 | 111.7 | 112.3 |
+| | cobra | 0 of 36 | 59.7 | 59.7 |
+| | yaegi | 0 of 1,627 | 2,699 | 2,704 |
+| | gopls's marker tests | 668 of 2,114 | 207.5 | 137.4 |
+| | cookiecutter-golang | 3 of 6 | 3.1 | 2.6 |
+| | marker tests, *clean* / *in error* | | 51.1 / 154.4 | 51.5 / 84.8 |
+| C (`.c`) | redis | 107 of 504 | 2,288 | 1,996 |
+| | curl | 125 of 829 | 1,414 | 1,199 |
+| | git | 87 of 644 | 2,205 | 1,947 |
+| | FreeRTOS | 184 of 284 | 1,316 | 972 |
+| | redis, *clean* / *in error* | | 1,290 / 995 | 1,302 / 698 |
+| Objective-C (`.m`) | AFNetworking | 3 of 49 | 50.9 | 50.7 |
+| | Texture | 2 of 183 | 53.3 | 52.5 |
+| | SDWebImage | 6 of 104 | 109.7 | 102.7 |
+| | realm-swift | 14 of 76 | 752 | 512 |
+| | YYKit | 50 of 127 | 267 | 204 |
+| | realm-swift, *clean* / *in error* | | 78.5 / 673 | 79.0 / 435 |
+| Pascal | horse | 54 of 213 | 242 | 205 |
+| | HeidiSQL | 58 of 248 | 1,288 | 1,107 |
+| | SynEdit | 105 of 243 | 611 | 545 |
+| | mORMot2 | 218 of 585 | 3,467 | 2,534 |
+| | DWScript | 2,097 of 2,488 | 1,776 | 1,356 |
+| | jcl | 726 of 1,019 | 2,569 | 1,940 |
+| | pasdoc | 67 of 263 | 157 | 123 |
+| | mORMot2, *clean* / *in error* | | 382 / 3,088 | 384 / 2,152 |
+
+No real C, Objective-C or Pascal repository of these is free of files in
+error, so their clean cost is the clean files of one taken alone. Node counts
+were equal in the two modes on every row, and nothing deferred.
+
+**Whole-folder extraction on the engine's path** (one process per arm per
+round, arms interleaved, medians of seven rounds; ms; UTF-16 only / UTF-8 first
+/ the reference / the previous build's kernel arm): flask 71 / 69 / 151 / 69;
+requests 52 / 52 / 115 / 52; cookiecutter-django 43 / 60 / 74 / 60;
+cookiecutter-pylibrary 9 / 15 / 17 / 15; gson 225 / 225 / 461 / 228;
+commons-lang 901 / 898 / 1,827 / 899; lombok 614 / 628 / 1,205 / 628; Maven's
+archetypes 2 / 3 / 5 / 3; gin 113 / 113 / 237 / 113; cobra 61 / 61 / 134 / 61;
+gopls's marker tests 141 / 211 / 211 / 210; cookiecutter-golang 3 / 4 / 8 / 4;
+redis (`.c`, `.h`) 2,380 / 2,741 / 3,993 / 2,731; curl 1,336 / 1,565 / 2,179 /
+1,560; FreeRTOS 1,508 / 1,977 / 2,261 / 1,972; git 2,122 / 2,390 / 3,626 /
+2,384; AFNetworking (`.m`, `.mm`, `.h`) 61 / 62 / 126 / 62; SDWebImage 149 /
+162 / 296 / 162; realm-swift 793 / 1,170 / 1,392 / 1,167; YYKit 246 / 311 /
+477 / 312; horse 207 / 244 / 448 / 245; HeidiSQL 1,114 / 1,297 / 2,702 / 1,302;
+DWScript 1,367 / 1,779 / 2,865 / 1,790; jcl 1,949 / 2,576 / 5,010 / 2,585;
+pasdoc 129 / 165 / 290 / 166. Node counts equal on the four arms (flask's 71
+against 69 is the noise of a busy machine at that size: the kernel's own time
+above, nine passes, puts it at 0.6%). The repositories the results sections
+below name as slowest against the reference gain most: realm-swift went from
+1.19 to 1.76 times the reference's speed, DWScript from 1.61 to 2.10, gopls's
+marker tests from even to 1.50.
+
+**Large files** (the kernel's own time, minimum of five runs, the modes in
+turn; one shape per language, functions or methods that call each other, and
+the same text with three local errors; 0.3 / 1.2 / 3.9 MB; UTF-8 first →
+UTF-16 only, ms): clean Python 52 / 212 / 704 → 52 / 213 / 704, Java 42 / 173 /
+562 → 42 / 173 / 563, Go 50 / 206 / 671 → 50 / 204 / 671, C 51 / 203 / 667 →
+48 / 194 / 634, Objective-C 61 / 248 / 803 → 62 / 248 / 804, Pascal 42 / 168 /
+541 → 42 / 169 / 546; broken Python 78 / 318 / 1,045 → 52 / 215 / 708, Java
+60 / 244 / 804 → 42 / 171 / 562, Go 78 / 315 / 1,028 → 50 / 204 / 669, C 76 /
+307 / 1,007 → 48 / 193 / 632, Objective-C 277 / 1,100 / 4,540 → 268 / 1,061 /
+3,422, Pascal 215 / 860 / 2,772 → 118 / 472 / 1,526. Every series is linear in
+the size in both modes (3.2 to 3.3 times the time for 3.25 times the size),
+but Objective-C's broken one under UTF-8 first (4.13 times: its UTF-8 parse
+stops early at 1.2 MB and not at 3.9). The Objective-C methods file of the
+results below (a 3.9 MB `@implementation` whose UTF-8 parse never stops
+early): 254 / 989 / 5,724 → 237 / 935 / 3,021 ms, where the reference took
+9.7 s. A clean Python text of 3.9 MB, half of its characters outside ASCII:
+264 → 266 ms.
+
+**Memory.** The UTF-16 copy lives for the parse, the table for the walk; a
+file in error paid both under UTF-8 first too. The largest file measured (3.9
+MB, ASCII): a 7.8 MB copy and no table, peak resident 313.1 MB in both modes
+(Python; Pascal 245.2 / 244.5, Objective-C 297.8 / 297.7). The 3.9 MB Python
+text mostly outside ASCII (2.0 million UTF-16 units): a 4.0 MB copy and an 8.0
+MB table, peak 157.9 → 165.6 MB. Whole folders, peak resident in one process
+per mode: cpython 263.8 / 270.3 MB, lombok 120.2 / 120.4, yaegi 164.6 / 168.7,
+git 142.9 / 143.0, Texture 66.8 / 66.8, mORMot2 202 / 246 and, three runs
+each, 240 to 250 / 205 to 250: the garbage collector's timing moves the peak
+more than the copies do.
+
+**Nothing in any result changed** (on this build, the six languages above on
+UTF-16 only): `compare-graphs.mjs` against the previous build, one repository
+per kernel language, every repository above and the test fixtures, both
+parsers; `kernel-parity.mjs` over the real repositories above (full objects in
+emission order: files with clean trees and with errors), with `--damage 3` and
+`--scramble 6` on four per language, two seeds each; the hand-built and
+random-token texts of `lang-adversarial` (and Python's own), two seeds per
+language; and `kernel-error-tree-parity.test.ts` section 6, a clean text per
+language with letters and an astral character outside ASCII and a line of CJK
+before a call (and a broken one), extracted in both modes, each equal to the
+reference in full objects, in order. The counts are in the change's
+description.
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): the mechanism (the choice per language, the per-thread
+switch, the one-parse path under `All` only, the exact-size UTF-16 copy of an
+ASCII text and its absent table), the tests, and that no walker asks which
+encoding its tree was parsed in. The review raised no finding.
+
+The reviewer's own build and repositories the runs above did not use, macOS.
+What is new is a clean file read through the wrapper, so the check is of real
+files as written: 12,295 files of 32 repositories (curl, jq, libuv, stb, tmux,
+redis; chi, go-tools, golangci-lint, viper, zap, gin; commons-lang, gson,
+jackson-core, javaparser, junit4, spring-petclinic; IGListKit, MBProgressHUD,
+Masonry, ReactiveObjC, fmdb, pop, AFNetworking; DUnitX, Indy,
+OmniThreadLibrary, pasdoc, SynEdit; flask), each as written and with one
+damaged and two scrambled copies: 47,020 compares, 17,266 of them on a clean
+tree, 0 differences, 0 deferred. In emission order, as written and damaged:
+29,389 texts, 22,770 on a clean tree, 0 differences. Random-token and
+hand-built texts for C, Go, Java, Objective-C and Pascal: 107,840, every tree
+equal to the wasm tree, 0 differences. Whole-project graphs against main, one
+repository per language and the reviewer's corpora: 53 of 53 identical.
+
+The change was then put on the stack by the reviewer (the changelog, the
+document and the routing comment merged; its hunk on
+`tree::parse_stopping_in_error` falls away with that function, which the COBOL
+change deletes; its test of the shipped first parses lists the four new `All`
+languages as UTF-8 first; the document says which six were measured). This
+change was checked as the seventh of seven changes stacked on main in the
+order they land (the small-stack test, the timing tests, Solidity, Nix, COBOL,
+Erlang, the parse-once change): each layer on its own tree, and the whole on
+the head of the stack. On this change's own tree, macOS: the build and the
+kernel build are clean; `cargo test --release` 99 passed; the kernel suites 32
+files, 847 tests passed. On the head of the stack, macOS: the regression gate
+(`npm run gate`) PASS (173 projects, 171 growth cases, `expected.json`
+unchanged); the full suite 1,030 files passed and 2 skipped, 13,672 tests
+passed, 0 failed.
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+844 tests passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed
+over two or three repositories of each of the six languages (parso and
+requests; gson and junit4; chi and zap; jq and tmux; fmdb, MBProgressHUD and
+pop; DUnitX and OmniThreadLibrary) gives macOS's counts line for line on all
+13, with 0 differences. The two ways of parsing on one build (the kernel's own
+time, minimum of seven passes, the modes in turn, UTF-16 only against UTF-8
+first; clean files and files in error apart): a clean file costs at most 1.3%
+more (Python 1.1% on both repositories, Java 0.5% and 0.2%, Go 0.5% and 1.0%,
+C 0.4% and 0.0%, Objective-C 1.3% on both, Pascal 0.7% more on one repository
+and 1.1% less on the other), under the 2% bar for every language; files in
+error cost 27 to 34% less (C 269 → 192 ms and 784 → 573 ms, Pascal 142 → 93 ms
+and 351 → 249 ms, and on a handful of files each Python 4.1 → 2.8 ms and
+Objective-C 14.2 → 9.5 and 15.4 → 10.3 ms; the Java and Go repositories
+measured there have no file in error). The choice made from the macOS numbers
+holds on an MSVC build. The full suite: 1,027 files passed and 5 skipped,
+13,573 tests passed, 0 failed.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed, and none of 30 further runs
+on a busy machine failed; the kernel suites 31 files, 844 tests passed; the
+error-tree and function-pointer test files 330 tests passed.
+`kernel-parity.mjs --damage 1 --scramble 4` with one seed gives macOS's counts
+line for line on 23 repositories (two each of Solidity, Nix, COBOL, Erlang,
+Python, Java, Go, C, C++ and Pascal, three of Objective-C). The full suite:
+1,030 files passed and 2 skipped, 13,662 tests passed, 0 failed. Speed was not
+measured on Linux.
+
 ## The panic guard (`codegraph-kernel/src/panic_guard.rs`)
 
 A Rust panic that reached the napi boundary aborted the whole Node process
@@ -124,7 +339,7 @@ and a direct walker call after it, start as on a fresh thread.
 
 ## Test support exports
 
-Four `debug*` exports exist for tests only (the `cfnptrStripC` precedent):
+Six `debug*` exports exist for tests only (the `cfnptrStripC` precedent):
 
 - `debugTree(language, content, encoding, budgetMs)`: the native tree as one line
   per node in pre-order, `depth field kind row:col-row:col flags`, columns in
@@ -142,6 +357,9 @@ Four `debug*` exports exist for tests only (the `cfnptrStripC` precedent):
   set or read a language's policy **on the calling thread only**. This is how a
   test puts a language on another policy (Python or Java on `Ascii`) without
   changing what any other thread (another test file's worker) extracts.
+- `debugSetFirstParse(language, first?)` / `debugFirstParse(language)`: set
+  (`utf8`, `utf16`) or read a language's first parse under `All`, on the
+  calling thread only, so a test or a benchmark runs either on one build.
 
 ## The evidence
 
@@ -959,7 +1177,9 @@ case slower than the reference: its UTF-8 parse never finds every version in
 error at a progress report, so it runs to the end (5.7 s) before the UTF-16
 parse (5.7 s), where the 1.2 MB file of the same shape stops early; each parse
 is linear in the size. The previous build's kernel arm took 13.7 s on it (the
-same UTF-8 parse, then a deferral to the reference).
+same UTF-8 parse, then a deferral to the reference). Objective-C now parses
+every file once, as UTF-16 only, and that file is no longer parsed twice: the
+kernel's own time on it went from 5.7 to 3.0 s ("Which parse comes first").
 
 **The review** (a second model, on its own build and on repositories the runs
 above did not use: Masonry, fmdb, MBProgressHUD, pop, IGListKit, ReactiveObjC).
@@ -967,8 +1187,9 @@ The whole change to the walker was read against `languages/objc.ts` and the
 reference's class and decorator extractors, the broken-implementation branch
 statement by statement; the rest of the walker is the port's, unchanged, and
 rests on the sweeps. No finding in the code. One comment was corrected: a file
-with an error is parsed twice natively (as UTF-8, then as UTF-16); what ended
-is a file being parsed by both engines. macOS: `cargo test --release` 95
+with an error was parsed twice natively (as UTF-8, then as UTF-16; once, as
+UTF-16 only, since "Which parse comes first"); what ended is a file being
+parsed by both engines. macOS: `cargo test --release` 95
 passed. Random-token and hand-built texts (56 of them written from the
 reading, each clean and broken; half run as `.mm`, where the engine's own path
 is compared as well): 84,188, every tree equal to the wasm tree; `--damage 3`,
@@ -1094,10 +1315,12 @@ early on Pascal (it stops once every version of the parse is in error, and a
 Pascal error is usually recovered by inserting a token): of the files with an
 error, mORMot2 21 of 231, HeidiSQL 11 of 61, doublecmd 22 of 225, DWScript
 1,451 of 2,100, SynEdit 65 of 107, saving 3 to 15% of that parse. So such a
-file pays two native parses, 1.07 to 1.29 times one wasm parse, before the
+file paid two native parses, 1.07 to 1.29 times one wasm parse, before the
 walk, which is faster than the reference's by more than that. (Under `All`
-a clean tree is the same tree in either encoding, so an `All` language could
-parse UTF-16 only; `tree.rs` is shared and parity does not need it.)
+the UTF-16 tree is the reference's on every text, so an `All` language can
+parse UTF-16 only. Pascal now does: every Pascal file is parsed once, and its
+files with an error cost the kernel about 30% less; "Which parse comes
+first".)
 
 **Parity, real code** (`kernel-parity.mjs --lang pascal`, full objects in
 emission order, errors included): SynEdit 246 files (107 with an error tree),
@@ -1206,7 +1429,8 @@ turn, twice): OmniThreadLibrary 663 ms against 1,381 ms, DUnitX 342 against
 588, Indy 2,067 against 3,488, pasdoc 1,577 against 1,785: 1.13 to 2.08 times
 the reference's speed. pasdoc gains least: its 336 files hold 4,884 symbols
 between them, so there is little to walk and the two parses of a file with an
-error weigh most. The parse cost alone was not measured again on Windows, so
+error weigh most (one parse since "Which parse comes first", not measured on
+Windows). The parse cost alone was not measured again on Windows, so
 the earlier figure for an MSVC build stands as it was measured, on another
 machine; whatever the parse costs there, whole-repository extraction on the
 default route is faster than the reference on all four.

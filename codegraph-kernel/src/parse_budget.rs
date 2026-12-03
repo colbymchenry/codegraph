@@ -60,7 +60,8 @@ pub fn parse(parser: &mut Parser, source: &str) -> Result<Tree, String> {
 /// [`parse`] of a text as UTF-16 (little-endian code units, the encoding
 /// web-tree-sitter hands the grammar), under the same deadline and with the
 /// same errors. `tree::parse` makes it for a tree whose UTF-8 parse has an
-/// error, so the two parses share the extraction's one deadline.
+/// error, so the two parses share the extraction's one deadline, or as the
+/// only parse of a language that parses UTF-16 only.
 pub fn parse_utf16(parser: &mut Parser, units: &[u16]) -> Result<Tree, String> {
     let deadline = DEADLINE.with(Cell::get);
     let len = units.len();

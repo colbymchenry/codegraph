@@ -443,9 +443,8 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(objc) failed: {e}"))?;
-    // Policy `All`: the UTF-8 parse stops as soon as its tree is sure to hold
-    // an error (`parse_unless_in_error`), and such a text is parsed again as
-    // UTF-16, the reference's own tree, which is walked like a clean one.
+    // Policy `All`, UTF-16 only (tree::first_parse_for): every text is parsed
+    // once, as UTF-16, the reference's own tree, clean or not.
     let tree = crate::tree::parse(&mut parser, source, "objc")?;
 
     let b = file_path.as_bytes();

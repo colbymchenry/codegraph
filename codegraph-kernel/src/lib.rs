@@ -382,6 +382,34 @@ pub fn debug_set_error_tree_policy(language: String, policy: Option<String>) -> 
     Ok(debug_error_tree_policy(language))
 }
 
+/// Test support: set (`first` "utf8" or "utf16") or clear (absent) the first
+/// parse of `language` (`tree::first_parse_for`: under policy `All`, UTF-8
+/// first or UTF-16 only) for extractions on the calling thread only, so a
+/// test or a benchmark runs either on one build. Returns the first parse in
+/// force afterwards.
+#[napi]
+pub fn debug_set_first_parse(language: String, first: Option<String>) -> Result<String> {
+    let f = match first.as_deref() {
+        None => None,
+        Some("utf8") => Some(tree::FirstParse::Utf8),
+        Some("utf16") => Some(tree::FirstParse::Utf16),
+        Some(other) => return Err(Error::from_reason(format!("unknown first parse {other}"))),
+    };
+    tree::set_first_parse_override(&language, f);
+    Ok(debug_first_parse(language))
+}
+
+/// Test support: the first parse of `language` on the calling thread ("utf8"
+/// or "utf16"; only a language on policy `All` makes a UTF-16 one first).
+#[napi]
+pub fn debug_first_parse(language: String) -> String {
+    match tree::first_parse_for(&language) {
+        tree::FirstParse::Utf8 => "utf8",
+        tree::FirstParse::Utf16 => "utf16",
+    }
+    .to_string()
+}
+
 /// Test support: the error-tree policy of `language` on the calling thread
 /// ("defer", "ascii" or "all").
 #[napi]
