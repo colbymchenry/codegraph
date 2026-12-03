@@ -314,18 +314,26 @@ mod tests {
         assert!(sp - low < 1 << 31, "implausible stack size {}", sp - low);
     }
 
+    /// The bounds describe THIS thread's small stack, not the main thread's
+    /// or its parent's: they lie below its stack pointer, span about what it
+    /// asked for, and differ from the bounds the spawning thread reports.
+    /// "About": the size asked for plus a little rounding by std and the OS
+    /// (macOS reports 1,060,864 for a 1 MiB request). On Linux up to four
+    /// times that: glibc hands a new thread a cached stack of a finished one
+    /// when that stack is at least the size asked for and at most four times
+    /// it, and reports that stack's real size, so a 1 MiB thread spawned
+    /// after the 4 MiB worker-stack tests here gets one of their stacks.
     #[test]
     fn small_stack_reports_its_own_bounds() {
-        on_small_stack(|| {
+        let span = if cfg!(target_os = "linux") { 4 * SMALL_STACK } else { SMALL_STACK } + 128 * 1024;
+        let parent_low = os_stack_low().expect("OS stack bounds available");
+        on_small_stack(move || {
             let low = os_stack_low().expect("OS stack bounds available");
-            let used = current_sp() - low;
-            // std/the OS round the requested size up a little (macOS reports
-            // 1,060,864 for a 1 MiB request); the point is that the bounds
-            // describe THIS thread's small stack, not the main thread's.
-            assert!(
-                used <= SMALL_STACK + 128 * 1024,
-                "used {used} is not within the {SMALL_STACK}-byte stack"
-            );
+            let sp = current_sp();
+            assert!(low < sp, "stack low {low:#x} is not below this thread's sp {sp:#x}");
+            let used = sp - low;
+            assert!(used <= span, "used {used} is not within the {span} bytes allowed for a {SMALL_STACK}-byte stack");
+            assert_ne!(low, parent_low, "the small thread reports its parent's stack");
         });
     }
 
