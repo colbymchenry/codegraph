@@ -1,9 +1,11 @@
 # Objective-C kernel port — the bug-for-bug checklist
 
 **Status: SURVEY COMPLETE (2026-11-30); walker + gates below in §Results.
-The walker is in the kernel and at parity, and Objective-C is NOT routed by
-default (2026-12-01, §Routing).** `CODEGRAPH_KERNEL_LANGS=objc` (or `all`)
-routes it.
+The walker is in the kernel and at parity, and Objective-C is ROUTED BY
+DEFAULT since 2026-12-02, when the kernel began to read its trees with errors
+itself (`kernel-error-trees.md`, Objective-C). §Routing records the decision
+of 2026-12-01 that this replaced.** `CODEGRAPH_KERNEL=0` sends it to the
+reference.
 Survey basis: every TS-side branch an Objective-C file exercises, with
 file:line anchors as of **`d322a6d3`** (the base, clean main). Every
 grammar-shape claim was probed against the production wasm
@@ -316,7 +318,7 @@ suite.
 ## Results
 
 Walker `codegraph-kernel/src/objc.rs`, registered in `lib.rs` / `langs.rs`
-/ `build.rs`; routed on request only (§Routing: not in `DEFAULT_ROUTED`);
+/ `build.rs`; routed on request only at first (§Routing; by default since 2026-12-02);
 the parse worker's undecoded path steps aside for `.mm`. First-run parity:
 no walker fix was needed. Every gate below ran with Objective-C routed.
 
@@ -408,6 +410,11 @@ no walker fix was needed. Every gate below ran with Objective-C routed.
   SPEED, GROWTH, ANSWERS), `expected.json` unchanged.
 
 ## Routing (2026-12-01)
+
+**Superseded on 2026-12-02.** The kernel reads Objective-C trees with errors
+itself now (`kernel-error-trees.md`, Objective-C), so no file is parsed by
+both engines, and `objc` is in `DEFAULT_ROUTED`. What follows is the decision
+as it stood, kept for its measurements.
 
 The walker lands, at parity, and `objc` is **not** in `DEFAULT_ROUTED`
 (`src/extraction/kernel/index.ts`): a default index extracts Objective-C on

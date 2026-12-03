@@ -97,7 +97,7 @@ pub fn policy_for(language: &str) -> Policy {
         "terraform" => Policy::Defer,  // scanner asks the platform; walker not yet at parity on error trees
         "solidity" => Policy::Defer,   // no scanner (All possible); walker not yet at parity on error trees
         "erlang" => Policy::Defer,     // no platform calls (All possible); walker not yet at parity on error trees
-        "objc" => Policy::Defer,       // no platform calls (All possible); walker not yet at parity on error trees
+        "objc" => Policy::All,         // no platform calls; walker at parity on error trees
         "pascal" => Policy::Defer,     // no scanner (All possible); walker not yet at parity on error trees
         "cobol" => Policy::Defer,      // wasm's tables (All possible); walker not yet at parity on error trees
         "cfscript" => Policy::Defer,   // wasm's tables (All possible); walker not yet at parity on error trees
