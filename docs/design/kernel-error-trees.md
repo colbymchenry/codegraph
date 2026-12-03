@@ -1,6 +1,6 @@
 # The native kernel reads a tree with errors itself
 
-**Status:** the mechanism is in every walker; Python, Java, Go, C, Objective-C, Pascal and Solidity use it for
+**Status:** the mechanism is in every walker; Python, Java, Go, C, Objective-C, Pascal, Solidity and Nix use it for
 every file (policy `All`) and C++ for every all-ASCII file (policy `Ascii`);
 every other language still defers a tree with an error (policy `Defer`). This document is the design, the evidence, and the recipe for
 moving one more language over.
@@ -1376,6 +1376,177 @@ reference (medians of three passes, arms in turn, twice): safe-smart-account
 40.2 → 17.8 ms, solhint 25.3 → 8.9 ms: 2.26 to 2.84 times the reference's
 speed. The full suite: 1,027 files passed and 5 skipped, 13,573 tests passed,
 0 failed.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed, and none of 30 further runs
+on a busy machine failed; the kernel suites 31 files, 844 tests passed; the
+error-tree and function-pointer test files 330 tests passed.
+`kernel-parity.mjs --damage 1 --scramble 4` with one seed gives macOS's counts
+line for line on 23 repositories (two each of Solidity, Nix, COBOL, Erlang,
+Python, Java, Go, C, C++ and Pascal, three of Objective-C). The full suite:
+1,030 files passed and 2 skipped, 13,662 tests passed, 0 failed. Speed was not
+measured on Linux.
+
+## Nix (policy `All`)
+
+tree-sitter-nix's scanner asks the platform nothing (it reads strings, paths
+and comments by their ASCII delimiters), so its UTF-16 tree is the
+reference's for every text. Nix was routed by default already, and the walker
+already took its tree from `tree::parse`: what changed is that a file whose
+tree has an error is read instead of deferred. Nix has no branch of its own
+that tests `hasError`, reads no source text with a pattern, and reaches no
+generic extractor: `languages/nix.ts` sets every node-type list empty, so a
+Nix node either is claimed by the extractor's `visitNode` hook (a `binding`,
+a `function_expression`, an `inherit` or `inherit_from`, an
+`apply_expression`) or is walked child by child. The work was the hook read
+against the walker function by function, and every generic path a Nix node
+can reach (`dispatchNode`'s branches that test a node type rather than a
+type list, `createNode`, the function-value capture and the value-reference
+flush, which Nix has neither of, and `extract`'s parse warning) checked to be
+unreachable or the same. One difference was found: the parse warning.
+
+| Shape (in a tree with an error) | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse | warns `parse produced no symbols (tree has errors)`; every node but the file is a symbol, an import too | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| an `ERROR` child of a set, a `let`, a list, an application, the file | the hook claims nothing: walked child by child | `dispatchNode` | the same | none |
+| a binding whose attribute path is a zero-width MISSING node or only spaces (`= 1;`) | `if (!name) return false`: the binding is walked as any node | the hook | the same | none |
+| a binding without a value (`a = ;`: a zero-width MISSING value) | `initSignature('')` is undefined: a variable with no signature | the hook, `initSignature` | `init_signature` returns `None` for an empty text | none |
+| a binding with no value child at all | `expression` \|\| `value` \|\| `namedChild(1)`, else not claimed | the hook | the same fallbacks, the same `false` | none |
+| a dotted, quoted or interpolated key cut by an error (`a. = 1;`, `${x} = …`) | the attribute path's trimmed text is the name | the hook | the same | none |
+| a function binding whose body is missing (`f = x: ;`), formals that never close | the last named child is the body; the parameters are the text before it, trimmed, one `:` dropped; an empty parameter text is no parameter | `getCurriedParamsAndBody` | the same, the fallthrough included | none |
+| a comment between a curried `x:` and its body, beside an error | the parameters are the source up to the body, so the comment stays in them and the `:` is kept | `getCurriedParamsAndBody` | the same | none |
+| `inherit ;`, `inherit (x) ;`, `inherit (x a;`, a comment in the list | the first `inherited_attrs` names variables, an empty text none; every other named child is walked, every `inherited_attrs` skipped | the hook | the same | none |
+| `import ;`, `import (./a.nix`, `import ./a.nix {` | the direct callee's trimmed text; the argument through `argument` \|\| `namedChild(1)`, through parentheses, quotes stripped, a static path only | `getDirectCalleeName`, `getStaticImportPath` | the same | none |
+| a callee whose text is empty | `getCalleeName` gives `''`, which is falsy: no `calls` reference, no `callPackage` import | the hook | `callee_name` gives `None` for an empty text | none |
+| an application inside an `ERROR` | `isCalleeOfParent` reads `node.parent`, an `ERROR`: not a callee, so the reference is made | the hook | the walker's own ancestor path (the nodes it descended through), which is the chain `.parent` walks | none |
+| `isExported` of a binding inside an `ERROR` inside a set | the walk to the root sees the set | `isReturnedAttrsetMember` | the same walk over the ancestor path | none |
+| a module list with a broken entry (`imports = [ ./a.nix $ ]`) | each `path_expression` entry whose trimmed text is a static path | the hook | the same | none |
+| an unclosed string, indented string, interpolation or comment that runs to the end of the file | one node to the end, walked as any node | — | — | none |
+| a character outside ASCII in a broken file; U+FEFF and U+0085 in a key or a path | positions in UTF-16 columns; `trim()` and `\s` are JavaScript's | `getNodeText(…).trim()`, `isStaticProjectPath` | read through the translated offsets; `js_trim` and JavaScript's `\s` were the walker's already | none |
+
+Read against the reference with no change needed: `createNode` (an empty
+name, the id, the qualified name from the functions on the stack, the end
+position), the file node, the hook's four branches line by line,
+`unwrapVariableExpression`, `getCalleeName`, `getDirectCalleeName`,
+`isStaticProjectPath` (its `\s` is JavaScript's list), `getStaticImportPath`
+(both quotes ASCII, so the length test is the same in bytes and in units),
+`isReturnedAttrsetMember` (`let_expression`'s `body`, the `binding` and
+`formals` stops, the four set kinds, `let_attrset_expression` not among
+them), `getCurriedParamsAndBody`, `formatFunctionSignature`,
+`inheritedAttrs`, `isCallPackageName`, `getFirstApplyArgument` and
+`emitFileImport` (`sliceUnits` and `slice_utf16` cut before a pair at unit
+100 alike). No hash container is iterated, no path asks the runtime's
+Unicode tables, and no reference path reads the source text with a pattern.
+The walker has no `unwrap` or index a broken tree can reach: every child is
+read through an `Option`, and its two slices (a node's text, a level's
+parameters from its start to its body's) are between offsets of one tree.
+
+Shapes left deferring: none. No Nix file defers for a parse error.
+
+Reference bugs met and kept: none new (the quirks the port already preserves,
+such as a comment in an `inherit` list minted as a variable, are listed at
+the top of `nix.rs` and in `nix-kernel-port-checklist.md`).
+
+### Results for Nix
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Parity, real code** (`kernel-parity.mjs --lang nix`, then the emission-order
+check over the same files): nix-darwin 232 files (0 with an error tree), the
+Nix implementation 757 (56 counting the copies its symlinks make, 1,419
+files: its language tests, `parse-fail-*` among them), rnix-parser 169 (29:
+its parser's error tests), nixfmt 205 (15: its invalid-input tests), nil 45
+(19: its parser's error tests), alejandra 515 (11), nixvim 1,364 (1), devenv
+489 (1), sops-nix 30 (0), rust-overlay 957 (0). Every file compared, none
+deferred, 0 differences, 0 kernel failures, in either compare.
+
+**Parity, damaged and scrambled code** (the ten repositories, 5,425 files
+counting the symlinked copies): `--damage 3` with seeds 101 and 202, 32,550
+damaged texts, 14,099 compares on a tree with an error; `--scramble 11` with
+seeds 303 and 404, 119,350 scrambled texts, 116,185 compares on a tree with an
+error (both counts include the files as written); 0 differences, 0 kernel
+failures, 0 timeouts, no hang. Random-token and hand-built texts (70 written
+from the reading, each mutated; Nix's tokens, keywords, paths, URIs, strings
+and interpolations, the characters no clean Nix file holds, U+FEFF, U+0085 and
+characters outside ASCII), 52,491 of them over two seeds, 52,331 with an error:
+every tree equal to the wasm tree, 0 differences, 0 failures, 0 deferrals. The
+crash check (the Nix walker fed cut and damaged Nix, Python and C files
+through `extractFile`): 5,688 cases, 0 crashes, 0 errors that were neither
+`defer:` nor `timeout:` (two `defer:` per set, the fuzzer's deep parentheses
+and braces, which the stack guard hands to the reference; two parse timeouts
+of C headers read as Nix).
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build, both
+parsers, on one repository per kernel language, four CFML repositories and the
+test fixtures (31 of 31 identical each way) and on the ten Nix repositories
+(10 of 10 identical each way). The emission-order sweep with every language
+routed over one repository per language: the same texts, deferrals and
+differences per language as the previous build, line for line.
+
+**Speed** (interleaved medians of seven rounds, three arms: this build's
+kernel, the reference, the previous build's kernel, which deferred every file
+with an error; the machine was NOT idle, load average 66 falling to 13 over
+the runs, so these are noisy):
+
+- Error files: the Nix implementation (757 files, 28 of its own with errors)
+  kernel 48.9 ms, reference 153.3 ms, previous kernel 51.4 ms; rnix-parser
+  (169 files, 29 with errors) 106.4 / 364.7 / 110.3 ms; nil (45 files, 19 with
+  errors) 4.3 / 9.5 / 6.5 ms.
+- Clean path against the previous build (no shared code changed): nixvim
+  255.2 -> 255.5 ms, nix-darwin 54.8 -> 54.2 ms, rust-overlay 2,114 -> 2,108 ms.
+- Large broken files (three bindings without a value each, two shapes): 0.3 /
+  1.2 / 3.9 MB take 107 / 406 / 1,305 ms (applications) and 98 / 387 /
+  1,256 ms (curried functions with formals and module lists) on the kernel arm,
+  against 306 / 1,233 / 4,270 ms and 249 / 1,012 / 3,512 ms for the reference:
+  linear in the size (3.8x and 3.2x, 3.95x and 3.24x for 4x and 3.25x).
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): the whole Nix walker against `languages/nix.ts` (bindings,
+curried parameters, `inherit`, applications, `import` and `callPackage`,
+static paths, the walk of a returned attribute set), `createNode`, the generic
+dispatch ladder (no Nix kind reaches a row of it) and the condition of the
+warning. The walker keeps the chain of ancestors itself where the reference
+reads `.parent`; that is exact, because every `.parent` the reference reads
+starts at a node of non-zero width. The review raised no finding.
+
+The reviewer's own build and repositories the runs above did not use
+(home-manager, nixos-hardware, disko, devshell, flake-parts), macOS:
+random-token and hand-built texts (145 of them written from the reading)
+87,718, every tree equal to the wasm tree; `--damage 3`, two seeds, 39,743
+texts, 13,294 from a tree with an error; `--scramble 8`, two seeds, 89,802
+texts, 78,504 from a tree with an error; 0 differences and 0 deferred in all
+three. Whole-project graphs against the previous build, one repository per
+language and the five above: 31 of 31 identical.
+
+The change was then put on the stack by the reviewer (the shared test file,
+the changelog, the policy table and the document merged keeping every
+language; the walker, its fixtures and its parity test are the reviewed
+commit's, byte for byte). This change was checked as the fourth of seven
+changes stacked on main in the order they land (the small-stack test, the
+timing tests, Solidity, Nix, COBOL, Erlang, the parse-once change): each layer
+on its own tree, and the whole on the head of the stack. On this change's own
+tree, macOS: the build and the kernel build are clean; `cargo test --release`
+96 passed; the kernel suites 32 files, 792 tests passed. On the head of the
+stack, macOS: the regression gate (`npm run gate`) PASS (173 projects, 171
+growth cases, `expected.json` unchanged); the full suite 1,030 files passed
+and 2 skipped, 13,672 tests passed, 0 failed. Speed on macOS, whole folders on
+the engine's path, the default route against the reference (medians of seven
+interleaved rounds, node counts equal): devshell 28.4 → 8.7 ms, disko
+97.1 → 30.2 ms, flake-parts 32.1 → 10.2 ms, nixos-hardware 155 → 56.1 ms,
+home-manager 1,516 → 505 ms: 2.76 to 3.26 times the reference's speed.
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+844 tests passed; the error-tree test file and the four languages' own test
+files 9 files, 366 tests passed. Nix against the reference in emission order:
+four repositories with damage, 3,945 texts, 1,467 from a tree with an error,
+and 23,859 random-token and hand-built texts; 0 differences.
+`kernel-parity.mjs --damage 1 --scramble 4` with one seed gives macOS's counts
+line for line on all four repositories. Speed there, the default route against
+the reference (medians of three passes, arms in turn, twice): devshell
+44.6 → 12.7 ms, disko 149 → 40.0 ms, flake-parts 57.9 → 14.5 ms,
+nixos-hardware 251 → 80.9 ms: 3.10 to 3.99 times the reference's speed. The
+full suite: 1,027 files passed and 5 skipped, 13,573 tests passed, 0 failed.
 
 **Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
 kernel builds; `cargo test --release` 99 passed, and none of 30 further runs

@@ -16,8 +16,17 @@
 //! `calls` ref per curried apply chain at its OUTERMOST apply, callPackage's
 //! `calls` ref before its file import, and isExported from the attrset /
 //! binding / let-body / formals ancestry walk (let_attrset not counted).
-//! Positions in UTF-16 code units. Files with parse errors defer to wasm (0%
-//! incidence on nix-darwin / home-manager / all of nixpkgs).
+//! Positions in UTF-16 code units.
+//!
+//! A file whose tree has an error is read here too (policy `All` in
+//! `tree::policy_for`: tree-sitter-nix's scanner asks the platform nothing, so
+//! the UTF-16 tree `tree::parse` hands back is the reference's own). The hook
+//! already asks every question of a text the way the reference does (an empty
+//! name, callee or initializer is absent; `trim` and `\s` are JavaScript's),
+//! every child it reads has the reference's fallback, and an `ERROR` node is
+//! walked as any node the hook does not claim. What a tree with an error
+//! added is the reference's parse warning when no symbol survived
+//! (docs/design/kernel-error-trees.md, Nix's section).
 //!
 //! One structural difference, behavior-neutral: nix.ts reads `.parent` (the
 //! isReturnedAttrsetMember walk to the root, the apply branch's parent). A
@@ -191,8 +200,16 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     w.visit(tree.root_node());
     w.stack.pop();
 
+    // TreeSitterExtractor.extract: a tree with an error that gave no symbol
+    // carries the reference's parse warning. Every node but the file node is
+    // a symbol (an import too); Nix has no re-export imports to discount.
+    let errors = if tree.root_node().has_error() && w.tables.node_count <= 1 {
+        w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else {
+        NONE_STR
+    };
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
+    let meta = build_meta(&w.tables, w.arena.len(), errors, duration_ms);
     Ok(EmitOut {
         meta,
         nodes: w.tables.nodes,
