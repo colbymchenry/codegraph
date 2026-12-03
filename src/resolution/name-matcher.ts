@@ -28435,6 +28435,9 @@ function tsMemberReturnedType(typeName: string, owner: Node | null, name: string
  * - a method of a parameter or local written with a type no project file
  *   declares, with no type arguments (`canvas.getContext('2d')` on an
  *   `HTMLCanvasElement`), past a non-null `!`;
+ * - a canvas's `getContext` chained straight on a call of a project function
+ *   that says it returns the browser's own canvas (`createCanvas().getContext('2d')`,
+ *   tsFactoryReturnsCanvas, #3608);
  * - a method of a local with no type written whose own value is one of these,
  *   or a project call that says it returns such a type (`const canvas =
  *   createCanvas()`, jsLocalHoldsOutsideValue), and that nothing assigns
@@ -28471,6 +28474,17 @@ function jsOutsideCallValue(file: JsScopeFile, at: number, where: UnresolvedRef,
     end = linkClose + 1;
   }
   if (!JS_WHOLE_VALUE_END.test(code.slice(end, end + 200).replace(/^\s*!/, ''))) return false;
+  // `createCanvas().getContext('2d')`: a context taken straight off a project
+  // function's call that says it returns a browser canvas is the browser's,
+  // as when a local holds that call first (jsLocalHoldsOutsideValue) (#3608).
+  if (!member && JS_CANVAS_CONTEXT_CHAIN.test(code.slice(close + 1, close + 300))) {
+    const fn = jsCalledFunction(head!, open, file, where, context);
+    const read = fn ? tsReturnedType(fn, context, { depth: 0, capped: false }) : null;
+    if (read && tsFactoryReturnsCanvas(read, where, context)) {
+      walk.from ??= [read.file, ...read.from, fn!.filePath].find((f) => f !== where.filePath);
+      return true;
+    }
+  }
   const local = jsBindingAt(head!, file, at);
   if (!local) {
     return isOutOfRepoBinding(head!, where, context) ||
@@ -28484,6 +28498,29 @@ function jsOutsideCallValue(file: JsScopeFile, at: number, where: UnresolvedRef,
   // A type written with type arguments (`ReadonlyMap<Language, Rules>`) may hand one back: read as before.
   if (new RegExp(`(?:\\bnew\\s+|:\\s*)${escapeRegExp(raw)}\\s*<`).test(code.slice(local.at, local.at + 300))) return false;
   return tsImportedTypeFile(raw, where, context) === undefined && isUndeclaredTypeName(raw, where, context);
+}
+
+/** The browser's canvas types, whose `getContext` hands back a browser context (#3444). */
+const DOM_CANVAS_TYPES = new Set(['HTMLCanvasElement', 'OffscreenCanvas']);
+/** A canvas's `getContext(`, past any `transferControlToOffscreen()`, each link past a `!` or through a `?.`. */
+const JS_CANVAS_CONTEXT_CHAIN = /^(?:\s*!?\s*\??\.\s*transferControlToOffscreen\s*\(\s*\))*\s*!?\s*\??\.\s*getContext\s*\(/;
+
+/**
+ * Whether a project function says it returns the browser's own canvas, for a
+ * `getContext` chained straight on its call (#3608): one of DOM_CANVAS_TYPES,
+ * with no type arguments, that the function's file doesn't import and that
+ * nothing in the project, in any language or form, is named. Anything else is
+ * read as before. Only the reading is answered here, not what a sync re-reads:
+ * a call whose function's file, or another file, comes to declare or drop the
+ * type keeps its earlier answer until the call's own file is indexed again, as
+ * for a local holding such a call (jsLocalHoldsOutsideValue).
+ */
+function tsFactoryReturnsCanvas(read: TsTypeRead, where: UnresolvedRef, context: ResolutionContext): boolean {
+  if (read.args || !DOM_CANVAS_TYPES.has(read.raw)) return false;
+  if ((context.getImportMappings?.(read.file, read.language) ?? []).some((m) => m.localName === read.raw)) return false;
+  if (context.getNodesByName(read.raw).length > 0) return false;
+  const there: UnresolvedRef = { ...where, filePath: read.file, language: read.language };
+  return tsImportedTypeFile(read.raw, there, context) === undefined && isUndeclaredTypeName(read.raw, there, context);
 }
 
 /** How far a reading of an outside value has gone through locals' own values, whether it ran out, and the other file it read. */
