@@ -79,8 +79,8 @@ pub fn policy_for(language: &str) -> Policy {
         "java" => Policy::All,         // no scanner; walker at parity on error trees
         "python" => Policy::All,       // no platform calls; walker at parity on error trees (this module's first)
         "go" => Policy::Defer,         // no platform calls (All possible); walker not yet at parity on error trees
-        "c" => Policy::Defer,          // no platform calls (All possible); walker not yet at parity on error trees
-        "cpp" => Policy::Defer,        // scanner asks the platform; walker not yet at parity on error trees
+        "c" => Policy::All,            // no platform calls; walker at parity on error trees
+        "cpp" => Policy::Ascii,        // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
         "rust" => Policy::Defer,       // scanner asks the platform; walker not yet at parity on error trees
         "csharp" => Policy::Defer,     // scanner asks the platform; walker not yet at parity on error trees
         "ruby" => Policy::Defer,       // scanner asks the platform; walker not yet at parity on error trees
@@ -197,8 +197,7 @@ pub fn parse_stopping_in_error(parser: &mut Parser, source: &str, language: &str
 }
 
 /// The UTF-8 tree whatever it holds: `parse_budget::parse` and nothing else
-/// (the C/C++ walker's measurement hatch, which extracts error trees as
-/// UTF-8 on purpose).
+/// (`debugTree`'s `utf8` encoding, and tests).
 pub fn parse_utf8(parser: &mut Parser, source: &str) -> Result<Tree, String> {
     Ok(Tree { tree: crate::parse_budget::parse(parser, source)?, map: None })
 }

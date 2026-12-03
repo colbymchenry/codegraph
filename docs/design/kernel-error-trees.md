@@ -1,8 +1,8 @@
 # The native kernel reads a tree with errors itself
 
-**Status:** the mechanism is in every walker; Python and Java use it (policy
-`All`); every other language still defers a tree with an error (policy
-`Defer`). This document is the design, the evidence, and the recipe for
+**Status:** the mechanism is in every walker; Python, Java and C use it for
+every file (policy `All`) and C++ for every all-ASCII file (policy `Ascii`);
+every other language still defers a tree with an error (policy `Defer`). This document is the design, the evidence, and the recipe for
 moving one more language over.
 
 ## Why
@@ -140,8 +140,8 @@ Four `debug*` exports exist for tests only (the `cfnptrStripC` precedent):
   runs a walker under.
 - `debugSetErrorTreePolicy(language, policy?)` / `debugErrorTreePolicy(language)`:
   set or read a language's policy **on the calling thread only**. This is how a
-  test exercises `Ascii`, which no language ships with, without changing what
-  any other thread (another test file's worker) extracts.
+  test puts a language on another policy (Python or Java on `Ascii`) without
+  changing what any other thread (another test file's worker) extracts.
 
 ## The evidence
 
@@ -433,7 +433,213 @@ emission order: four repositories with damage, 5,034 texts, 1,995 from a tree
 with an error, and 21,244 random-token and hand-built texts, 0 differences.
 `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives macOS's counts
 line for line (7,596 texts). The full suite: 1,027 files passed and 5 skipped,
-13,370 tests passed, 0 failed. Linux was not run.
+13,370 tests passed, 0 failed. Linux was first run with the C and C++
+change, and that run covers this one.
+
+## C and C++ (policies `All` and `Ascii`)
+
+One walker reads both (`codegraph-kernel/src/ccpp/mod.rs`). `c` is on `All`:
+tree-sitter-c has no external scanner, so its UTF-16 tree is the reference's
+on every text. `cpp` is on `Ascii`, the first language that ships with it: its
+scanner asks the platform about characters, so a C++ file with an error and a
+character outside ASCII still defers, with the ordinary `defer:` message, and
+every other C++ file is read natively. The text the kernel receives is already
+pre-parsed (the macro blanking family runs on the TypeScript side before the
+call, on both arms), and `.h` is C or C++ by content, decided there too.
+
+The reference's paths for a tree with an error were all in the walker already,
+written for a measurement hatch (`CODEGRAPH_KERNEL_CCPP_ERROR_EXTRACT=1`) that
+read the UTF-8 tree of a file with an error: the C++ brace scopes
+(`cpp-brace-scopes.ts`, `ccpp/brace_scopes.rs`, read against each other line
+by line: the same scan; `atNamespaceScope` is not ported because only
+`cpp-macro-methods.ts` asks it, after either extractor), `walkDeclaredTypes`,
+and the operator call in an `ERROR` child. They are now the shipped path, and
+the hatch is gone: nothing needs a UTF-8 tree of a file with an error any more
+(the native UTF-8 tree remains readable through `debugTree`'s `utf8` encoding).
+What the walker needed was the rest of the recipe: the generic parse warning,
+and the places where it asked a question of a node, or of a character class,
+that the reference asks of a text.
+
+| Shape (in a tree with an error, unless the row says otherwise) | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse | warns `parse produced no symbols (tree has errors)` | `extract` | emitted nothing | `no_symbols_warning` (c/cpp have no re-export imports, so the count is the nodes other than the file) |
+| a definition whose name hook gives an empty name (a zero-width MISSING identifier, or a macro argument that is one) | `if (hookName)`: an empty name falls through to the declarator; `a ?? b` stops at `''` without asking `b` | `extractNameRaw`, both `resolveName`s, `extractCppQualifiedMethodName` | returned the empty name: no node, and the body not walked | `resolve_name` is the hook with JavaScript's `??`; `extract_name_raw` takes its name only when it is not empty |
+| a pure-virtual method error recovery leaves outside its class (`virtual void Clear() = 0;` after an `#else`, protobuf's `message_lite.h`) | the `methodTypes` branch asks nothing of the scope: `extractMethod`, which hands it to `extractFunction` | `dispatchNode` | required a class scope, and walked the declaration's children instead | the scope test removed; found by the protobuf sweep |
+| a function-like macro defined in a union body (a clean tree too) | its parent's id starts `union:`, which is no value-read scope's prefix (`file:`, `class:`, `module:`, `struct:`, `enum:`) | `captureValueRefScope` | counted `union` | `union` removed; found by reading |
+| a text with JavaScript's or Rust's other spaces (U+0085, U+FEFF, NBSP, …) at its edge: a macro's signature, an include's, an operator's name, a receiver, an instantiated type, a return type, a qualified name, a macro's replacement, a mangled name, an assignment's right-hand side, a member's type, `&Cls::m` (clean trees too, for the characters a clean C file can hold) | `trim()`, `\s` and `replace(/\s+/g, …)`: JavaScript's whitespace | c-cpp.ts, tree-sitter.ts, function-ref.ts | Rust's `trim`, `char::is_whitespace`, `split_whitespace` and the `regex` crate's `\s` | `util::js_trim`, `util::is_js_space` and `JS_SPACE_CLASS` at every site |
+| a digit or a letter outside ASCII next to a pattern's `\d` or `\b` (`uint_least٣_t`, `éoptional<…>`) | ASCII `\d`, ASCII `\b` | `C_STANDARD_TYPE_NAME`, `normalizeCppReturnType` | Unicode `\d` and `\b` | `[0-9]`, `(?-u:\b)` |
+| a single-argument macro's replacement with a vertical tab, a form feed or a space outside ASCII | `\s` | `recoverSingleArgMacroDefinedName` | `[ \t\r\n]` | JavaScript's `\s` |
+| an operator name without its `operator` keyword (a MISSING one) | `slice('operator'.length)`: past eight units, whatever they are | `extractCall` (C++ operator call) | a byte slice, which could panic | `slice_units_from` |
+| an enumerator without a `name` field | each identifier child, else the node itself | `extractEnumMembers` | the field only | the fallbacks (the grammar requires the field: not reachable today) |
+| a typedef of a struct or union without a `type` field | the first child of the resolved kind | `extractTypeAlias` | struct, then union | by kind (not reachable today) |
+| an assignment without a `left` field | `left ?? lhs ?? target ??` the first of two named children | `captureFnRefCandidates` | the field only | the fallback (not reachable today) |
+| a literal receiver | `LITERAL_RECEIVER_TYPES`, `nil_literal` included | `extractCall` | without `nil_literal` | added (no c/cpp grammar has one) |
+| namespaces and classes from the source's braces | `visitInCppBraceScope`, `cppBodyEnd`, `openCppClassScope` | tree-sitter.ts | the same | none |
+| a class-like type of a declaration in a C++ file whose braces don't balance | not walked (`walkDeclaredTypes`) | `extract` | the same | none |
+| `a.operator+(b)`: the operator name in an `ERROR` child | `<receiver>.operator+` | `extractCall` | the same | none |
+| an `ERROR` child of the translation unit, a body or a class body | walked like any node | `visitNode`, `visitFunctionBody` | `named_children` includes it | none |
+| an initializer that is a zero-width MISSING node (`int x = ;`) | `initSignature('')` is undefined | `extractVariable` | `init_signature` | none (fixed for Python) |
+| a C++ text with an error and a character outside ASCII | — | — | defers (`Ascii`) | none |
+
+Read against the reference with no change needed: `createNode` and the
+qualified name (namespace prefix, written scopes), `extractFunction` /
+`extractMethod` (receivers, the out-of-line owner, misparse drops, visibility,
+signatures, `isAbstract`), `extractClass` / `extractAggregate` / `extractEnum`
+(bodiless skips, body ends and class scopes), `extractTypeAlias`,
+`extractVariable` (C's declarators, C++'s generic fallback), `extractImport`,
+`extractCall` (field receivers, call-result receivers, the paren and template
+strips, local function pointers), `extractInstantiation`,
+`cppStackConstructions`, `recordCppFnPtrBinding`, `extractStaticMemberRef`,
+`visitFunctionBody`, `extractInheritance` (every child kind it tests that the
+two grammars have), the member and alias type names, the function-value
+capture and its flush, the value-reads and their shadow prune, and
+`getPrecedingDocstring` (the shared `docstring.rs`). `extractDecoratorsFor`
+and `extractTypeAnnotations` stay no-ops: neither grammar puts a decorator kind
+where they look, and c/cpp are not type-annotation languages.
+
+Several of these differed on clean trees as well, which no sweep of real code
+had shown: the previous build read eight hand-built clean texts differently
+from the reference (a macro in a union body; `uint_least٣_t`; a macro whose
+value ends in U+0085 or U+FEFF; `std::éunique_ptr<Foo>` as a return type; a
+single-argument macro written with a form feed or a no-break space), and this
+one reads them as the reference does (`kernel-error-tree-parity.test.ts`, each
+also with an error after it). Two more questions were asked of the whole
+walker: no hash container's order reaches the output (the one `HashMap` it
+iterates, the shadow prune's counts, only decides which names to remove), and
+no reference path of C or C++ asks the runtime's Unicode tables
+(`toUpperCase`, `\p{…}`, `normalize`, `localeCompare`); JavaScript's
+whitespace is the fixed list of `util::is_js_space`.
+
+Shapes left deferring: a C++ file with a parse error and a character outside
+ASCII (policy). No C file defers for a parse error.
+
+Reference bugs met and kept: none new.
+
+Before `cpp` moves to `All` (when its scanner answers from one character
+table): `slice_units_from` in `ccpp/mod.rs`, which cuts an operator name past
+its first eight UTF-16 units, must give U+FFFD for a surrogate pair cut in
+half, as the reference's `slice` does once stored. No text reaches it while a
+C++ file with an error is all ASCII.
+
+## Results for C and C++
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Parity, real code** (`kernel-parity.mjs --lang c` and `--lang cpp`, then
+the emission-order check with the engine's own path over the same files): C,
+redis 805 files (158 with an error tree), git 983 (99), protobuf's C 357
+(122), FreeRTOS-Kernel 655 (350), curl 1,087 (156), and a few C files in fmt,
+json and leveldb: 3,896 files, 888 read from a tree with an error, none
+deferred. C++, fmt 73 (23 read from an error tree, 8 deferred), protobuf 985
+(193, 3), nlohmann/json 635 (172, 26), leveldb 128 (9, 0), redis 51 (34, 0),
+git 7 (2, 1): 1,881 files, 433 read from a tree with an error, 38 deferred,
+every one of them a file with a parse error and a character outside ASCII
+(the policy): 92% of the C++ files with an error are now read natively. 0
+differences, 0 kernel failures, in either compare.
+
+**Parity, damaged and scrambled code** (the eight repositories, seeds 101 and
+202 for `--damage 3`, 303 and 404 for `--scramble 10`): 34,661 damaged texts
+(46,215 compares with the files as written), 18,641 on a tree with an error;
+115,959 scrambled texts, 105,149 on a tree with an error; 0 differences, 0
+kernel failures, 0 timeouts, no hang. The C++ texts outside ASCII with an
+error defer by policy (1,347 damaged, 13,345 scrambled). Hand-built and
+random-token texts, each compared in emission order and each tree compared
+with the wasm tree of the pre-parsed text: 7,156 C texts (seed 7) and 7,985
+C++ texts with characters outside ASCII, the spaces JavaScript and Rust
+disagree on, digits and letters outside ASCII, and the shapes of the table
+above; and 16,977 C++ texts of ASCII tokens only (seed 11), since a C++ text
+outside ASCII with an error defers: every tree equal, 0 differences, 0
+failures, 0 unexpected deferrals. The crash check (the walker fed cut and
+damaged files of its own language and another's through `extractFile` in a
+child process: redis and protobuf as themselves, fmt as C, redis, flask and
+excalidraw as the other): 9,081 cases, 0 crashes, 0 errors that were neither
+`defer:` nor `timeout:`; C deferred only the two synthetic deep-nesting cases
+(the stack guard).
+
+The harness, `scripts/kernel-parity.mjs`, compared the kernel's result
+without extractFromSource's C++ post-step (the methods a file's own macros
+define, `cpp-macro-methods.ts`, appended after either extractor) against the
+reference's with it; a file that defined such a macro and deferred never met
+the compare before. Its kernel arm now takes the same post-step.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build, both
+parsers (kernel and `CODEGRAPH_KERNEL=0`), on one repository per kernel
+language, four CFML repositories, the test fixtures and six of the C/C++
+repositories above: 37 of 37 graphs identical each way (the C and C++ ones
+too: the kernel now reads what it deferred, and reads it as the reference
+does). The sweep with every language routed over one repository per
+language, against the previous build: per language the same texts, the same
+deferrals and the same differences, but for C (23 files of redis `src/` read
+from a tree with an error, none deferred, where 23 deferred) and C++ (24 of
+fmt read, 8 deferred, where 32 deferred). (Its CFScript row differs on both
+builds alike: that sweep reads a `.cfc` file whole, where the engine reads it
+in parts.)
+
+**Speed** (medians of five interleaved rounds, whole-folder extraction on the
+engine's own path; the machine was shared with another agent's benchmark and
+macOS's media analysis, so the absolute numbers carry noise, the arms of a
+round equally):
+
+- Error-heavy repositories, this build's kernel arm, the reference arm, and the
+  previous build's kernel arm (which deferred every file with an error):
+  FreeRTOS-Kernel (C, 350 of 655 files with an error) 2,005 / 2,269 /
+  2,834 ms; protobuf `src/` (C++, `.cc` and `.h` read as C++, 130 of 684 with
+  an error) 3,203 / 4,119 / 4,139 ms; fmt (C++, 32 of 74 with an error, 8 of
+  them outside ASCII and still deferring) 980 / 982 / 1,120 ms.
+- Clean path (only the files whose tree is clean), the previous build's kernel
+  arm against this one's: redis `src/` (C) 1,005 → 975 ms, fmt 42 → 41 ms,
+  leveldb 117 → 117 ms, protobuf `src/` 1,042 → 1,038 ms (C++ now asks every
+  text whether it is all ASCII before the parse; that costs nothing measurable).
+- Large broken files (three local errors each): C 0.3 / 1.2 / 3.9 MB take
+  82 / 320 / 1,069 ms on the kernel arm against 101 / 404 / 1,354 ms for the
+  reference; C++ functions 94 / 378 / 1,238 against 137 / 533 / 1,755 ms, C++
+  methods 90 / 358 / 1,204 against 131 / 507 / 1,672 ms: linear in the size.
+
+**The review** (a second model, on its own build of this commit after it was
+rebased onto the Java change, and on repositories the runs above did not use:
+tmux, libuv, jq, curl, kilo, stb; nlohmann/json, leveldb, Catch2, spdlog,
+googletest), macOS: `cargo test --release` 95 passed; the kernel suites 32
+files, 676 tests. C: 81,944 random-token and hand-built texts, 14,789 damaged
+texts (6,375 from a tree with an error), 33,513 texts in the scramble sweep; 0
+differences, 0 deferred, every tree equal to the wasm tree. C++: 83,065
+random-token and hand-built texts (41,611 deferred by policy), 11,826 damaged
+texts (5,079 read from a tree with an error, 1,319 deferred by policy), 23,590
+texts in the scramble sweep (9,771 deferred by policy); 0 differences and no
+deferral outside the policy. Whole-project graphs against the previous build
+with the kernel: 32 of 32 (the C run) and 31 of 31 (the C++ run) identical.
+Regression gate (`npm run gate`) on the rebased commit: PASS, 173 projects, 171
+growth cases, `expected.json` unchanged. Full suite: 1,030 files passed and 2
+skipped, 13,501 tests passed, 0 failed. Whole-folder extraction against the
+previous build, which deferred every file with an error (medians of seven
+interleaved rounds, node counts equal): redis `src/` 1,896 → 1,584 ms, curl
+2,025 → 1,589 ms, libuv 819 → 639 ms, tmux 1,164 → 794 ms; fmt 1,138 → 963 ms,
+leveldb 196 → 170 ms, nlohmann/json 4,355 → 3,688 ms, Catch2 1,021 → 784 ms,
+spdlog 590 → 436 ms: 13 to 32% less time.
+
+**Windows 11 (ARM64, MSVC), the same commit:** the kernel builds; `cargo test
+--release` 95 passed; the kernel suites 31 files, 673 tests; the C/C++,
+brace-scope, error-tree and function-pointer test files 228 tests. C against
+the reference in emission order: four repositories with damage, 2,693 texts,
+1,328 from a tree with an error, and 20,961 random-token and hand-built texts;
+C++: four repositories, 3,409 texts (1,467 read from a tree with an error, 316
+deferred by policy), and 21,533 texts; 0 differences. `kernel-parity.mjs
+--damage 1 --scramble 4` with one seed gives macOS's counts line for line on
+the eight repositories (8,377 texts). The full suite: 13,396 tests passed and 6
+failed in a run made while the host was under heavy load (71 minutes where a
+quiet run takes 35): time limits and daemon hand-over timeouts in five files,
+none in code this change touches (`index-command`, `large-file-frameworks`
+twice, `large-file-indexing`, `mcp-daemon`, `ui-server-api`); the same five
+files run on their own: 134 tests passed, 0 failed.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the same commit**, the first Linux
+run of this work, so it covers the Python and Java changes as well: the kernel
+builds; `cargo test --release` 95 passed, the panic guard under Linux's
+unwinding among them; the kernel suites 31 files, 673 tests; the error-tree and
+function-pointer test files 159 tests. `kernel-parity.mjs --damage 1 --scramble
+4` with one seed gives macOS's and Windows's counts line for line for Python,
+Java, C and C++ (two repositories each). The full suite: 13,489 tests passed
+and 2 failed, both `bundle-launcher` tests that call `zip`, which the test
+image lacked; with `zip` installed that file passes (8 passed, 3 skipped).
 
 ## The recipe: moving one more language off `Defer`
 
@@ -517,5 +723,8 @@ error, and 20,845 hand-built and random-token texts, 0 differences.
 repositories gives the counts macOS gives, line for line. The full suite:
 1,027 files passed and 5 skipped, 13,338 tests passed, 0 failed.
 
-Linux: not run. The panic guard under Linux's unwinding and the UTF-16 path
-there are untested; the tests are platform-neutral and say what they check.
+Linux (Docker, arm64, `node:22-bookworm`): run from the C and C++ change on,
+for every language's change; that first run covered the Python and Java changes
+too (the panic guard under Linux's unwinding, the UTF-16 path, the sweeps'
+counts, the full suite: "Results for C and C++"). Linux on x86-64 is not
+covered: the containers here are arm64.
