@@ -89,7 +89,7 @@ pub fn policy_for(language: &str) -> Policy {
         "csharp" => Policy::Ascii,     // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
         "ruby" => Policy::Ascii,       // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
         "php" => Policy::Ascii,        // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
-        "swift" => Policy::Defer,      // scanner asks the platform; walker not yet at parity on error trees
+        "swift" => Policy::Ascii,      // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
         "kotlin" => Policy::Defer,     // scanner asks the platform; walker not yet at parity on error trees
         "r" => Policy::Defer,          // scanner asks the platform; walker not yet at parity on error trees
         "lua" => Policy::Defer,        // scanner asks the platform; walker not yet at parity on error trees
