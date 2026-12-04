@@ -2843,6 +2843,259 @@ JSX, three ArkTS applications), and on the 23 repositories of the languages
 landed before; 0 differences. The full suite: 1,031 files passed and 2
 skipped, 13,808 tests passed, 0 failed. Speed was not measured on Linux.
 
+## PHP (policy `Ascii`)
+
+tree-sitter-php's scanner asks the platform about characters, so its UTF-16
+tree is the reference's only for an all-ASCII text: `php` is on `Ascii`, as
+C++, Rust and the TypeScript family are. A PHP file with a parse error and a
+character outside ASCII still defers, with the ordinary `defer:` message;
+every other PHP file is read natively. PHP has a `preParse`
+(`phpBraceOffsetsAsBrackets`: an old string offset, `$code{0}` or
+`$this->name{0}`, has its braces written as brackets, lengths and offsets
+kept). It stays on the TypeScript side: the route point runs it, the kernel
+parses and reads the text it wrote, and the reference parses and reads that
+same text, since PHP has no `signatureAsWritten`, `reExportAsWritten` or
+`readAsWritten`; every text the walker reads is the one the reference reads.
+A file the preParse changed and whose tree still has an error is a shape of
+its own, pinned.
+
+PHP has no branch of its own that tests `hasError`: the work was the walker
+(`php.rs`) read against `languages/php.ts` and every path of
+`tree-sitter.ts`, `function-ref.ts` and `tree-sitter-helpers.ts` a PHP node
+reaches, function by function. Half of PHP's extractor is text (an include
+path put together from a `.` concatenation, `__DIR__` / `dirname(__FILE__, n)`
+read by a pattern with whitespace removed, a `use` read with its whitespace
+folded, a callable read from a string); each pattern was read against the
+port by its full character classes and JavaScript's rules, and they agree:
+the port already spelled JavaScript's `\s` and ASCII `\w`, `/i` and `\d`.
+`phpShadowsDirname` reads the whole tree once per file (`descendantsOfType`,
+which finds a `use function` or a `function dirname` inside an `ERROR` too,
+and skips only a node that ends at the very start of the file, which no
+declaration does); the walker's cursor walk reads the same nodes, and its
+memo, like the reference's `WeakMap`, is keyed by the tree: no state crosses
+files. One of the differences the reading found was on clean trees, there
+before the walker read trees with errors (marked *clean* below; five texts
+of it differ on the previous build). Every one is pinned in
+`kernel-error-tree-parity.test.ts`.
+
+| Shape | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse | warns `parse produced no symbols (tree has errors)`; the namespace node, an import and an include are symbols | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| a callable string or an array callable's method with U+FEFF or U+0085 at its edge (`usort($a, "cmp\u0085")`, `[$this, "﻿m"]`, *clean*) | `phpStringContent`'s `trim()`: JavaScript's, U+FEFF trimmed and U+0085 kept, then `/^[A-Za-z_][A-Za-z0-9_]*$/` | `normalizeSpecial` (function-ref.ts) | Rust's `trim`, the reverse for both: a `function_ref` the reference does not make, and none where it makes one | `js_trim` |
+| the same characters at the edge of an import's statement, a return type's name, an instantiated class's name | JavaScript's `trim()` | `extractImport` (php.ts), `extractPhpReturnType`, `extractInstantiation` | Rust's `trim` | `js_trim` (no text reaches it: a node's text starts and ends on a token) |
+| a function written in a body whose name is empty (a zero-width MISSING `name`) | `nestedName && nestedName !== '<anonymous>'` is false: walked as any node, its calls the enclosing function's | `visitFunctionBody` | extracted it: no node, and the body not walked | an empty name is no name |
+| a property whose type node is empty (a zero-width MISSING node) | ``typeText ? `${typeText} $${name}` : `$${name}` `` | `extractField` (PHP branch) | wrote ` $name` | `$name` alone |
+| an enum case without a `name` field; an anonymous class's body as a direct child of `new`; `name` and `object` fields on a call that is not a member or scoped call | the identifier children, else the case's own text when it has no named child; an `extends` reference named by the type as written; the member branch only for `member_call_expression` and `scoped_call_expression` | `extractEnumMembers`, `extractAnonymousClass`, `extractCall` | the field only; the type's last segment; any node with the two fields | the reference's text (the grammar requires `name`, nests the body in `anonymous_class`, and gives a function call neither field: none is reached today) |
+| `isInsideClassLikeNode` | `union` and `enum_member` count | `dispatchNode`, `extractMethod` | did not count them | counted (PHP pushes neither) |
+| an `ERROR` child of the program, of a body, of a class body | recursed into like any node | `dispatchNode`, `visitFunctionBody` | the same | none |
+| a method declaration error recovery leaves outside any class | `extractMethod` hands it to `extractFunction` | `extractMethod` | the same | none |
+| a declaration, a constant, an enum case, a property or an import named by a zero-width MISSING node | `createNode` returns null for an empty name; a class's body is then not walked | `createNode` | the same | none |
+| a `use` with nothing to import, a group with an empty clause or a nested name, a trait `use` with nothing to use | read by the hook from the clause's first `qualified_name` or `name` (the alias when it comes first), the group branch for the rest | `extractImport` (php.ts and tree-sitter.ts), the `visitNode` hook | the same | none |
+| an include whose path is cut short, a concatenation with a MISSING side or another operator, `dirname(` without its arguments | `phpConcatParts` gives nothing; `PHP_OWN_DIRECTORY` and `phpAppendedPath` refuse | `phpStaticIncludePath` and its helpers | the same | none |
+| a `function dirname` or a `use function …\dirname` inside an `ERROR` | found by `descendantsOfType` | `phpShadowsDirname` | found by the cursor walk | none |
+| namespaces with no name, cut short, braced and never closed, after an error, twice | the first `namespace_definition` among the root's children, if it has a name and no body | `extractFilePackage`, `extractPackage` | the same | none |
+| calls, scoped calls, `new`, static member reads and callables cut short | read through `childForFieldName` and `namedChild(0)`, absent ones skipped | `extractCall`, `extractInstantiation`, `extractStaticMemberRef`, `captureFnRefCandidates` | `Option`s, the same | none |
+| an unterminated string, heredoc or nowdoc; the alternative syntax across islands; short open and echo tags; `__halt_compiler`; attributes, `match`, closures and arrow functions cut short | `ERROR` nodes and loose tokens, walked as above | — | — | none |
+| a text with an error and a character outside ASCII | — | — | defers (`Ascii`) | none |
+
+Read against the reference with no change needed: the `visitNode` hook (one
+constant per `const_element`, values never walked; a trait `use` makes
+`implements` references at the declaration with the file's path), the
+dispatch ladder and the body walker branch by branch (the kinds other
+grammars' branches test, `assignment`, `variable_declarator`, `block`,
+`function_body`, `class_body`, `type_list` under a clause, `generic_type`,
+`impl_item`, `modifiers`, a direct `attribute`, are none of PHP's where those
+branches look), `createNode` and qualified names, `extractFunction` /
+`extractMethod` / `extractClass` / `extractInterface` / `extractEnum`,
+`getVisibility`, `isStatic`, `extractPhpReturnType`, `extractField`'s type
+child (a modifier, an attribute or a comment taken as the type, as the
+reference does), `extractImport` with `emitPhpUseRefs` and `pushPhpUseRef`,
+the include paths (`phpConcatParts`, `PHP_OWN_DIRECTORY` with `/i` and the
+levels' `Number`, `phpAppendedPath`, `phpIsDocumentRoot`), the `use` text of
+`phpShadowsDirname`, `extractCall` (the `<Cls::factory>().<method>` encoding,
+the stripped `$`, the skipped receivers, the parenthesized conversion),
+`extractInstantiation`, `extractStaticMemberRef`, `extractInheritance` (the
+first base of a `base_clause`, every child of a `class_interface_clause`,
+comments included), `extractPhpTypeRefs`, `extractDecoratorsFor` (a PHP
+attribute is never a direct child of a declaration, so nothing), the
+docstring, the function-value capture (`PHP_SPEC`, `phpEnclosingCallName`'s
+four hops) and its flush, and the value references (the shadow prune finds no
+PHP declarator, and no PHP kind is pulled in as a next sibling). No hash
+container's order reaches the output. The answers that depend on the
+runtime's Unicode tables (`toLowerCase` of a name compared with `dirname` or
+`self`) give the same result for every character, since no character outside
+ASCII lowers to those words. The walker reads `node.parent` only for a
+static member read's call and a callable string's enclosing call, both nodes
+of non-zero width; it keeps no list of siblings.
+
+Which rows a text reaches: the hand-built texts, two seeds of random-token
+texts and the corpora below reached the parse warning and the trims on clean
+trees (each of the five clean texts in the test file differs on the previous
+build), and no text found a MISSING `name` in a function or a zero-width type
+on a property: PHP's recovery reads `function ($x) {…}` in a body as a closure
+and leaves a broken type out rather than MISSING, so those two rows, like the
+fallbacks of the row below them, are the reference's text kept on reading
+alone.
+
+Shapes left deferring: a file with a parse error and a character outside
+ASCII (policy). On the ten corpora below, 858 files have a tree with an
+error, and 846 of them (98.6%) are all ASCII and now read natively; 12
+still defer (one of phpstan-src's test inputs, one of tolerant-php-parser's,
+ten of PHP_CodeSniffer's). Framework code holds almost none (laravel 2 of
+3,212 files, Drupal 3 of 10,578; monolog, phpMyAdmin 2.9 and phpBB 3.0 none):
+the errors are in the test inputs of parsers and analyzers, where nearly
+all of them are ASCII.
+
+Reference bugs met and kept: none new (the quirks the port keeps are listed
+at the top of `php.rs` and in `php-kernel-port-checklist.md`).
+
+### Results for PHP
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Parity, real code** (`kernel-parity.mjs --lang php`, then the
+emission-order check over the same files, `.php`, `.inc`, `.module`,
+`.install` and `.theme`): monolog 230 files (0 read from a tree with an
+error), laravel/framework 3,212 (2), Drupal 10,579 (3), phpMyAdmin 2.9.2 321
+(0), phpBB 3.0.0 273 (0), phpstan-src 10,639 (62, 1 deferred), rector-src
+7,686 (87: its `.php.inc` fixtures), tolerant-php-parser 1,337 (350, 1
+deferred: its parser test cases), PHP_CodeSniffer 1,493 (318, 10 deferred:
+its sniffs' test files), slevomat/coding-standard 1,674 (24): 37,444 files,
+846 read from a tree with an error, 12 deferred, every one a file with a
+parse error and a character outside ASCII; 0 differences, 0 kernel failures,
+in either compare.
+
+**Parity, damaged and scrambled code** (monolog, phpMyAdmin, phpBB,
+tolerant-php-parser and PHP_CodeSniffer; slevomat/coding-standard too for
+the scrambled texts): `--damage 3` with seeds 101 and 202, 21,923 damaged
+texts (29,231 compares with the files as written), 9,463 on a tree with an
+error, 2,228 deferred by policy; the emission-order check with damage on
+tolerant-php-parser, PHP_CodeSniffer and phpBB (seed 505), 12,124 texts,
+4,687 read from a tree with an error; `--scramble 10` with seeds 303 and
+404, 106,560 scrambled texts, 3,434 on a tree with an error (a scrambled
+text holds a `<?php` only when one is drawn, and page text is a clean
+tree); 0 differences, 0 kernel failures, 0 timeouts, no hang. Hand-built and
+random-token texts (`lang-adversarial` with a PHP profile: every shape of
+the table and doubt of the reading, 144 texts with their mutations, and
+random texts that open a PHP island, a short echo or a short open tag, with
+characters outside ASCII at every position class; two seeds): 65,453 texts,
+61,402 with an error in the reference's tree, 30,537 of them deferred by
+policy, every tree equal to the wasm tree where the policy reads it, 0
+differences, 0 failures, no deferral outside the policy. The crash check
+(the PHP walker fed cut and damaged files of tolerant-php-parser,
+PHP_CodeSniffer and rector-src, and of express, flask and redis as PHP,
+through `extractFile`): 12,195 cases, 0 crashes, 0 errors that were neither
+`defer:` nor `timeout:`.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build,
+both parsers (the default environment and `CODEGRAPH_KERNEL=0`), on one
+repository per kernel language, four CFML repositories, the test fixtures
+and the nine PHP corpora above but monolog (one of the first set): 40 of 40
+graphs identical each way. The sweep with every language routed over one
+repository per language with one damaged copy per file, against the previous
+build: line for line the same but for PHP (monolog: 81 texts read from a
+tree with an error and 32 deferred, where 113 deferred). Its CFScript row
+reports the same 305 differences on both builds.
+
+**Speed** (whole-folder extraction on the engine's path, one process per arm
+per round, arms interleaved, medians of seven rounds; load average 2 to 7
+from other agents):
+
+- Files with errors, this build's kernel arm / the reference / the previous
+  build's kernel arm (which deferred every file with an error):
+  tolerant-php-parser (351 of 1,337 files with an error) 104 / 214 / 118 ms;
+  PHP_CodeSniffer (328 of 1,493) 585 / 1,024 / 691 ms; rector-src (87 of
+  7,686) 840 / 1,809 / 849 ms.
+- Clean path against the previous build (no shared code changed; `Ascii`
+  asks each text whether it is all ASCII before the parse): monolog 116.2 →
+  116.6 ms, laravel/framework 2,186 → 2,185 ms.
+- Large files (best of five, kernel against reference; three shapes, each
+  broken with three local errors, all ASCII): one class of members (2,900 to
+  37,000 nodes) 99 / 398 / 1,292 ms at 0.3 / 1.2 / 3.9 MB against 160 / 604 /
+  1,948 ms; one array literal of rows that never closes 96 / 388 / 1,239
+  against 207 / 810 / 2,654 ms; a template of islands 93 / 368 / 1,210
+  against 190 / 782 / 2,571 ms. Linear in the size (3.97 to 4.02 times the
+  time for 4 times the size, 3.19 to 3.29 for 3.25), as the reference's. The
+  clean twins take 65 / 268 / 860, 58 / 228 / 726 and 58 / 235 / 776 ms on
+  this build and 66 / 264 / 866, 57 / 227 / 726 and 58 / 237 / 784 ms on the
+  previous one: a broken file costs its second, UTF-16 parse.
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): every changed function of the walker against its lines of
+the reference (`extract`'s count of symbols, `extractEnumMembers`,
+`extractAnonymousClass` with its type as written and its `lastIndexOf`
+arithmetic, the nested-function test of `visitFunctionBody`, the member-call
+gate of `extractCall`, `phpStringContent`), and the new tests (whole objects
+and edge metadata compared; variants built from strings; the one edit of a
+fixture holds no line end and asserts that it changed the text). The
+clean-file difference was run on the previous build and on this one: different
+there, the same here. The review raised no finding.
+
+The reviewer's own build and repositories the runs above did not use (guzzle,
+Slim, Twig, PHPMailer, composer, WordPress: 3,572 files), macOS: random-token
+and hand-built texts (930 of them written from the reference's side before the
+change was reported) 120,750 over two seeds, every tree equal to the wasm tree
+where read; `--damage 3`, two seeds, 28,734 texts, 6,647 from a tree with an
+error; `--scramble 8`, two seeds, 64,296 compares (a scrambled PHP file is
+mostly page text: 163 on a tree with an error); 0 differences in all three.
+Whole-project graphs against the previous build, one repository per language
+and the six above: 32 of 32 identical. Speed (medians of seven rounds, three
+arms in turn; the previous kernel build / this one / the reference): WordPress
+2,028 / 2,024 / 4,070 ms, composer 587 / 586 / 1,164 ms, Twig 222 / 222 / 442
+ms, tolerant-php-parser 117 / 104 / 213 ms, PHP_CodeSniffer 690 / 582 / 1,028
+ms.
+
+The change is the first of the three on the stack: its commit applied to main
+unchanged. This change was checked as the first of three changes stacked on
+main in the order they land (PHP, C#, Ruby): each layer on its own tree, and
+the whole on the head of the stack. On this change's own tree, macOS: the
+build and the kernel build are clean; `cargo test --release` 99 passed; the
+kernel suites 32 files, 1,020 tests passed. On the head of the stack, macOS:
+the regression gate (`npm run gate`) PASS (174 projects, 171 growth cases,
+`expected.json` unchanged); the full suite 1,031 files passed and 2 skipped,
+13,928 tests passed, 0 failed. PHP against the reference there, full objects
+in emission order: 40,370 random-token and hand-built texts (the reviewer's
+930 among them), every tree equal to the wasm tree where read; 1 difference,
+on a text outside ASCII (a U+0085 after a heredoc's end label) whose native
+tree is clean where the wasm tree has an error, and which differs the same way
+on the previous build: the known class in which the two parsers disagree on a
+text outside ASCII, not a read of a tree with an error. `kernel-parity.mjs
+--damage 1 --scramble 4` over guzzle, Slim, Twig and PHPMailer: 5,340 texts,
+5,247 compared (93 deferred), 264 of them on a tree with an error, 0
+differences; the same sweep over one repository of each language landed before
+(19 ids in 18 sweeps), 0 differences. Speed on macOS, whole folders on the
+engine's path, the default route against the reference (medians of seven
+interleaved rounds, node counts equal): Twig 441 → 225 ms, guzzle 555 → 284
+ms, composer 1,159 → 591 ms, WordPress 4,060 → 2,036 ms (1.95 to 1.99 times
+the reference's speed).
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,076 tests passed; the error-tree test file and the languages' own test files
+44 files, 901 tests passed. PHP against the reference in emission order:
+guzzle, Slim, Twig and PHPMailer with damage, 3,533 texts, 940 from a tree
+with an error, and 40,370 random-token and hand-built texts; 0 differences
+(the one text that differs on macOS reads the same in both parsers here).
+`kernel-parity.mjs --damage 1 --scramble 4` with one seed gives macOS's counts
+line for line on all four repositories and on one repository of each language
+landed before (19 ids in 18 sweeps). The sweeps over the four repositories and
+the speed runs were made twice: the archives of the first run carried macOS
+resource-fork files, which were swept as source files (0 differences, but
+counts that could not equal macOS's); the numbers here are the second run's,
+on the source files alone. Speed there, the default route against the
+reference (medians of three passes, arms in turn, twice): Twig 555 → 264 ms,
+guzzle 655 → 344 ms (1.91 to 2.10 times). The full suite: 1,028 files passed
+and 5 skipped, 13,829 tests passed, 0 failed.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,076 tests passed; the error-tree and function-pointer test files 561 tests
+passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on guzzle, Slim, Twig and PHPMailer, and on one
+repository of each language landed before (19 ids in 18 sweeps); 42 sweeps in
+all, 0 differences. The full suite: 1,031 files passed and 2 skipped, 13,918
+tests passed, 0 failed. Speed was not measured on Linux.
+
 ## The recipe: moving one more language off `Defer`
 
 1. **Read the reference with one question**: what does each step do when a

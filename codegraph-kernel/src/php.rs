@@ -15,7 +15,19 @@
 //! machinery is resolution-side); nullsafe `?->` emits nothing; literal
 //! receivers are not suppressed; interface multi-extends drops all but the
 //! first base; property type-hints emit no refs from field nodes. Positions in
-//! UTF-16 code units. Files with parse errors defer to wasm (≈0–0.1%).
+//! UTF-16 code units.
+//!
+//! A file whose tree has a parse error is read here too when its text is all
+//! ASCII (policy `Ascii`, tree.rs: tree-sitter-php's scanner asks the platform
+//! about characters, so its UTF-16 tree is the reference's on ASCII text
+//! only); one with a character outside ASCII still defers. The text is the
+//! one `phpBraceOffsetsAsBrackets` (the preParse) wrote: the route point runs
+//! it and the reference reads the same text everywhere (PHP has no
+//! `signatureAsWritten`). What a tree with an error reaches, transcribed from
+//! the reference (docs/design/kernel-error-trees.md, PHP): an empty name is no
+//! name (a nested function named by a MISSING node is walked as code, not
+//! extracted); an empty type is no type in a field's signature; `trim()` is
+//! JavaScript's; the parse warning when no symbol survived.
 
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
@@ -253,8 +265,17 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     }
     w.stack.pop();
 
+    // TreeSitterExtractor.extract: a tree with an error that gave no symbol
+    // carries the reference's parse warning. Every node but the file node is
+    // a symbol (the namespace and an import node too); PHP has no re-export
+    // imports to discount.
+    let errors = if tree.root_node().has_error() && w.node_ids.len() <= 1 {
+        w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else {
+        NONE_STR
+    };
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
+    let meta = build_meta(&w.tables, w.arena.len(), errors, duration_ms);
     Ok(EmitOut {
         meta,
         nodes: w.tables.nodes,
@@ -280,10 +301,17 @@ impl<'t> Walker<'t> {
     fn top_row(&self) -> u32 {
         self.stack.last().map(|s| s.row).unwrap_or(0)
     }
+    /// isInsideClassLikeNode. `union` and `enum_member` are the reference's
+    /// too: PHP pushes neither (no union node; an enum case is never a scope).
     fn inside_class_like(&self) -> bool {
         self.stack
             .last()
-            .map(|s| matches!(s.kind, "class" | "struct" | "interface" | "trait" | "enum" | "module"))
+            .map(|s| {
+                matches!(
+                    s.kind,
+                    "class" | "struct" | "union" | "interface" | "trait" | "enum" | "module" | "enum_member"
+                )
+            })
             .unwrap_or(false)
     }
 
@@ -454,7 +482,7 @@ impl<'t> Walker<'t> {
             return None;
         }
         let name_node = if rt.kind() == "named_type" { rt.named_child(0).unwrap_or(rt) } else { rt };
-        let text = self.text(name_node).trim();
+        let text = util::js_trim(self.text(name_node));
         let text = text.strip_prefix('\\').unwrap_or(text);
         if text.is_empty() {
             return None;
@@ -649,9 +677,13 @@ impl<'t> Walker<'t> {
         // branch — in-body anonymous-class methods vanish (delta #1), and the
         // visitNode hook does NOT run here (a const_declaration in a body-level
         // class still extracts via extractClass's own visitNode body walk).
+        // `nestedName && nestedName !== '<anonymous>'`: a name that is a
+        // zero-width MISSING node is empty, and the function is then walked
+        // as this body's code (its calls are the enclosing function's), not
+        // extracted (which would make no node and walk nothing).
         if kind == "function_definition" {
             let name = self.extract_name(node);
-            if name != "<anonymous>" {
+            if !name.is_empty() && name != "<anonymous>" {
                 self.extract_function(node);
                 return;
             }
@@ -793,6 +825,15 @@ impl<'t> Walker<'t> {
         if let Some(name_node) = node.child_by_field_name("name") {
             let name = self.text(name_node).to_string();
             self.create_node("enum_member", &name, node, Extra::default());
+            return;
+        }
+        // The reference's fallbacks: identifier-like children (none of
+        // `simple_identifier` / `identifier` / `property_identifier` is a PHP
+        // kind), else the case itself when it has no named child. The
+        // grammar's `name` is required, so neither is reached today.
+        if node.named_child_count() == 0 {
+            let name = self.text(node).to_string();
+            self.create_node("enum_member", &name, node, Extra::default());
         }
     }
 
@@ -824,7 +865,9 @@ impl<'t> Walker<'t> {
                         | "property_element" | "var_modifier"
                 )
             });
-        let type_text = type_node.map(|t| self.text(t).to_string());
+        // `typeText ? … : …`: an empty type (a zero-width MISSING node) is no
+        // type.
+        let type_text = type_node.map(|t| self.text(t).to_string()).filter(|t| !t.is_empty());
 
         for elem in prop_elements {
             let var_name = (0..elem.named_child_count())
@@ -869,7 +912,7 @@ impl<'t> Walker<'t> {
 
     fn extract_import(&mut self, node: Node<'t>) {
         let kind = node.kind();
-        let import_text = self.text(node).trim().to_string();
+        let import_text = util::js_trim(self.text(node)).to_string();
         let imports_kind = edge_kind_index("imports").unwrap();
 
         if matches!(
@@ -1148,8 +1191,9 @@ impl<'t> Walker<'t> {
         let object_field = node
             .child_by_field_name("object")
             .or_else(|| node.child_by_field_name("scope"));
+        let member_call = matches!(node.kind(), "member_call_expression" | "scoped_call_expression");
 
-        if let (Some(name_field), Some(object_field)) = (name_field, object_field) {
+        if let (Some(name_field), Some(object_field), true) = (name_field, object_field, member_call) {
             // member_call_expression / scoped_call_expression.
             let method_name = self.text(name_field);
 
@@ -1237,12 +1281,29 @@ impl<'t> Walker<'t> {
             .or_else(|| node.child_by_field_name("type"))
             .or_else(|| node.child_by_field_name("name"))
             .or_else(|| node.named_child(0));
-        let mut type_name =
-            type_node.map(|t| self.text(t).to_string()).unwrap_or_else(|| "Object".to_string());
-        type_name = strip_generic_and_qualifier(&type_name);
-        if type_name.is_empty() {
-            type_name = "Object".to_string();
+        let mut type_name = type_node.map(|t| self.text(t)).unwrap_or("Object");
+        if let Some(lt) = type_name.find('<') {
+            if lt > 0 {
+                type_name = &type_name[..lt];
+            }
         }
+        // The supertype as written (the `extends` reference), then its last
+        // segment (the class's name).
+        let written = match util::js_trim(type_name) {
+            "" => "Object".to_string(),
+            t => t.to_string(),
+        };
+        let last_sep = type_name.rfind('.').max(type_name.rfind("::"));
+        if let Some(i) = last_sep {
+            type_name = &type_name[i + 1..];
+            if type_name.starts_with(':') || type_name.starts_with('.') {
+                type_name = &type_name[1..];
+            }
+        }
+        let type_name = match util::js_trim(type_name) {
+            "" => "Object".to_string(),
+            t => t.to_string(),
+        };
         let anon_name = format!("<{type_name}$anon@{}>", node.start_position().row + 1);
         let Some(row) = self.create_node("class", &anon_name, node, Extra::default()) else {
             return;
@@ -1251,7 +1312,7 @@ impl<'t> Walker<'t> {
             Some(t) => (t.start_position().row as u32, self.col_of(t)),
             None => (node.start_position().row as u32, self.col_of(node)),
         };
-        self.push_ref(row, &type_name, edge_kind_index("extends").unwrap(), line, column);
+        self.push_ref(row, &written, edge_kind_index("extends").unwrap(), line, column);
         self.stack.push(Scope { row, kind: "class", name: anon_name });
         for c in body.named_children(&mut body.walk()) {
             self.visit_node(c);
@@ -1302,7 +1363,7 @@ impl<'t> Walker<'t> {
         ) {
             let text = self.text(recv);
             if capitalized_re().is_match(text) {
-                self.push_ref_at(owner, &text.to_string(), edge_kind_index("references").unwrap(), recv);
+                self.push_ref_at(owner, text, edge_kind_index("references").unwrap(), recv);
             }
         }
     }
@@ -1357,14 +1418,14 @@ impl<'t> Walker<'t> {
             "name" => {
                 let name = self.text(node);
                 if !name.is_empty() && !is_php_pseudo_type(name) {
-                    self.push_ref_at(from_row, &name.to_string(), edge_kind_index("references").unwrap(), node);
+                    self.push_ref_at(from_row, name, edge_kind_index("references").unwrap(), node);
                 }
             }
             "qualified_name" => {
                 let text = self.text(node);
                 let last = text.rsplit('\\').next().unwrap_or("");
                 if !last.is_empty() && !is_php_pseudo_type(last) {
-                    self.push_ref_at(from_row, &last.to_string(), edge_kind_index("references").unwrap(), node);
+                    self.push_ref_at(from_row, last, edge_kind_index("references").unwrap(), node);
                 }
             }
             _ => {
@@ -1455,7 +1516,9 @@ impl<'t> Walker<'t> {
     fn php_string_content(&self, node: Node) -> Option<String> {
         for c in node.named_children(&mut node.walk()) {
             if c.kind() == "string_content" {
-                return Some(self.text(c).trim().to_string());
+                // JavaScript's trim(): U+FEFF goes, U+0085 stays (a clean
+                // tree's string can hold either).
+                return Some(util::js_trim(self.text(c)).to_string());
             }
         }
         None
@@ -1785,7 +1848,8 @@ fn strip_generic_and_qualifier(raw: &str) -> String {
             name.remove(0);
         }
     }
-    name.trim().to_string()
+    // JavaScript's trim().
+    util::js_trim(&name).to_string()
 }
 
 fn opt_str(arena: &mut Arena, s: Option<&str>) -> StrRef {
