@@ -2129,6 +2129,205 @@ Python, Java, Go, C, C++ and Pascal, three of Objective-C). The full suite:
 1,030 files passed and 2 skipped, 13,662 tests passed, 0 failed. Speed was not
 measured on Linux.
 
+## Rust (policy `Ascii`)
+
+tree-sitter-rust's scanner asks the platform about characters, so its UTF-16
+tree is the reference's only for an all-ASCII text: `rust` is on `Ascii`, the
+second language after C++. A Rust file with a parse error and a character
+outside ASCII still defers, with the ordinary `defer:` message; every other
+Rust file is read natively. Rust has no branch of its own that tests
+`hasError`: the work was the walker (`rustlang.rs`) read against
+`languages/rust.ts`, `languages/rust-macro-calls.ts` (token by token: the
+reading of an expression macro's flat token tree, which a broken file is
+where to find unclosed groups, stray tokens and MISSING delimiters in) and
+every path of `tree-sitter.ts`, `function-ref.ts` and
+`tree-sitter-helpers.ts` a Rust node reaches, function by function. Three of
+the differences it found were on clean trees, there before the walker read
+trees with errors (marked *clean* below). Every one is pinned in
+`kernel-error-tree-parity.test.ts`.
+
+| Shape | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse | warns `parse produced no symbols (tree has errors)`; every node but the file is a symbol, an import too | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| an `impl` of a zero-width MISSING type (`impl { fn m(&self) {} }`) | `getReceiverType` gives `''`, which is falsy: no receiver, so a function (or, in a trait, a method qualified by the stack) | `extractFunction`, `extractMethod` | `Some("")`: a method qualified `::m` | the walker split into `extract_function` / `extract_method` as the reference has them, an empty receiver no receiver |
+| a function written in a body with an empty name (`fn () { … }`) | `nestedName && nestedName !== '<anonymous>'` is false: walked as any node, its calls the enclosing function's | `visitFunctionBody` | called the extractor, which made no node and walked nothing | an empty name is no name |
+| a function with no name at all inside a trait or with a receiver | `extractMethod` makes a method named `<anonymous>`; `extractFunction` makes none and walks the body | `extractMethod`, `extractFunction` | skipped both | the reference's two paths (the grammar's `name` is required, so a MISSING node keeps it present: kept as the reference's text) |
+| the value block of a `let X = { … };` at file level (or of a `const X = { … };`, which has no type) | the value-reference scope takes in its node's next named sibling when it is a `block`, and a variable's scope node is its identifier | `flushValueRefs` | the scope node alone (*clean*: the grammar takes a `let` at file level) | the sibling, walked first |
+| a path value whose last segment is a raw identifier with a capital (`run(m::r#Foo)`) | `/^(?:r#)?[a-z_]/`, which `r#Foo` passes (`r` is a lowercase letter) | `normalizeSpecial`, `captureValue` (rust-macro-calls.ts) | stripped the `r#` first and refused `Foo` (*clean*) | the pattern as written: the first character in `[a-z_]` |
+| a return type or a `use` path with an extra colon (`-> a:::B`, `use a:::self`) | `split('::').pop()`, left to right: `:B`, `:self` | `extractRustReturnType`, `emitRustUseBindingRefs` | `rsplit("::")`, from the right: `B`, `self` | `split("::").last()` |
+| U+FEFF or U+0085 in a chained call's inner callee (`Foo/*\u0085*/::new().bar()`: *clean*, in a comment; between tokens either character is an error to tree-sitter-rust, so such a text defers), a Tauri attribute's path | `.replace(/\s+/g, '')`, `.replace(/\s/g, '')`: JavaScript's `\s`, U+FEFF yes, U+0085 no | `extractCall`, `extractDecoratorsFor` | `char::is_whitespace`, the reverse for both | `is_js_space` |
+| the same characters at the edge of an import's statement, a `use` path, a type name, a return type, an assignment's right side, a macro's path segment | JavaScript's `trim()` | `extractImport`, `emitRustUseBindingRefs`, `extractInstantiation`, `extractRustReturnType`, `captureFnRefCandidates`, `rustMacroArgRefs` | Rust's `trim` | `js_trim` (no text reaches it today: a node's text starts and ends on a token) |
+| a supertrait bound whose type is a zero-width MISSING node (`trait T: for<'a> {}`, `trait T: +< asfor<'a> + {}`; found by the review) | `if (typeName && posNode)`: an empty name is falsy, no reference | `extractInheritance` | an `extends` reference named `''` | no reference for an empty name, for all three bound kinds (a `generic_type` bound with a MISSING type was not found in 200,000 random bound texts) |
+| an assignment without a `left` field; an enum variant without a `name` field | `left ?? lhs ?? target ??` the first of two named children; each identifier-like child, else the variant's own text | `captureFnRefCandidates`, `extractEnumMembers` | the field only | the fallbacks (the grammar requires both fields: not reachable today) |
+| `isAsync`, a literal receiver, `isInsideClassLikeNode`, a value-read target's parent | a direct `async` child; `nil_literal` in the list; `enum_member` class-like; `union:` no target scope | `rustExtractor.isAsync`, `extractCall`, `createNode`, `captureValueRefScope` | `false` always; without `nil_literal`; without `enum_member`; with `union` | the reference's text (none reachable: the grammar nests `async` in `function_modifiers`, has no `nil_literal`, never pushes a member, and no variable is made inside a union) |
+| an `ERROR` child of the file, of a block, of an impl's or a trait's body | recursed into like any node | `dispatchNode`, `visitFunctionBody` | the same | none |
+| an expression macro whose token tree never closes, holds a stray token, an empty argument or a MISSING delimiter | read by its children whatever they are, the first and the last left out as delimiters | `rustMacroArgRefs` and its scan | the same, token by token | none |
+| a declared macro (`macro_rules!`) with a broken rule | `declaresCodeArguments` over every child of every rule | `rustDeclaredExpressionMacros` | the same | none |
+| a struct literal's anonymous class body (`findAnonymousClassBody`) | a `class_body` or `declaration_list` child of a `struct_expression` | `dispatchNode`, `visitFunctionBody` | not looked for | none: the grammar's `struct_expression` holds a name and a `field_initializer_list`, and error recovery puts nothing else there but an `ERROR` |
+| a Rust text with an error and a character outside ASCII | — | — | defers (`Ascii`) | none |
+
+Shapes left deferring: a Rust file with a parse error and a character
+outside ASCII (policy).
+
+Reference bugs met and kept: none new. `isAsync` is dead code (the walker
+keeps the reference's reading of it), and a type alias still references
+nothing (the shared code reads a `value` field, Rust's is `type`), as listed
+at the top of `rustlang.rs`.
+
+### Results for Rust
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Where the errors are.** Clean Rust parses clean: ripgrep (105 files),
+tokio (816) and actix-web (329) have no file whose tree has an error, and
+diesel has 4 of 984. The files with errors are generated code and test
+inputs: wasm-bindgen 1,595 of 2,462 (web-sys's generated bindings declare
+foreign types, `pub type AbortController;` in an `extern` block, newer syntax
+than the grammar's), rust-analyzer 282 of 1,518 (its parser's test data, with
+deliberate errors), and the Rust compiler's `tests/ui` (parser, macros,
+async-await) 708 of 1,932. Of those 2,589 files 2,523 are all ASCII and now
+read natively (97%); 66 still defer by policy (wasm-bindgen 18,
+rust-analyzer 15, the compiler's tests 33).
+
+**Parity, real code** (`kernel-parity.mjs --lang rust`, then the
+emission-order check over the same files): ripgrep 105 files (0 read from a
+tree with an error), tokio 816 (0), diesel 984 (4), rust-analyzer 1,518
+(267, 15 deferred), wasm-bindgen 2,462 (1,577, 18 deferred), actix-web 329
+(0), the compiler's `tests/ui` 1,932 (675, 33 deferred); every deferral a
+file with a parse error and a character outside ASCII. 0 differences and 0
+kernel failures in the emission-order check. `kernel-parity.mjs` reports one
+file of the compiler's tests, `parser/survive-peano-lesson-queue.rs`, a
+clean tree with an expression nested 1,800 calls deep: the reference's
+JavaScript stack overflows on it (`Maximum call stack size exceeded`) and
+the kernel reads it whole, on the previous build as on this one.
+
+**Parity, damaged and scrambled code** (the seven corpora, 8,147 files):
+`--damage 3` with seeds 101 and 202, 48,882 damaged texts (65,176 compares
+with the files as written), 28,731 read from a tree with an error, 6,470
+deferred by policy (and 3 whose text the store keeps as a stand-in, which
+both builds hand to the reference); `--scramble 10` with seeds 303 and 404, 162,940 scrambled
+texts, 90,975 read from a tree with an error, 76,854 deferred by policy; 0
+differences, 0 kernel failures, 0 timeouts, no hang, but for damaged copies
+of the file above on which the reference's stack overflows (one copy with
+seed 101, two with seed 202). Random-token and hand-built texts (the
+characters JavaScript and Rust disagree on, raw identifiers, broken token
+trees, `macro_rules!`, route macros, missing receivers and names), 62,193
+over two seeds: every tree read through the policy equal to the wasm tree,
+0 differences, 0 failures, 0 deferrals outside the policy. The crash check
+(the Rust walker fed cut and damaged Rust, Go and C++ files through
+`extractFile`): 7,893 cases, 0 crashes, 0 errors that were neither `defer:`
+nor `timeout:`.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build, both
+parsers, on one repository per kernel language, four CFML repositories and
+the test fixtures: 31 of 31 graphs identical each way; with the kernel, the
+seven Rust repositories above: 7 of 7 identical (the kernel now reads what
+it deferred, and reads it as the reference does). The every-language sweep
+over one repository per language: the same counts, deferrals and
+differences per language as the previous build (its CFScript row differs on
+both alike, as noted above).
+
+**Speed** (interleaved medians of seven rounds, whole-folder extraction on
+the engine's path; load average 3 to 12 from other tasks):
+
+- Error files, this build's kernel arm, the reference arm, and the previous
+  build's kernel arm (which deferred every file with an error): wasm-bindgen
+  (1,595 of 2,462 files with an error) 2,000 / 2,859 / 2,830 ms (2,039 against 2,859 in a run of its own); the
+  compiler's `tests/ui` (708 of 1,932) 318 / 641 / 379 ms; rust-analyzer (282
+  of 1,518) 1,641 / 3,308 / 1,770 ms.
+- Clean path against the previous build (`rust` now asks every text whether
+  it is all ASCII before the parse): ripgrep 221.8 → 222.7 ms, tokio 696.2 →
+  695.7 ms (no shared code changed).
+- Large files (best of seven, the kernel's arm against the reference's; three
+  shapes, each clean and broken; all ASCII): functions calling each other,
+  broken with three local errors, 84 / 335 / 1,079 ms at 0.3 / 1.2 / 3.9 MB
+  against 155 / 563 / 1,829 ms; one impl of methods, broken the same way, 74 /
+  294 / 960 against 145 / 526 / 1,700 ms; one function whose body is a single
+  `match` of many arms and ends in an error, 89 / 356 / 1,146 against 135 /
+  525 / 1,730 ms. Linear in the size (3.98 to 4.02 times the time for 4 times
+  the size, 3.22 to 3.27 for 3.25), as the reference's. The clean twins take
+  61 / 244 / 784, 54 / 213 / 691 and 57 / 228 / 730 ms: a broken file costs
+  its second, UTF-16 parse.
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): the Rust walker against `languages/rust.ts` and the paths
+of the generic extractor a Rust node reaches (the ladder of node kinds,
+functions and methods, the body walker, value references and their scope,
+static member references, the generic variable fallback), and the lines this
+change touches in the macro reader. One finding, fixed before this was pushed:
+a supertrait bound whose type is a zero-width missing node behind a
+higher-ranked `for<...>` (`trait X: for<'a> m::Y<'a> + for<'b> {}`) made an
+`extends` reference with an empty name, where the reference, which tests the
+name for truthiness, makes none. Three such shapes are pinned. The stack's
+Windows run then found one of this change's own tests failing there: its
+repair of a fixture's text matched a line end, and a CRLF checkout left the
+text broken. The repair no longer depends on line ends, and the test now fails
+by name when a repair matches nothing; the engine was not involved.
+
+The reviewer's own build and repositories the runs above did not use (serde,
+axum, clap, regex, syn, rustfmt: 3,377 files), macOS, on the fixed commit:
+random-token and hand-built texts (484 of them built from the reading) 100,535
+over two seeds, every tree equal to the wasm tree where read; `--damage 3`,
+two seeds, 25,953 texts, 8,361 from a tree with an error; `--scramble 8`, two
+seeds, 27,854 compares on a tree with an error; 0 differences in all three.
+Whole-project graphs against the previous build, one repository per language
+and five of the six above: 31 of 31 identical. The sixth, rustfmt, could not
+be indexed by either build: its import tests sent the resolver's `use` lookup
+into a loop that never ended, which this review run found and #3611 fixed
+first.
+
+The change was then put on main as it stands after #3611 and #3619 by the
+reviewer (the changelog and the document merged; everything else is the
+reviewed commit's, byte for byte). This change was checked as the first of
+three changes stacked on main in the order they land (Rust, CFScript and
+CFQuery, the TypeScript and JavaScript family): each layer on its own tree,
+and the whole on the head of the stack. The regression gate, the sweeps
+against the reference, the speeds and, on Windows, the kernel's build and its
+own tests were measured on the stack as first built. After them its head
+changed in test files only: the two test corrections the reviews of the Rust
+change and of the TypeScript and JavaScript change name, and #3619 on main
+(the query pool's test file, which this stack's full Windows run had shown
+failing there when run on its own). No source file differs, so those
+measurements stand; on the commits that land, each layer's own tree was run
+again on macOS and every suite on the three platforms. On this change's own
+tree, macOS: the build and the kernel build are clean; `cargo test --release`
+99 passed; the kernel suites 32 files, 876 tests passed. On the head of the
+stack, macOS: the regression gate (`npm run gate`) PASS (174 projects, 171
+growth cases, `expected.json` unchanged); the full suite 1,031 files passed
+and 2 skipped, 13,818 tests passed, 0 failed. Rust against the reference
+there, full objects in emission order: 30,258 random-token and hand-built
+texts (the reviewer's 484 among them), every tree equal to the wasm tree where
+read, 0 differences; `kernel-parity.mjs --damage 1 --scramble 4` over axum,
+regex, serde and syn, 3,522 compares, 2,170 of them on a tree with an error, 0
+differences; the same sweep over one repository of each language landed before
+(Python, Java, Go, C, C++, Objective-C, Pascal, Solidity, Nix, COBOL, Erlang),
+0 differences. Speed on macOS, whole folders on the engine's path, the default
+route against the reference (medians of seven interleaved rounds, node counts
+equal): serde 268 → 135 ms, regex 1,013 → 559 ms, syn 551 → 280 ms, axum
+332 → 171 ms, clap 646 → 406 ms (1.59 to 1.98 times the reference's speed).
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+966 tests passed; the error-tree test file and the languages' own test files
+87 files, 1,194 tests passed. Rust against the reference in emission order:
+axum, regex, serde and syn with damage, 3,462 texts, 1,032 from a tree with an
+error, and 30,258 random-token and hand-built texts; 0 differences.
+`kernel-parity.mjs --damage 1 --scramble 4` with one seed gives macOS's counts
+line for line on all four repositories. Speed there, the default route against
+the reference (medians of three passes, arms in turn, twice): serde 316 → 159
+ms, regex 1,221 → 617 ms, syn 718 → 340 ms, axum 419 → 198 ms (1.98 to 2.12
+times). The full suite: 1,028 files passed and 5 skipped, 13,719 tests passed,
+0 failed; `query-pool.test.ts` on its own, three runs, 51 of 51 tests each.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+966 tests passed; the error-tree and function-pointer test files 452 tests
+passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on axum, regex, serde and syn, and on the 23
+repositories of the languages landed before; 0 differences. The full suite:
+1,031 files passed and 2 skipped, 13,808 tests passed, 0 failed. Speed was not
+measured on Linux.
+
 ## The recipe: moving one more language off `Defer`
 
 1. **Read the reference with one question**: what does each step do when a

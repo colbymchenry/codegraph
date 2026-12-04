@@ -339,14 +339,31 @@ fn shapes(items: Vec<u64>, opt: Option<u64>) -> bool {
     assertParity('fixtures/torture.rs (crlf)', crlf, 20);
   });
 
-  it('files with parse errors defer to the wasm extractor (recovery is encoding-dependent)', () => {
+  // A file with parse errors: the kernel reads an all-ASCII one itself
+  // (policy Ascii, docs/design/kernel-error-trees.md), at parity with the
+  // wasm extractor; one with a character outside ASCII still defers to it.
+  it('files with parse errors: an all-ASCII one at parity, one outside ASCII defers to the wasm extractor', () => {
     const broken = 'fn f( {\n  return }} 12 (\n';
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
-    expect(tryKernelExtract('src/broken.rs', broken, 'rust')).toBeNull();
+    const viaKernel = tryKernelExtract('src/broken.rs', broken, 'rust');
+    expect(viaKernel).not.toBeNull();
     process.env.CODEGRAPH_KERNEL = '0';
     const viaWasm = extractFromSource('src/broken.rs', broken, 'rust');
     delete process.env.CODEGRAPH_KERNEL;
     expect(viaWasm.nodes.some((n) => n.kind === 'file')).toBe(true);
+    const k = canon(viaKernel!);
+    const w = canon(viaWasm);
+    expect(k.nodes).toEqual(w.nodes);
+    expect(k.edges).toEqual(w.edges);
+    expect(k.refs).toEqual(w.refs);
+    expect(viaKernel!.errors).toEqual(viaWasm.errors);
+
+    const wide = 'fn f( {\n  return }} "é" 12 (\n';
+    expect(tryKernelExtract('src/broken-wide.rs', wide, 'rust')).toBeNull();
+    process.env.CODEGRAPH_KERNEL = '0';
+    const wideViaWasm = extractFromSource('src/broken-wide.rs', wide, 'rust');
+    delete process.env.CODEGRAPH_KERNEL;
+    expect(wideViaWasm.nodes.some((n) => n.kind === 'file')).toBe(true);
   });
 });

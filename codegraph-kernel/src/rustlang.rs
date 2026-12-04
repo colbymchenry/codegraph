@@ -42,7 +42,15 @@
 //!   reads a `value` field; rust's field is `type`).
 //! - An `attribute_item` between a doc comment and its item breaks the
 //!   docstring sibling chain (`#[derive(..)]` kills the docstring).
-//! Files with parse errors defer to wasm.
+//!
+//! Trees with errors (docs/design/kernel-error-trees.md): `rust` is on policy
+//! `Ascii` (tree-sitter-rust's scanner asks the platform about characters),
+//! so an all-ASCII file whose tree has an error is parsed again as UTF-16,
+//! the reference's own tree, and walked here; one with a character outside
+//! ASCII still defers. Where the reference asks a question of a TEXT the
+//! walker asks it of the text too: an empty receiver (`impl` of a zero-width
+//! MISSING type) is no receiver, an empty nested name is no name, and the
+//! reference's `\s`, `trim()` and `split('::')` are JavaScript's.
 
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
@@ -205,8 +213,16 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     w.flush_value_refs(tree.root_node());
     w.stack.pop();
 
+    // TreeSitterExtractor.extract: a tree with an error that gave no symbol
+    // carries the reference's parse warning. Every node but the file node is
+    // a symbol (an import node too); Rust has no re-export imports to discount.
+    let errors = if tree.root_node().has_error() && w.node_ids.len() <= 1 {
+        w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else {
+        NONE_STR
+    };
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
+    let meta = build_meta(&w.tables, w.arena.len(), errors, duration_ms);
     Ok(EmitOut {
         meta,
         nodes: w.tables.nodes,
@@ -232,11 +248,13 @@ impl<'t> Walker<'t> {
     fn top_row(&self) -> u32 {
         self.stack.last().map(|s| s.row).unwrap_or(0)
     }
-    /// isInsideClassLikeNode — stack TOP only, file doesn't count.
+    /// isInsideClassLikeNode — stack TOP only, file doesn't count. The
+    /// reference's list holds `enum_member` too (a Java / Kotlin enum constant
+    /// with a body of its own); a Rust enum member is never pushed.
     fn inside_class_like(&self) -> bool {
         self.stack
             .last()
-            .map(|s| matches!(s.kind, "class" | "struct" | "union" | "interface" | "trait" | "enum" | "module"))
+            .map(|s| matches!(s.kind, "class" | "struct" | "union" | "interface" | "trait" | "enum" | "module" | "enum_member"))
             .unwrap_or(false)
     }
 
@@ -344,10 +362,12 @@ impl<'t> Walker<'t> {
             && util::utf16_len(name) >= 3
             && util::has_upper_or_underscore().is_match(name)
         {
+            // The parent's id starts `file:`, `class:`, `module:`, `struct:` or
+            // `enum:` (no `union:`, as the C walker found).
             let parent_ok = self
                 .stack
                 .last()
-                .map(|s| matches!(s.kind, "file" | "class" | "module" | "struct" | "union" | "enum"))
+                .map(|s| matches!(s.kind, "file" | "class" | "module" | "struct" | "enum"))
                 .unwrap_or(false);
             if parent_ok {
                 self.fs_values.insert(name.to_string(), row);
@@ -407,9 +427,11 @@ impl<'t> Walker<'t> {
         if matches!(rt.kind(), "primitive_type" | "unit_type" | "tuple_type") {
             return None;
         }
-        let text = self.text(rt).trim();
+        // JavaScript's `trim()` and `split('::').pop()` (left to right: `a:::B`
+        // leaves `:B`, where a split from the right would leave `B`).
+        let text = util::js_trim(self.text(rt));
         let stripped = generic_angle_re().replace_all(text, "");
-        let last = stripped.rsplit("::").next().unwrap_or("").trim();
+        let last = util::js_trim(stripped.split("::").last().unwrap_or(""));
         if last.is_empty() || !simple_ident_re().is_match(last) {
             return None;
         }
@@ -481,7 +503,13 @@ impl<'t> Walker<'t> {
         self.maybe_capture_fn_refs(node);
 
         if matches!(kind, "function_item" | "function_signature_item") {
-            self.extract_fn_or_method(node);
+            // functionTypes: inside a class-like scope (a trait) extractMethod,
+            // else extractFunction.
+            if self.inside_class_like() {
+                self.extract_method(node);
+            } else {
+                self.extract_function(node);
+            }
             skip_children = true;
         } else if kind == "trait_item" {
             self.extract_interface(node);
@@ -533,24 +561,62 @@ impl<'t> Walker<'t> {
 
     // --- extractors --------------------------------------------------------------
 
-    /// extractFunction/extractMethod, decision resolved once: method iff a
-    /// receiver is found (fn inside an impl — including a NESTED fn inside an
-    /// impl method's body, whose parent walk passes through the outer fn) or
-    /// the stack top is class-like (trait members).
-    fn extract_fn_or_method(&mut self, node: Node<'t>) {
-        stack_guard!();
+    /// extractFunction: reached from the dispatcher outside a class-like scope
+    /// and from the body walker (a nested named fn). A fn with a receiver (in
+    /// an impl, a NESTED fn inside an impl method's body too, whose parent walk
+    /// passes through the outer fn) is extractMethod's. The receiver is
+    /// `getReceiverType`'s TEXT, and an empty one (an impl of a zero-width
+    /// MISSING type) is falsy there: no receiver.
+    fn extract_function(&mut self, node: Node<'t>) {
         let receiver = self.receiver_type_of(node);
-        let as_method = receiver.is_some() || self.inside_class_like();
+        self.extract_function_with(node, receiver);
+    }
 
+    fn extract_function_with(&mut self, node: Node<'t>, receiver: Option<String>) {
+        stack_guard!();
+        if receiver.as_deref().is_some_and(|r| !r.is_empty()) {
+            self.extract_method_with(node, receiver);
+            return;
+        }
         let name = self.extract_name(node);
         if name == "<anonymous>" {
+            // No node for it, but its body is walked (resolveBody is absent:
+            // the `body` field).
             if let Some(body) = node.child_by_field_name("body") {
                 self.visit_function_body(body);
             }
             return;
         }
+        self.emit_function(node, name, "function", None);
+    }
 
-        // Match the wasm walker's sibling-attribute handling for Tauri commands.
+    /// extractMethod: inside a class-like scope (a trait's members) or with a
+    /// receiver; otherwise extractFunction. Unlike extractFunction it makes a
+    /// node of a name the extractor gave as `<anonymous>` (createNode refuses
+    /// only an empty one).
+    fn extract_method(&mut self, node: Node<'t>) {
+        let receiver = self.receiver_type_of(node);
+        self.extract_method_with(node, receiver);
+    }
+
+    fn extract_method_with(&mut self, node: Node<'t>, receiver: Option<String>) {
+        stack_guard!();
+        let receiver = receiver.filter(|r| !r.is_empty());
+        if !self.inside_class_like() && receiver.is_none() {
+            self.extract_function_with(node, None);
+            return;
+        }
+        let name = self.extract_name(node);
+        self.emit_function(node, name, "method", receiver);
+    }
+
+    /// The node of a function or a method and the walk of its body: the shared
+    /// tail of extractFunction and extractMethod. `receiver` (methods only) is
+    /// non-empty.
+    fn emit_function(&mut self, node: Node<'t>, name: String, kind: &'static str, receiver: Option<String>) {
+        // extractDecoratorsFor: Rust outer attributes are siblings, not
+        // children of the function; Tauri's command attribute is kept. Its
+        // whitespace strip is JavaScript's `\s`.
         let mut decorators = None;
         if node.kind() == "function_item" {
             let mut sibling = node.prev_named_sibling();
@@ -561,7 +627,7 @@ impl<'t> Walker<'t> {
                         let name = item.named_child(0).and_then(|a| a.named_child(0));
                         if let Some(name) = name {
                             let text: String = self.src[name.byte_range()].chars()
-                                .filter(|c| !c.is_whitespace()).collect();
+                                .filter(|c| !util::is_js_space(*c)).collect();
                             if text == "tauri::command" {
                                 decorators = Some("tauri::command".to_string());
                                 break;
@@ -578,19 +644,16 @@ impl<'t> Walker<'t> {
             docstring: preceding_docstring(node, self.src),
             signature: self.signature_of(node),
             visibility: Some(self.visibility_of(node)),
-            // isAsync hook exists but never finds a direct `async` child (it
-            // nests in function_modifiers) — present-false on every node.
-            is_async: Some(false),
+            is_async: Some(self.is_async(node)),
             return_type: self.return_type_of(node),
             qualified_name: receiver.as_ref().map(|r| format!("{r}::{name}")),
             ..Extra::default() // isExported hook absent → flag not set
         };
-        let kind: &'static str = if as_method { "method" } else { "function" };
         let Some(row) = self.create_node(kind, &name, node, extra) else { return };
 
         // Contains edge from the owner: receiver present AND not class-like —
         // FIRST earlier-in-file struct/class/enum/trait of the receiver's name.
-        if as_method && !self.inside_class_like() {
+        if !self.inside_class_like() {
             if let Some(receiver) = &receiver {
                 let owner_row = self
                     .nodes_meta
@@ -622,6 +685,13 @@ impl<'t> Walker<'t> {
             self.visit_function_body(body);
         }
         self.stack.pop();
+    }
+
+    /// rustExtractor.isAsync: an `async` token among the DIRECT children. The
+    /// grammar nests it in `function_modifiers`, so every fn is present-false
+    /// (dead code upstream), but this is the reference's text.
+    fn is_async(&self, node: Node) -> bool {
+        node.children(&mut node.walk()).any(|c| c.kind() == "async")
     }
 
     /// extractInterface — kind `trait` (interfaceKind), inheritance from
@@ -687,9 +757,25 @@ impl<'t> Walker<'t> {
         self.stack.push(Scope { row, kind: "enum", name });
         for c in body.named_children(&mut body.walk()) {
             if c.kind() == "enum_variant" {
+                // extractEnumMembers: the `name` field; else each identifier-like
+                // child; else the member's own text when it has no named child.
+                // (The grammar requires the field: a MISSING node keeps it.)
                 if let Some(name_node) = c.child_by_field_name("name") {
                     let vname = self.text(name_node).to_string();
                     self.create_node("enum_member", &vname, c, Extra::default());
+                } else {
+                    let mut found = false;
+                    for m in c.named_children(&mut c.walk()) {
+                        if matches!(m.kind(), "simple_identifier" | "identifier" | "property_identifier") {
+                            let vname = self.text(m).to_string();
+                            self.create_node("enum_member", &vname, m, Extra::default());
+                            found = true;
+                        }
+                    }
+                    if !found && c.named_child_count() == 0 {
+                        let vname = self.text(c).to_string();
+                        self.create_node("enum_member", &vname, c, Extra::default());
+                    }
                 }
             } else {
                 self.visit_node(c);
@@ -784,7 +870,7 @@ impl<'t> Walker<'t> {
         let Some(use_arg) = use_arg else { return };
 
         let module_name = self.root_module(use_arg);
-        let signature = self.text(node).trim().to_string();
+        let signature = util::js_trim(self.text(node)).to_string();
         self.create_node(
             "import",
             &module_name.clone(),
@@ -825,7 +911,7 @@ impl<'t> Walker<'t> {
             match n.kind() {
                 "identifier" => paths.push((join(prefix, w.text(n)), n)),
                 "scoped_identifier" => {
-                    let full = w.text(n).trim();
+                    let full = util::js_trim(w.text(n));
                     paths.push((
                         if prefix.is_empty() { full.to_string() } else { format!("{prefix}::{full}") },
                         n,
@@ -834,7 +920,7 @@ impl<'t> Walker<'t> {
                 "scoped_use_list" => {
                     let seg = n
                         .child_by_field_name("path")
-                        .map(|p| w.text(p).trim().to_string())
+                        .map(|p| util::js_trim(w.text(p)).to_string())
                         .unwrap_or_default();
                     let new_prefix = if seg.is_empty() { prefix.to_string() } else { join(prefix, &seg) };
                     let list = n.child_by_field_name("list").or_else(|| {
@@ -865,7 +951,8 @@ impl<'t> Walker<'t> {
         }
         let imports_kind = edge_kind_index("imports").unwrap();
         for (text, n) in paths {
-            let leaf = text.rsplit("::").next().unwrap_or("");
+            // `split('::').pop()`: split left to right, as JavaScript does.
+            let leaf = text.split("::").last().unwrap_or("");
             if leaf.is_empty() || matches!(leaf, "self" | "super" | "crate" | "*") {
                 continue;
             }
@@ -931,11 +1018,13 @@ impl<'t> Walker<'t> {
                                 let reencode =
                                     inner_fn.map(|f| f.kind() == "scoped_identifier").unwrap_or(false);
                                 if reencode {
+                                    // `.replace(/->/g, '.').replace(/\s+/g, '')`:
+                                    // JavaScript's `\s`.
                                     let inner: String = self
                                         .text(inner_fn.unwrap())
                                         .replace("->", ".")
                                         .chars()
-                                        .filter(|c| !c.is_whitespace())
+                                        .filter(|c| !util::is_js_space(*c))
                                         .collect();
                                     let inner = strip_turbofish(&inner);
                                     callee_name = format!("{inner}().{method_name}");
@@ -1040,7 +1129,7 @@ impl<'t> Walker<'t> {
                 class_name = rest.to_string();
             }
         }
-        let class_name = class_name.trim().to_string();
+        let class_name = util::js_trim(&class_name).to_string();
 
         if !class_name.is_empty() {
             let from = self.top_row();
@@ -1174,9 +1263,13 @@ impl<'t> Walker<'t> {
                             }
                             _ => None, // scoped_type_identifier: dropped (quirk)
                         };
+                        // `if (typeName && posNode)`: an empty name (a
+                        // zero-width MISSING type_identifier) is falsy there.
                         if let Some(tn) = type_node {
                             let name = self.text(tn).to_string();
-                            self.push_ref_at(class_row, &name, extends_kind, tn);
+                            if !name.is_empty() {
+                                self.push_ref_at(class_row, &name, extends_kind, tn);
+                            }
                         }
                     }
                 }
@@ -1273,15 +1366,23 @@ impl<'t> Walker<'t> {
         }
         self.extract_static_member_ref(node, parent);
 
-        // Nested NAMED fns become their own nodes (a nested fn inside an impl
-        // method walks up to the impl and indexes as a METHOD).
+        // Nested NAMED fns become their own nodes, through extractFunction (a
+        // nested fn inside an impl method walks up to the impl and indexes as
+        // a METHOD). `nestedName && nestedName !== '<anonymous>'`: an empty
+        // name (a zero-width MISSING identifier) is no name, and the fn is
+        // walked as any node, its calls the enclosing function's.
         if matches!(kind, "function_item" | "function_signature_item") {
             let name = self.extract_name(node);
-            if name != "<anonymous>" {
-                self.extract_fn_or_method(node);
+            if !name.is_empty() && name != "<anonymous>" {
+                self.extract_function(node);
                 return;
             }
         }
+
+        // findAnonymousClassBody (a `class_body` or `declaration_list` child of
+        // a `struct_expression`) finds none: the grammar's struct_expression is
+        // a name and a `field_initializer_list`, and error recovery puts no
+        // other named node but an ERROR there.
 
         // Structural nodes inside bodies.
         if kind == "struct_item" {
@@ -1401,16 +1502,21 @@ impl<'t> Walker<'t> {
             }
             Mode::Rhs => {
                 if let Some(rhs) = node.child_by_field_name("right") {
-                    // Param-storage skip: `o.cb = cb`.
-                    let lhs_text = node
+                    // Param-storage skip: `o.cb = cb`. The left side is `left`
+                    // ?? `lhs` ?? `target` ?? the first of two named children
+                    // (the grammar's `left` is required: a MISSING node keeps
+                    // it present).
+                    let lhs = node
                         .child_by_field_name("left")
-                        .map(|l| self.text(l))
-                        .unwrap_or("");
+                        .or_else(|| node.child_by_field_name("lhs"))
+                        .or_else(|| node.child_by_field_name("target"))
+                        .or_else(|| if node.named_child_count() >= 2 { node.named_child(0) } else { None });
+                    let lhs_text = lhs.map(|l| self.text(l)).unwrap_or("");
                     let lhs_last = util::lhs_last_name()
                         .captures(lhs_text)
                         .and_then(|c| c.get(1))
                         .map(|m| m.as_str());
-                    if !(lhs_last.is_some() && lhs_last == Some(self.text(rhs).trim())) {
+                    if !(lhs_last.is_some() && lhs_last == Some(util::js_trim(self.text(rhs)))) {
                         values.push(rhs);
                     }
                 }
@@ -1467,16 +1573,14 @@ impl<'t> Walker<'t> {
                 // normalizeSpecial's scoped_identifier (#3254): a function passed
                 // through its path, `g.map(Graph::counts)`, `Self::helper`,
                 // `fs::default_sep`, kept whole and placed at its last segment.
-                // Only a function-like last segment (lowercase or `_`, after an
-                // optional `r#`); a generic path or one with a comment in it is
-                // left alone. Mirrored byte-for-byte — change both.
+                // Only a function-like last segment, `/^(?:r#)?[a-z_]/`; a
+                // generic path or one with a comment in it is left alone.
+                // Mirrored byte-for-byte — change both.
                 let Some(name_node) = v.child_by_field_name("name") else { continue };
                 if name_node.kind() != "identifier" {
                     continue;
                 }
-                let last = self.text(name_node);
-                let bare = last.strip_prefix("r#").unwrap_or(last);
-                if !bare.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') {
+                if !starts_function_like(self.text(name_node)) {
                     continue;
                 }
                 let name: String = self.text(v).chars().filter(|c| !is_js_space(*c)).collect();
@@ -1626,6 +1730,20 @@ impl<'t> Walker<'t> {
         for scope in &scopes {
             let mut seen: HashSet<&str> = HashSet::new();
             let mut stack: Vec<Node> = vec![scope.node];
+            // flushValueRefs takes in the scope node's next named sibling
+            // when it is a `block` or a `function_body` (Dart's and Pascal's
+            // bodies). In Rust that is the value block of a `let X = { … };`
+            // or a `const X = { … };` (the scope node of a variable is its
+            // identifier; the grammar takes a `let` at file level), on a clean
+            // tree as on a broken one, and a block an ERROR holds right after
+            // a fn; walked first (the stack pops it first). A scope node is
+            // never zero-width (an empty
+            // name makes no node), so tree-sitter's sibling is exact.
+            if let Some(sib) = scope.node.next_named_sibling() {
+                if matches!(sib.kind(), "function_body" | "block") {
+                    stack.push(sib);
+                }
+            }
             let mut visited = 0usize;
             while let Some(n) = stack.pop() {
                 if visited >= MAX_VALUE_REF_NODES {
@@ -1689,6 +1807,14 @@ fn is_rust_ident(s: &str) -> bool {
     let mut chars = s.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// `/^(?:r#)?[a-z_]/`: a path value's last segment written like a function's.
+/// The `r#` is optional and `r` is itself a lowercase letter, so the pattern
+/// holds exactly when the first character is `[a-z_]`: `r#Foo` passes, as
+/// in the reference.
+fn starts_function_like(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
 }
 
 /// A path value's text as normalizeSpecial accepts it: `/^[A-Za-z_][\w:#]*$/`.
@@ -1805,7 +1931,7 @@ fn is_literal_receiver(kind: &str) -> bool {
             | "float_literal" | "int_literal" | "decimal_integer_literal" | "real_literal"
             | "char_literal" | "character_literal" | "rune_literal" | "regex" | "regex_literal"
             | "true" | "false" | "boolean_literal" | "bool_literal" | "none" | "null" | "nil"
-            | "null_literal" | "undefined"
+            | "nil_literal" | "null_literal" | "undefined"
             | "list" | "list_literal" | "array" | "array_literal" | "array_creation_expression"
             | "dictionary" | "dict_literal" | "object" | "tuple" | "set"
     )
@@ -1986,7 +2112,7 @@ fn rust_macro_arg_refs<'t>(mac: Node<'t>, src: &'t str, declared: &HashSet<Strin
     let name_node = mac.named_child(0);
     let tree = (0..mac.named_child_count()).filter_map(|i| mac.named_child(i)).find(|c| c.kind() == "token_tree");
     let (Some(name_node), Some(tree)) = (name_node, tree) else { return out };
-    let segments: Vec<&str> = macro_tok_text(name_node, src).split("::").map(|s| s.trim()).collect();
+    let segments: Vec<&str> = macro_tok_text(name_node, src).split("::").map(util::js_trim).collect();
     let name = segments[segments.len() - 1];
     if RUST_EXPRESSION_MACROS.contains(&name) || (declared.contains(name) && macro_is_own_path(&segments)) {
         macro_scan_macro(tree, name, src, declared, &mut out);
@@ -2082,9 +2208,7 @@ fn macro_capture_value<'t>(tokens: &[Node<'t>], from: usize, to: usize, src: &'t
         }
     }
     let last = tokens[to - 1];
-    let last_text = macro_tok_text(last, src);
-    let bare = last_text.strip_prefix("r#").unwrap_or(last_text);
-    if !bare.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') || !is_path_value_text(&text) || is_stoplisted(&text) {
+    if !starts_function_like(macro_tok_text(last, src)) || !is_path_value_text(&text) || is_stoplisted(&text) {
         return;
     }
     out.push(MacroRef { name: text, kind: "function_ref", at: last });

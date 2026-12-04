@@ -35,6 +35,11 @@
  *    equal the reference in full objects, in order, errors included; LF,
  *    CRLF and a text outside ASCII. Each reference extraction has a path of
  *    its own (languages/erlang.ts keeps per-path facts in module state).
+ * 2k. Rust (policy Ascii): all-ASCII broken files extract through the kernel
+ *    without deferring and equal the reference in full objects, in order,
+ *    errors included; LF and CRLF; the differences its walker had on clean
+ *    trees before. A broken Rust file outside ASCII still defers; a clean one
+ *    does not.
  * 3. A language on policy Defer still defers a broken file.
  * 4. Policy Ascii, set per thread through the test-support export, on
  *    languages that ship on All.
@@ -1283,6 +1288,126 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
     });
   });
 
+  describe('2k. Rust reads its all-ASCII trees with errors natively', () => {
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertRustParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'rust';
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('rust', source, 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'rust');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'rust');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = canon(viaKernel!);
+      const w = canon(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    for (const [name, minNodes] of [['broken-shapes.rs', 25], ['broken-macros.rs', 6]] as const) {
+      it(`${name}, LF and CRLF`, () => {
+        assertRustParity(`src/${name}`, read(name), 'E', minNodes);
+        assertRustParity(`src/crlf-${name}`, crlf(read(name)), 'E', minNodes);
+      });
+    }
+
+    // One shape per text (kernel-error-trees.md, Rust's table).
+    const SHAPES: Record<string, string> = {
+      'an ERROR child of the file, of a block and of an impl body': 'fn f() {\n    $\n    g(1);\n}\n$ ;\nstruct S;\nimpl S {\n    $ fn m(&self) { self.n(); }\n    fn n(&self) {}\n}\n',
+      'a parameter list that never closes, then a good function': 'fn f(a: u32 {\n    g(a)\n}\n\nfn h() { f(1); }\n',
+      'a function named by a zero-width MISSING identifier': 'fn (x: u32) { g(x); }\nfn k() {}\n',
+      'a function written in a body without a name: walked as any node': 'fn outer() {\n    fn () { inner_call(); }\n    fn named() { k(); }\n    after();\n}\n',
+      'an impl of a zero-width MISSING type: no receiver': 'impl { fn m(&self) { self.x(); } }\nfn g() {}\n',
+      'a trait impl for a missing type, and a trait with a broken method': 'impl Tr for { fn m() { n(); } }\ntrait T { fn a(&self); fn b(&self) { self.a(; } }\nstruct S;\n',
+      'struct, enum and union bodies with broken members': 'struct S { a: u32, b: , c: Vec<u32 }\nenum E { A, B(u32, , C { x: u32 } }\nunion U { a: u32, b: }\nfn f() -> S { S { a: f, b: } }\n',
+      'use declarations with nothing to import': 'use a::;\nuse a::{b, ;\nuse ::;\nuse a:::b;\nuse self::{x as , y};\nfn f() {}\n',
+      'a call whose arguments never close; a method call without a name': 'fn f() {\n    g(1\n    a.b().c(\n}\nfn h() {\n    a.();\n    self.;\n}\n',
+      'a turbofish that never closes; chains on a path and on self': 'fn f() {\n    s.get::<u8(1);\n    Vec::<u8>::with_capacity(1).len();\n    self.store().put(\n}\n',
+      'assignments with a missing side; function values beside an error': 'fn on_a() {}\nfn f() {\n    x = ;\n    = g;\n    a.cb = cb;\n    run(on_a, m::cb, Self::k, r#Foo, m::r#Bar;\n}\n',
+      'expression macros whose token trees never close': 'fn f() {\n    format!("{}", g(;\n    vec![h; ];\n    assert_eq!(a(), \n}\nfn h() {}\n',
+      'route macros with an empty path': 'fn main() {\n    rocket::build().mount("/", routes![a::b, c::, d]).register(catchers![not_found;\n}\n',
+      'a declared macro whose rule never closes': 'macro_rules! wrap { ($e:expr) => { $e } \nfn f() { wrap!(items.iter().all(pred)); }\nfn pred() {}\n',
+      'constants and statics without a value': 'const X: u32 = ;\nstatic Y = 1;\nconst MAXV: u32 = 3;\nfn f() -> u32 { MAXV + }\n',
+      'a return type with an extra colon (`split(\'::\')` from the left)': 'fn f() -> a:::B { g() }\nfn k() -> Self {}\n',
+      'a Tauri command beside an error': '/// doc\n#[tauri::command]\nfn cmd() { g(; }\n#[tauri :: command]\nfn cmd2() {}\n',
+      // `if (typeName && posNode)`: a supertrait bound whose type is a zero-width MISSING node
+      // (found by the review) is no reference.
+      'a supertrait bound that is a zero-width MISSING type': 'trait T: +< asfor<\'a> + {}\nstruct S;\n',
+      'a higher-ranked supertrait bound without a type': 'trait T: for<\'a> {}\nstruct S;\n',
+      'a higher-ranked supertrait bound without a type after a generic one': 'trait X: for<\'a> m::Y<\'a> + for<\'b>  {}\nstruct S;\n',
+      'nothing but an error (no symbol: the parse warning)': '$$$ ( ( (\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertRustParity('src/shape.rs', text);
+        assertRustParity('src/shape-crlf.rs', crlf(text));
+      });
+    }
+
+    // Differences the walker had on CLEAN trees before it read trees with errors.
+    const CLEAN: Record<string, string> = {
+      // normalizeSpecial's `/^(?:r#)?[a-z_]/` holds for `r#Foo`: `r` is a lowercase letter.
+      'a path value whose last segment is a raw identifier with a capital': 'fn f() {\n    run(m::r#Foo, m::r#bar);\n    format!("{}", g(m::r#Baz));\n}\n',
+      // flushValueRefs takes in a `block` that follows the scope's node: a variable's scope node
+      // is its identifier, and the grammar takes a `let` at file level.
+      'the value block of a file-level `let`': 'const MAXV: u32 = 1;\nlet X = { MAXV };\nfn f() {}\n',
+      // The inner callee of `Foo::new().bar()` loses JavaScript's `\s` (U+FEFF yes, U+0085 no),
+      // here inside a comment.
+      'a NEXT LINE in a comment inside a chained call\'s inner callee': 'fn f() { Foo/*\u0085*/::new().bar(); }\n',
+      'a BOM in a comment inside a chained call\'s inner callee': 'fn f() { Foo/*﻿*/::new().bar(); }\n',
+    };
+    for (const [shape, text] of Object.entries(CLEAN)) {
+      it(`clean tree: ${shape}, and the same text broken`, () => {
+        assertRustParity('src/clean.rs', text, 'C');
+        assertRustParity('src/clean-crlf.rs', crlf(text), 'C');
+        const broken = `${text}fn z( {\n}\n`;
+        // eslint-disable-next-line no-control-regex
+        if (/^[\x00-\x7f]*$/.test(text)) assertRustParity('src/broken.rs', broken);
+        else expect(() => kernel.extractFile('src/broken.rs', broken, 'rust', BUDGET_MS)).toThrow(/^defer: parse tree contains errors/);
+      });
+    }
+
+    it('the parse warning of a file with no symbol is the reference\'s; an import is a symbol', () => {
+      const result = assertRustParity('src/only_errors.rs', '$$$ ( ( (\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'src/only_errors.rs: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertRustParity('src/import_only.rs', 'use a::b;\n$$$ ( ( (\n').errors).toEqual([]);
+    });
+
+    it('Rust is on policy Ascii: a broken file outside ASCII defers, a clean one does not', () => {
+      expect(kernel.debugErrorTreePolicy('rust')).toBe('ascii');
+      const wide = read('broken-wide.rs');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('rust', source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('src/broken-wide.rs', source, 'rust', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      // The same text repaired: clean, outside ASCII, read by the kernel, at parity. The pattern
+      // holds no line end, so a CRLF checkout (Windows) is repaired too, and a pattern that
+      // matches nothing fails here by name.
+      const clean = wide.replace('grüße("ü😀"', 'grüße("ü😀")');
+      expect(clean).not.toBe(wide);
+      expect(kernel.debugTree('rust', clean, 'utf8', BUDGET_MS).startsWith('C')).toBe(true);
+      expect(() => kernel.extractFile('src/clean-wide.rs', clean, 'rust', BUDGET_MS)).not.toThrow();
+      assertRustParity('src/clean-wide.rs', clean, 'C', 5);
+    });
+  });
+
   describe('3. a language on policy Defer still defers a broken file', () => {
     for (const language of Object.keys(SNIPPETS)) {
       it(language, () => {
@@ -1297,8 +1422,8 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
       });
     }
 
-    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol and erlang is on Defer', () => {
-      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all' };
+    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang and rust is on Defer', () => {
+      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii' };
       const policies = Object.fromEntries(Object.keys(SNIPPETS).map((l) => [l, kernel.debugErrorTreePolicy(l)]));
       for (const [language, policy] of Object.entries(policies)) {
         expect(policy, language).toBe(shipped[language] ?? 'defer');

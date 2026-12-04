@@ -76,9 +76,12 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   'cpp',
   // R7b (2026-07-20): parity swept 0-diff on ripgrep/tokio/rust-analyzer
   // (2,108 files byte-parity) + full-init dump-diffs byte-identical. Rust
-  // deferral is ~0% on normal repos; token-macro-table sources (rust-analyzer's
-  // parser crates, 18%) error on BOTH arms — grammar-inherent, not a walker
-  // signal.
+  // reads its all-ASCII files with parse errors natively too (2026-12-03),
+  // on the same UTF-16 parse as C++, at parity in emission order
+  // (docs/design/kernel-error-trees.md): its scanner asks the platform about
+  // characters, so only a Rust file with a parse error and a character
+  // outside ASCII still defers (the compiler's and rust-analyzer's broken
+  // test inputs, newer syntax than the grammar's).
   'rust',
   // R7b (2026-07-20): parity swept 0-diff on serilog/Newtonsoft.Json/jellyfin
   // (3,229 files byte-parity) + full-init dump-diffs byte-identical ×3.
