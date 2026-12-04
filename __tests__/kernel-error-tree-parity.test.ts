@@ -61,6 +61,11 @@
  *    file outside ASCII still defers (unless the preParse blanked its only
  *    character outside ASCII); a clean one does not. The differences the
  *    walker had on clean trees before it read trees with errors.
+ * 2p. Ruby (policy Ascii): all-ASCII broken files extract through the kernel
+ *    without deferring and equal the reference in full objects, in order,
+ *    errors included; LF and CRLF; the differences its walker had on clean
+ *    trees before. A broken Ruby file outside ASCII still defers; a clean one
+ *    does not.
  * 3. A language on policy Defer still defers a broken file.
  * 4. Policy Ascii, set per thread through the test-support export, on
  *    languages that ship on All.
@@ -2030,6 +2035,118 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
     }
   });
 
+  describe('2p. Ruby reads its all-ASCII trees with errors natively', () => {
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertRubyParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'ruby';
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('ruby', source, 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'ruby');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'ruby');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = canon(viaKernel!);
+      const w = canon(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    it('broken-shapes.rb, LF and CRLF', () => {
+      assertRubyParity('lib/broken-shapes.rb', read('broken-shapes.rb'), 'E', 15);
+      assertRubyParity('lib/crlf-broken-shapes.rb', crlf(read('broken-shapes.rb')), 'E', 15);
+    });
+
+    // One shape per text (kernel-error-trees.md, Ruby's table).
+    const SHAPES: Record<string, string> = {
+      'an ERROR child of the file, of a method body and of a class body': 'def f\n  x )\n  g(1)\nend\nclass A\n  ] b\n  def m; n; end\nend\n',
+      // `nestedName && nestedName !== '<anonymous>'`: an empty name is falsy, so the def is
+      // walked as any node and its calls are the enclosing method's.
+      'a def in a body named by a zero-width MISSING identifier: walked as any node': 'def outer\n  def;(inner(1)\n  end\n  after\nend\n',
+      // `if (calleeName && …)`: an identifier that is a zero-width MISSING node is no call.
+      'a bare call that is a zero-width MISSING identifier: no call': 'def o\n,do B\nend\ndef p; q; end\n',
+      'a def named by a zero-width MISSING identifier under an ERROR at file level': 'if def;$b|\nreturn then{then 1 :\n',
+      'a def named by a zero-width MISSING identifier in a class that never closes': 'class K\n  def o\n  if def;end<\n\n',
+      'visibility calls beside an ERROR': 'class A\n  private\n  def a; end\n  )\n  def b; end\n  protected :x\n  def c; end\nend\n',
+      'a visibility call before a def whose parameters never close': 'class A\n  private :x\n  def a; end\n  def b(; end\n  def c; end\nend\n',
+      'defs under an ERROR at file level, after a visibility call': 'private :x\ndef a; end\n$$ (\ndef b; end\n',
+      'a call whose arguments never close; calls without a method name': 'def f\n  a.\n  b.c(\n  Foo.new(\n  ::Bar.new.x\nend\n',
+      'include, extend and prepend with broken arguments': 'class A\n  include M, \n  extend(\n  prepend N::\nend\n',
+      'requires with a broken argument': "require 'a/b\nrequire_relative\nrequire(\ndef f; end\n",
+      'a class and a module without a name or a body': 'class < Base\n  def a; end\nend\nclass ; end\nmodule\n  def a; end\nend\nmodule ::\n  def b; end\nend\n',
+      'a singleton class with a broken member, and a class method': 'class A\n  class << self\n    def a; end\n    def b(\n  end\n  def self.c; end\nend\n',
+      'constant assignments beside an error': 'class A\n  MAXV = )\n  LIMIT = 1\n  def f; LIMIT; end\nend\nTOP_VAL = (\n',
+      'function values and hook symbols beside an error': 'def cb; end\ndef f\n  run(method(:cb), &method(:cb)\n  before_action :auth, \nend\n',
+      'heredocs and %-literals that never close': 'def f\n  g(<<~A, <<-B)\n    x #{h(<<~C)}\n  A\n  z\nend\nx = %w[a b\ny = %i(c d)\n',
+      'templating left in the source': '<% if x %>\ndef f\n  <%= g %>\nend\n<% end %>\n',
+      'nothing but an error (no symbol: the parse warning)': ') ] }\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertRubyParity('lib/shape.rb', text);
+        assertRubyParity('lib/shape-crlf.rb', crlf(text));
+      });
+    }
+
+    // Differences the walker had on CLEAN trees before it read trees with errors.
+    const CLEAN: Record<string, string> = {
+      // path.posix.normalize('lib/../') is './', which holds a `/`: a `./.rb` file reference.
+      'require_relative of the folder above, with a trailing slash': 'require_relative "../"\nrequire_relative "../x"\ndef f; end\n',
+      // `.trim()` is JavaScript's: a BOM at the ends of the path goes, a NEXT LINE stays.
+      'a required path with a BOM at its ends': 'require "﻿foo/bar﻿"\ndef f; end\n',
+      'a required path that starts with a NEXT LINE': 'require "\u0085baz/qux"\ndef f; end\n',
+    };
+    for (const [shape, text] of Object.entries(CLEAN)) {
+      it(`clean tree: ${shape}, and the same text broken`, () => {
+        assertRubyParity('lib/clean.rb', text, 'C');
+        assertRubyParity('lib/clean-crlf.rb', crlf(text), 'C');
+        const broken = `${text}def z(\n`;
+        // eslint-disable-next-line no-control-regex
+        if (/^[\x00-\x7f]*$/.test(text)) assertRubyParity('lib/broken.rb', broken);
+        else expect(() => kernel.extractFile('lib/broken.rb', broken, 'ruby', BUDGET_MS)).toThrow(/^defer: parse tree contains errors/);
+      });
+    }
+
+    it('the parse warning of a file with no symbol is the reference\'s; an import is a symbol', () => {
+      const result = assertRubyParity('lib/only_errors.rb', ') ] }\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'lib/only_errors.rb: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertRubyParity('lib/import_only.rb', "require 'a'\n) ] }\n").errors).toEqual([]);
+    });
+
+    it('Ruby is on policy Ascii: a broken file outside ASCII defers, a clean one does not', () => {
+      expect(kernel.debugErrorTreePolicy('ruby')).toBe('ascii');
+      const wide = read('broken-wide.rb');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('ruby', source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('lib/broken-wide.rb', source, 'ruby', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      // The same text repaired: clean, outside ASCII, read by the kernel, at parity. The pattern
+      // holds no line end, so a CRLF checkout (Windows) is repaired too, and a pattern that
+      // matches nothing fails here by name.
+      const clean = wide.replace('greet("ü😀", name', 'greet("ü😀", name)');
+      expect(clean).not.toBe(wide);
+      expect(kernel.debugTree('ruby', clean, 'utf8', BUDGET_MS).startsWith('C')).toBe(true);
+      expect(() => kernel.extractFile('lib/clean-wide.rb', clean, 'ruby', BUDGET_MS)).not.toThrow();
+      assertRubyParity('lib/clean-wide.rb', clean, 'C', 4);
+    });
+  });
+
   describe('3. a language on policy Defer still defers a broken file', () => {
     for (const language of Object.keys(SNIPPETS)) {
       it(language, () => {
@@ -2044,8 +2161,8 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
       });
     }
 
-    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript, cfquery, typescript, tsx, javascript, jsx, arkts, php and csharp is on Defer', () => {
-      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii', php: 'ascii', csharp: 'ascii' };
+    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript, cfquery, typescript, tsx, javascript, jsx, arkts, php, csharp and ruby is on Defer', () => {
+      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii', php: 'ascii', csharp: 'ascii', ruby: 'ascii' };
       const policies = Object.fromEntries(Object.keys(SNIPPETS).map((l) => [l, kernel.debugErrorTreePolicy(l)]));
       for (const [language, policy] of Object.entries(policies)) {
         expect(policy, language).toBe(shipped[language] ?? 'defer');

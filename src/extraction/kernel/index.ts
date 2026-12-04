@@ -99,8 +99,12 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   'csharp',
   // R7b (2026-07-20): parity swept 0-diff on sinatra/jekyll/rails (3,763
   // files byte-parity, 0 deferrals — ruby error incidence is 0.00%) +
-  // full-init dump-diffs byte-identical ×3. Any deferral on a ruby sweep is
-  // a walker-bug signal, not grammar reality.
+  // full-init dump-diffs byte-identical ×3. Ruby reads its all-ASCII files
+  // with parse errors natively too (2026-12-03), on the same UTF-16 parse as
+  // Rust, at parity in emission order (docs/design/kernel-error-trees.md):
+  // its scanner asks the platform about characters, so only a Ruby file with
+  // a parse error and a character outside ASCII still defers. Ordinary Ruby
+  // has almost no such file; the test inputs of Ruby's parsers have many.
   'ruby',
   // R7b (2026-07-20): parity swept 0-diff on monolog/laravel-framework/
   // symfony (13,950 files byte-parity) + full-init dump-diffs byte-identical
