@@ -53,10 +53,12 @@
 //!    is not in that list) and no template strip.
 //!  - `@interface Foo<T> : NSObject <P>`: every `parameterized_arguments`
 //!    entry is an `implements` ref — the generic parameter `T` included.
-//!  - value refs, static-member reads, type annotations and decorators are
-//!    dead for objc (not in VALUE_REF_LANGS / STATIC_MEMBER_LANGS /
-//!    TYPE_ANNOTATION_LANGUAGES; no decorator-kind node is ever a direct child
-//!    of a declaration in this grammar).
+//!  - value refs, static-member reads and type annotations are dead for objc
+//!    (not in VALUE_REF_LANGS / STATIC_MEMBER_LANGS /
+//!    TYPE_ANNOTATION_LANGUAGES). Decorators are read as the reference reads
+//!    them (`extract_decorators_for`), though the grammar's one decorator
+//!    kind, `attribute`, sits under an `attribute_declaration` in every tree
+//!    seen, never directly under a declaration.
 //!
 //! Structural differences, behavior-neutral:
 //!  - the reference reads `.parent` (the docstring wrapper climb,
@@ -73,10 +75,18 @@
 //!  - JS whitespace (`\s`, `trim`) and JS `\w` / `\d` (ASCII) are spelled out
 //!    rather than borrowed from the `regex` crate's Unicode classes.
 //!
-//! Files with parse errors defer to wasm (`defer:`), the parse stopped as soon
-//! as an error is certain (`parse_budget::parse_unless_in_error`). The hook's second path
-//! (`holdsBrokenImplementation` / `visitBrokenImplementations`) needs an
-//! ERROR node, so it never runs here.
+//! Files with parse errors are read here too (`tree::parse`, policy `All`:
+//! tree-sitter-objc's scanner asks the platform nothing, so the UTF-16 tree is
+//! the reference's), docs/design/kernel-error-trees.md. What a tree with an
+//! error reaches that a clean one never did:
+//!  - the hook's second path (`holdsBrokenImplementation` /
+//!    `visitBrokenImplementations`): an `ERROR` node of a `.mm` file with an
+//!    `@implementation` keyword among its children is read as the
+//!    implementations it holds (`visit_broken_implementations`);
+//!  - the reference's parse warning when no symbol survived
+//!    (`tree::no_symbols_warning`; every node but the file node counts);
+//!  - texts the reference tests for truth where the port tested a node: an
+//!    inner selector that is one zero-width MISSING keyword names no chain.
 
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
@@ -87,7 +97,7 @@ use crate::textutil as util;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use tree_sitter::{Node, Parser, TreeCursor};
+use crate::tree::{Node, Parser, TreeCursor};
 
 // --- JS text semantics ---------------------------------------------------------
 
@@ -373,6 +383,9 @@ struct Extra {
     is_exported: Option<bool>,
     is_static: Option<bool>,
     return_type: Option<String>,
+    /// `endLine` / `endColumn` given in `extra` (visitBrokenImplementations),
+    /// in place of the node's own end: the row and the byte offset it ends at.
+    end: Option<(usize, usize)>,
 }
 
 /// Capture mode for a fn-ref candidate (cFamilySpec's dispatch).
@@ -397,6 +410,8 @@ struct Cand {
 pub struct Walker<'t> {
     src: &'t str,
     file_path: &'t str,
+    /// The file is an Objective-C++ `.mm` (holdsBrokenImplementation's test).
+    is_mm: bool,
     line_starts: util::LineStarts,
     arena: Arena,
     node_id_allocator: ids::NodeIdAllocator,
@@ -428,22 +443,19 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(objc) failed: {e}"))?;
-    // A deferring file's native parse is a whole extra parse on the kernel arm
-    // (the wasm one follows), and here it costs about as much as the wasm one:
-    // the parse stops at the point its tree is sure to hold an error
-    // (`parse_unless_in_error`). A React Native module of `RCT_EXPORT_METHOD`s
-    // stops within its first methods (a 460 KB Big.m from rn/legacy-bridge:
-    // 427 ms of native parse to 1 ms).
-    let Some(tree) = crate::parse_budget::parse_unless_in_error(&mut parser, source)? else {
-        return Err("defer: parse in error — wasm recovery is canonical".to_string());
-    };
-    if tree.root_node().has_error() {
-        return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
-    }
+    // Policy `All`, UTF-16 only (tree::first_parse_for): every text is parsed
+    // once, as UTF-16, the reference's own tree, clean or not.
+    let tree = crate::tree::parse(&mut parser, source, "objc")?;
 
+    let b = file_path.as_bytes();
     let mut w = Walker {
         src: source,
         file_path,
+        // holdsBrokenImplementation's `/\.mm$/i`.
+        is_mm: b.len() >= 3
+            && b[b.len() - 3] == b'.'
+            && b[b.len() - 2].eq_ignore_ascii_case(&b'm')
+            && b[b.len() - 1].eq_ignore_ascii_case(&b'm'),
         line_starts: util::line_starts(source),
         arena: Arena::default(),
         node_id_allocator: ids::NodeIdAllocator::default(),
@@ -500,8 +512,16 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     // (flushValueRefs: objc is not in VALUE_REF_LANGS.)
     w.stack.pop();
 
+    // TreeSitterExtractor.extract: a tree with an error that gave no symbol
+    // carries the reference's parse warning. Every node but the file node is
+    // a symbol (an import too); Objective-C has no re-export imports.
+    let errors = if tree.root_node().has_error() && w.node_ids.len() <= 1 {
+        w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else {
+        NONE_STR
+    };
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
+    let meta = build_meta(&w.tables, w.arena.len(), errors, duration_ms);
     Ok(EmitOut {
         meta,
         nodes: w.tables.nodes,
@@ -760,14 +780,18 @@ impl<'t> Walker<'t> {
         let doc_ref = opt_str(&mut self.arena, extra.docstring.as_deref());
         let sig_ref = opt_str(&mut self.arena, extra.signature.as_deref());
         let ret_ref = opt_str(&mut self.arena, extra.return_type.as_deref());
+        let (end_line, end_column) = match extra.end {
+            Some((row, byte)) => (row as u32 + 1, util::col16(self.src, &self.line_starts, row, byte)),
+            None => (node.end_position().row as u32 + 1, self.end_col_of(node)),
+        };
         let row = self.tables.push_node(&NodeRow {
             kind: node_kind_index(kind).unwrap(),
             visibility: 0,
             flags,
             start_line,
-            end_line: node.end_position().row as u32 + 1,
+            end_line,
             start_column: column,
-            end_column: self.end_col_of(node),
+            end_column,
             name: name_ref,
             qualified_name: qn_ref,
             id: id_ref,
@@ -983,6 +1007,13 @@ impl<'t> Walker<'t> {
             self.scan_fn_ref_subtree(node, 0, None);
             return;
         }
+        // The hook's other branch: what the parser left of an Objective-C++
+        // `@implementation` it gave up on (holdsBrokenImplementation).
+        if kind == "ERROR" && self.is_mm && self.holds_broken_implementation(node) {
+            self.visit_broken_implementations(node);
+            self.scan_fn_ref_subtree(node, 0, None);
+            return;
+        }
 
         self.maybe_capture_fn_refs(node);
 
@@ -1083,6 +1114,112 @@ impl<'t> Walker<'t> {
         self.stack.pop();
     }
 
+    /// holdsBrokenImplementation (languages/objc.ts) past its kind and path
+    /// tests: an `@implementation` keyword among `node`'s children, named or not.
+    fn holds_broken_implementation(&mut self, node: Node<'t>) -> bool {
+        let mut c = self.take_cursor(node);
+        let mut found = false;
+        if c.goto_first_child() {
+            loop {
+                if c.node().kind() == "@implementation" {
+                    found = true;
+                    break;
+                }
+                if !c.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+        self.give_cursor(c);
+        found
+    }
+
+    /// visitBrokenImplementations (languages/objc.ts): each method definition
+    /// between an `@implementation Name` and its `@end` is that class's (the
+    /// first class of that name, else one minted at the keyword, ending where
+    /// the class does); everything else recovery left there is walked as it
+    /// was, in the scope the ERROR node is in, but an `instance_variables`
+    /// block inside a class.
+    fn visit_broken_implementations(&mut self, node: Node<'t>) {
+        stack_guard!();
+        // `node.children`: every child, named or not.
+        let mut children: Vec<Node<'t>> = Vec::new();
+        let mut c = self.take_cursor(node);
+        if c.goto_first_child() {
+            loop {
+                children.push(c.node());
+                if !c.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
+        self.give_cursor(c);
+        self.push_anc(node);
+        // The open class: its row and name (`classId`).
+        let mut class: Option<(u32, String)> = None;
+        let mut k = 0;
+        while k < children.len() {
+            let child = children[k];
+            let kind = child.kind();
+            if kind == "@implementation" {
+                class = None;
+                // `children[k + 1]`: the very next child, whatever it is.
+                if let Some(&name) = children.get(k + 1).filter(|n| n.kind() == "identifier") {
+                    k += 1;
+                    let class_name = self.text(name).to_string();
+                    // The class ends at its `@end`, or where the last
+                    // definition before the next block does.
+                    let mut last = name;
+                    for &next in &children[k + 1..] {
+                        let t = next.kind();
+                        if t == "@implementation" {
+                            break;
+                        }
+                        if t == "implementation_definition" || t == "@end" {
+                            last = next;
+                        }
+                        if t == "@end" {
+                            break;
+                        }
+                    }
+                    let row = match self.first_class_row.get(&class_name) {
+                        Some(&row) => Some(row),
+                        None => {
+                            let end = Some((last.end_position().row, last.end_byte()));
+                            self.create_node("class", &class_name, child, Extra { end, ..Extra::default() })
+                        }
+                    };
+                    class = row.map(|row| (row, class_name));
+                }
+            } else if kind == "@end" {
+                class = None;
+            } else if !child.is_named() {
+                // skipped
+            } else if let (Some((class_row, class_name)), "implementation_definition") = (&class, kind) {
+                // Only a method is given to the class: recovery can put the
+                // rest of the file, the next class with it, under one definition.
+                let (class_row, class_name) = (*class_row, class_name.clone());
+                let mut impl_children = Vec::new();
+                self.named_children_into(child, &mut impl_children);
+                self.push_anc(child);
+                for impl_child in impl_children {
+                    if impl_child.kind() != "method_definition" {
+                        self.visit_node(impl_child);
+                        continue;
+                    }
+                    self.stack.push(Scope { row: class_row, kind: "class", name: class_name.clone() });
+                    self.visit_node(impl_child);
+                    self.stack.pop();
+                }
+                self.pop_anc();
+            } else if class.is_none() || kind != "instance_variables" {
+                self.visit_node(child);
+            }
+            k += 1;
+        }
+        self.pop_anc();
+    }
+
     // --- extractors ------------------------------------------------------------------
 
     fn extract_function(&mut self, node: Node<'t>) {
@@ -1104,7 +1241,8 @@ impl<'t> Walker<'t> {
             ..Extra::default()
         };
         let Some(row) = self.create_node("function", &name, node, extra) else { return };
-        // (extractTypeAnnotations and extractDecoratorsFor: no-ops for objc.)
+        // (extractTypeAnnotations: a no-op for objc.)
+        self.extract_decorators_for(node, row);
         self.stack.push(Scope { row, kind: "function", name });
         if let Some(body) = body {
             self.push_anc(node);
@@ -1129,6 +1267,8 @@ impl<'t> Walker<'t> {
             ..Extra::default()
         };
         let Some(row) = self.create_node("method", &name, node, extra) else { return };
+        // (extractTypeAnnotations: a no-op for objc.)
+        self.extract_decorators_for(node, row);
         self.stack.push(Scope { row, kind: "method", name });
         if let Some(body) = self.resolve_body(node) {
             self.push_anc(node);
@@ -1138,18 +1278,83 @@ impl<'t> Walker<'t> {
         self.stack.pop();
     }
 
-    /// extractClass for `@interface`: no body (the node itself is walked),
-    /// the superclass and protocol list as supertypes. (extractCMemberTypeRefs
-    /// is a no-op: a class_interface has no `name` or `body` field.)
+    /// extractClass for `@interface`: the superclass and protocol list as
+    /// supertypes, then the body (resolveBody: a compound_statement child,
+    /// which no `@interface` holds; else the node itself) walked.
+    /// (extractCMemberTypeRefs is a no-op: a class_interface has no `name` or
+    /// `body` field in this grammar.)
     fn extract_class(&mut self, node: Node<'t>) {
         stack_guard!();
+        let resolved_body = self.resolve_body(node);
         let name = self.extract_name(node);
         let extra = Extra { docstring: self.docstring_for(node), ..Extra::default() };
         let Some(row) = self.create_node("class", &name, node, extra) else { return };
         self.extract_inheritance(node, row);
+        self.extract_decorators_for(node, row);
         self.stack.push(Scope { row, kind: "class", name });
-        self.visit_named_children(node);
+        match resolved_body {
+            Some(body) => {
+                self.push_anc(node);
+                self.visit_named_children(body);
+                self.pop_anc();
+            }
+            None => self.visit_named_children(node),
+        }
         self.stack.pop();
+    }
+
+    /// extractDecoratorsFor (tree-sitter.ts) in this grammar, which has
+    /// `attribute` (`[[nodiscard]]`, under an `attribute_declaration` in every
+    /// tree seen) and none of `decorator`, `annotation`, `marker_annotation`,
+    /// `modifier_invocation` or `modifiers`: so only a direct `attribute`
+    /// child of the declaration can decorate it, and the walk back over its
+    /// preceding siblings stops at the first.
+    fn extract_decorators_for(&mut self, decl: Node<'t>, decorated_row: u32) {
+        let mut children = Vec::new();
+        self.named_children_into(decl, &mut children);
+        let mut inner = Vec::new();
+        for n in children {
+            if n.kind() != "attribute" {
+                continue;
+            }
+            // The leading name: a call's callee, else the first name-like child.
+            self.named_children_into(n, &mut inner);
+            let mut target = None;
+            for &child in &inner {
+                if child.kind() == "call_expression" {
+                    if let Some(f) = child.child_by_field_name("function").or_else(|| child.named_child(0)) {
+                        target = Some(f);
+                        break;
+                    }
+                }
+                if matches!(
+                    child.kind(),
+                    "identifier" | "member_expression" | "scoped_identifier" | "navigation_expression" | "user_type" | "type_identifier"
+                ) {
+                    target = Some(child);
+                    break;
+                }
+            }
+            let Some(target) = target else { continue };
+            let mut name = self.text(target);
+            // `name.indexOf('<') > 0`: generic arguments cut.
+            if let Some(lt) = name.find('<').filter(|&lt| lt > 0) {
+                name = &name[..lt];
+            }
+            let last_dot = match (name.rfind('.'), name.rfind("::")) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            if let Some(d) = last_dot {
+                name = &name[d + 1..];
+                name = name.strip_prefix([':', '.']).unwrap_or(name);
+            }
+            let name = js_trim(name);
+            if name.is_empty() {
+                continue;
+            }
+            self.push_ref_at(decorated_row, name, edge_kind_index("decorates").unwrap(), n);
+        }
     }
 
     /// extractInterface for `@protocol`: kind `protocol`, its children walked.
@@ -1412,13 +1617,16 @@ impl<'t> Walker<'t> {
             Some(t) if !t.is_empty() => format!("{t} {name}"),
             _ => name.clone(),
         };
-        self.create_node(
+        let row = self.create_node(
             "property",
             &name,
             node,
             Extra { docstring, signature: Some(signature), is_static: Some(is_static), ..Extra::default() },
         );
-        // (extractDecoratorsFor and extractTypeAnnotations: no-ops for objc.)
+        if let Some(row) = row {
+            self.extract_decorators_for(node, row);
+            // (extractTypeAnnotations: a no-op for objc.)
+        }
     }
 
     /// extractObjcPropertyName (languages/objc.ts): through the first
@@ -1481,7 +1689,7 @@ impl<'t> Walker<'t> {
             }
             let value_node = if child.kind() == "init_declarator" { child.child_by_field_name("value") } else { None };
             // initSignature: undefined for no (or empty) text.
-            let signature = value_node.map(|v| self.text(v)).filter(|t| !t.is_empty()).map(util::init_signature);
+            let signature = value_node.and_then(|v| util::init_signature(self.text(v)));
             self.create_node(
                 kind,
                 name,
@@ -1594,9 +1802,11 @@ impl<'t> Walker<'t> {
                         if inner_recv.map(|n| n.kind()) == Some("identifier")
                             && inner_name.starts_with(|c: char| c.is_ascii_uppercase())
                         {
+                            // `innerSelector ? … : methodName`: an inner
+                            // selector of one zero-width MISSING keyword is ''.
                             callee_name = match self.message_selector(r) {
-                                Some(inner) => format!("{inner_name}.{inner}().{method_name}"),
-                                None => method_name,
+                                Some(inner) if !inner.is_empty() => format!("{inner_name}.{inner}().{method_name}"),
+                                _ => method_name,
                             };
                         } else {
                             callee_name = method_name;
@@ -2124,13 +2334,18 @@ mod tests {
         s
     }
 
+    /// Policy `All`: the UTF-8 parse of a text sure to hold an error stops
+    /// early, and the text is read from its UTF-16 tree, not deferred.
     #[test]
-    fn a_parse_sure_to_hold_an_error_stops_and_defers() {
+    fn a_parse_sure_to_hold_an_error_stops_and_the_file_is_read() {
         for bridge in [rn_bridge(), rn_bridge().replace('\n', "\r\n")] {
             assert!(parse_unless_in_error(&mut objc_parser(), &bridge).expect("no timeout").is_none());
             assert!(objc_parser().parse(&bridge, None).expect("parses").root_node().has_error());
-            let err = extract("x.m", &bridge).err().expect("defers");
-            assert!(err.starts_with("defer: parse in error"), "{err}");
+            let out = extract("x.m", &bridge).expect("read, not deferred");
+            // The meta table's node count (after the ABI byte and padding):
+            // the file, the import, the class, its methods.
+            let nodes = u32::from_le_bytes(out.meta[4..8].try_into().expect("four bytes"));
+            assert!(nodes > 3, "{nodes} nodes");
         }
     }
 

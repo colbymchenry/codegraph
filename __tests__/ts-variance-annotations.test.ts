@@ -161,7 +161,7 @@ describe('a declaration with variance annotations parses in both engines', () =>
   const kernel = (file: string, source: string, language: Language): ExtractionResult | null => {
     delete process.env.CODEGRAPH_KERNEL;
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
-    // Null when the kernel defers the file to the wasm parser, as it does every file with a parse error.
+    // Null when the kernel defers the file to the wasm parser (a file with a parse error outside ASCII).
     return tryKernelExtract(file, source, language);
   };
   const canon = (r: ExtractionResult): string[] => [

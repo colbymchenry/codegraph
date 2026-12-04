@@ -4,13 +4,21 @@
 //!
 //! Same porting contract as tsjs/: behavior parity with the wasm path,
 //! bug-for-bug, verified by scripts/kernel-parity.mjs and the full-index
-//! dump-diff gate. Positions in UTF-16 code units. Files whose parse tree
-//! contains ERRORS defer to the wasm extractor (encoding-dependent recovery —
-//! see tsjs/mod.rs).
+//! dump-diff gate. Positions in UTF-16 code units. A file whose UTF-8 tree has
+//! an error is walked on its UTF-16 tree, the reference's own (`tree::parse`,
+//! policy `All`; docs/design/kernel-error-trees.md): every step below holds on
+//! such a tree what the reference does there — a field, a child or a text it
+//! expects may be absent, empty (a zero-width MISSING node) or an `ERROR`.
+//!
+//! Reference quirks kept: the anonymous class's `extends` ref is on the
+//! 0-based row; a value-ref scope takes in a `block` that follows it (an
+//! instance initializer after a method); a file-level variable carries
+//! `isExported: false` and no other declaration does; of several Lombok log
+//! annotations the first as written names the `log` field.
 
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
-    RefRow, StrRef, Tables, FLAG_IS_STATIC, FUNCTION_REF_CODE, NONE, NONE_STR,
+    RefRow, StrRef, Tables, FLAG_IS_EXPORTED, FLAG_IS_STATIC, FUNCTION_REF_CODE, NONE, NONE_STR,
 };
 use crate::docstring::preceding_docstring;
 use crate::ids;
@@ -18,7 +26,7 @@ use crate::textutil as util;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use tree_sitter::{Node, Parser};
+use crate::tree::{Node, Parser};
 
 const MAX_VALUE_REF_NODES: usize = 20_000;
 
@@ -68,17 +76,21 @@ fn generic_args_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"<[^>]*>").unwrap())
 }
+/// normalizeJavaType's `/^[A-Za-z_]\w*$/`: JavaScript's `\w` is ASCII, the
+/// `regex` crate's is Unicode (`Café` is no simple name to the reference).
 fn simple_ident_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z_]\w*$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").unwrap())
 }
 fn capitalized_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[A-Z][A-Za-z0-9_]*$").unwrap())
 }
+/// normalizeSpecial's `/^([A-Z][A-Za-z0-9_]*)\s*::/` (function-ref.ts), with
+/// JavaScript's `\s` (U+FEFF is a space there, U+0085 is not).
 fn method_ref_type_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^([A-Z][A-Za-z0-9_]*)\s*::").unwrap())
+    RE.get_or_init(|| Regex::new(&format!(r"^([A-Z][A-Za-z0-9_]*){}*::", util::JS_SPACE_CLASS)).unwrap())
 }
 fn is_prefix_re(word: &str) -> bool {
     // /^is[A-Z]/ for Lombok boolean getters.
@@ -105,6 +117,8 @@ struct Extra {
     signature: Option<String>,
     visibility: Option<u8>,
     is_static: Option<bool>,
+    /// Set by extractVariable alone (`isExported ?? false`).
+    is_exported: Option<bool>,
     return_type: Option<String>,
     decorators: Option<Vec<String>>,
 }
@@ -150,10 +164,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(java) failed: {e}"))?;
-    let tree = crate::parse_budget::parse(&mut parser, source)?;
-    if tree.root_node().has_error() {
-        return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
-    }
+    let tree = crate::tree::parse(&mut parser, source, "java")?;
 
     let mut w = Walker {
         src: source,
@@ -219,7 +230,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
             .filter_map(|j| child.named_child(j))
             .find(|c| matches!(c.kind(), "scoped_identifier" | "identifier"));
         if let Some(id_node) = id_node {
-            let pkg = w.text(id_node).trim().to_string();
+            let pkg = util::js_trim(w.text(id_node)).to_string();
             if !pkg.is_empty() {
                 if let Some(row) = w.create_node("namespace", &pkg, child, Extra::default()) {
                     w.stack.push(Scope { row, kind: "namespace", name: pkg });
@@ -238,8 +249,17 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     }
     w.stack.pop();
 
+    // TreeSitterExtractor.extract: a tree with an error that gave no symbol
+    // carries the reference's parse warning. Every node but the file node is
+    // a symbol (the package's namespace node too); Java has no re-export
+    // imports to discount.
+    let errors = if tree.root_node().has_error() && w.node_ids.len() <= 1 {
+        w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else {
+        NONE_STR
+    };
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
+    let meta = build_meta(&w.tables, w.arena.len(), errors, duration_ms);
     Ok(EmitOut {
         meta,
         nodes: w.tables.nodes,
@@ -325,6 +345,9 @@ impl<'t> Walker<'t> {
         let mut flags = BoolFlags::default();
         if let Some(v) = extra.is_static {
             flags.set(FLAG_IS_STATIC, v);
+        }
+        if let Some(v) = extra.is_exported {
+            flags.set(FLAG_IS_EXPORTED, v);
         }
         let name_ref = self.arena.put(name);
         let qn_ref = self.arena.put(&qualified);
@@ -467,8 +490,8 @@ impl<'t> Walker<'t> {
         if is_non_class_return(t.kind()) || t.kind() == "array_type" {
             return None;
         }
-        let raw = generic_args_re().replace_all(self.text(t).trim(), "").into_owned();
-        let last = raw.rsplit('.').next().unwrap_or("").trim().to_string();
+        let raw = generic_args_re().replace_all(util::js_trim(self.text(t)), "").into_owned();
+        let last = util::js_trim(raw.rsplit('.').next().unwrap_or("")).to_string();
         if last.is_empty() || !simple_ident_re().is_match(&last) {
             return None;
         }
@@ -703,12 +726,34 @@ impl<'t> Walker<'t> {
         self.stack.pop();
     }
 
+    /// extractEnumMembers. tree-sitter-java's `enum_constant` always has its
+    /// `name` (a MISSING identifier at worst, whose empty name mints nothing);
+    /// the fallbacks after it are the reference's text all the same.
     fn extract_enum_members(&mut self, node: Node<'t>) -> Option<(u32, String)> {
-        let name_node = node.child_by_field_name("name")?;
-        let name = self.text(name_node).to_string();
-        let row = self.create_node("enum_member", &name, node, Extra::default())?;
-        // (identifier-children / leaf fallbacks are other grammars' shapes)
-        Some((row, name))
+        if let Some(name_node) = node.child_by_field_name("name") {
+            let name = self.text(name_node).to_string();
+            let row = self.create_node("enum_member", &name, node, Extra::default())?;
+            return Some((row, name));
+        }
+        let mut first: Option<(u32, String)> = None;
+        let mut found = false;
+        let children: Vec<Node> = node.named_children(&mut node.walk()).collect();
+        for child in children {
+            if matches!(child.kind(), "simple_identifier" | "identifier" | "property_identifier") {
+                let name = self.text(child).to_string();
+                let created = self.create_node("enum_member", &name, child, Extra::default());
+                if first.is_none() {
+                    first = created.map(|row| (row, name));
+                }
+                found = true;
+            }
+        }
+        if !found && node.named_child_count() == 0 {
+            let name = self.text(node).to_string();
+            let row = self.create_node("enum_member", &name, node, Extra::default())?;
+            return Some((row, name));
+        }
+        first
     }
 
     /// `PLUS { int apply(…) { … } }`: a constant's own class_body declares
@@ -733,22 +778,20 @@ impl<'t> Walker<'t> {
         let is_static = Some(self.is_static(node));
         let field_kind: &'static str = if self.is_const(node) { "constant" } else { "field" };
 
-        let declarators: Vec<Node> = (0..node.named_child_count())
-            .filter_map(|i| node.named_child(i))
-            .filter(|c| c.kind() == "variable_declarator")
-            .collect();
+        let children: Vec<Node> = node.named_children(&mut node.walk()).collect();
+        let declarators: Vec<Node> = children.iter().copied().filter(|c| c.kind() == "variable_declarator").collect();
 
         if !declarators.is_empty() {
-            let type_node = (0..node.named_child_count())
-                .filter_map(|i| node.named_child(i))
-                .find(|c| {
-                    !matches!(
-                        c.kind(),
-                        "modifiers" | "modifier" | "variable_declarator" | "variable_declaration"
-                            | "marker_annotation" | "annotation"
-                    )
-                });
-            let type_text = type_node.map(|t| self.text(t).to_string());
+            let type_node = children.iter().copied().find(|c| {
+                !matches!(
+                    c.kind(),
+                    "modifiers" | "modifier" | "variable_declarator" | "variable_declaration"
+                        | "marker_annotation" | "annotation"
+                )
+            });
+            // `typeText ? `${typeText} ${name}` : name`: an empty text (a
+            // zero-width MISSING type) is falsy, so the signature is the name.
+            let type_text = type_node.map(|t| self.text(t).to_string()).filter(|t| !t.is_empty());
 
             for decl in declarators {
                 let name_node = decl.child_by_field_name("name").or_else(|| {
@@ -791,11 +834,9 @@ impl<'t> Walker<'t> {
                 }
             }
         } else {
-            let name_node = node.child_by_field_name("name").or_else(|| {
-                (0..node.named_child_count())
-                    .filter_map(|i| node.named_child(i))
-                    .find(|c| c.kind() == "identifier")
-            });
+            let name_node = node
+                .child_by_field_name("name")
+                .or_else(|| children.iter().copied().find(|c| c.kind() == "identifier"));
             if let Some(name_node) = name_node {
                 let name = self.text(name_node).to_string();
                 self.create_node(
@@ -809,7 +850,11 @@ impl<'t> Walker<'t> {
         walked
     }
 
-    /// extractVariable's generic fallback (top-level locals — rare in Java).
+    /// extractVariable's generic fallback: a file-level `local_variable_declaration`
+    /// (tree-sitter-java takes statements at file level: a Java 21 implicitly
+    /// declared class's field, or a class body error recovery left at the top).
+    /// The reference passes `isExported: this.extractor.isExported?.(…) ?? false`,
+    /// so each node carries `isExported: false` (Java has no such hook).
     fn extract_variable(&mut self, node: Node<'t>) {
         let kind: &'static str = if self.is_const(node) { "constant" } else { "variable" };
         let docstring = preceding_docstring(node, self.src);
@@ -826,13 +871,13 @@ impl<'t> Walker<'t> {
                 kind,
                 &name,
                 child,
-                Extra { docstring: docstring.clone(), ..Extra::default() },
+                Extra { docstring: docstring.clone(), is_exported: Some(false), ..Extra::default() },
             );
         }
     }
 
     fn extract_import(&mut self, node: Node<'t>) {
-        let import_text = self.text(node).trim().to_string();
+        let import_text = util::js_trim(self.text(node)).to_string();
         let scoped = (0..node.named_child_count())
             .filter_map(|i| node.named_child(i))
             .find(|c| c.kind() == "scoped_identifier");
@@ -955,7 +1000,7 @@ impl<'t> Walker<'t> {
                 written.truncate(lt);
             }
         }
-        let mut written = written.trim().to_string();
+        let mut written = util::js_trim(&written).to_string();
         if written.is_empty() {
             written = "Object".to_string();
         }
@@ -1018,7 +1063,7 @@ impl<'t> Walker<'t> {
         ) {
             let text = self.text(recv);
             if capitalized_re().is_match(text) {
-                self.push_ref_at(owner, &text.to_string(), edge_kind_index("references").unwrap(), recv);
+                self.push_ref_at(owner, text, edge_kind_index("references").unwrap(), recv);
             }
         }
     }
@@ -1180,15 +1225,19 @@ impl<'t> Walker<'t> {
             }
         } else if field == "right" {
             if let Some(rhs) = node.child_by_field_name("right") {
-                let lhs_text = node
+                // `left ?? lhs ?? target ?? (≥2 named children ? namedChild(0) : null)`
+                // (captureFnRefCandidates); Java's grammar has only `left`.
+                let lhs = node
                     .child_by_field_name("left")
-                    .map(|l| self.text(l))
-                    .unwrap_or("");
+                    .or_else(|| node.child_by_field_name("lhs"))
+                    .or_else(|| node.child_by_field_name("target"))
+                    .or_else(|| if node.named_child_count() >= 2 { node.named_child(0) } else { None });
+                let lhs_text = lhs.map(|l| self.text(l)).unwrap_or("");
                 let lhs_last = util::lhs_last_name()
                     .captures(lhs_text)
                     .and_then(|c| c.get(1))
                     .map(|m| m.as_str());
-                if !(lhs_last.is_some() && lhs_last == Some(self.text(rhs).trim())) {
+                if !(lhs_last.is_some() && lhs_last == Some(util::js_trim(self.text(rhs)))) {
                     values.push(rhs);
                 }
             }
@@ -1297,7 +1346,7 @@ impl<'t> Walker<'t> {
             return false;
         }
         let written = self.text(object);
-        let qualifier = written.rsplit('.').next().unwrap_or("").trim();
+        let qualifier = util::js_trim(written.rsplit('.').next().unwrap_or(""));
         if qualifier == "this" {
             return false;
         }
@@ -1355,6 +1404,18 @@ impl<'t> Walker<'t> {
             // ID-string comparisons, matching the TS side (ids collide).
             let mut seen: HashSet<&str> = HashSet::new();
             let mut stack: Vec<Node> = vec![scope.node];
+            // The reference pulls in a `function_body` / `block` that follows
+            // the scope's node (Dart's and Pascal's bodies are siblings of
+            // their signatures). In Java that is an instance initializer, or a
+            // file-level block, right after a method: its reads count as the
+            // method's, and are walked first (the stack pops it first).
+            if scope.node.kind() != "defProc" {
+                if let Some(sib) = scope.node.next_named_sibling() {
+                    if matches!(sib.kind(), "function_body" | "block") {
+                        stack.push(sib);
+                    }
+                }
+            }
             let mut visited = 0usize;
             while let Some(n) = stack.pop() {
                 if visited >= MAX_VALUE_REF_NODES {
@@ -1395,15 +1456,19 @@ impl<'t> Walker<'t> {
 
     // --- Lombok synthesis (#912, languages/java.ts synthesizeLombokMembers) ------------
 
-    fn lombok_annotation_names(&self, node: Node<'t>) -> HashSet<String> {
-        let mut names = HashSet::new();
+    /// lombokAnnotationNames: a JavaScript `Set`, which keeps the order names
+    /// were first added in, so `[...classAnns].find(…)` takes the first log
+    /// annotation as written. A `Vec` of distinct names in that order (a
+    /// `HashSet` would hand out a per-process hash order).
+    fn lombok_annotation_names(&self, node: Node<'t>) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
         let Some(modifiers) = self.modifiers_child(node) else { return names };
         for child in modifiers.named_children(&mut modifiers.walk()) {
             if matches!(child.kind(), "marker_annotation" | "annotation") {
                 if let Some(name_node) = child.child_by_field_name("name") {
-                    if let Some(simple) = self.text(name_node).trim().rsplit('.').next() {
-                        if !simple.is_empty() {
-                            names.insert(simple.to_string());
+                    if let Some(simple) = util::js_trim(self.text(name_node)).rsplit('.').next() {
+                        if !simple.is_empty() && !names.iter().any(|n| n == simple) {
+                            names.push(simple.to_string());
                         }
                     }
                 }
@@ -1448,8 +1513,8 @@ impl<'t> Walker<'t> {
             else {
                 continue;
             };
-            let name = self.text(name_node).trim().to_string();
-            let type_text = self.text(type_node).trim().to_string();
+            let name = util::js_trim(self.text(name_node)).to_string();
+            let type_text = util::js_trim(self.text(type_node)).to_string();
             if name.is_empty() {
                 continue;
             }
@@ -1489,13 +1554,13 @@ impl<'t> Walker<'t> {
 
     fn synthesize_lombok_members(&mut self, class_node: Node<'t>, class_row: u32) {
         let class_anns = self.lombok_annotation_names(class_node);
-        let class_getter = class_anns.contains("Getter");
-        let class_setter = class_anns.contains("Setter");
-        let is_data = class_anns.contains("Data");
-        let is_value = class_anns.contains("Value");
-        let has_builder = class_anns.contains("Builder") || class_anns.contains("SuperBuilder");
-        let has_to_string = is_data || is_value || class_anns.contains("ToString");
-        let has_equals = is_data || is_value || class_anns.contains("EqualsAndHashCode");
+        let class_getter = has(&class_anns, "Getter");
+        let class_setter = has(&class_anns, "Setter");
+        let is_data = has(&class_anns, "Data");
+        let is_value = has(&class_anns, "Value");
+        let has_builder = has(&class_anns, "Builder") || has(&class_anns, "SuperBuilder");
+        let has_to_string = is_data || is_value || has(&class_anns, "ToString");
+        let has_equals = is_data || is_value || has(&class_anns, "EqualsAndHashCode");
         let log_ann = class_anns.iter().find(|a| is_lombok_log_annotation(a)).cloned();
 
         let Some(body) = class_node.child_by_field_name("body") else { return };
@@ -1537,6 +1602,7 @@ impl<'t> Walker<'t> {
                             docstring: Some(format!("Lombok-generated ({})", $from)),
                             decorators: Some(vec!["lombok".to_string()]),
                             is_static: $is_static,
+                            is_exported: None,
                             return_type: $ret,
                         },
                     );
@@ -1555,8 +1621,8 @@ impl<'t> Walker<'t> {
             }
             let is_final = word_re("final").is_match(mods);
             let field_anns = self.lombok_annotation_names(*fd);
-            let field_getter = field_anns.contains("Getter");
-            let field_setter = field_anns.contains("Setter");
+            let field_getter = has(&field_anns, "Getter");
+            let field_setter = has(&field_anns, "Setter");
 
             let want_getter = class_getter || is_data || is_value || field_getter;
             let want_setter = (class_setter || is_data || field_setter) && !is_final;
@@ -1566,7 +1632,7 @@ impl<'t> Walker<'t> {
 
             let type_node = fd.child_by_field_name("type");
             let type_text = type_node
-                .map(|t| self.text(t).trim().to_string())
+                .map(|t| util::js_trim(self.text(t)).to_string())
                 .unwrap_or_else(|| "Object".to_string());
             let is_boolean_primitive = type_node.map(|t| t.kind() == "boolean_type").unwrap_or(false);
             let return_type = self.normalize_java_type(type_node);
@@ -1576,7 +1642,7 @@ impl<'t> Walker<'t> {
                     continue;
                 }
                 let Some(name_node) = vd.child_by_field_name("name") else { continue };
-                let field_name = self.text(name_node).trim().to_string();
+                let field_name = util::js_trim(self.text(name_node)).to_string();
                 if field_name.is_empty() {
                     continue;
                 }
@@ -1623,7 +1689,7 @@ impl<'t> Walker<'t> {
 
         // Class-level synthesized methods.
         if has_builder {
-            let from = if class_anns.contains("SuperBuilder") { "@SuperBuilder" } else { "@Builder" };
+            let from = if has(&class_anns, "SuperBuilder") { "@SuperBuilder" } else { "@Builder" };
             emit_method!(
                 "builder".to_string(),
                 class_name_node,
@@ -1695,24 +1761,43 @@ fn strip_generic_and_qualifier(raw: &str) -> String {
             name.remove(0);
         }
     }
-    name.trim().to_string()
+    util::js_trim(&name).to_string()
 }
 
+/// capitalizeJava (languages/java.ts): `name.charAt(0).toUpperCase() +
+/// name.slice(1)`. `charAt(0)` is one UTF-16 unit, so a name that starts with
+/// a character outside the BMP keeps it as written (half a surrogate pair has
+/// no case).
+///
+/// The case mapping itself is a table: the kernel's is the toolchain's
+/// (Unicode 17 with Rust 1.98), the reference's is its runtime's ICU. What
+/// decides parity is the SHIPPED runtime (scripts/build-bundle.sh: Node
+/// 24.22.1, ICU 78.3, Unicode 17), not the Node a developer runs: a Node 22
+/// on ICU 77 (Unicode 16) differs from these tables in U+A7CF, U+A7D3 and
+/// U+A7D5 and in no other BMP scalar value (every one compared).
 fn capitalize(name: &str) -> String {
     let mut chars = name.chars();
     match chars.next() {
+        Some(c) if c.len_utf16() == 2 => name.to_string(),
         Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
         None => String::new(),
     }
 }
 
-/// `\bword\b` matcher (modifier keyword tests in languages/java.ts).
+/// Membership in an ordered list of annotation names (`Set.has`).
+fn has(names: &[String], name: &str) -> bool {
+    names.iter().any(|n| n == name)
+}
+
+/// `/\bword\b/` (modifier keyword tests in languages/java.ts). JavaScript's
+/// `\b` sits between an ASCII word character and anything else; the `regex`
+/// crate's is Unicode (`éstatic` holds the word `static` to the reference).
 fn word_re(word: &'static str) -> &'static Regex {
     static STATIC_RE: OnceLock<Regex> = OnceLock::new();
     static FINAL_RE: OnceLock<Regex> = OnceLock::new();
     match word {
-        "static" => STATIC_RE.get_or_init(|| Regex::new(r"\bstatic\b").unwrap()),
-        "final" => FINAL_RE.get_or_init(|| Regex::new(r"\bfinal\b").unwrap()),
+        "static" => STATIC_RE.get_or_init(|| Regex::new(r"(?-u:\b)static(?-u:\b)").unwrap()),
+        "final" => FINAL_RE.get_or_init(|| Regex::new(r"(?-u:\b)final(?-u:\b)").unwrap()),
         _ => unreachable!("word_re only supports static/final"),
     }
 }
@@ -1721,5 +1806,41 @@ fn opt_str(arena: &mut Arena, s: Option<&str>) -> StrRef {
     match s {
         Some(s) => arena.put(s),
         None => NONE_STR,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modifier_words_end_at_ascii_word_characters() {
+        // JavaScript's `\b`: `é` is no word character, `_` and digits are.
+        assert!(word_re("static").is_match("@B(\"éstatic\") final"));
+        assert!(word_re("final").is_match("@B(\"éfinal\")"));
+        assert!(!word_re("static").is_match("_static"));
+        assert!(!word_re("final").is_match("final2"));
+        assert!(word_re("static").is_match("public static final"));
+    }
+
+    #[test]
+    fn simple_names_are_ascii() {
+        assert!(simple_ident_re().is_match("List_2"));
+        assert!(!simple_ident_re().is_match("Café"));
+    }
+
+    #[test]
+    fn capitalize_is_one_utf16_unit_upper_cased() {
+        assert_eq!(capitalize("count"), "Count");
+        assert_eq!(capitalize("ßz"), "SSz");
+        assert_eq!(capitalize("\u{10428}x"), "\u{10428}x");
+        assert_eq!(capitalize(""), "");
+    }
+
+    #[test]
+    fn method_reference_types_allow_javascript_spaces() {
+        assert!(method_ref_type_re().is_match("A\u{FEFF}::g"));
+        assert!(!method_ref_type_re().is_match("A\u{0085}::g"));
+        assert!(method_ref_type_re().is_match("A ::g"));
     }
 }

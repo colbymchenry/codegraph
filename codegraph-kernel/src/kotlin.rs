@@ -34,7 +34,7 @@ use crate::textutil as util;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use tree_sitter::{Node, Parser};
+use crate::tree::{Node, Parser};
 
 const MAX_VALUE_REF_NODES: usize = 20_000;
 
@@ -293,12 +293,10 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(kotlin) failed: {e}"))?;
-    let tree = crate::parse_budget::parse(&mut parser, source)?;
-    if tree.root_node().has_error() {
-        // Includes the PHANTOM errors (complete CSTs with hasError set) and
-        // every fun-interface misparse — trust the flag, wasm is canonical.
-        return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
-    }
+    // Defers a tree with an error (policy `Defer`, crate::tree) on the flag,
+    // which includes the PHANTOM errors (complete CSTs with hasError set) and
+    // every fun-interface misparse.
+    let tree = crate::tree::parse(&mut parser, source, "kotlin")?;
 
     let mut w = Walker {
         src: source,

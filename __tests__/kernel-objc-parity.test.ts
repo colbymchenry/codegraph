@@ -14,9 +14,9 @@
  * types, message sends and their chains, C calls, fn-refs and the hook's
  * file-scope re-scan, docstrings through `implementation_definition`) and
  * torture-objc.h (an Objective-C header), plus CRLF and BOM variants derived
- * in memory (#1329), JS-whitespace docstring edges, and a defer pin, with a
- * React Native bridge module pinning the early stop of a parse sure to hold
- * an error.
+ * in memory (#1329), JS-whitespace docstring edges, and files with parse
+ * errors, which the kernel reads itself (policy `All`; their shapes are in
+ * kernel-error-tree-parity.test.ts), a React Native bridge module among them.
  *
  * Objective-C++: a `.mm` file is read by extractFromSource (the C++ split in
  * objcpp-extractor.ts), its Objective-C part through the kernel. Both `.mm`
@@ -153,11 +153,11 @@ describe.skipIf(!kernelBuilt)('kernel Objective-C extraction parity', () => {
     expect(greet?.docstring).toBe('greet doc line 1\ngreet doc line 2');
   });
 
-  // The routing decision (2026-12-01): the walker is at parity but Objective-C
-  // is not routed by default, because a file with parse errors pays a native
-  // parse before the wasm one and here the two cost the same (kernel/index.ts).
-  // CODEGRAPH_KERNEL_LANGS=objc routes it, and the result is the same.
-  it('is not routed by default; CODEGRAPH_KERNEL_LANGS=objc routes it to the same result', () => {
+  // The routing decision (2026-12-02): Objective-C is routed by default now
+  // that the kernel reads a file with parse errors itself (nothing is parsed
+  // twice). A clean environment takes the kernel, and its result is the
+  // reference's; CODEGRAPH_KERNEL_LANGS=objc routes it by name, the same.
+  it('is routed by default, to the reference\'s result; CODEGRAPH_KERNEL_LANGS=objc the same', () => {
     const kernel = getKernel();
     expect(kernel).not.toBeNull();
     const calls: string[] = [];
@@ -173,15 +173,15 @@ describe.skipIf(!kernelBuilt)('kernel Objective-C extraction parity', () => {
       const reference = canon(extractFromSource('fixtures/torture.m', source, 'objc'));
       expect(reference.nodes.length).toBeGreaterThanOrEqual(70);
 
-      // A clean environment: the reference path, and the kernel is never called.
+      // A clean environment: the kernel, and the reference's result.
       delete process.env.CODEGRAPH_KERNEL;
       delete process.env.CODEGRAPH_KERNEL_LANGS;
-      expect(kernelRoutes('objc')).toBe(false);
+      expect(kernelRoutes('objc')).toBe(true);
       expect(kernelRoutes('c')).toBe(true);
       calls.length = 0;
       expect(canon(extractFromSource('fixtures/torture.m', source, 'objc'))).toEqual(reference);
-      expect(tryKernelExtractRaw('fixtures/torture.m', source, 'objc')).toBeNull();
-      expect(calls).toEqual([]);
+      expect(calls).toEqual(['objc']);
+      expect(tryKernelExtractRaw('fixtures/torture.m', source, 'objc')).not.toBeNull();
 
       // Routed by name: the same file comes back from the kernel, unchanged.
       process.env.CODEGRAPH_KERNEL_LANGS = 'objc';
@@ -279,14 +279,14 @@ describe.skipIf(!kernelBuilt)('kernel Objective-C extraction parity', () => {
     const graphOf = async (kernelOff: boolean): Promise<string[]> => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kernel-objc-index-'));
       for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), text);
-      // Objective-C is not routed by default, so the kernel arm routes it
-      // explicitly; afterEach restores the variable.
+      // Objective-C is routed by default: the kernel arm is the default
+      // environment; afterEach restores the variables.
       if (kernelOff) {
         process.env.CODEGRAPH_KERNEL = '0';
         delete process.env.CODEGRAPH_KERNEL_LANGS;
       } else {
         delete process.env.CODEGRAPH_KERNEL;
-        process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+        delete process.env.CODEGRAPH_KERNEL_LANGS;
       }
       const cg = await CodeGraph.init(dir);
       try {
@@ -316,23 +316,19 @@ describe.skipIf(!kernelBuilt)('kernel Objective-C extraction parity', () => {
     expect(viaKernel.some((l) => / class EngineBridge .* objc$/.test(l))).toBe(true);
   }, 120_000);
 
-  it('files with parse errors defer to the wasm extractor (recovery is encoding-dependent)', () => {
+  it('files with parse errors are read by the kernel, to the reference\'s result', () => {
     // A preprocessor conditional inside an enum body errors in this grammar.
     const broken = 'enum E {\n  A,\n#if X\n  B,\n#endif\n};\n@interface Foo : NSObject\n- (void)bar;\n@end\n';
-    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
-    delete process.env.CODEGRAPH_KERNEL;
-    expect(tryKernelExtract('src/broken.m', broken, 'objc')).toBeNull();
-    process.env.CODEGRAPH_KERNEL = '0';
-    const viaWasm = extractFromSource('src/broken.m', broken, 'objc');
-    delete process.env.CODEGRAPH_KERNEL;
-    expect(viaWasm.nodes.some((n) => n.kind === 'class' && n.name === 'Foo')).toBe(true);
+    const viaKernel = assertParity('src/broken.m', broken, 2);
+    expect(viaKernel.nodes.some((n) => n.kind === 'class' && n.name === 'Foo')).toBe(true);
   });
 
   // objc verification round 1: a deferring file paid a whole native parse
-  // before the wasm one, which made the kernel arm slower on rn/legacy-bridge.
-  // The parse now stops once every version of it is in error. A stop is only
-  // a deferral, so the file's result is the wasm extractor's on both arms.
-  it('a parse sure to hold an error stops early and defers (React Native bridge module)', () => {
+  // before the wasm one, which made the kernel arm slower on rn/legacy-bridge,
+  // and the parse was made to stop once every version of it is in error. Now
+  // (policy `All`) that UTF-8 parse only says the tree has an error, and the
+  // file is read from its UTF-16 tree, the reference's: no deferral.
+  it('a file whose parse is sure to hold an error is read, not deferred (React Native bridge module)', () => {
     const kernel = getKernel();
     expect(kernel).not.toBeNull();
     const deferral = (filePath: string, source: string): string => {
@@ -368,24 +364,24 @@ describe.skipIf(!kernelBuilt)('kernel Objective-C extraction parity', () => {
       '@end',
       '',
     ].join('\n');
-    expect(deferral('ios/Bridge.m', bridge)).toMatch(/^defer: parse in error/);
-    expect(deferral('ios/Bridge.m', bridge.replace(/\n/g, '\r\n'))).toMatch(/^defer: parse in error/);
+    expect(deferral('ios/Bridge.m', bridge)).toBe('no deferral');
+    expect(deferral('ios/Bridge.m', bridge.replace(/\n/g, '\r\n'))).toBe('no deferral');
     // A missing `;` is recovered by a version that is not in error, so that
-    // parse runs to the end and defers on the finished tree, as before.
+    // parse runs to the end; the file is read from its UTF-16 tree all the same.
     const missingSemicolon = '@implementation A\n- (void)m { [self n] }\n@end\n';
-    expect(deferral('src/missing.m', missingSemicolon)).toMatch(/^defer: parse tree contains errors/);
+    expect(deferral('src/missing.m', missingSemicolon)).toBe('no deferral');
     for (const [name, source] of [['ios/Bridge.m', bridge], ['src/missing.m', missingSemicolon]]) {
       process.env.CODEGRAPH_KERNEL_LANGS = 'all';
       delete process.env.CODEGRAPH_KERNEL;
-      expect(tryKernelExtract(name!, source!, 'objc')).toBeNull();
+      expect(tryKernelExtract(name!, source!, 'objc')).not.toBeNull();
       const viaEngine = extractFromSource(name!, source!, 'objc');
       process.env.CODEGRAPH_KERNEL = '0';
       const viaWasm = extractFromSource(name!, source!, 'objc');
       delete process.env.CODEGRAPH_KERNEL;
       expect(canon(viaEngine), name).toEqual(canon(viaWasm));
     }
-    // The stop is never taken on a clean file (torture.m is clean once its
-    // preParse has run, which tryKernelExtract applies).
+    // A clean file is read too (torture.m is clean once its preParse has
+    // run, which tryKernelExtract applies).
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
     expect(tryKernelExtract('fixtures/torture.m', read('torture.m'), 'objc')).not.toBeNull();

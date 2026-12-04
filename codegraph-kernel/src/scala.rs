@@ -37,7 +37,7 @@ use crate::textutil as util;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use tree_sitter::{Node, Parser};
+use crate::tree::{Node, Parser};
 
 const MAX_VALUE_REF_NODES: usize = 20_000;
 
@@ -174,12 +174,10 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(scala) failed: {e}"))?;
-    let tree = crate::parse_budget::parse(&mut parser, source)?;
-    if tree.root_node().has_error() {
-        // Includes scala-3 PHANTOMS (flag-true, zero ERROR nodes) — the flag
-        // is the policy, never node-scanning.
-        return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
-    }
+    // Defers a tree with an error (policy `Defer`, crate::tree) on the flag,
+    // which includes scala-3 PHANTOMS (flag-true, zero ERROR nodes): the flag
+    // is the test, never node-scanning.
+    let tree = crate::tree::parse(&mut parser, source, "scala")?;
 
     let mut w = Walker {
         src: source,

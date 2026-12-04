@@ -1,0 +1,19 @@
+// Ünïcödé, 漢字 and an astral 😀 in a broken script.
+component extends="bäse.Sérvice" implements="Ïone,Ítwo" {
+
+	/** Dökümantasyon 😀 */
+	function grüße( 名前 ) {
+		var s = "é😀";
+		return helper( 名前 ).run( ;
+	}
+
+	// 这是一行中文
+	function méthode() {
+		variables.sérvice.save( "ü😀" );
+		createObject( "component", "models.Ünïcode" ).init( ;
+		new models.Café( 1 );
+		include "vïews/😀.cfm";
+	}
+
+	function after😀() { last( 漢 ) ) ; }
+}

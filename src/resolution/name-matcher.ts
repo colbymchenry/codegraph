@@ -12191,8 +12191,8 @@ function rustLibModule(crateDir: string, context: ResolutionContext): RustModule
  * glob's view of `m` from outside it: only a module `m` declares `pub`, or
  * passes on with a `pub use`.
  */
-function rustSubmodule(m: RustModule, name: string, context: ResolutionContext, depth = 0, publicOnly = false): RustModule | null {
-  if (m.choices) return rustCfgChoice(m.choices.map((c) => rustSubmodule(c, name, context, depth, publicOnly)).filter((c) => c !== null));
+function rustSubmodule(m: RustModule, name: string, context: ResolutionContext, depth = 0, publicOnly = false, walk?: RustWalk): RustModule | null {
+  if (m.choices) return rustCfgChoice(m.choices.map((c) => rustSubmodule(c, name, context, depth, publicOnly, walk)).filter((c) => c !== null));
   const dir = rustJoin(m.dir, name);
   const layout = rustUsesOf(m.file, context);
   // A `mod name;` without `pub` keeps the name to `m` and the modules in it.
@@ -12214,12 +12214,47 @@ function rustSubmodule(m: RustModule, name: string, context: ResolutionContext, 
     if (context.fileExists(file)) return { file, dir, block: null, root: false };
   }
   if (depth >= 8) return null;
-  for (const p of layout.paths.get(name) ?? []) {
+  const paths = layout.paths.get(name);
+  if (!paths) return null;
+  // Only here can a lookup lead back to itself, so only here is it kept (RustWalk).
+  let table = walk;
+  let key: string | null | undefined;
+  let found: RustModule | null = null;
+  for (const p of paths) {
     if (p.scope || (publicOnly && !p.pub) || rustBlockAt(layout.blocks, p.at) !== m.block) continue;
-    const passed = rustWalkModules(p.segs, m, context, depth + 1);
-    if (passed !== null && passed !== 'outside') return passed;
+    if (key === undefined) {
+      table ??= new Map();
+      key = depth > 0 ? `s\0${rustWalkKey(m)}\0${name}\0${depth}\0${publicOnly ? 1 : 0}` : null;
+      const hit = key === null ? undefined : table.get(key);
+      if (hit !== undefined) return hit;
+    }
+    const passed = rustWalkModules(p.segs, m, context, depth + 1, true, table);
+    if (passed !== null && passed !== 'outside') {
+      found = passed;
+      break;
+    }
   }
-  return null;
+  if (key) table!.set(key, found);
+  return found;
+}
+
+/**
+ * The lookups one walk of a `use` path has made that can lead back to
+ * themselves, by module, name and depth (rustWalkKey): the `use`s that pass a
+ * name on (rustSubmodule) and the globs a walk looks a first segment up in
+ * (rustGlobbedSubmodule). Each answers the same whenever it is asked again, so
+ * it is made once. A path that starts with the name it brings in — rustfmt's
+ * import tests write `use a::{d, e, b, a, f};`, `use g::a;`, `use h::{a};` —
+ * looks itself up through every such `use` at every depth down to the cut, and
+ * without this the walk was those `use`s to the eighth power. Made only when a
+ * walk reaches such a lookup; one at depth 0 is asked once a segment of the
+ * path, so it is not kept.
+ */
+type RustWalk = Map<string, RustModule | null>;
+
+/** A module, not a choice of cfg alternatives, as a key of the walk's lookups: everything a lookup in it reads of it. */
+function rustWalkKey(m: RustModule): string {
+  return `${m.file}\0${m.dir}\0${m.block?.open ?? -1}\0${m.root ? 1 : 0}\0${m.alt ?? ''}`;
 }
 
 /**
@@ -12238,9 +12273,11 @@ function rustGlobbedSubmodule(
   depth: number,
   publicOnly: boolean,
   seen: Set<string>,
+  walk?: RustWalk,
+  first = false,
 ): RustModule | null {
   if (m.choices) {
-    return rustCfgChoice(m.choices.map((c) => rustGlobbedSubmodule(c, name, context, depth, publicOnly, seen)).filter((c) => c !== null));
+    return rustCfgChoice(m.choices.map((c) => rustGlobbedSubmodule(c, name, context, depth, publicOnly, seen, walk)).filter((c) => c !== null));
   }
   if (depth >= 8) return null;
   const layout = rustUsesOf(m.file, context);
@@ -12248,17 +12285,29 @@ function rustGlobbedSubmodule(
   const key = `${m.file}\0${m.block?.open ?? -1}\0${name}\0${publicOnly ? 1 : 0}`;
   if (seen.has(key)) return null;
   seen.add(key);
+  // The lookup a walk starts with a set of its own (`first`) answers the same
+  // each time it is asked: below depth 0 it is kept (RustWalk).
+  let table = walk;
+  let kept: string | null | undefined;
+  let found: RustModule | null = null;
   for (const g of layout.globPaths) {
     if (g.scope || (publicOnly && !g.pub) || rustBlockAt(layout.blocks, g.at) !== m.block) continue;
-    const globbed = rustWalkModules(g.segs, m, context, depth + 1, false);
+    if (kept === undefined) {
+      table ??= new Map();
+      kept = first && depth > 0 ? `g\0${rustWalkKey(m)}\0${name}\0${depth}` : null;
+      const hit = kept === null ? undefined : table.get(kept);
+      if (hit !== undefined) return hit;
+    }
+    const globbed = rustWalkModules(g.segs, m, context, depth + 1, false, table);
     if (globbed === null || globbed === 'outside') continue;
     // What a glob brings in is what its module lets `m` see: all of it from inside.
     const outside = !rustModuleWithin(m, globbed, context);
-    const found = rustSubmodule(globbed, name, context, depth + 1, outside) ??
-      rustGlobbedSubmodule(globbed, name, context, depth + 1, outside, seen);
-    if (found) return found;
+    found = rustSubmodule(globbed, name, context, depth + 1, outside, table) ??
+      rustGlobbedSubmodule(globbed, name, context, depth + 1, outside, seen, table);
+    if (found) break;
   }
-  return null;
+  if (kept) table!.set(kept, found);
+  return found;
 }
 
 /** One module for the cfg alternatives `mods`; null for none. */
@@ -12295,7 +12344,14 @@ function rustSuperModule(m: RustModule, context: ResolutionContext): RustModule 
  * finds no module the project holds. Without `globs`, a first segment that
  * only a glob of `from` brings in is none.
  */
-function rustWalkModules(segs: readonly string[], from: RustModule, context: ResolutionContext, depth = 0, globs = true): RustModule | 'outside' | null {
+function rustWalkModules(
+  segs: readonly string[],
+  from: RustModule,
+  context: ResolutionContext,
+  depth = 0,
+  globs = true,
+  walk?: RustWalk,
+): RustModule | 'outside' | null {
   const [first, ...rest] = segs;
   if (first === undefined) return from;
   let at: RustModule | null;
@@ -12304,9 +12360,9 @@ function rustWalkModules(segs: readonly string[], from: RustModule, context: Res
   else if (first === 'super') at = rustSuperModule(from, context);
   else if (RUST_STD_ROOTS.has(first)) return 'outside';
   else {
-    at = rustSubmodule(from, first, context, depth);
+    at = rustSubmodule(from, first, context, depth, false, walk);
     // One a glob of `from` brings in: `gzip::write()` under `use super::*` (#3253).
-    if (at === null && globs) at = rustGlobbedSubmodule(from, first, context, depth, false, new Set());
+    if (at === null && globs) at = rustGlobbedSubmodule(from, first, context, depth, false, new Set(), walk, true);
     if (at === null) {
       const graph = rustCrateGraph(context);
       const own = rustCrateDirOf(from.file, graph);
@@ -12318,7 +12374,7 @@ function rustWalkModules(segs: readonly string[], from: RustModule, context: Res
   }
   for (const seg of rest) {
     if (at === null) return null;
-    at = seg === 'self' ? at : seg === 'super' ? rustSuperModule(at, context) : rustSubmodule(at, seg, context, depth);
+    at = seg === 'self' ? at : seg === 'super' ? rustSuperModule(at, context) : rustSubmodule(at, seg, context, depth, false, walk);
   }
   return at;
 }

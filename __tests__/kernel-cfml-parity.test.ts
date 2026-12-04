@@ -17,10 +17,12 @@
  * - the engine path (extractFromSource) of every CFML fixture, kernel arm
  *   against kernel off, with the kernel calls counted so a kernel that defers
  *   every part cannot pass;
- * - the defer pin, the one-slot defer memo across the parts of one file, the
- *   parse worker's fast path stepping aside for `.cfs`, the routing (not by
- *   default, the same result when opted in), and an indexed project (the
- *   worker path);
+ * - a part with a parse error read by the kernel (it deferred before), the
+ *   one-slot defer memo across the parts of one file (under policy Defer), the
+ *   parse worker's fast path stepping aside for `.cfs`, the routing (by
+ *   default, to the reference's result; CODEGRAPH_KERNEL=0 sends every part to
+ *   the reference), and an indexed project on the default route (the worker
+ *   path);
  * - the two faults the grammar fix closed (docs/grammars/tree-sitter-cfml.md),
  *   on the kernel arm: a `queryExecute` with no double quote after it, which
  *   never finished parsing, and a `<cfquery>` body holding a CFML tag, which
@@ -28,8 +30,10 @@
  *   process under a deadline: a regression is a native parse that never
  *   returns or an abort, neither of which this worker could survive.
  *
- * cfscript and cfquery are not routed by default (src/extraction/kernel/
- * index.ts says why), so every case routes them by name. The full-repo sweeps
+ * cfscript and cfquery are routed by default (2026-12-02: src/extraction/
+ * kernel/index.ts). The routing pin and the indexed project take the default
+ * route; the other cases still name both languages, so they reach the kernel
+ * whatever the default set holds. The full-repo sweeps
  * live in scripts/kernel-parity.mjs (fw1 / coldbox / Preside / cfwheels /
  * farcry for the §5 gate). Skips when no kernel binary is staged;
  * CODEGRAPH_KERNEL_EXPECT=1 turns that into a failure (kernel-scaffold).
@@ -75,7 +79,10 @@ function canon(result: ExtractionResult): { nodes: string[]; edges: string[]; re
 const ENV_KEYS = ['CODEGRAPH_KERNEL', 'CODEGRAPH_KERNEL_LANGS'] as const;
 let savedEnv: Record<string, string | undefined>;
 
-/** Not routed by default: every case that wants the kernel names both languages. */
+/**
+ * Routed by name, for the cases that are about the walker rather than the
+ * routing: they reach the kernel whatever the default set holds.
+ */
 const OPT_IN = 'cfscript,cfquery';
 
 /**
@@ -354,13 +361,14 @@ describe.skipIf(!kernelBuilt)('kernel CFML (cfscript / cfquery) extraction parit
   it('a tag-based file sends its <cfscript> bodies, tag expressions and <cfquery> bodies to the kernel', () => {
     const { result, calls } = assertEngineParity('fixtures/torture-tags.cfc', read('torture-tags.cfc'));
     // Three <cfscript> bodies (one broken), two <cfquery> bodies (one broken),
-    // the tag expressions once.
+    // the tag expressions once. The broken ones are read by the kernel too
+    // (policy All: it reads a tree with an error itself); they deferred before.
     expect(calls.map((c) => `${c.language}${c.deferred ? ' deferred' : ''}`)).toEqual([
       'cfscript',
       'cfquery',
       'cfscript',
-      'cfscript deferred',
-      'cfquery deferred',
+      'cfscript',
+      'cfquery',
       'cfscript',
     ]);
     // The stitched result: a component-level <cfscript> function is a method
@@ -376,21 +384,27 @@ describe.skipIf(!kernelBuilt)('kernel CFML (cfscript / cfquery) extraction parit
     expect(result.errors.map((e) => e.code)).toContain('partial_parse');
   });
 
-  it('files with parse errors defer to the wasm extractor; the engine path is unchanged', () => {
+  it('files with parse errors are read by the kernel (they deferred before): the reference result, part and engine path', () => {
     const broken = 'component {\n  function a() { var x = ; }\n  function b() { ok(); }\n}\n';
     process.env.CODEGRAPH_KERNEL_LANGS = OPT_IN;
     delete process.env.CODEGRAPH_KERNEL;
-    // (Another path: the one-slot defer memo would answer the engine's call.)
-    expect(tryKernelExtract('src/Direct.cfc', broken, 'cfscript')).toBeNull();
+    // The part, kernel against the reference (it was null: a deferral).
+    expect(assertPartParity('src/Direct.cfc', broken, 'cfscript', 3)).not.toBeNull();
     const { result, calls } = assertEngineParity('src/Broken.cfc', broken);
-    expect(calls).toEqual([{ language: 'cfscript', deferred: true }]);
+    expect(calls).toEqual([{ language: 'cfscript', deferred: false }]);
     expect(result.nodes.some((n) => n.kind === 'class' && n.name === 'Broken')).toBe(true);
   });
+
+  /** The kernel with its test-support exports (kernel-error-trees.md). */
+  const debugKernel = () => getKernel() as unknown as { debugSetErrorTreePolicy(language: string, policy?: string): string };
 
   it("one file's parts: a deferred part does not keep the next one from the kernel", () => {
     // Two <cfscript> bodies, the first broken. The one-slot defer memo is keyed
     // by path, text and language: the second body (another text) still goes
     // to the kernel; a third identical to the broken one is not sent again.
+    // A broken body defers only under policy Defer now, set on this thread
+    // for this case (the memo is what it pins); under the shipped policy, All,
+    // the kernel reads all three, below.
     const source = [
       '<cfcomponent>',
       '<cfscript>var x = ;</cfscript>',
@@ -399,9 +413,22 @@ describe.skipIf(!kernelBuilt)('kernel CFML (cfscript / cfquery) extraction parit
       '</cfcomponent>',
       '',
     ].join('\n');
-    const { result, calls } = assertEngineParity('src/Parts.cfc', source);
+    expect(debugKernel().debugSetErrorTreePolicy('cfscript', 'defer')).toBe('defer');
+    try {
+      const { result, calls } = assertEngineParity('src/Parts.cfc', source);
+      expect(calls).toEqual([
+        { language: 'cfscript', deferred: true },
+        { language: 'cfscript', deferred: false },
+      ]);
+      expect(result.nodes.find((n) => n.name === 'good')?.kind).toBe('method');
+    } finally {
+      expect(debugKernel().debugSetErrorTreePolicy('cfscript')).toBe('all');
+    }
+    // (Another path: the memo still holds the broken body under the first.)
+    const { result, calls } = assertEngineParity('src/PartsAll.cfc', source);
     expect(calls).toEqual([
-      { language: 'cfscript', deferred: true },
+      { language: 'cfscript', deferred: false },
+      { language: 'cfscript', deferred: false },
       { language: 'cfscript', deferred: false },
     ]);
     expect(result.nodes.find((n) => n.name === 'good')?.kind).toBe('method');
@@ -420,40 +447,71 @@ describe.skipIf(!kernelBuilt)('kernel CFML (cfscript / cfquery) extraction parit
     expect(kernelRoutes('cfml' as never)).toBe(false);
   });
 
-  // The routing decision (2026-12-01): the walker is at parity but cfscript
-  // and cfquery are not routed by default, because a part with parse errors
-  // pays a native parse before the wasm one, and on some real repositories
-  // that costs more than the walk saves (kernel/index.ts has the numbers).
-  // CODEGRAPH_KERNEL_LANGS=cfscript,cfquery routes them, to the same result.
-  it('is not routed by default; CODEGRAPH_KERNEL_LANGS=cfscript,cfquery routes it to the same result', () => {
-    for (const name of ['torture-template.cfm', 'torture.cfs']) {
+  // The routing decision (2026-12-02): cfscript and cfquery are routed by
+  // default, the native engine being the default and not the TypeScript one
+  // (kernel/index.ts). With no variable set the parts go to the kernel and the
+  // result is the reference's; CODEGRAPH_KERNEL=0 still sends every part to
+  // the reference, even with CODEGRAPH_KERNEL_LANGS=all; routing them by name
+  // is the same as the default.
+  it('is routed by default: the default route gives the reference result, and CODEGRAPH_KERNEL=0 is the reference', () => {
+    const languagesCalled: Record<string, string[]> = {};
+    // A tag file with a <cfscript> body and a <cfquery> body, a bare-script
+    // `.cfs`, a bare-script `.cfc`, and a tag-based component (three
+    // <cfscript> bodies and two <cfquery> bodies, one of each broken).
+    for (const name of ['torture-template.cfm', 'torture.cfs', 'torture.cfc', 'torture-tags.cfc']) {
       const source = read(name);
       countingKernelCalls((calls) => {
+        // The kill switch: the reference path, and the kernel is never called.
         process.env.CODEGRAPH_KERNEL = '0';
-        const reference = canon(extractFromSource(`fixtures/${name}`, source));
-        expect(reference.nodes.length).toBeGreaterThan(1);
-
-        // A clean environment: the reference path, and the kernel is never called.
-        delete process.env.CODEGRAPH_KERNEL;
         delete process.env.CODEGRAPH_KERNEL_LANGS;
         expect(kernelRoutes('cfscript')).toBe(false);
         expect(kernelRoutes('cfquery')).toBe(false);
-        expect(kernelRoutes('java')).toBe(true);
         calls.length = 0;
+        const reference = canon(extractFromSource(`fixtures/${name}`, source));
+        expect(reference.nodes.length).toBeGreaterThan(1);
+        // ... with every language named as well.
+        process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+        expect(kernelRoutes('cfscript')).toBe(false);
         expect(canon(extractFromSource(`fixtures/${name}`, source)), name).toEqual(reference);
+        expect(tryKernelExtract(`fixtures/${name}`, source, 'cfscript')).toBeNull();
         expect(tryKernelExtractRaw(`fixtures/${name}`, source, 'cfscript')).toBeNull();
-        expect(calls).toEqual([]);
+        expect(calls, `${name}: no kernel call with CODEGRAPH_KERNEL=0`).toEqual([]);
 
-        // Routed by name: the parts go to the kernel and the result is the same.
-        process.env.CODEGRAPH_KERNEL_LANGS = OPT_IN;
+        // A clean environment: the parts go to the kernel, and the result is the reference's.
+        delete process.env.CODEGRAPH_KERNEL;
+        delete process.env.CODEGRAPH_KERNEL_LANGS;
         expect(kernelRoutes('cfscript')).toBe(true);
         expect(kernelRoutes('cfquery')).toBe(true);
+        expect(kernelRoutes('java')).toBe(true);
+        // The tag walk stays the CFML extractor's own.
+        expect(kernelRoutes('cfml' as never)).toBe(false);
         calls.length = 0;
         expect(canon(extractFromSource(`fixtures/${name}`, source)), name).toEqual(reference);
         expect(calls.length, name).toBeGreaterThan(0);
         expect(calls.some((c) => !c.deferred), name).toBe(true);
+        const byDefault = calls.map((c) => `${c.language}${c.deferred ? ' deferred' : ''}`);
+        languagesCalled[name] = [...new Set(calls.map((c) => c.language))].sort();
+
+        // Routed by name: the same parts read by the kernel, the same result.
+        // (The one-slot defer memo still holds the last part that deferred, so
+        // that one is not sent again.)
+        process.env.CODEGRAPH_KERNEL_LANGS = OPT_IN;
+        calls.length = 0;
+        expect(canon(extractFromSource(`fixtures/${name}`, source)), name).toEqual(reference);
+        const readParts = (list: string[]) => list.filter((c) => !c.endsWith(' deferred'));
+        expect(readParts(calls.map((c) => `${c.language}${c.deferred ? ' deferred' : ''}`)), name).toEqual(readParts(byDefault));
       });
     }
+    // Each kind of part reaches the kernel on the default route.
+    expect(languagesCalled['torture-template.cfm']).toEqual(['cfquery', 'cfscript']);
+    expect(languagesCalled['torture-tags.cfc']).toEqual(['cfquery', 'cfscript']);
+    expect(languagesCalled['torture.cfs']).toEqual(['cfscript']);
+    expect(languagesCalled['torture.cfc']).toEqual(['cfscript']);
+    // The raw entry point takes a bare script by default too (the parse
+    // worker still hands a `.cfs` file to extractFromSource, above).
+    delete process.env.CODEGRAPH_KERNEL;
+    delete process.env.CODEGRAPH_KERNEL_LANGS;
+    expect(tryKernelExtractRaw('fixtures/torture.cfs', read('torture.cfs'), 'cfscript')).not.toBeNull();
   });
 
   describe('the grammar faults fixed in the scanners, on the kernel arm (child process)', () => {
@@ -549,7 +607,7 @@ const canon = (r) => JSON.stringify({ nodes: r.nodes.map(sorted), edges: r.edges
       }
     }, DEADLINE_MS + 10_000);
 
-    it('the unterminated forms: the kernel defers each, and the result is the reference one', () => {
+    it('the unterminated forms: the kernel reads each (it deferred each before), and the result is the reference one', () => {
       const out = bothArmsInChild({
         'dq.cfs': 'x = queryExecute( "SELECT 1 );',
         'sq.cfs': "x = queryExecute( 'SELECT 1 );",
@@ -559,10 +617,12 @@ const canon = (r) => JSON.stringify({ nodes: r.nodes.map(sorted), edges: r.edges
         'svc.cfc': component('\t\treturn queryExecute( "SELECT 1 );'),
         'page.cfm': '<cfoutput>#before()#</cfoutput>\n<cfscript>\n\tqueryExecute( "x\n</cfscript>\n<cfset z = after()>\n',
       });
-      for (const [file, arms] of Object.entries(out)) expect(arms.deferred, file).toBeGreaterThan(0);
+      // Each is a tree with an error, which the kernel reads itself (policy All).
+      for (const [file, arms] of Object.entries(out)) expect(arms.deferred, file).toBe(0);
       // The tag grammar cannot close that <cfscript> block (an unterminated string, read by the
       // tag grammar since 0.26.38): it is blanked and parsed again, so its body still reaches the
-      // script grammar (and defers) and the tag expressions after it are read.
+      // script grammar (a tree with an error, read by the kernel) and the tag expressions after
+      // it are read.
       expect(refNames(out['page.cfm']!)).toEqual(['before', 'after']);
     }, DEADLINE_MS + 10_000);
 
@@ -580,7 +640,8 @@ const canon = (r) => JSON.stringify({ nodes: r.nodes.map(sorted), edges: r.edges
         const errors = (JSON.parse(arms.reference) as { errors: string[] }).errors.map((e) => JSON.parse(e) as { code: string });
         expect(errors.map((e) => e.code), file).toContain('partial_parse');
       }
-      for (const file of ['dq.cfm', 'crlf.cfm', 'query-after.cfm', 'two.cfm', 'Svc.cfc']) expect(out[file]!.deferred, file).toBeGreaterThan(0);
+      // Their bodies are trees with errors, read by the kernel (they deferred before).
+      for (const file of ['dq.cfm', 'crlf.cfm', 'query-after.cfm', 'two.cfm', 'Svc.cfc']) expect(out[file]!.deferred, file).toBe(0);
       expect(refNames(out['dq.cfm']!)).toEqual(['before', 'after']);
       expect(refNames(out['query-after.cfm']!)).toEqual(['getId', 'before']);
       expect(refNames(out['two.cfm']!)).toEqual(['before', 'middle', 'after']);
@@ -600,7 +661,8 @@ const canon = (r) => JSON.stringify({ nodes: r.nodes.map(sorted), edges: r.edges
       for (const [file, arms] of Object.entries(out)) {
         const errors = (JSON.parse(arms.reference) as { errors: string[] }).errors.map((e) => JSON.parse(e) as { code: string });
         expect(errors.map((e) => e.code), file).toContain('partial_parse');
-        expect(arms.deferred, file).toBeGreaterThan(0);
+        // The broken bodies are read by the kernel (they deferred before).
+        expect(arms.deferred, file).toBe(0);
       }
       expect(refNames(out['prose.cfm']!)).toEqual(['deep', 'middle', 'after']);
       expect(refNames(out['Fn.cfc']!)).toEqual(['third', 'other']);
@@ -633,8 +695,9 @@ const canon = (r) => JSON.stringify({ nodes: r.nodes.map(sorted), edges: r.edges
         'e4.cfm': '<cfquery name="a">\n  SELECT "<cfquery>"\n</cfquery>\n',
       });
       for (const name of Object.keys(TAGS)) {
-        // The query part defers to the wasm extractor; the tag expression after it is the kernel's.
-        expect(out[`${name}.cfm`]!.deferred, name).toBeGreaterThan(0);
+        // The query part (a tree with an error) and the tag expression after it are both the
+        // kernel's; the query part deferred to the wasm extractor before.
+        expect(out[`${name}.cfm`]!.deferred, name).toBe(0);
         expect(out[`${name}.cfm`]!.calls, name).toBeGreaterThan(out[`${name}.cfm`]!.deferred);
         expect(refNames(out[`${name}.cfm`]!), name).toContain('other');
       }
@@ -680,18 +743,15 @@ const canon = (r) => JSON.stringify({ nodes: r.nodes.map(sorted), edges: r.edges
     }, DEADLINE_MS + 10_000);
   });
 
-  it('an indexed project holds the same CFML graph on both arms (the worker path)', async () => {
+  it('an indexed project holds the same CFML graph on both arms (the worker path, the default route)', async () => {
     const files: Record<string, string> = Object.fromEntries(CFML_FIXTURES.map((n) => [n, read(n)]));
     const graphOf = async (kernelOff: boolean): Promise<string[]> => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kernel-cfml-index-'));
       for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), text);
-      if (kernelOff) {
-        process.env.CODEGRAPH_KERNEL = '0';
-        delete process.env.CODEGRAPH_KERNEL_LANGS;
-      } else {
-        delete process.env.CODEGRAPH_KERNEL;
-        process.env.CODEGRAPH_KERNEL_LANGS = OPT_IN;
-      }
+      // The kernel arm is the environment a user has: no variable set.
+      delete process.env.CODEGRAPH_KERNEL_LANGS;
+      if (kernelOff) process.env.CODEGRAPH_KERNEL = '0';
+      else delete process.env.CODEGRAPH_KERNEL;
       const cg = await CodeGraph.init(dir);
       try {
         await cg.indexAll();

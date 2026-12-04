@@ -22,7 +22,11 @@
 //! (export set, last function) in module state that outlives the file — the
 //! walker computes them per call, which equals the reference's first
 //! extraction of a path (checklist Q1).
-//! Positions in UTF-16 code units. Files with parse errors defer to wasm.
+//! Positions in UTF-16 code units. A file whose tree has an error is read
+//! from the reference's own (UTF-16) tree (`tree::parse`, policy `All`;
+//! docs/design/kernel-error-trees.md): what that needed is the parse warning
+//! of a file with no symbol, and the body walker leaving a `record_decl`
+//! unwalked, as the reference's `extractStruct` does.
 
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
@@ -31,7 +35,7 @@ use crate::buffers::{
 use crate::ids;
 use crate::textutil as util;
 use std::collections::{HashMap, HashSet};
-use tree_sitter::{Node, Parser};
+use crate::tree::{Node, Parser};
 
 /// ERLANG_PREDEFINED_MACROS (tree-sitter.ts:100).
 fn is_predefined_macro(name: &str) -> bool {
@@ -186,11 +190,8 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(erlang) failed: {e}"))?;
-    let tree = crate::parse_budget::parse(&mut parser, source)?;
+    let tree = crate::tree::parse(&mut parser, source, "erlang")?;
     let root = tree.root_node();
-    if root.has_error() {
-        return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
-    }
 
     let forms: Vec<Node> = {
         let mut cursor = root.walk();
@@ -267,8 +268,17 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     }
     w.stack.pop();
 
+    // TreeSitterExtractor.extract: a tree with an error that gave no symbol
+    // carries the reference's parse warning. Every node but the file node is
+    // a symbol (the module's namespace and an import too); Erlang has no
+    // re-export imports to discount.
+    let errors = if tree.root_node().has_error() && w.tables.node_count <= 1 {
+        w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else {
+        NONE_STR
+    };
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
+    let meta = build_meta(&w.tables, w.arena.len(), errors, duration_ms);
     Ok(EmitOut {
         meta,
         nodes: w.tables.nodes,
@@ -828,14 +838,25 @@ impl<'t> Walker<'t> {
     }
 
     // --- visitFunctionBody (tree-sitter.ts:8252-8577) for Erlang -----------
-    // callTypes → extractCall, then every named child; nothing else in the
-    // body walker applies to an Erlang kind (fun_decl/record_decl cannot
-    // occur inside a clause or a macro replacement).
+    // callTypes → extractCall, then every named child. Two more branches
+    // reach an Erlang kind, and only a tree with an error puts one in a
+    // clause or a macro replacement: a `fun_decl` (functionTypes) has no
+    // name to the generic `extractName` (no `name` field of its own and no
+    // identifier-like child kind in this grammar: `<anonymous>`), so the
+    // reference walks its children like any node's; a `record_decl`
+    // (structTypes) goes to `extractStruct`, which makes nothing of a
+    // declaration without a `body` field and RETURNS, so its subtree is not
+    // walked. No text found reaches either (`-record(r, {…})` in a clause
+    // parses as a negated call of `record`, and error recovery was never
+    // seen to nest a whole form in a clause): kept as the reference's text.
 
     fn visit_body(&mut self, node: Node<'t>, parent: Option<Node<'t>>) {
         stack_guard!();
-        if is_call_type(node.kind()) {
+        let kind = node.kind();
+        if is_call_type(kind) {
             self.extract_call(node, parent);
+        } else if kind == "record_decl" {
+            return;
         }
         for child in Self::named_children(node) {
             self.visit_body(child, Some(node));

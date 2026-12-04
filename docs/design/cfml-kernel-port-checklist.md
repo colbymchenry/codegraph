@@ -7,11 +7,13 @@ tag-based walk itself (the `cfml` grammar and `CfmlExtractor`'s own code) is
 OUT of scope and unchanged: it is a template-format extractor and moves with
 Svelte, Vue, Astro, Liquid and Razor in a later milestone.
 
-**Not routed by default** (fix round, 2026-12-01): the walker is at parity and in
-the kernel, but `cfscript` and `cfquery` are not in `DEFAULT_ROUTED` (two of eight
-repositories the review measured extract slower than the reference; Results,
-"Speed and routing"). The native grammars are vendored C built from the patched
-scanners (Grammar provenance, route B).
+**Routed by default** (2026-12-02): `cfscript` and `cfquery` are in `DEFAULT_ROUTED`
+by the maintainer's decision (the native engine is the default, not the TypeScript
+one). They were left out at first (fix round, 2026-12-01: two of eight repositories
+the review measured extracted slower than the reference; Results, "Speed and
+routing"); the flip and its measurements are in Results, "Routed by default". The
+native grammars are vendored C built from the patched scanners (Grammar provenance,
+route B).
 
 The reference is `TreeSitterExtractor` (src/extraction/tree-sitter.ts) with
 `languages/cfscript.ts` and `languages/cfquery.ts`. Anchors are line numbers of
@@ -277,10 +279,15 @@ Checked on the vendored build:
    body, class body and walked initializer gets one cursor of its own (one per
    symbol, never per node). Only the rare JS-store paths (RTK handlers) fall
    back to the shared `docstring::preceding_docstring` tree walk.
-4. **A decorator as a preceding sibling cannot occur** in this grammar
+4. **A decorator as a preceding sibling occurs only in a tree with an error**
    (`decorator` appears only as a field of `method_definition` /
-   `field_definition`). The walker defers the file if it ever meets one, so the
-   preceding-sibling decorator loop of extractDecoratorsFor needs no port.
+   `field_definition`; error recovery can leave `@a function f() {}` as a
+   decorator before the declaration, in an `ERROR`). The walker deferred such a
+   file until it read trees with errors (2026-12-03,
+   `docs/design/kernel-error-trees.md`); it now carries the run of decorators
+   before each child through the child scan, as it carries the comment run, and
+   ports the preceding-sibling loop of extractDecoratorsFor (nearest first,
+   after the declaration's own).
 
 ## The gate table — every language set and `this.language ===` test
 
@@ -536,6 +543,42 @@ The v0.26.29 incidence, as the port measured it:
 
 ## Results (gates on the final tree)
 
+### Routed by default (2026-12-02, macOS, Apple silicon)
+
+`cfscript` and `cfquery` joined `DEFAULT_ROUTED` by the maintainer's decision: the native engine
+is the default, not the TypeScript one. A routing change only: no walker, grammar, wasm or
+extraction-version change. Base for every comparison: a build of main `9a536020` (CFML not routed).
+
+**The default route** (no `CODEGRAPH_KERNEL_LANGS`): every CFML file through `extractFromSource`
+by default and with `CODEGRAPH_KERNEL=0`, compared in emission order, full objects, the kernel's
+calls counted: 0 differences, 0 kernel failures, 0 timeouts. Parts the kernel read / deferred:
+fw1 283/3, coldbox-platform 708/2, Lucee 4,814/39, ContentBox 723/2, farcrycore 1,628/7 (cfquery
+769/3), commandbox 479/1, Preside-CMS 2,496/1, cfwheels 2,444/13, TestBox 211/0, qb 156/0,
+MasaCMS 3,018/6, the test fixtures 6/0. Every deferral is a part whose tree has an error.
+`kernel-parity.mjs` (which routes `all` itself): 0 differences on all eleven.
+
+**Graphs** (`compare-graphs.mjs <base dist> dist`, default environment, the new build routing
+CFML and the base not): the eleven repositories and `__tests__/fixtures`, 12 the same; the 26
+repositories of the error-tree set (every other kernel language), 26 the same.
+
+**Speed** (whole-repository extraction of every CFML file, the new build's default against the
+base build's, one process per arm per round, arms alternated, median of 7): fw1 136 / 74 ms
+(1.84×), coldbox-platform 633 / 348 (1.82×), Lucee 2,339 / 1,422 (1.65×), ContentBox 608 / 385
+(1.58×), farcrycore 1,379 / 1,122 (1.23×), commandbox 439 / 254 (1.73×), Preside-CMS 1,669 /
+962 (1.74×), cfwheels 3,280 / 1,741 (1.88×), TestBox 234 / 124 (1.89×), qb 379 / 205 (1.85×),
+MasaCMS 4,502 / 5,895 (0.76×), MasaCMS without `core/templates/theme.zip.cfm` 2,033 / 1,555
+(1.31×). That file, a 1.5 MB zip archive named `.cfm`, is sniffed as a bare script and sent to
+the kernel whole: its native parse takes about 2.0 s and defers, then the wasm grammar parses it
+(2.7 s for the file alone on the reference). It stays slower until the kernel reads CFScript and
+CFQuery trees with errors itself (`docs/design/kernel-error-trees.md`; both scanners already
+answer from the wasm runtime's tables, the precondition of the `All` policy there).
+
+**Tests:** kernel-cfml-parity.test.ts pins the default route (a tag file with `<cfscript>` and
+`<cfquery>` bodies, a bare-script `.cfs` and `.cfc`, the tag-based component: the parts reach
+the kernel with no variable set and the result is the reference's), `CODEGRAPH_KERNEL=0` (with
+and without `CODEGRAPH_KERNEL_LANGS=all`: no kernel call, the reference's result), and an
+indexed project on the default route; kernel-deep-nesting.test.ts treats both as default-routed.
+
 ### tree-sitter-cfml v0.26.46 (2026-12-01, macOS, Apple silicon)
 
 Base main `1e09f1e9` (its own build and kernel) against this build. Eleven repositories:
@@ -633,7 +676,8 @@ wasm tree; built without the guard the native grammar gives another tree for eig
 the reference): fw1 1.85×, coldbox-platform 1.80×, Lucee 1.63×, ContentBox 1.51×, farcrycore
 1.34×, commandbox 1.77× (1.02× on v0.26.29), Preside-CMS 1.70×, cfwheels 1.85×, TestBox 1.80×,
 qb 1.86×, MasaCMS 0.74× (1.31× without `core/templates/theme.zip.cfm`). Not routed by default
-still: the routing rule is unchanged and a flip is its own change. A run of 1,000 / 2,000 /
+still: the routing rule is unchanged and a flip is its own change (made 2026-12-02, "Routed by
+default" above). A run of 1,000 / 2,000 /
 4,000 statements `f( a, b );`, quadratic on v0.26.29 (wasm 95 / 315 / 1,215 ms), is linear on
 v0.26.46: wasm 21 / 31 / 54 ms, native 21 / 26 / 44 ms (a whole console process).
 
@@ -736,7 +780,7 @@ before it defers to 4.4 s of wasm. By the routing rule (2026-12-01) cfscript and
 therefore **not** in `DEFAULT_ROUTED`: reachable with `CODEGRAPH_KERNEL_LANGS=cfscript,cfquery`
 (or `all`), pinned by kernel-cfml-parity.test.ts (not routed by default, the same result when
 opted in), in `OPT_IN` of kernel-deep-nesting.test.ts, and with no changelog entry. Nothing
-was tuned for it here.
+was tuned for it here. (Superseded on 2026-12-02: routed by default, "Routed by default" above.)
 
 **C runtime error mode** (Windows): a throwaway addon built as the kernel is, with the same
 module-init call, failing a C `assert` on purpose inside `node.exe`: the error mode reads 1
