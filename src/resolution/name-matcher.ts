@@ -38631,6 +38631,20 @@ function matchReferenceInner(
   ref: UnresolvedRef,
   context: ResolutionContext
 ): ResolvedRef | null {
+  // A JS private name is lexically owned by its declaring class, even when
+  // called through another instance. Do not guess from same-named methods in
+  // another class or file; an unknown owner remains unresolved.
+  if ((ref.language === 'javascript' || ref.language === 'jsx' || ref.language === 'typescript' || ref.language === 'tsx') &&
+      ref.referenceKind === 'calls' && /\.#[A-Za-z_$][\w$]*$/.test(ref.referenceName)) {
+    const name = ref.referenceName.slice(ref.referenceName.lastIndexOf('.') + 1);
+    const caller = context.getNodeById?.(ref.fromNodeId);
+    if (!caller || caller.kind !== 'method') return null;
+    const candidates = context.getNodesByName(name).filter((node) =>
+      node.kind === 'method' && node.filePath === caller.filePath &&
+      caller.qualifiedName.slice(0, caller.qualifiedName.lastIndexOf('::') + 2) === node.qualifiedName.slice(0, -name.length));
+    if (candidates.length !== 1) return null;
+    return { original: ref, targetNodeId: candidates[0]!.id, confidence: 1, resolvedBy: 'exact-match' };
+  }
   // Function-as-value refs (#756) resolve ONLY through the dedicated matcher —
   // never the fuzzy/qualified fallthrough below (a wrong callback edge is
   // worse than none).
