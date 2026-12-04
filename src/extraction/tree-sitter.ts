@@ -788,6 +788,7 @@ function peelTsJsReceiver(node: SyntaxNode): SyntaxNode {
  * parenthesized-callee normalization in extractCall reads it. `at` is where the
  * name starts, which is where the reference sits, as a plain `fn()` call's does:
  * scope checks read the name there (a parameter `fn` shadows a namesake).
+ * A dotted name split across lines instead points at its final property.
  */
 function tsJsCalleeName(func: SyntaxNode, source: string): { name: string; at: SyntaxNode } | null {
   let cur = peelTsJsReceiver(func);
@@ -799,7 +800,9 @@ function tsJsCalleeName(func: SyntaxNode, source: string): { name: string; at: S
   if (cur.type === 'identifier' || cur.type === 'super' || cur.type === 'import') return { name: getNodeText(cur, source), at: cur };
   if (cur.type !== 'member_expression') return null;
   const chain = getNodeText(cur, source).replace(/\s+/g, '');
-  return /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$/.test(chain) ? { name: chain, at: cur } : null;
+  const property = getChildByField(cur, 'property');
+  const at = property && property.startPosition.row > cur.startPosition.row ? property : cur;
+  return /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$/.test(chain) ? { name: chain, at } : null;
 }
 
 /**
@@ -6753,6 +6756,12 @@ export class TreeSitterExtractor {
             }
           }
           if (property) {
+            // A multiline member call belongs on the line naming the method,
+            // not on the earlier line where its receiver starts (#3614).
+            // Preserve existing columns for calls contained on a single line.
+            if (TS_JS_CHAIN_LANGUAGES.has(this.language) && property.startPosition.row > refStart.row) {
+              refStart = property.startPosition;
+            }
             const methodName = getNodeText(property, this.source);
             // Include receiver name for qualified resolution (e.g., console.print → "console.print")
             // This helps the resolver distinguish method calls from bare function calls
