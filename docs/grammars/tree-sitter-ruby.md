@@ -56,11 +56,22 @@ words of 256 to 1,014 characters now round-trip, and 1,015 to 1,019 move from an
 empty state. The `memcpy` is alignment-safe on every target, and the state stays within
 `TREE_SITTER_SERIALIZATION_BUFFER_SIZE`.
 
+## Known about the scanner
+
+The heredoc's end word is kept in `char`s and compared with the lexer's full character, so a
+heredoc whose word has a character outside ASCII (`<<'é'`) is never closed by a line that repeats
+the word, in both engines and on every platform, now that the kernel compiles its C with a signed
+`char` as the wasm build does (`docs/design/kernel-error-trees.md`, "Signed characters"). It is
+the grammar's fault and known upstream:
+[tree-sitter/tree-sitter-ruby issue 305](https://github.com/tree-sitter/tree-sitter-ruby/issues/305),
+open since 2026-11-15 (a pull request with a fix, 309, was closed unmerged). Upstream's scanner at
+its newest commit, `ad907a69`, is the vendored one byte for byte.
+
 ## Building it
 
 The kernel compiles `parser.c` and `scanner.c` in `codegraph-kernel/build.rs` (`std c11` and
 `-Wno-unused-value` as the tarball's own `bindings/rust/build.rs` does, the other vendored
-grammars' flags, `-utf-8` for MSVC).
+grammars' flags, `-fsigned-char`, `-utf-8` for MSVC).
 
 The wasm: tree-sitter-cli 0.25.10 and emsdk 4.0.4 (what the CLI's Docker fallback pins), on macOS
 (Apple silicon). No `tree-sitter generate`.

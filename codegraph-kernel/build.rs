@@ -1,5 +1,79 @@
+use std::path::PathBuf;
+
+/// Every C file of the kernel is compiled with `char` signed, as the
+/// WebAssembly build the TypeScript reference runs is (`char` is signed in
+/// wasm). Where `char` is unsigned by the platform's ABI (AArch64 and 32-bit
+/// ARM Linux, Android and the BSDs; PowerPC, s390x, RISC-V), a scanner that
+/// keeps a character in a `char` and compares it with the lexer's full
+/// character reads some texts differently: Ruby's heredoc word with a Latin-1
+/// letter closed natively on Linux ARM64 and never in the reference
+/// (docs/design/kernel-error-trees.md, "Signed characters").
+///
+/// Every `cc::Build` of this file comes from here. MSVC's `char` is signed and
+/// it rejects `-fsigned-char`, as it does the `-W` flags of the blocks below.
+/// Warnings are asked for explicitly because the cc crate leaves out its
+/// default `-Wall -Wextra` whenever a `CFLAGS` variable is set, and
+/// `.cargo/config.toml` sets one for the targets it lists.
+fn c_build() -> cc::Build {
+    let mut b = cc::Build::new();
+    b.warnings(true);
+    b.extra_warnings(true);
+    b.flag_if_supported("-fsigned-char");
+    b
+}
+
+/// The grammar crates and tree-sitter's own C are compiled by their own build
+/// scripts, which see nothing of this file: only the environment the cc crate
+/// reads (`CFLAGS_<target>`, `CFLAGS_<target with underscores>`,
+/// `TARGET_CFLAGS` or `HOST_CFLAGS`, `CFLAGS`; it joins all that are set),
+/// which `codegraph-kernel/.cargo/config.toml` fills with `-fsigned-char`.
+/// Ask the C compiler, with exactly that environment and nothing of
+/// `c_build`'s, whether `char` is signed, and refuse to build a kernel whose C
+/// would read a file differently from the reference. On a target whose `char`
+/// is signed by its ABI (x86, x86-64, Apple, Windows) this needs nothing.
+fn require_signed_char() {
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    let probe = out_dir.join("cg_char_sign_probe.c");
+    std::fs::write(
+        &probe,
+        "#if defined(__CHAR_UNSIGNED__) || defined(_CHAR_UNSIGNED)\n\
+         codegraph_char_is_unsigned\n\
+         #else\n\
+         codegraph_char_is_signed\n\
+         #endif\n",
+    )
+    .expect("write the char-sign probe");
+    // Quietly first: MSVC writes the name of the file it preprocesses to stderr, and cc forwards a
+    // compiler's stderr as a cargo warning, one on every Windows build. `cargo_warnings(false)`
+    // stops only that forwarding (it adds or removes no flag). Should the probe fail, it runs
+    // once more with the forwarding on, so the compiler's own words reach the build log.
+    let expanded = match cc::Build::new().file(&probe).cargo_warnings(false).try_expand() {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => match cc::Build::new().file(&probe).try_expand() {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) => panic!("codegraph-kernel: could not ask the C compiler whether `char` is signed: {e}"),
+        },
+    };
+    if expanded.contains("codegraph_char_is_signed") {
+        return;
+    }
+    let target = std::env::var("TARGET").unwrap_or_default();
+    let target_u = target.replace(['-', '.'], "_");
+    panic!(
+        "\n\ncodegraph-kernel: the C of this build would have an unsigned `char` (target {target}).\n\
+         Every C file of the kernel must be compiled with a signed `char`, as the WebAssembly build\n\
+         the reference runs is; with an unsigned one a grammar scanner reads some files differently.\n\
+         The grammar crates take their C flags from the environment alone. Build with\n\
+         `bash scripts/build-kernel.sh`, or run cargo from inside codegraph-kernel/ so that it reads\n\
+         codegraph-kernel/.cargo/config.toml (which sets the flag for the release targets), or set\n\
+         \n    CFLAGS_{target_u}=-fsigned-char\n\n\
+         and take any -funsigned-char out of CFLAGS, TARGET_CFLAGS, HOST_CFLAGS and CFLAGS_{target}.\n"
+    );
+}
+
 fn main() {
     napi_build::setup();
+    require_signed_char();
 
     // Kotlin grammar — vendored C, compiled here instead of a crate dep: no
     // crates.io release carries this revision (tree-sitter-kotlin 0.3.8 also
@@ -13,7 +87,7 @@ fn main() {
     //   scanner.c a3c22a33953365af2b6a9408fd7c3828d4c1e83fb95a4ce29a854410ee16e99b
     // Flags crib the commit's own bindings/rust/build.rs (c11: the scanner
     // has a _Static_assert, which MSVC accepts only from /std:c11).
-    let mut c = cc::Build::new();
+    let mut c = c_build();
     c.std("c11");
     c.include("grammars/kotlin");
     c.file("grammars/kotlin/parser.c");
@@ -33,7 +107,7 @@ fn main() {
     // lua-luau checklist §Grammar prep:
     //   parser.c  b34a362e43f0311f405721f3089e94f97f31da403b154d456d093e64609a4081
     //   scanner.c 35bbd630b5a7421d46d2e91185eeea09bf78565d44cb676b63ca20d0f1b54bbd
-    let mut lua = cc::Build::new();
+    let mut lua = c_build();
     lua.include("grammars/lua");
     lua.file("grammars/lua/parser.c");
     lua.file("grammars/lua/scanner.c");
@@ -53,7 +127,7 @@ fn main() {
     //   scanner.c daed58e6cf61f5b034adf51029c566141da5fb181540b77c8a28654a26e4ddd7
     // parser.c is ~27 MB — the biggest grammar in the tree; expect a slow cc
     // step on clean builds.
-    let mut scala = cc::Build::new();
+    let mut scala = c_build();
     scala.include("grammars/scala");
     scala.file("grammars/scala/parser.c");
     scala.file("grammars/scala/scanner.c");
@@ -74,7 +148,7 @@ fn main() {
     // crates.io tree-sitter-dart is the nielsenko FORK (different lineage) —
     // rejected. scanner.c is load-bearing: string-template char classes and
     // /** */ doc comments are external tokens.
-    let mut dart = cc::Build::new();
+    let mut dart = c_build();
     dart.include("grammars/dart");
     dart.file("grammars/dart/parser.c");
     dart.file("grammars/dart/scanner.c");
@@ -98,7 +172,7 @@ fn main() {
     //   scanner.c 2b78cad2a49da126388acfa67fdac585226f89cd2feaf4326e98289bc253bf87 (patched)
     // Flags crib the tarball's own bindings/rust/build.rs (c11). parser.c is
     // ~20 MB.
-    let mut swift = cc::Build::new();
+    let mut swift = c_build();
     swift.std("c11");
     swift.include("grammars/swift");
     swift.file("grammars/swift/parser.c");
@@ -126,7 +200,7 @@ fn main() {
     //   scanner.c 88c1c036d5af7c22a1bc9cc5e50411d414ac9624afed676d42957c566ac4083d (ad907a69's, as vendored)
     // Flags crib the tarball's own bindings/rust/build.rs (c11,
     // -Wno-unused-value). parser.c is ~15 MB.
-    let mut ruby = cc::Build::new();
+    let mut ruby = c_build();
     ruby.std("c11");
     ruby.include("grammars/ruby");
     ruby.file("grammars/ruby/parser.c");
@@ -148,7 +222,7 @@ fn main() {
     // the wasm, every nextState and lookahead set compared):
     //   parser.c  0f185844da0e8e033127ebaa625554994eab6ef5d1a9629dd41b579fb41a8792
     //   scanner.c 45e12521e8be62ea47525417c64d9372fa34e9e12bff643c430b8b3607be9d56
-    let mut nix = cc::Build::new();
+    let mut nix = c_build();
     nix.include("grammars/nix");
     nix.file("grammars/nix/parser.c");
     nix.file("grammars/nix/scanner.c");
@@ -169,7 +243,7 @@ fn main() {
     //   parser.c  d0c29e9a77416fb24e60c8e7f832d60b0cbbf7f40e375f179b119790b0ff0d78
     //   scanner.c 51a81d6616e6499bdce1ee58aacd7798b34623a098a3d7d5a89bd1d61c7842a5
     // parser.c is ~41 MB.
-    let mut vbnet = cc::Build::new();
+    let mut vbnet = c_build();
     vbnet.include("grammars/vbnet");
     vbnet.file("grammars/vbnet/parser.c");
     vbnet.file("grammars/vbnet/scanner.c");
@@ -193,7 +267,7 @@ fn main() {
     //   parser.c  6382ff71a14a444556ba1384a79c9d44bb5b7cb3e9194e9479dd1ed41d215c51
     //   scanner.c 78490613b129dd9eb8de7ddc79a676479a9c35600790b4efa1523bc0cf25b956
     // The scanner is C. Flags crib the tag's bindings/rust/build.rs (c11).
-    let mut terraform = cc::Build::new();
+    let mut terraform = c_build();
     terraform.std("c11");
     terraform.include("grammars/terraform");
     terraform.file("grammars/terraform/parser.c");
@@ -214,7 +288,7 @@ fn main() {
     // this revision (1.2.2+ are later and differ in their tables).
     //   parser.c             f247baf0dd98d45efe90220a6d49a0c6b2dcedbf2d642bb4169d44bf91e8ef03
     //   tree_sitter/parser.h 8e819abdeba5866bf1aaf6e7b97522241c903d94a18395c6a75ed02984270ee8
-    let mut solidity = cc::Build::new();
+    let mut solidity = c_build();
     solidity.include("grammars/solidity");
     solidity.file("grammars/solidity/parser.c");
     solidity.flag_if_supported("-Wno-unused-parameter");
@@ -234,7 +308,7 @@ fn main() {
     //   parser.c  5e49451fb32c3b8668750762ce9a2b5ccc2c09115ebb0a1b1872ab3922a8dfb7
     //   parser.h  83a7aebb8067b898fa0975e4c627148ec2407617865b42edc91537f6bf651591
     // parser.c is ~43 MB, the biggest grammar here: a clean build's cc step is slow.
-    let mut objc = cc::Build::new();
+    let mut objc = c_build();
     objc.include("grammars/objc");
     objc.file("grammars/objc/parser.c");
     objc.flag_if_supported("-Wno-unused-parameter");
@@ -261,7 +335,7 @@ fn main() {
     // runtime the shipped wasm runs in (a native C library classifies
     // non-ASCII characters differently), and its two variable-length arrays
     // (which MSVC lacks) have a fixed bound. parser.c is ~40 MB.
-    let mut cobol = cc::Build::new();
+    let mut cobol = c_build();
     cobol.include("grammars/cobol");
     cobol.file("grammars/cobol/parser.c");
     cobol.file("grammars/cobol/scanner.c");
@@ -298,7 +372,7 @@ fn main() {
         ("cfscript", "grammars/cfml/cg_cfscript_scanner.c"),
         ("cfquery", "grammars/cfml/cg_cfquery_scanner.c"),
     ] {
-        let mut cf = cc::Build::new();
+        let mut cf = c_build();
         cf.include(format!("grammars/cfml/{lang}/src"));
         cf.file(format!("grammars/cfml/{lang}/src/parser.c"));
         cf.file(scanner);
@@ -320,7 +394,7 @@ fn main() {
     // server blocks behind a window nobody sees. src/crt_error_mode.c, called
     // once from the module's init (lib.rs).
     if std::env::var("CARGO_CFG_WINDOWS").is_ok() {
-        cc::Build::new().file("src/crt_error_mode.c").compile("cg-crt-error-mode");
+        c_build().file("src/crt_error_mode.c").compile("cg-crt-error-mode");
         println!("cargo:rerun-if-changed=src/crt_error_mode.c");
     }
 }

@@ -41,6 +41,22 @@ tree-sitter-cli refuses to build a scanner that imports `fwrite`, `exit` or
 `stderr`. The patch returns `calloc`'s result, as 0.7.3 did. The kernel's
 copy carries the same patch so that both are built from one scanner.
 
+## Known about the scanner
+
+`deserialize` reads the saved number of `#` of an open raw string from `const
+char *` bytes and widens each before it shifts it, so a count whose low byte is
+0x80 or more (128 to 255 `#`, 511, 1000, …) comes back wrong between the
+tokens of a raw string with an interpolation or over several lines, and the
+string's end is not found: in both engines and on every platform, now that the
+kernel compiles its C with a signed `char` as the wasm build does
+(`docs/design/kernel-error-trees.md`, "Signed characters"). Upstream fixed it in
+[`40735af9`](https://github.com/alex-pinkus/tree-sitter-swift/commit/40735af9c8f50ff420963866186882ab583d2336)
+(the four bytes read through `uint8_t`), which is in no release yet (0.7.4 is
+the newest tag). Taking it is a grammar update on both sides, the vendored C and
+the wasm together, and with it a raw string of 128 `#` reads as one of 127 does:
+`swift-raw-string-many-hashes.test.ts`'s statement of the reference's reading
+at 128 changes with it.
+
 ## Rebuild
 
 ```

@@ -399,6 +399,79 @@ Windows CRT answer differently again, and by locale) and the wasm runtime's
 (musl's tables) in the reference. They disagree outside ASCII. This is also a
 fault on clean trees today, independent of this work.
 
+## Signed characters
+
+The C type `char` is signed in the WebAssembly build the reference runs, and
+on macOS, Windows and x86-64 Linux; it is unsigned on Linux ARM64, a platform
+the kernel is released for (the AArch64, 32-bit ARM, PowerPC, s390x and
+RISC-V ABIs make it unsigned everywhere but on Apple's and Microsoft's
+systems). A scanner that keeps a character in a `char` and compares it with
+the lexer's full character, that reads `CHAR_MAX`, or that reads its saved
+state back through a `char` and widens it, therefore behaved differently
+there: on Linux ARM64 the kernel closed a Ruby heredoc whose quoted end word
+has a Latin-1 letter (`<<'é'`) where the reference never does, saved a
+Terraform heredoc identifier of 128 to 255 characters where the reference
+cannot, and kept the count of a Swift raw string with 128 or more `#` between
+its tokens where the reference loses it. Both trees were clean in the first
+case, the native one clean and the reference's with an error in the other
+two, and the kernel's graph was not the reference's; on every other platform
+the two were the same.
+
+**The rule: every C file of the kernel is compiled with a signed `char`, as
+the wasm build is.** `codegraph-kernel/build.rs` makes every `cc::Build`
+through one function that passes `-fsigned-char` (MSVC's `char` is signed and
+it rejects the flag). The grammar crates and tree-sitter's own C are compiled
+by their own build scripts, which take C flags from the environment alone:
+`codegraph-kernel/.cargo/config.toml` sets `CFLAGS_<target>` to
+`-fsigned-char` for every target the kernel is released for and for the
+other common targets whose `char` is unsigned. Cargo reads that file when it
+runs from `codegraph-kernel/` (as `scripts/build-kernel.sh` and a plain
+`cargo build` or `cargo test` there do), and leaves a variable that is
+already set alone. Whatever reaches the compiler, `build.rs` asks it, with
+exactly the environment the crates see, whether `char` is signed, and stops a
+build whose answer is no with a message that says what to set. On macOS the
+object code of every grammar is byte for byte what it was without the flag.
+
+What depends on it, in every external scanner the kernel compiles (vendored
+and crate) and in tree-sitter's own C. Each file was compiled twice on Linux
+ARM64, with `-fsigned-char` and with `-funsigned-char`, the source lines whose
+byte loads, extensions or compares differ between the two objects were listed,
+and every one of them was read; `CHAR_MAX`, `CHAR_MIN` and their kin, which the
+compiler folds into constants, were searched for by name:
+
+| Grammar | Where | A text that shows it |
+|---|---|---|
+| ruby | the heredoc word is an `Array(char)` of `lexer->lookahead`, compared with `lexer->lookahead` | a quoted word with a letter of U+0080 to U+00FF (`ruby-heredoc-accented-word.test.ts`) |
+| terraform | `serialize` saves no heredoc identifier longer than `CHAR_MAX` | an identifier of 128 to 255 characters, all ASCII (`terraform-heredoc-long-identifier.test.ts`) |
+| terraform | the identifier is kept in `char`s and compared with `lexer->lookahead` | a letter outside ASCII in an identifier, which the platform's `iswalnum` decides first (above): deferred |
+| swift | `deserialize` reads the saved count of `#` of an open raw string from `const char *` bytes, widened before they are shifted | a raw string with 128 to 255 `#` (any count whose low byte is 0x80 or more) and an interpolation or several lines, all ASCII (`swift-raw-string-many-hashes.test.ts`) |
+| every other | nothing: a `char` is compared only with ASCII, with another `char`, through `memchr` / `memcmp` / `strcmp`, or holds a value under 0x80, and saved state is read back through an unsigned type | — |
+
+The other scanners: kotlin, lua, scala, dart, nix, vbnet, cobol,
+cfscript, cfquery (vendored); arkts, c-sharp, cpp (its raw-string delimiter
+is `wchar_t`), erlang, javascript, luau, php (its heredoc word is
+`int32_t`), python, r, rust, typescript and tsx (crates). c, go, java,
+pascal, solidity and objc have no scanner. Terraform's other `CHAR_MAX` test
+(the number of open contexts) cannot differ: the 1,024-byte state runs out
+at the same count either way.
+
+All three are known upstream (as of 2026-12-04). Ruby:
+[tree-sitter/tree-sitter-ruby issue 305](https://github.com/tree-sitter/tree-sitter-ruby/issues/305),
+open, and upstream's scanner at its newest commit is the vendored one.
+Terraform: the `CHAR_MAX` bound is
+[tree-sitter-grammars/tree-sitter-hcl issue 78](https://github.com/tree-sitter-grammars/tree-sitter-hcl/issues/78),
+open, with
+[pull request 79](https://github.com/tree-sitter-grammars/tree-sitter-hcl/pull/79)
+open; the identifier outside ASCII is
+[issue 80](https://github.com/tree-sitter-grammars/tree-sitter-hcl/issues/80),
+open; upstream's terraform scanner at its newest commit is the vendored one.
+Swift: fixed in
+[alex-pinkus/tree-sitter-swift commit 40735af9](https://github.com/alex-pinkus/tree-sitter-swift/commit/40735af9c8f50ff420963866186882ab583d2336),
+in no release yet, so not in the vendored 0.7.4 scanner
+(`docs/grammars/tree-sitter-swift.md`). The signed `char` makes the kernel
+read each of them as the reference does; a fix upstream changes what both
+read, and comes in as a grammar update, wasm and native together.
+
 ## The policy table
 
 One line per language id in `tree::policy_for`, each with a comment. What each
