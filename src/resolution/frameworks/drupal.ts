@@ -37,6 +37,12 @@
  *    The folder is what Drupal's plugin discovery goes by, so a contrib module's own plugin
  *    types need no list.
  *
+ * 6. **Event subscribers** — parses a class's `getSubscribedEvents()` return array
+ *    and emits `references` edges from that method to each subscriber method it
+ *    names (`'method'`, `['method', $priority]`, or a list of those), so
+ *    `codegraph_callers` on a subscriber method finds the registration instead
+ *    of nothing.
+ *
  * ## Design decisions (review in future iterations)
  *
  * - Hook graph resolution (v1): hook references are stored as UnresolvedRef pointing to the
@@ -60,7 +66,7 @@ import { generateNodeId } from '../../extraction/tree-sitter-helpers';
 import { Node } from '../../types';
 import { FrameworkResolver, ResolutionContext, ResolvedRef, UnresolvedRef } from '../types';
 import { makeLineAt, lineAt } from '../synth-utils';
-import { matchBracket } from './object-literal';
+import { matchBracket, skipString } from './object-literal';
 import { nodesNamed } from '../nodes-around';
 
 // ---------------------------------------------------------------------------
@@ -636,6 +642,258 @@ function extractDrupalPlugins(
 }
 
 // ---------------------------------------------------------------------------
+// Event subscribers (EventSubscriberInterface::getSubscribedEvents)
+// ---------------------------------------------------------------------------
+
+/** `drupal:event-subscriber:<filePath>#<methodName>`: answered only here. */
+const EVENT_SUBSCRIBER_REF = 'drupal:event-subscriber:';
+
+/** A valid PHP method name: the only strings a subscriber registration may name. */
+const METHOD_NAME = /^[A-Za-z_]\w*$/;
+
+/**
+ * The index just past the string or comment starting at `i`, `i` when `s[i]`
+ * starts neither, or -1 when one is unterminated. A `#` only starts a comment
+ * when it is not an attribute (`#[`).
+ */
+function skipPhpTrivia(s: string, i: number): number {
+  const ch = s[i]!;
+  if (ch === '"' || ch === "'") {
+    const end = skipString(s, i);
+    return end < 0 ? -1 : end + 1;
+  }
+  if ((ch === '/' && s[i + 1] === '/') || (ch === '#' && s[i + 1] !== '[')) {
+    const end = s.indexOf('\n', i);
+    return end < 0 ? s.length : end;
+  }
+  if (ch === '/' && s[i + 1] === '*') {
+    const end = s.indexOf('*/', i + 2);
+    return end < 0 ? -1 : end + 2;
+  }
+  return i;
+}
+
+/** `s` with PHP comments replaced by spaces, strings kept whole. */
+function stripPhpComments(s: string): string {
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    const end = skipPhpTrivia(s, i);
+    if (end < 0) return out + s.slice(i);
+    if (end === i) {
+      out += s[i]!;
+      i++;
+      continue;
+    }
+    const ch = s[i]!;
+    out += ch === '"' || ch === "'" ? s.slice(i, end) : ' '.repeat(end - i);
+    i = end;
+  }
+  return out;
+}
+
+/** The index of the bracket closing the one at `open`, stepping over strings and comments, or -1. */
+function matchPhpBracket(s: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < s.length; i++) {
+    const end = skipPhpTrivia(s, i);
+    if (end < 0) return -1;
+    if (end !== i) {
+      i = end - 1;
+      continue;
+    }
+    const ch = s[i]!;
+    if (ch === '[' || ch === '{' || ch === '(') depth++;
+    else if (ch === ']' || ch === '}' || ch === ')') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/** Split `s` on commas at bracket depth 0, stepping over strings and comments. */
+function splitTopLevel(s: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < s.length; i++) {
+    const end = skipPhpTrivia(s, i);
+    if (end < 0) break;
+    if (end !== i) {
+      i = end - 1;
+      continue;
+    }
+    const ch = s[i]!;
+    if (ch === '[' || ch === '{' || ch === '(') depth++;
+    else if (ch === ']' || ch === '}' || ch === ')') depth--;
+    else if (ch === ',' && depth === 0) {
+      parts.push(s.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(s.slice(start));
+  return parts;
+}
+
+/** Split `entry` on its top-level `=>`, or null when it has none. */
+function splitKeyValue(entry: string): [string, string] | null {
+  let depth = 0;
+  for (let i = 0; i < entry.length; i++) {
+    const end = skipPhpTrivia(entry, i);
+    if (end < 0) return null;
+    if (end !== i) {
+      i = end - 1;
+      continue;
+    }
+    const ch = entry[i]!;
+    if (ch === '[' || ch === '{' || ch === '(') depth++;
+    else if (ch === ']' || ch === '}' || ch === ')') depth--;
+    else if (ch === '=' && entry[i + 1] === '>' && depth === 0) {
+      return [entry.slice(0, i), entry.slice(i + 2)];
+    }
+  }
+  return null;
+}
+
+/** The contents of `text` when it is exactly one quoted string, else null. */
+function quotedString(text: string): string | null {
+  const trimmed = text.trim();
+  const m = /^'([^']*)'$/.exec(trimmed) ?? /^"([^"]*)"$/.exec(trimmed);
+  return m ? m[1]! : null;
+}
+
+/** The `[`/`(` opening the array a `return` in `body` hands back, or -1. */
+function returnArrayOpen(body: string): number {
+  for (let i = 0; i < body.length; i++) {
+    const end = skipPhpTrivia(body, i);
+    if (end < 0) return -1;
+    if (end !== i) {
+      i = end - 1;
+      continue;
+    }
+    if (!body.startsWith('return', i)) continue;
+    if (i > 0 && /[\w$]/.test(body[i - 1]!)) continue;
+    let at = i + 6;
+    while (at < body.length && /\s/.test(body[at]!)) at++;
+    if (body[at] === '[') return at;
+    if (/^array(?![\w$])\s*\(/i.test(body.slice(at, at + 16))) return body.indexOf('(', at);
+  }
+  return -1;
+}
+
+/**
+ * The method names a listener spec names — `'m'`, `['m', $priority]`, or a list
+ * of those — added to `out`. Nothing else: priorities are numbers, event names
+ * sit left of `=>` and never reach here, and a constant or variable names no
+ * method.
+ */
+function listenerMethods(value: string, out: Set<string>): void {
+  const text = value.trim();
+  const str = quotedString(text);
+  if (str !== null) {
+    if (METHOD_NAME.test(str)) out.add(str);
+    return;
+  }
+  const open = text.startsWith('[')
+    ? 0
+    : /^array(?![\w$])\s*\(/i.test(text)
+      ? text.indexOf('(')
+      : -1;
+  if (open < 0) return;
+  const close = matchPhpBracket(text, open);
+  if (close < 0) return;
+  const entries = splitTopLevel(text.slice(open + 1, close));
+  if (entries.length === 0) return;
+  const first = entries[0]!.trim();
+  if (first.startsWith('[') || /^array(?![\w$])\s*\(/i.test(first)) {
+    // A list of listeners: each entry is itself a spec.
+    for (const entry of entries) listenerMethods(entry, out);
+    return;
+  }
+  const method = quotedString(first);
+  if (method !== null && METHOD_NAME.test(method)) out.add(method);
+}
+
+/**
+ * Event-subscriber method links, from `getSubscribedEvents()` return arrays.
+ *
+ * A subscriber registers its methods as `'event.name' => 'method'`,
+ * `KernelEvents::X => ['method', $priority]`, or `KernelEvents::X =>
+ * [['method', $priority], ...]` (and the `array()` spelling of each). Only a
+ * quoted string in a listener position names a method: the event name left of
+ * `=>` and the priority after the method never do. Each method gets one
+ * `references` edge from the `getSubscribedEvents` method node, so
+ * `codegraph_callers` on a subscriber method finds the registration instead
+ * of nothing — and a method registered for several events gets one edge, not
+ * one per event. A body the scanner cannot read (a variable handed back, a
+ * declaration without a body) yields no refs rather than a guessed one.
+ */
+function extractEventSubscribers(
+  filePath: string,
+  content: string,
+  declarations: readonly AttributedDeclaration[]
+): UnresolvedRef[] {
+  const references: UnresolvedRef[] = [];
+  const methodDef = /function\s+&?\s*getSubscribedEvents\s*\(/g;
+  let m: RegExpExecArray | null;
+  while ((m = methodDef.exec(content)) !== null) {
+    // The parameter list, then a body: a `;` here means an interface or
+    // abstract declaration with no body to read.
+    const parenOpen = m.index + m[0].length - 1;
+    const parenClose = matchPhpBracket(content, parenOpen);
+    if (parenClose < 0) continue;
+    let bodyOpen = -1;
+    for (let at = parenClose + 1; at < content.length; at++) {
+      const ch = content[at]!;
+      if (ch === '{') {
+        bodyOpen = at;
+        break;
+      }
+      if (ch === ';') break;
+    }
+    if (bodyOpen < 0) continue;
+    const bodyClose = matchPhpBracket(content, bodyOpen);
+    if (bodyClose < 0) continue;
+    const body = content.slice(bodyOpen + 1, bodyClose);
+    const arrayOpen = returnArrayOpen(body);
+    if (arrayOpen < 0) continue;
+    const arrayClose = matchPhpBracket(body, arrayOpen);
+    if (arrayClose < 0) continue;
+    const methods = new Set<string>();
+    for (const entry of splitTopLevel(stripPhpComments(body.slice(arrayOpen + 1, arrayClose)))) {
+      const kv = splitKeyValue(entry);
+      if (!kv) continue;
+      listenerMethods(kv[1], methods);
+    }
+    if (methods.size === 0) continue;
+    // The method node starts at its attributes when it has any — tree-sitter
+    // counts them as part of the node — else at the `function` keyword.
+    const matchIndex = m.index;
+    const marked = declarations.find(
+      (other) =>
+        other.method === 'getSubscribedEvents' &&
+        other.offset <= matchIndex &&
+        matchIndex - other.offset < 200,
+    );
+    const line = marked?.line ?? lineAt(content, matchIndex);
+    const fromNodeId = generateNodeId(filePath, 'method', 'getSubscribedEvents', line);
+    for (const method of methods) {
+      references.push({
+        fromNodeId,
+        referenceName: `${EVENT_SUBSCRIBER_REF}${filePath}#${method}`,
+        referenceKind: 'references',
+        line,
+        column: 0,
+        filePath,
+        language: 'php',
+      });
+    }
+  }
+  return references;
+}
+
+// ---------------------------------------------------------------------------
 // Resolving through the service container
 // ---------------------------------------------------------------------------
 
@@ -766,6 +1024,16 @@ export const drupalResolver: FrameworkResolver = {
       return resolved(nodesNamed(context, file!, className).find((n) => n.kind === 'class' && n.name === className), 0.95);
     }
 
+    // getSubscribedEvents() — the method named after the `#` lives in the
+    // file before it, which is also the file the registration sits in.
+    if (name.startsWith(EVENT_SUBSCRIBER_REF)) {
+      const [file, methodName] = name.slice(EVENT_SUBSCRIBER_REF.length).split('#');
+      return resolved(
+        nodesNamed(context, file!, methodName).find((n) => n.kind === 'method' && n.name === methodName),
+        0.9,
+      );
+    }
+
     const onContainer = CONTAINER_CALL.exec(name);
     const onDrupal = onContainer ? null : DRUPAL_SERVICE_CALL.exec(name);
     if (onContainer || onDrupal) {
@@ -835,9 +1103,10 @@ export const drupalResolver: FrameworkResolver = {
       const hooks = extractDrupalHooks(filePath, content);
       const declarations = content.includes('#[') ? attributedDeclarations(content) : [];
       const plugins = extractDrupalPlugins(filePath, content, declarations);
+      const subscribers = extractEventSubscribers(filePath, content, declarations);
       return {
         nodes: plugins.nodes,
-        references: [...hooks.references, ...oopHookReferences(filePath, content, declarations), ...plugins.references],
+        references: [...hooks.references, ...oopHookReferences(filePath, content, declarations), ...plugins.references, ...subscribers],
       };
     }
 
