@@ -53,6 +53,9 @@ function methods(graph: CodeGraph, name: string): string[] {
     .sort();
 }
 
+/** What #3444's local reader gives for the two-step form, per file declaring the name (as on main). */
+const main3444TwoSteps: Record<string, string[]> = { 'src/h.ts': [], 'src/api.d.ts': [], 'src/g.ts': [] };
+
 const VIEWPORT = 'export class Viewport {\n  translate(x: number, y: number): number { return x + y; }\n}\n';
 
 describe('a local holding a DOM value reached in more than one step (#3444)', () => {
@@ -67,9 +70,14 @@ describe('a local holding a DOM value reached in more than one step (#3444)', ()
         "export function fromParam(canvas: HTMLCanvasElement) {\n  const context = canvas.getContext('2d')!;\n  context.translate(1, 2);\n}\n\n" +
         "export function direct() {\n  const canvas = document.createElement('canvas');\n  canvas.translate(1, 2);\n}\n\n" +
         "export function longer() {\n  const context = document\n    .createElement('canvas')\n    .transferControlToOffscreen()\n    .getContext('2d')!;\n  context.translate(1, 2);\n}\n\n" +
-        "export function threeSteps() {\n  const canvas = createCanvas();\n  const offscreen = canvas.transferControlToOffscreen();\n  const context = offscreen.getContext('2d')!;\n  context.translate(1, 2);\n}\n",
+        "export function threeSteps() {\n  const canvas = createCanvas();\n  const offscreen = canvas.transferControlToOffscreen();\n  const context = offscreen.getContext('2d')!;\n  context.translate(1, 2);\n}\n\n" +
+        // #3608: the factory's call chained on directly, with no local between.
+        "export function fromFactoryChained() {\n  const context = createCanvas().getContext('2d')!;\n  context.translate(1, 2);\n}\n\n" +
+        "function createOffscreen(): OffscreenCanvas {\n  return new OffscreenCanvas(1, 1);\n}\n\n" +
+        "export function fromOffscreenFactory() {\n  const context = createOffscreen().getContext('2d')!;\n  context.translate(1, 2);\n}\n\n" +
+        "export function fromFactoryLonger() {\n  const context = createCanvas()\n    .transferControlToOffscreen()\n    ?.getContext('2d');\n  context.translate(1, 2);\n}\n",
     });
-    for (const fn of ['chained', 'twoSteps', 'annotated', 'fromFactory', 'fromParam', 'direct', 'longer', 'threeSteps']) {
+    for (const fn of ['chained', 'twoSteps', 'annotated', 'fromFactory', 'fromParam', 'direct', 'longer', 'threeSteps', 'fromFactoryChained', 'fromOffscreenFactory', 'fromFactoryLonger']) {
       expect(methods(graph, fn), fn).toEqual([]);
     }
   });
@@ -90,6 +98,93 @@ describe('a local holding a DOM value reached in more than one step (#3444)', ()
     expect(synced).toEqual(['Surface::getContext 0.9', 'Viewport::translate 0.7']);
     const fresh = await index({ ...files, 'src/canvas.ts': edited });
     expect(methods(fresh.graph, 'run')).toEqual(synced);
+  }, 90_000);
+});
+
+describe('a call chained on a factory call (#3608)', () => {
+  it('reads an imported factory the same way, and keeps a factory that returns a project type', async () => {
+    const { graph } = await index({
+      'src/viewport.ts': VIEWPORT + 'export class Surface {\n  getContext(kind: string): Viewport { return new Viewport(); }\n}\n' +
+        'export function makeSurface(): Surface {\n  return new Surface();\n}\n',
+      'src/canvas.ts': "export function createCanvas(): HTMLCanvasElement {\n  return document.createElement('canvas');\n}\n",
+      'src/use.ts': "import { createCanvas } from './canvas';\nimport { makeSurface } from './viewport';\n" +
+        "export function imported() {\n  const context = createCanvas().getContext('2d')!;\n  context.translate(1, 2);\n}\n" +
+        "export function project() {\n  const context = makeSurface().getContext('2d');\n  context.translate(1, 2);\n}\n",
+    });
+    expect(methods(graph, 'imported')).toEqual([]);
+    // A factory that returns a project type is read as before: the one `translate` by its name.
+    expect(methods(graph, 'project')).toEqual(['Viewport::translate 0.7']);
+  }, 90_000);
+});
+
+describe('a chained factory whose type the project may have a hand in is read as before (#3608 review)', () => {
+  const SURFACE = VIEWPORT + 'export class Surface {\n  getContext(kind: string): Viewport { return new Viewport(); }\n}\n';
+  it('reads a project alias of the returned type as the project\'s', async () => {
+    const { graph } = await index({
+      'src/viewport.ts': SURFACE,
+      'src/use.ts': "import { Surface, Viewport } from './viewport';\n" +
+        'type Ctx = Surface;\n' +
+        'type Shape = { getContext(kind: string): Viewport };\n' +
+        'function mk(): Ctx { return new Surface(); }\n' +
+        'function mkShape(): Shape { return new Surface(); }\n' +
+        "export function viaAlias() {\n  const context = mk().getContext('2d');\n  context.translate(1, 2);\n}\n" +
+        "export function viaShape() {\n  const context = mkShape().getContext('2d');\n  context.translate(1, 2);\n}\n",
+    });
+    for (const fn of ['viaAlias', 'viaShape']) expect(methods(graph, fn).filter((m) => m.startsWith('Viewport::translate')), fn).toHaveLength(1);
+  }, 90_000);
+
+  it('reads the chain as before wherever the project declares the name, or the factory imports it', async () => {
+    const twoAndChain = (factory: string) =>
+      factory + "export function twoSteps() {\n  const canvas = createCanvas();\n  const context = canvas.getContext('2d')!;\n  context.translate(1, 2);\n}\n" +
+      "export function chained() {\n  const context = createCanvas().getContext('2d')!;\n  context.translate(1, 2);\n}\n";
+    const factory = "function createCanvas(): HTMLCanvasElement {\n  return document.createElement('canvas');\n}\n";
+    // An alias of a DOM name in a file nothing imports, a module declaration file, or under `declare global`.
+    for (const [file, text] of [
+      ['src/h.ts', 'export type HTMLCanvasElement = { w: number };\n'],
+      ['src/api.d.ts', 'export type HTMLCanvasElement = { w: number };\n'],
+      ['src/g.ts', 'export {};\ndeclare global {\n  type HTMLCanvasElement = { w: number };\n}\n'],
+    ] as const) {
+      const { graph } = await index({ 'src/viewport.ts': VIEWPORT, [file]: text, 'src/a.ts': twoAndChain(factory) });
+      // The local's reading is as it was (#3444); the chain keeps its name guess, as before #3608.
+      expect(methods(graph, 'twoSteps'), file).toEqual(main3444TwoSteps[file]);
+      expect(methods(graph, 'chained'), file).toEqual(['Viewport::translate 0.7']);
+    }
+    // A factory typed with an alias its file imports.
+    const { graph } = await index({
+      'src/viewport.ts': VIEWPORT + 'export class Surface {\n  getContext(kind: string): Viewport { return new Viewport(); }\n}\n',
+      'src/types.ts': "import { Surface } from './viewport';\nexport type Ctx = Surface;\n",
+      'src/a.ts': "import { Surface } from './viewport';\nimport type { Ctx } from './types';\nfunction mk(): Ctx { return new Surface(); }\n" +
+        "export function chained() {\n  const context = mk().getContext('2d');\n  context.translate(1, 2);\n}\n",
+    });
+    expect(methods(graph, 'chained')).toEqual(['Viewport::translate 0.7']);
+  }, 90_000);
+
+  it('keeps the guess for any return type but a browser canvas, and for any call but getContext', async () => {
+    const { graph } = await index({
+      'src/viewport.ts': VIEWPORT + 'export class Surface {\n  getContext(kind: string): Viewport { return new Viewport(); }\n}\n' +
+        'export class UsersService {\n  findAll(): void {}\n}\n',
+      'src/a.ts': "import { Surface } from './viewport';\n" +
+        // A type parameter of an enclosing function (#3608 review, round 4).
+        "export function generic<T extends Surface>(s: T) {\n  function mk(): T { return s; }\n  const context = mk().getContext('2d');\n  context.translate(1, 2);\n}\n" +
+        // An outside type whose method hands back a project module.
+        "function mod(): NodeModule { return module; }\nexport function viaRequire() {\n  const svc = mod().require('./viewport');\n  svc.findAll();\n}\n" +
+        // A canvas, but not its context.
+        "function createCanvas(): HTMLCanvasElement { return document.createElement('canvas'); }\n" +
+        "export function notContext() {\n  const box = createCanvas().getBoundingClientRect();\n  box.translate(1, 2);\n}\n",
+    });
+    expect(methods(graph, 'generic')).toEqual(['Viewport::translate 0.7']);
+    expect(methods(graph, 'viaRequire')).toEqual(['UsersService::findAll 0.7']);
+    expect(methods(graph, 'notContext')).toEqual(['Viewport::translate 0.7']);
+  }, 90_000);
+
+  it('reads a type the file imports from a package as one that may hand back a project value', async () => {
+    const { graph } = await index({
+      'package.json': JSON.stringify({ name: 'app', dependencies: { '@nestjs/core': '^10.0.0' } }),
+      'src/users.ts': 'export class UsersService {\n  findAll(): string[] { return []; }\n}\n',
+      'src/ref.ts': "import { ModuleRef } from '@nestjs/core';\nexport function getRef(): ModuleRef {\n  throw new Error('no');\n}\n",
+      'src/use.ts': "import { getRef } from './ref';\nexport function lookup() {\n  const svc = getRef().get('UsersService');\n  svc.findAll();\n}\n",
+    });
+    expect(methods(graph, 'lookup')).toEqual(['UsersService::findAll 0.7']);
   }, 90_000);
 });
 

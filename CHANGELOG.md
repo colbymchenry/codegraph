@@ -55,6 +55,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A fault in the native engine on one unusual file no longer stops indexing: that file is read by the fallback parser instead.
 - Indexing a Rust project no longer hangs on a file whose `use` paths start with the very names they bring in, like `use a::{b, a};` in rustfmt's import-formatting tests; such projects, rustfmt itself included, now index in seconds.
 - A Ruby file with a very long heredoc word, or a long string written right after `<<`, no longer stops indexing or a running server, and no longer makes every Ruby file after it fail to parse.
+- TypeScript: a canvas context taken straight off a project function that returns a canvas (`createCanvas().getContext('2d')!`) is no longer linked to the project's only method of the name called on it. (#3608)
 
 
 ## [1.6.7] - 2026-11-30
