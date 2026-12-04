@@ -54,6 +54,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Windows a CodeGraph server could fail to record that it had finished catching up when another CodeGraph process read its lock file at that moment, so a second session in the same project waited half a minute before answering; the server now records it.
 - A fault in the native engine on one unusual file no longer stops indexing: that file is read by the fallback parser instead.
 - Indexing a Rust project no longer hangs on a file whose `use` paths start with the very names they bring in, like `use a::{b, a};` in rustfmt's import-formatting tests; such projects, rustfmt itself included, now index in seconds.
+- A Ruby file with a very long heredoc word, or a long string written right after `<<`, no longer stops indexing or a running server, and no longer makes every Ruby file after it fail to parse.
 
 
 ## [1.6.7] - 2026-11-30

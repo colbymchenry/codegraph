@@ -3449,7 +3449,15 @@ Natively the assertion aborts the process, on the UTF-8 parse every Ruby file
 gets, so the previous build aborts on them as this one does; in the wasm
 build the assertion has no function behind it, the parse throws, and the
 reference's Ruby parser fails every file after it. Such a text was counted
-apart and not compared.
+apart and not compared. *Fixed since:* the cause is the scanner's saved state,
+which held an open heredoc's word length in one byte, so a word of 256 to
+about 1,019 characters (here a backtick heredoc whose word ran to the end of
+the text; in real code `out <<"…"` with a long string, or a half-typed
+`<<'SQL`) came back too short. The grammar is now carried in the repository
+with upstream's fix (ad907a69, in no release yet), natively and in the wasm
+(`docs/grammars/tree-sitter-ruby.md`); both texts, and the shrunk one, now
+parse in both engines and extract the same, and
+`ruby-heredoc-long-word.test.ts` pins the shapes.
 
 **Nothing else moved:** `compare-graphs.mjs` against the previous build, both
 parsers (the default environment and `CODEGRAPH_KERNEL=0`), on one repository
