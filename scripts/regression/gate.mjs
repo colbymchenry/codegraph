@@ -81,6 +81,12 @@ const ENGINE_TAG = 'v1.6.5';
  */
 const REAL_FILES = [
   {
+    project: 'real/httpx-test-url',
+    why: "#3613: locals built from httpx.URL lose their type through the package's __init__",
+    url: 'https://raw.githubusercontent.com/encode/httpx/b5addb64f0161ff6bfe94c124ef76f6a1fba5254/tests/models/test_url.py',
+    sha256: 'dfa729dd5e906af8de38b67a14ef00bde2c2013f3700364ab4d075136a9bd859',
+  },
+  {
     project: 'real/echarts-min',
     why: '#3501: minified bundles that hung the pass that links events to listeners',
     tarball: 'https://registry.npmjs.org/echarts/-/echarts-4.0.4.tgz',
