@@ -51,6 +51,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Windows a CodeGraph server could fail to record that it had finished catching up when another CodeGraph process read its lock file at that moment, so a second session in the same project waited half a minute before answering; the server now records it.
 - A fault in the native engine on one unusual file no longer stops indexing: that file is read by the fallback parser instead.
 - Indexing a Rust project no longer hangs on a file whose `use` paths start with the very names they bring in, like `use a::{b, a};` in rustfmt's import-formatting tests; such projects, rustfmt itself included, now index in seconds.
+- A Drupal hook implementation such as `mymodule_node_insert` no longer links to itself when no other implementation of the hook is indexed; it now links to another module`s implementation when one exists.
 
 
 ## [1.6.7] - 2026-11-30

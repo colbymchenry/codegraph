@@ -804,10 +804,12 @@ export const drupalResolver: FrameworkResolver = {
 
     // hook_X — find any function whose name ends in _{hookSuffix} in a hook file
     // A method only has #[Hook] to go by: another module's function is no answer to it.
+    // And a function is no answer to its own hook ref: the implementation that
+    // holds the ref would otherwise link to itself (#3490).
     if (name.startsWith('hook_') && !ref.fromNodeId.startsWith('method:')) {
       const hookSuffix = name.slice(5); // strip 'hook_'
       const candidates = context.getNodesByKind('function').filter(
-        (n) => n.name.endsWith(`_${hookSuffix}`) && isDrupalHookFile(n.filePath)
+        (n) => n.id !== ref.fromNodeId && n.name.endsWith(`_${hookSuffix}`) && isDrupalHookFile(n.filePath)
       );
       if (candidates.length > 0) {
         return {
