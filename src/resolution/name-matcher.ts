@@ -16841,8 +16841,12 @@ function matchEnclosingScopeMember(
   }
 }
 
-/** The TS/JS languages whose `this.m()` the scope walk answers from the caller's own class. */
-const JS_EXPLICIT_THIS_LANGUAGES = new Set<string>(['typescript', 'tsx', 'javascript', 'jsx']);
+/**
+ * The languages whose `this.m()` / `self.m()` the scope walk answers from the
+ * caller's own class. Python's `self.m()` and `cls.m()` take no Python call
+ * shape (pythonCallShape), so only the rules every language shares judge them.
+ */
+const OWN_MEMBER_CALL_LANGUAGES = new Set<string>(['typescript', 'tsx', 'javascript', 'jsx', 'python']);
 
 /**
  * The members named like `ref` that the caller's own class declares in the
@@ -16853,13 +16857,13 @@ const JS_EXPLICIT_THIS_LANGUAGES = new Set<string>(['typescript', 'tsx', 'javasc
  * is no method, another receiver, a call the line writes on `super`), which
  * keeps the search over every namesake. Looked up by qualified name, so the
  * candidates a call is judged against do not grow with how many classes
- * declare the name (#3631; the lookup by name above still runs, and a project
+ * declare the name (#3631, #3638; the lookup by name above still runs, and a project
  * whose class expressions declare the name filters it per call); every view of
  * the context hides the same nodes from this lookup as from the lookup by
  * name, so these are among the name's nodes.
  */
 function ownThisMembers(ref: UnresolvedRef, context: ResolutionContext): Node[] {
-  if (!JS_EXPLICIT_THIS_LANGUAGES.has(ref.language) || ref.referenceKind !== 'calls' || /[.:]/.test(ref.referenceName)) return [];
+  if (!OWN_MEMBER_CALL_LANGUAGES.has(ref.language) || ref.referenceKind !== 'calls' || /[.:]/.test(ref.referenceName)) return [];
   const caller = context.getNodeById?.(ref.fromNodeId);
   if (caller?.kind !== 'method' || !caller.qualifiedName) return [];
   const sep = caller.qualifiedName.lastIndexOf('::');
