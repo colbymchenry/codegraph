@@ -3575,6 +3575,282 @@ repository of each language landed before (19 ids in 18 sweeps); 42 sweeps in
 all, 0 differences. The full suite: 1,031 files passed and 2 skipped, 13,918
 tests passed, 0 failed. Speed was not measured on Linux.
 
+## Swift (policy `Ascii`)
+
+tree-sitter-swift's scanner asks the platform about characters (`iswspace`,
+`iswalnum`), so its UTF-16 tree is the reference's only for an all-ASCII
+text: `swift` is on `Ascii`, as C++, Rust and the TypeScript family are. A
+Swift file with a parse error and a character outside ASCII still defers,
+with the ordinary `defer:` message; every other Swift file is read natively.
+The route point runs Swift's pre-parse (a protocol composition's
+line-leading `&` moved up a line, same length and line count) and the kernel
+parses its output, as the reference parses it; nothing of Swift reads the
+source as written (no `signatureAsWritten`, `readAsWritten` or
+`reExportAsWritten`), so every text and column the walker reports is the
+pre-parsed text's, the reference's own. Swift has no branch of its own that
+tests `hasError`: the work was the walker (`swift.rs`) read against
+`languages/swift.ts` and every path of `tree-sitter.ts`, `function-ref.ts`
+and `tree-sitter-helpers.ts` a Swift node reaches, function by function.
+
+| Shape | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse | warns `parse produced no symbols (tree has errors)`; every node but the file is a symbol, an import too | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| a call whose callee is a `#selector(…)` (*clean*: `#selector(f)(x)`) or an `attribute` | the member branch takes `selector_expression` and `attribute` callees as it takes `navigation_expression`: the second named child is the method, and a `#selector` has none, so no call | `extractCall` | the callee's text as the call's name, `#selector(f)` | the member branch for the reference's five callee kinds |
+| an extension of a member type whose last segment is a zero-width MISSING node | `resolveName`'s `if (hookName)`: an empty last segment is no answer, the `name` field's text is the name | `extractNameRaw` | named it `''` (no node, body unwalked) | an empty last segment falls through |
+| a function written in a body whose name is empty: `func (x: Int) -> Int { … }`, its name a `bang` around a zero-width MISSING `!` | `nestedName && nestedName !== '<anonymous>'` is false: walked as any node, its calls the enclosing scope's | `visitFunctionBody` | extracted it: no node, body unwalked | an empty name is no name |
+| a return type that is an optional with no user type (`[Int]?`) | `if (typeNode)`: passed over, the loop goes on to the next child | `extractSwiftReturnType` | returned no type there | the loop goes on |
+| an enum entry with a `class_body`, or without a `name` field | the body walked with the member pushed (`enum_member` is class-like); each identifier-like child, else the entry's own text | `extractEnum`, `extractEnumMembers` | not looked for | ported (the grammar gives an entry neither: kept as the reference's text) |
+| a `function_body` right after a value-reference scope's node | taken into the scope (Dart's and Pascal's shape) | `flushValueRefs` | not looked for | ported: tree-sitter's `nextNamedSibling`, asked only of a tree with an error (no scope node of a clean tree is followed by one: below) |
+| JavaScript's `trim()` and `trimStart()` on an import's statement, a decorator name, a return type, an assignment's right side, a labelled argument, a `#selector` text, a binding's `let` | U+FEFF trimmed, U+0085 kept | `extractImport`, `extractDecoratorsFor`, `extractSwiftReturnType`, `captureFnRefCandidates`, `swiftPropertyInfo` | Rust's `trim` | `js_trim` (no text reaches it: a node's text starts and ends on a token, and the scanner reads either character between tokens as an error, which defers) |
+| an `ERROR` child of the file, of a type body, of a body | recursed into like any node | `dispatchNode`, `visitFunctionBody` | the same | none |
+| a declaration, a property, an enum case or an import named by a zero-width MISSING node | `createNode` returns null for an empty name; a computed property without a node walks nothing of its getter | `createNode` | the same | none |
+| `#if` around half a declaration (both branches open the same body), syntax newer than the grammar (a `sending` result) | `ERROR` nodes and loose tokens, walked as above | — | — | none |
+| a text with an error and a character outside ASCII | — | — | defers (`Ascii`) | none |
+
+Read against the reference with no change needed: the dispatch ladder and the
+body walker branch by branch (of the kinds the other grammars' branches test,
+Swift has `assignment`, `macro_invocation` and `identifier`, each read as the
+reference reads it; `constant_declaration`, `struct_declaration`,
+`enum_declaration`, `block` and `assignment_expression`, named in Swift's
+extractor or the shared code, are none of its kinds), `createNode`, the hooks
+(`getVisibility`, `isStatic`, `isAsync` and `classifyClassNode` by a
+`modifiers` node's text and a keyword child; `getSignature` and the parameter
+type references read a `parameter` field the grammar does not have),
+`extractFunction` / `extractMethod` / `extractClass` / `extractStruct`
+(`extractAggregate`) / `extractEnum` / `extractInterface` /
+`extractTypeAlias`, the dedicated property branch (#1020) and
+`swiftPropertyInfo`, `extractVariable`'s Swift branch, `extractImport` and its
+hook, `extractCall`'s Swift paths (the wrappers, the `<inner>().m` encoding,
+the type path, literal receivers), `extractStaticMemberRef`,
+`extractInheritance`, `extractDecoratorsFor`, the type annotations, the
+function-value capture (`SWIFT_SPEC`; `normalizeSpecial`'s `field` read is
+none of Swift's fields) and its flush, and the value-reference capture,
+shadow prune and flush. No hash container's order reaches the output, no path
+asks the runtime's Unicode tables, and `languages/swift.ts` keeps no state
+between files. The walker asks tree-sitter for every parent and sibling it
+reads (`node.parent()` in the static member read, the previous siblings of a
+decorated declaration, a value-reference scope's next sibling), so a
+zero-width node is answered as the reference's. The scope's next sibling is
+asked only of a tree with an error, so a clean file pays nothing for it: the
+grammar has no `block` node (its `_block` is hidden), and a `function_body`
+is the last child of a function, `init`, `deinit` or protocol function
+declaration, after the parts of that declaration's own head, so no scope node
+(a `function_declaration`, `property_declaration` or
+`protocol_property_declaration`) is followed by one on a clean tree; over the
+3,780 clean Swift files of the seven projects below, the reference's parser
+gives no node of those kinds a `function_body` or `block` for its next named
+sibling (nor over their 636 files with an error).
+
+Which rows a text reaches: the base build put on `Ascii` for one thread and
+the hand-built and random texts below run against it. The parse warning, the
+`#selector` callee (on a clean tree too) and the nameless nested function
+gave differences: a `func` in a body with parameters and a return type and no
+name parses as a function declaration whose name is a `bang` around a MISSING
+`!` (without the return type it is an `ERROR` and `<anonymous>` on both
+sides). The empty extension segment, the optional return type, the enum
+entry's body and fallbacks and the value scope's sibling gave none, and no
+text could be shown to reach them: an extension's dotted name that ends in a
+dot is a one-segment `user_type` and an `ERROR` holding the dot, not a
+`user_type` with a missing last segment; a second return type after an
+optional is an `ERROR` beside it; the grammar's `enum_entry` has a required
+`name` and no `class_body` (a `{` after a case is an `ERROR` in the enum's
+body); and a `function_body` is only ever
+reduced inside the declaration it belongs to in the texts tried (`init`,
+`deinit`, `subscript` and nameless `func` after a declaration on one line).
+Those rows are the reference's text kept on reading alone; the JavaScript
+`trim` row cannot be reached (above).
+
+Shapes left deferring: a file with a parse error and a character outside
+ASCII (policy). Of the 636 files with a parse error among 4,416 Swift files of
+the seven projects below, 582 are all ASCII and now read natively; 54 still
+defer, and none of them begins with a byte order mark. The share of files
+with an error was the share deferred before; after, the share that defers:
+Alamofire 6 of 102 files, 0 defer; IceCubesApp 2 of 431, 0; GRDB.swift 15 of
+481, 4; swift-crypto 35 of 264, 11; swift-composable-architecture 50 of 798,
+14; swift-protobuf 4 of 502, 0; the Swift compiler's test inputs 524 of
+1,838, 25.
+
+### Results for Swift
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Where the errors are.** Seven projects: Alamofire, IceCubesApp (a SwiftUI
+application with property wrappers), GRDB.swift and swift-crypto (libraries
+that compile for several platforms, with many `#if` blocks),
+swift-composable-architecture (macros and the newest syntax), swift-protobuf
+(generated code) and the Swift compiler's test inputs (`test/Parse`, `decl`,
+`expr`, `Macros`, `stmt`, `Generics`, `Sema`). The first error of a file is
+most often a `#if` line inside a declaration (swift-crypto), a call whose only
+argument is `()` (`send(())`), an attribute with arguments, an editor
+placeholder (`<#T#>`), and in the compiler's inputs the deliberately broken
+texts, macro expansion names and embedded JSON. Most of the newest syntax
+parses on this grammar; a `sending` result and `borrowing x = y` do not.
+
+**Parity, real code** (`kernel-parity.mjs --lang swift`, then the
+emission-order check over the same files): Alamofire 102 files (6 read from a
+tree with an error), IceCubesApp 431 (2), GRDB.swift 481 (11, 4 deferred),
+swift-crypto 264 (24, 11 deferred), swift-composable-architecture 798 (36, 14
+deferred), swift-protobuf 502 (4), the compiler's test inputs 1,838 (499, 25
+deferred); every deferral a file with a parse error and a character outside
+ASCII. 0 differences and 0 kernel failures.
+
+**Parity, damaged and scrambled code** (six of the corpora, 3,914 files):
+`--damage 3` with seeds 101 and 202, 23,484 damaged texts, 10,489 read from a
+tree with an error, 2,772 deferred by policy; `--scramble 15` with seeds 303
+and 404, 117,420 scrambled texts, 61,791 read from a tree with an error,
+55,266 deferred by policy; 0 differences, 0 kernel failures, 0 timeouts.
+Random-token and hand-built texts (a Swift profile: declarations, names cut
+short, `#if`, attributes and property wrappers, `#selector`, compositions the
+pre-parse joins, and characters outside ASCII at every position class),
+68,960 over two seeds, 68,046 with an error: every tree read through the
+policy equal to the wasm tree, 0 differences, 0 failures, 0 deferrals outside
+the policy. The same texts on the previous build put on `Ascii` for one
+thread: 14,448 differences, every one a row of the table above (the parse
+warning 14,314, the nameless nested function 71, the `#selector` callee 63).
+The crash check (the Swift walker fed cut and damaged Swift, Python, Kotlin,
+Java and JavaScript files through `extractFile`): 9,738 cases, 0 crashes, 0
+errors that were neither `defer:` nor `timeout:`.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build, both
+parsers, on one repository per kernel language, four CFML repositories and
+the test fixtures: 31 of 31 graphs identical each way; with the kernel, six
+of the Swift projects above (all but the compiler's test inputs, whose index
+the previous build did not finish: its resolution ran past seven minutes and
+was stopped): 6 of 6 identical. The every-language sweep over one repository
+per language: the same counts, deferrals and differences per language as the
+previous build but Swift's (48 texts read from a tree with an error and 10
+deferred, where the previous build deferred all 58).
+
+**Speed** (interleaved medians of seven rounds, whole-folder extraction on
+the engine's path; load average 2 to 27 from other tasks):
+
+- Files with errors, this build's kernel arm, the reference arm, and the
+  previous build's kernel arm (which deferred every Swift file with an
+  error): the compiler's test inputs (524 of 1,838 files with an error) 1,260
+  / 1,555 / 1,695 ms; swift-composable-architecture (50 of 798) 573 / 784 /
+  609 ms; IceCubesApp (2 of 431) 247 / 444 / 262 ms.
+- Clean path against the previous build (`swift` now asks every text
+  whether it is all ASCII before the parse; no shared code changed), the
+  clean files of three projects: Alamofire 234.9 → 235.5 ms, GRDB.swift
+  1,216.4 → 1,225.2 ms, swift-protobuf 2,642.5 → 2,659.9 ms (0.3 to 0.7%
+  slower on all three).
+- Large files (best of five, the kernel's arm against the reference's; three
+  shapes, each clean and broken; all ASCII): one class of many methods, a
+  file constant read by each, broken by local errors (every method a value
+  scope whose next sibling is asked of tree-sitter), 126 / 501 / 1,614 ms at
+  0.3 / 1.2 / 3.9 MB against 206 / 746 / 2,407 ms; many `#if` blocks, each
+  around one member, 136 / 538 / 1,732 against 212 / 843 / 2,701 ms; one
+  `switch` of many cases that ends in an error at the end of the file (parsed
+  twice), 112 / 429 / 1,408 against 160 / 537 / 1,847 ms. Linear in the size
+  (3.85 to 3.98 times the time for 4 times the size, 3.22 to 3.28 for 3.25).
+  The clean twins take 81 / 322 / 1,039, 90 / 357 / 1,170 and 70 / 265 / 853
+  ms (the previous build: 81 / 323 / 1,037, 90 / 355 / 1,163, 67 / 259 / 847):
+  a broken file costs its second, UTF-16 parse, and the error at the end of
+  the `switch` makes it 1.6 times its clean twin's time, still faster than
+  the reference.
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): the walker in full against `languages/swift.ts` and every
+path of the shared extractor a Swift node reaches (the call wrappers and the
+member branch of `extractCall`, an extension's name, the visibility, static
+and async tests, the return type's loop, the dedicated property branch, the
+body walker's nested-function test, the enum entries, the function-value
+capture and the value-reference flush), and each field and node kind the
+walker asks for against the grammar. The review raised one finding, fixed
+before this commit: the walker found a value-reference scope's next sibling
+with its own copy of tree-sitter's lookup. It now asks tree-sitter, and only
+for a tree with an error. That a clean tree never needs the question was then
+counted with the reference's parser on repositories the author did not use:
+39,617 declarations of the kinds a scope can be, in 1,630 clean files, none
+followed by a `function_body` or a `block`. Asked once per scope the lookup is
+linear: 117 / 452 / 1,880 ms for one broken file of 5,000 / 20,000 / 80,000
+members.
+
+The reviewer's own build and repositories the runs above did not use (vapor,
+swift-nio, Kingfisher, SnapKit, swift-argument-parser, RxSwift: 1,819 files),
+macOS: random-token and hand-built texts (768 of them written from the
+reference's side before the change was reported) 111,728 over two seeds, every
+tree equal to the wasm tree where read; `--damage 3`, two seeds, 14,430 texts,
+3,004 from a tree with an error; `--scramble 8`, two seeds, 23,120 compares,
+18,426 on a tree with an error; 0 differences in all three. Whole-project
+graphs against the previous build, one repository per language and the six
+above: 32 of 32 identical. Speed (medians of seven rounds, three arms in turn;
+the previous kernel build / this one / the reference): vapor 324 / 319 / 464
+ms, RxSwift 1,088 / 1,089 / 1,603 ms, Kingfisher 354 / 296 / 498 ms, swift-nio
+2,067 / 1,661 / 2,203 ms, the Swift compiler's `test/Parse` 294 / 227 / 262
+ms. Broken files of 0.31 / 1.26 / 4.09 MB, linear in three shapes: members of
+one class 132 / 500 / 1,603 ms against the reference's 194 / 736 / 2,382,
+`#if` blocks 142 / 540 / 1,739 against 209 / 831 / 2,650, one `switch` with
+its error at the end 112 / 425 / 1,391 against 159 / 536 / 1,741.
+
+The change was then put on the stack by the reviewer: main gained three
+languages after the commit was written, so the shared test file, the
+changelog, the document and the policy table were merged keeping every
+language, this change's section of the test file under the next letter; the
+walker, its fixtures and its parity test are the reviewed commit's, byte for
+byte. This change was checked as the first of three changes stacked on main in
+the order they land (Swift, Kotlin, Scala): each layer on its own tree, and
+the whole on the head of the stack. On this change's own tree, macOS: the
+build and the kernel build are clean; `cargo test --release` 99 passed; the
+kernel suites 32 files, 1,109 tests passed. On the head of the stack, macOS:
+the regression gate (`npm run gate`) PASS (174 projects, 171 growth cases,
+`expected.json` unchanged); the full suite 1,031 files passed and 2 skipped,
+14,046 tests passed, 0 failed. Swift against the reference there, full objects
+in emission order: 35,857 random-token and hand-built texts (the reviewer's
+768 among them), every tree equal to the wasm tree where read, 0 differences.
+`kernel-parity.mjs --damage 1 --scramble 4` over Kingfisher, SnapKit,
+swift-argument-parser and vapor: 4,038 texts, 2,741 compared (1,297 deferred:
+a text with an error and a character outside ASCII), 1,660 of them on a tree
+with an error, 0 differences; the same sweep over one repository of each
+language landed before (22 ids in 21 sweeps), 0 differences. Speed on macOS,
+whole folders on the engine's path, the default route against the reference
+(medians of seven interleaved rounds, node counts equal): Kingfisher 490 → 294
+ms, vapor 456 → 312 ms, RxSwift 1,593 → 1,088 ms, swift-nio 2,204 → 1,664 ms
+(1.32 to 1.67 times the reference's speed).
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,194 tests passed; the error-tree test file and the languages' own test files
+40 files, 915 tests passed. Swift against the reference in emission order:
+Kingfisher, SnapKit, swift-argument-parser and vapor with damage, 2,668 texts,
+698 from a tree with an error, 0 differences; 35,857 random-token and
+hand-built texts, 1 difference and 1 tree that is not the wasm tree.
+`kernel-parity.mjs --damage 1 --scramble 4` with one seed gives macOS's counts
+line for line on SnapKit and on one repository of each language landed before
+(22 ids in 21 sweeps); on Kingfisher, swift-argument-parser and vapor Windows
+reads 1, 1 and 2 texts that macOS defers, one of them (a damaged file of
+Kingfisher) with a difference. Each of those texts, and the random one that
+differs, holds a character outside ASCII that the native parser reads
+differently on the two platforms. Measured: on Windows it takes U+0085, U+2028
+and U+3000 for spaces, as the wasm parser does, and U+00A0, U+1680, U+2007 and
+U+202F as well, which the wasm parser does not; on macOS it takes none of
+them. So on Windows such a text's native tree is clean and it is read, where
+on macOS the native tree has an error and it defers. Where the wasm parser
+does not take the character for a space its tree has an error and the result
+differs from the reference: the damaged file of Kingfisher (a U+00A0) and the
+random text (a U+1680), on the previous build on Windows as well. It is the
+known class in which the two parsers disagree on a text outside ASCII, not a
+read of a tree with an error. The tree that is not the wasm tree is an
+all-ASCII random text with a NUL character right after `#endif`: there the
+grammar's scanner reads one byte past the end of its own table, the native
+parser on Windows takes the NUL into the directive's token, and the tree
+differs from the wasm tree on the previous build as on this one; the
+extraction of that text is the reference's. The grammar is the same before and
+after this change. Speed there, the default route against the reference
+(medians of three passes, arms in turn, twice): Kingfisher 605 → 350 ms, vapor
+562 → 387 ms (1.46 to 1.73 times). The full suite: 1,028 files passed and 5
+skipped, 13,947 tests passed, 0 failed.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,194 tests passed; the error-tree and function-pointer test files 679 tests
+passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on Kingfisher, SnapKit, swift-argument-parser and
+vapor, and on one repository of each language landed before (22 ids in 21
+sweeps); 45 sweeps in all (12 more repositories of the languages landed
+before), 0 differences. The full suite: 1,031 files passed and 2 skipped,
+14,036 tests passed, 0 failed. Speed was not measured on Linux.
+
 ## The recipe: moving one more language off `Defer`
 
 1. **Read the reference with one question**: what does each step do when a

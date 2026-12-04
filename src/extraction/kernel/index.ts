@@ -117,9 +117,17 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   'php',
   // R7b (2026-07-20): parity swept 0-diff on Alamofire/vapor/swift-nio (720
   // clean files byte-parity; Alamofire's 348 #1020 property nodes reproduced
-  // exactly) + full-init dump-diffs byte-identical ×3. Swift error incidence
-  // is structurally 9–27% on BOTH arms (heavy #if conditionalization) —
-  // sweeps run --max-deferral 0.3; a deferral-rate JUMP is the bug signal.
+  // exactly) + full-init dump-diffs byte-identical ×3. Swift reads its
+  // all-ASCII files with parse errors natively too (2026-12-04), on the same
+  // UTF-16 parse as C++ and Rust, at parity in emission order
+  // (docs/design/kernel-error-trees.md). Measured on tree-sitter-swift
+  // 0.7.4: 6% of Alamofire's Swift files have one, 0.5% of IceCubesApp's,
+  // 3% of GRDB.swift's, 13% of swift-crypto's, 6% of
+  // swift-composable-architecture's, 0.8% of swift-protobuf's and 28% of
+  // the Swift compiler's test inputs (`#if` around half a declaration,
+  // syntax newer than the grammar); its scanner asks the platform about
+  // characters, so only a Swift file with a parse error and a character
+  // outside ASCII still defers (54 of those 636 files).
   'swift',
   // R7b (2026-07-20): parity swept 0-diff on okio/okhttp/kotlinx.coroutines
   // (1,861 clean files byte-parity; KMP expect/actual synthesis identical —
