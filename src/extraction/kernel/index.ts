@@ -215,9 +215,14 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // Milestone 1 (2026-11-30): parity swept 0-diff on terraform-aws-vpc /
   // terraform-google-kubernetes-engine / cloudposse terraform-aws-components
   // + terraform-aws-eks and opentofu's .tf/.tfvars/.tofu files (4,004 clean
-  // files byte-parity of 4,007) + full-init dump-diffs byte-identical ×4. Error incidence is
-  // ~0% (the only deferrals are opentofu's deliberately invalid testdata,
-  // both-arm): any deferral on an ordinary module sweep is a walker-bug signal.
+  // files byte-parity of 4,007) + full-init dump-diffs byte-identical ×4.
+  // Terraform reads its all-ASCII files with parse errors natively too
+  // (2026-12-04), on the same UTF-16 parse as C++, at parity in emission
+  // order (docs/design/kernel-error-trees.md): its scanner asks the platform
+  // about characters, so only a Terraform file with a parse error and a
+  // character outside ASCII still defers. Real Terraform almost never has an
+  // error (the files with one are tools' deliberately invalid test inputs),
+  // so any deferral on an ordinary module sweep is a walker-bug signal.
   'terraform',
   // Rust-port milestone 1 (2026-11-30): a dialect of the TS/JS walker (the
   // reference is TypeScript's extractor plus the ArkUI shapes). Parity swept

@@ -98,7 +98,7 @@ pub fn policy_for(language: &str) -> Policy {
         "dart" => Policy::Ascii,       // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
         "nix" => Policy::All,          // no platform calls; walker at parity on error trees
         "vbnet" => Policy::Ascii,      // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
-        "terraform" => Policy::Defer,  // scanner asks the platform; walker not yet at parity on error trees
+        "terraform" => Policy::Ascii,  // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
         "solidity" => Policy::All,     // no scanner; walker at parity on error trees
         "erlang" => Policy::All,       // no platform calls; walker at parity on error trees
         "objc" => Policy::All,         // no platform calls; walker at parity on error trees

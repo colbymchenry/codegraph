@@ -25,6 +25,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - ColdFusion (CFML) files are now read by the native engine by default, which indexes most CFML projects faster.
 - Python files with syntax errors are now read by the native engine as well, with the same results as before.
 - VB.NET files with syntax errors are now read by the native engine as well, with the same results as before.
+- Terraform files with syntax errors are now read by the native engine as well, with the same results as before.
 - Dart files with syntax errors are now read by the native engine as well, with the same results as before.
 - R files with syntax errors are now read by the native engine as well, with the same results as before.
 - Lua and Luau files with syntax errors are now read by the native engine as well, with the same results as before.

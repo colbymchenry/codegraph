@@ -20,7 +20,10 @@
  * 2. the native UTF-16 tree is the wasm tree, node for node;
  * 3. the kernel's extraction equals the reference's in full objects, in
  *    emission order, errors included, or the kernel defers a tree with an
- *    error (Terraform's policy).
+ *    error. Terraform is on policy Ascii: these texts are all ASCII, so the
+ *    kernel reads each one, the ones whose tree has an error (an identifier
+ *    of 128 characters or more) from its UTF-16 tree; only a text outside
+ *    ASCII with an error defers.
  * The kernel half skips when no kernel binary is staged.
  */
 
