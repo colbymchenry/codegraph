@@ -107,6 +107,12 @@ npm i -g @colbymchenry/codegraph
 
 </details>
 
+On Alpine and other musl-based Linux systems, install Node.js 24 and set
+`export CODEGRAPH_NODE_PATH="$(command -v node)"` before running CodeGraph. The
+bundled Node requires glibc; this override uses your system Node instead. Keep
+it set for the shell or agent that starts CodeGraph. If the bundled native
+parser cannot load on musl, CodeGraph uses its WebAssembly parser instead.
+
 ### 2. Wire up your agent(s)
 
 In a **new terminal**, run the installer to connect CodeGraph to the agents you use:
