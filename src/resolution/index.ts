@@ -1258,6 +1258,7 @@ export class ReferenceResolver {
       },
 
       getNodeNamesOfKinds: (language, kinds) => this.queries.getNodeNamesOfKinds(language, kinds),
+      getNodeNamesOfLanguageKinds: (language, kinds) => this.queries.getNodeNamesOfLanguageKinds(language, kinds),
 
       rememberNode: (node: Node) => {
         if (!this.nodeByIdCache.has(node.id)) this.nodeByIdCache.set(node.id, node);

@@ -5117,6 +5117,19 @@ export class QueryBuilder {
     return [...runs].join('\n');
   }
 
+  /**
+   * The same names as getNodeNamesOfKinds, read through the language index
+   * (`+kind` keeps SQLite off the kind one): a project with no node of the
+   * language answers at once, where getNodeNamesOfKinds reads every node of
+   * the kinds to test its language.
+   */
+  getNodeNamesOfLanguageKinds(language: Language, kinds: readonly NodeKind[]): string[] {
+    const rows = this.db
+      .prepare(`SELECT name FROM nodes WHERE language = ? AND +kind IN (${kinds.map(() => '?').join(', ')})`)
+      .all(language, ...kinds) as Array<{ name: string }>;
+    return rows.map((r) => r.name);
+  }
+
   /** The names of a language's nodes of the given kinds (repeats included), decoding nothing else. */
   getNodeNamesOfKinds(language: Language, kinds: readonly NodeKind[]): string[] {
     // `+language`: the kind index narrows further than the language one.

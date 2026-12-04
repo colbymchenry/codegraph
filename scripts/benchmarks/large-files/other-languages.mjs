@@ -46,6 +46,16 @@ const fill = (unit, head = '', tail = '', size = bytes) => {
 /** How many units of about `each` bytes fill the size. */
 const count = (each) => Math.max(1, Math.floor(bytes / each));
 const one = (path, text) => ({ files: { [path]: text }, main: path });
+/** Small files of one language, `file(i)` each, until they hold the size between them. */
+const namesakes = (extension, file) => {
+  const files = {};
+  for (let i = 0, length = 0; length < bytes; i++) {
+    const text = file(i);
+    files[`test/t${i}.${extension}`] = text;
+    length += text.length;
+  }
+  return { files, main: `test/t0.${extension}` };
+};
 const hex = () => '0f3a'.repeat(Math.floor(bytes / 4));
 
 const CASES = {
@@ -112,6 +122,120 @@ const CASES = {
   'solidity/comments': () => one('src/Big.sol', 'pragma solidity ^0.8.0;\ncontract Big {\n  function use() public pure returns (uint) { return 1; }\n}\n' + fill((i) => `// a line of commentary, number ${i}\n`)),
   'terraform/comments': () => one('main.tf', 'variable "name" {\n  type = string\n}\n' + fill((i) => `# a line of commentary, number ${i}\n`)),
   'nix/comments': () => one('default.nix', '{ pkgs }:\n' + fill((i) => `# a line of commentary, number ${i}\n`) + '{ x = 1; }\n'),
+
+  // --- many small files that reuse the same type names --------------------------------------------
+  // A compiler's test suite: thousands of independent files each declaring its own `P`, `P1`, `C`
+  // and `S`. A supertype is found by name, so each name has as many declarations as there are
+  // files, and the walk up a class's supertypes for an inherited method reaches all of them: one
+  // level up for `only7`, two for `step7`, three for `top7`, and all of them for a method no
+  // class has. Each call is on a class only its own file declares, and each method name is its
+  // file's own: a call on a name every file declares (`S.m()`) loops over its declarations in the
+  // caller, and a method name every file declares is matched against all of them, which would grow
+  // as well. The supertype names themselves (`class C: P1`) still are, a smaller part. Each file
+  // also has some code of its own, as a test file does. The size here is the number of files, not
+  // one file's: four times the size is four times the files.
+  'swift/namesakes': () => namesakes('swift', (i) => `protocol P {
+  func top${i}()
+}
+
+protocol P1: P {
+  func step${i}()
+}
+
+class C: P1 {
+  func only${i}() {}
+}
+
+class D${i}: C {
+  func run() {
+    D${i}.only${i}()
+    D${i}.step${i}()
+    D${i}.top${i}()
+    D${i}.missing()
+  }
+}
+
+struct S: P1 {
+  func only${i}() {}
+}
+
+func check${i}(_ value: Int) -> Int {
+  return twice${i}(value) + once${i}(value)
+}
+
+func twice${i}(_ value: Int) -> Int {
+  return once${i}(once${i}(value))
+}
+
+func once${i}(_ value: Int) -> Int {
+  return value + 1
+}
+
+func table${i}() -> [Int] {
+  return [check${i}(1), check${i}(2), twice${i}(3), once${i}(4)]
+}
+
+func total${i}() -> Int {
+  var sum = 0
+  for value in table${i}() {
+    sum += check${i}(value)
+  }
+  return sum
+}
+`),
+  'kotlin/namesakes': () => namesakes('kt', (i) => `interface P {
+    fun top${i}()
+}
+
+interface P1 : P {
+    fun step${i}()
+}
+
+open class C : P1 {
+    fun only${i}() {}
+}
+
+class D${i} : C() {
+    fun run() {
+        D${i}.only${i}()
+        D${i}.step${i}()
+        D${i}.top${i}()
+        D${i}.missing()
+    }
+
+    companion object {
+        fun make(): D${i} = D${i}()
+    }
+}
+
+class S : P1 {
+    fun only${i}() {}
+}
+
+fun check${i}(value: Int): Int {
+    return twice${i}(value) + once${i}(value)
+}
+
+fun twice${i}(value: Int): Int {
+    return once${i}(once${i}(value))
+}
+
+fun once${i}(value: Int): Int {
+    return value + 1
+}
+
+fun table${i}(): List<Int> {
+    return listOf(check${i}(1), check${i}(2), twice${i}(3), once${i}(4))
+}
+
+fun total${i}(): Int {
+    var sum = 0
+    for (value in table${i}()) {
+        sum += check${i}(value)
+    }
+    return sum
+}
+`),
 
   // --- frameworks: one large routes file each -----------------------------------------------------
   'django/urls': () => {
