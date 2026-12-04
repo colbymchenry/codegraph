@@ -77,6 +77,11 @@
  *    CRLF; a PHANTOM error (the flag and no ERROR or MISSING node a cursor
  *    shows) is read too. A broken Kotlin file outside ASCII still defers; a
  *    clean one does not. The differences the walker had on clean trees before.
+ * 2s. Scala (policy Ascii): broken files, with braces and without, extract
+ *    through the kernel without deferring and equal the reference in full
+ *    objects (an edge's metadata too), in order, errors included; LF and CRLF,
+ *    spaces and tabs; the differences its walker had on clean trees before. A
+ *    broken Scala file outside ASCII still defers; a clean one does not.
  * 3. A language on policy Defer still defers a broken file.
  * 4. Policy Ascii, set per thread through the test-support export, on
  *    languages that ship on All.
@@ -2463,6 +2468,167 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
     }
   });
 
+  describe('2s. Scala reads its all-ASCII trees with errors natively', () => {
+    /** Every field and every nested value (an edge's metadata too), keys sorted, row order kept. */
+    const full = (result: ExtractionResult) => {
+      const norm = (v: unknown): unknown =>
+        Array.isArray(v) ? v.map(norm)
+          : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, norm((v as Record<string, unknown>)[k])]))
+          : v;
+      const rows = (list: object[]) => list.map((o) => {
+        const { updatedAt: _u, ...rest } = o as Record<string, unknown>;
+        return JSON.stringify(norm(rest));
+      });
+      return { nodes: rows(result.nodes), edges: rows(result.edges), refs: rows(result.unresolvedReferences), errors: rows(result.errors) };
+    };
+
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertScalaParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      delete process.env.CODEGRAPH_KERNEL_LANGS;
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('scala', source, 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'scala');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'scala');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = full(viaKernel!);
+      const w = full(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+    const tabs = (s: string): string => s.replace(/^((?: {2})+)/gm, (m) => '\t'.repeat(m.length / 2));
+
+    it('Scala is on policy Ascii', () => {
+      expect(kernel.debugErrorTreePolicy('scala')).toBe('ascii');
+    });
+
+    for (const [name, minNodes] of [['broken-shapes.scala', 25], ['broken-indent.scala', 15]] as const) {
+      it(`${name}, LF and CRLF, spaces and tabs`, () => {
+        assertScalaParity(`src/${name}`, read(name), 'E', minNodes);
+        assertScalaParity(`src/crlf-${name}`, crlf(read(name)), 'E', minNodes);
+        const tabbed = tabs(read(name));
+        expect(tabbed, `${name}: indented with tabs`).not.toBe(read(name));
+        assertScalaParity(`src/tabs-${name}`, tabbed, 'E', minNodes);
+        assertScalaParity(`src/tabs-crlf-${name}`, crlf(tabbed), 'E', minNodes);
+      });
+    }
+
+    // One shape per text (kernel-error-trees.md, Scala's table).
+    const SHAPES: Record<string, string> = {
+      // `val = …` recovers as a MISSING `_` wildcard: the hook finds no identifier and declines.
+      'a val without a name: no hook, walked as any node': 'object O {\n  val = compute(x)\n  def f = g()\n}\n',
+      'a var without a name, in a class and at the top': 'class A {\n  var = new B(helper(1))\n}\nvar = run(cb)\ndef cb(): Unit = ()\n',
+      // `val , ]` recovers as an `identifier` holding a zero-width MISSING keyword: the name is
+      // '', `if (!name) return false`, and the initializer's call is the enclosing scope's.
+      'a val whose name is empty: no hook, its initializer walked as any node': 'object O {\n  val , ] = f(x)\n}\n',
+      'a var whose name is empty, in a class': 'class C {\n  var , ^] = g(1)\n  def g(a: Int) = a\n}\n',
+      'a val with a missing initializer (the MISSING-only tree)': 'object O { val x = }\n',
+      'a supertype that is a zero-width MISSING type': 'object O { def f = 1 }\nclass A extends\n',
+      'a class header that ends at `extends`': 'class Empty extends\nobject O { def f = new Empty }\n',
+      'a `new` without a type': 'object O {\n  def f = new\n  def g = new A(\n}\n',
+      'an import with an error in it': 'import a.{b, => }\nimport c.d(e(f))\nimport\nobject O { def h = e(1) }\n',
+      'a def without a name, in an object and at the top': 'object O {\n  def (x: Int) = g(x)\n  def k = 1\n}\ndef (y: Int): Int = h(y)\n',
+      'a def whose parameters never close, then a good one': 'class A {\n  def f(a: Int, b: = a\n  def g(): Int = f(1, 2)\n}\n',
+      'enum cases with an empty name and parameters that never close': 'enum E {\n  case A, , B\n  case C(x: Int extends E\n  case D\n}\n',
+      'an extension whose method is broken, braced and braceless': 'extension (s: String) {\n  def twice = s +\n  def thrice = s * 3\n}\nextension (i: Int)\n  def half = i /\n  def double = i * 2\n',
+      'a given with a broken body': 'given Ordering[Int] with\n  def compare(a: Int, b: Int) = a.compare(\ngiven x: Show[Int] = Show.from(_.toString\n',
+      'an annotation on a broken def': '@deprecated("x") @inline def f(a: Int = g(a\nobject O { @tailrec def h(n: Int): Int = h(n - 1) }\n',
+      'a chain on a companion factory and an instance, broken': 'object O {\n  Foo.create().bar(\n  list.map(_ + 1).filter(\n  Foo(1).baz()\n}\n',
+      'function values beside an error': 'object O {\n  def cb(): Unit = ()\n  def f = run(cb, handler _, \n  x.cb = cb\n  y = cb\n}\n',
+      'constants read by a broken method': 'object Limits {\n  val MaxSize = 3\n  val MinSize = MaxSize - 1\n  def ok(n: Int) = n < MaxSize && (\n}\n',
+      'an XML literal that never closes': 'object V {\n  def page = <div>{render()</div>\n  def render() = 1\n}\n',
+      'a match whose case never closes': 'def f(x: Any) = x match {\n  case s: String => g(s\n  case _ => h()\n}\n',
+      'a bare end marker, then a body that never closes': 'object A:\n  def f = 1\nend\nobject C:\n  def g = f(\n',
+      'a type alias without a type': 'type T =\ntype U[A] = List[A]\nobject O { type V = }\n',
+      'a package clause and a package object, broken': 'package a.b\npackage object c {\n  def f = g(\n}\npackage d {\n  class E\n',
+      'string interpolations that never close': 'object O {\n  val a = s"x ${f(1)"\n  val b = f"${g}%d\n  def h = 1\n}\n',
+      'nothing but an error (no symbol: the parse warning)': '$$$ ( ( (\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertScalaParity('src/shape.scala', text);
+        assertScalaParity('src/shape-crlf.scala', crlf(text));
+      });
+    }
+
+    // Differences the walker had on CLEAN trees before it read trees with errors.
+    const CLEAN: Record<string, string> = {
+      // extractScalaReturnType's `/^[A-Za-z_]\w*$/`: JavaScript's `\w` is ASCII.
+      'a return type with a letter outside ASCII': 'object O {\n  def f(): Café = ???\n  def g(): Größe.Typ = ???\n}\n',
+      // The #750 re-encode's inner callee drops JavaScript's `\s` (U+FEFF yes, U+0085 no), here in a comment.
+      'a BOM in a comment inside a companion chain\'s inner callee': 'object O {\n  def f = Foo/*\ufeff*/.create().bar()\n}\n',
+      'a NEXT LINE in a comment inside a companion chain\'s inner callee': 'object O {\n  def f = Foo/*\u0085*/.create().bar()\n}\n',
+    };
+    for (const [shape, text] of Object.entries(CLEAN)) {
+      it(`clean tree: ${shape}, and the same text broken`, () => {
+        assertScalaParity('src/clean.scala', text, 'C');
+        assertScalaParity('src/clean-crlf.scala', crlf(text), 'C');
+        const broken = `${text}def z( = {\n`;
+        // eslint-disable-next-line no-control-regex
+        if (/^[\x00-\x7f]*$/.test(text)) assertScalaParity('src/broken.scala', broken);
+        else expect(() => kernel.extractFile('src/broken.scala', broken, 'scala', BUDGET_MS)).toThrow(/^defer: parse tree contains errors/);
+      });
+    }
+
+    // A PHANTOM tree: the root says hasError and the walk meets no ERROR and no MISSING node,
+    // because the one MISSING node is a hidden token of the external scanner (an outdent, the
+    // end of a string). The reference reads such a tree as it stands; so does the kernel.
+    const PHANTOMS: Record<string, string> = {
+      'a match type in parentheses (a MISSING outdent)': 'type T = (A match\n  case B => C,\n  D)\nobject O { def f = g(1) }\n',
+      'an interpolated string ended by an escape (a MISSING string end)': 'object O {\n  def f = f"a\\"\n  def g = h()\n}\n',
+    };
+    for (const [shape, text] of Object.entries(PHANTOMS)) {
+      it(`phantom: ${shape}`, () => {
+        for (const source of [text, crlf(text)]) {
+          const dump = kernel.debugTree('scala', source, 'utf16', BUDGET_MS);
+          expect(dump[0], 'the root says hasError').toBe('E');
+          const flags = dump.split('\n').slice(1).filter(Boolean).map((l) => l.split(' ').pop()!);
+          expect(flags.filter((f) => f[1] === 'm' || f[2] === 'e'), 'no ERROR and no MISSING node is walked').toEqual([]);
+          assertScalaParity('src/phantom.scala', source);
+        }
+      });
+    }
+
+    it('the parse warning of a file with no symbol is the reference\'s; an import is a symbol', () => {
+      const result = assertScalaParity('src/only_errors.scala', '$$$ ( ( (\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'src/only_errors.scala: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertScalaParity('src/import_only.scala', 'import a.b\n$$$ ( ( (\n').errors).toEqual([]);
+    });
+
+    it('a broken file outside ASCII defers, a clean one does not', () => {
+      const wide = read('broken-wide.scala');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('scala', source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('src/broken-wide.scala', source, 'scala', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      // The same text repaired: clean, outside ASCII, read by the kernel, at parity. The pattern
+      // holds no line end, so a CRLF checkout (Windows) is repaired too, and a pattern that
+      // matches nothing fails here by name.
+      const clean = wide.replace('hallo("ü😀"', 'hallo("ü😀")');
+      expect(clean).not.toBe(wide);
+      expect(kernel.debugTree('scala', clean, 'utf8', BUDGET_MS).startsWith('C')).toBe(true);
+      assertScalaParity('src/clean-wide.scala', clean, 'C', 5);
+      assertScalaParity('src/clean-wide-crlf.scala', crlf(clean), 'C', 5);
+    });
+  });
+
   describe('3. a language on policy Defer still defers a broken file', () => {
     for (const language of Object.keys(SNIPPETS)) {
       it(language, () => {
@@ -2477,8 +2643,8 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
       });
     }
 
-    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript, cfquery, typescript, tsx, javascript, jsx, arkts, php, csharp, ruby, swift and kotlin is on Defer', () => {
-      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii', php: 'ascii', csharp: 'ascii', ruby: 'ascii', swift: 'ascii', kotlin: 'ascii' };
+    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript, cfquery, typescript, tsx, javascript, jsx, arkts, php, csharp, ruby, swift, kotlin and scala is on Defer', () => {
+      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii', php: 'ascii', csharp: 'ascii', ruby: 'ascii', swift: 'ascii', kotlin: 'ascii', scala: 'ascii' };
       const policies = Object.fromEntries(Object.keys(SNIPPETS).map((l) => [l, kernel.debugErrorTreePolicy(l)]));
       for (const [language, policy] of Object.entries(policies)) {
         expect(policy, language).toBe(shipped[language] ?? 'defer');

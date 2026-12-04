@@ -159,10 +159,12 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // compiler/src + library/src + full-init dump-diffs byte-identical.
   // Error incidence is bimodal: mainstream Scala-2-style repos ~0-2%
   // (os-lib 0%, cats 1.8%) but scala-3-frontier code runs 10-18% with
-  // PHANTOM-dominated error sets (hasError=true, zero ERROR nodes —
-  // capture-checking `^` types; defer on the FLAG). Sweeps over
-  // scala3-style repos use --max-deferral 0.3 (swift precedent); a
-  // deferral JUMP on cats/os-lib-style code is the bug signal.
+  // PHANTOM-dominated error sets (hasError=true, no ERROR and no MISSING
+  // node). Scala reads its all-ASCII files with parse errors natively too
+  // (2026-12-04), phantoms included, on the same UTF-16 parse as C++, at
+  // parity in emission order (docs/design/kernel-error-trees.md): its
+  // scanner asks the platform about characters, so only a Scala file with a
+  // parse error and a character outside ASCII still defers.
   'scala',
   // R7b batch 4 (2026-07-20): parity swept 0-diff on shelf/bloc/flutter +
   // full-init dump-diffs byte-identical. Error incidence 3.4-20.7% both-arm

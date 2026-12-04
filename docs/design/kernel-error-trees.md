@@ -2,7 +2,7 @@
 
 **Status:** the mechanism is in every walker; Python, Java, Go, C, Objective-C, Pascal, Solidity, Nix, COBOL, Erlang, CFScript and CFQuery use it for
 every file (policy `All`; Python, Java, Go, C, Objective-C and Pascal parse
-every file once, as UTF-16 only: "Which parse comes first" below) and C++, Rust, TypeScript, TSX, JavaScript, JSX, ArkTS, PHP, C# and Ruby for every all-ASCII file (policy `Ascii`);
+every file once, as UTF-16 only: "Which parse comes first" below) and C++, Rust, TypeScript, TSX, JavaScript, JSX, ArkTS, PHP, C#, Ruby, Swift, Kotlin and Scala for every all-ASCII file (policy `Ascii`);
 every other language still defers a tree with an error (policy `Defer`). This document is the design, the evidence, and the recipe for
 moving one more language over.
 
@@ -4127,6 +4127,230 @@ kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
 1,194 tests passed; the error-tree and function-pointer test files 679 tests
 passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
 macOS's counts line for line on Exposed, koin, moshi and okhttp, and on one
+repository of each language landed before (22 ids in 21 sweeps); 45 sweeps in
+all (12 more repositories of the languages landed before), 0 differences. The
+full suite: 1,031 files passed and 2 skipped, 14,036 tests passed, 0 failed.
+Speed was not measured on Linux.
+
+## Scala (policy `Ascii`)
+
+tree-sitter-scala's scanner asks the platform about characters, so its UTF-16
+tree is the reference's only for an all-ASCII text: `scala` is on `Ascii`, as
+C++, Rust and the TypeScript family are. A Scala file with a parse error and a
+character outside ASCII still defers, with the ordinary `defer:` message;
+every other Scala file is read natively. Scala has no branch of its own that
+tests `hasError`: the work was the walker (`scala.rs`) read against
+`languages/scala.ts` and every path of `tree-sitter.ts`, `function-ref.ts` and
+`tree-sitter-helpers.ts` a Scala node reaches, function by function. Two of
+the differences it found were on clean trees, there before the walker read
+trees with errors (marked *clean* below). Every one a text reaches is pinned
+in `kernel-error-tree-parity.test.ts`.
+
+**Phantoms.** A Scala tree may say `hasError` and hold no `ERROR` node and no
+MISSING node a walk meets: the missing token is a hidden one of the external
+scanner (the outdent that ends an indented region, the end of a single-line
+string), which no cursor and no list of children shows. The kernel used to
+defer such a tree on the flag. The reference reads it as it stands, and only
+its parse warning reads the flag; so does the walker now. They are rare on
+this grammar: 2 of the 653 files with an error on the
+corpora below, both in the Scala 3 compiler's tests (`tests/pos/i25513.scala`,
+a match type in parentheses; `tests/untried/neg/t8266-invalid-interp.scala`,
+`f"a\"`). (The 10 to 18% share of files with an error, most of them phantoms,
+that the routing comment records for Scala 3 code was measured on an older
+grammar revision.) On every file the UTF-16 tree says `hasError` exactly when
+the UTF-8 tree does, and equals the wasm tree.
+
+| Shape | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse (`$$$ ( ( (`) | warns `parse produced no symbols (tree has errors)`; every node but the file is a symbol, an import too | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| a `val` / `var` whose pattern names nothing: an `identifier` holding a zero-width MISSING keyword (`val , ] = f(x)`) | `getValVarName` gives `''`, `if (!name) return false`: the hook declines and the ladder walks the node as any, its initializer's calls the enclosing scope's | the `visitNode` hook | took the node, made none and walked nothing | an empty name declines (`val = x` recovers as a MISSING `_` wildcard, which names nothing on both) |
+| a supertype, or the type of a `new`, that is a zero-width MISSING node (`class A extends` at the end of a file, `object O { def f = new }`) | `if (name)`: no `extends` / `instantiates` reference | `extractInheritance` (Scala branch), `extractInstantiation` | a reference named `''` | no reference for an empty name |
+| a return type with a letter outside ASCII (`def f(): Café`, *clean*) | `/^[A-Za-z_]\w*$/`: JavaScript's `\w` is ASCII, no return type | `getReturnType` (scala.ts) | the `regex` crate's Unicode `\w`: `Café` | `[A-Za-z0-9_]` |
+| U+FEFF or U+0085 in a companion chain's inner callee (`Foo/*﻿*/.create().bar()`, *clean*, in a comment) | `.replace(/\s+/g, '')`: JavaScript's `\s`, U+FEFF yes, U+0085 no | `extractCall` (#750 re-encode), `getReturnType` | `char::is_whitespace`, the reverse for both | `is_js_space` |
+| the same characters at the edge of an import's statement, a return type, an annotation's name, an assignment's right side | JavaScript's `trim()` | `extractImport`, `getReturnType`, `extractDecoratorsFor`, `captureFnRefCandidates` | Rust's `trim` | `js_trim` (no text reaches it today: a node's text starts and ends on a token) |
+| an import with an error in it (`import a.{b, c(d)}`, `import`) | `extractImport`, then the children walked (`skipChildren` stays false) | `dispatchNode` | skipped the children | the children walked (no text found in 400,000 texts built to look for one puts a call, a `new`, a definition or an argument in an import) |
+| a `def` in a class with no name at all | `extractMethod` has no `<anonymous>` test: a method named `<anonymous>`; `extractFunction` walks the body | `extractMethod`, `extractFunction` | walked the body in both | the reference's two paths (the grammar requires `name`, so a MISSING node keeps it present, and an empty name makes no node on either: kept as the reference's text) |
+| a type alias's `value` field; `nil_literal` among literal receivers; `union` / `enum_member` on the stack | `extractTypeRefsFromSubtree` of the `value`; the shared lists | `extractTypeAlias`, `extractCall`, `isInsideClassLikeNode` | none of the three | the reference's text (none reachable: Scala's alias field is `type`, the grammar has no `nil_literal`, a Scala walk never pushes those kinds) |
+| an `ERROR` child of the file, of a template body, of a block, of an indented block | recursed into like any node | `dispatchNode`, `visitFunctionBody` | the same | none |
+| a definition named by a zero-width MISSING identifier (`case class (a: Int)`, `def = (x: Int) = g(x)` in a class) | `createNode` returns null for an empty name, and nothing below it is walked | `createNode` | the same | none |
+| braceless code whose indentation error recovery guessed at, tabs against spaces, CRLF | the reference's tree as it stands | — | read through the same tree | none |
+| a Scala text with an error and a character outside ASCII | — | — | defers (`Ascii`) | none |
+
+Read against the reference with no change needed: the val/var hook's
+enclosing-definition walk (tree-sitter's own `parent`, exact on any tree),
+its type references and initializer walk; `enum_case_definitions` and
+`extension_definition`; `extractClass` (a bodiless class walks its header),
+`extractEnum`, `extractTypeAlias`'s plain path; `scalaBaseTypeName`;
+`extractTypeAnnotations` (every curried parameter list, the first type
+parameter list); `extractStaticMemberRef`; `extractDecoratorsFor` (the
+leading mark is dropped once, as the reference's `replace(/^[:.]/, '')`
+does: the same names as before on every text); the body walker
+`visitFunctionBody`, where no hook runs; the function-value capture
+(`SCALA_SPEC`, its `postfix_expression` unwrap) and flush; the
+value-reference flush with its look at a scope's next sibling;
+`extractVisibility` and `isStatic` (a modifiers node's TEXT with `includes`,
+the same test in both); the signature (`sig || undefined`). `scala.ts` keeps
+no state between files or calls.
+
+Shapes left deferring: a Scala file with a parse error and a character
+outside ASCII (policy).
+
+Reference bugs met and kept: none new. A type alias references nothing (the
+shared code reads a `value` field, Scala's is `type`), as the walker's
+`extract_type_alias` says.
+
+### Results for Scala
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Where the errors are.** Mainstream Scala parses clean: os-lib (61 files),
+playframework (861) and scalachess (194, 1 with an error) are clean or close
+to it, and so is lila (1,569 files written without braces, 3 with an
+error). The files with errors are test inputs and generated code: the Scala
+3 compiler's repository 511 of 19,315 (its `tests/neg` and `tests/pos` hold
+the deliberate errors and the newest syntax), scala/scala 127 of 9,465, and
+ScalaPB's generated protobuf code 4 of 472. Of those 653 files 646 are all
+ASCII and now read natively (99%); 7 still defer by policy (the compiler's
+repository 4, scala/scala 3), and none of the 7 begins with a byte order
+mark.
+
+**Parity, real code** (`kernel-parity.mjs --lang scala`, then the
+emission-order check over the same files): os-lib 61 files (0 read from a
+tree with an error), scalachess 194 (1), playframework 861 (0), ScalaPB 472
+(4), lila 1,569 (3), the Scala 3 compiler 19,315 (511, 4 deferred),
+scala/scala 9,465 (127, 3 deferred); every deferral a file with a parse
+error and a character outside ASCII. 0 differences and 0 kernel failures,
+in sets and in emission order.
+
+**Parity, damaged and scrambled code** (os-lib, scalachess, playframework,
+ScalaPB, the compiler's `tests/neg` and scala/scala's `test/files/neg`,
+5,284 files): `--damage 3` with seeds 101 and 202, 31,704 damaged texts
+(42,272 compares with the files as written), 12,694 read from a tree with an
+error, 2,991 deferred by policy; `--scramble 10` with seeds 303 and 404,
+105,680 scrambled texts, 54,473 read from a tree with an error, 48,844
+deferred by policy; 0 differences, 0 kernel failures, 0 timeouts.
+Random-token and hand-built texts (the characters JavaScript and Rust
+disagree on, braced and braceless shapes, tabs, CRLF, empty names, broken
+imports, givens, extensions, match types, XML, interpolations), 43,229 over
+two seeds: every tree read through the policy equal to the wasm tree, 0
+differences, 0 failures, 0 deferrals outside the policy. The same texts of
+one seed on the previous build's walker with the policy forced to `Ascii`:
+7,230 differences (7,186 parse warnings, 17 references named `''`, 18 calls
+of an initializer whose `val` names nothing, 9 return types outside ASCII).
+The crash check (the Scala walker fed cut and damaged Scala, Kotlin and Java
+files through `extractFile`): 8,982 cases, 0 crashes, 0 errors that were
+neither `defer:` nor `timeout:`. One of its synthetic texts, 20,000 `[`
+then 20,000 `]`, is a tree with an error that the kernel now reads in two
+native parses of about 3.5 s each; the reference's wasm parse of it runs out
+of its 10 s budget, on the previous build as on this one, so the file's
+result is the reference's timeout there and the kernel's reading here.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build, both
+parsers, on one repository per kernel language, four CFML repositories and
+the test fixtures: 31 of 31 graphs identical each way; scalachess,
+playframework, ScalaPB and lila, both parsers: 4 of 4 identical (the Scala 3
+compiler's repository and scala/scala are not compared as graphs: a whole
+index of the compiler's repository does not finish resolution on the
+previous build either). The every-language sweep over one repository per
+language: the same counts, deferrals and differences per language as the
+previous build, but for Scala's own row (27 texts with an error: 27 deferred
+before, 20 read and 7 deferred by policy now, 0 differences).
+
+**Speed** (interleaved medians of seven rounds, whole-folder extraction on
+the engine's path; load average about 2):
+
+- Error files, this build's kernel arm, the reference arm, and the previous
+  build's kernel arm (which deferred every file with an error): the
+  compiler's `tests/neg` (2,112 files, 152 deferred before, 0 now) 252.8 /
+  447.2 / 277.1 ms; scala/scala's `test/files/neg` (1,584 files, 88
+  deferred before, 2 now) 219.3 / 389.1 / 236.7 ms.
+- Clean path against the previous build (`scala` now asks every text
+  whether it is all ASCII before the parse): os-lib 64.2 → 63.9 ms,
+  playframework 765.8 → 771.3 ms, lila 1,314.2 → 1,307.8 ms, scalachess
+  206.3 → 204.3 ms (no shared code changed; no sign common to all four).
+- Large files (best of five, one generated file a shape at 0.3, 1.2 and 3.9
+  MB, kernel against reference): many members of a class with braces, broken
+  locally, 146 / 189, 578 / 713, 1,872 / 2,325 ms; the same without braces
+  130 / 195, 517 / 750, 1,674 / 2,438 ms; one large `match` that ends in an
+  error 109 / 202, 437 / 791, 1,432 / 2,692 ms. Four times the size costs
+  four times the time on both arms. A broken file is parsed twice in full
+  (UTF-8, then UTF-16), wherever its error is: the clean twins of the same
+  files take 1,265, 1,094 and 1,049 ms at 3.9 MB, so a broken file costs the
+  kernel 1.4 to 1.5 times a clean one, still under the reference's time.
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): the walker in full against `languages/scala.ts` and every
+path of the shared extractor a Scala node reaches: the `val` / `var` hook (the
+name it reads, its signature, which tests the type node and not its text, its
+walk to the enclosing definition), the enum cases and extensions, the two
+paths of a `def` (a function's body is walked for `<anonymous>`, a method has
+no such test), `extractCall` with the companion-chain encoding and its
+JavaScript character classes, the `lastIndexOf` arithmetic of an annotation's
+name, inheritance and instantiation, the function-value capture and the
+value-reference flush. The review raised no finding. Scala's walker asks
+tree-sitter for a value-reference scope's next sibling on every tree, as it
+did before this change; that was timed linear (75 / 300 / 1,252 ms for one
+clean object of 5,000 / 20,000 / 80,000 members).
+
+The reviewer's own build and repositories the runs above did not use (cats,
+circe, fs2, scalafmt, scopt, upickle: 2,011 files), macOS: random-token and
+hand-built texts (572 of them written from the reference's side before the
+change was reported) 104,872 over two seeds, every tree equal to the wasm tree
+where read; `--damage 3`, two seeds, 16,000 texts, 3,291 from a tree with an
+error; `--scramble 8`, two seeds, 21,121 compares, 16,154 on a tree with an
+error; 0 differences in all three. Whole-project graphs against the previous
+build, one repository per language and the six above: 32 of 32 identical.
+Speed (medians of seven rounds, three arms in turn; the previous kernel build
+/ this one / the reference): cats 617 / 618 / 1,156 ms, fs2 385 / 387 / 726
+ms, scalafmt 384 / 367 / 631 ms, circe 173 / 173 / 337 ms, the Scala 3
+compiler's `tests/neg` 277 / 253 / 446 ms. Broken files of 0.3 / 1.2 / 3.9 MB,
+linear in three shapes: a class with braces 147 / 581 / 1,870 ms against the
+reference's 186 / 722 / 2,353, the same without braces 128 / 522 / 1,628
+against 200 / 762 / 2,324, one `match` that ends in an error 111 / 443 / 1,426
+against 199 / 801 / 2,719.
+
+The change was then put on the stack by the reviewer: main gained three
+languages after the commit was written, so the shared test file, the changelog
+and the document were merged keeping every language, this change's section of
+the test file under the next letter; the walker, its fixtures and its parity
+test are the reviewed commit's, byte for byte. This change was checked as the
+third of three changes stacked on main in the order they land (Swift, Kotlin,
+Scala): each layer on its own tree, and the whole on the head of the stack. On
+this change's own tree, macOS: the build and the kernel build are clean;
+`cargo test --release` 99 passed; the kernel suites 32 files, 1,197 tests
+passed. On the head of the stack, macOS: the regression gate (`npm run gate`)
+PASS (174 projects, 171 growth cases, `expected.json` unchanged); the full
+suite 1,031 files passed and 2 skipped, 14,046 tests passed, 0 failed. Scala
+against the reference there, full objects in emission order: 32,434
+random-token and hand-built texts (the reviewer's 572 among them), every tree
+equal to the wasm tree where read, 0 differences. `kernel-parity.mjs --damage
+1 --scramble 4` over circe, fs2, scopt and upickle: 5,202 texts, 3,548
+compared (1,654 deferred: a text with an error and a character outside ASCII),
+2,040 of them on a tree with an error, 0 differences; the same sweep over one
+repository of each language landed before (22 ids in 21 sweeps), 0
+differences. Speed on macOS, whole folders on the engine's path, the default
+route against the reference (medians of seven interleaved rounds, node counts
+equal): circe 337 → 174 ms, fs2 727 → 386 ms, cats 1,166 → 620 ms, scalafmt
+631 → 368 ms (1.71 to 1.94 times the reference's speed).
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,194 tests passed; the error-tree test file and the languages' own test files
+40 files, 915 tests passed. Scala against the reference in emission order:
+circe, fs2, scopt and upickle with damage, 3,456 texts, 698 from a tree with
+an error, and 32,434 random-token and hand-built texts; 0 differences.
+`kernel-parity.mjs --damage 1 --scramble 4` with one seed gives macOS's counts
+line for line on all four repositories and on one repository of each language
+landed before (22 ids in 21 sweeps). Speed there, the default route against
+the reference (medians of three passes, arms in turn, twice): circe 418 → 195
+ms, fs2 914 → 434 ms (2.11 to 2.14 times). The full suite: 1,028 files passed
+and 5 skipped, 13,947 tests passed, 0 failed.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,194 tests passed; the error-tree and function-pointer test files 679 tests
+passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on circe, fs2, scopt and upickle, and on one
 repository of each language landed before (22 ids in 21 sweeps); 45 sweeps in
 all (12 more repositories of the languages landed before), 0 differences. The
 full suite: 1,031 files passed and 2 skipped, 14,036 tests passed, 0 failed.
