@@ -39,6 +39,12 @@ extern "C" {
 extern "C" {
     fn tree_sitter_swift() -> *const ();
 }
+// Vendored ruby grammar (build.rs-compiled C — crate 0.23.1's src/ with
+// upstream's heredoc-word scanner fix ad907a69, which no release carries yet;
+// see grammars/ruby and docs/grammars/tree-sitter-ruby.md).
+extern "C" {
+    fn tree_sitter_ruby() -> *const ();
+}
 // Vendored nix grammar (build.rs-compiled C — 3d0173d regenerated at ABI 15,
 // the generation the vendored wasm was built from; see grammars/nix and the
 // nix checklist).
@@ -119,9 +125,12 @@ pub fn grammar_for(language: &str) -> Option<Language> {
         // R7b: 0.23.5, table-identical to the vendored ABI-15 wasm (#717;
         // verified against the crates.io tarball — csharp checklist header).
         "csharp" => Some(tree_sitter_c_sharp::LANGUAGE.into()),
-        // R7b: v0.23.1, sha-matched with the vendored wasm (grammars.ts).
-        // Content bump only — the tag's parser.c is still ABI 14.
-        "ruby" => Some(tree_sitter_ruby::LANGUAGE.into()),
+        // R7b: crate v0.23.1's src/ with upstream's scanner fix ad907a69,
+        // compiled in build.rs; the vendored wasm is built from the same
+        // files (grammars.ts). The tag's parser.c is still ABI 14.
+        "ruby" => {
+            Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_ruby) }.into())
+        }
         // R7b: v0.24.2, the full HTML-interleaving variant — LANGUAGE_PHP,
         // NEVER LANGUAGE_PHP_ONLY (which errors on leading HTML).
         "php" => Some(tree_sitter_php::LANGUAGE_PHP.into()),

@@ -110,6 +110,35 @@ fn main() {
     swift.compile("tree-sitter-swift");
     println!("cargo:rerun-if-changed=grammars/swift");
 
+    // Ruby grammar — vendored C. The crates.io tree-sitter-ruby 0.23.1
+    // tarball's src/ (tag v0.23.1, 71bd32fb76), with scanner.c taken from
+    // upstream commit ad907a69da0c8a4f7a943a7fe012712208da6dee ("scanner: fix
+    // heredoc serialization buffer overflows", in no release yet): 0.23.1
+    // stores an open heredoc's word length in one byte, so a word of 256
+    // characters or more fails the scanner's assertion when its state is
+    // restored, and the process aborts. The patch is
+    // docs/grammars/tree-sitter-ruby.patch, and
+    // src/extraction/wasm/tree-sitter-ruby.wasm is built from the same files
+    // (docs/grammars/tree-sitter-ruby.md). parser.c and tree_sitter/ are the
+    // tarball's, unchanged (ABI 14):
+    //   parser.c  4ce468358b6f4e25a35c8cf6bc0eaf60665bc22d602f8c939323c2347255cd15
+    //   scanner.c e7a6196d6e78bf4c6728502e924c867dee5d851c6253e43fcdb8ba169009bc58 (0.23.1's)
+    //   scanner.c 88c1c036d5af7c22a1bc9cc5e50411d414ac9624afed676d42957c566ac4083d (ad907a69's, as vendored)
+    // Flags crib the tarball's own bindings/rust/build.rs (c11,
+    // -Wno-unused-value). parser.c is ~15 MB.
+    let mut ruby = cc::Build::new();
+    ruby.std("c11");
+    ruby.include("grammars/ruby");
+    ruby.file("grammars/ruby/parser.c");
+    ruby.file("grammars/ruby/scanner.c");
+    ruby.flag_if_supported("-Wno-unused-value");
+    ruby.flag_if_supported("-Wno-unused-parameter");
+    ruby.flag_if_supported("-Wno-unused-but-set-variable");
+    ruby.flag_if_supported("-Wno-trigraphs");
+    ruby.flag_if_supported("-utf-8"); // msvc
+    ruby.compile("tree-sitter-ruby");
+    println!("cargo:rerun-if-changed=grammars/ruby");
+
     // Nix grammar — vendored C. The vendored wasm is nix-community/
     // tree-sitter-nix @ 3d0173d903e6 REGENERATED with tree-sitter-cli 0.25.10
     // (ABI 15 — the commit's checked-in parser.c, and crates.io 0.3.0's, are

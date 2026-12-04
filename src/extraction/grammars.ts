@@ -412,9 +412,13 @@ const VENDORED_WASM_LANGS: ReadonlySet<GrammarLanguage> = new Set([
   // 2023-era tree-sitter-wasms build (ABI 14 → 15).
   'rust',
   // R7b (Ruby kernel port prep): tree-sitter-ruby v0.23.1 (71bd32f),
-  // parser.c/scanner.c sha-matched against the crates.io tarball. Replaces the
+  // parser.c sha-matched against the crates.io tarball. Replaces the
   // ^0.20.1 tree-sitter-wasms build. Content bump only — the tag's checked-in
-  // parser.c is still ABI 14 (predates the ABI-15 generator).
+  // parser.c is still ABI 14 (predates the ABI-15 generator). scanner.c is
+  // upstream's at ad907a69 (a heredoc word of 256 characters or more aborted
+  // 0.23.1's scanner; no release carries the fix yet), and the kernel compiles
+  // the same files (codegraph-kernel/grammars/ruby) — see
+  // docs/grammars/tree-sitter-ruby.md.
   'ruby',
   // R7b (PHP kernel port prep): tree-sitter-php v0.24.2 (5b5627f), the FULL
   // `php` grammar variant (HTML interleaving — php_only errors on leading
