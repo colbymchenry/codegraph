@@ -18,10 +18,21 @@
 //! instantiates refs (constructors are capitalized `calls`), the qualified-
 //! receiver `com::qext` bug, the paren-then-lambda `trailing()` garbage
 //! callee, and the packaged-file value-ref target drop (namespace parents are
-//! not accepted). The fun-interface misparse-recovery hook branches are
-//! DEFER-SHIELDED (every such file has_error → wasm) and are not ported.
-//! Positions in UTF-16 code units. Expected deferral 4.7–8.5% (both-arm,
-//! grammar-inherent — incl. phantom errors: trust the has_error FLAG).
+//! not accepted). Positions in UTF-16 code units.
+//!
+//! Trees with errors (policy `Ascii`, crate::tree; docs/design/kernel-error-trees.md):
+//! an all-ASCII file whose tree has an error is read from its UTF-16 tree, the
+//! reference's own, so the walker takes the reference's paths for a broken file
+//! too: the `fun interface` recovery of the visitNode hook (an `ERROR` or a
+//! `function_declaration` holding `fun` and a type named `interface` is an
+//! interface; a `lambda_literal` after such an `ERROR` is its body), the
+//! `ERROR` body `resolveBody` takes before a `class_body`, an empty receiver or
+//! name that a TEXT test in the reference treats as absent, and the parse
+//! warning of a file with no symbol. A tree may have the error flag and hold no
+//! `ERROR` and no MISSING node a cursor shows (a hidden MISSING token, the
+//! PHANTOM error): it is read as it stands, as the reference reads it; only
+//! the parse warning reads the flag. A file with an error and a character
+//! outside ASCII still defers (the scanner asks the platform about characters).
 
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
@@ -58,7 +69,7 @@ fn is_literal_receiver(kind: &str) -> bool {
             | "float_literal" | "int_literal" | "decimal_integer_literal" | "real_literal"
             | "char_literal" | "character_literal" | "rune_literal" | "regex" | "regex_literal"
             | "true" | "false" | "boolean_literal" | "bool_literal" | "none" | "null" | "nil"
-            | "null_literal" | "undefined"
+            | "nil_literal" | "null_literal" | "undefined"
             | "list" | "list_literal" | "array" | "array_literal" | "array_creation_expression"
             | "dictionary" | "dict_literal" | "object" | "tuple" | "set"
     )
@@ -68,6 +79,13 @@ fn is_literal_receiver(kind: &str) -> bool {
 fn ascii_ident_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[A-Za-z_][0-9A-Za-z_]*$").unwrap())
+}
+/// The word `interface`, as a literal: the regex crate finds a literal with
+/// a vectorized substring search, where `str::match_indices` reads the text
+/// a byte at a time on some targets (a cost every clean file paid).
+fn interface_word_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new("interface").unwrap())
 }
 /// extractStaticMemberRef's capitalized-receiver test.
 fn capitalized_re() -> &'static Regex {
@@ -284,6 +302,15 @@ pub struct Walker<'t> {
     fs_values: HashMap<String, u32>,
     fs_value_counts: HashMap<String, u32>,
     value_scopes: Vec<ValueScope<'t>>,
+    /// Whether the tree has an error. Without one the tree holds no `ERROR`
+    /// node and no `function_body` outside a function, so the questions only
+    /// such a node answers yes to (a `lambda_literal` after an `ERROR`, a value
+    /// scope's body as its next sibling) are not asked of tree-sitter.
+    tree_has_error: bool,
+    /// Where the word `interface` is written in the source, in order (the
+    /// hook's `fun interface` test asks it of every function: see
+    /// `is_fun_interface_node`).
+    interface_at: Vec<usize>,
 }
 
 pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
@@ -293,10 +320,10 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(kotlin) failed: {e}"))?;
-    // Defers a tree with an error (policy `Defer`, crate::tree) on the flag,
-    // which includes the PHANTOM errors (complete CSTs with hasError set) and
-    // every fun-interface misparse.
+    // Policy `Ascii` (crate::tree): an all-ASCII text with an error comes back
+    // as its UTF-16 tree, the reference's; one outside ASCII defers.
     let tree = crate::tree::parse(&mut parser, source, "kotlin")?;
+    let tree_has_error = tree.root_node().has_error();
 
     let mut w = Walker {
         src: source,
@@ -314,6 +341,8 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
         fs_values: HashMap::new(),
         fs_value_counts: HashMap::new(),
         value_scopes: Vec::new(),
+        tree_has_error,
+        interface_at: interface_word_re().find_iter(source).map(|m| m.start()).collect(),
     };
 
     let line_count = source.bytes().filter(|b| *b == b'\n').count() as u32 + 1;
@@ -358,7 +387,8 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
             .filter_map(|j| child.named_child(j))
             .find(|c| c.kind() == "identifier");
         if let Some(id_node) = id_node {
-            let pkg = w.text(id_node).trim().to_string();
+            // extractPackage's `.trim()`: JavaScript's.
+            let pkg = util::js_trim(w.text(id_node)).to_string();
             if !pkg.is_empty() {
                 if let Some(row) = w.create_node("namespace", &pkg, child, Extra::default()) {
                     w.stack.push(Scope { row, kind: "namespace", name: pkg });
@@ -377,8 +407,17 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     }
     w.stack.pop();
 
+    // TreeSitterExtractor.extract: a tree with an error that gave no symbol
+    // carries the reference's parse warning. Every node but the file node is
+    // a symbol (the package's namespace node and an import too); Kotlin has no
+    // re-export imports to discount.
+    let errors = if tree_has_error && w.node_ids.len() <= 1 {
+        w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else {
+        NONE_STR
+    };
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
+    let meta = build_meta(&w.tables, w.arena.len(), errors, duration_ms);
     Ok(EmitOut {
         meta,
         nodes: w.tables.nodes,
@@ -435,9 +474,10 @@ impl<'t> Walker<'t> {
         self.push_ref(from_row, name, kind_code, self.line_of(node), self.col_of(node));
     }
 
-    /// resolveBody (kotlin.ts:219): first ERROR child whose child(0) is `{`
-    /// (fun-interface parent body — unreachable post-defer, kept for
-    /// contract), else first function_body | class_body | enum_class_body.
+    /// resolveBody (kotlin.ts): the first named child that is an ERROR whose
+    /// first child is `{` (the body of a class a nested `fun interface` broke,
+    /// taken before the `class_body` after it), else the first function_body |
+    /// class_body | enum_class_body.
     fn resolve_body(&self, node: Node<'t>) -> Option<Node<'t>> {
         for child in node.named_children(&mut node.walk()) {
             if child.kind() == "ERROR" {
@@ -685,7 +725,8 @@ impl<'t> Walker<'t> {
                 let type_id = (0..ut.named_child_count())
                     .filter_map(|j| ut.named_child(j))
                     .find(|c| c.kind() == "type_identifier");
-                let name = self.text(type_id.unwrap_or(ut)).trim();
+                // `.trim()`: JavaScript's (U+FEFF goes, U+0085 stays).
+                let name = util::js_trim(self.text(type_id.unwrap_or(ut)));
                 if name.is_empty() || !ascii_ident_re().is_match(name) {
                     return None;
                 }
@@ -701,8 +742,14 @@ impl<'t> Walker<'t> {
     /// getReceiverType — extension functions: the `receiver_type` child's
     /// user_type (a nullable or function-type receiver gives none); its FIRST
     /// type_identifier's text (qualified receivers take the FIRST segment —
-    /// the `com::qext` bug, preserve).
+    /// the `com::qext` bug, preserve). The reference tests the TEXT it returns
+    /// (`if (getReceiverType(…))`, `if (receiverType)`): a zero-width MISSING
+    /// type gives `''`, which is no receiver, so an empty text is `None` here.
     fn receiver_type_of(&self, node: Node<'t>) -> Option<String> {
+        self.receiver_type_text(node).filter(|r| !r.is_empty())
+    }
+
+    fn receiver_type_text(&self, node: Node<'t>) -> Option<String> {
         for child in node.children(&mut node.walk()) {
             match child.kind() {
                 "receiver_type" => {
@@ -743,8 +790,8 @@ impl<'t> Walker<'t> {
         if mods.is_empty() { None } else { Some(mods) }
     }
 
-    // --- the visitNode hook (property branch ONLY — fun-interface recovery is
-    // defer-shielded and not ported) ------------------------------------------------
+    // --- the visitNode hook (properties, own-line accessors, and the `fun
+    // interface` recovery of a tree with an error) -----------------------------------
 
     /// A property's node kind, or None when the declaration mints no node at
     /// all: destructuring, an unreadable name, or a local (inside a function
@@ -802,18 +849,28 @@ impl<'t> Walker<'t> {
 
     /// The Kotlin visitNode hook: `Some` when it consumed the node, holding the
     /// initializers it walked as such (`walkInitializer`), which the caller's
-    /// fn-ref scan of the node skips.
+    /// fn-ref scan of the node skips. The reference asks in this order:
+    /// `property_declaration`, `getter` / `setter`, `lambda_literal`, then
+    /// `ERROR` / `function_declaration`; the kinds exclude one another.
     fn try_visit_hook(&mut self, node: Node<'t>) -> Option<Vec<usize>> {
         // An own-line accessor already walked by its owning property below. The
         // ownership test re-derives the property's kind rather than remembering
         // it: a destructured or local declaration mints no node, so its
         // accessors were NOT consumed and must keep falling through.
-        if matches!(node.kind(), "getter" | "setter") {
+        // (The kind is read once: every node the dispatcher meets is asked.)
+        let kind = node.kind();
+        if matches!(kind, "getter" | "setter") {
             return accessor_owner(node)
                 .and_then(|owner| self.property_kind(owner))
                 .map(|_| Vec::new());
         }
-        if node.kind() != "property_declaration" {
+        if kind == "lambda_literal" {
+            return self.lambda_after_fun_interface(node).then(Vec::new);
+        }
+        if matches!(kind, "ERROR" | "function_declaration") {
+            return self.fun_interface(node);
+        }
+        if kind != "property_declaration" {
             return None;
         }
         let var_decl = (0..node.named_child_count())
@@ -880,6 +937,137 @@ impl<'t> Walker<'t> {
         Some(walked)
     }
 
+    /// `isFunInterfaceNode` (kotlin.ts): an anonymous `fun` child and a
+    /// `user_type` whose first `type_identifier` reads `interface`, as a child
+    /// or as a child of an `ERROR` child (every child, anonymous ones too).
+    ///
+    /// Asked of every `function_declaration` the dispatcher meets, clean trees
+    /// included, so it is kept cheap there: a `user_type` whose text holds no
+    /// `interface` has no `type_identifier` that reads it (the cursor walk is
+    /// skipped), and a function's few children are read by index, without a
+    /// cursor (an `ERROR`'s, or a run of comments, which can be long and flat,
+    /// through one).
+    fn is_fun_interface_node(&self, node: Node<'t>) -> bool {
+        // A `type_identifier` that reads `interface` lies inside the node: no
+        // `interface` in its stretch of the source, no such type (one look in
+        // the file's sorted list of where the word is written).
+        let (start, end) = (node.start_byte(), node.end_byte());
+        let at = self.interface_at.partition_point(|&p| p < start);
+        if self.interface_at.get(at).is_none_or(|&p| p + "interface".len() > end) {
+            return false;
+        }
+        let names_interface = |ut: Node<'t>| -> bool {
+            if !self.text(ut).contains("interface") {
+                return false;
+            }
+            let mut cursor = ut.walk();
+            let found = ut.named_children(&mut cursor).find(|c| c.kind() == "type_identifier");
+            found.is_some_and(|t| self.text(t) == "interface")
+        };
+        let mut has_fun = false;
+        let mut has_interface = false;
+        let mut look = |child: Node<'t>| {
+            if child.kind() == "fun" && !child.is_named() {
+                has_fun = true;
+            }
+            if child.kind() == "user_type" && names_interface(child) {
+                has_interface = true;
+            }
+            if child.kind() == "ERROR" {
+                for gc in child.children(&mut child.walk()) {
+                    if gc.kind() == "user_type" && names_interface(gc) {
+                        has_interface = true;
+                    }
+                }
+            }
+        };
+        if node.kind() == "function_declaration" && node.child_count() <= 32 {
+            for i in 0..node.child_count() {
+                if let Some(child) = node.child(i) {
+                    look(child);
+                }
+            }
+        } else {
+            for child in node.children(&mut node.walk()) {
+                look(child);
+            }
+        }
+        has_fun && has_interface
+    }
+
+    /// The hook's `lambda_literal` branch: a lambda whose previous sibling
+    /// (`previousSibling`, named or not) is an `ERROR` that holds a `fun
+    /// interface` is that interface's body, walked by it: consumed. A tree
+    /// without an error holds no `ERROR`, so its lambdas are not asked.
+    fn lambda_after_fun_interface(&self, node: Node<'t>) -> bool {
+        if !self.tree_has_error {
+            return false;
+        }
+        node.prev_sibling()
+            .is_some_and(|prev| prev.kind() == "ERROR" && self.is_fun_interface_node(prev))
+    }
+
+    /// The hook's `fun interface` branch for an `ERROR` or a
+    /// `function_declaration` (kotlin.ts visitNode): an `ERROR` that starts
+    /// with `{` is a class body (resolveBody's) and declines; a node that is no
+    /// `fun interface` declines. Otherwise an `interface` node, named by the
+    /// first `simple_identifier` of an `ERROR` child (a `function_declaration`:
+    /// its own name is the misparsed method's), else by its own first
+    /// `simple_identifier`; an empty name declines (`if (!nameText)`). An
+    /// `ERROR`'s body is the `lambda_literal` right after it: each statement of
+    /// its `statements` is visited with the interface on the stack.
+    fn fun_interface(&mut self, node: Node<'t>) -> Option<Vec<usize>> {
+        let is_error = node.kind() == "ERROR";
+        if is_error && node.child(0).is_some_and(|c| c.kind() == "{") {
+            return None;
+        }
+        if !self.is_fun_interface_node(node) {
+            return None;
+        }
+        let mut name: &'t str = "";
+        if !is_error {
+            for child in node.children(&mut node.walk()) {
+                if child.kind() != "ERROR" {
+                    continue;
+                }
+                let mut cursor = child.walk();
+                let first = child.children(&mut cursor).find(|g| g.kind() == "simple_identifier");
+                if let Some(gc) = first {
+                    name = self.text(gc);
+                }
+                if !name.is_empty() {
+                    break;
+                }
+            }
+        }
+        if name.is_empty() {
+            let mut cursor = node.walk();
+            let first = node.children(&mut cursor).find(|c| c.kind() == "simple_identifier");
+            if let Some(c) = first {
+                name = self.text(c);
+            }
+        }
+        if name.is_empty() {
+            return None;
+        }
+        let row = self.create_node("interface", name, node, Extra::default())?;
+        self.stack.push(Scope { row, kind: "interface", name: name.to_string() });
+        if is_error {
+            if let Some(next) = node.next_sibling().filter(|n| n.kind() == "lambda_literal") {
+                for child in next.named_children(&mut next.walk()) {
+                    if child.kind() != "statements" {
+                        continue;
+                    }
+                    for stmt in child.named_children(&mut child.walk()) {
+                        self.visit_node(stmt);
+                    }
+                }
+            }
+        }
+        self.stack.pop();
+        Some(Vec::new())
+    }
+
     // --- the dispatcher (visitNode, Kotlin-relevant branches) -----------------------
 
     fn visit_node(&mut self, node: Node<'t>) {
@@ -927,9 +1115,15 @@ impl<'t> Walker<'t> {
         } else if kind == "type_alias" {
             skip_children = self.extract_type_alias(node);
         } else if kind == "property_declaration" {
-            // Hook-declined destructuring: extractField/extractVariable both
-            // find no matching children for kotlin — NOTHING minted, RHS
-            // invisible; candidates-only scan.
+            // The hook declines a property only when its name is an empty
+            // text (a zero-width MISSING simple_identifier). extractField (in
+            // a class-like scope) or extractVariable then look for the
+            // children they know: this grammar has no `variable_declarator`
+            // and no `property_element`, so both fall back to a direct
+            // `identifier` child, and mint nothing: a node's children are its
+            // productions' symbols, extras and ERROR, and no production of
+            // property_declaration holds an `identifier` (only a package's and
+            // an import's paths are one). RHS invisible; candidates-only scan.
             self.scan_fn_ref_subtree(node, 0, &HashSet::new());
             skip_children = true;
         } else if kind == "import_header" {
@@ -984,7 +1178,11 @@ impl<'t> Walker<'t> {
 
         if kind == "function_declaration" {
             let name = self.extract_name(node);
-            if name != "<anonymous>" {
+            // `nestedName && nestedName !== '<anonymous>'`: an empty name (a
+            // zero-width MISSING simple_identifier) is no name, and the
+            // function is walked as code of the enclosing scope (the hooks
+            // after that test in the reference are JavaScript's only).
+            if !name.is_empty() && name != "<anonymous>" {
                 // extractFunction diverts receiver-bearing nested fns to
                 // extractMethod itself.
                 self.extract_function(node);
@@ -1187,6 +1385,7 @@ impl<'t> Walker<'t> {
         // enum_member per direct simple_identifier, positioned AT the
         // identifier. Entry value_arguments are never visited.
         let mut first: Option<(u32, String)> = None;
+        let mut found = false;
         for child in node.named_children(&mut node.walk()) {
             if matches!(child.kind(), "simple_identifier" | "identifier" | "property_identifier") {
                 let name = self.text(child).to_string();
@@ -1194,7 +1393,15 @@ impl<'t> Walker<'t> {
                 if first.is_none() {
                     first = row.map(|r| (r, name));
                 }
+                found = true;
             }
+        }
+        // The node itself is the name when it has no named child (an
+        // `enum_entry` always holds its simple_identifier, a MISSING one too:
+        // kept as the reference's text).
+        if !found && node.named_child_count() == 0 {
+            let name = self.text(node).to_string();
+            return self.create_node("enum_member", &name, node, Extra::default()).map(|r| (r, name));
         }
         first
     }
@@ -1231,7 +1438,8 @@ impl<'t> Walker<'t> {
         // Comment-gluing: the header's extent (and thus the signature) can
         // include trailing comment lines — the trimmed FULL text is the
         // signature; the ref stays at the header start.
-        let import_text = self.text(node).trim().to_string();
+        // The kotlin hook's `.trim()`: JavaScript's.
+        let import_text = util::js_trim(self.text(node)).to_string();
         let identifier = (0..node.named_child_count())
             .filter_map(|i| node.named_child(i))
             .find(|c| c.kind() == "identifier");
@@ -1404,7 +1612,7 @@ impl<'t> Walker<'t> {
         ) {
             let text = self.text(recv);
             if capitalized_re().is_match(text) {
-                self.push_ref_at(owner, &text.to_string(), edge_kind_index("references").unwrap(), recv);
+                self.push_ref_at(owner, text, edge_kind_index("references").unwrap(), recv);
             }
         }
     }
@@ -1650,7 +1858,7 @@ impl<'t> Walker<'t> {
                         .captures(lhs_text)
                         .and_then(|c| c.get(1))
                         .map(|m| m.as_str());
-                    let rhs_text = self.text(rhs).trim();
+                    let rhs_text = util::js_trim(self.text(rhs));
                     if !(lhs_last.is_some() && lhs_last == Some(rhs_text)) {
                         values.push(rhs);
                     }
@@ -1709,15 +1917,16 @@ impl<'t> Walker<'t> {
                 if !self.text(v).starts_with("this::") {
                     return;
                 }
+                // A `::` suffix without a named child (`if (id) return`) does
+                // not end the loop: the next such suffix is asked.
                 for child in v.named_children(&mut v.walk()) {
                     if child.kind() == "navigation_suffix" && self.text(child).starts_with("::") {
-                        if child.named_child_count() > 0 {
-                            if let Some(id) = child.named_child(child.named_child_count() - 1) {
-                                let name = format!("this.{}", self.text(id));
-                                self.push_fn_ref_cand(from, &name, id);
-                            }
+                        let count = child.named_child_count();
+                        if let Some(id) = count.checked_sub(1).and_then(|last| child.named_child(last)) {
+                            let name = format!("this.{}", self.text(id));
+                            self.push_fn_ref_cand(from, &name, id);
+                            return;
                         }
-                        return;
                     }
                 }
             }
@@ -1883,6 +2092,19 @@ impl<'t> Walker<'t> {
         for scope in &scopes {
             let mut seen: HashSet<&str> = HashSet::new();
             let mut stack: Vec<Node> = vec![scope.node];
+            // flushValueRefs takes in the scope node's next named sibling when
+            // it is a `function_body` or a `block` (walked first: pushed last).
+            // A Kotlin scope's body is its own child in any tree without an
+            // error (`function_body` is only a function's, an accessor's or an
+            // anonymous function's child, and the grammar has no `block`), so
+            // tree-sitter is asked only of a tree with one.
+            if self.tree_has_error {
+                if let Some(sib) = scope.node.next_named_sibling() {
+                    if matches!(sib.kind(), "function_body" | "block") {
+                        stack.push(sib);
+                    }
+                }
+            }
             let mut visited = 0usize;
             while let Some(n) = stack.pop() {
                 if visited >= MAX_VALUE_REF_NODES {
@@ -1943,7 +2165,8 @@ fn strip_generic_and_qualifier(raw: &str) -> String {
             name.remove(0);
         }
     }
-    name.trim().to_string()
+    // `name.trim()`: JavaScript's.
+    util::js_trim(&name).to_string()
 }
 
 fn opt_str(arena: &mut Arena, s: Option<&str>) -> StrRef {

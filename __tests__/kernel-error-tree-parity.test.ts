@@ -71,6 +71,12 @@
  *    errors included, on the text the composition pre-parse gives both arms;
  *    LF and CRLF; the differences its walker had on clean trees before. A
  *    broken Swift file outside ASCII still defers; a clean one does not.
+ * 2r. Kotlin (policy Ascii): all-ASCII broken files extract through the
+ *    kernel without deferring and equal the reference in full objects, in
+ *    order, errors included, on the pre-parsed text both arms parse; LF and
+ *    CRLF; a PHANTOM error (the flag and no ERROR or MISSING node a cursor
+ *    shows) is read too. A broken Kotlin file outside ASCII still defers; a
+ *    clean one does not. The differences the walker had on clean trees before.
  * 3. A language on policy Defer still defers a broken file.
  * 4. Policy Ascii, set per thread through the test-support export, on
  *    languages that ship on All.
@@ -2278,6 +2284,185 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
     });
   });
 
+  describe('2r. Kotlin reads its all-ASCII trees with errors natively', () => {
+    // Both arms parse the pre-parsed text (the `fun interface` blank, the receiver qualifier,
+    // the split constructor, the `when` guard rewrites): the tree's state is asked of it.
+    const preParsed = (filePath: string, s: string): string => EXTRACTORS.kotlin?.preParse?.(s, filePath) ?? s;
+
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertKotlinParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'kotlin';
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('kotlin', preParsed(filePath, source), 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'kotlin');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'kotlin');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = canon(viaKernel!);
+      const w = canon(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      // canon's key list leaves a nested object's own keys out: an edge's metadata and a
+      // node's decorators, in full.
+      expect(viaKernel!.edges.map((e) => e.metadata), `${filePath}: edge metadata`).toEqual(viaWasm.edges.map((e) => e.metadata));
+      expect(viaKernel!.nodes.map((n) => n.decorators), `${filePath}: decorators`).toEqual(viaWasm.nodes.map((n) => n.decorators));
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    it('Kotlin is on policy Ascii', () => {
+      expect(kernel.debugErrorTreePolicy('kotlin')).toBe('ascii');
+    });
+
+    for (const [name, minNodes] of [['broken-shapes.kt', 20], ['broken-funinterface.kt', 6]] as const) {
+      it(`${name}, LF and CRLF`, () => {
+        assertKotlinParity(`src/${name}`, read(name), 'E', minNodes);
+        assertKotlinParity(`src/crlf-${name}`, crlf(read(name)), 'E', minNodes);
+      });
+    }
+
+    // One shape per text (kernel-error-trees.md, Kotlin's table).
+    const SHAPES: Record<string, string> = {
+      // The hook's `fun interface` recovery (the pre-parse blanks `fun` only at a line's start).
+      'a `fun interface` with arguments: an ERROR the hook names': 'fun interface I(x) { fun r() }\nfun after() {}\n',
+      'a `fun interface` mid-line in a class body': 'class A { fun interface I { fun r() } fun b() { c() } }\n',
+      'an annotated `fun interface` whose method never closes': '@A fun interface I { fun r( }\nclass B { fun c() {} }\n',
+      'an extension on a receiver named `interface`: the function is an interface': 'fun interface.foo() { g() }\nfun h() {}\n',
+      'two stray annotations before a `fun interface`': '@ @ fun interface I { fun r() }\n{ stray() }\nfun after() {}\n',
+      // `isFunInterfaceNode` on a function_declaration of a tree with an error: a `fun` and a
+      // return type the grammar reads as a type named `interface` make an interface of it.
+      'a function typed `interface` whose call never closes': 'fun f(): interface { g( }\nfun h() {}\n',
+      'a function typed `interface` in a class, its call never closing': 'class A {\n  fun f(): interface { g( }\n  fun k() { m() }\n}\n',
+      'a function typed `interface, interface`': 'fun f(): interface, interface { g() }\nfun h() {}\n',
+      'a stray token before a function typed `interface`': '$ fun f(): interface { g() }\nfun h() {}\n',
+      'a class body cut short by a function typed `interface`': 'class A {\n  fun a() { f() }\n  fun b(): interface { g(\n}\nclass C { fun d() {} }\n',
+      // Errors in class bodies and headers.
+      'a class header with a stray parenthesis': 'class A ) { fun f() { g() } }\nclass B { fun h() {} }\n',
+      'a class whose supertype call never closes': 'class A : B( { fun f() { g() } }\nclass C { fun h() {} }\n',
+      'a stray `) ;` in a class body': 'class A {\n  fun a() { f() }\n  ) ;\n  fun b() { g() }\n}\n',
+      // Receivers and names that are missing.
+      'an extension whose receiver is only a dot': 'fun .foo() { g() }\nfun Int.bar() {}\n',
+      'receivers without a type, at file level and in a class': 'fun <T> .foo() { g() }\nclass A { fun .m() { h() } }\n',
+      'a qualified receiver with an empty segment': 'fun a..b.c() { g() }\nclass W\nfun W.ext() { h() }\n',
+      // A receiver type that is only type arguments: its first `type_identifier` is a zero-width
+      // MISSING node, an empty text the reference reads as no receiver (a function, not a method).
+      'a receiver that is only type arguments: no receiver': 'fun <T><T>.foo() { g() }\nclass C { fun <T><T>.m() { h() } }\nfun k() {}\n',
+      // A nested extension without a name: an empty name, so the reference walks it as code of
+      // the enclosing function (its calls are that function's).
+      'a nested extension without a name is walked as code': 'fun o() {\n  fun A?.() { g() }\n  q()\n}\nfun k() {}\n',
+      // Value references around an error.
+      'a function whose return type is followed by an error': 'const val LIMIT = 2\nclass A {\n  fun f(): Int ) { return LIMIT }\n}\n',
+      'a return type whose type arguments never close': 'const val MAXV = 1\nfun f(): List< { return MAXV }\nfun g() {}\n',
+      // Enums, properties, object literals, calls.
+      'an enum with an empty entry': 'enum class E { A, , B; fun f() {} }\n',
+      'an enum entry whose arguments never close': 'enum class E { A(1, B { override fun f() {} }, C }\n',
+      'an enum class without a name': 'enum class { A, B }\nfun g() {}\n',
+      'a property without a name': 'val = 1\nfun g() {}\n',
+      'a class property without a name': 'class A { val : Int = f() }\n',
+      'destructuring declarations cut short': 'val (a, ) = t()\nval () = u()\nfun g() {}\n',
+      'an own-line accessor after a broken getter': 'class A {\n  val x: Int\n    get() = g(\n  fun h() {}\n}\n',
+      'properties without a value or a type': 'val x =\nval y: = 2\nfun g() {}\n',
+      'an object literal whose supertype call never closes': 'fun f() { val x = object : A.B( { override fun r() {} } }\n',
+      'an object literal without a supertype': 'fun f() { val x = object : { fun r() { g() } } }\n',
+      'calls and navigations cut short': 'fun f() { a.b.(c); Foo.bar(.baz(); x?.y?.z( }\n',
+      'infix calls without a right operand': 'fun f() { a to ; Users.id eq ; 1 shl }\n',
+      'callable references cut short': 'fun f() { run(::g, Other::h, this::k, x::; ::) }\nfun g() {}\nfun k() {}\n',
+      'annotations whose arguments never close': '@Marker( fun f() {}\n@A.B<T fun g() {}\nfun h() {}\n',
+      'assignments of function values with a side missing': 'fun f() { cb = ::g; this.cb = cb; = g; }\nfun g() {}\n',
+      // A text each pre-parse rewrite changed, with an error left in it.
+      'a split primary constructor (blanked) and an error': 'expect open class ByteString\ninternal constructor(data: ByteArray) : Comparable<ByteString> {\n  fun a(): Int\n  fun b() { c( }\n}\n',
+      'a qualified function-type receiver (blanked) and an error': 'class A { val c: (X.Y.() -> Unit)? = null; fun f() { g( } }\n',
+      'a `when` guard (rewritten) and an error': 'fun f(d: Any) {\n  when (d) {\n    is String if d.isEmpty() -> b(\n    else -> k()\n  }\n}\n',
+      'a `fun interface` (blanked) and an error': 'fun interface I { fun r( }\nfun after() {}\n',
+      'an open range and a nullable function-type receiver (rewritten) and an error': 'fun f(n: Int) { for (i in 0..<n) g(i; val k: Op?.() -> Op = { this } }\n',
+      // Nothing but errors.
+      'nothing but an error (no symbol: the parse warning)': '$$$ ( ( (\n',
+      'nothing but closers': '))) ]]] }}}\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertKotlinParity('src/Shape.kt', text);
+        assertKotlinParity('src/ShapeCrlf.kt', crlf(text));
+      });
+    }
+
+    it('the parse warning of a file with no symbol is the reference\'s; an import and a package are symbols', () => {
+      const result = assertKotlinParity('src/OnlyErrors.kt', '$$$ ( ( (\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'src/OnlyErrors.kt: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertKotlinParity('src/ImportOnly.kt', 'import a.b\n$$$ ( ( (\n').errors).toEqual([]);
+      expect(assertKotlinParity('src/PackageOnly.kt', 'package p\n$$$ ( ( (\n').errors).toEqual([]);
+    });
+
+    it('a PHANTOM error (the flag, and no ERROR or MISSING node a cursor shows) is read as it stands', () => {
+      const text = 'class A {\n  fun f() { x = }\n  fun g() { h() }\n}\n';
+      for (const source of [text, crlf(text)]) {
+        // The UTF-8 tree has the flag, the UTF-16 tree (the reference's) too, and no node a cursor
+        // shows is an ERROR or a MISSING one.
+        expect(kernel.debugTree('kotlin', source, 'utf8', BUDGET_MS)[0]).toBe('E');
+        const dump = kernel.debugTree('kotlin', source, 'utf16', BUDGET_MS);
+        expect(dump[0]).toBe('E');
+        // Each line ends in the flags: named, missing, error, has-error, extra.
+        const flags = dump.trim().split('\n').slice(1).map((l) => l.slice(l.lastIndexOf(' ') + 1));
+        expect(flags.length).toBeGreaterThan(10);
+        expect(flags.filter((f) => f[1] === 'm' || f[2] === 'e')).toEqual([]);
+        expect(wasmDump('kotlin', source)).toBe(dump);
+        const result = assertKotlinParity('src/Phantom.kt', source, 'E', 4);
+        expect(result.errors).toEqual([]);
+      }
+    });
+
+    it('a broken file outside ASCII defers (policy Ascii); the same file repaired is read', () => {
+      const wide = read('broken-wide.kt');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('kotlin', source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('src/broken-wide.kt', source, 'kotlin', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      // The pattern holds no line end, so a CRLF checkout (Windows) is repaired too, and a
+      // pattern that matches nothing fails here by name.
+      const clean = wide.replace('greet("ü😀"', 'greet("ü😀")');
+      expect(clean).not.toBe(wide);
+      assertKotlinParity('src/clean-wide.kt', clean, 'C', 4);
+      assertKotlinParity('src/clean-wide-crlf.kt', crlf(clean), 'C', 4);
+    });
+
+    // Texts with a CLEAN tree the walker read differently before this change: the hook's
+    // `fun interface` test holds for a function whose return type is named `interface` (the
+    // grammar takes the word as a type there), and the reference's `trim()` is JavaScript's
+    // (U+FEFF is a space, U+0085 is not). Each ASCII one is also read with an error after it.
+    const CLEAN_BEFORE: Array<[string, string]> = [
+      ['a function whose return type is named `interface` is an interface', 'fun f(): interface { g() }\nfun h() {}\n'],
+      ['the same with an expression body', 'fun f() : interface = { g() }\nfun h() {}\n'],
+      ['the same after a second `fun`', 'fun fun f(): interface { g() }\nfun h() {}\n'],
+      ['an import whose glued comment ends in a NEXT LINE', 'package p\nimport a.B // x\u0085\nfun f() { B() }\n'],
+      ['an import whose glued comment ends in a BOM', 'import a.B // x﻿\nfun f() {}\n'],
+    ];
+    for (const [shape, text] of CLEAN_BEFORE) {
+      it(`clean tree read differently before: ${shape}`, () => {
+        for (const source of [text, crlf(text)]) assertKotlinParity('src/Clean.kt', source, 'C');
+        // eslint-disable-next-line no-control-regex
+        if (/^[\x00-\x7f]*$/.test(text)) {
+          assertKotlinParity('src/Clean.kt', `${text}fun broken( {\n}\n`);
+          assertKotlinParity('src/Clean.kt', crlf(`${text}fun broken( {\n}\n`));
+        }
+      });
+    }
+  });
+
   describe('3. a language on policy Defer still defers a broken file', () => {
     for (const language of Object.keys(SNIPPETS)) {
       it(language, () => {
@@ -2292,8 +2477,8 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
       });
     }
 
-    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript, cfquery, typescript, tsx, javascript, jsx, arkts, php, csharp, ruby and swift is on Defer', () => {
-      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii', php: 'ascii', csharp: 'ascii', ruby: 'ascii', swift: 'ascii' };
+    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript, cfquery, typescript, tsx, javascript, jsx, arkts, php, csharp, ruby, swift and kotlin is on Defer', () => {
+      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii', php: 'ascii', csharp: 'ascii', ruby: 'ascii', swift: 'ascii', kotlin: 'ascii' };
       const policies = Object.fromEntries(Object.keys(SNIPPETS).map((l) => [l, kernel.debugErrorTreePolicy(l)]));
       for (const [language, policy] of Object.entries(policies)) {
         expect(policy, language).toBe(shipped[language] ?? 'defer');
