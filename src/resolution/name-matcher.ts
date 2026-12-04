@@ -27414,7 +27414,16 @@ function tsFunctionTypeParameterNames(fn: Node, context: ResolutionContext): Set
   const lines = context.getFileLines?.(fn.filePath) ?? context.readFile(fn.filePath)?.split(/\r?\n/) ?? [];
   const head = lines.slice(fn.startLine - 1, fn.startLine + 2).join('\n');
   const named = new RegExp(`\\bfunction\\s*\\*?\\s*${escapeRegExp(fn.name)}\\s*(<)?`).exec(head);
-  if (!named) return null;
+  if (!named) {
+    // A non-generic const arrow's indexed head starts at its parameter list.
+    // Generic arrows need their own type-parameter reader and stay unknown.
+    const arrow = new RegExp(`\\bconst\\s+${escapeRegExp(fn.name)}\\s*=\\s*(?:async\\s*)?\\(`).exec(head);
+    if (!arrow) return null;
+    const open = arrow.index + arrow[0].length - 1;
+    if (open !== fn.startColumn) return null;
+    const close = jsCloseOf(head, open);
+    return close >= 0 && /^\s*(?::[^=;]*)?=>/.test(head.slice(close + 1)) ? new Set() : null;
+  }
   if (!named[1]) return new Set();
   const open = named.index + named[0].length - 1;
   let depth = 0;
@@ -27528,11 +27537,23 @@ function jsCallbackCall(code: string, fnStart: number): { callee: string; open: 
 function jsCalledFunction(name: string, at: number, file: JsScopeFile, ref: UnresolvedRef, context: ResolutionContext): Node | null {
   const site = jsBindingAt(name, file, at);
   if (site) {
-    // Overloads are declarations of the name in one block; another block's helper of the name is another function.
-    if (site.kind !== 'function' || jsBindingSites(name, file).filter((s) => s.kind === 'function' && s.from === site.from).length !== 1) return null;
+    // A mutable binding or parameter can hold a different function.
+    if (site.kind === 'function') {
+      if (jsBindingSites(name, file).filter((s) => s.kind === 'function' && s.from === site.from).length !== 1) return null;
+    } else if (site.kind === 'declaration' && site.at < at) {
+      const declaration = file.code.slice(site.decl ?? site.at, (site.decl ?? site.at) + 10);
+      if (!/^const\b/.test(declaration)) return null;
+      JS_DECLARATION_HEAD.lastIndex = site.at;
+      const head = JS_DECLARATION_HEAD.exec(file.code);
+      if (!head || head[1] !== name) return null;
+      const valueAt = site.at + head[0].length;
+      const value = file.code.slice(valueAt, valueAt + 500);
+      if (!/^(?:async\s+)?(?:function\b|\([^)]*\)\s*(?::[^=;]*)?=>|[A-Za-z_$][\w$]*\s*=>)/.test(value) ||
+          jsAssignedBetween(name, site, file, valueAt, at)) return null;
+    } else return null;
     const line = jsLineOf(file, site.at);
-    const own = nodesNamed(context, ref.filePath, name).find((n) => n.kind === 'function' && n.name === name && n.startLine === line);
-    return own && own.signature && ESM_FAMILY.has(own.language) ? own : null;
+    const own = nodesNamed(context, ref.filePath, name).filter((n) => n.kind === 'function' && n.name === name && n.startLine === line);
+    return own.length === 1 && own[0]!.signature && ESM_FAMILY.has(own[0]!.language) ? own[0]! : null;
   }
   if (!(context.getImportMappings?.(ref.filePath, ref.language) ?? []).some((m) => m.localName === name)) return null;
   const line = jsLineOf(file, at);
@@ -27666,6 +27687,10 @@ function jsReceiverCandidates(filePath: string, language: Language, context: Res
   // A bare callee is one of the project's only when the file imports or declares it.
   const callees = new Set((context.getImportMappings?.(filePath, language) ?? []).map((m) => m.localName));
   for (const m of source.matchAll(/\bfunction\s*\*?\s*([A-Za-z_$][\w$]*)\s*[<(]/g)) callees.add(m[1]!);
+  // Indexed arrow functions may be const values; the scope reader verifies them.
+  if (language === 'typescript' || language === 'tsx') {
+    for (const n of context.getNodesInFile(filePath)) if (n.kind === 'function') callees.add(n.name);
+  }
   for (const at of sites.varDecls) {
     JS_CALL_DECLARATION.lastIndex = at;
     const m = JS_CALL_DECLARATION.exec(source);
@@ -28302,6 +28327,31 @@ function jsCallResultReading(
     },
     from: valueAt,
   };
+}
+
+/** A member called on a top-level imported const initialized by a typed factory. */
+export function tsImportedFactoryMember(value: Node, member: string, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+  if (value.kind !== 'constant' || !ESM_FAMILY.has(value.language)) return null;
+  const file = jsScopeFile(value.filePath, context);
+  if (!file) return null;
+  const sites = jsBindingSites(value.name, file).filter((s) => s.kind === 'declaration' && s.from === -1 && jsLineOf(file, s.at) === value.startLine);
+  if (sites.length !== 1) return null;
+  const site = sites[0]!;
+  if (!/^const\b/.test(file.code.slice(site.decl ?? site.at, (site.decl ?? site.at) + 10))) return null;
+  const where = { ...ref, filePath: value.filePath, language: value.language, line: value.startLine, column: value.startColumn };
+  if (site.elsewhere === undefined) site.elsewhere = jsCallResultReading(value.name, site, file, where, context);
+  const reading = site.elsewhere?.read;
+  if (!reading) return null;
+  const typedAt = { ...where, filePath: reading.file, language: reading.language, line: reading.line };
+  const declaring = tsImportedTypeFile(reading.raw, typedAt, context);
+  if (declaring === undefined && tsOutsideTypeDeclaration(reading.raw, reading.type, typedAt, context) === null) return null;
+  let hit = tsKnownTypeCall(reading.type, declaring ?? reading.file, member, ref, typedAt, context, 0.9, true);
+  if (!hit) {
+    const named = resolveMethodOnType(reading.type, member, ref, context, 0.9, 'instance-method', declaring ?? reading.file);
+    const target = named ? context.getNodeById?.(named.targetNodeId) : undefined;
+    if (named && target && !target.isStatic && target.filePath === (declaring ?? reading.file) && target.qualifiedName.startsWith(`${reading.type}::`)) hit = named;
+  }
+  return withTypeFrom(hit ?? null, [value.filePath, reading.file, ...reading.from]);
 }
 
 /**

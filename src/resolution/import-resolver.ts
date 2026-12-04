@@ -34,6 +34,7 @@ import {
   jsReceiverTypeFile,
   arrayElementType,
   tsImportedTypeFile,
+  tsImportedFactoryMember,
   reExportSource,
   pythonFunctionModuleAlias,
   pythonReceiverBinding,
@@ -4964,7 +4965,7 @@ function resolveImportedInstanceMember(
     const resolved = resolveMethodOnType(typeName, member, ref, context, 0.85, 'instance-method', declaring);
     if (resolved) return resolved;
   }
-  return null;
+  return ESM_IMPORT_LANGUAGES.has(value.language) ? tsImportedFactoryMember(value, member, ref, context) : null;
 }
 
 function resolveStaticMember(
