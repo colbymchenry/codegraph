@@ -82,6 +82,12 @@
  *    objects (an edge's metadata too), in order, errors included; LF and CRLF,
  *    spaces and tabs; the differences its walker had on clean trees before. A
  *    broken Scala file outside ASCII still defers; a clean one does not.
+ * 2t. Dart (policy Ascii): a broken fixture, LF and CRLF, and one text per
+ *    shape of the table extract through the kernel without deferring and
+ *    equal the reference in full objects, in order, errors included; the
+ *    differences the walker had on clean trees before; the parse warning of a
+ *    file with no symbol. A broken Dart file outside ASCII still defers; a
+ *    clean one does not.
  * 3. A language on policy Defer still defers a broken file.
  * 4. Policy Ascii, set per thread through the test-support export, on
  *    languages that ship on All.
@@ -2629,6 +2635,132 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
     });
   });
 
+  describe('2t. Dart reads its all-ASCII trees with errors natively', () => {
+    /** Every field and every nested value (an edge's metadata too), keys sorted, row order kept. */
+    const full = (result: ExtractionResult) => {
+      const norm = (v: unknown): unknown =>
+        Array.isArray(v) ? v.map(norm)
+          : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, norm((v as Record<string, unknown>)[k])]))
+          : v;
+      const rows = (list: object[]) => list.map((o) => {
+        const { updatedAt: _u, ...rest } = o as Record<string, unknown>;
+        return JSON.stringify(norm(rest));
+      });
+      return { nodes: rows(result.nodes), edges: rows(result.edges), refs: rows(result.unresolvedReferences), errors: rows(result.errors) };
+    };
+
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertDartParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      delete process.env.CODEGRAPH_KERNEL_LANGS;
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('dart', source, 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'dart');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'dart');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = full(viaKernel!);
+      const w = full(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    it('Dart is on policy Ascii', () => {
+      expect(kernel.debugErrorTreePolicy('dart')).toBe('ascii');
+    });
+
+    it('broken-shapes.dart, LF and CRLF', () => {
+      assertDartParity('lib/broken-shapes.dart', read('broken-shapes.dart'), 'E', 30);
+      assertDartParity('lib/crlf-broken-shapes.dart', crlf(read('broken-shapes.dart')), 'E', 30);
+    });
+
+    // One shape per text (kernel-error-trees.md, Dart's table).
+    const SHAPES: Record<string, string> = {
+      // `if (calleeName && …)`: a call whose callee is a zero-width MISSING identifier names nothing.
+      'a call on an empty member': 'void f() {\n  z = BlocProvider<C>.value(v).();\n  g(1);\n}\n',
+      'a constructor call with type arguments and an empty name': 'void f() {\n  x = Box<int>.();\n  y = p.Box<int>.named();\n}\n',
+      'a call on an empty member of `super`': 'void f() {\n  x = super.<int>.m();\n  super.(1);\n}\n',
+      // `if (hookName)`: a typedef whose name is a zero-width MISSING node names nothing.
+      'a typedef without a name, then a good one': 'typedef = int;\ntypedef Mapper<T> = T Function(T a);\n',
+      'a legacy typedef without a name': 'typedef R (int n);\ntypedef <T> = T Function(T a);\nclass A {}\n',
+      'a class whose header and members are broken': 'class A extends with M implements {\n  A.();\n  factory A.() => B();\n  void m() { g(1,, 2); }\n}\n',
+      'a class without a name, a mixin application without one': 'class {\n  Foo.a();\n}\nclass = B with C;\nclass D = with E;\n',
+      'an enum and an extension with errors': 'enum E { , a, b(,) }\nenum { c }\nextension on {}\nextension X on Y { void m() { h(1,, 2); } }\n',
+      'imports, exports and parts with errors': "import ;\nimport 'a.dart' as ;\nexport 'b.dart' show ;\npart ;\nvoid f() { g(); }\n",
+      'constants and fields without a name or a value': 'const = 1;\nconst X = ;\nclass A {\n  static const = f;\n  final Foo x = ;\n  void m() { use(X); }\n}\n',
+      'generic calls and constructor calls the grammar misparses, broken': 'void f() {\n  ref.read<Repo>(p;\n  final x = Future<void>.delayed(d;\n  (x) => ref.watch<int>(p\n}\n',
+      'a function inside a body whose signature is broken': 'void f() {\n  void (int x) { g(); }\n  int k(, ) => 1;\n  k();\n}\n',
+      'a class and an enum after a call that never closes': 'void f() {\n  g(\nclass A { void m() { h(); } }\nenum E { a, b }\n',
+      'an annotation that never closes': '@Foo(\nvoid f() {}\n',
+      'function values beside an error': 'void cb() {}\nvoid f() {\n  run(cb, handler,, );\n  x.cb = cb;\n  y = cb;\n  list = [cb, ];\n}\n',
+      'constants read by a broken function': 'const MaxSize = 3;\nconst MinSize = MaxSize - 1;\nbool ok(int n) { return n < MaxSize && ; }\n',
+      'a string interpolation that never closes': "void f() {\n  final s = 'a ${g(1)';\n  h();\n}\n",
+      'nothing but an error (no symbol: the parse warning)': '$$$ ( ( (\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertDartParity('lib/shape.dart', text);
+        assertDartParity('lib/shape-crlf.dart', crlf(text));
+      });
+    }
+
+    // Differences the walker had on CLEAN trees before it read trees with errors.
+    const CLEAN: Record<string, string> = {
+      // extractInstantiation's `className.trim()`: a `new` whose first named child is a line
+      // comment keeps a NEXT LINE at its end (JavaScript's trim) and drops a BOM.
+      'a NEXT LINE at the end of a comment after `new`': 'void f() {\n  var x = new // c\u0085\n    Foo();\n}\n',
+      'a BOM at the end of a comment after `new`': 'void f() {\n  var x = new // c﻿\n    Foo();\n}\n',
+    };
+    for (const [shape, text] of Object.entries(CLEAN)) {
+      it(`clean tree: ${shape}, and the same text broken`, () => {
+        assertDartParity('lib/clean.dart', text, 'C');
+        assertDartParity('lib/clean-crlf.dart', crlf(text), 'C');
+        const broken = `${text}void z( {\n`;
+        // eslint-disable-next-line no-control-regex
+        if (/^[\x00-\x7f]*$/.test(text)) assertDartParity('lib/broken.dart', broken);
+        else expect(() => kernel.extractFile('lib/broken.dart', broken, 'dart', BUDGET_MS)).toThrow(/^defer: parse tree contains errors/);
+      });
+    }
+
+    it('the parse warning of a file with no symbol is the reference\'s; an import is a symbol', () => {
+      const result = assertDartParity('lib/only_errors.dart', '$$$ ( ( (\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'lib/only_errors.dart: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertDartParity('lib/import_only.dart', "import 'a.dart';\n$$$ ( ( (\n").errors).toEqual([]);
+    });
+
+    it('a broken file outside ASCII defers, a clean one does not', () => {
+      const wide = read('broken-wide.dart');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('dart', source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('lib/broken-wide.dart', source, 'dart', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      // The same text repaired: clean, outside ASCII, read by the kernel, at parity. The pattern
+      // holds no line end, so a CRLF checkout (Windows) is repaired too, and a pattern that
+      // matches nothing fails here by name.
+      const clean = wide.replace('hallo2("ü😀" }', 'hallo2("ü😀"); }');
+      expect(clean).not.toBe(wide);
+      expect(kernel.debugTree('dart', clean, 'utf8', BUDGET_MS).startsWith('C')).toBe(true);
+      assertDartParity('lib/clean-wide.dart', clean, 'C', 5);
+      assertDartParity('lib/clean-wide-crlf.dart', crlf(clean), 'C', 5);
+    });
+  });
+
   describe('3. a language on policy Defer still defers a broken file', () => {
     for (const language of Object.keys(SNIPPETS)) {
       it(language, () => {
@@ -2643,8 +2775,8 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
       });
     }
 
-    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript, cfquery, typescript, tsx, javascript, jsx, arkts, php, csharp, ruby, swift, kotlin and scala is on Defer', () => {
-      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii', php: 'ascii', csharp: 'ascii', ruby: 'ascii', swift: 'ascii', kotlin: 'ascii', scala: 'ascii' };
+    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript, cfquery, typescript, tsx, javascript, jsx, arkts, php, csharp, ruby, swift, kotlin, scala and dart is on Defer', () => {
+      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii', php: 'ascii', csharp: 'ascii', ruby: 'ascii', swift: 'ascii', kotlin: 'ascii', scala: 'ascii', dart: 'ascii' };
       const policies = Object.fromEntries(Object.keys(SNIPPETS).map((l) => [l, kernel.debugErrorTreePolicy(l)]));
       for (const [language, policy] of Object.entries(policies)) {
         expect(policy, language).toBe(shipped[language] ?? 'defer');
