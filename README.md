@@ -343,7 +343,7 @@ CodeGraph detects web-framework routing files and emits `route` nodes linked by 
 | **Play** | `GET`/`POST`/… verb routes in `conf/routes` → `Controller.method` actions (Scala + Java) |
 | **Gin / chi / gorilla / mux** | `r.GET(...)`, `router.HandleFunc(...)` |
 | **Axum / actix / Rocket** | `.route("/x", get(handler))` |
-| **ASP.NET** | `[HttpGet("/x")]` attributes on action methods |
+| **ASP.NET** | `[HttpGet("/x")]` attributes on action methods; minimal APIs (`app.MapGet("/x", handler)`), under their `MapGroup` prefix |
 | **Vapor** | `app.get("x", use: handler)` |
 | **Astro** | `src/pages/` file-based routes (`.astro` pages + `.ts` endpoints, `[param]`/`[...rest]` syntax) |
 

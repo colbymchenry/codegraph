@@ -9,6 +9,7 @@ import { FrameworkResolver, UnresolvedRef, ResolvedRef, ResolutionContext } from
 import { stripCommentsForRegex } from '../strip-comments';
 import { pickByNameAndKind } from './name-heuristic';
 import { csharpTypeArityFits } from '../name-matcher';
+import { mapGroupPrefixes } from './aspnet-groups';
 import { aspnetAttributeRoutes, aspnetDeclaredTemplates, aspnetRoutePath } from './aspnet-routes';
 import { lineAt } from '../synth-utils';
 
@@ -186,12 +187,14 @@ export const aspnetResolver: FrameworkResolver = {
 
     let match: RegExpExecArray | null;
 
-    // Minimal APIs: app.MapGet("/path", handler)
-    const minimalRegex = /\.Map(Get|Post|Put|Patch|Delete)\s*\(\s*"([^"]+)"\s*,\s*([^,)]+)/g;
+    // Minimal APIs: app.MapGet("/path", handler), under the prefix of the
+    // `MapGroup` it is mapped on. `""` and `string.Empty` are the group's own path.
+    const groupPrefixes = mapGroupPrefixes(safe);
+    const minimalRegex = /\.Map(Get|Post|Put|Patch|Delete)\s*\(\s*(?:"([^"]*)"|[sS]tring\.Empty)\s*,\s*([^,)]+)/g;
     while ((match = minimalRegex.exec(safe)) !== null) {
       const [, verb, rawPath, handlerExpr] = match;
       // `app.MapGet("api/todos", …)` serves `/api/todos`.
-      const routePath = joinCsPath('', rawPath!);
+      const routePath = joinCsPath(groupPrefixes.get(match.index) ?? '', rawPath ?? '');
       const method = verb!.toUpperCase();
       const line = lineAt(safe, match.index);
 
