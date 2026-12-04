@@ -56,6 +56,7 @@ const LANGUAGES = {
   },
   ruby: {
     ext: 'rb',
+    'same-name-self': () => fill((i) => `class C${i}\n  def init; ${i}; end\n  def run; self.init; end\nend\n`),
     functions: () => fill((i) => `def thing${i}(name)\n  name.to_s + "${i}"\nend\n\n`),
     methods: () => fill((i) => `  def thing${i}(name)\n    name.to_s + "${i}"\n  end\n\n`, 'class Big\n', 'end\n'),
     variables: () => fill((i) => `VALUE_${i} = "${i}" + ${i}.to_s\n`),

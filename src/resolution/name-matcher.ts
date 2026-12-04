@@ -9995,6 +9995,42 @@ function isRubyMethodInScope(method: Node, ref: UnresolvedRef, context: Resoluti
     rubyAncestry(here.qualifiedName, context, false, ref.filePath).has(method.qualifiedName.slice(0, cut));
 }
 
+type RubyNameEntries = { other: Array<[number, Node]>; byOwner: Map<string, Array<[number, Node]>> };
+const RUBY_NAME_ENTRIES = new WeakMap<ResolutionContext, WeakMap<Node[], RubyNameEntries>>();
+
+/** Preselect exactly the methods the Ruby scope check can keep, in the original candidate order. */
+function rubyScopedNameCandidates(nodes: Node[], ref: UnresolvedRef, context: ResolutionContext): Node[] {
+  if (nodes.length < 64) return nodes; // A short scan is cheaper than building the owner index.
+  const here = rubyInnermostScope(ref, context);
+  if (!here || here.kind !== 'class') return nodes;
+  let byNodes = RUBY_NAME_ENTRIES.get(context);
+  if (!byNodes) RUBY_NAME_ENTRIES.set(context, (byNodes = new WeakMap()));
+  let index = byNodes.get(nodes);
+  if (!index) {
+    index = { other: [], byOwner: new Map() };
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i]!;
+      const cut = node.kind === 'method' ? node.qualifiedName.lastIndexOf('::') : -1;
+      if (cut < 0) {
+        index.other.push([i, node]);
+      } else {
+        const owner = node.qualifiedName.slice(0, cut);
+        const entries = index.byOwner.get(owner);
+        if (entries) entries.push([i, node]);
+        else index.byOwner.set(owner, [[i, node]]);
+      }
+    }
+    byNodes.set(nodes, index);
+  }
+  const selected = [...index.other];
+  for (const owner of rubyAncestry(here.qualifiedName, context, false, ref.filePath)) {
+    const entries = index.byOwner.get(owner);
+    if (entries) for (const entry of entries) selected.push(entry);
+  }
+  selected.sort((a, b) => a[0] - b[0]);
+  return selected.map((entry) => entry[1]);
+}
+
 /**
  * Of the methods a bare Ruby call in an instance method can mean, the one
  * Ruby runs: a bare call is a call on `self`, and Ruby takes the method from
@@ -10090,9 +10126,9 @@ function rubyMixinsOf(decl: Node, context: ResolutionContext): RubyMixins {
   const lines = context.getFileLines?.(decl.filePath) ?? context.readFile(decl.filePath)?.split(/\r?\n/) ?? [];
   const sup = /^\s*class\s+[\w:]+\s*<\s*(::)?([A-Z][\w:]*)/.exec(lines[decl.startLine - 1] ?? '');
   if (sup) found.superclass = rubyConstantQn(sup[2]!, sup[1] || !q.includes('::') ? '' : q.slice(0, q.lastIndexOf('::')), context);
-  const nested = context.getNodesInFile(decl.filePath).filter((n) => (n.kind === 'class' || n.kind === 'module') && n.id !== decl.id &&
-    n.startLine > decl.startLine && n.endLine < decl.endLine);
-  const inNested = (i: number): boolean => nested.some((n) => n.startLine <= i + 1 && n.endLine >= i + 1);
+  const inNested = (i: number): boolean => nodesAroundLine(context, decl.filePath, i + 1).some((n) =>
+    (n.kind === 'class' || n.kind === 'module') && n.id !== decl.id &&
+    n.startLine > decl.startLine && n.endLine < decl.endLine && n.startLine <= i + 1 && n.endLine >= i + 1);
   // The `end` of the `included do` block the loop is in, -1 outside one: a
   // concern's block runs in the class that includes it, so what it `extend`s
   // there gives that class class methods (ActiveModel's `Validations` brings
@@ -10233,7 +10269,12 @@ function rubyFileScopes(ref: UnresolvedRef, context: ResolutionContext): Node[] 
 
 /** The innermost class or module around `ref`, if any. */
 function rubyInnermostScope(ref: UnresolvedRef, context: ResolutionContext): Node | undefined {
-  return rubyFileScopes(ref, context).find((n) => n.startLine <= ref.line && n.endLine >= ref.line);
+  let smallest: Node | undefined;
+  for (const node of nodesAroundLine(context, ref.filePath, ref.line)) {
+    if ((node.kind === 'class' || node.kind === 'module') && node.startLine <= ref.line && node.endLine >= ref.line &&
+        (!smallest || node.endLine - node.startLine < smallest.endLine - smallest.startLine)) smallest = node;
+  }
+  return smallest;
 }
 
 /**
@@ -16970,7 +17011,8 @@ export function matchByExactName(
   // `send` or `Map` once the tests' were gone, and take it.
   const rubyVisible = ref.language === 'ruby' ? rubyVisibleFrom(ref.filePath) : null;
   const rubyHidden = (n: Node): boolean => rubyVisible !== null && n.language === 'ruby' && !rubyVisible(n);
-  const filtered = sameName.filter((n) =>
+  const rubyScoped = rubyBare ? rubyScopedNameCandidates(sameName, ref, context) : sameName;
+  const filtered = rubyScoped.filter((n) =>
     !(kotlinStdChain !== null && !isKotlinStdChainTarget(n, kotlinStdChain)) &&
     !(swiftShape && !isSwiftCallTarget(n, swiftShape, ref, context)) &&
     !(rustGoShape && !isRustGoCallTarget(n, rustGoShape)) &&
@@ -25146,6 +25188,7 @@ function getInferScanStates(context: ResolutionContext): Map<string, InferScanSt
 export function clearNameMatcherMemos(context: ResolutionContext): void {
   lastRustNameRead = null;
   lastJavaNameRead = null;
+  RUBY_NAME_ENTRIES.delete(context);
   INFER_SCAN_STATES.delete(context);
   PYTHON_MEMBER_LINES.delete(context);
   PYTHON_STATEMENT_STARTS.delete(context);
