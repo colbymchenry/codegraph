@@ -91,7 +91,7 @@ interface CsScan {
  * The index just past the string or char literal that starts at `i` — `"…"`,
  * `@"…"`, `$"…"`, `$@"…"`, a raw `"""…"""`, `'x'` — or `i` when none does.
  */
-function literalEnd(s: string, i: number): number {
+export function literalEnd(s: string, i: number): number {
   let j = i;
   let verbatim = false;
   while (s[j] === '$' || s[j] === '@') {

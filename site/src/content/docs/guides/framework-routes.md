@@ -21,7 +21,7 @@ CodeGraph detects web-framework routing files and emits `route` nodes linked by 
 | **Play** | `GET`/`POST`/… verb routes in `conf/routes` → `Controller.method` actions (Scala + Java) |
 | **Gin / chi / gorilla / mux** | `r.GET(...)`, `router.HandleFunc(...)` |
 | **Axum / actix / Rocket** | `.route("/x", get(handler))` |
-| **ASP.NET** | `[HttpGet("/x")]` attributes on action methods |
+| **ASP.NET** | `[HttpGet("/x")]` attributes on action methods; minimal APIs (`app.MapGet("/x", handler)`), under their `MapGroup` prefix |
 | **Vapor** | `app.get("x", use: handler)` |
 | **React Router** / **SvelteKit** | Route component nodes |
 | **Next.js** | App Router `page.tsx` and Pages Router pages; `route.ts` exports (`GET`, `POST`, …) and `pages/api/*` handlers as endpoints; the `proxy.ts` or `middleware.ts` that runs before them, by its `config.matcher` |

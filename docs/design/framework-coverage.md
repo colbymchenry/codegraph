@@ -1,6 +1,6 @@
 # Framework & language coverage — what is done, what is left
 
-**Last verified: 2026-08-29** (Angular row: 2026-10-06; React Router row: 2026-10-19; Vue Router / Nuxt row: 2026-10-22; ASP.NET route nodes: 2026-11-17; Elysia route nodes: 2026-11-18) against the build at that date. Re-verify with the
+**Last verified: 2026-08-29** (Angular row: 2026-10-06; React Router row: 2026-10-19; Vue Router / Nuxt row: 2026-10-22; ASP.NET route nodes: 2026-12-04; Elysia route nodes: 2026-11-18) against the build at that date. Re-verify with the
 queries in [Checking this file is still true](#checking-this-file-is-still-true)
 before trusting a row; this is a snapshot, not a live view.
 
@@ -158,6 +158,19 @@ so a verb attribute with no template in a controller that has none anywhere
 still names `VERB /`; a template written as a constant (`[HttpGet(ApiRoutes.List)]`);
 an attribute-routed controller's actions that carry no routing attribute; and a
 base class's second template.
+
+**ASP.NET's minimal API groups** (`frameworks/aspnet-groups.ts`) put a route under
+the literal prefix of the `MapGroup` it is mapped on: a variable's
+(`var items = app.MapGroup("api/items")`, to the end of the block that declares
+it), a nested group's, or one in the same chain. `""` and `string.Empty` are the
+group's own path. Validated on eShop (27 of 44 routes renamed, from `/items` to
+`/api/catalog/items` and so on), davidfowl/TodoApi (all 11) and
+fullstackhero/dotnet-starter-kit (3 of 184); eShopOnWeb,
+jasontaylordev/CleanArchitecture, aspnetcore-realworld and
+evolutionary-architecture-by-example name the same routes as before. Not read yet:
+a group handed to another method or file (`MapLookups(group)`,
+`app.MapGroup("/api").MapTodos()`, most of the starter kit's routes), which keep
+their own path; and a prefix or path that is a constant or an interpolated string.
 
 **Elysia's route nodes** (`frameworks/elysia.ts`, #3255) read the chains Elysia
 registers routes with, from `new Elysia(…)`, from a name bound to one
