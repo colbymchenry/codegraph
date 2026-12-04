@@ -1,8 +1,8 @@
 # The native kernel reads a tree with errors itself
 
-**Status:** the mechanism is in every walker; Python, Java, Go, C, Objective-C, Pascal, Solidity, Nix, COBOL and Erlang use it for
+**Status:** the mechanism is in every walker; Python, Java, Go, C, Objective-C, Pascal, Solidity, Nix, COBOL, Erlang, CFScript and CFQuery use it for
 every file (policy `All`; Python, Java, Go, C, Objective-C and Pascal parse
-every file once, as UTF-16 only: "Which parse comes first" below) and C++ and C# for every all-ASCII file (policy `Ascii`);
+every file once, as UTF-16 only: "Which parse comes first" below) and C++, Rust, TypeScript, TSX, JavaScript, JSX, ArkTS, PHP, C# and Ruby for every all-ASCII file (policy `Ascii`);
 every other language still defers a tree with an error (policy `Defer`). This document is the design, the evidence, and the recipe for
 moving one more language over.
 
@@ -3318,6 +3318,259 @@ kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
 1,076 tests passed; the error-tree and function-pointer test files 561 tests
 passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
 macOS's counts line for line on Dapper, Humanizer, NLog and Polly, and on one
+repository of each language landed before (19 ids in 18 sweeps); 42 sweeps in
+all, 0 differences. The full suite: 1,031 files passed and 2 skipped, 13,918
+tests passed, 0 failed. Speed was not measured on Linux.
+
+## Ruby (policy `Ascii`)
+
+tree-sitter-ruby's scanner asks the platform about characters, so its UTF-16
+tree is the reference's only for an all-ASCII text: `ruby` is on `Ascii`, as
+C++, Rust and the TypeScript family are. A Ruby file with a parse error and a
+character outside ASCII still defers, with the ordinary `defer:` message;
+every other Ruby file is read natively. Ruby has no branch of its own that
+tests `hasError` and reads no source text with patterns: the work was the
+walker (`ruby.rs`) read against `languages/ruby.ts` and every path of
+`tree-sitter.ts`, `function-ref.ts` and `tree-sitter-helpers.ts` a Ruby node
+reaches, function by function (the `visitNode` hook, the dispatch ladder and
+the body walker, `extractBareCall`, `extractImport` with
+`emitRubyRequireRefs`, the Ruby branch of `extractCall`, `extractVariable`'s
+Python and Ruby branch, `extractClass` / `extractFunction` / `extractMethod`
+with `isStatic` and `getVisibility`, `extractInheritance`,
+`extractDecoratorsFor`, the function-value capture and flush with `RUBY_SPEC`,
+the value references and the parse warning). Two of the differences it found
+were on clean trees, there before the walker read trees with errors (marked
+*clean* below). Every one is pinned in `kernel-error-tree-parity.test.ts`.
+
+| Shape | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse | warns `parse produced no symbols (tree has errors)`; every node but the file is a symbol, a module and an import too | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| a `def` written in a body whose name is a zero-width MISSING identifier (`def;(inner(1)`) | `nestedName && nestedName !== '<anonymous>'` is false: the hooks asked next (React's handler hooks, curried wrappers, declarator-bound functions, constructor members) are TypeScript's and JavaScript's alone, so the `def` is walked as any node, its calls the enclosing method's, and no visibility is asked for it | `visitFunctionBody` | extracted it: no node, its body not walked, and a visibility asked, which fills the visibility memory | an empty name is no name |
+| a bare call that is a zero-width MISSING identifier in a body (`def o` then `,do B`) | `extractBareCall` returns `''` and `if (calleeName && …)` makes no call | `visitFunctionBody` | a `calls` reference named `''` | none for an empty name |
+| a `block` that error recovery leaves right after a scope node (a `def`, an assignment) | the value-reference scope takes in its node's next named sibling when it is a `block` or a `function_body` (written for Dart and Pascal; Ruby has a `block`) | `flushValueRefs` | the scope node alone | the sibling, walked first (not reached by 200,000 random-token texts: the grammar hangs a `block` on a call; the reference's text kept on reading alone) |
+| `require_relative "../"` in a file one folder down (*clean*) | `path.posix.normalize('lib/../')` is `./`, which holds a `/`: a `./.rb` file reference | `emitRubyRequireRefs` | `.`, no reference | Node's rule: a relative path that normalizes to nothing is `./` when it ended in a separator |
+| a required path with U+FEFF or U+0085 at its ends (*clean*) | JavaScript's `trim()`: U+FEFF goes, U+0085 stays | `extractImport` (ruby.ts), `emitRubyRequireRefs` | Rust's `trim`, the reverse for both | `js_trim` |
+| an `ERROR` child of the program, of a body, of a class or module body | recursed into like any node | `dispatchNode`, `visitFunctionBody` | the same | none |
+| a `def`, a `class` or a `module` named by a zero-width MISSING node, or with no name at all | `createNode` returns null for an empty name: a `def` or a class gets its visibility asked and no node, and its body is not walked; the module hook returns false and the module is walked as any node | `createNode`, the `visitNode` hook, `extractFunction` / `extractMethod` / `extractClass` | the same, in the same order | none |
+| visibility beside an error, and of a `def` whose parent is an `ERROR` | `getVisibility`: back over `previousNamedSibling` to the nearest `private` / `protected` / `public` call, with a memory per tree and parent of the last method it answered for, filled in the order the walk asks | `getVisibility` | the same rule and the same memory, asked for the same nodes in the same order | none (below) |
+| a call without a method name, a call on an empty receiver, `Foo.new` broken | `if (!methodName) return`; the receiver's text as written; `/^[A-Z]/` on the last `::` segment | `extractCall` (ruby branch) | the same | none |
+| `include`, `extend` and `prepend` with broken or missing arguments | the `arguments` field or the first `argument_list`; only `constant` and `scope_resolution` arguments | the `visitNode` hook | the same | none |
+| `require` with a broken argument | the first `identifier`, `argument_list`, `string`, `string_content` child by kind | `extractImport` (ruby.ts) | the same | none (the children are now read with a cursor, not by index) |
+| `method(:x)` and hook-DSL symbols beside an error | `RUBY_SPEC`: `argument_list` and `pair` values, `block_argument` a layer, `call` and `simple_symbol` special forms, `rubyEnclosingCall` within four parents | `captureFnRefCandidates`, `normalizeValue`, `normalizeSpecial` | the same | none |
+| templating left in source (`<% %>`), heredocs and `%`-literals that never close, `__END__`, newer syntax than the grammar's | `ERROR` nodes and loose tokens, walked as above | — | — | none |
+| a Ruby text with an error and a character outside ASCII | — | — | defers (`Ascii`) | none |
+
+Read against the reference with no change needed: the dispatch ladder (no
+Ruby kind is in `INSTANTIATION_KINDS`, `STATIC_MEMBER_LANGS`,
+`TYPE_ANNOTATION_LANGUAGES`, `CLASS_EXPRESSION_LANGUAGES` or the TypeScript
+chain set; `method_call`, `object` and `object_expression` are no kinds of this
+grammar; a top-level `def self.x` is a function by `extractMethod`'s gate),
+`createNode` and the qualified name, `extractName` (no Ruby kind reaches the
+declarator branches), `getPrecedingDocstring` (no Ruby kind is a docstring
+wrapper), `isRubyClassMethod`, `isRubyConstantPath`, `rubyConstructedClass`,
+`extractVariable` (`left ||` the first named child, `right ||` the second),
+`extractInheritance` (`superclass`: its first named child as written, an empty
+one too), `extractDecoratorsFor` (no Ruby kind is a decorator), the
+function-value flush (its gate and its first-use key) and the value-reference
+flush (its declarator count reads `assignment` alone in this grammar). No hash
+container's order reaches the output, and no Ruby path asks the runtime's
+Unicode tables. The language file keeps state in one module-level `WeakMap`,
+`RUBY_VISIBILITY_SEEN`, keyed by the tree object (then by a parent's id): every
+extraction parses a tree of its own, so no answer crosses files. Within a
+tree the memory's answer is a fresh walk's: a parent's children are asked for
+in source order (nothing visits two methods of one parent out of order: the
+walk is depth first in child order and asks for each `def` and class once),
+and the remembered node is always a sibling the fresh walk would pass. The
+walker keeps the same memory and asks in the same order, so the two agree on
+every node, broken trees included.
+
+The walker reads a node's parent through tree-sitter in four places (a bare
+call's identifier, `isRubyClassMethod`, the visibility memory's key, a symbol's
+enclosing call) and its previous named sibling in two (visibility, the
+docstring): the same C functions of the same tree-sitter version (0.25.10) on
+the same tree as the reference's, so the answers are the same; a bare call's
+identifier is the only one of them that can be a zero-width MISSING node, and
+the pinned shape above takes that path.
+
+Which rows a text reaches: the walker of the previous build was set on
+`Ascii` and run against the test file's Ruby texts: the parse warning, the
+nested `def` without a name and the bare call without a name gave differences
+(the fixture and eight shapes), and so did the three clean-tree texts; the
+`block` after a scope node was reached by no text and is the reference's text
+kept on reading alone.
+
+Shapes left deferring: a Ruby file with a parse error and a character outside
+ASCII (policy).
+
+Reference bugs met and kept: none new.
+
+### Results for Ruby
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Where the errors are.** Ordinary Ruby parses clean: sinatra (147 files),
+rails (3,517), tzinfo-data's generated zones (609) and syntax_suggest (52)
+have no file whose tree has an error, and discourse 3 of 13,359. The files
+with errors are test inputs: typeprof's scenarios 418 of 521 (each holds
+several files and `## update` sections in one text), sorbet's test data 215 of
+5,633, ruby/ruby 28 of 7,508, truffleruby 26 of 8,915, ruby/spec 11 of 4,473,
+ruby-lsp 4 of 373. Of those 705 files 694 are all ASCII and now read natively
+(98.4%); 11 still defer by policy (ruby/ruby 4, truffleruby 6, typeprof 1).
+
+**Parity, real code** (`kernel-parity.mjs --lang ruby`, then the
+emission-order check over the same files, full objects): the eleven
+repositories above, 45,107 files, 694 read from a tree with an error, 11
+deferred, every deferral a file with a parse error and a character outside
+ASCII; 0 differences and 0 kernel failures in either compare.
+
+**Parity, damaged and scrambled code** (sinatra, syntax_suggest, sorbet's test
+data, ruby/spec's language specs, ruby/ruby's prism tests, activesupport's
+`lib`, discourse's rake tasks: 4,263 files): `--damage 3` with seeds 101 and
+202, 25,578 damaged texts (34,104 compares with the files as written), 6,205
+read from a tree with an error; `--scramble 12` with seeds 303 and 404,
+102,312 scrambled texts (110,838 compares), 49,269 on a tree with an error;
+0 kernel failures, 0 timeouts, no hang. Eleven texts differ, every one with a
+character outside ASCII and native trees that are clean in both encodings
+(the scanner answers differently outside ASCII, "Why some texts differ outside
+ASCII" above), and every one differs the same way on the previous build,
+which also walks the clean tree. The emission-order check over the same files with three damaged copies each and its own generator (two seeds) found five more of the same class, the same on the previous build. Hand-built and
+random-token texts (`lang-adversarial` with a Ruby profile: the shapes of the
+table, visibility beside errors and under an `ERROR`, requires, mixins,
+heredocs, `%`-literals, `__END__`, templating, newer syntax, characters
+outside ASCII at every position class; `.rb` and `.rake`; two seeds):
+83,241 texts, 79,192 with an error in the reference's tree, every tree equal to the wasm tree where the policy reads it, 0 failures, no deferral outside the policy; two texts differ, both outside ASCII with clean native trees and both the same on the previous build, and two hit the scanner fault below and were set apart. The crash check (the walker fed cut and damaged
+Ruby, Python, C and TypeScript files through `extractFile`): 8,757 cases, 0
+crashes, 0 errors that were neither `defer:` nor `timeout:`.
+
+**A fault of the grammar met on the way, not of this change.** Two of the
+random-token texts make tree-sitter-ruby's scanner fail its own assertion
+when it restores a saved state (`assert(size == length)` in `deserialize`).
+Natively the assertion aborts the process, on the UTF-8 parse every Ruby file
+gets, so the previous build aborts on them as this one does; in the wasm
+build the assertion has no function behind it, the parse throws, and the
+reference's Ruby parser fails every file after it. Such a text was counted
+apart and not compared.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build, both
+parsers (the default environment and `CODEGRAPH_KERNEL=0`), on one repository
+per kernel language, four CFML repositories and the test fixtures: 31 of 31
+graphs identical each way; with the kernel, the Ruby corpora (syntax_suggest,
+sorbet's test data, ruby/spec, ruby/ruby's tests, tzinfo-data, rails,
+discourse's `lib`, typeprof, ruby-lsp): 9 of 9 identical (the
+kernel now reads what the previous build deferred, and reads it as the
+reference does). The every-language sweep over one repository per language,
+one damaged copy per file, against the previous build: line for line the same
+but for Ruby (sinatra: 41 texts read from a tree with an error and 8
+deferred, where 49 deferred).
+
+**Speed** (whole-folder extraction on the engine's path, one process per arm
+per round, arms interleaved and their order rotated, medians of five rounds;
+load average 2.5 to 5 from other agents):
+
+- Files with errors, this build's kernel arm / the reference / the previous
+  build's kernel arm (which deferred every file with an error): sorbet's test
+  data (215 of 3,448 files with an error) 338 / 623 / 353 ms; ruby/ruby's
+  tests 2,000 / 3,230 / 2,023 ms.
+- Clean path against the previous build (no shared code changed; `Ascii` asks
+  each text whether it is all ASCII before the parse): sinatra 113.2 → 114.9
+  ms, rails 3,229 → 3,268 ms (1.5% and 1.2%, within the run-to-run noise of a
+  shared machine; the reference takes 237 and 5,640 ms).
+- Large files (best of five, the kernel's arm against the reference's; all
+  ASCII; three local errors in each broken one), 0.3 / 1.2 / 3.9 MB (4.1 MB
+  on disk): one class of methods calling each other with a visibility call
+  every 50 methods, broken 150 / 604 / 1,950 ms against 156 / 629 / 1,969 ms;
+  top-level assignments, calls and requires, broken 120 / 486 / 1,581 against
+  195 / 757 / 2,579 ms; one method whose body is a single `case` of many
+  `when` arms, broken 119 / 469 / 1,513 against 123 / 467 / 1,530 ms. Linear
+  in the size (3.95 to 4.06 times the time for 4 times the size, 3.23 to
+  3.25 for 3.25), as the reference's. The clean twins take 99 / 399 / 1,286,
+  83 / 333 / 1,081 and 75 / 292 / 948 ms: a broken file costs its second,
+  UTF-16 parse, which brings the class and `case` shapes to the reference's
+  time.
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): the changed reads of the walker against their lines of the
+reference (the parse warning, the nested `def` test of `visitFunctionBody`,
+`extractBareCall` and the caller's test of its result, the two trims and the
+path normalization of a `require`, the value-reference scope's following
+`block`), and `getVisibility` line by line with its memory per tree and per
+parent: the walker asks for the same nodes in the same order, and compares
+positions the same way. The review raised no finding. Its own sweeps found 14
+differences, and each was put through both builds one by one: every one is a
+text with a character outside ASCII whose native tree is clean in both
+encodings, and differs the same way on the previous build. They are the known
+class in which the native and the wasm parser disagree on a text outside ASCII
+(an identifier with such a letter followed by `!` or `?`, for one), not a read
+of a tree with an error; Ruby's scanner shows it more than the other
+grammars'.
+
+The reviewer's own build and repositories the runs above did not use (rack,
+devise, jekyll, sidekiq, rake, rubocop: 2,530 files), macOS: random-token and
+hand-built texts (832 of them written from the reference's side before the
+change was reported) 114,769 over two seeds, every tree equal to the wasm tree
+where read; `--damage 3`, two seeds, 20,177 texts, 3,991 from a tree with an
+error; `--scramble 8`, two seeds, 45,540 compares, 20,035 on a tree with an
+error. 14 differences (6, 6 and 2), all of the class above. Whole-project
+graphs against the previous build, one repository per language and the six
+above: 32 of 32 identical. Speed (medians of seven rounds, three arms in turn;
+the previous kernel build / this one / the reference): rubocop 1,283 / 1,296 /
+2,580 ms, jekyll 104 / 104 / 213 ms, rack 127 / 128 / 269 ms, sorbet's test
+data 353 / 337 / 625 ms, typeprof 388 / 324 / 331 ms. Broken files of 0.31 /
+1.26 / 4.09 MB, linear in three shapes: a class of methods 153 / 605 / 1,955
+ms against the reference's 159 / 618 / 2,017, top-level statements 125 / 490 /
+1,590 against 193 / 762 / 2,541, one `case` of many arms 122 / 471 / 1,525
+against 123 / 470 / 1,526.
+
+The change was then put on the stack by the reviewer (the shared test file,
+the changelog, the document, the plan's rows and the policy table merged
+keeping every language, this change's section of the test file under the next
+letter; the walker, its fixtures and its parity test are the reviewed
+commit's, byte for byte). This change was checked as the third of three
+changes stacked on main in the order they land (PHP, C#, Ruby): each layer on
+its own tree, and the whole on the head of the stack. On this change's own
+tree, macOS: the build and the kernel build are clean; `cargo test --release`
+99 passed; the kernel suites 32 files, 1,079 tests passed. On the head of the
+stack, macOS: the regression gate (`npm run gate`) PASS (174 projects, 171
+growth cases, `expected.json` unchanged); the full suite 1,031 files passed
+and 2 skipped, 13,928 tests passed, 0 failed. Ruby against the reference
+there, full objects in emission order: 37,385 random-token and hand-built
+texts (the reviewer's 832 among them), every tree equal to the wasm tree where
+read; 1 difference, of the class above (a name with a letter outside ASCII,
+the native tree clean, the same on the previous build), and 1 text set apart
+(the grammar's scanner assertion). `kernel-parity.mjs --damage 1 --scramble 4`
+over devise, rack, rake and sidekiq: 3,330 texts, 2,332 compared (998
+deferred), 1,214 of them on a tree with an error, 0 differences; the same
+sweep over one repository of each language landed before (19 ids in 18
+sweeps), 0 differences. Speed on macOS, whole folders on the engine's path,
+the default route against the reference (medians of seven interleaved rounds,
+node counts equal): rack 262 → 127 ms, sidekiq 249 → 132 ms, rubocop
+2,574 → 1,293 ms, jekyll 211 → 104 ms (1.89 to 2.06 times the reference's
+speed).
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,076 tests passed; the error-tree test file and the languages' own test files
+44 files, 901 tests passed. Ruby against the reference in emission order:
+devise, rack, rake and sidekiq with damage, 2,207 texts, 455 from a tree with
+an error, and 37,385 random-token and hand-built texts; 0 differences (the one
+text that differs on macOS reads the same in both parsers here), 1 text set
+apart (the grammar's scanner assertion). `kernel-parity.mjs --damage 1
+--scramble 4` with one seed gives macOS's counts line for line on all four
+repositories and on one repository of each language landed before (19 ids in
+18 sweeps). The sweeps over the four repositories and the speed runs were made
+twice: the archives of the first run carried macOS resource-fork files, which
+were swept as source files (0 differences, but counts that could not equal
+macOS's); the numbers here are the second run's, on the source files alone.
+Speed there, the default route against the reference (medians of three passes,
+arms in turn, twice): rack 336 → 149 ms, sidekiq 317 → 152 ms (2.09 to 2.26
+times). The full suite: 1,028 files passed and 5 skipped, 13,829 tests passed,
+0 failed.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,076 tests passed; the error-tree and function-pointer test files 561 tests
+passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on devise, rack, rake and sidekiq, and on one
 repository of each language landed before (19 ids in 18 sweeps); 42 sweeps in
 all, 0 differences. The full suite: 1,031 files passed and 2 skipped, 13,918
 tests passed, 0 failed. Speed was not measured on Linux.
