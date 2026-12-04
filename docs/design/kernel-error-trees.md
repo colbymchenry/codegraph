@@ -2,7 +2,7 @@
 
 **Status:** the mechanism is in every walker; Python, Java, Go, C, Objective-C, Pascal, Solidity, Nix, COBOL and Erlang use it for
 every file (policy `All`; Python, Java, Go, C, Objective-C and Pascal parse
-every file once, as UTF-16 only: "Which parse comes first" below) and C++ for every all-ASCII file (policy `Ascii`);
+every file once, as UTF-16 only: "Which parse comes first" below) and C++ and C# for every all-ASCII file (policy `Ascii`);
 every other language still defers a tree with an error (policy `Defer`). This document is the design, the evidence, and the recipe for
 moving one more language over.
 
@@ -3092,6 +3092,232 @@ kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
 1,076 tests passed; the error-tree and function-pointer test files 561 tests
 passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
 macOS's counts line for line on guzzle, Slim, Twig and PHPMailer, and on one
+repository of each language landed before (19 ids in 18 sweeps); 42 sweeps in
+all, 0 differences. The full suite: 1,031 files passed and 2 skipped, 13,918
+tests passed, 0 failed. Speed was not measured on Linux.
+
+## C# (policy `Ascii`)
+
+tree-sitter-c-sharp's scanner asks the platform about characters, so `csharp`
+is on `Ascii`, as C++, Rust and the TypeScript family are: a C# file with a
+parse error is read natively when it is all ASCII, and one with a character
+outside ASCII still defers with the ordinary `defer:` message. C# has a
+`preParse` (`#if` / `#elif` / `#else` / `#endif` lines blanked, both branches
+kept); the route point runs it and the kernel parses its output, so the ASCII
+test is made on the text the kernel is given. A blanked directive line may
+have held the file's only character outside ASCII: the kernel then reads the
+file, and that is the reference's answer too, since the blank keeps every
+UTF-16 position and the reference reads nothing from the source as written
+(C# sets neither `signatureAsWritten` nor `readAsWritten`, and the route
+passes no source as written). C# has no branch of its own that tests
+`hasError` and no state kept between files: the work was the walker
+(`csharp.rs`) read against `languages/csharp.ts` and every path of
+`tree-sitter.ts`, `function-ref.ts` and `tree-sitter-helpers.ts` a C# node
+reaches, function by function. Three of the differences it found were on
+clean trees, there before the walker read trees with errors (marked *clean*
+below). Every one is pinned in `kernel-error-tree-parity.test.ts`.
+
+| Shape | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse | warns `parse produced no symbols (tree has errors)`; every node but the file is a symbol, a namespace and an import too | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| a property whose first child after its modifiers is an `ERROR` holding a lone `:` (`Foo : P { get; }`, `public : X { get; }`) | `typeText ? \`${typeText} ${name}\` : name`, after `replace(/^:\s*/, '')`: an empty type text is no type | `extractProperty` | ` P` | an empty type text is none |
+| a field whose type is a zero-width MISSING node | the same test on the field's type text | `extractField` | ` x` | the same (not reached by any text tried: these recoveries leave no MISSING type) |
+| a method or a constant followed by a `block` among its siblings (an `ERROR` holding both) | the value-reference scope takes in its node's next named sibling when it is a `block` (written for Dart and Pascal) | `flushValueRefs` | the scope node alone | the sibling, walked first (not reached by any text tried) |
+| a return type, an instantiated type, a `new` before its type arguments spelled with a BOM (`Ns.﻿Foo M()`, `new Ns.﻿Foo()`, `new Foo﻿<int>()`: *clean*, the grammar takes U+FEFF as a space) | `.trim()` and `split('.').pop()?.trim()`: JavaScript's, U+FEFF a space, U+0085 not | `extractCsharpReturnType`, `extractInstantiation` | Rust's `trim`, the reverse for both: no return type, `﻿Foo`, `Foo﻿` | `js_trim` (also on a `using`'s statement, an attribute's name and an assignment's right side, where no text reaches it today: a node's text starts and ends on a token) |
+| a top-level declaration's variable (`extractVariable`'s generic fallback) | `isExported: hook ?? false`: present and false | `extractVariable` | absent | present and false (the grammar holds a declarator only inside a `variable_declaration`, so the fallback makes no node: kept as the reference's text) |
+| an anonymous class body under a `new` | `extends` the type as written (`Api.Listener`), the class named by its last segment | `extractAnonymousClass` | `extends` the last segment | the type as written (no `object_creation_expression` holds a `declaration_list`: not reachable) |
+| an enum member without a `name` field; a declaration with an `attribute` child | each identifier-like child, else the member's own text; `extractDecoratorsFor` makes a `decorates` reference for an `attribute` child | `extractEnumMembers`, `extractDecoratorsFor` | neither | the reference's text (the grammar requires the member's `name`, and keeps an `attribute` in an `attribute_list`: not reachable) |
+| `isInsideClassLikeNode` | `union` and `enum_member` count too | dispatch, `extractMethod` | not listed | listed (neither is ever on a C# stack) |
+| a method outside any type (in a namespace, at file level, in an `ERROR`) | `extractMethod` falls back to `extractFunction` (`isExported` absent); its `object` parent test is TS/JS's | `extractMethod`, `extractFunction` | the same | none |
+| a namespace, a type, a method or a member named by a zero-width MISSING identifier; a `using` naming nothing | `createNode` returns null for an empty name (the body is not walked); `info.moduleName &&` pushes no reference | `createNode`, `extractImport` | the same | none |
+| an `ERROR` child of the file, of a namespace, of a type's body, of a body | recursed into like any node; a member declaration in it whose stack top is not a type falls through to the children walk | `dispatchNode`, `visitFunctionBody` | the same | none |
+| `?.` / `!.` chains, a parenthesized callee, a call whose receiver is a call, beside errors | the callee's text, `[?!]\.` spelled `.`, `paren_conversion`, `<inner>().m` with JavaScript's `\s` stripped | `extractCall` | the same | none |
+| both branches of an `#if` kept (two openings of one block, one closing) | the preParse's output, parsed by both arms | the route point | the same text | none |
+| a text with an error and a character outside ASCII after the preParse | — | — | defers (`Ascii`) | none |
+
+Read against the reference with no change needed: the dispatch ladder and
+the body walker branch by branch (of the kinds the generic extractor names,
+only `namespace_declaration`, `assignment_expression`, `property_declaration`,
+`block` and the ones C# itself lists are C# kinds; `assignment_expression`'s
+object-owner branch and `variable_declarator`'s type annotation and object
+owner are TS/JS's and inert here), `extractFilePackage`, the block namespace
+scope, `extractClass` / `extractAggregate` (records, `record struct`, a
+bodiless positional record) / `extractInterface` / `extractEnum`,
+`extractMethod` and `extractFunction`, `propertyBodies` and
+`extractTargetTypedNew` with `csharpClassTypeName`, `extractField`'s
+declarator walk, `extractImport` with C#'s hook, the C# branch of
+`extractCall`, `extractInstantiation`, `extractStaticMemberRef` (its parent
+asked of tree-sitter on both sides), `extractInheritance` (`base_list` is the
+only one of its clause kinds C# has), `extractCsharpTypeRefs`,
+`extractCsharpPrimaryCtorParamRefs` and `walkCsharpTypePosition`, the
+function-value capture of `CSHARP_SPEC` and its flush (a dotted name is
+exactly a candidate that skips the gate), the value-reference capture and its
+shadow prune (`property_declaration`'s count is inert: no C# node is a
+`simple_identifier`), `getVisibility` (its default by the parent's kind,
+asked of tree-sitter as the reference does), `isStatic`, `isConst`,
+`isAsync`, and the docstring. No hash container's order reaches the output,
+and no path of C# asks the runtime's Unicode tables.
+
+Shapes left deferring: a C# file with a parse error and a character outside
+ASCII (policy). On the nine corpora below, 248 of the 384 files whose native
+tree has an error are read natively (65%); 136 still defer, 126 of them
+because the file begins with a BOM. In 77 of those the BOM stands before a
+directive on the first line: the preParse anchors a directive at the start of
+a line (`^[ \t]*#`), so a BOM before a first-line `#if` keeps it from being
+blanked (protobuf-net's multi-targeted files; the reference's behaviour on both
+arms, noted for a follow-up). 65 of the 384 files hold an `#if`. The rest of
+the files with errors are compilers' error tests (Mono's `mcs/errors`, 143),
+decompiler and language test inputs (ILSpy, Mono's `mcs/tests`), and syntax
+newer than the grammar in the C# documentation's snippets.
+
+Reference bugs met and kept: none new; the BOM before a first-line directive
+above is the preParse's, which both arms share. Razor (`.razor`, `.cshtml`)
+calls the reference extractor for its `@code` blocks itself and never reaches
+the kernel: a file of each extracts the same on this build as on the
+previous one.
+
+### Results for C#
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Parity, real code** (`kernel-parity.mjs --lang csharp`, then the
+emission-order check over the same files): serilog 410 files (4 read from a
+tree with an error, 3 deferred), jellyfin 2,292 (1), protobuf-net 1,180 (3,
+82 deferred), ILSpy 1,942 (39, 4 deferred), ShareX 1,483 (7: designer files
+among them), StackExchange.Redis 847 (7, 25 deferred), Mono's `mcs/errors`
+3,323 (143), Mono's `mcs/tests` 2,752 (31) and the C# documentation's
+snippets 670 (13, 22 deferred): 14,899 files, 248 read from a tree with an
+error, 136 deferred, every one of them a file with a parse error and a
+character outside ASCII; 0 differences, 0 kernel failures, in either compare.
+
+**Parity, damaged and scrambled code** (the nine corpora above):
+`--damage 3` with seeds 101 and 202, 89,394 damaged texts (119,192 compares
+with the files as written), 27,617 read from a tree with an error; `--scramble
+10` with seeds 303 and 404 over six of them (all but ILSpy, Mono's `mcs/tests`
+and the snippets), 190,700 scrambled texts, 101,393 read from a tree with an
+error; 0 differences, 0 kernel failures, 0 timeouts, no hang. Hand-built and
+random-token texts (`lang-adversarial` with a C# profile: the shapes of the
+table, both branches of an `#if`, syntax newer than the grammar, characters
+outside ASCII at every position class and BOMs in names; two seeds): 42,706
+texts, 42,472 with an error in the reference's tree, every tree equal to the
+wasm tree where the policy reads it, 0 differences, 0 failures, no deferral
+outside the policy. The same texts on the previous build with C# put on
+`Ascii` there: 18,499 differ, all but 13 by the parse warning alone, the
+rest by a property's signature and a BOM in a name (which of the table's
+rows a text reaches). The crash check (the C# walker fed cut and damaged
+files of C# and of Python, C, JavaScript and Java through `extractFile`):
+10,161 cases, 0 crashes, 0 errors that were neither `defer:` nor `timeout:`.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build,
+both parsers, on one repository per kernel language, four CFML repositories
+and the test fixtures: 31 of 31 graphs identical each way; with the kernel,
+the nine C# corpora above: 9 of 9 identical (the kernel now reads what it
+deferred, and reads it as the reference does). The every-language sweep over
+one repository per language, one damaged copy per file: line for line the
+same as the previous build's but for C# (serilog: 103 texts read from a tree
+with an error and 114 deferred, where 217 deferred), 0 differences.
+
+**Speed** (whole-folder extraction on the engine's path, one process per arm
+per round, arms interleaved, medians of five rounds; other agents used the
+machine, load average 3 to 17):
+
+- Files with errors, this build's kernel arm / the reference / the previous
+  build's kernel arm (which deferred every file with an error): Mono's
+  `mcs/errors` (143 of 3,323 files with an error) 145 / 232 / 152 ms; ILSpy
+  (43 of 1,942) 2,476 / 3,966 / 2,572 ms; the C# snippets (35 of 670) 249 /
+  381 / 252 ms.
+- Clean path against the previous build (no shared code changed; `Ascii` asks
+  each text whether it is all ASCII before the parse): jellyfin 2,076 →
+  2,090 ms (0.7%), serilog 225.5 → 216.8 ms (its 4 files with errors no
+  longer pay a wasm parse).
+- Large files (best of five, the kernel's arm against the reference's; all
+  ASCII), 0.3 / 1.2 / 3.9 MB: one class of methods, broken with three local
+  errors, 98 / 385 / 1,240 ms against 139 / 499 / 1,638 ms; a designer file's
+  `InitializeComponent`, broken the same way, 76 / 307 / 1,003 against 94 /
+  363 / 1,171 ms; one method whose body is a single switch expression of many
+  arms that ends in an error, 841 / 3,270 / 10,275 against 495 / 1,925 /
+  6,205 ms. Linear in the size (3.89 to 4.03 times the time for 4 times the
+  size, 3.14 to 3.27 for 3.25), as the reference's. The clean twins take 62 /
+  245 / 786, 47 / 189 / 617 and 77 / 304 / 985 ms. The switch is the one
+  shape slower than the reference: its error is at the file's end, so the
+  UTF-8 parse, which only has to say whether the tree is clean, cannot stop
+  early and costs as much as the UTF-16 parse after it (5.4 s each at 3.9
+  MB, the wasm parse 5.6 s). The previous build, which parsed such a file natively and then deferred it to the reference, was slower still: on the engine's path, best of three, twice, 910 / 3,529 / 11,373 ms against this build's 846 / 3,273 / 10,300 ms. Under `Ascii` an all-ASCII text's
+  UTF-16 tree is the reference's, so parsing such a text UTF-16 only would
+  remove the first parse; that is a change to `tree.rs` for every `Ascii`
+  language, left to its own change.
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): every changed read of the walker against its lines of the
+reference: the parse warning, the type text of `extractProperty` and
+`extractField` (`typeText ? … : name`, and the `:` an `ERROR` child can begin
+with), the return type's pattern cuts, `extractDecoratorsFor` (which accepts a
+direct `attribute` child, and whose walk over preceding siblings accepts only
+kinds C# does not have), the anonymous class's supertype as written, and the
+value-reference scope's following `block` (the lines the Rust walker has). The
+clean-file differences were run on the previous build and on this one:
+different there, the same here. The review raised no finding.
+
+The reviewer's own build and repositories the runs above did not use
+(Newtonsoft.Json, Dapper, Polly, AutoMapper, Humanizer, NLog: 3,879 files),
+macOS: random-token and hand-built texts (672 of them written from the
+reference's side before the change was reported) 108,108 over two seeds, every
+tree equal to the wasm tree where read; `--damage 3`, two seeds, 30,737 texts,
+4,350 from a tree with an error and 7,045 deferred (these repositories' files
+begin with a byte order mark); `--scramble 8`, two seeds, 69,822 compares,
+31,948 on a tree with an error; 0 differences in all three. Whole-project
+graphs against the previous build, one repository per language and the six
+above: 32 of 32 identical. Speed (medians of seven rounds, three arms in turn;
+the previous kernel build / this one / the reference): Newtonsoft.Json 1,126 /
+1,130 / 1,681 ms, NLog 774 / 778 / 1,279 ms, Humanizer 1,189 / 1,187 / 1,843
+ms, the mono compiler's error inputs 151 / 144 / 232 ms, ILSpy 2,574 / 2,473 /
+3,955 ms.
+
+The change was then put on the stack by the reviewer (the shared test file,
+the changelog, the document and the plan's rows merged keeping every language,
+this change's section of the test file under the next letter; the walker, its
+fixtures and its parity test are the reviewed commit's, byte for byte). This
+change was checked as the second of three changes stacked on main in the order
+they land (PHP, C#, Ruby): each layer on its own tree, and the whole on the
+head of the stack. On this change's own tree, macOS: the build and the kernel
+build are clean; `cargo test --release` 99 passed; the kernel suites 32 files,
+1,054 tests passed. On the head of the stack, macOS: the regression gate (`npm
+run gate`) PASS (174 projects, 171 growth cases, `expected.json` unchanged);
+the full suite 1,031 files passed and 2 skipped, 13,928 tests passed, 0
+failed. C# against the reference there, full objects in emission order: 34,049
+random-token and hand-built texts (the reviewer's 672 among them), every tree
+equal to the wasm tree where read, 0 differences. `kernel-parity.mjs --damage
+1 --scramble 4` over Dapper, Humanizer, NLog and Polly: 14,448 texts, 9,240
+compared (5,208 deferred: these repositories' files begin with a byte order
+mark), 5,407 of them on a tree with an error, 0 differences; the same sweep
+over one repository of each language landed before (19 ids in 18 sweeps), 0
+differences. Speed on macOS, whole folders on the engine's path, the default
+route against the reference (medians of seven interleaved rounds, node counts
+equal): Humanizer 1,845 → 1,192 ms, NLog 1,288 → 774 ms, Newtonsoft.Json
+1,672 → 1,129 ms (1.48 to 1.66 times the reference's speed).
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,076 tests passed; the error-tree test file and the languages' own test files
+44 files, 901 tests passed. C# against the reference in emission order:
+Dapper, Humanizer, NLog and Polly with damage, 9,555 texts, 1,685 from a tree
+with an error, and 34,049 random-token and hand-built texts; 0 differences.
+`kernel-parity.mjs --damage 1 --scramble 4` with one seed gives macOS's counts
+line for line on all four repositories and on one repository of each language
+landed before (19 ids in 18 sweeps). The sweeps over the four repositories and
+the speed runs were made twice: the archives of the first run carried macOS
+resource-fork files, which were swept as source files (0 differences, but
+counts that could not equal macOS's); the numbers here are the second run's,
+on the source files alone. Speed there, the default route against the
+reference (medians of three passes, arms in turn, twice): Humanizer
+2,336 → 1,423 ms, NLog 1,574 → 879 ms (1.64 to 1.79 times). The full suite:
+1,028 files passed and 5 skipped, 13,829 tests passed, 0 failed.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,076 tests passed; the error-tree and function-pointer test files 561 tests
+passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on Dapper, Humanizer, NLog and Polly, and on one
 repository of each language landed before (19 ids in 18 sweeps); 42 sweeps in
 all, 0 differences. The full suite: 1,031 files passed and 2 skipped, 13,918
 tests passed, 0 failed. Speed was not measured on Linux.

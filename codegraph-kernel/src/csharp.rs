@@ -8,8 +8,16 @@
 //! emission hole (constructor initializers, delegates/events/operators/
 //! indexers, top-level locals) and garbage ref
 //! (`(repo)` primary-ctor extends, `: byte` enum extends, `nameof` calls)
-//! this file preserves on purpose. Positions in UTF-16 code units. Files whose
-//! parse tree contains ERRORS defer to the wasm extractor.
+//! this file preserves on purpose. Positions in UTF-16 code units.
+//!
+//! Trees with errors (docs/design/kernel-error-trees.md, C#'s section): `csharp`
+//! is on policy `Ascii` (tree-sitter-c-sharp's scanner asks the platform about
+//! characters), so an all-ASCII text whose tree has an error is parsed again
+//! as UTF-16, the reference's own tree, and read here; one with a character
+//! outside ASCII still defers. On such a tree a child or a field may be
+//! absent, an `ERROR` node or a zero-width MISSING node (an empty text, which
+//! the reference's `if (!text)` / `text ? … : …` treat as absent): every such
+//! read below follows the reference's text, each noted at its site.
 //!
 //! preParse (#237 `#if` blanking) stays TS-side: the route point hoists it, so
 //! the kernel receives pre-blanked bytes — port NOTHING of it here (its regex
@@ -119,6 +127,7 @@ struct Extra {
     visibility: Option<u8>,
     is_static: Option<bool>,
     is_async: Option<bool>,
+    is_exported: Option<bool>,
     return_type: Option<String>,
 }
 
@@ -238,8 +247,17 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     }
     w.stack.pop();
 
+    // TreeSitterExtractor.extract: a tree with an error that gave no symbol
+    // carries the reference's parse warning. Every node but the file node is
+    // a symbol (a namespace and an import too); C# has no re-export imports
+    // to discount.
+    let errors = if tree.root_node().has_error() && w.node_ids.len() <= 1 {
+        w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else {
+        NONE_STR
+    };
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
+    let meta = build_meta(&w.tables, w.arena.len(), errors, duration_ms);
     Ok(EmitOut {
         meta,
         nodes: w.tables.nodes,
@@ -252,19 +270,30 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
 /// classifyClassNode (languages/csharp.ts): a record_declaration with an
 /// anonymous `struct` keyword child is a record struct.
 fn record_is_struct(node: Node) -> bool {
-    (0..node.child_count())
-        .filter_map(|i| node.child(i))
-        .any(|c| c.kind() == "struct")
+    let found = node.children(&mut node.walk()).any(|c| c.kind() == "struct");
+    found
+}
+
+/// The first named child of `node` that `pred` accepts (`namedChildren.find`),
+/// stepped to with a cursor (`named_child(i)` in a loop reads every child
+/// before the i-th each time: docs/design/large-file-performance.md).
+fn find_named<'t>(node: Node<'t>, pred: impl Fn(&Node<'t>) -> bool) -> Option<Node<'t>> {
+    let found = node.named_children(&mut node.walk()).find(|c| pred(c));
+    found
+}
+
+/// The named children of `node` that `pred` accepts (`namedChildren.filter`).
+fn filter_named<'t>(node: Node<'t>, pred: impl Fn(&Node<'t>) -> bool) -> Vec<Node<'t>> {
+    let found = node.named_children(&mut node.walk()).filter(|c| pred(c)).collect();
+    found
 }
 
 /// csharpExtractor.extractPackage: `name` field ?? first qualified_name /
 /// identifier named child. No trim; None when empty.
 fn namespace_name(w: &Walker, node: Node) -> Option<String> {
-    let name_node = node.child_by_field_name("name").or_else(|| {
-        (0..node.named_child_count())
-            .filter_map(|j| node.named_child(j))
-            .find(|c| matches!(c.kind(), "qualified_name" | "identifier"))
-    })?;
+    let name_node = node
+        .child_by_field_name("name")
+        .or_else(|| find_named(node, |c| matches!(c.kind(), "qualified_name" | "identifier")))?;
     let name = w.text(name_node);
     (!name.is_empty()).then(|| name.to_string())
 }
@@ -285,10 +314,18 @@ impl<'t> Walker<'t> {
     fn top_row(&self) -> u32 {
         self.stack.last().map(|s| s.row).unwrap_or(0)
     }
+    /// isInsideClassLikeNode. `union` and `enum_member` are never on a C#
+    /// stack (no union, and an enum member is never pushed), listed as the
+    /// reference lists them.
     fn inside_class_like(&self) -> bool {
         self.stack
             .last()
-            .map(|s| matches!(s.kind, "class" | "struct" | "interface" | "trait" | "enum" | "module"))
+            .map(|s| {
+                matches!(
+                    s.kind,
+                    "class" | "struct" | "union" | "interface" | "trait" | "enum" | "module" | "enum_member"
+                )
+            })
             .unwrap_or(false)
     }
 
@@ -348,6 +385,9 @@ impl<'t> Walker<'t> {
         }
         if let Some(v) = extra.is_async {
             flags.set(FLAG_IS_ASYNC, v);
+        }
+        if let Some(v) = extra.is_exported {
+            flags.set(FLAG_IS_EXPORTED, v);
         }
         let name_ref = self.arena.put(name);
         let qn_ref = self.arena.put(&qualified);
@@ -450,15 +490,13 @@ impl<'t> Walker<'t> {
     }
 
     fn is_static(&self, node: Node) -> bool {
-        (0..node.child_count())
-            .filter_map(|i| node.child(i))
-            .any(|c| c.kind() == "modifier" && self.text(c) == "static")
+        let found = node.children(&mut node.walk()).any(|c| c.kind() == "modifier" && self.text(c) == "static");
+        found
     }
 
     fn is_async(&self, node: Node) -> bool {
-        (0..node.child_count())
-            .filter_map(|i| node.child(i))
-            .any(|c| c.kind() == "modifier" && self.text(c) == "async")
+        let found = node.children(&mut node.walk()).any(|c| c.kind() == "modifier" && self.text(c) == "async");
+        found
     }
 
     /// isConst: `const` → true; else `static` AND `readonly` both present.
@@ -486,10 +524,12 @@ impl<'t> Walker<'t> {
         if matches!(t.kind(), "predefined_type" | "array_type") {
             return None;
         }
-        let mut s = self.text(t).trim().to_string();
+        // `.trim()` and `split('.').pop()?.trim()` are JavaScript's: U+FEFF is
+        // a space to it, U+0085 is not (the reverse of Rust's `trim`).
+        let mut s = util::js_trim(self.text(t)).to_string();
         s = trailing_nullable_re().replace(&s, "").into_owned();
         s = generic_args_re().replace_all(&s, "").into_owned();
-        let last = s.rsplit('.').next().unwrap_or("").trim().to_string();
+        let last = util::js_trim(s.split('.').next_back().unwrap_or("")).to_string();
         if last.is_empty() || !ascii_ident_re().is_match(&last) {
             return None;
         }
@@ -700,9 +740,7 @@ impl<'t> Walker<'t> {
         let Some(row) = self.create_node("class", &name, node, extra) else { return };
         self.extract_inheritance(node, row);
         self.extract_primary_ctor_param_refs(node, row);
-        // extractDecoratorsFor: C# attributes never match its accepted node
-        // types (attribute_list is skipped, its children never reached) —
-        // zero `decorates` refs; the call slot emits nothing.
+        self.extract_decorators_for(node, row);
 
         self.stack.push(Scope { row, kind: "class", name });
         // body ?? node: a bodiless record's own children are iterated
@@ -792,8 +830,26 @@ impl<'t> Walker<'t> {
         if let Some(name_node) = node.child_by_field_name("name") {
             let name = self.text(name_node).to_string();
             self.create_node("enum_member", &name, node, Extra::default());
+            return;
         }
-        // (identifier-children / leaf fallbacks are other grammars' shapes)
+        // The reference's fallbacks: each identifier-like child, at the
+        // child, else the member's own text when it has no named child. The
+        // grammar requires the `name` field (a MISSING identifier keeps it
+        // present), so neither is reached; kept as the reference's text. (The
+        // member a fallback returns is only asked for a `class_body`, which
+        // no C# node holds.)
+        let mut found = false;
+        for child in filter_named(node, |c| {
+            matches!(c.kind(), "simple_identifier" | "identifier" | "property_identifier")
+        }) {
+            let name = self.text(child).to_string();
+            self.create_node("enum_member", &name, child, Extra::default());
+            found = true;
+        }
+        if !found && node.named_child_count() == 0 {
+            let name = self.text(node).to_string();
+            self.create_node("enum_member", &name, node, Extra::default());
+        }
     }
 
     /// extractProperty (1986) — property_declaration only (dispatch-gated to
@@ -807,11 +863,7 @@ impl<'t> Walker<'t> {
         let name_node = node
             .child_by_field_name("name")
             .or_else(|| node.child_by_field_name("property"))
-            .or_else(|| {
-                (0..node.named_child_count())
-                    .filter_map(|i| node.named_child(i))
-                    .find(|c| c.kind() == "identifier")
-            });
+            .or_else(|| find_named(node, |c| c.kind() == "identifier"));
         let name_node = name_node?;
         let name = self.text(name_node).to_string();
         if name.is_empty() {
@@ -822,27 +874,27 @@ impl<'t> Walker<'t> {
         // modifier/name/accessor/initializer. A BARE-identifier declared type
         // (`public Widget Parent {get;}`) is excluded by the `identifier`
         // filter → the signature loses its type (QUIRK, preserve); the type
-        // ref below still fires via the `type` FIELD.
-        let type_node = (0..node.named_child_count())
-            .filter_map(|i| node.named_child(i))
-            .find(|c| {
-                !matches!(
-                    c.kind(),
-                    "modifier" | "modifiers" | "identifier" | "accessor_list" | "accessors"
-                        | "equals_value_clause"
-                )
-            });
+        // ref below still fires via the `type` FIELD. On a tree with an error
+        // the first such child may be an `ERROR` node, which is named.
+        let type_node = find_named(node, |c| {
+            !matches!(
+                c.kind(),
+                "modifier" | "modifiers" | "identifier" | "accessor_list" | "accessors" | "equals_value_clause"
+            )
+        });
         let type_text = type_node.map(|t| {
             let raw = self.text(t);
-            // TS `.replace(/^:\s*/, '')` — inert for C# type text; mirrored.
+            // TS `.replace(/^:\s*/, '')`: an `ERROR` child can begin with `:`.
             match raw.strip_prefix(':') {
                 Some(rest) => rest.trim_start_matches(is_js_space).to_string(),
                 None => raw.to_string(),
             }
         });
-        let signature = match &type_text {
-            Some(t) => format!("{t} {name}"),
-            None => name.clone(),
+        // `typeText ? \`${typeText} ${name}\` : name`: an empty text (a
+        // zero-width MISSING type, or `:` and spaces alone) is no type.
+        let signature = match type_text.as_deref() {
+            Some(t) if !t.is_empty() => format!("{t} {name}"),
+            _ => name.clone(),
         };
 
         let row = self.create_node(
@@ -851,7 +903,8 @@ impl<'t> Walker<'t> {
             node,
             Extra { docstring, signature: Some(signature), visibility, is_static, ..Extra::default() },
         )?;
-        // decorators: none for C#; then the csharp type-ref path.
+        // extractDecoratorsFor, then the csharp type-ref path.
+        self.extract_decorators_for(node, row);
         self.extract_csharp_type_refs(node, row);
         Some((row, name))
     }
@@ -869,47 +922,37 @@ impl<'t> Walker<'t> {
         let field_kind: &'static str = if self.is_const(node) { "constant" } else { "field" };
 
         // Direct declarators (Java shape) — none for C#; the wrapper path:
-        let mut declarators: Vec<Node> = (0..node.named_child_count())
-            .filter_map(|i| node.named_child(i))
-            .filter(|c| c.kind() == "variable_declarator")
-            .collect();
-        let var_decl = (0..node.named_child_count())
-            .filter_map(|i| node.named_child(i))
-            .find(|c| c.kind() == "variable_declaration");
+        let mut declarators: Vec<Node> = filter_named(node, |c| c.kind() == "variable_declarator");
+        let var_decl = find_named(node, |c| c.kind() == "variable_declaration");
         if declarators.is_empty() {
             if let Some(vd) = var_decl {
-                declarators = (0..vd.named_child_count())
-                    .filter_map(|i| vd.named_child(i))
-                    .filter(|c| c.kind() == "variable_declarator")
-                    .collect();
+                declarators = filter_named(vd, |c| c.kind() == "variable_declarator");
             }
         }
-        // (PHP property_element branch: unreachable for C#.)
+        // (PHP property_element branch: no C# node is a `property_element`.)
 
         if !declarators.is_empty() {
             let type_search = var_decl.unwrap_or(node);
-            let type_node = (0..type_search.named_child_count())
-                .filter_map(|i| type_search.named_child(i))
-                .find(|c| {
-                    !matches!(
-                        c.kind(),
-                        "modifiers" | "modifier" | "variable_declarator" | "variable_declaration"
-                            | "marker_annotation" | "annotation"
-                    )
-                });
+            let type_node = find_named(type_search, |c| {
+                !matches!(
+                    c.kind(),
+                    "modifiers" | "modifier" | "variable_declarator" | "variable_declaration"
+                        | "marker_annotation" | "annotation"
+                )
+            });
             let type_text = type_node.map(|t| self.text(t).to_string());
 
             for decl in declarators {
-                let name_node = decl.child_by_field_name("name").or_else(|| {
-                    (0..decl.named_child_count())
-                        .filter_map(|i| decl.named_child(i))
-                        .find(|c| c.kind() == "identifier")
-                });
+                let name_node = decl
+                    .child_by_field_name("name")
+                    .or_else(|| find_named(decl, |c| c.kind() == "identifier"));
                 let Some(name_node) = name_node else { continue };
                 let name = self.text(name_node).to_string();
-                let signature = match &type_text {
-                    Some(t) => format!("{t} {name}"),
-                    None => name.clone(),
+                // `typeText ? \`${typeText} ${name}\` : name`: a zero-width
+                // MISSING type is an empty text, which is no type.
+                let signature = match type_text.as_deref() {
+                    Some(t) if !t.is_empty() => format!("{t} {name}"),
+                    _ => name.clone(),
                 };
                 let row = self.create_node(
                     field_kind,
@@ -924,9 +967,10 @@ impl<'t> Walker<'t> {
                     },
                 );
                 if let Some(row) = row {
-                    // decorators: none; type refs from the OUTER declaration —
-                    // multi-declarator fields emit the type refs once PER
-                    // declarator, each from its own field node.
+                    // extractDecoratorsFor on the OUTER declaration, then its
+                    // type refs — multi-declarator fields emit the type refs
+                    // once PER declarator, each from its own field node.
+                    self.extract_decorators_for(node, row);
                     self.extract_csharp_type_refs(node, row);
                     // The initializer is the declarator's last, unnamed child:
                     // its calls, instantiations, static reads and fn-ref
@@ -940,12 +984,11 @@ impl<'t> Walker<'t> {
                 }
             }
         } else {
-            // Bare fallback (unreachable on non-erroring C#; ported for shape).
-            let name_node = node.child_by_field_name("name").or_else(|| {
-                (0..node.named_child_count())
-                    .filter_map(|i| node.named_child(i))
-                    .find(|c| c.kind() == "identifier")
-            });
+            // Bare fallback: a field_declaration whose variable_declaration
+            // holds no declarator (error recovery can leave one so).
+            let name_node = node
+                .child_by_field_name("name")
+                .or_else(|| find_named(node, |c| c.kind() == "identifier"));
             if let Some(name_node) = name_node {
                 let name = self.text(name_node).to_string();
                 self.create_node(
@@ -984,12 +1027,7 @@ impl<'t> Walker<'t> {
                 let text = self.text(node);
                 (!text.is_empty()).then(|| text.to_string())
             }
-            "generic_name" => {
-                let ident = (0..node.named_child_count())
-                    .filter_map(|i| node.named_child(i))
-                    .find(|c| c.kind() == "identifier")?;
-                self.class_type_name(ident)
-            }
+            "generic_name" => self.class_type_name(find_named(node, |c| c.kind() == "identifier")?),
             "qualified_name" | "alias_qualified_name" => self.class_type_name(node.child_by_field_name("name")?),
             "nullable_type" => self.class_type_name(node.child_by_field_name("type")?),
             _ => None,
@@ -1001,9 +1039,10 @@ impl<'t> Walker<'t> {
     fn extract_method(&mut self, node: Node<'t>) {
         stack_guard!();
         if !self.inside_class_like() {
-            // Unreachable on non-erroring C# (top-level `void M(){}` parses as
-            // local_function_statement; erroring files defer) — mirror the TS
-            // treat-as-function tail for shape.
+            // A method outside a type (in a namespace, or left at file level
+            // or in an `ERROR` by error recovery): the reference's
+            // treat-as-function tail. Its `object` / `object_expression`
+            // parent test is TS/JS's: no C# node is of either kind.
             self.extract_function(node);
             return;
         }
@@ -1014,13 +1053,14 @@ impl<'t> Walker<'t> {
             visibility: Some(self.visibility_of(node)),
             is_async: Some(self.is_async(node)),
             is_static: Some(self.is_static(node)),
+            is_exported: None,
             return_type: self.return_type_of(node),
         };
         let Some(row) = self.create_node("method", &name, node, extra) else { return };
         // extractTypeAnnotations short-circuits into the csharp path:
         // `returns`-field refs FIRST, then per-parameter type refs.
         self.extract_csharp_type_refs(node, row);
-        // decorators: none.
+        self.extract_decorators_for(node, row);
         self.stack.push(Scope { row, kind: "method", name });
         // The `body` FIELD only (block or arrow_expression_clause). A
         // constructor_initializer (`: base(args)`) is NOT the body → its
@@ -1031,8 +1071,8 @@ impl<'t> Walker<'t> {
         self.stack.pop();
     }
 
-    /// extractFunction — only reachable for a method outside any class
-    /// (unreachable on non-erroring C#; kept faithful to the generic tail).
+    /// extractFunction — reached for a method outside any type (functionTypes
+    /// is empty for C#). `isExported` is `false || false || undefined`: absent.
     fn extract_function(&mut self, node: Node<'t>) {
         stack_guard!();
         let name = self.extract_name(node);
@@ -1048,10 +1088,12 @@ impl<'t> Walker<'t> {
             visibility: Some(self.visibility_of(node)),
             is_async: Some(self.is_async(node)),
             is_static: Some(self.is_static(node)),
+            is_exported: None,
             return_type: self.return_type_of(node),
         };
         let Some(row) = self.create_node("function", &name, node, extra) else { return };
         self.extract_csharp_type_refs(node, row);
+        self.extract_decorators_for(node, row);
         self.stack.push(Scope { row, kind: "function", name });
         if let Some(body) = node.child_by_field_name("body") {
             self.visit_function_body(body);
@@ -1075,11 +1117,13 @@ impl<'t> Walker<'t> {
             if name.is_empty() || name == "<anonymous>" {
                 continue;
             }
+            // `isExported: this.extractor.isExported?.(…) ?? false`: C# has no
+            // hook, so the flag is present and false.
             self.create_node(
                 kind,
                 &name,
                 child,
-                Extra { docstring: docstring.clone(), ..Extra::default() },
+                Extra { docstring: docstring.clone(), is_exported: Some(false), ..Extra::default() },
             );
         }
     }
@@ -1089,17 +1133,14 @@ impl<'t> Walker<'t> {
     /// quirks (alias-to-qualified keeps generic args on the TARGET text;
     /// alias-to-identifier captures the ALIAS name) preserved verbatim.
     fn extract_import(&mut self, node: Node<'t>) {
-        let import_text = self.text(node).trim().to_string();
-        let target = (0..node.named_child_count())
-            .filter_map(|i| node.named_child(i))
-            .find(|c| c.kind() == "qualified_name")
-            .or_else(|| {
-                (0..node.named_child_count())
-                    .filter_map(|i| node.named_child(i))
-                    .find(|c| c.kind() == "identifier")
-            });
+        // JavaScript's `trim()`.
+        let import_text = util::js_trim(self.text(node)).to_string();
+        let target = find_named(node, |c| c.kind() == "qualified_name")
+            .or_else(|| find_named(node, |c| c.kind() == "identifier"));
         let Some(target) = target else { return }; // hook declined → no node, no ref
         let module_name = self.text(target).to_string();
+        // An empty module name (a zero-width MISSING identifier): createNode
+        // makes no node, and `info.moduleName &&` pushes no reference.
         if module_name.is_empty() {
             return;
         }
@@ -1211,9 +1252,18 @@ impl<'t> Walker<'t> {
             .or_else(|| node.child_by_field_name("type"))
             .or_else(|| node.child_by_field_name("name"))
             .or_else(|| node.named_child(0));
-        let mut type_name =
-            type_node.map(|t| self.text(t).to_string()).unwrap_or_else(|| "Object".to_string());
-        type_name = strip_generic_and_qualifier(&type_name);
+        let raw = type_node.map(|t| self.text(t)).unwrap_or("Object");
+        // The supertype as written (`Api.Listener`), type arguments left out,
+        // is what the class extends; the last segment names it.
+        let without_args = match raw.find('<') {
+            Some(lt) if lt > 0 => &raw[..lt],
+            _ => raw,
+        };
+        let written_type = match util::js_trim(without_args) {
+            "" => "Object".to_string(),
+            t => t.to_string(),
+        };
+        let mut type_name = strip_generic_and_qualifier(raw);
         if type_name.is_empty() {
             type_name = "Object".to_string();
         }
@@ -1228,7 +1278,7 @@ impl<'t> Walker<'t> {
             Some(t) => (t.start_position().row as u32, self.col_of(t)),
             None => (node.start_position().row as u32, self.col_of(node)),
         };
-        self.push_ref(row, &type_name, edge_kind_index("extends").unwrap(), line, column);
+        self.push_ref(row, &written_type, edge_kind_index("extends").unwrap(), line, column);
 
         self.stack.push(Scope { row, kind: "class", name: anon_name });
         for c in body.named_children(&mut body.walk()) {
@@ -1273,7 +1323,7 @@ impl<'t> Walker<'t> {
         ) {
             let text = self.text(recv);
             if capitalized_re().is_match(text) {
-                self.push_ref_at(owner, &text.to_string(), edge_kind_index("references").unwrap(), recv);
+                self.push_ref_at(owner, text, edge_kind_index("references").unwrap(), recv);
             }
         }
     }
@@ -1290,10 +1340,7 @@ impl<'t> Walker<'t> {
             for base in child.named_children(&mut child.walk()) {
                 let name = if base.kind() == "generic_name" {
                     // `ClientBase<T>` → head identifier; position = generic_name.
-                    let ident = (0..base.named_child_count())
-                        .filter_map(|k| base.named_child(k))
-                        .find(|c| c.kind() == "identifier");
-                    match ident {
+                    match find_named(base, |c| c.kind() == "identifier") {
                         Some(idn) => self.text(idn).to_string(),
                         None => self.text(base).to_string(),
                     }
@@ -1302,6 +1349,47 @@ impl<'t> Walker<'t> {
                 };
                 self.push_ref_at(class_row, &name, extends_kind, base);
             }
+        }
+    }
+
+    /// extractDecoratorsFor, as far as a C# declaration reaches it. Its
+    /// `consider` acts on a direct named child that is a `decorator`,
+    /// `annotation`, `marker_annotation` or `attribute`, of which C# has the
+    /// last only: C# writes an attribute inside an `attribute_list`, so no
+    /// declaration holds one directly on any tree seen, and this emits
+    /// nothing there; the reference's text is kept. The `modifiers` descent and
+    /// the walk back over preceding siblings read kinds C# has none of
+    /// (`modifiers`, and a sibling that is a `decorator`, `annotation` or
+    /// `marker_annotation`): that walk stops at its first sibling having
+    /// considered nothing, so it is not made here.
+    fn extract_decorators_for(&mut self, decl: Node<'t>, from_row: u32) {
+        for attribute in filter_named(decl, |c| c.kind() == "attribute") {
+            // The leading name: a call's callee, or the first identifier-like child.
+            let mut target: Option<Node> = None;
+            for child in attribute.named_children(&mut attribute.walk()) {
+                if child.kind() == "call_expression" {
+                    if let Some(f) = child.child_by_field_name("function").or_else(|| child.named_child(0)) {
+                        target = Some(f);
+                    }
+                    if target.is_some() {
+                        break;
+                    }
+                }
+                if matches!(
+                    child.kind(),
+                    "identifier" | "member_expression" | "scoped_identifier" | "navigation_expression"
+                        | "user_type" | "type_identifier"
+                ) {
+                    target = Some(child);
+                    break;
+                }
+            }
+            let Some(target) = target else { continue };
+            let name = strip_generic_and_qualifier(self.text(target));
+            if name.is_empty() {
+                continue;
+            }
+            self.push_ref_at(from_row, &name, edge_kind_index("decorates").unwrap(), attribute);
         }
     }
 
@@ -1316,9 +1404,7 @@ impl<'t> Walker<'t> {
             self.walk_type_position(t, from_row);
         }
         // Field declarations: the variable_declaration wrapper's `type` field.
-        let var_decl = (0..node.named_child_count())
-            .filter_map(|i| node.named_child(i))
-            .find(|c| c.kind() == "variable_declaration");
+        let var_decl = find_named(node, |c| c.kind() == "variable_declaration");
         if let Some(vd) = var_decl {
             if let Some(t) = vd.child_by_field_name("type") {
                 self.walk_type_position(t, from_row);
@@ -1340,10 +1426,7 @@ impl<'t> Walker<'t> {
     /// extractCsharpPrimaryCtorParamRefs (5938) — the class/struct/record
     /// primary constructor's parameter_list (an unnamed-field child).
     fn extract_primary_ctor_param_refs(&mut self, node: Node<'t>, owner_row: u32) {
-        let param_list = (0..node.named_child_count())
-            .filter_map(|i| node.named_child(i))
-            .find(|c| c.kind() == "parameter_list");
-        let Some(param_list) = param_list else { return };
+        let Some(param_list) = find_named(node, |c| c.kind() == "parameter_list") else { return };
         for p in param_list.named_children(&mut param_list.walk()) {
             if p.kind() != "parameter" {
                 continue;
@@ -1362,7 +1445,7 @@ impl<'t> Walker<'t> {
             "identifier" => {
                 let name = self.text(node);
                 if !name.is_empty() && !is_builtin_type(name) {
-                    self.push_ref_at(from_row, &name.to_string(), edge_kind_index("references").unwrap(), node);
+                    self.push_ref_at(from_row, name, edge_kind_index("references").unwrap(), node);
                 }
             }
             "qualified_name" => {
@@ -1370,7 +1453,7 @@ impl<'t> Walker<'t> {
                 let text = self.text(node);
                 let last = text.rsplit('.').next().unwrap_or(text);
                 if !last.is_empty() && !is_builtin_type(last) {
-                    self.push_ref_at(from_row, &last.to_string(), edge_kind_index("references").unwrap(), node);
+                    self.push_ref_at(from_row, last, edge_kind_index("references").unwrap(), node);
                 }
             }
             "tuple_element" => {
@@ -1431,7 +1514,7 @@ impl<'t> Walker<'t> {
                         .captures(lhs_text)
                         .and_then(|c| c.get(1))
                         .map(|m| m.as_str());
-                    let rhs_text = self.text(rhs).trim();
+                    let rhs_text = util::js_trim(self.text(rhs));
                     if !(lhs_last.is_some() && lhs_last == Some(rhs_text)) {
                         values.push(rhs);
                     }
@@ -1649,6 +1732,17 @@ impl<'t> Walker<'t> {
             // ID-string comparisons, matching the TS side (ids collide).
             let mut seen: HashSet<&str> = HashSet::new();
             let mut stack: Vec<Node> = vec![scope.node];
+            // The scope node's next named sibling when it is a `block`
+            // (`function_body` is no C# kind), walked first: written for Dart
+            // and Pascal, it reaches C# where error recovery leaves a method
+            // and a block side by side (in an `ERROR`). Asked of tree-sitter,
+            // as the reference does; a scope node is a declaration or a
+            // declarator, never zero-width.
+            if let Some(sib) = scope.node.next_named_sibling() {
+                if matches!(sib.kind(), "function_body" | "block") {
+                    stack.push(sib);
+                }
+            }
             let mut visited = 0usize;
             while let Some(n) = stack.pop() {
                 if visited >= MAX_VALUE_REF_NODES {
@@ -1725,7 +1819,8 @@ fn find_anonymous_class_body(node: Node) -> Option<Node> {
 /// The `new ns.Foo<T>()` name normalization shared by instantiation /
 /// anonymous-class extraction: strip `<...` from the first `<` (index > 0),
 /// keep the segment after the last `.`/`::`, strip ONE leading `:` or `.`,
-/// trim. (The vbnet paren strip in the TS path is vbnet-gated — inert here.)
+/// trim the JavaScript way (U+FEFF is a space, U+0085 is not). (The vbnet
+/// paren strip in the TS path is vbnet-gated — inert here.)
 fn strip_generic_and_qualifier(raw: &str) -> String {
     let mut name = raw.to_string();
     if let Some(lt) = name.find('<') {
@@ -1744,7 +1839,7 @@ fn strip_generic_and_qualifier(raw: &str) -> String {
             name.remove(0);
         }
     }
-    name.trim().to_string()
+    util::js_trim(&name).to_string()
 }
 
 fn opt_str(arena: &mut Arena, s: Option<&str>) -> StrRef {
