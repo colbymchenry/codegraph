@@ -47,6 +47,12 @@ export { decodeExtractBuffers } from './decode';
  * an error costs them one native parse, not two.
  */
 const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
+  // TypeScript, TSX, JavaScript and JSX (R3 gate, 2026-07-16) read their
+  // files with parse errors natively too when the text is all ASCII
+  // (2026-12-03, policy Ascii: these grammars' scanners ask the platform
+  // about characters), at parity in emission order
+  // (docs/design/kernel-error-trees.md); a file with a parse error and a
+  // character outside ASCII still defers.
   'typescript',
   'tsx',
   'javascript',
@@ -167,8 +173,11 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // 0-diff on HarmoneyOpenEye / CoolMallArkTS / the OpenHarmony samples
   // monorepo + full-init dump-diffs byte-identical; the native grammar is
   // crate tree-sitter-arkts =0.2.0, every table identical to the shipped
-  // wasm. Error incidence 0-0.3% both-arm: a deferral JUMP is the bug
-  // signal. preParse (TypeScript's, offset-preserving) rides the hoist.
+  // wasm. preParse (TypeScript's, offset-preserving) rides the hoist. ArkTS
+  // reads its files with parse errors natively too when the text is all
+  // ASCII (2026-12-03, policy Ascii, as TypeScript), at parity in emission
+  // order (docs/design/kernel-error-trees.md); one with a character outside
+  // ASCII still defers, so a deferral is a broken file outside ASCII.
   'arkts',
   // Rust-port milestone 1 (2026-11-30): parity swept 0-diff on v3-core/
   // openzeppelin-contracts/chainlink-evm/optimism contracts-bedrock + the

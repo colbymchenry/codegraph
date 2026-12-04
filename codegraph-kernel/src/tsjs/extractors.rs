@@ -30,9 +30,12 @@ impl<'t> Walker<'t> {
     // --- extractFunction --------------------------------------------------------
 
     pub(super) fn extract_function(&mut self, node: Node<'t>, name_override: Option<String>) {
+        // `!nameOverride`: an empty override is as absent as none (`??`
+        // below still keeps it, as the reference's does).
+        let no_override = name_override.as_deref().is_none_or(str::is_empty);
         // `Ctor.prototype.m = function () {…}` / `Ctor.m = function () {…}`: a
         // method of the constructor (or class) the scope declares (#2966).
-        if name_override.is_none() && matches!(node.kind(), "function_expression" | "arrow_function" | "generator_function") {
+        if no_override && matches!(node.kind(), "function_expression" | "arrow_function" | "generator_function") {
             if let Some(assignment) = node.parent().filter(|p| p.kind() == "assignment_expression") {
                 if let Some(member) = self.constructor_member(assignment, node) {
                     self.extract_constructor_member(node, assignment, member);
@@ -50,7 +53,7 @@ impl<'t> Walker<'t> {
         // CommonJS export assignment (`exports.getItems = async () => {}`,
         // #1675). Mirrors TreeSitterExtractor.extractFunction.
         let mut common_js_export = false;
-        if name_override.is_none()
+        if no_override
             && name == "<anonymous>"
             && matches!(node.kind(), "arrow_function" | "function_expression" | "generator_function")
         {
@@ -60,7 +63,10 @@ impl<'t> Walker<'t> {
                         name = self.text(var_name).to_string();
                     }
                 } else if parent.kind() == "assignment_expression" {
-                    if let Some(export_name) = self.common_js_export_name(parent, node) {
+                    // `if (exportName)`: an empty property (a zero-width
+                    // MISSING one) names nothing, and the function stays
+                    // anonymous, its body walked.
+                    if let Some(export_name) = self.common_js_export_name(parent, node).filter(|n| !n.is_empty()) {
                         name = export_name;
                         common_js_export = true;
                     }
@@ -310,7 +316,7 @@ impl<'t> Walker<'t> {
         }
         let callee = value.child_by_field_name("function")?;
         let callee_text = self.text(callee);
-        if util::styled_callee().is_match(callee_text) {
+        if super::is_styled_callee(callee_text) {
             return Some(None);
         }
         if !is_react_hoc(callee_text) {
@@ -354,7 +360,7 @@ impl<'t> Walker<'t> {
             && operator(tag_parent) == "<"
             && !closing.is_empty()
             && closing.bytes().all(|b| b == b'>')
-            && util::styled_callee().is_match(self.text(tag))
+            && super::is_styled_callee(self.text(tag))
     }
 
     fn extract_react_component_node(
@@ -475,7 +481,7 @@ impl<'t> Walker<'t> {
     fn is_component_wrapper_call(&self, call: Node<'t>) -> bool {
         let Some(callee) = call.child_by_field_name("function") else { return false };
         let text = self.text(callee);
-        util::styled_callee().is_match(text) || is_react_hoc(text)
+        super::is_styled_callee(text) || is_react_hoc(text)
     }
 
     /// Function-as-value candidates (#756) among a wrapper call's arguments,
@@ -683,11 +689,11 @@ impl<'t> Walker<'t> {
                 )
             })
         };
-        let type_text = type_node.map(|t| {
-            let raw = self.text(t);
-            raw.strip_prefix(':').unwrap_or(raw).trim_start().to_string()
-        });
-        let signature = match &type_text {
+        // `.replace(/^:\s*/, '')`, then `typeText ? … : name`: a type that is
+        // empty once its colon is gone (`x: ;`, a zero-width MISSING type) is
+        // no type, and the signature is the name alone.
+        let type_text = type_node.map(|t| super::strip_type_colon(self.text(t))).filter(|t| !t.is_empty());
+        let signature = match type_text {
             Some(t) => format!("{t} {name}"),
             None => name.clone(),
         };
@@ -733,70 +739,39 @@ impl<'t> Walker<'t> {
     /// for each doubling.
     fn later_exports(&self) -> &HashSet<&'t str> {
         self.later_exports.get_or_init(|| {
-            // One statement, tried where a line starts. `R` (CRLF mode): JS's
-            // multiline `$` treats `\r` as a line end as well as `\n`; `(?m)`
-            // alone sees only `\n`, and would miss `export default NAME;\r\n`
-            // on every Windows autocrlf checkout. ASCII classes, not `\w`: this
-            // crate's `\w` is Unicode, JS's is not.
-            static STATEMENT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-            let statement = STATEMENT.get_or_init(|| {
-                regex::Regex::new(
-                    r"\A[ \t]*export\s+(?:default\s+([A-Za-z_$][0-9A-Za-z_$]*)\s*;?[ \t]*(?mR:$)|\{([^}]*)\})",
-                )
-                .expect("the later-export pattern compiles")
-            });
+            // The reference finds each line that opens with `export` and a
+            // space (`/^[ \t]*export(?=\s)/gm`) and tries one statement there
+            // (`/[ \t]*export\s+(?:default\s+([A-Za-z_$][0-9A-Za-z_$]*)\s*;?[ \t]*$
+            // |\{([^}]*)\})/my`). Read by hand, with JavaScript's rules: a line
+            // starts after `\n`, `\r`, U+2028 or U+2029 (`^` and `$` under `m`),
+            // `\s` is JavaScript's whitespace (U+FEFF yes, U+0085 no) and the
+            // names are ASCII. The `regex` crate has no `$` for U+2028.
             let src: &'t str = self.src;
             let bytes = src.as_bytes();
             let mut names: HashSet<&'t str> = HashSet::new();
             let mut line = 0usize;
             loop {
-                // Only a line that opens with `export` can hold one.
                 let mut word = line;
                 while word < bytes.len() && (bytes[word] == b' ' || bytes[word] == b'\t') {
                     word += 1;
                 }
                 if bytes[word..].starts_with(b"export") {
-                    if let Some(found) = statement.captures(&src[line..]) {
-                        if let Some(default) = found.get(1) {
-                            names.insert(&src[line + default.start()..line + default.end()]);
-                        } else if let Some(braces) = found.get(2) {
-                            // Inside `{ … }` a name is bounded by a character that
-                            // can't continue an identifier, not by `\b`, which
-                            // takes a `$` for a separator.
-                            let from = line + braces.start();
-                            let inner = &src[from..line + braces.end()];
-                            let mut start: Option<usize> = None;
-                            for (at, b) in inner.bytes().enumerate() {
-                                let part = b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
-                                match (part, start) {
-                                    (true, None) => start = Some(at),
-                                    (false, Some(s)) => {
-                                        names.insert(&src[from + s..from + at]);
-                                        start = None;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            if let Some(s) = start {
-                                names.insert(&src[from + s..from + inner.len()]);
-                            }
-                        }
-                    }
+                    later_export_statement(src, word + "export".len(), &mut names);
                 }
-                // The next line starts after a `\n`, or after a `\r` no `\n` follows.
+                // The next line starts after the next line terminator.
                 let mut next = word;
-                while next < bytes.len() && bytes[next] != b'\n' && bytes[next] != b'\r' {
+                loop {
+                    if next >= bytes.len() {
+                        return names;
+                    }
+                    let terminator = js_line_terminator_len(bytes, next);
+                    if terminator > 0 {
+                        line = next + terminator;
+                        break;
+                    }
                     next += 1;
                 }
-                if next >= bytes.len() {
-                    break;
-                }
-                if bytes[next] == b'\r' && bytes.get(next + 1) == Some(&b'\n') {
-                    next += 1;
-                }
-                line = next + 1;
             }
-            names
         })
     }
 
@@ -1222,8 +1197,19 @@ impl<'t> Walker<'t> {
             // Neither a comment above it nor room for one inside it: a plain
             // value, or a literal of them. Nothing here can have a node, so
             // where nothing is listed either it is left.
-            if list.is_none() && !commented && !self.may_hold_comment(member.start_byte(), member.end_byte()) {
-                continue;
+            let plain = !commented && !self.may_hold_comment(member.start_byte(), member.end_byte());
+            if plain {
+                let Some(listed) = list.as_mut() else { continue };
+                // Most members of a listed literal are a name and a number or
+                // a string, read from the SOURCE without another question of
+                // the parser (plainLeafMemberName). On a tree with an error
+                // the text and the tree can disagree (an unterminated string
+                // whose pair's `value` is the next member's object): the
+                // reference goes by the text, and so does this.
+                if let Some(name) = self.plain_leaf_member_name(member.start_byte(), member.end_byte()) {
+                    Self::list_object_member(listed, name, member);
+                    continue;
+                }
             }
             let Some(key) = member.child_by_field_id(key_field) else { continue };
             if !matches!(key.kind(), "property_identifier" | "string") {
@@ -1333,6 +1319,87 @@ impl<'t> Walker<'t> {
                 }
             }
         }
+    }
+
+    /// plainLeafMemberName (tree-sitter.ts): the name of the member written in
+    /// `[start, end)` of the source when its TEXT alone says it is a data
+    /// member that holds no literal: a key that reads as a name (or a quoted
+    /// one), a colon, and a value that begins with a digit, a quote, a
+    /// backtick, `[`, a sign, or the whole word `true`, `false` or `null`.
+    /// None for every other member, which the tree is asked about.
+    ///
+    /// The reference counts in UTF-16 units and this in bytes of the same
+    /// text: every test is of an ASCII character at a position reached by
+    /// stepping over ASCII characters from `start` (a name's, a space's, a
+    /// colon's), or compares a position with `end` in the same unit, or (a
+    /// quoted key's) takes the text between two quotes, which the name test
+    /// then refuses outside ASCII; a character outside ASCII stops every scan
+    /// in both (its UTF-16 unit and its lead byte are both 128 or more, and
+    /// neither is a name, space, quote or digit), so each test answers the same.
+    fn plain_leaf_member_name(&self, start: usize, end: usize) -> Option<&'t str> {
+        let src: &'t str = self.src;
+        let bytes = src.as_bytes();
+        let at_byte = |i: usize| bytes.get(i).copied();
+        let is_name = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+        let mut at = start;
+        let first = at_byte(at)?;
+        let name: &'t str = if first == b'\'' || first == b'"' {
+            // `source.indexOf(quote, at + 1)`, then `close >= end`.
+            let close = at + 1 + src[at + 1..].find(first as char)?;
+            if close >= end {
+                return None;
+            }
+            let name = &src[at + 1..close];
+            at = close + 1;
+            name
+        } else {
+            // The name runs as far as name characters do, past `end` too, as
+            // the reference's loop does (it has no bound but the text's end).
+            let mut to = at;
+            while at_byte(to).is_some_and(is_name) {
+                to += 1;
+            }
+            if to == at {
+                return None;
+            }
+            let name = &src[at..to];
+            at = to;
+            name
+        };
+        if !is_data_member_name(name) {
+            return None;
+        }
+        let plain_space = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+        while at < end && at_byte(at).is_some_and(plain_space) {
+            at += 1;
+        }
+        // `source.charCodeAt(at) !== 58`, with no test of `end`.
+        if at_byte(at) != Some(b':') {
+            return None;
+        }
+        at += 1;
+        while at < end && at_byte(at).is_some_and(plain_space) {
+            at += 1;
+        }
+        if at >= end {
+            return None;
+        }
+        let c = at_byte(at)?;
+        if c.is_ascii_digit() || matches!(c, b'\'' | b'"' | b'`' | b'[' | b'-' | b'+') {
+            return Some(name);
+        }
+        for word in ["true", "false", "null"] {
+            if bytes[at..].starts_with(word.as_bytes()) {
+                // The whole word: a name character, a backslash or anything
+                // outside ASCII after it continues a name.
+                let after = at_byte(at + word.len());
+                let continues = after.is_some_and(|b| is_name(b) || b == b'\\' || b >= 128);
+                if at + word.len() >= end || !continues {
+                    return Some(name);
+                }
+            }
+        }
+        None
     }
 
     /// listObjectMember: add `member` to its owner's list, its name as the
@@ -1790,7 +1857,7 @@ impl<'t> Walker<'t> {
             return v;
         }
         let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for m in util::vue_store_signal().find_iter(self.src) {
+        for m in super::vue_store_signal().find_iter(self.src) {
             seen.insert(m.as_str());
             if seen.len() >= 2 {
                 break;
@@ -2048,12 +2115,12 @@ impl<'t> Walker<'t> {
                     if str_node.kind() != "string" {
                         continue;
                     }
-                    let name = util::object_key_name(self.text(str_node).trim());
+                    let name = util::object_key_name(util::js_trim(self.text(str_node)));
                     if !util::ident_dollar().is_match(&name) {
                         continue;
                     }
                     let collapsed = collapse_ws(self.text(entry));
-                    let (signature, _) = util::slice_utf16(collapsed.trim(), 120);
+                    let (signature, _) = util::slice_utf16(util::js_trim(&collapsed), 120);
                     let extra = Extra {
                         signature: Some(signature),
                         qualified_name: Some(format!("{alias_name}::{name}")),
@@ -2081,7 +2148,8 @@ impl<'t> Walker<'t> {
     // --- extractImport + binding refs ---------------------------------------------------
 
     pub(super) fn extract_import(&mut self, node: Node<'t>) {
-        let import_text = self.text(node).trim().to_string();
+        // The hook's `signature`: the statement's text, JavaScript's `trim()`.
+        let import_text = util::js_trim(self.text(node)).to_string();
         // typescriptExtractor.extractImport: the `source` field, quotes stripped
         // globally. A missing/empty module means the hook declined — no node.
         let Some(source_field) = node.child_by_field_name("source") else { return };
@@ -2243,8 +2311,12 @@ impl<'t> Walker<'t> {
                     } else if receiver.is_some_and(|r| self.is_unresolved_member_chain(r)) {
                         // Retain the call site for effects without guessing a
                         // project method. Mirrors the TS extraction path.
-                        let chain = self.text(func).replace("?.", ".");
-                        let Some(chain) = Self::plain_member_name(&chain) else { return };
+                        // `.replace(/\s+/g, '').replace(/\?\./g, '.')`, in that
+                        // order, then three links or more.
+                        let chain = super::strip_js_space(self.text(func)).replace("?.", ".");
+                        if !is_member_chain(&chain, 3) {
+                            return;
+                        }
                         callee_name = chain;
                     } else if let Some(field) = receiver.and_then(|r| self.this_field_of(r)) {
                         // `this.<field>.<method>()` — keep the field so the
@@ -2334,7 +2406,7 @@ impl<'t> Walker<'t> {
         match cur.kind() {
             "identifier" | "super" | "import" => Some((self.text(cur).to_string(), cur)),
             "member_expression" => {
-                let chain: String = self.text(cur).chars().filter(|c| !c.is_whitespace()).collect();
+                let chain = super::strip_js_space(self.text(cur));
                 util::dotted_chain().is_match(&chain).then_some((chain, cur))
             }
             _ => None,
@@ -2407,17 +2479,12 @@ impl<'t> Walker<'t> {
         Self::plain_member_name(self.text(inner))
     }
 
+    /// `text.replace(/\s+/g, '')` tested against
+    /// `/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/`: JavaScript's `\s`,
+    /// ASCII `\w`. Some(the stripped text) when it is a plain name or member chain.
     fn plain_member_name(source: &str) -> Option<String> {
-        let text: String = source.chars().filter(|c| !c.is_whitespace()).collect();
-        if text.is_empty() {
-            return None;
-        }
-        let ok = text.split('.').all(|seg| {
-            let mut chars = seg.chars();
-            matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '$')
-                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-        });
-        if ok { Some(text) } else { None }
+        let text = super::strip_js_space(source);
+        is_member_chain(&text, 1).then_some(text)
     }
 
     pub(super) fn extract_instantiation(&mut self, node: Node<'t>) {
@@ -2451,7 +2518,7 @@ impl<'t> Walker<'t> {
                 class_name.remove(0);
             }
         }
-        let class_name = class_name.trim().to_string();
+        let class_name = util::js_trim(&class_name).to_string();
         if !class_name.is_empty() {
             let from = self.top_row();
             self.push_ref(from, &class_name, edge_kind_index("instantiates").unwrap(), node);
@@ -2545,7 +2612,7 @@ impl<'t> Walker<'t> {
                 name.remove(0);
             }
         }
-        let name = name.trim().to_string();
+        let name = util::js_trim(&name).to_string();
         if name.is_empty() {
             return;
         }
@@ -2674,12 +2741,13 @@ fn class_expression_head(src: &str, node: Node<'_>, body: Node<'_>) -> String {
         .to_string()
 }
 
-/// `.replace(/\s+/g, ' ')` for the tuple-contract signature.
+/// `.replace(/\s+/g, ' ')` for the tuple-contract signature, with
+/// JavaScript's `\s`.
 fn collapse_ws(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_ws = false;
     for c in s.chars() {
-        if c.is_whitespace() {
+        if util::is_js_space(c) {
             if !in_ws {
                 out.push(' ');
                 in_ws = true;
@@ -2690,6 +2758,104 @@ fn collapse_ws(s: &str) -> String {
         }
     }
     out
+}
+
+/// The length of the JavaScript line terminator at `at` (`\n`, `\r`, U+2028,
+/// U+2029), 0 for any other character. `at` is a character boundary or a
+/// continuation byte; neither terminator's bytes can be mistaken there.
+fn js_line_terminator_len(bytes: &[u8], at: usize) -> usize {
+    match bytes[at] {
+        b'\n' | b'\r' => 1,
+        0xE2 if bytes.get(at + 1) == Some(&0x80) && matches!(bytes.get(at + 2), Some(0xA8 | 0xA9)) => 3,
+        _ => 0,
+    }
+}
+
+/// The end of the run of JavaScript whitespace starting at `from`.
+fn skip_js_space(src: &str, from: usize) -> usize {
+    let rest = &src[from..];
+    from + (rest.len() - rest.trim_start_matches(util::is_js_space).len())
+}
+
+/// The statement isExportedLater tries where a line opens with `export`
+/// (`after` is just past that word): `\s+(?:default\s+(NAME)\s*;?[ \t]*$|\{([^}]*)\})`
+/// with JavaScript's `\s` and multiline `$`. Adds the names it exports.
+fn later_export_statement<'t>(src: &'t str, after: usize, names: &mut HashSet<&'t str>) {
+    let bytes = src.as_bytes();
+    let at = skip_js_space(src, after);
+    if at == after {
+        return; // `export(?=\s)`
+    }
+    if bytes[at..].starts_with(b"default") {
+        let name_start = skip_js_space(src, at + "default".len());
+        if name_start == at + "default".len() {
+            return;
+        }
+        let first = bytes.get(name_start).copied();
+        if !first.is_some_and(|b| b.is_ascii_alphabetic() || b == b'_' || b == b'$') {
+            return;
+        }
+        let mut name_end = name_start + 1;
+        while name_end < bytes.len() && (bytes[name_end].is_ascii_alphanumeric() || bytes[name_end] == b'_' || bytes[name_end] == b'$') {
+            name_end += 1;
+        }
+        // `\s*;?[ \t]*$`: some split of the run of whitespace after the name
+        // ends at a line end. A line terminator in the run is one (`$` before
+        // it), and so is the end of the text right after it; else a `;` after
+        // the run, then spaces or tabs, then the end of a line or of the text.
+        let run_end = skip_js_space(src, name_end);
+        let mut ends = (name_end..run_end).any(|i| js_line_terminator_len(bytes, i) > 0) || run_end == bytes.len();
+        if !ends && bytes[run_end] == b';' {
+            let mut j = run_end + 1;
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+            }
+            ends = j == bytes.len() || js_line_terminator_len(bytes, j) > 0;
+        }
+        if ends {
+            names.insert(&src[name_start..name_end]);
+        }
+        return;
+    }
+    if bytes.get(at) != Some(&b'{') {
+        return;
+    }
+    let from = at + 1;
+    let Some(close) = src[from..].find('}') else { return };
+    // `found[2].match(/[0-9A-Za-z_$]+/g)`: each run of name characters.
+    let inner = &bytes[from..from + close];
+    let mut start: Option<usize> = None;
+    for (i, &b) in inner.iter().enumerate() {
+        let part = b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+        match (part, start) {
+            (true, None) => start = Some(i),
+            (false, Some(s)) => {
+                names.insert(&src[from + s..from + i]);
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        names.insert(&src[from + s..from + close]);
+    }
+}
+
+/// `/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*){k,}$/` with an ASCII `\w`:
+/// `text` is a chain of at least `min_segments` dot-separated names (1 for
+/// the reference's `*`, 3 for its `{2,}`).
+fn is_member_chain(text: &str, min_segments: usize) -> bool {
+    let mut segments = 0usize;
+    for seg in text.split('.') {
+        let mut bytes = seg.bytes();
+        let ok = matches!(bytes.next(), Some(b) if b.is_ascii_alphabetic() || b == b'_' || b == b'$')
+            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$');
+        if !ok {
+            return false;
+        }
+        segments += 1;
+    }
+    segments >= min_segments
 }
 
 /// TS/JS wrappers that keep a member call's receiver the same object

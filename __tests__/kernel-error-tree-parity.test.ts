@@ -45,6 +45,11 @@
  *    reference on the same part in full objects, in order, errors included;
  *    broken files on the engine's own path equal it too, part by part; LF,
  *    CRLF and a text outside ASCII.
+ * 2m. TypeScript, TSX, JavaScript, JSX and ArkTS (policy Ascii): broken files
+ *    extract through the kernel without deferring and equal the reference in
+ *    full objects, in order, errors included; LF and CRLF. A broken file
+ *    outside ASCII still defers; a clean one does not. The differences the
+ *    walker had on clean trees before it read trees with errors.
  * 3. A language on policy Defer still defers a broken file.
  * 4. Policy Ascii, set per thread through the test-support export, on
  *    languages that ship on All.
@@ -1562,6 +1567,167 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
     });
   });
 
+  describe('2m. TypeScript, TSX, JavaScript, JSX and ArkTS read their trees with errors natively', () => {
+    const preParsed = (language: Language, filePath: string, s: string): string =>
+      EXTRACTORS[language]?.preParse?.(s, filePath) ?? s;
+
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertTsJsParity(filePath: string, source: string, language: Language, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      process.env.CODEGRAPH_KERNEL_LANGS = language;
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree(language, preParsed(language, filePath, source), 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, language);
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, language);
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = canon(viaKernel!);
+      const w = canon(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      // canon's key list leaves a nested object's own keys out: the member lists, in full.
+      expect(viaKernel!.nodes.map((n) => n.objectMembers), `${filePath}: objectMembers`).toEqual(viaWasm.nodes.map((n) => n.objectMembers));
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    it('all five ids are on policy Ascii', () => {
+      for (const language of ['typescript', 'tsx', 'javascript', 'jsx', 'arkts']) {
+        expect(kernel.debugErrorTreePolicy(language), language).toBe('ascii');
+      }
+    });
+
+    for (const [name, language, minNodes] of [
+      ['broken-shapes.ts', 'typescript', 12],
+      ['broken-shapes.tsx', 'tsx', 6],
+      ['broken-shapes.js', 'javascript', 15],
+      ['broken-shapes.jsx', 'jsx', 5],
+      ['broken-shapes.ets', 'arkts', 8],
+      ['broken-template.js', 'javascript', 4],
+    ] as const) {
+      it(`${name}, LF and CRLF`, () => {
+        assertTsJsParity(`src/${name}`, read(name), language, 'E', minNodes);
+        assertTsJsParity(`src/crlf-${name}`, crlf(read(name)), language, 'E', minNodes);
+      });
+    }
+
+    // One shape per text (kernel-error-trees.md, the TypeScript and JavaScript table).
+    const SHAPES: Record<string, [Language, string, string]> = {
+      'a class member whose computed name is an error': ['typescript', 'src/shape.ts', 'class A {\n  [ = 1;\n  m() { g(); }\n}\n'],
+      'an arrow function bound by a declarator whose name is missing': ['typescript', 'src/shape.ts', 'const = () => {\n  g();\n};\nfunction ok() { h(); }\n'],
+      'export followed by an error': ['typescript', 'src/shape.ts', 'export ) ;\nexport function f() { g(); }\n'],
+      'a re-export whose alias is cut short': ['typescript', 'src/shape.ts', "export { a as } from './x';\nfunction f() { g(); }\n"],
+      'an import clause without a source': ['typescript', 'src/shape.ts', "import { a, b } from;\nimport c from './c';\nf(a, c);\n"],
+      'a decorator without its target': ['typescript', 'src/shape.ts', 'class A {\n  @dec()\n}\n@Other\nfunction f() { g(); }\n'],
+      'an object literal method missing its body': ['typescript', 'src/shape.ts', 'const api = {\n  load() ,\n  save: () => { g(); },\n};\n'],
+      'an optional chain cut short': ['typescript', 'src/shape.ts', 'function f() {\n  a?.;\n  b?.c();\n}\n'],
+      'a type annotation cut short': ['typescript', 'src/shape.ts', 'let x: ;\nclass A {\n  y: ;\n  m(): { return 1; }\n}\n'],
+      'generics that never close': ['typescript', 'src/shape.ts', 'function f() {\n  g<T(1);\n  const m = new Map<string, number();\n}\n'],
+      'an enum member without a name': ['typescript', 'src/shape.ts', 'enum E { A, = 2, B }\nfunction f() { return E.A; }\n'],
+      'a type literal member whose type is cut short': ['typescript', 'src/shape.ts', 'type H = { run(): void; stop: () => ; name: string };\n'],
+      'a nested function whose name is an error': ['typescript', 'src/shape.ts', 'function outer() {\n  function 1() { inner(); }\n  after();\n}\n'],
+      'a curried wrapper bound to a missing name': ['typescript', 'src/shape.ts', "function C() {\n  const = wrap('x')(function () { g(); });\n}\n"],
+      'a return type cut short': ['typescript', 'src/shape.ts', "function f(a: string): { return g(a); }\nfunction h(): string { return ''; }\n"],
+      'class heritage clauses cut short': ['typescript', 'src/shape.ts', 'class A extends { m() { g(); } }\nclass B implements , C { n() {} }\n'],
+      'an interface whose supertype never closes': ['typescript', 'src/shape.ts', 'interface I extends Base<T { m(): void; }\nfunction f() {}\n'],
+      'an ambient module and a namespace with errors': ['typescript', 'src/shape.d.ts', "declare module 'x' {\n  export function f(: void;\n  function g(): void;\n}\nnamespace N { export const a = ; }\n"],
+      'syntax newer than the grammar (`using`, `accessor`)': ['typescript', 'src/shape.ts', 'class A { accessor x: = 1; }\nusing r = ;\nfunction f() { g(); }\n'],
+      'a template literal that never closes': ['typescript', 'src/shape.ts', 'function f() { g(); }\nconst s = `abc ${h()}\n'],
+      'a React hook bound to a missing name': ['tsx', 'src/shape.tsx', 'function C() {\n  const = useCallback(() => { g(); }, []);\n  return null;\n}\n'],
+      'JSX with an unclosed tag': ['tsx', 'src/shape.tsx', 'const C = () => <div className="x"><span>{f()}</div>;\nfunction g() { h(); }\n'],
+      'a JSX attribute without a value': ['tsx', 'src/shape.tsx', 'const C = () => <Foo bar= onPress={go} />;\nfunction go() {}\n'],
+      'a JSX element named by an error': ['tsx', 'src/shape.tsx', 'const C = () => <Foo.>{x}</Foo.>;\nfunction g() { h(); }\n'],
+      '`require(` without its closing parenthesis': ['javascript', 'src/shape.js', "const x = require('./x';\nmodule.exports = { a: x };\n"],
+      'a class field whose name is missing': ['javascript', 'src/shape.js', 'class A {\n  = () => { g(); }\n  m() { h(); }\n}\n'],
+      'a CommonJS export whose property is missing': ['javascript', 'src/shape.js', 'exports. = function () {\n  orphan();\n};\nexports.ok = () => ok();\n'],
+      'a prototype method whose name is missing': ['javascript', 'src/shape.js', 'function W() {}\nW.prototype. = function () { g(); };\nW.prototype.r = function () { h(); };\n'],
+      'TypeScript in a .js file': ['javascript', 'src/shape.js', 'function f(a: string): number {\n  return g(a);\n}\ninterface I { x: number }\n'],
+      'Flow annotations in a .js file': ['javascript', 'src/shape.js', '// @flow\ntype T = {| a: number |};\nfunction f(x: ?string): T { return g(x); }\n'],
+      'a file that is not code behind a .js name': ['javascript', 'src/shape.js', 'Hello, this is plain text: not code at all.\n- item one\n- item two\n'],
+      'a JSX element in a .jsx file with an attribute cut short': ['jsx', 'src/shape.jsx', 'export const C = (p) => <Row onSelect= item={p.item} />;\nfunction g() { h(); }\n'],
+      'an ArkTS decorator without a name': ['arkts', 'src/Shape.ets', "@\n@Component\nstruct A {\n  build() { Text('x') }\n}\n"],
+      'an ArkTS attribute chain cut short': ['arkts', 'src/Shape.ets', "@Component\nstruct A {\n  build() {\n    Text('x').fontSize(.onClick(this.go)\n  }\n  go() {}\n}\n"],
+      'an ArkTS component call that never closes': ['arkts', 'src/Shape.ets', '@Component\nstruct A {\n  build() {\n    Column() {\n      Text(f(\n    }\n  }\n}\n'],
+      'an ArkTS handler whose name is missing': ['arkts', 'src/Shape.ets', "@Component\nstruct A {\n  build() {\n    Button('x').onClick(this.)\n  }\n}\n"],
+      // A listed literal's member is a plain leaf by its TEXT (plainLeafMemberName): an
+      // unterminated string's pair takes the next member's value as its `value` field.
+      'a listed member whose string never closes, then an object': ['javascript', 'src/options.js', 'const CATEGORY = "Common";\nconst options = {\n  singleQuote: {\n    category: CATEGORY,\n    type: "boolean",\n    description: "Use single quotes },\n  proseWrap: {\n    category: CATEGORY,\n    choices: [1, 2],\n  },\n  semi: { type: "boolean", default: true, description: "Print semicolons." },\n};\n'],
+      'a listed member whose string never closes, then a function': ['javascript', 'src/options.js', 'const CATEGORY = "Common";\nconst options = {\n  singleQuote: {\n    category: CATEGORY,\n    type: "boolean",\n    description: "Use single quotes },\n  format: function () { return g(); },\n  semi: { type: "boolean", default: true, description: "Print semicolons." },\n};\n'],
+      'a listed member whose string never closes, then a literal in parentheses `as const`': ['typescript', 'src/options.ts', 'const CATEGORY = "Common";\nexport const options = {\n  singleQuote: {\n    category: CATEGORY,\n    type: "boolean",\n    description: "Use single quotes },\n  proseWrap: ({\n    category: CATEGORY,\n    choices: [1, 2],\n  }) as const,\n  semi: { type: "boolean", default: true, description: "Print semicolons." },\n};\n'],
+      'a listed member whose string never closes, then a literal `satisfies` a type': ['typescript', 'src/options.ts', "const CATEGORY = 'Common';\nexport const options = {\n  singleQuote: {\n    category: CATEGORY,\n    type: 'boolean',\n    description: 'Use single quotes },\n  proseWrap: {\n    category: CATEGORY,\n    choices: [1, 2],\n  } satisfies Shape,\n  semi: { type: 'boolean', default: true, description: 'Print semicolons.' },\n};\n"],
+    };
+    for (const [shape, [language, filePath, text]] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertTsJsParity(filePath, text, language);
+        assertTsJsParity(filePath, crlf(text), language);
+      });
+    }
+
+    for (const [language, ext] of [['typescript', 'ts'], ['javascript', 'js']] as const) {
+      it(`the parse warning of a ${language} file with no symbol is the reference's; a re-export's import is none, an import is one`, () => {
+        const result = assertTsJsParity(`src/only-errors.${ext}`, '))) ]]] }}} (\n', language);
+        expect(result.errors).toEqual([
+          {
+            message: `src/only-errors.${ext}: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph`,
+            severity: 'warning',
+            code: 'parse_error',
+          },
+        ]);
+        expect(assertTsJsParity(`src/barrel.${ext}`, "export * from './a';\nexport { b } from './b';\n))) ]]] }}}\n", language).errors).toHaveLength(1);
+        expect(assertTsJsParity(`src/import.${ext}`, "import a from './a';\n))) ]]] }}}\n", language).errors).toEqual([]);
+      });
+    }
+
+    it('a broken file outside ASCII defers (policy Ascii); the same file repaired is read', () => {
+      const wide = read('broken-wide.ts');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('typescript', source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('src/broken-wide.ts', source, 'typescript', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      const clean = wide.replace("name;", 'name);');
+      assertTsJsParity('src/clean-wide.ts', clean, 'typescript', 'C', 4);
+      assertTsJsParity('src/clean-wide-crlf.ts', crlf(clean), 'typescript', 'C', 4);
+    });
+
+    // Texts with a CLEAN tree the walker read differently before this change:
+    // the reference's `\s`, `trim()` and `\b` are JavaScript's (U+FEFF is a
+    // space, U+0085 is not; `\b` is ASCII), its `^` and `$` under `m` end a line
+    // at U+2028 too, and an empty bound name binds nothing. Each ASCII one is
+    // also read with an error after it.
+    const CLEAN_BEFORE: Array<[string, Language, string, string]> = [
+      ['a styled tag whose name runs into a letter outside ASCII (`\\b`)', 'tsx', 'src/clean.tsx', 'export const Box = styledé.div`color: red;`;\n'],
+      ['a Vuex signal after a letter outside ASCII (`\\b`)', 'javascript', 'src/store.js', '// éVuex\nexport default {\n  actions: {\n    add() { commit(); },\n  },\n};\n'],
+      ['a call through a chain spelled with a BOM', 'typescript', 'src/clean.ts', 'function f() {\n  (a.\ufeffb)();\n}\n'],
+      ['a constructor receiver and a class spelled with a BOM', 'typescript', 'src/clean.ts', 'function f() {\n  new a.\ufeffRunner().run();\n}\n'],
+      ['an unresolved member chain spelled with a BOM', 'typescript', 'src/clean.ts', 'function f() {\n  a.b.\ufeffc();\n}\n'],
+      ['a decorator spelled with a BOM', 'typescript', 'src/clean.ts', '@a.\ufeffDec()\nclass A {}\n'],
+      ['a return type after a BOM', 'typescript', 'src/clean.ts', "function f():\ufeff string { return ''; }\n"],
+      ['a return type after a NEXT LINE', 'typescript', 'src/clean.ts', "function f():\u0085string { return ''; }\n"],
+      ['a property type after a BOM', 'typescript', 'src/clean.ts', 'class A {\n  x:\ufeff number;\n}\n'],
+      ['a later default export after a BOM', 'typescript', 'src/store.ts', 'const useStore = create(() => ({\n  inc: () => { bump(); },\n}));\nexport\ufeffdefault useStore;\n'],
+      ['a later default export after a LINE SEPARATOR', 'typescript', 'src/store.ts', 'const useStore = create(() => ({\n  inc: () => { bump(); },\n}));\u2028export default useStore;\n'],
+      ["a curried wrapper under an empty key ('')", 'typescript', 'src/clean.ts', "const svc = {\n  '': wrap('x')(function () { work(); }),\n};\n"],
+    ];
+    for (const [shape, language, filePath, text] of CLEAN_BEFORE) {
+      it(`${language} clean tree read differently before: ${shape}`, () => {
+        for (const source of [text, crlf(text)]) assertTsJsParity(filePath, source, language, 'C');
+        // eslint-disable-next-line no-control-regex
+        if (/^[\x00-\x7f]*$/.test(text)) {
+          assertTsJsParity(filePath, `${text}function broken( { }\n`, language);
+          assertTsJsParity(filePath, crlf(`${text}function broken( { }\n`), language);
+        }
+      });
+    }
+  });
+
   describe('3. a language on policy Defer still defers a broken file', () => {
     for (const language of Object.keys(SNIPPETS)) {
       it(language, () => {
@@ -1576,8 +1742,8 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
       });
     }
 
-    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript and cfquery is on Defer', () => {
-      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all' };
+    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript, cfquery, typescript, tsx, javascript, jsx and arkts is on Defer', () => {
+      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii' };
       const policies = Object.fromEntries(Object.keys(SNIPPETS).map((l) => [l, kernel.debugErrorTreePolicy(l)]));
       for (const [language, policy] of Object.entries(policies)) {
         expect(policy, language).toBe(shipped[language] ?? 'defer');

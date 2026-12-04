@@ -449,15 +449,17 @@ fn peel_prefixed_callee(node: Node<'_>) -> Node<'_> {
 }
 
 /// collectDecoratorNames' nameOf: the decorator's first named child that is
-/// an identifier, or a call whose callee is one (`@StorageLink('theme')`).
+/// an identifier, or a call whose callee is one (`@StorageLink('theme')`),
+/// and then `if (n)`: an empty name (a zero-width MISSING identifier) is
+/// none. The first identifier ends the search, empty or not.
 fn decorator_name<'t>(decorator: Node<'_>, src: &'t str) -> Option<&'t str> {
     let mut cursor = decorator.walk();
     for child in decorator.named_children(&mut cursor) {
         match child.kind() {
-            "identifier" => return Some(&src[child.byte_range()]),
+            "identifier" => return Some(&src[child.byte_range()]).filter(|n| !n.is_empty()),
             "call_expression" => {
                 if let Some(function) = child.child_by_field_name("function").filter(|f| f.kind() == "identifier") {
-                    return Some(&src[function.byte_range()]);
+                    return Some(&src[function.byte_range()]).filter(|n| !n.is_empty());
                 }
             }
             _ => {}
