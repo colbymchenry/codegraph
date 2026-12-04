@@ -50,6 +50,11 @@
  *    full objects, in order, errors included; LF and CRLF. A broken file
  *    outside ASCII still defers; a clean one does not. The differences the
  *    walker had on clean trees before it read trees with errors.
+ * 2n. PHP (policy Ascii): all-ASCII broken files and templates extract
+ *    through the kernel without deferring and equal the reference in full
+ *    objects, in order, errors included, on the text the preParse wrote; LF
+ *    and CRLF. A broken PHP file outside ASCII still defers; a clean one does
+ *    not. The differences the walker had on clean trees before.
  * 3. A language on policy Defer still defers a broken file.
  * 4. Policy Ascii, set per thread through the test-support export, on
  *    languages that ship on All.
@@ -1728,6 +1733,159 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
     }
   });
 
+  describe('2n. PHP reads its all-ASCII trees with errors natively', () => {
+    // The route point hands the kernel the text PHP's preParse wrote (old string offsets
+    // `$s{0}` as brackets), and the reference reads that same text: the tree's state is the
+    // pre-parsed text's.
+    const preParsed = (filePath: string, s: string): string => EXTRACTORS.php!.preParse!(s, filePath);
+
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertPhpParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'php';
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('php', preParsed(filePath, source), 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'php');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'php');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = canon(viaKernel!);
+      const w = canon(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      // canon's key list leaves a nested object's own keys out: an edge's metadata, in full.
+      expect(viaKernel!.edges.map((e) => e.metadata), `${filePath}: edge metadata`).toEqual(viaWasm.edges.map((e) => e.metadata));
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    it('php is on policy Ascii', () => {
+      expect(kernel.debugErrorTreePolicy('php')).toBe('ascii');
+    });
+
+    for (const [name, minNodes] of [['broken-shapes.php', 30], ['broken-template.php', 6]] as const) {
+      it(`${name}, LF and CRLF`, () => {
+        assertPhpParity(`src/${name}`, read(name), 'E', minNodes);
+        assertPhpParity(`src/crlf-${name}`, crlf(read(name)), 'E', minNodes);
+      });
+    }
+
+    // One shape per text (kernel-error-trees.md, PHP's table).
+    const P = '<?php\n';
+    const SHAPES: Record<string, string> = {
+      'an ERROR child of the program, of a body and of a class body': P + 'function f() {\n  $$\n  g(1);\n}\n$$ ;\nclass A {\n  public function m() { }\n  $$$\n  public function n() { o(); }\n}\n',
+      'a parameter list that never closes, then a good function': P + 'function f($a {\n  g($a);\n}\nfunction h() { f(1); }\n',
+      'a closure where a nested function was expected: walked as the body\'s code': P + 'function outer() {\n  function ($x) { inner(); }\n  function named() { k(); }\n  after();\n}\n',
+      'a method written outside any class: a function': P + 'public function m() { x(); }\nfunction f() {}\n',
+      'properties whose type is broken, and one named by a zero-width MISSING name': P + 'class A {\n  public ? $a;\n  public | $b;\n  private static  $c;\n  public int $;\n  public readonly $d\n  var : $e;\n  public $f = ;\n}\n',
+      'a property whose first child is an attribute or a comment': P + 'class A {\n  #[Attr] public int $x;\n  /* c */ public $y;\n  public /* t */ $z;\n}\nclass B { public function f( { } }\n',
+      'property hooks with an error': P + 'class A {\n  public string $x { get => $this->y(; set { $this->x = f($value); }\n  public int $n;\n}\n',
+      'use declarations with nothing to import': P + 'use ;\nuse A\\{B, ;\nuse A\\{B as , C};\nuse function ;\nuse A\\B as ;\nuse \\;\nuse A\\{};\nfunction f() {}\n',
+      'grouped uses with a nested name, an alias and empty clauses': P + 'use A\\{B\\C, D\\E as F, G};\nuse A\\{B\\C, , };\n',
+      'trait uses with nothing to use': P + 'class A {\n  use B, ;\n  use ;\n  use C { foo as bar; }\n  use \\D\\E, F\\G;\n}\n',
+      'includes whose path is cut short': P + 'include ;\nrequire __DIR__ . ;\ninclude __DIR__ . \'/a.php\' .;\nrequire(dirname(__FILE__) . \'/x.php\'\ninclude \'b.php\'\nfunction f() { require_once __DIR__ . \'/c.php\'; g(; }\n',
+      'includes from the file\'s directory and the web root beside errors': P + 'require dirname( . \'/a.php\';\nrequire dirname(__FILE__, ) . \'/b.php\';\nrequire __DIR__ . DIRECTORY_SEPARATOR . ;\nrequire $_SERVER[\'DOCUMENT_ROOT\'] . ;\nrequire $_SERVER[] . \'/d.php\';\nrequire __DIR__ .. \'/c.php\';\nrequire __DIR__ + \'/d.php\';\n',
+      'a `dirname` the file declares, in an ERROR': P + 'namespace App;\nfunction dirname( { }\nrequire dirname(__FILE__) . \'/a.php\';\n',
+      'a `use function` of `dirname` in an ERROR': P + 'namespace App;\n$$ use function Foo\\dirname;\nrequire dirname(__FILE__) . \'/a.php\';\n',
+      'a `use function` group of `dirname` that never closes': P + 'namespace App {\nuse function Foo\\{dirname, ;\nrequire dirname(__FILE__) . \'/a.php\';\n',
+      'namespaces with no name, cut short, after an error, twice': P + 'namespace ;\nclass A {}\nnamespace B\\;\nclass C { function m() { $$ } }\n$$ ;\nnamespace D;\nclass E {}\n',
+      'a braced namespace that never closes': P + 'namespace A {\nclass B { function m() { n(); } }\n',
+      'class heritage clauses cut short': P + 'class A extends {}\nclass B implements , C {}\nclass C extends D, E implements {}\ninterface I extends A, { }\nclass F extends /* c */ G implements /* d */ H {}\n',
+      'constants with no name or no value': P + 'const A = , B = 2;\nconst = 1;\nclass K {\n  const = 1;\n  const X;\n  const Y = 2, = 3;\n}\n',
+      'an enum with broken cases': P + 'enum E: string implements I, {\n  case A = ;\n  case ;\n  case B\n  case C = \'c\';\n  const X = self::A;\n  public function m() { return self::C; }\n}\n',
+      'anonymous classes with errors': P + 'function f() {\n  $o = new class(1) extends B implements C { public function m() { x(); } };\n  $p = new class { function n( { } };\n}\n$q = new class extends { };\n',
+      'member, scoped and function calls cut short': P + 'function f() {\n  $a->(1);\n  $a->b(\n  A::(1);\n  A::b()->(2);\n  A::b(1)->c(\n  $this->x->m(\n  f(...\n  \\Ns\\g(1;\n  ($h)(2;\n}\n',
+      'instantiations and parent calls cut short': P + 'function f() {\n  new A(\n  new (\n  new $cls(;\n  new \\App\\M\\User(;\n  new static(;\n  parent::__construct(;\n  self::m(;\n  static::n(\n}\n',
+      'static member reads beside errors': P + 'function f() {\n  $x = A::;\n  $y = A::$;\n  $z = B::C;\n  $w = Foo::class;\n  $u = A::B::C(;\n}\n',
+      'function values in arguments that never close': P + 'function cmp($a, $b) {}\nfunction f($a) {\n  usort($a, \'cmp\'\n  array_map([$this, \'m\'\n  call_user_func([A::class, \'n\'], ;\n  array_filter($a, "cmp", ;\n  usort($a, \' cmp \');\n}\n',
+      'return and parameter types cut short': P + 'function f(): ? {}\nfunction g(): A| {}\nfunction h(): \\ {}\nfunction k(A $a, ? $b, B| $c, $d = , int ...$e) { g(; }\nclass K { function j(): ?self { } function k(): \\A\\B { $$ } }\n',
+      'a string that never closes': P + 'function f() { g(); }\n$a = "abc; function h() { k(); }\n',
+      'a heredoc and a nowdoc without their end': P + 'function f() { g(); }\n$a = <<<EOT\nabc {$x->y()}\nfunction h() { k(); }\n$b = <<<\'EOD\'\nx\n',
+      'a heredoc whose indented end is followed by an error': P + 'function f() {\n  $a = <<<EOT\n    x {$y}\n    EOT . g(;\n  h();\n}\n',
+      'the alternative syntax across islands, cut short': '<html><?php if ($a): ?><p><?= f($b) ?></p><?php foreach ($c as $d): ?><?= g($d) ?>\n<?php endif; ?></html>\n',
+      'short open tags and short echo tags with errors': '<p><? echo g(); ?></p>\n<?= h( ?>\n<?php function k() { m(); } ?>\n',
+      'a template of islands, one cut short': '<div><?php function a() { b(); } ?><span><?= c( ?></span><?php class D { function e() { f(); } } ?></div>\n',
+      '`__halt_compiler` without its semicolon': P + 'function f() { g(); }\n__halt_compiler()\nfunction h() {}\n',
+      'match arms, arrow functions and closures cut short': P + 'function f($x) {\n  $m = match($x) { 1 => g(), 2 => , default => h( };\n  $g = fn($y) => h($y;\n  $k = function () use ($a, ) { h(); };\n}\n',
+      'attributes that never close': P + '#[Attr(\nfunction f() { g(); }\n#[A] class {\n}\n#[B(1)] function h() {}\n',
+      'value reads beside errors': P + 'const MAX_ITEMS = 10;\nclass A {\n  const LIMIT_X = 3;\n  function m() { return MAX_ITEMS + self::LIMIT_X + ; }\n}\nfunction f() { return MAX_ITEMS * ; }\nenum E { const LIMIT_Y = 2; case A; function m() { return self::LIMIT_Y (; } }\n',
+      'interface and abstract methods cut short': P + 'interface I { public function a(); public function b(; public function c(): Foo; }\nabstract class A { abstract public function a(); abstract protected function b( ; public static function c() { d(); } }\n',
+      'doc comments above broken declarations': P + '/** doc */\nfunction f() {}\n# hash doc\nfunction g( {}\n// line\nclass A { /** m */ function m() {} /* x */ $$ }\n',
+      'a class or a function that never closes at the end of the file': P + 'function a() { b(); }\nclass C {\n  function d() { e(); }\n',
+      'nothing but an error (no symbol: the parse warning)': P + '$$$ ( ( (\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertPhpParity('src/shape.php', text);
+        assertPhpParity('src/shape-crlf.php', crlf(text));
+      });
+    }
+
+    it('an old string offset the preParse rewrote, in a file whose tree still has an error', () => {
+      const text = P + 'function f($code) {\n  $c = $code{0};\n  $d = $this->name{1};\n  g(;\n}\nfunction h() { return $s{2}; }\n';
+      // The preParse changed the text, and the text it wrote still has an error.
+      expect(preParsed('src/offsets.php', text)).not.toBe(text);
+      for (const source of [text, crlf(text)]) assertPhpParity('src/offsets.php', source, 'E', 3);
+    });
+
+    it('the parse warning of a file with no symbol is the reference\'s; a namespace, a use and an include are symbols', () => {
+      for (const text of [P + '$$$ ( ( (\n', '<p><?= ( ( (\n']) {
+        const result = assertPhpParity('src/only-errors.php', text);
+        expect(result.errors).toEqual([
+          {
+            message: 'src/only-errors.php: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+            severity: 'warning',
+            code: 'parse_error',
+          },
+        ]);
+      }
+      for (const head of ['namespace A;\n', 'use A\\B;\n', "include 'a.php';\n"]) {
+        expect(assertPhpParity('src/symbol.php', `${P}${head}$$$ ( ( (\n`).errors, head).toEqual([]);
+      }
+    });
+
+    it('a broken file outside ASCII defers (policy Ascii); the same file repaired is read', () => {
+      const wide = read('broken-wide.php');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('php', source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('src/broken-wide.php', source, 'php', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      // The pattern holds no line end, so a CRLF checkout (Windows) is repaired too, and a
+      // pattern that matches nothing fails here by name.
+      const clean = wide.replace('"ü😀" . $name;', '"ü😀" . $name);');
+      expect(clean).not.toBe(wide);
+      assertPhpParity('src/clean-wide.php', clean, 'C', 5);
+      assertPhpParity('src/clean-wide-crlf.php', crlf(clean), 'C', 5);
+    });
+
+    // Texts with a CLEAN tree the walker read differently before this change: a callable
+    // string's content is trimmed with JavaScript's trim() (U+FEFF goes, U+0085 stays).
+    const CLEAN_BEFORE: Record<string, string> = {
+      'a callable string ending in a NEXT LINE': P + 'function cmp($a, $b) {}\nfunction f($a) { usort($a, "cmp\u0085"); }\n',
+      'a callable string starting with a BOM': P + 'function cmp2($a, $b) {}\nfunction f($a) { usort($a, "\ufeffcmp2"); }\n',
+      'an array callable whose method ends in a NEXT LINE': P + 'class A { function m() {} function f($a) { return array_map([$this, "m\u0085"], $a); } }\n',
+      'an array callable whose method starts with a BOM': P + 'class A { function m() {} function f($a) { return array_map([$this, "\ufeffm"], $a); } }\n',
+      'a qualified callable string wrapped in BOMs': P + 'function f($a) { usort($a, "\ufeffA::cmp\ufeff"); }\n',
+    };
+    for (const [shape, text] of Object.entries(CLEAN_BEFORE)) {
+      it(`clean tree read differently before: ${shape}; broken, it defers`, () => {
+        for (const source of [text, crlf(text)]) assertPhpParity('src/clean.php', source, 'C', 2);
+        // Outside ASCII with an error after it: deferred by policy.
+        expect(() => kernel.extractFile('src/broken.php', `${text}function broken( { }\n`, 'php', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      });
+    }
+  });
+
   describe('3. a language on policy Defer still defers a broken file', () => {
     for (const language of Object.keys(SNIPPETS)) {
       it(language, () => {
@@ -1742,8 +1900,8 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
       });
     }
 
-    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript, cfquery, typescript, tsx, javascript, jsx and arkts is on Defer', () => {
-      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii' };
+    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript, cfquery, typescript, tsx, javascript, jsx, arkts and php is on Defer', () => {
+      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii', php: 'ascii' };
       const policies = Object.fromEntries(Object.keys(SNIPPETS).map((l) => [l, kernel.debugErrorTreePolicy(l)]));
       for (const [language, policy] of Object.entries(policies)) {
         expect(policy, language).toBe(shipped[language] ?? 'defer');

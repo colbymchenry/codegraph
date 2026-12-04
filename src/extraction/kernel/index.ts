@@ -101,7 +101,12 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   'ruby',
   // R7b (2026-07-20): parity swept 0-diff on monolog/laravel-framework/
   // symfony (13,950 files byte-parity) + full-init dump-diffs byte-identical
-  // ×3. Deferral ≈0–0.1% (genuinely-broken fixtures) — default sweep guard.
+  // ×3. PHP reads its all-ASCII files with parse errors natively too
+  // (2026-12-03, policy Ascii: its scanner asks the platform about
+  // characters), on the text its preParse wrote, at parity in emission order
+  // (docs/design/kernel-error-trees.md): only a PHP file with a parse error
+  // and a character outside ASCII still defers (templates and parsers' test
+  // inputs, where the errors are; 0–0.1% of framework code has one).
   'php',
   // R7b (2026-07-20): parity swept 0-diff on Alamofire/vapor/swift-nio (720
   // clean files byte-parity; Alamofire's 348 #1020 property nodes reproduced
