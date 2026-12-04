@@ -94,7 +94,7 @@ pub fn policy_for(language: &str) -> Policy {
         "r" => Policy::Defer,          // scanner asks the platform; walker not yet at parity on error trees
         "lua" => Policy::Defer,        // scanner asks the platform; walker not yet at parity on error trees
         "luau" => Policy::Defer,       // scanner asks the platform; walker not yet at parity on error trees
-        "scala" => Policy::Defer,      // scanner asks the platform; walker not yet at parity on error trees
+        "scala" => Policy::Ascii,      // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
         "dart" => Policy::Defer,       // scanner asks the platform; walker not yet at parity on error trees
         "nix" => Policy::All,          // no platform calls; walker at parity on error trees
         "vbnet" => Policy::Defer,      // scanner asks the platform; walker not yet at parity on error trees
