@@ -18,13 +18,13 @@
  * zero instantiates, the #750 capitalized-chain re-encode, paren-then-
  * lambda garbage callees, `${X}`-reads-vs-`$X`-non-reads value refs and the
  * packaged-file target drop) plus a `.kts` script fixture (file-attributed
- * top-level calls), with in-memory CRLF variants (#1329), and two defer
- * fixtures — a `fun interface` file and a PHANTOM error (a dangling `x = }`
- * leaves only a hidden MISSING token: hasError with a complete, ERROR-node-free
- * CST; the kernel trusts the flag).
+ * top-level calls), with in-memory CRLF variants (#1329), a `fun interface`
+ * file, and a PHANTOM error (a dangling `x = }` leaves only a hidden MISSING
+ * token: hasError with a complete, ERROR-node-free CST), which the kernel reads
+ * as the reference does when the text is all ASCII and defers otherwise
+ * (policy Ascii; the error-tree shapes are in kernel-error-tree-parity.test.ts).
  *
- * The full-repo sweep lives in scripts/kernel-parity.mjs (okio/okhttp/
- * kotlinx.coroutines — expected deferrals 23/49/51, grammar-inherent).
+ * The full-repo sweep lives in scripts/kernel-parity.mjs.
  * Skips when no kernel binary is staged; CODEGRAPH_KERNEL_EXPECT=1 turns
  * that into a failure (kernel-scaffold.test.ts).
  */
@@ -135,15 +135,22 @@ describe.skipIf(!kernelBuilt)('kernel Kotlin extraction parity', () => {
     expect(result.nodes.some((n) => n.kind === 'method' && n.qualifiedName.endsWith('Sink::put'))).toBe(true);
   });
 
-  it('PHANTOM errors defer too — hasError with a complete, ERROR-node-free CST', () => {
+  it('PHANTOM errors — hasError with a complete, ERROR-node-free CST — are read as the reference reads them', () => {
     // The assignment's missing right-hand side is a hidden MISSING token: no
     // ERROR node anywhere, yet hasError is set. (The grammar before d6af96d did
     // this for a one-line class body, `abstract class A { abstract fun i(): Int }`,
-    // which now parses clean.)
+    // which now parses clean.) The kernel reads an all-ASCII tree with an error
+    // itself (policy Ascii, kernel-error-trees.md): it extracts this one and
+    // equals the reference; the same text with a character outside ASCII
+    // still defers.
     const src = 'class A { fun f() { x = } }\n';
+    assertParity('src/Phantom.kt', src, 3);
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
-    expect(tryKernelExtract('src/Phantom.kt', src, 'kotlin')).toBeNull();
+    expect(tryKernelExtract('src/Phantom.kt', src, 'kotlin')).not.toBeNull();
+    const wide = 'class A { fun f() { x = } } // é\n';
+    expect(wide).not.toBe(src);
+    expect(tryKernelExtract('src/PhantomWide.kt', wide, 'kotlin')).toBeNull();
     process.env.CODEGRAPH_KERNEL = '0';
     const viaWasm = extractFromSource('src/Phantom.kt', src, 'kotlin');
     delete process.env.CODEGRAPH_KERNEL;

@@ -3851,6 +3851,287 @@ sweeps); 45 sweeps in all (12 more repositories of the languages landed
 before), 0 differences. The full suite: 1,031 files passed and 2 skipped,
 14,036 tests passed, 0 failed. Speed was not measured on Linux.
 
+## Kotlin (policy `Ascii`)
+
+tree-sitter-kotlin's scanner asks the platform about characters, so its UTF-16
+tree is the reference's only for an all-ASCII text: `kotlin` is on `Ascii`, as
+C++, Rust and the TypeScript family are. A Kotlin file with a parse error and a
+character outside ASCII still defers, with the ordinary `defer:` message; every
+other Kotlin file is read natively. The text the kernel receives is already
+pre-parsed (`preParseKotlin`: the `fun` of a `fun interface` at a line's start
+blanked, a function type's receiver qualifier blanked, a split primary
+constructor's keyword blanked, a `when` guard's `if`, `..<` and `?.()`
+rewritten, each keeping every offset), and nothing of Kotlin reads the source as
+written (no `readAsWritten`, `signatureAsWritten` or `reExportAsWritten`), so
+every text the walker reads is the one the reference reads. `languages/kotlin.ts`
+keeps no state between files or calls.
+
+Kotlin is the first language whose own hook reads `ERROR` nodes on purpose. The
+reference's `visitNode` recovers a `fun interface` the grammar misread: an
+`ERROR` or a `function_declaration` holding an anonymous `fun` and a type whose
+first `type_identifier` reads `interface` (as a child, or as a child of an
+`ERROR` child) is an `interface`, named by the first `simple_identifier` of an
+`ERROR` child or else its own, and a `lambda_literal` right after such an
+`ERROR` is its body, walked by it. The port had left that branch out, since a
+deferring file never reached it; it is ported. The grammar the engine uses now
+reads `fun interface` itself, so what reaches the branch is a function whose
+return type is the word `interface`, which the grammar takes as a type name
+there: `fun f(): interface { g() }` is an interface named `f` in the
+reference, on a clean tree too (and the walker made a function of it, a
+difference on clean trees before this change). `resolveBody`'s `ERROR` body
+(an `ERROR` whose first child is `{`, taken before a `class_body`) was ported
+already. The rest was the walker (`kotlin.rs`) read against
+`languages/kotlin.ts` and every path of `tree-sitter.ts`, `function-ref.ts` and
+`tree-sitter-helpers.ts` a Kotlin node reaches, function by function.
+
+**Phantom errors.** A tree may have the error flag and show no `ERROR` and no
+MISSING node to a cursor: the MISSING node is a hidden one. An assignment
+without its right-hand side (`x = }`), a class or an enum class without a name
+(`enum class { A }`), a property without a name (`val = 1`), an `if` or a
+`while` with an empty condition, a contract block (`fun f() contract [...]`),
+a receiver type written as type arguments only (`fun <T><T>.f()`), a nested
+extension without a name (`fun A?.() { … }` in a body) each leave one: a
+zero-width name or type node whose own error flag is set, which is how the
+hidden MISSING token shows. The kernel deferred such a file on the flag; the reference
+reads the tree as it stands, and only its parse warning reads the flag. Under
+`Ascii` the kernel reads it too. On every corpus below the native UTF-16
+tree's flag equals the UTF-8 tree's and the wasm tree's, file for file.
+
+| Shape | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse | warns `parse produced no symbols (tree has errors)`; the package's `namespace` node and an import are symbols | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| an `ERROR` or a `function_declaration` holding `fun` and a type named `interface` (`fun f(): interface { g( }`; *clean* without the error) | an `interface` named by the `ERROR` child's `simple_identifier`, else its own; the `lambda_literal` after such an `ERROR` is its body | `kotlinExtractor.visitNode` (`isFunInterfaceNode`) | a function, or the node walked as any | the hook's branch ported; a `lambda_literal` is asked for its previous sibling only in a tree with an error (a clean tree has no `ERROR`) |
+| an extension whose receiver type's first `type_identifier` is a zero-width node (`fun <T><T>.foo()`) | `getReceiverType` gives `''`, which `if (getReceiverType(…))` and `if (receiverType)` read as no receiver | `extractFunction`, `extractMethod` | `Some("")`: a method qualified `::f` | an empty receiver text is no receiver |
+| a `function_declaration` in a body whose name is an empty text (`fun A?.() { g() }`) | `nestedName && nestedName !== '<anonymous>'` is false: walked as code of the enclosing scope (the hooks after the test are JavaScript's) | `visitFunctionBody` | extracted it: no node, and the body not walked | an empty name is no name |
+| a value scope whose next named sibling is a `function_body` | the value-reference flush takes the sibling in, walked first | `flushValueRefs` | the scope node alone | the sibling, asked of tree-sitter only in a tree with an error (`function_body` is only a function's, an accessor's or an anonymous function's child in a clean tree, and the grammar has no `block`) |
+| an import whose glued comment ends in a NEXT LINE or a BOM (*clean*); a package, a return type, a decorator's name, an assignment's right-hand side at their edges | JavaScript's `trim()` | `extractImport`, `extractPackage`, `getReturnType`, `extractDecoratorsFor`, `captureFnRefCandidates` | Rust's `trim` | `js_trim` |
+| an enum entry with no named child | the entry's own text names an `enum_member` | `extractEnumMembers` | nothing | the fallback (an `enum_entry` holds its `simple_identifier`, a MISSING one too: not reachable) |
+| a `this::` navigation whose `::` suffix has no named child | `if (id) return …`: the loop goes on to the next suffix | `normalizeSpecial` | returned | the loop goes on (one suffix per navigation: not reachable) |
+| a property whose name is an empty text | the hook declines; `extractField` / `extractVariable` look for an `identifier` child and find none | `dispatchNode` | the fn-ref scan only | none: no production of `property_declaration` holds an `identifier` (said at the site) |
+| a literal receiver | `LITERAL_RECEIVER_TYPES`, `nil_literal` included | `extractCall` | without `nil_literal` | added (not a Kotlin kind) |
+| an `ERROR` child of the file, a class body, a body, a lambda | recursed into like any node | `dispatchNode`, `visitFunctionBody` | the same | none |
+| a declaration, a member, an import named by a zero-width MISSING node | `createNode` returns null for an empty name; a class's body is not walked | `createNode` | the same | none |
+| a text each pre-parse rewrite changed, with an error left in it | the tree of the pre-parsed text | `preParseKotlin` | the same text (the route point pre-parses) | none |
+| a Kotlin text with an error and a character outside ASCII | — | — | defers (`Ascii`) | none |
+
+Read against the reference with no change needed: the dispatch ladder and the
+body walker branch by branch, `extractName` (the `nameField` is a node kind
+used as a field name, which never resolves: the first identifier-like child
+names a node), `createNode` (the end line through `resolveBody`, the
+`expect` / `actual` modifiers as decorators, the value-reference bookkeeping),
+`extractFunction` / `extractMethod` (receivers, the owner fallback of an
+extension), `extractClass` with `kotlinClassHeaderCode`, `extractInterface`,
+`extractEnum` with the entries' bodies, `extractTypeAlias`, the property hook
+(`kotlinPropertyKind`, `kotlinPropertyInitializers`, the own-line accessors and
+their owner), `extractCall` (the navigation branch, the call-result
+re-encoding with JavaScript's `\s`, the receiver chain), the infix call, the
+static member reads, `extractKotlinObjectLiteral`, `extractDecoratorsFor`, the
+inheritance of a `delegation_specifier`, the type annotations (no field the
+generic path asks for exists in this grammar, so none), the function-value
+capture and its flush, the value reads and their shadow prune. No hash
+container's order reaches the output, and no path asks the runtime's Unicode
+tables. Every parent and sibling the walker reads it asks of tree-sitter, as
+the reference does (both are tree-sitter 0.25.10). The Kotlin Multiplatform
+`expect` / `actual` pairing is made in resolution
+(`callback-synthesizer.ts`), from the decorators extraction writes.
+
+Which rows a text reaches: the changes were set back together in a build of
+their own (the policy left on `Ascii`) and the test file's texts and the
+hand-built and random texts below run against it. The parse warning, the
+hook's `fun interface` branch (on trees with an error and on clean ones), the
+empty receiver, the empty nested name and JavaScript's `trim()` at an import
+each change the result there: 16 of the test file's Kotlin cases fail on that
+build. The empty receiver and the empty nested name were found by a search of
+the trees alone (36,200 texts built around each row and from random tokens):
+68 and 74 texts reach them; the first 40 of each are equal to the reference on
+this build, and 35 and 40 of those differ on the set-back one. The value scope's next sibling was reached by
+no text: of 316,200 such texts none puts a `function_body` beside a
+declaration (a `function_body` is reduced only as the last part of a function,
+an accessor or an anonymous function, so it would lie beside a complete
+declaration only where error recovery left that production unreduced in the
+same `ERROR` as the declaration before it). The enum fallback, the `this::`
+loop and the property fallback are not reachable in this grammar, as their
+rows say.
+
+Shapes left deferring: a Kotlin file with a parse error and a character outside
+ASCII (policy): 6 of the 1,192 files with an error on the corpora below, none
+of them beginning with a byte order mark.
+
+Reference bugs met and kept: none new. The interface the hook makes of a
+function typed `interface` is the reference's reading, kept.
+
+### Results for Kotlin
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Where the errors are.** On the grammar in use (fwcd d6af96d) real Kotlin
+parses clean: okio (327 files), kotlinx.coroutines (1,082), ktor (2,645),
+nowinandroid (350), mihon (966) and wire (614) have no file whose tree has an
+error, so the 4.7 to 8.5% of files the routing note once recorded as deferring
+(on grammar 0.3.8) is now 0. The files with errors are the compiler's own test
+data: its PSI tests, 327 of 843 (29 of them phantoms), and its diagnostics
+tests with the standard library, 865 of 1,316 (10 phantoms). Of those 1,192
+files 1,186 are all ASCII and now read natively; 6 defer by policy, none with
+a byte order mark. On every file the native UTF-8 tree's error flag equals the
+native UTF-16 tree's and the wasm tree's. 21 of them are texts a pre-parse
+rewrite changed and whose tree still has an error.
+
+**Parity, real code** (`kernel-parity.mjs --lang kotlin`, then the
+emission-order check over the same files): the six repositories above, 5,984
+files, all on a clean tree; the PSI tests 516 on a clean tree, 321 on a tree
+with an error, 6 deferred; the diagnostics tests 451 and 865, 0 deferred. 0
+differences, 0 kernel failures, the same in emission order.
+
+**Parity, damaged and scrambled code** (the eight corpora, 8,143 files):
+`--damage 3` with seeds 505 and 707, 48,858 damaged texts (65,144 compares
+with the files as written), 21,542 compares read from a tree with an error,
+4,934 deferred by policy; `--scramble 7` with seeds 606 and 808, 114,002 texts
+(130,288 compares), 61,573 read from a tree with an error, 53,267 deferred by
+policy; 0 kernel failures, 0 timeouts, and 0 differences but one, the known
+scanner class: a scrambled text outside ASCII whose native trees are clean and
+whose wasm tree has an error (the reference warns, the kernel does not, on the
+previous build alike). Random-token and hand-built texts (the shapes of the
+table, `fun interface` in every position, missing receivers and names, the
+characters JavaScript and Rust disagree on), 65,651 over two seeds, 64,011
+with an error: every tree read through the policy equal to the wasm tree, 0
+differences, 0 failures, 0 deferrals outside the policy. The crash check (the
+Kotlin walker fed cut and damaged Kotlin, Java, Swift and TypeScript files
+through `extractFile`): 13,122 cases, 0 crashes, 0 errors that were neither
+`defer:` nor `timeout:`.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build, both
+parsers, on one repository per kernel language, four CFML repositories and the
+test fixtures: 31 of 31 graphs identical each way; the seven Kotlin corpora
+other than okio: 7 of 7 identical each way. The every-language sweep over one
+repository per language: the same counts, deferrals and differences per
+language as the previous build but Kotlin's (deferred 140 → 39 damaged okio
+texts, 101 read from a tree with an error, 0 differences).
+
+**Speed** (interleaved medians of seven rounds, whole-folder extraction on
+the engine's path; load average 2 to 8 from other tasks):
+
+- Error files, this build's kernel arm, the reference arm, and the previous
+  build's kernel arm (which deferred every file with an error): the
+  diagnostics tests (865 of 1,316 files with an error) 533 / 652 / 831 ms;
+  the PSI tests (327 of 843) 158 / 215 / 223 ms.
+- Clean repositories, the same three arms: okio 252 / 537 / 252 ms,
+  kotlinx.coroutines 527 / 1,053 / 527 ms, ktor 1,498 / 2,997 / 1,495 ms,
+  mihon 558 / 1,119 / 559 ms.
+- Clean path against the previous build, the kernel's own time (the minimum
+  of nine passes in one process, seven rounds, the builds alternating, the
+  median of the minima): okio 250.8 → 250.5 ms, kotlinx.coroutines 524.0 →
+  524.0 ms, ktor 1,489.9 → 1,488.4 ms, mihon 557.1 → 555.8 ms; four clean
+  files of 3.9 MB (five passes) 0.1 to 0.6% faster. The hook's `fun
+  interface` test is asked of every function, clean trees included. A first
+  version of this change cost 0.3 to 1.0% here, and the same build with the
+  policy set back to `Defer` for the run cost as much, so it was the walker's
+  and not the second parse's: it searched each file for the word `interface`
+  with `str::match_indices`, which reads a byte at a time on this target, and
+  read each node's kind four times in the hook. The search is the regex
+  crate's vectorized literal search now and the kind is read once, and the
+  cost is gone.
+- Large files (the kernel's best of seven against the reference's best of
+  three; four shapes, all ASCII, each clean and broken): many members of one
+  class, each method broken, 97 / 391 / 1,256 ms at 0.3 / 1.2 / 3.9 MB
+  against 149 / 570 / 1,828 ms; many top-level functions each with a small
+  error, 162 / 639 / 2,067 against 221 / 872 / 2,814 ms; many properties
+  with errors, 147 / 586 / 1,889 against 240 / 947 / 3,195 ms; one deeply
+  nested expression whose error is at the end of the file, 130 / 521 / 1,675
+  against 383 / 1,590 / 5,395 ms. Linear in the size (3.95 to 4.04 times the
+  time for 4 times the size, 3.22 to 3.24 for 3.25), as the reference's. The
+  clean twins take 817, 1,026, 1,256 and 1,210 ms at 3.9 MB: a broken file
+  costs its second, UTF-16 parse, and the one whose error is at its end is
+  parsed twice in full (1.38 times its clean twin, 3.2 times faster than the
+  reference).
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): the walker in full against `languages/kotlin.ts` and every
+path of the shared extractor a Kotlin node reaches: the property hook in the
+reference's order (a property with no name node, with an empty name, a local
+one), `isFunInterfaceNode` and the lambda after an `ERROR` (the list of where
+`interface` is written is exact: a type that reads `interface` lies inside its
+node's text), the receiver type and each caller's test of it, the body walker,
+the one member kind of `extractCall`, the object literal, the function-value
+capture (`this::x`, callable references) and the value-reference flush. The
+review raised no finding. Asking tree-sitter for a scope's next sibling only
+in a tree with an error was counted exact with the reference's parser on
+repositories the author did not use (86,047 function and property declarations
+in 4,207 clean files, none followed by a `function_body` or a `block`) and
+timed linear (113 / 454 / 1,892 ms for one broken file of 5,000 / 20,000 /
+80,000 members).
+
+The reviewer's own build and repositories the runs above did not use (okhttp,
+moshi, Exposed, leakcanary, koin, detekt: 4,210 files), macOS: random-token
+and hand-built texts (696 of them written from the reference's side before the
+change was reported) 111,945 over two seeds, every tree equal to the wasm tree
+where read; `--damage 3`, two seeds, 33,387 texts, 8,454 from a tree with an
+error; `--scramble 8`, two seeds, 44,241 compares, 34,867 on a tree with an
+error; 0 differences in all three. Whole-project graphs against the previous
+build, one repository per language and the six above: 32 of 32 identical.
+Speed (medians of seven rounds, three arms in turn; the previous kernel build
+/ this one / the reference): okhttp 666 / 670 / 1,403 ms, leakcanary 563 / 561
+/ 1,205 ms, koin 198 / 197 / 432 ms, moshi 89.8 / 90.4 / 193.7 ms, the Kotlin
+compiler's test data 1,056 / 698 / 893 ms. Broken files of 0.3 / 1.2 / 3.9 MB,
+linear in four shapes: top-level functions 163 / 637 / 2,051 ms against the
+reference's 218 / 867 / 2,787, members of one class 98 / 389 / 1,252 against
+145 / 578 / 1,863, properties 153 / 587 / 1,885 against 242 / 944 / 3,183, one
+nested expression with its error at the end 135 / 522 / 1,683 against 380 /
+1,524 / 5,349.
+
+The change was then put on the stack by the reviewer: main gained three
+languages after the commit was written, so the shared test file, the
+changelog, the document, the plan's rows and the policy table were merged
+keeping every language, this change's section of the test file under the next
+letter; the walker, its fixtures and its parity test are the reviewed
+commit's, byte for byte. This change was checked as the second of three
+changes stacked on main in the order they land (Swift, Kotlin, Scala): each
+layer on its own tree, and the whole on the head of the stack. On this
+change's own tree, macOS: the build and the kernel build are clean; `cargo
+test --release` 99 passed; the kernel suites 32 files, 1,162 tests passed. On
+the head of the stack, macOS: the regression gate (`npm run gate`) PASS (174
+projects, 171 growth cases, `expected.json` unchanged); the full suite 1,031
+files passed and 2 skipped, 14,046 tests passed, 0 failed. Kotlin against the
+reference there, full objects in emission order: 35,952 random-token and
+hand-built texts (the reviewer's 696 among them), every tree equal to the wasm
+tree where read, 0 differences. `kernel-parity.mjs --damage 1 --scramble 4`
+over Exposed, koin, moshi and okhttp: 13,878 texts, 9,408 compared (4,470
+deferred: a text with an error and a character outside ASCII), 5,576 of them
+on a tree with an error, 0 differences; the same sweep over one repository of
+each language landed before (22 ids in 21 sweeps), 0 differences. Speed on
+macOS, whole folders on the engine's path, the default route against the
+reference (medians of seven interleaved rounds, node counts equal): okhttp
+1,402 → 670 ms, koin 432 → 198 ms, leakcanary 1,206 → 562 ms, detekt
+1,165 → 558 ms (2.09 to 2.18 times the reference's speed).
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,194 tests passed; the error-tree test file and the languages' own test files
+40 files, 915 tests passed. Kotlin against the reference in emission order:
+Exposed, koin, moshi and okhttp with damage, 9,182 texts, 2,377 from a tree
+with an error, 0 differences; 35,952 random-token and hand-built texts, 2
+differences. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on koin, moshi and on one repository of each
+language landed before (22 ids in 21 sweeps); on Exposed and okhttp Windows
+reads 1 text each that macOS defers, with no difference. The two texts that
+differ hold characters outside ASCII (a no-break space and U+1680 among them):
+their native tree is clean on Windows where the wasm tree has an error, and
+they differ the same way on the previous build there. It is the known class in
+which the two parsers disagree on a text outside ASCII, not a read of a tree
+with an error. Speed there, the default route against the reference (medians
+of three passes, arms in turn, twice): okhttp 1,791 → 790 ms, koin 566 → 241
+ms (2.27 to 2.35 times). The full suite: 1,028 files passed and 5 skipped,
+13,947 tests passed, 0 failed.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,194 tests passed; the error-tree and function-pointer test files 679 tests
+passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on Exposed, koin, moshi and okhttp, and on one
+repository of each language landed before (22 ids in 21 sweeps); 45 sweeps in
+all (12 more repositories of the languages landed before), 0 differences. The
+full suite: 1,031 files passed and 2 skipped, 14,036 tests passed, 0 failed.
+Speed was not measured on Linux.
+
 ## The recipe: moving one more language off `Defer`
 
 1. **Read the reference with one question**: what does each step do when a
