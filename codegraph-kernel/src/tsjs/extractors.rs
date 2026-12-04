@@ -2215,6 +2215,11 @@ impl<'t> Walker<'t> {
                     .or_else(|| func.child_by_field_name("field"))
                     .or_else(|| func.named_child(1));
                 if let Some(property) = property {
+                    // Locate multiline calls at the method name, while keeping
+                    // existing columns for calls on one line. Mirrors refStart.
+                    if property.start_position().row > at.start_position().row {
+                        at = property;
+                    }
                     let method_name = self.text(property);
                     let receiver = func
                         .child_by_field_name("object")
@@ -2324,7 +2329,7 @@ impl<'t> Walker<'t> {
     /// `await` and a tag's type arguments (`css<Props>`), or None for one that
     /// names nothing: a call, a function, a subscript, `(0, fn)`. A dotted
     /// chain keeps its text, `(a.b)()` → `a.b`. The node is where the name
-    /// starts, which is where the reference sits. Mirrors tsJsCalleeName.
+    /// starts, or the final property when it spans lines. Mirrors tsJsCalleeName.
     fn callee_name_of(&self, func: Node<'t>) -> Option<(String, Node<'t>)> {
         let mut cur = peel_receiver(func);
         while cur.kind() == "instantiation_expression" {
@@ -2335,7 +2340,10 @@ impl<'t> Walker<'t> {
             "identifier" | "super" | "import" => Some((self.text(cur).to_string(), cur)),
             "member_expression" => {
                 let chain: String = self.text(cur).chars().filter(|c| !c.is_whitespace()).collect();
-                util::dotted_chain().is_match(&chain).then_some((chain, cur))
+                let at = cur.child_by_field_name("property")
+                    .filter(|p| p.start_position().row > cur.start_position().row)
+                    .unwrap_or(cur);
+                util::dotted_chain().is_match(&chain).then_some((chain, at))
             }
             _ => None,
         }
