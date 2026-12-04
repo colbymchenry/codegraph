@@ -21,8 +21,16 @@
 //!
 //! Parents and preceding siblings are never asked of tree-sitter: each child
 //! scan carries a [`Ctx`] (the parent, the comment run getPrecedingDocstring
-//! reads, whether a decorator precedes). Positions are UTF-16 code units.
-//! Files with parse errors defer to wasm.
+//! reads, the decorators extractDecoratorsFor reads before a declaration).
+//! Positions are UTF-16 code units.
+//!
+//! A part whose tree has an error is read here too (policy `All`,
+//! tree::policy_for; docs/design/kernel-error-trees.md): both scanners answer
+//! their character questions from the wasm runtime's tables, so the UTF-16
+//! tree is the reference's on every text. What that needed was the
+//! reference's parse warning for a tree with an error and no symbol, and its
+//! walk back over the decorators written before a declaration, which only a
+//! tree with an error holds (`@d function f() {}` in an `ERROR`).
 
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
@@ -128,6 +136,12 @@ fn is_docstring_wrapper(kind: &str) -> bool {
 
 fn is_comment_kind(kind: &str) -> bool {
     matches!(kind, "comment" | "line_comment" | "block_comment" | "documentation_comment")
+}
+
+/// The previous named siblings extractDecoratorsFor's walk back goes on over
+/// (it stops at any other kind; no `decoratorStepOverTypes` for cfscript).
+fn is_preceding_decorator_kind(kind: &str) -> bool {
+    matches!(kind, "decorator" | "annotation" | "marker_annotation")
 }
 
 /// REACT_COMPONENT_HOCS (tree-sitter.ts, #841).
@@ -325,15 +339,29 @@ enum Doc {
 struct Ctx<'t> {
     parent: Option<Node<'t>>,
     doc: Doc,
-    /// The previous named sibling is a `decorator`.
-    after_decorator: bool,
+    /// The decorators written right before the node (see [`Decos`]).
+    decorators: Decos,
 }
+
+/// The run of `decorator` named siblings right before a node,
+/// `Walker::decorators[lo..hi]` in source order: what extractDecoratorsFor's
+/// loop over `previousNamedSibling` reads (a comment or any other named
+/// sibling ends it). Only a child scan carries one. A node reached any other
+/// way is a function value of a declarator, a pair or a statement block, or
+/// a method of an object literal, and the grammar puts no decorator before
+/// those (`decorator` is a child of `method_definition` and of
+/// `field_definition`); one in an `ERROR` is that `ERROR`'s child, and the
+/// `ERROR`'s scan carries it.
+#[derive(Clone, Copy)]
+struct Decos(usize, usize);
+
+const NO_DECOS: Decos = Decos(0, 0);
 
 impl<'t> Ctx<'t> {
     /// A node reached outside a child scan: its parent and docstring are
     /// read from the tree when asked.
     fn walk() -> Ctx<'t> {
-        Ctx { parent: None, doc: Doc::Walk, after_decorator: false }
+        Ctx { parent: None, doc: Doc::Walk, decorators: NO_DECOS }
     }
 }
 
@@ -374,6 +402,9 @@ pub struct Walker<'t> {
     /// scan, stacked: a scan owns `comments[base..]` while it runs and
     /// truncates back to `base` at its end.
     comments: Vec<Node<'t>>,
+    /// The `decorator` named children seen by the open child scans, stacked
+    /// as `comments` is (see [`Decos`]).
+    decorators: Vec<Node<'t>>,
     /// Built on the first instantiation or decorator (see [`Punct`]).
     punct: Option<Punct>,
     vue_store_file: Option<bool>,
@@ -409,6 +440,7 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
         row_ids: Vec::new(),
         first_by_id: HashMap::new(),
         comments: Vec::new(),
+        decorators: Vec::new(),
         punct: None,
         vue_store_file: None,
         later_exports: OnceCell::new(),
@@ -450,14 +482,24 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
     // No packageTypes; flushFnRefCandidates / flushValueRefs emit nothing (no
     // FN_REF_SPECS entry, not a VALUE_REF_LANGS member); no CommonJS refs.
     let mut cursor = tree.root_node().walk();
-    w.visit(&mut cursor, Ctx { parent: None, doc: Doc::Run(0, 0), after_decorator: false });
+    w.visit(&mut cursor, Ctx { parent: None, doc: Doc::Run(0, 0), decorators: NO_DECOS });
     w.stack.pop();
 
     if w.unsupported {
         return Err("defer: cfscript shape outside the ported surface — wasm is canonical".to_string());
     }
+    // TreeSitterExtractor.extract: a tree with an error that gave no symbol
+    // carries the reference's parse warning. Every node but the file node is
+    // a symbol (an import too); cfscript and cfquery have no re-export
+    // imports to discount. A cfquery part never makes a symbol, so every one
+    // whose tree has an error carries it.
+    let errors = if tree.root_node().has_error() && w.tables.node_count <= 1 {
+        w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else {
+        NONE_STR
+    };
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
+    let meta = build_meta(&w.tables, w.arena.len(), errors, duration_ms);
     Ok(EmitOut {
         meta,
         nodes: w.tables.nodes,
@@ -560,22 +602,31 @@ impl<'t> Walker<'t> {
     /// is false, visitForCallsAndStructure when true), carrying its [`Ctx`]:
     /// the parent, its comment run (the parent's own run when the parent is
     /// a docstring wrapper, where getPrecedingDocstring's climb lands), and
-    /// whether a decorator precedes it. The cursor is left on the node.
+    /// the decorators right before it. The cursor is left on the node.
+    ///
+    /// Both runs are the reference's `previousNamedSibling` walks, read in
+    /// one pass over the children instead of one walk back per declaration:
+    /// tree-sitter answers a node's previous named sibling from its parent's
+    /// children in order (`ts_node__prev_sibling`), which is this scan's
+    /// order, for a node of any width. A zero-width MISSING child is a named
+    /// child like any other here and there: it ends a run as it ends the
+    /// reference's walk.
     fn scan_children(&mut self, cursor: &mut TreeCursor<'t>, parent_ctx: Ctx<'t>, body: bool) {
         stack_guard!();
         let parent = cursor.node();
         let wrapper = is_docstring_wrapper(parent.kind());
         let base = self.comments.len();
+        let deco_base = self.decorators.len();
         if !cursor.goto_first_child() {
             return;
         }
-        let mut after_decorator = false;
         loop {
             let child = cursor.node();
             if child.is_named() {
                 let hi = self.comments.len();
+                let deco_hi = self.decorators.len();
                 let doc = if wrapper { parent_ctx.doc } else { Doc::Run(base, hi) };
-                let ctx = Ctx { parent: Some(parent), doc, after_decorator };
+                let ctx = Ctx { parent: Some(parent), doc, decorators: Decos(deco_base, deco_hi) };
                 if body {
                     self.visit_body(cursor, ctx);
                 } else {
@@ -583,12 +634,20 @@ impl<'t> Walker<'t> {
                 }
                 // The child's own scans pushed above `hi`; drop them.
                 self.comments.truncate(hi);
+                self.decorators.truncate(deco_hi);
                 if is_comment_kind(child.kind()) {
                     self.comments.push(child);
                 } else {
                     self.comments.truncate(base);
                 }
-                after_decorator = child.kind() == "decorator";
+                // extractDecoratorsFor's walk back goes on over `decorator`,
+                // `annotation` and `marker_annotation` (only the first is a
+                // kind of these grammars) and stops at anything else.
+                if is_preceding_decorator_kind(child.kind()) {
+                    self.decorators.push(child);
+                } else {
+                    self.decorators.truncate(deco_base);
+                }
             }
             if !cursor.goto_next_sibling() {
                 break;
@@ -596,6 +655,7 @@ impl<'t> Walker<'t> {
         }
         cursor.goto_parent();
         self.comments.truncate(base);
+        self.decorators.truncate(deco_base);
     }
 
     /// visitFunctionBody(`node`): the body walker on `node` itself and down,
@@ -1320,39 +1380,42 @@ impl<'t> Walker<'t> {
     // --- extractDecoratorsFor ---------------------------------------------------------
 
     /// extractDecoratorsFor: the declaration's direct `decorator` children
-    /// (and those of a `modifiers` child) emit `decorates <name>`. A decorator
-    /// as a PRECEDING sibling cannot occur in this grammar (it is a field of
-    /// `method_definition` / `field_definition` only); meeting one defers.
+    /// (and those of a `modifiers` child) emit `decorates <name>`, then the
+    /// decorators written right before it, nearest first (the walk back over
+    /// `previousNamedSibling`; no `getDeclarationWrapper` for cfscript, so
+    /// from the declaration itself). In a clean tree no decorator precedes a
+    /// declaration (it is a child of `method_definition` / `field_definition`);
+    /// error recovery can leave one before it, in an `ERROR`.
     fn extract_decorators_for(&mut self, decl: Node<'t>, decorated_row: u32, ctx: Ctx<'t>) {
-        if ctx.after_decorator {
-            self.unsupported = true;
-            return;
-        }
         let mut cursor = decl.walk();
-        if !cursor.goto_first_child() {
-            return;
-        }
-        loop {
-            let child = cursor.node();
-            if child.is_named() {
-                self.consider_decorator(child, decorated_row);
-                if child.kind() == "modifiers" {
-                    let mut inner = child.walk();
-                    if inner.goto_first_child() {
-                        loop {
-                            if inner.node().is_named() {
-                                self.consider_decorator(inner.node(), decorated_row);
-                            }
-                            if !inner.goto_next_sibling() {
-                                break;
+        if cursor.goto_first_child() {
+            loop {
+                let child = cursor.node();
+                if child.is_named() {
+                    self.consider_decorator(child, decorated_row);
+                    if child.kind() == "modifiers" {
+                        let mut inner = child.walk();
+                        if inner.goto_first_child() {
+                            loop {
+                                if inner.node().is_named() {
+                                    self.consider_decorator(inner.node(), decorated_row);
+                                }
+                                if !inner.goto_next_sibling() {
+                                    break;
+                                }
                             }
                         }
                     }
                 }
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
             }
-            if !cursor.goto_next_sibling() {
-                break;
-            }
+        }
+        let Decos(lo, hi) = ctx.decorators;
+        for i in (lo..hi).rev() {
+            let preceding = self.decorators[i];
+            self.consider_decorator(preceding, decorated_row);
         }
     }
 
@@ -1553,7 +1616,7 @@ impl<'t> Walker<'t> {
         let is_exported = false;
         let docstring = self.docstring(node, ctx);
         // A declarator's own run is the declaration's (both are wrappers).
-        let decl_ctx = |declarator: Node<'t>| Ctx { parent: Some(declarator), doc: ctx.doc, after_decorator: false };
+        let decl_ctx = |declarator: Node<'t>| Ctx { parent: Some(declarator), doc: ctx.doc, decorators: NO_DECOS };
 
         let mut cursor = node.walk();
         if !cursor.goto_first_child() {
@@ -1572,7 +1635,7 @@ impl<'t> Walker<'t> {
         for child in declarators {
             let Some(name_node) = child.child_by_field_name("name") else { continue };
             let value = child.child_by_field_name("value");
-            let child_ctx = Ctx { parent: Some(node), doc: ctx.doc, after_decorator: false };
+            let child_ctx = Ctx { parent: Some(node), doc: ctx.doc, decorators: NO_DECOS };
 
             // The reference's test, kept as written: cfscript never names a declarator with an
             // `object_pattern` (tree-sitter-cfml 0.26.29 allowed only `identifier` and
@@ -2017,7 +2080,7 @@ impl<'t> Walker<'t> {
                             let pair_run = self.run_before(member, v);
                             self.comments.extend(pair_run);
                             let hi = self.comments.len();
-                            let ctx = Ctx { parent: Some(member), doc: Doc::Run(lo, hi), after_decorator: false };
+                            let ctx = Ctx { parent: Some(member), doc: Doc::Run(lo, hi), decorators: NO_DECOS };
                             self.extract_function(v, Some(name), ctx);
                             self.comments.truncate(lo);
                         }
@@ -2029,7 +2092,7 @@ impl<'t> Walker<'t> {
                         let lo = self.comments.len();
                         self.comments.extend_from_slice(&seen[run_lo..run_hi]);
                         let hi = self.comments.len();
-                        let ctx = Ctx { parent: Some(obj), doc: Doc::Run(lo, hi), after_decorator: false };
+                        let ctx = Ctx { parent: Some(obj), doc: Doc::Run(lo, hi), decorators: NO_DECOS };
                         self.extract_function(member, Some(name), ctx);
                         self.comments.truncate(lo);
                     }
@@ -2400,7 +2463,7 @@ impl<'t> Walker<'t> {
             let stmt = cursor.node();
             if stmt.is_named() {
                 let hi = self.comments.len();
-                let ctx = Ctx { parent: Some(body), doc: Doc::Run(base, hi), after_decorator: false };
+                let ctx = Ctx { parent: Some(body), doc: Doc::Run(base, hi), decorators: NO_DECOS };
                 if stmt.kind() == "function_declaration" {
                     self.extract_function(stmt, None, ctx);
                 } else if stmt.kind() == "variable_declaration" {
@@ -2412,7 +2475,7 @@ impl<'t> Walker<'t> {
                             if matches!(v.kind(), "arrow_function" | "function_expression") {
                                 // The declarator and its declaration are
                                 // wrappers: the statement's run.
-                                self.extract_function(v, None, Ctx { parent: Some(decl), doc: ctx.doc, after_decorator: false });
+                                self.extract_function(v, None, Ctx { parent: Some(decl), doc: ctx.doc, decorators: NO_DECOS });
                             }
                         }
                     }
@@ -2437,7 +2500,7 @@ impl<'t> Ctx<'t> {
     /// class's, a declarator's value): its parent is known, its comment run
     /// is read from the tree if ever asked.
     fn walk_with_parent(parent: Node<'t>) -> Ctx<'t> {
-        Ctx { parent: Some(parent), doc: Doc::Walk, after_decorator: false }
+        Ctx { parent: Some(parent), doc: Doc::Walk, decorators: NO_DECOS }
     }
 }
 
@@ -2489,9 +2552,20 @@ mod tests {
         assert!(!starts_with_styled("styled_x"));
     }
 
+    /// Whether `text`'s UTF-8 tree has an error (the kernel then reads its
+    /// UTF-16 tree, policy `All`).
+    fn utf8_tree_has_error(text: &str, language: &str) -> bool {
+        let mut parser = Parser::new();
+        parser.set_language(&crate::langs::grammar_for(language).unwrap()).unwrap();
+        crate::tree::parse_utf8(&mut parser, text).unwrap().root_node().has_error()
+    }
+
     /// The torture fixtures walk clean, and in a debug build every carried
     /// comment run is checked against the reference's tree walk
-    /// (`Walker::docstring`'s debug assertion), CRLF variants included.
+    /// (`Walker::docstring`'s debug assertion), CRLF variants included. A
+    /// broken text is read too (policy `All`), and its carried runs checked the
+    /// same way: comments around an `ERROR`, a zero-width MISSING name between
+    /// a comment and a declaration, decorators left before a declaration.
     #[test]
     fn fixtures_walk_with_carried_docstring_runs() {
         let fixtures = [
@@ -2510,8 +2584,23 @@ mod tests {
         let query = "SELECT #f(a.b)#, #x.y()# FROM t WHERE id = <cfqueryparam value=\"#getId()#\">\n";
         assert!(crate::stack::run_guarded(query.len(), || extract("q.sql", query, "cfquery")).is_ok());
         let broken = "component { function a() { var x = ; } }\n";
-        let err = crate::stack::run_guarded(broken.len(), || extract("b.cfc", broken, "cfscript")).err().expect("defers");
-        assert!(err.starts_with("defer:"), "{err}");
+        assert!(utf8_tree_has_error(broken, "cfscript"));
+        let out = crate::stack::run_guarded(broken.len(), || extract("b.cfc", broken, "cfscript"));
+        assert!(out.is_ok(), "read, not deferred: {:?}", out.err());
+        for broken in [
+            "// one\n/* two */\nfunction a() { var x = ; }\n// three\nfunction b() { c(); }\n",
+            "component {\n  // doc\n  ) function f() { g(); }\n  /** doc 2 */\n  function h( { }\n}\n",
+            "// doc\nvar = 1;\n// doc 2\nvar y = function() { z(; };\n",
+            "@a @b.c function f() { g(); }\n@d\n// e\nfunction h() {}\n",
+            "component { @x(1) function m() {} property ; /* p */ property string q; }\n",
+            "x = { // c\n  a: function() { b(; }, /* d */ e() { f(); } };\n",
+        ] {
+            assert!(utf8_tree_has_error(broken, "cfscript"), "{broken:?}");
+            for text in [broken.to_string(), broken.replace('\n', "\r\n")] {
+                let out = crate::stack::run_guarded(text.len(), || extract("b.cfs", &text, "cfscript"));
+                assert!(out.is_ok(), "{text:?}: {:?}", out.err());
+            }
+        }
     }
 
     fn run(name: &str, text: &str, language: &str) -> Result<EmitOut, String> {
@@ -2531,7 +2620,8 @@ mod tests {
     /// of these never returned. Since v0.26.38 (upstream's own fix) a
     /// single-quoted query is a `query_expression`, as a double-quoted one
     /// always was, with no reference, and the unterminated forms parse with an
-    /// error (deferred: the wasm extractor reads them).
+    /// error (read from the UTF-16 tree, policy `All`; they deferred to the
+    /// wasm extractor before).
     #[test]
     fn query_execute_with_no_double_quote_after_it_returns() {
         let component = |body: &str| format!("component {{\n\tfunction list() {{\n{body}\n\t}}\n}}\n");
@@ -2553,8 +2643,8 @@ mod tests {
             ("svc.cfc", component("\t\treturn queryExecute( \"SELECT 1 );")),
             ("page.cfm#cfscript", "\n\tqueryExecute( \"x\n".to_string()),
         ] {
-            let err = run(name, &text, "cfscript").err().unwrap_or_else(|| panic!("{name}: parsed clean"));
-            assert!(err.starts_with("defer:"), "{name}: {err}");
+            assert!(utf8_tree_has_error(&text, "cfscript"), "{name}: parsed clean");
+            run(name, &text, "cfscript").unwrap_or_else(|e| panic!("{name}: {e}"));
         }
     }
 
@@ -2563,7 +2653,8 @@ mod tests {
     /// for these tags, and the native runtime's assertion (`symbol <
     /// self->token_count`) ended the process. The patched cfquery scanner
     /// refuses them: each body returns, with a parse error where the wasm
-    /// grammar has one (TAGS in __tests__/cfml-query-scanner.test.ts).
+    /// grammar has one (TAGS in __tests__/cfml-query-scanner.test.ts), and is
+    /// read from its UTF-16 tree (policy `All`; such a body deferred before).
     #[test]
     fn cfquery_bodies_holding_cfml_tags_return() {
         let tags = [
@@ -2579,13 +2670,10 @@ mod tests {
         ];
         for tag in tags {
             let body = format!("\n\tSELECT a FROM t WHERE id = #getId()#\n\t{tag}\n");
-            let err = run("page.cfm", &body, "cfquery").err().unwrap_or_else(|| panic!("{tag}: parsed clean"));
-            assert!(err.starts_with("defer:"), "{tag}: {err}");
+            assert!(utf8_tree_has_error(&body, "cfquery"), "{tag}: parsed clean");
+            run("page.cfm", &body, "cfquery").unwrap_or_else(|e| panic!("{tag}: {e}"));
             for text in [format!("SELECT a {tag}"), format!("SELECT a {tag}\r\n"), tag.to_string()] {
-                match run("q.sql", &text, "cfquery") {
-                    Ok(_) => {}
-                    Err(e) => assert!(e.starts_with("defer:"), "{text}: {e}"),
-                }
+                run("q.sql", &text, "cfquery").unwrap_or_else(|e| panic!("{text}: {e}"));
             }
         }
         // The verifier's shapes: a nested or commented-out <cfquery> inside a
@@ -2597,10 +2685,7 @@ mod tests {
             "\n  SELECT 1 -- <cfquery\n",
             "\n  SELECT \"<cfquery>\"\n",
         ] {
-            match run("e.cfm", text, "cfquery") {
-                Ok(_) => {}
-                Err(e) => assert!(e.starts_with("defer:"), "{text}: {e}"),
-            }
+            run("e.cfm", text, "cfquery").unwrap_or_else(|e| panic!("{text}: {e}"));
         }
     }
 
@@ -2629,8 +2714,9 @@ mod tests {
         // The wasm parses UTF-16 and tree-sitter weighs error recovery in bytes, so a tree with
         // an error can recover differently from a UTF-8 parse of a non-ASCII text: on 0.26.46
         // the `<cfelse\u{202F}>` case does (U+202F is three bytes in UTF-8, one unit in UTF-16),
-        // and the kernel defers it, an error tree either way. Every case is checked on the
-        // wasm's own input, UTF-16, and every other one on the UTF-8 the kernel parses as well.
+        // an error tree either way, and the kernel reads its UTF-16 tree, the wasm's (policy
+        // `All`). Every case is checked on the wasm's own input, UTF-16, and every other one on
+        // the UTF-8 as well.
         let recovers_by_encoding = "SELECT a <cfif x>b<cfelse\u{202F}>c</cfif>";
         for (language, text, wasm) in cases {
             let mut parser = Parser::new();

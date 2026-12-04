@@ -2328,6 +2328,235 @@ repositories of the languages landed before; 0 differences. The full suite:
 1,031 files passed and 2 skipped, 13,808 tests passed, 0 failed. Speed was not
 measured on Linux.
 
+## CFScript and CFQuery (policy `All`)
+
+`cfscript` and `cfquery` are the script and query parts of a ColdFusion
+file: the CFML extractor (`cfml-extractor.ts`) reads the tag markup itself and
+hands a grammar a bare-script file whole, each `<cfscript>` body and the tag
+expressions as `cfscript`, and each `<cfquery>` body as `cfquery`; one walker,
+`cfscript.rs`, reads both (cfquery as a dialect that maps only calls and
+instantiations). Both scanners answer their character questions (`iswspace`,
+`iswalpha`, `iswalnum`, `towlower`, `towupper`; nothing else of the C library)
+from tables taken from the wasm runtime (`cg_wctype.h`, compiled into
+`cg_cfscript_scanner.c` and `cg_cfquery_scanner.c`), and the shipped
+`tree-sitter-cfquery.wasm` is built from the same patched scanner the kernel
+compiles, so the UTF-16 tree is the reference's on every text. A part with an
+error is common here: the CFML extractor cuts script out of markup, CFML is
+older than the grammar, and the part a broken template makes is broken too.
+
+Neither language has a branch of `tree-sitter.ts` that tests `hasError`; the
+CFML extractor's answers to a broken template (`closeUnclosedScriptBlocks`,
+an overrun body, a `cf_script_content` under an `ERROR`) decide which parts
+there are, on both arms alike, before either extractor is called. The work was
+the walker read against `languages/cfscript.ts`, `languages/cfquery.ts` and
+every path of `tree-sitter.ts` a part reaches, function by function, with the
+grammars' node kinds checked against every kind those paths test: of the
+inheritance clauses only `component_attribute` exists, of the decorator kinds
+only `decorator`, and no kind the generic paths name for another language
+(`class_heritage`, `macro_invocation`, `impl_item`, `navigation_suffix`,
+`class_body`, the C declarators) is a symbol of either grammar. Two
+differences came out of the reading; the sweeps found none.
+
+| Shape (in a tree with an error) | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse | warns `parse produced no symbols (tree has errors)`; every node but the file is a symbol, an import too. A cfquery part never makes one, so every broken query part carries the warning, which the CFML extractor turns into the file's `partial_parse` warning | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| decorators error recovery leaves before a declaration (`@a @b.c function f() {}` in an `ERROR`) | `extractDecoratorsFor` walks back over the previous named siblings while they are decorators, nearest first, after the declaration's own | `extractDecoratorsFor` | deferred the part (`cfscript shape outside the ported surface`) | the run of decorators before each child carried by the child scan, as the comment run is (no walk back per declaration) |
+| an `ERROR` child of the script, a component body, a function body, a query | recursed into like any node: calls, includes, functions and components inside it are read | `dispatchNode`, `visitFunctionBody` | the same | none |
+| a function, a method, a component member or a property named by a zero-width MISSING node | `createNode` returns null for an empty name, and a function's body is not walked | `createNode`, `extractFunction`, `extractProperty` | the same | none |
+| a declarator without a name or without a value, a function value that never closes | `name` and `value` read through `childForFieldName`; an empty name mints nothing, the initializer is still walked; an empty initializer has no signature | `extractVariable` (TS/JS branch) | `Option`s, the same; `init_signature` | none |
+| imports and includes with nothing to import (`import ;`, `import com.foo.;`, `include ;`, `include template=;`, `cfinclude( template = )`) | the hook returns null for an empty or non-literal module name, and `extractImport` returns | `extractImport`, cfscript hook | the same | none |
+| `createObject` with a missing argument, key or type, in any case | the arguments as written (`type` undefined against null), ASCII-folded keys, `COMPONENT_PATH` | `cfmlCreatedComponent` | the same | none |
+| a member call with a MISSING property, a broken scope chain, a construction without a constructor | `property ?? field ??` the second named child; the scope pattern with ASCII `/i` and `\w`; `new` with no constructor names its first named child | `extractCall`, `extractInstantiation` | the same | none |
+| component attributes without a value, `extends`/`implements` in any case | the first identifier and the first other named child, ASCII-folded label, quotes and JavaScript's spaces trimmed | `extractInheritance` | the same | none |
+| object literals with broken members, a key that is `<anonymous>` or empty | `extractObjectLiteralFunctions` with the key as the name: `<anonymous>` walks the body with no node, an empty name mints nothing and walks nothing | `extractVariable`, `extractObjectLiteralFunctions` | the same | none |
+| CFML tags, unterminated strings and comments in a script part | `ERROR` nodes and loose tokens, walked as above | — | — | none |
+| a character outside ASCII in a broken part | positions in UTF-16 columns | — | read through the translated offsets | none |
+| U+FEFF and U+0085 in an include, a receiver, a callee in parentheses, an attribute | JavaScript's `\s` and `trim()` | cfscript.ts, `extractCall` | `is_js_space`, `js_trim` | none |
+
+Reading found no difference on clean trees: every pattern the reference
+applies was already ported by its full character classes (`COMPONENT_PATH`'s
+ASCII `\w` and `$`/`-`, the scope-prefixed receiver's ASCII `/i`, the
+parenthesized callee with JavaScript's `\s`, `/^styled\b/` and the Vue signal
+with an ASCII `\b`), no hash container's order reaches the output (the one
+`HashSet` the walker iterates, the later-export names, is only read by key;
+`looks_like_vue_store_file` counts distinct matches), and the names compared
+lowercased (`template`, `cfinclude`, `createobject`, `type`, `component`,
+`extends`, `implements`) hold no letter whose lowercase is ASCII from outside
+ASCII but `k` (U+212A KELVIN SIGN), which none of them has, so no result here
+depends on the runtime's case tables. The walker's carried parents and comment
+and decorator runs are exact on a tree with an error: tree-sitter answers
+`parent` and `previousNamedSibling` from the parent's children in order (the
+same 0.25.10 runtime on both sides), which is the order the child scan reads,
+and a zero-width MISSING child is a named child to both; the debug build
+checks every carried comment run against the tree's own walk on broken texts
+too.
+
+Shapes left deferring: none. No CFScript or CFQuery part defers for a parse
+error.
+
+Reference bugs met and kept: none new (the checklist's quirk list stands; its
+fourth architecture decision, deferring a decorator before a declaration, is
+replaced by the walk back above).
+
+### Results for CFScript and CFQuery
+
+All measured on the build of this change (macOS, Apple silicon). A CFML file
+is compared two ways: on the engine's own path (`extractFromSource`, kernel
+routed against `CODEGRAPH_KERNEL=0`, as `scripts/kernel-parity.mjs` does for
+`.cfc` / `.cfm` / `.cfs`), and part by part (every part the engine handed the
+kernel, the kernel on that part against `TreeSitterExtractor` on the same
+part), which is where a difference can be read.
+
+**Parity, real code** (files on the engine path; parts read from a clean tree
+/ from a tree with an error): fw1 311 files (286 parts: 283 / 3),
+coldbox-platform 672 (710: 708 / 2), commandbox 416 (480: 479 / 1), ContentBox
+727 (725: 723 / 2), farcrycore 730 (863 cfscript: 858 / 4, 772 cfquery: 730 /
+3, a few repeated), MasaCMS 915 (1,059 cfscript: 1,049 / 6, 1,965 cfquery:
+1,795 distinct, all clean), all of Lucee 4,656 (4,733 cfscript: 4,694 / 39,
+131 cfquery: 109 distinct, clean), Preside-CMS 1,802 (2,496 distinct parts: 2,495 / 1),
+cfwheels 2,372 (2,457: 2,444 / 13), TestBox 193 (211, clean) and qb 156 (156,
+clean): 12,950 files, 0 differences, 0 parts deferred, 0 kernel failures, on
+the engine path and part by part. The previous build deferred exactly the 77
+parts with an error (74 cfscript, 3 cfquery; 0 to 39 per repository), so
+every one of them is now read natively, MasaCMS's `theme.zip.cfm` among them.
+
+**Parity, damaged and scrambled code** (the eleven repositories): on the
+engine path, `--damage 3` with seeds 101 and 202, 77,700 damaged files, and
+`--scramble 5` with seeds 303 and 404, 129,500 scrambled files (each run also
+compares the 12,950 files as written); part by part, one damaged and three
+scrambled copies of every part with seeds 505 and 606, 169,133 texts, 106,501
+of them on a tree with an error, and the hand-built parts of the adversarial
+profile with twenty damaged and twenty scrambled copies each, 1,707 texts; 0
+differences, 0 parts deferred, 0 kernel failures, 0 timeouts, no hang.
+Random-token and hand-built parts with the CFML tokens no clean part holds
+(`#`, `<cf…>` and `</cf…>` tags, `@`, `$`, `?.`, U+FEFF, U+0085, characters
+outside ASCII at every position class), 41,234 cfscript texts (40,889 with an
+error) and 40,429 cfquery texts (39,405) over two seeds: every tree equal to
+the wasm tree, 0 differences, 0 failures, 0 deferrals. The crash check (the
+walker fed cut and damaged fw1, qb and farcrycore files as cfscript and
+cfquery, and Python and JavaScript files): 8,667 cases, 0 crashes, 0 errors
+that were neither `defer:` nor `timeout:` (8 `defer:`, the fuzzer's
+20,000-deep brackets, which the stack guard hands to the reference).
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build, in
+the default environment and with `CODEGRAPH_KERNEL=0`, on one repository per
+kernel language, the eleven CFML repositories above and the test fixtures: 38
+of 38 graphs identical each way. The every-language sweep over one repository
+per language: per language the same counts, deferrals and differences as the
+previous build (its CFScript row reads a `.cfc` whole and differs on both
+alike).
+
+**Which parse comes first:** UTF-8 first for both, by the rule above. On the
+parts of the eleven repositories (the kernel's own time, minimum of nine
+passes, the modes in turn), a clean part costs 0.1 to 1.8% more under UTF-16
+only and a part in error 40 to 46% less, but fewer than 1% of parts have an
+error, so most repositories get slower: cfwheels 1,537 → 1,563 ms, Preside-CMS
+762 → 769, Lucee (39 parts in error, 22.3 → 13.3 ms) 994 → 994, commandbox
+210 → 201, farcrycore's 733 query parts 24.4 → 24.5.
+
+**Speed** (whole-folder extraction on the engine's path, medians of five
+interleaved rounds; this build's kernel arm / the reference / the previous
+build's kernel arm, which deferred every part with an error; ms; load average
+about 5 from other tasks): Lucee 1,285 / 2,094 / 1,307 (1.63× the reference),
+cfwheels 1,639 / 2,991 / 1,651 (1.83×), farcrycore 1,009 / 1,260 / 1,021
+(1.25×), commandbox 228 / 392 / 234, qb 189 / 338 / 190, TestBox 115 / 194 /
+116, node counts equal on the three arms. MasaCMS 3,348 / 4,224 / 5,635: 1.26×
+the reference where the previous build was 0.75×, because its
+`core/templates/theme.zip.cfm` (a 1.7 MB zip archive with a `.cfm` name, read
+as one bare script of 3.1 MB once decoded) is now read natively: the kernel
+takes 1,903 ms on it under UTF-8 first and 1,900 ms under UTF-16 only, the
+reference 2,314 ms, the same 422 references, where the previous build parsed
+it natively for about 2 s, deferred, and the reference parsed it again.
+Without that file: 1,452 / 1,904 / 1,468 ms (1.31×).
+
+**Large broken parts** (three local errors each: a declaration without a
+value and an operator without an operand, `#f( 1 + )#` in a query; best of
+seven, the reference's best of three; 0.3 / 1.2 / 3.9 MB, UTF-8 first): a
+component of methods 63 / 250 / 810 ms against 83 / 312 / 1,017 for the
+reference, a script 71 / 284 / 914 against 104 / 401 / 1,313, a query body
+69 / 295 / 952 against 81 / 332 / 1,072: linear in the size (3.2 to 4.3 times
+the time for 3.25 and 4 times the size), as the reference's. Under UTF-16 only
+39 / 157 / 509, 46 / 185 / 589 and 41 / 169 / 555 ms. Errors whose recovery
+reaches over the rest of the text (a parenthesis or a `#…#` left open three
+times in the same texts) cost both arms more than their size: the reference
+takes 4.0 s on the 3.9 MB component and runs past its parse budget on the 3.9
+MB script, as the kernel does; on the query body (an open `#getX( #`) the
+kernel takes 749 / 2,999 ms at 0.3 / 1.2 MB against the reference's 432 /
+1,733 under UTF-8 first, whose UTF-8 parse holds a version without an error to
+its end and is made for nothing, and 382 / 1,519 ms under UTF-16 only.
+Clean parts: 38 / 152 / 495 ms (methods), 45 / 181 / 584 (script), 40 / 168 /
+547 (query), about twice the reference's speed.
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): the change to the CFScript walker (the parse warning for a
+tree with an error and no symbol; the run of decorators before a declaration,
+carried by the child scan) with every caller of the decorator lookup, the
+choice of the first parse, and the parity tests that used to pin a deferral
+and now pin parity on the same inputs. The review raised no finding.
+
+The reviewer's own build and repositories the runs above did not use, macOS. A
+CFML file is read in parts, so each text is a whole file read through the CFML
+extractor with the kernel routed and with the reference alone, and the parts
+the kernel read, deferred or failed are counted. 538 hand-built files (793
+parts, all read natively): 0 differences. Four script-based repositories
+(quick, cfdocs, DocBox, cbwire) with damage, two seeds: 8,136 texts, 7,681
+parts, 0 deferred, 0 differences; scrambled on the engine path (`--scramble
+8`, two seeds): 7,353 files each, 0 differences. Those four hold no
+`<cfquery>` tag, so three tag-based repositories were added (BlogCFC5, mxunit,
+Mach-II): with damage, two seeds, 9,691 texts, 17,281 parts read natively
+(3,415 of them query bodies), 0 deferred, 0 differences; BlogCFC5 and mxunit
+scrambled and damaged on the engine path, two seeds: 4,499 files each, 0
+differences. Whole-project graphs against the previous build, one repository
+per language and the first four above: 30 of 30 identical.
+
+The change was then put on the stack by the reviewer (the shared test file,
+the changelog and the document merged keeping every language, this change's
+section of the test file under the next letter; the walker, its fixtures and
+its parity test are the reviewed commit's, byte for byte). This change was
+checked as the second of three changes stacked on main in the order they land
+(Rust, CFScript and CFQuery, the TypeScript and JavaScript family): each layer
+on its own tree, and the whole on the head of the stack. The regression gate,
+the sweeps against the reference, the speeds and, on Windows, the kernel's
+build and its own tests were measured on the stack as first built. After them
+its head changed in test files only: the two test corrections the reviews of
+the Rust change and of the TypeScript and JavaScript change name, and #3619 on
+main (the query pool's test file, which this stack's full Windows run had
+shown failing there when run on its own). No source file differs, so those
+measurements stand; on the commits that land, each layer's own tree was run
+again on macOS and every suite on the three platforms. On this change's own
+tree, macOS: the build and the kernel build are clean; `cargo test --release`
+99 passed; the kernel suites 32 files, 907 tests passed. On the head of the
+stack, macOS: the regression gate (`npm run gate`) PASS (174 projects, 171
+growth cases, `expected.json` unchanged); the full suite 1,031 files passed
+and 2 skipped, 13,818 tests passed, 0 failed. CFScript and CFQuery there,
+whole files read through the CFML extractor with the kernel routed and with
+the reference alone: the reviewer's 538 hand-built files (793 parts, all read
+natively), 0 differences; DocBox, cbwire, quick and BlogCFC5 with damage,
+2,821 texts, 3,640 parts read natively (731 of them query bodies), none
+deferred, 0 differences; `kernel-parity.mjs --damage 1 --scramble 4` on the
+engine path over the same four, 5,646 files, no kernel call deferred, 0
+differences.
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+966 tests passed; the error-tree test file and the languages' own test files
+87 files, 1,194 tests passed. CFScript and CFQuery, whole files against the
+reference: the 538 hand-built files, and DocBox, cbwire, quick and BlogCFC5
+with damage (2,821 texts, 3,640 parts read natively); none deferred, 0
+differences. `kernel-parity.mjs --damage 1 --scramble 4` on the engine path
+gives macOS's counts line for line on all four repositories. The full suite:
+1,028 files passed and 5 skipped, 13,719 tests passed, 0 failed;
+`query-pool.test.ts` on its own, three runs, 51 of 51 tests each.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+966 tests passed; the error-tree and function-pointer test files 452 tests
+passed. `kernel-parity.mjs --damage 1 --scramble 4` on the engine path with
+one seed gives macOS's counts line for line on DocBox, cbwire, quick and
+BlogCFC5, and on the 23 repositories of the languages landed before; 0
+differences. The full suite: 1,031 files passed and 2 skipped, 13,808 tests
+passed, 0 failed. Speed was not measured on Linux.
+
 ## The recipe: moving one more language off `Defer`
 
 1. **Read the reference with one question**: what does each step do when a

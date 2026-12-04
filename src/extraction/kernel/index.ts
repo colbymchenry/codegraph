@@ -261,13 +261,19 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // the reference's speed on ten of eleven repositories (fw1 1.84x,
   // coldbox-platform 1.82x, Lucee 1.65x, ContentBox 1.58x, farcrycore 1.23x,
   // commandbox 1.73x, Preside-CMS 1.74x, cfwheels 1.88x, TestBox 1.89x, qb
-  // 1.85x), but 0.76x on MasaCMS (1.31x without the file below). A part
-  // with a parse error still pays a native parse before the wasm one until
-  // the kernel reads CFScript and CFQuery trees with errors itself
-  // (docs/design/kernel-error-trees.md). That is what MasaCMS pays for: its
-  // `core/templates/theme.zip.cfm`, a 1.5 MB zip archive with a .cfm name,
-  // is read as one bare script, parsed natively for about 2 s, defers, and
-  // is parsed again by the wasm grammar.
+  // 1.85x), but 0.76x on MasaCMS (1.31x without the file below), because a
+  // part with a parse error paid a native parse before the wasm one: its
+  // `core/templates/theme.zip.cfm`, a 1.5 MB zip archive with a .cfm name, is
+  // read as one bare script, was parsed natively for about 2 s, deferred, and
+  // was parsed again by the wasm grammar. Since 2026-12-03 the kernel reads
+  // a CFScript or CFQuery part with a parse error itself (policy All: both
+  // scanners answer from the wasm runtime's tables, so its UTF-16 tree is the
+  // reference's), at parity in emission order on the part and on the engine
+  // path (docs/design/kernel-error-trees.md): no part defers for a parse
+  // error, so any deferral is a walker-bug signal. Measured after the change
+  // (2026-12-03, macOS, medians of five interleaved rounds): MasaCMS 1.26x the
+  // reference (the zip read natively in 1.9 s, the reference 2.3 s), Lucee
+  // 1.63x, cfwheels 1.83x, farcrycore 1.25x.
   'cfscript',
   'cfquery',
 ]);
