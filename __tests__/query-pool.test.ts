@@ -130,8 +130,10 @@ describe('QueryPool', () => {
     });
     const pool = new QueryPool({ root: '/x', size: 5, createWorker: () => new FakeWorker(behavior) });
     const calls = Promise.all(Array.from({ length: 5 }, (_, i) => pool.run('codegraph_search', { i })));
-    await sleep(40); // let all workers spawn (cold-start cap → a few generations) + dispatch
-    expect(maxActive).toBe(5);
+    // The workers start two at a time, so a few generations of cold starts come
+    // first, each a timer turn that an idle process can take 150 ms to reach on
+    // Windows: wait for all five calls to be in flight at once, the gate still shut.
+    await vi.waitFor(() => expect(maxActive).toBe(5), { timeout: 3000 });
     release();
     const results = await calls;
     expect(results.every((r) => /^r\d+$/.test(r.content[0].text))).toBe(true);
@@ -167,7 +169,12 @@ describe('QueryPool', () => {
     expect(pool.liveWorkers).toBe(4);
     release();
     await calls;
-    await sleep(40);
+    // After idleShrinkMs: the used workers asked to close have exited, and the clean one has started.
+    await vi.waitFor(() => {
+      expect(pool.liveWorkers).toBe(1);
+      expect(workers.slice(0, 4).every((w) => w.exitCode === 0)).toBe(true);
+      expect(pool.ready).toBe(true);
+    }, { timeout: 3000 });
 
     expect(pool.liveWorkers).toBe(1);
     expect(workers).toHaveLength(5); // four used isolates replaced by one clean isolate
@@ -552,19 +559,26 @@ describe('QueryPool', () => {
       let release!: (r: ToolResult) => void;
       const slow = new Promise<ToolResult>((resolve) => { release = resolve; });
       let calls = 0;
-      const pool = new QueryPool({
-        root: '/x', size: 1, softTimeoutMs: 5000, slowCallLogMs: 50, log: (l) => lines.push(l),
-        createWorker: () => new FakeWorker(() => (calls++ === 0 ? { result: ok('quick') } : { wait: slow })),
-      });
-      expect(text(await pool.run('codegraph_search', { query: 'q' }))).toBe('quick');
-      expect(lines).toEqual([]);
-      const pending = pool.run('codegraph_explore', { query: 'q' });
-      await sleep(90);
-      release(ok('slow'));
-      expect(text(await pending)).toBe('slow');
-      expect(lines).toHaveLength(1);
-      expect(lines[0]).toMatch(/^Slow call: codegraph_explore took \d+\.\ds \(waited 0\.\ds for a worker, ran \d+\.\ds\)\.$/);
-      await pool.destroy();
+      // The pool times a call by the wall clock, which moves here only when the
+      // test moves it: a quick call takes no time however late a timer fires (an
+      // idle process on Windows can wake 150 ms late), and the slow one 90 ms.
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        const pool = new QueryPool({
+          root: '/x', size: 1, softTimeoutMs: 5000, slowCallLogMs: 50, log: (l) => lines.push(l),
+          createWorker: () => new FakeWorker(() => (calls++ === 0 ? { result: ok('quick') } : { wait: slow })),
+        });
+        expect(text(await pool.run('codegraph_search', { query: 'q' }))).toBe('quick');
+        expect(lines).toEqual([]);
+        const pending = pool.run('codegraph_explore', { query: 'q' });
+        vi.advanceTimersByTime(90);
+        release(ok('slow'));
+        expect(text(await pending)).toBe('slow');
+        expect(lines).toEqual(['Slow call: codegraph_explore took 0.1s (waited 0.0s for a worker, ran 0.1s).']);
+        await pool.destroy();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('never puts a call\'s arguments in the log: a query can be the user\'s code', async () => {
@@ -587,6 +601,8 @@ describe('QueryPool', () => {
         root: '/x', size: 1, softTimeoutMs: 80, log: (l) => lines.push(l),
         createWorker: () => (made++ === 0 ? new FakeWorker(() => ({ crash: true })) : new FakeWorker(() => ({ hang: true }), null)),
       });
+      // A warm worker takes the call at once, so its crash is due before the backstop however late timers fire.
+      await vi.waitFor(() => expect(pool.ready).toBe(true));
       const res = await pool.run('codegraph_explore', { query: 'q' });
       expect(text(res)).toMatch(/waited \d+s in the queue/);
       expect(lines[0]).toMatch(/in the queue: no worker was free/);

@@ -75,17 +75,17 @@ pub fn policy_for(language: &str) -> Policy {
         return p;
     }
     match language {
-        "typescript" => Policy::Defer, // scanner asks the platform; walker not yet at parity on error trees
-        "tsx" => Policy::Defer,        // scanner asks the platform; walker not yet at parity on error trees
-        "javascript" => Policy::Defer, // scanner asks the platform; walker not yet at parity on error trees
-        "jsx" => Policy::Defer,        // scanner asks the platform; walker not yet at parity on error trees
-        "arkts" => Policy::Defer,      // scanner asks the platform; walker not yet at parity on error trees
+        "typescript" => Policy::Ascii, // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
+        "tsx" => Policy::Ascii,        // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
+        "javascript" => Policy::Ascii, // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
+        "jsx" => Policy::Ascii,        // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
+        "arkts" => Policy::Ascii,      // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
         "java" => Policy::All,         // no scanner; walker at parity on error trees
         "python" => Policy::All,       // no platform calls; walker at parity on error trees (this module's first)
         "go" => Policy::All,           // no platform calls; walker at parity on error trees
         "c" => Policy::All,            // no platform calls; walker at parity on error trees
         "cpp" => Policy::Ascii,        // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
-        "rust" => Policy::Defer,       // scanner asks the platform; walker not yet at parity on error trees
+        "rust" => Policy::Ascii,       // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
         "csharp" => Policy::Defer,     // scanner asks the platform; walker not yet at parity on error trees
         "ruby" => Policy::Defer,       // scanner asks the platform; walker not yet at parity on error trees
         "php" => Policy::Defer,        // scanner asks the platform; walker not yet at parity on error trees
@@ -104,8 +104,8 @@ pub fn policy_for(language: &str) -> Policy {
         "objc" => Policy::All,         // no platform calls; walker at parity on error trees
         "pascal" => Policy::All,       // no scanner; walker at parity on error trees
         "cobol" => Policy::All,        // wasm's tables; walker at parity on error trees
-        "cfscript" => Policy::Defer,   // wasm's tables (All possible); walker not yet at parity on error trees
-        "cfquery" => Policy::Defer,    // wasm's tables (All possible); walker not yet at parity on error trees
+        "cfscript" => Policy::All,     // wasm's tables; walker at parity on error trees
+        "cfquery" => Policy::All,      // wasm's tables; walker at parity on error trees
         _ => Policy::Defer,
     }
 }
@@ -148,6 +148,11 @@ pub fn first_parse_for(language: &str) -> FirstParse {
         "pascal" => FirstParse::Utf16, // mORMot2's clean files 382 → 384 ms; its 218 broken ones 3,088 → 2,152 ms (DWScript, 84% broken, 1,776 → 1,356)
         // Solidity, Nix, COBOL and Erlang moved to `All` beside this change and are not
         // measured yet: UTF-8 first, like every language on another policy.
+        // CFScript and CFQuery (the parts of CFML files, eleven repositories): a clean part costs
+        // 0.1 to 1.8% more under UTF-16 only and a part in error 40 to 46% less, but under 1% of
+        // parts have an error, so most repositories get slower (cfwheels 1,537 → 1,563 ms; Lucee's
+        // 39 parts in error 22.3 → 13.3 ms, the repository 994 → 994): UTF-8 first.
+        "cfscript" | "cfquery" => FirstParse::Utf8,
         _ => FirstParse::Utf8,
     }
 }

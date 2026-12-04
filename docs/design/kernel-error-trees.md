@@ -2129,6 +2129,720 @@ Python, Java, Go, C, C++ and Pascal, three of Objective-C). The full suite:
 1,030 files passed and 2 skipped, 13,662 tests passed, 0 failed. Speed was not
 measured on Linux.
 
+## Rust (policy `Ascii`)
+
+tree-sitter-rust's scanner asks the platform about characters, so its UTF-16
+tree is the reference's only for an all-ASCII text: `rust` is on `Ascii`, the
+second language after C++. A Rust file with a parse error and a character
+outside ASCII still defers, with the ordinary `defer:` message; every other
+Rust file is read natively. Rust has no branch of its own that tests
+`hasError`: the work was the walker (`rustlang.rs`) read against
+`languages/rust.ts`, `languages/rust-macro-calls.ts` (token by token: the
+reading of an expression macro's flat token tree, which a broken file is
+where to find unclosed groups, stray tokens and MISSING delimiters in) and
+every path of `tree-sitter.ts`, `function-ref.ts` and
+`tree-sitter-helpers.ts` a Rust node reaches, function by function. Three of
+the differences it found were on clean trees, there before the walker read
+trees with errors (marked *clean* below). Every one is pinned in
+`kernel-error-tree-parity.test.ts`.
+
+| Shape | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse | warns `parse produced no symbols (tree has errors)`; every node but the file is a symbol, an import too | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| an `impl` of a zero-width MISSING type (`impl { fn m(&self) {} }`) | `getReceiverType` gives `''`, which is falsy: no receiver, so a function (or, in a trait, a method qualified by the stack) | `extractFunction`, `extractMethod` | `Some("")`: a method qualified `::m` | the walker split into `extract_function` / `extract_method` as the reference has them, an empty receiver no receiver |
+| a function written in a body with an empty name (`fn () { … }`) | `nestedName && nestedName !== '<anonymous>'` is false: walked as any node, its calls the enclosing function's | `visitFunctionBody` | called the extractor, which made no node and walked nothing | an empty name is no name |
+| a function with no name at all inside a trait or with a receiver | `extractMethod` makes a method named `<anonymous>`; `extractFunction` makes none and walks the body | `extractMethod`, `extractFunction` | skipped both | the reference's two paths (the grammar's `name` is required, so a MISSING node keeps it present: kept as the reference's text) |
+| the value block of a `let X = { … };` at file level (or of a `const X = { … };`, which has no type) | the value-reference scope takes in its node's next named sibling when it is a `block`, and a variable's scope node is its identifier | `flushValueRefs` | the scope node alone (*clean*: the grammar takes a `let` at file level) | the sibling, walked first |
+| a path value whose last segment is a raw identifier with a capital (`run(m::r#Foo)`) | `/^(?:r#)?[a-z_]/`, which `r#Foo` passes (`r` is a lowercase letter) | `normalizeSpecial`, `captureValue` (rust-macro-calls.ts) | stripped the `r#` first and refused `Foo` (*clean*) | the pattern as written: the first character in `[a-z_]` |
+| a return type or a `use` path with an extra colon (`-> a:::B`, `use a:::self`) | `split('::').pop()`, left to right: `:B`, `:self` | `extractRustReturnType`, `emitRustUseBindingRefs` | `rsplit("::")`, from the right: `B`, `self` | `split("::").last()` |
+| U+FEFF or U+0085 in a chained call's inner callee (`Foo/*\u0085*/::new().bar()`: *clean*, in a comment; between tokens either character is an error to tree-sitter-rust, so such a text defers), a Tauri attribute's path | `.replace(/\s+/g, '')`, `.replace(/\s/g, '')`: JavaScript's `\s`, U+FEFF yes, U+0085 no | `extractCall`, `extractDecoratorsFor` | `char::is_whitespace`, the reverse for both | `is_js_space` |
+| the same characters at the edge of an import's statement, a `use` path, a type name, a return type, an assignment's right side, a macro's path segment | JavaScript's `trim()` | `extractImport`, `emitRustUseBindingRefs`, `extractInstantiation`, `extractRustReturnType`, `captureFnRefCandidates`, `rustMacroArgRefs` | Rust's `trim` | `js_trim` (no text reaches it today: a node's text starts and ends on a token) |
+| a supertrait bound whose type is a zero-width MISSING node (`trait T: for<'a> {}`, `trait T: +< asfor<'a> + {}`; found by the review) | `if (typeName && posNode)`: an empty name is falsy, no reference | `extractInheritance` | an `extends` reference named `''` | no reference for an empty name, for all three bound kinds (a `generic_type` bound with a MISSING type was not found in 200,000 random bound texts) |
+| an assignment without a `left` field; an enum variant without a `name` field | `left ?? lhs ?? target ??` the first of two named children; each identifier-like child, else the variant's own text | `captureFnRefCandidates`, `extractEnumMembers` | the field only | the fallbacks (the grammar requires both fields: not reachable today) |
+| `isAsync`, a literal receiver, `isInsideClassLikeNode`, a value-read target's parent | a direct `async` child; `nil_literal` in the list; `enum_member` class-like; `union:` no target scope | `rustExtractor.isAsync`, `extractCall`, `createNode`, `captureValueRefScope` | `false` always; without `nil_literal`; without `enum_member`; with `union` | the reference's text (none reachable: the grammar nests `async` in `function_modifiers`, has no `nil_literal`, never pushes a member, and no variable is made inside a union) |
+| an `ERROR` child of the file, of a block, of an impl's or a trait's body | recursed into like any node | `dispatchNode`, `visitFunctionBody` | the same | none |
+| an expression macro whose token tree never closes, holds a stray token, an empty argument or a MISSING delimiter | read by its children whatever they are, the first and the last left out as delimiters | `rustMacroArgRefs` and its scan | the same, token by token | none |
+| a declared macro (`macro_rules!`) with a broken rule | `declaresCodeArguments` over every child of every rule | `rustDeclaredExpressionMacros` | the same | none |
+| a struct literal's anonymous class body (`findAnonymousClassBody`) | a `class_body` or `declaration_list` child of a `struct_expression` | `dispatchNode`, `visitFunctionBody` | not looked for | none: the grammar's `struct_expression` holds a name and a `field_initializer_list`, and error recovery puts nothing else there but an `ERROR` |
+| a Rust text with an error and a character outside ASCII | — | — | defers (`Ascii`) | none |
+
+Shapes left deferring: a Rust file with a parse error and a character
+outside ASCII (policy).
+
+Reference bugs met and kept: none new. `isAsync` is dead code (the walker
+keeps the reference's reading of it), and a type alias still references
+nothing (the shared code reads a `value` field, Rust's is `type`), as listed
+at the top of `rustlang.rs`.
+
+### Results for Rust
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Where the errors are.** Clean Rust parses clean: ripgrep (105 files),
+tokio (816) and actix-web (329) have no file whose tree has an error, and
+diesel has 4 of 984. The files with errors are generated code and test
+inputs: wasm-bindgen 1,595 of 2,462 (web-sys's generated bindings declare
+foreign types, `pub type AbortController;` in an `extern` block, newer syntax
+than the grammar's), rust-analyzer 282 of 1,518 (its parser's test data, with
+deliberate errors), and the Rust compiler's `tests/ui` (parser, macros,
+async-await) 708 of 1,932. Of those 2,589 files 2,523 are all ASCII and now
+read natively (97%); 66 still defer by policy (wasm-bindgen 18,
+rust-analyzer 15, the compiler's tests 33).
+
+**Parity, real code** (`kernel-parity.mjs --lang rust`, then the
+emission-order check over the same files): ripgrep 105 files (0 read from a
+tree with an error), tokio 816 (0), diesel 984 (4), rust-analyzer 1,518
+(267, 15 deferred), wasm-bindgen 2,462 (1,577, 18 deferred), actix-web 329
+(0), the compiler's `tests/ui` 1,932 (675, 33 deferred); every deferral a
+file with a parse error and a character outside ASCII. 0 differences and 0
+kernel failures in the emission-order check. `kernel-parity.mjs` reports one
+file of the compiler's tests, `parser/survive-peano-lesson-queue.rs`, a
+clean tree with an expression nested 1,800 calls deep: the reference's
+JavaScript stack overflows on it (`Maximum call stack size exceeded`) and
+the kernel reads it whole, on the previous build as on this one.
+
+**Parity, damaged and scrambled code** (the seven corpora, 8,147 files):
+`--damage 3` with seeds 101 and 202, 48,882 damaged texts (65,176 compares
+with the files as written), 28,731 read from a tree with an error, 6,470
+deferred by policy (and 3 whose text the store keeps as a stand-in, which
+both builds hand to the reference); `--scramble 10` with seeds 303 and 404, 162,940 scrambled
+texts, 90,975 read from a tree with an error, 76,854 deferred by policy; 0
+differences, 0 kernel failures, 0 timeouts, no hang, but for damaged copies
+of the file above on which the reference's stack overflows (one copy with
+seed 101, two with seed 202). Random-token and hand-built texts (the
+characters JavaScript and Rust disagree on, raw identifiers, broken token
+trees, `macro_rules!`, route macros, missing receivers and names), 62,193
+over two seeds: every tree read through the policy equal to the wasm tree,
+0 differences, 0 failures, 0 deferrals outside the policy. The crash check
+(the Rust walker fed cut and damaged Rust, Go and C++ files through
+`extractFile`): 7,893 cases, 0 crashes, 0 errors that were neither `defer:`
+nor `timeout:`.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build, both
+parsers, on one repository per kernel language, four CFML repositories and
+the test fixtures: 31 of 31 graphs identical each way; with the kernel, the
+seven Rust repositories above: 7 of 7 identical (the kernel now reads what
+it deferred, and reads it as the reference does). The every-language sweep
+over one repository per language: the same counts, deferrals and
+differences per language as the previous build (its CFScript row differs on
+both alike, as noted above).
+
+**Speed** (interleaved medians of seven rounds, whole-folder extraction on
+the engine's path; load average 3 to 12 from other tasks):
+
+- Error files, this build's kernel arm, the reference arm, and the previous
+  build's kernel arm (which deferred every file with an error): wasm-bindgen
+  (1,595 of 2,462 files with an error) 2,000 / 2,859 / 2,830 ms (2,039 against 2,859 in a run of its own); the
+  compiler's `tests/ui` (708 of 1,932) 318 / 641 / 379 ms; rust-analyzer (282
+  of 1,518) 1,641 / 3,308 / 1,770 ms.
+- Clean path against the previous build (`rust` now asks every text whether
+  it is all ASCII before the parse): ripgrep 221.8 → 222.7 ms, tokio 696.2 →
+  695.7 ms (no shared code changed).
+- Large files (best of seven, the kernel's arm against the reference's; three
+  shapes, each clean and broken; all ASCII): functions calling each other,
+  broken with three local errors, 84 / 335 / 1,079 ms at 0.3 / 1.2 / 3.9 MB
+  against 155 / 563 / 1,829 ms; one impl of methods, broken the same way, 74 /
+  294 / 960 against 145 / 526 / 1,700 ms; one function whose body is a single
+  `match` of many arms and ends in an error, 89 / 356 / 1,146 against 135 /
+  525 / 1,730 ms. Linear in the size (3.98 to 4.02 times the time for 4 times
+  the size, 3.22 to 3.27 for 3.25), as the reference's. The clean twins take
+  61 / 244 / 784, 54 / 213 / 691 and 57 / 228 / 730 ms: a broken file costs
+  its second, UTF-16 parse.
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): the Rust walker against `languages/rust.ts` and the paths
+of the generic extractor a Rust node reaches (the ladder of node kinds,
+functions and methods, the body walker, value references and their scope,
+static member references, the generic variable fallback), and the lines this
+change touches in the macro reader. One finding, fixed before this was pushed:
+a supertrait bound whose type is a zero-width missing node behind a
+higher-ranked `for<...>` (`trait X: for<'a> m::Y<'a> + for<'b> {}`) made an
+`extends` reference with an empty name, where the reference, which tests the
+name for truthiness, makes none. Three such shapes are pinned. The stack's
+Windows run then found one of this change's own tests failing there: its
+repair of a fixture's text matched a line end, and a CRLF checkout left the
+text broken. The repair no longer depends on line ends, and the test now fails
+by name when a repair matches nothing; the engine was not involved.
+
+The reviewer's own build and repositories the runs above did not use (serde,
+axum, clap, regex, syn, rustfmt: 3,377 files), macOS, on the fixed commit:
+random-token and hand-built texts (484 of them built from the reading) 100,535
+over two seeds, every tree equal to the wasm tree where read; `--damage 3`,
+two seeds, 25,953 texts, 8,361 from a tree with an error; `--scramble 8`, two
+seeds, 27,854 compares on a tree with an error; 0 differences in all three.
+Whole-project graphs against the previous build, one repository per language
+and five of the six above: 31 of 31 identical. The sixth, rustfmt, could not
+be indexed by either build: its import tests sent the resolver's `use` lookup
+into a loop that never ended, which this review run found and #3611 fixed
+first.
+
+The change was then put on main as it stands after #3611 and #3619 by the
+reviewer (the changelog and the document merged; everything else is the
+reviewed commit's, byte for byte). This change was checked as the first of
+three changes stacked on main in the order they land (Rust, CFScript and
+CFQuery, the TypeScript and JavaScript family): each layer on its own tree,
+and the whole on the head of the stack. The regression gate, the sweeps
+against the reference, the speeds and, on Windows, the kernel's build and its
+own tests were measured on the stack as first built. After them its head
+changed in test files only: the two test corrections the reviews of the Rust
+change and of the TypeScript and JavaScript change name, and #3619 on main
+(the query pool's test file, which this stack's full Windows run had shown
+failing there when run on its own). No source file differs, so those
+measurements stand; on the commits that land, each layer's own tree was run
+again on macOS and every suite on the three platforms. On this change's own
+tree, macOS: the build and the kernel build are clean; `cargo test --release`
+99 passed; the kernel suites 32 files, 876 tests passed. On the head of the
+stack, macOS: the regression gate (`npm run gate`) PASS (174 projects, 171
+growth cases, `expected.json` unchanged); the full suite 1,031 files passed
+and 2 skipped, 13,818 tests passed, 0 failed. Rust against the reference
+there, full objects in emission order: 30,258 random-token and hand-built
+texts (the reviewer's 484 among them), every tree equal to the wasm tree where
+read, 0 differences; `kernel-parity.mjs --damage 1 --scramble 4` over axum,
+regex, serde and syn, 3,522 compares, 2,170 of them on a tree with an error, 0
+differences; the same sweep over one repository of each language landed before
+(Python, Java, Go, C, C++, Objective-C, Pascal, Solidity, Nix, COBOL, Erlang),
+0 differences. Speed on macOS, whole folders on the engine's path, the default
+route against the reference (medians of seven interleaved rounds, node counts
+equal): serde 268 → 135 ms, regex 1,013 → 559 ms, syn 551 → 280 ms, axum
+332 → 171 ms, clap 646 → 406 ms (1.59 to 1.98 times the reference's speed).
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+966 tests passed; the error-tree test file and the languages' own test files
+87 files, 1,194 tests passed. Rust against the reference in emission order:
+axum, regex, serde and syn with damage, 3,462 texts, 1,032 from a tree with an
+error, and 30,258 random-token and hand-built texts; 0 differences.
+`kernel-parity.mjs --damage 1 --scramble 4` with one seed gives macOS's counts
+line for line on all four repositories. Speed there, the default route against
+the reference (medians of three passes, arms in turn, twice): serde 316 → 159
+ms, regex 1,221 → 617 ms, syn 718 → 340 ms, axum 419 → 198 ms (1.98 to 2.12
+times). The full suite: 1,028 files passed and 5 skipped, 13,719 tests passed,
+0 failed; `query-pool.test.ts` on its own, three runs, 51 of 51 tests each.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+966 tests passed; the error-tree and function-pointer test files 452 tests
+passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on axum, regex, serde and syn, and on the 23
+repositories of the languages landed before; 0 differences. The full suite:
+1,031 files passed and 2 skipped, 13,808 tests passed, 0 failed. Speed was not
+measured on Linux.
+
+## CFScript and CFQuery (policy `All`)
+
+`cfscript` and `cfquery` are the script and query parts of a ColdFusion
+file: the CFML extractor (`cfml-extractor.ts`) reads the tag markup itself and
+hands a grammar a bare-script file whole, each `<cfscript>` body and the tag
+expressions as `cfscript`, and each `<cfquery>` body as `cfquery`; one walker,
+`cfscript.rs`, reads both (cfquery as a dialect that maps only calls and
+instantiations). Both scanners answer their character questions (`iswspace`,
+`iswalpha`, `iswalnum`, `towlower`, `towupper`; nothing else of the C library)
+from tables taken from the wasm runtime (`cg_wctype.h`, compiled into
+`cg_cfscript_scanner.c` and `cg_cfquery_scanner.c`), and the shipped
+`tree-sitter-cfquery.wasm` is built from the same patched scanner the kernel
+compiles, so the UTF-16 tree is the reference's on every text. A part with an
+error is common here: the CFML extractor cuts script out of markup, CFML is
+older than the grammar, and the part a broken template makes is broken too.
+
+Neither language has a branch of `tree-sitter.ts` that tests `hasError`; the
+CFML extractor's answers to a broken template (`closeUnclosedScriptBlocks`,
+an overrun body, a `cf_script_content` under an `ERROR`) decide which parts
+there are, on both arms alike, before either extractor is called. The work was
+the walker read against `languages/cfscript.ts`, `languages/cfquery.ts` and
+every path of `tree-sitter.ts` a part reaches, function by function, with the
+grammars' node kinds checked against every kind those paths test: of the
+inheritance clauses only `component_attribute` exists, of the decorator kinds
+only `decorator`, and no kind the generic paths name for another language
+(`class_heritage`, `macro_invocation`, `impl_item`, `navigation_suffix`,
+`class_body`, the C declarators) is a symbol of either grammar. Two
+differences came out of the reading; the sweeps found none.
+
+| Shape (in a tree with an error) | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse | warns `parse produced no symbols (tree has errors)`; every node but the file is a symbol, an import too. A cfquery part never makes one, so every broken query part carries the warning, which the CFML extractor turns into the file's `partial_parse` warning | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| decorators error recovery leaves before a declaration (`@a @b.c function f() {}` in an `ERROR`) | `extractDecoratorsFor` walks back over the previous named siblings while they are decorators, nearest first, after the declaration's own | `extractDecoratorsFor` | deferred the part (`cfscript shape outside the ported surface`) | the run of decorators before each child carried by the child scan, as the comment run is (no walk back per declaration) |
+| an `ERROR` child of the script, a component body, a function body, a query | recursed into like any node: calls, includes, functions and components inside it are read | `dispatchNode`, `visitFunctionBody` | the same | none |
+| a function, a method, a component member or a property named by a zero-width MISSING node | `createNode` returns null for an empty name, and a function's body is not walked | `createNode`, `extractFunction`, `extractProperty` | the same | none |
+| a declarator without a name or without a value, a function value that never closes | `name` and `value` read through `childForFieldName`; an empty name mints nothing, the initializer is still walked; an empty initializer has no signature | `extractVariable` (TS/JS branch) | `Option`s, the same; `init_signature` | none |
+| imports and includes with nothing to import (`import ;`, `import com.foo.;`, `include ;`, `include template=;`, `cfinclude( template = )`) | the hook returns null for an empty or non-literal module name, and `extractImport` returns | `extractImport`, cfscript hook | the same | none |
+| `createObject` with a missing argument, key or type, in any case | the arguments as written (`type` undefined against null), ASCII-folded keys, `COMPONENT_PATH` | `cfmlCreatedComponent` | the same | none |
+| a member call with a MISSING property, a broken scope chain, a construction without a constructor | `property ?? field ??` the second named child; the scope pattern with ASCII `/i` and `\w`; `new` with no constructor names its first named child | `extractCall`, `extractInstantiation` | the same | none |
+| component attributes without a value, `extends`/`implements` in any case | the first identifier and the first other named child, ASCII-folded label, quotes and JavaScript's spaces trimmed | `extractInheritance` | the same | none |
+| object literals with broken members, a key that is `<anonymous>` or empty | `extractObjectLiteralFunctions` with the key as the name: `<anonymous>` walks the body with no node, an empty name mints nothing and walks nothing | `extractVariable`, `extractObjectLiteralFunctions` | the same | none |
+| CFML tags, unterminated strings and comments in a script part | `ERROR` nodes and loose tokens, walked as above | — | — | none |
+| a character outside ASCII in a broken part | positions in UTF-16 columns | — | read through the translated offsets | none |
+| U+FEFF and U+0085 in an include, a receiver, a callee in parentheses, an attribute | JavaScript's `\s` and `trim()` | cfscript.ts, `extractCall` | `is_js_space`, `js_trim` | none |
+
+Reading found no difference on clean trees: every pattern the reference
+applies was already ported by its full character classes (`COMPONENT_PATH`'s
+ASCII `\w` and `$`/`-`, the scope-prefixed receiver's ASCII `/i`, the
+parenthesized callee with JavaScript's `\s`, `/^styled\b/` and the Vue signal
+with an ASCII `\b`), no hash container's order reaches the output (the one
+`HashSet` the walker iterates, the later-export names, is only read by key;
+`looks_like_vue_store_file` counts distinct matches), and the names compared
+lowercased (`template`, `cfinclude`, `createobject`, `type`, `component`,
+`extends`, `implements`) hold no letter whose lowercase is ASCII from outside
+ASCII but `k` (U+212A KELVIN SIGN), which none of them has, so no result here
+depends on the runtime's case tables. The walker's carried parents and comment
+and decorator runs are exact on a tree with an error: tree-sitter answers
+`parent` and `previousNamedSibling` from the parent's children in order (the
+same 0.25.10 runtime on both sides), which is the order the child scan reads,
+and a zero-width MISSING child is a named child to both; the debug build
+checks every carried comment run against the tree's own walk on broken texts
+too.
+
+Shapes left deferring: none. No CFScript or CFQuery part defers for a parse
+error.
+
+Reference bugs met and kept: none new (the checklist's quirk list stands; its
+fourth architecture decision, deferring a decorator before a declaration, is
+replaced by the walk back above).
+
+### Results for CFScript and CFQuery
+
+All measured on the build of this change (macOS, Apple silicon). A CFML file
+is compared two ways: on the engine's own path (`extractFromSource`, kernel
+routed against `CODEGRAPH_KERNEL=0`, as `scripts/kernel-parity.mjs` does for
+`.cfc` / `.cfm` / `.cfs`), and part by part (every part the engine handed the
+kernel, the kernel on that part against `TreeSitterExtractor` on the same
+part), which is where a difference can be read.
+
+**Parity, real code** (files on the engine path; parts read from a clean tree
+/ from a tree with an error): fw1 311 files (286 parts: 283 / 3),
+coldbox-platform 672 (710: 708 / 2), commandbox 416 (480: 479 / 1), ContentBox
+727 (725: 723 / 2), farcrycore 730 (863 cfscript: 858 / 4, 772 cfquery: 730 /
+3, a few repeated), MasaCMS 915 (1,059 cfscript: 1,049 / 6, 1,965 cfquery:
+1,795 distinct, all clean), all of Lucee 4,656 (4,733 cfscript: 4,694 / 39,
+131 cfquery: 109 distinct, clean), Preside-CMS 1,802 (2,496 distinct parts: 2,495 / 1),
+cfwheels 2,372 (2,457: 2,444 / 13), TestBox 193 (211, clean) and qb 156 (156,
+clean): 12,950 files, 0 differences, 0 parts deferred, 0 kernel failures, on
+the engine path and part by part. The previous build deferred exactly the 77
+parts with an error (74 cfscript, 3 cfquery; 0 to 39 per repository), so
+every one of them is now read natively, MasaCMS's `theme.zip.cfm` among them.
+
+**Parity, damaged and scrambled code** (the eleven repositories): on the
+engine path, `--damage 3` with seeds 101 and 202, 77,700 damaged files, and
+`--scramble 5` with seeds 303 and 404, 129,500 scrambled files (each run also
+compares the 12,950 files as written); part by part, one damaged and three
+scrambled copies of every part with seeds 505 and 606, 169,133 texts, 106,501
+of them on a tree with an error, and the hand-built parts of the adversarial
+profile with twenty damaged and twenty scrambled copies each, 1,707 texts; 0
+differences, 0 parts deferred, 0 kernel failures, 0 timeouts, no hang.
+Random-token and hand-built parts with the CFML tokens no clean part holds
+(`#`, `<cf…>` and `</cf…>` tags, `@`, `$`, `?.`, U+FEFF, U+0085, characters
+outside ASCII at every position class), 41,234 cfscript texts (40,889 with an
+error) and 40,429 cfquery texts (39,405) over two seeds: every tree equal to
+the wasm tree, 0 differences, 0 failures, 0 deferrals. The crash check (the
+walker fed cut and damaged fw1, qb and farcrycore files as cfscript and
+cfquery, and Python and JavaScript files): 8,667 cases, 0 crashes, 0 errors
+that were neither `defer:` nor `timeout:` (8 `defer:`, the fuzzer's
+20,000-deep brackets, which the stack guard hands to the reference).
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build, in
+the default environment and with `CODEGRAPH_KERNEL=0`, on one repository per
+kernel language, the eleven CFML repositories above and the test fixtures: 38
+of 38 graphs identical each way. The every-language sweep over one repository
+per language: per language the same counts, deferrals and differences as the
+previous build (its CFScript row reads a `.cfc` whole and differs on both
+alike).
+
+**Which parse comes first:** UTF-8 first for both, by the rule above. On the
+parts of the eleven repositories (the kernel's own time, minimum of nine
+passes, the modes in turn), a clean part costs 0.1 to 1.8% more under UTF-16
+only and a part in error 40 to 46% less, but fewer than 1% of parts have an
+error, so most repositories get slower: cfwheels 1,537 → 1,563 ms, Preside-CMS
+762 → 769, Lucee (39 parts in error, 22.3 → 13.3 ms) 994 → 994, commandbox
+210 → 201, farcrycore's 733 query parts 24.4 → 24.5.
+
+**Speed** (whole-folder extraction on the engine's path, medians of five
+interleaved rounds; this build's kernel arm / the reference / the previous
+build's kernel arm, which deferred every part with an error; ms; load average
+about 5 from other tasks): Lucee 1,285 / 2,094 / 1,307 (1.63× the reference),
+cfwheels 1,639 / 2,991 / 1,651 (1.83×), farcrycore 1,009 / 1,260 / 1,021
+(1.25×), commandbox 228 / 392 / 234, qb 189 / 338 / 190, TestBox 115 / 194 /
+116, node counts equal on the three arms. MasaCMS 3,348 / 4,224 / 5,635: 1.26×
+the reference where the previous build was 0.75×, because its
+`core/templates/theme.zip.cfm` (a 1.7 MB zip archive with a `.cfm` name, read
+as one bare script of 3.1 MB once decoded) is now read natively: the kernel
+takes 1,903 ms on it under UTF-8 first and 1,900 ms under UTF-16 only, the
+reference 2,314 ms, the same 422 references, where the previous build parsed
+it natively for about 2 s, deferred, and the reference parsed it again.
+Without that file: 1,452 / 1,904 / 1,468 ms (1.31×).
+
+**Large broken parts** (three local errors each: a declaration without a
+value and an operator without an operand, `#f( 1 + )#` in a query; best of
+seven, the reference's best of three; 0.3 / 1.2 / 3.9 MB, UTF-8 first): a
+component of methods 63 / 250 / 810 ms against 83 / 312 / 1,017 for the
+reference, a script 71 / 284 / 914 against 104 / 401 / 1,313, a query body
+69 / 295 / 952 against 81 / 332 / 1,072: linear in the size (3.2 to 4.3 times
+the time for 3.25 and 4 times the size), as the reference's. Under UTF-16 only
+39 / 157 / 509, 46 / 185 / 589 and 41 / 169 / 555 ms. Errors whose recovery
+reaches over the rest of the text (a parenthesis or a `#…#` left open three
+times in the same texts) cost both arms more than their size: the reference
+takes 4.0 s on the 3.9 MB component and runs past its parse budget on the 3.9
+MB script, as the kernel does; on the query body (an open `#getX( #`) the
+kernel takes 749 / 2,999 ms at 0.3 / 1.2 MB against the reference's 432 /
+1,733 under UTF-8 first, whose UTF-8 parse holds a version without an error to
+its end and is made for nothing, and 382 / 1,519 ms under UTF-16 only.
+Clean parts: 38 / 152 / 495 ms (methods), 45 / 181 / 584 (script), 40 / 168 /
+547 (query), about twice the reference's speed.
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): the change to the CFScript walker (the parse warning for a
+tree with an error and no symbol; the run of decorators before a declaration,
+carried by the child scan) with every caller of the decorator lookup, the
+choice of the first parse, and the parity tests that used to pin a deferral
+and now pin parity on the same inputs. The review raised no finding.
+
+The reviewer's own build and repositories the runs above did not use, macOS. A
+CFML file is read in parts, so each text is a whole file read through the CFML
+extractor with the kernel routed and with the reference alone, and the parts
+the kernel read, deferred or failed are counted. 538 hand-built files (793
+parts, all read natively): 0 differences. Four script-based repositories
+(quick, cfdocs, DocBox, cbwire) with damage, two seeds: 8,136 texts, 7,681
+parts, 0 deferred, 0 differences; scrambled on the engine path (`--scramble
+8`, two seeds): 7,353 files each, 0 differences. Those four hold no
+`<cfquery>` tag, so three tag-based repositories were added (BlogCFC5, mxunit,
+Mach-II): with damage, two seeds, 9,691 texts, 17,281 parts read natively
+(3,415 of them query bodies), 0 deferred, 0 differences; BlogCFC5 and mxunit
+scrambled and damaged on the engine path, two seeds: 4,499 files each, 0
+differences. Whole-project graphs against the previous build, one repository
+per language and the first four above: 30 of 30 identical.
+
+The change was then put on the stack by the reviewer (the shared test file,
+the changelog and the document merged keeping every language, this change's
+section of the test file under the next letter; the walker, its fixtures and
+its parity test are the reviewed commit's, byte for byte). This change was
+checked as the second of three changes stacked on main in the order they land
+(Rust, CFScript and CFQuery, the TypeScript and JavaScript family): each layer
+on its own tree, and the whole on the head of the stack. The regression gate,
+the sweeps against the reference, the speeds and, on Windows, the kernel's
+build and its own tests were measured on the stack as first built. After them
+its head changed in test files only: the two test corrections the reviews of
+the Rust change and of the TypeScript and JavaScript change name, and #3619 on
+main (the query pool's test file, which this stack's full Windows run had
+shown failing there when run on its own). No source file differs, so those
+measurements stand; on the commits that land, each layer's own tree was run
+again on macOS and every suite on the three platforms. On this change's own
+tree, macOS: the build and the kernel build are clean; `cargo test --release`
+99 passed; the kernel suites 32 files, 907 tests passed. On the head of the
+stack, macOS: the regression gate (`npm run gate`) PASS (174 projects, 171
+growth cases, `expected.json` unchanged); the full suite 1,031 files passed
+and 2 skipped, 13,818 tests passed, 0 failed. CFScript and CFQuery there,
+whole files read through the CFML extractor with the kernel routed and with
+the reference alone: the reviewer's 538 hand-built files (793 parts, all read
+natively), 0 differences; DocBox, cbwire, quick and BlogCFC5 with damage,
+2,821 texts, 3,640 parts read natively (731 of them query bodies), none
+deferred, 0 differences; `kernel-parity.mjs --damage 1 --scramble 4` on the
+engine path over the same four, 5,646 files, no kernel call deferred, 0
+differences.
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+966 tests passed; the error-tree test file and the languages' own test files
+87 files, 1,194 tests passed. CFScript and CFQuery, whole files against the
+reference: the 538 hand-built files, and DocBox, cbwire, quick and BlogCFC5
+with damage (2,821 texts, 3,640 parts read natively); none deferred, 0
+differences. `kernel-parity.mjs --damage 1 --scramble 4` on the engine path
+gives macOS's counts line for line on all four repositories. The full suite:
+1,028 files passed and 5 skipped, 13,719 tests passed, 0 failed;
+`query-pool.test.ts` on its own, three runs, 51 of 51 tests each.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+966 tests passed; the error-tree and function-pointer test files 452 tests
+passed. `kernel-parity.mjs --damage 1 --scramble 4` on the engine path with
+one seed gives macOS's counts line for line on DocBox, cbwire, quick and
+BlogCFC5, and on the 23 repositories of the languages landed before; 0
+differences. The full suite: 1,031 files passed and 2 skipped, 13,808 tests
+passed, 0 failed. Speed was not measured on Linux.
+
+## TypeScript, TSX, JavaScript, JSX and ArkTS (policy `Ascii`)
+
+One walker family reads the five ids (`codegraph-kernel/src/tsjs/`: `mod.rs`,
+`extractors.rs`, `fnref.rs`, and `arkts.rs` for the ArkTS dialect). Their
+scanners ask the platform about characters, so the five are on `Ascii`, as
+C++ is: a file with a parse error is read natively when it is all ASCII, and
+one with a character outside ASCII still defers with the ordinary `defer:`
+message. The text the kernel receives is already pre-parsed (TypeScript's Flow,
+`export type *` and variance blanks; JavaScript's stand-ins for reserved JSX
+names, a file that stores one going to the reference as before), so the test
+is made on the text both arms parse.
+
+None of these languages has a branch of its own that tests `hasError`: the
+work was the walker read against `languages/typescript.ts`, `javascript.ts`,
+`arkts.ts` and every path of `tree-sitter.ts`, `function-ref.ts` and
+`tree-sitter-helpers.ts` a file of these ids reaches, function by function
+(most of the generic extractor exists for them). Every difference the reading
+found is one class: a TEXT the reference tests for truthiness (`if (name)`,
+`a ? b : c`, `!override`) that the walker tested as a node, or an empty string
+it kept where the reference drops it; plus JavaScript's `\s`, `trim()` and
+ASCII `\b` where the walker had Rust's.
+
+| Shape | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse | warns `parse produced no symbols (tree has errors)`; the import node of a re-export (`export … from`) is no symbol, so a barrel whose other lines failed to parse still warns; an import is one | `extract` (`reExportImports`) | emitted nothing | `no_symbols_warning` when only the file node and re-export imports were made |
+| a `function` declaration in a body whose name is a zero-width MISSING identifier | `nestedName && nestedName !== '<anonymous>'` is false: the hooks below are asked, then the node is walked as any, its calls the enclosing scope's | `visitFunctionBody` | extracted it: no node, and the body not walked | an empty name is no name |
+| a React handler hook or a curried wrapper bound to an empty name (a MISSING declarator name; a `''` key, on a clean tree too) | `if (hookBound)`, `if (wrapperBound)`: no binding, the function walked as any node | `reactHookBoundName`, `curriedWrapperBoundName` | extracted it under the empty name: no node, its body not walked | empty bound names are none |
+| a CommonJS export whose property is a MISSING node (`exports. = function () {…}`) | `if (exportName)`: the function stays anonymous and its body is walked | `extractFunction`, `commonJsExportName` | named it `''`: no node, body not walked | an empty export name is none |
+| a JavaScript class field whose key is a MISSING node | `resolveName`'s `if (hookName)`: the `name` field, then the first identifier child | `extractNameRaw` | the empty key, no node | the empty key falls through |
+| a class field or property signature whose type is cut short (`x: ;`) | `typeText ? \`${typeText} ${name}\` : name` | `extractProperty` | ` x` | the name alone |
+| an ArkTS decorator whose name is a MISSING identifier | `nameOf` returns `''` and `if (n)` drops it | `collectDecoratorNames` (`extractModifiers`) | `''` in the node's decorators | dropped |
+| a member of a listed literal (no comment above or in it) whose text reads as a plain leaf while its tree does not: an unterminated string whose pair takes the next member's object, function, or literal in parentheses or behind `satisfies` as its `value` | `plainLeafMemberName` reads the SOURCE: a key, `:`, and a value that begins with a digit, a quote, a backtick, `[`, a sign or the whole word `true` / `false` / `null` is listed as a leaf and the tree is not asked | `walkObjectDataMembers` | asked the tree: listed the nested literal's members, or skipped a function | the text read first, as the reference does (found by the review's damage sweep of prettier; the reverse, text not a leaf and tree a leaf, takes the tree in both) |
+| an assignment without `left`, a pair without `value`, a declarator named by `pattern` | `left ?? lhs ?? target ??` the first of two named children; the last named child; `name ?? pattern` | `captureFnRefCandidates` | the field only | the fallbacks (these grammars require the fields, so a MISSING node keeps them present: the reference's text kept on reading alone) |
+| `method_signature` without a `name` | the first identifier of an inner signature (written for Dart) | `extractNameRaw` | `<anonymous>` | ported (the grammar requires `name`) |
+| a return type, a property type after `:` and a BOM or a NEXT LINE (*clean*) | `.replace(/^:\s*/, '')`, only after a `:` | `getSignature`, `extractProperty` | Rust's `trim_start`, with or without a `:` | JavaScript's `\s` |
+| a callee chain, a constructor, an unresolved member chain spelled with a BOM (*clean*) | `.replace(/\s+/g, '')`: JavaScript's `\s`; the chain's `\s` stripped before `?.` is read, and three links or more | `tsJsCalleeName`, `extractCall` | `char::is_whitespace`; any number of links | JavaScript's `\s`, the reference's order and count |
+| a class name, a decorator name, an import's statement, a tuple contract's name and signature, an assignment's right-hand side at their edges (*clean*) | JavaScript's `trim()` and `\s` | `extractInstantiation`, `extractDecoratorsFor`, `extractImport`, `extractTsTupleContractNames`, `captureFnRefCandidates` | Rust's | `js_trim`, `is_js_space` |
+| `styledé.div\`…\`` and a store signal after a letter outside ASCII (*clean*) | `/^styled\b/` and `VUE_STORE_FILE_SIGNAL`: an ASCII `\b` | `reactComponentHoc`, `isTypedStyledTemplate`, `looksLikeVueStoreFile` | a Unicode `\b` | `(?-u:\b)` |
+| `export default NAME` after a BOM, or on a line a LINE SEPARATOR starts (*clean*) | `/^[ \t]*export(?=\s)/gm` and `\s`, `$` under `m`: JavaScript's whitespace, and a line ends at `\n`, `\r`, U+2028 and U+2029 | `isExportedLater` | the `regex` crate's `\s`, lines at `\n` and `\r` | read by hand with JavaScript's rules |
+| an `ERROR` child of the program, a class body, a body, a JSX element, an object | recursed into like any node | `dispatchNode`, `visitFunctionBody` | the same | none |
+| a declaration, a member, an import or an enum member named by a zero-width MISSING node | `createNode` returns null for an empty name | `createNode` | the same | none |
+| templating left in source (`<%= %>`, `{{ }}`), Flow annotations, TypeScript in a `.js` file, JSX in a `.ts` file, a file that is no code | `ERROR` nodes and loose tokens, walked as above | — | — | none |
+| a text with an error and a character outside ASCII | — | — | defers (`Ascii`) | none |
+
+Read against the reference with no change needed: the dispatch ladder and the
+body walker branch by branch (the kinds the other grammars' branches test,
+`block`, `function_body`, `assignment`, `impl_item`, `class_body` under a `new`,
+`type_list` and the rest, are none of these grammars'), `createNode` (the
+field-body end line, the scope declarations, the value-read bookkeeping),
+`extractFunction` / `extractMethod` / `extractClass` / `extractInterface` /
+`extractEnum` / `extractEnumMembers` / `extractAggregate` (ArkTS) /
+`extractTypeAlias` and the type-literal and tuple members, `extractVariable`
+and the object-literal owners (`extractLocalObjectOwner`,
+`extractAssignedObjectOwner`, `extractDefaultExportObject`, the owned members,
+`prototype` and `module.exports` members; the data members and their lists
+but for the plain-leaf row above, which this reading missed: every other
+decision there taken from the text, `mayHoldComment`'s comment marks, the
+listed length, the shown value's cut and the lines a member runs, is the
+walker's from the same text or from the node's rows, which count the same
+line breaks),
+the store paths (RTK Query, Pinia, Vuex), the React paths
+(`reactComponentHoc`, `walkComponentWrapper`, the declarator-bound function),
+`extractCall` (the receiver peel, literal receivers, `this.<field>`,
+`this.<field>[]`, `<inner>().m`, `new C().m`, the unresolved chain, the
+bare-receiver rule, the ArkTS branch and the generic path it falls through
+to), `extractInstantiation`, `extractImport` with `emitImportBindingRefs` and
+`emitReExportRefs`, `extractInheritance`, `extractDecoratorsFor`, the type
+annotations, the function-value capture and its flush, and the value-reference
+capture and flush (its next-sibling pull-in reads `block` and `function_body`,
+which none of these grammars has). No hash container's order reaches the
+output, and no path of these languages asks the runtime's Unicode tables.
+
+ArkTS reads a node's preceding decorators, its parent chain and its parent's
+next named sibling from one cursor pass over the tree (`arkts.rs`) where the
+reference asks tree-sitter: the same answers for any node of non-zero width,
+which every node the pass answers for is (a declaration, a call, a leading-dot
+expression and the statement holding it).
+
+Which rows a text reaches: the error-tree changes were set back together in a
+build of their own and the test file's texts and the hand-built and random
+texts below run against it. The parse warning, the JavaScript field's empty
+key and the empty CommonJS export name gave differences (and the `''` key on a
+clean tree); the empty property type, the nested `function` with a MISSING
+name, the hook bound to a MISSING name and the ArkTS decorator with a MISSING
+name gave none: these grammars' recovery reads each of those texts another way
+(a `function` without a name in a body is a function expression; `x: ;` leaves
+the type out rather than MISSING), so those four are the reference's text kept
+on reading alone. The clean-tree rows were each checked on the previous build:
+all twelve texts of the test file differed there, and none does now.
+
+Shapes left deferring: a file with a parse error and a character outside
+ASCII (policy). On the corpora below, of the files whose tree has an error:
+TypeScript 1,109 of 1,196 read natively (87 defer), TSX 287 of 344 (57),
+JavaScript 2,697 of 2,707 (10); no JSX or ArkTS file of them has an error.
+On the application code alone (excalidraw, outline, React, ESLint, Radix),
+TypeScript 7 of 7, TSX 245 of 300, JavaScript 68 of 76: a component holds
+text outside ASCII more often than any other kind of file here.
+
+A difference neither build can reach: a text outside ASCII whose native trees
+are clean in both encodings while the wasm tree has an error (the scanner's
+answer about a character such as U+0085 differs, "Why some texts differ outside
+ASCII" above). The kernel walks its clean tree, the reference its error tree,
+and the two differ, the parse warning most often. Eleven such texts came out
+of the damaged and scrambled sweeps below; each differs the same way on the
+previous build, which also walks a clean tree. Only a scanner that answers
+from the wasm runtime's tables (and policy `All`) ends it.
+
+Reference bugs met and kept: none new.
+
+Other callers of these extractors: the Vue, Svelte and Astro script blocks and
+Razor's `@code` blocks construct the reference extractor themselves and never
+reach the kernel, broken or not.
+
+### Results for TypeScript, TSX, JavaScript, JSX and ArkTS
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Parity, real code** (`kernel-parity.mjs --lang typescript,tsx,javascript,jsx,arkts`,
+then the emission-order check over the same files, each file's language as
+the engine detects it): excalidraw 771 files (3 read from a tree with an
+error, 2 deferred), express 142 (0), outline 2,563 (95, 29 deferred), React
+4,470 (210, 30 deferred: Flow and compiler fixtures), ESLint 1,482 (8), Radix
+primitives 339 (4, 2 deferred), CoolMallArkTS 528 (0), Babel's parser fixtures
+6,533 (2,844, 2 deferred) and TypeScript 5.8's `tests/cases` 18,979 (929, 89
+deferred): 35,807 files, 4,093 read from a tree with an error, 154 deferred,
+every one of them a file with a parse error and a character outside ASCII; 0
+differences, 0 kernel failures, in either compare.
+
+**Parity, damaged and scrambled code** (the seven repositories above but the
+two compiler corpora): `--damage 3` with seeds 101 and 202, 82,568 compares
+(61,926 damaged texts), 21,216 on a tree with an error; `--scramble 10` with
+seeds 303 and 404, 227,062 compares (206,420 scrambled texts), 105,914 on a
+tree with an error; 0 kernel failures, one parse timeout on each arm (the same
+text), no hang. Eleven texts differ, all eleven outside ASCII with clean native
+trees and an error in the wasm tree, and all eleven differ the same way on the
+previous build (above). Hand-built and random-token texts (`lang-adversarial`
+with a profile for these five ids: the shapes of the table, the doubts of the
+reading, characters outside ASCII at every position class; each id, two
+seeds): 70,055 texts, 69,006 with an error in the reference's tree, every
+tree equal to the wasm tree where the policy reads it, 0 differences, 0
+failures, no deferral outside the policy. The crash check (the walker fed cut
+and damaged files of its own ids and of Python, C and JavaScript as another
+id, through `extractFile`): 10,152 cases, 0 crashes, 0 errors that were
+neither `defer:` nor `timeout:`.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build, both
+parsers (the default environment and `CODEGRAPH_KERNEL=0`), on one repository
+per kernel language, four CFML repositories, the test fixtures and outline,
+React, ESLint, Radix primitives and CoolMallArkTS: 36 of 36 graphs identical
+each way. The sweep with every language routed over one repository per
+language, against the previous build: line for line the same but for
+TypeScript, TSX and JavaScript (excalidraw and express with one damaged copy
+per file: 334 texts read from a tree with an error and 154 deferred, where
+488 deferred).
+
+**Speed** (whole-folder extraction on the engine's path, one process per arm
+per round, arms interleaved, medians of five rounds; load average 5 to 6 from
+other agents):
+
+- Files with errors, this build's kernel arm / the reference / the previous
+  build's kernel arm (which deferred every file with an error): TypeScript's
+  `tests/cases` (992 of 18,635 files with an error) 2,106 / 3,739 / 2,226 ms;
+  outline's TSX (119 of 789) 516 / 802 / 573 ms; Babel's parser fixtures (2,664
+  of 5,691 `.js` files with an error, about a hundred bytes each) 227 / 186 /
+  280 ms. On files that small the kernel's two parses of a file with an error
+  (UTF-8, which only says whether there is one, then UTF-16) and the call
+  itself cost more than the reference's one wasm parse; the previous build,
+  which parsed such a file natively and then deferred it, was slower still.
+- Clean path against the previous build (no shared code changed; `Ascii` asks
+  each text whether it is all ASCII before the parse): excalidraw `.ts` 492 →
+  490 ms, express 92 → 92 ms, CoolMallArkTS 135 → 136 ms, ESLint `lib/` 295 →
+  295 ms.
+- Large broken files (three local errors each, best of five), 0.3 / 1.2 / 3.9
+  MB, kernel against reference: TypeScript functions 74 / 300 / 972 ms against
+  121 / 448 / 1,485 ms; one class of methods 77 / 311 / 1,013 against 125 / 474 /
+  1,527 ms; a minified JavaScript bundle on one line 127 / 510 / 1,699 against
+  190 / 748 / 2,527 ms; TSX components 103 / 414 / 1,364 against 155 / 612 /
+  2,022 ms. Linear in the size (4.0 to 4.1 times the time for 4 times the size,
+  3.2 to 3.3 for 3.25), as the reference's, and two thirds of its time.
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): the change in full and the walker around it against
+`languages/typescript.ts`, `javascript.ts`, `arkts.ts` and the generic paths
+these ids reach: variables and their binding helpers, inheritance, the
+function-value capture, object-literal members, the ArkTS hooks, and the scan
+for a later `export` (checked case by case against the reference's regular
+expression). One finding, fixed before this was pushed: in a file with an
+error the reference decides from a member's text that it is a plain leaf (a
+key, a colon, a value that can begin neither a function nor an object) and
+lists it without asking the tree; the walker asked the tree, which after an
+unterminated string hangs the next member's object on the pair, so the member
+lists differed. The reference's text test is ported and four shapes are
+pinned; the test helper now compares the member lists in full. The stack's
+full suite then found one stale pin outside the kernel's own test files:
+`ts-export-type-star.test.ts` asserted that an all-ASCII file with an error is
+handed to the wasm parser. It is now a parity pin on that text (the kernel
+reads it and equals the wasm extractor in full, the re-export kept as written)
+and a deferral pin on the same text with a character outside ASCII; a search
+of every test file found no other.
+
+The reviewer's own build and repositories the runs above did not use (preact,
+zod, hono, zustand, date-fns, prettier, and three ArkTS applications), macOS,
+on the fixed commit: random-token and hand-built texts (4,961 of them built
+from the reading) 596,866 over two seeds and the five ids, every tree equal to
+the wasm tree where read; `--damage 3`, two seeds, 73,241 texts, 28,090 from a
+tree with an error; `--scramble 8`, two seeds, 78,282 compares on a tree with
+an error; 0 differences but for one scrambled JavaScript text with a character
+outside ASCII, which differs the same way on the previous build (the native
+parser and the wasm parser disagree on whether its tree has an error).
+Whole-project graphs against the previous build, one repository per language
+and the nine above: 35 of 35 identical.
+
+The change was then put on the stack by the reviewer (the shared test file,
+the changelog and the document merged keeping every language, this change's
+section of the test file under the next letter; the walker, its fixtures and
+its parity tests are the reviewed commit's, byte for byte). This change was
+checked as the third of three changes stacked on main in the order they land
+(Rust, CFScript and CFQuery, the TypeScript and JavaScript family): each layer
+on its own tree, and the whole on the head of the stack. The regression gate,
+the sweeps against the reference, the speeds and, on Windows, the kernel's
+build and its own tests were measured on the stack as first built. After them
+its head changed in test files only: the two test corrections the reviews of
+the Rust change and of the TypeScript and JavaScript change name, and #3619 on
+main (the query pool's test file, which this stack's full Windows run had
+shown failing there when run on its own). No source file differs, so those
+measurements stand; on the commits that land, each layer's own tree was run
+again on macOS and every suite on the three platforms. On this change's own
+tree, macOS: the build and the kernel build are clean; `cargo test --release`
+99 passed; the kernel suites 32 files, 969 tests passed. On the head of the
+stack, macOS: the regression gate (`npm run gate`) PASS (174 projects, 171
+growth cases, `expected.json` unchanged); the full suite 1,031 files passed
+and 2 skipped, 13,818 tests passed, 0 failed. The five ids against the
+reference there, full objects in emission order: 198,454 random-token and
+hand-built texts (the reviewer's 4,961 among them), every tree equal to the
+wasm tree where read, 0 differences; `kernel-parity.mjs --damage 1 --scramble
+4` over hono, preact, zod and zustand (TypeScript, TSX, JavaScript; JSX in two
+of them) and three ArkTS applications, 5,661 compares, 3,311 of them on a tree
+with an error, 0 differences. Speed on macOS, whole folders on the engine's
+path, the default route against the reference (medians of seven interleaved
+rounds, node counts equal): TypeScript: zod 1,029 → 529 ms, hono 682 → 380 ms,
+date-fns 766 → 405 ms (1.79 to 1.94 times the reference's speed); TSX: hono
+161 → 89.3 ms, zustand 84.2 → 43.9 ms (1.80 to 1.92 times the reference's
+speed); JavaScript: preact 55.0 → 27.5 ms, prettier 2,515 → 3,314 ms (0.76 to
+2.00 times the reference's speed); ArkTS: interview-handbook-project
+88.8 → 48.4 ms, HarmoneyOpenEye 58.5 → 32.2 ms (1.82 to 1.83 times the
+reference's speed). prettier is the exception: its JavaScript is a folder of
+test fixtures, thousands of very small files most of which do not parse, and
+there the kernel stays slower than the reference, though faster than before
+this change (main's kernel 3,539 ms, this change 3,312 ms, the reference 2,536
+ms; medians of six rounds, the three in turn).
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+966 tests passed; the error-tree test file and the languages' own test files
+87 files, 1,194 tests passed. The five ids against the reference in emission
+order: hono, preact, zod, zustand and three ArkTS applications with damage,
+5,844 texts, 1,533 from a tree with an error, and 198,454 random-token and
+hand-built texts. 9 differences, every one on a text with a character outside
+ASCII that the native parser reads there as a clean tree and the wasm parser
+as a tree with an error (three generated texts across the five ids, one
+damaged copy of a zod file): the scanners ask the platform about characters,
+and Windows answers differently from macOS, where the same texts gave none.
+None is this change's: main's build, run on the same texts there, differs on
+each of them, and on 186 more of the generated ones that this change now reads
+as the reference does. `kernel-parity.mjs --damage 1 --scramble 4` with one
+seed gives macOS's counts line for line on 16 of the 17 sweeps; the other
+(TypeScript, hono) differs by one scrambled text outside ASCII, read from a
+clean tree on Windows and deferred on macOS, equal to the reference on both.
+Speed there, the default route against the reference (medians of three passes,
+arms in turn, twice): TypeScript: zod 1,251 → 627 ms, hono 819 → 454 ms (1.80
+to 1.99 times); TSX: hono 199 → 102 ms (1.95 times); JavaScript: preact
+68.0 → 33.1 ms (2.05 times); ArkTS: interview-handbook-project 111 → 63.5 ms,
+HarmoneyOpenEye 77.6 → 43.0 ms (1.74 to 1.80 times). The full suite: 1,028
+files passed and 5 skipped, 13,719 tests passed, 0 failed;
+`query-pool.test.ts` on its own, three runs, 51 of 51 tests each.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+966 tests passed; the error-tree and function-pointer test files 452 tests
+passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on all 17 sweeps of the five ids (hono, preact,
+zod and zustand for TypeScript, TSX and JavaScript, preact and zustand for
+JSX, three ArkTS applications), and on the 23 repositories of the languages
+landed before; 0 differences. The full suite: 1,031 files passed and 2
+skipped, 13,808 tests passed, 0 failed. Speed was not measured on Linux.
+
 ## The recipe: moving one more language off `Defer`
 
 1. **Read the reference with one question**: what does each step do when a

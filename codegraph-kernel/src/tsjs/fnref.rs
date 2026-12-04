@@ -62,30 +62,45 @@ pub fn capture(container: Node, mode: Mode, src: &str) -> Vec<(Candidate, Mode)>
             if let Some(rhs) = container.child_by_field_name("right") {
                 // Param-storage skip: `this.status = status` — LHS's trailing
                 // identifier equals the RHS text ⇒ a stored local/parameter.
-                let lhs_text = container
+                // The LHS is `left ?? lhs ?? target ??` the first of two named
+                // children (an assignment_expression always has `left`; the
+                // fallbacks are the reference's text, kept).
+                let lhs = container
                     .child_by_field_name("left")
-                    .map(|l| &src[l.byte_range()])
-                    .unwrap_or("");
+                    .or_else(|| container.child_by_field_name("lhs"))
+                    .or_else(|| container.child_by_field_name("target"))
+                    .or_else(|| if container.named_child_count() >= 2 { container.named_child(0) } else { None });
+                let lhs_text = lhs.map(|l| &src[l.byte_range()]).unwrap_or("");
                 let lhs_last = super::util::lhs_last_name()
                     .captures(lhs_text)
                     .and_then(|c| c.get(1))
                     .map(|m| m.as_str());
-                let rhs_text = src[rhs.byte_range()].trim();
+                // JavaScript's `trim()`.
+                let rhs_text = super::util::js_trim(&src[rhs.byte_range()]);
                 if !(lhs_last.is_some() && lhs_last == Some(rhs_text)) {
                     value_nodes.push(rhs);
                 }
             }
         }
         Mode::Value => {
-            if let Some(v) = container.child_by_field_name("value") {
+            // A keyed container without a `value` field: its last named child
+            // (a `pair` always has `value`; the fallback is the reference's
+            // text, kept).
+            let value = container.child_by_field_name("value").or_else(|| {
+                let count = container.named_child_count();
+                if count > 0 { container.named_child(count - 1) } else { None }
+            });
+            if let Some(v) = value {
                 value_nodes.push(v);
             }
         }
         Mode::VarInit => {
             // Destructuring extracts DATA, never a function alias.
-            let name_node = container.child_by_field_name("name");
+            let name_node = container
+                .child_by_field_name("name")
+                .or_else(|| container.child_by_field_name("pattern"));
             let is_pattern = name_node
-                .map(|n| matches!(n.kind(), "object_pattern" | "array_pattern"))
+                .map(|n| matches!(n.kind(), "object_pattern" | "array_pattern" | "tuple_pattern" | "struct_pattern"))
                 .unwrap_or(false);
             if !is_pattern {
                 if let Some(v) = container.child_by_field_name("value") {

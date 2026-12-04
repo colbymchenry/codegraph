@@ -47,6 +47,12 @@ export { decodeExtractBuffers } from './decode';
  * an error costs them one native parse, not two.
  */
 const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
+  // TypeScript, TSX, JavaScript and JSX (R3 gate, 2026-07-16) read their
+  // files with parse errors natively too when the text is all ASCII
+  // (2026-12-03, policy Ascii: these grammars' scanners ask the platform
+  // about characters), at parity in emission order
+  // (docs/design/kernel-error-trees.md); a file with a parse error and a
+  // character outside ASCII still defers.
   'typescript',
   'tsx',
   'javascript',
@@ -76,9 +82,12 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   'cpp',
   // R7b (2026-07-20): parity swept 0-diff on ripgrep/tokio/rust-analyzer
   // (2,108 files byte-parity) + full-init dump-diffs byte-identical. Rust
-  // deferral is ~0% on normal repos; token-macro-table sources (rust-analyzer's
-  // parser crates, 18%) error on BOTH arms — grammar-inherent, not a walker
-  // signal.
+  // reads its all-ASCII files with parse errors natively too (2026-12-03),
+  // on the same UTF-16 parse as C++, at parity in emission order
+  // (docs/design/kernel-error-trees.md): its scanner asks the platform about
+  // characters, so only a Rust file with a parse error and a character
+  // outside ASCII still defers (the compiler's and rust-analyzer's broken
+  // test inputs, newer syntax than the grammar's).
   'rust',
   // R7b (2026-07-20): parity swept 0-diff on serilog/Newtonsoft.Json/jellyfin
   // (3,229 files byte-parity) + full-init dump-diffs byte-identical ×3.
@@ -164,8 +173,11 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // 0-diff on HarmoneyOpenEye / CoolMallArkTS / the OpenHarmony samples
   // monorepo + full-init dump-diffs byte-identical; the native grammar is
   // crate tree-sitter-arkts =0.2.0, every table identical to the shipped
-  // wasm. Error incidence 0-0.3% both-arm: a deferral JUMP is the bug
-  // signal. preParse (TypeScript's, offset-preserving) rides the hoist.
+  // wasm. preParse (TypeScript's, offset-preserving) rides the hoist. ArkTS
+  // reads its files with parse errors natively too when the text is all
+  // ASCII (2026-12-03, policy Ascii, as TypeScript), at parity in emission
+  // order (docs/design/kernel-error-trees.md); one with a character outside
+  // ASCII still defers, so a deferral is a broken file outside ASCII.
   'arkts',
   // Rust-port milestone 1 (2026-11-30): parity swept 0-diff on v3-core/
   // openzeppelin-contracts/chainlink-evm/optimism contracts-bedrock + the
@@ -258,13 +270,19 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // the reference's speed on ten of eleven repositories (fw1 1.84x,
   // coldbox-platform 1.82x, Lucee 1.65x, ContentBox 1.58x, farcrycore 1.23x,
   // commandbox 1.73x, Preside-CMS 1.74x, cfwheels 1.88x, TestBox 1.89x, qb
-  // 1.85x), but 0.76x on MasaCMS (1.31x without the file below). A part
-  // with a parse error still pays a native parse before the wasm one until
-  // the kernel reads CFScript and CFQuery trees with errors itself
-  // (docs/design/kernel-error-trees.md). That is what MasaCMS pays for: its
-  // `core/templates/theme.zip.cfm`, a 1.5 MB zip archive with a .cfm name,
-  // is read as one bare script, parsed natively for about 2 s, defers, and
-  // is parsed again by the wasm grammar.
+  // 1.85x), but 0.76x on MasaCMS (1.31x without the file below), because a
+  // part with a parse error paid a native parse before the wasm one: its
+  // `core/templates/theme.zip.cfm`, a 1.5 MB zip archive with a .cfm name, is
+  // read as one bare script, was parsed natively for about 2 s, deferred, and
+  // was parsed again by the wasm grammar. Since 2026-12-03 the kernel reads
+  // a CFScript or CFQuery part with a parse error itself (policy All: both
+  // scanners answer from the wasm runtime's tables, so its UTF-16 tree is the
+  // reference's), at parity in emission order on the part and on the engine
+  // path (docs/design/kernel-error-trees.md): no part defers for a parse
+  // error, so any deferral is a walker-bug signal. Measured after the change
+  // (2026-12-03, macOS, medians of five interleaved rounds): MasaCMS 1.26x the
+  // reference (the zip read natively in 1.9 s, the reference 2.3 s), Lucee
+  // 1.63x, cfwheels 1.83x, farcrycore 1.25x.
   'cfscript',
   'cfquery',
 ]);

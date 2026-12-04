@@ -622,19 +622,34 @@ func wire(s *Store) {
     assertParity(`fixtures/${name} (crlf)`, crlf, lang);
   });
 
-  it('files with parse errors defer to the wasm extractor (recovery is encoding-dependent)', () => {
+  it('files with parse errors are read by the kernel at parity; outside ASCII they defer to the wasm extractor', () => {
     // tree-sitter error RECOVERY differs between UTF-8 (native) and UTF-16
-    // (web-tree-sitter) parsing — same grammar, same core version — so the
-    // kernel defers any erroring file to keep routing graph-neutral.
+    // (web-tree-sitter) parsing, so the kernel parses a file whose tree has an
+    // error again as UTF-16, the reference's own tree, and reads that (policy
+    // Ascii: these scanners ask the platform about characters, so only an
+    // all-ASCII text; docs/design/kernel-error-trees.md).
     const broken = 'export function f( {\n  return }} 12 (\n';
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
-    expect(tryKernelExtract('src/broken.ts', broken, 'typescript')).toBeNull();
-    // The seam still serves the file — through the wasm path.
+    const viaKernel = tryKernelExtract('src/broken.ts', broken, 'typescript');
+    expect(viaKernel).not.toBeNull();
+    // The reference reads the same file the same way.
     process.env.CODEGRAPH_KERNEL = '0';
     const viaWasm = extractFromSource('src/broken.ts', broken, 'typescript');
     delete process.env.CODEGRAPH_KERNEL;
     expect(viaWasm.nodes.some((n) => n.kind === 'file')).toBe(true);
+    expect(canon(viaKernel!)).toEqual(canon(viaWasm));
+    expect(viaKernel!.errors).toEqual(viaWasm.errors);
+
+    // A file with an error and a character outside ASCII still defers, and
+    // the seam still serves it — through the wasm path.
+    const wide = 'export function f( {\n  return }} "é" (\n';
+    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+    expect(tryKernelExtract('src/broken-wide.ts', wide, 'typescript')).toBeNull();
+    process.env.CODEGRAPH_KERNEL = '0';
+    const wideViaWasm = extractFromSource('src/broken-wide.ts', wide, 'typescript');
+    delete process.env.CODEGRAPH_KERNEL;
+    expect(wideViaWasm.nodes.some((n) => n.kind === 'file')).toBe(true);
   });
 
   it('typescript fixture parsed as plain typescript variant', () => {

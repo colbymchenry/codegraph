@@ -35,6 +35,21 @@
  *    equal the reference in full objects, in order, errors included; LF,
  *    CRLF and a text outside ASCII. Each reference extraction has a path of
  *    its own (languages/erlang.ts keeps per-path facts in module state).
+ * 2k. Rust (policy Ascii): all-ASCII broken files extract through the kernel
+ *    without deferring and equal the reference in full objects, in order,
+ *    errors included; LF and CRLF; the differences its walker had on clean
+ *    trees before. A broken Rust file outside ASCII still defers; a clean one
+ *    does not.
+ * 2l. CFScript and CFQuery (policy All): the parts a CFML file hands the
+ *    kernel, broken, extract through it without deferring and equal the
+ *    reference on the same part in full objects, in order, errors included;
+ *    broken files on the engine's own path equal it too, part by part; LF,
+ *    CRLF and a text outside ASCII.
+ * 2m. TypeScript, TSX, JavaScript, JSX and ArkTS (policy Ascii): broken files
+ *    extract through the kernel without deferring and equal the reference in
+ *    full objects, in order, errors included; LF and CRLF. A broken file
+ *    outside ASCII still defers; a clean one does not. The differences the
+ *    walker had on clean trees before it read trees with errors.
  * 3. A language on policy Defer still defers a broken file.
  * 4. Policy Ascii, set per thread through the test-support export, on
  *    languages that ship on All.
@@ -1283,6 +1298,436 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
     });
   });
 
+  describe('2k. Rust reads its all-ASCII trees with errors natively', () => {
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertRustParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'rust';
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('rust', source, 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'rust');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'rust');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = canon(viaKernel!);
+      const w = canon(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    for (const [name, minNodes] of [['broken-shapes.rs', 25], ['broken-macros.rs', 6]] as const) {
+      it(`${name}, LF and CRLF`, () => {
+        assertRustParity(`src/${name}`, read(name), 'E', minNodes);
+        assertRustParity(`src/crlf-${name}`, crlf(read(name)), 'E', minNodes);
+      });
+    }
+
+    // One shape per text (kernel-error-trees.md, Rust's table).
+    const SHAPES: Record<string, string> = {
+      'an ERROR child of the file, of a block and of an impl body': 'fn f() {\n    $\n    g(1);\n}\n$ ;\nstruct S;\nimpl S {\n    $ fn m(&self) { self.n(); }\n    fn n(&self) {}\n}\n',
+      'a parameter list that never closes, then a good function': 'fn f(a: u32 {\n    g(a)\n}\n\nfn h() { f(1); }\n',
+      'a function named by a zero-width MISSING identifier': 'fn (x: u32) { g(x); }\nfn k() {}\n',
+      'a function written in a body without a name: walked as any node': 'fn outer() {\n    fn () { inner_call(); }\n    fn named() { k(); }\n    after();\n}\n',
+      'an impl of a zero-width MISSING type: no receiver': 'impl { fn m(&self) { self.x(); } }\nfn g() {}\n',
+      'a trait impl for a missing type, and a trait with a broken method': 'impl Tr for { fn m() { n(); } }\ntrait T { fn a(&self); fn b(&self) { self.a(; } }\nstruct S;\n',
+      'struct, enum and union bodies with broken members': 'struct S { a: u32, b: , c: Vec<u32 }\nenum E { A, B(u32, , C { x: u32 } }\nunion U { a: u32, b: }\nfn f() -> S { S { a: f, b: } }\n',
+      'use declarations with nothing to import': 'use a::;\nuse a::{b, ;\nuse ::;\nuse a:::b;\nuse self::{x as , y};\nfn f() {}\n',
+      'a call whose arguments never close; a method call without a name': 'fn f() {\n    g(1\n    a.b().c(\n}\nfn h() {\n    a.();\n    self.;\n}\n',
+      'a turbofish that never closes; chains on a path and on self': 'fn f() {\n    s.get::<u8(1);\n    Vec::<u8>::with_capacity(1).len();\n    self.store().put(\n}\n',
+      'assignments with a missing side; function values beside an error': 'fn on_a() {}\nfn f() {\n    x = ;\n    = g;\n    a.cb = cb;\n    run(on_a, m::cb, Self::k, r#Foo, m::r#Bar;\n}\n',
+      'expression macros whose token trees never close': 'fn f() {\n    format!("{}", g(;\n    vec![h; ];\n    assert_eq!(a(), \n}\nfn h() {}\n',
+      'route macros with an empty path': 'fn main() {\n    rocket::build().mount("/", routes![a::b, c::, d]).register(catchers![not_found;\n}\n',
+      'a declared macro whose rule never closes': 'macro_rules! wrap { ($e:expr) => { $e } \nfn f() { wrap!(items.iter().all(pred)); }\nfn pred() {}\n',
+      'constants and statics without a value': 'const X: u32 = ;\nstatic Y = 1;\nconst MAXV: u32 = 3;\nfn f() -> u32 { MAXV + }\n',
+      'a return type with an extra colon (`split(\'::\')` from the left)': 'fn f() -> a:::B { g() }\nfn k() -> Self {}\n',
+      'a Tauri command beside an error': '/// doc\n#[tauri::command]\nfn cmd() { g(; }\n#[tauri :: command]\nfn cmd2() {}\n',
+      // `if (typeName && posNode)`: a supertrait bound whose type is a zero-width MISSING node
+      // (found by the review) is no reference.
+      'a supertrait bound that is a zero-width MISSING type': 'trait T: +< asfor<\'a> + {}\nstruct S;\n',
+      'a higher-ranked supertrait bound without a type': 'trait T: for<\'a> {}\nstruct S;\n',
+      'a higher-ranked supertrait bound without a type after a generic one': 'trait X: for<\'a> m::Y<\'a> + for<\'b>  {}\nstruct S;\n',
+      'nothing but an error (no symbol: the parse warning)': '$$$ ( ( (\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertRustParity('src/shape.rs', text);
+        assertRustParity('src/shape-crlf.rs', crlf(text));
+      });
+    }
+
+    // Differences the walker had on CLEAN trees before it read trees with errors.
+    const CLEAN: Record<string, string> = {
+      // normalizeSpecial's `/^(?:r#)?[a-z_]/` holds for `r#Foo`: `r` is a lowercase letter.
+      'a path value whose last segment is a raw identifier with a capital': 'fn f() {\n    run(m::r#Foo, m::r#bar);\n    format!("{}", g(m::r#Baz));\n}\n',
+      // flushValueRefs takes in a `block` that follows the scope's node: a variable's scope node
+      // is its identifier, and the grammar takes a `let` at file level.
+      'the value block of a file-level `let`': 'const MAXV: u32 = 1;\nlet X = { MAXV };\nfn f() {}\n',
+      // The inner callee of `Foo::new().bar()` loses JavaScript's `\s` (U+FEFF yes, U+0085 no),
+      // here inside a comment.
+      'a NEXT LINE in a comment inside a chained call\'s inner callee': 'fn f() { Foo/*\u0085*/::new().bar(); }\n',
+      'a BOM in a comment inside a chained call\'s inner callee': 'fn f() { Foo/*﻿*/::new().bar(); }\n',
+    };
+    for (const [shape, text] of Object.entries(CLEAN)) {
+      it(`clean tree: ${shape}, and the same text broken`, () => {
+        assertRustParity('src/clean.rs', text, 'C');
+        assertRustParity('src/clean-crlf.rs', crlf(text), 'C');
+        const broken = `${text}fn z( {\n}\n`;
+        // eslint-disable-next-line no-control-regex
+        if (/^[\x00-\x7f]*$/.test(text)) assertRustParity('src/broken.rs', broken);
+        else expect(() => kernel.extractFile('src/broken.rs', broken, 'rust', BUDGET_MS)).toThrow(/^defer: parse tree contains errors/);
+      });
+    }
+
+    it('the parse warning of a file with no symbol is the reference\'s; an import is a symbol', () => {
+      const result = assertRustParity('src/only_errors.rs', '$$$ ( ( (\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'src/only_errors.rs: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertRustParity('src/import_only.rs', 'use a::b;\n$$$ ( ( (\n').errors).toEqual([]);
+    });
+
+    it('Rust is on policy Ascii: a broken file outside ASCII defers, a clean one does not', () => {
+      expect(kernel.debugErrorTreePolicy('rust')).toBe('ascii');
+      const wide = read('broken-wide.rs');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('rust', source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('src/broken-wide.rs', source, 'rust', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      // The same text repaired: clean, outside ASCII, read by the kernel, at parity. The pattern
+      // holds no line end, so a CRLF checkout (Windows) is repaired too, and a pattern that
+      // matches nothing fails here by name.
+      const clean = wide.replace('grüße("ü😀"', 'grüße("ü😀")');
+      expect(clean).not.toBe(wide);
+      expect(kernel.debugTree('rust', clean, 'utf8', BUDGET_MS).startsWith('C')).toBe(true);
+      expect(() => kernel.extractFile('src/clean-wide.rs', clean, 'rust', BUDGET_MS)).not.toThrow();
+      assertRustParity('src/clean-wide.rs', clean, 'C', 5);
+    });
+  });
+
+  describe('2l. CFScript and CFQuery read their trees with errors natively', () => {
+    // A CFML file reaches the kernel in parts (cfml-extractor.ts): a bare
+    // script whole, each <cfscript> body and the tag expressions as cfscript,
+    // each <cfquery> body as cfquery. A part is compared with the reference on
+    // the same part (TreeSitterExtractor, as extractWithGrammar runs it); a
+    // file on the engine's own path (extractFromSource), kernel on and off,
+    // with every part the kernel was handed compared on its own as well.
+    type CfmlLanguage = 'cfscript' | 'cfquery';
+    // The tag grammar the CFML extractor walks a tag file with (not a kernel language).
+    beforeAll(async () => {
+      await loadGrammarsForLanguages(['cfml']);
+    });
+
+    /** One part, kernel against reference, full objects in emission order, errors included. */
+    function assertPartParity(filePath: string, source: string, language: CfmlLanguage, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'cfscript,cfquery';
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree(language, source, 'utf8', BUDGET_MS)[0], `${filePath} (${language}): the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, language);
+      expect(viaKernel, `${filePath} (${language}): the kernel extracts it, no deferral`).not.toBeNull();
+      const viaWasm = new TreeSitterExtractor(filePath, source, language).extract();
+      const k = canon(viaKernel!);
+      const w = canon(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+
+    /**
+     * A file on the engine's path, kernel on and off; the parts the kernel was
+     * handed are returned (none of them deferred) and each compared on its own.
+     */
+    function assertEngineParity(filePath: string, source: string): Array<{ text: string; language: CfmlLanguage }> {
+      const k = getKernel()!;
+      const extractFile = k.extractFile.bind(k);
+      const parts: Array<{ text: string; language: CfmlLanguage; deferred: boolean }> = [];
+      k.extractFile = ((filePathOfPart: string, content: string, language: string, ...rest: unknown[]) => {
+        const part = { text: content, language: language as CfmlLanguage, deferred: false };
+        parts.push(part);
+        try {
+          return (extractFile as (...a: unknown[]) => unknown)(filePathOfPart, content, language, ...rest);
+        } catch (err) {
+          if (String(err instanceof Error ? err.message : err).includes('defer:')) part.deferred = true;
+          throw err;
+        }
+      }) as typeof k.extractFile;
+      let viaKernel: ExtractionResult;
+      try {
+        process.env.CODEGRAPH_KERNEL_LANGS = 'cfscript,cfquery';
+        delete process.env.CODEGRAPH_KERNEL;
+        viaKernel = extractFromSource(filePath, source);
+      } finally {
+        k.extractFile = extractFile;
+      }
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source);
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(canon(viaKernel), `${filePath}: the engine path`).toEqual(canon(viaWasm));
+      expect(parts.length, `${filePath}: parts reach the kernel`).toBeGreaterThan(0);
+      expect(parts.filter((p) => p.deferred).map((p) => p.text), `${filePath}: no part deferred`).toEqual([]);
+      for (const part of parts) {
+        const tree = kernel.debugTree(part.language, part.text, 'utf8', BUDGET_MS)[0] as 'E' | 'C';
+        assertPartParity(filePath, part.text, part.language, tree, 1);
+      }
+      return parts;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8').replace(/\r\n/g, '\n');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    for (const [name, minNodes] of [
+      ['broken-shapes.cfc', 12],
+      ['broken-script.cfs', 12],
+      ['broken-wide.cfs', 4],
+    ] as const) {
+      it(`${name}: the part and the engine path, LF and CRLF`, () => {
+        for (const source of [read(name), crlf(read(name))]) {
+          assertPartParity(`fixtures/${name}`, source, 'cfscript', 'E', minNodes);
+          const parts = assertEngineParity(`fixtures/${name}`, source);
+          expect(parts.map((p) => p.language), name).toEqual(['cfscript']);
+        }
+      });
+    }
+
+    it('broken-template.cfm: broken <cfscript> and <cfquery> bodies and tag expressions on the engine path, LF and CRLF', () => {
+      for (const source of [read('broken-template.cfm'), crlf(read('broken-template.cfm'))]) {
+        const parts = assertEngineParity('fixtures/broken-template.cfm', source);
+        const broken = parts.filter((p) => kernel.debugTree(p.language, p.text, 'utf8', BUDGET_MS).startsWith('E'));
+        // A <cfscript> body, two <cfquery> bodies and the tag expressions have errors.
+        expect([...new Set(broken.map((p) => p.language))].sort()).toEqual(['cfquery', 'cfscript']);
+        expect(broken.length).toBeGreaterThanOrEqual(3);
+      }
+    });
+
+    // One shape per text (kernel-error-trees.md, the CFScript and CFQuery table).
+    const SHAPES: Record<string, [CfmlLanguage, string]> = {
+      'an ERROR child of the script, a component body and a function body': ['cfscript', 'x = 1 ) ;\ncomponent {\n  ) ]\n  function f() { a(); ) b(); }\n}\n'],
+      'a broken function between two good ones': ['cfscript', 'function a() { one(); }\nfunction b( { two(; }\nfunction c() { three(); }\n'],
+      'functions without a name, a property named by its type': ['cfscript', 'function { a(); }\nfunction g() {}\ncomponent {\n  public function ( a ) { b(); }\n  property string ;\n}\n'],
+      // A `decorator` the previous named sibling of a declaration, both in an ERROR (the reference
+      // walks back over it: `decorates g` from the function, from the component).
+      'a decorator error recovery leaves before a function': ['cfscript', 'x = { @g(1) { interface { function f() {} ( static'],
+      'a decorator error recovery leaves before a component': ['cfscript', '} x = { @g(1) ( interface { component { } property string p; f() {}'],
+      'stray `@` before declarations': ['cfscript', '@a @b.c function f() { g(); }\n@d( 1 )\nfunction h() {}\n@e\n// a comment between\nfunction k() {}\ncomponent {\n  @x( 1 ) @y.z function m() { n(); }\n  @p property string q;\n}\n'],
+      'properties with no name, no type or a broken default': ['cfscript', 'component {\n  property ;\n  property numeric ;\n  property models.Cache cache default=;\n  property string ok;\n}\n'],
+      'imports and includes with nothing to import': ['cfscript', 'import ;\nimport com.foo.;\nimport "";\ninclude ;\ninclude template=;\ninclude "";\ncfinclude( template = );\ncfinclude( );\ninclude "ok.cfm";\n'],
+      'createObject with missing arguments': ['cfscript', 'a = createObject( "component", );\nb = createObject( type = , component = "m.N" );\nc = createObject( "component", "m.O" ).init( ;\nd = createObject( );\n'],
+      'receivers with a missing property, a broken scope chain, a broken construction': ['cfscript', 'a.();\nvariables.svc.( 1 );\narguments.svc.save( ;\nnew ;\nnew models.( 1 );\n( new m.T( ) ).go( ;\nthis.( );\n'],
+      'declarations without a name, a value or a closing paren': ['cfscript', 'var = 1;\nvar x = ;\nvar f = function( { inner(); };\nvar g = function() { ok(); };\nvar Comp = memo( function( p ) { draw( p ; } );\n'],
+      'object literals with broken members': ['cfscript', 'x = { a: function() { b( ; }, c() { d(); }, : 1, e: };\ny = { save: function( v ) { persist( v ); } ;\n'],
+      'component attributes left without a value': ['cfscript', 'component extends="A" implements= {\n function f() {} \n}\n'],
+      'an interface whose functions never close': ['cfscript', 'interface extends="IBase" {\n  function a( x ;\n  function b();\n}\n'],
+      'an unterminated string and an unterminated comment': ['cfscript', 'function f() { var s = "never;\n  g(); }\n/* open\nfunction h() {}\n'],
+      'CFML tags in a script part': ['cfscript', 'x = a();\n<cfset y = b()>\n<cfif c()>d()</cfif>\nfunction e() { f(); }\n'],
+      'a stray character outside ASCII': ['cfscript', 'function f() { g( 1 ) 漢 ; }\nfunction é😀() { h(); }\n'],
+      // JavaScript's `\\s` and `trim()`: U+FEFF is a space there, U+0085 is not.
+      'a BOM and a NEXT LINE in a receiver, an include and a docstring': ['cfscript', '/**﻿ doc\u0085 */\nfunction f() {\n  include "﻿a.cfm\u0085";\n  variables.﻿svc.save( ;\n  ( ﻿x\u0085 )( );\n}\n'],
+      'nothing but errors (no symbol: the parse warning)': ['cfscript', ')))) ]]] }}} ;\n'],
+      'a query body whose hash expression never closes': ['cfquery', 'SELECT a FROM t WHERE x = #getX( # AND y = #f()#\n'],
+      'a query body with a broken cfqueryparam and a broken cfif': ['cfquery', 'SELECT a FROM t WHERE id = <cfqueryparam value="#getId( )#" cfsqltype=>\n<cfif len( role >AND r = #role#</cfif>\n'],
+      'a query body holding a CFML tag the query grammar has no token for': ['cfquery', 'SELECT a FROM t WHERE id = #getId()#\n<cfscript>x = f();</cfscript>\n'],
+      'a query body with calls on broken receivers': ['cfquery', 'SELECT #a.( )#, #b.c( ;#, #( new m.T() ).go()#, #"x".len()# FROM t\n'],
+      'a query body outside ASCII': ['cfquery', 'SELECT ñame, 漢 FROM t WHERE x = #fünc( "é😀" #\n'],
+    };
+    for (const [shape, [language, text]] of Object.entries(SHAPES)) {
+      it(`shape (${language}): ${shape}`, () => {
+        assertPartParity(language === 'cfquery' ? 'shape.cfm' : 'shape.cfs', text, language);
+        assertPartParity(language === 'cfquery' ? 'shape.cfm' : 'shape.cfs', crlf(text), language);
+      });
+    }
+
+    it('the parse warning of a part with no symbol is the reference\'s; an import is a symbol; every broken query part carries it', () => {
+      const result = assertPartParity('only_errors.cfs', ')))) ]]] }}} ;\n', 'cfscript');
+      expect(result.errors).toEqual([
+        {
+          message: 'only_errors.cfs: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertPartParity('import_only.cfs', 'import com.foo.Bar;\n)))) ]]] }}} ;\n', 'cfscript').errors).toEqual([]);
+      // Every broken query part carries it, calls or none; a clean one does not.
+      expect(assertPartParity('q.cfm', 'SELECT a FROM t WHERE x = #getX( #\n', 'cfquery').errors.map((e) => e.code)).toEqual(['parse_error']);
+      expect(assertPartParity('q.cfm', 'SELECT a FROM t WHERE x = #getX()#\n', 'cfquery', 'C').errors).toEqual([]);
+    });
+  });
+
+  describe('2m. TypeScript, TSX, JavaScript, JSX and ArkTS read their trees with errors natively', () => {
+    const preParsed = (language: Language, filePath: string, s: string): string =>
+      EXTRACTORS[language]?.preParse?.(s, filePath) ?? s;
+
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertTsJsParity(filePath: string, source: string, language: Language, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      process.env.CODEGRAPH_KERNEL_LANGS = language;
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree(language, preParsed(language, filePath, source), 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, language);
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, language);
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = canon(viaKernel!);
+      const w = canon(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      // canon's key list leaves a nested object's own keys out: the member lists, in full.
+      expect(viaKernel!.nodes.map((n) => n.objectMembers), `${filePath}: objectMembers`).toEqual(viaWasm.nodes.map((n) => n.objectMembers));
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    it('all five ids are on policy Ascii', () => {
+      for (const language of ['typescript', 'tsx', 'javascript', 'jsx', 'arkts']) {
+        expect(kernel.debugErrorTreePolicy(language), language).toBe('ascii');
+      }
+    });
+
+    for (const [name, language, minNodes] of [
+      ['broken-shapes.ts', 'typescript', 12],
+      ['broken-shapes.tsx', 'tsx', 6],
+      ['broken-shapes.js', 'javascript', 15],
+      ['broken-shapes.jsx', 'jsx', 5],
+      ['broken-shapes.ets', 'arkts', 8],
+      ['broken-template.js', 'javascript', 4],
+    ] as const) {
+      it(`${name}, LF and CRLF`, () => {
+        assertTsJsParity(`src/${name}`, read(name), language, 'E', minNodes);
+        assertTsJsParity(`src/crlf-${name}`, crlf(read(name)), language, 'E', minNodes);
+      });
+    }
+
+    // One shape per text (kernel-error-trees.md, the TypeScript and JavaScript table).
+    const SHAPES: Record<string, [Language, string, string]> = {
+      'a class member whose computed name is an error': ['typescript', 'src/shape.ts', 'class A {\n  [ = 1;\n  m() { g(); }\n}\n'],
+      'an arrow function bound by a declarator whose name is missing': ['typescript', 'src/shape.ts', 'const = () => {\n  g();\n};\nfunction ok() { h(); }\n'],
+      'export followed by an error': ['typescript', 'src/shape.ts', 'export ) ;\nexport function f() { g(); }\n'],
+      'a re-export whose alias is cut short': ['typescript', 'src/shape.ts', "export { a as } from './x';\nfunction f() { g(); }\n"],
+      'an import clause without a source': ['typescript', 'src/shape.ts', "import { a, b } from;\nimport c from './c';\nf(a, c);\n"],
+      'a decorator without its target': ['typescript', 'src/shape.ts', 'class A {\n  @dec()\n}\n@Other\nfunction f() { g(); }\n'],
+      'an object literal method missing its body': ['typescript', 'src/shape.ts', 'const api = {\n  load() ,\n  save: () => { g(); },\n};\n'],
+      'an optional chain cut short': ['typescript', 'src/shape.ts', 'function f() {\n  a?.;\n  b?.c();\n}\n'],
+      'a type annotation cut short': ['typescript', 'src/shape.ts', 'let x: ;\nclass A {\n  y: ;\n  m(): { return 1; }\n}\n'],
+      'generics that never close': ['typescript', 'src/shape.ts', 'function f() {\n  g<T(1);\n  const m = new Map<string, number();\n}\n'],
+      'an enum member without a name': ['typescript', 'src/shape.ts', 'enum E { A, = 2, B }\nfunction f() { return E.A; }\n'],
+      'a type literal member whose type is cut short': ['typescript', 'src/shape.ts', 'type H = { run(): void; stop: () => ; name: string };\n'],
+      'a nested function whose name is an error': ['typescript', 'src/shape.ts', 'function outer() {\n  function 1() { inner(); }\n  after();\n}\n'],
+      'a curried wrapper bound to a missing name': ['typescript', 'src/shape.ts', "function C() {\n  const = wrap('x')(function () { g(); });\n}\n"],
+      'a return type cut short': ['typescript', 'src/shape.ts', "function f(a: string): { return g(a); }\nfunction h(): string { return ''; }\n"],
+      'class heritage clauses cut short': ['typescript', 'src/shape.ts', 'class A extends { m() { g(); } }\nclass B implements , C { n() {} }\n'],
+      'an interface whose supertype never closes': ['typescript', 'src/shape.ts', 'interface I extends Base<T { m(): void; }\nfunction f() {}\n'],
+      'an ambient module and a namespace with errors': ['typescript', 'src/shape.d.ts', "declare module 'x' {\n  export function f(: void;\n  function g(): void;\n}\nnamespace N { export const a = ; }\n"],
+      'syntax newer than the grammar (`using`, `accessor`)': ['typescript', 'src/shape.ts', 'class A { accessor x: = 1; }\nusing r = ;\nfunction f() { g(); }\n'],
+      'a template literal that never closes': ['typescript', 'src/shape.ts', 'function f() { g(); }\nconst s = `abc ${h()}\n'],
+      'a React hook bound to a missing name': ['tsx', 'src/shape.tsx', 'function C() {\n  const = useCallback(() => { g(); }, []);\n  return null;\n}\n'],
+      'JSX with an unclosed tag': ['tsx', 'src/shape.tsx', 'const C = () => <div className="x"><span>{f()}</div>;\nfunction g() { h(); }\n'],
+      'a JSX attribute without a value': ['tsx', 'src/shape.tsx', 'const C = () => <Foo bar= onPress={go} />;\nfunction go() {}\n'],
+      'a JSX element named by an error': ['tsx', 'src/shape.tsx', 'const C = () => <Foo.>{x}</Foo.>;\nfunction g() { h(); }\n'],
+      '`require(` without its closing parenthesis': ['javascript', 'src/shape.js', "const x = require('./x';\nmodule.exports = { a: x };\n"],
+      'a class field whose name is missing': ['javascript', 'src/shape.js', 'class A {\n  = () => { g(); }\n  m() { h(); }\n}\n'],
+      'a CommonJS export whose property is missing': ['javascript', 'src/shape.js', 'exports. = function () {\n  orphan();\n};\nexports.ok = () => ok();\n'],
+      'a prototype method whose name is missing': ['javascript', 'src/shape.js', 'function W() {}\nW.prototype. = function () { g(); };\nW.prototype.r = function () { h(); };\n'],
+      'TypeScript in a .js file': ['javascript', 'src/shape.js', 'function f(a: string): number {\n  return g(a);\n}\ninterface I { x: number }\n'],
+      'Flow annotations in a .js file': ['javascript', 'src/shape.js', '// @flow\ntype T = {| a: number |};\nfunction f(x: ?string): T { return g(x); }\n'],
+      'a file that is not code behind a .js name': ['javascript', 'src/shape.js', 'Hello, this is plain text: not code at all.\n- item one\n- item two\n'],
+      'a JSX element in a .jsx file with an attribute cut short': ['jsx', 'src/shape.jsx', 'export const C = (p) => <Row onSelect= item={p.item} />;\nfunction g() { h(); }\n'],
+      'an ArkTS decorator without a name': ['arkts', 'src/Shape.ets', "@\n@Component\nstruct A {\n  build() { Text('x') }\n}\n"],
+      'an ArkTS attribute chain cut short': ['arkts', 'src/Shape.ets', "@Component\nstruct A {\n  build() {\n    Text('x').fontSize(.onClick(this.go)\n  }\n  go() {}\n}\n"],
+      'an ArkTS component call that never closes': ['arkts', 'src/Shape.ets', '@Component\nstruct A {\n  build() {\n    Column() {\n      Text(f(\n    }\n  }\n}\n'],
+      'an ArkTS handler whose name is missing': ['arkts', 'src/Shape.ets', "@Component\nstruct A {\n  build() {\n    Button('x').onClick(this.)\n  }\n}\n"],
+      // A listed literal's member is a plain leaf by its TEXT (plainLeafMemberName): an
+      // unterminated string's pair takes the next member's value as its `value` field.
+      'a listed member whose string never closes, then an object': ['javascript', 'src/options.js', 'const CATEGORY = "Common";\nconst options = {\n  singleQuote: {\n    category: CATEGORY,\n    type: "boolean",\n    description: "Use single quotes },\n  proseWrap: {\n    category: CATEGORY,\n    choices: [1, 2],\n  },\n  semi: { type: "boolean", default: true, description: "Print semicolons." },\n};\n'],
+      'a listed member whose string never closes, then a function': ['javascript', 'src/options.js', 'const CATEGORY = "Common";\nconst options = {\n  singleQuote: {\n    category: CATEGORY,\n    type: "boolean",\n    description: "Use single quotes },\n  format: function () { return g(); },\n  semi: { type: "boolean", default: true, description: "Print semicolons." },\n};\n'],
+      'a listed member whose string never closes, then a literal in parentheses `as const`': ['typescript', 'src/options.ts', 'const CATEGORY = "Common";\nexport const options = {\n  singleQuote: {\n    category: CATEGORY,\n    type: "boolean",\n    description: "Use single quotes },\n  proseWrap: ({\n    category: CATEGORY,\n    choices: [1, 2],\n  }) as const,\n  semi: { type: "boolean", default: true, description: "Print semicolons." },\n};\n'],
+      'a listed member whose string never closes, then a literal `satisfies` a type': ['typescript', 'src/options.ts', "const CATEGORY = 'Common';\nexport const options = {\n  singleQuote: {\n    category: CATEGORY,\n    type: 'boolean',\n    description: 'Use single quotes },\n  proseWrap: {\n    category: CATEGORY,\n    choices: [1, 2],\n  } satisfies Shape,\n  semi: { type: 'boolean', default: true, description: 'Print semicolons.' },\n};\n"],
+    };
+    for (const [shape, [language, filePath, text]] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertTsJsParity(filePath, text, language);
+        assertTsJsParity(filePath, crlf(text), language);
+      });
+    }
+
+    for (const [language, ext] of [['typescript', 'ts'], ['javascript', 'js']] as const) {
+      it(`the parse warning of a ${language} file with no symbol is the reference's; a re-export's import is none, an import is one`, () => {
+        const result = assertTsJsParity(`src/only-errors.${ext}`, '))) ]]] }}} (\n', language);
+        expect(result.errors).toEqual([
+          {
+            message: `src/only-errors.${ext}: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph`,
+            severity: 'warning',
+            code: 'parse_error',
+          },
+        ]);
+        expect(assertTsJsParity(`src/barrel.${ext}`, "export * from './a';\nexport { b } from './b';\n))) ]]] }}}\n", language).errors).toHaveLength(1);
+        expect(assertTsJsParity(`src/import.${ext}`, "import a from './a';\n))) ]]] }}}\n", language).errors).toEqual([]);
+      });
+    }
+
+    it('a broken file outside ASCII defers (policy Ascii); the same file repaired is read', () => {
+      const wide = read('broken-wide.ts');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('typescript', source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('src/broken-wide.ts', source, 'typescript', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      const clean = wide.replace("name;", 'name);');
+      assertTsJsParity('src/clean-wide.ts', clean, 'typescript', 'C', 4);
+      assertTsJsParity('src/clean-wide-crlf.ts', crlf(clean), 'typescript', 'C', 4);
+    });
+
+    // Texts with a CLEAN tree the walker read differently before this change:
+    // the reference's `\s`, `trim()` and `\b` are JavaScript's (U+FEFF is a
+    // space, U+0085 is not; `\b` is ASCII), its `^` and `$` under `m` end a line
+    // at U+2028 too, and an empty bound name binds nothing. Each ASCII one is
+    // also read with an error after it.
+    const CLEAN_BEFORE: Array<[string, Language, string, string]> = [
+      ['a styled tag whose name runs into a letter outside ASCII (`\\b`)', 'tsx', 'src/clean.tsx', 'export const Box = styledé.div`color: red;`;\n'],
+      ['a Vuex signal after a letter outside ASCII (`\\b`)', 'javascript', 'src/store.js', '// éVuex\nexport default {\n  actions: {\n    add() { commit(); },\n  },\n};\n'],
+      ['a call through a chain spelled with a BOM', 'typescript', 'src/clean.ts', 'function f() {\n  (a.\ufeffb)();\n}\n'],
+      ['a constructor receiver and a class spelled with a BOM', 'typescript', 'src/clean.ts', 'function f() {\n  new a.\ufeffRunner().run();\n}\n'],
+      ['an unresolved member chain spelled with a BOM', 'typescript', 'src/clean.ts', 'function f() {\n  a.b.\ufeffc();\n}\n'],
+      ['a decorator spelled with a BOM', 'typescript', 'src/clean.ts', '@a.\ufeffDec()\nclass A {}\n'],
+      ['a return type after a BOM', 'typescript', 'src/clean.ts', "function f():\ufeff string { return ''; }\n"],
+      ['a return type after a NEXT LINE', 'typescript', 'src/clean.ts', "function f():\u0085string { return ''; }\n"],
+      ['a property type after a BOM', 'typescript', 'src/clean.ts', 'class A {\n  x:\ufeff number;\n}\n'],
+      ['a later default export after a BOM', 'typescript', 'src/store.ts', 'const useStore = create(() => ({\n  inc: () => { bump(); },\n}));\nexport\ufeffdefault useStore;\n'],
+      ['a later default export after a LINE SEPARATOR', 'typescript', 'src/store.ts', 'const useStore = create(() => ({\n  inc: () => { bump(); },\n}));\u2028export default useStore;\n'],
+      ["a curried wrapper under an empty key ('')", 'typescript', 'src/clean.ts', "const svc = {\n  '': wrap('x')(function () { work(); }),\n};\n"],
+    ];
+    for (const [shape, language, filePath, text] of CLEAN_BEFORE) {
+      it(`${language} clean tree read differently before: ${shape}`, () => {
+        for (const source of [text, crlf(text)]) assertTsJsParity(filePath, source, language, 'C');
+        // eslint-disable-next-line no-control-regex
+        if (/^[\x00-\x7f]*$/.test(text)) {
+          assertTsJsParity(filePath, `${text}function broken( { }\n`, language);
+          assertTsJsParity(filePath, crlf(`${text}function broken( { }\n`), language);
+        }
+      });
+    }
+  });
+
   describe('3. a language on policy Defer still defers a broken file', () => {
     for (const language of Object.keys(SNIPPETS)) {
       it(language, () => {
@@ -1297,8 +1742,8 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
       });
     }
 
-    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol and erlang is on Defer', () => {
-      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all' };
+    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript, cfquery, typescript, tsx, javascript, jsx and arkts is on Defer', () => {
+      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii' };
       const policies = Object.fromEntries(Object.keys(SNIPPETS).map((l) => [l, kernel.debugErrorTreePolicy(l)]));
       for (const [language, policy] of Object.entries(policies)) {
         expect(policy, language).toBe(shipped[language] ?? 'defer');
@@ -1377,7 +1822,7 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
 
   describe('6. which parse comes first under policy All', () => {
     /** The first parse each language on policy All ships with (tree::first_parse_for). */
-    const SHIPPED_FIRST: Record<string, string> = { python: 'utf16', java: 'utf16', go: 'utf16', c: 'utf16', objc: 'utf16', pascal: 'utf16', solidity: 'utf8', nix: 'utf8', cobol: 'utf8', erlang: 'utf8' };
+    const SHIPPED_FIRST: Record<string, string> = { python: 'utf16', java: 'utf16', go: 'utf16', c: 'utf16', objc: 'utf16', pascal: 'utf16', solidity: 'utf8', nix: 'utf8', cobol: 'utf8', erlang: 'utf8', cfscript: 'utf8', cfquery: 'utf8' };
     /**
      * A clean text per language outside ASCII: letters, an astral character,
      * a line of CJK before a call. Under UTF-16 only such a clean file is
@@ -1441,6 +1886,32 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
             expect(k.edges, `${language} ${first}: edges`).toEqual(viaWasm.edges);
             expect(k.refs, `${language} ${first}: refs`).toEqual(viaWasm.refs);
             expect(k.errors, `${language} ${first}: errors`).toEqual(viaWasm.errors);
+          }
+          kernel.debugSetFirstParse(language);
+        }
+      });
+    }
+
+    // CFScript and CFQuery are compared part by part (the engine reads a CFML file in parts):
+    // the reference on the same part, TreeSitterExtractor as extractWithGrammar runs it.
+    const CF_WIDE: Array<[string, string, string]> = [
+      ['cfscript', 'src/Wide.cfc',
+        '// 漢字のコメント\ncomponent extends="bäse.Sérvice" {\n  /** Dökümantasyon 😀 */\n  function grüße( 名前 ) {\n    var s = "é😀";\n    // 这是一行中文\n    return helper( 名前 ).run();\n  }\n  function méthode() { variables.sérvice.save( "ü😀" ); }\n}\n'],
+      ['cfquery', 'src/wide.cfm', 'SELECT ñame, 漢 FROM t\n-- 这是一行中文\nWHERE x = #fünc( "é😀" )# AND y = #a.b()#\n'],
+    ];
+    for (const [language, filePath, text] of CF_WIDE) {
+      it(`${language}: a clean part outside ASCII, and a broken one, equal the reference in both modes, LF and CRLF`, () => {
+        const broken = text.replace('\n', '\n$ ( é😀 #\n');
+        for (const [source, tree] of [[text, 'C'], [crlf(text), 'C'], [broken, 'E']] as const) {
+          expect(kernel.debugTree(language, source, 'utf8', BUDGET_MS)[0], `${language}: the tree's state`).toBe(tree);
+          const viaWasm = canon(new TreeSitterExtractor(filePath, source, language as Language).extract());
+          process.env.CODEGRAPH_KERNEL_LANGS = 'cfscript,cfquery';
+          delete process.env.CODEGRAPH_KERNEL;
+          for (const first of ['utf8', 'utf16']) {
+            expect(kernel.debugSetFirstParse(language, first)).toBe(first);
+            const viaKernel = tryKernelExtract(filePath, source, language as Language);
+            expect(viaKernel, `${language} ${first}: the kernel extracts it, no deferral`).not.toBeNull();
+            expect(canon(viaKernel!), `${language} ${first}`).toEqual(viaWasm);
           }
           kernel.debugSetFirstParse(language);
         }

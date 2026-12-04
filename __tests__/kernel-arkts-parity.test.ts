@@ -182,14 +182,28 @@ describe.skipIf(!kernelBuilt)('kernel ArkTS extraction parity', () => {
     });
   }
 
-  it('files with parse errors defer to the wasm extractor (recovery is encoding-dependent)', () => {
+  it('files with parse errors are read by the kernel at parity; outside ASCII they defer to the wasm extractor', () => {
+    // A tree with an error is parsed again as UTF-16, the reference's own tree
+    // (policy Ascii: only an all-ASCII text; docs/design/kernel-error-trees.md).
     const broken = 'function plain() {\n  Column() { Text(\'x\') }.width(1)\n}\n';
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
-    expect(tryKernelExtract('src/Broken.ets', broken, 'arkts')).toBeNull();
+    const viaKernel = tryKernelExtract('src/Broken.ets', broken, 'arkts');
+    expect(viaKernel).not.toBeNull();
     process.env.CODEGRAPH_KERNEL = '0';
     const viaWasm = extractFromSource('src/Broken.ets', broken, 'arkts');
     delete process.env.CODEGRAPH_KERNEL;
     expect(viaWasm.nodes.some((n) => n.kind === 'file')).toBe(true);
+    expect(canon(viaKernel!)).toEqual(canon(viaWasm));
+    expect(viaKernel!.errors).toEqual(viaWasm.errors);
+
+    // The same with a character outside ASCII: deferred, served by the wasm path.
+    const wide = 'function plain() {\n  Column() { Text(\'é\') }.width(1)\n}\n';
+    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+    expect(tryKernelExtract('src/BrokenWide.ets', wide, 'arkts')).toBeNull();
+    process.env.CODEGRAPH_KERNEL = '0';
+    const wideViaWasm = extractFromSource('src/BrokenWide.ets', wide, 'arkts');
+    delete process.env.CODEGRAPH_KERNEL;
+    expect(wideViaWasm.nodes.some((n) => n.kind === 'file')).toBe(true);
   });
 });
