@@ -12,6 +12,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- JavaScript and TypeScript: calls to a private method through another instance of its class are linked to the declaring method. (#3615)
+
 ### New Features
 
 - Nix files now parse in the native Rust engine, so indexing Nix projects such as nixpkgs and NixOS configurations is faster.
