@@ -94,6 +94,11 @@
  *    error reaches, PHANTOM trees (the flag and no ERROR or MISSING node a
  *    cursor shows) among them. A broken R file outside ASCII still defers; a
  *    clean one does not.
+ * 2v. Lua and Luau (policy Ascii, one walker): broken files extract through
+ *    the kernel without deferring and equal the reference in full objects,
+ *    in order, errors included; LF and CRLF; Luau written in a `.lua` file;
+ *    the differences the walker had on clean trees before. A broken file
+ *    outside ASCII still defers; a clean one does not.
  * 3. A language on policy Defer still defers a broken file.
  * 4. Policy Ascii, set per thread through the test-support export, on
  *    languages that ship on All.
@@ -2947,6 +2952,187 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
     });
   });
 
+  describe('2v. Lua and Luau read their all-ASCII trees with errors natively', () => {
+    /** Every field and every nested value (an edge's metadata too), keys sorted, row order kept. */
+    const full = (result: ExtractionResult) => {
+      const norm = (v: unknown): unknown =>
+        Array.isArray(v) ? v.map(norm)
+          : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, norm((v as Record<string, unknown>)[k])]))
+          : v;
+      const rows = (list: object[]) => list.map((o) => {
+        const { updatedAt: _u, ...rest } = o as Record<string, unknown>;
+        return JSON.stringify(norm(rest));
+      });
+      return { nodes: rows(result.nodes), edges: rows(result.edges), refs: rows(result.unresolvedReferences), errors: rows(result.errors) };
+    };
+
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertLuaParity(language: 'lua' | 'luau', filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      delete process.env.CODEGRAPH_KERNEL_LANGS;
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree(language, source, 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, language);
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, language);
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = full(viaKernel!);
+      const w = full(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+    const LANGUAGES = ['lua', 'luau'] as const;
+
+    for (const language of LANGUAGES) {
+      it(`${language} is on policy Ascii`, () => {
+        expect(kernel.debugErrorTreePolicy(language)).toBe('ascii');
+      });
+
+      it(`broken-shapes.${language}, LF and CRLF`, () => {
+        const text = read(`broken-shapes.${language}`);
+        assertLuaParity(language, `src/broken-shapes.${language}`, text, 'E', 15);
+        assertLuaParity(language, `src/crlf-broken-shapes.${language}`, crlf(text), 'E', 15);
+      });
+    }
+
+    // One shape per text (kernel-error-trees.md, Lua and Luau's table), read by both ids.
+    const SHAPES: Record<string, string> = {
+      'nothing but an error (no symbol: the parse warning)': '$$$ ( ( (\n',
+      'a call that never closes, and nothing else (a call is no symbol)': 'f(\n',
+      'a require that never closes, and nothing else (an import is a symbol)': 'require("a"\n',
+      // A zero-width MISSING table: getReceiverType's text is '', falsy, so a function, not a method.
+      'a dotted name whose table is a zero-width MISSING identifier': 'function .--[[c]]f() g() end\nfunction h() end\n',
+      'the same in a function body': 'function outer()\n  function .local () g() end\n  k()\nend\n',
+      // visitFunctionBody extracts a nested declaration only for a truthy name; else it is body code.
+      'a nested function without a name: walked as body code': 'function outer()\n  function () g() end\n  h()\nend\n',
+      'a nested function named by a comment only': 'function outer()\n  function --[[c]]() g() end\n  k()\nend\n',
+      'a nameless function at the top': 'function (a) return h(a) end\n',
+      'a nameless local function, and a local without a name': 'local function (a) return g(a) end\nlocal = f()\n',
+      'a broken dotted target and a broken bracket target': 't. = function() end\nt[ = 1\n',
+      'a table of functions with a broken field': 'M = {\n  a = function() g() end,\n  [ = function() end,\n  b =\n}\n',
+      'function values beside an error': 'local function cb() end\nlocal t = { on = cb, cb }\nregister(cb, \nM.cb = cb\nM.x = cb\n',
+      'a parameter stored beside an error': 'function M.new(cb)\n  self.cb = cb\n  self.d = cb +\nend\n',
+      'statements in an ERROR at the top': 'local x = 1 +\nfunction g() return h() end\nlocal y = require("y")\n',
+      'requires in a broken expression list': 'local a, b = require("c"), require(\nfunction f() end\n',
+      'a require of an instance path ending in a dot': 'local S = require(script.Parent.)\nlocal T = require(script.Parent.Signal)\n',
+      'a function value that never closes': 'local f = function(a)\n  return g(a\nend\nlocal h = 1\n',
+      'an if without then, then a function': 'if x\n  g()\nend\nfunction f() end\n',
+      'a numeric for without its limit': 'for i = 1, do\n  g(i)\nend\n',
+      'a broken function returned at the top': 'return function(\n  local x = require("a")\nend\n',
+      'a method with an extra end': 'function M.n(a) return a end end\nfunction M.o() end\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        for (const language of LANGUAGES) {
+          assertLuaParity(language, `src/shape.${language}`, text);
+          assertLuaParity(language, `src/shape-crlf.${language}`, crlf(text));
+        }
+      });
+    }
+
+    // Luau written in a `.lua` file: the Lua grammar reads every annotation, `continue`,
+    // compound assignment and `type` statement as an error (Roblox code), and the kernel reads it.
+    const LUAU_IN_LUA: Record<string, string> = {
+      'typed locals and a typed function': 'local x: number = 5\nfunction f(a: string): number\n  return g(a)\nend\n',
+      'a type statement and an exported type': 'type Foo = { a: number }\nexport type Bar = Foo\nlocal x = 1\n',
+      'continue and compound assignment': 'for i = 1, 3 do\n  if i then continue end\n  g(i)\nend\nx += 1\n',
+      'a generic function and an interpolated string': 'local function id<T>(x: T): T return x end\nlocal s = `a{f(1)}b`\n',
+      'a module in the Roblox style': 'local Signal = require(script.Parent.Signal)\nlocal M = {}\nM.__index = M\nfunction M.new(): Thing\n  return setmetatable({}, M)\nend\nfunction M:Fire(...: any)\n  self._signal:Fire(...)\nend\nreturn M\n',
+    };
+    for (const [shape, text] of Object.entries(LUAU_IN_LUA)) {
+      it(`Luau in a .lua file: ${shape}`, () => {
+        assertLuaParity('lua', 'src/roblox.lua', text);
+        assertLuaParity('lua', 'src/roblox-crlf.lua', crlf(text));
+      });
+    }
+
+    // Luau's own: its type statements, `isExported`'s seven units, the return type after `parameters`.
+    const LUAU_SHAPES: Record<string, string> = {
+      'a type without a name': 'type = number\nexport type = string\ntype Z = 1\n',
+      'a typeof require that never closes': 'type T = typeof(require(\nlocal u = 1\n',
+      'return types, broken': 'function f(a): end\nfunction g(a) : ( end\n',
+      'a nameless function with a return type': 'function (a): number return a end\n',
+      'an exported type, then garbage': 'export type X = { a: number,\n$$$\n',
+      'export written before a short node': 'export x\nexport t\n',
+      'a docstring before a broken exported type': '--!strict\n-- doc\nexport type X = {\n',
+      'a default type parameter (newer than the grammar)': 'type S<T = U> = {}\nlocal x = f()\n',
+    };
+    for (const [shape, text] of Object.entries(LUAU_SHAPES)) {
+      it(`luau shape: ${shape}`, () => {
+        assertLuaParity('luau', 'src/shape.luau', text);
+        assertLuaParity('luau', 'src/shape-crlf.luau', crlf(text));
+      });
+    }
+
+    // Differences the walker had on CLEAN trees before it read trees with errors: every `trim()` of
+    // the reference is JavaScript's (U+FEFF goes, U+0085 stays), and an identifier may hold U+FEFF.
+    const CLEAN: Record<string, string> = {
+      'an identifier ending in a BOM (luaAssignmentTarget)': 'local x﻿ = 1\nlocal y﻿, z = f(), 2\n',
+      'an identifier that is a BOM': 'local ﻿ = 1\n',
+      'a dotted target whose table ends in a BOM': 'M﻿.f = function() end\nM﻿.g = 1\n',
+      'a dotted target and a table key whose name ends in a BOM': 'M.f﻿ = function() end\nlocal T = { a﻿ = function() end }\n',
+      'a require of a string starting with a NEXT LINE (requireModule)': 'local x = require("\u0085m")\nrequire("\u0085")\n',
+      'a require of a string ending in a BOM': 'local x = require("m﻿")\nrequire("﻿")\n',
+      'a require of an instance path whose field ends in a BOM': 'local x = require(script.Parent.Sig﻿)\n',
+      'a table key string with a NEXT LINE and a BOM (luaStaticFieldName)': 'local M = { ["a\u0085"] = function() end, ["﻿b"] = function() end }\n',
+      // sliceUnits cuts at 100 UTF-16 units and never splits a surrogate pair.
+      'a require statement over a hundred units outside ASCII': `local x = require("${'é'.repeat(98)}😀z")\nlocal y = require("${'a'.repeat(97)}😀")\n`,
+    };
+    for (const [shape, text] of Object.entries(CLEAN)) {
+      it(`clean tree: ${shape}, and the same text broken`, () => {
+        for (const language of LANGUAGES) {
+          assertLuaParity(language, `src/clean.${language}`, text, 'C');
+          assertLuaParity(language, `src/clean-crlf.${language}`, crlf(text), 'C');
+          const broken = `${text}function z( = {\n`;
+          expect(kernel.debugTree(language, broken, 'utf8', BUDGET_MS)[0], `${shape}: broken`).toBe('E');
+          expect(() => kernel.extractFile(`src/broken.${language}`, broken, language, BUDGET_MS)).toThrow(/^defer: parse tree contains errors/);
+        }
+      });
+    }
+
+    it('the parse warning of a file with no symbol is the reference\'s; an import is a symbol', () => {
+      for (const language of LANGUAGES) {
+        const result = assertLuaParity(language, `src/only_errors.${language}`, '$$$ ( ( (\n');
+        expect(result.errors).toEqual([
+          {
+            message: `src/only_errors.${language}: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph`,
+            severity: 'warning',
+            code: 'parse_error',
+          },
+        ]);
+        expect(assertLuaParity(language, `src/import_only.${language}`, 'require("a")\n$$$ ( ( (\n').errors).toEqual([]);
+      }
+    });
+
+    for (const language of LANGUAGES) {
+      it(`a broken ${language} file outside ASCII defers, a clean one does not`, () => {
+        const wide = read(`broken-wide.${language}`);
+        for (const source of [wide, crlf(wide)]) {
+          expect(kernel.debugTree(language, source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+          expect(() => kernel.extractFile(`src/broken-wide.${language}`, source, language, BUDGET_MS)).toThrow(
+            /^defer: parse tree contains errors/
+          );
+        }
+        // The same text repaired: clean, outside ASCII, read by the kernel, at parity. The pattern
+        // holds no line end, so a CRLF checkout (Windows) is repaired too, and a pattern that
+        // matches nothing fails here by name.
+        const clean = wide.replace('hallo("ü😀"', 'hallo("ü😀"))');
+        expect(clean).not.toBe(wide);
+        expect(kernel.debugTree(language, clean, 'utf8', BUDGET_MS).startsWith('C')).toBe(true);
+        assertLuaParity(language, `src/clean-wide.${language}`, clean, 'C', 5);
+        assertLuaParity(language, `src/clean-wide-crlf.${language}`, crlf(clean), 'C', 5);
+      });
+    }
+  });
+
   describe('3. a language on policy Defer still defers a broken file', () => {
     for (const language of Object.keys(SNIPPETS)) {
       it(language, () => {
@@ -2961,8 +3147,8 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
       });
     }
 
-    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript, cfquery, typescript, tsx, javascript, jsx, arkts, php, csharp, ruby, swift, kotlin, scala, dart and r is on Defer', () => {
-      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii', php: 'ascii', csharp: 'ascii', ruby: 'ascii', swift: 'ascii', kotlin: 'ascii', scala: 'ascii', dart: 'ascii', r: 'ascii' };
+    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript, cfquery, typescript, tsx, javascript, jsx, arkts, php, csharp, ruby, swift, kotlin, scala, dart, r, lua and luau is on Defer', () => {
+      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii', php: 'ascii', csharp: 'ascii', ruby: 'ascii', swift: 'ascii', kotlin: 'ascii', scala: 'ascii', dart: 'ascii', r: 'ascii', lua: 'ascii', luau: 'ascii' };
       const policies = Object.fromEntries(Object.keys(SNIPPETS).map((l) => [l, kernel.debugErrorTreePolicy(l)]));
       for (const [language, policy] of Object.entries(policies)) {
         expect(policy, language).toBe(shipped[language] ?? 'defer');

@@ -2,7 +2,7 @@
 
 **Status:** the mechanism is in every walker; Python, Java, Go, C, Objective-C, Pascal, Solidity, Nix, COBOL, Erlang, CFScript and CFQuery use it for
 every file (policy `All`; Python, Java, Go, C, Objective-C and Pascal parse
-every file once, as UTF-16 only: "Which parse comes first" below) and C++, Rust, TypeScript, TSX, JavaScript, JSX, ArkTS, PHP, C#, Ruby, Swift, Kotlin, Scala, Dart and R for every all-ASCII file (policy `Ascii`);
+every file once, as UTF-16 only: "Which parse comes first" below) and C++, Rust, TypeScript, TSX, JavaScript, JSX, ArkTS, PHP, C#, Ruby, Swift, Kotlin, Scala, Dart, R, Lua and Luau for every all-ASCII file (policy `Ascii`);
 every other language still defers a tree with an error (policy `Defer`). This document is the design, the evidence, and the recipe for
 moving one more language over.
 
@@ -4978,6 +4978,277 @@ all (12 more repositories of the languages landed before), 0 differences, and
 the reference's own totals are macOS's in every sweep macOS ran. The full
 suite: 1,035 files passed and 2 skipped, 14,306 tests passed, 0 failed. Speed
 was not measured on Linux.
+
+## Lua and Luau (policy `Ascii`)
+
+One walker (`lua.rs`) reads both ids, each with its own grammar: Lua's is
+compiled from the sources in `codegraph-kernel/grammars/lua`, Luau's is the
+`tree-sitter-luau` crate. Both external scanners ask the platform about
+characters (`iswspace`), so a UTF-16 tree is the reference's only for an
+all-ASCII text: `lua` and `luau` are on `Ascii`, as Scala is. A file with a
+parse error and a character outside ASCII still defers, with the ordinary
+`defer:` message; every other file is read natively. Neither language has a
+branch of its own that tests `hasError`, keeps state between files or calls,
+or has a `preParse`; neither is in `VALUE_REF_LANGS`,
+`TYPE_ANNOTATION_LANGUAGES` or `STATIC_MEMBER_LANGS`. The work was the walker
+read against `languages/lua.ts`, `languages/luau.ts` and every path of
+`tree-sitter.ts`, `function-ref.ts` and `tree-sitter-helpers.ts` a node of
+either reaches, function by function. Three of the differences it found were
+on clean trees, there before the walker read trees with errors (marked
+*clean* below): the grammars' identifier admits U+FEFF (it is no control
+character and no space to them), and a string's content may hold anything.
+Every one a text reaches is pinned in `kernel-error-tree-parity.test.ts`.
+
+The errors are where a file is newer than its grammar or written for the
+other one: Luau written in a `.lua` file, as much Roblox code is, is read by
+the Lua grammar, and every type annotation, `continue`, compound assignment
+and `type` statement in it is an error; a `.luau` file with a default type
+parameter or a type pack is one for the Luau grammar.
+
+| Shape | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse (`$$$ ( ( (`, `f(`) | warns `parse produced no symbols (tree has errors)`; every node but the file is a symbol, an import too | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| a dotted or colon name whose table is a zero-width MISSING identifier (`function .--[[c]]f()`) | `if (getReceiverType(...))` tests the table's TEXT: `''` is no receiver, so a function named `f`, qualified by the stack | `extractFunction`, `getReceiverType` (lua.ts) | a method `::f` | an empty table text is no receiver |
+| a nested declaration whose name is empty or `<anonymous>` (`function () g() end`, `function --[[c]]() … end` in a body) | `if (nestedName && nestedName !== '<anonymous>')`; the other tests are TS/JS-only, so the declaration is walked as body code and its calls are the enclosing function's | `visitFunctionBody` | extracted it, which made no node and walked nothing | the reference's test |
+| an identifier, a table or a field name that begins or ends with U+FEFF (`local x﻿ = 1`, `M﻿.f = function`), *clean* | `trim()`: JavaScript's, U+FEFF goes | `luaAssignmentTarget`, `luaStaticFieldName` | Rust's `trim`, U+FEFF stays | `js_trim` |
+| a `require` string or field that begins or ends with U+0085 or U+FEFF (`require("\u0085m")`, `require(script.Parent.Sig﻿)`), *clean* | `getNodeText(...).trim() \|\| null`: U+0085 stays, U+FEFF goes; `require("﻿")` is no import | `requireModule` (lua.ts) | Rust's `trim`, the reverse for both | `js_trim` |
+| a table key string that begins or ends with U+0085 or U+FEFF (`["a\u0085"] = function`), *clean* | `trim()` of the first `string_content` | `luaStaticFieldName` | Rust's `trim` | `js_trim` |
+| the same characters at the edge of an import's statement, a call's right side in the parameter-storage test, a field's text before `[` | `trim()`, `trimStart()` | the hook's `emit`, `captureFnRefCandidates`, `extractLuaTableFunctions` | Rust's | `js_trim` (no text reaches these: a node's text starts and ends on a token) |
+| Luau's `isExported` of a node shorter than seven units | `source.slice(start, start + 7) === 'export '` reads the SOURCE past the node's end | `isExported` (luau.ts) | the node's own text | the source from the node's start (no text found in 136,384 built to look for one: every declaration that can begin with `export` is longer) |
+| Luau's return type when a zero-width node starts where `parameters` does (`function --[[c]]()`) | `findIndex` takes the first named child starting there: the signature reads the parameters twice | `getSignature` (luau.ts) | the same search | none (reached only with an empty name, which makes no node) |
+| `require`'s searches over a broken argument list | breadth-first over named children: the first `string_content`, then `string`, then a dot, then a method index, an `ERROR` among them walked like any node | `findDescendant` (lua.ts) | the same order, a queue | none |
+| targets and values paired by index with a comment or an `ERROR` among either list | `namedChildren[i]`: the pairing shifts | `extractVariable` (Lua branch) | the same lists | none |
+| a call whose arguments never close, a chain glued across lines, a parenthesized callee | the callee is `namedChild(0)`'s text, the paren conversion with JavaScript's `\s` | `extractCall` | the same | none |
+| an `ERROR` child of the chunk, of a block, of a table | recursed into like any node: a declaration in it at the top is extracted, a `require` in it is an import | `dispatchNode`, `visitFunctionBody` | the same | none |
+| a Lua or Luau text with an error and a character outside ASCII | — | — | defers (`Ascii`) | none |
+
+Read against the reference with no change needed: `requireModule`'s name
+test and its four patterns on a string without content (`^\[\[`, `\]\]$`,
+`^["']`, `["']$`, once each, so `[==[x]==]` keeps its brackets); the hook on
+a `variable_declaration` (an import for each call value, then the generic
+branch); `extractVariable`'s `assignment_statement ?? node`; the method and
+function paths of `extractLuaFunctionValue` and `extractLuaTableFunctions`
+(the bracketed test reads the field's TEXT, as the walker does);
+`extractTypeAlias`'s plain path (an empty name makes no node; the children
+are walked); `extractDecoratorsFor` (no decorator, annotation or attribute is
+ever a direct child of a function declaration in either grammar: Luau's
+`attribute` lives in a `variable_list`); `visitParameterDefaults`
+(TypeScript only); the function-value capture (`LUA_SPEC`: arguments, the
+right side's last named child, a field's `value` or last named child) and
+its flush (the import names are the module names the hook made); the
+docstring walk (tree-sitter's own `parent` and `prev_named_sibling`); the
+signatures (`sliceUnits` of the import's statement cuts at a hundred units
+and never splits a surrogate pair, pinned on a clean file).
+
+Shapes left deferring: a Lua or Luau file with a parse error and a character
+outside ASCII (policy).
+
+Reference bugs met and kept: none new. A comment right after a Luau
+function's parameters is its "return type" (`function f(a) --c` signs
+`(a): --c`), clean trees included, as the port already did.
+
+### Results for Lua and Luau
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Where the errors are.** Ordinary Lua parses clean: kong 1 of 1,312 files
+has an error, lazy.nvim, lua-resty-core, lualine.nvim, testez, osyrisrblx/t
+and Kampfkarren's Roblox modules none. The errors are in Luau written in
+`.lua` files and in tests: NevermoreEngine 1,388 of 1,814, TopbarPlus 15 of
+21, ProfileService 3 of 4, AeroGameFramework 4 of 34, Lua's own test suite 20
+of 34, Luau's benchmarks written as `.lua` 40 of 171. In `.luau` files: lune
+3 of 222, Fusion 8 of 113, Cmdr 69 of 86 (syntax newer than the grammar),
+Luau's tests 153 of 435, its benchmarks 21 of 81. Of Lua's 1,471 files with
+an error 1,402 are all ASCII and now read natively, and 69 still defer by
+policy; of Luau's 255, 252 and 3. None of the 72 that defer begins with a
+byte order mark.
+
+**Parity, real code** (`kernel-parity.mjs --lang lua` and `--lang luau`,
+then the emission-order check over the same files): the nineteen folders
+above, 3,705 Lua files and 938 Luau files, every file compared but the 72
+deferred by policy; 0 differences and 0 kernel failures, in sets and in
+emission order. (Lua's and Luau's own test folders were compared file by
+file only, never indexed whole.)
+
+**Parity, damaged and scrambled code** (the same folders): Lua `--damage 3`
+with seeds 101 and 202, 22,230 damaged texts (29,640 compares with the files
+as written), 14,664 read from a tree with an error, 2,694 deferred by
+policy; Luau `--damage 10` with seeds 101 and 202 and `--damage 3` with seed
+303, 21,574 damaged texts (24,388 compares), 11,394 read from a tree with an
+error, 2,016 deferred by policy. Lua `--scramble 15` with seeds 303 and 404,
+111,150 scrambled texts, 61,185 read from a tree with an error, 52,574
+deferred by policy; Luau `--scramble 50` with seeds 303 and 404 and `--scramble 10` with seed
+505, 103,180 scrambled texts, 55,222 read from a tree with an error, 48,191
+deferred by policy. No difference on a text read from a tree with
+an error, 0 kernel failures, 0 timeouts. Seven Luau texts differ on a CLEAN
+tree: each is a file with one U+3000 or U+2028 put in where a space was, which
+the native and the wasm scanner read differently (the base build differs on
+the same seven: the scanner class, not this change). Random-token and
+hand-built texts (`lang-adversarial`, two seeds each; empty names, MISSING
+tables, broken `require`s, Luau in `.lua`, the characters JavaScript and Rust
+disagree on, CRLF, a lone CR, NUL): 54,143 Lua texts, 53,582 with an error
+tree, and 54,923 Luau texts, 54,150 with an error tree; every tree read
+through the policy equal to the wasm tree, 0 differences but one Luau text of
+the same scanner class (U+2028 and U+2029), 0 failures, 0 deferrals outside
+the policy. The same texts of one seed on the previous build's walker with the
+policy forced to `Ascii`: 9,663 Lua differences (9,595 parse warnings, 59
+methods made of a MISSING table, 9 nested declarations without a name) and
+10,145 Luau ones (10,072, 62, 11). The crash check (the walker fed cut and
+damaged kong, NevermoreEngine, lune and Luau-test files, and Python and Ruby
+files as Lua and Luau, through `extractFile`): 12,186 cases, 0 crashes, 0
+errors that were neither `defer:` nor `timeout:`.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build, both
+parsers, on one repository per kernel language, four CFML repositories, the
+test fixtures and twelve Lua and Luau projects (kong, lua-resty-core,
+lualine.nvim, NevermoreEngine, AeroGameFramework, ProfileService, TopbarPlus,
+testez, t, Kampfkarren's Roblox modules, Cmdr, Fusion): 43 of 43 graphs
+identical each way. The every-language sweep over one repository per language (one damaged copy
+of each file, seed 3): the same counts, deferrals and differences per
+language as the previous build, but for Lua's and Luau's own rows (Lua 130
+texts: 29 deferred before, 25 read and 4 deferred by policy now; Luau 438
+texts: 115 deferred before, 96 read and 19 deferred by policy now; 0
+differences).
+
+**Speed** (macOS, the machine otherwise idle under one lock):
+
+- Folders with errors, whole-folder extraction on the engine's path, medians
+  of seven interleaved rounds (the previous build's kernel arm, which deferred
+  every file with an error / this build's kernel arm / the reference):
+  NevermoreEngine 13,770 / 7,468 / 10,634 ms, TopbarPlus 84.7 / 49.1 / 67.2
+  ms, Cmdr 133.9 / 86.2 / 98.6 ms, Luau's tests 439.7 / 275.5 / 457.8 ms.
+- Clean path, the kernel's own time over the clean files alone (minimum of
+  five passes in one process, the two builds alternating, medians of seven
+  rounds; `lua` and `luau` now ask every text whether it is all ASCII before
+  the parse): kong 1,067.2 → 1,063.4 ms, lazy.nvim 46.7 → 46.8 ms,
+  lualine.nvim 41.2 → 41.0 ms, lune 36.2 → 36.3 ms, Fusion 40.7 → 40.6 ms,
+  Luau's benchmarks 68.0 → 68.0 ms (no sign common to them; no shared code
+  changed).
+- Large files (best of five, kernel against reference, 0.3 / 1.2 / 3.9 MB):
+  one `return { … }` of rows that ends in an error, Lua 80 / 183, 321 / 711,
+  1,032 / 2,398 ms and Luau 84 / 188, 336 / 737, 1,086 / 2,462 ms (its error
+  is at the end, so the file is parsed twice in full: the clean twins take
+  48, 193, 617 ms and 50, 200, 645 ms on the kernel); thousands of
+  `local mN = require("…")` lines with one error, Lua 110 / 140, 443 / 544,
+  1,460 / 1,872 ms and Luau 112 / 142, 446 / 547, 1,471 / 1,885 ms. Four
+  times the size costs four times the time on both arms. A file with an
+  error in every one of its functions (`function M.fN(a)` with
+  `local = …` in each) is another matter: tree-sitter's own parse of it grows
+  with the square of the number of errors, in the wasm parser as in the
+  native one (1,000 functions of 80 KB: the wasm parse alone 650 ms, the
+  kernel's whole extraction 459 ms; the same for four other kinds of error),
+  so 0.3 MB takes the kernel 5.0 s and the reference 6.8 s, and at 1.2 MB both
+  reach the parse budget. The walk is not the cost, and the kernel stays under
+  the reference; the previous build parsed such a file natively and then gave
+  it to the reference. (The clean twin is linear on the kernel, 63 / 257 / 833
+  ms, and not on the reference, 157 / 850 / 5,654 ms.)
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): every change to the walker against `languages/lua.ts`,
+`languages/luau.ts` and the shared Lua helpers: `requireModule` line for line
+(a string content that trims to nothing is no module and does not fall to the
+next form; the string fallback's four strips and its fall-through; the
+instance path), the truthiness of the receiver in `extractFunction` and
+`extractMethod`, Luau's `isExported` slice of the source,
+`luaAssignmentTarget`, `luaStaticFieldName`, the bracketed-field test, and the
+body walk's nested-function row. The review raised no finding.
+
+The reviewer's own build and repositories the runs above did not use (Lua:
+Penlight, awesome, busted, luarocks, nvim-cmp, telescope.nvim, 1,378 files;
+Luau: ByteNet, Knit, RbxUtil, matter, react-lua, vide, 545 files; Luau written
+in `.lua` files and read as Lua: jest-lua, roact, rodux, roblox-lua-promise,
+594 files), macOS: random-token and hand-built texts (472 Lua and 740 Luau
+ones written from the reference's side before the change was reported) 101,618
+Lua and 112,150 Luau over two seeds, every tree equal to the wasm tree where
+read; `--damage 3`, two seeds, 10,862, 4,301 and 4,670 texts on the three
+sets; `--scramble 8`, two seeds, 14,444, 5,774 and 6,244 compares, 11,520,
+4,798 and 5,644 of them on a tree with an error; 0 differences but one Luau
+text on a clean tree with U+3000 (below). Whole-project graphs against the
+previous build: 32 of 32 and 36 of 36 identical. Speed (medians of seven
+interleaved rounds; the previous kernel build → this one): clean Lua within
+0.3% (awesome 377.9 → 377.7 ms, luarocks 125.6 → 126.0); Luau repositories
+with files in error, which the previous kernel handed to the reference:
+RbxUtil 858.6 → 385.6 ms, react-lua 376.7 → 345.6, vide 38.4 → 29.6, matter
+26.5 → 26.7. Files of 0.3 / 1.2 / 3.9 MB in three shapes of the reviewer's
+own: clean ones linear (very many functions 48 / 195 / 640 ms against the
+reference's 109 / 511 / 2,512); broken ones, with a stray token every 400
+lines, under the reference at every size (86 / 472 / 2,715 against 122 / 721 /
+4,889) and not linear in either engine (below).
+
+The change was then put on the stack by the reviewer: main gained the Ruby
+heredoc fix after the commit was written, and the Linux ARM build fix and the
+languages below it on the stack touch the same files, so the shared test file,
+the changelog, the document, the plan, the policy table and the routing
+comments were merged keeping every change, this change's section of the test
+file under the next letter; the walker, its own tests and its fixtures are the
+reviewed commit's byte for byte. This change was checked as the fourth of four
+changes stacked on main in the order they land (the Linux ARM build fix, Dart,
+R, Lua and Luau): each layer on its own tree, and the whole on the head of the
+stack. On this change's own tree, macOS: the build and the kernel build are
+clean; `cargo test --release` 99 passed; the kernel suites 32 files, 1,313
+tests passed. On the head of the stack, macOS: the regression gate (`npm run
+gate`) PASS (174 projects, 171 growth cases, `expected.json` unchanged); the
+full suite 1,035 files passed and 2 skipped, 14,316 tests passed, 0 failed.
+Lua and Luau against the reference there, full objects in emission order:
+30,809 Lua and 36,088 Luau random-token and hand-built texts (the reviewer's
+472 and 740 among them), every tree equal to the wasm tree where read; 0
+differences in Lua and 1 in Luau. That one is `require(f("x"),<U+2029> "y")`,
+a text with no syntax error for which the native parser and the wasm parser
+build different trees, so the two engines name the import differently; main's
+build gives the same difference on that text and on four of nine neighbours of
+it written for the check. It is the known class in which the two parsers
+disagree on a text outside ASCII, not a read of a tree with an error.
+`kernel-parity.mjs --damage 1 --scramble 4` over Penlight, busted, luarocks
+and telescope.nvim, over roact, roblox-lua-promise and rodux (Luau written in
+`.lua` files) and over ByteNet, Knit, RbxUtil, matter and vide: 4,632 texts,
+3,077 compared (1,555 deferred: a text with an error and a character outside
+ASCII), 1,968 of them on a tree with an error, 0 differences; the same sweep
+over one repository of each language landed before (25 ids in 24 sweeps), 0
+differences. Speed on macOS, whole folders on the engine's path, the default
+route against the reference (medians of seven interleaved rounds, node counts
+equal): luarocks 264 → 127 ms, Penlight 214 → 95.1 ms, awesome 773 → 379 ms,
+roact 81.2 → 40.7 ms, RbxUtil 745 → 387 ms, matter 56.8 → 26.5 ms, react-lua
+738 → 348 ms, vide 62.9 → 29.7 ms (1.92 to 2.25 times the reference's speed).
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,310 tests passed; the error-tree test file and the languages' own test files
+36 files, 1,033 tests passed. Lua and Luau against the reference in emission
+order: busted, luarocks, Penlight, telescope.nvim, roact, roblox-lua-promise
+and rodux with damage, 2,218 Lua texts, 713 from a tree with an error, and
+30,809 random-token and hand-built Lua texts, 0 differences; ByteNet, Knit,
+matter, RbxUtil and vide with damage, 832 Luau texts, 361 from a tree with an
+error, 1 difference, and 36,088 random-token and hand-built Luau texts, 2
+differences. Each of the three holds one no-break space (U+00A0), which
+Windows' C library takes for a space and the wasm parser does not (measured on
+the previous stack's run). The native parser's tree is clean there, so the
+kernel reads the text from it, where the reference's tree has an error or
+another shape: the text differs from the reference on main's build on Windows
+as on this one (each was written out and run on both). It is the known class
+in which the two parsers disagree on a text outside ASCII, not a read of a
+tree with an error. The paragraph-separator text that differs on macOS does
+not differ on Windows. `kernel-parity.mjs --damage 1 --scramble 4` with one
+seed gives macOS's counts line for line on all twelve repositories and on one
+repository of each language landed before (25 ids in 24 sweeps). The
+reference's own totals are macOS's in 40 of the 44 sweeps: R's three differ by
+the texts Windows reads and macOS defers, and Ruby's rack by 233 references
+that the sweep script's back-slash path drops in both engines on Windows, on
+main as here (a fault of the script, not of an engine). Speed there, the
+default route against the reference (medians of three passes, arms in turn,
+twice): luarocks 325 → 139 ms, Penlight 272 → 102 ms, RbxUtil 1,011 → 479 ms,
+matter 74.8 → 29.3 ms (2.11 to 2.66 times). The full suite: 1,032 files passed
+and 5 skipped, 14,217 tests passed, 0 failed.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,310 tests passed; the error-tree and function-pointer test files 795 tests
+passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on the seven Lua and five Luau repositories, and
+on one repository of each language landed before (25 ids in 24 sweeps); 56
+sweeps in all (12 more repositories of the languages landed before), 0
+differences, and the reference's own totals are macOS's in every sweep macOS
+ran. The full suite: 1,035 files passed and 2 skipped, 14,306 tests passed, 0
+failed. Speed was not measured on Linux.
 
 ## The recipe: moving one more language off `Defer`
 
