@@ -88,6 +88,12 @@
  *    differences the walker had on clean trees before; the parse warning of a
  *    file with no symbol. A broken Dart file outside ASCII still defers; a
  *    clean one does not.
+ * 2u. R (policy Ascii): broken files extract through the kernel without
+ *    deferring and equal the reference in full objects, in order, errors
+ *    included; LF and CRLF; one text per shape of the hook a tree with an
+ *    error reaches, PHANTOM trees (the flag and no ERROR or MISSING node a
+ *    cursor shows) among them. A broken R file outside ASCII still defers; a
+ *    clean one does not.
  * 3. A language on policy Defer still defers a broken file.
  * 4. Policy Ascii, set per thread through the test-support export, on
  *    languages that ship on All.
@@ -2761,6 +2767,186 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
     });
   });
 
+  describe('2u. R reads its all-ASCII trees with errors natively', () => {
+    /** Every field and every nested value (an edge's metadata too), keys sorted, row order kept. */
+    const full = (result: ExtractionResult) => {
+      const norm = (v: unknown): unknown =>
+        Array.isArray(v) ? v.map(norm)
+          : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, norm((v as Record<string, unknown>)[k])]))
+          : v;
+      const rows = (list: object[]) => list.map((o) => {
+        const { updatedAt: _u, ...rest } = o as Record<string, unknown>;
+        return JSON.stringify(norm(rest));
+      });
+      return { nodes: rows(result.nodes), edges: rows(result.edges), refs: rows(result.unresolvedReferences), errors: rows(result.errors) };
+    };
+
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertRParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      delete process.env.CODEGRAPH_KERNEL_LANGS;
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('r', source, 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'r');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'r');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = full(viaKernel!);
+      const w = full(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    it('R is on policy Ascii', () => {
+      expect(kernel.debugErrorTreePolicy('r')).toBe('ascii');
+    });
+
+    it('broken-shapes.R, LF and CRLF', () => {
+      const text = read('broken-shapes.R');
+      for (const [file, source] of [['R/broken-shapes.R', text], ['R/crlf-broken-shapes.R', crlf(text)]] as const) {
+        const result = assertRParity(file, source, 'E', 20);
+        // Every region of the hook survives its stray token.
+        const names = result.nodes.map((n) => `${n.kind}:${n.name}`);
+        for (const want of ['import:stats', 'constant:MAX_ITEMS', 'constant:RESULT_X', 'class:Account', 'method:deposit', 'class:Stack',
+          'method:push', 'class:GeomThing', 'method:setup', 'function:area', 'function:inner', 'function:orphan', 'variable:final_value']) {
+          expect(names, `${file}: ${want}`).toContain(want);
+        }
+      }
+    });
+
+    // One text per shape a tree with an error reaches (kernel-error-trees.md, R's table).
+    const SHAPES: Record<string, string> = {
+      'nothing but an error (no symbol: the parse warning)': 'f <- function\n',
+      'an import whose arguments never close: its text is the signature': 'library(dplyr\nx <- 1\n',
+      // The trailing spaces of the comment end the call's text: the signature is trimmed.
+      'an import ended by a comment that never closes the call': 'library(dplyr # note  ',
+      // `if (!mod) return true`: the call is consumed and its argument's call is never walked.
+      'an import whose first argument names nothing: consumed, nothing made': 'library(\nf(1)\n',
+      'an import whose only argument has a zero-width MISSING name': 'library(=)\ng(1)\n',
+      // `if (!name) return false`: the generic call, its arguments walked.
+      'a class whose first argument names nothing: the generic call': 'setClass(\nf(1)\n',
+      'a generic whose first argument names nothing: the generic call': 'setGeneric(\nf(1)\n',
+      'a class whose list of methods never closes': 'A <- R6Class("A", public = list(f = function() g(1), h = function() k(\n',
+      'a class method whose body is a zero-width MISSING node': 'R6Class("A", public = list(f = function() ,, g = function() k()))\n',
+      'a direct method whose body is a zero-width MISSING node': 'ggproto("A", B, f = function() ,)\n',
+      'a list function without a name': 'R6Class("A", public = list( = function() g(), h = function() k()))\n',
+      // ggproto's second positional identifier is the parent, even when it is the empty string.
+      'a second positional class argument that names nothing': 'ggproto("A", <-(, f = function() 1)\n',
+      'inherit without a value, then an argument whose name is MISSING': 'R6Class("A", inherit = ,=)\n',
+      'a generic whose function never closes': 'setGeneric("area", function(shape) {\n  standardGeneric("area")\n',
+      'a generic whose function body is a zero-width MISSING node': 'setMethod("f", "A", function(x) ,\n',
+      'a function whose body is a zero-width MISSING node': 'f <- function(x)\n',
+      // createNode returns null for an empty name, and `if (fn && body)` walks nothing.
+      'a function whose name is a zero-width MISSING node': '=( <- function() g()\n',
+      'a top-level variable whose name is a zero-width MISSING node: its value walked': '=( y <- f(1)\n',
+      'a top-level variable whose value is a zero-width MISSING node': 'ok_fn <- function() 1\nx <-\n',
+      'a right assignment whose name is a zero-width MISSING node': 'f(1) -> \n',
+      // `node.parent?.type === 'program'`: an assignment whose parent is an ERROR is no variable.
+      'an assignment inside an ERROR is not at the top level': '((x <- f(1)\n',
+      // A stray `)` takes the `}` with it: the rest of the file is the function's (a MISSING `}`).
+      'a stray bracket inside a function: the rest of the file is its body': 'f <- function(x) {\n  g(x) )\n}\ny <- h(1)\n',
+      'a mismatched bracket inside a function: an ERROR under the program holds the rest': 'a <- function() { b( ] }\nc <- d(1)\n',
+      'an import, a class and a generic inside a broken function': 'f <- function() {\n  library(dplyr)\n  setRefClass("Inner", methods = list(m = function() q()))\n  setGeneric("g", function(x) h(x))\n  @\n}\n',
+      'namespaced imports, classes and callees in a broken file': 'base::library(x)\nmethods::setClass("A")\npkg::(1)\n]\n',
+      'calls whose callee is a call, a string, a subset, a parenthesis': '(handler)(1)\n"strfn"(2)\nx[[1]](3)\nf(1)(2)\nreturn(g(4))\n]\n',
+      'a template with moustaches that never closes': 'library({{package}}\n{{name}} <- function() {\n  {{body}}\n}\n',
+      'CR line ends': 'f <- function() {\r  g(1\r}\r',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertRParity('R/shape.R', text);
+        assertRParity('R/shape-crlf.R', crlf(text));
+      });
+    }
+
+    // A PHANTOM tree: the root says hasError and the walk meets no ERROR and no MISSING node, because
+    // the one missing token is a hidden one of the external scanner (a zero-width `string` left as
+    // the left side of a `::` with nothing before it). The reference reads such a tree as it stands,
+    // and only its parse warning reads the flag; so does the kernel.
+    const PHANTOMS: Record<string, string> = {
+      'an import whose argument is a bare `::`': 'library(::)\nh(2)\n',
+      'a call whose argument is a bare `::`': 'x <- f(::)\n',
+      'a lambda whose body is a bare `::`': 'a <- 1\nx\\(x)::\n',
+      'nothing but a phantom (no symbol: the parse warning)': 'x\\(x)::\n',
+    };
+    for (const [shape, text] of Object.entries(PHANTOMS)) {
+      it(`phantom: ${shape}`, () => {
+        for (const source of [text, crlf(text)]) {
+          const dump = kernel.debugTree('r', source, 'utf16', BUDGET_MS);
+          expect(dump[0], 'the root says hasError').toBe('E');
+          const flags = dump.split('\n').slice(1).filter(Boolean).map((l) => l.split(' ').pop()!);
+          expect(flags.filter((f) => f[1] === 'm' || f[2] === 'e'), 'no ERROR and no MISSING node is walked').toEqual([]);
+          assertRParity('R/phantom.R', source);
+        }
+      });
+    }
+
+    it('an import ended by a comment: the call text trimmed is the signature', () => {
+      const result = assertRParity('R/trim.R', SHAPES['an import ended by a comment that never closes the call']!);
+      expect(result.nodes.find((n) => n.kind === 'import')?.signature).toBe('library(dplyr # note');
+    });
+
+    // Clean trees outside ASCII, and the same text broken (it defers: a character outside ASCII).
+    const CLEAN: Record<string, string> = {
+      // sliceUnits: the first 100 UTF-16 units, the pair the cut would split left out.
+      'an import cut at 100 units inside a surrogate pair': `library("${'a'.repeat(90)}😀b")\n`,
+      'an import with a NEXT LINE in a comment inside its call': 'library(dplyr # \u0085\n)\n',
+      'a byte order mark first': '﻿library(dplyr)\nx <- 1\n',
+      'names, strings and comments outside ASCII': 'grüße <- function(名前) helper(名前, "é😀")\n# 漢字\nlibrary("ü")\n',
+    };
+    for (const [shape, text] of Object.entries(CLEAN)) {
+      it(`clean tree: ${shape}, and the same text broken`, () => {
+        assertRParity('R/clean.R', text, 'C');
+        assertRParity('R/clean-crlf.R', crlf(text), 'C');
+        const broken = `${text}f(\n`;
+        expect(() => kernel.extractFile('R/broken.R', broken, 'r', BUDGET_MS)).toThrow(/^defer: parse tree contains errors/);
+      });
+    }
+
+    it('the import cut keeps the reference\'s 99 units', () => {
+      const result = assertRParity('R/cut.R', CLEAN['an import cut at 100 units inside a surrogate pair']!, 'C');
+      expect(result.nodes.find((n) => n.kind === 'import')?.signature).toBe(`library("${'a'.repeat(90)}`);
+    });
+
+    it('the parse warning of a file with no symbol is the reference\'s; an import is a symbol', () => {
+      const result = assertRParity('R/only_errors.R', 'f <- function\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'R/only_errors.R: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertRParity('R/import_only.R', 'library(dplyr)\nf <- function\n').errors).toEqual([]);
+    });
+
+    it('a broken file outside ASCII defers, a clean one does not', () => {
+      const wide = read('broken-wide.R');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('r', source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('R/broken-wide.R', source, 'r', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      // The same text repaired: clean, outside ASCII, read by the kernel, at parity. The pattern
+      // holds no line end, so a CRLF checkout (Windows) is repaired too, and a pattern that
+      // matches nothing fails here by name.
+      const clean = wide.replace('hallo("ü😀" ]', 'hallo("ü😀")');
+      expect(clean).not.toBe(wide);
+      expect(kernel.debugTree('r', clean, 'utf8', BUDGET_MS).startsWith('C')).toBe(true);
+      assertRParity('R/clean-wide.R', clean, 'C', 4);
+      assertRParity('R/clean-wide-crlf.R', crlf(clean), 'C', 4);
+    });
+  });
+
   describe('3. a language on policy Defer still defers a broken file', () => {
     for (const language of Object.keys(SNIPPETS)) {
       it(language, () => {
@@ -2775,8 +2961,8 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
       });
     }
 
-    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript, cfquery, typescript, tsx, javascript, jsx, arkts, php, csharp, ruby, swift, kotlin, scala and dart is on Defer', () => {
-      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii', php: 'ascii', csharp: 'ascii', ruby: 'ascii', swift: 'ascii', kotlin: 'ascii', scala: 'ascii', dart: 'ascii' };
+    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript, cfquery, typescript, tsx, javascript, jsx, arkts, php, csharp, ruby, swift, kotlin, scala, dart and r is on Defer', () => {
+      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii', php: 'ascii', csharp: 'ascii', ruby: 'ascii', swift: 'ascii', kotlin: 'ascii', scala: 'ascii', dart: 'ascii', r: 'ascii' };
       const policies = Object.fromEntries(Object.keys(SNIPPETS).map((l) => [l, kernel.debugErrorTreePolicy(l)]));
       for (const [language, policy] of Object.entries(policies)) {
         expect(policy, language).toBe(shipped[language] ?? 'defer');

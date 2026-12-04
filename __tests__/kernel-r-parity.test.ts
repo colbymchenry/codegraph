@@ -13,7 +13,8 @@
  * (`pkg::fn`, `obj$meth`, `"strfn"` quotes kept, `(handler)` conversion,
  * `calls "return"`), duplicate same-(kind,name,line) ids, parse-clean raw
  * strings/underscore-pipe/trailing commas, and UTF-16 emoji columns) and its
- * CRLF variant (derived in-memory — #1329).
+ * CRLF variant (derived in-memory — #1329), plus a real-error parity pin
+ * (with its defer pin outside ASCII).
  *
  * The full-repo sweep lives in scripts/kernel-parity.mjs (dplyr/ggplot2/shiny
  * for the §5 gate); this suite keeps the invariant alive in `npm test`.
@@ -134,15 +135,26 @@ describe.skipIf(!kernelBuilt)('kernel R extraction parity', () => {
     assertParity('fixtures/torture.R (bom)', bom, 40);
   });
 
-  it('files with parse errors defer to the wasm extractor (recovery is encoding-dependent)', () => {
+  // Since the kernel reads R trees with errors (policy Ascii,
+  // docs/design/kernel-error-trees.md), a broken all-ASCII file is the kernel's
+  // and equals the reference, its errors too; the same text with a character
+  // outside ASCII still defers (recovery is encoding-dependent there).
+  it('files with parse errors are read at parity; outside ASCII they defer', () => {
     // `x <-` with no rhs is a MISSING-node incomplete (genuinely broken).
     const broken = 'ok_fn <- function() 1\nx <-\n';
+    assertParity('src/broken.R', broken, 2);
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
-    expect(tryKernelExtract('src/broken.R', broken, 'r')).toBeNull();
+    const viaKernel = tryKernelExtract('src/broken.R', broken, 'r');
     process.env.CODEGRAPH_KERNEL = '0';
     const viaWasm = extractFromSource('src/broken.R', broken, 'r');
     delete process.env.CODEGRAPH_KERNEL;
     expect(viaWasm.nodes.some((n) => n.kind === 'file')).toBe(true);
+    expect(viaKernel!.errors, 'errors').toEqual(viaWasm.errors);
+    // The same text with a character outside ASCII defers.
+    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+    const wide = `${broken}# é\n`;
+    expect(wide).not.toBe(broken);
+    expect(tryKernelExtract('src/broken-wide.R', wide, 'r')).toBeNull();
   });
 });

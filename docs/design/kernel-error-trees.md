@@ -2,7 +2,7 @@
 
 **Status:** the mechanism is in every walker; Python, Java, Go, C, Objective-C, Pascal, Solidity, Nix, COBOL, Erlang, CFScript and CFQuery use it for
 every file (policy `All`; Python, Java, Go, C, Objective-C and Pascal parse
-every file once, as UTF-16 only: "Which parse comes first" below) and C++, Rust, TypeScript, TSX, JavaScript, JSX, ArkTS, PHP, C#, Ruby, Swift, Kotlin, Scala and Dart for every all-ASCII file (policy `Ascii`);
+every file once, as UTF-16 only: "Which parse comes first" below) and C++, Rust, TypeScript, TSX, JavaScript, JSX, ArkTS, PHP, C#, Ruby, Swift, Kotlin, Scala, Dart and R for every all-ASCII file (policy `Ascii`);
 every other language still defers a tree with an error (policy `Defer`). This document is the design, the evidence, and the recipe for
 moving one more language over.
 
@@ -4719,6 +4719,260 @@ kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
 1,310 tests passed; the error-tree and function-pointer test files 795 tests
 passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
 macOS's counts line for line on dio, get_it, http and provider, and on one
+repository of each language landed before (25 ids in 24 sweeps); 56 sweeps in
+all (12 more repositories of the languages landed before), 0 differences, and
+the reference's own totals are macOS's in every sweep macOS ran. The full
+suite: 1,035 files passed and 2 skipped, 14,306 tests passed, 0 failed. Speed
+was not measured on Linux.
+
+## R (policy `Ascii`)
+
+tree-sitter-r's scanner asks the platform about characters, so its UTF-16
+tree is the reference's only for an all-ASCII text: `r` is on `Ascii`, as
+C++, Rust, Swift, Kotlin and Scala are. An R file with a parse error and a
+character outside ASCII still defers, with the ordinary `defer:` message;
+every other R file is read natively. R has no declaration syntax: every
+symbol comes from the `visitNode` hook of `languages/r.ts` (assignments,
+and the `library` / `setClass` / `setGeneric` families of calls), and the
+only shared paths an R node reaches are `extract`'s parse warning,
+`dispatchNode`'s call branch, `extractCall`'s generic tail and
+`createNode`. The work was the walker (`rlang.rs`) read against those,
+function by function, and a search of the trees for each place where the
+hook reads an absent or EMPTY child.
+
+**Phantoms.** An R tree may say `hasError` and hold no `ERROR` node and no
+MISSING node a walk meets: a `::` with nothing on its left leaves a
+zero-width `string` whose hidden tokens are the missing ones
+(`library(::)`). The reference reads such a tree as it stands and only its
+parse warning reads the flag; so does the walker. They are rare: 51 of 48,671
+random-token and hand-built texts with an error in one search, none of the
+47 real files with an error below.
+
+| Shape (in a tree with an error) | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse (`f <- function`, `x\(x)::`) | warns `parse produced no symbols (tree has errors)`; every node but the file is a symbol, an import too | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| an import whose `)` never comes, its text ended by a comment (`library(dplyr # note  `) | the signature is `sliceUnits(text.trim(), 100)`: JavaScript's `trim()` takes the comment's trailing spaces | the hook's import branch | Rust's `trim`, the same on every text read: the two differ only on U+FEFF and U+0085, which a clean call never ends on (it ends on its `)`) and a broken text outside ASCII defers | `js_trim`, the reference's text |
+| an import whose first argument names nothing: a call, a name that is a zero-width MISSING identifier, a bare `::` (`library(\nf(1)`, `library(=)`, `library(::)`) | `if (!mod) return true`: the call is claimed, nothing is made, its arguments are never walked | the hook | the same | none |
+| a class or a generic whose first argument names nothing (`setClass(\nf(1)`, `setGeneric(\nf(1)`) | `if (!name) return false`: the generic call (`calls setClass`), its arguments walked | the hook, `extractCall` | the same | none |
+| an argument list that never closes (a MISSING `)`) | the call's text as written is the import's signature; a class's and a generic's members are read as far as they go | the hook | the same | none |
+| a name that is a zero-width MISSING identifier: of a function (`=( <- function() g()`), of a top-level variable (`=( y <- f(1)`), of a right assignment (`f(1) -> `) | `createNode` makes nothing for `''`; the function's body is not walked (`if (fn && body)`), the variable's value is (`visitNode(rhs)`) | the hook, `createNode` | `create_node` makes nothing for `''`, the same walks | none |
+| a value or a body that is a zero-width MISSING identifier (`x <-`, `f <- function(x)`, `list(f = function() ,)`, `setMethod("f", "A", function(x) ,`) | the variable, function or method is made; its body is walked and holds nothing | the hook, `emitMethodArg` | the same | none |
+| an assignment whose parent is an `ERROR` (`((x <- f(1)`, a mismatched bracket in a function's braces: `a <- function() { b( ] }` and the rest of the file in an `ERROR`), or inside a function the recovery ran to the end of the file (a stray `)` takes the `}` with it) | `node.parent?.type === 'program'` is false: no variable; the value's calls are walked by the ladder, the enclosing scope's | the hook | tree-sitter's own `parent` | none |
+| ggproto's second positional argument an identifier that is the empty string (`ggproto("A", <-(, …)`) | an `extends` reference named `''` | `extractClassMembers` | the same | none |
+| `inherit =` with no value, an argument whose name is MISSING, a list entry with no name (`list( = function() g())`) | no `extends`; `emitMethodArg` needs a name | `extractClassMembers`, `emitMethodArg` | the same | none |
+| an `ERROR` child of the program, of a brace, of an argument list | walked like any node; in an argument list it is no `argument`, so the first-argument search, the class members and the generic's search pass over it | `dispatchNode`, the hook | `named_children` includes `ERROR` | none |
+| a PHANTOM tree (above) | read as it stands | — | the same | none |
+| an R text with an error and a character outside ASCII | — | — | defers (`Ascii`) | none |
+
+Searched for and not reached (218,981 texts built for it, 208,362 of
+them with an error, and the random-token texts below): an operator that is
+a zero-width MISSING node (the program and a brace take expressions back
+to back, so recovery never needs an operator between two); a call without
+its `function` field, or whose callee is the empty string (a call is an
+expression before `(`, which recovery keeps or drops whole); an import, a
+class or a generic whose first argument's value is a MISSING identifier
+(an argument's value is optional, so recovery never inserts one); a list
+method with a MISSING name and a function value. The walker is the
+reference's text at each of them.
+
+Read against the reference with no change needed: `calleeName` (an
+identifier's text, `pkg::fn`'s `rhs`; the empty string declines as `null`
+does, through every branch), `firstArgValue` and `literalOrIdentifier`
+(the first `string_content`, `''` for a string without one), the import,
+class and generic branches with the generic's search for its implementing
+function (a cursor over the arguments, as `namedChild(i)` reads them),
+the five assignment operators by the operator's TEXT (a MISSING operator
+would be `''` and decline in both), `CONSTANT_NAME` (ASCII classes), the
+class idiom's check of the value's callee, `extractClassMembers`'
+positional count over `argument` children only, `emitMethodArg` (the
+name's text as written), `extractCall`'s generic tail for R (the
+`function` field or the first named child, the parenthesized-conversion
+pattern with JavaScript's `\s` and ASCII `\w`, `if (calleeName)`),
+`createNode` and the qualified name. `r.ts` keeps no state between files
+or calls (its module-level sets are read by key, never iterated); R has no
+`preParse`, no function-value spec, and is in none of the value-reference,
+type-annotation and static-member lists, so the value-reference flush and
+its look at a scope's next sibling are not R's; no row of the dispatch
+ladder names an R node kind but the call.
+
+Shapes left deferring: an R file with a parse error and a character
+outside ASCII (policy).
+
+Reference bugs met and kept: none new. (The ones the port already preserves
+are listed at the top of `rlang.rs` and in the R port checklist.)
+
+### Results for R
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Where the errors are.** Real R almost never has one (on tree-sitter-r
+1.2.0, the reference's tree): dplyr (195 files), ggplot2 (360), Matrix
+(80), S4Vectors (70), usethis (184), golem (129) and languageserver (423)
+have none; shiny 1 of 280 (an app template with moustaches), R's own
+sources and tests 3 of 963, styler 3 of 652 (a formatter's test inputs and
+a manual "invalid" file), the R binding of tree-sitter-r 8 of 56 (its test
+references), and the R files of two Rust projects, air (a formatter) and
+ark (a kernel), 1 of 55 and 1 of 60. tree-sitter-r's own test corpus, split
+into its 89 examples, has 30 with an error. Of those 47 files 45 are all
+ASCII and now read natively; 2 still defer by policy (R's
+`tests/utf8-regex.R` and the corpus's identifiers that begin with `else` in
+letters outside ASCII), and neither begins with a byte order mark. On every
+file the native UTF-8 tree says `hasError` exactly when the reference's
+tree does.
+
+**Parity, real code** (`kernel-parity.mjs --lang r`, then the
+emission-order check over the same files; files read from a tree with an
+error in brackets): dplyr 195 (0), ggplot2 360 (0), shiny 280 (1), Matrix
+80 (0), styler 652 (3), R's own sources and tests 963 (2, 1 deferred),
+tree-sitter-r 56 (8), usethis 184 (0), S4Vectors 70 (0), golem 129 (0),
+languageserver 423 (0), air 55 (1), ark 60 (1), the corpus's 89 examples
+(29, 1 deferred); every deferral a file with a parse error and a character
+outside ASCII. 0 differences and 0 kernel failures, in sets and in
+emission order. (R's own repository is compared file by file only.)
+
+**Parity, damaged and scrambled code** (the fourteen corpora above, 3,598
+files): `--damage 3` with seeds 101 and 202, 21,588 damaged texts (28,784
+compares with the files as written), 6,270 read from a tree with an error,
+1,488 deferred by policy; `--scramble 14` with seeds 303 and 404, 100,744
+scrambled texts, 49,702 read from a tree with an error, 45,786 deferred by
+policy; 0 differences, 0 kernel failures, 0 timeouts. Random-token and
+hand-built texts (the shapes above, the import / class / generic families,
+broken assignments, templates, raw strings, lambdas, CR and CRLF, the
+characters JavaScript and Rust disagree on at every position), 88,674 over
+two seeds, 45,211 of them read: every tree read equal to the wasm tree, 0
+differences, 0 failures, 0 deferrals outside the policy. The same texts of
+one seed on the previous build's walker with the policy forced to `Ascii`:
+19,494 differences, every one the parse warning; this change's tests on
+the previous walker with the policy kept: 16 fail, each on the parse
+warning alone. The crash check (the R walker fed cut and damaged R files of
+R's sources, styler, shiny and the corpus, and Python, Ruby and TypeScript
+files, through `extractFile`): 12,384 cases, 0 crashes, 0 errors that were
+neither `defer:` nor `timeout:`.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build,
+both parsers, on one repository per kernel language, four CFML repositories
+and the test fixtures: 31 of 31 graphs identical each way; ggplot2, shiny,
+Matrix, styler, usethis, S4Vectors, golem, languageserver, tree-sitter-r and
+the corpus's examples, both parsers: 10 of 10 identical (R's own repository
+is not compared as a graph). The every-language sweep over one repository
+per language: the same counts, deferrals and differences per language as
+the previous build, but for R's own row (dplyr with one damaged copy a
+file, 388 texts: 74 deferred before; 58 read from a tree with an error and
+16 deferred by policy now, 0 differences).
+
+**Speed** (interleaved medians of seven rounds, while other agents used the
+machine):
+
+- Folders with files in error, whole-folder extraction on the engine's
+  path, the previous build's kernel arm (which deferred every file with an
+  error) / this build's kernel arm / the reference: the 17 real files with
+  an error 31.8 / 22.1 / 24.9 ms; the corpus's 89 examples 6.3 / 4.2 / 8.0
+  ms; tree-sitter-r 11.3 / 7.7 / 16.6 ms; styler 58.7 / 57.2 / 164.9 ms.
+- Clean path against the previous build (the kernel's own time over a
+  folder in one process, the minimum of nine passes; `r` now asks every
+  text whether it is all ASCII before the parse, and an ASCII text's UTF-8
+  parse may stop early): dplyr 125.9 → 125.2 ms, ggplot2 207.9 → 207.2 ms,
+  shiny 135.4 → 135.3 ms, R's `src/library` 927.6 → 923.7 ms (no shared code
+  changed; 0.1 to 0.6% less on all four).
+- Large files (best of seven, one generated file a shape at 0.3, 1.2 and
+  3.9 MB, kernel against reference): many function assignments with three
+  local errors 88 / 161, 357 / 661, 1,163 / 2,227 ms; one `list(…)` call
+  that never closes, its error at the end 77 / 190, 304 / 748, 979 / 2,475
+  ms; many `R6Class` / `setRefClass` / `setMethod` calls with three local
+  errors 82 / 117, 336 / 485, 1,098 / 1,609 ms. Four times the size costs
+  four times the time on both arms. A broken file is parsed twice in full
+  (UTF-8, then UTF-16), wherever its error is: the clean twins take 711,
+  581 and 679 ms at 3.9 MB, so a broken file costs the kernel 1.6 to 1.7
+  times a clean one, still under the reference's time.
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): the whole walker (622 lines) against `languages/r.ts`,
+line by line, and the paths of the shared extractor an R node reaches: the
+parse warning's count of symbols, the call branch, `extractCall`'s generic
+tail and `createNode`. An empty callee declines through every branch as `null`
+does; a function whose name is a missing node makes nothing and its body is
+not walked, where a variable's value is; "top level" is tree-sitter's own
+parent in both. The hook asks tree-sitter for the parent of every binary
+operator it does not turn into a function, so files of very many top-level
+statements were timed: linear (below). The review raised no finding in the
+code; the commit's title said "a R tree" and is corrected here.
+
+The reviewer's own build and repositories the runs above did not use
+(data.table, knitr, lintr, purrr, rlang, testthat: 1,037 files), macOS:
+random-token and hand-built texts (460 of them written from the reference's
+side before the change was reported) 101,042 over two seeds, every tree equal
+to the wasm tree where read; `--damage 3`, two seeds, 8,159 texts; `--scramble
+8`, two seeds, 11,072 compares, 8,419 on a tree with an error; 0 differences
+in all three. Whole-project graphs against the previous build, one repository
+per language and the six above: 32 of 32 identical. Speed on clean code
+(medians of seven interleaved rounds; the previous kernel build → this one):
+testthat 65.2 → 64.3 ms, knitr 57.5 → 57.0, data.table 68.6 → 68.4, rlang
+129.0 → 128.3. Files of 0.3 / 1.2 / 3.9 MB in shapes of the reviewer's own,
+linear in each: 84,029 top-level statements that are no assignment 49 / 192 /
+652 ms against the reference's 155 / 620 / 2,068; top-level assignments,
+broken, 79 / 306 / 1,002 against 148 / 589 / 1,966; a few functions with very
+long bodies, broken, 67 / 276 / 903 against 139 / 551 / 1,847.
+
+The change was then put on the stack by the reviewer: main gained the Ruby
+heredoc fix after the commit was written, and the Linux ARM build fix and the
+languages below it on the stack touch the same files, so the shared test file,
+the changelog, the document, the plan, the policy table and the routing
+comments were merged keeping every change, this change's section of the test
+file under the next letter; the walker, its own tests and its fixtures are the
+reviewed commit's byte for byte. This change was checked as the third of four
+changes stacked on main in the order they land (the Linux ARM build fix, Dart,
+R, Lua and Luau): each layer on its own tree, and the whole on the head of the
+stack. On this change's own tree, macOS: the build and the kernel build are
+clean; `cargo test --release` 99 passed; the kernel suites 32 files, 1,263
+tests passed. On the head of the stack, macOS: the regression gate (`npm run
+gate`) PASS (174 projects, 171 growth cases, `expected.json` unchanged); the
+full suite 1,035 files passed and 2 skipped, 14,316 tests passed, 0 failed. R
+against the reference there, full objects in emission order: 30,505
+random-token and hand-built texts (the reviewer's 460 among them), every tree
+equal to the wasm tree where read, 0 differences. `kernel-parity.mjs --damage
+1 --scramble 4` over knitr, lintr, purrr and testthat: 4,740 texts, 3,219
+compared (1,521 deferred: a text with an error and a character outside ASCII),
+1,807 of them on a tree with an error, 0 differences; the same sweep over one
+repository of each language landed before (25 ids in 24 sweeps), 0
+differences. Speed on macOS, whole folders on the engine's path, the default
+route against the reference (medians of seven interleaved rounds, node counts
+equal): lintr 374 → 120 ms, testthat 192 → 64.2 ms, data.table 212 → 68.6 ms,
+rlang 405 → 129 ms (2.99 to 3.14 times the reference's speed).
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,310 tests passed; the error-tree test file and the languages' own test files
+36 files, 1,033 tests passed. R against the reference in emission order:
+knitr, lintr, purrr and testthat with damage, 3,118 texts, 694 from a tree
+with an error, 4 differences; 30,505 random-token and hand-built texts, 19
+differences. Each of the 23 holds one no-break space (U+00A0) or one ogham
+space mark (U+1680), which Windows' C library takes for a space and the wasm
+parser does not (measured on the previous stack's run). The native parser's
+tree is clean there, so the kernel reads the text from it, where the
+reference's tree has an error or another shape: the text differs from the
+reference on main's build on Windows as on this one (each was written out and
+run on both). It is the known class in which the two parsers disagree on a
+text outside ASCII, not a read of a tree with an error. R's scanner skips the
+white space before every token by asking the C library (`iswspace`, read in
+its source), which is why R shows more of these texts than the languages
+before it. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on purrr and on one repository of each language
+landed before (25 ids in 24 sweeps); on knitr, lintr and testthat Windows
+reads 1, 4 and 2 texts from a clean native tree that macOS defers, with no
+difference. The reference's own totals are macOS's in 40 of the 44 sweeps: R's
+three differ by the texts Windows reads and macOS defers, and Ruby's rack by
+233 references that the sweep script's back-slash path drops in both engines
+on Windows, on main as here (a fault of the script, not of an engine). Speed
+there, the default route against the reference (medians of three passes, arms
+in turn, twice): lintr 472 → 140 ms, testthat 250 → 74.2 ms (3.37 to 3.38
+times). The full suite: 1,032 files passed and 5 skipped, 14,217 tests passed,
+0 failed.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,310 tests passed; the error-tree and function-pointer test files 795 tests
+passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on knitr, lintr, purrr and testthat, and on one
 repository of each language landed before (25 ids in 24 sweeps); 56 sweeps in
 all (12 more repositories of the languages landed before), 0 differences, and
 the reference's own totals are macOS's in every sweep macOS ran. The full
