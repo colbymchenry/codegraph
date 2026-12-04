@@ -72,8 +72,9 @@ const CANDIDATES: Language[] = [
 /**
  * In the kernel but not routed by default (kernel/index.ts says why). They are
  * covered all the same: each one's cases route it explicitly (`routeFor`).
+ * None today: every language of the kernel is routed by default.
  */
-const OPT_IN: ReadonlySet<Language> = new Set<Language>(['objc', 'pascal', 'cobol', 'cfscript', 'cfquery']);
+const OPT_IN: ReadonlySet<Language> = new Set<Language>([]);
 
 const EXT: Record<string, string> = {
   typescript: 'ts', tsx: 'tsx', javascript: 'js', jsx: 'jsx', java: 'java', python: 'py',

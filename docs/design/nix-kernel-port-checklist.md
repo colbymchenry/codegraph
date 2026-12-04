@@ -126,8 +126,11 @@ EXTENSION_MAP (grammars.ts:144). No content sniffing, no dialect, no preParse.
    `str::trim` is the reverse on both), and `isStaticProjectPath`'s `\s`
    is the same set. Signature slices are UTF-16 (`slice_utf16`,
    `init_signature`); columns UTF-16 (`col16`).
-6. **Deferral: `has_error()` → `defer:`**, like every walker. 0% real-world
-   incidence (§Error incidence), so any deferral is a signal.
+6. **A tree with an error is read, not deferred** (2026-12-02): policy `All`
+   in `tree::policy_for` hands the walker the UTF-16 tree, the reference's
+   own, and the walker adds the reference's parse warning when no symbol
+   survived (docs/design/kernel-error-trees.md, Nix's section). No Nix file
+   defers for a parse error, so any deferral is a signal.
 7. **REF_FLAG_FILE_PATH is NOT needed** — the hook's refs carry only
    {fromNodeId, referenceName, referenceKind, line, column} (nix.ts:163-169,
    :292-298). Verified in every ground-truth dump.
@@ -363,7 +366,8 @@ args, builtins, paren, string, indented-string, dynamic, spath, absolute,
 home, bare `import`), the callPackage zoo, parenthesized callee, select `or`,
 interpolations, with/assert/if/has-attr/unary/binary, lambdas in arguments,
 module `imports`/`modules` lists (every entry shape), same-line duplicate
-ids, CRLF (in-memory) and BOM variants, plus a defer pin.
+ids, CRLF (in-memory) and BOM variants, plus a broken file read by the kernel
+(it was a defer pin until the walker read trees with errors).
 
 ## Probe artifacts (kit `D:\cgwork\rkport\nix\`)
 

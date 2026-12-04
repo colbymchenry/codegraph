@@ -21,7 +21,11 @@ re!(styled_callee, r"^styled\b");
 // PascalCase component gate (#841)
 re!(pascal_case, r"^[A-Z]");
 // extractCall parenthesized-conversion normalization
-re!(paren_conversion, r"^\(\s*\*?\s*([A-Za-z_][\w.]*)\s*\)$");
+// JavaScript's `\s` and ASCII `\w`, spelled out: the `regex` crate's are Unicode.
+re!(
+    paren_conversion,
+    r"^\([\t\n\x0B\x0C\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}]*\*?[\t\n\x0B\x0C\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}]*([A-Za-z_][A-Za-z0-9_.]*)[\t\n\x0B\x0C\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}]*\)$"
+);
 // tsJsCalleeName's dotted chain (`a.b.c`); ASCII classes, as JS's `\w` is
 re!(dotted_chain, r"^[A-Za-z_$][0-9A-Za-z_$]*(?:\.[A-Za-z_$][0-9A-Za-z_$]*)+$");
 // flushFnRefCandidates SIMPLE_NAME
@@ -29,7 +33,11 @@ re!(simple_name, r"^[A-Za-z_$][A-Za-z0-9_$]*$");
 // flushFnRefCandidates QUALIFIED_IMPORT
 re!(qualified_import, r"^[A-Za-z_$][A-Za-z0-9_$.\\]*[.\\]([A-Za-z_$][A-Za-z0-9_$]*)$");
 // captureFnRefCandidates rhs param-storage skip — trailing identifier of LHS
-re!(lhs_last_name, r"([A-Za-z_$][A-Za-z0-9_$]*)\s*$");
+// (`\s` is JavaScript's, as in paren_conversion.)
+re!(
+    lhs_last_name,
+    r"([A-Za-z_$][A-Za-z0-9_$]*)[\t\n\x0B\x0C\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}]*$"
+);
 // extractTsTupleContractNames identifier test
 re!(ident_dollar, r"^[A-Za-z_$][A-Za-z0-9_$]*$");
 // looksLikeVueStoreFile signal (VUE_STORE_FILE_SIGNAL)
@@ -304,13 +312,18 @@ pub fn object_key_name(s: &str) -> String {
 /// (tree-sitter-helpers.ts initSignature): `...` when the initializer is a
 /// hundred units or longer. That is every cut, and the one that stops a unit
 /// short of the hundred so as not to split a surrogate pair is still a cut.
-pub fn init_signature(value_text: &str) -> String {
+/// None for an empty text, as the reference's `if (!text) return undefined`:
+/// an initializer can be a zero-width MISSING node in a tree with an error.
+pub fn init_signature(value_text: &str) -> Option<String> {
+    if value_text.is_empty() {
+        return None;
+    }
     let (sliced, truncated) = slice_utf16(value_text, 100);
-    if truncated || utf16_len(&sliced) >= 100 {
+    Some(if truncated || utf16_len(&sliced) >= 100 {
         format!("= {sliced}...")
     } else {
         format!("= {sliced}")
-    }
+    })
 }
 
 #[cfg(test)]
@@ -348,9 +361,10 @@ mod tests {
 
     #[test]
     fn init_sig_short_and_long() {
-        assert_eq!(init_signature("[1, 2]"), "= [1, 2]");
+        assert_eq!(init_signature("[1, 2]").as_deref(), Some("= [1, 2]"));
+        assert_eq!(init_signature(""), None);
         let long = "x".repeat(150);
-        let sig = init_signature(&long);
+        let sig = init_signature(&long).unwrap();
         assert!(sig.starts_with("= "));
         assert!(sig.ends_with("..."));
         assert_eq!(utf16_len(&sig[2..sig.len() - 3]), 100);
@@ -362,13 +376,13 @@ mod tests {
     fn init_sig_never_splits_a_pair() {
         // 99 units, then a character of two: the hundredth unit is its first half.
         let long = format!("{}😀 and more", "x".repeat(99));
-        assert_eq!(init_signature(&long), format!("= {}...", "x".repeat(99)));
+        assert_eq!(init_signature(&long).unwrap(), format!("= {}...", "x".repeat(99)));
         // The pair ends exactly at the hundred: kept whole.
         let exact = format!("{}😀 and more", "x".repeat(98));
-        assert_eq!(init_signature(&exact), format!("= {}😀...", "x".repeat(98)));
+        assert_eq!(init_signature(&exact).unwrap(), format!("= {}😀...", "x".repeat(98)));
         // A hundred units and no more: the old mark, kept.
-        assert_eq!(init_signature(&"x".repeat(100)), format!("= {}...", "x".repeat(100)));
-        assert_eq!(init_signature(&"x".repeat(99)), format!("= {}", "x".repeat(99)));
+        assert_eq!(init_signature(&"x".repeat(100)).unwrap(), format!("= {}...", "x".repeat(100)));
+        assert_eq!(init_signature(&"x".repeat(99)).unwrap(), format!("= {}", "x".repeat(99)));
     }
 
     /// What a bare JS `.slice(0, n)` becomes once SQLite has stored it: the

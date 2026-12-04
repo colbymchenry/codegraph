@@ -27,8 +27,9 @@
  * namespaces and enclosing classes from the source's braces, which the
  * parser rarely misreads; a class the tree glued into a declaration's type is
  * still walked as a class. Files that parse cleanly keep the tree's scopes.
- * The native kernel defers erroring files to this walker; under its
- * error-extract sweep hatch it must produce the same result.
+ * The native kernel reads an all-ASCII C++ file whose tree has errors itself
+ * (it parses it again as UTF-16, the reference's tree) and must produce the
+ * same result.
  */
 import { describe, it, expect, beforeAll, afterEach } from 'vitest';
 import * as fs from 'fs';
@@ -350,14 +351,13 @@ describe('scanCppBraceScopes', () => {
   });
 });
 
-describe.skipIf(!kernelAvailable || process.env.CODEGRAPH_KERNEL === '0')('C++ brace scopes: native kernel parity (error-extract hatch)', () => {
+describe.skipIf(!kernelAvailable || process.env.CODEGRAPH_KERNEL === '0')('C++ brace scopes: native kernel parity', () => {
   beforeAll(async () => {
     await initGrammars();
     await loadGrammarsForLanguages(['cpp']);
   });
 
   afterEach(() => {
-    delete process.env.CODEGRAPH_KERNEL_CCPP_ERROR_EXTRACT;
     delete process.env.CODEGRAPH_KERNEL_LANGS;
     resetKernelForTests();
   });
@@ -372,13 +372,9 @@ describe.skipIf(!kernelAvailable || process.env.CODEGRAPH_KERNEL === '0')('C++ b
     for (const eol of ['\n', '\r\n']) {
       const source = SHAPES[file]!.replace(/\n/g, eol);
       process.env.CODEGRAPH_KERNEL_LANGS = 'cpp';
-      process.env.CODEGRAPH_KERNEL_CCPP_ERROR_EXTRACT = '1';
+      // A file with parse errors, all ASCII: the kernel reads it, no deferral.
       const viaKernel = tryKernelExtract(file, source, 'cpp');
-      delete process.env.CODEGRAPH_KERNEL_CCPP_ERROR_EXTRACT;
       expect(viaKernel).not.toBeNull();
-      // Without the hatch a file with parse errors defers to wasm. (Asked
-      // second: a deferral is memoized for the same file and source.)
-      expect(tryKernelExtract(file, source, 'cpp')).toBeNull();
       const viaWasm = wasmExtract(file, source);
       expect(canon(viaKernel!)).toEqual(canon(viaWasm));
     }

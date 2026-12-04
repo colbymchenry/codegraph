@@ -252,8 +252,23 @@ describe.skipIf(!kernelBuilt)('kernel Ruby extraction parity', () => {
     if (other) expect(other.filePath).toBeUndefined();
   });
 
-  it('files with parse errors defer to the wasm extractor (recovery is encoding-dependent)', () => {
+  // Ruby is on error-tree policy Ascii (docs/design/kernel-error-trees.md): an
+  // all-ASCII file with a parse error is read from its UTF-16 tree, the
+  // reference's own, and one with a character outside ASCII still defers.
+  it('an all-ASCII file with a parse error is read by the kernel at parity', () => {
     const broken = 'def broken(\n  x = [1,\nend\n';
+    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+    delete process.env.CODEGRAPH_KERNEL;
+    expect(tryKernelExtract('src/broken.rb', broken, 'ruby')).not.toBeNull();
+    assertParity('src/broken.rb', broken, 1);
+    process.env.CODEGRAPH_KERNEL = '0';
+    const viaWasm = extractFromSource('src/broken.rb', broken, 'ruby');
+    delete process.env.CODEGRAPH_KERNEL;
+    expect(viaWasm.nodes.some((n) => n.kind === 'file')).toBe(true);
+  });
+
+  it('a file with a parse error and a character outside ASCII defers to the wasm extractor (recovery is encoding-dependent)', () => {
+    const broken = 'def broken(\n  x = ["é",\nend\n';
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
     expect(tryKernelExtract('src/broken.rb', broken, 'ruby')).toBeNull();

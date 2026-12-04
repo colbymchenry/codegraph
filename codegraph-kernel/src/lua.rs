@@ -32,7 +32,7 @@ use crate::docstring::preceding_docstring;
 use crate::ids;
 use crate::textutil as util;
 use std::collections::{HashSet, VecDeque};
-use tree_sitter::{Node, Parser};
+use crate::tree::{Node, Parser};
 
 /// NAME_STOPLIST (function-ref.ts).
 fn is_stoplisted(name: &str) -> bool {
@@ -91,10 +91,7 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language({language}) failed: {e}"))?;
-    let tree = crate::parse_budget::parse(&mut parser, source)?;
-    if tree.root_node().has_error() {
-        return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
-    }
+    let tree = crate::tree::parse(&mut parser, source, language)?;
 
     let mut w = Walker {
         src: source,
@@ -610,7 +607,7 @@ impl<'t> Walker<'t> {
                 continue;
             }
             // Positional value pairing; a missing value → NO signature key.
-            let signature = value.map(|v| util::init_signature(self.text(v)));
+            let signature = value.and_then(|v| util::init_signature(self.text(v)));
             self.create_node(
                 "variable",
                 &name,

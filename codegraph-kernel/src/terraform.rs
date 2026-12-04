@@ -31,7 +31,7 @@ use crate::textutil as util;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use tree_sitter::{Node, Parser, TreeCursor};
+use crate::tree::{Node, Parser, TreeCursor};
 
 /// BUILTIN_HEADS + BUILTIN_KEYWORDS (terraform.ts:30-39): reference heads
 /// that never resolve to project nodes.
@@ -142,10 +142,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(terraform) failed: {e}"))?;
-    let tree = crate::parse_budget::parse(&mut parser, source)?;
-    if tree.root_node().has_error() {
-        return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
-    }
+    let tree = crate::tree::parse(&mut parser, source, "terraform")?;
 
     let mut w = Walker {
         src: source,
