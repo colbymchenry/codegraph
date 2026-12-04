@@ -86,7 +86,7 @@ pub fn policy_for(language: &str) -> Policy {
         "c" => Policy::All,            // no platform calls; walker at parity on error trees
         "cpp" => Policy::Ascii,        // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
         "rust" => Policy::Ascii,       // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
-        "csharp" => Policy::Defer,     // scanner asks the platform; walker not yet at parity on error trees
+        "csharp" => Policy::Ascii,     // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
         "ruby" => Policy::Defer,       // scanner asks the platform; walker not yet at parity on error trees
         "php" => Policy::Ascii,        // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
         "swift" => Policy::Defer,      // scanner asks the platform; walker not yet at parity on error trees

@@ -55,6 +55,12 @@
  *    objects, in order, errors included, on the text the preParse wrote; LF
  *    and CRLF. A broken PHP file outside ASCII still defers; a clean one does
  *    not. The differences the walker had on clean trees before.
+ * 2o. C# (policy Ascii): broken files extract through the kernel without
+ *    deferring and equal the reference in full objects, in order, errors
+ *    included, on the pre-parsed text both arms parse; LF and CRLF. A broken
+ *    file outside ASCII still defers (unless the preParse blanked its only
+ *    character outside ASCII); a clean one does not. The differences the
+ *    walker had on clean trees before it read trees with errors.
  * 3. A language on policy Defer still defers a broken file.
  * 4. Policy Ascii, set per thread through the test-support export, on
  *    languages that ship on All.
@@ -1886,6 +1892,144 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
     }
   });
 
+  describe('2o. C# reads its all-ASCII trees with errors natively', () => {
+    // The route point hands the kernel the pre-parsed text (`#if` / `#elif` / `#else` /
+    // `#endif` lines blanked, offsets kept), and the reference reads that text too.
+    const preParsed = (filePath: string, s: string): string => EXTRACTORS.csharp?.preParse?.(s, filePath) ?? s;
+
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertCsParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'csharp';
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('csharp', preParsed(filePath, source), 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'csharp');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'csharp');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = canon(viaKernel!);
+      const w = canon(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    it('csharp is on policy Ascii', () => {
+      expect(kernel.debugErrorTreePolicy('csharp')).toBe('ascii');
+    });
+
+    it('broken-shapes.cs, LF and CRLF', () => {
+      assertCsParity('src/broken-shapes.cs', read('broken-shapes.cs'), 'E', 25);
+      assertCsParity('src/crlf-broken-shapes.cs', crlf(read('broken-shapes.cs')), 'E', 25);
+    });
+
+    // One shape per text (kernel-error-trees.md, C#'s table).
+    const SHAPES: Record<string, string> = {
+      'nothing but an error (no symbol: the parse warning)': '$$$ ( ( (\n',
+      // `typeText ? \`${typeText} ${name}\` : name`: the type child is an `ERROR` holding a lone `:`,
+      // whose text `replace(/^:\s*/, '')` leaves empty.
+      'a property whose type is a lone colon': 'class A { Foo : P { get; } }\n',
+      'a property after a modifier and a colon; an accessor that never closes': 'class A { public : X { get; } int P { get => G(; } }\n',
+      'fields whose type or name is cut short': 'class A { public = 5; int a, ; static readonly X = ; const int MAX = ; }\n',
+      'a namespace without a name, then a good one': 'namespace { class A { void M() { G(); } } }\nnamespace B { class C {} }\n',
+      'a file-scoped namespace over a class that never closes': 'namespace N;\nclass A { void M() { G(); }\nusing X;\nclass B {}\n',
+      'base lists cut short': 'class A : { }\nclass B : Base<T, { }\nclass C : I1, , I2 { }\n',
+      'a primary constructor parameter without a name': 'class A(IRepo r, ICache ) : Base(r) { void M() => r.Get(; }\n',
+      'records whose parameter lists never close': 'record R(int A, Foo B;\nrecord struct S(Bar X) { }\nreadonly record struct Q(;\n',
+      'an enum member without a name; an enum value cut short': 'enum E : byte { A, = 2, B, [Obsolete] C = }\nclass U { int F() => (int)E.A; }\n',
+      'a method without a name': 'class A { void (int x) { G(x); } int K() => 1; }\n',
+      'a parameter list that never closes': 'class A { public static async Task<Foo> M(int a, Foo b { await G(); } }\n',
+      'a constructor initializer that never closes': 'class A { A() : base(G() { } ~A() { H(); } }\n',
+      'a method without a body beside a block that reads a constant': 'class A { void M() ; { var y = MAXV; } const int MAXV = 3; }\n',
+      'property and field initializers cut short (`new(` and `=`)': 'class A { List<Foo> P { get; } = new(; Foo Q => new(); int R = ; }\n',
+      'top-level statements with an error': 'var x = F(;\nConsole.WriteLine(x);\nvoid Local() { G(); }\nclass P { }\n',
+      'using directives with nothing to import': 'using ;\nusing static ;\nusing A = ;\nusing global::;\nglobal using X;\nclass C {}\n',
+      'calls cut short (`?.`, `!.`, a parenthesized callee, a generic callee)': 'class A { void M() { a?.B(; x!.Y(; Foo.Create(.Bar(); (myDel)(; nameof(; Foo<int(; } }\n',
+      'chained calls beside errors': 'class A { void M() { Foo.Create(1).Bar(; svc.Get().Run(); x?.Y?.Z(); a!.b!.C(; } }\n',
+      'object creations cut short': 'class A { void M() { var a = new (); var b = new Foo<(; var c = new Ns.(; var d = new global::X.Y(); } }\n',
+      'static member reads and function values beside errors': 'class A { int M() => Foo.Bar + Baz.Q.R +; void N() { btn.Click += Handler; Run(Handler, this.Run0, worker.Run; Action a = Handler, b = ; } void Handler() {} void Run0() {} }\n',
+      'attribute lists that never close': '[Foo(] class A {}\n[assembly: X(]\nclass B { [Get("/x"] void M() {} }\n',
+      'interfaces and a struct with broken members': 'interface I { void M(; int P { get; } }\ninterface J<T> where T : { }\nstruct S { int x; void M( { } }\n',
+      // The preParse blanks the directives and keeps both branches: two openings of one block.
+      'both branches of an `#if` kept, one closing': 'class A {\n#if X\n  void M() {\n#else\n  void M(int a) {\n#endif\n    G();\n  }\n}\n',
+      'an `#if` that opens a class it never closes': 'class A { const int MAXV = 3; void M() { G(MAXV); } }\n#if X\nclass B {\n#endif\n',
+      'syntax newer than the grammar (`allows ref struct`, an extension block)': 'ref struct S<T> where T : allows ref struct { }\nclass A { extension(int x) { void M() {} } }\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertCsParity('src/Shape.cs', text);
+        assertCsParity('src/ShapeCrlf.cs', crlf(text));
+      });
+    }
+
+    it('the parse warning of a file with no symbol is the reference\'s; a namespace and an import are symbols', () => {
+      const result = assertCsParity('src/OnlyErrors.cs', '$$$ ( ( (\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'src/OnlyErrors.cs: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertCsParity('src/ImportOnly.cs', 'using A.B;\n$$$ ( ( (\n').errors).toEqual([]);
+      expect(assertCsParity('src/NamespaceOnly.cs', 'namespace N;\n$$$ ( ( (\n').errors).toEqual([]);
+    });
+
+    it('a broken file outside ASCII defers (policy Ascii); the same file repaired is read', () => {
+      const wide = read('broken-wide.cs');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('csharp', source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('src/BrokenWide.cs', source, 'csharp', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      // The pattern holds no line end, so a CRLF checkout (Windows) is repaired too, and a
+      // pattern that matches nothing fails here by name.
+      const clean = wide.replace('Grüße("ü😀";', 'Grüße("ü😀");');
+      expect(clean).not.toBe(wide);
+      assertCsParity('src/CleanWide.cs', clean, 'C', 5);
+      assertCsParity('src/CleanWideCrlf.cs', crlf(clean), 'C', 5);
+    });
+
+    it('a broken file whose only characters outside ASCII are on directive lines the preParse blanks is read', () => {
+      // The ASCII test is made on the text the kernel is given, the pre-parsed one; the
+      // reference reads nothing from the source as written.
+      for (const text of ['#if FOO // é😀\nclass A { void M( { G(); } }\n#endif\n', 'class A {\n#if NET // ü\n  void M() {\n#else\n  void M(int a) {\n#endif\n    G();\n  }\n}\n']) {
+        for (const source of [text, crlf(text)]) {
+          // eslint-disable-next-line no-control-regex
+          expect(/^[\x00-\x7f]*$/.test(source)).toBe(false);
+          // eslint-disable-next-line no-control-regex
+          expect(/^[\x00-\x7f]*$/.test(preParsed('src/Directive.cs', source))).toBe(true);
+          assertCsParity('src/Directive.cs', source, 'E', 2);
+        }
+      }
+    });
+
+    // Texts with a CLEAN tree the walker read differently before this change: the reference's
+    // `trim()` is JavaScript's, for which U+FEFF is a space. Each defers with an error after it
+    // (policy Ascii).
+    const CLEAN_BEFORE: Record<string, string> = {
+      'a return type whose last segment begins with a BOM': 'class A { Ns.﻿Foo M() => null; }\n',
+      'an instantiated type whose last segment begins with a BOM': 'class A { void M() { var a = new Ns.﻿Foo(); } }\n',
+      'an instantiated generic type with a BOM before its type arguments': 'class A { void M() { var a = new Foo﻿<int>(); } }\n',
+    };
+    for (const [shape, text] of Object.entries(CLEAN_BEFORE)) {
+      it(`clean tree read differently before: ${shape}`, () => {
+        for (const source of [text, crlf(text)]) assertCsParity('src/Clean.cs', source, 'C', 3);
+        expect(() => kernel.extractFile('src/Broken.cs', `${text}class Z { void N( { } }\n`, 'csharp', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      });
+    }
+  });
+
   describe('3. a language on policy Defer still defers a broken file', () => {
     for (const language of Object.keys(SNIPPETS)) {
       it(language, () => {
@@ -1900,8 +2044,8 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
       });
     }
 
-    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript, cfquery, typescript, tsx, javascript, jsx, arkts and php is on Defer', () => {
-      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii', php: 'ascii' };
+    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript, cfquery, typescript, tsx, javascript, jsx, arkts, php and csharp is on Defer', () => {
+      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii', php: 'ascii', csharp: 'ascii' };
       const policies = Object.fromEntries(Object.keys(SNIPPETS).map((l) => [l, kernel.debugErrorTreePolicy(l)]));
       for (const [language, policy] of Object.entries(policies)) {
         expect(policy, language).toBe(shipped[language] ?? 'defer');
