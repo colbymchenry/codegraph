@@ -164,12 +164,15 @@ fn main() {
     // crates.io tree-sitter-swift 0.7.4 tarball's src/ (#3212), the same
     // sources the vendored wasm is built from (swift checklist §Grammar prep),
     // with docs/grammars/tree-sitter-swift.patch applied to scanner.c: its
-    // out-of-memory report uses stdio, which a wasm parser lacks, and both
-    // are built from one scanner. (0.7.4 also carries the `1ULL <<
-    // FAKE_TRY_BANG` fix the previous patch added for MSVC's `try!`.)
+    // out-of-memory report uses stdio, which a wasm parser lacks, and it
+    // carries upstream's 0c5444e4 (in no release yet): a directive word at
+    // the end of the input or before a NUL made the scanner read past the end
+    // of the word's string; both are built from one scanner. (0.7.4 also carries
+    // the `1ULL << FAKE_TRY_BANG` fix the previous patch added for MSVC's
+    // `try!`.)
     //   parser.c  1d332e60ec28e6b398db36e06bf05414061dfbbd3e981b33ff1edfd5159e3e08
     //   scanner.c b0abca0bb8d9e34da210ef0fac14f67c4fb40cb2625c4e51bd42ea80ac59d1b1
-    //   scanner.c 2b78cad2a49da126388acfa67fdac585226f89cd2feaf4326e98289bc253bf87 (patched)
+    //   scanner.c c4f30429af024fbb1f5641bf98c1dfcf1857f390a9699634e4d4baba80c222c5 (patched)
     // Flags crib the tarball's own bindings/rust/build.rs (c11). parser.c is
     // ~20 MB.
     let mut swift = c_build();

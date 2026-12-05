@@ -3920,7 +3920,15 @@ extraction of that text is the reference's. The grammar is the same before and
 after this change. Speed there, the default route against the reference
 (medians of three passes, arms in turn, twice): Kingfisher 605 → 350 ms, vapor
 562 → 387 ms (1.46 to 1.73 times). The full suite: 1,028 files passed and 5
-skipped, 13,947 tests passed, 0 failed.
+skipped, 13,947 tests passed, 0 failed. *Fixed since* (the NUL after
+`#endif`): the scanner matched `#if`, `#elseif`, `#else` and `#endif` against
+string literals and kept a word that had matched up to its terminator as a
+candidate when the next character was a NUL (or the end of the file), so it
+went on matching the bytes after the literal against the text: on Windows the
+native token went on over the NUL, and on macOS the two engines' tokens
+differed after `#elseif` or `#if` and a NUL. A directive word now ends at its terminator, in the vendored
+scanner and in the wasm alike: upstream's commit `0c5444e4`, in no release
+yet, carried in the patch (`docs/grammars/tree-sitter-swift.md`).
 
 **Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
 kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
