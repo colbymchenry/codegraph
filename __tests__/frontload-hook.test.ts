@@ -350,7 +350,10 @@ export class OrderStateMachine {
     const cg = await CodeGraph.init(tmp, { silent: true });
     try { await cg.indexAll(); } finally { cg.destroy(); }
   });
-  afterEach(() => { fs.rmSync(tmp, { recursive: true, force: true }); });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
 
   const hook = (prompt: string): string => runPromptHook(tmp, prompt);
 
@@ -393,6 +396,23 @@ export class OrderStateMachine {
     expect(hook(report)).toContain('Structural context from CodeGraph');
     expect(hook(`<agent-message from="agent-7f3e">\n[Subagent hand-back] ${report}\n</agent-message>`)).toBe('');
   });
+
+  it('skips configured harness notices but keeps questions that quote the same prefix', () => {
+    const notice = 'Background job job-1 exited with code 0. Trace OrderStateMachine.';
+    vi.stubEnv('CODEGRAPH_PROMPT_HOOK_SKIP_PREFIXES', undefined);
+    expect(hook(notice)).toContain('Structural context from CodeGraph');
+    vi.stubEnv('CODEGRAPH_PROMPT_HOOK_SKIP_PREFIXES', '["Background job ", "", 3]');
+    expect(hook(notice)).toBe('');
+    expect(hook('How does OrderStateMachine handle a "Background job " notice?')).toContain('Structural context from CodeGraph');
+  });
+
+  it.each(['not JSON', '{"prefix":"Background job "}', '["", "   ", 3]'])(
+    'keeps ordinary prompts when the skip-prefix setting is unusable (%s)',
+    (configured) => {
+      vi.stubEnv('CODEGRAPH_PROMPT_HOOK_SKIP_PREFIXES', configured);
+      expect(hook('How does OrderStateMachine work?')).toContain('Structural context from CodeGraph');
+    },
+  );
 
   it('uses MEDIUM for indexed prose segments without a strong keyword or verified token', () => {
     for (const prompt of ['como state machine?', 'wie state machine?']) {
