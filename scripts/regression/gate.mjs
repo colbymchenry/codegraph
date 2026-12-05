@@ -81,6 +81,12 @@ const ENGINE_TAG = 'v1.6.5';
  */
 const REAL_FILES = [
   {
+    project: 'real/ky-factory-const',
+    why: '#3612: a default export initialized by a typed factory',
+    url: 'https://raw.githubusercontent.com/sindresorhus/ky/3541888878c4d303a8bc2ad61815f4e048f55a5d/source/index.ts',
+    sha256: 'd988bde0416a6488b099e63dbdf1beb09aaf8f970b702ea6209b168adf29ff6d',
+  },
+  {
     project: 'real/echarts-min',
     why: '#3501: minified bundles that hung the pass that links events to listeners',
     tarball: 'https://registry.npmjs.org/echarts/-/echarts-4.0.4.tgz',
