@@ -6,7 +6,7 @@
  * Hermes Agent, Gemini CLI, Antigravity IDE, Kiro, GitHub Copilot in
  * VS Code / the Copilot CLI / JetBrains IDEs, IBM Bob, Factory Droid,
  * Windsurf, Qwen Code, DeepSeek Harness, Grok Build, Kimi Code, the
- * Qoder CLI, and Pi).
+ * Qoder CLI, Pi, and Mistral Vibe).
  * Defaults to the Claude-only behavior for backwards compatibility
  * when no targets are explicitly chosen and nothing else is detected.
  *
