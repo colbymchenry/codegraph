@@ -63,6 +63,13 @@ Every release ships a self-contained build (bundled Node runtime — nothing to 
 
 As of CodeGraph 1.6.3 the bundled runtime is Node.js 24.22.1, Node's October 2026 security release, which fixes CVE-2026-111497. Every release checks the Node.js it bundles against the checksums nodejs.org publishes.
 
+On Alpine and other musl-based Linux systems, install Node.js 24 and set
+`export CODEGRAPH_NODE_PATH="$(command -v node)"` before running CodeGraph. The
+bundled Node requires glibc; the override selects the system Node for the Linux
+launcher. Set it in the environment of any agent that starts CodeGraph as well.
+If the bundled native parser cannot load on musl, CodeGraph uses its
+WebAssembly parser instead.
+
 ## Uninstall
 
 Changed your mind? One command removes CodeGraph from every agent it configured **and** the CLI itself: every install it finds (standalone bundle, npm global package, launcher link), shown to you before anything is deleted. Pass `--keep-cli` to remove only the agent configurations:

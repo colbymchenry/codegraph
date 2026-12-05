@@ -7,9 +7,10 @@
 // optionalDependency: @colbymchenry/codegraph-<platform>-<arch>. npm installs
 // only the one matching the host, via each package's `os`/`cpu` fields (the
 // esbuild pattern). This shim — run by the user's OWN Node — locates that bundle
-// and execs its launcher, so the real work always runs on the bundled Node 24
-// (with node:sqlite), regardless of the user's Node version. The user's Node is
-// only ever a launcher; even an ancient version can run this file.
+// and execs its launcher, so the real work normally runs on the bundled Node 24
+// (with node:sqlite), regardless of the user's Node version. On Linux,
+// CODEGRAPH_NODE_PATH opts into another Node, for example on musl-based systems.
+// Without that override the user's Node only launches this file.
 //
 // Self-heal (issue #303): some registries — notably the npmmirror/cnpm mirrors,
 // and some corporate proxies — don't reliably mirror the per-platform

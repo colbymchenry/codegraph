@@ -74,6 +74,41 @@ afterEach(() => {
 });
 
 describe('bundled launchers (#1278)', () => {
+  it.runIf(process.platform === 'linux')('uses the explicitly selected system Node and preserves arguments and flags', () => {
+    const { root, bundle } = stage();
+    const alternate = path.join(root, 'system node');
+    fs.copyFileSync(process.execPath, alternate);
+    fs.chmodSync(alternate, 0o755);
+    probe(bundle);
+    const args = ['two words', '', '$literal', '*.ts'];
+    const result = invoke(bundle, 'codegraph "$@"', args, {
+      CODEGRAPH_NODE_PATH: alternate,
+      CODEGRAPH_HOST_PPID: '12345',
+    });
+    expect(result.status, result.stderr).toBe(23);
+    const output = JSON.parse(result.stdout);
+    expect(output.args).toEqual(args);
+    expect(output.flags).toEqual(['--liftoff-only', '--disable-warning=ExperimentalWarning', '--max-semi-space-size=16']);
+    expect(output.host).toBe('12345');
+    expect(fs.realpathSync(output.exe)).toBe(fs.realpathSync(alternate));
+  });
+
+  it.runIf(process.platform === 'linux')('does not silently use the bundled runtime when the selected Node is missing', () => {
+    const { root, bundle } = stage();
+    probe(bundle);
+    const result = invoke(bundle, 'codegraph --version', [], { CODEGRAPH_NODE_PATH: path.join(root, 'missing node') });
+    expect(result.status).not.toBe(23);
+    expect(result.status).not.toBe(0);
+  });
+
+  it.runIf(!windows)('does not change the macOS launcher when the Linux override is set', () => {
+    const { root, bundle } = stage('darwin');
+    probe(bundle);
+    const result = invoke(bundle, 'codegraph --version', [], { CODEGRAPH_NODE_PATH: path.join(root, 'missing node') });
+    expect(result.status, result.stderr).toBe(23);
+    expect(fs.realpathSync(JSON.parse(result.stdout).exe)).toBe(fs.realpathSync(path.join(bundle, 'node')));
+  });
+
   it.runIf(!windows)('preserves POSIX arguments, exit status, runtime flags and host PID', () => {
     checkForwarding(stage().bundle);
   });
