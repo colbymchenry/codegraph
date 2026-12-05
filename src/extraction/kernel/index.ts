@@ -204,6 +204,13 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // (column-0 GoTo labels, `x!Key` dictionary access, unsupported `Default`
   // members) — SCrawler/PCL sweeps use --max-deferral 0.2; a deferral JUMP is
   // the bug signal. preParse (the appended final newline) rides the hoist.
+  // VB.NET reads its all-ASCII files with parse errors natively too
+  // (2026-12-04), on the same UTF-16 parse as C++, from the text its preParse
+  // wrote, at parity in emission order (docs/design/kernel-error-trees.md):
+  // its scanner asks the platform about characters, so a VB.NET file with a
+  // parse error and a character outside ASCII still defers. That is most of
+  // them in real code: Visual Studio writes a byte order mark at the start of
+  // a file, and a file with one is not all ASCII.
   'vbnet',
   // Milestone 1 (2026-11-30): parity swept 0-diff on terraform-aws-vpc /
   // terraform-google-kubernetes-engine / cloudposse terraform-aws-components

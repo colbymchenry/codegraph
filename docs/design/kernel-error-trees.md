@@ -2,7 +2,7 @@
 
 **Status:** the mechanism is in every walker; Python, Java, Go, C, Objective-C, Pascal, Solidity, Nix, COBOL, Erlang, CFScript and CFQuery use it for
 every file (policy `All`; Python, Java, Go, C, Objective-C and Pascal parse
-every file once, as UTF-16 only: "Which parse comes first" below) and C++, Rust, TypeScript, TSX, JavaScript, JSX, ArkTS, PHP, C#, Ruby, Swift, Kotlin, Scala, Dart, R, Lua and Luau for every all-ASCII file (policy `Ascii`);
+every file once, as UTF-16 only: "Which parse comes first" below) and C++, Rust, TypeScript, TSX, JavaScript, JSX, ArkTS, PHP, C#, Ruby, Swift, Kotlin, Scala, Dart, R, Lua, Luau and VB.NET for every all-ASCII file (policy `Ascii`);
 every other language still defers a tree with an error (policy `Defer`). This document is the design, the evidence, and the recipe for
 moving one more language over.
 
@@ -5257,6 +5257,317 @@ sweeps in all (12 more repositories of the languages landed before), 0
 differences, and the reference's own totals are macOS's in every sweep macOS
 ran. The full suite: 1,035 files passed and 2 skipped, 14,306 tests passed, 0
 failed. Speed was not measured on Linux.
+
+## VB.NET (policy `Ascii`)
+
+The vendored VB.NET grammar's scanner asks the platform about characters
+(`iswalpha` and `towlower`), so its UTF-16 tree is the reference's only for
+an all-ASCII text: `vbnet` is on `Ascii`, as C++, Rust and the TypeScript
+family are. A VB.NET file with a parse error and a character outside ASCII
+still defers, with the ordinary `defer:` message; every other VB.NET file is
+read natively. VB.NET has a `preParse`, `ensureTrailingNewline`: the grammar
+has no end-of-file token, so a text that does not end in a newline gets one.
+The route point applies it before the kernel is called, so the text parsed
+again as UTF-16 is the pre-parsed one, the reference's own: a file with and
+without a final newline, LF and CRLF, one whose lines end in a lone CR, an
+empty file and one line with no newline each give the reference's line
+count, positions and texts. No VB.NET path reads the source as written.
+`languages/vbnet.ts` keeps no state between files or calls and has no branch
+that tests `hasError` or names `ERROR`. VB.NET is in `STATIC_MEMBER_LANGS`
+(its member reads, `extractVbMemberRead`) and in none of `VALUE_REF_LANGS`,
+`TYPE_ANNOTATION_LANGUAGES` or the function-value specs, so the
+value-reference flush and its look at a scope's next sibling are not
+VB.NET's. Its `functionTypes` is empty: the body walker extracts no nested
+function, and a method written in a body is walked as code, by both. The work
+was the walker (`vbnet.rs`) read against `languages/vbnet.ts` and every path
+of `tree-sitter.ts` and `tree-sitter-helpers.ts` a VB.NET node reaches,
+function by function, and a search of the trees for each place where the
+reference reads an absent or EMPTY child.
+
+| Shape (in a tree with an error) | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse (`$$$ ( ( (`, `F(`) | warns `parse produced no symbols (tree has errors)`; every node but the file is a symbol, the namespace node and an import too | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| a `With` block over empty parentheses, read through by `.Run()` and `.Value` (`With ()`: a zero-width MISSING identifier inside) | the receiver path is `''`, and `!receiver` makes no `calls` and no `references` | `extractCall` (vbnet branch), `extractVbMemberRead` | `calls .Run`, `references .Value` | an empty receiver is none |
+| a member read or written through empty parentheses (`y = ().Baz`, `().Baz = 1`, `.X = ().Y` in an initializer) | the same, `!receiver` | `extractVbMemberRead` | `references .Baz` | the same |
+| a path one link or more past an empty head (`().Baz.Qux`, `With ().B`, a `With .Inner` nested in `With ()`) | `head ? … : null` | `vbReceiverPath` | `.Baz.Qux`, `.B.Run`, `.Inner` | an empty head is none |
+| a declaration whose name is a zero-width MISSING identifier (class, module, structure, interface, enum, method, property, field, event, delegate, namespace) | `createNode` makes nothing for `''`; the body of a class, a method or an event is not walked; a delegate's and a namespace's children are | `createNode`, `extractFilePackage`, the hook | the same | none |
+| a method, a property, a field or a `Dim` outside a class-like scope (at the top of the file, after recovery closed the class) | `extractMethod` is `extractFunction` (there is no parent of type `object` in this grammar), a property or a field is walked as children, a `Dim` is a variable whose initializer is not walked | `dispatchNode`, `extractMethod`, `extractFunction`, `extractVariable` | the same | none |
+| a method without its `End Sub`, `Sub New` with a broken parameter list | the node is its own body (`resolveBody`): it ends where recovery closes it, and so does its `endLine`; `Sub New` is a method named `New` whatever its parameters | `createNode`, `extractMethod`, the hook | the same | none |
+| `Imports` with nothing after it, `Imports X =` | the hook's last name child: none gives no node and no reference (an `Imports` alone may take the next line's first word as its name) | `extractImport` (vbnet.ts) | the same | none |
+| an `As` without its type, a generic type that never closes | the first `as_clause`'s `declared_type`, absent or cut: no return type | `extractVbnetReturnType` | the same | none |
+| `Inherits` / `Implements` with no name, or a list that ends in a comma | only name children, an empty name after the `(Of …)` strip skipped | `extractInheritance` | the same | none |
+| an attribute that never closes (`<Serializable` above a class) | the `attribute` is a child of an `ERROR`, never a declaration's direct child, so `extractDecoratorsFor`, which is not language-gated, reads nothing | `extractDecoratorsFor` | no decorators | none |
+| the errors real VB.NET code has for this grammar: an omitted first argument (`Save(, True)`), a one-line `If … Then AddHandler …`, a handler added as a one-line lambda, a `Default` property, a `Select` without `Case`, a one-line `If … Then Yield`, a label inside a `Try`, a nullable `ByRef` parameter, an array bound written with `To`, `x!Key` | read as the tree stands | — | the same | none |
+| an `ERROR` child of the file, of a class, of a body | recursed into like any node | `dispatchNode`, `visitFunctionBody` | `named_children` includes `ERROR` | none |
+| a VB.NET text with an error and a character outside ASCII (a byte order mark first among them) | — | — | defers (`Ascii`) | none |
+
+Which rows a text reaches: this change's tests and hand-built texts were run
+on the previous build's walker with the policy forced to `Ascii`. Every
+empty-receiver row and the parse warning change the result there: 31 of the
+test file's VB.NET tests fail on the previous walker with the policy kept,
+each on the parse warning or on a path that starts with an empty receiver.
+The empty receiver is reached only through parentheses: in 120,148 texts
+searched (random tokens, templates of `With` blocks and member accesses, the
+hand-built texts with one or two tokens dropped or put in), error recovery
+put a zero-width MISSING identifier as a `With` block's expression in 2
+(`With :`, with no member read in the block) and as a member access's object
+in none; inside parentheses, in many. No tree of the corpora below or of the
+searched texts holds a zero-width node of the kinds whose parent either side
+reads (member accesses, `With` reads, initializers, object creations, `With`
+statements, calls and index reads). An `attribute` outside an
+`attribute_list` is never a declaration's child: in the corpora below 1,101,
+941 of them in a `global_attribute_section` (an `<Assembly: …>` line) and 160
+in an `ERROR`; in the searched texts 794, every one in an `ERROR`.
+
+Read against the reference with no change needed: the hook (an event is a
+`field` named by its `name` field, a Custom Event's blocks walked only for a
+node made; `Sub New` is a method named `New`, its body walked);
+`hasModifier`'s seven patterns (`/^private$/i` and the rest: JavaScript's
+`/i` without `u` folds ASCII letters only, which is `eq_ignore_ascii_case`;
+a MISSING modifier is `''` and matches none) and the order of
+`getVisibility`'s tests; `extractVbnetReturnType` (`trim()`, `\s`, `\b`,
+`\w` and `/i` the JavaScript way, the non-nesting `(Of …)` strip);
+`extractImport`'s last name child and trimmed statement; the namespace node
+of the first `namespace_declaration` (an empty name makes none);
+`extractClass`, `extractAggregate`, `extractInterface`, `extractEnum` with
+`extractEnumMembers` and its fallbacks (a VB.NET enum member has no
+`class_body`); `extractProperty` with `propertyBodies` (the declaration
+walked whole) and its type scan; `extractField` (declarators direct or in a
+`variable_declaration`, each walked whole); `extractTypeAlias`;
+`extractCall`'s vbnet branch (`toLowerCase` of `Me` / `MyBase` / `MyClass`:
+no character outside ASCII lowercases into those letters, so the ASCII
+compare is exact); `extractInstantiation` and the constructor-shaped array
+creation; `vbReceiverPath`'s other arms and `isVbSplitNew`; the docstring
+walk (tree-sitter's own `parent` and `prev_named_sibling`). Generic paths a
+VB.NET node reaches and leaves without output: `extractAssignedObjectOwner`
+and `extractLocalObjectOwner` (VB.NET has `assignment_expression` and
+`variable_declarator`, but no object-literal kind, and the owning of object
+literals is TypeScript's and JavaScript's alone) and `extractInheritance`'s
+other branches (their kinds are not VB.NET's). The walker reads parents from
+the chain of ancestors its walk descended through, where the reference asks
+tree-sitter (`vbWithTarget`, a member initializer's object creation, the body
+walker's root): a node the walk reaches through `named_children` has the
+walk's node as its tree-sitter parent unless it is zero-width, and no node
+whose parent either side reads is (above).
+
+**Byte order marks.** Visual Studio begins a VB.NET file with a byte order
+mark, and a file with one is not all ASCII: of the 578 files with an error in
+the eight corpora below, 562 begin with a mark and 14 more hold Chinese text
+(PCL2); 2 are all ASCII. So most real VB.NET files with an error still defer
+by policy. The same files with their mark taken off (the derived corpus
+below) are read natively at parity. The shared parse step is unchanged.
+
+Shapes left deferring: a VB.NET file with a parse error and a character
+outside ASCII (policy): 576 of the 578 files with an error in the corpora
+below, 562 of them beginning with a byte order mark.
+
+Reference bugs met and kept: none new. (The ones the port already preserves
+are listed in `docs/design/vbnet-kernel-port-checklist.md`.)
+
+### Results for VB.NET
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Where the errors are.** On the grammar in use (the patched revision
+`docs/grammars/tree-sitter-vbnet.md` describes), with the pre-parsed text:
+PolicyPlus (94 files) has no file whose tree has an error, CompactGUI 1 of
+61, staxrip 4 of 145, PCL2 14 of 113, SCrawler 42 of 314, the .NET desktop
+guide's VB.NET samples 85 of 1,578, Roslyn's VB.NET compiler sources 33 of
+919 and its VB.NET test sources 399 of 475. What breaks a tree is syntax the
+grammar lacks: an omitted first argument (`Save(, True)`), a one-line `If`
+that adds a handler or yields, a `Default` property (`Default` reads as a
+label), a handler added as a one-line lambda, a `Select` without `Case`,
+a nullable `ByRef` parameter, an array bound written with `To`. Of those 578
+files 2 are all ASCII and are now read natively; 576 still defer by policy,
+562 of them because they begin with a byte order mark and 14 because they hold
+Chinese text. To read real broken code at scale, every file of those corpora
+that begins with a byte order mark and is otherwise all ASCII was copied with
+the mark taken off (3,288 files, 539 of them with an error): those are read
+natively and compared below as "the copies without a mark".
+
+**Parity, real code** (`kernel-parity.mjs --lang vbnet`, then the
+emission-order check over the same files; files read from a tree with an
+error in brackets, files deferred by policy after them): PolicyPlus 94 (0),
+CompactGUI 61 (1), staxrip 145 (1, 3 deferred), PCL2 113 (0, 14 deferred),
+SCrawler 314 (0, 42 deferred), the desktop guide's samples 1,578 (0, 85
+deferred), Roslyn's compiler sources 919 (0, 33 deferred) and test sources
+475 (0, 399 deferred); the copies without a mark: SCrawler 306 (42), staxrip
+122 (3), the desktop guide's samples 1,461 (84), Roslyn's compiler sources
+903 (32) and test sources 453 (378), CompactGUI 43 (0). 0 kernel failures,
+and 0 differences in sets and in emission order but one file: Roslyn's test
+`Semantic/Binding/T_68086.vb` (a clean tree, as written and without its
+mark), on which the reference's JavaScript stack overflows (`Maximum call
+stack size exceeded`) and the kernel reads the file whole, the class the
+Rust and Dart sections record; the previous build gives the same difference.
+(Roslyn's test sources are compared file by file only.)
+
+**Parity, damaged and scrambled code** (PolicyPlus and the copies without a
+mark, 3,382 files): `--damage 4` with seeds 101 and 202, 27,056 damaged texts
+(33,820 compares with the files as written), 13,007 read from a tree with an
+error, 3,030 deferred by policy; `--scramble 16` with seeds 303 and 404,
+108,224 scrambled texts, 55,792 read from a tree with an error, 49,749
+deferred by policy; 0 kernel failures, 0 timeouts, and 0 differences but
+`T_68086.vb` and its damaged copies (6 clean and 1 with an error), each the
+reference's stack overflow above. Random-token and hand-built texts
+(`lang-adversarial`, the shapes above, every declaration with and without a
+name, `With` blocks and initializers, directives, attributes, continuations,
+the real causes, the file ends, characters JavaScript and Rust disagree on),
+two seeds: 82,713 texts, 82,433 with an error tree, 41,269 read: every tree
+read through the policy equal to the wasm tree, 0 differences, 0 failures, 0
+deferrals outside the policy; with the receiver texts added, 6,894 more, 0
+differences. The same texts on the previous build's walker with the policy
+forced to `Ascii`: 17,093 differences of one seed, every one the parse
+warning, and 2,638 of the added ones, 69 of them an empty receiver and the
+rest the parse warning. The crash check (the walker fed cut and damaged
+VB.NET files, as written and without their mark, and C# and Python files,
+through `extractFile`): 16,659 cases, 0 crashes, 0 errors that were neither
+`defer:` nor `timeout:`.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build,
+both parsers, on one repository per kernel language, four CFML repositories,
+the test fixtures and the VB.NET projects (CompactGUI, staxrip, PCL2,
+SCrawler, the desktop guide's samples): 35 of 36 identical each way; the
+desktop guide's samples identical with the resolver in one process
+(`CODEGRAPH_NO_PARALLEL_RESOLVE=1`), both parsers, since its default-mode
+graph varies from run to run on the previous build against itself (a few
+`references` edges to same-named fields of different samples), the class the
+port checklist records for Roslyn's compiler sources, which are compared the
+same way: identical, both parsers. The every-language sweep over one repository per language:
+the same counts, deferrals and differences per language as the previous
+build, but for VB.NET's own row (PolicyPlus with one damaged copy a file, 188
+texts: 56 deferred before; 1 read from a tree with an error and 55 deferred by
+policy now, 0 differences).
+
+**Speed** (macOS, the machine otherwise idle under one lock):
+
+- Folders with errors, whole-folder extraction on the engine's path, medians
+  of seven interleaved rounds (the previous build's kernel arm, which deferred
+  every file with an error / this build's kernel arm / the reference):
+  SCrawler as written (42 of 314 files with an error, all deferred by policy
+  on both builds) 864.7 / 863.3 / 1,136.2 ms; the copies without a mark of
+  SCrawler (42 of 306) 857.5 / 606.8 / 1,126.3 ms and of Roslyn's test sources
+  (378 of 453) 61,535 / 29,386 / 51,312 ms.
+- Clean path against the previous build, the kernel's own time over the
+  clean files alone (minimum of five passes in one process, the two builds
+  alternating, medians of seven rounds; `vbnet` now asks every text whether
+  it is all ASCII before the parse; no shared code changed): PolicyPlus 70.3
+  → 70.4 ms, staxrip 514.9 → 514.9 ms, SCrawler 318.4 → 317.2 ms, CompactGUI
+  30.8 → 30.7 ms (within 0.4% either way).
+- Large files (the engine's path, best of five, this build against the
+  reference and against the previous build's engine path, which deferred; 0.3
+  / 1.2 / 3.9 MB, all ASCII; ms): many small classes each with one local
+  error 106 / 390 / 1,234 against 188 / 762 / 2,524 and 259 / 1,048 / 3,466;
+  one `InitializeComponent`-like method whose last statement never closes (the
+  error at the end, so the file is parsed twice in full) 79 / 322 / 1,049
+  against 152 / 638 / 2,118 and 188 / 779 / 2,586; one class of many members
+  where a call that never closes leaves the rest of the file to error
+  recovery 853 / 2,839 / 7,062 against 487 / 2,077 / 6,823 and 909 / 3,926 /
+  12,859. The last is slower than the reference, and the parse is why: tree-
+  sitter's recovery of that file costs the native parser what it costs the
+  wasm one (433 / 1,859 / 6,138 ms natively, 444 / 1,908 / 6,349 ms in wasm,
+  as UTF-8 and as UTF-16 alike), and the kernel parses it twice, as UTF-8 and
+  then as UTF-16, where the reference parses once; the walk is a few percent.
+  Four times the size costs 3.3 to 4.3 times the time and 3.25 times the
+  size 2.5 to 3.3 times, on both arms: linear in the size. The clean twins: 32 / 129 / 423, 62 / 247 / 803 and 41 / 167 /
+  542 ms, the same as the previous build's.
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): the three changed places against `extractCall`'s VB.NET
+branch, `extractVbMemberRead` and `vbReceiverPath`, and then every path of the
+reference a VB.NET node reaches against the walker: the dispatch ladder row by
+row, the body walker, the method, function, interface, class-like, enum,
+property, field, variable, delegate, import and package extractors, and the
+docstring walk, which asks tree-sitter for parents and siblings in both
+engines. The decorator pass, which no language gates, was shown to read
+nothing from the grammar itself: an `attribute` is only ever a child of an
+attribute list, never a declaration's own child. The review raised one
+finding, outside the code: the document counted 4 clean damaged copies of one
+Roslyn test file where the logs have 6; it is corrected in the commit as it
+lands.
+
+The reviewer's own build and repositories the runs above did not use
+(CodeConverter 143 files, winforms 138, Mono's VB compiler 4,746; 104, 134 and
+86 of them begin with a byte order mark), each as written and with the mark
+taken off, macOS: random-token and hand-built texts (3,506 hand texts, 3,153
+of them written from the reference's side before the change was reported and
+325 after reading it) 320,402 over two seeds, every tree read equal to the
+wasm tree; `--damage 3`, two seeds, 79,237 texts, 28,196 read from a tree with
+an error; `--scramble 8`, two seeds, 107,462 compares, 82,106 on a tree with
+an error; 0 differences in all three. Taking the mark off moves the damaged
+copies read natively from 78 to 248 in CodeConverter and from 3 to 167 in
+winforms. Whole-project graphs against the previous build: 30 of 30 identical
+(one repository per language, CodeConverter and winforms as written and
+without the mark). The desktop guide's samples on the reviewer's builds: the
+previous build differs from itself in the default mode, twice out of twice,
+and the previous build against this one is identical with the resolver in one
+process, with both parsers. Speed (medians of seven interleaved rounds; the
+previous kernel build → this one): CodeConverter 186.3 → 156.2 ms, winforms
+55.0 → 54.6; without the mark 186.8 → 133.8 and 54.8 → 50.6. Files of 0.3 /
+1.2 / 3.9 MB in four shapes of the reviewer's own: clean ones equal to the
+previous kernel build; broken ones linear and about twice as fast as the
+reference in three (a long method body 69 / 281 / 841 ms against 142 / 568 /
+1,898; very many classes 59 / 238 / 780 against 115 / 459 / 1,518; one class
+of very many members 61 / 246 / 690 against 112 / 439 / 1,412) and slower in
+one (a designer file whose first statement never closes: 1,020 and 4,724 ms
+against 635 and 3,047 at 0.3 and 1.2 MB; at 3.9 MB both engines stop at the
+parser's 10-second limit).
+
+The change was then put on the stack by the reviewer. The tree it was written
+on is main's but for paragraphs the previous landings added to the design
+document, so only that document was merged, keeping every line of both; every
+other file is the reviewed commit's byte for byte, and the one corrected count
+is the only edit. This change was checked as the second of five changes
+stacked on main in the order they land (the Swift grammar fix, VB.NET,
+Terraform, the Erlang reader fix, the closing test of the Defer policy): each
+layer on its own tree, and the whole on the head of the stack. On this
+change's own tree, macOS: the build and the kernel build are clean; `cargo
+test --release` 99 passed; the kernel suites 32 files, 1,371 tests passed. On
+the head of the stack, macOS: the regression gate (`npm run gate`) PASS (174
+projects, 171 growth cases, `expected.json` unchanged); the full suite 1,037
+files passed and 2 skipped, 14,588 tests passed, 0 failed. VB.NET against the
+reference there, full objects in emission order: 140,134 random-token and
+hand-built texts (the reviewer's 3,506 hand texts among them), every tree
+equal to the wasm tree where read, 0 differences. `kernel-parity.mjs --damage
+1 --scramble 4` over CodeConverter and winforms as written, and CodeConverter,
+winforms and Mono's VB compiler sources with their byte order marks taken off:
+6,510 texts, 4,319 compared (2,191 deferred: a text with an error and a
+character outside ASCII), 2,561 on a tree with an error, 0 differences. The
+same sweep over one repository of each language landed before (29 ids in 28
+sweeps): 0 differences. Speed on macOS, whole folders on the engine's path,
+the default route against the reference (medians of seven interleaved rounds,
+node counts equal): CodeConverter 261 → 156 ms, winforms 135 → 55.1 ms, Mono's
+VB compiler without its marks 876 → 417 ms, winforms without its marks
+136 → 50.4 ms (1.67 to 2.70 times the reference's speed).
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,402 tests passed; the error-tree test file and the languages' own test files
+17 files, 1,006 tests passed. VB.NET against the reference in emission order:
+the same five folders with damage, 4,275 texts, 1,044 from a tree with an
+error, 0 differences; 140,134 random-token and hand-built texts, 0
+differences. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on winforms as written and on winforms and Mono's
+VB compiler sources without their marks; CodeConverter's two sweeps lack two
+files with Japanese names that the guest's `tar` did not extract, and macOS
+without those two files gives Windows' lines exactly, the reference's totals
+too. On one repository of each language landed before (29 ids in 28 sweeps)
+the counts are macOS's but for R's lintr, which differs as it did on the
+previous stack (texts with a character Windows' C library takes for a space).
+Speed there, the default route against the reference (medians of three passes,
+arms in turn, twice): CodeConverter 347 → 215 ms, winforms 178 → 80.9 ms,
+Mono's VB compiler without its marks 1,098 → 635 ms (1.62 to 2.20 times). The
+full suite: 1,034 files passed and 5 skipped, 14,489 tests passed, 0 failed.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,402 tests passed; the error-tree and function-pointer test files 887 tests
+passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on the five VB.NET sweeps and on one repository
+of each language landed before (29 ids in 28 sweeps); 49 sweeps in all (12
+more repositories of the languages landed before), 0 differences in VB.NET and
+in the languages landed before, and the reference's own totals are macOS's in
+every sweep macOS ran. The full suite: 1,037 files passed and 2 skipped,
+14,578 tests passed, 0 failed. Speed was not measured on Linux.
 
 ## The recipe: moving one more language off `Defer`
 
