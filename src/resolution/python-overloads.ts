@@ -23,8 +23,12 @@ import { nodesNamed } from './nodes-around';
 /** Per context: a def's id → the id of the def a call to it runs, or null when that is the def itself. */
 const RUNS_INSTEAD = new WeakMap<ResolutionContext, Map<string, string | null>>();
 
+/** Per context: by file and name, that file's defs of the name grouped by qualified name and kind. */
+const SCOPES = new WeakMap<ResolutionContext, Map<string, Map<string, Node[]>>>();
+
 export function clearPythonOverloadMemos(context: ResolutionContext): void {
   RUNS_INSTEAD.delete(context);
+  SCOPES.delete(context);
 }
 
 /** The modules whose `overload` marks a stub. */
@@ -57,9 +61,7 @@ export function preferPythonImplementation(
 /** The implementation a stub stands for: the first `def` of its scope and name below it that is no stub. */
 function implementationOf(def: Node, context: ResolutionContext): string | null {
   if (def.language !== 'python' || (def.kind !== 'function' && def.kind !== 'method')) return null;
-  const named = context.getNodesInFileNamed?.(def.filePath, def.name) ??
-    nodesNamed(context, def.filePath, def.name).filter((n) => n.name === def.name);
-  const scope = named.filter((n) => n.kind === def.kind && n.qualifiedName === def.qualifiedName);
+  const scope = scopeOf(def, context);
   // The one def of its name in its scope: the common case, decided without reading the file.
   if (scope.length < 2) return null;
   const overload = overloadSpellings(def.filePath, context);
@@ -67,6 +69,32 @@ function implementationOf(def: Node, context: ResolutionContext): string | null 
   if (!isOverloadStub(def, lines, overload)) return null;
   const below = scope.filter((n) => n.startLine > def.startLine).sort((a, b) => a.startLine - b.startLine);
   return below.find((n) => !isOverloadStub(n, lines, overload))?.id ?? null;
+}
+
+/**
+ * The defs of `def`'s scope: its file's defs of its name, of its kind and
+ * qualified name. The file's defs of the name are grouped once: for N classes
+ * of one file that each declare the name, going through all N for every
+ * target cost N * N (#3638).
+ */
+function scopeOf(def: Node, context: ResolutionContext): Node[] {
+  let byFile = SCOPES.get(context);
+  if (!byFile) SCOPES.set(context, (byFile = new Map()));
+  const fileKey = `${def.filePath}\0${def.name}`;
+  let groups = byFile.get(fileKey);
+  if (!groups) {
+    const named = context.getNodesInFileNamed?.(def.filePath, def.name) ??
+      nodesNamed(context, def.filePath, def.name).filter((n) => n.name === def.name);
+    groups = new Map();
+    for (const n of named) {
+      const key = `${n.kind}\0${n.qualifiedName}`;
+      const same = groups.get(key);
+      if (same) same.push(n);
+      else groups.set(key, [n]);
+    }
+    byFile.set(fileKey, groups);
+  }
+  return groups.get(`${def.kind}\0${def.qualifiedName}`) ?? [];
 }
 
 /**
