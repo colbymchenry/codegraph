@@ -5,6 +5,7 @@
  */
 
 import { importsBoundTo } from './import-lookup';
+import { withoutImplementedObjcPrototypes } from './objc-function-prototypes';
 import * as fs from 'fs';
 import * as path from 'path';
 import { readRegularFileSync } from '../file-limits';
@@ -1994,8 +1995,7 @@ export function matchFunctionRef(
     };
   }
 
-  const named = context
-    .getNodesByName(ref.referenceName)
+  const named = withoutImplementedObjcPrototypes(context.getNodesByName(ref.referenceName), ref, context)
     .filter(
       (n) =>
         (n.kind === 'function' ||
@@ -16926,7 +16926,7 @@ export function matchByExactName(
   // Import statements are dropped from the name's nodes once, not for each
   // reference to it: every `use crate::…` of a Rust project is an import
   // named `crate`, and each of them went through all the others.
-  const named = withoutImportNodes(context.getNodesByName(ref.referenceName));
+  const named = withoutImportNodes(withoutImplementedObjcPrototypes(context.getNodesByName(ref.referenceName), ref, context));
   const sameName = outOfRepoCall ? innerScopeShadows(named, ref, context) : named;
   // `NAME(...)` where NAME is a function-like macro somewhere in the project is
   // an expansion or a call to a same-named function — never the macro itself
@@ -38586,7 +38586,7 @@ export function matchFuzzy(
   const lowerName = ref.referenceName.toLowerCase();
 
   // Use pre-built lowercase index for O(1) lookup instead of scanning all nodes
-  const candidates = callableNodes(context.getNodesByLowerName(lowerName));
+  const candidates = callableNodes(withoutImplementedObjcPrototypes(context.getNodesByLowerName(lowerName), ref, context));
 
   // Filter to callable kinds only (function, method, class)
   const typeRef = isDotNetTypeRef(ref, context);

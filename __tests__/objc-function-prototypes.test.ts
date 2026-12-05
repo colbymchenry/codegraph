@@ -192,6 +192,36 @@ void Run(int (*callback)(int)) { extern int Local(int); callback(1); }
     });
   }
 
+  for (const [label, files, expected] of [
+    ['Swift callers', {
+      'API.h': 'int External(int n);\n',
+      'API.m': '#import "API.h"\nint External(int n) { return n; }\n',
+      'Use.swift': 'import Foundation\nfunc Use() -> Int32 { return External(2) }\n',
+    }, 'API.m'],
+    ['Swift C exports', {
+      'API.h': 'int External(int n);\n',
+      'API.swift': '@_cdecl("External")\npublic func External(_ n: Int32) -> Int32 { return n }\n',
+      'Use.m': '#import "API.h"\nint Use(void) { return External(2); }\n',
+    }, 'API.swift'],
+    ['an unrelated Swift function', {
+      'API.h': 'int External(int n);\n',
+      'API.swift': 'private func External(_ n: Int32) -> Int32 { return n }\n',
+      'Use.m': '#import "API.h"\nint Use(void) { return External(2); }\n',
+    }, 'API.h'],
+    ['Swift header-only calls', {
+      'API.h': 'int External(int n);\n',
+      'Use.swift': 'import Foundation\nfunc Use() -> Int32 { return External(2) }\n',
+    }, 'API.h'],
+  ] as const) {
+    it(`preserves native interoperability for ${label}`, async () => {
+      const cg = await project(files);
+      const caller = cg.getNodesByName('Use').find(n => n.kind === 'function')!;
+      const targets = cg.getOutgoingEdges(caller.id).filter(e => e.kind === 'calls')
+        .map(e => cg.getNode(e.target)?.filePath);
+      expect(targets).toEqual([expected]);
+    });
+  }
+
   it('keeps a function handed on as a value linked to its local definition', async () => {
     const cg = await project({
       'API.m': 'static int External(int n);\nint Use(void) { int (*callback)(int) = External; return callback(2); }\nstatic int External(int n) { return n; }\n',
