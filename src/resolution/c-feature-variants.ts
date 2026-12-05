@@ -40,10 +40,8 @@ interface Memo {
   buildText: Map<string, string>;
   /** Directory → the nearest directory at or above it with a build file ('' for the project root). */
   components: Map<string, string>;
-  /** The project's C and C++ files, once. */
-  cFiles: string[] | null;
-  /** `${flag}\0${component}` → whether a C or C++ file of the component `#define`s it. */
-  defines: Map<string, boolean>;
+  /** Flag → the directories whose C or C++ trees contain its definition, built once on demand. */
+  definingComponents: Map<string, Set<string>> | null;
   /** Flag → the build-file test for its name. */
   named: Map<string, RegExp>;
   answers: Map<string, boolean>;
@@ -58,7 +56,7 @@ export function clearCFeatureVariantMemos(context: ResolutionContext): void {
 function memoFor(context: ResolutionContext): Memo {
   let memo = MEMO.get(context);
   if (!memo) {
-    memo = { files: new Map(), buildText: new Map(), components: new Map(), cFiles: null, defines: new Map(), named: new Map(), answers: new Map() };
+    memo = { files: new Map(), buildText: new Map(), components: new Map(), definingComponents: null, named: new Map(), answers: new Map() };
     MEMO.set(context, memo);
   }
   return memo;
@@ -293,18 +291,30 @@ function componentOf(dir: string, context: ResolutionContext, memo: Memo): strin
   return component;
 }
 
-/** Does a C or C++ file under `component` `#define` `name`? Read only from files whose bytes hold the name. */
+/** Does a C or C++ file under `component` `#define` `name`? */
 function isDefinedIn(name: string, component: string, context: ResolutionContext, memo: Memo): boolean {
-  const key = `${name}\0${component}`;
-  const hit = memo.defines.get(key);
-  if (hit !== undefined) return hit;
-  memo.cFiles ??= context.getAllFiles().filter((file) => C_FAMILY_FILE.test(file));
-  const prefix = component ? `${component}/` : '';
-  const define = new RegExp(`^[ \\t]*#[ \\t]*define[ \\t]+${escapeRegExp(name)}\\b`, 'm');
-  const defined = memo.cFiles.some((file) =>
-    file.startsWith(prefix) &&
-    (context.fileContains ? context.fileContains(file, name) : true) &&
-    define.test(context.readFile(file) ?? ''));
-  memo.defines.set(key, defined);
-  return defined;
+  if (!memo.definingComponents) {
+    const definingComponents = new Map<string, Set<string>>();
+    const define = /^[ \t]*#[ \t]*define[ \t]+(\w+)\b/gm;
+    for (const file of context.getAllFiles()) {
+      if (!C_FAMILY_FILE.test(file)) continue;
+      const text = (context.scanFile ? context.scanFile(file) : context.readFile(file)) ?? '';
+      define.lastIndex = 0;
+      for (let match; (match = define.exec(text)) !== null;) {
+        const flag = match[1]!;
+        let dirs = definingComponents.get(flag);
+        if (!dirs) {
+          dirs = new Set<string>();
+          // A substring can otherwise retain the entire source file in V8.
+          definingComponents.set(Buffer.from(flag, 'ascii').toString('ascii'), dirs);
+        }
+        for (let dir = dirOf(file);; dir = dirOf(dir)) {
+          dirs.add(dir);
+          if (dir === '') break;
+        }
+      }
+    }
+    memo.definingComponents = definingComponents;
+  }
+  return memo.definingComponents.get(name)?.has(component) ?? false;
 }
