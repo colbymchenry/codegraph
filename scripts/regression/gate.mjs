@@ -81,6 +81,18 @@ const ENGINE_TAG = 'v1.6.5';
  */
 const REAL_FILES = [
   {
+    project: 'real/click-test-compat-3642',
+    why: '#3642: the reported click match-result call',
+    url: 'https://raw.githubusercontent.com/pallets/click/2247b35ea1c47c727d7a06e51fa280e12a863ff6/tests/test_compat.py',
+    sha256: '6f697f0112a67a62d2d6daf038f9a4934210bd583881fba773ed83fdbdb10c19',
+  },
+  {
+    project: 'real/openevolve-controller-3642',
+    why: '#3642: the reported openevolve context-variable call',
+    url: 'https://raw.githubusercontent.com/algorithmicsuperintelligence/openevolve/57f018ed8ae8e0fe3748cd6c5ca009f8799fe466/openevolve/controller.py',
+    sha256: '0d53ab55e5209d5596f89912cb7761619d86f4fb21fc66d1ef809e32eb8cb71e',
+  },
+  {
     project: 'real/echarts-min',
     why: '#3501: minified bundles that hung the pass that links events to listeners',
     tarball: 'https://registry.npmjs.org/echarts/-/echarts-4.0.4.tgz',
