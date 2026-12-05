@@ -99,6 +99,11 @@
  *    in order, errors included; LF and CRLF; Luau written in a `.lua` file;
  *    the differences the walker had on clean trees before. A broken file
  *    outside ASCII still defers; a clean one does not.
+ * 2w. VB.NET (policy Ascii): broken files extract through the kernel without
+ *    deferring and equal the reference in full objects, in order, errors
+ *    included; LF and CRLF; the file ends preParse handles (no final newline,
+ *    a lone CR, an empty file, one line). A broken VB.NET file outside ASCII
+ *    still defers; a clean one does not.
  * 3. A language on policy Defer still defers a broken file.
  * 4. Policy Ascii, set per thread through the test-support export, on
  *    languages that ship on All.
@@ -3133,6 +3138,193 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
     }
   });
 
+  describe('2w. VB.NET reads its all-ASCII trees with errors natively', () => {
+    /** Every field and every nested value (an edge's metadata too), keys sorted, row order kept. */
+    const full = (result: ExtractionResult) => {
+      const norm = (v: unknown): unknown =>
+        Array.isArray(v) ? v.map(norm)
+          : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, norm((v as Record<string, unknown>)[k])]))
+          : v;
+      const rows = (list: object[]) => list.map((o) => {
+        const { updatedAt: _u, ...rest } = o as Record<string, unknown>;
+        return JSON.stringify(norm(rest));
+      });
+      return { nodes: rows(result.nodes), edges: rows(result.edges), refs: rows(result.unresolvedReferences), errors: rows(result.errors) };
+    };
+    // The text both arms parse: preParse appends a final newline when the file has none.
+    const preParsed = (source: string): string => EXTRACTORS.vbnet!.preParse!(source, 'x.vb');
+
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertVbParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      delete process.env.CODEGRAPH_KERNEL_LANGS;
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('vbnet', preParsed(source), 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'vbnet');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'vbnet');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = full(viaKernel!);
+      const w = full(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    it('VB.NET is on policy Ascii', () => {
+      expect(kernel.debugErrorTreePolicy('vbnet')).toBe('ascii');
+    });
+
+    it('broken-shapes.vb, LF and CRLF', () => {
+      const text = read('broken-shapes.vb');
+      for (const [file, source] of [['src/BrokenShapes.vb', text], ['src/CrlfBrokenShapes.vb', crlf(text)]] as const) {
+        const result = assertVbParity(file, source, 'E', 19);
+        // Every region survives its error.
+        const names = result.nodes.map((n) => `${n.kind}:${n.name}`);
+        for (const want of ['import:System.Collections.Generic', 'namespace:Acme.Billing', 'class:Invoice', 'field:_total', 'field:Changed', 'property:Item',
+          'method:New', 'method:Total', 'method:Watch', 'method:Make', 'method:Odd', 'class:Helpers', 'method:Twice', 'method:Tail', 'enum:Kind']) {
+          expect(names, `${file}: ${want}`).toContain(want);
+        }
+      }
+    });
+
+    // One text per shape a tree with an error reaches (kernel-error-trees.md, VB.NET's table).
+    const SHAPES: Record<string, string> = {
+      'nothing but an error (no symbol: the parse warning)': '$$$ ( ( (\n',
+      'a call that never closes, and nothing else (a call is no symbol)': 'F(\n',
+      // `!receiver` / `head ? … : null`: `()` holds a zero-width MISSING identifier, whose path is
+      // the empty string, so nothing is read or called through it.
+      'a member read through empty parentheses': 'Class A\n    Sub M()\n        y = ().Baz\n    End Sub\nEnd Class\n',
+      'a member read two links past empty parentheses': 'Class A\n    Sub M()\n        y = ().Baz.Qux\n        F(1)\n    End Sub\nEnd Class\n',
+      'a member written through empty parentheses': 'Class A\n    Sub M()\n        ().Baz = 1\n    End Sub\nEnd Class\n',
+      'a With block over empty parentheses': 'Class A\n    Sub M()\n        With ()\n            .Run()\n            x = .Value\n        End With\n        G()\n    End Sub\nEnd Class\n',
+      'a With block nested in one over empty parentheses': 'Class A\n    Sub M()\n        With ()\n            With .Inner\n                .Run()\n                x = .Value\n            End With\n        End With\n    End Sub\nEnd Class\n',
+      'a With block over a member of empty parentheses': 'Class A\n    Sub M()\n        With ().B\n            .Run()\n            x = .Value\n        End With\n    End Sub\nEnd Class\n',
+      'an initializer member set from empty parentheses': 'Class A\n    Sub M()\n        Dim p = New Point With {.X = ().Y}\n        x = DirectCast((), Foo).Bar\n    End Sub\nEnd Class\n',
+      'calls through empty parentheses': 'Class A\n    Sub M()\n        ().Baz()\n        x = ().Qux(1)\n        G()\n    End Sub\nEnd Class\n',
+      'a With block whose expression never closes': 'Class A\n    Sub M()\n        With (\n            .Run()\n            .A.B = .C\n        End With\n    End Sub\nEnd Class\n',
+      'nested With blocks, the inner one broken': 'Class A\n    Sub M()\n        With Me._h\n            With .Inner\n                .Run(\n                y = .Value\n            End With\n        End With\n    End Sub\nEnd Class\n',
+      'an initializer that never closes': 'Class A\n    Sub M()\n        Dim p = New Point With {.X = 1, .Y = F(2)\n        Dim q = New With {.Z = 3}\n    End Sub\nEnd Class\n',
+      // createNode makes nothing for an empty name, and the body is not walked.
+      'a class, a module and a structure without a name': 'Class\n    Sub M()\n        F()\n    End Sub\nEnd Class\nModule\n    Function G() As Integer\n        Return H()\n    End Function\nEnd Module\nStructure\n    Public X As Integer\nEnd Structure\n',
+      'an interface, an enum and a namespace without a name': 'Interface\n    Sub M()\nEnd Interface\nEnum\n    A\n    B\nEnd Enum\nNamespace\n    Class A\n    End Class\nEnd Namespace\n',
+      'methods, properties and fields without a name': 'Class A\n    Sub ()\n        F()\n    End Sub\n    Property As Integer\n    Private As Integer = G()\nEnd Class\n',
+      'events and delegates without a name': 'Class A\n    Event\n    Public Event (x As Integer)\nEnd Class\nDelegate Sub ()\nPublic Delegate Sub OK()\n',
+      // The node is its own body: a method without its end runs to where recovery closes it.
+      'a Sub without its End Sub': 'Class A\n    Sub M()\n        F()\n    Sub N()\n        G()\n    End Sub\nEnd Class\n',
+      'a Sub without its End Sub at the end of the file': 'Class A\n    Sub M()\n        F()\n',
+      'Sub New with a broken parameter list': 'Class A\n    Sub New(a As\n        Init(a)\n    End Sub\n    Sub New(ByVal b As Integer,\n        Init(b)\n    End Sub\nEnd Class\n',
+      // extractMethod outside a class-like scope is extractFunction.
+      'a Sub and a Function at the top of the file': 'Sub Main()\n    F()\nEnd Sub\nFunction G() As Integer\n    Return H()\nEnd Function\n',
+      'properties, fields and declarations at the top of the file': 'Property P As Integer\nPrivate x As Integer = F()\nDim y = G()\nConst Z As Integer = 2\n',
+      'Imports with nothing after it': 'Imports\nImports System\nImports X =\nClass A\nEnd Class\n',
+      'a return type without its type': 'Class A\n    Function F() As\n        Return 1\n    End Function\n    Function G() As List(Of\n    End Function\nEnd Class\n',
+      'Inherits and Implements with no name': 'Class A\n    Inherits\n    Implements\n    Implements IFoo,\n    Sub M(\nEnd Class\n',
+      // An `attribute` left outside its list is a child of an ERROR, never of the declaration.
+      'an attribute that never closes': '<Serializable\nClass A\n    Sub M()\n        F()\n    End Sub\nEnd Class\n',
+      'a string that never ends': 'Class A\n    Sub M()\n        F("abc\n    End Sub\n    Sub N()\n        G()\n    End Sub\nEnd Class\n',
+      'a doc comment above a broken member': "''' <summary>An A.</summary>\nClass A\n    ''' <summary>M.</summary>\n    Sub M(\n    End Sub\n    ''' doc of N\n    Function N() As Integer\n        Return 1\n    End Function\nEnd Class\n",
+      'an #If that splits a declaration': 'Class A\n#If DEBUG Then\n    Sub M()\n#Else\n    Sub M(x As Integer)\n#End If\n        F()\n    End Sub\nEnd Class\n',
+      'a #Region without its name': 'Class A\n    #Region\n    Sub M(\n    End Sub\nEnd Class\n',
+      'a line continuation at the end of the file': 'Class A\n    Sub M()\n        F(1, _\n',
+      // The errors real VB.NET code has for this grammar.
+      'an omitted first argument': 'Class A\n    Sub M()\n        Save(, True)\n        Run()\n    End Sub\nEnd Class\n',
+      'a one-line If that adds a handler': 'Class A\n    Sub M()\n        If Enabled Then AddHandler R.Received, AddressOf OnReceived\n        Run()\n    End Sub\nEnd Class\n',
+      'a handler added as a one-line lambda': 'Class A\n    Sub M()\n        AddHandler tb.TextChanged, Sub() RaiseEvent Changed(tb.Text)\n        Run()\n    End Sub\nEnd Class\n',
+      'a Default property': 'Class A\n    Default Public ReadOnly Property Item(i As Integer) As Line\n        Get\n            Return Lines(i)\n        End Get\n    End Property\n    Sub M()\n        F()\n    End Sub\nEnd Class\n',
+      'a Select without Case': 'Class A\n    Sub M()\n        Select Params.Frame\n            Case 1\n                F()\n        End Select\n    End Sub\nEnd Class\n',
+      'a one-line If that yields': 'Class A\n    Iterator Function M() As IEnumerable(Of Integer)\n        If x Then Yield 1\n        F()\n    End Function\nEnd Class\n',
+      'a label inside a Try': 'Class A\n    Sub M()\nRetry:\n        Try\n            F()\n        Catch\n            GoTo Retry\n        End Try\n    End Sub\nEnd Class\n',
+      'a nullable ByRef parameter and an array bound written with To': 'Class A\n    Sub M(ByRef isLifted? As Boolean, b As Integer)\n        Dim a(0 To n - 1) As Integer\n        F()\n    End Sub\nEnd Class\n',
+      'dictionary access with `!`': 'Class A\n    Sub M()\n        x!Key = 1\n        y = d!Name.Trim()\n        F(rs!Id)\n    End Sub\nEnd Class\n',
+      'a namespace without End Namespace': 'Namespace Acme.Billing\n    Class A\n        Sub M()\n            F()\n        End Sub\n    End Class\nImports X\nClass B\nEnd Class\n',
+      'calls, creations and member reads in a broken body': 'Class A\n    Sub M()\n        Me.Run(\n        MyBase.Init()\n        x = AppSession.SessionId\n        DirectCast(o, Foo).Bar = 1\n        Dim l As New List(Of Bar)(\n        Dim w = New Widget(5)\n        Dim c = New System.Drawing.Size(1, 2)\n    End Sub\nEnd Class\n',
+      'a Custom Event whose block never ends': 'Class A\n    Custom Event E As EventHandler\n        AddHandler(value As EventHandler)\n            F()\n        End AddHandler\n    Sub M()\n    End Sub\nEnd Class\n',
+      'a designer file with a broken statement': '<Global.Microsoft.VisualBasic.CompilerServices.DesignerGenerated()> _\nPartial Class Form1\n    Inherits System.Windows.Forms.Form\n    Private Sub InitializeComponent()\n        Me.Button1 = New System.Windows.Forms.Button()\n        Me.Button1.Location = New System.Drawing.Point(12, 12\n        Me.Controls.Add(Me.Button1)\n    End Sub\n    Friend WithEvents Button1 As System.Windows.Forms.Button\nEnd Class\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertVbParity('src/Shape.vb', text);
+        assertVbParity('src/ShapeCrlf.vb', crlf(text));
+      });
+    }
+
+    // preParse appends a final newline when the file has none: both arms parse that text, with
+    // and without a final newline, LF and CRLF, a lone CR at the end, an empty file, one line.
+    const ENDS: Record<string, [string, 'E' | 'C']> = {
+      'a broken file with no final newline': ['Class A\n    Sub M(\nEnd Class', 'E'],
+      'a broken CRLF file with no final newline': ['Class A\r\n    Sub M(\r\n        F()\r\nEnd Class', 'E'],
+      'a broken file whose lines end in a lone CR': ['Class A\r    Sub M(\r    End Sub\rEnd Class\r', 'E'],
+      'a broken file ending in a lone CR after CRLF lines': ['Class A\r\n    Sub M(\r\nEnd Class\r', 'E'],
+      'one broken line with no newline': ['Sub(', 'E'],
+      'Imports alone, no newline': ['Imports', 'E'],
+      'an empty file': ['', 'C'],
+      'a clean file with no final newline': ['Class A\n    Sub M()\n        F()\n    End Sub\nEnd Class', 'C'],
+    };
+    for (const [shape, [text, tree]] of Object.entries(ENDS)) {
+      it(`file end: ${shape}`, () => {
+        assertVbParity('src/End.vb', text, tree);
+      });
+    }
+
+    it('the parse warning of a file with no symbol is the reference\'s; an import is a symbol', () => {
+      const result = assertVbParity('src/OnlyErrors.vb', '$$$ ( ( (\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'src/OnlyErrors.vb: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertVbParity('src/ImportOnly.vb', 'Imports System\n$$$ ( ( (\n').errors).toEqual([]);
+    });
+
+    // Section 3 pinned that this text deferred while VB.NET was on Defer: now it is read at parity,
+    // and the same text with a character outside ASCII still defers.
+    it('the damaged snippet section 3 pinned as deferring: read at parity; outside ASCII it defers', () => {
+      const broken = damaged(SNIPPETS.vbnet!, false).find((t) => kernel.debugTree('vbnet', preParsed(t), 'utf8', BUDGET_MS).startsWith('E'));
+      expect(broken, 'a damaged text with an error').toBeDefined();
+      assertVbParity('src/Damaged.vb', broken!);
+      expect(() => kernel.extractFile('src/DamagedWide.vb', preParsed(`${broken!}é\n`), 'vbnet', BUDGET_MS)).toThrow(/^defer: parse tree contains errors/);
+    });
+
+    it('nothing is read or called through an empty receiver path', () => {
+      for (const shape of ['a member read through empty parentheses', 'a member read two links past empty parentheses',
+        'a member written through empty parentheses', 'a With block over empty parentheses',
+        'a With block nested in one over empty parentheses', 'a With block over a member of empty parentheses',
+        'an initializer member set from empty parentheses']) {
+        const result = assertVbParity('src/EmptyReceiver.vb', SHAPES[shape]!);
+        const names = result.unresolvedReferences.map((r) => r.referenceName);
+        expect(names.filter((n) => n.startsWith('.')), `${shape}: no path starts with an empty receiver`).toEqual([]);
+      }
+    });
+
+    it('a broken file outside ASCII defers, a clean one does not', () => {
+      const wide = read('broken-wide.vb');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('vbnet', preParsed(source), 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('src/BrokenWide.vb', preParsed(source), 'vbnet', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      // The same text repaired: clean, outside ASCII, read by the kernel, at parity. The pattern
+      // holds no line end, so a CRLF checkout (Windows) is repaired too, and a pattern that
+      // matches nothing fails here by name.
+      const clean = wide.replace('Messen("ü😀"', 'Messen("ü😀")');
+      expect(clean).not.toBe(wide);
+      expect(kernel.debugTree('vbnet', preParsed(clean), 'utf8', BUDGET_MS).startsWith('C')).toBe(true);
+      assertVbParity('src/CleanWide.vb', clean, 'C', 4);
+      assertVbParity('src/CleanWideCrlf.vb', crlf(clean), 'C', 4);
+    });
+  });
+
   describe('3. a language on policy Defer still defers a broken file', () => {
     for (const language of Object.keys(SNIPPETS)) {
       it(language, () => {
@@ -3147,8 +3339,8 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
       });
     }
 
-    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript, cfquery, typescript, tsx, javascript, jsx, arkts, php, csharp, ruby, swift, kotlin, scala, dart, r, lua and luau is on Defer', () => {
-      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii', php: 'ascii', csharp: 'ascii', ruby: 'ascii', swift: 'ascii', kotlin: 'ascii', scala: 'ascii', dart: 'ascii', r: 'ascii', lua: 'ascii', luau: 'ascii' };
+    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript, cfquery, typescript, tsx, javascript, jsx, arkts, php, csharp, ruby, swift, kotlin, scala, dart, r, lua, luau and vbnet is on Defer', () => {
+      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii', php: 'ascii', csharp: 'ascii', ruby: 'ascii', swift: 'ascii', kotlin: 'ascii', scala: 'ascii', dart: 'ascii', r: 'ascii', lua: 'ascii', luau: 'ascii', vbnet: 'ascii' };
       const policies = Object.fromEntries(Object.keys(SNIPPETS).map((l) => [l, kernel.debugErrorTreePolicy(l)]));
       for (const [language, policy] of Object.entries(policies)) {
         expect(policy, language).toBe(shipped[language] ?? 'defer');

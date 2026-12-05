@@ -24,6 +24,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - ColdFusion files are read with a newer CFML parser, so code it used to stumble over is now indexed: `elseif` chains, brace-less `try`, `savecontent` and function-listener expressions, dotted struct keys and property names, `java:` and `cfml:` static calls, and word operators such as `EQV` in queries; text that ColdFusion itself prints as written, like a `#…#` in a function without `output="true"` or inside a CFML comment, is no longer mistaken for calls.
 - ColdFusion (CFML) files are now read by the native engine by default, which indexes most CFML projects faster.
 - Python files with syntax errors are now read by the native engine as well, with the same results as before.
+- VB.NET files with syntax errors are now read by the native engine as well, with the same results as before.
 - Dart files with syntax errors are now read by the native engine as well, with the same results as before.
 - R files with syntax errors are now read by the native engine as well, with the same results as before.
 - Lua and Luau files with syntax errors are now read by the native engine as well, with the same results as before.
