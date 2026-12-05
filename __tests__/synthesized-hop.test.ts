@@ -109,6 +109,13 @@ describe('describeSynthesizedHop', () => {
       'func field `Discovery.refreshf` (set from `Options.RefreshF`)',
       '',
     ],
+    // Generated code onto its `.proto` declaration: a member peer, and the declaring-type fallback.
+    [{ synthesizedBy: 'protobuf-contract', protoName: 'acme.v1.Item.name', tag: 2, match: 'symbol' }, 'generated from `acme.v1.Item.name` (tag 2)', ''],
+    [
+      { synthesizedBy: 'protobuf-contract', protoName: 'acme.v1.Item.name', tag: 2, match: 'declaring-type' },
+      'generated from `acme.v1.Item.name` (tag 2)',
+      ' — the generated type that declares it',
+    ],
     // The detail only the call paths print.
     [{ synthesizedBy: 'queue-job', event: 'send-email', queue: 'emails' }, 'queue job `send-email`', ' on `emails`'],
     [{ synthesizedBy: 'event-bus', channel: 'socket', event: 'chat', tier: 'client→server' }, 'socket message `chat`', ' → server'],
