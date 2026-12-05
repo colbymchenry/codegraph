@@ -3,8 +3,8 @@
 **Status:** the mechanism is in every walker; Python, Java, Go, C, Objective-C, Pascal, Solidity, Nix, COBOL, Erlang, CFScript and CFQuery use it for
 every file (policy `All`; Python, Java, Go, C, Objective-C and Pascal parse
 every file once, as UTF-16 only: "Which parse comes first" below) and C++, Rust, TypeScript, TSX, JavaScript, JSX, ArkTS, PHP, C#, Ruby, Swift, Kotlin, Scala, Dart, R, Lua, Luau, VB.NET and Terraform for every all-ASCII file (policy `Ascii`);
-every other language still defers a tree with an error (policy `Defer`). This document is the design, the evidence, and the recipe for
-moving one more language over.
+no language id is on policy `Defer` any more ("What still defers", below, says what does). This document is the design, the evidence, and the recipe for
+moving a language added later over.
 
 ## Why
 
@@ -16,7 +16,7 @@ skips in bytes, web-tree-sitter hands the grammar UTF-16 while the kernel parsed
 UTF-8, and the two encodings build different trees for some broken files.
 
 The fallback costs a deferring file two parses, keeps the TypeScript walkers
-alive, and is why one language is not routed by default. A native parse of
+alive, and was why one language was not routed by default. A native parse of
 the same text **as UTF-16** builds the reference's own tree, so the kernel can
 read it.
 
@@ -479,7 +479,7 @@ policy requires:
 
 | Policy | The grammar | The walker |
 |---|---|---|
-| `Defer` | anything | anything (today's behaviour) |
+| `Defer` | anything | anything (the behaviour before this work; no language id ships on it) |
 | `Ascii` | anything: every grammar's UTF-16 tree equals the wasm tree on ASCII text | equal to the reference on trees with errors (the recipe below) |
 | `All` | a scanner that asks the platform nothing, or answers from the wasm runtime's tables | the same |
 
@@ -489,6 +489,38 @@ cobol, cfscript, cfquery. Every other grammar asks the platform: typescript,
 tsx, javascript, jsx, arkts, cpp, csharp, ruby, php, rust, r, luau, and the
 vendored dart, kotlin, lua, scala, swift, terraform, vbnet. Those can take
 `Ascii` now and `All` once their scanners answer from one wide-character table.
+
+### What still defers
+
+Every one of the 31 language ids is on `All` or `Ascii`. `Defer` is the
+table's last arm, the policy of an id the table does not know (a language
+added to the kernel later starts there), and a policy the test-support
+override can set: section 3 of `kernel-error-tree-parity.test.ts` puts each
+language on it in turn and checks that a broken file defers and that the
+engine then gives the reference's result. A file is handed to the reference
+with a `defer:` error in these cases only:
+
+- **A text outside ASCII in a language on `Ascii`:** its UTF-8 tree has an
+  error and it holds any character outside ASCII, a byte order mark included
+  (cpp, rust, typescript, tsx, javascript, jsx, arkts, php, csharp, ruby,
+  swift, kotlin, scala, dart, r, lua, luau, vbnet, terraform). Each
+  language's results below count these files where they were measured.
+- **A walker's own shape:** one is left. The CFScript walker, which reads
+  CFQuery parts too, returns `defer: cfscript shape outside the ported
+  surface` for four node kinds the reference's shared code handles for other
+  grammars (`modifier_invocation`, a `navigation_suffix` call property,
+  `composite_literal`, `instance_expression`); neither the cfscript nor the
+  cfquery grammar has any of them, so no text is known to reach it.
+- **The depth guard** (`stack.rs`): a file nested deeper than the thread's
+  stack allows (`defer: nesting too deep for the native walker`), and a walk
+  past its arena budget (`defer: the walk passed its arena budget`, a long
+  nested chain; the Pascal walker stops its own walk with the same message).
+
+Two other ways out of the native walk are not deferrals. A parse past the
+extraction's deadline (the parse budget) is a `timeout:` error, which is the
+file's result: the reference would run the same parse, so it is not asked. A
+panic is a `kernel panic:` error, which the engine reports once per language
+before the reference extracts the file ("The panic guard" above).
 
 ## Python (policy `All`)
 
@@ -5877,6 +5909,9 @@ The full suite: 1,037 files passed and 2 skipped, 14,578 tests passed, 0
 failed. Speed was not measured on Linux.
 
 ## The recipe: moving one more language off `Defer`
+
+No language id is on `Defer` today; this is the path of a language added to
+the kernel later, which starts there.
 
 1. **Read the reference with one question**: what does each step do when a
    child, a field or a text it expects is absent, empty, an `ERROR` node or a

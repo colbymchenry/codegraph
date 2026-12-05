@@ -223,8 +223,9 @@ init twice (kernel arm vs `CODEGRAPH_KERNEL=0`), `dump-graph.mjs` each, `cmp`.
   (every ASCII text of 15,000 checked over all 31 language ids), so a walker can
   read its own error trees: `codegraph-kernel/src/tree.rs` parses again as
   UTF-16 by a per-language policy (`Defer` / `Ascii` / `All`) and translates the
-  offsets back for the walkers. Python, Java, Go, C, Objective-C, Pascal, Solidity, Nix, COBOL and Erlang are on `All` and C++ on `Ascii`
-  (its all-ASCII files); every other language still defers. Mechanism, evidence and the recipe for the next language:
+  offsets back for the walkers. Python, Java, Go, C, Objective-C, Pascal, Solidity, Nix, COBOL, Erlang, CFScript and CFQuery are on `All`
+  and the other 19 language ids on `Ascii` (their all-ASCII files); no language is on `Defer`, which is left for an id
+  the table does not know. What still defers, the mechanism, evidence and the recipe for a language added later:
   `docs/design/kernel-error-trees.md`.
 - **Node IDs collide** for same-(kind,name,line) — routine in minified one-liners.
   Any dedupe/self-check that the TS side keys on node IDs must compare ID STRINGS,
@@ -420,8 +421,8 @@ in a different emission order would shift rowids and change resolution — and
    per-file) — parity by construction on erroring files, 99.6%+ keep the fast path,
    and the harness fails if deferrals exceed 10% (a broken kernel can't hide).
    **Update 2026-12-02:** the deferral is now a per-language policy, and Python,
-   Java, Go, C, Objective-C, Pascal, Solidity, Nix, COBOL and Erlang read their error trees natively, and C++ those of its all-ASCII files, from a UTF-16 parse, which is the reference's
-   tree; see `docs/design/kernel-error-trees.md`.
+   Java, Go, C, Objective-C, Pascal, Solidity, Nix, COBOL, Erlang, CFScript and CFQuery read their error trees natively, and the other 19 language ids those of their all-ASCII files, from a UTF-16 parse, which is the reference's
+   tree; no language is on `Defer` any more; see `docs/design/kernel-error-trees.md`.
    The same signal carries a second, rarer case (#1581): the walkers recurse per
    AST level, and a pathologically nested file (clang's 16,384-brace
    `parser_overflow.c`, fuzzer corpora) overflowed the native stack — a SIGSEGV
