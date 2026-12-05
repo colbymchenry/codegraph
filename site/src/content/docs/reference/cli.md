@@ -34,6 +34,8 @@ codegraph help [command]          # Show help, optionally for one command
 
 Commands that read an index take the project as `[path]` or, where there's no `[path]`, as `--path` (`-p`). Without one they use the nearest indexed project at or above the folder you're in.
 
+Use `--strict-worktree` with an explicit project path when a script needs results from that checkout. For example, `codegraph callers parseToken -p ./worktrees/review --strict-worktree` exits with code 1 if the linked worktree would borrow the enclosing checkout's index. `codegraph status ./worktrees/review --strict-worktree --json` reports the unindexed worktree with `initialized: false`. A path inside an indexed worktree still finds its local index.
+
 The MCP server (`codegraph serve --mcp`) is launched automatically by your agent — you don't run it by hand. Add `--no-telemetry` to its arguments in your agent's MCP config to turn off usage telemetry for that server. See [MCP Server](/codegraph/reference/mcp-server/#server-options).
 
 ## init, index, and sync

@@ -54,7 +54,7 @@ import * as fs from 'fs';
 import { getCodeGraphDir, makeGitignoreLocalOnly, isInitialized, hasSchemalessDb, hasForeignDbFile, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, hasStructuralKeyword, extractCodeTokens, capPromptHookInjection, codeGraphDirName, DEFAULT_CODEGRAPH_DIR } from '../directory';
 import { LockUnavailableError } from '../errors';
 import { extractProseCandidates } from '../search/identifier-segments';
-import { detectWorktreeIndexMismatch, worktreeMismatchWarning } from '../sync/worktree';
+import { borrowedWorktreeRoot, detectWorktreeIndexMismatch, worktreeMismatchWarning } from '../sync/worktree';
 import { createShimmerProgress } from '../ui/shimmer-progress';
 import { getGlyphs } from '../ui/glyphs';
 import { ansiColorsEnabled } from '../ui/color';
@@ -232,6 +232,7 @@ program
   .name('codegraph')
   .description('Code intelligence and knowledge graph for any codebase')
   .version(packageJson.version)
+  .option('--strict-worktree', 'require a worktree-local index when reading an explicit project path')
   // Parsed manually before commander runs (any argv position works); declared
   // here so they show up in --help. NO_COLOR / FORCE_COLOR env vars are also
   // honored, and piped output defaults to no color (#1281).
@@ -293,6 +294,12 @@ function resolveProjectPath(pathArg?: string): string {
 
   // Not found - return original path (will fail later with helpful error)
   return absolutePath;
+}
+
+function resolveReadProjectPath(pathArg?: string): string {
+  const root = resolveProjectPath(pathArg);
+  if (!pathArg || !program.opts().strictWorktree || root === path.resolve(pathArg)) return root;
+  return borrowedWorktreeRoot(pathArg, root) ?? root;
 }
 
 /**
@@ -1320,7 +1327,7 @@ program
   .option('-j, --json', 'Output as JSON')
   .option('--strict', 'Exit 1 unless the index is finished, up to date, and every language that should yield symbols did')
   .action(async (pathArg: string | undefined, options: { json?: boolean; strict?: boolean }) => {
-    const projectPath = resolveProjectPath(pathArg);
+    const projectPath = resolveReadProjectPath(pathArg);
     // The directory the user actually ran from, before walking up to the index
     // root. Used to detect when the resolved index lives in a different git
     // working tree (e.g. a nested worktree borrowing the main checkout's index).
@@ -1330,7 +1337,7 @@ program
     try {
       if (!isInitialized(projectPath)) {
         // A gate with no index to read has proved nothing.
-        if (options.strict) process.exitCode = 1;
+        if (options.strict || (pathArg && program.opts().strictWorktree)) process.exitCode = 1;
         if (options.json) {
           console.log(JSON.stringify({
             initialized: false,
@@ -1656,7 +1663,7 @@ program
   .option('-k, --kind <kind>', 'Filter by node kind (function, class, etc.)')
   .option('-j, --json', 'Output as JSON')
   .action(async (search: string, options: { path?: string; limit?: string; kind?: string; json?: boolean }) => {
-    const projectPath = resolveProjectPath(options.path);
+    const projectPath = resolveReadProjectPath(options.path);
 
     try {
       if (!isInitialized(projectPath)) {
@@ -1743,7 +1750,7 @@ program
   .option('-p, --path <path>', 'Project path')
   .option('--max-files <number>', 'Maximum number of files to include source from')
   .action(async (queryParts: string[], options: { path?: string; maxFiles?: string }) => {
-    const projectPath = resolveProjectPath(options.path);
+    const projectPath = resolveReadProjectPath(options.path);
 
     try {
       if (!isInitialized(projectPath)) {
@@ -1785,7 +1792,7 @@ program
   .option('-n, --max-nodes <number>', 'Maximum number of symbols to include')
   .option('--no-code', 'Omit code blocks (structure only)')
   .action(async (taskParts: string[], options: { path?: string; format?: string; maxNodes?: string; code?: boolean }) => {
-    const projectPath = resolveProjectPath(options.path);
+    const projectPath = resolveReadProjectPath(options.path);
 
     const format = options.format ?? 'markdown';
     if (format !== 'markdown' && format !== 'json') {
@@ -2046,7 +2053,7 @@ program
       process.exit(1);
     }
 
-    const projectPath = resolveProjectPath(options.path);
+    const projectPath = resolveReadProjectPath(options.path);
 
     try {
       if (!isInitialized(projectPath)) {
@@ -2120,7 +2127,7 @@ program
     metadata?: boolean;
     json?: boolean;
   }) => {
-    const projectPath = resolveProjectPath(options.path);
+    const projectPath = resolveReadProjectPath(options.path);
 
     try {
       if (!isInitialized(projectPath)) {
@@ -2720,7 +2727,7 @@ for (const direction of ['callers', 'callees'] as const) {
     .option('-l, --limit <number>', 'Maximum results per definition (also caps the JSON union)', '20')
     .option('-j, --json', 'Output as JSON')
     .action(async (symbol: string, options: { path?: string; file?: string; limit?: string; json?: boolean }) => {
-      const projectPath = resolveProjectPath(options.path);
+      const projectPath = resolveReadProjectPath(options.path);
 
       try {
         if (!isInitialized(projectPath)) {
@@ -2875,7 +2882,7 @@ program
   .option('-d, --depth <number>', 'Traversal depth', '2')
   .option('-j, --json', 'Output as JSON')
   .action(async (symbol: string, options: { path?: string; file?: string; depth?: string; json?: boolean }) => {
-    const projectPath = resolveProjectPath(options.path);
+    const projectPath = resolveReadProjectPath(options.path);
 
     try {
       if (!isInitialized(projectPath)) {
@@ -3032,7 +3039,7 @@ program
   .option('-d, --depth <number>', `Levels of subtypes to list, 1-${MAX_DESCENDANT_DEPTH} (1: direct implementors only)`, '1')
   .option('-j, --json', 'Output as JSON')
   .action(async (symbol: string, options: { path?: string; file?: string; depth?: string; json?: boolean }) => {
-    const projectPath = resolveProjectPath(options.path);
+    const projectPath = resolveReadProjectPath(options.path);
 
     try {
       if (!isInitialized(projectPath)) {
@@ -3148,7 +3155,7 @@ program
   .option('-q, --quiet', 'Only output file paths, no decoration')
   .option('--cross-tier', "Also follow links across a process boundary: a client's HTTP call to its server's route, a queue job to its consumer, an event to its handler")
   .action(async (fileArgs: string[], options: { path?: string; stdin?: boolean; depth?: string; filter?: string; json?: boolean; quiet?: boolean; crossTier?: boolean }) => {
-    const projectPath = resolveProjectPath(options.path);
+    const projectPath = resolveReadProjectPath(options.path);
 
     try {
       if (!isInitialized(projectPath)) {
@@ -3286,7 +3293,7 @@ program
   .description('List circular imports between files (exits 1 when there are any)')
   .option('-j, --json', 'Output as JSON')
   .action(async (pathArg: string | undefined, options: { json?: boolean }) => {
-    const projectPath = resolveProjectPath(pathArg);
+    const projectPath = resolveReadProjectPath(pathArg);
 
     try {
       if (!isInitialized(projectPath)) {

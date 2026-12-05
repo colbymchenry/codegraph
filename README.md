@@ -566,6 +566,8 @@ codegraph version                 # Print the installed version (also -v, --vers
 codegraph help [command]          # Show help, optionally for one command
 ```
 
+When a script needs results from a specific linked worktree, pass `--strict-worktree` with its project path. For example, `codegraph callers parseToken -p ./worktrees/review --strict-worktree` exits with code 1 if that worktree would borrow the enclosing checkout's index.
+
 ### `codegraph affected`
 
 Traces import dependencies transitively to find which test files are affected by changed source files.
