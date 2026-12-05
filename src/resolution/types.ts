@@ -172,6 +172,12 @@ export interface ResolutionContext {
    */
   getNodeNamesOfKinds?(language: Language, kinds: readonly Node['kind'][]): string[];
   /**
+   * The same names, read through the language index: a project with no node
+   * of the language pays nothing for the question. Optional for
+   * external/test contexts.
+   */
+  getNodeNamesOfLanguageKinds?(language: Language, kinds: readonly Node['kind'][]): string[];
+  /**
    * Hands the resolver a node a resolution found by other means, so the gates
    * after it don't fetch it again by id. Optional for external/test contexts.
    */
