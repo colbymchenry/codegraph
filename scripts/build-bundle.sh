@@ -177,7 +177,17 @@ export CODEGRAPH_HOST_PPID
 # --disable-warning=ExperimentalWarning: mute node:sqlite's per-thread
 # "experimental feature" warning that otherwise interleaves with the progress UI.
 # --max-semi-space-size=16: V8's space for new objects at Node 22's size.
-exec "$DIR/node" --liftoff-only --disable-warning=ExperimentalWarning --max-semi-space-size=16 "$DIR/lib/dist/bin/codegraph.js" "$@"
+NODE_EXEC="$DIR/node"
+LAUNCH
+  if [ "$OSFAM" = "linux" ]; then
+    cat >> "$STAGE/bin/codegraph" <<'LAUNCH'
+# An opt-in system Node supports musl-based Linux, where the bundled glibc
+# executable cannot run. Keep the bundled runtime by default.
+NODE_EXEC="${CODEGRAPH_NODE_PATH:-$NODE_EXEC}"
+LAUNCH
+  fi
+  cat >> "$STAGE/bin/codegraph" <<'LAUNCH'
+exec "$NODE_EXEC" --liftoff-only --disable-warning=ExperimentalWarning --max-semi-space-size=16 "$DIR/lib/dist/bin/codegraph.js" "$@"
 LAUNCH
   chmod +x "$STAGE/bin/codegraph"
 fi
