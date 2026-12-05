@@ -59,6 +59,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Indexing a Rust project no longer hangs on a file whose `use` paths start with the very names they bring in, like `use a::{b, a};` in rustfmt's import-formatting tests; such projects, rustfmt itself included, now index in seconds.
 - A Ruby file with a very long heredoc word, or a long string written right after `<<`, no longer stops indexing or a running server, and no longer makes every Ruby file after it fail to parse.
 - On Linux ARM, a Ruby file with an accented letter in a heredoc's end word, like `<<'é'`, a Terraform file with a heredoc whose name is longer than 127 characters, and a Swift file with a raw string written with 128 or more `#` are now read the same way as on every other platform.
+- A Swift file with a NUL character right after `#if`, `#elseif`, `#else` or `#endif` is now read the same way on every platform.
 
 
 ## [1.6.7] - 2026-11-30
