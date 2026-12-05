@@ -12,11 +12,12 @@
  * relies on.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import {
+  borrowedWorktreeRoot,
   detectWorktreeIndexMismatch,
   nestedRepositoryBelow,
   worktreeMismatchWarning,
@@ -81,6 +82,20 @@ describe('detectWorktreeIndexMismatch (issue #155)', () => {
     const sub = path.join(mainRepo, 'src');
     fs.mkdirSync(sub);
     expect(detectWorktreeIndexMismatch(sub, mainRepo)).toBeNull();
+  });
+
+  it('checks the checkout owning a subproject index, including file and missing path arguments', () => {
+    const subproject = path.join(mainRepo, 'packages');
+    fs.mkdirSync(subproject);
+    const nested = path.join(subproject, 'review');
+    git(mainRepo, 'worktree', 'add', '-q', '--detach', nested);
+    expect(borrowedWorktreeRoot(path.join(nested, 'README.md'), subproject)).toBe(real(nested));
+    expect(borrowedWorktreeRoot(path.join(nested, 'missing'), subproject)).toBe(real(nested));
+    expect(borrowedWorktreeRoot(subproject, mainRepo)).toBeNull();
+    const embedded = path.join(subproject, 'embedded');
+    fs.mkdirSync(embedded);
+    git(embedded, 'init', '-q');
+    expect(borrowedWorktreeRoot(embedded, subproject)).toBeNull();
   });
 
   it('returns null when startPath is not in a git repo', () => {
@@ -241,6 +256,45 @@ describe('worktree mismatch surfaces on hot read tools (issue #155)', () => {
     expect(text).toContain('different git worktree');
     expect(text).toContain(real(worktree));
     expectAgentAdvice(text);
+  });
+
+  function cli(cwd: string, ...args: string[]) {
+    return spawnSync(process.execPath, [path.join(__dirname, '../dist/bin/codegraph.js'), ...args], {
+      cwd, encoding: 'utf8',
+      env: { ...process.env, CODEGRAPH_NO_DAEMON: '1', CODEGRAPH_TELEMETRY: '0' },
+    });
+  }
+
+  it('reports the explicitly requested worktree as unindexed in strict mode', () => {
+    const sub = path.join(worktree, 'src');
+    const normal = cli(mainRepo, 'status', sub, '--json');
+    expect(normal.status).toBe(0);
+    expect(JSON.parse(normal.stdout).worktreeMismatch.worktreeRoot).toBe(real(worktree));
+
+    const strict = cli(mainRepo, 'status', sub, '--strict-worktree', '--json');
+    expect(strict.status).toBe(1);
+    expect(JSON.parse(strict.stdout)).toMatchObject({ initialized: false, projectPath: real(worktree) });
+    const callers = cli(mainRepo, 'callers', 'mainOnly', '-p', sub, '--strict-worktree');
+    expect(callers.status).toBe(1);
+    expect(callers.stderr).toContain(real(worktree));
+    expect(callers.stdout).not.toContain('mainOnly');
+  });
+
+  it('keeps same-worktree ancestor lookup and implicit project paths', async () => {
+    const command = ['query', 'mainOnly', '--json', '--strict-worktree'];
+    const implicit = cli(worktree, ...command);
+    expect(implicit.status).toBe(0);
+    expect(implicit.stdout).toContain('mainOnly');
+    const fromMain = cli(worktree, ...command, '-p', path.join(mainRepo, 'src'));
+    expect(fromMain.status).toBe(0);
+    expect(fromMain.stdout).toContain('mainOnly');
+
+    fs.writeFileSync(path.join(worktree, 'src/a.ts'), 'export function topicOnly() {}\n');
+    const local = await CodeGraph.init(worktree, { index: true });
+    local.close();
+    const fromTopic = cli(mainRepo, 'query', 'topicOnly', '--strict-worktree', '-p', path.join(worktree, 'src'));
+    expect(fromTopic.status).toBe(0);
+    expect(fromTopic.stdout).toContain('topicOnly');
   });
 
   it('does NOT prefix when the default project is the main checkout itself', async () => {
