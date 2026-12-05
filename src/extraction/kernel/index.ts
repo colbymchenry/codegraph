@@ -157,9 +157,16 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   'r',
   // R7b batch 4 (2026-07-20): one walker, two dialects. Parity swept 0-diff
   // on kong/lazy.nvim/lua-resty-core (lua) + lune/Fusion (luau) + full-init
-  // dump-diffs byte-identical. Lua error incidence ~0% (any deferral is a
-  // walker-bug signal); luau 1.4–7.1% both-arm grammar reality (generic type
-  // packs, default type params) — a JUMP past ~10% is the bug signal.
+  // dump-diffs byte-identical. Lua and Luau read their all-ASCII files with
+  // parse errors natively too (2026-12-04), on the same UTF-16 parse as
+  // Rust, at parity in emission order (docs/design/kernel-error-trees.md):
+  // both scanners ask the platform about characters, so only a file with a
+  // parse error and a character outside ASCII still defers. Ordinary Lua has
+  // almost no such file (kong 1 of 1,312, lazy.nvim none); Luau written in
+  // `.lua` files, as much Roblox code is, has them in most files (every
+  // annotation is an error to the Lua grammar: NevermoreEngine 1,388 of
+  // 1,814), and Luau newer than its grammar in some (lune 3 of 222, Fusion
+  // 8 of 113, Cmdr 69 of 86).
   'lua',
   'luau',
   // R7b batch 4 (2026-07-20): parity swept 0-diff on os-lib/cats + scala3
