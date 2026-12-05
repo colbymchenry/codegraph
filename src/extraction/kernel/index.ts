@@ -145,8 +145,15 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // R7b batch 4 (2026-07-20): parity swept 0-diff on dplyr/ggplot2/shiny +
   // AnomalyDetection + full-init dump-diffs byte-identical ×3. R error
   // incidence is ~0% (deferrals 0/0/0/1 across the gate repos — the 1 is a
-  // moustache-template pseudo-R file, both-arm): any deferral on an R sweep
-  // is a walker-bug signal, not grammar reality.
+  // moustache-template pseudo-R file, both-arm). R reads its all-ASCII
+  // files with parse errors natively too (2026-12-04), on the same UTF-16
+  // parse as C++, at parity in emission order
+  // (docs/design/kernel-error-trees.md): its scanner asks the platform about
+  // characters, so only an R file with a parse error and a character outside
+  // ASCII still defers. Real R almost never has one (on tree-sitter-r 1.2.0,
+  // 1 of shiny's 280 files, an app template, and 3 of R's own 963): the
+  // files with errors are templates and a formatter's or a parser's test
+  // inputs, so any other deferral on an R sweep is a walker-bug signal.
   'r',
   // R7b batch 4 (2026-07-20): one walker, two dialects. Parity swept 0-diff
   // on kong/lazy.nvim/lua-resty-core (lua) + lune/Fusion (luau) + full-init
