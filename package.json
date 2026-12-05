@@ -66,6 +66,7 @@
     "@types/node": "^20.19.30",
     "@types/picomatch": "^4.0.2",
     "jsdom": "^25.0.1",
+    "toml-eslint-parser": "^0.10.0",
     "typescript": "^5.0.0",
     "vitest": "^4.1.11"
   },
