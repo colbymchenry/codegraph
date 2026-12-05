@@ -40,8 +40,9 @@ export { decodeExtractBuffers } from './decode';
  * the language's error-tree policy lets the kernel parse the file again as
  * UTF-16, which builds the reference's own tree, and read that
  * (codegraph-kernel/src/tree.rs, docs/design/kernel-error-trees.md). Python,
- * Java, Go, C, Objective-C, Pascal, Solidity, Nix, COBOL and Erlang do so,
- * and C++ for its all-ASCII files; the rest still defer.
+ * Java, Go, C, Objective-C, Pascal, Solidity, Nix, COBOL, Erlang, CFScript
+ * and CFQuery do so, and every other language for its all-ASCII files; no
+ * language defers every such file any more.
  * Python, Java, Go, C, Objective-C and Pascal parse every file once, as UTF-16
  * only (that tree is the reference's on every text for them), so a file with
  * an error costs them one native parse, not two.

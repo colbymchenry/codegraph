@@ -69,7 +69,9 @@ pub enum Policy {
 ///   character outside ASCII still defers.
 /// - Either: the walker equals the reference on trees with errors, byte for
 ///   byte and in order (the recipe in docs/design/kernel-error-trees.md). A
-///   walker that has not been through that stays on `Defer`.
+///   walker that has not been through that stays on `Defer`: every id below
+///   has, and the last arm gives `Defer` to an id the table does not know
+///   (a language added later starts there).
 pub fn policy_for(language: &str) -> Policy {
     if let Some(p) = override_for(language) {
         return p;

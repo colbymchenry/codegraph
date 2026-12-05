@@ -110,7 +110,9 @@
  *    of the hook a tree with an error reaches; the parse warning of a file
  *    with no symbol. A broken Terraform file outside ASCII still defers; a
  *    clean one does not.
- * 3. A language on policy Defer still defers a broken file.
+ * 3. Policy Defer, set per thread through the test-support export on each
+ *    language in turn (none ships on it), defers a broken file, and the
+ *    engine's route then gives the reference's result.
  * 4. Policy Ascii, set per thread through the test-support export, on
  *    languages that ship on All.
  * 5. A panic inside the kernel is one file's error: the process lives and
@@ -131,7 +133,7 @@ import { extractFromSource } from '../src/extraction';
 import { TreeSitterExtractor } from '../src/extraction/tree-sitter';
 import { EXTRACTORS } from '../src/extraction/languages';
 import { getParser, initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
-import { getKernel, tryKernelExtract, resetKernelForTests } from '../src/extraction/kernel';
+import { getKernel, tryKernelExtract, resetKernelForTests, kernelRoutes, takeDeferredPreParse } from '../src/extraction/kernel';
 import { parseWithinBudget } from '../src/extraction/parse-budget';
 import type { ExtractionResult, Language } from '../src/types';
 
@@ -3481,10 +3483,33 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
     });
   });
 
-  describe('3. a language on policy Defer still defers a broken file', () => {
+  describe('3. policy Defer, set on this thread for each language in turn, defers a broken file', () => {
+    /** The policy each language id ships with (tree::policy_for). */
+    const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii', php: 'ascii', csharp: 'ascii', ruby: 'ascii', swift: 'ascii', kotlin: 'ascii', scala: 'ascii', dart: 'ascii', r: 'ascii', lua: 'ascii', luau: 'ascii', vbnet: 'ascii', terraform: 'ascii' };
+
+    // No language ships on Defer, but the path is live: it is where a language added later
+    // starts (the table's last arm), and the same `defer:` return is what policy Ascii gives a
+    // text outside ASCII. So each language is put on Defer here through the test-support
+    // override. The override is a thread-local of the kernel (tree.rs, OVERRIDES), and
+    // extractFile is a synchronous call that walks on the calling thread: the set, every
+    // extraction below and the clear all run on this test's own thread, so the override
+    // reaches exactly this test's extractions and no other test file's worker. The routing
+    // variables each test sets are put back too, so no later test sees them.
+    let routingEnv: Record<string, string | undefined> = {};
+    beforeEach(() => {
+      routingEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+    });
+    afterEach(() => {
+      for (const language of Object.keys(SNIPPETS)) kernel.debugSetErrorTreePolicy(language);
+      for (const k of ENV_KEYS) {
+        if (routingEnv[k] === undefined) delete process.env[k];
+        else process.env[k] = routingEnv[k];
+      }
+    });
+
     for (const language of Object.keys(SNIPPETS)) {
       it(language, () => {
-        if (kernel.debugErrorTreePolicy(language) !== 'defer') return;
+        expect(kernel.debugSetErrorTreePolicy(language, 'defer'), language).toBe('defer');
         const broken = damaged(SNIPPETS[language]!, false).find((t) =>
           kernel.debugTree(language, t, 'utf8', BUDGET_MS).startsWith('E')
         );
@@ -3492,15 +3517,39 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
         expect(() => kernel.extractFile(`x.${language}`, broken!, language, BUDGET_MS)).toThrow(/defer:/);
         // The clean text extracts.
         expect(() => kernel.extractFile(`x.${language}`, SNIPPETS[language]!, language, BUDGET_MS)).not.toThrow();
+
+        // The route the engine takes: tryKernelExtract turns the `defer:` into null (and
+        // remembers the deferred file), and a caller then gets the reference's result.
+        const filePath = `defer/broken.${language}`;
+        process.env.CODEGRAPH_KERNEL_LANGS = language;
+        delete process.env.CODEGRAPH_KERNEL;
+        expect(kernelRoutes(language as Language), `${language}: routed to the kernel`).toBe(true);
+        expect(takeDeferredPreParse(filePath, broken!, language as Language), `${language}: not deferred before`).toBeNull();
+        expect(tryKernelExtract(filePath, broken!, language as Language), `${language}: the kernel defers it`).toBeNull();
+        expect(takeDeferredPreParse(filePath, broken!, language as Language), `${language}: the null is a deferral`).not.toBeNull();
+        const viaRoute = canon(extractFromSource(filePath, broken!, language as Language));
+        process.env.CODEGRAPH_KERNEL = '0';
+        const viaWasm = canon(extractFromSource(filePath, broken!, language as Language));
+        delete process.env.CODEGRAPH_KERNEL;
+        expect(viaWasm.nodes.length, `${language}: the reference extracts it`).toBeGreaterThan(0);
+        expect(viaRoute.nodes, `${language}: nodes`).toEqual(viaWasm.nodes);
+        expect(viaRoute.edges, `${language}: edges`).toEqual(viaWasm.edges);
+        expect(viaRoute.refs, `${language}: refs`).toEqual(viaWasm.refs);
+        expect(viaRoute.errors, `${language}: errors`).toEqual(viaWasm.errors);
+
+        // Cleared: the shipped policy again.
+        expect(kernel.debugSetErrorTreePolicy(language), language).toBe(shipped[language]);
       });
     }
 
-    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript, cfquery, typescript, tsx, javascript, jsx, arkts, php, csharp, ruby, swift, kotlin, scala, dart, r, lua, luau, vbnet and terraform is on Defer', () => {
-      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii', php: 'ascii', csharp: 'ascii', ruby: 'ascii', swift: 'ascii', kotlin: 'ascii', scala: 'ascii', dart: 'ascii', r: 'ascii', lua: 'ascii', luau: 'ascii', vbnet: 'ascii', terraform: 'ascii' };
+    it('no language ships on Defer, and an id the table does not know is on Defer', () => {
       const policies = Object.fromEntries(Object.keys(SNIPPETS).map((l) => [l, kernel.debugErrorTreePolicy(l)]));
       for (const [language, policy] of Object.entries(policies)) {
         expect(policy, language).toBe(shipped[language] ?? 'defer');
+        expect(policy, `${language}: ships on Defer`).not.toBe('defer');
       }
+      // The table's last arm: the safe start of a language added later.
+      expect(kernel.debugErrorTreePolicy('no-such-language')).toBe('defer');
     });
   });
 
