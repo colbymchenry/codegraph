@@ -6102,6 +6102,21 @@ export class QueryBuilder {
     return out;
   }
 
+  /** Failed attribute calls in these Python files, using the file-path index. */
+  getFailedPythonCallsByFiles(filePaths: string[]): UnresolvedReference[] {
+    const ids: number[] = [];
+    for (let i = 0; i < filePaths.length; i += SQLITE_PARAM_CHUNK_SIZE) {
+      const chunk = filePaths.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.db.prepare(
+        `SELECT id FROM unresolved_refs INDEXED BY idx_unresolved_file_path WHERE file_path IN (${placeholders}) AND status = 'failed'
+         AND language = 'python' AND reference_kind = 'calls' AND reference_name GLOB '*.*'`
+      ).all(...chunk) as Array<{ id: number }>;
+      for (const row of rows) ids.push(row.id);
+    }
+    return this.getUnresolvedReferencesByIds(ids);
+  }
+
   /** Unresolved refs by row id. */
   getUnresolvedReferencesByIds(ids: number[]): UnresolvedReference[] {
     const rows: UnresolvedRefRow[] = [];

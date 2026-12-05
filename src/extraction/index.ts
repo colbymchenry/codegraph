@@ -36,6 +36,7 @@ import type { ResolutionContext } from '../resolution/types';
 import { createYielder, type MaybeYield } from '../resolution/cooperative-yield';
 import { resurrectRefFromDroppedEdge } from '../resolution/resurrect-ref';
 import { createImportReader, reopenReferencesThroughRemovedFiles } from '../resolution/module-importers';
+import { dottedPrefixMatcher } from '../resolution/reference-prefix';
 import { manifestEvidence, type ManifestEvidence } from '../resolution/workspace-packages';
 import { MAX_SOURCE_FILE_SIZE_BYTES, oversizeStamp, readBoundedSource, readBoundedSourceSync, readRegularFileSync } from '../file-limits';
 export { oversizeStamp };
@@ -3944,6 +3945,15 @@ export class ExtractionOrchestrator {
     this.reopenEdges(edges);
     this.queries.requeueFailedReferencesByLanguage(language, scope.moduleLeaves, files);
     return [...files];
+  }
+
+  /** Revisit Python member calls when their shared runtime module changes. */
+  resurrectPythonMemberCalls(files: string[], prefixes?: Map<string, Set<string>>): void {
+    const edges = this.queries.getResolutionEdgesFromFiles('python', files);
+    const matchers = prefixes && new Map([...prefixes].map(([file, names]) => [file, dottedPrefixMatcher(names)]));
+    this.reopenEdges(edges.filter(e => e.kind === 'calls' &&
+      typeof e.metadata?.refName === 'string' && e.metadata.refName.includes('.') &&
+      (!matchers || matchers.get(e.sourceFilePath)?.(e.metadata.refName))));
   }
 
   /**
