@@ -11,6 +11,23 @@ import {
 } from './c-cpp';
 import { rewriteRctExternShims } from './objc-rn-extern';
 
+/** The innermost declarator binds the name: `f()` is a function, `(*f)()` is not. */
+function functionPrototypeName(node: SyntaxNode, source: string): string | null {
+  let head: SyntaxNode | null = node;
+  let bindsFunction = false;
+  while (head) {
+    const type: string = head.type;
+    if (type === 'identifier') return bindsFunction ? getNodeText(head, source) : null;
+    if (type === 'init_declarator') return null;
+    if (type === 'function_declarator') bindsFunction = true;
+    else if (type === 'pointer_declarator' || type === 'block_pointer_declarator' ||
+      type === 'array_declarator') bindsFunction = false;
+    head = getChildByField(head, 'declarator') ??
+      (type === 'parenthesized_declarator' ? head.namedChild(0) : null);
+  }
+  return null;
+}
+
 function findCompoundStatement(node: SyntaxNode): SyntaxNode | null {
   for (const child of namedChildrenOf(node)) {
     if (child?.type === 'compound_statement') {
@@ -230,8 +247,30 @@ export const objcExtractor: LanguageExtractor = {
     }
     return undefined;
   },
-  isStatic: (node) => /^\s*\+/.test(node.text),
+  isStatic: (node) => node.type === 'function_definition'
+    ? node.namedChildren.some(child => child?.type === 'storage_class_specifier' && child.text === 'static')
+    : /^\s*\+/.test(node.text),
   visitNode: (node, ctx: ExtractorContext) => {
+    // Prototypes are not variables. Read only the declaration's own declarators,
+    // never callback parameters, typedefs, fields or declarations inside a body.
+    // The file scope check also keeps method-local externs out of the API graph.
+    if (node.type === 'declaration' && ctx.nodeStack.length === 1) {
+      const type = getChildByField(node, 'type');
+      const prefix = type ? getNodeText(type, ctx.source) : '';
+      const children = node.namedChildren;
+      const isStatic = children.some(child => child?.type === 'storage_class_specifier' &&
+        getNodeText(child, ctx.source) === 'static');
+      for (const child of children) {
+        if (!child) continue;
+        const name = functionPrototypeName(child, ctx.source);
+        if (name) ctx.createNode('function', name, child, {
+          signature: `${prefix} ${getNodeText(child, ctx.source)}`.trim() + ';',
+          isStatic,
+        });
+      }
+      // Preserve normal extraction of other declarators in the same statement.
+      return false;
+    }
     if (node.type !== 'class_implementation') {
       if (!holdsBrokenImplementation(node, ctx.filePath)) return false;
       visitBrokenImplementations(node, ctx);

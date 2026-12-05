@@ -29,8 +29,7 @@
 //!  - a protocol is kind `protocol`, which isInsideClassLikeNode does not
 //!    count: an `@property` in a `@protocol` mints nothing, and a C
 //!    declaration in one IS a variable (`P3::protoVar`).
-//!  - functions carry `isStatic: false` explicitly (objc's isStatic hook reads
-//!    a leading `+` off any node), and no returnType (extractObjcReturnType
+//!  - functions carry their AST `static` storage class, and no returnType (extractObjcReturnType
 //!    reads methods only); no recoverMangledName net (C's), no
 //!    recoverSingleArgMacroDefinedName (C's resolveName), and a
 //!    `preproc_function_def` is NOT a constant (that branch is c/cpp only).
@@ -983,9 +982,40 @@ impl<'t> Walker<'t> {
         self.give_cursor(c);
     }
 
-    /// objc.ts isStatic: a leading `+` (any node: functions read `false`).
-    fn is_static(&self, node: Node<'t>) -> bool {
-        starts_with_plus(self.text(node))
+    /// Methods use `+`; C-linkage definitions use their AST storage class.
+    fn is_static(&mut self, node: Node<'t>) -> bool {
+        if node.kind() == "function_definition" {
+            let mut c = self.take_cursor(node);
+            let found = node.named_children(&mut c).any(|child| {
+                child.kind() == "storage_class_specifier" && self.text(child) == "static"
+            });
+            self.give_cursor(c);
+            found
+        } else {
+            starts_with_plus(self.text(node))
+        }
+    }
+
+    /// The visitNode hook reads only a file-scope declaration's own
+    /// declarators, never callback parameters or function-pointer variables.
+    fn extract_function_prototypes(&mut self, node: Node<'t>) {
+        let prefix = node.child_by_field_name("type").map(|n| self.text(n)).unwrap_or("");
+        let mut children = Vec::new();
+        self.named_children_into(node, &mut children);
+        let is_static = children.iter().any(|child| {
+            child.kind() == "storage_class_specifier" && self.text(*child) == "static"
+        });
+        for child in children {
+            if let Some(identifier) = function_prototype_identifier(child) {
+                let name = self.text(identifier);
+                let signature = format!("{};", js_trim(&format!("{} {}", prefix, self.text(child))));
+                self.create_node("function", name, child, Extra {
+                    signature: Some(signature),
+                    is_static: Some(is_static),
+                    ..Extra::default()
+                });
+            }
+        }
     }
 
     /// objc.ts resolveBody: the `body` field, else the first named
@@ -999,6 +1029,10 @@ impl<'t> Walker<'t> {
     fn visit_node(&mut self, node: Node<'t>) {
         stack_guard!();
         let kind = node.kind();
+
+        if kind == "declaration" && self.stack.len() == 1 {
+            self.extract_function_prototypes(node);
+        }
 
         // objc.ts visitNode hook: `@implementation`. Its subtree is then
         // scanned for function-as-value candidates (dispatchNode, `handled`).
@@ -2257,6 +2291,27 @@ impl<'t> Walker<'t> {
 }
 
 // --- free helpers --------------------------------------------------------------------
+
+/// Follow the binding at the identifier: `f()` declares a function;
+/// `(*f)()` declares a pointer, while `(*f())()` is a function again.
+fn function_prototype_identifier(node: Node) -> Option<Node> {
+    let mut current = Some(node);
+    let mut binds_function = false;
+    while let Some(n) = current {
+        let kind = n.kind();
+        match kind {
+            "identifier" => return binds_function.then_some(n),
+            "init_declarator" => return None,
+            "function_declarator" => binds_function = true,
+            "pointer_declarator" | "block_pointer_declarator" | "array_declarator" => binds_function = false,
+            _ => {}
+        }
+        current = n.child_by_field_name("declarator").or_else(|| {
+            (kind == "parenthesized_declarator").then(|| n.named_child(0)).flatten()
+        });
+    }
+    None
+}
 
 /// cDeclaratorIdentifier (languages/c-cpp.ts): through init / pointer / array
 /// / parenthesized declarators to the identifier; a function_declarator (a
