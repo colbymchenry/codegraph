@@ -222,6 +222,13 @@ describe('Language Detection', () => {
     expect(isSourceFile('default.nix')).toBe(true);
   });
 
+  it('should detect Jsonnet files', () => {
+    expect(detectLanguage('main.jsonnet')).toBe('jsonnet');
+    expect(detectLanguage('lib/grafana.libsonnet')).toBe('jsonnet');
+    expect(isSourceFile('environments/default/main.jsonnet')).toBe(true);
+    expect(isSourceFile('vendor/grafonnet/grafana.libsonnet')).toBe(true);
+  });
+
   it('should detect a .h whose only C++ signal is an export-macro class as cpp', () => {
     // Lean Unreal-Engine style header: the class is annotated with an export
     // macro and carries no explicit `public:`/`virtual`/`namespace`/`template`,
@@ -324,6 +331,7 @@ describe('Language Support', () => {
     expect(languages).toContain('dart');
     expect(languages).toContain('solidity');
     expect(languages).toContain('nix');
+    expect(languages).toContain('jsonnet');
   });
 });
 
@@ -463,6 +471,331 @@ in
     expect(node('package')?.isExported).toBe(true);
     expect(node('privateNested')?.isExported).toBe(false);
     expect(node('licenses')?.isExported).toBe(true);
+  });
+});
+
+describe('Jsonnet Extraction', () => {
+  const extract = (code: string, file = 'lib.libsonnet') => {
+    const result = extractFromSource(file, code);
+    return {
+      result,
+      node: (name: string) => result.nodes.find((n) => n.name === name),
+      names: (kind: string) => result.nodes.filter((n) => n.kind === kind).map((n) => n.name),
+      refs: (kind: string) =>
+        result.unresolvedReferences.filter((r) => r.referenceKind === kind).map((r) => r.referenceName),
+    };
+  };
+
+  it('should name object members by their dotted member path', () => {
+    const code = `{
+  dashboard:: {
+    new(title, uid='')::  { apiVersion: 'v1' },
+    version: '1.0',
+  },
+}
+`;
+    const { node } = extract(code);
+
+    expect(node('dashboard')?.kind).toBe('namespace');
+    expect(node('dashboard.new')?.kind).toBe('method');
+    expect(node('dashboard.new')?.signature).toBe("(title, uid='')::");
+    expect(node('dashboard.version')?.kind).toBe('property');
+    // qualifiedName must equal name — the default scope-joined form would be
+    // `dashboard::dashboard.new`, which no call site could ever match.
+    expect(node('dashboard.new')?.qualifiedName).toBe('dashboard.new');
+    expect(node('dashboard.version')?.qualifiedName).toBe('dashboard.version');
+  });
+
+  it('should treat a zero-argument member as a method, not a data property', () => {
+    const { node } = extract(`{ build():: 1, count: 2 }`);
+    expect(node('build')?.kind).toBe('method');
+    expect(node('build')?.signature).toBe('()::');
+    expect(node('count')?.kind).toBe('property');
+  });
+
+  it('should mark every rooted member exported and every local bind private', () => {
+    const code = `local helper(x) = x;
+{
+  pub:: helper(1),
+  local scoped = 2,
+}
+`;
+    const { node } = extract(code);
+    expect(node('helper')?.kind).toBe('function');
+    expect(node('helper')?.isExported).toBe(false);
+    expect(node('scoped')?.kind).toBe('variable');
+    expect(node('scoped')?.isExported).toBe(false);
+    expect(node('pub')?.isExported).toBe(true);
+  });
+
+  it('should treat hidden, visible and forced-visible fields alike for reachability', () => {
+    // `::` hides a field from the emitted JSON but it stays member-accessible —
+    // and that is where library APIs live, so it must NOT read as private.
+    const { node } = extract(`{ hidden:: 1, visible: 2, forced::: 3 }`);
+    expect(node('hidden')?.isExported).toBe(true);
+    expect(node('visible')?.isExported).toBe(true);
+    expect(node('forced')?.isExported).toBe(true);
+    expect(node('hidden')?.visibility).toBe('internal');
+    expect(node('visible')?.visibility).toBe('public');
+    expect(node('forced')?.visibility).toBe('public');
+  });
+
+  it('should extract local binds as functions or variables', () => {
+    const code = `local f(a, b=1) = a + b;
+local g = function(x) x * 2;
+local n = 3;
+{ v: n }
+`;
+    const { node } = extract(code);
+    expect(node('f')?.kind).toBe('function');
+    expect(node('f')?.signature).toBe('(a, b=1)');
+    expect(node('g')?.kind).toBe('function');
+    expect(node('g')?.signature).toBe('(x)');
+    expect(node('n')?.kind).toBe('variable');
+  });
+
+  it('should emit import and importstr file references', () => {
+    const code = `local a = import 'x.libsonnet';
+local b = import './sub/y.libsonnet';
+local c = importstr 'files/script.sh';
+{ v: 1 }
+`;
+    const { names, refs } = extract(code);
+    expect(names('import')).toEqual(['x.libsonnet', './sub/y.libsonnet', 'files/script.sh']);
+    expect(refs('imports')).toEqual(['x.libsonnet', './sub/y.libsonnet', 'files/script.sh']);
+  });
+
+  it('should name an import-valued field by its path and its member path', () => {
+    const code = `{
+  dashboard: import 'dashboard.libsonnet',
+  apps:: (import '_gen/apps/main.libsonnet'),
+}
+`;
+    const { result } = extract(code);
+    const dashboard = result.nodes.find((n) => n.qualifiedName === 'dashboard');
+    expect(dashboard?.kind).toBe('import');
+    expect(dashboard?.name).toBe('dashboard.libsonnet');
+    expect(dashboard?.isExported).toBe(true);
+
+    // The parenthesized form is what generated k8s libraries emit.
+    const apps = result.nodes.find((n) => n.qualifiedName === 'apps');
+    expect(apps?.kind).toBe('import');
+    expect(apps?.name).toBe('_gen/apps/main.libsonnet');
+  });
+
+  it('should flag every operand of a root import chain as a whole-file forward', () => {
+    const { node } = extract(`(import 'a.libsonnet') + (import 'b.libsonnet') + { own: 1 }`);
+    expect(node('a.libsonnet')?.isExported).toBe(true);
+    expect(node('b.libsonnet')?.isExported).toBe(true);
+
+    // A local-bound import is NOT a forward — nothing reaches through it.
+    const bound = extract(`local c = import 'c.libsonnet';\n{ y: 1 }`);
+    expect(bound.node('c.libsonnet')?.isExported).toBe(false);
+  });
+
+  it('should still detect a root import chain behind leading local statements', () => {
+    // `local` nests: `local a = …; <expr>` parses as local_bind(a, <expr>), so a
+    // file that binds helpers first still has its value at the root.
+    const code = `local helper = 1;
+local other = 2;
+(import 'base.libsonnet') + { own: helper }
+`;
+    const { node } = extract(code);
+    expect(node('base.libsonnet')?.isExported).toBe(true);
+  });
+
+  it('should emit call edges for bare and alias-qualified callees', () => {
+    const code = `local g = import 'g.libsonnet';
+local h(x) = x;
+{
+  a: h(1),
+  b: g.dashboard.new('t'),
+}
+`;
+    expect(extract(code).refs('calls')).toEqual(['h', 'g.dashboard.new']);
+  });
+
+  it('should rewrite $ and self member calls to their member path', () => {
+    const code = `{
+  util:: { f(x):: x },
+  a: $.util.f(1),
+  b: self.util.f(2),
+}
+`;
+    const calls = extract(code).refs('calls');
+    expect(calls).toEqual(['util.f', 'util.f']);
+    expect(calls).not.toContain('$.util.f');
+    expect(calls).not.toContain('self.util.f');
+  });
+
+  it('should mark a method call on an untypable receiver with a leading dot', () => {
+    // `a[env].m()` and `builder(…).m()` have receivers Jsonnet gives us no way
+    // to type. The method name is still real, so it is emitted behind a dot —
+    // the marker that routes it to the unique-name matcher instead of ordinary
+    // lexical resolution.
+    const code = `local env = 'prod';
+local cluster = { prod: 1 };
+local build(n) = { getArn():: n };
+{
+  a: cluster[env].getExporter(),
+  b: build('x').getArn(),
+  c: cluster[env].deep.nested(),
+}
+`;
+    const calls = extract(code).refs('calls');
+    expect(calls).toContain('.getExporter');
+    expect(calls).toContain('.getArn');
+    // The whole trailing path is kept, so the matcher can be more precise than
+    // the leaf alone when several methods share a leaf name.
+    expect(calls).toContain('.deep.nested');
+    // The receiver's own call still resolves normally.
+    expect(calls).toContain('build');
+  });
+
+  it('should not emit call refs for super, computed or inline-import callees', () => {
+    const code = `{
+  a: super.f(),
+  b: self['x'](),
+  c: (import 'y.libsonnet').f(),
+}
+`;
+    const { refs } = extract(code);
+    expect(refs('calls')).toEqual([]);
+    expect(refs('imports')).toEqual(['y.libsonnet']);
+  });
+
+  it('should emit exactly one call ref per call site', () => {
+    const { refs } = extract(`local f(x) = x; local g(x) = x; local p(x) = x;\n{ a: f(g(1)), b: p(1)(2) }`);
+    const calls = refs('calls');
+    expect(calls.filter((c) => c === 'f')).toHaveLength(1);
+    expect(calls.filter((c) => c === 'g')).toHaveLength(1);
+    expect(calls.filter((c) => c === 'p')).toHaveLength(1);
+  });
+
+  it('should skip symbols inside a function body but keep their calls', () => {
+    const code = `local helper(x) = x;
+{
+  new(n):: {
+    metadata: { name: n },
+    spec: helper(n),
+  },
+}
+`;
+    const { result, node, refs } = extract(code);
+    // The returned data payload is not API surface — no node for it.
+    expect(node('new.metadata')).toBeUndefined();
+    expect(node('new.metadata.name')).toBeUndefined();
+    expect(node('new.spec')).toBeUndefined();
+    expect(refs('calls')).toEqual(['helper']);
+
+    // ...but the call still attributes to the method it sits in.
+    const method = node('new');
+    const helperRef = result.unresolvedReferences.find((r) => r.referenceName === 'helper');
+    expect(method?.kind).toBe('method');
+    expect(helperRef?.fromNodeId).toBe(method?.id);
+  });
+
+  it('should extract builder methods from a returned object but not its data', () => {
+    // The builder idiom — `local c = buildEcs(…); c.getExporter()` — puts real
+    // API in a function's returned object. A generated Kubernetes library puts
+    // its manifest payload in exactly the same position, and indexing THAT is
+    // the node explosion the rooted-path rule exists to prevent. Callability
+    // separates them.
+    const code = `{
+  main(env, name):: {
+    local it = self,
+    spec: { clusterName: name, nested: { deep: 1 } },
+    getClusterName():: it.spec.clusterName,
+    getExporter():: {
+      arn: it.spec.arn,
+      getArn():: it.spec.arn,
+    },
+  },
+  newDeployment(name, replicas):: {
+    apiVersion: 'apps/v1',
+    metadata: { name: name, labels: { app: name } },
+    spec: { replicas: replicas },
+  },
+}
+`;
+    const { node } = extract(code);
+
+    // Builder methods are API — including one nested inside another's result.
+    expect(node('main.getClusterName')?.kind).toBe('method');
+    expect(node('main.getExporter')?.kind).toBe('method');
+    expect(node('main.getExporter.getArn')?.kind).toBe('method');
+    expect(node('main.getClusterName')?.isExported).toBe(true);
+
+    // The data the builder produces is NOT.
+    expect(node('main.spec')).toBeUndefined();
+    expect(node('main.spec.nested')).toBeUndefined();
+    expect(node('main.getExporter.arn')).toBeUndefined();
+
+    // A k8s-style manifest payload stays entirely unindexed — this is the
+    // assertion that keeps generated libraries from exploding.
+    expect(node('newDeployment')?.kind).toBe('method');
+    expect(node('newDeployment.apiVersion')).toBeUndefined();
+    expect(node('newDeployment.metadata')).toBeUndefined();
+    expect(node('newDeployment.metadata.labels')).toBeUndefined();
+    expect(node('newDeployment.spec')).toBeUndefined();
+  });
+
+  it('should treat a function-valued FILE as a builder, not a namespace', () => {
+    // `function(params) { … }` as a whole file is a common library shape, and
+    // its body is the manifest the caller asked for — reachable only by CALLING
+    // the file. Without this, the lambda's body climbs straight to `document`,
+    // reads as the file's returned value, and the entire payload gets indexed
+    // (measured: it inflated grafana/jsonnet-libs from 13k to 34.7k nodes).
+    const code = `function(params) {
+  apiVersion: 'v1',
+  metadata: { name: params.name, labels: { app: 'x' } },
+  spec: { replicas: 3 },
+  helper():: 1,
+}
+`;
+    const { node, names } = extract(code);
+    expect(node('helper')?.kind).toBe('method');
+    expect(names('property')).toEqual([]);
+    expect(names('namespace')).toEqual([]);
+  });
+
+  it('should skip object comprehensions and docsonnet metadata fields', () => {
+    const comprehension = extract(`{ ['key' + i]: i for i in [1, 2, 3] }`);
+    expect(comprehension.names('property')).toEqual([]);
+
+    // `'#withName'` documents its sibling; it declares nothing reachable.
+    const docsonnet = extract(`{ '#withName':: { help: 'x' }, withName(n):: n }`);
+    expect(docsonnet.node('#withName')).toBeUndefined();
+    expect(docsonnet.node('withName')?.kind).toBe('method');
+  });
+
+  it('should parse text blocks, verbatim strings and all three comment forms', () => {
+    const code = `// line
+# hash
+/* block */
+{
+  text: |||
+    a text block with x = import 'trap.libsonnet'
+  |||,
+  verbatim: @'no \\escapes here',
+  after: 1,
+}
+`;
+    const { result, node, refs } = extract(code);
+    expect(result.errors ?? []).toEqual([]);
+    // The `import` inside the text block is data, not an import.
+    expect(refs('imports')).toEqual([]);
+    // Symbols after the block still extract — guards the external scanner.
+    expect(node('after')?.kind).toBe('property');
+  });
+
+  it('should attach a preceding comment as a member docstring', () => {
+    const code = `{
+  // Creates a dashboard.
+  new(t):: t,
+}
+`;
+    expect(extract(code).node('new')?.docstring).toContain('Creates a dashboard');
   });
 });
 

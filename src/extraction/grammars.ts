@@ -51,6 +51,7 @@ const WASM_GRAMMAR_FILES: Record<GrammarLanguage, string> = {
   terraform: 'tree-sitter-terraform.wasm',
   arkts: 'tree-sitter-arkts.wasm',
   nix: 'tree-sitter-nix.wasm',
+  jsonnet: 'tree-sitter-jsonnet.wasm',
 };
 
 /**
@@ -142,6 +143,12 @@ export const EXTENSION_MAP: Record<string, Language> = {
   '.cu': 'cpp',
   '.cuh': 'cpp',
   '.nix': 'nix',
+  // Jsonnet — the data-templating language behind Grafana dashboards (grafonnet),
+  // Kubernetes manifests (k8s-libsonnet, Tanka) and monitoring mixins. `.jsonnet`
+  // is an entrypoint that evaluates to JSON; `.libsonnet` is a library meant to be
+  // `import`ed. Same grammar, same extractor — the split is convention only.
+  '.jsonnet': 'jsonnet',
+  '.libsonnet': 'jsonnet',
   // XML: file-level tracking; the MyBatis extractor matches `<mapper namespace="...">`
   // shape and emits SQL-statement nodes (other XML returns empty).
   '.xml': 'xml',
@@ -377,6 +384,17 @@ export async function initGrammars(): Promise<void> {
  * nix-community/tree-sitter-nix @ 3d0173d (MIT) with tree-sitter-cli 0.25.10
  * (`generate` + `build --wasm`, ABI 15 — upstream's checked-in parser.c is
  * still ABI 13; all 54 upstream corpus tests pass on the regenerated parser).
+ * Jsonnet: not in tree-sitter-wasms either; we vendor a wasm built from
+ * sourcegraph/tree-sitter-jsonnet @ ddd075f (MIT) with tree-sitter-cli 0.25.10
+ * `build --wasm` from that repo's CHECKED-IN parser.c — NO `generate`, so the
+ * shipped tables are exactly the ones upstream's corpus exercises (parser.c
+ * sha256 77e0529935da3e88…, scanner.c 04e98af9fbb14638…; all 28 upstream
+ * corpus tests pass against these tables, with `git status` clean to prove no
+ * regeneration happened). ABI 14, like the kotlin/dart/r/luau grammars —
+ * regenerating would ALSO have produced ABI 14 (0.25's `generate` needs a
+ * `tree-sitter.json`, which upstream doesn't ship), so building from the
+ * pinned tables costs no ABI and preserves table identity. Its 3 external
+ * tokens are the `|||` text-block scanner.
  *
  * TypeScript/TSX/JavaScript (+jsx, which shares the javascript grammar): the
  * tree-sitter-wasms builds are 2023-era (^0.20.x); we vendor wasm built from
@@ -400,7 +418,7 @@ export async function initGrammars(): Promise<void> {
  */
 const VENDORED_WASM_LANGS: ReadonlySet<GrammarLanguage> = new Set([
   'pascal', 'scala', 'lua', 'luau', 'csharp', 'r', 'cfml', 'cfscript', 'cfquery',
-  'cobol', 'vbnet', 'erlang', 'terraform', 'arkts', 'nix',
+  'cobol', 'vbnet', 'erlang', 'terraform', 'arkts', 'nix', 'jsonnet',
   'typescript', 'tsx', 'javascript', 'jsx', 'java', 'python', 'go',
   // R7a (C/C++ kernel port prep): tree-sitter-c v0.24.2 (b780e47) +
   // tree-sitter-cpp v0.23.4 (f41e1a0), parser.c/scanner.c sha-matched against
@@ -1175,6 +1193,7 @@ export function getLanguageDisplayName(language: Language): string {
     objc: 'Objective-C',
     solidity: 'Solidity',
     nix: 'Nix',
+    jsonnet: 'Jsonnet',
     yaml: 'YAML',
     twig: 'Twig',
     xml: 'XML',
