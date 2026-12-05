@@ -165,6 +165,16 @@ const CASES = {
       'config/routes.rb': `Rails.application.routes.draw do\n${Array.from({ length: n }, (_, i) => `  get '/x${i}', to: 'big#x${i}'\n`).join('')}end\n`,
     }, main: 'config/routes.rb' };
   },
+  'inertia/props': () => {
+    // A Rails controller rendering pages with long prop maps, and a page component reading every prop.
+    const n = count(70);
+    return { files: {
+      'Gemfile': "source 'https://rubygems.org'\ngem 'rails'\ngem 'inertia_rails'\n",
+      'package.json': '{"dependencies":{"@inertiajs/react":"^2"}}\n',
+      'app/controllers/big_controller.rb': `class BigController < ApplicationController\n  def index\n    render inertia: 'Big/Index', props: {\n${Array.from({ length: n }, (_, i) => `      field_${i}: @v${i},\n`).join('')}    }\n  end\nend\n`,
+      'app/frontend/pages/Big/Index.tsx': `export default function Index(props: any) {\n  return [\n${Array.from({ length: n }, (_, i) => `    props.field_${i},\n`).join('')}  ];\n}\n`,
+    }, main: 'app/controllers/big_controller.rb' };
+  },
   'spring/controller': () => ({ files: { 'pom.xml': '<project><dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency></dependencies></project>\n', 'src/main/java/x/BigController.java': fill((i) => `  @GetMapping("/x${i}")\n  public String x${i}() {\n    return helper(${i});\n  }\n\n`, 'package x;\n\nimport org.springframework.web.bind.annotation.*;\n\n@RestController\n@RequestMapping("/big")\npublic class BigController {\n  static String helper(int x) { return "" + x; }\n\n', '}\n') }, main: 'src/main/java/x/BigController.java' }),
   'play/routes': () => {
     const n = count(40);
