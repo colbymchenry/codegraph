@@ -1910,6 +1910,87 @@ public class TodoLists : IEndpointGroup
     const { nodes } = aspnetResolver.extract!('TodoLists.cs', src);
     expect(nodes.map((n) => n.name)).toEqual(['GET /api/todo-lists']);
   });
+
+  it('names the routes of a MapGroup variable under its prefix, the empty path included', () => {
+    const src = `
+public static class ItemEndpoints
+{
+    public static void Map(IEndpointRouteBuilder app)
+    {
+        var group = app
+            .MapGroup("api/items")
+            .RequireAuthorization(policy => policy.RequireRole("admin"))
+            .AddEndpointFilter<Filters.Timeout<Item>>()
+            .WithTags("Items");
+
+        group.MapGet("", List).WithName("ListItems");
+        group.MapPost(string.Empty, Create);
+        group.MapGet("/", Root);
+        group.MapGet("{id:guid}", Get);
+    }
+}
+`;
+    const { nodes, references } = aspnetResolver.extract!('ItemEndpoints.cs', src);
+    expect(nodes.map((n) => n.name)).toEqual([
+      'GET /api/items',
+      'POST /api/items',
+      'GET /api/items',
+      'GET /api/items/{id:guid}',
+    ]);
+    expect(references.map((r) => r.referenceName)).toEqual(['List', 'Create', 'Root', 'Get']);
+  });
+
+  it('joins nested groups, and a group mapped on in the same chain', () => {
+    const src = `
+var api = app.MapGroup("/api/");
+var orders = api.MapGroup("/orders").WithTags("Orders");
+var lines = orders.MapGroup("{orderId}/lines");
+orders.MapGet("", ListOrders);
+lines.MapDelete("{lineId}", DeleteLine);
+api.MapGroup("health").MapGet("live", Live);
+app.MapGet("", Home);
+`;
+    const { nodes } = aspnetResolver.extract!('Program.cs', src);
+    expect(nodes.map((n) => n.name)).toEqual([
+      'GET /api/orders',
+      'DELETE /api/orders/{orderId}/lines/{lineId}',
+      'GET /api/health/live',
+      'GET /',
+    ]);
+  });
+
+  it('keeps a group to the block that declares it', () => {
+    const src = `
+public static class Endpoints
+{
+    public static void MapUsers(IEndpointRouteBuilder app)
+    {
+        var group = app.MapGroup("users");
+        if (Enabled) { group.MapGet("me", Me); }
+    }
+    public static void MapTeams(IEndpointRouteBuilder app)
+    {
+        var group = app.MapGroup("teams");
+        group.MapGet("mine", Mine);
+    }
+    public static void MapShared(RouteGroupBuilder group)
+    {
+        group.MapGet("shared", Shared);
+    }
+}
+`;
+    const { nodes } = aspnetResolver.extract!('Endpoints.cs', src);
+    expect(nodes.map((n) => n.name)).toEqual(['GET /users/me', 'GET /teams/mine', 'GET /shared']);
+  });
+
+  it('a group prefix that is no literal adds nothing to the path', () => {
+    const src = `
+var group = app.MapGroup(Routes.Items);
+group.MapGet("{id}", Get);
+`;
+    const { nodes } = aspnetResolver.extract!('Program.cs', src);
+    expect(nodes.map((n) => n.name)).toEqual(['GET /{id}']);
+  });
 });
 
 import { vaporResolver } from '../src/resolution/frameworks/swift';
