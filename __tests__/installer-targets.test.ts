@@ -20,6 +20,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { spawnSync } from 'child_process';
 import { parse as parseJsonc } from 'jsonc-parser';
+import { getStaticTOMLValue, parseTOML } from 'toml-eslint-parser';
 import { ALL_TARGETS, getTarget, resolveTargetFlag } from '../src/installer/targets/registry';
 import { uninstallTargets, refreshTargets, promptHookQuestion } from '../src/installer';
 import { upsertTomlTable, removeTomlTable, buildTomlTable, tomlDefinesTable } from '../src/installer/targets/toml';
@@ -87,7 +88,7 @@ describe('standalone installer Windows shell guidance (#1294)', () => {
 // `$HOME` (POSIX) / `$USERPROFILE` (Windows) env vars that
 // `os.homedir()` reads first. Same trick the rest of the suite uses
 // when it needs a mock home.
-const AGENT_HOME_OVERRIDES = ['QWEN_HOME', 'DSH_HOME', 'GROK_HOME', 'KIMI_CODE_HOME', 'QODER_CONFIG_DIR', 'PI_CODING_AGENT_DIR'];
+const AGENT_HOME_OVERRIDES = ['QWEN_HOME', 'DSH_HOME', 'GROK_HOME', 'KIMI_CODE_HOME', 'QODER_CONFIG_DIR', 'PI_CODING_AGENT_DIR', 'VIBE_HOME'];
 
 function setHome(dir: string): { restore: () => void } {
   const overrides = AGENT_HOME_OVERRIDES.map((name) => [name, process.env[name]] as const);
@@ -139,9 +140,9 @@ const LEGACY_BLOCK = [
   '<!-- CODEGRAPH_END -->',
 ].join('\n');
 
-/** The block target `id` writes: OpenCode's names the tool the way OpenCode lists it (#1267). */
+/** The block targets with a server-name prefix use for their MCP tool. */
 function blockFor(id: string): string {
-  return id === 'opencode' ? OPENCODE_INSTRUCTIONS_BLOCK : CODEGRAPH_INSTRUCTIONS_BLOCK;
+  return id === 'opencode' || id === 'vibe' ? OPENCODE_INSTRUCTIONS_BLOCK : CODEGRAPH_INSTRUCTIONS_BLOCK;
 }
 
 describe('Installer targets — contract', () => {
@@ -1405,7 +1406,7 @@ describe('Installer targets — registry', () => {
     expect(getTarget('copilot-vscode')?.id).toBe('copilot-vscode');
     expect(getTarget('copilot-cli')?.id).toBe('copilot-cli');
     expect(getTarget('copilot-jetbrains')?.id).toBe('copilot-jetbrains');
-    for (const id of ['bob', 'droid', 'windsurf', 'qwen', 'dsh', 'grok', 'kimi', 'qoder', 'pi']) {
+    for (const id of ['bob', 'droid', 'windsurf', 'qwen', 'dsh', 'grok', 'kimi', 'qoder', 'pi', 'vibe']) {
       expect(getTarget(id)?.id).toBe(id);
     }
     expect(getTarget('not-a-real-target')).toBeUndefined();
@@ -1631,6 +1632,15 @@ describe('Installer targets — TOML serializer (Codex backbone)', () => {
 
     expect(upserted.content).toBe(`${block}\n\n${historyTable}`);
     expect(removed.content).toBe(historyTable);
+  });
+
+  it.each(['"', "'"])('recognizes the end of an array after a multiline string ending in a %s', (quote) => {
+    const value = `phrases = [${quote.repeat(3)}quoted${quote.repeat(4)}]\n`;
+    const existing = `${value}\n[mcp_servers.codegraph]\ncommand = "old"\n`;
+    const block = buildTomlTable('mcp_servers.codegraph', { command: 'codegraph' });
+
+    expect(upsertTomlTable(existing, 'mcp_servers.codegraph', block).content).toBe(`${value}\n${block}\n`);
+    expect(removeTomlTable(existing, 'mcp_servers.codegraph').content).toBe(value);
   });
 });
 
@@ -2433,6 +2443,7 @@ describe('Installer — install --refresh keeps each agent\'s instructions file 
     ['grok', (home) => path.join(home, '.grok', 'rules', 'codegraph.md')],
     ['kimi', (home) => path.join(home, '.kimi-code', 'AGENTS.md')],
     ['pi', (home) => path.join(home, '.pi', 'agent', 'AGENTS.md')],
+    ['vibe', (home) => path.join(home, '.vibe', 'AGENTS.md')],
   ];
   const USER = `${CODEGRAPH_SECTION_START}\n## CodeGraph\n\n# My notes\n\nAlways run the tests first.\n\n`;
 
@@ -2523,7 +2534,7 @@ describe('Installer — OpenCode\'s instructions block names the tool as OpenCod
   });
 
   // Codex, Droid, Kimi and Pi read the project's AGENTS.md too.
-  for (const other of ['codex', 'droid', 'kimi', 'pi'] as const) {
+  for (const other of ['codex', 'droid', 'kimi', 'pi', 'vibe'] as const) {
     it(`a project AGENTS.md shared with ${other} settles on OpenCode's block in either install order, and re-installs change nothing`, () => {
       for (const order of [[other, 'opencode'], ['opencode', other]]) {
         fs.rmSync(projectAgentsMd(), { force: true });
@@ -4111,6 +4122,320 @@ function useTmpDirs(label: string): { home: () => string; cwd: () => string } {
 
   return { home: () => tmpHome, cwd: () => tmpCwd };
 }
+
+describe('Installer targets — Mistral Vibe', () => {
+  const dirs = useTmpDirs('vibe');
+  const target = () => getTarget('vibe')!;
+  const config = (location: 'global' | 'local') =>
+    path.join(location === 'global' ? dirs.home() : dirs.cwd(), '.vibe', 'config.toml');
+  const parsed = (file: string) => getStaticTOMLValue(parseTOML(fs.readFileSync(file, 'utf-8'), { tomlVersion: '1.0' }));
+  const seed = (file: string, text: string) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text);
+  };
+  const server = { name: 'codegraph', transport: 'stdio', command: 'codegraph', args: ['serve', '--mcp'] };
+
+  it.each(['global', 'local'] as const)('%s: writes Vibe config and prefixed tool guidance without changing permissions or hooks', (location) => {
+    const result = target().install(location, { autoAllow: true, promptHook: true });
+    const instructions = location === 'global'
+      ? path.join(dirs.home(), '.vibe', 'AGENTS.md')
+      : path.join(dirs.cwd(), 'AGENTS.md');
+    expect(result.files.map((file) => file.path)).toEqual([config(location), instructions]);
+    expect(parsed(config(location)).mcp_servers).toEqual([server]);
+    expect(fs.readFileSync(instructions, 'utf-8')).toContain('`codegraph_codegraph_explore`');
+    expect(target().supportsPromptHook).not.toBe(true);
+    if (location === 'local') expect(result.notes?.join(' ')).toMatch(/trusted project/i);
+    expect(getStaticTOMLValue(parseTOML(target().printConfig(location), { tomlVersion: '1.0' })).mcp_servers)
+      .toEqual([server]);
+  });
+
+  it('loads the production installer and configures Vibe without the test-only TOML parser', () => {
+    const registry = path.join(__dirname, '..', 'dist', 'installer', 'targets', 'registry.js');
+    const script = [
+      'const Module = require("module");',
+      'const load = Module._load;',
+      'Module._load = function (id, ...args) {',
+      '  if (id === "toml-eslint-parser") throw new Error("test-only parser loaded");',
+      '  return load.call(this, id, ...args);',
+      '};',
+      'require(process.argv[1]).getTarget("vibe").install("global", { autoAllow: false });',
+    ].join('\n');
+    const result = spawnSync(process.execPath, ['-e', script, registry], {
+      cwd: dirs.cwd(), encoding: 'utf-8', timeout: 15000,
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    expect(parsed(config('global')).mcp_servers).toEqual([server]);
+  });
+
+  it('respects VIBE_HOME, including relative and home-expanded paths, without moving project config', () => {
+    const custom = path.join(dirs.home(), 'custom-vibe');
+    process.env.VIBE_HOME = custom;
+    target().install('global', { autoAllow: false });
+    expect(fs.existsSync(path.join(custom, 'config.toml'))).toBe(true);
+    expect(fs.existsSync(path.join(custom, 'AGENTS.md'))).toBe(true);
+    expect(fs.existsSync(config('global'))).toBe(false);
+    expect(target().detect('global')).toMatchObject({ installed: true, alreadyConfigured: true, configPath: path.join(custom, 'config.toml') });
+    target().install('local', { autoAllow: false });
+    expect(fs.existsSync(config('local'))).toBe(true);
+
+    process.env.VIBE_HOME = '~/other-vibe';
+    expect(target().describePaths('global')[0]).toBe(path.join(dirs.home(), 'other-vibe', 'config.toml'));
+    process.env.VIBE_HOME = '  relative-vibe  ';
+    expect(target().describePaths('global')[0]).toBe(path.join(dirs.cwd(), '  relative-vibe  ', 'config.toml'));
+    process.env.VIBE_HOME = '';
+    expect(target().describePaths('global')[0]).toBe(config('global'));
+  });
+
+  it('refuses a named-user VIBE_HOME instead of writing to a different directory', () => {
+    process.env.VIBE_HOME = '~someone-else/.vibe';
+    expect(target().detect('global')).toMatchObject({ installed: false, alreadyConfigured: false });
+    expect(() => target().install('global', { autoAllow: false })).toThrow(/VIBE_HOME.*absolute path/);
+    expect(fs.existsSync(config('global'))).toBe(false);
+  });
+
+  it('adds to an empty array left by Vibe and removes only its own entry', () => {
+    const file = config('global');
+    const original = '# User config\nmcp_servers = [] # Vibe left this empty\nmodel = "test"\n';
+    seed(file, original);
+    target().install('global', { autoAllow: false });
+    expect(parsed(file).mcp_servers).toEqual([server]);
+    expect(fs.readFileSync(file, 'utf-8')).toContain('# Vibe left this empty');
+    target().uninstall('global');
+    expect(parsed(file).mcp_servers).toEqual([]);
+    expect(fs.readFileSync(file, 'utf-8')).toBe(original);
+  });
+
+  it('preserves sibling inline servers, comments, nested values and CRLF through install and uninstall', () => {
+    const file = config('global');
+    const original = [
+      '# shared config',
+      'mcp_servers = [',
+      '  { name = "other", transport = "stdio", command = "other", args = ["a,b"], env = { TOKEN = "safe#value" } }, # keep sibling',
+      '  # keep array comment',
+      ']',
+      '[tools.bash]',
+      'permission = "ask"',
+      '',
+    ].join('\r\n');
+    seed(file, original);
+    target().install('global', { autoAllow: false });
+    const after = fs.readFileSync(file, 'utf-8');
+    expect(after).not.toMatch(/(?<!\r)\n/);
+    expect(after).toContain('# keep sibling');
+    expect(after).toContain('# keep array comment');
+    expect(parsed(file).mcp_servers).toEqual([
+      { name: 'other', transport: 'stdio', command: 'other', args: ['a,b'], env: { TOKEN: 'safe#value' } },
+      server,
+    ]);
+    expect(parsed(file).tools).toEqual({ bash: { permission: 'ask' } });
+    target().uninstall('global');
+    const removed = fs.readFileSync(file, 'utf-8');
+    expect(removed).not.toMatch(/(?<!\r)\n/);
+    expect(removed).toContain('# keep sibling');
+    expect(removed).toContain('# keep array comment');
+    expect(parsed(file).mcp_servers).toEqual([
+      { name: 'other', transport: 'stdio', command: 'other', args: ['a,b'], env: { TOKEN: 'safe#value' } },
+    ]);
+  });
+
+  it('keeps a normalized, customized disabled server and removes its nested tables without touching siblings', () => {
+    const file = config('global');
+    const original = [
+      '# user heading',
+      '[[mcp_servers]]',
+      'name = "other"',
+      'transport = "stdio"',
+      'command = "other"',
+      '[mcp_servers.env]',
+      'TOKEN = "sibling"',
+      '',
+      '[[mcp_servers]] # target heading',
+      'name = "--codegraph--"',
+      'transport = "stdio"',
+      'command = "custom-command"',
+      'disabled = true',
+      '# keep comment',
+      '[feature]',
+      'keep = true',
+      '[mcp_servers.env]',
+      'CUSTOM = "target"',
+      '',
+      '[[mcp_servers]]',
+      'name = "last"',
+      'transport = "stdio"',
+      'command = "last"',
+      '',
+    ].join('\n');
+    seed(file, original);
+    expect(target().detect('global').alreadyConfigured).toBe(true);
+    const result = target().install('global', { autoAllow: true });
+    expect(fs.readFileSync(file, 'utf-8')).toBe(original);
+    expect(result.notes?.join(' ')).toMatch(/disabled/i);
+    target().uninstall('global');
+    const remaining = parsed(file);
+    expect(remaining.mcp_servers).toEqual([
+      { name: 'other', transport: 'stdio', command: 'other', env: { TOKEN: 'sibling' } },
+      { name: 'last', transport: 'stdio', command: 'last' },
+    ]);
+    expect(remaining.feature).toEqual({ keep: true });
+    expect(fs.readFileSync(file, 'utf-8')).toContain('# keep comment');
+    expect(fs.readFileSync(file, 'utf-8')).toContain('# target heading');
+  });
+
+  it('removes all normalized inline matches and reports a disabled explore tool', () => {
+    const file = config('global');
+    seed(file, 'mcp_servers = [{name = "_codegraph_", disabled_tools = ["codegraph_explore"]}, {name = "--codegraph--"}, {name = "other"}]\n');
+    const before = fs.readFileSync(file, 'utf-8');
+    expect(target().install('global', { autoAllow: false }).notes?.join(' ')).toMatch(/disabled/i);
+    expect(fs.readFileSync(file, 'utf-8')).toBe(before);
+    target().uninstall('global');
+    expect(parsed(file).mcp_servers).toEqual([{ name: 'other' }]);
+  });
+
+  it('finds an escaped name inside a multiline inline array while preserving sibling values and comments', () => {
+    const file = config('global');
+    const original = [
+      'mcp_servers = [',
+      '  { name = "other", env = { TOKEN = "},#[]" }, args = [',
+      '    "serve", # nested comment',
+      '  ] }, # sibling',
+      '  { name = "code\\u0067raph", disabled_tools = [',
+      '    "codegraph_explore", # disabled',
+      '  ] }, # target',
+      ']',
+      '',
+    ].join('\n');
+    seed(file, original);
+
+    expect(target().detect('global').alreadyConfigured).toBe(true);
+    expect(target().install('global', { autoAllow: false }).notes?.join(' ')).toMatch(/disabled/i);
+    expect(fs.readFileSync(file, 'utf-8')).toBe(original);
+    target().uninstall('global');
+
+    const remaining = fs.readFileSync(file, 'utf-8');
+    expect(remaining).toContain('# sibling');
+    expect(remaining).toContain('# target');
+    expect(parsed(file).mcp_servers).toEqual([{ name: 'other', env: { TOKEN: '},#[]' }, args: ['serve'] }]);
+  });
+
+  it('recognizes a multiline string name and keeps unrelated TOML values intact', () => {
+    const file = config('global');
+    const original = [
+      'started = 1979-05-27T07:32:00Z',
+      'ratio = +1.25e+1',
+      'description = """',
+      '[[mcp_servers]] is only text',
+      '"""',
+      '[[mcp_servers]]',
+      'name = """\\',
+      '  --codegraph--"""',
+      'command = "custom"',
+      '',
+    ].join('\n');
+    seed(file, original);
+
+    expect(target().detect('global').alreadyConfigured).toBe(true);
+    target().install('global', { autoAllow: false });
+    expect(fs.readFileSync(file, 'utf-8')).toBe(original);
+    target().uninstall('global');
+    const remaining = parsed(file);
+    expect(remaining.ratio).toBe(12.5);
+    expect(remaining.description).toContain('[[mcp_servers]] is only text');
+    expect(remaining.mcp_servers).toBeUndefined();
+  });
+
+  it.each(['"', "'"])('recognizes a server after an array containing a multiline string ending in a %s', (quote) => {
+    const file = config('global');
+    const original = `phrases = [${quote.repeat(3)}quoted${quote.repeat(4)}]\n[[mcp_servers]]\nname = "codegraph"\n`;
+    seed(file, original);
+
+    expect(target().detect('global').alreadyConfigured).toBe(true);
+    target().uninstall('global');
+    expect(parsed(file).phrases).toEqual([`quoted${quote}`]);
+    expect(parsed(file).mcp_servers).toBeUndefined();
+  });
+
+  it('preserves valid unrelated dotted tables and scalar values while adding and removing a server', () => {
+    const file = config('global');
+    const original = [
+      'date = 1979-05-27 07:32:00Z',
+      'values = [0xDEAD_BEEF, -0.5, 1e+2, 07:32:00]',
+      'empty = ""',
+      '[feature.nested.settings]',
+      'enabled = true',
+      '[feature]',
+      'nested.extra = "keep"',
+      '',
+    ].join('\n');
+    seed(file, original);
+
+    target().install('global', { autoAllow: false });
+    expect(fs.readFileSync(file, 'utf-8')).toContain(original);
+    expect(parsed(file).mcp_servers).toEqual([server]);
+    target().uninstall('global');
+    expect(parsed(file).feature).toEqual({ nested: { settings: { enabled: true }, extra: 'keep' } });
+  });
+
+  it('removes nested array tables only from the named server, including quoted headers', () => {
+    const file = config('global');
+    const original = [
+      '[[ "mcp_servers" ]]',
+      "'name' = 'other'",
+      '[[mcp_servers.headers]]',
+      'value = "sibling"',
+      '[[ "mcp_servers" ]] # target',
+      '"name" = "codegraph"',
+      '[[mcp_servers.headers]]',
+      'value = "remove"',
+      '[mcp_servers.headers.details]',
+      'extra = "remove too"',
+      '',
+    ].join('\n');
+    seed(file, original);
+
+    expect(target().detect('global').alreadyConfigured).toBe(true);
+    target().uninstall('global');
+    expect(parsed(file).mcp_servers).toEqual([{ name: 'other', headers: [{ value: 'sibling' }] }]);
+    expect(fs.readFileSync(file, 'utf-8')).toContain('# target');
+  });
+
+  it.each([
+    'mcp_servers = { name = "other" }\n',
+    'mcp_servers = ["other"]\n',
+    '[[mcp_servers]]\ncommand = "other"\n',
+    'mcp_servers = [ { name = "unfinished" }\n',
+    'mcp_servers = []\n[[mcp_servers]]\nname = "other"\n',
+    'model = "unfinished\n',
+    'model = "one"\nmodel = "two"\n',
+    '[unrelated]\nvalue = !\n',
+    '[unrelated]\nvalue = 1979-02-29\n',
+    '[unrelated]\nvalue = "\\e"\n',
+    'settings = { enabled = true, }\n',
+    'settings = { enabled = true, enabled = false }\n',
+    'feature.nested = true\n[feature]\nother = true\n',
+    '[feature]\nenabled = true\n[feature]\nother = true\n',
+  ])('refuses an unsafe or malformed config without changing either file: %s', (original) => {
+    const file = config('global');
+    const instructions = path.join(dirs.home(), '.vibe', 'AGENTS.md');
+    seed(file, original);
+    seed(instructions, '# My instructions\n');
+    expect(target().detect('global')).toMatchObject({ installed: true, alreadyConfigured: false });
+    expect(() => target().install('global', { autoAllow: true })).toThrow(/Cannot safely edit .*Nothing was changed/);
+    expect(() => target().uninstall('global')).toThrow(/Cannot safely edit .*Nothing was changed/);
+    expect(fs.readFileSync(file, 'utf-8')).toBe(original);
+    expect(fs.readFileSync(instructions, 'utf-8')).toBe('# My instructions\n');
+  });
+
+  it('does not interpret unrelated TOML keys as JavaScript object prototypes', () => {
+    const file = config('global');
+    seed(file, '__proto__.__codegraph_vibe_test__ = true\n');
+    target().install('global', { autoAllow: false });
+    expect(Object.prototype).not.toHaveProperty('__codegraph_vibe_test__');
+    expect(fs.readFileSync(file, 'utf-8')).toContain('__proto__.__codegraph_vibe_test__ = true');
+  });
+});
 
 describe('Installer targets — agents with a JSON mcpServers file', () => {
   const dirs = useTmpDirs('jsoncfg');
