@@ -167,11 +167,13 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // parse error and a character outside ASCII still defers.
   'scala',
   // R7b batch 4 (2026-07-20): parity swept 0-diff on shelf/bloc/flutter +
-  // full-init dump-diffs byte-identical. Error incidence 3.4-20.7% both-arm
-  // grammar reality (empty object patterns — the sealed-class idiom — and
-  // unnamed `library;` dominate; flutter sits at ~21%) — sweeps use
-  // --max-deferral 0.3; the RATE, not the count, is the signal (flutter
-  // HEAD drifts).
+  // full-init dump-diffs byte-identical. Error incidence was 3.4-20.7% on
+  // grammar d4d8f3e (empty object patterns, an unnamed `library;`), which
+  // 0038280 parses. Dart reads its all-ASCII files with parse errors natively
+  // too (2026-12-04), on the same UTF-16 parse as C++, at parity in emission
+  // order (docs/design/kernel-error-trees.md): its scanner asks the platform
+  // about characters, so only a Dart file with a parse error and a character
+  // outside ASCII still defers.
   'dart',
   // Milestone 1 of the all-Rust engine (2026-11-30): parity swept 0-diff on
   // nix-darwin / home-manager / ALL of nixpkgs + full-init dump-diffs

@@ -2,7 +2,7 @@
 
 **Status:** the mechanism is in every walker; Python, Java, Go, C, Objective-C, Pascal, Solidity, Nix, COBOL, Erlang, CFScript and CFQuery use it for
 every file (policy `All`; Python, Java, Go, C, Objective-C and Pascal parse
-every file once, as UTF-16 only: "Which parse comes first" below) and C++, Rust, TypeScript, TSX, JavaScript, JSX, ArkTS, PHP, C#, Ruby, Swift, Kotlin and Scala for every all-ASCII file (policy `Ascii`);
+every file once, as UTF-16 only: "Which parse comes first" below) and C++, Rust, TypeScript, TSX, JavaScript, JSX, ArkTS, PHP, C#, Ruby, Swift, Kotlin, Scala and Dart for every all-ASCII file (policy `Ascii`);
 every other language still defers a tree with an error (policy `Defer`). This document is the design, the evidence, and the recipe for
 moving one more language over.
 
@@ -4436,6 +4436,294 @@ repository of each language landed before (22 ids in 21 sweeps); 45 sweeps in
 all (12 more repositories of the languages landed before), 0 differences. The
 full suite: 1,031 files passed and 2 skipped, 14,036 tests passed, 0 failed.
 Speed was not measured on Linux.
+
+## Dart (policy `Ascii`)
+
+tree-sitter-dart's scanner asks the platform about characters, so its UTF-16
+tree is the reference's only for an all-ASCII text: `dart` is on `Ascii`, as
+C++, Rust and the TypeScript family are. A Dart file with a parse error and a
+character outside ASCII still defers, with the ordinary `defer:` message;
+every other Dart file is read natively. Dart has no `preParse`, nothing of it
+reads the source as written (no `sourceAsWritten`, `signatureAsWritten` or
+`readAsWritten`), and `languages/dart.ts` keeps no state between files or
+calls (its module-level sets are constant; a typedef's type-parameter scope
+is built per call). Dart has no branch of its own that tests `hasError` or
+names `ERROR`: the work was the walker (`dart.rs`) read against
+`languages/dart.ts` and every path of `tree-sitter.ts`, `function-ref.ts` and
+`tree-sitter-helpers.ts` a Dart node reaches, function by function. One of
+the differences it found was on clean trees, there before the walker read
+trees with errors (marked *clean* below). Every one a text reaches is pinned
+in `kernel-error-tree-parity.test.ts`.
+
+| Shape | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse (`$$$ ( ( (`, `@Foo(` and then a function) | warns `parse produced no symbols (tree has errors)`; every node but the file is a symbol, an import too | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| a call whose callee is a zero-width MISSING identifier (`obj.value(v).();`, `super.(1);`) | `extractBareCall` gives `''`, and `if (calleeName && …)` makes no `calls` reference | `visitFunctionBody` | a `calls` reference named `''` | an empty callee is no call |
+| a `new` whose first named child is a line comment ending in a NEXT LINE or a BOM (`new // c` and U+0085, *clean*) | `className.trim()`: JavaScript's, U+0085 kept, U+FEFF dropped | `extractInstantiation` | Rust's `trim`, the reverse for both | `js_trim` |
+| the same characters at the edge of a signature, an import's statement, a return type, an annotation's name, a primary constructor's parameters, an assignment's right side | JavaScript's `trim()` | `getSignature`, `extractImport` (dart.ts), `extractDartReturnType`, `extractDecoratorsFor`, `extractDartNamedPrimaryCtor`, `captureFnRefCandidates` | Rust's `trim` | `js_trim` (no text reaches it today: each of these texts starts and ends on a token) |
+| a return type with a letter outside ASCII | `/^[A-Za-z_]\w*$/`: JavaScript's `\w` is ASCII | `extractDartReturnType` | the `regex` crate's Unicode `\w` | `[A-Za-z0-9_]` (the grammar's identifiers are ASCII: such a text has an error and defers by policy) |
+| a typedef, a mixin application or a named constructor whose name is a zero-width MISSING node (`typedef = int;`) | `resolveName` gives `''`, and `if (hookName)` falls through to the `name` field and the first identifier-like child | `extractNameRaw` | took the empty text | an empty answer of the hook falls through (reached by typedefs only, and there the fallback finds the same empty node: no output changes) |
+| a constructor whose enclosing type's name is an empty text | `dartCtorInfo`'s `if (!className)`: no constructor | `dartCtorInfo` | a constructor of the type `''` | an empty name is none (not reachable: a type named `''` makes no node, and its body is not walked) |
+| a callee called through type arguments after a zero-width MISSING type name | `dartTypeArgumentsReceiver` gives `''`, and `if (typeName)` goes on to the bare method name | `dartCallee`, `dartCalleeOfArgPart` | `.m` | an empty type is none (not reached) |
+| a function in a body whose name is an empty text or `<anonymous>` | `nestedName && nestedName !== '<anonymous>'` is false: walked as code of the enclosing scope (the binding paths after the test are JavaScript's) | `visitFunctionBody` | extracted it: no node, the signature not walked | the reference's test (not reached: error recovery leaves an `ERROR` there, not a MISSING name) |
+| a `class_definition` or an `enum_declaration` in a body | `isClassTypeNode` and `enumTypes`: extracted with their members (a mixin, an extension or an extension type is walked as code) | `visitFunctionBody` | walked as code | the reference's two lists (not reached: error recovery leaves such a class outside the body, or in an `ERROR` of the file) |
+| a static member read or a getter read in a body | `extractStaticMemberRef(node, knownParent)` makes its two comparison tests only with a `relational_expression` handed down as the parent; `dartMemberRead(node, parent)` takes the parent handed down, `node.parent` at a body's root | `visitFunctionBody` | asked tree-sitter for the parent, and made the second test whatever the parent | the parent handed down, as the reference's walk does (a body's root is never a `selector`, and no searched tree has a zero-width `selector`: the same answers on every tree seen, now by construction) |
+| an inner signature of a `method_signature` with no identifier, then another | the loop goes on to the next inner signature | `extractNameRaw` | the first only | each in turn (every production of `method_signature` holds one) |
+| an import whose URI is empty | `if (!moduleName)` looks for an export too | `extractImport` (dart.ts) | only when there was no URI | an empty URI is none (an `import_or_export` holds one of the two) |
+| an enum constant without a `name` field, a constant with a `class_body`, `union` or `enum_member` on the stack | `extractEnumMembers`' fallbacks, `extractEnum`'s entry body, `isInsideClassLikeNode` | `extractEnumMembers`, `extractEnum` | none of the three | the reference's text (not reachable: every production of `enum_constant` has its `name` field, a Dart enum constant holds no `class_body`, a Dart walk never pushes those kinds) |
+| an `ERROR` child of the file, of a class body, of a block | recursed into like any node | `dispatchNode`, `visitFunctionBody` | the same | none |
+| a declaration named by a zero-width MISSING identifier (`const = 1;`, `enum {`) | `createNode` returns null for an empty name, and a class's body is not walked | `createNode` | the same | none |
+| a generic call or a generic constructor call the grammar misparses, beside an error | the readers ask tree-sitter for every parent and sibling | `dartMisparsedGenericCall` and the rest | the same calls | none |
+| a Dart text with an error and a character outside ASCII | — | — | defers (`Ascii`) | none |
+
+Read against the reference with no change needed: the four rows of the
+`visitNode` hook (a `static_final_declaration` as a `constant` whose
+initializer is walked under it, and the function-value scan of one with no
+name or an empty one; a field `declaration`'s types for the class on the
+stack; a field's or a top-level variable's `initialized_identifier`, its
+initializer walked and its scan skipped; a top-level variable's types under
+`program`), each asking tree-sitter for the parents it tests;
+`getDeclarationWrapper`, the docstring walk over annotations and the
+decorator scan over comments; `resolveBody` (a signature's body is its next
+named sibling, asked of tree-sitter) and its `?? getChildByField(node,
+'body')` fallback, inert because no signature kind of this grammar has a
+`body` field; `isMisparsedFunction`, `getSignature`, `getVisibility`,
+`isAsync`, `isStatic`; `dartCtorInfo` but for its empty class name;
+`extractClass`, `extractEnum`, `extractTypeAlias` with
+`pushDartTypeAliasRefs`; the inheritance of a superclass, its mixins, its
+interfaces, a mixin application and an extension's `on` type (a reference
+pushed whatever its name, an empty one too, on both); the type annotations,
+the primary constructor's types and the named primary constructor;
+`extractBareCall`'s other arms; the misparse readers
+(`dartMisparsedGenericCall`, `dartInMisparsedGenericCall`,
+`dartMisparsedCtor`, `dartMisparsedCtorIn`, `dartNextListedCtor`,
+`dartPrevListedExpression`, `dartTypeArgPart`, `dartCtorCallee`,
+`dartCtorTypeArgsStart`, `dartReceiverOf`, `dartPrevNamed`,
+`dartNextNamed`), every absent child or node answering as the reference's
+does, and every parent and sibling they read asked of tree-sitter as the
+reference asks it (they run on clean trees too, so an `ERROR`, a zero-width
+node or a comment among the siblings meets the same calls on both sides); the
+function-value capture (`DART_SPEC`) and its flush; the value-reference
+flush, its shadow prune and its look at a scope's next sibling, which
+tree-sitter answers on every tree as before. No path the reference takes for
+an object literal, a `variable_declarator`, an anonymous class body or a
+JavaScript binding reaches a Dart node: the grammar has none of those kinds.
+No hash container's order reaches the output, and no path asks the runtime's
+Unicode tables.
+
+Which rows a text reaches: the hand-built texts and the test file's texts
+were run on the previous build with the policy forced to `Ascii`, and the
+trees of 1,307,516 texts were searched for each row with the reference's own
+functions (random tokens, templates around each row, and valid snippets with
+one or two tokens deleted or one inserted). The parse warning, the empty
+callee and the comment's trim each change the result on the previous build.
+The typedef with an empty name is reached (by 28 of the first 54,400 searched
+texts) and changes nothing: the fallback finds the same empty node. No
+searched tree reaches the empty constructor name, the empty type-argument
+receiver, a nested function without a name, a class or an enum in a body, a
+mixin application or a named constructor with an empty name, or a zero-width
+`selector`: error recovery puts an `ERROR` in those places, not a MISSING
+node. They are the reference's text all the same. The rows the table calls
+not reachable follow from the grammar.
+
+Shapes left deferring: a Dart file with a parse error and a character outside
+ASCII (policy): 7 of the 688 files with an error on the corpora below, none
+of them beginning with a byte order mark.
+
+Reference bugs met and kept: none new.
+
+### Results for Dart
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Where the errors are.** On the grammar in use (0038280) ordinary Dart
+parses clean: flutter (6,652 files), shelf (105) and grpc-dart (190) have no
+file whose tree has an error, flutter/packages 1 of 4,173, and bloc 16 of 616,
+all of them mason brick templates (`{{#use_freezed}}`,
+`{{name.pascalCase()}}`). So the 3.4 to 20.7% of files the routing comment
+once recorded (on grammar d4d8f3e: empty object patterns and an unnamed
+`library;`, which 0038280 parses) is now 0 to 2.6%. The files with errors are
+the SDK's test inputs: its language tests 284 of 4,702 (variance modifiers on
+type parameters, deliberately broken syntax, newer syntax), its front-end
+test cases 364 of 4,128, and 23 of the 3,717 files of its other test folders
+(web, lib, corelib, standalone, hot_reload, ffi). Of those 688 files 681 are
+all ASCII and now read natively; 7 defer by policy (all in the front-end test
+cases), and none begins with a byte order mark. No tree on these corpora is a
+phantom, and on every file the native UTF-8 tree's error flag equals the
+native UTF-16 tree's and the wasm tree's.
+
+**Parity, real code** (`kernel-parity.mjs --lang dart`, then the
+emission-order check over the same files): bloc 616 files (16 read from a tree
+with an error), shelf 105 (0), grpc-dart 190 (0), flutter/packages 4,173 (1),
+flutter 6,656 (0; 4 of them reached through symbolic links, which the
+emission-order check does not follow), the SDK's language tests 4,702 (284),
+its front-end test cases 4,128 (357, 7 deferred by policy), its other test
+folders 3,717 (23). 0 differences and 0 kernel failures, in multisets and in
+emission order. Two of the language tests, `syntax/deep_nesting_*_test.dart`,
+clean trees nested thousands of levels deep, defer on the kernel's stack
+guard (`nesting too deep`), on the previous build as on this one.
+
+**Parity, damaged and scrambled code** (bloc, shelf, grpc-dart, flutter's
+`packages/flutter/lib` and the SDK's language tests, 6,308 files):
+`--damage 3` with seeds 101 and 202, 37,848 damaged texts (50,464 compares
+with the files as written), 12,320 read from a tree with an error, 3,447
+deferred by policy; `--scramble 8` with seeds 303 and 404, 100,928 scrambled
+texts, 54,564 read from a tree with an error, 46,827 deferred by policy; 0
+kernel failures, 0 timeouts, and 0 differences but one: a damaged copy (seed
+202) of `deep_nesting_expression_test.dart` with an error in it, on which the
+reference's JavaScript stack overflows (`Maximum call stack size exceeded`)
+and the kernel reads the file whole, the class the Rust section records.
+Each seed's damage sweep also counts one deferral without a kernel error: a
+damaged copy identical to an earlier copy of the same file that deferred,
+which the route's one-file memo answers. Random-token and hand-built texts
+(one per doubt of the reading, the row searches' hits, the characters
+JavaScript and Rust disagree on, every misparsed generic call and
+constructor call shape), 49,324 over two seeds, 49,064 with an error: every
+tree read through the policy equal to the wasm tree, 0 differences, 0
+failures, 0 deferrals outside the policy. The same texts of one seed on the
+previous build's walker with the policy forced to `Ascii`: 7,028 differences
+(6,468 parse warnings, 534 calls named `''`, 26 instantiations named by a
+comment's text). The crash check (the Dart walker fed cut and damaged Dart,
+Kotlin and Java files through `extractFile`): 8,136 cases, 0 crashes, 0
+errors that were neither `defer:` nor `timeout:`.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build, both
+parsers, on one repository per kernel language, four CFML repositories and
+the test fixtures: 31 of 31 graphs identical each way; shelf, grpc-dart,
+bloc, flutter's `packages/flutter/lib` and flutter/packages' pigeon, both
+parsers: 5 of 5 identical (the whole flutter/packages monorepo's graph is too
+large for the comparison to hold in one string; the SDK's test folders are
+not compared as graphs). The every-language sweep over one repository per
+language: the same counts, deferrals and differences per language as the
+previous build, but for Dart's own row (1,219 texts: 370 deferred before, 273
+read from a tree with an error and 97 deferred by policy now, 0 differences).
+
+**Speed** (interleaved medians of seven rounds, whole-folder extraction on
+the engine's path; load average 2 to 6):
+
+- Error files, this build's kernel arm, the reference arm, and the previous
+  build's kernel arm (which deferred every file with an error): the SDK's
+  front-end test cases (364 of 4,128 files deferred before, 7 now) 946 /
+  1,778 / 1,080 ms; its language tests (285 deferred before, 2 now: the deep
+  nesting files above) 6,156 / 11,277 / 6,422 ms; bloc (16 before, 0 now)
+  446 / 897 / 465 ms.
+- Clean repositories, the same three arms: flutter's `packages/flutter/lib`
+  4,787 / 8,215 / 5,031 ms, grpc-dart 246 / 479 / 254 ms.
+- Clean path against the previous build, the kernel's own time (the minimum
+  of seven passes in one process, seven rounds, the builds alternating, the
+  median of the minima): grpc-dart 254.2 → 246.6 ms, shelf 133.8 → 128.4 ms;
+  four clean files of 3.9 MB (three passes, five rounds) 2,128.0 → 2,129.6,
+  1,383.1 → 1,377.6, 3,147.6 → 3,040.7 and 4,002.8 → 4,008.9 ms. The clean
+  repositories are 3 to 5% faster on both measures, flutter's lib included;
+  the walker no longer asks tree-sitter for the parent of each `selector` in
+  a body, which walks down from the root, and that is the likely cause (not
+  measured apart). `dart` now asks every text whether it is all ASCII before
+  the parse; no shared code changed.
+- Large files (the kernel's best of five against the reference's best of
+  five; four shapes, all ASCII, each broken and clean): many members of one
+  class, every fiftieth method broken, 178 / 675 / 2,144 ms at 0.3 / 1.2 /
+  3.9 MB against 389 / 1,564 / 5,264 ms; many top-level constants each read
+  by a function, every fiftieth function broken, 143 / 561 / 1,856 against
+  256 / 987 / 3,346 ms; one list literal whose last element never closes,
+  350 / 1,360 / 4,368 against 428 / 1,657 / 5,437 ms; many generic
+  constructor calls the grammar splits at the comma of their type
+  arguments, every fiftieth broken, 473 / 1,897 / 6,204 against 679 / 2,685 /
+  9,091 ms. Four times the size costs 3.79 to 4.04 times the time, 3.25 times
+  the size 3.18 to 3.45 times, on both arms. A broken file is parsed twice
+  (UTF-8, then UTF-16): the clean twins take 2,123, 1,359, 3,004 and 3,976 ms
+  at 3.9 MB, and the list literal whose error is at its end costs 1.45 times
+  its clean twin, still faster than the reference.
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): every change to the walker against `languages/dart.ts` and
+the shared extractor: the naming hook's order and `extractNameRaw`'s test of
+its answer, the constructor reader's empty type name, the class-like kinds, an
+import's empty module name, the two readers of a type-arguments receiver,
+`extractStaticMemberRef` with the parent the body walk hands down and
+`dartMemberRead`'s default parent, the body walk's bare call, its nested
+function and its class and enum rows (the three binding paths after the
+nested-function test are gated to TypeScript and JavaScript), the trims and
+the ASCII class of the return type's pattern. The review raised one finding,
+outside the code: the shared test file's header did not list the new section;
+it does now.
+
+The reviewer's own build and repositories the runs above did not use (dio,
+flame, get_it, http, provider, riverpod: 4,281 files), macOS: random-token and
+hand-built texts (572 of them written from the reference's side before the
+change was reported) 103,929 over two seeds, every tree equal to the wasm tree
+where read; `--damage 3`, two seeds, 33,844 texts; `--scramble 8`, two seeds,
+44,125 compares, 35,502 on a tree with an error; 0 differences in all three.
+Whole-project graphs against the previous build, one repository per language
+and the six above: 32 of 32 identical. Speed on clean code (medians of seven
+interleaved rounds; the previous kernel build → this one): dio 219.4 → 209.8
+ms, http 1,275.6 → 1,211.2, flame 2,325.4 → 2,235.8, riverpod
+1,942.1 → 1,885.7 (2.9 to 5.0% less). Files of 0.3 / 1.2 / 3.9 MB in three
+shapes of the reviewer's own, linear in each: very many top-level functions,
+broken, 190 / 759 / 2,477 ms against the reference's 311 / 1,268 / 4,164; one
+class of very many members, broken, 180 / 731 / 2,381 against 295 / 1,170 /
+3,872; one function with a very long body, broken, 323 / 1,299 / 4,222 against
+505 / 1,979 / 6,642; their clean twins 2 to 7% under the previous kernel
+build.
+
+The change was then put on the stack by the reviewer: main gained the Ruby
+heredoc fix after the commit was written, and the Linux ARM build fix below it
+on the stack touches the same files, so the changelog, the document and the
+plan were merged keeping every change; the walker, its own tests and its
+fixtures are the reviewed commit's byte for byte. This change was checked as
+the second of four changes stacked on main in the order they land (the Linux
+ARM build fix, Dart, R, Lua and Luau): each layer on its own tree, and the
+whole on the head of the stack. On this change's own tree, macOS: the build
+and the kernel build are clean; `cargo test --release` 99 passed; the kernel
+suites 32 files, 1,221 tests passed. On the head of the stack, macOS: the
+regression gate (`npm run gate`) PASS (174 projects, 171 growth cases,
+`expected.json` unchanged); the full suite 1,035 files passed and 2 skipped,
+14,316 tests passed, 0 failed. Dart against the reference there, full objects
+in emission order: 31,943 random-token and hand-built texts (the reviewer's
+572 among them), every tree equal to the wasm tree where read, 0 differences.
+`kernel-parity.mjs --damage 1 --scramble 4` over dio, get_it, http and
+provider: 3,522 texts, 2,350 compared (1,172 deferred: a text with an error
+and a character outside ASCII), 1,441 of them on a tree with an error, 0
+differences; the same sweep over one repository of each language landed before
+(25 ids in 24 sweeps), 0 differences. Speed on macOS, whole folders on the
+engine's path, the default route against the reference (medians of seven
+interleaved rounds, node counts equal): dio 449 → 212 ms, http 2,272 → 1,219
+ms, riverpod 3,790 → 1,893 ms, flame 4,629 → 2,241 ms (1.86 to 2.12 times the
+reference's speed).
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,310 tests passed; the error-tree test file and the languages' own test files
+36 files, 1,033 tests passed. Dart against the reference in emission order:
+dio, get_it, http and provider with damage, 2,322 texts, 655 from a tree with
+an error, 0 differences; 31,943 random-token and hand-built texts, 2
+differences. Each of the two holds one no-break space (U+00A0), which Windows'
+C library takes for a space and the wasm parser does not (measured on the
+previous stack's run). The native parser's tree is clean there, so the kernel
+reads the text from it, where the reference's tree has an error or another
+shape: the text differs from the reference on main's build on Windows as on
+this one (each was written out and run on both). It is the known class in
+which the two parsers disagree on a text outside ASCII, not a read of a tree
+with an error. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on all four repositories and on one repository of
+each language landed before (25 ids in 24 sweeps). The reference's own totals
+are macOS's in 40 of the 44 sweeps: R's three differ by the texts Windows
+reads and macOS defers, and Ruby's rack by 233 references that the sweep
+script's back-slash path drops in both engines on Windows, on main as here (a
+fault of the script, not of an engine). Speed there, the default route against
+the reference (medians of three passes, arms in turn, twice): dio 544 → 231
+ms, http 2,802 → 1,315 ms (2.13 to 2.36 times). The full suite: 1,032 files
+passed and 5 skipped, 14,217 tests passed, 0 failed.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,310 tests passed; the error-tree and function-pointer test files 795 tests
+passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on dio, get_it, http and provider, and on one
+repository of each language landed before (25 ids in 24 sweeps); 56 sweeps in
+all (12 more repositories of the languages landed before), 0 differences, and
+the reference's own totals are macOS's in every sweep macOS ran. The full
+suite: 1,035 files passed and 2 skipped, 14,306 tests passed, 0 failed. Speed
+was not measured on Linux.
 
 ## The recipe: moving one more language off `Defer`
 

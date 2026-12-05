@@ -28,8 +28,11 @@
 //! bug, preserved); enum `with` mixins emit nothing while enum `implements`
 //! works; deferred imports are invisible; named-argument callbacks are NOT
 //! fn-ref-captured; `async*`/`sync*` are NOT async. Positions in UTF-16
-//! code units. Files with parse errors defer to wasm (3.4–20.7% both-arm
-//! incidence — empty object patterns and unnamed `library;` dominate).
+//! code units. An all-ASCII file whose tree has an error is read from its
+//! UTF-16 tree (tree.rs, policy `Ascii`); the reference reads such a tree
+//! as it stands, and only its parse warning (`tree::no_symbols_warning`)
+//! reads the error flag. A file with an error and a character outside ASCII
+//! still defers.
 
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
@@ -82,10 +85,11 @@ fn is_builtin_type(name: &str) -> bool {
     )
 }
 
-/// extractDartReturnType's simple-name gate + the static-member receiver gate.
+/// extractDartReturnType's simple-name gate (`/^[A-Za-z_]\w*$/`: JavaScript's
+/// `\w` is ASCII, so `Café f()` has no return type).
 fn simple_type_name_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z_]\w*$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").unwrap())
 }
 fn cap_ident_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -330,8 +334,15 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     w.flush_value_refs(tree.root_node());
     w.stack.pop();
 
+    // `extract`'s warning: a tree with an error from which no symbol but the
+    // file survived (Dart has no re-export imports to discount).
+    let errors = if tree.root_node().has_error() && w.node_ids.len() <= 1 {
+        w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else {
+        NONE_STR
+    };
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
+    let meta = build_meta(&w.tables, w.arena.len(), errors, duration_ms);
     Ok(EmitOut {
         meta,
         nodes: w.tables.nodes,
@@ -360,7 +371,12 @@ impl<'t> Walker<'t> {
     fn inside_class_like(&self) -> bool {
         self.stack
             .last()
-            .map(|s| matches!(s.kind, "class" | "struct" | "interface" | "trait" | "enum" | "module"))
+            .map(|s| {
+                matches!(
+                    s.kind,
+                    "class" | "struct" | "union" | "interface" | "trait" | "enum" | "module" | "enum_member"
+                )
+            })
             .unwrap_or(false)
     }
 
@@ -550,7 +566,9 @@ impl<'t> Walker<'t> {
             .take_while(|c| c.kind() != "formal_parameter_list")
             .filter(|c| c.kind() == "identifier")
             .collect();
-        let class_name = self.enclosing_type_name(node)?;
+        // `if (!className)`: no enclosing type, a type with no `name` field, or
+        // one whose name is a zero-width MISSING node (`class { Foo.a(); }`).
+        let class_name = self.enclosing_type_name(node).filter(|n| !n.is_empty())?;
         // Dart 3.13's concise constructors leave the class out: `new()`,
         // `new named()`, `const new()`, `factory()` and `factory make()`
         // declare what `Foo()`, `Foo.named()`, `const Foo()`, `factory Foo()`
@@ -589,7 +607,7 @@ impl<'t> Walker<'t> {
             .named_children(&mut cursor)
             .find(|c| c.kind() == "type_identifier")?;
         let text = angle_args_re().replace_all(self.text(ret), "");
-        let text = text.trim();
+        let text = util::js_trim(&text);
         let last = text.split('.').next_back()?;
         if last.is_empty() || !simple_type_name_re().is_match(last) {
             return None;
@@ -641,7 +659,7 @@ impl<'t> Walker<'t> {
         if let Some(p) = params {
             result.push_str(self.text(p));
         }
-        let trimmed = result.trim();
+        let trimmed = util::js_trim(&result);
         if trimmed.is_empty() {
             None
         } else {
@@ -751,25 +769,15 @@ impl<'t> Walker<'t> {
         found
     }
 
-    /// extractName (tree-sitter.ts:90-192) — resolveName (ctor names) →
-    /// name field → the method_signature inner unwrap → identifier-ish
-    /// child → `<anonymous>` (operators land here).
-    fn extract_name(&self, node: Node<'t>) -> String {
-        // resolveName hook (dart.ts): a typedef has no `name` field, and a
-        // legacy one writes its return type before its name (`typedef Report
-        // LegacyMaker(int n);`).
+    /// resolveName (dart.ts), in its order: a typedef's name (it has no
+    /// `name` field, and a legacy one writes its return type first:
+    /// `typedef Report LegacyMaker(int n);`); a mixin application's own
+    /// identifier (`class A = B with C;`); a named constructor's name. The
+    /// text may be empty (a zero-width MISSING node): the caller decides.
+    fn resolve_name(&self, node: Node<'t>) -> Option<String> {
         if node.kind() == "type_alias" {
-            if let Some(name) = type_alias_name(node) {
-                return self.text(name).to_string();
-            }
+            return type_alias_name(node).map(|n| self.text(n).to_string());
         }
-        // resolveName hook (dart.ts:244-260): named ctor/factory → ctor name.
-        if let Some((class_name, ctor_name)) = self.ctor_info(node) {
-            if ctor_name != class_name {
-                return ctor_name;
-            }
-        }
-        // `class A = B with C;` — the mixin application's own identifier.
         if node.kind() == "class_definition" {
             let mut cursor = node.walk();
             let application = node.named_children(&mut cursor).find(|c| c.kind() == "mixin_application_class");
@@ -777,23 +785,44 @@ impl<'t> Walker<'t> {
                 let mut ac = application.walk();
                 let id = application.named_children(&mut ac).find(|c| c.kind() == "identifier");
                 if let Some(id) = id {
-                    return self.text(id).to_string();
+                    return Some(self.text(id).to_string());
                 }
             }
+        }
+        match self.ctor_info(node) {
+            Some((class_name, ctor_name)) if ctor_name != class_name => Some(ctor_name),
+            _ => None,
+        }
+    }
+
+    /// extractName (tree-sitter.ts:90-192) — resolveName (ctor names) →
+    /// name field → the method_signature inner unwrap → identifier-ish
+    /// child → `<anonymous>` (operators land here).
+    fn extract_name(&self, node: Node<'t>) -> String {
+        // extractNameRaw takes the hook's answer only when it is a non-empty
+        // text (`if (hookName)`): a name that is a zero-width MISSING node
+        // falls through to the name field and the identifier fallback.
+        if let Some(name) = self.resolve_name(node).filter(|n| !n.is_empty()) {
+            return name;
         }
         if let Some(name_node) = node.child_by_field_name("name") {
             return self.text(name_node).to_string();
         }
+        // Every inner signature in turn, as the reference's loop goes on past
+        // one with no identifier.
         if node.kind() == "method_signature" {
             let mut cursor = node.walk();
-            let inner = node.named_children(&mut cursor).find(|c| {
-                matches!(
-                    c.kind(),
-                    "function_signature" | "getter_signature" | "setter_signature"
-                        | "constructor_signature" | "factory_constructor_signature"
-                )
-            });
-            if let Some(inner) = inner {
+            let inners: Vec<Node<'t>> = node
+                .named_children(&mut cursor)
+                .filter(|c| {
+                    matches!(
+                        c.kind(),
+                        "function_signature" | "getter_signature" | "setter_signature"
+                            | "constructor_signature" | "factory_constructor_signature"
+                    )
+                })
+                .collect();
+            for inner in inners {
                 let mut ic = inner.walk();
                 let id = inner.named_children(&mut ic).find(|c| c.kind() == "identifier");
                 if let Some(id) = id {
@@ -1101,7 +1130,23 @@ impl<'t> Walker<'t> {
         let children: Vec<Node<'t>> = body.named_children(&mut cursor).collect();
         for child in children {
             if child.kind() == "enum_constant" {
-                self.extract_enum_members(child);
+                let member = self.extract_enum_members(child);
+                // A constant's own `class_body` declares members of its own
+                // (Java's shape; extractEnum's text, which a Dart
+                // `enum_constant` never holds).
+                if let Some((member, name)) = member {
+                    let mut ec = child.walk();
+                    let entry_body = child.named_children(&mut ec).find(|c| c.kind() == "class_body");
+                    if let Some(entry_body) = entry_body {
+                        self.stack.push(Scope { row: member, kind: "enum_member", name });
+                        let mut ic = entry_body.walk();
+                        let inner: Vec<Node<'t>> = entry_body.named_children(&mut ic).collect();
+                        for n in inner {
+                            self.visit(n);
+                        }
+                        self.stack.pop();
+                    }
+                }
             } else {
                 self.visit(child);
             }
@@ -1134,7 +1179,7 @@ impl<'t> Walker<'t> {
         let type_name = self.stack.last().map(|s| s.name.clone());
         let signature = ctor
             .child_by_field_name("parameters")
-            .map(|p| self.text(p).trim().to_string())
+            .map(|p| util::js_trim(self.text(p)).to_string())
             .filter(|s| !s.is_empty());
         let name = self.text(name).to_string();
         self.create_node(
@@ -1154,12 +1199,35 @@ impl<'t> Walker<'t> {
     }
 
     /// extractEnumMembers (:1958) — one enum_member per constant, positioned
-    /// at the enum_constant node; ctor arguments never walked.
-    fn extract_enum_members(&mut self, node: Node<'t>) {
+    /// at the enum_constant node; ctor arguments never walked. Returns the
+    /// member made (the first, for the fallback that makes one per
+    /// identifier child) with its name. The fallbacks are the reference's
+    /// text: every production of `enum_constant` names it through the `name`
+    /// field, a MISSING identifier included.
+    fn extract_enum_members(&mut self, node: Node<'t>) -> Option<(u32, String)> {
         if let Some(name_node) = node.child_by_field_name("name") {
             let name = self.text(name_node).to_string();
-            self.create_node("enum_member", &name, node, Extra::default());
+            return self.create_node("enum_member", &name, node, Extra::default()).map(|r| (r, name));
         }
+        let mut first: Option<(u32, String)> = None;
+        let mut found = false;
+        let mut cursor = node.walk();
+        let kids: Vec<Node<'t>> = node.named_children(&mut cursor).collect();
+        for child in kids {
+            if matches!(child.kind(), "simple_identifier" | "identifier" | "property_identifier") {
+                let name = self.text(child).to_string();
+                let created = self.create_node("enum_member", &name, child, Extra::default());
+                if first.is_none() {
+                    first = created.map(|r| (r, name));
+                }
+                found = true;
+            }
+        }
+        if !found && node.named_child_count() == 0 {
+            let name = self.text(node).to_string();
+            return self.create_node("enum_member", &name, node, Extra::default()).map(|r| (r, name));
+        }
+        first
     }
 
     // --- extractTypeAlias (:2890, plain path) -----------------------------
@@ -1267,7 +1335,8 @@ impl<'t> Walker<'t> {
                 }
             }
         }
-        if module.is_none() {
+        // `if (!moduleName)`: an empty URI is none either.
+        if module.as_deref().is_none_or(str::is_empty) {
             if let Some(le) = find_child(node, "library_export") {
                 if let Some(sl) = uri_of(le) {
                     module = Some(self.text(sl).replace(['\'', '"'], ""));
@@ -1277,7 +1346,7 @@ impl<'t> Walker<'t> {
         // Deferred imports (bare `uri`, no configurable_uri) → hook null →
         // nothing at all (invisible).
         let Some(module) = module.filter(|m| !m.is_empty()) else { return };
-        let signature = self.text(node).trim().to_string();
+        let signature = util::js_trim(self.text(node)).to_string();
         let created = self.create_node(
             "import",
             &module,
@@ -1316,7 +1385,7 @@ impl<'t> Walker<'t> {
             class_name = class_name[(last as usize + 1)..].to_string();
             class_name = class_name.trim_start_matches([':', '.']).to_string();
         }
-        let class_name = class_name.trim().to_string();
+        let class_name = util::js_trim(&class_name).to_string();
         if class_name.is_empty() {
             return;
         }
@@ -1436,7 +1505,7 @@ impl<'t> Walker<'t> {
                         }
                         // A constructor called with type arguments names
                         // its type all the same (`BlocProvider<T>.value`).
-                        if let Some(type_name) = self.type_arguments_receiver(ap) {
+                        if let Some(type_name) = self.type_arguments_receiver(ap).filter(|t| !t.is_empty()) {
                             return Some(format!("{}.{}", type_name, self.text(method_id)));
                         }
                         // Chained static-factory: the receiver is itself
@@ -1613,7 +1682,7 @@ impl<'t> Walker<'t> {
                     if ap.kind() == "identifier" {
                         return Some(format!("{}.{}", self.text(ap), self.text(method_id)));
                     }
-                    if let Some(type_name) = self.type_arguments_receiver(ap) {
+                    if let Some(type_name) = self.type_arguments_receiver(ap).filter(|t| !t.is_empty()) {
                         return Some(format!("{}.{}", type_name, self.text(method_id)));
                     }
                 }
@@ -1626,6 +1695,8 @@ impl<'t> Walker<'t> {
     /// dartTypeArgumentsReceiver (dart.ts) — `BlocProvider` in
     /// `BlocProvider<CounterCubit>.value(…)`, when `selector` is the `<…>`
     /// between the type and `.value`. Only a constructor is called that way.
+    /// Its callers test the text (`if (typeName)`): an empty one, a zero-width
+    /// MISSING identifier, is none to them.
     fn type_arguments_receiver(&self, selector: Node<'t>) -> Option<&'t str> {
         self.type_arguments_type(selector).map(|t| self.text(t))
     }
@@ -1883,7 +1954,10 @@ impl<'t> Walker<'t> {
 
     // --- extractStaticMemberRef — the dart branch (:4759-4767) ------------
 
-    fn extract_static_member_ref(&mut self, node: Node<'t>) {
+    /// `known_parent` is the parent the body walk hands down (`knownParent`):
+    /// None at a body's root, where the reference makes neither test below
+    /// that reads it.
+    fn extract_static_member_ref(&mut self, node: Node<'t>, known_parent: Option<Node<'t>>) {
         if self.stack.is_empty() {
             return;
         }
@@ -1895,9 +1969,10 @@ impl<'t> Walker<'t> {
         if node.named_children(&mut cursor).any(|c| c.kind() == "argument_part") {
             return;
         }
+        let in_relational = known_parent.filter(|p| p.kind() == "relational_expression");
         // So is `Map` in `List<Map<K, V>>.from(m)` when the grammar split the
         // call into comparisons: the body walker references the call's types.
-        if let Some(parent) = node.parent().filter(|p| p.kind() == "relational_expression") {
+        if let Some(parent) = in_relational {
             if self.misparsed_ctor_in(parent, node) {
                 return;
             }
@@ -1906,7 +1981,8 @@ impl<'t> Walker<'t> {
         if let Some(prev) = prev.filter(|p| p.kind() == "identifier" && cap_ident_re().is_match(self.text(*p))) {
             // `Map` in `x.read<Map<K, V>>(y)` parsed as comparisons is a type
             // argument, which the body walker references as a type.
-            if let Some(before) = prev.prev_named_sibling() {
+            let before = if in_relational.is_some() { prev.prev_named_sibling() } else { None };
+            if let Some(before) = before {
                 if before.kind() == "relational_operator" && self.misparsed_generic_call(before).is_some() {
                     return;
                 }
@@ -2004,7 +2080,7 @@ impl<'t> Walker<'t> {
             name = name[(last as usize + 1)..].to_string();
             name = name.trim_start_matches([':', '.']).to_string();
         }
-        let name = name.trim().to_string();
+        let name = util::js_trim(&name).to_string();
         if name.is_empty() {
             return;
         }
@@ -2192,7 +2268,10 @@ impl<'t> Walker<'t> {
     /// dartMemberRead (dart.ts) — `x.area` / `x?.area` not followed by a call's
     /// argument part, receiver a plain name: a `references` ref `x.area` on
     /// `area`, which the resolver links to a getter only (#2338).
-    fn extract_member_read(&mut self, node: Node<'t>) {
+    /// `parent` is the node's parent as the body walk hands it down
+    /// (`dartMemberRead(node, parent)`); at a body's root the reference's
+    /// default, `node.parent`, asks tree-sitter.
+    fn extract_member_read(&mut self, node: Node<'t>, parent: Option<Node<'t>>) {
         if node.kind() != "selector" {
             return;
         }
@@ -2225,7 +2304,11 @@ impl<'t> Walker<'t> {
         }
         // The callee of a generic call the grammar read as comparisons
         // (`ref.read<Repo>(p)`) is called; a prefixed type argument names a type.
-        if self.in_misparsed_generic_call(receiver, next, node.parent()) {
+        let parent = match parent {
+            Some(p) => Some(p),
+            None => node.parent(),
+        };
+        if self.in_misparsed_generic_call(receiver, next, parent) {
             return;
         }
         let name = format!("{}.{}", self.text(receiver), self.text(member));
@@ -2235,7 +2318,14 @@ impl<'t> Walker<'t> {
 
     // --- visitFunctionBody (:5129-5286) — dart rows -----------------------
 
+    /// visitFunctionBody from `node`, a body's root (`parent` None) or a
+    /// node the walk reached (`parent` the node whose children it walks, as
+    /// `visitForCallsAndStructure(child, node)` hands it down).
     fn visit_body(&mut self, node: Node<'t>) {
+        self.visit_body_in(node, None);
+    }
+
+    fn visit_body_in(&mut self, node: Node<'t>, parent: Option<Node<'t>>) {
         stack_guard!();
         self.maybe_capture_fn_refs(node);
 
@@ -2245,18 +2335,20 @@ impl<'t> Walker<'t> {
             // new_expression arm is dead. Children still recursed.
             self.extract_instantiation(node);
         } else if let Some(callee) = self.bare_call_name(node) {
-            // extractBareCall (:5159-5173) — ref at the MATCHED node.
-            if !self.stack.is_empty() {
+            // extractBareCall (:5159-5173) — ref at the MATCHED node, only
+            // for a non-empty name (`if (calleeName && …)`: a callee that is a
+            // zero-width MISSING identifier names nothing).
+            if !callee.is_empty() && !self.stack.is_empty() {
                 let caller_row = self.top_row();
                 self.push_ref_at(caller_row, &callee, "calls", node);
             }
         }
 
-        self.extract_static_member_ref(node);
+        self.extract_static_member_ref(node, parent);
 
         // A getter read `x.area` (#2338); a type the body names (#2327) — the
         // type argument of a generic call parsed as comparisons included.
-        self.extract_member_read(node);
+        self.extract_member_read(node, parent);
         let type_node = match kind {
             "type_identifier" => Some(node),
             "relational_operator" => self.misparsed_generic_call(node).map(|(_, type_name)| type_name),
@@ -2288,15 +2380,34 @@ impl<'t> Walker<'t> {
         if kind == "function_signature" {
             // Nested named functions (:5245) — extractFunction walks the
             // nested body itself; the enclosing walker ALSO revisits the
-            // sibling function_body (double-walk pass 2b) via recursion.
-            self.extract_function(node);
+            // sibling function_body (double-walk pass 2b) via recursion. One
+            // whose name is empty (a zero-width MISSING identifier) or
+            // `<anonymous>` is no nested function (`nestedName && nestedName
+            // !== '<anonymous>'`; the binding paths after that test are
+            // JavaScript's): it is walked as code of the enclosing scope.
+            let nested = self.extract_name(node);
+            if !nested.is_empty() && nested != "<anonymous>" {
+                self.extract_function(node);
+                return;
+            }
+        }
+        // A class or an enum written in a body (error recovery can put one
+        // there) is extracted as one, its members with it (`classTypes` and
+        // `enumTypes`; a mixin, an extension or an extension type is walked as
+        // code, as the reference's body walker names only those two lists).
+        if kind == "class_definition" {
+            self.extract_class(node);
+            return;
+        }
+        if kind == "enum_declaration" {
+            self.extract_enum(node);
             return;
         }
 
         let mut cursor = node.walk();
         let children: Vec<Node<'t>> = node.named_children(&mut cursor).collect();
         for child in children {
-            self.visit_body(child);
+            self.visit_body_in(child, Some(node));
         }
     }
 
@@ -2342,7 +2453,7 @@ impl<'t> Walker<'t> {
                         .captures(lhs_text)
                         .and_then(|c| c.get(1))
                         .map(|m| m.as_str());
-                    if !(lhs_last.is_some() && lhs_last == Some(self.text(rhs).trim())) {
+                    if !(lhs_last.is_some() && lhs_last == Some(util::js_trim(self.text(rhs)))) {
                         values.push(rhs);
                     }
                 }
