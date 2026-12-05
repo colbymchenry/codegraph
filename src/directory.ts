@@ -977,18 +977,64 @@ export type LocalOnlyGitignoreResult =
   | 'tracked';
 
 /** Whether git tracks `file`. False outside a repository, or without git. */
-function isTrackedByGit(file: string): boolean {
-  try {
-    execFileSync('git', ['ls-files', '--error-unmatch', '--', path.basename(file)], {
-      cwd: path.dirname(file),
-      stdio: 'ignore',
-      windowsHide: true,
-      timeout: 10_000,
-    });
-    return true;
-  } catch {
-    return false;
+function isTrackedByGit(projectRoot: string, file: string): boolean {
+  const relativeFile = path.relative(projectRoot, file).split(path.sep).join('/');
+  const tracked = (env: NodeJS.ProcessEnv): boolean => {
+    try {
+      execFileSync('git', ['ls-files', '--error-unmatch', '--', `:(literal)${relativeFile}`], {
+        cwd: projectRoot,
+        env,
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 10_000,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const gitDir = (cwd: string, env: NodeJS.ProcessEnv): string | null => {
+    try {
+      const dir = execFileSync('git', ['rev-parse', '--absolute-git-dir'], {
+        cwd, env, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 10_000,
+      }).replace(/\r?\n$/, '');
+      const real = fs.realpathSync.native(dir);
+      return process.platform === 'win32' ? real.toLowerCase() : real;
+    } catch {
+      return null;
+    }
+  };
+  // A hook exports its own Git context. Find the project's repository without
+  // that context, then only consult an alternate index from the same worktree.
+  const projectEnv = { ...process.env };
+  for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_PREFIX']) {
+    delete projectEnv[key];
   }
+  const projectGitDir = gitDir(projectRoot, projectEnv);
+  if (!projectGitDir) {
+    // An explicit worktree can have its Git directory elsewhere. Trust that
+    // context only when the project is inside it, not for unrelated folders.
+    try {
+      const root = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+        cwd: process.cwd(), env: process.env, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'],
+        windowsHide: true, timeout: 10_000,
+      }).replace(/\r?\n$/, '');
+      const rel = path.relative(fs.realpathSync.native(root), fs.realpathSync.native(projectRoot));
+      if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
+      const env: NodeJS.ProcessEnv = { ...process.env, GIT_WORK_TREE: root };
+      for (const key of ['GIT_DIR', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE']) {
+        if (env[key]) env[key] = path.resolve(process.cwd(), env[key]!);
+      }
+      delete env.GIT_PREFIX;
+      return tracked(env);
+    } catch {
+      return false;
+    }
+  }
+  if (tracked(projectEnv)) return true;
+  const index = process.env.GIT_INDEX_FILE;
+  if (!index || gitDir(process.cwd(), process.env) !== projectGitDir) return false;
+  return tracked({ ...projectEnv, GIT_INDEX_FILE: path.resolve(process.cwd(), index) });
 }
 
 /**
@@ -1007,7 +1053,7 @@ export function makeGitignoreLocalOnly(projectRoot: string): LocalOnlyGitignoreR
   if (existing === LOCAL_ONLY_GITIGNORE_CONTENT) return 'unchanged';
   if (existing !== null) {
     if (existing !== GITIGNORE_CONTENT && !isStaleDefaultGitignore(existing)) return 'customized';
-    if (isTrackedByGit(gitignorePath)) return 'tracked';
+    if (isTrackedByGit(projectRoot, gitignorePath)) return 'tracked';
   }
   writeRegularFileSync(gitignorePath, LOCAL_ONLY_GITIGNORE_CONTENT);
   return 'written';

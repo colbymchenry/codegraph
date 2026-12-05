@@ -166,6 +166,166 @@ describe('local-only .codegraph/.gitignore', () => {
       expect(makeGitignoreLocalOnly(dir)).toBe('written');
     });
 
+    it.each([false, true])('checks the correct gitignore in a git hook (tracked=%s)', (tracked) => {
+      seedGitignore(DEFAULT);
+      initRepo();
+      fs.writeFileSync(path.join(dir, '.gitignore'), 'other\n');
+      git('add', '.gitignore');
+      if (tracked) git('add', '.codegraph/.gitignore');
+      git('commit', '-qm', 'track ignore rules');
+      const previousGitDir = process.env.GIT_DIR;
+      const previousWorkTree = process.env.GIT_WORK_TREE;
+      process.env.GIT_DIR = path.join(dir, '.git');
+      delete process.env.GIT_WORK_TREE;
+      try {
+        expect(makeGitignoreLocalOnly(dir)).toBe(tracked ? 'tracked' : 'written');
+        expect(fs.readFileSync(gitignore, 'utf-8')).toBe(tracked ? DEFAULT : LOCAL_ONLY);
+      } finally {
+        if (previousGitDir === undefined) delete process.env.GIT_DIR;
+        else process.env.GIT_DIR = previousGitDir;
+        if (previousWorkTree === undefined) delete process.env.GIT_WORK_TREE;
+        else process.env.GIT_WORK_TREE = previousWorkTree;
+      }
+    });
+
+    it('preserves a tracked gitignore in a nested project when invoked from a git hook', () => {
+      initRepo();
+      const project = path.join(dir, 'nested');
+      const nestedIgnore = path.join(getCodeGraphDir(project), '.gitignore');
+      fs.mkdirSync(path.dirname(nestedIgnore), { recursive: true });
+      fs.writeFileSync(nestedIgnore, DEFAULT);
+      git('add', 'nested/.codegraph/.gitignore');
+      git('commit', '-qm', 'track nested rule');
+      const previousGitDir = process.env.GIT_DIR;
+      const previousWorkTree = process.env.GIT_WORK_TREE;
+      process.env.GIT_DIR = path.join(dir, '.git');
+      delete process.env.GIT_WORK_TREE;
+      try {
+        expect(makeGitignoreLocalOnly(project)).toBe('tracked');
+        expect(fs.readFileSync(nestedIgnore, 'utf-8')).toBe(DEFAULT);
+      } finally {
+        if (previousGitDir === undefined) delete process.env.GIT_DIR;
+        else process.env.GIT_DIR = previousGitDir;
+        if (previousWorkTree === undefined) delete process.env.GIT_WORK_TREE;
+        else process.env.GIT_WORK_TREE = previousWorkTree;
+      }
+    });
+
+    it('preserves a rule staged only in the hook\'s alternate index', () => {
+      initRepo();
+      seedGitignore(DEFAULT);
+      const previousIndex = process.env.GIT_INDEX_FILE;
+      const previousGitDir = process.env.GIT_DIR;
+      process.env.GIT_DIR = path.join(dir, '.git');
+      process.env.GIT_INDEX_FILE = path.join(dir, 'alternate-index');
+      try {
+        git('read-tree', 'HEAD');
+        git('add', '.codegraph/.gitignore');
+        expect(makeGitignoreLocalOnly(dir)).toBe('tracked');
+        expect(fs.readFileSync(gitignore, 'utf-8')).toBe(DEFAULT);
+      } finally {
+        if (previousIndex === undefined) delete process.env.GIT_INDEX_FILE;
+        else process.env.GIT_INDEX_FILE = previousIndex;
+        if (previousGitDir === undefined) delete process.env.GIT_DIR;
+        else process.env.GIT_DIR = previousGitDir;
+      }
+    });
+
+    it('preserves a nested rule staged only in the hook\'s alternate index', () => {
+      initRepo();
+      const project = path.join(dir, 'nested');
+      const nestedIgnore = path.join(getCodeGraphDir(project), '.gitignore');
+      fs.mkdirSync(path.dirname(nestedIgnore), { recursive: true });
+      fs.writeFileSync(nestedIgnore, DEFAULT);
+      const saved = { gitDir: process.env.GIT_DIR, index: process.env.GIT_INDEX_FILE };
+      process.env.GIT_DIR = path.join(dir, '.git');
+      process.env.GIT_INDEX_FILE = path.join(dir, 'alternate-index');
+      try {
+        git('read-tree', 'HEAD');
+        git('add', 'nested/.codegraph/.gitignore');
+        expect(makeGitignoreLocalOnly(project)).toBe('tracked');
+        expect(fs.readFileSync(nestedIgnore, 'utf-8')).toBe(DEFAULT);
+      } finally {
+        if (saved.gitDir === undefined) delete process.env.GIT_DIR;
+        else process.env.GIT_DIR = saved.gitDir;
+        if (saved.index === undefined) delete process.env.GIT_INDEX_FILE;
+        else process.env.GIT_INDEX_FILE = saved.index;
+      }
+    });
+
+    it.each([false, true])('does not use another hook repository (alternate index=%s)', (alternate) => {
+      initRepo();
+      seedGitignore(DEFAULT);
+      git('add', '.codegraph/.gitignore');
+      git('commit', '-qm', 'track outer rule');
+      const other = path.join(dir, 'other');
+      fs.mkdirSync(other);
+      execFileSync('git', ['init', '-q', other]);
+      const otherIgnore = path.join(getCodeGraphDir(other), '.gitignore');
+      fs.mkdirSync(path.dirname(otherIgnore), { recursive: true });
+      fs.writeFileSync(otherIgnore, DEFAULT);
+      const previousGitDir = process.env.GIT_DIR;
+      const previousIndex = process.env.GIT_INDEX_FILE;
+      process.env.GIT_DIR = path.join(dir, '.git');
+      try {
+        if (alternate) {
+          process.env.GIT_INDEX_FILE = path.join(dir, 'alternate-index');
+          git('read-tree', 'HEAD');
+        } else delete process.env.GIT_INDEX_FILE;
+        expect(makeGitignoreLocalOnly(other)).toBe('written');
+        expect(fs.readFileSync(otherIgnore, 'utf-8')).toBe(LOCAL_ONLY);
+      } finally {
+        if (previousGitDir === undefined) delete process.env.GIT_DIR;
+        else process.env.GIT_DIR = previousGitDir;
+        if (previousIndex === undefined) delete process.env.GIT_INDEX_FILE;
+        else process.env.GIT_INDEX_FILE = previousIndex;
+      }
+    });
+
+    it('does not use the hook repository for a project outside any repository', () => {
+      initRepo();
+      seedGitignore(DEFAULT);
+      git('add', '.codegraph/.gitignore');
+      git('commit', '-qm', 'track outer rule');
+      const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-outside-'));
+      const outsideIgnore = path.join(getCodeGraphDir(outside), '.gitignore');
+      fs.mkdirSync(path.dirname(outsideIgnore), { recursive: true });
+      fs.writeFileSync(outsideIgnore, DEFAULT);
+      const previousGitDir = process.env.GIT_DIR;
+      process.env.GIT_DIR = path.join(dir, '.git');
+      try {
+        expect(makeGitignoreLocalOnly(outside)).toBe('written');
+        expect(fs.readFileSync(outsideIgnore, 'utf-8')).toBe(LOCAL_ONLY);
+      } finally {
+        if (previousGitDir === undefined) delete process.env.GIT_DIR;
+        else process.env.GIT_DIR = previousGitDir;
+        fs.rmSync(outside, { recursive: true, force: true });
+      }
+    });
+
+    it('preserves a tracked rule in an explicitly configured worktree without a gitfile', () => {
+      const project = path.join(dir, 'explicit-worktree');
+      const gitDir = path.join(dir, 'explicit-git-dir');
+      execFileSync('git', ['init', '-q', '--separate-git-dir', gitDir, project]);
+      fs.rmSync(path.join(project, '.git'));
+      const projectIgnore = path.join(getCodeGraphDir(project), '.gitignore');
+      fs.mkdirSync(path.dirname(projectIgnore), { recursive: true });
+      fs.writeFileSync(projectIgnore, DEFAULT);
+      const saved = { gitDir: process.env.GIT_DIR, workTree: process.env.GIT_WORK_TREE };
+      process.env.GIT_DIR = gitDir;
+      process.env.GIT_WORK_TREE = project;
+      try {
+        execFileSync('git', ['add', '.codegraph/.gitignore'], { cwd: project, env: process.env });
+        expect(makeGitignoreLocalOnly(project)).toBe('tracked');
+        expect(fs.readFileSync(projectIgnore, 'utf-8')).toBe(DEFAULT);
+      } finally {
+        if (saved.gitDir === undefined) delete process.env.GIT_DIR;
+        else process.env.GIT_DIR = saved.gitDir;
+        if (saved.workTree === undefined) delete process.env.GIT_WORK_TREE;
+        else process.env.GIT_WORK_TREE = saved.workTree;
+      }
+    });
+
     it('works outside a git repository', () => {
       seedGitignore(DEFAULT);
 
@@ -174,6 +334,34 @@ describe('local-only .codegraph/.gitignore', () => {
   });
 
   describe('codegraph init', () => {
+    it('keeps CodeGraph untracked when init runs in a real post-checkout hook', () => {
+      initRepo();
+      fs.writeFileSync(path.join(dir, '.gitignore'), 'other\n');
+      git('add', '.gitignore');
+      git('commit', '-qm', 'track root ignore');
+      const quote = (value: string): string => `'${value.replace(/\\/g, '/').replace(/'/g, `'\\''`)}'`;
+      const hook = path.join(dir, '.git', 'hooks', 'post-checkout');
+      fs.writeFileSync(hook, `#!/bin/sh\nCODEGRAPH_NO_DAEMON=1 DO_NOT_TRACK=1 CODEGRAPH_TELEMETRY=0 ${quote(process.execPath)} ${quote(BIN)} init -y --local-only "$PWD"\n`, { mode: 0o755 });
+      git('checkout', '-qb', 'test-hook');
+      expect(fs.readFileSync(gitignore, 'utf-8')).toBe(LOCAL_ONLY);
+      expect(git('status', '--porcelain')).toBe('');
+    });
+
+    it('keeps CodeGraph untracked when started with a git hook environment', () => {
+      initRepo();
+      fs.writeFileSync(path.join(dir, '.gitignore'), 'other\n');
+      git('add', '.gitignore');
+      git('commit', '-qm', 'track root ignore');
+      const env = { ...process.env, GIT_DIR: path.join(dir, '.git'), CODEGRAPH_NO_DAEMON: '1', NO_COLOR: '1', DO_NOT_TRACK: '1', CODEGRAPH_TELEMETRY: '0' };
+      delete env.GIT_WORK_TREE;
+      const result = spawnSync(process.execPath, [BIN, 'init', '-y', '--local-only'], {
+        cwd: dir, encoding: 'utf-8', env,
+      });
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(fs.readFileSync(gitignore, 'utf-8')).toBe(LOCAL_ONLY);
+      expect(git('status', '--porcelain')).toBe('');
+    });
+
     it('leaves nothing in git status with --local-only', () => {
       initRepo();
 
