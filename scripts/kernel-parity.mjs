@@ -453,7 +453,7 @@ function referenceHasError(lang, text, file) {
   const parser = getParser(lang);
   if (!parser) return false;
   const pre = EXTRACTORS[lang]?.preParse ? EXTRACTORS[lang].preParse(text, file) : text;
-  const tree = parseWithinBudget(parser, pre, 10_000);
+  const tree = parseWithinBudget(parser, pre, lang, 10_000);
   if (!tree) return false;
   const broken = tree.rootNode.hasError;
   tree.delete();
