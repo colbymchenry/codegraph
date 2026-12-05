@@ -22,7 +22,8 @@
  * variable-definitions file pins the `.tfvars` file-level `var.` refs (an
  * attribute inside an unrecognized block is not one) and the case-sensitive
  * suffix check. CRLF and BOM variants are derived in memory
- * (#1329), so no checkout can normalize them away.
+ * (#1329), so no checkout can normalize them away. A file with a parse error
+ * is read at parity too (policy Ascii), with its defer pin outside ASCII.
  *
  * The full-repo sweep lives in scripts/kernel-parity.mjs; this suite keeps the
  * invariant alive in `npm test`. Skips when no kernel binary is staged;
@@ -196,14 +197,24 @@ describe.skipIf(!kernelBuilt)('kernel Terraform extraction parity', () => {
     expect(result.unresolvedReferences.some((r) => r.referenceName === 'var.region')).toBe(false);
   });
 
-  it('files with parse errors defer to the wasm extractor (recovery is encoding-dependent)', () => {
+  // Terraform is on policy Ascii (docs/design/kernel-error-trees.md): an all-ASCII file with a
+  // parse error is read by the kernel at parity, errors included; the same file with a character
+  // outside ASCII still defers (recovery is encoding-dependent there).
+  it('files with parse errors are read at parity; outside ASCII they defer', () => {
     const broken = 'variable "ok" {}\nresource "a" "b" {\n  x = \n';
+    assertParity('src/broken.tf', broken, 2);
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
-    expect(tryKernelExtract('src/broken.tf', broken, 'terraform')).toBeNull();
+    const viaKernel = tryKernelExtract('src/broken.tf', broken, 'terraform');
     process.env.CODEGRAPH_KERNEL = '0';
     const viaWasm = extractFromSource('src/broken.tf', broken, 'terraform');
     delete process.env.CODEGRAPH_KERNEL;
     expect(viaWasm.nodes.some((n) => n.kind === 'file')).toBe(true);
+    expect(viaKernel!.errors, 'errors').toEqual(viaWasm.errors);
+    // The same text with a character outside ASCII defers.
+    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+    const wide = `${broken}# é\n`;
+    expect(wide).not.toBe(broken);
+    expect(tryKernelExtract('src/broken-wide.tf', wide, 'terraform')).toBeNull();
   });
 });

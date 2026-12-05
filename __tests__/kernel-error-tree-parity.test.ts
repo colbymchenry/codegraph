@@ -104,6 +104,12 @@
  *    included; LF and CRLF; the file ends preParse handles (no final newline,
  *    a lone CR, an empty file, one line). A broken VB.NET file outside ASCII
  *    still defers; a clean one does not.
+ * 2x. Terraform (policy Ascii): broken files and variable-definitions files
+ *    extract through the kernel without deferring and equal the reference in
+ *    full objects, in order, errors included; LF and CRLF; one text per shape
+ *    of the hook a tree with an error reaches; the parse warning of a file
+ *    with no symbol. A broken Terraform file outside ASCII still defers; a
+ *    clean one does not.
  * 3. A language on policy Defer still defers a broken file.
  * 4. Policy Ascii, set per thread through the test-support export, on
  *    languages that ship on All.
@@ -3325,6 +3331,156 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
     });
   });
 
+  describe('2x. Terraform reads its all-ASCII trees with errors natively', () => {
+    /** Every field and every nested value (an edge's metadata too), keys sorted, row order kept. */
+    const full = (result: ExtractionResult) => {
+      const norm = (v: unknown): unknown =>
+        Array.isArray(v) ? v.map(norm)
+          : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, norm((v as Record<string, unknown>)[k])]))
+          : v;
+      const rows = (list: object[]) => list.map((o) => {
+        const { updatedAt: _u, ...rest } = o as Record<string, unknown>;
+        return JSON.stringify(norm(rest));
+      });
+      return { nodes: rows(result.nodes), edges: rows(result.edges), refs: rows(result.unresolvedReferences), errors: rows(result.errors) };
+    };
+
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertTfParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      delete process.env.CODEGRAPH_KERNEL_LANGS;
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('terraform', source, 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'terraform');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'terraform');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = full(viaKernel!);
+      const w = full(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    it('Terraform is on policy Ascii', () => {
+      expect(kernel.debugErrorTreePolicy('terraform')).toBe('ascii');
+    });
+
+    it('broken-shapes.tf, LF and CRLF', () => {
+      const text = read('broken-shapes.tf');
+      for (const [file, source] of [['infra/broken-shapes.tf', text], ['infra/crlf-broken-shapes.tf', crlf(text)]] as const) {
+        const result = assertTfParity(file, source, 'E', 10);
+        // Every region of the hook survives its error.
+        const names = result.nodes.map((n) => `${n.kind}:${n.name}`);
+        for (const want of ['variable:region', 'namespace:aws.east', 'class:aws_s3_bucket.logs', 'class:aws_ami.ubuntu', 'module:vpc',
+          'constant:name', 'variable:vpc_id', 'class:aws_instance.web']) {
+          expect(names, `${file}: ${want}`).toContain(want);
+        }
+        const refs = result.unresolvedReferences.map((r) => r.referenceName);
+        for (const want of ['provider.aws.east', 'module.vpc:file', 'module.vpc:var.cidr', 'var.region']) {
+          expect(refs, `${file}: ${want}`).toContain(want);
+        }
+      }
+    });
+
+    // One text per shape a tree with an error reaches (kernel-error-trees.md, Terraform's table).
+    const SHAPES: Record<string, string> = {
+      'nothing but an error (no symbol: the parse warning)': '= = =\n',
+      'a broken block of an unknown type only': 'thing {\n  a = \n',
+      'a block whose type is a string': '"resource" "a" "b" {\n  x = var.y\n}\nvariable "v" {}\n',
+      'a resource whose second label never closes': 'resource "aws_x" "y {\n  a = var.b\n}\nvariable "v" {}\n',
+      'labels that are an interpolation and a directive only': 'resource "${var.t}" "x" {\n  a = 1\n  b = \n}\nresource "%{ if x }y%{ endif }" "n" {\n  a = var.b\n  c =\n}\n',
+      'an error between the labels ends the label run': 'resource "a" $ "b" {\n  x = var.y\n}\nvariable "v" {}\n',
+      'a block without its closing brace': 'variable "ok" {}\nresource "a" "b" {\n  x = var.y\n',
+      'a block without its opening brace': 'resource "a" "b"\n  x = var.y\n}\nvariable "v" {}\n',
+      'an attribute without a value, a value without a name, two equals': 'resource "a" "b" {\n  x =\n  = var.z\n  y = = var.w\n  z = var.q\n}\n',
+      'reference chains cut at a dot and after the head': 'locals {\n  a = aws_x.y.\n  b = var.\n  c = module.m.outputs.\n  d = data.t.\n  e = var.c\n}\n',
+      'a reference chain whose head is missing': 'locals {\n  a = .foo.bar\n  b = var.c\n}\n',
+      'an index that never closes, a splat cut': 'locals {\n  a = var.x[0\n  b = aws_x.y[*].\n  c = var.c\n}\n',
+      'a template that never closes': 'locals {\n  a = "${var.x"\n  b = var.y\n}\n',
+      'a directive without its end': 'locals {\n  a = "%{ if var.x }yes"\n  b = var.y\n}\n',
+      'a heredoc that never ends': 'locals {\n  a = <<EOT\n  ${var.x}\n  b = var.y\n}\n',
+      'a for expression cut in half among locals': 'locals {\n  a = 1\n  b = [for s in var.list : s.id\n  c = var.z\n}\n',
+      'a function call and a conditional cut among locals': 'locals {\n  a = merge(var.x,\n  b = var.y ? \n  c = var.z\n}\n',
+      // `if (sel)`: a selection whose head is a zero-width MISSING identifier is the empty string, no reference.
+      'a provider selection that is the empty string': 'resource "a" "b" {\n  provider = .:\n  y = var.z\n}\n',
+      'a provider selection that is the empty string, in parentheses': 'data "a" "b" {\n  provider = ()\n  y = var.z\n}\n',
+      'a providers map value that is the empty string': 'module "m" {\n  source = "./m"\n  providers = {\n    aws = ()\n    aws.b = aws.c\n  }\n}\n',
+      'provider = aws. and a provider with no value':'resource "a" "b" {\n  provider = aws.\n  x = var.y\n}\nresource "a" "c" {\n  provider =\n  x = 1\n}\n',
+      'a providers map with an empty value': 'module "m" {\n  source = "./m"\n  providers = {\n    aws = \n    aws.dns = aws.east\n  }\n}\n',
+      'a module source that is no string literal, inputs around an error': 'module "m" {\n  source = var.x\n  a = var.b\n  $$\n  c = local.d\n}\n',
+      'a provider alias with no value': 'provider "aws" {\n  alias = \n  region = var.r\n}\n',
+      'an ERROR in an object and in a tuple': 'locals {\n  a = { x = var.y, $, z = var.w }\n  b = [var.x, $, var.y]\n}\n',
+      'a moved block and an assert, broken': 'moved {\n  from = module.a.aws_x.b\n  to = \n}\ncheck "c" {\n  assert {\n    condition = var.x ==\n  }\n}\n',
+      'CR line ends': 'variable "a" {\r  x = \r}\rvariable "b" {}\r',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertTfParity('infra/shape.tf', text);
+        assertTfParity('infra/shape-crlf.tf', crlf(text));
+      });
+    }
+
+    // A variable-definitions file: each top attribute is a `var.` reference from the file, an
+    // attribute inside an ERROR is not one.
+    const TFVARS: Record<string, string> = {
+      'top attributes around an error': 'region = "us"\nbad = \nzone = var.x\n$$\nlast = 1\n',
+      'a top attribute inside an ERROR': '((region = 1\nzone = 2\n',
+    };
+    for (const [shape, text] of Object.entries(TFVARS)) {
+      it(`tfvars shape: ${shape}`, () => {
+        assertTfParity('envs/shape.tfvars', text);
+        assertTfParity('envs/shape-crlf.tfvars', crlf(text));
+      });
+    }
+
+    it('a provider selection that is the empty string is no reference (pinned on the kernel arm)', () => {
+      for (const shape of ['a provider selection that is the empty string', 'a provider selection that is the empty string, in parentheses', 'a providers map value that is the empty string']) {
+        const result = assertTfParity('infra/selection.tf', SHAPES[shape]!);
+        const names = result.unresolvedReferences.map((r) => r.referenceName);
+        expect(names, shape).not.toContain('provider.');
+        if (shape.includes('map')) expect(names, shape).toContain('provider.aws.c');
+      }
+    });
+
+    it('the parse warning of a file with no symbol is the reference\'s', () => {
+      const result = assertTfParity('infra/only_errors.tf', '= = =\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'infra/only_errors.tf: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertTfParity('infra/one_symbol.tf', 'variable "v" {}\n= = =\n').errors).toEqual([]);
+    });
+
+    it('a broken file outside ASCII defers, a clean one does not', () => {
+      const wide = read('broken-wide.tf');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('terraform', source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('infra/broken-wide.tf', source, 'terraform', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      // The same text repaired: clean, outside ASCII, read by the kernel, at parity. The pattern
+      // holds no line end, so a CRLF checkout (Windows) is repaired too, and a pattern that
+      // matches nothing fails here by name.
+      const clean = wide.replace('"hallo-ü😀" ]', '"hallo-ü😀"');
+      expect(clean).not.toBe(wide);
+      expect(kernel.debugTree('terraform', clean, 'utf8', BUDGET_MS).startsWith('C')).toBe(true);
+      assertTfParity('infra/clean-wide.tf', clean, 'C', 4);
+      assertTfParity('infra/clean-wide-crlf.tf', crlf(clean), 'C', 4);
+    });
+  });
+
   describe('3. a language on policy Defer still defers a broken file', () => {
     for (const language of Object.keys(SNIPPETS)) {
       it(language, () => {
@@ -3339,8 +3495,8 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
       });
     }
 
-    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript, cfquery, typescript, tsx, javascript, jsx, arkts, php, csharp, ruby, swift, kotlin, scala, dart, r, lua, luau and vbnet is on Defer', () => {
-      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii', php: 'ascii', csharp: 'ascii', ruby: 'ascii', swift: 'ascii', kotlin: 'ascii', scala: 'ascii', dart: 'ascii', r: 'ascii', lua: 'ascii', luau: 'ascii', vbnet: 'ascii' };
+    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript, cfquery, typescript, tsx, javascript, jsx, arkts, php, csharp, ruby, swift, kotlin, scala, dart, r, lua, luau, vbnet and terraform is on Defer', () => {
+      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii', php: 'ascii', csharp: 'ascii', ruby: 'ascii', swift: 'ascii', kotlin: 'ascii', scala: 'ascii', dart: 'ascii', r: 'ascii', lua: 'ascii', luau: 'ascii', vbnet: 'ascii', terraform: 'ascii' };
       const policies = Object.fromEntries(Object.keys(SNIPPETS).map((l) => [l, kernel.debugErrorTreePolicy(l)]));
       for (const [language, policy] of Object.entries(policies)) {
         expect(policy, language).toBe(shipped[language] ?? 'defer');

@@ -2,7 +2,7 @@
 
 **Status:** the mechanism is in every walker; Python, Java, Go, C, Objective-C, Pascal, Solidity, Nix, COBOL, Erlang, CFScript and CFQuery use it for
 every file (policy `All`; Python, Java, Go, C, Objective-C and Pascal parse
-every file once, as UTF-16 only: "Which parse comes first" below) and C++, Rust, TypeScript, TSX, JavaScript, JSX, ArkTS, PHP, C#, Ruby, Swift, Kotlin, Scala, Dart, R, Lua, Luau and VB.NET for every all-ASCII file (policy `Ascii`);
+every file once, as UTF-16 only: "Which parse comes first" below) and C++, Rust, TypeScript, TSX, JavaScript, JSX, ArkTS, PHP, C#, Ruby, Swift, Kotlin, Scala, Dart, R, Lua, Luau, VB.NET and Terraform for every all-ASCII file (policy `Ascii`);
 every other language still defers a tree with an error (policy `Defer`). This document is the design, the evidence, and the recipe for
 moving one more language over.
 
@@ -5568,6 +5568,313 @@ more repositories of the languages landed before), 0 differences in VB.NET and
 in the languages landed before, and the reference's own totals are macOS's in
 every sweep macOS ran. The full suite: 1,037 files passed and 2 skipped,
 14,578 tests passed, 0 failed. Speed was not measured on Linux.
+
+## Terraform (policy `Ascii`)
+
+The Terraform grammar (the terraform dialect of tree-sitter-hcl, vendored) has
+a scanner that asks the platform about characters (`iswspace`, `iswalnum`), so
+its UTF-16 tree is the reference's only for an all-ASCII text: `terraform` is
+on `Ascii`, as R and Lua are. A Terraform file (`.tf`, `.tfvars`, `.tofu`;
+`.hcl` is not read) with a parse error and a character outside ASCII still
+defers, with the ordinary `defer:` message; every other file is read natively.
+Every symbol and reference comes from the `visitNode` hook of
+`languages/terraform.ts`: every type list of the extractor is empty and
+`tree-sitter.ts` names Terraform nowhere, so the only shared paths a Terraform
+node reaches are `extract`'s parse warning, `dispatchNode`'s recursion over
+named children (no branch of its ladder names an HCL node kind, an `ERROR`
+included) and `createNode`. The work was the walker (`terraform.rs`) read
+against those, function by function, and a search of the trees for each place
+where the hook reads an absent or EMPTY child, and for each place where the
+walker reads the tree another way than the reference: it takes a node's
+parent from its walk and a node's next named siblings from its parent's list
+of children, where the reference asks tree-sitter (`node.parent`,
+`nextNamedSibling`), because tree-sitter answers both with a descent from the
+root on every call.
+
+**Zero-width nodes.** tree-sitter's sibling search (`ts_node__next_sibling`)
+passes over every child that ends at or before the node's own end: a
+zero-width sibling right after a node (a MISSING token recovery inserted) is
+skipped, and a hidden child whose named children are all such ends the
+search. Between two nodes that each have a width the answer is the parent's
+next named child, as the walker's list says. The walker now takes the list's
+next entry only while the node and that entry both have a width, and from the
+first zero-width one on asks tree-sitter itself; the `.tfvars` branch asks
+tree-sitter for the parent of a zero-width attribute. Measured on the
+reference's own trees (wasm), over 160,192 texts built for it (152,705 with an
+error): for every named node, its `nextNamedSibling` and its parent's next
+named child differ in tens of thousands of places, every time with one of the
+two zero-width, never between two nodes with a width; `node.parent` and the
+node the walk came from never differ. In 100,000 of those texts, written to
+put short runs of tokens where the hook reads chains, no reference chain and
+no provider selection comes out differently from the two readings, and no
+attribute is zero-width: the change is for exactness, not a difference a text
+was seen to reach.
+
+| Shape (in a tree with an error) | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse (`= = =`, a broken block of an unknown type) | warns `parse produced no symbols (tree has errors)`; every node but the file is a symbol | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| a provider selection whose head is a zero-width MISSING identifier (`provider = .:`, `provider = ()`, `providers = { aws = () }`) | `providerSelectionFromExpr` returns the head's text, `''`, and `if (sel)` makes no reference | `emitProviderSelectionRef`, `emitModuleProvidersRefs` | a reference named `provider.` | the empty string is no selection |
+| a zero-width node beside a reference chain or a provider selection's chain | `nextNamedSibling`, which passes over a zero-width node at the node's end | `emitRefFromVariableExpr`, `providerSelectionFromExpr` | the parent's next named child | tree-sitter's own search from the first zero-width node on (no text reached a different result) |
+| a zero-width attribute in a `.tfvars` file | `node.parent`, `node.parent.parent` | the hook | the walk's parent and grandparent | tree-sitter's `parent` for a zero-width attribute (no text reached it) |
+| a block whose first named child is no identifier, or whose type is the empty string | `readBlockHeader` returns null or the type `''`; the hook declines and the block is walked | the hook | the same | none |
+| a label that is an empty string, a template without a literal, an interpolation or a directive only | `stringLitValue` is `''` or the first literal's text; `describeBlock`'s `!first` / `!second` decline `''` | `readBlockHeader`, `describeBlock` | the same | none |
+| an `ERROR` among a block's labels | ends the label run (`else break`) | `readBlockHeader` | the same | none |
+| a block without its `{` or its `}`, a body that is an `ERROR` only, an `ERROR` in a body, an object or a tuple | `getBlockBody` is the first `body` child or none; the loops read named children by kind and pass over the rest; the breadth-first walks descend into an `ERROR` like any node | the hook's readers | the same | none |
+| an attribute whose name is a zero-width MISSING identifier | a local named `''` makes no node (`createNode`); a module input is `module.M:var.`; a `.tfvars` attribute is `var.` | `emitLocals`, `emitModuleWiring`, the hook | the same | none |
+| a reference whose head or attribute is a zero-width MISSING identifier (`.foo.bar`, `aws_x.y.`, `var.`) | the head `''` reads as a resource type (`.foo`); an attribute `''` is pushed and `attrs[0] ?` declines it | `emitRefFromVariableExpr`, `qualifyReference` | the same | none |
+| an alias or a module source that is no string literal, a broken string, a call | the first `string_lit` anywhere under the expression, breadth-first; `''` is no alias and no local path | `readStringAttr`, `findStringLit`, `emitModuleWiring` | the same | none |
+| a template, a directive or a heredoc that never closes, a heredoc identifier the scanner cannot save | the rest of the file is read as the tree holds it | every reader | the same | none |
+| a Terraform text with an error and a character outside ASCII | — | — | defers (`Ascii`) | none |
+
+Searched for and not reached (the 160,192 texts above and the hand-built ones):
+a PHANTOM tree (`hasError` with no `ERROR` and no MISSING node; none
+found); a zero-width attribute; a reference chain or a provider selection that
+the parent's list and `nextNamedSibling` read differently. The walker is
+tree-sitter's own reading at each of them.
+
+Read against the reference with no change needed: `readBlockHeader` (the type
+by kind, the labels by kind, `stringLitValue`'s first `template_literal`);
+`getBlockBody`; `describeBlock` and the provider alias (`if (alias)`,
+`readStringAttr`'s first attribute of the name, an alias of `''` none);
+`emitLocals`; `emitReferencesInBody` (the skipped top attributes: a name that
+is `''` is never skipped, and the empty set of a variable, output or provider
+skips nothing) and `collectReferences`; `emitRefFromVariableExpr` and
+`qualifyReference` (`BUILTIN_HEADS` and `BUILTIN_KEYWORDS` by key; every
+`attrs[i] ?` on the empty string); `emitModuleWiring` (`MODULE_META_ARGS` by
+key, `''` no meta-argument); `findStringLit`; the `.tfvars` branch (case
+sensitive on the path, consumed with or without an identifier); `createNode`
+and the qualified name (the hook's own). `terraform.ts` keeps no state between
+files or calls: its three module-level sets are read by key, never iterated;
+it has no `preParse`, no function-value spec, no docstring hook, and is in
+none of the value-reference, type-annotation and static-member lists, so the
+value-reference flush and its look at a scope's next sibling are not
+Terraform's. No pattern, `trim()` or `split` of the reference reads a
+Terraform text: only `endsWith('.tfvars')` on the path, `startsWith('./')` on
+a module source and `includes(':')` on a reference name.
+
+Shapes left deferring: a Terraform file with a parse error and a character
+outside ASCII (policy).
+
+Reference bugs met and kept: none new. (The ones the port already preserves
+are listed at the top of `terraform.rs` and in the Terraform port checklist.)
+Two faults of the grammar are the same in both engines and stay: a heredoc
+whose identifier is longer than 127 characters is lost (its file has an error
+and is now read natively, as the reference reads it), and an identifier with a
+letter outside ASCII is an error.
+
+### Results for Terraform
+
+All measured on the walker of this change (macOS, Apple silicon).
+
+**Where the errors are.** Real Terraform almost never has one (on the
+reference's tree): terraform-aws-vpc (77 files), terraform-aws-eks (87),
+terraform-google-kubernetes-engine (541), cloudposse's
+terraform-aws-components (1,809), tree-sitter-hcl's 1,749 examples of real
+code, trivy (45), terraform-docs (27), tfupdate (3) and three cookiecutter
+templates of Terraform modules (22 files, their moustaches inside strings)
+have none; hashicorp/terraform 4 of 1,814 and opentofu 3 of 1,493 (their
+deliberately invalid test inputs), terraform-ls 14 of 520 (a language
+server's test inputs), terraform-config-inspect 1 of 22 and infracost 6 of
+682 (test inputs). The files with many errors are test inputs written to be
+wrong: HCL's specification tests and fuzzing inputs read as `.tf`, 39 of 53,
+and the parser fixtures of HCL 1, 27 of 83 (tree-sitter-hcl's own test
+corpus, split into its 102 examples, has none). Of those 94 files 92 are all
+ASCII and now read natively; 2 still defer by policy (HCL's specification
+tests), and neither begins with a byte order mark.
+
+**Parity, real code** (`kernel-parity.mjs --lang terraform`, then the
+emission-order check over the same files): the seventeen folders above, 9,133
+files, 92 read from a tree with an error, 2 deferred (a parse error and a
+character outside ASCII); 0 differences and 0 kernel failures, in sets and in
+emission order. (hashicorp/terraform's and opentofu's folders, the language's
+own implementations, were compared file by file only, never indexed whole.)
+
+**Parity, damaged and scrambled code** (the same folders): `--damage 3` with
+seeds 101 and 202, 54,798 damaged texts (73,064 compares with the files as
+written), 19,549 read from a tree with an error, 4,015 deferred by policy; 51
+texts differ, every one outside ASCII with a CLEAN native tree that differs
+on the base build too (a wide space, U+0085 and the like in a name: the
+scanner class, not a tree with an error). Each seed also has one copy that
+equals the copy before it, of a text that defers: the route point's one-slot
+memo answers the repeat with a null, counted with the deferrals. `--scramble
+7` with seeds 303 and 404, 146,128 scrambled texts, 66,407 read from a tree
+with an error, 58,996 deferred by policy; 0 differences, 0 kernel failures, 0
+timeouts. Random-token and hand-built texts (`lang-adversarial`, two seeds;
+the shapes above, the provider and module readers, broken templates and
+heredocs, the 1,427 texts the row searches found, the characters JavaScript
+and Rust disagree on, CRLF, a lone CR, NUL): 137,504 texts, 137,245 with an
+error tree, 62,321 deferred by policy; every tree read through the policy
+equal to the wasm tree; 0 differences but one text of the scanner class
+(U+0085 inside a label, a clean tree, the same on the base), 0 failures, 0
+deferrals outside the policy. The same texts of one seed on the previous
+build's walker with the policy forced to `Ascii`: 35,038 differences in the
+parse warning and 80 in the references (`provider.`, the empty selection).
+The crash check (the walker fed cut and damaged hashicorp/terraform,
+opentofu, cloudposse and HCL files, and Python, Ruby and Nix files as
+Terraform, through `extractFile`): 12,888 cases, 0 crashes, 0 errors that
+were neither `defer:` nor `timeout:`.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build,
+both parsers, on one repository per kernel language, four CFML repositories
+and the test fixtures: 31 of 31 graphs identical each way; thirteen Terraform
+folders (terraform-aws-eks, terraform-google-kubernetes-engine,
+terraform-aws-components, terraform-ls, tree-sitter-hcl's examples and corpus,
+HCL's specification tests, HCL 1's fixtures, infracost,
+terraform-config-inspect, trivy, terraform-docs, the cookiecutter templates),
+both parsers: 13 of 13 identical. The every-language sweep over one
+repository per language (one damaged copy of each file, seed 3): the same
+counts, deferrals and differences per language as the previous build, but for
+Terraform's own row (terraform-aws-vpc, 153 texts: 45 deferred before; 40
+read from a tree with an error and 5 deferred by policy now, 0 differences).
+
+**Speed** (macOS, the machine otherwise idle under one lock):
+
+- Folders with errors, whole-folder extraction on the engine's path, medians
+  of seven interleaved rounds (the previous build's kernel arm, which deferred
+  every file with an error / this build's kernel arm / the reference): HCL's
+  specification tests 5.0 / 2.4 / 6.8 ms, HCL 1's fixtures 6.4 / 3.0 / 6.4 ms,
+  terraform-ls 64.6 / 61.7 / 116.3 ms.
+- Clean path, the kernel's own time over the clean files alone (minimum of
+  five passes in one process, the arms rotating, medians of seven rounds;
+  `terraform` now asks every text whether it is all ASCII before the parse):
+  the previous build / the previous build with Terraform put on `Ascii` for
+  the run / this build, terraform-aws-vpc 66.7 / 66.7 / 66.9 ms,
+  terraform-aws-components 753.3 / 754.4 / 757.5 ms,
+  terraform-google-kubernetes-engine 276.1 / 276.3 / 281.1 ms,
+  terraform-aws-eks 72.2 / 72.2 / 72.5 ms: the policy costs 0.0 to 0.1%, this
+  build 0.3 to 1.8%. The width checks are made on trees with an error only;
+  the walker of this build against the previous walker built into this tree
+  (a binary each, the same text): -0.9, +0.4, +2.0 and +0.6% on the four, and
+  on the third, file by file (the minimum of nine passes a file, summed),
+  +0.45%.
+- Large files (one generated file a shape at 0.3, 1.2 and 3.9 MB; the kernel
+  alone best of three, the reference and the previous build's engine path,
+  which parses natively, defers and hands the file to the reference): many
+  small resource blocks, three of them broken, kernel 115 / 467 / 1,517 ms,
+  reference 110 / 1,197 / 8,213 ms, the previous build 164 / 1,364 / 9,753
+  ms; one `locals` map that ends in an error (parsed twice in full; the error
+  leaves no local), kernel 103 / 419 / 1,357 ms, reference 258 / 1,097 / 3,809
+  ms, the previous build 353 / 1,327 / 4,706 ms; many `module` blocks with
+  providers and inputs, three broken, kernel 90 / 361 / 1,181 ms, reference
+  119 / 1,938 / 18,157 ms, the previous build 163 / 1,727 / 19,229 ms; one
+  resource whose user data is one very long heredoc of interpolations, an
+  error after it, kernel 110 / 445 / 1,457 ms, reference 2.2 s at 0.3 MB, the
+  previous build 1.7 s at 0.3 MB. Four times the size costs four times the
+  time on the kernel, broken or clean (the clean twins 52 / 217 / 695, 61 /
+  253 / 831, 53 / 214 / 689 and 57 / 238 / 786 ms), so a broken file costs the
+  kernel 1.6 to 2.2 times its clean twin, mostly the second parse. The
+  reference grows faster on four of the shapes, and not in its parse: the wasm
+  parse of the heredoc file alone is linear (74 / 298 / 979 ms) while the
+  reference takes 1.9 s for the clean heredoc at 0.3 MB and 21.3 s at 1.2 MB,
+  and the clean `locals` map 2.8 s and 44.8 s (its parse 74 / 293 / 943 ms):
+  each `nextNamedSibling` the reference asks finds its node's parent from the
+  root, across every element of the map or the template before it. The kernel
+  reads those siblings from the parent's list, which is why it stays linear
+  (and why the reference arm at 3.9 MB for those two shapes was not run).
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): the whole change to the walker against
+`languages/terraform.ts`: the two callers of the provider selection (`if
+(sel)`), the selection reader rewritten on the sibling iterator, line for line
+against `providerSelectionFromExpr`, the parse warning, and the
+variable-definitions file's top-level test. The sibling iterator's rule was
+checked against tree-sitter's own source (version 0.25.10,
+`ts_node__next_sibling`): the search skips every child that ends at or before
+the node's end, so only a zero-width node sitting there is passed over, and
+between two nodes with a width the parent's next named child is the answer.
+The width checks run only when the tree has an error; on a clean tree the
+walker is the previous one, so a clean file cannot read differently because of
+them. The review raised no finding.
+
+The reviewer's own build and repositories the runs above did not use (checkov
+1,577 files, cloud-foundation-fabric 1,233, terragrunt 1,257, tflint 131,
+terraform-aws-iam 99), macOS: random-token and hand-built texts, each hand
+text read as `.tf`, `.tfvars` and `.tofu` (3,065 hand texts, 2,481 of them
+written from the reference's side before the change was reported and 588 after
+reading it), 294,409 over two seeds, every tree read equal to the wasm tree;
+`--damage 3`, two seeds, 33,455 texts, 10,031 read from a tree with an error;
+`--scramble 8`, two seeds, 46,223 compares, 35,100 on a tree with an error, 0
+differences. 108 of the random and hand-built texts and 9 of the damaged
+copies differ, and each of the 117 was run on the previous build as well:
+every one holds a character outside ASCII, has a clean native tree, and
+differs there in the same way (below). Whole-project graphs against the
+previous build: 31 of 31 identical (one repository per language and the five
+above). Speed on clean code (medians of seven interleaved rounds; the previous
+kernel build → this one): cloud-foundation-fabric 506.7 → 507.6 ms, checkov
+488.8 → 486.4, terragrunt 51.0 → 51.4, terraform-aws-iam 33.0 → 33.1. Files of
+0.3 / 1.2 / 3.9 MB in five shapes of the reviewer's own: clean ones equal to
+the previous kernel build; broken ones linear and under the reference at every
+size (very many blocks 235 / 1,147 / 3,737 ms against 273 / 1,291 / 4,292; one
+`locals` block of very many attributes 58 / 217 / 700 against 121 / 493 /
+1,651; very many `module` blocks 83 / 338 / 1,115 against 112 / 442 / 1,524; a
+heredoc that never ends 96 / 388 / 1,291 against 109 / 6,628 / 50,951; a
+variable-definitions file 169 / 687 / 2,230 against 234 / 1,006 / 3,224).
+
+The change was then put on the stack by the reviewer: VB.NET below it on the
+stack touches the same shared files, so the shared test file, the changelog,
+the document and the policy table were merged keeping every change, this
+change's section of the test file under the next letter (2x); the walker, its
+own tests and its fixtures are the reviewed commit's byte for byte. This
+change was checked as the third of five changes stacked on main in the order
+they land (the Swift grammar fix, VB.NET, Terraform, the Erlang reader fix,
+the closing test of the Defer policy): each layer on its own tree, and the
+whole on the head of the stack. On this change's own tree, macOS: the build
+and the kernel build are clean; `cargo test --release` 99 passed; the kernel
+suites 32 files, 1,405 tests passed. On the head of the stack, macOS: the
+regression gate (`npm run gate`) PASS (174 projects, 171 growth cases,
+`expected.json` unchanged); the full suite 1,037 files passed and 2 skipped,
+14,588 tests passed, 0 failed. Terraform against the reference there, full
+objects in emission order: 127,136 random-token and hand-built texts (the
+reviewer's 3,065 hand texts among them, each read as `.tf`, `.tfvars` and
+`.tofu`), every tree equal to the wasm tree where read; 65 differ, each a text
+outside ASCII with a clean native tree, and each differs on main's build in
+the same way (every one was written out and run on both). `kernel-parity.mjs
+--damage 1 --scramble 4` over cloud-foundation-fabric, terraform-aws-iam,
+terragrunt and tflint: 16,320 texts, 11,362 compared (4,958 deferred: a text
+with an error and a character outside ASCII), 6,477 on a tree with an error; 2
+damaged copies differ, each with a U+2028 at the edge of a quoted name or
+string in a file with no error, and each the same on main's build. The same
+sweep over one repository of each language landed before (29 ids in 28
+sweeps): 0 differences. Speed on macOS, whole folders on the engine's path,
+the default route against the reference (medians of seven interleaved rounds,
+node counts equal): terraform-aws-iam 62.8 → 32.9 ms, terragrunt 92.0 → 51.2
+ms, cloud-foundation-fabric 1,002 → 504 ms, checkov 884 → 485 ms (1.80 to 1.99
+times the reference's speed).
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,402 tests passed; the error-tree test file and the languages' own test files
+17 files, 1,006 tests passed. Terraform against the reference in emission
+order: the same four repositories with damage, 10,517 texts, 3,084 from a tree
+with an error, 1 difference; 127,136 random-token and hand-built texts, 115
+differences. Each of the 116 holds one no-break space (U+00A0) or one ogham
+space mark (U+1680), which Windows' C library takes for a space and the wasm
+parser does not: the native parser's tree is clean there, so the kernel reads
+the text from it, where the reference's tree has an error or another shape,
+and the text differs from the reference on main's build on Windows as on this
+one (every one was written out and run on both). It is the known class in
+which the two parsers disagree on a text outside ASCII, not a read of a tree
+with an error. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on terraform-aws-iam; the other three differ by
+texts of that kind: one more damaged copy with a U+00A0 differs in terragrunt
+(the same on main's build), Windows reads four texts that macOS defers, and
+the two copies with a U+2028 that differ on macOS do not differ on Windows.
+Speed there, the default route against the reference (medians of three passes,
+arms in turn, twice): terragrunt 118 → 68.4 ms, cloud-foundation-fabric
+1,187 → 611 ms (1.72 to 1.94 times). The full suite: 1,034 files passed and 5
+skipped, 14,489 tests passed, 0 failed.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,402 tests passed; the error-tree and function-pointer test files 887 tests
+passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on the four Terraform repositories, the two
+damaged copies that differ on macOS included (each differs on main's image in
+the same way), and on one repository of each language landed before (29 ids in
+28 sweeps); 49 sweeps in all (12 more repositories of the languages landed
+before), and the reference's own totals are macOS's in every sweep macOS ran.
+The full suite: 1,037 files passed and 2 skipped, 14,578 tests passed, 0
+failed. Speed was not measured on Linux.
 
 ## The recipe: moving one more language off `Defer`
 
