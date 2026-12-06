@@ -34802,7 +34802,23 @@ export function matchPythonTypedLocalCall(ref: UnresolvedRef, context: Resolutio
   const hit = pythonMethodOnClass(cls, m[2]!, ref, context, read);
   if (!hit) return null;
   read.delete(ref.filePath);
-  return read.size > 0 ? { ...hit, metadata: { typeFrom: [...read].sort() } } : hit;
+  const selfFactory = pythonSelfFactoryBinding(scope, receiver, context);
+  return read.size > 0 || selfFactory ? { ...hit, metadata: { ...hit.metadata,
+    ...(read.size > 0 ? { typeFrom: [...read].sort() } : {}), ...(selfFactory ? { pythonSelfFactory: true } : {}) } } : hit;
+}
+
+/** Whether an attribute call reads a local assigned from `self.helper(...)`. */
+export function isPythonSelfFactoryRef(ref: UnresolvedRef, context: ResolutionContext): boolean {
+  if (ref.language !== 'python' || ref.referenceKind !== 'calls') return false;
+  const match = /^([A-Za-z_]\w*)\.\w+$/.exec(ref.referenceName);
+  if (!match) return false;
+  const scope = pythonBindingScope(match[1]!, ref, context);
+  return !!scope && pythonSelfFactoryBinding(scope, match[1]!, context);
+}
+
+function pythonSelfFactoryBinding(scope: Node, receiver: string, context: ResolutionContext): boolean {
+  return pythonScopeBindings(scope, receiver, context).bindings.some(
+    (b) => b.kind === 'assign' && pythonLocalMethodCall(b.value)?.head === 'self');
 }
 
 /**
@@ -34818,12 +34834,19 @@ function matchPythonLocalClassCall(receiver: string, methodName: string, ref: Un
   if (!scope) return undefined;
   const read = new Set<string>();
   const cls = pythonLocalClass(scope, receiver, ref, context, read);
-  if (cls === null) return undefined;
+  if (cls === null) {
+    // A self-helper result whose type could not be settled is not evidence
+    // for a namesake class elsewhere in the project.
+    if (pythonSelfFactoryBinding(scope, receiver, context)) return null;
+    return undefined;
+  }
   if (cls === 'runtime') return null;
   const hit = pythonMethodOnClass(cls, methodName, ref, context, read) ?? pythonSubclassMethod(cls, methodName, ref, context);
   if (!hit) return null;
   read.delete(ref.filePath);
-  return read.size > 0 ? { ...hit, metadata: { typeFrom: [...read].sort() } } : hit;
+  const selfFactory = pythonSelfFactoryBinding(scope, receiver, context);
+  return read.size > 0 || selfFactory ? { ...hit, metadata: { ...hit.metadata,
+    ...(read.size > 0 ? { typeFrom: [...read].sort() } : {}), ...(selfFactory ? { pythonSelfFactory: true } : {}) } } : hit;
 }
 
 /**
@@ -35056,14 +35079,14 @@ function pythonLocalClassUncached(
   return pythonAgree([...evidence.map((ev) => pythonEvidenceClass(ev, filePath, context, read, 0, null)), ...made]);
 }
 
-/** A whole value `head.method(…)` (awaited or not) on a plain name other than `self` / `cls`. */
+/** A whole value `head.method(…)` (awaited or not) on a plain name other than `cls`. */
 function pythonLocalMethodCall(value: string): { head: string; method: string; awaited: boolean } | null {
   let v = value.trim();
   const awaited = /^await\s/.test(v);
   if (awaited) v = v.replace(/^await\s+/, '');
   const shape = pythonExprShape(v);
   const m = shape ? /^([A-Za-z_]\w*)\.([A-Za-z_]\w*) ?\(\)$/.exec(shape) : null;
-  return m && m[1] !== 'self' && m[1] !== 'cls' ? { head: m[1]!, method: m[2]!, awaited } : null;
+  return m && m[1] !== 'cls' ? { head: m[1]!, method: m[2]!, awaited } : null;
 }
 
 /**
@@ -35080,6 +35103,47 @@ function pythonLocalMethodResult(
 ): PythonTypeAnswer {
   const scope = pythonBindingScope(call.head, at, context);
   if (!scope) return null;
+  if (call.head === 'self') {
+    if (scope.kind !== 'method' || pythonDecoratorsOf(scope, context).some((d) => d === 'staticmethod' || d === 'classmethod')) return null;
+    if (!/\(\s*self\s*(?:[,):/=])/.test(scope.signature ?? '')) return null;
+    const self = pythonScopeBindings(scope, 'self', context);
+    if (self.param === undefined || self.bindings.length) return null;
+    const owner = pythonFileClasses(scope.filePath, context)
+      .filter((n) => n.startLine <= scope.startLine && n.endLine >= scope.endLine)
+      .sort((a, b) => b.startLine - a.startLine)[0];
+    if (!owner || pythonMembers(owner, call.method, at, context).some((n) => n.kind !== 'method' || isPythonProperty(n, context))) return null;
+    // A subclass can replace the helper with a class or instance attribute,
+    // not just a method node. Do not infer a return type through that override.
+    const overrideIndex = pythonNameScan(context, 'self-helper-attribute-overrides', () => {
+      const index = new Map<string, Node[]>();
+      for (const cls of context.getNodesByKind('class')) {
+        if (cls.language !== 'python') continue;
+        const body = pythonMemberLines(cls.filePath, context).slice(cls.startLine - 1, cls.endLine).join('\n');
+        const names = new Set([...body.matchAll(/^\s*(?:(?:self|cls)\.)?([A-Za-z_]\w*)\s*(?:=|:)/gm)].map((m) => m[1]!));
+        for (const name of names) {
+          const classes = index.get(name) ?? [];
+          classes.push(cls);
+          index.set(name, classes);
+        }
+      }
+      return index;
+    });
+    const possibleOverrides = overrideIndex.get(call.method) ?? [];
+    for (const child of possibleOverrides) {
+      if (child.id === owner.id || !pythonDerivesFrom(child, owner, at, context)) continue;
+      if (pythonMembers(child, call.method, at, context).some((n) => n.kind !== 'method' || isPythonProperty(n, context))) return null;
+    }
+    const answers: PythonTypeAnswer[] = [pythonFactoryType(`${owner.name}.${call.method}`, call.awaited, owner.filePath, context, read)];
+    for (const method of context.getNodesByName(call.method)) {
+      if (method.kind !== 'method' || method.language !== 'python') continue;
+      const child = pythonFileClasses(method.filePath, context).find((n) => `${n.qualifiedName}::${call.method}` === method.qualifiedName);
+      if (!child || child.id === owner.id || !pythonDerivesFrom(child, owner, at, context)) continue;
+      if (isPythonProperty(method, context)) return null;
+      read.add(child.filePath);
+      answers.push(pythonFactoryType(`${child.name}.${call.method}`, call.awaited, child.filePath, context, read));
+    }
+    return pythonAgree(answers);
+  }
   const owner = pythonLocalClassUncached(scope, call.head, at, context, read, false);
   if (!owner || owner === 'runtime') return null;
   return pythonFactoryType(`${owner.name}.${call.method}`, call.awaited, owner.filePath, context, read);

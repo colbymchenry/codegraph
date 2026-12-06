@@ -1284,9 +1284,29 @@ export class CodeGraph {
         const watchRoutes = this.resolver.hasNavigationRouters();
         let routesBefore = null as Node[] | null;
         const flowChange = this.resolver.trackParameterFlows();
+        // Capture old ancestor files before changed/deleted class nodes are
+        // replaced. A new subclass can change a self-helper result in its base.
+        const selfFactoryAncestors = new Set<string>();
+        const collectPythonAncestors = (file: string): void => {
+          if (!/\.pyi?$/.test(file)) return;
+          const todo = this.queries.getNodesByFile(file).filter((n) => n.language === 'python' && n.kind === 'class');
+          const seen = new Set<string>();
+          while (todo.length > 0) {
+            const child = todo.pop()!;
+            if (seen.has(child.id)) continue;
+            seen.add(child.id);
+            for (const edge of this.queries.getOutgoingEdges(child.id, ['extends'])) {
+              const parent = this.queries.getNodeById(edge.target);
+              if (!parent || parent.language !== 'python' || parent.kind !== 'class') continue;
+              selfFactoryAncestors.add(parent.filePath);
+              todo.push(parent);
+            }
+          }
+        };
         const result = await this.orchestrator.sync(options.onProgress, options.paths, backpressure,
           (filePath, content) => {
             flowChange.before(filePath);
+            collectPythonAncestors(filePath);
             if (watchRoutes && routesBefore === null) routesBefore = this.queries.getNodesByKind('route');
             if (!refreshSynthesis && (this.queries.hasSynthesizedEdgesTouchingFile(filePath) ||
               this.queries.wasSynthesisInput(filePath) ||
@@ -1893,6 +1913,17 @@ export class CodeGraph {
           const touchedPy = touched.filter((p) => /\.pyi?$/.test(p));
           if (touched.length > 0) {
             const tTypes = Date.now();
+            for (const file of result.changedFilePaths ?? []) collectPythonAncestors(file);
+            const fresh = new Set(result.changedFilePaths ?? []);
+            const bases = [...selfFactoryAncestors].filter((file) => !fresh.has(file));
+            if (bases.length > 0) {
+              const reopened = this.orchestrator.resurrectPythonSelfFactoryEdges(bases);
+              const refs = this.resolver.pythonSelfFactoryRetryCandidates(bases);
+              if (reopened > 0 || refs.length > 0) {
+                this.resolver.clearCaches();
+                if (refs.length > 0) await this.resolver.resolveAndPersistListYielding(refs);
+              }
+            }
             const reopenedFiles = this.orchestrator.resurrectTypeDependentEdges(touched, result.changedFilePaths ?? []);
             // CODEGRAPH_PY_ATTR_RETRY_CEILING overrides the candidate ceiling (tests).
             const ceiling = Number(process.env.CODEGRAPH_PY_ATTR_RETRY_CEILING ?? '') || 2000;
