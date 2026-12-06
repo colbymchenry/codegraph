@@ -13,7 +13,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { spawnSync } from 'node:child_process';
 import { CodeGraph } from '../src';
-import { planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, findIndexedSubprojectRoots, unsafeIndexRootReason, isStructuralPrompt, hasStructuralKeyword, extractCodeTokens, PROMPT_HOOK_INJECTION_MAX, CLAUDE_CODE_INLINE_HOOK_OUTPUT_LIMIT, capPromptHookInjection } from '../src/directory';
+import { planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, matchesPromptSkipList, stripSystemReminders, findIndexedSubprojectRoots, unsafeIndexRootReason, isStructuralPrompt, hasStructuralKeyword, extractCodeTokens, PROMPT_HOOK_INJECTION_MAX, CLAUDE_CODE_INLINE_HOOK_OUTPUT_LIMIT, capPromptHookInjection } from '../src/directory';
 
 // Make the built-in exports configurable so HOME can point at a real temp
 // fixture without changing the process environment or the user's home files.
@@ -672,5 +672,27 @@ describe('stripSystemReminders (#2635)', () => {
     const started = Date.now();
     stripSystemReminders(pasted);
     expect(Date.now() - started).toBeLessThan(1_000);
+  });
+});
+
+describe('prompt-hook skip list (#3550)', () => {
+  const skip = 'Background job .* exited with code\nCurrent todo list:\nThe todo plan has not been reviewed';
+  it('skips prompts that start with a listed pattern', () => {
+    expect(matchesPromptSkipList('Background job job-1 ("check") exited with code 0 after 22s.', skip)).toBe(true);
+    expect(matchesPromptSkipList('  Current todo list:\n1. [done] T1', skip)).toBe(true);
+    expect(matchesPromptSkipList('The todo plan has not been reviewed during several tool-use turns.', skip)).toBe(true);
+  });
+  it('does not skip a prompt that only mentions a listed pattern', () => {
+    expect(matchesPromptSkipList('Why does "Current todo list:" appear in my output?', skip)).toBe(false);
+    expect(matchesPromptSkipList('trace AuthService login flow', skip)).toBe(false);
+  });
+  it('skips nothing when the list is unset or empty', () => {
+    expect(matchesPromptSkipList('Current todo list:', undefined)).toBe(false);
+    expect(matchesPromptSkipList('Current todo list:', '')).toBe(false);
+    expect(matchesPromptSkipList('Current todo list:', '\n  \n')).toBe(false);
+  });
+  it('ignores an invalid expression and keeps the valid ones', () => {
+    expect(matchesPromptSkipList('Current todo list:', '([unclosed\nCurrent todo list:')).toBe(true);
+    expect(matchesPromptSkipList('trace AuthService', '([unclosed')).toBe(false);
   });
 });

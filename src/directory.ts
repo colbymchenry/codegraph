@@ -1220,6 +1220,27 @@ export function isCrossSessionMessage(prompt: string): boolean {
   return /^\s*<cross-session-message(?:\s[^>]*)?>[\s\S]*<\/cross-session-message>\s*$/.test(prompt);
 }
 
+/**
+ * Some harnesses deliver automated messages (background-job exit notices, todo
+ * snapshots, budget reminders) through the same UserPromptSubmit event as typed
+ * prompts (#3550). `CODEGRAPH_PROMPT_HOOK_SKIP` lists what to skip: one regular
+ * expression per line, each matched against the start of the prompt. A line
+ * that is not a valid expression is ignored, so a typo never breaks the hook.
+ */
+export function matchesPromptSkipList(prompt: string, skipList: string | undefined): boolean {
+  if (!skipList) return false;
+  for (const line of skipList.split(/\r?\n/)) {
+    const pattern = line.trim();
+    if (!pattern) continue;
+    try {
+      if (new RegExp(`^\\s*(?:${pattern})`).test(prompt)) return true;
+    } catch {
+      /* an invalid expression is ignored */
+    }
+  }
+  return false;
+}
+
 const SYSTEM_REMINDER_CLOSE = '</system-reminder>';
 /** One complete reminder block. The attribute run stops at `<`, so a tag left
  *  open in pasted text can't make the scan quadratic. */
