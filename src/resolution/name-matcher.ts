@@ -1499,6 +1499,23 @@ function pythonGlobalBindings(name: string, filePath: string, context: Resolutio
   return pythonNameScan(context, `globals\0${filePath}\0${name}`, () => scanPythonGlobalBindings(name, filePath, context));
 }
 
+/** Whether an imported name may also be written by the module or a class body. */
+export function pythonModuleNameRebound(name: string, filePath: string, context: ResolutionContext): boolean {
+  if (pythonDynamicGlobalWrite(name, filePath, context) ||
+    pythonGlobalBindings(name, filePath, context).some(binding => binding.kind !== 'import')) return true;
+  // Class bodies have their own namespace, which pythonReceiverBinding does
+  // not distinguish from the module. Refuse the proof when a class binds the
+  // alias; otherwise a class-local call could be attached to the module.
+  return pythonNameScan(context, `classbinding\0${filePath}\0${name}`, () => {
+    const lines = pythonMemberLines(filePath, context);
+    const statements = pythonStatementStarts(filePath, context);
+    const classes = pythonNameScan(context, `classnodes\0${filePath}`, () =>
+      context.getNodesInFile(filePath).filter(n => n.kind === 'class'));
+    return classes.some(cls =>
+      pythonOwnLines(cls, filePath, context).some(i => pythonLineBindings(lines, i, statements, name).length > 0));
+  });
+}
+
 function scanPythonGlobalBindings(name: string, filePath: string, context: ResolutionContext): PythonBinding[] {
   const lines = pythonMemberLines(filePath, context);
   const statements = pythonStatementStarts(filePath, context);

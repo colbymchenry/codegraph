@@ -37,6 +37,7 @@ import {
   reExportSource,
   pythonFunctionModuleAlias,
   pythonReceiverBinding,
+  pythonModuleNameRebound,
   pythonModuleImportKeys,
   pythonFunctionImportKeys,
   isPythonFromImportModule,
@@ -110,6 +111,9 @@ export function isNixPathImportRef(ref: UnresolvedRef): boolean {
 // there, so the staleness discipline matches the resolver's own caches.
 const importPathMemos = new WeakMap<ResolutionContext, Map<string, string | null>>();
 const exportedSymbolMemos = new WeakMap<ResolutionContext, Map<string, Node | undefined>>();
+type PythonNamespaceAccess = { name: string; line: number; column: number };
+type PythonNamespaceEvidence = { accesses: Map<string, PythonNamespaceAccess[]>; dynamic: Set<string>; globals: boolean };
+const pythonNamespaceEvidenceMemos = new WeakMap<ResolutionContext, Map<string, PythonNamespaceEvidence | null>>();
 
 /**
  * Per-file index of exported symbols, replacing repeated linear `.find`s over
@@ -430,6 +434,7 @@ export function clearImportResolverMemos(context: ResolutionContext): void {
   PROJECT_FOLDER_SUFFIXES.delete(context);
   pythonModuleIndexes.delete(context);
   pythonStarExportMemos.delete(context);
+  pythonNamespaceEvidenceMemos.delete(context);
 }
 
 export function resolveImportPath(
@@ -1211,6 +1216,44 @@ function resolvePythonModule(
   return found ?? pythonModuleOfScript(specifier, relPath, fromFile, importerDir, index, context);
 }
 
+/** Index namespace reads once per file rather than scanning it for every import. */
+function pythonNamespaceEvidence(file: string, context: ResolutionContext): PythonNamespaceEvidence | null {
+  let memo = pythonNamespaceEvidenceMemos.get(context);
+  if (!memo) { memo = new Map(); pythonNamespaceEvidenceMemos.set(context, memo); }
+  if (memo.has(file)) return memo.get(file)!;
+  const source = context.readFile(file);
+  // Our string blanker cannot see expressions in f-strings, so their files
+  // cannot supply complete evidence for a namespace import.
+  if (!source || /(?:^|[^A-Za-z_0-9])(?:f|fr|rf)["']/i.test(source)) {
+    memo.set(file, null);
+    return null;
+  }
+  const code = blankStringContents(stripCommentsForRegex(source, 'python'));
+  const accesses = new Map<string, PythonNamespaceAccess[]>();
+  const dynamic = new Set<string>();
+  let line = 1;
+  let lineStart = 0;
+  let newline = code.indexOf('\n');
+  for (const match of code.matchAll(/(?<![\w.])([A-Za-z_]\w*)\s*\.\s*([A-Za-z_]\w*)/g)) {
+    const index = match.index ?? 0;
+    while (newline !== -1 && newline < index) {
+      line++;
+      lineStart = newline + 1;
+      newline = code.indexOf('\n', lineStart);
+    }
+    const alias = match[1]!;
+    const reads = accesses.get(alias) ?? [];
+    reads.push({ name: match[2]!, line, column: index - lineStart });
+    accesses.set(alias, reads);
+  }
+  for (const match of code.matchAll(/\b(?:getattr|hasattr|setattr|delattr|vars)\s*\(\s*([A-Za-z_]\w*)\b/g)) dynamic.add(match[1]!);
+  // Arbitrary dynamic evaluation or namespace access can write an alias or
+  // read names not present in the static attribute index.
+  const evidence = { accesses, dynamic, globals: /\b(?:globals|locals|exec|eval)\s*\(/.test(code) };
+  memo.set(file, evidence);
+  return evidence;
+}
+
 /**
  * The module only a script's own `sys.path[0]` provides, which no root does:
  * `from test import TestCase` in `modules/vs/tests/with_a.py`, with the runner
@@ -1221,10 +1264,11 @@ function resolvePythonModule(
  * has to earn it. A stdlib name never does. A module that imports its own name
  * wraps the real one, which that name then means, for its neighbours and for
  * itself. Otherwise what proves the module is what the importer takes from it:
- * every name must be one the file defines at module level. A plain `import
- * utils` or a star import takes no name, so it proves nothing and stays
- * unresolved. Nearest folder first, the importer's own included; a package above
- * it is no root, so it is passed over.
+ * every name must be one the file defines at module level. A plain import of
+ * a module above the script can also be proved by the attributes its alias
+ * reads, when each exists. A star import takes no names and proves nothing.
+ * Nearest folder first, the importer's own included for named imports; a
+ * package above it is no root, so it is passed over.
  */
 function pythonModuleOfScript(
   specifier: string,
@@ -1235,11 +1279,30 @@ function pythonModuleOfScript(
   context: ResolutionContext
 ): string | null {
   if (PYTHON_STDLIB_MODULES.has(specifier.split('.')[0]!)) return null;
-  const taken = importsFrom(context.getImportMappings(fromFile, 'python'), specifier)
+  const mappings = context.getImportMappings(fromFile, 'python');
+  const taken = importsFrom(mappings, specifier)
     .filter((imp) => !imp.isNamespace)
     .map((imp) => imp.exportedName);
-  if (taken.length === 0) return null;
+  const byNamespace = taken.length === 0;
+  if (taken.length === 0) {
+    if (specifier.includes('.')) return null;
+    const namespace = importsFrom(mappings, specifier).filter(imp => imp.isNamespace);
+    if (namespace.length !== 1) return null;
+    const alias = namespace[0]!.localName;
+    if (importsBoundTo(mappings, alias).length !== 1) return null;
+    const evidence = pythonNamespaceEvidence(fromFile, context);
+    const reads = evidence?.accesses.get(alias);
+    if (!reads?.length || evidence?.globals || evidence?.dynamic.has(alias) ||
+      pythonModuleNameRebound(alias, fromFile, context)) return null;
+    for (const read of reads) {
+      const ref: UnresolvedRef = { fromNodeId: '', referenceName: `${alias}.${read.name}`, referenceKind: 'calls',
+        filePath: fromFile, language: 'python', line: read.line, column: read.column };
+      if (pythonReceiverBinding(alias, ref, context) === 'module') taken.push(read.name);
+    }
+    if (taken.length === 0) return null;
+  }
   for (let dir = importerDir; dir; dir = parentDir(dir)) {
+    if (byNamespace && dir === importerDir) continue;
     if (dir !== importerDir && index.packageDirs.has(dir)) continue;
     const file = pythonModuleUnder(dir, relPath, index);
     if (!file || importsFrom(context.getImportMappings(file, 'python'), specifier).length > 0) continue;

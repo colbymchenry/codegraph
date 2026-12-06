@@ -827,7 +827,7 @@ def go():
       expect(targets('partly.py', 'tools/sub/partly.py', 'imports')).toEqual([]);
     });
 
-    it('binds nothing for a plain import, which takes no names to prove the module', async () => {
+    it('uses the module attributes read through a plain import as evidence', async () => {
       write({
         'tools/utils.py': 'def assist(n):\n    return n\n',
         'tools/sub/plain.py': `import utils
@@ -839,8 +839,8 @@ def go():
       });
       cg = await CodeGraph.init(tempDir, { index: true });
 
-      expect(targets('go', 'tools/sub/plain.py', 'calls')).toEqual([]);
-      expect(targets('plain.py', 'tools/sub/plain.py', 'imports')).toEqual([]);
+      expect(targets('go', 'tools/sub/plain.py', 'calls')).toEqual(['assist@tools/utils.py']);
+      expect(targets('plain.py', 'tools/sub/plain.py', 'imports')).toEqual(['utils.py@tools/utils.py']);
     });
 
     it('binds nothing through a star import, whose names it cannot read', async () => {
