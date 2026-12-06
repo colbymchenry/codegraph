@@ -7778,11 +7778,12 @@ function receiverLink(receiver: string): string {
  * owner (`Ky.create()`, and `ky.extend()` for a member assigned on a function
  * `ky`), a capitalised name may be the class under another, and `this`,
  * `super`, `self` and `x.constructor` are whatever the code around them makes
- * them.
+ * them. A leading `_` is read past: `_ky` is a value as `ky` is, `_Ky` a
+ * name as `Ky` is (#3438).
  */
 function jsNamesAtBestAnInstance(link: string, method: Node): boolean {
   if (/^(?:this|super|self|constructor)$/.test(link)) return false;
-  const first = link.charAt(0);
+  const first = link.replace(/^_+/, '').charAt(0);
   if (first === first.toUpperCase()) return false;
   const cut = method.qualifiedName.lastIndexOf('::');
   return cut <= 0 || method.qualifiedName.slice(0, cut).split(/::|\./).pop() !== link;
