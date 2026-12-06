@@ -23514,9 +23514,41 @@ export function matchDottedCallChain(
     // Go: bare package-level factory FUNCTION `New().method()` — the receiver's
     // type is what `New` returns; resolve the method on that.
     if (ref.language === 'go') {
+      // A local function value or parameter shadows a package-level function.
+      // Read its own signature before considering the package factory.
+      const index = goScopeIndex(ref.filePath, context);
+      const local = index && /^[A-Za-z_]\w*$/.test(inner) ? goLocalDecl(inner, ref, context) : undefined;
+      if (local && index) {
+        const type = goFuncValueResultType(local, ref.filePath, index, context);
+        if (!type) return null;
+        const hit = goMethodOnElement(type, { ...ref, referenceName: method }, context);
+        return withTypeFrom(hit ? { ...hit, original: ref } : null, [...(type.from ?? []), type.file].filter((f) => f !== ref.filePath));
+      }
       const ret = lookupCalleeReturnType(inner, ref, context);
       if (ret) {
         return resolveMethodOnType(ret, method, ref, context, 0.85, 'instance-method', importedFqnOf(ret, ref, context));
+      }
+      const named = goNamedFunctionValue(inner);
+      if (named) {
+        const type = goCalledType(named, goPackageDir(ref.filePath), inner, ref.filePath, false, -1, null, context, 0);
+        const parkVariable = () => {
+          // The function value can change without changing any definitions.
+          // Park a failed external-result call under the variable so sync can
+          // retry it if the variable is redirected to a project factory.
+          const variable = context.getNodesByName(named).find((n) =>
+            n.language === 'go' && n.kind === 'variable' && goPackageDir(n.filePath) === goPackageDir(ref.filePath) &&
+            goPackageClause(n.filePath, context) === goPackageClause(ref.filePath, context));
+          if (variable) ref.nameTail = named;
+        };
+        if (type === null) {
+          parkVariable();
+          return null;
+        }
+        if (type) {
+          const hit = goMethodOnElement(type, { ...ref, referenceName: method }, context);
+          if (!hit) parkVariable();
+          return withTypeFrom(hit ? { ...hit, original: ref } : null, [...(type.from ?? []), type.file].filter((f) => f !== ref.filePath));
+        }
       }
       // `inner` isn't a function with a captured return type — typically a
       // package-level VARIABLE holding a function value (e.g. gin's `engine()`),
@@ -29862,6 +29894,9 @@ function matchMethodCallOn(
     // So does a local a call gives a value of such a type (`c, _ := net.Dial(…)`).
     if (decl.valued === null) return null;
     const goDeclared = decl.declared;
+    if (ref.language === 'go' && decl.valued) {
+      read.from = [...(decl.valued.from ?? []), decl.valued.file].filter((f) => f !== ref.filePath);
+    }
     // A Go standard method name says nothing of its receiver, so its
     // declaration decides: etcd's parameter `id types.ID` makes `id.String()`
     // `ID::String`, prometheus's `iter chunks.Iterator` makes `iter.Err()`
@@ -32630,6 +32665,8 @@ interface GoTypeText {
   /** Whitespace collapsed: `[]*Item`, `map[string]model.Item`. */
   text: string;
   file: string;
+  /** Other declarations whose values supplied this type, for incremental sync. */
+  from?: string[];
   /** The type parameters in scope where it is written, which are no package's types, with their constraints. */
   params?: ReadonlyMap<string, string>;
 }
@@ -33077,6 +33114,15 @@ function goTypeArgsLink(links: GoChainLink[], k: number): string {
   return link?.kind === 'index' && (next === 'call' || next === 'composite') ? `[${link.text}]` : '';
 }
 
+/** A bare named function, optionally instantiated with Go type arguments. */
+function goNamedFunctionValue(value: string): string | undefined {
+  const name = /^[A-Za-z_]\w*/.exec(value)?.[0];
+  if (!name) return undefined;
+  if (value.length === name.length) return name;
+  if (value[name.length] !== '[' || goClosingBracket(value, name.length) !== value.length - 1) return undefined;
+  return name;
+}
+
 /**
  * The type a Go call `name(…)` gives, `name` read in the package in `dir`
  * (`written` as the call spells it): its function's first result, or the
@@ -33095,6 +33141,31 @@ function goCalledType(
   const fns = context.getNodesByName(name).filter((n) =>
     n.language === 'go' && n.kind === 'function' && goPackageDir(n.filePath) === dir &&
     (imported ? !testFile(n.filePath) : goPackageClause(n.filePath, context) === clause && (testFile(fromFile) || !testFile(n.filePath))));
+  if (fns.length === 0) {
+    const vars = context.getNodesByName(name).filter((n) =>
+      n.language === 'go' && n.kind === 'variable' && goPackageDir(n.filePath) === dir &&
+      (imported ? !testFile(n.filePath) : goPackageClause(n.filePath, context) === clause && (testFile(fromFile) || !testFile(n.filePath))));
+    let found: GoTyped;
+    for (const variable of vars) {
+      const lines = context.getFileLines?.(variable.filePath) ?? context.readFile(variable.filePath)?.split(/\r?\n/);
+      if (!lines) return undefined;
+      const code = blankGoCode(lines.slice(variable.startLine - 1, Math.max(variable.startLine, variable.endLine)).join('\n'));
+      const spec = /^\s*(?:(?:var|const)\s+)?([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*=(?!=)\s*([\s\S]*)$/
+        .exec(code.slice(0, goStatementEnd(code, variable.startColumn)));
+      if (!spec) return undefined;
+      const names = spec[1]!.split(',').map((part) => part.trim());
+      const values = goSplitTopLevel(spec[2]!, ',');
+      const k = names.indexOf(name);
+      if (k < 0 || values.length !== names.length) return undefined;
+      const value = values[k]!.trim();
+      const named = goNamedFunctionValue(value);
+      if (!named) return undefined;
+      const next = goCalledType(named, dir, value, variable.filePath, false, -1, null, context, depth + 1, result);
+      if (next === undefined || (found !== undefined && found?.text !== next?.text)) return undefined;
+      found = next ? { ...next, from: [...(found?.from ?? []), ...(next.from ?? []), variable.filePath] } : next;
+    }
+    if (vars.length > 0) return found;
+  }
   // A bare call the file's own package doesn't declare may be a package's
   // the file dot-imports: kubernetes' `package watch_test` calls
   // `NewStreamWatcher(…)` through `. "k8s.io/apimachinery/pkg/watch"`, the
@@ -33178,7 +33249,13 @@ function goFuncValueResultType(decl: GoDecl, filePath: string, index: GoScopeInd
   } else if (decl.value?.n === 1) {
     let p = decl.value.at;
     while (code[p] === ' ' || code[p] === '\t') p++;
-    if (!code.startsWith('func', p) || isGoIdentChar(code.charCodeAt(p + 4))) return undefined;
+    if (!code.startsWith('func', p) || isGoIdentChar(code.charCodeAt(p + 4))) {
+      const end = decl.kind === 'header' ? goHeaderValueEnd(code, p) : goStatementEnd(code, p);
+      const value = code.slice(p, end).trim();
+      const named = goNamedFunctionValue(value);
+      if (!named || goLocalDeclAt(index, named, decl.at)) return undefined;
+      return goCalledType(named, goPackageDir(filePath), value, filePath, false, decl.at, index, context, 1, result);
+    }
     const sig = goSignature(code, p + 4);
     if (!sig) return undefined;
     let end = (index.close.get(sig.body) ?? code.length) + 1;

@@ -81,6 +81,18 @@ const ENGINE_TAG = 'v1.6.5';
  */
 const REAL_FILES = [
   {
+    project: 'real/urfave-cli-flag-test',
+    why: '#3682: Go calls through function-valued slice constructors',
+    url: 'https://raw.githubusercontent.com/urfave/cli/d5c06cb04479eeacbbb9378ea26261b6be516320/flag_test.go',
+    sha256: '21001709f157b4fe37d429a46cd2bf9db45e960163c75e217f2cfb6d338c8ecd',
+  },
+  {
+    project: 'real/urfave-cli-float-slice',
+    why: '#3682: Go function-valued generic constructor declarations',
+    url: 'https://raw.githubusercontent.com/urfave/cli/d5c06cb04479eeacbbb9378ea26261b6be516320/flag_float_slice.go',
+    sha256: '079cd872ce705e8004291c55174859d1487d0d124ed20937e3b5f903baf04942',
+  },
+  {
     project: 'real/echarts-min',
     why: '#3501: minified bundles that hung the pass that links events to listeners',
     tarball: 'https://registry.npmjs.org/echarts/-/echarts-4.0.4.tgz',
