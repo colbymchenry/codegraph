@@ -5206,6 +5206,20 @@ export class QueryBuilder {
     }));
   }
 
+  /** Pending or failed direct Python member calls in the given files. */
+  getPythonDirectCallsByFiles(filePaths: string[]): UnresolvedReference[] {
+    const ids: number[] = [];
+    for (let i = 0; i < filePaths.length; i += SQLITE_PARAM_CHUNK_SIZE) {
+      const chunk = filePaths.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+      const rows = this.db.prepare(`SELECT id FROM unresolved_refs
+        WHERE language = 'python' AND reference_kind = 'calls'
+          AND reference_name GLOB '*.*' AND reference_name NOT GLOB '*.*.*'
+          AND file_path IN (${chunk.map(() => '?').join(',')})`).all(...chunk) as Array<{ id: number }>;
+      for (const row of rows) ids.push(row.id);
+    }
+    return this.getUnresolvedReferencesByIds(ids);
+  }
+
   /**
    * Delete all unresolved references (after resolution)
    */

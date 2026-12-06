@@ -3909,6 +3909,14 @@ export class ExtractionOrchestrator {
     return [...files];
   }
 
+  /** Re-open self-factory calls in classes whose subclass set changed. */
+  resurrectPythonSelfFactoryEdges(files: string[]): number {
+    if (files.length === 0) return 0;
+    const edges = this.queries.getResolutionEdgesFromFiles('python', files)
+      .filter((edge) => edge.metadata?.pythonSelfFactory === true);
+    return this.reopenEdges(edges);
+  }
+
   /**
    * Re-open every resolution a language made, for the sync's sweep to redo
    * against the current graph — the answer when an input to that language's
