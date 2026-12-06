@@ -6594,4 +6594,291 @@ func (n *Node) Size() int {
       expect(selfLoops(cg, 'node.go')).toEqual(['Size']);
     }, 30000);
   });
+
+  describe('Jsonnet import and member resolution', () => {
+    function write(rel: string, content: string) {
+      const target = path.join(tempDir, rel);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, content);
+    }
+
+    function fileNode(filePath: string) {
+      return cg.getNodesByKind('file').find((n) => n.filePath === filePath);
+    }
+
+    function importedFilePaths(fromFile: string): string[] {
+      const source = fileNode(fromFile);
+      expect(source, `${fromFile} file node`).toBeDefined();
+      return cg
+        .getOutgoingEdges(source!.id)
+        .filter((edge) => edge.kind === 'imports')
+        .map((edge) => cg.getNodesByKind('file').find((n) => n.id === edge.target)?.filePath)
+        .filter((filePath): filePath is string => Boolean(filePath))
+        .sort();
+    }
+
+    /** Every `calls` edge out of any jsonnet symbol, as (from, to, name). */
+    function callEdges() {
+      const kinds = ['file', 'method', 'function', 'namespace', 'property', 'variable'] as const;
+      return kinds
+        .flatMap((kind) => cg.getNodesByKind(kind))
+        .filter((n) => n.language === 'jsonnet')
+        .flatMap((n) => cg.getOutgoingEdges(n.id).map((e) => ({ from: n, edge: e })))
+        .filter(({ edge }) => edge.kind === 'calls')
+        .map(({ from, edge }) => {
+          const target = cg.getNode(edge.target);
+          return {
+            fromFile: from.filePath,
+            fromName: from.name,
+            toFile: target?.filePath,
+            toName: target?.name,
+            toKind: target?.kind,
+          };
+        });
+    }
+
+    it('resolves a relative jsonnet import to the imported file', async () => {
+      write('lib/b.libsonnet', `{ v:: 1 }`);
+      write('a.jsonnet', `local b = import './lib/b.libsonnet';\n{ x: b.v }\n`);
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      expect(importedFilePaths('a.jsonnet')).toEqual(['lib/b.libsonnet']);
+    });
+
+    it("resolves a bare specifier against the importing file's own directory", async () => {
+      // Jsonnet resolves relative to the FILE, not the project root — so the
+      // sibling wins over the same-named file at the root.
+      write('b.libsonnet', `{ decoy():: 2 }`);
+      write('sub/b.libsonnet', `{ helper():: 1 }`);
+      write('sub/a.jsonnet', `local b = import 'b.libsonnet';\n{ v: b.helper() }\n`);
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      expect(importedFilePaths('sub/a.jsonnet')).toEqual(['sub/b.libsonnet']);
+      const helper = callEdges().find((e) => e.toName === 'helper');
+      expect(helper?.toFile).toBe('sub/b.libsonnet');
+    });
+
+    it('resolves a call through an import alias to the member in the imported file', async () => {
+      write('g.libsonnet', `{\n  dashboard:: {\n    new(title):: { title: title },\n  },\n}\n`);
+      write('main.jsonnet', `local g = import 'g.libsonnet';\n{\n  d: g.dashboard.new('x'),\n}\n`);
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      const edge = callEdges().find((e) => e.fromName === 'd');
+      expect(edge).toBeDefined();
+      expect(edge!.toFile).toBe('g.libsonnet');
+      expect(edge!.toName).toBe('dashboard.new');
+      expect(edge!.toKind).toBe('method');
+    });
+
+    it("follows an import-valued field one hop to the member's real file", async () => {
+      // The grafonnet shape: the library object re-exports each submodule.
+      write('grafana.libsonnet', `{ dashboard: import 'dashboard.libsonnet' }\n`);
+      write('dashboard.libsonnet', `{ new(title):: { title: title } }\n`);
+      write('main.jsonnet', `local g = import 'grafana.libsonnet';\n{ d: g.dashboard.new('x') }\n`);
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      const edge = callEdges().find((e) => e.fromName === 'd');
+      expect(edge?.toFile).toBe('dashboard.libsonnet');
+      expect(edge?.toName).toBe('new');
+    });
+
+    it('follows a whole-file import chain across several files', async () => {
+      // The k8s-libsonnet shape: a `+` chain of whole-file forwards, then
+      // named forwards down to the generated type.
+      write('k.libsonnet', `(import 'gen.libsonnet') + (import 'custom.libsonnet')`);
+      write('custom.libsonnet', `{ extra:: 1 }`);
+      write('gen.libsonnet', `{ apps:: (import 'apps/main.libsonnet') }`);
+      write('apps/main.libsonnet', `{ deployment:: (import 'deployment.libsonnet') }`);
+      write('apps/deployment.libsonnet', `{ new(name, replicas=1):: { name: name } }\n`);
+      write('main.jsonnet', `local k = import 'k.libsonnet';\n{ dep: k.apps.deployment.new('web', 3) }\n`);
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      const edge = callEdges().find((e) => e.fromName === 'dep');
+      expect(edge?.toFile).toBe('apps/deployment.libsonnet');
+      expect(edge?.toName).toBe('new');
+    });
+
+    it('resolves same-line import compositions from right to left', async () => {
+      write('left.libsonnet', '{ build():: 1 }');
+      write('right.libsonnet', '{ build():: 2 }');
+      write('merged.libsonnet', "(import 'left.libsonnet') + (import 'right.libsonnet')");
+      write('main.jsonnet', "local merged = import 'merged.libsonnet'; { result: merged.build() }");
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      const edge = callEdges().find((e) => e.fromName === 'result');
+      expect(edge?.toFile).toBe('right.libsonnet');
+      expect(edge?.toName).toBe('build');
+    });
+
+    it('continues past an additive overlay that only defines the member prefix', async () => {
+      write('base.libsonnet', '{ apps:: { deployment:: { build():: 1 } } }');
+      write('overlay.libsonnet', '{ apps+: { deployment+: { label():: 2 } } }');
+      write('merged.libsonnet', "(import 'base.libsonnet') + (import 'overlay.libsonnet')");
+      write('main.jsonnet', "local merged = import 'merged.libsonnet'; { result: merged.apps.deployment.build() }");
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      const edge = callEdges().find((e) => e.fromName === 'result');
+      expect(edge?.toFile).toBe('base.libsonnet');
+      expect(edge?.toName).toBe('apps.deployment.build');
+    });
+
+    it('falls back to the longest existing member prefix', async () => {
+      write('g.libsonnet', `{\n  dashboard:: {\n    real():: 1,\n  },\n}\n`);
+      write('main.jsonnet', `local g = import 'g.libsonnet';\n{ m: g.dashboard.missing() }\n`);
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      const edge = callEdges().find((e) => e.fromName === 'm');
+      // Better a truthful edge to the enclosing namespace than a fabricated
+      // one to some unrelated symbol named `missing`.
+      expect(edge?.toName).toBe('dashboard');
+      expect(edge?.toKind).toBe('namespace');
+    });
+
+    it('resolves an import through the lib/ jpath root', async () => {
+      write('jsonnetfile.json', '{"version":1,"dependencies":[]}');
+      write('lib/util.libsonnet', `{ slug(s):: s }\n`);
+      write('environments/prod/main.jsonnet', `local util = import 'util.libsonnet';\n{ v: util.slug('x') }\n`);
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      expect(importedFilePaths('environments/prod/main.jsonnet')).toEqual(['lib/util.libsonnet']);
+      const edge = callEdges().find((e) => e.fromName === 'v');
+      expect(edge?.toFile).toBe('lib/util.libsonnet');
+      expect(edge?.toName).toBe('slug');
+    });
+
+    it('resolves an import through the vendor/ jpath root when vendor is indexed', async () => {
+      // `vendor/` is in DEFAULT_IGNORE_DIRS, so a project must opt it in with a
+      // .gitignore negation before vendored libraries produce edges.
+      write('.gitignore', '!vendor/\n');
+      write('jsonnetfile.json', '{"version":1,"dependencies":[]}');
+      write('vendor/foo/bar.libsonnet', `{ go():: 1 }\n`);
+      write('main.jsonnet', `local bar = import 'foo/bar.libsonnet';\n{ v: bar.go() }\n`);
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      expect(importedFilePaths('main.jsonnet')).toEqual(['vendor/foo/bar.libsonnet']);
+    });
+
+    it('never cross-links jsonnet calls by bare name across files', async () => {
+      // Jsonnet has no ambient cross-file namespace: a name binds lexically or
+      // arrives through an explicit import. Two files defining `mkX` must stay
+      // independent.
+      write('n1.libsonnet', `local mkX(a) = a;\n{ v: mkX(1) }\n`);
+      write('n2.libsonnet', `local mkX(a) = a;\n{ v: mkX(2) }\n`);
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      const edges = callEdges();
+      expect(edges.filter((e) => e.fromFile !== e.toFile)).toEqual([]);
+      // ...while the same-file binding still resolves.
+      expect(edges.filter((e) => e.toName === 'mkX').length).toBe(2);
+    });
+
+    it("never resolves another language's calls into jsonnet symbols", async () => {
+      write('helpers.libsonnet', `{ resolve(x):: x }\n`);
+      write('tool.py', 'def main():\n    return resolve("target")\n');
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      const jsonnetIds = new Set(
+        (['method', 'function', 'property', 'namespace'] as const)
+          .flatMap((k) => cg.getNodesByKind(k))
+          .filter((n) => n.language === 'jsonnet')
+          .map((n) => n.id)
+      );
+      const pyFns = cg.getNodesByKind('function').filter((n) => n.language === 'python');
+      expect(pyFns.length).toBeGreaterThan(0);
+      expect(pyFns.flatMap((f) => cg.getOutgoingEdges(f.id)).filter((e) => jsonnetIds.has(e.target))).toEqual([]);
+    });
+
+    it('does not resolve an unresolvable import path to a same-named file elsewhere', async () => {
+      write('other/k.libsonnet', `{ v:: 1 }\n`);
+      write('main.jsonnet', `local k = import 'nonexistent/k.libsonnet';\n{ v: 1 }\n`);
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      expect(importedFilePaths('main.jsonnet')).toEqual([]);
+    });
+
+    it('does not resolve std.* calls to same-named project symbols', async () => {
+      write('main.jsonnet', `local map(f) = f;\n{ a: std.map(function(x) x, []) }\n`);
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      expect(callEdges().filter((e) => e.toName === 'map')).toEqual([]);
+    });
+
+    it('resolves a method call on an untypable receiver by unique method name', async () => {
+      // The builder idiom: `resources.db[env].getConfig()`. The receiver is an
+      // index expression, so its type is unknowable — but if the project
+      // declares exactly ONE `getConfig`, there is nothing to guess between.
+      write('lib/db.libsonnet', `{\n  makeDb(env):: {\n    getConfig():: env,\n    getPort():: 5432,\n  },\n}\n`);
+      write('main.jsonnet', `local db = import 'lib/db.libsonnet';
+local env = 'prod';
+local pool = { prod: db.makeDb('prod') };
+{
+  a: pool[env].getConfig(),
+  b: db.makeDb('x').getPort(),
+}
+`);
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      const edges = callEdges();
+      const viaIndex = edges.find((e) => e.fromName === 'a' && e.toName === 'makeDb.getConfig');
+      const viaCall = edges.find((e) => e.fromName === 'b' && e.toName === 'makeDb.getPort');
+      expect(viaIndex?.toFile).toBe('lib/db.libsonnet');
+      expect(viaCall?.toFile).toBe('lib/db.libsonnet');
+    });
+
+    it('NEG: never guesses when several methods share the called name', async () => {
+      write('lib/two.libsonnet', `{\n  alpha(x):: { run():: x },\n  beta(x):: { run():: x },\n}\n`);
+      write('main.jsonnet', `local two = import 'lib/two.libsonnet';
+local env = 'prod';
+local pool = { prod: two.alpha('a') };
+{ a: pool[env].run() }
+`);
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      // Two candidates named `run` — a wrong edge is worse than none.
+      expect(callEdges().filter((e) => e.toName?.endsWith('.run'))).toEqual([]);
+    });
+
+    it('resolves same-file $ and self member calls', async () => {
+      write('main.jsonnet', `{\n  util:: { f(x):: x },\n  a: $.util.f(1),\n  b: self.util.f(2),\n}\n`);
+
+      cg = await CodeGraph.init(tempDir, { index: true });
+      cg.resolveReferences();
+
+      const hits = callEdges().filter((e) => e.toName === 'util.f');
+      expect(hits.length).toBe(2);
+      expect(hits.every((e) => e.fromFile === 'main.jsonnet' && e.toFile === 'main.jsonnet')).toBe(true);
+    });
+  });
 });

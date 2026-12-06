@@ -58,6 +58,7 @@ import { resolveAliasBinding } from './alias-binding';
 import { readCargoWorkspaceCrateMap } from './frameworks/cargo-workspace';
 import { detectFrameworks, getAllFrameworkResolvers, getResolvingFrameworks } from './frameworks';
 import { clearDeclaredDependencies } from './frameworks/package-deps';
+import { isJsonnetImportPathRef, isJsonnetChainedMethodRef, resolveJsonnetChainedMethod } from './import-resolver';
 import { synthesizeCallbackEdges } from './callback-synthesizer';
 import { loadWebRoot, PROJECT_CONFIG_FILENAME } from '../project-config';
 import { folderOf, inferPhpWebRoots, phpWebRootSnapshot, phpWebRootsMoved } from './php-web-root';
@@ -2061,6 +2062,10 @@ export class ReferenceResolver {
     const preFilterPass =
       isNixPathImportRef(ref) ||
       isJsPathImportRef(ref) ||
+      // A Jsonnet chained-method ref (`.getExporter`) is indexed under its full
+      // member path (`main.getExporter`), so the bare-name existence check can
+      // never see it — it resolves by leaf-name suffix instead.
+      isJsonnetChainedMethodRef(ref) ||
       this.hasAnyPossibleMatch(existenceName) ||
       // PHP, Pascal, CFML, COBOL and VB.NET names ignore case: `formatprice()`
       // calls `FormatPrice`, which the exact-name set never lists.
@@ -2121,6 +2126,14 @@ export class ReferenceResolver {
         }
       }
       return this.gateLanguage(matchFunctionRef(ref, this.context), ref);
+    }
+
+    // Jsonnet `a[env].m()` / `builder(…).m()`: the receiver has no knowable
+    // type, so this resolves by unique method name or not at all. Returning
+    // here (rather than falling through) is deliberate — the strategies below
+    // match on the ref name, and `.getExporter` names nothing.
+    if (isJsonnetChainedMethodRef(ref)) {
+      return this.gateLanguage(resolveJsonnetChainedMethod(ref, this.context), ref);
     }
 
     // JVM FQN imports skip framework/name-matcher: `import com.example.Bar`
@@ -2254,7 +2267,8 @@ export class ReferenceResolver {
     // is a Dart import's URI: `package:flutter/foundation.dart` matched by
     // its last segment went to riverpod's own foundation.dart. And a Lua
     // `require`, whose leaf matched the local it is assigned to.
-    if (isPhpIncludePathRef(ref) || isCobolCopybookRef(ref) || isNixPathImportRef(ref) || isDartImportRef(ref) || isLuaRequireRef(ref) || ref.language === 'terraform') {
+    // Jsonnet imports also name files.
+    if (isPhpIncludePathRef(ref) || isCobolCopybookRef(ref) || isNixPathImportRef(ref) || isJsonnetImportPathRef(ref) || isDartImportRef(ref) || isLuaRequireRef(ref) || ref.language === 'terraform') {
       return candidates.length > 0
         ? candidates.reduce((best, curr) =>
             curr.confidence > best.confidence ? curr : best
@@ -2272,6 +2286,10 @@ export class ReferenceResolver {
     // module `inherit (lib) mkOption`s the same nixpkgs helpers, so the
     // matcher would link each `mkOption` call to whichever file's inherit
     // binding it happened to pick. Same-file matches only.
+    //
+    // Jsonnet is the same shape: a name binds lexically (`local`) or arrives
+    // through an explicit `import` alias, so a bare cross-file name match is
+    // wrong by construction — every k8s library defines its own `new`.
     if (nameResult) {
       const target = this.nodeById(nameResult.targetNodeId);
       // A definition its language makes file-local — a C `static`, a Kotlin
@@ -2280,15 +2298,20 @@ export class ReferenceResolver {
       // another file means, whichever strategy chose it (#1730).
       if (target && !isVisibleAcrossFiles(target, ref, this.context)) {
         nameResult = null;
-      } else if (ref.language === 'nix') {
+      } else if (ref.language === 'nix' || ref.language === 'jsonnet') {
         if (!target || target.filePath !== ref.filePath) {
           nameResult = null;
+        } else if (ref.language === 'jsonnet' && this.matchesAnyImport(ref)) {
+          // An alias-headed ref (`g.dashboard.new`) resolves through its import
+          // path or not at all — never by name-matching the trailing segment.
+          nameResult = null;
         }
-      } else if (target && target.language === 'nix') {
+      } else if (target && (target.language === 'nix' || target.language === 'jsonnet')) {
         // The reverse direction is just as impossible: no other language can
-        // symbolically call into a .nix binding (interop is eval/CLI, never a
-        // linkable symbol) — without this, a Python script's `split()` lands
-        // on some module's `split = ...` binding as a low-confidence match.
+        // symbolically call into a .nix/.libsonnet binding (interop is
+        // eval/CLI, never a linkable symbol) — without this, a Python script's
+        // `split()` lands on some module's `split = ...` binding as a
+        // low-confidence match.
         nameResult = null;
       }
     }
@@ -4022,6 +4045,14 @@ export class ReferenceResolver {
     // per UI file; without this they can resolve to a stray same-named
     // symbol (e.g. a checked-in hvigor wrapper's `$r`).
     if (ref.language === 'arkts' && (name === '$r' || name === '$rawfile')) {
+      return true;
+    }
+
+    // Jsonnet's standard library is implicit — `std.map`, `std.join`,
+    // `std.isArray` appear in nearly every file and are provided by the
+    // interpreter. Without this they would burn the pre-filter and, worse,
+    // name-match a same-file member that happens to be called `map` or `join`.
+    if (ref.language === 'jsonnet' && (name === 'std' || name.startsWith('std.'))) {
       return true;
     }
 
