@@ -875,7 +875,7 @@ agents learn the `codegraph explore` command:
 Say yes to the installer's front-load question with Codex CLI chosen, and it adds one entry to Codex's hooks: `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`), or `.codex/hooks.json` for a local install. When a prompt asks how something works, where something is, or what a change affects, Codex gets the relevant code from your index before the model picks its first tool. Any other prompt gets nothing and waits for nothing.
 
 - **Review it once.** Codex runs a new hook only after you have trusted it. Open Codex, type `/hooks`, and trust the CodeGraph prompt hook; until then Codex skips it. A local install also needs the project to be trusted.
-- **Turn it off** by running `codegraph install` again and answering no, or with `CODEGRAPH_NO_PROMPT_HOOK=1` in the environment. `codegraph uninstall` removes it. Your other hooks are left as they are.
+- **Turn it off** by running `codegraph install` again and answering no, or with `CODEGRAPH_NO_PROMPT_HOOK=1` in the environment. Some tools send automated messages (job notices, todo snapshots) through the same event as your prompts; list what to skip in `CODEGRAPH_PROMPT_HOOK_SKIP`, one regular expression per line, each matched against the start of the prompt. `codegraph uninstall` removes it. Your other hooks are left as they are.
 - **Upgrading does not add it.** If Codex was set up by an earlier version, run `codegraph install` again to be asked.
 - **Hooks kept in `config.toml`.** Codex warns when one layer declares hooks in both files, so the installer adds no `hooks.json` beside hooks written in `config.toml`. Add the entry there yourself:
 
