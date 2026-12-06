@@ -52,7 +52,7 @@ import { isJsSuperCallLanguage, isJsSuperCallSite, matchJsSuperCall } from './js
 import { CLASS_EXPRESSION_REF_LANGUAGES, isCommonJsExportedClass, isJsClassExpression, writtenIn, type ClassExpressionIndex } from './js-class-expressions';
 import { clearRubyConstantPathMemos, matchRubyConstantPathRef } from './ruby-constant-paths';
 import { importsBoundTo, importsReadBy } from './import-lookup';
-import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClassRef, resolveTsQualifiedTypeRef, resolveJvmImport, extractImportMappings, extractReExports, CPP_COMPILE_DB_FILES, loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic, readCompileDbIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, isDartImportRef, isLuaRequireRef, isJsPathImportRef, isBoundToOutOfRepoImport, reachesAmbientModule, importBindingTail, clearImportResolverMemos, resolveImportPath, isExternalImport, pythonImportsInScope, ESM_IMPORT_LANGUAGES, jsModuleFile, pythonRootFingerprint, PYTHON_TOOL_CONFIGS, pythonReopenScope, pythonScriptModuleScope, pythonPackageImporters, moduleDefaultExport, isJsFamilyFile, isModuleBindingName, packageJsonMain } from './import-resolver';
+import { resolveViaImport, resolvePythonStarBuiltin, resolvePhpImportedStaticCall, resolvePhpQualifiedClassRef, resolveTsQualifiedTypeRef, resolveJvmImport, extractImportMappings, extractReExports, CPP_COMPILE_DB_FILES, loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic, readCompileDbIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, isDartImportRef, isLuaRequireRef, isJsPathImportRef, isBoundToOutOfRepoImport, reachesAmbientModule, importBindingTail, clearImportResolverMemos, resolveImportPath, isExternalImport, pythonImportsInScope, ESM_IMPORT_LANGUAGES, jsModuleFile, pythonRootFingerprint, PYTHON_TOOL_CONFIGS, pythonReopenScope, pythonScriptModuleScope, pythonPackageImporters, moduleDefaultExport, isJsFamilyFile, isModuleBindingName, packageJsonMain } from './import-resolver';
 import { ResolverPool, poolStartBeforeFirstBatch, poolStartSettled, resolveWorkersWorthStarting, shouldEngageAdaptively } from './resolver-pool';
 import { resolveAliasBinding } from './alias-binding';
 import { readCargoWorkspaceCrateMap } from './frameworks/cargo-workspace';
@@ -1956,6 +1956,12 @@ export class ReferenceResolver {
         return bare ? { ...bare, original: ref } : null;
       }
       if (chain !== undefined) return this.gateLanguage(chain, ref);
+    }
+
+    // A bare Python builtin name can be replaced by a project star import,
+    // but cannot resolve to an unrelated namesake elsewhere in the project.
+    if (ref.language === 'python' && PYTHON_BUILTIN_NAMES.has(ref.referenceName) && this.isUnboundPythonBuiltin(ref)) {
+      return this.gateLanguage(resolvePythonStarBuiltin(ref, this.context), ref);
     }
 
     // Skip built-in/external references — except a python call of a
@@ -3968,16 +3974,16 @@ export class ReferenceResolver {
 
   /**
    * The file isUnboundPythonBuiltin read last: every name its nodes have and
-   * its imports bind, and whether it star-imports a module. References arrive
+   * its imports bind. References arrive
    * grouped by file, so one slot serves them all.
    */
-  private pythonFileBindings: { filePath: string; names: Set<string>; star: boolean } | null = null;
+  private pythonFileBindings: { filePath: string; names: Set<string> } | null = null;
 
   /**
    * Whether a Python reference to a builtin's name (PYTHON_BUILTIN_NAMES) can
    * only mean the builtin: written bare (`self.format()` and `errors.Timeout`
    * name a member), in a file that defines nothing of that name, imports
-   * nothing under it and star-imports no module that might export it.
+   * nothing under it. A star import is resolved separately against its module.
    */
   private isUnboundPythonBuiltin(ref: UnresolvedRef): boolean {
     const line = (this.context.getFileLines?.(ref.filePath) ?? this.context.readFile(ref.filePath)?.split(/\r?\n/))?.[ref.line - 1];
@@ -3986,10 +3992,9 @@ export class ReferenceResolver {
     if (file?.filePath !== ref.filePath) {
       const names = new Set(this.context.getNodesInFile(ref.filePath).map((n) => n.name));
       for (const m of this.context.getImportMappings(ref.filePath, 'python')) names.add(m.localName);
-      const star = /^[ \t]*from[ \t]+[\w.]+[ \t]+import[ \t(]*\*/m.test(this.context.readFile(ref.filePath) ?? '');
-      this.pythonFileBindings = file = { filePath: ref.filePath, names, star };
+      this.pythonFileBindings = file = { filePath: ref.filePath, names };
     }
-    return !file.star && !file.names.has(ref.referenceName);
+    return !file.names.has(ref.referenceName);
   }
 
   /**
