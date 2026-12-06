@@ -37,6 +37,7 @@ import {
   reExportSource,
   pythonFunctionModuleAlias,
   pythonReceiverBinding,
+  pythonOnlyPackageRootBindings,
   pythonModuleImportKeys,
   pythonFunctionImportKeys,
   isPythonFromImportModule,
@@ -2643,6 +2644,7 @@ function extractPythonImports(content: string): ImportMapping[] {
         source: im[1]!,
         isDefault: false,
         isNamespace: true,
+        ...(!im[2] && im[1]!.includes('.') ? { pythonUnaliasedDotted: true } : {}),
       });
     }
   }
@@ -4054,6 +4056,17 @@ export function reachesAmbientModule(ref: UnresolvedRef, specifier: string, decl
   return LAST_NAME_KINDS.has(ref.referenceKind) && mappings.some((m) => leadsTo(m.source, () => false));
 }
 
+const PYTHON_DOTTED_ROOTS = new WeakMap<ImportMapping[], Set<string>>();
+
+function pythonDottedRoots(imports: ImportMapping[]): Set<string> {
+  let roots = PYTHON_DOTTED_ROOTS.get(imports);
+  if (!roots) {
+    roots = new Set(imports.filter((m) => m.pythonUnaliasedDotted).map((m) => m.source.split('.')[0]!));
+    PYTHON_DOTTED_ROOTS.set(imports, roots);
+  }
+  return roots;
+}
+
 /**
  * The file's import mappings as a Python dotted reference reads them. Its
  * receiver is the module the file imports under that name only where nothing
@@ -4170,7 +4183,15 @@ function resolvePythonModuleMember(
     return target ? { original: ref, targetNodeId: target.id, confidence: 0.85, resolvedBy: 'import' } : null;
   }
 
-  for (const imp of pythonMemberImports(imports, receiver, ref.referenceName)) {
+  const members = pythonMemberImports(imports, receiver, ref.referenceName);
+  const addRoot = pythonDottedRoots(imports).has(receiver)
+    && !importsBoundTo(imports, receiver).some((m) => m.isNamespace && m.source === receiver)
+    && pythonReceiverBinding(receiver, ref, context) === 'module'
+    && pythonOnlyPackageRootBindings(receiver, ref.filePath, context);
+  const candidates: ImportMapping[] = addRoot
+    ? [...members, { localName: receiver, exportedName: '*', source: receiver, isDefault: false, isNamespace: true }]
+    : members;
+  for (const imp of candidates) {
     // `import pkg.mod` binds `pkg`, so a call spells the whole path out —
     // `pkg.mod.func()`. The mapping names the module by its last segment, which
     // never matches that receiver; match the full dotted source instead.
