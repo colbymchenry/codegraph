@@ -34784,8 +34784,9 @@ function pythonAttrCallOn(
  * receiver, and this is its one way back, by evidence only: the def that binds
  * the name where the call reads it (the calling one, or one it is nested in)
  * gives it one project class everywhere it binds it (pythonLocalClass), and
- * the method is that class's own or a declared base's. A module-level name,
- * and one its def leaves unknown or contested, stay dropped. The edge records
+ * the method is that class's own or a declared base's. A module-level name
+ * must resolve to one method on the classes it can hold; an unknown or contested
+ * receiver stays dropped. The edge records
  * the other files its answer was read from (`typeFrom`), as an attribute
  * call's does, so a sync that edits the factory or a base re-opens it.
  */
@@ -34795,7 +34796,10 @@ export function matchPythonTypedLocalCall(ref: UnresolvedRef, context: Resolutio
   if (!m || m[1] === 'self' || m[1] === 'cls') return null;
   const receiver = m[1]!;
   const scope = pythonBindingScope(receiver, ref, context);
-  if (!scope) return null;
+  if (!scope) {
+    const target = pythonGlobalReceiverTarget(receiver, m[2]!, ref, context, true);
+    return target ? { original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: 'instance-method' } : null;
+  }
   const read = new Set<string>();
   const cls = pythonLocalClass(scope, receiver, ref, context, read);
   if (!cls || cls === 'runtime') return null;
