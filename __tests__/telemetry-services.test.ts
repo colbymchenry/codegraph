@@ -53,6 +53,24 @@ type Row = Record<string, unknown>;
 /** Binds integral numbers as INTEGER, as D1 does (node:sqlite would bind them as REAL). */
 const bindable = (v: unknown): unknown => (typeof v === 'number' && Number.isInteger(v) ? BigInt(v) : v);
 
+/** Expand D1's numbered placeholders for Node versions that treat `?1` as a named binding. */
+function sqliteBindings(sql: string, params: unknown[]): { sql: string; params: unknown[] } {
+  const values: unknown[] = [];
+  let highest = 0;
+  // Ignore quoted strings/identifiers and comments: their question marks are text.
+  const tokens = /'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|--[^\r\n]*|\/\*[\s\S]*?\*\/|\?(\d*)/g;
+  const expanded = sql.replace(tokens, (token, digits: string | undefined) => {
+    if (!token.startsWith('?')) return token;
+    const index = digits ? Number(digits) : highest + 1;
+    if (!Number.isSafeInteger(index) || index < 1) throw new Error(`invalid SQLite parameter ${token}`);
+    highest = Math.max(highest, index);
+    values.push(index <= params.length ? params[index - 1] : null);
+    return '?';
+  });
+  if (params.length > highest) throw new Error('too many SQLite parameters');
+  return { sql: expanded, params: values };
+}
+
 class SqliteD1Statement {
   constructor(
     private readonly d1: SqliteD1,
@@ -66,8 +84,9 @@ class SqliteD1Statement {
 
   execute(): { success: true; results: Row[]; meta: { changes: number; duration: number } } {
     this.d1.onStatement?.(this.sql);
-    const stmt = this.d1.db.prepare(this.sql);
-    const params = this.params.map(bindable) as never[];
+    const bound = sqliteBindings(this.sql, this.params.map(bindable));
+    const stmt = this.d1.db.prepare(bound.sql);
+    const params = bound.params as never[];
     if (/^\s*(SELECT|WITH)\b/i.test(this.sql)) {
       return { success: true, results: stmt.all(...params) as Row[], meta: { changes: 0, duration: this.d1.statementMs } };
     }
@@ -135,8 +154,18 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
     vi.setSystemTime(new Date(iso));
   };
 
-  const one = (sql: string, ...params: unknown[]): Row | undefined =>
-    db.prepare(sql).get(...(params.map(bindable) as never[])) as Row | undefined;
+  const one = (sql: string, ...params: unknown[]): Row | undefined => {
+    const bound = sqliteBindings(sql, params.map(bindable));
+    return db.prepare(bound.sql).get(...(bound.params as never[])) as Row | undefined;
+  };
+
+  /** Run a numbered fixture statement using the same bindings as the D1 adapter. */
+  const numbered = (sql: string): { run: (...params: unknown[]) => unknown } => ({
+    run: (...params) => {
+      const bound = sqliteBindings(sql, params.map(bindable));
+      return db.prepare(bound.sql).run(...(bound.params as never[]));
+    },
+  });
 
   /** POST /v1/events the way a client does, then wait for the off-response-path write. */
   async function post(machineId: string, events: Row[], envelope: Row = {}): Promise<number> {
@@ -235,6 +264,33 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
     vi.restoreAllMocks();
     vi.useRealTimers();
     db.close();
+  });
+
+  describe('D1 adapter parameter binding', () => {
+    it('binds numbered parameters by index even when reused or reordered', async () => {
+      const result = await d1.prepare('SELECT ?2 AS second, ?1 AS first, ?2 AS again').bind(11, 22).all();
+      expect(result.results).toEqual([{ second: 22, first: 11, again: 22 }]);
+    });
+
+    it('leaves placeholder-like text in strings and comments alone', async () => {
+      const sql = "SELECT 'it''s ?9' AS literal, ?1 AS \"v?2\" /* ?7 */ -- ?8\n";
+      const result = await d1.prepare(sql).bind(7).all();
+      expect(result.results).toEqual([{ literal: "it's ?9", 'v?2': 7 }]);
+    });
+
+    it('binds anonymous parameters and mixed parameters by SQLite index', async () => {
+      const result = await d1.prepare('SELECT ?2 AS second, ? AS third, ?1 AS first').bind(11, 22, 33).all();
+      expect(result.results).toEqual([{ second: 22, third: 33, first: 11 }]);
+      const anonymous = await d1.prepare('SELECT ? AS first, ? AS second').bind(11, 22).all();
+      expect(anonymous.results).toEqual([{ first: 11, second: 22 }]);
+    });
+
+    it('uses the same numbered bindings for writes', async () => {
+      await d1.prepare('CREATE TEMP TABLE binding_test (first INTEGER, second INTEGER)').run();
+      await d1.prepare('INSERT INTO binding_test VALUES (?2, ?1)').bind(11, 22).run();
+      const rows = await d1.prepare('SELECT first, second FROM binding_test').all();
+      expect(rows.results).toEqual([{ first: 22, second: 11 }]);
+    });
   });
 
   const M1 = '00000000-0000-4000-8000-000000000001';
@@ -377,7 +433,7 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
 
     /** Legacy rows as they were stored before migrations/0003: one `events` row per upload, count 1. */
     function seedLegacyDay(day: string, rows: number): void {
-      db.prepare(
+      numbered(
         `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
          INSERT INTO events (received_at, ts, day, event, machine_id, codegraph_version, os, arch,
                              node_major, ci, schema_version, props)
@@ -428,7 +484,7 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
     beforeEach(() => {
       for (const day of MISSED) seedLegacyDay(day, LEGACY_ROWS[day]!);
       // Past the 90-day window: the purge must take these.
-      db.prepare(
+      numbered(
         `INSERT INTO events (received_at, ts, day, event, machine_id, props)
          VALUES ('2026-06-01T10:00:00.000Z', NULL, ?1, 'install', ?2, '{}')`,
       ).run(PAST_WINDOW, M3);
@@ -639,7 +695,7 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
       // A day outside the week, rolled up when 200 machines had reported.
       const DAY = '2026-09-20';
       const seed = (from: number, to: number): void => {
-        db.prepare(
+        numbered(
           `WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
            INSERT INTO machine_days (machine_id, day, prod) SELECT printf('00000000-0000-4000-9000-%012d', i), ?3, 1 FROM n`,
         ).run(BigInt(from), BigInt(to), DAY);
@@ -712,7 +768,7 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
       // A machine installed twenty days back ran its first index ten days later. Both
       // were stored while nothing ran, so only the rows themselves can tell.
       db.prepare('INSERT INTO machine_days (machine_id, day, prod) VALUES (?, ?, 1)').run(machine(20), dayBack(10));
-      const stored = db.prepare(
+      const stored = numbered(
         `INSERT INTO events (received_at, ts, day, event, machine_id, props)
          VALUES (?1 || 'T10:00:00.000Z', ?1 || 'T09:00:00.000Z', ?1, ?3, ?2, '{}')`,
       );
@@ -774,7 +830,7 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
     it('does not recount a day from the raw rows a part-done purge has left of it', async () => {
       // A day past the window, rolled up while all of its rows were there.
       const OLD = '2026-06-01';
-      db.prepare(
+      numbered(
         `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40)
          INSERT INTO events (received_at, ts, day, event, machine_id, os, props)
          SELECT ?1 || 'T10:00:00.000Z', NULL, ?1, 'index', printf('00000000-0000-4000-b000-%012d', i), 'linux', '{"languages":["go"]}' FROM n`,
@@ -825,7 +881,7 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
     it('gives the usage counters their own allowance when the events have used theirs', async () => {
       const OLD = '2026-06-01';
       // More events on one old day than a run deletes: sixty round trips of three thousand.
-      db.prepare(
+      numbered(
         `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 181000)
          INSERT INTO events (received_at, ts, day, event, machine_id, props)
          SELECT ?1 || 'T10:00:00.000Z', NULL, ?1, 'index', printf('00000000-0000-4000-8000-%012d', i % 500), '{}' FROM n`,
@@ -845,13 +901,13 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
 
     it('deletes what is past the window a thousand rows at a time, and all of it', async () => {
       const OLD = '2026-06-01';
-      db.prepare(
+      numbered(
         `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 7500)
          INSERT INTO events (received_at, ts, day, event, machine_id, props)
          SELECT ?1 || 'T10:00:00.000Z', NULL, ?1, 'index', printf('00000000-0000-4000-8000-%012d', i), '{}' FROM n`,
       ).run(OLD);
       // 1,300 machines with two counters each: a day of usage used to go in one DELETE.
-      db.prepare(
+      numbered(
         `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1300)
          INSERT INTO usage_daily (day, machine_id, kind, name, count)
          SELECT ?1, printf('00000000-0000-4000-8000-%012d', i), 'cli_command', c.name, 1
@@ -1127,7 +1183,7 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
     });
 
     it('reads an upgrade the same way from rows stored before it was recorded', async () => {
-      const event = db.prepare(
+      const event = numbered(
         `INSERT INTO events (received_at, ts, day, event, machine_id, props) VALUES (?1 || 'T10:00:00.000Z', NULL, ?1, ?2, ?3, ?4)`,
       );
       const counter = db.prepare(`INSERT INTO usage_daily (day, machine_id, kind, name, count) VALUES (?, ?, 'cli_command', ?, 1)`);
@@ -1348,7 +1404,7 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
     });
 
     it('keeps what it got through when a step fails, in the pass and in the purge', async () => {
-      const event = db.prepare(
+      const event = numbered(
         `INSERT INTO events (received_at, ts, day, event, machine_id, props) VALUES (?1 || 'T10:00:00.000Z', NULL, ?1, 'install', ?2, '{}')`,
       );
       const seen = db.prepare('INSERT INTO machine_first_seen (machine_id, first_day) VALUES (?, ?)');
@@ -1443,7 +1499,7 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
 
     it('is read once from the rows stored before it was recorded, oldest first, and nothing is counted until it has been', async () => {
       // As production stood: events and usage on record, and no machine marked.
-      const event = db.prepare(
+      const event = numbered(
         `INSERT INTO events (received_at, ts, day, event, machine_id, props) VALUES (?1 || 'T10:00:00.000Z', NULL, ?1, ?2, ?3, '{}')`,
       );
       const counter = db.prepare(`INSERT INTO usage_daily (day, machine_id, kind, name, count) VALUES (?, ?, ?, ?, 1)`);
@@ -1504,7 +1560,7 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
       // Past the window, never rolled up, and stored before the day was recorded:
       // only these rows say that M1 installed and indexed.
       const OLD = '2026-06-10';
-      const event = db.prepare(
+      const event = numbered(
         `INSERT INTO events (received_at, ts, day, event, machine_id, props) VALUES (?1 || 'T10:00:00.000Z', NULL, ?1, ?2, ?3, '{}')`,
       );
       event.run(OLD, 'install', M1);
@@ -1649,7 +1705,7 @@ describe.skipIf(!nodeSqlite)('telemetry services against the D1 schema (#2333)',
       add('a0000000-0000-4000-8000-000000000009', [3], { installed: -2 }); // became a user after the window ended
       db.prepare(`INSERT INTO rollup_state (key, value, updated_at) VALUES ('proof_scan', 'done', ''), ('proof_records_from', '', '')`).run();
       // An event on the last day, so that the event counts (which say how far the charts are counted) reach it.
-      db.prepare(
+      numbered(
         `INSERT INTO events (received_at, ts, day, event, machine_id, props) VALUES (?1 || 'T10:00:00.000Z', NULL, ?1, 'index', ?2, '{}')`,
       ).run(END, 'a0000000-0000-4000-8000-000000000001');
 
