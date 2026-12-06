@@ -240,6 +240,64 @@ describe('Shared MCP daemon (issue #411)', () => {
     await fs.promises.rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }, 45_000);
 
+  it.runIf(process.platform !== 'win32')('does not recreate a removed worktree after daemon loss (#3674)', async () => {
+    const otherRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cg3674-other-'));
+    // tempDir itself is indexed by beforeEach: after removing this nested
+    // project, resolving upward must not silently adopt the parent index.
+    const worktree = path.join(realRoot, 'worktree');
+    fs.mkdirSync(worktree);
+    const nested = await CodeGraph.init(worktree);
+    nested.close();
+    const socketHome = process.env.CG_TEST_SOCKET_TMP
+      ? fs.mkdtempSync(path.join(process.env.CG_TEST_SOCKET_TMP, 'cg3674-home-')) : undefined;
+    let daemonPid: number | null = null;
+    let server!: SpawnedServer;
+    try {
+      fs.writeFileSync(path.join(otherRoot, 'other.ts'), 'export function otherSymbol() {}\n');
+      const other = await CodeGraph.init(otherRoot, { index: false });
+      try { await other.indexAll(); } finally { other.close(); }
+
+      server = spawnServer(worktree, {
+        CODEGRAPH_DAEMON_RETRY_MS: '300', CODEGRAPH_DAEMON_RETRY_MAX_MS: '1000',
+        ...(socketHome ? { TMPDIR: process.env.CG_TEST_SOCKET_TMP, HOME: socketHome } : {}),
+      });
+      servers.push(server);
+      sendInitialize(server.child, `file://${worktree}`, 1);
+      await waitFor(() => findResponse(server.stdout, 1), 15000, 25, 'initialize');
+      await waitFor(() => server.stderr.some((line) => line.includes('Attached to shared daemon')), 15000, 25, 'daemon attach');
+      daemonPid = await waitFor(() => readLockPid(worktree), 10000, 25, 'daemon pid');
+      sendMessage(server.child, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'codegraph_status', arguments: {} } });
+      await waitFor(() => findResponse(server.stdout, 2), 15000, 25, 'warm status');
+
+      // Removing an open cwd is a supported POSIX operation. Stop the daemon
+      // explicitly to exercise the reconnect without waiting for its reaper.
+      fs.rmSync(worktree, { recursive: true, force: true });
+      process.kill(daemonPid, 'SIGTERM');
+      expect(await waitProcessExit(daemonPid, 10000)).toBe(true);
+      await waitFor(() => server.stderr.some((line) => line.includes('serving this session in-process')), 10000, 25, 'fallback');
+      sendMessage(server.child, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'codegraph_search', arguments: { query: 'otherSymbol', projectPath: otherRoot } } });
+      const reply = await waitFor(() => findResponse(server.stdout, 3), 15000, 25, 'other project search');
+      expect(reply.error).toBeUndefined();
+      expect(reply.result.content[0].text).toContain('otherSymbol');
+      sendMessage(server.child, { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'codegraph_status', arguments: {} } });
+      const missing = await waitFor(() => findResponse(server.stdout, 4), 15000, 25, 'missing project status');
+      expect(missing.result.isError).toBe(true);
+      expect(missing.result.content[0].text).toContain('Project root no longer exists');
+      sendMessage(server.child, { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'codegraph_status', arguments: { projectPath: worktree } } });
+      const explicitMissing = await waitFor(() => findResponse(server.stdout, 5), 15000, 25, 'explicit missing project');
+      expect(explicitMissing.result.isError).toBe(true);
+      expect(explicitMissing.result.content[0].text).toContain('Project root no longer exists');
+      await new Promise((resolve) => setTimeout(resolve, 2500));
+      expect(fs.existsSync(worktree)).toBe(false);
+    } catch (err) {
+      throw new Error(`${String(err)}\nproxy stderr: ${server?.stderr.join('')}\ndaemon log: ${readDaemonLog(worktree)}`);
+    } finally {
+      if (daemonPid && isAlive(daemonPid)) { try { process.kill(daemonPid, 'SIGKILL'); } catch { /* already exited */ } }
+      fs.rmSync(otherRoot, { recursive: true, force: true });
+      if (socketHome) fs.rmSync(socketHome, { recursive: true, force: true });
+    }
+  }, 60000);
+
   it.runIf(process.platform !== 'win32')('stops despite a socket still waiting for its client hello (#1963)', async () => {
     const server = spawnServer(tempDir);
     servers.push(server);
