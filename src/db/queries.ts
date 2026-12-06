@@ -6102,6 +6102,26 @@ export class QueryBuilder {
     return out;
   }
 
+  /** Failed direct method calls in Python importers, bounded for sync. */
+  getFailedPythonSimpleMethodRefIds(filePaths: string[], ceiling: number): number[] | null {
+    const ids: number[] = [];
+    const groups = new Set<string>();
+    for (let i = 0; i < filePaths.length; i += SQLITE_PARAM_CHUNK_SIZE) {
+      const chunk = filePaths.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.db.prepare(`SELECT id, from_node_id, reference_name FROM unresolved_refs INDEXED BY idx_unresolved_file_path
+        WHERE status = 'failed' AND language = 'python' AND reference_kind = 'calls'
+          AND reference_name GLOB '*.*' AND reference_name NOT GLOB '*.*.*'
+          AND file_path IN (${placeholders})`).iterate(...chunk) as IterableIterator<{ id: number; from_node_id: string; reference_name: string }>;
+      for (const row of rows) {
+        groups.add(`${row.from_node_id}\0${row.reference_name}`);
+        if (groups.size > ceiling) return null;
+        ids.push(row.id);
+      }
+    }
+    return ids;
+  }
+
   /** Unresolved refs by row id. */
   getUnresolvedReferencesByIds(ids: number[]): UnresolvedReference[] {
     const rows: UnresolvedRefRow[] = [];

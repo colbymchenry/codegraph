@@ -1499,6 +1499,69 @@ function pythonGlobalBindings(name: string, filePath: string, context: Resolutio
   return pythonNameScan(context, `globals\0${filePath}\0${name}`, () => scanPythonGlobalBindings(name, filePath, context));
 }
 
+/** Module-level imported names without another possible module binding. */
+function pythonSafeClassImports(filePath: string, context: ResolutionContext): Map<string, string[]> {
+  return pythonNameScan(context, `class-imports\0${filePath}`, () => {
+    const imported = new Map<string, string[]>();
+    for (const m of context.getImportMappings(filePath, 'python')) {
+      if (m.isNamespace) continue;
+      const exported = imported.get(m.localName) ?? [];
+      exported.push(m.exportedName);
+      imported.set(m.localName, exported);
+    }
+    if (imported.size === 0) return imported;
+    const names = new Set(imported.keys());
+    const seen = new Set<string>();
+    const contested = new Set<string>();
+    const nodes = context.getNodesInFile(filePath);
+    for (const node of nodes) {
+      if (names.has(node.name) && (node.kind === 'function' || node.kind === 'class') && !node.qualifiedName.includes('::')) contested.add(node.name);
+    }
+    const lines = pythonMemberLines(filePath, context);
+    // Treat dynamic namespace access conservatively, even a read: it may hide a write.
+    if (lines.some((line) => /\b(?:globals|vars)\s*\(|\bsys\.modules\s*\[/.test(line))) return new Map<string, string[]>();
+    const statements = pythonStatementStarts(filePath, context);
+    const script = pythonMainBlockLines(filePath, context);
+    const visit = (indices: number[], allowed: Set<string>) => {
+      for (const i of indices) {
+        if (script.has(i)) continue;
+        let statement = lines[i]!;
+        if (statements[i]) for (let j = i + 1; j < lines.length && !statements[j]; j++) statement += '\n' + lines[j];
+        if (/^\s*from\s+[\w.]+\s+import\s*\*/.test(statement)) {
+          for (const name of allowed) contested.add(name);
+          continue;
+        }
+        for (const word of new Set(statement.match(/[A-Za-z_]\w*/g) ?? [])) {
+          if (!allowed.has(word)) continue;
+          for (const binding of pythonLineBindings(lines, i, statements, word)) {
+            if (binding.kind === 'global') continue;
+            if (binding.kind === 'import') seen.add(word);
+            else contested.add(word);
+          }
+        }
+      }
+    };
+    visit(pythonOwnLines(null, filePath, context), names);
+    const scopes = nodes.filter((n) => n.kind === 'class' || n.kind === 'function' || n.kind === 'method');
+    const globalScopes = new Map<Node, Set<string>>();
+    for (let i = 0; i < lines.length; i++) {
+      if (!/^\s*global\b/.test(lines[i]!)) continue;
+      let statement = lines[i]!;
+      if (statements[i]) for (let j = i + 1; j < lines.length && !statements[j]; j++) statement += '\n' + lines[j];
+      const declared = [...new Set(statement.match(/[A-Za-z_]\w*/g) ?? [])]
+        .filter((word) => names.has(word) && pythonLineBindings(lines, i, statements, word).some((b) => b.kind === 'global'));
+      if (!declared.length) continue;
+      const scope = scopes.filter((n) => n.startLine <= i + 1 && n.endLine >= i + 1).sort((a, b) => b.startLine - a.startLine)[0];
+      if (!scope || scope.kind === 'class') continue;
+      const bound = globalScopes.get(scope) ?? new Set<string>();
+      for (const word of declared) bound.add(word);
+      globalScopes.set(scope, bound);
+    }
+    for (const [scope, bound] of globalScopes) visit(pythonOwnLines(scope, filePath, context), bound);
+    return new Map([...imported].filter(([name]) => seen.has(name) && !contested.has(name)));
+  });
+}
+
 function scanPythonGlobalBindings(name: string, filePath: string, context: ResolutionContext): PythonBinding[] {
   const lines = pythonMemberLines(filePath, context);
   const statements = pythonStatementStarts(filePath, context);
@@ -29760,6 +29823,16 @@ function matchMethodCallOn(
       const method = cls ? pythonClassMethod(cls, methodName!, ref, context) : null;
       if (method) return { original: ref, targetNodeId: method.id, confidence: 0.9, resolvedBy: 'instance-method' };
     }
+    // A bare imported class name can denote a different project class, or no
+    // project class at all when the imported module is missing.
+    // Read the receiver's bindings before the shared name-only method lookup;
+    // it identifies the class the importing module actually names.
+    if (ref.language === 'python' && dotMatch && inferredType &&
+        pythonSafeClassImports(ref.filePath, context).get(inferredType)?.some((name) =>
+          context.getNodesByName(name).some((n) => n.kind === 'class' && n.language === 'python'))) {
+      const typed = matchPythonLocalClassCall(objectOrClass!, methodName!, ref, context, false);
+      if (typed !== undefined) return typed;
+    }
     // Read on another line than the binding the call sees, it is another
     // binding's type: the strategies below guess, unless no project type has
     // that name — as before the binding was read.
@@ -34813,17 +34886,65 @@ export function matchPythonTypedLocalCall(ref: UnresolvedRef, context: Resolutio
  * no such method; undefined when its class is unknown or contested, and the
  * name strategies decide as before.
  */
-function matchPythonLocalClassCall(receiver: string, methodName: string, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+function matchPythonLocalClassCall(receiver: string, methodName: string, ref: UnresolvedRef, context: ResolutionContext, allowSubclass = true): ResolvedRef | null | undefined {
   const scope = pythonBindingScope(receiver, ref, context);
   if (!scope) return undefined;
   const read = new Set<string>();
   const cls = pythonLocalClass(scope, receiver, ref, context, read);
   if (cls === null) return undefined;
   if (cls === 'runtime') return null;
-  const hit = pythonMethodOnClass(cls, methodName, ref, context, read) ?? pythonSubclassMethod(cls, methodName, ref, context);
+  // A class or its instances may replace a method with another value. A bare
+  // method lookup must not jump past that binding to an inherited method.
+  if (!allowSubclass) {
+    if (pythonClassMemberMayBeRebound(cls, methodName, context, read)) return null;
+  }
+  const hit = pythonMethodOnClass(cls, methodName, ref, context, read) ??
+    (allowSubclass ? pythonSubclassMethod(cls, methodName, ref, context) : null);
   if (!hit) return null;
   read.delete(ref.filePath);
   return read.size > 0 ? { ...hit, metadata: { typeFrom: [...read].sort() } } : hit;
+}
+
+/** A class-body or instance write may hide a method from this class or a base. */
+function pythonClassMemberMayBeRebound(cls: Node, member: string, context: ResolutionContext, read: Set<string>): boolean {
+  const hit = pythonNameScan(context, `class-member-write\0${cls.id}\0${member}`, () => {
+    const seen = new Set<string>();
+    const files = new Set<string>();
+    const visit = (current: Node): boolean => {
+      if (seen.has(current.id)) return false;
+      seen.add(current.id);
+      files.add(current.filePath);
+      const lines = pythonMemberLines(current.filePath, context);
+      const statements = pythonStatementStarts(current.filePath, context);
+      const attr = new RegExp(`\\b(?:self|cls)\\s*\\.\\s*${escapeRegExp(member)}\\b`);
+      for (let i = current.startLine - 1; i < Math.min(current.endLine, lines.length); i++) {
+        const line = lines[i]!;
+        if (/\b(?:setattr|exec|locals|vars)\s*\(/.test(line)) return true;
+        if (!line.includes(member)) continue;
+        if (pythonLineBindings(lines, i, statements, member).some((binding) => binding.kind !== 'global')) return true;
+        if (statements[i]) {
+          let statement = line;
+          for (let j = i + 1; j < lines.length && !statements[j]; j++) statement += '\n' + lines[j];
+          if (pythonAssignment(statement)?.targets.some((target) => attr.test(target))) return true;
+        }
+      }
+      return pythonClassBases(current, context).some((base) => base ? visit(base) : true);
+    };
+    return { blocked: visit(cls), files: [...files] };
+  });
+  for (const file of hit.files) read.add(file);
+  return hit.blocked;
+}
+
+/** Whether a failed direct call can now resolve through an imported class. */
+export function pythonImportedClassRefResolves(ref: UnresolvedRef, context: ResolutionContext): boolean {
+  if (ref.language !== 'python' || ref.referenceKind !== 'calls') return false;
+  const m = /^([A-Za-z_]\w*)\.(\w+)$/.exec(ref.referenceName);
+  if (!m || m[1] === 'self' || m[1] === 'cls' || isStdMethodName('python', m[2]!)) return false;
+  const type = inferLocalReceiverType(m[1]!, ref, context);
+  if (!type || !pythonSafeClassImports(ref.filePath, context).get(type)?.some((name) =>
+    context.getNodesByName(name).some((n) => n.kind === 'class' && n.language === 'python'))) return false;
+  return !!matchPythonLocalClassCall(m[1]!, m[2]!, ref, context, false);
 }
 
 /**

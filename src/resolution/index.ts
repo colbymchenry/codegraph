@@ -23,6 +23,7 @@ import {
 } from './types';
 import { cargoManifestFields, isPythonSelfCall, matchJsStoreBindingCall, isUnresolvedJsMemberCall, matchObjectPathCall, thisScopeCaller, isVisibleAcrossFiles, matchReference, matchByFilePath, matchFunctionRef, matchDottedCallChain, matchScopedCallChain, matchMethodCall, sameLanguageFamily, crossesCodeBoundary, gateLanguageMatch, dumpNameMatcherProfile, clearNameMatcherMemos, isRustNameInScope, isRustForeignImplCallable, isRustCallUnreachable, isRustTraitImplMember, isRustOtherTypesMethod, isRustPathCallReachable, rustChainedCallByName, matchRustUseBoundName, CASE_INSENSITIVE_LANGUAGES, isDartMemberRead, matchDartMemberRead, isDartChainLink, matchDartChainLink, isDartAnnotation, matchDartAnnotation, isStdMethodName, isGoUnknownQualified, isGoProjectLocalCall, GO_STDLIB_PACKAGES, isGoBareName, goTypePositionTarget, goDotImportedSupertype, GO_TYPE_KINDS, matchGoAssertedCall, matchGoBuiltinReceiverCall, matchGoIndexedCall, matchGoChainedCall, preferGoBuildTwin, isGoAssertedLocal, isGoLocallyBound, isPythonFromImportModule, pythonFunctionModuleAlias, pythonAttrRefResolves, matchPythonTypedLocalCall, isImportShadowedByJsBinding, isImportShadowedByPythonBinding, crossesWorkspaceRoot, isManualMockPath, isTestSuitePath, matchNewReceiverCall, newReceiverClass, NEW_RECEIVER_SHAPE, isGuessedRecordAccessor, matchKotlinReceiverChain } from './name-matcher';
 import { isPythonImportStatementModule } from './name-matcher';
+import { pythonImportedClassRefResolves } from './name-matcher';
 import { isJsThisCall } from './name-matcher';
 import { isVisibleCppMacro, clearCppMacroVisibility } from './cpp-macro-visibility';
 import { isCppConstructorRef, matchCppConstructor } from './cpp-constructor';
@@ -1636,9 +1637,9 @@ export class ReferenceResolver {
    * class-level `c: Client` in a class that only gains the base or import that
    * resolves `Client` in the touched file.
    */
-  pythonAttrRetryCandidates(touched: string[], ceiling: number = 2000): UnresolvedReference[] | null {
+  pythonAttrRetryCandidates(touched: string[], ceiling: number = 2000, importerClosure?: string[]): UnresolvedReference[] | null {
     const touchedSet = new Set(touched);
-    const closure = this.queries.getPythonImporterClosure(touched).filter((f) => !touchedSet.has(f));
+    const closure = importerClosure ?? this.queries.getPythonImporterClosure(touched).filter((f) => !touchedSet.has(f));
     // One answer per (calling symbol, name): the same call written twice in
     // one function resolves the same way, so it is asked — and counted — once.
     const keyOf = (ref: { fromNodeId: string; referenceName: string }) => `${ref.fromNodeId}\0${ref.referenceName}`;
@@ -1705,6 +1706,20 @@ export class ReferenceResolver {
       return calling.has(ref.filePath) && [...assignedCallees(ref.filePath, attr)].some((c) => defined.has(c));
     });
     return new Set(kept.map(keyOf)).size <= ceiling ? resolvable(load(kept)) : null;
+  }
+
+  /** Retry direct calls in importers when a Python class's body changes. */
+  pythonImportedClassRetryCandidates(closure: string[], ceiling: number): UnresolvedReference[] {
+    const ids = this.queries.getFailedPythonSimpleMethodRefIds(closure, ceiling);
+    if (!ids) return [];
+    const answers = new Map<string, boolean>();
+    return this.queries.getUnresolvedReferencesByIds(ids).filter((ref) => {
+      if (!ref.filePath || !ref.language) return false;
+      const key = `${ref.fromNodeId}\0${ref.referenceName}`;
+      let hit = answers.get(key);
+      if (hit === undefined) answers.set(key, (hit = pythonImportedClassRefResolves(ref as UnresolvedRef, this.context)));
+      return hit;
+    });
   }
 
   resolveOne(ref: UnresolvedRef): ResolvedRef | null {
