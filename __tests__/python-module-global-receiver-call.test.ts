@@ -46,6 +46,39 @@ const SVC = (body: string) =>
 
 describe('a Python call through a module-level instance (#2582)', () => {
   it.each([
+    ['module', '_private = _Private()\n\ndef use():\n    _private.delete(1)'],
+    ['local', 'def use():\n    private = _Private()\n    private.delete(1)'],
+  ])('resolves an inherited method on an underscore-prefixed class instance in %s scope', async (_scope, body) => {
+    const svc = `from base import GenericCRUDService\n\nclass _Private(GenericCRUDService):\n    pass\n\n${body}\n`;
+    const out = await calls({ 'base.py': BASE, 'other.py': OTHER, 'svc.py': svc }, 'use');
+    expect(out).toContain('GenericCRUDService::delete@base.py');
+    expect(out).not.toContain('Unrelated::delete@other.py');
+  });
+
+  it.each(['_make', '_Make'])('continues to resolve the result of a private factory %s', async (factory) => {
+    const svc = `from base import GenericCRUDService\n\ndef ${factory}():\n    return GenericCRUDService()\n\ndef use():\n    private = ${factory}()\n    private.delete(1)\n`;
+    expect(await calls({ 'base.py': BASE, 'other.py': OTHER, 'svc.py': svc }, 'use')).toContain('GenericCRUDService::delete@base.py');
+  });
+
+  it('uses the imported private class and supports more than one leading underscore', async () => {
+    const svc = 'from private import __Private\n\n_private = __Private()\n\ndef use():\n    _private.delete(1)\n';
+    const privateClass = 'from base import GenericCRUDService\n\nclass __Private(GenericCRUDService):\n    pass\n';
+    expect(await calls({ 'base.py': BASE, 'other.py': OTHER, 'private.py': privateClass, 'svc.py': svc }, 'use')).toContain('GenericCRUDService::delete@base.py');
+  });
+
+  it('resolves a lowercase private class when its declaration is known', async () => {
+    const svc = 'from base import GenericCRUDService\n\nclass _private(GenericCRUDService):\n    pass\n\ninstance = _private()\n\ndef use():\n    instance.delete(1)\n';
+    expect(await calls({ 'base.py': BASE, 'other.py': OTHER, 'svc.py': svc }, 'use')).toContain('GenericCRUDService::delete@base.py');
+  });
+
+  it('does not mistake an uppercase private factory for a same-named class', async () => {
+    const svc = 'from base import GenericCRUDService\nfrom other import Unrelated\n\nclass _Make(GenericCRUDService):\n    pass\n\ndef _Make():\n    return Unrelated()\n\ndef use():\n    value = _Make()\n    value.delete(1)\n';
+    const out = await calls({ 'base.py': BASE, 'other.py': OTHER, 'svc.py': svc }, 'use');
+    expect(out).toContain('Unrelated::delete@other.py');
+    expect(out).not.toContain('GenericCRUDService::delete@base.py');
+  });
+
+  it.each([
     ['an inherited method', 'def use(obj):\n    _svc.delete(obj)', ['GenericCRUDService::delete@base.py']],
     ['the class\'s own method', 'def use():\n    _svc.purge()', ['SceneService::purge@svc.py']],
   ])('reaches %s', async (_label, body, expected) => {
