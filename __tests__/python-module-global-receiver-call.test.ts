@@ -46,6 +46,50 @@ const SVC = (body: string) =>
 
 describe('a Python call through a module-level instance (#2582)', () => {
   it.each([
+    ['same file', 'class Store:\n    def get(self, key):\n        return key\n\nshared = Store()\n\ndef use():\n    shared.get(1)\n', {}],
+    ['imported class', 'from store import Store\n\nshared = Store()\n\ndef use():\n    shared.get(1)\n', { 'store.py': 'class Store:\n    def get(self, key):\n        return key\n' }],
+  ])('resolves a builtin-named method on a module-level instance: %s', async (_label, code, extra) => {
+    const out = await calls({ ...extra, 'svc.py': code }, 'use');
+    expect(out).toContain(`Store::get@${Object.keys(extra).length ? 'store.py' : 'svc.py'}`);
+  });
+
+  it('does not connect a builtin dictionary get to a project method', async () => {
+    const code = 'shared = {}\n\ndef use():\n    shared.get("x")\n';
+    const other = 'class Store:\n    def get(self, key):\n        return key\n';
+    expect(await calls({ 'svc.py': code, 'store.py': other }, 'use')).not.toContain('Store::get@store.py');
+  });
+
+  it('does not use a global instance when a parameter shadows it', async () => {
+    const code = 'class Store:\n    def get(self, key):\n        return key\n\nshared = Store()\n\ndef use(shared):\n    shared.get(1)\n';
+    expect(await calls({ 'svc.py': code }, 'use')).not.toContain('Store::get@svc.py');
+  });
+
+  it('does not use a global instance after an incompatible reassignment', async () => {
+    const code = 'class Store:\n    def get(self, key):\n        return key\n\nshared = Store()\nshared = {}\n\ndef use():\n    shared.get(1)\n';
+    expect(await calls({ 'svc.py': code }, 'use')).not.toContain('Store::get@svc.py');
+  });
+
+  it('updates a builtin-named global call when its imported class loses and regains the method', async () => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-3666-sync-'));
+    fs.writeFileSync(path.join(tempDir, 'svc.py'), 'from store import Store\n\nshared = Store()\n\ndef use():\n    shared.get(1)\n');
+    const storePath = path.join(tempDir, 'store.py');
+    const withGet = 'class Store:\n    def get(self, key):\n        return key\n';
+    fs.writeFileSync(storePath, withGet);
+    cg = await CodeGraph.init(tempDir, { index: true });
+    const targets = () => {
+      const use = cg!.getNodesByKind('function').find((n) => n.name === 'use')!;
+      return cg!.getOutgoingEdges(use.id).filter((e) => e.kind === 'calls').map((e) => cg!.getNode(e.target)?.qualifiedName);
+    };
+    expect(targets()).toContain('Store::get');
+    fs.writeFileSync(storePath, 'class Store:\n    def other(self):\n        pass\n');
+    await cg.sync();
+    expect(targets()).not.toContain('Store::get');
+    fs.writeFileSync(storePath, withGet);
+    await cg.sync();
+    expect(targets()).toContain('Store::get');
+  });
+
+  it.each([
     ['an inherited method', 'def use(obj):\n    _svc.delete(obj)', ['GenericCRUDService::delete@base.py']],
     ['the class\'s own method', 'def use():\n    _svc.purge()', ['SceneService::purge@svc.py']],
   ])('reaches %s', async (_label, body, expected) => {
