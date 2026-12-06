@@ -494,6 +494,8 @@ export interface ImportMapping {
   isDefault: boolean;
   /** Whether it's a namespace import (import * as X) */
   isNamespace: boolean;
+  /** Python `import a.b` without `as`, which binds its first package name. */
+  pythonUnaliasedDotted?: boolean;
   /** Resolved file path (if local) */
   resolvedPath?: string;
 }

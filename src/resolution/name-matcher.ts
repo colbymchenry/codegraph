@@ -1499,6 +1499,69 @@ function pythonGlobalBindings(name: string, filePath: string, context: Resolutio
   return pythonNameScan(context, `globals\0${filePath}\0${name}`, () => scanPythonGlobalBindings(name, filePath, context));
 }
 
+/** A dotted import exposes its root only while no other global binding competes. */
+export function pythonOnlyPackageRootBindings(name: string, filePath: string, context: ResolutionContext): boolean {
+  const safe = pythonNameScan(context, `package-roots\0${filePath}`, () => {
+    const roots = new Set(context.getImportMappings(filePath, 'python')
+      .filter((m) => m.pythonUnaliasedDotted).map((m) => m.source.split('.')[0]!));
+    const seen = new Set<string>();
+    const contested = new Set<string>();
+    const nodes = context.getNodesInFile(filePath);
+    for (const node of nodes) {
+      if (roots.has(node.name) && (node.kind === 'function' || node.kind === 'class') && !node.qualifiedName.includes('::')) contested.add(node.name);
+    }
+    const lines = pythonMemberLines(filePath, context);
+    // Namespace-dictionary access can rebind a root without writing its
+    // name as a normal assignment. Stay unresolved when it is present.
+    if (lines.some((line) => /\b(?:globals|vars)\s*\(|\bsys\.modules\s*\[/.test(line))) {
+      for (const root of roots) contested.add(root);
+    }
+    const statements = pythonStatementStarts(filePath, context);
+    const script = pythonMainBlockLines(filePath, context);
+    const visit = (indices: number[], allowed: Set<string>) => {
+      for (const i of indices) {
+        if (script.has(i)) continue;
+        let statement = lines[i]!;
+        if (statements[i]) for (let j = i + 1; j < lines.length && !statements[j]; j++) statement += '\n' + lines[j];
+        // A star import can bind any root, including one not written on this line.
+        if (/^\s*from\s+[\w.]+\s+import\s*\*/.test(statement)) {
+          for (const root of allowed) contested.add(root);
+          continue;
+        }
+        for (const word of new Set(statement.match(/[A-Za-z_]\w*/g) ?? [])) {
+          if (!allowed.has(word)) continue;
+          for (const binding of pythonLineBindings(lines, i, statements, word)) {
+            if (binding.kind === 'global') continue;
+            if (binding.kind === 'import' && binding.key === `${word}:*`) seen.add(word);
+            else contested.add(word);
+          }
+        }
+      }
+    };
+    visit(pythonOwnLines(null, filePath, context), roots);
+    // Global declarations let a function write a module root; scan each such
+    // function only for the roots it declares, as pythonGlobalBindings does.
+    const scopes = nodes.filter((n) => n.kind === 'class' || n.kind === 'function' || n.kind === 'method');
+    const globalScopes = new Map<Node, Set<string>>();
+    for (let i = 0; i < lines.length; i++) {
+      if (!/^\s*global\b/.test(lines[i]!)) continue;
+      let statement = lines[i]!;
+      if (statements[i]) for (let j = i + 1; j < lines.length && !statements[j]; j++) statement += '\n' + lines[j];
+      const declared = [...new Set(statement.match(/[A-Za-z_]\w*/g) ?? [])]
+        .filter((word) => roots.has(word) && pythonLineBindings(lines, i, statements, word).some((b) => b.kind === 'global'));
+      if (!declared.length) continue;
+      const scope = scopes.filter((n) => n.startLine <= i + 1 && n.endLine >= i + 1).sort((a, b) => b.startLine - a.startLine)[0];
+      if (!scope || scope.kind === 'class') continue;
+      const names = globalScopes.get(scope) ?? new Set<string>();
+      for (const word of declared) names.add(word);
+      globalScopes.set(scope, names);
+    }
+    for (const [scope, names] of globalScopes) visit(pythonOwnLines(scope, filePath, context), names);
+    return new Set([...seen].filter((root) => !contested.has(root)));
+  });
+  return safe.has(name);
+}
+
 function scanPythonGlobalBindings(name: string, filePath: string, context: ResolutionContext): PythonBinding[] {
   const lines = pythonMemberLines(filePath, context);
   const statements = pythonStatementStarts(filePath, context);
