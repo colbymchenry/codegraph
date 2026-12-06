@@ -102,6 +102,12 @@ const REAL_FILES = [
     url: 'https://raw.githubusercontent.com/rust-lang/rustfmt/2105c0021af8129eec928dae7590c6f32a99a852/tests/source/imports/imports_granularity_crate.rs',
     sha256: 'a50bbc8e126ef64b4e540c1b3394955ee984e0a87fed38fe633e24f892140e7d',
   },
+  {
+    project: 'real/urllib3-connectionpool-test',
+    why: '#3671: wrapped and nested with-target uses in connection pool tests',
+    url: 'https://raw.githubusercontent.com/urllib3/urllib3/90afd7d87cb348c16094cc24493971324be928a0/test/test_connectionpool.py',
+    sha256: 'd2ef67321b306142ba38075ef64ddd0629d2b692b749a16f33930b36eeaeade7',
+  },
 ];
 /** A project may take this many times what it took when its budget was set, and never under 5 s. */
 const BUDGET_TIMES = 5;
