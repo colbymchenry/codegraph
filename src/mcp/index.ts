@@ -126,6 +126,9 @@ function readOnlyFallback(root: string, holder: string): MCPEngine {
  * prove that a process owns the legacy writer slot.
  */
 function makeFallbackEngine(root: string): MCPEngine {
+  // A removed worktree has no writer to own; keep the session usable for
+  // calls that name another project without recreating the removed directory.
+  if (!fs.existsSync(root)) return new MCPEngine({ queryPool: true, queryPoolDefaultMax: DIRECT_QUERY_POOL_MAX });
   assertNoRebuild(root);
   let existing: ReturnType<typeof decodeLockInfo> = null;
   try {
@@ -780,6 +783,7 @@ export class MCPServer {
     const candidates = getDaemonSocketCandidates(root);
     const connectAnyCandidate = (deadline?: number) => connectAnyDaemonCandidate(candidates, deadline);
     const getDaemonSocket = async () => {
+      if (!fs.existsSync(root)) return null;
       // Fast path: a daemon may already be listening (on either candidate).
       const probe = await connectAnyCandidate();
       if (probe === 'version-mismatch') return null; // definitive — serve in-process, don't poll for 6s

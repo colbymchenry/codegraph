@@ -125,6 +125,16 @@ export function getCodeGraphDir(projectRoot: string): string {
   return path.join(projectRoot, codeGraphDirNameFor(projectRoot));
 }
 
+/** Create the data directory without recreating a removed project root. */
+export function ensureCodeGraphDirForLock(projectRoot: string): void {
+  const dir = getCodeGraphDir(projectRoot);
+  try {
+    fs.mkdirSync(dir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST' || !fs.statSync(dir).isDirectory()) throw err;
+  }
+}
+
 /**
  * Check if a project has been initialized with CodeGraph.
  *

@@ -20,6 +20,7 @@
 
 import * as fs from 'fs';
 import * as net from 'net';
+import * as path from 'path';
 import { findNearestCodeGraphRoot } from '../directory';
 import { HOST_PPID_ENV } from '../extraction/wasm-runtime-flags';
 import { DaemonClientHello, DaemonHello, MAX_HELLO_LINE_BYTES } from './daemon';
@@ -360,7 +361,10 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
     if (!engine && shuttingDown) throw new Error('codegraph is shutting down');
     if (!engine) {
       engine = deps.makeEngine();
-      engineReady = engine.ensureInitialized(deps.root).catch(() => { /* degraded */ });
+      // Do not resolve upward from a deleted worktree into an indexed parent.
+      engineReady = fs.existsSync(deps.root)
+        ? engine.ensureInitialized(deps.root).catch(() => { /* degraded */ })
+        : Promise.resolve();
     }
     const current = engine;
     await engineReady;
@@ -397,6 +401,17 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
       if (!args) {
         writeClient({ jsonrpc: '2.0', id, error: { code: ErrorCodes.InvalidParams, message: TOOL_ARGUMENTS_NOT_OBJECT } });
         return;
+      }
+      if (!fs.existsSync(deps.root)) {
+        const target = typeof args.projectPath === 'string' ? args.projectPath : '';
+        const relative = target ? path.relative(deps.root, path.resolve(deps.root, target)) : '';
+        if (!target || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative))) {
+          writeClient({ jsonrpc: '2.0', id, result: {
+            isError: true,
+            content: [{ type: 'text', text: `Project root no longer exists: ${deps.root}. Pass projectPath to query another project.` }],
+          } });
+          return;
+        }
       }
       try {
         const local = await ensureEngine();

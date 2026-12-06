@@ -41,6 +41,7 @@
  */
 
 import * as fs from 'fs';
+import { ensureCodeGraphDirForLock } from '../directory';
 import * as net from 'net';
 import * as path from 'path';
 import { MCPEngine } from './engine';
@@ -858,7 +859,7 @@ export function tryAcquireDaemonLock(projectRoot: string): AcquireResult {
   const pidPath = getDaemonPidPath(projectRoot);
   // Make sure the .codegraph/ directory exists — the daemon may be the first
   // thing to touch it on a fresh-clone-but-already-initialized checkout.
-  fs.mkdirSync(path.dirname(pidPath), { recursive: true });
+  ensureCodeGraphDirForLock(projectRoot);
 
   const info: DaemonLockInfo = {
     pid: process.pid,

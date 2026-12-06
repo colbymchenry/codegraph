@@ -15,7 +15,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { getCodeGraphDir } from '../directory';
+import { ensureCodeGraphDirForLock, getCodeGraphDir } from '../directory';
 /** Signal-0 liveness (EPERM ⇒ alive). Local copy to avoid a daemon↔writer cycle. */
 function isProcessAlive(pid: number): boolean {
   try {
@@ -79,7 +79,7 @@ export function tryAcquireWriterLock(
   lockName: 'writer.pid' | 'rebuild.pid' = 'writer.pid',
 ): WriterAcquireResult {
   const pidPath = getWriterPidPath(projectRoot, lockName);
-  fs.mkdirSync(path.dirname(pidPath), { recursive: true });
+  ensureCodeGraphDirForLock(path.dirname(path.dirname(pidPath)));
 
   const info: WriterLockInfo = {
     pid: process.pid,
