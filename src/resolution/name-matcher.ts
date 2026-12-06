@@ -494,6 +494,9 @@ function pythonPatternTypeHolds(match: string, raw: string, ref: UnresolvedRef, 
   const withItem = /(?:^|[\s;:\0])(async\s+)?with\s[\s\S]*\sas\s+\w+$/.exec(match);
   const throughModule = /^[a-z_]\w*\./.test(raw);
   if (!withItem && !throughModule) return true;
+  if (withItem && (pythonBindsLocally(raw.split('.')[0]!, ref, context, false) ||
+    pythonGlobalBindings(raw.split('.')[0]!, ref.filePath, context).some(b => b.kind !== 'import') ||
+    pythonDynamicGlobalWrite(raw.split('.')[0]!, ref.filePath, context))) return false;
   const cls = pythonRefClass(raw, ref, context);
   if (!cls) return false;
   if (!withItem) return true;
@@ -502,13 +505,14 @@ function pythonPatternTypeHolds(match: string, raw: string, ref: UnresolvedRef, 
 }
 
 /** A Python class's own method of that name, or else the nearest project base's. */
-function pythonClassMethod(cls: Node, name: string, ref: UnresolvedRef, context: ResolutionContext): Node | null {
+function pythonClassMethod(cls: Node, name: string, ref: UnresolvedRef, context: ResolutionContext, read?: Set<string>): Node | null {
   const queue: Node[] = [cls];
   const seen = new Set<string>();
   while (queue.length > 0 && seen.size < 16) {
     const c = queue.shift()!;
     if (seen.has(c.id)) continue;
     seen.add(c.id);
+    read?.add(c.filePath);
     const own = context.getNodesByQualifiedName(`${c.qualifiedName}::${name}`).find(n => n.kind === 'method' && n.filePath === c.filePath);
     if (own) return own;
     queue.push(...pythonBases(c, ref, context));
@@ -728,13 +732,32 @@ function pythonOwnLines(scope: Node | null, filePath: string, context: Resolutio
   return pythonNameScan(context, `ownlines\0${filePath}\0${scope?.id ?? ''}`, () => pythonOwnLinesUncached(scope, filePath, context));
 }
 
+/** Scope declarations in a line range, using one sorted index per file. */
+function pythonNodesInRange(filePath: string, from: number, to: number, context: ResolutionContext): Node[] {
+  const nodes = pythonNameScan(context, `scope-nodes\0${filePath}`, () => context.getNodesInFile(filePath)
+    .filter(n => n.kind === 'function' || n.kind === 'method' || n.kind === 'class')
+    .sort((a, b) => a.startLine - b.startLine));
+  let lo = 0;
+  let hi = nodes.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (nodes[mid]!.startLine < from) lo = mid + 1;
+    else hi = mid;
+  }
+  const result: Node[] = [];
+  for (let i = lo; i < nodes.length && nodes[i]!.startLine <= to; i++) {
+    if (nodes[i]!.endLine <= to) result.push(nodes[i]!);
+  }
+  return result;
+}
+
 function pythonOwnLinesUncached(scope: Node | null, filePath: string, context: ResolutionContext): number[] {
   const count = pythonMemberLines(filePath, context).length;
   const from = scope ? scope.startLine : 1;
   const to = scope ? Math.min(scope.endLine, count) : count;
   const nested = new Uint8Array(to - from + 1);
-  for (const n of context.getNodesInFile(filePath)) {
-    if ((n.kind !== 'function' && n.kind !== 'method' && n.kind !== 'class') || n.id === scope?.id) continue;
+  for (const n of pythonNodesInRange(filePath, from, to, context)) {
+    if (n.id === scope?.id) continue;
     if (n.startLine < from || n.endLine > to || (scope && n.startLine <= scope.startLine)) continue;
     nested.fill(1, n.startLine - from, n.endLine - from + 1);
   }
@@ -1496,6 +1519,21 @@ function scanPythonImportKeys(name: string, filePath: string, context: Resolutio
 
 /** Every binding of module global `name` in `filePath`: at module scope, and in each function that declares it `global`. */
 function pythonGlobalBindings(name: string, filePath: string, context: ResolutionContext): PythonBinding[] {
+  // Most names used in a function never occur at module scope. Index those
+  // words once, so thousands of different manager names do not each rescan
+  // the whole file. A star import or global declaration requires the full scan.
+  const possible = pythonNameScan(context, `global-binding-words\0${filePath}`, () => {
+    const lines = pythonMemberLines(filePath, context);
+    if (lines.some(line => /^\s*global\b/.test(line))) return null;
+    const words = new Set<string>();
+    for (const i of pythonOwnLines(null, filePath, context)) {
+      const line = lines[i]!;
+      if (line.includes('*')) return null;
+      for (const word of line.matchAll(/[A-Za-z_]\w*/g)) words.add(word[0]);
+    }
+    return words;
+  });
+  if (possible && !possible.has(name)) return [];
   return pythonNameScan(context, `globals\0${filePath}\0${name}`, () => scanPythonGlobalBindings(name, filePath, context));
 }
 
@@ -1754,6 +1792,8 @@ function pythonWriteCandidates(name: string, context: ResolutionContext): string
  */
 function pythonDynamicGlobalWrite(name: string, filePath: string, context: ResolutionContext): boolean {
   const lines = pythonMemberLines(filePath, context);
+  if (!pythonNameScan(context, `dynamic-global-syntax\0${filePath}`, () =>
+    lines.some(line => /\b(?:globals|vars|sys)\b/.test(line)))) return false;
   const statements = pythonStatementStarts(filePath, context);
   const script = pythonMainBlockLines(filePath, context);
   // `vars()` is the module dict only at module scope; inside a function it is the locals.
@@ -34944,7 +34984,7 @@ const PY_LOCAL_CLASS_MEMO = new WeakMap<ResolutionContext, Map<string, { answer:
  * A loop or comprehension target holds an element of an iterable whose
  * elements are written out or whose annotation names them (`list[T]`, a
  * callee's `-> list[T]`), and a `with` target what a `contextmanager`
- * generator yields (pythonTargetClass, #3446, #3445).
+ * generator yields or a proven self-returning manager gives (pythonTargetClass).
  *
  * Anything else that binds the name leaves its type unknown (null): a
  * parameter without an annotation, a loop or `with` target bound from
@@ -35101,7 +35141,8 @@ function pythonTargetClass(
   // Kept per def and source: a long body that binds many targets from one
   // iterable or manager reads it once. Every binding line of the def reads
   // the same scopes around it, so where it sits changes nothing.
-  const source = from.kind === 'loop' ? `loop\0${from.iterable}` : `with\0${from.index ?? ''}\0${from.manager}`;
+  const asyncWith = /^\s*async\s+with\b/.test(pythonMemberLines(scope.filePath, context)[at.line - 1] ?? '');
+  const source = from.kind === 'loop' ? `loop\0${from.iterable}` : `with\0${asyncWith}\0${from.index ?? ''}\0${from.manager}`;
   const hit = pythonNameScan(context, `target\0${scope.id}\0${source}`, () => {
     const own = new Set<string>();
     const answer = from.kind === 'loop'
@@ -35394,9 +35435,9 @@ function pythonAnnotationClass(raw: string, fromFile: string, context: Resolutio
  * library's `contextmanager` wraps yields. Its `-> Iterator[T]` annotation
  * decides when it has one (`Iterator[tuple[A, B]]` for a tuple target); else
  * every `yield` of its body, which must agree, each a value that says what it
- * makes or a local of the generator that does. Any other manager is unknown:
- * a class's `__enter__` returns what it likes, and a function from outside
- * the project may hand back a value of the project's (`closing(thing)`).
+ * makes or a local of the generator that does. For an ordinary project manager,
+ * use its class only when its `__enter__` or `__aenter__` is known to return
+ * self; other managers remain unknown.
  */
 function pythonManagedClass(
   manager: string,
@@ -35408,7 +35449,25 @@ function pythonManagedClass(
 ): PythonTypeAnswer {
   const fn = pythonCalledDef(manager, scope, at, context, read)?.fn;
   const lines = fn ? pythonLines(context, fn.filePath) : null;
-  if (!fn || !lines) return null;
+  if (!fn || !lines || pythonDecoratorsOf(fn, context).length === 0) {
+    if (index !== null || pythonValueCallees(manager).some(c => {
+      const head = c.split('.')[0]!;
+      return pythonBindsLocally(head, at, context, false) || pythonGlobalBindings(head, scope.filePath, context).some(b => b.kind !== 'import') ||
+        pythonDynamicGlobalWrite(head, scope.filePath, context);
+    })) return null;
+    const evidence = pythonValueEvidence(manager, null);
+    // An annotation is a base type, not the exact runtime class: a factory
+    // can return a subclass whose __enter__ returns a different value.
+    const cls = fn ? pythonExactManagerFactory(fn, context, read, at) :
+      evidence && pythonEvidenceClass(evidence, scope.filePath, context, read, 0, null);
+    if (!cls || cls === 'runtime') return null;
+    const asyncWith = /^\s*async\s+with\b/.test(pythonMemberLines(scope.filePath, context)[at.line - 1] ?? '');
+    const enter = pythonClassMethod(cls, asyncWith ? '__aenter__' : '__enter__', at, context, read);
+    if (!enter || pythonDecoratorsOf(enter, context).length > 0 || !pythonReturnsOnlySelf(enter, context)) return null;
+    read.add(cls.filePath);
+    read.add(enter.filePath);
+    return cls;
+  }
   // Its one decorator is `contextmanager`, the name its file imports from
   // outside the project (contextlib's), not a project function called that.
   const decorators = pythonDecoratorsOf(fn, context);
@@ -35425,6 +35484,39 @@ function pythonManagedClass(
   });
   for (const f of hit.read) read.add(f);
   return hit.answer;
+}
+
+/** A plain factory's direct, unambiguous constructor returns, ignoring annotations. */
+function pythonExactManagerFactory(fn: Node, context: ResolutionContext, read: Set<string>, at: UnresolvedRef): Node | null {
+  if (fn.kind !== 'function') return null;
+  const lines = pythonLines(context, fn.filePath);
+  if (!lines) return null;
+  const nested = pythonNodesInRange(fn.filePath, fn.startLine, fn.endLine, context).filter(n => n.id !== fn.id &&
+    n.startLine > fn.startLine && n.endLine <= fn.endLine &&
+    (n.kind === 'class' || n.kind === 'function' || n.kind === 'method'));
+  const answers: Node[] = [];
+  for (let ln = fn.startLine; ln <= fn.endLine; ln++) {
+    if (nested.some(n => ln >= n.startLine && ln <= n.endLine)) continue;
+    const text = lines[ln - 1] ?? '';
+    const code = pythonBlankStrings(text);
+    if (/\byield\b/.test(code)) return null;
+    const ret = /(?:^|[:;]\s*)\s*return\b\s*/.exec(code);
+    if (!ret) continue;
+    const joined = pythonJoinedValue(lines, ln, text.slice(ret.index + ret[0].length), fn.endLine);
+    ln = joined.end;
+    const name = pythonConstructorCall(joined.text.trim());
+    if (!name) return null;
+    const head = name.split('.')[0]!;
+    const where = { ...at, filePath: fn.filePath, line: ln };
+    if (pythonBindsLocally(head, where, context, false) ||
+      pythonGlobalBindings(head, fn.filePath, context).some(b => b.kind !== 'import') ||
+      pythonDynamicGlobalWrite(head, fn.filePath, context)) return null;
+    const cls = pythonRefClass(name, where, context);
+    if (!cls) return null;
+    read.add(cls.filePath);
+    answers.push(cls);
+  }
+  return answers.length > 0 && answers.every(cls => cls.id === answers[0]!.id) ? answers[0]! : null;
 }
 
 /** pythonManagedClass, once the generator `fn` is known: what it yields, whole or at `index`. */
