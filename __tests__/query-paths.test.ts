@@ -11,7 +11,7 @@
  * query. Resolution IS the detector — slash-bearing non-paths stay untouched.
  */
 import { describe, it, expect } from 'vitest';
-import { extractQueryPaths, queryMightContainPaths } from '../src/search/query-paths';
+import { extractQueryPaths, formatUnresolvedPathSpans, queryMightContainPaths } from '../src/search/query-paths';
 
 const INDEX = [
   'src/routes/m/projects/[id]/runs/[runId]/+page.svelte',
@@ -116,6 +116,20 @@ describe('extractQueryPaths — resolution and stripping', () => {
     expect(out.strippedQuery).toBe('why do all files flash');
   });
 
+  it('lists the files an over-ambiguous basename matched, sorted (#3451)', () => {
+    // The caller (explore) passes `symbolFiles`, which makes the resolver collect every match.
+    const out = extractQueryPaths('why do all +page.svelte files flash', INDEX, { symbolFiles: () => [] });
+    expect(out.unresolvedPathSpans).toEqual(['+page.svelte']);
+    expect(out.ambiguousPathMatches).toEqual([
+      { span: '+page.svelte', files: INDEX.filter((f) => f.endsWith('/+page.svelte')).sort() },
+    ]);
+  });
+
+  it('reports no candidates for a span that matched nothing', () => {
+    const out = extractQueryPaths('crash in src/routes/gone/missing-page.svelte on load', INDEX, { symbolFiles: () => [] });
+    expect(out.ambiguousPathMatches).toEqual([]);
+  });
+
   it('strips and reports a clearly-path-shaped span that matches nothing', () => {
     const out = extractQueryPaths('crash in src/routes/gone/missing-page.svelte on load', INDEX);
     expect(out.pinnedFiles).toEqual([]);
@@ -151,7 +165,7 @@ describe('extractQueryPaths — resolution and stripping', () => {
   it('passes through untouched when nothing resolves', () => {
     const q = 'plain prose question about scrolling';
     const out = extractQueryPaths(q, INDEX);
-    expect(out).toEqual({ strippedQuery: q, pinnedFiles: [], unresolvedPathSpans: [], lineAnchors: [], setAsideMatches: [] });
+    expect(out).toEqual({ strippedQuery: q, pinnedFiles: [], unresolvedPathSpans: [], lineAnchors: [], setAsideMatches: [], ambiguousPathMatches: [] });
   });
 });
 
@@ -191,13 +205,13 @@ describe('extractQueryPaths — extension-less kebab basenames', () => {
   it('leaves kebab prose that names no indexed file untouched — and unreported', () => {
     const q = 'how does cross-call dedup make explore non-blocking';
     const out = extractQueryPaths(q, INDEX);
-    expect(out).toEqual({ strippedQuery: q, pinnedFiles: [], unresolvedPathSpans: [], lineAnchors: [], setAsideMatches: [] });
+    expect(out).toEqual({ strippedQuery: q, pinnedFiles: [], unresolvedPathSpans: [], lineAnchors: [], setAsideMatches: [], ambiguousPathMatches: [] });
   });
 
   it('leaves a stem shared by too many files alone — one hot name must not pin half the repo', () => {
     const q = 'refactor the user-profile rendering';
     const out = extractQueryPaths(q, INDEX);
-    expect(out).toEqual({ strippedQuery: q, pinnedFiles: [], unresolvedPathSpans: [], lineAnchors: [], setAsideMatches: [] });
+    expect(out).toEqual({ strippedQuery: q, pinnedFiles: [], unresolvedPathSpans: [], lineAnchors: [], setAsideMatches: [], ambiguousPathMatches: [] });
   });
 
   it('pins all files sharing a stem when within the ambiguity budget', () => {
@@ -500,5 +514,23 @@ describe('extractQueryPaths — same-named files, narrowed by named symbols', ()
     const out = extractQueryPaths('chat-manager.ts ChatManager', SHARED, { symbolFiles: l.symbolFiles });
     expect(out.pinnedFiles).toEqual(['src/lib/chat-manager.ts']);
     expect(l.asked).toEqual([]);
+  });
+});
+
+describe('formatUnresolvedPathSpans (#3451)', () => {
+  it('keeps a bare name when the span matched no files', () => {
+    expect(formatUnresolvedPathSpans(['gone.ts'])).toBe('`gone.ts`');
+    expect(formatUnresolvedPathSpans(['gone.ts'], [{ span: 'other.ts', files: ['a/other.ts', 'b/other.ts'] }])).toBe('`gone.ts`');
+  });
+
+  it('lists the candidates of an ambiguous span', () => {
+    expect(formatUnresolvedPathSpans(['cli.ts'], [{ span: 'cli.ts', files: ['a/cli.ts', 'b/cli.ts'] }]))
+      .toBe('`cli.ts` (2 files: a/cli.ts, b/cli.ts)');
+  });
+
+  it('caps the list at five and counts the rest', () => {
+    const files = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map((d) => `${d}/cli.ts`);
+    expect(formatUnresolvedPathSpans(['cli.ts', 'gone.ts'], [{ span: 'cli.ts', files }]))
+      .toBe('`cli.ts` (7 files: a/cli.ts, b/cli.ts, c/cli.ts, d/cli.ts, e/cli.ts, and 2 more), `gone.ts`');
   });
 });

@@ -41,7 +41,9 @@ import { groupDefinitions, isQualifiedSymbol, lastQualifierPart, matchesSymbol, 
 import { goPackageReaderFor } from '../graph/go-package';
 import {
   extractQueryPaths,
+  formatUnresolvedPathSpans,
   queryMightContainPaths,
+  type QueryAmbiguousMatch,
   type QueryLineAnchor,
   type QuerySetAsideMatch,
 } from '../search/query-paths';
@@ -4773,6 +4775,7 @@ export class ToolHandler {
     // `+page.svelte`), starving the very files the agent asked for.
     let pinnedFiles: string[] = [];
     let unresolvedPathSpans: string[] = [];
+    let ambiguousPathMatches: QueryAmbiguousMatch[] = [];
     let lineAnchors: QueryLineAnchor[] = [];
     let setAsideMatches: QuerySetAsideMatch[] = [];
     let matchQuery = query;
@@ -4790,6 +4793,7 @@ export class ToolHandler {
         if (extraction.pinnedFiles.length > 0 || extraction.unresolvedPathSpans.length > 0) {
           pinnedFiles = extraction.pinnedFiles;
           unresolvedPathSpans = extraction.unresolvedPathSpans;
+          ambiguousPathMatches = extraction.ambiguousPathMatches;
           lineAnchors = extraction.lineAnchors;
           setAsideMatches = extraction.setAsideMatches;
           matchQuery = normalizeQuerySpelling(extraction.strippedQuery);
@@ -5014,7 +5018,7 @@ export class ToolHandler {
     if (subgraph.nodes.size === 0) {
       diag?.finishEmpty('no relevant code found — empty subgraph');
       const missNote = unresolvedPathSpans.length > 0
-        ? ` (no indexed file uniquely matches ${unresolvedPathSpans.map((s) => `\`${s}\``).join(', ')})`
+        ? ` (no indexed file uniquely matches ${formatUnresolvedPathSpans(unresolvedPathSpans, ambiguousPathMatches)})`
         : '';
       let explanation = '\n\nExplore matches symbol/file names and indexed code words lexically, not by meaning.';
       if (indexedNodeCount === 0) {
@@ -6139,7 +6143,7 @@ export class ToolHandler {
     const summaryReserve = `Found ${plural(subgraph.nodes.size, 'symbol')} across ${plural(fileGroups.size, 'file')}.`.length
       + (pinnedFiles.length > 0 ? ` ${plural(pinnedFiles.length, 'file')} pinned from the query.`.length : 0)
       + (unresolvedPathSpans.length > 0
-        ? ` No indexed file uniquely matches ${unresolvedPathSpans.map((sp) => `\`${sp}\``).join(', ')}.`.length
+        ? ` No indexed file uniquely matches ${formatUnresolvedPathSpans(unresolvedPathSpans, ambiguousPathMatches)}.`.length
         : 0)
       + setAsideNote.length;
     const epilogueFloor = Math.max(
@@ -8491,7 +8495,7 @@ export class ToolHandler {
       summaryLine += ` ${pinnedShown} file${pinnedShown === 1 ? '' : 's'} pinned from the query.`;
     }
     if (unresolvedPathSpans.length > 0) {
-      summaryLine += ` No indexed file uniquely matches ${unresolvedPathSpans.map((s) => `\`${s}\``).join(', ')}.`;
+      summaryLine += ` No indexed file uniquely matches ${formatUnresolvedPathSpans(unresolvedPathSpans, ambiguousPathMatches)}.`;
     }
     summaryLine += setAsideNote;
     finalText = finalText.replace(SUMMARY_SENTINEL, summaryLine);
