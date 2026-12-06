@@ -1555,7 +1555,7 @@ function pythonOwnGlobalWrites(global: Node, context: ResolutionContext): Array<
     const writes: Array<{ type: string; file: string }> = [];
     for (const b of pythonGlobalBindings(global.name, file, context)) {
       if (b.kind !== 'assign') return null;
-      const constructor = b.value && b.value !== 'None' ? pythonConstructorCall(b.value) : null;
+      const constructor = b.value && b.value !== 'None' ? pythonConstructorCall(b.value, file, context) : null;
       if (b.type) {
         // `conn: Base = make()` trusts the annotation; `conn: A = B()` contradicts it.
         if (constructor && constructor.split('.').pop() !== b.type.split('.').pop()) return null;
@@ -1702,7 +1702,7 @@ function pythonExternalWrites(global: Node, context: ResolutionContext): { write
         const single = assignment && assignment.targets.length === 1 && !assignment.augmented && exact.test(assignment.targets[0]!.trim());
         const value = single ? assignment!.value.trim() : '';
         if (value === 'None') continue;
-        const constructor = value ? pythonConstructorCall(value) : null;
+        const constructor = value ? pythonConstructorCall(value, file, context) : null;
         if (!constructor) { out.unknown = true; return out; }
         out.writes.push({ type: constructor, file });
       }
@@ -1853,7 +1853,7 @@ function pythonGlobalMembers(global: Node, member: string, ref: UnresolvedRef, c
 }
 
 /** `Cls(...)` / `pkg.mod.Cls(...)` as the WHOLE (possibly multi-line) value; else null (`Cls() if x else y`). */
-function pythonConstructorCall(text: string): string | null {
+function pythonConstructorCall(text: string, file: string, context: ResolutionContext): string | null {
   // `(Cls())` is the same value; peel parentheses that wrap the whole expression.
   for (let wrapped = text.trim(); wrapped.startsWith('('); ) {
     let depth = 0;
@@ -1865,8 +1865,11 @@ function pythonConstructorCall(text: string): string | null {
     if (close !== wrapped.length - 1) break;
     text = wrapped = wrapped.slice(1, -1).trim();
   }
-  const callee = text.match(/^((?:[A-Za-z_]\w*\.)*[A-Z]\w*)\s*\(/);
+  const callee = text.match(/^((?:[A-Za-z_]\w*\.)*(?:[A-Z]\w*|_+\w*))\s*\(/);
   if (!callee) return null;
+  const name = callee[1]!;
+  if (name.split('.').pop()!.startsWith('_') &&
+      (!pythonClassNamed(name, file, context) || pythonClassNamed(name, file, context, 'function'))) return null;
   let depth = 0;
   let quote = '';
   for (let i = callee[0].length - 1; i < text.length; i++) {
@@ -34468,6 +34471,10 @@ function pythonEvidenceClass(
       (!ev.classLevel && isPythonOutsideModuleName(ev.type.split('.')[0]!, fromFile, context) ? 'runtime' : null);
   }
   if (ev.factory === 'cls') return ev.awaited ? null : clsIs;
+  if (!ev.awaited && ev.factory.split('.').pop()!.startsWith('_')) {
+    const cls = pythonClassNamed(ev.factory, fromFile, context);
+    if (cls && !pythonClassNamed(ev.factory, fromFile, context, 'function')) return cls;
+  }
   return pythonFactoryType(ev.factory, ev.awaited, fromFile, context, read, depth);
 }
 
@@ -35007,7 +35014,7 @@ function pythonLocalClassUncached(
     let ev: PythonAttrEvidence;
     if (b.type) {
       // `reg: Base = make()` trusts the annotation; `reg: A = B()` contradicts it.
-      const constructor = b.value && b.value !== 'None' ? pythonConstructorCall(b.value) : null;
+      const constructor = b.value && b.value !== 'None' ? pythonConstructorCall(b.value, filePath, context) : null;
       if (constructor && constructor.split('.').pop() !== b.type.split('.').pop()) return null;
       ev = pythonAnnotationEvidence(b.type);
     } else if (b.value === 'None') {
