@@ -14,6 +14,13 @@ import { NodeKind } from '../types';
  *
  * Uses a 32-character (128-bit) hash to avoid collisions when indexing
  * large codebases with many files containing similar symbols.
+ *
+ * The id begins with the node's kind, and the kind of a node is never
+ * changed after its id is made. A walk leaves unread the edges to the kinds
+ * it does not keep by that (QueryBuilder.getOutgoingEdgesToKinds), and
+ * `__tests__/node-id-kind.test.ts` holds every extractor to it. A bridge
+ * that makes an id of its own (`expo-module:…`) must not begin it with a
+ * kind's name unless the node is of that kind: the same test holds it to that.
  */
 export function generateNodeId(
   filePath: string,
@@ -27,6 +34,33 @@ export function generateNodeId(
     .digest('hex')
     .substring(0, 32);
   return `${kind}:${hash}`;
+}
+
+/**
+ * The first `units` characters of `text`, as `text.slice(0, units)` gives
+ * them, except that the cut never leaves half of a surrogate pair. Half of one
+ * is no character: the index stores a replacement mark for it, and the kernel
+ * (textutil.rs slice_utf16), which cannot hold a half, stops before the pair.
+ * Every length-limited piece of source text a node keeps is cut with this, so
+ * both extractors keep the same text.
+ */
+export function sliceUnits(text: string, units: number): string {
+  if (text.length <= units) return text;
+  const last = text.charCodeAt(units - 1);
+  return text.slice(0, last >= 0xd800 && last <= 0xdbff ? units - 1 : units);
+}
+
+/** As much of an initializer as its declaration's signature shows. */
+export const INIT_SIGNATURE_CHARS = 100;
+
+/**
+ * A declaration's signature from its initializer: `= ` and the first hundred
+ * characters, then `...` when the initializer is that long (the kernel's
+ * init_signature). Undefined for no text.
+ */
+export function initSignature(text: string | undefined): string | undefined {
+  if (!text) return undefined;
+  return `= ${sliceUnits(text, INIT_SIGNATURE_CHARS)}${text.length >= INIT_SIGNATURE_CHARS ? '...' : ''}`;
 }
 
 /** Per-extraction identities: preserve legacy IDs unless distinct source positions collide. */
@@ -43,6 +77,40 @@ export class NodeIdAllocator {
     // Columns are zero-based UTF-16 code units in both wasm and the kernel.
     // Revisiting the same declaration must still produce the same identity.
     return firstColumn === column ? id : `${id}:${column}`;
+  }
+}
+
+/**
+ * A node's children, one after another.
+ *
+ * `node.child(i)` reads the children before the i-th to reach it when they
+ * are a flat run, as some thousand comment lines under one parent are, so a
+ * loop over them by index takes the square of their number: a megabyte of
+ * comment lines under a VB.NET module, four seconds. A cursor steps from
+ * each child to the next. Leaving the loop early releases the cursor.
+ */
+export function* childrenOf(node: SyntaxNode): Generator<SyntaxNode, void, undefined> {
+  const cursor = node.walk();
+  try {
+    if (!cursor.gotoFirstChild()) return;
+    do {
+      yield cursor.currentNode;
+    } while (cursor.gotoNextSibling());
+  } finally {
+    cursor.delete();
+  }
+}
+
+/** A node's named children, one after another (see childrenOf). */
+export function* namedChildrenOf(node: SyntaxNode): Generator<SyntaxNode, void, undefined> {
+  const cursor = node.walk();
+  try {
+    if (!cursor.gotoFirstChild()) return;
+    do {
+      if (cursor.nodeIsNamed) yield cursor.currentNode;
+    } while (cursor.gotoNextSibling());
+  } finally {
+    cursor.delete();
   }
 }
 

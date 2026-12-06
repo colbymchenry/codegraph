@@ -115,6 +115,130 @@ describe('writer lock (#1740)', () => {
     expect(readWriterLock(root)).toEqual({ ...before, ready: true });
   });
 
+  /** Entries of the project's `.codegraph/` that are temporary files. */
+  function tempFiles(root: string): string[] {
+    return fs.readdirSync(path.dirname(getWriterPidPath(root))).filter((name) => name.endsWith('.tmp'));
+  }
+
+  it('does not throw when the publish cannot be written, and publishes on a later call once it can', () => {
+    const root = makeProject();
+    expect(tryAcquireWriterLock(root, 'direct').kind).toBe('acquired');
+    const before = readWriterLock(root);
+    // A directory where the publish writes its temporary file fails on every
+    // platform (the name is markWriterReady's own).
+    const obstacle = `${getWriterPidPath(root)}.${process.pid}.ready.tmp`;
+    fs.mkdirSync(obstacle);
+    fs.writeFileSync(path.join(obstacle, 'keep'), 'x');
+
+    let published: unknown;
+    expect(() => { published = markWriterReady(root); }).not.toThrow();
+    expect(published).toBe(false);
+    expect(readWriterLock(root)).toEqual(before);
+
+    fs.rmSync(obstacle, { recursive: true, force: true });
+    expect(markWriterReady(root)).toBe(true);
+    expect(readWriterLock(root)).toEqual({ ...before, ready: true });
+    expect(tempFiles(root)).toEqual([]);
+  });
+
+  it('reports a record that is not its own as not published, and leaves it alone', () => {
+    const root = makeProject();
+    holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    if (!holder.pid) throw new Error('Failed to spawn writer-lock holder');
+    const foreign = JSON.stringify({ pid: holder.pid, mode: 'direct', startedAt: 1, ready: false }) + '\n';
+    fs.writeFileSync(getWriterPidPath(root), foreign);
+    expect(markWriterReady(root)).toBe(false);
+    expect(fs.readFileSync(getWriterPidPath(root), 'utf8')).toBe(foreign);
+    expect(tempFiles(root)).toEqual([]);
+  });
+
+  /**
+   * Another process with `writer.pid` open to read it, as anything waiting for
+   * this server's catch-up has it every 25 ms. Windows refuses a rename onto a
+   * file another process has open. Resolves once the process has the file
+   * open, with the time it opened it; it closes the file `holdMs` after that
+   * and exits.
+   */
+  async function readerHolding(file: string, holdMs: number): Promise<{ child: ChildProcess; openedAt: number; gone: Promise<void> }> {
+    const script = [
+      "const fs = require('fs');",
+      "const fd = fs.openSync(process.argv[1], 'r');",
+      'const openedAt = Date.now();',
+      "process.stdout.write('holding ' + openedAt + '\\n');",
+      'setTimeout(() => fs.closeSync(fd), Number(process.argv[2]));',
+    ].join('\n');
+    const child = spawn(process.execPath, ['-e', script, file, String(holdMs)], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const gone = new Promise<void>((resolve) => child.on('exit', () => resolve()));
+    const openedAt = await new Promise<number>((resolve, reject) => {
+      let said = '';
+      let errors = '';
+      child.stdout!.on('data', (chunk) => {
+        said += chunk;
+        const m = /holding (\d+)\n/.exec(said);
+        if (m) resolve(Number(m[1]));
+      });
+      child.stderr!.on('data', (chunk) => { errors += chunk; });
+      child.on('exit', (code) => reject(new Error(`the reader exited (${code}) before it held writer.pid: ${errors}`)));
+    });
+    return { child, openedAt, gone };
+  }
+
+  it.runIf(process.platform === 'win32')(
+    'on Windows, publishes once another process that has writer.pid open closes it within the retries',
+    async () => {
+      const root = makeProject();
+      expect(tryAcquireWriterLock(root, 'direct').kind).toBe('acquired');
+      const before = readWriterLock(root);
+      // Well inside the retries' 175 ms at the least, so a reader's timer that
+      // fires late on a loaded machine still closes the file before they end.
+      const holdMs = 40;
+      const { child, openedAt, gone } = await readerHolding(getWriterPidPath(root), holdMs);
+      try {
+        const published = markWriterReady(root);
+        const doneAt = Date.now();
+        expect(published).toBe(true);
+        expect(readWriterLock(root)).toEqual({ ...before, ready: true });
+        // The rename went through only after the reader closed the file (a
+        // lower bound only: the reader's timer cannot fire early).
+        expect(doneAt).toBeGreaterThanOrEqual(openedAt + holdMs - 5);
+        expect(tempFiles(root)).toEqual([]);
+      } finally {
+        child.kill();
+        await gone;
+      }
+    },
+    60_000,
+  );
+
+  it.runIf(process.platform === 'win32')(
+    'on Windows, a reader that outlasts the retries leaves it unpublished without throwing, and a later call publishes',
+    async () => {
+      const root = makeProject();
+      expect(tryAcquireWriterLock(root, 'direct').kind).toBe('acquired');
+      const before = readWriterLock(root);
+      const { child, gone } = await readerHolding(getWriterPidPath(root), 60_000);
+      try {
+        const started = Date.now();
+        let published: unknown;
+        expect(() => { published = markWriterReady(root); }).not.toThrow();
+        expect(published).toBe(false);
+        // It did retry first (at least 10 + 15 + 25 + 45 + 80 ms of waits).
+        expect(Date.now() - started).toBeGreaterThanOrEqual(170);
+        // Generous on purpose: this only guards against a retry loop that
+        // does not end, not how long the retries take on a loaded machine.
+        expect(Date.now() - started).toBeLessThan(10_000);
+        expect(readWriterLock(root)).toEqual(before);
+        expect(tempFiles(root)).toEqual([]);
+      } finally {
+        child.kill();
+        await gone;
+      }
+      expect(markWriterReady(root)).toBe(true);
+      expect(readWriterLock(root)).toEqual({ ...before, ready: true });
+    },
+    60_000,
+  );
+
   it('lets a fallback engine atomically claim and release writer ownership', () => {
     const root = makeProject();
     const engine = new MCPEngine({ writerLockRoot: root });

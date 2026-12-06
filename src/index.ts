@@ -33,7 +33,7 @@ import {
 import { DatabaseConnection, getDatabasePath, removeDatabaseFiles } from './db';
 import { WalCheckpointValve, resolveWalValveMb } from './db/wal-valve';
 import { logWarn } from './errors';
-import { QueryBuilder, type DeprioritizedPathMatcher } from './db/queries';
+import { QueryBuilder, type DeprioritizedPathMatcher, type ObjectMemberScanBudget } from './db/queries';
 import { importPathKeys, moduleReferenceKeys } from './db/reference-tail';
 import {
   isInitialized,
@@ -60,7 +60,7 @@ import { loadDeprioritizePatterns } from './project-config';
 import { CodeGraphPackageVersion } from './mcp/version';
 import { extractSegmentSearchWords, segmentLookupVariants, splitIdentifierSegments } from './search/identifier-segments';
 import { createYielder } from './resolution/cooperative-yield';
-import { minRefsForPool } from './resolution/resolver-pool';
+import { withoutObjectDataMembers } from './resolution/object-members';
 
 // Re-export types for consumers
 export * from './types';
@@ -206,6 +206,8 @@ export class CodeGraph {
 
   // File lock for preventing concurrent writes across processes (CLI, MCP, git hooks)
   private fileLock: FileLock;
+  // Only recreate() hands us an acquired lock, for the first indexAll() call.
+  private hasRebuildLock: boolean;
 
   // File watcher for auto-sync on file changes
   private watcher: FileWatcher | null = null;
@@ -219,14 +221,16 @@ export class CodeGraph {
   private constructor(
     db: DatabaseConnection,
     queries: QueryBuilder,
-    projectRoot: string
+    projectRoot: string,
+    rebuildLock?: FileLock
   ) {
     this.db = db;
     this.queries = queries;
     this.projectRoot = projectRoot;
-    this.fileLock = new FileLock(
+    this.fileLock = rebuildLock ?? new FileLock(
       path.join(getCodeGraphDir(projectRoot), 'codegraph.lock')
     );
+    this.hasRebuildLock = rebuildLock !== undefined;
     this.wireLayers();
   }
 
@@ -529,6 +533,9 @@ export class CodeGraph {
    * full re-index could never recover the bad state (#1067). Discarding the
    * files is O(1) regardless of size, reclaims the disk, and sidesteps opening
    * (and running migrations against) the poisoned database entirely.
+   *
+   * Takes the write lock before removing any database file. The returned
+   * instance holds it until its first indexAll() finishes or it is closed.
    */
   static async recreate(projectRoot: string): Promise<CodeGraph> {
     await initGrammars();
@@ -541,25 +548,40 @@ export class CodeGraph {
     }
 
     const dbPath = getDatabasePath(resolvedRoot);
+    const lock = new FileLock(path.join(path.dirname(dbPath), 'codegraph.lock'));
     try {
-      removeDatabaseFiles(dbPath);
-    } catch (err) {
-      // POSIX unlinks an open file fine; this fires mainly on Windows when a
-      // live daemon/MCP server still holds the database. Turn the raw EBUSY into
-      // an actionable instruction instead of a generic failure.
-      const reason = err instanceof Error ? err.message : String(err);
-      throw new Error(
-        `Could not rebuild the index — the database file is in use (${reason}). ` +
-          `Stop any running CodeGraph MCP server/daemon for this project and retry, ` +
-          `or remove the ${getCodeGraphDir(resolvedRoot)} directory and run "codegraph init".`
-      );
+      lock.acquire();
+    } catch {
+      throw new LockUnavailableError('Could not acquire file lock - another process may be indexing');
     }
 
-    // Re-create an empty, freshly-schema'd database at the same path.
-    const db = DatabaseConnection.initialize(dbPath);
-    const queries = new QueryBuilder(db.getDb());
+    try {
+      try {
+        // On Windows, give a server that holds the project only to read it,
+        // and so has no writer lock the rebuild could wait on, time to see the
+        // rebuild and close the database (it looks once a second).
+        removeDatabaseFiles(dbPath, { heldRetryMs: 10_000 });
+      } catch (err) {
+        // POSIX unlinks an open file fine; this fires mainly on Windows when a
+        // live daemon/MCP server still holds the database. Turn the raw EBUSY into
+        // an actionable instruction instead of a generic failure.
+        const reason = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `Could not rebuild the index — the database file is in use (${reason}). ` +
+            `Stop any running CodeGraph MCP server/daemon for this project and retry, ` +
+            `or remove the ${path.dirname(dbPath)} directory and run "codegraph init".`
+        );
+      }
 
-    return new CodeGraph(db, queries, resolvedRoot);
+      // Re-create an empty, freshly-schema'd database at the same path.
+      const db = DatabaseConnection.initialize(dbPath);
+      const queries = new QueryBuilder(db.getDb());
+
+      return new CodeGraph(db, queries, resolvedRoot, lock);
+    } catch (err) {
+      lock.release();
+      throw err;
+    }
   }
 
   /**
@@ -634,6 +656,7 @@ export class CodeGraph {
       this.deferredSynthesisTimer = null;
     }
     // Release file lock if held
+    this.hasRebuildLock = false;
     this.fileLock.release();
     this.db.close();
   }
@@ -658,10 +681,11 @@ export class CodeGraph {
     return this.indexMutex.withLock(async () => {
       const startedAt = Date.now();
       try {
-        this.fileLock.acquire();
+        if (!this.hasRebuildLock) this.fileLock.acquire();
       } catch {
         return { success: false, filesIndexed: 0, filesSkipped: 0, filesErrored: 0, nodesCreated: 0, edgesCreated: 0, errors: [{ message: 'Could not acquire file lock - another process may be indexing', severity: 'error' as const }], durationMs: 0 };
       }
+      this.hasRebuildLock = false;
       // Defer WAL auto-checkpointing for the whole bulk run (#1231): the
       // default 1000-page interval re-writes hot pages into the main DB file
       // over and over — ~95% of all disk I/O during a bulk index, and a
@@ -781,11 +805,15 @@ export class CodeGraph {
 
           // Fast-init leaves the DB in memory-journal (rollback) mode, where
           // the parallel resolver pool's read connections would contend with
-          // the main writer's exclusive commits. When the pool will actually
-          // run (enough pending refs), restore WAL BEFORE resolution so
-          // readers never block the writer; otherwise stay in the fast mode
-          // until the finally — sequential resolution has no readers.
-          if (fastInit && unresolvedCount >= minRefsForPool()) {
+          // the main writer's exclusive commits. The resolver calls this right
+          // before it starts the pool, whether before its first batch or
+          // mid-run, so WAL is back before any worker reads and readers never
+          // block the writer; a run that never starts one stays in the fast
+          // mode until the finally — sequential resolution has no readers.
+          let walForPool = false;
+          const beforePool = fastInit ? (): void => {
+            if (walForPool) return;
+            walForPool = true;
             try {
               this.db.getDb().pragma('synchronous = NORMAL');
               this.db.getDb().pragma('journal_mode = WAL');
@@ -807,8 +835,8 @@ export class CodeGraph {
                 options.verbose ? (m) => console.log(`[wal-valve] ${m}`) : undefined
               );
               walValve.start();
-            } catch { /* keep current mode; resolution still works sequentially */ }
-          }
+            } catch { /* keep current mode; the workers' reads just contend with the commits */ }
+          } : undefined;
 
           options.onProgress?.({
             phase: 'resolving',
@@ -832,9 +860,11 @@ export class CodeGraph {
                 total: totalPasses,
               });
             },
-            walValve ? () => walValve!.backpressure() : undefined,
+            // Looked up on each call: on a fresh index the valve only comes up with the pool.
+            walValve || beforePool ? () => walValve?.backpressure() ?? null : undefined,
             true,
-            true
+            true,
+            beforePool
           );
           if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] resolution: ${Date.now() - tResolve}ms`);
           this.lastSynthesisAt = Date.now();
@@ -1187,13 +1217,9 @@ export class CodeGraph {
         );
       }
       if (this.pendingFullReconcile) {
-        // `codegraph index` recreates the file, THEN takes the write lock in
-        // indexAll. A sync landing in that gap would otherwise run a full
-        // reconcile of the empty file and hold the lock the rebuild is about
-        // to ask for. A fresh file with no index_state yet is that rebuild:
-        // step aside (lock contention, the watcher retries) and reconcile in
-        // full once it is done. Bounded, so a rebuild that died before
-        // indexing does not park the watcher forever.
+        // The lock above keeps sync out of a live rebuild. If the rebuild
+        // stopped before indexAll set index_state, give the fresh empty file
+        // a bounded grace period before reconciling it.
         if (this.getIndexState() === null && this.isFreshlyRecreated()) {
           this.fileLock.release();
           throw new LockUnavailableError('A rebuild of this index is in progress; retry when it finishes.');
@@ -1283,7 +1309,7 @@ export class CodeGraph {
         // = fns.join` links to the `join` this sync adds.
         if (!refreshSynthesis && result.definitionDelta && result.changedFilePaths) {
           const delta = new Set(result.definitionDelta);
-          const defined = this.queries.getNodesByFiles(result.changedFilePaths).filter((n) => delta.has(n.name));
+          const defined = withoutObjectDataMembers(this.queries.getNodesByFiles(result.changedFilePaths)).filter((n) => delta.has(n.name));
           if (defined.some(isJsxChildCandidate) || aliasMayName(this.queries, defined)) {
             refreshSynthesis = true;
             this.queries.setMetadata('synthesis_pending', '1');
@@ -1560,7 +1586,7 @@ export class CodeGraph {
             const seeds = new Map<string, Language>(added.map((file) => [file.path, file.language]));
             const modified = result.changedFilePaths.filter((filePath) => !seeds.has(filePath));
             if (delta.size > 0 && modified.length > 0) {
-              for (const node of this.queries.getNodesByFiles(modified)) {
+              for (const node of withoutObjectDataMembers(this.queries.getNodesByFiles(modified))) {
                 if (delta.has(node.name)) seeds.set(node.filePath, node.language);
               }
             }
@@ -2342,11 +2368,14 @@ export class CodeGraph {
     synthesize: boolean = true,
     // The caller has just re-detected the frameworks on this index, so the
     // resolver pool's workers needn't each read the project again to do it.
-    frameworksCurrent: boolean = false
+    frameworksCurrent: boolean = false,
+    // Run right before the resolver pool starts (see resolveAndPersistBatched).
+    beforePool?: () => void
   ): Promise<ResolutionResult> {
     return this.resolver.resolveAndPersistBatched(onProgress, undefined, onSynthesisProgress, {
       dbPath: this.db.getPath(),
       shareFrameworks: frameworksCurrent,
+      beforePool,
       // Bulk-edge-load hooks: on big runs the resolver drops the non-unique
       // edge indexes for the batch loop and recreates them before synthesis
       // (which reads kind-keyed). Concurrent readers (a daemon serving this
@@ -2742,6 +2771,15 @@ export class CodeGraph {
     return this.queries.searchNodes(query, options);
   }
 
+  /**
+   * The members of object literals that are listed by name and hold `term`'s
+   * words, each as a `field` node (#3408; QueryBuilder.findObjectMembers).
+   * `budget` bounds how much list is read across the calls it is handed to.
+   */
+  findObjectMembers(term: string, options?: { limit?: number; budget?: ObjectMemberScanBudget }): SearchResult[] {
+    return this.queries.findObjectMembers(term, options);
+  }
+
   /** Lexical evidence for an empty explore result; does not alter retrieval. */
   getExploreMissDiagnostics(query: string) {
     return this.queries.getExploreMissDiagnostics(query);
@@ -3069,6 +3107,7 @@ export class CodeGraph {
   getIndexHealth(): IndexHealth {
     const needsReindex: string[] = [];
     const parseErrors: string[] = [];
+    const oversize: IndexHealth['oversize'] = [];
     for (const file of this.queries.getFilesWithoutNodesOrWithErrors()) {
       const errors = file.errors ?? [];
       if (hasGrammarLoadFailure(errors)) {
@@ -3079,6 +3118,10 @@ export class CodeGraph {
         // wiped row (#1541) or a recorded failure — except file-level-only
         // languages and files over the size limit, which are empty on purpose.
         if (isFileLevelOnlyLanguage(file.language)) continue;
+        if (errors.some((e) => e.code === 'size_exceeded')) {
+          oversize.push({ path: file.path, size: file.size });
+          continue;
+        }
         if (errors.length === 0) needsReindex.push(file.path);
         else if (errors.some((e) => e.severity === 'error' || e.code === 'parse_error')) parseErrors.push(file.path);
       } else if (errors.some((e) => e.code === 'parse_error')) {
@@ -3086,7 +3129,7 @@ export class CodeGraph {
         parseErrors.push(file.path);
       }
     }
-    return { needsReindex, parseErrors };
+    return { needsReindex, parseErrors, oversize };
   }
 
   /**

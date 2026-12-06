@@ -897,7 +897,11 @@ walker:5137, and scanFnRefSubtree (hook-consumed subtrees). Rules
   pattern.
 - **Defer policy**: per-file `has_error()` → `defer:` — wasm recovery is
   canonical. Expected incidence ≈0.0–0.1% on the NEW grammar (§table);
-  `--max-deferral 0.1` default stands.
+  `--max-deferral 0.1` default stands. *Superseded 2026-12-03:* policy
+  `Ascii` (`codegraph-kernel/src/tree.rs`): an all-ASCII file whose tree has
+  an error is parsed again as UTF-16, the reference's tree, and walked; only
+  one with a character outside ASCII defers (docs/design/kernel-error-trees.md,
+  PHP). A damage or scramble sweep then needs `--max-deferral 1`.
 - MAX_FILE_SIZE / generated-file skips: shared, nothing php-specific.
 - No php POST_PASS; no preParse; `sourceIsPreParsed` never set for php.
 

@@ -33,6 +33,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { threadId } from 'worker_threads';
+import { readRegularFileSync } from './file-limits';
 
 // ============================================================
 // SECURITY UTILITIES
@@ -415,6 +416,30 @@ export function safeJsonParse<T>(value: string, fallback: T): T {
  * Clamp a numeric value to a range.
  * Used to enforce sane limits on MCP tool inputs.
  */
+/**
+ * `target.push(...items)`, for a list of any length. Spread into a call's
+ * arguments, a list of some hundred thousand overflows the stack ("Maximum
+ * call stack size exceeded"): the imports, references or symbols of one
+ * source file of a few megabytes are that many.
+ */
+export function pushAll<T>(target: T[], items: readonly T[]): void {
+  for (let i = 0; i < items.length; i++) target.push(items[i]!);
+}
+
+/** `Math.max(...values)` for a list of any length (see pushAll); -Infinity for none. */
+export function maxOf(values: readonly number[]): number {
+  let most = -Infinity;
+  for (const value of values) most = Math.max(most, value);
+  return most;
+}
+
+/** `Math.min(...values)` for a list of any length (see pushAll); Infinity for none. */
+export function minOf(values: readonly number[]): number {
+  let least = Infinity;
+  for (const value of values) least = Math.min(least, value);
+  return least;
+}
+
 export function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
@@ -566,9 +591,10 @@ export class FileLock {
   private readHolder(): LockHolder {
     let content: string;
     try {
-      content = fs.readFileSync(this.lockPath, 'utf-8').trim();
+      content = readRegularFileSync(this.lockPath, 'utf-8').trim();
     } catch (err) {
-      // Unreadable is not proof the holder is gone: leave it to `codegraph unlock`.
+      // Unreadable (or no regular file: a FIFO would park the read) is not proof
+      // the holder is gone: leave it to `codegraph unlock`.
       return (err as NodeJS.ErrnoException).code === 'ENOENT' ? { state: 'free' } : { state: 'held' };
     }
     if (content === '') {
@@ -593,7 +619,7 @@ export class FileLock {
     if (!this.held) return;
     try {
       // Only remove if we still own it (check PID)
-      const content = fs.readFileSync(this.lockPath, 'utf-8').trim();
+      const content = readRegularFileSync(this.lockPath, 'utf-8').trim();
       if (parseInt(content, 10) === process.pid) {
         fs.unlinkSync(this.lockPath);
       }

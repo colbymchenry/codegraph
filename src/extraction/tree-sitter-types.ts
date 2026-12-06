@@ -94,6 +94,20 @@ export interface LanguageExtractor {
    * (#2474). The kernel route reads the same answer (kernel/index.ts).
    */
   reExportAsWritten?: (source: string) => boolean;
+  /**
+   * Give `preParse`'s output to the grammar only, and read every text from the
+   * source as the file has it: for a `preParse` that writes a stand-in where
+   * the file writes something the grammar refuses (a reserved word as a JSX
+   * name, #3498), so that nothing read from the tree is a stand-in. Offsets
+   * are the same in both.
+   */
+  readAsWritten?: boolean;
+  /**
+   * With `readAsWritten`: whether the kernel, which reads the bytes it parsed,
+   * stored one of `preParse`'s stand-ins, given every string of its tables.
+   * Such a file is read by the wasm extractor instead (kernel/index.ts).
+   */
+  standInStored?: (stored: Buffer) => boolean;
 
   // --- Node type mappings ---
 
@@ -321,6 +335,16 @@ export interface LanguageExtractor {
    * (e.g. Dart puts function_body as a sibling, not a child.)
    */
   resolveBody?: (node: SyntaxNode, bodyField: string) => SyntaxNode | null;
+
+  /**
+   * The code a class header holds, in source order: a constructor parameter's
+   * default value, the arguments of a superclass constructor, a delegate
+   * (Kotlin's `class A(c: Clock = SystemClock()) : Base(load()), I by Impl()`).
+   * A class or enum with a body walks these before its body, with itself in
+   * scope, so the calls written there are its own. A bodiless class walks its
+   * whole header as its body and doesn't read this.
+   */
+  classHeaderCode?: (node: SyntaxNode) => SyntaxNode[];
 
   /**
    * Extract import information from an import node.

@@ -13,7 +13,18 @@
 //! `private def` stays public), brace-block bodies (`block_body`) are
 //! invisible to bare-call extraction while `do…end` bodies emit, and the
 //! value-ref DFS visits statements in REVERSE source order. Positions in
-//! UTF-16 code units. Files with parse errors defer to wasm (~0% incidence).
+//! UTF-16 code units.
+//!
+//! Trees with errors (policy `Ascii`, docs/design/kernel-error-trees.md): an
+//! all-ASCII file with a parse error is read from its UTF-16 tree, the
+//! reference's own; one with a character outside ASCII still defers (the
+//! grammar's scanner asks the platform about characters). What a tree with an
+//! error reaches that a clean one did not, each the reference's text: a name
+//! that is a zero-width MISSING node is the empty string, which the reference
+//! tests for truthiness (a nested `def` named so is walked as any node, a bare
+//! call so named is none), the value-reference scope takes in a `block` that
+//! follows its node, and a file whose every symbol was lost carries the parse
+//! warning.
 
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
@@ -24,9 +35,10 @@ use crate::docstring::preceding_docstring;
 use crate::ids;
 use crate::textutil as util;
 use regex::Regex;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use tree_sitter::{Node, Parser};
+use crate::tree::{Node, Parser};
 
 const MAX_VALUE_REF_NODES: usize = 20_000;
 
@@ -78,7 +90,16 @@ fn posix_normalize(p: &str) -> String {
         joined = format!("/{joined}");
     }
     if joined.is_empty() || joined == "/" {
-        return if is_abs { "/".to_string() } else { ".".to_string() };
+        // Node: an absolute path that normalizes to nothing is `/`, a relative
+        // one `./` when it ended in a separator and `.` otherwise
+        // (`require_relative "../"` in `lib/x.rb` is `./`, which holds a `/`).
+        return if is_abs {
+            "/".to_string()
+        } else if had_trailing {
+            "./".to_string()
+        } else {
+            ".".to_string()
+        };
     }
     if had_trailing {
         joined.push('/');
@@ -119,7 +140,7 @@ struct Cand {
 pub struct Walker<'t> {
     src: &'t str,
     file_path: &'t str,
-    line_starts: Vec<usize>,
+    line_starts: util::LineStarts,
     arena: Arena,
     node_id_allocator: ids::NodeIdAllocator,
     tables: Tables,
@@ -131,6 +152,9 @@ pub struct Walker<'t> {
     fs_values: HashMap<String, u32>,
     fs_value_counts: HashMap<String, u32>,
     value_scopes: Vec<ValueScope<'t>>,
+    /// For each parent, the last method whose visibility was worked out and what it was:
+    /// (parent's id) -> (that method's start byte, its visibility). See `visibility_of`.
+    visibility_seen: RefCell<HashMap<usize, (usize, u8)>>,
 }
 
 pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
@@ -140,10 +164,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(ruby) failed: {e}"))?;
-    let tree = crate::parse_budget::parse(&mut parser, source)?;
-    if tree.root_node().has_error() {
-        return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
-    }
+    let tree = crate::tree::parse(&mut parser, source, "ruby")?;
 
     let mut w = Walker {
         src: source,
@@ -160,6 +181,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
         fs_values: HashMap::new(),
         fs_value_counts: HashMap::new(),
         value_scopes: Vec::new(),
+        visibility_seen: RefCell::new(HashMap::new()),
     };
 
     let line_count = source.bytes().filter(|b| *b == b'\n').count() as u32 + 1;
@@ -195,8 +217,17 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     w.flush_value_refs(tree.root_node());
     w.stack.pop();
 
+    // TreeSitterExtractor.extract: a tree with an error that gave no symbol
+    // carries the reference's parse warning. Every node but the file node is a
+    // symbol (a module and an import too); Ruby has no re-export imports.
+    let errors = if tree.root_node().has_error() && w.node_ids.len() <= 1 {
+        w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else {
+        NONE_STR
+    };
+
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
+    let meta = build_meta(&w.tables, w.arena.len(), errors, duration_ms);
     Ok(EmitOut {
         meta,
         nodes: w.tables.nodes,
@@ -366,11 +397,9 @@ impl<'t> Walker<'t> {
         if let Some(name_node) = node.child_by_field_name("name") {
             return self.text(name_node).to_string();
         }
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                if matches!(c.kind(), "identifier" | "type_identifier" | "simple_identifier" | "constant") {
-                    return self.text(c).to_string();
-                }
+        for c in node.named_children(&mut node.walk()) {
+            if matches!(c.kind(), "identifier" | "type_identifier" | "simple_identifier" | "constant") {
+                return self.text(c).to_string();
             }
         }
         "<anonymous>".to_string()
@@ -382,22 +411,51 @@ impl<'t> Walker<'t> {
     /// Bug-for-bug: a BARE `private` line parses as identifier (invisible),
     /// and a matching call poisons every later sibling def regardless of
     /// ruby's actual arg-scoped semantics.
+    ///
+    /// The walk stops at the method it last answered for under the same parent
+    /// and takes that answer: nothing between the two changed it. Without that,
+    /// every method walked back over every sibling before it, and a class or a
+    /// file of seven thousand methods took twelve seconds over this alone.
     fn visibility_of(&self, node: Node) -> u8 {
+        let parent = node.parent().map_or(0, |p| p.id());
+        let start = node.start_byte();
+        // Only a method further down than the remembered one may lean on it.
+        let seen = self
+            .visibility_seen
+            .borrow()
+            .get(&parent)
+            .copied()
+            .filter(|(at, _)| *at < start);
+        let mut visibility = 1; // public
         let mut sibling = node.prev_named_sibling();
         while let Some(s) = sibling {
+            if let Some((at, known)) = seen {
+                if s.start_byte() <= at {
+                    visibility = known;
+                    break;
+                }
+            }
             if s.kind() == "call" {
                 if let Some(method) = s.child_by_field_name("method") {
-                    match self.text(method) {
-                        "private" => return 2,
-                        "protected" => return 3,
-                        "public" => return 1,
-                        _ => {}
+                    let decided = match self.text(method) {
+                        "private" => Some(2),
+                        "protected" => Some(3),
+                        "public" => Some(1),
+                        _ => None,
+                    };
+                    if let Some(decided) = decided {
+                        visibility = decided;
+                        break;
                     }
                 }
             }
             sibling = s.prev_named_sibling();
         }
-        1 // public
+        let mut memo = self.visibility_seen.borrow_mut();
+        if memo.get(&parent).is_none_or(|(at, _)| *at < start) {
+            memo.insert(parent, (start, visibility));
+        }
+        visibility
     }
 
     // --- the visitNode hook (languages/ruby.ts:19-76) ---------------------------
@@ -412,19 +470,16 @@ impl<'t> Walker<'t> {
         if kind == "call" && node.child_by_field_name("receiver").is_none() {
             if let Some(method) = node.child_by_field_name("method") {
                 if matches!(self.text(method), "include" | "extend" | "prepend") {
-                    let args = node.child_by_field_name("arguments").or_else(|| {
-                        (0..node.named_child_count())
-                            .filter_map(|i| node.named_child(i))
-                            .find(|c| c.kind() == "argument_list")
-                    });
+                    let args = node
+                        .child_by_field_name("arguments")
+                        .or_else(|| first_named_of_kind(node, "argument_list"));
                     // (nodeStack is never empty — the file node is pushed.)
                     if let Some(args) = args {
                         let parent = self.top_row();
                         let implements = edge_kind_index("implements").unwrap();
                         let line = self.line_of(node);
                         let col = self.col_of(node);
-                        for i in 0..args.named_child_count() {
-                            let Some(arg) = args.named_child(i) else { continue };
+                        for arg in args.named_children(&mut args.walk()) {
                             // `Mod` is constant, `Foo::Bar` is scope_resolution;
                             // `extend self` / dynamic args are skipped. Unlike
                             // every other extraction ref, the hook sets
@@ -463,10 +518,8 @@ impl<'t> Walker<'t> {
         };
         self.stack.push(Scope { row, kind: "module", name });
         if let Some(body) = node.child_by_field_name("body") {
-            for i in 0..body.named_child_count() {
-                if let Some(c) = body.named_child(i) {
-                    self.visit_node(c);
-                }
+            for c in body.named_children(&mut body.walk()) {
+                self.visit_node(c);
             }
         }
         self.stack.pop();
@@ -531,10 +584,8 @@ impl<'t> Walker<'t> {
         // `uninterpreted`, operator_assignment: no branch — recursed.
 
         if !skip_children {
-            for i in 0..node.named_child_count() {
-                if let Some(c) = node.named_child(i) {
-                    self.visit_node(c);
-                }
+            for c in node.named_children(&mut node.walk()) {
+                self.visit_node(c);
             }
         }
     }
@@ -575,9 +626,15 @@ impl<'t> Walker<'t> {
         // A `module` inside a body mints NOTHING (the visitNode hook does not
         // run here) — its children just recurse. Same for singleton_method
         // (functionTypes-only check): unmatched, recursed.
+        // `nestedName && nestedName !== '<anonymous>'`: a name that is a
+        // zero-width MISSING node is the empty string, which is falsy, so such a
+        // `def` is walked as any node (its calls the enclosing scope's) and no
+        // visibility is asked for it. The hooks the reference asks next
+        // (React's handler hooks, curried wrappers, declarator-bound functions,
+        // constructor members) are TypeScript and JavaScript's alone.
         if kind == "method" {
             let name = self.extract_name(node);
-            if name != "<anonymous>" {
+            if !name.is_empty() && name != "<anonymous>" {
                 self.extract_function(node);
                 return;
             }
@@ -587,10 +644,8 @@ impl<'t> Walker<'t> {
             return;
         }
 
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                self.visit_for_calls_and_structure(c);
-            }
+        for c in node.named_children(&mut node.walk()) {
+            self.visit_for_calls_and_structure(c);
         }
     }
 
@@ -616,6 +671,11 @@ impl<'t> Walker<'t> {
         // charCodeAt(0) in [65,90] — ASCII uppercase only (constants).
         let first = name.as_bytes().first().copied().unwrap_or(0);
         if (65..=90).contains(&first) {
+            return None;
+        }
+        // The hook returns `''` for an identifier that is a zero-width MISSING
+        // node, and the body walker's `if (calleeName && …)` makes no call of it.
+        if name.is_empty() {
             return None;
         }
         Some(name)
@@ -680,8 +740,7 @@ impl<'t> Walker<'t> {
         // text (scope_resolution / even `Struct.new(:a)` expressions verbatim),
         // positioned at the type child.
         let extends_kind = edge_kind_index("extends").unwrap();
-        for i in 0..node.named_child_count() {
-            let Some(child) = node.named_child(i) else { continue };
+        for child in node.named_children(&mut node.walk()) {
             if child.kind() == "superclass" {
                 if let Some(target) = child.named_child(0) {
                     let tname = self.text(target).to_string();
@@ -694,10 +753,8 @@ impl<'t> Walker<'t> {
         // Bodiless `class X; end` has no body field → the class node itself
         // is walked (name/superclass children revisit harmlessly).
         let body = node.child_by_field_name("body").unwrap_or(node);
-        for i in 0..body.named_child_count() {
-            if let Some(c) = body.named_child(i) {
-                self.visit_node(c);
-            }
+        for c in body.named_children(&mut body.walk()) {
+            self.visit_node(c);
         }
         self.stack.pop();
     }
@@ -715,7 +772,7 @@ impl<'t> Walker<'t> {
             return;
         }
         let name = self.text(left).to_string();
-        let signature = right.map(|r| util::init_signature(self.text(r)));
+        let signature = right.and_then(|r| util::init_signature(self.text(r)));
         self.create_node("variable", &name, node, Extra { docstring, signature, ..Extra::default() });
     }
 
@@ -727,31 +784,22 @@ impl<'t> Walker<'t> {
     /// string_content → moduleName. Then the generic imports ref and
     /// emitRubyRequireRefs' path ref.
     fn extract_import(&mut self, node: Node<'t>) {
-        let ident = (0..node.named_child_count())
-            .filter_map(|i| node.named_child(i))
-            .find(|c| c.kind() == "identifier");
-        let Some(ident) = ident else { return };
+        // `namedChildren.find(…)`, read with a cursor: an argument list may
+        // hold thousands of arguments before (or without) a string.
+        let Some(ident) = first_named_of_kind(node, "identifier") else { return };
         let mname = self.text(ident);
         if mname != "require" && mname != "require_relative" {
             return;
         }
-        let arg_list = (0..node.named_child_count())
-            .filter_map(|i| node.named_child(i))
-            .find(|c| c.kind() == "argument_list");
-        let Some(arg_list) = arg_list else { return };
-        let string = (0..arg_list.named_child_count())
-            .filter_map(|i| arg_list.named_child(i))
-            .find(|c| c.kind() == "string");
-        let Some(string) = string else { return };
-        let content = (0..string.named_child_count())
-            .filter_map(|i| string.named_child(i))
-            .find(|c| c.kind() == "string_content");
-        let Some(content) = content else { return };
+        let Some(arg_list) = first_named_of_kind(node, "argument_list") else { return };
+        let Some(string) = first_named_of_kind(arg_list, "string") else { return };
+        let Some(content) = first_named_of_kind(string, "string_content") else { return };
 
         // Interpolated paths take the FIRST string_content only — moduleName
         // `interp/` (+ a garbage `interp/.rb` path ref) — deterministic quirk.
         let module_name = self.text(content).to_string();
-        let import_text = self.text(node).trim().to_string();
+        // JavaScript's `trim()` (U+FEFF is a space to it, U+0085 is not).
+        let import_text = util::js_trim(self.text(node)).to_string();
         if module_name.is_empty() {
             return;
         }
@@ -767,7 +815,9 @@ impl<'t> Walker<'t> {
 
         // emitRubyRequireRefs (3532): the file-path ref. Bare gem/stdlib
         // requires (no `/`) emit nothing; paths get `.rb` appended.
-        let req = self.text(content).trim();
+        // `.trim()` is JavaScript's: a BOM at either end of the string's text
+        // goes, a NEXT LINE stays (clean trees reach it).
+        let req = util::js_trim(self.text(content));
         if req.is_empty() {
             return;
         }
@@ -809,7 +859,7 @@ impl<'t> Walker<'t> {
 
         let Some(receiver) = node.child_by_field_name("receiver") else {
             // Bare `foo(...)` — just the method name.
-            self.push_ref(caller, &method_name.to_string(), calls_kind, line, col);
+            self.push_ref(caller, method_name, calls_kind, line, col);
             return;
         };
         let receiver_name = self.text(receiver);
@@ -825,7 +875,7 @@ impl<'t> Walker<'t> {
             if class_name.as_bytes().first().map(|b| b.is_ascii_uppercase()).unwrap_or(false) {
                 self.push_ref(
                     caller,
-                    &class_name.to_string(),
+                    class_name,
                     edge_kind_index("instantiates").unwrap(),
                     line,
                     col,
@@ -856,7 +906,7 @@ impl<'t> Walker<'t> {
         if !skip && is_constant_path(receiver) {
             self.push_ref_at(
                 caller,
-                &receiver_name.to_string(),
+                receiver_name,
                 edge_kind_index("references").unwrap(),
                 receiver,
             );
@@ -883,10 +933,8 @@ impl<'t> Walker<'t> {
         let mut values: Vec<Node> = Vec::new();
         match mode {
             Mode::Args => {
-                for i in 0..node.named_child_count() {
-                    if let Some(c) = node.named_child(i) {
-                        values.push(c);
-                    }
+                for c in node.named_children(&mut node.walk()) {
+                    values.push(c);
                 }
             }
             Mode::PairValue => {
@@ -918,10 +966,8 @@ impl<'t> Walker<'t> {
         }
         match v.kind() {
             "block_argument" => {
-                for i in 0..v.named_child_count() {
-                    if let Some(c) = v.named_child(i) {
-                        self.normalize_fn_ref_value(c, from, depth + 1);
-                    }
+                for c in v.named_children(&mut v.walk()) {
+                    self.normalize_fn_ref_value(c, from, depth + 1);
                 }
             }
             "call" => {
@@ -995,10 +1041,8 @@ impl<'t> Walker<'t> {
             return;
         }
         self.maybe_capture_fn_refs(node);
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                self.scan_fn_ref_subtree(c, depth + 1);
-            }
+        for c in node.named_children(&mut node.walk()) {
+            self.scan_fn_ref_subtree(c, depth + 1);
         }
     }
 
@@ -1074,23 +1118,19 @@ impl<'t> Walker<'t> {
                             *decl_counts.entry(nm).or_insert(0) += 1;
                         }
                     } else {
-                        for i in 0..left.named_child_count() {
-                            if let Some(c) = left.named_child(i) {
-                                if c.kind() == "identifier" {
-                                    let nm = self.text(c);
-                                    if targets.contains_key(nm) {
-                                        *decl_counts.entry(nm).or_insert(0) += 1;
-                                    }
+                        for c in left.named_children(&mut left.walk()) {
+                            if c.kind() == "identifier" {
+                                let nm = self.text(c);
+                                if targets.contains_key(nm) {
+                                    *decl_counts.entry(nm).or_insert(0) += 1;
                                 }
                             }
                         }
                     }
                 }
             }
-            for i in 0..n.named_child_count() {
-                if let Some(c) = n.named_child(i) {
-                    dstack.push(c);
-                }
+            for c in n.named_children(&mut n.walk()) {
+                dstack.push(c);
             }
         }
         let shadowed: Vec<String> = decl_counts
@@ -1109,6 +1149,19 @@ impl<'t> Walker<'t> {
         for scope in &scopes {
             let mut seen: HashSet<&str> = HashSet::new();
             let mut stack: Vec<Node> = vec![scope.node];
+            // flushValueRefs takes in the scope node's next named sibling when
+            // it is a `block` or a `function_body` (written for Dart's and
+            // Pascal's bodies). Ruby has a `block` (`{ |x| … }`), which a clean
+            // tree only ever hangs on a call, but error recovery can leave one
+            // right after a `def` or an assignment; walked first (the stack pops
+            // it first). A scope node is never zero-width (an empty name makes
+            // no node, and a `def` or an assignment holds a token),
+            // so tree-sitter's sibling is exact.
+            if let Some(sib) = scope.node.next_named_sibling() {
+                if matches!(sib.kind(), "function_body" | "block") {
+                    stack.push(sib);
+                }
+            }
             let mut visited = 0usize;
             while let Some(n) = stack.pop() {
                 if visited >= MAX_VALUE_REF_NODES {
@@ -1141,10 +1194,8 @@ impl<'t> Walker<'t> {
                         }
                     }
                 }
-                for i in 0..n.named_child_count() {
-                    if let Some(c) = n.named_child(i) {
-                        stack.push(c);
-                    }
+                for c in n.named_children(&mut n.walk()) {
+                    stack.push(c);
                 }
             }
         }
@@ -1157,8 +1208,8 @@ fn is_constant_path(node: Node) -> bool {
     match node.kind() {
         "constant" => true,
         "scope_resolution" => {
-            node.child_by_field_name("name").map_or(false, |n| n.kind() == "constant")
-                && node.child_by_field_name("scope").map_or(true, is_constant_path)
+            node.child_by_field_name("name").is_some_and(|n| n.kind() == "constant")
+                && node.child_by_field_name("scope").is_none_or(is_constant_path)
         }
         _ => false,
     }
@@ -1171,10 +1222,10 @@ fn is_class_method(node: Node) -> bool {
         "singleton_method" => true,
         "method" => {
             let mut parent = node.parent();
-            if parent.map_or(false, |p| p.kind() == "body_statement") {
+            if parent.is_some_and(|p| p.kind() == "body_statement") {
                 parent = parent.and_then(|p| p.parent());
             }
-            parent.map_or(false, |p| p.kind() == "singleton_class")
+            parent.is_some_and(|p| p.kind() == "singleton_class")
         }
         _ => false,
     }
@@ -1192,6 +1243,14 @@ fn ruby_enclosing_call(node: Node) -> Option<Node> {
         cur = c.parent();
     }
     None
+}
+
+/// `node.namedChildren.find((c) => c.type === kind)`: the first named child of
+/// that kind, read with a cursor (an index loop is the square of a long run).
+fn first_named_of_kind<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
+    let mut cursor = node.walk();
+    let found = node.named_children(&mut cursor).find(|c| c.kind() == kind);
+    found
 }
 
 fn opt_str(arena: &mut Arena, s: Option<&str>) -> StrRef {
@@ -1213,5 +1272,11 @@ mod tests {
         assert_eq!(posix_normalize("./foo/bar"), "foo/bar");
         assert_eq!(posix_normalize("a//b"), "a/b");
         assert_eq!(posix_normalize("a/b/"), "a/b/");
+        // Normalized to nothing: `./` with a trailing separator, `.` without, `/` when absolute.
+        assert_eq!(posix_normalize("lib/../"), "./");
+        assert_eq!(posix_normalize("lib/.."), ".");
+        assert_eq!(posix_normalize("./"), "./");
+        assert_eq!(posix_normalize("/../"), "/");
+        assert_eq!(posix_normalize("/a/../"), "/");
     }
 }

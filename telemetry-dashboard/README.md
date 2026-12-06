@@ -41,25 +41,73 @@ renders. Bad input is a `400` with a message, never a guess. Chart data carries
 | Endpoint | Answers |
 |---|---|
 | `/api/meta` | How current the data is: `today`, the rollup's last day (`latest_rollup_day`), the last day ingest stored anything (`latest_ingest_day` — a lifecycle event or a usage counter), machines active yesterday, and two flags — `ingest_stalled` and `rollup_behind` — that put a warning above the panels when either writer stops. Cached 60 s. |
-| `/api/summary` | Big numbers: production users, active machines, new machines, installs, uninstalls, indexing runs, tool calls. |
+| `/api/summary` | Big numbers: machines (returning, seen outside CI, all), new machines, installs, uninstalls, indexing runs, tool calls. Machines are counted for trailing windows of 7, 14, 30 and 90 days and for single days; any other range gets `machines_window: null` and no machine numbers. |
 | `/api/timeseries?metric=` | `installs_uninstalls`, `new_installs`, `production_users`, `indexing_activity`, `tool_calls`, `duration_buckets`. One dense point per day — a day with nothing is a zero, not a gap. Days after the rollup's last day are `null` ("not counted yet") and `covered_through` says where that is; `new_installs` is written live and runs through today. |
 | `/api/breakdown?dim=` | `os`, `arch`, `codegraph_version`, `node_major`, `language`, `file_count_bucket`, `duration_bucket`, `target`, `scope`, `kind`, `name`, `client_name`, `name_error`. Optional `&event=`, `&metric=count\|machines`, `&limit=`. |
 | `/api/activation?window=7` | Install → first index funnel, plus the daily rate. |
 | `/api/retention` | Day 0–14 cohort curve for machines first seen in the range. |
 | `/api/health` | Liveness plus the latest event/rollup day. Uncached. |
 
-Everything reads the `daily_*` rollups, `machine_days` and `machine_first_seen`, which are
-kept forever, so a chart stays correct for days whose raw events have been purged. **No
-panel reads raw `events`.** D1 runs one query at a time per database: the activation funnel
-used to join every cohort machine against `events`, which took ~55 s for one week of
-cohorts in production and failed every panel queued behind it. It now reads
-`machine_first_seen.first_index_day`, which the ingest worker lowers as each index event is
-stored and the nightly rollup re-derives from raw events.
+Everything reads tables the ingest worker's cron has already counted into — the `daily_*`
+rollups, `window_machines`, `cohort_retention` and `cohort_activation` — which are kept
+forever, so a chart stays correct for days whose raw events have been purged, and the
+longest range is a few hundred rows. **No panel reads raw `events`, and none counts
+`machine_days` or `machine_first_seen` over a range.** D1 runs one query at a time per
+database and refuses every query of a database that has scanned too much in ten seconds.
+The activation funnel used to join every cohort machine against `events` (~55 s for one
+week of cohorts); the summary used to count the distinct machines of its range from
+`machine_days` (millions of rows for the longer ranges). Either made every panel queued
+behind it fail, which in November 2026 was every panel of the 90-day view.
 
-The presets end on **today** (UTC — every event and rollup is keyed on the UTC day). Live
-numbers — production users, new machines, retention — run through today; rolled-up ones
-stop at the rollup's last day, normally yesterday, and the filter row says which day that
-is.
+The presets end on **today** (UTC — every event and rollup is keyed on the UTC day).
+Counted numbers stop at the cron's last day, normally yesterday, and the filter row says
+which day that is; the machine numbers name the day their window ends on.
+
+### Recent days are still filling in
+
+The client uploads usage for completed days only, so a machine's activity on a day reaches
+the database the next time the tool runs on it after that day (UTC): the next morning for
+most, Monday for a Friday. Yesterday reads low until then, and the cron counts each day
+again for a week, and after that whenever it has fallen more than 1% short. A dip at the
+right-hand edge of a daily chart is data that has not arrived, not a drop in use.
+
+For the same reason the headline's window **ends four days back**, and says which day that
+is. A window is only as whole as its last days: counted two days after it ends, the machines
+seen on five days of a week read a quarter low every Sunday and Monday.
+
+### Who is a user
+
+A machine id is a random UUID in the home directory, so every fresh container, cloud
+sandbox and CI job that does not say it is one is a new machine. Counting every id seen in a
+range therefore overstates how many people use the tool, and the longer the range the more
+it does.
+
+**A user is a machine CodeGraph has been installed on for an AI agent**: the installer ran
+on it, or an agent has started the engine on it (the MCP server, a tool call, the prompt
+hook), which cannot happen before it is set up for that agent. A machine that only ever
+indexed, which is what a sandbox does, is not a user. Nor is a CI run, or a container that
+was seen once whatever was installed in its image; a container that comes back on a second
+day is somebody's working environment and counts as any machine does.
+
+An upgrade counts as an install, and as an older one than the day it is seen on: nobody
+upgrades what is not installed. A machine that runs `codegraph upgrade`, or whose installer
+finds an earlier setup to refresh, has been a user for as long as it has been on record. So
+an existing user who moves to a new version without running the installer again is counted,
+and is not a new user on the day of the upgrade.
+
+The headline tile, the daily chart, and the new-user, retention and first-use panels all
+count users, by the one rule, so "new users" cannot hold a machine that "users" refuses.
+Every machine seen stays on the page beside them, named as machines, and "production users"
+is no longer a label anywhere on it.
+
+**New users are counted from the 31st day of the records.** `USER_RECORDS_FROM` in
+`wrangler.jsonc` is the day the records now held begin (the ingest worker has the same
+value). For the month after it, a machine that was already a user cannot be told from a new
+one: each is dated to its first proof on record, and someone who uses the tool once a month
+takes a month to show it. Cohorts of those days are mostly existing users, whose retention
+and first use read far better than a new user's. So the new-users chart draws those days as
+gaps, the tiles say which day their count starts on, and retention and the first-use funnel
+leave those cohorts out. The users of a window or a day are not affected.
 
 ### Two numbers that are easy to misread
 

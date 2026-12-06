@@ -11,7 +11,15 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { Telemetry, getTelemetry, TELEMETRY_ENDPOINT } from '../src/telemetry';
+import {
+  Telemetry,
+  getTelemetry,
+  inCi,
+  inContainer,
+  isSourceCheckout,
+  TELEMETRY_ENDPOINT,
+  type ContainerProbes,
+} from '../src/telemetry';
 
 type FetchCall = { url: string; body: Record<string, unknown> };
 
@@ -37,6 +45,8 @@ describe('Telemetry', () => {
       env: {},
       stderr: (line) => stderrLines.push(line),
       installExitHook: false,
+      // These pin a release's behaviour, and run from the repository.
+      devBuild: false,
       ...overrides,
     });
 
@@ -77,6 +87,105 @@ describe('Telemetry', () => {
       const t = make();
       t.setEnabled(false, 'installer');
       expect(t.getStatus()).toMatchObject({ enabled: false, decidedBy: 'config' });
+    });
+  });
+
+  // A build someone is working on is not a user: its runs were counted as usage,
+  // and each one started in a fresh home folder as a machine never seen before.
+  describe('a development build', () => {
+    it('is off by default, whatever choice is stored for the releases on the machine', () => {
+      const t = make({ devBuild: true });
+      expect(t.getStatus()).toMatchObject({ enabled: false, decidedBy: 'dev-build' });
+      t.setEnabled(true, 'cli');
+      expect(t.getStatus()).toMatchObject({ enabled: false, decidedBy: 'dev-build' });
+    });
+
+    it('records nothing, sends nothing, and mints no machine id', async () => {
+      const fetchSpy = mockFetch(calls);
+      const t = make({ devBuild: true, fetchImpl: fetchSpy });
+      t.recordUsage('mcp_tool', 'codegraph_explore', true);
+      t.recordLifecycle('index', { languages: ['typescript'] });
+      t.persistSync();
+      nowValue = new Date('2026-06-13T08:00:00.000Z');
+      await t.flushNow();
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(fs.existsSync(t.configPath)).toBe(false);
+      expect(fs.existsSync(t.queuePath)).toBe(false);
+      expect(stderrLines).toEqual([]);
+    });
+
+    it('leaves alone what a release on the same machine has queued', async () => {
+      const release = make();
+      release.recordUsage('cli_command', 'init', true);
+      release.persistSync();
+      const queued = fs.readFileSync(release.queuePath, 'utf8');
+      expect(queued).not.toBe('');
+
+      const dev = make({ devBuild: true });
+      expect(dev.isEnabled()).toBe(false);
+      dev.recordUsage('cli_command', 'index', true);
+      dev.persistSync();
+      nowValue = new Date('2026-06-13T08:00:00.000Z');
+      await dev.flushNow();
+      expect(fs.readFileSync(release.queuePath, 'utf8')).toBe(queued);
+      expect(calls).toEqual([]);
+    });
+
+    it('can be switched on for a test of telemetry itself, and DO_NOT_TRACK still wins', () => {
+      expect(make({ devBuild: true, env: { CODEGRAPH_TELEMETRY: '1' } }).getStatus()).toMatchObject({
+        enabled: true,
+        decidedBy: 'CODEGRAPH_TELEMETRY',
+      });
+      expect(make({ devBuild: true, env: { CODEGRAPH_TELEMETRY: '1', DO_NOT_TRACK: '1' } }).getStatus()).toMatchObject({
+        enabled: false,
+        decidedBy: 'DO_NOT_TRACK',
+      });
+    });
+
+    it('is what this repository is, without being told', () => {
+      const t = new Telemetry({ dir, env: {}, fetchImpl: mockFetch(calls), stderr: () => {}, installExitHook: false });
+      expect(t.getStatus()).toMatchObject({ enabled: false, decidedBy: 'dev-build' });
+    });
+
+    describe('is told from a release by what sits beside dist/', () => {
+      const layout = (entries: string[]): string => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-layout-'));
+        for (const entry of entries) {
+          if (entry.endsWith('/')) fs.mkdirSync(path.join(root, entry), { recursive: true });
+          else fs.writeFileSync(path.join(root, entry), '');
+        }
+        return root;
+      };
+      const roots: string[] = [];
+      const is = (entries: string[]): boolean => {
+        const root = layout(entries);
+        roots.push(root);
+        return isSourceCheckout(root);
+      };
+      afterEach(() => {
+        for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+      });
+
+      it('a clone, a linked worktree and a copy of the sources are development builds', () => {
+        expect(is(['.git/', 'dist/', 'src/', 'tsconfig.json', 'package.json'])).toBe(true);
+        // A linked worktree's .git is a file.
+        expect(is(['.git', 'dist/', 'package.json'])).toBe(true);
+        // Sources copied without their history.
+        expect(is(['dist/', 'src/', 'tsconfig.json', 'package.json'])).toBe(true);
+      });
+
+      it('the npm package and a release bundle are not', () => {
+        // What `files` in package.json publishes, read from it so that a change there is seen here.
+        const published = (JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8')) as { files: string[] }).files;
+        expect(published).not.toContain('src');
+        expect(published).not.toContain('tsconfig.json');
+        expect(is([...published.map((name) => (name.includes('.') ? name : `${name}/`)), 'package.json'])).toBe(false);
+        // scripts/build-bundle.sh: dist, its dependencies and the kernel.
+        expect(is(['dist/', 'node_modules/', 'kernel/', 'package.json', 'package-lock.json'])).toBe(false);
+        // A project that happens to have a tsconfig beside an installed copy, but no src.
+        expect(is(['dist/', 'tsconfig.json', 'package.json'])).toBe(false);
+        expect(isSourceCheckout(path.join(os.tmpdir(), 'codegraph-no-such-folder'))).toBe(false);
+      });
     });
   });
 
@@ -173,7 +282,7 @@ describe('Telemetry', () => {
       expect(calls).toHaveLength(1);
       const body = calls[0]!.body;
       expect(body.machine_id).toBe(t.getStatus().machineId);
-      expect(body.schema_version).toBe(2);
+      expect(body.schema_version).toBe(3);
       const events = body.events as Array<{ event: string; ts: string; props: Record<string, unknown> }>;
       expect(events).toHaveLength(2);
       const explore = events.find((e) => e.props.name === 'codegraph_explore')!;
@@ -267,6 +376,112 @@ describe('Telemetry', () => {
       await t.flushNow(100);
       expect(Date.now() - started).toBeLessThan(2000);
       expect(fs.readFileSync(t.queuePath, 'utf8')).toContain('"install"'); // re-queued
+    });
+  });
+
+  // A fresh container starts with an empty home folder, so it mints a new machine id
+  // each time it is created: the dashboard counted every one as a machine never seen
+  // before. The envelope says whether there is a container, and nothing about it.
+  describe('where it runs', () => {
+    /** A Linux machine with these files, for inContainer. */
+    const linux = (files: Record<string, string> = {}): ContainerProbes => ({
+      platform: 'linux',
+      exists: (file) => file in files,
+      read: (file) => {
+        if (!(file in files)) throw new Error(`ENOENT: ${file}`);
+        return files[file]!;
+      },
+    });
+    // As read inside a Docker container on a cgroup v2 host, where /proc/1/cgroup says nothing.
+    const DOCKER_MOUNTS = [
+      '120 99 0:55 / / rw,relatime - overlay overlay rw,lowerdir=/var/lib/docker/overlay2/l/A:/var/lib/docker/overlay2/l/B',
+      '133 124 254:1 /docker/containers/49e7c2cb4591a3737bcdc401cb57780f5efc1712f17a8f308e9eed70276671a9/hostname /etc/hostname rw,relatime - ext4 /dev/vda1 rw',
+      '134 124 254:1 /docker/containers/49e7c2cb4591a3737bcdc401cb57780f5efc1712f17a8f308e9eed70276671a9/hosts /etc/hosts rw,relatime - ext4 /dev/vda1 rw',
+    ].join('\n');
+    // A Linux desktop that runs Docker: the containers' files are mount points on it, not mounted into it.
+    const HOST_MOUNTS = [
+      '26 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw',
+      '512 26 0:60 / /var/lib/docker/containers/49e7c2cb4591/mounts/shm rw,nosuid,nodev,noexec,relatime shared:280 - tmpfs shm rw',
+      '520 26 0:61 / /var/lib/docker/overlay2/9f1c/merged rw,relatime shared:290 - overlay overlay rw',
+    ].join('\n');
+
+    it('knows a container by what its runtime leaves in it', () => {
+      expect(inContainer({}, linux({ '/.dockerenv': '' }))).toBe(true);
+      expect(inContainer({}, linux({ '/run/.containerenv': 'engine="podman-4.9.3"' }))).toBe(true);
+      // cgroup v1 names the runtime.
+      expect(inContainer({}, linux({ '/proc/1/cgroup': '12:pids:/docker/49e7c2cb4591\n11:cpu:/docker/49e7c2cb4591' }))).toBe(true);
+      expect(inContainer({}, linux({ '/proc/1/cgroup': '1:name=systemd:/kubepods/besteffort/pod1234/abcd' }))).toBe(true);
+      // cgroup v2 does not: the mounted /etc/hostname does.
+      expect(inContainer({}, linux({ '/proc/1/cgroup': '0::/', '/proc/self/mountinfo': DOCKER_MOUNTS }))).toBe(true);
+    });
+
+    it('knows a cloud workspace and a pod by the variable the platform sets', () => {
+      const mac: ContainerProbes = { platform: 'darwin', exists: () => false, read: () => '' };
+      expect(inContainer({ CODESPACES: 'true' }, mac)).toBe(true);
+      expect(inContainer({ GITPOD_WORKSPACE_ID: 'amber-swan-1234' }, mac)).toBe(true);
+      expect(inContainer({ REMOTE_CONTAINERS: 'true' }, mac)).toBe(true);
+      expect(inContainer({ KUBERNETES_SERVICE_HOST: '10.96.0.1' }, linux())).toBe(true);
+      expect(inContainer({ CODESPACES: 'false' }, mac)).toBe(false);
+    });
+
+    it('does not take a desktop, a virtual machine or a Docker host for one', () => {
+      // A plain Linux machine, and WSL: no marker, a cgroup that names no runtime.
+      expect(inContainer({}, linux({ '/proc/1/cgroup': '0::/init.scope', '/proc/self/mountinfo': HOST_MOUNTS }))).toBe(false);
+      expect(inContainer({}, linux({ '/proc/1/cgroup': '0::/' }))).toBe(false);
+      // Nothing readable at all.
+      expect(inContainer({}, linux())).toBe(false);
+      // macOS and Windows have no such files, and are never asked for them.
+      const asked: string[] = [];
+      const windows: ContainerProbes = { platform: 'win32', exists: (f) => (asked.push(f), true), read: (f) => (asked.push(f), 'docker') };
+      expect(inContainer({}, windows)).toBe(false);
+      expect(asked).toEqual([]);
+    });
+
+    it('knows a CI run by the variables CI systems set, not only by CI', () => {
+      expect(inCi({ CI: 'true' })).toBe(true);
+      expect(inCi({ CI: '1' })).toBe(true);
+      expect(inCi({})).toBe(false);
+      // Systems that do not set CI.
+      expect(inCi({ JENKINS_URL: 'https://ci.example.test/' })).toBe(true);
+      expect(inCi({ TF_BUILD: 'True' })).toBe(true);
+      expect(inCi({ TEAMCITY_VERSION: '2026.03' })).toBe(true);
+      expect(inCi({ GITHUB_ACTIONS: 'true' })).toBe(true);
+      // CI=false says it is not one, whatever else is set.
+      expect(inCi({ CI: 'false', GITHUB_ACTIONS: 'true' })).toBe(false);
+      expect(inCi({ CI: '0' })).toBe(false);
+      expect(inCi({ GITHUB_ACTIONS: 'false' })).toBe(false);
+    });
+
+    it('sends both with every batch, as true or false and nothing more', async () => {
+      const send = async (overrides: Parameters<typeof make>[0]): Promise<Record<string, unknown>> => {
+        calls.length = 0;
+        const t = make(overrides);
+        t.recordLifecycle('index', { languages: ['typescript'] });
+        await t.flushNow();
+        return calls[0]!.body;
+      };
+      expect(await send({ container: true, env: { JENKINS_URL: 'https://ci.example.test/' } })).toMatchObject({
+        container: true,
+        ci: true,
+        schema_version: 3,
+      });
+      expect(await send({ container: false })).toMatchObject({ container: false, ci: false });
+      // Looked up from the machine when not given: a boolean either way.
+      const found = await send({});
+      expect(typeof found.container).toBe('boolean');
+      expect(Object.keys(found).sort()).toEqual(
+        ['arch', 'ci', 'codegraph_version', 'container', 'events', 'machine_id', 'node_major', 'os', 'schema_version'].sort(),
+      );
+    });
+
+    it('still reads a queue the release before it wrote', async () => {
+      // 1.6.5 queued this line; the envelope's version moved on, the queue's did not.
+      fs.mkdirSync(dir, { recursive: true });
+      const t = make();
+      fs.writeFileSync(t.queuePath, JSON.stringify({ v: 2, d: '2026-06-11', k: 'cli_command', n: 'serve', c: 3, e: 0 }) + '\n');
+      await t.flushNow();
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.body.events).toMatchObject([{ event: 'usage_rollup', props: { name: 'serve', count: 3 } }]);
     });
   });
 

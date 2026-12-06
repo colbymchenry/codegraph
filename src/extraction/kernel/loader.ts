@@ -83,15 +83,47 @@ export interface KernelModule {
   /**
    * `parseBudgetMs`: how long the native parse may run before it is cancelled,
    * with a `timeout:` error (#3274). An older binary ignores it.
+   *
+   * `sourceAsWritten`: the file's text before the language's preParse, passed
+   * only when preParse changed it and the language's signatures read the
+   * source as written (`signatureAsWritten`: Pascal). `content` stays the
+   * preParsed text the tree is built from; positions agree between the two
+   * in UTF-16 units (every blank is an equal-length replacement), so the
+   * kernel reads a signature from it by row and UTF-16 column. Absent, every
+   * language extracts exactly as before. An older binary ignores it.
    */
-  extractFile(filePath: string, content: string, language: string, parseBudgetMs?: number): KernelBuffers;
+  extractFile(
+    filePath: string,
+    content: string,
+    language: string,
+    parseBudgetMs?: number,
+    sourceAsWritten?: string
+  ): KernelBuffers;
   contractInfo(): KernelContractInfo;
   grammarInfo(language: string): KernelGrammarInfo | null;
   /** Batched cFnPtr extraction sweep (task #5 step 2). OPTIONAL: absent on
-   *  older binaries — callers feature-detect and keep their JS path. */
+   *  older binaries — callers feature-detect and keep their JS path. Throws
+   *  (instead of ending the process) if the native scan panics. */
   cfnptrScanFiles?(files: CfnptrFileIn[]): CfnptrFactsOut[];
   /** Native `stripCommentsForRegex(text, 'c')` — differential-oracle hook. */
   cfnptrStripC?(text: string): string;
+  /**
+   * Test support (docs/design/kernel-error-trees.md): the native tree of
+   * `content`, one line per node in pre-order as web-tree-sitter's cursor
+   * reports it, parsed as `encoding` 'utf8' or 'utf16', or 'policy' (as
+   * extractFile parses it).
+   */
+  debugTree?(language: string, content: string, encoding: string, parseBudgetMs?: number): string;
+  /** Test support: a real panic inside the guards extractFile runs under; throws `kernel panic: …`. */
+  debugPanic?(kind: number, parseBudgetMs?: number): void;
+  /** Test support: set or clear a language's error-tree policy on the calling thread only. */
+  debugSetErrorTreePolicy?(language: string, policy?: string): string;
+  /** Test support: a language's error-tree policy on the calling thread ('defer', 'ascii', 'all'). */
+  debugErrorTreePolicy?(language: string): string;
+  /** Test support: set or clear a language's first parse ('utf8', 'utf16': UTF-16 only, under policy All) on the calling thread only. */
+  debugSetFirstParse?(language: string, first?: string): string;
+  /** Test support: a language's first parse on the calling thread ('utf8', 'utf16'). */
+  debugFirstParse?(language: string): string;
 }
 
 const debugEnabled = () => process.env.CODEGRAPH_KERNEL_DEBUG === '1';

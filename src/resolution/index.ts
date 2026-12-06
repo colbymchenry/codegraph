@@ -21,7 +21,7 @@ import {
   isImportableKind,
   CPP_DEFINE_SIGNATURE,
 } from './types';
-import { cargoManifestFields, isPythonSelfCall, matchJsStoreBindingCall, isUnresolvedJsMemberCall, matchObjectPathCall, thisScopeCaller, isVisibleAcrossFiles, matchReference, matchByFilePath, matchFunctionRef, matchDottedCallChain, matchScopedCallChain, matchMethodCall, sameLanguageFamily, crossesCodeBoundary, gateLanguageMatch, dumpNameMatcherProfile, clearNameMatcherMemos, isRustNameInScope, isRustForeignImplCallable, isRustCallUnreachable, isRustTraitImplMember, isRustOtherTypesMethod, isRustPathCallReachable, rustChainedCallByName, matchRustUseBoundName, CASE_INSENSITIVE_LANGUAGES, isDartMemberRead, matchDartMemberRead, isDartChainLink, matchDartChainLink, isDartAnnotation, matchDartAnnotation, isStdMethodName, isGoUnknownQualified, isGoProjectLocalCall, GO_STDLIB_PACKAGES, isGoBareName, goTypePositionTarget, goDotImportedSupertype, GO_TYPE_KINDS, matchGoAssertedCall, matchGoBuiltinReceiverCall, matchGoIndexedCall, matchGoChainedCall, preferGoBuildTwin, isGoAssertedLocal, isGoLocallyBound, isPythonFromImportModule, pythonFunctionModuleAlias, pythonAttrRefResolves, matchPythonTypedLocalCall, isImportShadowedByJsBinding, crossesWorkspaceRoot, isManualMockPath, isTestSuitePath, matchNewReceiverCall, newReceiverClass, NEW_RECEIVER_SHAPE, isGuessedRecordAccessor, matchKotlinReceiverChain } from './name-matcher';
+import { cargoManifestFields, isPythonSelfCall, matchJsStoreBindingCall, isUnresolvedJsMemberCall, matchObjectPathCall, thisScopeCaller, isVisibleAcrossFiles, matchReference, matchByFilePath, matchFunctionRef, matchDottedCallChain, matchScopedCallChain, matchMethodCall, sameLanguageFamily, crossesCodeBoundary, gateLanguageMatch, dumpNameMatcherProfile, clearNameMatcherMemos, isRustNameInScope, isRustForeignImplCallable, isRustCallUnreachable, isRustTraitImplMember, isRustOtherTypesMethod, isRustPathCallReachable, rustChainedCallByName, matchRustUseBoundName, CASE_INSENSITIVE_LANGUAGES, isDartMemberRead, matchDartMemberRead, isDartChainLink, matchDartChainLink, isDartAnnotation, matchDartAnnotation, isStdMethodName, isGoUnknownQualified, isGoProjectLocalCall, GO_STDLIB_PACKAGES, isGoBareName, goTypePositionTarget, goDotImportedSupertype, GO_TYPE_KINDS, matchGoAssertedCall, matchGoBuiltinReceiverCall, matchGoIndexedCall, matchGoChainedCall, preferGoBuildTwin, isGoAssertedLocal, isGoLocallyBound, isPythonFromImportModule, pythonFunctionModuleAlias, pythonAttrRefResolves, matchPythonTypedLocalCall, isImportShadowedByJsBinding, isImportShadowedByPythonBinding, crossesWorkspaceRoot, isManualMockPath, isTestSuitePath, matchNewReceiverCall, newReceiverClass, NEW_RECEIVER_SHAPE, isGuessedRecordAccessor, matchKotlinReceiverChain } from './name-matcher';
 import { isPythonImportStatementModule } from './name-matcher';
 import { isJsThisCall } from './name-matcher';
 import { isVisibleCppMacro, clearCppMacroVisibility } from './cpp-macro-visibility';
@@ -33,8 +33,8 @@ import { gateSwiftTypeTarget, clearSwiftTypeVisibility, swiftExtendedConformance
 import { clearDartLibraryMemos } from './dart-libraries';
 import { clearVbnetReceiverMemos, isVbMemberRead, isVbPathCall, matchVbMemberRead, matchVbPathCall } from './vbnet-receivers';
 import {
-  clearPascalScopeMemos, gatePascalCall, isPascalParenlessRef, isPascalSystemCall, matchPascalNestedCall,
-  matchPascalParenlessRef, matchPascalSystemCall,
+  clearPascalScopeMemos, gatePascalCall, isPascalInheritedCall, isPascalParenlessRef, isPascalSystemCall, matchPascalHelperCall,
+  matchPascalInheritedCall, matchPascalNestedCall, matchPascalParenlessRef, matchPascalSystemCall,
 } from './pascal-scope';
 import { gateTypeParameter, clearTypeParameterMemos } from './type-parameters';
 import { gateDartLocal, clearDartLocalScopeMemos } from './dart-local-scope';
@@ -51,8 +51,9 @@ import { matchShopifyThemeFile } from './shopify-themes';
 import { isJsSuperCallLanguage, isJsSuperCallSite, matchJsSuperCall } from './js-super-calls';
 import { CLASS_EXPRESSION_REF_LANGUAGES, isCommonJsExportedClass, isJsClassExpression, writtenIn, type ClassExpressionIndex } from './js-class-expressions';
 import { clearRubyConstantPathMemos, matchRubyConstantPathRef } from './ruby-constant-paths';
-import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClassRef, resolveTsQualifiedTypeRef, resolveJvmImport, extractImportMappings, extractReExports, CPP_COMPILE_DB_FILES, loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic, readCompileDbIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, isDartImportRef, isLuaRequireRef, isJsPathImportRef, isBoundToOutOfRepoImport, reachesAmbientModule, importBindingTail, clearImportResolverMemos, resolveImportPath, isExternalImport, pythonImportsInScope, ESM_IMPORT_LANGUAGES, jsModuleFile, pythonRootFingerprint, pythonReopenScope, pythonScriptModuleScope, pythonPackageImporters, moduleDefaultExport, isJsFamilyFile, isModuleBindingName, packageJsonMain } from './import-resolver';
-import { ResolverPool, minRefsForPool, poolStartSettled, resolveWorkersWorthStarting, shouldEngageAdaptively } from './resolver-pool';
+import { importsBoundTo, importsReadBy } from './import-lookup';
+import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClassRef, resolveTsQualifiedTypeRef, resolveJvmImport, extractImportMappings, extractReExports, CPP_COMPILE_DB_FILES, loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic, readCompileDbIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, isDartImportRef, isLuaRequireRef, isJsPathImportRef, isBoundToOutOfRepoImport, reachesAmbientModule, importBindingTail, clearImportResolverMemos, resolveImportPath, isExternalImport, pythonImportsInScope, ESM_IMPORT_LANGUAGES, jsModuleFile, pythonRootFingerprint, PYTHON_TOOL_CONFIGS, pythonReopenScope, pythonScriptModuleScope, pythonPackageImporters, moduleDefaultExport, isJsFamilyFile, isModuleBindingName, packageJsonMain } from './import-resolver';
+import { ResolverPool, poolStartBeforeFirstBatch, poolStartSettled, resolveWorkersWorthStarting, shouldEngageAdaptively } from './resolver-pool';
 import { resolveAliasBinding } from './alias-binding';
 import { readCargoWorkspaceCrateMap } from './frameworks/cargo-workspace';
 import { detectFrameworks, getAllFrameworkResolvers, getResolvingFrameworks } from './frameworks';
@@ -63,7 +64,10 @@ import { folderOf, inferPhpWebRoots, phpWebRootSnapshot, phpWebRootsMoved } from
 import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
 import { createYielder, type MaybeYield } from './cooperative-yield';
 import { FlowChange, planParameterFlows } from './parameter-flow';
-import { MAX_SOURCE_FILE_SIZE_BYTES, readSourceText } from '../file-limits';
+import { MAX_SOURCE_FILE_SIZE_BYTES, readSourceText, withoutLongRuns } from '../file-limits';
+
+/** How many names a file outside the node cache is asked for one query at a time, before it is read whole. */
+const NAMED_LOOKUPS_BEFORE_READ = 16;
 import { createHash } from 'crypto';
 import { aliasConfigFields, loadProjectAliases, type AliasMap } from './path-aliases';
 import { findGoModuleForImport, goModulePackageDir, loadGoModule, type GoModule } from './go-module';
@@ -72,12 +76,14 @@ import { logDebug } from '../errors';
 import { stripCommentsForRegex } from './strip-comments';
 import { lexicalPathWithinRoot } from '../utils';
 import type { CrossFileNodes, ReExport } from './types';
+import { iterateWithoutObjectDataMembers, withoutObjectDataMembers } from './object-members';
 import { resurrectRefFromDroppedEdge } from './resurrect-ref';
 import { LRUCache } from './lru-cache';
 import { isTestPath } from '../search/query-utils';
 import { JS_BUILT_INS } from './js-builtins';
 import { builtinModules } from 'module';
 import { parse as parseJsonc } from 'jsonc-parser';
+import { nodesNamed } from './nodes-around';
 
 const NODE_BUILTINS = new Set(builtinModules);
 
@@ -473,6 +479,10 @@ export class ReferenceResolver {
   // unbounded Maps that grew with every distinct lookup and OOM'd on
   // codebases with 20k+ files (see issue: unbounded cache growth).
   private nodeCache: LRUCache<string, Node[]>; // per-file node cache
+  /** By a file's nodes, as nodeCache holds them: those of each name (getNodesInFileNamed). */
+  private namedInFile = new WeakMap<Node[], Map<string, Node[]>>();
+  /** How often each file outside nodeCache was asked for a name's nodes since the caches were cleared. */
+  private namedLookups = new Map<string, number>();
   private fileCache: LRUCache<string, string | null>; // per-file content cache
   private importMappingCache: LRUCache<string, ImportMapping[]>;
   private reExportCache: LRUCache<string, ReExport[]>;
@@ -530,6 +540,8 @@ export class ReferenceResolver {
   private nodesByKindCache = new Map<Node['kind'], Node[]>();
   // Filesystem existence probes behind context.fileExists (paths not in knownFiles).
   private fileExistsMemo = new Map<string, boolean>();
+  /** By file and needle, whether the file holds the needle (fileContains); dropped with the content cache. */
+  private fileContainsMemo = new Map<string, boolean>();
   private knownNames: Set<string> | null = null; // all known symbol names for fast pre-filtering
   private knownFiles: Set<string> | null = null;
   private cachesWarmed = false;
@@ -822,6 +834,7 @@ export class ReferenceResolver {
     this.classExpressionIndex = undefined;
     this.classExpressionOnlyNameSet = null;
     this.nodeCache.clear();
+    this.namedLookups.clear();
     this.fileCache.clear();
     this.importMappingCache.clear();
     this.reExportCache.clear();
@@ -838,6 +851,7 @@ export class ReferenceResolver {
     this.supertypeGen++;
     this.nodesByKindCache.clear();
     this.fileExistsMemo.clear();
+    this.fileContainsMemo.clear();
     this.manifestScopes.clear();
     this.installedPackages.clear();
     this.directoryListings.clear();
@@ -931,7 +945,9 @@ export class ReferenceResolver {
       // Import resolvers may follow package metadata to an archive (`file:*.har`,
       // for example). Reject anything extraction would not accept before UTF-8
       // decoding can multiply a large binary blob into gigabytes of V8 heap.
-      const content = readSourceText(fullPath);
+      // Read for names, never for a megabyte of hex (see withoutLongRuns).
+      const source = readSourceText(fullPath);
+      const content = source === null ? null : withoutLongRuns(source);
       this.fileCache.set(filePath, content);
       return content;
     } catch (error) {
@@ -947,6 +963,18 @@ export class ReferenceResolver {
    * unchanged, and decoding is most of reading a file nobody keeps.
    */
   private fileContains(filePath: string, needle: string): boolean {
+    // Asked once for a file and a needle: a reference through a module's
+    // default import asks whether the module's file says `module.exports`,
+    // and a file that does not was read to its end for each such reference.
+    const key = `${filePath}\0${needle}`;
+    const known = this.fileContainsMemo.get(key);
+    if (known !== undefined) return known;
+    const contains = this.fileContainsNow(filePath, needle);
+    this.fileContainsMemo.set(key, contains);
+    return contains;
+  }
+
+  private fileContainsNow(filePath: string, needle: string): boolean {
     if (this.fileCache.has(filePath)) return this.fileCache.get(filePath)?.includes(needle) ?? false;
     const fullPath = path.join(this.projectRoot, filePath);
     try {
@@ -962,7 +990,8 @@ export class ReferenceResolver {
   private scanFile(filePath: string): string | null {
     if (this.fileCache.has(filePath)) return this.fileCache.get(filePath) ?? null;
     try {
-      return readSourceText(path.join(this.projectRoot, filePath), 'latin1');
+      const source = readSourceText(path.join(this.projectRoot, filePath), 'latin1');
+      return source === null ? null : withoutLongRuns(source);
     } catch {
       return null;
     }
@@ -1002,7 +1031,7 @@ export class ReferenceResolver {
       isIndexedFile: (filePath) => this.isIndexedFile(filePath),
       getNodesInFile: (filePath: string) => {
         if (!this.nodeCache.has(filePath)) {
-          this.nodeCache.set(filePath, this.queries.getNodesByFile(filePath));
+          this.nodeCache.set(filePath, withoutObjectDataMembers(this.queries.getNodesByFile(filePath)));
         }
         return this.nodeCache.get(filePath)!;
       },
@@ -1018,14 +1047,39 @@ export class ReferenceResolver {
       },
 
       getNodesInFileNamed: (filePath: string, name: string) => {
-        const cached = this.nodeCache.get(filePath);
-        return cached !== undefined ? cached.filter((n) => n.name === name) : this.queries.getNodesByFileAndName(filePath, name);
+        let cached = this.nodeCache.get(filePath);
+        if (cached === undefined) {
+          // One name of a file is one query. A file asked for name after name
+          // (the one being resolved, or a module half the project imports) is
+          // read whole instead: each query went through all of the file's
+          // rows, the square of them for a file whose every call asks.
+          const asked = (this.namedLookups.get(filePath) ?? 0) + 1;
+          if (asked <= NAMED_LOOKUPS_BEFORE_READ) {
+            this.namedLookups.set(filePath, asked);
+            return withoutObjectDataMembers(this.queries.getNodesByFileAndName(filePath, name));
+          }
+          this.namedLookups.delete(filePath);
+          cached = withoutObjectDataMembers(this.queries.getNodesByFile(filePath));
+          this.nodeCache.set(filePath, cached);
+        }
+        let byName = this.namedInFile.get(cached);
+        if (!byName) {
+          byName = new Map();
+          for (const n of cached) {
+            const same = byName.get(n.name);
+            if (same) same.push(n);
+            else byName.set(n.name, [n]);
+          }
+          this.namedInFile.set(cached, byName);
+        }
+        // A copy: the caller's to keep or change, as the filtered array was.
+        return byName.get(name)?.slice() ?? [];
       },
 
       getNodesByName: (name: string) => {
         const cached = this.nameCache.get(name);
         if (cached !== undefined) return cached;
-        const result = this.queries.getNodesByName(name);
+        const result = withoutObjectDataMembers(this.queries.getNodesByName(name));
         this.nameCache.set(name, result);
         return result;
       },
@@ -1040,7 +1094,7 @@ export class ReferenceResolver {
         if (cached !== undefined) return cached;
         let candidates = this.nameCache.get(methodName);
         if (candidates === undefined) {
-          candidates = this.queries.getNodesByName(methodName);
+          candidates = withoutObjectDataMembers(this.queries.getNodesByName(methodName));
           this.nameCache.set(methodName, candidates);
         }
         const want = `${typeName}::${methodName}`;
@@ -1098,7 +1152,7 @@ export class ReferenceResolver {
       getNodesByQualifiedName: (qualifiedName: string) => {
         const cached = this.qualifiedNameCache.get(qualifiedName);
         if (cached !== undefined) return cached;
-        const result = this.queries.getNodesByQualifiedNameExact(qualifiedName);
+        const result = withoutObjectDataMembers(this.queries.getNodesByQualifiedNameExact(qualifiedName));
         this.qualifiedNameCache.set(qualifiedName, result);
         return result;
       },
@@ -1106,7 +1160,7 @@ export class ReferenceResolver {
       getNodesByKind: (kind: Node['kind']) => {
         const cached = this.nodesByKindCache.get(kind);
         if (cached !== undefined) return cached;
-        const result = this.queries.getNodesByKind(kind);
+        const result = withoutObjectDataMembers(this.queries.getNodesByKind(kind));
         this.nodesByKindCache.set(kind, result);
         return result;
       },
@@ -1115,7 +1169,8 @@ export class ReferenceResolver {
       // both the materialized array AND the per-kind cache retention are
       // O(nodes) memory (#1212). Per-ref resolvers keep the cached array
       // variant above.
-      iterateNodesByKind: (kind: Node['kind']) => this.queries.iterateNodesByKind(kind),
+      iterateNodesByKind: (kind: Node['kind']) =>
+        kind === 'field' ? iterateWithoutObjectDataMembers(this.queries.iterateNodesByKind(kind)) : this.queries.iterateNodesByKind(kind),
 
       fileExists: (filePath: string) => {
         // Check pre-built known files set first (O(1))
@@ -1197,12 +1252,13 @@ export class ReferenceResolver {
       getNodesByLowerName: (lowerName: string) => {
         const cached = this.lowerNameCache.get(lowerName);
         if (cached !== undefined) return cached;
-        const result = this.queries.getNodesByLowerName(lowerName);
+        const result = withoutObjectDataMembers(this.queries.getNodesByLowerName(lowerName));
         this.lowerNameCache.set(lowerName, result);
         return result;
       },
 
       getNodeNamesOfKinds: (language, kinds) => this.queries.getNodeNamesOfKinds(language, kinds),
+      getNodeNamesOfLanguageKinds: (language, kinds) => this.queries.getNodeNamesOfLanguageKinds(language, kinds),
 
       rememberNode: (node: Node) => {
         if (!this.nodeByIdCache.has(node.id)) this.nodeByIdCache.set(node.id, node);
@@ -1547,16 +1603,7 @@ export class ReferenceResolver {
    */
   private matchesAnyImport(ref: UnresolvedRef): boolean {
     const imports = this.context.getImportMappings(ref.filePath, ref.language);
-    if (imports.length === 0) return false;
-    for (const imp of imports) {
-      if (
-        imp.localName === ref.referenceName ||
-        ref.referenceName.startsWith(imp.localName + '.')
-      ) {
-        return true;
-      }
-    }
-    return false;
+    return imports.length > 0 && importsReadBy(imports, ref.referenceName).length > 0;
   }
 
   /**
@@ -1828,6 +1875,10 @@ export class ReferenceResolver {
     // or variable is no candidate, and neither is a guess by any other strategy.
     if (isObjcDeclaredTypeRef(ref)) return matchByExactName(ref, this.context);
 
+    // A Pascal `inherited` call (`inherited Run(N)`, a bare `inherited;`)
+    // runs the method of the nearest ancestor that declares the name, never
+    // the calling class's own, nor a guess by name.
+    if (isPascalInheritedCall(ref)) return matchPascalInheritedCall(ref, this.context);
     // A Pascal name written without parentheses (#2514) links only to a
     // routine its scope reaches, or through a receiver to a method of the
     // receiver's declared type; data of that name links nothing.
@@ -1841,6 +1892,11 @@ export class ReferenceResolver {
     // and one made in a nested routine is what its scope declares first.
     const nested = matchPascalNestedCall(ref, this.context);
     if (nested) return nested;
+    // A Pascal call through a receiver to a name some helper declares is
+    // settled by the receiver's type: the method the helper in scope for it
+    // adds (`R.Total(3)` through `class helper for TRecord`), else its own.
+    const viaHelper = matchPascalHelperCall(ref, this.context);
+    if (viaHelper) return viaHelper;
     // A Dart member read (`x.area`) links the getter the receiver's type
     // reaches, as a call, or nothing — never a guess by name (#2338).
     if (isDartMemberRead(ref)) return matchDartMemberRead(ref, this.context);
@@ -2048,8 +2104,9 @@ export class ReferenceResolver {
         return this.gateLanguage(matchFunctionRef(ref, this.context), ref);
       }
       const viaImport = this.gateLanguage(resolveViaImport(ref, this.context), ref);
-      // A local of the name in scope is the value handed on, which matchFunctionRef finds (#2949).
-      if (viaImport && !isImportShadowedByJsBinding(viaImport, ref, this.context)) {
+      // A local of the name in scope is the value handed on, which matchFunctionRef finds (#2949, #3430).
+      if (viaImport && !isImportShadowedByJsBinding(viaImport, ref, this.context) &&
+          !isImportShadowedByPythonBinding(viaImport, ref, this.context)) {
         const target = this.nodeById(viaImport.targetNodeId);
         if (
           target &&
@@ -2861,6 +2918,13 @@ export class ReferenceResolver {
        *  each per-batch DELETE's B-tree work (DatabaseConnection.beginBulkRefLoad). */
       refIndexLoad?: { begin: () => void; end: () => void | Promise<void> };
       backpressure?: () => Promise<void> | null;
+      /**
+       * Called once the pool is going to start, before any worker opens the
+       * database, whether it starts before the first batch or mid-run: a fresh
+       * index moves its fast-init journal to WAL here, so the workers' reads
+       * never wait on this thread's commits, nor its commits on their reads.
+       */
+      beforePool?: () => void;
     },
     synthesize: boolean = true
   ): Promise<ResolutionResult> {
@@ -2905,12 +2969,17 @@ export class ReferenceResolver {
     // stretch on the thread the liveness watchdog watches (#1091), 20 s or more
     // on a project the size of LLVM. The wait is bounded and a failure ends it
     // (poolStartSettled), and any failure downgrades to sequential permanently.
-    // A pool engaged mid-loop keeps the loop running while it boots: a run under
-    // that bar is too small for the first batch to matter.
+    // A full index near that bar starts the pool before its first batch too, but
+    // goes on while it boots: there the first batch is the work the boot can
+    // hide behind, and the pool is ready for the second, where the adaptive
+    // check below would only start it after the first and have it for the third
+    // (two sequential batches of a Kotlin project of 142,000 refs). A pool
+    // engaged mid-loop keeps the loop running while it boots as well.
     let pool: ResolverPool | null = null;
     let poolReady = false;
     // True once pool creation has been attempted by EITHER engage site (the
-    // up-front ref-count gate or the adaptive projection below) — a pool that
+    // start before the first batch, at or near the ref-count gate, or the
+    // adaptive projection below) — a pool that
     // failed or was destroyed must stay down (downgrade is permanent), and
     // tryCreate's sizing probes shouldn't re-run every batch on hosts that
     // declined.
@@ -2918,7 +2987,13 @@ export class ReferenceResolver {
     const createPool = (t0: number, why: string, worth?: number): ResolverPool | null => {
       poolEngageTried = true;
       if (!parallel) return null;
-      const p = ResolverPool.tryCreate(parallel.dbPath, this.projectRoot, parallel.shareFrameworks ? this.getDetectedFrameworks() : undefined, worth);
+      const p = ResolverPool.tryCreate(
+        parallel.dbPath,
+        this.projectRoot,
+        parallel.shareFrameworks ? this.getDetectedFrameworks() : undefined,
+        worth,
+        parallel.beforePool
+      );
       if (p && parallel.shareFrameworks) {
         const scans = this.projectScans();
         if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[pool-timing] project scans: ${scans.cpp ? 'shared' : 'none'}`);
@@ -2936,9 +3011,10 @@ export class ReferenceResolver {
       );
       return p;
     };
-    if (parallel && total >= minRefsForPool()) {
-      pool = createPool(Date.now(), 'ref-count');
-      if (pool) await poolStartSettled(pool.ready());
+    const startBeforeFirstBatch = parallel ? poolStartBeforeFirstBatch(total, parallel.shareFrameworks === true) : null;
+    if (startBeforeFirstBatch) {
+      pool = createPool(Date.now(), startBeforeFirstBatch === 'up-front' ? 'ref-count' : 'near-gate');
+      if (pool && startBeforeFirstBatch === 'up-front') await poolStartSettled(pool.ready());
     }
     // Adaptive engagement bar (see the batch-loop hook): projected remaining
     // sequential settle above this boots the pool mid-loop. Boot is async and
@@ -3028,10 +3104,10 @@ export class ReferenceResolver {
     // and the source-keyed supertype-walk reads both live on it). Recreated in
     // the inner finally BEFORE synthesis, whose passes read kind-keyed.
     // Measured on a 224k-edge resolution set: insert 2.8s → 1.1s + 0.3s
-    // recreate. Same ref-count gate as the pool so small syncs never pay the
-    // recreate cost.
+    // recreate. Same gate as the pool's start before the first batch, so small
+    // syncs never pay the recreate cost.
     let bulkEdgesActive = false;
-    if (parallel?.bulkEdgeLoad && total >= minRefsForPool()) {
+    if (parallel?.bulkEdgeLoad && startBeforeFirstBatch) {
       try {
         parallel.bulkEdgeLoad.begin();
         bulkEdgesActive = true;
@@ -3041,7 +3117,7 @@ export class ReferenceResolver {
     // the five sync-path unresolved_refs indexes, and the end-of-loop rebuild
     // is near-free (only failed refs survive the loop).
     let bulkRefsActive = false;
-    if (parallel?.refIndexLoad && total >= minRefsForPool()) {
+    if (parallel?.refIndexLoad && startBeforeFirstBatch) {
       try {
         parallel.refIndexLoad.begin();
         bulkRefsActive = true;
@@ -3586,10 +3662,19 @@ export class ReferenceResolver {
     return pythonPackageImporters(this.context, initFiles);
   }
 
-  /** The resolution context, reading build configs from disk rather than the file cache. */
+  /**
+   * The resolution context, reading build configs from disk rather than the
+   * file cache. Whether the top of the project has a Python tool's own config
+   * file (`PYTHON_TOOL_CONFIGS`) is asked of the disk too, not of the memo of
+   * a pass before: a `pytest.ini` created or removed since then is what a
+   * sync is looking for (#3470). Six probes; every other one keeps the memo,
+   * which a sync that changes a file clears.
+   */
   private diskContext(): ResolutionContext {
     return {
       ...this.context,
+      fileExists: (filePath: string) =>
+        PYTHON_TOOL_CONFIGS.has(filePath) ? fs.existsSync(path.join(this.projectRoot, filePath)) : this.context.fileExists(filePath),
       readFile: (filePath: string) => {
         try {
           const abs = path.join(this.projectRoot, filePath);
@@ -3912,9 +3997,8 @@ export class ReferenceResolver {
    * an alias — from a package of one of the project's own modules.
    */
   private isGoProjectPackage(ref: UnresolvedRef, qualifier: string): boolean {
-    return this.context
-      .getImportMappings(ref.filePath, ref.language)
-      .some((imp) => imp.localName === qualifier && this.context.getGoPackageDir?.(imp.source, ref.filePath) != null);
+    return importsBoundTo(this.context.getImportMappings(ref.filePath, ref.language), qualifier)
+      .some((imp) => this.context.getGoPackageDir?.(imp.source, ref.filePath) != null);
   }
 
   /**
@@ -3929,7 +4013,7 @@ export class ReferenceResolver {
     // JavaScript/TypeScript built-ins — unless the file imports its own
     // binding of that name (`import Map from './Map.svelte'`).
     if (isJsTs && JS_BUILT_INS.has(name) &&
-        !this.context.getImportMappings(ref.filePath, ref.language).some((m) => m.localName === name)) {
+        importsBoundTo(this.context.getImportMappings(ref.filePath, ref.language), name).length === 0) {
       return true;
     }
 
@@ -4767,7 +4851,7 @@ export class ReferenceResolver {
     const names = new Set<string>();
     const lowerNames = new Set<string>();
     if (files.length > 0) {
-      for (const n of this.queries.getNodesByFiles(files)) {
+      for (const n of withoutObjectDataMembers(this.queries.getNodesByFiles(files))) {
         names.add(n.name);
         lowerNames.add(n.name.toLowerCase());
       }
@@ -4866,7 +4950,7 @@ export class ReferenceResolver {
         if (n) names.add(n.name);
       }
       for (const name of names) {
-        if (!this.queries.getNodesByName(name).some((n) => !expressions.hiddenIds.has(n.id))) only.add(name);
+        if (!withoutObjectDataMembers(this.queries.getNodesByName(name)).some((n) => !expressions.hiddenIds.has(n.id))) only.add(name);
       }
     }
     this.classExpressionOnlyNameSet = only;
@@ -4911,7 +4995,7 @@ export class ReferenceResolver {
       return cut > 0 ? byKey.get(`${member.filePath}\0${member.qualifiedName.slice(0, cut)}`) : undefined;
     };
     if (files.size > 0) {
-      for (const n of this.queries.getNodesByFiles([...files])) {
+      for (const n of withoutObjectDataMembers(this.queries.getNodesByFiles([...files]))) {
         if ((n.kind === 'method' || n.kind === 'property' || n.kind === 'field') && ownerOf(n)) hiddenIds.add(n.id);
       }
     }
@@ -5159,8 +5243,7 @@ export class ReferenceResolver {
    * first by position; null when the file declares none.
    */
   private sameNamedValueOfType(type: Node): Node | null {
-    return this.context
-      .getNodesInFile(type.filePath)
+    return nodesNamed(this.context, type.filePath, type.name)
       .filter((n) => n.name === type.name && TYPE_COMPANION_VALUE_KINDS.has(n.kind))
       .sort((a, b) => a.startLine - b.startLine || a.startColumn - b.startColumn)[0] ?? null;
   }
@@ -5168,8 +5251,7 @@ export class ReferenceResolver {
   private sameNamedTypeOfValue(value: Node): Node | null {
     if (value.kind !== 'constant' && value.kind !== 'variable') return null;
     if (value.language !== 'typescript' && value.language !== 'tsx') return null;
-    const types = this.context
-      .getNodesInFile(value.filePath)
+    const types = nodesNamed(this.context, value.filePath, value.name)
       .filter((n) => n.name === value.name && isSupertypeTarget(n));
     return types.length === 1 ? types[0]! : null;
   }

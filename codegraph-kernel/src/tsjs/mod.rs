@@ -11,6 +11,7 @@
 
 mod extractors;
 mod fnref;
+mod arkts;
 use crate::textutil as util;
 
 use crate::buffers::{
@@ -21,7 +22,7 @@ use crate::buffers::{
 use crate::ids;
 use crate::langs;
 use std::collections::{HashMap, HashSet};
-use tree_sitter::{Node, Parser};
+use crate::tree::{Node, Parser};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Variant {
@@ -29,6 +30,9 @@ pub enum Variant {
     Tsx,
     Javascript,
     Jsx,
+    /// ArkTS (`.ets`): TypeScript's walk plus the ArkUI shapes, with the
+    /// TypeScript-only language sets left out (tsjs/arkts.rs).
+    Arkts,
 }
 
 impl Variant {
@@ -38,13 +42,14 @@ impl Variant {
             "tsx" => Some(Variant::Tsx),
             "javascript" => Some(Variant::Javascript),
             "jsx" => Some(Variant::Jsx),
+            "arkts" => Some(Variant::Arkts),
             _ => None,
         }
     }
     /// TS-family (typescript/tsx): type annotations, interfaces, enums,
     /// aliases, visibility. The JS family lacks all of those hooks.
     fn is_ts(self) -> bool {
-        matches!(self, Variant::Typescript | Variant::Tsx)
+        matches!(self, Variant::Typescript | Variant::Tsx | Variant::Arkts)
     }
 }
 
@@ -153,6 +158,104 @@ fn is_static_object_key(kind: &str) -> bool {
     matches!(kind, "property_identifier" | "string" | "number")
 }
 
+/// OBJECT_DATA_MEMBER_* (tree-sitter.ts, #3408): how deep a named literal's
+/// data members are followed (a bound on the recursion, nothing a person
+/// writes), and how much of a member's value its signature shows.
+const OBJECT_DATA_MEMBER_MAX_DEPTH: usize = 32;
+const OBJECT_DATA_MEMBER_VALUE_CHARS: usize = 60;
+
+/// INIT_SIGNATURE_CHARS (tree-sitter-helpers.ts): as much of an initializer as its
+/// owner's signature shows, in UTF-16 units. The members of a longer literal
+/// are listed for the owner by name.
+const INIT_SIGNATURE_CHARS: usize = 100;
+
+/// A member that holds the literal a documented member was found in, and has
+/// no node until one is (walk_object_data_members).
+struct DataMemberHolder<'t> {
+    member: Node<'t>,
+    name: String,
+    made: bool,
+}
+
+/// ObjectMemberList (tree-sitter.ts): the members being listed for one owner,
+/// as the two strings src/search/object-member-names.ts describes, built in
+/// place. `line` is the last listed member's.
+#[derive(Default)]
+struct ObjectMemberList {
+    names: String,
+    lines: String,
+    line: u32,
+}
+
+impl ObjectMemberList {
+    /// A token of `names`, after a space unless it is the first.
+    fn push_token(&mut self, token: &str) {
+        if !self.names.is_empty() {
+            self.names.push(' ');
+        }
+        self.names.push_str(token);
+    }
+}
+
+/// `Number.prototype.toString(36)` of a line count.
+fn push_base36(out: &mut String, mut n: u32) {
+    let mut digits = [0u8; 7];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b"0123456789abcdefghijklmnopqrstuvwxyz"[(n % 36) as usize];
+        n /= 36;
+        if n == 0 {
+            break;
+        }
+    }
+    out.push_str(std::str::from_utf8(&digits[at..]).unwrap_or("0"));
+}
+
+/// objectKeyName (tree-sitter.ts) without the copy: `text` less one leading
+/// and one trailing quote character (`'`, `"`, or backtick).
+fn object_key_name_of(text: &str) -> &str {
+    let is_quote = |b: u8| b == b'\'' || b == b'"' || b == b'`';
+    let bytes = text.as_bytes();
+    let from = usize::from(bytes.first().is_some_and(|&b| is_quote(b)));
+    let to = bytes.len() - usize::from(bytes.len() > from && bytes.last().is_some_and(|&b| is_quote(b)));
+    &text[from..to]
+}
+
+/// indexedMemberName (object-member-names.ts): `name` with a `.` before each
+/// word a capital begins, `apiBaseUrl` → `api.Base.Url`, `HTMLParser` →
+/// `HTML.Parser`. ASCII, as every listed name is (is_data_member_name).
+fn push_indexed_member_name(out: &mut String, name: &str) {
+    let bytes = name.as_bytes();
+    let mut from = 0;
+    for i in 1..bytes.len() {
+        if !bytes[i].is_ascii_uppercase() {
+            continue;
+        }
+        let before = bytes[i - 1];
+        let after_lower_or_digit = before.is_ascii_lowercase() || before.is_ascii_digit();
+        let ends_run = before.is_ascii_uppercase() && bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase);
+        if after_lower_or_digit || ends_run {
+            out.push_str(&name[from..i]);
+            out.push('.');
+            from = i;
+        }
+    }
+    out.push_str(&name[from..]);
+}
+
+/// OBJECT_DATA_MEMBER_NAME (tree-sitter.ts, #3408): a key that reads as a name,
+/// `/^[A-Za-z_$][A-Za-z0-9_$]*$/` — `timeoutMs`, `'timeout_ms'`; not `'en-US'`,
+/// `'/checkout'` or `42`.
+fn is_data_member_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    match bytes.next() {
+        Some(b) if b.is_ascii_alphabetic() || b == b'_' || b == b'$' => {}
+        _ => return false,
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+}
+
 /// HOST_GLOBAL_ROOTS (tree-sitter.ts, #2300): `window.App = {…}` defines the
 /// global `App`. (`self` is usually `var self = this` in page code, not the global.)
 fn is_host_global_root(name: &str) -> bool {
@@ -199,7 +302,7 @@ pub struct Walker<'t> {
     src: &'t str,
     file_path: &'t str,
     variant: Variant,
-    line_starts: Vec<usize>,
+    line_starts: util::LineStarts,
     arena: Arena,
     node_id_allocator: ids::NodeIdAllocator,
     tables: Tables,
@@ -225,6 +328,16 @@ pub struct Walker<'t> {
     object_path_owners: HashMap<u32, String>,
     /// ownsObjectLiterals: false for a generated or minified bundle (#2300).
     owns_objects: bool,
+    /// commentMarks (tree-sitter.ts, #3408): every byte offset where a comment
+    /// could begin, in order, read from the source the first time a literal asks.
+    comment_marks: std::cell::OnceCell<Vec<u32>>,
+    /// The grammar's ids for a pair's `key` and `value` fields, looked up once:
+    /// walk_object_data_members asks every member of every listed literal for
+    /// both, and a lookup by name finds the id again each time.
+    pair_fields: std::cell::OnceCell<(u16, u16)>,
+    /// fileMemberList (tree-sitter.ts): the members the file lists for the
+    /// values no declaration holds, written onto its row when the walk ends.
+    file_member_list: Option<ObjectMemberList>,
     /// The functions and classes each scope declares, by (scope row, name):
     /// what a `Ctor.prototype.m = function () {…}` or `Ctor.m = function () {…}`
     /// written in that scope hangs its method on (#2966). Mirrors
@@ -233,6 +346,16 @@ pub struct Walker<'t> {
     /// The function of a `module.exports = {…}` member being extracted: the
     /// module exports it (#2966). Mirrors TreeSitterExtractor.exportedMemberFn.
     exported_member_fn: Option<usize>,
+    /// The names a later statement exports, read from the source the first
+    /// time one is asked for. See `is_exported_later`.
+    later_exports: std::cell::OnceCell<HashSet<&'t str>>,
+    /// What ArkTS reads from a node's parent and siblings, recorded by one
+    /// pass over the tree (tsjs/arkts.rs). None for the other variants.
+    arkts: Option<arkts::ArktsTree<'t>>,
+    /// reExportImports (tree-sitter.ts): the import nodes `export … from`
+    /// statements made, which are no symbols of the file's own when the
+    /// parse warning counts them.
+    re_export_imports: usize,
 }
 
 const MAX_VALUE_REF_NODES: usize = 20_000;
@@ -248,20 +371,12 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language({language}) failed: {e}"))?;
-    let tree = crate::parse_budget::parse(&mut parser, source)?;
-
-    // Files with parse ERRORS defer to the wasm extractor (the `defer:` prefix
-    // tells the TS side this is expected routing, not a malfunction). Reason:
-    // tree-sitter's error RECOVERY — same grammar, same core version — resolves
-    // differently under UTF-8 (native) vs UTF-16 (web-tree-sitter) parsing, so
-    // an erroring file's tree can differ between the paths (proven on vscode:
-    // `readonly import('x').T[]` recovered with the ERROR inside vs outside the
-    // type annotation). Erroring files are rare (0-0.42% across express/
-    // excalidraw/vscode) and per-file wasm fallback keeps routing graph-neutral
-    // by construction; clean files — 99.6%+ — stay on the fast path.
-    if tree.root_node().has_error() {
-        return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
-    }
+    // A tree with an error is parsed again as UTF-16, the reference's own
+    // tree, when the text is all ASCII (policy `Ascii`: these grammars'
+    // scanners ask the platform about characters, so a text outside ASCII
+    // with an error still defers, `defer:`). See crate::tree and
+    // docs/design/kernel-error-trees.md. A clean file takes its UTF-8 tree.
+    let tree = crate::tree::parse(&mut parser, source, language)?;
 
     let mut w = Walker {
         src: source,
@@ -282,9 +397,21 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
         vue_store_file: None,
         object_path_owners: HashMap::new(),
         owns_objects: !util::is_generated_file(file_path) && !util::is_minified_content(file_path, source),
+        comment_marks: std::cell::OnceCell::new(),
+        pair_fields: std::cell::OnceCell::new(),
+        file_member_list: None,
         scope_declarations: HashMap::new(),
         exported_member_fn: None,
+        later_exports: std::cell::OnceCell::new(),
+        arkts: None,
+        re_export_imports: 0,
     };
+    // ArkTS is not one of TS_JS_CHAIN_LANGUAGES: it owns no object literals
+    // (ownsObjectLiterals), and its parents and siblings are read up front.
+    if variant == Variant::Arkts {
+        w.owns_objects = false;
+        w.arkts = Some(arkts::ArktsTree::read(tree.root_node(), source));
+    }
 
     // File node (TreeSitterExtractor.extract): id `file:<path>`, endLine =
     // newline count + 1, isExported explicitly false.
@@ -321,10 +448,23 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
     // End-of-file passes, in the TS extract() order.
     w.flush_fn_ref_candidates();
     w.flush_value_refs(tree.root_node());
+    if let Some(list) = w.file_member_list.take().filter(|list| !list.names.is_empty()) {
+        w.set_object_members(0, &list);
+    }
     w.stack.pop();
 
+    // TreeSitterExtractor.extract: a tree with an error that gave no symbol
+    // carries the reference's parse warning. Every node but the file node is
+    // a symbol, but for the import nodes of re-exports (`export … from`): a
+    // barrel whose other lines failed to parse has lost what it passes on.
+    let symbols = w.node_ids.len() - 1 - w.re_export_imports;
+    let errors = if tree.root_node().has_error() && symbols == 0 {
+        w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else {
+        NONE_STR
+    };
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
+    let meta = build_meta(&w.tables, w.arena.len(), errors, duration_ms);
     Ok(EmitOut {
         meta,
         nodes: w.tables.nodes,
@@ -455,6 +595,8 @@ impl<'t> Walker<'t> {
         let id_ref = self.arena.put(&id);
         let doc_ref = opt_str(&mut self.arena, extra.docstring.as_deref());
         let sig_ref = opt_str(&mut self.arena, extra.signature.as_deref());
+        // ArkTS's extractModifiers: the node's decorator names (NONE elsewhere).
+        let decorators_ref = self.arkts_decorators(node);
         let row = self.tables.push_node(&NodeRow {
             kind: node_kind_index(kind).unwrap(),
             visibility: extra.visibility.unwrap_or(0),
@@ -468,7 +610,7 @@ impl<'t> Walker<'t> {
             id: id_ref,
             docstring: doc_ref,
             signature: sig_ref,
-            decorators: NONE_STR,
+            decorators: decorators_ref,
             type_parameters: NONE_STR,
             return_type: NONE_STR,
             extra_json: NONE_STR,
@@ -558,10 +700,8 @@ impl<'t> Walker<'t> {
                     }
                 }
             }
-            for i in 0..n.named_child_count() {
-                if let Some(c) = n.named_child(i) {
-                    dstack.push(c);
-                }
+            for c in n.named_children(&mut n.walk()) {
+                dstack.push(c);
             }
         }
         let shadowed: Vec<String> = decl_counts
@@ -612,10 +752,8 @@ impl<'t> Walker<'t> {
                         }
                     }
                 }
-                for i in 0..n.named_child_count() {
-                    if let Some(c) = n.named_child(i) {
-                        stack.push(c);
-                    }
+                for c in n.named_children(&mut n.walk()) {
+                    stack.push(c);
                 }
             }
         }
@@ -624,6 +762,10 @@ impl<'t> Walker<'t> {
     // --- function-as-value refs (#756) -----------------------------------------
 
     fn maybe_capture_fn_refs(&mut self, node: Node<'t>) {
+        // FN_REF_SPECS has no ArkTS entry: nothing is captured.
+        if self.variant == Variant::Arkts {
+            return;
+        }
         let Some(mode) = fnref::dispatch(node.kind()) else { return };
         if self.stack.is_empty() {
             return;
@@ -651,10 +793,8 @@ impl<'t> Walker<'t> {
             return;
         }
         self.maybe_capture_fn_refs(node);
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                self.scan_fn_ref_subtree(c, depth + 1, walked);
-            }
+        for c in node.named_children(&mut node.walk()) {
+            self.scan_fn_ref_subtree(c, depth + 1, walked);
         }
     }
 
@@ -745,6 +885,10 @@ impl<'t> Walker<'t> {
         } else if self.variant.is_ts() && kind == "interface_declaration" {
             self.extract_interface(node);
             skip_children = true;
+        } else if self.variant == Variant::Arkts && kind == "struct_declaration" {
+            // arktsExtractor.structTypes, after the interface arm (dispatchNode).
+            self.extract_struct(node);
+            skip_children = true;
         } else if self.variant.is_ts() && kind == "enum_declaration" {
             self.extract_enum(node);
             skip_children = true;
@@ -763,13 +907,18 @@ impl<'t> Walker<'t> {
             // Re-export: `export { X } from './y'`, `export * from './y'`. It
             // imports the module as `import … from` does (an import node and a
             // reference to the module), then links each re-exported name.
+            let before = self.node_ids.len();
             self.extract_import(node);
+            self.re_export_imports += self.node_ids.len() - before;
             self.emit_re_export_refs(node);
         } else if kind == "export_statement" && self.extract_default_export_object(node) {
             // `export default { … }`: a Vuex module, or any other object with
             // function members (#3393).
             skip_children = true;
         } else if kind == "call_expression" {
+            self.extract_call(node);
+        } else if self.variant == Variant::Arkts && matches!(kind, "arkui_component_expression" | "leading_dot_expression") {
+            // arktsExtractor.callTypes: the build() DSL's call shapes.
             self.extract_call(node);
         } else if kind == "new_expression" {
             self.extract_instantiation(node);
@@ -792,10 +941,8 @@ impl<'t> Walker<'t> {
         }
 
         if !skip_children {
-            for i in 0..node.named_child_count() {
-                if let Some(c) = node.named_child(i) {
-                    self.visit_node(c);
-                }
+            for c in node.named_children(&mut node.walk()) {
+                self.visit_node(c);
             }
         }
     }
@@ -826,6 +973,10 @@ impl<'t> Walker<'t> {
         } else if kind == "new_expression" {
             self.extract_instantiation(node);
         }
+        // arktsExtractor.callTypes: the build() DSL's call shapes.
+        if self.variant == Variant::Arkts && matches!(kind, "arkui_component_expression" | "leading_dot_expression") {
+            self.extract_call(node);
+        }
 
         // Local variable type annotations (TS family only).
         if self.variant.is_ts() && kind == "variable_declarator" {
@@ -838,19 +989,25 @@ impl<'t> Walker<'t> {
         // useCallback(() => {…}, [])`). Mirrors TreeSitterExtractor's
         // reactHookBoundName.
         if is_function_type(kind) {
+            // `nestedName && nestedName !== '<anonymous>'`: an empty name (a
+            // `function` declaration whose name is a zero-width MISSING node)
+            // is no name, and the steps below are asked; such a function is
+            // walked as any node, its calls the enclosing scope's.
             let name = self.extract_name(node);
-            if name != "<anonymous>" {
+            if !name.is_empty() && name != "<anonymous>" {
                 self.extract_function(node, None);
                 return;
             }
-            if let Some(bound) = self.react_hook_bound_name(node) {
+            // `if (hookBound)` / `if (wrapperBound)`: an empty bound name (a
+            // MISSING declarator name, a `''` key) binds nothing either.
+            if let Some(bound) = self.react_hook_bound_name(node).filter(|b| !b.is_empty()) {
                 self.extract_function(node, Some(bound));
                 return;
             }
             // `const run = Effect.fn("Session.run")(function* () {…})` (#1747):
             // the same declarator binding through a curried wrapper. Mirrors
             // TreeSitterExtractor's curriedWrapperBoundName.
-            if let Some(bound) = self.curried_wrapper_bound_name(node) {
+            if let Some(bound) = self.curried_wrapper_bound_name(node).filter(|b| !b.is_empty()) {
                 self.extract_function(node, Some(bound));
                 return;
             }
@@ -878,6 +1035,11 @@ impl<'t> Walker<'t> {
             self.extract_class(node);
             return;
         }
+        // arktsExtractor.structTypes (visitFunctionBody: after the class arm).
+        if self.variant == Variant::Arkts && kind == "struct_declaration" {
+            self.extract_struct(node);
+            return;
+        }
         if self.variant.is_ts() && kind == "enum_declaration" {
             self.extract_enum(node);
             return;
@@ -887,10 +1049,8 @@ impl<'t> Walker<'t> {
             return;
         }
 
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                self.visit_for_calls_and_structure(c);
-            }
+        for c in node.named_children(&mut node.walk()) {
+            self.visit_for_calls_and_structure(c);
         }
     }
 
@@ -900,6 +1060,10 @@ impl<'t> Walker<'t> {
     /// `variable_declarator` with a plain identifier name —
     /// `const NAME = () => {…}` / `= function () {…}`.
     fn declarator_bound_function(&self, node: Node<'t>) -> bool {
+        // JS-family only (declaratorBoundFunction): never ArkTS.
+        if self.variant == Variant::Arkts {
+            return false;
+        }
         if !matches!(node.kind(), "arrow_function" | "function_expression") {
             return false;
         }
@@ -923,6 +1087,10 @@ impl<'t> Walker<'t> {
     /// must be the call's FIRST argument and the call's value must be bound
     /// directly by a `variable_declarator`.
     fn react_hook_bound_name(&self, node: Node<'t>) -> Option<String> {
+        // JS-family only (reactHookBoundName): never ArkTS.
+        if self.variant == Variant::Arkts {
+            return None;
+        }
         if !matches!(node.kind(), "arrow_function" | "function_expression") {
             return None;
         }
@@ -974,6 +1142,10 @@ impl<'t> Walker<'t> {
     ///
     /// Mirrors TreeSitterExtractor's curriedWrapperBoundName.
     fn curried_wrapper_bound_name(&self, node: Node<'t>) -> Option<String> {
+        // JS-family only (curriedWrapperBoundName): never ArkTS.
+        if self.variant == Variant::Arkts {
+            return None;
+        }
         if !matches!(
             node.kind(),
             "arrow_function" | "function_expression" | "generator_function"
@@ -1023,23 +1195,49 @@ impl<'t> Walker<'t> {
     /// extractName / extractNameRaw for the TS/JS configs.
     fn extract_name(&self, node: Node) -> String {
         // javascriptExtractor.resolveName: field_definition names its key the
-        // `property` field.
+        // `property` field. `if (hookName)`: an empty name (a zero-width
+        // MISSING key) is no name, and the steps below are asked instead.
         if !self.variant.is_ts() && node.kind() == "field_definition" {
             if let Some(prop) = node.child_by_field_name("property") {
-                return self.text(prop).to_string();
+                let text = self.text(prop);
+                if !text.is_empty() {
+                    return text.to_string();
+                }
             }
         }
+        // The `name` field, as written: the declarator and Lua branches of
+        // extractNameRaw read kinds these grammars do not have.
         if let Some(name_node) = node.child_by_field_name("name") {
             return self.text(name_node).to_string();
+        }
+        // extractNameRaw's `method_signature` without a `name` (written for
+        // Dart): the first identifier of an inner signature child. A TypeScript
+        // `method_signature` always has its `name` field (a MISSING node keeps
+        // it present), so this is the reference's text kept on reading alone.
+        if node.kind() == "method_signature" {
+            for child in node.named_children(&mut node.walk()) {
+                if matches!(
+                    child.kind(),
+                    "function_signature"
+                        | "getter_signature"
+                        | "setter_signature"
+                        | "constructor_signature"
+                        | "factory_constructor_signature"
+                ) {
+                    for inner in child.named_children(&mut child.walk()) {
+                        if inner.kind() == "identifier" {
+                            return self.text(inner).to_string();
+                        }
+                    }
+                }
+            }
         }
         if matches!(node.kind(), "arrow_function" | "function_expression" | "generator_function") {
             return "<anonymous>".to_string();
         }
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                if matches!(c.kind(), "identifier" | "type_identifier" | "simple_identifier" | "constant") {
-                    return self.text(c).to_string();
-                }
+        for c in node.named_children(&mut node.walk()) {
+            if matches!(c.kind(), "identifier" | "type_identifier" | "simple_identifier" | "constant") {
+                return self.text(c).to_string();
             }
         }
         "<anonymous>".to_string()
@@ -1051,10 +1249,8 @@ impl<'t> Walker<'t> {
         let mut sig = self.text(params).to_string();
         if self.variant.is_ts() {
             if let Some(ret) = node.child_by_field_name("return_type") {
-                let ret_text = self.text(ret);
-                let stripped = ret_text.strip_prefix(':').unwrap_or(ret_text).trim_start();
                 sig.push_str(": ");
-                sig.push_str(stripped);
+                sig.push_str(strip_type_colon(self.text(ret)));
             }
         }
         Some(sig)
@@ -1093,11 +1289,9 @@ impl<'t> Walker<'t> {
     }
 
     fn has_keyword_child(&self, node: Node, kw: &str) -> bool {
-        for i in 0..node.child_count() {
-            if let Some(c) = node.child(i) {
-                if c.kind() == kw {
-                    return true;
-                }
+        for c in node.children(&mut node.walk()) {
+            if c.kind() == kw {
+                return true;
             }
         }
         false
@@ -1132,18 +1326,15 @@ fn classify_ts_class_member(node: Node) -> Member {
     if !matches!(node.kind(), "public_field_definition" | "field_definition") {
         return Member::Method;
     }
-    for i in 0..node.named_child_count() {
-        let Some(child) = node.named_child(i) else { continue };
+    for child in node.named_children(&mut node.walk()) {
         if matches!(child.kind(), "arrow_function" | "function_expression") {
             return Member::Method;
         }
         if child.kind() == "call_expression" {
             if let Some(args) = child.child_by_field_name("arguments") {
-                for j in 0..args.named_child_count() {
-                    if let Some(arg) = args.named_child(j) {
-                        if matches!(arg.kind(), "arrow_function" | "function_expression") {
-                            return Member::Method;
-                        }
+                for arg in args.named_children(&mut args.walk()) {
+                    if matches!(arg.kind(), "arrow_function" | "function_expression") {
+                        return Member::Method;
                     }
                 }
             }
@@ -1165,11 +1356,9 @@ fn resolve_field_body(node: Node) -> Option<Node> {
         }
         if child.kind() == "call_expression" {
             if let Some(args) = child.child_by_field_name("arguments") {
-                for j in 0..args.named_child_count() {
-                    if let Some(arg) = args.named_child(j) {
-                        if matches!(arg.kind(), "arrow_function" | "function_expression") {
-                            return arg.child_by_field_name("body");
-                        }
+                for arg in args.named_children(&mut args.walk()) {
+                    if matches!(arg.kind(), "arrow_function" | "function_expression") {
+                        return arg.child_by_field_name("body");
                     }
                 }
             }
@@ -1246,14 +1435,47 @@ fn is_ambient_function_signature(node: Node, file_path: &str) -> bool {
 /// hasExportDeclaration: a statement that exports by name or by assignment
 /// (`export {…}`, `export =`, `export default x`), not by declaring.
 fn has_export_declaration(block: Node) -> bool {
-    for i in 0..block.named_child_count() {
-        if let Some(statement) = block.named_child(i) {
-            if statement.kind() == "export_statement" && statement.child_by_field_name("declaration").is_none() {
-                return true;
-            }
+    for statement in block.named_children(&mut block.walk()) {
+        if statement.kind() == "export_statement" && statement.child_by_field_name("declaration").is_none() {
+            return true;
         }
     }
     false
+}
+
+/// `text.replace(/^:\s*/, '')` (getSignature's return type, extractProperty's
+/// type): a leading `:` and the JavaScript whitespace after it. A text that
+/// does not open with `:` is left as it is.
+fn strip_type_colon(text: &str) -> &str {
+    match text.strip_prefix(':') {
+        Some(rest) => rest.trim_start_matches(util::is_js_space),
+        None => text,
+    }
+}
+
+/// `text.replace(/\s+/g, '')` with JavaScript's `\s` (the callee and
+/// constructor chains of extractCall).
+fn strip_js_space(text: &str) -> String {
+    text.chars().filter(|&c| !util::is_js_space(c)).collect()
+}
+
+/// `/^styled\b/` (reactComponentHoc, isTypedStyledTemplate,
+/// isComponentWrapperCall). JavaScript's `\b` is ASCII without the `u` flag:
+/// `styledé` matches, as `é` is no word character there. (textutil's
+/// `styled_callee` spells a Unicode `\b`.)
+fn is_styled_callee(text: &str) -> bool {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"^styled(?-u:\b)").expect("the styled pattern compiles")).is_match(text)
+}
+
+/// VUE_STORE_FILE_SIGNAL (tree-sitter.ts), every `\b` an ASCII one as
+/// JavaScript's is (cfscript.rs spells the same pattern).
+fn vue_store_signal() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"(?-u:\b)(?:defineStore|createStore|Vuex|mutations|actions|getters|namespaced)(?-u:\b)")
+            .expect("the store-file signal compiles")
+    })
 }
 
 fn opt_str(arena: &mut Arena, s: Option<&str>) -> StrRef {

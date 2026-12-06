@@ -12,19 +12,60 @@
  *   node scripts/kernel-parity.mjs <file-or-dir>... [--lang typescript,tsx]
  *        [--max-samples N] [--list-files] [--max-deferral 0.1]
  *
- * --max-deferral: the broken-kernel backstop (default 0.1). For C/C++ pass
- * 0.5: macro-heavy C/C++ trees genuinely parse with errors at 10–40% file
- * rates even after the preParse blanking family (git 19%, protobuf 26%, fmt
- * 42% — measured 2026-07-17), and every erroring file defers BY POLICY, so
- * the 10% bar calibrated on the 0–0.4% incidence of ts/java/py/go would fail
- * healthy sweeps. A broken walker still trips 0.5 (it defers ~everything).
+ * --max-deferral: the broken-kernel backstop (default 0.1). A language on
+ * policy `Defer` defers every file whose tree has an error, and a language on
+ * `Ascii` (C++) every such file with a character outside ASCII: where those
+ * are many, pass a higher bar. Macro-heavy C++ parses with errors at 10–40%
+ * file rates even after the preParse blanking family (protobuf 26%, fmt 42% —
+ * measured 2026-07-17), but only its files outside ASCII still defer (8% of
+ * the files with errors on eight repositories, 2026-12-02), so the default
+ * holds for most real C and C++ code; a repository with many sources outside
+ * ASCII (fmt: 8 of its 76 files) still needs a higher bar, and a damage or
+ * scramble sweep, which puts such characters into its texts, needs
+ * `--max-deferral 1` for C++.
+ * A broken walker still trips the bar (it defers ~everything).
+ *
+ * --damage K --seed S: besides each file as written, compare K damaged copies
+ * of it, each with one random edit (drop a character, drop a span, insert a
+ * stray bracket / quote / operator, insert a character outside ASCII, drop a
+ * line, repeat a span elsewhere), drawn from a generator seeded by S and the
+ * file's path: the same seed and files give the same texts. Nearly every
+ * damaged text has a parse error, which puts the kernel's reading of trees
+ * with errors under the same compare as the files themselves. The deferral
+ * guard counts the damaged copies too: a language whose walker defers trees
+ * with errors needs `--max-deferral 1` for a damage sweep. A damaged text can
+ * make a parse or a walk run away, so a damage sweep runs each language of
+ * `--lang` (or the whole sweep, without one) in a child process under an
+ * outer timeout (`--timeout-s`, default 3600); a child past it fails the
+ * sweep and names the text it was on.
+ *
+ * --scramble K (with --seed): besides each file as written, K texts of 5 to
+ * 60 tokens drawn at random from the file's own tokens (runs of word
+ * characters, runs of spaces, a line break with its indentation, each
+ * punctuation character, runs of quotes), with characters outside ASCII put
+ * in at a rate that varies from text to text. Damaged copies of real files
+ * keep most of a file's shape and miss whole classes of trees with errors
+ * (an initializer that is a zero-width MISSING node was reached by random
+ * token texts and by no damaged copy); scrambled texts reach them, and need
+ * no list of a language's tokens. Same compare, same child processes.
+ * Both generators are seeded by --seed and the file's path relative to the
+ * argument it was found under, `/`-separated, so a corpus gives the same
+ * texts wherever it sits and on any platform.
+ *
+ * Every sweep also reports: files compared whose tree (the reference's) has an
+ * error, files deferred by reason (the kernel's text after `defer:`), parse
+ * timeouts on either arm, and kernel failures — an error that is neither
+ * `defer:` nor `timeout:`, which the engine logs once and hands to the wasm
+ * extractor. A kernel failure is a finding: it fails the sweep.
  *
  * Requires: npm run build (dist/) and a staged kernel (npm run build:kernel).
  * Exit code: 0 = parity, 1 = diffs found, 2 = setup error.
  */
 
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -36,19 +77,150 @@ let langFilter = null;
 let maxSamples = 5;
 let listFiles = false;
 let maxDeferral = 0.1;
+let damage = 0;
+let seed = 1;
+let timeoutS = 3600;
+let scramble = 0;
+let child = false;
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--lang') langFilter = new Set(args[++i].split(','));
   else if (args[i] === '--max-samples') maxSamples = Number(args[++i]);
   else if (args[i] === '--list-files') listFiles = true;
   else if (args[i] === '--max-deferral') maxDeferral = Number(args[++i]);
+  else if (args[i] === '--damage') damage = Number(args[++i]);
+  else if (args[i] === '--seed') seed = Number(args[++i]);
+  else if (args[i] === '--timeout-s') timeoutS = Number(args[++i]);
+  else if (args[i] === '--scramble') scramble = Number(args[++i]);
+  else if (args[i] === '--child') child = true;
   else paths.push(args[i]);
 }
 if (paths.length === 0) {
-  console.error('usage: kernel-parity.mjs <file-or-dir>... [--lang ts,tsx] [--max-samples N]');
+  console.error('usage: kernel-parity.mjs <file-or-dir>... [--lang ts,tsx] [--max-samples N] [--damage K --seed S]');
+  process.exit(2);
+}
+if (!Number.isInteger(damage) || damage < 0 || !Number.isInteger(scramble) || scramble < 0 || !Number.isFinite(seed) || !(timeoutS > 0)) {
+  console.error('--damage and --scramble take a whole number of copies, --seed a number, --timeout-s a positive number of seconds');
   process.exit(2);
 }
 
-const KERNEL_LANGS = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'java', 'python', 'go', 'c', 'cpp', 'rust', 'csharp', 'ruby', 'php', 'swift', 'kotlin', 'r', 'lua', 'luau', 'scala', 'dart']);
+// A damage sweep: this process only runs its children, one per language of
+// --lang (or one for the whole sweep), each under the outer timeout. A child
+// writes the label of the text it is on to a progress file, which names the
+// text of a child that ran away.
+if ((damage > 0 || scramble > 0) && !child) {
+  const groups = langFilter ? [...langFilter] : [null];
+  const progressDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kernel-parity-'));
+  let worst = 0;
+  for (const lang of groups) {
+    const childArgs = [fileURLToPath(import.meta.url)];
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === '--lang') i++;
+      else childArgs.push(args[i]);
+    }
+    if (lang !== null) childArgs.push('--lang', lang);
+    childArgs.push('--child');
+    const progress = path.join(progressDir, `${lang ?? 'all'}.txt`);
+    const r = spawnSync(process.execPath, childArgs, {
+      stdio: 'inherit',
+      timeout: timeoutS * 1000,
+      killSignal: 'SIGKILL',
+      env: { ...process.env, CODEGRAPH_PARITY_PROGRESS: progress },
+    });
+    if (r.error || r.signal) {
+      let at = '(unknown)';
+      try {
+        at = fs.readFileSync(progress, 'utf8');
+      } catch {}
+      console.error(`TIMEOUT: the ${lang ?? 'whole'} sweep passed ${timeoutS}s (${r.error?.message ?? r.signal}); it was on ${at}`);
+      worst = Math.max(worst, 1);
+    } else {
+      worst = Math.max(worst, r.status ?? 1);
+    }
+  }
+  fs.rmSync(progressDir, { recursive: true, force: true });
+  process.exit(worst);
+}
+const progressFile = process.env.CODEGRAPH_PARITY_PROGRESS;
+
+/** A text with one random edit (see --damage), from `rand`. Whole characters only. */
+const STRAY = ['(', ')', '{', '}', '[', ']', '<', '>', ':', ';', ',', '.', '=', '+', '-', '*', '/', '%', '&', '|', '!', '?', '@', '#', '\\', '"', "'", '`', '"""', "'''", '\n', '\t', ' '];
+// é ß Ж 漢 😀 𝔘, NO-BREAK SPACE, LINE SEPARATOR, BOM, COMBINING ACUTE, IDEOGRAPHIC SPACE, ü, NEXT LINE.
+const WIDE = ['\u00e9', '\u00df', '\u0416', '\u6f22', '\u{1f600}', '\u{1d518}', '\u00a0', '\u2028', '\ufeff', '\u0301', '\u3000', '\u00fc', '\u0085'];
+function damageText(text, rand) {
+  const chars = Array.from(text);
+  const pick = (list) => list[Math.floor(rand() * list.length)];
+  const at = Math.floor(rand() * (chars.length + 1));
+  switch (Math.floor(rand() * 6)) {
+    case 0: // drop a character
+      chars.splice(at, 1);
+      break;
+    case 1: // drop a span
+      chars.splice(at, 2 + Math.floor(rand() * 40));
+      break;
+    case 2: // a stray bracket, quote or operator
+      chars.splice(at, 0, pick(STRAY));
+      break;
+    case 3: // a stray character outside ASCII
+      chars.splice(at, 0, pick(WIDE));
+      break;
+    case 4: { // drop a line
+      let a = Math.min(at, chars.length);
+      while (a > 0 && chars[a - 1] !== '\n') a--;
+      let b = Math.min(at, chars.length);
+      while (b < chars.length && chars[b] !== '\n') b++;
+      chars.splice(a, b - a + 1);
+      break;
+    }
+    default: { // repeat a span elsewhere
+      const span = chars.slice(at, at + 1 + Math.floor(rand() * 30));
+      chars.splice(Math.floor(rand() * (chars.length + 1)), 0, ...span);
+    }
+  }
+  return chars.join('');
+}
+/** The file's own tokens (see --scramble), in order of appearance. */
+const TOKEN_RE = /[\p{L}\p{N}_]+|[ \t]+|\r?\n[ \t]*|["'`]+|[^\p{L}\p{N}_\s"'`]/gu;
+function tokensOf(text) {
+  return text.match(TOKEN_RE) ?? [];
+}
+/** A text of 5 to 60 of `tokens` drawn by `rand`, characters outside ASCII put in at a rate of its own. */
+function scrambleText(tokens, rand) {
+  if (tokens.length === 0) return '';
+  const n = 5 + Math.floor(rand() * 56);
+  const rate = [0, 0, 0.02, 0.1, 0.3][Math.floor(rand() * 5)];
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    out.push(tokens[Math.floor(rand() * tokens.length)]);
+    if (rand() < rate) out.push(WIDE[Math.floor(rand() * WIDE.length)]);
+  }
+  return out.join('');
+}
+/** mulberry32, seeded by the sweep's seed and the file's path. */
+function generatorFor(label) {
+  let h = 2166136261 ^ (seed >>> 0);
+  for (let i = 0; i < label.length; i++) h = Math.imul(h ^ label.charCodeAt(i), 16777619);
+  let a = h >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const KERNEL_LANGS = new Set(['typescript', 'tsx', 'javascript', 'jsx', 'java', 'python', 'go', 'c', 'cpp', 'rust', 'csharp', 'ruby', 'php', 'swift', 'kotlin', 'r', 'lua', 'luau', 'scala', 'dart',
+  'nix',
+  'vbnet',
+  'terraform',
+  'arkts',
+  'solidity',
+  'erlang',
+  'objc',
+  'pascal',
+  'cobol',
+  'cfscript',
+  'cfquery',
+]);
 const EXTS = new Map([
   ['.ts', 'typescript'], ['.mts', 'typescript'], ['.cts', 'typescript'],
   ['.tsx', 'tsx'], ['.js', 'javascript'], ['.mjs', 'javascript'],
@@ -68,10 +240,31 @@ const EXTS = new Map([
   ['.lua', 'lua'], ['.luau', 'luau'], // R7b batch 4
   ['.scala', 'scala'], ['.sc', 'scala'], // R7b batch 4
   ['.dart', 'dart'], // R7b batch 4
+  ['.nix', 'nix'], // milestone 1 (all-Rust engine)
+  ['.vb', 'vbnet'],
+  ['.tf', 'terraform'], ['.tfvars', 'terraform'], ['.tofu', 'terraform'], // milestone 1 — every routed extension (grammars.ts EXTENSION_MAP)
+  ['.ets', 'arkts'],
+  ['.sol', 'solidity'], // rust-port milestone 1
+  ['.erl', 'erlang'], ['.hrl', 'erlang'], ['.escript', 'erlang'], ['.app', 'erlang'], // Rust port M1
+  // `<app>.app.src` (OTP resource file) is Erlang by its full suffix, which
+  // detectLanguage reads (isErlangAppFile); any other `.src` resolves to
+  // `unknown` there and is skipped.
+  ['.src', 'detect'],
+  // Objective-C: `.h` is content-detected (above); a `.mm` takes the engine's
+  // own path (extractFromSource, the Objective-C++ split) on both arms.
+  ['.m', 'objc'], ['.mm', 'objc'],
+  ['.pas', 'pascal'], ['.dpr', 'pascal'], ['.dpk', 'pascal'], ['.lpr', 'pascal'], // milestone 1 — never .dfm/.fmx (DfmExtractor's); a Pascal .inc rides the .inc detect below
+  ['.cbl', 'cobol'], ['.cob', 'cobol'], ['.cobol', 'cobol'], ['.cpy', 'cobol'], // Rust port M1 (`.CBL`/`.CPY` too: extname lowercased below)
+  // CFML: every file takes the engine's own path (extractFromSource, the CFML
+  // extractor) on both arms; its bare script, `<cfscript>` and `<cfquery>`
+  // bodies and tag expressions reach the kernel as cfscript / cfquery parts.
+  ['.cfc', 'cfml'], ['.cfm', 'cfml'], ['.cfs', 'cfscript'],
 ]);
+/** The languages of a CFML file, and the parts the kernel reads in one. */
+const CFML_FAMILY = new Set(['cfml', 'cfscript', 'cfquery']);
 
 /** Collect candidate files. */
-function collect(p, out) {
+function collect(p, out, root) {
   let st;
   try {
     st = fs.statSync(p); // dangling symlinks (Linux-tree dtc fixtures) throw
@@ -81,7 +274,7 @@ function collect(p, out) {
   if (st.isDirectory()) {
     const base = path.basename(p);
     if (base === 'node_modules' || base === '.git' || base === 'dist' || base === '.codegraph') return;
-    for (const e of fs.readdirSync(p)) collect(path.join(p, e), out);
+    for (const e of fs.readdirSync(p)) collect(path.join(p, e), out, root ?? p);
   } else if (EXTS.has(path.extname(p).toLowerCase())) {
     // Lowercased to match the real indexer's routing (detectLanguage
     // lowercases the extension — `.R` is the dominant real-world casing).
@@ -92,9 +285,11 @@ function collect(p, out) {
     // it rides along when tsx is requested and is re-detected per file below.
     const passes =
       !langFilter ||
-      (lang === 'detect' ? langFilter.has('c') || langFilter.has('cpp') : langFilter.has(lang)) ||
-      ((lang === 'javascript' || lang === 'jsx') && langFilter.has('tsx'));
-    if (passes) out.push({ file: p, lang });
+      (lang === 'detect' ? langFilter.has('c') || langFilter.has('cpp') || langFilter.has('erlang') || langFilter.has('objc') : langFilter.has(lang)) ||
+      ((lang === 'javascript' || lang === 'jsx') && langFilter.has('tsx')) ||
+      (path.extname(p).toLowerCase() === '.inc' && langFilter.has('pascal')) ||
+      (CFML_FAMILY.has(lang) && [...CFML_FAMILY].some((l) => langFilter.has(l)));
+    if (passes) out.push({ file: p, lang, root: root ?? path.dirname(p) });
   }
 }
 
@@ -109,11 +304,15 @@ if (files.length === 0) {
 // As file:// URLs: import() rejects a bare `C:\...` path on Windows
 // (ERR_UNSUPPORTED_ESM_URL_SCHEME).
 const { extractFromSource } = await import(pathToFileURL(dist('extraction/tree-sitter.js')).href);
-const { initGrammars, loadGrammarsForLanguages, detectLanguage } = await import(pathToFileURL(dist('extraction/grammars.js')).href);
+const { initGrammars, loadGrammarsForLanguages, detectLanguage, getParser } = await import(pathToFileURL(dist('extraction/grammars.js')).href);
 const kernel = await import(pathToFileURL(dist('extraction/kernel/index.js')).href);
+const { EXTRACTORS } = await import(pathToFileURL(dist('extraction/languages/index.js')).href);
+const { appendCppMacroMethods } = await import(pathToFileURL(dist('extraction/languages/cpp-macro-methods.js')).href);
 
 await initGrammars();
-await loadGrammarsForLanguages([...KERNEL_LANGS]);
+// `cfml`: the tag-based CFML grammar the CFML extractor walks itself (not a
+// kernel language), so a tag-based file's parts reach the kernel at all.
+await loadGrammarsForLanguages([...KERNEL_LANGS, 'cfml']);
 
 if (!kernel.getKernel()) {
   console.error('kernel .node not found — run: npm run build:kernel');
@@ -197,32 +396,169 @@ let totals = { nodes: 0, edges: 0, refs: 0 };
 
 process.env.CODEGRAPH_KERNEL_LANGS = 'all';
 
-for (const { file, lang: extLang } of files) {
-  const source = fs.readFileSync(file, 'utf8');
+// An Objective-C++ `.mm` file is read by extractFromSource, in parts when the
+// Objective-C++ splitter finds C++ in it (objcpp-extractor.ts), each part
+// through the kernel where its language routes. Its kernel arm is that path,
+// not a whole-file kernel call; how many of its Objective-C kernel calls
+// deferred is counted by wrapping the kernel's entry point.
+const objcCalls = { calls: 0, deferred: 0 };
+// A CFML file is read the same way (cfml-extractor.ts): its parts reach the
+// kernel as cfscript and cfquery calls, counted here per language.
+const cfmlCalls = { cfscript: { calls: 0, deferred: 0 }, cfquery: { calls: 0, deferred: 0 } };
+// Every kernel call's error is kept as well: the reason a file deferred, a
+// parse timeout, or a kernel failure (anything else), on every path.
+let lastKernelError = null;
+const kernelFailures = [];
+let kernelTimeouts = 0;
+let currentLabel = '';
+{
+  const k = kernel.getKernel();
+  const extractFile = k.extractFile.bind(k);
+  const note = (args, err) => {
+    const message = String(err?.message ?? err);
+    lastKernelError = message;
+    if (message.startsWith('timeout:')) kernelTimeouts++;
+    else if (!message.includes('defer:')) kernelFailures.push(`${currentLabel} (${args[2]}): ${message}`);
+    return message;
+  };
+  // Every argument is passed on: Pascal's signatures read a fifth (the source as written).
+  k.extractFile = (...args) => {
+    lastKernelError = null;
+    const counter = args[2] === 'objc' ? objcCalls : cfmlCalls[args[2]];
+    if (!counter) {
+      try {
+        return extractFile(...args);
+      } catch (err) {
+        note(args, err);
+        throw err;
+      }
+    }
+    counter.calls++;
+    try {
+      return extractFile(...args);
+    } catch (err) {
+      if (note(args, err).includes('defer:')) counter.deferred++;
+      throw err;
+    }
+  };
+}
+let engineMm = 0;
+let engineCfml = 0;
+const cfmlParts = () => cfmlCalls.cfscript.calls + cfmlCalls.cfquery.calls;
+const cfmlDeferredParts = () => cfmlCalls.cfscript.deferred + cfmlCalls.cfquery.deferred;
+
+const { parseWithinBudget } = await import(pathToFileURL(dist('extraction/parse-budget.js')).href);
+/** Whether the reference's tree of `text` (after the language's preParse) has an error. */
+function referenceHasError(lang, text, file) {
+  const parser = getParser(lang);
+  if (!parser) return false;
+  const pre = EXTRACTORS[lang]?.preParse ? EXTRACTORS[lang].preParse(text, file) : text;
+  const tree = parseWithinBudget(parser, pre, 10_000);
+  if (!tree) return false;
+  const broken = tree.rootNode.hasError;
+  tree.delete();
+  return broken;
+}
+const compared = { clean: 0, errorTree: 0, errorTreeDiffs: 0, engine: 0 };
+const deferReasons = new Map();
+let wasmTimeouts = 0;
+
+for (const { file, lang: extLang, root } of files) {
+  const written = fs.readFileSync(file, 'utf8');
   const rel = path.relative(ROOT, file);
+  // --damage / --scramble: the file as written, then its damaged copies, then
+  // its scrambled texts, each compared as a file. (The loop's body keeps the
+  // indentation it had without the loop.)
+  const seedPath = path.relative(root, file).split(path.sep).join('/');
+  const rand = damage > 0 ? generatorFor(seedPath) : null;
+  const srand = scramble > 0 ? generatorFor(`scramble:${seedPath}`) : null;
+  const tokens = scramble > 0 ? tokensOf(written) : null;
+  for (let variant = 0; variant <= damage + scramble; variant++) {
+  const source = variant === 0 ? written : variant <= damage ? damageText(written, rand) : scrambleText(tokens, srand);
+  const label = variant === 0 ? rel : variant <= damage ? `${rel}#${variant}` : `${rel}#s${variant - damage}`;
+  currentLabel = label;
+  if (progressFile) fs.writeFileSync(progressFile, label);
   // `.h` resolves C vs C++ by content — the same call the indexer makes; so
   // does `.inc` (PHP vs Pascal, #2279 — a Pascal include is not a kernel file).
   const lang =
     extLang === 'detect' || extLang === 'javascript' || extLang === 'jsx' || path.extname(file).toLowerCase() === '.inc'
       ? detectLanguage(rel, source)
       : extLang;
-  if (!KERNEL_LANGS.has(lang)) continue;
-  if (langFilter && !langFilter.has(lang)) continue;
+  const cfml = CFML_FAMILY.has(lang);
+  if (!KERNEL_LANGS.has(lang) && !cfml) continue;
+  if (langFilter && !langFilter.has(lang) && !(cfml && [...CFML_FAMILY].some((l) => langFilter.has(l)))) continue;
   processed++;
 
   delete process.env.CODEGRAPH_KERNEL; // kernel path on
-  const kres = kernel.tryKernelExtract(rel, source, lang);
+  let kres;
+  if (cfml) {
+    // The engine's path (see cfmlCalls), compared whole: a part the kernel
+    // deferred is the wasm extractor's on both arms. A file whose every
+    // part deferred is counted as a deferred file (and still compared).
+    engineCfml++;
+    const calls = cfmlParts();
+    const deferredBefore = cfmlDeferredParts();
+    kres = extractFromSource(rel, source, lang);
+    const made = cfmlParts() - calls;
+    if (made > 0 && cfmlDeferredParts() - deferredBefore === made) {
+      deferred++;
+      report('cfml-parts-all-deferred', rel);
+    }
+  } else if (lang === 'objc' && path.extname(file).toLowerCase() === '.mm') {
+    // The engine's path (see objcCalls), compared whole: a part the kernel
+    // deferred is the wasm extractor's on both arms. (Counted apart from the
+    // per-file deferrals below; the summary line reports them.)
+    engineMm++;
+    const before = { ...objcCalls };
+    kres = extractFromSource(rel, source, lang);
+    const calls = objcCalls.calls - before.calls;
+    if (calls > 0 && objcCalls.deferred - before.deferred === calls) {
+      report('mm-objc-parts-all-deferred', rel);
+    }
+  } else {
+    lastKernelError = null;
+    kres = kernel.tryKernelExtract(rel, source, lang);
+    // extractFromSource's own post-step for C++ (the methods a file's macros
+    // define), which follows the kernel there as it follows the wasm walker.
+    if (kres && lang === 'cpp') {
+      const preParse = EXTRACTORS.cpp?.preParse;
+      appendCppMacroMethods(kres, rel, source, (text) => (preParse ? preParse(text, rel) : text));
+    }
+  }
   if (!kres) {
     // Expected: files with parse errors defer to wasm (parity by
     // construction — both arms run the same extractor). Counted, and
     // guarded below so a broken kernel can't silently defer everything.
     deferred++;
-    report('kernel-deferred', rel);
+    report('kernel-deferred', label);
+    const reason = lastKernelError === null
+      ? '(no kernel error: a stand-in, or the engine path)'
+      : lastKernelError.includes('defer:')
+        ? lastKernelError.slice(lastKernelError.indexOf('defer:') + 6).trim()
+        : `(not a deferral) ${lastKernelError.split('\n')[0]}`;
+    deferReasons.set(reason, (deferReasons.get(reason) ?? 0) + 1);
     continue;
   }
   process.env.CODEGRAPH_KERNEL = '0'; // wasm path
+  // languages/erlang.ts keeps a file's export set and last function in module
+  // state keyed by its path, and reuses them when the next extraction has the
+  // same path (a known quirk of the reference; the kernel reads each call
+  // afresh). A damaged or scrambled copy is extracted under its file's path,
+  // so another path's extraction comes first: the reference then reads the
+  // copy as an index reads a file.
+  if (lang === 'erlang') extractFromSource('kernel-parity/erlang-memo.erl', 'm() -> ok.\n', 'erlang');
   const wres = extractFromSource(rel, source, lang);
   delete process.env.CODEGRAPH_KERNEL;
+  if (wres.errors.some((e) => /^Parse timed out after|ran past its/.test(e.message ?? ''))) wasmTimeouts++;
+  // A file the kernel read from a tree with an error (the plain path; an
+  // engine-path file's parts are not told apart). Such a file never reached
+  // this compare before the kernel read trees with errors, and its result
+  // carries the reference's parse warning (every file's errors are compared).
+  const enginePath = cfml || path.extname(file).toLowerCase() === '.mm';
+  const errorTree = !enginePath && referenceHasError(lang, source, rel);
+  if (enginePath) compared.engine++;
+  else if (errorTree) compared.errorTree++;
+  else compared.clean++;
 
   totals.nodes += wres.nodes.length;
   totals.edges += wres.edges.length;
@@ -234,17 +570,18 @@ for (const { file, lang: extLang } of files) {
     ['edge', wres.edges.map(canonEdge), kres.edges.map(canonEdge)],
     ['ref', wres.unresolvedReferences.map(canonRef), kres.unresolvedReferences.map(canonRef)],
   ];
+  tables.push(['error', wres.errors.map((e) => JSON.stringify(e)), kres.errors.map((e) => JSON.stringify(e))]);
   for (const [table, wasm, kern] of tables) {
     const { onlyA, onlyB } = diffSets(wasm, kern);
     for (const x of onlyA) {
       fileHasDiff = true;
       const o = JSON.parse(x);
-      report(`${table}:missing-in-kernel:${o.kind ?? ''}`, `${rel}: ${x}`);
+      report(`${table}:missing-in-kernel:${o.kind ?? ''}`, `${label}: ${x}`);
     }
     for (const x of onlyB) {
       fileHasDiff = true;
       const o = JSON.parse(x);
-      report(`${table}:extra-in-kernel:${o.kind ?? ''}`, `${rel}: ${x}`);
+      report(`${table}:extra-in-kernel:${o.kind ?? ''}`, `${label}: ${x}`);
     }
     // ORDER matters too: identical multisets in a different emission order
     // change DB rowids, and resolution iterates refs in rowid order — the
@@ -254,7 +591,7 @@ for (const { file, lang: extLang } of files) {
       for (let i = 0; i < wasm.length; i++) {
         if (wasm[i] !== kern[i]) {
           fileHasDiff = true;
-          report(`${table}:order-mismatch`, `${rel}: index ${i}: wasm=${wasm[i]} kernel=${kern[i]}`);
+          report(`${table}:order-mismatch`, `${label}: index ${i}: wasm=${wasm[i]} kernel=${kern[i]}`);
           break;
         }
       }
@@ -262,15 +599,35 @@ for (const { file, lang: extLang } of files) {
   }
   if (fileHasDiff) {
     filesWithDiffs++;
-    if (listFiles) console.log(`DIFF ${rel}`);
+    if (errorTree) compared.errorTreeDiffs++;
+    if (listFiles) console.log(`DIFF ${label}`);
   } else {
     filesOk++;
+  }
   }
 }
 
 console.log(`\n=== kernel parity: ${filesOk}/${processed} files byte-parity` +
-  ` (${filesWithDiffs} with diffs, ${deferred} deferred-to-wasm)` +
+  ` (${filesWithDiffs} with diffs, ${deferred} deferred-to-wasm` +
+  (engineMm > 0 ? `; ${engineMm} .mm on the engine path, ${objcCalls.deferred}/${objcCalls.calls} Objective-C kernel calls deferred` : '') +
+  (engineCfml > 0
+    ? `; ${engineCfml} CFML on the engine path, kernel calls deferred: cfscript ${cfmlCalls.cfscript.deferred}/${cfmlCalls.cfscript.calls}, cfquery ${cfmlCalls.cfquery.deferred}/${cfmlCalls.cfquery.calls}`
+    : '') +
+  `)` +
   ` | wasm totals: ${totals.nodes} nodes / ${totals.edges} edges / ${totals.refs} refs ===\n`);
+
+console.log(
+  `compared: ${compared.clean} on a clean tree, ${compared.errorTree} on a tree with an error ` +
+    `(${compared.errorTreeDiffs} of them with diffs), ${compared.engine} on the engine path (.mm, CFML)` +
+    (damage > 0 || scramble > 0
+      ? ` | ${files.length} files, ${damage} damaged copies and ${scramble} scrambled texts each, seed ${seed}`
+      : '')
+);
+console.log(`deferred by reason: ${deferReasons.size === 0 ? 'none' : ''}`);
+for (const [reason, n] of [...deferReasons.entries()].sort((a, b) => b[1] - a[1])) console.log(`    ${n}  ${reason}`);
+console.log(`parse timeouts: kernel ${kernelTimeouts}, wasm ${wasmTimeouts}`);
+console.log(`kernel failures (neither defer: nor timeout:): ${kernelFailures.length}`);
+for (const f of kernelFailures.slice(0, maxSamples)) console.log(`    ${f.length > 400 ? f.slice(0, 400) + '…' : f}`);
 
 const sorted = [...buckets.entries()].sort((a, b) => b[1].count - a[1].count);
 for (const [cat, { count, samples }] of sorted) {
@@ -282,11 +639,19 @@ for (const [cat, { count, samples }] of sorted) {
 // languages, routine for macro-heavy C/C++ — see --max-deferral above). A
 // rate past the threshold means the kernel is broken and hiding behind the
 // fallback — fail loudly.
-const deferralRate = deferred / Math.max(processed, 1);
+const deferralRate = Math.max(
+  deferred / Math.max(processed, 1),
+  // A CFML file's parts: a kernel that defers them all hides behind the engine path.
+  cfmlDeferredParts() / Math.max(cfmlParts(), 1)
+);
 if (deferralRate > maxDeferral) {
   console.error(
     `deferral rate ${(deferralRate * 100).toFixed(1)}% exceeds ${(maxDeferral * 100).toFixed(0)}% — kernel likely broken`
   );
+  process.exit(1);
+}
+if (kernelFailures.length > 0) {
+  console.error(`${kernelFailures.length} kernel failure(s) — each is a finding`);
   process.exit(1);
 }
 process.exit(filesWithDiffs > 0 ? 1 : 0);

@@ -9,7 +9,7 @@ import { watchDisabledReason } from '../sync/watch-policy';
 import { getDaemonSocketCandidates } from './daemon-paths';
 import { addWatchdogProgressPaths } from './liveness-watchdog';
 import { connectWithHello } from './proxy';
-import { markWriterReady, readWriterLock, releaseWriterLock, tryAcquireWriterLock } from './writer-lock';
+import { isRebuildRunning, markWriterReady, readWriterLock, releaseWriterLock, tryAcquireWriterLock } from './writer-lock';
 
 /**
  * How long a catch-up the WAL valve stopped waits before it starts again, and
@@ -34,6 +34,8 @@ interface Project {
   refs: number;
   owner: boolean;
   caughtUp: boolean;
+  /** Whether `writer.pid` says `ready: true` since the catch-up; Windows can refuse the first try. */
+  readyPublished: boolean;
   retirement: Promise<void> | null;
   gate: Promise<void> | null;
   socket: Socket | null;
@@ -66,7 +68,7 @@ export function acquireProject(
   let project = projects.get(key);
   if (!project) {
     const cg = open();
-    project = { key, cg, refs: 0, owner: false, caughtUp: false, retirement: null, gate: null, socket: null, options,
+    project = { key, cg, refs: 0, owner: false, caughtUp: false, readyPublished: false, retirement: null, gate: null, socket: null, options,
       dropProgress: null, retryAt: 0, retryDelayMs: 0, timer: setInterval(() => { void ready(root, project!); }, 1000) };
     project.timer.unref();
     projects.set(key, project);
@@ -122,7 +124,14 @@ function retire(root: string, project: Project): Promise<void> {
 
 function ready(root: string, project: Project): Promise<void> {
   if (project.gate) return project.gate;
-  if (project.refs === 0 || (project.owner && project.caughtUp) || (project.socket && !project.socket.destroyed)) {
+  if (project.owner && project.caughtUp) {
+    // Caught up; only its publish in writer.pid may be left, refused while
+    // another process had the file open (Windows). One try per access and per
+    // tick of the timer, until one goes through.
+    if (project.refs > 0 && !project.readyPublished) project.readyPublished = markWriterReady(root);
+    return Promise.resolve();
+  }
+  if (project.refs === 0 || (project.socket && !project.socket.destroyed)) {
     return Promise.resolve();
   }
   // The WAL valve stopped the last catch-up. Every access and the timer below
@@ -159,6 +168,10 @@ async function activate(root: string, project: Project): Promise<void> {
   // before writing: a sync's writes would wait out the rebuild's write lock
   // with this thread blocked.
   if (project.cg.hasPendingIndexRecovery?.()) await project.cg.recoverIndexes();
+  // A server that stepped aside for `codegraph index` has let the writer slot
+  // go for the rebuild to take; never claim it in that gap. The next access or
+  // the timer below tries again once the rebuild is over.
+  if (readWriterLock(root)?.pid !== process.pid && isRebuildRunning(root)) return;
   const writer = tryAcquireWriterLock(root, 'fallback');
   if (writer.kind === 'taken') {
     // Keep a real daemon session, so its idle timeout cannot strand this reader.
@@ -211,7 +224,8 @@ async function activate(root: string, project: Project): Promise<void> {
   }
   await project.cg.sync();
   project.caughtUp = true;
-  markWriterReady(root);
+  // Not published yet is not a failed catch-up: ready() tries again.
+  project.readyPublished = markWriterReady(root);
 }
 
 /** A tool request passes through the daemon's own first-query catch-up gate. */

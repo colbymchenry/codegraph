@@ -151,17 +151,50 @@ export function tryAcquireWriterLock(
   return result;
 }
 
-/** Publish catch-up readiness without exposing a partially-written pidfile. */
-export function markWriterReady(projectRoot: string): void {
+/**
+ * Waits between retries of the readiness publish refused by Windows, each plus
+ * a random 0–24 ms. Whoever waits for `ready` reads writer.pid every 25 ms and
+ * has it open for a good part of each period, so a retry a whole number of
+ * those periods after a refused one can meet the same read again; the random
+ * part puts each retry at an unrelated point of the reader's cycle. Under
+ * 300 ms in all: this runs on the server's main thread, and what these leave
+ * refused the next `ready()` tries again.
+ */
+const READY_RETRY_DELAYS_MS = [10, 15, 25, 45, 80];
+
+/**
+ * Publish catch-up readiness without exposing a partially-written pidfile.
+ * Returns whether the record now says `ready: true`; a record that is not this
+ * process's is left alone. Never throws: a publish that did not go through is
+ * the caller's to try again. Windows refuses the rename while another process
+ * has writer.pid open, even only to read it; there a refusal is retried while
+ * the record is still this process's.
+ */
+export function markWriterReady(projectRoot: string): boolean {
   const pidPath = getWriterPidPath(projectRoot);
-  const info = readWriterLock(projectRoot);
-  if (!info || info.pid !== process.pid) return;
   const tmp = `${pidPath}.${process.pid}.ready.tmp`;
   try {
+    const info = readWriterLock(projectRoot);
+    if (!info || info.pid !== process.pid) return false;
     fs.writeFileSync(tmp, encode({ ...info, ready: true }), { mode: 0o600 });
-    fs.renameSync(tmp, pidPath);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        fs.renameSync(tmp, pidPath);
+        return true;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        const delay = READY_RETRY_DELAYS_MS[attempt];
+        if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(code ?? '') || delay === undefined) {
+          return false;
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay + Math.floor(Math.random() * 25));
+        if (readWriterLock(projectRoot)?.pid !== process.pid) return false;
+      }
+    }
+  } catch {
+    return false;
   } finally {
-    try { fs.unlinkSync(tmp); } catch { /* best-effort */ }
+    try { fs.unlinkSync(tmp); } catch { /* renamed, or never written */ }
   }
 }
 
@@ -248,11 +281,16 @@ export function writerLockHeldMessage(
  * the daemon, so its disconnected proxies cannot reopen SQLite in the gap. */
 /**
  * An index rebuild (`codegraph index`) owns the database. Expected and brief,
- * so the MCP layer answers it as guidance, never as a tool error (#1325).
+ * so the MCP layer answers it as guidance, never as a tool error (#1325): an
+ * agent that has just run the rebuild often calls a tool right away.
  */
 export class RebuildInProgressError extends Error {
   constructor() {
-    super('CodeGraph index rebuild is in progress; retry when it finishes.');
+    super(
+      "This project's CodeGraph index is being rebuilt (`codegraph index`); the rebuild is in progress, " +
+      'so this call was not answered. Ask again in a few seconds: once the rebuild finishes, answers come ' +
+      'from the rebuilt index.'
+    );
     this.name = 'RebuildInProgressError';
   }
 }
@@ -261,8 +299,108 @@ export function assertNoRebuild(root: string): void {
   if (isRebuildInProgress(root)) throw new RebuildInProgressError();
 }
 
+/**
+ * The live writer `codegraph index` waits for, or null. The rebuild stops a
+ * shared daemon and takes its place. A direct-mode server
+ * (`CODEGRAPH_NO_DAEMON=1`) or a launcher serving in-process because the daemon
+ * was unreachable (`fallback`) is the MCP host's own process, which the rebuild
+ * must not stop: that server steps aside on its own once it sees the rebuild's
+ * lock (`MCPEngine`), and the rebuild waits for it to let go. So does any
+ * server, the shared daemon included, holding the project as one it opened by
+ * `projectPath`: its lease holds the lock in `fallback` mode. The holder may
+ * be the calling process itself.
+ */
+export function writerBlockingRebuild(root: string): WriterLockInfo | null {
+  const lock = readWriterLock(root);
+  if (!lock || lock.pid <= 0) return null;
+  // A daemon is stopped by the rebuild; 'rebuild', 'cleanup' and 'handover'
+  // are short-lived holders, not a server that stays.
+  if (lock.mode !== 'direct' && lock.mode !== 'fallback') return null;
+  return lock.pid === process.pid || isProcessAlive(lock.pid) ? lock : null;
+}
+
 /** Whether another live process holds the project's rebuild lock (`codegraph index`). */
 export function isRebuildInProgress(root: string): boolean {
   const lock = readWriterLock(root, 'rebuild.pid');
   return !!lock && lock.pid !== process.pid && isProcessAlive(lock.pid);
 }
+
+/**
+ * Whether a rebuild still owns the project: its rebuild lock, or the writer
+ * lock it holds while it recreates and indexes the database, names a live
+ * process other than this one. A server that stepped aside comes back once
+ * this is false; a killed rebuild leaves both files naming a dead process,
+ * which counts as finished.
+ */
+export function isRebuildRunning(root: string): boolean {
+  if (isRebuildInProgress(root)) return true;
+  const writer = readWriterLock(root);
+  return !!writer && writer.mode === 'rebuild' && writer.pid !== process.pid && isProcessAlive(writer.pid);
+}
+
+/**
+ * How long `codegraph index` waits for a server holding the project in
+ * `direct` or `fallback` mode (a direct-mode or fallback server's own project,
+ * or a project any server, the shared daemon included, opened by
+ * `projectPath`) to step aside before it fails as it did before servers
+ * stepped aside. What the
+ * server finishes before it lets go is a tool call or a sync already running
+ * (cutting either off would answer the agent with an error or leave the write
+ * half done); on a normal project that is well under a second, and a startup
+ * catch-up of a large one can take tens of seconds. A holder that has not let
+ * go within a minute is an older CodeGraph that never steps aside, or a wedged
+ * one, and failing then keeps the agent's shell from waiting out its own
+ * command timeout (two minutes in Claude Code). `CODEGRAPH_REBUILD_WAIT_MS`
+ * overrides it.
+ */
+export const REBUILD_HANDOVER_WAIT_MS = 60_000;
+
+/** {@link REBUILD_HANDOVER_WAIT_MS}, or `CODEGRAPH_REBUILD_WAIT_MS` when that is a whole number of milliseconds. */
+export function rebuildHandoverWaitMs(): number {
+  const raw = process.env.CODEGRAPH_REBUILD_WAIT_MS;
+  if (raw === undefined || raw === '') return REBUILD_HANDOVER_WAIT_MS;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 ? n : REBUILD_HANDOVER_WAIT_MS;
+}
+
+/**
+ * Take the writer lock for a rebuild (mode `rebuild`). When a direct-mode or
+ * fallback server holds it ({@link writerBlockingRebuild}), wait up to
+ * `timeoutMs` for that server to step aside; `onWait` is told once whom it
+ * waits for. Any other holder, or one still there at the deadline, is returned
+ * as `taken` for the caller to report. The caller must already hold
+ * `rebuild.pid`: that is what tells the server to step aside.
+ */
+export async function acquireWriterLockForRebuild(
+  root: string,
+  timeoutMs: number,
+  onWait?: (holder: WriterLockInfo) => void,
+  opts: { pollMs?: number; sleep?: (ms: number) => Promise<void> } = {},
+): Promise<WriterAcquireResult> {
+  const pollMs = opts.pollMs ?? 100;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); }));
+  const deadline = Date.now() + timeoutMs;
+  let told = false;
+  for (;;) {
+    const result = tryAcquireWriterLock(root, 'rebuild');
+    if (result.kind === 'acquired') return result;
+    const holder = writerBlockingRebuild(root);
+    // Taken, yet no record can be read: released between the two reads, or a
+    // file being written or deleted (on Windows a deleted file another handle
+    // still has open stays, unreadable, until that handle closes). Try again
+    // soon, without spinning on one that stays that way.
+    if (!holder && !readWriterLock(root) && Date.now() < deadline) {
+      await sleep(Math.max(1, Math.min(UNREADABLE_LOCK_RETRY_MS, deadline - Date.now())));
+      continue;
+    }
+    if (!holder || holder.pid === process.pid || Date.now() >= deadline) return result;
+    if (!told) {
+      told = true;
+      onWait?.(holder);
+    }
+    await sleep(Math.max(1, Math.min(pollMs, deadline - Date.now())));
+  }
+}
+
+/** How soon {@link acquireWriterLockForRebuild} tries again when the lock is taken but cannot be read. */
+const UNREADABLE_LOCK_RETRY_MS = 5;

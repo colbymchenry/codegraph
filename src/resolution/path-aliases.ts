@@ -31,6 +31,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { logDebug } from '../errors';
+import { readRegularFileSync } from '../file-limits';
 import { escapesRoot } from '../utils';
 
 /** A single alias pattern from `compilerOptions.paths`. */
@@ -234,7 +235,7 @@ function loadEffectiveOptions(
 
 function readTsconfigLike(filePath: string): RawTsconfig | null {
   try {
-    const raw = fs.readFileSync(filePath, 'utf-8');
+    const raw = readRegularFileSync(filePath, 'utf-8');
     const parsed = JSON.parse(stripJsonc(raw)) as RawTsconfig;
     return parsed && typeof parsed === 'object' ? parsed : null;
   } catch (err) {

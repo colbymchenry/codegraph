@@ -17,9 +17,25 @@
 //! multi-case enum entries minting only the first case, `/** */` block docs
 //! ignored AND chain-breaking, init/deinit/subscript minting no nodes with
 //! their bodies routed through visitNode (calls → class, static reads →
-//! nothing). Positions in UTF-16 code units. Files with parse errors defer
-//! to wasm (structurally high incidence, 9–27% — the sweep runs
-//! --max-deferral 0.3 by measured both-arm reality).
+//! nothing). Positions in UTF-16 code units.
+//!
+//! A file whose tree has an error (from under 1% of a project's Swift files
+//! to 13%, and 28% of the compiler's own test inputs: `#if` around half a
+//! declaration, syntax newer than the grammar) is read here too, from the
+//! reference's own UTF-16 tree, when it is all ASCII (policy `Ascii`, see
+//! `tree::policy_for`: tree-sitter-swift's scanner asks the platform about
+//! characters); one outside ASCII still defers. The text is the one the
+//! route point pre-parsed (`joinSwiftCompositionContinuations`), as the wasm
+//! arm parses: nothing here reads the source as written. What the walker
+//! needed on such trees (docs/design/kernel-error-trees.md, Swift's table):
+//! the parse warning of a file with no symbol; the member branch for a
+//! `#selector(…)` callee (a difference on clean trees too); an EMPTY name (a
+//! zero-width MISSING node, or a `bang` around one: a nested `func (x: T) ->
+//! U { … }`) treated as the reference's `if (!name)` treats it; the
+//! reference's loops where it continues rather than returns; the enum
+//! entry's `class_body` and the value-reference scope's next sibling, which
+//! a clean tree never holds; and JavaScript's `trim()` wherever the
+//! reference trims.
 
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
@@ -32,7 +48,7 @@ use crate::textutil as util;
 use regex::Regex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
-use tree_sitter::{Node, Parser};
+use crate::tree::{Node, Parser};
 
 const MAX_VALUE_REF_NODES: usize = 20_000;
 
@@ -98,16 +114,8 @@ fn capitalized_re() -> &'static Regex {
 }
 
 /// JS `\s` for the chained-call inner-callee strip (`.replace(/\s+/g, '')`).
-fn is_js_space(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n' | '\x0B' | '\x0C' | '\r' | ' ' | '\u{00A0}' | '\u{1680}'
-            | '\u{2000}'..='\u{200A}' | '\u{2028}' | '\u{2029}' | '\u{202F}' | '\u{205F}'
-            | '\u{3000}' | '\u{FEFF}'
-    )
-}
 fn strip_js_ws(s: &str) -> String {
-    s.chars().filter(|c| !is_js_space(*c)).collect()
+    s.chars().filter(|c| !util::is_js_space(*c)).collect()
 }
 
 /// SWIFT_TYPE_PATH_RECEIVER (tree-sitter.ts): `API.PackageController.GetRoute` —
@@ -220,7 +228,7 @@ struct SwiftPropInfo<'t> {
 pub struct Walker<'t> {
     src: &'t str,
     file_path: &'t str,
-    line_starts: Vec<usize>,
+    line_starts: util::LineStarts,
     arena: Arena,
     node_id_allocator: ids::NodeIdAllocator,
     tables: Tables,
@@ -232,6 +240,8 @@ pub struct Walker<'t> {
     fs_values: HashMap<String, u32>,
     fs_value_counts: HashMap<String, u32>,
     value_scopes: Vec<ValueScope<'t>>,
+    /// The tree has an error: only then is a value scope's next sibling asked for.
+    tree_has_error: bool,
 }
 
 pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
@@ -241,10 +251,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(swift) failed: {e}"))?;
-    let tree = crate::parse_budget::parse(&mut parser, source)?;
-    if tree.root_node().has_error() {
-        return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
-    }
+    let tree = crate::tree::parse(&mut parser, source, "swift")?;
 
     let mut w = Walker {
         src: source,
@@ -261,6 +268,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
         fs_values: HashMap::new(),
         fs_value_counts: HashMap::new(),
         value_scopes: Vec::new(),
+        tree_has_error: tree.root_node().has_error(),
     };
 
     let line_count = source.bytes().filter(|b| *b == b'\n').count() as u32 + 1;
@@ -297,8 +305,15 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     w.flush_value_refs(tree.root_node());
     w.stack.pop();
 
+    // `extract`'s parse warning: a tree with an error and no symbol (every
+    // node but the file is one; Swift has no re-export import).
+    let errors = if tree.root_node().has_error() && w.node_ids.len() <= 1 {
+        w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else {
+        NONE_STR
+    };
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
+    let meta = build_meta(&w.tables, w.arena.len(), errors, duration_ms);
     Ok(EmitOut {
         meta,
         nodes: w.tables.nodes,
@@ -322,10 +337,8 @@ fn first_simple_identifier<'t>(node: Option<Node<'t>>) -> Option<Node<'t>> {
         if n.kind() == "simple_identifier" {
             return Some(n);
         }
-        for i in 0..n.named_child_count() {
-            if let Some(c) = n.named_child(i) {
-                q.push_back(c);
-            }
+        for c in n.named_children(&mut n.walk()) {
+            q.push_back(c);
         }
     }
     None
@@ -336,8 +349,7 @@ fn first_simple_identifier<'t>(node: Option<Node<'t>>) -> Option<Node<'t>> {
 fn last_simple_identifier<'t>(node: Node<'t>) -> Option<Node<'t>> {
     stack_guard!();
     let mut found: Option<Node<'t>> = None;
-    for i in 0..node.named_child_count() {
-        let Some(child) = node.named_child(i) else { continue };
+    for child in node.named_children(&mut node.walk()) {
         if child.kind() == "simple_identifier" {
             found = Some(child);
         }
@@ -364,10 +376,12 @@ impl<'t> Walker<'t> {
     fn top_row(&self) -> u32 {
         self.stack.last().map(|s| s.row).unwrap_or(0)
     }
+    /// isInsideClassLikeNode: `enum_member` too (an enum entry's `class_body`,
+    /// extract_enum; `union` is never pushed here).
     fn inside_class_like(&self) -> bool {
         self.stack
             .last()
-            .map(|s| matches!(s.kind, "class" | "struct" | "interface" | "trait" | "enum" | "module"))
+            .map(|s| matches!(s.kind, "class" | "struct" | "interface" | "trait" | "enum" | "module" | "enum_member"))
             .unwrap_or(false)
     }
 
@@ -500,16 +514,21 @@ impl<'t> Walker<'t> {
 
     /// extractName incl. the resolveName hook: a multi-segment extension name
     /// (`extension KF.Builder`) takes the LAST type_identifier's text.
+    /// `if (hookName)`: an empty last segment (a zero-width MISSING
+    /// type_identifier) is no answer, and the `name` field's text is read.
     fn extract_name(&self, node: Node) -> String {
         if node.kind() == "class_declaration" {
             if let Some(name_node) = node.child_by_field_name("name") {
                 if name_node.kind() == "user_type" {
-                    let ids: Vec<Node> = (0..name_node.named_child_count())
-                        .filter_map(|i| name_node.named_child(i))
+                    let ids: Vec<Node> = name_node
+                        .named_children(&mut name_node.walk())
                         .filter(|c| c.kind() == "type_identifier")
                         .collect();
                     if ids.len() > 1 {
-                        return self.text(ids[ids.len() - 1]).to_string();
+                        let last = self.text(ids[ids.len() - 1]);
+                        if !last.is_empty() {
+                            return last.to_string();
+                        }
                     }
                 }
             }
@@ -517,11 +536,9 @@ impl<'t> Walker<'t> {
         if let Some(name_node) = node.child_by_field_name("name") {
             return self.text(name_node).to_string();
         }
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                if matches!(c.kind(), "identifier" | "type_identifier" | "simple_identifier" | "constant") {
-                    return self.text(c).to_string();
-                }
+        for c in node.named_children(&mut node.walk()) {
+            if matches!(c.kind(), "identifier" | "type_identifier" | "simple_identifier" | "constant") {
+                return self.text(c).to_string();
             }
         }
         "<anonymous>".to_string()
@@ -531,8 +548,7 @@ impl<'t> Walker<'t> {
     /// default INTERNAL. `open` → internal, `fileprivate` → private (via the
     /// 'private' substring), `public private(set)` → public (first match).
     fn visibility_of(&self, node: Node) -> u8 {
-        for i in 0..node.child_count() {
-            let Some(child) = node.child(i) else { continue };
+        for child in node.children(&mut node.walk()) {
             if child.kind() == "modifiers" {
                 let text = self.text(child);
                 if text.contains("public") {
@@ -576,8 +592,7 @@ impl<'t> Walker<'t> {
     /// generics stripped non-nesting; Void → None.
     fn return_type_of(&self, node: Node) -> Option<String> {
         let mut seen_name = false;
-        for i in 0..node.named_child_count() {
-            let Some(child) = node.named_child(i) else { continue };
+        for child in node.named_children(&mut node.walk()) {
             if child.kind() == "simple_identifier" && !seen_name {
                 seen_name = true;
                 continue;
@@ -590,17 +605,17 @@ impl<'t> Walker<'t> {
             }
             let type_node = match child.kind() {
                 "user_type" => Some(child),
-                "optional_type" => (0..child.named_child_count())
-                    .filter_map(|j| child.named_child(j))
-                    .find(|c| c.kind() == "user_type"),
+                "optional_type" => child.named_children(&mut child.walk()).find(|c| c.kind() == "user_type"),
                 _ => None,
             };
-            if child.kind() == "user_type" || child.kind() == "optional_type" {
-                let Some(t) = type_node else { return None };
+            // `if (typeNode)`: an optional_type that holds no user_type
+            // (`[Int]?`) is passed over and the loop goes on.
+            if let Some(t) = type_node {
                 let name = generic_args_re()
-                    .replace_all(self.text(t).trim(), "")
+                    .replace_all(util::js_trim(self.text(t)), "")
                     .into_owned();
-                let last = name.rsplit('.').next().unwrap_or("").trim();
+                // `split('.').pop()?.trim()`: the last piece, JavaScript's trim.
+                let last = util::js_trim(name.rsplit('.').next().unwrap_or(""));
                 if last.is_empty() || !ascii_ident_re().is_match(last) || last == "Void" {
                     return None;
                 }
@@ -620,8 +635,9 @@ impl<'t> Walker<'t> {
         let binding = (0..node.named_child_count())
             .filter_map(|i| node.named_child(i))
             .find(|c| c.kind() == "value_binding_pattern");
+        // `trimStart()`: JavaScript's whitespace.
         let is_let = binding
-            .map(|b| self.text(b).trim_start().starts_with("let"))
+            .map(|b| self.text(b).trim_start_matches(util::is_js_space).starts_with("let"))
             .unwrap_or(false);
         let is_computed = (0..node.named_child_count())
             .filter_map(|i| node.named_child(i))
@@ -649,16 +665,14 @@ impl<'t> Walker<'t> {
             // classifyClassNode: `struct`/`enum` keyword children; actor and
             // extension fall through to 'class'.
             let mut classified = "class";
-            for i in 0..node.child_count() {
-                if let Some(c) = node.child(i) {
-                    if c.kind() == "struct" {
-                        classified = "struct";
-                        break;
-                    }
-                    if c.kind() == "enum" {
-                        classified = "enum";
-                        break;
-                    }
+            for c in node.children(&mut node.walk()) {
+                if c.kind() == "struct" {
+                    classified = "struct";
+                    break;
+                }
+                if c.kind() == "enum" {
+                    classified = "enum";
+                    break;
                 }
             }
             match classified {
@@ -694,10 +708,8 @@ impl<'t> Walker<'t> {
         // emit NOTHING (the pass is body-walker-only).
 
         if !skip_children {
-            for i in 0..node.named_child_count() {
-                if let Some(c) = node.named_child(i) {
-                    self.visit_node(c);
-                }
+            for c in node.named_children(&mut node.walk()) {
+                self.visit_node(c);
             }
         }
     }
@@ -783,10 +795,8 @@ impl<'t> Walker<'t> {
     fn walk_attr_args(&mut self, n: Node<'t>) {
         stack_guard!();
         self.extract_static_member_ref(n);
-        for i in 0..n.named_child_count() {
-            if let Some(c) = n.named_child(i) {
-                self.walk_attr_args(c);
-            }
+        for c in n.named_children(&mut n.walk()) {
+            self.walk_attr_args(c);
         }
     }
 
@@ -810,24 +820,26 @@ impl<'t> Walker<'t> {
         self.extract_static_member_ref(node);
 
         if kind == "function_declaration" {
+            // `nestedName && nestedName !== '<anonymous>'`: a function whose
+            // name is empty (`func (x: Int) -> Int { … }` in a body: the name
+            // is a `bang` around a zero-width MISSING `!`) is walked as any
+            // node, its calls the enclosing scope's.
             let name = self.extract_name(node);
-            if name != "<anonymous>" {
+            if !name.is_empty() && name != "<anonymous>" {
                 self.extract_function(node);
                 return;
             }
         }
         if kind == "class_declaration" {
             let mut classified = "class";
-            for i in 0..node.child_count() {
-                if let Some(c) = node.child(i) {
-                    if c.kind() == "struct" {
-                        classified = "struct";
-                        break;
-                    }
-                    if c.kind() == "enum" {
-                        classified = "enum";
-                        break;
-                    }
+            for c in node.children(&mut node.walk()) {
+                if c.kind() == "struct" {
+                    classified = "struct";
+                    break;
+                }
+                if c.kind() == "enum" {
+                    classified = "enum";
+                    break;
                 }
             }
             match classified {
@@ -842,10 +854,8 @@ impl<'t> Walker<'t> {
             return;
         }
 
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                self.visit_for_calls_and_structure(c);
-            }
+        for c in node.named_children(&mut node.walk()) {
+            self.visit_for_calls_and_structure(c);
         }
     }
 
@@ -916,10 +926,8 @@ impl<'t> Walker<'t> {
         self.extract_decorators_for(node, row);
         self.stack.push(Scope { row, kind: "class", name });
         let body = node.child_by_field_name("body").unwrap_or(node);
-        for i in 0..body.named_child_count() {
-            if let Some(c) = body.named_child(i) {
-                self.visit_node(c);
-            }
+        for c in body.named_children(&mut body.walk()) {
+            self.visit_node(c);
         }
         self.stack.pop();
     }
@@ -938,10 +946,8 @@ impl<'t> Walker<'t> {
         self.extract_inheritance(node, row);
         // NO extractDecoratorsFor for structs (`@main struct` emits nothing).
         self.stack.push(Scope { row, kind: "struct", name });
-        for i in 0..body.named_child_count() {
-            if let Some(c) = body.named_child(i) {
-                self.visit_node(c);
-            }
+        for c in body.named_children(&mut body.walk()) {
+            self.visit_node(c);
         }
         self.stack.pop();
     }
@@ -960,10 +966,22 @@ impl<'t> Walker<'t> {
         // String — extends refs have NO builtin filter). NO decorates.
         self.extract_inheritance(node, row);
         self.stack.push(Scope { row, kind: "enum", name });
-        for i in 0..body.named_child_count() {
-            let Some(child) = body.named_child(i) else { continue };
+        for child in body.named_children(&mut body.walk()) {
             if child.kind() == "enum_entry" {
-                self.extract_enum_members(child);
+                let member = self.extract_enum_members(child);
+                // An entry's own `class_body` (Java's `PLUS { … }`) is walked
+                // with the member pushed. The grammar gives an enum_entry
+                // none; kept as the reference's text.
+                if let Some((row, name)) = member {
+                    let entry_body = child.named_children(&mut child.walk()).find(|c| c.kind() == "class_body");
+                    if let Some(entry_body) = entry_body {
+                        self.stack.push(Scope { row, kind: "enum_member", name });
+                        for inner in entry_body.named_children(&mut entry_body.walk()) {
+                            self.visit_node(inner);
+                        }
+                        self.stack.pop();
+                    }
+                }
             } else {
                 self.visit_node(child);
             }
@@ -971,14 +989,34 @@ impl<'t> Walker<'t> {
         self.stack.pop();
     }
 
-    fn extract_enum_members(&mut self, node: Node<'t>) {
-        // `name` field = the FIRST case name only — `case put, delete` mints
-        // ONLY `put` (the identifier-scan fallback is dead, the field always
-        // resolves). Associated/raw values never walked.
+    /// extractEnumMembers: the `name` field = the FIRST case name only —
+    /// `case put, delete` mints ONLY `put`. Associated/raw values never
+    /// walked. The fallbacks (each identifier-like child, else the entry's
+    /// own text when it has no named child) are the reference's text; the
+    /// grammar's `name` is required, so a MISSING node keeps the field.
+    /// Returns the member made first (row, name).
+    fn extract_enum_members(&mut self, node: Node<'t>) -> Option<(u32, String)> {
         if let Some(name_node) = node.child_by_field_name("name") {
             let name = self.text(name_node).to_string();
-            self.create_node("enum_member", &name, node, Extra::default());
+            return self.create_node("enum_member", &name, node, Extra::default()).map(|row| (row, name));
         }
+        let mut first: Option<(u32, String)> = None;
+        let mut found = false;
+        for child in node.named_children(&mut node.walk()) {
+            if matches!(child.kind(), "simple_identifier" | "identifier" | "property_identifier") {
+                let name = self.text(child).to_string();
+                let created = self.create_node("enum_member", &name, child, Extra::default());
+                if first.is_none() {
+                    first = created.map(|row| (row, name));
+                }
+                found = true;
+            }
+        }
+        if !found && node.named_child_count() == 0 {
+            let name = self.text(node).to_string();
+            return self.create_node("enum_member", &name, node, Extra::default()).map(|row| (row, name));
+        }
+        first
     }
 
     fn extract_interface(&mut self, node: Node<'t>) {
@@ -992,10 +1030,8 @@ impl<'t> Walker<'t> {
         self.extract_inheritance(node, row);
         self.stack.push(Scope { row, kind: "interface", name });
         let body = node.child_by_field_name("body").unwrap_or(node);
-        for i in 0..body.named_child_count() {
-            if let Some(c) = body.named_child(i) {
-                self.visit_node(c);
-            }
+        for c in body.named_children(&mut body.walk()) {
+            self.visit_node(c);
         }
         self.stack.pop();
     }
@@ -1043,7 +1079,7 @@ impl<'t> Walker<'t> {
     }
 
     fn extract_import(&mut self, node: Node<'t>) {
-        let import_text = self.text(node).trim().to_string();
+        let import_text = util::js_trim(self.text(node)).to_string();
         let identifier = (0..node.named_child_count())
             .filter_map(|i| node.named_child(i))
             .find(|c| c.kind() == "identifier");
@@ -1082,7 +1118,15 @@ impl<'t> Walker<'t> {
         let func = peel_call_wrappers(func, self.src);
         let mut callee_name = String::new();
 
-        if func.kind() == "navigation_expression" {
+        // The reference's member branch takes five callee kinds. Swift's
+        // grammar has three of them: `navigation_expression`, and
+        // `selector_expression` and `attribute`, which reach it as a callee
+        // (`#selector(f)(x)`) or in a tree with an error. The other two are
+        // kept for the reference's text.
+        if matches!(
+            func.kind(),
+            "navigation_expression" | "selector_expression" | "attribute" | "member_expression" | "field_expression"
+        ) {
             // property = property/field fields (null) → namedChild(1), with
             // the navigation_suffix simple_identifier unwrap.
             let property = func
@@ -1220,8 +1264,7 @@ impl<'t> Walker<'t> {
     /// (conformances included; `: Module.Base` takes `Module`).
     fn extract_inheritance(&mut self, node: Node<'t>, class_row: u32) {
         let extends_kind = edge_kind_index("extends").unwrap();
-        for i in 0..node.named_child_count() {
-            let Some(child) = node.named_child(i) else { continue };
+        for child in node.named_children(&mut node.walk()) {
             if child.kind() != "inheritance_specifier" {
                 continue;
             }
@@ -1266,53 +1309,34 @@ impl<'t> Walker<'t> {
             }
             return;
         }
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                self.extract_type_refs_from_subtree(c, from_row);
-            }
+        for c in node.named_children(&mut node.walk()) {
+            self.extract_type_refs_from_subtree(c, from_row);
         }
     }
 
     /// extractDecoratorsFor — swift `attribute` nodes inside `modifiers`.
     /// Coverage: functions/methods/classes/dedicated-branch properties only.
     fn extract_decorators_for(&mut self, decl: Node<'t>, decorated_row: u32) {
-        for i in 0..decl.named_child_count() {
-            let Some(child) = decl.named_child(i) else { continue };
+        for child in decl.named_children(&mut decl.walk()) {
             self.consider_decorator(child, decorated_row);
             if child.kind() == "modifiers" {
-                for j in 0..child.named_child_count() {
-                    if let Some(m) = child.named_child(j) {
-                        self.consider_decorator(m, decorated_row);
-                    }
+                for m in child.named_children(&mut child.walk()) {
+                    self.consider_decorator(m, decorated_row);
                 }
             }
         }
         // Preceding-sibling scan — swift attributes are never siblings; the
         // scan stops at the first non-decorator sibling immediately.
-        let Some(parent) = decl.parent() else { return };
-        let decl_start = decl.start_byte();
-        let mut decl_idx: isize = -1;
-        for i in 0..parent.named_child_count() {
-            if let Some(sib) = parent.named_child(i) {
-                if sib.start_byte() == decl_start {
-                    decl_idx = i as isize;
-                    break;
-                }
+        // Walked back from the declaration itself. Finding its place first, by counting the
+        // parent's children from the start, cost each declaration as much as it has
+        // siblings before it: a file of twenty thousand took minutes.
+        let mut sibling = decl.prev_named_sibling();
+        while let Some(sib) = sibling {
+            if !matches!(sib.kind(), "decorator" | "annotation" | "marker_annotation") {
+                break;
             }
-        }
-        if decl_idx > 0 {
-            let mut j = decl_idx - 1;
-            while j >= 0 {
-                let Some(sib) = parent.named_child(j as usize) else {
-                    j -= 1;
-                    continue;
-                };
-                if !matches!(sib.kind(), "decorator" | "annotation" | "marker_annotation") {
-                    break;
-                }
-                self.consider_decorator(sib, decorated_row);
-                j -= 1;
-            }
+            self.consider_decorator(sib, decorated_row);
+            sibling = sib.prev_named_sibling();
         }
     }
 
@@ -1321,8 +1345,7 @@ impl<'t> Walker<'t> {
             return;
         }
         let mut target: Option<Node> = None;
-        for i in 0..n.named_child_count() {
-            let Some(child) = n.named_child(i) else { continue };
+        for child in n.named_children(&mut n.walk()) {
             if child.kind() == "call_expression" {
                 target = child.child_by_field_name("function").or_else(|| child.named_child(0));
                 if target.is_some() {
@@ -1370,10 +1393,8 @@ impl<'t> Walker<'t> {
         let mut values: Vec<Node> = Vec::new();
         match mode {
             Mode::Args | Mode::List => {
-                for i in 0..node.named_child_count() {
-                    if let Some(c) = node.named_child(i) {
-                        values.push(c);
-                    }
+                for c in node.named_children(&mut node.walk()) {
+                    values.push(c);
                 }
             }
             Mode::Rhs => {
@@ -1391,7 +1412,7 @@ impl<'t> Walker<'t> {
                         .captures(lhs_text)
                         .and_then(|c| c.get(1))
                         .map(|m| m.as_str());
-                    let rhs_text = self.text(rhs).trim();
+                    let rhs_text = util::js_trim(self.text(rhs));
                     if !(lhs_last.is_some() && lhs_last == Some(rhs_text)) {
                         values.push(rhs);
                     }
@@ -1446,7 +1467,7 @@ impl<'t> Walker<'t> {
                     }
                 });
                 if let (Some(l), Some(val)) = (label, value) {
-                    if self.text(l).trim() == self.text(val).trim() {
+                    if util::js_trim(self.text(l)) == util::js_trim(self.text(val)) {
                         return;
                     }
                 }
@@ -1468,7 +1489,7 @@ impl<'t> Walker<'t> {
                     self.push_fn_ref_cand(from, name, last);
                     return;
                 }
-                let name = self.text(inner).trim().to_string();
+                let name = util::js_trim(self.text(inner)).to_string();
                 self.push_fn_ref_cand(from, &name, inner);
             }
             _ => {}
@@ -1506,10 +1527,8 @@ impl<'t> Walker<'t> {
             return;
         }
         self.maybe_capture_fn_refs(node);
-        for i in 0..node.named_child_count() {
-            if let Some(c) = node.named_child(i) {
-                self.scan_fn_ref_subtree(c, depth + 1);
-            }
+        for c in node.named_children(&mut node.walk()) {
+            self.scan_fn_ref_subtree(c, depth + 1);
         }
     }
 
@@ -1584,8 +1603,7 @@ impl<'t> Walker<'t> {
                             *decl_counts.entry(nm).or_insert(0) += 1;
                         }
                     } else {
-                        for i in 0..left.named_child_count() {
-                            let Some(c) = left.named_child(i) else { continue };
+                        for c in left.named_children(&mut left.walk()) {
                             if matches!(c.kind(), "identifier" | "simple_identifier") {
                                 let nm = self.text(c);
                                 if targets.contains_key(nm) {
@@ -1619,10 +1637,8 @@ impl<'t> Walker<'t> {
                     }
                 }
             }
-            for i in 0..n.named_child_count() {
-                if let Some(c) = n.named_child(i) {
-                    dstack.push(c);
-                }
+            for c in n.named_children(&mut n.walk()) {
+                dstack.push(c);
             }
         }
         let shadowed: Vec<String> = decl_counts
@@ -1641,6 +1657,27 @@ impl<'t> Walker<'t> {
         for scope in &scopes {
             let mut seen: HashSet<&str> = HashSet::new();
             let mut stack: Vec<Node> = vec![scope.node];
+            // flushValueRefs takes in the scope node's next named sibling when
+            // it is a `function_body` or a `block` (Dart's and Pascal's
+            // bodies), pushed last, walked first. tree-sitter is asked only
+            // of a tree with an error: on a clean Swift tree no scope node
+            // (a function_declaration, property_declaration or
+            // protocol_property_declaration) is ever followed by one. The
+            // grammar has no `block` node (its `_block` is hidden), and a
+            // `function_body` is the last child of a function, `init`,
+            // `deinit` or protocol function declaration, after the parts of
+            // its own head (name, parameters, `throws`, return type, `where`
+            // clause), never after a declaration; and over the 3,780 clean
+            // Swift files of seven projects, the reference's parser gives no
+            // node of a scope's kind a `function_body` or `block` for its next
+            // named sibling (nor in their 636 files with an error).
+            if self.tree_has_error {
+                if let Some(sib) = scope.node.next_named_sibling() {
+                    if matches!(sib.kind(), "function_body" | "block") {
+                        stack.push(sib);
+                    }
+                }
+            }
             let mut visited = 0usize;
             while let Some(n) = stack.pop() {
                 if visited >= MAX_VALUE_REF_NODES {
@@ -1671,10 +1708,8 @@ impl<'t> Walker<'t> {
                         }
                     }
                 }
-                for i in 0..n.named_child_count() {
-                    if let Some(c) = n.named_child(i) {
-                        stack.push(c);
-                    }
+                for c in n.named_children(&mut n.walk()) {
+                    stack.push(c);
                 }
             }
         }
@@ -1683,7 +1718,7 @@ impl<'t> Walker<'t> {
 
 /// The shared decorator-name normalization: strip `<...` from the first `<`
 /// (index > 0), keep the segment after the last `.`/`::`, strip ONE leading
-/// `:` or `.`, trim.
+/// `:` or `.`, trim (JavaScript's `trim()`).
 fn strip_generic_and_qualifier(raw: &str) -> String {
     let mut name = raw.to_string();
     if let Some(lt) = name.find('<') {
@@ -1702,7 +1737,7 @@ fn strip_generic_and_qualifier(raw: &str) -> String {
             name.remove(0);
         }
     }
-    name.trim().to_string()
+    util::js_trim(&name).to_string()
 }
 
 fn opt_str(arena: &mut Arena, s: Option<&str>) -> StrRef {

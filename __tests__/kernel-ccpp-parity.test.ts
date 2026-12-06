@@ -14,8 +14,10 @@
  *     the kernel arm (docs/design/ccpp-kernel-port-checklist.md, decision 1/2).
  *
  * Files with parse errors — including the spaced explicit-operator CALL-SITE
- * shape (#1247), which rides an ERROR node — must DEFER to wasm (`defer:`),
- * asserted below. The full-repo sweep lives in scripts/kernel-parity.mjs
+ * shape (#1247), which rides an ERROR node — are read by the kernel itself
+ * from their UTF-16 parse, the reference's tree, and must equal the wasm
+ * extractor's result (C always; C++ when the text is all ASCII, else it
+ * defers, `defer:`), asserted below. The full-repo sweep lives in scripts/kernel-parity.mjs
  * (redis/git/fmt et al., run for the §5 gate); this suite keeps the invariant
  * alive in `npm test`. Skips when no kernel binary is staged;
  * CODEGRAPH_KERNEL_EXPECT=1 turns that into a failure (kernel-scaffold.test.ts).
@@ -331,7 +333,7 @@ describe.skipIf(!kernelBuilt)('kernel C/C++ extraction parity', () => {
     assertParity(`fixtures/${name} (crlf)`, crlf, lang);
   });
 
-  it('spaced explicit-operator call sites defer to the wasm extractor (#1247 rides an ERROR node)', () => {
+  it('spaced explicit-operator call sites (#1247 rides an ERROR node): the kernel reads them as the wasm extractor does', () => {
     const source = [
       'struct It { int operator*() const { return 1; } };',
       'int read_it(const It &it) { return it.operator *(); }',
@@ -339,25 +341,33 @@ describe.skipIf(!kernelBuilt)('kernel C/C++ extraction parity', () => {
     ].join('\n');
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
-    expect(tryKernelExtract('src/op.cpp', source, 'cpp')).toBeNull();
-    // The seam still serves the file — through the wasm path, where the
-    // operator-call recovery emits the `it.operator*` ref.
+    const viaKernel = tryKernelExtract('src/op.cpp', source, 'cpp');
+    expect(viaKernel, 'an all-ASCII C++ file with an error: no deferral').not.toBeNull();
     process.env.CODEGRAPH_KERNEL = '0';
     const viaWasm = extractFromSource('src/op.cpp', source, 'cpp');
     delete process.env.CODEGRAPH_KERNEL;
+    expect(canon(viaKernel!)).toEqual(canon(viaWasm));
+    expect(viaKernel!.errors).toEqual(viaWasm.errors);
+    // The operator-call recovery emits the `it.operator*` ref.
     expect(
-      viaWasm.unresolvedReferences.some((r) => r.referenceName === 'it.operator*')
+      viaKernel!.unresolvedReferences.some((r) => r.referenceName === 'it.operator*')
     ).toBe(true);
+    // C++ is on policy Ascii: the same file with a character outside ASCII
+    // defers to the wasm extractor (its scanner asks the platform).
+    expect(tryKernelExtract('src/op-wide.cpp', `${source}// é\n`, 'cpp')).toBeNull();
   });
 
-  it('files with parse errors defer to the wasm extractor (recovery is encoding-dependent)', () => {
+  it('files with parse errors: the kernel reads them as the wasm extractor does', () => {
     const broken = 'void f( {\n  return }} 12 (\n';
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
-    expect(tryKernelExtract('src/broken.c', broken, 'c')).toBeNull();
+    const viaKernel = tryKernelExtract('src/broken.c', broken, 'c');
+    expect(viaKernel, 'a C file with an error: no deferral').not.toBeNull();
     process.env.CODEGRAPH_KERNEL = '0';
     const viaWasm = extractFromSource('src/broken.c', broken, 'c');
     delete process.env.CODEGRAPH_KERNEL;
     expect(viaWasm.nodes.some((n) => n.kind === 'file')).toBe(true);
+    expect(canon(viaKernel!)).toEqual(canon(viaWasm));
+    expect(viaKernel!.errors).toEqual(viaWasm.errors);
   });
 });

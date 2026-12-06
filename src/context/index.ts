@@ -32,6 +32,7 @@ import {
 import { LOW_CONFIDENCE_MARKER } from './markers';
 import { findNamedCopybooks, isCopybookInclude } from '../graph/cobol-copybooks';
 import { describeSynthesizedHop } from '../graph/synthesized-hop';
+import { listedMemberOwnerId } from '../search/object-member-names';
 
 /**
  * Most top-level declarations of one copybook that become entry points — its
@@ -207,6 +208,41 @@ const HIGH_VALUE_NODE_KINDS: NodeKind[] = [
 ];
 
 /**
+ * The kinds that are members of a declaration, not declarations: what the
+ * default search leaves out, and what it falls back to when a query matches
+ * nothing else (#3408).
+ */
+const MEMBER_NODE_KINDS: NodeKind[] = ['property', 'field', 'enum_member'];
+/** Members a member can be held by before its declaration: an object literal nests no deeper (extraction's own bound, and one more for the declaration). */
+const MEMBER_OWNER_MAX_LEVELS = 33;
+/**
+ * Whether a query's token is written as only a name is: a small letter then a
+ * capital (`maxRetries`), an underscore between letters or digits
+ * (`max_retries`, `BATCH_SIZES`), or a letter beside a digit (`prop66`,
+ * `sha256`). `ERROR`, `Shape`, `timeout` and `404` are words.
+ */
+function isWrittenAsAName(token: string): boolean {
+  return /[a-z][A-Z]/.test(token) || /[A-Za-z0-9]_[A-Za-z0-9]/.test(token) || /[A-Za-z][0-9]|[0-9][A-Za-z]/.test(token);
+}
+
+/** Names of a query looked up as members beside what it matched: the names of a question, not of a pasted log. */
+const MEMBER_NAMES_PER_QUERY = 8;
+
+/**
+ * The names a query writes, the first few: its own tokens that read as names,
+ * with the symbols already read out of it (which miss a name with a digit in
+ * it, and hold the names an anchored caller resolved).
+ */
+function namesWritten(query: string, symbols: readonly string[]): string[] {
+  const tokens = query.split(/[^A-Za-z0-9_$]+/).filter((token) => token.length > 0);
+  return [...new Set([...symbols, ...tokens])].filter(isWrittenAsAName).slice(0, MEMBER_NAMES_PER_QUERY);
+}
+/** Words of a query looked up in the lists of object literals when nothing else matched: a question's, not a pasted log's. */
+const MEMBER_TERMS_PER_QUERY = 16;
+/** Words of a query whose pairs are looked for in the names object literals list: fifteen pairs in one read of the text index. */
+const MEMBER_WORDS_PER_QUERY = 6;
+
+/**
  * Default options for finding relevant context
  */
 const DEFAULT_FIND_OPTIONS: Required<FindRelevantContextOptions> = {
@@ -217,6 +253,8 @@ const DEFAULT_FIND_OPTIONS: Required<FindRelevantContextOptions> = {
   edgeKinds: [],
   nodeKinds: HIGH_VALUE_NODE_KINDS, // Filter out imports/exports by default
   seedNames: [],         // Segment-vocab supplement — filled by the facade
+  exactNamesOnly: false, // Set by a caller whose query is anchored on defined names
+  exactNames: [],        // The names such a caller resolved, matched beside the query's own
 };
 
 // Re-export the low-confidence sentinel (defined in a dependency-free leaf so
@@ -482,6 +520,107 @@ export class ContextBuilder {
   }
 
   /**
+   * The members any word of `query` finds, by name or by a word of the comment
+   * above one: member nodes, and the members an object literal lists by name
+   * (QueryBuilder.findObjectMembers). For a query that matched nothing else.
+   */
+  private findMembers(query: string, symbols: string[], opts: Required<FindRelevantContextOptions>, isTestQuery: boolean): SearchResult[] {
+    const members = new Map<string, SearchResult>();
+    const add = (r: SearchResult): void => {
+      if (isTestFile(r.node.filePath) && !isTestQuery) return;
+      const seen = members.get(r.node.id);
+      if (seen) seen.score += r.score;
+      else members.set(r.node.id, { ...r });
+    };
+    // The lists of object literals are read for a question's words, the first
+    // of them, and for no more text than one word may read: a pasted log is a
+    // hundred words, and each could find a list of a hundred thousand names.
+    const budget = { chars: QueryBuilder.OBJECT_MEMBER_SCAN_CHARS };
+    const terms = extractSearchTerms(query).slice(0, MAX_QUERY_TERMS);
+    terms.forEach((term, index) => {
+      const needle = term.toLowerCase();
+      // From the text index alone. This runs when nothing else matched, which
+      // for a pasted log is every word of it: the scans a search falls back
+      // to read every name, and a project has as many members as anything.
+      const found = this.queries.searchNodes(term, { kinds: MEMBER_NODE_KINDS, limit: opts.searchLimit * 2, indexedTextOnly: true });
+      for (const r of found) {
+        if (r.score < opts.minScore) continue;
+        // The word itself, in the member's name or its comment.
+        if (!r.node.name.toLowerCase().includes(needle) && !r.node.docstring?.toLowerCase().includes(needle)) continue;
+        add(r);
+      }
+      if (index >= MEMBER_TERMS_PER_QUERY) return;
+      for (const r of this.queries.findObjectMembers(term, { limit: opts.searchLimit * 2, budget })) add(r);
+    });
+    // A name as the query writes it is read by its words (`maxRetries` is
+    // `max` then `retries`), which the terms above, in small letters, no
+    // longer say: the member of that name is found whole.
+    const written = namesWritten(query, symbols);
+    for (const name of written) {
+      for (const r of this.queries.findObjectMembers(name, { limit: opts.searchLimit, budget })) add(r);
+    }
+    // A member the question names, letter for letter, is the answer: the
+    // members that only share a word with that name (`invoiceGraceNotice` and
+    // every `invoice…`) are not shown beside it.
+    const names = new Set(written);
+    const named = [...members.values()].filter((r) => names.has(r.node.name));
+    if (named.length > 0) return named.sort((a, b) => b.score - a.score).slice(0, opts.searchLimit);
+    return [...members.values()].sort((a, b) => b.score - a.score).slice(0, opts.searchLimit);
+  }
+
+  /**
+   * The members a query names: one of `symbols` is the whole name, letter for
+   * letter, and is written as only a name is (`sessionIdleMinutes`,
+   * `max_retries`, `BATCH_SIZES`). A word that is a member's name somewhere
+   * is not one: `ERROR` at the head of a pasted log is every property called
+   * `error`, and `timeout` every field of that name. Index seeks only.
+   */
+  private findMembersNamed(query: string, symbols: string[], opts: Required<FindRelevantContextOptions>, isTestQuery: boolean): SearchResult[] {
+    const names = namesWritten(query, symbols);
+    if (names.length === 0) return [];
+    const named = new Set(names);
+    const out = new Map<string, SearchResult>();
+    for (const r of this.queries.findNodesByExactName(names, { kinds: MEMBER_NODE_KINDS, limit: opts.searchLimit })) {
+      if (named.has(r.node.name)) out.set(r.node.id, r);
+    }
+    const budget = { chars: QueryBuilder.OBJECT_MEMBER_SCAN_CHARS };
+    for (const name of names) {
+      for (const r of this.queries.findObjectMembers(name, { limit: opts.searchLimit, budget })) {
+        if (r.node.name === name) out.set(r.node.id, r);
+      }
+    }
+    return [...out.values()].filter((r) => isTestQuery || !isTestFile(r.node.filePath)).slice(0, opts.searchLimit);
+  }
+
+  /**
+   * The members of object literals whose names hold two different words of
+   * `query` (`session idle` and `sessionIdleMinutes`), read from the lists.
+   * A member one word finds is as likely chance as the answer when the query
+   * matched declarations too, and is left to {@link findMembers}. So is one
+   * that two words of its comment find: the text index gives those in no
+   * order, and ranking them reads every member that matches.
+   */
+  private findMembersByTwoWords(query: string, opts: Required<FindRelevantContextOptions>, isTestQuery: boolean): SearchResult[] {
+    // The words the query writes as words. The parts of a name it writes
+    // (`get`, `edges` and `kinds` of `getOutgoingEdgesToKinds`) are not words
+    // it said: two of them find every member that shares them with the name.
+    const written = new Set(query.split(/[^A-Za-z0-9_$]+/).filter((token) => token.length > 0 && !isWrittenAsAName(token)).map((token) => token.toLowerCase()));
+    // One word for each group of a word and its stems, the shortest: as the
+    // start of a word it finds what the others would.
+    const groups: string[] = [];
+    for (const term of [...extractSearchTerms(query)].sort((a, b) => a.length - b.length)) {
+      const lower = term.toLowerCase();
+      if (![...written].some((word) => word.startsWith(lower))) continue;
+      if (lower.length < 3 || groups.some((g) => lower.includes(g))) continue;
+      groups.push(lower);
+      if (groups.length >= MEMBER_WORDS_PER_QUERY) break;
+    }
+    if (groups.length < 2) return [];
+    return this.queries.findObjectMembersHoldingTwo(groups, { limit: opts.searchLimit })
+      .filter((r) => isTestQuery || !isTestFile(r.node.filePath));
+  }
+
+  /**
    * Find relevant subgraph for a query
    *
    * Uses hybrid search combining exact symbol lookup with semantic search:
@@ -514,7 +653,12 @@ export class ContextBuilder {
     // === HYBRID SEARCH ===
 
     // Step 1: Extract potential symbol names from query
-    const symbolsFromQuery = extractSymbolsFromQuery(query).slice(0, MAX_QUERY_SYMBOLS);
+    const anchored = opts.exactNamesOnly;
+    // The names an anchored caller resolved come first: the patterns below miss
+    // a name with a digit in it, and nothing else looks one up once the word
+    // search is off.
+    const symbolsFromQuery = [...new Set([...opts.exactNames, ...extractSymbolsFromQuery(query)])]
+      .slice(0, MAX_QUERY_SYMBOLS);
     logDebug('Extracted symbols from query', { query, symbols: symbolsFromQuery });
 
     // Step 2: Look up exact matches for extracted symbols
@@ -585,7 +729,7 @@ export class ContextBuilder {
     // When the user writes "REST", "bulk", or "allocation", they usually mean classes
     // like RestController, BulkRequest, AllocationService — not nodes named exactly that.
     // Also tries stem variants: "caching" → "cache" finds Cache, CacheBuilder.
-    if (symbolsFromQuery.length > 0) {
+    if (symbolsFromQuery.length > 0 && !anchored) {
       const definitionKinds: NodeKind[] = ['class', 'interface', 'struct', 'union', 'trait',
         'protocol', 'enum', 'type_alias'];
       // Expand symbols with stem variants for broader definition matching
@@ -679,9 +823,11 @@ export class ContextBuilder {
       // only FTS hits are the import nodes this channel excludes, so the search
       // fell through to the fuzzy fallback and returned whatever program name
       // sat within edit distance (`CVACT01Y` → `CBACT01C`).
-      const searchTerms = extractSearchTerms(query)
-        .filter((term) => !copybooks.members.has(term.toUpperCase()))
-        .slice(0, MAX_QUERY_TERMS);
+      const searchTerms = anchored
+        ? []
+        : extractSearchTerms(query)
+          .filter((term) => !copybooks.members.has(term.toUpperCase()))
+          .slice(0, MAX_QUERY_TERMS);
       if (searchTerms.length > 0) {
         // Search each term individually to get broader coverage,
         // then boost results that match multiple terms
@@ -885,7 +1031,7 @@ export class ContextBuilder {
     // FTS can't find "Search" inside "TransportSearchAction" (one FTS token).
     // LIKE reliably finds these substring matches. Results are appended with
     // guaranteed slots so they don't compete with higher-scoring prefix matches.
-    if (symbolsFromQuery.length > 0) {
+    if (symbolsFromQuery.length > 0 && !anchored) {
       const camelDefinitionKinds: NodeKind[] = ['class', 'interface', 'struct', 'union', 'trait',
         'protocol', 'enum', 'type_alias'];
       // Callable kinds participate too: in service-layer codebases the
@@ -1069,6 +1215,37 @@ export class ContextBuilder {
     // Filter by minimum score
     let filteredResults = searchResults.filter((r) => r.score >= opts.minScore);
 
+    // A member can be what a query asks about (#3408): a field of a settings
+    // object, an interface member, a class field, found by its name or by a
+    // word of the comment above it. Members are left out of the search above,
+    // which looks for the declarations a question is about. When that search
+    // found nothing, any word may find one. When it found declarations, a
+    // member is shown beside them only if the question says more of it than a
+    // word: its name, or two of its words. Only when the caller named no kinds
+    // of its own.
+    let memberEntryIds: Set<string> | null = null;
+    if (options.nodeKinds === undefined && exactFileMatches.length === 0 && copybooks.entries.length === 0) {
+      if (filteredResults.length === 0 && !anchored) {
+        filteredResults = this.findMembers(query, symbolsFromQuery, opts, isTestQuery);
+        memberEntryIds = new Set(filteredResults.map((r) => r.node.id));
+      } else if (filteredResults.length > 0) {
+        const taken = new Set(filteredResults.map((r) => r.node.id));
+        const named = this.findMembersNamed(query, symbolsFromQuery, opts, isTestQuery).filter((r) => !taken.has(r.node.id));
+        for (const r of named) taken.add(r.node.id);
+        const worded = anchored ? [] : this.findMembersByTwoWords(query, opts, isTestQuery).filter((r) => !taken.has(r.node.id));
+        // The ones the question names lead, in at most half the entry points,
+        // as a copybook's do. The ones two of its words found follow what the
+        // search found, in at most a quarter: words are less than a name.
+        const leading = named.slice(0, Math.ceil(opts.searchLimit / 2));
+        const following = worded.slice(0, Math.ceil(opts.searchLimit / 4));
+        if (leading.length + following.length > 0) {
+          const kept = filteredResults.slice(0, Math.max(1, opts.searchLimit - leading.length - following.length));
+          filteredResults = [...leading, ...kept, ...following];
+          memberEntryIds = new Set([...leading, ...following].map((r) => r.node.id));
+        }
+      }
+    }
+
     // Resolve imports/exports to their actual definitions
     // If someone searches "terminal" and finds `import { TerminalPanel }`,
     // they want the TerminalPanel class, not the import statement
@@ -1150,6 +1327,38 @@ export class ContextBuilder {
     for (const result of filteredResults) {
       nodes.set(result.node.id, result.node);
       roots.push(result.node.id);
+    }
+
+    // A member the fallback above found is not walked (#3408). Around it is
+    // the declaration that holds it and that declaration's other members, and
+    // the walk read every one of those to keep none: 50 ms for one field of an
+    // object of ten thousand. What says where a member belongs is what holds
+    // it, so that is added: the nodes above it, up to the declaration.
+    if (memberEntryIds) {
+      for (const result of filteredResults) {
+        if (!memberEntryIds.has(result.node.id)) continue;
+        leafEntryIds.add(result.node.id);
+        // A listed member has no row and no edge: what holds it is the
+        // declaration its id names.
+        const listedOwner = listedMemberOwnerId(result.node.id);
+        if (listedOwner !== null) {
+          const owner = this.queries.getNodeById(listedOwner);
+          if (owner && !nodes.has(owner.id)) nodes.set(owner.id, owner);
+          continue;
+        }
+        let id = result.node.id;
+        for (let level = 0; level < MEMBER_OWNER_MAX_LEVELS; level++) {
+          const held = this.queries.getIncomingEdges(id, ['contains'])[0];
+          const owner = held ? this.queries.getNodeById(held.source) : null;
+          if (!held || !owner || owner.kind === 'file') break;
+          if (!nodes.has(owner.id)) {
+            nodes.set(owner.id, owner);
+            edges.push(held);
+          }
+          if (!MEMBER_NODE_KINDS.includes(owner.kind)) break;
+          id = owner.id;
+        }
+      }
     }
 
     // Expand type hierarchy for class/interface entry points.
@@ -1357,7 +1566,8 @@ export class ContextBuilder {
       }
     }
 
-    return { nodes: finalNodes, edges: finalEdges, roots, confidence };
+    const memberRoots = memberEntryIds ? roots.filter((id) => memberEntryIds.has(id) && finalNodes.has(id)) : [];
+    return { nodes: finalNodes, edges: finalEdges, roots, confidence, ...(memberRoots.length > 0 ? { memberRoots } : {}) };
   }
 
   /**

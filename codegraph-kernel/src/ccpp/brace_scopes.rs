@@ -3,8 +3,11 @@
 //! header for why). Byte offsets here, UTF-16 code units there; columns go
 //! through `col16` so positions match the wasm walker's.
 //!
-//! Only reachable under the `CODEGRAPH_KERNEL_CCPP_ERROR_EXTRACT=1` sweep
-//! hatch: every other erroring file defers to wasm before the walk starts.
+//! Reached for every C++ file whose tree has an error (mod.rs `extract`).
+//! Under the `cpp` policy (`Ascii`) such a file is all ASCII, so a byte offset
+//! here is the reference's UTF-16 offset; the scan itself is written for any
+//! text (a byte-order mark is skipped whole, bytes past ASCII are word
+//! characters as UTF-16 units past ASCII are there).
 
 use crate::textutil as util;
 use std::collections::HashMap;
@@ -85,7 +88,7 @@ impl BraceScopes {
     }
 
     /// The 1-based line and the UTF-16 column of `offset`.
-    pub fn position_of(src: &str, line_starts: &[usize], offset: usize) -> (u32, u32) {
+    pub fn position_of(src: &str, line_starts: &util::LineStarts, offset: usize) -> (u32, u32) {
         let row = line_starts.partition_point(|&s| s <= offset).saturating_sub(1);
         (row as u32 + 1, util::col16(src, line_starts, row, offset))
     }
