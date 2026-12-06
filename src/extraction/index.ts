@@ -130,10 +130,10 @@ const RE_EXPORTING_LANGUAGES = new Set<string>(['typescript', 'tsx', 'javascript
 
 /**
  * Files a resolution answer's receiver type can be read from (`typeFrom`):
- * python modules and stubs, and TS/JS modules, whose signatures type the
- * callbacks other files pass them.
+ * python modules and stubs; TS/JS modules, whose signatures type callbacks;
+ * and Go files, whose function-valued variables type calls in other files.
  */
-const TYPE_FROM_FILE = /\.(?:pyi?|[mc]?[jt]sx?)$/;
+const TYPE_FROM_FILE = /\.(?:pyi?|[mc]?[jt]sx?|go)$/;
 
 /**
  * Result of a sync operation
@@ -3879,7 +3879,8 @@ export class ExtractionOrchestrator {
    * touched, although neither end of the edge changed: a python attribute typed
    * through a factory or a base class in another file records those files as
    * `metadata.typeFrom`, as does a TS/JS receiver typed by the signature of a
-   * function in another file (a callback's parameter). The definition delta
+   * function in another file (a callback's parameter), or a Go function-valued
+   * variable in another file. The definition delta
    * cannot see these — editing what a factory returns, what a base `__init__`
    * assigns or the type a callee gives its callback adds or removes no
    * definition — so without this a synced index keeps the old type forever.
