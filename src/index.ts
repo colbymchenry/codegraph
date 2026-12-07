@@ -1897,11 +1897,15 @@ export class CodeGraph {
             // CODEGRAPH_PY_ATTR_RETRY_CEILING overrides the candidate ceiling (tests).
             const ceiling = Number(process.env.CODEGRAPH_PY_ATTR_RETRY_CEILING ?? '') || 2000;
             const failed = touchedPy.length > 0 ? this.resolver.pythonAttrRetryCandidates(touchedPy, ceiling) : [];
-            const retry = [...this.queries.getUnresolvedReferencesByFiles(reopenedFiles), ...(failed ?? [])];
+            const aliasFailed = touchedPy.length > 0 ? this.queries.getFailedPythonAliasRefs(ceiling) : [];
+            const retry = [...new Map(
+              [...this.queries.getUnresolvedReferencesByFiles(reopenedFiles), ...(failed ?? []), ...(aliasFailed ?? [])]
+                .map(ref => [ref.rowId, ref] as const)
+            ).values()];
             if (retry.length > 0) await this.resolver.resolveAndPersistListYielding(retry);
             if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
               console.error(
-                `[phase-timing] sync-type-rebind: ${Date.now() - tTypes}ms (${retry.length} refs${failed ? '' : ', failed-ref fan-in over ceiling'})`
+                `[phase-timing] sync-type-rebind: ${Date.now() - tTypes}ms (${retry.length} refs${failed ? '' : ', failed-ref fan-in over ceiling'}${aliasFailed ? '' : ', alias fan-in over ceiling'})`
               );
             }
           }

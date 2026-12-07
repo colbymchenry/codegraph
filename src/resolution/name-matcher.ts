@@ -1504,13 +1504,23 @@ function scanPythonGlobalBindings(name: string, filePath: string, context: Resol
   const statements = pythonStatementStarts(filePath, context);
   const scopes = context.getNodesInFile(filePath).filter(n => n.kind === 'class' || n.kind === 'function' || n.kind === 'method');
   const regions = [pythonOwnLines(null, filePath, context)];
-  for (let i = 0; i < lines.length; i++) {
-    if (!/^\s*global\b/.test(lines[i]!) || !pythonLineBindings(lines, i, statements, name).length) continue;
+  const globalLines = pythonNameScan(context, `global-lines\0${filePath}`, () =>
+    lines.flatMap((line, i) => /^\s*global\b/.test(line) ? [i] : []));
+  const joined = pythonNameScan(context, `global-joined\0${filePath}`, () => lines.map((line, i) => {
+    if (statements[i]) for (let j = i + 1; j < lines.length && !statements[j]; j++) line += '\n' + lines[j];
+    return line;
+  }));
+  const stars = pythonNameScan(context, `global-stars\0${filePath}`, () => new Set(joined.flatMap((line, i) =>
+    statements[i] && /^\s*from\s+[\w.]+\s+import\s*\*\s*$/.test(line.replace(/[()\\]/g, ' ')) ? [i] : [])));
+  for (const i of globalLines) {
+    if (!joined[i]!.includes(name) || !pythonLineBindings(lines, i, statements, name).length) continue;
     const scope = scopes.filter(n => n.startLine <= i + 1 && n.endLine >= i + 1).sort((a, b) => b.startLine - a.startLine)[0];
     if (scope && scope.kind !== 'class') regions.push(pythonOwnLines(scope, filePath, context));
   }
   const script = pythonMainBlockLines(filePath, context);
-  return regions.flatMap(region => region.filter(i => !script.has(i)).flatMap(i => pythonLineBindings(lines, i, statements, name)))
+  return regions.flatMap(region => region.filter(i => !script.has(i) &&
+    (joined[i]!.includes(name) || stars.has(i)))
+    .flatMap(i => pythonLineBindings(lines, i, statements, name)))
     .filter(b => b.kind !== 'global');
 }
 
@@ -1754,6 +1764,8 @@ function pythonWriteCandidates(name: string, context: ResolutionContext): string
  */
 function pythonDynamicGlobalWrite(name: string, filePath: string, context: ResolutionContext): boolean {
   const lines = pythonMemberLines(filePath, context);
+  if (!pythonNameScan(context, `namespace-use\0${filePath}`, () =>
+    lines.some(line => /\b(?:globals|vars)\s*\(|\bsys\s*\.\s*modules\b/.test(line)))) return false;
   const statements = pythonStatementStarts(filePath, context);
   const script = pythonMainBlockLines(filePath, context);
   // `vars()` is the module dict only at module scope; inside a function it is the locals.
@@ -25366,6 +25378,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   PY_ATTR_CALL_MEMO.delete(context);
   PY_SCOPE_BINDINGS.delete(context);
   PY_LOCAL_CLASS_MEMO.delete(context);
+  PY_ALIAS_CLASS_MEMO.delete(context);
   SFC_SCRIPT_RANGES.delete(context);
   RECEIVER_ONLY_NAMES.delete(context);
   OBJC_MEMBER_TABLES.delete(context);
@@ -29752,6 +29765,14 @@ function matchMethodCallOn(
       ref.language === 'cpp'
         ? inferCppReceiverType(objectOrClass!, ref, context, 0, cppDecl)
         : inferLocalReceiverType(objectOrClass!, ref, context, decl));
+    if (ref.language === 'python' && dotMatch && inferredType && /^[A-Za-z_]\w*$/.test(inferredType) &&
+        !pythonClassNamed(inferredType, ref.filePath, context)) {
+      const read = new Set<string>();
+      if (pythonAliasClass(inferredType, ref.filePath, context, read)) {
+        const typed = matchPythonLocalClassCall(objectOrClass!, methodName!, ref, context);
+        if (typed !== undefined) return typed;
+      }
+    }
     // A Python local built through a module (`client = pkg.b.AsyncClient()`) is
     // of the class that path names, which its last name alone doesn't pick: the
     // project may have another `AsyncClient` in another module (#2957).
@@ -34319,6 +34340,92 @@ function pythonClassNamed(
   return local.length === 1 ? local[0]! : null;
 }
 
+const PY_ALIAS_CLASS_MEMO = new WeakMap<ResolutionContext, Map<string, { answer: Node | null; read: string[] }>>();
+
+/** The module a `from ... import Name` alias can read, including `from . import Name`. */
+function pythonAliasImportFiles(source: string, file: string, context: ResolutionContext): string[] {
+  if (!/^\.+$/.test(source)) return pythonModuleFiles(source, file, context);
+  let dir = path.posix.dirname(file.replace(/\\/g, '/'));
+  for (let i = 1; i < source.length; i++) dir = path.posix.dirname(dir);
+  const init = path.posix.join(dir, '__init__.py');
+  return context.getNodesInFile(init).some(n => n.kind === 'file') ? [init] : [];
+}
+
+/** An imported module-level alias a failed local method call can wait for. */
+export function pythonAliasTypeFile(receiver: string, ref: UnresolvedRef, context: ResolutionContext): string | undefined {
+  if (ref.language !== 'python' || !/^[A-Za-z_]\w*$/.test(receiver)) return undefined;
+  const name = inferLocalReceiverType(receiver, ref, context);
+  if (!name || !/^[A-Za-z_]\w*$/.test(name)) return undefined;
+  const imports = context.getImportMappings(ref.filePath, 'python').filter(imp => !imp.isNamespace && imp.localName === name);
+  if (!imports.length && pythonGlobalBindings(name, ref.filePath, context).some(b => b.kind === 'assign')) return ref.filePath;
+  if (imports.length !== 1) return undefined;
+  const imp = imports[0]!;
+  const files = pythonAliasImportFiles(imp.source, ref.filePath, context);
+  if (files.length !== 1) return undefined;
+  return pythonGlobalBindings(imp.exportedName, files[0]!, context).some(b => b.kind === 'assign') ? files[0] : undefined;
+}
+
+/** Resolve a stable module-level class alias, including imports through packages. */
+function pythonAliasClass(
+  name: string,
+  file: string,
+  context: ResolutionContext,
+  read: Set<string>,
+): Node | null {
+  const memo = pyMemo(PY_ALIAS_CLASS_MEMO, context);
+  const key = `${file}\0${name}`;
+  let hit = memo.get(key);
+  if (!hit) {
+    const own = new Set<string>();
+    hit = { answer: pythonAliasClassUncached(name, file, file, context, own, new Set()), read: [...own] };
+    if (memo.size >= PY_MEMO_CAP) memo.clear();
+    memo.set(key, hit);
+  }
+  for (const f of hit.read) read.add(f);
+  return hit.answer;
+}
+
+function pythonAliasClassUncached(
+  name: string,
+  file: string,
+  origin: string,
+  context: ResolutionContext,
+  read: Set<string>,
+  seen: Set<string>,
+): Node | null {
+  if (!/^[A-Za-z_]\w*$/.test(name) || seen.size >= 12) return null;
+  const key = `${file}\0${name}`;
+  if (seen.has(key)) return null;
+  seen.add(key);
+  read.add(file);
+  if (pythonDynamicGlobalWrite(name, file, context)) return null;
+  const bindings = pythonGlobalBindings(name, file, context);
+  const local = context.getNodesByName(name).filter(n => n.kind === 'class' && n.language === 'python' &&
+    n.filePath === file && n.qualifiedName === n.name);
+  if (!bindings.length) return local.length === 1 ? local[0]! : null;
+  if (bindings.length !== 1 || local.length) return null;
+  const binding = bindings[0]!;
+  if (binding.kind === 'assign') {
+    if (binding.type || !/^[A-Za-z_]\w*$/.test(binding.value)) return null;
+    // A later sync may add a writer in any module, so keep the alias name as
+    // well as the files already read. The sync reopens calls if a touched
+    // Python file could write that name.
+    read.add(`pyalias:${name}`);
+    const fileNode = context.getNodesInFile(file).find(n => n.kind === 'file');
+    if (!fileNode) return null;
+    const external = pythonExternalWrites({ ...fileNode, id: key, name }, context);
+    if (external.unknown || external.writes.length || external.writers.has(origin)) return null;
+    for (const writer of external.writers) read.add(writer);
+    return pythonAliasClassUncached(binding.value, file, origin, context, read, seen);
+  }
+  if (binding.kind !== 'import') return null;
+  const imports = context.getImportMappings(file, 'python').filter(imp => !imp.isNamespace && imp.localName === name);
+  if (imports.length !== 1) return null;
+  const imp = imports[0]!;
+  const files = pythonAliasImportFiles(imp.source, file, context);
+  return files.length === 1 ? pythonAliasClassUncached(imp.exportedName, files[0]!, origin, context, read, seen) : null;
+}
+
 /**
  * The bases `cls`'s own `class` line names, each resolved from `cls`'s file
  * (null for one outside the project). Reading them off the header rather than
@@ -34464,7 +34571,7 @@ function pythonEvidenceClass(
   // builtin, none of its methods is the project's. Not in a class body, where
   // Django's `author = models.ForeignKey(Author)` hands instances an Author.
   if ('type' in ev) {
-    return pythonClassNamed(ev.type, fromFile, context) ??
+    return pythonClassNamed(ev.type, fromFile, context) ?? pythonAliasClass(ev.type, fromFile, context, read) ??
       (!ev.classLevel && isPythonOutsideModuleName(ev.type.split('.')[0]!, fromFile, context) ? 'runtime' : null);
   }
   if (ev.factory === 'cls') return ev.awaited ? null : clsIs;

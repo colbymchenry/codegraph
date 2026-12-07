@@ -3890,6 +3890,14 @@ export class ExtractionOrchestrator {
     const touched = new Set(touchedPaths.filter((p) => TYPE_FROM_FILE.test(p)));
     if (touched.size === 0) return [];
     const alreadyFresh = new Set(changedFilePaths);
+    let pythonChanges: Array<string | null> | undefined;
+    const aliasChanged = (name: string): boolean => {
+      pythonChanges ??= [...touched].filter(p => /\.pyi?$/.test(p)).map(p => {
+        try { return readBoundedSourceSync(path.join(this.rootDir, p)).bytes?.toString('utf8') ?? null; }
+        catch { return null; } // A removed or unreadable writer could have bound any alias.
+      });
+      return pythonChanges.some(source => source === null || source.includes(name));
+    };
 
     const edgeIds: number[] = [];
     const refs: UnresolvedReference[] = [];
@@ -3897,7 +3905,8 @@ export class ExtractionOrchestrator {
     for (const e of this.queries.getEdgesWithTypeFrom()) {
       if (alreadyFresh.has(e.sourceFilePath)) continue;
       const from = e.metadata?.typeFrom;
-      if (!Array.isArray(from) || !from.some((f) => typeof f === 'string' && touched.has(f))) continue;
+      if (!Array.isArray(from) || !from.some((f) => typeof f === 'string' &&
+        (touched.has(f) || (f.startsWith('pyalias:') && aliasChanged(f.slice(8)))))) continue;
       const ref = resurrectRefFromDroppedEdge(e);
       if (!ref) continue;
       edgeIds.push(e.edgeId);
