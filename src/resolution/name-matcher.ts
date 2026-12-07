@@ -33,6 +33,47 @@ import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInne
 import { lineAt, linesOf } from './synth-utils';
 import { nodesAroundLine, nodesNamed, nodesAroundLineIn } from './nodes-around';
 /**
+ * Exact-name lookup with case-insensitive lookup for Fortran, where
+ * identifiers are case-insensitive (`subroutine foo` ↔ `CALL FOO()`).
+ * Behavior is unchanged for every other language.
+ */
+function getNodesByNameCI(
+  name: string,
+  ref: UnresolvedRef,
+  context: ResolutionContext
+): Node[] {
+  if (ref.language !== 'fortran') return context.getNodesByName(name);
+  const lower = context.getNodesByLowerName(name.toLowerCase());
+  return lower.length > 0 ? lower : context.getNodesByName(name);
+}
+
+/**
+ * True when the reference originates from a method node — for Fortran,
+ * that means a type-bound-procedure binding ref (`PROCEDURE :: Name [=> Impl]`)
+ * rather than an ordinary call site. Uses O(1) id lookup when available.
+ */
+function refFromMethodNode(ref: UnresolvedRef, context: ResolutionContext): boolean {
+  const from = context.getNodeById
+    ? context.getNodeById(ref.fromNodeId)
+    : context.getNodesInFile(ref.filePath).find((n) => n.id === ref.fromNodeId);
+  return from?.kind === 'method';
+}
+
+/**
+ * Node kinds that can never be the target of a Fortran `calls` reference.
+ * Fortran's grammar cannot distinguish `a(i)` array indexing from `f(i)`
+ * function calls, so extraction emits a `calls` ref for every parenthesized
+ * identifier — letting those resolve to variables/fields would flood the
+ * graph with array-subscript edges. Struct stays callable (constructor
+ * `base_t(...)`, promoted to `instantiates` downstream), and interface stays
+ * callable (Fortran generic interfaces are call targets).
+ */
+const FORTRAN_NON_CALLABLE_KINDS = new Set<Node['kind']>([
+  'variable', 'constant', 'field', 'property', 'parameter',
+  'enum', 'enum_member', 'import', 'file', 'namespace', 'type_alias',
+]);
+
+/**
  * Ceiling on how many same-named definitions a FUZZY name-match strategy will
  * score. A name defined more times than this is "ubiquitous" — a method/symbol
  * re-declared across a vendored theme or SDK (e.g. `init`/`update`/`render` on
@@ -211,7 +252,7 @@ const CODE_FAMILY: Record<string, string> = {
   ...LANGUAGE_FAMILY,
   python: 'python', go: 'go', rust: 'rust', php: 'php', ruby: 'ruby', dart: 'dart',
   lua: 'lua', luau: 'lua', r: 'r', erlang: 'erlang', pascal: 'pascal', solidity: 'solidity',
-  nix: 'nix', cobol: 'cobol',
+  nix: 'nix', cobol: 'cobol', fortran: 'fortran',
 };
 
 export function crossesCodeBoundary(a: string, b: string): boolean {
@@ -5013,7 +5054,7 @@ const JS_FAMILY = new Set<string>(['typescript', 'tsx', 'javascript', 'jsx', 'vu
 const JS_TS = new Set<string>(['typescript', 'tsx', 'javascript', 'jsx']);
 
 /** Languages whose identifiers resolve regardless of case. */
-export const CASE_INSENSITIVE_LANGUAGES = new Set<string>(['php', 'pascal', 'cfml', 'cfscript', 'cfquery', 'cobol', 'vbnet']);
+export const CASE_INSENSITIVE_LANGUAGES = new Set<string>(['php', 'pascal', 'cfml', 'cfscript', 'cfquery', 'cobol', 'vbnet', 'fortran']);
 
 /**
  * Whether a JS/TS `calls` ref is a RECEIVER-LESS call — `serialize(x)`, not
@@ -16926,7 +16967,7 @@ export function matchByExactName(
   // Import statements are dropped from the name's nodes once, not for each
   // reference to it: every `use crate::…` of a Rust project is an import
   // named `crate`, and each of them went through all the others.
-  const named = withoutImportNodes(context.getNodesByName(ref.referenceName));
+  const named = withoutImportNodes(getNodesByNameCI(ref.referenceName, ref, context));
   const sameName = outOfRepoCall ? innerScopeShadows(named, ref, context) : named;
   // `NAME(...)` where NAME is a function-like macro somewhere in the project is
   // an expansion or a call to a same-named function — never the macro itself
@@ -17005,6 +17046,7 @@ export function matchByExactName(
     !(pythonShape && !fitsPythonCallShape(n, pythonShape, ref, context)) &&
     !(rustBare && !isRustNameInScope(n, ref, context)) &&
     !(cMacroCall && n.kind !== 'function' && n.kind !== 'method') &&
+    !(ref.language === 'fortran' && ref.referenceKind === 'calls' && FORTRAN_NON_CALLABLE_KINDS.has(n.kind)) &&
     !(typeRef && !canNameInTypePosition(n)) &&
     // A Scala type position (`Arbitrary[B]`) never names a method: an
     // `implicit def A: Order[A]` shares its name with half of cats' type
@@ -17109,6 +17151,17 @@ export function matchByExactName(
   // family (a `.tsx` component calling a `.ts` helper is not one, #1662)
   if (candidates.length === 1) {
     if (!isCrossFileReachable(candidates[0]!, ref, context) || rubyHidden(candidates[0]!)) return null;
+    // A Fortran TBP binding ref (`PROCEDURE :: plainq` whose implementation
+    // isn't indexed) must not resolve to its own method node — a self-loop
+    // is worse than no edge. Ordinary recursion (function → itself) is NOT
+    // affected: its ref originates from a function node.
+    if (
+      candidates[0]!.id === ref.fromNodeId &&
+      ref.language === 'fortran' &&
+      refFromMethodNode(ref, context)
+    ) {
+      return null;
+    }
     const isCrossLanguage = !sameLanguageFamily(candidates[0]!.language, ref.language);
     return {
       original: ref,
@@ -17750,8 +17803,10 @@ export function matchByQualifiedName(
   const parts = ref.referenceName.split(/[:.]/);
   const lastName = parts[parts.length - 1];
   if (lastName) {
-    const partialCandidates = cppQualifierSpecializationPool(cppSpecializationPool(keepForRef(context.getNodesByName(lastName))
-      .filter((candidate) => endsAtScopeBoundary(candidate.qualifiedName, ref.referenceName)), ref, context), ref, context);
+    const partialCandidates = cppQualifierSpecializationPool(cppSpecializationPool(keepForRef(getNodesByNameCI(lastName, ref, context))
+      .filter((candidate) => ref.language === 'fortran'
+        ? endsAtScopeBoundary(candidate.qualifiedName.toLowerCase(), ref.referenceName.toLowerCase())
+        : endsAtScopeBoundary(candidate.qualifiedName, ref.referenceName)), ref, context), ref, context);
     const ownLanguage = partialCandidates.filter((candidate) => sameLanguageFamily(candidate.language, ref.language));
     const pool = ownLanguage.length > 0 ? ownLanguage : partialCandidates;
     const chosen = preferCallSiteFile(pool, ref.filePath)[0];
@@ -18884,18 +18939,23 @@ export function resolveMethodOnType(
   // collision-heavy Java name like `execute` — and re-filtering that per ref
   // was a dominant term in the #1122 watchdog kill on large repos. Only the
   // ref-independent filter is memoized; per-ref disambiguation stays below.
+  // Case-insensitive languages (Fortran) can't use the exact-case memo, so
+  // they take the case-folded scan branch below instead.
+  const ci = ref.language === 'fortran';
   let matches: Node[];
-  if (context.getMethodMatches) {
+  if (context.getMethodMatches && !ci) {
     matches = context.getMethodMatches(typeName, methodName, ref.language);
   } else {
-    const methodCandidates = context.getNodesByName(methodName);
+    const methodCandidates = getNodesByNameCI(methodName, ref, context);
     const want = `${typeName}::${methodName}`;
+    const wantLower = want.toLowerCase();
     matches = [];
     for (const m of methodCandidates) {
       if (m.kind !== 'method') continue;
       if (!sameLanguageFamily(m.language, ref.language)) continue;
-      const qn = m.qualifiedName;
-      if (qn === want || qn.endsWith(`::${want}`)) {
+      const qn = ci ? m.qualifiedName.toLowerCase() : m.qualifiedName;
+      const target = ci ? wantLower : want;
+      if (qn === target || qn.endsWith(`::${target}`)) {
         matches.push(m);
       }
     }
@@ -25613,6 +25673,16 @@ function buildLocalReceiverTypePatterns(language: Language, r: string): RegExp[]
         new RegExp(`\\b(?:cf)?property\\b[^;\\n]*\\bname\\s*=\\s*["']${r}["'][^;\\n]*\\b(?:type|inject)\\s*=\\s*["']([\\w.]+)["']`, 'i'),
         new RegExp(`\\b(?:cf)?property\\b[^;\\n]*\\b(?:type|inject)\\s*=\\s*["']([\\w.]+)["'][^;\\n]*\\bname\\s*=\\s*["']${r}["']`, 'i'),
       ];
+    case 'fortran':
+      return [
+        // CLASS(engine_t) :: eng / TYPE(engine_t), INTENT(INOUT) :: eng, other —
+        // the receiver (incl. the passed-object dummy `this`/`self`) anywhere in
+        // the `::` declarator list. Case-insensitive to match the language;
+        // `[^!]` keeps the match out of trailing `!` comments, and `(?:^|;)`
+        // anchors at line-start (rewritten to `(?<=\0)` by anyReceiverPatterns)
+        // or after Fortran's `;` statement separator.
+        new RegExp(`(?:^|;)\\s*(?:class|type)\\s*\\(\\s*([A-Za-z_]\\w*)\\s*\\)[^!]*?::(?:[^!]*?[\\s,])?${r}\\b`, 'i'),
+      ];
     default:
       return [];
   }
@@ -30392,6 +30462,17 @@ function matchMethodCallOn(
     if (bounded !== undefined) return bounded;
   }
 
+  // Fortran passed-object receiver (`this%Step()` / `self%Init()`, normalized
+  // to `this.Step` at extraction) whose CLASS declaration the shared scan
+  // above couldn't see: resolve the bare binding name — receiver-name
+  // word-overlap heuristics are meaningless for `this`. The original ref is
+  // preserved so the resolved row matches the persisted unresolved_refs
+  // triple on cleanup.
+  if (ref.language === 'fortran' && dotMatch && /^(?:this|self)$/i.test(objectOrClass!)) {
+    const bare = matchByExactName({ ...ref, referenceName: methodName! }, context);
+    return bare ? { ...bare, original: ref } : null;
+  }
+
   // Strategy 1: Direct class name match (existing logic). When the receiver
   // names a class that exists in several files (`Logger.log()` / `Logger::log()`
   // with a `Logger` in both `a/` and `b/`), try the class in the call site's
@@ -30420,7 +30501,7 @@ function matchMethodCallOn(
       }
     }
     let classCandidates = preferCallSiteFile(
-      withinCppTranslationUnit(context.getNodesByName(objectOrClass!).filter(isMethodOwnerKind), ref, context),
+      withinCppTranslationUnit(getNodesByNameCI(objectOrClass!, ref, context).filter(isMethodOwnerKind), ref, context),
       ref.filePath,
     );
     // A C# class the call's namespaces can see before one they can't:
@@ -30677,7 +30758,7 @@ function matchMethodCallOn(
   // names like permissionEngine → PermissionRuleEngine.
   if (methodName) {
     const strat3 = nmTimedT('mc-byname', ref, (): ResolvedRef | null => {
-    const methodCandidates = context.getNodesByName(methodName!);
+    const methodCandidates = getNodesByNameCI(methodName!, ref, context);
     // Ubiquitous-method ceiling (#999): a method name re-declared across a
     // vendored theme/SDK (Metronic's `init`/`update`/… on every widget) yields
     // K candidates that receiver-word overlap can't reliably disambiguate —
@@ -30690,8 +30771,12 @@ function matchMethodCallOn(
     // A Kotlin extension the calling file cannot see, `fun Modes.hidden()` in
     // another package with neither it nor its package imported, is no
     // candidate at all: as if no method had its name there.
+    const ciLang = ref.language === 'fortran';
     const methods = methodCandidates.filter(
-      (n) => n.kind === 'method' && n.name === methodName &&
+      (n) =>
+        n.kind === 'method' &&
+        (n.name === methodName ||
+          (ciLang && n.name.toLowerCase() === methodName!.toLowerCase())) &&
         !(ref.language === 'kotlin' && !isKotlinExtensionInScope(n, ref, context))
     );
 
@@ -38512,6 +38597,21 @@ function findBestMatch(
     if (candidate.filePath === ref.filePath && candidate.startLine) {
       const distance = Math.abs(candidate.startLine - ref.line);
       score += Math.max(0, 20 - distance / 10);
+    }
+
+    // Penalize a Fortran TBP binding ref (`PROCEDURE :: GetName` — method
+    // node referencing the implementation subroutine of the same name)
+    // resolving back to its own method node purely on line-distance. Gated
+    // to method-origin Fortran refs: an unconditional penalty was shown to
+    // flip ordinary recursion edges in other languages whenever the
+    // recursive function shares its name with another same-file symbol
+    // (the 30-point penalty exceeds the 20-point line-proximity margin).
+    if (
+      candidate.id === ref.fromNodeId &&
+      ref.language === 'fortran' &&
+      refFromMethodNode(ref, context)
+    ) {
+      score -= 30;
     }
 
     if (score > bestScore) {

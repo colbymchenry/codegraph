@@ -99,6 +99,7 @@ const CASES = {
   'solidity/members': () => one('src/Big.sol', fill((i) => `  function thing${i}(uint name) public pure returns (uint) {\n    uint value = helper(name);\n    return thing${p(i)}(value);\n  }\n\n`, 'pragma solidity ^0.8.0;\n\ncontract Big {\n  function helper(uint x) internal pure returns (uint) { return x; }\n\n', '}\n')),
   'terraform/resources': () => one('main.tf', fill((i) => `variable "name${i}" {\n  type = string\n}\n\nresource "null_resource" "thing${i}" {\n  triggers = {\n    value = var.name${i}\n    prev  = null_resource.thing${p(i)}.id\n  }\n}\n\n`)),
   'nix/bindings': () => one('default.nix', fill((i) => `  thing${i} = name: let value = helper name; in thing${p(i)} value;\n`, '{ pkgs }:\nlet\n  helper = x: x;\n', 'in { inherit thing0; }\n')),
+  'fortran/procedures': () => one('src/big.f90', fill((i) => `  subroutine thing_${i}(x)\n    real, intent(inout) :: x\n    call helper(x)\n    call thing_${p(i)}(x)\n  end subroutine thing_${i}\n\n`, 'module big_mod\n  implicit none\ncontains\n  subroutine helper(x)\n    real, intent(inout) :: x\n  end subroutine helper\n\n', 'end module big_mod\n')),
   'mybatis/mapper': () => ({ files: {
     'src/main/java/x/BigMapper.java': `package x;\n\npublic interface BigMapper {\n${Array.from({ length: Math.min(2000, count(90)) }, (_, i) => `  Object find${i}(int id);\n`).join('')}}\n`,
     'src/main/resources/x/BigMapper.xml': fill((i) => `  <select id="find${i}" resultType="x.Thing">\n    select * from things where id = #{id} and n = ${i}\n  </select>\n`, '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">\n<mapper namespace="x.BigMapper">\n', '</mapper>\n'),
@@ -122,6 +123,7 @@ const CASES = {
   'solidity/comments': () => one('src/Big.sol', 'pragma solidity ^0.8.0;\ncontract Big {\n  function use() public pure returns (uint) { return 1; }\n}\n' + fill((i) => `// a line of commentary, number ${i}\n`)),
   'terraform/comments': () => one('main.tf', 'variable "name" {\n  type = string\n}\n' + fill((i) => `# a line of commentary, number ${i}\n`)),
   'nix/comments': () => one('default.nix', '{ pkgs }:\n' + fill((i) => `# a line of commentary, number ${i}\n`) + '{ x = 1; }\n'),
+  'fortran/comments': () => one('src/big.f90', 'module big_mod\n  implicit none\ncontains\n  subroutine helper()\n  end subroutine helper\n' + fill((i) => `! a line of commentary, number ${i}\n`) + 'end module big_mod\n'),
 
   // --- many small files that reuse the same type names --------------------------------------------
   // A compiler's test suite: thousands of independent files each declaring its own `P`, `P1`, `C`

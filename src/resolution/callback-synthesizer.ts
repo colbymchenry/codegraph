@@ -775,6 +775,72 @@ async function cppOverrideEdges(queries: QueryBuilder, ctx: ResolutionContext, o
 }
 
 /**
+ * Phase 4d: Fortran type-bound dispatch. A call through a polymorphic
+ * `CLASS(base_t)` receiver (`CALL obj%Integrate()`) dispatches at runtime to
+ * the `EXTENDS(base_t)` subtype's overriding binding — Fortran's vtable
+ * indirection, no static call edge — so a flow stops at the abstract base
+ * binding. Bridge it like cpp-override: for each Fortran derived type
+ * (kind='struct') that extends a base, link each base method → the subtype
+ * method of the same name. Names compare case-insensitively because Fortran
+ * identifiers are case-insensitive (`Integrate` overrides `integrate`).
+ * Over-approximation accepted (reachability-correct); capped per type and
+ * gated to Fortran.
+ */
+async function fortranOverrideEdges(queries: QueryBuilder, onYield: MaybeYield): Promise<Edge[]> {
+  let scanned = 0;
+  const edges: Edge[] = [];
+  const seen = new Set<string>();
+  const methodsOf = (typeId: string): Node[] =>
+    queries
+      .getOutgoingEdges(typeId, ['contains'])
+      .map((e) => queries.getNodeById(e.target))
+      .filter((n): n is Node => !!n && n.kind === 'method');
+  for (const cls of queries.iterateNodesByKindIn('struct', ['fortran'])) {
+    if ((++scanned & 63) === 0) await onYield();
+    const subMethods = methodsOf(cls.id);
+    if (subMethods.length === 0) continue;
+    // Walk transitive EXTENDS ancestors (BFS, depth-capped and cycle-safe) so a
+    // leaf override still bridges to an ancestor binding when an intermediate
+    // derived type doesn't override that binding itself.
+    const remaining = new Map(subMethods.map((m) => [m.name.toLowerCase(), m]));
+    const visited = new Set<string>([cls.id]);
+    const queue: Array<{ id: string; depth: number }> = [{ id: cls.id, depth: 0 }];
+    let added = 0;
+    while (queue.length > 0 && remaining.size > 0 && added < MAX_CALLBACKS_PER_CHANNEL) {
+      const cur = queue.shift()!;
+      if (cur.depth >= 8) continue;
+      for (const ext of queries.getOutgoingEdges(cur.id, ['extends'])) {
+        if (visited.has(ext.target)) continue;
+        visited.add(ext.target);
+        const base = queries.getNodeById(ext.target);
+        if (!base || base.language !== 'fortran') continue;
+        const baseMethods = new Map(methodsOf(base.id).map((m) => [m.name.toLowerCase(), m]));
+        for (const [lower, m] of [...remaining]) {
+          if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
+          const bm = baseMethods.get(lower);
+          if (!bm || bm.id === m.id) continue;
+          remaining.delete(lower);
+          const key = `${bm.id}>${m.id}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          edges.push({
+            source: bm.id,
+            target: m.id,
+            kind: 'calls',
+            line: bm.startLine,
+            provenance: 'heuristic',
+            metadata: { synthesizedBy: 'fortran-override', via: m.name, registeredAt: `${m.filePath}:${m.startLine}` },
+          });
+          added++;
+        }
+        queue.push({ id: base.id, depth: cur.depth + 1 });
+      }
+    }
+  }
+  return edges;
+}
+
+/**
  * Phase 5.5: interface / abstract dispatch (Java, Kotlin). A call through an
  * injected interface (`@Autowired FooService svc; svc.list()`) or an abstract
  * base dispatches at runtime to the implementing class's override — a vtable
@@ -5318,6 +5384,8 @@ export function hasSynthesisPattern(filePath: string, source: string): boolean {
   if (NEXT_PROXY_FILE.test(filePath) || nextRouteForFile(filePath) !== null) return true;
   if (/\.(?:c|h|cc|cpp|cxx|hpp|hh|hxx|cppm|ipp|inl|tcc|def|inc|tbl)$/i.test(filePath) &&
     /\b(?:struct|union|typedef|virtual|override)\b|#\s*(?:include|define|if)|=|->|\[|</.test(content)) return true;
+  if (/\.(?:f90|f95|f03|f08|f18|fpp|f|for|ftn|f77)$/i.test(filePath) &&
+    /\b(?:extends|procedure|generic)\b/i.test(content)) return true;
   if (/\b(?:class|interface|protocol|trait|impl|extends|implements|expect|actual)\b/.test(content)) return true;
   // Every Go file: besides the declarations the interface passes read, a call
   // through a func field, or a function put in one, can sit in any of them.
@@ -5378,6 +5446,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'arkuiEmitter', gate: (has) => has('arkts'), run: (_q, c, y) => arkuiEmitterEdges(c, y) },
   { name: 'arkuiRoutes', gate: (has) => has('arkts'), run: (_q, c, y) => arkuiRouterEdges(c, y) },
   { name: 'cppEdges', gate: (has) => has('cpp'), run: (q, c, y) => cppOverrideEdges(q, c, y) },
+  { name: 'fortranEdges', gate: (has) => has('fortran'), run: (q, _c, y) => fortranOverrideEdges(q, y) },
   {
     name: 'ifaceEdges',
     gate: (has) => has('java', 'kotlin', 'csharp', 'swift', 'scala', 'go', 'rust', 'arkts', ...JS_FAMILY),

@@ -156,6 +156,7 @@ const SYNTAX: Partial<Record<string, Syntax>> = {
   luau: { line: ['--'], block: [['--[[', ']]']], quotes: ['"', "'"] },
   erlang: { line: ['%'], block: [], quotes: ['"'] },
   vbnet: { line: ["'"], block: [], quotes: ['"'] },
+  fortran: { line: ['!'], block: [], quotes: ['"', "'"] },
   vue: { line: ['//'], block: [['/*', '*/'], ['<!--', '-->']], quotes: [] },
   svelte: { line: ['//'], block: [['/*', '*/'], ['<!--', '-->']], quotes: [] },
   astro: { line: ['//'], block: [['/*', '*/'], ['<!--', '-->']], quotes: [] },
