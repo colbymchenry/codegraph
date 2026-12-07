@@ -102,6 +102,12 @@ const REAL_FILES = [
     url: 'https://raw.githubusercontent.com/rust-lang/rustfmt/2105c0021af8129eec928dae7590c6f32a99a852/tests/source/imports/imports_granularity_crate.rs',
     sha256: 'a50bbc8e126ef64b4e540c1b3394955ee984e0a87fed38fe633e24f892140e7d',
   },
+  {
+    project: 'real/resty-circuit-breaker',
+    why: "#3685: Go calls on a local or a field whose type is a type parameter (`zero.empty()`, `sw.total.op(…)`), which reach the constraint's methods",
+    url: 'https://raw.githubusercontent.com/go-resty/resty/884689b629453cb9d5d279663c70303ed98aa8cc/circuit_breaker.go',
+    sha256: '44c0076b868e53438d2edf7ed14374b9f1b9979f0fdfcbd0bb7dd99a3de8220c',
+  },
 ];
 /** A project may take this many times what it took when its budget was set, and never under 5 s. */
 const BUDGET_TIMES = 5;
