@@ -253,6 +253,7 @@ describe.each(['wasm', 'native'])('mirrored Python paths (%s)', (backend) => {
     const { graph } = await project({
       ...mirror('ru00'), ...mirror('ru01'),
       [`${prefix}/negative.py`]: `import importlib.util, runpy
+from pathlib import Path
 
 def relative():
     return runpy.run_path('rank.py')
@@ -263,9 +264,16 @@ def external():
 def dynamic(p):
     return runpy.run_path(p)
 
+def computed():
+    return runpy.run_path(str(Path(__file__).with_name('x.py')))
+
+def computed_variable(script):
+    return runpy.run_path(str(script), run_name='__main__')
+
 def shadowed(importlib):
     return importlib.util.spec_from_file_location('x', '/usr/local/sbin/rank.py')
 `,
+      [`${prefix}/x.py`]: 'value = 1\n',
       'work/usr/local/lib/feature.py': 'def run():\n    return 1\n',
       'work/usr/local/nested/usr/local/lib/feature.py': 'def run():\n    return 2\n',
       'work/usr/local/nested/usr/local/sbin/ambiguous.py': `import sys
@@ -283,11 +291,38 @@ def use():
     return policy.check()
 `,
     });
-    for (const name of ['relative', 'external', 'dynamic', 'shadowed']) {
+    for (const name of ['relative', 'external', 'dynamic', 'computed', 'computed_variable', 'shadowed']) {
       expect(targets(graph, `${prefix}/negative.py`, name, 'imports')).toEqual([]);
     }
     expect(targets(graph, 'work/usr/local/nested/usr/local/sbin/ambiguous.py', 'use', 'calls')).toEqual([]);
     expect(targets(graph, `${prefix}/late.py`, 'use', 'calls')).toEqual([]);
+  });
+
+  it.skipIf(backend === 'native' && !nativeKernel)('resolves semicolon loader chains only for literal paths', async () => {
+    if (backend === 'wasm') process.env.CODEGRAPH_KERNEL = '0';
+    else { delete process.env.CODEGRAPH_KERNEL; process.env.CODEGRAPH_KERNEL_LANGS = 'python'; }
+    resetKernelForTests();
+    const base = 'hosts/ru01/usr/local/sbin';
+    const target = base + '/rank.py';
+    const source = (location: string) => [
+      'import os, importlib.util',
+      `spec = importlib.util.spec_from_file_location('rank', ${location})`,
+      'rank = importlib.util.module_from_spec(spec); spec.loader.exec_module(rank)',
+      'def use():',
+      '    return rank.commit()',
+      '',
+    ].join('\n');
+    const dynamic = base + '/dynamic.py';
+    const literal = base + '/literal.py';
+    const { graph } = await project({
+      [target]: 'def commit():\n    return 1\n',
+      [dynamic]: source("os.environ.get('SERVICE_WATCH_RANK','/usr/local/sbin/rank.py')"),
+      [literal]: source("'/usr/local/sbin/rank.py'"),
+    });
+    expect(targets(graph, dynamic, 'spec', 'imports')).toEqual([]);
+    expect(targets(graph, dynamic, 'use', 'calls')).toEqual([]);
+    expect(targets(graph, literal, 'spec', 'imports')).toEqual(['rank.py@' + target]);
+    expect(targets(graph, literal, 'use', 'calls')).toEqual(['commit@' + target]);
   });
 
   it.skipIf(backend === 'native' && !nativeKernel)('loads keyword paths only when the module really executes', async () => {
@@ -566,4 +601,8 @@ process.env.CODEGRAPH_KERNEL = '0';
 resetKernelForTests();
 const wasm = extractFromSource('watch.py', source, 'python');
 const refs = (result: typeof wasm) => result.unresolvedReferences.map(({ fromNodeId, referenceName, referenceKind, line, column }) => ({ fromNodeId, referenceName, referenceKind, line, column }));
+expect(refs(wasm).map((ref) => ref.referenceName)).toEqual(expect.arrayContaining([
+  '@python-path.rank.spec:/usr/local/sbin/rank.py',
+  '@python-path.rank.runpy:/usr/local/sbin/rank.py',
+]));
 expect(refs(native!)).toEqual(refs(wasm)); });
