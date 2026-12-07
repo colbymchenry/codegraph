@@ -1,3 +1,5 @@
+import { matchGoContinuedCall } from './name-matcher';
+
 /**
  * Reference Resolution Orchestrator
  *
@@ -1907,6 +1909,9 @@ export class ReferenceResolver {
     // A Dart annotation (`@riverpod`, `@Riverpod(…)`) is a constant or a
     // constructor call, as written — never a method or function by its name.
     if (isDartAnnotation(ref)) return matchDartAnnotation(ref, this.context);
+    // A continuation-line call records its own site; recover its receiver chain there.
+    const continued = matchGoContinuedCall(ref, this.context);
+    if (continued !== undefined) return continued;
     // A Go call through a type assertion (`srv.(KVServer).Range(ctx, in)`),
     // which arrives by its bare name, is to a method of the asserted type, or
     // to nothing the project declares.

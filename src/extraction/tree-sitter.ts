@@ -6753,6 +6753,11 @@ export class TreeSitterExtractor {
             }
           }
           if (property) {
+            // A Go chain continued after a dot has a separate call site on
+            // each continuation line. Keep same-line locations unchanged.
+            if (this.language === 'go' && property.startPosition.row > node.startPosition.row) {
+              refStart = property.startPosition;
+            }
             const methodName = getNodeText(property, this.source);
             // Include receiver name for qualified resolution (e.g., console.print → "console.print")
             // This helps the resolver distinguish method calls from bare function calls
