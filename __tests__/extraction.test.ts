@@ -14709,8 +14709,33 @@ end program main
       expect(byKind('constant')).toContain('PI');
     });
 
-    it('should extract named (generic) interfaces', () => {
+    it('should extract named (generic) interfaces and link their module procedures', () => {
       expect(byKind('interface')).toContain('area');
+      const areaNode = result.nodes.find((n) => n.kind === 'interface' && n.name === 'area');
+      const ifaceRefs = (result.unresolvedReferences ?? []).filter(
+        (r) => r.fromNodeId === areaNode?.id && r.referenceKind === 'calls'
+      );
+      expect(ifaceRefs.map((r) => r.referenceName)).toContain('circle_area');
+    });
+
+    it('should extract F2008 submodules and module procedures', () => {
+      const subResult = extractFromSource(
+        'geometry_sub.f90',
+        `submodule (geometry_mod) geometry_sub
+contains
+  module procedure circle_area
+    call log_point()
+  end procedure circle_area
+end submodule geometry_sub
+`
+      );
+      const sub = subResult.nodes.find((n) => n.kind === 'module' && n.name === 'geometry_sub');
+      expect(sub).toBeDefined();
+      const proc = subResult.nodes.find((n) => n.kind === 'function' && n.name === 'circle_area');
+      expect(proc?.qualifiedName).toBe('geometry_sub::circle_area');
+      const refs = subResult.unresolvedReferences ?? [];
+      expect(refs.some((r) => r.fromNodeId === sub?.id && r.referenceKind === 'imports' && r.referenceName === 'geometry_mod')).toBe(true);
+      expect(refs.some((r) => r.fromNodeId === proc?.id && r.referenceKind === 'calls' && r.referenceName === 'log_point')).toBe(true);
     });
   });
 

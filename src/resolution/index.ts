@@ -1277,11 +1277,14 @@ export class ReferenceResolver {
         // edge state is fixed, and the conformance walk re-queries the same
         // popular supertypes (Swift stdlib protocols especially) thousands of
         // times per batch.
-        const memoKey = `${language} ${typeName}`;
+        const ci = language === 'fortran';
+        const memoKey = `${language} ${ci ? typeName.toLowerCase() : typeName}`;
         const hit = this.supertypeMemo.get(memoKey);
         if (hit && hit.gen === this.supertypeGen) return hit.supers;
-        const typeNodes = this.context
-          .getNodesByName(typeName)
+        const rawTypes = ci
+          ? this.context.getNodesByLowerName(typeName.toLowerCase())
+          : this.context.getNodesByName(typeName);
+        const typeNodes = rawTypes
           // Scala singletons can inherit members even though they cannot be parents.
           .filter((n) => n.language === language && (SUPERTYPE_BEARING_KINDS.has(n.kind) ||
             (n.language === 'scala' && n.kind === 'module')));
@@ -1290,10 +1293,13 @@ export class ReferenceResolver {
           supers = [];
         } else {
           const supertypes = new Set<string>();
+          const selfLower = ci ? typeName.toLowerCase() : '';
           for (const tn of typeNodes) {
             for (const edge of this.queries.getOutgoingEdges(tn.id, RESOLUTION_READ_EDGE_KINDS)) {
               const target = this.nodeById(edge.target);
-              if (target?.name && target.name !== typeName) supertypes.add(target.name);
+              if (target?.name && (ci ? target.name.toLowerCase() !== selfLower : target.name !== typeName)) {
+                supertypes.add(target.name);
+              }
             }
             // A Swift conformance to a type the project only extends (SwiftUI's
             // `View`) resolves to nothing — the extension is not the type — yet
@@ -2062,7 +2068,7 @@ export class ReferenceResolver {
       isNixPathImportRef(ref) ||
       isJsPathImportRef(ref) ||
       this.hasAnyPossibleMatch(existenceName) ||
-      // PHP, Pascal, CFML, COBOL and VB.NET names ignore case: `formatprice()`
+      // PHP, Pascal, CFML, COBOL, VB.NET and Fortran names ignore case: `formatprice()`
       // calls `FormatPrice`, which the exact-name set never lists.
       (CASE_INSENSITIVE_LANGUAGES.has(ref.language) && this.hasAnyPossibleMatchIgnoringCase(existenceName)) ||
       this.matchesAnyImport(ref) ||

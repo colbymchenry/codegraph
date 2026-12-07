@@ -16,6 +16,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import CodeGraph from '../../src/index';
+import { SYNTH_PASSES, hasSynthesisPattern } from '../../src/resolution/callback-synthesizer';
 
 function createTempDir(prefix = 'codegraph-fortran-'): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -33,6 +34,7 @@ function writeProject(root: string): void {
   type, abstract :: base_engine_t
   contains
     procedure, pass :: Integrate => BaseIntegrate
+    procedure, pass :: BaseOnly => BaseOnlyImpl
   end type base_engine_t
 
   type, extends(base_engine_t) :: cpg_engine_t
@@ -40,16 +42,36 @@ function writeProject(root: string): void {
     procedure :: Integrate => CpgIntegrate
   end type cpg_engine_t
 
+  type, extends(base_engine_t) :: mid_engine_t
+  end type mid_engine_t
+
+  type, extends(mid_engine_t) :: leaf_engine_t
+  contains
+    procedure :: INTEGRATE => LeafIntegrate
+  end type leaf_engine_t
+
+  interface run_generic
+    module procedure helper_lowercase
+  end interface run_generic
+
 contains
 
   subroutine BaseIntegrate(this)
     class(base_engine_t), intent(inout) :: this
   end subroutine BaseIntegrate
 
+  subroutine BaseOnlyImpl(this)
+    class(base_engine_t), intent(inout) :: this
+  end subroutine BaseOnlyImpl
+
   subroutine CpgIntegrate(this)
     class(cpg_engine_t), intent(inout) :: this
     call helper_lowercase()
   end subroutine CpgIntegrate
+
+  subroutine LeafIntegrate(this)
+    class(leaf_engine_t), intent(inout) :: this
+  end subroutine LeafIntegrate
 
   subroutine helper_lowercase()
   end subroutine helper_lowercase
@@ -71,15 +93,18 @@ end subroutine free_standalone
   implicit none
   real :: shared_array(10)
 contains
-  subroutine drive(eng)
+  subroutine drive(eng, cpg)
     class(base_engine_t), intent(inout) :: eng
+    class(CPG_ENGINE_T), intent(inout) :: cpg
     integer :: i
     interface
       subroutine free_standalone()
       end subroutine free_standalone
     end interface
     call eng%Integrate()
+    call cpg%baseonly()
     call HELPER_LOWERCASE()
+    call RUN_GENERIC()
     call free_standalone()
     do i = 1, 10
       shared_array(i) = shared_array(i) + 1.0
@@ -167,5 +192,47 @@ describe('Integration: Fortran pipeline', () => {
       const incoming = queries.getIncomingEdges(n.id, ['calls']);
       expect(incoming.length).toBe(0);
     }
+  });
+
+  it('bridges polymorphic dispatch across intermediate non-overriding types', () => {
+    const queries = (cg as unknown as { queries: import('../../src/db/queries').QueryBuilder }).queries;
+    const methods = queries.getNodesByLowerName('integrate').filter((n) => n.kind === 'method');
+    const base = methods.find((n) => n.qualifiedName.includes('base_engine_t'));
+    const leaf = methods.find((n) => n.qualifiedName.includes('leaf_engine_t'));
+    expect(base).toBeDefined();
+    expect(leaf).toBeDefined();
+    const bridge = queries
+      .getOutgoingEdges(base!.id, ['calls'])
+      .filter((e) => e.target === leaf!.id);
+    expect(bridge.length).toBeGreaterThan(0);
+    expect(bridge[0]!.metadata?.synthesizedBy).toBe('fortran-override');
+  });
+
+  it('resolves inherited type-bound calls case-insensitively through EXTENDS', () => {
+    const queries = (cg as unknown as { queries: import('../../src/db/queries').QueryBuilder }).queries;
+    const baseOnly = queries
+      .getNodesByLowerName('baseonly')
+      .find((n) => n.kind === 'method' && n.qualifiedName.includes('base_engine_t'));
+    const drive = queries.getNodesByLowerName('drive').find((n) => n.kind === 'function');
+    expect(baseOnly).toBeDefined();
+    expect(drive).toBeDefined();
+    const edges = queries
+      .getOutgoingEdges(drive!.id, ['calls'])
+      .filter((e) => e.target === baseOnly!.id);
+    expect(edges.length).toBeGreaterThan(0);
+  });
+
+  it('resolves generic interface calls through to their module procedures', () => {
+    expect(edgesBetween('drive', 'run_generic').length).toBeGreaterThan(0);
+    expect(edgesBetween('run_generic', 'helper_lowercase').length).toBeGreaterThan(0);
+  });
+
+  it('gates the fortran-override synthesis pass to projects with Fortran files', () => {
+    const pass = SYNTH_PASSES.find((p) => p.name === 'fortranEdges');
+    expect(pass).toBeDefined();
+    expect(pass!.gate((...ls) => ls.includes('typescript'))).toBe(false);
+    expect(pass!.gate((...ls) => ls.includes('cpp'))).toBe(false);
+    expect(pass!.gate((...ls) => ls.includes('fortran'))).toBe(true);
+    expect(hasSynthesisPattern('src/mod.f90', 'TYPE, EXTENDS(BASE_T) :: SUB_T')).toBe(true);
   });
 });

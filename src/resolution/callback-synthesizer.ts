@@ -799,27 +799,41 @@ async function fortranOverrideEdges(queries: QueryBuilder, onYield: MaybeYield):
     if ((++scanned & 63) === 0) await onYield();
     const subMethods = methodsOf(cls.id);
     if (subMethods.length === 0) continue;
-    for (const ext of queries.getOutgoingEdges(cls.id, ['extends'])) {
-      const base = queries.getNodeById(ext.target);
-      if (!base || base.language !== 'fortran' || base.id === cls.id) continue;
-      const baseMethods = new Map(methodsOf(base.id).map((m) => [m.name.toLowerCase(), m]));
-      let added = 0;
-      for (const m of subMethods) {
-        if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
-        const bm = baseMethods.get(m.name.toLowerCase());
-        if (!bm || bm.id === m.id) continue;
-        const key = `${bm.id}>${m.id}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        edges.push({
-          source: bm.id,
-          target: m.id,
-          kind: 'calls',
-          line: bm.startLine,
-          provenance: 'heuristic',
-          metadata: { synthesizedBy: 'fortran-override', via: m.name, registeredAt: `${m.filePath}:${m.startLine}` },
-        });
-        added++;
+    // Walk transitive EXTENDS ancestors (BFS, depth-capped and cycle-safe) so a
+    // leaf override still bridges to an ancestor binding when an intermediate
+    // derived type doesn't override that binding itself.
+    const remaining = new Map(subMethods.map((m) => [m.name.toLowerCase(), m]));
+    const visited = new Set<string>([cls.id]);
+    const queue: Array<{ id: string; depth: number }> = [{ id: cls.id, depth: 0 }];
+    let added = 0;
+    while (queue.length > 0 && remaining.size > 0 && added < MAX_CALLBACKS_PER_CHANNEL) {
+      const cur = queue.shift()!;
+      if (cur.depth >= 8) continue;
+      for (const ext of queries.getOutgoingEdges(cur.id, ['extends'])) {
+        if (visited.has(ext.target)) continue;
+        visited.add(ext.target);
+        const base = queries.getNodeById(ext.target);
+        if (!base || base.language !== 'fortran') continue;
+        const baseMethods = new Map(methodsOf(base.id).map((m) => [m.name.toLowerCase(), m]));
+        for (const [lower, m] of [...remaining]) {
+          if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
+          const bm = baseMethods.get(lower);
+          if (!bm || bm.id === m.id) continue;
+          remaining.delete(lower);
+          const key = `${bm.id}>${m.id}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          edges.push({
+            source: bm.id,
+            target: m.id,
+            kind: 'calls',
+            line: bm.startLine,
+            provenance: 'heuristic',
+            metadata: { synthesizedBy: 'fortran-override', via: m.name, registeredAt: `${m.filePath}:${m.startLine}` },
+          });
+          added++;
+        }
+        queue.push({ id: base.id, depth: cur.depth + 1 });
       }
     }
   }

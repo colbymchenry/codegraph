@@ -390,6 +390,9 @@ export async function initGrammars(): Promise<void> {
  * nix-community/tree-sitter-nix @ 3d0173d (MIT) with tree-sitter-cli 0.25.10
  * (`generate` + `build --wasm`, ABI 15 — upstream's checked-in parser.c is
  * still ABI 13; all 54 upstream corpus tests pass on the regenerated parser).
+ * Fortran: tree-sitter-wasms doesn't ship it; we vendor an unpatched ABI-15
+ * wasm built from stadelmanma/tree-sitter-fortran v0.6.0 (48593829df8a, MIT)
+ * — see docs/grammars/tree-sitter-fortran.md for hashes and rebuild steps.
  *
  * TypeScript/TSX/JavaScript (+jsx, which shares the javascript grammar): the
  * tree-sitter-wasms builds are 2023-era (^0.20.x); we vendor wasm built from
