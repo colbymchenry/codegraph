@@ -703,9 +703,48 @@ impl<'t> Walker<'t> {
         if self.stack.is_empty() {
             return;
         }
-        let func = node
-            .child_by_field_name("function")
-            .or_else(|| node.named_child(0));
+        fn literal_path_import(node: Node<'_>, src: &str) -> Option<String> {
+                    let function = node.child_by_field_name("function")?;
+                    let kind = match &src[function.byte_range()] {
+                        "importlib.util.spec_from_file_location" => "spec",
+                        "runpy.run_path" => "runpy",
+                        _ => return None,
+                    };
+                    let args = node.child_by_field_name("arguments")?;
+                    let mut cursor = args.walk();
+                    let mut positional = Vec::new();
+                    let mut keyword = None;
+                    for arg in args.named_children(&mut cursor) {
+                        match arg.kind() {
+                            "comment" => continue,
+                            "list_splat" | "dictionary_splat" => return None,
+                            "keyword_argument" => {
+                                let name = arg.child_by_field_name("name")?;
+                                if &src[name.byte_range()] == if kind == "spec" { "location" } else { "path_name" } {
+                                    if keyword.is_some() { return None; }
+                                    keyword = Some(arg.child_by_field_name("value")?);
+                                }
+                            }
+                            _ => positional.push(arg),
+                        }
+                    }
+                    let position = if kind == "spec" { 1 } else { 0 };
+                    if keyword.is_some() && positional.len() > position { return None; }
+                    let value = keyword.or_else(|| positional.get(position).copied())?;
+                    if value.kind() != "string" { return None; }
+                    let text = &src[value.byte_range()];
+                    let bytes = text.as_bytes();
+                    if bytes.len() < 3 || !matches!(bytes[0], b'\'' | b'"') || bytes[bytes.len() - 1] != bytes[0] { return None; }
+                    let literal = &text[1..text.len()-1];
+                    if !literal.ends_with(".py") || literal.bytes().any(|b| b == bytes[0] || matches!(b, b'\\' | b'\r' | b'\n')) { return None; }
+                    let stem = literal.rsplit('/').next()?.split('.').next()?;
+                    if stem.is_empty() { return None; }
+                    Some(format!("@python-path.{stem}.{kind}:{literal}"))
+                }
+                if let Some(path) = literal_path_import(node, self.src) {
+                    self.push_ref_at(self.top_row(), &path, edge_kind_index("imports").unwrap(), node);
+                }
+                let func = node.child_by_field_name("function").or_else(|| node.named_child(0));
         let mut callee_name = String::new();
 
         if let Some(func) = func {

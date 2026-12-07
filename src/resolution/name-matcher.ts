@@ -1232,24 +1232,40 @@ function pythonDeclaresGlobal(statement: string, name: string): boolean {
  * source and name of `from a import b as name`; null for an import that
  * doesn't bind it, undefined for any other statement.
  */
-function pythonImportBinds(statement: string, name: string): Exclude<PythonReceiverBinding, string> | null | undefined {
-  const plain = /^import\s+([\s\S]+)$/.exec(statement);
-  if (plain) {
-    for (const part of plain[1]!.replace(/[()]/g, ' ').split(',')) {
-      const m = /^([\w.]+)(?:\s+as\s+(\w+))?$/.exec(part.trim());
-      if (!m) continue;
-      if (m[2] === name) return { module: m[1]! };
-      if (!m[2] && m[1]!.split('.')[0] === name) return { module: name };
-    }
-    return null;
-  }
-  const from = /^from\s+(\.*[\w.]*)\s+import\s+([\s\S]+)$/.exec(statement);
-  if (!from) return undefined;
-  for (const part of from[2]!.replace(/[()]/g, ' ').split(',')) {
-    const m = /^(\w+)(?:\s+as\s+(\w+))?$/.exec(part.trim());
-    if (m && (m[2] ?? m[1]) === name) return { source: from[1]!, exportedName: m[1]! };
+export function pythonImportBinds(statement: string, name: string): Exclude<PythonReceiverBinding, string> | null | undefined { const plain = /^import\s+([\s\S]+)$/.exec(statement);
+if (plain) {
+  for (const part of plain[1]!.replace(/[()]/g, ' ').split(',')) {
+    const m = /^([\w.]+)(?:\s+as\s+(\w+))?$/.exec(part.trim());
+    if (!m) continue;
+    if (m[2] === name) return { module: m[1]! };
+    if (!m[2] && m[1]!.split('.')[0] === name) return { module: name };
   }
   return null;
+}
+const from = /^from\s+(\.*[\w.]*)\s+import\s+([\s\S]+)$/.exec(statement);
+if (!from) return undefined;
+for (const part of from[2]!.replace(/[()]/g, ' ').split(',')) {
+  const m = /^(\w+)(?:\s+as\s+(\w+))?$/.exec(part.trim());
+  if (m && (m[2] ?? m[1]) === name) return { source: from[1]!, exportedName: m[1]! };
+}
+return null; }
+
+/** Import statements owned by a function are not emitted as import nodes. */
+export function pythonScopeImportsReceiver(scope: Node, name: string, context: ResolutionContext, afterLoad: boolean): boolean {
+  return pythonNameScan(context, 'loaderimports\0' + scope.id + '\0' + name + '\0' + afterLoad, () => {
+    const { statements } = pythonScopeText(scope, context);
+    const load = new RegExp('^' + escapeRegExp(name) + '\\s*=\\s*importlib\\.util\\.module_from_spec\\s*\\(');
+    let loaded = !afterLoad;
+    for (const raw of statements) {
+      const statement = raw.replace(/^(?:async\s+)?(?:if|elif|else|for|while|try|except|with|case|match)\b[^:]*:\s*/, '');
+      if (!loaded) {
+        if (load.test(statement)) loaded = true;
+        continue;
+      }
+      if (pythonImportBinds(statement, name) != null || /^from\s+\S+\s+import\s+\*\s*$/.test(statement)) return true;
+    }
+    return !loaded;
+  });
 }
 
 /** Whether one statement (strings blanked) binds `name` other than by an import. */

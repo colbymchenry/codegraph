@@ -1,6 +1,42 @@
 import { getNodeText, getChildByField } from '../tree-sitter-helpers';
 import type { LanguageExtractor } from '../tree-sitter-types';
 import { minOf } from '../../utils';
+import type { Node as SyntaxNode } from 'web-tree-sitter';
+
+/** A literal file path named by Python's two file-loader APIs. */
+export function pythonLiteralPathImport(node: SyntaxNode, source: string): string | null {
+  const fn = getChildByField(node, 'function');
+  const callee = fn && getNodeText(fn, source);
+  const kind = callee === 'importlib.util.spec_from_file_location' ? 'spec' : callee === 'runpy.run_path' ? 'runpy' : null;
+  if (!kind) return null;
+  const args = getChildByField(node, 'arguments');
+  if (!args) return null;
+  const positional: SyntaxNode[] = [];
+  let keyword: SyntaxNode | null = null;
+  for (const arg of args.namedChildren) {
+    if (arg.type === 'comment') continue;
+    if (arg.type === 'list_splat' || arg.type === 'dictionary_splat') return null;
+    if (arg.type === 'keyword_argument') {
+      const name = getChildByField(arg, 'name');
+      if (name && getNodeText(name, source) === (kind === 'spec' ? 'location' : 'path_name')) {
+        if (keyword) return null;
+        keyword = getChildByField(arg, 'value');
+        if (!keyword) return null;
+      }
+    } else positional.push(arg);
+  }
+  const position = kind === 'spec' ? 1 : 0;
+  if (keyword && positional.length > position) return null;
+  const value = keyword ?? positional[position];
+  if (!value || value.type !== 'string') return null;
+  const text = getNodeText(value, source);
+  const quote = text[0];
+  if ((quote !== "'" && quote !== '"') || text.length < 3 || text[text.length - 1] !== quote) return null;
+  const literal = text.slice(1, -1);
+  if (!literal.endsWith('.py') || literal.includes(quote) || /[\\\r\n]/.test(literal)) return null;
+  const stem = literal.slice(literal.lastIndexOf('/') + 1).split('.')[0];
+  return stem ? '@python-path.' + stem + '.' + kind + ':' + literal : null;
+}
 
 export const pythonExtractor: LanguageExtractor = {
   functionTypes: ['function_definition'],
