@@ -7,11 +7,13 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import { pathToFileURL } from 'url';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { Language, Node } from '../types';
 import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, ReExport } from './types';
 import { importsBoundTo, importsFrom, importsReadBy, pythonMemberImports } from './import-lookup';
 import { applyAliases, aliasAndBaseUrlCandidates } from './path-aliases';
+import { clearWebpackAliasMemo, webpackAliasTarget } from './webpack-alias';
 import { extractLocalExportAliases } from './alias-binding';
 import { resolveWorkspaceImport, workspaceImportTargets, type WorkspaceImportTargets } from './workspace-packages';
 import { blankStringContents, stripCommentsForRegex, templateLiteralTextAt } from './strip-comments';
@@ -109,6 +111,7 @@ export function isNixPathImportRef(ref: UnresolvedRef): boolean {
 // ReferenceResolver.clearCaches() calls — clearImportResolverMemos() is invoked
 // there, so the staleness discipline matches the resolver's own caches.
 const importPathMemos = new WeakMap<ResolutionContext, Map<string, string | null>>();
+const denoImportMemos = new WeakMap<ResolutionContext, Map<string, { matched: boolean; file: string | null }>>();
 const exportedSymbolMemos = new WeakMap<ResolutionContext, Map<string, Node | undefined>>();
 
 /**
@@ -421,6 +424,8 @@ const cppIncludeSearches = new WeakMap<ResolutionContext, Map<string, string | n
 
 /** Drop the per-context memo tables (see ReferenceResolver.clearCaches). */
 export function clearImportResolverMemos(context: ResolutionContext): void {
+  clearWebpackAliasMemo(context);
+  denoImportMemos.delete(context);
   importPathMemos.delete(context);
   cppIncludeSearches.delete(context);
   exportedSymbolMemos.delete(context);
@@ -465,6 +470,19 @@ function resolveImportPathUncached(
     return resolveCobolCopybook(importPath, fromFile, context);
   }
 
+  if (ESM_IMPORT_LANGUAGES.has(language) && !importPath.startsWith('.')) {
+    const deno = resolveDenoLocalImport(importPath, fromFile, language, context);
+    if (deno.matched) return deno.file;
+    const webpack = webpackAliasTarget(importPath, fromFile, context);
+    if (webpack) {
+      const relative = path.relative(context.getProjectRoot(), webpack);
+      if (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
+        const local = resolveRelativeImport(webpack, context.getProjectRoot(), language, context);
+        if (local && context.isIndexedFile?.(local)) return local;
+      }
+    }
+  }
+
   // Skip external/npm packages — but pass the context so the
   // bare-specifier heuristic can consult the project's tsconfig
   // alias map first (custom prefixes like `@components/*` would
@@ -500,6 +518,87 @@ function resolveImportPathUncached(
   }
 
   return null;
+}
+
+/** Resolve a local Deno import-map entry without executing project code. */
+export function resolveDenoLocalImport(
+  specifier: string, fromFile: string, language: Language, context: ResolutionContext,
+): { matched: boolean; file: string | null } {
+  let memo = denoImportMemos.get(context);
+  if (!memo) { memo = new Map(); denoImportMemos.set(context, memo); }
+  const key = `${fromFile}\0${language}\0${specifier}`;
+  const known = memo.get(key);
+  if (known) return known;
+  const answer = resolveDenoLocalImportUncached(specifier, fromFile, language, context);
+  if (memo.size >= 4096) memo.delete(memo.keys().next().value!);
+  memo.set(key, answer);
+  return answer;
+}
+
+function resolveDenoLocalImportUncached(
+  specifier: string, fromFile: string, language: Language, context: ResolutionContext,
+): { matched: boolean; file: string | null } {
+  const root = context.getProjectRoot();
+  const noMatch = { matched: false, file: null };
+  let dir = path.posix.dirname(fromFile.replace(/\\/g, '/'));
+  if (dir === '.') dir = '';
+  for (;;) {
+    for (const file of ['deno.json', 'deno.jsonc']) {
+      const configFile = dir ? `${dir}/${file}` : file;
+      context.noteModuleConfigFile?.(configFile);
+      const raw = context.readFile(configFile);
+      if (!raw) continue;
+      const errors: import('jsonc-parser').ParseError[] = [];
+      const config = parseJsonc(raw, errors, { allowTrailingComma: true }) as { imports?: unknown; scopes?: unknown } | null;
+      if (errors.length > 0 || !config || typeof config !== 'object') continue;
+      const mapping = (value: unknown): Record<string, unknown> | null =>
+        value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+      const select = (entries: Record<string, unknown> | null, expandDenoImports = false): [string, unknown] | undefined => {
+        if (!entries) return undefined;
+        const choices: Array<[string, unknown]> = [];
+        for (const [key, value] of Object.entries(entries)) {
+          if (key === specifier || (key.endsWith('/') && specifier.startsWith(key))) choices.push([key, value]);
+          // deno.json's imports extend standard import maps with an implicit
+          // slash entry. An explicitly written slash entry wins over it.
+          if (expandDenoImports && !key.endsWith('/') && !Object.prototype.hasOwnProperty.call(entries, `${key}/`) &&
+              specifier.startsWith(`${key}/`) && typeof value === 'string') {
+            choices.push([`${key}/`, value.endsWith('/') ? value : `${value}/`]);
+          }
+        }
+        return choices.sort(([a], [b]) => b.length - a.length)[0];
+      };
+      const configURL = pathToFileURL(path.join(root, configFile));
+      const referrer = pathToFileURL(path.join(root, fromFile)).href;
+      const scopes = mapping(config.scopes);
+      const applicable = scopes ? Object.entries(scopes).flatMap(([scope, entries]) => {
+        try {
+          const url = new URL(scope, configURL).href;
+          return referrer === url || (url.endsWith('/') && referrer.startsWith(url)) ? [{ url, entries }] : [];
+        } catch { return []; }
+      }).sort((a, b) => b.url.length - a.url.length) : [];
+      let match: [string, unknown] | undefined;
+      for (const scope of applicable) {
+        match = select(mapping(scope.entries));
+        if (match) break;
+      }
+      match ??= select(mapping(config.imports), true);
+      if (!match) continue;
+      const [key, value] = match;
+      if (typeof value !== 'string') return { matched: true, file: null };
+      const target = value;
+      if (key.endsWith('/') && !target.endsWith('/')) return { matched: true, file: null };
+      if (!target.startsWith('./') && !target.startsWith('../')) return { matched: true, file: null };
+      const expanded = target + specifier.slice(key.length);
+      const absolute = path.resolve(root, dir, expanded);
+      const relative = path.relative(root, absolute);
+      if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return { matched: true, file: null };
+      return { matched: true, file: resolveRelativeImport(expanded, path.join(root, dir), language, context) };
+    }
+    if (!dir) break;
+    const parent = path.posix.dirname(dir);
+    dir = parent === '.' ? '' : parent;
+  }
+  return noMatch;
 }
 
 /**

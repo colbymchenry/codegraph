@@ -46,13 +46,13 @@ import { clearCMacroRenames } from './c-macro-renames';
 import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
-import { clearAmbientModuleMemos, ambientModuleDeclarations } from './ambient-modules';
+import { clearAmbientModuleMemos, ambientModuleDeclarations, findAmbientModuleFile } from './ambient-modules';
 import { matchShopifyThemeFile } from './shopify-themes';
 import { isJsSuperCallLanguage, isJsSuperCallSite, matchJsSuperCall } from './js-super-calls';
 import { CLASS_EXPRESSION_REF_LANGUAGES, isCommonJsExportedClass, isJsClassExpression, writtenIn, type ClassExpressionIndex } from './js-class-expressions';
 import { clearRubyConstantPathMemos, matchRubyConstantPathRef } from './ruby-constant-paths';
 import { importsBoundTo, importsReadBy } from './import-lookup';
-import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClassRef, resolveTsQualifiedTypeRef, resolveJvmImport, extractImportMappings, extractReExports, CPP_COMPILE_DB_FILES, loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic, readCompileDbIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, isDartImportRef, isLuaRequireRef, isJsPathImportRef, isBoundToOutOfRepoImport, reachesAmbientModule, importBindingTail, clearImportResolverMemos, resolveImportPath, isExternalImport, pythonImportsInScope, ESM_IMPORT_LANGUAGES, jsModuleFile, pythonRootFingerprint, PYTHON_TOOL_CONFIGS, pythonReopenScope, pythonScriptModuleScope, pythonPackageImporters, moduleDefaultExport, isJsFamilyFile, isModuleBindingName, packageJsonMain } from './import-resolver';
+import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClassRef, resolveTsQualifiedTypeRef, resolveJvmImport, extractImportMappings, extractReExports, CPP_COMPILE_DB_FILES, loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic, readCompileDbIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, isDartImportRef, isLuaRequireRef, isJsPathImportRef, isBoundToOutOfRepoImport, reachesAmbientModule, importBindingTail, clearImportResolverMemos, resolveImportPath, resolveDenoLocalImport, isExternalImport, pythonImportsInScope, ESM_IMPORT_LANGUAGES, jsModuleFile, pythonRootFingerprint, PYTHON_TOOL_CONFIGS, pythonReopenScope, pythonScriptModuleScope, pythonPackageImporters, moduleDefaultExport, isJsFamilyFile, isModuleBindingName, packageJsonMain } from './import-resolver';
 import { ResolverPool, poolStartBeforeFirstBatch, poolStartSettled, resolveWorkersWorthStarting, shouldEngageAdaptively } from './resolver-pool';
 import { resolveAliasBinding } from './alias-binding';
 import { readCargoWorkspaceCrateMap } from './frameworks/cargo-workspace';
@@ -379,8 +379,22 @@ function moduleConfigDigest(abs: string, projectRoot: string): string {
     : file === 'Cargo.toml' ? cargoManifestDigestText(abs)
     : file === 'compile_commands.json' ? (readCompileDbIncludeDirs(abs, projectRoot) ?? []).join('\n')
     : file === 'package.json' ? packageJsonMainOf(abs)
+    : file === 'deno.json' || file === 'deno.jsonc' ? denoImportsDigestText(abs)
+    : file === 'webpack.config.js' || file === 'webpack.config.cjs' ? readSourceText(abs) ?? ''
     : aliasConfigFields(abs) ?? '';
   return createHash('sha256').update(read).digest('hex').slice(0, 16);
+}
+
+function denoImportsDigestText(abs: string): string {
+  try {
+    const text = readSourceText(abs);
+    if (text === null) return '';
+    const errors: import('jsonc-parser').ParseError[] = [];
+    const config = parseJsonc(text, errors, { allowTrailingComma: true }) as { imports?: unknown; scopes?: unknown } | null;
+    return errors.length === 0 ? JSON.stringify({ imports: config?.imports ?? null, scopes: config?.scopes ?? null }) : '';
+  } catch {
+    return '';
+  }
 }
 
 /**
@@ -1019,11 +1033,16 @@ export class ReferenceResolver {
       // `"lit/decorators": ["./node_modules/lit/decorators.js"]` lands in
       // `node_modules`, topcoder's `config` package on its `config/` folder.
       isOutOfRepoImport: (source, fromFile, language) => {
+        if (ESM_IMPORT_LANGUAGES.has(language) && !source.startsWith('.')) {
+          const deno = resolveDenoLocalImport(source, fromFile, language, this.context);
+          if (deno.matched) return deno.file === null || !this.isIndexedFile(deno.file);
+        }
         if (!isExternalImport(source, language, this.context, { aliasPrefixes: false, fromFile })) return false;
         const resolved = resolveImportPath(source, fromFile, language, this.context);
         if (resolved !== null && this.isIndexedFile(resolved)) return false;
         return this.isDeclaredOutsidePackage(source, fromFile) ||
-          (ESM_IMPORT_LANGUAGES.has(language) && this.isInstalledPackage(source, fromFile));
+          (ESM_IMPORT_LANGUAGES.has(language) && (this.isInstalledPackage(source, fromFile) ||
+            this.isUnresolvedBarePackage(source, fromFile)));
       },
       resolveModuleFile: (source, fromFile, language) =>
         resolveImportPath(source, fromFile, language, this.context),
@@ -5044,6 +5063,28 @@ export class ReferenceResolver {
     // unless this repository is that framework.
     const provider = source.startsWith('astro:') ? 'astro' : /^\$(?:app|env|service-worker)(?:\/|$)/.test(source) ? '@sveltejs/kit' : null;
     return provider !== null && !scope.own.has(provider) && !this.context.getWorkspacePackages?.()?.byName.has(provider);
+  }
+
+  /** A package-like specifier cannot fall back to an unrelated namesake. */
+  private isUnresolvedBarePackage(source: string, fromFile: string): boolean {
+    const segments = source.split('/');
+    const name = source.startsWith('@') ? segments.slice(0, 2).join('/') : segments[0]!;
+    if (!/^(?:@[A-Za-z0-9][\w.~-]*\/)?[A-Za-z0-9][\w.~-]*$/.test(name)) return false;
+    // A repository may supply the module through several ambient declaration
+    // files, with members merged across them instead of a resolvable entry.
+    if (findAmbientModuleFile(source, fromFile, this.context)) return false;
+    const normalized = fromFile.replace(/\\/g, '/');
+    const dir = normalized.includes('/') ? normalized.slice(0, normalized.lastIndexOf('/')) : '';
+    if (this.manifestScope(dir).own.has(name) || this.context.getWorkspacePackages?.()?.byName.has(name)) return false;
+    if (this.projectPackageNames().has(name)) return false;
+    // The nearest node_modules entry may be a symlink to the checkout or a
+    // renamed copy of another package in it. In either case preserve the
+    // existing project-package fallback rather than treating it as external.
+    for (const modules of this.modulesSearchedFrom(dir)) {
+      const copy = this.isRegistryCopy(modules, name);
+      if (copy !== undefined) return copy && !this.isProjectPackageCopy(modules, name);
+    }
+    return true;
   }
 
   /**
