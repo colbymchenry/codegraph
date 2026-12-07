@@ -58,6 +58,7 @@ import { countImplementers } from '../graph/type-hierarchy';
 import { testCodeReading } from '../graph/test-code';
 import { describeSynthesizedHop } from '../graph/synthesized-hop';
 import { callSiteLines, formatCallSiteLines, nonTestFirst } from '../graph/call-sites';
+import { describeConditions, edgeCondition, formatCondition } from '../ui-server/api/edge-condition';
 import { DEFAULT_IMPACT_MAX_EDGES, DEFAULT_IMPACT_MAX_NODES, type CallSiteRow } from '../graph/traversal';
 import { isCopybookInclude, MAX_COPYBOOK_INCLUDES, type NamedCopybook } from '../graph/cobol-copybooks';
 import { groupFilesByPackage, packageGroupTitle, packageListingTitle } from '../graph/owning-package';
@@ -3760,7 +3761,11 @@ export class ToolHandler {
           if (label) labels.set(c.node.id, label);
         }
       }
-      const locations = new Map(callers.map((n) => [n.id, this.callSiteLocation(n, sites.get(n.id) ?? [])]));
+      const locations = new Map(callers.map((n) => {
+        const edges = sites.get(n.id) ?? [];
+        const condition = describeConditions(edges);
+        return [n.id, this.callSiteLocation(n, edges) + (condition ? ` — ${condition}` : '')];
+      }));
       return { callers: nonTestFirst(callers, isTest), labels, locations, recursive };
     };
 
@@ -3832,10 +3837,14 @@ export class ToolHandler {
     const collect = (defNodes: Node[]) => {
       const seen = new Set<string>();
       const callees: Node[] = [];
+      const sites = new Map<string, Edge[]>();
       const labels = new Map<string, string>();
       const recursive = new Set<string>();
       for (const node of defNodes) {
         for (const c of cg.getCallSites(node.id, 'callees')) {
+          const known = sites.get(c.node.id);
+          if (known) known.push(...c.edges);
+          else sites.set(c.node.id, [...c.edges]);
           if (!seen.has(c.node.id)) {
             seen.add(c.node.id);
             if (c.recursive) recursive.add(c.node.id);
@@ -3846,11 +3855,15 @@ export class ToolHandler {
           }
         }
       }
-      return { callees, labels, recursive };
+      const locations = new Map(callees.map((n) => {
+        const condition = describeConditions(sites.get(n.id) ?? []);
+        return [n.id, (n.startLine ? `:${n.startLine}` : '') + (condition ? ` — ${condition}` : '')];
+      }));
+      return { callees, labels, recursive, locations };
     };
 
     if (groups.length === 1) {
-      const { callees, labels, recursive } = collect(groups[0]!);
+      const { callees, labels, recursive, locations } = collect(groups[0]!);
       if (callees.length === 0) {
         return this.answerResult(cg, `No callees found for "${symbol}"${allMatches.note}${filterNote}`, answerPaths);
       }
@@ -3860,7 +3873,7 @@ export class ToolHandler {
       // Say when the cap cut the list (#1639, #1674): a truncated answer with
       // no marker reads as the complete set, and an agent under-counts from it.
       const cut = pageNote('callees', callees.length, offset, limit);
-      const formatted = this.formatNodeList(callees.slice(offset, offset + limit), `Callees of ${symbol}`, labels, undefined, recursive) + cut + note + filterNote;
+      const formatted = this.formatNodeList(callees.slice(offset, offset + limit), `Callees of ${symbol}`, labels, locations, recursive) + cut + note + filterNote;
       return this.answerResult(cg, this.truncateOutput(formatted), answerPaths);
     }
 
@@ -3869,7 +3882,7 @@ export class ToolHandler {
       `**Callees of ${symbol} — ${groups.length} distinct definitions (narrow with \`file\`)**`,
     ];
     for (const group of groups) {
-      const { callees, labels, recursive } = collect(group);
+      const { callees, labels, recursive, locations } = collect(group);
       lines.push('', this.definitionHeading(group));
       if (callees.length === 0) {
         lines.push('- (no callees)');
@@ -3877,7 +3890,7 @@ export class ToolHandler {
       }
       if (offset > 0) lines.push(sectionRange(callees.length, offset, limit));
       for (const node of callees.slice(offset, offset + limit)) {
-        lines.push(this.formatNodeListEntry(node, labels, undefined, recursive));
+        lines.push(this.formatNodeListEntry(node, labels, locations, recursive));
       }
       if (callees.length > offset + limit) {
         lines.push(`- … +${callees.length - offset - limit} more (pass \`limit\` to widen, or \`offset: ${offset + limit}\` for the next page)`);
@@ -3929,7 +3942,7 @@ export class ToolHandler {
             truncated = true;
             continue;
           }
-          const key = `${e.source}->${e.target}:${e.kind}`;
+          const key = `${e.source}->${e.target}:${e.kind}${edgeCondition(e) === undefined ? '' : `:${e.line ?? -1}:${e.column ?? -1}`}`;
           if (!seenEdges.has(key)) {
             if (mergedEdges.length >= DEFAULT_IMPACT_MAX_EDGES) {
               truncated = true;
@@ -4094,7 +4107,8 @@ export class ToolHandler {
           // `TrySet → TrySet` says neither which interface nor which implementation:
           // a same-name link names each end by its owner, as the agent would write it.
           const same = src.name === tgt.name;
-          return `- ${same ? followUpName(src) : src.name} → ${same ? followUpName(tgt) : tgt.name}   [${this.synthEdgeNote(edge) ?? edge.kind}]`;
+          const condition = edgeCondition(edge);
+          return `- ${same ? followUpName(src) : src.name} → ${same ? followUpName(tgt) : tgt.name}   [${this.synthEdgeNote(edge) ?? edge.kind}${condition === undefined ? '' : `; when ${formatCondition(condition)}`}]`;
         };
         // Distinct links can still read the same, and one line says it: gin declares
         // `Binding` once per build tag, so both declarations' `Bind` link to formBinding's,
@@ -4242,7 +4256,9 @@ export class ToolHandler {
         for (let i = 0; i < best!.length; i++) {
           const step = best![i]!;
           if (step.edge) {
-            const when = i > 0 ? this.whenLabel(cg, best![i - 1]!.node, step.edge) : '';
+            const branch = i > 0 ? this.whenLabel(cg, best![i - 1]!.node, step.edge) : '';
+            const condition = edgeCondition(step.edge);
+            const when = [branch, condition === undefined ? '' : formatCondition(condition)].filter(Boolean).join(' && ');
             out.push(`   ↓ ${this.synthEdgeNote(step.edge) ?? step.edge.kind}${when ? ` (when ${when})` : ''}`);
           }
           out.push(`${i + 1}. ${step.node.name} (${step.node.filePath}:${step.node.startLine})`);
@@ -5919,14 +5935,14 @@ export class ToolHandler {
       lines.push('');
 
       // Group edges by kind for readability
-      const byKind = new Map<string, Array<{ source: string; target: string }>>();
+      const byKind = new Map<string, Array<{ source: string; target: string; condition?: string }>>();
       for (const edge of significantEdges) {
         const sourceNode = subgraph.nodes.get(edge.source);
         const targetNode = subgraph.nodes.get(edge.target);
         if (!sourceNode || !targetNode) continue;
 
         const group = byKind.get(edge.kind) || [];
-        group.push({ source: sourceNode.name, target: targetNode.name });
+        group.push({ source: sourceNode.name, target: targetNode.name, condition: edgeCondition(edge) });
         byKind.set(edge.kind, group);
       }
 
@@ -5935,7 +5951,7 @@ export class ToolHandler {
         const shown = edges.slice(0, cap);
         lines.push(`**${kind}:**`);
         for (const e of shown) {
-          lines.push(`- ${e.source} → ${e.target}`);
+          lines.push(`- ${e.source} → ${e.target}${e.condition === undefined ? '' : ` (when ${formatCondition(e.condition)})`}`);
         }
         if (edges.length > cap) {
           lines.push(`- ... and ${edges.length - cap} more`);
@@ -8914,14 +8930,25 @@ export class ToolHandler {
 
     const filePath = resolved.path;
     const testLabel = isTestPath(filePath) ? ' · test file' : '';
-    const nodes = cg.getNodesInFile(filePath)
-      .filter((n) => n.kind !== 'file' && n.kind !== 'import' && n.kind !== 'export')
-      .sort((a, b) => a.startLine - b.startLine);
+    const nodes = cg.getNodesInFile(filePath).filter((n) => n.kind !== 'file' && n.kind !== 'import' && n.kind !== 'export').sort((a, b) => a.startLine - b.startLine);
     const dependents = cg.getFileDependents(filePath);
+    const byDependent = new Map<string, string>();
+    if (dependents.length > 0) {
+      for (const row of cg.getFileDependencySummaries(filePath, 'incoming')) {
+        if (!row.conditions?.length) continue;
+        const description = row.conditions.map((condition) => `when ${formatCondition(condition)}`).join('; ')
+          + (row.hasUnconditional ? '; other sites unconditional' : '');
+        byDependent.set(row.file, description);
+      }
+    }
+    const shownDependents = dependents.slice(0, 8).map((file) => {
+      const description = byDependent.get(file.replace(/\\/g, '/'));
+      return description ? `${file} [${description}]` : file;
+    });
 
     // Compact, one-line blast radius (codegraph's value-add over a plain Read).
     const depSummary = dependents.length
-      ? `used by ${dependents.length} file${dependents.length === 1 ? '' : 's'}: ${dependents.slice(0, 8).join(', ')}${dependents.length > 8 ? `, +${dependents.length - 8} more` : ''}`
+      ? `used by ${dependents.length} file${dependents.length === 1 ? '' : 's'}: ${shownDependents.join(', ')}${dependents.length > 8 ? `, +${dependents.length - 8} more` : ''}`
       : 'no other indexed file depends on it';
 
     // Symbol-map renderer — for symbolsOnly, the config fallback, and read errors.
@@ -9118,7 +9145,9 @@ export class ToolHandler {
     const fmt = (row: CallSiteRow, where: string) => {
       const base = `${row.node.name} (${where})`;
       const synth = this.synthEdgeNote(row.edges[0]!);
-      return synth ? `${base} [${synth}]` : base;
+      const condition = describeConditions(row.edges);
+      const notes = [synth, condition].filter(Boolean).join('; ');
+      return notes ? `${base} [${notes}]` : base;
     };
     // A callee reads at its declaration, where following it leads. A caller
     // reads at the lines its calls sit on, every one a line to edit when this
@@ -9703,11 +9732,19 @@ export class ToolHandler {
       byFile.set(node.filePath, existing);
     }
 
-    for (const [file, nodes] of byFile) {
-      lines.push(`**${file}:**`);
-      // Compact: inline list
-      const nodeList = nodes.map(n => `${n.name}:${n.startLine}`).join(', ');
-      lines.push(nodeList);
+    for (const [file, nodes] of byFile) { lines.push(`**${file}:**`);
+    // Compact: inline list
+    const nodeList = nodes.map(n => `${n.name}:${n.startLine}`).join(', ');
+    lines.push(nodeList);
+    lines.push(''); }
+    const conditional = impact.edges.filter((edge) => edgeCondition(edge) !== undefined);
+    if (conditional.length) {
+      lines.push('**Conditional dependencies:**');
+      for (const edge of conditional) {
+        const source = impact.nodes.get(edge.source);
+        const target = impact.nodes.get(edge.target);
+        if (source && target) lines.push(`- ${source.name} (${source.filePath}) → ${target.name} (${target.filePath}) — when ${formatCondition(edgeCondition(edge)!)}`);
+      }
       lines.push('');
     }
 

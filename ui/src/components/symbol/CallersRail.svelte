@@ -35,7 +35,10 @@
   }
 
   function rowTitle(row: CallerRow): string {
-    return `${row.relation.node.qualifiedName} — ${row.relation.node.file}:${row.relation.node.line}`;
+    const base = `${row.relation.node.qualifiedName} — ${row.relation.node.file}:${row.relation.node.line}`;
+    return row.conditions.length > 0
+      ? `${base} · conditional edges: ${row.conditions.join('; ')}`
+      : base;
   }
 
   /**
@@ -95,6 +98,9 @@
         <div>
           <div class="nm">{rowName(node)}</div>
           <div class="meta">
+            {#if row.conditions.length > 0}<span class="tag when" title={`conditional edges: ${row.conditions.join('; ')}`}
+                >conditional edges: {row.conditions.join('; ')}</span
+              >{/if}
             {#if row.words.length > 0}<span class="kindlbl">{row.words.join(', ')}</span>{/if}
             {#each row.when as w (w)}<span class="tag when" title="The call runs only under this condition — read from the source as it is now"
                 >when {w}</span
@@ -147,7 +153,13 @@
           <KindGlyph kind={node.kind} />
           <div>
             <div class="nm">{rowName(node)}</div>
-            <div class="meta"><span class="kindlbl">{node.file}</span></div>
+            <div class="meta">
+              {#if row.conditions.length > 0}<span
+                  class="tag when"
+                  title={`conditional edges: ${row.conditions.join('; ')}`}>conditional edges: {row.conditions.join('; ')}</span
+                >{/if}
+              <span class="kindlbl">{node.file}</span>
+            </div>
           </div>
         </div>
       {/each}
@@ -185,6 +197,10 @@
           <div>
             <div class="nm">{rowName(node)}</div>
             <div class="meta">
+              {#if row.conditions.length > 0}<span
+                  class="tag when"
+                  title={`conditional edges: ${row.conditions.join('; ')}`}>conditional edges: {row.conditions.join('; ')}</span
+                >{/if}
               <span class="kindlbl">{basename(node.file)}</span>
               {#if row.relation.confidence !== null}
                 <span class="kindlbl">{row.relation.confidence}</span>

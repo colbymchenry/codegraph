@@ -7,7 +7,8 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src';
-import { findFileCycles } from '../src/graph/file-cycles';
+import { findFileCycles, findFileCycleGroups } from '../src/graph/file-cycles';
+import { resetKernelForTests } from '../src/extraction/kernel';
 
 const pairs = (...edges: string[]) =>
   edges.map((edge) => {
@@ -41,6 +42,64 @@ describe('findFileCycles', () => {
     expect(findFileCycles([...edges].reverse())).toEqual(findFileCycles(edges));
   });
 
+  it('reports ordinary pairs as unconditional groups', () => {
+    expect(findFileCycleGroups(pairs('a>b', 'b>a'))).toEqual([{ files: ['a', 'b'] }]);
+  });
+
+  it('reports different and incompatible conditions only as a possible union', () => {
+    const edges = [
+      { source: 'a', target: 'b', conditions: ['MODE is unset'], hasUnconditional: false },
+      { source: 'b', target: 'a', conditions: ['MODE is set'], hasUnconditional: false },
+      { source: 'b', target: 'c', conditions: ['OTHER is unset'], hasUnconditional: false },
+    ];
+    const expected = [{ files: ['a', 'b'], conditions: ['MODE is set', 'MODE is unset'] }];
+    expect(findFileCycleGroups(edges)).toEqual(expected);
+    expect(findFileCycleGroups([...edges].reverse())).toEqual(expected);
+  });
+
+  it('keeps mixed and parallel unconditional edges unconditional', () => {
+    const conditional = { source: 'a', target: 'b', conditions: ['FEATURE is unset'], hasUnconditional: false };
+    const expected = [{ files: ['a', 'b'] }];
+    expect(findFileCycleGroups([
+      { ...conditional, hasUnconditional: true },
+      { source: 'b', target: 'a' },
+    ])).toEqual(expected);
+    expect(findFileCycleGroups([
+      conditional,
+      { source: 'a', target: 'b' },
+      { source: 'b', target: 'a' },
+    ])).toEqual(expected);
+  });
+
+  it('reports an unconditional SCC within a larger potential SCC', () => {
+    expect(findFileCycleGroups([
+      { source: 'a', target: 'b' },
+      { source: 'b', target: 'a' },
+      { source: 'b', target: 'c', conditions: ['FIRST is unset'], hasUnconditional: false },
+      { source: 'c', target: 'a', conditions: ['SECOND is unset'], hasUnconditional: false },
+    ])).toEqual([
+      { files: ['a', 'b'] },
+      { files: ['a', 'b', 'c'], conditions: ['FIRST is unset', 'SECOND is unset'] },
+    ]);
+  });
+
+  it('caps and deterministically truncates condition labels', () => {
+    const conditions = Array.from({ length: 12 }, (_, i) => `${String(i).padStart(2, '0')}-${'x'.repeat(130)}`);
+    const edges = conditions.map((condition) => ({
+      source: 'a', target: 'b', conditions: [condition], hasUnconditional: false,
+    }));
+    edges.push({ source: 'b', target: 'a', conditions: ['return'], hasUnconditional: false });
+    const groups = findFileCycleGroups(edges);
+    expect(findFileCycleGroups([...edges].reverse())).toEqual(groups);
+    expect(groups).toEqual([{
+      files: ['a', 'b'],
+      conditions: conditions.slice(0, 10).map((condition) => `${condition.slice(0, 119)}…`),
+      conditionsTruncated: true,
+    }]);
+    expect(groups[0]?.conditions).toHaveLength(10);
+    expect(groups[0]?.conditions?.every((condition) => condition.length <= 120)).toBe(true);
+  });
+
   it('walks a chain deeper than the call stack', () => {
     const length = 200_000;
     const chain = Array.from({ length }, (_, i) => ({ source: `f${i}`, target: `f${i + 1}` }));
@@ -61,8 +120,7 @@ describe('findCircularDependencies', () => {
       fs.mkdirSync(path.dirname(abs), { recursive: true });
       fs.writeFileSync(abs, content);
     }
-    cg = CodeGraph.initSync(dir);
-    await cg.indexAll();
+    cg = await CodeGraph.init(dir, { index: true });
     return cg;
   }
 
@@ -74,6 +132,73 @@ describe('findCircularDependencies', () => {
     cg = null;
     fs.rmSync(dir, { recursive: true, force: true });
   });
+
+  it('reports detailed potential import cycles and preserves the union API', async () => {
+    const graph = await index({
+      'a.ts': 'export function a() {}\n',
+      'b.ts': 'export function b() {}\n',
+    });
+    const a = graph.getNodesInFile('a.ts').find((node) => node.name === 'a')!;
+    const b = graph.getNodesInFile('b.ts').find((node) => node.name === 'b')!;
+    graph['queries'].insertEdge({ source: a.id, target: b.id, kind: 'imports', line: 1, metadata: { condition: 'MODE is set' } });
+    graph['queries'].insertEdge({ source: a.id, target: b.id, kind: 'imports', line: 2, metadata: { condition: 'MODE is unset' } });
+    graph['queries'].insertEdge({ source: b.id, target: a.id, kind: 'imports', line: 1 });
+
+    expect(graph.findCircularDependenciesDetailed()).toEqual([
+      { files: ['a.ts', 'b.ts'], conditions: ['MODE is set', 'MODE is unset'] },
+    ]);
+    expect(graph.findCircularDependencies()).toEqual([['a.ts', 'b.ts']]);
+
+    graph['queries'].insertEdge({ source: a.id, target: b.id, kind: 'imports', line: 3 });
+    expect(graph.findCircularDependenciesDetailed()).toEqual([{ files: ['a.ts', 'b.ts'] }]);
+    expect(graph.findCircularDependencies()).toEqual([['a.ts', 'b.ts']]);
+  });
+
+  for (const backend of ['wasm', 'native'] as const) {
+    it.skipIf(backend === 'native' && !fs.existsSync(path.join(__dirname, '..', 'codegraph-kernel', 'prebuilds', `${process.platform}-${process.arch}`, 'codegraph-kernel.node')))(`reports conditions from real Python fallback imports in a cycle (${backend})`, async () => {
+      const originalKernel = process.env.CODEGRAPH_KERNEL;
+      const originalKernelLangs = process.env.CODEGRAPH_KERNEL_LANGS;
+      if (backend === 'wasm') process.env.CODEGRAPH_KERNEL = '0';
+      else {
+        delete process.env.CODEGRAPH_KERNEL;
+        process.env.CODEGRAPH_KERNEL_LANGS = 'python';
+      }
+      resetKernelForTests();
+      try {
+        const base = 'hosts/ru01/usr/local/sbin';
+        const loader = (target: string, variable: string) => [
+          'import os, importlib.util',
+          `spec = importlib.util.spec_from_file_location('${target}', os.environ.get('${variable}', '/usr/local/sbin/${target}.py'))`,
+          `${target} = importlib.util.module_from_spec(spec); spec.loader.exec_module(${target})`,
+          'def commit():',
+          '    return 1',
+          'def use():',
+          `    return ${target}.commit()`,
+          '',
+        ].join('\n');
+        const graph = await index({
+          [`${base}/a.py`]: loader('b', 'B_PATH'),
+          [`${base}/b.py`]: loader('a', 'A_PATH'),
+        });
+        expect(graph.getFileImportPairs()).toContainEqual({
+          source: `${base}/a.py`,
+          target: `${base}/b.py`,
+          conditions: ['B_PATH is unset'],
+          hasUnconditional: false,
+        });
+        expect(graph.findCircularDependenciesDetailed()).toEqual([{
+          files: [`${base}/a.py`, `${base}/b.py`],
+          conditions: ['A_PATH is unset', 'B_PATH is unset'],
+        }]);
+      } finally {
+        if (originalKernel === undefined) delete process.env.CODEGRAPH_KERNEL;
+        else process.env.CODEGRAPH_KERNEL = originalKernel;
+        if (originalKernelLangs === undefined) delete process.env.CODEGRAPH_KERNEL_LANGS;
+        else process.env.CODEGRAPH_KERNEL_LANGS = originalKernelLangs;
+        resetKernelForTests();
+      }
+    });
+  }
 
   it('finds a loop that runs through a barrel', async () => {
     const graph = await index({

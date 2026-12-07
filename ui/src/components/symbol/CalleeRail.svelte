@@ -37,7 +37,10 @@
     $props();
 
   function rowTitle(row: CalleeRow): string {
-    return `${row.relation.node.qualifiedName} — ${row.relation.node.file}:${row.relation.node.line}`;
+    const base = `${row.relation.node.qualifiedName} — ${row.relation.node.file}:${row.relation.node.line}`;
+    return row.conditions.length > 0
+      ? `${base} · conditional edges: ${row.conditions.join('; ')}`
+      : base;
   }
 </script>
 
@@ -75,6 +78,7 @@
         {node.name}{#if row.lines.length > 1}<span class="dim"> ×{row.lines.length}</span>{/if}
       </div>
       <div class="meta">
+        {#if row.conditions.length > 0}<span class="tag when" title={`conditional edges: ${row.conditions.join('; ')}`}>conditional edges: {row.conditions.join('; ')}</span>{/if}
         <span>{node.file === focalFile ? 'same file' : node.file}</span>
         {#if row.words.length > 0}<span>{row.words.join(', ')}</span>{/if}
         {#if row.relation.hub}<span class="tag">hub · {row.relation.fanIn}</span>{/if}
@@ -121,6 +125,7 @@
           <div class="body">
             <div class="nm">{node.name}</div>
             <div class="meta">
+              {#if row.conditions.length > 0}<span class="tag when" title={`conditional edges: ${row.conditions.join('; ')}`}>conditional edges: {row.conditions.join('; ')}</span>{/if}
               <span>{node.file}</span>
               {#if row.relation.confidence !== null}<span>{row.relation.confidence}</span>{/if}
             </div>

@@ -119,6 +119,8 @@ export interface WireEdge {
   valueRef?: boolean;
   /** Branch conditions the call site runs under — `!isUploading && isCollected`. */
   when?: string;
+  /** The indexed edge exists only under this condition. */
+  condition?: string;
 }
 
 /** Every edge between the focal symbol and ONE other symbol, as a single row. */
@@ -245,6 +247,12 @@ export interface WireImportRow {
   symbolCount: number;
 }
 
+export interface WireConditionalDependency {
+  file: string;
+  conditions: string[];
+  hasUnconditional: boolean;
+}
+
 export interface WireFilePayload {
   file: {
     path: string;
@@ -274,6 +282,8 @@ export interface WireFilePayload {
   dependencies: string[];
   /** Every file that reaches into this one — `getFileDependents`. */
   dependents: string[];
+  conditionalDependencies?: WireConditionalDependency[];
+  conditionalDependents?: WireConditionalDependency[];
 }
 
 /* ------------------------------------------------ whole-file source view -- */
@@ -550,6 +560,7 @@ export interface WireFlowContinuation {
   node: WireNodeRef;
   line: number | null;
   confidence: number | null;
+  condition?: string;
 }
 
 /** Where the graph stops — the strip's end cap (design spec §3.5). */
@@ -633,14 +644,25 @@ export interface WireMapLink {
    * clause or a typed receiver — what the layering trusts.
    */
   declared: number;
+  conditions?: string[];
+  hasUnconditional?: boolean;
   byKind: Array<{ kind: EdgeKind; count: number }>;
-  topPairs: Array<{ from: string; to: string; count: number; declared: number }>;
+  topPairs: Array<{
+    from: string;
+    to: string;
+    count: number;
+    declared: number;
+    conditions?: string[];
+    hasUnconditional?: boolean;
+  }>;
 }
 
 export interface WireMapCycle {
   size: number;
   files: string[];
   modules: string[];
+  conditions?: string[];
+  conditionsTruncated?: boolean;
 }
 
 export interface WireMapPayload {
@@ -866,8 +888,9 @@ export type WireItem =
    * A step of the picture, where the code writes it. `body` is what it does,
    * when the walk entered it; `again` says it happens here too and was read
    * above — a function is read ONCE in a rail, however many times it is called.
+   * `condition` is this site's indexed condition, excluding the branch guards represented by forks.
    */
-  | { kind: 'step'; step: string; link?: string; within?: string; body?: WireBlock; again?: true }
+  | { kind: 'step'; step: string; link?: string; condition?: string; within?: string; body?: WireBlock; again?: true }
   /** A decision: `if` / `else`, a `switch`, a ternary, a `try`, or an early exit. */
   | { kind: 'fork'; on: string; form: 'if' | 'switch' | 'ternary' | 'try'; arms: WireArm[] }
   /**

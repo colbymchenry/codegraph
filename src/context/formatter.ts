@@ -6,6 +6,7 @@
 
 import { Node, Edge, TaskContext, Subgraph } from '../types';
 import { isGeneratedFile } from '../extraction/generated-detection';
+import { describeConditions, edgeCondition } from '../ui-server/api/edge-condition';
 
 /**
  * Format context as markdown
@@ -72,6 +73,30 @@ export function formatContextAsMarkdown(
     for (const [file, nodes] of byFile) {
       const nodeList = nodes.map(n => `${n.name}:${n.startLine}`).join(', ');
       lines.push(`- ${file}: ${nodeList}`);
+    }
+    lines.push('');
+  }
+
+  // A conditional relationship must remain visible even when it is too short
+  // to appear in a call path.
+  const relationships = new Map<string, Edge[]>();
+  for (const edge of context.subgraph.edges) {
+    if (!context.subgraph.nodes.has(edge.source) || !context.subgraph.nodes.has(edge.target)) continue;
+    const key = JSON.stringify([edge.source, edge.target, edge.kind]);
+    const sites = relationships.get(key);
+    if (sites) sites.push(edge);
+    else relationships.set(key, [edge]);
+  }
+  const conditionalRelationships = [...relationships.values()].filter((sites) =>
+    sites.some((edge) => edgeCondition(edge) !== undefined)
+  );
+  if (conditionalRelationships.length > 0) {
+    lines.push('### Conditional Relationships\n');
+    for (const sites of conditionalRelationships) {
+      const edge = sites[0]!;
+      const source = context.subgraph.nodes.get(edge.source)!;
+      const target = context.subgraph.nodes.get(edge.target)!;
+      lines.push(`- ${source.name} → ${target.name} [${edge.kind}; ${describeConditions(sites)}]`);
     }
     lines.push('');
   }
@@ -192,8 +217,9 @@ function formatNodeTree(
 
   // Outgoing edges
   const edges = outgoing.get(node.id) ?? [];
+  const conditionalKinds = new Set(edges.filter((edge) => edgeCondition(edge) !== undefined).map((edge) => edge.kind));
   const significantEdges = edges.filter((e) =>
-    ['calls', 'extends', 'implements', 'imports', 'references'].includes(e.kind)
+    ['calls', 'extends', 'implements', 'imports', 'references'].includes(e.kind) || conditionalKinds.has(e.kind)
   );
 
   // Group by kind
@@ -204,26 +230,47 @@ function formatNodeTree(
     edgesByKind.set(edge.kind, existing);
   }
 
-  // Print edges grouped by kind
+  // Print edges grouped by kind and target, retaining all conditional sites.
   const newPrefix = prefix + '  ';
   for (const [kind, kindEdges] of edgesByKind) {
-    if (kindEdges.length > 3) {
-      // Summarize if too many
-      const names = kindEdges
-        .slice(0, 3)
-        .map((e) => {
-          const target = subgraph.nodes.get(e.target);
-          return target?.name ?? 'unknown';
-        })
-        .join(', ');
-      lines.push(`${newPrefix}├── ${kind}: ${names} and ${kindEdges.length - 3} more`);
+    if (!kindEdges.some((edge) => edgeCondition(edge) !== undefined)) {
+      if (kindEdges.length > 3) {
+        const names = kindEdges.slice(0, 3)
+          .map((edge) => subgraph.nodes.get(edge.target)?.name ?? 'unknown')
+          .join(', ');
+        lines.push(`${newPrefix}├── ${kind}: ${names} and ${kindEdges.length - 3} more`);
+      } else {
+        for (let i = 0; i < kindEdges.length; i++) {
+          const edge = kindEdges[i]!;
+          const targetName = subgraph.nodes.get(edge.target)?.name ?? 'unknown';
+          const connector = i === kindEdges.length - 1 ? '└──' : '├──';
+          lines.push(`${newPrefix}${connector} ${kind} → ${targetName}`);
+        }
+      }
+      continue;
+    }
+    const targets = new Map<string, Edge[]>();
+    for (const edge of kindEdges) {
+      const sites = targets.get(edge.target);
+      if (sites) sites.push(edge);
+      else targets.set(edge.target, [edge]);
+    }
+    const entries = [...targets.entries()];
+    const label = ([id, sites]: [string, Edge[]]): string => {
+      const targetName = subgraph.nodes.get(id)?.name ?? 'unknown';
+      const conditions = describeConditions(sites);
+      return targetName + (conditions ? ` (${conditions})` : '');
+    };
+    if (entries.length > 3) {
+      const shown = entries.filter(([, sites], i) =>
+        i < 3 || sites.some((edge) => edgeCondition(edge) !== undefined)
+      );
+      const remaining = entries.length - shown.length;
+      lines.push(`${newPrefix}├── ${kind}: ${shown.map(label).join(', ')}${remaining ? ` and ${remaining} more` : ''}`);
     } else {
-      for (let i = 0; i < kindEdges.length; i++) {
-        const edge = kindEdges[i]!;
-        const target = subgraph.nodes.get(edge.target);
-        const targetName = target?.name ?? 'unknown';
-        const connector = i === kindEdges.length - 1 ? '└──' : '├──';
-        lines.push(`${newPrefix}${connector} ${kind} → ${targetName}`);
+      for (let i = 0; i < entries.length; i++) {
+        const connector = i === entries.length - 1 ? '└──' : '├──';
+        lines.push(`${newPrefix}${connector} ${kind} → ${label(entries[i]!)}`);
       }
     }
   }
@@ -269,6 +316,7 @@ function serializeEdge(edge: Edge): Record<string, unknown> {
     source: edge.source,
     target: edge.target,
     kind: edge.kind,
+    metadata: edge.metadata,
     line: edge.line,
     column: edge.column,
   };

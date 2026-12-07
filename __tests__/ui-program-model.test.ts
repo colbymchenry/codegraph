@@ -67,6 +67,47 @@ describe('the picture in the code’s order', () => {
     expect(rowsOf([{ kind: 'step', step: 'a' }, { kind: 'step', step: 'b' }])).toEqual({ anchor: 0, a: 1, b: 2 });
   });
 
+  it('uses each ordered site\'s condition, not the aggregate link', () => {
+    const data = payload(
+      [step('target'), step('middle'), step('end')],
+      [
+        { kind: 'step', step: 'target', link: 'shared', condition: 'ready && first' },
+        { kind: 'step', step: 'middle' },
+        { kind: 'step', step: 'target', link: 'shared', condition: 'ready && second' },
+        { kind: 'step', step: 'end' },
+      ],
+    );
+    data.links = [{ id: 'shared', from: 'anchor', to: 'target', kind: 'calls', via: [], when: 'ready && first || ready && second', label: '', synthesized: false, uncertain: false, sites: [] }];
+    const model = buildOrderModel(data)!;
+    const label = (from: string, to: string) => [...model.edges.values()].find((edge) => edge.from === from && edge.to === to)!.label;
+    expect(label('anchor', 'target')).toBe('WHEN ready AND first');
+    expect(label('middle', 'target')).toBe('WHEN ready AND second');
+    expect(label('target', 'middle')).toBe('');
+    expect(label('target', 'end')).toBe('');
+  });
+
+  it('combines a site\'s indexed condition with its fork guard', () => {
+    const root: WireBlock = [{ kind: 'fork', form: 'if', on: 'ready', arms: [arm('ready', [{ kind: 'step', step: 'target', condition: 'indexed' }], { ends: 'return' })] }];
+    expect(shape(root)).toEqual(['anchor → target · WHEN ready AND indexed']);
+  });
+
+  it('keeps an indexed condition on its arm out of the fork guard', () => {
+    const root: WireBlock = [{
+      kind: 'fork',
+      form: 'if',
+      on: 'ready',
+      arms: [
+        arm('ready', [{ kind: 'step', step: 'target', condition: 'indexed' }]),
+        arm('!ready', [{ kind: 'step', step: 'other' }], { not: true }),
+      ],
+    }];
+    expect(shape(root)).toEqual([
+      'anchor → fork:0',
+      'fork:0 → target · WHEN ready AND indexed',
+      'fork:0 → other · no',
+    ]);
+  });
+
   it('diverges both arms from a point that asks the condition once', () => {
     // proshop's login: look the user up, then sign+answer 200, else answer 401.
     // The decision is ONE choice, so it draws once — a point the arms leave,

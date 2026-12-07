@@ -40,11 +40,12 @@ pythonModuleImportKeys,
 pythonFunctionImportKeys,
 isPythonFromImportModule,
 isPythonNameFromOutside,
+pythonLoaderHasOs,
 tsGlobalScope,
 rustPathTarget,
 isRustNameFromStd,
 isKotlinExtensionInScope,
-retargetSelfOverload, pythonImportBinds, pythonScopeImportsReceiver } from './name-matcher';
+retargetSelfOverload, pythonImportBinds, pythonScopeImportsReceiver, pythonLoaderStableBinding } from './name-matcher';
 import { JS_ARRAY_METHODS } from './js-builtins';
 import { nodesNamed } from './nodes-around';
 
@@ -1394,6 +1395,9 @@ export function pythonRootFingerprint(context: ResolutionContext): string {
   }
   hash.update('\0');
   hash.update(roots.sort().join('\n'));
+  const loaderShadows = [...index.files].filter((file) =>
+    /(?:^|\/)(?:os|runpy|importlib)(?:\.py|\/__init__\.py)$/.test(file)).sort();
+  if (loaderShadows.length) hash.update('\0loader-shadows\0' + loaderShadows.join('\n'));
   return hash.digest('hex');
 }
 
@@ -4148,6 +4152,50 @@ function declaredModuleFile(specifier: string, ref: UnresolvedRef, context: Reso
  * type position (`doc: vscode.TextDocument`) and a construction (`new
  * vscode.EventEmitter<T>()`). A call keeps what it is called through.
  */
+const pythonLoaderShadowMemos = new WeakMap<PythonModuleIndex, Map<string, boolean>>();
+
+/** A conditional fallback needs the real os and loader modules, not a project shadow. */
+function pythonConditionalLoaderIsBound(ref: UnresolvedRef, kind: 'spec' | 'runpy', context: ResolutionContext): boolean {
+  if (!pythonLoaderHasOs(ref, context)) return false;
+  const index = pythonModuleIndex(context);
+  let memo = pythonLoaderShadowMemos.get(index);
+  if (!memo) {
+    memo = new Map();
+    pythonLoaderShadowMemos.set(index, memo);
+  }
+  const key = ref.filePath + '\0' + kind;
+  const cached = memo.get(key);
+  if (cached !== undefined) return cached;
+
+  const importer = parentDir(ref.filePath.replace(/\\/g, '/'));
+  const loader = kind === 'spec' ? 'importlib' : 'runpy';
+  const shadows = (root: string): boolean =>
+    !!pythonModuleAt(joinRel(root, 'os'), index) || !!pythonModuleAt(joinRel(root, loader), index);
+  let bound = !shadows(importer);
+  if (bound) {
+    for (const root of index.projectRoots) {
+      if (shadows(root)) {
+        bound = false;
+        break;
+      }
+    }
+  }
+  if (bound) {
+    for (const [root, reach] of index.localRoots) {
+      if (isWithin(importer, reach) && shadows(root)) {
+        bound = false;
+        break;
+      }
+    }
+  }
+  if (bound) {
+    const injected = pythonSourceRoot(ref.filePath, index, context);
+    if (injected) bound = injected.root !== null && !shadows(injected.root);
+  }
+  memo.set(key, bound);
+  return bound;
+}
+
 /** The stdlib loader must actually be imported and not shadowed at the call. */
 function pythonLoaderIsBound(kind: 'spec' | 'runpy', ref: UnresolvedRef, context: ResolutionContext): boolean {
   const content = context.readFile(ref.filePath);
@@ -4184,11 +4232,32 @@ function pythonLoaderIsBound(kind: 'spec' | 'runpy', ref: UnresolvedRef, context
 export function resolvePythonPathReference(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
   if (ref.language !== 'python') return undefined;
   if (ref.referenceKind === 'imports' && ref.referenceName.startsWith('@python-path.')) {
-    const match = /^@python-path\.[^.]+\.(spec|runpy):(.+)$/.exec(ref.referenceName);
-    if (!match || !pythonLoaderIsBound(match[1] as 'spec' | 'runpy', ref, context)) return null;
-    const file = pythonIndexedAbsolutePath(match[2]!, ref.filePath, pythonModuleIndex(context), context, false);
+    const literal = /^@python-path\.[^.]+\.(spec|runpy):(.*)$/.exec(ref.referenceName);
+    const conditional = literal ? null : /^@python-path\.[^.]+\.(spec|runpy)\?(\d+):(.*)$/.exec(ref.referenceName);
+    const match = literal ?? conditional;
+    if (!match) return null;
+    const kind = match[1] as 'spec' | 'runpy';
+    if (!pythonLoaderIsBound(kind, ref, context)) return null;
+    let environment: string | null = null;
+    let written: string;
+    if (literal) {
+      written = literal[2]!;
+    } else {
+      const rawLength = conditional![2]!;
+      const environmentLength = Number(rawLength);
+      const payload = conditional![3]!;
+      if (!Number.isSafeInteger(environmentLength) || environmentLength <= 0 || environmentLength > payload.length) return null;
+      environment = payload.slice(0, environmentLength);
+      if (environment.includes('\0')) return null;
+      written = payload.slice(environmentLength);
+      if (!pythonConditionalLoaderIsBound(ref, kind, context)) return null;
+    }
+    const file = pythonIndexedAbsolutePath(written, ref.filePath, pythonModuleIndex(context), context, false);
     const target = file && file !== ref.filePath ? context.getNodesInFile(file).find((n) => n.kind === 'file') : undefined;
-    return target ? { original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: 'import' } : null;
+    return target ? {
+      original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: 'import',
+      ...(environment === null ? {} : { metadata: { condition: environment + ' is unset' } }),
+    } : null;
   }
   if (ref.referenceKind !== 'calls') return undefined;
   const call = /^([A-Za-z_]\w*)\.([A-Za-z_]\w*)$/.exec(ref.referenceName);
@@ -4203,14 +4272,23 @@ export function resolvePythonPathReference(ref: UnresolvedRef, context: Resoluti
   if (!assignment.test(masked)) return undefined;
   
   const loads = /^([ \t]*)([A-Za-z_]\w*)[ \t]*=[ \t]*importlib\.util\.spec_from_file_location\([ \t]*[^,\r\n]+,[ \t]*(?:location[ \t]*=[ \t]*)?(['"])(\/[^'"\\\r\n]+\.py)\3[ \t]*\)[ \t]*(?:;[ \t]*|\r?\n\1)([A-Za-z_]\w*)[ \t]*=[ \t]*importlib\.util\.module_from_spec\([ \t]*\2[ \t]*\)[ \t]*(?:;[ \t]*|\r?\n\1)\2\.loader\.exec_module\([ \t]*\5[ \t]*\)/gm;
+  const conditionalLoads = /^([ \t]*)([A-Za-z_]\w*)[ \t]*=[ \t]*importlib\.util\.spec_from_file_location\(\s*[^,\r\n()]+,\s*(?:location\s*=\s*)?os\.environ\.get\(\s*(['"])((?:(?!\3|[\\\r\n]).)+)\3\s*,\s*(['"])(\/(?:(?!\5|[\\\r\n]).)+?\.py)\5\s*,?\s*\)\s*,?\s*\)[ \t]*(?:;[ \t]*|\r?\n\1)([A-Za-z_]\w*)[ \t]*=[ \t]*importlib\.util\.module_from_spec\([ \t]*\2[ \t]*\)[ \t]*(?:;[ \t]*|\r?\n\1)\2\.loader\.exec_module\([ \t]*\7[ \t]*\)/gm;
   const fileNodes = context.getNodesInFile(ref.filePath);
     const scopes = fileNodes.filter((n) => n.kind === 'function' || n.kind === 'method' || n.kind === 'class');
     const scopeAt = (n: number): Node | undefined => scopes.filter((s) => s.startLine <= n && s.endLine >= n)
       .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine))[0];
     const callScope = scopeAt(ref.line);
-    const matches = [...code.matchAll(loads)].filter((m) => m[5] === receiver);
-    const localCandidates = matches.filter((m) => callScope && scopeAt(code.slice(0, m.index).split('\n').length)?.id === callScope.id);
-    const globalCandidates = matches.filter((m) => !scopeAt(code.slice(0, m.index).split('\n').length));
+    const matches = [...code.matchAll(loads)];
+    for (const m of code.matchAll(conditionalLoads)) {
+      const environment = m[4]!;
+      m[4] = m[6]!;
+      m[5] = m[7]!;
+      m[7] = environment;
+      matches.push(m);
+    }
+    const matchingReceiver = matches.filter((m) => m[5] === receiver);
+    const localCandidates = matchingReceiver.filter((m) => callScope && scopeAt(code.slice(0, m.index).split('\n').length)?.id === callScope.id);
+    const globalCandidates = matchingReceiver.filter((m) => !scopeAt(code.slice(0, m.index).split('\n').length));
     const candidates = localCandidates.length ? localCandidates : globalCandidates;
   if (candidates.length !== 1) return null;
   const hit = candidates[0]!;
@@ -4236,20 +4314,25 @@ export function resolvePythonPathReference(ref: UnresolvedRef, context: Resoluti
                 pythonScopeImportsReceiver(scope, receiver, context, false)) return null;
           }
         }
-    const bindingCode = loadScope ? masked.split('\n').slice(loadScope.startLine - 1, loadScope.endLine).join('\n') : masked;
-  const callOffset = code.split('\n').slice(0, ref.line - 1).reduce((n, s) => n + s.length + 1, 0) + ref.column;
+    const callOffset = code.split('\n').slice(0, ref.line - 1).reduce((n, s) => n + s.length + 1, 0) + ref.column;
   if (hit.index! + hit[0].length > callOffset || !pythonLoaderIsBound('spec', { ...ref, line }, context)) return null;
+  const environment = hit.length > 6 ? hit[7] : undefined;
+  if (environment !== undefined) {
+    if (environment.includes('\0')) return null;
+    const prefix = hit[0].slice(0, hit[0].indexOf('os.environ.get'));
+    const envLine = line + (prefix.match(/\n/g)?.length ?? 0);
+    const envColumn = prefix.length - prefix.lastIndexOf('\n') - 1;
+    if (!pythonConditionalLoaderIsBound({ ...ref, line: envLine, column: envColumn }, 'spec', context)) return null;
+  }
   for (const name of [hit[2]!, receiver]) {
-      const bindings = new RegExp('(?<![\\w.])' + name + '[ \\t]*(?::[^=\\n]+)?[ \\t]*=(?!=)', 'g');
-      if ([...bindingCode.matchAll(bindings)].length !== 1) return null;
-      if (new RegExp('\\b(?:for|as|del|def|class)[ \\t]+' + name + '\\b').test(bindingCode)) return null;
-    }
+    if (!pythonLoaderStableBinding(name, loadScope ?? null, ref, context)) return null;
+  }
   if (new RegExp('\\b' + receiver + '\\.[A-Za-z_]\\w*[ \\t]*=(?!=)').test(masked)) return null;
   const file = pythonIndexedAbsolutePath(hit[4]!, ref.filePath, pythonModuleIndex(context), context, false);
   if (!file || file === ref.filePath) return null;
   const target = findExportedSymbol(file, { isDefault: false, isNamespace: false, exportedName: call[2]!, memberName: null }, 'python', context, new Set());
   return target && (target.kind === 'function' || target.kind === 'class')
-    ? { original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: 'import' }
+    ? { original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: 'import', ...(environment === undefined ? {} : { metadata: { condition: environment + ' is unset' } }) }
     : null;
 }
 

@@ -54,7 +54,7 @@ export type WireItem =
    * when the walk entered it; `again` says it happens here too and was read
    * above — a function is read ONCE in a rail, however many times it is called.
    */
-  | { kind: 'step'; step: string; link?: string; within?: string; body?: WireBlock; again?: true }
+  | { kind: 'step'; step: string; link?: string; within?: string; condition?: string; body?: WireBlock; again?: true }
   /** A decision: `if` / `else`, a `switch`, a ternary, a `try`, or an early exit. */
   | { kind: 'fork'; on: string; form: 'if' | 'switch' | 'ternary' | 'try'; arms: WireArm[] }
   /**
@@ -101,6 +101,8 @@ export interface ProgramSite {
   within?: string;
   /** The conditions it runs under, outermost first. */
   guards: BranchGuard[];
+  /** Indexed edge conditions of this folded chain, not source branch guards. */
+  condition?: string;
   /** The loops it is written inside, outermost first. */
   loops?: SiteLoop[];
   /** What fires it, when something binds it — a callback runs LATER. */
@@ -287,6 +289,7 @@ function itemFor(input: ProgramInput, site: ProgramSite, path: readonly string[]
     step: site.step,
     ...(site.link ? { link: site.link } : {}),
     ...(site.within ? { within: site.within } : {}),
+    ...(site.condition !== undefined ? { condition: site.condition } : {}),
   };
   // A step the walk entered reads on into what it does — the same steps the
   // tree draws a row below, here under the box that reaches them.

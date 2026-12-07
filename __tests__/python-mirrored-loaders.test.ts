@@ -18,6 +18,7 @@ const graphs: CodeGraph[] = [];
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   for (const graph of graphs.splice(0)) graph.close();
   for (const root of directories.splice(0)) fs.rmSync(root, { recursive: true, force: true });
   if (oldKernel === undefined) delete process.env.CODEGRAPH_KERNEL;
@@ -52,6 +53,14 @@ function targets(graph: CodeGraph, file: string, source: string, kind: 'imports'
     .map((edge) => graph.getNode(edge.target)!)
     .map((target) => `${target.name}@${target.filePath.replace(/\\/g, '/')}`)
     .sort();
+}
+
+function conditions(graph: CodeGraph, file: string, source: string, kind: 'imports' | 'calls', target: string): unknown[] {
+  const node = graph.getNodesInFile(file).find((n) => n.name === source);
+  expect(node, `${source} in ${file}`).toBeDefined();
+  return graph.getOutgoingEdges(node!.id)
+    .filter((edge) => edge.kind === kind && graph.getNode(edge.target)?.filePath.replace(/\\/g, '/') === target)
+    .map((edge) => edge.metadata?.condition);
 }
 
 function mirror(host: string): Record<string, string> {
@@ -298,7 +307,7 @@ def use():
     expect(targets(graph, `${prefix}/late.py`, 'use', 'calls')).toEqual([]);
   });
 
-  it.skipIf(backend === 'native' && !nativeKernel)('resolves semicolon loader chains only for literal paths', async () => {
+  it.skipIf(backend === 'native' && !nativeKernel)('keeps literal and conditional semicolon loader chains distinct', async () => {
     if (backend === 'wasm') process.env.CODEGRAPH_KERNEL = '0';
     else { delete process.env.CODEGRAPH_KERNEL; process.env.CODEGRAPH_KERNEL_LANGS = 'python'; }
     resetKernelForTests();
@@ -319,10 +328,368 @@ def use():
       [dynamic]: source("os.environ.get('SERVICE_WATCH_RANK','/usr/local/sbin/rank.py')"),
       [literal]: source("'/usr/local/sbin/rank.py'"),
     });
-    expect(targets(graph, dynamic, 'spec', 'imports')).toEqual([]);
-    expect(targets(graph, dynamic, 'use', 'calls')).toEqual([]);
+    expect(targets(graph, dynamic, 'spec', 'imports')).toEqual(['rank.py@' + target]);
+    expect(targets(graph, dynamic, 'use', 'calls')).toEqual(['commit@' + target]);
+    expect(conditions(graph, dynamic, 'spec', 'imports', target)).toEqual(['SERVICE_WATCH_RANK is unset']);
+    expect(conditions(graph, dynamic, 'use', 'calls', target)).toEqual(['SERVICE_WATCH_RANK is unset']);
     expect(targets(graph, literal, 'spec', 'imports')).toEqual(['rank.py@' + target]);
     expect(targets(graph, literal, 'use', 'calls')).toEqual(['commit@' + target]);
+    expect(conditions(graph, literal, 'spec', 'imports', target)).toEqual([undefined]);
+    expect(conditions(graph, literal, 'use', 'calls', target)).toEqual([undefined]);
+  });
+
+  it.skipIf(backend === 'native' && !nativeKernel)('follows compact watcher loaders past comprehension-local bindings', async () => {
+    if (backend === 'wasm') process.env.CODEGRAPH_KERNEL = '0';
+    else { delete process.env.CODEGRAPH_KERNEL; process.env.CODEGRAPH_KERNEL_LANGS = 'python'; }
+    resetKernelForTests();
+    const base = 'hosts/ru01/usr/local/sbin';
+    const ranker = base + '/xui-balancer-speed-rank.py';
+    const probe = 'hosts/ru01/usr/local/lib/xui-service-probes/dummy.py';
+    const header = [
+      'import os, importlib.util, sys',
+      "sys.path.insert(0,'/usr/local/lib/xui-service-probes')",
+      "s=importlib.util.spec_from_file_location('rank',os.environ.get('SERVICE_WATCH_RANK','/usr/local/sbin/xui-balancer-speed-rank.py'));m=importlib.util.module_from_spec(s);s.loader.exec_module(m)",
+    ];
+    const member = 'm.google_replica_candidates(cfg,ordered,metadata,all_tags)';
+    const build = (before: string[] = []) => [...header, ...before, 'def build(cfg,ordered,metadata,all_tags,subjects,tag):', '    any(tag.startswith(s) for s in subjects)', `    ordered=${member}`, '    return ordered', ''].join('\n');
+    const files: Record<string, string> = {
+      [ranker]: 'def google_replica_candidates(cfg, ordered, metadata, all_tags):\n    return ordered\n',
+      [probe]: 'value = 1\n',
+      [base + '/watch.py']: build(),
+      [base + '/literal.py']: ["import importlib.util", "s=importlib.util.spec_from_file_location('rank','/usr/local/sbin/xui-balancer-speed-rank.py');m=importlib.util.module_from_spec(s);s.loader.exec_module(m)", 'def build(cfg,ordered,metadata,all_tags):', `    return ${member}`, ''].join('\n'),
+      [base + '/comprehension.py']: build(['items = [s for s in values]']),
+      [base + '/nested.py']: build(['def unrelated():', "    s = 'local'", '    return s']),
+      [base + '/reassign_s.py']: build(["s = 'changed'"]),
+      [base + '/reassign_m.py']: build(["m = 'changed'"]),
+      [base + '/for_s.py']: build(['for s in values:', '    pass']),
+      [base + '/global_s.py']: [ ...header, 'def change():', '    global s', "    s = 'changed'", 'def build(cfg,ordered,metadata,all_tags):', `    return ${member}`, ''].join('\n'),
+      [base + '/global_m.py']: [ ...header, 'def change():', '    global m', "    m = 'changed'", 'def build(cfg,ordered,metadata,all_tags):', `    return ${member}`, ''].join('\n'),
+      [base + '/local.py']: ['def build(cfg,ordered,metadata,all_tags,subjects,tag):', '    import os, importlib.util', "    s=importlib.util.spec_from_file_location('rank',os.environ.get('SERVICE_WATCH_RANK','/usr/local/sbin/xui-balancer-speed-rank.py'));m=importlib.util.module_from_spec(s);s.loader.exec_module(m)", '    any(tag.startswith(s) for s in subjects)', `    return ${member}`, ''].join('\n'),
+      [base + '/local_reassign.py']: ['def build(cfg,ordered,metadata,all_tags):', '    import os, importlib.util', "    s=importlib.util.spec_from_file_location('rank',os.environ.get('SERVICE_WATCH_RANK','/usr/local/sbin/xui-balancer-speed-rank.py'));m=importlib.util.module_from_spec(s);s.loader.exec_module(m)", "    s = 'changed'", `    return ${member}`, ''].join('\n'),
+      [base + '/nonlocal_s.py']: ['def build(cfg,ordered,metadata,all_tags):', '    import os, importlib.util', "    s=importlib.util.spec_from_file_location('rank',os.environ.get('SERVICE_WATCH_RANK','/usr/local/sbin/xui-balancer-speed-rank.py'));m=importlib.util.module_from_spec(s);s.loader.exec_module(m)", '    def overwrite():', '        nonlocal s', "        s = 'other'", `    return ${member}`, ''].join('\n'),
+    };
+    const { graph } = await project(files);
+    const target = ranker;
+    expect(targets(graph, base + '/watch.py', 's', 'imports')).toEqual(['xui-balancer-speed-rank.py@' + target]);
+    expect(targets(graph, base + '/watch.py', 'build', 'calls')).toEqual(['google_replica_candidates@' + target]);
+    expect(conditions(graph, base + '/watch.py', 's', 'imports', target)).toEqual(['SERVICE_WATCH_RANK is unset']);
+    expect(conditions(graph, base + '/watch.py', 'build', 'calls', target)).toEqual(['SERVICE_WATCH_RANK is unset']);
+    for (const name of ['literal', 'comprehension', 'nested']) {
+      expect(targets(graph, base + '/' + name + '.py', 'build', 'calls')).toEqual(['google_replica_candidates@' + target]);
+    }
+    expect(conditions(graph, base + '/literal.py', 'build', 'calls', target)).toEqual([undefined]);
+    for (const name of ['reassign_s', 'reassign_m', 'for_s', 'global_s', 'global_m', 'local_reassign', 'nonlocal_s']) {
+      expect(targets(graph, base + '/' + name + '.py', 'build', 'calls')).toEqual([]);
+    }
+    expect(targets(graph, base + '/local.py', 'build', 'imports')).toEqual(['xui-balancer-speed-rank.py@' + target]);
+    expect(targets(graph, base + '/local.py', 'build', 'calls')).toEqual(['google_replica_candidates@' + target]);
+    expect(conditions(graph, base + '/local.py', 'build', 'imports', target)).toEqual(['SERVICE_WATCH_RANK is unset']);
+    expect(conditions(graph, base + '/local.py', 'build', 'calls', target)).toEqual(['SERVICE_WATCH_RANK is unset']);
+  });
+
+  it.skipIf(backend === 'native' && !nativeKernel)('links environment defaults within the correct host and scope', async () => {
+    if (backend === 'wasm') process.env.CODEGRAPH_KERNEL = '0';
+    else { delete process.env.CODEGRAPH_KERNEL; process.env.CODEGRAPH_KERNEL_LANGS = 'python'; }
+    resetKernelForTests();
+    vi.stubEnv('SERVICE_WATCH_RANK', '/elsewhere/override.py');
+    const files: Record<string, string> = {};
+    for (const host of ['ru00', 'ru01']) {
+      const base = `hosts/${host}/usr/local/sbin`;
+      files[`${base}/rank.py`] = 'def commit():\n    return 1\n';
+      files[`${base}/watch.py`] = [
+        'import os, importlib.util, runpy',
+        "spec = importlib.util.spec_from_file_location('rank', os.environ.get('SERVICE_WATCH_RANK', '/usr/local/sbin/rank.py'))",
+        'rank = importlib.util.module_from_spec(spec)',
+        'spec.loader.exec_module(rank)',
+        'def use():',
+        '    return rank.commit()',
+        'def run():',
+        "    return runpy.run_path(path_name=os.environ.get('RUN_SCRIPT', '/usr/local/sbin/rank.py'))",
+        'def local():',
+        '    import os, importlib.util',
+        '    s = importlib.util.spec_from_file_location(',
+        "        'rank',",
+        '        os.environ.get(',
+        "            'NAME.with:𝄞',",
+        "            '/usr/local/sbin/rank.py',",
+        '        ),',
+        '    )',
+        '    module = importlib.util.module_from_spec(s)',
+        '    s.loader.exec_module(module)',
+        '    return module.commit()',
+        'def local_run():',
+        '    import os, runpy',
+        "    return runpy.run_path(os.environ.get('LOCAL_SCRIPT', '/usr/local/sbin/rank.py'))",
+        '',
+      ].join('\n');
+    }
+    const { graph } = await project(files);
+    for (const host of ['ru00', 'ru01']) {
+      const base = `hosts/${host}/usr/local/sbin`;
+      const source = `${base}/watch.py`;
+      const target = `${base}/rank.py`;
+      expect(targets(graph, source, 'spec', 'imports')).toEqual([`rank.py@${target}`]);
+      expect(targets(graph, source, 'use', 'calls')).toEqual([`commit@${target}`]);
+      expect(conditions(graph, source, 'spec', 'imports', target)).toEqual(['SERVICE_WATCH_RANK is unset']);
+      expect(conditions(graph, source, 'use', 'calls', target)).toEqual(['SERVICE_WATCH_RANK is unset']);
+      expect(conditions(graph, source, 'run', 'imports', target)).toEqual(['RUN_SCRIPT is unset']);
+      expect(conditions(graph, source, 'local', 'imports', target)).toEqual(['NAME.with:𝄞 is unset']);
+      expect(conditions(graph, source, 'local', 'calls', target)).toEqual(['NAME.with:𝄞 is unset']);
+      expect(conditions(graph, source, 'local_run', 'imports', target)).toEqual(['LOCAL_SCRIPT is unset']);
+    }
+  });
+
+  it.skipIf(backend === 'native' && !nativeKernel)('rejects unproven os bindings', async () => {
+    if (backend === 'wasm') process.env.CODEGRAPH_KERNEL = '0';
+    else { delete process.env.CODEGRAPH_KERNEL; process.env.CODEGRAPH_KERNEL_LANGS = 'python'; }
+    resetKernelForTests();
+    const base = 'hosts/ru01/usr/local/sbin';
+    const target = `${base}/rank.py`;
+    const cases: Record<string, string> = {
+      missing: '', alias: 'import os as system', other: 'import fake as os',
+      rebound: 'import os\nos = fake', tuple: 'import os\nos, x = fake, 1',
+      from: 'from fake import os', star: 'import os\nfrom fake import *',
+      environ: 'import os\nos.environ = fake', get: 'import os\nos.environ.get = fake',
+      conditional: 'if flag:\n    import os',
+    };
+    const files: Record<string, string> = { [target]: 'def commit():\n    return 1\n' };
+    for (const [name, binding] of Object.entries(cases)) files[`${base}/${name}.py`] = [
+      'import importlib.util, runpy', binding,
+      "spec = importlib.util.spec_from_file_location('rank', os.environ.get('RANK', '/usr/local/sbin/rank.py'))",
+      'rank = importlib.util.module_from_spec(spec)', 'spec.loader.exec_module(rank)',
+      'def use():', '    return rank.commit()',
+      'def run():', "    return runpy.run_path(os.environ.get('RANK', '/usr/local/sbin/rank.py'))", '',
+    ].join('\n');
+    files[`${base}/parameter.py`] = [
+      'import os', 'def local(os):', '    import importlib.util',
+      "    spec = importlib.util.spec_from_file_location('rank', os.environ.get('RANK', '/usr/local/sbin/rank.py'))",
+      '    rank = importlib.util.module_from_spec(spec)', '    spec.loader.exec_module(rank)',
+      '    return rank.commit()', '',
+    ].join('\n');
+    const { graph } = await project(files);
+    for (const name of Object.keys(cases)) {
+      const file = `${base}/${name}.py`;
+      expect(targets(graph, file, 'spec', 'imports'), name).toEqual([]);
+      expect(targets(graph, file, 'use', 'calls'), name).toEqual([]);
+      expect(targets(graph, file, 'run', 'imports'), name).toEqual([]);
+    }
+    expect(targets(graph, `${base}/parameter.py`, 'local', 'imports')).toEqual([]);
+    expect(targets(graph, `${base}/parameter.py`, 'local', 'calls')).toEqual([]);
+  });
+
+  it.skipIf(backend === 'native' && !nativeKernel)('rejects empty, nonliteral and escaped defaults', async () => {
+    if (backend === 'wasm') process.env.CODEGRAPH_KERNEL = '0';
+    else { delete process.env.CODEGRAPH_KERNEL; process.env.CODEGRAPH_KERNEL_LANGS = 'python'; }
+    resetKernelForTests();
+    const base = 'hosts/ru01/usr/local/sbin';
+    const cases = [
+      "os.environ.get('', '/usr/local/sbin/rank.py')",
+      "os.environ.get(key, '/usr/local/sbin/rank.py')",
+      "os.environ.get('RANK', path)",
+      "os.environ.get('RANK', 'rank.py')",
+      "os.environ.get('RA\\x4eK', '/usr/local/sbin/rank.py')",
+      "os.environ.get('RANK', '/usr/local/sbin/ra\\x6ek.py')",
+      "os.environ.get('RANK', default='/usr/local/sbin/rank.py')",
+      "os.environ.get('RANK', '/usr/local/sbin/rank.py', other)",
+      "os.getenv('RANK', '/usr/local/sbin/rank.py')",
+      "system.environ.get('RANK', '/usr/local/sbin/rank.py')",
+    ];
+    const files: Record<string, string> = { [`${base}/rank.py`]: 'def commit():\n    return 1\n' };
+    cases.forEach((expression, i) => {
+      files[`${base}/case${i}.py`] = [
+        'import os, importlib.util, runpy',
+        `spec = importlib.util.spec_from_file_location('rank', ${expression})`,
+        'rank = importlib.util.module_from_spec(spec)', 'spec.loader.exec_module(rank)',
+        'def use():', '    return rank.commit()',
+        'def run():', `    return runpy.run_path(${expression})`, '',
+      ].join('\n');
+    });
+    const { graph } = await project(files);
+    cases.forEach((expression, i) => {
+      const file = `${base}/case${i}.py`;
+      expect(targets(graph, file, 'spec', 'imports'), expression).toEqual([]);
+      expect(targets(graph, file, 'use', 'calls'), expression).toEqual([]);
+      expect(targets(graph, file, 'run', 'imports'), expression).toEqual([]);
+    });
+  });
+
+  it.skipIf(backend === 'native' && !nativeKernel)('rejects class-local shadows and ambiguous mirrored targets', async () => {
+    if (backend === 'wasm') process.env.CODEGRAPH_KERNEL = '0';
+    else { delete process.env.CODEGRAPH_KERNEL; process.env.CODEGRAPH_KERNEL_LANGS = 'python'; }
+    resetKernelForTests();
+    const base = 'hosts/ru01/usr/local/sbin';
+    const target = `${base}/rank.py`;
+    const ambiguous = 'work/usr/local/nested/usr/local/sbin/watch.py';
+    const { graph } = await project({
+      [target]: 'def commit():\n    return 1\n',
+      [`${base}/class.py`]: [
+        'import os, runpy', 'class Owner:', '    os = fake',
+        "    value = runpy.run_path(os.environ.get('RANK', '/usr/local/sbin/rank.py'))", '',
+      ].join('\n'),
+      'work/usr/local/sbin/rank.py': 'def commit():\n    return 1\n',
+      'work/usr/local/nested/usr/local/sbin/rank.py': 'def commit():\n    return 2\n',
+      [ambiguous]: [
+        'import os, importlib.util, runpy',
+        "spec = importlib.util.spec_from_file_location('rank', os.environ.get('RANK', '/usr/local/sbin/rank.py'))",
+        'rank = importlib.util.module_from_spec(spec)', 'spec.loader.exec_module(rank)',
+        'def use():', '    return rank.commit()',
+        'def run():', "    return runpy.run_path(os.environ.get('RANK', '/usr/local/sbin/rank.py'))", '',
+      ].join('\n'),
+    });
+    const classNodes = graph.getNodesInFile(`${base}/class.py`).filter((n) => n.qualifiedName.startsWith('Owner'));
+    const wrong = classNodes.flatMap((n) => graph.getOutgoingEdges(n.id)).filter((edge) =>
+      edge.kind === 'imports' && graph.getNode(edge.target)?.filePath.replace(/\\/g, '/') === target);
+    expect(wrong).toEqual([]);
+    expect(targets(graph, ambiguous, 'spec', 'imports')).toEqual([]);
+    expect(targets(graph, ambiguous, 'use', 'calls')).toEqual([]);
+    expect(targets(graph, ambiguous, 'run', 'imports')).toEqual([]);
+  });
+
+  it.skipIf(backend === 'native' && !nativeKernel)('keeps conditional edges and os shadows aligned across sync and reindex', async () => {
+    if (backend === 'wasm') process.env.CODEGRAPH_KERNEL = '0';
+    else { delete process.env.CODEGRAPH_KERNEL; process.env.CODEGRAPH_KERNEL_LANGS = 'python'; }
+    resetKernelForTests();
+    const a = 'hosts/ru00/usr/local/sbin';
+    const b = 'hosts/ru01/usr/local/sbin';
+    const content = (key: string) => [
+      'import os, importlib.util',
+      `spec = importlib.util.spec_from_file_location('rank', os.environ.get('${key}', '/usr/local/sbin/rank.py'))`,
+      'rank = importlib.util.module_from_spec(spec)', 'spec.loader.exec_module(rank)',
+      'def use():', '    return rank.commit()', '',
+    ].join('\n');
+    const { root, graph } = await project({
+      [`${a}/watch.py`]: content('FIRST'), [`${b}/watch.py`]: content('OTHER'),
+      [`${b}/rank.py`]: 'def commit():\n    return 2\n',
+    });
+    const check = (base: string, expected: string[]) => {
+      const source = `${base}/watch.py`;
+      const target = `${base}/rank.py`;
+      expect(conditions(graph, source, 'spec', 'imports', target)).toEqual(expected);
+      expect(conditions(graph, source, 'use', 'calls', target)).toEqual(expected);
+      const edges = expected.length ? ['rank.py@' + target] : [];
+      const calls = expected.length ? ['commit@' + target] : [];
+      expect(targets(graph, source, 'spec', 'imports')).toEqual(edges);
+      expect(targets(graph, source, 'use', 'calls')).toEqual(calls);
+    };
+    const compare = async (expected: string[]) => {
+      await graph.sync();
+      check(a, expected); check(b, ['OTHER is unset']);
+      await graph.indexAll();
+      check(a, expected); check(b, ['OTHER is unset']);
+    };
+    check(a, []); check(b, ['OTHER is unset']);
+    write(root, { [`${a}/rank.py`]: 'def commit():\n    return 1\n' });
+    await compare(['FIRST is unset']);
+    write(root, { [`${a}/watch.py`]: content('SECOND') });
+    await compare(['SECOND is unset']);
+    write(root, { [`${a}/os.py`]: 'environ = object()\n' });
+    await compare([]);
+    fs.rmSync(path.join(root, a, 'os.py'));
+    await compare(['SECOND is unset']);
+    fs.rmSync(path.join(root, a, 'rank.py'));
+    await compare([]);
+  });
+
+  it.skipIf(backend === 'native' && !nativeKernel)('rejects project-local stdlib shadows only for conditional loads', async () => {
+    if (backend === 'wasm') process.env.CODEGRAPH_KERNEL = '0';
+    else { delete process.env.CODEGRAPH_KERNEL; process.env.CODEGRAPH_KERNEL_LANGS = 'python'; }
+    resetKernelForTests();
+    const cases = [
+      { host: 'ru00', shadow: 'os.py', kind: 'os' },
+      { host: 'ru01', shadow: 'os/__init__.py', kind: 'os' },
+      { host: 'ru02', shadow: 'runpy.py', kind: 'runpy' },
+      { host: 'ru03', shadow: 'importlib.py', kind: 'importlib' },
+    ] as const;
+    const files: Record<string, string> = {};
+    for (const { host, shadow } of cases) {
+      const base = `hosts/${host}/usr/local/sbin`;
+      files[`${base}/rank.py`] = 'def commit():\n    return 1\n';
+      files[`${base}/${shadow}`] = 'value = 1\n';
+      files[`${base}/watch.py`] = [
+        'import os, importlib.util, runpy',
+        "spec = importlib.util.spec_from_file_location('rank', os.environ.get('RANK', '/usr/local/sbin/rank.py'))",
+        'rank = importlib.util.module_from_spec(spec)', 'spec.loader.exec_module(rank)',
+        'def use():', '    return rank.commit()',
+        'def conditional_run():', "    return runpy.run_path(os.environ.get('RANK', '/usr/local/sbin/rank.py'))",
+        'def ordinary():', "    return runpy.run_path('/usr/local/sbin/rank.py')", '',
+      ].join('\n');
+    }
+    const { graph } = await project(files);
+    for (const { host, kind } of cases) {
+      const base = `hosts/${host}/usr/local/sbin`;
+      const source = `${base}/watch.py`;
+      const target = `${base}/rank.py`;
+      const blockedSpec = kind === 'os' || kind === 'importlib';
+      const blockedRunpy = kind === 'os' || kind === 'runpy';
+      expect(targets(graph, source, 'spec', 'imports')).toEqual(blockedSpec ? [] : [`rank.py@${target}`]);
+      expect(targets(graph, source, 'use', 'calls')).toEqual(blockedSpec ? [] : [`commit@${target}`]);
+      expect(conditions(graph, source, 'spec', 'imports', target)).toEqual(blockedSpec ? [] : ['RANK is unset']);
+      expect(conditions(graph, source, 'use', 'calls', target)).toEqual(blockedSpec ? [] : ['RANK is unset']);
+      expect(targets(graph, source, 'conditional_run', 'imports')).toEqual(blockedRunpy ? [] : [`rank.py@${target}`]);
+      expect(conditions(graph, source, 'conditional_run', 'imports', target)).toEqual(blockedRunpy ? [] : ['RANK is unset']);
+      expect(targets(graph, source, 'ordinary', 'imports')).toEqual([`rank.py@${target}`]);
+      expect(conditions(graph, source, 'ordinary', 'imports', target)).toEqual([undefined]);
+    }
+  });
+
+  it.skipIf(process.platform === 'win32' || (backend === 'native' && !nativeKernel))('keeps question-colon literal paths unconditional through sync', async () => {
+    if (backend === 'wasm') process.env.CODEGRAPH_KERNEL = '0';
+    else { delete process.env.CODEGRAPH_KERNEL; process.env.CODEGRAPH_KERNEL_LANGS = 'python'; }
+    resetKernelForTests();
+    const base = 'hosts/ru01/usr/local/sbin';
+    const target = `${base}/x?17:/rank.py`;
+    const absolute = '/usr/local/sbin/x?17:/rank.py';
+    const literal = `${base}/literal.py`;
+    const conditional = `${base}/conditional.py`;
+    const { root, graph } = await project({
+      [literal]: [
+        'import importlib.util, runpy',
+        `spec = importlib.util.spec_from_file_location('rank', '${absolute}')`,
+        'rank = importlib.util.module_from_spec(spec)',
+        'spec.loader.exec_module(rank)',
+        'def use():',
+        '    return rank.commit()',
+        'def run():',
+        `    return runpy.run_path('${absolute}')`,
+        '',
+      ].join('\n'),
+      [conditional]: [
+        'import os, importlib.util, runpy',
+        `spec = importlib.util.spec_from_file_location('rank', os.environ.get('A:?.𝄞', '${absolute}'))`,
+        'rank = importlib.util.module_from_spec(spec)',
+        'spec.loader.exec_module(rank)',
+        'def use():',
+        '    return rank.commit()',
+        'def run():',
+        `    return runpy.run_path(os.environ.get('A:?.𝄞', '${absolute}'))`,
+        '',
+      ].join('\n'),
+    });
+    const check = (present: boolean) => {
+      const expectedLiteral = present ? [`rank.py@${target}`] : [];
+      const expectedCall = present ? [`commit@${target}`] : [];
+      const expectedConditional = present ? ['A:?.𝄞 is unset'] : [];
+      for (const file of [literal, conditional]) {
+        expect(targets(graph, file, 'spec', 'imports')).toEqual(expectedLiteral);
+        expect(targets(graph, file, 'use', 'calls')).toEqual(expectedCall);
+        expect(targets(graph, file, 'run', 'imports')).toEqual(expectedLiteral);
+      }
+      expect(conditions(graph, literal, 'spec', 'imports', target)).toEqual(present ? [undefined] : []);
+      expect(conditions(graph, literal, 'use', 'calls', target)).toEqual(present ? [undefined] : []);
+      expect(conditions(graph, literal, 'run', 'imports', target)).toEqual(present ? [undefined] : []);
+      expect(conditions(graph, conditional, 'spec', 'imports', target)).toEqual(expectedConditional);
+      expect(conditions(graph, conditional, 'use', 'calls', target)).toEqual(expectedConditional);
+      expect(conditions(graph, conditional, 'run', 'imports', target)).toEqual(expectedConditional);
+    };
+    check(false);
+    write(root, { [target]: 'def commit(): return 1\n' });
+    await graph.sync();
+    check(true);
+    await graph.indexAll();
+    check(true);
+    fs.rmSync(path.join(root, target));
+    await graph.sync();
+    check(false);
   });
 
   it.skipIf(backend === 'native' && !nativeKernel)('loads keyword paths only when the module really executes', async () => {
@@ -589,8 +956,16 @@ it.skipIf(!nativeKernel)('extracts the same loader references through both Pytho
 await loadGrammarsForLanguages(['python']);
 const source = `import importlib.util, runpy
 spec = importlib.util.spec_from_file_location('m', '/usr/local/sbin/rank.py')
+spec_empty = importlib.util.spec_from_file_location('m', os.environ.get('', '/usr/local/sbin/rank.py'))
 runpy.run_path(path_name='/usr/local/sbin/rank.py')
+runpy.run_path(os.environ.get('', '/usr/local/sbin/rank.py'))
+spec2 = importlib.util.spec_from_file_location('m', os.environ.get('NAME.with:𝄞', '/usr/local/sbin/rank.py'))
+runpy.run_path(os.environ.get('RUN_SCRIPT', '/usr/local/sbin/rank.py'))
+runpy.run_path(os.environ.get(dynamic, '/usr/local/sbin/rank.py'))
+runpy.run_path(os.environ.get('RANK', dynamic))
 runpy.run_path(variable)
+runpy.run_path('/usr/local/sbin/x?17:/rank.py')
+runpy.run_path(os.environ.get('A:?.𝄞', '/usr/local/sbin/x?17:/rank.py'))
 `;
 delete process.env.CODEGRAPH_KERNEL;
 process.env.CODEGRAPH_KERNEL_LANGS = 'python';
@@ -604,5 +979,38 @@ const refs = (result: typeof wasm) => result.unresolvedReferences.map(({ fromNod
 expect(refs(wasm).map((ref) => ref.referenceName)).toEqual(expect.arrayContaining([
   '@python-path.rank.spec:/usr/local/sbin/rank.py',
   '@python-path.rank.runpy:/usr/local/sbin/rank.py',
+  '@python-path.rank.spec?' + 'NAME.with:𝄞'.length + ':NAME.with:𝄞/usr/local/sbin/rank.py',
+  '@python-path.rank.runpy?10:RUN_SCRIPT/usr/local/sbin/rank.py',
+  '@python-path.rank.runpy:/usr/local/sbin/x?17:/rank.py',
+  '@python-path.rank.runpy?' + 'A:?.𝄞'.length + ':A:?.𝄞/usr/local/sbin/x?17:/rank.py',
 ]));
+expect(refs(wasm).filter((ref) => ref.referenceName.startsWith('@python-path.')).length).toBe(6);
 expect(refs(native!)).toEqual(refs(wasm)); });
+
+it('rejects raw and escaped NUL environment keys in both extractors', async () => {
+  await initGrammars();
+  await loadGrammarsForLanguages(['python']);
+  const nul = String.fromCharCode(0);
+  const keys = [nul, '\\0', '\\x00', '\\u0000'];
+  const source = [
+    'import os, importlib.util, runpy',
+    ...keys.flatMap((key, i) => [
+      `runpy.run_path(os.environ.get('bad${key}key${i}', '/usr/local/sbin/rank.py'))`,
+      `importlib.util.spec_from_file_location('m', os.environ.get('bad${key}key${i}', '/usr/local/sbin/rank.py'))`,
+    ]),
+  ].join('\n');
+  const hasPythonPathRefs = (result: { unresolvedReferences: { referenceName: string }[] }) =>
+    result.unresolvedReferences.some(({ referenceName }) => referenceName.startsWith('@python-path.'));
+  process.env.CODEGRAPH_KERNEL = '0';
+  resetKernelForTests();
+  const wasm = extractFromSource('watch.py', source, 'python');
+  expect(hasPythonPathRefs(wasm)).toBe(false);
+  if (nativeKernel) {
+    delete process.env.CODEGRAPH_KERNEL;
+    process.env.CODEGRAPH_KERNEL_LANGS = 'python';
+    resetKernelForTests();
+    const native = tryKernelExtract('watch.py', source, 'python');
+    expect(native).not.toBeNull();
+    expect(hasPythonPathRefs(native!)).toBe(false);
+  }
+});

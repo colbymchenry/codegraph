@@ -59,6 +59,7 @@ import {
   END_CAP_GAP,
   HEADER_HEIGHT,
   endCapText,
+  continuationCondition,
   type FlowCardLayout,
   type FlowEndCapLayout,
   type FlowLayout,
@@ -609,9 +610,17 @@ export function capRows(cap: FlowEndCapLayout): CapRows {
         false,
         END_CAP_CHARS_MONO
       );
+      if (next.condition) push(continuationCondition(next), 'body');
     }
   }
   if (text.further !== null) push(text.further, 'body', true);
+  if (text.furtherConditional.length) {
+    push('Conditional further calls shown', 'soft');
+    for (const next of text.furtherConditional) {
+      push(`${next.node.name}${next.line === null ? '' : `  line ${next.line}`}`, 'mono', false, END_CAP_CHARS_MONO);
+      push(continuationCondition(next), 'body');
+    }
+  }
   if (text.missed !== null) push(text.missed, 'body', true);
 
   let height = END_CAP_PADDING * 2;
@@ -876,10 +885,20 @@ function mapEdgeSvg(
   const ty = to.y;
   const midY = (sy + ty) / 2;
   const path = `M${round(sx)},${round(sy)} C${round(sx)},${round(midY)} ${round(tx)},${round(midY)} ${round(tx)},${round(ty)}`;
+  const conditions = edge.link.conditions;
+  const title =
+    !conditions?.length
+      ? ''
+      : `<title>${esc(
+          (conditions.map((condition) => `when ${condition}`).join('\n') + (edge.link.hasUnconditional ? '\nother references are unconditional' : ''))
+            .replace(/[\u0000-\u0008\u000b-\u000c\u000e-\u001f\ufffe-\uffff\ud800-\udfff]/gu, (char) =>
+              `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`
+            )
+        )}</title>`;
   if (edge.back) {
-    return `<path d="${path}" fill="none" stroke="${EXPORT_COLORS.accent}" stroke-opacity="0.6" stroke-dasharray="4 3" stroke-width="${round(edge.width)}" />`;
+    return `<path d="${path}" fill="none" stroke="${EXPORT_COLORS.accent}" stroke-opacity="0.6" stroke-dasharray="4 3" stroke-width="${round(edge.width)}"${title ? `>${title}</path>` : ' />'}`;
   }
-  return `<path d="${path}" fill="none" stroke="${EXPORT_COLORS.ink}" stroke-opacity="${hot ? 0.95 : 0.28}" stroke-width="${round(edge.width)}" />`;
+  return `<path d="${path}" fill="none" stroke="${EXPORT_COLORS.ink}" stroke-opacity="${hot ? 0.95 : 0.28}" stroke-width="${round(edge.width)}"${title ? `>${title}</path>` : ' />'}`;
 }
 
 /** The Map as a standalone SVG. */

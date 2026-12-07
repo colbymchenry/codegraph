@@ -11,7 +11,7 @@
 <script lang="ts">
   import KindGlyph from '../KindGlyph.svelte';
   import { fileHref } from '../../lib/navigation';
-  import { kindPhrase, plural } from '../../lib/symbol-model';
+  import { kindPhrase, plural, relationConditions } from '../../lib/symbol-model';
   import type {
     WireNodeDetail,
     WireNodeRef,
@@ -129,9 +129,16 @@
     {#if supertypes.length > 0}
       <span>
         {#each supertypes as relation (relation.node.id)}
+          {@const conditions = relationConditions(relation)}
           {relationWord(relation)}
-          <button type="button" class="chip" onclick={() => onopen(relation.node)}>
+          <button
+            type="button"
+            class="chip"
+            title={conditions.length ? `conditional edges: ${conditions.join('; ')}` : undefined}
+            onclick={() => onopen(relation.node)}
+          >
             {relation.node.name}
+            {#if conditions.length > 0}{' · conditional edges: '}{conditions.join('; ')}{/if}
           </button>
         {/each}
       </span>
@@ -140,8 +147,15 @@
       <span>
         {subtypes[0]?.edgeKinds.includes('implements') ? 'implemented by' : 'extended by'}
         {#each subtypes as relation (relation.node.id)}
-          <button type="button" class="chip" onclick={() => onopen(relation.node)}>
+          {@const conditions = relationConditions(relation)}
+          <button
+            type="button"
+            class="chip"
+            title={conditions.length ? `conditional edges: ${conditions.join('; ')}` : undefined}
+            onclick={() => onopen(relation.node)}
+          >
             {relation.node.name}
+            {#if conditions.length > 0}{' · conditional edges: '}{conditions.join('; ')}{/if}
           </button>
         {/each}
       </span>
@@ -150,8 +164,15 @@
       <span>
         uses types
         {#each typeChips as relation (relation.node.id)}
-          <button type="button" class="chip" onclick={() => onopen(relation.node)}>
+          {@const conditions = relationConditions(relation)}
+          <button
+            type="button"
+            class="chip"
+            title={conditions.length ? `conditional edges: ${conditions.join('; ')}` : undefined}
+            onclick={() => onopen(relation.node)}
+          >
             {relation.node.name}
+            {#if conditions.length > 0}{' · conditional edges: '}{conditions.join('; ')}{/if}
           </button>
         {/each}
         {#if payload.typesUsed.length > TYPE_CHIP_LIMIT}

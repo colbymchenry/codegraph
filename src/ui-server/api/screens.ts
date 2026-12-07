@@ -34,6 +34,7 @@ import { routeLayouts, routeRoots } from './route-roots';
 import { resolveProjectFile } from '../security';
 import { findIndexedFile, hasDriftedOnDisk } from './source';
 import { createWhenReader } from './when';
+import { edgeCondition, formatCondition } from './edge-condition';
 import { toNodeRef, type WireNodeRef } from './wire';
 import { escapeRegExp } from '../../utils';
 
@@ -288,7 +289,13 @@ export async function buildScreens(cg: CodeGraph, projectRoot: string): Promise<
   const nodesById = cg.getNodesByIds([...componentOf.values()].map((n) => n.id).concat(navEdges.map((e) => e.source)));
 
   const readWhen = createWhenReader(cg, projectRoot, MAX_WHEN_SITES);
-  const whenAt = (caller: Node, edge: Edge): Promise<string> => readWhen(caller, { line: edge.line, column: edge.column });
+  const whenAt = async (caller: Node, edge: Edge): Promise<string> => {
+    const source = await readWhen(caller, { line: edge.line, column: edge.column });
+    const rawCondition = edgeCondition(edge);
+    const condition = rawCondition === undefined ? '' : formatCondition(rawCondition);
+    const parts = [source, condition].filter((part): part is string => part !== '' && part !== undefined);
+    return parts.join(' && ');
+  };
   const links = new Map<string, WireScreenLink>();
   const origins = new Map<string, WireScreenOrigin>();
   const counts = new Map<string, { incoming: number; outgoing: number }>();
@@ -366,7 +373,7 @@ export async function buildScreens(cg: CodeGraph, projectRoot: string): Promise<
         if (w && !whens.includes(w)) whens.push(w);
       }
       if (site.when && !whens.includes(site.when)) whens.push(site.when);
-      site.when = whens.join(' && ');
+      const pathSite = { ...site, when: whens.join(' && ') };
 
       const viaKey = via.map((v) => v.id).join('>');
       if (fromOrigin && start.path[0]!.node.id !== holder.id) {
@@ -375,7 +382,7 @@ export async function buildScreens(cg: CodeGraph, projectRoot: string): Promise<
       const id = `${fromId}\u0000${target.id}\u0000${viaKey}`;
       const existing = links.get(id);
       if (existing) {
-        existing.sites.push(site);
+        existing.sites.push(pathSite);
         const mine = whens.join(' && ');
         if (mine !== existing.when) {
           // `if (x) push(A) else push(A)`: the two arms together are "always".
@@ -392,7 +399,7 @@ export async function buildScreens(cg: CodeGraph, projectRoot: string): Promise<
         fromOrigin,
         via,
         when: whens.join(' && '),
-        sites: [site],
+        sites: [pathSite],
         synthesized,
       });
       bump(target.id, 'incoming');

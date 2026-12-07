@@ -30,7 +30,14 @@ import type {
   WireFileOutsideRef,
   WireOutlineEntry,
 } from './api';
-import { lastSegment, relationWords, synthesizedBy, type LineRef } from './symbol-model';
+import {
+  lastSegment,
+  relationConditions,
+  relationWhens,
+  relationWords,
+  synthesizedBy,
+  type LineRef,
+} from './symbol-model';
 
 /* ------------------------------------------------------------- constants -- */
 
@@ -239,7 +246,8 @@ export function buildFileRefs(payload: WireFileCodePayload): Map<number, LineRef
         title:
           `${words[0] || 'calls'} ${relation.node.qualifiedName} — ${relation.node.file}:${relation.node.line}` +
           (edge.confidence != null ? ` · confidence ${edge.confidence}` : '') +
-          (edge.resolvedBy ? ` · resolved by ${edge.resolvedBy}` : ''),
+          (edge.resolvedBy ? ` · resolved by ${edge.resolvedBy}` : '') +
+          (edge.condition ? ` · when ${edge.condition}` : ''),
       });
     }
     for (const line of relation.lines) {
@@ -283,6 +291,8 @@ export interface FileCallRow {
   lines: number[];
   words: string[];
   via: string | null;
+  conditions: string[];
+  when: string[];
   /** Top edge, in the document's coordinates, after collision resolution. */
   top: number;
 }
@@ -312,6 +322,8 @@ export function buildFileCallRows(payload: WireFileCodePayload): FileCallRow[] {
     lines: call.relation.lines,
     words: relationWords(call.relation),
     via: synthesizedBy(call.relation),
+    conditions: relationConditions(call.relation),
+    when: relationWhens(call.relation),
     top: 0,
   }));
 
@@ -367,6 +379,7 @@ export interface FileArc {
   targetName: string;
   uncertain: boolean;
   synthesized: boolean;
+  conditions?: string[];
   /** SVG path, an ellipse half bulging left of the gutter. */
   d: string;
   /** Bounding lines, for windowing. */
@@ -401,10 +414,21 @@ export function buildFileArcs(
   for (const row of rows) {
     const target = row.call.relation.node;
     if (target.file !== path) continue;
+    const conditionsByLine = new Map<number, string[]>();
+    for (const edge of row.call.relation.edges) {
+      if (!edge.line || !edge.condition) continue;
+      const list = conditionsByLine.get(edge.line);
+      if (list) {
+        if (!list.includes(edge.condition)) list.push(edge.condition);
+      } else {
+        conditionsByLine.set(edge.line, [edge.condition]);
+      }
+    }
     for (const line of row.lines) {
       // A recursive call sits ON its own definition line often enough to be
       // worth skipping: a zero-height arc is a dot, not a drawing.
       if (line === target.line) continue;
+      const conditions = conditionsByLine.get(line);
       const span = Math.abs(target.line - line);
       if (span > maxSpan) maxSpan = span;
       arcs.push({
@@ -419,6 +443,7 @@ export function buildFileArcs(
         d: '',
         minLine: Math.min(line, target.line),
         maxLine: Math.max(line, target.line),
+        ...(conditions?.length ? { conditions } : {}),
       });
     }
   }

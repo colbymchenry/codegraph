@@ -36,7 +36,7 @@
 
 import type { CodeGraph } from '../../index';
 import type { EdgeKind, Language } from '../../types';
-import { findFileCycles } from '../../graph/file-cycles';
+import { findFileCycleGroups } from '../../graph/file-cycles';
 import { isTestFile } from '../../search/query-utils';
 import { badRequest } from './respond';
 import { UNCERTAIN_BELOW, toPosixPath, wireList, type WireList } from './wire';
@@ -164,11 +164,20 @@ export interface WireMapLink {
   declared: number;
   /** `count` broken down by edge kind, biggest first. */
   byKind: Array<{ kind: EdgeKind; count: number }>;
+  conditions?: string[];
+  hasUnconditional?: boolean;
   /**
    * The busiest symbol pairs behind the link, at most
    * {@link TOP_PAIRS_PER_LINK}, declared ones first.
    */
-  topPairs: Array<{ from: string; to: string; count: number; declared: number }>;
+  topPairs: Array<{
+    from: string;
+    to: string;
+    count: number;
+    declared: number;
+    conditions?: string[];
+    hasUnconditional?: boolean;
+  }>;
 }
 
 export interface WireMapCycle {
@@ -178,6 +187,8 @@ export interface WireMapCycle {
   files: string[];
   /** The modules the cycle passes through, deduped in order. */
   modules: string[];
+  conditions?: string[];
+  conditionsTruncated?: boolean;
 }
 
 export interface WireMapPayload {
@@ -188,9 +199,9 @@ export interface WireMapPayload {
   modules: WireMapModule[];
   links: WireMapLink[];
   /**
-   * File-level circular dependencies — the strongly connected components of
-   * the file graph, which is what `findCircularDependencies` reports, computed
-   * from one query so it stays affordable on a large index.
+   * File-level import groups, including potential conditional groups and
+   * unconditional groups nested inside them, computed from one query so it
+   * stays affordable on a large index.
    */
   cycles: { total: number; shown: number; truncated: boolean; items: WireMapCycle[] };
   excluded: {
@@ -688,6 +699,7 @@ export function buildMap(cg: CodeGraph, projectRoot: string, query: URLSearchPar
   });
 
   const links = new Map<string, WireMapLink>();
+  const conditionSets = new WeakMap<WireMapLink, Set<string>>();
   let uncertainEdges = 0;
   for (const row of aggregation.links) {
     // The same pass counts what the confidence floor left out, so the "N
@@ -698,15 +710,43 @@ export function buildMap(cg: CodeGraph, projectRoot: string, query: URLSearchPar
     const id = `${row.source}\u0000${row.target}`;
     let link = links.get(id);
     if (!link) {
-      link = { source: row.source, target: row.target, count: 0, declared: 0, byKind: [], topPairs: [] };
+      link = {
+        source: row.source,
+        target: row.target,
+        count: 0,
+        declared: 0,
+        byKind: [],
+        topPairs: [],
+        hasUnconditional: false,
+      };
       links.set(id, link);
     }
     link.count += row.count;
     link.declared += row.declared;
+    link.hasUnconditional ||= row.hasUnconditional;
+    if (row.conditions) {
+      if (!link.conditions) {
+        link.conditions = row.conditions;
+      } else {
+        let conditions = conditionSets.get(link);
+        if (!conditions) {
+          conditions = new Set(link.conditions);
+          conditionSets.set(link, conditions);
+        }
+        for (const condition of row.conditions) {
+          if (!conditions.has(condition)) {
+            link.conditions.push(condition);
+            conditions.add(condition);
+          }
+        }
+      }
+    }
     link.byKind.push({ kind: row.kind, count: row.count });
   }
   for (const link of links.values()) {
     link.byKind.sort((a, b) => b.count - a.count || a.kind.localeCompare(b.kind));
+    if (link.conditions) link.conditions.sort();
+    else delete link.hasUnconditional;
   }
   for (const pair of aggregation.pairs) {
     const link = links.get(`${pair.source}\u0000${pair.target}`);
@@ -716,6 +756,9 @@ export function buildMap(cg: CodeGraph, projectRoot: string, query: URLSearchPar
         to: pair.to,
         count: pair.count,
         declared: pair.declared,
+        ...(pair.conditions?.length
+          ? { conditions: pair.conditions, hasUnconditional: pair.hasUnconditional }
+          : {}),
       });
     }
   }
@@ -804,24 +847,31 @@ function countDependents(
 }
 
 /**
- * The circular imports inside the chosen root (see {@link findFileCycles}).
+ * The circular imports inside the chosen root (see {@link findFileCycleGroups}).
  *
  * A component longer than {@link MAX_CYCLE_LENGTH} is reported truncated rather
  * than printed — a 200-file knot is a fact about the repository, not a list
  * anybody reads.
  */
 function fileCycles(
-  pairs: ReadonlyArray<{ source: string; target: string }>,
+  pairs: ReadonlyArray<{
+    source: string;
+    target: string;
+    conditions?: string[];
+    hasUnconditional?: boolean;
+  }>,
   moduleOfFile: Map<string, string>
 ): WireMapPayload['cycles'] {
-  const cycles = findFileCycles(
+  const cycles = findFileCycleGroups(
     pairs.filter((pair) => moduleOfFile.has(pair.source) && moduleOfFile.has(pair.target))
   );
 
-  const items = cycles.slice(0, MAX_FILE_CYCLES).map((files) => ({
-    size: files.length,
-    files: files.slice(0, MAX_CYCLE_LENGTH),
-    modules: [...new Set(files.map((file) => moduleOfFile.get(file) ?? file))].sort(),
+  const items = cycles.slice(0, MAX_FILE_CYCLES).map((cycle) => ({
+    size: cycle.files.length,
+    files: cycle.files.slice(0, MAX_CYCLE_LENGTH),
+    modules: [...new Set(cycle.files.map((file) => moduleOfFile.get(file) ?? file))].sort(),
+    ...(cycle.conditions ? { conditions: cycle.conditions } : {}),
+    ...(cycle.conditionsTruncated ? { conditionsTruncated: true } : {}),
   }));
   return {
     total: cycles.length,

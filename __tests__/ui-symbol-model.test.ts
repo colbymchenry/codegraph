@@ -303,6 +303,28 @@ describe('refsByLine', () => {
     expect(refsByLine(view).get(12)?.[0]?.ident).toBe('read');
   });
 
+  it('keeps a conditional edge on its own source line only', () => {
+    const view = payload({
+      outgoing: {
+        total: 1,
+        shown: 1,
+        truncated: false,
+        items: [
+          relation({
+            lines: [12, 13],
+            edges: [
+              { kind: 'calls', line: 12, condition: 'SERVICE_WATCH_RANK is unset' },
+              { kind: 'calls', line: 13 },
+            ],
+          }),
+        ],
+      },
+    });
+    const refs = refsByLine(view);
+    expect(refs.get(12)?.[0]?.title).toContain('SERVICE_WATCH_RANK is unset');
+    expect(refs.get(13)?.[0]?.title).not.toContain('when');
+  });
+
   it('drops an unresolved "name" that is not an identifier at all', () => {
     // The resolver's samples are raw bookkeeping; a captured arrow function
     // cannot be found in the line, and searching for it would claim the wrong

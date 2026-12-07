@@ -7,7 +7,8 @@
 import { Node, Edge, Context, Subgraph, EdgeKind } from '../types';
 import { QueryBuilder } from '../db/queries';
 import { GraphTraverser } from './traversal';
-import { findFileCycles } from './file-cycles';
+import { findFileCycles, findFileCycleGroups } from './file-cycles';
+import type { FileCycleGroup } from './file-cycles';
 
 /**
  * Graph query manager for complex queries
@@ -221,12 +222,19 @@ export class GraphQueryManager {
   }
 
   /**
-   * Find circular imports between files
+   * Find circular imports between files as SCCs in the union graph; conditions may not coexist.
    *
    * @returns Groups of files that all reach each other through imports, smallest first
    */
   findCircularDependencies(): string[][] {
     return findFileCycles(this.queries.getFileImportPairs());
+  }
+
+  /**
+   * Find unconditional SCCs and possible conditional SCCs in the import graph.
+   */
+  findCircularDependenciesDetailed(): FileCycleGroup[] {
+    return findFileCycleGroups(this.queries.getFileImportPairs());
   }
 
   /**

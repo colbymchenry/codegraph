@@ -42,7 +42,11 @@
 
   function label(arc: FileArc): string {
     const direction = arc.toLine < arc.fromLine ? 'above' : 'below';
-    return `line ${arc.fromLine} calls ${arc.targetName}, defined ${direction} at line ${arc.toLine}`;
+    let text = `line ${arc.fromLine} calls ${arc.targetName}, defined ${direction} at line ${arc.toLine}`;
+    if (arc.conditions?.length) {
+      text += ` · conditional edges: ${arc.conditions.join('; ')}`;
+    }
+    return text;
   }
 </script>
 

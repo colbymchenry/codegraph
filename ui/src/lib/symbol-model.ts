@@ -94,6 +94,15 @@ export function relationWhens(relation: WireRelation): string[] {
   return out;
 }
 
+/** All distinct nonempty `condition` strings across a relation's edges, in first-seen order. */
+export function relationConditions(relation: WireRelation): string[] {
+  const out: string[] = [];
+  for (const edge of relation.edges) {
+    if (edge.condition && !out.includes(edge.condition)) out.push(edge.condition);
+  }
+  return out;
+}
+
 /** The synthesizer that produced this relation's edge, when one did. */
 export function synthesizedBy(relation: WireRelation): string | null {
   if (!relation.synthesized) return null;
@@ -233,7 +242,8 @@ export function refsByLine(payload: WireSymbolPayload): Map<number, LineRef[]> {
         title:
           `${word || 'calls'} ${relation.node.qualifiedName} — ${relation.node.file}:${relation.node.line}` +
           (edge.confidence != null ? ` · confidence ${edge.confidence}` : '') +
-          (edge.resolvedBy ? ` · resolved by ${edge.resolvedBy}` : ''),
+          (edge.resolvedBy ? ` · resolved by ${edge.resolvedBy}` : '') +
+          (edge.condition ? ` · when ${edge.condition}` : ''),
       });
     }
   }
@@ -349,6 +359,7 @@ export interface CalleeRow {
   via: string | null;
   /** `when` conditions, distinct, for the meta line. */
   when: string[];
+  conditions: string[];
 }
 
 export interface CalleeRailModel {
@@ -372,6 +383,7 @@ export function buildCalleeRail(payload: WireSymbolPayload): CalleeRailModel {
       words: relationWords(relation),
       via: synthesizedBy(relation),
       when: relationWhens(relation),
+      conditions: relationConditions(relation),
     };
     if (relation.uncertain) uncertain.push(row);
     else rows.push(row);
@@ -397,6 +409,7 @@ export interface CallerRow {
   via: string | null;
   /** `when` conditions, distinct, for the meta line. */
   when: string[];
+  conditions: string[];
 }
 
 export interface CallerFileGroup {
@@ -438,6 +451,7 @@ export function buildCallerRail(payload: WireSymbolPayload): CallerRailModel {
       lines: relation.lines,
       via: synthesizedBy(relation),
       when: relationWhens(relation),
+      conditions: relationConditions(relation),
     };
     // Uncertainty wins over test-ness: a name-only guess is a claim about the
     // edge, and burying it in the tests fold would present it as established.

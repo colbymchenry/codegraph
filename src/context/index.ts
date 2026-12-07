@@ -32,6 +32,7 @@ import {
 import { LOW_CONFIDENCE_MARKER } from './markers';
 import { findNamedCopybooks, isCopybookInclude } from '../graph/cobol-copybooks';
 import { describeSynthesizedHop } from '../graph/synthesized-hop';
+import { edgeCondition, formatCondition } from '../ui-server/api/edge-condition';
 import { listedMemberOwnerId } from '../search/object-member-names';
 
 /**
@@ -430,13 +431,15 @@ export class ContextBuilder {
    * truncation is honest, and the agent can codegraph_node the last hop to bridge.
    */
   private buildCallPathsSection(subgraph: Subgraph): string {
-    const adj = new Map<string, string[]>();
+    const adj = new Map<string, Map<string, Edge[]>>();
     for (const e of subgraph.edges) {
       if (e.kind !== 'calls') continue;
       if (!subgraph.nodes.has(e.source) || !subgraph.nodes.has(e.target)) continue;
-      const list = adj.get(e.source);
-      if (list) list.push(e.target);
-      else adj.set(e.source, [e.target]);
+      let targets = adj.get(e.source);
+      if (!targets) adj.set(e.source, targets = new Map());
+      const sites = targets.get(e.target);
+      if (sites) sites.push(e);
+      else targets.set(e.target, [e]);
     }
     if (adj.size === 0) return '';
 
@@ -445,7 +448,7 @@ export class ContextBuilder {
     let budget = 2000; // bound DFS work on dense subgraphs
     const dfs = (id: string, path: string[], seen: Set<string>): void => {
       if (budget-- <= 0) return;
-      const next = (adj.get(id) ?? []).filter((t) => !seen.has(t));
+      const next = [...(adj.get(id)?.keys() ?? [])].filter((t) => !seen.has(t));
       if (next.length === 0 || path.length >= MAX_HOPS) {
         if (path.length >= 3) chains.push([...path]); // >=3 nodes = a real flow, not a single call
         return;
@@ -482,39 +485,51 @@ export class ContextBuilder {
     if (kept.length === 0) return '';
     const name = (id: string): string => subgraph.nodes.get(id)?.name ?? id;
 
-    // Synthesized (dynamic-dispatch) hops are real `calls` edges but invisible to
-    // static parsing — mark them inline so the agent sees WHAT bridged the hop
-    // and WHERE it was wired up (`@file:line`) instead of grepping for it. The
-    // wording is `graph/synthesized-hop.ts`'s, the same explore's Flow uses, plus
-    // the detail this roomier line has space for. Keyed by "source>target".
-    const synthByPair = new Map<string, string>();
-    for (const e of subgraph.edges) {
-      if (e.kind !== 'calls') continue;
-      const hop = describeSynthesizedHop(e);
-      if (!hop) continue;
-      const at = hop.registeredAt ? ` @${hop.registeredAt}` : '';
-      synthByPair.set(`${e.source}>${e.target}`, `${hop.summary}${hop.detail}${at}`);
-    }
+    let hasSynth = false;
+    let hasAlternatives = false;
+    let hasCondition = false;
     const renderChain = (c: string[]): string => {
       let s = name(c[0]!);
       for (let i = 1; i < c.length; i++) {
-        const synth = synthByPair.get(`${c[i - 1]}>${c[i]}`);
-        s += synth ? ` →[${synth}] ${name(c[i]!)}` : ` → ${name(c[i]!)}`;
+        const sites = adj.get(c[i - 1]!)!.get(c[i]!)!;
+        const synths = sites.map(describeSynthesizedHop);
+        const conditional = sites.some((edge) => edgeCondition(edge) !== undefined);
+        const synthesized = synths.some((hop) => hop !== null);
+        hasCondition ||= conditional;
+        hasSynth ||= synthesized;
+        const alternatives = new Set(sites.map((edge, index) => {
+          const hop = synths[index];
+          const condition = edgeCondition(edge);
+          const label = hop
+            ? `${hop.summary}${hop.detail}${hop.registeredAt ? ` @${hop.registeredAt}` : ''}`
+            : synthesized ? 'direct call' : '';
+          return [
+            label,
+            condition !== undefined ? `when ${formatCondition(condition)}` : conditional ? 'unconditional' : '',
+          ].filter(Boolean).join('; ');
+        }));
+        const detail = [...alternatives].filter(Boolean).join(' | ');
+        hasAlternatives ||= alternatives.size > 1;
+        s += detail ? ` →[${detail}] ${name(c[i]!)}` : ` → ${name(c[i]!)}`;
       }
       return s;
     };
-    const hasSynth = kept.some((c) => c.some((_, i) => i > 0 && synthByPair.has(`${c[i - 1]}>${c[i]}`)));
+    const rendered = kept.map((c) => `- ${renderChain(c)}`);
     const lines = [
       '',
       '## Call paths',
       '',
       'Execution flow among the key symbols (traced through the call graph):',
       '',
-      ...kept.map((c) => `- ${renderChain(c)}`),
+      ...rendered,
       '',
-      hasSynth
-        ? '_Hops marked `[…]` are dynamic dispatch bridged by codegraph (with the registration site); the rest are direct calls. codegraph_node any symbol for its body._'
-        : '_codegraph_node any symbol above for its source + its own callers/callees._',
+      hasCondition
+        ? '_Bracketed hops show call-site conditions and, where noted, dynamic dispatch; alternatives are separated by ` | `. codegraph_node any symbol for its body._'
+        : hasSynth
+          ? hasAlternatives
+            ? '_Bracketed hops describe dynamic dispatch and any alternate call sites; alternatives are separated by ` | `. codegraph_node any symbol for its body._'
+            : '_Hops marked `[…]` are dynamic dispatch bridged by codegraph (with the registration site); the rest are direct calls. codegraph_node any symbol for its body._'
+          : '_codegraph_node any symbol above for its source + its own callers/callees._',
     ];
     return '\n' + lines.join('\n') + '\n';
   }
@@ -643,6 +658,14 @@ export class ContextBuilder {
     // Start with empty subgraph
     const nodes = new Map<string, Node>();
     const edges: Edge[] = [];
+    const edgeSites = new Set<string>();
+    const addEdge = (edge: Edge): void => {
+      const key = JSON.stringify([edge.source, edge.target, edge.kind, edge.line ?? null, edge.column ?? null]);
+      if (!edgeSites.has(key)) {
+        edgeSites.add(key);
+        edges.push(edge);
+      }
+    };
     const roots: string[] = [];
 
     // Handle empty query - return empty subgraph
@@ -1353,7 +1376,7 @@ export class ContextBuilder {
           if (!held || !owner || owner.kind === 'file') break;
           if (!nodes.has(owner.id)) {
             nodes.set(owner.id, owner);
-            edges.push(held);
+            addEdge(held);
           }
           if (!MEMBER_NODE_KINDS.includes(owner.kind)) break;
           id = owner.id;
@@ -1383,12 +1406,7 @@ export class ContextBuilder {
         }
         for (const edge of hierarchy.edges) {
           if (!nodes.has(edge.source) || !nodes.has(edge.target)) continue;
-          const exists = edges.some(
-            (e) => e.source === edge.source && e.target === edge.target && e.kind === edge.kind
-          );
-          if (!exists) {
-            edges.push(edge);
-          }
+          addEdge(edge);
         }
       }
     }
@@ -1410,14 +1428,18 @@ export class ContextBuilder {
         }
         for (const edge of siblingHierarchy.edges) {
           if (nodes.has(edge.source) && nodes.has(edge.target)) {
-            const exists = edges.some(
-              (e) => e.source === edge.source && e.target === edge.target && e.kind === edge.kind
-            );
-            if (!exists) {
-              edges.push(edge);
-            }
+            addEdge(edge);
           }
         }
+      }
+    }
+
+    // The hierarchy walk visits each type once, so collect the other sites
+    // between the types it retained as well.
+    if (edges.some((edge) => edge.kind === 'extends' || edge.kind === 'implements')) {
+      const typeIds = [...nodes.values()].filter((node) => typeHierarchyKinds.has(node.kind)).map((node) => node.id);
+      for (const edge of this.queries.getOutgoingEdgesFrom(typeIds, ['extends', 'implements'])) {
+        if (nodes.has(edge.target)) addEdge(edge);
       }
     }
 
@@ -1441,12 +1463,7 @@ export class ContextBuilder {
 
       // Merge edges (avoid duplicates)
       for (const edge of traversalResult.edges) {
-        const exists = edges.some(
-          (e) => e.source === edge.source && e.target === edge.target && e.kind === edge.kind
-        );
-        if (!exists) {
-          edges.push(edge);
-        }
+        addEdge(edge);
       }
     }
 

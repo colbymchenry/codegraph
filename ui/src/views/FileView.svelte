@@ -108,12 +108,12 @@
   let outline = $derived(payload ? buildFileOutline(payload) : []);
 
   let importedBy = $derived(
-    payload ? buildFileRail(payload.dependents, payload.importedBy.items) : null
+    payload ? buildFileRail(payload.dependents, payload.importedBy.items, [], payload.conditionalDependents) : null
   );
 
   let imports = $derived(
     payload
-      ? buildFileRail(payload.dependencies, payload.imports.items, payload.unresolvedImports)
+      ? buildFileRail(payload.dependencies, payload.imports.items, payload.unresolvedImports, payload.conditionalDependencies)
       : null
   );
 

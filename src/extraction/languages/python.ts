@@ -28,14 +28,38 @@ export function pythonLiteralPathImport(node: SyntaxNode, source: string): strin
   const position = kind === 'spec' ? 1 : 0;
   if (keyword && positional.length > position) return null;
   const value = keyword ?? positional[position];
-  if (!value || value.type !== 'string') return null;
-  const text = getNodeText(value, source);
-  const quote = text[0];
-  if ((quote !== "'" && quote !== '"') || text.length < 3 || text[text.length - 1] !== quote) return null;
-  const literal = text.slice(1, -1);
-  if (!literal.endsWith('.py') || literal.includes(quote) || /[\\\r\n]/.test(literal)) return null;
+  if (!value) return null;
+  let environment: string | null = null;
+  let pathValue = value;
+  if (value.type === 'call') {
+    const callee = getChildByField(value, 'function');
+    const callArgs = getChildByField(value, 'arguments');
+    if (!callee || getNodeText(callee, source) !== 'os.environ.get' || !callArgs) return null;
+    const values = callArgs.namedChildren.filter((arg) => arg.type !== 'comment');
+    if (values.length !== 2 || values.some((arg) => arg.type !== 'string')) return null;
+    const keyText = getNodeText(values[0]!, source);
+    const key = plainPythonString(keyText);
+    const path = plainPythonString(getNodeText(values[1]!, source));
+    if (key === null || key.length === 0 || key.includes('\0') || path === null || !path.startsWith('/')) return null;
+    environment = key;
+    pathValue = values[1]!;
+  }
+  if (pathValue.type !== 'string') return null;
+  const literal = plainPythonString(getNodeText(pathValue, source));
+  if (literal === null || !literal.endsWith('.py')) return null;
   const stem = literal.slice(literal.lastIndexOf('/') + 1).split('.')[0];
-  return stem ? '@python-path.' + stem + '.' + kind + ':' + literal : null;
+  return stem ? environment === null
+    ? '@python-path.' + stem + '.' + kind + ':' + literal
+    : '@python-path.' + stem + '.' + kind + '?' + environment.length + ':' + environment + literal
+    : null;
+}
+
+/** Parse only an unprefixed, single-quoted or double-quoted plain string. */
+function plainPythonString(text: string): string | null {
+  const quote = text[0];
+  if ((quote !== "'" && quote !== '"') || text.length < 2 ||
+      text[text.length - 1] !== quote || /[\\\r\n]/.test(text.slice(1, -1)) || text.slice(1, -1).includes(quote)) return null;
+  return text.slice(1, -1);
 }
 
 export const pythonExtractor: LanguageExtractor = {
