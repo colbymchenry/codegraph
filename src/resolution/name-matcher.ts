@@ -31,7 +31,7 @@ import { isMinifiedContent } from '../extraction/generated-detection';
 import { getCargoWorkspaceCrateMap, parsePackageName, parseTargetPaths, parseWorkspaceMembers } from './frameworks/cargo-workspace';
 import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInnerBlockAt, rustBoundsOf, rustFnAt, rustImplAt, splitRustTopLevel, type RustBinding, type RustClosureCallee, type RustPatternSite, type RustScopes } from './rust-scopes';
 import { lineAt, linesOf } from './synth-utils';
-import { nodesAroundLine, nodesNamed, nodesAroundLineIn } from './nodes-around';
+import { nodesAroundLine, nodesNamed, nodesAroundLineIn, nodesUnder } from './nodes-around';
 /**
  * Ceiling on how many same-named definitions a FUZZY name-match strategy will
  * score. A name defined more times than this is "ubiquitous" — a method/symbol
@@ -25155,6 +25155,8 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   AWAITED_TYPE_MEMO.delete(context);
   AWAITED_FILES.delete(context);
   TS_IMPORTED_TYPE_FILES.delete(context);
+  JS_CONSTRUCTOR_INSTANCE.delete(context);
+  JS_REQUIRED_MODULE_FUNCTIONS.delete(context);
   TS_NAMED_CLASSES.delete(context);
   TS_AMBIENT_MODULE_FILES.delete(context);
   TS_GLOBAL_SCOPES.delete(context);
@@ -28063,6 +28065,9 @@ const JS_NOT_TYPED_CALLEE = new Set(['require', 'import', 'await', 'typeof', 'ne
 /** `require('./app')(` opening a value: a project module's export, called. Group 2 is the specifier. */
 const JS_CALLED_REQUIRE = /^require\s*\(\s*(['"])(\.[^'"]*)\1\s*\)\s*\(/;
 
+/** A module's default function, read once per file and cleared on sync. */
+const JS_REQUIRED_MODULE_FUNCTIONS = new WeakMap<ResolutionContext, Map<string, Node | null>>();
+
 /**
  * The function a project module exports as the whole module or its default
  * (`module.exports = create`, `export default function create`), which
@@ -28072,12 +28077,98 @@ const JS_CALLED_REQUIRE = /^require\s*\(\s*(['"])(\.[^'"]*)\1\s*\)\s*\(/;
 function requiredModuleFunction(specifier: string, where: UnresolvedRef, context: ResolutionContext): Node | null {
   const file = context.resolveModuleFile?.(specifier, where.filePath, where.language);
   if (!file) return null;
-  const source = context.readFile(file) ?? '';
+  let memo = JS_REQUIRED_MODULE_FUNCTIONS.get(context);
+  if (!memo) JS_REQUIRED_MODULE_FUNCTIONS.set(context, (memo = new Map()));
+  const known = memo.get(file);
+  if (known !== undefined) return known;
+  const remember = (node: Node | null): Node | null => {
+    if (memo!.size >= PATTERN_MEMO_CAP) memo!.delete(memo!.keys().next().value!);
+    memo!.set(file, node);
+    return node;
+  };
+  // Only executable code states an export: a commented-out former export or
+  // a string containing `module.exports = …` must not name the callee.
+  const source = jsScopeFile(file, context)?.code ?? '';
+  const commonJsWrites = [...source.matchAll(/(?:^|[^\w$.])module\.exports\s*=(?![=>])/gm)];
+  if (commonJsWrites.length > 1) return remember(null);
   const name = /(?:^|[^\w$.])module\.exports\s*=\s*(?:(?:async\s+)?function\s*\*?\s*)?([A-Za-z_$][\w$]*)\s*[;(\r\n]/m.exec(source)?.[1] ??
     /^[ \t]*export\s+default\s+(?:(?:async\s+)?function\s*\*?\s*)?([A-Za-z_$][\w$]*)/m.exec(source)?.[1];
-  if (!name) return null;
-  const fns = (context.getNodesInFileNamed?.(file, name) ?? context.getNodesInFile(file)).filter((n) => n.kind === 'function' && n.name === name);
-  return fns.length === 1 && fns[0]!.signature && ESM_FAMILY.has(fns[0]!.language) ? fns[0]! : null;
+  if (!name) return remember(null);
+  const fns = nodesNamed(context, file, name).filter((n) => n.kind === 'function' && n.name === name);
+  return remember(fns.length === 1 && fns[0]!.signature && ESM_FAMILY.has(fns[0]!.language) ? fns[0]! : null);
+}
+
+/** A bare CommonJS default import, unless a closer binding or reassignment hides it. */
+function jsRequiredFunction(name: string, at: number, file: JsScopeFile, ref: UnresolvedRef, context: ResolutionContext): Node | null {
+  const mappings = context.getImportMappings?.(ref.filePath, ref.language);
+  const mapping = mappings && importsBoundTo(mappings, name).find((m) => m.isDefault && !m.isNamespace && m.source.startsWith('.'));
+  if (!mapping) return null;
+  const site = jsBindingAt(name, file, at);
+  if (!site || site.kind !== 'other' || site.from !== -1) return null;
+  const head = new RegExp(`^(?:const|let|var)\\s+${escapeRegExp(name)}\\s*=\\s*require\\s*\\(`).exec(file.code.slice(site.at, site.at + 500));
+  if (!head) return null;
+  const close = jsCloseOf(file.code, site.at + head[0].length - 1);
+  if (close < 0 || !JS_WHOLE_VALUE_END.test(file.code.slice(close + 1, close + 200)) || jsAssignedBetween(name, site, file, close + 1, at)) return null;
+  return requiredModuleFunction(mapping.source, ref, context);
+}
+
+/** The conventional guard that makes an ordinary call construct an instance. */
+function jsConstructorGuard(body: string, name: string): boolean {
+  const n = escapeRegExp(name);
+  const guard = new RegExp(`^\\s*if\\s*\\(\\s*!\\s*\\(\\s*this\\s+instanceof\\s+${n}\\s*\\)\\s*\\)\\s*(?:\\{\\s*)?return\\s+new\\s+${n}\\s*\\(`).exec(body);
+  const close = guard ? jsCloseOf(body, guard[0].length - 1) : -1;
+  return close >= 0 && JS_WHOLE_VALUE_END.test(body.slice(close + 1, close + 200));
+}
+
+const JS_CONSTRUCTOR_INSTANCE = new WeakMap<ResolutionContext, Map<string, boolean>>();
+
+/** `new fn()` can return a different object: accept only a body with no
+ * explicit return or the single self-construction guard. */
+function jsConstructsOwnInstance(fn: Node, context: ResolutionContext): boolean {
+  let memo = JS_CONSTRUCTOR_INSTANCE.get(context);
+  if (!memo) JS_CONSTRUCTOR_INSTANCE.set(context, (memo = new Map()));
+  const known = memo.get(fn.id);
+  if (known !== undefined) return known;
+  const file = jsScopeFile(fn.filePath, context);
+  let own = false;
+  if (file && (fn.language === 'javascript' || fn.language === 'jsx')) {
+    const start = (file.lineStarts[fn.startLine - 1] ?? file.code.length) + fn.startColumn;
+    const open = file.code.indexOf('(', start);
+    const close = open < 0 ? -1 : jsCloseOf(file.code, open);
+    // Generators, async functions, and arrows cannot be used as constructors.
+    const ordinary = open >= 0 && new RegExp(`^\\s*(?:export\\s+(?:default\\s+)?)?function\\s+${escapeRegExp(fn.name)}\\s*$`).test(file.code.slice(start, open));
+    const brace = close < 0 || !ordinary ? null : /^\s*\{/.exec(file.code.slice(close + 1, close + 200));
+    const bodyOpen = brace ? close + brace[0].length : -1;
+    const bodyClose = bodyOpen < 0 ? -1 : jsCloseOf(file.code, bodyOpen, 200_000);
+    if (bodyClose >= 0) {
+      const body = file.code.slice(bodyOpen + 1, bodyClose);
+      const returns = [...body.matchAll(/(?<![\w$.])return\b/g)];
+      own = returns.length === 0 || (returns.length === 1 && jsConstructorGuard(body, fn.name));
+    }
+  }
+  if (memo.size >= PATTERN_MEMO_CAP) memo.delete(memo.keys().next().value!);
+  memo.set(fn.id, own);
+  return own;
+}
+
+/** A local made by `new` of a required constructor function imported under an alias. */
+function jsRequiredConstructorReading(name: string, ref: UnresolvedRef, context: ResolutionContext): JsReadElsewhere | null {
+  const file = jsScopeFile(ref.filePath, context);
+  if (!file) return null;
+  const callAt = (file.lineStarts[ref.line - 1] ?? file.code.length) + ref.column;
+  const site = jsBindingAt(name, file, callAt);
+  if (!site || site.kind !== 'declaration') return null;
+  JS_DECLARATION_HEAD.lastIndex = site.at;
+  const head = JS_DECLARATION_HEAD.exec(file.code);
+  if (!head || head[1] !== name) return null;
+  const valueAt = site.at + head[0].length;
+  const made = /^new\s+([A-Za-z_$][\w$]*)\s*\(/.exec(file.code.slice(valueAt, valueAt + 500));
+  if (!made) return null;
+  const close = jsCloseOf(file.code, valueAt + made[0].length - 1);
+  if (close < 0 || !JS_WHOLE_VALUE_END.test(file.code.slice(close + 1, close + 200)) || jsAssignedBetween(name, site, file, close + 1, callAt)) return null;
+  const fn = jsRequiredFunction(made[1]!, valueAt, file, ref, context);
+  if (!fn || !jsConstructsOwnInstance(fn, context) || !nodesUnder(context, fn.filePath, fn.name).some((n) => n.kind === 'method' && !n.isStatic)) return null;
+  return { type: fn.name, raw: fn.name, line: fn.startLine, file: fn.filePath, language: fn.language, bound: jsLineOf(file, site.at), from: [fn.filePath] };
 }
 
 /**
@@ -28631,6 +28722,13 @@ function tsReturnedTypeOf(fn: Node, context: ResolutionContext, walk: { depth: n
   const body = code.slice(bodyOpen + 1, bodyClose);
   const returns = [...body.matchAll(/(?<![\w$.])return\b/g)];
   if (returns.length !== 1) return null;
+  // A constructor that starts with this guard returns an instance when called
+  // without `new`; when invoked by the guard's `new`, it falls through to the
+  // implicitly returned instance. Do not infer this for ordinary factories or
+  // a function with another explicit return.
+  if (fn.language === 'javascript' || fn.language === 'jsx') {
+    if (jsConstructorGuard(body, fn.name) && jsConstructsOwnInstance(fn, context)) return { raw: fn.name, file: fn.filePath, language: fn.language, line: fn.startLine, from: [fn.filePath] };
+  }
   const at = returns[0]!.index!;
   let depth = 0;
   for (let i = 0; i < at; i++) {
@@ -28686,7 +28784,7 @@ function tsValueType(file: JsScopeFile, at: number, where: UnresolvedRef, contex
   const [, head, member] = called!;
   if (JS_NOT_CALLEE.has(head!)) return null;
   if (!member) {
-    const fn = jsCalledFunction(head!, open, file, where, context);
+    const fn = jsCalledFunction(head!, open, file, where, context) ?? jsRequiredFunction(head!, open, file, where, context);
     const read = fn ? tsReturnedType(fn, context, walk) : null;
     return read && { ...read, from: [...read.from, fn!.filePath] };
   }
@@ -29909,8 +30007,12 @@ function matchMethodCallOn(
       (ref.language === 'typescript' || ref.language === 'tsx' || ref.language === 'javascript' || ref.language === 'jsx') &&
       objectOrClass !== 'this' && objectOrClass !== 'super' && !isImportBinding(objectOrClass!, ref, context);
     if (jsPlainReceiver && readersOn) {
-      const reading = nmTimedT('mc-jselsewhere', ref, () => jsReceiverReadElsewhere(objectOrClass!, ref, context));
-      if (reading && (!inferredType || decl.line === undefined || decl.line < reading.bound)) {
+      const mappings = inferredType ? context.getImportMappings?.(ref.filePath, ref.language) : undefined;
+      const importedConstructor = mappings && importsBoundTo(mappings, inferredType!).some((m) =>
+        m.isDefault && !m.isNamespace && m.source.startsWith('.'));
+      const constructor = importedConstructor ? jsRequiredConstructorReading(objectOrClass!, ref, context) : null;
+      const reading = constructor ?? nmTimedT('mc-jselsewhere', ref, () => jsReceiverReadElsewhere(objectOrClass!, ref, context));
+      if (reading && (constructor || !inferredType || decl.line === undefined || decl.line < reading.bound)) {
         inferredType = reading.type;
         decl.raw = reading.raw;
         decl.line = reading.line;

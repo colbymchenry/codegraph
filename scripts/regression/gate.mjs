@@ -81,6 +81,18 @@ const ENGINE_TAG = 'v1.6.5';
  */
 const REAL_FILES = [
   {
+    project: 'real/find-my-way-constructor',
+    why: '#3688: a CommonJS constructor callable without new',
+    url: 'https://raw.githubusercontent.com/delvedor/find-my-way/cd06878e35b65604904b29cfcaf08456f5c15d0b/index.js',
+    sha256: 'fc578023b966919180af717dd5d860c60c9ad6475d04252300e9c656175e1f18',
+  },
+  {
+    project: 'real/find-my-way-calls',
+    why: '#3688: calls on a required constructor imported under another name',
+    url: 'https://raw.githubusercontent.com/delvedor/find-my-way/cd06878e35b65604904b29cfcaf08456f5c15d0b/test/case-insensitive.test.js',
+    sha256: 'f026853e3ed9af974c3f4255a99f66a922fec1a4a2b8a3dee80f3bf140987e09',
+  },
+  {
     project: 'real/echarts-min',
     why: '#3501: minified bundles that hung the pass that links events to listeners',
     tarball: 'https://registry.npmjs.org/echarts/-/echarts-4.0.4.tgz',
