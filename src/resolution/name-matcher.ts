@@ -16160,13 +16160,13 @@ function jsForStatementOpenAtEnd(code: string, at: number): boolean {
 
 /**
  * Whether an import-resolved `result` is the file's import of a Python name
- * read as a value while the code around the reference binds that name itself
+ * read as a value or called while the code around the reference binds it itself
  * (pythonReceiverBinding): a parameter or a local of the function it is
  * written in or of one enclosing it, a loop / `with` / `except` target, a
  * nested `def`, or a lambda parameter or comprehension variable on its own
  * statement. click's `Option.__init__(self, prompt=False)` reads its parameter
  * at `prompt_text = prompt`, not the `termui.prompt` its file imports (#3430).
- * The import answers before matchFunctionRef, whose own rule for this (#2219)
+ * The import answers before the name matcher, whose value-read rule (#2219)
  * leaves an imported name to the import. Only a function is refused. A local
  * named like a class the file imports is that class as a rule: pydantic's
  * `BaseModel = import_cached_base_model()` under an `if TYPE_CHECKING:` import
@@ -16174,7 +16174,7 @@ function jsForStatementOpenAtEnd(code: string, at: number): boolean {
  * what a test's parameter of its name receives, so it stays linked.
  */
 export function isImportShadowedByPythonBinding(result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext): boolean {
-  if (ref.language !== 'python' || ref.referenceKind !== 'function_ref' || !/^[A-Za-z_]\w*$/.test(ref.referenceName)) return false;
+  if (ref.language !== 'python' || (ref.referenceKind !== 'function_ref' && ref.referenceKind !== 'calls') || !/^[A-Za-z_]\w*$/.test(ref.referenceName)) return false;
   const target = context.getNodeById?.(result.targetNodeId);
   if (!target || target.kind !== 'function' || isPytestFixture(target, context)) return false;
   return pythonReceiverBinding(ref.referenceName, ref, context) === 'local';

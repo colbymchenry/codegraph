@@ -2234,7 +2234,8 @@ export class ReferenceResolver {
     // local, a nested function, in the calling function or one around it — is
     // that binding, which the name match below finds (#2949), and so is the
     // receiver of `stream.onAbort()` (#2953).
-    if (importResult && isImportShadowedByJsBinding(importResult, ref, this.context)) importResult = null;
+    if (importResult && (isImportShadowedByJsBinding(importResult, ref, this.context) ||
+        isImportShadowedByPythonBinding(importResult, ref, this.context))) importResult = null;
     if (this.profileStages) this.stageAdd('viaImport', ref, !!importResult, tImp);
     if (importResult) {
       if (importResult.confidence >= 0.9) return importResult;
