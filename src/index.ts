@@ -61,6 +61,7 @@ import { CodeGraphPackageVersion } from './mcp/version';
 import { extractSegmentSearchWords, segmentLookupVariants, splitIdentifierSegments } from './search/identifier-segments';
 import { createYielder } from './resolution/cooperative-yield';
 import { withoutObjectDataMembers } from './resolution/object-members';
+import { dottedPrefixMatcher, expandDottedReceiverAliases } from './resolution/reference-prefix';
 
 // Re-export types for consumers
 export * from './types';
@@ -143,6 +144,8 @@ export interface IndexOptions {
  */
 /** project_metadata key for the Python package-root digest (see sync). */
 const PYTHON_ROOTS_METADATA_KEY = 'python_root_fingerprint';
+const PYTHON_RE_OVERRIDES_METADATA_KEY = 'python_re_functions_overridden';
+const PYTHON_CONSTRUCTOR_OVERRIDES_METADATA_KEY = 'python_external_constructor_overrides';
 /** project_metadata key for the PHP web roots the index placed `$_SERVER['DOCUMENT_ROOT']` includes under (#3298, see sync). */
 const PHP_WEB_ROOTS_METADATA_KEY = 'php_web_roots';
 /** Metadata key: the digest of the workspace packages and path dependencies the index was resolved by. */
@@ -925,6 +928,8 @@ export class CodeGraph {
         // real full index — a sync touches a subset, so it must NOT advance the
         // extraction stamp (the bulk would still be stale). See extraction-version.ts.
         if (result.success) this.stampPythonRootFingerprint();
+        if (result.success) this.queries.setMetadata(PYTHON_RE_OVERRIDES_METADATA_KEY, String(this.resolver.pythonReFunctionsOverridden()));
+        if (result.success) this.queries.setMetadata(PYTHON_CONSTRUCTOR_OVERRIDES_METADATA_KEY, this.resolver.pythonExternalConstructorOverrides());
         if (result.success) this.stampPhpWebRoots();
         if (result.success) this.stampWorkspaceFingerprint();
         if (result.success) this.stampWorkspaceManifests(this.orchestrator.takeManifestEvidence());
@@ -1272,6 +1277,41 @@ export class CodeGraph {
         const gitState = this.orchestrator.beginGitIndexState(fullReconcile);
 
         const pythonFilesBefore = this.pythonFilePaths();
+        // Remember readers before a sync removes a global or its import edges.
+        // A writer can change a global in an imported module without editing
+        // either that module or the files which read it.
+        const pythonGlobalReaders = new Map<string, Set<string>>();
+        const globalSeen = [new Set<string>(), new Set<string>()];
+        const moduleReaders = [new Map<string, ReturnType<typeof this.queries.getImportsInto>>(), new Map<string, ReturnType<typeof this.queries.getImportsInto>>()];
+        const rememberPythonGlobalReaders = (file: string, phase: 0 | 1) => {
+          if (!/\.pyi?$/.test(file)) return;
+          const targets = this.queries.getImportTargetsFromFile(file)
+            .map(id => this.queries.getNodeById(id)?.filePath)
+            .filter((path): path is string => path !== undefined && /\.pyi?$/.test(path));
+          const globals = this.queries.getNodesByFiles([...new Set([file, ...targets])])
+            .filter(node => node.language === 'python' && node.kind === 'variable' && node.qualifiedName === node.name);
+          const add = (reader: string, prefix: string) => {
+            let names = pythonGlobalReaders.get(reader);
+            if (!names) pythonGlobalReaders.set(reader, (names = new Set()));
+            names.add(prefix);
+          };
+          for (const global of globals) {
+            if (globalSeen[phase]!.has(global.id)) continue;
+            globalSeen[phase]!.add(global.id);
+            add(global.filePath, global.name);
+            for (const binding of this.queries.getImportsInto(global.id, global.filePath)) {
+              if (binding.language === 'python' && binding.refName) add(binding.filePath, binding.refName);
+            }
+            let readers = moduleReaders[phase]!.get(global.filePath);
+            if (!readers) {
+              readers = this.queries.getImportsInto(`file:${global.filePath}`, global.filePath);
+              moduleReaders[phase]!.set(global.filePath, readers);
+            }
+            for (const binding of readers) {
+              if (binding.language === 'python' && binding.refName) add(binding.filePath, `${binding.refName}.${global.name}`);
+            }
+          }
+        };
         // An interrupted index may have absorbed its changed files before
         // resolution/synthesis. Detect those orphans BEFORE this sync adds refs.
         let refreshSynthesis = this.queries.getMetadata('synthesis_pending') === '1' ||
@@ -1286,6 +1326,7 @@ export class CodeGraph {
         const flowChange = this.resolver.trackParameterFlows();
         const result = await this.orchestrator.sync(options.onProgress, options.paths, backpressure,
           (filePath, content) => {
+            rememberPythonGlobalReaders(filePath, 0);
             flowChange.before(filePath);
             if (watchRoutes && routesBefore === null) routesBefore = this.queries.getNodesByKind('route');
             if (!refreshSynthesis && (this.queries.hasSynthesizedEdgesTouchingFile(filePath) ||
@@ -1774,6 +1815,16 @@ export class CodeGraph {
             if (moved.length > 0) {
               this.resolver.clearCaches();
               for (const f of this.orchestrator.resurrectResolutionEdgesTouching('python', this.resolver.getPythonReopenScope(moved))) reopened.add(f);
+              // A project module named `re` changes whether an import of re is
+              // known to be the stdlib, even where that import has no graph edge.
+              // Retry parked attribute calls in its importers, not every Python file.
+              const isReModule = (file: string): boolean => /(?:^|[\\/])re(?:\.py|[\\/]__init__\.py)$/.test(file);
+              if (moved.some(isReModule) && [...pythonFilesBefore].some(isReModule) !== [...after].some(isReModule)) {
+                const importers = [...new Set(this.queries.getNodesByName('re')
+                  .filter((node) => node.language === 'python' && node.kind === 'import')
+                  .map((node) => node.filePath))];
+                await this.resolver.resolveAndPersistListYielding(this.queries.getFailedPythonCallsByFiles(importers));
+              }
             }
             // An edited `__init__.py` can add, drop or repoint what its
             // package binds, which moves what its importers' names resolve to.
@@ -1891,6 +1942,50 @@ export class CodeGraph {
         if (process.env.CODEGRAPH_NO_REBIND !== '1') {
           const touched = [...(result.changedFilePaths ?? []), ...(result.removedFilePaths ?? [])];
           const touchedPy = touched.filter((p) => /\.pyi?$/.test(p));
+          for (const file of touchedPy) rememberPythonGlobalReaders(file, 1);
+          if (touchedPy.length > 0) {
+            const before = this.queries.getMetadata(PYTHON_CONSTRUCTOR_OVERRIDES_METADATA_KEY);
+            const now = this.resolver.pythonExternalConstructorOverrides();
+            if (before === null || before !== now) {
+              // A module can replace a constructor used by an unrelated module's
+              // global. Revisit its readers when that project-wide fact changes.
+              for (const file of this.pythonFilePaths()) rememberPythonGlobalReaders(file, 1);
+            }
+            this.queries.setMetadata(PYTHON_CONSTRUCTOR_OVERRIDES_METADATA_KEY, now);
+          }
+          if (pythonGlobalReaders.size > 0) {
+            const files = [...pythonGlobalReaders.keys()];
+            // A local can carry the answer read from a global factory:
+            // `m = pattern.match(s); m.start()`. Follow those assignments in
+            // one pass so a parked `m.start` is retried when pattern changes.
+            for (const [file, names] of pythonGlobalReaders) {
+              const source = this.resolver.getPythonReaderSource(file);
+              if (source === null) continue;
+              expandDottedReceiverAliases(source, names);
+            }
+            this.orchestrator.resurrectPythonMemberCalls(files, pythonGlobalReaders);
+            const matchers = new Map([...pythonGlobalReaders].map(([file, names]) => [file, dottedPrefixMatcher(names)]));
+            const failed = this.queries.getFailedPythonCallsByFiles(files).filter(ref =>
+              ref.filePath && matchers.get(ref.filePath)?.(ref.referenceName));
+            const retry = [...this.queries.getUnresolvedReferencesByFiles(files), ...failed];
+            if (retry.length > 0) await this.resolver.resolveAndPersistListYielding(retry);
+          }
+          if (touchedPy.length > 0) {
+            const beforeOverrides = this.queries.getMetadata(PYTHON_RE_OVERRIDES_METADATA_KEY);
+            const nowOverrides = String(this.resolver.pythonReFunctionsOverridden());
+            if (beforeOverrides === null || beforeOverrides !== nowOverrides) {
+              const importers = [...new Set(this.queries.getNodesByName('re')
+                .filter(node => node.language === 'python' && node.kind === 'import')
+                .map(node => node.filePath))];
+              this.orchestrator.resurrectPythonMemberCalls(importers);
+              const retry = [
+                ...this.queries.getUnresolvedReferencesByFiles(importers),
+                ...this.queries.getFailedPythonCallsByFiles(importers),
+              ];
+              if (retry.length > 0) await this.resolver.resolveAndPersistListYielding(retry);
+            }
+            this.queries.setMetadata(PYTHON_RE_OVERRIDES_METADATA_KEY, nowOverrides);
+          }
           if (touched.length > 0) {
             const tTypes = Date.now();
             const reopenedFiles = this.orchestrator.resurrectTypeDependentEdges(touched, result.changedFilePaths ?? []);

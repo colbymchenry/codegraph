@@ -23,6 +23,7 @@ import {
 } from './types';
 import { cargoManifestFields, isPythonSelfCall, matchJsStoreBindingCall, isUnresolvedJsMemberCall, matchObjectPathCall, thisScopeCaller, isVisibleAcrossFiles, matchReference, matchByFilePath, matchFunctionRef, matchDottedCallChain, matchScopedCallChain, matchMethodCall, sameLanguageFamily, crossesCodeBoundary, gateLanguageMatch, dumpNameMatcherProfile, clearNameMatcherMemos, isRustNameInScope, isRustForeignImplCallable, isRustCallUnreachable, isRustTraitImplMember, isRustOtherTypesMethod, isRustPathCallReachable, rustChainedCallByName, matchRustUseBoundName, CASE_INSENSITIVE_LANGUAGES, isDartMemberRead, matchDartMemberRead, isDartChainLink, matchDartChainLink, isDartAnnotation, matchDartAnnotation, isStdMethodName, isGoUnknownQualified, isGoProjectLocalCall, GO_STDLIB_PACKAGES, isGoBareName, goTypePositionTarget, goDotImportedSupertype, GO_TYPE_KINDS, matchGoAssertedCall, matchGoBuiltinReceiverCall, matchGoIndexedCall, matchGoChainedCall, preferGoBuildTwin, isGoAssertedLocal, isGoLocallyBound, isPythonFromImportModule, pythonFunctionModuleAlias, pythonAttrRefResolves, matchPythonTypedLocalCall, isImportShadowedByJsBinding, isImportShadowedByPythonBinding, crossesWorkspaceRoot, isManualMockPath, isTestSuitePath, matchNewReceiverCall, newReceiverClass, NEW_RECEIVER_SHAPE, isGuessedRecordAccessor, matchKotlinReceiverChain } from './name-matcher';
 import { isPythonImportStatementModule } from './name-matcher';
+import { pythonExternalConstructorOverrides, pythonReFunctionsOverridden } from './name-matcher';
 import { isJsThisCall } from './name-matcher';
 import { isVisibleCppMacro, clearCppMacroVisibility } from './cpp-macro-visibility';
 import { isCppConstructorRef, matchCppConstructor } from './cpp-constructor';
@@ -3650,6 +3651,21 @@ export class ReferenceResolver {
   /** What a sync must re-open after these Python files were added or removed (see `pythonReopenScope`). */
   getPythonReopenScope(changedFiles: string[]): ReturnType<typeof pythonReopenScope> {
     return pythonReopenScope(this.diskContext(), changedFiles);
+  }
+
+  /** Whether a project replaces a function on the shared Python re module. */
+  pythonReFunctionsOverridden(): boolean {
+    return pythonReFunctionsOverridden(this.context);
+  }
+
+  /** Stable snapshot of the constructors project code may have replaced. */
+  pythonExternalConstructorOverrides(): string {
+    return JSON.stringify([...pythonExternalConstructorOverrides(this.context)].sort());
+  }
+
+  /** Cached, size-safe source used when tracking Python reader dependencies. */
+  getPythonReaderSource(file: string): string | null {
+    return this.context.readFile(file);
   }
 
   /** What a sync must re-open after these Python files were edited (see `pythonScriptModuleScope`). */

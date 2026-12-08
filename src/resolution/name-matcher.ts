@@ -777,7 +777,7 @@ function pythonAssignment(line: string): { targets: string[]; value: string; aug
  * types a local asks (pythonScopeBindings, kept per def and name), since
  * whether a name is bound at all is asked for every reference.
  */
-function pythonLineBindings(lines: string[], index: number, statements: boolean[], name: string, sources = false): PythonBinding[] {
+function pythonLineBindings(lines: string[], index: number, statements: boolean[], name: string, sources = false, genericAssignments = false): PythonBinding[] {
   let line = lines[index]!;
   if (statements[index]) for (let j = index + 1; j < lines.length && !statements[j]; j++) line += '\n' + lines[j];
   const out: PythonBinding[] = [];
@@ -811,7 +811,10 @@ function pythonLineBindings(lines: string[], index: number, statements: boolean[
     if (assignment) {
       const target = assignment.targets.length === 1 && !assignment.augmented ? assignment.targets[0]!.trim() : '';
       const annotated = target.match(new RegExp(`^${escapeRegExp(name)}\\s*:\\s*["']?([\\w.]+)["']?$`));
-      if (target === name || annotated) {
+      // A parameterized annotation still assigns the whole value to this
+      // name, but it is not a plain class name that we can infer from.
+      const generic = genericAssignments && new RegExp(`^${escapeRegExp(name)}\\s*:\\s*[A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)*\\[[\\s\\S]*\\]$`).test(target);
+      if (target === name || annotated || generic) {
         out.push({ kind: 'assign', type: annotated?.[1] ?? null, value: assignment.value.trim(), line: index });
       } else if (assignment.targets.some(t => word.test(t))) {
         out.push({ kind: 'other' });
@@ -1495,11 +1498,11 @@ function scanPythonImportKeys(name: string, filePath: string, context: Resolutio
 }
 
 /** Every binding of module global `name` in `filePath`: at module scope, and in each function that declares it `global`. */
-function pythonGlobalBindings(name: string, filePath: string, context: ResolutionContext): PythonBinding[] {
-  return pythonNameScan(context, `globals\0${filePath}\0${name}`, () => scanPythonGlobalBindings(name, filePath, context));
+function pythonGlobalBindings(name: string, filePath: string, context: ResolutionContext, genericAssignments = false): PythonBinding[] {
+  return pythonNameScan(context, `globals\0${filePath}\0${name}\0${genericAssignments}`, () => scanPythonGlobalBindings(name, filePath, context, genericAssignments));
 }
 
-function scanPythonGlobalBindings(name: string, filePath: string, context: ResolutionContext): PythonBinding[] {
+function scanPythonGlobalBindings(name: string, filePath: string, context: ResolutionContext, genericAssignments = false): PythonBinding[] {
   const lines = pythonMemberLines(filePath, context);
   const statements = pythonStatementStarts(filePath, context);
   const scopes = context.getNodesInFile(filePath).filter(n => n.kind === 'class' || n.kind === 'function' || n.kind === 'method');
@@ -1510,7 +1513,7 @@ function scanPythonGlobalBindings(name: string, filePath: string, context: Resol
     if (scope && scope.kind !== 'class') regions.push(pythonOwnLines(scope, filePath, context));
   }
   const script = pythonMainBlockLines(filePath, context);
-  return regions.flatMap(region => region.filter(i => !script.has(i)).flatMap(i => pythonLineBindings(lines, i, statements, name)))
+  return regions.flatMap(region => region.filter(i => !script.has(i)).flatMap(i => pythonLineBindings(lines, i, statements, name, false, genericAssignments)))
     .filter(b => b.kind !== 'global');
 }
 
@@ -1817,6 +1820,100 @@ function pythonGlobalReceiverTarget(
   // A method value naming its own method is no reference; a call through the global is recursion.
   return target && (target.kind === 'function' || target.kind === 'method') && (call || target.id !== ref.fromNodeId) &&
     !isPythonProperty(target, context) ? target : null;
+}
+
+/** A module global visible at this reference, including an imported global. */
+function pythonReceiverGlobal(receiver: string, ref: UnresolvedRef, context: ResolutionContext): Node | null {
+  if (pythonBindsLocally(receiver, ref, context, false)) return null;
+  let global = nodesNamed(context, ref.filePath, receiver).find(n => n.name === receiver && isPythonModuleGlobal(n, context));
+  if (!global) {
+    if (pythonImportKeys(receiver, ref.filePath, context).size !== 1 ||
+        pythonGlobalBindings(receiver, ref.filePath, context).some(b => b.kind !== 'import')) return null;
+    const hit = context.resolveImport?.({ ...ref, referenceName: receiver, referenceKind: 'references' });
+    const imported = hit && context.getNodeById?.(hit.targetNodeId);
+    if (!imported || !isPythonModuleGlobal(imported, context)) return null;
+    global = imported;
+  }
+  return global;
+}
+
+/** Names of potentially replaced constructors, conservatively across the project. */
+export function pythonExternalConstructorOverrides(context: ResolutionContext): Set<string> {
+  return pythonNameScan(context, 'external-constructor-overrides', () => {
+    const names = new Set<string>();
+    for (const file of context.getAllFiles()) {
+      if (!/\.pyi?$/.test(file)) continue;
+      const source = pythonMemberLines(file, context).join('\n');
+      const direct = /\.\s*([A-Z]\w*)\s*(?::[^=\n]+)?[+\-*/%|&^]?=(?!=)/g;
+      const setter = /\b(?:setattr|object)\s*\([^,\n]+,\s*['"]([A-Z]\w*)['"]/g;
+      const patch = /\bpatch\s*\(\s*['"][^'"\n]+\.([A-Z]\w*)['"]/g;
+      for (const match of [...source.matchAll(direct), ...source.matchAll(setter), ...source.matchAll(patch)]) names.add(match[1]!);
+      if (/(?:\.__dict__|\bvars\s*\([^\n)]*\))\s*(?:\[[^\n\]]*\]\s*[+\-*/%|&^]?=(?!=)|\.\s*update\s*\()/.test(source)) names.add('*');
+    }
+    return names;
+  });
+}
+
+/** Whether every known write to this global constructs a class outside the project. */
+function pythonRuntimeGlobalReceiver(receiver: string, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  const global = pythonReceiverGlobal(receiver, ref, context);
+  if (!global) return false;
+  if (pythonDynamicGlobalWrite(global.name, global.filePath, context)) return false;
+  // Read the actual constructor, rather than trusting an annotation: a
+  // generic annotation may name a project subclass or an external type.
+  const own: Array<{ type: string; file: string }> = [];
+  for (const binding of pythonGlobalBindings(global.name, global.filePath, context, true)) {
+    if (binding.kind !== 'assign' || !binding.value) return false;
+    if (binding.value === 'None') continue;
+    const type = pythonConstructorCall(binding.value);
+    if (!type) return false;
+    own.push({ type, file: global.filePath });
+  }
+  const external = pythonExternalWrites(global, context);
+  if (external.unknown || external.writers.has(ref.filePath)) return false;
+  const writes = [...own, ...external.writes];
+  const overrides = pythonExternalConstructorOverrides(context);
+  return writes.length > 0 && writes.every(({ type, file }) =>
+    !overrides.has('*') && !overrides.has(type.split('.').pop()!) &&
+    !pythonRefClass(type, { ...ref, filePath: file }, context) &&
+    isPythonOutsideModuleName(type.split('.')[0]!, file, context));
+}
+
+/** A reassignment in any module can replace the shared stdlib re functions. */
+export function pythonReFunctionsOverridden(context: ResolutionContext): boolean {
+  return pythonNameScan(context, 're-overrides-project', () => {
+    const candidates = new Set(['compile', 'match', 'search', 'fullmatch'].flatMap(name => pythonWriteCandidates(name, context)));
+    for (const file of candidates) {
+      const source = pythonMemberLines(file, context).join('\n');
+      const writes = /\b([A-Za-z_]\w*)\s*\.\s*(?:compile|match|search|fullmatch)\s*(?::[^=\n]+)?[+\-*/%|&^]?=(?!=)/g;
+      const setters = /\b(?:setattr|object)\s*\(\s*([A-Za-z_]\w*)\s*,\s*(['"])(?:compile|match|search|fullmatch)\2/g;
+      if ([...source.matchAll(writes), ...source.matchAll(setters)]
+        .some(m => pythonImportKeys(m[1]!, file, context).has('re:*'))) return true;
+      const namespace = /\b(?:([A-Za-z_]\w*)\s*\.\s*__dict__|vars\s*\(\s*([A-Za-z_]\w*)\s*\))\s*(?:\[|\.\s*update\s*\()/g;
+      if ([...source.matchAll(namespace)].some(m => pythonImportKeys((m[1] ?? m[2])!, file, context).has('re:*'))) return true;
+      if (/\bpatch\s*\(\s*(['"])re\.(?:compile|match|search|fullmatch)\1/.test(source)) return true;
+    }
+    return false;
+  });
+}
+
+/** Only a global known to come from the real re.compile returns a re.Pattern. */
+function pythonRePatternGlobal(receiver: string, ref: UnresolvedRef, context: ResolutionContext, read: Set<string>): boolean {
+  const global = pythonReceiverGlobal(receiver, ref, context);
+  if (!global || pythonDynamicGlobalWrite(global.name, global.filePath, context)) return false;
+  const external = pythonExternalWrites(global, context);
+  if (external.unknown || external.writes.length > 0 || external.writers.has(ref.filePath)) return false;
+  const bindings = pythonGlobalBindings(global.name, global.filePath, context);
+  if (!bindings.length || !bindings.every(b => {
+    if (b.kind !== 'assign' || b.type || !b.value) return false;
+    const call = pythonLocalMethodCall(b.value);
+    return call !== null && !call.awaited && call.method === 'compile' &&
+      pythonImportKeys(call.head, global.filePath, context).size === 1 &&
+      pythonImportKeys(call.head, global.filePath, context).has('re:*') &&
+      isPythonOutsideModuleName(call.head, global.filePath, context);
+  })) return false;
+  read.add(global.filePath);
+  return true;
 }
 
 /**
@@ -29849,6 +29946,7 @@ function matchMethodCallOn(
     // method value through the same global (#2074). Otherwise the call goes on
     // to the strategies below, as before.
     if (!inferredType && ref.language === 'python' && dotMatch && /^\w+$/.test(objectOrClass!)) {
+      if (pythonRuntimeGlobalReceiver(objectOrClass!, ref, context)) return null;
       const viaGlobal = pythonGlobalReceiverTarget(objectOrClass!, methodName!, ref, context, true);
       if (viaGlobal) return { original: ref, targetNodeId: viaGlobal.id, confidence: 0.9, resolvedBy: 'instance-method' };
     }
@@ -35022,6 +35120,18 @@ function pythonLocalClassUncached(
       // `s = store.stage()` on a local `store`: what `stage` returns on the
       // class the local holds (#3240).
       const call = viaLocalCalls ? pythonLocalMethodCall(b.value) : null;
+      // The stdlib re functions return a Match or None, never a project
+      // instance. Require an unshadowed import of exactly that module.
+      if (call && !call.awaited && /^(?:match|search|fullmatch)$/.test(call.method) &&
+          !pythonNameScan(context, 'project-re-module', () => context.getAllFiles().some((file) => /(?:^|\/)re(?:\.py|\/__init__\.py)$/.test(file.replace(/\\/g, '/')))) &&
+          !pythonReFunctionsOverridden(context) &&
+          ((pythonImportKeys(call.head, filePath, context).size === 1 &&
+            pythonImportKeys(call.head, filePath, context).has('re:*') &&
+            isPythonOutsideModuleReceiver(call.head, at, context)) ||
+           pythonRePatternGlobal(call.head, at, context, read))) {
+        made.push('runtime');
+        continue;
+      }
       if (call && call.head !== name && pythonBindsLocally(call.head, at, context, false)) {
         const result = pythonLocalMethodResult(call, at, context, read);
         if (result === null) return null;
