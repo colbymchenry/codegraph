@@ -52,7 +52,7 @@
  * argument it was found under, `/`-separated, so a corpus gives the same
  * texts wherever it sits and on any platform.
  *
- * Documents (docs/design/kernel-documents.md): a template file (`.svelte`)
+ * Documents (docs/design/kernel-documents.md): a template file (`.svelte`, `.vue`)
  * is read whole by the kernel, its scripts as parts. Its kernel arm is
  * extractFromSource with the route on, its reference arm the same with
  * CODEGRAPH_KERNEL=0 (the format's TypeScript extractor, whose parts the wasm
@@ -160,12 +160,16 @@ const STRAY = ['(', ')', '{', '}', '[', ']', '<', '>', ':', ';', ',', '.', '=', 
 // é ß Ж 漢 😀 𝔘, NO-BREAK SPACE, LINE SEPARATOR, BOM, COMBINING ACUTE, IDEOGRAPHIC SPACE, ü, NEXT LINE.
 const WIDE = ['\u00e9', '\u00df', '\u0416', '\u6f22', '\u{1f600}', '\u{1d518}', '\u00a0', '\u2028', '\ufeff', '\u0301', '\u3000', '\u00fc', '\u0085'];
 /**
- * A document's own delimiters (Svelte's today), put in by a damaged copy as a
+ * A document's own delimiters, by format, put in by a damaged copy as a
  * stray and mixed into a scrambled text's tokens: script and style tags,
  * template blocks, comments, quotes, a template literal's hole, a lone `<`.
  */
-const DOC_STRAY = ['<script', '<script>', '</script>', '<script lang="ts">', '<script context="module">', '<style', '</style>', '{', '}', '{#', '{/', '{:', '{@html', '"', "'", '`', '<!--', '-->', '${', '<', '/>', '<Comp ', '{fn(', '$state('];
-const DOC_EXTS = new Map([['.svelte', 'svelte']]);
+const DOC_STRAY = new Map([
+  ['svelte', ['<script', '<script>', '</script>', '<script lang="ts">', '<script context="module">', '<style', '</style>', '{', '}', '{#', '{/', '{:', '{@html', '"', "'", '`', '<!--', '-->', '${', '<', '/>', '<Comp ', '{fn(', '$state(']],
+  ['vue', ['<script', '<script setup>', '<script setup lang="ts">', '<script lang="tsx">', '</script>', '<template>', '</template>', '<template #x="{ a }">', '{{', '}}', 'v-for="(a, i) in f(b)"', 'v-if="', ':x="', '@click="', 'v-pre', 'v-slot:x="s"', 'export default {', 'methods: {', 'computed: {', 'watch: {', 'defineComponent({', 'this.', '=>', '?.(', '`', '${', '<!--', '-->', '<my-comp', '<KeepAlive>']],
+]);
+const DOC_EXTS = new Map([['.svelte', 'svelte'], ['.vue', 'vue']]);
+/** `doc`: the format's delimiters (DOC_STRAY) for a document, or false. */
 function damageText(text, rand, doc = false) {
   const chars = Array.from(text);
   const pick = (list) => list[Math.floor(rand() * list.length)];
@@ -178,7 +182,7 @@ function damageText(text, rand, doc = false) {
       chars.splice(at, 2 + Math.floor(rand() * 40));
       break;
     case 2: // a stray bracket, quote or operator (a document's own delimiters for a document)
-      chars.splice(at, 0, pick(doc ? DOC_STRAY : STRAY));
+      chars.splice(at, 0, pick(doc || STRAY));
       break;
     case 3: // a stray character outside ASCII
       chars.splice(at, 0, pick(WIDE));
@@ -203,7 +207,7 @@ const TOKEN_RE = /[\p{L}\p{N}_]+|[ \t]+|\r?\n[ \t]*|["'`]+|[^\p{L}\p{N}_\s"'`]/g
 function tokensOf(text, doc = false) {
   const tokens = text.match(TOKEN_RE) ?? [];
   // A document's delimiters too, as many times as there are tokens of its own.
-  if (doc) for (let i = 0, n = Math.max(1, Math.floor(tokens.length / 8)); i < n; i++) tokens.push(DOC_STRAY[i % DOC_STRAY.length]);
+  if (doc) for (let i = 0, n = Math.max(1, Math.floor(tokens.length / 8)); i < n; i++) tokens.push(doc[i % doc.length]);
   return tokens;
 }
 /** A text of 5 to 60 of `tokens` drawn by `rand`, characters outside ASCII put in at a rate of its own. */
@@ -334,16 +338,24 @@ const { initGrammars, loadGrammarsForLanguages, detectLanguage, getParser } = aw
 const kernel = await import(pathToFileURL(dist('extraction/kernel/index.js')).href);
 const { EXTRACTORS } = await import(pathToFileURL(dist('extraction/languages/index.js')).href);
 const { appendCppMacroMethods } = await import(pathToFileURL(dist('extraction/languages/cpp-macro-methods.js')).href);
-const { sfcMarkupElements, isJavaScriptBlock, sfcScriptLanguage } = await import(pathToFileURL(dist('extraction/sfc-script.js')).href);
+const { sfcMarkupElements, isJavaScriptBlock, sfcScriptLanguage, SFC_SCRIPT_ELEMENT } = await import(pathToFileURL(dist('extraction/sfc-script.js')).href);
 
 await initGrammars();
 // `cfml`: the tag-based CFML grammar the CFML extractor walks itself (not a
 // kernel language), so a tag-based file's parts reach the kernel at all.
 await loadGrammarsForLanguages([...KERNEL_LANGS, 'cfml', ...DOC_EXTS.values()]);
 
-/** The parts of a Svelte document as the reference reads them: its JavaScript `<script>` elements, by language. */
+/**
+ * The parts of a document as the reference reads them, by language: a Svelte
+ * document's JavaScript `<script>` elements; a Vue document's `<script>`
+ * blocks with a body (SFC_SCRIPT_ELEMENT, no JavaScript test), tsx apart.
+ */
 function documentParts(lang, source) {
-  const parts = { typescript: 0, javascript: 0 };
+  const parts = { typescript: 0, tsx: 0, javascript: 0 };
+  if (lang === 'vue') {
+    for (const m of source.matchAll(new RegExp(SFC_SCRIPT_ELEMENT))) if (m.groups?.content !== undefined) parts[sfcScriptLanguage(m[1] ?? '', 'vue')]++;
+    return parts;
+  }
   if (lang !== 'svelte') return parts;
   for (const e of sfcMarkupElements(source, 'svelte')) {
     if (e.tag !== 'script' || e.content === undefined || !isJavaScriptBlock(e.attrs)) continue;
@@ -355,7 +367,7 @@ function documentParts(lang, source) {
 const documentStats = new Map();
 function docStats(lang) {
   let s = documentStats.get(lang);
-  if (!s) documentStats.set(lang, (s = { read: 0, deferred: 0, byClass: new Map(), parts: { typescript: 0, javascript: 0 }, notRouted: 0 }));
+  if (!s) documentStats.set(lang, (s = { read: 0, deferred: 0, byClass: new Map(), parts: { typescript: 0, tsx: 0, javascript: 0 }, notRouted: 0 }));
   return s;
 }
 
@@ -537,9 +549,10 @@ for (const { file, lang: extLang, root } of files) {
   const rand = damage > 0 ? generatorFor(seedPath) : null;
   const srand = scramble > 0 ? generatorFor(`scramble:${seedPath}`) : null;
   const isDoc = DOC_EXTS.has(path.extname(file).toLowerCase());
-  const tokens = scramble > 0 ? tokensOf(written, isDoc) : null;
+  const docStray = isDoc && DOC_STRAY.get(DOC_EXTS.get(path.extname(file).toLowerCase()));
+  const tokens = scramble > 0 ? tokensOf(written, docStray) : null;
   for (let variant = 0; variant <= damage + scramble; variant++) {
-  const source = variant === 0 ? written : variant <= damage ? damageText(written, rand, isDoc) : scrambleText(tokens, srand);
+  const source = variant === 0 ? written : variant <= damage ? damageText(written, rand, docStray) : scrambleText(tokens, srand);
   const label = variant === 0 ? rel : variant <= damage ? `${rel}#${variant}` : `${rel}#s${variant - damage}`;
   currentLabel = label;
   if (progressFile) fs.writeFileSync(progressFile, label);
@@ -597,6 +610,7 @@ for (const { file, lang: extLang, root } of files) {
     stats.read++;
     const parts = documentParts(lang, source);
     stats.parts.typescript += parts.typescript;
+    stats.parts.tsx += parts.tsx;
     stats.parts.javascript += parts.javascript;
   } else if (cfml) {
     // The engine's path (see cfmlCalls), compared whole: a part the kernel
@@ -739,7 +753,7 @@ for (const [format, s] of documentStats) {
   console.log(
     `documents ${format}: ${s.read} read, ${s.deferred} deferred${classes ? ` (${classes})` : ''}` +
       `${s.notRouted ? `, ${s.notRouted} never reached the kernel` : ''}` +
-      ` | parts of the documents read: typescript ${s.parts.typescript}, javascript ${s.parts.javascript}` +
+      ` | parts of the documents read: typescript ${s.parts.typescript}, ${s.parts.tsx ? `tsx ${s.parts.tsx}, ` : ''}javascript ${s.parts.javascript}` +
       ` | documents a part deferred: ${[...s.byClass.entries()].filter(([c]) => c.startsWith('part-')).reduce((n, [, k]) => n + k, 0)}`
   );
 }
