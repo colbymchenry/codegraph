@@ -2592,6 +2592,7 @@ export class TreeSitterExtractor {
     // annotations on free functions).
     this.extractDecoratorsFor(node, funcNode.id);
 
+    this.visitPythonDefinitionDefaults(node);
     // Push to stack and visit body
     this.nodeStack.push(funcNode.id);
     const body = this.extractor.resolveBody?.(node, this.extractor.bodyField)
@@ -2688,6 +2689,28 @@ export class TreeSitterExtractor {
     const owner = fn.type === 'public_field_definition' || fn.type === 'field_definition' ? body.parent : fn;
     const params = owner ? getChildByField(owner, 'parameters') : null;
     if (params) this.visitPatternDefaults(params);
+  }
+
+  /** Python evaluates defaults once in the scope that executes the def. */
+  private visitPythonDefinitionDefaults(fn: SyntaxNode): void {
+    if (this.language !== 'python') return;
+    const params = getChildByField(fn, 'parameters');
+    if (!params) return;
+    for (const param of params.namedChildren) {
+      if (!param || (param.type !== 'default_parameter' && param.type !== 'typed_default_parameter')) continue;
+      const value = getChildByField(param, 'value');
+      if (!value) continue;
+      // The general body walker descends into deferred expressions. Until it can
+      // distinguish their evaluation scopes, leave these defaults unlinked.
+      const pending: SyntaxNode[] = [value];
+      let deferred = false;
+      while (pending.length > 0) {
+        const part = pending.pop()!;
+        if (part.type === 'lambda' || part.type === 'generator_expression') { deferred = true; break; }
+        for (const child of part.namedChildren) if (child) pending.push(child);
+      }
+      if (!deferred) this.visitFunctionBody(value, '');
+    }
   }
 
   /** The defaults in a parameter list or a destructuring pattern, in source order. */
@@ -3141,6 +3164,7 @@ export class TreeSitterExtractor {
     // Extract decorators (`@Get('/list') list() {}`).
     this.extractDecoratorsFor(node, methodNode.id);
 
+    this.visitPythonDefinitionDefaults(node);
     // Push to stack and visit body
     this.nodeStack.push(methodNode.id);
     const body = this.extractor.resolveBody?.(node, this.extractor.bodyField)

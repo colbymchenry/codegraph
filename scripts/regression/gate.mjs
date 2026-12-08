@@ -81,6 +81,18 @@ const ENGINE_TAG = 'v1.6.5';
  */
 const REAL_FILES = [
   {
+    project: 'real/typer-default-tutorial',
+    why: '#3686: a real Typer argument declared in a parameter default',
+    url: 'https://raw.githubusercontent.com/fastapi/typer/ee53314c1a832640a440b857f74d3f886ca521d5/docs_src/arguments/default/tutorial001_non_an.py',
+    sha256: '6dde7f9c3cfd8cb110a3428f6121ef8f051b8ceec3a3163eee359c6cc187df61',
+  },
+  {
+    project: 'real/typer-help-tutorial',
+    why: '#3686: parameter calls in real Typer command definitions',
+    url: 'https://raw.githubusercontent.com/fastapi/typer/ee53314c1a832640a440b857f74d3f886ca521d5/docs_src/commands/help/tutorial001.py',
+    sha256: 'c63b491aff1f2ca98a93306f37d45a3acc90986cb51251a634e5936d4b0939cf',
+  },
+  {
     project: 'real/echarts-min',
     why: '#3501: minified bundles that hung the pass that links events to listeners',
     tarball: 'https://registry.npmjs.org/echarts/-/echarts-4.0.4.tgz',
