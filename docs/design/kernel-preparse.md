@@ -219,6 +219,129 @@ Design Blazor, the Blazor samples, eShop, eShopOnWeb, Radzen Blazor, a server re
   221, NUnit 956 against 959, StackExchange.Redis 1,660 against 1,662): the hook is a small share
   of a file's extraction for these languages.
 
+## Kotlin
+
+`preParseKotlin(source)` is four functions in a fixed order, each on the last one's output:
+`rewriteNewerKotlinSyntax(joinKotlinSplitConstructors(blankKotlinQualifiedReceivers(
+blankKotlinFunInterface(source))))` (`languages/kotlin.ts`). Each tests its own first condition on
+the text it is given (`includes('interface')`, `includes('.(')`, `includes('constructor')`, and inside
+the last `includes(' if')`, `includes('..<')`, `includes('?.()')`), so the order is part of the
+contract: blanking a qualifier (`A.iff.(`) can make a ` if` the text as written does not hold, and
+the guard rewrite then runs. The port, `codegraph-kernel/src/preparse/kotlin.rs`, keeps one function
+per reference function and one per rewrite of the last (`rewrite_kotlin_when_guards`,
+`rewrite_kotlin_open_ranges`, `rewrite_kotlin_nullable_receivers`), runs them in the reference's
+order, and has each find all its matches on the text it was given before writing any, as `replace`
+with the `g` flag does, into one buffer copied from the text the first time a function has
+something to write. Nothing is read from the text as written. Every rewrite keeps the length in
+units; the grammar vendored since #3410 reads each of these forms itself, and the rewrites stay
+because extraction with them is the reference's.
+
+**Two readings, one code.** Each function is written once over a unit type that is either a UTF-16
+code unit or a byte of an all-ASCII text, where each byte is the text's code unit, the same value at
+the same offset. Nearly every Kotlin file is all ASCII and is read as its bytes, with no conversion
+to units and back; any other text is read as its units. The two readings are the same functions on
+the same values, and every test compares them: `debugPreParseStep('kotlin_units', text)` is the
+whole hook read as units whatever the text, checked against the reference beside `debugPreParse`
+in the parity tests, the random texts and the hook sweep. A needle (`includes`) is looked for
+sixteen places at a time, by its first and last unit at once, so a needle whose first unit is common
+(` if`, `.(`) costs little more than one scan.
+
+**The cheap test** is wider than the hook's own first tests, never narrower: the bytes hold one of
+`interface`, `.(`, `constructor`, ` if`, `..<` (`?.()` holds `.(`). When none is there no function
+changes the text: the first three test the text as written, and `rewriteNewerKotlinSyntax` is given
+it unchanged. A rewrite writes spaces and one `,`, and the only needle with a space, ` if`, can be
+made only by the qualifier blank, which needs a `.(`.
+
+**The patterns**, and how the engine matches each (every table below was produced by running the
+pattern in Node, and is pinned in the Rust tests and `__tests__/kernel-preparse-parity.test.ts`):
+
+- `blankKotlinFunInterface`, `/^([ \t]*(?:(?:public|private|internal|protected|expect|actual)[ \t]+)*)fun([ \t]+interface\b)/gm`:
+  from each place `^` holds (the start, and after `\n`, `\r`, U+2028, U+2029; not after U+0085 or a
+  no-break space), one forward reading. Every run is followed by a unit outside its class, no
+  modifier is a prefix of another, and giving back a modifier would need `fun` where a modifier is
+  spelled, so nothing is ever given back. `fun` becomes three spaces.
+- `QUALIFIED_RECEIVER`, `/\b(?:[A-Za-z_]\w*(?:<[^<>()\n]*>)?\.)+(?=[A-Za-z_]\w*(?:<[^<>()\n]*>)?\.\()/g`:
+  one segment (`Name.` or `Name<…>.`) matches in one way or not at all (the type arguments are tried
+  first and, left out, need a `.` where their `<` stands). The greedy `+` takes every segment of the
+  chain and gives them back until the lookahead (a segment followed by `(`) holds, which can only be
+  one segment from the end: the match is all but the last segment, when there are two or more and a
+  `(` follows the chain (`A.B.C.()` blanks `A.B.`, `a.B<C>.D.()` blanks `a.B<C>.`, `A<B.C>.D.()`
+  blanks `A<B.C>.`, `x.y.z.(1)` blanks `x.y.`, `A.()` nothing). `\b` before a letter is "no word unit
+  before it", so a start can be a later segment or a name inside type arguments (`A.B<x.y.(` blanks
+  `x.`, where `A.` fails). After a failed start every start before the chain's end fails too, so the
+  scan goes on from there; this keeps a long chain that ends in no `(` linear, where the engine
+  retries every segment of it. `x.1y.z.()` blanks nothing (a segment cannot start with a digit, and
+  `y` has a word unit before it).
+- `SPLIT_PRIMARY_CONSTRUCTOR`: from a `class` with no word unit before it, one forward reading but for
+  the optional type parameters, which are tried and then left out. Their runs `[^<>{}]*` stop at the
+  first of `<>{}` and only one level of nesting is allowed (`class A<T<U<V>>>` is no match); a run
+  of whole `//` lines is kept to its end (giving back a line would put the modifiers at its `//`);
+  `[^)]*` in an annotation runs to the first `)`, across lines (`@a(())` fails: its first `)` is
+  followed by `)`, no space); `constructor` needs no `\b` after it, the lookahead `\s*\(` decides
+  (`constructorX(` fails), and `\s` crosses lines. The modifiers and annotations become spaces. Two
+  memos keep a text of many `class` words linear: where each `)` stands, and the last run of comment
+  lines read (a `class` inside a comment run starts a reading whose comment lines end where the
+  outer one's did).
+- `WHEN_GUARD`, `/^([ \t]*!?(?:is|in)[ \t]+(?:(?!->)[^\n])*?[\w>?)\]'"])([ \t]+)if(?=[ \t(])/gm`:
+  the head is read in one way, and the lazy body then tries the condition's last unit at each place
+  from the body's start, nearest first, as long as no unit before it is a `\n` or starts a `->`: the
+  match is the first place followed by spaces or tabs, `if` and one of space, tab or `(`, so the
+  FIRST `if` that can end the condition (`is X if a if b ->` ends at `X`), never one after a `->`
+  (`is X -> if (` is a branch whose body is an `if`). `[^\n]` runs over a lone CR, so in a file whose
+  lines end in CR alone a guard's condition can run over several of them, and a later line start
+  inside it is not tried. The gap's first unit becomes `,` and the rest of the gap and `if` spaces.
+  Whether a place ends a guard depends on the place alone, and the body starts of later line starts
+  only grow, so each stretch is read once.
+- `..<` becomes `.. ` everywhere, strings and comments included; `NULLABLE_RECEIVER_FN`,
+  `/([\w>])\?\.\(\)(?=\s*->)/g`, makes `T?.() ->` `T.( ) ->` (`\s` is JavaScript's: a no-break space
+  before `->` holds, U+0085 does not).
+
+No rewrite can write half of a surrogate pair: `fun`, the gap and `if`, `<`, `?.()` are ASCII, and a
+blanked qualifier or constructor group starts and ends with an ASCII unit, so a pair inside it is
+blanked whole. A Rust test pins it with a pair beside and inside every construct.
+
+### Results (Kotlin)
+
+Measured on macOS, on okio, kotlinx.coroutines, ktor, nowinandroid, wire and the Kotlin compiler's
+test data (`compiler/testData`, compared file by file and never indexed whole).
+
+- **The hook alone, real files** (as written): 36,234 Kotlin files (okio 327, kotlinx.coroutines
+  1,082, ktor 2,653, nowinandroid 350, wire 614, the compiler's test data 31,208), 805 changed by the
+  hook (`blankKotlinFunInterface` 493, `blankKotlinQualifiedReceivers` 94,
+  `joinKotlinSplitConstructors` 25, `rewriteNewerKotlinSyntax` 196; of the projects, ktor's 108 the
+  most). 0 differences, in either reading; none missed by the cheap test, none deferred.
+- **Damaged and scrambled**: three damaged copies and four scrambled texts of each project file,
+  seeds 1 and 2 (80,416 texts), and one of each of the compiler's test files, seeds 1 and 2
+  (187,248): 267,664 texts, 0 differences.
+- **Random-token texts** from the hook's vocabulary (every pattern's shape whole, every JavaScript
+  space and line terminator, a CR before line ends, characters outside the BMP; about half all
+  ASCII), two seeds of 100,000: 0 differences in the hook, in each of the four functions and the three
+  rewrites alone (on the text each gets in the composition and on the text as generated), in the
+  units reading, and in the cheap test; the route against the reference on the 103,056 texts the
+  kernel read, 0 differences. One random text of 1,115 units ran past the 3-second parse budget in
+  both parsers, the hook's output as much as the reference's (the grammar's error recovery, not the
+  hook). Eight faults planted one at a time in the port (a unit missing from a
+  class, a stopper, a modifier, a boundary, a line end, a lookahead's spaces) were each found by
+  20,000 of these texts; two of them only once the vocabulary held the shapes they change (a lone
+  brace in type parameters, type arguments across a line end).
+- **The hoisted call against the applied one**: buffers equal, or the same error, on every real,
+  damaged, scrambled and random text above.
+- **Extraction**, the route against `CODEGRAPH_KERNEL=0`, full objects in order: 0 differences on
+  every file of the five projects and the test data; damaged and scrambled (seed 1) 0 differences
+  but one scrambled text of kotlinx.coroutines that the hook does not touch, outside ASCII, whose
+  native tree is clean and whose wasm tree has an error, the same on the build before this change
+  (the parsers' known disagreement). The graphs of ktor, kotlinx.coroutines and wire, and of the 26
+  error-tree repositories and the test fixtures, are the same as before, both parsers; every
+  language's sweep reads as before, deferral for deferral.
+- **Speed** (medians of 7, the hook inside the kernel against the TypeScript hook): ktor 18.5
+  against 56.7 ms, kotlinx.coroutines 5.7 against 19.1 ms, wire 6.2 against 17.4 ms. Generated files
+  of 0.3, 1.2 and 3.9 MB grow with the size in every shape: untouched 0.13 / 0.5 / 1.6 against 0.6 /
+  2.5 / 7.9 ms; thousands of guarded `when` branches 0.24 / 0.96 / 3.2 against 0.9 / 4.3 / 16.0 ms;
+  thousands of qualified receivers on a line 0.49 / 1.7 / 5.5 against 2.6 / 10.2 / 38.0 ms; a file
+  that passes the first tests and changes nothing 0.54 / 2.2 / 7.3 against 1.1 / 4.5 / 15.4 ms.
+  Whole-project extraction through the engine, against the build before this change: ktor 1,701
+  against 1,743 ms, kotlinx.coroutines 574 against 591, wire 744 against 764.
+
 ## A recipe for one more language's hook
 
 1. **Read the reference whole**: the hook and every function it calls, and every place
@@ -261,3 +384,13 @@ Design Blazor, the Blazor samples, eShop, eShopOnWeb, Radzen Blazor, a server re
    mostly defer under policy `Ascii`; keep half of the random texts all ASCII so the extraction is
    compared too. A TSX text of a few dozen units can keep the parser busy past any budget (both
    parsers; a grammar's, not a hook's), so give random sweeps a short parse budget.
+7. **Traps met in Kotlin's port**: `apply`'s shared tail computes TypeScript's re-export verdict for
+   every language but C#, so a language that reads nothing as written returns from its own arm
+   before it (Kotlin's does), or pays a scan with TypeScript's function for a flag its walker never
+   reads. A function's first test is part of it: the pattern alone matches `is X\tif\tb`, the
+   function does not (no ` if`), so a table taken from the pattern alone is not the function's;
+   take the expectations from the function, and the pattern's own table only where its test holds.
+   A rewrite with no exported function (`WHEN_GUARD`, `NULLABLE_RECEIVER_FN`) is compared alone
+   through a copy of its pattern in the test, and a test holds the copy to the reference's source
+   text and the copies' composition to the reference function. The parity test file loads the
+   grammars of the languages it names in `beforeAll`: add yours.
