@@ -11036,10 +11036,11 @@ export function extractFromSource(
 
   let result: ExtractionResult;
 
-  // Use custom extractor for Svelte
+  // A Svelte component: read whole by the native kernel where it routes (a
+  // document, kernel/index.ts), and by the SvelteExtractor otherwise, the
+  // reference and the fallback when the kernel defers.
   if (detectedLanguage === 'svelte') {
-    const extractor = new SvelteExtractor(filePath, source);
-    result = extractor.extract();
+    result = tryKernelExtract(filePath, source, 'svelte') ?? new SvelteExtractor(filePath, source).extract();
   } else if (detectedLanguage === 'vue') {
     // Use custom extractor for Vue
     const extractor = new VueExtractor(filePath, source);

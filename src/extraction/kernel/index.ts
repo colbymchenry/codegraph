@@ -12,6 +12,25 @@
  * vscode, control repo unchanged; see the migration plan §4a). Override with
  *   CODEGRAPH_KERNEL_LANGS=<langs|all>  (replaces the default set), or
  *   CODEGRAPH_KERNEL=0                  (kill switch, everything → wasm).
+ *
+ * Documents (docs/design/kernel-documents.md): a file of a template format is
+ * a document, read whole by the kernel (`codegraph-kernel/src/doc/`,
+ * `extractDocument`) by its KIND and the file's language, two things: the
+ * kind names the format's reader (`svelte`), the language is what the result
+ * is decoded with. A Svelte component is kind `svelte` in a `svelte` file;
+ * a Delphi form would be kind `dfm` in a `pascal` file, and a `.cfs` file
+ * kind `cfml` in a `cfscript` file (documentKindOf). Routing is by the
+ * file's language like any language (`svelte`, in DEFAULT_ROUTED; named in
+ * CODEGRAPH_KERNEL_LANGS the same way; off with the kill switch).
+ * `extractFromSource` asks tryKernelExtract first and runs the format's
+ * TypeScript extractor on null, the reference and the fallback. The kernel
+ * reads a document's embedded scripts (its parts) itself, inside the one
+ * call, so a part never reaches the slots below, which key on (path, text,
+ * language). A part whose walker defers or runs past the budget defers the
+ * whole document (`defer:`), never `timeout:`, so the reference reads it
+ * with its own budget per part. The loader lists the kinds a binary reads
+ * apart from its languages (`contractInfo().documents`): an older binary
+ * lists none, and every template file stays with the TypeScript extractor.
  */
 
 import * as path from 'path';
@@ -19,7 +38,8 @@ import type { ExtractionResult, Language } from '../../types';
 import { commonJsRequireRefs } from '../commonjs-requires';
 import { indexParseBudgetMs, parseTimeoutResult } from '../parse-budget';
 import { EXTRACTORS } from '../languages';
-import { getKernel, kernelSupports } from './loader';
+import { isGrammarLoaded } from '../grammars';
+import { getKernel, kernelSupports, kernelReadsDocument, type KernelBuffers, type KernelModule } from './loader';
 import { decodeExtractBuffers } from './decode';
 import { pushAll } from '../../utils';
 import {
@@ -28,7 +48,7 @@ import {
   NONE as LAYOUT_NONE,
 } from './layout';
 
-export { getKernel, kernelSupports, resetKernelForTests } from './loader';
+export { getKernel, kernelSupports, kernelReadsDocument, resetKernelForTests } from './loader';
 export { decodeExtractBuffers } from './decode';
 
 /**
@@ -342,7 +362,53 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // 1.63x, cfwheels 1.83x, farcrycore 1.25x.
   'cfscript',
   'cfquery',
+  // Documents (docs/design/kernel-documents.md): a template format read
+  // whole by the kernel, its embedded scripts through the same walkers.
+  // Svelte (2026-12-07) is at parity in emission order with the TypeScript
+  // extractor on real projects, damaged and scrambled texts; a component the
+  // kernel cannot be sure of (a script whose tree has an error and a
+  // character outside ASCII, a script TypeScript's or JavaScript's preParse
+  // hook may change) defers and the TypeScript extractor reads it.
+  'svelte',
 ]);
+
+/**
+ * The document kind of a language every file of which is a document (a
+ * template format the kernel reads whole, `extractDocument`). A kind is not a
+ * language: a format read in files of a grammar language by their extension
+ * (a Delphi form in `pascal`, Objective-C++ in `objc`, a `.cfs` file in
+ * `cfscript`) gets its kind from {@link documentKindOf} by the path, next to
+ * the check that keeps it off the language's walker today (isDelphiForm).
+ */
+const DOCUMENT_KINDS: Partial<Record<Language, string>> = {
+  svelte: 'svelte',
+};
+
+/** The document kind the kernel reads `filePath` of `language` as, or undefined for a language's file. */
+function documentKindOf(_filePath: string, language: Language): string | undefined {
+  return DOCUMENT_KINDS[language];
+}
+
+/**
+ * The grammars a document kind's parts are read with. The reference reads a
+ * part with `new TreeSitterExtractor`, which reports a grammar that did not
+ * load as the part's error; the kernel has every grammar compiled in, so it
+ * reads a document only when the reference could read each part.
+ */
+const DOCUMENT_PART_GRAMMARS: Record<string, readonly Language[]> = {
+  svelte: ['typescript', 'javascript'],
+};
+
+/** Whether the kernel reads documents of `kind` now: in the binary, and the reference's grammars for its parts loaded. */
+function documentReadable(kind: string): boolean {
+  return kernelReadsDocument(kind) && (DOCUMENT_PART_GRAMMARS[kind] ?? []).every((part) => isGrammarLoaded(part));
+}
+
+/** The document kind `filePath` is routed to the kernel as, or undefined (a language's file, or not routed). */
+function documentRoute(filePath: string, language: Language): string | undefined {
+  const kind = documentKindOf(filePath, language);
+  return kind !== undefined && isRouted(language) && documentReadable(kind) ? kind : undefined;
+}
 
 /**
  * Per-language TS post-pass over the decoded result — the escape hatch for
@@ -443,9 +509,33 @@ function isRouted(language: Language): boolean {
     .includes(language);
 }
 
-/** True when `language` would be extracted by the kernel right now. */
+/**
+ * True when `language` would be extracted by the kernel right now: routed,
+ * and a grammar language in the loaded binary's `languages`, or a language
+ * whose files are documents of a kind in its `documents` (Svelte).
+ */
 export function kernelRoutes(language: Language): boolean {
-  return isRouted(language) && kernelSupports(language);
+  if (!isRouted(language)) return false;
+  if (kernelSupports(language)) return true;
+  const kind = DOCUMENT_KINDS[language];
+  return kind !== undefined && documentReadable(kind);
+}
+
+/**
+ * Run the kernel on one file: a document by its kind (`extractDocument`),
+ * any other file by its language (`extractFile`).
+ */
+function kernelExtract(
+  kernel: KernelModule,
+  filePath: string,
+  source: string,
+  pre: string,
+  language: Language,
+  budgetMs: number
+): KernelBuffers {
+  const kind = documentRoute(filePath, language);
+  if (kind !== undefined) return kernel.extractDocument!(filePath, pre, kind, language, budgetMs);
+  return kernel.extractFile(filePath, pre, language, budgetMs, signatureSourceFor(source, pre, language));
 }
 
 /** Warned-once registry so a broken language logs a single line, not one per file. */
@@ -512,7 +602,9 @@ export interface KernelRawResult {
  * registered post() pass (post passes operate on decoded results, so those
  * languages keep the decoded path), and for a file whose re-exports keep their
  * statements as written (keepsReExportsAsWritten), which the decoded path
- * restores.
+ * restores. A document (a Svelte component) takes it as a language does: the
+ * store worker decodes its rows with the file's language, as tryKernelExtract
+ * does, and nothing is read beside its tables.
  */
 export function tryKernelExtractRaw(
   filePath: string,
@@ -529,7 +621,7 @@ export function tryKernelExtractRaw(
   if (keepsReExportsAsWritten(source, pre, language)) return null;
   const budgetMs = indexParseBudgetMs(pre.length);
   try {
-    const buffers = kernel.extractFile(filePath, pre, language, budgetMs, signatureSourceFor(source, pre, language));
+    const buffers = kernelExtract(kernel, filePath, source, pre, language, budgetMs);
     const meta = buffers.meta;
     if (meta.readUInt8(LAYOUT_META.version) !== LAYOUT_ABI) {
       throw new Error(`kernel buffer ABI ${meta.readUInt8(0)} != expected ${LAYOUT_ABI}`);
@@ -619,7 +711,7 @@ export function tryKernelExtract(
   const pre = preParsedSource(filePath, source, language);
   const budgetMs = indexParseBudgetMs(pre.length);
   try {
-    const buffers = kernel.extractFile(filePath, pre, language, budgetMs, signatureSourceFor(source, pre, language));
+    const buffers = kernelExtract(kernel, filePath, source, pre, language, budgetMs);
     if (storesStandIn(source, pre, language, buffers.arena)) {
       deferSlot = { filePath, source, language, pre };
       return null;

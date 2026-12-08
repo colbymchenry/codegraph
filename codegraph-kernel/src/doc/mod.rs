@@ -1,0 +1,163 @@
+//! Documents: a file of a template format, read whole and returned as the
+//! format's TypeScript extractor returns it, in the same five buffers as a
+//! grammar language (docs/design/kernel-documents.md).
+//!
+//! A document is read by its KIND, which names an extractor (`svelte` is
+//! `svelte-extractor.ts`) that scans the file's own text and hands each
+//! embedded script to a language's walker as a part (`parts.rs`), folding
+//! the part's result back (`fold.rs`). The kind is not the file's language:
+//! `extract_document` takes both, the language being the tag the caller
+//! decodes the result with (a Svelte component is kind `svelte` in a `svelte`
+//! file; a Delphi form will be kind `dfm` in a `pascal` file, a `.cfs` file
+//! kind `cfml` in a `cfscript` file). `contract_info` lists the kinds apart
+//! from the languages, so a binary that reads none leaves every template file
+//! to the TypeScript extractor.
+//!
+//! A document the kernel cannot be sure to read as the reference does returns
+//! `defer:<class>: …`, and the TypeScript extractor reads the file. The
+//! classes (each counted by the parity sweep and pinned by a test):
+//!
+//! - `part-deferred`: a part's walker deferred (a tree with an error and a
+//!   character outside ASCII, under the language's `Ascii` policy);
+//! - `part-timeout`: a part's parse ran past the document's deadline;
+//! - `part-preparse`: the part's language's `preParse` hook might change it,
+//!   by the part's text or the document's path (until the hooks are ported,
+//!   `parts::pre_parse_hook`);
+//! - `part-errors`: a part's walker wrote an error the document cannot read
+//!   as values (no walker writes one today);
+//! - `scan-budget`: the markup scan passed its work budget (`sfc.rs`);
+//! - the stack guard's and the arena budget's own messages, for the whole
+//!   document, which runs under the same guards as a walker.
+//!
+//! A reference may carry any language id (`buffers::ref_language_code`), and
+//! a node a language other than the file's through its `extra_json`
+//! (`{"language":"cpp"}`), which decode applies after it stamps the file's.
+
+pub mod fold;
+pub mod parts;
+pub mod sfc;
+pub mod svelte;
+pub mod text;
+pub mod values;
+
+use crate::buffers::EmitOut;
+
+/// The document kinds this binary reads (`contract_info().documents`).
+pub const DOCUMENTS: [&str; 1] = ["svelte"];
+
+/// Read a document of kind `kind` in a file of language `language` whole.
+/// The caller (`extract_document`) runs it under the guards `extract_file`
+/// runs a walker under.
+pub fn extract(file_path: &str, content: &str, kind: &str, language: &str) -> Result<EmitOut, String> {
+    let t0 = std::time::Instant::now();
+    let values = match (kind, language) {
+        ("svelte", "svelte") => svelte::extract(file_path, content)?,
+        _ => return Err(format!("the kernel reads no document of kind {kind} in a {language} file")),
+    };
+    Ok(values::emit(&values, t0.elapsed().as_secs_f64() * 1000.0))
+}
+
+/// One part read alone, as `new TreeSitterExtractor(path, text, language)
+/// .extract()` returns it (the `debug_part` export).
+pub fn extract_part(file_path: &str, content: &str, language: &str) -> Result<EmitOut, String> {
+    let part = parts::read_part(file_path, content, language)?;
+    Ok(values::emit(&part.result, 0.0))
+}
+
+fn json_range(out: &mut String, t: &text::Text, range: Option<(usize, usize)>) {
+    match range {
+        Some((a, b)) => values::push_json_str(out, &t.string(a, b)),
+        None => out.push_str("null"),
+    }
+}
+
+/// The scanners of `sfc-script.ts` and the parts' hooks, one at a time, as
+/// JSON (the `debug_document` export): `op` names the reference function.
+pub fn debug(op: &str, content: &str, arg: &str) -> Result<String, String> {
+    let t = text::Text::new(content);
+    let host = || match arg {
+        "astro" => Ok(sfc::Host::Astro),
+        "svelte" => Ok(sfc::Host::Svelte),
+        other => Err(format!("no markup host {other}")),
+    };
+    let mut out = String::new();
+    match op {
+        "markupElements" | "elementLineRanges" => {
+            let elements = sfc::markup_elements(&t, host()?)?;
+            if op == "elementLineRanges" {
+                return Ok(ranges_json(&sfc::element_line_ranges(&t, &elements)));
+            }
+            out.push('[');
+            for (i, e) in elements.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"tag\":\"");
+                out.push_str(e.tag.name());
+                out.push_str(&format!("\",\"index\":{},\"attrs\":", e.index));
+                values::push_json_str(&mut out, &t.string(e.attrs.0, e.attrs.1));
+                if let Some((a, b)) = e.content {
+                    out.push_str(",\"content\":");
+                    values::push_json_str(&mut out, &t.string(a, b));
+                    out.push_str(&format!(",\"contentIndex\":{a}"));
+                }
+                out.push_str(&format!(",\"end\":{}}}", e.end));
+            }
+            out.push(']');
+        }
+        "scriptElements" | "scriptOrStyleElements" => {
+            let tags: &[sfc::Tag] = if op == "scriptElements" { &[sfc::Tag::Script] } else { &[sfc::Tag::Script, sfc::Tag::Style] };
+            out.push('[');
+            for (i, m) in sfc::element_matches(t.units(), tags).iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&format!("{{\"index\":{},\"match\":", m.index));
+                values::push_json_str(&mut out, &t.string(m.index, m.end));
+                out.push_str(&format!(",\"tag\":\"{}\",\"attrs\":", m.tag.name()));
+                json_range(&mut out, &t, m.attrs);
+                out.push_str(",\"content\":");
+                json_range(&mut out, &t, m.content);
+                out.push('}');
+            }
+            out.push(']');
+        }
+        "blockLineRanges" => return Ok(ranges_json(&sfc::block_line_ranges(&t))),
+        "isJavaScriptBlock" => return Ok(sfc::is_javascript_block(t.units()).to_string()),
+        "scriptLanguage" => {
+            let host = if arg == "vue" { sfc::ScriptHost::Vue } else { sfc::ScriptHost::Other };
+            return Ok(format!("\"{}\"", sfc::script_language(t.units(), host).name()));
+        }
+        "astroFrontmatterEnd" => return Ok(sfc::astro_frontmatter_end(&t).to_string()),
+        "basename" => {
+            values::push_json_str(&mut out, sfc::basename(content));
+        }
+        // `arg` is the part's language, then a newline and the document's path.
+        "preParseHook" => {
+            let (language, path) = arg.split_once('\n').unwrap_or((arg, ""));
+            match parts::pre_parse_hook(t.units(), language, path) {
+                Some(hook) => values::push_json_str(&mut out, hook),
+                None => out.push_str("null"),
+            }
+        }
+        "commonJsRequireRefs" => {
+            out.push('[');
+            for (i, r) in parts::common_js_require_refs("f", &t, arg).iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"referenceName\":");
+                values::push_json_str(&mut out, &r.name);
+                out.push_str(&format!(",\"line\":{},\"column\":{}}}", r.line, r.column));
+            }
+            out.push(']');
+        }
+        other => return Err(format!("no document scan {other}")),
+    }
+    Ok(out)
+}
+
+fn ranges_json(ranges: &[(usize, usize)]) -> String {
+    let items: Vec<String> = ranges.iter().map(|(a, b)| format!("[{a},{b}]")).collect();
+    format!("[{}]", items.join(","))
+}
