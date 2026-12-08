@@ -59,8 +59,8 @@ On the TypeScript side (`src/extraction/kernel/index.ts`):
 
 - `DOCUMENT_KINDS` maps a language to the kind its files are read as (`svelte → svelte`, `vue → vue`,
   `astro → astro`, `xml → mybatis`), and
-  `documentKindOf(filePath, language)` is where a kind that depends on the path (a `.dfm`) will be
-  decided.
+  `documentKindOf(filePath, language)` is where a kind that depends on the path is decided: a
+  `pascal` file whose extension, lowercased, is `.dfm` or `.fmx` is kind `dfm`.
 - A caller may name the kind instead (`tryKernelExtract`'s `documentKind`): a `.cfs` file is a CFML
   document in a `cfscript` file, and `cfscript` is also the language of a CFML file's parts, which
   the CFML extractor reads with the same path, text and language as the file (a bare script). The
@@ -68,7 +68,13 @@ On the TypeScript side (`src/extraction/kernel/index.ts`):
   is routed by the language whose files are all of that kind (`cfml`), and the one-slot memos
   (deferral, timeout) hold the kind, so a document that deferred never answers its own part.
 - A document is routed by its **language**, like any file: `svelte` and `vue` are in `DEFAULT_ROUTED`, can be
-  named in `CODEGRAPH_KERNEL_LANGS`, and `CODEGRAPH_KERNEL=0` turns it off with everything else.
+  named in `CODEGRAPH_KERNEL_LANGS`, and `CODEGRAPH_KERNEL=0` turns it off with everything else. A
+  Delphi form goes where `pascal` goes.
+- A document is read from its text as written: the language's `preParse` hook is never applied to
+  it (Pascal's would be, to a form, and the form's extractor reads the text it is given).
+- With a binary that does not read a document's kind, the kernel steps aside for the file on both
+  entry points, the parse worker's undecoded fast path included, so it reaches its format's
+  extractor and never its language's walker (a form with a binary built before forms).
 - `documentRoute` also asks that the binary reads the kind (`kernelReadsDocument`) and that the
   grammars the reference reads the parts with are loaded (`DOCUMENT_PART_GRAMMARS`). The reference
   reports a grammar that did not load as the part's error; the kernel has every grammar compiled in,
@@ -114,6 +120,10 @@ On the Svelte projects below, 75 of 6,963 documents deferred, all of them `part-
 `VARIANCE_HINT`. Porting the `preParse` hooks reads them too.
 On the MyBatis projects, none of 5,191 XML files deferred; `preview-surrogate` was met only in
 random and hand-built texts.
+
+A Delphi form has no parts and no scan that rescans a line, so it adds no class: a form defers
+only under the guards (the arena budget, pinned by a test with a form whose names and paths pass
+it).
 
 ## The text model
 
@@ -474,6 +484,57 @@ files):
   file's size in every shape. The reference's quadratic shapes (medians of 3, at 0.03, 0.1 and
   0.3 MB): `{%` with no `%}` after it 0 / 0 / 1 ms against 120 / 1,185 / 11,700 ms, `{% schema %}`
   with no end 0 / 0 / 1 ms against 8 / 63 / 550 ms.
+
+## Delphi forms results
+
+A Delphi form (`.dfm`, `.fmx`, the extension lowercased) is kind `dfm` in a `pascal` file, read by
+`doc/dfm.rs`, line for line `dfm-extractor.ts`. It has no parts and no grammar: the reader is the
+file node, the four line patterns (an `object`/`inherited`/`inline` line, an `On…` event line,
+an `end` line, and the start of a multi-line value, `= (` or `= <`), ported by hand on code units
+like Svelte's, and the stack of open components. The reference's quirks are kept, each pinned by
+the fixtures `torture.dfm` and `torture.fmx`:
+
+- a multi-line value ends at the first line whose last character, spaces trimmed, is its closer,
+  so a nested collection's `end>` ends the outer one and the item's `end` then closes the
+  component; a string line ending in `)` ends a `Strings = (` list early;
+- an `object` line that ends in `= (` is read as the start of a value, not as a component;
+- an event is a line of exactly `OnName = Handler`; anything after the handler but spaces makes it
+  no event;
+- the file node is named by the path's last `/` piece (a `\` is not a separator), or the whole
+  path when that piece is empty, and its id is the hashed id, not `file:<path>`;
+- a component left open keeps its start line as its end line, and an `end` with only the root
+  open is ignored.
+
+Pascal's `preParse` is never applied to a form, and with a binary that does not read `dfm` a form
+goes to `DfmExtractor` and never to the Pascal walker, on either entry point.
+
+Eleven Delphi projects (SynEdit, HeidiSQL, DWScript, DelphiMVCFramework, Double Commander,
+Graphics32, Horse, the JEDI Code Library, mORMot2, Skia4Delphi and Embarcadero's RAD Studio 12
+demos):
+
+- **Forms:** 1,259 (822 with CRLF, 4 with a BOM), all read by the kernel; 0 deferred, 0
+  differences from the reference, 0 kernel failures. The projects' Pascal sources beside them: 0
+  differences.
+- **Graphs:** ten of the projects indexed whole with the kernel and with `CODEGRAPH_KERNEL=0`
+  give the same graph as the build before this change (SynEdit with the error-tree set's other
+  projects and the test fixtures, 27 the same on both parsers).
+- **Damaged texts** (each form with one random edit, eight copies, two seeds): 20,144 texts, 0
+  differences, 0 failures, 0 deferred.
+- **Scrambled texts** (a form's own tokens, forty a form, two seeds): 100,720 texts, 0
+  differences, 0 failures, 0 deferred.
+- **Random texts** of form tokens (stray `object`/`end` lines, unclosed `(` and `<` values, CRLF,
+  tabs), six seeds of 60,000 over two vocabularies: 360,000 texts, 0 differences, 0 failures,
+  0 deferred; and 432 texts written by hand for line ends, a BOM, characters outside the BMP and
+  paths: 0 differences on a form path.
+- **Other files through the form entry:** 28,273 files of 34 projects in many languages and the
+  test fixtures, read as forms: 0 failures, 0 differences.
+- **Speed** (macOS, medians of 7, interleaved), generated forms at 0.3, 1.2 and 3.9 MB, the
+  kernel against the reference: very many components with events 6 / 14 / 52 ms against
+  8 / 15 / 49 ms; components nested deep 3 / 14 / 49 ms against 3 / 12 / 44 ms; one image held
+  in a long hex value 0 / 1 / 3 ms against 1 / 4 / 9 ms; one long line 0 / 1 / 2 ms against
+  2 / 6 / 19 ms. Both grow with the file's size in every shape. Where a form is mostly
+  components the time goes to the nodes, their ids and the result's decoding, which both arms
+  pay, and the kernel is no faster than the reference there.
 
 ## A recipe for the next format
 

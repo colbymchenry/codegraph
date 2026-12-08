@@ -2,7 +2,10 @@
  * Kernel↔reference parity for documents: template formats the native kernel
  * reads whole (docs/design/kernel-documents.md). Svelte first, then Vue, then CFML, then MyBatis
  * mapper XML (every `.xml` file, kind `mybatis`; one that is no mapper gives
- * its file node alone).
+ * its file node alone); then Delphi
+ * forms (kind `dfm` in a `pascal` file, by the path), whose section pins the
+ * form reader against DfmExtractor and the routing both ways: a form never
+ * reaches the Pascal walker, and a Pascal source never reaches the form reader.
  *
  * A document is read by the kernel's own scan of the markup, each embedded
  * script handed to the TypeScript/JavaScript walker as a part, and the part's
@@ -43,6 +46,7 @@ import { AstroExtractor } from '../src/extraction/astro-extractor';
 import { CfmlExtractor, isBareScriptCfml } from '../src/extraction/cfml-extractor';
 import { MyBatisExtractor } from '../src/extraction/mybatis-extractor';
 import { LiquidExtractor } from '../src/extraction/liquid-extractor';
+import { DfmExtractor } from '../src/extraction/dfm-extractor';
 import {
   sfcMarkupElements,
   sfcElementLineRanges,
@@ -597,16 +601,25 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Svelte', () => {
   describe('the entry', () => {
     it('takes a kind and a language: the contract lists kinds, and a kind it does not read is an error, not a deferral', () => {
       const info = kernel.contractInfo();
-      expect(info.documents).toEqual(['svelte', 'vue', 'astro', 'cfml', 'mybatis', 'liquid']);
+      expect(info.documents).toEqual(['svelte', 'vue', 'astro', 'cfml', 'mybatis', 'liquid', 'dfm']);
       expect(info.refLanguages).toEqual([...REF_LANGUAGE_IDS]);
-      expect(() => kernel.extractDocument!('a.dfm', 'object A: TA end', 'dfm', 'pascal', BUDGET_MS)).toThrow(/reads no document of kind dfm in a pascal file/);
+      // A Delphi form is read now (kind `dfm` in a `pascal` file); the same kind in another language is not.
+      expect(() => kernel.extractDocument!('a.dfm', 'object A: TA end', 'dfm', 'svelte', BUDGET_MS)).toThrow(/reads no document of kind dfm in a svelte file/);
+      for (const text of ['object A: TA end', '']) {
+        expectSame(
+          `a.dfm ${JSON.stringify(text)}`,
+          decodeExtractBuffers(kernel.extractDocument!('a.dfm', text, 'dfm', 'pascal', BUDGET_MS), 'a.dfm', 'pascal'),
+          new DfmExtractor('a.dfm', text).extract()
+        );
+      }
       expect(() => kernel.extractDocument!('a.svelte', '<p/>', 'svelte', 'vue', BUDGET_MS)).toThrow(/reads no document/);
       let message = '';
       try {
-        kernel.extractDocument!('a.dfm', '', 'dfm', 'pascal', BUDGET_MS);
+        kernel.extractDocument!('a.dfm', '', 'dfm', 'svelte', BUDGET_MS);
       } catch (err) {
         message = String(err);
       }
+      expect(message).toMatch(/reads no document of kind dfm in a svelte file/);
       expect(message).not.toMatch(/defer:/);
     });
   });
@@ -2469,6 +2482,298 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Liquid', () => {
 
     it('the entry reads kind liquid only in a liquid file', () => {
       expect(() => kernel.extractDocument!('a.liquid', text, 'liquid', 'svelte', BUDGET_MS)).toThrow(/reads no document of kind liquid in a svelte file/);
+    });
+  });
+});
+
+/**
+ * Delphi forms: kind `dfm` in a `pascal` file, decided by the path (`.dfm`,
+ * `.fmx`, the extension in any case). The kernel's form reader against
+ * DfmExtractor, full objects in emission order, on the decoded path, the
+ * worker's undecoded fast path and extractFromSource; a form never reaches
+ * the Pascal walker, and a Pascal source never reaches the form reader.
+ */
+const DFM_INLINE: Array<[string, string]> = [
+  ['empty file', ''],
+  ['one newline', '\n'],
+  ['one component', 'object Form1: TForm1\nend\n'],
+  ['events at the root and in components', 'OnTop = AtFileLevel\nobject F: TF\n  OnCreate = Go\n  object B: TB\n    OnClick = Click\n  end\nend\n'],
+  ['inherited and inline, an index after the type', 'inherited F: TF\n  inline Fr: TFr [2]\n  end\nend\n'],
+  ['spaces around the colon, and none', 'object A :TA\n  object B:TB\n  end\n  object C  :  TC\n  end\nend\n'],
+  ['tabs and trailing spaces', '\tobject A: TA \t\n\t\tOnClick\t=\tGo \t\n\tend\t\n'],
+  ['lines that are no component and no event', 'Object A: TA\nobjectA: TA\nobject A.B: TA\nobject A TA\nobject : TA\nonClick = Go\nOnClick = Go.There\nOnClick = Go There\nOnClick := Go\nOn = Go\nOnClick =\n'],
+  ['a multi-line property, each end', "object A: TA\n  S = (\n    'x)'\n    OnClick = Hidden\n    'y')\n  OnClick = Shown\n  I = <\n    item\n      OnClick = HiddenToo\n    end>\nend\n"],
+  ['a property that ends early', "object A: TA\n  S = (\n    (1 2)\n    OnClick = AfterEarlyEnd\n    'z')\nend\n"],
+  ['nested collections end at the first end>', 'object A: TA\n  C = <\n    item\n      S = <\n        item\n        end>\n      OnClick = AfterInnerEnd\n    end>\n  end\nend\n'],
+  ['a multi-line start on a component line', 'object A: TA = (\n  object B: TB\n)\nend\n'],
+  ['one-line collections and empty parentheses', 'object A: TA\n  C = <>\n  D = ()\n  E = ( )\n  OnClick = Go\nend\n'],
+  ['a binary property', 'object I: TImage\n  Picture.Data = {\n    0A0B0C0D656E640D0A\n    FFD8}\n  OnClick = Go\nend\n'],
+  ['more ends than objects', 'end\nobject A: TA\nend\nend\nend\n'],
+  ['unclosed components', 'object A: TA\n  object B: TB\n    OnClick = Go\n'],
+  ['an unclosed multi-line property', "object A: TA\n  S = (\n    'x'\nend\nobject B: TB\nend\n"],
+  ['end lines that are no end', 'object A: TA\n  endx\n  end;\n  end>\n  End\n  e nd\nend\n'],
+  ['lone CR line ends', 'object A: TA\r  OnClick = Go\rend\robject B: TB\n  OnClick = Go\r\nend'],
+  ['U+2028 and U+FEFF are spaces, U+0085 is not', 'object A: TA\n﻿OnClick = Go \n  OnClick = No\u0085\n\u0085end\n  S = ( \n  x) \nend﻿\n'],
+  ['characters outside the BMP', "object A: TA\n  Caption = '\u{1d4b3}\u{1f600}'\n  OnClick = Go\nend \u{1f600}\nend\n  \u{1d4b3}"],
+  ['a name outside ASCII ends the word', 'object Aé: TA\nobject B: Té\n  OnClick = Gé\nend\n'],
+  ['outside the BMP in the last line', 'object A: TA\nend\n\u{1d4b3}\u{1d4b3}'],
+  ['no newline at the end', 'object A: TA\nend'],
+];
+
+/** Form paths: the file is named by the last `/` piece, and the extension in any case makes a form. */
+const DFM_PATHS = ['src/Main.dfm', 'src\\Win\\Main.dfm', 'Upper.DFM', 'x.Fmx', '/abs/dir/y.fmx', 'dir/ü \u{1f600}.dfm', 'a.b.dfm', 'dir.dfm/x.fmx'];
+
+describe.skipIf(!kernelBuilt)('kernel document parity: Delphi forms', () => {
+  let kernel: KernelModule;
+
+  beforeAll(async () => {
+    await initGrammars();
+    await loadGrammarsForLanguages(['pascal']);
+  });
+
+  beforeEach(() => {
+    savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+    delete process.env.CODEGRAPH_KERNEL;
+    delete process.env.CODEGRAPH_KERNEL_LANGS;
+    resetKernelForTests();
+    kernel = getKernel()!;
+  });
+
+  afterEach(() => {
+    for (const k of ENV_KEYS) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+    resetKernelForTests();
+  });
+
+  /** The kernel reads the form (no deferral) and its result is DfmExtractor's: decoded, undecoded and through extractFromSource. */
+  function assertFormParity(filePath: string, source: string): ExtractionResult {
+    expect(() => kernel.extractDocument!(filePath, source, 'dfm', 'pascal', BUDGET_MS), `${filePath}: kernel read`).not.toThrow();
+    const viaKernel = tryKernelExtract(filePath, source, 'pascal');
+    expect(viaKernel, `kernel extraction failed for ${filePath}`).not.toBeNull();
+    const reference = new DfmExtractor(filePath, source).extract();
+    expectSame(filePath, viaKernel!, reference);
+
+    // The parse worker's undecoded fast path: decoded on the store worker with the file's language.
+    const raw = tryKernelExtractRaw(filePath, source, 'pascal');
+    expect(raw, `${filePath}: fast path`).not.toBeNull();
+    expectSame(`${filePath} (fast path)`, decodeExtractBuffers(raw!.buffers as Parameters<typeof decodeExtractBuffers>[0], filePath, 'pascal'), reference);
+    expect(raw!.errors).toEqual(reference.errors);
+    // The worker adds nothing read beside the tables for a form.
+    expect(commonJsRequireRefs(filePath, source, 'pascal')).toEqual([]);
+
+    const routed = extractFromSource(filePath, source, 'pascal');
+    process.env.CODEGRAPH_KERNEL = '0';
+    const unrouted = extractFromSource(filePath, source, 'pascal');
+    delete process.env.CODEGRAPH_KERNEL;
+    expectSame(`${filePath} (extractFromSource)`, routed, unrouted);
+    return viaKernel!;
+  }
+
+  /** The deferred form's result through extractFromSource is DfmExtractor's. */
+  function assertFormFallback(filePath: string, source: string): void {
+    expect(tryKernelExtract(filePath, source, 'pascal'), `${filePath} defers`).toBeNull();
+    const routed = extractFromSource(filePath, source, 'pascal');
+    expectSame(`${filePath} (fallback)`, routed, new DfmExtractor(filePath, source).extract());
+  }
+
+  describe('fixtures', () => {
+    for (const name of ['torture.dfm', 'torture.fmx']) {
+      it(`${name}: every branch, as written, CRLF and BOM`, () => {
+        const text = lf(fixture(name));
+        const result = assertFormParity(`src/forms/${name}`, text);
+        assertFormParity(`src/forms/crlf-${name}`, crlf(text));
+        assertFormParity(`src/forms/bom-${name}`, '﻿' + text);
+        expect(result.nodes.length).toBeGreaterThan(5);
+      });
+    }
+
+    it('torture.dfm: the quirks the reference has, pinned on the kernel', () => {
+      const filePath = 'src/forms/torture.dfm';
+      const text = lf(fixture('torture.dfm'));
+      const result = assertFormParity(filePath, text);
+      const names = result.unresolvedReferences.map((r) => r.referenceName);
+      const component = (name: string) => result.nodes.find((n) => n.kind === 'component' && n.name === name);
+      const from = (ref: string) => result.unresolvedReferences.find((r) => r.referenceName === ref)?.fromNodeId;
+      // What a multi-line property holds is skipped, to the first line that ends with its closer.
+      expect(names).not.toContain('InsideClick');
+      expect(component('Inside')).toBeUndefined();
+      expect(names).toContain('AfterEarlyEnd');
+      // A nested collection's first `end>` ends the outer one, and its item's `end` closes the frame.
+      expect(from('InNestedCollection')).toBe(component('fraSearch')!.id);
+      expect(from('SearchExit')).toBe(component('pnlTop')!.id);
+      // An event line must be exactly `OnX = Name`, at most spaces around.
+      expect(names).toContain('FormDestroy');
+      expect(names).toContain('TabbedHandler');
+      expect(names).toContain('NoSpaces');
+      expect(names).not.toContain('Form');
+      expect(names).not.toContain('lowerCaseIsNoEvent');
+      expect(names).not.toContain('Handler');
+      // A component line that also opens a multi-line property is the property's.
+      expect(component('Object1')).toBeUndefined();
+      expect(component('9lives')?.signature).toBe('T2');
+      expect(component('pnlTop')?.signature).toBe('TPanel');
+      // A component the file never closes keeps its own line as its end.
+      const unclosed = component('Unclosed')!;
+      expect([unclosed.startLine, unclosed.endLine]).toEqual([unclosed.startLine, unclosed.startLine]);
+      // An event at no component's depth is the file's; references carry no path and no language.
+      const file = result.nodes.find((n) => n.kind === 'file')!;
+      expect(file.name).toBe('torture.dfm');
+      expect(file.id).not.toBe(`file:${filePath}`);
+      expect(result.unresolvedReferences.every((r) => r.filePath === undefined && r.language === undefined && r.column === 0)).toBe(true);
+      expect(result.nodes.every((n) => n.language === 'pascal' && n.isExported === undefined)).toBe(true);
+    });
+  });
+
+  describe('inline texts', () => {
+    for (const [label, text] of DFM_INLINE) {
+      it(label, () => {
+        assertFormParity('src/forms/Inline.dfm', text);
+        assertFormParity('src/forms/InlineCrlf.fmx', crlf(text));
+        assertFormParity('src/forms/InlineBom.dfm', '﻿' + text);
+      });
+    }
+
+    it('paths name the file as the reference does', () => {
+      const text = 'object F: TF\n  OnClick = Go\nend\n';
+      for (const p of DFM_PATHS) assertFormParity(p, text);
+    });
+  });
+
+  describe('deferral classes', () => {
+    it('the guards: a form whose strings pass the arena budget', () => {
+      // A form adds no class of its own: it never parses, and every step is a
+      // pass over a line. It runs under the walkers' guards all the same: the
+      // arena budget (64 MiB and 32 bytes a byte of the text) holds a form
+      // whose long path is in every component's qualified name.
+      const filePath = `${'d'.repeat(30_000)}/Big.dfm`;
+      const text = 'object a: b\n'.repeat(2_600);
+      expect(() => kernel.extractDocument!(filePath, text, 'dfm', 'pascal', BUDGET_MS)).toThrow(/^defer: the walk passed its arena budget/);
+      assertFormFallback(filePath, text);
+    });
+  });
+
+  describe('routing', () => {
+    const form = 'object F: TF\n  OnClick = Go\nend\n';
+    const unit = 'unit Main;\ninterface\nprocedure Go;\nimplementation\nprocedure Go;\nbegin\nend;\nend.\n';
+
+    /** Run `f` with the kernel's two entry points counted: which paths reached the Pascal walker, which the form reader. */
+    function counted(f: () => void): { walker: string[]; forms: string[] } {
+      const seen = { walker: [] as string[], forms: [] as string[] };
+      const extractFile = kernel.extractFile;
+      const extractDocument = kernel.extractDocument!;
+      kernel.extractFile = (...args: Parameters<typeof extractFile>) => {
+        seen.walker.push(args[0]);
+        return extractFile.apply(kernel, args);
+      };
+      kernel.extractDocument = (...args: Parameters<typeof extractDocument>) => {
+        seen.forms.push(args[0]);
+        return extractDocument.apply(kernel, args);
+      };
+      try {
+        f();
+      } finally {
+        kernel.extractFile = extractFile;
+        kernel.extractDocument = extractDocument;
+      }
+      return seen;
+    }
+
+    it('forms are routed with Pascal by default, and the contract lists them as a document', () => {
+      expect(kernelRoutes('pascal')).toBe(true);
+      const info = kernel.contractInfo();
+      expect(info.documents).toContain('dfm');
+      expect(info.languages).not.toContain('dfm');
+      expect(tryKernelExtract('src/R.dfm', form, 'pascal')).not.toBeNull();
+    });
+
+    it('a form reaches the form reader and never the Pascal walker; a Pascal source the walker and never the form reader', () => {
+      const seen = counted(() => {
+        for (const p of ['src/R.dfm', 'src/R.FMX', 'src/R.Dfm']) {
+          expect(tryKernelExtract(p, form, 'pascal'), p).not.toBeNull();
+          expect(tryKernelExtractRaw(p, form, 'pascal'), p).not.toBeNull();
+          extractFromSource(p, form, 'pascal');
+        }
+        // No form by its path: a `.pas`, a `.dpr`, a name that is only `.dfm`, a form's
+        // extension inside the name.
+        for (const p of ['src/R.pas', 'src/R.dpr', 'src/.dfm', 'src/R.dfm.pas', 'src/R.dfmx']) {
+          expect(tryKernelExtract(p, unit, 'pascal'), p).not.toBeNull();
+          expect(tryKernelExtractRaw(p, unit, 'pascal'), p).not.toBeNull();
+        }
+      });
+      expect(seen.forms).toEqual(['src/R.dfm', 'src/R.dfm', 'src/R.dfm', 'src/R.FMX', 'src/R.FMX', 'src/R.FMX', 'src/R.Dfm', 'src/R.Dfm', 'src/R.Dfm']);
+      expect(seen.walker).toEqual(['src/R.pas', 'src/R.pas', 'src/R.dpr', 'src/R.dpr', 'src/.dfm', 'src/.dfm', 'src/R.dfm.pas', 'src/R.dfm.pas', 'src/R.dfmx', 'src/R.dfmx']);
+      // A file of another language with a form's extension is no form.
+      expect(tryKernelExtract('src/R.dfm', 'let a = 1;\n', 'typescript')).not.toBeNull();
+    });
+
+    it("a form is read from its text as written: Pascal's preParse is not applied", () => {
+      const attributed = 'object F: TF\n  OnClick = Go\nend\nprocedure P(const [ref] A: Integer);\n';
+      expect(EXTRACTORS.pascal!.preParse!(attributed, 'src/A.dfm')).not.toBe(attributed);
+      const texts: string[] = [];
+      const extractDocument = kernel.extractDocument!;
+      kernel.extractDocument = (...args: Parameters<typeof extractDocument>) => {
+        texts.push(args[1]);
+        return extractDocument.apply(kernel, args);
+      };
+      try {
+        expect(tryKernelExtract('src/A.dfm', attributed, 'pascal')).not.toBeNull();
+        expect(tryKernelExtractRaw('src/A.fmx', attributed, 'pascal')).not.toBeNull();
+      } finally {
+        kernel.extractDocument = extractDocument;
+      }
+      expect(texts).toEqual([attributed, attributed]);
+      assertFormParity('src/A.dfm', attributed);
+    });
+
+    it('the kill switch keeps DfmExtractor, alone and with CODEGRAPH_KERNEL_LANGS=all', () => {
+      process.env.CODEGRAPH_KERNEL = '0';
+      expect(kernelRoutes('pascal')).toBe(false);
+      expect(tryKernelExtract('src/R.dfm', form, 'pascal')).toBeNull();
+      expect(tryKernelExtractRaw('src/R.dfm', form, 'pascal')).toBeNull();
+      process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+      expect(kernelRoutes('pascal')).toBe(false);
+      expect(tryKernelExtract('src/R.dfm', form, 'pascal')).toBeNull();
+      expectSame('kill switch', extractFromSource('src/R.dfm', form, 'pascal'), new DfmExtractor('src/R.dfm', form).extract());
+    });
+
+    it('CODEGRAPH_KERNEL_LANGS routes forms with Pascal, by name', () => {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'pascal';
+      expect(tryKernelExtract('src/R.dfm', form, 'pascal')).not.toBeNull();
+      process.env.CODEGRAPH_KERNEL_LANGS = 'typescript,svelte';
+      expect(kernelRoutes('pascal')).toBe(false);
+      expect(tryKernelExtract('src/R.dfm', form, 'pascal')).toBeNull();
+      expect(tryKernelExtractRaw('src/R.dfm', form, 'pascal')).toBeNull();
+      expectSame('not routed', extractFromSource('src/R.dfm', form, 'pascal'), new DfmExtractor('src/R.dfm', form).extract());
+      process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+      expect(tryKernelExtract('src/R.dfm', form, 'pascal')).not.toBeNull();
+    });
+
+    it('a binary whose contract lists no forms keeps DfmExtractor, and the Pascal walker never reads a form', () => {
+      const mod = kernel as unknown as { contractInfo: () => Record<string, unknown> };
+      const original = mod.contractInfo;
+      try {
+        mod.contractInfo = () => {
+          const info = original.call(kernel);
+          info.documents = (info.documents as string[]).filter((kind) => kind !== 'dfm');
+          return info;
+        };
+        resetKernelForTests();
+        expect(getKernel()).not.toBeNull();
+        expect(kernelRoutes('pascal')).toBe(true);
+        const seen = counted(() => {
+          expect(tryKernelExtract('src/R.dfm', form, 'pascal')).toBeNull();
+          expect(tryKernelExtractRaw('src/R.fmx', form, 'pascal')).toBeNull();
+          expectSame('older contract', extractFromSource('src/R.dfm', form, 'pascal'), new DfmExtractor('src/R.dfm', form).extract());
+          expect(tryKernelExtract('src/R.pas', unit, 'pascal')).not.toBeNull();
+        });
+        expect(seen).toEqual({ walker: ['src/R.pas'], forms: [] });
+      } finally {
+        mod.contractInfo = original;
+        resetKernelForTests();
+      }
+      expect(tryKernelExtract('src/R.dfm', form, 'pascal')).not.toBeNull();
     });
   });
 });

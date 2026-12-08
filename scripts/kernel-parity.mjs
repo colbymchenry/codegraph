@@ -61,6 +61,9 @@
  * format's line reports the documents read and deferred, and the parts
  * (`<script>` blocks, by language) of the documents read; `--lang svelte`
  * names a format like a language, and the deferral guard counts documents.
+ * A Delphi form (`.dfm`, `.fmx`) is a document of kind `dfm` in a `pascal`
+ * file: `--lang pascal` sweeps the forms beside the Pascal sources, and the
+ * forms' line is `documents dfm` (they have no parts).
  * Damaged and scrambled documents draw from the format's own tokens as well
  * (`<script`, `{#`, `<!--`, quotes, backticks, a lone `<`, ...), so script
  * tags turn up inside strings, expressions and comments and nothing closes.
@@ -195,11 +198,13 @@ const DOC_STRAY = new Map([
   // Liquid's (a template's tags, and a Shopify theme JSON file's comments,
   // trailing commas, schema names and section types).
   ['liquid', ['{%', '%}', '{%-', '-%}', '{% liquid', '{% comment %}', '{% endcomment %}', '{% raw %}', '{% endraw %}', '{% schema %}', '{% endschema %}', "{% render 'a' %}", '{% include "b" %}', "{% section 'c' %}", "{% sections 'd' %}", '{% assign x = ', '{% capture y %}', "{% capture 'z'-%}", '{{', '}}', '{"name": "n"}', '{"name": {"en": "n"}}', '/*', '*/', '//', '"sections": {', '"type": "t"', ',}', '"']],
+  // A Delphi form's own delimiters: component and block lines, event bindings, multi-line property starts and ends, CR, tabs.
+  ['dfm', ['object ', 'inherited ', 'inline ', 'end', '\nend\n', ': T', 'OnClick = ', '= (', '= <', ')', '>', 'item', '\r', '\t', '  ', "Caption = 'x'", 'Strings = (', '0123456789ABCDEF0123456789ABCDEF']],
 ]);
 /** Document extensions and the file's language; the kind is the language's, a `.cfs` file's `cfml`. */
-const DOC_EXTS = new Map([['.svelte', 'svelte'], ['.vue', 'vue'], ['.astro', 'astro'], ['.cfc', 'cfml'], ['.cfm', 'cfml'], ['.cfs', 'cfscript'], ['.xml', 'xml'], ['.liquid', 'liquid']]);
-/** The kernel's document kind of a document file's language: a `.cfs` file's `cfml`, an `.xml` file's `mybatis`, any other language itself. */
-const DOC_KIND = new Map([['cfscript', 'cfml'], ['xml', 'mybatis']]);
+const DOC_EXTS = new Map([['.svelte', 'svelte'], ['.vue', 'vue'], ['.astro', 'astro'], ['.cfc', 'cfml'], ['.cfm', 'cfml'], ['.cfs', 'cfscript'], ['.xml', 'xml'], ['.liquid', 'liquid'], ['.dfm', 'pascal'], ['.fmx', 'pascal']]);
+/** The kernel's document kind of a document file's language: a `.cfs` file's `cfml`, an `.xml` file's `mybatis`, a `.dfm` or `.fmx` file's `dfm`, any other language itself. */
+const DOC_KIND = new Map([['cfscript', 'cfml'], ['xml', 'mybatis'], ['pascal', 'dfm']]);
 const docKind = (lang) => DOC_KIND.get(lang) ?? lang;
 /** A Shopify theme's JSON template or section group, a Liquid document when it is in a theme (isShopifyLiquidJson). */
 const THEME_JSON = /(^|[\\/])(templates|sections)[\\/].+\.json$/i;
@@ -314,7 +319,7 @@ const EXTS = new Map([
   // Objective-C: `.h` is content-detected (above); a `.mm` takes the engine's
   // own path (extractFromSource, the Objective-C++ split) on both arms.
   ['.m', 'objc'], ['.mm', 'objc'],
-  ['.pas', 'pascal'], ['.dpr', 'pascal'], ['.dpk', 'pascal'], ['.lpr', 'pascal'], // milestone 1 — never .dfm/.fmx (DfmExtractor's); a Pascal .inc rides the .inc detect below
+  ['.pas', 'pascal'], ['.dpr', 'pascal'], ['.dpk', 'pascal'], ['.lpr', 'pascal'], // milestone 1 — .dfm/.fmx are documents (DOC_EXTS); a Pascal .inc rides the .inc detect below
   ['.cbl', 'cobol'], ['.cob', 'cobol'], ['.cobol', 'cobol'], ['.cpy', 'cobol'], // Rust port M1 (`.CBL`/`.CPY` too: extname lowercased below)
   // CFML (`.cfc`, `.cfm`, `.cfs`) is a document: DOC_EXTS.
 ]);
@@ -403,6 +408,7 @@ function documentParts(lang, source, rel) {
   }
   if (docKind(lang) === 'mybatis') return {};
   if (docKind(lang) === 'liquid') return {};
+  if (docKind(lang) === 'dfm') return {};
   const parts = { typescript: 0, tsx: 0, javascript: 0 };
   if (lang === 'vue') {
     for (const m of source.matchAll(new RegExp(SFC_SCRIPT_ELEMENT))) if (m.groups?.content !== undefined) parts[sfcScriptLanguage(m[1] ?? '', 'vue')]++;

@@ -19,7 +19,7 @@
  * kind names the format's reader (`svelte`, `vue`), the language is what the
  * result is decoded with. A Svelte component is kind `svelte` in a `svelte`
  * file, a Vue component kind `vue` in a `vue` file;
- * a Delphi form would be kind `dfm` in a `pascal` file, and a `.cfs` file
+ * a Delphi form is kind `dfm` in a `pascal` file, and a `.cfs` file
  * kind `cfml` in a `cfscript` file (named by its caller, below). Routing is by the
  * file's language like any language (`svelte`, `vue`, in DEFAULT_ROUTED; named in
  * CODEGRAPH_KERNEL_LANGS the same way; off with the kill switch).
@@ -328,7 +328,9 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // platform measured is in docs/design/kernel-error-trees.md.
   // Signatures read the source as written: the route point passes it when
   // preParse changed the file (signatureSourceFor). A `.dfm`/`.fmx` form never
-  // reaches the walker (isDelphiForm).
+  // reaches the walker: it is a document of kind `dfm` (documentKindOf), read
+  // by the kernel's form reader where the binary has one and by DfmExtractor
+  // otherwise.
   'pascal',
   // COBOL: routed by default by the maintainer's decision (2026-12-02: the
   // native engine is the default, not the TypeScript one), now that the
@@ -426,6 +428,10 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // section type written with half of a surrogate pair) defers and the
   // TypeScript extractor reads it.
   'liquid',
+  // Delphi forms (2026-12-08): a `.dfm`/`.fmx` file is kind `dfm` in a
+  // `pascal` file, routed with `pascal` above, at parity in emission order
+  // with DfmExtractor on real projects, damaged and scrambled texts. A form
+  // has no parts and never defers but for the walkers' own guards.
 ]);
 
 /**
@@ -433,8 +439,7 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
  * template format the kernel reads whole, `extractDocument`). A kind is not a
  * language: a format read in files of a grammar language by their extension
  * (a Delphi form in `pascal`, Objective-C++ in `objc`) gets its kind from
- * {@link documentKindOf} by the path, next to
- * the check that keeps it off the language's walker today (isDelphiForm).
+ * {@link documentKindOf} by the path (a Delphi form by isDelphiForm, `dfm`).
  */
 const DOCUMENT_KINDS: Partial<Record<Language, string>> = {
   svelte: 'svelte',
@@ -448,7 +453,8 @@ const DOCUMENT_KINDS: Partial<Record<Language, string>> = {
 };
 
 /** The document kind the kernel reads `filePath` of `language` as, or undefined for a language's file. */
-function documentKindOf(_filePath: string, language: Language): string | undefined {
+function documentKindOf(filePath: string, language: Language): string | undefined {
+  if (isDelphiForm(filePath, language)) return 'dfm';
   return DOCUMENT_KINDS[language];
 }
 
@@ -467,6 +473,7 @@ const DOCUMENT_PART_GRAMMARS: Record<string, readonly Language[]> = {
   cfml: ['cfml', 'cfscript', 'cfquery'],
   mybatis: [],
   liquid: [],
+  dfm: [],
 };
 
 /** Whether the kernel reads documents of `kind` now: in the binary, and the reference's grammars for its parts loaded. */
@@ -515,6 +522,9 @@ const POST_PASSES: Partial<Record<Language, KernelPostPass>> = {
  * blanks (`.metal` attributes; `.cu`/`.cuh` + content-gated CUDA).
  */
 function preParsedSource(filePath: string, source: string, language: Language): string {
+  // A document is read from its text as written, as its format's extractor
+  // reads it: a Delphi form is no Pascal source for Pascal's preParse.
+  if (documentKindOf(filePath, language) !== undefined) return source;
   const pre = EXTRACTORS[language]?.preParse;
   return pre ? pre(source, filePath) : source;
 }
@@ -530,10 +540,12 @@ function signatureSourceFor(source: string, pre: string, language: Language): st
 }
 
 /**
- * A Delphi form (`.dfm`, `.fmx`) is language `pascal` but is no Pascal source:
- * extractFromSource hands it to DfmExtractor before any grammar is asked. The
- * parse worker's undecoded fast path is tried first, so it must step aside
- * for one too, or the Pascal walker would parse the form.
+ * A Delphi form (`.dfm`, `.fmx`, the extension lowercased, as
+ * extractFromSource tests it) is language `pascal` but is no Pascal source: it
+ * is a document of kind `dfm` (documentKindOf), which the kernel reads with
+ * its form reader, and DfmExtractor where the kernel does not. The Pascal
+ * walker never reads one: with a binary that reads no `dfm` the kernel steps
+ * aside for it (unreadDocument), on the parse worker's undecoded fast path too.
  */
 function isDelphiForm(filePath: string, language: Language): boolean {
   if (language !== 'pascal') return false;
@@ -578,6 +590,16 @@ function restoreReExportSignatures(result: ExtractionResult, source: string): vo
     const end = lineStarts[node.endLine - 1]! + node.endColumn;
     node.signature = source.slice(start, end).trim();
   }
+}
+
+/**
+ * A file of a document kind the loaded binary does not read (a Delphi form
+ * and a binary built before forms): the kernel steps aside, so the file goes
+ * to its format's extractor and never to its language's walker.
+ */
+function unreadDocument(filePath: string, language: Language): boolean {
+  const kind = documentKindOf(filePath, language);
+  return kind !== undefined && !documentReadable(kind);
 }
 
 function isRouted(language: Language): boolean {
@@ -690,16 +712,16 @@ export interface KernelRawResult {
  * registered post() pass (post passes operate on decoded results, so those
  * languages keep the decoded path), and for a file whose re-exports keep their
  * statements as written (keepsReExportsAsWritten), which the decoded path
- * restores. A document (a Svelte component) takes it as a language does: the
- * store worker decodes its rows with the file's language, as tryKernelExtract
- * does, and nothing is read beside its tables.
+ * restores. A document (a Svelte component, a Delphi form) takes it as a
+ * language does: the store worker decodes its rows with the file's language,
+ * as tryKernelExtract does, and nothing is read beside its tables.
  */
 export function tryKernelExtractRaw(
   filePath: string,
   source: string,
   language: Language
 ): KernelRawResult | null {
-  if (!kernelRoutes(language) || POST_PASSES[language] || isDelphiForm(filePath, language)) return null;
+  if (!kernelRoutes(language) || POST_PASSES[language] || unreadDocument(filePath, language)) return null;
   if (!source.isWellFormed()) return null; // a lone surrogate half: the reference's (see tryKernelExtract)
   const kernel = getKernel();
   if (!kernel) return null;
@@ -799,7 +821,7 @@ export function tryKernelExtract(
   // as that kind when it routes; without one, the language decides.
   documentKind?: string
 ): ExtractionResult | null {
-  if (documentKind !== undefined ? !namedDocumentRoutes(documentKind) : !kernelRoutes(language) || isDelphiForm(filePath, language)) return null;
+  if (documentKind !== undefined ? !namedDocumentRoutes(documentKind) : !kernelRoutes(language) || unreadDocument(filePath, language)) return null;
   const kind = documentKind ?? documentKindOf(filePath, language);
   if (!source.isWellFormed()) return null;
   const kernel = getKernel();

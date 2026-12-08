@@ -8,7 +8,7 @@
 //! the part's result back (`fold.rs`). The kind is not the file's language:
 //! `extract_document` takes both, the language being the tag the caller
 //! decodes the result with (a Svelte component is kind `svelte` in a `svelte`
-//! file; a Delphi form will be kind `dfm` in a `pascal` file, a `.cfs` file
+//! file; a Delphi form is kind `dfm` in a `pascal` file, a `.cfs` file
 //! kind `cfml` in a `cfscript` file). `contract_info` lists the kinds apart
 //! from the languages, so a binary that reads none leaves every template file
 //! to the TypeScript extractor.
@@ -39,6 +39,7 @@
 
 pub mod astro;
 pub mod cfml;
+pub mod dfm;
 pub mod fold;
 pub mod liquid;
 pub mod liquid_json;
@@ -55,7 +56,7 @@ pub mod vue_template;
 use crate::buffers::EmitOut;
 
 /// The document kinds this binary reads (`contract_info().documents`).
-pub const DOCUMENTS: [&str; 6] = ["svelte", "vue", "astro", "cfml", "mybatis", "liquid"];
+pub const DOCUMENTS: [&str; 7] = ["svelte", "vue", "astro", "cfml", "mybatis", "liquid", "dfm"];
 
 /// Read a document of kind `kind` in a file of language `language` whole.
 /// The caller (`extract_document`) runs it under the guards `extract_file`
@@ -70,6 +71,7 @@ pub fn extract(file_path: &str, content: &str, kind: &str, language: &str) -> Re
         ("cfml", "cfml") | ("cfml", "cfscript") => cfml::extract(file_path, content)?,
         ("mybatis", "xml") => mybatis::extract(file_path, content)?,
         ("liquid", "liquid") => liquid::extract(file_path, content)?,
+        ("dfm", "pascal") => dfm::extract(file_path, content)?,
         _ => return Err(format!("the kernel reads no document of kind {kind} in a {language} file")),
     };
     Ok(values::emit(&values, t0.elapsed().as_secs_f64() * 1000.0))
