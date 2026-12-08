@@ -17,7 +17,9 @@
  * path instead of mis-decoding.
  */
 
-export const KERNEL_ABI_VERSION = 2;
+import type { Language } from '../../types';
+
+export const KERNEL_ABI_VERSION = 3;
 
 /** Sentinel for "absent" in u32 slots and string-ref offsets. */
 export const NONE = 0xffffffff;
@@ -78,6 +80,7 @@ export const REF = {
   fromIdx: 0, // u32 (NONE → fromIdStr)
   kind: 4, // u8 — EDGE_KINDS index, or FUNCTION_REF_CODE
   flags: 5, // u8 — REF_FLAGS bits (v2)
+  language: 6, // u8 — REF_LANGUAGES index (v3; 0 = none)
   line: 8, // u32
   column: 12, // u32
   referenceName: 16, // str
@@ -96,6 +99,35 @@ export const FUNCTION_REF_CODE = 200;
  * parameter, which is byte-identical.
  */
 export const REF_FLAG_FILE_PATH = 1;
+
+/**
+ * Ref-row language byte (v3): the `language` a reference carries. A walker's
+ * references carry none (0), as the wasm extractors' do. A document's carry
+ * the file's own language (1, the decode call's `language`: a Svelte
+ * component's template calls and its folded script references are
+ * `svelte`), or another language id (a Razor file's `<script>` references
+ * are `javascript` or `typescript`, an Objective-C++ file's `cpp` or
+ * `objc`): byte {@link REF_LANGUAGE_IDS_FROM} + i is
+ * {@link REF_LANGUAGE_IDS}[i]. Apart from {@link REF_FLAG_FILE_PATH}: a
+ * reference may carry either alone.
+ */
+export const REF_LANGUAGE_FILE = 1;
+/** The first ref-row language byte of {@link REF_LANGUAGE_IDS}. */
+export const REF_LANGUAGE_IDS_FROM = 2;
+/**
+ * The language ids a reference row can carry, by code. Mirror of
+ * `REF_LANGUAGE_IDS` in codegraph-kernel/src/buffers.rs: order is the wire
+ * contract, checked against `contractInfo().refLanguages`. Append only: it is
+ * every id of `LANGUAGES` (src/types.ts) as of ABI 3, and a language added
+ * there later is added here at the end (and in the kernel) before a reference
+ * carries it.
+ */
+export const REF_LANGUAGE_IDS = [
+  'typescript', 'javascript', 'tsx', 'jsx', 'arkts', 'python', 'go', 'rust', 'java', 'c', 'cpp', 'csharp', 'razor', 'php',
+  'ruby', 'swift', 'kotlin', 'dart', 'svelte', 'vue', 'astro', 'liquid', 'pascal', 'scala', 'lua', 'luau', 'objc', 'r',
+  'solidity', 'nix', 'yaml', 'twig', 'xml', 'properties', 'cfml', 'cfscript', 'cfquery', 'cobol', 'vbnet', 'erlang',
+  'terraform', 'unknown',
+] as const satisfies readonly Language[];
 
 /** Node bool-flag bit pairs: bit(2n) = present, bit(2n+1) = value. */
 export const FLAG = {

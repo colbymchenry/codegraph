@@ -8,7 +8,7 @@
 //! Any layout change bumps `KERNEL_ABI_VERSION` — the TS loader refuses a
 //! version it doesn't know and falls back to the wasm path.
 //!
-//! Layout (v1):
+//! Layout (v3: v2 gave the ref row its flags, v3 the language it carries):
 //!
 //! meta (36 bytes):
 //!   0   u8   KERNEL_ABI_VERSION
@@ -61,14 +61,20 @@
 //!            ruby/php visitNode hooks set `filePath: ctx.filePath` on their
 //!            mixin/trait `implements` refs — decode re-attaches the decode
 //!            call's own filePath, which is byte-identical)
-//!   6   [2]  pad
+//!   6   u8   language the ref carries (v3): 0 none, 1 the decode call's own
+//!            language, 2 + i the language `REF_LANGUAGE_IDS[i]` (any id: a
+//!            Razor `<script>`'s `typescript`, an Objective-C++ file's `cpp`).
+//!            Apart from bit 0 of byte 5: a reference may carry either alone.
+//!            A walker's references carry none; a document's carry the
+//!            file's own (Svelte) or another (`ref_language_code`)
+//!   7   u8   pad
 //!   8   u32  line (1-based)
 //!   12  u32  column (0-based)
 //!   16  str  referenceName
 //!   24  str  candidates (NUL-joined list)
 //!   32  str  fromNodeIdStr
 
-pub const KERNEL_ABI_VERSION: u8 = 2;
+pub const KERNEL_ABI_VERSION: u8 = 3;
 pub const NONE: u32 = 0xFFFF_FFFF;
 
 pub const META_SIZE: usize = 36;
@@ -125,6 +131,31 @@ pub const FUNCTION_REF_CODE: u8 = 200;
 
 /// Ref-row flag bit 0: the ref carries `filePath` = the extracted file.
 pub const REF_FLAG_FILE_PATH: u8 = 1;
+
+/// Ref-row byte 6 (v3): the `language` a reference carries. A walker's
+/// references carry none; a document's carry the file's own (the decode
+/// call's language) or another language id ([`ref_language_code`]).
+pub const REF_LANG_NONE: u8 = 0;
+pub const REF_LANG_FILE: u8 = 1;
+/// The first code of [`REF_LANGUAGE_IDS`]: code `REF_LANG_IDS_FROM + i` is `REF_LANGUAGE_IDS[i]`.
+pub const REF_LANG_IDS_FROM: u8 = 2;
+
+/// The language ids a reference row can carry, by code (from
+/// [`REF_LANG_IDS_FROM`]). Mirror of `REF_LANGUAGE_IDS` in
+/// src/extraction/kernel/layout.ts: order is the wire contract, checked by the
+/// loader against `contract_info().ref_languages`. Append only; every id of
+/// `LANGUAGES` in src/types.ts as of ABI 3.
+pub const REF_LANGUAGE_IDS: [&str; 42] = [
+    "typescript", "javascript", "tsx", "jsx", "arkts", "python", "go", "rust", "java", "c", "cpp", "csharp", "razor", "php",
+    "ruby", "swift", "kotlin", "dart", "svelte", "vue", "astro", "liquid", "pascal", "scala", "lua", "luau", "objc", "r",
+    "solidity", "nix", "yaml", "twig", "xml", "properties", "cfml", "cfscript", "cfquery", "cobol", "vbnet", "erlang",
+    "terraform", "unknown",
+];
+
+/// The ref-row language code of the language id `language`.
+pub fn ref_language_code(language: &str) -> Option<u8> {
+    REF_LANGUAGE_IDS.iter().position(|l| *l == language).map(|i| i as u8 + REF_LANG_IDS_FROM)
+}
 
 pub fn node_kind_index(kind: &str) -> Option<u8> {
     NODE_KINDS.iter().position(|k| *k == kind).map(|i| i as u8)
@@ -356,11 +387,17 @@ impl Tables {
     }
 
     pub fn push_ref_flagged(&mut self, r: &RefRow, flags: u8) {
+        self.push_ref_full(r, flags, REF_LANG_NONE);
+    }
+
+    /// A ref row with its flags and the language it carries (byte 6, v3).
+    pub fn push_ref_full(&mut self, r: &RefRow, flags: u8, language: u8) {
         let buf = &mut self.refs;
         buf.extend_from_slice(&r.from_idx.to_le_bytes());
         buf.push(r.kind);
         buf.push(flags);
-        buf.extend_from_slice(&[0u8; 2]); // pad
+        buf.push(language);
+        buf.push(0); // pad
         buf.extend_from_slice(&r.line.to_le_bytes());
         buf.extend_from_slice(&r.column.to_le_bytes());
         push_str_ref(buf, r.reference_name);
@@ -446,5 +483,25 @@ mod tests {
         assert_eq!(t.refs.len(), REF_ROW_SIZE);
         let meta = build_meta(&t, a.len(), NONE_STR, 0.0);
         assert_eq!(meta.len(), META_SIZE);
+    }
+
+    /// A reference row's language byte: 0 none, 1 the file's, then every id
+    /// of the table once, within a byte; the row keeps it apart from its flags.
+    #[test]
+    fn ref_language_codes() {
+        let ids: std::collections::HashSet<&str> = REF_LANGUAGE_IDS.iter().copied().collect();
+        assert_eq!(ids.len(), REF_LANGUAGE_IDS.len());
+        assert!(REF_LANGUAGE_IDS.len() + usize::from(REF_LANG_IDS_FROM) <= 256);
+        assert_eq!(ref_language_code("typescript"), Some(REF_LANG_IDS_FROM));
+        assert_eq!(ref_language_code("cpp"), Some(REF_LANG_IDS_FROM + 10));
+        assert_eq!(ref_language_code("no such language"), None);
+        let mut a = Arena::default();
+        let name = a.put("x");
+        let mut t = Tables::default();
+        let row = RefRow { from_idx: 0, kind: 1, line: 1, column: 0, reference_name: name, candidates: NONE_STR, from_id_str: NONE_STR };
+        t.push_ref_full(&row, 0, ref_language_code("objc").unwrap());
+        t.push_ref_full(&row, REF_FLAG_FILE_PATH, REF_LANG_NONE);
+        assert_eq!((t.refs[5], t.refs[6], t.refs[7]), (0, ref_language_code("objc").unwrap(), 0));
+        assert_eq!((t.refs[REF_ROW_SIZE + 5], t.refs[REF_ROW_SIZE + 6]), (REF_FLAG_FILE_PATH, 0));
     }
 }

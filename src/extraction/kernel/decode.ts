@@ -31,6 +31,9 @@ import {
   PROVENANCES,
   REF,
   REF_FLAG_FILE_PATH,
+  REF_LANGUAGE_FILE,
+  REF_LANGUAGE_IDS,
+  REF_LANGUAGE_IDS_FROM,
   REF_ROW_SIZE,
   VISIBILITIES,
 } from './layout';
@@ -118,6 +121,9 @@ export function decodeExtractBuffers(
     if (typeParameters !== undefined) node.typeParameters = typeParameters;
     const returnType = str(arena, row, NODE.returnType);
     if (returnType !== undefined) node.returnType = returnType;
+    // Applied last, so it wins over what is stamped above: a document's node
+    // whose language is not the file's (an Objective-C++ file's C++ symbols)
+    // carries `{"language":"cpp"}` here.
     const extraJson = str(arena, row, NODE.extraJson);
     if (extraJson !== undefined) Object.assign(node, JSON.parse(extraJson) as Partial<Node>);
     nodes[i] = node;
@@ -167,6 +173,16 @@ export function decodeExtractBuffers(
       column: row.readUInt32LE(REF.column),
     };
     if ((row.readUInt8(REF.flags) & REF_FLAG_FILE_PATH) !== 0) ref.filePath = filePath;
+    // A document's references carry a language too (v3): the file's own,
+    // or another language id (layout.ts REF_LANGUAGE_IDS). A walker's carry
+    // none (0).
+    const languageByte = row.readUInt8(REF.language);
+    if (languageByte === REF_LANGUAGE_FILE) ref.language = language;
+    else if (languageByte >= REF_LANGUAGE_IDS_FROM) {
+      const id = REF_LANGUAGE_IDS[languageByte - REF_LANGUAGE_IDS_FROM];
+      if (id === undefined) throw new Error(`kernel ref language byte ${languageByte} names no language`);
+      ref.language = id;
+    }
     const candidates = strList(arena, row, REF.candidates);
     if (candidates !== undefined) ref.candidates = candidates;
     unresolvedReferences[i] = ref;
