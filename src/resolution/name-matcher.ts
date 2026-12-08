@@ -16841,6 +16841,42 @@ function matchEnclosingScopeMember(
   }
 }
 
+/** The TS/JS languages whose `this.m()` the scope walk answers from the caller's own class. */
+const JS_EXPLICIT_THIS_LANGUAGES = new Set<string>(['typescript', 'tsx', 'javascript', 'jsx']);
+
+/**
+ * The members named like `ref` that the caller's own class declares in the
+ * caller's file, for a `this.m()` / `self.m()` written in a method of a class:
+ * what `matchEnclosingScopeMember` returns for it, and its overloads, when any
+ * of them survives the same filter as every other candidate. Empty for
+ * anything else (an owner that is no type, a constructor's name, a caller that
+ * is no method, another receiver, a call the line writes on `super`), which
+ * keeps the search over every namesake. Looked up by qualified name, so the
+ * candidates a call is judged against do not grow with how many classes
+ * declare the name (#3631; the lookup by name above still runs, and a project
+ * whose class expressions declare the name filters it per call); every view of
+ * the context hides the same nodes from this lookup as from the lookup by
+ * name, so these are among the name's nodes.
+ */
+function ownThisMembers(ref: UnresolvedRef, context: ResolutionContext): Node[] {
+  if (!JS_EXPLICIT_THIS_LANGUAGES.has(ref.language) || ref.referenceKind !== 'calls' || /[.:]/.test(ref.referenceName)) return [];
+  const caller = context.getNodeById?.(ref.fromNodeId);
+  if (caller?.kind !== 'method' || !caller.qualifiedName) return [];
+  const sep = caller.qualifiedName.lastIndexOf('::');
+  if (sep <= 0) return [];
+  const scope = caller.qualifiedName.slice(0, sep);
+  const name = ref.referenceName;
+  // `Owner::Owner` is a constructor, which the scope walk never answers with.
+  if (scope === name || scope.endsWith(`::${name}`)) return [];
+  if (!context.getNodesByQualifiedName(scope).some((n) => MEMBER_OWNER_KINDS.has(n.kind) && sameLanguageFamily(n.language, ref.language))) return [];
+  if (callReceiverKind(ref, context) !== 'self') return [];
+  // `this.m && super\n.m()`: the receiver read back from the line is the
+  // `this`, but the call is the `super` one, which the scope walk never takes.
+  if (isJsSuperCallSite(ref, context)) return [];
+  return context.getNodesByQualifiedName(`${scope}::${name}`)
+    .filter((n) => n.filePath === ref.filePath && n.name === name && n.kind !== 'import');
+}
+
 /**
  * Try to resolve a reference by exact name match
  */
@@ -16970,7 +17006,7 @@ export function matchByExactName(
   // `send` or `Map` once the tests' were gone, and take it.
   const rubyVisible = ref.language === 'ruby' ? rubyVisibleFrom(ref.filePath) : null;
   const rubyHidden = (n: Node): boolean => rubyVisible !== null && n.language === 'ruby' && !rubyVisible(n);
-  const filtered = sameName.filter((n) =>
+  const keep = (n: Node): boolean =>
     !(kotlinStdChain !== null && !isKotlinStdChainTarget(n, kotlinStdChain)) &&
     !(swiftShape && !isSwiftCallTarget(n, swiftShape, ref, context)) &&
     !(rustGoShape && !isRustGoCallTarget(n, rustGoShape)) &&
@@ -17088,8 +17124,13 @@ export function matchByExactName(
       !ESM_FAMILY.has(n.language) || !isSealedModule(n.filePath, context)) &&
     // A name the file binds itself (a parameter, a const) shadows every other
     // file's symbol of that name, so a bare call has no cross-file candidate.
-    !(bareJs && n.filePath !== ref.filePath && (locallyBoundJsName ??= isLocallyBoundJsName(ref.referenceName, ref.filePath, context)))
-  );
+    !(bareJs && n.filePath !== ref.filePath && (locallyBoundJsName ??= isLocallyBoundJsName(ref.referenceName, ref.filePath, context)));
+  // A `this.m()` in a method of a class that declares `m` in the caller's file
+  // reaches that `m` whatever else the project calls `m` (the scope walk below
+  // stops at the caller's own class): judge only those, not every namesake,
+  // which made N classes calling their own `init` cost N * N (#3631).
+  const own = bareJs ? [] : ownThisMembers(ref, context).filter(keep);
+  const filtered = own.length > 0 ? own : sameName.filter(keep);
   const ranked = bareJs ? jsDeclarationsInScope(filtered, ref, context)
     : dartBare ? nearestDartMembers(preferOwnDartLibrary(filtered, ref, context), ref, context)
     : dartTypeRef && dartPrefix === null ? preferOwnDartLibrary(filtered, ref, context)
