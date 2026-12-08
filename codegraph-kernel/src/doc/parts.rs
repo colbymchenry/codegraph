@@ -9,7 +9,9 @@
 //!
 //! - the language's `preParse` hook: not ported yet, so a part the hook might
 //!   change defers the document, by the hook's own cheap test or a wider one,
-//!   on the part's text and the document's path ([`pre_parse_hook`]);
+//!   on the part's text and the document's path ([`pre_parse_hook`]); C#'s
+//!   is ported, and a C# part is read from the text it writes
+//!   ([`blank_csharp_preprocessor_directives`]);
 //! - `commonJsRequireRefs`, ported with the comment stripper it reads through
 //!   ([`common_js_require_refs`]).
 //!
@@ -21,9 +23,7 @@ use super::text::{index_of, is_space, is_word, starts_with_ascii, trim, Occurren
 use super::values::{self, End, VError, VRef};
 use crate::buffers::edge_kind_index;
 
-/// The languages a part is read with today. csharp is the next format's
-/// (its walker exists; its hook and error writers are checked when a format
-/// first reads one). tsx (Vue's `lang="tsx"`) runs
+/// The languages a part is read with today. tsx (Vue's `lang="tsx"`) runs
 /// TypeScript's `preParse` (`EXTRACTORS.tsx` is the TypeScript extractor),
 /// tested by [`pre_parse_hook`] as TypeScript's, none of JavaScript's JSX
 /// hooks (`readAsWritten`, `standInStored`), and its walker's one error
@@ -31,11 +31,72 @@ use crate::buffers::edge_kind_index;
 /// cfscript and cfquery (a CFML file's parts, `cfml.rs`): no `preParse` hook,
 /// no CommonJS references, and their walker's one error writer is
 /// `tree::no_symbols_warning`, as TypeScript's and JavaScript's.
-pub const PART_LANGUAGES: [&str; 5] = ["typescript", "javascript", "tsx", "cfscript", "cfquery"];
+/// csharp is Razor's: its `preParse` hook is ported
+/// ([`blank_csharp_preprocessor_directives`]), and its walker writes one error,
+/// the warning for a tree with no symbol.
+pub const PART_LANGUAGES: [&str; 6] = ["typescript", "javascript", "tsx", "cfscript", "cfquery", "csharp"];
 
 /// A part as values: what the reference's `extract()` returns for it.
 pub struct Part {
     pub result: values::Result,
+}
+
+/// What a document does with its parts' errors: reads them as values (a
+/// Svelte component folds them in), or drops them (a Razor view keeps only a
+/// part's references, so an error it cannot read is no reason to defer).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PartErrors {
+    Read,
+    Drop,
+}
+
+/// `blankCsharpPreprocessorDirectives(source)` (languages/csharp.ts), C#'s
+/// `preParse`: `/^([ \t]*)#[ \t]*(if|elif|else|endif)\b[^\n]*/gm`, each match
+/// written back as its indent and a space for every other unit. `None` when
+/// the text has no `#` or no match (the text as it is).
+///
+/// With the `m` flag `^` holds at the start and after each of JavaScript's
+/// line terminators (`\n`, `\r`, U+2028, U+2029). A match starts at a `#`
+/// whose run of spaces and tabs before it begins at such a place: the indent
+/// is greedy and gives nothing back (`#` is not in its class), and inside the
+/// run no `^` holds. The keywords start differently but for `elif` and
+/// `else`, which part at their third letter, so at most one is spelled at a
+/// place and `\b` decides it (`#ifdef`, `#elseif` and `#endregion` are no
+/// match). `[^\n]*` runs to the line feed, a `\r` or U+2028 included, and the
+/// next match is looked for from there: a `#` it ran over is not tried.
+pub fn blank_csharp_preprocessor_directives(u: &[u16]) -> Option<Vec<u16>> {
+    let hashes = Occurrences::of(u, b"#");
+    let n = u.len();
+    let indent = |c: u16| c == b' ' as u16 || c == b'\t' as u16;
+    let terminator = |c: u16| matches!(c, 0x0A | 0x0D | 0x2028 | 0x2029);
+    let mut out: Option<Vec<u16>> = None;
+    let mut from = 0;
+    while let Some(h) = hashes.next(from) {
+        from = h + 1;
+        let mut p = h;
+        while p > 0 && indent(u[p - 1]) {
+            p -= 1;
+        }
+        if p > 0 && !terminator(u[p - 1]) {
+            continue;
+        }
+        let mut k = h + 1;
+        while k < n && indent(u[k]) {
+            k += 1;
+        }
+        let keyword = [&b"if"[..], &b"elif"[..], &b"else"[..], &b"endif"[..]].into_iter().find(|w| starts_with_ascii(u, k, w));
+        let Some(keyword) = keyword else { continue };
+        if !super::text::is_boundary(u, k + keyword.len()) {
+            continue;
+        }
+        let end = index_of(u, b"\n", k + keyword.len()).unwrap_or(n);
+        let blanked = out.get_or_insert_with(|| u.to_vec());
+        for x in &mut blanked[h..end] {
+            *x = b' ' as u16;
+        }
+        from = end;
+    }
+    out
 }
 
 /// The reason a part's language's `preParse` might change it, or `None`.
@@ -158,6 +219,13 @@ fn may_hold_jsx(u: &[u16]) -> bool {
 /// is the document's: a `defer:` (the document is the reference's) or a
 /// kernel failure.
 pub fn read_part(file_path: &str, text: &str, language: &str) -> Result<Part, String> {
+    read_part_with(file_path, text, language, PartErrors::Read)
+}
+
+/// [`read_part`], with what the document does with the part's errors: under
+/// [`PartErrors::Drop`] the part's errors are not read (and no error of one
+/// defers the document); the result carries none.
+pub fn read_part_with(file_path: &str, text: &str, language: &str, errors_mode: PartErrors) -> Result<Part, String> {
     let units = Text::new(text);
     if let Some(hook) = pre_parse_hook(units.units(), language, file_path) {
         return Err(format!("defer: part-preparse: a {language} part's preParse hook may change it ({hook})"));
@@ -165,8 +233,12 @@ pub fn read_part(file_path: &str, text: &str, language: &str) -> Result<Part, St
     if !PART_LANGUAGES.contains(&language) {
         return Err(format!("a document part has no walker for {language}"));
     }
+    // C#'s `preParse`, ported: the walker reads what the reference parses.
+    let hooked = if language == "csharp" { blank_csharp_preprocessor_directives(units.units()) } else { None };
+    let hooked = hooked.map(|u| String::from_utf16_lossy(&u));
     let out = match language {
         "cfscript" | "cfquery" => crate::cfscript::extract(file_path, text, language),
+        "csharp" => crate::csharp::extract(file_path, hooked.as_deref().unwrap_or(text)),
         _ => crate::tsjs::extract(file_path, text, language),
     };
     let out = match out {
@@ -181,12 +253,12 @@ pub fn read_part(file_path: &str, text: &str, language: &str) -> Result<Part, St
         Err(e) => return Err(e),
     };
     let (mut result, errors) = values::read(&out);
-    if let Some(json) = errors {
+    if let (Some(json), PartErrors::Read) = (errors, errors_mode) {
         result.errors = part_errors(&json, file_path, language)?;
     }
     // Read beside the tables, as `TreeSitterExtractor.extract` does, from the
-    // text it parsed (the part's own: no hook changed it).
-    if text.contains("require") {
+    // text it parsed (the part's own: no hook changed it). C# reads none.
+    if language != "csharp" && text.contains("require") {
         result.refs.extend(common_js_require_refs(file_path, &units, language));
     }
     Ok(Part { result })
@@ -416,6 +488,16 @@ mod tests {
 
     fn u(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn csharp_conditional_directives_are_blanked_at_a_line_start() {
+        let text = "#if DEBUG\nint a;\n  # endif x\n#ifdef\n#region R\nx #if\n\r#else\u{2028}#elif A\n#endregion";
+        let want = format!("{}\nint a;\n{}\n#ifdef\n#region R\nx #if\n\r{}\n#endregion", " ".repeat(9), " ".repeat(11), " ".repeat(13));
+        assert_eq!(String::from_utf16(&blank_csharp_preprocessor_directives(&u(text)).unwrap()).unwrap(), want);
+        assert_eq!(blank_csharp_preprocessor_directives(&u("#region R\n#pragma x")), None);
+        assert_eq!(blank_csharp_preprocessor_directives(&u("int a;")), None);
+        assert_eq!(String::from_utf16(&blank_csharp_preprocessor_directives(&u("\t#endif")).unwrap()).unwrap(), "\t      ");
     }
 
     #[test]

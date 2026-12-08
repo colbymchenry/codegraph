@@ -52,14 +52,14 @@
  * argument it was found under, `/`-separated, so a corpus gives the same
  * texts wherever it sits and on any platform.
  *
- * Documents (docs/design/kernel-documents.md): a template file (`.svelte`, `.vue`, `.astro`)
+ * Documents (docs/design/kernel-documents.md): a template file (`.svelte`, `.vue`, `.astro`, `.cshtml`, `.razor`)
  * is read whole by the kernel, its scripts as parts. Its kernel arm is
  * extractFromSource with the route on, its reference arm the same with
  * CODEGRAPH_KERNEL=0 (the format's TypeScript extractor, whose parts the wasm
  * walker reads). A document the kernel deferred is counted by reason (its
  * `defer:<class>`) and not compared: both arms would be the reference. Each
  * format's line reports the documents read and deferred, and the parts
- * (`<script>` blocks, by language) of the documents read; `--lang svelte`
+ * (`<script>` blocks, by language; a Razor view's C# blocks too) of the documents read; `--lang svelte`
  * names a format like a language, and the deferral guard counts documents.
  * A Delphi form (`.dfm`, `.fmx`) is a document of kind `dfm` in a `pascal`
  * file: `--lang pascal` sweeps the forms beside the Pascal sources, and the
@@ -174,6 +174,8 @@ const WIDE = ['\u00e9', '\u00df', '\u0416', '\u6f22', '\u{1f600}', '\u{1d518}', 
  * A document's own delimiters, by format, put in by a damaged copy as a
  * stray and mixed into a scrambled text's tokens: script and style tags,
  * template blocks, comments, quotes, a template literal's hole, a lone `<`.
+ * Razor's: directives, code blocks, comments, text and control blocks,
+ * expressions, scripts, components, quotes, C# comments and conditionals.
  */
 const DOC_STRAY = new Map([
   ['svelte', ['<script', '<script>', '</script>', '<script lang="ts">', '<script context="module">', '<style', '</style>', '{', '}', '{#', '{/', '{:', '{@html', '"', "'", '`', '<!--', '-->', '${', '<', '/>', '<Comp ', '{fn(', '$state(']],
@@ -200,9 +202,10 @@ const DOC_STRAY = new Map([
   ['liquid', ['{%', '%}', '{%-', '-%}', '{% liquid', '{% comment %}', '{% endcomment %}', '{% raw %}', '{% endraw %}', '{% schema %}', '{% endschema %}', "{% render 'a' %}", '{% include "b" %}', "{% section 'c' %}", "{% sections 'd' %}", '{% assign x = ', '{% capture y %}', "{% capture 'z'-%}", '{{', '}}', '{"name": "n"}', '{"name": {"en": "n"}}', '/*', '*/', '//', '"sections": {', '"type": "t"', ',}', '"']],
   // A Delphi form's own delimiters: component and block lines, event bindings, multi-line property starts and ends, CR, tabs.
   ['dfm', ['object ', 'inherited ', 'inline ', 'end', '\nend\n', ': T', 'OnClick = ', '= (', '= <', ')', '>', 'item', '\r', '\t', '  ', "Caption = 'x'", 'Strings = (', '0123456789ABCDEF0123456789ABCDEF']],
+  ['razor', ['@model ', '@inherits ', '@inject ', '@typeof(', '@code {', '@functions {', '@{', '}', '@*', '*@', '@:', '<text>', '</text>', '@if (', '@foreach (var x in y) {', 'else', '@(', '@Model.', '@await ', '@@', '<script>', '<script type="text/template">', '</script>', '<Grid TItem="A.B">', '<Router>', '"', "'", '@"', '//', '/*', '*/', '#if X', '#endif']],
 ]);
 /** Document extensions and the file's language; the kind is the language's, a `.cfs` file's `cfml`. */
-const DOC_EXTS = new Map([['.svelte', 'svelte'], ['.vue', 'vue'], ['.astro', 'astro'], ['.cfc', 'cfml'], ['.cfm', 'cfml'], ['.cfs', 'cfscript'], ['.xml', 'xml'], ['.liquid', 'liquid'], ['.dfm', 'pascal'], ['.fmx', 'pascal']]);
+const DOC_EXTS = new Map([['.svelte', 'svelte'], ['.vue', 'vue'], ['.astro', 'astro'], ['.cfc', 'cfml'], ['.cfm', 'cfml'], ['.cfs', 'cfscript'], ['.xml', 'xml'], ['.liquid', 'liquid'], ['.dfm', 'pascal'], ['.fmx', 'pascal'], ['.cshtml', 'razor'], ['.razor', 'razor']]);
 /** The kernel's document kind of a document file's language: a `.cfs` file's `cfml`, an `.xml` file's `mybatis`, a `.dfm` or `.fmx` file's `dfm`, any other language itself. */
 const DOC_KIND = new Map([['cfscript', 'cfml'], ['xml', 'mybatis'], ['pascal', 'dfm']]);
 const docKind = (lang) => DOC_KIND.get(lang) ?? lang;
@@ -381,6 +384,8 @@ const kernel = await import(pathToFileURL(dist('extraction/kernel/index.js')).hr
 const { EXTRACTORS } = await import(pathToFileURL(dist('extraction/languages/index.js')).href);
 const { appendCppMacroMethods } = await import(pathToFileURL(dist('extraction/languages/cpp-macro-methods.js')).href);
 const { sfcMarkupElements, isJavaScriptBlock, sfcScriptLanguage, SFC_SCRIPT_ELEMENT } = await import(pathToFileURL(dist('extraction/sfc-script.js')).href);
+const { RazorExtractor } = await import(pathToFileURL(dist('extraction/razor-extractor.js')).href);
+const { blankRazorComments } = await import(pathToFileURL(dist('extraction/razor-script.js')).href);
 
 await initGrammars();
 // `cfml`: the tag-based CFML grammar the CFML extractor walks itself (not a
@@ -394,6 +399,9 @@ await loadGrammarsForLanguages([...KERNEL_LANGS, 'cfml', ...DOC_EXTS.values()]);
  * A CFML document's: the cfscript and cfquery texts its extractor hands a
  * grammar, counted by reading it once more with the parts alone routed (the
  * counters of the kernel's entry point, cfmlCalls).
+ * A Razor view's: its `@code` / `@functions` / `@{` blocks that are not blank
+ * (C#) and its JavaScript `<script>` blocks, found in its text with the
+ * `@* *@` comments blanked.
  */
 function documentParts(lang, source, rel) {
   if (docKind(lang) === 'cfml') {
@@ -409,6 +417,17 @@ function documentParts(lang, source, rel) {
   if (docKind(lang) === 'mybatis') return {};
   if (docKind(lang) === 'liquid') return {};
   if (docKind(lang) === 'dfm') return {};
+  if (lang === 'razor') {
+    const parts = { csharp: 0, javascript: 0, typescript: 0 };
+    for (const b of new RazorExtractor('view.razor', source).extractCodeBlocks()) if (b.content.trim()) parts.csharp++;
+    const blanked = blankRazorComments(source);
+    for (const m of blanked.matchAll(new RegExp(SFC_SCRIPT_ELEMENT))) {
+      const attrs = m[1] ?? '';
+      if (!m.groups?.content?.trim() || !isJavaScriptBlock(attrs)) continue;
+      parts[sfcScriptLanguage(attrs, 'razor') === 'typescript' ? 'typescript' : 'javascript']++;
+    }
+    return parts;
+  }
   const parts = { typescript: 0, tsx: 0, javascript: 0 };
   if (lang === 'vue') {
     for (const m of source.matchAll(new RegExp(SFC_SCRIPT_ELEMENT))) if (m.groups?.content !== undefined) parts[sfcScriptLanguage(m[1] ?? '', 'vue')]++;

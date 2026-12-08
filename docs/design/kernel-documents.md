@@ -125,6 +125,22 @@ A Delphi form has no parts and no scan that rescans a line, so it adds no class:
 only under the guards (the arena budget, pinned by a test with a form whose names and paths pass
 it).
 
+For Razor (`.cshtml` views, `.razor` Blazor components) the kind and the language are both
+`razor` (`razor → razor` in `DOCUMENT_KINDS`, `razor` in `DEFAULT_ROUTED`, its parts read with
+C#, JavaScript and TypeScript). The classes read the same, with four things of its own:
+
+- C#'s `preParse` hook (`blankCsharpPreprocessorDirectives`) is ported in `parts.rs`: a C# part is
+  read from the text the hook writes and never defers by `part-preparse`.
+- A Razor view keeps only its parts' references, as the reference does: it reads no part's errors
+  and never defers by `part-errors`.
+- `scan-budget`: Razor's scans share one budget of the same size (`razor_script.rs`), the brace
+  matcher of its `@code` / `@functions` / `@{` blocks, which scans to the end of the text for each
+  brace that never closes, and the blanker of its scripts, which scans to the end of a script for
+  each bracket or string that never closes.
+- guards: a script whose Razor statements nest more than 64 deep defers with the stack guard's
+  words (the blanker recurses once a level; the reference recurses deeper and skips a block whose
+  recursion overflows).
+
 ## The text model
 
 The reference computes every offset, column and length in UTF-16 code units, and its patterns are
@@ -535,6 +551,46 @@ demos):
   2 / 6 / 19 ms. Both grow with the file's size in every shape. Where a form is mostly
   components the time goes to the nodes, their ids and the result's decoding, which both arms
   pay, and the kernel is no faster than the reference there.
+
+## Razor results
+
+Eight ASP.NET Core and Blazor projects (eShopOnWeb, radzen-blazor, ant-design-blazor, abp, a
+server repository's views, aspnetcore, eShop, blazor-samples) and roslyn's views and components:
+
+- **Documents:** 8,393, of which 8,372 read by the kernel and 21 deferred; 0 differences from the
+  reference, 0 kernel failures. Deferred: 19 `part-deferred` (a C# block with a parse error and a
+  character outside ASCII: 16 in ant-design-blazor, 3 in radzen-blazor; a Blazor `@code` block
+  that holds markup is a C# tree with an error) and 2 `part-preparse` (JavaScript's `mayHoldJsx`,
+  roslyn).
+- **Parts alone:** 6,728 blocks (6,513 C# code blocks, 215 JavaScript scripts; no project has a
+  TypeScript script, which the inline, hand-built and random texts cover), 6,707 read, 0
+  differences, the same 21 deferred.
+- **Graphs:** each project indexed with the kernel and with `CODEGRAPH_KERNEL=0` gives the same
+  graph as the build before this change (aspnetcore and roslyn compared file by file only; of the
+  server repository, whose whole dump is longer than a JavaScript string, the two projects that
+  hold its views).
+- **Damaged texts** (each document and three copies with one random edit, two seeds): 67,144
+  texts, 0 differences, 0 failures, 0 timeouts; 1,695 deferred (1,670 `part-deferred`, 25
+  `part-preparse`).
+- **Scrambled texts** (each document and eight texts of its own tokens and Razor's delimiters,
+  two seeds): 151,074 texts, 0 differences, 0 failures; 2,884 deferred (2,838 `part-deferred`, 46
+  `part-preparse`).
+- **Random texts** of Razor's own vocabulary (directives, code blocks, component tags, scripts
+  with Razor in them, comments, CRLF, BOM, characters outside the BMP), three seeds: 180,000
+  texts, 0 differences, 0 failures; 15,698 deferred (12,124 `part-deferred`, 3,574
+  `part-preparse`).
+- **Hand-built texts** (one for every doubt the reading of the reference left): 279 texts, 0
+  differences, 0 failures; 6 deferred `part-preparse`.
+- **Other formats through the Razor entry:** 11,529 files of 26 projects in other languages, the
+  test fixtures and a Svelte project, each read as a `.razor` and as a `.cshtml` file: 0
+  failures, 0 differences, 5 deferred.
+- **Speed** (macOS, medians of 7, interleaved), generated files at 0.3, 1.2 and 3.9 MB, the kernel
+  against the reference: markup with many expressions and component tags 4 / 10 / 36 ms against
+  4 / 13 / 41 ms; one large `@code` block 71 / 274 / 898 ms against 138 / 528 / 1,752 ms; one
+  large script with Razor in it 32 / 129 / 425 ms against 79 / 283 / 946 ms; very many small
+  `@{ }` blocks 81 / 312 / 1,004 ms against 459 / 5,512 / 53,252 ms. The kernel grows with the
+  file's size in every shape; the reference does not in the last (it counts a block's line from
+  the start of the file). Whole projects were not timed for this change.
 
 ## A recipe for the next format
 

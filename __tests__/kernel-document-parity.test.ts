@@ -27,6 +27,14 @@
  * to the cfscript walker as parts. Its reference is cfml-extractor.ts with
  * every part read by `new TreeSitterExtractor`, and the same checks apply.
  *
+ * A Razor view or Blazor component (`.cshtml`, `.razor`) is read the same
+ * way, as razor-extractor.ts reads it: its directives and component tags, each
+ * `@code` / `@functions` / `@{` block's C# as a part wrapped in a class, each
+ * `<script>`'s JavaScript or TypeScript as a part after its Razor is blanked
+ * (razor-script.ts), and only the parts' references kept. Its scanners are
+ * compared with the functions they port, its C# parts with `new
+ * TreeSitterExtractor` on the wrapped text (sweep: `--lang razor`).
+ *
  * The corpus sweep is scripts/kernel-parity.mjs (`--lang svelte`, `--lang vue`, `--lang cfml`). Skips when
  * no kernel binary is staged; CODEGRAPH_KERNEL_EXPECT=1 turns that into a
  * failure (kernel-scaffold.test.ts).
@@ -47,6 +55,8 @@ import { CfmlExtractor, isBareScriptCfml } from '../src/extraction/cfml-extracto
 import { MyBatisExtractor } from '../src/extraction/mybatis-extractor';
 import { LiquidExtractor } from '../src/extraction/liquid-extractor';
 import { DfmExtractor } from '../src/extraction/dfm-extractor';
+import { RazorExtractor } from '../src/extraction/razor-extractor';
+import { blankRazorComments, blankRazorInScript } from '../src/extraction/razor-script';
 import {
   sfcMarkupElements,
   sfcElementLineRanges,
@@ -601,7 +611,7 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Svelte', () => {
   describe('the entry', () => {
     it('takes a kind and a language: the contract lists kinds, and a kind it does not read is an error, not a deferral', () => {
       const info = kernel.contractInfo();
-      expect(info.documents).toEqual(['svelte', 'vue', 'astro', 'cfml', 'mybatis', 'liquid', 'dfm']);
+      expect(info.documents).toEqual(['svelte', 'vue', 'astro', 'cfml', 'mybatis', 'liquid', 'dfm', 'razor']);
       expect(info.refLanguages).toEqual([...REF_LANGUAGE_IDS]);
       // A Delphi form is read now (kind `dfm` in a `pascal` file); the same kind in another language is not.
       expect(() => kernel.extractDocument!('a.dfm', 'object A: TA end', 'dfm', 'svelte', BUDGET_MS)).toThrow(/reads no document of kind dfm in a svelte file/);
@@ -2774,6 +2784,437 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Delphi forms', () => {
         resetKernelForTests();
       }
       expect(tryKernelExtract('src/R.dfm', form, 'pascal')).not.toBeNull();
+    });
+  });
+});
+
+/**
+ * Razor inline texts: each shape the directives, the tags, the code blocks and
+ * the scripts meet. Every one is read by the kernel (none defers) and equals
+ * the reference, under a `.razor` path (tags read) and a `.cshtml` one.
+ */
+const RAZOR_INLINE: Array<[string, string]> = [
+  ['empty file', ''],
+  ['one newline', '\n'],
+  [
+    'directives',
+    '@page "/x"\n@model App.Models.IndexModel\n@inherits LayoutComponentBase<Shop.Item, int>\n@inject IFoo<Bar> Foo\n' +
+      '@inject  ILogger   Log\n@inject IFoo<A>x\n@inject IFoo <A>\n  \t@model Spaced\n@modelFoo\n@model 1Foo\nx @model NotAtStart\n' +
+      '@using System.Text\n<p>@typeof(Shared.MainLayout) @typeof(lower) @typeof( A.B ) @typeof(Open</p>\n',
+  ],
+  ['directives and @typeof on one line', '@model Foo @typeof(Bar) @typeof(Baz)\n@inherits Base<Foo<Bar>, Baz>\n'],
+  [
+    'component tags',
+    '<Grid TItem="Shop.CatalogItem" TValue = "int" Items="@items" xT="No" T="Yes" TKey="1" TX="Open>\n' +
+      '<Router AppAssembly="@typeof(App).Assembly"><Found Context="r"><RouteView /></Found></Router>\n' +
+      '<my-el></my-el> <Comp/> <Comp2\n attr="x">\n<A><B></B></A> <Unclosed\n<Microsoft.Ns.Thing /> <NavLink TItem="Skipped" />\n',
+  ],
+  ['a tag with no > ends the line', '<A x="1" <B> <C\n<D>\n'],
+  [
+    'code block',
+    '@code {\n    [Parameter] public Item Value { get; set; }\n    private readonly List<Order> orders = new();\n' +
+      '    protected override async Task OnInitializedAsync() { orders = await Service.LoadAsync(Value.Id); }\n}\n',
+  ],
+  [
+    'functions and @{ } blocks',
+    '@{\n    var x = Helper.Make("}");\n    // }\n    /* } */\n}\n@functions {\n    string F() => Util.Format(\'}\');\n}\n<p>@x</p>\n',
+  ],
+  ['empty blocks', '@code {}\n@{ }\n@functions {\n\n}\n'],
+  ['unclosed block', '@code {\n  void F() { G(); }\n'],
+  ['unclosed comment in a block', '@{ /* never closes }\n@code { void F() { G(); } }\n'],
+  ['nested @{', '@{ var a = 1; @{ var b = Make(); } }\n@{ var c = Other(); }\n'],
+  ['@codex and @code\\b', '@codex { Not(); }\n@code{ Yes(); }\n@code\t\n{ AlsoYes(); }\n@functions\n{ Fn(); }\n'],
+  ['escaped quotes in a block', '@{ var s = "a\\"}"; var c = \'\\\'\'; Make(s); }\n'],
+  ['#if in a code block', '@code {\n#if DEBUG\n    void Debug() { Log.Write(); }\n#else\n    void Release() { Ship.It(); }\n#endif\n  # if X\n  int y;\n  #endif\n}\n'],
+  ['a C# part with a parse error (ASCII)', '@code {\n  void F( { G(); \n}\n<p>after</p>\n'],
+  ['a C# part with no symbol', '@code { ) }\n@{ Foo.Bar(); }\n'],
+  ['script, JavaScript', '<script>\n  function save() { api.post(url); }\n  save();\n  helper(1);\n</script>\n'],
+  [
+    'script with Razor',
+    '<script>\n  var id = @Model.Id;\n  var name = "@Model.Name";\n  @if (Model.Show) {\n    show(id);\n  }\n' +
+      '  @foreach (var x in Model.Items) {\n    <text>add(@x.Id);</text>\n  }\n  init(@Json.Serialize(Model));\n  @: plain(1);\n</script>\n',
+  ],
+  ['script, TypeScript', '<script lang="ts">\n  const n: number = compute();\n  export function f(x: string): void { g(x); }\n</script>\n'],
+  [
+    'scripts that are not read',
+    '<script src="~/js/site.js"></script>\n<script type="text/template"><b>x()</b></script>\n<script type="text/html">y()</script>\n' +
+      '<script>\n</script>\n<script/>\n<script type="application/ld+json">{"a": 1}</script>\n',
+  ],
+  ['a script in a Razor comment', '@* <script>hidden();</script> *@\n<script>shown();</script>\n@* unclosed <script>also();</script>\n'],
+  ['own declarations across blocks', '<script>\n  function a() {}\n  var b = 1;\n</script>\n<script>\n  a(); a.b(); b.c(); d();\n</script>\n'],
+  ['requires in a script', '<script>\n  const a = require("./a");\n  f();\n</script>\n'],
+  ['a code block in a script', '<script>\n  var a = 1;\n  @{ var b = Make(); }\n  g(a);\n</script>\n'],
+  ['@@ and emails', '<p>me@@example.com a@b.c</p>\n<script>\n  var at = "@@x"; f(at);\n</script>\n'],
+  ['non-BMP', '<p>𝒳 @Model.Name</p>\n<Comp𝒳 /> <Comp />\n@code {\n  string s = "𝒳";\n  void F() { G(); }\n}\n<script>\n  const s = "𝒳"; h(s);\n</script>\n𝒳'],
+  ['lone CR line ends', '@model Foo\r@code { void F() { G(); } }\r<script>f();</script>\r<Comp />'],
+  ['U+2028 in markup', '<p>a </p>@model X <Comp />\n@code {\n  void F() { G(); }\n}\n<script>\n  let a = 1; f();\n</script>\n'],
+  ['BOM inside', '<p>﻿</p>\n﻿@model Foo\n@inject IFoo﻿bar\n'],
+];
+
+/** Paths: the component is named from the last segment, `.razor` or `.cshtml` taken off in any case; only `.razor` reads tags. */
+const RAZOR_PATHS = ['Pages/Index.razor', 'Views\\Home\\Index.cshtml', 'Upper.RAZOR', 'Upper.CSHTML', 'noext', 'dir/', 'a.razor.cshtml', 'x.Razor', '.razor'];
+
+describe.skipIf(!kernelBuilt)('kernel document parity: Razor', () => {
+  let kernel: KernelModule;
+
+  beforeAll(async () => {
+    await initGrammars();
+    await loadGrammarsForLanguages(['csharp', 'typescript', 'javascript', 'razor']);
+  });
+
+  beforeEach(() => {
+    savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+    delete process.env.CODEGRAPH_KERNEL;
+    delete process.env.CODEGRAPH_KERNEL_LANGS;
+    resetKernelForTests();
+    kernel = getKernel()!;
+  });
+
+  afterEach(() => {
+    for (const k of ENV_KEYS) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+    resetKernelForTests();
+  });
+
+  /** The kernel reads `source` (no deferral) and its result is the reference's, alone and through extractFromSource. */
+  function assertParity(filePath: string, source: string): ExtractionResult {
+    expect(() => kernel.extractDocument!(filePath, source, 'razor', 'razor', BUDGET_MS), `${filePath}: kernel read`).not.toThrow();
+    const viaKernel = tryKernelExtract(filePath, source, 'razor');
+    expect(viaKernel, `kernel extraction failed for ${filePath}`).not.toBeNull();
+    expectSame(filePath, viaKernel!, new RazorExtractor(filePath, source).extract());
+
+    const routed = extractFromSource(filePath, source, 'razor');
+    process.env.CODEGRAPH_KERNEL = '0';
+    const unrouted = extractFromSource(filePath, source, 'razor');
+    delete process.env.CODEGRAPH_KERNEL;
+    expectSame(`${filePath} (extractFromSource)`, routed, unrouted);
+    return viaKernel!;
+  }
+
+  /** The `defer:` message the kernel gives for `source`. */
+  function deferral(filePath: string, source: string, budgetMs = BUDGET_MS): string {
+    try {
+      kernel.extractDocument!(filePath, source, 'razor', 'razor', budgetMs);
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
+    return '(read)';
+  }
+
+  /** The deferred document's result through extractFromSource is the reference's. */
+  function assertFallback(filePath: string, source: string): void {
+    expect(tryKernelExtract(filePath, source, 'razor'), `${filePath} defers`).toBeNull();
+    expectSame(`${filePath} (fallback)`, extractFromSource(filePath, source, 'razor'), new RazorExtractor(filePath, source).extract());
+  }
+
+  describe('fixtures', () => {
+    for (const name of ['torture.razor', 'torture.cshtml']) {
+      it(`${name}: every branch, as written, CRLF and BOM, under both extensions`, () => {
+        const text = lf(fixture(name));
+        const result = assertParity(`Pages/${name}`, text);
+        assertParity(`Pages/crlf-${name}`, crlf(text));
+        assertParity(`Pages/bom-${name}`, '﻿' + text);
+        const other = name.endsWith('.razor') ? 'Other.cshtml' : 'Other.razor';
+        assertParity(`Pages/${other}`, text);
+        expect(result.unresolvedReferences.length).toBeGreaterThan(15);
+      });
+    }
+
+    it('torture.razor: the quirks the reference has, pinned on the kernel', () => {
+      const filePath = 'Pages/torture.razor';
+      const text = lf(fixture('torture.razor'));
+      const result = assertParity(filePath, text);
+      const lineOf = (needle: string): number => text.split('\n').findIndex((l) => l.includes(needle)) + 1;
+      const names = result.unresolvedReferences.map((r) => r.referenceName);
+      expect(result.nodes.map((n) => [n.kind, n.name])).toEqual([['component', 'torture']]);
+      expect(result.edges).toEqual([]);
+      // Directives: generic arguments split out; `@inject T<A>Name` with no space is no match.
+      expect(names).toEqual(expect.arrayContaining(['OwningComponentBase', 'OrderService', 'IOrderRepository', 'Order', 'NavigationManager']));
+      expect(names).not.toContain('ILogger');
+      // A tag in a Razor comment is still a tag; a framework component is not; a tag with no `>` ends its line.
+      expect(names).toContain('Hidden');
+      expect(names).not.toContain('PageTitle');
+      expect(names).not.toContain('Unclosed');
+      expect(names).toContain('Next');
+      // Type arguments are attributes starting `T` at a boundary, column 0.
+      const line = result.unresolvedReferences.find((r) => r.referenceName === 'OrderLine' && r.line === lineOf('<Grid TItem'));
+      expect(line?.column).toBe(0);
+      expect(names).not.toContain('NotAType');
+      expect(names).toContain('IsAType');
+      // C# in a code block keeps its line; a script's references are its language's, its own names left out.
+      const find = result.unresolvedReferences.find((r) => r.referenceName.includes('FindAsync'));
+      expect(find?.line).toBe(lineOf('Orders.FindAsync'));
+      expect(find?.language).toBe('razor');
+      // A control block's body is blanked but for what `<text>` and `@:` emit.
+      const line2 = result.unresolvedReferences.find((r) => r.referenceName === 'addLine');
+      expect(line2?.language).toBe('javascript');
+      expect(line2?.line).toBe(lineOf('addLine('));
+      expect(names).not.toContain('renderChart');
+      expect(names).not.toContain('localHelper');
+      expect(names).not.toContain('notRead');
+      expect(result.unresolvedReferences.every((r) => r.fromNodeId === result.nodes[0]!.id && r.filePath === filePath)).toBe(true);
+    });
+  });
+
+  describe('inline texts', () => {
+    for (const [label, text] of RAZOR_INLINE) {
+      it(label, () => {
+        for (const p of ['Pages/Inline.razor', 'Views/Inline.cshtml']) {
+          assertParity(p, text);
+          assertParity(p.replace('Inline', 'InlineCrlf'), crlf(text));
+          assertParity(p.replace('Inline', 'InlineBom'), '﻿' + text);
+        }
+      });
+    }
+
+    it('paths name the component as the reference does', () => {
+      const text = '@model Foo\n<Comp TItem="X" />\n@code { void F() { G(); } }\n<script>f();</script>\n';
+      for (const p of RAZOR_PATHS) assertParity(p, text);
+    });
+  });
+
+  describe('deferral classes', () => {
+    it('part-deferred: a C# or TypeScript part whose walker defers (an error outside ASCII)', () => {
+      const cs = '@code {\n  void F( { var é = G(); }\n}\n<Comp />\n';
+      expect(deferral('Pages/D.razor', cs)).toMatch(/^defer: part-deferred: a csharp part's walker deferred/);
+      assertFallback('Pages/D.razor', cs);
+      const ts = '<script lang="ts">\n  let a = ;\n  const é = g();\n</script>\n';
+      expect(deferral('Views/D.cshtml', ts)).toMatch(/^defer: part-deferred: a typescript part's walker deferred/);
+      assertFallback('Views/D.cshtml', ts);
+    });
+
+    it('part-timeout: a part that parses past the deadline', () => {
+      const body = '    void F() { G(1, 2, 3); }\n'.repeat(20_000);
+      expect(deferral('Pages/T.razor', `@code {\n${body}}\n`, 0)).toMatch(/^defer: part-timeout: a csharp part ran past the document's parse budget \(timeout:/);
+    });
+
+    it('part-preparse: each hook that may change a script', () => {
+      const cases: Array<[string, string, RegExp]> = [
+        ['Views/P0.cshtml', '<script lang="ts">\n  export type * from "./x";\n</script>\n', /^defer: part-preparse: a typescript part's preParse hook may change it \(EXPORT_TYPE_STAR_HINT\)/],
+        ['Views/P1.cshtml', '<script lang="ts">\n  type F<in T> = (x: T) => void;\n</script>\n', /^defer: part-preparse: a typescript part's preParse hook may change it \(VARIANCE_HINT\)/],
+        ['Views/P2.cshtml', '<script>\n  const a = "</b>";\n</script>\n', /^defer: part-preparse: a javascript part's preParse hook may change it \(mayHoldJsx\)/],
+        ['src/x.js', '<script lang="ts">\n// @flow\nconst a: ?string = f();\n</script>\n', /^defer: part-preparse: a typescript part's preParse hook may change it \(blankFlowSyntax\)/],
+      ];
+      for (const [p, text, message] of cases) {
+        expect(deferral(p, text), p).toMatch(message);
+        assertFallback(p, text);
+      }
+    });
+
+    it('scan-budget: a brace or a bracket the reference rescans to the end', () => {
+      // Each `@{` that never closes scans the rest of the text, in the reference too.
+      const braces = `<p>x</p>\n${'@{ '.repeat(5_000)}\n`;
+      expect(deferral('Pages/S.razor', braces)).toMatch(/^defer: scan-budget: the Razor scan passed its work budget/);
+      assertFallback('Pages/S.razor', braces);
+      // Each `@a(` in a script that never closes scans to the end of the script.
+      const brackets = `<script>\n${'@a( '.repeat(5_000)}\n</script>\n`;
+      expect(deferral('Views/S.cshtml', brackets)).toMatch(/^defer: scan-budget: the Razor scan passed its work budget/);
+      assertFallback('Views/S.cshtml', brackets);
+    });
+
+    it('nesting: Razor statements in a script nested past the limit', () => {
+      const deep = (k: number) => `<script>\n${'@if (a) { <text>'.repeat(k)}x();${'</text> }'.repeat(k)}\n</script>\n`;
+      assertParity('Views/N.cshtml', deep(64));
+      expect(deferral('Views/N.cshtml', deep(65))).toMatch(/^defer: nesting too deep for the native walker \(Razor statements/);
+      assertFallback('Views/N.cshtml', deep(65));
+    });
+
+    it('the guards: a C# part nested past the walker', () => {
+      const text = `@code {\n  int a = ${'('.repeat(100_000)}1${')'.repeat(100_000)};\n}\n`;
+      expect(deferral('Pages/G.razor', text)).toMatch(/defer: .*nesting too deep for the native walker/);
+      assertFallback('Pages/G.razor', text);
+    });
+  });
+
+  describe('parts read alone', () => {
+    const texts = (): string[] => [lf(fixture('torture.razor')), lf(fixture('torture.cshtml')), ...RAZOR_INLINE.map(([, t]) => t)];
+
+    it('each C# block, wrapped as the reference wraps it, equals new TreeSitterExtractor', () => {
+      let read = 0;
+      let blocks = 0;
+      for (const text of texts()) {
+        for (const block of (new RazorExtractor('Pages/Part.razor', text) as unknown as { extractCodeBlocks(): Array<{ content: string }> }).extractCodeBlocks()) {
+          if (!block.content.trim()) continue;
+          blocks++;
+          const wrapped = `class __RazorCode__ {\n${block.content}\n}`;
+          for (const t of [wrapped, crlf(wrapped)]) {
+            let buffers;
+            try {
+              buffers = kernel.debugPart!('Pages/Part.razor', t, 'csharp', BUDGET_MS);
+            } catch (err) {
+              expect(String(err)).toMatch(/defer: part-(deferred|preparse|timeout|errors)/);
+              continue;
+            }
+            read++;
+            expectSame('part (csharp)', decodeExtractBuffers(buffers, 'Pages/Part.razor', 'csharp'), new TreeSitterExtractor('Pages/Part.razor', t, 'csharp').extract());
+          }
+        }
+      }
+      expect(blocks).toBeGreaterThan(15);
+      expect(read).toBeGreaterThan(30);
+    });
+
+    it('each script block, its Razor blanked, equals new TreeSitterExtractor', () => {
+      let read = 0;
+      for (const text of texts()) {
+        for (const m of blankRazorComments(text).matchAll(new RegExp(SFC_SCRIPT_ELEMENT))) {
+          const attrs = m[1] ?? '';
+          const content = m.groups?.content;
+          if (!content?.trim() || !isJavaScriptBlock(attrs)) continue;
+          const language = sfcScriptLanguage(attrs, 'razor');
+          for (const t of [blankRazorInScript(content), blankRazorInScript(crlf(content))]) {
+            let buffers;
+            try {
+              buffers = kernel.debugPart!('Views/Part.cshtml', t, language, BUDGET_MS);
+            } catch (err) {
+              expect(String(err)).toMatch(/defer: part-(deferred|preparse|timeout|errors)/);
+              continue;
+            }
+            read++;
+            expectSame(`part (${language})`, decodeExtractBuffers(buffers, 'Views/Part.cshtml', language), new TreeSitterExtractor('Views/Part.cshtml', t, language).extract());
+          }
+        }
+      }
+      expect(read).toBeGreaterThan(20);
+    });
+  });
+
+  describe('scanners', () => {
+    const texts = (): string[] => [
+      lf(fixture('torture.razor')),
+      lf(fixture('torture.cshtml')),
+      ...RAZOR_INLINE.map(([, t]) => t),
+      '@* a *@ b @* c\n*@ d @** e **@ @*@ f *@ @* open',
+      '@{ a @{ b } c } @code{ "}" } @functions \n { \'}\' // }\n } @{ /* } */ } @{',
+      '#if A\n  #elif B\n\t# else\n#endif\n#ifdef X\n#region R\nx #if\n\r#else #elif A\n#endregion',
+    ];
+
+    it('blankRazorComments and blankRazorInScript equal razor-script.ts', () => {
+      for (const text of texts()) {
+        for (const t of [text, crlf(text)]) {
+          expect(JSON.parse(kernel.debugDocument!('razorBlankComments', t, ''))).toBe(blankRazorComments(t));
+          expect(JSON.parse(kernel.debugDocument!('razorBlankScript', t, ''))).toBe(blankRazorInScript(t));
+        }
+        for (const m of text.matchAll(new RegExp(SFC_SCRIPT_ELEMENT))) {
+          const content = m.groups?.content ?? '';
+          expect(JSON.parse(kernel.debugDocument!('razorBlankScript', content, ''))).toBe(blankRazorInScript(content));
+        }
+      }
+      const shapes = [
+        '@x', '@x.y', '@x.y(', '@x(1)', '@x[1]', '@(a + b)', '@await F()', '@foo<T>(1)', '@Model.Items.Count()', '@@', 'a@b.c',
+        '@if (a) { f(); } else { g(); }', '@if (a) { <text>f();</text> } else if (b) { @: g(); }', '@foreach (var x in y) { h(@x); }',
+        '@for (var i = 0; i < 3; i++) { k(@i); }', '@while (a) { }', '@switch (a) { case 1: f(); break; }', '@try { f(); } catch { g(); }',
+        '@using (Html.BeginForm()) { }', '@{ var a = 1; }', '@* c *@ @x', '"@x"', "'@x'", '`@x`', '// @x\n@y', '/* @x */', '@:', '@',
+        '@if', '@if (', '@x.', '@x?.y', '@x!', '@x(@y(@z))', '@{ <text>@x</text> }',
+      ];
+      for (const shape of shapes) {
+        for (const t of [shape, `f(${shape});`, `${shape}\n${shape}`]) {
+          expect(JSON.parse(kernel.debugDocument!('razorBlankScript', t, '')), t).toBe(blankRazorInScript(t));
+        }
+      }
+    });
+
+    it("C#'s preParse equals blankCsharpPreprocessorDirectives", () => {
+      for (const text of texts()) {
+        for (const t of [text, crlf(text)]) {
+          expect(JSON.parse(kernel.debugDocument!('csharpPreParse', t, ''))).toBe(EXTRACTORS.csharp!.preParse!(t, 'a.cs'));
+        }
+      }
+    });
+
+    it("the code blocks equal RazorExtractor's", () => {
+      for (const text of texts()) {
+        for (const t of [text, crlf(text)]) {
+          const reference = (new RazorExtractor('a.razor', t) as unknown as { extractCodeBlocks(): Array<{ content: string; lineOffset: number }> }).extractCodeBlocks();
+          expect(JSON.parse(kernel.debugDocument!('razorCodeBlocks', t, ''))).toEqual(reference);
+        }
+      }
+    });
+  });
+
+  describe('routing', () => {
+    const text = '@model Foo\n<Comp />\n@code { void F() { G(); } }\n<script>f();</script>\n';
+
+    it('Razor is routed by default, and the contract lists it as a document', () => {
+      expect(kernelRoutes('razor')).toBe(true);
+      const info = kernel.contractInfo();
+      expect(info.documents).toContain('razor');
+      expect(info.languages).not.toContain('razor');
+      expect(tryKernelExtract('Pages/R.razor', text, 'razor')).not.toBeNull();
+      expect(tryKernelExtract('Views/R.cshtml', text, 'razor')).not.toBeNull();
+    });
+
+    it('the kill switch keeps the TypeScript path, alone and with CODEGRAPH_KERNEL_LANGS=all', () => {
+      process.env.CODEGRAPH_KERNEL = '0';
+      expect(kernelRoutes('razor')).toBe(false);
+      expect(tryKernelExtract('Pages/R.razor', text, 'razor')).toBeNull();
+      process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+      expect(kernelRoutes('razor')).toBe(false);
+      expect(tryKernelExtract('Pages/R.razor', text, 'razor')).toBeNull();
+    });
+
+    it('CODEGRAPH_KERNEL_LANGS routes it by name', () => {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'razor';
+      expect(kernelRoutes('razor')).toBe(true);
+      process.env.CODEGRAPH_KERNEL_LANGS = 'csharp,svelte';
+      expect(kernelRoutes('razor')).toBe(false);
+      expect(tryKernelExtract('Pages/R.razor', text, 'razor')).toBeNull();
+      process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+      expect(kernelRoutes('razor')).toBe(true);
+    });
+
+    it('a binary whose contract lists no documents keeps the TypeScript path', () => {
+      const mod = kernel as unknown as { contractInfo: () => Record<string, unknown> };
+      const original = mod.contractInfo;
+      try {
+        mod.contractInfo = () => {
+          const info = original.call(kernel);
+          delete info.documents;
+          return info;
+        };
+        resetKernelForTests();
+        expect(getKernel()).not.toBeNull();
+        expect(kernelRoutes('razor')).toBe(false);
+        expect(tryKernelExtract('Pages/R.razor', text, 'razor')).toBeNull();
+        expectSame('older contract', extractFromSource('Pages/R.razor', text, 'razor'), new RazorExtractor('Pages/R.razor', text).extract());
+      } finally {
+        mod.contractInfo = original;
+        resetKernelForTests();
+      }
+      expect(kernelRoutes('razor')).toBe(true);
+    });
+
+    it('a binary that reads Svelte alone keeps Razor on the TypeScript path', () => {
+      const mod = kernel as unknown as { contractInfo: () => Record<string, unknown> };
+      const original = mod.contractInfo;
+      try {
+        mod.contractInfo = () => ({ ...original.call(kernel), documents: ['svelte'] });
+        resetKernelForTests();
+        expect(kernelRoutes('svelte')).toBe(true);
+        expect(kernelRoutes('razor')).toBe(false);
+        expect(tryKernelExtract('Pages/R.razor', text, 'razor')).toBeNull();
+      } finally {
+        mod.contractInfo = original;
+        resetKernelForTests();
+      }
+    });
+
+    it('the undecoded fast path decodes to the decoded result', () => {
+      for (const [p, t] of [
+        ['Pages/Fast.razor', lf(fixture('torture.razor'))],
+        ['Views/Fast.cshtml', lf(fixture('torture.cshtml'))],
+        ['Pages/Fast.razor', text],
+      ] as const) {
+        const raw = tryKernelExtractRaw(p, t, 'razor');
+        expect(raw).not.toBeNull();
+        const decoded = decodeExtractBuffers(raw!.buffers as Parameters<typeof decodeExtractBuffers>[0], p, 'razor');
+        const viaKernel = tryKernelExtract(p, t, 'razor')!;
+        expectSame('fast path', decoded, viaKernel);
+        expect(raw!.errors).toEqual(viaKernel.errors);
+        expect(commonJsRequireRefs(p, t, 'razor')).toEqual([]);
+      }
     });
   });
 });
