@@ -317,8 +317,6 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Svelte', () => {
 
     it('part-preparse: each hook that may change a part', () => {
       const cases: Array<[string, RegExp]> = [
-        ['<script lang="ts">\n  export type * from "./x";\n</script>\n', /^defer: part-preparse: a typescript part's preParse hook may change it \(EXPORT_TYPE_STAR_HINT\)/],
-        ['<script lang="ts">\n  type F<in T> = (x: T) => void;\n</script>\n', /^defer: part-preparse: a typescript part's preParse hook may change it \(VARIANCE_HINT\)/],
         ['<script>\n  const a = "</b>";\n</script>\n', /^defer: part-preparse: a javascript part's preParse hook may change it \(mayHoldJsx\)/],
       ];
       for (const [i, [text, message]] of cases.entries()) {
@@ -327,16 +325,33 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Svelte', () => {
       }
     });
 
-    it("part-preparse: blankFlowSyntax, by the document's path", () => {
+    it("a part TypeScript's preParse changes is read from the text it writes (was part-preparse)", () => {
+      // The kernel applies TypeScript's hook itself: each text that deferred for
+      // `EXPORT_TYPE_STAR_HINT` and `VARIANCE_HINT` is read, at parity, the
+      // re-export's statement as written.
+      const cases = [
+        '<script lang="ts">\n  export type * from "./x";\n</script>\n',
+        '<script lang="ts">\n  type F<in T> = (x: T) => void;\n</script>\n',
+      ];
+      for (const [i, text] of cases.entries()) {
+        expect(deferral(`src/P${i}.svelte`, text)).toBe('(read)');
+        assertParity(`src/P${i}.svelte`, text);
+      }
+      const star = assertParity('src/P0.svelte', cases[0]!);
+      expect(star.nodes.filter((n) => n.kind === 'import').map((n) => n.signature)).toEqual(['export type * from "./x";']);
+    });
+
+    it("blankFlowSyntax, by the document's path: read from the text it writes (was part-preparse)", () => {
       // A file is a Svelte document by its language, and a project may map any
       // extension to it: a TypeScript part under a path that blankFlowSyntax's
-      // pattern matches is blanked by the reference when it carries `@flow`.
+      // pattern matches is blanked by the reference when it carries `@flow`,
+      // and by the kernel, with the document's path.
       const flow =
         '<script lang="ts">\n// @flow\nconst a: ?string = f();\ntype T = {| a: number |};\n' +
         'export function g(x: ?number) { return h(x); }\n</script>\n<p>{k()}</p>\n';
       for (const p of ['src/x.js', 'src/x.jsx', 'src/x.mjs', 'src/x.cjs']) {
-        expect(deferral(p, flow), p).toMatch(/^defer: part-preparse: a typescript part's preParse hook may change it \(blankFlowSyntax\)/);
-        assertFallback(p, flow);
+        expect(deferral(p, flow), p).toBe('(read)');
+        assertParity(p, flow);
       }
       for (const p of ['src/x.JS', 'src/x.ts', 'src/x.svelte']) assertParity(p, flow);
       // JavaScript's hook reads no path.
@@ -493,16 +508,23 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Svelte', () => {
         for (const language of ['typescript', 'tsx', 'javascript', 'jsx'] as const) {
           for (const p of paths) {
             const hook = JSON.parse(kernel.debugDocument!('preParseHook', part, `${language}\n${p}`)) as string | null;
-            if (hook === null) {
-              const pre = EXTRACTORS[language]?.preParse?.(part, p || undefined) ?? part;
+            const pre = EXTRACTORS[language]?.preParse?.(part, p || undefined) ?? part;
+            if (language === 'typescript' || language === 'tsx') {
+              // The kernel applies TypeScript's hook itself: no part defers for
+              // it, and the text it writes is the reference's.
+              expect(hook, `${language} ${p}: ${part}`).toBeNull();
+              expect(kernel.debugPreParse!(language, p, part) ?? part, `${language} ${p}: ${part}`).toBe(pre);
+            } else if (hook === null) {
               expect(pre, `${language} ${p}: ${part}`).toBe(part);
             }
           }
         }
       }
-      expect(JSON.parse(kernel.debugDocument!('preParseHook', 'f(a, in b)', 'typescript'))).toBe('VARIANCE_HINT');
+      expect(JSON.parse(kernel.debugDocument!('preParseHook', 'f(a, in b)', 'typescript'))).toBeNull();
+      expect(kernel.debugPreParse!('typescript', '', 'f(a, in b)') ?? 'f(a, in b)').toBe(EXTRACTORS.typescript!.preParse!('f(a, in b)', undefined));
       expect(JSON.parse(kernel.debugDocument!('preParseHook', 'f(a, inb)', 'typescript'))).toBeNull();
-      expect(JSON.parse(kernel.debugDocument!('preParseHook', 'let a = 1;', 'typescript\nsrc/x.js'))).toBe('blankFlowSyntax');
+      expect(JSON.parse(kernel.debugDocument!('preParseHook', 'let a = 1;', 'typescript\nsrc/x.js'))).toBeNull();
+      expect(kernel.debugPreParse!('typescript', 'src/x.js', 'let a = 1;')).toBeNull();
       expect(JSON.parse(kernel.debugDocument!('preParseHook', 'let a = 1;', 'javascript\nsrc/x.js'))).toBeNull();
     });
 
@@ -833,10 +855,6 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Vue', () => {
 
     it('part-preparse: each hook that may change a part, tsx read as TypeScript', () => {
       const cases: Array<[string, RegExp]> = [
-        ['<script lang="ts">\n  export type * from "./x";\n</script>\n', /^defer: part-preparse: a typescript part's preParse hook may change it \(EXPORT_TYPE_STAR_HINT\)/],
-        ['<script lang="ts">\n  type F<in T> = (x: T) => void;\n</script>\n', /^defer: part-preparse: a typescript part's preParse hook may change it \(VARIANCE_HINT\)/],
-        ['<script lang="tsx">\n  export type * from "./x";\n</script>\n', /^defer: part-preparse: a tsx part's preParse hook may change it \(EXPORT_TYPE_STAR_HINT\)/],
-        ['<script lang="tsx">\n  type F<out T> = () => T;\n</script>\n', /^defer: part-preparse: a tsx part's preParse hook may change it \(VARIANCE_HINT\)/],
         ['<script>\n  const a = "</b>";\n</script>\n', /^defer: part-preparse: a javascript part's preParse hook may change it \(mayHoldJsx\)/],
         ['<script lang="jsx">\n  const a = <b />;\n</script>\n', /^defer: part-preparse: a javascript part's preParse hook may change it \(mayHoldJsx\)/],
       ];
@@ -848,16 +866,27 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Vue', () => {
       assertParity('src/Jsx.vue', '<script lang="tsx">\nconst a = <b onClick={f} />\n</script>\n');
     });
 
-    it("part-preparse: blankFlowSyntax, by the document's path", () => {
+    it("a part TypeScript's preParse changes is read from the text it writes, tsx too (was part-preparse)", () => {
+      const cases = [
+        '<script lang="ts">\n  export type * from "./x";\n</script>\n',
+        '<script lang="ts">\n  type F<in T> = (x: T) => void;\n</script>\n',
+        '<script lang="tsx">\n  export type * from "./x";\n</script>\n',
+        '<script lang="tsx">\n  type F<out T> = () => T;\n</script>\n',
+      ];
+      for (const [i, text] of cases.entries()) {
+        expect(deferral(`src/P${i}.vue`, text)).toBe('(read)');
+        assertParity(`src/P${i}.vue`, text);
+      }
+    });
+
+    it("blankFlowSyntax, by the document's path: read from the text it writes (was part-preparse)", () => {
       const flow = (lang: string): string =>
         `<script lang="${lang}">\n// @flow\nconst a: ?string = f();\ntype T = {| a: number |};\n` +
         'export function g(x: ?number) { return h(x); }\n</script>\n<template>{{ k() }}</template>\n';
-      for (const [lang, language] of [['ts', 'typescript'], ['tsx', 'tsx']] as const) {
+      for (const [lang] of [['ts', 'typescript'], ['tsx', 'tsx']] as const) {
         for (const p of ['src/x.js', 'src/x.jsx', 'src/x.mjs', 'src/x.cjs']) {
-          expect(deferral(p, flow(lang)), `${lang} ${p}`).toMatch(
-            new RegExp(`^defer: part-preparse: a ${language} part's preParse hook may change it \\(blankFlowSyntax\\)`)
-          );
-          assertFallback(p, flow(lang));
+          expect(deferral(p, flow(lang)), `${lang} ${p}`).toBe('(read)');
+          assertParity(p, flow(lang));
         }
         for (const p of ['src/x.JS', 'src/x.ts', 'src/x.vue']) assertParity(p, flow(lang));
       }
@@ -1253,25 +1282,25 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Astro', () => {
       expect(deferral('src/T.astro', `---\n${body}---\n`, 0)).toMatch(/^defer: part-timeout: a typescript part ran past the document's parse budget \(timeout:/);
     });
 
-    it('part-preparse: each hook that may change a part, in the frontmatter and in a script', () => {
-      const cases: Array<[string, RegExp]> = [
-        ['---\nexport type * from "./x";\n---\n', /^defer: part-preparse: a typescript part's preParse hook may change it \(EXPORT_TYPE_STAR_HINT\)/],
-        ['---\ntype F<in T> = (x: T) => void;\n---\n', /^defer: part-preparse: a typescript part's preParse hook may change it \(VARIANCE_HINT\)/],
-        ['<script>\n  f(a, in b);\n</script>\n', /^defer: part-preparse: a typescript part's preParse hook may change it \(VARIANCE_HINT\)/],
+    it("a part TypeScript's preParse changes is read, in the frontmatter and in a script (was part-preparse)", () => {
+      const cases = [
+        '---\nexport type * from "./x";\n---\n',
+        '---\ntype F<in T> = (x: T) => void;\n---\n',
+        '<script>\n  f(a, in b);\n</script>\n',
       ];
-      for (const [i, [text, message]] of cases.entries()) {
-        expect(deferral(`src/P${i}.astro`, text)).toMatch(message);
-        assertFallback(`src/P${i}.astro`, text);
+      for (const [i, text] of cases.entries()) {
+        expect(deferral(`src/P${i}.astro`, text)).toBe('(read)');
+        assertParity(`src/P${i}.astro`, text);
       }
       // A script whose tag says JavaScript is still a TypeScript part: JavaScript's hook is not asked.
       assertParity('src/J.astro', '<script>\n  const a = "</b>";\n</script>\n');
     });
 
-    it("part-preparse: blankFlowSyntax, by the document's path", () => {
+    it("blankFlowSyntax, by the document's path: read from the text it writes (was part-preparse)", () => {
       const flow = '---\n// @flow\nconst a: ?string = f();\nexport function g(x: ?number) { return h(x); }\n---\n<p>{k()}</p>\n';
       for (const p of ['src/x.js', 'src/x.jsx', 'src/x.mjs', 'src/x.cjs']) {
-        expect(deferral(p, flow), p).toMatch(/^defer: part-preparse: a typescript part's preParse hook may change it \(blankFlowSyntax\)/);
-        assertFallback(p, flow);
+        expect(deferral(p, flow), p).toBe('(read)');
+        assertParity(p, flow);
       }
       for (const p of ['src/x.JS', 'src/x.ts', 'src/x.astro']) assertParity(p, flow);
       // A document with no part asks no hook.
@@ -2992,14 +3021,23 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Razor', () => {
 
     it('part-preparse: each hook that may change a script', () => {
       const cases: Array<[string, string, RegExp]> = [
-        ['Views/P0.cshtml', '<script lang="ts">\n  export type * from "./x";\n</script>\n', /^defer: part-preparse: a typescript part's preParse hook may change it \(EXPORT_TYPE_STAR_HINT\)/],
-        ['Views/P1.cshtml', '<script lang="ts">\n  type F<in T> = (x: T) => void;\n</script>\n', /^defer: part-preparse: a typescript part's preParse hook may change it \(VARIANCE_HINT\)/],
         ['Views/P2.cshtml', '<script>\n  const a = "</b>";\n</script>\n', /^defer: part-preparse: a javascript part's preParse hook may change it \(mayHoldJsx\)/],
-        ['src/x.js', '<script lang="ts">\n// @flow\nconst a: ?string = f();\n</script>\n', /^defer: part-preparse: a typescript part's preParse hook may change it \(blankFlowSyntax\)/],
       ];
       for (const [p, text, message] of cases) {
         expect(deferral(p, text), p).toMatch(message);
         assertFallback(p, text);
+      }
+    });
+
+    it("a script TypeScript's preParse changes is read from the text it writes (was part-preparse)", () => {
+      const cases: Array<[string, string]> = [
+        ['Views/P0.cshtml', '<script lang="ts">\n  export type * from "./x";\n</script>\n'],
+        ['Views/P1.cshtml', '<script lang="ts">\n  type F<in T> = (x: T) => void;\n</script>\n'],
+        ['src/x.js', '<script lang="ts">\n// @flow\nconst a: ?string = f();\n</script>\n'],
+      ];
+      for (const [p, text] of cases) {
+        expect(deferral(p, text), p).toBe('(read)');
+        assertParity(p, text);
       }
     });
 

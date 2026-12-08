@@ -7,11 +7,11 @@
 //! What `TreeSitterExtractor.extract` does around its walk and the kernel's
 //! route does in TypeScript around a whole file is owned here:
 //!
-//! - the language's `preParse` hook: not ported yet, so a part the hook might
-//!   change defers the document, by the hook's own cheap test or a wider one,
-//!   on the part's text and the document's path ([`pre_parse_hook`]); C#'s
-//!   is ported, and a C# part is read from the text it writes
-//!   ([`blank_csharp_preprocessor_directives`]);
+//! - the language's `preParse` hook, with the document's path: TypeScript's
+//!   (and TSX's) and C#'s are applied (`crate::preparse`), and such a part is
+//!   read from the text its hook writes; JavaScript's is not ported yet, so a
+//!   JavaScript part the hook might change defers the document, by the hook's
+//!   own cheap test ([`pre_parse_hook`]);
 //! - `commonJsRequireRefs`, ported with the comment stripper it reads through
 //!   ([`common_js_require_refs`]).
 //!
@@ -25,15 +25,15 @@ use crate::buffers::edge_kind_index;
 
 /// The languages a part is read with today. tsx (Vue's `lang="tsx"`) runs
 /// TypeScript's `preParse` (`EXTRACTORS.tsx` is the TypeScript extractor),
-/// tested by [`pre_parse_hook`] as TypeScript's, none of JavaScript's JSX
-/// hooks (`readAsWritten`, `standInStored`), and its walker's one error
-/// writer is the parse warning, as for TypeScript.
+/// applied as TypeScript's, none of JavaScript's JSX hooks (`readAsWritten`,
+/// `standInStored`), and its walker's one error writer is the parse warning,
+/// as for TypeScript.
 /// cfscript and cfquery (a CFML file's parts, `cfml.rs`): no `preParse` hook,
 /// no CommonJS references, and their walker's one error writer is
 /// `tree::no_symbols_warning`, as TypeScript's and JavaScript's.
-/// csharp is Razor's: its `preParse` hook is ported
-/// ([`blank_csharp_preprocessor_directives`]), and its walker writes one error,
-/// the warning for a tree with no symbol.
+/// csharp is Razor's: its `preParse` hook is applied
+/// (`preparse::csharp::blank_csharp_preprocessor_directives`), and its walker
+/// writes one error, the warning for a tree with no symbol.
 pub const PART_LANGUAGES: [&str; 6] = ["typescript", "javascript", "tsx", "cfscript", "cfquery", "csharp"];
 
 /// A part as values: what the reference's `extract()` returns for it.
@@ -50,163 +50,19 @@ pub enum PartErrors {
     Drop,
 }
 
-/// `blankCsharpPreprocessorDirectives(source)` (languages/csharp.ts), C#'s
-/// `preParse`: `/^([ \t]*)#[ \t]*(if|elif|else|endif)\b[^\n]*/gm`, each match
-/// written back as its indent and a space for every other unit. `None` when
-/// the text has no `#` or no match (the text as it is).
+/// The reason a part's language's `preParse` might change it and the kernel
+/// does not apply that hook, or `None`.
 ///
-/// With the `m` flag `^` holds at the start and after each of JavaScript's
-/// line terminators (`\n`, `\r`, U+2028, U+2029). A match starts at a `#`
-/// whose run of spaces and tabs before it begins at such a place: the indent
-/// is greedy and gives nothing back (`#` is not in its class), and inside the
-/// run no `^` holds. The keywords start differently but for `elif` and
-/// `else`, which part at their third letter, so at most one is spelled at a
-/// place and `\b` decides it (`#ifdef`, `#elseif` and `#endregion` are no
-/// match). `[^\n]*` runs to the line feed, a `\r` or U+2028 included, and the
-/// next match is looked for from there: a `#` it ran over is not tried.
-pub fn blank_csharp_preprocessor_directives(u: &[u16]) -> Option<Vec<u16>> {
-    let hashes = Occurrences::of(u, b"#");
-    let n = u.len();
-    let indent = |c: u16| c == b' ' as u16 || c == b'\t' as u16;
-    let terminator = |c: u16| matches!(c, 0x0A | 0x0D | 0x2028 | 0x2029);
-    let mut out: Option<Vec<u16>> = None;
-    let mut from = 0;
-    while let Some(h) = hashes.next(from) {
-        from = h + 1;
-        let mut p = h;
-        while p > 0 && indent(u[p - 1]) {
-            p -= 1;
-        }
-        if p > 0 && !terminator(u[p - 1]) {
-            continue;
-        }
-        let mut k = h + 1;
-        while k < n && indent(u[k]) {
-            k += 1;
-        }
-        let keyword = [&b"if"[..], &b"elif"[..], &b"else"[..], &b"endif"[..]].into_iter().find(|w| starts_with_ascii(u, k, w));
-        let Some(keyword) = keyword else { continue };
-        if !super::text::is_boundary(u, k + keyword.len()) {
-            continue;
-        }
-        let end = index_of(u, b"\n", k + keyword.len()).unwrap_or(n);
-        let blanked = out.get_or_insert_with(|| u.to_vec());
-        for x in &mut blanked[h..end] {
-            *x = b' ' as u16;
-        }
-        from = end;
-    }
-    out
-}
-
-/// The reason a part's language's `preParse` might change it, or `None`.
-///
-/// TypeScript's hook is `blankVarianceAnnotations(blankExportTypeStar(
-/// blankFlowSyntax(text, filePath)))`, and `filePath` is the document's: a
-/// part is read with `new TreeSitterExtractor(documentPath, text, language)`.
-/// `blankFlowSyntax` changes the text only when the path matches
-/// `/\.(?:jsx?|mjs|cjs)$/` (case-sensitive) and `hasFlowPragma(text)`. A
-/// document's path can end that way: a file is a document by its language,
-/// and a project can map any extension to a language. The test here is the
-/// path alone ([`flow_path`]), wider than the reference's (it leaves out the
-/// pragma), never narrower: a part it passes is one `blankFlowSyntax` leaves
-/// as it is. Each of the other two changes nothing unless its hint matches
-/// (`EXPORT_TYPE_STAR_HINT`, `VARIANCE_HINT`), ported here exactly.
+/// TypeScript's (and TSX's) and C#'s hooks are applied (`crate::preparse`):
+/// such a part is read from the text its hook writes and never defers here.
 /// JavaScript's hook is `renameReservedJsxNames`, which reads no path and
-/// changes nothing unless `mayHoldJsx`. So a part none of the tests matches is
-/// read by the walker from the text the reference parses.
-pub fn pre_parse_hook(units: &[u16], language: &str, file_path: &str) -> Option<&'static str> {
+/// changes nothing unless `mayHoldJsx`, the test here. So a part none of the
+/// tests matches is read by the walker from the text the reference parses.
+pub fn pre_parse_hook(units: &[u16], language: &str, _file_path: &str) -> Option<&'static str> {
     match language {
-        "typescript" | "tsx" => {
-            if flow_path(file_path) {
-                Some("blankFlowSyntax")
-            } else if export_type_star_hint(units) {
-                Some("EXPORT_TYPE_STAR_HINT")
-            } else if variance_hint(units) {
-                Some("VARIANCE_HINT")
-            } else {
-                None
-            }
-        }
         "javascript" | "jsx" => may_hold_jsx(units).then_some("mayHoldJsx"),
         _ => None,
     }
-}
-
-/// `/\.(?:jsx?|mjs|cjs)$/.test(filePath)`: the path test of `blankFlowSyntax`.
-fn flow_path(file_path: &str) -> bool {
-    [".js", ".jsx", ".mjs", ".cjs"].iter().any(|ext| file_path.ends_with(ext))
-}
-
-/// `/export\s+type\s*\*/.test(text)`.
-fn export_type_star_hint(u: &[u16]) -> bool {
-    let occ = Occurrences::of(u, b"export");
-    let mut from = 0;
-    while let Some(at) = occ.next(from) {
-        from = at + 1;
-        let mut j = at + 6;
-        let spaces = j;
-        while j < u.len() && is_space(u[j]) {
-            j += 1;
-        }
-        if j == spaces || !starts_with_ascii(u, j, b"type") {
-            continue;
-        }
-        j += 4;
-        while j < u.len() && is_space(u[j]) {
-            j += 1;
-        }
-        if u.get(j) == Some(&(b'*' as u16)) {
-            return true;
-        }
-    }
-    false
-}
-
-/// `/[<,]\s*(?:const\s+)?(?:in|out)\s+[A-Za-z_$]/.test(text)`.
-fn variance_hint(u: &[u16]) -> bool {
-    let n = u.len();
-    let name_start = |j: usize| u.get(j).is_some_and(|&c| matches!(c, 0x41..=0x5A | 0x61..=0x7A | 0x5F | 0x24));
-    // `(?:in|out)\s+[A-Za-z_$]` at `j`.
-    let modifier_at = |j: usize| -> bool {
-        for word in [&b"in"[..], &b"out"[..]] {
-            if starts_with_ascii(u, j, word) {
-                let mut k = j + word.len();
-                let s = k;
-                while k < n && is_space(u[k]) {
-                    k += 1;
-                }
-                if k > s && name_start(k) {
-                    return true;
-                }
-            }
-        }
-        false
-    };
-    for i in 0..n {
-        if u[i] != b'<' as u16 && u[i] != b',' as u16 {
-            continue;
-        }
-        let mut j = i + 1;
-        while j < n && is_space(u[j]) {
-            j += 1;
-        }
-        // `(?:const\s+)?` is tried first, then left out.
-        if starts_with_ascii(u, j, b"const") {
-            let mut k = j + 5;
-            let s = k;
-            while k < n && is_space(u[k]) {
-                k += 1;
-            }
-            if k > s && modifier_at(k) {
-                return true;
-            }
-        }
-        if modifier_at(j) {
-            return true;
-        }
-    }
-    false
 }
 
 /// `source.includes('</') || source.includes('/>')`.
@@ -233,13 +89,22 @@ pub fn read_part_with(file_path: &str, text: &str, language: &str, errors_mode: 
     if !PART_LANGUAGES.contains(&language) {
         return Err(format!("a document part has no walker for {language}"));
     }
-    // C#'s `preParse`, ported: the walker reads what the reference parses.
-    let hooked = if language == "csharp" { blank_csharp_preprocessor_directives(units.units()) } else { None };
-    let hooked = hooked.map(|u| String::from_utf16_lossy(&u));
+    // The language's `preParse`, applied with the document's path, as `new
+    // TreeSitterExtractor(documentPath, text, language)` applies it: the
+    // walker reads what the reference parses, and a re-export's statement
+    // from the part as written where TypeScript's hook says so.
+    let (hooked, written) = if crate::preparse::PRE_PARSE.contains(&language) {
+        let prepared = crate::preparse::apply(language, file_path, text)?;
+        let written = prepared.re_exports_as_written.then_some(text);
+        (prepared.text, written)
+    } else {
+        (None, None)
+    };
+    let parsed = hooked.as_deref().unwrap_or(text);
     let out = match language {
         "cfscript" | "cfquery" => crate::cfscript::extract(file_path, text, language),
-        "csharp" => crate::csharp::extract(file_path, hooked.as_deref().unwrap_or(text)),
-        _ => crate::tsjs::extract(file_path, text, language),
+        "csharp" => crate::csharp::extract(file_path, parsed),
+        _ => crate::tsjs::extract_with(file_path, parsed, language, written),
     };
     let out = match out {
         Ok(out) => out,
@@ -257,9 +122,10 @@ pub fn read_part_with(file_path: &str, text: &str, language: &str, errors_mode: 
         result.errors = part_errors(&json, file_path, language)?;
     }
     // Read beside the tables, as `TreeSitterExtractor.extract` does, from the
-    // text it parsed (the part's own: no hook changed it). C# reads none.
-    if language != "csharp" && text.contains("require") {
-        result.refs.extend(common_js_require_refs(file_path, &units, language));
+    // text it parsed (`this.source`, the text the hook wrote). C# reads none.
+    if language != "csharp" && parsed.contains("require") {
+        let parsed_units = if hooked.is_some() { Text::new(parsed) } else { units };
+        result.refs.extend(common_js_require_refs(file_path, &parsed_units, language));
     }
     Ok(Part { result })
 }
@@ -490,40 +356,61 @@ mod tests {
         s.encode_utf16().collect()
     }
 
-    #[test]
-    fn csharp_conditional_directives_are_blanked_at_a_line_start() {
-        let text = "#if DEBUG\nint a;\n  # endif x\n#ifdef\n#region R\nx #if\n\r#else\u{2028}#elif A\n#endregion";
-        let want = format!("{}\nint a;\n{}\n#ifdef\n#region R\nx #if\n\r{}\n#endregion", " ".repeat(9), " ".repeat(11), " ".repeat(13));
-        assert_eq!(String::from_utf16(&blank_csharp_preprocessor_directives(&u(text)).unwrap()).unwrap(), want);
-        assert_eq!(blank_csharp_preprocessor_directives(&u("#region R\n#pragma x")), None);
-        assert_eq!(blank_csharp_preprocessor_directives(&u("int a;")), None);
-        assert_eq!(String::from_utf16(&blank_csharp_preprocessor_directives(&u("\t#endif")).unwrap()).unwrap(), "\t      ");
-    }
-
+    /// The hints that decided TypeScript's `part-preparse` are the hook's own
+    /// first tests now (`preparse::typescript`), and a TypeScript or TSX part
+    /// is never deferred for its hook; JavaScript's `mayHoldJsx` still defers.
     #[test]
     fn the_hooks_first_tests_are_the_references() {
-        assert_eq!(pre_parse_hook(&u("export type * from './a'"), "typescript", "src/A.svelte"), Some("EXPORT_TYPE_STAR_HINT"));
-        assert_eq!(pre_parse_hook(&u("export  type*"), "typescript", "src/A.svelte"), Some("EXPORT_TYPE_STAR_HINT"));
-        assert_eq!(pre_parse_hook(&u("exporttype *"), "typescript", "src/A.svelte"), None);
-        assert_eq!(pre_parse_hook(&u("interface A<out T> {}"), "typescript", "src/A.svelte"), Some("VARIANCE_HINT"));
-        assert_eq!(pre_parse_hook(&u("f(a, in b)"), "typescript", "src/A.svelte"), Some("VARIANCE_HINT"));
-        assert_eq!(pre_parse_hook(&u("f(a, inb)"), "typescript", "src/A.svelte"), None);
-        assert_eq!(pre_parse_hook(&u("type B<const in T> = T"), "typescript", "src/A.svelte"), Some("VARIANCE_HINT"));
-        assert_eq!(pre_parse_hook(&u("x < inner"), "typescript", "src/A.svelte"), None);
-        assert_eq!(pre_parse_hook(&u("[a, out $b]"), "typescript", "src/A.svelte"), Some("VARIANCE_HINT"));
-        assert_eq!(pre_parse_hook(&u("<constin T>"), "typescript", "src/A.svelte"), None);
+        use crate::preparse::typescript::{export_type_star_hint, flow_path, variance_hint};
+        for (text, star, variance) in [
+            ("export type * from './a'", true, false),
+            ("export  type*", true, false),
+            ("exporttype *", false, false),
+            ("interface A<out T> {}", false, true),
+            ("f(a, in b)", false, true),
+            ("f(a, inb)", false, false),
+            ("type B<const in T> = T", false, true),
+            ("x < inner", false, false),
+            ("[a, out $b]", false, true),
+            ("<constin T>", false, false),
+        ] {
+            assert_eq!(export_type_star_hint(u(text).as_slice()), star, "{text}");
+            assert_eq!(export_type_star_hint(text.as_bytes()), star, "{text}");
+            assert_eq!(variance_hint(u(text).as_slice()), variance, "{text}");
+            assert_eq!(variance_hint(text.as_bytes()), variance, "{text}");
+            for language in ["typescript", "tsx", "csharp"] {
+                assert_eq!(pre_parse_hook(&u(text), language, "src/A.svelte"), None, "{language} {text}");
+            }
+        }
         assert_eq!(pre_parse_hook(&u("let s = '</b>'"), "javascript", "src/A.svelte"), Some("mayHoldJsx"));
         assert_eq!(pre_parse_hook(&u("a / > b"), "javascript", "src/A.svelte"), None);
+        assert_eq!(pre_parse_hook(&u("let s = '</b>'"), "jsx", "src/A.svelte"), Some("mayHoldJsx"));
         assert_eq!(pre_parse_hook(&u("let s = '</b>'"), "typescript", "src/A.svelte"), None);
-        // `blankFlowSyntax`'s path test, by the document's path alone.
+        // `blankFlowSyntax`'s path test, by the document's path.
         for p in ["src/x.js", "src/x.jsx", "src/x.mjs", "src/x.cjs"] {
-            assert_eq!(pre_parse_hook(&u("const a = 1"), "typescript", p), Some("blankFlowSyntax"), "{p}");
-            assert_eq!(pre_parse_hook(&u("const a = 1"), "tsx", p), Some("blankFlowSyntax"), "{p}");
+            assert!(flow_path(p), "{p}");
+            assert_eq!(pre_parse_hook(&u("const a = 1"), "typescript", p), None, "{p}");
             assert_eq!(pre_parse_hook(&u("const a = 1"), "javascript", p), None, "{p}");
         }
         for p in ["src/x.JS", "src/x.ts", "src/x.svelte", "src/x.js.svelte", "src/x.cjsx", ""] {
-            assert_eq!(pre_parse_hook(&u("const a = 1"), "typescript", p), None, "{p}");
+            assert!(!flow_path(p), "{p}");
         }
+    }
+
+    /// A TypeScript part is read from the text its hook writes, with the
+    /// document's path: Flow under a `.js` document path, a variance
+    /// annotation, `export type *` (its import node's statement as written).
+    #[test]
+    fn a_typescript_part_is_read_from_its_hooks_text() {
+        let flow = "// @flow\nconst a: ?string = f();\ntype T = {| a: number |};\n";
+        assert!(read_part("src/x.js", flow, "typescript").is_ok());
+        assert!(read_part("src/x.svelte", flow, "typescript").is_ok());
+        let star = read_part("src/x.svelte", "export type * from './t';\n", "typescript").unwrap();
+        let sigs: Vec<_> = star.result.nodes.iter().filter_map(|n| n.signature.clone()).collect();
+        assert_eq!(sigs, vec!["export type * from './t';".to_string()]);
+        assert!(read_part("src/x.svelte", "class A<in T> {}\n", "tsx").is_ok());
+        let js = read_part("src/x.svelte", "const a = '</b>';\n", "javascript");
+        assert!(matches!(js, Err(e) if e.starts_with("defer: part-preparse: ")));
     }
 
     #[test]

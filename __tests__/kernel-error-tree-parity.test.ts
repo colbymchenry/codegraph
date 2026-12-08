@@ -133,7 +133,15 @@ import { extractFromSource } from '../src/extraction';
 import { TreeSitterExtractor } from '../src/extraction/tree-sitter';
 import { EXTRACTORS } from '../src/extraction/languages';
 import { getParser, initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
-import { getKernel, tryKernelExtract, resetKernelForTests, kernelRoutes, takeDeferredPreParse } from '../src/extraction/kernel';
+import {
+  getKernel,
+  tryKernelExtract,
+  resetKernelForTests,
+  kernelRoutes,
+  takeDeferredPreParse,
+  kernelDeferred,
+  kernelAppliesPreParse,
+} from '../src/extraction/kernel';
 import { parseWithinBudget } from '../src/extraction/parse-budget';
 import type { ExtractionResult, Language } from '../src/types';
 
@@ -3526,7 +3534,14 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
         expect(kernelRoutes(language as Language), `${language}: routed to the kernel`).toBe(true);
         expect(takeDeferredPreParse(filePath, broken!, language as Language), `${language}: not deferred before`).toBeNull();
         expect(tryKernelExtract(filePath, broken!, language as Language), `${language}: the kernel defers it`).toBeNull();
-        expect(takeDeferredPreParse(filePath, broken!, language as Language), `${language}: the null is a deferral`).not.toBeNull();
+        expect(kernelDeferred(filePath, broken!, language as Language), `${language}: the null is a deferral`).toBe(true);
+        // The memo holds the hoisted text for the fallback, or none where the
+        // kernel applied the language's preParse itself (the fallback applies it).
+        if (kernelAppliesPreParse(language)) {
+          expect(takeDeferredPreParse(filePath, broken!, language as Language), `${language}: no hoisted text`).toBeNull();
+        } else {
+          expect(takeDeferredPreParse(filePath, broken!, language as Language), `${language}: the null is a deferral`).not.toBeNull();
+        }
         const viaRoute = canon(extractFromSource(filePath, broken!, language as Language));
         process.env.CODEGRAPH_KERNEL = '0';
         const viaWasm = canon(extractFromSource(filePath, broken!, language as Language));

@@ -31,6 +31,7 @@ import {
   tryKernelExtract,
   tryKernelExtractRaw,
   takeDeferredPreParse,
+  kernelDeferred,
   kernelRoutes,
   decodeExtractBuffers,
 } from '../src/extraction/kernel';
@@ -103,16 +104,27 @@ const WHOLE_PAIR = '😀';
 const ENV_KEYS = ['CODEGRAPH_KERNEL', 'CODEGRAPH_KERNEL_LANGS'] as const;
 let savedEnv: Record<string, string | undefined>;
 
-/** Counts the kernel's extract calls while `fn` runs. */
+/**
+ * Counts the kernel's extract calls while `fn` runs: a file (`extractFile`,
+ * or `extractFileAsWritten` for a language whose preParse the kernel applies
+ * itself) or a document.
+ */
 function kernelCalls<T>(fn: () => T): { value: T; calls: number } {
   const kernel = getKernel() as KernelModule;
   const extractFile = kernel.extractFile;
+  const extractFileAsWritten = kernel.extractFileAsWritten;
   const extractDocument = kernel.extractDocument;
   let calls = 0;
   kernel.extractFile = ((...args: Parameters<KernelModule['extractFile']>) => {
     calls++;
     return extractFile.apply(kernel, args);
   }) as KernelModule['extractFile'];
+  if (extractFileAsWritten) {
+    kernel.extractFileAsWritten = ((...args: Parameters<NonNullable<KernelModule['extractFileAsWritten']>>) => {
+      calls++;
+      return extractFileAsWritten.apply(kernel, args);
+    }) as KernelModule['extractFileAsWritten'];
+  }
   if (extractDocument) {
     kernel.extractDocument = ((...args: Parameters<NonNullable<KernelModule['extractDocument']>>) => {
       calls++;
@@ -123,6 +135,7 @@ function kernelCalls<T>(fn: () => T): { value: T; calls: number } {
     return { value: fn(), calls };
   } finally {
     kernel.extractFile = extractFile;
+    if (extractFileAsWritten) kernel.extractFileAsWritten = extractFileAsWritten;
     if (extractDocument) kernel.extractDocument = extractDocument;
   }
 }
@@ -179,6 +192,7 @@ describe.skipIf(!kernelBuilt)('a text that is not well-formed UTF-16 is the refe
           expect(direct.calls, 'kernel calls from tryKernelExtract').toBe(0);
           // Nothing was remembered for the file: no memo slot was written.
           expect(takeDeferredPreParse(filePath, text, language)).toBeNull();
+          expect(kernelDeferred(filePath, text, language)).toBe(false);
 
           const raw = kernelCalls(() => tryKernelExtractRaw(filePath, text, language));
           expect(raw.value, 'tryKernelExtractRaw').toBeNull();

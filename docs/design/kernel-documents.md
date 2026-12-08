@@ -103,7 +103,7 @@ counted by the parity sweep (`scripts/kernel-parity.mjs`, documents mode) and pi
 |---|---|
 | `part-deferred` | A part's walker deferred: a tree with an error and a character outside ASCII, under the part language's error-tree policy. |
 | `part-timeout` | A part's parse ran past the document's deadline (one deadline for the whole document). |
-| `part-preparse` | The part's language has a `preParse` hook that might change the part. The hooks are not ported yet: TypeScript's `EXPORT_TYPE_STAR_HINT` and `VARIANCE_HINT` (each by the hook's own cheap test); TypeScript's `blankFlowSyntax`, for a TypeScript or TSX part when the document's path ends in `.js`, `.jsx`, `.mjs` or `.cjs` (case-sensitive), which a document's path can, since a file is a document by its language and a project can map any extension to Svelte (tested by the path alone, wider than the reference's path-and-`@flow` test, never narrower); and JavaScript's `mayHoldJsx` (a `</` or `/>` in the text). |
+| `part-preparse` | The part's language has a `preParse` hook that might change the part and the kernel does not apply it yet: JavaScript's and JSX's (`mayHoldJsx`, a `</` or `/>` in the text, the hook's own first test). TypeScript's, TSX's and C#'s hooks are applied by the kernel (`codegraph-kernel/src/preparse/`, `docs/design/kernel-preparse.md`), with the document's path, and such a part is read from the text its hook writes: until 2026-12-08 a TypeScript or TSX part deferred here for `EXPORT_TYPE_STAR_HINT`, `VARIANCE_HINT` and `blankFlowSyntax` (under a document path ending in `.js`, `.jsx`, `.mjs` or `.cjs`). |
 | `part-errors` | A part's walker wrote an error the document cannot read back as a value. No walker writes one today; only the one warning the walkers write (no symbols) is recognised, exactly. Pinned by a Rust test. |
 | `scan-budget` | The markup scan passed its work budget (64 steps a code unit plus 2^20). The reference's scanner rescans a line in a few corners (an escaped quote after an escaped quote, repeated); the port counts its steps and defers rather than spend what the reference spends. Vue's scanners count against the same budget and defer template literals nested past 256 levels (Vue results, below). |
 | guards | The whole document runs under the walker's guards: the stack guard (`defer: nesting too deep for the native walker`) and the arena budget. |
@@ -129,8 +129,9 @@ For Razor (`.cshtml` views, `.razor` Blazor components) the kind and the languag
 `razor` (`razor → razor` in `DOCUMENT_KINDS`, `razor` in `DEFAULT_ROUTED`, its parts read with
 C#, JavaScript and TypeScript). The classes read the same, with four things of its own:
 
-- C#'s `preParse` hook (`blankCsharpPreprocessorDirectives`) is ported in `parts.rs`: a C# part is
-  read from the text the hook writes and never defers by `part-preparse`.
+- C#'s `preParse` hook (`blankCsharpPreprocessorDirectives`) is applied by the kernel
+  (`preparse/csharp.rs`, first ported in `parts.rs` for Razor): a C# part is read from the text the
+  hook writes and never defers by `part-preparse`. So is a TypeScript script's.
 - A Razor view keeps only its parts' references, as the reference does: it reads no part's errors
   and never defers by `part-errors`.
 - `scan-budget`: Razor's scans share one budget of the same size (`razor_script.rs`), the brace
@@ -159,9 +160,13 @@ a BOM, a last line without a newline and a last line outside the BMP each have a
 `doc/parts.rs` reads a part with the language's walker under the document's guards, and owns what
 `TreeSitterExtractor.extract` and the kernel's TypeScript route do around a walk:
 
-- the `preParse` hook (deferred, above), tested on the part's text and the document's path: the
-  reference reads a part with `new TreeSitterExtractor(documentPath, text, language)`, so every
-  test it makes of a path is made on the document's, and the walker is given the same path;
+- the `preParse` hook, with the document's path: the reference reads a part with `new
+  TreeSitterExtractor(documentPath, text, language)`, so every test it makes of a path is made on
+  the document's, and the walker is given the same path. TypeScript's (and TSX's) and C#'s are
+  applied (`crate::preparse`, `docs/design/kernel-preparse.md`): the walker reads the text the
+  hook writes, a re-export's statement from the part as written where TypeScript's hook says so,
+  and the CommonJS references from the text the hook wrote, as `TreeSitterExtractor` reads them.
+  JavaScript's is not ported yet, and a JavaScript part it might change defers (above);
 - `commonJsRequireRefs`, ported with the comment stripper it reads through.
 
 A part's rows come back through `doc/values.rs` as values; the fold (`doc/fold.rs`, line for line
@@ -609,7 +614,9 @@ server repository's views, aspnetcore, eShop, blazor-samples) and roslyn's views
 4. **Port the patterns by hand**, matched as JavaScript backtracks them, and give any scan that
    could rescan a step budget and a deferral class of its own.
 5. **Defer what is not sure.** A part whose reading depends on a hook that is not ported, a part
-   the walker defers, a deadline passed: each is a class, counted and pinned by a test.
+   the walker defers, a deadline passed: each is a class, counted and pinned by a test. A hook the
+   kernel applies (`crate::preparse::PRE_PARSE`) is applied to a part by `parts.rs` with the
+   document's path; nothing more is needed for a new format.
 6. **Check the wire.** If the format sets a reference language or `filePath`, or gives nodes
    another language, it already fits; anything else is an ABI change.
 7. **Prove it:** the parity sweep over real projects in documents mode, the parts gate, graphs

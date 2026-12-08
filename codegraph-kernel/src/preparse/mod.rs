@@ -1,0 +1,335 @@
+//! The pre-parse hooks: a language's `preParse` (`LanguageExtractor`,
+//! `src/extraction/tree-sitter-types.ts`), a rewrite of a file's text just
+//! before the grammar parses it, to get past a gap in the grammar, applied by
+//! the kernel itself (`docs/design/kernel-preparse.md`).
+//!
+//! One file per language, each function a port of one TypeScript function
+//! with its name in snake case, on UTF-16 code units (`crate::jstext`): the
+//! reference's patterns are JavaScript's without the `u` flag, so they match
+//! code units, and every pattern is written out by hand as the JavaScript
+//! engine matches it (no regex crate: its classes, `\b` and backtracking are
+//! not JavaScript's). Each port says why it matches the same texts and writes
+//! the same text.
+//!
+//! [`apply`] is the hook as the route asks for it: `None` for the text as it
+//! is, which most files are, found by a cheap test on the UTF-8 bytes that is
+//! exact or wider than the hook's own first test, so such a file costs one
+//! scan of its bytes and no conversion. The languages whose hook this binary
+//! applies are [`PRE_PARSE`] (`contractInfo().preParse`).
+
+pub mod csharp;
+pub mod typescript;
+
+use crate::jstext::{is_space, starts_with_ascii};
+
+/// The language ids whose `preParse` this binary applies itself
+/// (`contract_info().pre_parse`). `tsx` is TypeScript's extractor
+/// (`languages/index.ts`), and its hook TypeScript's.
+pub const PRE_PARSE: [&str; 3] = ["csharp", "typescript", "tsx"];
+
+/// What the grammar is to parse for a file of `language` at `file_path`
+/// whose text as written is `text`.
+pub struct Prepared {
+    /// The text the hook wrote, or `None` for the text as it is.
+    pub text: Option<String>,
+    /// The text as written, for the walker to read a re-export's statement
+    /// from (TypeScript's `reExportAsWritten`): set when the hook changed the
+    /// text and `blanksExportTypeStar(text as written)`, as
+    /// `TreeSitterExtractor.importSource` decides it.
+    pub re_exports_as_written: bool,
+}
+
+/// The `defer:` a hook's output that is not well-formed UTF-16 gives (half of
+/// a surrogate pair, which a Rust string cannot hold). No hook this binary
+/// applies can write one (`docs/design/kernel-preparse.md`); the reference
+/// reads such a file.
+pub const ILL_FORMED: &str = "defer: preparse-ill-formed: the text a pre-parse hook wrote is not well-formed UTF-16";
+
+/// `EXTRACTORS[language].preParse(text, filePath)`, for a language of
+/// [`PRE_PARSE`]. `Err` for any other language (the kernel cannot know what
+/// that language's hook would have written), and the `defer:` of
+/// [`ILL_FORMED`].
+pub fn apply(language: &str, file_path: &str, text: &str) -> Result<Prepared, String> {
+    let units = match language {
+        "csharp" => csharp::pre_parse(text),
+        "typescript" | "tsx" => typescript::pre_parse(file_path, text),
+        _ => return Err(format!("the kernel applies no pre-parse hook for {language}")),
+    };
+    let Some(units) = units else {
+        return Ok(Prepared { text: None, re_exports_as_written: false });
+    };
+    let rewritten = units_to_string(&units)?;
+    // A hook returns units only when it wrote a space over a unit that was
+    // none (a `#`, a `|`, a `?`, `typeof`, `opaque`, `...`, `type`, `in`,
+    // `out`), so the text differs from the one written.
+    debug_assert!(rewritten != text);
+    let re_exports_as_written = language != "csharp" && typescript::blanks_export_type_star_str(text);
+    Ok(Prepared { text: Some(rewritten), re_exports_as_written })
+}
+
+/// The cheap test of [`apply`] alone: whether `language`'s hook might change
+/// `text` at `file_path`, by its bytes (and, for TypeScript under a Flow path,
+/// the first 4,096 units). `false` means the hook leaves the text as it is.
+pub fn may_change(language: &str, file_path: &str, text: &str) -> bool {
+    match language {
+        "csharp" => csharp::may_change(text),
+        "typescript" | "tsx" => typescript::may_change(file_path, text),
+        _ => false,
+    }
+}
+
+/// A text a pattern's hint reads, as UTF-16 code units (`&[u16]`) or as the
+/// UTF-8 bytes of a Rust string (`&[u8]`), positions in its own units. Every
+/// hint anchors on ASCII and reads only ASCII units and JavaScript's `\s`,
+/// each of which is one code unit (every JavaScript space is in the BMP), so
+/// the two read the same matches: a UTF-8 position is only ever asked at a
+/// character boundary (after an ASCII unit or a whole space).
+pub trait Seq {
+    /// The unit at `i` when it is ASCII.
+    fn ascii_at(&self, i: usize) -> Option<u8>;
+    /// When a JavaScript space (`\s`) starts at `i`, its length in this
+    /// sequence's positions; else 0.
+    fn space_len(&self, i: usize) -> usize;
+    /// `ascii` stands at `i`.
+    fn has_ascii(&self, i: usize, ascii: &[u8]) -> bool;
+    /// The first `i >= from` where the ASCII unit `b` stands.
+    fn find_ascii(&self, b: u8, from: usize) -> Option<usize>;
+    /// The first `i >= from` where the ASCII unit `a` or `b` stands.
+    fn find_either(&self, a: u8, b: u8, from: usize) -> Option<usize>;
+}
+
+impl Seq for [u16] {
+    fn ascii_at(&self, i: usize) -> Option<u8> {
+        self.get(i).filter(|&&u| u < 0x80).map(|&u| u as u8)
+    }
+    fn space_len(&self, i: usize) -> usize {
+        usize::from(self.get(i).is_some_and(|&u| is_space(u)))
+    }
+    fn has_ascii(&self, i: usize, ascii: &[u8]) -> bool {
+        starts_with_ascii(self, i, ascii)
+    }
+    fn find_ascii(&self, b: u8, from: usize) -> Option<usize> {
+        let b = u16::from(b);
+        find_first(self.get(from..)?, |u| u == b).map(|k| from + k)
+    }
+    fn find_either(&self, a: u8, b: u8, from: usize) -> Option<usize> {
+        let (a, b) = (u16::from(a), u16::from(b));
+        find_first(self.get(from..)?, |u| u == a || u == b).map(|k| from + k)
+    }
+}
+
+impl Seq for [u8] {
+    fn ascii_at(&self, i: usize) -> Option<u8> {
+        self.get(i).copied().filter(|&b| b < 0x80)
+    }
+    fn space_len(&self, i: usize) -> usize {
+        let Some(&b) = self.get(i) else { return 0 };
+        if b < 0x80 {
+            return usize::from(matches!(b, 0x09..=0x0D | 0x20));
+        }
+        // A character of two or three bytes (every space outside ASCII is in
+        // the BMP); a continuation byte or a four-byte lead is no space.
+        let (cp, len) = match b {
+            0xC2..=0xDF if i + 1 < self.len() => ((u32::from(b & 0x1F) << 6) | u32::from(self[i + 1] & 0x3F), 2),
+            0xE0..=0xEF if i + 2 < self.len() => (
+                (u32::from(b & 0x0F) << 12) | (u32::from(self[i + 1] & 0x3F) << 6) | u32::from(self[i + 2] & 0x3F),
+                3,
+            ),
+            _ => return 0,
+        };
+        if is_space(cp as u16) {
+            len
+        } else {
+            0
+        }
+    }
+    fn has_ascii(&self, i: usize, ascii: &[u8]) -> bool {
+        self.get(i..i + ascii.len()).is_some_and(|w| w == ascii)
+    }
+    fn find_ascii(&self, b: u8, from: usize) -> Option<usize> {
+        find_first(self.get(from..)?, |x| x == b).map(|k| from + k)
+    }
+    fn find_either(&self, a: u8, b: u8, from: usize) -> Option<usize> {
+        find_first(self.get(from..)?, |x| x == a || x == b).map(|k| from + k)
+    }
+}
+
+/// The first index of `v` whose element `hit` accepts. Read sixteen at a
+/// time with a test of the whole block first (which the compiler turns into
+/// vector compares), so a long run with no hit costs little; `position`
+/// alone reads one element at a time.
+#[inline]
+pub fn find_first<T: Copy>(v: &[T], hit: impl Fn(T) -> bool) -> Option<usize> {
+    let mut at = 0;
+    for block in v.as_chunks::<16>().0 {
+        if block.iter().fold(false, |any, &c| any | hit(c)) {
+            return block.iter().position(|&c| hit(c)).map(|k| at + k);
+        }
+        at += 16;
+    }
+    v[at..].iter().position(|&c| hit(c)).map(|k| at + k)
+}
+
+/// `\s*` from `i`: where the run of spaces ends.
+#[inline]
+pub fn skip_spaces<S: Seq + ?Sized>(s: &S, mut i: usize) -> usize {
+    loop {
+        let n = s.space_len(i);
+        if n == 0 {
+            return i;
+        }
+        i += n;
+    }
+}
+
+/// The text of `units`, or the `defer:` of [`ILL_FORMED`] for units a Rust
+/// string cannot hold.
+pub fn units_to_string(units: &[u16]) -> Result<String, String> {
+    if units.iter().all(|&u| u < 0x80) {
+        // An ASCII text: a unit is a byte.
+        let bytes: Vec<u8> = units.iter().map(|&u| u as u8).collect();
+        return String::from_utf8(bytes).map_err(|_| ILL_FORMED.to_string());
+    }
+    String::from_utf16(units).map_err(|_| ILL_FORMED.to_string())
+}
+
+/// The text's code units, converted once (an ASCII text unit for byte).
+pub fn units_of(text: &str) -> Vec<u16> {
+    if text.is_ascii() {
+        text.bytes().map(u16::from).collect()
+    } else {
+        text.encode_utf16().collect()
+    }
+}
+
+/// One named function of a hook alone, for the parity tests (the
+/// `debugPreParseStep` export): `name` is the reference function's in snake
+/// case, `arg` its second argument (a path) where it has one. Text out as a
+/// JSON string, a test's answer as `true` / `false`.
+pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
+    let units = units_of(text);
+    let text_out = |out: Option<Vec<u16>>| -> Result<String, String> {
+        let s = match out {
+            Some(u) => units_to_string(&u)?,
+            None => text.to_string(),
+        };
+        let mut json = String::new();
+        crate::doc::values::push_json_str(&mut json, &s);
+        Ok(json)
+    };
+    let path = (!arg.is_empty()).then_some(arg);
+    match name {
+        "blank_csharp_preprocessor_directives" => text_out(csharp::blank_csharp_preprocessor_directives(&units)),
+        "blank_flow_syntax" => text_out(typescript::blank_flow_syntax(&units, path)),
+        "blank_export_type_star" => text_out(typescript::blank_export_type_star(&units)),
+        "blank_variance_annotations" => text_out(typescript::blank_variance_annotations(&units)),
+        "blanks_export_type_star" => Ok(typescript::blanks_export_type_star(&units).to_string()),
+        "has_flow_pragma" => Ok(typescript::has_flow_pragma(&units).to_string()),
+        "export_type_star_hint" => Ok(typescript::export_type_star_hint(units.as_slice()).to_string()),
+        "variance_hint" => Ok(typescript::variance_hint(units.as_slice()).to_string()),
+        // The same hints read on the UTF-8 bytes, as the cheap test reads them.
+        "export_type_star_hint_bytes" => Ok(typescript::export_type_star_hint(text.as_bytes()).to_string()),
+        "variance_hint_bytes" => Ok(typescript::variance_hint(text.as_bytes()).to_string()),
+        // `arg` is the language, a newline and the path: the cheap test of `apply`.
+        "may_change" => {
+            let (language, path) = arg.split_once('\n').unwrap_or((arg, ""));
+            Ok(may_change(language, path, text).to_string())
+        }
+        other => Err(format!("no pre-parse step {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The two readings of a hint's text agree on every space of JavaScript,
+    /// every character that is no space, and bytes that are no character's
+    /// start.
+    #[test]
+    fn spaces_read_alike_on_units_and_bytes() {
+        for cp in 0..=0xFFFFu32 {
+            let Some(c) = char::from_u32(cp) else { continue };
+            let s = c.to_string();
+            let units: Vec<u16> = s.encode_utf16().collect();
+            let bytes = s.as_bytes();
+            let unit_len = units.as_slice().space_len(0);
+            let byte_len = bytes.space_len(0);
+            assert_eq!(unit_len > 0, byte_len > 0, "{cp:04X}");
+            if byte_len > 0 {
+                assert_eq!(byte_len, s.len(), "{cp:04X}");
+            }
+            for k in 1..bytes.len() {
+                assert_eq!(bytes.space_len(k), 0, "{cp:04X} continuation byte {k}");
+            }
+        }
+        let astral = "\u{1F600}";
+        assert_eq!(astral.as_bytes().space_len(0), 0);
+        assert_eq!(astral.encode_utf16().collect::<Vec<_>>().as_slice().space_len(0), 0);
+        // A lead byte at the end of a cut slice reads no space.
+        assert_eq!([0xE2u8, 0x80].as_slice().space_len(0), 0);
+        assert_eq!(skip_spaces("  \u{A0}\u{2028}x".as_bytes(), 0), 7);
+        assert_eq!(skip_spaces(units_of("  \u{A0}\u{2028}x").as_slice(), 0), 4);
+    }
+
+    /// `find_first` is `position`, at every length and place around its blocks.
+    #[test]
+    fn find_first_is_position() {
+        for n in 0..70usize {
+            for hit in 0..=n {
+                let v: Vec<u16> = (0..n).map(|i| if i == hit { 7 } else { 1 }).collect();
+                assert_eq!(find_first(&v, |c| c == 7), v.iter().position(|&c| c == 7), "{n} {hit}");
+                let b: Vec<u8> = v.iter().map(|&c| c as u8).collect();
+                assert_eq!(find_first(&b, |c| c == 7 || c == 9), b.iter().position(|&c| c == 7), "{n} {hit}");
+            }
+        }
+    }
+
+    #[test]
+    fn apply_refuses_a_language_it_has_no_hook_for() {
+        assert!(apply("javascript", "a.js", "x").is_err());
+        assert!(apply("c", "a.c", "x").is_err());
+        assert!(apply("typescript", "a.ts", "let a = 1;").unwrap().text.is_none());
+        assert!(apply("csharp", "a.cs", "class A {}").unwrap().text.is_none());
+        assert_eq!(apply("csharp", "a.cs", "#if X\nclass A {}\n#endif").unwrap().text.as_deref(), Some("     \nclass A {}\n      "));
+    }
+
+    /// No hook can write half of a surrogate pair: each blanks ASCII units
+    /// and JavaScript's spaces (all in the BMP), or a whole line from a `#`
+    /// to a line feed. A pair beside every construct each rewrites stays
+    /// whole, and the empty text is as it is.
+    #[test]
+    fn no_hook_writes_half_a_pair() {
+        let pair = "\u{1F600}";
+        let shapes = [
+            "#if X😀\n😀#else😀\n#endif😀",
+            "export type * from 'x'😀;😀export type * as n from 'y';",
+            "class A<😀in out T😀, in U> {}\ntype B<const out T> = T;😀",
+            "// @flow\n😀const a: ?😀string = {|😀a: 1|}; import typeof😀 X from 'x'; opaque type T = 1; type O = {a: 1, ...};😀",
+        ];
+        for (language, path) in [("csharp", "a.cs"), ("typescript", "a.js"), ("tsx", "a.jsx"), ("typescript", "a.ts")] {
+            for shape in shapes {
+                for text in [shape.to_string(), shape.replace('😀', ""), format!("{pair}{shape}{pair}")] {
+                    let out = apply(language, path, &text).expect("no deferral");
+                    if let Some(t) = out.text {
+                        // A pair is kept or blanked whole: every surrogate
+                        // unit written is the one the text had there.
+                        let (a, b) = (units_of(&text), units_of(&t));
+                        assert_eq!(a.len(), b.len(), "{language} {text:?}");
+                        for (k, (&x, &y)) in a.iter().zip(&b).enumerate() {
+                            if (0xD800..0xE000).contains(&y) {
+                                assert_eq!(x, y, "{language} {text:?} at {k}");
+                            }
+                            if (0xD800..0xE000).contains(&x) && y != x {
+                                assert_eq!(y, b' ' as u16, "{language} {text:?} at {k}");
+                                let mate = if x < 0xDC00 { k + 1 } else { k - 1 };
+                                assert_eq!(b[mate], b' ' as u16, "{language} {text:?}: half a pair blanked at {k}");
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(apply(language, path, "").unwrap().text.is_none());
+        }
+    }
+}

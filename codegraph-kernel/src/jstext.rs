@@ -1,7 +1,9 @@
-//! A document's text as JavaScript sees it: UTF-16 code units, the unit of
-//! every offset, column and length the reference computes, with JavaScript's
-//! character classes (`\s`, `\w`, `\b`, `.`), `split('\n')`, `trim()` and
-//! `indexOf`, and the line of an offset read from a table built once per text.
+//! A text as JavaScript sees it: UTF-16 code units, the unit of every offset,
+//! column and length the reference computes, with JavaScript's character
+//! classes (`\s`, `\w`, `\b`, `.`, the line terminators of `^` under `m`),
+//! `split('\n')`, `trim()` and `indexOf`, and the line of an offset read from
+//! a table built once per text. Shared by the document layer (`doc/`, where it
+//! is `doc::text`) and the pre-parse hooks (`preparse/`).
 //!
 //! The reference's patterns are written without the `u` flag, so they match
 //! code units, not characters: `.` and `[^…]` take half of a surrogate pair,
@@ -157,6 +159,13 @@ pub fn is_space(u: u16) -> bool {
         u,
         0x09..=0x0D | 0x20 | 0xA0 | 0x1680 | 0x2000..=0x200A | 0x2028 | 0x2029 | 0x202F | 0x205F | 0x3000 | 0xFEFF
     )
+}
+
+/// A line terminator of JavaScript (`\n`, `\r`, U+2028, U+2029): what `^` and
+/// `$` hold beside under the `m` flag, and what `.` does not match.
+#[inline]
+pub fn is_line_terminator(u: u16) -> bool {
+    matches!(u, 0x0A | 0x0D | 0x2028 | 0x2029)
 }
 
 /// JavaScript's `\w` without the `u` flag: `[A-Za-z0-9_]`.
