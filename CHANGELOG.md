@@ -65,6 +65,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A Swift file with a NUL character right after `#if`, `#elseif`, `#else` or `#endif` is now read the same way on every platform.
 - In a long-running session, an edited Erlang module could keep the exported flags it had before the edit, and a module with a single function could lose that function and its calls when the file was synced again; an edited Erlang file is now indexed as if it were read for the first time.
 - Indexing no longer stalls on projects that reuse the same class names across many files, such as a compiler's test suite.
+- Text passed in directly that holds half of a surrogate pair is now read the same way by the native engine and the TypeScript engine.
 
 
 ## [1.6.7] - 2026-11-30
