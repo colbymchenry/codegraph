@@ -430,6 +430,9 @@ export function clearImportResolverMemos(context: ResolutionContext): void {
   PROJECT_FOLDER_SUFFIXES.delete(context);
   pythonModuleIndexes.delete(context);
   pythonStarExportMemos.delete(context);
+  pythonStarCertaintyMemos.delete(context);
+  pythonStarLastMutationMemos.delete(context);
+  pythonStarBuiltinMemos.delete(context);
 }
 
 export function resolveImportPath(
@@ -1431,27 +1434,55 @@ function pythonModuleFileNode(specifier: string, fromFile: string, context: Reso
 /**
  * The names `from <file> import *` binds: the string literals of the module's
  * `__all__` when it assigns one, otherwise every public (non-`_`) name.
- * Returns null for "every public name". Memoised per context.
+ * Returns null for "every public name", or undefined when __all__ is dynamic.
+ * Memoised per context.
  */
-const pythonStarExportMemos = new WeakMap<ResolutionContext, Map<string, Set<string> | null>>();
+const pythonStarExportMemos = new WeakMap<ResolutionContext, Map<string, Set<string> | null | undefined>>();
 
-function pythonStarExports(filePath: string, context: ResolutionContext): Set<string> | null {
+/** Read only literal names and commas, skipping whitespace and Python comments. */
+function pythonLiteralStarItems(text: string): string[] | undefined {
+  const names: string[] = [];
+  const item = /(?:"""([A-Za-z_]\w*)"""|'''([A-Za-z_]\w*)'''|"([A-Za-z_]\w*)"|'([A-Za-z_]\w*)')/y;
+  let at = 0;
+  let needItem = true;
+  while (at < text.length) {
+    if (/\s/.test(text[at]!)) { at++; continue; }
+    if (text[at] === '#') {
+      while (at < text.length && text[at] !== '\n') at++;
+      continue;
+    }
+    if (!needItem) {
+      if (text[at++] !== ',') return undefined;
+      needItem = true;
+      continue;
+    }
+    item.lastIndex = at;
+    const match = item.exec(text);
+    if (!match) return undefined;
+    names.push((match[1] ?? match[2] ?? match[3] ?? match[4])!);
+    at = item.lastIndex;
+    needItem = false;
+  }
+  return names;
+}
+
+function pythonStarExports(filePath: string, context: ResolutionContext): Set<string> | null | undefined {
   let memo = pythonStarExportMemos.get(context);
   if (!memo) {
     memo = new Map();
     pythonStarExportMemos.set(context, memo);
   }
-  if (memo.has(filePath)) return memo.get(filePath)!;
-  let names: Set<string> | null = null;
+  if (memo.has(filePath)) return memo.get(filePath);
+  let names: Set<string> | null | undefined = null;
   const content = context.readFile(filePath);
   if (content && content.includes('__all__')) {
-    // Locate every statement that builds `__all__` on blanked source (so a
-    // docstring mention is ignored), then read the literals from the original
-    // at the same offsets. Only a list written out in full is trusted: one
+    // Locate every statement that builds `__all__` on comment-blanked source
+    // (so a docstring mention is ignored). Only a list written out in full is trusted: one
     // assembled from other names (`__all__ = fields_all + [...]`,
     // `__all__.extend(...)`) is unknown, and falls back to the public names.
     const code = stripCommentsForRegex(content, 'python');
     let literal = true;
+    let seen = false;
     const collected = new Set<string>();
     for (const m of code.matchAll(/^[ \t]*__all__\b[ \t]*(\.|\+=|=|:[^=\n]*=)?[ \t]*(.?)/gm)) {
       const open = m.index! + m[0].length - 1;
@@ -1463,9 +1494,18 @@ function pythonStarExports(filePath: string, context: ResolutionContext): Set<st
         literal = false;
         break;
       }
-      for (const lit of content.slice(open, close).matchAll(/["']([A-Za-z_]\w*)["']/g)) collected.add(lit[1]!);
+      const items = pythonLiteralStarItems(content.slice(open + 1, close));
+      if (!items) {
+        literal = false;
+        break;
+      }
+      seen = true;
+      // A fresh assignment replaces an earlier __all__; only += extends it.
+      if (m[1] !== '+=') collected.clear();
+      for (const name of items) collected.add(name);
     }
-    if (literal && collected.size > 0) names = collected;
+    if (literal && seen) names = collected;
+    else if (!literal) names = undefined;
   }
   memo.set(filePath, names);
   return names;
@@ -1474,6 +1514,59 @@ function pythonStarExports(filePath: string, context: ResolutionContext): Set<st
 function pythonStarAllows(filePath: string, name: string, context: ResolutionContext): boolean {
   const names = pythonStarExports(filePath, context);
   return names ? names.has(name) : !name.startsWith('_');
+}
+
+const pythonStarCertaintyMemos = new WeakMap<ResolutionContext, Map<string, boolean>>();
+const pythonStarLastMutationMemos = new WeakMap<ResolutionContext, Map<string, number>>();
+
+/** Last line that may rebind a module name; deliberately conservative. */
+function pythonStarLastMutation(file: string, context: ResolutionContext): number {
+  let memo = pythonStarLastMutationMemos.get(context);
+  if (!memo) pythonStarLastMutationMemos.set(context, (memo = new Map()));
+  const cached = memo.get(file);
+  if (cached !== undefined) return cached;
+  const source = context.readFile(file);
+  if (source === null) return Number.POSITIVE_INFINITY;
+  const lines = stripCommentsForRegex(source, 'python').split(/\r?\n/);
+  let last = 0;
+  for (let i = 0; i < lines.length; i++) {
+    if (/^\s*(?:from\s+\S+\s+import\b|import\b|del\b|exec\s*\(|(?:async\s+)?for\b|with\b)|(?<![=!<>:])=(?!=)/.test(lines[i]!)) last = i + 1;
+  }
+  if (memo.size >= 8192) memo.delete(memo.keys().next().value!);
+  memo.set(file, last);
+  return last;
+}
+
+/** Whether the forwarding paths for this name have statically known star exports. */
+function pythonStarChainKnown(file: string, name: string, context: ResolutionContext): boolean {
+  let memo = pythonStarCertaintyMemos.get(context);
+  if (!memo) pythonStarCertaintyMemos.set(context, (memo = new Map()));
+  const key = `${file}\0${name}`;
+  const known = memo.get(key);
+  if (known !== undefined) return known;
+  const visit = (path: string, wanted: string, star: boolean, seen: Set<string>, depth: number): boolean => {
+    if (depth > REEXPORT_MAX_DEPTH || seen.has(path)) return false;
+    if (star && pythonStarExports(path, context) === undefined) return false;
+    if (star && !pythonStarAllows(path, wanted, context)) return true;
+    const own = nodesInFileNamed(path, wanted, context).filter(isPythonModuleLevelDef);
+    if (own.length) {
+      // The exported-symbol lookup picks the first local declaration. Only
+      // trust it when no later binding could replace that declaration.
+      return own.length === 1 && pythonStarLastMutation(path, context) < own[0]!.endLine;
+    }
+    const nextSeen = new Set(seen).add(path);
+    const reexports = context.getReExports?.(path, 'python') ?? extractReExports(context.readFile(path) ?? '', 'python');
+    for (const entry of reexports) {
+      if (entry.kind !== 'wildcard' && !(entry.kind === 'named' && entry.exportedName === wanted)) continue;
+      const next = resolveImportPath(entry.source, path, 'python', context);
+      if (!next || !visit(next, entry.kind === 'named' ? entry.originalName : wanted, entry.kind === 'wildcard', nextSeen, depth + 1)) return false;
+    }
+    return true;
+  };
+  const result = visit(file, name, true, new Set(), 0);
+  if (memo.size >= 8192) memo.delete(memo.keys().next().value!);
+  memo.set(key, result);
+  return result;
 }
 
 /**
@@ -4693,6 +4786,38 @@ function findGoPackageMember(
  *  rarely chain barrels more than 2–3 deep; 8 is a generous safety
  *  net that still bounds worst-case work. */
 export const REEXPORT_MAX_DEPTH = 8;
+
+const pythonStarBuiltinMemos = new WeakMap<ResolutionContext, Map<string, string | null>>();
+
+/** A Python star-imported builtin names only a project symbol its module exports.
+ * Search later imports first; an unknown external module may overwrite an earlier binding. */
+export function resolvePythonStarBuiltin(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+  let memo = pythonStarBuiltinMemos.get(context);
+  if (!memo) pythonStarBuiltinMemos.set(context, (memo = new Map()));
+  const key = `${ref.filePath}\0${ref.referenceName}`;
+  const result = (id: string | null): ResolvedRef | null => id === null ? null :
+    { original: ref, targetNodeId: id, confidence: 0.9, resolvedBy: 'import' };
+  if (memo.has(key)) return result(memo.get(key)!);
+  const remember = (id: string | null): ResolvedRef | null => {
+    if (memo!.size >= 8192) memo!.delete(memo!.keys().next().value!);
+    memo!.set(key, id);
+    return result(id);
+  };
+  const reexports = context.getReExports?.(ref.filePath, 'python') ?? extractReExports(context.readFile(ref.filePath) ?? '', 'python');
+  for (let i = reexports.length - 1; i >= 0; i--) {
+    const entry = reexports[i]!;
+    if (entry.kind !== 'wildcard') continue;
+    const file = resolveImportPath(entry.source, ref.filePath, 'python', context);
+    if (!file) return remember(null);
+    // A dynamic __all__ may or may not export this name; guessing would
+    // again connect an unrelated project class to the builtin call.
+    if (!pythonStarChainKnown(file, ref.referenceName, context)) return remember(null);
+    if (!pythonStarAllows(file, ref.referenceName, context)) continue;
+    const target = findExportedSymbol(file, { isDefault: false, isNamespace: false, exportedName: ref.referenceName, memberName: null }, 'python', context, new Set());
+    if (target) return remember(target.id);
+  }
+  return remember(null);
+}
 
 /**
  * Find an exported symbol in `filePath`, following `export { x } from

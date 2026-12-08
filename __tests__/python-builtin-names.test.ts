@@ -15,13 +15,13 @@ import CodeGraph from '../src/index';
 let tempDir: string | undefined;
 let cg: CodeGraph | null = null;
 
-async function index(files: Record<string, string>): Promise<void> {
+async function index(files: Record<string, string>, Engine: typeof CodeGraph = CodeGraph): Promise<void> {
   tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-3232-'));
   for (const [rel, source] of Object.entries(files)) {
     fs.mkdirSync(path.dirname(path.join(tempDir, rel)), { recursive: true });
     fs.writeFileSync(path.join(tempDir, rel), source);
   }
-  cg = await CodeGraph.init(tempDir, { index: true });
+  cg = await Engine.init(tempDir, { index: true });
 }
 
 afterEach(() => {
@@ -108,6 +108,144 @@ describe('a Python builtin written bare (#3232)', () => {
       't.py': 'from other.far import *\n\n\ndef run():\n    raise TimeoutError("late")\n',
     });
     expect(edgesFrom('t.py')).toContain('instantiates TimeoutError@other/far.py');
+  });
+
+  it('does not link an unrelated builtin namesake after an external or unrelated project star import', async () => {
+    await index({
+      'other/far.py': FAR,
+      'helpers.py': 'def fmt(x):\n    return str(x)\n',
+      'third_party.py': 'from json import *\n\ndef run():\n    raise TimeoutError("late")\n',
+      'project_star.py': 'from helpers import *\n\ndef run():\n    raise TimeoutError("late")\n',
+    });
+    for (const file of ['third_party.py', 'project_star.py']) {
+      expect(edgesFrom(file).filter((e) => e.includes('TimeoutError@other/far.py'))).toEqual([]);
+    }
+  });
+
+  it('links the class actually exported by a project star import when another file has a namesake', async () => {
+    await index({
+      'a/far.py': FAR,
+      'local.py': 'class TimeoutError(Exception):\n    pass\n',
+      't.py': 'from local import *\n\ndef run():\n    raise TimeoutError("late")\n',
+    });
+    expect(edgesFrom('t.py')).toContain('instantiates TimeoutError@local.py');
+    expect(edgesFrom('t.py')).not.toContain('instantiates TimeoutError@a/far.py');
+  });
+
+  it('follows a named re-export brought in through a star import', async () => {
+    await index({
+      'a/far.py': FAR,
+      'origin.py': 'class TimeoutError(Exception):\n    pass\n',
+      'bridge.py': 'from origin import TimeoutError\n',
+      't.py': 'from bridge import *\n\ndef run():\n    raise TimeoutError("late")\n',
+    });
+    expect(edgesFrom('t.py')).toContain('instantiates TimeoutError@origin.py');
+    expect(edgesFrom('t.py')).not.toContain('instantiates TimeoutError@a/far.py');
+  });
+
+  it('respects an empty or restrictive __all__ on a star-imported module', async () => {
+    await index({
+      'empty.py': '__all__ = []\nclass TimeoutError(Exception):\n    pass\n',
+      'limited.py': '__all__ = ["Other"]\nclass TimeoutError(Exception):\n    pass\n',
+      'empty_user.py': 'from empty import *\n\ndef run():\n    raise TimeoutError()\n',
+      'limited_user.py': 'from limited import *\n\ndef run():\n    raise TimeoutError()\n',
+    });
+    for (const file of ['empty_user.py', 'limited_user.py']) {
+      expect(edgesFrom(file).filter((e) => e.startsWith('instantiates TimeoutError@'))).toEqual([]);
+    }
+  });
+
+  it('uses the final __all__ after reassignment and includes literal additions', async () => {
+    await index({
+      'removed.py': '__all__ = ["TimeoutError"]\n__all__ = []\nclass TimeoutError(Exception):\n    pass\n',
+      'added.py': '__all__ = []\n__all__ += ["TimeoutError"]\nclass TimeoutError(Exception):\n    pass\n',
+      'removed_user.py': 'from removed import *\n\ndef run():\n    raise TimeoutError()\n',
+      'added_user.py': 'from added import *\n\ndef run():\n    raise TimeoutError()\n',
+    });
+    expect(edgesFrom('removed_user.py')).not.toContain('instantiates TimeoutError@removed.py');
+    expect(edgesFrom('added_user.py')).toContain('instantiates TimeoutError@added.py');
+  });
+
+  it('does not treat a commented-out __all__ item as an export', async () => {
+    await index({
+      'module.py': '__all__ = ["Other", # "TimeoutError"\n]\nclass TimeoutError(Exception):\n    pass\n',
+      't.py': 'from module import *\n\ndef run():\n    raise TimeoutError()\n',
+    });
+    expect(edgesFrom('t.py')).not.toContain('instantiates TimeoutError@module.py');
+  });
+
+  it('recognizes triple-quoted literal names in __all__', async () => {
+    await index({
+      'module.py': '__all__ = ["""TimeoutError"""]\nclass TimeoutError(Exception):\n    pass\n',
+      't.py': 'from module import *\n\ndef run():\n    raise TimeoutError()\n',
+    });
+    expect(edgesFrom('t.py')).toContain('instantiates TimeoutError@module.py');
+  });
+
+  it('does not infer a project binding from a dynamically assembled __all__', async () => {
+    await index({
+      'dynamic.py': 'names = []\n__all__ = names\nclass TimeoutError(Exception):\n    pass\n',
+      't.py': 'from dynamic import *\n\ndef run():\n    raise TimeoutError()\n',
+      'bridge.py': 'from dynamic import *\n',
+      'indirect.py': 'from bridge import *\n\ndef run():\n    raise TimeoutError()\n',
+      'expression.py': '__all__ = ["TimeoutError" if False else "Other"]\nclass TimeoutError(Exception):\n    pass\n',
+      'expression_user.py': 'from expression import *\n\ndef run():\n    raise TimeoutError()\n',
+    });
+    expect(edgesFrom('t.py')).not.toContain('instantiates TimeoutError@dynamic.py');
+    expect(edgesFrom('indirect.py')).not.toContain('instantiates TimeoutError@dynamic.py');
+    expect(edgesFrom('expression_user.py')).not.toContain('instantiates TimeoutError@expression.py');
+  });
+
+  it('prefers the last star import when both project modules export the name', async () => {
+    await index({
+      'first.py': 'class TimeoutError(Exception):\n    pass\n',
+      'second.py': 'class TimeoutError(Exception):\n    pass\n',
+      't.py': 'from first import *\nfrom second import *\n\ndef run():\n    raise TimeoutError()\n',
+    });
+    expect(edgesFrom('t.py')).toContain('instantiates TimeoutError@second.py');
+    expect(edgesFrom('t.py')).not.toContain('instantiates TimeoutError@first.py');
+  });
+
+  it('does not assume an earlier project binding survives a later unknown star import', async () => {
+    await index({
+      'first.py': 'class TimeoutError(Exception):\n    pass\n',
+      't.py': 'from first import *\nfrom third_party_module import *\n\ndef run():\n    raise TimeoutError()\n',
+    });
+    expect(edgesFrom('t.py')).not.toContain('instantiates TimeoutError@first.py');
+  });
+
+  it('resolves a module definition after an unknown star import but not before it', async () => {
+    await index({
+      'defined_last.py': 'from third_party_module import *\nclass TimeoutError(Exception):\n    pass\n',
+      'imported_last.py': 'class TimeoutError(Exception):\n    pass\nfrom third_party_module import *\n',
+      'last_user.py': 'from defined_last import *\n\ndef run():\n    raise TimeoutError()\n',
+      'first_user.py': 'from imported_last import *\n\ndef run():\n    raise TimeoutError()\n',
+    });
+    expect(edgesFrom('last_user.py')).toContain('instantiates TimeoutError@defined_last.py');
+    expect(edgesFrom('first_user.py')).not.toContain('instantiates TimeoutError@imported_last.py');
+  });
+
+  it('rechecks the call when a star-imported module adds the builtin name', async () => {
+    await index({
+      'other/far.py': FAR,
+      'helpers.py': 'def fmt(x):\n    return x\n',
+      't.py': 'from helpers import *\n\ndef run():\n    raise TimeoutError()\n',
+    });
+    expect(edgesFrom('t.py').filter((e) => e.includes('TimeoutError@'))).toEqual([]);
+    fs.writeFileSync(path.join(tempDir!, 'helpers.py'), 'class TimeoutError(Exception):\n    pass\n');
+    await cg!.sync();
+    expect(edgesFrom('t.py')).toContain('instantiates TimeoutError@helpers.py');
+    expect(edgesFrom('t.py')).not.toContain('instantiates TimeoutError@other/far.py');
+  });
+
+  it('resolves star-imported builtins through the compiled CommonJS engine', async () => {
+    const CompiledCodeGraph = require('../dist').default as typeof CodeGraph;
+    await index({
+      'origin.py': 'class TimeoutError(Exception):\n    pass\n',
+      'bridge.py': 'from origin import *\n',
+      't.py': 'from bridge import *\n\ndef run():\n    raise TimeoutError()\n',
+    }, CompiledCodeGraph);
+    expect(edgesFrom('t.py')).toContain('instantiates TimeoutError@origin.py');
   });
 
   it('still links a method of that name called on self', async () => {

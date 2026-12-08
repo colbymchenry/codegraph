@@ -81,6 +81,24 @@ const ENGINE_TAG = 'v1.6.5';
  */
 const REAL_FILES = [
   {
+    project: 'real/openevolve-star-caller',
+    why: '#3687: builtin exception calls after a project star import',
+    url: 'https://raw.githubusercontent.com/algorithmicsuperintelligence/openevolve/49b201e9196a5edbd8c09890f50c77aa2ed5c9d2/examples/tsp_tour_minimization/utils/heat_map_runner.py',
+    sha256: '9ce72de0b517eff9a67ed12d672f1a42fef58af7ef306c6e81906fed47b82810',
+  },
+  {
+    project: 'real/openevolve-star-module',
+    why: '#3687: the star-imported module does not define the builtin exception',
+    url: 'https://raw.githubusercontent.com/algorithmicsuperintelligence/openevolve/49b201e9196a5edbd8c09890f50c77aa2ed5c9d2/examples/tsp_tour_minimization/utils/utils.py',
+    sha256: '46d9b3bdad73cee4f24608527e44373c2a3ff902943208906548236baa19665e',
+  },
+  {
+    project: 'real/openevolve-exception-namesake',
+    why: '#3687: an unrelated exception class must not be selected by name',
+    url: 'https://raw.githubusercontent.com/algorithmicsuperintelligence/openevolve/49b201e9196a5edbd8c09890f50c77aa2ed5c9d2/examples/circle_packing/evaluator.py',
+    sha256: '7fed1c036325e78c45c5390cffa56f4da82a39527721bbdc7c13d55430e7afa4',
+  },
+  {
     project: 'real/echarts-min',
     why: '#3501: minified bundles that hung the pass that links events to listeners',
     tarball: 'https://registry.npmjs.org/echarts/-/echarts-4.0.4.tgz',
