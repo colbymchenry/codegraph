@@ -64,6 +64,11 @@
  * Damaged and scrambled documents draw from the format's own tokens as well
  * (`<script`, `{#`, `<!--`, quotes, backticks, a lone `<`, ...), so script
  * tags turn up inside strings, expressions and comments and nothing closes.
+ * A CFML file (`.cfc`, `.cfm`, `.cfs`) is a document of kind `cfml` the same
+ * way (`--lang cfml` names it, `.cfs` files included); its own tokens are the
+ * tags and the script, query and comment delimiters, its parts the cfscript
+ * and cfquery texts the reference reads in a document the kernel read
+ * (counted by a third extraction with the parts alone routed).
  *
  * Every sweep also reports: files compared whose tree (the reference's) has an
  * error, files deferred by reason (the kernel's text after `defer:`), parse
@@ -169,8 +174,24 @@ const DOC_STRAY = new Map([
   ['vue', ['<script', '<script setup>', '<script setup lang="ts">', '<script lang="tsx">', '</script>', '<template>', '</template>', '<template #x="{ a }">', '{{', '}}', 'v-for="(a, i) in f(b)"', 'v-if="', ':x="', '@click="', 'v-pre', 'v-slot:x="s"', 'export default {', 'methods: {', 'computed: {', 'watch: {', 'defineComponent({', 'this.', '=>', '?.(', '`', '${', '<!--', '-->', '<my-comp', '<KeepAlive>']],
   // Astro's own delimiters: the frontmatter fence, JSX comments, the inline script, the built-ins, the directives, an open map callback.
   ['astro', ['---', '---\n', '{', '}', '{/*', '*/}', '<script', '</script>', '<script is:inline>', '<style', '<Fragment>', '<Code ', '`', '${', '<!--', '-->', 'set:html={', 'class:list={', '=>', '.map((x) => (']],
+  // CFML's: its tags with their closes (a script close upper case and spaced
+  // too), CFML and HTML comments, hashes, quotes, the script that decides the
+  // mode, `queryExecute("`, a byte order mark.
+  ['cfml', [
+    '<cfcomponent>', '<cfcomponent name="A" extends="B" implements="C,D">', '</cfcomponent>',
+    '<cffunction name="f" access="private" returntype="any">', '<cffunction name="">', '</cffunction>',
+    '<cfscript>', '</cfscript>', '</CFSCRIPT >', '<cfquery name="q" datasource="#dsn()#">', '</cfquery>',
+    '<cfset x = f()>', '<cfset var y = "a#b()#c">', '<cfif a() AND NOT b>', '<cfelseif c()>', '<cfelse>', '</cfif>',
+    '<cfreturn g()>', '<cfloop condition="h() and #k()#">', '</cfloop>', '<cfinclude template="x.cfm">',
+    '<cfinclude template="#d#/x.cfm" />', '<cfinterface extends="I,J">', '</cfinterface>', '<cfoutput>', '</cfoutput>',
+    '<cfsilent>', '</cfsilent>', '#m()#', '##', '#', '<!---', '--->', '<!--', '-->', '"', "'", 'component {',
+    'interface {', 'function f() {', 'var v = w();', '}', '//', '/*', '*/', 'queryExecute("', '\ufeff',
+  ]],
 ]);
-const DOC_EXTS = new Map([['.svelte', 'svelte'], ['.vue', 'vue'], ['.astro', 'astro']]);
+/** Document extensions and the file's language; the kind is the language's, a `.cfs` file's `cfml`. */
+const DOC_EXTS = new Map([['.svelte', 'svelte'], ['.vue', 'vue'], ['.astro', 'astro'], ['.cfc', 'cfml'], ['.cfm', 'cfml'], ['.cfs', 'cfscript']]);
+/** The document kind of a document file's language. */
+const docKind = (lang) => (lang === 'cfscript' ? 'cfml' : lang);
 /** `doc`: the format's delimiters (DOC_STRAY) for a document, or false. */
 function damageText(text, rand, doc = false) {
   const chars = Array.from(text);
@@ -206,7 +227,7 @@ function damageText(text, rand, doc = false) {
 }
 /** The file's own tokens (see --scramble), in order of appearance. */
 const TOKEN_RE = /[\p{L}\p{N}_]+|[ \t]+|\r?\n[ \t]*|["'`]+|[^\p{L}\p{N}_\s"'`]/gu;
-function tokensOf(text, doc = false) {
+function tokensOf(text, doc = null) {
   const tokens = text.match(TOKEN_RE) ?? [];
   // A document's delimiters too, as many times as there are tokens of its own.
   if (doc) for (let i = 0, n = Math.max(1, Math.floor(tokens.length / 8)); i < n; i++) tokens.push(doc[i % doc.length]);
@@ -284,10 +305,7 @@ const EXTS = new Map([
   ['.m', 'objc'], ['.mm', 'objc'],
   ['.pas', 'pascal'], ['.dpr', 'pascal'], ['.dpk', 'pascal'], ['.lpr', 'pascal'], // milestone 1 — never .dfm/.fmx (DfmExtractor's); a Pascal .inc rides the .inc detect below
   ['.cbl', 'cobol'], ['.cob', 'cobol'], ['.cobol', 'cobol'], ['.cpy', 'cobol'], // Rust port M1 (`.CBL`/`.CPY` too: extname lowercased below)
-  // CFML: every file takes the engine's own path (extractFromSource, the CFML
-  // extractor) on both arms; its bare script, `<cfscript>` and `<cfquery>`
-  // bodies and tag expressions reach the kernel as cfscript / cfquery parts.
-  ['.cfc', 'cfml'], ['.cfm', 'cfml'], ['.cfs', 'cfscript'],
+  // CFML (`.cfc`, `.cfm`, `.cfs`) is a document: DOC_EXTS.
 ]);
 /** The languages of a CFML file, and the parts the kernel reads in one. */
 const CFML_FAMILY = new Set(['cfml', 'cfscript', 'cfquery']);
@@ -306,7 +324,9 @@ function collect(p, out, root) {
     for (const e of fs.readdirSync(p)) collect(path.join(p, e), out, root ?? p);
   } else if (DOC_EXTS.has(path.extname(p).toLowerCase())) {
     const lang = DOC_EXTS.get(path.extname(p).toLowerCase());
-    if (!langFilter || langFilter.has(lang)) out.push({ file: p, lang, root: root ?? path.dirname(p) });
+    if (!langFilter || langFilter.has(lang) || (CFML_FAMILY.has(lang) && [...CFML_FAMILY].some((l) => langFilter.has(l)))) {
+      out.push({ file: p, lang, root: root ?? path.dirname(p) });
+    }
   } else if (EXTS.has(path.extname(p).toLowerCase())) {
     // Lowercased to match the real indexer's routing (detectLanguage
     // lowercases the extension — `.R` is the dominant real-world casing).
@@ -351,14 +371,28 @@ await loadGrammarsForLanguages([...KERNEL_LANGS, 'cfml', ...DOC_EXTS.values()]);
  * The parts of a document as the reference reads them, by language: a Svelte
  * document's JavaScript `<script>` elements; a Vue document's `<script>`
  * blocks with a body (SFC_SCRIPT_ELEMENT, no JavaScript test), tsx apart.
+ * A CFML document's: the cfscript and cfquery texts its extractor hands a
+ * grammar, counted by reading it once more with the parts alone routed (the
+ * counters of the kernel's entry point, cfmlCalls).
  */
-function documentParts(lang, source) {
+function documentParts(lang, source, rel) {
+  if (docKind(lang) === 'cfml') {
+    const before = { cfscript: cfmlCalls.cfscript.calls, cfquery: cfmlCalls.cfquery.calls };
+    process.env.CODEGRAPH_KERNEL_LANGS = 'cfscript,cfquery';
+    try {
+      extractFromSource(rel, source, lang);
+    } finally {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+    }
+    return { cfscript: cfmlCalls.cfscript.calls - before.cfscript, cfquery: cfmlCalls.cfquery.calls - before.cfquery };
+  }
   const parts = { typescript: 0, tsx: 0, javascript: 0 };
   if (lang === 'vue') {
     for (const m of source.matchAll(new RegExp(SFC_SCRIPT_ELEMENT))) if (m.groups?.content !== undefined) parts[sfcScriptLanguage(m[1] ?? '', 'vue')]++;
     return parts;
   }
   if (lang === 'astro') return astroParts(source);
+  // A Svelte document's: its JavaScript `<script>` elements, by language.
   if (lang !== 'svelte') return parts;
   for (const e of sfcMarkupElements(source, 'svelte')) {
     if (e.tag !== 'script' || e.content === undefined || !isJavaScriptBlock(e.attrs)) continue;
@@ -381,7 +415,7 @@ function astroParts(source) {
 const documentStats = new Map();
 function docStats(lang) {
   let s = documentStats.get(lang);
-  if (!s) documentStats.set(lang, (s = { read: 0, deferred: 0, byClass: new Map(), parts: { typescript: 0, tsx: 0, javascript: 0 }, notRouted: 0 }));
+  if (!s) documentStats.set(lang, (s = { read: 0, deferred: 0, byClass: new Map(), parts: {}, notRouted: 0 }));
   return s;
 }
 
@@ -486,6 +520,13 @@ let currentLabel = '';
 const callsByLang = new Map();
 /** The last document that deferred: its path, text and the kernel's error. */
 let lastDocument = null;
+/**
+ * Document calls by kind, and the last one's error: a CFML document's parts
+ * reach the kernel after it (when it defers) under a language a `.cfs`
+ * document has too, so neither is read from the per-language counts.
+ */
+const documentCalls = new Map();
+let lastDocumentError = null;
 {
   const k = kernel.getKernel();
   const extractFile = k.extractFile.bind(k);
@@ -522,18 +563,19 @@ let lastDocument = null;
     const extractDocument = k.extractDocument.bind(k);
     k.extractDocument = (...args) => {
       lastKernelError = null;
+      lastDocumentError = null;
       callsByLang.set(args[3], (callsByLang.get(args[3]) ?? 0) + 1);
+      documentCalls.set(args[2], (documentCalls.get(args[2]) ?? 0) + 1);
       try {
         return extractDocument(...args);
       } catch (err) {
-        note([args[0], args[1], args[3]], err);
+        lastDocumentError = note([args[0], args[1], args[3]], err);
         throw err;
       }
     };
   }
 }
 let engineMm = 0;
-let engineCfml = 0;
 const cfmlParts = () => cfmlCalls.cfscript.calls + cfmlCalls.cfquery.calls;
 const cfmlDeferredParts = () => cfmlCalls.cfscript.deferred + cfmlCalls.cfquery.deferred;
 
@@ -563,7 +605,7 @@ for (const { file, lang: extLang, root } of files) {
   const rand = damage > 0 ? generatorFor(seedPath) : null;
   const srand = scramble > 0 ? generatorFor(`scramble:${seedPath}`) : null;
   const isDoc = DOC_EXTS.has(path.extname(file).toLowerCase());
-  const docStray = isDoc && DOC_STRAY.get(DOC_EXTS.get(path.extname(file).toLowerCase()));
+  const docStray = isDoc && DOC_STRAY.get(docKind(DOC_EXTS.get(path.extname(file).toLowerCase())));
   const tokens = scramble > 0 ? tokensOf(written, docStray) : null;
   for (let variant = 0; variant <= damage + scramble; variant++) {
   const source = variant === 0 ? written : variant <= damage ? damageText(written, rand, docStray) : scrambleText(tokens, srand);
@@ -587,29 +629,30 @@ for (const { file, lang: extLang, root } of files) {
     // A document: the engine's path with the route on. One kernel call reads
     // it whole; a deferral leaves it to the format's TypeScript extractor on
     // both arms, so it is counted by class and not compared.
-    const stats = docStats(lang);
-    const callsBefore = callsByLang.get(lang) ?? 0;
-    lastKernelError = null;
+    const kind = docKind(lang);
+    const stats = docStats(kind);
+    const callsBefore = documentCalls.get(kind) ?? 0;
+    lastDocumentError = null;
     kres = extractFromSource(rel, source, lang);
-    if ((callsByLang.get(lang) ?? 0) === callsBefore) {
+    if ((documentCalls.get(kind) ?? 0) === callsBefore) {
       // The engine's one-slot defer memo holds the last text that deferred, and
       // a read does not clear it: a damaged copy that repeats one, with other
       // copies read in between, is answered without asking the kernel.
       if (lastDocument && lastDocument.rel === rel && lastDocument.source === source && lastDocument.error !== null) {
-        lastKernelError = lastDocument.error;
+        lastDocumentError = lastDocument.error;
       } else {
         stats.notRouted++;
         kernelFailures.push(`${label} (${lang}): the document never reached the kernel (not routed)`);
         continue;
       }
     }
-    if (lastKernelError !== null && lastKernelError.includes('defer:')) lastDocument = { rel, source, error: lastKernelError };
-    if (lastKernelError !== null) {
+    if (lastDocumentError !== null && lastDocumentError.includes('defer:')) lastDocument = { rel, source, error: lastDocumentError };
+    if (lastDocumentError !== null) {
       // A failure is already in kernelFailures (the wrapper's note).
-      if (lastKernelError.includes('defer:')) {
+      if (lastDocumentError.includes('defer:')) {
         deferred++;
         stats.deferred++;
-        const reason = lastKernelError.slice(lastKernelError.indexOf('defer:') + 6).trim();
+        const reason = lastDocumentError.slice(lastDocumentError.indexOf('defer:') + 6).trim();
         // `<class>: …`, or the stack guard's and the arena budget's own messages.
         const cls = reason.startsWith('nesting too deep')
           ? 'nesting'
@@ -623,23 +666,7 @@ for (const { file, lang: extLang, root } of files) {
       continue;
     }
     stats.read++;
-    const parts = documentParts(lang, source);
-    stats.parts.typescript += parts.typescript;
-    stats.parts.tsx += parts.tsx;
-    stats.parts.javascript += parts.javascript;
-  } else if (cfml) {
-    // The engine's path (see cfmlCalls), compared whole: a part the kernel
-    // deferred is the wasm extractor's on both arms. A file whose every
-    // part deferred is counted as a deferred file (and still compared).
-    engineCfml++;
-    const calls = cfmlParts();
-    const deferredBefore = cfmlDeferredParts();
-    kres = extractFromSource(rel, source, lang);
-    const made = cfmlParts() - calls;
-    if (made > 0 && cfmlDeferredParts() - deferredBefore === made) {
-      deferred++;
-      report('cfml-parts-all-deferred', rel);
-    }
+    for (const [part, n] of Object.entries(documentParts(lang, source, rel))) stats.parts[part] = (stats.parts[part] ?? 0) + n;
   } else if (lang === 'objc' && path.extname(file).toLowerCase() === '.mm') {
     // The engine's path (see objcCalls), compared whole: a part the kernel
     // deferred is the wasm extractor's on both arms. (Counted apart from the
@@ -747,15 +774,15 @@ for (const { file, lang: extLang, root } of files) {
 console.log(`\n=== kernel parity: ${filesOk}/${processed} files byte-parity` +
   ` (${filesWithDiffs} with diffs, ${deferred} deferred-to-wasm` +
   (engineMm > 0 ? `; ${engineMm} .mm on the engine path, ${objcCalls.deferred}/${objcCalls.calls} Objective-C kernel calls deferred` : '') +
-  (engineCfml > 0
-    ? `; ${engineCfml} CFML on the engine path, kernel calls deferred: cfscript ${cfmlCalls.cfscript.deferred}/${cfmlCalls.cfscript.calls}, cfquery ${cfmlCalls.cfquery.deferred}/${cfmlCalls.cfquery.calls}`
+  (cfmlParts() > 0
+    ? `; CFML parts (deferred documents' and the parts count's) kernel calls deferred: cfscript ${cfmlCalls.cfscript.deferred}/${cfmlCalls.cfscript.calls}, cfquery ${cfmlCalls.cfquery.deferred}/${cfmlCalls.cfquery.calls}`
     : '') +
   `)` +
   ` | wasm totals: ${totals.nodes} nodes / ${totals.edges} edges / ${totals.refs} refs ===\n`);
 
 console.log(
   `compared: ${compared.clean} on a clean tree, ${compared.errorTree} on a tree with an error ` +
-    `(${compared.errorTreeDiffs} of them with diffs), ${compared.engine} on the engine path (.mm, CFML)` +
+    `(${compared.errorTreeDiffs} of them with diffs), ${compared.engine} on the engine path (.mm)` +
     (compared.documents > 0 ? `, ${compared.documents} documents` : '') +
     (damage > 0 || scramble > 0
       ? ` | ${files.length} files, ${damage} damaged copies and ${scramble} scrambled texts each, seed ${seed}`
@@ -768,7 +795,7 @@ for (const [format, s] of documentStats) {
   console.log(
     `documents ${format}: ${s.read} read, ${s.deferred} deferred${classes ? ` (${classes})` : ''}` +
       `${s.notRouted ? `, ${s.notRouted} never reached the kernel` : ''}` +
-      ` | parts of the documents read: typescript ${s.parts.typescript}, ${s.parts.tsx ? `tsx ${s.parts.tsx}, ` : ''}javascript ${s.parts.javascript}` +
+      ` | parts of the documents read: ${Object.entries(s.parts).filter(([part, n]) => n !== 0 || part === 'typescript' || part === 'javascript').map(([part, n]) => `${part} ${n}`).join(', ') || 'none'}` +
       ` | documents a part deferred: ${[...s.byClass.entries()].filter(([c]) => c.startsWith('part-')).reduce((n, [, k]) => n + k, 0)}`
   );
 }
@@ -796,6 +823,13 @@ if (deferralRate > maxDeferral) {
     `deferral rate ${(deferralRate * 100).toFixed(1)}% exceeds ${(maxDeferral * 100).toFixed(0)}% — kernel likely broken`
   );
   process.exit(1);
+}
+// A format the kernel never read: every document deferred hides it behind the fallback.
+for (const [format, s] of documentStats) {
+  if (s.deferred > 0 && s.read === 0) {
+    console.error(`documents ${format}: every one deferred (${s.deferred}) — the reader likely broken`);
+    process.exit(1);
+  }
 }
 if (kernelFailures.length > 0) {
   console.error(`${kernelFailures.length} kernel failure(s) — each is a finding`);

@@ -50,8 +50,14 @@ On the TypeScript side (`src/extraction/kernel/index.ts`):
 
 - `DOCUMENT_KINDS` maps a language to the kind its files are read as (`svelte → svelte`, `vue → vue`,
   `astro → astro`), and
-  `documentKindOf(filePath, language)` is where a kind that depends on the path (a `.cfs` file, a
-  `.dfm`) will be decided.
+  `documentKindOf(filePath, language)` is where a kind that depends on the path (a `.dfm`) will be
+  decided.
+- A caller may name the kind instead (`tryKernelExtract`'s `documentKind`): a `.cfs` file is a CFML
+  document in a `cfscript` file, and `cfscript` is also the language of a CFML file's parts, which
+  the CFML extractor reads with the same path, text and language as the file (a bare script). The
+  CFML branch of `extractFromSource` names kind `cfml`; a call without it is a part. A named kind
+  is routed by the language whose files are all of that kind (`cfml`), and the one-slot memos
+  (deferral, timeout) hold the kind, so a document that deferred never answers its own part.
 - A document is routed by its **language**, like any file: `svelte` and `vue` are in `DEFAULT_ROUTED`, can be
   named in `CODEGRAPH_KERNEL_LANGS`, and `CODEGRAPH_KERNEL=0` turns it off with everything else.
 - `documentRoute` also asks that the binary reads the kind (`kernelReadsDocument`) and that the
@@ -64,7 +70,9 @@ On the TypeScript side (`src/extraction/kernel/index.ts`):
 
 **The parse worker's fast path.** The worker hands the kernel's raw buffers to the store thread,
 which decodes them with the file's detected language. A document's result is decoded with the
-same language the in-thread path uses (`svelte`), so documents take the fast path. Measured on the
+same language the in-thread path uses (`svelte`), so documents take the fast path. A CFML `.cfc`
+or `.cfm` file does too (its language `cfml` is its kind's); a `.cfs` file does not, since the
+worker cannot name its kind, and goes to `extractFromSource` as before. Measured on the
 main thread, medians of 7: decoding and cloning a result costs 403 ms against 337 ms for the raw
 buffers on carbon-components-svelte, 263 against 198 ms on shadcn-svelte, 27 against 21 ms on the
 SvelteKit repository. A test decodes the raw buffers and the in-thread result of the same file and
@@ -84,6 +92,9 @@ counted by the parity sweep (`scripts/kernel-parity.mjs`, documents mode) and pi
 | `part-errors` | A part's walker wrote an error the document cannot read back as a value. No walker writes one today; only the one warning the walkers write (no symbols) is recognised, exactly. Pinned by a Rust test. |
 | `scan-budget` | The markup scan passed its work budget (64 steps a code unit plus 2^20). The reference's scanner rescans a line in a few corners (an escaped quote after an escaped quote, repeated); the port counts its steps and defers rather than spend what the reference spends. Vue's scanners count against the same budget and defer template literals nested past 256 levels (Vue results, below). |
 | guards | The whole document runs under the walker's guards: the stack guard (`defer: nesting too deep for the native walker`) and the arena budget. |
+| `tag-timeout` | CFML: a parse of the tag text (the first, or one of the re-parses after a `<cfscript>` body is blanked) ran past the document's deadline. |
+| `tag-depth` | CFML: the tag walk passed 1,000 levels of nested tags. The reference recurses on the JavaScript stack and overflowed it at 6,000 nested `<div>` and between 8,000 and 10,000 nested `<cfif>` on the main thread; the walk defers well before. |
+| `tag-range` | CFML: a line below 1 or a column below 0, which the reference's arithmetic could give and the walk's positions do not. No text is known to reach it. |
 
 On the Svelte projects below, 75 of 6,963 documents deferred, all of them `part-preparse`:
 69 for `mayHoldJsx` (a JavaScript script holding `</` or `/>`, usually in a string) and 6 for
@@ -300,6 +311,46 @@ site):
   every covered range for every line takes 19, 215 and 2,641 ms). The kernel's time grows with the
   size in all three shapes; the same results on both sides. The projects' own speed was not
   measured in this change.
+
+## CFML results
+
+A CFML file is a document of kind `cfml` in a `cfml` file (`.cfc`, `.cfm`) or a `cfscript` one
+(`.cfs`), read by `doc/cfml.rs` as `cfml-extractor.ts` reads it: the two modes, the tag walk over
+the tag grammar's tree (vendored unpatched, parsed as UTF-16 as the wasm parses it), the re-parse
+loop for a `<cfscript>` body that ran over a close tag, and the parts (a bare script whole, each
+`<cfscript>` body, the tag expressions as one synthesized text, each `<cfquery>` body) read by the
+cfscript walker through `parts.rs` and folded back in the reference's order. `parts.rs` gained
+`cfscript` and `cfquery` in its part languages and a dispatch to their walker; nothing else in the
+shared layer changed.
+
+Fifteen projects (Preside-CMS, TestBox, cfwheels, qb, ContentBox, MasaCMS, coldbox-platform,
+commandbox, FarCry core, fw1, and five tag-based applications: Galleon, Soundings, com.sebtools,
+lighthousepro, Model-Glue) and Lucee, file by file:
+
+- **Tag trees:** the native UTF-16 tree equals the wasm tree node for node on all 13,568 files
+  (11,237 clean and ASCII, 2,271 clean with characters outside ASCII, 60 with an error), 40,704
+  damaged and 122,112 scrambled texts. Parsed as UTF-8, 1,371 of them differ, every one a tree with
+  an error.
+- **Documents:** 13,568, every one read by the kernel, none deferred; 0 differences from the
+  reference in emission order, 0 kernel failures.
+- **Parts alone:** every part the reference hands a grammar, read by the kernel's part function
+  against `new TreeSitterExtractor`: 18,157 (14,858 cfscript, 3,299 cfquery), every one read, 0
+  differences.
+- **Graphs:** each project but Lucee indexed with the kernel and with `CODEGRAPH_KERNEL=0` gives
+  the same graph as the build before this change, as do the 26 projects of other languages and
+  the test fixtures.
+- **Damaged texts** (three copies, two seeds): 53,472 texts, 0 differences, 0 failures, none
+  deferred. **Scrambled texts** (six a file, two seeds): 106,944, the same. **Random texts** from
+  the format's own pieces: 180,000 as `.cfc` and 60,000 as `.cfs`, three seeds, 0 differences;
+  2 deferred (`part-timeout`: a part that parsed past the deadline, on both arms).
+- **Other formats through the CFML entry:** 2,374 files of five projects in other languages and
+  the test fixtures, each as a `.cfc`, a `.cfm` and a `.cfs`: 0 failures, 0 differences.
+- **Speed** (macOS, medians of 7, interleaved), generated files at 0.3, 1.2 and 3.9 MB, the
+  kernel against the reference: 0.4 to 0.6 of the reference's time in seven shapes (a bare-script
+  component, one large `<cfscript>`, thousands of `<cffunction>` tags, of small `<cfscript>`
+  blocks, of `#…#` expressions, plain HTML, nested `<cfif>` ladders); thousands of `<cfinclude>`
+  tags 47 / 198 / 623 ms against 112 / 728 / 9,629 ms (the reference looks up each include's
+  scope over every node). The kernel grows with the file's size in every shape.
 
 ## A recipe for the next format
 

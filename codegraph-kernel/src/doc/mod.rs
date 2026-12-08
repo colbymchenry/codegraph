@@ -26,6 +26,7 @@
 //! - `part-errors`: a part's walker wrote an error the document cannot read
 //!   as values (no walker writes one today);
 //! - `scan-budget`: the markup scan passed its work budget (`sfc.rs`);
+//! - `tag-timeout`, `tag-depth`, `tag-range`: a CFML file's own (`cfml.rs`);
 //! - the stack guard's and the arena budget's own messages, for the whole
 //!   document, which runs under the same guards as a walker.
 //!
@@ -34,6 +35,7 @@
 //! (`{"language":"cpp"}`), which decode applies after it stamps the file's.
 
 pub mod astro;
+pub mod cfml;
 pub mod fold;
 pub mod parts;
 pub mod sfc;
@@ -47,7 +49,7 @@ pub mod vue_template;
 use crate::buffers::EmitOut;
 
 /// The document kinds this binary reads (`contract_info().documents`).
-pub const DOCUMENTS: [&str; 3] = ["svelte", "vue", "astro"];
+pub const DOCUMENTS: [&str; 4] = ["svelte", "vue", "astro", "cfml"];
 
 /// Read a document of kind `kind` in a file of language `language` whole.
 /// The caller (`extract_document`) runs it under the guards `extract_file`
@@ -58,6 +60,8 @@ pub fn extract(file_path: &str, content: &str, kind: &str, language: &str) -> Re
         ("svelte", "svelte") => svelte::extract(file_path, content)?,
         ("vue", "vue") => vue::extract(file_path, content)?,
         ("astro", "astro") => astro::extract(file_path, content)?,
+        // A `.cfc` / `.cfm` file is language `cfml`, a `.cfs` file `cfscript`.
+        ("cfml", "cfml") | ("cfml", "cfscript") => cfml::extract(file_path, content)?,
         _ => return Err(format!("the kernel reads no document of kind {kind} in a {language} file")),
     };
     Ok(values::emit(&values, t0.elapsed().as_secs_f64() * 1000.0))
@@ -184,6 +188,7 @@ pub fn debug(op: &str, content: &str, arg: &str) -> Result<String, String> {
             }
             out.push(']');
         }
+        "isBareScriptCfml" => return Ok(cfml::is_bare_script(t.units()).to_string()),
         other => return Err(format!("no document scan {other}")),
     }
     Ok(out)

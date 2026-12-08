@@ -20,11 +20,22 @@
  * result is decoded with. A Svelte component is kind `svelte` in a `svelte`
  * file, a Vue component kind `vue` in a `vue` file;
  * a Delphi form would be kind `dfm` in a `pascal` file, and a `.cfs` file
- * kind `cfml` in a `cfscript` file (documentKindOf). Routing is by the
+ * kind `cfml` in a `cfscript` file (named by its caller, below). Routing is by the
  * file's language like any language (`svelte`, `vue`, in DEFAULT_ROUTED; named in
  * CODEGRAPH_KERNEL_LANGS the same way; off with the kill switch).
  * An Astro component is kind `astro` in an `astro` file, its frontmatter and
  * JavaScript `<script>` elements read as TypeScript parts.
+ * A CFML file is kind `cfml` in a `cfml` file (`.cfc`, `.cfm`) or a
+ * `cfscript` one (`.cfs`), but `cfscript` is also the language of a CFML
+ * file's parts, and the CFML extractor's call for a `.cfs` file's bare
+ * script has the file's own path, text and language: nothing in the call
+ * tells the document from its part. So the CFML branch of extractFromSource
+ * names the kind (tryKernelExtract's `documentKind`), and a call without it
+ * is a part, whatever its path. A CFML document is routed by `cfml`, the
+ * kind's own language, for a `.cfs` file too (`CODEGRAPH_KERNEL_LANGS=cfscript`
+ * routes the parts alone, as before documents), and the two memos below
+ * hold the kind, so a `.cfs` document that deferred never answers its own
+ * part's call.
  * `extractFromSource` asks tryKernelExtract first and runs the format's
  * TypeScript extractor on null, the reference and the fallback. The kernel
  * reads a document's embedded scripts (its parts) itself, inside the one
@@ -385,20 +396,33 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // on real projects, damaged and scrambled texts; a component whose part the
   // walker defers or TypeScript's preParse hook may change defers.
   'astro',
+  // CFML (2026-12-08): every `.cfc`, `.cfm` and `.cfs` file is a document of
+  // kind `cfml`, read whole by the kernel (tag walk, re-parse loop, parts,
+  // tag expressions), at parity in emission order with the CFML extractor on
+  // real projects, damaged, scrambled and random texts
+  // (docs/design/kernel-documents.md, "CFML results"). A file the kernel
+  // cannot be sure of (a parse past the deadline, markup nested past the tag
+  // walk's cap, a part that defers) defers, and the CFML extractor reads it,
+  // its parts through the kernel as before. Routes `.cfs` documents too:
+  // `cfml` is the kind's language (see the header).
+  'cfml',
 ]);
 
 /**
  * The document kind of a language every file of which is a document (a
  * template format the kernel reads whole, `extractDocument`). A kind is not a
  * language: a format read in files of a grammar language by their extension
- * (a Delphi form in `pascal`, Objective-C++ in `objc`, a `.cfs` file in
- * `cfscript`) gets its kind from {@link documentKindOf} by the path, next to
+ * (a Delphi form in `pascal`, Objective-C++ in `objc`) gets its kind from
+ * {@link documentKindOf} by the path, next to
  * the check that keeps it off the language's walker today (isDelphiForm).
  */
 const DOCUMENT_KINDS: Partial<Record<Language, string>> = {
   svelte: 'svelte',
   vue: 'vue',
   astro: 'astro',
+  // Not `cfscript`: a `.cfs` document is named by the CFML branch of
+  // extractFromSource (tryKernelExtract's `documentKind`), as its part is not.
+  cfml: 'cfml',
 };
 
 /** The document kind the kernel reads `filePath` of `language` as, or undefined for a language's file. */
@@ -416,6 +440,9 @@ const DOCUMENT_PART_GRAMMARS: Record<string, readonly Language[]> = {
   svelte: ['typescript', 'javascript'],
   vue: ['typescript', 'tsx', 'javascript'],
   astro: ['typescript'],
+  // The tag grammar too: without it the CFML extractor reports
+  // `cfml grammar not loaded` for a tag-based file.
+  cfml: ['cfml', 'cfscript', 'cfquery'],
 };
 
 /** Whether the kernel reads documents of `kind` now: in the binary, and the reference's grammars for its parts loaded. */
@@ -427,6 +454,17 @@ function documentReadable(kind: string): boolean {
 function documentRoute(filePath: string, language: Language): string | undefined {
   const kind = documentKindOf(filePath, language);
   return kind !== undefined && isRouted(language) && documentReadable(kind) ? kind : undefined;
+}
+
+/** The language a document kind is routed by: the one whose files are all documents of it (`cfml` for kind `cfml`). */
+function kindLanguage(kind: string): Language | undefined {
+  return (Object.keys(DOCUMENT_KINDS) as Language[]).find((language) => DOCUMENT_KINDS[language] === kind);
+}
+
+/** Whether a document of `kind`, named by the caller, goes to the kernel now: routed by the kind's language, and readable. */
+function namedDocumentRoutes(kind: string): boolean {
+  const language = kindLanguage(kind);
+  return language !== undefined && isRouted(language) && documentReadable(kind);
 }
 
 /**
@@ -550,9 +588,10 @@ function kernelExtract(
   source: string,
   pre: string,
   language: Language,
-  budgetMs: number
+  budgetMs: number,
+  documentKind?: string
 ): KernelBuffers {
-  const kind = documentRoute(filePath, language);
+  const kind = documentKind ?? documentRoute(filePath, language);
   if (kind !== undefined) return kernel.extractDocument!(filePath, pre, kind, language, budgetMs);
   return kernel.extractFile(filePath, pre, language, budgetMs, signatureSourceFor(source, pre, language));
 }
@@ -572,7 +611,7 @@ const warned = new Set<string>();
  * already-blanked source instead of re-running preParse. Source is matched by
  * string identity — the worker passes the same string through every seam.
  */
-let deferSlot: { filePath: string; source: string; language: Language; pre: string } | null = null;
+let deferSlot: { filePath: string; source: string; language: Language; kind: string | undefined; pre: string } | null = null;
 
 /**
  * One-slot timeout memo, beside deferSlot: the LAST file whose native parse
@@ -581,25 +620,31 @@ let deferSlot: { filePath: string; source: string; language: Language; pre: stri
  * wasm path, which runs the same tree-sitter and would only spend the budget
  * a second time.
  */
-let timeoutSlot: { filePath: string; source: string; language: Language; budgetMs: number } | null = null;
+let timeoutSlot: { filePath: string; source: string; language: Language; kind: string | undefined; budgetMs: number } | null = null;
 
 /** The budget a just-timed-out file ran past, if it matches. */
-function takeTimedOut(filePath: string, source: string, language: Language): number | null {
+function takeTimedOut(filePath: string, source: string, language: Language, kind = documentKindOf(filePath, language)): number | null {
   return timeoutSlot && timeoutSlot.filePath === filePath && timeoutSlot.source === source &&
-    timeoutSlot.language === language ? timeoutSlot.budgetMs : null;
+    timeoutSlot.language === language && timeoutSlot.kind === kind ? timeoutSlot.budgetMs : null;
 }
 
-/** The hoisted preParse output for a just-deferred file, if it matches. */
+/**
+ * The hoisted preParse output for a just-deferred file, if it matches. `kind`
+ * is the document kind the call was made for (by default the language's, as
+ * the kernel reads it): a `.cfs` document and its part never match.
+ */
 export function takeDeferredPreParse(
   filePath: string,
   source: string,
-  language: Language
+  language: Language,
+  kind: string | undefined = documentKindOf(filePath, language)
 ): string | null {
   if (
     deferSlot &&
     deferSlot.filePath === filePath &&
     deferSlot.source === source &&
-    deferSlot.language === language
+    deferSlot.language === language &&
+    deferSlot.kind === kind
   ) {
     return deferSlot.pre;
   }
@@ -648,7 +693,7 @@ export function tryKernelExtractRaw(
       throw new Error(`kernel buffer ABI ${meta.readUInt8(0)} != expected ${LAYOUT_ABI}`);
     }
     if (storesStandIn(source, pre, language, buffers.arena)) {
-      deferSlot = { filePath, source, language, pre };
+      deferSlot = { filePath, source, language, kind: documentKindOf(filePath, language), pre };
       return null;
     }
     const counts = {
@@ -668,12 +713,12 @@ export function tryKernelExtractRaw(
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (message.includes('defer:')) {
-      deferSlot = { filePath, source, language, pre };
+      deferSlot = { filePath, source, language, kind: documentKindOf(filePath, language), pre };
       return null;
     }
     // The decoded path (extractFromSource) records the timeout from the slot.
     if (message.startsWith('timeout:')) {
-      timeoutSlot = { filePath, source, language, budgetMs };
+      timeoutSlot = { filePath, source, language, kind: documentKindOf(filePath, language), budgetMs };
       return null;
     }
     if (!warned.has(language)) {
@@ -724,23 +769,28 @@ export function materializeKernelResult(
 export function tryKernelExtract(
   filePath: string,
   source: string,
-  language: Language
+  language: Language,
+  // A document kind the caller names (the CFML branch of extractFromSource,
+  // whose `.cfs` document has its own part's language: see the header). Read
+  // as that kind when it routes; without one, the language decides.
+  documentKind?: string
 ): ExtractionResult | null {
-  if (!kernelRoutes(language) || isDelphiForm(filePath, language)) return null;
+  if (documentKind !== undefined ? !namedDocumentRoutes(documentKind) : !kernelRoutes(language) || isDelphiForm(filePath, language)) return null;
+  const kind = documentKind ?? documentKindOf(filePath, language);
   if (!source.isWellFormed()) return null;
   const kernel = getKernel();
   if (!kernel) return null;
-  if (takeDeferredPreParse(filePath, source, language) !== null) return null; // already deferred
-  const timedOut = takeTimedOut(filePath, source, language);
+  if (takeDeferredPreParse(filePath, source, language, kind) !== null) return null; // already deferred
+  const timedOut = takeTimedOut(filePath, source, language, kind);
   if (timedOut !== null) return parseTimeoutResult(filePath, timedOut);
   const t0 = Date.now();
   const pre = preParsedSource(filePath, source, language);
   if (pre !== source && !pre.isWellFormed()) return null;
   const budgetMs = indexParseBudgetMs(pre.length);
   try {
-    const buffers = kernelExtract(kernel, filePath, source, pre, language, budgetMs);
+    const buffers = kernelExtract(kernel, filePath, source, pre, language, budgetMs, documentKind);
     if (storesStandIn(source, pre, language, buffers.arena)) {
-      deferSlot = { filePath, source, language, pre };
+      deferSlot = { filePath, source, language, kind, pre };
       return null;
     }
     const result = decodeExtractBuffers(buffers, filePath, language);
@@ -756,13 +806,13 @@ export function tryKernelExtract(
     // errors take the wasm path — its error RECOVERY is the canonical one;
     // recovery differs between UTF-8 and UTF-16 parsing). Silent by design.
     if (message.includes('defer:')) {
-      deferSlot = { filePath, source, language, pre };
+      deferSlot = { filePath, source, language, kind, pre };
       return null;
     }
     // A parse that ran past its budget is the file's result: the wasm path
     // runs the same tree-sitter and would spend the budget again.
     if (message.startsWith('timeout:')) {
-      timeoutSlot = { filePath, source, language, budgetMs };
+      timeoutSlot = { filePath, source, language, kind, budgetMs };
       return parseTimeoutResult(filePath, budgetMs);
     }
     if (!warned.has(language)) {

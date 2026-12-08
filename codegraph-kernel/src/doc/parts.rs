@@ -21,14 +21,17 @@ use super::text::{index_of, is_space, is_word, starts_with_ascii, trim, Occurren
 use super::values::{self, End, VError, VRef};
 use crate::buffers::edge_kind_index;
 
-/// The languages a part is read with today. csharp, cfscript and cfquery
-/// are the next formats' (their walkers exist; their hooks and error writers
-/// are checked when a format first reads one). tsx (Vue's `lang="tsx"`) runs
+/// The languages a part is read with today. csharp is the next format's
+/// (its walker exists; its hook and error writers are checked when a format
+/// first reads one). tsx (Vue's `lang="tsx"`) runs
 /// TypeScript's `preParse` (`EXTRACTORS.tsx` is the TypeScript extractor),
 /// tested by [`pre_parse_hook`] as TypeScript's, none of JavaScript's JSX
 /// hooks (`readAsWritten`, `standInStored`), and its walker's one error
 /// writer is the parse warning, as for TypeScript.
-pub const PART_LANGUAGES: [&str; 3] = ["typescript", "javascript", "tsx"];
+/// cfscript and cfquery (a CFML file's parts, `cfml.rs`): no `preParse` hook,
+/// no CommonJS references, and their walker's one error writer is
+/// `tree::no_symbols_warning`, as TypeScript's and JavaScript's.
+pub const PART_LANGUAGES: [&str; 5] = ["typescript", "javascript", "tsx", "cfscript", "cfquery"];
 
 /// A part as values: what the reference's `extract()` returns for it.
 pub struct Part {
@@ -162,7 +165,10 @@ pub fn read_part(file_path: &str, text: &str, language: &str) -> Result<Part, St
     if !PART_LANGUAGES.contains(&language) {
         return Err(format!("a document part has no walker for {language}"));
     }
-    let out = crate::tsjs::extract(file_path, text, language);
+    let out = match language {
+        "cfscript" | "cfquery" => crate::cfscript::extract(file_path, text, language),
+        _ => crate::tsjs::extract(file_path, text, language),
+    };
     let out = match out {
         Ok(out) => out,
         Err(e) if e.contains("defer:") => {

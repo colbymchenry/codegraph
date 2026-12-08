@@ -11073,9 +11073,14 @@ export function extractFromSource(
     // CFML never spells one in source) stays `<anonymous>`.
     // Each part a grammar reads goes through the kernel where its language
     // routes, as an Objective-C++ file's parts do (extractObjcpp, below).
-    const extractor = new CfmlExtractor(filePath, source, detectedLanguage,
-      (text, language) => extractWithGrammar(filePath, text, language));
-    result = extractor.extract();
+    // The whole file is read by the native kernel first where it routes (a
+    // document of kind `cfml`, named here since a `.cfs` file's language is
+    // its part's: kernel/index.ts), and by the CFML extractor otherwise, the
+    // reference and the fallback when the kernel defers.
+    result =
+      tryKernelExtract(filePath, source, detectedLanguage, 'cfml') ??
+      new CfmlExtractor(filePath, source, detectedLanguage,
+        (text, language) => extractWithGrammar(filePath, text, language)).extract();
   } else if (isFileLevelOnlyLanguage(detectedLanguage)) {
     // No symbol extraction at this stage — files are tracked at the file-record
     // level only. Framework extractors (Drupal routing yml, Spring `@Value`

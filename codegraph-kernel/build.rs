@@ -364,8 +364,15 @@ fn main() {
     //   cfquery/src/scanner.c  95a1baf363785e205e9b3198bbbdba56b3bac766ae08aa2856b7e964b6cb9280 (patched)
     //   common/scanner.h       03d59ea0b8891effe7b29d9f9c913338a21ae377687da437dd00e3b18f91bbc7 (upstream's)
     //   common/tag.h           2a68876866d9e73ddbc0d921572e1f23e1784ea3c002f72d1c56f0fc5e5a2753 (upstream's)
+    // The tag grammar (cfml), which only the CFML document reader parses with
+    // (src/doc/cfml.rs), is the same tag's cfml/src unpatched (the patch
+    // touches the cfquery scanner only): the bytes
+    // src/extraction/wasm/tree-sitter-cfml.wasm is built from. Upstream's
+    // cfml/src/tag.c only includes common/tag.h and is not compiled.
+    //   cfml/src/parser.c      144307659e8f88f89dc2ee4f54ebea2c3100fc4048244d80875af2b8d9ba79ad (upstream's)
+    //   cfml/src/scanner.c     d908e93380b7c692fd7e7b972961e582f238cc717330f001c3d4d9b40979853e (upstream's)
     // The scanners are compiled through cg_cfscript_scanner.c /
-    // cg_cfquery_scanner.c, which include cg_wctype.h and then the scanner
+    // cg_cfquery_scanner.c / cg_cfml_scanner.c, which include cg_wctype.h and then the scanner
     // unchanged: the wide-character functions the scanners call answer from
     // tables taken from the wasm runtime (web-tree-sitter 0.25.10's musl), not
     // from the platform's C library, which classifies non-ASCII characters
@@ -374,6 +381,7 @@ fn main() {
     for (lang, scanner) in [
         ("cfscript", "grammars/cfml/cg_cfscript_scanner.c"),
         ("cfquery", "grammars/cfml/cg_cfquery_scanner.c"),
+        ("cfml", "grammars/cfml/cg_cfml_scanner.c"),
     ] {
         let mut cf = c_build();
         cf.include(format!("grammars/cfml/{lang}/src"));

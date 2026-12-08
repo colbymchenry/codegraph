@@ -88,6 +88,12 @@ extern "C" {
     fn tree_sitter_cfscript() -> *const ();
     fn tree_sitter_cfquery() -> *const ();
 }
+// The CFML tag grammar (cfmleditor v0.26.46, unpatched, vendored C compiled in
+// build.rs): a grammar and not a walker language. Only the CFML document
+// reader parses with it (doc/cfml.rs), so it is not in LANGUAGES.
+extern "C" {
+    fn tree_sitter_cfml() -> *const ();
+}
 
 /// Languages this kernel binary can extract (reported by contractInfo;
 /// TS-side routing policy decides what actually routes).
@@ -219,6 +225,11 @@ pub fn grammar_for(language: &str) -> Option<Language> {
         }
         "cfquery" => {
             Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_cfquery) }.into())
+        }
+        // The tag grammar: grammar_info and debug_tree take it; extract_file
+        // does not (it is not in LANGUAGES), the CFML document reader does.
+        "cfml" => {
+            Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_cfml) }.into())
         }
         _ => None,
     }

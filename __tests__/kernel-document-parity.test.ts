@@ -1,6 +1,6 @@
 /**
  * Kernel↔reference parity for documents: template formats the native kernel
- * reads whole (docs/design/kernel-documents.md). Svelte first, then Vue.
+ * reads whole (docs/design/kernel-documents.md). Svelte first, then Vue, then CFML.
  *
  * A document is read by the kernel's own scan of the markup, each embedded
  * script handed to the TypeScript/JavaScript walker as a part, and the part's
@@ -15,7 +15,14 @@
  * with the function of sfc-script.ts it ports. CRLF and BOM variants are made
  * in memory, so no checkout can normalize them away.
  *
- * The corpus sweep is scripts/kernel-parity.mjs (`--lang svelte`, `--lang vue`). Skips when
+ * A CFML file (`.cfc`, `.cfm` language `cfml`, `.cfs` language `cfscript`)
+ * is a document of kind `cfml`: the kernel's own tag walk (the tag grammar,
+ * vendored), its re-parse loop for an unclosed `<cfscript>`, and its bare
+ * script, `<cfscript>` bodies, `<cfquery>` bodies and tag expressions handed
+ * to the cfscript walker as parts. Its reference is cfml-extractor.ts with
+ * every part read by `new TreeSitterExtractor`, and the same checks apply.
+ *
+ * The corpus sweep is scripts/kernel-parity.mjs (`--lang svelte`, `--lang vue`, `--lang cfml`). Skips when
  * no kernel binary is staged; CODEGRAPH_KERNEL_EXPECT=1 turns that into a
  * failure (kernel-scaffold.test.ts).
  */
@@ -31,6 +38,7 @@ import { VueExtractor } from '../src/extraction/vue-extractor';
 import { vueOptionsMembers } from '../src/extraction/vue-options-api';
 import { vueTemplateCalls } from '../src/extraction/vue-template-calls';
 import { AstroExtractor } from '../src/extraction/astro-extractor';
+import { CfmlExtractor, isBareScriptCfml } from '../src/extraction/cfml-extractor';
 import {
   sfcMarkupElements,
   sfcElementLineRanges,
@@ -585,7 +593,7 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Svelte', () => {
   describe('the entry', () => {
     it('takes a kind and a language: the contract lists kinds, and a kind it does not read is an error, not a deferral', () => {
       const info = kernel.contractInfo();
-      expect(info.documents).toEqual(['svelte', 'vue', 'astro']);
+      expect(info.documents).toEqual(['svelte', 'vue', 'astro', 'cfml']);
       expect(info.refLanguages).toEqual([...REF_LANGUAGE_IDS]);
       expect(() => kernel.extractDocument!('a.dfm', 'object A: TA end', 'dfm', 'pascal', BUDGET_MS)).toThrow(/reads no document of kind dfm in a pascal file/);
       expect(() => kernel.extractDocument!('a.svelte', '<p/>', 'svelte', 'vue', BUDGET_MS)).toThrow(/reads no document/);
@@ -1367,6 +1375,420 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Astro', () => {
       expect(() => kernel.extractDocument!('a.astro', '<p/>', 'astro', 'astro', BUDGET_MS)).not.toThrow();
       expect(() => kernel.extractDocument!('a.astro', '<p/>', 'astro', 'svelte', BUDGET_MS)).toThrow(/reads no document of kind astro in a svelte file/);
       expect(() => kernel.extractDocument!('a.svelte', '<p/>', 'svelte', 'astro', BUDGET_MS)).toThrow(/reads no document/);
+    });
+  });
+});
+
+/**
+ * CFML inline texts: each shape the two modes, the tag walk, the re-parse
+ * loop and the fold meet. Each is read by the kernel (none defers) and equals
+ * the reference. `.cfc` / `.cfm` are language `cfml`, `.cfs` `cfscript`.
+ */
+const CFML_INLINE: Array<[string, string]> = [
+  ['empty file', ''],
+  ['one newline', '\n'],
+  ['whitespace and BOMs only', ' \t\r\n ﻿\n﻿ '],
+  ['bare script, a component', 'component extends="Base" implements="IFoo, ,IBar" {\n  property name="repo";\n  function save(required struct data) {\n    var x = validate(data);\n    return repo.persist(x);\n  }\n  private function validate(d) { return clean(d); }\n}\n'],
+  ['bare script, an interface', 'interface extends="IBase" {\n  function run(required x);\n}\n'],
+  ['bare script, BOM inside the leading space', ' ﻿\n﻿ component {\n  function a() { return b(); }\n}\n'],
+  ['bare script, comments first', '// first <cfcomponent>\n/* block <cfif> */\n  // another\ncomponent {\n  function a() { return b(); }\n}\n'],
+  ['bare script, a block comment never closed', '/* never closed\n<cfcomponent>\n'],
+  ['bare script, a line comment alone', '// only a comment'],
+  ['bare script, a lone slash', '/ component { function a() { return b(); } }'],
+  ['bare script, NBSP first', ' component {\n  function a() { return b(); }\n}\n'],
+  ['bare script, lone CR line ends', '\r\rcomponent {\r  function a() { return b(); }\r}\r'],
+  ['bare script, anonymous functions', 'component {\n  function outer() {\n    var f = function() { return inner(); };\n    return f();\n  }\n}\nfunction loose() { return a(); }\n'],
+  ['bare script, two components', 'component { function a() { return b(); } }\ncomponent { function c() { return d(); } }\n'],
+  ['bare script, a syntax error', 'component {\n  function a( { return b(;\n  function c() { return d(); }\n}\n'],
+  ['bare script, include and createObject', 'component {\n  function a() {\n    include "inc/shared.cfm";\n    return createObject("component", "models.Other").run();\n  }\n}\n'],
+  ['tags after a script comment', '// script comment first\n<cfcomponent>\n<cffunction name="a"><cfset b()></cffunction>\n</cfcomponent>\n'],
+  ['tags, a CFML comment first', '<!--- header --->\n<cfset x = compute()>\n<cfinclude template="inc/footer.cfm">\n'],
+  ['tags, markup alone', '<html>\n<body>\n<p>Hello</p>\n</body>\n</html>\n'],
+  ['tags, hashes in markup', '<cfoutput>#greet(name)# ## #a.b.c(d)# #x#</cfoutput>\n<p>#notInOutput()#</p>\n'],
+  ['tags, a component with a name of ""', '<cfcomponent name="" extends="">\n<cffunction name="a"><cfset b()></cffunction>\n</cfcomponent>\n'],
+  ['tags, a component never closed', '<cfcomponent extends="Base">\n<cffunction name="a"><cfset b()></cffunction>\n<cfset after()>\n'],
+  ['tags, two components', '<cfcomponent>\n<cffunction name="a"><cfset b()></cffunction>\n</cfcomponent>\n<cfcomponent name="Two">\n<cffunction name="c"><cfset d()></cffunction>\n</cfcomponent>\n'],
+  ['tags, upper-case tags', '<CFCOMPONENT EXTENDS="Base">\n<CFFUNCTION NAME="Up" ACCESS="PRIVATE"><CFSET b()></CFFUNCTION>\n</CFCOMPONENT>\n'],
+  ['tags, visibility and return types', '<cfcomponent>\n<cffunction name="a" access="private" returntype="string"></cffunction>\n<cffunction name="b" access="package" returntype=""></cffunction>\n<cffunction name="c" access="remote"></cffunction>\n<cffunction name="d" access=""></cffunction>\n<cffunction name="e"></cffunction>\n</cfcomponent>\n'],
+  ['tags, a function inside a function', '<cfcomponent>\n<cffunction name="outer">\n<cffunction name="inner"><cfset never()></cffunction>\n<cfset seen()>\n</cffunction>\n</cfcomponent>\n'],
+  ['tags, a function with no name', '<cffunction><cfset a()></cffunction>\n<cffunction name=""><cfset b()></cffunction>\n<cffunction name="#dyn#"><cfset c()></cffunction>\n'],
+  ['tags, an interface', '<cfinterface extends="I, J,,K">\n<cffunction name="run" returntype="void"></cffunction>\n</cfinterface>\n'],
+  ['tags, an interface inside a component', '<cfcomponent>\n<cfinterface extends="I"></cfinterface>\n</cfcomponent>\n'],
+  ['tags, includes', '<cfinclude template="a.cfm">\n<cfinclude template=" b.cfm ">\n<cfinclude template="#d#/c.cfm" />\n<cfinclude template="">\n<cfinclude>\n<CFINCLUDE TEMPLATE="E.cfm"/>\n<cffunction name="f"><cfinclude template="in-fn.cfm"></cffunction>\n<cfcomponent><cffunction name="m"><cfinclude template="in-method.cfm"></cffunction></cfcomponent>\n'],
+  ['tags, a component-level script', '<cfcomponent>\n<cfscript>\n  function configure() { settings = getSettings(); }\n  var localVar = helper();\n  variables.x = new models.Thing();\n  component { function nestedInScript() { nested(); } }\n</cfscript>\n</cfcomponent>\n'],
+  ['tags, a script in a function', '<cfcomponent>\n<cffunction name="f">\n<cfscript>\n  for (var row in q) { process(row); }\n  function local1() { return deep(); }\n</cfscript>\n</cffunction>\n</cfcomponent>\n'],
+  ['tags, two scripts minting one id', '<cfscript>\nfunction twin() { a(); }\n</cfscript>\n<cfscript>\nfunction twin() { b(); }\n</cfscript>\n<cfinclude template="after.cfm">\n'],
+  ['tags, a query', '<cfquery name="q" datasource="#dsn()#">\nSELECT * FROM t WHERE a = <cfqueryparam value="#p()#"> AND b = #q()#\n<cfif x()>AND c = 1</cfif>\n</cfquery>\n'],
+  ['tags, a broken query', '<cfquery name="q">\nSELECT ( FROM WHERE = #\n</cfquery>\n<cfset after()>\n'],
+  ['tags, a broken script', '<cfscript>\nvar x = ;\nfunction ok() { fine(); }\n</cfscript>\n<cfset after()>\n'],
+  ['tags, conditions and loops', '<cfif a() AND NOT b>\n<cfset c()>\n<cfelseif d()>\n<cfreturn e()>\n<cfelse>\n<cfset f()>\n</cfif>\n<cfloop condition="g() and #h()#">\n<cfset i()>\n</cfloop>\n<cfloop from="1" to="#n()#" index="i"></cfloop>\n'],
+  ['tags, sets with strings and hashes', '<cfset x = f()>\n<cfset var y = "a#b()#c">\n<cfset z = \'single #s()#\'>\n<cfset obj.m(1).n()>\n'],
+  ['tags, an unclosed script', '<cfset before()>\n<cfscript>\n  var a = f();\n  function g() { return h(); }\n'],
+  ['tags, an unclosed script then a close later', '<cfscript>\n  var s = "unterminated;\n</cfscript>\n<cfset between()>\n<cfscript>\n  ok();\n</cfscript>\n'],
+  ['tags, a close tag in a script string', '<cfscript>\n  var s = "</cfscript>";\n  after();\n</cfscript>\n<cfset tail()>\n'],
+  ['tags, an upper-case spaced close', '<cfscript>\n  a();\n</CFSCRIPT >\n<cfset b()>\n'],
+  ['tags, a script as the first thing', '<cfscript>a();</cfscript>'],
+  ['tags, non-BMP before expressions', '<p>𝒳𝒳 <cfoutput>#f()#</cfoutput> 😀 <cfset g()></p>\n<cfscript>\n  var s = "𝒳";\n  h(s);\n</cfscript>\n'],
+  ['tags, U+2028 in a script and in markup', '<cfscript>\n  var a = " "; f(); g();\n</cfscript> <p><cfoutput>#h()#</cfoutput></p>\n'],
+  ['tags, lone CR line ends', '<cfset a = f()>\r<cfscript>\rg();\r</cfscript>\r<cfoutput>#h()#</cfoutput>'],
+  ['tags, HTML comments and scripts', '<!-- <cfset inComment()> -->\n<script>var a = notCf();</script>\n<cfset real()>\n'],
+  ['tags, a nested CFML comment', '<!--- outer <!--- inner ---> still comment ---><cfset after()>\n'],
+  ['tags, custom tags and imports', '<cf_custom attr="#c()#">\n<cfimport taglib="tags" prefix="t">\n<t:widget value="#w()#">\n<cfmodule template="m.cfm">\n'],
+  ['tags, queryExecute in a script', '<cfscript>\ndata = queryExecute("SELECT #col()# FROM t WHERE id = :id", { id: getId() });\n</cfscript>\n'],
+];
+
+/** Paths: the component and the file node are named from the last segment. */
+const CFML_PATHS = ['models/UserService.cfc', 'models\\sub\\Win.cfc', 'Upper.CFC', 'page.CFM', 'noext', 'dir/', 'a.cfc.cfm', 'lib/x.cfs'];
+
+/** The file's language: `cfscript` for `.cfs`, `cfml` otherwise. */
+const cfmlLanguage = (filePath: string): Language => (/\.cfs$/i.test(filePath) ? 'cfscript' : 'cfml');
+
+describe.skipIf(!kernelBuilt)('kernel document parity: CFML', () => {
+  let kernel: KernelModule;
+
+  beforeAll(async () => {
+    await initGrammars();
+    await loadGrammarsForLanguages(['cfml', 'cfscript', 'cfquery']);
+  });
+
+  beforeEach(() => {
+    savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+    delete process.env.CODEGRAPH_KERNEL;
+    delete process.env.CODEGRAPH_KERNEL_LANGS;
+    resetKernelForTests();
+    kernel = getKernel()!;
+  });
+
+  afterEach(() => {
+    for (const k of ENV_KEYS) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+    resetKernelForTests();
+  });
+
+  /** The reference: the CFML extractor with every part read by the wasm parser. */
+  const reference = (filePath: string, source: string, language = cfmlLanguage(filePath)): ExtractionResult =>
+    new CfmlExtractor(filePath, source, language).extract();
+
+  /** The kernel reads `source` (no deferral) and its result is the reference's, alone and through extractFromSource. */
+  function assertParity(filePath: string, source: string, language = cfmlLanguage(filePath)): ExtractionResult {
+    expect(() => kernel.extractDocument!(filePath, source, 'cfml', language, BUDGET_MS), `${filePath}: kernel read`).not.toThrow();
+    const viaKernel = tryKernelExtract(filePath, source, language, 'cfml');
+    expect(viaKernel, `kernel extraction failed for ${filePath}`).not.toBeNull();
+    expectSame(filePath, viaKernel!, reference(filePath, source, language));
+
+    const routed = extractFromSource(filePath, source, language);
+    process.env.CODEGRAPH_KERNEL = '0';
+    const unrouted = extractFromSource(filePath, source, language);
+    delete process.env.CODEGRAPH_KERNEL;
+    expectSame(`${filePath} (extractFromSource)`, routed, unrouted);
+    return viaKernel!;
+  }
+
+  /** The `defer:` message the kernel gives for `source`. */
+  function deferral(filePath: string, source: string, budgetMs = BUDGET_MS, language = cfmlLanguage(filePath)): string {
+    try {
+      kernel.extractDocument!(filePath, source, 'cfml', language, budgetMs);
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
+    return '(read)';
+  }
+
+  /** The deferred document's result through extractFromSource is the reference's. */
+  function assertFallback(filePath: string, source: string, language = cfmlLanguage(filePath)): void {
+    expect(tryKernelExtract(filePath, source, language, 'cfml'), `${filePath} defers`).toBeNull();
+    expectSame(`${filePath} (fallback)`, extractFromSource(filePath, source, language), reference(filePath, source, language));
+  }
+
+  describe('fixtures', () => {
+    const FIXTURES = [
+      'torture.cfc', 'torture.cfs', 'torture-interface.cfc', 'torture-template.cfm', 'torture-component.cfc',
+      'torture-markup.cfm', 'torture-interface-tags.cfc', 'broken-shapes.cfc', 'broken-template.cfm',
+      'broken-script.cfs', 'broken-wide.cfs',
+    ];
+    for (const name of FIXTURES) {
+      it(`${name}: every branch, as written, CRLF and BOM`, () => {
+        const text = lf(fixture(name));
+        const ext = path.extname(name);
+        const result = assertParity(`src/${name}`, text);
+        assertParity(`src/crlf-${name}`, crlf(text));
+        assertParity(`src/bom-${name}`, '﻿' + text);
+        // The same text as each other extension: the mode is the text's, the language the path's.
+        for (const other of ['.cfc', '.cfm', '.cfs'].filter((e) => e !== ext)) assertParity(`src/as${other}`, text);
+        expect(result.nodes.length).toBeGreaterThan(2);
+      });
+    }
+
+    it('torture-component.cfc: the quirks the reference has, pinned on the kernel', () => {
+      const filePath = 'models/torture-component.cfc';
+      const text = lf(fixture('torture-component.cfc'));
+      const result = assertParity(filePath, text);
+      const node = (kind: string, name: string) => result.nodes.find((n) => n.kind === kind && n.name === name);
+      const refs = result.unresolvedReferences.map((r) => `${r.referenceKind} ${r.referenceName}`);
+      // The class is named by its attribute; a second component after the close is another class.
+      expect(node('class', 'Named')).toBeTruthy();
+      expect(result.nodes.filter((n) => n.kind === 'class').length).toBe(2);
+      // Inheritance: split on commas, trimmed, the empty name dropped.
+      expect(refs).toContain('extends base.Thing');
+      expect(refs.filter((r) => r.startsWith('implements'))).toEqual(['implements IOne', 'implements ITwo']);
+      // Visibility; `returntype=""` is an empty string, not an absent one.
+      expect(node('method', 'secret')?.visibility).toBe('private');
+      expect(node('method', 'secret')?.returnType).toBe('');
+      expect(node('method', 'unquoted')?.visibility).toBe('internal');
+      expect(node('method', 'remoteOne')?.visibility).toBe('public');
+      // A function inside a function is skipped whole, body included; one with no name is nothing.
+      expect(result.nodes.some((n) => n.name === 'skipped')).toBe(false);
+      expect(refs).not.toContain('calls neverSeen');
+      expect(refs).not.toContain('calls emptyName');
+      // Includes are imports, a template with a hash in it none.
+      expect(refs).toContain('imports views/row.cfm');
+      expect(refs).toContain('imports config/top.cfm');
+      // Every node and reference carries the file's language.
+      expect(new Set(result.nodes.map((n) => n.language))).toEqual(new Set(['cfml']));
+      expect(new Set(result.unresolvedReferences.map((r) => r.language))).toEqual(new Set(['cfml']));
+    });
+
+    it('a bare-script .cfs is the file component, named after the file', () => {
+      const result = assertParity('lib/torture.cfs', lf(fixture('torture.cfs')));
+      expect(new Set(result.nodes.map((n) => n.language))).toEqual(new Set(['cfscript']));
+    });
+  });
+
+  describe('inline texts', () => {
+    for (const [label, text] of CFML_INLINE) {
+      it(label, () => {
+        for (const p of ['models/Inline.cfc', 'views/inline.cfm', 'lib/inline.cfs']) {
+          assertParity(p, text);
+          assertParity(p, crlf(text));
+          assertParity(p, '﻿' + text);
+        }
+      });
+    }
+
+    it('paths name the component and the file as the reference does', () => {
+      for (const p of CFML_PATHS) assertParity(p, '<cfcomponent><cffunction name="a"><cfset b()></cffunction></cfcomponent>\n');
+      // A bare script's file node is the cfscript walker's, which names it by
+      // the last segment after either separator where TreeSitterExtractor takes
+      // `path.basename` (on POSIX `/` alone, a trailing one dropped): a walker's
+      // difference, in every language, for a path the two name apart (`a\b.cfc`
+      // on POSIX, `dir/`), which a document does not change.
+      const walkerNamesAlike = (q: string) => path.basename(q) === (q.split(/[/\\]/).pop() || q);
+      for (const p of CFML_PATHS.filter(walkerNamesAlike)) {
+        assertParity(p, 'component { function a() { return b(); } }\n');
+      }
+    });
+
+    it('the re-parse loop: 17 unclosed scripts, each blanked in turn, end within the bound', () => {
+      const text = Array.from({ length: 17 }, (_, i) => `<cfscript>\n  var s${i} = "open;\n  f${i}();\n</cfscript>\n<cfset between${i}()>\n`).join('');
+      assertParity('views/loop.cfm', text);
+    });
+
+    // Each way through the loop (an unclosed <cfscript> blanked and the tag
+    // text parsed again), as written, with CRLF, and with a character outside
+    // the BMP before the first block.
+    const blocks = (n: number, quote = '"') =>
+      Array.from({ length: n }, (_, i) => `<cfscript>\n  var s${i} = ${quote}open;\n  f${i}();\n</cfscript>\n<cfset between${i}()>\n`).join('');
+    const LOOP: Array<[string, string]> = [
+      ['an unclosed block under an ERROR', '<cfset before()>\n<cfscript>\n  var s = "open;\n  f();\n</cfscript>\n<cfset after()>\n'],
+      ['a block a later quote closes', "<cfscript>\n  x = 'open;\n</cfscript>\n<p>it's prose</p>\n<cfscript>\n  ok();\n</cfscript>\n<cfset tail()>\n"],
+      ['a block closed by a later block\'s close tag', '<cfscript>\n  x = "a;\n</cfscript>\n<p>markup()</p>\n<cfscript>\n  y = "b;\n  g();\n</cfscript>\n<cfset tail()>\n'],
+      ['</cfscript> in a terminated string, one block', '<cfscript>\n  var s = "</cfscript>";\n  after();\n</cfscript>\n<cfset tail()>\n'],
+      ['17 blocks', blocks(17)],
+      ['18 blocks', blocks(18)],
+      ['18 blocks, single quotes', blocks(18, "'")],
+      ['a block blanked twice', '<cfscript>\n  a = "x</cfscript> b = "y</cfscript>\n  c();\n</cfscript>\n<cfset d()>\n<cfscript>\n  e = "z;\n</cfscript>\n'],
+      ['a <cfscript> with no content', '<cfscript></cfscript>\n<cfscript>\n</cfscript>\n<cfset a()>\n<cfscript>'],
+      ['an unclosed block with no close after it', '<cfset a()>\n<cfscript>\n  var s = "open;\n  f();\n'],
+      ['nested components', '<cfcomponent>\n<cfcomponent name="Inner">\n<cffunction name="f"><cfscript>\n  x = "open;\n</cfscript><cfset g()></cffunction>\n</cfcomponent>\n<cffunction name="h"><cfset k()></cffunction>\n</cfcomponent>\n'],
+      ['a component with no close tag', '<cfcomponent>\n<cffunction name="f">\n<cfscript>\n  x = "open;\n  y();\n</cfscript>\n</cffunction>\n<cfscript>\n  z();\n</cfscript>\n'],
+    ];
+    for (const [label, text] of LOOP) {
+      it(`the re-parse loop: ${label}`, () => {
+        const at = text.indexOf('<cfscript');
+        for (const t of [text, crlf(text), text.slice(0, at) + '𝒳😀 ' + text.slice(at)]) {
+          assertParity('views/loop.cfm', t);
+          assertParity('models/Loop.cfc', t);
+        }
+      });
+    }
+  });
+
+  describe('deferral classes', () => {
+    it('tag-timeout: a tag text that parses past the deadline', () => {
+      const text = '<cfset a = f()>\n<p>#g()#</p>\n'.repeat(20_000);
+      expect(deferral('views/T.cfm', text, 0)).toMatch(/^defer: tag-timeout: a parse of the tag text ran past the document's parse budget/);
+    });
+
+    it('part-timeout: a part that parses past the deadline', () => {
+      const text = 'component {\n' + '  function f() { return g(1, 2, 3); }\n'.repeat(20_000) + '}\n';
+      expect(deferral('models/T.cfc', text, 0)).toMatch(/^defer: part-timeout: a cfscript part ran past the document's parse budget \(timeout:/);
+    });
+
+    it('tag-depth: markup nested past the walk', () => {
+      const text = '<cfif a()>'.repeat(1_200) + '<cfset deep()>' + '</cfif>'.repeat(1_200);
+      expect(deferral('views/D.cfm', text)).toMatch(/^defer: tag-depth: the tag walk passed 1000 levels/);
+      assertFallback('views/D.cfm', text);
+    });
+
+    it('the guards: a part nested past the walker', () => {
+      const text = `component {\n  function f() { return ${'('.repeat(100_000)}1${')'.repeat(100_000)}; }\n}\n`;
+      expect(deferral('models/G.cfc', text)).toMatch(/^defer: nesting too deep for the native walker/);
+      assertFallback('models/G.cfc', text);
+    });
+
+    // No text is known to reach the others: part-deferred (the cfscript
+    // walker's `cfscript shape outside the ported surface`, met on no corpus,
+    // damaged, scrambled or random text), part-errors (a part's walker wrote an
+    // error the document cannot read: no walker writes one, pinned by the Rust
+    // test in parts.rs), part-preparse (cfscript and cfquery have no hook) and
+    // tag-range (a line below 1 or a column below 0, which the reference's own
+    // arithmetic would give and the walk's positions do not).
+  });
+
+  describe('parts read alone', () => {
+    it('cfscript and cfquery parts equal new TreeSitterExtractor', () => {
+      const parts: Array<[string, Language]> = [
+        [lf(fixture('torture.cfc')), 'cfscript'],
+        [lf(fixture('torture.cfs')), 'cfscript'],
+        [lf(fixture('broken-script.cfs')), 'cfscript'],
+        ['function a() { return b( ; }\n', 'cfscript'],
+        ['', 'cfscript'],
+        ['SELECT * FROM t WHERE a = #f()# AND b = <cfqueryparam value="#g()#">\n', 'cfquery'],
+        ['SELECT ( FROM WHERE = #\n', 'cfquery'],
+      ];
+      for (const [content, language] of parts) {
+        for (const text of [content, crlf(content)]) {
+          const viaKernel = decodeExtractBuffers(kernel.debugPart!('src/Part.cfc', text, language, BUDGET_MS), 'src/Part.cfc', language);
+          expectSame(`part (${language})`, viaKernel, new TreeSitterExtractor('src/Part.cfc', text, language).extract());
+        }
+      }
+    });
+  });
+
+  describe('scanners', () => {
+    it('isBareScriptCfml equals the reference', () => {
+      const texts = [
+        '', '\n', ' ', '﻿', '<', ' <', '﻿<', '// x\n<', '// x', '/* x */<', '/* x', '/', '/x', 'x', ' <', '\r\n\t<',
+        ...CFML_INLINE.map(([, t]) => t),
+      ];
+      for (const t of texts) expect(JSON.parse(kernel.debugDocument!('isBareScriptCfml', t, '')), JSON.stringify(t)).toBe(isBareScriptCfml(t));
+    });
+  });
+
+  describe('routing', () => {
+    const tags = '<cfcomponent>\n<cffunction name="a"><cfset b()></cffunction>\n</cfcomponent>\n';
+    const script = 'component {\n  function a() { return b(); }\n}\n';
+
+    it('CFML is routed by default, and the contract lists it as a document and not as a language', () => {
+      expect(kernelRoutes('cfml')).toBe(true);
+      const info = kernel.contractInfo();
+      expect(info.documents).toContain('cfml');
+      expect(info.languages).not.toContain('cfml');
+      for (const [p, t] of [['m/R.cfc', tags], ['v/r.cfm', tags], ['l/r.cfs', script], ['m/S.cfc', script]] as const) {
+        expect(tryKernelExtract(p, t, cfmlLanguage(p), 'cfml'), p).not.toBeNull();
+      }
+    });
+
+    it('the kill switch keeps the TypeScript path, alone and with CODEGRAPH_KERNEL_LANGS=all', () => {
+      process.env.CODEGRAPH_KERNEL = '0';
+      expect(kernelRoutes('cfml')).toBe(false);
+      expect(tryKernelExtract('m/R.cfc', tags, 'cfml', 'cfml')).toBeNull();
+      process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+      expect(kernelRoutes('cfml')).toBe(false);
+      expect(tryKernelExtract('l/r.cfs', script, 'cfscript', 'cfml')).toBeNull();
+    });
+
+    it('CODEGRAPH_KERNEL_LANGS: cfml routes the documents, cfscript the parts alone', () => {
+      // `cfml` without `cfscript`: every CFML file is a document; its parts are read inside it.
+      process.env.CODEGRAPH_KERNEL_LANGS = 'cfml';
+      expect(kernelRoutes('cfml')).toBe(true);
+      expect(kernelRoutes('cfscript')).toBe(false);
+      for (const [p, t] of [['m/R.cfc', tags], ['v/r.cfm', tags], ['l/r.cfs', script]] as const) {
+        expect(tryKernelExtract(p, t, cfmlLanguage(p), 'cfml'), p).not.toBeNull();
+      }
+      // `cfscript` without `cfml`: no document; the CFML extractor reads each file, its cfscript parts through the kernel.
+      process.env.CODEGRAPH_KERNEL_LANGS = 'cfscript';
+      expect(kernelRoutes('cfml')).toBe(false);
+      for (const [p, t] of [['m/R.cfc', tags], ['v/r.cfm', tags], ['l/r.cfs', script]] as const) {
+        expect(tryKernelExtract(p, t, cfmlLanguage(p), 'cfml'), p).toBeNull();
+      }
+      expect(tryKernelExtract('l/r.cfs', script, 'cfscript')).not.toBeNull();
+      process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+      expect(kernelRoutes('cfml')).toBe(true);
+    });
+
+    it("a part call is never a document: the same path, text and language reach the cfscript walker", () => {
+      // A `.cfs` file's bare-script part is the file itself: path, text and language.
+      // Without the explicit kind it is a part, whatever the path says.
+      const viaPart = tryKernelExtract('l/r.cfs', script, 'cfscript')!;
+      expectSame('part', viaPart, new TreeSitterExtractor('l/r.cfs', script, 'cfscript').extract());
+      const viaDocument = tryKernelExtract('l/r.cfs', script, 'cfscript', 'cfml')!;
+      expectSame('document', viaDocument, reference('l/r.cfs', script));
+      // A document named `<anonymous>` is renamed after the file; the part keeps the walker's name.
+      expect(viaPart.nodes.some((n) => n.name === '<anonymous>')).toBe(true);
+      expect(viaDocument.nodes.some((n) => n.name === '<anonymous>')).toBe(false);
+    });
+
+    it("the memos: a .cfs document that defers does not answer its own part's call", () => {
+      const deep = `component {\n  function f() { return ${'('.repeat(100_000)}1${')'.repeat(100_000)}; }\n}\n`;
+      const calls: string[] = [];
+      const k = kernel as unknown as { extractFile: KernelModule['extractFile'] };
+      const extractFile = k.extractFile.bind(kernel);
+      k.extractFile = ((filePath: string, content: string, language: string, budget?: number, sig?: string) => {
+        calls.push(language);
+        return extractFile(filePath, content, language, budget, sig);
+      }) as KernelModule['extractFile'];
+      try {
+        expect(tryKernelExtract('l/deep.cfs', deep, 'cfscript', 'cfml')).toBeNull();
+        // The document's deferral is held under its kind: the part call goes to the walker.
+        tryKernelExtract('l/deep.cfs', deep, 'cfscript');
+        expect(calls).toEqual(['cfscript']);
+        // And the document's own retry is answered from the memo.
+        expect(tryKernelExtract('l/deep.cfs', deep, 'cfscript', 'cfml')).toBeNull();
+        expect(calls).toEqual(['cfscript']);
+      } finally {
+        k.extractFile = extractFile;
+      }
+      expectSame('deferred .cfs', extractFromSource('l/deep.cfs', deep, 'cfscript'), reference('l/deep.cfs', deep));
+    });
+
+    it('a binary whose contract lists no documents keeps the TypeScript path, parts through the kernel', () => {
+      const mod = kernel as unknown as { contractInfo: () => Record<string, unknown> };
+      const original = mod.contractInfo;
+      try {
+        mod.contractInfo = () => {
+          const info = original.call(kernel);
+          delete info.documents;
+          return info;
+        };
+        resetKernelForTests();
+        expect(getKernel()).not.toBeNull();
+        expect(kernelRoutes('cfml')).toBe(false);
+        expect(kernelRoutes('cfscript')).toBe(true);
+        expect(tryKernelExtract('m/R.cfc', tags, 'cfml', 'cfml')).toBeNull();
+        expectSame('older contract', extractFromSource('m/R.cfc', tags, 'cfml'), reference('m/R.cfc', tags));
+      } finally {
+        mod.contractInfo = original;
+        resetKernelForTests();
+      }
+      expect(kernelRoutes('cfml')).toBe(true);
+    });
+
+    it('the undecoded fast path: .cfc and .cfm as documents, a .cfs left to extractFromSource', () => {
+      for (const [p, t] of [['m/Fast.cfc', lf(fixture('torture-component.cfc'))], ['v/fast.cfm', lf(fixture('torture-markup.cfm'))], ['m/Script.cfc', lf(fixture('torture.cfc'))]] as const) {
+        const raw = tryKernelExtractRaw(p, t, 'cfml');
+        expect(raw, p).not.toBeNull();
+        const decoded = decodeExtractBuffers(raw!.buffers as Parameters<typeof decodeExtractBuffers>[0], p, 'cfml');
+        const viaKernel = tryKernelExtract(p, t, 'cfml', 'cfml')!;
+        expectSame(`fast path ${p}`, decoded, viaKernel);
+        expect(raw!.errors).toEqual(viaKernel.errors);
+        expect(commonJsRequireRefs(p, t, 'cfml')).toEqual([]);
+      }
+      // The worker keeps a `.cfs` file off the fast path: the raw entry reads cfscript as a walker language.
+      const worker = fs.readFileSync(path.join(__dirname, '..', 'src', 'extraction', 'parse-worker.ts'), 'utf8');
+      expect(worker).toMatch(/language !== 'cfscript'/);
     });
   });
 });
