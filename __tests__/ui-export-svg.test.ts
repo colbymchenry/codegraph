@@ -367,6 +367,33 @@ describe('flowSvg', () => {
     expect(svg.match(/<polygon/g)).toBeNull();
   });
 
+  it('exports conditional continuation details', () => {
+    const f = flow('conditional-cap', ['routeAny']);
+    f.boundary = boundary({
+      node: f.hops[0]!.node,
+      uncertain: {
+        total: 2, shown: 2, truncated: false,
+        items: [
+          { node: ref('maybe'), line: 61, confidence: 0.4, condition: 'SERVICE_WATCH_RANK is unset' },
+          { node: ref('ordinary'), line: 63, confidence: 0.4 },
+        ],
+      },
+      further: {
+        total: 1, shown: 1, truncated: false,
+        items: [{ node: ref('extra'), line: 62, confidence: 0.9, condition: 'fallback is enabled' }],
+      },
+    });
+    const svg = flowSvg(buildFlowLayout([f], f.id));
+    expect(svg).toContain('maybe');
+    expect(svg).toContain('ordinary');
+    expect(svg).not.toContain('when undefined');
+    expect(svg).toContain('extra');
+    expect(svg).toContain('SERVICE_WATCH_RANK');
+    expect(svg).toContain('fallback');
+    expect(svg).toContain('enabled');
+    expect(svg).toContain('Conditional further calls shown');
+  });
+
   it('gives the cap room for the lines it really wraps to', () => {
     const long = boundary({
       sites: [
@@ -549,6 +576,34 @@ describe('mapSvg', () => {
     const svg = mapSvg(withTests);
     expect(svg).toContain('>__tests__</text>');
     expect(svg).toContain('stroke-dasharray="4 3"');
+  });
+
+  it('shows link conditions and unconditional references in the title', () => {
+    const modules = [mod('src/a'), mod('src/b')];
+    const conditional = {
+      ...link('src/a', 'src/b', 9),
+      conditions: ['FIRST < 2 & ready', 'SECOND is set\u0000 😀'],
+      hasUnconditional: true,
+    };
+    const withUnconditional = buildMapLayout(
+      { modules, links: [conditional] },
+      { includeTests: false }
+    );
+    const svg = mapSvg(withUnconditional);
+    assertWellFormed(svg);
+    expect(svg).toContain('<title>');
+    expect(svg).toContain('FIRST &lt; 2 &amp; ready');
+    expect(svg).toContain('SECOND is set\\u0000 😀');
+    expect(svg).not.toContain('\u0000');
+    expect(svg).toContain('other references are unconditional');
+
+    const conditionalOnly = buildMapLayout(
+      { modules, links: [{ ...conditional, hasUnconditional: false }] },
+      { includeTests: false }
+    );
+    const conditionalSvg = mapSvg(conditionalOnly);
+    expect(conditionalSvg).toContain('<title>');
+    expect(conditionalSvg).not.toContain('other references are unconditional');
   });
 
   it('survives a module id that needs escaping', () => {

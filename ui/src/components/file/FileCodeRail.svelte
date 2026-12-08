@@ -36,7 +36,10 @@
   function title(row: FileCallRow): string {
     const node = row.call.relation.node;
     const where = row.lines.length > 0 ? ` · called from line ${row.lines.join(', ')}` : '';
-    return `${node.qualifiedName} — ${node.file}:${node.line}${where}`;
+    const conds =
+      row.conditions.length > 0 ? ` · conditional edges: ${row.conditions.join('; ')}` : '';
+    const guards = row.when.length > 0 ? ` · branch guards: ${row.when.join('; ')}` : '';
+    return `${node.qualifiedName} — ${node.file}:${node.line}${where}${conds}${guards}`;
   }
 </script>
 
@@ -74,7 +77,12 @@
         {node.name}{#if row.lines.length > 1}<span class="dim"> ×{row.lines.length}</span>{/if}
       </div>
       <div class="meta">
+        {#if row.conditions.length > 0}<span
+            class="tag"
+            title={`conditional edges: ${row.conditions.join('; ')}`}>conditional edges: {row.conditions.join('; ')}</span
+          >{/if}
         <span>{node.file === focalFile ? 'same file' : node.file}</span>
+        {#each row.when as w (w)}<span class="tag">when {w}</span>{/each}
         {#if row.words.length > 0}<span>{row.words.join(', ')}</span>{/if}
         {#if row.via}<span
             class="tag"

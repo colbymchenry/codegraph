@@ -49,6 +49,13 @@ function isLowValueFile(filePath: string, generated?: ReadonlySet<string>): bool
 }
 
 const SQLITE_PARAM_CHUNK_SIZE = 500;
+// Only nonempty string values are conditions.
+const EDGE_CONDITION = `CASE
+  WHEN json_type(e.metadata, '$.condition') = 'text'
+   AND json_extract(e.metadata, '$.condition') <> ''
+  THEN json_extract(e.metadata, '$.condition')
+  ELSE NULL
+END`;
 
 /** The outgoing edges past which a walk reads only those to the kinds it keeps (getOutgoingEdgesToKinds). */
 const WIDE_NODE_EDGES = 256;
@@ -125,6 +132,10 @@ export interface DeprioritizedPathMatcher {
   (filePath: string): boolean;
   snapshot?: () => (filePath: string) => boolean;
 }
+
+export type FileDependencySummary =
+  | { file: string; conditions: string[]; hasUnconditional: boolean }
+  | { file: string; conditions?: undefined; hasUnconditional?: undefined };
 
 /**
  * The fields that tell one node of a file from another across a re-index of
@@ -3717,18 +3728,15 @@ export class QueryBuilder {
    * `instr`/`substr` no one can read.
    *
    * The assignment lands in a TEMP table with a primary key, so the join is
-   * indexed and the result set is bounded by modules², not by edges. Temp
-   * tables live in SQLite's own temp database, so this stays valid against a
-   * read-only main.
+   * indexed. Temp tables live in SQLite's own temp database, so this stays
+   * valid against a read-only main.
    *
-   * Two result sets, because they need two different groupings over the same
-   * join: `links` counts edges per (module, module, kind), and `pairs` names
-   * the busiest symbol pairs behind each link (the map's tooltip). `pairs` is
-   * ranked and cut inside SQLite — the un-cut grouping is the one thing here
-   * that scales with distinct symbol names rather than with modules. Pairs are
-   * ranked by `declared` before raw count, so a link's tooltip names the
-   * symbols the source actually points at rather than whichever `has`/`get`
-   * happened to name-match most often.
+   * SQLite groups by module, kind, symbol names and condition. The grouped rows
+   * are folded and ranked in JavaScript to produce link totals and the busiest
+   * symbol pairs behind each link (the map's tooltip). Pairs are ranked by
+   * `declared` before raw count, so a link's tooltip names the symbols the
+   * source actually points at rather than whichever `has`/`get` happened to
+   * name-match most often.
    *
    * `declared` is the subset of a link's edges that came from something the
    * source *writes down*: an import, a qualified name, an inheritance clause,
@@ -3753,6 +3761,8 @@ export class QueryBuilder {
       count: number;
       declared: number;
       uncertain: number;
+      conditions?: string[];
+      hasUnconditional: boolean;
     }>;
     pairs: Array<{
       source: string;
@@ -3761,6 +3771,8 @@ export class QueryBuilder {
       to: string;
       count: number;
       declared: number;
+      conditions?: string[];
+      hasUnconditional: boolean;
     }>;
   } {
     if (assignments.length === 0 || options.kinds.length === 0) return { links: [], pairs: [] };
@@ -3786,17 +3798,13 @@ export class QueryBuilder {
         throw err;
       }
 
-      // ONE pass over the edge table. Grouping by the symbol names as well as
-      // the modules costs nothing extra in scan time — the join is what is
-      // expensive — and it buys both results from a single scan. Measured on
-      // this index inflated to 1.6M edges: 1.66s for this query against 3.0s
-      // for the module-level and name-level queries run separately, which is
-      // the difference between meeting and missing the map's cold budget on a
-      // ten-thousand-file repository.
+      // One grouped scan preserves conditions without materializing individual
+      // edge sites.
       const rows = this.db
         .prepare(
           `SELECT ms.mod AS source, mt.mod AS target, e.kind AS kind,
                   sn.name AS "from", tn.name AS "to",
+                  ${EDGE_CONDITION} AS condition,
                   SUM(CASE WHEN ${CONFIDENCE} >= ? THEN 1 ELSE 0 END) AS count,
                   SUM(CASE WHEN ${CONFIDENCE} >= ? AND ${DECLARED} THEN 1 ELSE 0 END) AS declared,
                   SUM(CASE WHEN ${CONFIDENCE} <  ? THEN 1 ELSE 0 END) AS uncertain
@@ -3807,7 +3815,7 @@ export class QueryBuilder {
              JOIN cg_module_map mt ON mt.path = tn.file_path
             WHERE e.kind IN (SELECT value FROM json_each(?))
               AND ms.mod <> mt.mod
-         GROUP BY ms.mod, mt.mod, e.kind, sn.name, tn.name`
+         GROUP BY ms.mod, mt.mod, e.kind, sn.name, tn.name, ${EDGE_CONDITION}`
         )
         .all(
           options.minConfidence,
@@ -3820,6 +3828,7 @@ export class QueryBuilder {
         kind: EdgeKind;
         from: string;
         to: string;
+        condition: string | null;
         count: number;
         declared: number;
         uncertain: number;
@@ -3861,17 +3870,33 @@ export class QueryBuilder {
    * fans out to a test's fake that implements it, two pages link to each other,
    * and the files of one Go package call each other freely.
    */
-  getFileImportPairs(): Array<{ source: string; target: string }> {
-    return this.db
+  getFileImportPairs(): Array<{ source: string; target: string; conditions?: string[]; hasUnconditional?: boolean }> {
+    const rows = this.db
       .prepare(
-        `SELECT DISTINCT sn.file_path AS source, tn.file_path AS target
-           FROM edges e
-           JOIN nodes sn ON sn.id = e.source
-           JOIN nodes tn ON tn.id = e.target
-          WHERE e.kind = 'imports'
-            AND sn.file_path <> tn.file_path`
+        `WITH file_imports AS (
+           SELECT sn.file_path AS source, tn.file_path AS target, ${EDGE_CONDITION} AS condition
+             FROM edges e
+             JOIN nodes sn ON sn.id = e.source
+             JOIN nodes tn ON tn.id = e.target
+            WHERE e.kind = 'imports'
+              AND sn.file_path <> tn.file_path
+         )
+         SELECT source, target,
+                json_group_array(DISTINCT condition) FILTER (WHERE condition IS NOT NULL) AS conditions,
+                MAX(condition IS NULL) AS hasUnconditional
+           FROM file_imports
+          GROUP BY source, target`
       )
-      .all() as Array<{ source: string; target: string }>;
+      .all() as Array<{ source: string; target: string; conditions: string; hasUnconditional: number }>;
+    return rows.map((row) => {
+      if (row.conditions === '[]') return { source: row.source, target: row.target };
+      return {
+        source: row.source,
+        target: row.target,
+        conditions: (JSON.parse(row.conditions) as string[]).sort(),
+        hasUnconditional: Boolean(row.hasUnconditional),
+      };
+    });
   }
 
   /**
@@ -4061,6 +4086,38 @@ export class QueryBuilder {
 
     const rows = this.db.prepare(sql).all(...params) as EdgeRow[];
     return rows.map(rowToEdge);
+  }
+
+  /** The query groups all cross-file non-containment edges, retaining mixed conditional and unconditional relationships. */
+  getFileDependencySummaries(filePath: string, direction: 'incoming' | 'outgoing'): FileDependencySummary[] {
+    const near = direction === 'outgoing' ? 'source' : 'target';
+    const far = direction === 'outgoing' ? 'target' : 'source';
+    const rows = this.db.prepare(
+      `WITH file_edges AS (
+         SELECT REPLACE(other.file_path, char(92), '/') AS file, ${EDGE_CONDITION} AS condition
+           FROM nodes here INDEXED BY idx_nodes_file_path
+           CROSS JOIN edges e INDEXED BY idx_edges_${near}_kind
+           CROSS JOIN nodes other
+          WHERE here.file_path = ?
+            AND e.${near} = here.id
+            AND other.id = e.${far}
+            AND e.kind <> 'contains'
+            AND other.file_path <> here.file_path
+       )
+       SELECT file,
+              json_group_array(DISTINCT condition) FILTER (WHERE condition IS NOT NULL) AS conditions,
+              MAX(condition IS NULL) AS hasUnconditional
+         FROM file_edges
+        GROUP BY file`
+    ).all(filePath) as Array<{ file: string; conditions: string; hasUnconditional: number }>;
+    return rows.map((row) => {
+      if (row.conditions === '[]') return { file: row.file };
+      return {
+        file: row.file,
+        conditions: (JSON.parse(row.conditions) as string[]).sort(),
+        hasUnconditional: Boolean(row.hasUnconditional),
+      };
+    });
   }
 
   /**
@@ -6394,6 +6451,7 @@ interface ModuleGroupRow {
   kind: EdgeKind;
   from: string;
   to: string;
+  condition: string | null;
   count: number;
   declared: number;
   uncertain: number;
@@ -6406,6 +6464,8 @@ interface ModuleLinkTotal {
   count: number;
   declared: number;
   uncertain: number;
+  conditions?: string[];
+  hasUnconditional: boolean;
 }
 
 interface ModulePairTotal {
@@ -6415,6 +6475,33 @@ interface ModulePairTotal {
   to: string;
   count: number;
   declared: number;
+  conditions?: string[];
+  hasUnconditional: boolean;
+}
+
+function addModuleCondition(
+  total: { conditions?: string[]; hasUnconditional: boolean },
+  condition: string | null,
+  seen: WeakMap<object, Set<string>>
+): void {
+  if (condition === null) {
+    total.hasUnconditional = true;
+    return;
+  }
+  if (!total.conditions) {
+    total.conditions = [condition];
+    return;
+  }
+  let conditions = seen.get(total);
+  if (!conditions) {
+    if (total.conditions[0] === condition) return;
+    conditions = new Set(total.conditions);
+    seen.set(total, conditions);
+  }
+  if (!conditions.has(condition)) {
+    total.conditions.push(condition);
+    conditions.add(condition);
+  }
 }
 
 function foldModuleRows(
@@ -6428,44 +6515,49 @@ function foldModuleRows(
   const pairKinds = new Set(options.pairKinds);
   const wantPairs = options.topPairsPerLink > 0 && pairKinds.size > 0;
   const pairTotals = new Map<string, ModulePairTotal>();
+  const seenConditions = new WeakMap<object, Set<string>>();
 
   for (const row of rows) {
     const linkKey = `${row.source}${SEP}${row.target}${SEP}${row.kind}`;
-    const link = links.get(linkKey);
-    if (link) {
-      link.count += row.count;
-      link.declared += row.declared;
-      link.uncertain += row.uncertain;
-    } else {
-      links.set(linkKey, {
+    let link = links.get(linkKey);
+    if (!link) {
+      link = {
         source: row.source,
         target: row.target,
         kind: row.kind,
-        count: row.count,
-        declared: row.declared,
-        uncertain: row.uncertain,
-      });
+        count: 0,
+        declared: 0,
+        uncertain: 0,
+        hasUnconditional: false,
+      };
+      links.set(linkKey, link);
     }
+    link.count += row.count;
+    link.declared += row.declared;
+    link.uncertain += row.uncertain;
+    if (row.count > 0) addModuleCondition(link, row.condition, seenConditions);
 
     // Only the confident half of a row can be named: an uncertain edge is a
     // guess, and printing "a to b, 12" for twelve guesses is the map claiming
     // something it does not know.
     if (!wantPairs || row.count === 0 || !pairKinds.has(row.kind)) continue;
     const pairKey = `${row.source}${SEP}${row.target}${SEP}${row.from}${SEP}${row.to}`;
-    const pair = pairTotals.get(pairKey);
-    if (pair) {
-      pair.count += row.count;
-      pair.declared += row.declared;
-    } else {
-      pairTotals.set(pairKey, {
+    let pair = pairTotals.get(pairKey);
+    if (!pair) {
+      pair = {
         source: row.source,
         target: row.target,
         from: row.from,
         to: row.to,
-        count: row.count,
-        declared: row.declared,
-      });
+        count: 0,
+        declared: 0,
+        hasUnconditional: false,
+      };
+      pairTotals.set(pairKey, pair);
     }
+    pair.count += row.count;
+    pair.declared += row.declared;
+    addModuleCondition(pair, row.condition, seenConditions);
   }
 
   const byLink = new Map<string, ModulePairTotal[]>();
@@ -6486,6 +6578,9 @@ function foldModuleRows(
     );
     for (const pair of list.slice(0, options.topPairsPerLink)) pairs.push(pair);
   }
+
+  for (const link of links.values()) link.conditions?.sort((a, b) => a.localeCompare(b));
+  for (const pair of pairs) pair.conditions?.sort((a, b) => a.localeCompare(b));
 
   return { links: [...links.values()], pairs };
 }

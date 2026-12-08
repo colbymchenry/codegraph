@@ -32,6 +32,7 @@ import {
   isDartTypeName, pushDartTypeAliasRefs, pushDartTypeRefs,
 } from './languages/dart';
 import { cfmlConstructedComponent, cfmlCreatedComponent, isCfIncludeCall } from './languages/cfscript';
+import { pythonLiteralPathImport } from './languages/python';
 import { LiquidExtractor } from './liquid-extractor';
 import { RazorExtractor } from './razor-extractor';
 import { SvelteExtractor } from './svelte-extractor';
@@ -5976,10 +5977,20 @@ export class TreeSitterExtractor {
 
     // CFML `cfinclude(template="x.cfm")` includes a template, as `include
     // "x.cfm";` does (#2651): an import of the file, never a call.
-    if (this.language === 'cfscript' && isCfIncludeCall(node, this.source)) {
-      this.extractImport(node);
-      return;
-    }
+    if (this.language === 'python') {
+          const name = pythonLiteralPathImport(node, this.source);
+          if (name) this.unresolvedReferences.push({
+            fromNodeId: callerId,
+            referenceName: name,
+            referenceKind: 'imports',
+            line: node.startPosition.row + 1,
+            column: node.startPosition.column,
+          });
+        }
+        if (this.language === 'cfscript' && isCfIncludeCall(node, this.source)) {
+          this.extractImport(node);
+          return;
+        }
 
     // CFML `createObject("component", "a.b.Batch")` makes an instance of the
     // component, as `new a.b.Batch()` does (#2652): an instantiation of it,

@@ -34,6 +34,7 @@ import {
   END_CAP_DASH,
   END_CAP_WIDTH,
 } from '../ui/src/lib/flow-model';
+import { flowSvg } from '../ui/src/lib/export-svg';
 import type {
   WireFlow,
   WireFlowBoundary,
@@ -176,6 +177,13 @@ describe('labelLinesFor', () => {
     ).toEqual(['via callback', 'registered at wire.ts:88']);
   });
 
+  it('renders the full indexed condition without changing ordinary edges', () => {
+    expect(labelLinesFor(edge({ condition: 'SERVICE_WATCH_RANK is unset' })).join(' ')).toContain(
+      'when SERVICE_WATCH_RANK is unset'
+    );
+    expect(labelLinesFor(edge())).toEqual(['calls']);
+  });
+
   it('cuts anything still too wide for an 86px connector', () => {
     const lines = labelLinesFor(edge({ label: 'via an extraordinarily long mechanism name' }));
     expect(lines).toHaveLength(1);
@@ -296,6 +304,56 @@ describe('buildFlowLayout — two paths that merge', () => {
     expect(layout.links.find((l) => l.target === 'method:c')!.flows).toEqual(['f2']);
   });
 
+  it('retains conditional alternatives and unconditional edges on shared links', () => {
+    const first: WireFlow = {
+      ...flow('f1', ['a', 'b']),
+      hops: [
+        hop('a', { edge: null }),
+        hop('b', {
+          edge: edge({ condition: 'SERVICE_WATCH_RANK is unset', when: 'ready', label: 'calls · when ready' }),
+        }),
+      ],
+    };
+    const second: WireFlow = {
+      ...flow('f2', ['a', 'b']),
+      hops: [hop('a', { edge: null }), hop('b', { edge: edge({ condition: 'fallback is enabled' }) })],
+    };
+    const third: WireFlow = {
+      ...flow('f3', ['a', 'b']),
+      hops: [hop('a', { edge: null }), hop('b', { edge: edge() })],
+    };
+    const layout = buildFlowLayout([first, second, third], 'f1');
+    const link = layout.links[0]!;
+    for (const text of [link.label, link.labelLines.join(' ')]) {
+      expect(text).toContain('SERVICE_WATCH_RANK is unset');
+      expect(text).toContain('fallback is enabled');
+      expect(text).toContain('ready');
+      expect(text).toContain('also without recorded condition');
+    }
+    const svg = flowSvg(layout);
+    expect(svg).toContain('SERVICE_WATCH_RANK');
+    expect(svg).toContain('also without recorded');
+    expect(svg).toContain('>condition</text>');
+  });
+
+  it('does not call a live-guarded alternative unconditional', () => {
+    const guarded: WireFlow = {
+      ...flow('f1', ['a', 'b']),
+      hops: [hop('a', { edge: null }), hop('b', { edge: edge({ condition: 'SERVICE_WATCH_RANK is unset' }) })],
+    };
+    const live: WireFlow = {
+      ...flow('f2', ['a', 'b']),
+      hops: [
+        hop('a', { edge: null }),
+        hop('b', { edge: edge({ when: 'ready', label: 'calls · when ready' }) }),
+      ],
+    };
+    const layout = buildFlowLayout([guarded, live], 'f1');
+    expect(layout.links[0]!.label).toContain('SERVICE_WATCH_RANK is unset');
+    expect(layout.links[0]!.label).toContain('ready');
+    expect(layout.links[0]!.label).not.toContain('also without recorded condition');
+  });
+
   it('marks the picked path, and only the picked path, with a step', () => {
     const picked = buildFlowLayout([left, right], 'f2');
     const at = (name: string) => picked.cards.find((c) => c.hop.node.name === name)!;
@@ -382,6 +440,33 @@ describe('endCapHeight', () => {
       })
     );
     expect(full).toBeGreaterThan(bare);
+  });
+
+  it('reserves space for conditional continuation descriptions', () => {
+    const plain = boundary({
+      uncertain: {
+        total: 1,
+        shown: 1,
+        truncated: false,
+        items: [{ node: ref('save'), line: 61, confidence: 0.4 }],
+      },
+      further: { total: 1, shown: 1, truncated: false, items: [{ node: ref('store'), line: 62, confidence: 0.9 }] },
+    });
+    const plainHeight = endCapHeight(plain);
+    const conditional = boundary({
+      uncertain: {
+        ...plain.uncertain,
+        items: [{ ...plain.uncertain.items[0]!, condition: 'SERVICE_WATCH_RANK is unset' }],
+      },
+      further: {
+        ...plain.further,
+        items: [{ ...plain.further.items[0]!, condition: 'SERVICE_WATCH_RANK is unset' }],
+      },
+    });
+    expect(endCapHeight(conditional)).toBeGreaterThan(plainHeight);
+    const text = endCapText(conditional);
+    expect(text.uncertain[0]?.condition).toBe('SERVICE_WATCH_RANK is unset');
+    expect(text.furtherConditional[0]?.condition).toBe('SERVICE_WATCH_RANK is unset');
   });
 
   it('is a whole number, because it is a pixel', () => {

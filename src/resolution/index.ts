@@ -52,7 +52,7 @@ import { isJsSuperCallLanguage, isJsSuperCallSite, matchJsSuperCall } from './js
 import { CLASS_EXPRESSION_REF_LANGUAGES, isCommonJsExportedClass, isJsClassExpression, writtenIn, type ClassExpressionIndex } from './js-class-expressions';
 import { clearRubyConstantPathMemos, matchRubyConstantPathRef } from './ruby-constant-paths';
 import { importsBoundTo, importsReadBy } from './import-lookup';
-import { resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClassRef, resolveTsQualifiedTypeRef, resolveJvmImport, extractImportMappings, extractReExports, CPP_COMPILE_DB_FILES, loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic, readCompileDbIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, isDartImportRef, isLuaRequireRef, isJsPathImportRef, isBoundToOutOfRepoImport, reachesAmbientModule, importBindingTail, clearImportResolverMemos, resolveImportPath, isExternalImport, pythonImportsInScope, ESM_IMPORT_LANGUAGES, jsModuleFile, pythonRootFingerprint, PYTHON_TOOL_CONFIGS, pythonReopenScope, pythonScriptModuleScope, pythonPackageImporters, moduleDefaultExport, isJsFamilyFile, isModuleBindingName, packageJsonMain } from './import-resolver';
+import { resolvePythonPathReference, resolveViaImport, resolvePhpImportedStaticCall, resolvePhpQualifiedClassRef, resolveTsQualifiedTypeRef, resolveJvmImport, extractImportMappings, extractReExports, CPP_COMPILE_DB_FILES, loadCppIncludeDirsFromCompileDB, loadCppIncludeDirsHeuristic, readCompileDbIncludeDirs, isPhpIncludePathRef, isCobolCopybookRef, isNixPathImportRef, isDartImportRef, isLuaRequireRef, isJsPathImportRef, isBoundToOutOfRepoImport, reachesAmbientModule, importBindingTail, clearImportResolverMemos, resolveImportPath, isExternalImport, pythonImportsInScope, ESM_IMPORT_LANGUAGES, jsModuleFile, pythonRootFingerprint, PYTHON_TOOL_CONFIGS, pythonReopenScope, pythonScriptModuleScope, pythonPackageImporters, moduleDefaultExport, isJsFamilyFile, isModuleBindingName, packageJsonMain } from './import-resolver';
 import { ResolverPool, poolStartBeforeFirstBatch, poolStartSettled, resolveWorkersWorthStarting, shouldEngageAdaptively } from './resolver-pool';
 import { resolveAliasBinding } from './alias-binding';
 import { readCargoWorkspaceCrateMap } from './frameworks/cargo-workspace';
@@ -1934,7 +1934,9 @@ export class ReferenceResolver {
     // A TS/JS `super.run(…)` runs the method of the class's parent or a
     // nearer ancestor, or one outside the project: never a method found by
     // its name alone (see ./js-super-calls).
-    const superCall = matchJsSuperCall(ref, this.context);
+    const pythonPath = resolvePythonPathReference(ref, this.context);
+        if (pythonPath !== undefined) return this.gateLanguage(pythonPath, ref);
+        const superCall = matchJsSuperCall(ref, this.context);
     if (superCall !== undefined) return superCall;
 
     // A Kotlin call through a receiver chain (`engine.pump.drain()`) resolves
@@ -3672,18 +3674,27 @@ export class ReferenceResolver {
    */
   private diskContext(): ResolutionContext {
     return {
-      ...this.context,
-      fileExists: (filePath: string) =>
-        PYTHON_TOOL_CONFIGS.has(filePath) ? fs.existsSync(path.join(this.projectRoot, filePath)) : this.context.fileExists(filePath),
-      readFile: (filePath: string) => {
-        try {
-          const abs = path.join(this.projectRoot, filePath);
-          return fs.statSync(abs).isFile() ? fs.readFileSync(abs, 'utf-8') : null;
-        } catch {
-          return null;
-        }
-      },
-    };
+          ...this.context,
+          fileContains: (filePath: string, needle: string) => {
+            try {
+              const abs = path.join(this.projectRoot, filePath);
+              const stats = fs.statSync(abs);
+              return stats.isFile() && stats.size <= MAX_SOURCE_FILE_SIZE_BYTES && fs.readFileSync(abs).includes(needle);
+            } catch {
+              return false;
+            }
+          },
+          fileExists: (filePath: string) =>
+            PYTHON_TOOL_CONFIGS.has(filePath) ? fs.existsSync(path.join(this.projectRoot, filePath)) : this.context.fileExists(filePath),
+          readFile: (filePath: string) => {
+            try {
+              const abs = path.join(this.projectRoot, filePath);
+              return fs.statSync(abs).isFile() ? fs.readFileSync(abs, 'utf-8') : null;
+            } catch {
+              return null;
+            }
+          },
+        };
   }
 
   /**

@@ -148,6 +148,11 @@
   </label>
 
   <div class="notes">
+    {#if layout.edges.some((edge) => (edge.link.conditions?.length ?? 0) > 0)}
+      <p class="dim">
+        Some references are conditional. Hover a link or select a module to see when.
+      </p>
+    {/if}
     {#if thinCount > 0}
       <p class="dim">
         {plural(thinCount, 'link')} carrying fewer than {layout.minWeight} references
@@ -222,6 +227,15 @@
         </span>
       </summary>
       {#each payload.cycles.items.slice(0, 6) as cycle, i (i)}
+        {#if cycle.conditions}
+          <div class="cyc">Potential cycle; conditions may not hold together.</div>
+          {#each cycle.conditions as condition}
+            <div class="condition">conditional import: {condition}</div>
+          {/each}
+          {#if cycle.conditionsTruncated}
+            <div class="condition">more conditions omitted</div>
+          {/if}
+        {/if}
         <div class="cyc">
           <span class="dim">{cycle.size} files ·</span>
           {cycle.modules.join(', ')}
@@ -308,6 +322,12 @@
         <b>{side === 'target' ? link.target : link.source}</b>
         <span>{link.count}</span>
       </div>
+      {#each link.conditions ?? [] as condition}
+        <div class="condition">when {condition}</div>
+      {/each}
+      {#if (link.conditions ?? []).length > 0 && link.hasUnconditional}
+        <div class="condition">other references are unconditional</div>
+      {/if}
     {/each}
   {:else}
     <div class="pair dim">nothing</div>
@@ -424,6 +444,13 @@
   }
   .clear:hover {
     color: var(--accent);
+  }
+  .condition {
+    font: 11.5px var(--mono);
+    color: var(--ink-3);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    padding: 2px 0;
   }
   .pair {
     font: 11.5px var(--mono);

@@ -1,6 +1,66 @@
 import { getNodeText, getChildByField } from '../tree-sitter-helpers';
 import type { LanguageExtractor } from '../tree-sitter-types';
 import { minOf } from '../../utils';
+import type { Node as SyntaxNode } from 'web-tree-sitter';
+
+/** A literal file path named by Python's two file-loader APIs. */
+export function pythonLiteralPathImport(node: SyntaxNode, source: string): string | null {
+  const fn = getChildByField(node, 'function');
+  const callee = fn && getNodeText(fn, source);
+  const kind = callee === 'importlib.util.spec_from_file_location' ? 'spec' : callee === 'runpy.run_path' ? 'runpy' : null;
+  if (!kind) return null;
+  const args = getChildByField(node, 'arguments');
+  if (!args) return null;
+  const positional: SyntaxNode[] = [];
+  let keyword: SyntaxNode | null = null;
+  for (const arg of args.namedChildren) {
+    if (arg.type === 'comment') continue;
+    if (arg.type === 'list_splat' || arg.type === 'dictionary_splat') return null;
+    if (arg.type === 'keyword_argument') {
+      const name = getChildByField(arg, 'name');
+      if (name && getNodeText(name, source) === (kind === 'spec' ? 'location' : 'path_name')) {
+        if (keyword) return null;
+        keyword = getChildByField(arg, 'value');
+        if (!keyword) return null;
+      }
+    } else positional.push(arg);
+  }
+  const position = kind === 'spec' ? 1 : 0;
+  if (keyword && positional.length > position) return null;
+  const value = keyword ?? positional[position];
+  if (!value) return null;
+  let environment: string | null = null;
+  let pathValue = value;
+  if (value.type === 'call') {
+    const callee = getChildByField(value, 'function');
+    const callArgs = getChildByField(value, 'arguments');
+    if (!callee || getNodeText(callee, source) !== 'os.environ.get' || !callArgs) return null;
+    const values = callArgs.namedChildren.filter((arg) => arg.type !== 'comment');
+    if (values.length !== 2 || values.some((arg) => arg.type !== 'string')) return null;
+    const keyText = getNodeText(values[0]!, source);
+    const key = plainPythonString(keyText);
+    const path = plainPythonString(getNodeText(values[1]!, source));
+    if (key === null || key.length === 0 || key.includes('\0') || path === null || !path.startsWith('/')) return null;
+    environment = key;
+    pathValue = values[1]!;
+  }
+  if (pathValue.type !== 'string') return null;
+  const literal = plainPythonString(getNodeText(pathValue, source));
+  if (literal === null || !literal.endsWith('.py')) return null;
+  const stem = literal.slice(literal.lastIndexOf('/') + 1).split('.')[0];
+  return stem ? environment === null
+    ? '@python-path.' + stem + '.' + kind + ':' + literal
+    : '@python-path.' + stem + '.' + kind + '?' + environment.length + ':' + environment + literal
+    : null;
+}
+
+/** Parse only an unprefixed, single-quoted or double-quoted plain string. */
+function plainPythonString(text: string): string | null {
+  const quote = text[0];
+  if ((quote !== "'" && quote !== '"') || text.length < 2 ||
+      text[text.length - 1] !== quote || /[\\\r\n]/.test(text.slice(1, -1)) || text.slice(1, -1).includes(quote)) return null;
+  return text.slice(1, -1);
+}
 
 export const pythonExtractor: LanguageExtractor = {
   functionTypes: ['function_definition'],

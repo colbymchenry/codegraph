@@ -23,30 +23,29 @@ import { moduleReferenceKeys, moduleTail } from '../db/reference-tail';
 import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
 import { loadWebRoot } from '../project-config';
 import { underWebRoot } from './php-web-root';
-import {
-  resolveMethodOnType,
-  resolveObjectLiteralMember,
-  resolveObjectLiteralBinding,
-  localReceiverTypePatterns,
-  normalizeInferredTypeName,
-  goRefQualifier,
-  inferLocalReceiverType,
-  jsReceiverTypeFile,
-  arrayElementType,
-  tsImportedTypeFile,
-  reExportSource,
-  pythonFunctionModuleAlias,
-  pythonReceiverBinding,
-  pythonModuleImportKeys,
-  pythonFunctionImportKeys,
-  isPythonFromImportModule,
-  isPythonNameFromOutside,
-  tsGlobalScope,
-  rustPathTarget,
-  isRustNameFromStd,
-  isKotlinExtensionInScope,
-  retargetSelfOverload,
-} from './name-matcher';
+import { isPythonImportStatementModule, resolveMethodOnType,
+resolveObjectLiteralMember,
+resolveObjectLiteralBinding,
+localReceiverTypePatterns,
+normalizeInferredTypeName,
+goRefQualifier,
+inferLocalReceiverType,
+jsReceiverTypeFile,
+arrayElementType,
+tsImportedTypeFile,
+reExportSource,
+pythonFunctionModuleAlias,
+pythonReceiverBinding,
+pythonModuleImportKeys,
+pythonFunctionImportKeys,
+isPythonFromImportModule,
+isPythonNameFromOutside,
+pythonLoaderHasOs,
+tsGlobalScope,
+rustPathTarget,
+isRustNameFromStd,
+isKotlinExtensionInScope,
+retargetSelfOverload, pythonImportBinds, pythonScopeImportsReceiver, pythonLoaderStableBinding } from './name-matcher';
 import { JS_ARRAY_METHODS } from './js-builtins';
 import { nodesNamed } from './nodes-around';
 
@@ -429,6 +428,7 @@ export function clearImportResolverMemos(context: ResolutionContext): void {
   cobolCopybookIndexes.delete(context);
   PROJECT_FOLDER_SUFFIXES.delete(context);
   pythonModuleIndexes.delete(context);
+    pythonMirrorPrefixMemos.delete(context);
   pythonStarExportMemos.delete(context);
 }
 
@@ -628,7 +628,43 @@ interface PythonModuleIndex {
 }
 
 const pythonModuleIndexes = new WeakMap<ResolutionContext, PythonModuleIndex>();
+const pythonSourceRoots = new WeakMap<PythonModuleIndex, Map<string, { root: string | null; at: number } | null>>();
+const pythonMirrorPrefixMemos = new WeakMap<ResolutionContext, Map<string, string[]>>();
 const PYTHON_MODULE_FILE = /\.py$/;
+
+/** A literal absolute directory containing this source anchors a mirrored filesystem. */
+function pythonMirrorPrefixes(fromFile: string, context: ResolutionContext): string[] {
+  let byFile = pythonMirrorPrefixMemos.get(context);
+  if (!byFile) {
+    byFile = new Map();
+    pythonMirrorPrefixMemos.set(context, byFile);
+  }
+  const cached = byFile.get(fromFile);
+  if (cached) return cached;
+  const code = stripCommentsForRegex(context.readFile(fromFile) ?? '', 'python');
+  const masked = blankStringContents(code);
+  const source = fromFile.replace(/\\/g, '/');
+  const parts = source.split('/');
+  const prefixes = new Set<string>();
+  const assignments = /(?:^|;)[ \t]*[A-Za-z_]\w*[ \t]*=[ \t]*(?:(?:pathlib\.)?(Path)\([ \t]*)?(['"])(\/[^'"\\\r\n]+)\2[ \t]*(\))?[ \t]*(?=;|$)/gm;
+  for (const match of code.matchAll(assignments)) {
+    if (!!match[1] !== !!match[4]) continue;
+    const lineStart = code.lastIndexOf('\n', match.index! - 1) + 1;
+        if (masked[lineStart] === ' ' || masked[lineStart] === '\t' || masked.slice(lineStart, match.index).includes(':')) continue;
+        const quoteAt = match.index! + match[0].indexOf(match[2]!);
+    if (code.slice(match.index, quoteAt) !== masked.slice(match.index, quoteAt)) continue;
+    const anchor = path.posix.normalize(match[3]!).slice(1);
+    if (anchor.split('/').length < 2) continue;
+    for (let i = 0; i < parts.length; i++) {
+      const prefix = parts.slice(0, i).join('/');
+      const anchored = joinRel(prefix, anchor);
+      if (source === anchored || source.startsWith(anchored + '/')) prefixes.add(prefix);
+    }
+  }
+  const result = [...prefixes];
+  byFile.set(fromFile, result);
+  return result;
+}
 const PYTHON_MODULE_LEVEL_KINDS = new Set<string>(['function', 'class', 'variable', 'constant']);
 /**
  * Directory names that, by near-universal convention, hold code that is not
@@ -685,6 +721,55 @@ function isPythonModuleLevelDef(n: Node): boolean {
   return PYTHON_MODULE_LEVEL_KINDS.has(n.kind) && !n.qualifiedName.includes('::');
 }
 
+/** Map an absolute runtime path only into the importer's own evidenced filesystem tree. */
+function pythonIndexedAbsolutePath(written: string, fromFile: string, index: PythonModuleIndex, context: ResolutionContext, directory: boolean): string | null {
+  if (!written.startsWith('/') || written.includes('\\')) return null;
+  const absolute = path.posix.normalize(written);
+  const root = path.resolve(context.getProjectRoot()).replace(/\\/g, '/');
+  const exists = (file: string): boolean => directory ? index.dirs.has(file) : index.files.has(file);
+  if (absolute === root || absolute.startsWith(root + '/')) {
+    const rel = absolute === root ? '' : absolute.slice(root.length + 1);
+    return exists(rel) ? rel : null;
+  }
+  const anchors = pythonMirrorPrefixes(fromFile, context);
+    if (anchors.length > 1) return null;
+    if (anchors.length === 1) {
+      const candidate = joinRel(anchors[0]!, absolute.slice(1));
+      return exists(candidate) ? candidate : null;
+    }
+    const parts = absolute.slice(1).split('/');
+  const importer = fromFile.replace(/\\/g, '/').split('/');
+  if (parts.length < 2) return null;
+  const matches = new Set<string>();
+  for (let i = 0; i + 1 < importer.length; i++) {
+    if (importer[i] !== parts[0] || importer[i + 1] !== parts[1]) continue;
+    const candidate = joinRel(importer.slice(0, i).join('/'), absolute.slice(1));
+    if (exists(candidate)) matches.add(candidate);
+  }
+  return matches.size === 1 ? [...matches][0]! : null;
+}
+
+/** A top-level, literal sys.path prepend applies only to this file's later imports. */
+function pythonSourcePathRoot(file: string, content: string, index: PythonModuleIndex, context: ResolutionContext): { root: string | null; at: number } | null {
+  const code = stripCommentsForRegex(content, 'python');
+  const masked = blankStringContents(code);
+  const sysNames = new Set(['sys', ...extractPythonImports(code).filter((m) => m.isNamespace && m.source === 'sys').map((m) => m.localName)]);
+    const mutation = new RegExp('\\b(?:' + [...sysNames].join('|') + ')\\s*\\.\\s*path\\s*(?:\\.(?:insert|append|extend|remove|clear|pop)\\s*\\(|(?:\\[[^\\]]*\\])?\\s*(?:=(?!=)|\\+=))', 'g');
+    const mutations = [...masked.matchAll(mutation)];
+  if (mutations.length === 0) return null;
+  const unknown = { root: null, at: mutations[0]!.index! };
+  const statements = [...code.matchAll(/^sys\.path\.insert\([ \t]*0[ \t]*,[ \t]*(['"])(\/[^'"\\\r\n]*)\1[ \t]*\)[ \t]*(?:;|$)/gm)];
+  if (statements.length !== 1 || mutations.length !== 1) return unknown;
+  const match = statements[0]!;
+  if (!masked.startsWith('sys.path.insert', match.index)) return unknown;
+  if ([...masked.matchAll(/\bsys\.path\b/g)].length !== 1 || /(?:^|[;\n])[ \t]*(?:sys[ \t]*(?::[^=\n]+)?[ \t]*=|del[ \t]+sys\b|(?:for|as)[ \t]+sys\b)/m.test(masked)) return unknown;
+  const before = extractPythonImports(code.slice(0, match.index));
+  if (!before.some((m) => m.isNamespace && m.source === 'sys' && m.localName === 'sys')) return unknown;
+  if (before.some((m) => m.localName === 'sys' && m.source !== 'sys')) return unknown;
+  const root = pythonIndexedAbsolutePath(match[2]!, file, index, context, true);
+  return { root, at: match.index! };
+}
+
 function parentDir(dir: string): string {
   const slash = dir.lastIndexOf('/');
   return slash < 0 ? '' : dir.slice(0, slash);
@@ -708,102 +793,116 @@ function pythonModuleIndex(context: ResolutionContext): PythonModuleIndex {
   return index;
 }
 
+function pythonSourceRoot(file: string, index: PythonModuleIndex, context: ResolutionContext): { root: string | null; at: number } | null {
+  file = file.replace(/\\/g, '/');
+  let roots = pythonSourceRoots.get(index);
+  if (!roots) {
+    roots = new Map();
+    pythonSourceRoots.set(index, roots);
+  }
+  if (roots.has(file)) return roots.get(file)!;
+  const content = !context.fileContains || context.fileContains(file, 'sys') ? context.readFile(file) : null;
+  const evidence = content ? pythonSourcePathRoot(file, content, index, context) : null;
+  roots.set(file, evidence);
+  return evidence;
+}
+
 function buildPythonModuleIndex(context: ResolutionContext): PythonModuleIndex {
-  const files = new Set<string>();
-  const packageDirs = new Set<string>();
-  const dirs = new Set<string>(['']);
-  for (const f of context.getAllFiles()) {
-    const norm = f.replace(/\\/g, '/');
-    if (!PYTHON_MODULE_FILE.test(norm)) continue;
-    files.add(norm);
-    const dir = parentDir(norm);
-    if (norm === '__init__.py' || norm.endsWith('/__init__.py')) packageDirs.add(dir);
-    for (let d = dir; d && !dirs.has(d); d = parentDir(d)) dirs.add(d);
-  }
+ const files = new Set<string>();
+ const packageDirs = new Set<string>();
+ const dirs = new Set<string>(['']);
+ for (const f of context.getAllFiles()) {
+   const norm = f.replace(/\\/g, '/');
+   if (!PYTHON_MODULE_FILE.test(norm)) continue;
+   files.add(norm);
+   const dir = parentDir(norm);
+   if (norm === '__init__.py' || norm.endsWith('/__init__.py')) packageDirs.add(dir);
+   for (let d = dir; d && !dirs.has(d); d = parentDir(d)) dirs.add(d);
+ }
 
-  // Where a service's roots may answer from: everywhere (null), only itself
-  // when a package encloses it, or the nearest enclosing directory named as
-  // non-project code.
-  const serviceReach = (service: string): string | null => {
-    if (packageDirs.has(service)) return service;
-    for (let a = parentDir(service); a; a = parentDir(a)) {
-      if (packageDirs.has(a)) return service;
-      if (PYTHON_NON_PROJECT_DIRS.has(a.slice(a.lastIndexOf('/') + 1))) return a;
-    }
-    return null;
-  };
+ // Where a service's roots may answer from: everywhere (null), only itself
+ // when a package encloses it, or the nearest enclosing directory named as
+ // non-project code.
+ const serviceReach = (service: string): string | null => {
+   if (packageDirs.has(service)) return service;
+   for (let a = parentDir(service); a; a = parentDir(a)) {
+     if (packageDirs.has(a)) return service;
+     if (PYTHON_NON_PROJECT_DIRS.has(a.slice(a.lastIndexOf('/') + 1))) return a;
+   }
+   return null;
+ };
 
-  const projectRoots = new Set<string>(['']);
-  const localRoots = new Map<string, string>();
-  const addLocal = (root: string, reach: string): void => {
-    const prior = localRoots.get(root);
-    // Two claims on one root: the wider reach wins.
-    if (prior === undefined || isWithin(prior, reach)) localRoots.set(root, reach);
-  };
-  for (const dir of packageDirs) {
-    let top = dir;
-    while (top && packageDirs.has(parentDir(top))) top = parentDir(top);
-    if (top) addLocal(parentDir(top), parentDir(top));
-  }
-  // Whether `dir` is a regular package or lies inside one.
-  const inPackage = (dir: string): boolean => {
-    for (let d = dir; d; d = parentDir(d)) if (packageDirs.has(d)) return true;
-    return false;
-  };
-  // The directories that hold another directory of Python.
-  const withSubdirs = new Set<string>();
-  for (const dir of dirs) if (dir) withSubdirs.add(parentDir(dir));
-  for (const service of dirs) {
-    const hasConfig =
-      files.has(joinRel(service, 'setup.py')) ||
-      context.fileExists(joinRel(service, 'pyproject.toml')) ||
-      context.fileExists(joinRel(service, 'setup.cfg'));
-    const isService = hasConfig || service === '';
-    // A tool's own config file (`pytest.ini`, `pyrightconfig.json`) can sit
-    // in a folder with no build config, and looking for one is six probes of
-    // the disk ({@link PYTHON_TOOL_CONFIGS}). So it is looked for only where
-    // it can name a folder: in one that holds another folder of Python, and
-    // is no part of a package, which is not where a tool is run from. That
-    // leaves out the leaves of the tree, nearly all of it, and a tree of
-    // packages whole.
-    if (!isService && (!withSubdirs.has(service) || inPackage(service))) continue;
-    // The folder's config files, each read once. A build config is read as it
-    // always was, outright, and a folder that is no service was just asked
-    // for both and has neither. A tool's own file is read only if it is
-    // there: a probe for a missing file is a fraction of a failed read.
-    const texts = new Map<string, string | null>();
-    const read = (name: string): string | null => {
-      let text = texts.get(name);
-      if (text === undefined) {
-        const file = joinRel(service, name);
-        if (name === 'pyproject.toml' || name === 'setup.cfg') text = isService ? context.readFile(file) : null;
-        else text = context.fileExists(file) ? context.readFile(file) : null;
-        texts.set(name, text);
-      }
-      return text;
-    };
-    if (isService) {
-      const reach = service === '' ? null : serviceReach(service);
-      const roots = [service];
-      const src = joinRel(service, 'src');
-      if (dirs.has(src) && !packageDirs.has(src)) roots.push(src);
-      for (const declared of declaredPythonRoots(read, service)) {
-        if (dirs.has(declared)) roots.push(declared);
-      }
-      for (const root of roots) {
-        if (reach === null) projectRoots.add(root);
-        else addLocal(root, reach);
-      }
-    }
-    for (const written of declaredPythonImportPaths(read)) {
-      const declared = pythonImportRootAt(service, written);
-      if (declared === null || !dirs.has(declared.root)) continue;
-      if (declared.reach === '') projectRoots.add(declared.root);
-      else addLocal(declared.root, declared.reach);
-    }
-  }
-  for (const root of projectRoots) localRoots.delete(root);
-  return { files, packageDirs, dirs, projectRoots, localRoots, headsByName: new Map() };
+ const projectRoots = new Set<string>(['']);
+ const localRoots = new Map<string, string>();
+ const addLocal = (root: string, reach: string): void => {
+   const prior = localRoots.get(root);
+   // Two claims on one root: the wider reach wins.
+   if (prior === undefined || isWithin(prior, reach)) localRoots.set(root, reach);
+ };
+ for (const dir of packageDirs) {
+   let top = dir;
+   while (top && packageDirs.has(parentDir(top))) top = parentDir(top);
+   if (top) addLocal(parentDir(top), parentDir(top));
+ }
+ // Whether `dir` is a regular package or lies inside one.
+ const inPackage = (dir: string): boolean => {
+   for (let d = dir; d; d = parentDir(d)) if (packageDirs.has(d)) return true;
+   return false;
+ };
+ // The directories that hold another directory of Python.
+ const withSubdirs = new Set<string>();
+ for (const dir of dirs) if (dir) withSubdirs.add(parentDir(dir));
+ for (const service of dirs) {
+   const hasConfig =
+     files.has(joinRel(service, 'setup.py')) ||
+     context.fileExists(joinRel(service, 'pyproject.toml')) ||
+     context.fileExists(joinRel(service, 'setup.cfg'));
+   const isService = hasConfig || service === '';
+   // A tool's own config file (`pytest.ini`, `pyrightconfig.json`) can sit
+   // in a folder with no build config, and looking for one is six probes of
+   // the disk ({@link PYTHON_TOOL_CONFIGS}). So it is looked for only where
+   // it can name a folder: in one that holds another folder of Python, and
+   // is no part of a package, which is not where a tool is run from. That
+   // leaves out the leaves of the tree, nearly all of it, and a tree of
+   // packages whole.
+   if (!isService && (!withSubdirs.has(service) || inPackage(service))) continue;
+   // The folder's config files, each read once. A build config is read as it
+   // always was, outright, and a folder that is no service was just asked
+   // for both and has neither. A tool's own file is read only if it is
+   // there: a probe for a missing file is a fraction of a failed read.
+   const texts = new Map<string, string | null>();
+   const read = (name: string): string | null => {
+     let text = texts.get(name);
+     if (text === undefined) {
+       const file = joinRel(service, name);
+       if (name === 'pyproject.toml' || name === 'setup.cfg') text = isService ? context.readFile(file) : null;
+       else text = context.fileExists(file) ? context.readFile(file) : null;
+       texts.set(name, text);
+     }
+     return text;
+   };
+   if (isService) {
+     const reach = service === '' ? null : serviceReach(service);
+     const roots = [service];
+     const src = joinRel(service, 'src');
+     if (dirs.has(src) && !packageDirs.has(src)) roots.push(src);
+     for (const declared of declaredPythonRoots(read, service)) {
+       if (dirs.has(declared)) roots.push(declared);
+     }
+     for (const root of roots) {
+       if (reach === null) projectRoots.add(root);
+       else addLocal(root, reach);
+     }
+   }
+   for (const written of declaredPythonImportPaths(read)) {
+     const declared = pythonImportRootAt(service, written);
+     if (declared === null || !dirs.has(declared.root)) continue;
+     if (declared.reach === '') projectRoots.add(declared.root);
+     else addLocal(declared.root, declared.reach);
+   }
+ }
+ for (const root of projectRoots) localRoots.delete(root);
+ return { files, packageDirs, dirs, projectRoots, localRoots, headsByName: new Map() };
 }
 
 /**
@@ -1165,6 +1264,27 @@ function resolvePythonModule(
 
   const relPath = specifier.replace(/\./g, '/');
   const head = specifier.split('.')[0]!;
+    const injected = pythonSourceRoot(fromFile, index, context);
+    if (injected) {
+      const content = context.readFile(fromFile) ?? '';
+      const before = extractPythonImports(content.slice(0, injected.at));
+      if (!before.some((m) => !m.source.startsWith('.') && m.source.split('.')[0] === head)) {
+        if (injected.root === null) return null;
+              const kind = pythonHeadKind(injected.root, head, index);
+        if (kind === 'concrete') return pythonModuleUnder(injected.root, relPath, index);
+        // A namespace portion can be shadowed by a later concrete root.
+        if (kind === 'namespace') {
+                const roots = new Set([...index.projectRoots, ...index.localRoots.keys()]);
+                for (let dir: string | null = importerDir; dir !== null; dir = dir ? parentDir(dir) : null) roots.add(dir);
+                roots.delete(injected.root);
+                for (const root of roots) {
+                  if (index.localRoots.has(root) && !isWithin(importerDir, index.localRoots.get(root)!)) continue;
+                  if (pythonHeadKind(root, head, index)) return null;
+                }
+                return pythonModuleUnder(injected.root, relPath, index);
+              }
+      }
+    }
 
   // Roots that contain the importer, nearest first — the ones Python would
   // search for this file before any other.
@@ -1262,7 +1382,22 @@ export function pythonRootFingerprint(context: ResolutionContext): string {
   const hash = crypto.createHash('sha1');
   hash.update([...index.projectRoots].sort().join('\n'));
   hash.update('\0');
-  hash.update([...index.localRoots].map(([root, reach]) => `${root}\t${reach}`).sort().join('\n'));
+  hash.update([...index.localRoots].map(([root, reach]) => root + '\t' + reach).sort().join('\n'));
+  // Only an import of sys can prove a root; unknown roots do not depend on the file set.
+  const files = new Set(context.getNodesByName('sys')
+    .filter((node) => node.kind === 'import' && node.language === 'python')
+    .map((node) => node.filePath.replace(/\\/g, '/'))
+    .filter((file) => index.files.has(file)));
+  const roots: string[] = [];
+  for (const file of files) {
+    const evidence = pythonSourceRoot(file, index, context);
+    if (evidence?.root != null) roots.push(file + '\t' + evidence.root + '\t' + evidence.at);
+  }
+  hash.update('\0');
+  hash.update(roots.sort().join('\n'));
+  const loaderShadows = [...index.files].filter((file) =>
+    /(?:^|\/)(?:os|runpy|importlib)(?:\.py|\/__init__\.py)$/.test(file)).sort();
+  if (loaderShadows.length) hash.update('\0loader-shadows\0' + loaderShadows.join('\n'));
   return hash.digest('hex');
 }
 
@@ -1287,17 +1422,22 @@ export function pythonReopenScope(
     const out: string[] = [];
     const mod = file.replace(/(?:^|\/)__init__\.py$/, '').replace(/\.py$/, '');
     for (const root of roots) {
-      if (root && !mod.startsWith(`${root}/`)) continue;
+      if (root && !mod.startsWith(root + '/')) continue;
       const rel = root ? mod.slice(root.length + 1) : mod;
       if (rel) out.push(rel.replace(/\//g, '.'));
     }
     return out;
   };
+  const moduleLeaf = (file: string): string => {
+    const mod = file.replace(/(?:^|\/)__init__\.py$/, '').replace(/\.py$/, '');
+    return mod.slice(mod.lastIndexOf('/') + 1);
+  };
+  const changed = changedFiles.map((file) => file.replace(/\\/g, '/')).filter((file) => PYTHON_MODULE_FILE.test(file));
+  const changedLeaves = new Set(changed.map(moduleLeaf).filter(Boolean));
+    const changedPackages = new Set(changed.filter((file) => file === '__init__.py' || file.endsWith('/__init__.py')).map(moduleLeaf).filter(Boolean));
   const affected = new Set<string>();
   const sourceDirs = new Set<string>();
-  for (const raw of changedFiles) {
-    const file = raw.replace(/\\/g, '/');
-    if (!PYTHON_MODULE_FILE.test(file)) continue;
+  for (const file of changed) {
     for (const m of moduleNames(file)) affected.add(m);
     if (file === '__init__.py' || file.endsWith('/__init__.py')) sourceDirs.add(parentDir(file));
   }
@@ -1309,7 +1449,7 @@ export function pythonReopenScope(
       }
       return false;
     });
-    if (hit) targetFiles.push(file);
+    if (hit || changedLeaves.has(moduleLeaf(file)) || (changedPackages.size > 0 && file.split('/').some((part, i, parts) => i < parts.length - 1 && changedPackages.has(part)))) targetFiles.push(file);
   }
   const moduleLeaves = [...new Set([...affected].map((m) => m.slice(m.lastIndexOf('.') + 1)))];
   return { targetFiles, sourceDirs: [...sourceDirs], moduleLeaves };
@@ -4012,6 +4152,190 @@ function declaredModuleFile(specifier: string, ref: UnresolvedRef, context: Reso
  * type position (`doc: vscode.TextDocument`) and a construction (`new
  * vscode.EventEmitter<T>()`). A call keeps what it is called through.
  */
+const pythonLoaderShadowMemos = new WeakMap<PythonModuleIndex, Map<string, boolean>>();
+
+/** A conditional fallback needs the real os and loader modules, not a project shadow. */
+function pythonConditionalLoaderIsBound(ref: UnresolvedRef, kind: 'spec' | 'runpy', context: ResolutionContext): boolean {
+  if (!pythonLoaderHasOs(ref, context)) return false;
+  const index = pythonModuleIndex(context);
+  let memo = pythonLoaderShadowMemos.get(index);
+  if (!memo) {
+    memo = new Map();
+    pythonLoaderShadowMemos.set(index, memo);
+  }
+  const key = ref.filePath + '\0' + kind;
+  const cached = memo.get(key);
+  if (cached !== undefined) return cached;
+
+  const importer = parentDir(ref.filePath.replace(/\\/g, '/'));
+  const loader = kind === 'spec' ? 'importlib' : 'runpy';
+  const shadows = (root: string): boolean =>
+    !!pythonModuleAt(joinRel(root, 'os'), index) || !!pythonModuleAt(joinRel(root, loader), index);
+  let bound = !shadows(importer);
+  if (bound) {
+    for (const root of index.projectRoots) {
+      if (shadows(root)) {
+        bound = false;
+        break;
+      }
+    }
+  }
+  if (bound) {
+    for (const [root, reach] of index.localRoots) {
+      if (isWithin(importer, reach) && shadows(root)) {
+        bound = false;
+        break;
+      }
+    }
+  }
+  if (bound) {
+    const injected = pythonSourceRoot(ref.filePath, index, context);
+    if (injected) bound = injected.root !== null && !shadows(injected.root);
+  }
+  memo.set(key, bound);
+  return bound;
+}
+
+/** The stdlib loader must actually be imported and not shadowed at the call. */
+function pythonLoaderIsBound(kind: 'spec' | 'runpy', ref: UnresolvedRef, context: ResolutionContext): boolean {
+  const content = context.readFile(ref.filePath);
+  if (!content) return false;
+  const code = stripCommentsForRegex(content, 'python');
+  const name = kind === 'spec' ? 'importlib' : 'runpy';
+  const binding = pythonReceiverBinding(name, ref, context);
+  const local = typeof binding === 'object' && 'module' in binding && binding.module === name;
+  if (binding !== 'module' && !local) return false;
+  const lines = code.split('\n');
+  let before = lines.slice(0, ref.line - 1).join('\n');
+  if (local) {
+    const scope = context.getNodesInFile(ref.filePath)
+      .filter((n) => (n.kind === 'function' || n.kind === 'method') && n.startLine <= ref.line && n.endLine >= ref.line)
+      .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine))[0];
+    if (!scope) return false;
+    before = lines.slice(scope.startLine, ref.line - 1).map((line) => line.trimStart()).join('\n');
+  }
+  const imported = kind === 'spec'
+    ? /^import[ \t]+[^\n;]*\bimportlib\.util(?=[ \t]*(?:,|$))/m.test(before)
+    : /^import[ \t]+[^\n;]*\brunpy(?=[ \t]*(?:,|$))/m.test(before);
+  if (!imported) return false;
+  const masked = blankStringContents(code);
+  const writes = new RegExp('(?:^|[;\\n])[ \\t]*(?:' + name + '[ \\t]*(?::[^=\\n]+)?[ \\t]*=(?!=)|del[ \\t]+' + name + '\\b|(?:for|as|def|class)[ \\t]+' + name + '\\b)', 'm');
+  if (writes.test(masked)) return false;
+  const mutated = kind === 'spec'
+    ? /\b(?:del\s+importlib\.util(?:\.(?:spec_from_file_location|module_from_spec))?\b|importlib\.util(?:\.(?:spec_from_file_location|module_from_spec))?\s*(?:=(?!=)|\+=))/
+    : /\b(?:del\s+runpy\.run_path\b|runpy\.run_path\s*(?:=(?!=)|\+=))/;
+  if (mutated.test(masked)) return false;
+  return !extractPythonImports(code).some((m) => m.localName === name && m.source !== name && !(kind === 'spec' && m.source === 'importlib.util' && m.isNamespace));
+}
+
+/** A statically written file path, or a call through a proven loaded module. */
+export function resolvePythonPathReference(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+  if (ref.language !== 'python') return undefined;
+  if (ref.referenceKind === 'imports' && ref.referenceName.startsWith('@python-path.')) {
+    const literal = /^@python-path\.[^.]+\.(spec|runpy):(.*)$/.exec(ref.referenceName);
+    const conditional = literal ? null : /^@python-path\.[^.]+\.(spec|runpy)\?(\d+):(.*)$/.exec(ref.referenceName);
+    const match = literal ?? conditional;
+    if (!match) return null;
+    const kind = match[1] as 'spec' | 'runpy';
+    if (!pythonLoaderIsBound(kind, ref, context)) return null;
+    let environment: string | null = null;
+    let written: string;
+    if (literal) {
+      written = literal[2]!;
+    } else {
+      const rawLength = conditional![2]!;
+      const environmentLength = Number(rawLength);
+      const payload = conditional![3]!;
+      if (!Number.isSafeInteger(environmentLength) || environmentLength <= 0 || environmentLength > payload.length) return null;
+      environment = payload.slice(0, environmentLength);
+      if (environment.includes('\0')) return null;
+      written = payload.slice(environmentLength);
+      if (!pythonConditionalLoaderIsBound(ref, kind, context)) return null;
+    }
+    const file = pythonIndexedAbsolutePath(written, ref.filePath, pythonModuleIndex(context), context, false);
+    const target = file && file !== ref.filePath ? context.getNodesInFile(file).find((n) => n.kind === 'file') : undefined;
+    return target ? {
+      original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: 'import',
+      ...(environment === null ? {} : { metadata: { condition: environment + ' is unset' } }),
+    } : null;
+  }
+  if (ref.referenceKind !== 'calls') return undefined;
+  const call = /^([A-Za-z_]\w*)\.([A-Za-z_]\w*)$/.exec(ref.referenceName);
+    if (call && context.fileContains && !context.fileContains(ref.filePath, 'module_from_spec')) return undefined;
+  if (!call) return undefined;
+  const content = context.readFile(ref.filePath);
+  if (!content?.includes('module_from_spec')) return undefined;
+  const code = stripCommentsForRegex(content, 'python');
+  const masked = blankStringContents(code);
+  const receiver = call[1]!;
+  const assignment = new RegExp('(?<![\\w.])' + receiver + '\\s*=\\s*importlib\\.util\\.module_from_spec\\s*\\(');
+  if (!assignment.test(masked)) return undefined;
+  
+  const loads = /^([ \t]*)([A-Za-z_]\w*)[ \t]*=[ \t]*importlib\.util\.spec_from_file_location\([ \t]*[^,\r\n]+,[ \t]*(?:location[ \t]*=[ \t]*)?(['"])(\/[^'"\\\r\n]+\.py)\3[ \t]*\)[ \t]*(?:;[ \t]*|\r?\n\1)([A-Za-z_]\w*)[ \t]*=[ \t]*importlib\.util\.module_from_spec\([ \t]*\2[ \t]*\)[ \t]*(?:;[ \t]*|\r?\n\1)\2\.loader\.exec_module\([ \t]*\5[ \t]*\)/gm;
+  const conditionalLoads = /^([ \t]*)([A-Za-z_]\w*)[ \t]*=[ \t]*importlib\.util\.spec_from_file_location\(\s*[^,\r\n()]+,\s*(?:location\s*=\s*)?os\.environ\.get\(\s*(['"])((?:(?!\3|[\\\r\n]).)+)\3\s*,\s*(['"])(\/(?:(?!\5|[\\\r\n]).)+?\.py)\5\s*,?\s*\)\s*,?\s*\)[ \t]*(?:;[ \t]*|\r?\n\1)([A-Za-z_]\w*)[ \t]*=[ \t]*importlib\.util\.module_from_spec\([ \t]*\2[ \t]*\)[ \t]*(?:;[ \t]*|\r?\n\1)\2\.loader\.exec_module\([ \t]*\7[ \t]*\)/gm;
+  const fileNodes = context.getNodesInFile(ref.filePath);
+    const scopes = fileNodes.filter((n) => n.kind === 'function' || n.kind === 'method' || n.kind === 'class');
+    const scopeAt = (n: number): Node | undefined => scopes.filter((s) => s.startLine <= n && s.endLine >= n)
+      .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine))[0];
+    const callScope = scopeAt(ref.line);
+    const matches = [...code.matchAll(loads)];
+    for (const m of code.matchAll(conditionalLoads)) {
+      const environment = m[4]!;
+      m[4] = m[6]!;
+      m[5] = m[7]!;
+      m[7] = environment;
+      matches.push(m);
+    }
+    const matchingReceiver = matches.filter((m) => m[5] === receiver);
+    const localCandidates = matchingReceiver.filter((m) => callScope && scopeAt(code.slice(0, m.index).split('\n').length)?.id === callScope.id);
+    const globalCandidates = matchingReceiver.filter((m) => !scopeAt(code.slice(0, m.index).split('\n').length));
+    const candidates = localCandidates.length ? localCandidates : globalCandidates;
+  if (candidates.length !== 1) return null;
+  const hit = candidates[0]!;
+  const line = code.slice(0, hit.index).split('\n').length;
+    const loadScope = scopeAt(line);
+        for (const node of fileNodes) {
+          if (node.kind !== 'import' || !node.signature || node.endLine < line || (loadScope && node.startLine > ref.line)) continue;
+                const owner = scopeAt(node.startLine);
+                const sameScope = (owner?.id ?? null) === (loadScope?.id ?? null);
+                const enclosingCall = !loadScope && owner && owner.kind !== 'class' && owner.startLine <= ref.line && owner.endLine >= ref.line;
+                if (!sameScope && !enclosingCall) continue;
+          const statement = stripCommentsForRegex(node.signature, 'python').replace(/\\\r?\n/g, ' ').replace(/\s*\r?\n\s*/g, ' ');
+          if (/^from\s+\S+\s+import\s+\*\s*$/.test(statement) ||
+              pythonImportBinds(statement, receiver) != null) return null;
+        }
+    if (loadScope) {
+          if (loadScope.id !== callScope?.id || new RegExp('\\b' + receiver + '\\b').test(loadScope.signature ?? '')) return null;
+          if (pythonScopeImportsReceiver(loadScope, receiver, context, true)) return null;
+        } else {
+          if (pythonReceiverBinding(receiver, ref, context) !== 'module') return null;
+          for (const scope of scopes) {
+            if ((scope.kind === 'function' || scope.kind === 'method') && scope.startLine <= ref.line && scope.endLine >= ref.line &&
+                pythonScopeImportsReceiver(scope, receiver, context, false)) return null;
+          }
+        }
+    const callOffset = code.split('\n').slice(0, ref.line - 1).reduce((n, s) => n + s.length + 1, 0) + ref.column;
+  if (hit.index! + hit[0].length > callOffset || !pythonLoaderIsBound('spec', { ...ref, line }, context)) return null;
+  const environment = hit.length > 6 ? hit[7] : undefined;
+  if (environment !== undefined) {
+    if (environment.includes('\0')) return null;
+    const prefix = hit[0].slice(0, hit[0].indexOf('os.environ.get'));
+    const envLine = line + (prefix.match(/\n/g)?.length ?? 0);
+    const envColumn = prefix.length - prefix.lastIndexOf('\n') - 1;
+    if (!pythonConditionalLoaderIsBound({ ...ref, line: envLine, column: envColumn }, 'spec', context)) return null;
+  }
+  for (const name of [hit[2]!, receiver]) {
+    if (!pythonLoaderStableBinding(name, loadScope ?? null, ref, context)) return null;
+  }
+  if (new RegExp('\\b' + receiver + '\\.[A-Za-z_]\\w*[ \\t]*=(?!=)').test(masked)) return null;
+  const file = pythonIndexedAbsolutePath(hit[4]!, ref.filePath, pythonModuleIndex(context), context, false);
+  if (!file || file === ref.filePath) return null;
+  const target = findExportedSymbol(file, { isDefault: false, isNamespace: false, exportedName: call[2]!, memberName: null }, 'python', context, new Set());
+  return target && (target.kind === 'function' || target.kind === 'class')
+    ? { original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: 'import', ...(environment === undefined ? {} : { metadata: { condition: environment + ' is unset' } }) }
+    : null;
+}
+
 const LAST_NAME_KINDS: ReadonlySet<string> = new Set(['references', 'extends', 'implements', 'type_of', 'returns', 'instantiates']);
 
 /**
@@ -4429,7 +4753,7 @@ function resolvePythonAbsoluteModule(
   // authentication`) is ambiguous on its own — three `authentication.py` files
   // may exist — so leave it to resolveModuleImportToFile, which uses the
   // import's source (`app.api.routes`) to build the full path.
-  if (!ref.referenceName.includes('.') && !isPythonFromImportModule(ref, context)) return null;
+  if (!ref.referenceName.includes('.') && !isPythonFromImportModule(ref, context) && !isPythonImportStatementModule(ref, context)) return null;
   const hit = pythonModuleFileNode(ref.referenceName, ref.filePath, context);
   return hit ? { original: ref, targetNodeId: hit.id, confidence: 0.9, resolvedBy: 'import' } : null;
 }

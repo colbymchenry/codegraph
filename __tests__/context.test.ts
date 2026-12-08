@@ -4,11 +4,13 @@
  * Tests for the context building functionality.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import CodeGraph from '../src/index';
+import { formatSubgraphTree } from '../src/context/formatter';
+import type { Edge, Node } from '../src/types';
 
 describe('Context Builder', () => {
   let testDir: string;
@@ -409,5 +411,141 @@ export function validateEmail(email: string): boolean {
         expect(typeof markdown).toBe('string');
       }
     });
+  });
+});
+
+describe('conditional relationships in context', () => {
+  let dir: string;
+  let graph: CodeGraph;
+  let entry: Node;
+  let middle: Node;
+  let target: Node;
+  let referenced: Node;
+  let child: Node;
+  let parent: Node;
+  const query = 'entryDispatch middleDispatch targetDispatch referencedValue';
+
+  beforeAll(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-conditional-context-'));
+    const files = {
+      'entry.ts': 'export function entryDispatch() {}\n',
+      'middle.ts': 'export function middleDispatch() {}\n',
+      'target.ts': 'export function targetDispatch() {}\n',
+      'referenced.ts': 'export function referencedValue() {}\n',
+      'child.ts': 'export class ChildProfile {}\n',
+      'parent.ts': 'export class ParentProfile {}\n',
+    };
+    for (const [file, text] of Object.entries(files)) {
+      fs.writeFileSync(path.join(dir, file), text);
+    }
+    graph = CodeGraph.initSync(dir);
+    await graph.indexAll();
+    [entry, middle, target, referenced] = ['entryDispatch', 'middleDispatch', 'targetDispatch', 'referencedValue']
+      .map((name) => graph.getNodesByName(name)[0]!);
+    child = graph.getNodesByName('ChildProfile')[0]!;
+    parent = graph.getNodesByName('ParentProfile')[0]!;
+
+    const add = (from: Node, to: Node, kind: Edge['kind'], line: number, metadata?: Edge['metadata']) =>
+      graph['queries'].insertEdge({ source: from.id, target: to.id, kind, line, metadata });
+    add(entry, middle, 'calls', 10, { condition: 'FIRST is unset' });
+    add(entry, middle, 'calls', 11, { condition: 'FIRST is set' });
+    add(entry, middle, 'calls', 12);
+    add(middle, target, 'calls', 20, { condition: 'SECOND is unset', other: 'retained' });
+    graph['queries'].insertEdge({
+      source: middle.id, target: target.id, kind: 'calls', line: 21, provenance: 'heuristic',
+      metadata: { condition: 'THIRD is unset', synthesizedBy: 'interface-impl', registeredAt: 'wire.ts:7' },
+    });
+    add(entry, referenced, 'references', 30, { condition: 'REFERENCE\ncondition' });
+    add(entry, referenced, 'references', 31);
+    add(child, parent, 'extends', 40, { condition: 'BASE_A is unset' });
+    add(child, parent, 'extends', 41, { condition: 'BASE_B is unset' });
+  });
+
+  afterAll(() => {
+    graph?.close();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('retains distinct sites and their metadata in context JSON', async () => {
+    const json = JSON.parse(String(await graph.buildContext(query, {
+      format: 'json', searchLimit: 10, traversalDepth: 2, maxNodes: 30, includeCode: false,
+    })));
+    const calls = json.edges.filter((edge: Edge) => edge.source === entry.id && edge.target === middle.id);
+    expect(calls.map((edge: Edge) => [edge.line, edge.metadata?.condition]).sort()).toEqual([
+      [10, 'FIRST is unset'], [11, 'FIRST is set'], [12, undefined],
+    ]);
+    expect(json.edges).toContainEqual(expect.objectContaining({
+      source: middle.id, target: target.id, metadata: { condition: 'SECOND is unset', other: 'retained' },
+    }));
+    expect(json.edges).toContainEqual(expect.objectContaining({
+      source: entry.id, target: referenced.id, kind: 'references',
+      metadata: { condition: 'REFERENCE\ncondition' },
+    }));
+  });
+
+  it('renders alternative conditions, unconditional sites and multi-hop conditions', async () => {
+    const markdown = String(await graph.buildContext(query, {
+      format: 'markdown', searchLimit: 10, traversalDepth: 2, maxNodes: 30, includeCode: false,
+    }));
+    expect(markdown).toContain('### Conditional Relationships');
+    expect(markdown).toContain('entryDispatch → referencedValue [references; line 30: when REFERENCE\\ncondition; other sites unconditional]');
+    expect(markdown).not.toContain('REFERENCE\ncondition');
+    const paths = markdown.slice(markdown.indexOf('## Call paths'));
+    expect(paths).toContain('entryDispatch →[when FIRST is unset | when FIRST is set | unconditional] middleDispatch →[direct call; when SECOND is unset | interface → impl @wire.ts:7; when THIRD is unset] targetDispatch');
+  });
+
+  it('shows a conditional relationship without requiring a call path', async () => {
+    const markdown = String(await graph.buildContext('entryDispatch', {
+      format: 'markdown', searchLimit: 1, traversalDepth: 1, maxNodes: 30, includeCode: false,
+    }));
+    expect(markdown).not.toContain('## Call paths');
+    expect(markdown).toContain('entryDispatch → middleDispatch [calls; line 10: when FIRST is unset; line 11: when FIRST is set; other sites unconditional]');
+  });
+
+  it('retains alternate type hierarchy sites even without a traversal', async () => {
+    const subgraph = await graph.findRelevantContext('ChildProfile', {
+      traversalDepth: 0, maxNodes: 30,
+    });
+    expect(subgraph.edges
+      .filter((edge) => edge.source === child.id && edge.target === parent.id && edge.kind === 'extends')
+      .map((edge) => edge.metadata?.condition).sort()
+    ).toEqual(['BASE_A is unset', 'BASE_B is unset']);
+  });
+
+  it('preserves the existing tree format for repeated unconditional sites', () => {
+    const subgraph = {
+      nodes: new Map([entry, middle].map((node) => [node.id, node])),
+      roots: [entry.id],
+      edges: [
+        { source: entry.id, target: middle.id, kind: 'calls' as const, line: 1 },
+        { source: entry.id, target: middle.id, kind: 'calls' as const, line: 2 },
+      ],
+    };
+    expect(formatSubgraphTree(subgraph, [entry]).split('\n').filter((line) => line.includes('calls →')))
+      .toEqual(['  ├── calls → middleDispatch', '  └── calls → middleDispatch']);
+  });
+
+  it('keeps every conditional target visible in a summarized relationship tree', () => {
+    const extra = Array.from({ length: 4 }, (_, i) => ({
+      ...referenced, id: `extra-${i}`, name: `extra${i}`,
+    }));
+    const nodes = new Map([entry, middle, target, referenced, ...extra].map((node) => [node.id, node]));
+    const subgraph = {
+      nodes,
+      roots: [entry.id],
+      edges: [
+        { source: entry.id, target: middle.id, kind: 'calls' as const, line: 10 },
+        ...extra.map((node, i) => ({
+          source: entry.id, target: node.id, kind: 'calls' as const, line: 11 + i,
+          ...(i === 3 ? { metadata: { condition: 'LAST is unset' } } : {}),
+        })),
+        { source: entry.id, target: referenced.id, kind: 'instantiates' as const, line: 17, metadata: { condition: 'FACTORY is unset' } },
+        { source: entry.id, target: referenced.id, kind: 'instantiates' as const, line: 18 },
+      ],
+    };
+    const tree = formatSubgraphTree(subgraph, [entry]);
+    expect(tree).toContain('extra3 (line 14: when LAST is unset)');
+    expect(tree).toContain('and 1 more');
+    expect(tree).toContain('instantiates → referencedValue (line 17: when FACTORY is unset; other sites unconditional)');
   });
 });

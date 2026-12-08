@@ -78,6 +78,48 @@ describe('codegraph cycles', () => {
     expect(JSON.parse(res.stdout)).toEqual({ count: 1, cycles: [['src/a.ts', 'src/b.ts']] });
   });
 
+  it('distinguishes a possible conditional SCC from an unconditional SCC inside it', async () => {
+    await indexProject(dir, {
+      'src/a.ts': 'export function a() {}\n',
+      'src/b.ts': 'export function b() {}\n',
+      'src/c.ts': 'export function c() {}\n',
+    });
+    const graph = CodeGraph.openSync(dir);
+    try {
+      const a = graph.getNodesInFile('src/a.ts').find((node) => node.name === 'a')!;
+      const b = graph.getNodesInFile('src/b.ts').find((node) => node.name === 'b')!;
+      const c = graph.getNodesInFile('src/c.ts').find((node) => node.name === 'c')!;
+      graph['queries'].insertEdge({ source: a.id, target: b.id, kind: 'imports', line: 1 });
+      graph['queries'].insertEdge({ source: a.id, target: b.id, kind: 'imports', line: 2, metadata: { condition: 'OPTIONAL is unset' } });
+      graph['queries'].insertEdge({ source: b.id, target: a.id, kind: 'imports', line: 1 });
+      graph['queries'].insertEdge({ source: b.id, target: c.id, kind: 'imports', line: 2, metadata: { condition: 'MODE is unset' } });
+      graph['queries'].insertEdge({ source: c.id, target: a.id, kind: 'imports', line: 1, metadata: { condition: 'MODE is set' } });
+    } finally {
+      graph.close();
+    }
+
+    const text = run(dir);
+    expect(text.status).toBe(1);
+    expect(text.stdout).toContain('2 groups, 3 files');
+    expect(text.stdout).toContain('1. 2 files');
+    expect(text.stdout).toContain('2. 3 files (potential — conditional imports)');
+    expect(text.stdout).toContain('MODE is set');
+    expect(text.stdout).toContain('MODE is unset');
+    expect(text.stdout).toContain('Observed conditions (not necessarily compatible):');
+    expect(text.stdout).not.toContain('OPTIONAL is unset');
+
+    const json = run(dir, '--json');
+    expect(json.status).toBe(1);
+    expect(JSON.parse(json.stdout)).toEqual({
+      count: 2,
+      cycles: [['src/a.ts', 'src/b.ts'], ['src/a.ts', 'src/b.ts', 'src/c.ts']],
+      potentialCycles: [{
+        files: ['src/a.ts', 'src/b.ts', 'src/c.ts'],
+        conditions: ['MODE is set', 'MODE is unset'],
+      }],
+    });
+  });
+
   it('says so and exits 0 when the project has none', async () => {
     await indexProject(dir, {
       'src/a.ts': 'export function a() { return 1; }\n',

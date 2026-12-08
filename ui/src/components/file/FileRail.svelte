@@ -46,10 +46,15 @@
   }
 
   function rowTitle(row: FileRailRow): string {
-    if (row.symbols.length === 0) return row.path;
     const names = row.symbols.map((s) => s.name).join(', ');
     const more = row.symbolCount > row.symbols.length ? ', …' : '';
-    return `${row.path} — ${names}${more}`;
+    let title =
+      row.symbols.length === 0 ? row.path : `${row.path} — ${names}${more}`;
+    if (row.conditional) {
+      title += ` · conditional edges: ${row.conditional.conditions.join('; ')}`;
+      if (row.conditional.hasUnconditional) title += ' · also edges without an indexed condition';
+    }
+    return title;
   }
 </script>
 
@@ -76,6 +81,12 @@
         ></span>
       {#if row.symbolCount > 0}
         <span class="n2">{row.symbolCount}</span>
+      {/if}
+      {#if row.conditional}
+        <span class="condition">
+          conditional edges: {row.conditional.conditions.join('; ')}
+          {#if row.conditional.hasUnconditional} · also edges without an indexed condition{/if}
+        </span>
       {/if}
     </a>
   {/each}
@@ -194,6 +205,16 @@
     color: var(--ink-3);
     font-size: 11px;
     font-variant-numeric: tabular-nums;
+  }
+
+  .condition {
+    grid-column: 1 / -1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--ink-2);
+    font-size: 11px;
   }
 
   .note {

@@ -18,7 +18,12 @@
  * the SYMBOL names, which is the detail a bare file path cannot give.
  */
 
-import type { WireFilePayload, WireImportRow, WireOutlineEntry } from './api';
+import type {
+  WireConditionalDependency,
+  WireFilePayload,
+  WireImportRow,
+  WireOutlineEntry,
+} from './api';
 import { basename } from './symbol-model';
 
 export { basename } from './symbol-model';
@@ -50,6 +55,8 @@ export interface FileRailRow {
   /** Symbols the import edges name. Empty is normal — see `namedSymbols`. */
   symbols: RailSymbol[];
   symbolCount: number;
+  /** Detail from a conditional edge naming this file, if any. */
+  conditional?: WireConditionalDependency;
 }
 
 /** An import that resolved to nothing indexed: a package, a runtime builtin. */
@@ -91,9 +98,11 @@ function namedSymbols(row: WireImportRow | undefined): RailSymbol[] {
 export function buildFileRail(
   paths: readonly string[],
   importRows: readonly WireImportRow[],
-  unresolved: ReadonlyArray<{ name: string; line: number }> = []
+  unresolved: ReadonlyArray<{ name: string; line: number }> = [],
+  conditional: readonly WireConditionalDependency[] = []
 ): FileRailModel {
   const detail = new Map(importRows.map((row) => [row.file, row]));
+  const conditionalByFile = new Map(conditional.map((row) => [row.file, row]));
 
   const rows: FileRailRow[] = [...new Set(paths)].map((path) => {
     const row = detail.get(path);
@@ -104,6 +113,9 @@ export function buildFileRail(
       imported: row !== undefined,
       symbols,
       symbolCount: symbols.length,
+      ...(conditionalByFile.has(path)
+        ? { conditional: conditionalByFile.get(path) }
+        : {}),
     };
   });
 

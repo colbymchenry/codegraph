@@ -20,7 +20,7 @@
 -->
 <script lang="ts">
   import { Handle, Position } from '@xyflow/svelte';
-  import { endCapText, type FlowEndCapLayout } from '../../lib/flow-model';
+  import { continuationCondition, endCapText, type FlowEndCapLayout } from '../../lib/flow-model';
   import { basename } from '../../lib/symbol-model';
 
   interface Props {
@@ -75,17 +75,30 @@
   {#if text.uncertainHeading !== null}
     <div class="block">
       <p class="soft">{text.uncertainHeading}</p>
-      {#each text.uncertain as next (next.node.id)}
+      {#each text.uncertain as next, i (i)}
         <button type="button" class="row" onclick={() => data.onOpen(next.node.id)}>
           <span class="nm unsure">{next.node.name}</span>
           <span class="at">{next.confidence === null ? '' : next.confidence.toFixed(2)}</span>
         </button>
+        {#if next.condition}
+          <p class="condition">{continuationCondition(next)}</p>
+        {/if}
       {/each}
     </div>
   {/if}
 
   {#if text.further !== null}
     <p class="block">{text.further}</p>
+  {/if}
+  {#if text.furtherConditional.length > 0}
+    <p class="soft">Conditional further calls shown</p>
+    {#each text.furtherConditional as next, i (i)}
+      <button type="button" class="row" onclick={() => data.onOpen(next.node.id)}>
+        <span class="nm">{next.node.name}</span>
+        <span class="at">{next.line === null ? '' : `line ${next.line}`}</span>
+      </button>
+      <p class="condition">{continuationCondition(next)}</p>
+    {/each}
   {/if}
   {#if text.missed !== null}
     <p class="block">{text.missed}</p>
@@ -132,6 +145,11 @@
 
   .soft {
     color: var(--ink-3);
+  }
+
+  .condition {
+    color: var(--ink-2);
+    overflow-wrap: anywhere;
   }
 
   .key .mono,

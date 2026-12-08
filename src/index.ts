@@ -33,7 +33,7 @@ import {
 import { DatabaseConnection, getDatabasePath, removeDatabaseFiles } from './db';
 import { WalCheckpointValve, resolveWalValveMb } from './db/wal-valve';
 import { logWarn } from './errors';
-import { QueryBuilder, type DeprioritizedPathMatcher, type ObjectMemberScanBudget } from './db/queries';
+import { QueryBuilder, type DeprioritizedPathMatcher, type ObjectMemberScanBudget, type FileDependencySummary } from './db/queries';
 import { importPathKeys, moduleReferenceKeys } from './db/reference-tail';
 import {
   isInitialized,
@@ -46,6 +46,7 @@ import { detectLanguage, hasGrammarLoadFailure, initGrammars, isFileLevelOnlyLan
 import type { ReferenceResolver, ResolutionResult } from './resolution';
 import { engine } from './lazy-engine';
 import { GraphTraverser, GraphQueryManager } from './graph';
+import type { FileCycleGroup, FileImportPair } from './graph/file-cycles';
 import type { CallSiteRow } from './graph';
 import { findNamedCopybooks, type NamedCopybook } from './graph/cobol-copybooks';
 import { ContextBuilder, createContextBuilder } from './context';
@@ -64,12 +65,13 @@ import { withoutObjectDataMembers } from './resolution/object-members';
 
 // Re-export types for consumers
 export * from './types';
+export type { FileCycleGroup, FileImportPair } from './graph/file-cycles';
 // Storage building blocks for embedded/SDK consumers that drive the graph
 // directly (open a DB, run prepared queries) rather than through the CodeGraph
 // facade. Exposed from the package entry so they no longer require deep imports
 // into dist/ (issue #354).
 export { getDatabasePath, DatabaseConnection } from './db';
-export { QueryBuilder } from './db/queries';
+export { QueryBuilder, type FileDependencySummary } from './db/queries';
 export {
   getCodeGraphDir,
   isInitialized,
@@ -2691,8 +2693,13 @@ export class CodeGraph {
    * Every ordered pair of files where one imports the other — the edge list
    * circular imports are found on. See {@link QueryBuilder.getFileImportPairs}.
    */
-  getFileImportPairs(): Array<{ source: string; target: string }> {
+  getFileImportPairs(): FileImportPair[] {
     return this.queries.getFileImportPairs();
+  }
+
+  /** Returns file relationships and any indexed edge conditions. */
+  getFileDependencySummaries(filePath: string, direction: 'incoming' | 'outgoing'): FileDependencySummary[] {
+    return this.queries.getFileDependencySummaries(filePath, direction);
   }
 
   /**
@@ -3326,13 +3333,24 @@ export class CodeGraph {
   }
 
   /**
-   * Find circular imports between files
+   * Find circular imports between files. These are SCCs in the union graph;
+   * conditional imports may not coexist in any one environment. Use
+   * `findCircularDependenciesDetailed` to distinguish unconditional SCCs from
+   * potential SCCs formed by conditional imports.
    *
    * @returns Groups of file paths that all reach each other through imports,
    *   smallest group first
    */
   findCircularDependencies(): string[][] {
     return this.graphManager.findCircularDependencies();
+  }
+
+  /**
+   * Unconditional SCCs and potential SCCs formed by conditional imports.
+   * Conditions on a potential SCC may not coexist in any one environment.
+   */
+  findCircularDependenciesDetailed(): FileCycleGroup[] {
+    return this.graphManager.findCircularDependenciesDetailed();
   }
 
   /**

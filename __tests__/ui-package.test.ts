@@ -20,12 +20,16 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { flushSync, mount, unmount } from 'svelte';
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import MapSidePanel from '../ui/src/components/map/MapSidePanel.svelte';
+import { buildMapLayout } from '../ui/src/lib/map-model';
 
 import {
   ArchitectureMap,
   CodegraphUi,
   FlowStrip,
+  FileView,
+  FileSourceView,
   SearchPalette,
   SymbolView,
   SavedTrails,
@@ -523,6 +527,94 @@ describe('@colbymchenry/codegraph-ui — a host renders the package', () => {
     expect(text.toLowerCase()).toContain('test');
   });
 
+  it('SymbolView shows conditional edges separately from live guards', async () => {
+    const { adapter } = mockAdapter();
+    const symbol = structuredClone(SYMBOL);
+    symbol.outgoing.items[0]!.edges[0] = {
+      kind: 'calls', line: 14, col: 10,
+      condition: 'SERVICE_WATCH_RANK is unset', when: 'ready',
+    };
+    symbol.incoming.items[0]!.edges[0] = {
+      kind: 'calls', line: 44, condition: 'fallback is enabled',
+    };
+    symbol.typesUsed = [{
+      ...symbol.outgoing.items[0]!,
+      node: nodeRef({ id: 'type:Claims', kind: 'type_alias', name: 'Claims', qualifiedName: 'Claims' }),
+      edgeKinds: ['references'],
+      edges: [{ kind: 'references', condition: 'types are enabled' }],
+    }];
+    adapter.node = async () => symbol;
+    setGraphAdapter(adapter);
+    await render(SymbolView, { id: symbol.node.id, line: null });
+    const callee = host.querySelector(`[data-target="${CALLEE.id}"]`);
+    const caller = host.querySelector(`[data-target="${CALLER.id}"]`);
+    expect(callee?.textContent).toContain('SERVICE_WATCH_RANK is unset');
+    expect(callee?.textContent).toContain('when ready');
+    expect(caller?.textContent).toContain('fallback is enabled');
+    expect(host.textContent).toContain('types are enabled');
+  });
+
+  it('FileView distinguishes conditional and mixed dependencies in both directions', async () => {
+    const { adapter } = mockAdapter();
+    const getFile = adapter.file;
+    adapter.file = async (...args) => ({
+      ...(await getFile(...args)),
+      dependencies: ['src/conditional.ts', 'src/ordinary.ts'],
+      dependents: ['src/dependent.ts'],
+      conditionalDependencies: [{
+        file: 'src/conditional.ts',
+        conditions: ['SERVICE_WATCH_RANK is unset'],
+        hasUnconditional: true,
+      }],
+      conditionalDependents: [{
+        file: 'src/dependent.ts',
+        conditions: ['fallback is enabled'],
+        hasUnconditional: false,
+      }],
+    });
+    setGraphAdapter(adapter);
+    await render(FileView, { path: 'src/auth/token.ts', line: null });
+    const row = (path: string) =>
+      [...host.querySelectorAll('a.filerow')].find((el) => el.getAttribute('title')?.startsWith(path));
+    expect(row('src/conditional.ts')?.textContent).toContain('SERVICE_WATCH_RANK is unset');
+    expect(row('src/conditional.ts')?.textContent).toContain('also edges without an indexed condition');
+    expect(row('src/dependent.ts')?.textContent).toContain('fallback is enabled');
+    expect(row('src/ordinary.ts')?.textContent).not.toContain('conditional');
+  });
+
+  it('FileSourceView shows conditional edges and live guards on the callee rail', async () => {
+    const height = vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(800);
+    try {
+      const { adapter } = mockAdapter();
+      const getFileCode = adapter.fileCode;
+      adapter.fileCode = async (...args) => {
+        const fileCode = await getFileCode(...args);
+        const relation = {
+          ...SYMBOL.outgoing.items[0]!,
+          edges: [{
+            kind: 'calls', line: 14, col: 10,
+            condition: 'SERVICE_WATCH_RANK is unset', when: 'ready',
+          }],
+        };
+        return {
+          ...fileCode,
+          calls: {
+            total: 1, shown: 1, truncated: false,
+            items: [{ ownerId: SYMBOL.node.id, ownerLine: 12, relation }],
+          },
+        };
+      };
+      setGraphAdapter(adapter);
+      await render(FileSourceView, { path: 'src/auth/token.ts', line: null });
+      const row = host.querySelector(`[data-target="${CALLEE.id}"]`);
+      expect(row?.textContent).toContain('SERVICE_WATCH_RANK is unset');
+      expect(row?.textContent).toContain('when ready');
+      expect(row?.getAttribute('title')).toContain('SERVICE_WATCH_RANK is unset');
+    } finally {
+      height.mockRestore();
+    }
+  });
+
   it('TypeHierarchy draws the fan, its wiring and its fold from a payload alone', async () => {
     const implementers = Array.from({ length: 14 }, (_, i) => ({
       id: `impl-${i}`,
@@ -589,6 +681,37 @@ describe('@colbymchenry/codegraph-ui — a host renders the package', () => {
     expect(text).toContain('parseToken');
   });
 
+  it('FlowStrip shows conditional uncertain and further continuations in its end cap', async () => {
+    const { adapter } = mockAdapter();
+    const flow = structuredClone(FLOW);
+    const path = flow.flows[0]!;
+    path.partial = true;
+    path.boundary = {
+      node: path.hops[path.hops.length - 1]!.node,
+      sites: [],
+      uncertain: {
+        total: 1, shown: 1, truncated: false,
+        items: [{ node: CALLER, line: 44, confidence: 0.4, condition: 'SERVICE_WATCH_RANK is unset' }],
+      },
+      further: {
+        total: 1, shown: 1, truncated: false,
+        items: [{ node: CALLEE, line: 14, confidence: 0.9, condition: 'fallback is enabled' }],
+      },
+      missed: [],
+    };
+    adapter.flow = async () => flow;
+    setGraphAdapter(adapter);
+    await render(FlowStrip, {
+      from: 'handleCallback', to: 'decodeJwt', symbols: null, trailParam: null,
+    });
+    const cap = host.querySelector('.endcap');
+    expect(cap?.textContent).toContain('handleCallback');
+    expect(cap?.textContent).toContain('when SERVICE_WATCH_RANK is unset');
+    expect(cap?.textContent).toContain('decodeJwt');
+    expect(cap?.textContent).toContain('when fallback is enabled');
+    expect(cap?.textContent).toContain('line 14');
+  });
+
   it('ArchitectureMap draws modules and their dependency from a mock adapter', async () => {
     const { adapter, calls } = mockAdapter();
     setGraphAdapter(adapter);
@@ -599,6 +722,65 @@ describe('@colbymchenry/codegraph-ui — a host renders the package', () => {
     const text = host.textContent ?? '';
     expect(text).toContain('auth');
     expect(text).toContain('http');
+  });
+
+  it('MapSidePanel shows conditional dependencies and potential-cycle warnings', async () => {
+    const payload: WireMapPayload = {
+      ...MAP,
+      modules: [
+        ...MAP.modules,
+        { ...MAP.modules[0]!, id: 'src/other', label: 'other' },
+      ],
+      links: [
+        {
+          ...MAP.links[0]!,
+          conditions: ['FIRST is unset', 'SECOND is set'],
+          hasUnconditional: true,
+        },
+        {
+          ...MAP.links[0]!,
+          target: 'src/other',
+          conditions: ['ONLY is set'],
+          hasUnconditional: false,
+        },
+      ],
+      cycles: {
+        total: 1,
+        shown: 1,
+        truncated: false,
+        items: [{
+          files: ['src/auth/token.ts', 'src/http/server.ts'],
+          modules: ['src/auth', 'src/http'],
+          size: 2,
+          conditions: ['CYCLE is set'],
+        }],
+      },
+    };
+    const layout = buildMapLayout(payload, { includeTests: false });
+    await render(MapSidePanel, {
+      payload, layout, selected: 'src/http', includeTests: false,
+      files: [],
+      chosenDepth: 1,
+      buildSvg: () => '',
+      exportName: 'map',
+      onToggleTests: () => {},
+      onSelectRoot: () => {},
+      onSelectDepth: () => {},
+      onSelect: () => {},
+    });
+    const text = host.textContent ?? '';
+    const rows = [...host.querySelectorAll('.edgeinfo .pair')];
+    const authRow = rows.find((row) => row.querySelector('b')?.textContent === 'src/auth');
+    const otherRow = rows.find((row) => row.querySelector('b')?.textContent === 'src/other');
+    expect(authRow).toBeDefined();
+    expect(authRow?.nextElementSibling?.textContent).toBe('when FIRST is unset');
+    expect(authRow?.nextElementSibling?.nextElementSibling?.textContent).toBe('when SECOND is set');
+    expect(authRow?.nextElementSibling?.nextElementSibling?.nextElementSibling?.textContent).toBe('other references are unconditional');
+    expect(otherRow).toBeDefined();
+    expect(otherRow?.nextElementSibling?.textContent).toBe('when ONLY is set');
+    expect(otherRow?.nextElementSibling?.nextElementSibling?.textContent).not.toBe('other references are unconditional');
+    expect(text).toContain('Potential cycle; conditions may not hold together.');
+    expect(text).toContain('CYCLE is set');
   });
 
   it('TrailBar and SearchPalette mount and read through the same adapter', async () => {

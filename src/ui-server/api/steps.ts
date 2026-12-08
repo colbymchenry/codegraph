@@ -41,6 +41,7 @@ import type CodeGraph from '../../index';
 import type { Edge, Language, Node, UnresolvedReference } from '../../types';
 import { badRequest, intParam, notFound } from './respond';
 import { createSiteReader } from './when';
+import { edgeCondition, formatCondition } from './edge-condition';
 import type { BranchGuard, SiteLoop, SiteTrigger } from '../../graph/branch-guards';
 import { buildProgram, type ProgramSite, type WireProgram } from './program';
 import { classifyEffect, implicitResponseStatus, responseStatus, type Effect } from './effects';
@@ -51,6 +52,20 @@ import { splitRouteName } from './routes';
 import { HUB_THRESHOLD, UNCERTAIN_BELOW, toNodeRef, type WireNodeRef } from './wire';
 import { isTestPath } from '../../search/query-utils';
 import { escapeRegExp } from '../../utils';
+
+const onEdge = (fold: Fold, edge: Edge): Fold => {
+  const condition = edgeCondition(edge);
+  if (condition === undefined) return fold;
+  const formatted = formatCondition(condition);
+  return { ...fold, whens: [...fold.whens, formatted], conditions: [...(fold.conditions ?? []), formatted] };
+};
+
+const foldCondition = (fold: Fold, edge?: Edge): string | undefined => {
+  const condition = edge ? edgeCondition(edge) : undefined;
+  if (!fold.conditions?.length && condition === undefined) return undefined;
+  const conditions = condition === undefined ? fold.conditions! : [...(fold.conditions ?? []), formatCondition(condition)];
+  return [...new Set(conditions)].join(' && ');
+};
 
 // =============================================================================
 // Wire shapes
@@ -384,6 +399,7 @@ interface Fold {
   /** [first folded node, …, this node]; empty for the step's own root. */
   chain: Node[];
   whens: string[];
+  conditions?: string[];
   /** The hop out of the step's root this fold descends from; null for the root itself. */
   first: HopSite | null;
 }
@@ -686,7 +702,7 @@ export async function buildSteps(cg: CodeGraph, projectRoot: string, query: URLS
     fn: Node,
     hop: HopSite,
     guards: readonly BranchGuard[],
-    what: { step?: string; link?: string; into?: string },
+    what: { step?: string; link?: string; into?: string; condition?: string },
     trigger: WireStepTrigger | null = null,
     loops: readonly SiteLoop[] = []
   ): void => {
@@ -696,7 +712,14 @@ export async function buildSteps(cg: CodeGraph, projectRoot: string, query: URLS
       programs.set(fn.id, sites);
     }
     const key = `${hop.line}:${hop.column}:${what.step ?? what.into ?? ''}`;
-    if (sites.has(key)) return;
+    const previous = sites.get(key);
+    if (previous) {
+      if (previous.condition !== what.condition) {
+        if (previous.condition === undefined || what.condition === undefined) delete previous.condition;
+        else previous.condition = `(${previous.condition}) || (${what.condition})`;
+      }
+      return;
+    }
     sites.set(key, {
       ...what,
       at: { line: hop.line, column: hop.column, end: hop.end },
@@ -976,7 +999,8 @@ export async function buildSteps(cg: CodeGraph, projectRoot: string, query: URLS
     if (!target.first) target.first = hop;
     if (!target.region) target.region = regionOf(from, fold.chain);
     const id = link(from, target, 'effect', fold.chain, [...fold.whens, when], wireSite, null, fired, hop.within);
-    record(fold.node, local, guards, { step: target.id, link: id }, fired, await loopsAt(fold.node, at));
+    const indexedCondition = foldCondition(fold);
+    record(fold.node, local, guards, { step: target.id, link: id, ...(indexedCondition === undefined ? {} : { condition: indexedCondition }) }, fired, await loopsAt(fold.node, at));
     return true;
   };
 
@@ -997,7 +1021,9 @@ export async function buildSteps(cg: CodeGraph, projectRoot: string, query: URLS
     const via = chain.map(toNodeRef);
     const viaKey = via.map((v) => v.id).join('>');
     const id = `${from.id} ${to.id} ${viaKey}`;
-    const when = whens.filter((w, i) => w && whens.indexOf(w) === i).join(' && ');
+    const condition = edge ? edgeCondition(edge) : undefined;
+    const allWhens = condition === undefined ? whens : [...whens, formatCondition(condition)];
+    const when = allWhens.filter((w, i) => w && allWhens.indexOf(w) === i).join(' && ');
     const stamped: WireStepSite = { ...site, when, ...(trigger ? { trigger } : {}) };
     // A `contains` edge is how a nested handler is FOUND, not a place it is
     // called from: its row stays only while no call site has been seen.
@@ -1262,7 +1288,7 @@ export async function buildSteps(cg: CodeGraph, projectRoot: string, query: URLS
               external = !!declared && (await classOfType(declared)) === null;
             }
             if (bare || external || target.kind === 'constant' || target.kind === 'variable') {
-              const drawn = await effectLink(step, fold, { referenceName: refName, referenceKind: 'calls', line: e.line ?? fold.node.startLine, column: e.column }, null, null, true);
+              const drawn = await effectLink(step, onEdge(fold, e), { referenceName: refName, referenceKind: 'calls', line: e.line ?? fold.node.startLine, column: e.column }, null, null, true);
               if (drawn) continue;
               // Not an effect: does the receiver's declared type say where the
               // call goes? A class in the index wins over the name-only guess.
@@ -1427,7 +1453,8 @@ export async function buildSteps(cg: CodeGraph, projectRoot: string, query: URLS
           const decision = decisionOf(guards);
           if (decision) site = { ...site, decision };
           const id = link(from, to, a.linkKind, fold.chain, [...fold.whens, when], site, a.e, a.trigger, hop.within);
-          record(fold.node, local, guards, { step: to.id, link: id }, a.trigger, await loopsAt(fold.node, at));
+          const indexedCondition = foldCondition(fold, a.e);
+          record(fold.node, local, guards, { step: to.id, link: id, ...(indexedCondition === undefined ? {} : { condition: indexedCondition }) }, a.trigger, await loopsAt(fold.node, at));
           if (to.root !== null && !explored.has(to.id)) {
             explored.add(to.id);
             queue.push(to);
@@ -1448,12 +1475,12 @@ export async function buildSteps(cg: CodeGraph, projectRoot: string, query: URLS
           // response, not a place to walk into; a repository's method the
           // walk cannot enter (an interface's, the ORM's) is the database.
           if (e.kind === 'instantiates' && target.kind === 'class') {
-            if (await effectLink(step, fold, { referenceName: target.name, referenceKind: 'instantiates', line: e.line ?? fold.node.startLine, column: e.column }, a.trigger)) continue;
+            if (await effectLink(step, onEdge(fold, e), { referenceName: target.name, referenceKind: 'instantiates', line: e.line ?? fold.node.startLine, column: e.column }, a.trigger)) continue;
           }
           if (e.kind === 'calls' && repositoryMethod(target)) {
             const container = target.qualifiedName.replace(/[.:]+[^.:]*$/, '').split(/[.:]+/).pop() ?? '';
             const api = typeof meta.refName === 'string' && meta.refName.includes('.') ? meta.refName : `${container}.${target.name}`;
-            if (await effectLink(step, fold, { referenceName: api, referenceKind: 'calls', line: e.line ?? fold.node.startLine, column: e.column }, a.trigger)) continue;
+            if (await effectLink(step, onEdge(fold, e), { referenceName: api, referenceKind: 'calls', line: e.line ?? fold.node.startLine, column: e.column }, a.trigger)) continue;
           }
 
           // Already a step, reached here by a plain call: a link, not a fold.
@@ -1468,7 +1495,8 @@ export async function buildSteps(cg: CodeGraph, projectRoot: string, query: URLS
               const knownDecision = decisionOf(guards);
               const knownSite = await withArgs(a.site, fold.node, at);
               const id = link(firedBy ?? step, known, 'calls', fold.chain, [...fold.whens, guardLabel(guards)], knownDecision ? { ...knownSite, decision: knownDecision } : knownSite, e, a.trigger, hop.within);
-              record(fold.node, local, guards, { step: known.id, link: id }, a.trigger, await loopsAt(fold.node, at));
+              const indexedCondition = foldCondition(fold, e);
+              record(fold.node, local, guards, { step: known.id, link: id, ...(indexedCondition === undefined ? {} : { condition: indexedCondition }) }, a.trigger, await loopsAt(fold.node, at));
             }
             continue;
           }
@@ -1496,7 +1524,8 @@ export async function buildSteps(cg: CodeGraph, projectRoot: string, query: URLS
           // The helper is drawn where it is CALLED: its own records are its
           // body, and this is the site the rail nests them under.
           record(fold.node, local, guards, { into: target.id }, a.trigger, await loopsAt(fold.node, at));
-          next.push({ node: target, chain: [...fold.chain, target], whens: [...fold.whens, guardLabel(guards)], first });
+          const conditioned = onEdge(fold, e);
+          next.push({ node: target, chain: [...fold.chain, target], whens: [...conditioned.whens, guardLabel(guards)], ...(conditioned.conditions ? { conditions: conditioned.conditions } : {}), first });
         }
       }
       frontier = next;

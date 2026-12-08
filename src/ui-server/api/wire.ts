@@ -17,6 +17,7 @@
 
 import type { Edge, EdgeKind, Language, Node, NodeKind } from '../../types';
 import { isTestFile } from '../../search/query-utils';
+import { edgeCondition } from './edge-condition';
 
 // =============================================================================
 // Caps and thresholds
@@ -181,6 +182,8 @@ export interface WireEdge {
   via?: string;
   registeredAt?: string;
   valueRef?: boolean;
+  /** The indexed relationship exists only under this condition. */
+  condition?: string;
   /**
    * The conditions the call site runs under (`!isUploading && isCollected`),
    * read from the source at request time — see `graph/branch-guards.ts`.
@@ -201,6 +204,8 @@ export function toWireEdge(edge: Edge): WireEdge {
   if (typeof meta.via === 'string') wire.via = meta.via;
   if (typeof meta.registeredAt === 'string') wire.registeredAt = meta.registeredAt;
   if (meta.valueRef === true) wire.valueRef = true;
+  const condition = edgeCondition(edge);
+  if (condition !== undefined) wire.condition = condition;
   return wire;
 }
 

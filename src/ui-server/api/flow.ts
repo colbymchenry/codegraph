@@ -49,6 +49,7 @@ import {
 } from '../../graph/dynamic-boundary-report';
 import { highlightLines, type HighlightResult } from '../highlight';
 import { badRequest, intParam } from './respond';
+import { edgeCondition } from './edge-condition';
 // Hops accepted from a trail: the same cap the trail store saves under, so a
 // trail that can be saved can also be read as a flow (#1976).
 import { MAX_TRAIL_HOPS } from './trail-store';
@@ -177,6 +178,8 @@ export interface WireFlowContinuation {
   node: WireNodeRef;
   line: number | null;
   confidence: number | null;
+  /** Applies to the indexed continuation edge. */
+  condition?: string;
 }
 
 /**
@@ -564,8 +567,22 @@ const MAX_MISSED = 4;
 /** Dispatch sites reported per strip. One cap is a card, not a report. */
 const MAX_SITES_PER_FLOW = 3;
 
-function toContinuation(c: BoundaryContinuation): WireFlowContinuation {
-  return { node: toNodeRef(c.node), line: c.line, confidence: c.confidence };
+function toContinuation(c: BoundaryContinuation, edges: readonly Edge[]): WireFlowContinuation {
+  const edge = edges.find((candidate) => {
+    const meta = (candidate.metadata ?? {}) as Record<string, unknown>;
+    const confidence = typeof meta.confidence === 'number' ? meta.confidence : null;
+    return candidate.target === c.node.id &&
+      ['calls', 'instantiates', 'navigates'].includes(candidate.kind) &&
+      (candidate.line ?? null) === c.line &&
+      confidence === c.confidence;
+  });
+  const condition = edge ? edgeCondition(edge) : undefined;
+  return {
+    node: toNodeRef(c.node),
+    line: c.line,
+    confidence: c.confidence,
+    ...(condition !== undefined ? { condition } : {}),
+  };
 }
 
 /**
@@ -607,11 +624,12 @@ function buildBoundary(
     }
   }
   const { resolved, uncertain } = continuationsFrom(cg, stop, onPath);
+  const edges = resolved.length > 0 || uncertain.length > 0 ? cg.getOutgoingEdges(stop.id) : [];
   return {
     node: toNodeRef(stop),
     sites,
-    uncertain: wireList(uncertain.slice(0, MAX_CONTINUATIONS).map(toContinuation), uncertain.length),
-    further: wireList(resolved.slice(0, MAX_CONTINUATIONS).map(toContinuation), resolved.length),
+    uncertain: wireList(uncertain.slice(0, MAX_CONTINUATIONS).map((c) => toContinuation(c, edges)), uncertain.length),
+    further: wireList(resolved.slice(0, MAX_CONTINUATIONS).map((c) => toContinuation(c, edges)), resolved.length),
     missed: missed.slice(0, MAX_MISSED).map(toNodeRef),
   };
 }

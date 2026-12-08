@@ -142,7 +142,7 @@ export function orderGraph(program: NonNullable<WireStepsPayload['program']>, an
     for (const item of block) {
       if (item.kind === 'step') {
         seen.add(item.step);
-        for (const t of tails) join(t.id, item.step, { ...t, runs: [...t.runs, ...runs] });
+        for (const t of tails) join(t.id, item.step, { ...t, when: item.condition ? [...t.when, item.condition] : t.when, runs: [...t.runs, ...runs], arm: item.condition ? undefined : t.arm });
         // What the step itself sets in motion happens inside it, so the next
         // thing in the block follows THAT, not the box.
         let inner: Tail[] = [{ id: item.step, when: [], runs: [] }];

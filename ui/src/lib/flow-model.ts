@@ -133,6 +133,7 @@ export interface EndCapText {
   uncertainHeading: string | null;
   uncertain: WireFlowContinuation[];
   further: string | null;
+  furtherConditional: WireFlowContinuation[];
   missed: string | null;
 }
 
@@ -159,6 +160,7 @@ export function endCapText(boundary: WireFlowBoundary): EndCapText {
   });
 
   const missedNames = boundary.missed.map((m) => m.name);
+  const furtherConditional = boundary.further.items.filter((next) => next.condition);
   return {
     intro:
       boundary.sites.length > 0
@@ -176,13 +178,18 @@ export function endCapText(boundary: WireFlowBoundary): EndCapText {
     uncertain: boundary.uncertain.items,
     further:
       boundary.further.total > 0
-        ? `It makes ${boundary.further.total} further resolved ${plural(boundary.further.total, 'call', 'calls')} this path does not need.`
+        ? `${furtherConditional.length > 0 ? 'The graph records' : 'It makes'} ${boundary.further.total} further resolved ${plural(boundary.further.total, 'call', 'calls')} this path does not need.`
         : null,
+    furtherConditional,
     missed:
       missedNames.length > 0
         ? `Never reaches ${missedNames.join(', ')}${boundary.missed.length < missedNames.length ? '…' : '.'}`
         : null,
   };
+}
+
+export function continuationCondition(next: WireFlowContinuation): string {
+  return `edge${next.line === null ? '' : ` at line ${next.line}`} when ${next.condition}`;
 }
 
 /** Exact rendered height of an end cap, which its CSS then pins as a minimum. */
@@ -205,8 +212,17 @@ export function endCapHeight(boundary: WireFlowBoundary): number {
   if (text.uncertainHeading !== null) {
     h += END_CAP_GAP + wrappedLines(text.uncertainHeading) * END_CAP_LINE;
     h += text.uncertain.length * END_CAP_ROW;
+    for (const next of text.uncertain) {
+      if (next.condition) h += wrappedLines(continuationCondition(next)) * END_CAP_LINE;
+    }
   }
   if (text.further !== null) h += END_CAP_GAP + wrappedLines(text.further) * END_CAP_LINE;
+  if (text.furtherConditional.length > 0) {
+    h += wrappedLines('Conditional further calls shown') * END_CAP_LINE;
+    for (const next of text.furtherConditional) {
+      h += END_CAP_ROW + wrappedLines(continuationCondition(next)) * END_CAP_LINE;
+    }
+  }
   if (text.missed !== null) h += END_CAP_GAP + wrappedLines(text.missed) * END_CAP_LINE;
   return Math.round(h);
 }
@@ -318,13 +334,99 @@ function shortenSites(text: string): string {
  * carries the untruncated text.
  */
 export function labelLinesFor(edge: WireFlowEdge): string[] {
-  return shortenSites(edge.label)
+  if (!edge.condition) return flowLabelLines(edge, [], false);
+  return flowLabelLines(withoutLiveGuard(edge), [flowScenario(edge)!], false);
+}
+
+function flowScenario(edge: WireFlowEdge): string | null {
+  return edge.when && edge.condition
+    ? `(${edge.when}) AND (${edge.condition})`
+    : edge.condition || edge.when || null;
+}
+
+function withoutLiveGuard(edge: WireFlowEdge): WireFlowEdge {
+  const suffix = edge.when ? ` · when ${edge.when}` : '';
+  return suffix && edge.label.endsWith(suffix)
+    ? { ...edge, label: edge.label.slice(0, -suffix.length) }
+    : edge;
+}
+
+/**
+ * The condition clauses merged over the flows sharing a link, as one label:
+ * `when x OR y`, or `some edges when x OR y \u00b7 also without recorded condition` when an
+ * edge with no recorded guard or indexed condition reaches the same pair. Empty when there is no condition.
+ */
+function flowConditionLabel(
+  conditions: readonly string[],
+  hasUnconditional: boolean
+): string {
+  if (conditions.length === 0) return '';
+  return `${hasUnconditional ? 'some edges when ' : 'when '}${conditions.join(' OR ')}${
+    hasUnconditional ? ' \u00b7 also without recorded condition' : ''
+  }`;
+}
+
+/**
+ * {@link labelLinesFor} over an edge plus its merged condition clauses: the
+ * base label stacked as before, then the condition label's `\u00b7` clauses
+ * under it, each wrapped on spaces at {@link LABEL_MAX_CHARS}. A clause word
+ * longer than the limit is hard-split there — condition text is evidence, and
+ * is never dropped the way an over-long base label is.
+ */
+function flowLabelLines(
+  edge: WireFlowEdge,
+  conditions: readonly string[],
+  hasUnconditional: boolean
+): string[] {
+  const lines = shortenSites(edge.label)
     .split(' \u00b7 ')
     .map((part) => part.trim())
     .filter(Boolean)
     .map((part) =>
       part.length > LABEL_MAX_CHARS ? `${part.slice(0, LABEL_MAX_CHARS - 1)}\u2026` : part
     );
+  const conditionLabel = flowConditionLabel(conditions, hasUnconditional);
+  if (!conditionLabel) return lines;
+  return [
+    ...lines,
+    ...conditionLabel
+      .split(' \u00b7 ')
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .flatMap(wrapLabelLine),
+  ];
+}
+
+/** Greedy word wrap at `LABEL_MAX_CHARS`, hard-splitting an over-long word. */
+function wrapLabelLine(line: string): string[] {
+  const lines: string[] = [];
+  let current = '';
+  const flush = (): void => {
+    if (current !== '') {
+      lines.push(current);
+      current = '';
+    }
+  };
+  for (const word of line.split(' ')) {
+    if (word === '') continue;
+    if (word.length > LABEL_MAX_CHARS) {
+      flush();
+      for (let rest = word; rest.length > 0; rest = rest.slice(LABEL_MAX_CHARS)) {
+        lines.push(rest.slice(0, LABEL_MAX_CHARS));
+      }
+      continue;
+    }
+    if (current === '') {
+      current = word;
+    } else if (current.length + 1 + word.length <= LABEL_MAX_CHARS) {
+      current = `${current} ${word}`;
+    } else {
+      flush();
+      current = word;
+    }
+  }
+  flush();
+  return lines;
 }
 
 /** `line 2029`, or null when the edge carries no line. */
@@ -349,7 +451,17 @@ export function buildFlowLayout(flows: readonly WireFlow[], activeId: string | n
   const cards = new Map<string, { hop: WireFlowHop; flows: string[]; order: number }>();
   const links = new Map<
     string,
-    { source: string; target: string; edge: WireFlowEdge; flows: string[] }
+    {
+      source: string;
+      target: string;
+      edge: WireFlowEdge;
+      flows: string[];
+      /** Distinct nonempty conditions carried by the flows sharing this link. */
+      conditions: string[];
+      /** True when a flow crosses this link with no recorded guard or indexed condition. */
+      hasUnconditional: boolean;
+      hasIndexedCondition: boolean;
+    }
   >();
   const successors = new Map<string, Set<string>>();
   const indegree = new Map<string, number>();
@@ -375,11 +487,29 @@ export function buildFlowLayout(flows: readonly WireFlow[], activeId: string | n
       const from = previous.node.id;
       const key = `${from} ${id}`;
       const link = links.get(key);
+      const scenario = flowScenario(hop.edge);
       if (link) {
         if (!link.flows.includes(flow.id)) link.flows.push(flow.id);
+        // The same pair may be reached under another flow's condition; keep
+        // them all so the label can say `when a OR b` — or that some edges
+        // crossing here have no recorded condition.
+        if (scenario) {
+          if (!link.conditions.includes(scenario)) link.conditions.push(scenario);
+        } else {
+          link.hasUnconditional = true;
+        }
+        if (hop.edge.condition) link.hasIndexedCondition = true;
         continue;
       }
-      links.set(key, { source: from, target: id, edge: hop.edge, flows: [flow.id] });
+      links.set(key, {
+        source: from,
+        target: id,
+        edge: hop.edge,
+        flows: [flow.id],
+        conditions: scenario ? [scenario] : [],
+        hasUnconditional: !scenario,
+        hasIndexedCondition: Boolean(hop.edge.condition),
+      });
       const outs = successors.get(from);
       if (outs && !outs.has(id)) {
         outs.add(id);
@@ -496,7 +626,7 @@ export function buildFlowLayout(flows: readonly WireFlow[], activeId: string | n
   const labelled = [...links.entries()].map(([key, link]) => ({
     key,
     link,
-    lines: labelLinesFor(link.edge),
+    lines: link.hasIndexedCondition ? flowLabelLines(withoutLiveGuard(link.edge), link.conditions, link.hasUnconditional) : labelLinesFor(link.edge),
     lineLabel: lineLabelFor(link.edge),
   }));
   const gaps = Array.from({ length: Math.max(0, columns - 1) }, () => LINK_WIDTH);
@@ -568,18 +698,25 @@ export function buildFlowLayout(flows: readonly WireFlow[], activeId: string | n
     }
   }
 
-  const linkLayouts: FlowLinkLayout[] = labelled.map(({ link, lines, lineLabel }) => ({
-    id: `${link.source}->${link.target}`,
-    source: link.source,
-    target: link.target,
-    edge: link.edge,
-    flows: link.flows,
-    label: link.edge.label,
-    labelLines: lines,
-    lineLabel,
-    dash: dashFor(link.edge),
-    cap: false,
-  }));
+  const linkLayouts: FlowLinkLayout[] = labelled.map(({ link, lines, lineLabel }) => {
+    const conditionLabel = link.hasIndexedCondition ? flowConditionLabel(link.conditions, link.hasUnconditional) : '';
+    return {
+      id: `${link.source}->${link.target}`,
+      source: link.source,
+      target: link.target,
+      edge: link.edge,
+      flows: link.flows,
+      // An unconditional label stays exactly as the edge recorded it.
+      label:
+        conditionLabel === ''
+          ? link.edge.label
+          : `${withoutLiveGuard(link.edge).label} \u00b7 ${conditionLabel}`,
+      labelLines: lines,
+      lineLabel,
+      dash: dashFor(link.edge),
+      cap: false,
+    };
+  });
   for (const cap of endCaps) {
     linkLayouts.push({
       id: `${cap.anchorId}->${cap.id}`,

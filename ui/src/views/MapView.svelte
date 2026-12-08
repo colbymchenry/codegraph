@@ -311,9 +311,23 @@
               <span>{hovered.edge.link.declared} through an import or a declared type</span>
             </div>
           {/if}
-          {#each hovered.edge.link.topPairs as pair (pair.from + pair.to)}
-            <div class="row2 mono">
-              <span>{pair.from} → {pair.to}</span><span>{pair.count}</span>
+          {#each hovered.edge.link.conditions ?? [] as condition (condition)}
+            <div class="condition">when {condition}</div>
+          {/each}
+          {#if (hovered.edge.link.conditions ?? []).length > 0 && hovered.edge.link.hasUnconditional}
+            <div class="condition">other references are unconditional</div>
+          {/if}
+          {#each hovered.edge.link.topPairs as pair (pair.from + '\u0000' + pair.to)}
+            <div>
+              <div class="row2 mono">
+                <span>{pair.from} → {pair.to}</span><span>{pair.count}</span>
+              </div>
+              {#each pair.conditions ?? [] as condition (condition)}
+                <div class="condition">when {condition}</div>
+              {/each}
+              {#if (pair.conditions ?? []).length > 0 && pair.hasUnconditional}
+                <div class="condition">other sites are unconditional</div>
+              {/if}
             </div>
           {/each}
         </div>
@@ -438,6 +452,12 @@
   .tip .mono b {
     color: var(--ink);
     font-weight: 600;
+  }
+  .tip .condition {
+    font: 11.5px var(--mono);
+    color: var(--ink-3);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
   .tip .row2 {
     display: flex;

@@ -1051,6 +1051,49 @@ export function pythonReceiverBinding(name: string, ref: UnresolvedRef, context:
   return 'module';
 }
 
+/** A direct, unshadowed import must precede a conditional loader. */
+export function pythonLoaderHasOs(ref: UnresolvedRef, context: ResolutionContext): boolean {
+  const around = nodesAroundLine(context, ref.filePath, ref.line)
+    .filter((node) => (node.kind === 'class' || node.kind === 'function' || node.kind === 'method') &&
+      node.startLine <= ref.line && node.endLine >= ref.line)
+    .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine));
+  if (around[0]?.kind === 'class') return false;
+  const binding = pythonReceiverBinding('os', ref, context);
+  let owner: Node | null = null;
+  if (binding === 'module') {
+    const bindings = pythonGlobalBindings('os', ref.filePath, context);
+    if (!bindings.length || bindings.some((b) => b.kind !== 'import' || b.key !== 'os:*') ||
+        nodesNamed(context, ref.filePath, 'os').some((n) => n.name === 'os' && (n.kind === 'function' || n.kind === 'class'))) return false;
+  } else {
+    if (typeof binding !== 'object' || !('module' in binding) || binding.module !== 'os') return false;
+    owner = pythonScopesAround(ref, context).find((scope) => pythonScopeBinding(scope, 'os', context) !== null) ?? null;
+    if (!owner) return false;
+  }
+  const firstImport = pythonNameScan(context, `loader-os\0${ref.filePath}\0${owner?.id ?? ''}`, () => {
+    const lines = pythonMemberLines(ref.filePath, context);
+    const starts = pythonStatementStarts(ref.filePath, context);
+    const own = pythonOwnLines(owner, ref.filePath, context);
+    let indent = owner ? Infinity : 0;
+    if (owner) for (const i of own) {
+      if (i <= owner.startLine - 1 || !starts[i] || !lines[i]!.trim()) continue;
+      indent = Math.min(indent, lines[i]!.length - lines[i]!.trimStart().length);
+    }
+    for (const i of own) {
+      const line = lines[i]!;
+      if (!starts[i] || line.length - line.trimStart().length !== indent) continue;
+      const statement = /^import[ \t]+([^;\n]+)$/.exec(line.trim());
+      if (statement?.[1]!.split(',').some((part) => part.trim() === 'os')) return i + 1;
+    }
+    return Infinity;
+  });
+  if (firstImport >= ref.line) return false;
+  return !pythonNameScan(context, `loader-os-mutation\0${ref.filePath}`, () => {
+    const code = blankPythonStrings(pythonMemberLines(ref.filePath, context).join('\n'));
+    return /\b(?:del\s+os\s*\.\s*environ\b|os\s*\.\s*environ(?:\s*\.\s*get)?\s*(?:=(?!=)|\+=|-=|\|=))/.test(code) ||
+      /\b(?:setattr|delattr)\s*\(\s*os\s*(?:\.\s*environ)?\s*,/.test(code);
+  });
+}
+
 /**
  * The functions and methods around a Python reference, innermost first: the
  * ones that hold its line, by where they start, the latest first. Read from
@@ -1232,24 +1275,94 @@ function pythonDeclaresGlobal(statement: string, name: string): boolean {
  * source and name of `from a import b as name`; null for an import that
  * doesn't bind it, undefined for any other statement.
  */
-function pythonImportBinds(statement: string, name: string): Exclude<PythonReceiverBinding, string> | null | undefined {
-  const plain = /^import\s+([\s\S]+)$/.exec(statement);
-  if (plain) {
-    for (const part of plain[1]!.replace(/[()]/g, ' ').split(',')) {
-      const m = /^([\w.]+)(?:\s+as\s+(\w+))?$/.exec(part.trim());
-      if (!m) continue;
-      if (m[2] === name) return { module: m[1]! };
-      if (!m[2] && m[1]!.split('.')[0] === name) return { module: name };
-    }
-    return null;
-  }
-  const from = /^from\s+(\.*[\w.]*)\s+import\s+([\s\S]+)$/.exec(statement);
-  if (!from) return undefined;
-  for (const part of from[2]!.replace(/[()]/g, ' ').split(',')) {
-    const m = /^(\w+)(?:\s+as\s+(\w+))?$/.exec(part.trim());
-    if (m && (m[2] ?? m[1]) === name) return { source: from[1]!, exportedName: m[1]! };
+export function pythonImportBinds(statement: string, name: string): Exclude<PythonReceiverBinding, string> | null | undefined { const plain = /^import\s+([\s\S]+)$/.exec(statement);
+if (plain) {
+  for (const part of plain[1]!.replace(/[()]/g, ' ').split(',')) {
+    const m = /^([\w.]+)(?:\s+as\s+(\w+))?$/.exec(part.trim());
+    if (!m) continue;
+    if (m[2] === name) return { module: m[1]! };
+    if (!m[2] && m[1]!.split('.')[0] === name) return { module: name };
   }
   return null;
+}
+const from = /^from\s+(\.*[\w.]*)\s+import\s+([\s\S]+)$/.exec(statement);
+if (!from) return undefined;
+for (const part of from[2]!.replace(/[()]/g, ' ').split(',')) {
+  const m = /^(\w+)(?:\s+as\s+(\w+))?$/.exec(part.trim());
+  if (m && (m[2] ?? m[1]) === name) return { source: from[1]!, exportedName: m[1]! };
+}
+return null; }
+
+/** Import statements owned by a function are not emitted as import nodes. */
+export function pythonScopeImportsReceiver(scope: Node, name: string, context: ResolutionContext, afterLoad: boolean): boolean {
+  return pythonNameScan(context, 'loaderimports\0' + scope.id + '\0' + name + '\0' + afterLoad, () => {
+    const { statements } = pythonScopeText(scope, context);
+    const load = new RegExp('^' + escapeRegExp(name) + '\\s*=\\s*importlib\\.util\\.module_from_spec\\s*\\(');
+    let loaded = !afterLoad;
+    for (const raw of statements) {
+      const statement = raw.replace(/^(?:async\s+)?(?:if|elif|else|for|while|try|except|with|case|match)\b[^:]*:\s*/, '');
+      if (!loaded) {
+        if (load.test(statement)) loaded = true;
+        continue;
+      }
+      if (pythonImportBinds(statement, name) != null || /^from\s+\S+\s+import\s+\*\s*$/.test(statement)) return true;
+    }
+    return !loaded;
+  });
+}
+
+/** A loader's spec/receiver must have exactly its one assignment in its own scope. */
+export function pythonLoaderStableBinding(name: string, scope: Node | null, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  return pythonNameScan(context, `loader-binding\0${ref.filePath}\0${scope?.id ?? ''}\0${name}`, () => {
+    const lines = pythonMemberLines(ref.filePath, context);
+    const statements: string[] = [];
+    if (scope) {
+      const own = pythonScopeText(scope, context);
+      if (own.params.includes(name) || own.nested.includes(name)) return false;
+      statements.push(...own.statements);
+    } else {
+      if (nodesNamed(context, ref.filePath, name).some((node) =>
+        node.name === name && (node.kind === 'function' || node.kind === 'class') && !node.qualifiedName.includes('::'))) return false;
+      const starts = pythonStatementStarts(ref.filePath, context);
+      let current = '';
+      let previous = -2;
+      const flush = () => {
+        if (current) statements.push(...current.split(';').map((part) => part.trim()).filter(Boolean));
+      };
+      for (const i of pythonOwnLines(null, ref.filePath, context)) {
+        const line = pythonBlankStrings(lines[i]!);
+        if (starts[i] || i !== previous + 1) {
+          flush();
+          current = line;
+        } else current += '\n' + line;
+        previous = i;
+      }
+      flush();
+    }
+
+    // A nested scope can rebind this scope's name only with global/nonlocal.
+    const mode = scope ? 'nonlocal' : 'global';
+    const declaration = new RegExp(`(?:^|[;:])\\s*${mode}\\s+([\\w, \\t]+)`);
+    const seen = new Set<string>();
+    for (let i = 0; i < lines.length; i++) {
+      if (!lines[i]!.includes(mode)) continue;
+      const match = declaration.exec(pythonBlankStrings(lines[i]!));
+      if (!match || !match[1]!.split(',').some((part) => part.trim() === name)) continue;
+      const owners = nodesAroundLine(context, ref.filePath, i + 1)
+        .filter((node) => (node.kind === 'function' || node.kind === 'method' || node.kind === 'class') &&
+          node.startLine <= i + 1 && node.endLine >= i + 1)
+        .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine));
+      const owner = owners[0];
+      if (!owner || owner.id === scope?.id || seen.has(owner.id)) continue;
+      if (scope && !(owner.startLine > scope.startLine && owner.endLine <= scope.endLine)) continue;
+      if (owner.startLine === i + 1) return false;
+      seen.add(owner.id);
+      const nested = pythonScopeText(owner, context);
+      if (nested.nested.includes(name)) return false;
+      statements.push(...nested.statements);
+    }
+    return statements.filter((statement) => statement.includes(name) && pythonStatementBinds(statement, name)).length === 1;
+  });
 }
 
 /** Whether one statement (strings blanked) binds `name` other than by an import. */

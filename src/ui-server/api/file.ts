@@ -123,6 +123,17 @@ export function buildFile(cg: CodeGraph, projectRoot: string, requested: string)
     ? cg.getOutgoingEdgesFrom([fileNode.id, ...moduleLevelValueIds], ['calls', 'instantiates'])
     : [];
 
+  const dependencySummaries = cg.getFileDependencySummaries(storedPath, 'outgoing');
+  const dependentSummaries = cg.getFileDependencySummaries(storedPath, 'incoming');
+  const conditionalDependencies = dependencySummaries.flatMap((row) => {
+    if (row.conditions === undefined) return [];
+    return [{ file: row.file, conditions: row.conditions, hasUnconditional: row.hasUnconditional }];
+  });
+  const conditionalDependents = dependentSummaries.flatMap((row) => {
+    if (row.conditions === undefined) return [];
+    return [{ file: row.file, conditions: row.conditions, hasUnconditional: row.hasUnconditional }];
+  });
+
   return {
     file: {
       path: toPosixPath(storedPath),
@@ -158,8 +169,10 @@ export function buildFile(cg: CodeGraph, projectRoot: string, requested: string)
      * import statements. `imports` alone understates both, badly in languages
      * where symbols resolve without an explicit import.
      */
-    dependencies: cg.getFileDependencies(storedPath).map(toPosixPath).sort(),
-    dependents: cg.getFileDependents(storedPath).map(toPosixPath).sort(),
+    dependencies: dependencySummaries.map((row) => row.file).sort(),
+    dependents: dependentSummaries.map((row) => row.file).sort(),
+    ...(conditionalDependencies.length > 0 ? { conditionalDependencies } : {}),
+    ...(conditionalDependents.length > 0 ? { conditionalDependents } : {}),
   };
 }
 

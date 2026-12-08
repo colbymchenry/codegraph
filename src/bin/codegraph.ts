@@ -80,6 +80,7 @@ import { buildTypeHierarchy, canHaveHierarchy, MAX_DESCENDANTS, MAX_DESCENDANT_D
 import { isTestCode, testCodeReading } from '../graph/test-code';
 import type { Node, Edge, Language } from '../types';
 import { isTestPath } from '../search/query-utils';
+import { describeConditions, edgeCondition, formatCondition } from '../ui-server/api/edge-condition';
 
 // Decided once, before `--color`/`--no-color` are stripped from argv below
 // (#1281). Piped/redirected stdout, NO_COLOR, or --no-color -> plain output.
@@ -2774,12 +2775,20 @@ for (const direction of ['callers', 'callees'] as const) {
             if (lines.length > 0) return `:${formatCallSiteLines(lines, CLI_CALL_SITES_SHOWN)}`;
             return node.startLine ? `:${node.startLine}` : '';
           };
-          const row = (node: Node, edges: Edge[], recursive: boolean) => ({
-            ...cliNode(node),
-            relationships: relationships(node, edges),
-            lines: callSiteLines(ownEdges(node, edges)),
-            recursive,
-          });
+          const row = (node: Node, edges: Edge[], recursive: boolean) => {
+            const own = ownEdges(node, edges);
+            const conditions = own.flatMap((edge) => {
+              const condition = edgeCondition(edge);
+              return condition === undefined ? [] : [{ condition, ...(edge.line === undefined ? {} : { line: edge.line }) }];
+            });
+            return {
+              ...cliNode(node),
+              relationships: relationships(node, edges),
+              lines: callSiteLines(own),
+              recursive,
+              ...(conditions.length ? { conditions, hasUnconditional: own.some((edge) => edgeCondition(edge) === undefined) } : {}),
+            };
+          };
           // The files whose lines this answer prints: each definition's and each
           // neighbour's shown.
           const { filesChangedSinceIndexed } = await import('../graph/file-drift');
@@ -2847,7 +2856,8 @@ for (const direction of ['callers', 'callees'] as const) {
                 const kinds = relationships(node, edges).filter((kind) => kind !== 'calls');
                 const relation = kinds.length ? ` [${kinds.join(', ')}]` : '';
                 const itself = recursive.has(node.id) ? ' (calls itself)' : '';
-                console.log(chalk.cyan(node.kind.padEnd(12)) + chalk.white(node.name) + chalk.dim(itself + relation));
+                const condition = describeConditions(ownEdges(node, edges));
+                console.log(chalk.cyan(node.kind.padEnd(12)) + chalk.white(node.name) + chalk.dim(itself + relation + (condition ? ` [${condition}]` : '')));
                 console.log(chalk.dim(`  ${node.filePath}${location(node, edges)}`));
                 console.log();
               }
@@ -2905,7 +2915,7 @@ program
             const impact = cg.getImpactRadius(target.id, depth);
             truncated ||= impact.truncated === true;
             for (const [id, node] of impact.nodes) nodes.set(id, node);
-            for (const edge of impact.edges) edges.set(`${edge.source}->${edge.target}:${edge.kind}`, edge);
+            for (const edge of impact.edges) edges.set(`${edge.source}->${edge.target}:${edge.kind}${edgeCondition(edge) === undefined ? '' : `:${edge.line ?? -1}:${edge.column ?? -1}`}`, edge);
           }
           return { group, nodes, edges, truncated };
         });
@@ -2932,22 +2942,19 @@ program
               edges: [...edges.values()],
             };
           });
-          console.log(JSON.stringify({
-            symbol,
-            depth,
-            targets: groups.flat().map((node) => cliDefinition([node]).definition),
-            ambiguous,
-            aggregation: ambiguous ? 'union' : 'definition',
-            file: options.file,
-            filteredOut,
-            note,
-            ...(changedOnDisk.length > 0 ? { changedOnDisk } : {}),
-            definitions,
-            nodeCount: unionNodes.size,
-            edgeCount: unionEdges.size,
-            ...(truncated ? { truncated } : {}),
-            affected: [...unionNodes.values()].map(cliNode),
-          }, null, 2));
+          console.log(JSON.stringify({ symbol,
+          depth,
+          targets: groups.flat().map((node) => cliDefinition([node]).definition),
+          ambiguous,
+          aggregation: ambiguous ? 'union' : 'definition',
+          file: options.file,
+          filteredOut,
+          note,
+          ...(changedOnDisk.length > 0 ? { changedOnDisk } : {}),
+          definitions,
+          nodeCount: unionNodes.size,
+          edgeCount: unionEdges.size,
+          ...(truncated ? { truncated } : {}), affected: [...unionNodes.values()].map(cliNode), ...(Array.from(unionEdges.values()).some((edge) => edgeCondition(edge) !== undefined) ? { edges: [...unionEdges.values()] } : {}),  }, null, 2));
         } else {
           if (note) warn(note);
           if (ambiguous) {
@@ -2974,6 +2981,19 @@ program
               }
               console.log();
             }
+          }
+          const conditional: string[] = [];
+          for (const { nodes, edges } of collected) {
+            for (const edge of edges.values()) {
+              const condition = edgeCondition(edge);
+              const source = nodes.get(edge.source);
+              const target = nodes.get(edge.target);
+              if (condition !== undefined && source && target) conditional.push(`${source.name} (${source.filePath}) → ${target.name} (${target.filePath}) — when ${formatCondition(condition)}`);
+            }
+          }
+          if (conditional.length) {
+            console.log('Conditional dependencies:');
+            for (const description of conditional) console.log(`  ${description}`);
           }
           if (truncated) warn('Result truncated at the safety limit. Narrow it with --file or a smaller --depth.');
         }
@@ -3296,19 +3316,29 @@ program
 
       const cg = await openIndexToRead(projectPath);
       try {
-        const cycles = cg.findCircularDependencies();
+        const groups = cg.findCircularDependenciesDetailed();
+        const cycles = groups.map((group) => group.files);
+        const potentialCycles = groups.filter((group) => group.conditions !== undefined);
         if (options.json) {
-          console.log(JSON.stringify({ count: cycles.length, cycles }, null, 2));
+          console.log(JSON.stringify({
+            count: cycles.length,
+            cycles,
+            ...(potentialCycles.length ? { potentialCycles } : {}),
+          }, null, 2));
         } else if (cycles.length === 0) {
           success('No circular imports found');
         } else {
-          const files = cycles.reduce((sum, group) => sum + group.length, 0);
+          const files = new Set(cycles.flat()).size;
           console.log(chalk.bold(`\nCircular imports: ${cycles.length} group${cycles.length === 1 ? '' : 's'}, ${files} files\n`));
-          cycles.forEach((group, i) => {
-            console.log(chalk.cyan(`${i + 1}. ${group.length} files`));
-            for (const file of group.slice(0, CLI_CYCLE_FILES_SHOWN)) console.log(`   ${file}`);
-            if (group.length > CLI_CYCLE_FILES_SHOWN) {
-              console.log(chalk.dim(`   ... and ${group.length - CLI_CYCLE_FILES_SHOWN} more (--json lists them all)`));
+          groups.forEach((group, i) => {
+            console.log(chalk.cyan(`${i + 1}. ${group.files.length} files${group.conditions !== undefined ? ' (potential — conditional imports)' : ''}`));
+            for (const file of group.files.slice(0, CLI_CYCLE_FILES_SHOWN)) console.log(`   ${file}`);
+            if (group.files.length > CLI_CYCLE_FILES_SHOWN) {
+              console.log(chalk.dim(`   ... and ${group.files.length - CLI_CYCLE_FILES_SHOWN} more (--json lists them all)`));
+            }
+            if (group.conditions !== undefined && group.conditions.length > 0) {
+              const conditions = group.conditions.map(formatCondition).join(', ');
+              console.log(`   Observed conditions (not necessarily compatible): ${conditions}${group.conditionsTruncated ? ', … (more omitted)' : ''}`);
             }
             console.log();
           });

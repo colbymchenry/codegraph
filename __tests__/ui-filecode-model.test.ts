@@ -319,6 +319,22 @@ describe('buildFileArcs', () => {
   const local = (id: string, name: string, line: number): WireNodeRef =>
     node({ id, name, line, endLine: line + 5, file: 'src/a.ts' });
 
+  it('keeps conditional metadata on only the matching arc and source reference', () => {
+    const rel = relation(local('fmt', 'format', 3), [31, 32], {
+      edges: [
+        { kind: 'calls', line: 31, condition: 'SERVICE_WATCH_RANK is unset' },
+        { kind: 'calls', line: 32 },
+      ],
+    });
+    const payload = payloadWith([call('r', 30, rel)]);
+    const arcs = buildFileArcs(payload, buildFileCallRows(payload));
+    const refs = buildFileRefs(payload);
+    expect(arcs.find((arc) => arc.fromLine === 31)?.conditions).toEqual(['SERVICE_WATCH_RANK is unset']);
+    expect(arcs.find((arc) => arc.fromLine === 32)?.conditions).toBeUndefined();
+    expect(refs.get(31)?.[0]?.title).toContain('SERVICE_WATCH_RANK is unset');
+    expect(refs.get(32)?.[0]?.title).not.toContain('when');
+  });
+
   it('draws one arc per call site whose callee is defined in the same file', () => {
     const payload = payloadWith([
       call('r', 30, relation(local('fmt', 'format', 3), [31, 32])),
