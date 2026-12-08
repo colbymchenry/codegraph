@@ -432,6 +432,16 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // `pascal` file, routed with `pascal` above, at parity in emission order
   // with DfmExtractor on real projects, damaged and scrambled texts. A form
   // has no parts and never defers but for the walkers' own guards.
+  // Razor (`.cshtml` views, `.razor` Blazor components) is at parity in
+  // emission order with the TypeScript extractor on real projects, damaged,
+  // scrambled and random texts: its `@code` / `@functions` / `@{` blocks are
+  // read as C# parts, its `<script>` blocks as JavaScript or TypeScript parts
+  // after their Razor is blanked. A view the kernel cannot be sure of (a
+  // part's walker deferring, a script JavaScript's or TypeScript's preParse
+  // hook may change, a brace or a bracket the reference rescans to the end
+  // past the work budget, Razor in a script nested too deep) defers and the
+  // TypeScript extractor reads it.
+  'razor',
 ]);
 
 /**
@@ -450,6 +460,7 @@ const DOCUMENT_KINDS: Partial<Record<Language, string>> = {
   cfml: 'cfml',
   xml: 'mybatis',
   liquid: 'liquid',
+  razor: 'razor',
 };
 
 /** The document kind the kernel reads `filePath` of `language` as, or undefined for a language's file. */
@@ -474,6 +485,7 @@ const DOCUMENT_PART_GRAMMARS: Record<string, readonly Language[]> = {
   mybatis: [],
   liquid: [],
   dfm: [],
+  razor: ['csharp', 'javascript', 'typescript'],
 };
 
 /** Whether the kernel reads documents of `kind` now: in the binary, and the reference's grammars for its parts loaded. */

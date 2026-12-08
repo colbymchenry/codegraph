@@ -11057,9 +11057,10 @@ export function extractFromSource(
     // kernel defers.
     result = tryKernelExtract(filePath, source, 'liquid') ?? new LiquidExtractor(filePath, source).extract();
   } else if (detectedLanguage === 'razor') {
-    // Use custom extractor for ASP.NET Razor (.cshtml) / Blazor (.razor) markup
-    const extractor = new RazorExtractor(filePath, source);
-    result = extractor.extract();
+    // ASP.NET Razor (.cshtml) / Blazor (.razor) markup: read whole by the
+    // native kernel where it routes (a document, kernel/index.ts), and by the
+    // RazorExtractor otherwise, the reference and the fallback when it defers.
+    result = tryKernelExtract(filePath, source, 'razor') ?? new RazorExtractor(filePath, source).extract();
   } else if (detectedLanguage === 'xml') {
     // Custom extractor for MyBatis mapper XML. Non-mapper XML returns just a
     // file node so the watcher tracks it without emitting symbols. Read whole

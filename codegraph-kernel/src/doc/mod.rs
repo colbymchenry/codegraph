@@ -45,6 +45,8 @@ pub mod liquid;
 pub mod liquid_json;
 pub mod mybatis;
 pub mod parts;
+pub mod razor;
+pub mod razor_script;
 pub mod sfc;
 pub mod svelte;
 pub mod text;
@@ -56,7 +58,7 @@ pub mod vue_template;
 use crate::buffers::EmitOut;
 
 /// The document kinds this binary reads (`contract_info().documents`).
-pub const DOCUMENTS: [&str; 7] = ["svelte", "vue", "astro", "cfml", "mybatis", "liquid", "dfm"];
+pub const DOCUMENTS: [&str; 8] = ["svelte", "vue", "astro", "cfml", "mybatis", "liquid", "dfm", "razor"];
 
 /// Read a document of kind `kind` in a file of language `language` whole.
 /// The caller (`extract_document`) runs it under the guards `extract_file`
@@ -72,6 +74,7 @@ pub fn extract(file_path: &str, content: &str, kind: &str, language: &str) -> Re
         ("mybatis", "xml") => mybatis::extract(file_path, content)?,
         ("liquid", "liquid") => liquid::extract(file_path, content)?,
         ("dfm", "pascal") => dfm::extract(file_path, content)?,
+        ("razor", "razor") => razor::extract(file_path, content)?,
         _ => return Err(format!("the kernel reads no document of kind {kind} in a {language} file")),
     };
     Ok(values::emit(&values, t0.elapsed().as_secs_f64() * 1000.0))
@@ -199,6 +202,30 @@ pub fn debug(op: &str, content: &str, arg: &str) -> Result<String, String> {
             out.push(']');
         }
         "isBareScriptCfml" => return Ok(cfml::is_bare_script(t.units()).to_string()),
+        // Razor's scans (`razor-script.ts`, `razor-extractor.ts`) and C#'s `preParse`.
+        "razorBlankComments" | "razorBlankScript" | "csharpPreParse" => {
+            let mut scan = razor_script::Scan::new(t.units().len());
+            let changed = match op {
+                "razorBlankComments" => razor_script::blank_razor_comments(t.units()),
+                "razorBlankScript" => razor_script::blank_razor_in_script(t.units(), &mut scan),
+                _ => parts::blank_csharp_preprocessor_directives(t.units()),
+            };
+            scan.check()?;
+            values::push_json_str(&mut out, &String::from_utf16_lossy(changed.as_deref().unwrap_or(t.units())));
+        }
+        "razorCodeBlocks" => {
+            let mut scan = razor_script::Scan::new(t.units().len());
+            out.push('[');
+            for (i, b) in razor::code_blocks(&t, &mut scan)?.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"content\":");
+                values::push_json_str(&mut out, &t.string(b.content.0, b.content.1));
+                out.push_str(&format!(",\"lineOffset\":{}}}", b.line_offset));
+            }
+            out.push(']');
+        }
         other => return Err(format!("no document scan {other}")),
     }
     Ok(out)
