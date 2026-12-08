@@ -81,6 +81,12 @@ const ENGINE_TAG = 'v1.6.5';
  */
 const REAL_FILES = [
   {
+    project: 'real/openevolve-openai-reasoning-3643',
+    why: '#3643: the reported helper returns an OpenAILLM through a local',
+    url: 'https://raw.githubusercontent.com/algorithmicsuperintelligence/openevolve/57f018ed8ae8e0fe3748cd6c5ca009f8799fe466/tests/test_openai_reasoning_chunks.py',
+    sha256: 'c3a5f7bde089d0dab5d5fe4aba862ca417ffaec8320f6545e51b115323b4ea2e',
+  },
+  {
     project: 'real/echarts-min',
     why: '#3501: minified bundles that hung the pass that links events to listeners',
     tarball: 'https://registry.npmjs.org/echarts/-/echarts-4.0.4.tgz',

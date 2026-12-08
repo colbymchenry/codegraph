@@ -34571,6 +34571,21 @@ function pythonFactoryTypeUncached(
     ln = joined.end;
     const expr = joined.text.trim();
     if (expr === '' || expr === 'None') continue;
+    // A local constructed once in this function and returned unchanged keeps
+    // the constructed class. Anything more ambiguous stays unknown.
+    if (/^[A-Za-z_]\w*$/.test(expr)) {
+      const local = pythonScopeBindings(fn, expr, context);
+      if (local.param !== undefined || local.bindings.length !== 1) return null;
+      const nonlocal = new RegExp(`^\\s*nonlocal\\b.*(?<![\\w.])${escapeRegExp(expr)}\\b`);
+      if (lines.slice(fn.startLine - 1, fn.endLine).some((line) => nonlocal.test(line))) return null;
+      const binding = local.bindings[0]!;
+      if (binding.kind !== 'assign' || binding.type || binding.line >= at - 1) return null;
+      const ev = pythonValueEvidence(binding.value, null);
+      if (!ev || ev === 'runtime' || !('type' in ev)) return null;
+      if (pythonValueCallees(binding.value).some((c) => pythonBoundInDef(lines, fn.startLine, at, c.split('.')[0]!))) return null;
+      answers.push(pythonEvidenceClass(ev, fn.filePath, context, read, depth + 1, isClassmethod ? receiver : null));
+      continue;
+    }
     // The same whole-expression rule as an assignment: `return Pool().acquire()`
     // returns what `acquire` returns, `return A() if t else B()` either arm.
     const ev = pythonValueEvidence(expr, null);
