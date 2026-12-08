@@ -52,8 +52,8 @@
  *
  * Pre-parse hooks (docs/design/kernel-preparse.md): a language's `preParse`
  * rewrites a file's text just before the grammar parses it. For a language
- * the loaded binary lists in `contractInfo().preParse` (C#, TypeScript and
- * TSX), the route hands `extractFileAsWritten` the text as written and the
+ * the loaded binary lists in `contractInfo().preParse` (C#, TypeScript,
+ * TSX and Kotlin), the route hands `extractFileAsWritten` the text as written and the
  * kernel applies the hook itself, reading a re-export's statement from the
  * text as written where TypeScript's hook says so. For every other language,
  * and with a binary that lists none, the route applies the hook here and
@@ -201,6 +201,10 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // outside ASCII still defers. On the grammar in use (d6af96d) okio,
   // kotlinx.coroutines, ktor, nowinandroid, mihon and wire parse with no
   // error at all; the compiler's own broken test files are where errors are.
+  // Its preParse (`fun interface`, a qualified receiver's qualifier, a
+  // primary constructor on the line after its class, a `when` guard, `..<`,
+  // `?.()`) is applied by the kernel itself where the binary lists `kotlin`
+  // in `contractInfo().preParse` (2026-12-08), and hoisted here otherwise.
   'kotlin',
   // R7b batch 4 (2026-07-20): parity swept 0-diff on dplyr/ggplot2/shiny +
   // AnomalyDetection + full-init dump-diffs byte-identical ×3. R error

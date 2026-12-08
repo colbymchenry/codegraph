@@ -371,6 +371,7 @@ pub fn extract_file_as_written(
     let written = prepared.re_exports_as_written.then_some(content.as_str());
     let out = guarded(parse_budget_ms, text.len(), || match language.as_str() {
         "csharp" => csharp::extract(&file_path, text),
+        "kotlin" => kotlin::extract(&file_path, text),
         _ => tsjs::extract_with(&file_path, text, &language, written),
     })
     .map_err(Error::from_reason)?;

@@ -18,6 +18,7 @@
 //! applies are [`PRE_PARSE`] (`contractInfo().preParse`).
 
 pub mod csharp;
+pub mod kotlin;
 pub mod typescript;
 
 use crate::jstext::{is_space, starts_with_ascii};
@@ -25,7 +26,7 @@ use crate::jstext::{is_space, starts_with_ascii};
 /// The language ids whose `preParse` this binary applies itself
 /// (`contract_info().pre_parse`). `tsx` is TypeScript's extractor
 /// (`languages/index.ts`), and its hook TypeScript's.
-pub const PRE_PARSE: [&str; 3] = ["csharp", "typescript", "tsx"];
+pub const PRE_PARSE: [&str; 4] = ["csharp", "typescript", "tsx", "kotlin"];
 
 /// What the grammar is to parse for a file of `language` at `file_path`
 /// whose text as written is `text`.
@@ -53,6 +54,8 @@ pub fn apply(language: &str, file_path: &str, text: &str) -> Result<Prepared, St
     let units = match language {
         "csharp" => csharp::pre_parse(text),
         "typescript" | "tsx" => typescript::pre_parse(file_path, text),
+        // Kotlin reads nothing from the text as written.
+        "kotlin" => return Ok(Prepared { text: kotlin::prepare(text)?, re_exports_as_written: false }),
         _ => return Err(format!("the kernel applies no pre-parse hook for {language}")),
     };
     let Some(units) = units else {
@@ -74,6 +77,7 @@ pub fn may_change(language: &str, file_path: &str, text: &str) -> bool {
     match language {
         "csharp" => csharp::may_change(text),
         "typescript" | "tsx" => typescript::may_change(file_path, text),
+        "kotlin" => kotlin::may_change(text),
         _ => false,
     }
 }
@@ -230,6 +234,16 @@ pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
         // The same hints read on the UTF-8 bytes, as the cheap test reads them.
         "export_type_star_hint_bytes" => Ok(typescript::export_type_star_hint(text.as_bytes()).to_string()),
         "variance_hint_bytes" => Ok(typescript::variance_hint(text.as_bytes()).to_string()),
+        // Kotlin's four functions, and the three rewrites of the last one alone.
+        "blank_kotlin_fun_interface" => text_out(kotlin::blank_kotlin_fun_interface(&units)),
+        "blank_kotlin_qualified_receivers" => text_out(kotlin::blank_kotlin_qualified_receivers(&units)),
+        "join_kotlin_split_constructors" => text_out(kotlin::join_kotlin_split_constructors(&units)),
+        "rewrite_newer_kotlin_syntax" => text_out(kotlin::rewrite_newer_kotlin_syntax(&units)),
+        "rewrite_kotlin_when_guards" => text_out(kotlin::rewrite_kotlin_when_guards(&units)),
+        "rewrite_kotlin_open_ranges" => text_out(kotlin::rewrite_kotlin_open_ranges(&units)),
+        "rewrite_kotlin_nullable_receivers" => text_out(kotlin::rewrite_kotlin_nullable_receivers(&units)),
+        // The whole hook read as UTF-16 units, the other reading of an all-ASCII text.
+        "kotlin_units" => text_out(kotlin::pre_parse_units(text)),
         // `arg` is the language, a newline and the path: the cheap test of `apply`.
         "may_change" => {
             let (language, path) = arg.split_once('\n').unwrap_or((arg, ""));

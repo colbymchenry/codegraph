@@ -408,6 +408,7 @@ const { sfcMarkupElements, isJavaScriptBlock, sfcScriptLanguage, SFC_SCRIPT_ELEM
 const { RazorExtractor } = await import(pathToFileURL(dist('extraction/razor-extractor.js')).href);
 const tsHooks = await import(pathToFileURL(dist('extraction/languages/typescript.js')).href);
 const { blankCsharpPreprocessorDirectives } = await import(pathToFileURL(dist('extraction/languages/csharp.js')).href);
+const ktHooks = await import(pathToFileURL(dist('extraction/languages/kotlin.js')).href);
 const { blankRazorComments } = await import(pathToFileURL(dist('extraction/razor-script.js')).href);
 
 await initGrammars();
@@ -695,6 +696,17 @@ function firstDifference(a, b) {
 /** Which of a composed hook's rewrites change `text` (TypeScript's three; C#'s one). */
 function rewritesOf(lang, file, text) {
   if (lang === 'csharp') return blankCsharpPreprocessorDirectives(text) !== text ? ['blankCsharpPreprocessorDirectives'] : [];
+  if (lang === 'kotlin') {
+    // Kotlin's four, each on the last one's output.
+    const out = [];
+    let t = text;
+    for (const f of ['blankKotlinFunInterface', 'blankKotlinQualifiedReceivers', 'joinKotlinSplitConstructors', 'rewriteNewerKotlinSyntax']) {
+      const next = ktHooks[f](t);
+      if (next !== t) out.push(f);
+      t = next;
+    }
+    return out;
+  }
   const out = [];
   const flowed = tsHooks.blankFlowSyntax(text, file);
   if (flowed !== text) out.push('blankFlowSyntax');
@@ -753,6 +765,12 @@ function compareHook(lang, rel, source, label) {
     s.diffs++;
     report(`hook:differs:${lang}`, `${label}: ${firstDifference(ref, mine)}`);
     if (listFiles) console.log(`DIFF ${label}`);
+    return;
+  }
+  // Kotlin's hook reads an all-ASCII text as its bytes: its other reading, as units, too.
+  if (lang === 'kotlin' && JSON.parse(k.debugPreParseStep('kotlin_units', source, '')) !== ref) {
+    s.diffs++;
+    report(`hook:units-reading-differs:${lang}`, label);
     return;
   }
   // The hoisted call against the applied one.

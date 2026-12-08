@@ -24,6 +24,9 @@
  *   3. TypeScript and TSX: `blankFlowSyntax` with `hasFlowPragma`,
  *      `blankExportTypeStar`, `blankVarianceAnnotations`, their hints, and the
  *      re-exports read as written (`importSource`).
+ *   3k. Kotlin: `blankKotlinFunInterface`, `blankKotlinQualifiedReceivers`,
+ *      `joinKotlinSplitConstructors`, `rewriteNewerKotlinSyntax` and each of
+ *      its three rewrites alone, one shape each, in their order.
  *   4. The hoisted call (`extractFile` given the TypeScript hook's output)
  *      against the kernel-applied call, on every fixture and text above.
  *
@@ -45,6 +48,12 @@ import {
   blanksExportTypeStar,
   blankVarianceAnnotations,
 } from '../src/extraction/languages/typescript';
+import {
+  blankKotlinFunInterface,
+  blankKotlinQualifiedReceivers,
+  joinKotlinSplitConstructors,
+  rewriteNewerKotlinSyntax,
+} from '../src/extraction/languages/kotlin';
 import {
   getKernel,
   tryKernelExtract,
@@ -210,6 +219,7 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
   beforeAll(async () => {
     await initGrammars();
     await loadGrammarsForLanguages(['typescript', 'tsx', 'javascript', 'csharp', 'c', 'cpp', 'objc', 'arkts', 'svelte', 'razor']);
+    await loadGrammarsForLanguages(['kotlin']);
   });
 
   beforeEach(() => {
@@ -231,11 +241,12 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
   describe('1. the contract and the route', () => {
     const TS_TEXT = 'export interface Effect<out A, in E> { run(e: E): A; }\nexport function f() { return g(); }\n';
     const CS_TEXT = 'public enum Kind\n{\n    A,\n#if DEBUG\n    B,\n#endif\n    C,\n}\n';
+    const KT_TEXT = 'fun interface Reply {\n    fun reply(m: String): String\n}\nfun f(n: Int) = when (n) {\n    in 0..<9 if n > 2 -> g()\n    else -> 1\n}\n';
 
     it('the contract lists the languages whose hook the kernel applies', () => {
       const info = getKernel()!.contractInfo();
-      expect(info.preParse).toEqual(['csharp', 'typescript', 'tsx']);
-      for (const language of ['csharp', 'typescript', 'tsx']) expect(kernelAppliesPreParse(language), language).toBe(true);
+      expect(info.preParse).toEqual(['csharp', 'typescript', 'tsx', 'kotlin']);
+      for (const language of ['csharp', 'typescript', 'tsx', 'kotlin']) expect(kernelAppliesPreParse(language), language).toBe(true);
       // JavaScript (the next hook), ArkTS (TypeScript's hook, under its own id), C (a hook not ported) and a language with none.
       for (const language of ['javascript', 'jsx', 'arkts', 'c', 'cpp', 'php', 'pascal', 'java']) {
         expect(kernelAppliesPreParse(language), language).toBe(false);
@@ -247,6 +258,7 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
         ['typescript', 'src/a.ts', TS_TEXT],
         ['tsx', 'src/a.tsx', TS_TEXT],
         ['csharp', 'src/A.cs', CS_TEXT],
+        ['kotlin', 'src/A.kt', KT_TEXT],
       ] as const) {
         expect(hook(language, filePath, text), `${language}: the hook changes the text`).not.toBe(text);
         const direct = kernelCalls(() => tryKernelExtract(filePath, text, language));
@@ -275,10 +287,11 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
     it('a binary whose contract has no list hoists every language, and restores re-exports on the decoded path', () => {
       const barrel = 'export type * from "./types.js";\nexport { a } from "./a.js";\n';
       withOlderContract(() => {
-        for (const language of ['csharp', 'typescript', 'tsx']) expect(kernelAppliesPreParse(language), language).toBe(false);
+        for (const language of ['csharp', 'typescript', 'tsx', 'kotlin']) expect(kernelAppliesPreParse(language), language).toBe(false);
         for (const [language, filePath, text] of [
           ['typescript', 'src/a.ts', TS_TEXT],
           ['csharp', 'src/A.cs', CS_TEXT],
+          ['kotlin', 'src/A.kt', KT_TEXT],
         ] as const) {
           const direct = kernelCalls(() => tryKernelExtract(filePath, text, language));
           expect(direct.calls, language).toEqual([{ fn: 'extractFile', language, content: hook(language, filePath, text) }]);
@@ -302,7 +315,7 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
       for (const langs of [undefined, 'all']) {
         process.env.CODEGRAPH_KERNEL = '0';
         if (langs) process.env.CODEGRAPH_KERNEL_LANGS = langs;
-        for (const language of ['csharp', 'typescript', 'tsx'] as const) {
+        for (const language of ['csharp', 'typescript', 'tsx', 'kotlin'] as const) {
           expect(kernelAppliesPreParse(language), language).toBe(false);
           const direct = kernelCalls(() => tryKernelExtract('src/a.ts', TS_TEXT, language));
           expect(direct.value).toBeNull();
@@ -320,6 +333,11 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
       const on = kernelCalls(() => tryKernelExtract('src/a.ts', TS_TEXT, 'typescript'));
       expect(on.calls.map((c) => c.fn)).toEqual(['extractFileAsWritten']);
       expect(kernelCalls(() => tryKernelExtract('src/A.cs', CS_TEXT, 'csharp')).calls).toEqual([]);
+      expect(kernelCalls(() => tryKernelExtract('src/A.kt', KT_TEXT, 'kotlin')).calls).toEqual([]);
+      process.env.CODEGRAPH_KERNEL_LANGS = 'kotlin';
+      const kt = kernelCalls(() => tryKernelExtract('src/A.kt', KT_TEXT, 'kotlin'));
+      expect(kt.calls).toEqual([{ fn: 'extractFileAsWritten', language: 'kotlin', content: KT_TEXT }]);
+      expectSame('kotlin by name', kt.value!, reference('src/A.kt', KT_TEXT, 'kotlin'));
     });
 
     it('a deferred file: the kernel is asked once, and the fallback applies the hook itself', () => {
@@ -328,6 +346,7 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
         ['typescript', 'src/defer.ts', 'export interface E<out A> { é: A; }\nlet x = ;\n'],
         ['tsx', 'src/defer.tsx', 'export type * from "./é";\nlet x = ;\n'],
         ['csharp', 'src/Defer.cs', '#if X\nclass É { void M( }\n#endif\n'],
+        ['kotlin', 'src/Defer.kt', 'fun interface É {\n    fun f(x: A.B.() -> Unit)\n}\nfun g( {\n'],
       ] as const) {
         for (const entry of ['tryKernelExtract', 'tryKernelExtractRaw'] as const) {
           const file = `${entry}/${filePath}`;
@@ -633,6 +652,130 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
     });
   });
 
+  // --- 3k. Kotlin -------------------------------------------------------------------
+
+  describe('3k. Kotlin', () => {
+    // Copies of the two patterns kotlin.ts does not export, for the three
+    // rewrites of `rewriteNewerKotlinSyntax` alone; the first test holds the
+    // copies to the source and their composition to the reference function.
+    const WHEN_GUARD_SOURCE = String.raw`/^([ \t]*!?(?:is|in)[ \t]+(?:(?!->)[^\n])*?[\w>?)\]'"])([ \t]+)if(?=[ \t(])/gm`;
+    const NULLABLE_RECEIVER_FN_SOURCE = String.raw`/([\w>])\?\.\(\)(?=\s*->)/g`;
+    const OPEN_RANGE_SOURCE = String.raw`out.replace(/\.\.</g, '.. ')`;
+    const WHEN_GUARD = /^([ \t]*!?(?:is|in)[ \t]+(?:(?!->)[^\n])*?[\w>?)\]'"])([ \t]+)if(?=[ \t(])/gm;
+    const NULLABLE_RECEIVER_FN = /([\w>])\?\.\(\)(?=\s*->)/g;
+    const whenGuards = (s: string): string =>
+      s.includes(' if') ? s.replace(WHEN_GUARD, (_m, cond: string, gap: string) => `${cond},${' '.repeat(gap.length + 1)}`) : s;
+    const openRanges = (s: string): string => (s.includes('..<') ? s.replace(/\.\.</g, '.. ') : s);
+    const nullableReceivers = (s: string): string => (s.includes('?.()') ? s.replace(NULLABLE_RECEIVER_FN, '$1.( )') : s);
+
+    /** Each named function alone, on the text it gets in the composition and on the text as written. */
+    function assertKotlinSteps(t: string, label: string): void {
+      const funs = blankKotlinFunInterface(t);
+      const receivers = blankKotlinQualifiedReceivers(funs);
+      const ctors = joinKotlinSplitConstructors(receivers);
+      const guards = whenGuards(ctors);
+      const ranges = openRanges(guards);
+      const steps: Array<[string, string, string]> = [
+        ['blank_kotlin_fun_interface', t, funs],
+        ['blank_kotlin_qualified_receivers', funs, receivers],
+        ['join_kotlin_split_constructors', receivers, ctors],
+        ['rewrite_newer_kotlin_syntax', ctors, rewriteNewerKotlinSyntax(ctors)],
+        ['rewrite_kotlin_when_guards', ctors, guards],
+        ['rewrite_kotlin_open_ranges', guards, ranges],
+        ['rewrite_kotlin_nullable_receivers', ranges, nullableReceivers(ranges)],
+        ['blank_kotlin_qualified_receivers', t, blankKotlinQualifiedReceivers(t)],
+        ['join_kotlin_split_constructors', t, joinKotlinSplitConstructors(t)],
+        ['rewrite_newer_kotlin_syntax', t, rewriteNewerKotlinSyntax(t)],
+        ['rewrite_kotlin_when_guards', t, whenGuards(t)],
+        ['rewrite_kotlin_nullable_receivers', t, nullableReceivers(t)],
+      ];
+      for (const [name, input, want] of steps) expect(step(name, input), `${label}: ${name}`).toBe(want);
+      expect(rewriteNewerKotlinSyntax(ctors), `${label}: the composition`).toBe(hook('kotlin', 'src/A.kt', t));
+      // The kernel reads an all-ASCII text as its bytes (debugPreParse); read as units it writes the same.
+      expect(step('kotlin_units', t), `${label}: the hook read as units`).toBe(hook('kotlin', 'src/A.kt', t));
+    }
+
+    it('the copies of the patterns are the reference\'s', () => {
+      const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'extraction', 'languages', 'kotlin.ts'), 'utf8');
+      expect(source).toContain(`const WHEN_GUARD = ${WHEN_GUARD_SOURCE};`);
+      expect(source).toContain(`const NULLABLE_RECEIVER_FN = ${NULLABLE_RECEIVER_FN_SOURCE};`);
+      expect(source).toContain(OPEN_RANGE_SOURCE);
+      expect(String(WHEN_GUARD)).toBe(WHEN_GUARD_SOURCE);
+      expect(String(NULLABLE_RECEIVER_FN)).toBe(NULLABLE_RECEIVER_FN_SOURCE);
+      for (const t of ['is A if (b) -> 1..<2\nval f: T?.() -> U\n', 'in a..<b if c ->', 'x?.() -> 1..<2', '']) {
+        expect(nullableReceivers(openRanges(whenGuards(t))), JSON.stringify(t)).toBe(rewriteNewerKotlinSyntax(t));
+      }
+    });
+
+    const SHAPES: Array<[string, string]> = [
+      // blankKotlinFunInterface
+      ['fun interface at each line start', 'fun interface A { fun f() }\n  public expect fun interface B\r\nactual\tfun  interface C\nx fun interface D\nfunInterface E\npublicfun interface F\n'],
+      ['fun interface after U+2028, U+0085, a no-break space', ' fun interface A\n\u0085fun interface B\n fun interface C\n'],
+      ['fun interface: the boundary after interface', 'fun interface_A\nfun interface$A\nfun interface1\nfun interfaceé\nfun\ninterface\n'],
+      // blankKotlinQualifiedReceivers
+      ['qualified receivers', 'fun f(a: A.B.() -> Unit, b: x.y.z.(Int) -> Unit, c: a.B<C>.D.() -> U, d: A<B.C>.D.() -> U) = 1\n'],
+      ['qualified receivers: failed starts and where the scan goes on', 'A.B.().C.()\nx.1y.z.()\nA.B<x.y.(\nA.B<C>D.E.()\nA<\r>.B.()\né.A.B.(\na.b.c.d\nA.B<C<D>>.E.()\n'],
+      ['a qualifier blank that makes a ` if`', 'is X\tif (y) -> 1\nA.iff.(z)\n'],
+      // joinKotlinSplitConstructors
+      ['a split constructor', 'class A\ninternal constructor(x: Int) : B {\n    fun f() = g()\n}\n'],
+      ['split constructors: type parameters, comments, annotations', 'class A<T<U>, V>\n// c\n  // d\n@Inject @Named("x\n)") private constructor (t: T)\nclass B\n<T>\nconstructor(\nclass C<T> x\nconstructor(\n'],
+      ['split constructors that do not match', 'subclass A\nconstructor(\nclass A\npublicconstructor(\nclass A\nconstructorX(\nclass A\n\nconstructor(\nclass A<{T}>\nconstructor(\nclass A\n@a(()) constructor(\n'],
+      ['a class inside comment lines', 'class A\n// class B\n// class C\nconstructor(x: Int)\n'],
+      ['type parameters with a lone brace', 'class A<{T>\nconstructor(\nclass B<T}>\nconstructor(\nclass C<T<{U>>\nconstructor(\nclass D<T<U}>>\nconstructor(\nclass E<T<U>>\nconstructor(x: Int)\n'],
+      ['type arguments over a line end', 'val f: A<\n>.B.() -> Unit\nval g: A<B\r>.C.D.() -> Unit\n'],
+      // rewriteNewerKotlinSyntax
+      ['when guards', 'fun f(x: Any) = when (x) {\n    is A if (a) -> 1\n    !in b..c if d -> 2\n    is X -> if (y) 3 else 4\n    is X  if y -> if (z) 5 else 6\n    is A? if (b) -> 7\n    else -> 8\n}\n'],
+      ['when guards across a lone CR', 'is A\ris B if (x) ->\ris C if (y) ->\n'],
+      ['when guards that do not match', 'is A ifx\nis A, if (\nis A->B if (\nisX if (\nx is X if (\nis X  if (\nis a -if (\nis X\tif\tb\n'],
+      ['open ranges everywhere', 'val r = 1..<n\nval s = "a..<b" // ..<\nval t = ...<\n'],
+      ['nullable receivers', 'val f: T?.() -> U\nval g: Op<B>?.()->Op<B>\nval h: T?.()\n -> U\nval i: a?.()?.() -> x\nval j: T?.()\u0085->\n'],
+      // The whole hook
+      ['a pair beside every rewrite', '😀fun interface😀 A\nA<😀>.B.()😀\nclass A😀\n@a(😀) constructor😀(\nis 😀X if (😀)\n😀..<😀\n😀T?.()😀 ->\n'],
+      ['nothing to rewrite', 'class A {\n    fun f() = g()\n}\n'],
+      ['empty', ''],
+    ];
+
+    for (const [name, text] of SHAPES) {
+      it(`${name}: each rewrite and the whole result`, () => {
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          const label = `${name}, ${variant}`;
+          assertHookParity('kotlin', 'src/A.kt', t, label);
+          assertKotlinSteps(t, label);
+          assertRouteParity(`src/${variant.replace(/\W/g, '')}/A.kt`, t, 'kotlin', /^[\x00-\x7f]*$/.test(t));
+        }
+      });
+    }
+
+    for (const name of ['preparse-kotlin.kt', 'broken-funinterface.kt', 'broken-shapes.kt', 'broken-wide.kt', 'torture.kt', 'TortureScript.kts']) {
+      it(`fixture ${name}`, () => {
+        const text = fixture(name);
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          const label = `${name}, ${variant}`;
+          assertHookParity('kotlin', `src/${name}`, t, label);
+          assertKotlinSteps(t, label);
+          assertRouteParity(`src/${variant.replace(/\W/g, '')}/${name}`, t, 'kotlin', false);
+        }
+      });
+    }
+
+    it('the rewrite fixture is changed by every rewrite and read by the kernel', () => {
+      const text = fixture('preparse-kotlin.kt');
+      const funs = blankKotlinFunInterface(text);
+      const receivers = blankKotlinQualifiedReceivers(funs);
+      const ctors = joinKotlinSplitConstructors(receivers);
+      expect(funs).not.toBe(text);
+      expect(receivers).not.toBe(funs);
+      expect(ctors).not.toBe(receivers);
+      expect(whenGuards(ctors)).not.toBe(ctors);
+      expect(openRanges(ctors)).not.toBe(ctors);
+      expect(nullableReceivers(ctors)).not.toBe(ctors);
+      expect(kernelHook('kotlin', 'src/preparse-kotlin.kt', text)).toBe(hook('kotlin', 'src/preparse-kotlin.kt', text));
+      expect(tryKernelExtract('src/preparse-kotlin.kt', text, 'kotlin')).not.toBeNull();
+    });
+  });
+
   // --- 4. The hoisted call against the kernel-applied call ------------------------
 
   describe('4. the hoisted call against the kernel-applied call', () => {
@@ -654,6 +797,11 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
       ['src/torture.tsx', 'tsx', fixture('torture.tsx')],
       ['src/variance.ts', 'typescript', 'export interface E<out A, in B> { f(b: B): A; }\nclass C<in out T> { m() { n(); } }\n'],
       ['src/flow.js', 'tsx', '// @flow\nimport typeof X from "./x";\ntype E = {| a: ?string |};\nexport function f(x: ?number) { return g(x); }\n'],
+      ['src/preparse-kotlin.kt', 'kotlin', fixture('preparse-kotlin.kt')],
+      ['src/broken-funinterface.kt', 'kotlin', fixture('broken-funinterface.kt')],
+      ['src/broken-shapes.kt', 'kotlin', fixture('broken-shapes.kt')],
+      ['src/torture.kt', 'kotlin', fixture('torture.kt')],
+      ['src/guard.kt', 'kotlin', 'fun f(x: Any, n: Int) = when (x) {\n    is String if n > 0 -> g(x)\n    else -> 0\n}\n'],
     ];
 
     it('buffers are equal on every text, but for a re-export read as written', () => {
