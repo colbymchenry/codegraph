@@ -172,6 +172,58 @@ async function syncEdit(before: Files, after: Files): Promise<{ root: string; gr
 }
 
 describe('a sync follows a module-config change (#2977)', () => {
+  it('retargets a Deno import map when only the config changes', async () => {
+    const before: Files = {
+      'deno.json': JSON.stringify({ imports: { helper: './lib1/u.ts' } }),
+      'lib1/u.ts': 'export function foo() { return 1; }\n',
+      'lib2/u.ts': 'export function foo() { return 2; }\n',
+      'c.ts': "import { foo } from 'helper';\nexport function bar() { return foo(); }\n",
+    };
+    const { root, graph, full } = await syncEdit(before, {
+      'deno.json': JSON.stringify({ imports: { helper: './lib2/u.ts' } }),
+    });
+    expect(callTargets(graph, 'bar')).toEqual(['lib2/u.ts::foo']);
+    expect(stateOf(root, graph)).toEqual(full);
+  }, 120_000);
+
+  it('follows a Deno import map created after the first index', async () => {
+    const before: Files = {
+      'lib/u.ts': 'export function foo() { return 1; }\n',
+      'c.ts': "import { foo } from 'helper';\nexport function bar() { return foo(); }\n",
+    };
+    const { root, graph, full } = await syncEdit(before, {
+      'deno.json': JSON.stringify({ imports: { helper: './lib/u.ts' } }),
+    });
+    expect(callTargets(graph, 'bar')).toEqual(['lib/u.ts::foo']);
+    expect(stateOf(root, graph)).toEqual(full);
+  }, 120_000);
+
+  it('retargets a Deno scoped import when only the scope changes', async () => {
+    const deno = (target: string) => JSON.stringify({ scopes: { './': { helper: `./${target}/u.ts` } } });
+    const before: Files = {
+      'deno.json': deno('lib1'),
+      'lib1/u.ts': 'export function foo() { return 1; }\n',
+      'lib2/u.ts': 'export function foo() { return 2; }\n',
+      'c.ts': "import { foo } from 'helper';\nexport function bar() { return foo(); }\n",
+    };
+    const { root, graph, full } = await syncEdit(before, { 'deno.json': deno('lib2') });
+    expect(callTargets(graph, 'bar')).toEqual(['lib2/u.ts::foo']);
+    expect(stateOf(root, graph)).toEqual(full);
+  }, 120_000);
+
+  it('retargets a static Webpack alias when only the config changes', async () => {
+    const webpack = (target: string) => `module.exports = { resolve: { alias: { helper: require('path').resolve(__dirname, '${target}') } } };\n`;
+    const before: Files = {
+      'webpack.config.js': webpack('lib1/u.ts'),
+      'lib1/u.ts': 'export function foo() { return 1; }\n',
+      'lib2/u.ts': 'export function foo() { return 2; }\n',
+      'c.ts': "import { foo } from 'helper';\nexport function bar() { return foo(); }\n",
+    };
+    const { root, graph, full } = await syncEdit(before, { 'webpack.config.js': webpack('lib2/u.ts') });
+    expect(callTargets(graph, 'bar')).toEqual(['lib2/u.ts::foo']);
+    expect(stateOf(root, graph)).toEqual(full);
+  }, 120_000);
+
   it('tsconfig paths retargeted, the importer untouched', async () => {
     const { root, graph, full } = await syncEdit(TS_BEFORE, { 'tsconfig.json': tsconfig('lib2') });
     expect(callTargets(graph, 'bar')).toEqual(['lib2/u.ts::foo']);

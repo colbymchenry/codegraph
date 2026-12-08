@@ -118,7 +118,7 @@ export function Login() {
     expect(renders('Login')).toEqual([]);
   });
 
-  it('keeps a tag imported through an alias that reads like a package, or through a bare specifier no package.json declares', async () => {
+  it('keeps a tag imported through a configured alias but does not guess an unresolved bare import', async () => {
     write('package.json', JSON.stringify({ dependencies: { react: '^18.0.0', antd: '^5.0.0' } }));
     write(
       'tsconfig.json',
@@ -145,7 +145,7 @@ export function Confirm() {
 `
     );
     // No alias maps `layouts/*` and no package.json declares `layouts`: the
-    // resolver can't follow it, which does not make it a package.
+    // resolver cannot know this means the local Header, so it must not guess.
     write(
       'src/App.tsx',
       `import Header from 'layouts/Header';
@@ -158,7 +158,7 @@ export function App() {
     await index();
     expect(renders('Alerts')).toEqual(['Modal src/components/Modal/index.tsx:1']);
     expect(renders('Confirm')).toEqual([]);
-    expect(renders('App')).toEqual(['Header src/layouts/Header.tsx:1']);
+    expect(renders('App')).toEqual([]);
   });
 
   it('keeps a tag imported from a workspace package of the repository', async () => {
