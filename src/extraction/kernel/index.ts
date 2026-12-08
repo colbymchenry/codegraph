@@ -45,6 +45,8 @@
  * with its own budget per part. The loader lists the kinds a binary reads
  * apart from its languages (`contractInfo().documents`): an older binary
  * lists none, and every template file stays with the TypeScript extractor.
+ * A MyBatis or iBatis mapper is kind `mybatis` in an `xml` file: every XML
+ * file is one, and one that holds no mapper gives its file node alone.
  */
 
 import * as path from 'path';
@@ -406,6 +408,14 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // its parts through the kernel as before. Routes `.cfs` documents too:
   // `cfml` is the kind's language (see the header).
   'cfml',
+  // MyBatis and iBatis mapper XML (2026-12-08): every `.xml` file is a
+  // document of kind `mybatis`, read whole by the kernel at parity in
+  // emission order with the MyBatis extractor on real mappers, ordinary XML,
+  // damaged, scrambled and random texts; a file that holds no mapper gives
+  // its file node alone, from its bytes. A document whose statement's
+  // 200-unit docstring would cut a character outside the BMP in half defers
+  // and the TypeScript extractor reads it.
+  'xml',
 ]);
 
 /**
@@ -423,6 +433,7 @@ const DOCUMENT_KINDS: Partial<Record<Language, string>> = {
   // Not `cfscript`: a `.cfs` document is named by the CFML branch of
   // extractFromSource (tryKernelExtract's `documentKind`), as its part is not.
   cfml: 'cfml',
+  xml: 'mybatis',
 };
 
 /** The document kind the kernel reads `filePath` of `language` as, or undefined for a language's file. */
@@ -443,6 +454,7 @@ const DOCUMENT_PART_GRAMMARS: Record<string, readonly Language[]> = {
   // The tag grammar too: without it the CFML extractor reports
   // `cfml grammar not loaded` for a tag-based file.
   cfml: ['cfml', 'cfscript', 'cfquery'],
+  mybatis: [],
 };
 
 /** Whether the kernel reads documents of `kind` now: in the binary, and the reference's grammars for its parts loaded. */

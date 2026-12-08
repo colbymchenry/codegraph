@@ -1,6 +1,8 @@
 /**
  * Kernel↔reference parity for documents: template formats the native kernel
- * reads whole (docs/design/kernel-documents.md). Svelte first, then Vue, then CFML.
+ * reads whole (docs/design/kernel-documents.md). Svelte first, then Vue, then CFML, then MyBatis
+ * mapper XML (every `.xml` file, kind `mybatis`; one that is no mapper gives
+ * its file node alone).
  *
  * A document is read by the kernel's own scan of the markup, each embedded
  * script handed to the TypeScript/JavaScript walker as a part, and the part's
@@ -39,6 +41,7 @@ import { vueOptionsMembers } from '../src/extraction/vue-options-api';
 import { vueTemplateCalls } from '../src/extraction/vue-template-calls';
 import { AstroExtractor } from '../src/extraction/astro-extractor';
 import { CfmlExtractor, isBareScriptCfml } from '../src/extraction/cfml-extractor';
+import { MyBatisExtractor } from '../src/extraction/mybatis-extractor';
 import {
   sfcMarkupElements,
   sfcElementLineRanges,
@@ -593,7 +596,7 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Svelte', () => {
   describe('the entry', () => {
     it('takes a kind and a language: the contract lists kinds, and a kind it does not read is an error, not a deferral', () => {
       const info = kernel.contractInfo();
-      expect(info.documents).toEqual(['svelte', 'vue', 'astro', 'cfml']);
+      expect(info.documents).toEqual(['svelte', 'vue', 'astro', 'cfml', 'mybatis']);
       expect(info.refLanguages).toEqual([...REF_LANGUAGE_IDS]);
       expect(() => kernel.extractDocument!('a.dfm', 'object A: TA end', 'dfm', 'pascal', BUDGET_MS)).toThrow(/reads no document of kind dfm in a pascal file/);
       expect(() => kernel.extractDocument!('a.svelte', '<p/>', 'svelte', 'vue', BUDGET_MS)).toThrow(/reads no document/);
@@ -1789,6 +1792,300 @@ describe.skipIf(!kernelBuilt)('kernel document parity: CFML', () => {
       // The worker keeps a `.cfs` file off the fast path: the raw entry reads cfscript as a walker language.
       const worker = fs.readFileSync(path.join(__dirname, '..', 'src', 'extraction', 'parse-worker.ts'), 'utf8');
       expect(worker).toMatch(/language !== 'cfscript'/);
+    });
+  });
+});
+
+/**
+ * MyBatis and iBatis mapper XML: every `.xml` file is a document of kind
+ * `mybatis` in an `xml` file (mybatis-extractor.ts, codegraph-kernel/src/doc/
+ * mybatis.rs). No parts: the kernel scans the text itself, its comments
+ * blanked first, and must give what the MyBatisExtractor gives, in emission
+ * order. XML that is no mapper gives the file node alone.
+ */
+const MYBATIS_INLINE: Array<[string, string]> = [
+  ['empty file', ''],
+  ['one newline', '\n'],
+  ['pom.xml', '<?xml version="1.0"?>\n<project>\n  <artifactId>demo</artifactId>\n  <dependencies><dependency><groupId>org.mybatis</groupId></dependency></dependencies>\n</project>\n'],
+  ['Spring beans naming a mapper', '<beans>\n  <bean id="m" class="org.mybatis.spring.mapper.MapperFactoryBean"><property name="mapperInterface" value="a.B"/></bean>\n</beans>\n'],
+  ['Android layout', '<LinearLayout xmlns:android="x"><TextView android:id="@+id/t" android:text="𝒳"/></LinearLayout>'],
+  ['<mappers> config and <sqlMapConfig>', '<configuration><mappers><mapper resource="a/B.xml"/></mappers></configuration>\n<sqlMapConfig><sqlMap resource="c.xml"/></sqlMapConfig>\n'],
+  ['minimal mapper', '<mapper namespace="a.B"><select id="x">SELECT 1</select></mapper>'],
+  ['single-quoted namespace and id', "<mapper namespace='a.B'>\n<select id='x' resultType='T'>SELECT 1</select>\n</mapper>\n"],
+  ['mixed quotes close nothing', '<mapper namespace="a.B\'>\n<select id="x">1</select></mapper>\n<sqlMap namespace=\'S\'><select id="y">2</select></sqlMap>'],
+  ['mapper without a namespace, then an sqlMap', '<mapper>\n<select id="a">1</select>\n</mapper>\n<sqlMap>\n<select id="M.b">2</select>\n</sqlMap>\n'],
+  ['mapper without a namespace and no sqlMap', '<mapper>\n<select id="a">1</select>\n</mapper>\n'],
+  ['an empty namespace is none', '<mapper namespace=""><select id="a">1</select></mapper><sqlMap namespace=""><select id="b">2</select></sqlMap>'],
+  ['namespaced sqlMap with every verb', "<sqlMap namespace='Account'>\n<select id='get'>1</select><insert id='i'>2</insert><update id='u'>3</update><delete id='d'>4</delete>\n<sql id='f'>5</sql><statement id='s'>6</statement><procedure id='p'>7</procedure>\n</sqlMap>\n"],
+  ['statement and procedure are iBatis only', '<mapper namespace="a"><statement id="s">1</statement><procedure id="p">2</procedure><select id="q">3</select></mapper>'],
+  ['the root has no closing tag', '<mapper namespace="a.B">\n<select id="x">1</select>\n<select id="y">2</select>\n'],
+  ['the root closes early', '<mapper namespace="a.B"><select id="x">1</select></mapper><select id="after">2</select>'],
+  ['the root tag never ends', '<mapper namespace="a.B" <select id="x">1</select'],
+  ['a boundary after the tag', '<mapperX namespace="no"><select id="n">0</select></mapperX>\n<mapper-ish namespace="yes"><select id="m">1</select></mapper-ish>'],
+  ['the namespace comes after another attribute', '<mapper xmlns="x" data-namespace="dataNs" namespace="real"><select id="a">1</select></mapper>'],
+  ['spaces of every kind around =', '<mapper namespace\t=　"a.B"><select id =﻿"x" resultType\n=\n\'T\'>1</select></mapper>'],
+  ['a statement without an id', '<mapper namespace="a"><select>no id <include refid="x"/></select><select id="b">1</select></mapper>'],
+  ['an id that is empty, then one that is not', '<mapper namespace="a"><select id="" id="b">1</select></mapper>'],
+  ['data-id and databaseId', '<mapper namespace="a"><select databaseId="d" data-id="b">1</select><select databaseid="x" uuid="y">2</select></mapper>'],
+  ['vendor-split pair on one line', '<mapper namespace="a"><select id="x" databaseId="oracle">1</select><select id="x" databaseId="mysql">2</select></mapper>'],
+  ['unclosed statements before a closed one', '<mapper namespace="a"><select id="u1"><insert id="u2"><update id="ok">1</update><delete id="u3"></mapper>'],
+  ['a self-closing statement swallows the next', '<mapper namespace="a"><select id="s"/><insert id="i">1</insert></select><sql id="f">2</sql></mapper>'],
+  ['close tags with spaces and other spaces', '<mapper namespace="a"><select id="s">1</select\n><sql id="f">2</sql　><update id="u">3</update\u0085></update></mapper>'],
+  ['a close that is no verb', '<mapper namespace="a"><select id="s">1</selectx></select2></select></mapper>'],
+  ['nested statements', '<mapper namespace="a"><select id="outer"><sql id="inner">1</sql> 2</select></mapper>'],
+  ['<selectKey> and <sqlx> are no verbs', '<mapper namespace="a"><insert id="i"><selectKey keyProperty="k">SELECT 1</selectKey>INSERT</insert><sqlx id="n">x</sqlx></mapper>'],
+  ['includes of every shape', '<mapper namespace="a.B"><select id="s"><include refid="f"/> <include refid=\'n.f\' /> <include refid="x.y.z.f"/> <include data-refid="d"/> <includes refid="no"/></select></mapper>'],
+  ['two refids before the tag ends, and one after', '<mapper namespace="a"><select id="s"><include refid="first" refid="second"/><include x="1"> refid="after"</select></mapper>'],
+  ['a refid that runs past the >', '<mapper namespace="a"><select id="s"><include refid="a>b"/></select></mapper>'],
+  ['includes on later lines', '<mapper namespace="a">\n<select id="s">\n  SELECT\n  <include\n     refid="cols"/>\n  FROM t <include refid="w"/>\n</select>\n</mapper>\n'],
+  ['includes in an sqlMap without a namespace', '<sqlMap><select id="M.s"><include refid="cols"/><include refid="Other.cols"/></select><sql id="cols">a</sql></sqlMap>'],
+  ['comments: statements and includes inside, CDATA', '<mapper namespace="a">\n<!-- <select id="c">x</select> -->\n<select id="s"><!-- <include refid="ghost"/> --><![CDATA[ <!-- data --> ]]><include refid="real"/></select>\n</mapper>'],
+  ['a comment that never closes', '<mapper namespace="a"><select id="s">1</select>\n<!-- <select id="t">2</select>\n'],
+  ['a CDATA that never closes', '<mapper namespace="a"><select id="s"><![CDATA[ <!-- </select>'],
+  ['a comment in the root tag', '<mapper <!-- namespace="hidden" --> namespace="shown"><select id="s">1</select></mapper>'],
+  ['<!--> and <!---> do not close themselves', '<mapper namespace="a"><!--> <select id="x">1</select> --><!---> <select id="y">2</select> --><select id="z">3</select></mapper>'],
+  ['the preview: tags, spaces and < without >', '<mapper namespace="a"><select id="s">\n\t SELECT  *\r\n FROM t <where> a <> b < c </where>\n</select><select id="t">x < y and z</select><select id="u">a <b c</select></mapper>'],
+  ['the preview: JavaScript spaces', '<mapper namespace="a"><select id="s">﻿ a b c\u0085d　</select></mapper>'],
+  ['the preview: 200 units, cut', `<mapper namespace="a"><select id="s">${'col_name, '.repeat(40)}</select></mapper>`],
+  ['the preview: a pair just before the cut', `<mapper namespace="a"><select id="s">${'a'.repeat(198)}😀tail</select></mapper>`],
+  ['the preview: a pair right after the cut', `<mapper namespace="a"><select id="s">${'a'.repeat(200)}😀</select></mapper>`],
+  ['the preview: a space at the cut', `<mapper namespace="a"><select id="s">${'a'.repeat(199)} 😀</select></mapper>`],
+  ['the preview: tags count as one space', `<mapper namespace="a"><select id="s">${'<if test="x">ab</if>'.repeat(60)}</select></mapper>`],
+  ['outside the BMP before every offset', '𝒳<mapper namespace="ns.𝒳"><select id="s𝒳" resultType="😀">é 😀 <include refid="f😀"/></select>\n😀<sql id="f">x</sql></mapper>😀'],
+  ['lone CR line ends', '<mapper namespace="a">\r<select id="s">\r1\r</select>\r<sql id="f"><include refid="g"/></sql>\r</mapper>'],
+  ['U+2028 is no line end', '<mapper namespace="a"> <select id="s"> 1</select>\n<sql id="f">2</sql></mapper>'],
+  ['a last line outside the BMP', '<mapper namespace="a"><select id="s">1</select></mapper>\n😀𝒳'],
+  ['the root after a long prologue', `${'<!-- x -->\n'.repeat(50)}<mapper namespace="a"><select id="s">1</select></mapper>`],
+];
+
+/** Paths: the file node is named by the last `/`-separated piece, or the whole path. */
+const MYBATIS_PATHS = ['src/main/resources/mapper/UserMapper.xml', 'src\\main\\Win.xml', 'UPPER.XML', 'noext', 'dir/', 'a/b/c.mapper', ''];
+
+describe.skipIf(!kernelBuilt)('kernel document parity: MyBatis', () => {
+  let kernel: KernelModule;
+
+  beforeEach(() => {
+    savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+    delete process.env.CODEGRAPH_KERNEL;
+    delete process.env.CODEGRAPH_KERNEL_LANGS;
+    resetKernelForTests();
+    kernel = getKernel()!;
+  });
+
+  afterEach(() => {
+    for (const k of ENV_KEYS) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+    resetKernelForTests();
+  });
+
+  /** The kernel reads `source` (no deferral) and its result is the reference's, alone and through extractFromSource. */
+  function assertParity(filePath: string, source: string): ExtractionResult {
+    expect(() => kernel.extractDocument!(filePath, source, 'mybatis', 'xml', BUDGET_MS), `${filePath}: kernel read`).not.toThrow();
+    const viaKernel = tryKernelExtract(filePath, source, 'xml');
+    expect(viaKernel, `kernel extraction failed for ${filePath}`).not.toBeNull();
+    const reference = new MyBatisExtractor(filePath, source).extract();
+    expectSame(filePath, viaKernel!, reference);
+
+    const routed = extractFromSource(filePath, source, 'xml');
+    process.env.CODEGRAPH_KERNEL = '0';
+    const unrouted = extractFromSource(filePath, source, 'xml');
+    delete process.env.CODEGRAPH_KERNEL;
+    expectSame(`${filePath} (extractFromSource)`, routed, unrouted);
+    return viaKernel!;
+  }
+
+  function deferral(filePath: string, source: string): string {
+    try {
+      kernel.extractDocument!(filePath, source, 'mybatis', 'xml', BUDGET_MS);
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
+    return '(read)';
+  }
+
+  function assertFallback(filePath: string, source: string): void {
+    expect(tryKernelExtract(filePath, source, 'xml'), `${filePath} defers`).toBeNull();
+    const routed = extractFromSource(filePath, source, 'xml');
+    expectSame(`${filePath} (fallback)`, routed, new MyBatisExtractor(filePath, source).extract());
+  }
+
+  describe('fixtures', () => {
+    for (const name of ['mybatis-torture.xml', 'ibatis-torture.xml']) {
+      it(`${name}: every shape, as written, CRLF and BOM`, () => {
+        const text = lf(fixture(name));
+        const result = assertParity(`src/main/resources/${name}`, text);
+        assertParity(`src/main/resources/crlf-${name}`, crlf(text));
+        assertParity(`src/main/resources/bom-${name}`, '﻿' + text);
+        expect(result.nodes.length).toBeGreaterThan(8);
+        expect(result.unresolvedReferences.length).toBeGreaterThan(1);
+      });
+    }
+
+    it('mybatis-torture.xml: the quirks the reference has, pinned on the kernel', () => {
+      const filePath = 'src/main/resources/mybatis-torture.xml';
+      const text = lf(fixture('mybatis-torture.xml'));
+      const result = assertParity(filePath, text);
+      const methods = result.nodes.filter((n) => n.kind === 'method');
+      const qualified = methods.map((n) => n.qualifiedName);
+      const refs = result.unresolvedReferences.map((r) => r.referenceName);
+      const lineOf = (needle: string): number => text.split('\n').findIndex((l) => l.includes(needle)) + 1;
+      // The file node's id is a hash, not `file:<path>`.
+      expect(result.nodes[0]!.id).not.toBe(`file:${filePath}`);
+      expect(result.nodes[0]!.name).toBe('mybatis-torture.xml');
+      // Commented out: no node, no reference; the second root is not read.
+      expect(qualified).not.toContain('com.example.mapper.UserMapper::commentedOut');
+      expect(refs).not.toContain('com.example.mapper.UserMapper::Ghost');
+      expect(qualified.some((q) => q.includes('afterTheFirstRoot'))).toBe(false);
+      // A vendor-split pair keeps both nodes, with different ids, on one line.
+      const dual = methods.filter((n) => n.name === 'dual');
+      expect(dual).toHaveLength(2);
+      expect(dual[0]!.id).not.toBe(dual[1]!.id);
+      expect(dual.map((n) => n.signature)).toEqual(['SELECT databaseId=oracle', 'SELECT databaseId=mysql']);
+      // A `</select>` in CDATA closes the statement; `data-id` is an id; a statement without one is skipped.
+      expect(methods.find((n) => n.name === 'cdataCloses')?.docstring).toBe("<![CDATA[ SELECT '");
+      expect(qualified).toContain('com.example.mapper.UserMapper::dataIdQuirk');
+      expect(refs).not.toContain('com.example.mapper.UserMapper::Skipped');
+      // A self-closing statement runs to the next `</select>`, swallowing the update.
+      expect(qualified).toContain('com.example.mapper.UserMapper::selfClosing');
+      expect(qualified).not.toContain('com.example.mapper.UserMapper::swallowed');
+      // Two refids in one tag: the last; a qualified refid splits on its last dot.
+      expect(refs).toContain('com.example.mapper.UserMapper::second');
+      expect(refs).not.toContain('com.example.mapper.UserMapper::first');
+      expect(refs).toContain('com.a.b.c.Shared::Order_By');
+      // An include's line is its `<include`, a statement's end line its closing tag's.
+      expect(result.unresolvedReferences.find((r) => r.referenceName.endsWith('::multiLine'))?.line).toBe(lineOf('refid="multiLine"') - 1);
+      const selectById = methods.find((n) => n.name === 'selectById')!;
+      expect([selectById.startLine, selectById.endLine]).toEqual([lineOf('id="selectById"'), lineOf('id="selectById"') + 5]);
+      expect(selectById.signature).toBe('SELECT param=long result=com.example.model.User');
+      // The docstring is cut at 200 units; `a < b ... >` is one tag to the preview.
+      expect(methods.find((n) => n.name === 'longSql')!.docstring!.length).toBe(200);
+      expect(methods.find((n) => n.name === 'lessThan')?.docstring).toBe('SELECT * FROM t WHERE a d AND e < f');
+      // References carry neither a path nor a language; column 0.
+      for (const r of result.unresolvedReferences) {
+        expect(r.filePath).toBeUndefined();
+        expect(r.language).toBeUndefined();
+        expect(r.column).toBe(0);
+      }
+    });
+  });
+
+  describe('inline texts', () => {
+    for (const [label, text] of MYBATIS_INLINE) {
+      it(label, () => {
+        assertParity('src/main/resources/Inline.xml', text);
+        assertParity('src/main/resources/InlineCrlf.xml', crlf(text));
+        assertParity('src/main/resources/InlineBom.xml', '﻿' + text);
+      });
+    }
+
+    it('paths name the file node as the reference does', () => {
+      const text = '<mapper namespace="a.B"><select id="x"><include refid="f"/></select></mapper>\n';
+      for (const p of MYBATIS_PATHS) {
+        assertParity(p, text);
+        assertParity(p, '<project/>\n');
+      }
+    });
+  });
+
+  describe('deferral classes', () => {
+    it('preview-surrogate: a docstring whose cut halves a character outside the BMP', () => {
+      for (const text of [
+        `<mapper namespace="a"><select id="s">${'a'.repeat(199)}😀</select></mapper>`,
+        `<mapper namespace="a"><select id="t"> <b> ${'a '.repeat(99)}b𝒳𝒳</b></select></mapper>`,
+      ]) {
+        expect(deferral('src/P.xml', text)).toMatch(/^defer: preview-surrogate: a statement's 200-unit docstring cuts a character outside the BMP in half/);
+        assertFallback('src/P.xml', text);
+        // The reference's own docstring holds half of the pair.
+        const doc = new MyBatisExtractor('src/P.xml', text).extract().nodes[1]!.docstring!;
+        expect(doc.length).toBe(200);
+        expect(doc.charCodeAt(199)).toBeGreaterThanOrEqual(0xd800);
+        expect(doc.charCodeAt(199)).toBeLessThan(0xdc00);
+      }
+    });
+
+    it('the guards: rows past the arena budget', () => {
+      // A long namespace repeated in every statement's qualified name.
+      const text = `<mapper namespace="${'n'.repeat(100_000)}">${'<sql id="a"></sql>'.repeat(1000)}</mapper>`;
+      expect(deferral('src/G.xml', text)).toMatch(/^defer: the walk passed its arena budget/);
+      assertFallback('src/G.xml', text);
+    });
+  });
+
+  describe('routing', () => {
+    const text = '<mapper namespace="a.B"><select id="x">SELECT 1</select></mapper>\n';
+
+    it('XML is routed by default, and the contract lists mybatis as a document', () => {
+      expect(kernelRoutes('xml')).toBe(true);
+      const info = kernel.contractInfo();
+      expect(info.documents).toContain('mybatis');
+      expect(info.languages).not.toContain('xml');
+      expect(info.languages).not.toContain('mybatis');
+      expect(tryKernelExtract('src/R.xml', text, 'xml')).not.toBeNull();
+    });
+
+    it('the kill switch keeps the TypeScript path, alone and with CODEGRAPH_KERNEL_LANGS=all', () => {
+      process.env.CODEGRAPH_KERNEL = '0';
+      expect(kernelRoutes('xml')).toBe(false);
+      expect(tryKernelExtract('src/R.xml', text, 'xml')).toBeNull();
+      process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+      expect(kernelRoutes('xml')).toBe(false);
+      expect(tryKernelExtract('src/R.xml', text, 'xml')).toBeNull();
+    });
+
+    it('CODEGRAPH_KERNEL_LANGS routes it by name', () => {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'xml';
+      expect(kernelRoutes('xml')).toBe(true);
+      process.env.CODEGRAPH_KERNEL_LANGS = 'svelte,java';
+      expect(kernelRoutes('xml')).toBe(false);
+      expect(tryKernelExtract('src/R.xml', text, 'xml')).toBeNull();
+      expectSame('not routed', extractFromSource('src/R.xml', text, 'xml'), new MyBatisExtractor('src/R.xml', text).extract());
+      process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+      expect(kernelRoutes('xml')).toBe(true);
+    });
+
+    it('a binary whose contract lists no mybatis document keeps the TypeScript path', () => {
+      const mod = kernel as unknown as { contractInfo: () => Record<string, unknown> };
+      const original = mod.contractInfo;
+      try {
+        mod.contractInfo = () => {
+          const info = original.call(kernel);
+          info.documents = (info.documents as string[]).filter((d) => d !== 'mybatis');
+          return info;
+        };
+        resetKernelForTests();
+        expect(getKernel()).not.toBeNull();
+        expect(kernelRoutes('xml')).toBe(false);
+        expect(kernelRoutes('svelte')).toBe(true);
+        expect(tryKernelExtract('src/R.xml', text, 'xml')).toBeNull();
+        expectSame('older contract', extractFromSource('src/R.xml', text, 'xml'), new MyBatisExtractor('src/R.xml', text).extract());
+      } finally {
+        mod.contractInfo = original;
+        resetKernelForTests();
+      }
+      expect(kernelRoutes('xml')).toBe(true);
+    });
+
+    it('the undecoded fast path decodes to the decoded result', () => {
+      for (const t of [lf(fixture('mybatis-torture.xml')), lf(fixture('ibatis-torture.xml')), text, '<project/>\n']) {
+        const raw = tryKernelExtractRaw('src/Fast.xml', t, 'xml');
+        expect(raw).not.toBeNull();
+        const decoded = decodeExtractBuffers(raw!.buffers as Parameters<typeof decodeExtractBuffers>[0], 'src/Fast.xml', 'xml');
+        const viaKernel = tryKernelExtract('src/Fast.xml', t, 'xml')!;
+        expectSame('fast path', decoded, viaKernel);
+        expect(raw!.errors).toEqual(viaKernel.errors);
+        expect(commonJsRequireRefs('src/Fast.xml', t, 'xml')).toEqual([]);
+      }
+    });
+  });
+
+  describe('the entry', () => {
+    it('reads kind mybatis in an xml file only', () => {
+      expect(() => kernel.extractDocument!('a.xml', '<mapper namespace="a"/>', 'mybatis', 'svelte', BUDGET_MS)).toThrow(/reads no document of kind mybatis in a svelte file/);
+      expect(() => kernel.extractDocument!('a.xml', '<p/>', 'svelte', 'xml', BUDGET_MS)).toThrow(/reads no document/);
+      // `extractFile` reads no document: no walker handles XML.
+      expect(() => kernel.extractFile('a.xml', '<p/>', 'xml', BUDGET_MS)).toThrow(/language: xml/);
     });
   });
 });

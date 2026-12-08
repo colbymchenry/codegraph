@@ -11060,9 +11060,11 @@ export function extractFromSource(
     result = extractor.extract();
   } else if (detectedLanguage === 'xml') {
     // Custom extractor for MyBatis mapper XML. Non-mapper XML returns just a
-    // file node so the watcher tracks it without emitting symbols.
-    const extractor = new MyBatisExtractor(filePath, source);
-    result = extractor.extract();
+    // file node so the watcher tracks it without emitting symbols. Read whole
+    // by the native kernel where it routes (a document of kind `mybatis`,
+    // kernel/index.ts), and by the MyBatisExtractor otherwise, the reference
+    // and the fallback when the kernel defers.
+    result = tryKernelExtract(filePath, source, 'xml') ?? new MyBatisExtractor(filePath, source).extract();
   } else if (detectedLanguage === 'cfml' || detectedLanguage === 'cfscript') {
     // Custom extractor for CFML (.cfc/.cfm) — dialect-switches between the
     // tag-based cfml grammar and the bare-script cfscript grammar. Standalone

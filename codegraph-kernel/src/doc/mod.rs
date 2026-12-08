@@ -27,6 +27,8 @@
 //!   as values (no walker writes one today);
 //! - `scan-budget`: the markup scan passed its work budget (`sfc.rs`);
 //! - `tag-timeout`, `tag-depth`, `tag-range`: a CFML file's own (`cfml.rs`);
+//! - `preview-surrogate`: a MyBatis statement's 200-unit docstring cuts a
+//!   character outside the BMP in half (`mybatis.rs`);
 //! - the stack guard's and the arena budget's own messages, for the whole
 //!   document, which runs under the same guards as a walker.
 //!
@@ -37,6 +39,7 @@
 pub mod astro;
 pub mod cfml;
 pub mod fold;
+pub mod mybatis;
 pub mod parts;
 pub mod sfc;
 pub mod svelte;
@@ -49,7 +52,7 @@ pub mod vue_template;
 use crate::buffers::EmitOut;
 
 /// The document kinds this binary reads (`contract_info().documents`).
-pub const DOCUMENTS: [&str; 4] = ["svelte", "vue", "astro", "cfml"];
+pub const DOCUMENTS: [&str; 5] = ["svelte", "vue", "astro", "cfml", "mybatis"];
 
 /// Read a document of kind `kind` in a file of language `language` whole.
 /// The caller (`extract_document`) runs it under the guards `extract_file`
@@ -62,6 +65,7 @@ pub fn extract(file_path: &str, content: &str, kind: &str, language: &str) -> Re
         ("astro", "astro") => astro::extract(file_path, content)?,
         // A `.cfc` / `.cfm` file is language `cfml`, a `.cfs` file `cfscript`.
         ("cfml", "cfml") | ("cfml", "cfscript") => cfml::extract(file_path, content)?,
+        ("mybatis", "xml") => mybatis::extract(file_path, content)?,
         _ => return Err(format!("the kernel reads no document of kind {kind} in a {language} file")),
     };
     Ok(values::emit(&values, t0.elapsed().as_secs_f64() * 1000.0))

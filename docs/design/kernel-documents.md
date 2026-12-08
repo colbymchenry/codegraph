@@ -25,6 +25,11 @@ a `.cfs` file would be kind `cfml` in a `cfscript` file, an Objective-C++ file k
 `objc` file. Keeping them apart is what lets a format whose files share a language with a grammar
 language be read by the right extractor without a second language id.
 
+A MyBatis or iBatis mapper is kind `mybatis` in an `xml` file. Every XML file is a document of
+that kind, since the extractor decides from the text whether it holds a mapper; one that does not
+(a `pom.xml`, Spring beans, an Android layout) gives its file node alone. The format has no parts:
+its reader scans the text itself (`doc/mybatis.rs`).
+
 A document's text is read in three steps:
 
 1. **Scan.** The format's own scanner reads the markup (for Svelte, `sfcMarkupElements` in
@@ -49,7 +54,7 @@ before documents lists none, and every template file stays with its TypeScript e
 On the TypeScript side (`src/extraction/kernel/index.ts`):
 
 - `DOCUMENT_KINDS` maps a language to the kind its files are read as (`svelte → svelte`, `vue → vue`,
-  `astro → astro`), and
+  `astro → astro`, `xml → mybatis`), and
   `documentKindOf(filePath, language)` is where a kind that depends on the path (a `.dfm`) will be
   decided.
 - A caller may name the kind instead (`tryKernelExtract`'s `documentKind`): a `.cfs` file is a CFML
@@ -95,10 +100,13 @@ counted by the parity sweep (`scripts/kernel-parity.mjs`, documents mode) and pi
 | `tag-timeout` | CFML: a parse of the tag text (the first, or one of the re-parses after a `<cfscript>` body is blanked) ran past the document's deadline. |
 | `tag-depth` | CFML: the tag walk passed 1,000 levels of nested tags. The reference recurses on the JavaScript stack and overflowed it at 6,000 nested `<div>` and between 8,000 and 10,000 nested `<cfif>` on the main thread; the walk defers well before. |
 | `tag-range` | CFML: a line below 1 or a column below 0, which the reference's arithmetic could give and the walk's positions do not. No text is known to reach it. |
+| `preview-surrogate` | MyBatis: a statement's docstring, the first 200 UTF-16 units of its SQL, cuts a character outside the BMP in half. The reference keeps the half; a Rust string cannot hold it. |
 
 On the Svelte projects below, 75 of 6,963 documents deferred, all of them `part-preparse`:
 69 for `mayHoldJsx` (a JavaScript script holding `</` or `/>`, usually in a string) and 6 for
 `VARIANCE_HINT`. Porting the `preParse` hooks reads them too.
+On the MyBatis projects, none of 5,191 XML files deferred; `preview-surrogate` was met only in
+random and hand-built texts.
 
 ## The text model
 
@@ -351,6 +359,53 @@ lighthousepro, Model-Glue) and Lucee, file by file:
   blocks, of `#…#` expressions, plain HTML, nested `<cfif>` ladders); thousands of `<cfinclude>`
   tags 47 / 198 / 623 ms against 112 / 728 / 9,629 ms (the reference looks up each include's
   scope over every node). The kernel grows with the file's size in every shape.
+
+## MyBatis XML results
+
+The reader (`doc/mybatis.rs`) ports `mybatis-extractor.ts` whole: the comment blanker (a CDATA
+section stepped over, a comment blanked to spaces with its newlines kept, either one unclosed
+running to the end), the root (`<mapper>` with a namespace, else `<sqlMap>` with or without one,
+the body running to the first closing tag or the end), the statement pattern with its
+backreference and lazy body, the attribute pattern, the include pattern, the SQL preview of the
+docstring and the signature. The patterns are matched as JavaScript backtracks them, in linear
+time where the reference rescans: the closing tags of each verb are listed once and looked up, the
+`>` of the text are indexed once, the refid matches of a statement are found once, and the preview
+is built as a stream that stops at its 200th unit. A text that holds neither `<mapper` nor
+`<sqlMap` gives its file node from its bytes, without being read further. The reference's quirks
+are kept and pinned by `mybatis-torture.xml` and `ibatis-torture.xml`: a `</select>` inside CDATA
+closes the statement; `data-id` is read as an id; a self-closing statement runs to the next
+closing tag of its verb and swallows what lies between; of two refids in one tag the last is read,
+and its value may run past the `>`; `a < b … >` is one tag to the preview; only the first root is
+read; a mapper without a namespace is read as an `sqlMap`; a namespace-less `sqlMap` splits a
+statement's id on its last dot; and a statement's node id hashes its offset in the text, so two
+statements of one name on one line (a `databaseId` pair) keep two nodes.
+
+Ten projects (MyBatis itself, mall, RuoYi, JeecgBoot, Mapper, iBatis 2, PageHelper, and three of
+ordinary XML: the Spring Framework, Maven and the Android architecture samples):
+
+- **Documents:** 5,191 XML files, all read by the kernel, none deferred; 0 differences from the
+  reference, 0 kernel failures.
+- **Graphs:** each project indexed with the kernel and with `CODEGRAPH_KERNEL=0` gives the same
+  graph as the build before this change; so do the error-tree repositories and the test fixtures.
+- **Damaged texts** (each file with one random edit, three copies, two seeds): 41,552 texts, 0
+  differences, 0 failures, 0 timeouts, none deferred.
+- **Scrambled texts** (5 to 95 of a file's own tokens, ten a file, two seeds): 114,268 texts, 0
+  differences, 0 failures, none deferred.
+- **Random texts** from a vocabulary of the format's pieces (tags, attributes, quotes, comments,
+  CDATA, characters outside the BMP), three seeds: 180,000 texts, 0 differences; 14 deferred
+  `preview-surrogate`. Hand-built texts (47 shapes, 940 texts): 0 differences, 40 deferred
+  `preview-surrogate`, the shapes built to cut a pair.
+- **Other formats through the MyBatis entry:** 11,411 files of the error-tree repositories and the
+  test fixtures, read as XML: 0 failures, 0 differences.
+- **Speed** (macOS, medians of 7, interleaved), the kernel against the reference, generated
+  mappers at 0.3, 1.2 and 3.9 MB: many statements with includes 8 / 25 / 96 ms against
+  15 / 43 / 137 ms; a comment around every other statement 8 / 21 / 91 ms against
+  14 / 43 / 129 ms; one statement holding the whole size of SQL 1 / 5 / 16 ms against
+  9 / 32 / 135 ms; ordinary XML with no mapper 0 / 0 / 1 ms against 10 / 36 / 94 ms. Statements
+  that never close, with includes and `<` that have no `>`, the shapes the reference rescans, at
+  0.02, 0.08 and 0.3 MB: 0 / 0 / 1 ms against 1 / 9 / 120 ms. The kernel is faster at every
+  size; from 1.2 to 3.9 MB its time grows a little faster than the size in the two shapes that
+  make tens of thousands of nodes (the reference's a little slower).
 
 ## A recipe for the next format
 

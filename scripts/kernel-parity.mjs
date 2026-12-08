@@ -187,11 +187,14 @@ const DOC_STRAY = new Map([
     '<cfsilent>', '</cfsilent>', '#m()#', '##', '#', '<!---', '--->', '<!--', '-->', '"', "'", 'component {',
     'interface {', 'function f() {', 'var v = w();', '}', '//', '/*', '*/', 'queryExecute("', '\ufeff',
   ]],
+  // MyBatis and iBatis mapper XML: every `.xml` file, a document of kind `mybatis`.
+  ['mybatis', ['<mapper namespace="a.B">', '<mapper>', '</mapper>', "<sqlMap namespace='A'>", '<sqlMap>', '</sqlMap>', '<select id="x"', "<insert id='y'", '<sql id="f">', '</select>', '</sql >', '<include refid="a.f"/>', '<statement id="A.s">', '<procedure', '<!--', '-->', '<![CDATA[', ']]>', 'resultType="T"', 'databaseId="d"', '>', '"', "'"]],
 ]);
 /** Document extensions and the file's language; the kind is the language's, a `.cfs` file's `cfml`. */
-const DOC_EXTS = new Map([['.svelte', 'svelte'], ['.vue', 'vue'], ['.astro', 'astro'], ['.cfc', 'cfml'], ['.cfm', 'cfml'], ['.cfs', 'cfscript']]);
-/** The document kind of a document file's language. */
-const docKind = (lang) => (lang === 'cfscript' ? 'cfml' : lang);
+const DOC_EXTS = new Map([['.svelte', 'svelte'], ['.vue', 'vue'], ['.astro', 'astro'], ['.cfc', 'cfml'], ['.cfm', 'cfml'], ['.cfs', 'cfscript'], ['.xml', 'xml']]);
+/** The kernel's document kind of a document file's language: a `.cfs` file's `cfml`, an `.xml` file's `mybatis`, any other language itself. */
+const DOC_KIND = new Map([['cfscript', 'cfml'], ['xml', 'mybatis']]);
+const docKind = (lang) => DOC_KIND.get(lang) ?? lang;
 /** `doc`: the format's delimiters (DOC_STRAY) for a document, or false. */
 function damageText(text, rand, doc = false) {
   const chars = Array.from(text);
@@ -386,6 +389,7 @@ function documentParts(lang, source, rel) {
     }
     return { cfscript: cfmlCalls.cfscript.calls - before.cfscript, cfquery: cfmlCalls.cfquery.calls - before.cfquery };
   }
+  if (docKind(lang) === 'mybatis') return {};
   const parts = { typescript: 0, tsx: 0, javascript: 0 };
   if (lang === 'vue') {
     for (const m of source.matchAll(new RegExp(SFC_SCRIPT_ELEMENT))) if (m.groups?.content !== undefined) parts[sfcScriptLanguage(m[1] ?? '', 'vue')]++;
