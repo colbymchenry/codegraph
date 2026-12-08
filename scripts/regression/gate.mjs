@@ -81,6 +81,24 @@ const ENGINE_TAG = 'v1.6.5';
  */
 const REAL_FILES = [
   {
+    project: 'real/urfave-cli-command-range',
+    why: '#3681: calls on a Go range over a method result',
+    url: 'https://raw.githubusercontent.com/urfave/cli/d5c06cb04479eeacbbb9378ea26261b6be516320/command.go',
+    sha256: '40f4664c94ddda0c5bc960e19c9f50af677b913c179887080e4c4c00e1d93e28',
+  },
+  {
+    project: 'real/echo-router-range',
+    why: '#3681: methods on locals copied from Go fields',
+    url: 'https://raw.githubusercontent.com/labstack/echo/59aacddc4a13904b8a80a76f1ec838c495b5feca/router_test.go',
+    sha256: '76ff8d7c8de63849e6a17829d595b9e7905ce2070538566e4b334984f0090e88',
+  },
+  {
+    project: 'real/echo-static-range',
+    why: '#3681: copied Go fields with external types',
+    url: 'https://raw.githubusercontent.com/labstack/echo/59aacddc4a13904b8a80a76f1ec838c495b5feca/middleware/static.go',
+    sha256: '566447bb97e4e3f6f3842db869bb2a9618a1a98d2fa7c444c865643069c41980',
+  },
+  {
     project: 'real/echarts-min',
     why: '#3501: minified bundles that hung the pass that links events to listeners',
     tarball: 'https://registry.npmjs.org/echarts/-/echarts-4.0.4.tgz',

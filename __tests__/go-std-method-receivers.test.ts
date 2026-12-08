@@ -307,11 +307,8 @@ describe('Go standard method names on a receiver nothing types', () => {
     expect(calls(fn)).toEqual([target]);
   });
 
-  it.each([
-    // `for _, id := range ids`
-    ['idsText', 'types/id.go::ID::String instance-method@0.65'],
-  ])('still guesses for %s through a receiver named after the owner type', (fn, target) => {
-    expect(calls(fn)).toEqual([target]);
+  it('links a range value through its slice element type', () => {
+    expect(calls('idsText')).toEqual(['types/id.go::ID::String instance-method@0.9']);
   });
 
   // `urlsMap := types.NewURLsMap()`: the type the package's function returns.

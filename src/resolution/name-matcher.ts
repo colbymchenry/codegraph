@@ -26691,7 +26691,8 @@ export function inferLocalReceiverType(
     // returns it (`*os.File`, `http.RoundTripper`, a `reflect.Value`): a
     // guess by the method's name took a namesake's (#1954).
     //
-    // A call whose result can't be read leaves the local untyped. The
+    // A call, range value, or field selector whose type can't be read leaves
+    // the local untyped. The
     // patterns below read a literal's type, a `var`'s or a parameter's, never
     // what a call returns, so what they find for the name is another
     // declaration of it: for `_, r := split(x)`, the `r *Route` of the
@@ -26709,7 +26710,7 @@ export function inferLocalReceiverType(
         return named.slice(named.indexOf('.') + 1);
       }
       const index = local.value ? goScopeIndex(ref.filePath, context) : null;
-      if (!local.value || !index || !goValueIsCall(local, index)) {
+      if (!local.value || !index || !goValueCanTypeLocal(local, index)) {
         if (assigned) return null;
         break;
       }
@@ -26719,6 +26720,18 @@ export function inferLocalReceiverType(
         if (!named) {
           decl.valued = null;
           return null;
+        }
+        // An external field has no project method today. If its declaration
+        // changes to a project type, retry this failed call under the owning
+        // type's name even though the local's own file has not changed.
+        const qualifier = /^([A-Za-z_]\w*)\./.exec(named)?.[1];
+        if (qualifier && valued && isGoOutsidePackage(qualifier, valued.file, context) && local.value.n === 1) {
+          const end = local.kind === 'header' ? goHeaderValueEnd(index.code, local.value.at) : goStatementEnd(index.code, local.value.at);
+          const value = index.code.slice(local.value.at, end).trim();
+          const receiver = /^([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)\s*\.\s*[A-Za-z_]\w*$/.exec(value)?.[1];
+          const owner = receiver && goExprType(receiver, local.at, ref.filePath, index, context, 0);
+          const ownerName = owner && goNamedType(owner.text);
+          if (ownerName) ref.nameTail = ownerName.slice(ownerName.lastIndexOf('.') + 1);
         }
         decl.valued = valued;
         decl.raw = named;
@@ -29862,6 +29875,11 @@ function matchMethodCallOn(
     // So does a local a call gives a value of such a type (`c, _ := net.Dial(…)`).
     if (decl.valued === null) return null;
     const goDeclared = decl.declared;
+    // A field or helper in another file can type a Go local. A later sync of
+    // that file must re-open the edge even when the called method is unchanged.
+    if (ref.language === 'go' && decl.valued?.file && decl.valued.file !== ref.filePath) {
+      read.from = [...(read.from ?? []), decl.valued.file];
+    }
     // A Go standard method name says nothing of its receiver, so its
     // declaration decides: etcd's parameter `id types.ID` makes `id.String()`
     // `ID::String`, prometheus's `iter chunks.Iterator` makes `iter.Err()`
@@ -32829,20 +32847,19 @@ function goMethodOnElement(t: GoTypeText, ref: UnresolvedRef, context: Resolutio
 }
 
 /**
- * Whether the value a Go declaration gives its name is a call or a
- * conversion: `f(…)`, `pkg.F(…)`, `x.M(…)`, `T(x)`, `a.b().C(…)`, alone or
- * as this name's place among several values (`a, b := f(), g()`), a chain
- * from a builtin's call too (`new(T).M()`). Not a `range` clause, a
- * builtin's `make`/`new`/`append` that is the whole value, an assertion
- * (goAssertedLocalType reads those) or a type switch's guard.
+ * Whether the value a Go declaration gives its name can supply its type:
+ * a call or conversion, the second binding of a range, or a field selector.
+ * A builtin's `make`/`new`/`append` that is the whole value, an assertion
+ * (goAssertedLocalType reads those), and a type switch's guard take other paths.
  */
-function goValueIsCall(local: GoDecl, index: GoScopeIndex): boolean {
+function goValueCanTypeLocal(local: GoDecl, index: GoScopeIndex): boolean {
   const { at, k, n } = local.value!;
   const code = index.code;
   const rhs = code.slice(at, local.kind === 'header' ? goHeaderValueEnd(code, at) : goStatementEnd(code, at));
-  if (/^\s*range\b/.test(rhs)) return false;
+  if (/^\s*range\b/.test(rhs)) return k === 1 && n === 2;
   const values = goSplitTopLevel(rhs, ',');
   const value = values.length === n ? values[k]! : rhs;
+  if (values.length === n && /^\s*[A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)+\s*$/.test(value)) return true;
   // A type switch's guard (`switch v := x.(type)`) has each case's type, and
   // an assertion (`v := x.(T)`) is goAssertedLocalType's to read.
   if (/\.\s*\([^()]*(?:\([^()]*\)[^()]*)*\)\s*$/.test(value)) return false;
