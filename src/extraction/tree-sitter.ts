@@ -11051,9 +11051,11 @@ export function extractFromSource(
     // the reference and the fallback when the kernel defers.
     result = tryKernelExtract(filePath, source, 'astro') ?? new AstroExtractor(filePath, source).extract();
   } else if (detectedLanguage === 'liquid') {
-    // Use custom extractor for Liquid
-    const extractor = new LiquidExtractor(filePath, source);
-    result = extractor.extract();
+    // A Liquid template or a Shopify theme's JSON file: read whole by the
+    // native kernel where it routes (a document, kernel/index.ts), and by the
+    // LiquidExtractor otherwise, the reference and the fallback when the
+    // kernel defers.
+    result = tryKernelExtract(filePath, source, 'liquid') ?? new LiquidExtractor(filePath, source).extract();
   } else if (detectedLanguage === 'razor') {
     // Use custom extractor for ASP.NET Razor (.cshtml) / Blazor (.razor) markup
     const extractor = new RazorExtractor(filePath, source);

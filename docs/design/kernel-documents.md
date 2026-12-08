@@ -17,8 +17,12 @@ cannot be sure to read that way it defers, and the reference reads it.
 A document has a **kind** and a **language**, and they are two things.
 
 - The **kind** names the extractor the kernel runs: `svelte` is `svelte-extractor.ts`.
+  `liquid` is `liquid-extractor.ts`.
 - The **language** is the tag the file is indexed under, the one `detectLanguage` gives it and the
   one decode stamps on every node and reference the result carries.
+
+For Liquid both are `liquid`, a Shopify theme's JSON template or section group included
+(`detectLanguage` gives such a `.json` file to Liquid).
 
 For Svelte both are `svelte`. They part elsewhere: a Delphi form is kind `dfm` in a `pascal` file,
 a `.cfs` file would be kind `cfml` in a `cfscript` file, an Objective-C++ file kind `objcpp` in an
@@ -101,6 +105,9 @@ counted by the parity sweep (`scripts/kernel-parity.mjs`, documents mode) and pi
 | `tag-depth` | CFML: the tag walk passed 1,000 levels of nested tags. The reference recurses on the JavaScript stack and overflowed it at 6,000 nested `<div>` and between 8,000 and 10,000 nested `<cfif>` on the main thread; the walk defers well before. |
 | `tag-range` | CFML: a line below 1 or a column below 0, which the reference's arithmetic could give and the walk's positions do not. No text is known to reach it. |
 | `preview-surrogate` | MyBatis: a statement's docstring, the first 200 UTF-16 units of its SQL, cuts a character outside the BMP in half. The reference keeps the half; a Rust string cannot hold it. |
+| `json-depth` | Liquid: a theme JSON file, or a `{% schema %}` body, nested more than 256 containers deep. The reference's JSON reader for theme files (`jsonc-parser`'s `parseTree`) recurses and runs out of stack a few thousand deep; the kernel's readers recurse too, so they stop well before. |
+| `schema-name` | Liquid: the value a `{% schema %}`'s name is read from is not a string (`{"name": {"en": 5}}`, `{"name": [true]}`), or a number was consulted on the way to it (`{"en": 0, "fr": "F"}`). The reference would put that value in a node's name as it is, or decide by a number's truthiness; the kernel does neither. |
+| `lone-surrogate` | Liquid: a section type, a schema name or a snippet or section name the result would hold has half of a surrogate pair (`"\ud800"`), which the wire's UTF-8 strings cannot carry, or U+FFFD, which half of a pair written in the text itself becomes on its way into the kernel (so the kernel cannot tell which the reference holds). |
 
 On the Svelte projects below, 75 of 6,963 documents deferred, all of them `part-preparse`:
 69 for `mayHoldJsx` (a JavaScript script holding `</` or `/>`, usually in a string) and 6 for
@@ -406,6 +413,67 @@ ordinary XML: the Spring Framework, Maven and the Android architecture samples):
   0.02, 0.08 and 0.3 MB: 0 / 0 / 1 ms against 1 / 9 / 120 ms. The kernel is faster at every
   size; from 1.2 to 3.9 MB its time grows a little faster than the size in the two shapes that
   make tens of thousands of nodes (the reference's a little slower).
+
+## Liquid results
+
+A Liquid template (`.liquid`) and a Shopify theme's JSON template or section group (a `.json`
+file under `templates/` or `sections/` of a theme, which `detectLanguage` gives to Liquid) are kind
+`liquid` in a `liquid` file, read by `doc/liquid.rs` as `liquid-extractor.ts` reads them. Liquid
+embeds no code the engine parses, so a Liquid document has no parts and loads no grammar:
+`DOCUMENT_KINDS` maps `liquid → liquid`, `DOCUMENT_PART_GRAMMARS` gives it none, and `liquid` is in
+`DEFAULT_ROUTED`.
+
+- **What is ported.** The tag pattern the reference runs over the text (a lazy body to the first
+  `%}`, one unit earlier after a `-`), the `{% comment %}` and `{% raw %}` regions it skips, the
+  braced and `{% liquid %}` spellings of each tag (a body split on `\n`, a `comment` or `raw` line
+  silencing the lines after it), the four argument patterns (a capture's lookahead and lazy bare
+  name included), the `{% schema %}` search with its `lastIndex` moves, the line table, and the
+  allocator's `:<column>` ids. A theme file is read by a port of `jsonc-parser`'s scanner and
+  `parseTree` (comments and trailing commas allowed, any error links nothing, the first of a key
+  written twice), a schema's name by a port of `JSON.parse` (strict, the last of a key written twice
+  at the first one's place, array-index keys first in `Object.values`).
+- **Quirks kept.** The file node's id is a hash like any node's; references carry neither a file
+  path nor a language; a `.json` path is a theme file only in lower case; a tag written over lines
+  keeps its first line and an end column one match past its start; a schema whose name is a
+  translation object takes `en`, or the first value, or `schema`; a schema inside a region moves
+  the search past the region's end.
+- **Speed by construction.** The reference rescans to the end of the text for each `{%` with no
+  `%}` after it and for each `{% schema %}` with no `{% endschema %}` (quadratic); the port finds
+  each in a sorted list of positions, so no scan has a budget.
+
+Fourteen projects (Dawn, the skeleton, reference, Tailwind starter, Hydrogen, Bootshop, Sunrise and
+Tradewind themes, Shopify's theme tools and theme check, the Liquid gem's own templates, and the
+Jekyll themes Type-on-Strap, minima and Minimal Mistakes, whose pages were also read as `.liquid`
+files):
+
+- **Documents:** 1,013 (913 templates, 100 theme JSON files), all read by the kernel; 0
+  differences from the reference, 0 deferred, 0 kernel failures.
+- **Graphs:** each project indexed with the kernel and with `CODEGRAPH_KERNEL=0` gives the same
+  graph as the build before this change (15 of 15, both parsers); so do the 26 projects of other
+  languages and the test fixtures, and a sweep of every language routed and a Svelte sweep count
+  the same as before.
+- **Damaged texts** (each document with one random edit, 22 copies, two seeds): 46,598 texts, 0
+  differences, 0 failures, 0 deferred.
+- **Scrambled texts** (a document's own tokens and Liquid's delimiters, 108 copies, two seeds):
+  220,834 texts, 0 differences, 0 failures, 0 deferred.
+- **Random texts:** 180,000 templates from a vocabulary of Liquid's pieces and 60,000 theme files
+  from JSON's, 0 differences; 60,000 texts built to be mostly valid (theme files with comments,
+  trailing commas, escapes and keys written twice; schemas with every shape of name), 0
+  differences, 5,683 deferred (3,576 `lone-surrogate`, 2,107 `schema-name`); and 234 texts written
+  by hand for each doubt met while porting, 0 differences, 5 deferred (`lone-surrogate`).
+- **Other files through the Liquid entry:** 20,778 files of the projects of other languages, two
+  Svelte projects and the test fixtures, each read as a template and as a theme file: 0 failures,
+  0 differences, none deferred.
+- **No reference failure is a kernel one:** megabytes in one tag, one `{% liquid %}` body, one
+  schema, one comment, one name or one JSON string, read the same and without an error by both.
+- **Speed** (macOS, medians of 7, interleaved), generated files at 0.3, 1.2 and 3.9 MB, the kernel
+  against the reference: very many tags and one schema 12 / 40 / 122 ms against 12 / 91 / 723 ms;
+  one `{% liquid %}` body of tens of thousands of lines 10 / 43 / 141 ms against 13 / 45 / 164 ms;
+  very many assigns and captures on one line 14 / 59 / 201 ms against 14 / 55 / 194 ms; a theme
+  file of thousands of sections 1 / 5 / 20 ms against 15 / 23 / 75 ms. The kernel grows with the
+  file's size in every shape. The reference's quadratic shapes (medians of 3, at 0.03, 0.1 and
+  0.3 MB): `{%` with no `%}` after it 0 / 0 / 1 ms against 120 / 1,185 / 11,700 ms, `{% schema %}`
+  with no end 0 / 0 / 1 ms against 8 / 63 / 550 ms.
 
 ## A recipe for the next format
 

@@ -47,6 +47,8 @@
  * lists none, and every template file stays with the TypeScript extractor.
  * A MyBatis or iBatis mapper is kind `mybatis` in an `xml` file: every XML
  * file is one, and one that holds no mapper gives its file node alone.
+ * A Liquid template (and a Shopify theme's JSON file, `liquid` by
+ * detectLanguage) is kind `liquid` in a `liquid` file, and has no parts.
  */
 
 import * as path from 'path';
@@ -416,6 +418,14 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // 200-unit docstring would cut a character outside the BMP in half defers
   // and the TypeScript extractor reads it.
   'xml',
+  // Liquid (2026-12-08): a template and a Shopify theme's JSON template or
+  // section group, read whole by the kernel at parity in emission order with
+  // the TypeScript extractor on real themes, damaged, scrambled and random
+  // texts. It has no parts. A file the kernel cannot be sure of (JSON nested
+  // deeper than its readers go, a schema name that is no string, a name or a
+  // section type written with half of a surrogate pair) defers and the
+  // TypeScript extractor reads it.
+  'liquid',
 ]);
 
 /**
@@ -434,6 +444,7 @@ const DOCUMENT_KINDS: Partial<Record<Language, string>> = {
   // extractFromSource (tryKernelExtract's `documentKind`), as its part is not.
   cfml: 'cfml',
   xml: 'mybatis',
+  liquid: 'liquid',
 };
 
 /** The document kind the kernel reads `filePath` of `language` as, or undefined for a language's file. */
@@ -455,6 +466,7 @@ const DOCUMENT_PART_GRAMMARS: Record<string, readonly Language[]> = {
   // `cfml grammar not loaded` for a tag-based file.
   cfml: ['cfml', 'cfscript', 'cfquery'],
   mybatis: [],
+  liquid: [],
 };
 
 /** Whether the kernel reads documents of `kind` now: in the binary, and the reference's grammars for its parts loaded. */

@@ -69,6 +69,9 @@
  * tags and the script, query and comment delimiters, its parts the cfscript
  * and cfquery texts the reference reads in a document the kernel read
  * (counted by a third extraction with the parts alone routed).
+ * Liquid's documents are its `.liquid` templates and a Shopify theme's JSON
+ * templates and section groups (`templates/` or `sections/` `*.json`, when
+ * isShopifyLiquidJson finds the theme under the argument); they have no parts.
  *
  * Every sweep also reports: files compared whose tree (the reference's) has an
  * error, files deferred by reason (the kernel's text after `defer:`), parse
@@ -189,12 +192,17 @@ const DOC_STRAY = new Map([
   ]],
   // MyBatis and iBatis mapper XML: every `.xml` file, a document of kind `mybatis`.
   ['mybatis', ['<mapper namespace="a.B">', '<mapper>', '</mapper>', "<sqlMap namespace='A'>", '<sqlMap>', '</sqlMap>', '<select id="x"', "<insert id='y'", '<sql id="f">', '</select>', '</sql >', '<include refid="a.f"/>', '<statement id="A.s">', '<procedure', '<!--', '-->', '<![CDATA[', ']]>', 'resultType="T"', 'databaseId="d"', '>', '"', "'"]],
+  // Liquid's (a template's tags, and a Shopify theme JSON file's comments,
+  // trailing commas, schema names and section types).
+  ['liquid', ['{%', '%}', '{%-', '-%}', '{% liquid', '{% comment %}', '{% endcomment %}', '{% raw %}', '{% endraw %}', '{% schema %}', '{% endschema %}', "{% render 'a' %}", '{% include "b" %}', "{% section 'c' %}", "{% sections 'd' %}", '{% assign x = ', '{% capture y %}', "{% capture 'z'-%}", '{{', '}}', '{"name": "n"}', '{"name": {"en": "n"}}', '/*', '*/', '//', '"sections": {', '"type": "t"', ',}', '"']],
 ]);
 /** Document extensions and the file's language; the kind is the language's, a `.cfs` file's `cfml`. */
-const DOC_EXTS = new Map([['.svelte', 'svelte'], ['.vue', 'vue'], ['.astro', 'astro'], ['.cfc', 'cfml'], ['.cfm', 'cfml'], ['.cfs', 'cfscript'], ['.xml', 'xml']]);
+const DOC_EXTS = new Map([['.svelte', 'svelte'], ['.vue', 'vue'], ['.astro', 'astro'], ['.cfc', 'cfml'], ['.cfm', 'cfml'], ['.cfs', 'cfscript'], ['.xml', 'xml'], ['.liquid', 'liquid']]);
 /** The kernel's document kind of a document file's language: a `.cfs` file's `cfml`, an `.xml` file's `mybatis`, any other language itself. */
 const DOC_KIND = new Map([['cfscript', 'cfml'], ['xml', 'mybatis']]);
 const docKind = (lang) => DOC_KIND.get(lang) ?? lang;
+/** A Shopify theme's JSON template or section group, a Liquid document when it is in a theme (isShopifyLiquidJson). */
+const THEME_JSON = /(^|[\\/])(templates|sections)[\\/].+\.json$/i;
 /** `doc`: the format's delimiters (DOC_STRAY) for a document, or false. */
 function damageText(text, rand, doc = false) {
   const chars = Array.from(text);
@@ -330,6 +338,10 @@ function collect(p, out, root) {
     if (!langFilter || langFilter.has(lang) || (CFML_FAMILY.has(lang) && [...CFML_FAMILY].some((l) => langFilter.has(l)))) {
       out.push({ file: p, lang, root: root ?? path.dirname(p) });
     }
+  } else if (THEME_JSON.test(p) && (!langFilter || langFilter.has('liquid'))) {
+    // Liquid only inside a Shopify theme, decided in the run loop as the
+    // indexer decides it (isShopifyLiquidJson, from the argument's root).
+    out.push({ file: p, lang: 'liquid-json', root: root ?? path.dirname(p) });
   } else if (EXTS.has(path.extname(p).toLowerCase())) {
     // Lowercased to match the real indexer's routing (detectLanguage
     // lowercases the extension — `.R` is the dominant real-world casing).
@@ -359,7 +371,7 @@ if (files.length === 0) {
 // As file:// URLs: import() rejects a bare `C:\...` path on Windows
 // (ERR_UNSUPPORTED_ESM_URL_SCHEME).
 const { extractFromSource } = await import(pathToFileURL(dist('extraction/tree-sitter.js')).href);
-const { initGrammars, loadGrammarsForLanguages, detectLanguage, getParser } = await import(pathToFileURL(dist('extraction/grammars.js')).href);
+const { initGrammars, loadGrammarsForLanguages, detectLanguage, getParser, isShopifyLiquidJson } = await import(pathToFileURL(dist('extraction/grammars.js')).href);
 const kernel = await import(pathToFileURL(dist('extraction/kernel/index.js')).href);
 const { EXTRACTORS } = await import(pathToFileURL(dist('extraction/languages/index.js')).href);
 const { appendCppMacroMethods } = await import(pathToFileURL(dist('extraction/languages/cpp-macro-methods.js')).href);
@@ -390,6 +402,7 @@ function documentParts(lang, source, rel) {
     return { cfscript: cfmlCalls.cfscript.calls - before.cfscript, cfquery: cfmlCalls.cfquery.calls - before.cfquery };
   }
   if (docKind(lang) === 'mybatis') return {};
+  if (docKind(lang) === 'liquid') return {};
   const parts = { typescript: 0, tsx: 0, javascript: 0 };
   if (lang === 'vue') {
     for (const m of source.matchAll(new RegExp(SFC_SCRIPT_ELEMENT))) if (m.groups?.content !== undefined) parts[sfcScriptLanguage(m[1] ?? '', 'vue')]++;
@@ -599,7 +612,10 @@ const compared = { clean: 0, errorTree: 0, errorTreeDiffs: 0, engine: 0, documen
 const deferReasons = new Map();
 let wasmTimeouts = 0;
 
-for (const { file, lang: extLang, root } of files) {
+for (const { file, lang: fileLang, root } of files) {
+  // A theme JSON file is Liquid only in a theme (isShopifyLiquidJson).
+  if (fileLang === 'liquid-json' && !isShopifyLiquidJson(path.relative(root, file).split(path.sep).join('/'), root)) continue;
+  const extLang = fileLang === 'liquid-json' ? 'liquid' : fileLang;
   const written = fs.readFileSync(file, 'utf8');
   const rel = path.relative(ROOT, file);
   // --damage / --scramble: the file as written, then its damaged copies, then
@@ -608,8 +624,8 @@ for (const { file, lang: extLang, root } of files) {
   const seedPath = path.relative(root, file).split(path.sep).join('/');
   const rand = damage > 0 ? generatorFor(seedPath) : null;
   const srand = scramble > 0 ? generatorFor(`scramble:${seedPath}`) : null;
-  const isDoc = DOC_EXTS.has(path.extname(file).toLowerCase());
-  const docStray = isDoc && DOC_STRAY.get(docKind(DOC_EXTS.get(path.extname(file).toLowerCase())));
+  const isDoc = DOC_EXTS.has(path.extname(file).toLowerCase()) || fileLang === 'liquid-json';
+  const docStray = isDoc && DOC_STRAY.get(docKind(extLang));
   const tokens = scramble > 0 ? tokensOf(written, docStray) : null;
   for (let variant = 0; variant <= damage + scramble; variant++) {
   const source = variant === 0 ? written : variant <= damage ? damageText(written, rand, docStray) : scrambleText(tokens, srand);

@@ -42,6 +42,7 @@ import { vueTemplateCalls } from '../src/extraction/vue-template-calls';
 import { AstroExtractor } from '../src/extraction/astro-extractor';
 import { CfmlExtractor, isBareScriptCfml } from '../src/extraction/cfml-extractor';
 import { MyBatisExtractor } from '../src/extraction/mybatis-extractor';
+import { LiquidExtractor } from '../src/extraction/liquid-extractor';
 import {
   sfcMarkupElements,
   sfcElementLineRanges,
@@ -596,7 +597,7 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Svelte', () => {
   describe('the entry', () => {
     it('takes a kind and a language: the contract lists kinds, and a kind it does not read is an error, not a deferral', () => {
       const info = kernel.contractInfo();
-      expect(info.documents).toEqual(['svelte', 'vue', 'astro', 'cfml', 'mybatis']);
+      expect(info.documents).toEqual(['svelte', 'vue', 'astro', 'cfml', 'mybatis', 'liquid']);
       expect(info.refLanguages).toEqual([...REF_LANGUAGE_IDS]);
       expect(() => kernel.extractDocument!('a.dfm', 'object A: TA end', 'dfm', 'pascal', BUDGET_MS)).toThrow(/reads no document of kind dfm in a pascal file/);
       expect(() => kernel.extractDocument!('a.svelte', '<p/>', 'svelte', 'vue', BUDGET_MS)).toThrow(/reads no document/);
@@ -2086,6 +2087,388 @@ describe.skipIf(!kernelBuilt)('kernel document parity: MyBatis', () => {
       expect(() => kernel.extractDocument!('a.xml', '<p/>', 'svelte', 'xml', BUDGET_MS)).toThrow(/reads no document/);
       // `extractFile` reads no document: no walker handles XML.
       expect(() => kernel.extractFile('a.xml', '<p/>', 'xml', BUDGET_MS)).toThrow(/language: xml/);
+    });
+  });
+});
+
+/**
+ * Liquid: a template, or a Shopify theme's JSON template or section group (a
+ * path ending in `.json`), read whole by the kernel (codegraph-kernel/src/doc/
+ * liquid.rs) as liquid-extractor.ts reads it. It has no parts. Each text is
+ * read as written, with CRLF line ends and with a byte order mark.
+ */
+const LIQUID_INLINE: Array<[string, string]> = [
+  ['empty file', ''],
+  ['one newline', '\n'],
+  ['markup alone', '<p>{{ product.title }}</p>\n{{ "x" | t }}\n'],
+  ['snippets, both quotes and trims', "{% render 'a' %}{%- include \"b\" -%}\n{%render'c'%}{% render \"d' %}\n"],
+  ['a quote that never closes, an empty name', "{% render 'a %}{% render '' %}{% render \"\" %}{% render 'ok' %}\n"],
+  ['names that are not the tag', "{% renders 'a' %}{% render_x 'b' %}{% sectionx 'c' %}{% section-s 'd' %}{% sections'e' %}\n"],
+  ['sections and section groups', "{% section 'header' %}\n{% sections 'header-group' %}{%- section \"footer\" -%}\n"],
+  ['a tag over lines', "{% render\n  'split'\n  , a: 1 %}\n{%\n assign\n x\n =\n 1\n%}\n"],
+  ['the same name on one line', "{% render 'a' %}{% render 'a' %}{% include 'a' %}\n{% assign v = 1 %}{% capture v %}{% endcapture %}{% assign v = 2 %}\n"],
+  ['comment and raw regions', "{% comment %}{% render 'a' %}{% endcomment %}{% render 'b' %}{% raw %}{% render 'c' %}{% endraw %}{% render 'd' %}\n"],
+  ['a comment that never closes', "{% render 'a' %}{% comment %}{% render 'b' %}{% assign x = 1 %}\n{% schema %}{\"name\": \"S\"}{% endschema %}\n"],
+  ['a raw region that never closes', "{% raw %}{% render 'a' %}\n{% schema %}{\"name\": \"S\"}{% endschema %}"],
+  ['an end without a start, nested comments', "{% endcomment %}{% render 'a' %}{% comment %}{% comment %}{% endcomment %}{% render 'b' %}{% endcomment %}\n"],
+  ['an inline comment and a hash tag', "{% # render 'a' %}{%- # x -%}{%#render 'b'%}\n"],
+  ['tags with no name or no close', "{% %}{%%}{%- -%}{% 'x' %}{% render 'a' %}{% render 'b'\n"],
+  ['a closer after a dash', "{% render 'a' --%}{% render 'b'-%}{% assign c = 1-%}\n"],
+  ['JavaScript whitespace in tags', "{% render 'a'%}{%﻿assign　x = 1%}{%\u0085render 'b'%}\n"],
+  ['a liquid tag', "{% liquid\n  assign a = 1\n  render 'r', x: a\n\tinclude \"i\"\n  section 's'\n  sections 'g'\n  capture c\n  endcapture\n%}\n"],
+  ['comment and raw lines in a liquid tag', "{% liquid\n  comment\n  render 'no'\n  endcomment\n  render 'yes'\n  raw\n  assign no = 1\n  endraw\n  assign yes = 1\n  endraw\n  comment render 'x'\n  render 'still-suppressed'\n%}\n"],
+  ['a liquid tag on one line, and lines that are no tag', "{% liquid render 'one' %}\n{% liquid\n  echo 'render \"x\"'\n  # render 'y'\n  renderx 'z'\n  render\t\t'tabs'\n  render  'spaces'\n %}\n"],
+  ['a liquid tag in a silent region', "{% comment %}{% liquid\n render 'a'\n%}{% endcomment %}{% liquid\n render 'b'\n%}\n"],
+  ['assigns', "{% assign a = 1 %}{% assign b-c = 2 %}{% assign d.e = 3 %}{% assign  f  =  4 %}{% assign g- = 5 %}{% assign h -= 6 %}{% assign 9i = 7 %}{% assign -j = 8 %}\n"],
+  ['captures', "{% capture a %}{% capture 'b' %}{% capture \"c\" %}{% capture d-%}{% capture e-f-%}{% capture g.h %}{% capture 'i %}{% capture 'j\" %}{% capture k%}{% capture 'l'-%}\n"],
+  ['captures in a liquid tag, at the end of a line', "{% liquid\n  capture a\n  capture 'b'\n  capture c-\n  capture d.e\n%}\n"],
+  ['schema, a string name', '{% schema %}\n{"name": "Hero", "settings": []}\n{% endschema %}\n'],
+  ['schema, a translated name', '{%- schema -%}{"name": {"fr": "Héros", "en": "Hero"}}{%- endschema -%}\n{% schema %}{"name": {"fr": "Héros"}}{% endschema %}\n'],
+  ['schema, names that fall back', '{% schema %}{"name": ""}{% endschema %}{% schema %}{"name": 5}{% endschema %}{% schema %}{"name": true}{% endschema %}{% schema %}{"name": null}{% endschema %}{% schema %}{"title": "t"}{% endschema %}\n'],
+  ['schema, an object name read in Object.values order', '{% schema %}{"name": {"fr": "F", "2": "Two", "1": "One"}}{% endschema %}{% schema %}{"name": {"en": "", "fr": "F"}}{% endschema %}{% schema %}{"name": {}}{% endschema %}\n'],
+  ['schema, an array name', '{% schema %}{"name": ["First", "Second"]}{% endschema %}{% schema %}{"name": []}{% endschema %}\n'],
+  ['schema, a name written twice', '{% schema %}{"name": "a", "name": "b"}{% endschema %}\n'],
+  ['schema, not JSON', "{% schema %}{\"name\": \"a\",}{% endschema %}{% schema %}/* c */{\"name\": \"b\"}{% endschema %}{% schema %}{'name': 'c'}{% endschema %}{% schema %}{% endschema %}\n"],
+  ['schema, escapes', '{% schema %}{"name": "a\\u0041\\ud83d\\ude00\\n\\t\\"q\\"\\/"}{% endschema %}\n'],
+  ['schema, tags that are not its own', "{% schema -%}{\"name\": \"a\"}{% endschema %}{% schema - %}{\"name\": \"b\"}{% endschema %}{% schemas %}{\"name\": \"c\"}{% endschema %}{%schema%}{\"name\": \"d\"}{%endschema%}\n"],
+  ['schema without its end, and an end before it', '{% endschema %}{% schema %}{"name": "a"}\n'],
+  ['a schema inside a region, and one across its end', "{% comment %}{% schema %}{\"name\": \"in\"}{% endschema %}{% endcomment %}\n{% comment %}{% schema %}{% endcomment %}{\"name\": \"across\"}{% endschema %}{% schema %}{\"name\": \"after\"}{% endschema %}\n"],
+  ['non-BMP before tags', "𝒳𝒳 {% render 'a' %} 😀 {% assign b = 1 %}\n𝒳 {% schema %}{\"name\": \"𝒳\"}{% endschema %}\n"],
+  ['lone CR line ends', "{% render 'a' %}\r{% assign b = 1 %}\r{% liquid\r render 'c'\r%}"],
+  ['U+2028 in the markup', "a {% render 'a' %} b\n{% assign c = 1 %}"],
+  ['non-BMP on the last line', "{% render 'a' %}\n<p>𝒳𝒳</p>"],
+];
+
+/** Theme JSON texts: a path ending in `.json`. */
+const LIQUID_JSON_INLINE: Array<[string, string]> = [
+  ['empty', ''],
+  ['an empty object', '{}'],
+  ['the theme editor comment', '/*\n * IMPORTANT: auto-generated\n */\n{"sections": {"a": {"type": "main"}}, "order": ["a"]}\n'],
+  ['trailing commas and line comments', '{\n  // c\n  "sections": {\n    "a": {"type": "x",},\n  },\n}\n'],
+  ['each type once, in order, at its value', '{"sections": {"b": {"type": "two"}, "a": {"type": "one"}, "c": {"type": "two"}}}'],
+  ['keys written twice', '{"sections": {"a": {"type": "first", "type": "second"}}, "sections": {"b": {"type": "no"}}}'],
+  ['escapes and pairs', '{"sect\\u0069ons": {"a": {"type": "a\\/b\\u00e9\\ud83d\\ude00"}, "b": {"type": "tab\\tq\\""}}}'],
+  ['non-BMP before a value', '{"sections": {"𝒳": {"type": "𝒳"}}}\n'],
+  ['not an object', '["sections"]'],
+  ['sections not an object', '{"sections": [{"type": "a"}]}'],
+  ['types that are not strings', '{"sections": {"a": {"type": 1}, "b": {"type": null}, "c": "x", "d": {"type": {"x": "y"}}}}'],
+  ['an unterminated comment', '{"sections": {"a": {"type": "a"}}} /* open'],
+  ['an unterminated string', '{"sections": {"a": {"type": "a'],
+  ['a line break in a string', '{"sections": {"a": {"type": "a\nb"}}}'],
+  ['a control character in a string', '{"sections": {"a": {"type": "a\u0001"}}}'],
+  ['an invalid escape', '{"sections": {"a": {"type": "a\\q"}}}'],
+  ['an invalid unicode escape', '{"sections": {"a": {"type": "\\u12g4"}}}'],
+  ['an invalid number', '{"n": 1., "sections": {"a": {"type": "a"}}}'],
+  ['a missing colon', '{"sections" {"a": {"type": "a"}}}'],
+  ['a missing comma', '{"x": 1 "sections": {"a": {"type": "a"}}}'],
+  ['a leading comma', '{, "sections": {"a": {"type": "a"}}}'],
+  ['an unknown word', '{"sections": {"a": {"type": "a"}}, "x": undefined}'],
+  ['a second value', '{"sections": {"a": {"type": "a"}}} {}'],
+  ['a byte order mark', '﻿{"sections": {"a": {"type": "a"}}}'],
+  ['single quotes', "{'sections': {'a': {'type': 'a'}}}"],
+  ['a lone CR between tokens', '{\r"sections":\r{"a":\r{"type":\r"a"}}}'],
+];
+
+describe.skipIf(!kernelBuilt)('kernel document parity: Liquid', () => {
+  let kernel: KernelModule;
+
+  beforeAll(async () => {
+    await initGrammars();
+  });
+
+  beforeEach(() => {
+    savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+    delete process.env.CODEGRAPH_KERNEL;
+    delete process.env.CODEGRAPH_KERNEL_LANGS;
+    resetKernelForTests();
+    kernel = getKernel()!;
+  });
+
+  afterEach(() => {
+    for (const k of ENV_KEYS) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+    resetKernelForTests();
+  });
+
+  /** The kernel reads `source` (no deferral) and its result is the reference's, alone and through extractFromSource. */
+  function assertParity(filePath: string, source: string): ExtractionResult {
+    expect(() => kernel.extractDocument!(filePath, source, 'liquid', 'liquid', BUDGET_MS), `${filePath}: kernel read`).not.toThrow();
+    const viaKernel = tryKernelExtract(filePath, source, 'liquid');
+    expect(viaKernel, `kernel extraction failed for ${filePath}`).not.toBeNull();
+    const reference = new LiquidExtractor(filePath, source).extract();
+    expectSame(filePath, viaKernel!, reference);
+
+    const routed = extractFromSource(filePath, source, 'liquid');
+    process.env.CODEGRAPH_KERNEL = '0';
+    const unrouted = extractFromSource(filePath, source, 'liquid');
+    delete process.env.CODEGRAPH_KERNEL;
+    expectSame(`${filePath} (extractFromSource)`, routed, unrouted);
+    return viaKernel!;
+  }
+
+  function deferral(filePath: string, source: string): string {
+    try {
+      kernel.extractDocument!(filePath, source, 'liquid', 'liquid', BUDGET_MS);
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
+    return '(read)';
+  }
+
+  function assertFallback(filePath: string, source: string): ExtractionResult {
+    expect(tryKernelExtract(filePath, source, 'liquid'), `${filePath} defers`).toBeNull();
+    const routed = extractFromSource(filePath, source, 'liquid');
+    const reference = new LiquidExtractor(filePath, source).extract();
+    expectSame(`${filePath} (fallback)`, routed, reference);
+    return reference;
+  }
+
+  describe('fixtures', () => {
+    for (const [name, filePath] of [
+      ['torture.liquid', 'sections/torture.liquid'],
+      ['torture-theme.json', 'templates/product.torture.json'],
+    ] as const) {
+      it(`${name}: every branch, as written, CRLF and BOM`, () => {
+        const text = lf(fixture(name));
+        const result = assertParity(filePath, text);
+        assertParity(filePath.replace('torture', 'crlf'), crlf(text));
+        assertParity(filePath.replace('torture', 'bom'), '﻿' + text);
+        expect(result.nodes.length + result.unresolvedReferences.length).toBeGreaterThan(5);
+      });
+    }
+
+    it('torture.liquid: the quirks the reference has, pinned on the kernel', () => {
+      const filePath = 'sections/torture.liquid';
+      const text = lf(fixture('torture.liquid'));
+      const result = assertParity(filePath, text);
+      const lineOf = (needle: string): number => text.split('\n').findIndex((l) => l.includes(needle)) + 1;
+      // The file node: a hashed id, the last `/` segment, no isExported, the last line's length.
+      const file = result.nodes[0]!;
+      expect(file.kind).toBe('file');
+      expect(file.id).not.toBe(`file:${filePath}`);
+      expect(file.id).toMatch(/^file:[0-9a-f]{32}$/);
+      expect(file.name).toBe('torture.liquid');
+      expect(file.isExported).toBeUndefined();
+      // References carry neither a file path nor a language.
+      for (const r of result.unresolvedReferences) {
+        expect(r.filePath).toBeUndefined();
+        expect(r.language).toBeUndefined();
+      }
+      const refs = result.unresolvedReferences.map((r) => r.referenceName);
+      expect(refs).toContain('snippets/card.liquid');
+      expect(refs).toContain('snippets/mixed.liquid');
+      expect(refs).toContain('sections/footer-group.json');
+      expect(refs).toContain('snippets/line-card.liquid');
+      expect(refs).toContain('snippets/one-line.liquid');
+      // A tag written in a schema's JSON string is read: the schema is no silent region.
+      expect(refs).toContain('snippets/in-schema.liquid');
+      for (const hidden of ['not-a-snippet', 'raw-example', 'suppressed', 'raw-suppressed', 'inline-hash-comment', 'not-at-start', 'no']) {
+        expect(refs, hidden).not.toContain(`snippets/${hidden}.liquid`);
+      }
+      // A tag split over lines keeps its first line, and an end column one full match past its start.
+      const split = result.nodes.find((n) => n.kind === 'import' && n.name === 'split-line')!;
+      expect(split.startLine).toBe(lineOf("'split-line'") - 1);
+      expect(split.endLine).toBe(split.startLine);
+      expect(split.signature).toBe("{% render\n     'split-line'");
+      expect(split.endColumn - split.startColumn).toBe(split.signature!.length);
+      // The second `card` on its line gets the column suffix.
+      const cards = result.nodes.filter((n) => n.kind === 'import' && n.name === 'card');
+      expect(cards).toHaveLength(2);
+      expect(cards[1]!.id).toBe(`${cards[0]!.id}:${cards[1]!.startColumn}`);
+      // Schema names: the `en` of a translation object, a second schema, and the default.
+      expect(result.nodes.filter((n) => n.kind === 'constant').map((n) => n.name)).toEqual(['Hero', 'Second', 'schema']);
+      // Variables: assigns, then captures.
+      const variables = result.nodes.filter((n) => n.kind === 'variable').map((n) => n.name);
+      expect(variables.slice(0, 2)).toEqual(['title-text', 'spaced']);
+      expect(variables).toContain('trimmed');
+      expect(variables).toContain('a-b');
+      expect(variables).not.toContain('hidden');
+      expect(variables).not.toContain('suppressed_var');
+      // A column counts UTF-16 units: two units for each 𝒳.
+      const astral = result.nodes.find((n) => n.kind === 'import' && n.name === 'after-astral')!;
+      expect(astral.startColumn).toBe(text.split('\n')[lineOf('after-astral') - 1]!.indexOf('{%'));
+    });
+
+    it('torture-theme.json: each type once, at its value, the first of a key written twice', () => {
+      const filePath = 'templates/product.torture.json';
+      const text = lf(fixture('torture-theme.json'));
+      const result = assertParity(filePath, text);
+      expect(result.nodes).toHaveLength(1);
+      expect(result.edges).toHaveLength(0);
+      expect(result.unresolvedReferences.map((r) => r.referenceName)).toEqual([
+        'sections/main-product.liquid',
+        'sections/related-products.liquid',
+        'sections/escaped/name.liquid',
+        'sections/𝒳-section.liquid',
+        'sections/first.liquid',
+        'sections/last.liquid',
+      ]);
+      const main = result.unresolvedReferences[0]!;
+      const line = text.split('\n')[main.line - 1]!;
+      expect(line.slice(main.column)).toMatch(/^"main-product"/);
+    });
+  });
+
+  describe('inline texts', () => {
+    for (const [label, text] of LIQUID_INLINE) {
+      it(label, () => {
+        assertParity('sections/inline.liquid', text);
+        assertParity('sections/inline-crlf.liquid', crlf(text));
+        assertParity('sections/inline-bom.liquid', '﻿' + text);
+      });
+    }
+
+    for (const [label, text] of LIQUID_JSON_INLINE) {
+      it(`theme JSON: ${label}`, () => {
+        assertParity('templates/inline.json', text);
+        assertParity('sections/inline-crlf.json', crlf(text));
+        assertParity('templates/inline-bom.json', '﻿' + text);
+      });
+    }
+
+    it('paths: `.json` decides by case, and the file is named by its last `/` segment', () => {
+      const template = "{% render 'a' %}{% assign b = 1 %}\n";
+      const json = '{"sections": {"a": {"type": "main"}}}';
+      for (const p of ['templates/index.json', 'templates/index.JSON', 'a.json.liquid', 'sections\\win.json', 'sections\\win.liquid', 'noext', 'dir/', '', 'UPPER.LIQUID']) {
+        assertParity(p, template);
+        assertParity(p, json);
+      }
+      expect(tryKernelExtract('templates/index.JSON', json, 'liquid')!.unresolvedReferences).toEqual([]);
+      expect(tryKernelExtract('templates/index.json', json, 'liquid')!.unresolvedReferences.map((r) => r.referenceName)).toEqual(['sections/main.liquid']);
+      expect(tryKernelExtract('dir/', template, 'liquid')!.nodes[0]!.name).toBe('dir/');
+      expect(tryKernelExtract('a\\b.liquid', template, 'liquid')!.nodes[0]!.name).toBe('a\\b.liquid');
+    });
+  });
+
+  describe('deferral classes', () => {
+    it('json-depth: a theme file or a schema nested past the kernel readers', () => {
+      const deepTheme = `{"sections": {"a": {"type": "t"}}, "x": ${'['.repeat(300)}${']'.repeat(300)}}`;
+      expect(deferral('templates/deep.json', deepTheme)).toMatch(/^defer: json-depth: JSON nested more than 256 deep/);
+      assertFallback('templates/deep.json', deepTheme);
+      // Deep after an error: the reference's parser goes on reading after the property it skips.
+      const afterError = `{"x" 1, "b": ${'['.repeat(300)}`;
+      expect(deferral('templates/deep2.json', afterError)).toMatch(/^defer: json-depth:/);
+      assertFallback('templates/deep2.json', afterError);
+      // What an error skips is never nested into: read.
+      assertParity('templates/skipped.json', `{x ${'{"a":'.repeat(300)}`);
+      const deepSchema = `{% schema %}{"name": "n", "x": ${'['.repeat(300)}1${']'.repeat(300)}}{% endschema %}\n`;
+      expect(deferral('sections/deep.liquid', deepSchema)).toMatch(/^defer: json-depth:/);
+      assertFallback('sections/deep.liquid', deepSchema);
+      // Where the reference's recursion runs out of stack, its result is an error: the reason for the class.
+      const overflow = `${'['.repeat(200_000)}`;
+      expect(deferral('templates/overflow.json', overflow)).toMatch(/^defer: json-depth:/);
+      const reference = assertFallback('templates/overflow.json', overflow);
+      expect(reference.errors.map((e) => e.message)).toEqual(['Liquid extraction error: Maximum call stack size exceeded']);
+    });
+
+    it('schema-name: a name that is not a string, or read through a number', () => {
+      for (const [i, body] of ['{"name": {"en": 5}}', '{"name": {"en": {"a": "b"}}}', '{"name": {"fr": ["x"]}}', '{"name": [true]}', '{"name": {"en": 0, "fr": "F"}}'].entries()) {
+        const text = `{% schema %}${body}{% endschema %}\n`;
+        expect(deferral(`sections/n${i}.liquid`, text), body).toMatch(/^defer: schema-name:/);
+        assertFallback(`sections/n${i}.liquid`, text);
+      }
+    });
+
+    it('lone-surrogate: a section type or a schema name with half of a pair', () => {
+      const theme = '{"sections": {"a": {"type": "x\\ud800"}}}';
+      expect(deferral('templates/s.json', theme)).toMatch(/^defer: lone-surrogate:/);
+      assertFallback('templates/s.json', theme);
+      const schema = '{% schema %}{"name": "\\udc00x"}{% endschema %}\n';
+      expect(deferral('sections/s.liquid', schema)).toMatch(/^defer: lone-surrogate:/);
+      assertFallback('sections/s.liquid', schema);
+      // Half of a pair written in the text reaches the kernel as U+FFFD: a name holding either defers.
+      for (const [p, t] of [
+        ['snippets/raw.liquid', "{% render 'a\ud800' %}"],
+        ['snippets/raw2.liquid', "{% section 'b\udc00' %}"],
+        ['snippets/fffd.liquid', "{% render 'a�' %}"],
+        ['templates/raw.json', '{"sections": {"a": {"type": "x\ud800"}}}'],
+        ['sections/raw.liquid', '{% schema %}{"name": "\udc00"}{% endschema %}'],
+      ] as const) {
+        expect(deferral(p, t), p).toMatch(/^defer: lone-surrogate:/);
+        assertFallback(p, t);
+      }
+      // Elsewhere in the text it is a code unit like any other. The kernel itself
+      // reads the text as the reference does (one unit for one); the route never
+      // hands it such a text (kernel-ill-formed-text.test.ts).
+      const around = "\ud800{% render 'a' %}\udc00{% assign b = 1 %}\n";
+      expectSame('snippets/around.liquid (the kernel alone)', decodeExtractBuffers(kernel.extractDocument!('snippets/around.liquid', around, 'liquid', 'liquid', BUDGET_MS), 'snippets/around.liquid', 'liquid'), new LiquidExtractor('snippets/around.liquid', around).extract());
+      assertFallback('snippets/around.liquid', around);
+      // A pair written as two escapes is a character, read.
+      assertParity('templates/pair.json', '{"sections": {"a": {"type": "x\\ud83d\\ude00"}}}');
+    });
+  });
+
+  describe('routing', () => {
+    const text = "{% render 'a' %}\n";
+
+    it('Liquid is routed by default, and the contract lists it as a document with no parts', () => {
+      expect(kernelRoutes('liquid')).toBe(true);
+      const info = kernel.contractInfo();
+      expect(info.documents).toContain('liquid');
+      expect(info.languages).not.toContain('liquid');
+      expect(tryKernelExtract('snippets/r.liquid', text, 'liquid')).not.toBeNull();
+    });
+
+    it('the kill switch keeps the TypeScript path, alone and with CODEGRAPH_KERNEL_LANGS=all', () => {
+      process.env.CODEGRAPH_KERNEL = '0';
+      expect(kernelRoutes('liquid')).toBe(false);
+      expect(tryKernelExtract('snippets/r.liquid', text, 'liquid')).toBeNull();
+      process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+      expect(kernelRoutes('liquid')).toBe(false);
+      expect(tryKernelExtract('snippets/r.liquid', text, 'liquid')).toBeNull();
+    });
+
+    it('CODEGRAPH_KERNEL_LANGS routes it by name', () => {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'liquid';
+      expect(kernelRoutes('liquid')).toBe(true);
+      process.env.CODEGRAPH_KERNEL_LANGS = 'svelte';
+      expect(kernelRoutes('liquid')).toBe(false);
+      expect(tryKernelExtract('snippets/r.liquid', text, 'liquid')).toBeNull();
+      process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+      expect(kernelRoutes('liquid')).toBe(true);
+    });
+
+    it('a binary whose contract lists no documents keeps the TypeScript path', () => {
+      const mod = kernel as unknown as { contractInfo: () => Record<string, unknown> };
+      const original = mod.contractInfo;
+      try {
+        mod.contractInfo = () => {
+          const info = original.call(kernel);
+          delete info.documents;
+          return info;
+        };
+        resetKernelForTests();
+        expect(getKernel()).not.toBeNull();
+        expect(kernelRoutes('liquid')).toBe(false);
+        expect(tryKernelExtract('snippets/r.liquid', text, 'liquid')).toBeNull();
+        expectSame('older contract', extractFromSource('snippets/r.liquid', text, 'liquid'), new LiquidExtractor('snippets/r.liquid', text).extract());
+      } finally {
+        mod.contractInfo = original;
+        resetKernelForTests();
+      }
+      expect(kernelRoutes('liquid')).toBe(true);
+    });
+
+    it('the undecoded fast path decodes to the decoded result', () => {
+      for (const [p, t] of [
+        ['sections/fast.liquid', lf(fixture('torture.liquid'))],
+        ['templates/fast.json', lf(fixture('torture-theme.json'))],
+        ['snippets/fast.liquid', text],
+      ] as const) {
+        const raw = tryKernelExtractRaw(p, t, 'liquid');
+        expect(raw).not.toBeNull();
+        const decoded = decodeExtractBuffers(raw!.buffers as Parameters<typeof decodeExtractBuffers>[0], p, 'liquid');
+        const viaKernel = tryKernelExtract(p, t, 'liquid')!;
+        expectSame('fast path', decoded, viaKernel);
+        expect(raw!.errors).toEqual(viaKernel.errors);
+        expect(commonJsRequireRefs(p, t, 'liquid')).toEqual([]);
+      }
+    });
+
+    it('the entry reads kind liquid only in a liquid file', () => {
+      expect(() => kernel.extractDocument!('a.liquid', text, 'liquid', 'svelte', BUDGET_MS)).toThrow(/reads no document of kind liquid in a svelte file/);
     });
   });
 });
