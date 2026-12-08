@@ -202,15 +202,28 @@ describe.skipIf(!kernelBuilt)('kernel Lua/Luau extraction parity', () => {
     expect(xs[1]!.id).toBe(`${xs[0]!.id}:${xs[1]!.startColumn}`);
   });
 
-  it('cross-dialect syntax defers to the wasm extractor', () => {
+  it('cross-dialect syntax is read natively; outside ASCII it defers to the wasm extractor', () => {
     // Luau syntax in a .lua file and a luau default type parameter both
-    // ERROR (grammar-inherent, both-arm) — the kernel defers per-file.
+    // ERROR (grammar-inherent, both-arm). On an all-ASCII text the kernel
+    // reads the tree with the error itself (policy Ascii, kernel-error-trees.md)
+    // and equals the reference, the parse warning included; with a character
+    // outside ASCII it defers per-file.
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
-    expect(tryKernelExtract('src/compound.lua', 'x += 1\n', 'lua')).toBeNull();
-    expect(
-      tryKernelExtract('src/defaultparam.luau', 'type S<T = U> = {}\n', 'luau')
-    ).toBeNull();
+    const cases = [
+      ['src/compound.lua', 'x += 1\n', 'x += "é"\n', 'lua'],
+      ['src/defaultparam.luau', 'type S<T = U> = {}\n', 'type S<T = Ü> = {}\n', 'luau'],
+    ] as const;
+    for (const [filePath, ascii, wide, lang] of cases) {
+      const viaKernel = tryKernelExtract(filePath, ascii, lang);
+      expect(viaKernel, `${filePath}: read natively`).not.toBeNull();
+      expect(tryKernelExtract(filePath, wide, lang), `${filePath}: outside ASCII`).toBeNull();
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, ascii, lang);
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(canon(viaKernel!), filePath).toEqual(canon(viaWasm));
+      expect(viaKernel!.errors, `${filePath}: errors`).toEqual(viaWasm.errors);
+    }
     process.env.CODEGRAPH_KERNEL = '0';
     const viaWasm = extractFromSource('src/compound.lua', 'x += 1\n', 'lua');
     delete process.env.CODEGRAPH_KERNEL;

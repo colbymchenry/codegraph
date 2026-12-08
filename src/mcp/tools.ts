@@ -76,6 +76,7 @@ import {
   formatIndexVersionWarning,
   formatRunningVersion,
 } from './index-version-warning';
+import { RebuildInProgressError, isRebuildInProgress, isRebuildRunning } from './writer-lock';
 import {
   EXPLORE_EMISSION_KEY,
   EXPLORE_SESSION_VIEW_ARG,
@@ -117,6 +118,13 @@ import {
  * malfunctions.
  */
 export class NotIndexedError extends Error {}
+
+/**
+ * `codegraph_status`'s re-index advice, worded like the one-time note. The
+ * same whoever serves the project: `codegraph index` stops a shared daemon,
+ * and a direct-mode or fallback server steps aside for it.
+ */
+const REINDEX_ADVICE = 'yes — ask the user; on a yes, run `codegraph index` in the project root';
 
 /**
  * The Windows/WSL shared-index failure (#995) phrased for the agent. It is an
@@ -2323,6 +2331,17 @@ export class ToolHandler {
   // Engine hook fired when `freshen` reopened a replaced database (#1902), so
   // the engine can reconcile the new file with a catch-up sync.
   private onDatabaseReopened: ((cg: CodeGraph) => void) | null = null;
+  // Root the engine stepped aside from while `codegraph index` rebuilds it;
+  // see setRebuildFence.
+  private rebuildFenceRoot: string | null = null;
+  // Projects opened by `projectPath` that the engine closed for a rebuild of
+  // them, by cache key; `closed` once nothing holds them. See releaseProjectForRebuild.
+  private projectFences: Map<string, { closed: boolean }> = new Map();
+  // How many calls are reading each project right now.
+  private projectUsers: Map<CodeGraph, number> = new Map();
+  // Engine hook: a call named a project this handler holds while a rebuild of
+  // it runs (seen before the engine's monitor looked).
+  private onHeldProjectRebuild: ((root: string) => void) | null = null;
   // Optional worker-thread pool for off-loop read-tool dispatch. When ready +
   // healthy, heavy reads leave the main loop free for the MCP transport.
   private queryPool: QueryPool | null = null;
@@ -2398,6 +2417,88 @@ export class ToolHandler {
    */
   setOnDatabaseReopened(fn: ((cg: CodeGraph) => void) | null): void {
     this.onDatabaseReopened = fn;
+  }
+
+  /**
+   * Engine-only: the project root the engine has stepped aside from for a
+   * `codegraph index` rebuild, or null once it is back. Calls for that root,
+   * by default or by `projectPath`, answer that the index is being rebuilt
+   * (success-shaped); calls for any other project are served as usual.
+   */
+  setRebuildFence(root: string | null): void {
+    this.rebuildFenceRoot = root;
+  }
+
+  /** Engine-only: see {@link onHeldProjectRebuild}. */
+  setOnHeldProjectRebuild(fn: ((root: string) => void) | null): void {
+    this.onHeldProjectRebuild = fn;
+  }
+
+  /** The roots of the projects this handler holds open for `projectPath` calls (cache keys). */
+  heldProjectRoots(): string[] {
+    return [...this.projectCache.keys()];
+  }
+
+  /**
+   * Engine-only: close the project opened by `projectPath` at `root` for a
+   * `codegraph index` rebuild of it, leaving the default project and every
+   * other project as they are. Calls that name it answer that the index is
+   * being rebuilt from now on, success-shaped; calls already reading it finish
+   * first, and then it is released through the engine's lifecycle (its lease,
+   * watcher and writer lock, and the pool workers' connections to it). The
+   * fence lifts by itself on the first call that names the project after the
+   * rebuild is over, and that call opens it again the usual way.
+   */
+  async releaseProjectForRebuild(root: string): Promise<void> {
+    const fence = { closed: false };
+    this.projectFences.set(root, fence);
+    try {
+      await this.releaseProject(root);
+    } finally {
+      fence.closed = true;
+    }
+  }
+
+  /**
+   * Close the project opened by `projectPath` at `root`, if this handler holds
+   * it, once no call is reading it. Out of the cache at once, so no new call
+   * and no trim reaches it meanwhile. Used by a query worker when its pool lets
+   * a project go, and by {@link releaseProjectForRebuild}.
+   */
+  async releaseProject(root: string): Promise<void> {
+    const held = [...this.projectCache].filter(([key]) => key === root || isSameIndexRoot(key, root));
+    for (const [key] of held) {
+      this.projectCache.delete(key);
+      this.projectUsedAt.delete(key);
+    }
+    for (const [, cg] of held) {
+      while ((this.projectUsers.get(cg) ?? 0) > 0) await new Promise((resolve) => setTimeout(resolve, 25));
+      this.pendingCloses++;
+      try {
+        if (this.projectLifecycle) await this.projectLifecycle.release(cg);
+        else cg.close();
+      } finally {
+        this.pendingCloses--;
+        this.trimProjects();
+      }
+    }
+  }
+
+  /** Forget the fences of projects whose rebuild is over; the next call that names one reopens it. */
+  liftFinishedProjectFences(): void {
+    for (const [root, fence] of this.projectFences) {
+      if (fence.closed && !isRebuildRunning(root)) this.projectFences.delete(root);
+    }
+  }
+
+  /** Whether `root` (a cache key) is fenced for a rebuild of it; lifts a fence whose rebuild is over. */
+  private projectFenced(root: string): boolean {
+    for (const [key, fence] of this.projectFences) {
+      if (key !== root && !isSameIndexRoot(key, root)) continue;
+      if (!fence.closed || isRebuildRunning(key)) return true;
+      this.projectFences.delete(key);
+    }
+    return false;
   }
 
   /**
@@ -2598,6 +2699,13 @@ export class ToolHandler {
    * similar to how git finds .git/ directories.
    */
   private getCodeGraph(projectPath?: string): CodeGraph {
+    // The engine stepped aside for `codegraph index` on this root: answer every
+    // call for it with that guidance until the engine is back (never isError —
+    // an agent that just ran the rebuild often calls a tool right away).
+    if (this.rebuildFenceRoot) {
+      const target = projectPath ? findNearestCodeGraphRoot(projectPath) : this.rebuildFenceRoot;
+      if (target && isSameIndexRoot(target, this.rebuildFenceRoot)) throw new RebuildInProgressError();
+    }
     if (!projectPath) {
       if (!this.cg) {
         if (this.defaultOpenFailure) throw this.defaultOpenFailure;
@@ -2672,6 +2780,15 @@ export class ToolHandler {
       throw new PathRefusalError(rootError);
     }
 
+    // A project closed for a rebuild of it answers that guidance until the
+    // rebuild is over. One this handler holds whose rebuild has just started is
+    // handed to the engine to close, without waiting for its monitor.
+    if (this.projectFenced(canonicalRoot)) throw new RebuildInProgressError();
+    if (this.onHeldProjectRebuild && this.projectCache.has(canonicalRoot) &&
+        !(this.cg && isSameIndexRoot(this.cg.getProjectRoot(), resolvedRoot)) && isRebuildInProgress(canonicalRoot)) {
+      this.onHeldProjectRebuild(canonicalRoot);
+      throw new RebuildInProgressError();
+    }
     const cg = this.openProjectRoot(resolvedRoot, canonicalRoot);
     // The walk above crosses git boundaries. A nested repository the ancestor
     // index leaves out (typically gitignored) would otherwise be answered from
@@ -3200,7 +3317,9 @@ export class ToolHandler {
     }
     if (!state.claim(root)) return result;
 
-    const warning = formatIndexVersionWarning(cg.getIndexBuildInfo());
+    // The same whoever holds the project: a direct or in-process fallback
+    // server, this one included, steps aside for the rebuild the agent runs.
+    const warning = formatIndexVersionWarning(cg.getIndexBuildInfo(), root);
     return {
       ...result,
       content: [{ type: 'text', text: `${warning}\n\n${first.text}` }, ...rest],
@@ -3223,10 +3342,16 @@ export class ToolHandler {
     indexVersionWarnings?: IndexVersionWarningState,
     opts: ExecuteOptions = {},
   ): Promise<ToolResult> {
+    // The prompt hook has its own explore to fall back on: a rebuild's guidance
+    // is no context for the user's prompt.
+    if (opts.startNow && this.rebuildFenceRoot) return NOT_STARTED;
     if (this.closing) {
       return opts.startNow ? NOT_STARTED : this.textResult('This MCP session is closing; retry with a connected session.');
     }
     this.activeCalls++;
+    // The project this call reads, counted so stepping aside for a rebuild of
+    // it waits for the call to finish before closing it.
+    let reading: CodeGraph | null = null;
     try {
       // Block the first tool call on the engine's post-open reconcile so we
       // never serve rows for files deleted/edited while no MCP server was
@@ -3282,6 +3407,8 @@ export class ToolHandler {
       }
 
       const project = await this.getCodeGraph(args.projectPath as string | undefined);
+      reading = project;
+      this.projectUsers.set(project, (this.projectUsers.get(project) ?? 0) + 1);
       await this.awaitIndexRecovery(project);
       // Recover a watcher disabled by prolonged lock contention on the next call.
       // The stale banner remains until the watcher finishes its full scan;
@@ -3383,9 +3510,9 @@ export class ToolHandler {
       // agent keeps trusting the toolset for projects that ARE indexed.
       // (An isError here teaches session-long abandonment — see NotIndexedError.)
       // A running `codegraph index` rebuild is the same kind of expected,
-      // temporary condition (#1325). Matched by name: tools.ts stays free of
-      // the writer-lock module on the MCP startup path.
-      if (err instanceof NotIndexedError || (err as Error | null)?.name === 'RebuildInProgressError') {
+      // temporary condition (#1325), whether it was met opening the project
+      // or by the fence of an engine that stepped aside for it.
+      if (err instanceof NotIndexedError || err instanceof RebuildInProgressError) {
         return this.textResult((err as Error).message);
       }
       // Windows and WSL sharing one index (#995): the user's fix, not a malfunction.
@@ -3406,6 +3533,11 @@ export class ToolHandler {
         'continue without codegraph for this task.'
       );
     } finally {
+      if (reading) {
+        const left = (this.projectUsers.get(reading) ?? 1) - 1;
+        if (left > 0) this.projectUsers.set(reading, left);
+        else this.projectUsers.delete(reading);
+      }
       this.activeCalls--;
       this.trimProjects();
     }
@@ -9075,7 +9207,7 @@ export class ToolHandler {
     lines.push(
       `**Index built with:** ${indexBuildLabel}`,
       `**Running CodeGraph:** ${formatRunningVersion()}`,
-      `**Re-index recommended:** ${reindexRecommended ? 'yes — the user can run `codegraph index`' : 'no'}`,
+      `**Re-index recommended:** ${reindexRecommended ? REINDEX_ADVICE : 'no'}`,
     );
 
     // Effective journal mode. 'wal' ⇒ concurrent reads never block on a writer;

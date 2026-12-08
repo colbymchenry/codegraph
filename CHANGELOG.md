@@ -15,17 +15,65 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### New Features
 
 - The repository now ships an agent plugin with CodeGraph skills and the MCP server config, installable from any agent that reads `.agents` plugin marketplaces, including Codex and Claude Code.
+- Svelte components are now read by the native engine, with the same results as before.
+- Vue single-file components are now read by the native engine, with the same results as before.
+- Astro components are now read by the native engine, with the same results as before.
+- CFML components and templates, tag-based and script-based, are now read whole by the native engine, with the same results as before.
+- MyBatis and iBatis mapper XML files are now read by the native engine, with the same results as before.
+- Liquid templates and Shopify theme files are now read by the native engine, with the same results as before.
+- Delphi form files are now read by the native engine, with the same results as before.
+- Razor views and Blazor components are now read by the native engine, with the same results as before.
 - Nix files now parse in the native Rust engine, so indexing Nix projects such as nixpkgs and NixOS configurations is faster.
 - Visual Basic .NET now parses in the native Rust engine, so indexing VB.NET projects is faster.
 - Terraform and OpenTofu files now parse in the native Rust engine, so indexing infrastructure projects is faster.
 - ArkTS now parses in the native Rust engine, so indexing HarmonyOS and OpenHarmony projects is faster.
 - Solidity now parses in the native Rust engine, so indexing Solidity projects is faster.
 - Erlang now parses in the native Rust engine, so indexing Erlang projects is faster.
+- When a project's index was built by an older version, `codegraph status` offers to rebuild it on the spot, and your AI agent now asks you whether to rebuild it and can run the rebuild for you.
+- ColdFusion files are read with a newer CFML parser, so code it used to stumble over is now indexed: `elseif` chains, brace-less `try`, `savecontent` and function-listener expressions, dotted struct keys and property names, `java:` and `cfml:` static calls, and word operators such as `EQV` in queries; text that ColdFusion itself prints as written, like a `#…#` in a function without `output="true"` or inside a CFML comment, is no longer mistaken for calls.
+- ColdFusion (CFML) files are now read by the native engine by default, which indexes most CFML projects faster.
+- Python files with syntax errors are now read by the native engine as well, with the same results as before.
+- VB.NET files with syntax errors are now read by the native engine as well, with the same results as before.
+- Terraform files with syntax errors are now read by the native engine as well, with the same results as before.
+- Dart files with syntax errors are now read by the native engine as well, with the same results as before.
+- R files with syntax errors are now read by the native engine as well, with the same results as before.
+- Lua and Luau files with syntax errors are now read by the native engine as well, with the same results as before.
+- PHP files with syntax errors are now read by the native engine as well, with the same results as before.
+- C# files with syntax errors are now read by the native engine as well, with the same results as before.
+- Ruby files with syntax errors are now read by the native engine as well, with the same results as before.
+- Swift files with syntax errors are now read by the native engine as well, with the same results as before.
+- Kotlin files with syntax errors are now read by the native engine as well, with the same results as before.
+- Scala files with syntax errors are now read by the native engine as well, with the same results as before.
+- Rust files with syntax errors are now read by the native engine as well, with the same results as before.
+- CFScript and CFQuery files with syntax errors are now read by the native engine as well, with the same results as before.
+- TypeScript and JavaScript files with syntax errors are now read by the native engine as well, with the same results as before.
+- Nix files with syntax errors are now read by the native engine as well, with the same results as before.
+- COBOL files with syntax errors are now read by the native engine as well, with the same results as before.
+- Erlang files with syntax errors are now read by the native engine as well, with the same results as before.
+- Go files with syntax errors are now read by the native engine as well, with the same results as before.
+- Pascal files with syntax errors are now read by the native engine as well, with the same results as before.
+- Java files with syntax errors are now read by the native engine as well, with the same results as before.
+- C and C++ files with syntax errors are now read by the native engine as well, with the same results as before.
+- Objective-C files with syntax errors are now read by the native engine as well, with the same results as before.
+- Solidity files with syntax errors are now read by the native engine as well, with the same results as before.
+- Python, Java, Go, C, Objective-C and Pascal files with syntax errors are now parsed once instead of twice, so projects with many of them, Pascal and Delphi code most of all, index faster.
 
 ### Fixes
 
 - Indexing no longer runs out of memory on a file with an extremely long chain of nested calls.
 - A doc comment that begins or ends with an invisible character such as a byte-order mark is now indexed without it.
+- A file that uses a rare character in a name, such as a mathematical letter or an uncommon CJK character, could be indexed with a parse error and lose symbols depending on where the character fell in the file; it now parses correctly.
+- Indexing a ColdFusion project could stall for over a minute on, and then skip, a file that calls `queryExecute` with a single-quoted string, and a sync or the file watcher could stop on it for good; such files now index with their symbols.
+- `codegraph index` now works while your agent's CodeGraph server is running without the shared daemon (with `CODEGRAPH_NO_DAEMON=1`, or when the daemon could not start): the server steps aside for the rebuild and picks up the rebuilt index when it is done, where before the rebuild was refused until that session ended; the same now holds for a project your agent reached by `projectPath`, such as a sub-project of a workspace, while every other project keeps answering.
+- On Windows a CodeGraph server could fail to record that it had finished catching up when another CodeGraph process read its lock file at that moment, so a second session in the same project waited half a minute before answering; the server now records it.
+- A fault in the native engine on one unusual file no longer stops indexing: that file is read by the fallback parser instead.
+- Indexing a Rust project no longer hangs on a file whose `use` paths start with the very names they bring in, like `use a::{b, a};` in rustfmt's import-formatting tests; such projects, rustfmt itself included, now index in seconds.
+- A Ruby file with a very long heredoc word, or a long string written right after `<<`, no longer stops indexing or a running server, and no longer makes every Ruby file after it fail to parse.
+- On Linux ARM, a Ruby file with an accented letter in a heredoc's end word, like `<<'é'`, a Terraform file with a heredoc whose name is longer than 127 characters, and a Swift file with a raw string written with 128 or more `#` are now read the same way as on every other platform.
+- A Swift file with a NUL character right after `#if`, `#elseif`, `#else` or `#endif` is now read the same way on every platform.
+- In a long-running session, an edited Erlang module could keep the exported flags it had before the edit, and a module with a single function could lose that function and its calls when the file was synced again; an edited Erlang file is now indexed as if it were read for the first time.
+- Indexing no longer stalls on projects that reuse the same class names across many files, such as a compiler's test suite.
+- Text passed in directly that holds half of a surrogate pair is now read the same way by the native engine and the TypeScript engine.
 
 
 ## [1.6.7] - 2026-11-30

@@ -222,17 +222,28 @@ describe.skipIf(!kernelBuilt)('kernel Swift extraction parity', () => {
     expect(on('let n = await loader.load().items()', 'calls')).toEqual(['items', 'loader.load']);
   });
 
-  it('files with parse errors defer to the wasm extractor (recovery is encoding-dependent)', () => {
+  it('an all-ASCII file with a parse error is read natively, at parity; one outside ASCII defers', () => {
     // A construct tree-sitter-swift 0.7.4 still errors on: a function type
     // with a `sending` result (Swift 6; swift-nio's EventLoop.swift). The
     // `#if` between enum cases this used to take parses since 0.7.4 (#3212).
+    // The kernel parses such a file again as UTF-16, the reference's own tree,
+    // when it is all ASCII (policy Ascii, docs/design/kernel-error-trees.md).
     const broken = 'func run<T>(body: () throws -> sending T) -> T { fatalError() }\n';
-    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
-    delete process.env.CODEGRAPH_KERNEL;
-    expect(tryKernelExtract('src/Broken.swift', broken, 'swift')).toBeNull();
     process.env.CODEGRAPH_KERNEL = '0';
     const viaWasm = extractFromSource('src/Broken.swift', broken, 'swift');
     delete process.env.CODEGRAPH_KERNEL;
     expect(viaWasm.nodes.some((n) => n.kind === 'file')).toBe(true);
+    assertParity('src/Broken.swift', broken, 1);
+
+    // The same text with one character outside ASCII (in a comment) still
+    // defers: tree-sitter-swift's scanner asks the platform about characters.
+    const wide = `// é\n${broken}`;
+    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+    delete process.env.CODEGRAPH_KERNEL;
+    expect(tryKernelExtract('src/BrokenWide.swift', wide, 'swift')).toBeNull();
+    process.env.CODEGRAPH_KERNEL = '0';
+    const wideViaWasm = extractFromSource('src/BrokenWide.swift', wide, 'swift');
+    delete process.env.CODEGRAPH_KERNEL;
+    expect(wideViaWasm.nodes.some((n) => n.kind === 'file')).toBe(true);
   });
 });

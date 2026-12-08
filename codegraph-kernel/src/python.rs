@@ -8,7 +8,10 @@
 //! `variable` (no isConst hook), and `self.method` fn-ref candidates carry the
 //! full receiver path (#1820).
 //! Python is not a TYPE_ANNOTATION language — no type
-//! refs anywhere. Files with parse errors defer to wasm.
+//! refs anywhere. A file whose tree has an error is read here too, from its
+//! UTF-16 tree, the reference's own (`crate::tree`, policy `All`): the walk
+//! is the same, and the file carries the reference's parse warning when no
+//! symbol survived (docs/design/kernel-error-trees.md has the shapes checked).
 
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
@@ -18,7 +21,7 @@ use crate::docstring::preceding_docstring;
 use crate::ids;
 use crate::textutil as util;
 use std::collections::{HashMap, HashSet};
-use tree_sitter::{Node, Parser};
+use crate::tree::{Node, Parser};
 
 const MAX_VALUE_REF_NODES: usize = 20_000;
 
@@ -61,10 +64,13 @@ fn body_docstring(node: Node, src: &str) -> Option<String> {
             .any(|c| c.kind() == "string_end") {
             return None;
         }
-        for i in 0..string.named_child_count() {
-            if let Some(content) = string.named_child(i).filter(|c| c.kind() == "string_content") {
-                raw.push_str(&src[content.byte_range()]);
-            }
+        // The first `string_content` only (`namedChildren.find`), as the
+        // reference: a string interrupted by an error can hold more than one.
+        if let Some(content) = (0..string.named_child_count())
+            .filter_map(|i| string.named_child(i))
+            .find(|c| c.kind() == "string_content")
+        {
+            raw.push_str(&src[content.byte_range()]);
         }
     }
     let cleaned = dedent_docstring(&raw);
@@ -161,10 +167,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(python) failed: {e}"))?;
-    let tree = crate::parse_budget::parse(&mut parser, source)?;
-    if tree.root_node().has_error() {
-        return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
-    }
+    let tree = crate::tree::parse(&mut parser, source, "python")?;
 
     let mut w = Walker {
         src: source,
@@ -218,8 +221,15 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     w.flush_value_refs(tree.root_node());
     w.stack.pop();
 
+    // TreeSitterExtractor.extract: a tree with an error that gave no symbol
+    // (the file node is none) carries the reference's parse warning.
+    let errors = if tree.root_node().has_error() && w.node_ids.len() <= 1 {
+        w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else {
+        NONE_STR
+    };
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
+    let meta = build_meta(&w.tables, w.arena.len(), errors, duration_ms);
     Ok(EmitOut {
         meta,
         nodes: w.tables.nodes,
@@ -572,7 +582,7 @@ impl<'t> Walker<'t> {
         if let Some(left) = left {
             if matches!(left.kind(), "identifier" | "constant") {
                 let name = self.text(left).to_string();
-                let signature = right.map(|r| util::init_signature(self.text(r)));
+                let signature = right.and_then(|r| util::init_signature(self.text(r)));
                 // No isConst hook ⇒ always `variable` (UPPER_CASE constants included).
                 let row = self.create_node(
                     "variable",
@@ -605,7 +615,7 @@ impl<'t> Walker<'t> {
     }
 
     fn extract_import(&mut self, node: Node<'t>) {
-        let import_text = self.text(node).trim().to_string();
+        let import_text = util::js_trim(self.text(node)).to_string();
         let imports_kind = edge_kind_index("imports").unwrap();
 
         if node.kind() == "import_from_statement" {
@@ -613,9 +623,10 @@ impl<'t> Walker<'t> {
             // per-name binding refs (emitPyFromImportRefs).
             let Some(module_node) = node.child_by_field_name("module_name") else { return };
             let module_name = self.text(module_node).to_string();
-            if module_name.is_empty() {
-                return;
-            }
+            // An empty module name (a zero-width MISSING node in a tree with
+            // an error) mints no import node (`createNode` refuses an empty
+            // name) and no module reference (`info.moduleName &&`), but the
+            // imported names are still linked, as the reference does.
             self.create_node(
                 "import",
                 &module_name,
@@ -623,7 +634,9 @@ impl<'t> Walker<'t> {
                 Extra { signature: Some(import_text), ..Extra::default() },
             );
             let parent = self.top_row();
-            self.push_ref_at(parent, &module_name.clone(), imports_kind, node);
+            if !module_name.is_empty() {
+                self.push_ref_at(parent, &module_name.clone(), imports_kind, node);
+            }
 
             // emitPyFromImportRefs: one `imports` ref per imported name.
             for child in node.named_children(&mut node.walk()) {
@@ -775,17 +788,21 @@ impl<'t> Walker<'t> {
     }
 
     /// The callee of a call receiver when it is a plain identifier or attribute
-    /// chain (`make`, `d.setdefault`), whitespace stripped (#1683).
+    /// chain (`make`, `d.setdefault`), whitespace stripped (#1683). The
+    /// reference's `replace(/\s+/g, '')` and
+    /// `/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/`, as written: JavaScript's
+    /// `\s` (U+FEFF a space, U+0085 not, `util::is_js_space`) and `$` in a
+    /// name, which only a tree with an error holds in Python.
     fn plain_inner_callee(&self, call: Node<'t>) -> Option<String> {
         let inner = call.child_by_field_name("function")?;
-        let text: String = self.text(inner).chars().filter(|c| !c.is_whitespace()).collect();
+        let text: String = self.text(inner).chars().filter(|c| !util::is_js_space(*c)).collect();
         if text.is_empty() {
             return None;
         }
         let ok = text.split('.').all(|seg| {
             let mut chars = seg.chars();
-            matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
-                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '$')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
         });
         if ok { Some(text) } else { None }
     }
@@ -850,7 +867,7 @@ impl<'t> Walker<'t> {
                 name.remove(0);
             }
         }
-        let name = name.trim().to_string();
+        let name = util::js_trim(&name).to_string();
         if name.is_empty() {
             return;
         }
@@ -887,21 +904,27 @@ impl<'t> Walker<'t> {
             }
             "rhs" => {
                 if let Some(rhs) = node.child_by_field_name(field) {
-                    let lhs_text = node
+                    // captureFnRefCandidates: `left` ?? `lhs` ?? `target` ??
+                    // the first named child when there are two or more.
+                    let lhs = node
                         .child_by_field_name("left")
-                        .map(|l| self.text(l))
-                        .unwrap_or("");
+                        .or_else(|| node.child_by_field_name("lhs"))
+                        .or_else(|| node.child_by_field_name("target"))
+                        .or_else(|| (node.named_child_count() >= 2).then(|| node.named_child(0)).flatten());
+                    let lhs_text = lhs.map(|l| self.text(l)).unwrap_or("");
                     let lhs_last = util::lhs_last_name()
                         .captures(lhs_text)
                         .and_then(|c| c.get(1))
                         .map(|m| m.as_str());
-                    if !(lhs_last.is_some() && lhs_last == Some(self.text(rhs).trim())) {
+                    if !(lhs_last.is_some() && lhs_last == Some(util::js_trim(self.text(rhs)))) {
                         values.push(rhs);
                     }
                 }
             }
             _ => {
-                if let Some(v) = node.child_by_field_name(field) {
+                // `value` mode: the field, else the last named child.
+                let n = node.named_child_count();
+                if let Some(v) = node.child_by_field_name(field).or_else(|| (n > 0).then(|| node.named_child(n - 1)).flatten()) {
                     values.push(v);
                 }
             }
@@ -914,7 +937,9 @@ impl<'t> Walker<'t> {
                 "attribute" => {
                     let Some(attr) = v.child_by_field_name("attribute") else { continue };
                     let name = self.text(v);
-                    if !name.split('.').all(|part| {
+                    // normalizeSpecial: `/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$/`,
+                    // two segments or more.
+                    if !name.contains('.') || !name.split('.').all(|part| {
                         !part.is_empty() && part.chars().enumerate().all(|(i, c)| {
                             c == '_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit())
                         })
@@ -1112,14 +1137,7 @@ fn is_stoplisted(name: &str) -> bool {
 /// `char::is_whitespace` is NOT the same set: it counts U+0085 (NEL), which JS
 /// `\s` does not, and omits U+FEFF (ZWNBSP), which JS `\s` includes.
 fn collapse_js_whitespace(s: &str) -> String {
-    fn is_js_space(c: char) -> bool {
-        matches!(
-            c,
-            '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{feff}'
-                | '\u{2028}' | '\u{2029}'
-                | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
-        )
-    }
+    let is_js_space = util::is_js_space;
     let mut out = String::with_capacity(s.len());
     let mut in_space = false;
     for c in s.chars() {

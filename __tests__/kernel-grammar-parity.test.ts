@@ -45,6 +45,12 @@ const GRAMMAR_LANGUAGES: Language[] = ['typescript', 'tsx', 'javascript', 'java'
   'erlang',
   'objc',
   'pascal',
+  'cobol',
+  'cfscript',
+  'cfquery',
+  // The CFML tag grammar: no walker language (not in contractInfo().languages),
+  // the grammar the CFML document reader parses a tag-based file with.
+  'cfml',
 ];
 
 describe.skipIf(!kernelBuilt)('kernel↔wasm grammar parity', () => {

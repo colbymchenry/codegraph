@@ -13,22 +13,21 @@ and a `.inc` that `detectLanguage` calls Pascal by content (grammars.ts:629-721,
 (grammars.ts:119-120) but `extractFromSource` hands them to `DfmExtractor`
 (tree-sitter.ts:11080-11086) before any grammar is asked, and they stay in TypeScript.
 
-## Routing: not routed by default
+## Routing: routed by default (2026-12-02)
 
-The walker is at parity, but Pascal is **not in `DEFAULT_ROUTED`** (the routing policy of
-2026-12-01: a language joins it only if extracting real repositories is no slower than the
-reference). A default index extracts Pascal on the wasm path exactly as before;
-`CODEGRAPH_KERNEL_LANGS=pascal` (or `=all`) routes it to the kernel. Why: 24–84% of real Pascal
-files have parse errors on both arms, each of those pays a native parse before the wasm one, and
-the native Pascal parse costs 1.35–2× the wasm parse on this machine, so whole-repository
-extraction measured slower on mORMot2, doublecmd, DelphiMVCFramework, HeidiSQL, jcl, graphics32
-and horse, though every clean file is faster (Speed, under Results). It joins the default set
-once the kernel extracts trees with errors itself (nothing parsed twice) or stops a parse sure
-to hold an error early enough to close the gap. There is no CHANGELOG entry (nothing changes for
-a user). Tests do not go vacuous: every case of `kernel-pascal-parity.test.ts` routes Pascal
-itself, one pins the default (a clean environment never calls the kernel for Pascal;
-`CODEGRAPH_KERNEL_LANGS=pascal` makes one call and returns the same result), and
-`kernel-deep-nesting.test.ts` routes it explicitly (`OPT_IN`, as Objective-C's port does).
+Pascal is in `DEFAULT_ROUTED` since the kernel reads trees with errors itself
+(`docs/design/kernel-error-trees.md`, the Pascal section): every Pascal file is parsed once, as
+UTF-16 only, the reference's own tree, and walked, the reference's broken-tree
+branches ported (the routine headers and declarations read from the source text, a type the
+grammar swallowed, a routine's range around an error, a `declClass` or `declIntf` left outside
+its `declType`, the parse warning of a file with no symbol). No Pascal file defers for a parse
+error. `CODEGRAPH_KERNEL=0` still sends every file to the reference. Before that (2026-12-01)
+Pascal was opt-in: 24–84% of real Pascal files have parse errors on both arms, and each deferred
+after paying a native parse. The "1.35–2× the wasm parse" measured then was on Windows x64
+with MSVC; on macOS (clang) the native Pascal parse is 0.6× the wasm parse, and on Windows
+ARM64 whole repositories extract 1.13 to 2.08 times as fast as the reference
+(kernel-error-trees.md). `kernel-pascal-parity.test.ts` pins the default route and the kill
+switch; its other cases still route Pascal by name.
 
 ## Grammar (route A — crate `=0.10.2`, wasm unchanged)
 
@@ -115,12 +114,15 @@ itself, one pins the default (a clean environment never calls the kernel for Pas
 7. **Nodes are kept, then written.** `locatePascalRoutine` moves a method's node to its
    implementation after the node was made (9950-9954), so node records are kept and serialized
    at the end, as the reference's array is.
-8. **Defers for what the gate corpus never reaches.** A file whose tree has errors defers
-   (every walker). Beyond that, the generic ladder's `declClass` (`extractClass`) and `declIntf`
-   (`extractInterface`) are not ported: in the grammar they sit only under a `declType`, which
-   the Pascal hook takes, and the reachability census (below) found neither in 2,535 clean files;
-   if one ever comes the walker defers the file to wasm. `declEnum` through the ladder is ported:
-   `extractEnum` returns at once (no `body` field in this grammar), children not walked.
+8. **What the gate corpus never reached on a clean tree.** A file whose tree had errors
+   deferred (every walker) until 2026-12-02; it is now read from its UTF-16 tree
+   (kernel-error-trees.md). The generic ladder's `declClass` (`extractClass`) and `declIntf`
+   (`extractInterface`), which a clean tree has only under a `declType`, are ported as far as a
+   Pascal node takes them (`extract_generic_type`: no `body` or `name` field, so extractName's
+   fallback and every named child as the body); error recovery leaves them outside one
+   (DelphiMVCFramework's truncated `function Get` in a class). `declEnum` through the ladder:
+   `extractEnum` returns at once (this grammar's `declEnum` has no field at all), children not
+   walked.
 9. **Chain names are charged against the arena budget as the walk builds them.** A call chain
    names the rest of the chain at every link (`{args@Class}.A.B0.B1…`, pushPascalChainCall and
    the dotted names of extractPascalParenlessName), so its names grow with the square of its
@@ -177,8 +179,8 @@ from `defProc` (nested routines). Edges: `contains` and `references {valueRef}` 
 1. No `extractor.visitNode`. 2. `visitPascalNode` (1771, 9480) — handled kinds below return.
 3. `maybeCaptureFnRefs(node, type)` (1849). 4. `declProc` ∈ functionTypes/methodTypes → class-like
 stack top (class/struct/union/interface/trait/enum/module/enum_member, 2448) ? `extractMethod`
-: `extractFunction` (1857). 5. `declClass` → `extractClass`, `declIntf` → `extractInterface`:
-**defer** (decision 8). 6. `declEnum` → `extractEnum` returns (3292-3294), children skipped.
+: `extractFunction` (1857). 5. `declClass` → `extractClass`, `declIntf` → `extractInterface`
+(decision 8). 6. `declEnum` → `extractEnum` returns (3292-3294), children skipped.
 7. Anything else: walk the named children.
 
 ### visitPascalNode (9480-9617)
@@ -197,7 +199,7 @@ stack top (class/struct/union/interface/trait/enum/module/enum_member, 2448) ? `
 
 ### Declarations
 - extractPascalDeclType (9622): the swallowed-name case needs an `ERROR` child — never in a
-  clean tree. `declClass`/`declHelper` → `class` (a helper's signature is its head with spaces
+  clean tree (`swallowed_type_name`, ported 2026-12-02). `declClass`/`declHelper` → `class` (a helper's signature is its head with spaces
   collapsed, read from the preParsed text, 9796); inheritance: a class's first `typeref` extends,
   the rest implement (9755); a helper extends its parent helper and references the helped type
   (9777). Body children walked with the class pushed. `declIntf` → `interface`, members walked,
@@ -266,8 +268,9 @@ stack top (class/struct/union/interface/trait/enum/module/enum_member, 2448) ? `
   `{mode[=target][@Class]}.path`; a single-name read is held until the end of the file and
   dropped if the class's code assigns the name (flushPascalReads 10729).
 - The broken-tree branches — isPascalHeaderName (10740), pascalScopeAt's text routines
-  (10766-10853) and readPascalTextDeclarations — answer only when `rootNode.hasError`, so the
-  walker has none of them.
+  (10766-10853) and readPascalTextDeclarations — answer only when `rootNode.hasError`; ported
+  2026-12-02 (`is_header_name`, `scope_at`, `read_text_routines`, `read_text_declarations`),
+  with the reference's patterns spelled the JavaScript way (kernel-error-trees.md).
 
 ### Function values (function-ref.ts PASCAL_SPEC, 362) and value references
 - Capture in `exprArgs` (all named children) and `assignment` (`rhs`, with the `lhs` storage

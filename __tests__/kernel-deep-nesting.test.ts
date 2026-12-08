@@ -64,13 +64,17 @@ const CANDIDATES: Language[] = [
   'erlang',
   'objc',
   'pascal',
+  'cobol',
+  'cfscript',
+  'cfquery',
 ];
 
 /**
  * In the kernel but not routed by default (kernel/index.ts says why). They are
  * covered all the same: each one's cases route it explicitly (`routeFor`).
+ * None today: every language of the kernel is routed by default.
  */
-const OPT_IN: ReadonlySet<Language> = new Set<Language>(['objc', 'pascal']);
+const OPT_IN: ReadonlySet<Language> = new Set<Language>([]);
 
 const EXT: Record<string, string> = {
   typescript: 'ts', tsx: 'tsx', javascript: 'js', jsx: 'jsx', java: 'java', python: 'py',
@@ -84,6 +88,9 @@ const EXT: Record<string, string> = {
   erlang: 'erl',
   objc: 'm',
   pascal: 'pas',
+  cobol: 'cbl',
+  cfscript: 'cfs',
+  cfquery: 'sql',
 };
 
 /** A function `f` whose body is a `depth`-deep parenthesized expression. */
@@ -141,6 +148,32 @@ function deepParens(language: Language, depth: number): string {
       return `int f(void) { return ${open}1${close}; }\n`;
     case 'pascal':
       return `procedure f;\nbegin\n  X := ${open}1${close};\nend;\n`;
+    case 'cobol': {
+      // Fixed format: the parentheses run over lines (the code area ends at
+      // column 72), in an IF condition, which collectRefs walks.
+      const wrap = (s: string) => (s.match(/.{1,60}/g) ?? []).join('\n           ');
+      return [
+        '       IDENTIFICATION DIVISION.',
+        '       PROGRAM-ID. DEEP.',
+        '       DATA DIVISION.',
+        '       WORKING-STORAGE SECTION.',
+        '       01  X PIC 9.',
+        '       PROCEDURE DIVISION.',
+        '       f.',
+        '           IF',
+        `           ${wrap(open)}`,
+        '           X = 1',
+        `           ${wrap(close)}`,
+        "              CALL 'DEEPCALL'",
+        '           END-IF.',
+        '',
+      ].join('\n');
+    }
+    case 'cfscript':
+      return `function f() { return ${open}1${close}; }\n`;
+    case 'cfquery':
+      // A `<cfquery>` body declares nothing: its `f` is the call it reads.
+      return `SELECT #f(${open}1${close})# FROM t\n`;
     default:
       throw new Error(`no deep fixture for ${language}`);
   }
@@ -206,7 +239,8 @@ describe.skipIf(!kernelBuilt || process.env.CODEGRAPH_KERNEL === '0')('kernel de
       // just the file node — the same shape main's wasm-only path produces
       // (verified with CODEGRAPH_KERNEL=0). Pre-existing and out of scope
       // here; what this test pins for R is that the process survives.
-      if (!fn && language !== 'r') failures.push(`${language}: no function node 'f' (nodes=${result.nodes.map((n) => `${n.kind}:${n.name}`).join(',')})`);
+      // cfquery mints no nodes at all; what it pins is that the process survives.
+      if (!fn && language !== 'r' && language !== 'cfquery') failures.push(`${language}: no function node 'f' (nodes=${result.nodes.map((n) => `${n.kind}:${n.name}`).join(',')})`);
       for (const e of result.errors) {
         if (!/Maximum call stack|parse_error|Parse error/.test(`${e.code} ${e.message}`)) {
           failures.push(`${language}: unexpected error ${e.message}`);
@@ -229,7 +263,12 @@ describe.skipIf(!kernelBuilt || process.env.CODEGRAPH_KERNEL === '0')('kernel de
       expect(kernelRoutes(language), `${language} reaches the kernel`).toBe(true);
       const result = extractFromSource(`ok.${EXT[language]}`, deepParens(language, 200), language);
       expect(result.errors, language).toEqual([]);
-      expect(result.nodes.some((n) => n.name === 'f'), language).toBe(true);
+      if (language === 'cfquery') {
+        // A `<cfquery>` body's `f` is the call it makes.
+        expect(result.unresolvedReferences.some((r) => r.referenceName === 'f'), language).toBe(true);
+      } else {
+        expect(result.nodes.some((n) => n.name === 'f'), language).toBe(true);
+      }
     }
   }, 60_000);
 

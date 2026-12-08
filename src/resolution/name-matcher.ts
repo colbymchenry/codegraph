@@ -12191,8 +12191,8 @@ function rustLibModule(crateDir: string, context: ResolutionContext): RustModule
  * glob's view of `m` from outside it: only a module `m` declares `pub`, or
  * passes on with a `pub use`.
  */
-function rustSubmodule(m: RustModule, name: string, context: ResolutionContext, depth = 0, publicOnly = false): RustModule | null {
-  if (m.choices) return rustCfgChoice(m.choices.map((c) => rustSubmodule(c, name, context, depth, publicOnly)).filter((c) => c !== null));
+function rustSubmodule(m: RustModule, name: string, context: ResolutionContext, depth = 0, publicOnly = false, walk?: RustWalk): RustModule | null {
+  if (m.choices) return rustCfgChoice(m.choices.map((c) => rustSubmodule(c, name, context, depth, publicOnly, walk)).filter((c) => c !== null));
   const dir = rustJoin(m.dir, name);
   const layout = rustUsesOf(m.file, context);
   // A `mod name;` without `pub` keeps the name to `m` and the modules in it.
@@ -12214,12 +12214,47 @@ function rustSubmodule(m: RustModule, name: string, context: ResolutionContext, 
     if (context.fileExists(file)) return { file, dir, block: null, root: false };
   }
   if (depth >= 8) return null;
-  for (const p of layout.paths.get(name) ?? []) {
+  const paths = layout.paths.get(name);
+  if (!paths) return null;
+  // Only here can a lookup lead back to itself, so only here is it kept (RustWalk).
+  let table = walk;
+  let key: string | null | undefined;
+  let found: RustModule | null = null;
+  for (const p of paths) {
     if (p.scope || (publicOnly && !p.pub) || rustBlockAt(layout.blocks, p.at) !== m.block) continue;
-    const passed = rustWalkModules(p.segs, m, context, depth + 1);
-    if (passed !== null && passed !== 'outside') return passed;
+    if (key === undefined) {
+      table ??= new Map();
+      key = depth > 0 ? `s\0${rustWalkKey(m)}\0${name}\0${depth}\0${publicOnly ? 1 : 0}` : null;
+      const hit = key === null ? undefined : table.get(key);
+      if (hit !== undefined) return hit;
+    }
+    const passed = rustWalkModules(p.segs, m, context, depth + 1, true, table);
+    if (passed !== null && passed !== 'outside') {
+      found = passed;
+      break;
+    }
   }
-  return null;
+  if (key) table!.set(key, found);
+  return found;
+}
+
+/**
+ * The lookups one walk of a `use` path has made that can lead back to
+ * themselves, by module, name and depth (rustWalkKey): the `use`s that pass a
+ * name on (rustSubmodule) and the globs a walk looks a first segment up in
+ * (rustGlobbedSubmodule). Each answers the same whenever it is asked again, so
+ * it is made once. A path that starts with the name it brings in — rustfmt's
+ * import tests write `use a::{d, e, b, a, f};`, `use g::a;`, `use h::{a};` —
+ * looks itself up through every such `use` at every depth down to the cut, and
+ * without this the walk was those `use`s to the eighth power. Made only when a
+ * walk reaches such a lookup; one at depth 0 is asked once a segment of the
+ * path, so it is not kept.
+ */
+type RustWalk = Map<string, RustModule | null>;
+
+/** A module, not a choice of cfg alternatives, as a key of the walk's lookups: everything a lookup in it reads of it. */
+function rustWalkKey(m: RustModule): string {
+  return `${m.file}\0${m.dir}\0${m.block?.open ?? -1}\0${m.root ? 1 : 0}\0${m.alt ?? ''}`;
 }
 
 /**
@@ -12238,9 +12273,11 @@ function rustGlobbedSubmodule(
   depth: number,
   publicOnly: boolean,
   seen: Set<string>,
+  walk?: RustWalk,
+  first = false,
 ): RustModule | null {
   if (m.choices) {
-    return rustCfgChoice(m.choices.map((c) => rustGlobbedSubmodule(c, name, context, depth, publicOnly, seen)).filter((c) => c !== null));
+    return rustCfgChoice(m.choices.map((c) => rustGlobbedSubmodule(c, name, context, depth, publicOnly, seen, walk)).filter((c) => c !== null));
   }
   if (depth >= 8) return null;
   const layout = rustUsesOf(m.file, context);
@@ -12248,17 +12285,29 @@ function rustGlobbedSubmodule(
   const key = `${m.file}\0${m.block?.open ?? -1}\0${name}\0${publicOnly ? 1 : 0}`;
   if (seen.has(key)) return null;
   seen.add(key);
+  // The lookup a walk starts with a set of its own (`first`) answers the same
+  // each time it is asked: below depth 0 it is kept (RustWalk).
+  let table = walk;
+  let kept: string | null | undefined;
+  let found: RustModule | null = null;
   for (const g of layout.globPaths) {
     if (g.scope || (publicOnly && !g.pub) || rustBlockAt(layout.blocks, g.at) !== m.block) continue;
-    const globbed = rustWalkModules(g.segs, m, context, depth + 1, false);
+    if (kept === undefined) {
+      table ??= new Map();
+      kept = first && depth > 0 ? `g\0${rustWalkKey(m)}\0${name}\0${depth}` : null;
+      const hit = kept === null ? undefined : table.get(kept);
+      if (hit !== undefined) return hit;
+    }
+    const globbed = rustWalkModules(g.segs, m, context, depth + 1, false, table);
     if (globbed === null || globbed === 'outside') continue;
     // What a glob brings in is what its module lets `m` see: all of it from inside.
     const outside = !rustModuleWithin(m, globbed, context);
-    const found = rustSubmodule(globbed, name, context, depth + 1, outside) ??
-      rustGlobbedSubmodule(globbed, name, context, depth + 1, outside, seen);
-    if (found) return found;
+    found = rustSubmodule(globbed, name, context, depth + 1, outside, table) ??
+      rustGlobbedSubmodule(globbed, name, context, depth + 1, outside, seen, table);
+    if (found) break;
   }
-  return null;
+  if (kept) table!.set(kept, found);
+  return found;
 }
 
 /** One module for the cfg alternatives `mods`; null for none. */
@@ -12295,7 +12344,14 @@ function rustSuperModule(m: RustModule, context: ResolutionContext): RustModule 
  * finds no module the project holds. Without `globs`, a first segment that
  * only a glob of `from` brings in is none.
  */
-function rustWalkModules(segs: readonly string[], from: RustModule, context: ResolutionContext, depth = 0, globs = true): RustModule | 'outside' | null {
+function rustWalkModules(
+  segs: readonly string[],
+  from: RustModule,
+  context: ResolutionContext,
+  depth = 0,
+  globs = true,
+  walk?: RustWalk,
+): RustModule | 'outside' | null {
   const [first, ...rest] = segs;
   if (first === undefined) return from;
   let at: RustModule | null;
@@ -12304,9 +12360,9 @@ function rustWalkModules(segs: readonly string[], from: RustModule, context: Res
   else if (first === 'super') at = rustSuperModule(from, context);
   else if (RUST_STD_ROOTS.has(first)) return 'outside';
   else {
-    at = rustSubmodule(from, first, context, depth);
+    at = rustSubmodule(from, first, context, depth, false, walk);
     // One a glob of `from` brings in: `gzip::write()` under `use super::*` (#3253).
-    if (at === null && globs) at = rustGlobbedSubmodule(from, first, context, depth, false, new Set());
+    if (at === null && globs) at = rustGlobbedSubmodule(from, first, context, depth, false, new Set(), walk, true);
     if (at === null) {
       const graph = rustCrateGraph(context);
       const own = rustCrateDirOf(from.file, graph);
@@ -12318,7 +12374,7 @@ function rustWalkModules(segs: readonly string[], from: RustModule, context: Res
   }
   for (const seg of rest) {
     if (at === null) return null;
-    at = seg === 'self' ? at : seg === 'super' ? rustSuperModule(at, context) : rustSubmodule(at, seg, context, depth);
+    at = seg === 'self' ? at : seg === 'super' ? rustSuperModule(at, context) : rustSubmodule(at, seg, context, depth, false, walk);
   }
   return at;
 }
@@ -25190,6 +25246,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   JAVA_FILE_ANCESTORS.delete(context);
   INHERITED_METHODS.delete(context);
   FILE_METHODS.delete(context);
+  SUPERTYPE_WALKS.delete(context);
   MEMBER_SHADOWS.delete(context);
   MEMBER_WALKS.delete(context);
   MEMBER_LINES.delete(context);
@@ -25650,12 +25707,24 @@ function memberTypeThroughHierarchy(cls: Node, name: string, context: Resolution
   const key = `${cls.id}|${name}`;
   if (memo.has(key)) return memo.get(key)!;
   let result: string | null = null;
+  // At most eight classes are visited, each the first time it is reached.
+  // So a class already queued or visited is not queued again (its first
+  // entry is the one visited), nothing is queued once the classes waiting
+  // are enough to reach eight (none queued after them is ever visited), and
+  // what a class's type parameters stand for is read when it is visited: a
+  // supertype name that every file of a project declares queued them all,
+  // reading the head of each.
   const seen = new Set<string>();
-  const queue: Array<{ type: Node; args: Map<string, string> }> = [{ type: cls, args: new Map() }];
+  const queued = new Set<string>([cls.id]);
+  const queue: Array<{ type: Node; given: string[] | null }> = [{ type: cls, given: null }];
   while (queue.length > 0 && seen.size < 8) {
-    const { type, args } = queue.shift()!;
+    const { type, given: passed } = queue.shift()!;
     if (seen.has(type.id)) continue;
     seen.add(type.id);
+    queued.delete(type.id);
+    const args = new Map<string, string>(passed
+      ? declaredTypeParameters(type, context).map((p, i) => [p, passed[i] ?? ''] as [string, string]).filter(([, a]) => a !== '')
+      : []);
     const found = classMemberType(type, name, context);
     if (found) {
       if (type === cls) {
@@ -25675,11 +25744,14 @@ function memberTypeThroughHierarchy(cls: Node, name: string, context: Resolution
       break;
     }
     for (const sup of classHeadSupertypes(type, context)) {
+      if (seen.size + queued.size >= 8) break;
       const given = headTypeArguments(type, sup, context).map((a) => args.get(a) ?? a);
       for (const decl of context.getNodesByName(sup)) {
+        if (seen.size + queued.size >= 8) break;
         if (decl.language !== type.language || !MEMBER_CLASS_KINDS.has(decl.kind)) continue;
-        const params = declaredTypeParameters(decl, context);
-        queue.push({ type: decl, args: new Map(params.map((p, i) => [p, given[i] ?? ''] as [string, string]).filter(([, a]) => a !== '')) });
+        if (seen.has(decl.id) || queued.has(decl.id)) continue;
+        queued.add(decl.id);
+        queue.push({ type: decl, given });
       }
     }
   }
@@ -25801,16 +25873,10 @@ function tsClassHead(lines: readonly string[], cls: Node): string {
   return head;
 }
 
-/** A method named `name` on a supertype of the given classes, nearest first. */
+/** A method named `name` on a supertype of the given classes, nearest first (findInheritedClassMethod). */
 function inheritedClassMethod(classes: Node[], name: string, context: ResolutionContext, kind?: RubyMethodKind): Node | null {
   if (classes.length === 0) return null;
-  let memo = INHERITED_METHODS.get(context);
-  if (!memo) INHERITED_METHODS.set(context, (memo = new Map()));
-  const key = `${classes.map((c) => c.id).join(',')}|${name}|${kind ?? ''}`;
-  if (memo.has(key)) return memo.get(key)!;
-  const found = findInheritedClassMethod(classes, name, context, kind);
-  memo.set(key, found);
-  return found;
+  return findInheritedClassMethod(classes, name, context, kind);
 }
 
 const FILE_METHODS = new WeakMap<ResolutionContext, Map<string, Map<string, Node[]>>>();
@@ -25822,6 +25888,12 @@ const FILE_METHODS = new WeakMap<ResolutionContext, Map<string, Map<string, Node
  * exact one).
  */
 function fileMethodsNamed(file: string, name: string, context: ResolutionContext): Node[] {
+  const methods = fileMethodMap(file, context);
+  return methods.get(`\0${name.toLowerCase()}`) ?? methods.get(name) ?? [];
+}
+
+/** A file's methods by name, and a PHP one's also by `\0` and its name in lower case. */
+function fileMethodMap(file: string, context: ResolutionContext): Map<string, Node[]> {
   let files = FILE_METHODS.get(context);
   if (!files) FILE_METHODS.set(context, (files = new Map()));
   let methods = files.get(file);
@@ -25839,22 +25911,451 @@ function fileMethodsNamed(file: string, name: string, context: ResolutionContext
       if (n.language === 'php') add(`\0${n.name.toLowerCase()}`, n);
     }
   }
-  return methods.get(`\0${name.toLowerCase()}`) ?? methods.get(name) ?? [];
+  return methods;
 }
 
+/** The name of the type a method's qualified name puts it in: `Base` for `Base::run` and `a.Base::run`. */
+function methodOwnerName(method: Node): string | undefined {
+  return method.qualifiedName.slice(0, Math.max(0, method.qualifiedName.lastIndexOf('::'))).split(/::|\./).pop();
+}
+
+/** The method `name` a supertype declaration has in its own file, of the Ruby kind first. */
+function ownMethodOfSupertype(decl: Node, name: string, context: ResolutionContext, kind?: RubyMethodKind): Node | undefined {
+  return rubyMethodsOfKindFirst(fileMethodsNamed(decl.filePath, name, context).filter((n) => methodOwnerName(n) === decl.name), kind)[0];
+}
+
+/**
+ * The walk for an inherited method, by supertype name (findInheritedClassMethod).
+ * Everything here is read from the nodes and the files, and dropped with the
+ * other memos (clearNameMatcherMemos).
+ */
+interface SupertypeName {
+  /** The declarations of the name the walk takes, in the order getNodesByName gives them. */
+  decls: Node[];
+  /** The supertype names those declarations name, in their order, each once. */
+  supers: string[];
+  /** The ids of `decls`. */
+  ids: Set<string>;
+  /** By file, the places in `decls` of its declarations of the name, in order. */
+  files: Map<string, number[]>;
+  /**
+   * By key of fileMethodMap, the files that hold a method of this name's under
+   * it, in the order of their first declaration of the name: only those can
+   * answer. A file's answer is the same for each of its declarations
+   * (ownMethodOfSupertype reads the file and the name), so it is kept per file.
+   */
+  keys: Map<string, string[]>;
+  /** Whether every declaration getNodesByName gave carries the name: the walk by name assumes it. */
+  regular: boolean;
+  /** By method name and Ruby kind: the files that may have it, in order, and each one's answer once read. */
+  methods: Map<string, { files: string[]; found: Map<string, Node | null> }>;
+}
+/**
+ * A walk, read a level at a time as far as a question needs (growWalk): a
+ * method found one level up needs no more.
+ */
+interface SupertypeWalk {
+  language: string;
+  /** The supertype names in the order the walk reaches them, as far as read: nearest first. */
+  names: string[];
+  /** Each name's entry, in the same order. */
+  entries: SupertypeName[];
+  /** Each name's place in `names`. */
+  at: Map<string, number>;
+  /** Where each level read ends in `names`. */
+  levelEnds: number[];
+  /** The names of the next level, not read yet; null once the walk is read whole. */
+  next: string[] | null;
+  /** The first level read with an entry that is not regular (SupertypeName.regular), if any. */
+  irregularFrom: number;
+  /** By method name and Ruby kind: the method found when no receiver is passed over, and the place of its name (the walk's length for none). */
+  found: Map<string, { method: Node | null; at: number }>;
+}
+interface SupertypeWalks {
+  /** By language, then name. */
+  names: Map<string, Map<string, SupertypeName>>;
+  /** By language and the supertype names the receivers name. */
+  walks: Map<string, SupertypeWalk>;
+  /** What `walks` holds: their names, places tried and answers (see SUPERTYPE_WALKS_KEPT). */
+  kept: number;
+  /** By language and a key of fileMethodMap: the supertype names that have a method under it. */
+  owners: Map<string, string[]>;
+  /** By file: the owner names of its methods, each with the keys of fileMethodMap it has methods under. */
+  fileOwners: Map<string, Map<string, Set<string>>>;
+  /** By method name: whether any file can hold a method under a key fileMethodsNamed reads for it (methodMayExist). */
+  mayExist: Map<string, boolean>;
+  /** The names of the project's PHP methods, in lower case; null when the context cannot list them. */
+  phpMethods?: Set<string> | null;
+}
+const SUPERTYPE_WALKS = new WeakMap<ResolutionContext, SupertypeWalks>();
+/** How many supertypes up the walk looks. */
+const INHERITED_METHOD_DEPTH = 5;
+/**
+ * How much the kept walks may hold, counted in names, places tried and
+ * answers: a million is some 60 MB. Past it they are all dropped and made
+ * again when asked for. A walk is a function of the nodes alone, so that
+ * costs only time, and one a caller holds stays right for that call. A
+ * project with a few thousand classes of one name, each naming a supertype
+ * of its own (protobuf's generated `Builder`s), has as many walks as classes,
+ * each about as long.
+ */
+const SUPERTYPE_WALKS_KEPT = 1000000;
+
+function supertypeWalks(context: ResolutionContext): SupertypeWalks {
+  let walks = SUPERTYPE_WALKS.get(context);
+  if (!walks) SUPERTYPE_WALKS.set(context, (walks = { names: new Map(), walks: new Map(), kept: 0, owners: new Map(), fileOwners: new Map(), mayExist: new Map() }));
+  return walks;
+}
+
+/**
+ * Whether any file can answer fileMethodsNamed(file, name) with a method: it
+ * holds one of that name (getNodesByName gives it, by the same filters as
+ * getNodesInFile, from which fileMethodMap reads), or a PHP one whose name in
+ * lower case is name's (fileMethodMap's other key). The name is asked first;
+ * the PHP methods only when it has none, and read once, through the language
+ * index, all of them (the same rows as getNodeNamesOfKinds, so none is
+ * missed): a project with no PHP pays nothing that grows with its size. When
+ * no file can, no supertype has the method, wherever the walk goes. True when
+ * the context cannot say.
+ */
+function methodMayExist(state: SupertypeWalks, name: string, context: ResolutionContext): boolean {
+  const known = state.mayExist.get(name);
+  if (known !== undefined) return known;
+  let may = context.getNodesByName(name).some((n) => n.kind === 'method');
+  if (!may) {
+    if (state.phpMethods === undefined) {
+      const php = context.getNodeNamesOfLanguageKinds?.('php', ['method']);
+      state.phpMethods = php ? new Set(php.map((n) => n.toLowerCase())) : null;
+    }
+    may = state.phpMethods === null || state.phpMethods.has(name.toLowerCase());
+  }
+  state.mayExist.set(name, may);
+  return may;
+}
+
+/** Count `size` more held by the kept walks; past the bound, drop them (SUPERTYPE_WALKS_KEPT). */
+function keepInWalks(state: SupertypeWalks, size: number): void {
+  state.kept += size;
+  if (state.kept <= SUPERTYPE_WALKS_KEPT) return;
+  state.walks.clear();
+  state.kept = 0;
+}
+
+function supertypeName(language: string, name: string, context: ResolutionContext): SupertypeName {
+  const state = supertypeWalks(context);
+  let ofLanguage = state.names.get(language);
+  if (!ofLanguage) state.names.set(language, (ofLanguage = new Map()));
+  const known = ofLanguage.get(name);
+  if (known) return known;
+  const decls: Node[] = [];
+  const files = new Map<string, number[]>();
+  const keys = new Map<string, string[]>();
+  let regular = true;
+  for (const decl of context.getNodesByName(name)) {
+    if (decl.name !== name) regular = false;
+    if (decl.language !== language || !isMethodOwnerKind(decl)) continue;
+    decls.push(decl);
+    const places = files.get(decl.filePath);
+    if (places) {
+      places.push(decls.length - 1);
+      continue;
+    }
+    files.set(decl.filePath, [decls.length - 1]);
+    let owners = state.fileOwners.get(decl.filePath);
+    if (!owners) {
+      state.fileOwners.set(decl.filePath, (owners = new Map()));
+      for (const [key, methods] of fileMethodMap(decl.filePath, context)) {
+        for (const method of methods) {
+          const owner = methodOwnerName(method);
+          if (owner === undefined) continue;
+          let ownerKeys = owners.get(owner);
+          if (!ownerKeys) owners.set(owner, (ownerKeys = new Set()));
+          ownerKeys.add(key);
+        }
+      }
+    }
+    for (const key of owners.get(name) ?? []) {
+      const holders = keys.get(key);
+      if (holders) holders.push(decl.filePath);
+      else keys.set(key, [decl.filePath]);
+    }
+  }
+  const supers: string[] = [];
+  const given = new Set<string>();
+  for (const decl of decls) {
+    for (const sup of declaredSupertypes(decl, context)) {
+      if (given.has(sup)) continue;
+      given.add(sup);
+      supers.push(sup);
+    }
+  }
+  const entry: SupertypeName = { decls, supers, ids: new Set(decls.map((d) => d.id)), files, keys, regular, methods: new Map() };
+  for (const key of keys.keys()) {
+    const ownerId = `${language}\0${key}`;
+    const list = state.owners.get(ownerId);
+    if (list) list.push(name);
+    else state.owners.set(ownerId, [name]);
+  }
+  ofLanguage.set(name, entry);
+  return entry;
+}
+
+/**
+ * The method `name` of the first of a supertype name's declarations, in the
+ * order of `decls`, that has one of its own (ownMethodOfSupertype), passing
+ * over those in `drop`. A declaration's answer is its file's, so the files
+ * that may have one are read, in the order of their first declaration, each
+ * once: the first declaration of a file with the method that is not passed
+ * over is a candidate, the earliest one wins, and the reading stops at a file
+ * whose first declaration comes after the best candidate.
+ */
+function supertypeNameMethod(entry: SupertypeName, name: string, context: ResolutionContext, kind?: RubyMethodKind, drop?: ReadonlySet<string>): Node | null {
+  const id = `${name}\0${kind ?? ''}`;
+  let read = entry.methods.get(id);
+  if (!read) {
+    const holders = new Set([...(entry.keys.get(name) ?? []), ...(entry.keys.get(`\0${name.toLowerCase()}`) ?? [])]);
+    const files = [...holders].sort((a, b) => entry.files.get(a)![0]! - entry.files.get(b)![0]!);
+    entry.methods.set(id, (read = { files, found: new Map() }));
+  }
+  let best: { at: number; method: Node } | null = null;
+  for (const file of read.files) {
+    const places = entry.files.get(file)!;
+    if (best && places[0]! > best.at) break;
+    let method = read.found.get(file);
+    if (method === undefined) {
+      method = ownMethodOfSupertype(entry.decls[places[0]!]!, name, context, kind) ?? null;
+      read.found.set(file, method);
+    }
+    if (!method) continue;
+    const at = drop ? places.find((p) => !drop.has(entry.decls[p]!.id)) : places[0];
+    if (at !== undefined && (!best || at < best.at)) best = { at, method };
+  }
+  return best?.method ?? null;
+}
+
+/** The walk from `start` (the receivers' supertype names, in order), kept per language and starting list; read lazily. */
+function supertypeWalk(language: string, start: string[], context: ResolutionContext): SupertypeWalk {
+  const state = supertypeWalks(context);
+  const id = `${language}\0${start.join('\0')}`;
+  const known = state.walks.get(id);
+  if (known) return known;
+  const walk: SupertypeWalk = { language, names: [], entries: [], at: new Map(), levelEnds: [], next: start, irregularFrom: Infinity, found: new Map() };
+  keepInWalks(state, 1);
+  state.walks.set(id, walk);
+  return walk;
+}
+
+/**
+ * Read the next level of a walk: its names, then the names of the level after
+ * it, which are the supertype names its names' declarations give, in order,
+ * first given first, less those already on the walk. Five levels at most.
+ * False when the walk is read whole.
+ */
+function growWalk(walk: SupertypeWalk, context: ResolutionContext): boolean {
+  const level = walk.next;
+  if (!level || level.length === 0) {
+    walk.next = null;
+    return false;
+  }
+  const state = supertypeWalks(context);
+  // A walk is made for each starting list, so a name already read is found without a call.
+  const ofLanguage = state.names.get(walk.language);
+  const entries = level.map((name) => ofLanguage?.get(name) ?? supertypeName(walk.language, name, context));
+  level.forEach((name, i) => {
+    walk.at.set(name, walk.names.length);
+    walk.names.push(name);
+    walk.entries.push(entries[i]!);
+  });
+  walk.levelEnds.push(walk.names.length);
+  const next: string[] = [];
+  if (walk.levelEnds.length < INHERITED_METHOD_DEPTH) {
+    const queued = new Set<string>();
+    for (const entry of entries) {
+      for (const sup of entry.supers) {
+        if (walk.at.has(sup) || queued.has(sup)) continue;
+        queued.add(sup);
+        next.push(sup);
+      }
+    }
+  }
+  if (walk.irregularFrom === Infinity && entries.some((entry) => !entry.regular)) walk.irregularFrom = walk.levelEnds.length - 1;
+  walk.next = next;
+  keepInWalks(state, level.length);
+  return true;
+}
+
+/**
+ * A method `name` on a supertype of `classes`, nearest first: up to five
+ * levels up, a supertype being every declaration of a name a class's head
+ * gives it (declaredSupertypes), of the class's language.
+ *
+ * A project that reuses a few names across thousands of files (a compiler's
+ * test suite: hundreds of protocols named `P`) makes that a walk over a large
+ * share of its classes, and the walk is asked for every reference. So it is
+ * made by NAME, and what it can share, it does:
+ *
+ * - A name's declarations are all taken together, the first time any class
+ *   names it, in the order getNodesByName gives them, and are then in `seen`:
+ *   a later class naming it adds nothing. So the walk is a walk over names,
+ *   level by level, each name once, and what a level adds is the supertype
+ *   names its names' declarations give, in order, first given first. None of
+ *   that depends on who asks or which method is sought: it is kept per name
+ *   (supertypeName) and per starting list of names (supertypeWalk, within a
+ *   bound: SUPERTYPE_WALKS_KEPT), and read a level at a time, as far as a
+ *   question needs (growWalk).
+ * - The method found is the first one on that walk: the first name, in the
+ *   walk's order, whose first declaration having it has it (ownMethodOfSupertype,
+ *   the same test as before: the Ruby kind first, PHP's case, the owner by
+ *   qualified name). A name is only tried when one of its declarations' files
+ *   has a method of its own under the key fileMethodMap would read
+ *   (`owners`): the others cannot have it. When no file of the project can
+ *   hold the method at all (methodMayExist), no walk is read.
+ * - The receivers are seen from the start, so a receiver that is a
+ *   declaration of a name the walk reaches is passed over there: its own
+ *   methods are no candidates, and its supertypes are not added. The second
+ *   changes nothing: every supertype name of every receiver is in `start`,
+ *   on the walk before any level is read, so it is passed over when a later
+ *   level is made whether a receiver gives it or not, and the names the other
+ *   declarations give first keep their order. So the walk is the same, and
+ *   the receivers are only passed over when the method is looked up, which
+ *   matters only when one of their names comes no later than the answer.
+ * - A level with an entry that is not regular (below) is where reading by
+ *   name stops being the old walk; an answer found on an earlier level is
+ *   the old one, since nothing after it decides it.
+ *
+ * Where reading by name would not give the old result, the walk class by
+ * class runs (inheritedMethodByClass), with its answer kept per list of
+ * receivers: receivers of several languages, and a context whose
+ * getNodesByName gives a node of another name. Python always takes it: it
+ * skips a declaration when the base is imported from outside the project,
+ * which depends on the class naming it.
+ */
 function findInheritedClassMethod(classes: Node[], name: string, context: ResolutionContext, kind?: RubyMethodKind): Node | null {
+  if (!methodMayExist(supertypeWalks(context), name, context)) return null;
+  const byName = inheritedMethodByName(classes, name, context, kind);
+  if (byName !== undefined) return byName;
+  let memo = INHERITED_METHODS.get(context);
+  if (!memo) INHERITED_METHODS.set(context, (memo = new Map()));
+  const key = `${classes.map((c) => c.id).join(',')}|${name}|${kind ?? ''}`;
+  if (memo.has(key)) return memo.get(key)!;
+  const found = inheritedMethodByClass(classes, name, context, kind);
+  memo.set(key, found);
+  return found;
+}
+
+/** findInheritedClassMethod's answer from the walk by name, or undefined where that walk cannot give it. */
+function inheritedMethodByName(classes: Node[], name: string, context: ResolutionContext, kind?: RubyMethodKind): Node | null | undefined {
+  const language = classes[0]!.language;
+  if (language === 'python') return undefined;
+  const start: string[] = [];
+  const started = new Set<string>();
+  let previous: string[] | undefined;
+  for (const cls of classes) {
+    if (cls.language !== language) return undefined;
+    const supers = declaredSupertypes(cls, context);
+    // Same-named classes of a language that reads supertypes by name share one list.
+    if (supers === previous) continue;
+    previous = supers;
+    for (const sup of supers) {
+      if (started.has(sup)) continue;
+      started.add(sup);
+      start.push(sup);
+    }
+  }
+  const walk = supertypeWalk(language, start, context);
+  const id = `${name}\0${kind ?? ''}`;
+  let found = walk.found.get(id);
+  if (!found) {
+    const first = firstOnWalk(walk, name, context, kind);
+    if (!first) return undefined;
+    keepInWalks(supertypeWalks(context), 1);
+    walk.found.set(id, (found = first));
+  }
+  // A receiver that is a declaration of a name the walk reaches is passed
+  // over there. That only matters when the name comes no later than the
+  // answer found without the receivers.
+  let drop: Map<string, Set<string>> | undefined;
+  for (const cls of classes) {
+    if (!isMethodOwnerKind(cls)) continue;
+    const at = walk.at.get(cls.name);
+    if (at === undefined || at > found.at) continue;
+    drop ??= new Map();
+    let ids = drop.get(cls.name);
+    if (!ids) drop.set(cls.name, (ids = new Set()));
+    ids.add(cls.id);
+  }
+  return drop ? firstOnWalk(walk, name, context, kind, drop)?.method : found.method;
+}
+
+/**
+ * The first method `name` on a walk, passing over the declarations `drop`
+ * names (by name), and the place of the name it is found at (the walk's
+ * length when none is). The walk is read a level at a time, as far as the
+ * answer needs. Undefined when a level read has an entry that is not regular.
+ */
+function firstOnWalk(walk: SupertypeWalk, name: string, context: ResolutionContext, kind?: RubyMethodKind, drop?: ReadonlyMap<string, ReadonlySet<string>>): { method: Node | null; at: number } | undefined {
+  const state = supertypeWalks(context);
+  const exact = name;
+  const folded = `\0${name.toLowerCase()}`;
+  for (let level = 0, from = 0; ; level++) {
+    if (level >= walk.levelEnds.length && !growWalk(walk, context)) return { method: null, at: walk.names.length };
+    if (level >= walk.irregularFrom) return undefined;
+    const end = walk.levelEnds[level]!;
+    // The places on this level of the names that may have it: from the
+    // owners when they are fewer, else from the level. Every name read has
+    // its entry, so the owners hold every one of them that may have it.
+    let tried: number[] = [];
+    const byExact = state.owners.get(`${walk.language}\0${exact}`) ?? [];
+    const byFolded = state.owners.get(`${walk.language}\0${folded}`) ?? [];
+    if (byExact.length + byFolded.length < end - from) {
+      for (const owner of byExact) {
+        const at = walk.at.get(owner);
+        if (at !== undefined && at >= from && at < end) tried.push(at);
+      }
+      for (const owner of byFolded) {
+        const at = walk.at.get(owner);
+        if (at !== undefined && at >= from && at < end) tried.push(at);
+      }
+      tried = [...new Set(tried)].sort((a, b) => a - b);
+    } else {
+      for (let at = from; at < end; at++) {
+        const keys = walk.entries[at]!.keys;
+        if (keys.has(exact) || keys.has(folded)) tried.push(at);
+      }
+    }
+    for (const at of tried) {
+      const method = supertypeNameMethod(walk.entries[at]!, name, context, kind, drop?.get(walk.names[at]!));
+      if (method) return { method, at };
+    }
+    from = end;
+  }
+}
+
+/**
+ * The walk class by class, as it was written first, but for a name taken twice:
+ * each supertype name's declarations are taken once per walk and language,
+ * the first time a class names it (they are all in `seen` after that, so a
+ * later class naming it would add nothing). Not in Python, whose test of a
+ * base imported from outside depends on the class naming it.
+ */
+function inheritedMethodByClass(classes: Node[], name: string, context: ResolutionContext, kind?: RubyMethodKind): Node | null {
   const seen = new Set<string>(classes.map((c) => c.id));
+  const expanded = new Set<string>();
   let frontier = classes;
-  for (let depth = 0; depth < 5 && frontier.length > 0; depth++) {
+  for (let depth = 0; depth < INHERITED_METHOD_DEPTH && frontier.length > 0; depth++) {
     const next: Node[] = [];
     for (const cls of frontier) {
       for (const sup of declaredSupertypes(cls, context)) {
+        if (cls.language !== 'python') {
+          const id = `${cls.language}\0${sup}`;
+          if (expanded.has(id)) continue;
+          expanded.add(id);
+        }
         for (const decl of context.getNodesByName(sup)) {
           if (decl.language !== cls.language || !isMethodOwnerKind(decl) || seen.has(decl.id)) continue;
           if (cls.language === 'python' && isPythonBaseFromOutside(cls, sup, decl, context)) continue;
           seen.add(decl.id);
-          const method = rubyMethodsOfKindFirst(fileMethodsNamed(decl.filePath, name, context).filter((n) =>
-            n.qualifiedName.slice(0, Math.max(0, n.qualifiedName.lastIndexOf('::'))).split(/::|\./).pop() === decl.name), kind)[0];
+          const method = ownMethodOfSupertype(decl, name, context, kind);
           if (method) return method;
           next.push(decl);
         }

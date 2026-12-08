@@ -12,7 +12,7 @@
  * zoo, the callPackage zoo, module `imports`/`modules` lists, same-line
  * duplicate ids) and torture-toplevel.nix (a call as the file's expression,
  * UTF-16 columns after emoji, a long curried apply chain), plus CRLF and BOM
- * variants derived in memory (#1329) and a defer pin.
+ * variants derived in memory (#1329) and a broken file read by the kernel.
  *
  * The full-repo sweep lives in scripts/kernel-parity.mjs (nix-darwin /
  * home-manager / nixpkgs for the §5 gate); this suite keeps the invariant
@@ -137,15 +137,16 @@ describe.skipIf(!kernelBuilt)('kernel Nix extraction parity', () => {
     assertParity(`fixtures/${name} (bom)`, '﻿' + read(name), 15);
   });
 
-  it('files with parse errors defer to the wasm extractor (recovery is encoding-dependent)', () => {
-    // `a = ;` is a MISSING-node incomplete (genuinely broken).
+  it('files with parse errors are read by the kernel, as the reference reads them', () => {
+    // `a = ;` is a MISSING-node incomplete (genuinely broken). Nix is on the
+    // error-tree policy All: the kernel parses it again as UTF-16, the
+    // reference's own tree, and reads that (kernel-error-tree-parity.test.ts).
     const broken = '{ a = ; b = f 1; }\n';
-    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
-    delete process.env.CODEGRAPH_KERNEL;
-    expect(tryKernelExtract('src/broken.nix', broken, 'nix')).toBeNull();
+    const result = assertParity('src/broken.nix', broken, 1);
+    expect(result.nodes.some((n) => n.kind === 'file')).toBe(true);
     process.env.CODEGRAPH_KERNEL = '0';
     const viaWasm = extractFromSource('src/broken.nix', broken, 'nix');
     delete process.env.CODEGRAPH_KERNEL;
-    expect(viaWasm.nodes.some((n) => n.kind === 'file')).toBe(true);
+    expect(result.errors).toEqual(viaWasm.errors);
   });
 });

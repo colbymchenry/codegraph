@@ -45,9 +45,18 @@ It indexes a fixed set of projects with the build, each in a process of its own:
 - a small generated project for every language, framework, router and bridge the README lists
   (the generators in `scripts/benchmarks/large-files/`);
 - the engine's own source at a release tag, as a real codebase;
-- real files that reports named, fetched from the npm registry and checked by checksum.
+- real files that reports named, of two kinds: files out of a package on the npm registry
+  (the tarball checked by its sha1, each file by its sha256), and one file on its own, fetched
+  from a URL pinned to a commit and checked by its sha256, for a project that is not on npm
+  (Lucee's `LDEV5143.cfc`, #3576).
 
 and compares what it gets with `expected.json`, the results of the last build that was accepted.
+
+Each real file is fetched once and kept in `~/.cache/codegraph-regression` (or
+`CODEGRAPH_REGRESSION_CACHE`); a later run reads it from there and fetches nothing. One that
+cannot be fetched, or whose checksum is not the one in `gate.mjs`, is not skipped: its project
+fails SETUP with `not run:` and the reason (for a single file, its URL and then the HTTP status,
+`fetch failed`, or that its sha256 differs).
 
 | Check | Fails when | It caught |
 |---|---|---|
@@ -88,7 +97,10 @@ the one you want and you can say why.
 - **Every report of slow or wrong indexing that names a public file adds that file** to
   `REAL_FILES` in `gate.mjs`, with its checksum, in the pull request that fixes it. A generated
   file has the shapes someone thought of; a reported one has the shape nobody did. #3501 named
-  its file and its checksum, and it is the first entry.
+  its file and its checksum, and it is the first entry. A file that is not in an npm package
+  goes in as one file: a `url` pinned to a commit (a raw GitHub URL with the full sha, never a
+  branch) and the `sha256` of the bytes that URL serves, hashed from a download, not from a
+  checkout whose line endings git may have changed.
 - A new language, framework or bridge gets a case in `other-languages.mjs` (already the rule),
   and with that a project here.
 - Then `npm run gate -- --update`.

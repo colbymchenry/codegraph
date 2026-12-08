@@ -1,6 +1,20 @@
+tree-sitter-swift 0.7.4 (the crates.io tarball): the changes CodeGraph applies to src/scanner.c
+(docs/grammars/tree-sitter-swift.md has the hashes, the reasons and the rebuild).
+
+1. tree_sitter_swift_external_scanner_create returns calloc's result instead of reporting a
+   failed allocation with fprintf(stderr, ...) and exit(1): a wasm parser has no stdio, and
+   tree-sitter-cli refuses to build a scanner that imports them. CodeGraph's own change.
+
+2. Upstream's commit 0c5444e4f179f34efda0ed2b35958cfabdacfe3d, "Fix out-of-bounds read when a
+   compiler directive ends the input" (2026-10-10, the first commit after the 0.7.4 tag, in no
+   release yet), verbatim: find_possible_compiler_directive drops a directive that has matched
+   in full. Upstream's message covers the end of the input; the same lines also cover a NUL
+   character in the text right after #if, #elseif, #else or #endif, where the scanner read past
+   the directive's string in the same way.
+
 --- a/src/scanner.c
 +++ b/src/scanner.c
-@@ -280,12 +280,7 @@ struct ScannerState {
+@@ -280,12 +280,7 @@
  };
  
  void *tree_sitter_swift_external_scanner_create() {
@@ -14,3 +28,15 @@
  }
  
  void tree_sitter_swift_external_scanner_destroy(void *payload) {
+@@ -924,6 +919,11 @@
+             if (expected_char == '\0') {
+                 full_match = dir_idx;
+                 lexer->mark_end(lexer);
++                // The directive has matched in full. Stop considering it: at the
++                // end of input the lookahead is 0 as well, and comparing it with
++                // the terminator would carry the match past the end of the string.
++                possible_directives[dir_idx] = false;
++                continue;
+             }
+ 
+             if (expected_char != lexer->lookahead) {

@@ -1,0 +1,29 @@
+# Every C file of the kernel is compiled with a signed `char`, as the
+# WebAssembly build of the grammars the TypeScript reference runs is
+# (docs/design/kernel-error-trees.md, "Signed characters"). build.rs passes
+# -fsigned-char to the grammars it compiles itself; the grammar crates and
+# tree-sitter's own C are compiled by their own build scripts, which take C
+# flags from the environment alone (the cc crate joins CFLAGS, TARGET_CFLAGS or
+# HOST_CFLAGS, and CFLAGS_<target>). These set the flag for each target the
+# kernel is released for, and for the other common targets whose `char` is
+# unsigned by their ABI. MSVC's `char` is signed and it takes no such flag, so
+# no Windows target is listed.
+#
+# Cargo reads this file when it runs from codegraph-kernel/ or below, as
+# scripts/build-kernel.sh and a plain `cargo build` / `cargo test` there do. A
+# variable already set in the environment is left as it is. Wherever the flag
+# does not arrive and `char` would be unsigned, build.rs stops the build and
+# says what to set.
+[env]
+# Released targets.
+CFLAGS_aarch64_unknown_linux_gnu = "-fsigned-char"
+CFLAGS_x86_64_unknown_linux_gnu = "-fsigned-char"
+CFLAGS_aarch64_apple_darwin = "-fsigned-char"
+CFLAGS_x86_64_apple_darwin = "-fsigned-char"
+# Other targets whose `char` is unsigned by their ABI.
+CFLAGS_aarch64_unknown_linux_musl = "-fsigned-char"
+CFLAGS_armv7_unknown_linux_gnueabihf = "-fsigned-char"
+CFLAGS_arm_unknown_linux_gnueabihf = "-fsigned-char"
+CFLAGS_powerpc64le_unknown_linux_gnu = "-fsigned-char"
+CFLAGS_s390x_unknown_linux_gnu = "-fsigned-char"
+CFLAGS_riscv64gc_unknown_linux_gnu = "-fsigned-char"

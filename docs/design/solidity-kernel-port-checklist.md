@@ -53,7 +53,9 @@ touched, no `EXTRACTION_VERSION` bump, no wasm change.
 
 1. **One walker module**, `codegraph-kernel/src/solidity.rs`, structured like
    `rlang.rs` (file node + hook + generic ladder + body walker). Per-file
-   `has_error()` → `defer:`, like every walker.
+   `has_error()` → `defer:`, like every walker. *(Since 2026-12-02 a tree
+   with an error is read too: policy `All`, see
+   `docs/design/kernel-error-trees.md`, Solidity.)*
 2. **No preParse, no POST_PASS, no framework `extract()` hook.** `solidity.ts`
    has no `preParse`, and no resolver under `src/resolution/frameworks/` lists
    solidity, so every `.sol` file can ride the raw buffers-to-store transport.
@@ -76,6 +78,10 @@ touched, no `EXTRACTION_VERSION` bump, no wasm change.
    instantiation shapes and declarator children of a field. The walker sets
    an `unsupported` flag on any of them and returns `defer:` for the file, so
    a future grammar that produces one gets the wasm path, never a guess.
+   *(Since 2026-12-02 the generic extractors and the body walker's
+   structural branches are ported instead, and the `unsupported` flag is
+   gone; the Go/Scala, anonymous-class and declarator branches name kinds the
+   grammar's symbol table does not have.)*
 5. **Deferral expectations** (measured with `probes/error-incidence.js`, the
    wasm parser): v3-core **0/69**, openzeppelin-contracts **60/457 = 13.1%**,
    chainlink-evm **21/695 = 3.0%**, optimism contracts-bedrock **9/516 = 1.7%**,
@@ -84,7 +90,8 @@ touched, no `EXTRACTION_VERSION` bump, no wasm change.
    (`mapping(bytes32 role => RoleData)`, Solidity 0.8.18 — OZ's dominant
    cause), file-level `event` (0.8.22), `using {f} for T global`, `fallback(…)
    returns (…)`. Every one errors on BOTH arms and defers by policy; sweeps
-   over OZ-style code take `--max-deferral 0.2`.
+   over OZ-style code take `--max-deferral 0.2`. *(Since 2026-12-02 none of
+   them defers: the kernel reads those trees.)*
 6. **An arena budget, then `defer:`** (verification round 1, finding 1). A
    call's callee and an instantiation's constructor are a subtree's text, so
    nesting makes every level copy the whole remaining chain:

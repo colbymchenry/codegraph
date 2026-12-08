@@ -29,7 +29,10 @@ and the raw bulk path), so no blanking ported to Rust.
   the defer disabled (`CODEGRAPH_KERNEL_CCPP_ERROR_EXTRACT=1`, sweep-only
   hatch): recovery-divergence is real (21/207 redis, 8/382 git, 9/31 fmt
   erroring files extract differently across UTF-8/UTF-16), so the defer
-  stays. The sweep harness now takes `--max-deferral` (default 0.1; use 0.5
+  stays. (2026-12-02: the defer is gone and so is the hatch. A file
+  with an error is parsed again as UTF-16, the reference's own tree, and read
+  natively: C always, C++ when it is all ASCII; C now parses every file
+  once, as UTF-16 only; see docs/design/kernel-error-trees.md.) The sweep harness now takes `--max-deferral` (default 0.1; use 0.5
   for c/cpp — a broken walker still trips it by deferring ~everything).
 - **Seven NEW/extended preParse blanks** cut real incidence (from 32%/52%
   starting points; linux `kernel/`+`mm/` subtrees 79% → 58%), each
@@ -186,7 +189,7 @@ function_declarator → null, 12-hop guard).
 | Line | Mechanism | Must-mirror details |
 |---|---|---|
 | 962 | cpp namespace prefix stack (#1291) | named `namespace_definition` pushes its name (C++17 `a::b` as written) onto the QN prefix while walking children; anonymous falls through bare |
-| — | cpp brace scopes (erroring trees only) | when the tree has errors, every visitNode takes its namespace prefix from the source's braces, and at declaration level (only class scopes above the file node) its enclosing classes: `languages/cpp-brace-scopes.ts` ↔ `ccpp/brace_scopes.rs`. A class-like node's end is its body's `}`; a class-like `type` of a namespace-level `declaration` is walked as a class. Reachable in the kernel only under `CODEGRAPH_KERNEL_CCPP_ERROR_EXTRACT=1` (every other erroring file defers) — kept parity-true there |
+| — | cpp brace scopes (erroring trees only) | when the tree has errors, every visitNode takes its namespace prefix from the source's braces, and at declaration level (only class scopes above the file node) its enclosing classes: `languages/cpp-brace-scopes.ts` ↔ `ccpp/brace_scopes.rs`. A class-like node's end is its body's `}`; a class-like `type` of a namespace-level `declaration` is walked as a class. Reached by every C++ file whose tree has an error (all ASCII under policy `Ascii`) since 2026-12-02; the error-extract hatch that reached it before is gone |
 | 2795 | C file-scope variables | only when NO function ancestor; iterate declarators; accept ONLY init_declarator / pointer_declarator / array_declarator — a BARE identifier declarator is a macro-prototype misparse, skip (loses uninit scalars by design); name via cDeclaratorIdentifier; signature `= <first 100 chars>`; kind constant/variable via isConst |
 | — | class-like types defined in declarations | a `declaration` outside any body whose `type` is a class/struct/union/enum specifier WITH a body: visit the type before extracting the variables, in C always and in C++ when the tree has no errors or the file is walked in brace scopes (the row above) — not in an erroring C++ file whose braces don't balance (`walkDeclaredTypes` ↔ `walk_declared_types`); the declaration's fn-ref scan skips the walked type. An unnamed specifier whose parent declaration has it as `type` takes the first declarator's cDeclaratorIdentifier name — in function bodies too (the c/cpp `resolveName` ↔ `extract_name_raw`) — and the declaration's preceding comment is its docstring (`getDeclarationWrapper` ↔ `class_like_docstring`) |
 | 4313 | explicit operator calls (#1247) | callee = `function` field + ERROR-wrapped `operator_name` sibling; compact symbolic spacing (`operator *`→`operator*`, word forms keep space); receiver `->`→`.`; DROP unless receiver is `this` (bare name) or simple identifier/member chain (silent miss over wrong edge) |

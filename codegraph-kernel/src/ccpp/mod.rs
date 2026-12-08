@@ -17,7 +17,7 @@
 //!  - cpp brace scopes (brace_scopes.rs): when the tree has errors, each node
 //!    is walked in the namespaces, and at declaration level the classes, the
 //!    source's braces put it in, not the tree's (error recovery closes scopes
-//!    at the wrong `}`). Only the error-extract hatch reaches it here.
+//!    at the wrong `}`).
 //!  - out-of-line `Cls::method` defs: name = LAST `::` segment of the
 //!    declarator's qualified_identifier (BFS that skips parameter_list +
 //!    trailing_return_type), receiver = the template-stripped qualifier,
@@ -39,7 +39,8 @@
 //!    `int x = 5;` does not — bug-for-bug).
 //!  - a class/struct/union/enum defined in a declaration's `type`
 //!    (`struct Foo { … } foo;`) is walked before the variables — in C, and in
-//!    C++ unless the tree has errors and no brace scopes (walkDeclaredTypes);
+//!    C++ unless the tree has errors and its braces don't balance
+//!    (walkDeclaredTypes);
 //!    an unnamed one takes the name of the first declarator identifier
 //!    (`static struct { … } SPT;` → `SPT`, in function bodies too), and the
 //!    comment above the declaration is its docstring (c/cpp
@@ -54,10 +55,8 @@
 //!    `references` refs; qualified_identifier is checked too but its scope
 //!    child is namespace_identifier/template_type/…, never a plain
 //!    identifier, so it can't emit.
-//!  - explicit operator calls (#1247) ride an ERROR child — but has_error()
-//!    defers the whole file to wasm, so the ported branch is a faithful no-op
-//!    here; kept so an error-free shape (if a grammar bump ever produces one)
-//!    stays parity-true.
+//!  - explicit operator calls (#1247) ride an ERROR child: `a.operator+(b)`
+//!    has a tree with an error, read from its UTF-16 parse.
 //!  - local fn-pointer fan-out (#932-adjacent): `auto k = &fn<…>;` records
 //!    per-caller targets (insertion-ordered, branch reassignments accumulate);
 //!    a later bare `k(args)` emits one `calls` ref PER target and suppresses
@@ -75,8 +74,17 @@
 //!  - fn-ref capture (#756): cFamilySpec for both; cpp adds addressOfOnly
 //!    (bare identifiers only qualify in file-scope value/list positions).
 //!
-//! Files with parse errors defer to wasm (`defer:`) — error recovery is
-//! encoding-dependent and the wasm recovery is canonical.
+//! A file whose tree has an error is read from its UTF-16 parse, the
+//! reference's own tree (tree.rs, docs/design/kernel-error-trees.md): `c`
+//! always, `cpp` when the text is all ASCII (its scanner asks the platform
+//! about characters, so a C++ file with an error and a character outside
+//! ASCII defers). The reference's paths for such a tree are all here: the
+//! `parse_error` warning when no symbol survives, brace scopes and
+//! walkDeclaredTypes (cpp), the operator call in an ERROR child. Where the
+//! reference asks a question of a TEXT (empty, trimmed, matched), the walker
+//! asks it the JavaScript way: an empty string is falsy, `trim` and `\s` are
+//! JavaScript's (`util::js_trim`, `JS_SPACE_CLASS`), `\w`, `\d` and `\b` are
+//! ASCII.
 
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
@@ -89,20 +97,27 @@ use regex::Regex;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
-use tree_sitter::{Node, Parser};
+use crate::tree::{Node, Parser};
 
 mod brace_scopes;
 use brace_scopes::{BraceScopes, NestedIntervals};
 
 const MAX_VALUE_REF_NODES: usize = 20_000;
 
-// --- compiled regexes (JS \w/\s spelled as ASCII classes for parity) ---------
+// --- compiled regexes ----------------------------------------------------------
+//
+// The reference's patterns are JavaScript's: `\w`, `\d` and `\b` are ASCII
+// there and `\s` is JavaScript's whitespace (U+FEFF yes, U+0085 no). The
+// `regex` crate's are Unicode, so each is spelled out: `[A-Za-z0-9_]`,
+// `[0-9]`, `(?-u:\b)` and `JS_SPACE_CLASS`. A clean tree rarely tells them
+// apart; a tree with an error holds any character anywhere.
 
 /// C_STANDARD_TYPE_NAME (languages/c-cpp.ts).
 fn c_standard_type_name_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^(?:(?:::\s*)?std\s*::|(?:_Bool|_Complex|wchar_t|char(?:8|16|32)_t|u?intmax_t|u?int_(?:least|fast)\d+_t|max_align_t|nullptr_t)$)")
+        let s = util::JS_SPACE_CLASS;
+        Regex::new(&format!(r"^(?:(?:::{s}*)?std{s}*::|(?:_Bool|_Complex|wchar_t|char(?:8|16|32)_t|u?intmax_t|u?int_(?:least|fast)[0-9]+_t|max_align_t|nullptr_t)$)"))
             .unwrap()
     })
 }
@@ -117,21 +132,28 @@ fn has_lower_re() -> &'static Regex {
 }
 fn single_arg_macro_replacement_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(
-        r"^(?:[A-Za-z_][A-Za-z0-9_:]*[ \t\r\n]+)+[*& \t\r\n]*([A-Za-z_][A-Za-z0-9_]*)[ \t\r\n]*\([^(){};#]*\)[ \t\r\n]*$"
-    ).unwrap())
+    // `/^(?:[A-Za-z_][A-Za-z0-9_:]*\s+)+[*&\s]*([A-Za-z_]\w*)\s*\([^(){};#]*\)\s*$/`
+    RE.get_or_init(|| {
+        let s = util::JS_SPACE_CLASS;
+        let inner = &s[1..s.len() - 1]; // the class's members, for `[*&\s]`
+        Regex::new(&format!(
+            r"^(?:[A-Za-z_][A-Za-z0-9_:]*{s}+)+[*&{inner}]*([A-Za-z_][A-Za-z0-9_]*){s}*\([^(){{}};#]*\){s}*$"
+        ))
+        .unwrap()
+    })
 }
 /// normalizeCppReturnType: smart-pointer/optional unwrap.
 fn ret_wrapper_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\b(?:std\s*::\s*)?(?:unique_ptr|shared_ptr|weak_ptr|optional)\s*<\s*([^,>]+?)\s*>")
+        let s = util::JS_SPACE_CLASS;
+        Regex::new(&format!(r"(?-u:\b)(?:std{s}*::{s}*)?(?:unique_ptr|shared_ptr|weak_ptr|optional){s}*<{s}*([^,>]+?){s}*>"))
             .unwrap()
     })
 }
 fn ret_keyword_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b(?:const|volatile|typename|struct|class|enum)\b").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?-u:\b)(?:const|volatile|typename|struct|class|enum)(?-u:\b)").unwrap())
 }
 fn angle_group_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -143,7 +165,7 @@ fn ptr_ref_re() -> &'static Regex {
 }
 fn ws_run_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\s+").unwrap())
+    RE.get_or_init(|| Regex::new(&format!("{}+", util::JS_SPACE_CLASS)).unwrap())
 }
 fn simple_ident_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -152,7 +174,11 @@ fn simple_ident_re() -> &'static Regex {
 /// recoverMangledCppName's `Ret (name)` idiom guard.
 fn ret_paren_name_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\S+\s+\([A-Za-z_][A-Za-z0-9_]*\)").unwrap())
+    RE.get_or_init(|| {
+        let s = util::JS_SPACE_CLASS;
+        let not_s = format!("[^{}]", &s[1..s.len() - 1]);
+        Regex::new(&format!(r"^{not_s}+{s}+\([A-Za-z_][A-Za-z0-9_]*\)")).unwrap()
+    })
 }
 /// Operator-call receiver: simple identifier / dotted member chain.
 fn operator_receiver_re() -> &'static Regex {
@@ -162,7 +188,10 @@ fn operator_receiver_re() -> &'static Regex {
 /// Symbolic operator tail (`/^[^\w\s]/` in JS).
 fn symbolic_op_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[^A-Za-z0-9_\s]").unwrap())
+    RE.get_or_init(|| {
+        let s = util::JS_SPACE_CLASS;
+        Regex::new(&format!(r"^[^A-Za-z0-9_{}]", &s[1..s.len() - 1])).unwrap()
+    })
 }
 /// extractStaticMemberRef's capitalized-receiver test.
 fn capitalized_re() -> &'static Regex {
@@ -217,7 +246,7 @@ fn is_literal_receiver(kind: &str) -> bool {
             | "float_literal" | "int_literal" | "decimal_integer_literal" | "real_literal"
             | "char_literal" | "character_literal" | "rune_literal" | "regex" | "regex_literal"
             | "true" | "false" | "boolean_literal" | "bool_literal" | "none" | "null" | "nil"
-            | "null_literal" | "undefined"
+            | "nil_literal" | "null_literal" | "undefined"
             | "list" | "list_literal" | "array" | "array_literal" | "array_creation_expression"
             | "dictionary" | "dict_literal" | "object" | "tuple" | "set"
     )
@@ -240,13 +269,13 @@ fn strip_cpp_template_args(name: &str) -> String {
             out.push(ch);
         }
     }
-    out.trim().to_string()
+    util::js_trim(&out).to_string()
 }
 
 /// recoverMangledCppName (languages/c-cpp.ts) — universal post-hoc salvage for
 /// a name still mangled by an unblanked macro ("Ret name" → "name").
 fn recover_mangled_cpp_name(name: String) -> String {
-    if !name.chars().any(|c| c.is_whitespace())
+    if !name.chars().any(util::is_js_space)
         || name.starts_with("operator")
         || name.starts_with('~')
     {
@@ -259,9 +288,9 @@ fn recover_mangled_cpp_name(name: String) -> String {
         Some(i) => &name[..i],
         None => &name[..],
     };
-    // (JS: `beforeParams.trim().split(/\s+/)` — split_whitespace already
-    // ignores leading/trailing whitespace, so no explicit trim.)
-    let candidate = before_params.split_whitespace().last().unwrap_or("");
+    // `beforeParams.trim().split(/\s+/)`, the last token: what follows the
+    // trimmed text's last run of (JavaScript's) whitespace, `""` for none.
+    let candidate = util::js_trim(before_params).rsplit(util::is_js_space).next().unwrap_or("");
     if candidate.is_empty()
         || !simple_ident_re().is_match(candidate)
         || is_cpp_primitive_name(candidate)
@@ -273,7 +302,7 @@ fn recover_mangled_cpp_name(name: String) -> String {
 
 /// normalizeCppReturnType (languages/c-cpp.ts).
 fn normalize_cpp_return_type(raw: &str) -> Option<String> {
-    let mut t = raw.trim().to_string();
+    let mut t = util::js_trim(raw).to_string();
     if t.is_empty() {
         return None;
     }
@@ -286,7 +315,7 @@ fn normalize_cpp_return_type(raw: &str) -> Option<String> {
     let t = angle_group_re().replace_all(&t, " ");
     let t = ptr_ref_re().replace_all(&t, " ");
     let t = ws_run_re().replace_all(&t, " ");
-    let t = t.trim();
+    let t = util::js_trim(&t);
     if t.is_empty() {
         return None;
     }
@@ -300,7 +329,7 @@ fn normalize_cpp_return_type(raw: &str) -> Option<String> {
 
 /// JS `String.replace(/->/g,'.').replace(/\s+/g,'')` used on receivers.
 fn arrow_dot_no_ws(s: &str) -> String {
-    s.replace("->", ".").chars().filter(|c| !c.is_whitespace()).collect()
+    s.replace("->", ".").chars().filter(|c| !util::is_js_space(*c)).collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -388,14 +417,14 @@ pub struct Walker<'t> {
     fs_value_counts: HashMap<String, u32>,
     value_scopes: Vec<ValueScope<'t>>,
     /// A cpp file whose tree has errors is walked in the scopes its braces
-    /// open (visit_in_brace_scope; only under the error-extract hatch): the
-    /// scan, and the class-like nodes extracted so far by their bodies' braces.
+    /// open (visit_in_brace_scope): the scan, and the class-like nodes
+    /// extracted so far by their bodies' braces.
     brace_scopes: Option<BraceScopes>,
     class_scopes: NestedIntervals<Scope>,
     class_scope_rows: HashSet<u32>,
     /// walkDeclaredTypes (tree-sitter.ts): a class-like type defined in a
     /// declaration is walked in C, and in C++ unless the tree has errors and
-    /// its braces don't balance (no brace scopes; only under the hatch).
+    /// its braces don't balance (no brace scopes).
     walk_declared_types: bool,
     /// What `visibility_of` found for each parent it was asked about, by the parent's id.
     visibility_seen: RefCell<HashMap<usize, Option<u8>>>,
@@ -413,14 +442,12 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language({language}) failed: {e}"))?;
-    let tree = crate::parse_budget::parse(&mut parser, source)?;
-    // Measurement hatch (parity sweeps only — never set in production): skip
-    // the defer so the sweep can QUANTIFY how often UTF-8 vs UTF-16 error
-    // recovery actually diverges on this language's erroring files.
-    let no_defer = std::env::var("CODEGRAPH_KERNEL_CCPP_ERROR_EXTRACT").as_deref() == Ok("1");
-    if tree.root_node().has_error() && !no_defer {
-        return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
-    }
+    // A tree with an error is parsed again as UTF-16, the reference's own
+    // tree, and walked like any other (tree::policy_for: `c` All, `cpp`
+    // Ascii, so a C++ file with an error and a character outside ASCII
+    // still defers). C parses every file once, as UTF-16 only
+    // (tree::first_parse_for).
+    let tree = crate::tree::parse(&mut parser, source, language)?;
 
     let brace_scopes = if variant == Variant::Cpp && tree.root_node().has_error() {
         brace_scopes::scan(source)
@@ -489,8 +516,16 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
     w.flush_value_refs(tree.root_node());
     w.stack.pop();
 
+    // TreeSitterExtractor.extract: a tree with an error that gave no symbol
+    // (the file node is none; c/cpp have no re-export imports) carries the
+    // reference's parse warning.
+    let errors = if tree.root_node().has_error() && w.node_ids.len() <= 1 {
+        w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else {
+        NONE_STR
+    };
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
+    let meta = build_meta(&w.tables, w.arena.len(), errors, duration_ms);
     Ok(EmitOut {
         meta,
         nodes: w.tables.nodes,
@@ -631,10 +666,13 @@ impl<'t> Walker<'t> {
             && util::utf16_len(name) >= 3
             && util::has_upper_or_underscore().is_match(name)
         {
+            // The parent's id starts `file:`, `class:`, `module:`, `struct:` or
+            // `enum:` — not `union:`: a macro defined in a union body is no
+            // target (`union U { #define FOOBAR(x) x … };`).
             let parent_ok = self
                 .stack
                 .last()
-                .map(|s| matches!(s.kind, "file" | "class" | "module" | "struct" | "union" | "enum"))
+                .map(|s| matches!(s.kind, "file" | "class" | "module" | "struct" | "enum"))
                 .unwrap_or(false);
             if parent_ok {
                 self.fs_values.insert(name.to_string(), row);
@@ -655,25 +693,32 @@ impl<'t> Walker<'t> {
         recover_mangled_cpp_name(self.extract_name_raw(node))
     }
 
-    /// extractNameRaw for the c/cpp extractor configs (nameField 'declarator';
-    /// cpp resolveName = extractCppQualifiedMethodName).
+    /// The extractor's resolveName, a JavaScript value: `None` is `undefined`,
+    /// `Some("")` the empty string, which stops a `??` chain as any string
+    /// does.
+    ///
+    /// - c: `recoverSingleArgMacroDefinedName ?? unnamedTypeVariableName`
+    /// - cpp: `extractCppQualifiedMethodName ?? unnamedTypeVariableName ??
+    ///   cppWrittenClassParts?.at(-1) ?? cppSpecializedFunctionName`
+    fn resolve_name(&self, node: Node) -> Option<String> {
+        if self.variant == Variant::C {
+            return self
+                .recover_single_arg_macro_defined_name(node)
+                .or_else(|| self.unnamed_type_variable_name(node));
+        }
+        self.extract_cpp_qualified_method_name(node)
+            .or_else(|| self.unnamed_type_variable_name(node))
+            .or_else(|| self.cpp_written_class_parts(node).and_then(|mut parts| parts.pop()))
+            .or_else(|| self.cpp_specialized_function_name(node))
+    }
+
+    /// extractNameRaw for the c/cpp extractor configs (nameField 'declarator').
+    /// The hook's name counts only when it is not empty (`if (hookName)`):
+    /// an empty one (a zero-width MISSING identifier) falls through to the
+    /// declarator, without trying the rest of the hook's chain.
     fn extract_name_raw(&self, node: Node) -> String {
-        if let Some(name) = self.recover_single_arg_macro_defined_name(node) {
-            return name;
-        }
-        if self.variant == Variant::Cpp {
-            if let Some(hook) = self.extract_cpp_qualified_method_name(node) {
-                return hook;
-            }
-        }
-        if let Some(name) = self.unnamed_type_variable_name(node) {
-            return name;
-        }
-        if self.variant == Variant::Cpp {
-            if let Some(mut parts) = self.cpp_written_class_parts(node) {
-                return parts.pop().unwrap_or_default();
-            }
-            if let Some(name) = self.cpp_specialized_function_name(node) {
+        if let Some(name) = self.resolve_name(node) {
+            if !name.is_empty() {
                 return name;
             }
         }
@@ -692,7 +737,7 @@ impl<'t> Walker<'t> {
             // C++ conversion operator: `operator <type>`.
             if resolved.kind() == "operator_cast" {
                 return match resolved.named_child(0) {
-                    Some(t) => format!("operator {}", self.text(t).trim()),
+                    Some(t) => format!("operator {}", util::js_trim(self.text(t))),
                     None => self.text(resolved).to_string(),
                 };
             }
@@ -737,7 +782,7 @@ impl<'t> Walker<'t> {
         }
         let parts: Vec<String> = strip_cpp_template_args(self.text(written))
             .split("::")
-            .map(|p| p.trim().to_string())
+            .map(|p| util::js_trim(p).to_string())
             .filter(|p| !p.is_empty())
             .collect();
         let identifier = |p: &String| {
@@ -782,8 +827,14 @@ impl<'t> Walker<'t> {
     /// extractCppQualifiedMethodName (languages/c-cpp.ts): the name the
     /// declarator's qualified id ends in, an explicit specialization's without
     /// its template arguments (cppDefinedName).
+    /// The macro-defined name counts only when it is not empty (`if
+    /// (macroDefined)`), and an empty one from the single-argument form stops
+    /// the `??` before the multi-argument form is tried.
     fn extract_cpp_qualified_method_name(&self, node: Node) -> Option<String> {
-        if let Some(n) = self.recover_cpp_macro_defined_name(node) {
+        let macro_defined = self
+            .recover_single_arg_macro_defined_name(node)
+            .or_else(|| self.recover_cpp_macro_defined_name(node));
+        if let Some(n) = macro_defined.filter(|n| !n.is_empty()) {
             return Some(n);
         }
         let declarator = node.child_by_field_name("declarator")?;
@@ -791,7 +842,7 @@ impl<'t> Walker<'t> {
         if let Some(name) = cpp_qualified_id_name(qid) {
             return Some(self.cpp_defined_name(name));
         }
-        let text = self.text(qid).trim();
+        let text = util::js_trim(self.text(qid));
         let parts: Vec<&str> = text.split("::").filter(|p| !p.is_empty()).collect();
         parts.last().map(|s| s.to_string())
     }
@@ -801,7 +852,7 @@ impl<'t> Walker<'t> {
     /// (`ReadPrimitive<int32_t, WireFormatLite::TYPE_INT32>` is `ReadPrimitive`).
     fn cpp_defined_name(&self, name: Node) -> String {
         let own = if name.kind() == "template_function" { name.child_by_field_name("name") } else { None };
-        self.text(own.unwrap_or(name)).trim().to_string()
+        util::js_trim(self.text(own.unwrap_or(name))).to_string()
     }
 
     /// cppSpecializedFunctionName (languages/c-cpp.ts): the name of a
@@ -874,7 +925,7 @@ impl<'t> Walker<'t> {
                 }
                 if prev.kind() == "preproc_call"
                     && prev.child_by_field_name("directive").map(|n| self.text(n)) == Some("#undef")
-                    && prev.child_by_field_name("argument").map(|n| self.text(n).trim()) == Some(macro_name)
+                    && prev.child_by_field_name("argument").map(|n| util::js_trim(self.text(n))) == Some(macro_name)
                 {
                     return None;
                 }
@@ -890,7 +941,7 @@ impl<'t> Walker<'t> {
                     return None;
                 }
                 let replacement = self.text(value).replace("\\\r\n", " ").replace("\\\n", " ");
-                let captures = single_arg_macro_replacement_re().captures(replacement.trim())?;
+                let captures = single_arg_macro_replacement_re().captures(util::js_trim(&replacement))?;
                 if replacement.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|s| s == "typedef")
                     || captures.get(1)?.as_str() != self.text(param)
                 {
@@ -956,7 +1007,7 @@ impl<'t> Walker<'t> {
         let qid = find_declarator_qualified_id(declarator)?;
         let scopes = match cpp_qualified_id_name(qid) {
             Some(name) => {
-                let written = self.src[qid.start_byte()..name.start_byte()].trim_end();
+                let written = self.src[qid.start_byte()..name.start_byte()].trim_end_matches(util::is_js_space);
                 // A `::` the parser supplied in recovery writes nothing: Metal's
                 // `vertex VertexOut vertexShader(…)` reads as `VertexOut::vertexShader`.
                 if !written.ends_with("::") {
@@ -965,7 +1016,7 @@ impl<'t> Walker<'t> {
                 written.to_string()
             }
             None => {
-                let parts: Vec<&str> = self.text(qid).trim().split("::").filter(|p| !p.is_empty()).collect();
+                let parts: Vec<&str> = util::js_trim(self.text(qid)).split("::").filter(|p| !p.is_empty()).collect();
                 parts[..parts.len().saturating_sub(1)].join("::")
             }
         };
@@ -1156,7 +1207,7 @@ impl<'t> Walker<'t> {
         if kind == "preproc_function_def" {
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = self.text(name_node).to_string();
-                let signature = Some(self.text(node).trim().to_string());
+                let signature = Some(util::js_trim(self.text(node)).to_string());
                 self.create_node("constant", &name, node, Extra { signature, ..Extra::default() });
             }
             return;
@@ -1238,13 +1289,15 @@ impl<'t> Walker<'t> {
             skip_children = true;
         } else if self.variant == Variant::Cpp
             && kind == "field_declaration"
-            && self.inside_class_like()
             && self.is_cpp_pure_virtual_method_decl(node)
         {
             // Pure-virtual methods have no `function_definition` body — mint the
             // method node so calls through the abstract base and cpp-override
             // synthesis have a target (#1727). Non-pure field_declarations fall
-            // through to the children walk (data members / prototypes).
+            // through to the children walk (data members / prototypes). The
+            // methodTypes branch asks nothing of the scope: one that error
+            // recovery left outside its class (protobuf's message_lite.h)
+            // goes through extract_method to extract_function, as there.
             self.extract_method(node);
             skip_children = true;
         } else if kind == "preproc_include" {
@@ -1457,11 +1510,25 @@ impl<'t> Walker<'t> {
         self.stack.pop();
     }
 
-    /// extractEnumMembers: enumerator's `name` field (C/C++ always has one;
-    /// the TS fallbacks for other grammars are unreachable here).
+    /// extractEnumMembers: the `name` field (an enumerator's is required, so
+    /// the grammar always gives one), else each identifier child at its own
+    /// position, else the node itself when it has no named child.
     fn extract_enum_members(&mut self, node: Node<'t>) {
         if let Some(name_node) = node.child_by_field_name("name") {
             let name = self.text(name_node).to_string();
+            self.create_node("enum_member", &name, node, Extra::default());
+            return;
+        }
+        let mut found = false;
+        for child in node.named_children(&mut node.walk()) {
+            if matches!(child.kind(), "simple_identifier" | "identifier" | "property_identifier") {
+                let name = self.text(child).to_string();
+                self.create_node("enum_member", &name, child, Extra::default());
+                found = true;
+            }
+        }
+        if !found && node.named_child_count() == 0 {
+            let name = self.text(node).to_string();
             self.create_node("enum_member", &name, node, Extra::default());
         }
     }
@@ -1505,10 +1572,12 @@ impl<'t> Walker<'t> {
             ) else {
                 return true;
             };
+            // The `type` field, else the first child of the resolved kind
+            // (`unionTypes` for a union, `structTypes` for a struct).
+            let specifier = if kind == "union" { "union_specifier" } else { "struct_specifier" };
             let type_child = node
                 .child_by_field_name("type")
-                .or_else(|| self.find_child_by_kind(node, "struct_specifier"))
-                .or_else(|| self.find_child_by_kind(node, "union_specifier"));
+                .or_else(|| self.find_child_by_kind(node, specifier));
             if let Some(tc) = type_child {
                 self.extract_inheritance(tc, row);
                 self.push_member_type_refs(tc, row, &name);
@@ -1594,7 +1663,7 @@ impl<'t> Walker<'t> {
                 } else {
                     None
                 };
-                let signature = value_node.map(|v| util::init_signature(self.text(v)));
+                let signature = value_node.and_then(|v| util::init_signature(self.text(v)));
                 self.create_node(
                     kind,
                     name,
@@ -1630,7 +1699,7 @@ impl<'t> Walker<'t> {
     /// extractImport via the c/cpp extractImport hook: `#include <sys.h>` /
     /// `#include "local.h"`. A hook miss (`#include MACRO`) extracts nothing.
     fn extract_import(&mut self, node: Node<'t>) {
-        let import_text = self.text(node).trim().to_string();
+        let import_text = util::js_trim(self.text(node)).to_string();
         let module_name: Option<String> =
             if let Some(sys) = self.find_child_by_kind(node, "system_lib_string") {
                 let t = self.text(sys);
@@ -1668,8 +1737,8 @@ impl<'t> Walker<'t> {
         let calls_kind = edge_kind_index("calls").unwrap();
 
         // C++ explicit operator call `a.operator+(b)` (#1247): the
-        // operator_name hides in an ERROR child. (has_error() defers such
-        // files to wasm, so this scan is a faithful no-op today.)
+        // operator_name hides in an ERROR child (a tree with an error, read
+        // from its UTF-16 parse).
         if self.variant == Variant::Cpp {
             if let Some(func) = func {
                 let mut operator_name = String::new();
@@ -1686,9 +1755,12 @@ impl<'t> Walker<'t> {
                     }
                 }
                 if !operator_name.is_empty() {
-                    let sym = operator_name["operator".len()..].trim().to_string();
+                    // `operatorName.slice('operator'.length).trim()`: past its
+                    // first eight UTF-16 units, whatever they are (a MISSING
+                    // `operator` keyword leaves the name without it).
+                    let sym = util::js_trim(slice_units_from(&operator_name, "operator".len())).to_string();
                     if symbolic_op_re().is_match(&sym) {
-                        let compact: String = sym.chars().filter(|c| !c.is_whitespace()).collect();
+                        let compact: String = sym.chars().filter(|c| !util::is_js_space(*c)).collect();
                         operator_name = format!("operator{compact}");
                     }
                     let receiver = arrow_dot_no_ws(self.text(func));
@@ -1827,7 +1899,7 @@ impl<'t> Walker<'t> {
                 class_name.remove(0);
             }
         }
-        let class_name = class_name.trim().to_string();
+        let class_name = util::js_trim(&class_name).to_string();
         if !class_name.is_empty() {
             self.push_ref_at(from, &class_name, edge_kind_index("instantiates").unwrap(), node);
         }
@@ -1853,7 +1925,10 @@ impl<'t> Walker<'t> {
         if self.variant != Variant::Cpp || (node.kind() != "function_definition" && !self.is_cpp_constructor_declaration(node)) {
             return None;
         }
-        if node.child_by_field_name("type").is_some() || self.recover_cpp_macro_defined_name(node).is_some() {
+        // `if (recoverCppMacroDefinedName(…)) return undefined`: a name, never empty (it holds a lowercase letter).
+        if node.child_by_field_name("type").is_some()
+            || self.recover_cpp_macro_defined_name(node).is_some_and(|n| !n.is_empty())
+        {
             return None;
         }
         let params = node.child_by_field_name("declarator")?.child_by_field_name("parameters")?;
@@ -2268,7 +2343,7 @@ impl<'t> Walker<'t> {
             return;
         }
         if matches!(node.kind(), "type_identifier" | "qualified_identifier" | "template_type") {
-            let name = strip_cpp_template_args(self.text(node)).trim().to_string();
+            let name = util::js_trim(&strip_cpp_template_args(self.text(node))).to_string();
             if !name.is_empty() && !own.contains(&name) && !c_standard_type_name_re().is_match(&name) {
                 names.push((name, node));
             }
@@ -2328,15 +2403,17 @@ impl<'t> Walker<'t> {
             Mode::Rhs => {
                 if let Some(rhs) = node.child_by_field_name("right") {
                     // Param-storage skip: `o->cb = cb` (LHS last name == RHS).
-                    let lhs_text = node
-                        .child_by_field_name("left")
-                        .map(|l| self.text(l))
-                        .unwrap_or("");
+                    // `left ?? lhs ?? target ?? (two named children ? the
+                    // first : null)`; c/cpp have no `lhs` or `target` field.
+                    let lhs = node.child_by_field_name("left").or_else(|| {
+                        if node.named_child_count() >= 2 { node.named_child(0) } else { None }
+                    });
+                    let lhs_text = lhs.map(|l| self.text(l)).unwrap_or("");
                     let lhs_last = util::lhs_last_name()
                         .captures(lhs_text)
                         .and_then(|c| c.get(1))
                         .map(|m| m.as_str());
-                    if !(lhs_last.is_some() && lhs_last == Some(self.text(rhs).trim())) {
+                    if !(lhs_last.is_some() && lhs_last == Some(util::js_trim(self.text(rhs)))) {
                         values.push(rhs);
                     }
                 }
@@ -2389,7 +2466,7 @@ impl<'t> Walker<'t> {
                 }
                 let Some(inner) = v.child_by_field_name("argument") else { return };
                 if inner.kind() == "qualified_identifier" {
-                    let text = self.text(inner).trim();
+                    let text = util::js_trim(self.text(inner));
                     if qualified_ref_re().is_match(text) && !is_stoplisted(text) {
                         self.push_fn_ref_cand(from, text.to_string(), mode, explicit_ref, inner);
                     }
@@ -2720,6 +2797,20 @@ fn has_function_ancestor(node: Node) -> bool {
         p = n.parent();
     }
     false
+}
+
+/// JS `s.slice(n)`: `s` past its first `n` UTF-16 units (empty when it has
+/// fewer). A unit inside a surrogate pair cannot be cut in a `&str`; the
+/// slice starts after the whole character, as no call site here ever asks.
+fn slice_units_from(s: &str, n: usize) -> &str {
+    let mut units = 0usize;
+    for (i, c) in s.char_indices() {
+        if units >= n {
+            return &s[i..];
+        }
+        units += c.len_utf16();
+    }
+    ""
 }
 
 fn opt_str(arena: &mut Arena, s: Option<&str>) -> StrRef {

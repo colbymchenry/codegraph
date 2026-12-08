@@ -27,12 +27,13 @@
  *     through a macro (redefinitions, ?MODULE first, function-like macros);
  *   - torture_star.erl: docstring comments whose `*` line strip runs over
  *     runs of line terminators (with lone-CR variants and a linear-time pin);
- * plus CRLF and BOM variants derived in memory (#1329) and a defer pin.
+ * plus CRLF and BOM variants derived in memory (#1329) and a broken file,
+ * which the kernel reads itself (kernel-error-tree-parity.test.ts has more).
  *
  * Every wasm extraction here uses a path no other wasm extraction in this
- * process used: languages/erlang.ts keeps its per-file facts in module
- * state keyed by path (checklist Q1), so extracting one path twice is not
- * what an index does.
+ * process used. That was needed while languages/erlang.ts kept its per-file
+ * facts past one extraction (checklist Q1, fixed); a path read twice is now
+ * covered by erlang-reextraction.test.ts.
  *
  * The full-repo sweeps live in scripts/kernel-parity.mjs (cowboy / ejabberd /
  * emqx for the gate); this suite keeps the invariant alive in `npm test`.
@@ -148,10 +149,48 @@ describe.skipIf(!kernelBuilt)('kernel Erlang extraction parity', () => {
     assertParity('src/torture_bom.erl', '﻿' + read('torture.erl'), 40);
   });
 
-  it('gen_server own module comes from a Windows-style path split on / only', () => {
+  // A path that holds backslashes reaches extraction only through a direct
+  // call: the indexer turns every `\` into `/` before it extracts, on every
+  // platform, so an index never stores one. Both arms take the module's own
+  // name from the path split on `/` alone, so `?MODULE` keeps the backslashes.
+  // The file node's name is the one place the platform shows: the reference
+  // asks path.basename, for which `\` separates only on Windows, and the kernel
+  // splits on both everywhere. Hence one test per platform.
+  it.runIf(process.platform === 'win32')('gen_server own module comes from a Windows-style path split on / only', () => {
     const src = '-module(w).\nf() -> gen_server:call(?MODULE, x).\n';
     const result = assertParity('apps\\a\\src\\w_win.erl', src, 2);
     expect(result.unresolvedReferences.map((r) => r.referenceName)).toContain('apps\\a\\src\\w_win::handle_call/3');
+  });
+
+  it.runIf(process.platform !== 'win32')('gen_server own module comes from a path holding backslashes split on / only (POSIX: the reference names the file node by the whole path)', () => {
+    const src = '-module(w).\nf() -> gen_server:call(?MODULE, x).\n';
+    const filePath = 'apps\\a\\src\\w_win.erl';
+    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+    delete process.env.CODEGRAPH_KERNEL;
+    const viaKernel = tryKernelExtract(filePath, src, 'erlang');
+    expect(viaKernel, `kernel extraction failed for ${filePath}`).not.toBeNull();
+    process.env.CODEGRAPH_KERNEL = '0';
+    const viaWasm = extractFromSource(filePath, src, 'erlang');
+    delete process.env.CODEGRAPH_KERNEL;
+
+    for (const result of [viaKernel!, viaWasm]) {
+      expect(result.unresolvedReferences.map((r) => r.referenceName)).toContain('apps\\a\\src\\w_win::handle_call/3');
+    }
+    // To POSIX's path.basename a backslash is a character of the file's name.
+    const fileName = (result: ExtractionResult) => result.nodes.find((n) => n.kind === 'file')!.name;
+    expect(fileName(viaWasm)).toBe(filePath);
+    expect(fileName(viaKernel!)).toBe('w_win.erl');
+    // Nothing else differs between the arms.
+    const unnamed = (result: ExtractionResult): ExtractionResult => ({
+      ...result,
+      nodes: result.nodes.map((n) => (n.kind === 'file' ? { ...n, name: '' } : n)),
+    });
+    const k = canon(unnamed(viaKernel!));
+    const w = canon(unnamed(viaWasm));
+    expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+    expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+    expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+    expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(3);
   });
 
   it('OTP application resource files: .app.src, .app, and the same text as a module', () => {
@@ -296,14 +335,11 @@ describe.skipIf(!kernelBuilt)('kernel Erlang extraction parity', () => {
     }
   }, 60_000);
 
-  it('files with parse errors defer to the wasm extractor (recovery is encoding-dependent)', () => {
+  it('files with parse errors are read by the kernel, equal to the reference', () => {
+    // The kernel reads the reference's own (UTF-16) tree of a file with an
+    // error (policy All, docs/design/kernel-error-trees.md).
     const broken = '-module(b).\n-export([bad]).\nok() -> ok.\n';
-    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
-    delete process.env.CODEGRAPH_KERNEL;
-    expect(tryKernelExtract('src/broken.erl', broken, 'erlang')).toBeNull();
-    process.env.CODEGRAPH_KERNEL = '0';
-    const viaWasm = extractFromSource('src/broken_wasm.erl', broken, 'erlang');
-    delete process.env.CODEGRAPH_KERNEL;
-    expect(viaWasm.nodes.some((n) => n.kind === 'function' && n.name === 'ok')).toBe(true);
+    const viaKernel = assertParity('src/broken.erl', broken);
+    expect(viaKernel.nodes.some((n) => n.kind === 'function' && n.name === 'ok')).toBe(true);
   });
 });
