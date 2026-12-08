@@ -96,7 +96,9 @@ parentPort!.on('message', async (msg: { type: string; id?: number; filePath?: st
       // each through the kernel, where the fast path would read it whole. So
       // does a CFScript `.cfs` file: extractFromSource hands it to the CFML
       // extractor (cfml-extractor.ts), which names its component after the
-      // file, and reaches the kernel from there.
+      // file, and reaches the kernel from there. (Its document is named as
+      // kind `cfml` there, where a `.cfc` or `.cfm` file takes this path as
+      // its language's document: kernel/index.ts.)
       let result: ExtractionResult | undefined;
       const frameworksNeedDecode =
         frameworkNames && frameworkNames.length > 0
