@@ -39,6 +39,7 @@ import {
 import { gateTypeParameter, clearTypeParameterMemos } from './type-parameters';
 import { gateDartLocal, clearDartLocalScopeMemos } from './dart-local-scope';
 import { preferPythonImplementation, clearPythonOverloadMemos } from './python-overloads';
+import { preferObjcFunctionImplementation, clearObjcPrototypeMemos } from './objc-function-prototypes';
 import { clearCppTypeAliasMemos } from './cpp-type-aliases';
 import { adoptProjectScans, readProjectScans, type ProjectScans } from './project-scans';
 import { clearCppIncluderMemos } from './cpp-includers';
@@ -887,6 +888,7 @@ export class ReferenceResolver {
       clearCFeatureVariantMemos(this.context);
       clearAmbientModuleMemos(this.context);
       clearPythonOverloadMemos(this.context);
+      clearObjcPrototypeMemos(this.context);
       clearDeclaredDependencies(this.context);
     }
   }
@@ -1774,10 +1776,12 @@ export class ReferenceResolver {
     // A Go name its package defines once per build target is the definition
     // the reference's file builds with (see preferGoBuildTwin).
     // A Python name declared with typing.overload runs the def below its stubs (#2963).
-    const resolved = preferPythonImplementation(preferGoBuildTwin(this.gateSuperSelfCall(
+    const implementation = preferPythonImplementation(preferGoBuildTwin(this.gateSuperSelfCall(
       scoped?.resolvedBy === 'framework' ? this.gateFrameworkLanguage(scoped, ref) : this.gateLanguage(scoped, ref),
       ref,
     ), ref, this.context), ref, this.context);
+    // Objective-C C-linkage prototypes must not hide available definitions.
+    const resolved = preferObjcFunctionImplementation(implementation, ref, this.context);
     // A Dart class whose field holds its own type (`class Node { Node? next; }`)
     // names itself: a self-edge that says nothing (#2327).
     if (resolved && ref.language === 'dart' && ref.referenceKind === 'references' &&

@@ -125,8 +125,8 @@ describe.skipIf(!kernelBuilt)('kernel Objective-C extraction parity', () => {
     expect(node('method', 'setValue:')).toBeTruthy();
     expect(node('method', 'sharedObject')?.isStatic).toBe(true);
     expect(node('method', 'maybeOther')?.returnType).toBe('Other');
-    // Functions carry isStatic false (objc's hook reads a leading `+`).
-    expect(node('function', 'handlerA')?.isStatic).toBe(false);
+    // C-linkage functions keep their storage class as well as method `+`.
+    expect(node('function', 'handlerA')?.isStatic).toBe(true);
     // A property's signature leads with its attributes, else its declaration.
     expect(node('property', 'name')?.signature).toBe('(nonatomic, strong) name');
     expect(node('property', 'items')?.signature).toBe('NSArray<NSString *> *items; items');
@@ -193,6 +193,31 @@ describe.skipIf(!kernelBuilt)('kernel Objective-C extraction parity', () => {
     } finally {
       kernel!.extractFile = extractFile;
     }
+  });
+
+  it.each(['\n', '\r\n'])('file-scope prototypes and storage classes match with %j line endings', (eol) => {
+    const source = [
+      '#import <Foundation/Foundation.h>',
+      'NSData *Exchange(NSDictionary *device, NSData *request, NSError **error);',
+      'NSArray<NSDictionary *> *Devices(void);',
+      'void Observe(void (^observer)(NSData *));',
+      'int A(void), B(int), value;',
+      'int (*Factory(void))(int);',
+      'int (*callback)(int);',
+      'void (^block)(void);',
+      'typedef void (*Handler)(int);',
+      'struct Holder { int (*field)(int); };',
+      'static',
+      'int Hidden(void);',
+      '__attribute__((unused))',
+      'static int Hidden(void) { return 1; }',
+      'int Run(int (*cb)(int)) { extern int Local(int); return cb(1); }',
+      '',
+    ].join(eol);
+    const result = assertParity('fixtures/prototypes.m', source, 10);
+    expect(result.nodes.filter(n => n.kind === 'function').map(n => n.name))
+      .toEqual(['Exchange', 'Devices', 'Observe', 'A', 'B', 'Factory', 'Hidden', 'Hidden', 'Run']);
+    expect(result.nodes.filter(n => n.name === 'Hidden').every(n => n.isStatic)).toBe(true);
   });
 
   it('header fixture: an Objective-C .h', () => {

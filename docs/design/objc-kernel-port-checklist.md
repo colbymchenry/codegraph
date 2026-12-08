@@ -6,6 +6,11 @@ DEFAULT since 2026-12-02, when the kernel began to read its trees with errors
 itself (`kernel-error-trees.md`, Objective-C). §Routing records the decision
 of 2026-12-01 that this replaced.** `CODEGRAPH_KERNEL=0` sends it to the
 reference.
+Update (2026-12-05): both extractors now index file-scope C-linkage function
+prototypes and record function definitions' AST `static` storage class. The
+prototype tests cover LF/CRLF, attributes, pointer returns and callback
+exclusions; the remaining survey below describes the original port.
+
 Survey basis: every TS-side branch an Objective-C file exercises, with
 file:line anchors as of **`d322a6d3`** (the base, clean main). Every
 grammar-shape claim was probed against the production wasm
