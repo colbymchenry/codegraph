@@ -1,0 +1,200 @@
+# Documents in the native kernel
+
+The native kernel (`codegraph-kernel/`) reads a file of a grammar language by walking its
+tree-sitter tree. A **document** is a file of a template format: its text is scanned by the
+format's own extractor, which finds the embedded scripts in it and reads each with a language's
+grammar. Svelte, Vue, Astro, Liquid, Razor, CFML's tags, Delphi forms, MyBatis mappers and
+Objective-C++ are documents in this sense. Until now each of them was read by a TypeScript
+extractor only (`svelte-extractor.ts`, `vue-extractor.ts`, …). This page is about the layer in the
+kernel that reads them, which Svelte is the first format to use.
+
+The rule is the kernel's rule: the TypeScript extractor is the reference, and the kernel returns
+what it returns, object for object, in emission order, errors included. A document the kernel
+cannot be sure to read that way it defers, and the reference reads it.
+
+## What a document is
+
+A document has a **kind** and a **language**, and they are two things.
+
+- The **kind** names the extractor the kernel runs: `svelte` is `svelte-extractor.ts`.
+- The **language** is the tag the file is indexed under, the one `detectLanguage` gives it and the
+  one decode stamps on every node and reference the result carries.
+
+For Svelte both are `svelte`. They part elsewhere: a Delphi form is kind `dfm` in a `pascal` file,
+a `.cfs` file would be kind `cfml` in a `cfscript` file, an Objective-C++ file kind `objcpp` in an
+`objc` file. Keeping them apart is what lets a format whose files share a language with a grammar
+language be read by the right extractor without a second language id.
+
+A document's text is read in three steps:
+
+1. **Scan.** The format's own scanner reads the markup (for Svelte, `sfcMarkupElements` in
+   `sfc-script.ts`): the `<script>` and `<style>` elements, their attributes, and the lines they
+   cover.
+2. **Parts.** Each embedded script is a **part**: a text and a language. The kernel reads it with
+   that language's walker, the same one a whole `.ts` or `.js` file is read with, and gets back
+   what `new TreeSitterExtractor(filePath, text, language).extract()` returns.
+3. **Fold.** The format's extractor folds each part's result into the document's (for Svelte,
+   `foldScriptResult`): the part's file node is dropped, what it holds at its top level the
+   component holds, and its lines are moved to where the script sits in the file. Then the
+   format adds what it reads from the markup itself (Svelte: the calls in `{…}` expressions,
+   the `<Pascal>` component tags, and the rune filter over every reference).
+
+## The entry and routing
+
+The kernel exports `extractDocument(filePath, content, kind, language, parseBudgetMs)` next to
+`extractFile(filePath, content, language, …)`. `extractFile` reads no document.
+`contractInfo().documents` lists the kinds a binary reads, apart from its languages; a binary built
+before documents lists none, and every template file stays with its TypeScript extractor.
+
+On the TypeScript side (`src/extraction/kernel/index.ts`):
+
+- `DOCUMENT_KINDS` maps a language to the kind its files are read as (`svelte → svelte`), and
+  `documentKindOf(filePath, language)` is where a kind that depends on the path (a `.cfs` file, a
+  `.dfm`) will be decided.
+- A document is routed by its **language**, like any file: `svelte` is in `DEFAULT_ROUTED`, can be
+  named in `CODEGRAPH_KERNEL_LANGS`, and `CODEGRAPH_KERNEL=0` turns it off with everything else.
+- `documentRoute` also asks that the binary reads the kind (`kernelReadsDocument`) and that the
+  grammars the reference reads the parts with are loaded (`DOCUMENT_PART_GRAMMARS`). The reference
+  reports a grammar that did not load as the part's error; the kernel has every grammar compiled in,
+  so it reads a document only where the reference could read each part.
+- `tryKernelExtract` and `tryKernelExtractRaw` run `extractDocument` for a document route and
+  `extractFile` otherwise. `extractFromSource` asks the kernel first and runs the format's extractor
+  when it answers null, as it does for any language.
+
+**The parse worker's fast path.** The worker hands the kernel's raw buffers to the store thread,
+which decodes them with the file's detected language. A document's result is decoded with the
+same language the in-thread path uses (`svelte`), so documents take the fast path. Measured on the
+main thread, medians of 7: decoding and cloning a result costs 403 ms against 337 ms for the raw
+buffers on carbon-components-svelte, 263 against 198 ms on shadcn-svelte, 27 against 21 ms on the
+SvelteKit repository. A test decodes the raw buffers and the in-thread result of the same file and
+asserts they are equal.
+
+## The deferral classes
+
+A document the kernel defers returns `defer:<class>: …`, and the reference reads it. Each class is
+counted by the parity sweep (`scripts/kernel-parity.mjs`, documents mode) and pinned by a test in
+`__tests__/kernel-document-parity.test.ts`.
+
+| Class | When |
+|---|---|
+| `part-deferred` | A part's walker deferred: a tree with an error and a character outside ASCII, under the part language's error-tree policy. |
+| `part-timeout` | A part's parse ran past the document's deadline (one deadline for the whole document). |
+| `part-preparse` | The part's language has a `preParse` hook that might change the part. The hooks are not ported yet: TypeScript's `EXPORT_TYPE_STAR_HINT` and `VARIANCE_HINT` (each by the hook's own cheap test); TypeScript's `blankFlowSyntax`, for a TypeScript or TSX part when the document's path ends in `.js`, `.jsx`, `.mjs` or `.cjs` (case-sensitive), which a document's path can, since a file is a document by its language and a project can map any extension to Svelte (tested by the path alone, wider than the reference's path-and-`@flow` test, never narrower); and JavaScript's `mayHoldJsx` (a `</` or `/>` in the text). |
+| `part-errors` | A part's walker wrote an error the document cannot read back as a value. No walker writes one today; only the one warning the walkers write (no symbols) is recognised, exactly. Pinned by a Rust test. |
+| `scan-budget` | The markup scan passed its work budget (64 steps a code unit plus 2^20). The reference's scanner rescans a line in a few corners (an escaped quote after an escaped quote, repeated); the port counts its steps and defers rather than spend what the reference spends. |
+| guards | The whole document runs under the walker's guards: the stack guard (`defer: nesting too deep for the native walker`) and the arena budget. |
+
+On the Svelte projects below, 75 of 6,963 documents deferred, all of them `part-preparse`:
+69 for `mayHoldJsx` (a JavaScript script holding `</` or `/>`, usually in a string) and 6 for
+`VARIANCE_HINT`. Porting the `preParse` hooks reads them too.
+
+## The text model
+
+The reference computes every offset, column and length in UTF-16 code units, and its patterns are
+written without the `u` flag, so they match code units, not characters. `doc/text.rs` holds a
+document's text as code units and gives the scanners JavaScript's classes: `\s` (U+FEFF in, U+0085
+out), ASCII `\w` and `\b`, `.` that takes half of a surrogate pair, `split('\n')`, `trim()`,
+`indexOf`, and the line of an offset from a table built once per text. No scan reads a Rust `char`.
+
+Every pattern of `sfc-script.ts` and `svelte-extractor.ts` is ported by hand, without a regex
+crate: they use the sticky flag, backreferences, lazy bodies and lookaheads, and each is matched as
+the JavaScript engine backtracks it, with a comment saying how. Lines with CRLF, a lone CR, U+2028,
+a BOM, a last line without a newline and a last line outside the BMP each have a test.
+
+## Parts
+
+`doc/parts.rs` reads a part with the language's walker under the document's guards, and owns what
+`TreeSitterExtractor.extract` and the kernel's TypeScript route do around a walk:
+
+- the `preParse` hook (deferred, above), tested on the part's text and the document's path: the
+  reference reads a part with `new TreeSitterExtractor(documentPath, text, language)`, so every
+  test it makes of a path is made on the document's, and the walker is given the same path;
+- `commonJsRequireRefs`, ported with the comment stripper it reads through.
+
+A part's rows come back through `doc/values.rs` as values; the fold (`doc/fold.rs`, line for line
+`foldScriptResult`) moves them and the document writes them once. **No walker is changed for
+documents.** A part is checked alone too: `debugPart` returns what the reference's
+`TreeSitterExtractor` returns for one script, and a gate compares every script block of the corpora
+that way.
+
+## The wire
+
+Documents ride the same five buffers as a grammar language. ABI 3 changes one thing, the reference
+row's language:
+
+- **byte 5** keeps its flags; bit 0 still says the row carries a `filePath`;
+- **byte 6** is the reference's language: `0` none, `1` the file's own (the language decode is
+  called with), `2 + i` the id `REF_LANGUAGE_IDS[i]`;
+- **byte 7** is padding.
+
+`REF_LANGUAGE_IDS` is the list of every language id as of ABI 3 (the same order as `LANGUAGES` in
+`src/types.ts`) and only grows at its end. The binary lists its copy in
+`contractInfo().refLanguages` and the loader refuses a binary whose list differs. A reference's
+language and its `filePath` are independent: a Razor script reference carries both, a Delphi form's
+neither.
+
+A **node's** language is the file's, stamped by decode, unless the node's `extra_json` names
+another: decode applies `extraJson` after it stamps the language, so `{"language":"cpp"}` on a
+node of an `objc` file decodes as a `cpp` node. A decode-level test pins it, with the reference
+language codes and the out-of-range check, on buffers built by hand.
+
+The other template formats' results were read for their shapes (Vue, Astro, Liquid, Razor, CFML,
+Delphi forms, MyBatis, Objective-C++): every field they set fits these buffers.
+
+## Svelte results
+
+Eight Svelte projects (the SvelteKit repository, svelte.dev, shadcn-svelte,
+carbon-components-svelte, the RealWorld app, learn.svelte.dev, svelte-spa-router, a sites
+repository) and this repository's own viewer (`ui/src`):
+
+- **Documents:** 6,963, of which 6,888 read by the kernel and 75 deferred (above); 0 differences
+  from the reference, 0 kernel failures.
+- **Parts alone:** 6,321 script blocks (3,796 TypeScript, 2,525 JavaScript), 6,246 read, 0
+  differences, the same 75 deferred.
+- **Graphs:** each project indexed with the kernel and with `CODEGRAPH_KERNEL=0` gives the same
+  graph as the build before this change.
+- **Damaged texts** (each document with one random edit, three copies, two seeds): 41,778
+  texts, 0 differences, 0 failures, 0 timeouts; 1,765 deferred (976 `part-deferred`, 789
+  `part-preparse`).
+- **Scrambled texts** (5 to 95 of a document's own tokens, eight a document, two seeds):
+  111,408 texts, 0 differences, 0 failures; 3,123 deferred (2,174 `part-deferred`, 949
+  `part-preparse`).
+- **Adversarial texts** (built to break the scanners: stray delimiters, unclosed tags and
+  quotes, CRLF, BOM, characters outside the BMP), two seeds: 44,517 texts, 0 differences, 0
+  failures; deferred 3,267 `part-preparse`, 1,158 `part-deferred`, 21 `scan-budget`.
+- **Other formats through the Svelte entry:** 11,434 files of 26 projects in other languages and
+  the test fixtures, read as Svelte components: 0 failures, 0 differences, 2 deferred.
+- **Speed** (macOS, medians of 7, interleaved), whole projects through the engine's path:
+  carbon-components-svelte 502 ms against 728 ms for the reference, shadcn-svelte 222 against
+  341 ms, the SvelteKit repository 22 against 27 ms. Generated files at 0.3, 1.2 and 3.9 MB, the
+  kernel against the reference: mostly markup with many expressions 5 / 12 / 42 ms against
+  9 / 17 / 54 ms; one large TypeScript script 68 / 270 / 886 ms against 138 / 532 / 1,690 ms;
+  very many component tags and no script 3 / 11 / 40 ms against 8 / 141 / 1,379 ms. The kernel
+  grows with the file's size in every shape; the reference's markup scan does not in the last.
+  Three projects of other languages (excalidraw, redis, gin) take the same time as before this
+  change.
+
+## A recipe for the next format
+
+1. **Read the reference whole** (the extractor, and every helper it calls), and list its quirks
+   before porting: they are what parity is made of. Svelte's include a template call `{$state(1)}`
+   that gives a reference named `state` (the `\b` before `$` fails), a template column counted from
+   the `{` and so one past the expression, and a rune filter that runs over the script's
+   references too.
+2. **Choose the kind and the language.** Add the kind to `doc::DOCUMENTS` and a match arm to
+   `doc::extract`; on the TypeScript side, to `DOCUMENT_KINDS` (or to `documentKindOf` when the
+   path decides) and its part grammars to `DOCUMENT_PART_GRAMMARS`. Route it by its language.
+3. **Reuse the layer.** `text.rs` for code units and JavaScript's classes, `sfc.rs` for the
+   markup scanner (it already has the Astro host, and the element patterns Vue and Razor read),
+   `parts.rs` for a part, `values.rs` to read a part back and write the result, `fold.rs` for a
+   component's fold.
+4. **Port the patterns by hand**, matched as JavaScript backtracks them, and give any scan that
+   could rescan a step budget and a deferral class of its own.
+5. **Defer what is not sure.** A part whose reading depends on a hook that is not ported, a part
+   the walker defers, a deadline passed: each is a class, counted and pinned by a test.
+6. **Check the wire.** If the format sets a reference language or `filePath`, or gives nodes
+   another language, it already fits; anything else is an ABI change.
+7. **Prove it:** the parity sweep over real projects in documents mode, the parts gate, graphs
+   against the base build with both parsers, damaged and scrambled sweeps of two seeds, the
+   adversarial profile, the format's entry over other files, speed at 0.3, 1.2 and 3.9 MB in
+   several shapes, and the regression gate.

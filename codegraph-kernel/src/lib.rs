@@ -64,6 +64,7 @@ mod objc;
 mod pascal;
 mod cobol;
 mod cfscript;
+mod doc;
 #[cfg(test)]
 mod timing;
 
@@ -106,6 +107,13 @@ pub struct ContractInfo {
     pub edge_kinds: Vec<String>,
     /// Languages this binary can extract (routing is still TS-side policy).
     pub languages: Vec<String>,
+    /// The document kinds this binary reads whole (`doc/mod.rs`, read by
+    /// `extract_document`): template formats, apart from the languages, so a
+    /// loader that knows none keeps every template file on the TypeScript path.
+    pub documents: Vec<String>,
+    /// The language ids a reference row's language byte indexes
+    /// (`buffers::REF_LANGUAGE_IDS`, from 2): checked equal to the loader's.
+    pub ref_languages: Vec<String>,
 }
 
 /// Grammar identity for the grammar-source-parity gate: the wasm grammar and
@@ -128,6 +136,8 @@ pub fn contract_info() -> ContractInfo {
         node_kinds: buffers::NODE_KINDS.iter().map(|s| s.to_string()).collect(),
         edge_kinds: buffers::EDGE_KINDS.iter().map(|s| s.to_string()).collect(),
         languages: langs::LANGUAGES.iter().map(|s| s.to_string()).collect(),
+        documents: doc::DOCUMENTS.iter().map(|s| s.to_string()).collect(),
+        ref_languages: buffers::REF_LANGUAGE_IDS.iter().map(|s| s.to_string()).collect(),
     }
 }
 
@@ -288,6 +298,7 @@ pub fn extract_file(
     // of its depth defers instead of asking for more memory than there is.
     // And a panic anywhere in the walk is this file's error, not the end of
     // the process (panic_guard.rs).
+    // A document (a template format) is read by `extract_document`, not here.
     let out = guarded(parse_budget_ms, content.len(), || match language.as_str() {
         "java" => java::extract(&file_path, &content),
         "python" => python::extract(&file_path, &content),
@@ -325,6 +336,33 @@ pub fn extract_file(
     })
 }
 
+/// Read a whole document (doc/mod.rs): a file of a template format, named by
+/// its kind (`contract_info().documents`), with the file's language, the tag
+/// the caller decodes the result with (`svelte` for a Svelte component; a
+/// kind and a language are two things: a Delphi form is kind `dfm` in a
+/// `pascal` file). The same five buffers as `extract_file`, under the same
+/// guards, the whole document at once: the markup scan, every part's walk and
+/// the fold. A document the kernel cannot be sure to read as the reference
+/// does is a `defer:` error, and the format's TypeScript extractor reads it.
+#[napi]
+pub fn extract_document(
+    file_path: String,
+    content: String,
+    kind: String,
+    language: String,
+    parse_budget_ms: Option<u32>,
+) -> Result<ExtractBuffers> {
+    let out = guarded(parse_budget_ms, content.len(), || doc::extract(&file_path, &content, &kind, &language))
+        .map_err(Error::from_reason)?;
+    Ok(ExtractBuffers {
+        meta: out.meta.into(),
+        nodes: out.nodes.into(),
+        edges: out.edges.into(),
+        refs: out.refs.into(),
+        arena: out.arena.into(),
+    })
+}
+
 /// One extraction as `extract_file` runs it: under the panic guard, the
 /// parse deadline, the stack guard and the arena budget.
 fn guarded<T>(
@@ -333,6 +371,45 @@ fn guarded<T>(
     f: impl FnOnce() -> std::result::Result<T, String>,
 ) -> std::result::Result<T, String> {
     panic_guard::catch(|| parse_budget::with_budget(parse_budget_ms, || stack::run_guarded(source_len, f)))
+}
+
+/// Test support: one part of a document read alone (`doc/parts.rs`), as
+/// `new TreeSitterExtractor(filePath, content, language).extract()` returns
+/// it, under `extract_file`'s guards: the same five buffers, or the `defer:`
+/// error that would defer the document holding it.
+#[napi]
+pub fn debug_part(file_path: String, content: String, language: String, parse_budget_ms: Option<u32>) -> Result<ExtractBuffers> {
+    let out = guarded(parse_budget_ms, content.len(), || doc::extract_part(&file_path, &content, &language))
+        .map_err(Error::from_reason)?;
+    Ok(ExtractBuffers {
+        meta: out.meta.into(),
+        nodes: out.nodes.into(),
+        edges: out.edges.into(),
+        refs: out.refs.into(),
+        arena: out.arena.into(),
+    })
+}
+
+/// Test support: one scanner of a document's text as JSON (`doc::debug`):
+/// `op` names the function of `src/extraction/sfc-script.ts` (or a part's
+/// hook test) it ports, `arg` its second argument (for the hook test, the
+/// part's language, a newline, and the document's path).
+#[napi]
+pub fn debug_document(op: String, content: String, arg: String) -> Result<String> {
+    panic_guard::catch(|| doc::debug(&op, &content, &arg)).map_err(Error::from_reason)
+}
+
+/// Test support: a panic raised inside a document's read (after its scan,
+/// its parts and its fold have run on `content` as a Svelte component), under
+/// `extract_file`'s guards, so a test can show a document's panic is that
+/// file's error and the next file is read.
+#[napi]
+pub fn debug_document_panic(content: String, parse_budget_ms: Option<u32>) -> Result<()> {
+    guarded(parse_budget_ms, content.len(), || -> std::result::Result<(), String> {
+        doc::extract("panic.svelte", &content, "svelte", "svelte")?;
+        panic!("a panic inside a document")
+    })
+    .map_err(Error::from_reason)
 }
 
 /// Test support: a real panic (`kind` 0 to 3, see `panic_guard::provoke`)
