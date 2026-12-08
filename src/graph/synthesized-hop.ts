@@ -92,6 +92,12 @@ export function describeSynthesizedHop(edge: Edge | null | undefined): Synthesiz
       // Go: a call through a struct field holding a function, `d.refreshf(ctx)`;
       // `via` is the field it was copied from, which the wiring site writes.
       return hop(`func field ${quoted(m.field, 'a func field')}${m.via ? ` (set from \`${String(m.via)}\`)` : ''}`);
+    case 'protobuf-contract':
+      // Generated code onto the `.proto` declaration it was generated from.
+      return hop(
+        `generated from ${quoted(m.protoName, 'a .proto declaration')}${m.tag !== undefined ? ` (tag ${String(m.tag)})` : ''}`,
+        m.match === 'declaring-type' ? ' — the generated type that declares it' : '',
+      );
     default:
       // redux-thunk, cpp-override, gin-middleware-chain, flutter-build, …
       return hop(by.replace(/-/g, ' '));
