@@ -21,13 +21,17 @@ pub mod csharp;
 pub mod kotlin;
 pub mod pascal;
 pub mod typescript;
+pub mod php;
+pub mod swift;
+pub mod vbnet;
+pub mod cobol;
 
 use crate::jstext::{is_space, starts_with_ascii};
 
 /// The language ids whose `preParse` this binary applies itself
 /// (`contract_info().pre_parse`). `tsx` is TypeScript's extractor
 /// (`languages/index.ts`), and its hook TypeScript's.
-pub const PRE_PARSE: [&str; 5] = ["csharp", "typescript", "tsx", "kotlin", "pascal"];
+pub const PRE_PARSE: [&str; 9] = ["csharp", "typescript", "tsx", "kotlin", "pascal", "php", "swift", "vbnet", "cobol"];
 
 /// What the grammar is to parse for a file of `language` at `file_path`
 /// whose text as written is `text`.
@@ -59,6 +63,11 @@ pub fn apply(language: &str, file_path: &str, text: &str) -> Result<Prepared, St
         "kotlin" => return Ok(Prepared { text: kotlin::prepare(text)?, re_exports_as_written: false }),
         // Pascal's hook reads an ASCII text on its bytes and writes its text itself.
         "pascal" => return pascal::pre_parse(text).map(|text| Prepared { text, re_exports_as_written: false }),
+        "php" => php::pre_parse(text),
+        "swift" => swift::pre_parse(text),
+        // A line feed appended to the string: nothing to convert.
+        "vbnet" => return Ok(Prepared { text: vbnet::ensure_trailing_newline(text), re_exports_as_written: false }),
+        "cobol" => cobol::pre_parse(text),
         _ => return Err(format!("the kernel applies no pre-parse hook for {language}")),
     };
     let Some(units) = units else {
@@ -67,10 +76,44 @@ pub fn apply(language: &str, file_path: &str, text: &str) -> Result<Prepared, St
     let rewritten = units_to_string(&units)?;
     // A hook returns units only when it wrote a space over a unit that was
     // none (a `#`, a `|`, a `?`, `typeof`, `opaque`, `...`, `type`, `in`,
-    // `out`), so the text differs from the one written.
+    // `out`), so the text differs from the one written. PHP writes a bracket
+    // over a brace, Swift moves a `&` to another line, COBOL adds units.
     debug_assert!(rewritten != text);
-    let re_exports_as_written = language != "csharp" && typescript::blanks_export_type_star_str(text);
+    // TypeScript's `reExportAsWritten`: no other language reads as written.
+    let re_exports_as_written = matches!(language, "typescript" | "tsx") && typescript::blanks_export_type_star_str(text);
     Ok(Prepared { text: Some(rewritten), re_exports_as_written })
+}
+
+/// `parseBudgetMs`'s steps (`resolveParseBudgetMs`, src/extraction/parse-budget.ts):
+/// the budget grows by `BUDGET_STEP_MS` for every `BUDGET_STEP_UNITS` units
+/// of the text parsed, up to `max(base, BUDGET_SCALED_MAX_MS)`.
+const BUDGET_STEP_UNITS: usize = 100_000;
+const BUDGET_STEP_MS: u32 = 10_000;
+const BUDGET_SCALED_MAX_MS: u32 = 20_000;
+
+/// The parse budget for the text a hook wrote, from the budget the route
+/// computed for the text as written (`indexParseBudgetMs(source.length)`):
+/// the reference computes it from the text it parses
+/// (`indexParseBudgetMs(parsed.length)`), and a hook that changes the text's
+/// length (VB.NET, COBOL) can move it across a step. Every hook that does
+/// only makes the text longer.
+///
+/// With `base` the route's base budget and `k` a text's number of whole
+/// steps, the budget is `min(base + k * STEP, max(base, MAX))`. A budget `b`
+/// at or past `MAX` is the cap (when `base >= MAX`, `b = base` whatever the
+/// length; else `b = MAX`, and a longer text is capped too), and stays. A
+/// budget under `MAX` is `base + k_written * STEP`, uncapped, so the text the
+/// hook wrote gets `min(b + (k_rewritten - k_written) * STEP, MAX)`. The same
+/// budget when the length did not change, and `None` (no budget) stays.
+pub fn rewritten_budget(route_ms: Option<u32>, written: &str, rewritten: Option<&str>) -> Option<u32> {
+    let (Some(b), Some(rewritten)) = (route_ms, rewritten) else { return route_ms };
+    if rewritten.len() == written.len() || b >= BUDGET_SCALED_MAX_MS {
+        return route_ms;
+    }
+    let units = |t: &str| t.chars().map(char::len_utf16).sum::<usize>();
+    let (kw, kr) = (units(written) / BUDGET_STEP_UNITS, units(rewritten) / BUDGET_STEP_UNITS);
+    let steps = u32::try_from(kr.saturating_sub(kw)).unwrap_or(u32::MAX);
+    Some(b.saturating_add(steps.saturating_mul(BUDGET_STEP_MS)).min(BUDGET_SCALED_MAX_MS))
 }
 
 /// The cheap test of [`apply`] alone: whether `language`'s hook might change
@@ -82,6 +125,10 @@ pub fn may_change(language: &str, file_path: &str, text: &str) -> bool {
         "typescript" | "tsx" => typescript::may_change(file_path, text),
         "kotlin" => kotlin::may_change(text),
         "pascal" => pascal::may_change(text),
+        "php" => php::may_change(text),
+        "swift" => swift::may_change(text),
+        "vbnet" => vbnet::may_change(text),
+        "cobol" => cobol::may_change(text),
         _ => false,
     }
 }
@@ -252,6 +299,30 @@ pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
         "rewrite_kotlin_nullable_receivers" => text_out(kotlin::rewrite_kotlin_nullable_receivers(&units)),
         // The whole hook read as UTF-16 units, the other reading of an all-ASCII text.
         "kotlin_units" => text_out(kotlin::pre_parse_units(text)),
+        "php_code_only" => text_out(Some(php::php_code_only(&units))),
+        "php_brace_offsets_as_brackets" => text_out(php::php_brace_offsets_as_brackets(&units)),
+        "join_swift_composition_continuations" => text_out(swift::join_swift_composition_continuations(&units)),
+        // `COMPOSITION_HEAD.test(line)` and `COMPOSITION_CONTINUATION.exec(line)` on one line.
+        "composition_head" => Ok(swift::composition_head(&units).to_string()),
+        "composition_continuation" => Ok(match swift::composition_continuation(&units) {
+            Some((amp, end)) => format!("[{amp},{end}]"),
+            None => "null".to_string(),
+        }),
+        "ensure_trailing_newline" => {
+            let mut json = String::new();
+            crate::doc::values::push_json_str(&mut json, vbnet::ensure_trailing_newline(text).as_deref().unwrap_or(text));
+            Ok(json)
+        }
+        // COBOL's free-format test: the deciding line's index and its indent, on units and on bytes.
+        "cobol_deciding_line" | "cobol_deciding_line_bytes" => {
+            let found = if name == "cobol_deciding_line" {
+                cobol::deciding_line(units.as_slice(), units.len())
+            } else {
+                cobol::deciding_line(text.as_bytes(), text.len())
+            };
+            Ok(found.map_or_else(|| "null".to_string(), |(line, indent)| format!("[{line},{indent}]")))
+        }
+        "terminate_sql_includes" => text_out(cobol::terminate_sql_includes(&units)),
         // `arg` is the language, a newline and the path: the cheap test of `apply`.
         "may_change" => {
             let (language, path) = arg.split_once('\n').unwrap_or((arg, ""));
@@ -353,5 +424,59 @@ mod tests {
             }
             assert!(apply(language, path, "").unwrap().text.is_none());
         }
+    }
+
+    /// PHP, Swift, VB.NET and COBOL write no half of a pair either: PHP
+    /// writes `[` and `]` over ASCII braces, Swift moves a `&` from between
+    /// ASCII units to after one, VB.NET appends a line feed, COBOL puts ASCII
+    /// at a line's start, after `END-EXEC`, or over the space or tab after it.
+    /// A pair beside every construct each rewrites stays whole.
+    #[test]
+    fn no_hook_writes_half_a_pair_php_swift_vbnet_cobol() {
+        for (language, shape) in [
+            ("php", "😀<?php 😀$a😀{0}😀; $b->c{'😀'}; <<<E\n😀{$d{1}}\nE;\n😀"),
+            ("swift", "😀\n  let a: A😀\n  & 😀B\n  typealias C = D\n  & 😀\n"),
+            ("vbnet", "Module M😀"),
+            ("cobol", "😀\nID DIVISION.😀\n😀 EXEC SQL INCLUDE A END-EXEC\n 😀\n EXEC SQL INCLUDE B END-EXEC 😀"),
+            ("cobol", "       ID DIVISION.😀\n EXEC SQL INCLUDE A END-EXEC\t😀\n😀"),
+        ] {
+            for text in [shape.to_string(), shape.replace('😀', "")] {
+                let out = apply(language, "a.x", &text).expect("no deferral");
+                let t = out.text.expect("the hook changes the text");
+                // Every pair of the text is in the output, and no surrogate stands alone.
+                assert_eq!(t.matches('😀').count(), text.matches('😀').count(), "{language} {text:?}");
+                assert!(String::from_utf16(&units_of(&t)).is_ok(), "{language} {text:?}");
+            }
+        }
+    }
+
+    /// The budget for the text a hook wrote, against `resolveParseBudgetMs`
+    /// computed directly from each length, for bases under, at and over the
+    /// cap and lengths on each side of a step.
+    #[test]
+    fn the_budget_follows_the_text_the_hook_wrote() {
+        let resolve = |base: u32, len: usize| -> u32 {
+            let scaled = base + (len / BUDGET_STEP_UNITS) as u32 * BUDGET_STEP_MS;
+            scaled.min(base.max(BUDGET_SCALED_MAX_MS))
+        };
+        for base in [0u32, 1, 50, 5_000, 9_999, 10_000, 15_000, 19_999, 20_000, 25_000] {
+            for (w, grow) in [(0usize, 1usize), (99_999, 1), (99_999, 2), (100_000, 1), (99_993, 7), (99_990, 20_000), (150_000, 60_000), (199_999, 1), (250_000, 1), (5, 0)] {
+                let written = "a".repeat(w);
+                let rewritten = "a".repeat(w + grow);
+                let got = rewritten_budget(Some(resolve(base, w)), &written, Some(&rewritten));
+                assert_eq!(got, Some(resolve(base, w + grow)), "base {base} written {w} rewritten {}", w + grow);
+            }
+        }
+        // Units, not bytes: a text outside ASCII is counted in UTF-16 units.
+        let written = "é".repeat(99_999);
+        let rewritten = format!("{written}\n");
+        assert_eq!(rewritten_budget(Some(10_000), &written, Some(&rewritten)), Some(20_000));
+        let wide = "😀".repeat(50_000); // 100,000 units, 200,000 bytes
+        assert_eq!(rewritten_budget(Some(20_000), &wide, Some(&format!("{wide}\n"))), Some(20_000));
+        let short = "😀".repeat(49_999); // 99,998 units
+        assert_eq!(rewritten_budget(Some(10), &short, Some(&format!("{short}\n"))), Some(10));
+        assert_eq!(rewritten_budget(Some(10), &short, Some(&format!("{short}\n\n"))), Some(10_010));
+        assert_eq!(rewritten_budget(None, "a", Some("a\n")), None);
+        assert_eq!(rewritten_budget(Some(7), "a", None), Some(7));
     }
 }

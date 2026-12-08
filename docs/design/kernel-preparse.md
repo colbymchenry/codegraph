@@ -13,10 +13,11 @@ emission order, quirks included. The TypeScript hooks stay, as the reference and
 
 ## What a hook is
 
-`preParse(source, filePath)` returns the text the grammar parses. Every hook the kernel applies so
-far keeps the text's length in UTF-16 code units: it replaces a construct the grammar lacks with
-spaces (`#if` lines in C#, `type` in TypeScript's `export type *`, `in` and `out` in a type
-parameter list, Flow's own syntax). `TreeSitterExtractor.extract` applies it and then reads
+`preParse(source, filePath)` returns the text the grammar parses. Most hooks keep the text's length
+in UTF-16 code units: they replace a construct the grammar lacks with spaces (`#if` lines in C#,
+`type` in TypeScript's `export type *`, `in` and `out` in a type parameter list, Flow's own
+syntax), a brace with a bracket (PHP), or move a unit to another line (Swift); VB.NET's and
+COBOL's make it longer. `TreeSitterExtractor.extract` applies it and then reads
 everything from the text it wrote, with three exceptions, each a flag of the extractor:
 
 | Flag | Language | What is read from the text as written |
@@ -60,13 +61,16 @@ narrower:
 A hook whose output is not well-formed UTF-16 (half of a surrogate pair) cannot be held by the
 kernel: `apply` defers (`defer: preparse-ill-formed`) and the reference reads the file. None of the
 three hooks can write one: C#'s blanks from a `#` to a line feed, so a pair is blanked whole or not
-at all; TypeScript's blank ASCII units and JavaScript's spaces, all in the BMP. A Rust test pins it
-on a pair beside every construct each hook rewrites.
+at all; TypeScript's blank ASCII units and JavaScript's spaces, all in the BMP. Nor can PHP's (an
+ASCII bracket over an ASCII brace), Swift's (a `&` moved from between ASCII units to after one),
+VB.NET's (a line feed appended) or COBOL's (ASCII at a line's start, after `END-EXEC`, or over the
+space or tab after it). A Rust test pins it on a pair beside every construct each hook rewrites.
 
 ## The entry and the contract
 
 `contractInfo().preParse` lists the language ids whose hook the binary applies: `csharp`,
-`typescript`, `tsx` (`tsx` is TypeScript's extractor, and its hook TypeScript's). For such a
+`typescript`, `tsx` (`tsx` is TypeScript's extractor, and its hook TypeScript's), `kotlin`,
+`pascal`, `php`, `swift`, `vbnet`, `cobol`. For such a
 language the route calls a second export, `extractFileAsWritten(filePath, sourceAsWritten,
 language, parseBudgetMs)`, which applies the hook (under the panic guard) and then extracts the
 text it wrote under the same guards as `extractFile`, the arena budget set by the rewritten text's
@@ -129,16 +133,17 @@ The kernel's reading is the reference's in both.
 
 Seams for the other shapes, each the next language's:
 
-- **Pascal's `signatureAsWritten`**: today the route passes the text as written as `extractFile`'s
-  fifth argument. When Pascal's hook is in the kernel, `extractFileAsWritten` has both texts and
-  hands the walker the text as written itself; Pascal keeps reading by row and column (its hook
-  keeps rows).
+- **Pascal's `signatureAsWritten`** (done, see "Pascal" below): the hoist passes the text as
+  written as `extractFile`'s fifth argument; with Pascal's hook in the kernel,
+  `extractFileAsWritten` has both texts and hands the walker the text as written itself; Pascal
+  keeps reading by row and column (its hook keeps rows).
 - **JavaScript's `readAsWritten`**: the walker parses the rewritten text and reads every text from
   the source as written, at the same byte offsets (a stand-in replaces an ASCII word with an ASCII
   word of its length); `standInStored` and its hand-off to the wasm extractor end.
-- **A hook that changes the text's length** (VB.NET, COBOL): nothing is read as written. The parse
-  budget the route passes is computed from the text as written; for these the kernel must use the
-  rewritten length, as the route does when it hoists.
+- **A hook that changes the text's length** (VB.NET, COBOL, done): nothing is read as written. The
+  parse budget the route passes is computed from the text as written; the kernel moves it to the
+  rewritten text's (`preparse::rewritten_budget`), and the route takes the budget a timeout names
+  from the kernel's message (`ranPast`). See "The parse budget of a longer text" below.
 
 ## Documents' parts
 
@@ -470,6 +475,158 @@ Pascal's `rtl/` and `packages/` (`.pas`, `.dpr`, `.dpk`, `.lpr` and the `.inc` f
   extraction through the engine against the build before the change: mORMot2 3,466 against 3,629
   ms, the JCL 2,319 against 2,418 ms, DelphiMVCFramework 2,001 against 2,099 ms (4 to 5% faster).
 
+## PHP, Swift, VB.NET and COBOL
+
+Four small hooks, each in its own file of `codegraph-kernel/src/preparse/`. Two keep the text's
+length (PHP, Swift); two make it longer (VB.NET, COBOL), which moves the parse budget (below).
+Nothing of theirs is read as written: each walker reads the text the hook wrote, as the reference
+does, so `Prepared` has no new field.
+
+**PHP** (`php.rs`): `phpBraceOffsetsAsBrackets`, with `phpCodeOnly`. An old string offset,
+`$s{0}` or `$this->name{0}`, becomes `$s[0]`: the `{` and the `}` that pairs with it by depth in
+the code-only text are written as `[` and `]` in the source. The cheap test is the reference's own
+first test, `/(?:\$|->)[A-Za-z_]\w*\{/`, read exactly on the bytes (ASCII only). `phpCodeOnly` is
+the reference's scanner step for step: any `<?` opens PHP and is kept, `?>` closes it; `//` and a
+`#` that is not `#[` run to a line feed or `?>` (a `\r` ends nothing); `/*` to past the next `*/`
+found two units on; a quote to the same quote, a backslash skipping one unit, both quotes kept (an
+unclosed string, and a backslash at the last unit, run to the end); `<<<` opens a heredoc or nowdoc
+only when `/^<<<[ \t]*(["']?)([A-Za-z_]\w*)\1\r?\n/` matches within the 200 units the reference
+slices (a longer head is three units stepped over, and its quote then opens a string), and the
+body runs to the end of the first line, from the body's start, that begins with spaces or tabs and
+the label as a whole word (`^` after `\n`, `\r`, U+2028 and U+2029: the reference builds the
+closing pattern with the `m` flag; a nested heredoc's line can close the outer one). Only `\n` and
+`\r` are kept in what is blanked. The offset pattern is then matched with `g` on the code-only
+text, from the end of each match, so a `{` inside a pair already turned is still looked at; the
+pairing is computed once for the whole text with a stack (each `{` is popped by the first `}` at
+which the depth counted from it returns to 0, the reference's walk), where the reference walks
+from each offset to its pair, so an unclosed offset no longer costs a pass to the end. The hook
+writes ASCII over ASCII: it cannot write half of a pair.
+
+**Swift** (`swift.rs`): `joinSwiftCompositionContinuations`. The cheap test is the reference's
+own, `/\n[ \t]*&[ \t]/`, read exactly on the bytes. Lines are split on `\n` alone (a `\r` stays
+at the end of its line). A continuation, `/^([ \t]*)&([ \t]+)(?=\S)/`, is matched by hand (the
+gap gives nothing back, and `\S` refuses a `\r`, a no-break space, U+2028 and a BOM). Its head is
+found by walking up over continuation lines of the original text, to line 0 at most, and must
+match `COMPOSITION_HEAD`, the one pattern here that backtracks:
+`^[ \t]+(?:@[\w.]+(?:\([^)]*\))?\s*)*(?:[a-z]+(?:\([a-z]+\))?\s+)*(?:typealias|let|var)\s`. An
+attribute's name gives units back, and that matters: `@Alet x` is a head (the attribute `@A`,
+then `let`), and so are `@alazy let x` and `@A(x)let x`; `letter = 1` is none, `var\r` is one.
+The port is a loop over the attributes with one way on from each (a name cut short leaves a
+`[\w.]` unit, after which only the modifiers and the keyword can follow, and those cuts share
+the tail after the name, tried once), then the modifiers as one chain of places with the keyword
+tested at each: linear in the line, where the engine can take its square, and with no recursion,
+so a line of thousands of attributes cannot run the stack out. The `&` moves to the end of the
+line above as it now is (an earlier step may have taken that line's own `&`), before its `\r`,
+when that line ends in `\w`, `>`, `)`, `]`, `?` or `!` and holds no `//`. In one buffer: only
+the units between the two lines' `&` and end move, one place. A run of continuations shares one
+walk up and one head test, where the reference walks and tests once per line of the run.
+
+**VB.NET** (`vbnet.rs`): `ensureTrailingNewline`, `source.endsWith('\n') ? source : source +
+'\n'`, on the string (an ASCII unit appended, nothing to convert). The empty text becomes `\n`.
+
+**COBOL** (`cobol.rs`): the free-format shift, then `terminateSqlIncludes` on every file. The
+deciding line is the first, by `/\r?\n/`, that matches
+`/^([ \t]*)(IDENTIFICATION\s+DIVISION|ID\s+DIVISION|PROGRAM-ID\b|\d{2}[ \t]+[A-Za-z])/i`; the
+file is free-format when its indent is under 7. Read on lines split by `\n` (the lines differ by
+a final `\r`, which no match reaches and which `\b` reads as the line's end), on units or on the
+bytes alike (`Seq`). A free-format file's first line gets `CGWIDE ` in front and every other line
+that is not empty seven spaces (a line of only `\r` is not empty). Then each line (split by `\n`,
+so a `\r` stays) that holds `END-EXEC`, holds no `END-EXEC\s*\.`, and matches
+`^([ \t]*(?:[0-9]{6})?[ \t]+EXEC\s+SQL\s+INCLUDE\s+[A-Za-z0-9$#@-]+\s+END-EXEC)([ \t]|$)`
+gets a period over the space or tab after `END-EXEC`, or appended at the line's end (`$` without
+`m`: a `\r` after `END-EXEC` is no match). The head's indent backtracks: `[ \t]*` gives a unit
+back to `[ \t]+` when no six digits follow it, so an include with no sequence number needs at
+least one space or tab before `EXEC`. Every pattern has the `i` flag and no `u` flag: checked in
+Node over all 65,536 units, no unit from U+0080 up matches any letter, word or class of them
+(U+017F and U+212A match `s` and `k` only with `u`); none of the four hooks calls
+`toLowerCase` or `toUpperCase`. The cheap test is exact for the shift (the deciding line on the
+bytes) and wider for the period (`END-EXEC` in either case anywhere).
+
+### The parse budget of a longer text
+
+The route computes a file's parse budget from the text it hands over (`indexParseBudgetMs`,
+which steps by 10 s for every 100,000 units, up to the larger of the base and 20 s), so for a
+language whose hook the kernel applies, from the text as written; the reference computes it from
+the text the hook wrote. VB.NET's newline and COBOL's shift can carry a text across a step. The
+kernel moves the budget itself (`preparse::rewritten_budget`): a budget under 20 s is uncapped,
+so it is the base plus the written text's steps, and the rewritten text gets the steps it has
+more, capped at 20 s; a budget at or past 20 s is the cap and stays. The parse runs under that
+budget, and a timeout's message names it ("ran past its {ms}ms budget"); the route reads the
+number from the message for such a file (`ranPast`), so the timeout result and the timeout memo
+carry the reference's budget. A hoisted file is unchanged: its budget is the route's own.
+
+### Results (PHP, Swift, VB.NET, COBOL)
+
+Measured on macOS. PHP on 15 projects (Smarty 2.6, PEAR, phpMyAdmin 2.11 and 3.5,
+PHP_CodeSniffer, PHP-Parser, Symfony Console, Monolog, Drupal 6, phpBB 3.0, CakePHP 1.2, PHPExcel,
+Zend Framework 1, CodeIgniter 2, MantisBT 1.2); Swift on 10 (IceCubesApp, the Composable
+Architecture, the Swift compiler's test folder (for the hook sweeps only), Alamofire, SwiftFormat,
+SwiftLint, Kickstarter's iOS app, Mastodon's iOS app, Vapor, SwiftNIO); VB.NET on 3 (mono-basic,
+Roslyn's Visual Basic compiler, workspaces and features, PolicyPlus); COBOL on 5 (1,835 programs
+taken out of GnuCOBOL's test suite, GnuCOBOL's own samples, opensource-cobol, CobolCraft, CardDemo).
+The forms these hooks rewrite are rare in real code (an old PHP string offset, a Swift composition
+continued on its own line), so the texts built from real files and from each hook's vocabulary carry
+most of the proof.
+
+- **The hook alone, real files** (as written): PHP 9,340 files, 82 changed; Swift 20,427, 3
+  changed; VB.NET 6,324, 1,503 changed (no final newline); COBOL 2,222, 261 changed (the shift 258,
+  `terminateSqlIncludes` 3). 0 differences, none missed by the cheap test, none deferred.
+- **Damaged and scrambled** (two seeds): PHP 130,760 texts (three damaged copies and three
+  scrambled texts of each file), 678 changed; Swift 204,270 (three and one), 28 changed; VB.NET
+  113,832 (four and four), 63,404 changed; COBOL 111,100 (twelve and twelve), 7,219 changed. 0
+  differences.
+- **Real files made to hold what the hook rewrites**: PHP's bracket offsets written with braces
+  everywhere in the file (strings, comments and heredocs included), 28,020 texts, 11,927 changed;
+  Swift continuation lines (and `&&`, `&+`, `&x` lines) put after declarations, 40,852 texts, 17,103
+  changed; COBOL's DB2 includes in each of their forms put between lines, half the files shifted to
+  free format, 22,220 texts, 16,636 changed. 0 differences in the hook and in each named function.
+- **Random-token texts** from each hook's vocabulary (two seeds of 60,000 per language; half of
+  them all ASCII): 120,000 each; changed PHP 55,007, Swift 107,321, VB.NET 91,512, COBOL 86,914 (the
+  shift 86,213, the period 4,240). 0 differences in the hook, in each named function alone, in
+  `COMPOSITION_HEAD` and `COMPOSITION_CONTINUATION` on every line, in the deciding line on units and
+  on bytes, and in the cheap test.
+- **The hoisted call against the applied one**: buffers equal on every text both calls read, the
+  same error on every other, on all the texts above (real, damaged, scrambled, made and random).
+- **Extraction**, the route against `CODEGRAPH_KERNEL=0`, full objects in order: 0 differences on
+  every real file (PHP 9,330 read, 10 deferred; Swift 20,178 and 249; VB.NET 6,275 and 49; COBOL
+  2,222 and 0) and on the projects up to mid-size with three damaged copies and four scrambled
+  texts of each file (115,711 texts), but one damaged PHP text, a heredoc's closing label followed by
+  an ideographic space, where the reference's tree has an error and the native one none: the base
+  build gives the same difference (the PHP scanner asks the platform whether a character outside
+  ASCII is a space, the known disagreement of the two parsers), and the hook does not change that
+  text. Every language on the error-tree repositories reads as before this
+  change, file for file and deferral for deferral; the graphs of those 26 repositories and the
+  test fixtures, and of three projects per language, are the same as before, kernel on and off.
+- **The parse budget**: a VB.NET text of 99,999 units and a free-format COBOL text of 99,000 units
+  are parsed under the budget of the text their hook wrote (one step more), and one unit fewer is
+  not (`kernel-preparse-parity.test.ts`).
+- **Speed** (macOS, medians of 7, the hook alone inside the kernel against the TypeScript hook;
+  generated files of 0.3 / 1.2 / 3.9 MB, every shape growing with the size): PHP changed on every
+  line 1.3 / 4.8 / 14.5 ms against 12.8 / 47.9 / 156.2 ms, passing the cheap test and changing
+  nothing 0.6 / 2.5 / 7.6 against 4.5 / 18.3 / 67.0, untouched 0.2 / 0.8 / 2.4 against 0.2 / 1.1 /
+  3.1; Swift changed on every line 0.4 / 1.6 / 5.3 against 1.3 / 7.2 / 24.7, `&` lines under no
+  declaration 0.4 / 1.7 / 5.3 against 1.5 / 7.5 / 27.0, untouched 0.1 / 0.4 / 1.1 against 0.1 /
+  0.5 / 1.5; COBOL free-format 0.7 / 2.8 / 8.6 against 1.1 / 6.0 / 27.7, `END-EXEC` in strings only
+  0.6 / 2.5 / 7.8 against 2.7 / 10.9 / 38.0, untouched 0.3 / 1.2 / 3.8 against 1.1 / 3.6 / 14.3.
+  VB.NET is the one shape where the kernel is slower: TypeScript's `source + '\n'` is a rope, made
+  in no time, and the kernel copies the text (0.09 ms at 3.9 MB, 0.8 ms with the crossing of
+  N-API); the parse flattens the rope anyway. On real projects, the hook alone with the crossing of
+  N-API: phpMyAdmin 13.1 against 57.5 ms, PHP_CodeSniffer 4.4 against 6.7, the Composable
+  Architecture 2.3 against 2.5, the Swift compiler's tests (14,228 files) 35.9 against 34.5 (23.4
+  inside the kernel), mono-basic 3.9 against 0, GnuCOBOL's tests 4.5 against 12.8, CobolCraft 3.8
+  against 5.1. Whole-folder extraction through the engine against the base build: PHP_CodeSniffer
+  474 against 475 ms, Monolog 130 against 129, the Composable Architecture 644 against 649,
+  IceCubesApp 273 against 272, Alamofire 286 against 285, mono-basic's runtime 113 against 112,
+  PolicyPlus 82 against 81, Roslyn's Visual Basic 3,267 against 3,360, CobolCraft 152 against
+  162, CardDemo 162 against 174, GnuCOBOL's tests 596 against 626; phpMyAdmin 1,003 against 952,
+  slower in all seven rounds, which is not the hook: four fifths of that folder's time is one
+  1 MB file (`tcpdf.php`) that both builds send to the wasm extractor (a tree with an error and a
+  character outside ASCII), where the kernel's hook now runs before the deferral (6 ms) and
+  TypeScript's in the fallback, as the base ran TypeScript's in the hoist. The review timed that
+  file alone, twice, ten interleaved rounds of five on each build: its fastest run was 825 and
+  836 ms on this build against 820 and 843 ms on the base, and its medians moved a hundred
+  milliseconds either way with the machine's load. The folder's 51 ms is that file's spread.
+
 ## A recipe for one more language's hook
 
 1. **Read the reference whole**: the hook and every function it calls, and every place
@@ -496,8 +653,12 @@ Pascal's `rtl/` and `packages/` (`.pas`, `.dpr`, `.dpk`, `.lpr` and the `.inc` f
    walker in `extract_file_as_written` (`lib.rs`) and, for a part language, in `parts.rs`; the named
    functions in `debug_step`. If anything is read as written, give the walker the text as written
    (`Prepared`) and read it at the node's UTF-16 offsets (`crate::written`), or by row and column
-   where the hook keeps rows. If the hook changes the length, compute the parse budget from the
-   rewritten text.
+   where the hook keeps rows. If the hook changes the length, the budget is already moved for you
+   (`rewritten_budget`, from the route's budget for the text as written, with no base to hand: the
+   route passes a budget, not its base) and the route's timeout result reads it back (`ranPast`).
+   `apply`'s `re_exports_as_written` is TypeScript's alone: a new arm must not reach it (it tested
+   `language != "csharp"` before PHP, Swift, VB.NET and COBOL, which ran TypeScript's test on their
+   texts for nothing).
 5. **Prove it**: Rust tests for each class, anchor and quantifier edge and the empty text; a section
    of `__tests__/kernel-preparse-parity.test.ts` with fixtures and one inline text per shape, each
    compared hook for hook and result for result in every line-end variant; `kernel-parity.mjs
@@ -511,11 +672,17 @@ Pascal's `rtl/` and `packages/` (`.pas`, `.dpr`, `.dpk`, `.lpr` and the `.inc` f
    pattern's shapes in the vocabulary, not only its tokens. Texts with a character outside ASCII
    mostly defer under policy `Ascii`; keep half of the random texts all ASCII so the extraction is
    compared too. A TSX text of a few dozen units can keep the parser busy past any budget (both
-   parsers; a grammar's, not a hook's), so give random sweeps a short parse budget.
-7. **Traps met in Kotlin's port**: `apply`'s shared tail computes TypeScript's re-export verdict for
-   every language but C#, so a language that reads nothing as written returns from its own arm
-   before it (Kotlin's does), or pays a scan with TypeScript's function for a flag its walker never
-   reads. A function's first test is part of it: the pattern alone matches `is X\tif\tb`, the
+   parsers; a grammar's, not a hook's), so give random sweeps a short parse budget. A test that
+   spies on `extractFile` alone to see that the kernel read a file counts nothing once the kernel
+   applies the language's hook (the route calls `extractFileAsWritten`): spy on both
+   (`kernel-cobol-parity.test.ts`, `kernel-ill-formed-text.test.ts`). A private function of a
+   language's module (`phpCodeOnly`, `terminateSqlIncludes`, `COMPOSITION_HEAD`) is compared by
+   reading it out of the module's source and compiling it alone (`privateOf` in the parity test),
+   never by a copy, and never by exporting it from the module.
+7. **Traps met in Kotlin's port**: `apply`'s shared tail computed TypeScript's re-export verdict for
+   every language but C# (until the tail was narrowed to TypeScript's own ids, step 4), so a
+   language that reads nothing as written returned from its own arm before it (Kotlin's does), or
+   paid a scan with TypeScript's function for a flag its walker never reads. A function's first test is part of it: the pattern alone matches `is X\tif\tb`, the
    function does not (no ` if`), so a table taken from the pattern alone is not the function's;
    take the expectations from the function, and the pattern's own table only where its test holds.
    A rewrite with no exported function (`WHEN_GUARD`, `NULLABLE_RECEIVER_FN`) is compared alone

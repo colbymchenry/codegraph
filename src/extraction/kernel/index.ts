@@ -53,10 +53,12 @@
  * Pre-parse hooks (docs/design/kernel-preparse.md): a language's `preParse`
  * rewrites a file's text just before the grammar parses it. For a language
  * the loaded binary lists in `contractInfo().preParse` (C#, TypeScript, TSX,
- * Kotlin and Pascal), the route hands `extractFileAsWritten` the text as written
- * and the kernel applies the hook itself, reading a re-export's statement from
- * the text as written where TypeScript's hook says so, and Pascal's signatures
- * from the text as written where its hook changed it. For every other language,
+ * Kotlin, Pascal, PHP, Swift, VB.NET and COBOL), the route hands
+ * `extractFileAsWritten` the text as written and the kernel applies the hook
+ * itself, reading a re-export's statement from the text as written where
+ * TypeScript's hook says so and Pascal's signatures where its hook changed
+ * the text, and parsing a text a hook made longer (VB.NET, COBOL) under the
+ * budget the reference gives the text the hook wrote (ranPast). For every other language,
  * and with a binary that lists none, the route applies the hook here and
  * hands `extractFile` the text it wrote (the hoist, preParsedSource), as
  * before. A document's parts get their language's hook inside the kernel,
@@ -714,6 +716,22 @@ function kernelExtract(
   return kernel.extractFile(filePath, pre, language, budgetMs, signatureSourceFor(source, pre, language));
 }
 
+/**
+ * The budget a parse that ran past it was given. A file the route hoisted is
+ * parsed under `budgetMs`, computed from the text it handed over. A file
+ * whose hook the kernel applied (`pre` undefined) is parsed under the budget
+ * the reference gives the text the hook wrote (`indexParseBudgetMs(parsed.length)`
+ * in TreeSitterExtractor), which differs where the hook changes the text's
+ * length across a step (VB.NET appends a line feed, COBOL shifts a
+ * free-format file seven columns): the kernel computes that one and names it
+ * in its `timeout:` message ("the parse ran past its {ms}ms budget").
+ */
+function ranPast(message: string, pre: string | undefined, budgetMs: number): number {
+  if (pre !== undefined) return budgetMs;
+  const named = /ran past its (\d+)ms budget/.exec(message);
+  return named ? Number(named[1]) : budgetMs;
+}
+
 /** Warned-once registry so a broken language logs a single line, not one per file. */
 const warned = new Set<string>();
 
@@ -822,6 +840,8 @@ export function tryKernelExtractRaw(
   if (pre !== undefined && pre !== source && !pre.isWellFormed()) return null;
   // Its signatures come from the source as written, which needs the decoded path.
   if (pre !== undefined && keepsReExportsAsWritten(source, pre, language)) return null;
+  // For the text as written when the kernel applies the hook, which moves it
+  // to the text the hook wrote where that is longer (ranPast).
   const budgetMs = indexParseBudgetMs((pre ?? source).length);
   try {
     const buffers = kernelExtract(kernel, filePath, source, pre, language, budgetMs);
@@ -855,7 +875,7 @@ export function tryKernelExtractRaw(
     }
     // The decoded path (extractFromSource) records the timeout from the slot.
     if (message.startsWith('timeout:')) {
-      timeoutSlot = { filePath, source, language, kind: documentKindOf(filePath, language), budgetMs };
+      timeoutSlot = { filePath, source, language, kind: documentKindOf(filePath, language), budgetMs: ranPast(message, pre, budgetMs) };
       return null;
     }
     if (!warned.has(language)) {
@@ -928,6 +948,8 @@ export function tryKernelExtract(
   // it cannot hold.
   const pre = hoistedSource(filePath, source, language, documentKind);
   if (pre !== undefined && pre !== source && !pre.isWellFormed()) return null;
+  // For the text as written when the kernel applies the hook, which moves it
+  // to the text the hook wrote where that is longer (ranPast).
   const budgetMs = indexParseBudgetMs((pre ?? source).length);
   try {
     const buffers = kernelExtract(kernel, filePath, source, pre, language, budgetMs, documentKind);
@@ -954,8 +976,9 @@ export function tryKernelExtract(
     // A parse that ran past its budget is the file's result: the wasm path
     // runs the same tree-sitter and would spend the budget again.
     if (message.startsWith('timeout:')) {
-      timeoutSlot = { filePath, source, language, kind, budgetMs };
-      return parseTimeoutResult(filePath, budgetMs);
+      const ran = ranPast(message, pre, budgetMs);
+      timeoutSlot = { filePath, source, language, kind, budgetMs: ran };
+      return parseTimeoutResult(filePath, ran);
     }
     if (!warned.has(language)) {
       warned.add(language);

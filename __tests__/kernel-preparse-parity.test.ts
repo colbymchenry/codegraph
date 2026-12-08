@@ -32,6 +32,14 @@
  *   5. Pascal: `preParsePascal` and each of its functions alone (the reference
  *      exports only the hook: its functions are read from the file as it is),
  *      the signatures read as written.
+ *   6. PHP, Swift, VB.NET and COBOL: `phpBraceOffsetsAsBrackets` with
+ *      `phpCodeOnly`, `joinSwiftCompositionContinuations` with its two
+ *      patterns, `ensureTrailingNewline`, COBOL's free-format shift with
+ *      `terminateSqlIncludes`; each named function alone (a private one read
+ *      out of its module's source and compiled alone: the reference itself);
+ *      for the two hooks that make the text longer, every line, column and
+ *      text against the reference's, and the parse budget of the text the
+ *      hook wrote.
  *
  * Every line-end variant is made in memory, so no checkout can normalize it
  * away. Skips when no kernel binary is staged; CODEGRAPH_KERNEL_EXPECT=1
@@ -73,6 +81,8 @@ import { META } from '../src/extraction/kernel/layout';
 import type { ExtractionResult, Language } from '../src/types';
 import { preParsePascal } from '../src/extraction/languages/pascal-preparse';
 import ts from 'typescript';
+import { joinSwiftCompositionContinuations } from '../src/extraction/languages/swift';
+import { ensureTrailingNewline } from '../src/extraction/languages/vbnet';
 
 const KERNEL_PATH = path.join(
   __dirname,
@@ -257,6 +267,10 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
     await loadGrammarsForLanguages(['kotlin']);
   });
 
+  beforeAll(async () => {
+    await loadGrammarsForLanguages(['php', 'swift', 'vbnet', 'cobol']);
+  });
+
   beforeEach(() => {
     savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
     for (const k of ENV_KEYS) delete process.env[k];
@@ -277,13 +291,17 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
     const TS_TEXT = 'export interface Effect<out A, in E> { run(e: E): A; }\nexport function f() { return g(); }\n';
     const CS_TEXT = 'public enum Kind\n{\n    A,\n#if DEBUG\n    B,\n#endif\n    C,\n}\n';
     const KT_TEXT = 'fun interface Reply {\n    fun reply(m: String): String\n}\nfun f(n: Int) = when (n) {\n    in 0..<9 if n > 2 -> g()\n    else -> 1\n}\n';
+    const PHP_TEXT = '<?php\nfunction f($s) { return $s{0} . g(); }\n';
+    const SWIFT_TEXT = 'final class S {\n  typealias C = A.Client\n    & B.Client\n  func f() { g() }\n}\n';
+    const VB_TEXT = 'Module M\n  Sub F()\n    G()\n  End Sub\nEnd Module';
+    const COBOL_TEXT = 'IDENTIFICATION DIVISION.\nPROGRAM-ID. A.\nPROCEDURE DIVISION.\nMAIN-PARA.\n    CALL "B"\n    STOP RUN.\n';
 
     it('the contract lists the languages whose hook the kernel applies', () => {
       const info = getKernel()!.contractInfo();
-      expect(info.preParse).toEqual(['csharp', 'typescript', 'tsx', 'kotlin', 'pascal']);
-      for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'pascal']) expect(kernelAppliesPreParse(language), language).toBe(true);
+      expect(info.preParse).toEqual(['csharp', 'typescript', 'tsx', 'kotlin', 'pascal', 'php', 'swift', 'vbnet', 'cobol']);
+      for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'pascal', 'php', 'swift', 'vbnet', 'cobol']) expect(kernelAppliesPreParse(language), language).toBe(true);
       // JavaScript (the next hook), ArkTS (TypeScript's hook, under its own id), C (a hook not ported) and a language with none.
-      for (const language of ['javascript', 'jsx', 'arkts', 'c', 'cpp', 'php', 'java']) {
+      for (const language of ['javascript', 'jsx', 'arkts', 'c', 'cpp', 'java']) {
         expect(kernelAppliesPreParse(language), language).toBe(false);
       }
     });
@@ -294,6 +312,10 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
         ['tsx', 'src/a.tsx', TS_TEXT],
         ['csharp', 'src/A.cs', CS_TEXT],
         ['kotlin', 'src/A.kt', KT_TEXT],
+        ['php', 'src/a.php', PHP_TEXT],
+        ['swift', 'src/A.swift', SWIFT_TEXT],
+        ['vbnet', 'src/A.vb', VB_TEXT],
+        ['cobol', 'src/a.cob', COBOL_TEXT],
       ] as const) {
         expect(hook(language, filePath, text), `${language}: the hook changes the text`).not.toBe(text);
         const direct = kernelCalls(() => tryKernelExtract(filePath, text, language));
@@ -322,11 +344,15 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
     it('a binary whose contract has no list hoists every language, and restores re-exports on the decoded path', () => {
       const barrel = 'export type * from "./types.js";\nexport { a } from "./a.js";\n';
       withOlderContract(() => {
-        for (const language of ['csharp', 'typescript', 'tsx', 'kotlin']) expect(kernelAppliesPreParse(language), language).toBe(false);
+        for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'php', 'swift', 'vbnet', 'cobol']) expect(kernelAppliesPreParse(language), language).toBe(false);
         for (const [language, filePath, text] of [
           ['typescript', 'src/a.ts', TS_TEXT],
           ['csharp', 'src/A.cs', CS_TEXT],
           ['kotlin', 'src/A.kt', KT_TEXT],
+          ['php', 'src/a.php', PHP_TEXT],
+          ['swift', 'src/A.swift', SWIFT_TEXT],
+          ['vbnet', 'src/A.vb', VB_TEXT],
+          ['cobol', 'src/a.cob', COBOL_TEXT],
         ] as const) {
           const direct = kernelCalls(() => tryKernelExtract(filePath, text, language));
           expect(direct.calls, language).toEqual([{ fn: 'extractFile', language, content: hook(language, filePath, text) }]);
@@ -350,7 +376,7 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
       for (const langs of [undefined, 'all']) {
         process.env.CODEGRAPH_KERNEL = '0';
         if (langs) process.env.CODEGRAPH_KERNEL_LANGS = langs;
-        for (const language of ['csharp', 'typescript', 'tsx', 'kotlin'] as const) {
+        for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'php', 'swift', 'vbnet', 'cobol'] as const) {
           expect(kernelAppliesPreParse(language), language).toBe(false);
           const direct = kernelCalls(() => tryKernelExtract('src/a.ts', TS_TEXT, language));
           expect(direct.value).toBeNull();
@@ -382,6 +408,10 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
         ['tsx', 'src/defer.tsx', 'export type * from "./é";\nlet x = ;\n'],
         ['csharp', 'src/Defer.cs', '#if X\nclass É { void M( }\n#endif\n'],
         ['kotlin', 'src/Defer.kt', 'fun interface É {\n    fun f(x: A.B.() -> Unit)\n}\nfun g( {\n'],
+        // PHP, Swift and VB.NET are on policy Ascii too (COBOL, on All, reads its trees with errors).
+        ['php', 'src/defer.php', '<?php\nfunction é($s) { return $s{0} +; }\n'],
+        ['swift', 'src/Defer.swift', 'struct É {\n  typealias C = A\n    & B\n  func f( {\n}\n'],
+        ['vbnet', 'src/Defer.vb', 'Module É\n  Sub F(\nEnd Module'],
       ] as const) {
         for (const entry of ['tryKernelExtract', 'tryKernelExtractRaw'] as const) {
           const file = `${entry}/${filePath}`;
@@ -878,6 +908,20 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
       ['src/broken-shapes.kt', 'kotlin', fixture('broken-shapes.kt')],
       ['src/torture.kt', 'kotlin', fixture('torture.kt')],
       ['src/guard.kt', 'kotlin', 'fun f(x: Any, n: Int) = when (x) {\n    is String if n > 0 -> g(x)\n    else -> 0\n}\n'],
+      ['src/preparse-offsets.php', 'php', fixture('preparse-offsets.php')],
+      ['src/torture.php', 'php', fixture('torture.php')],
+      ['src/broken-shapes.php', 'php', fixture('broken-shapes.php')],
+      ['src/preparse-composition.swift', 'swift', fixture('preparse-composition.swift')],
+      ['src/torture.swift', 'swift', fixture('torture.swift')],
+      ['src/broken-shapes.swift', 'swift', fixture('broken-shapes.swift')],
+      ['src/Torture.vb', 'vbnet', fixture('Torture.vb')],
+      ['src/TortureTopLevel.vb', 'vbnet', fixture('TortureTopLevel.vb')],
+      ['src/broken-shapes.vb', 'vbnet', fixture('broken-shapes.vb')],
+      ['src/preparse-sql-includes.cbl', 'cobol', fixture('preparse-sql-includes.cbl')],
+      ['src/preparse-free-includes.cob', 'cobol', fixture('preparse-free-includes.cob')],
+      ['src/torture-free.cob', 'cobol', fixture('torture-free.cob')],
+      ['src/broken-free.cob', 'cobol', fixture('broken-free.cob')],
+      ['src/torture.cbl', 'cobol', fixture('torture.cbl')],
     ];
 
     it('buffers are equal on every text, but for a re-export read as written', () => {
@@ -1133,6 +1177,362 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
         assertPascal(t, t);
       }
       for (const t of ['procedure R; İnline; {$IFDEF Z} var c: d; {$ENDIF}', 'var R: İ record A: B end;']) assertPascal(t, t);
+    });
+  });
+
+  // --- PHP, Swift, VB.NET and COBOL ------------------------------------------------
+
+  /**
+   * A function or a pattern a language's module keeps to itself, read out of
+   * its source and compiled alone: the reference itself, not a copy. Fails by
+   * name when the module no longer holds it.
+   */
+  function privateOf<T>(file: string, name: string): T {
+    const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'extraction', 'languages', file), 'utf8');
+    let text: string;
+    const at = src.indexOf(`function ${name}(`);
+    if (at >= 0) {
+      const end = /\r?\n\}\r?\n/.exec(src.slice(at));
+      if (!end) throw new Error(`${file}: no end of function ${name}`);
+      text = src.slice(at, at + end.index + end[0].length);
+    } else {
+      const m = new RegExp(`const ${name} =\\s*(/.+/[a-z]*);`).exec(src);
+      if (!m) throw new Error(`${file}: no function or pattern ${name}`);
+      text = `const ${name} = ${m[1]};`;
+    }
+    const js = ts.transpileModule(`${text}\nmodule.exports = ${name};`, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const mod: { exports: unknown } = { exports: undefined };
+    new Function('module', js)(mod);
+    return mod.exports as T;
+  }
+
+  /** Each variant of each shape: the hook's text, each named function alone, and the whole result. */
+  function eachVariant(shapes: Array<[string, string]>, check: (t: string, label: string, variant: string) => void): void {
+    for (const [name, text] of shapes) {
+      it(`${name}: the hook's text, each function alone and the whole result`, () => {
+        for (const [variant, make] of VARIANTS) check(make(text), `${name}, ${variant}`, variant.replace(/\W/g, ''));
+      });
+    }
+  }
+
+  const ASCII = /^[\x00-\x7f]*$/;
+
+  describe('PHP', () => {
+    const phpCodeOnly = privateOf<(s: string) => string>('php.ts', 'phpCodeOnly');
+    const HEAD_200 = `<?php $a = <<<L${'x'.repeat(195)}\nbody $b{0}\nL${'x'.repeat(195)};\n$c{1};\n`;
+    const HEAD_201 = `<?php $a = <<<L${'x'.repeat(196)}\nbody $b{0}\nL${'x'.repeat(196)};\n$c{1};\n`;
+    const SHAPES: Array<[string, string]> = [
+      ['each offset form', '<?php\nfunction f($s) {\n  return $s{0} . $this->name{1} . $a->b{$i + 1} . $_x9{2};\n}\nfunction g() { return h(); }\n'],
+      ['a nested offset, and one inside a turned pair', '<?php\nfunction f($a, $b) { return $a{$b{0}} . $a{ $b{1} + $c{2} }; }\n'],
+      ['${x}, {$x} and $o->{$n} are left', '<?php\nfunction f($o, $n) { return "${x}" . "{$x}" . $o->{$n} . ${x} . $$x{0}; }\n'],
+      ['an offset with no pair', '<?php\nfunction f($s) { return $s{0; }\nfunction g($t) { return $t{1}; }\n'],
+      ['offsets in strings, comments and heredocs', "<?php\n$a = '$s{0}'; $b = \"$t{0}\"; $c = `$u{0}`;\n// $v{0}\n# $w{0}\n/* $x{0} */\n$d = <<<EOT\n$y{0}\nEOT;\n$e = <<<'N'\n$z{0}\nN;\nreturn $q{0};\n"],
+      ['inline HTML around PHP blocks', '<p>$a{0}</p><?php $b{0}; ?><p>$c{0}</p><? $d{1} ?><?= $e{2} ?>tail $f{3}'],
+      ['a #[ attribute and a # comment', '<?php\n#[A($s{0})]\nfunction f($s) { # $t{0}\n  return $s{1}; }\n'],
+      ['a comment ended by ?>', '<?php // $a{0} ?> $b{0} <?php $c{0}; # x ?> $d{0}'],
+      ['a block comment never closed', '<?php $a{0}; /* $b{0} '],
+      ['a string never closed, a backslash last', '<?php $a{0}; "$b{0}\\'],
+      ['a heredoc never closed', '<?php $a{0}; <<<EOT\n$b{0}\n'],
+      ['heredoc labels: EOT; EOT) EOTS and an indented end', '<?php\n$a = <<<EOT\n$b{0}\nEOTS\n  EOT)\n;$c{0};\n$d = <<<"E"\r\n$e{0}\nE;\n'],
+      ['a heredoc inside a heredoc', '<?php\n$a = <<<OUT\n{${<<<IN\n$x{0}\nIN}}\nOUT;\n$y{0};\n'],
+      ['an end label after a CR, U+2028 and U+2029', '<?php\n$a = <<<E\nx\rE;\n$b{0};\n$c = <<<F\ny F;\u2028F;\n$d{0};\n$e = <<<G\nz\u2029G;\n$f{0};\n'],
+      ['<<< that opens no heredoc', '<?php $a = 1 <<<2; $b{0}; <<<"L\'\n$c{0}"; <<< L x\n$d{0};\n'],
+      ['a heredoc head of 200 units', HEAD_200],
+      ['a heredoc head of 201 units', HEAD_201],
+      ['pairs and wide characters around offsets', '<?php\n// 😀 é\nfunction f($s) { return $s{0} . "😀{$s}" . $s{\'é\'}; }\n$𝒳{0};\n'],
+      ['a brace before an offset closes nothing', '<?php } } $a{ } }\n'],
+      ['nothing to rewrite', '<?php\nfunction f($s) { return $s[0]; }\n'],
+      ['only an offset', '$a{'],
+      ['empty', ''],
+    ];
+
+    eachVariant(SHAPES, (t, label, variant) => {
+      assertHookParity('php', 'src/a.php', t, label);
+      expect(step('php_code_only', t), `${label}: phpCodeOnly`).toBe(phpCodeOnly(t));
+      expect(step('php_brace_offsets_as_brackets', t), `${label}: phpBraceOffsetsAsBrackets`).toBe(hook('php', 'src/a.php', t));
+      assertRouteParity(`src/${variant}/a.php`, t, 'php', false);
+    });
+
+    for (const name of ['preparse-offsets.php', 'torture.php', 'TortureHtml.php', 'broken-shapes.php', 'broken-wide.php', 'broken-template.php']) {
+      it(`fixture ${name}`, () => {
+        const text = fixture(name);
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          assertHookParity('php', `src/${name}`, t, `${name}, ${variant}`);
+          expect(step('php_code_only', t), `${name}, ${variant}: phpCodeOnly`).toBe(phpCodeOnly(t));
+          assertRouteParity(`src/${variant.replace(/\W/g, '')}/${name}`, t, 'php', false);
+        }
+      });
+    }
+
+    it('the offsets fixture changes under the hook and is read by the kernel', () => {
+      const text = fixture('preparse-offsets.php');
+      expect(hook('php', 'src/x.php', text)).not.toBe(text);
+      expect(tryKernelExtract('src/preparse-offsets.php', text, 'php')).not.toBeNull();
+      expect(tryKernelExtract('src/one.php', SHAPES[0]![1], 'php')).not.toBeNull();
+    });
+  });
+
+  describe('Swift', () => {
+    const COMPOSITION_HEAD = privateOf<RegExp>('swift.ts', 'COMPOSITION_HEAD');
+    const COMPOSITION_CONTINUATION = privateOf<RegExp>('swift.ts', 'COMPOSITION_CONTINUATION');
+    const SHAPES: Array<[string, string]> = [
+      ['a typealias continued on two lines', 'class Store {\n    typealias Client = A.Client\n      & B.Client\n      & C.Client\n    func f() { g() }\n}\n'],
+      ['let and var heads, with attributes and modifiers', 'struct S {\n  @MainActor private(set) var a: any P\n    & Q\n  @A.b(c d) @E lazy var b: R\n    & S\n  static let c: T\n    & U\n  func f() { g() }\n}\n'],
+      ['a head the pattern backtracks into', 'struct S {\n  @Alet x: A\n    & B\n  @A(x)lazy var y: C\n    & D\n  @alazy let z: E\n    & F\n}\n'],
+      ['heads that are none', 'struct S {\n  letter = a\n    & b\n  private (set) var x: A\n    & B\n  return a\n    & b\n  @A(c let x: A\n    & B\n}\n'],
+      ['each end of the line above', 'struct S {\n  var a: A>\n    & B\n  var b: A)\n    & B\n  var c: A]\n    & B\n  var d: A?\n    & B\n  var e: A!\n    & B\n  var f: a_1\n    & B\n  var g = a +\n    & B\n  var h: A // c\n    & B\n}\n'],
+      ['a top-level declaration is left', 'typealias X = A\n    & B\nlet y: C\n  & D\n'],
+      ['&&, &+ and inout & are no continuation', 'func f() {\n  let ok = a\n    && b\n  let n = x\n    &+ y\n  foo(\n    &z)\n  let m = q\n    &r\n}\n'],
+      ['the gap after & and what follows it', 'struct S {\n  let a: A\n    &\tB\n  let b: A\n    & \n  let c: A\n    & \u00a0C\n  let d: A\n    &  \t D\n}\n'],
+      ['a run whose line above was changed', 'struct S {\n  let a: A\n  & B // c\n  & C\n  let d: D\n  & E\n  & F\n  & G\n}\n'],
+      ['the first line a continuation', '  & A\n  & B\nstruct S {}\n'],
+      ['a CR, U+2028 and a no-break space in a head', 'struct S {\n  var\r\n    & B\n  let\u2028x: A\n    & B\n  var\u00a0x: A\n    & B\n  var\u0085x: A\n    & B\n}\n'],
+      ['pairs and wide characters', 'struct 𝒳 {\n  let a: 😀A\n    & 😀\n  let b: A😀\n    & B\n  let é: A\n    & B\n}\n'],
+      ['nothing to rewrite', 'struct S {\n  let a = b & c\n}\n'],
+      ['empty', ''],
+    ];
+
+    eachVariant(SHAPES, (t, label, variant) => {
+      assertHookParity('swift', 'src/A.swift', t, label);
+      expect(step('join_swift_composition_continuations', t), `${label}: joinSwiftCompositionContinuations`).toBe(joinSwiftCompositionContinuations(t));
+      for (const line of t.split('\n')) {
+        expect(step('composition_head', line), `${label}: COMPOSITION_HEAD on ${JSON.stringify(line)}`).toBe(COMPOSITION_HEAD.test(line));
+        const m = COMPOSITION_CONTINUATION.exec(line);
+        expect(step('composition_continuation', line), `${label}: COMPOSITION_CONTINUATION on ${JSON.stringify(line)}`).toEqual(m ? [m[1]!.length, m[0].length] : null);
+      }
+      assertRouteParity(`src/${variant}/A.swift`, t, 'swift', false);
+    });
+
+    for (const name of ['preparse-composition.swift', 'torture.swift', 'TortureTry.swift', 'TortureWrappedCalls.swift', 'broken-shapes.swift', 'broken-wide.swift', 'broken-ifdef.swift', 'broken-newer.swift']) {
+      it(`fixture ${name}`, () => {
+        const text = fixture(name);
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          assertHookParity('swift', `src/${name}`, t, `${name}, ${variant}`);
+          assertRouteParity(`src/${variant.replace(/\W/g, '')}/${name}`, t, 'swift', false);
+        }
+      });
+    }
+
+    it('the composition fixture changes under the hook and is read by the kernel', () => {
+      const text = fixture('preparse-composition.swift');
+      expect(hook('swift', 'src/x.swift', text)).not.toBe(text);
+      expect(tryKernelExtract('src/preparse-composition.swift', text, 'swift')).not.toBeNull();
+    });
+  });
+
+  describe('VB.NET', () => {
+    const SHAPES: Array<[string, string]> = [
+      ['no final newline, a declaration on the last line', 'Imports System\nModule M\n  Sub F()\n    G()\n  End Sub\nEnd Module'],
+      ['a declaration on the first line', 'Class A : End Class'],
+      ['a final CR', 'Module M\n  Sub F()\n  End Sub\nEnd Module\r'],
+      ['a final U+2028', 'Module M\nEnd Module\u2028'],
+      ['a final newline already', 'Module M\n  Sub F()\n    G()\n  End Sub\nEnd Module\n'],
+      ['characters outside the BMP on the first and the last line', 'Module 𝒳 \' 😀\n  Sub F()\n    G("😀é")\n  End Sub\nEnd Module \' 😀'],
+      ['only a comment', "' a comment"],
+      ['a parse error at the end', 'Module M\n  Sub F(\nEnd'],
+      ['empty', ''],
+    ];
+
+    eachVariant(SHAPES, (t, label, variant) => {
+      assertHookParity('vbnet', 'src/A.vb', t, label);
+      expect(step('ensure_trailing_newline', t), `${label}: ensureTrailingNewline`).toBe(ensureTrailingNewline(t));
+      assertRouteParity(`src/${variant}/A.vb`, t, 'vbnet', false);
+    });
+
+    for (const name of ['Torture.vb', 'TortureTopLevel.vb', 'broken-shapes.vb', 'broken-wide.vb']) {
+      it(`fixture ${name}`, () => {
+        const text = fixture(name);
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          assertHookParity('vbnet', `src/${name}`, t, `${name}, ${variant}`);
+          assertRouteParity(`src/${variant.replace(/\W/g, '')}/${name}`, t, 'vbnet', false);
+        }
+      });
+    }
+
+    it('a file with no final newline is read by the kernel, its last line and the line the hook added counted', () => {
+      for (const text of [SHAPES[0]![1], SHAPES[5]![1]]) {
+        const r = tryKernelExtract('src/Last.vb', text, 'vbnet');
+        expect(r, 'read by the kernel').not.toBeNull();
+        const file = r!.nodes.find((n) => n.kind === 'file')!;
+        expect(file.endLine).toBe(text.split('\n').length + 1);
+        expectSame('last line', r!, reference('src/Last.vb', text, 'vbnet'));
+      }
+    });
+  });
+
+  describe('COBOL', () => {
+    const terminateSqlIncludes = privateOf<(s: string) => string>('cobol.ts', 'terminateSqlIncludes');
+    const marker = privateOf<RegExp>('cobol.ts', 'marker');
+    /** The free-format test as the reference makes it: the first line the marker matches, and its indent. */
+    const decidingLine = (t: string): [number, number] | null => {
+      const lines = t.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const m = marker.exec(lines[i]!);
+        if (m) return [i, m[1]!.length];
+      }
+      return null;
+    };
+    const SHAPES: Array<[string, string]> = [
+      ['a free-format program', 'IDENTIFICATION DIVISION.\nPROGRAM-ID. FREE.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 WS-A PIC X.\n\nPROCEDURE DIVISION.\nMAIN-PARA.\n    CALL "SUB" USING WS-A\n    STOP RUN.\n'],
+      ['a fixed-format program is not shifted', '       IDENTIFICATION DIVISION.\n       PROGRAM-ID. FIXED.\n       PROCEDURE DIVISION.\n       MAIN-PARA.\n           CALL "SUB"\n           STOP RUN.\n'],
+      ['sequence numbers decide nothing', '000100 IDENTIFICATION DIVISION.\n000200 PROGRAM-ID. SEQ.\n000300 PROCEDURE DIVISION.\n000400 MAIN-PARA.\n000500     STOP RUN.\n'],
+      ['each marker, in either case and indented under 7', '\n  id\tdivision.\nPROGRAM-ID. A.\nPROCEDURE DIVISION.\nP.\n    STOP RUN.\n'],
+      ['a level number decides', ' 01 WS-A PIC X.\n 05 WS-B PIC X.\n'],
+      ['a level number with no letter after it decides nothing', '01 1\n       PROGRAM-ID. A.\n'],
+      ['PROGRAM-ID needs a boundary', 'PROGRAM-IDX\nPROGRAM-ID_\n       PROGRAM-ID. A.\n'],
+      ['letters outside ASCII are no marker', '\u212aeep\nID DIVI\u017fION.\nPROGRAM-\u0130D.\n\u0131DENTIFICATION DIVISION.\n       PROGRAM-ID. A.\n'],
+      ['wide spaces in a marker', 'ID\u00a0DIVISION.\nPROGRAM-ID. A.\n'],
+      ['U+0085 is no space', 'ID\u0085DIVISION.\n       PROGRAM-ID. A.\n'],
+      ['lines of only a CR are shifted', 'IDENTIFICATION DIVISION.\r\n\r\nPROGRAM-ID. A.\r\n\r\r\n'],
+      ['a tab before the marker', '\tPROGRAM-ID. A.\n\tPROCEDURE DIVISION.\n'],
+      ['an indent of exactly 7 is fixed', '       PROGRAM-ID. A.\n'],
+      ['DB2 includes in a fixed-format program', '       IDENTIFICATION DIVISION.\n       PROGRAM-ID. DB2.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n           EXEC SQL INCLUDE SQLCA END-EXEC\n           EXEC SQL INCLUDE B END-EXEC   \n           EXEC SQL INCLUDE C END-EXEC.\n           EXEC SQL INCLUDE D END-EXEC  .\n           exec sql include e-1 end-exec\n           EXEC SQL INCLUDE F END-EXEC\t\n       01  WS-A PIC X.\n       PROCEDURE DIVISION.\n           STOP RUN.\n'],
+      ['an include with sequence numbers', '000100     EXEC SQL INCLUDE A END-EXEC\n000200EXEC SQL INCLUDE B END-EXEC\n00030 EXEC SQL INCLUDE C END-EXEC\n'],
+      ['an include that is no match', ' EXEC SQL INCLUDE A END-EXEC\r\n EXEC SQL INCLUDE A END-EXECX\n EXEC SQL INCLUDE END-EXEC\n EXEC SQL INCLUDE X.Y END-EXEC\nEXEC SQL INCLUDE A END-EXEC\n EXEC SQL INCLUDE é END-EXEC\n'],
+      ['an include over wide spaces', ' EXEC\u00a0SQL\u2028INCLUDE\ufeffA-$#@9\rEND-EXEC\n EXEC SQL INCLUDE A END-EXEC END-EXEC \u00a0.\n'],
+      ['includes in a free-format program', 'IDENTIFICATION DIVISION.\nPROGRAM-ID. A.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n    EXEC SQL INCLUDE SQLCA END-EXEC\n    EXEC SQL INCLUDE B END-EXEC.\nPROCEDURE DIVISION.\n    STOP RUN.'],
+      ['characters outside the BMP on the first and the last line', 'PROGRAM-ID. A. *> 😀\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 WS-A PIC X(4) VALUE "😀é".\nPROCEDURE DIVISION.\n    DISPLAY "😀" WS-A.'],
+      ['no marker at all', 'MOVE A TO B.\n'],
+      ['empty', ''],
+    ];
+
+    eachVariant(SHAPES, (t, label, variant) => {
+      assertHookParity('cobol', 'src/a.cob', t, label);
+      expect(step('cobol_deciding_line', t), `${label}: the deciding line`).toEqual(decidingLine(t));
+      expect(step('cobol_deciding_line_bytes', t), `${label}: the deciding line on bytes`).toEqual(decidingLine(t));
+      expect(step('terminate_sql_includes', t), `${label}: terminateSqlIncludes`).toBe(terminateSqlIncludes(t));
+      assertRouteParity(`src/${variant}/a.cob`, t, 'cobol', false);
+    });
+
+    for (const name of ['preparse-sql-includes.cbl', 'preparse-free-includes.cob', 'torture-free.cob', 'broken-free.cob', 'torture.cbl', 'torture-programs.cbl', 'torture-data.cpy', 'torture-proc.cpy', 'broken-shapes.cbl', 'broken-wide.cbl']) {
+      it(`fixture ${name}`, () => {
+        const text = fixture(name);
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          assertHookParity('cobol', `src/${name}`, t, `${name}, ${variant}`);
+          expect(step('terminate_sql_includes', t), `${name}, ${variant}: terminateSqlIncludes`).toBe(terminateSqlIncludes(t));
+          assertRouteParity(`src/${variant.replace(/\W/g, '')}/${name}`, t, 'cobol', false);
+        }
+      });
+    }
+
+    it('fixture cobol-surrogate-cut.cbl: the hook\'s text (its signature cut through a pair is stored as U+FFFD, kernel-cobol-parity.test.ts)', () => {
+      const text = fixture('cobol-surrogate-cut.cbl');
+      for (const [variant, make] of VARIANTS) {
+        const t = make(text);
+        assertHookParity('cobol', 'src/cobol-surrogate-cut.cbl', t, `cobol-surrogate-cut.cbl, ${variant}`);
+        expect(step('terminate_sql_includes', t), variant).toBe(terminateSqlIncludes(t));
+      }
+    });
+
+    it('the include and free-format fixtures change under the hook and are read by the kernel, every line and column the reference\'s', () => {
+      for (const name of ['preparse-sql-includes.cbl', 'preparse-free-includes.cob']) {
+        const text = fixture(name);
+        expect(hook('cobol', `src/${name}`, text), name).not.toBe(text);
+        const r = tryKernelExtract(`src/${name}`, text, 'cobol');
+        expect(r, name).not.toBeNull();
+        expectSame(name, r!, reference(`src/${name}`, text, 'cobol'));
+      }
+      // A free-format file: every column is the reference's, seven on from the text as written.
+      const free = SHAPES[18]![1];
+      const r = tryKernelExtract('src/wide.cob', free, 'cobol');
+      expect(r, 'read by the kernel').not.toBeNull();
+      expectSame('outside the BMP', r!, reference('src/wide.cob', free, 'cobol'));
+    });
+  });
+
+  describe('the parse budget of a text a hook made longer (VB.NET, COBOL)', () => {
+    /** A VB.NET module of exactly `n` units with no final newline. */
+    const vbOfLength = (n: number): string => {
+      const head = 'Module M\n  Sub F()\n    G()\n  End Sub\nEnd Module\n';
+      const body = "' padding\n".repeat(Math.floor((n - head.length - 2) / 10));
+      const t = head + body + "'";
+      return t + 'x'.repeat(n - t.length);
+    };
+    /** A free-format COBOL program of exactly `n` units; its shift adds 7 units per non-empty line. */
+    const cobolOfLength = (n: number, indent = ''): string => {
+      const head = `${indent}IDENTIFICATION DIVISION.\n${indent}PROGRAM-ID. BIG.\n${indent}PROCEDURE DIVISION.\n${indent}MAIN-PARA.\n${indent}    STOP RUN.\n`;
+      const body = `${indent}*> padding padding\n`.repeat(Math.floor((n - head.length - 40) / (19 + indent.length)));
+      const t = head + body + `${indent}*> `;
+      return t + 'x'.repeat(n - t.length);
+    };
+
+    it('the kernel parses under the budget of the text the hook wrote: the step crossed, and not', () => {
+      const kernel = getKernel() as KernelModule;
+      const vb = vbOfLength(99_999);
+      expect(vb.length).toBe(99_999);
+      expect(hook('vbnet', 'src/A.vb', vb).length).toBe(100_000);
+      // A budget of 0 for the text as written: the text the hook wrote is one step on, 10,000 ms.
+      expect(() => kernel.extractFileAsWritten!('src/A.vb', vb, 'vbnet', 0)).not.toThrow();
+      // One unit shorter: the hook's text is under the step, the budget stays 0, and the parse is cancelled.
+      expect(() => kernel.extractFileAsWritten!('src/A.vb', vb.slice(1), 'vbnet', 0)).toThrow(/^timeout: the parse ran past its 0ms budget/);
+      // A final newline already: nothing changes, the budget stays.
+      expect(() => kernel.extractFileAsWritten!('src/A.vb', `${vb}\n`, 'vbnet', 0)).toThrow(/^timeout: the parse ran past its 0ms budget/);
+      // A budget at the cap stays the cap; one under it is moved by the step, to the cap at most.
+      expect(() => kernel.extractFileAsWritten!('src/A.vb', vb, 'vbnet', 20_000)).not.toThrow();
+
+      const free = cobolOfLength(99_000);
+      const shifted = hook('cobol', 'src/a.cob', free);
+      expect(free.length).toBe(99_000);
+      expect(shifted.length).toBeGreaterThan(100_000);
+      expect(() => kernel.extractFileAsWritten!('src/a.cob', free, 'cobol', 0)).not.toThrow();
+      // Fixed-format (indented 7): the hook changes nothing, the budget stays 0.
+      const fixed = cobolOfLength(99_000, '       ');
+      expect(hook('cobol', 'src/a.cob', fixed)).toBe(fixed);
+      expect(() => kernel.extractFileAsWritten!('src/a.cob', fixed, 'cobol', 0)).toThrow(/^timeout: the parse ran past its 0ms budget/);
+    });
+
+    it('through the route, with a base budget of 0: the result is the reference\'s, which parses under one step more', () => {
+      process.env.CODEGRAPH_PARSE_TIMEOUT_MS = '0.5'; // floored: a base of 0 ms
+      for (const [filePath, text, language] of [
+        ['src/A.vb', vbOfLength(99_999), 'vbnet'],
+        ['src/a.cob', cobolOfLength(99_000), 'cobol'],
+      ] as const) {
+        const routed = kernelCalls(() => tryKernelExtract(filePath, text, language));
+        expect(routed.calls.map((c) => c.fn), language).toEqual(['extractFileAsWritten']);
+        expect(routed.value, `${language}: read`).not.toBeNull();
+        expect(routed.value!.errors.filter((e) => /timed out/.test(e.message)), language).toEqual([]);
+        expectSame(language, routed.value!, reference(filePath, text, language));
+      }
+    });
+
+    it("a timeout's result names the budget the kernel parsed under, and the memo keeps it", () => {
+      const kernel = getKernel() as KernelModule;
+      const own = kernel.extractFileAsWritten!;
+      process.env.CODEGRAPH_PARSE_TIMEOUT_MS = '0.5';
+      kernel.extractFileAsWritten = (() => {
+        throw new Error('timeout: the parse ran past its 10000ms budget');
+      }) as KernelModule['extractFileAsWritten'];
+      try {
+        const text = vbOfLength(99_999);
+        const first = tryKernelExtract('src/T.vb', text, 'vbnet')!;
+        expect(first.errors.map((e) => e.message)).toEqual(['Parse timed out after 10000ms']);
+        const again = kernelCalls(() => tryKernelExtract('src/T.vb', text, 'vbnet'));
+        expect(again.calls).toEqual([]);
+        expect(JSON.stringify(again.value!.errors)).toBe(JSON.stringify(first.errors));
+        expect(tryKernelExtractRaw('src/T2.vb', text, 'vbnet')).toBeNull();
+        expect(tryKernelExtract('src/T2.vb', text, 'vbnet')!.errors.map((e) => e.message)).toEqual(['Parse timed out after 10000ms']);
+      } finally {
+        kernel.extractFileAsWritten = own;
+      }
+      // A hoisted file (an older contract) names the route's own budget, whatever the message says.
+      withOlderContract(() => {
+        const hoisted = kernel.extractFile;
+        kernel.extractFile = (() => {
+          throw new Error('timeout: the parse ran past its 10000ms budget');
+        }) as KernelModule['extractFile'];
+        try {
+          expect(tryKernelExtract('src/T3.vb', vbOfLength(99_999), 'vbnet')!.errors.map((e) => e.message)).toEqual(['Parse timed out after 10000ms']);
+          expect(tryKernelExtract('src/T4.vb', vbOfLength(99_998), 'vbnet')!.errors.map((e) => e.message)).toEqual(['Parse timed out after 0ms']);
+        } finally {
+          kernel.extractFile = hoisted;
+        }
+      });
     });
   });
 });

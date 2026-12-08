@@ -693,7 +693,7 @@ function firstDifference(a, b) {
   const around = (t) => JSON.stringify(t.slice(Math.max(0, i - 30), i + 30));
   return `unit ${i} of ${a.length}/${b.length}: reference ${around(a)} kernel ${around(b)}`;
 }
-/** Which of a composed hook's rewrites change `text` (TypeScript's three; C#'s one). */
+/** Which of a composed hook's rewrites change `text` (TypeScript's three; C#'s one; COBOL's two; PHP's, Swift's and VB.NET's one). */
 function rewritesOf(lang, file, text) {
   if (lang === 'csharp') return blankCsharpPreprocessorDirectives(text) !== text ? ['blankCsharpPreprocessorDirectives'] : [];
   if (lang === 'kotlin') {
@@ -709,12 +709,34 @@ function rewritesOf(lang, file, text) {
   }
   // Pascal's hook is one scanner (preParsePascal), not a composition.
   if (lang === 'pascal') return EXTRACTORS.pascal.preParse(text, file) !== text ? ['preParsePascal'] : [];
+  if (lang === 'php') return EXTRACTORS.php.preParse(text, file) !== text ? ['phpBraceOffsetsAsBrackets'] : [];
+  if (lang === 'swift') return EXTRACTORS.swift.preParse(text, file) !== text ? ['joinSwiftCompositionContinuations'] : [];
+  if (lang === 'vbnet') return EXTRACTORS.vbnet.preParse(text, file) !== text ? ['ensureTrailingNewline'] : [];
+  if (lang === 'cobol') return cobolRewritesOf(text, file);
   const out = [];
   const flowed = tsHooks.blankFlowSyntax(text, file);
   if (flowed !== text) out.push('blankFlowSyntax');
   const starred = tsHooks.blankExportTypeStar(flowed);
   if (starred !== flowed) out.push('blankExportTypeStar');
   if (tsHooks.blankVarianceAnnotations(starred) !== starred) out.push('blankVarianceAnnotations');
+  return out;
+}
+/**
+ * COBOL's two rewrites: the free-format shift, and `terminateSqlIncludes`
+ * (private to its module). A first line that decides fixed format makes the
+ * hook `terminateSqlIncludes` alone, line for line, so the rest of its output
+ * is that function's on the text; a hook output that differs from it is a
+ * shifted one, and the shift is the reference's `split('\n').map(...)`.
+ */
+const COBOL_FIXED_FIRST = '       PROGRAM-ID. X.\n';
+function cobolRewritesOf(text, file) {
+  const terminate = (t) => EXTRACTORS.cobol.preParse(COBOL_FIXED_FIRST + t, file).slice(COBOL_FIXED_FIRST.length);
+  const out = [];
+  if (EXTRACTORS.cobol.preParse(text, file) !== terminate(text)) {
+    out.push('free-format shift');
+    const shifted = text.split('\n').map((l, i) => (i === 0 ? 'CGWIDE ' + l : l.length > 0 ? '       ' + l : l)).join('\n');
+    if (terminate(shifted) !== shifted) out.push('terminateSqlIncludes');
+  } else if (terminate(text) !== text) out.push('terminateSqlIncludes');
   return out;
 }
 /** The route's restore of re-export signatures on a hoisted file (kernel/index.ts restoreReExportSignatures). */
