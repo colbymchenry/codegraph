@@ -81,6 +81,12 @@ const ENGINE_TAG = 'v1.6.5';
  */
 const REAL_FILES = [
   {
+    project: 'real/falcon-default-router',
+    why: '#3700: calls on a router made through a Python class alias',
+    url: 'https://raw.githubusercontent.com/falconry/falcon/bd1cf94ecebfcc3ecb7427855ec4b1384f296624/tests/test_default_router.py',
+    sha256: 'be47f6322ab4a1b70d8fcf47f920965a1356f27a3ca8a836e88e4cf4925f270e',
+  },
+  {
     project: 'real/echarts-min',
     why: '#3501: minified bundles that hung the pass that links events to listeners',
     tarball: 'https://registry.npmjs.org/echarts/-/echarts-4.0.4.tgz',

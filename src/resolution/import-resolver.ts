@@ -32,6 +32,7 @@ import {
   goRefQualifier,
   inferLocalReceiverType,
   jsReceiverTypeFile,
+  pythonAliasTypeFile,
   arrayElementType,
   tsImportedTypeFile,
   reExportSource,
@@ -5119,7 +5120,13 @@ export function isBoundToOutOfRepoImport(
  * only. `readContext` is the one the attempt to resolve `ref` read it in.
  */
 export function importBindingTail(ref: UnresolvedRef, context: ResolutionContext, readContext: ResolutionContext = context): string | undefined {
-  if (ref.language === 'python') return pythonImportBindingTail(ref, context);
+  if (ref.language === 'python') {
+    const tail = pythonImportBindingTail(ref, context);
+    if (tail) return tail;
+    const receiver = ref.referenceKind === 'calls' ? MEMBER_RECEIVER.exec(ref.referenceName)?.[1] : undefined;
+    const file = receiver && pythonAliasTypeFile(receiver, ref, readContext);
+    return file ? `pyalias:${file}` : undefined;
+  }
   if (!ESM_IMPORT_LANGUAGES.has(ref.language)) return undefined;
   // An import's dotted name is a path, not a member.
   const receiver = ref.referenceKind === 'imports' ? undefined : MEMBER_RECEIVER.exec(ref.referenceName)?.[1];

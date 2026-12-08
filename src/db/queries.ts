@@ -6102,6 +6102,14 @@ export class QueryBuilder {
     return out;
   }
 
+  /** Failed calls waiting for a Python class alias, bounded on large projects. */
+  getFailedPythonAliasRefs(ceiling: number): UnresolvedReference[] | null {
+    const rows = this.db.prepare(
+      `SELECT id FROM unresolved_refs WHERE status = 'failed' AND name_tail >= 'pyalias:' AND name_tail < 'pyalias;' ORDER BY id LIMIT ?`
+    ).all(ceiling + 1) as Array<{ id: number }>;
+    return rows.length > ceiling ? null : this.getUnresolvedReferencesByIds(rows.map(r => r.id));
+  }
+
   /** Unresolved refs by row id. */
   getUnresolvedReferencesByIds(ids: number[]): UnresolvedReference[] {
     const rows: UnresolvedRefRow[] = [];
