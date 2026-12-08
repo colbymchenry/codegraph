@@ -34247,6 +34247,8 @@ function pythonModuleClass(
   fromFile: string,
   context: ResolutionContext,
   kind: 'class' | 'function' = 'class',
+  read?: Set<string>,
+  seen: Set<string> = new Set(),
 ): Node | null {
   const dots = /^\.*/.exec(modulePath)![0].length;
   let rel = modulePath.slice(dots).replace(/\./g, '/');
@@ -34266,7 +34268,26 @@ function pythonModuleClass(
     const fp = n.filePath.replace(/\\/g, '/');
     return wanted.some((w) => fp === w || (dots === 0 && fp.endsWith(`/${w}`)));
   });
-  return hits.length === 1 ? hits[0]! : null;
+  if (hits.length !== 0) return hits.length === 1 ? hits[0]! : null;
+
+  // A package may expose a class or factory declared by another module.
+  // Follow only explicit module-level named imports, and only when the
+  // package and every binding resolve unambiguously. Never guess by name.
+  const files = pythonModuleFiles(modulePath, fromFile, context);
+  for (const file of files) read?.add(file);
+  if (files.length !== 1 || !files[0]!.endsWith('/__init__.py')) return null;
+  const file = files[0]!;
+  if (seen.has(file) || seen.size >= 5) return null;
+  const bindings = pythonGlobalBindings(className, file, context);
+  if (!bindings.length || bindings.some((b) => b.kind !== 'import')) return null;
+  const keys = new Set(bindings.flatMap((b) => b.kind === 'import' ? [b.key] : []));
+  const imports = context.getImportMappings(file, 'python').filter((imp) =>
+    !imp.isNamespace && imp.localName === className && keys.has(`${imp.source}:${imp.exportedName}`));
+  if (!imports.length || imports.length !== keys.size) return null;
+  const nextSeen = new Set(seen).add(file);
+  const answers = imports.map((imp) => pythonModuleClass(imp.source, imp.exportedName, file, context, kind, read, nextSeen));
+  const ids = new Set(answers.map((answer) => answer?.id ?? ''));
+  return ids.size === 1 && answers[0] ? answers[0] : null;
 }
 
 /**
@@ -34282,6 +34303,7 @@ function pythonClassNamed(
   fromFile: string,
   context: ResolutionContext,
   kind: 'class' | 'function' = 'class',
+  read?: Set<string>,
 ): Node | null {
   const segs = typeName.split('.');
   const className = segs[segs.length - 1]!;
@@ -34291,17 +34313,17 @@ function pythonClassNamed(
     if (imp.isNamespace && segs.length > 1 && typeName.startsWith(`${imp.source}.`)) {
       // `import pkg.models` then `pkg.models.User`.
       const middle = typeName.slice(imp.source.length + 1).split('.').slice(0, -1);
-      candidates.push(pythonModuleClass([imp.source, ...middle].join('.'), className, fromFile, context, kind));
+      candidates.push(pythonModuleClass([imp.source, ...middle].join('.'), className, fromFile, context, kind, read));
     } else if (imp.localName === segs[0]) {
       if (segs.length === 1) {
         // `from pkg.a import Capture` / `... import Capture as C`.
-        candidates.push(imp.isNamespace ? null : pythonModuleClass(imp.source, imp.exportedName, fromFile, context, kind));
+        candidates.push(imp.isNamespace ? null : pythonModuleClass(imp.source, imp.exportedName, fromFile, context, kind, read));
       } else {
         // `from pkg import models` then `models.User`; `import models as m` then `m.User`.
         const base = imp.isNamespace
           ? imp.source
           : imp.source.endsWith('.') ? imp.source + imp.exportedName : `${imp.source}.${imp.exportedName}`;
-        candidates.push(pythonModuleClass([base, ...segs.slice(1, -1)].join('.'), className, fromFile, context, kind));
+        candidates.push(pythonModuleClass([base, ...segs.slice(1, -1)].join('.'), className, fromFile, context, kind, read));
       }
     }
   }
@@ -34464,7 +34486,7 @@ function pythonEvidenceClass(
   // builtin, none of its methods is the project's. Not in a class body, where
   // Django's `author = models.ForeignKey(Author)` hands instances an Author.
   if ('type' in ev) {
-    return pythonClassNamed(ev.type, fromFile, context) ??
+    return pythonClassNamed(ev.type, fromFile, context, 'class', read) ??
       (!ev.classLevel && isPythonOutsideModuleName(ev.type.split('.')[0]!, fromFile, context) ? 'runtime' : null);
   }
   if (ev.factory === 'cls') return ev.awaited ? null : clsIs;
@@ -34519,10 +34541,10 @@ function pythonFactoryTypeUncached(
   let fn: Node | null = null;
   let receiver: Node | null = null;
   if (prefix && /^[A-Z]/.test(segs[segs.length - 2]!)) {
-    receiver = pythonClassNamed(prefix, fromFile, context);
+    receiver = pythonClassNamed(prefix, fromFile, context, 'class', read);
     fn = receiver ? pythonFindMethod(receiver, fname, context, read)?.method ?? null : null;
   } else {
-    fn = pythonClassNamed(callee, fromFile, context, 'function');
+    fn = pythonClassNamed(callee, fromFile, context, 'function', read);
   }
   if (!fn) return null;
   read.add(fn.filePath);
@@ -34541,7 +34563,7 @@ function pythonFactoryTypeUncached(
     if (/^(?:typing(?:_extensions)?\.)?Self$/.test(ann.type)) return receiver;
     // `-> Path` after `from pathlib import Path`: a class from outside the
     // project, which no project method belongs to (#3038).
-    return pythonClassNamed(ann.type, fn.filePath, context) ??
+    return pythonClassNamed(ann.type, fn.filePath, context, 'class', read) ??
       (isPythonOutsideModuleName(ann.type.split('.')[0]!, fn.filePath, context) ? 'runtime' : null);
   }
 
