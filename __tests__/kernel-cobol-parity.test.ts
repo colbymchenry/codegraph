@@ -325,6 +325,12 @@ describe.skipIf(!kernelBuilt)('kernel COBOL extraction parity', () => {
       calls.push(language);
       return extractFile(filePath, content, language, budget);
     }) as typeof kernel.extractFile;
+    // The kernel applies COBOL's preParse itself: the route hands it the text as written there.
+    const extractFileAsWritten = kernel!.extractFileAsWritten!.bind(kernel);
+    kernel!.extractFileAsWritten = ((filePath: string, content: string, language: string, budget?: number) => {
+      calls.push(language);
+      return extractFileAsWritten(filePath, content, language, budget);
+    }) as typeof kernel.extractFileAsWritten;
     try {
       // A clean file, and one whose tree has an error.
       const broken = program(['       MAIN.', '           MOVE MOVE MOVE.', '           STOP RUN.']);
@@ -367,6 +373,7 @@ describe.skipIf(!kernelBuilt)('kernel COBOL extraction parity', () => {
       }
     } finally {
       kernel!.extractFile = extractFile;
+      kernel!.extractFileAsWritten = extractFileAsWritten;
     }
   });
 
