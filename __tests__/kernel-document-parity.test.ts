@@ -2710,11 +2710,20 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Delphi forms', () => {
         seen.forms.push(args[0]);
         return extractDocument.apply(kernel, args);
       };
+      // A binary that applies Pascal's hook itself walks a Pascal source from its own entry point.
+      const extractFileAsWritten = kernel.extractFileAsWritten;
+      if (extractFileAsWritten) {
+        kernel.extractFileAsWritten = (...args: Parameters<typeof extractFileAsWritten>) => {
+          seen.walker.push(args[0]);
+          return extractFileAsWritten.apply(kernel, args);
+        };
+      }
       try {
         f();
       } finally {
         kernel.extractFile = extractFile;
         kernel.extractDocument = extractDocument;
+        if (extractFileAsWritten) kernel.extractFileAsWritten = extractFileAsWritten;
       }
       return seen;
     }

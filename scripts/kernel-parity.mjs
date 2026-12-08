@@ -707,6 +707,8 @@ function rewritesOf(lang, file, text) {
     }
     return out;
   }
+  // Pascal's hook is one scanner (preParsePascal), not a composition.
+  if (lang === 'pascal') return EXTRACTORS.pascal.preParse(text, file) !== text ? ['preParsePascal'] : [];
   const out = [];
   const flowed = tsHooks.blankFlowSyntax(text, file);
   if (flowed !== text) out.push('blankFlowSyntax');
@@ -781,7 +783,9 @@ function compareHook(lang, rel, source, label) {
       return String(err?.message ?? err);
     }
   };
-  const hoisted = run(() => k.extractFile(rel, ref, lang, HOOK_BUDGET_MS));
+  // A language whose signatures read the text as written (Pascal) gets it as the hoist's fifth argument.
+  const asWritten = ref !== source && EXTRACTORS[lang].signatureAsWritten === true ? source : undefined;
+  const hoisted = run(() => k.extractFile(rel, ref, lang, HOOK_BUDGET_MS, asWritten));
   const applied = run(() => k.extractFileAsWritten(rel, source, lang, HOOK_BUDGET_MS));
   if (typeof hoisted === 'string' || typeof applied === 'string') {
     if (hoisted === applied) s.sameError++;

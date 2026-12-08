@@ -372,6 +372,8 @@ pub fn extract_file_as_written(
     let out = guarded(parse_budget_ms, text.len(), || match language.as_str() {
         "csharp" => csharp::extract(&file_path, text),
         "kotlin" => kotlin::extract(&file_path, text),
+        // Signatures read the text as written (`signatureAsWritten`) where the hook changed it.
+        "pascal" => pascal::extract(&file_path, text, prepared.text.is_some().then_some(content.as_str())),
         _ => tsjs::extract_with(&file_path, text, &language, written),
     })
     .map_err(Error::from_reason)?;
@@ -419,6 +421,7 @@ pub fn debug_pre_parse_time(language: String, file_path: String, text: String, r
 /// `blank_variance_annotations`, `has_flow_pragma`, the hints,
 /// `blank_csharp_preprocessor_directives`, `may_change`), `arg` its second
 /// argument (a path). A text as a JSON string, a test as `true` / `false`.
+/// Pascal's functions by their names too (`preparse::pascal::debug_step`).
 #[napi]
 pub fn debug_pre_parse_step(name: String, text: String, arg: String) -> Result<String> {
     panic_guard::catch(|| preparse::debug_step(&name, &text, &arg)).map_err(Error::from_reason)

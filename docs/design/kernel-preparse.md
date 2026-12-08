@@ -341,6 +341,134 @@ test data (`compiler/testData`, compared file by file and never indexed whole).
   that passes the first tests and changes nothing 0.54 / 2.2 / 7.3 against 1.1 / 4.5 / 15.4 ms.
   Whole-project extraction through the engine, against the build before this change: ktor 1,701
   against 1,743 ms, kotlinx.coroutines 574 against 591, wire 744 against 764.
+## Pascal
+
+`pascal` is in `contractInfo().preParse`: the kernel applies `preParsePascal`
+(`languages/pascal-preparse.ts`) itself, in `codegraph-kernel/src/preparse/pascal.rs`, and the
+route hands `extractFileAsWritten` the text as written. A Delphi form (`.dfm`, `.fmx`) is a
+document and never reaches the hook, as before.
+
+**What the hook does.** One scanner on char codes and its helpers find what the Pascal grammar has
+no rule for (a parameter's attribute, a `for var … in` variable, a property override, a
+conditional after a routine's header that is no set of alternative bodies, a `begin` two branches
+of one conditional both open, an assembler body beside a Pascal one, an anonymous record, a
+re-raise, a label before `end`, alternative statements where one statement goes), and record each
+as a range to blank or a word to write. `applyEdits` writes them at the end. The text keeps its
+length in units and every line feed and carriage return.
+
+**How it is ported.** Each function is a port of the TypeScript function of the same name in snake
+case, statement for statement, generic over a unit type that both a byte and a UTF-16 code unit
+satisfy: an ASCII text is read on its bytes (a byte is a unit there, a position the same number)
+and written back as bytes, any other text on its units, converted once. Only two patterns drive
+it, and both are written out by hand: `MAY_NEED_FIXES`, the first test, and `applyEdits`'
+`/[^\r\n]/g`. Everything the reference reads as JavaScript reads it is read the same way:
+
+- `charCodeAt` past either end is NaN, and every comparison with it false (`NaN >= 128` too, so it
+  is no identifier unit); the port answers -1 there, which equals no char code, is no identifier
+  unit and no space, and stops `conditionalKind`'s `c | 32` run as NaN's 32 does. `lastIndexOf`
+  with a start before 0 looks at position 0 only (`'(*)'.lastIndexOf('(*', 0)` is 0: the `*)` and
+  the `(*` overlap); `indexOf` past the end is -1.
+- A word is compared after `toLowerCase()`, and a word holds any unit from U+0080 up. Computed in
+  Node over every unit and code point, the only ones whose lowercase holds an ASCII unit are U+212A
+  (to `k`) and U+0130 (to `i` and U+0307). So a word is an ASCII keyword exactly when each unit is
+  an ASCII letter in either case or U+212A standing for `k`: `PACKED` is `packed` and
+  `iochecK` the hint `iocheck`, and a word with U+0130 is no keyword. The lengths the
+  reference tests before lowercasing (6 to 11 in the main loop, 11 in `holdsBody`, 9 in
+  `statementsShape`, 3 to 6 in `openBlocks`) are lengths in units, which U+212A keeps.
+- `conditionalKind` runs over units whose `c | 32` is a lowercase ASCII letter: an ASCII letter
+  and no other unit, so its slice is ASCII.
+- `applyEdits`: the words first, then the ranges, sorted by start with a stable sort (JavaScript's
+  is), so a word and a range that start together keep that order; each edit clipped by the one
+  before it; a word written only where its edit starts and when it fits; `slice`'s clamps kept.
+
+**The cheap test** is `MAY_NEED_FIXES` itself (`/\{\$|\[|\bfor\s+var\b|\bproperty\b|\brecord\b|\braise\b|\bgoto\b/i`),
+exact, on the bytes: without the `u` flag the `i` flag matches an ASCII letter in its two ASCII
+cases and no other unit, `\b` and `\w` are ASCII (a byte of a character outside ASCII is no word
+unit, as its units are none), and `\s` is JavaScript's, whose spaces are each one unit and one
+whole character of the bytes. A match starts at a `[`, a `{`, or a word start on `f`, `p`, `r` or
+`g`; sixteen bytes at a time those places are found as a mask with no branch and only they are
+read whole. The same pattern is written a second time generically for units and bytes
+(`preparse::Seq`), and the tests read the three against each other and against the pattern.
+
+**Can the hook write half of a surrogate pair?** No. Every edit starts and ends beside an ASCII
+unit, at a word's start or end, or at an end of the text, and a word runs over every unit from
+U+0080 up, so a pair is blanked whole or kept whole. A Rust test pins it with a pair beside every
+construct the hook rewrites, as does a section of the parity test. `applyEdits` alone can cut a
+pair when it is given a range that does (the parity tests read it alone through
+`debugPreParseStep`, its units escaped), which the scanner never gives it.
+
+**Signatures as written.** Pascal's signatures read the text as written (`signatureAsWritten`).
+For a binary that applies the hook, that text is the kernel's input: `extract_file_as_written`
+hands the Pascal walker both texts when the hook changed the file, as `extractFile`'s fifth
+argument did for a hoisted call (which keeps that meaning for an older binary). The walker did not
+change.
+
+**Where the reference is quadratic, the port is not.** Three of the reference's questions are a
+pass over every range: `blankedEnd` (for each routine header whose conditional was blanked, again
+for each range the walk passes), `overlapsRange` in `openBlocks` (for each word of a conditional's
+branch, over the spans blanked inside it) and in `wrapAlternativeStatements` (for each directive,
+over every range), and `blankDuplicateBegins` collects the spans inside a group by a pass over
+every span blanked so far. A unit of many nested conditionals at routine bodies took the reference
+24 s at 3.9 MB. The port answers the same questions from an index of the ranges, sorted
+by start with the furthest end of those starting at or before each (a Fenwick tree where ranges
+are added as the scan goes): the furthest end `m` of the ranges starting at or before `i` is
+`blankedEnd(i)` when `m > i`, and none otherwise, and a range overlaps `[a, b)` exactly when the
+furthest end of those starting before `b` is past `a`. Groups come in the order they close and a
+span lies in its own group, so the spans inside a group are those from the first span that does
+not start before it. Rust tests compare the index with the passes on random ranges as they are
+added; the random texts compare the whole.
+
+**Traps met.** Three expectations of the port's own tests were first written from a reading of the
+reference and were wrong (the width of a blanked attribute, a record whose `end` the hook blanks
+with its fields, the edge of the attribute limit); every expectation is now taken from the
+reference run in Node. The reference exports only the hook, so the tests and the sweeps read its
+other functions from the file as it is (transpiled whole, an export of each function appended);
+the reference file is not changed. Four existing tests (through three wrappers) counted the Pascal walker's calls through
+`extractFile` only and now count `extractFileAsWritten` too (their assertions unchanged). A
+generated file the first test passes over was 1.7 times the reference's time with a first test
+that looked at every byte; reading sixteen bytes at a time made it three times faster than V8's.
+
+### Results
+
+Measured on macOS on SynEdit, mORMot2, DelphiMVCFramework, HeidiSQL, Graphics32, the JCL and Free
+Pascal's `rtl/` and `packages/` (`.pas`, `.dpr`, `.dpk`, `.lpr` and the `.inc` files read as Pascal).
+
+- **The hook alone, real files** (as written): 12,014 files, 1,593 changed by the hook; 0
+  differences, none missed by the cheap test, none deferred. Free Pascal's 5,000 `.pp` files (no
+  Pascal extension to the engine) through the hook alone: 448 changed, 0 differences.
+- **Damaged and scrambled** (three damaged copies and four scrambled texts of each file, two
+  seeds): 156,484 texts, 12,764 changed; 0 differences.
+- **Random-token texts** from the hook's vocabulary (two seeds of 60,000, half of them all ASCII,
+  with whole shapes of each fix): 120,000 texts, 106,513 changed; 0 differences in the hook, in each
+  of its functions alone at positions of the text, in the first test on units and on bytes. Six
+  faults planted in a separate build of the port were each found by these texts and by the tests,
+  three only after their shapes were added to the vocabulary (a branch ending in `^`, a `downto` in
+  a loop variable's type, the Kelvin sign in `packed` and `iocheck`).
+- **The hoisted call against the applied one** (the hoisted call given the text as written for its
+  signatures): buffers equal on 12,013 real files, 156,475 damaged and scrambled texts and 120,000
+  random ones, the same deferral on every other (ten, all the stack guard of a file nested too
+  deep).
+- **Extraction**, the route against `CODEGRAPH_KERNEL=0`, full objects in order: 12,504 files as
+  written (490 of them forms) and 82,191 damaged and scrambled texts, 0 differences, 0 kernel
+  failures; 1 and 4 deferred, by the stack guard, as before. The graphs of mORMot2, the JCL and
+  DelphiMVCFramework, and of the error-tree repositories and the test fixtures, are the same as
+  before the change, both parsers; every language of the error-tree sweep reads as before, file for
+  file and deferral for deferral.
+- **Speed** (medians of 7, the hook alone inside the kernel against `preParsePascal` in Node):
+
+  | Generated unit | 0.3 MB | 1.2 MB | 3.9 MB |
+  |---|---|---|---|
+  | no directive, no bracket (the first test fails) | 0.06 / 0.22 ms | 0.25 / 0.84 ms | 0.86 / 2.72 ms |
+  | routine headers, each followed by a conditional | 2.5 / 8.6 ms | 10.4 / 34.9 ms | 35.6 / 120 ms |
+  | nested conditionals at routine bodies | 5.0 / 137 ms | 21.2 / 2,023 ms | 78.4 / 24,078 ms |
+  | one routine with a very long list of attributed parameters | 1.1 / 5.8 ms | 4.4 / 28.3 ms | 14.3 / 95.6 ms |
+  | one `[` (the first test passes), nothing changed | 1.1 / 2.6 ms | 4.5 / 10.3 ms | 14.2 / 30.8 ms |
+
+  Every shape grows with the size in the kernel (the reference is quadratic on nested
+  conditionals). On real projects, the hook over every file: mORMot2 115 against 249 ms, the JCL 67
+  against 167 ms, DelphiMVCFramework 67 against 142 ms, SynEdit 22 against 45 ms. Whole-repository
+  extraction through the engine against the build before the change: mORMot2 3,466 against 3,629
+  ms, the JCL 2,319 against 2,418 ms, DelphiMVCFramework 2,001 against 2,099 ms (4 to 5% faster).
 
 ## A recipe for one more language's hook
 
@@ -394,3 +522,17 @@ test data (`compiler/testData`, compared file by file and never indexed whole).
    through a copy of its pattern in the test, and a test holds the copy to the reference's source
    text and the copies' composition to the reference function. The parity test file loads the
    grammars of the languages it names in `beforeAll`: add yours.
+8. **Found with Pascal's hook.** A reference that exports only its hook can still be compared
+   function by function: read its file as it is, transpiled whole with an export of each function
+   appended, in the tests and the sweeps; never change the file. A hook of many functions takes a
+   `debug_step` of its own, called from `preparse::debug_step` before the base's names. Tests that
+   count a language's walker calls on `extractFile` alone miss the as-written entry once the
+   language joins the list: wrap `extractFileAsWritten` as well, the assertion unchanged. An edit
+   can write the units that were there (a blank over spaces): give "the text as it is" then, as
+   `apply` asserts a changed text. A language whose signatures read the text as written gets it
+   as the hoisted call's fifth argument when a sweep compares the hoisted call with the applied
+   one. Where the reference answers a question with a pass over every range, an index can answer
+   it in a binary search and give the same answer; prove it against the pass. Plant faults in a
+   separate build of the port (behind an environment variable, loaded with
+   `CODEGRAPH_KERNEL_PATH`) and see each found by the random texts and by the tests; put the
+   shapes of the ones missed into both.
