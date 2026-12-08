@@ -21,8 +21,9 @@
 //!   character outside ASCII, under the language's `Ascii` policy);
 //! - `part-timeout`: a part's parse ran past the document's deadline;
 //! - `part-preparse`: the part's language's `preParse` hook might change it,
-//!   by the part's text or the document's path (until the hooks are ported,
-//!   `parts::pre_parse_hook`);
+//!   by the part's text or the document's path, and the kernel does not apply
+//!   that language's hook yet (`parts::pre_parse_hook`: JavaScript's and
+//!   JSX's; TypeScript's, TSX's and C#'s are applied, `crate::preparse`);
 //! - `part-errors`: a part's walker wrote an error the document cannot read
 //!   as values (no walker writes one today);
 //! - `scan-budget`: the markup scan passed its work budget (`sfc.rs`);
@@ -49,7 +50,9 @@ pub mod razor;
 pub mod razor_script;
 pub mod sfc;
 pub mod svelte;
-pub mod text;
+/// The text as JavaScript sees it, shared with the pre-parse hooks
+/// (`crate::preparse`): it lives in `crate::jstext`.
+pub(crate) use crate::jstext as text;
 pub mod values;
 pub mod vue;
 pub mod vue_options;
@@ -208,7 +211,7 @@ pub fn debug(op: &str, content: &str, arg: &str) -> Result<String, String> {
             let changed = match op {
                 "razorBlankComments" => razor_script::blank_razor_comments(t.units()),
                 "razorBlankScript" => razor_script::blank_razor_in_script(t.units(), &mut scan),
-                _ => parts::blank_csharp_preprocessor_directives(t.units()),
+                _ => crate::preparse::csharp::blank_csharp_preprocessor_directives(t.units()),
             };
             scan.check()?;
             values::push_json_str(&mut out, &String::from_utf16_lossy(changed.as_deref().unwrap_or(t.units())));

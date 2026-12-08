@@ -22,6 +22,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Liquid templates and Shopify theme files are now read by the native engine, with the same results as before.
 - Delphi form files are now read by the native engine, with the same results as before.
 - Razor views and Blazor components are now read by the native engine, with the same results as before.
+- Svelte, Vue, Astro and Razor files whose TypeScript uses variance annotations (`in` / `out`) or `export type *` are now read by the native engine.
 - Nix files now parse in the native Rust engine, so indexing Nix projects such as nixpkgs and NixOS configurations is faster.
 - Visual Basic .NET now parses in the native Rust engine, so indexing VB.NET projects is faster.
 - Terraform and OpenTofu files now parse in the native Rust engine, so indexing infrastructure projects is faster.

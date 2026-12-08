@@ -1,0 +1,263 @@
+# Pre-parse hooks in the native kernel
+
+The native kernel (`codegraph-kernel/`) reads a file by walking the tree its grammar builds. Some
+grammars cannot parse what real code writes, and for those the TypeScript extractor rewrites the
+file's text just before the grammar parses it: a language's **pre-parse hook**
+(`LanguageExtractor.preParse`, `src/extraction/tree-sitter-types.ts`). This page is about the
+layer that applies those hooks in the kernel itself, which C#, TypeScript and TSX are the first
+languages to use.
+
+The rule is the kernel's rule: the TypeScript hook is the reference. The kernel's hook writes the
+same text, unit for unit, and the extraction that follows is the reference's, object for object in
+emission order, quirks included. The TypeScript hooks stay, as the reference and the fallback.
+
+## What a hook is
+
+`preParse(source, filePath)` returns the text the grammar parses. Every hook the kernel applies so
+far keeps the text's length in UTF-16 code units: it replaces a construct the grammar lacks with
+spaces (`#if` lines in C#, `type` in TypeScript's `export type *`, `in` and `out` in a type
+parameter list, Flow's own syntax). `TreeSitterExtractor.extract` applies it and then reads
+everything from the text it wrote, with three exceptions, each a flag of the extractor:
+
+| Flag | Language | What is read from the text as written |
+|---|---|---|
+| `signatureAsWritten` | Pascal | every signature |
+| `reExportAsWritten(source)` | TypeScript | a re-export's import node (`importSource`): its statement and its module name, when the hook changed the text and blanks an `export type *` in the text as written |
+| `readAsWritten` + `standInStored(arena)` | JavaScript | every text: the grammar gets the rewritten text, the walker reads the file's own |
+
+A few hooks change the text's length (VB.NET appends a final newline; COBOL shifts free-format
+lines); nothing is read as written for them.
+
+## The module, the text model, the cheap test
+
+`codegraph-kernel/src/preparse/` holds one file per language (`csharp.rs`, `typescript.rs`), each
+function a port of one TypeScript function with its name in snake case. They work on UTF-16 code
+units with the classes of `crate::jstext` (moved there from the document layer, which uses it as
+`doc::text`): JavaScript's `\s` (U+FEFF in, U+0085 out), ASCII `\w` and `\b`, the line terminators
+`^` holds after under the `m` flag (`\n`, `\r`, U+2028, U+2029), `trim()`, `indexOf`. The
+reference's patterns have no `u` flag, so they match code units; each is written out by hand as the
+JavaScript engine matches it (greedy and lazy quantifiers, the order of an alternation, what
+backtracking can give back, a lookahead, the anchors), with a comment saying why it matches the same
+texts and writes the same text. There is no regex crate: its classes, `\b` and backtracking are not
+JavaScript's.
+
+`preparse::apply(language, filePath, text)` is the hook as the route asks for it. It returns the
+text the grammar parses, or "the text as it is", which most files are. A **cheap test** on the
+UTF-8 bytes decides that first, so a file no hook touches costs one scan of its bytes and no
+conversion to code units. The cheap test is exact or wider than the hook's own first test, never
+narrower:
+
+- C#: the reference's first test, `source.indexOf('#') === -1`, on the bytes (exact: `#` is one byte
+  and one unit).
+- TypeScript: `blankFlowSyntax`'s own first test (the path, then `hasFlowPragma` on the first 4,096
+  units, converted alone), or `EXPORT_TYPE_STAR_HINT`, or `VARIANCE_HINT`, read exactly on the
+  bytes. A hint anchors on ASCII and reads only ASCII and `\s`, every unit of which is one character
+  of the BMP, so one implementation reads both units and bytes (`preparse::Seq`). When the flow
+  test fails, `blankFlowSyntax` returns its input and each of the other two rewrites is given the
+  text as written, whose hint it tests first. Wider than "the hook changes the text" (a hint can
+  match where nothing is blanked), never narrower.
+
+A hook whose output is not well-formed UTF-16 (half of a surrogate pair) cannot be held by the
+kernel: `apply` defers (`defer: preparse-ill-formed`) and the reference reads the file. None of the
+three hooks can write one: C#'s blanks from a `#` to a line feed, so a pair is blanked whole or not
+at all; TypeScript's blank ASCII units and JavaScript's spaces, all in the BMP. A Rust test pins it
+on a pair beside every construct each hook rewrites.
+
+## The entry and the contract
+
+`contractInfo().preParse` lists the language ids whose hook the binary applies: `csharp`,
+`typescript`, `tsx` (`tsx` is TypeScript's extractor, and its hook TypeScript's). For such a
+language the route calls a second export, `extractFileAsWritten(filePath, sourceAsWritten,
+language, parseBudgetMs)`, which applies the hook (under the panic guard) and then extracts the
+text it wrote under the same guards as `extractFile`, the arena budget set by the rewritten text's
+length, as `extractFile` given that text sets it. `extractFile` keeps its meaning: its `content`
+is the text the grammar parses, a hook already applied by the caller. One binary serves both: the
+route still hoists for every language it does not list.
+
+A second export, not a parameter: an old call shape cannot be read the new way by mistake (a fifth
+or sixth positional argument an older route never passes would have been the only difference), the
+contract names the languages the export accepts, and a language the binary has no hook for is an
+error from `extractFileAsWritten` (not a `defer:`), since the kernel cannot know what that hook
+would have written. A binary built before the hooks lists none and has no such export, and the
+route hoists every language.
+
+Test support: `debugPreParse(language, filePath, text)` is the hook alone (the text the kernel
+would parse, `null` for the text as it is, or the hook's error), and `debugPreParseStep(name, text,
+arg)` one named function of a hook alone (`blank_flow_syntax`, `blank_export_type_star`,
+`blanks_export_type_star`, `blank_variance_annotations`, `has_flow_pragma`, the hints on units and
+on bytes, `blank_csharp_preprocessor_directives`, and `may_change`, the cheap test), so a
+difference is found in the function that makes it.
+
+## The route
+
+`src/extraction/kernel/index.ts`, `hoistedSource`: for a language of `contractInfo().preParse` (and
+not a document) the route hands the kernel the source as written and does not call the TypeScript
+hook; for any other language, and for a binary with no list, it hoists as before
+(`preParsedSource`). `CODEGRAPH_KERNEL=0` and `CODEGRAPH_KERNEL_LANGS` behave as before
+(`kernelAppliesPreParse` is false under the kill switch).
+
+The one-slot defer memo holds the hoisted text when there is one, and none when the kernel applied
+the hook: `kernelDeferred` answers "already deferred" (the kernel is never asked twice for a file,
+on either entry point), and `takeDeferredPreParse` gives the wasm fallback the hoisted text or
+`null`, in which case `TreeSitterExtractor` applies the hook itself on the source, as it does for
+any file. A timed-out file is answered from the timeout memo as before. A text that is not
+well-formed UTF-16 never reaches the kernel, as before; the check of a hook's output moved into the
+kernel with the hook.
+
+A test or a caller that replaces `EXTRACTORS[language].preParse` changes the reference and the
+hoist, and no longer what the kernel parses for a language it applies the hook for; only one test
+did so (`kernel-ill-formed-text.test.ts`, for Go, which still hoists).
+
+## The texts read as written
+
+TypeScript's `reExportAsWritten`: in a file whose hook changed the text and whose text as written
+has an `export type *` the hook blanks (`blanksExportTypeStar(text as written)`), a re-export's
+import node (an `export_statement` with a `source`) reads its statement and its module name from
+the text as written: its signature, its name, its id and the `imports` reference made from the
+name. Everything else, an `import` statement's node included, reads the text the hook wrote. The
+kernel decides it as the reference does (`Prepared::re_exports_as_written`) and the walker reads
+those two texts from the text as written at the node's UTF-16 offsets, through an index of each text
+(`crate::written::WrittenIndex`, moved from `pascal.rs`). Not by row and column: Flow's
+`import\s+typeof` blank can take a line feed, and the rows of the two texts then differ.
+
+The route did this by itself before, for a hoisted file: it restored the signatures by line and
+column after decode, and the undecoded fast path stepped aside. Both steps now apply only when the
+route hoisted. That restore was an approximation of the reference: it took the signature only (a
+module name holding a unit Flow blanks, `export * from "./a{|b"` in a Flow file with an `export type
+*`, kept the blanked name and id), and by line and column (wrong after a line feed Flow blanked).
+The kernel's reading is the reference's in both.
+
+Seams for the other shapes, each the next language's:
+
+- **Pascal's `signatureAsWritten`**: today the route passes the text as written as `extractFile`'s
+  fifth argument. When Pascal's hook is in the kernel, `extractFileAsWritten` has both texts and
+  hands the walker the text as written itself; Pascal keeps reading by row and column (its hook
+  keeps rows).
+- **JavaScript's `readAsWritten`**: the walker parses the rewritten text and reads every text from
+  the source as written, at the same byte offsets (a stand-in replaces an ASCII word with an ASCII
+  word of its length); `standInStored` and its hand-off to the wasm extractor end.
+- **A hook that changes the text's length** (VB.NET, COBOL): nothing is read as written. The parse
+  budget the route passes is computed from the text as written; for these the kernel must use the
+  rewritten length, as the route does when it hoists.
+
+## Documents' parts
+
+A document has no hoist: its parts get their language's hook inside the kernel
+(`doc/parts.rs`). A part in `typescript`, `tsx` or `csharp` is read from the text its hook writes,
+with the DOCUMENT's path (the reference reads a part with `new TreeSitterExtractor(documentPath,
+text, language)`, so `blankFlowSyntax` sees the document's path), its re-exports read as written
+as above, and its CommonJS references read from the text the hook wrote, as `TreeSitterExtractor`
+reads them. The deferral class `part-preparse` ends for those three; it stays for `javascript` and
+`jsx` (`mayHoldJsx`) until JavaScript's hook is ported.
+
+## The proof
+
+- **The hook's own output**, not only the extraction: `scripts/kernel-parity.mjs --hooks` compares,
+  for each file of a language whose hook the kernel applies, the kernel's hook output with the
+  TypeScript hook's on the same text and path, as written, damaged (`--damage`) and scrambled
+  (`--scramble`); a difference prints the first unit that differs and fails. It also checks that the
+  cheap test passes every text the hook changes.
+- **The hoisted call against the applied one**, in the same mode: the kernel given the hook's output
+  (`extractFile`) and the kernel applying it (`extractFileAsWritten`), the five buffers byte for byte
+  (the meta's wall-clock duration aside), or the same error. A file whose re-exports are read as
+  written is compared decoded, the hoisted result with the route's old restore against the applied
+  one.
+- Random-token texts from each hook's own vocabulary (every keyword and punctuation the patterns
+  read, every JavaScript space and line terminator, characters outside the BMP, whole shapes of each
+  pattern), under paths that turn Flow on and off: the hook, each named function alone, the hints on
+  units and on bytes, the cheap test, the two calls.
+- `__tests__/kernel-preparse-parity.test.ts` (the contract and the route, C#, TypeScript and TSX,
+  hoisted against applied), the Rust unit tests of `preparse/`, and every existing test.
+
+## Results (C#, TypeScript, TSX)
+
+Measured on macOS. TypeScript and TSX on 23 projects (the TypeScript compiler's repository with
+its test cases, React, Flow, Prettier, zod, arktype, TanStack Router and Query, Pothos, Kysely,
+Vitest, Vue's core, Drizzle, Valibot, Elysia, tRPC, type-fest, Hono, fp-ts, excalidraw, SvelteKit,
+Element Plus, vue-vben-admin); C# on 11 (Serilog, NUnit, StackExchange.Redis, RestSharp, ABP, Ant
+Design Blazor, the Blazor samples, eShop, eShopOnWeb, Radzen Blazor, a server repository).
+
+- **The hook alone, real files** (as written): TypeScript 34,809 files, 193 changed by the hook
+  (`blankExportTypeStar` 86, `blankVarianceAnnotations` 107); TSX 13,470 (Flow `.js` files
+  included), 1,063 changed (`blankFlowSyntax` 1,006, `blankVarianceAnnotations` 68,
+  `blankExportTypeStar` 12); C# 21,891, 453 changed. 0 differences, none missed by the cheap test,
+  none deferred.
+- **Damaged and scrambled** (three damaged copies and four scrambled texts of each file, two
+  seeds): TypeScript 556,944 texts, TSX 171,228, C# 350,256; 0 differences.
+- **Random-token texts** from each hook's vocabulary (two seeds of 60,000 per language; half of them
+  all ASCII): 120,000 each for TypeScript, TSX and C#; 0 differences in the hook, in each named
+  function alone, in the hints on units and on bytes, and in the cheap test.
+- **The hoisted call against the applied one**: buffers equal on every text both calls read
+  (34,608, 13,418 and 21,833 real files, and the damaged, scrambled and random texts above), the
+  same error on every other; the files whose re-exports are read as written (86 TypeScript and 12
+  TSX real files, 55,455 random texts) compared decoded, the random ones against the reference.
+  The route's old restore differed from the kernel's (the reference's) reading on one damaged Flow
+  file and on the hand texts above.
+- **Extraction**, the route against `CODEGRAPH_KERNEL=0`, full objects in order: 0 differences on
+  every file of the corpora above (115, 40 and 58 deferred, trees with an error outside ASCII, as
+  before); every language on the error-tree repositories reads as before this change, file for
+  file and deferral for deferral; the graphs of those 26 repositories and the test fixtures are the
+  same as before, kernel on and off.
+- **Documents**: TypeScript parts that deferred for their hook are read. As written: Svelte 6,908
+  components, `part-preparse` 72 (TypeScript 3, JavaScript 69) before, 69 (JavaScript) after;
+  Astro 727, 9 (TypeScript) before, 0 after; Vue 5,417, 748 (JavaScript) before and after; Razor
+  6,421, none before or after. Damaged and scrambled (55,264 Svelte, 43,336 Vue, 5,816 Astro and
+  51,368 Razor texts): TypeScript's 12 and 36 deferrals gone, JavaScript's unchanged. 0 differences,
+  0 kernel failures; graphs of two projects per format the same as before, both parsers.
+- **Speed** (medians of 7, the hook alone inside the kernel against the TypeScript hook): generated
+  files of 0.3, 1.2 and 3.9 MB grow with the size in every shape; a TypeScript file changed on
+  every line 1.9 / 7.6 / 24.7 ms against 2.6 / 12.1 / 39.6 ms, one that passes the cheap test and
+  changes nothing 0.8 / 3.1 / 9.8 against 0.9 / 3.5 / 11.2 ms, one no hook touches 0.2 / 0.6 / 2.0
+  against 0.2 / 0.7 / 2.2 ms; a Flow file changed on every line 0.9 / 3.6 / 11.5 against 1.3 / 5.5 /
+  18.2 ms; C# changed on every line 0.7 / 3.0 / 9.4 against 2.2 / 13.2 / 44.9 ms. On real projects
+  the kernel's hook is faster on TypeScript (the compiler's repository 44 against 51 ms, arktype
+  16 against 22 ms) and C# (ABP 6 against 10 ms, the server repository 58 against 92 ms, NUnit 2.4
+  against 6.1 ms), and slower on Flow files (Flow's own 24 against 20 ms, React 32 against 29 ms),
+  where V8's regular expressions scan short files faster than the port's six passes. Whole-folder
+  extraction through the engine is the same as before the change to within one percent (excalidraw
+  488 against 492 ms, zod 529 against 533, TanStack Router 1,824 against 1,836; Serilog 221 against
+  221, NUnit 956 against 959, StackExchange.Redis 1,660 against 1,662): the hook is a small share
+  of a file's extraction for these languages.
+
+## A recipe for one more language's hook
+
+1. **Read the reference whole**: the hook and every function it calls, and every place
+   `tree-sitter.ts` reads what the hook leaves (`this.source`, `sourceAsWritten`,
+   `signatureSource`, `importSource`, `readAsWritten`). List what each pattern does on a text that
+   is not what it expects: `\s` is JavaScript's (U+00A0, U+FEFF, U+2028, U+2029 in, U+0085 out),
+   `\w` and `\b` are ASCII, `^` under `m` holds after `\n`, `\r`, U+2028 and U+2029, `[^\n]` runs
+   over the other three, `.replace` with `g` never rescans what it wrote, a sticky pattern matches
+   at `lastIndex` only, `/\s/.test(source[i])` reads one unit, `slice(0, n)` can cut a pair, the
+   `i` flag without `u` matches an ASCII letter in its two ASCII cases and nothing else (no unit
+   from U+0080 up matches one; U+017F and U+212A would only with `u`); `toLowerCase()` /
+   `toUpperCase()` are another matter (U+212A lowercases to `k`, U+0130 to `i` + U+0307): compute
+   such a table in Node, never from memory.
+2. **Port each function** to `codegraph-kernel/src/preparse/<language>.rs`, on `&[u16]` with
+   `crate::jstext`, under its own name in snake case. For each pattern write down, at the port, why
+   the hand-written match is the engine's: which runs are greedy and stop at a unit outside their
+   class (so backtracking gives nothing back), which alternatives can match at one place, where a
+   failed start is retried, what the replacement writes. A chain of `replace` calls can run in place
+   on one buffer when no pass reads behind a match what the same pass wrote; say why for each.
+3. **Write the cheap test** on the bytes: the hook's own first test, or a wider one, never narrower,
+   with the reason. A hint that reads only ASCII and `\s` can be written once for units and bytes
+   (`preparse::Seq`).
+4. **Wire it**: a match arm in `preparse::apply` and `may_change`, the language in `PRE_PARSE`, its
+   walker in `extract_file_as_written` (`lib.rs`) and, for a part language, in `parts.rs`; the named
+   functions in `debug_step`. If anything is read as written, give the walker the text as written
+   (`Prepared`) and read it at the node's UTF-16 offsets (`crate::written`), or by row and column
+   where the hook keeps rows. If the hook changes the length, compute the parse budget from the
+   rewritten text.
+5. **Prove it**: Rust tests for each class, anchor and quantifier edge and the empty text; a section
+   of `__tests__/kernel-preparse-parity.test.ts` with fixtures and one inline text per shape, each
+   compared hook for hook and result for result in every line-end variant; `kernel-parity.mjs
+   --hooks` as written, damaged and scrambled on real projects with hundreds of files the hook
+   changes; random-token texts from the hook's vocabulary; the extraction sweep and the graphs.
+6. **Traps met**: a test expectation written from a reading of the reference was wrong three times
+   in this port where the port was right (a `VARIANCE_HINT` that fails on `<in /* c */`; a list's
+   comment that leaves `in` as the parameter's name); take expectations from the TypeScript function
+   itself. A planted fault in one pattern (a class missing `,`) was missed by every real project and
+   found by random texts only once their vocabulary held the pattern's whole shape (`, ?`): put each
+   pattern's shapes in the vocabulary, not only its tokens. Texts with a character outside ASCII
+   mostly defer under policy `Ascii`; keep half of the random texts all ASCII so the extraction is
+   compared too. A TSX text of a few dozen units can keep the parser busy past any budget (both
+   parsers; a grammar's, not a hook's), so give random sweeps a short parse budget.

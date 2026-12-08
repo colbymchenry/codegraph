@@ -49,6 +49,17 @@
  * file is one, and one that holds no mapper gives its file node alone.
  * A Liquid template (and a Shopify theme's JSON file, `liquid` by
  * detectLanguage) is kind `liquid` in a `liquid` file, and has no parts.
+ *
+ * Pre-parse hooks (docs/design/kernel-preparse.md): a language's `preParse`
+ * rewrites a file's text just before the grammar parses it. For a language
+ * the loaded binary lists in `contractInfo().preParse` (C#, TypeScript and
+ * TSX), the route hands `extractFileAsWritten` the text as written and the
+ * kernel applies the hook itself, reading a re-export's statement from the
+ * text as written where TypeScript's hook says so. For every other language,
+ * and with a binary that lists none, the route applies the hook here and
+ * hands `extractFile` the text it wrote (the hoist, preParsedSource), as
+ * before. A document's parts get their language's hook inside the kernel,
+ * where it applies it, and defer the document where it does not.
  */
 
 import * as path from 'path';
@@ -57,7 +68,14 @@ import { commonJsRequireRefs } from '../commonjs-requires';
 import { indexParseBudgetMs, parseTimeoutResult } from '../parse-budget';
 import { EXTRACTORS } from '../languages';
 import { isGrammarLoaded } from '../grammars';
-import { getKernel, kernelSupports, kernelReadsDocument, type KernelBuffers, type KernelModule } from './loader';
+import {
+  getKernel,
+  kernelSupports,
+  kernelReadsDocument,
+  kernelAppliesPreParse,
+  type KernelBuffers,
+  type KernelModule,
+} from './loader';
 import { decodeExtractBuffers } from './decode';
 import { pushAll } from '../../utils';
 import {
@@ -66,7 +84,7 @@ import {
   NONE as LAYOUT_NONE,
 } from './layout';
 
-export { getKernel, kernelSupports, kernelReadsDocument, resetKernelForTests } from './loader';
+export { getKernel, kernelSupports, kernelReadsDocument, kernelAppliesPreParse, resetKernelForTests } from './loader';
 export { decodeExtractBuffers } from './decode';
 
 /**
@@ -134,7 +152,10 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // the same UTF-16 parse as C++, at parity in emission order
   // (docs/design/kernel-error-trees.md): its scanner asks the platform about
   // characters, so only a C# file with a parse error and a character outside
-  // ASCII (as the preParse blanking hoist leaves it) still defers.
+  // ASCII (as its preParse leaves it) still defers. Its preParse (the `#if`
+  // directives blanked) is applied by the kernel itself where the binary
+  // lists `csharp` in `contractInfo().preParse` (2026-12-08), and hoisted
+  // here otherwise.
   'csharp',
   // R7b (2026-07-20): parity swept 0-diff on sinatra/jekyll/rails (3,763
   // files byte-parity, 0 deferrals — ruby error incidence is 0.00%) +
@@ -268,7 +289,8 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // 0-diff on HarmoneyOpenEye / CoolMallArkTS / the OpenHarmony samples
   // monorepo + full-init dump-diffs byte-identical; the native grammar is
   // crate tree-sitter-arkts =0.2.0, every table identical to the shipped
-  // wasm. preParse (TypeScript's, offset-preserving) rides the hoist. ArkTS
+  // wasm. preParse (TypeScript's, offset-preserving) rides the hoist: the
+  // kernel applies it for `typescript` and `tsx`, not yet under `arkts`. ArkTS
   // reads its files with parse errors natively too when the text is all
   // ASCII (2026-12-03, policy Ascii, as TypeScript), at parity in emission
   // order (docs/design/kernel-error-trees.md); one with a character outside
@@ -387,8 +409,10 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // Svelte (2026-12-07) is at parity in emission order with the TypeScript
   // extractor on real projects, damaged and scrambled texts; a component the
   // kernel cannot be sure of (a script whose tree has an error and a
-  // character outside ASCII, a script TypeScript's or JavaScript's preParse
-  // hook may change) defers and the TypeScript extractor reads it.
+  // character outside ASCII, a script JavaScript's preParse hook may change)
+  // defers and the TypeScript extractor reads it. A TypeScript script is read
+  // from the text TypeScript's preParse writes, applied by the kernel
+  // (2026-12-08, docs/design/kernel-preparse.md), where it deferred before.
   'svelte',
   // Vue (2026-12-08) is at parity in emission order with the TypeScript
   // extractor on real projects, damaged and scrambled texts, its Options API
@@ -400,7 +424,9 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // Astro (2026-12-08): the frontmatter and every JavaScript `<script>` read as
   // TypeScript parts, at parity in emission order with the TypeScript extractor
   // on real projects, damaged and scrambled texts; a component whose part the
-  // walker defers or TypeScript's preParse hook may change defers.
+  // walker defers defers. A part TypeScript's preParse changes is read from
+  // the text the hook writes, applied by the kernel (2026-12-08), where it
+  // deferred before.
   'astro',
   // CFML (2026-12-08): every `.cfc`, `.cfm` and `.cfs` file is a document of
   // kind `cfml`, read whole by the kernel (tag walk, re-parse loop, parts,
@@ -437,10 +463,11 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // scrambled and random texts: its `@code` / `@functions` / `@{` blocks are
   // read as C# parts, its `<script>` blocks as JavaScript or TypeScript parts
   // after their Razor is blanked. A view the kernel cannot be sure of (a
-  // part's walker deferring, a script JavaScript's or TypeScript's preParse
-  // hook may change, a brace or a bracket the reference rescans to the end
-  // past the work budget, Razor in a script nested too deep) defers and the
-  // TypeScript extractor reads it.
+  // part's walker deferring, a script JavaScript's preParse hook may change,
+  // a brace or a bracket the reference rescans to the end past the work
+  // budget, Razor in a script nested too deep) defers and the TypeScript
+  // extractor reads it. Its C# blocks and TypeScript scripts are read from
+  // the text their language's preParse writes, applied by the kernel.
   'razor',
 ]);
 
@@ -523,15 +550,15 @@ const POST_PASSES: Partial<Record<Language, KernelPostPass>> = {
 };
 
 /**
- * The preParse hoist (checklist §arch-1): languages with an offset-preserving
- * `preParse` hook (c/cpp macro blanking, csharp #237, metal #1121, cuda #1172)
- * apply it HERE, before the kernel call, so both arms parse identical blanked
- * bytes and none of the blanking logic needs a Rust port. The wasm fallback
- * path is untouched — TreeSitterExtractor applies the same hook itself on the
- * RAW source it receives, so a kernel error/defer still extracts identically.
- * Every blank is an equal-length-space replacement, so offsets, lines, and
- * columns survive; `filePath` rides along for the extension-gated dialect
- * blanks (`.metal` attributes; `.cu`/`.cuh` + content-gated CUDA).
+ * The preParse hoist (checklist §arch-1): a language with a `preParse` hook
+ * that the loaded binary does not apply itself (c/cpp macro blanking, metal
+ * #1121, cuda #1172, and every hook of a binary built before the hooks) has
+ * it applied HERE, before the kernel call, so both arms parse identical bytes.
+ * The wasm fallback path is untouched — TreeSitterExtractor applies the same
+ * hook itself on the RAW source it receives, so a kernel error/defer still
+ * extracts identically. `filePath` rides along for the extension-gated
+ * dialect blanks (`.metal` attributes; `.cu`/`.cuh` + content-gated CUDA).
+ * A language the binary applies the hook for is never hoisted (hoistedSource).
  */
 function preParsedSource(filePath: string, source: string, language: Language): string {
   // A document is read from its text as written, as its format's extractor
@@ -539,6 +566,21 @@ function preParsedSource(filePath: string, source: string, language: Language): 
   if (documentKindOf(filePath, language) !== undefined) return source;
   const pre = EXTRACTORS[language]?.preParse;
   return pre ? pre(source, filePath) : source;
+}
+
+/**
+ * The text the route hands the kernel for a language's file: the hoist's
+ * output (preParsedSource), or undefined when the loaded binary applies the
+ * language's `preParse` hook itself (`kernelAppliesPreParse`), which is then
+ * handed the source as written (`extractFileAsWritten`). A document, by the
+ * path or named by the caller, is never the second: it is read from its text
+ * as written by its kind's reader.
+ */
+function hoistedSource(filePath: string, source: string, language: Language, documentKind?: string): string | undefined {
+  if (documentKind === undefined && documentKindOf(filePath, language) === undefined && kernelAppliesPreParse(language)) {
+    return undefined;
+  }
+  return preParsedSource(filePath, source, language);
 }
 
 /**
@@ -568,9 +610,13 @@ function isDelphiForm(filePath: string, language: Language): boolean {
 /**
  * Whether the file's re-exports keep their statements as written while the
  * kernel reads the preParsed bytes (`reExportAsWritten`: TypeScript's
- * `export type *`, #2474). The decoded result then takes those import nodes'
- * signatures from `source`, as TreeSitterExtractor does, and the undecoded
- * fast path steps aside for it.
+ * `export type *`, #2474), for a hoisted file. The decoded result then takes
+ * those import nodes' signatures from `source` by their lines and columns
+ * (an approximation of TreeSitterExtractor's `importSource`, which reads the
+ * statement and its module name by UTF-16 offsets), and the undecoded fast
+ * path steps aside for it. A binary that applies TypeScript's hook itself
+ * reads them as written in the kernel, as the reference does, and neither
+ * step is taken.
  */
 function keepsReExportsAsWritten(source: string, pre: string, language: Language): boolean {
   return pre !== source && EXTRACTORS[language]?.reExportAsWritten?.(source) === true;
@@ -638,19 +684,23 @@ export function kernelRoutes(language: Language): boolean {
 
 /**
  * Run the kernel on one file: a document by its kind (`extractDocument`),
- * any other file by its language (`extractFile`).
+ * any other file by its language, from the source as written where the
+ * kernel applies the language's hook itself (`pre` undefined,
+ * `extractFileAsWritten`) and from the hoist's output otherwise
+ * (`extractFile`).
  */
 function kernelExtract(
   kernel: KernelModule,
   filePath: string,
   source: string,
-  pre: string,
+  pre: string | undefined,
   language: Language,
   budgetMs: number,
   documentKind?: string
 ): KernelBuffers {
   const kind = documentKind ?? documentRoute(filePath, language);
-  if (kind !== undefined) return kernel.extractDocument!(filePath, pre, kind, language, budgetMs);
+  if (kind !== undefined) return kernel.extractDocument!(filePath, pre ?? source, kind, language, budgetMs);
+  if (pre === undefined) return kernel.extractFileAsWritten!(filePath, source, language, budgetMs);
   return kernel.extractFile(filePath, pre, language, budgetMs, signatureSourceFor(source, pre, language));
 }
 
@@ -665,11 +715,15 @@ const warned = new Set<string>();
  * high-deferral tree (the Linux kernel defers ~79% of files) that waste
  * dominated the arm's parse phase. The slot remembers the LAST deferred
  * (file, source, language) so (a) a repeat kernel attempt for the same file
- * short-circuits to null, and (b) the wasm fallback can reuse the
- * already-blanked source instead of re-running preParse. Source is matched by
- * string identity — the worker passes the same string through every seam.
+ * short-circuits to null (kernelDeferred), and (b) the wasm fallback can
+ * reuse the hoisted source instead of re-running preParse
+ * (takeDeferredPreParse). `pre` is undefined when the kernel applied the
+ * hook itself: the route never had the hook's output, and the fallback
+ * applies the hook, as TreeSitterExtractor does for any file. Source is
+ * matched by string identity — the worker passes the same string through
+ * every seam.
  */
-let deferSlot: { filePath: string; source: string; language: Language; kind: string | undefined; pre: string } | null = null;
+let deferSlot: { filePath: string; source: string; language: Language; kind: string | undefined; pre: string | undefined } | null = null;
 
 /**
  * One-slot timeout memo, beside deferSlot: the LAST file whose native parse
@@ -687,9 +741,31 @@ function takeTimedOut(filePath: string, source: string, language: Language, kind
 }
 
 /**
- * The hoisted preParse output for a just-deferred file, if it matches. `kind`
- * is the document kind the call was made for (by default the language's, as
- * the kernel reads it): a `.cfs` document and its part never match.
+ * Whether the kernel just deferred this file (the defer memo matches), so it
+ * is not asked again. `kind` is the document kind the call was made for (by
+ * default the language's, as the kernel reads it): a `.cfs` document and its
+ * part never match.
+ */
+export function kernelDeferred(
+  filePath: string,
+  source: string,
+  language: Language,
+  kind: string | undefined = documentKindOf(filePath, language)
+): boolean {
+  return (
+    deferSlot !== null &&
+    deferSlot.filePath === filePath &&
+    deferSlot.source === source &&
+    deferSlot.language === language &&
+    deferSlot.kind === kind
+  );
+}
+
+/**
+ * The hoisted preParse output for a just-deferred file, if it matches and the
+ * route hoisted it; null otherwise, and for a file whose hook the kernel
+ * applied itself (the fallback then applies the hook on the source, as
+ * TreeSitterExtractor does for any file). `kind` as kernelDeferred's.
  */
 export function takeDeferredPreParse(
   filePath: string,
@@ -697,16 +773,7 @@ export function takeDeferredPreParse(
   language: Language,
   kind: string | undefined = documentKindOf(filePath, language)
 ): string | null {
-  if (
-    deferSlot &&
-    deferSlot.filePath === filePath &&
-    deferSlot.source === source &&
-    deferSlot.language === language &&
-    deferSlot.kind === kind
-  ) {
-    return deferSlot.pre;
-  }
-  return null;
+  return kernelDeferred(filePath, source, language, kind) ? deferSlot!.pre ?? null : null;
 }
 
 /** The raw table buffers + the cheap facts the orchestrator needs pre-decode. */
@@ -722,9 +789,10 @@ export interface KernelRawResult {
  * so the main thread never materializes per-node objects. Returns null under
  * exactly the conditions tryKernelExtract does, PLUS when the language has a
  * registered post() pass (post passes operate on decoded results, so those
- * languages keep the decoded path), and for a file whose re-exports keep their
- * statements as written (keepsReExportsAsWritten), which the decoded path
- * restores. A document (a Svelte component, a Delphi form) takes it as a
+ * languages keep the decoded path), and for a hoisted file whose re-exports
+ * keep their statements as written (keepsReExportsAsWritten), which the
+ * decoded path restores (a file whose hook the kernel applies is read as
+ * written in the kernel, and takes this path). A document (a Svelte component, a Delphi form) takes it as a
  * language does: the store worker decodes its rows with the file's language,
  * as tryKernelExtract does, and nothing is read beside its tables.
  */
@@ -737,20 +805,21 @@ export function tryKernelExtractRaw(
   if (!source.isWellFormed()) return null; // a lone surrogate half: the reference's (see tryKernelExtract)
   const kernel = getKernel();
   if (!kernel) return null;
-  if (takeDeferredPreParse(filePath, source, language) !== null) return null; // already deferred
+  if (kernelDeferred(filePath, source, language)) return null; // already deferred
   if (takeTimedOut(filePath, source, language) !== null) return null; // already timed out
-  const pre = preParsedSource(filePath, source, language);
-  if (pre !== source && !pre.isWellFormed()) return null;
+  // Undefined: the kernel applies the language's hook itself (hoistedSource).
+  const pre = hoistedSource(filePath, source, language);
+  if (pre !== undefined && pre !== source && !pre.isWellFormed()) return null;
   // Its signatures come from the source as written, which needs the decoded path.
-  if (keepsReExportsAsWritten(source, pre, language)) return null;
-  const budgetMs = indexParseBudgetMs(pre.length);
+  if (pre !== undefined && keepsReExportsAsWritten(source, pre, language)) return null;
+  const budgetMs = indexParseBudgetMs((pre ?? source).length);
   try {
     const buffers = kernelExtract(kernel, filePath, source, pre, language, budgetMs);
     const meta = buffers.meta;
     if (meta.readUInt8(LAYOUT_META.version) !== LAYOUT_ABI) {
       throw new Error(`kernel buffer ABI ${meta.readUInt8(0)} != expected ${LAYOUT_ABI}`);
     }
-    if (storesStandIn(source, pre, language, buffers.arena)) {
+    if (pre !== undefined && storesStandIn(source, pre, language, buffers.arena)) {
       deferSlot = { filePath, source, language, kind: documentKindOf(filePath, language), pre };
       return null;
     }
@@ -823,6 +892,8 @@ export function materializeKernelResult(
  * A text that is not well-formed UTF-16 (half a surrogate pair, only from a
  * string made in memory) is never handed over, as the source or as preParsed:
  * N-API gives Rust UTF-8, where that half is U+FFFD; the reference reads it as is.
+ * A hook the kernel applies itself is checked the same way there (a `defer:`),
+ * though none it applies can write such a text.
  */
 export function tryKernelExtract(
   filePath: string,
@@ -838,21 +909,24 @@ export function tryKernelExtract(
   if (!source.isWellFormed()) return null;
   const kernel = getKernel();
   if (!kernel) return null;
-  if (takeDeferredPreParse(filePath, source, language, kind) !== null) return null; // already deferred
+  if (kernelDeferred(filePath, source, language, kind)) return null; // already deferred
   const timedOut = takeTimedOut(filePath, source, language, kind);
   if (timedOut !== null) return parseTimeoutResult(filePath, timedOut);
   const t0 = Date.now();
-  const pre = preParsedSource(filePath, source, language);
-  if (pre !== source && !pre.isWellFormed()) return null;
-  const budgetMs = indexParseBudgetMs(pre.length);
+  // Undefined: the kernel applies the language's hook itself (hoistedSource);
+  // its output is then checked well-formed in the kernel, which defers a text
+  // it cannot hold.
+  const pre = hoistedSource(filePath, source, language, documentKind);
+  if (pre !== undefined && pre !== source && !pre.isWellFormed()) return null;
+  const budgetMs = indexParseBudgetMs((pre ?? source).length);
   try {
     const buffers = kernelExtract(kernel, filePath, source, pre, language, budgetMs, documentKind);
-    if (storesStandIn(source, pre, language, buffers.arena)) {
+    if (pre !== undefined && storesStandIn(source, pre, language, buffers.arena)) {
       deferSlot = { filePath, source, language, kind, pre };
       return null;
     }
     const result = decodeExtractBuffers(buffers, filePath, language);
-    if (keepsReExportsAsWritten(source, pre, language)) restoreReExportSignatures(result, source);
+    if (pre !== undefined && keepsReExportsAsWritten(source, pre, language)) restoreReExportSignatures(result, source);
     POST_PASSES[language]?.(result, source);
     // Read beside the tables, as TreeSitterExtractor does (a CommonJS `require`).
     pushAll(result.unresolvedReferences, commonJsRequireRefs(filePath, source, language));

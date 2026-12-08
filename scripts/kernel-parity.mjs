@@ -76,6 +76,25 @@
  * templates and section groups (`templates/` or `sections/` `*.json`, when
  * isShopifyLiquidJson finds the theme under the argument); they have no parts.
  *
+ * --hooks: the pre-parse hooks instead of the extraction
+ * (docs/design/kernel-preparse.md). For each file of a language whose hook the
+ * loaded kernel applies itself (`contractInfo().preParse`), as written and as
+ * each damaged and scrambled text, it compares the kernel's hook output
+ * (`debugPreParse`) with the TypeScript hook's on the same text and path, unit
+ * for unit: a difference prints the first unit that differs with its context
+ * and fails the sweep, and so does a text the hook changes that the kernel's
+ * cheap test passes over. It reports the files, the files the hook changes (and
+ * which of a composed hook's rewrites changed them), the differences, and the
+ * hook's deferrals by reason. Then, on the same texts, the kernel given the
+ * hook's output (`extractFile`, the hoist) against the kernel applying the
+ * hook itself (`extractFileAsWritten`): the five buffers byte for byte (the
+ * meta's wall-clock duration aside), or the same error. A file whose
+ * re-exports are read as written (TypeScript's `export type *`) is compared
+ * decoded instead, the hoisted result with the route's restore of their
+ * signatures (by line and column) against the applied one, and a difference
+ * there is reported as the restore's, not failed: the kernel's is the
+ * reference's reading (the extraction sweep compares it).
+ *
  * Every sweep also reports: files compared whose tree (the reference's) has an
  * error, files deferred by reason (the kernel's text after `defer:`), parse
  * timeouts on either arm, and kernel failures — an error that is neither
@@ -106,6 +125,7 @@ let seed = 1;
 let timeoutS = 3600;
 let scramble = 0;
 let child = false;
+let hooks = false;
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--lang') langFilter = new Set(args[++i].split(','));
   else if (args[i] === '--max-samples') maxSamples = Number(args[++i]);
@@ -116,6 +136,7 @@ for (let i = 0; i < args.length; i++) {
   else if (args[i] === '--timeout-s') timeoutS = Number(args[++i]);
   else if (args[i] === '--scramble') scramble = Number(args[++i]);
   else if (args[i] === '--child') child = true;
+  else if (args[i] === '--hooks') hooks = true;
   else paths.push(args[i]);
 }
 if (paths.length === 0) {
@@ -385,6 +406,8 @@ const { EXTRACTORS } = await import(pathToFileURL(dist('extraction/languages/ind
 const { appendCppMacroMethods } = await import(pathToFileURL(dist('extraction/languages/cpp-macro-methods.js')).href);
 const { sfcMarkupElements, isJavaScriptBlock, sfcScriptLanguage, SFC_SCRIPT_ELEMENT } = await import(pathToFileURL(dist('extraction/sfc-script.js')).href);
 const { RazorExtractor } = await import(pathToFileURL(dist('extraction/razor-extractor.js')).href);
+const tsHooks = await import(pathToFileURL(dist('extraction/languages/typescript.js')).href);
+const { blankCsharpPreprocessorDirectives } = await import(pathToFileURL(dist('extraction/languages/csharp.js')).href);
 const { blankRazorComments } = await import(pathToFileURL(dist('extraction/razor-script.js')).href);
 
 await initGrammars();
@@ -600,6 +623,21 @@ let lastDocumentError = null;
       throw err;
     }
   };
+  // A file from its text as written, the kernel applying the language's hook
+  // itself (a language of `contractInfo().preParse`): noted as extractFile is.
+  if (typeof k.extractFileAsWritten === 'function') {
+    const extractFileAsWritten = k.extractFileAsWritten.bind(k);
+    k.extractFileAsWritten = (...args) => {
+      lastKernelError = null;
+      callsByLang.set(args[2], (callsByLang.get(args[2]) ?? 0) + 1);
+      try {
+        return extractFileAsWritten(...args);
+      } catch (err) {
+        note(args, err);
+        throw err;
+      }
+    };
+  }
   // A document: (filePath, content, kind, language, budget), counted by the file's language.
   if (typeof k.extractDocument === 'function') {
     const extractDocument = k.extractDocument.bind(k);
@@ -634,6 +672,125 @@ function referenceHasError(lang, text, file) {
   return broken;
 }
 const compared = { clean: 0, errorTree: 0, errorTreeDiffs: 0, engine: 0, documents: 0 };
+
+// --- --hooks: the pre-parse hooks alone, and the hoisted call against the applied one ---
+const hookStats = new Map(); // language -> counts
+function hookStat(lang) {
+  let s = hookStats.get(lang);
+  if (!s) {
+    hookStats.set(lang, (s = {
+      files: 0, changed: 0, rewrites: new Map(), diffs: 0, cheapMissed: 0, deferred: new Map(),
+      buffersEqual: 0, buffersDiffer: 0, sameError: 0, errorDiffers: 0, asWritten: 0, restoreDiffers: 0,
+    }));
+  }
+  return s;
+}
+/** The first unit where `a` and `b` differ, with the units around it, as JSON. */
+function firstDifference(a, b) {
+  let i = 0;
+  while (i < a.length && i < b.length && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+  const around = (t) => JSON.stringify(t.slice(Math.max(0, i - 30), i + 30));
+  return `unit ${i} of ${a.length}/${b.length}: reference ${around(a)} kernel ${around(b)}`;
+}
+/** Which of a composed hook's rewrites change `text` (TypeScript's three; C#'s one). */
+function rewritesOf(lang, file, text) {
+  if (lang === 'csharp') return blankCsharpPreprocessorDirectives(text) !== text ? ['blankCsharpPreprocessorDirectives'] : [];
+  const out = [];
+  const flowed = tsHooks.blankFlowSyntax(text, file);
+  if (flowed !== text) out.push('blankFlowSyntax');
+  const starred = tsHooks.blankExportTypeStar(flowed);
+  if (starred !== flowed) out.push('blankExportTypeStar');
+  if (tsHooks.blankVarianceAnnotations(starred) !== starred) out.push('blankVarianceAnnotations');
+  return out;
+}
+/** The route's restore of re-export signatures on a hoisted file (kernel/index.ts restoreReExportSignatures). */
+function restoreReExportSignatures(result, source) {
+  let lineStarts = null;
+  for (const node of result.nodes) {
+    if (node.kind !== 'import' || !node.signature?.startsWith('export')) continue;
+    if (!lineStarts) {
+      lineStarts = [0];
+      for (let i = source.indexOf('\n'); i !== -1; i = source.indexOf('\n', i + 1)) lineStarts.push(i + 1);
+    }
+    const start = lineStarts[node.startLine - 1] + node.startColumn;
+    const end = lineStarts[node.endLine - 1] + node.endColumn;
+    node.signature = source.slice(start, end).trim();
+  }
+}
+function sameKernelBuffers(a, b) {
+  const meta = (m) => Buffer.concat([m.subarray(0, 28), m.subarray(36)]);
+  return meta(a.meta).equals(meta(b.meta)) && ['nodes', 'edges', 'refs', 'arena'].every((t) => a[t].equals(b[t]));
+}
+const HOOK_BUDGET_MS = 60_000;
+/** One text of a language whose hook the kernel applies: the hook's output, then the two calls. */
+function compareHook(lang, rel, source, label) {
+  const k = kernel.getKernel();
+  const s = hookStat(lang);
+  s.files++;
+  const ref = EXTRACTORS[lang].preParse(source, rel);
+  if (ref !== source) {
+    s.changed++;
+    for (const r of rewritesOf(lang, rel, source)) s.rewrites.set(r, (s.rewrites.get(r) ?? 0) + 1);
+    if (JSON.parse(k.debugPreParseStep('may_change', source, `${lang}\n${rel}`)) !== true) {
+      s.cheapMissed++;
+      report(`hook:cheap-test-missed:${lang}`, label);
+    }
+  }
+  let mine;
+  try {
+    mine = k.debugPreParse(lang, rel, source) ?? source;
+  } catch (err) {
+    const message = String(err?.message ?? err);
+    if (message.includes('defer:')) {
+      const reason = message.slice(message.indexOf('defer:') + 6).trim();
+      s.deferred.set(reason, (s.deferred.get(reason) ?? 0) + 1);
+    } else {
+      kernelFailures.push(`${label} (${lang} hook): ${message}`);
+    }
+    return;
+  }
+  if (mine !== ref) {
+    s.diffs++;
+    report(`hook:differs:${lang}`, `${label}: ${firstDifference(ref, mine)}`);
+    if (listFiles) console.log(`DIFF ${label}`);
+    return;
+  }
+  // The hoisted call against the applied one.
+  const run = (f) => {
+    try {
+      return f();
+    } catch (err) {
+      return String(err?.message ?? err);
+    }
+  };
+  const hoisted = run(() => k.extractFile(rel, ref, lang, HOOK_BUDGET_MS));
+  const applied = run(() => k.extractFileAsWritten(rel, source, lang, HOOK_BUDGET_MS));
+  if (typeof hoisted === 'string' || typeof applied === 'string') {
+    if (hoisted === applied) s.sameError++;
+    else {
+      s.errorDiffers++;
+      report(`hook:hoisted-applied-error-differs:${lang}`, `${label}: hoisted ${String(hoisted).slice(0, 200)} applied ${String(applied).slice(0, 200)}`);
+    }
+    return;
+  }
+  if (ref !== source && EXTRACTORS[lang].reExportAsWritten?.(source) === true) {
+    s.asWritten++;
+    const h = kernel.decodeExtractBuffers(hoisted, rel, lang);
+    restoreReExportSignatures(h, source);
+    const a = kernel.decodeExtractBuffers(applied, rel, lang);
+    const canon = (r) => JSON.stringify([r.nodes.map(canonNode), r.edges.map(canonEdge), r.unresolvedReferences.map(canonRef), r.errors]);
+    if (canon(h) !== canon(a)) {
+      s.restoreDiffers++;
+      report(`hook:route-restore-differs-from-as-written:${lang}`, label);
+    }
+    return;
+  }
+  if (sameKernelBuffers(hoisted, applied)) s.buffersEqual++;
+  else {
+    s.buffersDiffer++;
+    report(`hook:hoisted-applied-buffers-differ:${lang}`, label);
+  }
+}
 const deferReasons = new Map();
 let wasmTimeouts = 0;
 
@@ -666,6 +823,13 @@ for (const { file, lang: fileLang, root } of files) {
   const cfml = CFML_FAMILY.has(lang);
   if (!KERNEL_LANGS.has(lang) && !cfml && !isDoc) continue;
   if (langFilter && !langFilter.has(lang) && !(cfml && [...CFML_FAMILY].some((l) => langFilter.has(l)))) continue;
+  if (hooks) {
+    // The hooks alone (see --hooks): a language's file whose hook the kernel applies.
+    if (isDoc || !kernel.kernelAppliesPreParse(lang)) continue;
+    processed++;
+    compareHook(lang, rel, source, label);
+    continue;
+  }
   processed++;
 
   delete process.env.CODEGRAPH_KERNEL; // kernel path on
@@ -814,6 +978,34 @@ for (const { file, lang: fileLang, root } of files) {
     filesOk++;
   }
   }
+}
+
+if (hooks) {
+  let worst = 0;
+  console.log(`\n=== pre-parse hooks: ${processed} texts of a language whose hook the kernel applies` +
+    (damage > 0 || scramble > 0 ? ` (${files.length} files, ${damage} damaged copies and ${scramble} scrambled texts each, seed ${seed})` : '') + ' ===');
+  for (const [lang, s] of hookStats) {
+    const rewrites = [...s.rewrites.entries()].map(([r, n]) => `${r} ${n}`).join(', ') || 'none';
+    const deferredN = [...s.deferred.values()].reduce((a, b) => a + b, 0);
+    console.log(`hook ${lang}: ${s.files} texts, ${s.changed} changed by the hook (${rewrites}), ${s.diffs} differences, ` +
+      `${s.cheapMissed} missed by the cheap test, ${deferredN} deferred`);
+    for (const [reason, n] of s.deferred) console.log(`    ${n}  ${reason}`);
+    console.log(`hoisted = applied ${lang}: buffers equal ${s.buffersEqual}, differ ${s.buffersDiffer}; the same error ${s.sameError}, ` +
+      `a different one ${s.errorDiffers}; re-exports read as written ${s.asWritten} (the route's restore differs on ${s.restoreDiffers})`);
+    if (s.diffs + s.cheapMissed + s.buffersDiffer + s.errorDiffers > 0) worst = 1;
+  }
+  console.log(`kernel failures (neither defer: nor timeout:): ${kernelFailures.length}`);
+  for (const f of kernelFailures.slice(0, maxSamples)) console.log(`    ${f.length > 400 ? f.slice(0, 400) + '…' : f}`);
+  for (const [cat, { count, samples }] of [...buckets.entries()].sort((a, b) => b[1].count - a[1].count)) {
+    console.log(`--- ${cat}: ${count}`);
+    for (const x of samples) console.log(`    ${x.length > 400 ? x.slice(0, 400) + '…' : x}`);
+  }
+  if (processed === 0) {
+    console.error('no file of a language whose hook the kernel applies');
+    process.exit(2);
+  }
+  if (kernelFailures.length > 0) worst = 1;
+  process.exit(worst);
 }
 
 console.log(`\n=== kernel parity: ${filesOk}/${processed} files byte-parity` +
