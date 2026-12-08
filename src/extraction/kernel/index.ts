@@ -612,11 +612,13 @@ export function tryKernelExtractRaw(
   language: Language
 ): KernelRawResult | null {
   if (!kernelRoutes(language) || POST_PASSES[language] || isDelphiForm(filePath, language)) return null;
+  if (!source.isWellFormed()) return null; // a lone surrogate half: the reference's (see tryKernelExtract)
   const kernel = getKernel();
   if (!kernel) return null;
   if (takeDeferredPreParse(filePath, source, language) !== null) return null; // already deferred
   if (takeTimedOut(filePath, source, language) !== null) return null; // already timed out
   const pre = preParsedSource(filePath, source, language);
+  if (pre !== source && !pre.isWellFormed()) return null;
   // Its signatures come from the source as written, which needs the decoded path.
   if (keepsReExportsAsWritten(source, pre, language)) return null;
   const budgetMs = indexParseBudgetMs(pre.length);
@@ -695,6 +697,10 @@ export function materializeKernelResult(
  * wasm TreeSitterExtractor. A kernel ERROR on a routed file also returns
  * null: per-file fallback keeps indexing correct while a kernel bug costs
  * only that file's speedup.
+ *
+ * A text that is not well-formed UTF-16 (half a surrogate pair, only from a
+ * string made in memory) is never handed over, as the source or as preParsed:
+ * N-API gives Rust UTF-8, where that half is U+FFFD; the reference reads it as is.
  */
 export function tryKernelExtract(
   filePath: string,
@@ -702,6 +708,7 @@ export function tryKernelExtract(
   language: Language
 ): ExtractionResult | null {
   if (!kernelRoutes(language) || isDelphiForm(filePath, language)) return null;
+  if (!source.isWellFormed()) return null;
   const kernel = getKernel();
   if (!kernel) return null;
   if (takeDeferredPreParse(filePath, source, language) !== null) return null; // already deferred
@@ -709,6 +716,7 @@ export function tryKernelExtract(
   if (timedOut !== null) return parseTimeoutResult(filePath, timedOut);
   const t0 = Date.now();
   const pre = preParsedSource(filePath, source, language);
+  if (pre !== source && !pre.isWellFormed()) return null;
   const budgetMs = indexParseBudgetMs(pre.length);
   try {
     const buffers = kernelExtract(kernel, filePath, source, pre, language, budgetMs);

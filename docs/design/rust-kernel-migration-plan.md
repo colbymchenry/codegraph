@@ -290,6 +290,16 @@ Input `(filePath, content, language)` per file; output **flat typed buffers** (n
 unresolved refs) — one boundary crossing per file. It replaces ONLY the parse+extract walk
 inside the parse workers, behind the existing `ExtractionResult` contract.
 
+**A text that is not well-formed UTF-16 is the TypeScript engine's (2026-12-08).** N-API hands
+Rust a JavaScript string as UTF-8, which cannot hold half of a surrogate pair (a lone high or low
+half, or a pair written backwards): the kernel would read U+FFFD there, while the reference reads
+the string as it is, so a name, signature, docstring or import specifier holding one would differ.
+`tryKernelExtract` and `tryKernelExtractRaw` (`src/extraction/kernel/index.ts`) return null for
+such a source (a language's file or a document alike) before the kernel or a memo slot is asked,
+and for a preParsed text that is not well-formed where the hook changed the source. A file read
+from disk never holds one (`readFileSync(…, 'utf8')` writes U+FFFD for invalid bytes before either
+engine sees it); a string made in memory and passed to `extractFromSource` can.
+
 **Never ported (works unchanged for all languages from day one):** name-matcher +
 import-resolver, all framework resolvers (`src/resolution/frameworks/`), all 36 synthesis
 passes, MCP/explore, sync/watcher, installer. They consume the graph and raw source, not
