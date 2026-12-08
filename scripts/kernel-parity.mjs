@@ -52,7 +52,7 @@
  * argument it was found under, `/`-separated, so a corpus gives the same
  * texts wherever it sits and on any platform.
  *
- * Documents (docs/design/kernel-documents.md): a template file (`.svelte`, `.vue`)
+ * Documents (docs/design/kernel-documents.md): a template file (`.svelte`, `.vue`, `.astro`)
  * is read whole by the kernel, its scripts as parts. Its kernel arm is
  * extractFromSource with the route on, its reference arm the same with
  * CODEGRAPH_KERNEL=0 (the format's TypeScript extractor, whose parts the wasm
@@ -167,8 +167,10 @@ const WIDE = ['\u00e9', '\u00df', '\u0416', '\u6f22', '\u{1f600}', '\u{1d518}', 
 const DOC_STRAY = new Map([
   ['svelte', ['<script', '<script>', '</script>', '<script lang="ts">', '<script context="module">', '<style', '</style>', '{', '}', '{#', '{/', '{:', '{@html', '"', "'", '`', '<!--', '-->', '${', '<', '/>', '<Comp ', '{fn(', '$state(']],
   ['vue', ['<script', '<script setup>', '<script setup lang="ts">', '<script lang="tsx">', '</script>', '<template>', '</template>', '<template #x="{ a }">', '{{', '}}', 'v-for="(a, i) in f(b)"', 'v-if="', ':x="', '@click="', 'v-pre', 'v-slot:x="s"', 'export default {', 'methods: {', 'computed: {', 'watch: {', 'defineComponent({', 'this.', '=>', '?.(', '`', '${', '<!--', '-->', '<my-comp', '<KeepAlive>']],
+  // Astro's own delimiters: the frontmatter fence, JSX comments, the inline script, the built-ins, the directives, an open map callback.
+  ['astro', ['---', '---\n', '{', '}', '{/*', '*/}', '<script', '</script>', '<script is:inline>', '<style', '<Fragment>', '<Code ', '`', '${', '<!--', '-->', 'set:html={', 'class:list={', '=>', '.map((x) => (']],
 ]);
-const DOC_EXTS = new Map([['.svelte', 'svelte'], ['.vue', 'vue']]);
+const DOC_EXTS = new Map([['.svelte', 'svelte'], ['.vue', 'vue'], ['.astro', 'astro']]);
 /** `doc`: the format's delimiters (DOC_STRAY) for a document, or false. */
 function damageText(text, rand, doc = false) {
   const chars = Array.from(text);
@@ -356,10 +358,22 @@ function documentParts(lang, source) {
     for (const m of source.matchAll(new RegExp(SFC_SCRIPT_ELEMENT))) if (m.groups?.content !== undefined) parts[sfcScriptLanguage(m[1] ?? '', 'vue')]++;
     return parts;
   }
+  if (lang === 'astro') return astroParts(source);
   if (lang !== 'svelte') return parts;
   for (const e of sfcMarkupElements(source, 'svelte')) {
     if (e.tag !== 'script' || e.content === undefined || !isJavaScriptBlock(e.attrs)) continue;
     parts[sfcScriptLanguage(e.attrs, 'svelte') === 'typescript' ? 'typescript' : 'javascript']++;
+  }
+  return parts;
+}
+/** An Astro component's parts, all TypeScript: its frontmatter (as the extractor finds one) and its JavaScript `<script>` elements. */
+function astroParts(source) {
+  const parts = { typescript: 0, tsx: 0, javascript: 0 };
+  const lines = source.split('\n');
+  const open = lines.findIndex((l) => l.trim() !== '');
+  if (open >= 0 && lines[open].trim() === '---' && lines.some((l, i) => i > open && l.trim() === '---')) parts.typescript++;
+  for (const e of sfcMarkupElements(source, 'astro')) {
+    if (e.tag === 'script' && e.content !== undefined && isJavaScriptBlock(e.attrs)) parts.typescript++;
   }
   return parts;
 }
@@ -470,7 +484,7 @@ let kernelTimeouts = 0;
 let currentLabel = '';
 /** Kernel calls by the language (or document) they were made for. */
 const callsByLang = new Map();
-/** The last document read: its path, text and the kernel's error, if any. */
+/** The last document that deferred: its path, text and the kernel's error. */
 let lastDocument = null;
 {
   const k = kernel.getKernel();
@@ -578,8 +592,9 @@ for (const { file, lang: extLang, root } of files) {
     lastKernelError = null;
     kres = extractFromSource(rel, source, lang);
     if ((callsByLang.get(lang) ?? 0) === callsBefore) {
-      // The engine's one-slot defer memo answers a text that deferred just
-      // before (a damaged copy can repeat one) without asking the kernel.
+      // The engine's one-slot defer memo holds the last text that deferred, and
+      // a read does not clear it: a damaged copy that repeats one, with other
+      // copies read in between, is answered without asking the kernel.
       if (lastDocument && lastDocument.rel === rel && lastDocument.source === source && lastDocument.error !== null) {
         lastKernelError = lastDocument.error;
       } else {
@@ -588,7 +603,7 @@ for (const { file, lang: extLang, root } of files) {
         continue;
       }
     }
-    lastDocument = { rel, source, error: lastKernelError };
+    if (lastKernelError !== null && lastKernelError.includes('defer:')) lastDocument = { rel, source, error: lastKernelError };
     if (lastKernelError !== null) {
       // A failure is already in kernelFailures (the wrapper's note).
       if (lastKernelError.includes('defer:')) {

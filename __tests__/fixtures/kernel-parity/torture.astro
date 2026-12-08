@@ -1,0 +1,75 @@
+
+---
+// The frontmatter: TypeScript, read per instance.
+import Layout from '../layouts/Layout.astro';
+import Card from '../components/Card.astro';
+import { formatDate, slugify } from '../lib/format';
+import { Code } from 'astro:components';
+const helper = require('./helper');
+const pkg = require('some-package');
+
+export interface Props {
+  title: string;
+  posts: Array<{ slug: string; date: Date }>;
+}
+
+const { title, posts } = Astro.props;
+const label = formatDate(new Date());
+const sorted = posts.sort((a, b) => compareDates(a.date, b.date));
+const marker = '<script>notAScript()</script>';
+
+function headline(text: string): string {
+  return slugify(text).toUpperCase();
+}
+
+class Feed {
+  items(): string[] {
+    return clamp(sorted.map((p) => p.slug));
+  }
+}
+---
+
+<Layout title={headline(title)}>
+  {/* a JSX comment: notACall() */}
+  <h1 class:list={cn('title', { active: isActive(title) })}>{title}</h1>
+  <p>{formatDate(posts[0].date)} and {count(posts)}</p>
+  <ul>
+    {sorted.map((post) => (
+      <li><Card post={post} href={`/blog/${slugify(post.slug)}`} /></li>
+    ))}
+  </ul>
+  {posts.length > 0 && (
+    <Fragment set:html={render(posts)} />
+  )}
+  <Code code={source()} lang="ts" />
+  <Debug value={debugValue()} />
+  {if(1)} {await(load())} {function(x)} {$store(1)} {_a$(2)} {a.$b(3)}
+  {first()} {open(x, {inner
+  } stray {g( {/
+  <Widget$ /> <A1_b /> <X.Y /> <section>{plain()}</section>
+  <div set:html={raw()}></div>
+  <script is:inline set:html={serializeJsonLd(schema)} />
+  <!-- <script>commented()</script> <Ghost /> -->
+</Layout>
+
+<script>
+  import { setup } from '../client/setup';
+  const button = document.querySelector('button');
+  setup(button);
+  function onClick() { track('click'); }
+</script>
+
+<script type="module" lang="ts">
+  const value: number = compute(1);
+  export function exported() { return value; }
+</script>
+
+<script type="application/ld+json">{"name": notCalled()}</script>
+<script type="text/partytown">gtag('config');</script>
+<script src="/analytics.js" />
+
+<style>
+  .title { color: red; }
+  :global(<Inside>) { a: b }
+</style>{afterStyle()} <Trailing />
+<script>let tail = last();</script><After />

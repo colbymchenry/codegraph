@@ -48,7 +48,8 @@ before documents lists none, and every template file stays with its TypeScript e
 
 On the TypeScript side (`src/extraction/kernel/index.ts`):
 
-- `DOCUMENT_KINDS` maps a language to the kind its files are read as (`svelte → svelte`, `vue → vue`), and
+- `DOCUMENT_KINDS` maps a language to the kind its files are read as (`svelte → svelte`, `vue → vue`,
+  `astro → astro`), and
   `documentKindOf(filePath, language)` is where a kind that depends on the path (a `.cfs` file, a
   `.dfm`) will be decided.
 - A document is routed by its **language**, like any file: `svelte` and `vue` are in `DEFAULT_ROUTED`, can be
@@ -233,6 +234,72 @@ Nuxt) and the Vue files of Prettier's tests:
   tags and no script 7 / 28 / 93 ms against 9 / 25 / 78 ms (decoding 76,000 references costs the
   kernel more than the reference's scan does). The kernel grows with the file's size in every
   shape; the reference's options scan does not. Whole-project speed was not measured for Vue.
+
+## Astro results
+
+An Astro component (`astro-extractor.ts`) is kind `astro` in an `astro` file
+(`codegraph-kernel/src/doc/astro.rs`). Its parts are the frontmatter and every JavaScript
+`<script>` element with a body, all read as TypeScript whatever the tag says, all folded per
+instance, the frontmatter first. The markup scanner is `sfc.rs`'s Astro host, as it was; the
+template's calls use Svelte's callee scan. No deferral class is added.
+
+The quirks kept, each pinned by a test:
+
+- The frontmatter is the extractor's own reading (`extractFrontmatter`), not the scanner's
+  `astroFrontmatterEnd`: both trim each line of `split('\n')` (so a CR, a BOM, U+2028 and trailing
+  spaces around a fence are no matter), take the first non-blank line as the opening fence and the
+  next line that is `---` as the closing one, and so always agree on whether there is one. A fence
+  with other text on its line, four dashes, or no closing fence is no frontmatter; a second
+  frontmatter is markup. Its covered lines run from the opening fence to the closing one.
+- A `{` group left open at the end of a line is looked for on the line with its complete groups
+  removed, and its calls take their columns from the ORIGINAL line's last `{`: in
+  `{open(x, {inner` the call `open` is given the column of `{inner`. A `}` earlier on the line
+  moves the open group's `{` past it. No complete group can follow an open one (its `{` would
+  have closed at the later `}`).
+- The keywords skipped are `if`, `await` and `function` only; `{$store(1)}` names `store` (the
+  `\b` before `$` fails), as in Svelte. `Fragment`, `Code` and `Debug` give no reference, and a
+  tag in an HTML comment of the markup does.
+- A script whose tag says JavaScript is still a TypeScript part, so JavaScript's `mayHoldJsx`
+  hook is never asked: an Astro part defers only by TypeScript's hooks.
+- The reference skips a covered line by testing every covered range for every line; the kernel
+  marks the lines once.
+
+Nine projects (the Astro docs, astro.build, astro-paper, astroship, astro-theme-cactus, the
+storefront, ScrewFast, the components, layouts and pages of the Cloudflare docs, and bloc's docs
+site):
+
+- **Documents:** 930, of which 921 read by the kernel and 9 deferred, all `part-preparse` for
+  `VARIANCE_HINT`, all in the Cloudflare docs (prose such as ", in order" in a comment); 0
+  differences from the reference, 0 kernel failures.
+- **Parts alone:** 1,044 TypeScript blocks (905 frontmatters, 139 scripts), 1,035 read, 0
+  differences, the same 9 deferred.
+- **Graphs:** each project indexed with the kernel and with `CODEGRAPH_KERNEL=0` gives the same
+  graph as the build before this change.
+- **Damaged texts** (22 copies of each component, the format's own pieces among the damage), two
+  seeds: 42,780 texts, 40,373 read, 0 differences, 0 failures; 2,407 deferred, 1,993
+  `part-deferred` and 414 `part-preparse`. A damaged copy can repeat an earlier one that deferred,
+  with other copies read in between; the engine's defer memo answers it without asking the kernel,
+  so the sweep now remembers the last document that deferred, not the last one read.
+- **Scrambled texts** (108 of each component, from its own tokens and the format's), two seeds:
+  202,740 texts, 201,284 read, 0 differences, 0 failures; 1,456 deferred, 1,438 `part-deferred`
+  and 18 `part-preparse`.
+- **Random texts** from the format's own pieces (fences, every kind of script, open and complete
+  groups, JSX comments, the built-ins, characters outside ASCII), three seeds:
+  180,000 texts, 154,164 read, 0 differences, 0 failures; 25,836 deferred, 15,866
+  `part-deferred` and 9,970 `part-preparse`.
+- **Hand texts** for every doubt of the reading, each as written, with CRLF, with lone CRs, with
+  a BOM and with U+2028 before each newline, under ten paths: 3,350 texts, 0 differences; 130
+  deferred `part-preparse` (`blankFlowSyntax`, under a `.js` path), 45 `part-deferred`.
+- **Other formats through the Astro entry:** 14,497 files of other languages and formats (26
+  projects, the test fixtures and SvelteKit), each read as an Astro component: 14,266 read, 0
+  differences, 0 failures; 231 deferred, 227 `part-deferred` and 4 `part-preparse`.
+- **Speed** (macOS, medians of 7, interleaved), generated files at 0.3, 1.2 and 3.9 MB, the
+  kernel against the reference: markup with template calls 1.33x, 1.17x and 1.20x (9, 24 and 83
+  ms); a frontmatter of declarations 1.86x, 2.33x and 2.28x (87, 325 and 1,152 ms); many short
+  elements and component tags 4.8x, 14x and 52x (4, 15 and 51 ms, where the reference's test of
+  every covered range for every line takes 19, 215 and 2,641 ms). The kernel's time grows with the
+  size in all three shapes; the same results on both sides. The projects' own speed was not
+  measured in this change.
 
 ## A recipe for the next format
 

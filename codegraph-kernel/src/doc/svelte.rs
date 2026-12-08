@@ -91,7 +91,7 @@ fn is_tag_unit(c: u16) -> bool {
 /// is read once. The first start in the run that has `\b` before it and is a
 /// letter, `_` or `$` is the match (a `$` after a space has no `\b`: `$state(`
 /// reads as `state`, as the reference reads it).
-fn template_calls(expr: &[u16]) -> Vec<(usize, String)> {
+pub(super) fn template_calls(expr: &[u16]) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let len = expr.len();
     let mut k = 0;
