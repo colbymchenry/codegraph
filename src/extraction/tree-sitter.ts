@@ -11095,9 +11095,11 @@ export function extractFromSource(
     detectedLanguage === 'pascal' &&
     (fileExtension === '.dfm' || fileExtension === '.fmx')
   ) {
-    // Use custom extractor for DFM/FMX form files
-    const extractor = new DfmExtractor(filePath, source);
-    result = extractor.extract();
+    // A DFM/FMX form file: read whole by the native kernel where it routes (a
+    // document of kind `dfm` in a `pascal` file, kernel/index.ts), and by the
+    // DfmExtractor otherwise, the reference and the fallback when the kernel
+    // defers. It never reaches the Pascal walker.
+    result = tryKernelExtract(filePath, source, 'pascal') ?? new DfmExtractor(filePath, source).extract();
   } else {
     // An Objective-C++ file's C++ is read with the C++ grammar and the rest
     // with the Objective-C one (objcpp-extractor.ts); null when it has no C++
