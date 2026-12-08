@@ -39,11 +39,14 @@ pub mod sfc;
 pub mod svelte;
 pub mod text;
 pub mod values;
+pub mod vue;
+pub mod vue_options;
+pub mod vue_template;
 
 use crate::buffers::EmitOut;
 
 /// The document kinds this binary reads (`contract_info().documents`).
-pub const DOCUMENTS: [&str; 1] = ["svelte"];
+pub const DOCUMENTS: [&str; 2] = ["svelte", "vue"];
 
 /// Read a document of kind `kind` in a file of language `language` whole.
 /// The caller (`extract_document`) runs it under the guards `extract_file`
@@ -52,6 +55,7 @@ pub fn extract(file_path: &str, content: &str, kind: &str, language: &str) -> Re
     let t0 = std::time::Instant::now();
     let values = match (kind, language) {
         ("svelte", "svelte") => svelte::extract(file_path, content)?,
+        ("vue", "vue") => vue::extract(file_path, content)?,
         _ => return Err(format!("the kernel reads no document of kind {kind} in a {language} file")),
     };
     Ok(values::emit(&values, t0.elapsed().as_secs_f64() * 1000.0))
@@ -149,6 +153,32 @@ pub fn debug(op: &str, content: &str, arg: &str) -> Result<String, String> {
                 out.push_str("{\"referenceName\":");
                 values::push_json_str(&mut out, &r.name);
                 out.push_str(&format!(",\"line\":{},\"column\":{}}}", r.line, r.column));
+            }
+            out.push(']');
+        }
+        // Vue's scans: `vueOptionsMembers(content)` and `vueTemplateCalls(content)`.
+        "vueOptionsMembers" => {
+            let mut budget = vue_template::Budget::for_len(t.units().len());
+            out.push('[');
+            for (i, m) in vue_options::options_members(t.units(), &mut budget)?.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"name\":");
+                values::push_json_str(&mut out, &m.name);
+                out.push_str(&format!(",\"start\":{},\"end\":{}}}", m.start, m.end));
+            }
+            out.push(']');
+        }
+        "vueTemplateCalls" => {
+            out.push('[');
+            for (i, (name, offset)) in vue_template::template_calls(&t)?.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"name\":");
+                values::push_json_str(&mut out, name);
+                out.push_str(&format!(",\"offset\":{offset}}}"));
             }
             out.push(']');
         }

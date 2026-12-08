@@ -48,10 +48,10 @@ before documents lists none, and every template file stays with its TypeScript e
 
 On the TypeScript side (`src/extraction/kernel/index.ts`):
 
-- `DOCUMENT_KINDS` maps a language to the kind its files are read as (`svelte → svelte`), and
+- `DOCUMENT_KINDS` maps a language to the kind its files are read as (`svelte → svelte`, `vue → vue`), and
   `documentKindOf(filePath, language)` is where a kind that depends on the path (a `.cfs` file, a
   `.dfm`) will be decided.
-- A document is routed by its **language**, like any file: `svelte` is in `DEFAULT_ROUTED`, can be
+- A document is routed by its **language**, like any file: `svelte` and `vue` are in `DEFAULT_ROUTED`, can be
   named in `CODEGRAPH_KERNEL_LANGS`, and `CODEGRAPH_KERNEL=0` turns it off with everything else.
 - `documentRoute` also asks that the binary reads the kind (`kernelReadsDocument`) and that the
   grammars the reference reads the parts with are loaded (`DOCUMENT_PART_GRAMMARS`). The reference
@@ -81,7 +81,7 @@ counted by the parity sweep (`scripts/kernel-parity.mjs`, documents mode) and pi
 | `part-timeout` | A part's parse ran past the document's deadline (one deadline for the whole document). |
 | `part-preparse` | The part's language has a `preParse` hook that might change the part. The hooks are not ported yet: TypeScript's `EXPORT_TYPE_STAR_HINT` and `VARIANCE_HINT` (each by the hook's own cheap test); TypeScript's `blankFlowSyntax`, for a TypeScript or TSX part when the document's path ends in `.js`, `.jsx`, `.mjs` or `.cjs` (case-sensitive), which a document's path can, since a file is a document by its language and a project can map any extension to Svelte (tested by the path alone, wider than the reference's path-and-`@flow` test, never narrower); and JavaScript's `mayHoldJsx` (a `</` or `/>` in the text). |
 | `part-errors` | A part's walker wrote an error the document cannot read back as a value. No walker writes one today; only the one warning the walkers write (no symbols) is recognised, exactly. Pinned by a Rust test. |
-| `scan-budget` | The markup scan passed its work budget (64 steps a code unit plus 2^20). The reference's scanner rescans a line in a few corners (an escaped quote after an escaped quote, repeated); the port counts its steps and defers rather than spend what the reference spends. |
+| `scan-budget` | The markup scan passed its work budget (64 steps a code unit plus 2^20). The reference's scanner rescans a line in a few corners (an escaped quote after an escaped quote, repeated); the port counts its steps and defers rather than spend what the reference spends. Vue's scanners count against the same budget and defer template literals nested past 256 levels (Vue results, below). |
 | guards | The whole document runs under the walker's guards: the stack guard (`defer: nesting too deep for the native walker`) and the arena budget. |
 
 On the Svelte projects below, 75 of 6,963 documents deferred, all of them `part-preparse`:
@@ -173,6 +173,66 @@ repository) and this repository's own viewer (`ui/src`):
   grows with the file's size in every shape; the reference's markup scan does not in the last.
   Three projects of other languages (excalidraw, redis, gin) take the same time as before this
   change.
+
+## Vue results
+
+`doc/vue.rs` reads a Vue single-file component as `vue-extractor.ts` does, kind `vue` in a `vue`
+file, with two scanners of its own: `doc/vue_options.rs` (`vue-options-api.ts`, the functions of an
+Options API component's options object) and `doc/vue_template.rs` (`vue-template-calls.ts`, the
+calls of the root `<template>`). What the reference does and the port keeps:
+
+- The script blocks are the matches of `SFC_SCRIPT_ELEMENT` over the raw text, with no markup scan
+  and no `type` test: a `<script>` in a template string is a block, and a JSON-LD block is read as
+  JavaScript. A block is `setup` by `/\bsetup\b/` on its attributes (`data-setup` counts), and
+  `lang="tsx"` reads it with the TSX walker, which runs TypeScript's `preParse` hooks, so `tsx`
+  is a part language now.
+- An Options API block's members are methods with the component's name in their id and qualified
+  name, written after the walker's nodes, and the file-level references and edges of each line go
+  to the last member, in source order, that covers it. After a spread (`...mapGetters(…)`) the
+  member scan steps over everything up to the first bracket that balances, as the reference's
+  scan does (the group it tests for a computed key is the spread's), so the members written
+  after a spread in the same object are not read; a computed key is left to the value scan.
+- Component tags are read on the lines no `<script>` or `<style>` body covers, comments included;
+  a kebab-case name is turned to PascalCase before the built-ins are skipped, and a name gives
+  back its trailing hyphens.
+- The template's text is masked unit by unit (a surrogate pair is two spaces); the scanners read
+  past an expression's end where the reference does; a bare template call to one of the
+  component's own methods (the last of a name) is a `calls` edge, every other call a reference.
+
+The scanners' quadratic corners (a regex literal that never closes, scanned again for each `/`; a
+`<template` whose quote never closes; a separator comment that never closes) count their steps
+against the budget the markup scan has, and template literals nested in `${…}` past 256 levels
+defer, far below the depth where the reference's stack overflows: both are `scan-budget`.
+
+Seven Vue projects (element-plus, vue-vben-admin, PrimeVue, Element for Vue 2, Vant, VitePress,
+Nuxt) and the Vue files of Prettier's tests:
+
+- **Documents:** 5,513, of which 4,762 read by the kernel and 751 deferred, all `part-preparse`
+  for `mayHoldJsx` (a JavaScript script holding `</` or `/>`; 728 of them in PrimeVue, whose
+  showcase pages keep code samples of templates in strings); 0 differences from the
+  reference, 0 kernel failures.
+- **Parts alone:** 4,700 script blocks (2,659 TypeScript, 11 TSX, 2,030 JavaScript), 3,949 read,
+  0 differences, the same 751 deferred.
+- **Graphs:** each project indexed with the kernel and with `CODEGRAPH_KERNEL=0` gives the same
+  graph as the build before this change.
+- **Damaged texts** (three copies, two seeds): 44,104 texts, 0 differences, 0 failures, 0
+  timeouts; 7,554 deferred (6,091 `part-preparse`, 1,463 `part-deferred`).
+- **Scrambled texts** (eight a document, two seeds): 99,234 texts, 0 differences, 0 failures;
+  3,018 deferred (1,695 `part-preparse`, 1,323 `part-deferred`).
+- **Adversarial texts** (three seeds of 60,000, built from the scanners' own delimiters: Options
+  API heads, spreads, directives, mustaches, template literals, kebab tags, CRLF, BOM, characters
+  outside the BMP): 180,000 texts, 0 differences, 0 failures; 19,484 deferred (13,383
+  `part-preparse`, 6,101 `part-deferred`). `scan-budget` is pinned by tests (a regex literal that
+  never closes, repeated; 300 nested template literals in the template and in the options).
+- **Other formats through the Vue entry:** 11,436 files of 26 projects in other languages and
+  the test fixtures, read as Vue components: 0 failures, 0 differences, 4 deferred.
+- **Speed**, generated files at 0.3, 1.2 and 3.9 MB, the kernel against the reference (macOS,
+  medians of 7): mostly markup with template calls 9 / 31 / 104 ms against 19 / 37 / 120 ms; one
+  large TypeScript `<script setup>` 75 / 301 / 977 ms against 157 / 620 / 2,076 ms; one large
+  Options API component 68 / 258 / 843 ms against 192 / 1,541 / 12,679 ms; very many component
+  tags and no script 7 / 28 / 93 ms against 9 / 25 / 78 ms (decoding 76,000 references costs the
+  kernel more than the reference's scan does). The kernel grows with the file's size in every
+  shape; the reference's options scan does not. Whole-project speed was not measured for Vue.
 
 ## A recipe for the next format
 

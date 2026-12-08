@@ -11042,9 +11042,9 @@ export function extractFromSource(
   if (detectedLanguage === 'svelte') {
     result = tryKernelExtract(filePath, source, 'svelte') ?? new SvelteExtractor(filePath, source).extract();
   } else if (detectedLanguage === 'vue') {
-    // Use custom extractor for Vue
-    const extractor = new VueExtractor(filePath, source);
-    result = extractor.extract();
+    // A Vue component: read whole by the native kernel where it routes, and
+    // by the VueExtractor otherwise, the reference and the fallback.
+    result = tryKernelExtract(filePath, source, 'vue') ?? new VueExtractor(filePath, source).extract();
   } else if (detectedLanguage === 'astro') {
     // Use custom extractor for Astro (frontmatter + template delegation)
     const extractor = new AstroExtractor(filePath, source);

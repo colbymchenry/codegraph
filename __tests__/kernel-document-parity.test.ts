@@ -1,6 +1,6 @@
 /**
  * Kernel↔reference parity for documents: template formats the native kernel
- * reads whole (docs/design/kernel-documents.md). Svelte first.
+ * reads whole (docs/design/kernel-documents.md). Svelte first, then Vue.
  *
  * A document is read by the kernel's own scan of the markup, each embedded
  * script handed to the TypeScript/JavaScript walker as a part, and the part's
@@ -15,7 +15,7 @@
  * with the function of sfc-script.ts it ports. CRLF and BOM variants are made
  * in memory, so no checkout can normalize them away.
  *
- * The corpus sweep is scripts/kernel-parity.mjs (`--lang svelte`). Skips when
+ * The corpus sweep is scripts/kernel-parity.mjs (`--lang svelte`, `--lang vue`). Skips when
  * no kernel binary is staged; CODEGRAPH_KERNEL_EXPECT=1 turns that into a
  * failure (kernel-scaffold.test.ts).
  */
@@ -27,6 +27,9 @@ import { extractFromSource } from '../src/extraction';
 import { initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
 import { TreeSitterExtractor } from '../src/extraction/tree-sitter';
 import { SvelteExtractor } from '../src/extraction/svelte-extractor';
+import { VueExtractor } from '../src/extraction/vue-extractor';
+import { vueOptionsMembers } from '../src/extraction/vue-options-api';
+import { vueTemplateCalls } from '../src/extraction/vue-template-calls';
 import {
   sfcMarkupElements,
   sfcElementLineRanges,
@@ -581,7 +584,7 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Svelte', () => {
   describe('the entry', () => {
     it('takes a kind and a language: the contract lists kinds, and a kind it does not read is an error, not a deferral', () => {
       const info = kernel.contractInfo();
-      expect(info.documents).toEqual(['svelte']);
+      expect(info.documents).toEqual(['svelte', 'vue']);
       expect(info.refLanguages).toEqual([...REF_LANGUAGE_IDS]);
       expect(() => kernel.extractDocument!('a.dfm', 'object A: TA end', 'dfm', 'pascal', BUDGET_MS)).toThrow(/reads no document of kind dfm in a pascal file/);
       expect(() => kernel.extractDocument!('a.svelte', '<p/>', 'svelte', 'vue', BUDGET_MS)).toThrow(/reads no document/);
@@ -592,6 +595,436 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Svelte', () => {
         message = String(err);
       }
       expect(message).not.toMatch(/defer:/);
+    });
+  });
+});
+
+/**
+ * Inline Vue texts: each shape the script blocks, the Options API members,
+ * the template's component tags and its calls meet. Every one is read by the
+ * kernel (none defers) and equals the reference.
+ */
+const VUE_INLINE: Array<[string, string]> = [
+  ['empty file', ''],
+  ['template alone', '<template>\n  <div @click="go(1)">{{ a.b(c) }}</div>\n  <MyComp /><my-comp/>\n</template>\n'],
+  ['script, JavaScript', '<script>\nexport default {\n  methods: { a() { f() } },\n}\n</script>\n<template><p>{{ a() }}</p></template>\n'],
+  ['script, TypeScript', '<script lang="ts">\nexport default defineComponent({\n  setup() { return { x: f() } },\n})\n</script>\n'],
+  ['script setup, TypeScript', '<script setup lang="ts">\nconst a = f()\nfunction g(x: string) { h(x) }\n</script>\n<template><p @click="g(\'x\')">{{ a }}</p></template>\n'],
+  ['script setup with a normal script', '<script>\nexport default { name: "X" }\n</script>\n<script setup>\nconst a = f()\n</script>\n'],
+  ['setup words', '<script data-setup>\nexport default { methods: { a() {} } }\n</script>\n<script setups>\nexport default { methods: { b() {} } }\n</script>\n<template>{{ a() }} {{ b() }}</template>\n'],
+  ["lang='ts', lang=tsx and lang=jsx", "<script lang='ts'>\nconst a = f()\n</script>\n<script lang=\"tsx\">\nconst b = g()\n</script>\n<script lang=\"jsx\">\nconst c = h()\n</script>\n"],
+  ['self-closing script', '<script src="./x.js" />\n<template><div>{{ f() }}</div></template>\n<script>\nconst a = g()\n</script>\n'],
+  ['script type attributes are not tested', '<script type="application/ld+json">{"a": callIt()}</script>\n<template><p>{{ after() }}</p></template>\n'],
+  ['two options objects and defineNuxtComponent', '<script>\nexport default defineNuxtComponent({\n  asyncData() { return load() },\n  head() { return meta() },\n  methods: { m() { n() } },\n})\n</script>\n'],
+  ['Vue.extend and Vue.component', "<script>\nexport default Vue.extend({ created() { a() } })\n</script>\n<script>\nexport default Vue.component('x-y', { mounted() { b() } })\n</script>\n"],
+  ['members of every shape', "<script>\nexport default {\n  data: function () { return {} },\n  render: h => h(App),\n  setup: async (p) => use(p),\n  fetch: 1,\n  methods: {\n    async a() { f1() },\n    get b() { return f2() },\n    set c(v) { f3(v) },\n    *d() { f4() },\n    'e-f'() { f5() },\n    [g]() { f6() },\n    ...spread,\n    h: async x => f7(x),\n    i: function () { f8() },\n    j: notAFunction,\n  },\n  computed: { k: { get() { return f9() } }, l: 'm' },\n  watch: { n: { handler() { f10() } }, o: 'p' },\n}\n</script>\n"],
+  ['members with comments and strings', "<script>\nexport default {\n  // methods: { fake() {} },\n  /* data() {} */\n  methods: {\n    a() { return '}' + \"{\" + `${b({})}` }, // c() {}\n    d() { /* } */ e() },\n  },\n}\n</script>\n"],
+  ['a member spanning lines, nested members', "<script>\nexport default {\n  computed: {\n    total: {\n      get() {\n        return sum(this.rows)\n      },\n      set(v) {\n        assign(v)\n      },\n    },\n  },\n}\n</script>\n<template><p>{{ total() }}</p></template>\n"],
+  ['own methods called from the template', '<template>\n  <button @click="save(form)">{{ save }}</button>\n  <p>{{ this.save() }} {{ api.save() }} {{ save2() }}</p>\n</template>\n<script>\nexport default { methods: { save(f) { api.save(f) }, save2() {} } }\n</script>\n'],
+  ['the last method of a name wins', '<script>\nexport default { methods: { a() {} } }\n</script>\n<script>\nexport default { methods: { a() {} } }\n</script>\n<template><p>{{ a() }}</p></template>\n'],
+  ['component tags', '<template>\n  <Foo/><foo-bar></foo-bar><foo/><A1_b /><Comp-Name/><a-b-/><x--y/><-x/><1a/>\n  <Transition/><transition-group/><keep-alive/><KeepAlive/><Suspense/><Teleport/><component/><Component/><slot/><Slot/>\n</template>\n'],
+  ['component tags on covered lines', '<template><Before/></template><script>\nconst a = 1\n</script><After/>\n<style>\n.a { <Fake/> }\n</style>\n<Last/>\n'],
+  ['template calls of every shape', '<template>\n  <p :a="f(1)" v-bind:b="g.h(2)" @c="i" v-on:d="j($event)" #e="{ k }" v-slot:f="l">\n    {{ m?.n?.(o) }} {{ new P(q()) }} {{ r[s]() }} {{ (t)() }} {{ u.v.w(x) }}\n    {{ y => z(y) }} {{ function (aa) { return bb(aa) } }} {{ { cc() { dd() } } }}\n    {{ ee`tag` }} {{ ff(`${gg()}`) }} {{ /hh(i)/.test(jj) }} {{ 1.5.toFixed(2) }} {{ kk ? ll() : mm() }}\n  </p>\n</template>\n'],
+  ['v-for, slot props, v-pre', '<template>\n  <li v-for="(a, i) in f(b)" :x="a(1) + i()">{{ a.b() }} {{ g(a) }}</li>\n  <li v-for="c of h()">{{ c() }}</li>\n  <x v-slot="{ d, e: [f2] }">{{ d() }} {{ f2() }} {{ e() }}</x>\n  <pre v-pre>{{ raw() }}<b>{{ raw2() }}</b></pre>{{ after() }}\n</template>\n'],
+  ['globals and keywords', '<template>{{ Math.max(1) }} {{ JSON.parse(a) }} {{ console.log(b) }} {{ parseInt(c) }} {{ Infinity() }} {{ typeof d() }} {{ this.e() }} {{ if(1) }}</template>\n'],
+  ['nested templates and a non-HTML root', '<template>\n  <template v-if="a()"><template #x>{{ b() }}</template></template>\n  {{ c() }}\n</template>\n<template lang="pug">\n  p {{ notRead() }}\n</template>\n'],
+  ['a pug root template', '<template lang="pug">\np {{ notRead() }}\n</template>\n'],
+  ['a self-closing root template', '<template/>\n<p>{{ outside() }}</p>\n'],
+  ['comments, script and style in the template', '<template>\n  <!-- {{ hidden() }} <Hidden/> -->\n  <p>{{ shown() }}</p>\n</template>\n<script>\nconst x = "{{ notTemplate() }}"\n</script>\n<style>\np::after { content: "{{ no() }}" }\n</style>\n'],
+  ['unclosed mustache and attribute', '<template>\n  <p :a="f(1>{{ g( </p>\n  {{ h() }}\n</template>\n'],
+  ['unclosed template', '<template>\n  <p>{{ f() }}</p>\n'],
+  ['void elements and closing by lowercased name', '<template>\n  <Ul v-for="x in xs"><li>{{ x() }}</li></UL>{{ x() }}\n  <input v-for="y in ys">{{ y() }}<br>{{ z() }}\n</template>\n'],
+  ['requires', '<script>\nconst a = require("./a")\nconst b = require(\'./b\')\nconst c = require("pkg")\n// require("./commented")\n</script>\n'],
+  ['a part with a parse error (ASCII)', '<script lang="ts">\n  let a = ;\n  function f() { g(); }\n</script>\n<template><p>{{ f() }}</p></template>\n'],
+  ['non-BMP before calls', '<template>\n  <p>𝒳𝒳 {{ f() }} 😀 <Comp/> {{ g() }}</p>\n</template>\n<script>\nconst s = "𝒳"\nh(s)\n</script>\n'],
+  ['script tag on one line with markup', '<Before/><script>export default { methods: { a() { b() } } }</script><After/>{{ c() }}\n'],
+  ['uppercase script tag', '<SCRIPT>let a = f()</SCRIPT>\n<template>{{ g() }}</template>\n'],
+  ['script with spaces in the closing tag', '<script>\nlet a = f()\n</script   >\n<template>{{ g() }}</template>\n'],
+  ['generic attribute with >', '<script setup lang="ts" generic="T extends Record<string, unknown>">\nconst k = keyOf(1)\n</script>\n'],
+  ['one newline', '\n'],
+  ['lone CR line ends', '<script>let a = f()\r</script>\r<template>{{ g() }}\r<Comp /></template>'],
+  ['U+2028 in script and markup', '<script>\n  let a = " "; f();  g();\n</script> <template>{{ h() }}</template>\n'],
+  ['non-BMP in the last line', '<script>let a = f()</script>\n<template>{{ g() }} 𝒳𝒳</template>'],
+];
+
+/** Paths: the component is named from the last segment, `.vue` (lowercase) taken off. */
+/** Enough never-closed regex literals to pass the template scan's budget, few enough for the reference to rescan them quickly. */
+const VUE_RESCANS = 3000;
+
+const VUE_PATHS = ['src/components/Card.vue', 'src\\components\\Win.vue', 'Upper.VUE', 'noext', 'dir/', 'a.vue.vue'];
+
+describe.skipIf(!kernelBuilt)('kernel document parity: Vue', () => {
+  let kernel: KernelModule;
+
+  beforeAll(async () => {
+    await initGrammars();
+    await loadGrammarsForLanguages(['typescript', 'tsx', 'javascript', 'vue']);
+  });
+
+  beforeEach(() => {
+    savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+    delete process.env.CODEGRAPH_KERNEL;
+    delete process.env.CODEGRAPH_KERNEL_LANGS;
+    resetKernelForTests();
+    kernel = getKernel()!;
+  });
+
+  afterEach(() => {
+    for (const k of ENV_KEYS) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+    resetKernelForTests();
+  });
+
+  /** The kernel reads `source` (no deferral) and its result is the reference's, alone and through extractFromSource. */
+  function assertParity(filePath: string, source: string): ExtractionResult {
+    expect(() => kernel.extractDocument!(filePath, source, 'vue', 'vue', BUDGET_MS), `${filePath}: kernel read`).not.toThrow();
+    const viaKernel = tryKernelExtract(filePath, source, 'vue');
+    expect(viaKernel, `kernel extraction failed for ${filePath}`).not.toBeNull();
+    const reference = new VueExtractor(filePath, source).extract();
+    expectSame(filePath, viaKernel!, reference);
+
+    const routed = extractFromSource(filePath, source, 'vue');
+    process.env.CODEGRAPH_KERNEL = '0';
+    const unrouted = extractFromSource(filePath, source, 'vue');
+    delete process.env.CODEGRAPH_KERNEL;
+    expectSame(`${filePath} (extractFromSource)`, routed, unrouted);
+    return viaKernel!;
+  }
+
+  /** The `defer:` message the kernel gives for `source`. */
+  function deferral(filePath: string, source: string, budgetMs = BUDGET_MS): string {
+    try {
+      kernel.extractDocument!(filePath, source, 'vue', 'vue', budgetMs);
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
+    return '(read)';
+  }
+
+  /** The deferred document's result through extractFromSource is the reference's. */
+  function assertFallback(filePath: string, source: string): void {
+    expect(tryKernelExtract(filePath, source, 'vue'), `${filePath} defers`).toBeNull();
+    const routed = extractFromSource(filePath, source, 'vue');
+    expectSame(`${filePath} (fallback)`, routed, new VueExtractor(filePath, source).extract());
+  }
+
+  const VUE_FIXTURES = ['torture.vue', 'torture-setup.vue', 'torture-tsx.vue'];
+
+  describe('fixtures', () => {
+    for (const name of VUE_FIXTURES) {
+      it(`${name}: every branch, as written, CRLF and BOM`, () => {
+        const text = lf(fixture(name));
+        const result = assertParity(`src/components/${name}`, text);
+        assertParity(`src/components/crlf-${name}`, crlf(text));
+        assertParity(`src/components/bom-${name}`, '﻿' + text);
+        expect(result.nodes.length).toBeGreaterThan(3);
+      });
+    }
+
+    it('torture.vue: the quirks the reference has, pinned on the kernel', () => {
+      const filePath = 'src/components/torture.vue';
+      const text = lf(fixture('torture.vue'));
+      const result = assertParity(filePath, text);
+      const lineOf = (needle: string): number => text.split('\n').findIndex((l) => l.includes(needle)) + 1;
+      const refs = result.unresolvedReferences;
+      const names = refs.map((r) => r.referenceName);
+      const component = result.nodes.find((n) => n.kind === 'component')!;
+      expect(component.name).toBe('torture');
+      // Options API members are the component's methods, with the calls written inside them.
+      const methods = result.nodes.filter((n) => n.kind === 'method').map((n) => n.name);
+      for (const m of ['data', 'title', 'total', 'quoted-key', 'item', 'rows.length', 'created', 'mounted', 'beforeDestroy', 'save', 'reload', 'isActive', 'select', 'gen']) {
+        expect(methods, m).toContain(m);
+      }
+      for (const m of ['plain', 'query', 'format', 'search', 'name', 'props', 'get', 'set', 'handler']) expect(methods, m).not.toContain(m);
+      const save = result.nodes.find((n) => n.kind === 'method' && n.name === 'save')!;
+      expect(refs.find((r) => r.referenceName === 'api.save')?.fromNodeId).toBe(save.id);
+      // A template call to an own method is an edge, with the column of the callee.
+      const saveLine = lineOf('@click="save(form)"');
+      const edge = result.edges.find((e) => e.kind === 'calls' && e.target === save.id && e.line === saveLine);
+      expect(edge?.column).toBe(text.split('\n')[saveLine - 1]!.indexOf('save(form)'));
+      // Component tags: kebab to Pascal, builtins skipped after the conversion; a
+      // tag in an HTML comment is read (the tag scan masks no comment), a call in one is not.
+      expect(names).toContain('Hidden');
+      expect(names).toContain('MyHeader');
+      expect(names).toContain('MyFooter');
+      expect(names).toContain('RouterView');
+      expect(names).toContain('TableCell');
+      expect(names).not.toContain('KeepAlive');
+      expect(names).not.toContain('Transition');
+      expect(names).not.toContain('notACall');
+      expect(names).not.toContain('Fake');
+      // v-pre, globals, locals of v-for and of a slot.
+      expect(names).not.toContain('raw');
+      expect(names).not.toContain('Math.max');
+      expect(names).not.toContain('row.label');
+      expect(names).not.toContain('entry.name');
+      expect(names).toContain('outer');
+      expect(names).toContain('helper.fmt');
+      // Template references carry the document's language.
+      expect(refs.find((r) => r.referenceName === 'MyHeader')?.language).toBe('vue');
+    });
+  });
+
+  describe('inline texts', () => {
+    for (const [label, text] of VUE_INLINE) {
+      it(label, () => {
+        assertParity('src/components/Inline.vue', text);
+        assertParity('src/components/InlineCrlf.vue', crlf(text));
+        assertParity('src/components/InlineBom.vue', '﻿' + text);
+      });
+    }
+
+    it('paths name the component as the reference does', () => {
+      const text = '<script>\nexport default { methods: { a() { f() } } }\n</script>\n<template>{{ a() }} <Comp/></template>\n';
+      for (const p of VUE_PATHS) assertParity(p, text);
+    });
+  });
+
+  describe('deferral classes', () => {
+    it('part-deferred: a part whose walker defers (an error outside ASCII)', () => {
+      const text = '<script lang="ts">\n  let a = ;\n  const é = g();\n</script>\n<template>{{ f() }}</template>\n';
+      expect(deferral('src/D.vue', text)).toMatch(/^defer: part-deferred: a typescript part's walker deferred/);
+      assertFallback('src/D.vue', text);
+    });
+
+    it('part-timeout: a part that parses past the deadline', () => {
+      const body = 'export function f() { return g(1, 2, 3); }\n'.repeat(20_000);
+      const text = `<script lang="ts">\n${body}</script>\n`;
+      expect(deferral('src/T.vue', text, 0)).toMatch(/^defer: part-timeout: a typescript part ran past the document's parse budget \(timeout:/);
+    });
+
+    it('part-preparse: each hook that may change a part, tsx read as TypeScript', () => {
+      const cases: Array<[string, RegExp]> = [
+        ['<script lang="ts">\n  export type * from "./x";\n</script>\n', /^defer: part-preparse: a typescript part's preParse hook may change it \(EXPORT_TYPE_STAR_HINT\)/],
+        ['<script lang="ts">\n  type F<in T> = (x: T) => void;\n</script>\n', /^defer: part-preparse: a typescript part's preParse hook may change it \(VARIANCE_HINT\)/],
+        ['<script lang="tsx">\n  export type * from "./x";\n</script>\n', /^defer: part-preparse: a tsx part's preParse hook may change it \(EXPORT_TYPE_STAR_HINT\)/],
+        ['<script lang="tsx">\n  type F<out T> = () => T;\n</script>\n', /^defer: part-preparse: a tsx part's preParse hook may change it \(VARIANCE_HINT\)/],
+        ['<script>\n  const a = "</b>";\n</script>\n', /^defer: part-preparse: a javascript part's preParse hook may change it \(mayHoldJsx\)/],
+        ['<script lang="jsx">\n  const a = <b />;\n</script>\n', /^defer: part-preparse: a javascript part's preParse hook may change it \(mayHoldJsx\)/],
+      ];
+      for (const [i, [text, message]] of cases.entries()) {
+        expect(deferral(`src/P${i}.vue`, text)).toMatch(message);
+        assertFallback(`src/P${i}.vue`, text);
+      }
+      // JSX in a tsx part is read: TypeScript's hooks do not look for it.
+      assertParity('src/Jsx.vue', '<script lang="tsx">\nconst a = <b onClick={f} />\n</script>\n');
+    });
+
+    it("part-preparse: blankFlowSyntax, by the document's path", () => {
+      const flow = (lang: string): string =>
+        `<script lang="${lang}">\n// @flow\nconst a: ?string = f();\ntype T = {| a: number |};\n` +
+        'export function g(x: ?number) { return h(x); }\n</script>\n<template>{{ k() }}</template>\n';
+      for (const [lang, language] of [['ts', 'typescript'], ['tsx', 'tsx']] as const) {
+        for (const p of ['src/x.js', 'src/x.jsx', 'src/x.mjs', 'src/x.cjs']) {
+          expect(deferral(p, flow(lang)), `${lang} ${p}`).toMatch(
+            new RegExp(`^defer: part-preparse: a ${language} part's preParse hook may change it \\(blankFlowSyntax\\)`)
+          );
+          assertFallback(p, flow(lang));
+        }
+        for (const p of ['src/x.JS', 'src/x.ts', 'src/x.vue']) assertParity(p, flow(lang));
+      }
+    });
+
+    it('scan-budget: a template construct the reference rescans', () => {
+      // A regex literal whose class never closes, again and again: each one
+      // is scanned to the expression's end and given up, in the reference too.
+      const heavy = `<template><p :a="${'/['.repeat(VUE_RESCANS)}"></p></template>\n<script>\nconst a = f()\n</script>\n`;
+      expect(deferral('src/S.vue', heavy)).toMatch(/^defer: scan-budget: a Vue scan passed its work budget/);
+      assertFallback('src/S.vue', heavy);
+    });
+
+    it('scan-budget: a template or an options object nested past the cap', () => {
+      let expr = 'f()';
+      for (let i = 0; i < 300; i++) expr = `\`\${${expr}}\``;
+      const template = `<template><p>{{ ${expr} }}</p></template>\n`;
+      expect(deferral('src/N.vue', template)).toMatch(/^defer: scan-budget: a Vue scan passed its nesting cap/);
+      assertFallback('src/N.vue', template);
+      const options = `<script>\nexport default {\n  methods: {\n    a() { return ${expr} },\n  },\n}\n</script>\n`;
+      expect(deferral('src/O.vue', options)).toMatch(/^defer: scan-budget: a Vue scan passed its nesting cap/);
+      assertFallback('src/O.vue', options);
+    });
+
+    it('the guards: a part nested past the walker', () => {
+      const text = `<script>\n  let a = ${'('.repeat(100_000)}1${')'.repeat(100_000)};\n</script>\n`;
+      expect(deferral('src/G.vue', text)).toMatch(/^defer: nesting too deep for the native walker/);
+      assertFallback('src/G.vue', text);
+    });
+  });
+
+  /** Every script block with a body of the fixtures and the inline texts, as the reference reads it. */
+  const vueBlocks = (): Array<[string, string, Language]> => {
+    const out: Array<[string, string, Language]> = [];
+    const texts = [...VUE_FIXTURES.map((n) => lf(fixture(n))), ...VUE_INLINE.map(([, t]) => t)];
+    for (const text of texts) {
+      for (const m of text.matchAll(new RegExp(SFC_SCRIPT_ELEMENT))) {
+        if (m.groups?.content === undefined) continue;
+        const attrs = m[1] ?? '';
+        out.push([m.groups.content, attrs, sfcScriptLanguage(attrs, 'vue')]);
+      }
+    }
+    return out;
+  };
+
+  describe('parts read alone', () => {
+    it('each script block equals new TreeSitterExtractor, tsx among them', () => {
+      const all = vueBlocks();
+      expect(all.length).toBeGreaterThan(30);
+      expect(all.some(([, , language]) => language === 'tsx')).toBe(true);
+      let read = 0;
+      for (const [content, , language] of all) {
+        for (const text of [content, crlf(content)]) {
+          let buffers;
+          try {
+            buffers = kernel.debugPart!('src/Part.vue', text, language, BUDGET_MS);
+          } catch (err) {
+            expect(String(err)).toMatch(/defer: part-(deferred|preparse|timeout|errors)/);
+            continue;
+          }
+          read++;
+          const viaKernel = decodeExtractBuffers(buffers, 'src/Part.vue', language);
+          const reference = new TreeSitterExtractor('src/Part.vue', text, language).extract();
+          expectSame(`part (${language})`, viaKernel, reference);
+        }
+      }
+      expect(read).toBeGreaterThan(50);
+    });
+  });
+
+  describe('scanners', () => {
+    it('vueOptionsMembers equals vue-options-api.ts', () => {
+      const scripts = [
+        ...vueBlocks().map(([content]) => content),
+        "export default { methods: { 'a\nb'() {} } }",
+        'export default { methods: { a() { `${`${b()}`}` }, c() {} } }',
+        'export default { methods: { a() { "unclosed } }, b() {} } }',
+        'export default { methods: { a: x => y, b: (c, d) => e, f: async () => g, h: function* () {} } }',
+        'export default { computed: { a: { get() {} }, b: {} }, methods: { c: {} }, watch: { d: {} } }',
+        'export  default\n{ data() {} }',
+        'export default Vue . extend ( { created() {} } )',
+        "export default Vue.component(\"x\", { mounted() {} })",
+        'export default defineComponent  ( {  setup() {} } )',
+        'export default { methods: { a() {} /* , b() {} */, c() {} // , d() {}\n } }',
+        "export default { methods: { [a]() {}, [b': () => {} } }",
+        'export default { methods: { ...m, a() {}, b() {} } }',
+        'export default { methods: { ...a }, created() {}, ...b, mounted() {} }',
+        'export default { methods: { ...a, b() {} } }',
+        'export default { methods: { async\na() {}, get\n[k]() {}, set "s"() {} } }',
+        'xexport default { data() {} }',
+        'export default { data() {}',
+        'export default { methods: { a() {} }, methods: { b() {} } }',
+        'export default { methods: { 𝒳() {}, é() {}, a$b() {}, _c() {} } }',
+        '',
+      ];
+      for (const script of scripts) {
+        for (const s of [script, crlf(script)]) {
+          expect(JSON.parse(kernel.debugDocument!('vueOptionsMembers', s, '')), JSON.stringify(s.slice(0, 60))).toEqual(vueOptionsMembers(s));
+        }
+      }
+    });
+
+    it('vueTemplateCalls equals vue-template-calls.ts', () => {
+      const texts = [
+        ...VUE_FIXTURES.map((n) => lf(fixture(n))),
+        ...VUE_INLINE.map(([, t]) => t),
+        '<template>{{ a( }} {{ b() }}</template>',
+        '<template><p :x="\'unclosed>{{ c() }}</p></template>',
+        '<template><p :x="`${d()}`" :y=\'e()\' z=f()>{{ g }}</p></template>',
+        '<template><p v-for="  (a,b,c)   in   d()">{{ a() + b() + c() }}</p></template>',
+        '<template><p v-for="a in">{{ a() }}</p><q v-for=" in b">{{ c() }}</q></template>',
+        '<template><x #default="{ a = f(), ...rest }">{{ rest.g() }} {{ a() }}</x></template>',
+        '<template><a v-on:click.prevent="b"/><c @d="(e) => f(e)" @g="h($event, i())"/></template>',
+        '<template>{{ a.b.c.d.e() }} {{ a?.["b"]() }} {{ a!.b() }} {{ a\n.b() }}</template>',
+        '<template>{{ 1 / f() / 2 }} {{ a / b / c() }} {{ /x/g.exec(d()) }} {{ (e) / f() }}</template>',
+        '<template>{{ new a.B() }} {{ new (c())() }} {{ class D { e() { f() } } }}</template>',
+        '<template>{{ f( g( h() ) ) }}</template><template>{{ second() }}</template>',
+        '<template a="<template>">{{ x() }}</template>',
+        '<template\n  lang="html">{{ y() }}</template>',
+        '<template lang=html>{{ z() }}</template><template lang="HTML">{{ w() }}</template>',
+        '<template>\r\n  {{ crlf() }}\r\n</template>',
+        '<template>{{ "𝒳" + 𝒳() + é() }}</template>',
+        '<template><script>{{ inScript() }}</script>{{ afterScript() }}</template>',
+        '<template><style/>{{ afterStyle() }}</template>',
+        '',
+      ];
+      for (const text of texts) {
+        for (const t of [text, crlf(text)]) {
+          expect(JSON.parse(kernel.debugDocument!('vueTemplateCalls', t, '')), JSON.stringify(t.slice(0, 60))).toEqual(vueTemplateCalls(t));
+        }
+      }
+    });
+  });
+
+  describe('routing', () => {
+    const text = '<script>\nexport default { methods: { a() { f() } } }\n</script>\n<template>{{ a() }}</template>\n';
+
+    it('Vue is routed by default, and the contract lists it as a document', () => {
+      expect(kernelRoutes('vue')).toBe(true);
+      const info = kernel.contractInfo();
+      expect(info.documents).toContain('vue');
+      expect(info.languages).not.toContain('vue');
+      expect(tryKernelExtract('src/R.vue', text, 'vue')).not.toBeNull();
+    });
+
+    it('the kill switch keeps the TypeScript path, alone and with CODEGRAPH_KERNEL_LANGS=all', () => {
+      process.env.CODEGRAPH_KERNEL = '0';
+      expect(kernelRoutes('vue')).toBe(false);
+      expect(tryKernelExtract('src/R.vue', text, 'vue')).toBeNull();
+      process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+      expect(kernelRoutes('vue')).toBe(false);
+      expect(tryKernelExtract('src/R.vue', text, 'vue')).toBeNull();
+    });
+
+    it('CODEGRAPH_KERNEL_LANGS routes it by name', () => {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'vue';
+      expect(kernelRoutes('vue')).toBe(true);
+      process.env.CODEGRAPH_KERNEL_LANGS = 'typescript,javascript,svelte';
+      expect(kernelRoutes('vue')).toBe(false);
+      expect(tryKernelExtract('src/R.vue', text, 'vue')).toBeNull();
+      process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+      expect(kernelRoutes('vue')).toBe(true);
+    });
+
+    it('a binary whose contract lists no documents keeps the TypeScript path', () => {
+      const mod = kernel as unknown as { contractInfo: () => Record<string, unknown> };
+      const original = mod.contractInfo;
+      try {
+        mod.contractInfo = () => {
+          const info = original.call(kernel);
+          delete info.documents;
+          return info;
+        };
+        resetKernelForTests();
+        expect(getKernel()).not.toBeNull();
+        expect(kernelRoutes('vue')).toBe(false);
+        expect(tryKernelExtract('src/R.vue', text, 'vue')).toBeNull();
+        expectSame('older contract', extractFromSource('src/R.vue', text, 'vue'), new VueExtractor('src/R.vue', text).extract());
+      } finally {
+        mod.contractInfo = original;
+        resetKernelForTests();
+      }
+      expect(kernelRoutes('vue')).toBe(true);
+    });
+
+    it('the undecoded fast path decodes to the decoded result', () => {
+      for (const t of [...VUE_FIXTURES.map((n) => lf(fixture(n))), text]) {
+        const raw = tryKernelExtractRaw('src/Fast.vue', t, 'vue');
+        expect(raw).not.toBeNull();
+        const decoded = decodeExtractBuffers(raw!.buffers as Parameters<typeof decodeExtractBuffers>[0], 'src/Fast.vue', 'vue');
+        const viaKernel = tryKernelExtract('src/Fast.vue', t, 'vue')!;
+        expectSame('fast path', decoded, viaKernel);
+        expect(raw!.errors).toEqual(viaKernel.errors);
+        // The worker adds nothing read beside the tables for a document.
+        expect(commonJsRequireRefs('src/Fast.vue', t, 'vue')).toEqual([]);
+      }
+    });
+  });
+
+  describe('the entry', () => {
+    it('reads kind vue in a vue file only', () => {
+      expect(() => kernel.extractDocument!('a.vue', '<p/>', 'vue', 'svelte', BUDGET_MS)).toThrow(/reads no document of kind vue in a svelte file/);
+      expect(() => kernel.extractDocument!('a.vue', '<p/>', 'vue', 'vue', BUDGET_MS)).not.toThrow();
     });
   });
 });

@@ -16,11 +16,12 @@
  * Documents (docs/design/kernel-documents.md): a file of a template format is
  * a document, read whole by the kernel (`codegraph-kernel/src/doc/`,
  * `extractDocument`) by its KIND and the file's language, two things: the
- * kind names the format's reader (`svelte`), the language is what the result
- * is decoded with. A Svelte component is kind `svelte` in a `svelte` file;
+ * kind names the format's reader (`svelte`, `vue`), the language is what the
+ * result is decoded with. A Svelte component is kind `svelte` in a `svelte`
+ * file, a Vue component kind `vue` in a `vue` file;
  * a Delphi form would be kind `dfm` in a `pascal` file, and a `.cfs` file
  * kind `cfml` in a `cfscript` file (documentKindOf). Routing is by the
- * file's language like any language (`svelte`, in DEFAULT_ROUTED; named in
+ * file's language like any language (`svelte`, `vue`, in DEFAULT_ROUTED; named in
  * CODEGRAPH_KERNEL_LANGS the same way; off with the kill switch).
  * `extractFromSource` asks tryKernelExtract first and runs the format's
  * TypeScript extractor on null, the reference and the fallback. The kernel
@@ -370,6 +371,13 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // character outside ASCII, a script TypeScript's or JavaScript's preParse
   // hook may change) defers and the TypeScript extractor reads it.
   'svelte',
+  // Vue (2026-12-08) is at parity in emission order with the TypeScript
+  // extractor on real projects, damaged and scrambled texts, its Options API
+  // members and template calls included; a component the kernel cannot be
+  // sure of (the cases Svelte defers, a `lang="tsx"` script read as a
+  // TypeScript one, and a template or options object nested or rescanned
+  // past the scans' own budget) defers and the TypeScript extractor reads it.
+  'vue',
 ]);
 
 /**
@@ -382,6 +390,7 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
  */
 const DOCUMENT_KINDS: Partial<Record<Language, string>> = {
   svelte: 'svelte',
+  vue: 'vue',
 };
 
 /** The document kind the kernel reads `filePath` of `language` as, or undefined for a language's file. */
@@ -397,6 +406,7 @@ function documentKindOf(_filePath: string, language: Language): string | undefin
  */
 const DOCUMENT_PART_GRAMMARS: Record<string, readonly Language[]> = {
   svelte: ['typescript', 'javascript'],
+  vue: ['typescript', 'tsx', 'javascript'],
 };
 
 /** Whether the kernel reads documents of `kind` now: in the binary, and the reference's grammars for its parts loaded. */
