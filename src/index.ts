@@ -1896,8 +1896,11 @@ export class CodeGraph {
             const reopenedFiles = this.orchestrator.resurrectTypeDependentEdges(touched, result.changedFilePaths ?? []);
             // CODEGRAPH_PY_ATTR_RETRY_CEILING overrides the candidate ceiling (tests).
             const ceiling = Number(process.env.CODEGRAPH_PY_ATTR_RETRY_CEILING ?? '') || 2000;
-            const failed = touchedPy.length > 0 ? this.resolver.pythonAttrRetryCandidates(touchedPy, ceiling) : [];
-            const retry = [...this.queries.getUnresolvedReferencesByFiles(reopenedFiles), ...(failed ?? [])];
+            const touchedPySet = new Set(touchedPy);
+            const importers = touchedPy.length > 0 ? this.queries.getPythonImporterClosure(touchedPy).filter((file) => !touchedPySet.has(file)) : [];
+            const failed = touchedPy.length > 0 ? this.resolver.pythonAttrRetryCandidates(touchedPy, ceiling, importers) : [];
+            const direct = touchedPy.length > 0 ? this.resolver.pythonImportedClassRetryCandidates(importers, ceiling) : [];
+            const retry = [...this.queries.getUnresolvedReferencesByFiles(reopenedFiles), ...(failed ?? []), ...direct];
             if (retry.length > 0) await this.resolver.resolveAndPersistListYielding(retry);
             if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
               console.error(
