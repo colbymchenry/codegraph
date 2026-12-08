@@ -81,6 +81,12 @@ const ENGINE_TAG = 'v1.6.5';
  */
 const REAL_FILES = [
   {
+    project: 'real/resty-digest-go-chain',
+    why: '#3699: a gofmt-style multiline request chain must retain each call site',
+    url: 'https://raw.githubusercontent.com/go-resty/resty/884689b629453cb9d5d279663c70303ed98aa8cc/digest_test.go',
+    sha256: '39b9190c89721724c1781c6615f98c553f39ef5c85d337882da516220363e083',
+  },
+  {
     project: 'real/echarts-min',
     why: '#3501: minified bundles that hung the pass that links events to listeners',
     tarball: 'https://registry.npmjs.org/echarts/-/echarts-4.0.4.tgz',

@@ -3941,6 +3941,8 @@ interface GoScopeIndex {
   scopes: Map<string, Array<[number, number, GoDecl]>>;
   /** Whether the file declares a generic function or method, read on demand. */
   generic?: boolean;
+  /** Receiver types for the distinct selectors in a continued call chain. */
+  continued?: Map<number, { receiver: GoTyped; packageCall: boolean }>;
 }
 
 interface GoDecl {
@@ -32457,6 +32459,8 @@ interface GoChainLink {
   kind: 'operand' | 'select' | 'assert' | 'call' | 'index' | 'composite';
   /** An operand's or selector's name, an assertion's type, what a call's, an index's or a composite literal's brackets hold. */
   text: string;
+  /** Source offset of the selector name, for distinguishing repeated calls. */
+  at?: number;
 }
 
 /**
@@ -32495,10 +32499,11 @@ function goChainLinks(text: string, start: number, end?: { at: number }, composi
     if (text[i] === '.') {
       i++;
       while (i < text.length && WHITESPACE.test(text[i]!)) i++;
+      const at = i;
       const type = text[i] === '(' ? group() : null;
       const member = type === null ? name() : null;
       if (type !== null) links.push({ kind: 'assert', text: type.trim() });
-      else if (member !== null) links.push({ kind: 'select', text: member });
+      else if (member !== null) links.push({ kind: 'select', text: member, at });
       else break;
     } else if (text[i] === '(' || text[i] === '[') {
       // A call whose arguments run past what was read is still a call.
@@ -32518,6 +32523,87 @@ function goChainLinks(text: string, start: number, end?: { at: number }, composi
   }
   if (end) end.at = i;
   return links;
+}
+
+const GO_CALL_HEAD_KEYWORDS = new Set([
+  'break', 'default', 'func', 'interface', 'select', 'case', 'defer', 'go', 'map', 'struct',
+  'chan', 'else', 'goto', 'package', 'switch', 'const', 'fallthrough', 'if', 'range', 'type',
+  'continue', 'for', 'import', 'return', 'var',
+]);
+
+/** Resolve a call at its continuation-line selector, retaining its exact site. */
+export function matchGoContinuedCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+  if (ref.language !== 'go' || ref.referenceKind !== 'calls') return undefined;
+  const line = context.getFileLines?.(ref.filePath)?.[ref.line - 1];
+  const prefix = line?.slice(0, ref.column);
+  if (prefix && /\S/.test(prefix) && !/\.\s*$/.test(prefix)) return undefined;
+  const index = goScopeIndex(ref.filePath, context);
+  if (!index || ref.line < 2 || ref.column < 0) return undefined;
+  const site = (index.lineStarts[ref.line - 1] ?? index.code.length) + ref.column;
+  const method = ref.referenceName.split('.').pop()!;
+  if (!/^[A-Za-z_]\w*$/.test(method) || !index.code.startsWith(method, site)) return undefined;
+  let dot = site - 1;
+  while (dot >= 0 && /\s/.test(index.code[dot]!)) dot--;
+  if (index.code[dot] !== '.') return undefined;
+
+  const found = (index.continued ??= new Map());
+  const cached = found.get(site);
+  if (cached) {
+    if (cached.packageCall) return undefined;
+    if (!cached.receiver) return null;
+    const resolved = goMethodOnElement(cached.receiver, { ...ref, referenceName: method }, context);
+    return resolved ? { ...resolved, original: ref } : null;
+  }
+  // Walk back over any number of dot-continued lines before allowing extra
+  // context for multiline arguments. A fixed 30-line window loses long chains.
+  let firstLine = ref.line - 1;
+  let depth = 0;
+  while (firstLine > 0) {
+    const previous = index.code.slice(index.lineStarts[firstLine - 1], index.lineStarts[firstLine]);
+    if (depth === 0 && !/\.\s*$/.test(previous)) break;
+    for (let i = previous.length - 1; i >= 0; i--) {
+      if (/[)\]}]/.test(previous[i]!)) depth++;
+      else if (depth > 0 && /[(\[{]/.test(previous[i]!)) depth--;
+    }
+    firstLine--;
+  }
+  firstLine = Math.max(0, firstLine - GO_CHAIN_LINES);
+  const lower = index.lineStarts[firstLine] ?? 0;
+  const candidates = /[A-Za-z_]\w*|\(/g;
+  candidates.lastIndex = lower;
+  for (let m = candidates.exec(index.code); m && m.index < site; m = candidates.exec(index.code)) {
+    if (GO_CALL_HEAD_KEYWORDS.has(m[0]) || (m.index > 0 && /[\w.]/.test(index.code[m.index - 1]!))) continue;
+    const links = goChainLinks(index.code, m.index, undefined, true);
+    const k = links.findIndex((link, i) => link.kind === 'select' && link.at === site && links[i + 1]?.kind === 'call');
+    if (k < 0) continue;
+    const imported = context.getImportMappings(ref.filePath, 'go').some((mapping) => mapping.localName === links[0]?.text);
+    let seed: { value: GoTyped; index: number } | undefined;
+    for (let i = 1; i < links.length - 1; i++) {
+      const link = links[i]!;
+      if (link.kind !== 'select' || link.at === undefined || links[i + 1]?.kind !== 'call') continue;
+      if (i === 1 && imported) {
+        found.set(link.at, { receiver: undefined, packageCall: true });
+        continue;
+      }
+      let receiver = goReceiverChainType(links, index.code[m.index] === '(', m.index, ref.filePath, index, context, 0, 0, seed, i);
+      // `T.Method(value)` calls a method expression on T itself. A local of
+      // the same name still wins, so only look for a type when none binds it.
+      const head = links[0]!.text.trim();
+      const typeName = /^\*?\s*([A-Za-z_]\w*)$/.exec(head)?.[1];
+      if (receiver === undefined && i === 1 && typeName && !goLocalDeclAt(index, typeName, m.index)) {
+        const type = goTypeTextAt(head, ref.filePath, m.index, index, context);
+        if (goNamedTypeDecls({ ...type, text: type.text.replace(/^\*/, '') }, context)) receiver = type;
+      }
+      found.set(link.at, { receiver, packageCall: false });
+      seed = { value: receiver, index: i };
+    }
+    const entry = found.get(site);
+    if (!entry || entry.packageCall) return undefined;
+    if (!entry.receiver) return null;
+    const resolved = goMethodOnElement(entry.receiver, { ...ref, referenceName: method }, context);
+    return resolved ? { ...resolved, original: ref } : null;
+  }
+  return null;
 }
 
 /** The bracket closing the one at `open`, past Go strings, runes and comments; -1 when it does not close. */
@@ -32986,21 +33072,26 @@ function goReceiverChainType(
   context: ResolutionContext, depth: number,
   /** Which result of the chain's last link, a call returning several values, is wanted. */
   result = 0,
+  seed?: { value: GoTyped; index: number },
+  end = links.length,
 ): GoTyped {
   const head = links[0];
   if (!head || head.kind !== 'operand' || depth > GO_VALUE_DEPTH) return undefined;
   // `….(T)` is a T, whatever the expression before it: prometheus's
   // `rw.converterPool.Get().(*otlptranslator.PrometheusConverter)` asserts
   // what an outside `sync.Pool` hands back.
-  const last = links[links.length - 1];
-  if (result === 0 && links.length > 1 && last?.kind === 'assert' && last.text !== 'type') {
+  const last = links[end - 1];
+  if (result === 0 && end > 1 && last?.kind === 'assert' && last.text !== 'type') {
     return goTypeTextAt(last.text, filePath, at, index, context);
   }
   // The result a call link gives: the one asked for when it ends the chain.
-  const resultOf = (k: number): number => (k === links.length - 1 ? result : 0);
+  const resultOf = (k: number): number => (k === end - 1 ? result : 0);
   let t: GoTyped;
   let i = 1;
-  if (paren && links[1]?.kind === 'call' && /^\*?\s*[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?$/.test(head.text.trim())) {
+  if (seed) {
+    t = seed.value;
+    i = seed.index;
+  } else if (paren && links[1]?.kind === 'call' && /^\*?\s*[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?$/.test(head.text.trim())) {
     // `(*pb.T)(r)`: a conversion to the type the parentheses hold, when they hold one.
     const type = goTypeTextAt(head.text, filePath, at, index, context);
     const decls = goNamedTypeDecls({ ...type, text: type.text.replace(/^\*/, '') }, context);
@@ -33050,8 +33141,8 @@ function goReceiverChainType(
       t = goPackageVarTypeText(head.text, goPackageDir(filePath), filePath, false, context, depth + 1);
     }
   }
-  if (result > 0 && links[links.length - 1]?.kind !== 'call') return undefined;
-  for (; i < links.length && t; i++) {
+  if (result > 0 && links[end - 1]?.kind !== 'call') return undefined;
+  for (; i < end && t; i++) {
     const link = links[i]!;
     if (link.kind === 'select' && links[i + 1]?.kind === 'call') {
       // `x.M(…)`: what the method returns.

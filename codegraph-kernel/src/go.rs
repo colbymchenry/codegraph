@@ -850,6 +850,7 @@ impl<'t> Walker<'t> {
             .child_by_field_name("function")
             .or_else(|| node.named_child(0));
         let mut callee_name = String::new();
+        let mut ref_node = node;
 
         if let Some(func) = func {
             // (The reference's other member shapes, `member_expression`,
@@ -862,6 +863,11 @@ impl<'t> Walker<'t> {
                     .or_else(|| func.child_by_field_name("field"))
                     .or_else(|| func.named_child(1));
                 if let Some(property) = property {
+                    // A continued chain's call site is the method name, not
+                    // the receiver on the first line. Preserve same-line sites.
+                    if property.start_position().row > node.start_position().row {
+                        ref_node = property;
+                    }
                     let method_name = self.text(property);
                     let receiver = func
                         .child_by_field_name("object")
@@ -953,7 +959,7 @@ impl<'t> Walker<'t> {
                 callee_name = c[1].to_string();
             }
             let from = self.top_row();
-            self.push_ref_at(from, &callee_name.clone(), edge_kind_index("calls").unwrap(), node);
+            self.push_ref_at(from, &callee_name.clone(), edge_kind_index("calls").unwrap(), ref_node);
         }
     }
 

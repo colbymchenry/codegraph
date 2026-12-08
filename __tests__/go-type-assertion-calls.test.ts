@@ -81,7 +81,7 @@ func _KV_Put_Handler(srv interface{}, ctx context.Context, in *RangeRequest) (in
 
 const ENV_KEYS = ['CODEGRAPH_KERNEL', 'CODEGRAPH_KERNEL_LANGS'] as const;
 
-describe('Go calls through a type assertion are recorded at their receiver', () => {
+describe('Go calls through a type assertion preserve their call sites', () => {
   let savedEnv: Record<string, string | undefined> = {};
 
   beforeAll(async () => {
@@ -118,7 +118,7 @@ describe('Go calls through a type assertion are recorded at their receiver', () 
 
   for (const crlf of [false, true]) {
     const source = crlf ? HANDLERS.replace(/\n/g, '\r\n') : HANDLERS;
-    it.each(backends)(`by the bare member name, at the receiver's column: %s${crlf ? ' (CRLF)' : ''}`, (backend) => {
+    it.each(backends)(`by the bare member name, at each call site: %s${crlf ? ' (CRLF)' : ''}`, (backend) => {
       const lines = source.split(/\r?\n/);
       const refs = extract(backend, source).unresolvedReferences
         .filter((r) => r.referenceKind === 'calls' && (r.referenceName.endsWith('Range') || r.referenceName.endsWith('Put')))
@@ -130,7 +130,7 @@ describe('Go calls through a type assertion are recorded at their receiver', () 
         return `${line + 1}:${lines[line]!.indexOf('srv')}`;
       };
       expect(refs).toEqual([
-        `Put ${srvOn((l) => l.endsWith('srv.(KVServer).'))}`,
+        `Put ${lines.findIndex((l) => l.includes('Put(ctx, in)')) + 1}:${lines.find((l) => l.includes('Put(ctx, in)'))!.indexOf('Put')}`,
         `Range ${srvOn((l) => l.includes('Range(ctx, in)'))}`,
         `Range ${srvOn((l) => l.includes('Range(ctx, req.('))}`,
       ].sort());
@@ -341,7 +341,7 @@ describe.each(['default', 'wasm'])('Go calls through a type assertion resolve on
       '33 pb/rpc_grpc.pb.go::KVServer::Range',
     ]);
     // A chain continued on the next line.
-    expect(calls('pb/rpc_grpc.pb.go', '_KV_Put_Handler')).toEqual(['39 pb/rpc_grpc.pb.go::KVServer::Put']);
+    expect(calls('pb/rpc_grpc.pb.go', '_KV_Put_Handler')).toEqual(['40 pb/rpc_grpc.pb.go::KVServer::Put']);
   });
 
   it("links a pointer assertion to the type's own method, one named like a builtin too", () => {

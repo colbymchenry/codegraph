@@ -249,7 +249,7 @@ describe.each(['default', 'wasm'])('Go calls on a builtin call resolve on the ty
   });
 
   it('follows the chain on to the method the first link returns', () => {
-    expect(calls('viaNewChain')).toEqual(['23 b_route.go::Route::Host', '23 b_route.go::Route::Path']);
+    expect(calls('viaNewChain')).toEqual(['24 b_route.go::Route::Host', '25 b_route.go::Route::Path']);
   });
 
   it('reads a type written through a project package', () => {
