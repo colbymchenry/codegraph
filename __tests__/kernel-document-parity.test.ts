@@ -30,6 +30,7 @@ import { SvelteExtractor } from '../src/extraction/svelte-extractor';
 import { VueExtractor } from '../src/extraction/vue-extractor';
 import { vueOptionsMembers } from '../src/extraction/vue-options-api';
 import { vueTemplateCalls } from '../src/extraction/vue-template-calls';
+import { AstroExtractor } from '../src/extraction/astro-extractor';
 import {
   sfcMarkupElements,
   sfcElementLineRanges,
@@ -584,7 +585,7 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Svelte', () => {
   describe('the entry', () => {
     it('takes a kind and a language: the contract lists kinds, and a kind it does not read is an error, not a deferral', () => {
       const info = kernel.contractInfo();
-      expect(info.documents).toEqual(['svelte', 'vue']);
+      expect(info.documents).toEqual(['svelte', 'vue', 'astro']);
       expect(info.refLanguages).toEqual([...REF_LANGUAGE_IDS]);
       expect(() => kernel.extractDocument!('a.dfm', 'object A: TA end', 'dfm', 'pascal', BUDGET_MS)).toThrow(/reads no document of kind dfm in a pascal file/);
       expect(() => kernel.extractDocument!('a.svelte', '<p/>', 'svelte', 'vue', BUDGET_MS)).toThrow(/reads no document/);
@@ -1025,6 +1026,347 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Vue', () => {
     it('reads kind vue in a vue file only', () => {
       expect(() => kernel.extractDocument!('a.vue', '<p/>', 'vue', 'svelte', BUDGET_MS)).toThrow(/reads no document of kind vue in a svelte file/);
       expect(() => kernel.extractDocument!('a.vue', '<p/>', 'vue', 'vue', BUDGET_MS)).not.toThrow();
+    });
+  });
+});
+
+/**
+ * Astro: the frontmatter and every JavaScript `<script>` element are read as
+ * TypeScript parts (whatever the tag says) and folded per instance; then the
+ * calls of the template's `{…}` groups, complete and open at the end of a
+ * line, and the `<Pascal>` tags less Astro's built-ins. Each inline text is
+ * read by the kernel (none defers) and equals the AstroExtractor's result.
+ */
+const ASTRO_INLINE: Array<[string, string]> = [
+  ['empty file', ''],
+  ['one newline', '\n'],
+  ['markup alone', '<h1>{a()} {b.c(d)}</h1>\n<Comp />\n'],
+  ['frontmatter alone', '---\nimport A from "./A.astro";\nconst x = f();\nexport function g() { return h(); }\n---\n'],
+  ['frontmatter and markup', '---\nconst { t } = Astro.props;\nconst d = fmt(t);\n---\n<Layout title={d}>{show(t)}</Layout>\n'],
+  ['frontmatter after blank lines and spaces', '\n\n  ---  \nconst a = f();\n --- \n<p>{g()}</p>\n'],
+  ['empty frontmatter', '---\n---\n<p>{g()}</p>\n'],
+  ['a file that is only a fence', '---'],
+  ['an unclosed frontmatter', '---\nconst a = f();\n<p>{g()}</p>\n'],
+  ['a fence line with text', '--- x\nconst a = f();\n---\n<p>{g()}</p>\n'],
+  ['a fence of four dashes', '----\nconst a = f();\n----\n<p>{g()}</p>\n'],
+  ['text before the fence', '<p>{a()}</p>\n---\nconst b = f();\n---\n'],
+  ['two frontmatters', '---\nconst a = f();\n---\n---\nconst b = g();\n---\n<p>{h()}</p>\n'],
+  ['a frontmatter that ends the file without a newline', '---\nconst a = f();\n---'],
+  ['frontmatter holding a script tag', "---\nconst s = '<script>x()</script>';\n---\n<p>{g()}</p>\n<script>let b = c();</script>\n"],
+  ['scripts of each type', '<script>\n  setup(a());\n</script>\n<script type="module">\n  const b: number = g();\n</script>\n<script type="text/partytown">gtag("x");</script>\n<script lang="ts">const c = h();</script>\n'],
+  ['scripts that hold data', '<script type="application/ld+json">{"a": callNot()}</script>\n<script type="text/template"><b>{x()}</b></script>\n<p>{after()}</p>\n'],
+  ['inline and self-closing scripts', '<script is:inline>\n  window.a = f();\n</script>\n<script is:inline set:html={serializeJsonLd(schema)} />\n<script src="/a.js" />\n'],
+  ['open groups', '{posts.map((post) => (\n  <Card post={post} />\n))}\n<ul>{items.filter((i) => i.ok).map((i) => (\n  <li>{i.name}</li>\n))}</ul>\n'],
+  ['an open group after complete ones', '{first()} {open(x, {inner\n} {second()}\n'],
+  ['an open group with a stray brace before it', 'a} {g(x) {/\n{/* c */} {h(\n'],
+  ['JSX comments and empty groups', '{/* notACall() */} {} {/x} {ok()}\n'],
+  ['keywords and $ names', '{if(1)} {await(load())} {function(x)} {$store(1)} {_a$(1)} {a.$b(2)} {each(3)} {else(4)}\n'],
+  ['built-in components', '<Fragment set:html={a()} />\n<Code code={b()} />\n<Debug value={c()} />\n<Fragments /> <CodeBlock />\n'],
+  ['component names with $ and digits', '<Comp$ /> <A1_b /> <X.Y /> <a-b />\n'],
+  ['class:list and set:html', '<div class:list={cn("a", { b: on(x) })} set:html={raw()} />\n'],
+  ['a script in an expression', '{show && <script>inner()</script>}\n<p>{g()}</p>\n'],
+  ['a script in a template literal attribute', '<a href=`<script>${x()}</script>`>{y()}</a>\n<script>let z = w();</script>\n'],
+  ['a script in a comment', '<!-- <script>a()</script> <Ghost /> -->\n<script>let c = d();</script>\n'],
+  ['template call on the closing line', '<script>\n  let a = 1;\n</script>{after()} <Comp />\n<style>p { x: y }</style>{afterStyle()}\n'],
+  ['component on the opening line', '<Before /><script>\n  let a = 1;\n</script>\n'],
+  ['unclosed script', '<script>\nlet a = f();\n<div>{g()}</div>\n'],
+  ['requires', '---\nconst a = require("./a");\nconst b = require("pkg");\n---\n<script>\n  const c = require("./c");\n</script>\n'],
+  ['a part with a parse error (ASCII)', '---\nconst a = ;\nfunction f() { g(); }\n---\n<p>{f()}</p>\n'],
+  ['non-BMP before calls', '---\nconst s = "𝒳";\nh(s);\n---\n<p>𝒳𝒳 {f()} 😀 <Comp/> {g()}</p>\n'],
+  ['lone CR line ends', '---\rconst a = f();\r---\r<p>{g()}</p>\r<Comp />'],
+  ['U+2028 in the fence and the markup', '---\u2028\nconst a = f();\n---\n<p>\u2028{h()}</p>\n'],
+  ['non-BMP in the last line', '<script>let a = f();</script>\n<p>{g()} 𝒳𝒳</p>'],
+];
+
+/** Paths: the component is named from the last segment, `.astro` taken off. */
+const ASTRO_PATHS = ['src/pages/Card.astro', 'src\\pages\\Win.astro', 'Upper.ASTRO', 'noext', 'dir/', 'a.astro.astro', 'src/x.svelte'];
+
+describe.skipIf(!kernelBuilt)('kernel document parity: Astro', () => {
+  let kernel: KernelModule;
+
+  beforeAll(async () => {
+    await initGrammars();
+    await loadGrammarsForLanguages(['typescript', 'astro']);
+  });
+
+  beforeEach(() => {
+    savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+    delete process.env.CODEGRAPH_KERNEL;
+    delete process.env.CODEGRAPH_KERNEL_LANGS;
+    resetKernelForTests();
+    kernel = getKernel()!;
+  });
+
+  afterEach(() => {
+    for (const k of ENV_KEYS) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+    resetKernelForTests();
+  });
+
+  /** The kernel reads `source` (no deferral) and its result is the reference's, alone and through extractFromSource. */
+  function assertParity(filePath: string, source: string): ExtractionResult {
+    expect(() => kernel.extractDocument!(filePath, source, 'astro', 'astro', BUDGET_MS), `${filePath}: kernel read`).not.toThrow();
+    const viaKernel = tryKernelExtract(filePath, source, 'astro');
+    expect(viaKernel, `kernel extraction failed for ${filePath}`).not.toBeNull();
+    const reference = new AstroExtractor(filePath, source).extract();
+    expectSame(filePath, viaKernel!, reference);
+
+    const routed = extractFromSource(filePath, source, 'astro');
+    process.env.CODEGRAPH_KERNEL = '0';
+    const unrouted = extractFromSource(filePath, source, 'astro');
+    delete process.env.CODEGRAPH_KERNEL;
+    expectSame(`${filePath} (extractFromSource)`, routed, unrouted);
+    return viaKernel!;
+  }
+
+  /** The `defer:` message the kernel gives for `source`. */
+  function deferral(filePath: string, source: string, budgetMs = BUDGET_MS): string {
+    try {
+      kernel.extractDocument!(filePath, source, 'astro', 'astro', budgetMs);
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
+    return '(read)';
+  }
+
+  /** The deferred document's result through extractFromSource is the reference's. */
+  function assertFallback(filePath: string, source: string): void {
+    expect(tryKernelExtract(filePath, source, 'astro'), `${filePath} defers`).toBeNull();
+    const routed = extractFromSource(filePath, source, 'astro');
+    expectSame(`${filePath} (fallback)`, routed, new AstroExtractor(filePath, source).extract());
+  }
+
+  describe('fixtures', () => {
+    it('torture.astro: every branch, as written, CRLF and BOM', () => {
+      const text = lf(fixture('torture.astro'));
+      const result = assertParity('src/pages/torture.astro', text);
+      assertParity('src/pages/crlf-torture.astro', crlf(text));
+      assertParity('src/pages/bom-torture.astro', '\uFEFF' + text);
+      expect(result.nodes.length).toBeGreaterThan(10);
+    });
+
+    it('torture.astro: the quirks the reference has, pinned on the kernel', () => {
+      const filePath = 'src/pages/torture.astro';
+      const text = lf(fixture('torture.astro'));
+      const result = assertParity(filePath, text);
+      const lines = text.split('\n');
+      const lineOf = (needle: string): number => lines.findIndex((l) => l.includes(needle)) + 1;
+      const refs = result.unresolvedReferences;
+      const names = refs.map((r) => r.referenceName);
+      const component = result.nodes.find((n) => n.kind === 'component')!;
+      expect(component.name).toBe('torture');
+      // An open group's calls take their columns from the line's LAST `{`.
+      const openLine = lineOf('{open(x, {inner');
+      expect(refs.find((r) => r.referenceName === 'open')).toMatchObject({ line: openLine, column: lines[openLine - 1]!.lastIndexOf('{') });
+      const strayLine = lineOf('} stray {g( {/');
+      expect(refs.find((r) => r.referenceName === 'g' && r.line === strayLine)?.column).toBe(lines[strayLine - 1]!.lastIndexOf('{'));
+      // `if`, `await` and `function` are skipped; `{$store(1)}` names `store`.
+      for (const skipped of ['if', 'await', 'function', '$store', 'notACall', 'notAScript', 'notCalled']) expect(names).not.toContain(skipped);
+      expect(names).toContain('store');
+      expect(names).toContain('load');
+      // Astro's built-ins are no references; a tag in an HTML comment is.
+      for (const builtin of ['Fragment', 'Code', 'Debug']) expect(refs.some((r) => r.referenceName === builtin && r.referenceKind === 'references')).toBe(false);
+      expect(names).toContain('Ghost');
+      expect(names).toContain('Widget');
+      // A partytown script is read, a JSON-LD one is not; a self-closing script's attribute is a template call.
+      expect(names).toContain('gtag');
+      expect(names).toContain('serializeJsonLd');
+      // The lines a body covers are skipped, the closing line included.
+      expect(names).not.toContain('afterStyle');
+      expect(names).not.toContain('Trailing');
+      expect(names).not.toContain('After');
+      // A top-level constant's call is the component's; a method's stays its own.
+      expect(refs.find((r) => r.referenceName === 'formatDate' && r.line === lineOf('const label = formatDate'))?.fromNodeId).toBe(component.id);
+      expect(refs.find((r) => r.referenceName === 'clamp')?.fromNodeId).not.toBe(component.id);
+      // A require from a part is the file's, with the document's language.
+      const helper = refs.find((r) => r.referenceName === './helper');
+      expect(helper?.fromNodeId).toBe(`file:${filePath}`);
+      expect(helper?.language).toBe('astro');
+      expect(refs.find((r) => r.referenceName === 'Widget')?.language).toBe('astro');
+    });
+  });
+
+  describe('inline texts', () => {
+    for (const [label, text] of ASTRO_INLINE) {
+      it(label, () => {
+        assertParity('src/components/Inline.astro', text);
+        assertParity('src/components/InlineCrlf.astro', crlf(text));
+        assertParity('src/components/InlineBom.astro', '\uFEFF' + text);
+      });
+    }
+
+    it('paths name the component as the reference does', () => {
+      const text = '---\nconst a = f();\n---\n<p>{g()}</p>\n<script>let b = h();</script>\n';
+      for (const p of ASTRO_PATHS) assertParity(p, text);
+    });
+  });
+
+  describe('deferral classes', () => {
+    it('part-deferred: a part whose walker defers (an error outside ASCII)', () => {
+      const text = '---\nlet a = ;\nconst é = g();\n---\n<p>{f()}</p>\n';
+      expect(deferral('src/D.astro', text)).toMatch(/^defer: part-deferred: a typescript part's walker deferred/);
+      assertFallback('src/D.astro', text);
+      const script = '<p>{f()}</p>\n<script>\n  let a = ;\n  const é = g();\n</script>\n';
+      expect(deferral('src/D2.astro', script)).toMatch(/^defer: part-deferred: a typescript part's walker deferred/);
+      assertFallback('src/D2.astro', script);
+    });
+
+    it('part-timeout: a part that parses past the deadline', () => {
+      const body = 'export function f() { return g(1, 2, 3); }\n'.repeat(20_000);
+      expect(deferral('src/T.astro', `---\n${body}---\n`, 0)).toMatch(/^defer: part-timeout: a typescript part ran past the document's parse budget \(timeout:/);
+    });
+
+    it('part-preparse: each hook that may change a part, in the frontmatter and in a script', () => {
+      const cases: Array<[string, RegExp]> = [
+        ['---\nexport type * from "./x";\n---\n', /^defer: part-preparse: a typescript part's preParse hook may change it \(EXPORT_TYPE_STAR_HINT\)/],
+        ['---\ntype F<in T> = (x: T) => void;\n---\n', /^defer: part-preparse: a typescript part's preParse hook may change it \(VARIANCE_HINT\)/],
+        ['<script>\n  f(a, in b);\n</script>\n', /^defer: part-preparse: a typescript part's preParse hook may change it \(VARIANCE_HINT\)/],
+      ];
+      for (const [i, [text, message]] of cases.entries()) {
+        expect(deferral(`src/P${i}.astro`, text)).toMatch(message);
+        assertFallback(`src/P${i}.astro`, text);
+      }
+      // A script whose tag says JavaScript is still a TypeScript part: JavaScript's hook is not asked.
+      assertParity('src/J.astro', '<script>\n  const a = "</b>";\n</script>\n');
+    });
+
+    it("part-preparse: blankFlowSyntax, by the document's path", () => {
+      const flow = '---\n// @flow\nconst a: ?string = f();\nexport function g(x: ?number) { return h(x); }\n---\n<p>{k()}</p>\n';
+      for (const p of ['src/x.js', 'src/x.jsx', 'src/x.mjs', 'src/x.cjs']) {
+        expect(deferral(p, flow), p).toMatch(/^defer: part-preparse: a typescript part's preParse hook may change it \(blankFlowSyntax\)/);
+        assertFallback(p, flow);
+      }
+      for (const p of ['src/x.JS', 'src/x.ts', 'src/x.astro']) assertParity(p, flow);
+      // A document with no part asks no hook.
+      assertParity('src/y.js', '<p>{k()}</p>\n');
+    });
+
+    it('scan-budget: a construct the reference rescans', () => {
+      const heavy = `<p>{"${'\\"'.repeat(4000)}</p>\n<script>let a = f();</script>\n`;
+      expect(deferral('src/S.astro', heavy)).toMatch(/^defer: scan-budget: the markup scan passed its work budget/);
+      assertFallback('src/S.astro', heavy);
+    });
+
+    it('the guards: a part nested past the walker', () => {
+      const text = `---\nlet a = ${'('.repeat(100_000)}1${')'.repeat(100_000)};\n---\n`;
+      expect(deferral('src/G.astro', text)).toMatch(/^defer: nesting too deep for the native walker/);
+      assertFallback('src/G.astro', text);
+    });
+  });
+
+  describe('parts read alone', () => {
+    /** The frontmatter (as extractFrontmatter cuts it) and the script blocks, all TypeScript. */
+    const blocks = (): string[] => {
+      const out: string[] = [];
+      for (const text of [lf(fixture('torture.astro')), ...ASTRO_INLINE.map(([, t]) => t)]) {
+        const lines = text.split('\n');
+        const open = lines.findIndex((l) => l.trim() !== '');
+        if (open >= 0 && lines[open]!.trim() === '---') {
+          const close = lines.findIndex((l, i) => i > open && l.trim() === '---');
+          if (close > 0) out.push(lines.slice(open + 1, close).join('\n'));
+        }
+        for (const element of sfcMarkupElements(text, 'astro')) {
+          if (element.tag !== 'script' || element.content === undefined || !isJavaScriptBlock(element.attrs)) continue;
+          out.push(element.content);
+        }
+      }
+      return out;
+    };
+
+    it('each frontmatter and script block equals new TreeSitterExtractor', () => {
+      const all = blocks();
+      expect(all.length).toBeGreaterThan(25);
+      let read = 0;
+      for (const content of all) {
+        for (const text of [content, crlf(content)]) {
+          let buffers;
+          try {
+            buffers = kernel.debugPart!('src/Part.astro', text, 'typescript', BUDGET_MS);
+          } catch (err) {
+            expect(String(err)).toMatch(/defer: part-(deferred|preparse|timeout|errors)/);
+            continue;
+          }
+          read++;
+          const viaKernel = decodeExtractBuffers(buffers, 'src/Part.astro', 'typescript');
+          const reference = new TreeSitterExtractor('src/Part.astro', text, 'typescript').extract();
+          expectSame('part (typescript)', viaKernel, reference);
+        }
+      }
+      expect(read).toBeGreaterThan(45);
+    });
+  });
+
+  describe('routing', () => {
+    const text = '---\nconst a = f();\n---\n<p>{g()}</p>\n';
+
+    it('Astro is routed by default, and the contract lists it as a document', () => {
+      expect(kernelRoutes('astro')).toBe(true);
+      const info = kernel.contractInfo();
+      expect(info.documents).toContain('astro');
+      expect(info.languages).not.toContain('astro');
+      expect(tryKernelExtract('src/R.astro', text, 'astro')).not.toBeNull();
+    });
+
+    it('the kill switch keeps the TypeScript path, alone and with CODEGRAPH_KERNEL_LANGS=all', () => {
+      process.env.CODEGRAPH_KERNEL = '0';
+      expect(kernelRoutes('astro')).toBe(false);
+      expect(tryKernelExtract('src/R.astro', text, 'astro')).toBeNull();
+      process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+      expect(kernelRoutes('astro')).toBe(false);
+      expect(tryKernelExtract('src/R.astro', text, 'astro')).toBeNull();
+    });
+
+    it('CODEGRAPH_KERNEL_LANGS routes it by name', () => {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'astro';
+      expect(kernelRoutes('astro')).toBe(true);
+      process.env.CODEGRAPH_KERNEL_LANGS = 'typescript,svelte';
+      expect(kernelRoutes('astro')).toBe(false);
+      expect(tryKernelExtract('src/R.astro', text, 'astro')).toBeNull();
+      process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+      expect(kernelRoutes('astro')).toBe(true);
+    });
+
+    it('a binary whose contract lists no documents keeps the TypeScript path', () => {
+      const mod = kernel as unknown as { contractInfo: () => Record<string, unknown> };
+      const original = mod.contractInfo;
+      try {
+        mod.contractInfo = () => {
+          const info = original.call(kernel);
+          delete info.documents;
+          return info;
+        };
+        resetKernelForTests();
+        expect(getKernel()).not.toBeNull();
+        expect(kernelRoutes('astro')).toBe(false);
+        expect(tryKernelExtract('src/R.astro', text, 'astro')).toBeNull();
+        expectSame('older contract', extractFromSource('src/R.astro', text, 'astro'), new AstroExtractor('src/R.astro', text).extract());
+      } finally {
+        mod.contractInfo = original;
+        resetKernelForTests();
+      }
+      expect(kernelRoutes('astro')).toBe(true);
+    });
+
+    it('the undecoded fast path decodes to the decoded result', () => {
+      for (const t of [lf(fixture('torture.astro')), text]) {
+        const raw = tryKernelExtractRaw('src/Fast.astro', t, 'astro');
+        expect(raw).not.toBeNull();
+        const decoded = decodeExtractBuffers(raw!.buffers as Parameters<typeof decodeExtractBuffers>[0], 'src/Fast.astro', 'astro');
+        const viaKernel = tryKernelExtract('src/Fast.astro', t, 'astro')!;
+        expectSame('fast path', decoded, viaKernel);
+        expect(raw!.errors).toEqual(viaKernel.errors);
+        expect(commonJsRequireRefs('src/Fast.astro', t, 'astro')).toEqual([]);
+      }
+    });
+  });
+
+  describe('the entry', () => {
+    it('reads kind astro only in an astro file', () => {
+      expect(() => kernel.extractDocument!('a.astro', '<p/>', 'astro', 'astro', BUDGET_MS)).not.toThrow();
+      expect(() => kernel.extractDocument!('a.astro', '<p/>', 'astro', 'svelte', BUDGET_MS)).toThrow(/reads no document of kind astro in a svelte file/);
+      expect(() => kernel.extractDocument!('a.svelte', '<p/>', 'svelte', 'astro', BUDGET_MS)).toThrow(/reads no document/);
     });
   });
 });

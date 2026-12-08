@@ -23,6 +23,8 @@
  * kind `cfml` in a `cfscript` file (documentKindOf). Routing is by the
  * file's language like any language (`svelte`, `vue`, in DEFAULT_ROUTED; named in
  * CODEGRAPH_KERNEL_LANGS the same way; off with the kill switch).
+ * An Astro component is kind `astro` in an `astro` file, its frontmatter and
+ * JavaScript `<script>` elements read as TypeScript parts.
  * `extractFromSource` asks tryKernelExtract first and runs the format's
  * TypeScript extractor on null, the reference and the fallback. The kernel
  * reads a document's embedded scripts (its parts) itself, inside the one
@@ -378,6 +380,11 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // TypeScript one, and a template or options object nested or rescanned
   // past the scans' own budget) defers and the TypeScript extractor reads it.
   'vue',
+  // Astro (2026-12-08): the frontmatter and every JavaScript `<script>` read as
+  // TypeScript parts, at parity in emission order with the TypeScript extractor
+  // on real projects, damaged and scrambled texts; a component whose part the
+  // walker defers or TypeScript's preParse hook may change defers.
+  'astro',
 ]);
 
 /**
@@ -391,6 +398,7 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
 const DOCUMENT_KINDS: Partial<Record<Language, string>> = {
   svelte: 'svelte',
   vue: 'vue',
+  astro: 'astro',
 };
 
 /** The document kind the kernel reads `filePath` of `language` as, or undefined for a language's file. */
@@ -407,6 +415,7 @@ function documentKindOf(_filePath: string, language: Language): string | undefin
 const DOCUMENT_PART_GRAMMARS: Record<string, readonly Language[]> = {
   svelte: ['typescript', 'javascript'],
   vue: ['typescript', 'tsx', 'javascript'],
+  astro: ['typescript'],
 };
 
 /** Whether the kernel reads documents of `kind` now: in the binary, and the reference's grammars for its parts loaded. */
@@ -522,7 +531,7 @@ function isRouted(language: Language): boolean {
 /**
  * True when `language` would be extracted by the kernel right now: routed,
  * and a grammar language in the loaded binary's `languages`, or a language
- * whose files are documents of a kind in its `documents` (Svelte).
+ * whose files are documents of a kind in its `documents` (Svelte, Astro).
  */
 export function kernelRoutes(language: Language): boolean {
   if (!isRouted(language)) return false;

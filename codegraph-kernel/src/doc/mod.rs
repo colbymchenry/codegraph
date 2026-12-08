@@ -33,6 +33,7 @@
 //! a node a language other than the file's through its `extra_json`
 //! (`{"language":"cpp"}`), which decode applies after it stamps the file's.
 
+pub mod astro;
 pub mod fold;
 pub mod parts;
 pub mod sfc;
@@ -46,7 +47,7 @@ pub mod vue_template;
 use crate::buffers::EmitOut;
 
 /// The document kinds this binary reads (`contract_info().documents`).
-pub const DOCUMENTS: [&str; 2] = ["svelte", "vue"];
+pub const DOCUMENTS: [&str; 3] = ["svelte", "vue", "astro"];
 
 /// Read a document of kind `kind` in a file of language `language` whole.
 /// The caller (`extract_document`) runs it under the guards `extract_file`
@@ -56,6 +57,7 @@ pub fn extract(file_path: &str, content: &str, kind: &str, language: &str) -> Re
     let values = match (kind, language) {
         ("svelte", "svelte") => svelte::extract(file_path, content)?,
         ("vue", "vue") => vue::extract(file_path, content)?,
+        ("astro", "astro") => astro::extract(file_path, content)?,
         _ => return Err(format!("the kernel reads no document of kind {kind} in a {language} file")),
     };
     Ok(values::emit(&values, t0.elapsed().as_secs_f64() * 1000.0))

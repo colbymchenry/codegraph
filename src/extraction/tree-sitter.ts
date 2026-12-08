@@ -11046,9 +11046,10 @@ export function extractFromSource(
     // by the VueExtractor otherwise, the reference and the fallback.
     result = tryKernelExtract(filePath, source, 'vue') ?? new VueExtractor(filePath, source).extract();
   } else if (detectedLanguage === 'astro') {
-    // Use custom extractor for Astro (frontmatter + template delegation)
-    const extractor = new AstroExtractor(filePath, source);
-    result = extractor.extract();
+    // An Astro component: read whole by the native kernel where it routes,
+    // and by the AstroExtractor (frontmatter + template delegation) otherwise,
+    // the reference and the fallback when the kernel defers.
+    result = tryKernelExtract(filePath, source, 'astro') ?? new AstroExtractor(filePath, source).extract();
   } else if (detectedLanguage === 'liquid') {
     // Use custom extractor for Liquid
     const extractor = new LiquidExtractor(filePath, source);

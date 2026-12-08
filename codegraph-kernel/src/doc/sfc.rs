@@ -785,7 +785,9 @@ pub fn basename(path: &str) -> &str {
     }
 }
 
-/// `path.posix.basename`: the last segment, trailing `/` dropped.
+/// `path.posix.basename`: the last segment, trailing `/` dropped. Called by
+/// `basename` everywhere but Windows, and by the tests on every platform.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn basename_posix(path: &str) -> &str {
     let trimmed = path.trim_end_matches('/');
     if trimmed.is_empty() {
