@@ -60,6 +60,20 @@ export interface QueryPathExtraction {
    * Surfaced so a set-aside file is visible, not silently dropped.
    */
   setAsideMatches: QuerySetAsideMatch[];
+  /**
+   * For an unresolved span that named SEVERAL indexed files (a bare `cli.ts` in
+   * a module-per-folder repo), the files it matched, so the caller can list
+   * them instead of leaving the agent to `find` them (#3451). Only spans that
+   * matched more files than a pin may take appear here.
+   */
+  ambiguousPathMatches: QueryAmbiguousMatch[];
+}
+
+export interface QueryAmbiguousMatch {
+  /** The span as the query wrote it, normalized. */
+  span: string;
+  /** Every indexed file the span matched, sorted. */
+  files: string[];
 }
 
 export interface QuerySetAsideMatch {
@@ -257,6 +271,26 @@ function isClearlyPathShaped(normalized: string): boolean {
   return DOTTED_BASENAME.test(normalized.slice(slash + 1));
 }
 
+/** Candidate paths listed per ambiguous span before the rest are counted. */
+const MAX_LISTED_CANDIDATES = 5;
+
+/**
+ * The unresolved spans as a comma-separated list for the "No indexed file
+ * uniquely matches …" caveat. A span that matched several files lists them
+ * (capped, with the rest counted), so the agent can name one instead of
+ * running `find` (#3451); a span that matched none stays a bare name.
+ */
+export function formatUnresolvedPathSpans(spans: string[], ambiguous: QueryAmbiguousMatch[] = []): string {
+  return spans.map((span) => {
+    const named = `\`${span}\``;
+    const hit = ambiguous.find((a) => a.span === span);
+    if (!hit) return named;
+    const shown = hit.files.slice(0, MAX_LISTED_CANDIDATES).join(', ');
+    const more = hit.files.length - MAX_LISTED_CANDIDATES;
+    return `${named} (${hit.files.length} files: ${shown}${more > 0 ? `, and ${more} more` : ''})`;
+  }).join(', ');
+}
+
 /**
  * Resolve one normalized span against the indexed paths: exact match first,
  * then segment-aligned suffix matches, dropping leading segments one at a
@@ -326,6 +360,7 @@ export function extractQueryPaths(
     unresolvedPathSpans: [],
     lineAnchors: [],
     setAsideMatches: [],
+    ambiguousPathMatches: [],
   };
   if (!query.trim() || indexedPaths.length === 0) return passthrough;
 
@@ -339,6 +374,7 @@ export function extractQueryPaths(
   const pinned: string[] = [];
   const pinnedSeen = new Set<string>();
   const unresolved: string[] = [];
+  const ambiguousMatches: QueryAmbiguousMatch[] = [];
   const anchors: QueryLineAnchor[] = [];
   const setAside: QuerySetAsideMatch[] = [];
   /** Token index → the ONE file it pinned, for binding prose line ranges. */
@@ -435,7 +471,12 @@ export function extractQueryPaths(
       // SHAPE test instead would strip that prose out of every query and mint a
       // false "no indexed file matches `and/or`" caveat.
       consumed.add(i);
-      if (unresolved.length < 4) unresolved.push(normalized);
+      if (unresolved.length < 4) {
+        unresolved.push(normalized);
+        if (resolved.matches.length > 1) {
+          ambiguousMatches.push({ span: normalized, files: [...resolved.matches].sort() });
+        }
+      }
     }
     // Anything else (`and/or`, `call/2`, `foo.Bar`) is not a path reference:
     // leave the token for the normal matching pipeline.
@@ -525,6 +566,7 @@ export function extractQueryPaths(
     strippedQuery: tokens.filter((_, i) => !consumed.has(i)).join(' '),
     pinnedFiles: pinned,
     unresolvedPathSpans: unresolved,
+    ambiguousPathMatches: ambiguousMatches,
     lineAnchors: anchors.filter((a) => {
       const key = `${a.file}:${a.start}-${a.end}`;
       if (seenAnchor.has(key)) return false;
