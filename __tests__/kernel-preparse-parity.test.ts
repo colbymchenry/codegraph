@@ -29,6 +29,9 @@
  *      its three rewrites alone, one shape each, in their order.
  *   4. The hoisted call (`extractFile` given the TypeScript hook's output)
  *      against the kernel-applied call, on every fixture and text above.
+ *   5. Pascal: `preParsePascal` and each of its functions alone (the reference
+ *      exports only the hook: its functions are read from the file as it is),
+ *      the signatures read as written.
  *
  * Every line-end variant is made in memory, so no checkout can normalize it
  * away. Skips when no kernel binary is staged; CODEGRAPH_KERNEL_EXPECT=1
@@ -68,6 +71,8 @@ import {
 import type { KernelBuffers, KernelModule } from '../src/extraction/kernel/loader';
 import { META } from '../src/extraction/kernel/layout';
 import type { ExtractionResult, Language } from '../src/types';
+import { preParsePascal } from '../src/extraction/languages/pascal-preparse';
+import ts from 'typescript';
 
 const KERNEL_PATH = path.join(
   __dirname,
@@ -80,6 +85,19 @@ const KERNEL_PATH = path.join(
 const kernelBuilt = fs.existsSync(KERNEL_PATH);
 
 const FIXTURE_DIR = path.join(__dirname, 'fixtures', 'kernel-parity');
+/** Pascal's fixtures: every construct its hook rewrites, and the walker's own. */
+const PASCAL_FIXTURES = [
+  'preparse-pascal.pas',
+  'Torture.pas',
+  'TortureMore.pas',
+  'TortureEdge.pas',
+  'TortureChains.pas',
+  'TortureOneLine.pas',
+  'TortureProgram.dpr',
+  'TortureInclude.inc',
+  'broken-shapes.pas',
+  'broken-wide.pas',
+];
 /** A fixture with LF line ends, whatever the checkout wrote. */
 const fixture = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8').replace(/\r\n/g, '\n');
 
@@ -130,6 +148,23 @@ function reference(filePath: string, text: string, language: Language): Extracti
 /** The TypeScript hook's output for `language`, or the text where it has none. */
 function hook(language: Language, filePath: string, text: string): string {
   return EXTRACTORS[language]?.preParse?.(text, filePath) ?? text;
+}
+
+/**
+ * Every function of `pascal-preparse.ts`, read from the file as it is (the reference exports
+ * only `preParsePascal`): the file transpiled whole, with an export of each function appended,
+ * so each of Pascal's functions alone is compared with the reference's own.
+ */
+function pascalReference(): Record<string, (...args: any[]) => any> {
+  const file = path.join(__dirname, '..', 'src', 'extraction', 'languages', 'pascal-preparse.ts');
+  const src = fs.readFileSync(file, 'utf8');
+  const names = [...src.matchAll(/^(?:export )?function (\w+)/gm)].map((m) => m[1]);
+  const js = ts.transpileModule(src, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const mod = { exports: {} as Record<string, unknown> };
+  new Function('module', 'exports', `${js}\nmodule.exports.__all = { ${names.join(', ')} };`)(mod, mod.exports);
+  const all = mod.exports.__all as Record<string, (...args: any[]) => any>;
+  expect(Object.keys(all).length, 'the functions of pascal-preparse.ts').toBeGreaterThan(30);
+  return all;
 }
 
 /** One call the route made: which entry point, and the text it handed over. */
@@ -245,10 +280,10 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
 
     it('the contract lists the languages whose hook the kernel applies', () => {
       const info = getKernel()!.contractInfo();
-      expect(info.preParse).toEqual(['csharp', 'typescript', 'tsx', 'kotlin']);
-      for (const language of ['csharp', 'typescript', 'tsx', 'kotlin']) expect(kernelAppliesPreParse(language), language).toBe(true);
+      expect(info.preParse).toEqual(['csharp', 'typescript', 'tsx', 'kotlin', 'pascal']);
+      for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'pascal']) expect(kernelAppliesPreParse(language), language).toBe(true);
       // JavaScript (the next hook), ArkTS (TypeScript's hook, under its own id), C (a hook not ported) and a language with none.
-      for (const language of ['javascript', 'jsx', 'arkts', 'c', 'cpp', 'php', 'pascal', 'java']) {
+      for (const language of ['javascript', 'jsx', 'arkts', 'c', 'cpp', 'php', 'java']) {
         expect(kernelAppliesPreParse(language), language).toBe(false);
       }
     });
@@ -438,6 +473,47 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
         expect(() => kernel.extractFileAsWritten!('src/a.x', 'let a = 1;\n', language, BUDGET_MS), language).toThrow(/applies no pre-parse hook/);
         expect(() => kernel.debugPreParse!(language, 'src/a.x', 'let a = 1;\n'), language).toThrow(/applies no pre-parse hook/);
       }
+    });
+
+    it('pascal: the source as written to the kernel; an older contract hoists with the text as written; a form is a document', async () => {
+      await loadGrammarsForLanguages(['pascal']);
+      const text = 'unit U;\ninterface\nprocedure P(const [ref] A: Integer);\nimplementation\nprocedure P(const [ref] A: Integer);\nbegin\n  for var I in L do Q(I);\nend;\nend.\n';
+      expect(hook('pascal', 'src/U.pas', text), 'the hook changes the text').not.toBe(text);
+      const direct = kernelCalls(() => tryKernelExtract('src/U.pas', text, 'pascal'));
+      expect(direct.calls).toEqual([{ fn: 'extractFileAsWritten', language: 'pascal', content: text }]);
+      // Signatures read the text as written (signatureAsWritten): the blanked attribute shows.
+      expect(direct.value!.nodes.filter((n) => n.name === 'P').map((n) => n.signature)).toContain('(const [ref] A: Integer)');
+      expectSame('pascal', direct.value!, reference('src/U.pas', text, 'pascal'));
+      const raw = kernelCalls(() => tryKernelExtractRaw('src/U.pas', text, 'pascal'));
+      expect(raw.calls).toEqual([{ fn: 'extractFileAsWritten', language: 'pascal', content: text }]);
+      expectSame('pascal raw', decodeExtractBuffers(raw.value!.buffers as KernelBuffers, 'src/U.pas', 'pascal'), reference('src/U.pas', text, 'pascal'));
+      // An older contract: the hoist, the text as written the fifth argument.
+      withOlderContract(() => {
+        expect(kernelAppliesPreParse('pascal')).toBe(false);
+        const kernel = getKernel() as KernelModule;
+        const own = kernel.extractFile;
+        const seen: Array<[string, string | undefined]> = [];
+        kernel.extractFile = ((...args: Parameters<KernelModule['extractFile']>) => {
+          seen.push([args[1], args[4]]);
+          return own.apply(kernel, args);
+        }) as KernelModule['extractFile'];
+        try {
+          expectSame('pascal hoisted', tryKernelExtract('src/U2.pas', text, 'pascal')!, reference('src/U2.pas', text, 'pascal'));
+        } finally {
+          kernel.extractFile = own;
+        }
+        expect(seen).toEqual([[hook('pascal', 'src/U2.pas', text), text]]);
+      });
+      // The kill switch: no kernel call.
+      process.env.CODEGRAPH_KERNEL = '0';
+      expect(kernelAppliesPreParse('pascal')).toBe(false);
+      expect(kernelCalls(() => tryKernelExtract('src/U3.pas', text, 'pascal')).calls).toEqual([]);
+      delete process.env.CODEGRAPH_KERNEL;
+      // A Delphi form is a document read as written by its reader, never given the hook.
+      const form = fixture('torture.dfm');
+      const routed = kernelCalls(() => tryKernelExtract('src/Main.dfm', form, 'pascal'));
+      expect(routed.calls.map((c) => c.fn)).toEqual(['extractDocument']);
+      expect(routed.calls[0]!.content === form, 'the form as written').toBe(true);
     });
   });
 
@@ -838,6 +914,225 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
           sameBuffers(label, hoisted, applied);
         }
       }
+    });
+
+    it('pascal: buffers are equal, the hoisted call given the text as written for its signatures', async () => {
+      await loadGrammarsForLanguages(['pascal']);
+      const kernel = getKernel() as KernelModule;
+      for (const name of PASCAL_FIXTURES) {
+        const text = fixture(name);
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          const label = `${name}, ${variant}`;
+          const pre = hook('pascal', `src/${name}`, t);
+          let hoisted: KernelBuffers | string;
+          let applied: KernelBuffers | string;
+          try {
+            hoisted = kernel.extractFile(`src/${name}`, pre, 'pascal', BUDGET_MS, pre !== t ? t : undefined);
+          } catch (err) {
+            hoisted = String((err as Error).message);
+          }
+          try {
+            applied = kernel.extractFileAsWritten!(`src/${name}`, t, 'pascal', BUDGET_MS);
+          } catch (err) {
+            applied = String((err as Error).message);
+          }
+          if (typeof hoisted === 'string' || typeof applied === 'string') {
+            expect(applied, `${label}: the same deferral`).toBe(hoisted);
+            continue;
+          }
+          sameBuffers(label, hoisted, applied);
+        }
+      }
+    });
+  });
+
+  // --- 5. Pascal ------------------------------------------------------------------
+
+  describe('5. Pascal', () => {
+    beforeAll(async () => {
+      await loadGrammarsForLanguages(['pascal']);
+    });
+
+    const ref = pascalReference();
+    const MAY_NEED_FIXES = /\{\$|\[|\bfor\s+var\b|\bproperty\b|\brecord\b|\braise\b|\bgoto\b/i;
+    const isAscii = (t: string): boolean => /^[\x00-\x7f]*$/.test(t);
+
+    /** The hook, its first test on units and bytes, the groups, and the whole result. */
+    function assertPascal(text: string, label: string, filePath = 'src/A.pas'): void {
+      assertHookParity('pascal', filePath, text, label);
+      expect(step('pre_parse_pascal', text), `${label}: preParsePascal`).toBe(preParsePascal(text));
+      const mnf = MAY_NEED_FIXES.test(text);
+      expect(step('may_need_fixes', text), `${label}: MAY_NEED_FIXES`).toBe(mnf);
+      expect(step('may_need_fixes_bytes', text), `${label}: MAY_NEED_FIXES on bytes`).toBe(mnf);
+      expect(step('may_change', text, `pascal\n${filePath}`), `${label}: the cheap test is the first test`).toBe(mnf);
+      expect(step('conditional_groups', text), `${label}: conditionalGroups`).toEqual(ref.conditionalGroups(text));
+      assertRouteParity(filePath, text, 'pascal', isAscii(text));
+    }
+
+    /** Each function alone at every position of `text` (where it starts a call), against the reference's. */
+    function assertEachFunction(text: string, label: string): void {
+      const n = text.length;
+      const at = (re: RegExp): number[] => [...text.matchAll(re)].map((m) => m.index!);
+      for (let i = 0; i <= n; i++) {
+        const l = `${label} at ${i}`;
+        expect(step('comment_or_string_end', text, `${i}`), `${l}: commentOrStringEnd`).toBe(ref.commentOrStringEnd(text, i));
+        expect(step('token_end_before', text, `${i}`), `${l}: tokenEndBefore`).toBe(ref.tokenEndBefore(text, i));
+        expect(step('word_start_before', text, `${i}`), `${l}: wordStartBefore`).toBe(ref.wordStartBefore(text, i));
+        expect(step('semicolon_end', text, `${i},500`), `${l}: semicolonEnd`).toBe(ref.semicolonEnd(text, i, 500));
+        expect(step('semicolon_end', text, `${i},3`), `${l}: semicolonEnd, 3`).toBe(ref.semicolonEnd(text, i, 3));
+        expect(step('routine_name_end', text, `${i}`), `${l}: routineNameEnd`).toBe(ref.routineNameEnd(text, i));
+        expect(step('class_before', text, `${i}`), `${l}: classBefore`).toBe(ref.classBefore(text, i));
+        expect(step('record_end', text, `${i}`), `${l}: recordEnd`).toBe(ref.recordEnd(text, i));
+        expect(step('anonymous_record_decl_start', text, `${i}`), `${l}: anonymousRecordDeclStart`).toBe(ref.anonymousRecordDeclStart(text, i));
+        expect(step('holds_body', text, `${i},${n}`), `${l}: holdsBody`).toBe(ref.holdsBody(text, i, n));
+        expect(step('holds_block', text, `${i},${n}`), `${l}: holdsBlock`).toBe(ref.holdsBlock(text, i, n));
+        for (const bare of [0, 1]) {
+          expect(step('statements_shape', text, `${i},${n},${bare}`), `${l}: statementsShape`).toBe(ref.statementsShape(text, i, n, bare === 1));
+        }
+      }
+      for (const i of at(/\[/g)) expect(step('attribute_end', text, `${i}`), `${label}: attributeEnd at ${i}`).toBe(ref.attributeEnd(text, i));
+      for (const i of at(/\{\$/g)) expect(step('conditional_kind', text, `${i}`), `${label}: conditionalKind at ${i}`).toBe(ref.conditionalKind(text, i));
+      for (const i of at(/\(/g)) {
+        const ranges: number[] = [];
+        const next = ref.scanParameterList(text, i, ranges);
+        expect(step('scan_parameter_list', text, `${i}`), `${label}: scanParameterList at ${i}`).toEqual({ next, ranges, words: [] });
+      }
+      for (const i of at(/for/gi)) {
+        const ranges: number[] = [];
+        const next = ref.scanForInVariable(text, i + 3, ranges);
+        expect(step('scan_for_in_variable', text, `${i + 3}`), `${label}: scanForInVariable at ${i + 3}`).toEqual({ next, ranges, words: [] });
+      }
+      for (const i of at(/property/gi)) {
+        const ranges: number[] = [];
+        const next = ref.scanPropertyOverride(text, i, i + 8, ranges);
+        expect(step('scan_property_override', text, `${i},${i + 8}`), `${label}: scanPropertyOverride at ${i}`).toEqual({ next, ranges, words: [] });
+      }
+      for (const i of at(/record/gi)) {
+        const ranges: number[] = [];
+        const words: unknown[] = [];
+        const next = ref.scanAnonymousRecord(text, i, i + 6, ranges, words);
+        expect(step('scan_anonymous_record', text, `${i},${i + 6}`), `${label}: scanAnonymousRecord at ${i}`).toEqual({ next, ranges, words });
+      }
+      for (const g of ref.conditionalGroups(text) as Array<{ bounds: number[] }>) {
+        for (let b = 1; b < g.bounds.length - 1; b += 2) {
+          const [from, to] = [g.bounds[b]!, g.bounds[b + 1]!];
+          expect(step('holds_body', text, `${from},${to}`), `${label}: holdsBody ${from}`).toBe(ref.holdsBody(text, from, to));
+          expect(step('statements_shape', text, `${from},${to},1`), `${label}: statementsShape ${from}`).toBe(ref.statementsShape(text, from, to, true));
+          expect(step('statements_shape', text, `${from},${to},0`), `${label}: statementsShape ${from}`).toBe(ref.statementsShape(text, from, to, false));
+        }
+      }
+    }
+
+    const SHAPES: Array<[string, string]> = [
+      // A parameter attribute, before and after a modifier, with arguments, strings and comments.
+      ['parameter attributes', "procedure P(const [ref] A: Integer; [ref] const B: T; [X('a;b', [1])] C: T; var [Y] D; [Z{c}] E);\n"],
+      ['an attribute that is no attribute', "procedure P([A(]) B: T; [A;] C; [A) D; [ E: T);\nprocedure Q(\n  [A('x'\n  ] B: T);\n"],
+      ['a routine name before its parameters', 'procedure TFoo<T>.Bar<U>([A] X: T);\nfunction Get<T: class, constructor>([A] X: T): T;\nprocedure P<T;([A] X: T);\nprocedure TFoo.\n  Bar([A] X);\n'],
+      ['class operator and a call named Operator', 'class operator Add(const [ref] A, B: T): T;\nOperator([1, 2]);\noperator Sub([A] X: T): T;\n'],
+      ['for var ... in', 'for var lItem in AList do X;\nfor var H: THandle in Hs do Y;\nfor var I: TPair<string, TList<Integer>> in P do Z;\nfor var I := 0 to 3 do;\nfor var J: Integer := 0 to 3 do;\nfor var K: T do;\nfor var (*c*) L {d} in M do;\nfor var M: array[0..1] of T in N do;\n'],
+      ['property overrides', 'property OwnsObjects;\nproperty Cursor default crIBeam;\nclass property Color stored IsColorStored;\nCLASS  PROPERTY X;\nproperty Items[I: Integer]: T;\nproperty X: Integer;\nproperty 1;\nproperty X default (a; b);\nproperty\n'],
+      ['conditionals after a routine header', 'procedure KeyUp(var Key: Word); {$IFDEF LINUX} var Code: Byte; {$ENDIF}\nbegin end;\nfunction Get: Integer; overload; {$IFDEF HASINLINE}inline;{$ENDIF}\nfunction F: T; {$IFDEF A} begin end; {$ELSE} begin X; end; {$ENDIF}\nprocedure Q; message WM_X; {$IFDEF B} {$IFDEF C} var a: b; {$ENDIF} {$ENDIF}\nprocedure R; {$IFDEF D} procedure Inner; begin end; {$ELSE} begin end; {$ENDIF}\nprocedure S; {$IFDEF E} procedure Fwd; forward; begin end; {$ELSE} begin end; {$ENDIF}\n'],
+      ['duplicate begins', 'procedure P;\n{$IFDEF FOLDING}\nvar I: Integer;\nbegin\n  I := 0;\n{$ELSE}\nbegin\n{$ENDIF}\n  X;\nend;\n'],
+      ['a case or a try for the same end', 'procedure P;\nbegin\n{$IFDEF X86} case R of 1: ; else {$ELSE} if V = nil then begin {$ENDIF}\n  X;\nend;\n{$IFDEF FT} try {$ELSE} begin {$ENDIF} Y; end;\nend;\n'],
+      ['an assembler body beside a Pascal one', 'procedure Fast(V: Pointer);\n{$IFDEF WIN32_ASM}\nasm\n  mov eax, 1\n{$ELSE}\nbegin\n  V := nil;\n{$ENDIF}\nend;\n'],
+      ['nested conditionals at a body start', 'procedure P;\n{$IFNDEF WIN32_ASM} {$IFNDEF CPUX64} begin x; {$ELSE} begin {$ENDIF} {$ELSE} asm nop {$ENDIF}\nend;\nprocedure Q; {$IFDEF A} asm nop {$ELSE} {$IFDEF B} asm nop {$ELSE} begin {$ENDIF} {$ENDIF} end;\n'],
+      ['anonymous records', 'type T = class\n  AlgData: record case Integer of 1: (A: Integer); end;\n  Stack: array[1..32] of record First, Last: LongInt; end;\n  P: packed record X: Integer end\nend;\nconst C: record A: Integer end = (A: 1);\ntype TT = array[0..1] of packed record A: B end;\ntype N = record A: Integer; end;\nvar R: record; X: record procedure P; end;\nF(G: record A: B end);\n'],
+      ['records whose fields hold routine types', 'var\n  E: record OnIdle: procedure of object; Get: reference to function: Integer; Args: array of const; end;\n  F: record P: procedure(A: Integer); end;\n'],
+      ['re-raises', 'try X; except Log; raise; end;\nif A then raise else B;\ncase X of 1: raise end;\nraise E;\nraise\n;\nraise {c} until\n'],
+      ['labels that end a block', 'quit: end;\nL1 : until X;\n@z: end;\nX := Y: end;\nA:= end;\nLbl:\n  finally\n'],
+      ['alternative statements after a case label', 'case Op of\n  1: {$IFDEF U} begin A; end; {$ELSE} while B do Inc(N); {$ENDIF}\n  2: {$IFDEF U} Exit {$ELSE} List.Clear; {$ENDIF}\nend;\n'],
+      ['alternative statements ending in each way a statement can', "case X of\n  1: {$IFDEF U} A := P^ {$ELSE} B := Q^ {$ENDIF}\n  2: {$IFDEF V} F(1) {$ELSE} G[2] {$ENDIF};\n  3: {$IFDEF W} S := 'a' {$ELSE} N := 0 {$ENDIF}\nend;\nif A then {$IFDEF X} X and {$ELSE} Y {$ENDIF} else B;\nwhile C do {$IFDEF Y} repeat D until E {$ELSE} F {$ENDIF};\n"],
+      ['for var with a word that ends the type', 'for var I: T downto X in L do;\nfor var J: T to K in L do;\nfor var K: T begin in L do;\nfor var M: TList<T> do in L;\n'],
+      ['alternative statements after then, else and do', 'if C then {$IFDEF X} A := 1 {$ELSE} A := 2 {$ENDIF} else B;\nwhile D do {$IFDEF Y} F(1) {$ELSE} G(2); {$ENDIF}\nif E then {$IFDEF Z} if F then {$ELSE} begin {$ENDIF} H;\n'],
+      ['directives in strings and comments', "S := '{$IFDEF X}'; { {$ELSE} } (*$IFDEF Y*) // {$ENDIF}\nprocedure P; {$IFDEF A} var a: b; {$ENDIF}\n"],
+      ['keywords in every case and escaped', 'PROCEDURE P([A] X); Property X; RECORD; FOR VAR I IN L DO; RAISE; &begin: end; &property X;\n'],
+      ['the Kelvin sign and a dotted I in keywords', 'var R: PACKED record A: Integer end;\nprocedure Q; iochecK; {$IFDEF Y} var a: b; {$ENDIF}\nprocedure R; İnline; {$IFDEF Z} var c: d; {$ENDIF}\n{$İFDEF X} {$ENDIF}\n'],
+      ['characters outside the BMP beside each fix', "procedure P(const [ref😀] A😀: T; [X('😀')] B: T);\nfor var I😀: T😀 in L do;\nproperty 😀X default 😀;\n😀raise; q😀: end;\nvar R: record A😀: Integer end;\n"],
+      ['an unterminated comment, string and directive', "procedure P([A('x] B);\n{$IFDEF X\nprocedure Q; (* open\n"],
+      ['the end of the text right after a keyword', 'for var'],
+      ['the end of the text after property', 'class property'],
+      ['the end of the text after record', 'X: packed record'],
+      ['the end of the text in a directive', 'procedure P; {$IF'],
+      ['only a bracket', '['],
+      ['nothing to fix', 'unit U;\ninterface\nimplementation\nprocedure P;\nbegin\n  Q(1);\nend;\nend.\n'],
+      ['empty', ''],
+    ];
+
+    for (const [name, text] of SHAPES) {
+      it(`${name}: the hook's text, each of its functions and the whole result`, () => {
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          assertPascal(t, `${name}, ${variant}`, `src/${variant.replace(/\W/g, '')}/A.pas`);
+        }
+        assertEachFunction(text, name);
+      });
+    }
+
+    for (const name of PASCAL_FIXTURES) {
+      it(`fixture ${name}`, () => {
+        const text = fixture(name);
+        for (const [variant, make] of VARIANTS) assertPascal(make(text), `${name}, ${variant}`, `src/${variant.replace(/\W/g, '')}/${name}`);
+      });
+    }
+
+    it('the shapes fixture changes under the hook, and its signatures read the text as written', () => {
+      const text = fixture('preparse-pascal.pas');
+      expect(preParsePascal(text)).not.toBe(text);
+      const r = tryKernelExtract('src/preparse-pascal.pas', text, 'pascal')!;
+      expect(r.nodes.find((n) => n.name === 'Attr')?.signature).toBe("(const [ref] AValue: Integer; [Desc('a;b')] Owner: TObject; [Weak] const Tail: string = 'x')");
+      expectSame('shapes', r, reference('src/preparse-pascal.pas', text, 'pascal'));
+    });
+
+    it('each limit, a text just under it and one just over (edges from the reference)', () => {
+      const LIMITS: Array<[string, (n: number) => string, number]> = [
+        ['MAX_ATTRIBUTE_LENGTH', (n) => `procedure P([A('${'x'.repeat(n)}')] B: T);`, 1993],
+        ['MAX_LOOP_TYPE_LENGTH', (n) => `for var I: T${'x'.repeat(n)} in L do`, 495],
+        ['MAX_OVERRIDE_LENGTH', (n) => `property X default ${'y'.repeat(n)};`, 491],
+        ['MAX_HEADER_PART_LENGTH (the header)', (n) => `procedure P(A: T) ${'x'.repeat(n)}; {$IFDEF X} var a: b; {$ENDIF}`, 498],
+        ['MAX_HEADER_PART_LENGTH (a hint)', (n) => `procedure P; inline ${'h'.repeat(n)}; {$IFDEF X} var a: b; {$ENDIF}`, 492],
+        ['MAX_RECORD_LENGTH', (n) => `F: record ${'A: B; '.repeat(n)}end;`, 3333],
+      ];
+      for (const [name, make, under] of LIMITS) {
+        const [a, b] = [make(under), make(under + 1)];
+        expect(preParsePascal(a), `${name}: under the limit the reference rewrites`).not.toBe(a);
+        expect(preParsePascal(b), `${name}: over the limit it does not`).toBe(b);
+        assertPascal(a, `${name} under`);
+        assertPascal(b, `${name} over`);
+      }
+    });
+
+    it('applyEdits alone: overlapping, nested, equal, empty and out-of-order ranges, and words', () => {
+      const text = 'abc\r\ndefgh😀ij kl';
+      const cases: Array<[number[], Array<[number, number, string]>]> = [
+        [[], [[2, 6, 'XY']]],
+        [[2, 6], [[2, 6, 'XY']]],
+        [[5, 7, 1, 3, 2, 6, 4, 4, 8, 9, 8, 8], []],
+        [[1, 4], [[3, 6, 'QQ'], [7, 8, 'LONG']]],
+        [[0, 3, 0, 3, 0, 2], [[0, 3, 'end'], [0, 3, ';']]],
+        [[8, 40], [[12, 13, 'x']]],
+        [[10, 11], []],
+        [[0, text.length], []],
+      ];
+      for (const [ranges, words] of cases) {
+        const arg = [ranges.join(','), ...words.map(([a, b, w]) => `${a},${b},${w}`)].join('\n');
+        const want = ranges.length === 0 && words.length === 0 ? text : ref.applyEdits(text, ranges, words);
+        expect(step('apply_edits', text, arg), arg).toBe(want);
+      }
+    });
+
+    it('a word compares after JavaScript\'s toLowerCase(): the Kelvin sign is k, a dotted I is no i', () => {
+      // Computed, not remembered: the units from U+0080 up whose lowercase holds an ASCII unit.
+      const lowerAscii: string[] = [];
+      for (let u = 0x80; u <= 0xffff; u++) {
+        if ([...String.fromCharCode(u).toLowerCase()].some((c) => c.charCodeAt(0) < 0x80)) lowerAscii.push(u.toString(16));
+      }
+      expect(lowerAscii).toEqual(['130', '212a']);
+      for (const t of ['var R: PACKED record A: B end;', 'procedure Q; iochecK; {$IFDEF Y} var a: b; {$ENDIF}', 'FOR VAR I IN L', 'Raise;']) {
+        expect(preParsePascal(t), t).not.toBe(t);
+        assertPascal(t, t);
+      }
+      for (const t of ['procedure R; İnline; {$IFDEF Z} var c: d; {$ENDIF}', 'var R: İ record A: B end;']) assertPascal(t, t);
     });
   });
 });

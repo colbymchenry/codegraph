@@ -52,10 +52,11 @@
  *
  * Pre-parse hooks (docs/design/kernel-preparse.md): a language's `preParse`
  * rewrites a file's text just before the grammar parses it. For a language
- * the loaded binary lists in `contractInfo().preParse` (C#, TypeScript,
- * TSX and Kotlin), the route hands `extractFileAsWritten` the text as written and the
- * kernel applies the hook itself, reading a re-export's statement from the
- * text as written where TypeScript's hook says so. For every other language,
+ * the loaded binary lists in `contractInfo().preParse` (C#, TypeScript, TSX,
+ * Kotlin and Pascal), the route hands `extractFileAsWritten` the text as written
+ * and the kernel applies the hook itself, reading a re-export's statement from
+ * the text as written where TypeScript's hook says so, and Pascal's signatures
+ * from the text as written where its hook changed it. For every other language,
  * and with a binary that lists none, the route applies the hook here and
  * hands `extractFile` the text it wrote (the hoist, preParsedSource), as
  * before. A document's parts get their language's hook inside the kernel,
@@ -352,7 +353,10 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // Pascal parse measured 1.35-2x the wasm one (Windows, 2026-12-01), so
   // there the parse alone can cost more than the reference's: what each
   // platform measured is in docs/design/kernel-error-trees.md.
-  // Signatures read the source as written: the route point passes it when
+  // Signatures read the source as written: a binary that applies Pascal's
+  // preParse itself (contractInfo().preParse) is handed the source as written
+  // and reads them from it where its own hook changed the file; for an older
+  // binary the route hoists the hook and passes the source as written when
   // preParse changed the file (signatureSourceFor). A `.dfm`/`.fmx` form never
   // reaches the walker: it is a document of kind `dfm` (documentKindOf), read
   // by the kernel's form reader where the binary has one and by DfmExtractor
@@ -591,7 +595,9 @@ function hoistedSource(filePath: string, source: string, language: Language, doc
  * The source as written, for the kernel to read signatures from, when the
  * language's signatures read it (`signatureAsWritten`: Pascal, whose preParse
  * blanks parameter attributes a signature still shows) and preParse changed
- * the file. Undefined otherwise, which leaves the kernel call as it was.
+ * the file. Undefined otherwise, which leaves the kernel call as it was. Only
+ * for a hoisted call: a binary that applies the language's hook itself has the
+ * source as written as its input (`extractFileAsWritten`).
  */
 function signatureSourceFor(source: string, pre: string, language: Language): string | undefined {
   return pre !== source && EXTRACTORS[language]?.signatureAsWritten === true ? source : undefined;

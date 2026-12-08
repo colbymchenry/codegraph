@@ -19,6 +19,7 @@
 
 pub mod csharp;
 pub mod kotlin;
+pub mod pascal;
 pub mod typescript;
 
 use crate::jstext::{is_space, starts_with_ascii};
@@ -26,7 +27,7 @@ use crate::jstext::{is_space, starts_with_ascii};
 /// The language ids whose `preParse` this binary applies itself
 /// (`contract_info().pre_parse`). `tsx` is TypeScript's extractor
 /// (`languages/index.ts`), and its hook TypeScript's.
-pub const PRE_PARSE: [&str; 4] = ["csharp", "typescript", "tsx", "kotlin"];
+pub const PRE_PARSE: [&str; 5] = ["csharp", "typescript", "tsx", "kotlin", "pascal"];
 
 /// What the grammar is to parse for a file of `language` at `file_path`
 /// whose text as written is `text`.
@@ -56,6 +57,8 @@ pub fn apply(language: &str, file_path: &str, text: &str) -> Result<Prepared, St
         "typescript" | "tsx" => typescript::pre_parse(file_path, text),
         // Kotlin reads nothing from the text as written.
         "kotlin" => return Ok(Prepared { text: kotlin::prepare(text)?, re_exports_as_written: false }),
+        // Pascal's hook reads an ASCII text on its bytes and writes its text itself.
+        "pascal" => return pascal::pre_parse(text).map(|text| Prepared { text, re_exports_as_written: false }),
         _ => return Err(format!("the kernel applies no pre-parse hook for {language}")),
     };
     let Some(units) = units else {
@@ -78,6 +81,7 @@ pub fn may_change(language: &str, file_path: &str, text: &str) -> bool {
         "csharp" => csharp::may_change(text),
         "typescript" | "tsx" => typescript::may_change(file_path, text),
         "kotlin" => kotlin::may_change(text),
+        "pascal" => pascal::may_change(text),
         _ => false,
     }
 }
@@ -212,6 +216,10 @@ pub fn units_of(text: &str) -> Vec<u16> {
 /// JSON string, a test's answer as `true` / `false`.
 pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
     let units = units_of(text);
+    // Pascal's functions, by their names (`pre_parse_pascal`, `may_need_fixes`, …).
+    if let Some(out) = pascal::debug_step(name, &units, arg) {
+        return out;
+    }
     let text_out = |out: Option<Vec<u16>>| -> Result<String, String> {
         let s = match out {
             Some(u) => units_to_string(&u)?,
