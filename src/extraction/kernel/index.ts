@@ -107,6 +107,18 @@
  * route hoists (`extractFile`, which writes none), every file with a binary
  * that lists none, and a document (whose parts read their own) read them
  * here as before, from the source as written.
+ *
+ * C++ methods a file's own macros define (`appendCppMacroMethods`,
+ * cpp-macro-methods.ts): for a language the binary lists in
+ * `contractInfo().cppMacroMethods` (C++), a whole file handed to
+ * `extractFileAsWritten` comes back with them after its walker's rows when
+ * the caller asks (its seventh argument): extractFromSource asks for a C++
+ * file through tryKernelExtract, and the parse worker's fast path through
+ * tryKernelExtractRaw, which then keeps every C++ file. extractFromSource
+ * runs the TypeScript pass on any other result (kernelMintedCppMacroMethods
+ * says which): a deferred file, a timed-out one, a binary that lists none.
+ * An Objective-C++ file's C++ part is never asked for them, as the reference
+ * never runs the pass on it.
  */
 
 import * as path from 'path';
@@ -121,6 +133,7 @@ import {
   kernelReadsDocument,
   kernelAppliesPreParse,
   kernelWritesCommonJsRequires,
+  kernelMintsCppMacroMethods,
   type KernelBuffers,
   type KernelModule,
 } from './loader';
@@ -134,6 +147,7 @@ import {
 
 export { getKernel, kernelSupports, kernelReadsDocument, kernelAppliesPreParse, resetKernelForTests } from './loader';
 export { kernelWritesCommonJsRequires } from './loader';
+export { kernelMintsCppMacroMethods } from './loader';
 export { decodeExtractBuffers } from './decode';
 
 /**
@@ -774,7 +788,8 @@ export function kernelRoutes(language: Language): boolean {
  * any other file by its language, from the source as written where the
  * kernel applies the language's hook itself (`pre` undefined,
  * `extractFileAsWritten`) and from the hoist's output otherwise
- * (`extractFile`).
+ * (`extractFile`). `mintMacroMethods`: ask `extractFileAsWritten` for the
+ * methods the file's own macros define (macroMethodsMintedByKernel).
  */
 function kernelExtract(
   kernel: KernelModule,
@@ -783,7 +798,8 @@ function kernelExtract(
   pre: string | undefined,
   language: Language,
   budgetMs: number,
-  documentKind?: string
+  documentKind?: string,
+  mintMacroMethods = false
 ): KernelBuffers {
   const kind = documentKind ?? documentRoute(filePath, language);
   if (kind !== undefined) return kernel.extractDocument!(filePath, pre ?? source, kind, language, budgetMs);
@@ -797,7 +813,8 @@ function kernelExtract(
       language,
       budgetMs,
       resolveParseTimeoutMs(process.env.CODEGRAPH_PARSE_TIMEOUT_MS),
-      kernelWritesCommonJsRequires(language)
+      kernelWritesCommonJsRequires(language),
+      mintMacroMethods
     );
   }
   return kernel.extractFile(filePath, pre, language, budgetMs, signatureSourceFor(source, pre, language));
@@ -829,6 +846,32 @@ function ranPast(message: string, pre: string | undefined, budgetMs: number): nu
  */
 function requiresWrittenByKernel(pre: string | undefined, language: Language): boolean {
   return pre === undefined && kernelWritesCommonJsRequires(language);
+}
+
+/**
+ * Whether the kernel's buffers will hold the methods the file's own macros
+ * define: the caller asked, the route handed the kernel the source as written
+ * (`pre` undefined, so `extractFileAsWritten`), and the binary mints them for
+ * the language. When not, extractFromSource runs the TypeScript pass.
+ */
+function macroMethodsMintedByKernel(asked: boolean, pre: string | undefined, language: Language): boolean {
+  return asked && pre === undefined && kernelMintsCppMacroMethods(language);
+}
+
+/**
+ * The results whose macro-defined methods the kernel minted
+ * (kernelMintedCppMacroMethods): kept beside the result, so its shape is the
+ * reference's.
+ */
+const mintedByKernel = new WeakSet<ExtractionResult>();
+
+/**
+ * Whether the kernel minted the methods the file's own macros define into
+ * `result` (tryKernelExtract asked, and the binary mints them): the caller
+ * then runs no TypeScript pass on it.
+ */
+export function kernelMintedCppMacroMethods(result: ExtractionResult): boolean {
+  return mintedByKernel.has(result);
 }
 
 /** Warned-once registry so a broken language logs a single line, not one per file. */
@@ -928,6 +971,10 @@ export interface KernelRawResult {
  * written in the kernel, and takes this path). A document (a Svelte component, a Delphi form) takes it as a
  * language does: the store worker decodes its rows with the file's language,
  * as tryKernelExtract does, and nothing is read beside its tables.
+ * A C++ file asks the kernel for the methods its own macros define, which a
+ * binary that mints them (`contractInfo().cppMacroMethods`) writes after its
+ * walker's rows; the parse worker takes this path for a C++ file that may
+ * define one only with such a binary.
  */
 export function tryKernelExtractRaw(
   filePath: string,
@@ -952,8 +999,12 @@ export function tryKernelExtractRaw(
   // For the text as written when the kernel applies the hook, which moves it
   // to the text the hook wrote where that is longer (ranPast).
   const budgetMs = indexParseBudgetMs((pre ?? source).length);
+  // A whole file (this result stands for extractFromSource's): its
+  // macro-defined methods are asked for (the parse worker keeps a C++ file
+  // on this path only when the binary mints them).
+  const mint = macroMethodsMintedByKernel(language === 'cpp', pre, language);
   try {
-    const buffers = kernelExtract(kernel, filePath, source, pre, language, budgetMs, documentKind);
+    const buffers = kernelExtract(kernel, filePath, source, pre, language, budgetMs, documentKind, mint);
     const meta = buffers.meta;
     if (meta.readUInt8(LAYOUT_META.version) !== LAYOUT_ABI) {
       throw new Error(`kernel buffer ABI ${meta.readUInt8(0)} != expected ${LAYOUT_ABI}`);
@@ -1042,7 +1093,10 @@ export function tryKernelExtract(
   // A document kind the caller names (the CFML branch of extractFromSource,
   // whose `.cfs` document has its own part's language: see the header). Read
   // as that kind when it routes; without one, the language decides.
-  documentKind?: string
+  documentKind?: string,
+  // Ask for the methods the file's own macros define (extractFromSource, for
+  // a whole C++ file); kernelMintedCppMacroMethods says whether they came.
+  mintCppMacroMethods = false
 ): ExtractionResult | null {
   if (documentKind !== undefined ? !namedDocumentRoutes(documentKind) : !kernelRoutes(language) || unreadDocument(filePath, language)) return null;
   const kind = documentKind ?? documentKindOf(filePath, language);
@@ -1061,8 +1115,9 @@ export function tryKernelExtract(
   // For the text as written when the kernel applies the hook, which moves it
   // to the text the hook wrote where that is longer (ranPast).
   const budgetMs = indexParseBudgetMs((pre ?? source).length);
+  const mint = macroMethodsMintedByKernel(mintCppMacroMethods, pre, language);
   try {
-    const buffers = kernelExtract(kernel, filePath, source, pre, language, budgetMs, documentKind);
+    const buffers = kernelExtract(kernel, filePath, source, pre, language, budgetMs, documentKind, mint);
     if (pre !== undefined && storesStandIn(source, pre, language, buffers.arena)) {
       deferSlot = { filePath, source, language, kind, pre };
       return null;
@@ -1073,6 +1128,7 @@ export function tryKernelExtract(
     // Read beside the tables, as TreeSitterExtractor does (a CommonJS
     // `require`), unless the kernel wrote them after its walker's rows.
     if (!requiresWrittenByKernel(pre, language)) pushAll(result.unresolvedReferences, commonJsRequireRefs(filePath, source, language));
+    if (mint) mintedByKernel.add(result);
     result.durationMs = Date.now() - t0;
     return result;
   } catch (err) {

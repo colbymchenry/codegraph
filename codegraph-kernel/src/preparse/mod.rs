@@ -20,6 +20,7 @@
 pub mod c;
 pub mod ccpp;
 pub mod cpp;
+pub mod cpp_macro_methods;
 pub mod csharp;
 pub mod kotlin;
 pub mod pascal;
@@ -413,6 +414,8 @@ pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
         objc_step if objc::STEPS.contains(&objc_step) => objc::debug_step(objc_step, text, arg),
         // Objective-C++'s split (`languages/objcpp.ts`), function by function.
         objcpp_step if objcpp::STEPS.contains(&objcpp_step) => objcpp::debug_step(objcpp_step, text, arg),
+        // The C++ macro-method pass's functions (no hook: what runs after a C++ file's walk).
+        pass_step if cpp_macro_methods::STEPS.contains(&pass_step) => cpp_macro_methods::debug_step(pass_step, text, arg),
         other => Err(format!("no pre-parse step {other}")),
     }
 }

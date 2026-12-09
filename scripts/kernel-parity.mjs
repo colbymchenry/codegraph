@@ -127,6 +127,14 @@
  * call's buffers end with those references and the hoisted call's do not, so
  * the hoisted buffers are compared with the reference's references appended
  * as the kernel appends them (`withRequireRows`).
+ * The methods a C++ file's own macros define (`appendCppMacroMethods`), for a
+ * binary that mints them itself (`contractInfo().cppMacroMethods`): the pass
+ * alone (`debugPreParseStep('cpp_macro_methods')`) against the reference's
+ * `cppMacroMethods` (a copy of `dist/extraction/languages/cpp-macro-methods.js`
+ * that exports it), on the nodes of the hoisted call's result, full objects
+ * in order, and its first test on the bytes and on the units; and the applied
+ * call asked for them against the hoisted call's buffers with the reference's
+ * methods appended as the kernel appends them (`withMacroMethodRows`).
  *
  * Every sweep also reports: files compared whose tree (the reference's) has an
  * error, files deferred by reason (the kernel's text after `defer:`), parse
@@ -724,6 +732,8 @@ function hookStat(lang) {
       buffersEqual: 0, buffersDiffer: 0, sameError: 0, errorDiffers: 0, asWritten: 0, restoreDiffers: 0,
       standInRead: 0, standInDiffers: 0, handOff: 0, standInCut: 0,
       requireTexts: 0, requireFiles: 0, requireRefs: 0, requireDiffs: 0, requireCheapDiffs: 0,
+      macroTexts: 0, macroCandidates: 0, macroFiles: 0, macroMinted: 0, macroDiffs: 0, macroCheapDiffs: 0,
+      macroBuffersEqual: 0, macroBuffersDiffer: 0,
     }));
   }
   return s;
@@ -1175,6 +1185,125 @@ function withRequireRows(b, rel, lang, source, ref) {
   meta.writeUInt32LE(off, 16);
   return { ...b, meta, refs: Buffer.concat([b.refs, ...rows]), arena: Buffer.concat([b.arena, ...names]) };
 }
+/**
+ * The C++ macro-method pass as the reference defines it, its module-local
+ * functions exported too: dist's cpp-macro-methods.js run a second time with
+ * one line appended.
+ */
+let macroReferenceLoaded = null;
+function macroReference() {
+  if (macroReferenceLoaded) return macroReferenceLoaded;
+  const file = dist('extraction/languages/cpp-macro-methods.js');
+  const code = `${fs.readFileSync(file, 'utf8')}\nexports.__internals = { mayDefineCppMacroMethods, cppMacroMethods };\n`;
+  const mod = { exports: {} };
+  new Function('exports', 'require', 'module', '__filename', '__dirname', code)(mod.exports, createRequire(file), mod, file, path.dirname(file));
+  macroReferenceLoaded = mod.exports.__internals;
+  return macroReferenceLoaded;
+}
+const { NODE_KINDS } = await import(pathToFileURL(dist('types.js')).href);
+/**
+ * The hoisted call's buffers with the reference's macro-defined methods
+ * appended as `extractFileAsWritten` appends them when asked: a node row per
+ * method after the walker's (the strings at the arena's end: id, name,
+ * qualified name, signature, return type), then per method its `contains`
+ * edge from the file node's row and from its owner's row, after the walker's
+ * edges.
+ */
+function withMacroMethodRows(b, rel, source) {
+  const R = macroReference();
+  if (!R.mayDefineCppMacroMethods(source)) return b;
+  const decoded = kernel.decodeExtractBuffers(b, rel, 'cpp');
+  const minted = R.cppMacroMethods(rel, source, (t) => EXTRACTORS.cpp.preParse(t, rel), decoded.nodes);
+  if (minted.nodes.length === 0) return b;
+  const NONE = 0xffffffff;
+  const rowOf = new Map();
+  decoded.nodes.forEach((n, i) => { if (!rowOf.has(n.id)) rowOf.set(n.id, i); });
+  const strings = [];
+  let off = b.arena.length;
+  const put = (text) => {
+    const bytes = Buffer.from(text, 'utf8');
+    strings.push(bytes);
+    const at = off;
+    off += bytes.length;
+    return [at, bytes.length];
+  };
+  const nodeRows = minted.nodes.map((n, k) => {
+    rowOf.set(n.id, decoded.nodes.length + k);
+    const row = Buffer.alloc(96);
+    row.writeUInt8(NODE_KINDS.indexOf('method'), 0);
+    row.writeUInt32LE(n.startLine, 4);
+    row.writeUInt32LE(n.endLine, 8);
+    row.writeUInt32LE(n.startColumn, 12);
+    row.writeUInt32LE(n.endColumn, 16);
+    const slot = (at, ref) => { row.writeUInt32LE(ref[0], at); row.writeUInt32LE(ref[1], at + 4); };
+    const none = (at) => slot(at, [NONE, 0]);
+    slot(36, put(n.id));
+    slot(20, put(n.name));
+    slot(28, put(n.qualifiedName));
+    none(44); // docstring
+    slot(52, put(n.signature));
+    none(60); // decorators
+    none(68); // typeParameters
+    if (n.returnType !== undefined) slot(76, put(n.returnType));
+    else none(76);
+    none(84); // extraJson
+    return row;
+  });
+  const edgeRows = minted.edges.map((e) => {
+    const row = Buffer.alloc(44);
+    row.writeUInt32LE(rowOf.get(e.source), 0);
+    row.writeUInt32LE(rowOf.get(e.target), 4);
+    row.writeUInt8(EDGE_KINDS.indexOf('contains'), 8);
+    row.writeUInt32LE(NONE, 12); // line
+    row.writeUInt32LE(NONE, 16); // column
+    for (const at of [20, 28, 36]) row.writeUInt32LE(NONE, at); // metadata, sourceIdStr, targetIdStr
+    return row;
+  });
+  const meta = Buffer.from(b.meta);
+  meta.writeUInt32LE(meta.readUInt32LE(4) + nodeRows.length, 4);
+  meta.writeUInt32LE(meta.readUInt32LE(8) + edgeRows.length, 8);
+  meta.writeUInt32LE(off, 16);
+  return {
+    ...b,
+    meta,
+    nodes: Buffer.concat([b.nodes, ...nodeRows]),
+    edges: Buffer.concat([b.edges, ...edgeRows]),
+    arena: Buffer.concat([b.arena, ...strings]),
+  };
+}
+/** The pass alone and its first test, on the nodes of the hoisted call's result (`decoded`). */
+function compareMacroMethods(rel, source, label, s, decoded) {
+  const k = kernel.getKernel();
+  const R = macroReference();
+  s.macroTexts++;
+  const may = R.mayDefineCppMacroMethods(source);
+  if (JSON.parse(k.debugPreParseStep('may_define_cpp_macro_methods_bytes', source, '')) !== may ||
+      JSON.parse(k.debugPreParseStep('may_define_cpp_macro_methods', source, '')) !== may) {
+    s.macroCheapDiffs++;
+    report('hook:macro-methods-first-test-differs:cpp', label);
+  }
+  if (!may) return;
+  s.macroCandidates++;
+  const nodes = decoded?.nodes ?? [];
+  if (nodes.some((n) => /\u0000/.test(n.id + n.kind + n.name))) return;
+  const want = R.cppMacroMethods(rel, source, (t) => EXTRACTORS.cpp.preParse(t, rel), nodes);
+  if (want.nodes.length > 0) {
+    s.macroFiles++;
+    s.macroMinted += want.nodes.length;
+  }
+  const arg = [rel, ...nodes.flatMap((n) => [n.id, n.kind, n.name])].join('\u0000');
+  let got;
+  try {
+    got = JSON.stringify(JSON.parse(k.debugPreParseStep('cpp_macro_methods', source, arg)));
+  } catch (err) {
+    got = `error ${err?.message ?? err}`;
+  }
+  const expected = JSON.stringify({ nodes: want.nodes.map(({ updatedAt: _u, ...n }) => n), edges: want.edges });
+  if (got !== expected) {
+    s.macroDiffs++;
+    report('hook:macro-methods-differ:cpp', `${label}: reference ${expected.slice(0, 300)} kernel ${got.slice(0, 300)}`);
+  }
+}
 function sameKernelBuffers(a, b) {
   const meta = (m) => Buffer.concat([m.subarray(0, 28), m.subarray(36)]);
   return meta(a.meta).equals(meta(b.meta)) && ['nodes', 'edges', 'refs', 'arena'].every((t) => a[t].equals(b[t]));
@@ -1322,6 +1451,7 @@ function compareHook(lang, rel, source, label) {
       report(`hook:commonjs-first-test-differs:${lang}`, label);
     }
   }
+  const mints = lang === 'cpp' && kernel.kernelMintsCppMacroMethods?.(lang) === true;
   // The hoisted call against the applied one.
   const run = (f) => {
     try {
@@ -1335,6 +1465,23 @@ function compareHook(lang, rel, source, label) {
   let hoisted = run(() => k.extractFile(rel, ref, lang, HOOK_BUDGET_MS, asWritten));
   // Asked for the CommonJS references, as the route asks (withRequireRows appends them to the hoisted call's).
   const applied = run(() => k.extractFileAsWritten(rel, source, lang, HOOK_BUDGET_MS, undefined, kernel.kernelWritesCommonJsRequires(lang)));
+  // C++: the macro-defined methods alone, on the hoisted call's nodes; and the
+  // applied call asked for them, against the hoisted buffers with the
+  // reference's appended (withMacroMethodRows).
+  if (mints) {
+    compareMacroMethods(rel, source, label, s, typeof hoisted === 'string' ? null : kernel.decodeExtractBuffers(hoisted, rel, lang));
+    const asked = run(() => k.extractFileAsWritten(rel, source, lang, HOOK_BUDGET_MS, undefined, false, true));
+    if (typeof hoisted !== 'string' && typeof asked !== 'string') {
+      if (sameKernelBuffers(withMacroMethodRows(hoisted, rel, source), asked)) s.macroBuffersEqual++;
+      else {
+        s.macroBuffersDiffer++;
+        report('hook:macro-methods-buffers-differ:cpp', label);
+      }
+    } else if (typeof asked !== typeof hoisted || (typeof asked === 'string' && asked !== hoisted)) {
+      s.macroBuffersDiffer++;
+      report('hook:macro-methods-error-differs:cpp', `${label}: hoisted ${String(hoisted).slice(0, 200)} asked ${String(asked).slice(0, 200)}`);
+    }
+  }
   if (typeof hoisted === 'string' || typeof applied === 'string') {
     if (hoisted === applied) s.sameError++;
     else {
@@ -1500,10 +1647,13 @@ for (const { file, lang: fileLang, root } of files) {
     }
   } else {
     lastKernelError = null;
-    kres = kernel.tryKernelExtract(rel, source, lang);
+    // A C++ file asks the kernel for the methods its own macros define, as
+    // extractFromSource does (`contractInfo().cppMacroMethods`).
+    kres = kernel.tryKernelExtract(rel, source, lang, undefined, lang === 'cpp');
     // extractFromSource's own post-step for C++ (the methods a file's macros
-    // define), which follows the kernel there as it follows the wasm walker.
-    if (kres && lang === 'cpp') {
+    // define), which follows the kernel there as it follows the wasm walker,
+    // where the kernel did not mint them itself.
+    if (kres && lang === 'cpp' && !kernel.kernelMintedCppMacroMethods?.(kres)) {
       const preParse = EXTRACTORS.cpp?.preParse;
       appendCppMacroMethods(kres, rel, source, (text) => (preParse ? preParse(text, rel) : text));
     }
@@ -1608,7 +1758,13 @@ if (hooks) {
       console.log(`commonjs ${lang}: ${s.requireTexts} texts, ${s.requireFiles} with references (${s.requireRefs} references), ` +
         `${s.requireDiffs} differences, ${s.requireCheapDiffs} first-test differences`);
     }
+    if (s.macroTexts > 0) {
+      console.log(`macro methods ${lang}: ${s.macroTexts} texts, ${s.macroCandidates} pass the first test, ${s.macroFiles} mint ` +
+        `(${s.macroMinted} methods), ${s.macroDiffs} differences, ${s.macroCheapDiffs} first-test differences; asked = hoisted + reference: ` +
+        `buffers equal ${s.macroBuffersEqual}, differ ${s.macroBuffersDiffer}`);
+    }
     if (s.diffs + s.cheapMissed + s.buffersDiffer + s.errorDiffers + s.standInDiffers + s.requireDiffs + s.requireCheapDiffs > 0) worst = 1;
+    if (s.macroDiffs + s.macroCheapDiffs + s.macroBuffersDiffer > 0) worst = 1;
     for (const [name, x] of s.steps ?? []) {
       console.log(`    step ${name}: ${x.texts} texts, ${x.changed} changed, ${x.diffs} differences${x.deferred ? `, ${x.deferred} not well-formed (deferred alike)` : ''}${x.illFormedInput ? `, ${x.illFormedInput} inputs with half a pair not compared` : ''}`);
       if (x.diffs > 0) worst = 1;

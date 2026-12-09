@@ -43,6 +43,7 @@ import { MyBatisExtractor } from './mybatis-extractor';
 import { CfmlExtractor } from './cfml-extractor';
 import { extractObjcpp } from './objcpp-extractor';
 import { tryKernelExtract, takeDeferredPreParse } from './kernel';
+import { kernelMintedCppMacroMethods } from './kernel';
 import { indexParseBudgetMs, parseTimeoutMessage, parseWithinBudget } from './parse-budget';
 import { commonJsRequireRefs } from './commonjs-requires';
 import { frameworks } from './lazy-frameworks';
@@ -11003,8 +11004,15 @@ class ParseTimeoutError extends Error {
  * language and null when not routed or available or on a kernel error, and
  * by the wasm TreeSitterExtractor otherwise, the fallback either way.
  */
-function extractWithGrammar(filePath: string, source: string, language: Language): ExtractionResult {
-  const kernelResult = tryKernelExtract(filePath, source, language);
+function extractWithGrammar(
+  filePath: string,
+  source: string,
+  language: Language,
+  // A whole C++ file (extractFromSource): the kernel is asked for the methods
+  // its own macros define, never for an Objective-C++ file's C++ part.
+  mintCppMacroMethods = false
+): ExtractionResult {
+  const kernelResult = tryKernelExtract(filePath, source, language, undefined, mintCppMacroMethods);
   if (kernelResult) return kernelResult;
   // A kernel-deferred file already paid the (offset-preserving) preParse
   // at the route point — reuse those bytes instead of blanking again.
@@ -11115,10 +11123,11 @@ export function extractFromSource(
         ? tryKernelExtract(filePath, source, 'objc', 'objcpp') ??
           extractObjcpp(filePath, source, (text, language) => extractWithGrammar(filePath, text, language))
         : null;
-    result = objcpp ?? extractWithGrammar(filePath, source, detectedLanguage);
+    result = objcpp ?? extractWithGrammar(filePath, source, detectedLanguage, detectedLanguage === 'cpp');
     // C++ methods the file's own macros define, read from the original source
-    // after either extractor so both mint them (cpp-macro-methods.ts).
-    if (detectedLanguage === 'cpp') {
+    // after either extractor so both mint them (cpp-macro-methods.ts): by the
+    // kernel itself where it says so (kernelMintedCppMacroMethods).
+    if (detectedLanguage === 'cpp' && !kernelMintedCppMacroMethods(result)) {
       const preParse = EXTRACTORS.cpp?.preParse;
       appendCppMacroMethods(result, filePath, source, (text) => (preParse ? preParse(text, filePath) : text));
     }
