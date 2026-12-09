@@ -782,7 +782,8 @@ function pythonLineBindings(lines: string[], index: number, statements: boolean[
   if (statements[index]) for (let j = index + 1; j < lines.length && !statements[j]; j++) line += '\n' + lines[j];
   const out: PythonBinding[] = [];
   // An import statement can name `name` on a continuation line: `from x import (\n    name,\n)`.
-  const imported = statements[index] && line.includes('import') ? line.match(/^\s*(?:from\s+([\w.]+)\s+)?import\s+([\s\S]*)$/) : null;
+  // Cython's `cimport` binds as `import` does (#1819); a `.py` file never spells it.
+  const imported = statements[index] && line.includes('import') ? line.match(/^\s*(?:from\s+([\w.]+)\s+)?c?import\s+([\s\S]*)$/) : null;
   if (imported) {
     const names = imported[2]!;
     // `from x import *` can bind any name.
@@ -1233,7 +1234,7 @@ function pythonDeclaresGlobal(statement: string, name: string): boolean {
  * doesn't bind it, undefined for any other statement.
  */
 function pythonImportBinds(statement: string, name: string): Exclude<PythonReceiverBinding, string> | null | undefined {
-  const plain = /^import\s+([\s\S]+)$/.exec(statement);
+  const plain = /^c?import\s+([\s\S]+)$/.exec(statement);
   if (plain) {
     for (const part of plain[1]!.replace(/[()]/g, ' ').split(',')) {
       const m = /^([\w.]+)(?:\s+as\s+(\w+))?$/.exec(part.trim());
@@ -1243,7 +1244,7 @@ function pythonImportBinds(statement: string, name: string): Exclude<PythonRecei
     }
     return null;
   }
-  const from = /^from\s+(\.*[\w.]*)\s+import\s+([\s\S]+)$/.exec(statement);
+  const from = /^from\s+(\.*[\w.]*)\s+c?import\s+([\s\S]+)$/.exec(statement);
   if (!from) return undefined;
   for (const part of from[2]!.replace(/[()]/g, ' ').split(',')) {
     const m = /^(\w+)(?:\s+as\s+(\w+))?$/.exec(part.trim());
@@ -5851,7 +5852,8 @@ function pythonFromImports(filePath: string, context: ResolutionContext): Map<st
   if (hit) return hit;
   const names = new Map<string, string>();
   const text = context.readFile(filePath) ?? '';
-  for (const m of text.matchAll(/^\s*from\s+([\w.]+)\s+import\s+(\([^)]*\)|[^\n#]+)/gm)) {
+  // `cimport` too: Cython's from-cimport binds names as a from-import does (#1819).
+  for (const m of text.matchAll(/^\s*from\s+([\w.]+)\s+c?import\s+(\([^)]*\)|[^\n#]+)/gm)) {
     const module = m[1]!;
     for (const item of m[2]!.replace(/[()]/g, '').split(',')) {
       const bound = /(\w+)\s*$/.exec(item.trim())?.[1];
@@ -31836,7 +31838,7 @@ export function isPythonFromImportModule(ref: UnresolvedRef, context: Resolution
   }
   const name = text.trimStart();
   return name.length < text.length && name.startsWith(ref.referenceName) &&
-    /^\s+import\b/.test(name.slice(ref.referenceName.length));
+    /^\s+c?import\b/.test(name.slice(ref.referenceName.length));
 }
 
 /**
@@ -31858,7 +31860,7 @@ export function isPythonImportStatementModule(ref: UnresolvedRef, context: Resol
     before = lines![above]!.replace(/\\\s*$/, ' ') + before;
   }
   // The statement starts the line, or follows `;` or a compound statement's `:`.
-  return /(?:^|[;:])\s*import\s+(?:[\w.]+(?:\s+as\s+\w+)?\s*,\s*)*$/.test(before);
+  return /(?:^|[;:])\s*c?import\s+(?:[\w.]+(?:\s+as\s+\w+)?\s*,\s*)*$/.test(before);
 }
 
 /**

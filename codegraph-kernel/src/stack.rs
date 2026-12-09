@@ -353,7 +353,7 @@ mod tests {
             ("deep.cpp", |s| crate::ccpp::extract("deep.cpp", s, "cpp"), nested_parens("int f() { return ", "; }\n")),
             ("deep.rs", |s| crate::rustlang::extract("deep.rs", s), nested_parens("fn f() -> i32 { ", " }\n")),
             ("deep.ts", |s| crate::tsjs::extract("deep.ts", s, "typescript"), nested_parens("function f() { return ", "; }\n")),
-            ("deep.py", |s| crate::python::extract("deep.py", s), nested_parens("def f():\n    return ", "\n")),
+            ("deep.py", |s| crate::python::extract("deep.py", s, None), nested_parens("def f():\n    return ", "\n")),
         ];
         for (name, extract, src) in cases {
             let r = on_small_stack(move || run_guarded(src.len(), || extract(&src)));
@@ -410,7 +410,7 @@ mod tests {
     fn quadratic_chains() -> Vec<(&'static str, Extract, String)> {
         const KB100: usize = 100_000;
         vec![
-            ("python f()()…", |s| crate::python::extract("x.py", s), chain("def g():\n    return f", "()", "\n", KB100)),
+            ("python f()()…", |s| crate::python::extract("x.py", s, None), chain("def g():\n    return f", "()", "\n", KB100)),
             ("lua f()()…", |s| crate::lua::extract("x.lua", s, "lua"), chain("function g()\n  return f", "()", "\nend\n", KB100)),
             ("lua a:b():b()…", |s| crate::lua::extract("x.lua", s, "lua"), chain("function g()\n  return a", ":b()", "\nend\n", KB100)),
             ("java a.b().b()…", |s| crate::java::extract("X.java", s), chain("class X { void m() { a", ".b()", "; } }\n", KB100)),
@@ -422,7 +422,7 @@ mod tests {
     /// Small files of the same languages, and their arenas with no budget.
     fn normal_files() -> Vec<(&'static str, Extract, &'static str)> {
         vec![
-            ("python", |s| crate::python::extract("ok.py", s), "def f(a):\n    return g(a).h()\n"),
+            ("python", |s| crate::python::extract("ok.py", s, None), "def f(a):\n    return g(a).h()\n"),
             ("lua", |s| crate::lua::extract("ok.lua", s, "lua"), "function f(a)\n  return g(a):h()\nend\n"),
             ("java", |s| crate::java::extract("Ok.java", s), "class Ok { int f(int a) { return g(a).h(); } }\n"),
             ("typescript", |s| crate::tsjs::extract("ok.ts", s, "typescript"), "export function f(a: number) { return g(a).h(); }\n"),
@@ -492,7 +492,7 @@ mod tests {
         let (python, _, deep_chain) = quadratic_chains().into_iter().next().unwrap();
         let deep = format!("void foo(void) {{\n{}{}\n}}\n", "{".repeat(DEPTH), "}".repeat(DEPTH));
         on_worker_stack(move || {
-            let r = run_guarded(deep_chain.len(), || crate::python::extract("x.py", &deep_chain));
+            let r = run_guarded(deep_chain.len(), || crate::python::extract("x.py", &deep_chain, None));
             assert!(r.err().is_some_and(|e| e.starts_with(ARENA_DEFER)), "{python}: must defer");
             assert!(!exhausted(), "the threshold must not outlive the run");
             assert_eq!(arena_limit(), ARENA_BUDGET_CAP, "the budget must not outlive the run");
@@ -501,7 +501,7 @@ mod tests {
                 assert!(ok.is_ok(), "{name}: the latch leaked into the next run: {:?}", ok.err());
                 assert!(!arena_budget_passed(), "{name}: the latch must be clear");
             }
-            assert!(crate::python::extract("ok.py", "def f():\n    return g()\n").is_ok());
+            assert!(crate::python::extract("ok.py", "def f():\n    return g()\n", None).is_ok());
             let r = run_guarded(deep.len(), || crate::ccpp::extract("deep.c", &deep, "c"));
             assert!(r.err().is_some_and(|e| e.starts_with(NESTING_DEFER)), "deep nesting must still defer as nesting");
         });

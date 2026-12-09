@@ -287,9 +287,10 @@ pub fn cfnptr_strip_c(text: String) -> String {
 }
 
 /// `source_as_written`: the file's text before the language's preParse, passed
-/// only when preParse changed it. Only the Pascal walker reads it (its
-/// signatures read the source as written, `signatureAsWritten`); with it
-/// absent every language extracts exactly as before.
+/// only when preParse changed it. The Pascal and Python walkers read it (their
+/// signatures read the source as written, `signatureAsWritten`; Python's
+/// preParse rewrites only Cython files); with it absent every language
+/// extracts exactly as before.
 #[napi]
 pub fn extract_file(
     file_path: String,
@@ -312,7 +313,7 @@ pub fn extract_file(
     // A document (a template format) is read by `extract_document`, not here.
     let out = guarded(parse_budget_ms, content.len(), || match language.as_str() {
         "java" => java::extract(&file_path, &content),
-        "python" => python::extract(&file_path, &content),
+        "python" => python::extract(&file_path, &content, source_as_written.as_deref()),
         "go" => go::extract(&file_path, &content),
         "c" | "cpp" => ccpp::extract(&file_path, &content, &language),
         "rust" => rustlang::extract(&file_path, &content),

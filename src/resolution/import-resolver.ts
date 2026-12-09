@@ -614,7 +614,7 @@ interface PythonModuleIndex {
   files: Set<string>;
   /** Directories holding an `__init__.py` — regular packages. */
   packageDirs: Set<string>;
-  /** Every directory that holds a `.py` file at any depth — namespace candidates. */
+  /** Every directory that holds a `.py` (or Cython) file at any depth — namespace candidates. */
   dirs: Set<string>;
   projectRoots: Set<string>;
   /** Local roots, each with the directory whose importers it may answer. */
@@ -628,7 +628,12 @@ interface PythonModuleIndex {
 }
 
 const pythonModuleIndexes = new WeakMap<ResolutionContext, PythonModuleIndex>();
-const PYTHON_MODULE_FILE = /\.py$/;
+/**
+ * A Python module's file: `.py`, or a Cython module's implementation (`.pyx`)
+ * or declarations (`.pxd`), which `cimport` reads (#1819). A `.pxi` is text a
+ * `.pyx` includes, never a module of its own.
+ */
+const PYTHON_MODULE_FILE = /\.(?:py|pyx|pxd)$/;
 const PYTHON_MODULE_LEVEL_KINDS = new Set<string>(['function', 'class', 'variable', 'constant']);
 /**
  * Directory names that, by near-universal convention, hold code that is not
@@ -1080,12 +1085,24 @@ let lastIniTables: { content: string; tables: Array<[string, string]> } | null =
 /**
  * The module file at `base` (dir-relative path), in Python's own order: a
  * regular package `base/__init__.py` beats a module `base.py`; a bare
- * directory (a namespace portion) has no file of its own.
+ * directory (a namespace portion) has no file of its own. A Cython module
+ * (#1819): its implementation `base.pyx` beats a `base.py` beside it, as the
+ * extension it builds comes first in Python's search, and its declarations
+ * `base.pxd` are the module only when there is neither (a `.pxd` alone, with
+ * inline functions, fused types and enums, is what a `cimport` reads).
  */
 function pythonModuleAt(base: string, index: PythonModuleIndex): string | null {
   const init = joinRel(base, '__init__.py');
   if (index.files.has(init)) return init;
-  return index.files.has(`${base}.py`) ? `${base}.py` : null;
+  for (const ext of ['.pyx', '.py', '.pxd']) {
+    if (index.files.has(`${base}${ext}`)) return `${base}${ext}`;
+  }
+  return null;
+}
+
+/** Whether `base` (dir-relative, no extension) is a plain module file, which no dotted path goes below. */
+function isPythonModuleFile(base: string, index: PythonModuleIndex): boolean {
+  return index.files.has(`${base}.py`) || index.files.has(`${base}.pyx`) || index.files.has(`${base}.pxd`);
 }
 
 /**
@@ -1101,7 +1118,7 @@ function pythonModuleUnder(root: string, relPath: string, index: PythonModuleInd
   for (let i = 0; i < parts.length - 1; i++) {
     base = joinRel(base, parts[i]!);
     if (index.files.has(joinRel(base, '__init__.py'))) continue;
-    if (index.files.has(`${base}.py`) || !index.dirs.has(base)) return null;
+    if (isPythonModuleFile(base, index) || !index.dirs.has(base)) return null;
   }
   return pythonModuleAt(joinRel(root, relPath), index);
 }
@@ -1285,7 +1302,7 @@ export function pythonReopenScope(
   const roots = [...index.projectRoots, ...index.localRoots.keys()];
   const moduleNames = (file: string): string[] => {
     const out: string[] = [];
-    const mod = file.replace(/(?:^|\/)__init__\.py$/, '').replace(/\.py$/, '');
+    const mod = file.replace(/(?:^|\/)__init__\.py$/, '').replace(PYTHON_MODULE_FILE, '');
     for (const root of roots) {
       if (root && !mod.startsWith(`${root}/`)) continue;
       const rel = root ? mod.slice(root.length + 1) : mod;
@@ -1335,7 +1352,7 @@ export function pythonScriptModuleScope(
   for (const raw of editedFiles) {
     const file = raw.replace(/\\/g, '/');
     if (!PYTHON_MODULE_FILE.test(file)) continue;
-    const mod = file.replace(/(?:^|\/)__init__\.py$/, '').replace(/\.py$/, '');
+    const mod = file.replace(/(?:^|\/)__init__\.py$/, '').replace(PYTHON_MODULE_FILE, '');
     for (let dir = parentDir(mod); dir; dir = parentDir(dir)) {
       const specifier = mod.slice(dir.length + 1).replace(/\//g, '.');
       if (PYTHON_STDLIB_MODULES.has(specifier.split('.')[0]!)) continue;

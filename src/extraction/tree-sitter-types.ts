@@ -84,7 +84,8 @@ export interface LanguageExtractor {
    * Read `getSignature` from the source as the file has it, not from
    * `preParse`'s output, when the preParse blanks syntax a reader of the
    * signature still wants: a Delphi parameter's attribute, `const [ref] AValue`
-   * or `const [MVCFromBody] Person` (#2545). Offsets are the same in both.
+   * or `const [MVCFromBody] Person` (#2545), or a Cython parameter's C type,
+   * `npy_datetimestruct* dts` (#1819). Offsets are the same in both.
    */
   signatureAsWritten?: boolean;
   /**

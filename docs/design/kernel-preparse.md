@@ -22,7 +22,7 @@ everything from the text it wrote, with three exceptions, each a flag of the ext
 
 | Flag | Language | What is read from the text as written |
 |---|---|---|
-| `signatureAsWritten` | Pascal | every signature |
+| `signatureAsWritten` | Pascal; Python, for a Cython file (`.pyx`, `.pxd`, `.pxi`) | every signature |
 | `reExportAsWritten(source)` | TypeScript | a re-export's import node (`importSource`): its statement and its module name, when the hook changed the text and blanks an `export type *` in the text as written |
 | `readAsWritten` + `standInStored(arena)` | JavaScript | every text: the grammar gets the rewritten text, the walker reads the file's own |
 

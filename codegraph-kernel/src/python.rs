@@ -12,6 +12,9 @@
 //! UTF-16 tree, the reference's own (`crate::tree`, policy `All`): the walk
 //! is the same, and the file carries the reference's parse warning when no
 //! symbol survived (docs/design/kernel-error-trees.md has the shapes checked).
+//! A Cython file is Python once the route's preParse hoist has rewritten it
+//! (languages/cython-preparse.ts); its signatures read the text as written
+//! (`signatureAsWritten`), given beside it.
 
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
@@ -20,6 +23,8 @@ use crate::buffers::{
 use crate::docstring::preceding_docstring;
 use crate::ids;
 use crate::textutil as util;
+use crate::written::WrittenIndex;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use crate::tree::{Node, Parser};
 
@@ -145,6 +150,10 @@ struct Cand {
 
 pub struct Walker<'t> {
     src: &'t str,
+    /// The source as written, when preParse changed it (signatures read it).
+    written: Option<&'t str>,
+    /// An index of `written`, made the first time a signature reads it.
+    written_index: OnceCell<WrittenIndex>,
     file_path: &'t str,
     line_starts: util::LineStarts,
     arena: Arena,
@@ -160,7 +169,11 @@ pub struct Walker<'t> {
     value_scopes: Vec<ValueScope<'t>>,
 }
 
-pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
+/// `as_written`: the file's text as written, when the route's preParse hoist
+/// changed it (a Cython file): a function's signature reads it
+/// (`signatureAsWritten`), at the parameters' row and UTF-16 columns, which
+/// the Cython hook keeps.
+pub fn extract(file_path: &str, source: &str, as_written: Option<&str>) -> Result<EmitOut, String> {
     let grammar = crate::langs::grammar_for("python").ok_or("no python grammar")?;
     let t0 = std::time::Instant::now();
     let mut parser = Parser::new();
@@ -171,6 +184,8 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
 
     let mut w = Walker {
         src: source,
+        written: as_written.filter(|s| *s != source),
+        written_index: OnceCell::new(),
         file_path,
         line_starts: util::line_starts(source),
         arena: Arena::default(),
@@ -390,15 +405,31 @@ impl<'t> Walker<'t> {
         "<anonymous>".to_string()
     }
 
-    /// pythonExtractor.getSignature: params + ` -> returnType`.
+    /// pythonExtractor.getSignature: params + ` -> returnType`, read from the
+    /// source as written (`signatureSource`).
     fn signature_of(&self, node: Node) -> Option<String> {
         let params = node.child_by_field_name("parameters")?;
-        let mut sig = self.text(params).to_string();
+        let mut sig = self.written_text(params);
         if let Some(ret) = node.child_by_field_name("return_type") {
             sig.push_str(" -> ");
-            sig.push_str(self.text(ret));
+            sig.push_str(&self.written_text(ret));
         }
         Some(sig)
+    }
+
+    /// `getNodeText(node, this.signatureSource)`: the source as written when
+    /// preParse changed it, read at the node's row and UTF-16 columns.
+    fn written_text(&self, node: Node) -> String {
+        let Some(w) = self.written else {
+            return self.text(node).to_string();
+        };
+        let start = (node.start_position().row, self.col_of(node));
+        let end = (node.end_position().row, util::col16(self.src, &self.line_starts, node.end_position().row, node.end_byte()));
+        let index = self.written_index.get_or_init(|| WrittenIndex::new(w));
+        match (index.byte_at(w, start), index.byte_at(w, end)) {
+            (Some(s), Some(e)) if s <= e => w[s..e].to_string(),
+            _ => self.text(node).to_string(),
+        }
     }
 
     /// pythonExtractor.isAsync: the PREVIOUS SIBLING token is `async`.
