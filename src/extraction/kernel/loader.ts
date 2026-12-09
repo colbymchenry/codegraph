@@ -123,9 +123,19 @@ export interface KernelModule {
    * (a re-export's statement read from the text as written where
    * TypeScript's hook says so). The same five buffers as extractFile; a
    * language the binary applies no hook for is an error. Absent on a binary
-   * built before the hooks.
+   * built before the hooks. `parseBudgetBaseMs`: the base the parse budget
+   * is scaled from (resolveParseTimeoutMs); given, the kernel scales it by
+   * the length of the text the hook wrote, as the reference does (C's hook
+   * can change the length), and a `timeout:` names that budget. A binary
+   * built before C's hook ignores it and uses `parseBudgetMs`.
    */
-  extractFileAsWritten?(filePath: string, content: string, language: string, parseBudgetMs?: number): KernelBuffers;
+  extractFileAsWritten?(
+    filePath: string,
+    content: string,
+    language: string,
+    parseBudgetMs?: number,
+    parseBudgetBaseMs?: number
+  ): KernelBuffers;
   /**
    * A whole document: a file of a template format, by its kind (one of
    * `contractInfo().documents`) and the file's language, the tag the result
@@ -211,6 +221,17 @@ export interface KernelModule {
    * of the text not included), for measuring the hook alone.
    */
   debugPreParseTime?(language: string, filePath: string, text: string, repeat: number): number;
+  /**
+   * Test support: the budget extractFileAsWritten scales from a base for a
+   * text of `contentLength` units, to pin it against resolveParseBudgetMs.
+   */
+  debugScaledParseBudget?(baseMs: number, contentLength: number): number;
+  /**
+   * Test support: the milliseconds one pass of C's hook takes alone (the
+   * least of `repeat` runs), for measuring a pass against its TypeScript
+   * function.
+   */
+  debugPreParseStepTime?(name: string, text: string, arg: string, repeat: number): number;
 }
 
 const debugEnabled = () => process.env.CODEGRAPH_KERNEL_DEBUG === '1';

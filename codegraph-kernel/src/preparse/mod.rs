@@ -17,6 +17,8 @@
 //! scan of its bytes and no conversion. The languages whose hook this binary
 //! applies are [`PRE_PARSE`] (`contractInfo().preParse`).
 
+pub mod c;
+pub mod ccpp;
 pub mod csharp;
 pub mod kotlin;
 pub mod pascal;
@@ -31,7 +33,7 @@ use crate::jstext::{is_space, starts_with_ascii};
 /// The language ids whose `preParse` this binary applies itself
 /// (`contract_info().pre_parse`). `tsx` is TypeScript's extractor
 /// (`languages/index.ts`), and its hook TypeScript's.
-pub const PRE_PARSE: [&str; 9] = ["csharp", "typescript", "tsx", "kotlin", "pascal", "php", "swift", "vbnet", "cobol"];
+pub const PRE_PARSE: [&str; 10] = ["csharp", "typescript", "tsx", "kotlin", "pascal", "php", "swift", "vbnet", "cobol", "c"];
 
 /// What the grammar is to parse for a file of `language` at `file_path`
 /// whose text as written is `text`.
@@ -56,6 +58,11 @@ pub const ILL_FORMED: &str = "defer: preparse-ill-formed: the text a pre-parse h
 /// that language's hook would have written), and the `defer:` of
 /// [`ILL_FORMED`].
 pub fn apply(language: &str, file_path: &str, text: &str) -> Result<Prepared, String> {
+    // C's hook rewrites a text all ASCII as its bytes and writes a string
+    // itself (`c::pre_parse`), which may differ in length from the text.
+    if language == "c" {
+        return c::pre_parse(text).map(|text| Prepared { text, re_exports_as_written: false });
+    }
     let units = match language {
         "csharp" => csharp::pre_parse(text),
         "typescript" | "tsx" => typescript::pre_parse(file_path, text),
@@ -129,6 +136,7 @@ pub fn may_change(language: &str, file_path: &str, text: &str) -> bool {
         "swift" => swift::may_change(text),
         "vbnet" => vbnet::may_change(text),
         "cobol" => cobol::may_change(text),
+        "c" => c::may_change(text),
         _ => false,
     }
 }
@@ -328,6 +336,8 @@ pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
             let (language, path) = arg.split_once('\n').unwrap_or((arg, ""));
             Ok(may_change(language, path, text).to_string())
         }
+        // C's functions, and what C shares with C++ and Objective-C.
+        c_step if c::STEPS.contains(&c_step) => c::debug_step(c_step, text, arg),
         other => Err(format!("no pre-parse step {other}")),
     }
 }
@@ -381,7 +391,7 @@ mod tests {
     #[test]
     fn apply_refuses_a_language_it_has_no_hook_for() {
         assert!(apply("javascript", "a.js", "x").is_err());
-        assert!(apply("c", "a.c", "x").is_err());
+        assert!(apply("cpp", "a.cpp", "x").is_err());
         assert!(apply("typescript", "a.ts", "let a = 1;").unwrap().text.is_none());
         assert!(apply("csharp", "a.cs", "class A {}").unwrap().text.is_none());
         assert_eq!(apply("csharp", "a.cs", "#if X\nclass A {}\n#endif").unwrap().text.as_deref(), Some("     \nclass A {}\n      "));

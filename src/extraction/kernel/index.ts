@@ -63,12 +63,15 @@
  * hands `extractFile` the text it wrote (the hoist, preParsedSource), as
  * before. A document's parts get their language's hook inside the kernel,
  * where it applies it, and defer the document where it does not.
+ * C's hook (`c`, listed too) can change the text's length: the kernel scales
+ * the parse budget from the base this route passes by the length of the text
+ * it wrote, as the reference does, and a timeout names that budget.
  */
 
 import * as path from 'path';
 import type { ExtractionResult, Language } from '../../types';
 import { commonJsRequireRefs } from '../commonjs-requires';
-import { indexParseBudgetMs, parseTimeoutResult } from '../parse-budget';
+import { indexParseBudgetMs, parseTimeoutResult, resolveParseTimeoutMs } from '../parse-budget';
 import { EXTRACTORS } from '../languages';
 import { isGrammarLoaded } from '../grammars';
 import {
@@ -138,6 +141,8 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // (docs/design/kernel-error-trees.md). C reads every such file; C++ every
   // all-ASCII one (its scanner asks the platform about characters), so only
   // a C++ file with a parse error and a character outside ASCII defers.
+  // C's preParse is applied by the kernel itself (2026-12-08,
+  // docs/design/kernel-preparse.md); C++'s rides the hoist.
   'c',
   'cpp',
   // R7b (2026-07-20): parity swept 0-diff on ripgrep/tokio/rust-analyzer
@@ -561,7 +566,7 @@ const POST_PASSES: Partial<Record<Language, KernelPostPass>> = {
 
 /**
  * The preParse hoist (checklist §arch-1): a language with a `preParse` hook
- * that the loaded binary does not apply itself (c/cpp macro blanking, metal
+ * that the loaded binary does not apply itself (cpp macro blanking, metal
  * #1121, cuda #1172, and every hook of a binary built before the hooks) has
  * it applied HERE, before the kernel call, so both arms parse identical bytes.
  * The wasm fallback path is untouched — TreeSitterExtractor applies the same
@@ -712,7 +717,11 @@ function kernelExtract(
 ): KernelBuffers {
   const kind = documentKind ?? documentRoute(filePath, language);
   if (kind !== undefined) return kernel.extractDocument!(filePath, pre ?? source, kind, language, budgetMs);
-  if (pre === undefined) return kernel.extractFileAsWritten!(filePath, source, language, budgetMs);
+  // The kernel scales the budget from its base by the length of the text
+  // the hook wrote, as the reference does (C's hook can change it).
+  if (pre === undefined) {
+    return kernel.extractFileAsWritten!(filePath, source, language, budgetMs, resolveParseTimeoutMs(process.env.CODEGRAPH_PARSE_TIMEOUT_MS));
+  }
   return kernel.extractFile(filePath, pre, language, budgetMs, signatureSourceFor(source, pre, language));
 }
 
@@ -723,8 +732,9 @@ function kernelExtract(
  * the reference gives the text the hook wrote (`indexParseBudgetMs(parsed.length)`
  * in TreeSitterExtractor), which differs where the hook changes the text's
  * length across a step (VB.NET appends a line feed, COBOL shifts a
- * free-format file seven columns): the kernel computes that one and names it
- * in its `timeout:` message ("the parse ran past its {ms}ms budget").
+ * free-format file seven columns, C's can make it shorter or longer): the
+ * kernel scales the base this route passes by that text's length and names
+ * the budget in its `timeout:` message ("the parse ran past its {ms}ms budget").
  */
 function ranPast(message: string, pre: string | undefined, budgetMs: number): number {
   if (pre !== undefined) return budgetMs;

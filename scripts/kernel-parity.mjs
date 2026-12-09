@@ -94,6 +94,13 @@
  * signatures (by line and column) against the applied one, and a difference
  * there is reported as the restore's, not failed: the kernel's is the
  * reference's reading (the extraction sweep compares it).
+ * For C, `rewritesOf` names each function of `preParseCSource` that changed
+ * the text it was given, and `--hook-steps` compares each of them alone:
+ * the kernel's function (`debugPreParseStep`) against the reference's (a copy
+ * of `dist/extraction/languages/c-cpp.js` that exports its module-local
+ * functions too), on the text the composition gives it and on the text
+ * itself, reported per function (texts, texts it changes, differences); and
+ * the hook on bytes (a text all ASCII) against the hook on UTF-16 units.
  *
  * Every sweep also reports: files compared whose tree (the reference's) has an
  * error, files deferred by reason (the kernel's text after `defer:`), parse
@@ -109,6 +116,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -126,6 +134,7 @@ let timeoutS = 3600;
 let scramble = 0;
 let child = false;
 let hooks = false;
+let hookSteps = false;
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--lang') langFilter = new Set(args[++i].split(','));
   else if (args[i] === '--max-samples') maxSamples = Number(args[++i]);
@@ -137,6 +146,7 @@ for (let i = 0; i < args.length; i++) {
   else if (args[i] === '--scramble') scramble = Number(args[++i]);
   else if (args[i] === '--child') child = true;
   else if (args[i] === '--hooks') hooks = true;
+  else if (args[i] === '--hook-steps') hookSteps = true;
   else paths.push(args[i]);
 }
 if (paths.length === 0) {
@@ -693,7 +703,130 @@ function firstDifference(a, b) {
   const around = (t) => JSON.stringify(t.slice(Math.max(0, i - 30), i + 30));
   return `unit ${i} of ${a.length}/${b.length}: reference ${around(a)} kernel ${around(b)}`;
 }
-/** Which of a composed hook's rewrites change `text` (TypeScript's three; C#'s one; COBOL's two; PHP's, Swift's and VB.NET's one). */
+/**
+ * C's hook as the reference defines it, its module-local functions exported
+ * too: dist's c-cpp.js run a second time with one line appended (a memo of
+ * its own).
+ */
+let cReferenceLoaded = null;
+function cReference() {
+  if (cReferenceLoaded) return cReferenceLoaded;
+  const file = dist('extraction/languages/c-cpp.js');
+  const code = `${fs.readFileSync(file, 'utf8')}\nexports.__internals = { maskCppCode, maskCppCommentsAndLiterals, restoreDirectiveLines, looksLikeCudaSource, cStatementLines, preParseCSource };\n`;
+  const mod = { exports: {} };
+  new Function('exports', 'require', 'module', '__filename', '__dirname', code)(mod.exports, createRequire(file), mod, file, path.dirname(file));
+  return (cReferenceLoaded = mod.exports);
+}
+/** The functions of `preParseCSource` in order, by the kernel's step names, with the reference's. */
+function cSteps() {
+  const r = cReference();
+  return [
+    ['rewrite_foundation_enum_macros', (t) => r.rewriteFoundationEnumMacros(t), 'rewriteFoundationEnumMacros'],
+    ['blank_c_cplusplus_guard_bodies', (t) => r.blankCCplusplusGuardBodies(t), 'blankCCplusplusGuardBodies'],
+    ['blank_c_kernel_annotations', (t) => r.blankCKernelAnnotations(t), 'blankCKernelAnnotations'],
+    ['blank_c_designated_macro_args', (t) => r.blankCDesignatedMacroArgs(t), 'blankCDesignatedMacroArgs'],
+    ['blank_c_sandwiched_annotations', (t) => r.blankCSandwichedAnnotations(t), 'blankCSandwichedAnnotations'],
+    ['blank_c_auto_inference', (t) => r.blankCAutoInference(t), 'blankCAutoInference'],
+    ['blank_c_parameterized_annotation_macros', (t) => r.blankCParameterizedAnnotationMacros(t), 'blankCParameterizedAnnotationMacros'],
+    ['blank_c_type_keyword_args', (t) => r.blankCTypeKeywordArgs(t), 'blankCTypeKeywordArgs'],
+    ['blank_c_va_arg_qualified_type_args', (t) => r.blankCVaArgQualifiedTypeArgs(t), 'blankCVaArgQualifiedTypeArgs'],
+    ['blank_c_file_scope_prefixed_decl_macros', (t) => r.blankCFileScopePrefixedDeclMacros(t), 'blankCFileScopePrefixedDeclMacros'],
+    ['rewrite_c_prefixed_decl_macro_initializers', (t) => r.rewriteCPrefixedDeclMacroInitializers(t), 'rewriteCPrefixedDeclMacroInitializers'],
+    ['blank_cpp_annotation_macro_calls', (t) => r.blankCppAnnotationMacroCalls(t, { keepCReturnTypes: true }), 'blankCppAnnotationMacroCalls', 'keep'],
+    ['blank_c_trailing_param_attr_macros', (t) => r.blankCTrailingParamAttrMacros(t), 'blankCTrailingParamAttrMacros'],
+    ['blank_c_statement_macro_calls', (t) => r.blankCStatementMacroCalls(t), 'blankCStatementMacroCalls'],
+    ['blank_lone_macro_lines', (t) => r.blankLoneMacroLines(t), 'blankLoneMacroLines'],
+    ['blank_c_leading_attr_macros', (t) => r.blankCLeadingAttrMacros(t), 'blankCLeadingAttrMacros'],
+  ];
+}
+/**
+ * The input of each function of `preParseCSource` for `text`, by the
+ * reference's own functions: `[step, input, arg, reference function, reference name]`.
+ */
+function cCompositionInputs(text) {
+  const r = cReference();
+  const i = r.__internals;
+  const out = [['mask_cpp_raw_strings', text, '', (t) => r.maskCppRawStrings(t).source, 'maskCppRawStrings']];
+  const raw = r.maskCppRawStrings(text);
+  let t = raw.source;
+  let s0 = null;
+  for (const [name, fn, refName, arg] of cSteps()) {
+    out.push([name, t, arg ?? '', fn, refName]);
+    t = fn(t);
+    if (s0 === null) s0 = t;
+  }
+  out.push(['looks_like_cuda_source', t, '', (x) => i.looksLikeCudaSource(x), 'looksLikeCudaSource']);
+  if (i.looksLikeCudaSource(t)) {
+    out.push(['blank_cuda_constructs', t, '', (x) => r.blankCudaConstructs(x), 'blankCudaConstructs']);
+    t = r.blankCudaConstructs(t);
+  }
+  const restoreFrom = s0;
+  out.push(['restore_directive_lines', s0, t, (x, b) => i.restoreDirectiveLines(x, b), 'restoreDirectiveLines']);
+  t = i.restoreDirectiveLines(restoreFrom, t);
+  out.push(['blank_c_named_variadic_define_dots', t, '', (x) => r.blankCNamedVariadicDefineDots(x), 'blankCNamedVariadicDefineDots']);
+  t = r.blankCNamedVariadicDefineDots(t);
+  out.push(['blank_c_unbalanced_conditional_branches', t, '', (x) => r.blankCUnbalancedConditionalBranches(x), 'blankCUnbalancedConditionalBranches']);
+  t = r.blankCUnbalancedConditionalBranches(t);
+  out.push(['mask_cpp_raw_strings_restore', text, t, (x, b) => r.maskCppRawStrings(x).restore(b), 'maskCppRawStrings.restore']);
+  return out;
+}
+/**
+ * --hook-steps for C: each function alone, the kernel's against the
+ * reference's, on the input the composition gives it and on the text itself
+ * (a function with a second text, the restores, on its own input only); and
+ * the hook on bytes against the hook on units.
+ */
+function compareCSteps(rel, source, label, s) {
+  const k = kernel.getKernel();
+  s.steps ??= new Map();
+  const stat = (name) => {
+    let x = s.steps.get(name);
+    if (!x) s.steps.set(name, (x = { texts: 0, changed: 0, diffs: 0, deferred: 0 }));
+    return x;
+  };
+  for (const [name, input, arg, fn, refName] of cCompositionInputs(source)) {
+    const texts = name === 'restore_directive_lines' || name === 'mask_cpp_raw_strings_restore' || input === source ? [input] : [input, source];
+    for (const t of texts) {
+      const x = stat(refName);
+      // A text with half of a surrogate pair cannot cross N-API as it is (the half becomes
+      // U+FFFD): the composition can write one (the reference's code-point fault) and the kernel
+      // holds it in units inside the hook, but a function alone cannot be handed it.
+      if (!t.isWellFormed() || !arg.isWellFormed()) {
+        x.illFormedInput = (x.illFormedInput ?? 0) + 1;
+        continue;
+      }
+      const want = fn(t, arg);
+      x.texts++;
+      if (typeof want === 'string' && want !== (name === 'restore_directive_lines' || name === 'mask_cpp_raw_strings_restore' ? arg : t)) x.changed++;
+      let mine;
+      try {
+        mine = JSON.parse(k.debugPreParseStep(name, t, arg));
+      } catch (err) {
+        if (typeof want === 'string' && !want.isWellFormed() && String(err?.message ?? err).includes('preparse-ill-formed')) {
+          x.deferred++;
+          continue;
+        }
+        mine = `ERROR ${String(err?.message ?? err)}`;
+      }
+      if (mine !== want) {
+        x.diffs++;
+        report(`hook-step:differs:${refName}`, `${label}: ${typeof want === 'string' && typeof mine === 'string' ? firstDifference(want, mine) : `${want} / ${mine}`}`);
+      }
+    }
+  }
+  const ref = EXTRACTORS.c.preParse(source, rel);
+  if (ref.isWellFormed()) {
+    const x = stat('bytes = units');
+    x.texts++;
+    const bytes = JSON.parse(k.debugPreParseStep('pre_parse_c_source', source, ''));
+    const units = JSON.parse(k.debugPreParseStep('pre_parse_c_source_wide', source, ''));
+    if (bytes !== units || units !== ref) {
+      x.diffs++;
+      report('hook-step:bytes-units-differ', label);
+    }
+  }
+}
+/** Which of a composed hook's rewrites change `text` (TypeScript's three; C#'s one; COBOL's two; PHP's, Swift's and VB.NET's one; C's functions). */
 function rewritesOf(lang, file, text) {
   if (lang === 'csharp') return blankCsharpPreprocessorDirectives(text) !== text ? ['blankCsharpPreprocessorDirectives'] : [];
   if (lang === 'kotlin') {
@@ -713,6 +846,16 @@ function rewritesOf(lang, file, text) {
   if (lang === 'swift') return EXTRACTORS.swift.preParse(text, file) !== text ? ['joinSwiftCompositionContinuations'] : [];
   if (lang === 'vbnet') return EXTRACTORS.vbnet.preParse(text, file) !== text ? ['ensureTrailingNewline'] : [];
   if (lang === 'cobol') return cobolRewritesOf(text, file);
+  if (lang === 'c') {
+    const changed = [];
+    for (const [name, input, arg, fn, refName] of cCompositionInputs(text)) {
+      if (name === 'looks_like_cuda_source' || name === 'mask_cpp_raw_strings_restore') continue;
+      if (name === 'restore_directive_lines') {
+        if (fn(input, arg) !== arg) changed.push(refName);
+      } else if (fn(input, arg) !== input) changed.push(refName);
+    }
+    return changed;
+  }
   const out = [];
   const flowed = tsHooks.blankFlowSyntax(text, file);
   if (flowed !== text) out.push('blankFlowSyntax');
@@ -772,6 +915,7 @@ function compareHook(lang, rel, source, label) {
       report(`hook:cheap-test-missed:${lang}`, label);
     }
   }
+  if (lang === 'c' && hookSteps) compareCSteps(rel, source, label, s);
   let mine;
   try {
     mine = k.debugPreParse(lang, rel, source) ?? source;
@@ -1037,6 +1181,10 @@ if (hooks) {
     console.log(`hoisted = applied ${lang}: buffers equal ${s.buffersEqual}, differ ${s.buffersDiffer}; the same error ${s.sameError}, ` +
       `a different one ${s.errorDiffers}; re-exports read as written ${s.asWritten} (the route's restore differs on ${s.restoreDiffers})`);
     if (s.diffs + s.cheapMissed + s.buffersDiffer + s.errorDiffers > 0) worst = 1;
+    for (const [name, x] of s.steps ?? []) {
+      console.log(`    step ${name}: ${x.texts} texts, ${x.changed} changed, ${x.diffs} differences${x.deferred ? `, ${x.deferred} not well-formed (deferred alike)` : ''}${x.illFormedInput ? `, ${x.illFormedInput} inputs with half a pair not compared` : ''}`);
+      if (x.diffs > 0) worst = 1;
+    }
   }
   console.log(`kernel failures (neither defer: nor timeout:): ${kernelFailures.length}`);
   for (const f of kernelFailures.slice(0, maxSamples)) console.log(`    ${f.length > 400 ? f.slice(0, 400) + '…' : f}`);
