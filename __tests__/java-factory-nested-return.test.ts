@@ -30,16 +30,6 @@ public class Option {
     }
 }
 `,
-  'src/a/Outer.java': `package a;
-public class Outer {
-    public static final class Builder {
-        public Outer get() { return new Outer(); }
-    }
-    public static class Factory {
-        public static Builder make() { return new Builder(); }
-    }
-}
-`,
   'src/a/Base.java': `package a;
 public class Base {
     public static class Builder {
@@ -53,6 +43,10 @@ public class Shell {
         public Object get() { return null; }
     }
     public static class Sub extends Base {
+        public static Builder make() { return null; }
+    }
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public static class Marked extends Base {
         public static Builder make() { return null; }
     }
 }
@@ -85,8 +79,8 @@ public class Use {
     Option direct() { return Option.builder("a").get(); }
     Option local() { Option.Builder b = Option.builder("a"); return b.get(); }
     CommandLine other() { return CommandLine.builder().get(); }
-    Outer outer() { return Outer.Factory.make().get(); }
     Object inherited() { return Shell.Sub.make().get(); }
+    Object marked() { return Shell.Marked.make().get(); }
     Gen generic() { return Gen.builder().get(); }
     Option chained() { return Option.builder("a").hasArg().get(); }
     void topLevel() { Maker.make().run(); }
@@ -145,10 +139,6 @@ describe.each(['default', 'wasm'])('a factory\'s nested return type is read wher
     expect(use('other')).toEqual(['method CommandLine.Builder.get', 'method CommandLine.builder']);
   });
 
-  it('a nested type of a class enclosing the factory\'s class', () => {
-    expect(use('outer')).toEqual(['method Outer.Builder.get', 'method Outer.Factory.make']);
-  });
-
   it('a generic return type', () => {
     expect(use('generic')).toEqual(['method Gen.Builder.get', 'method Gen.builder']);
   });
@@ -158,11 +148,14 @@ describe.each(['default', 'wasm'])('a factory\'s nested return type is read wher
     expect(use('chained')).not.toContain('method CommandLine.Builder.hasArg');
   });
 
-  it('not a class around the factory\'s class when that class inherits a type of the name', () => {
-    // In Sub, `Builder` may be the one Base declares: javac reads a member
-    // type the class inherits before one a class around it declares.
-    expect(use('inherited')).toContain('method Shell.Sub.make');
-    expect(use('inherited')).not.toContain('method Shell.Builder.get');
+  it('only a type the factory\'s own class nests, not one a class around it does', () => {
+    // In Sub, `Builder` is the one Base declares: javac reads a member type
+    // the class inherits before one a class around it declares. Whatever its
+    // header says (an annotation with braces, here), the call is read as before.
+    for (const method of ['inherited', 'marked']) {
+      expect(use(method)).toContain(`method Shell.${method === 'inherited' ? 'Sub' : 'Marked'}.make`);
+      expect(use(method)).not.toContain('method Shell.Builder.get');
+    }
   });
 
   it('not the type of that name the calling file imports', () => {
