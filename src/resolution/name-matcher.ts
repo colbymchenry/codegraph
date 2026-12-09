@@ -23609,7 +23609,46 @@ export function matchDottedCallChain(
     }
     return null;
   }
+  // Java: the factory's return type is a name written in the factory's class,
+  // so a type nested there is the one it means, whatever the calling file
+  // calls `Builder` (#3729).
+  const nested = ref.language === 'java' ? javaFactoryNestedReturnType(factoryClass, factoryMethod, context) : undefined;
+  if (nested) return resolveMethodOnType(nested.qualifiedName, method, ref, context, 0.85, 'instance-method');
   return resolveMethodOnType(ret, method, ref, context, 0.85, 'instance-method', importedFqnOf(ret, ref, context));
+}
+
+/**
+ * The project's Java type that a static factory's declared return type names
+ * where the factory declares it (#3729): `Builder` in `Option` is
+ * `Option.Builder`, a type nested in the factory's class or in a class around
+ * it, nearest first, as javac reads a member type's simple name. Undefined
+ * when a factory's return type isn't a simple name, none of those classes
+ * nests a type of the name, or the factories `<factoryClass>::<factoryMethod>`
+ * names don't all mean the same type: the call is then read as before.
+ */
+function javaFactoryNestedReturnType(factoryClass: string, factoryMethod: string, context: ResolutionContext): Node | undefined {
+  const want = `${factoryClass}::${factoryMethod}`;
+  const factories = context.getNodesByName(factoryMethod).filter((n) =>
+    n.kind === 'method' && n.language === 'java' && !!n.returnType &&
+    (n.qualifiedName === want || n.qualifiedName.endsWith(`::${want}`)));
+  let found: Node | undefined;
+  for (const factory of factories) {
+    const ret = factory.returnType!.trim();
+    if (!/^[A-Z][\w$]*$/.test(ret)) return undefined;
+    const segs = factory.qualifiedName.split('::');
+    let nested: Node | undefined;
+    // Each class around the factory, innermost first; the package ends the walk.
+    for (let end = segs.length - 1; end > 0 && !nested; end--) {
+      if (!/^[A-Z]/.test(segs[end - 1]!)) break;
+      const types = context.getNodesByQualifiedName([...segs.slice(0, end), ret].join('::'))
+        .filter((t) => t.language === 'java' && JAVA_TYPE_KINDS_VISIBLE.has(t.kind) && t.filePath === factory.filePath);
+      if (types.length > 1) return undefined;
+      nested = types[0];
+    }
+    if (!nested || (found && found.id !== nested.id)) return undefined;
+    found = nested;
+  }
+  return found;
 }
 
 /**
