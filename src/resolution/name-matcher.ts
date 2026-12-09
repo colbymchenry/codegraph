@@ -23620,11 +23620,12 @@ export function matchDottedCallChain(
 /**
  * The project's Java type that a static factory's declared return type names
  * where the factory declares it (#3729): `Builder` in `Option` is
- * `Option.Builder`, a type nested in the factory's class or in a class around
- * it, nearest first, as javac reads a member type's simple name. Undefined
- * when a factory's return type isn't a simple name, none of those classes
- * nests a type of the name, or the factories `<factoryClass>::<factoryMethod>`
- * names don't all mean the same type: the call is then read as before.
+ * `Option.Builder`, a type the factory's own class nests. That one hides any
+ * type of the name the class inherits, so the class's supertypes don't matter.
+ * Undefined when a factory's return type isn't a simple name, its class nests
+ * no type of the name (a type around the class, or one it inherits, may be the
+ * one meant), or the factories `<factoryClass>::<factoryMethod>` names don't
+ * all mean the same type: the call is then read as before.
  */
 function javaFactoryNestedReturnType(factoryClass: string, factoryMethod: string, context: ResolutionContext): Node | undefined {
   const want = `${factoryClass}::${factoryMethod}`;
@@ -23635,23 +23636,11 @@ function javaFactoryNestedReturnType(factoryClass: string, factoryMethod: string
   for (const factory of factories) {
     const ret = factory.returnType!.trim();
     if (!/^[A-Z][\w$]*$/.test(ret)) return undefined;
-    const segs = factory.qualifiedName.split('::');
-    let nested: Node | undefined;
-    // Each class around the factory, innermost first; the package ends the walk.
-    for (let end = segs.length - 1; end > 0; end--) {
-      if (!/^[A-Z]/.test(segs[end - 1]!)) break;
-      const javaType = (t: Node): boolean => t.language === 'java' && JAVA_TYPE_KINDS_VISIBLE.has(t.kind) && t.filePath === factory.filePath;
-      const types = context.getNodesByQualifiedName([...segs.slice(0, end), ret].join('::')).filter(javaType);
-      if (types.length > 1) return undefined;
-      nested = types[0];
-      if (nested) break;
-      // A member type the class inherits comes before one a class around it
-      // declares, and its supertypes may declare one of the name: stop here.
-      const owners = context.getNodesByQualifiedName(segs.slice(0, end).join('::')).filter(javaType);
-      if (owners.length !== 1 || javaHeaderSupertypes(owners[0]!, context).length > 0) return undefined;
-    }
-    if (!nested || (found && found.id !== nested.id)) return undefined;
-    found = nested;
+    const owner = factory.qualifiedName.slice(0, factory.qualifiedName.lastIndexOf('::'));
+    const types = context.getNodesByQualifiedName(`${owner}::${ret}`)
+      .filter((t) => t.language === 'java' && JAVA_TYPE_KINDS_VISIBLE.has(t.kind) && t.filePath === factory.filePath);
+    if (types.length !== 1 || (found && found.id !== types[0]!.id)) return undefined;
+    found = types[0];
   }
   return found;
 }
