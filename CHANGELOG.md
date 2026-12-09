@@ -24,6 +24,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Razor views and Blazor components are now read by the native engine, with the same results as before.
 - Svelte, Vue, Astro and Razor files whose TypeScript uses variance annotations (`in` / `out`) or `export type *` are now read by the native engine.
 - The handling of macros and annotations in C files now runs in the native Rust engine, so indexing C projects is faster.
+- The handling of macros and annotations in C++ files, CUDA and Metal included, now runs in the native Rust engine too, so indexing C++ projects is faster.
 - Svelte, Vue and Razor files whose JavaScript uses a reserved word as a JSX name (`<div class="x">`, `<this.props.as />`) are now read by the native engine.
 - Nix files now parse in the native Rust engine, so indexing Nix projects such as nixpkgs and NixOS configurations is faster.
 - Visual Basic .NET now parses in the native Rust engine, so indexing VB.NET projects is faster.

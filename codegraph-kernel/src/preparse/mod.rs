@@ -19,6 +19,7 @@
 
 pub mod c;
 pub mod ccpp;
+pub mod cpp;
 pub mod csharp;
 pub mod kotlin;
 pub mod pascal;
@@ -35,7 +36,7 @@ use crate::jstext::{is_space, starts_with_ascii};
 /// (`contract_info().pre_parse`). `tsx` is TypeScript's extractor
 /// (`languages/index.ts`), and its hook TypeScript's. `jsx` is JavaScript's
 /// extractor, and its hook JavaScript's.
-pub const PRE_PARSE: [&str; 12] = ["csharp", "typescript", "tsx", "kotlin", "pascal", "php", "swift", "vbnet", "cobol", "c", "javascript", "jsx"];
+pub const PRE_PARSE: [&str; 13] = ["csharp", "typescript", "tsx", "kotlin", "pascal", "php", "swift", "vbnet", "cobol", "c", "javascript", "jsx", "cpp"];
 
 /// Whether the walker reads every text of `language`'s file from the text as
 /// written, the tree from the text the hook wrote (`readAsWritten`:
@@ -59,9 +60,10 @@ pub struct Prepared {
 }
 
 /// The `defer:` a hook's output that is not well-formed UTF-16 gives (half of
-/// a surrogate pair, which a Rust string cannot hold). No hook this binary
-/// applies can write one (`docs/design/kernel-preparse.md`); the reference
-/// reads such a file.
+/// a surrogate pair, which a Rust string cannot hold). C's and C++'s hooks
+/// can write one, where a fault of the reference changes the text's length
+/// (`docs/design/kernel-preparse.md`); no other hook this binary applies
+/// can. The reference reads such a file.
 pub const ILL_FORMED: &str = "defer: preparse-ill-formed: the text a pre-parse hook wrote is not well-formed UTF-16";
 
 /// `EXTRACTORS[language].preParse(text, filePath)`, for a language of
@@ -73,6 +75,10 @@ pub fn apply(language: &str, file_path: &str, text: &str) -> Result<Prepared, St
     // itself (`c::pre_parse`), which may differ in length from the text.
     if language == "c" {
         return c::pre_parse(text).map(|text| Prepared { text, re_exports_as_written: false });
+    }
+    // C++'s the same way (`cpp::pre_parse`, the path naming the dialect).
+    if language == "cpp" {
+        return cpp::pre_parse(file_path, text).map(|text| Prepared { text, re_exports_as_written: false });
     }
     let units = match language {
         "csharp" => csharp::pre_parse(text),
@@ -151,6 +157,7 @@ pub fn may_change(language: &str, file_path: &str, text: &str) -> bool {
         "cobol" => cobol::may_change(text),
         "c" => c::may_change(text),
         "javascript" | "jsx" => javascript::may_change(text),
+        "cpp" => cpp::may_change(file_path, text),
         _ => false,
     }
 }
@@ -380,6 +387,8 @@ pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
         }
         // C's functions, and what C shares with C++ and Objective-C.
         c_step if c::STEPS.contains(&c_step) => c::debug_step(c_step, text, arg),
+        // C++'s own functions.
+        cpp_step if cpp::STEPS.contains(&cpp_step) => cpp::debug_step(cpp_step, text, arg),
         other => Err(format!("no pre-parse step {other}")),
     }
 }
@@ -450,7 +459,7 @@ mod tests {
     #[test]
     fn apply_refuses_a_language_it_has_no_hook_for() {
         assert!(apply("java", "a.java", "x").is_err());
-        assert!(apply("cpp", "a.cpp", "x").is_err());
+        assert!(apply("cpp", "a.cpp", "x").unwrap().text.is_none());
         assert!(apply("javascript", "a.js", "x").unwrap().text.is_none());
         assert_eq!(apply("jsx", "a.jsx", "<a class=\"b\"/>").unwrap().text.as_deref(), Some("<a $___$=\"b\"/>"));
         assert!(apply("typescript", "a.ts", "let a = 1;").unwrap().text.is_none());

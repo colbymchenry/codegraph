@@ -722,6 +722,22 @@ impl<T: Unit> CodeMask<T> {
         self.code = Some(code);
     }
 
+    /// The mask of `v` moved out of the memo (or masked afresh, when the
+    /// memo is empty or not reused), for a pass that blanks it in step with
+    /// the text and hands it back with [`CodeMask::keep`] (C++'s span
+    /// passes; added for C++).
+    pub fn take(&mut self, v: &[T]) -> Vec<T> {
+        match self.code.take() {
+            Some(code) if self.reuse => code,
+            _ => mask_cpp_code(v),
+        }
+    }
+
+    /// The mask the memo holds, moved out (test support; added for C++).
+    pub fn take_if_held(&mut self) -> Option<Vec<T>> {
+        self.code.take()
+    }
+
 }
 
 /// `blankCppSpans(source, spans, code)`: every unit inside one of the spans
@@ -951,6 +967,13 @@ fn balanced_call_end<T: Unit>(v: &[T], open: usize) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// The same scan as [`balanced_call_end`], for C++'s
+/// `blankCppInlineAnnotationMacros`, whose argument scan is the same loop
+/// (added for C++; C's passes are unchanged).
+pub fn balanced_call_end_at<T: Unit>(v: &[T], open: usize) -> Option<usize> {
+    balanced_call_end(v, open)
 }
 
 /// `blankCppAnnotationMacroCalls(source, { keepCReturnTypes })` on the

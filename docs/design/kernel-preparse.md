@@ -30,6 +30,7 @@ A few hooks change the text's length (VB.NET appends a final newline; COBOL shif
 lines); nothing is read as written for them.
 C's hook changes it too, by two faults of the reference kept as they are (see "C" below); it
 reads nothing as written either.
+C++'s hook changes it only in its dialects, where a blank can take a line feed (see "C++" below).
 
 ## The module, the text model, the cheap test
 
@@ -89,7 +90,8 @@ error from `extractFileAsWritten` (not a `defer:`), since the kernel cannot know
 would have written. A binary built before the hooks lists none and has no such export, and the
 route hoists every language.
 
-`c` is on the list too (C's hook, below). For a hook that can change the text's length the parse
+`c` is on the list too (C's hook, below). So is `cpp` (C++'s hook, below), whose dialect is read from
+the path. For a hook that can change the text's length the parse
 budget must be the reference's, which `indexParseBudgetMs(parsed.length)` computes from the text
 the hook WROTE: the route passes a fifth argument, `parseBudgetBaseMs` (`resolveParseTimeoutMs`),
 and the kernel scales it by the rewritten text's length in UTF-16 units with the route's own rule
@@ -919,6 +921,162 @@ preact-boilerplate, solid-realworld, jsx-vue2, Redux, Express): 61,749 JavaScrip
   against this one: ant-design-vue 148 against 144 ms (JavaScript) and 190 against 184 ms (JSX),
   Gatsby 710 against 714 ms, wmr 100 against 96 ms.
 
+## C++
+
+`preparse/cpp.rs` is C++'s hook, `preParseCppSource`, with the Metal and CUDA dialects (a `.metal`,
+`.cu` or `.cuh` file is C++ to the engine): the raw strings masked; `rewriteFoundationEnumMacros`,
+`rewriteCppAccessMacros`, `flattenMidStatementConditionals` (the text they leave is the reference's
+`source`); then twelve passes from the inside out, `normalizeCppComInterfaces`,
+`blankCppExportMacros`, `blankCppInlineMacros`, `blankCppApiPrefixMacros`,
+`blankCppInlineAnnotationMacros`, `blankCppPointerAnnotationMacros`,
+`blankCppTrailingAttributeMacros`, `blankCppDeclaratorAttributeMacros`,
+`blankCppAnnotationMacroCalls` (C return types not kept), `blankCLeadingAttrMacros`,
+`blankCppLeadingAttributeMacros`, `blankLoneMacroLines`; then by the path, lowercased:
+`blankMetalAttributes` for `.metal`, else `blankCudaConstructs` for `.cu`, `.cuh` or a `source` that
+`looksLikeCudaSource` (the text before the passes, where C's reads the blanked text);
+`restoreDirectiveLines` against `source`; the raw strings restored. What C++ shares with C is
+`preparse/ccpp.rs`'s, unchanged; C++ added to it a public name for the annotation-call argument
+scan and two methods of the mask memo (`take`, `take_if_held`).
+
+**The mask is carried.** `maskCppCode` keeps the last text it masked and its mask, and
+`blankCppSpans(source, spans, code)` replaces them with the blanked text and the mask blanked the same
+way. Five passes take their mask from the memo and hand a blanked one on (the export, pointer,
+trailing, declarator and leading passes); between them stand passes that change the text another
+way, after which the next `maskCppCode` masks afresh. The port carries a `CodeMask`: a span pass
+takes the mask (the memo's, or a fresh one), finds its spans on it, blanks the text and the mask, and
+keeps the mask; any other pass that changes the text's content drops it. "Changed" is what the
+reference's `===` sees: each pass says it changed the text only when it wrote a space or a keyword
+over a unit that was another. In this composition a carried mask is never one a fresh masking would
+not give: a span is a run of macros (with their arguments) followed by spaces, a `*`, one of `;,)=`
+or what a declaration may start with, never by a `'` or a line-leading `#` (the two places a fresh
+masking reads differently once a word or a line's start is blanked), and a directive, comment or
+literal is wholly inside a span or outside it. A random search found none in 195,674 hits of
+the memo by a span pass over 100,000 random texts; the tests feed each span pass a carried mask that does differ (`FOO` blanked before
+`#define`) and compare it with the reference given the same memo, and the passes alone are compared
+with the memo the composition gives them and the mask they leave (`<pass>_memo`).
+
+**Patterns that give back.** The export run (`(?:MACRO(args)?\s+)+` then a class name) is read
+greedily, and when no name follows its last macro (`{`, `:`, `final`, a `(`), the engine gives that
+macro back and the name is the macro itself, which always matches: so the run is all the macros but
+the last, and there is no match with one (`class FOO_API final : Base {` keeps its macro). The
+pointer run does the same with its lookahead, which a capital always satisfies. The leading run's
+lookahead does not accept a capital by itself, so each shorter run is tried, longest first; its
+fourth alternative (a type and a declared name) is decided over every reading the engine can take:
+the type ending after any of its `::` parts (`Foo ::Bar::baz(` is the type `Foo` and the name
+`::Bar::baz`), a part's name shortened to leave a `const` or `volatile` at its end as the qualifier
+(`Fooconst *x`), the qualifier after the type taken or not, the `const ` before the name taken or
+not (a declared name may be `const (`). The out-of-line constructor's back-reference `\3` must be
+the next name itself. The trailing pass's qualifiers are read in the alternation's order (`&&x`
+takes one `&`), its run and its follow test are sticky, and `closesParameterList` reads the 200
+units before the `(` as a slice (a `\b` at the slice's start holds before a word unit; the name
+regex takes the first letter of the trailing word run, digits before it left out). Three deep:
+the arguments of a run's macro (two deep in the export run), the template arguments of a type.
+
+**The CRLF fault, kept.** `flattenMidStatementConditionals` strips a line's comment with
+`/\/\/.*$/`; `.` stops at a `\r` and `$` is the end of the line's text, so on a CRLF file no line
+comment is stripped, and `int a = 1; // done` above a `#ifdef` reads as a statement left open: the
+directives and every branch after the first are blanked where the LF file is left alone.
+
+**Lengths.** Every pass keeps the length. Metal's attribute pattern and CUDA's `__launch_bounds__`
+take a line feed with `\s*` and blank it; `restoreDirectiveLines` pairs the lines of `source` and the
+blanked text by their index, so after a lost line feed a directive line of `source` is written over
+the line below its own, and the text gets longer or shorter. With a raw string in the file, the
+raw strings' restore then gives back the text as written. Where the lengths stay equal, the restore
+fills a copied directive line's NUL units (its raw literal, masked) from the source's units at those
+places, which can leave half of a surrogate pair: `__launch_bounds__\n(1) void k();\n#define X R"()"\n`
+followed by a raw literal of two emoji, in a `.cu` file. The kernel defers such a text
+(`preparse-ill-formed`) and the reference reads it. The parse budget is scaled by the length of the
+text the hook wrote, as for C.
+
+**The path.** `filePath.toLowerCase()` writes an ASCII unit for a character outside ASCII only for
+U+0130 and U+212A (checked over every code point), neither of which ends in a letter of `.metal`,
+`.cu` or `.cuh`, so the dialect is the path's last characters compared as ASCII without case.
+
+**The cheap test** (`cpp::may_change`): every pass needs one of `_ ( ) #`, `interface`, `class`,
+`struct`, an inline macro name without an underscore (`INLINE`, `WINAPI`, `APIENTRY`,
+`STDMETHODCALLTYPE` are in each), `[[` in a `.metal` file or `<<<` in a `.cu` / `.cuh` file, and no
+pass writes any of them. Each pass then has its reference's own first test before it reads further;
+where the reference tests every name of a list (`blankCppInlineMacros`), the port's scan of word runs
+is the pattern itself, exact.
+
+**Objective-C++.** A `.mm` file's C++ part reaches the kernel through `extractWithGrammar` with the
+`.mm` path and language `cpp`, so it is handed over as written now, and the kernel applies the hook
+with that path, as the reference does; its Objective-C parts still ride the hoist. Its result is the
+reference's (the parity tests' `.mm` fixtures).
+
+**Test support**: `debugPreParseStep` answers C++'s own functions by their names in snake case,
+each span pass with the memo's mask as its argument and a `_memo` twin for the mask it leaves, the
+scanners (`skip_cpp_space`, `skip_cpp_angle_args`, `closes_parameter_list`,
+`follows_declared_name`, their index as the argument), and `pre_parse_cpp_source` (the path as the
+argument), `_wide` and `_fresh_masks`; `debugPreParseStepTime` times C++'s passes too.
+`__tests__/cpp-preparse-reference.ts` loads `c-cpp.ts` as it is, with one line appended that exports
+its module-local functions and reads and sets its memo.
+
+### Results (C++)
+
+Measured on macOS, on sixteen projects: protobuf, abseil, rocksdb, pugixml, qBittorrent,
+rapidjson, DirectXTK, MetalPetal, an Unreal sample project and an Unreal plugin, Godot's `core` and
+`scene`, CUTLASS, two KDE frameworks, a voxel plugin for Unreal and {fmt}.
+
+- **The hook alone, real files** (as written): 8,456 files, 3,472 changed by the hook; 0 differences,
+  none missed by the cheap test, none deferred. Each function alone, on the input the composition
+  gives it (a span pass with the memo it would hit) and on the file itself: 0 differences in every
+  one (`blankCppLeadingAttributeMacros` changed 1,343 inputs, `blankLoneMacroLines` 1,861,
+  `blankCppAnnotationMacroCalls` 1,137, `blankCLeadingAttrMacros` 749, `blankCppExportMacros` 614,
+  `blankCppInlineMacros` 394, `blankCppApiPrefixMacros` 291, `flattenMidStatementConditionals` 218,
+  `blankCudaConstructs` 127, `blankCppTrailingAttributeMacros` 95, `rewriteCppAccessMacros` 87,
+  `blankCppDeclaratorAttributeMacros` 71, `blankCppPointerAnnotationMacros` 69,
+  `blankCppInlineAnnotationMacros` 11, `blankMetalAttributes` 9; `normalizeCppComInterfaces` and
+  `rewriteFoundationEnumMacros` changed no real file, and are covered by hand-built and random texts).
+  By dialect: 9 `.metal` files, 274 `.cu` / `.cuh` files and 243 headers read as CUDA by their
+  content, 0 differences.
+- **Damaged and scrambled** (three damaged copies and four scrambled texts of each file, one seed):
+  52,484 texts, 14,017 changed; 0 differences, each function alone too.
+- **Random-token texts** from the hook's vocabulary, its patterns' whole shapes among them (two seeds
+  of 50,000, half of them all ASCII, under C++, `.cu`, `.cuh`, `.metal` and `.mm` paths): 0
+  differences in the hook, in 3,731,398 checks of a function alone (the memo's mask included), in the
+  scanners, bytes against units, and the cheap test; 137 texts whose reference output is not
+  well-formed deferred as they must; 9,988 of them extracted through the route against
+  `CODEGRAPH_KERNEL=0`, 0 differences. 1,280 hand-built texts (320 shapes, each in four line-end variants) and
+  11,272 adversarial texts of the extraction check: 0 differences.
+- **The hoisted call against the applied one**: buffers equal on every text both calls read (8,350
+  real, 41,072 damaged, 52,143 random), the same deferral on every other.
+- **Extraction**, the route against `CODEGRAPH_KERNEL=0`, full objects in order: 8,456 files as
+  written (106 deferred, trees with an error and a character outside ASCII) and 52,484 damaged and
+  scrambled texts (11,412 deferred, the same class): 0 differences, 0 kernel failures. The graphs of
+  the regression gate's C++, CUDA, Metal and Objective-C++ projects are the base's, kernel on and off.
+
+- **Graphs**: rocksdb, protobuf and abseil indexed whole are the base's, kernel on and off; the
+  regression gate's C++, CUDA, Metal and Objective-C++ projects too.
+- **Planted faults** (in a copy of the port, never in it): a class one unit short (the pointer
+  lookahead without `~`), a run that no longer gives back (the leading run, and the export run), an
+  anchor dropped (the access macro's `$` read as the end only), a cheap test narrower (`class` and
+  `struct` left out), a limit off by one (the template arguments' 4,000), the CRLF fault fixed, and a
+  resume point off by one (the pointer pass): each refused by the random texts, the hand-built texts
+  or the real files, most by all three, once the random vocabulary held the shape (the export run's
+  give-back, the 4,000-unit template list and the short texts without `_ ( ) #` were added for it).
+  Two planted changes were refused by nothing and cannot be: the trailing pass resuming one unit
+  later (the unit there is always `{`, `;`, `=`, `:`, `-` or a keyword's first letter, never the `)`
+  a candidate starts at), and a span pass masking afresh instead of taking the memo's mask (the two
+  never differ in this composition); the second is refused by the unit and parity tests that hand a
+  pass a memo that differs.
+
+- **Speed** (macOS, medians of 7 interleaved rounds, under a strict window): the hook alone, the
+  kernel's against the TypeScript hook, protobuf 152 against 774 ms (990 files), abseil 89 against
+  467 ms (860), rocksdb 276 against 1,367 ms (1,399). Each pass alone is faster than its TypeScript
+  function on all three; the slowest in TypeScript are `blankCppInlineMacros` (rocksdb 35 against
+  399 ms), `blankCppDeclaratorAttributeMacros` (40 against 255), `blankCppTrailingAttributeMacros`
+  (32 against 198) and `flattenMidStatementConditionals` (36 against 166); the least gain is
+  `blankCppInlineAnnotationMacros` and `blankCppApiPrefixMacros` (1.1 to 1.5 times, a scan of the
+  text for words V8 finds as fast). Generated files of 0.3, 1.2 and 3.9 MB grow with the size in
+  every shape (a protobuf header of annotated members 2.2 / 8.5 / 28.1 ms against 22.5 / 89.8 /
+  297.2 ms; one raw string 0.8 / 3.2 / 10.8 against 10.7 / 57.7 / 206.6; a line of 3.9 MB 8.6
+  against 31.1; a file the hook leaves as it is 0.9 / 3.6 / 11.5 against 3.1 / 12.1 / 39.4; Metal
+  13.9 and CUDA 15.9 against 49.6 and 67.0 at 3.9 MB). Whole-repository extraction through the
+  engine, this build against the one before (whose route applied the TypeScript hook): protobuf
+  3,295 against 3,940 ms, abseil 2,179 against 2,579, rocksdb 6,086 against 7,198, about 15%
+  faster on each.
+
 ## A recipe for one more language's hook
 
 1. **Read the reference whole**: the hook and every function it calls, and every place
@@ -1028,3 +1186,20 @@ preact-boilerplate, solid-realworld, jsx-vue2, Redux, Express): 61,749 JavaScrip
    grammar (balanced elements, strings, templates, comments) and drop a few tokens in. The defer
    memo remembers the last file deferred across tests: a pin of the older contract's deferral needs
    a path of its own.
+15. **A run that gives back** (C++'s export, pointer and leading runs): read the run greedily, then
+   try the continuation after it and, failing that, after each shorter run, in the engine's order;
+   write down which choices inside an iteration could lead elsewhere and why they cannot. A
+   lookahead with alternatives (the leading run's) is decided by existence over every reading the
+   engine can take, which is a small search, not one greedy parse: list the readings at the port.
+16. **State the reference keeps between calls** (`maskCppCode`'s memo): carry it as a value that
+   travels with the text, port where each call may hit it and where it must miss, and test each
+   function alone with the state the composition hands it, and with a state that differs from a
+   fresh one (the tests can set the reference's own through the appended line). A hit across two
+   files is the reference's order dependence and is not reproduced.
+17. **"Every rewrite keeps the length" is a claim about the composition, not the passes**: C++'s
+   passes each keep it, and the composition does not (a dialect's blank of a line feed shifts the
+   lines a later pass pairs by index). Check the composition's output length on random texts per
+   path, and search for a text whose output is not well-formed UTF-16 by the route the length
+   change opens before deciding there is none.
+18. **A path read by the hook** is the reference's string operation on it: compute in Node what
+   `toLowerCase()` does to every code point before comparing as ASCII.
