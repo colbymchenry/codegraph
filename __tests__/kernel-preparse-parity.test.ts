@@ -27,6 +27,12 @@
  *   3k. Kotlin: `blankKotlinFunInterface`, `blankKotlinQualifiedReceivers`,
  *      `joinKotlinSplitConstructors`, `rewriteNewerKotlinSyntax` and each of
  *      its three rewrites alone, one shape each, in their order.
+ *   3b. JavaScript and JSX: `renameReservedJsxNames` and its steps
+ *      (`reservedJsxNameSpans`, `mayHoldJsx`, `endsOnValue`, `readJsxName`,
+ *      the reference's own functions, transpiled as they are), one shape
+ *      each and every place the reading stops; the walker reading every text
+ *      as written on the tree of the text the hook wrote (`readAsWritten`),
+ *      and the stand-in hand-off to the wasm extractor, which ends.
  *   3c. C: `preParseCSource` and each of its functions alone (the input the
  *      composition gives it, and the text itself) against the reference's,
  *      the two faults that change the text's length, the text the hook
@@ -89,6 +95,9 @@ import { joinSwiftCompositionContinuations } from '../src/extraction/languages/s
 import { ensureTrailingNewline } from '../src/extraction/languages/vbnet';
 import { resolveParseBudgetMs } from '../src/extraction/parse-budget';
 import { cPreParseReference, referenceStep, compositionInputs, C_COMPOSITION } from './c-preparse-reference';
+import { renameReservedJsxNames } from '../src/extraction/languages/jsx-reserved-names';
+import { commonJsRequireRefs } from '../src/extraction/commonjs-requires';
+import { pushAll } from '../src/utils';
 
 const KERNEL_PATH = path.join(
   __dirname,
@@ -266,10 +275,36 @@ function assertHookParity(language: Language, filePath: string, text: string, la
   if (want !== text) expect(step('may_change', text, `${language}\n${filePath}`), `${label}: the cheap test`).toBe(true);
 }
 
+/** The reference's functions of `jsx-reserved-names.ts`, the unexported ones included. */
+interface JsxInternals {
+  reservedJsxNameSpans(source: string): number[] | null;
+  readJsxName(source: string, at: number, spans: number[]): number;
+  endsOnValue(source: string, from: number, to: number, carried: boolean): boolean;
+  mayHoldJsx(source: string): boolean;
+}
+
+/**
+ * JavaScript's hook module as it is, transpiled, with its internal functions
+ * handed out from its own scope: each step of the kernel's port is compared
+ * with the function it ports, and nothing of the reference is changed.
+ */
+function jsxReferenceInternals(): JsxInternals {
+  const file = path.join(__dirname, '..', 'src', 'extraction', 'languages', 'jsx-reserved-names.ts');
+  const { outputText } = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  });
+  const mod = { exports: {} as Record<string, unknown> };
+  const noRequire = (id: string): never => {
+    throw new Error(`jsx-reserved-names.ts requires nothing (${id})`);
+  };
+  new Function('module', 'exports', 'require', `${outputText}\nmodule.exports.__internals = { reservedJsxNameSpans, readJsxName, endsOnValue, mayHoldJsx };`)(mod, mod.exports, noRequire);
+  return mod.exports.__internals as JsxInternals;
+}
+
 describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
   beforeAll(async () => {
     await initGrammars();
-    await loadGrammarsForLanguages(['typescript', 'tsx', 'javascript', 'csharp', 'c', 'cpp', 'objc', 'arkts', 'svelte', 'razor']);
+    await loadGrammarsForLanguages(['typescript', 'tsx', 'javascript', 'csharp', 'c', 'cpp', 'objc', 'arkts', 'svelte', 'razor', 'jsx', 'vue']);
     await loadGrammarsForLanguages(['kotlin']);
   });
 
@@ -302,13 +337,14 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
     const VB_TEXT = 'Module M\n  Sub F()\n    G()\n  End Sub\nEnd Module';
     const COBOL_TEXT = 'IDENTIFICATION DIVISION.\nPROGRAM-ID. A.\nPROCEDURE DIVISION.\nMAIN-PARA.\n    CALL "B"\n    STOP RUN.\n';
     const C_TEXT = 'static int __init f(void) { return g(); }\nvoid h(int a UNUSED) { va_arg (ap, const char *); }\n';
+    const JS_TEXT = 'export const banner = <div class="b" for="x">{f()}</div>;\nexport function g() { return <this.props.as default />; }\n';
 
     it('the contract lists the languages whose hook the kernel applies', () => {
       const info = getKernel()!.contractInfo();
-      expect(info.preParse).toEqual(['csharp', 'typescript', 'tsx', 'kotlin', 'pascal', 'php', 'swift', 'vbnet', 'cobol', 'c']);
-      for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'pascal', 'php', 'swift', 'vbnet', 'cobol', 'c']) expect(kernelAppliesPreParse(language), language).toBe(true);
-      // JavaScript (the next hook), ArkTS (TypeScript's hook, under its own id), C++ (a hook not ported) and a language with none.
-      for (const language of ['javascript', 'jsx', 'arkts', 'cpp', 'java']) {
+      expect(info.preParse).toEqual(['csharp', 'typescript', 'tsx', 'kotlin', 'pascal', 'php', 'swift', 'vbnet', 'cobol', 'c', 'javascript', 'jsx']);
+      for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'pascal', 'php', 'swift', 'vbnet', 'cobol', 'c', 'javascript', 'jsx']) expect(kernelAppliesPreParse(language), language).toBe(true);
+      // ArkTS (TypeScript's hook, under its own id), C++ (a hook not ported) and a language with none.
+      for (const language of ['arkts', 'cpp', 'java']) {
         expect(kernelAppliesPreParse(language), language).toBe(false);
       }
     });
@@ -324,6 +360,8 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
         ['vbnet', 'src/A.vb', VB_TEXT],
         ['cobol', 'src/a.cob', COBOL_TEXT],
         ['c', 'src/a.c', C_TEXT],
+        ['javascript', 'src/a.js', JS_TEXT],
+        ['jsx', 'src/a.jsx', JS_TEXT],
       ] as const) {
         expect(hook(language, filePath, text), `${language}: the hook changes the text`).not.toBe(text);
         const direct = kernelCalls(() => tryKernelExtract(filePath, text, language));
@@ -352,7 +390,7 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
     it('a binary whose contract has no list hoists every language, and restores re-exports on the decoded path', () => {
       const barrel = 'export type * from "./types.js";\nexport { a } from "./a.js";\n';
       withOlderContract(() => {
-        for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'php', 'swift', 'vbnet', 'cobol', 'c']) expect(kernelAppliesPreParse(language), language).toBe(false);
+        for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'php', 'swift', 'vbnet', 'cobol', 'c', 'javascript', 'jsx']) expect(kernelAppliesPreParse(language), language).toBe(false);
         for (const [language, filePath, text] of [
           ['typescript', 'src/a.ts', TS_TEXT],
           ['csharp', 'src/A.cs', CS_TEXT],
@@ -362,6 +400,7 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
           ['vbnet', 'src/A.vb', VB_TEXT],
           ['cobol', 'src/a.cob', COBOL_TEXT],
           ['c', 'src/a.c', C_TEXT],
+          ['javascript', 'src/plain.js', 'export function g() { return <div class="b">{f()}</div>; }\n'],
         ] as const) {
           const direct = kernelCalls(() => tryKernelExtract(filePath, text, language));
           expect(direct.calls, language).toEqual([{ fn: 'extractFile', language, content: hook(language, filePath, text) }]);
@@ -385,7 +424,7 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
       for (const langs of [undefined, 'all']) {
         process.env.CODEGRAPH_KERNEL = '0';
         if (langs) process.env.CODEGRAPH_KERNEL_LANGS = langs;
-        for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'php', 'swift', 'vbnet', 'cobol', 'c'] as const) {
+        for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'php', 'swift', 'vbnet', 'cobol', 'c', 'javascript', 'jsx'] as const) {
           expect(kernelAppliesPreParse(language), language).toBe(false);
           const direct = kernelCalls(() => tryKernelExtract('src/a.ts', TS_TEXT, language));
           expect(direct.value).toBeNull();
@@ -403,6 +442,9 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
       const on = kernelCalls(() => tryKernelExtract('src/a.ts', TS_TEXT, 'typescript'));
       expect(on.calls.map((c) => c.fn)).toEqual(['extractFileAsWritten']);
       expect(kernelCalls(() => tryKernelExtract('src/A.cs', CS_TEXT, 'csharp')).calls).toEqual([]);
+      process.env.CODEGRAPH_KERNEL_LANGS = 'javascript';
+      expect(kernelCalls(() => tryKernelExtract('src/a.js', JS_TEXT, 'javascript')).calls.map((c) => c.fn)).toEqual(['extractFileAsWritten']);
+      expect(kernelCalls(() => tryKernelExtract('src/a.jsx', JS_TEXT, 'jsx')).calls).toEqual([]);
       expect(kernelCalls(() => tryKernelExtract('src/A.kt', KT_TEXT, 'kotlin')).calls).toEqual([]);
       process.env.CODEGRAPH_KERNEL_LANGS = 'kotlin';
       const kt = kernelCalls(() => tryKernelExtract('src/A.kt', KT_TEXT, 'kotlin'));
@@ -416,6 +458,8 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
         ['typescript', 'src/defer.ts', 'export interface E<out A> { é: A; }\nlet x = ;\n'],
         ['tsx', 'src/defer.tsx', 'export type * from "./é";\nlet x = ;\n'],
         ['csharp', 'src/Defer.cs', '#if X\nclass É { void M( }\n#endif\n'],
+        ['javascript', 'src/defer.js', 'const é = <a class="x" />;\nlet x = ;\n'],
+        ['jsx', 'src/defer.jsx', 'const é = <this.a for="x" />;\nlet x = ;\n'],
         ['kotlin', 'src/Defer.kt', 'fun interface É {\n    fun f(x: A.B.() -> Unit)\n}\nfun g( {\n'],
         // PHP, Swift and VB.NET are on policy Ascii too (COBOL, on All, reads its trees with errors).
         ['php', 'src/defer.php', '<?php\nfunction é($s) { return $s{0} +; }\n'],
@@ -462,10 +506,16 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
     it('a document takes its parts\' hooks inside the kernel, with any contract', () => {
       const svelte = '<script lang="ts">\n  export type * from "./x";\n  export interface E<out A> { a: A }\n  f();\n</script>\n<p>{g()}</p>\n';
       const razor = '@code {\n#if DEBUG\n    void M() { N(); }\n#endif\n}\n<script lang="ts">\n  type F<in T> = (x: T) => void;\n</script>\n';
+      const svelteJs = '<script>\n  export const banner = <div class="b" for="x">{f()}</div>;\n  const m = require("./m");\n</script>\n<p>{g()}</p>\n';
+      const vueJsx = '<script lang="jsx">\nexport default {\n  render() {\n    return <label for="name" class="field">{helper("f")}</label>;\n  }\n};\n</script>\n';
+      const razorJs = '<p>x</p>\n<script>\n  const el = <this.props.as class="x" />;\n</script>\n';
       const check = (): void => {
         for (const [language, filePath, text] of [
           ['svelte', 'src/A.svelte', svelte],
           ['razor', 'Pages/A.razor', razor],
+          ['svelte', 'src/J.svelte', svelteJs],
+          ['vue', 'src/J.vue', vueJsx],
+          ['razor', 'Pages/J.razor', razorJs],
         ] as const) {
           const routed = kernelCalls(() => tryKernelExtract(filePath, text, language));
           expect(routed.calls.map((c) => c.fn), language).toEqual(['extractDocument']);
@@ -508,7 +558,7 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
 
     it('a language the kernel has no hook for is refused by extractFileAsWritten, not guessed', () => {
       const kernel = getKernel() as KernelModule;
-      for (const language of ['javascript', 'cpp', 'java']) {
+      for (const language of ['cpp', 'java']) {
         expect(() => kernel.extractFileAsWritten!('src/a.x', 'let a = 1;\n', language, BUDGET_MS), language).toThrow(/applies no pre-parse hook/);
         expect(() => kernel.debugPreParse!(language, 'src/a.x', 'let a = 1;\n'), language).toThrow(/applies no pre-parse hook/);
       }
@@ -763,6 +813,237 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
         const text = '// @flow\nconst a = {|export type * from "./a"|};\n';
         expect(blanksExportTypeStar(text)).toBe(false);
         expectSame('flow start', extractFromSource('src/s.js', text, 'tsx'), reference('src/s.js', text, 'tsx'));
+      });
+    });
+  });
+
+  // --- 3b. JavaScript and JSX ------------------------------------------------------
+
+  describe('3b. JavaScript and JSX', () => {
+    const R = jsxReferenceInternals();
+    const LANGUAGES: Array<[Language, string]> = [
+      ['javascript', 'src/a.js'],
+      ['jsx', 'src/a.jsx'],
+    ];
+    const ascii = (t: string): boolean => /^[\x00-\x7f]*$/.test(t);
+    const nest = (k: number): string => `x = ${'<a class="x">'.repeat(k)}${'</a>'.repeat(k)};\n`;
+
+    /** The hook, each named function alone, and the steps at every offset of a short text. */
+    function assertJsSteps(t: string, label: string): void {
+      expect(step('rename_reserved_jsx_names', t), `${label}: renameReservedJsxNames`).toBe(renameReservedJsxNames(t));
+      expect(step('reserved_jsx_name_spans', t), `${label}: reservedJsxNameSpans`).toEqual(R.reservedJsxNameSpans(t));
+      expect(step('may_hold_jsx', t), `${label}: mayHoldJsx`).toBe(R.mayHoldJsx(t));
+      if (ascii(t)) {
+        // The path an all-ASCII text takes: its bytes, not converted.
+        expect(step('rename_reserved_jsx_names_bytes', t), `${label}: on bytes`).toBe(renameReservedJsxNames(t));
+        expect(step('reserved_jsx_name_spans_bytes', t), `${label}: spans on bytes`).toEqual(R.reservedJsxNameSpans(t));
+      }
+      // A stand-in keeps every offset: the same units and the same bytes.
+      const out = renameReservedJsxNames(t);
+      expect(out.length, label).toBe(t.length);
+      expect(Buffer.byteLength(out), label).toBe(Buffer.byteLength(t));
+      if (t.length > 400) return;
+      for (let at = 0; at <= t.length + 1; at++) {
+        const spans: number[] = [];
+        const end = R.readJsxName(t, at, spans);
+        if (at <= t.length) expect(step('read_jsx_name', t, String(at)), `${label}: readJsxName at ${at}`).toEqual({ end, spans });
+      }
+      for (let to = 0; to <= t.length; to++) {
+        for (const from of new Set([0, to >> 1, Math.max(0, to - 3), to])) {
+          for (const carried of [false, true]) {
+            expect(step('ends_on_value', t, `${from} ${to} ${carried}`), `${label}: endsOnValue(${from}, ${to}, ${carried})`).toBe(
+              R.endsOnValue(t, from, to, carried)
+            );
+          }
+        }
+      }
+    }
+
+    const words = 'break case catch class const continue debugger default delete do else export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with'.split(' ');
+    const SHAPES: Array<[string, string]> = [
+      ['every reserved word as an attribute', `const el = <div ${words.map((w) => `${w}="x"`).join(' ')} />;\n`],
+      ['every reserved word as a link of an element name', words.map((w) => `const ${w}_ = <M.${w} a:${w}={1} ${w}:b />;`).join('\n') + '\n'],
+      ['no value, a spread, dashed and namespaced names', 'const a = <NotFound default />;\nconst b = <Tab new {...rest}>x</Tab>;\nconst c = <div data-for="c" aria-in="d" attr:class="e" class:on={f} />;\n'],
+      ['a link of an element name', 'const a = <this.props.as size="s" />;\nconst b = <this.W>x</this.W>;\nconst c = <Icons.default />;\nconst d = <a.b.c.for />;\n'],
+      ['an element as an attribute value and in a template', 'const a = <A icon=<b class="x" /> />;\nconst s = `a ${<b for="y" />} c $ \\` ${"}"}`;\n'],
+      ['fragments', 'const f = <><a class="b" /></>;\nconst g = <></>;\nconst h = <>{<i for="x" />}</>;\n'],
+      ['where an expression starts', 'function f() { return <div class="a" />; }\nfunction* g() { yield <a class="a" />; }\nconst h = typeof <i for="x" />;\nswitch (x) { case <b in="1" />: break; default: void <c do="2" />; }\nthrow <d new="3" />;\nconst k = a instanceof <e class="4" />;\nconst l = delete <f for="5" />;\nconst m = await <g class="6" />;\nif (a) x; else <h do="7" />;\n'],
+      ['a member name is a value, a spread\'s is not', 'const a = mod.default < 3 ? "</" : 1;\nfunction* g() { const b = [...yield <i class="x" />]; }\nconst c = a.return <b;\nconst d = x.new <y;\n'],
+      ['a regular expression, a division and comments', 'const re = /<\\/?[a-z]+ class="/g; const half = (a + b) / 2; // don\'t\n/* " */ const q = "/", r = /[/]class="x"/i, s = x / y / z;\nconst el = <i class="x" />;\nreturn /a\\/b/.test(s) ? <b for="y" /> : 1;\n'],
+      ['shifts and postfix operators', 'const m = 1<<bits, n = a<<=2, p = i++ < j, q = k-- <l;\nconst el = <i class="x" />;\n'],
+      ['strings with escapes and escaped line breaks', 'const a = "x\\"y\\\\", b = \'it\\\'s\', c = "one \\\n two", d = "three \\\r\n four", e = "\\\\\\"";\nconst el = <i class="x" />;\n'],
+      ['a string that holds U+2028 and U+2029', 'const s = "a b c";\nconst el = <i class="x" />;\n'],
+      ['JSX text with quotes and slashes', 'const el = <p class="a">Don\'t "quote" me // not a comment /* nor this ` nor a template</p>;\nconst b = <i for="x" />;\n'],
+      ['comments inside a tag', 'const el = <div /* a */ class="x" // b\n for="y" />;\n'],
+      ['closing tags with spaces', 'const el = <div class="x">a</ div >;\nconst b = <this.a>b</  this.a\n>;\n'],
+      ['names that end like a stand-in, and names outside ASCII', 'export const keep_$ = <a class="_$" />;\nconst é = <b for="é" />;\nconst c = <Ünit.default x />;\nconst d = <a😀 class="😀" />;\n'],
+      ['spaces JavaScript has and the scan does not', 'const el = <div class="x" />;\nconst b = <i for="y" />;\nconst c = <i\u000bclass="z" />;\n'],
+      ['a `</` in a string only', 'const s = "</b>"; class Foo { for() { return new Foo(); } }\n'],
+      ['no `</` or `/>`', 'const a = b < c > d;\nconst e = <div class="x">;\n'],
+      ['empty', ''],
+      // Every place the reading stops (`return null`): nothing is renamed.
+      ['stops: an element never closed', 'const el = <div class="x">;\nconst b = <i/>;\n'],
+      ['stops: a string never closed', 'const el = <div class="x" />;\nconst s = "oops;\n'],
+      ['stops: a template never closed', 'const el = <div class="x" />;\nconst s = `oops;\n'],
+      ['stops: a string over an unescaped line break', 'const el = <div class="x" />; const s = \'a\nb\';\n'],
+      ['stops: a block comment never closed in code', 'const el = <div class="x" />; /* open\n'],
+      ['stops: a block comment never closed in a tag', 'const el = <div class="x" /* open\n'],
+      ['stops: a slash in a tag', 'const el = <div class="x" /x />;\n'],
+      ['stops: no attribute in a tag', 'const el = <div class="x" 5 />;\n'],
+      ['stops: an unquoted value', 'const el = <div class="x" a=b />;\n'],
+      ['stops: an attribute string never closed', 'const el = <div class="x" a=\'b />;\n'],
+      ['stops: a closing tag with no name', 'const el = <div class="x">a</ 1>;\n'],
+      ['stops: a closing tag never closed', 'const el = <div class="x">a</div;\n'],
+      ['stops: a `<` in text that opens nothing', 'const el = <div class="x">a<1</div>;\n'],
+      ['stops: an expression in text never closed', 'const el = <div class="x">{a</div>\n'],
+      ['stops: text never closed', 'const el = <div class="x">abc'],
+      ['stops: a brace too many', 'const el = <div class="x" />; }\n'],
+      ['stops: a brace never closed', '{ const el = <a class="x" />;\n'],
+      ['stops: a name that is no name', 'const el = <div class="x" />; const b = <a.1 />;\n'],
+    ];
+
+    for (const [name, text] of SHAPES) {
+      it(`${name}: the hook, its steps and the whole result`, () => {
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          for (const [language, filePath] of LANGUAGES) {
+            const label = `${name}, ${variant}, ${language}`;
+            assertHookParity(language, filePath, t, label);
+            if (language === 'javascript') assertJsSteps(t, label);
+            assertRouteParity(`src/${variant.replace(/\W/g, '')}/${path.basename(filePath)}`, t, language, ascii(t));
+          }
+        }
+      });
+    }
+
+    it('MAX_FRAMES: 3,999 frames above the file\'s are read, 4,000 stop the reading', () => {
+      for (const k of [3999, 4000]) {
+        const t = nest(k);
+        expect(R.reservedJsxNameSpans(t) === null, `${k}`).toBe(k === 4000);
+        expect(step('reserved_jsx_name_spans', t)).toEqual(R.reservedJsxNameSpans(t));
+        for (const [language, filePath] of LANGUAGES) assertHookParity(language, filePath, t, `${k} frames, ${language}`);
+      }
+    });
+
+    for (const [name, language] of [
+      ['preparse-jsx-names.jsx', 'jsx'],
+      ['preparse-jsx-names.jsx', 'javascript'],
+      ['broken-shapes.js', 'javascript'],
+      ['broken-shapes.jsx', 'jsx'],
+      ['broken-template.js', 'javascript'],
+      ['torture.js', 'javascript'],
+    ] as const) {
+      it(`fixture ${name} as ${language}`, () => {
+        const text = fixture(name);
+        const filePath = `src/${name.replace(/\.jsx?$/, language === 'jsx' ? '.jsx' : '.js')}`;
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          assertHookParity(language, filePath, t, `${name}, ${variant}`);
+          expect(step('reserved_jsx_name_spans', t), `${name}, ${variant}`).toEqual(R.reservedJsxNameSpans(t));
+          assertRouteParity(`src/${variant.replace(/\W/g, '')}/${path.basename(filePath)}`, t, language, false);
+        }
+      });
+    }
+
+    it('the names fixture changes under the hook and is read by the kernel', () => {
+      const text = fixture('preparse-jsx-names.jsx');
+      for (const [language, filePath] of LANGUAGES) {
+        expect(hook(language, filePath, text), language).not.toBe(text);
+        expect(tryKernelExtract(filePath, text, language), language).not.toBeNull();
+      }
+    });
+
+    describe('read as written (readAsWritten), and the stand-in hand-off', () => {
+      // Stand-ins in text the hoisted reading stores: a constant's value, an element's own name.
+      const STORED =
+        "import * as Icons from './icons';\nconst m = require('./m');\n" +
+        'export const banner = <div class="banner" for="x">hi</div>;\n' +
+        'export class Shell extends Component {\n  render() {\n    return <this.props.as class="shell"><Icons.default />{helper(this.props.label)}</this.props.as>;\n  }\n}\n';
+
+      it('the hoisted reading stores a stand-in; the kernel applying the hook stores the file\'s own words', () => {
+        const kernel = getKernel() as KernelModule;
+        for (const [language, filePath] of LANGUAGES) {
+          const pre = hook(language, filePath, STORED);
+          expect(pre).not.toBe(STORED);
+          expect(kernel.extractFile(filePath, pre, language, BUDGET_MS).arena.includes('_$'), `${language}: hoisted`).toBe(true);
+          expect(kernel.extractFileAsWritten!(filePath, STORED, language, BUDGET_MS).arena.includes('_$'), `${language}: applied`).toBe(false);
+          const r = tryKernelExtract(filePath, STORED, language)!;
+          expect(r, language).not.toBeNull();
+          expect(r.nodes.find((n) => n.name === 'banner')!.signature).toBe('= <div class="banner" for="x">hi</div>');
+          expect(JSON.stringify([r.nodes, r.edges, r.unresolvedReferences])).not.toContain('_$');
+          expectSame(`${language} stored`, r, reference(filePath, STORED, language));
+        }
+      });
+
+      it('the route does not ask whether a stand-in was stored; an older binary still hands such a file to the wasm extractor', () => {
+        const extractor = EXTRACTORS.javascript!;
+        const own = extractor.standInStored!;
+        let asked = 0;
+        extractor.standInStored = (arena: Buffer) => {
+          asked++;
+          return own(arena);
+        };
+        try {
+          for (const [language, filePath] of LANGUAGES) {
+            expect(tryKernelExtract(filePath, STORED, language), language).not.toBeNull();
+            expect(tryKernelExtractRaw(`raw/${filePath}`, STORED, language), language).not.toBeNull();
+          }
+          expect(asked, 'storesStandIn is not consulted').toBe(0);
+          withOlderContract(() => {
+            for (const [language, filePath] of LANGUAGES) {
+              const file = `old/${filePath}`;
+              expect(tryKernelExtract(file, STORED, language), language).toBeNull();
+              expect(takeDeferredPreParse(file, STORED, language)).toBe(renameReservedJsxNames(STORED));
+              expect(tryKernelExtractRaw(`old-raw/${filePath}`, STORED, language), language).toBeNull();
+              expectSame(`${language} older`, extractFromSource(file, STORED, language), reference(file, STORED, language));
+            }
+          });
+          expect(asked, 'an older binary consults it').toBeGreaterThan(0);
+        } finally {
+          extractor.standInStored = own;
+        }
+      });
+
+      it('a stand-in a signature\'s length limit cuts, which the route\'s check could not see, is read as written', () => {
+        // The value's signature ends inside the renamed `class`: the hoisted
+        // reading stores `$__` and no `_$`, so the route kept its result.
+        const text = `export const banner = <div id="x">${'a'.repeat(82)}<i class="y" /></div>;\n`;
+        const kernel = getKernel() as KernelModule;
+        for (const [language, filePath] of LANGUAGES) {
+          const hoisted = kernel.extractFile(filePath, hook(language, filePath, text), language, BUDGET_MS);
+          expect(hoisted.arena.includes('_$'), language).toBe(false);
+          const signature = (r: ExtractionResult) => r.nodes.find((n) => n.name === 'banner')!.signature;
+          expect(signature(decodeExtractBuffers(hoisted, filePath, language)), language).toMatch(/<i \$__\.\.\.$/);
+          const r = tryKernelExtract(filePath, text, language)!;
+          expect(signature(r), language).toMatch(/<i cla\.\.\.$/);
+          expectSame(`${language} cut`, r, reference(filePath, text, language));
+        }
+      });
+
+      it("a name of the file's own that ends like a stand-in is read by the kernel", () => {
+        const text = `${STORED}export const keep_$ = helper('k');\n`;
+        for (const [language, filePath] of LANGUAGES) {
+          const r = tryKernelExtract(filePath, text, language);
+          expect(r, language).not.toBeNull();
+          expectSame(`${language} keep_$`, r!, reference(filePath, text, language));
+        }
+        // An older binary hands it to the wasm extractor for looking like one.
+        withOlderContract(() => {
+          expect(tryKernelExtract('old/keep.js', `export const keep_$ = <a class="x" />;\n`, 'javascript')).toBeNull();
+        });
+      });
+
+      it('every text the walker reads is the text as written: the tree is the same, the texts are not', () => {
+        // The hook's text and the file's differ only in the renamed words, at the same offsets.
+        const pre = hook('javascript', 'src/a.js', STORED);
+        expect(pre.length).toBe(STORED.length);
+        expect(Buffer.byteLength(pre)).toBe(Buffer.byteLength(STORED));
+        expect(pre.replace(/[^\r\n]/g, '.')).toBe(STORED.replace(/[^\r\n]/g, '.'));
+        const r = tryKernelExtract('src/a.js', STORED, 'javascript')!;
+        const refs = r.unresolvedReferences.map((x) => `${x.referenceKind} ${x.referenceName}@${x.line}:${x.column}`);
+        const wanted = reference('src/a.js', STORED, 'javascript').unresolvedReferences;
+        expect(refs).toEqual(wanted.map((x) => `${x.referenceKind} ${x.referenceName}@${x.line}:${x.column}`));
+        expect(refs).toEqual(expect.arrayContaining(['extends Component@4:27', 'imports ./m@2:10', 'calls helper@6:58']));
       });
     });
   });
@@ -1111,6 +1392,12 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
   // --- 4. The hoisted call against the kernel-applied call ------------------------
 
   describe('4. the hoisted call against the kernel-applied call', () => {
+    /** Whether the five buffers are equal byte for byte, but the meta's wall-clock duration. */
+    function buffersEqual(a: KernelBuffers, b: KernelBuffers): boolean {
+      const meta = (m: Buffer) => Buffer.concat([m.subarray(0, META.durationMs), m.subarray(META.durationMs + 8)]);
+      return meta(a.meta).equals(meta(b.meta)) && (['nodes', 'edges', 'refs', 'arena'] as const).every((k) => a[k].equals(b[k]));
+    }
+
     /** The five buffers byte for byte, but the meta's wall-clock duration. */
     function sameBuffers(label: string, a: KernelBuffers, b: KernelBuffers): void {
       const meta = (m: Buffer) => Buffer.concat([m.subarray(0, META.durationMs), m.subarray(META.durationMs + 8)]);
@@ -1129,6 +1416,11 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
       ['src/torture.tsx', 'tsx', fixture('torture.tsx')],
       ['src/variance.ts', 'typescript', 'export interface E<out A, in B> { f(b: B): A; }\nclass C<in out T> { m() { n(); } }\n'],
       ['src/flow.js', 'tsx', '// @flow\nimport typeof X from "./x";\ntype E = {| a: ?string |};\nexport function f(x: ?number) { return g(x); }\n'],
+      ['src/preparse-jsx-names.jsx', 'jsx', fixture('preparse-jsx-names.jsx')],
+      ['src/preparse-jsx-names.js', 'javascript', fixture('preparse-jsx-names.jsx')],
+      ['src/broken-shapes.js', 'javascript', fixture('broken-shapes.js')],
+      ['src/broken-shapes.jsx', 'jsx', fixture('broken-shapes.jsx')],
+      ['src/in-bodies.js', 'javascript', 'export function T() { return <div class="t" for="x">{f()}</div>; }\nexport const U = () => <label for="n">{g()}</label>;\n'],
       ['src/preparse-c.c', 'c', fixture('preparse-c.c')],
       ['src/torture.c', 'c', fixture('torture.c')],
       ['src/torture-macros.c', 'c', fixture('torture-macros.c')],
@@ -1177,6 +1469,18 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
           }
           if (typeof hoisted === 'string' || typeof applied === 'string') {
             expect(applied, `${label}: the same deferral`).toBe(hoisted);
+            continue;
+          }
+          if ((language === 'javascript' || language === 'jsx') && pre !== t && !buffersEqual(hoisted, applied)) {
+            // Given the hook's output the kernel reads the stand-ins it
+            // parsed; applying the hook it reads the text as written, as the
+            // reference does. The two differ where the hoisted reading stored
+            // a stand-in, whole (the files the route handed to the wasm
+            // extractor) or cut by a length limit (a signature's end, which
+            // the route did not see), and the applied one is the reference's.
+            const decoded = decodeExtractBuffers(applied, filePath, language);
+            pushAll(decoded.unresolvedReferences, commonJsRequireRefs(filePath, t, language));
+            expectSame(label, decoded, reference(filePath, t, language));
             continue;
           }
           if (pre !== t && blanksExportTypeStar(t)) {

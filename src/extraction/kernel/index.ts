@@ -53,12 +53,15 @@
  * Pre-parse hooks (docs/design/kernel-preparse.md): a language's `preParse`
  * rewrites a file's text just before the grammar parses it. For a language
  * the loaded binary lists in `contractInfo().preParse` (C#, TypeScript, TSX,
- * Kotlin, Pascal, PHP, Swift, VB.NET and COBOL), the route hands
+ * Kotlin, Pascal, PHP, Swift, VB.NET, COBOL, JavaScript and JSX), the route hands
  * `extractFileAsWritten` the text as written and the kernel applies the hook
  * itself, reading a re-export's statement from the text as written where
- * TypeScript's hook says so and Pascal's signatures where its hook changed
- * the text, and parsing a text a hook made longer (VB.NET, COBOL) under the
- * budget the reference gives the text the hook wrote (ranPast). For every other language,
+ * TypeScript's hook says so, Pascal's signatures where its hook changed the
+ * text, and every text from the text as written for JavaScript
+ * (`readAsWritten`: the tree is the rewritten text's, so no stand-in reaches
+ * the graph and the route's stand-in check, storesStandIn, is not made), and
+ * parsing a text a hook made longer (VB.NET, COBOL) under the budget the
+ * reference gives the text the hook wrote (ranPast). For every other language,
  * and with a binary that lists none, the route applies the hook here and
  * hands `extractFile` the text it wrote (the hoist, preParsedSource), as
  * before. A document's parts get their language's hook inside the kernel,
@@ -424,10 +427,12 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // Svelte (2026-12-07) is at parity in emission order with the TypeScript
   // extractor on real projects, damaged and scrambled texts; a component the
   // kernel cannot be sure of (a script whose tree has an error and a
-  // character outside ASCII, a script JavaScript's preParse hook may change)
-  // defers and the TypeScript extractor reads it. A TypeScript script is read
-  // from the text TypeScript's preParse writes, applied by the kernel
-  // (2026-12-08, docs/design/kernel-preparse.md), where it deferred before.
+  // character outside ASCII) defers and the TypeScript extractor reads it. A
+  // TypeScript script is read from the text TypeScript's preParse writes,
+  // applied by the kernel (2026-12-08, docs/design/kernel-preparse.md), where
+  // it deferred before; a JavaScript script JavaScript's preParse may change
+  // is read as written on the tree of the text the hook writes, applied by
+  // the kernel, where it deferred before.
   'svelte',
   // Vue (2026-12-08) is at parity in emission order with the TypeScript
   // extractor on real projects, damaged and scrambled texts, its Options API
@@ -478,11 +483,12 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // scrambled and random texts: its `@code` / `@functions` / `@{` blocks are
   // read as C# parts, its `<script>` blocks as JavaScript or TypeScript parts
   // after their Razor is blanked. A view the kernel cannot be sure of (a
-  // part's walker deferring, a script JavaScript's preParse hook may change,
-  // a brace or a bracket the reference rescans to the end past the work
-  // budget, Razor in a script nested too deep) defers and the TypeScript
-  // extractor reads it. Its C# blocks and TypeScript scripts are read from
-  // the text their language's preParse writes, applied by the kernel.
+  // part's walker deferring, a brace or a bracket the reference rescans to
+  // the end past the work budget, Razor in a script nested too deep) defers
+  // and the TypeScript extractor reads it. Its C# blocks and TypeScript
+  // scripts are read from the text their language's preParse writes, and its
+  // JavaScript scripts as written on the tree of the text JavaScript's
+  // preParse writes, each hook applied by the kernel.
   'razor',
 ]);
 
@@ -642,9 +648,13 @@ function keepsReExportsAsWritten(source: string, pre: string, language: Language
 /**
  * Whether the kernel stored a stand-in that the language's `preParse` wrote
  * where the file writes something else (`readAsWritten`: a reserved word as a
- * JSX name, #3498). The kernel reads the bytes it parsed, so the file is then
- * the wasm extractor's, which reads it as written. Nearly every such file
- * stores none: the renamed word is an attribute's name in a function's body.
+ * JSX name, #3498), for a hoisted file: given the hook's output, the kernel
+ * reads the bytes it parsed, so the file is then the wasm extractor's, which
+ * reads it as written. Nearly every such file stores none: the renamed word
+ * is an attribute's name in a function's body. A binary that applies the
+ * hook itself (`contractInfo().preParse`) reads every text as written, so
+ * nothing it stores can hold a stand-in, and the check is not made (`pre` is
+ * undefined for such a file).
  */
 function storesStandIn(source: string, pre: string, language: Language, arena: Buffer): boolean {
   if (pre === source) return false;

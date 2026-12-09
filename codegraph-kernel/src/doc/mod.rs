@@ -20,10 +20,10 @@
 //! - `part-deferred`: a part's walker deferred (a tree with an error and a
 //!   character outside ASCII, under the language's `Ascii` policy);
 //! - `part-timeout`: a part's parse ran past the document's deadline;
-//! - `part-preparse`: the part's language's `preParse` hook might change it,
-//!   by the part's text or the document's path, and the kernel does not apply
-//!   that language's hook yet (`parts::pre_parse_hook`: JavaScript's and
-//!   JSX's; TypeScript's, TSX's and C#'s are applied, `crate::preparse`);
+//! - `part-preparse` (none now): the part's language's `preParse` hook might
+//!   change it and the kernel did not apply that hook; it applies every part
+//!   language's hook itself (TypeScript's, TSX's, C#'s and JavaScript's,
+//!   `crate::preparse`), so no part defers for its hook;
 //! - `part-errors`: a part's walker wrote an error the document cannot read
 //!   as values (no walker writes one today);
 //! - `scan-budget`: the markup scan passed its work budget (`sfc.rs`);
@@ -158,14 +158,10 @@ pub fn debug(op: &str, content: &str, arg: &str) -> Result<String, String> {
         "basename" => {
             values::push_json_str(&mut out, sfc::basename(content));
         }
-        // `arg` is the part's language, then a newline and the document's path.
-        "preParseHook" => {
-            let (language, path) = arg.split_once('\n').unwrap_or((arg, ""));
-            match parts::pre_parse_hook(t.units(), language, path) {
-                Some(hook) => values::push_json_str(&mut out, hook),
-                None => out.push_str("null"),
-            }
-        }
+        // The hook that would defer a part (`part-preparse`), by the part's
+        // language and the document's path (`arg`): none, now that the kernel
+        // applies every part language's hook itself (`crate::preparse`).
+        "preParseHook" => out.push_str("null"),
         "commonJsRequireRefs" => {
             out.push('[');
             for (i, r) in parts::common_js_require_refs("f", &t, arg).iter().enumerate() {

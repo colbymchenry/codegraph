@@ -399,6 +399,27 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
 /// [`extract`] of `source`, the text a pre-parse hook wrote, with the text
 /// as written when a re-export's statement is read from it (see [`Written`]).
 pub fn extract_with(file_path: &str, source: &str, language: &str, as_written: Option<&str>) -> Result<EmitOut, String> {
+    extract_reading(file_path, source, source, language, as_written)
+}
+
+/// [`extract`] of a file whose hook writes stand-ins (`readAsWritten`:
+/// JavaScript's, `crate::preparse::reads_as_written`): the grammar parses
+/// `parsed`, the text the hook wrote, and every text the walker reads comes
+/// from `written`, the file's own, as `TreeSitterExtractor.extract` keeps
+/// `this.source` the text as written and gives the grammar the hook's output.
+/// A stand-in is an ASCII word of the length of the ASCII word it replaces,
+/// so the two texts have the same byte offsets, the same lines and the same
+/// UTF-16 columns: the tree's offsets are offsets of `written`.
+pub fn extract_as_written(file_path: &str, parsed: &str, written: &str, language: &str) -> Result<EmitOut, String> {
+    if parsed.len() != written.len() {
+        return Err(format!("the text a {language} hook wrote does not keep the offsets of the text as written"));
+    }
+    extract_reading(file_path, parsed, written, language, None)
+}
+
+/// The walk: the tree of `parsed`, every text read from `source` (the same
+/// text but where `extract_as_written` is given another).
+fn extract_reading(file_path: &str, parsed: &str, source: &str, language: &str, as_written: Option<&str>) -> Result<EmitOut, String> {
     let variant = Variant::from_language(language)
         .ok_or_else(|| format!("tsjs walker does not handle language: {language}"))?;
     let grammar = langs::grammar_for(language)
@@ -414,7 +435,7 @@ pub fn extract_with(file_path: &str, source: &str, language: &str, as_written: O
     // scanners ask the platform about characters, so a text outside ASCII
     // with an error still defers, `defer:`). See crate::tree and
     // docs/design/kernel-error-trees.md. A clean file takes its UTF-8 tree.
-    let tree = crate::tree::parse(&mut parser, source, language)?;
+    let tree = crate::tree::parse(&mut parser, parsed, language)?;
 
     let mut w = Walker {
         src: source,
