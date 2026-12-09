@@ -74,6 +74,12 @@ impl<T: Clone> NestedIntervals<T> {
 pub struct BraceScopes {
     closes: HashMap<usize, usize>,
     namespaces: NestedIntervals<String>,
+    /// The named namespaces with a close, `(brace, close, name)`, sorted by
+    /// brace: what `namespaces` was built from (`namespaceAt`), for the C++
+    /// macro-method pass, which reads them at other offsets.
+    named_namespaces: Vec<(usize, usize, String)>,
+    /// The `{` of every namespace, named or not (`namespaceBraces`).
+    namespace_braces: Vec<usize>,
 }
 
 impl BraceScopes {
@@ -85,6 +91,21 @@ impl BraceScopes {
     /// The named namespaces whose braces hold `offset`, outermost first, as written.
     pub fn namespaces_at(&self, offset: usize) -> Vec<String> {
         self.namespaces.at(offset)
+    }
+
+    /// Every `{` and the `}` that closes it (`closes`).
+    pub fn closes(&self) -> &HashMap<usize, usize> {
+        &self.closes
+    }
+
+    /// The named namespaces with a close, `(brace, close, name)`, by brace.
+    pub fn named_namespaces(&self) -> impl Iterator<Item = (usize, usize, String)> + '_ {
+        self.named_namespaces.iter().cloned()
+    }
+
+    /// The `{` of every namespace, named or not (`namespaceBraces`).
+    pub fn namespace_braces(&self) -> &[usize] {
+        &self.namespace_braces
     }
 
     /// The 1-based line and the UTF-16 column of `offset`.
@@ -258,6 +279,7 @@ pub fn scan(src: &str) -> Option<BraceScopes> {
     let mut open: Vec<usize> = Vec::new();
     let mut branches: Vec<Branch> = Vec::new();
     let mut namespace_at: Vec<(usize, String)> = Vec::new();
+    let mut namespace_braces: Vec<usize> = Vec::new();
     let mut pending_namespace: Option<(String, usize)> = None;
     let mut balanced = true;
     let mut line_start = true;
@@ -391,6 +413,7 @@ pub fn scan(src: &str) -> Option<BraceScopes> {
             open.push(i);
             if pending_namespace.as_ref().is_some_and(|(_, brace)| *brace == i) {
                 let (name, _) = pending_namespace.take().unwrap();
+                namespace_braces.push(i);
                 if !name.is_empty() {
                     namespace_at.push((i, name));
                 }
@@ -410,10 +433,12 @@ pub fn scan(src: &str) -> Option<BraceScopes> {
     }
     namespace_at.sort_by_key(|(brace, _)| *brace);
     let mut namespaces = NestedIntervals::new();
+    let mut named_namespaces = Vec::new();
     for (brace, name) in namespace_at {
         if let Some(&close) = closes.get(&brace) {
-            namespaces.add(brace, close, name);
+            namespaces.add(brace, close, name.clone());
+            named_namespaces.push((brace, close, name));
         }
     }
-    Some(BraceScopes { closes, namespaces })
+    Some(BraceScopes { closes, namespaces, named_namespaces, namespace_braces })
 }

@@ -99,7 +99,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 use crate::tree::{Node, Parser};
 
-mod brace_scopes;
+pub(crate) mod brace_scopes;
 use brace_scopes::{BraceScopes, NestedIntervals};
 
 const MAX_VALUE_REF_NODES: usize = 20_000;
@@ -254,7 +254,7 @@ fn is_literal_receiver(kind: &str) -> bool {
 
 /// stripCppTemplateArgs (languages/c-cpp.ts): depth-counted removal of every
 /// balanced `<…>` group; `<` and `>` never reach the output.
-fn strip_cpp_template_args(name: &str) -> String {
+pub(crate) fn strip_cpp_template_args(name: &str) -> String {
     if !name.contains('<') {
         return name.to_string();
     }
@@ -301,7 +301,7 @@ fn recover_mangled_cpp_name(name: String) -> String {
 }
 
 /// normalizeCppReturnType (languages/c-cpp.ts).
-fn normalize_cpp_return_type(raw: &str) -> Option<String> {
+pub(crate) fn normalize_cpp_return_type(raw: &str) -> Option<String> {
     let mut t = util::js_trim(raw).to_string();
     if t.is_empty() {
         return None;

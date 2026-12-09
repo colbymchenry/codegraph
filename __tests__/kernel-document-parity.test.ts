@@ -315,13 +315,16 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Svelte', () => {
       expect(deferral('src/T.svelte', text, 0)).toMatch(/^defer: part-timeout: a typescript part ran past the document's parse budget \(timeout:/);
     });
 
-    it('part-preparse: each hook that may change a part', () => {
-      const cases: Array<[string, RegExp]> = [
-        ['<script>\n  const a = "</b>";\n</script>\n', /^defer: part-preparse: a javascript part's preParse hook may change it \(mayHoldJsx\)/],
+    it("a part JavaScript's preParse may change is read as written on the tree of the text it writes (was part-preparse)", () => {
+      // The kernel applies JavaScript's hook itself (`mayHoldJsx` was the
+      // deferral's test): no part defers for its hook any more.
+      const cases = [
+        '<script>\n  const a = "</b>";\n</script>\n',
+        '<script>\n  export const banner = <div class="b" for="x">{f()}</div>;\n  const m = require("./m");\n</script>\n<p>{g()}</p>\n',
       ];
-      for (const [i, [text, message]] of cases.entries()) {
-        expect(deferral(`src/P${i}.svelte`, text)).toMatch(message);
-        assertFallback(`src/P${i}.svelte`, text);
+      for (const [i, text] of cases.entries()) {
+        expect(deferral(`src/P${i}.svelte`, text)).toBe('(read)');
+        assertParity(`src/P${i}.svelte`, text);
       }
     });
 
@@ -509,14 +512,10 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Svelte', () => {
           for (const p of paths) {
             const hook = JSON.parse(kernel.debugDocument!('preParseHook', part, `${language}\n${p}`)) as string | null;
             const pre = EXTRACTORS[language]?.preParse?.(part, p || undefined) ?? part;
-            if (language === 'typescript' || language === 'tsx') {
-              // The kernel applies TypeScript's hook itself: no part defers for
-              // it, and the text it writes is the reference's.
-              expect(hook, `${language} ${p}: ${part}`).toBeNull();
-              expect(kernel.debugPreParse!(language, p, part) ?? part, `${language} ${p}: ${part}`).toBe(pre);
-            } else if (hook === null) {
-              expect(pre, `${language} ${p}: ${part}`).toBe(part);
-            }
+            // The kernel applies TypeScript's and JavaScript's hooks itself: no
+            // part defers for one, and the text it writes is the reference's.
+            expect(hook, `${language} ${p}: ${part}`).toBeNull();
+            expect(kernel.debugPreParse!(language, p, part) ?? part, `${language} ${p}: ${part}`).toBe(pre);
           }
         }
       }
@@ -633,7 +632,7 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Svelte', () => {
   describe('the entry', () => {
     it('takes a kind and a language: the contract lists kinds, and a kind it does not read is an error, not a deferral', () => {
       const info = kernel.contractInfo();
-      expect(info.documents).toEqual(['svelte', 'vue', 'astro', 'cfml', 'mybatis', 'liquid', 'dfm', 'razor']);
+      expect(info.documents).toEqual(['svelte', 'vue', 'astro', 'cfml', 'mybatis', 'liquid', 'dfm', 'razor', 'objcpp']);
       expect(info.refLanguages).toEqual([...REF_LANGUAGE_IDS]);
       // A Delphi form is read now (kind `dfm` in a `pascal` file); the same kind in another language is not.
       expect(() => kernel.extractDocument!('a.dfm', 'object A: TA end', 'dfm', 'svelte', BUDGET_MS)).toThrow(/reads no document of kind dfm in a svelte file/);
@@ -853,14 +852,15 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Vue', () => {
       expect(deferral('src/T.vue', text, 0)).toMatch(/^defer: part-timeout: a typescript part ran past the document's parse budget \(timeout:/);
     });
 
-    it('part-preparse: each hook that may change a part, tsx read as TypeScript', () => {
-      const cases: Array<[string, RegExp]> = [
-        ['<script>\n  const a = "</b>";\n</script>\n', /^defer: part-preparse: a javascript part's preParse hook may change it \(mayHoldJsx\)/],
-        ['<script lang="jsx">\n  const a = <b />;\n</script>\n', /^defer: part-preparse: a javascript part's preParse hook may change it \(mayHoldJsx\)/],
+    it("a part JavaScript's preParse may change is read as written (was part-preparse), tsx read as TypeScript", () => {
+      const cases = [
+        '<script>\n  const a = "</b>";\n</script>\n',
+        '<script lang="jsx">\n  const a = <b />;\n</script>\n',
+        '<script lang="jsx">\nexport default {\n  render() {\n    return <label for="name" class="field">{helper("f")}</label>;\n  }\n};\n</script>\n',
       ];
-      for (const [i, [text, message]] of cases.entries()) {
-        expect(deferral(`src/P${i}.vue`, text)).toMatch(message);
-        assertFallback(`src/P${i}.vue`, text);
+      for (const [i, text] of cases.entries()) {
+        expect(deferral(`src/P${i}.vue`, text)).toBe('(read)');
+        assertParity(`src/P${i}.vue`, text);
       }
       // JSX in a tsx part is read: TypeScript's hooks do not look for it.
       assertParity('src/Jsx.vue', '<script lang="tsx">\nconst a = <b onClick={f} />\n</script>\n');
@@ -2710,11 +2710,20 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Delphi forms', () => {
         seen.forms.push(args[0]);
         return extractDocument.apply(kernel, args);
       };
+      // A binary that applies Pascal's hook itself walks a Pascal source from its own entry point.
+      const extractFileAsWritten = kernel.extractFileAsWritten;
+      if (extractFileAsWritten) {
+        kernel.extractFileAsWritten = (...args: Parameters<typeof extractFileAsWritten>) => {
+          seen.walker.push(args[0]);
+          return extractFileAsWritten.apply(kernel, args);
+        };
+      }
       try {
         f();
       } finally {
         kernel.extractFile = extractFile;
         kernel.extractDocument = extractDocument;
+        if (extractFileAsWritten) kernel.extractFileAsWritten = extractFileAsWritten;
       }
       return seen;
     }
@@ -3019,13 +3028,14 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Razor', () => {
       expect(deferral('Pages/T.razor', `@code {\n${body}}\n`, 0)).toMatch(/^defer: part-timeout: a csharp part ran past the document's parse budget \(timeout:/);
     });
 
-    it('part-preparse: each hook that may change a script', () => {
-      const cases: Array<[string, string, RegExp]> = [
-        ['Views/P2.cshtml', '<script>\n  const a = "</b>";\n</script>\n', /^defer: part-preparse: a javascript part's preParse hook may change it \(mayHoldJsx\)/],
+    it("a script JavaScript's preParse may change is read as written (was part-preparse)", () => {
+      const cases: Array<[string, string]> = [
+        ['Views/P2.cshtml', '<script>\n  const a = "</b>";\n</script>\n'],
+        ['Views/P3.cshtml', '<script>\n  const el = <this.props.as class="x" />;\n  const m = require("./m");\n</script>\n'],
       ];
-      for (const [p, text, message] of cases) {
-        expect(deferral(p, text), p).toMatch(message);
-        assertFallback(p, text);
+      for (const [p, text] of cases) {
+        expect(deferral(p, text), p).toBe('(read)');
+        assertParity(p, text);
       }
     });
 

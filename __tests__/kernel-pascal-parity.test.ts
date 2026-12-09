@@ -242,6 +242,14 @@ describe.skipIf(!kernelBuilt)('kernel Pascal extraction parity', () => {
       walked.push(args[0]);
       return extractFile.apply(kernel, args);
     };
+    // A binary that applies Pascal's hook itself walks a `.pas` file from its own entry point.
+    const extractFileAsWritten = kernel.extractFileAsWritten;
+    if (extractFileAsWritten) {
+      kernel.extractFileAsWritten = (...args: Parameters<typeof extractFileAsWritten>) => {
+        walked.push(args[0]);
+        return extractFileAsWritten.apply(kernel, args);
+      };
+    }
     try {
       // The form reader's result, on the raw path and the decoded one, is DfmExtractor's.
       process.env.CODEGRAPH_KERNEL = '0';
@@ -266,6 +274,7 @@ describe.skipIf(!kernelBuilt)('kernel Pascal extraction parity', () => {
       expect(walked).toEqual(['src/Main.pas']);
     } finally {
       kernel.extractFile = extractFile;
+      if (extractFileAsWritten) kernel.extractFileAsWritten = extractFileAsWritten;
     }
   });
 
@@ -395,6 +404,15 @@ describe.skipIf(!kernelBuilt)('kernel Pascal extraction parity', () => {
       calls.push(language);
       return extractFile(filePath, content, language, budget, asWritten);
     }) as typeof kernel.extractFile;
+    // A binary that applies Pascal's hook itself is handed the text as written on its own entry point.
+    const ownAsWritten = kernel!.extractFileAsWritten;
+    const extractFileAsWritten = ownAsWritten?.bind(kernel);
+    if (extractFileAsWritten) {
+      kernel!.extractFileAsWritten = ((filePath: string, content: string, language: string, budget?: number) => {
+        calls.push(language);
+        return extractFileAsWritten(filePath, content, language, budget);
+      }) as typeof kernel.extractFileAsWritten;
+    }
     try {
       // A clean file and one whose tree has an error (TortureEdge.pas has a
       // stray block and a program-level `begin`; the uses clause below does
@@ -431,6 +449,7 @@ describe.skipIf(!kernelBuilt)('kernel Pascal extraction parity', () => {
       }
     } finally {
       kernel!.extractFile = extractFile;
+      if (ownAsWritten) kernel!.extractFileAsWritten = ownAsWritten;
     }
   });
 

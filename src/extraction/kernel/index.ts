@@ -52,20 +52,79 @@
  *
  * Pre-parse hooks (docs/design/kernel-preparse.md): a language's `preParse`
  * rewrites a file's text just before the grammar parses it. For a language
- * the loaded binary lists in `contractInfo().preParse` (C#, TypeScript and
- * TSX), the route hands `extractFileAsWritten` the text as written and the
- * kernel applies the hook itself, reading a re-export's statement from the
- * text as written where TypeScript's hook says so. For every other language,
+ * the loaded binary lists in `contractInfo().preParse` (C#, TypeScript, TSX,
+ * Kotlin, Pascal, PHP, Swift, VB.NET, COBOL, JavaScript and JSX, and ArkTS,
+ * whose hook is TypeScript's under its own id), the route hands
+ * `extractFileAsWritten` the text as written and the kernel applies the hook
+ * itself, reading a re-export's statement from the text as written where
+ * TypeScript's hook says so, Pascal's signatures where its hook changed the
+ * text, and every text from the text as written for JavaScript
+ * (`readAsWritten`: the tree is the rewritten text's, so no stand-in reaches
+ * the graph and the route's stand-in check, storesStandIn, is not made), and
+ * parsing a text a hook made longer (VB.NET, COBOL) under the budget the
+ * reference gives the text the hook wrote (ranPast). For every other language,
  * and with a binary that lists none, the route applies the hook here and
  * hands `extractFile` the text it wrote (the hoist, preParsedSource), as
  * before. A document's parts get their language's hook inside the kernel,
  * where it applies it, and defer the document where it does not.
+ * C's hook (`c`, listed too) can change the text's length: the kernel scales
+ * the parse budget from the base this route passes by the length of the text
+ * it wrote, as the reference does, and a timeout names that budget.
+ * C++'s hook (`cpp`, listed too, the Metal and CUDA dialects by the path) can
+ * change it the same way. An Objective-C++ file's C++ part, read one by one
+ * through extractWithGrammar, is a `cpp` text like any other: handed over as
+ * written, with the `.mm` file's path, which the hook reads as the reference
+ * does.
+ * Objective-C's hook (`objc`, listed too: React Native extern shims, then the
+ * Foundation enum macros and the lone macro lines it shares with C) keeps the
+ * text's length and reads nothing as written; an Objective-C++ file's
+ * Objective-C parts are handed over as written too.
+ * An Objective-C++ file (`.mm`) is read whole where the binary reads documents
+ * of kind `objcpp` (2026-12-08): a document in an `objc` file, named by the
+ * Objective-C++ branch of extractFromSource and by the parse worker
+ * (tryKernelExtract's and tryKernelExtractRaw's `documentKind`, as a `.cfs`
+ * file's `cfml` is named), routed with `objc`, read only when the reference
+ * could read each of its parts (the C++ and the Objective-C grammars loaded).
+ * The kernel splits it, reads its C++ items, its Objective-C and its message
+ * sends with those languages' hooks and walkers, and merges them as
+ * extractObjcpp does; where extractObjcpp gives null it gives the Objective-C
+ * reading of the whole file. The document is handed over as written (no
+ * hoist, whatever hook its language has). A document that defers (a part
+ * whose walker defers, a parse past the budget) is extractObjcpp's, its parts
+ * through this route one by one as above; so is every `.mm` file with a
+ * binary that reads no such document. A call that names no kind is a
+ * language's, whatever its path: an Objective-C++ file's part.
+ *
+ * CommonJS references (`commonJsRequireRefs`, a `require('./x')` as the
+ * file's import of the module): for a language the binary lists in
+ * `contractInfo().commonJsRequires` (JavaScript, JSX, TypeScript, TSX), a
+ * file handed to `extractFileAsWritten` comes back with them after its
+ * walker's rows (the route asks for them, its sixth argument: written on
+ * request, so an older route's four-argument call keeps its meaning), read as TreeSitterExtractor reads them (from the text the
+ * hook wrote for TypeScript and TSX, from the text as written for JavaScript
+ * and JSX), and the route reads none beside the tables, nor does the parse
+ * worker's transport carry any (KernelRawResult.requiresWritten). A file the
+ * route hoists (`extractFile`, which writes none), every file with a binary
+ * that lists none, and a document (whose parts read their own) read them
+ * here as before, from the source as written.
+ *
+ * C++ methods a file's own macros define (`appendCppMacroMethods`,
+ * cpp-macro-methods.ts): for a language the binary lists in
+ * `contractInfo().cppMacroMethods` (C++), a whole file handed to
+ * `extractFileAsWritten` comes back with them after its walker's rows when
+ * the caller asks (its seventh argument): extractFromSource asks for a C++
+ * file through tryKernelExtract, and the parse worker's fast path through
+ * tryKernelExtractRaw, which then keeps every C++ file. extractFromSource
+ * runs the TypeScript pass on any other result (kernelMintedCppMacroMethods
+ * says which): a deferred file, a timed-out one, a binary that lists none.
+ * An Objective-C++ file's C++ part is never asked for them, as the reference
+ * never runs the pass on it.
  */
 
 import * as path from 'path';
 import type { ExtractionResult, Language } from '../../types';
 import { commonJsRequireRefs } from '../commonjs-requires';
-import { indexParseBudgetMs, parseTimeoutResult } from '../parse-budget';
+import { indexParseBudgetMs, parseTimeoutResult, resolveParseTimeoutMs } from '../parse-budget';
 import { EXTRACTORS } from '../languages';
 import { isGrammarLoaded } from '../grammars';
 import {
@@ -73,6 +132,8 @@ import {
   kernelSupports,
   kernelReadsDocument,
   kernelAppliesPreParse,
+  kernelWritesCommonJsRequires,
+  kernelMintsCppMacroMethods,
   type KernelBuffers,
   type KernelModule,
 } from './loader';
@@ -85,6 +146,8 @@ import {
 } from './layout';
 
 export { getKernel, kernelSupports, kernelReadsDocument, kernelAppliesPreParse, resetKernelForTests } from './loader';
+export { kernelWritesCommonJsRequires } from './loader';
+export { kernelMintsCppMacroMethods } from './loader';
 export { decodeExtractBuffers } from './decode';
 
 /**
@@ -135,6 +198,8 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // (docs/design/kernel-error-trees.md). C reads every such file; C++ every
   // all-ASCII one (its scanner asks the platform about characters), so only
   // a C++ file with a parse error and a character outside ASCII defers.
+  // C's preParse and C++'s are applied by the kernel itself (2026-12-08,
+  // docs/design/kernel-preparse.md).
   'c',
   'cpp',
   // R7b (2026-07-20): parity swept 0-diff on ripgrep/tokio/rust-analyzer
@@ -201,6 +266,10 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // outside ASCII still defers. On the grammar in use (d6af96d) okio,
   // kotlinx.coroutines, ktor, nowinandroid, mihon and wire parse with no
   // error at all; the compiler's own broken test files are where errors are.
+  // Its preParse (`fun interface`, a qualified receiver's qualifier, a
+  // primary constructor on the line after its class, a `when` guard, `..<`,
+  // `?.()`) is applied by the kernel itself where the binary lists `kotlin`
+  // in `contractInfo().preParse` (2026-12-08), and hoisted here otherwise.
   'kotlin',
   // R7b batch 4 (2026-07-20): parity swept 0-diff on dplyr/ggplot2/shiny +
   // AnomalyDetection + full-init dump-diffs byte-identical ×3. R error
@@ -289,8 +358,9 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // 0-diff on HarmoneyOpenEye / CoolMallArkTS / the OpenHarmony samples
   // monorepo + full-init dump-diffs byte-identical; the native grammar is
   // crate tree-sitter-arkts =0.2.0, every table identical to the shipped
-  // wasm. preParse (TypeScript's, offset-preserving) rides the hoist: the
-  // kernel applies it for `typescript` and `tsx`, not yet under `arkts`. ArkTS
+  // wasm. preParse (TypeScript's, offset-preserving) is applied by the kernel
+  // under `arkts` as under `typescript` (contractInfo().preParse), its
+  // re-exports read as written there; an older binary hoists it. ArkTS
   // reads its files with parse errors natively too when the text is all
   // ASCII (2026-12-03, policy Ascii, as TypeScript), at parity in emission
   // order (docs/design/kernel-error-trees.md); one with a character outside
@@ -324,12 +394,16 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // (docs/design/kernel-error-trees.md): no Objective-C file defers for a
   // parse error, so none is parsed by both engines. A `.mm` reaches the kernel in parts
   // (objcpp-extractor.ts): its Objective-C parts here, its C++ parts as C++.
+  // Since 2026-12-08 it is read whole, a document of kind `objcpp` routed with
+  // `objc` (the header), where the binary reads one; in parts where it defers.
   // Parity 0-diff in emission order on AFNetworking / SDWebImage / Texture /
   // YYKit / realm-swift / FLEX / RestKit / ShareKit / CocoaLumberjack /
   // asi-http-request (3,314 files, 364 read from a tree with an error, 318
   // `.mm` on the engine path) + full-init graphs identical to the reference's
   // on all ten. Extraction measured 1.21x-2.48x faster than the reference on
   // the ten (realm-swift, the most error-heavy, 1.21x).
+  // Its preParse is applied by the kernel itself (2026-12-08,
+  // docs/design/kernel-preparse.md).
   'objc',
   // Pascal / Delphi (2026-12-02): the walker is at parity (0-diff on SynEdit /
   // HeidiSQL / mORMot2 / DelphiMVCFramework / DWScript / doublecmd / jcl /
@@ -348,7 +422,10 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // Pascal parse measured 1.35-2x the wasm one (Windows, 2026-12-01), so
   // there the parse alone can cost more than the reference's: what each
   // platform measured is in docs/design/kernel-error-trees.md.
-  // Signatures read the source as written: the route point passes it when
+  // Signatures read the source as written: a binary that applies Pascal's
+  // preParse itself (contractInfo().preParse) is handed the source as written
+  // and reads them from it where its own hook changed the file; for an older
+  // binary the route hoists the hook and passes the source as written when
   // preParse changed the file (signatureSourceFor). A `.dfm`/`.fmx` form never
   // reaches the walker: it is a document of kind `dfm` (documentKindOf), read
   // by the kernel's form reader where the binary has one and by DfmExtractor
@@ -409,10 +486,12 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // Svelte (2026-12-07) is at parity in emission order with the TypeScript
   // extractor on real projects, damaged and scrambled texts; a component the
   // kernel cannot be sure of (a script whose tree has an error and a
-  // character outside ASCII, a script JavaScript's preParse hook may change)
-  // defers and the TypeScript extractor reads it. A TypeScript script is read
-  // from the text TypeScript's preParse writes, applied by the kernel
-  // (2026-12-08, docs/design/kernel-preparse.md), where it deferred before.
+  // character outside ASCII) defers and the TypeScript extractor reads it. A
+  // TypeScript script is read from the text TypeScript's preParse writes,
+  // applied by the kernel (2026-12-08, docs/design/kernel-preparse.md), where
+  // it deferred before; a JavaScript script JavaScript's preParse may change
+  // is read as written on the tree of the text the hook writes, applied by
+  // the kernel, where it deferred before.
   'svelte',
   // Vue (2026-12-08) is at parity in emission order with the TypeScript
   // extractor on real projects, damaged and scrambled texts, its Options API
@@ -463,11 +542,12 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // scrambled and random texts: its `@code` / `@functions` / `@{` blocks are
   // read as C# parts, its `<script>` blocks as JavaScript or TypeScript parts
   // after their Razor is blanked. A view the kernel cannot be sure of (a
-  // part's walker deferring, a script JavaScript's preParse hook may change,
-  // a brace or a bracket the reference rescans to the end past the work
-  // budget, Razor in a script nested too deep) defers and the TypeScript
-  // extractor reads it. Its C# blocks and TypeScript scripts are read from
-  // the text their language's preParse writes, applied by the kernel.
+  // part's walker deferring, a brace or a bracket the reference rescans to
+  // the end past the work budget, Razor in a script nested too deep) defers
+  // and the TypeScript extractor reads it. Its C# blocks and TypeScript
+  // scripts are read from the text their language's preParse writes, and its
+  // JavaScript scripts as written on the tree of the text JavaScript's
+  // preParse writes, each hook applied by the kernel.
   'razor',
 ]);
 
@@ -513,6 +593,8 @@ const DOCUMENT_PART_GRAMMARS: Record<string, readonly Language[]> = {
   liquid: [],
   dfm: [],
   razor: ['csharp', 'javascript', 'typescript'],
+  // An Objective-C++ file's reads: its C++ items, its Objective-C, its message sends.
+  objcpp: ['cpp', 'objc'],
 };
 
 /** Whether the kernel reads documents of `kind` now: in the binary, and the reference's grammars for its parts loaded. */
@@ -526,8 +608,17 @@ function documentRoute(filePath: string, language: Language): string | undefined
   return kind !== undefined && isRouted(language) && documentReadable(kind) ? kind : undefined;
 }
 
+/**
+ * The language of a document kind its caller names that is no language's
+ * every file: an Objective-C++ file (`.mm`) is kind `objcpp` in an `objc`
+ * file, named by the Objective-C++ branch of extractFromSource, and routed
+ * with `objc`.
+ */
+const NAMED_KIND_LANGUAGES: Readonly<Record<string, Language>> = { objcpp: 'objc' };
+
 /** The language a document kind is routed by: the one whose files are all documents of it (`cfml` for kind `cfml`). */
 function kindLanguage(kind: string): Language | undefined {
+  if (NAMED_KIND_LANGUAGES[kind] !== undefined) return NAMED_KIND_LANGUAGES[kind];
   return (Object.keys(DOCUMENT_KINDS) as Language[]).find((language) => DOCUMENT_KINDS[language] === kind);
 }
 
@@ -551,8 +642,9 @@ const POST_PASSES: Partial<Record<Language, KernelPostPass>> = {
 
 /**
  * The preParse hoist (checklist §arch-1): a language with a `preParse` hook
- * that the loaded binary does not apply itself (c/cpp macro blanking, metal
- * #1121, cuda #1172, and every hook of a binary built before the hooks) has
+ * that the loaded binary does not apply itself (every hook of a binary built
+ * before the hooks; for one that lists `cpp`, the C++ macro blanking with its
+ * metal #1121 and cuda #1172 dialects is the kernel's) has
  * it applied HERE, before the kernel call, so both arms parse identical bytes.
  * The wasm fallback path is untouched — TreeSitterExtractor applies the same
  * hook itself on the RAW source it receives, so a kernel error/defer still
@@ -577,6 +669,9 @@ function preParsedSource(filePath: string, source: string, language: Language): 
  * as written by its kind's reader.
  */
 function hoistedSource(filePath: string, source: string, language: Language, documentKind?: string): string | undefined {
+  // A document named by its caller is read from its text as written too,
+  // whatever hook its file's language has (Objective-C's, for a `.mm` file).
+  if (documentKind !== undefined) return source;
   if (documentKind === undefined && documentKindOf(filePath, language) === undefined && kernelAppliesPreParse(language)) {
     return undefined;
   }
@@ -587,7 +682,9 @@ function hoistedSource(filePath: string, source: string, language: Language, doc
  * The source as written, for the kernel to read signatures from, when the
  * language's signatures read it (`signatureAsWritten`: Pascal, whose preParse
  * blanks parameter attributes a signature still shows) and preParse changed
- * the file. Undefined otherwise, which leaves the kernel call as it was.
+ * the file. Undefined otherwise, which leaves the kernel call as it was. Only
+ * for a hoisted call: a binary that applies the language's hook itself has the
+ * source as written as its input (`extractFileAsWritten`).
  */
 function signatureSourceFor(source: string, pre: string, language: Language): string | undefined {
   return pre !== source && EXTRACTORS[language]?.signatureAsWritten === true ? source : undefined;
@@ -625,9 +722,13 @@ function keepsReExportsAsWritten(source: string, pre: string, language: Language
 /**
  * Whether the kernel stored a stand-in that the language's `preParse` wrote
  * where the file writes something else (`readAsWritten`: a reserved word as a
- * JSX name, #3498). The kernel reads the bytes it parsed, so the file is then
- * the wasm extractor's, which reads it as written. Nearly every such file
- * stores none: the renamed word is an attribute's name in a function's body.
+ * JSX name, #3498), for a hoisted file: given the hook's output, the kernel
+ * reads the bytes it parsed, so the file is then the wasm extractor's, which
+ * reads it as written. Nearly every such file stores none: the renamed word
+ * is an attribute's name in a function's body. A binary that applies the
+ * hook itself (`contractInfo().preParse`) reads every text as written, so
+ * nothing it stores can hold a stand-in, and the check is not made (`pre` is
+ * undefined for such a file).
  */
 function storesStandIn(source: string, pre: string, language: Language, arena: Buffer): boolean {
   if (pre === source) return false;
@@ -687,7 +788,8 @@ export function kernelRoutes(language: Language): boolean {
  * any other file by its language, from the source as written where the
  * kernel applies the language's hook itself (`pre` undefined,
  * `extractFileAsWritten`) and from the hoist's output otherwise
- * (`extractFile`).
+ * (`extractFile`). `mintMacroMethods`: ask `extractFileAsWritten` for the
+ * methods the file's own macros define (macroMethodsMintedByKernel).
  */
 function kernelExtract(
   kernel: KernelModule,
@@ -696,12 +798,80 @@ function kernelExtract(
   pre: string | undefined,
   language: Language,
   budgetMs: number,
-  documentKind?: string
+  documentKind?: string,
+  mintMacroMethods = false
 ): KernelBuffers {
   const kind = documentKind ?? documentRoute(filePath, language);
   if (kind !== undefined) return kernel.extractDocument!(filePath, pre ?? source, kind, language, budgetMs);
-  if (pre === undefined) return kernel.extractFileAsWritten!(filePath, source, language, budgetMs);
+  // The kernel scales the budget from its base by the length of the text
+  // the hook wrote, as the reference does (C's hook can change it); the
+  // sixth argument asks for the file's CommonJS references.
+  if (pre === undefined) {
+    return kernel.extractFileAsWritten!(
+      filePath,
+      source,
+      language,
+      budgetMs,
+      resolveParseTimeoutMs(process.env.CODEGRAPH_PARSE_TIMEOUT_MS),
+      kernelWritesCommonJsRequires(language),
+      mintMacroMethods
+    );
+  }
   return kernel.extractFile(filePath, pre, language, budgetMs, signatureSourceFor(source, pre, language));
+}
+
+/**
+ * The budget a parse that ran past it was given. A file the route hoisted is
+ * parsed under `budgetMs`, computed from the text it handed over. A file
+ * whose hook the kernel applied (`pre` undefined) is parsed under the budget
+ * the reference gives the text the hook wrote (`indexParseBudgetMs(parsed.length)`
+ * in TreeSitterExtractor), which differs where the hook changes the text's
+ * length across a step (VB.NET appends a line feed, COBOL shifts a
+ * free-format file seven columns, C's can make it shorter or longer): the
+ * kernel scales the base this route passes by that text's length and names
+ * the budget in its `timeout:` message ("the parse ran past its {ms}ms budget").
+ */
+function ranPast(message: string, pre: string | undefined, budgetMs: number): number {
+  if (pre !== undefined) return budgetMs;
+  const named = /ran past its (\d+)ms budget/.exec(message);
+  return named ? Number(named[1]) : budgetMs;
+}
+
+/**
+ * Whether the kernel's buffers already hold the file's CommonJS references:
+ * the route handed it the source as written (`pre` undefined, so
+ * `extractFileAsWritten`, which it then asked for them) and the binary
+ * writes them for the language. When
+ * not, they are read beside the tables (commonJsRequireRefs), as before.
+ */
+function requiresWrittenByKernel(pre: string | undefined, language: Language): boolean {
+  return pre === undefined && kernelWritesCommonJsRequires(language);
+}
+
+/**
+ * Whether the kernel's buffers will hold the methods the file's own macros
+ * define: the caller asked, the route handed the kernel the source as written
+ * (`pre` undefined, so `extractFileAsWritten`), and the binary mints them for
+ * the language. When not, extractFromSource runs the TypeScript pass.
+ */
+function macroMethodsMintedByKernel(asked: boolean, pre: string | undefined, language: Language): boolean {
+  return asked && pre === undefined && kernelMintsCppMacroMethods(language);
+}
+
+/**
+ * The results whose macro-defined methods the kernel minted
+ * (kernelMintedCppMacroMethods): kept beside the result, so its shape is the
+ * reference's.
+ */
+const mintedByKernel = new WeakSet<ExtractionResult>();
+
+/**
+ * Whether the kernel minted the methods the file's own macros define into
+ * `result` (tryKernelExtract asked, and the binary mints them): the caller
+ * then runs no TypeScript pass on it.
+ */
+export function kernelMintedCppMacroMethods(result: ExtractionResult): boolean {
+  return mintedByKernel.has(result);
 }
 
 /** Warned-once registry so a broken language logs a single line, not one per file. */
@@ -781,6 +951,12 @@ export interface KernelRawResult {
   buffers: NonNullable<ExtractionResult['kernelBuffers']>;
   counts: { nodes: number; edges: number; refs: number };
   errors: ExtractionResult['errors'];
+  /**
+   * The buffers hold the file's CommonJS references (the binary writes them,
+   * `contractInfo().commonJsRequires`): the caller's transport carries none.
+   * False: the caller reads them beside the tables (commonJsRequireRefs).
+   */
+  requiresWritten: boolean;
 }
 
 /**
@@ -795,32 +971,46 @@ export interface KernelRawResult {
  * written in the kernel, and takes this path). A document (a Svelte component, a Delphi form) takes it as a
  * language does: the store worker decodes its rows with the file's language,
  * as tryKernelExtract does, and nothing is read beside its tables.
+ * A C++ file asks the kernel for the methods its own macros define, which a
+ * binary that mints them (`contractInfo().cppMacroMethods`) writes after its
+ * walker's rows; the parse worker takes this path for a C++ file that may
+ * define one only with such a binary.
  */
 export function tryKernelExtractRaw(
   filePath: string,
   source: string,
-  language: Language
+  language: Language,
+  // A document kind the caller names, as tryKernelExtract's (an
+  // Objective-C++ file's `objcpp`, from the parse worker).
+  documentKind?: string
 ): KernelRawResult | null {
-  if (!kernelRoutes(language) || POST_PASSES[language] || unreadDocument(filePath, language)) return null;
+  if (documentKind !== undefined ? !namedDocumentRoutes(documentKind) || POST_PASSES[language] : !kernelRoutes(language) || POST_PASSES[language] || unreadDocument(filePath, language)) return null;
+  const kind = documentKind ?? documentKindOf(filePath, language);
   if (!source.isWellFormed()) return null; // a lone surrogate half: the reference's (see tryKernelExtract)
   const kernel = getKernel();
   if (!kernel) return null;
-  if (kernelDeferred(filePath, source, language)) return null; // already deferred
-  if (takeTimedOut(filePath, source, language) !== null) return null; // already timed out
+  if (kernelDeferred(filePath, source, language, kind)) return null; // already deferred
+  if (takeTimedOut(filePath, source, language, kind) !== null) return null; // already timed out
   // Undefined: the kernel applies the language's hook itself (hoistedSource).
-  const pre = hoistedSource(filePath, source, language);
+  const pre = hoistedSource(filePath, source, language, documentKind);
   if (pre !== undefined && pre !== source && !pre.isWellFormed()) return null;
   // Its signatures come from the source as written, which needs the decoded path.
   if (pre !== undefined && keepsReExportsAsWritten(source, pre, language)) return null;
+  // For the text as written when the kernel applies the hook, which moves it
+  // to the text the hook wrote where that is longer (ranPast).
   const budgetMs = indexParseBudgetMs((pre ?? source).length);
+  // A whole file (this result stands for extractFromSource's): its
+  // macro-defined methods are asked for (the parse worker keeps a C++ file
+  // on this path only when the binary mints them).
+  const mint = macroMethodsMintedByKernel(language === 'cpp', pre, language);
   try {
-    const buffers = kernelExtract(kernel, filePath, source, pre, language, budgetMs);
+    const buffers = kernelExtract(kernel, filePath, source, pre, language, budgetMs, documentKind, mint);
     const meta = buffers.meta;
     if (meta.readUInt8(LAYOUT_META.version) !== LAYOUT_ABI) {
       throw new Error(`kernel buffer ABI ${meta.readUInt8(0)} != expected ${LAYOUT_ABI}`);
     }
     if (pre !== undefined && storesStandIn(source, pre, language, buffers.arena)) {
-      deferSlot = { filePath, source, language, kind: documentKindOf(filePath, language), pre };
+      deferSlot = { filePath, source, language, kind, pre };
       return null;
     }
     const counts = {
@@ -836,16 +1026,16 @@ export function tryKernelExtractRaw(
         buffers.arena.toString('utf8', errorsOff, errorsOff + errorsLen)
       ) as ExtractionResult['errors'];
     }
-    return { buffers, counts, errors };
+    return { buffers, counts, errors, requiresWritten: requiresWrittenByKernel(pre, language) };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (message.includes('defer:')) {
-      deferSlot = { filePath, source, language, kind: documentKindOf(filePath, language), pre };
+      deferSlot = { filePath, source, language, kind, pre };
       return null;
     }
     // The decoded path (extractFromSource) records the timeout from the slot.
     if (message.startsWith('timeout:')) {
-      timeoutSlot = { filePath, source, language, kind: documentKindOf(filePath, language), budgetMs };
+      timeoutSlot = { filePath, source, language, kind, budgetMs: ranPast(message, pre, budgetMs) };
       return null;
     }
     if (!warned.has(language)) {
@@ -877,7 +1067,8 @@ export function materializeKernelResult(
     language
   );
   decoded.durationMs = result.durationMs;
-  // References read beside the tables (a CommonJS `require`) ride on the transport.
+  // References read beside the tables (a CommonJS `require`) ride on the
+  // transport; none where the kernel wrote them into the buffers.
   if (result.unresolvedReferences.length > 0) pushAll(decoded.unresolvedReferences, result.unresolvedReferences);
   return decoded;
 }
@@ -902,7 +1093,10 @@ export function tryKernelExtract(
   // A document kind the caller names (the CFML branch of extractFromSource,
   // whose `.cfs` document has its own part's language: see the header). Read
   // as that kind when it routes; without one, the language decides.
-  documentKind?: string
+  documentKind?: string,
+  // Ask for the methods the file's own macros define (extractFromSource, for
+  // a whole C++ file); kernelMintedCppMacroMethods says whether they came.
+  mintCppMacroMethods = false
 ): ExtractionResult | null {
   if (documentKind !== undefined ? !namedDocumentRoutes(documentKind) : !kernelRoutes(language) || unreadDocument(filePath, language)) return null;
   const kind = documentKind ?? documentKindOf(filePath, language);
@@ -918,9 +1112,12 @@ export function tryKernelExtract(
   // it cannot hold.
   const pre = hoistedSource(filePath, source, language, documentKind);
   if (pre !== undefined && pre !== source && !pre.isWellFormed()) return null;
+  // For the text as written when the kernel applies the hook, which moves it
+  // to the text the hook wrote where that is longer (ranPast).
   const budgetMs = indexParseBudgetMs((pre ?? source).length);
+  const mint = macroMethodsMintedByKernel(mintCppMacroMethods, pre, language);
   try {
-    const buffers = kernelExtract(kernel, filePath, source, pre, language, budgetMs, documentKind);
+    const buffers = kernelExtract(kernel, filePath, source, pre, language, budgetMs, documentKind, mint);
     if (pre !== undefined && storesStandIn(source, pre, language, buffers.arena)) {
       deferSlot = { filePath, source, language, kind, pre };
       return null;
@@ -928,8 +1125,10 @@ export function tryKernelExtract(
     const result = decodeExtractBuffers(buffers, filePath, language);
     if (pre !== undefined && keepsReExportsAsWritten(source, pre, language)) restoreReExportSignatures(result, source);
     POST_PASSES[language]?.(result, source);
-    // Read beside the tables, as TreeSitterExtractor does (a CommonJS `require`).
-    pushAll(result.unresolvedReferences, commonJsRequireRefs(filePath, source, language));
+    // Read beside the tables, as TreeSitterExtractor does (a CommonJS
+    // `require`), unless the kernel wrote them after its walker's rows.
+    if (!requiresWrittenByKernel(pre, language)) pushAll(result.unresolvedReferences, commonJsRequireRefs(filePath, source, language));
+    if (mint) mintedByKernel.add(result);
     result.durationMs = Date.now() - t0;
     return result;
   } catch (err) {
@@ -944,8 +1143,9 @@ export function tryKernelExtract(
     // A parse that ran past its budget is the file's result: the wasm path
     // runs the same tree-sitter and would spend the budget again.
     if (message.startsWith('timeout:')) {
-      timeoutSlot = { filePath, source, language, kind, budgetMs };
-      return parseTimeoutResult(filePath, budgetMs);
+      const ran = ranPast(message, pre, budgetMs);
+      timeoutSlot = { filePath, source, language, kind, budgetMs: ran };
+      return parseTimeoutResult(filePath, ran);
     }
     if (!warned.has(language)) {
       warned.add(language);
