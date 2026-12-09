@@ -81,6 +81,12 @@ const ENGINE_TAG = 'v1.6.5';
  */
 const REAL_FILES = [
   {
+    project: 'real/jsoup-query-parser',
+    why: '#3720: parentheses in Java literals must not change which overload a call reaches',
+    url: 'https://raw.githubusercontent.com/jhy/jsoup/d90d57521d931db7bf7ee464a4c0a1a9293db088/src/main/java/org/jsoup/select/QueryParser.java',
+    sha256: '5871c7de12f389ada2478b260ff8a3e0c144cfdf1893f5d9c74f76fb3e9489c2',
+  },
+  {
     project: 'real/echarts-min',
     why: '#3501: minified bundles that hung the pass that links events to listeners',
     tarball: 'https://registry.npmjs.org/echarts/-/echarts-4.0.4.tgz',

@@ -39617,7 +39617,20 @@ function cppParenListIn(text: string, column: number, name: string): string | nu
   if (open < 0) return null;
   let depth = 0;
   for (let i = open; i < text.length; i++) {
-    if (text[i] === '(') depth++;
+    const ch = text[i];
+    if (ch === '"' || ch === "'") {
+      i++;
+      while (i < text.length && text[i] !== ch) i += text[i] === '\\' ? 2 : 1;
+      if (i >= text.length) return null;
+    } else if (ch === '/' && text[i + 1] === '/') {
+      const end = text.indexOf('\n', i + 2);
+      if (end < 0) return null;
+      i = end;
+    } else if (ch === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      if (end < 0) return null;
+      i = end + 1;
+    } else if (ch === '(') depth++;
     else if (text[i] === ')' && --depth === 0) return text.slice(open + 1, i);
   }
   return null;
