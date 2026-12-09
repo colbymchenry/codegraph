@@ -16,6 +16,7 @@ const FILES: Record<string, string> = {
 public class CommandLine {
     public static Builder builder() { return new Builder(); }
     public static final class Builder {
+        public Builder hasArg() { return this; }
         public CommandLine get() { return new CommandLine(); }
     }
 }
@@ -36,6 +37,31 @@ public class Outer {
     }
     public static class Factory {
         public static Builder make() { return new Builder(); }
+    }
+}
+`,
+  'src/a/Base.java': `package a;
+public class Base {
+    public static class Builder {
+        public Object get() { return null; }
+    }
+}
+`,
+  'src/a/Shell.java': `package a;
+public class Shell {
+    public static class Builder {
+        public Object get() { return null; }
+    }
+    public static class Sub extends Base {
+        public static Builder make() { return null; }
+    }
+}
+`,
+  'src/a/Gen.java': `package a;
+public class Gen {
+    public static <T> Builder<T> builder() { return new Builder<>(); }
+    public static final class Builder<T> {
+        public Gen get() { return new Gen(); }
     }
 }
 `,
@@ -60,6 +86,9 @@ public class Use {
     Option local() { Option.Builder b = Option.builder("a"); return b.get(); }
     CommandLine other() { return CommandLine.builder().get(); }
     Outer outer() { return Outer.Factory.make().get(); }
+    Object inherited() { return Shell.Sub.make().get(); }
+    Gen generic() { return Gen.builder().get(); }
+    Option chained() { return Option.builder("a").hasArg().get(); }
     void topLevel() { Maker.make().run(); }
     void absent() { Option.builder("a").missing(); }
 }
@@ -118,6 +147,22 @@ describe.each(['default', 'wasm'])('a factory\'s nested return type is read wher
 
   it('a nested type of a class enclosing the factory\'s class', () => {
     expect(use('outer')).toEqual(['method Outer.Builder.get', 'method Outer.Factory.make']);
+  });
+
+  it('a generic return type', () => {
+    expect(use('generic')).toEqual(['method Gen.Builder.get', 'method Gen.builder']);
+  });
+
+  it('the next link of a longer chain', () => {
+    expect(use('chained')).toContain('method Option.Builder.hasArg');
+    expect(use('chained')).not.toContain('method CommandLine.Builder.hasArg');
+  });
+
+  it('not a class around the factory\'s class when that class inherits a type of the name', () => {
+    // In Sub, `Builder` may be the one Base declares: javac reads a member
+    // type the class inherits before one a class around it declares.
+    expect(use('inherited')).toContain('method Shell.Sub.make');
+    expect(use('inherited')).not.toContain('method Shell.Builder.get');
   });
 
   it('not the type of that name the calling file imports', () => {

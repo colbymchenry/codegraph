@@ -23638,12 +23638,17 @@ function javaFactoryNestedReturnType(factoryClass: string, factoryMethod: string
     const segs = factory.qualifiedName.split('::');
     let nested: Node | undefined;
     // Each class around the factory, innermost first; the package ends the walk.
-    for (let end = segs.length - 1; end > 0 && !nested; end--) {
+    for (let end = segs.length - 1; end > 0; end--) {
       if (!/^[A-Z]/.test(segs[end - 1]!)) break;
-      const types = context.getNodesByQualifiedName([...segs.slice(0, end), ret].join('::'))
-        .filter((t) => t.language === 'java' && JAVA_TYPE_KINDS_VISIBLE.has(t.kind) && t.filePath === factory.filePath);
+      const javaType = (t: Node): boolean => t.language === 'java' && JAVA_TYPE_KINDS_VISIBLE.has(t.kind) && t.filePath === factory.filePath;
+      const types = context.getNodesByQualifiedName([...segs.slice(0, end), ret].join('::')).filter(javaType);
       if (types.length > 1) return undefined;
       nested = types[0];
+      if (nested) break;
+      // A member type the class inherits comes before one a class around it
+      // declares, and its supertypes may declare one of the name: stop here.
+      const owners = context.getNodesByQualifiedName(segs.slice(0, end).join('::')).filter(javaType);
+      if (owners.length !== 1 || javaHeaderSupertypes(owners[0]!, context).length > 0) return undefined;
     }
     if (!nested || (found && found.id !== nested.id)) return undefined;
     found = nested;
