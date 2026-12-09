@@ -2961,6 +2961,9 @@ export class TreeSitterExtractor {
 
   private extractClass(node: SyntaxNode, kind: NodeKind = 'class'): void {
     if (!this.extractor) return;
+    // A Cython struct, union or enum the preParse wrote as a `class`.
+    const declared = kind === 'class' ? this.declarationAsWritten(node) : undefined;
+    if (declared) kind = declared.kind;
 
     // Skip forward declarations / elaborated type references (`class Foo;`) in
     // languages that opt in — bodiless there means "not a definition", so it
@@ -3016,6 +3019,7 @@ export class TreeSitterExtractor {
     // Visit all children for methods and properties
     for (const child of body.namedChildren) {
       if (child) {
+        if (kind === 'enum' && declared) this.extractCythonEnumMembers(child);
         this.visitNode(child);
       }
     }
@@ -3335,6 +3339,37 @@ export class TreeSitterExtractor {
       }
     }
     this.nodeStack.pop();
+  }
+
+  /**
+   * The declaration the source as written holds where `node` starts, when
+   * preParse changed the text and the extractor reads it there
+   * (`declarationAsWritten`): a Cython struct, union, enum or `ctypedef`.
+   */
+  private declarationAsWritten(node: SyntaxNode): { kind: NodeKind; signature?: string } | undefined {
+    if (this.sourceAsWritten === null || !this.extractor?.declarationAsWritten) return undefined;
+    return this.extractor.declarationAsWritten(this.sourceAsWritten, node.startIndex);
+  }
+
+  /**
+   * The members a statement of a Cython enum's body names: `RED = 1`, `RED`,
+   * `RED, GREEN` (an enum written on one line), each an `enum_member` on its
+   * name. Mirrored in the kernel (python.rs `extract_cython_enum_members`).
+   */
+  private extractCythonEnumMembers(statement: SyntaxNode): void {
+    let names: SyntaxNode[] = [];
+    if (statement.type === 'expression_statement') {
+      const only = statement.namedChildCount === 1 ? statement.namedChild(0) : null;
+      if (only?.type === 'assignment') {
+        const left = getChildByField(only, 'left');
+        if (left?.type === 'identifier') names = [left];
+      } else {
+        // `RED` or `RED, GREEN` (the statement holds the names) or `RED,` (a tuple).
+        const parts = only?.type === 'tuple' || only?.type === 'expression_list' ? only.namedChildren : statement.namedChildren;
+        names = parts.filter((c): c is SyntaxNode => c?.type === 'identifier');
+      }
+    }
+    for (const name of names) this.createNode('enum_member', getNodeText(name, this.source), name);
   }
 
   /**
@@ -4802,10 +4837,12 @@ export class TreeSitterExtractor {
         // Skip if name starts with lowercase and looks like a function call result
         // Python constants are usually UPPER_CASE
         const initSignature = initSignatureOf(right ? getNodeText(right, this.source) : undefined);
+        // A Cython `ctypedef` the preParse wrote as `name = ...`.
+        const declared = this.declarationAsWritten(node);
 
-        assigned = this.createNode(kind, name, node, {
+        assigned = this.createNode(declared?.kind ?? kind, name, node, {
           docstring,
-          signature: initSignature,
+          signature: declared ? declared.signature : initSignature,
         });
       }
       // Walk the initializer ATTRIBUTED to the assigned name (#693). A

@@ -18,11 +18,12 @@ in UTF-16 code units: they replace a construct the grammar lacks with spaces (`#
 `type` in TypeScript's `export type *`, `in` and `out` in a type parameter list, Flow's own
 syntax), a brace with a bracket (PHP), or move a unit to another line (Swift); VB.NET's and
 COBOL's make it longer. `TreeSitterExtractor.extract` applies it and then reads
-everything from the text it wrote, with three exceptions, each a flag of the extractor:
+everything from the text it wrote, with four exceptions, each a flag of the extractor:
 
 | Flag | Language | What is read from the text as written |
 |---|---|---|
 | `signatureAsWritten` | Pascal; Python, for a Cython file (`.pyx`, `.pxd`, `.pxi`) | every signature |
+| `declarationAsWritten(written, offset)` | Python, for a Cython file | the kind of a class or an assignment the hook wrote over a struct, union, enum or `ctypedef` (and a `ctypedef`'s signature, its line) |
 | `reExportAsWritten(source)` | TypeScript | a re-export's import node (`importSource`): its statement and its module name, when the hook changed the text and blanks an `export type *` in the text as written |
 | `readAsWritten` + `standInStored(arena)` | JavaScript | every text: the grammar gets the rewritten text, the walker reads the file's own |
 

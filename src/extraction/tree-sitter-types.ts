@@ -96,6 +96,15 @@ export interface LanguageExtractor {
    */
   reExportAsWritten?: (source: string) => boolean;
   /**
+   * The kind (and signature) of the declaration the text as written holds at
+   * the start of a class or variable the tree yields, when `preParse` changed
+   * the text: Python reads a Cython file's structs, unions, enums and
+   * `ctypedef`s there (#1819), which its preParse writes as a `class` or an
+   * assignment at the same offset. Undefined keeps the tree's kind. Mirrored
+   * in the kernel (python.rs `declaration_as_written`).
+   */
+  declarationAsWritten?: (written: string, offset: number) => { kind: NodeKind; signature?: string } | undefined;
+  /**
    * Give `preParse`'s output to the grammar only, and read every text from the
    * source as the file has it: for a `preParse` that writes a stand-in where
    * the file writes something the grammar refuses (a reserved word as a JSX

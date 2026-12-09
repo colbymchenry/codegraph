@@ -144,3 +144,30 @@ cdef class WeekOffset(Offset):
 
     def apply(self, Offset other not None):
         return self._get_offset_day(other) + scale(1.0)
+
+
+cdef union Number:
+    int64_t i
+    double f
+
+ctypedef struct pair_struct:
+    int64_t left, right
+
+ctypedef union raw_t:
+    char bytes[8]
+    int64_t value
+
+ctypedef enum Flags:
+    FLAG_A = 1,
+    FLAG_B,
+
+cdef public enum Visibility:
+    """Members on lines of their own, one with a trailing comma."""
+    HIDDEN,
+    SHOWN
+
+ctypedef public int64_t index_t  # an alias with a comment
+ctypedef const char* name_t "const char *"
+ctypedef struct named_t "c_named_t":
+    int x
+ctypedef double vec_t[4]

@@ -16,7 +16,7 @@ import { CodeGraph } from '../src';
 import { extractFromSource } from '../src/extraction';
 import { detectLanguage, isSourceFile, initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
 import { EXTRACTORS } from '../src/extraction/languages';
-import { preParseCython } from '../src/extraction/languages/cython-preparse';
+import { cythonDeclarationAt, preParseCython } from '../src/extraction/languages/cython-preparse';
 import type { ExtractionResult } from '../src/types';
 
 const FIXTURE = fs.readFileSync(path.join(__dirname, 'fixtures', 'kernel-parity', 'Torture.pyx'), 'utf8');
@@ -86,6 +86,23 @@ describe('Cython: the preParse', () => {
     expect(line('cdef class A:\n    cpdef int f(self)\n', 'm.pxd')).toBe('if 1        :\n    pass             \n');
   });
 
+  it('the declaration as written at an offset (the cases of python.rs `cython_declarations_as_written`)', () => {
+    const kind = (s: string) => cythonDeclarationAt(s, 0)?.kind;
+    expect(kind('cdef struct S:')).toBe('struct');
+    expect(kind('cdef packed struct S:')).toBe('struct');
+    expect(kind('packed struct S:')).toBe('struct');
+    expect(kind('cdef public union U:')).toBe('union');
+    expect(kind('cpdef enum E:')).toBe('enum');
+    expect(kind('ctypedef enum E:')).toBe('enum');
+    expect(kind('cdef class C:')).toBeUndefined();
+    expect(kind('class C:')).toBeUndefined();
+    expect(kind('cdef struct_t x = 1')).toBeUndefined();
+    expect(kind('x = 1')).toBeUndefined();
+    expect(cythonDeclarationAt('ctypedef fused real:\n    float\n', 0)).toEqual({ kind: 'type_alias', signature: 'ctypedef fused real:' });
+    expect(cythonDeclarationAt('ctypedef long n_t "x#y"  # note\r\nz', 0)).toEqual({ kind: 'type_alias', signature: 'ctypedef long n_t "x#y"' });
+    expect(cythonDeclarationAt('    cdef enum E:', 4)?.kind).toBe('enum');
+  });
+
   it('every pandas-shaped construct in the fixture parses without an error', async () => {
     await initGrammars();
     await loadGrammarsForLanguages(['python']);
@@ -139,13 +156,48 @@ describe('Cython: what a file yields', () => {
     expect(refs('extends')).toEqual(['Offset']);
   });
 
-  it('structs, unions and enums are classes; ctypedefs and fused types are names', () => {
-    for (const name of ['Moments', 'Packed', 'Resolution', 'Inline']) expect(node('class', name), name).toBeDefined();
+  it('structs, unions and enums keep their kinds, read from the text as written', () => {
+    // cdef, packed, ctypedef, and a C name string after the name.
+    for (const name of ['Moments', 'Packed', 'pair_struct', 'named_t']) expect(node('struct', name), name).toBeDefined();
+    for (const name of ['Number', 'raw_t']) expect(node('union', name), name).toBeDefined();
+    for (const name of ['Resolution', 'Inline', 'Flags', 'Visibility']) expect(node('enum', name), name).toBeDefined();
+    // Only a cdef class is a class.
+    expect(result.nodes.filter((n) => n.kind === 'class').map((n) => n.name)).toEqual(['Offset', 'WeekOffset']);
     expect(result.nodes.some((n) => n.name === 'Forward')).toBe(false); // a forward declaration
-    for (const name of ['uint64_alias', 'scale_func', 'pair_t', 'numeric_t']) {
-      expect(node('variable', name)?.signature, name).toBe('= ...');
-    }
-    // An anonymous enum's members, and DEF constants, are module names.
+  });
+
+  it("an enum's members: assigned, bare, on one line, with trailing commas", () => {
+    const members = (owner: string): string[] =>
+      result.nodes.filter((n) => n.kind === 'enum_member' && n.qualifiedName.startsWith(`${owner}::`)).map((n) => n.name);
+    expect(members('Resolution')).toEqual(['RESO_NS', 'RESO_US']);
+    expect(members('Inline')).toEqual(['RED', 'GREEN']);
+    expect(members('Flags')).toEqual(['FLAG_A', 'FLAG_B']);
+    expect(members('Visibility')).toEqual(['HIDDEN', 'SHOWN']);
+    expect(node('enum_member', 'Inline::GREEN')).toMatchObject({ startLine: 61, startColumn: 23 });
+    // A struct's fields are not members.
+    expect(result.nodes.some((n) => n.name === 'mean' || n.name === 'm2')).toBe(false);
+  });
+
+  it('ctypedef aliases and fused types are type aliases, signed as written', () => {
+    const aliases = Object.fromEntries(result.nodes.filter((n) => n.kind === 'type_alias').map((n) => [n.name, n.signature]));
+    expect(aliases).toEqual({
+      uint64_alias: 'ctypedef unsigned long long uint64_alias',
+      scale_func: 'ctypedef double (*scale_func)(double value) noexcept nogil',
+      pair_t: 'ctypedef (int64_t, int64_t) pair_t',
+      numeric_t: 'ctypedef fused numeric_t:',
+      // The comment is left out; a C name string is kept.
+      index_t: 'ctypedef public int64_t index_t',
+      name_t: 'ctypedef const char* name_t "const char *"',
+      vec_t: 'ctypedef double vec_t[4]',
+    });
+  });
+
+  it('a .py file keeps the kinds the tree gives, whatever its text says', () => {
+    const py = extractFromSource('src/plain.py', 'class Moments:\n    pass\n\nalias = ...\n');
+    expect(py.nodes.filter((n) => n.kind !== 'file').map((n) => `${n.kind}:${n.name}`)).toEqual(['class:Moments', 'variable:alias']);
+  });
+
+  it('module names: an anonymous enum\'s members and DEF constants', () => {
     expect(node('variable', 'MAX_DEPTH')?.signature).toBe('= 32');
     expect(node('variable', 'BUFFER_SIZE')?.signature).toBe('= 64');
   });
@@ -276,18 +328,26 @@ def make():
     // A name the .pyx defines resolves there; one only the .pxd defines (an
     // enum, a struct, an inline function) resolves to the .pxd.
     expect(targets('offsets.pyx', OFFSETS, 'imports')).toEqual([
-      `class:DtypeCode@${PXD}`,
       `class:Holder@${PYX}`,
-      `class:dtstruct@${PXD}`,
+      `enum:DtypeCode@${PXD}`,
       `file:np_datetime.pyx@${PYX}`,
       `function:is_leap@${PXD}`,
       `function:to_ordinal@${PYX}`,
+      `struct:dtstruct@${PXD}`,
     ]);
     expect(targets('_get_offset_day', OFFSETS, 'calls')).toEqual([`function:is_leap@${PXD}`, `function:to_ordinal@${PYX}`]);
     expect(targets('holder', OFFSETS, 'instantiates')).toEqual([`class:Holder@${PYX}`]);
 
     // The .pxd's prototypes and class declaration are not a second definition.
     const pxdNodes = cg.getNodesInFile(PXD).map((n) => `${n.kind}:${n.name}`).sort();
-    expect(pxdNodes).toEqual(['class:DtypeCode', 'class:dtstruct', 'file:np_datetime.pxd', 'function:is_leap', 'import:libc.stdint']);
+    expect(pxdNodes).toEqual([
+      'enum:DtypeCode',
+      'enum_member:CODE_NS',
+      'enum_member:CODE_US',
+      'file:np_datetime.pxd',
+      'function:is_leap',
+      'import:libc.stdint',
+      'struct:dtstruct',
+    ]);
   });
 });

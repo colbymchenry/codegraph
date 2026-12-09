@@ -37,10 +37,14 @@
  * - `cdef struct Name:`, `ctypedef struct Name:`, `cpdef enum Name:` (and
  *   union, packed) become `class Name:`; a struct's fields are declarations as
  *   above, an enum's members are Python already. A forward declaration
- *   (`cdef struct Name`) becomes `pass`.
+ *   (`cdef struct Name`) becomes `pass`. The extractor reads the kind back
+ *   from the text as written at the class's offset (`cythonDeclarationAt`):
+ *   a struct, union or enum node, and an enum's members.
  * - `ctypedef <type> name` and `ctypedef fused name:` become `name = ...` (a
- *   function-pointer typedef names the alias inside its parentheses); a fused
- *   type's list of types is blanked.
+ *   function-pointer typedef names the alias inside its parentheses, a C name
+ *   string or an array's dimensions may follow the name); a fused type's list
+ *   of types is blanked. The extractor makes each a type alias whose
+ *   signature is its line as written.
  * - `cdef extern from "header.h":` becomes `pass` and every line of its block
  *   is blanked: what it declares is C, defined elsewhere.
  * - Casts (`<int64_t>x`, `<int64_t*>ptr`, `<object>`, `<_Timestamp?>`) and
@@ -62,6 +66,66 @@
 
 /** Whether a file is a Cython source, by its extension (the hook's gate). */
 export const CYTHON_FILE = /\.(?:pyx|pxd|pxi)$/i;
+
+/** What a Cython declaration is, read from the text as written: see {@link cythonDeclarationAt}. */
+export interface CythonDeclaration {
+  kind: 'struct' | 'union' | 'enum' | 'type_alias';
+  /** A `ctypedef`'s line as written, without its comment. */
+  signature?: string;
+}
+
+const DECLARATION_MODIFIERS = new Set(['public', 'api', 'packed', 'readonly']);
+const CY_WORD = /[A-Za-z_][A-Za-z0-9_]*/y;
+const CY_BLANKS = /[ \t\f]*/y;
+
+/**
+ * The C declaration that stands at `offset` of the text as written, where the
+ * preParse wrote a `class` or an assignment the grammar reads (the rewrite
+ * keeps every offset): a struct, union or enum (`cdef struct S:`, `cpdef
+ * enum E:`, `ctypedef struct S:`, `packed struct S:` in a `cdef:` block), or
+ * a `ctypedef` alias or fused type, whose signature is its line as written
+ * (`ctypedef unsigned long long u64`). Anything else (a `cdef class`, a
+ * Python class or assignment, a `DEF`) is undefined: it keeps the kind the
+ * tree gives it. Mirrored in the kernel (python.rs `cython_declaration`).
+ */
+export function cythonDeclarationAt(written: string, offset: number): CythonDeclaration | undefined {
+  let i = offset;
+  const word = (): string => {
+    CY_WORD.lastIndex = i;
+    const m = CY_WORD.exec(written);
+    if (!m) return '';
+    i = CY_WORD.lastIndex;
+    CY_BLANKS.lastIndex = i;
+    CY_BLANKS.exec(written);
+    i = CY_BLANKS.lastIndex;
+    return m[0];
+  };
+  let w = word();
+  const lead = w;
+  if (w === 'cdef' || w === 'cpdef' || w === 'ctypedef') w = word();
+  while (DECLARATION_MODIFIERS.has(w)) w = word();
+  if (w === 'struct' || w === 'union' || w === 'enum') return { kind: w };
+  if (lead !== 'ctypedef') return undefined;
+  return { kind: 'type_alias', signature: lineWithoutComment(written, offset) };
+}
+
+/** The line from `offset` to its end, cut at a `#` outside quotes, trailing blanks trimmed. */
+function lineWithoutComment(s: string, offset: number): string {
+  let quote = 0;
+  let end = offset;
+  for (; end < s.length; end++) {
+    const c = s.charCodeAt(end);
+    if (c === CH_LF || c === CH_CR) break;
+    if (quote !== 0) {
+      if (c === quote) quote = 0;
+    } else if (c === CH_SQUOTE || c === CH_DQUOTE) {
+      quote = c;
+    } else if (c === CH_HASH) {
+      break;
+    }
+  }
+  return s.slice(offset, end).replace(/[ \t\f]+$/, '');
+}
 
 const CH_TAB = 9, CH_LF = 10, CH_FF = 12, CH_CR = 13, CH_SPACE = 32;
 const CH_DQUOTE = 34, CH_HASH = 35, CH_SQUOTE = 39;
@@ -652,7 +716,9 @@ function ctypedefStatement(line: LogicalLine, from: number, to: number, edits: E
     edits.write(start, end, 'pass');
     return colon === to - 1 ? 'blank' : null;
   }
-  // An alias: its name is the last word, or the one in `(*name)` of a function pointer.
+  // An alias: its name is the last word (before a C name string, `ctypedef
+  // const char* name_t "const char *"`, and an array's dimensions, `ctypedef
+  // double vec_t[4]`), or the one in `(*name)` of a function pointer.
   let alias: Token | undefined;
   for (let j = k; j + 3 < to; j++) {
     if (isOp(tokens[j], CH_LPAREN) && isOp(tokens[j + 1], 42) && tokens[j + 2]!.kind === Kind.Name && isOp(tokens[j + 3], CH_RPAREN)) {
@@ -660,7 +726,10 @@ function ctypedefStatement(line: LogicalLine, from: number, to: number, edits: E
       break;
     }
   }
-  if (alias === undefined && tokens[to - 1]!.kind === Kind.Name && to - 1 > k) alias = tokens[to - 1];
+  let last = to - 1;
+  if (tokens[last]!.kind === Kind.Str) last--;
+  while (last > k && isOp(tokens[last], CH_RBRACKET) && line.pair[last]! > k) last = line.pair[last]! - 1;
+  if (alias === undefined && last > k && tokens[last]!.kind === Kind.Name) alias = tokens[last];
   if (alias === undefined || !edits.write(start, end, `${alias.text} = ...`)) edits.write(start, end, 'pass');
   return null;
 }

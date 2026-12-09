@@ -1,7 +1,7 @@
 import { getNodeText, getChildByField } from '../tree-sitter-helpers';
 import type { LanguageExtractor } from '../tree-sitter-types';
 import { minOf } from '../../utils';
-import { CYTHON_FILE, preParseCython } from './cython-preparse';
+import { CYTHON_FILE, cythonDeclarationAt, preParseCython } from './cython-preparse';
 
 export const pythonExtractor: LanguageExtractor = {
   functionTypes: ['function_definition'],
@@ -31,6 +31,11 @@ export const pythonExtractor: LanguageExtractor = {
    * file's preParse changes nothing, so its signatures read as before.
    */
   signatureAsWritten: true,
+  /**
+   * A Cython struct, union or enum is a `class` to the grammar and a
+   * `ctypedef` an assignment; the text as written says which it is.
+   */
+  declarationAsWritten: cythonDeclarationAt,
   /**
    * Python states intent in a docstring — a bare string literal as the first
    * statement of the body — not in a preceding comment, so the comment-sibling

@@ -4,7 +4,9 @@
  * Cython rides the Python walker. Its preParse is TypeScript's and is hoisted
  * (Python is not in the kernel's contract list), so the kernel parses the text
  * the hook wrote, and reads a signature from the source as written
- * (`signatureAsWritten`), where the C types the hook blanked still stand. The
+ * (`signatureAsWritten`), where the C types the hook blanked still stand, and
+ * a declaration's kind (`declarationAsWritten`: struct, union, enum and its
+ * members, `ctypedef`), which the hook writes as a `class` or an assignment. The
  * results are compared as full objects in emission order, on the fixture as
  * written, with CRLF line ends and with a BOM.
  *
@@ -86,6 +88,13 @@ describe.skipIf(!kernelBuilt)('kernel Cython extraction parity', () => {
     const result = assertParity('src/Torture.pyx', FIXTURE);
     // Pinned on the kernel arm, so both arms drifting together can't lose it.
     expect(result.nodes.find((n) => n.name === 'shift_value')?.signature).toBe('(int64_t* values, Py_ssize_t n, int64_t k=1)');
+    const kinds = (kind: string): string[] => result.nodes.filter((n) => n.kind === kind).map((n) => n.name);
+    expect(kinds('struct')).toEqual(['Moments', 'Packed', 'pair_struct', 'named_t']);
+    expect(kinds('union')).toEqual(['Number', 'raw_t']);
+    expect(kinds('enum')).toEqual(['Resolution', 'Inline', 'Flags', 'Visibility']);
+    expect(kinds('enum_member')).toEqual(['RESO_NS', 'RESO_US', 'RED', 'GREEN', 'FLAG_A', 'FLAG_B', 'HIDDEN', 'SHOWN']);
+    expect(kinds('type_alias')).toEqual(['uint64_alias', 'scale_func', 'pair_t', 'numeric_t', 'index_t', 'name_t', 'vec_t']);
+    expect(result.nodes.find((n) => n.name === 'scale_func')?.signature).toBe('ctypedef double (*scale_func)(double value) noexcept nogil');
     assertParity('src/Torture.pyx', FIXTURE.replace(/\n/g, '\r\n'));
     assertParity('src/Torture.pyx', '﻿' + FIXTURE);
   });
@@ -96,6 +105,21 @@ describe.skipIf(!kernelBuilt)('kernel Cython extraction parity', () => {
     expect(declared.nodes.some((n) => n.name === 'Holder')).toBe(false);
     expect(declared.nodes.find((n) => n.name === 'is_leap')?.signature).toBe('(long year)');
     assertParity('src/helpers.pxi', FIXTURE);
+  });
+
+  it('the kernel reads a declaration\'s kind from the source as written, and only when it is given', () => {
+    const pre = EXTRACTORS.python!.preParse!(FIXTURE, 'src/Torture.pyx');
+    const kernel = getKernel()!;
+    const kindsOf = (buffers: ReturnType<typeof kernel.extractFile>): string[] =>
+      decodeExtractBuffers(buffers, 'src/Torture.pyx', 'python').nodes
+        .filter((n) => ['Moments', 'Number', 'Resolution', 'uint64_alias'].includes(n.name))
+        .map((n) => `${n.kind}:${n.name}`);
+    expect(kindsOf(kernel.extractFile('src/Torture.pyx', pre, 'python'))).toEqual([
+      'variable:uint64_alias', 'class:Moments', 'class:Resolution', 'class:Number',
+    ]);
+    expect(kindsOf(kernel.extractFile('src/Torture.pyx', pre, 'python', undefined, FIXTURE))).toEqual([
+      'type_alias:uint64_alias', 'struct:Moments', 'enum:Resolution', 'union:Number',
+    ]);
   });
 
   it('the kernel reads a signature from the source as written, and only when it differs', () => {
