@@ -28,6 +28,8 @@ everything from the text it wrote, with three exceptions, each a flag of the ext
 
 A few hooks change the text's length (VB.NET appends a final newline; COBOL shifts free-format
 lines); nothing is read as written for them.
+C's hook changes it too, by two faults of the reference kept as they are (see "C" below); it
+reads nothing as written either.
 
 ## The module, the text model, the cheap test
 
@@ -85,6 +87,17 @@ error from `extractFileAsWritten` (not a `defer:`), since the kernel cannot know
 would have written. A binary built before the hooks lists none and has no such export, and the
 route hoists every language.
 
+`c` is on the list too (C's hook, below). For a hook that can change the text's length the parse
+budget must be the reference's, which `indexParseBudgetMs(parsed.length)` computes from the text
+the hook WROTE: the route passes a fifth argument, `parseBudgetBaseMs` (`resolveParseTimeoutMs`),
+and the kernel scales it by the rewritten text's length in UTF-16 units with the route's own rule
+(`resolveParseBudgetMs`: the base and 10,000 ms more per whole 100,000 units, held to the larger of
+the base and 20,000 ms); a `timeout:` names the budget it ran under, and the route reads that
+budget back for the result and the timeout memo (`ranPast`). A binary that predates the
+argument ignores it; a route that does not pass it gets the budget it passed. The rule is pinned
+against the route's (`debugScaledParseBudget`) and on a text whose two lengths lie on both sides of
+a step.
+
 Test support: `debugPreParse(language, filePath, text)` is the hook alone (the text the kernel
 would parse, `null` for the text as it is, or the hook's error), and `debugPreParseStep(name, text,
 arg)` one named function of a hook alone (`blank_flow_syntax`, `blank_export_type_star`,
@@ -140,10 +153,12 @@ Seams for the other shapes, each the next language's:
 - **JavaScript's `readAsWritten`**: the walker parses the rewritten text and reads every text from
   the source as written, at the same byte offsets (a stand-in replaces an ASCII word with an ASCII
   word of its length); `standInStored` and its hand-off to the wasm extractor end.
-- **A hook that changes the text's length** (VB.NET, COBOL, done): nothing is read as written. The
-  parse budget the route passes is computed from the text as written; the kernel moves it to the
-  rewritten text's (`preparse::rewritten_budget`), and the route takes the budget a timeout names
-  from the kernel's message (`ranPast`). See "The parse budget of a longer text" below.
+- **A hook that changes the text's length** (VB.NET, COBOL, C, done): nothing is read as written.
+  The parse budget the route passes is computed from the text as written; the route also passes
+  the budget's base, which the kernel scales by the length of the text the hook wrote (above),
+  and for a route that passes none the kernel moves the budget by the steps the text gained
+  (`preparse::rewritten_budget`); the route takes the budget a timeout names from the
+  kernel's message (`ranPast`). See "The parse budget of a longer text" below.
 
 ## Documents' parts
 
@@ -553,7 +568,10 @@ so it is the base plus the written text's steps, and the rewritten text gets the
 more, capped at 20 s; a budget at or past 20 s is the cap and stays. The parse runs under that
 budget, and a timeout's message names it ("ran past its {ms}ms budget"); the route reads the
 number from the message for such a file (`ranPast`), so the timeout result and the timeout memo
-carry the reference's budget. A hoisted file is unchanged: its budget is the route's own.
+carry the reference's budget. A hoisted file is unchanged: its budget is the route's own. Since
+C's hook, which can also make a text shorter, the route passes the budget's base as well
+(`parseBudgetBaseMs`) and the kernel scales it by the length of the text the hook wrote, the
+reference's own rule; `rewritten_budget` remains for a route that passes none.
 
 ### Results (PHP, Swift, VB.NET, COBOL)
 
@@ -626,6 +644,152 @@ most of the proof.
   file alone, twice, ten interleaved rounds of five on each build: its fastest run was 825 and
   836 ms on this build against 820 and 843 ms on the base, and its medians moved a hundred
   milliseconds either way with the machine's load. The folder's 51 ms is that file's spread.
+
+## C
+
+`preparse/c.rs` is C's hook, `preParseCSource`: the raw strings masked, then twenty-one functions
+composed in the reference's order and nesting, each given the last one's output, then the raw
+strings restored. What C shares with C++ and Objective-C is in `preparse/ccpp.rs`, written so those
+hooks can call it: `maskCppRawStrings` with its restore, `maskCppCommentsAndLiterals`,
+`maskCppCode`, `blankCppSpans`, `rewriteFoundationEnumMacros`, `blankCppAnnotationMacroCalls`
+(with `isCReturnTypeMacro` and `opensCDeclaration`), `blankLoneMacroLines` (the rules, C's or
+Objective-C's, an argument), `blankCLeadingAttrMacros`, `looksLikeCudaSource`,
+`blankCudaConstructs` and `restoreDirectiveLines`.
+
+**Bytes or units.** Every function is written once over a unit type (`ccpp::Unit`) that a byte and
+a UTF-16 code unit both are. A text that is all ASCII, nearly every C file, is rewritten as its
+bytes, which are its code units: no conversion, and every write is ASCII (a space, NUL, `enum`, a
+`;`, a name the line already held). Any other text is converted to UTF-16 once. The two paths are
+the same code; a Rust test and the sweeps compare them on every text (`pre_parse_c_source` against
+`pre_parse_c_source_wide`).
+
+**One buffer.** The passes edit one buffer. Where the reference scans its input and writes into a
+copy (`chars`, `out`, `result`), the port finds every match on the unmodified buffer first and
+writes afterwards, which is what writing into a copy is; this matters, since
+`blankCParameterizedAnnotationMacros` reads back over the line before a match, and an earlier match
+on that line, blanked in place, would read as spaces. Where the reference edits its array of lines
+one after another and may read a line it already edited (`blankLoneMacroLines` reads the line
+above, `blankCUnbalancedConditionalBranches` an inner group it collapsed), the port edits the buffer
+in the same order. A pass that changes the length (`va_arg`, and the code-point fault below)
+writes a new buffer.
+
+**The raw-string mask.** A raw literal becomes NUL units, line ends kept, found by one pattern that
+first steps over comments, strings and character literals: the alternatives start with `/`, `"`
+or `'`, or with a prefix of at most three units right before a `"` or a `'` (`u8R"`, `LR"`,
+`u8'`), so the scan jumps from quote to quote and tries the prefixes behind each one in order. A
+string whose last unit is a `\` at the end of the text is no match (the star stops there, and
+neither `"` nor `$` follows), and the scan moves one unit on, into the literal. Six of the passes
+mask raw strings again on their own input; inside the composition the text is masked already, but
+an earlier blank can expose an opener a string hid (a string runs over lines in that pattern), so
+each mask is ported whole. A filter in front of each is exact: every opener the pattern finds is an
+`R"` with a delimiter and `(` after it and a word boundary before it or its prefix, so where no
+`R"` has that shape the text is as it is, and the scan runs only where one does. `restore` gives
+back only the units that are still NUL, and gives back the text it was handed when the rewrite
+changed nothing or changed the length.
+
+**`maskCppCode`'s memo** is the caller's (`ccpp::CodeMask`): the mask is computed once and kept
+while the text is unchanged, and dropped by every pass that writes. In C's composition no pass
+hands `blankCppSpans` a mask, so the reference's memo only ever spares a second masking of an
+unchanged text (its two calls, `rewriteFoundationEnumMacros` and `blankCStatementMacroCalls`, are
+compared with fresh masks in the tests). C++'s passes carry a mask from pass to pass:
+`blank_cpp_spans` takes the mask the spans were found on and blanks it the same way, and the
+caller keeps it (`CodeMask::keep`), which is not always what a fresh masking of the blanked text
+gives (`FOO #define X` with `FOO` blanked reads as a directive afresh). A memo hit across two
+files, one file's text equal to another's blanked text, is the reference's order dependence and is
+not reproduced: a hook starts with an empty memo.
+
+**Patterns.** About forty, each written out by hand beside a comment that says why it matches the
+same texts. Most are greedy runs followed by a unit outside their class, so backtracking gives
+nothing back and a run is read whole. The others: lazy runs tried at each comma in order
+(`container_of`'s first argument, `rewriteCPrefixedDeclMacroInitializers`' type), at each word
+start (`blankCNamedVariadicDefineDots`) or up to 400 units (`<<<…>>>`); alternations of names that
+end at `\b`, which makes a match a whole run of word units equal to one of the names (the kernel
+annotations, the sandwiched ones, the CUDA specifiers); `[A-Z_]*(?:ENUM|OPTIONS)`, which gives
+back into its own class and so must end the run; the declarator tail of `isCReturnTypeMacro`, whose
+items are read greedily because backtracking into any of them leaves a `(`, a space or an item's
+first unit where `{` or `;` must stand. `.` is any unit but `\n`, `\r`, U+2028 and U+2029; `$`
+without `m` is the end of the string it is tested on; `^` under `m` holds after any of the four.
+
+**Faults of the reference kept as they are** (each recorded for a fix of its own on both sides):
+
+- `blankCTypeKeywordArgs` splits its buffer by code points (`[...source]`) and writes at offsets
+  counted in code units: with a character outside the BMP before a match its blanks land that many
+  places to the right (`kzalloc_obj(s      foo)`), a blank that lands on such a character replaces
+  its two units with one space (the text gets shorter), and a blank past the array's end leaves
+  holes that `join` reads as nothing (the text gets longer). Ported as written: on a text with a
+  surrogate, the writes go into a list of code points.
+- `blankCVaArgQualifiedTypeArgs` writes `va_arg (` back as `va_arg(`: one unit shorter for each
+  space or tab before the parenthesis.
+- When the length changed and the file holds a raw string, the last `restore` gives back the text
+  as written, every rewrite dropped.
+- A line that keeps its `\r` (a CRLF file) is read whole by `opensCDeclaration`'s `//.*$`, which
+  then strips no comment (`.` stops at the `\r`, and `$` is the end of the string): `int x; //
+  done\r` "ends in a type", and the return-type macro on the next line is blanked where the LF file
+  keeps it. The same with U+2028 after a `//`, and in `blankLoneMacroLines`' look at the line above
+  (whose own trailing `\r` is stripped there, but not a lone `\r` or U+2028 inside it).
+- The code-point fault can leave half of a surrogate pair: a blank that lands on one NUL of a masked
+  pair, and the restore gives back the other. The kernel cannot hold that text and defers
+  (`preparse-ill-formed`), and the reference reads the file, as the route did when it hoisted such a
+  text (pinned in the tests on `/*` nine emoji `*/ y = f(struct a); R"(` twenty emoji `)";`).
+
+**The cheap test** (`c::may_change`): the hook changes a text only through a pass that needs, in
+the text it is given, one of `(`, `)`, `,`, `#`, `_`, `auto` or a word starting `no`; no pass
+writes any of them where there was none. A text with none is given back after one scan of its
+bytes. Wider than "the hook changes the text": the reference has no first test of its own, and most
+C files hold a `(`; each pass has its reference's own first test, exact, before it reads further.
+
+**Test support**: `debugPreParseStep` answers every function of the composition by its name in
+snake case, `mask_cpp_raw_strings` and `mask_cpp_raw_strings_restore`, `mask_cpp_code`,
+`mask_cpp_comments_and_literals`, `c_statement_lines`, `blank_cpp_spans`, and the hook as `apply`
+runs it, on units, and with fresh masks; `debugPreParseStepTime` times one pass alone.
+`__tests__/c-preparse-reference.ts` gives the tests the reference's functions, the module-local
+ones included: `c-cpp.ts` transpiled as it is, with one line appended that exports them.
+
+### Results (C)
+
+Measured on macOS, on redis, git, SQLite, nginx, OpenSSL, cJSON, libgit2, the Linux kernel's
+`kernel/`, `mm/`, `fs/ext4/` and `include/linux/`, llm.c (CUDA in C headers) and CoreFoundation's C
+sources (its enum macros); every file the engine reads as C.
+
+- **The hook alone, real files** (as written): 9,907 files, 4,334 changed by the hook, 0
+  differences, none missed by the cheap test, none deferred. Every function of the composition
+  alone, on the input the composition gives it and on the file itself: 0 differences (raw strings
+  and CUDA blanks reach no real C file of these; the tests and the random texts reach them).
+  Bytes against units: equal on every file.
+- **Damaged and scrambled** (three damaged copies and four scrambled texts of each file, one seed):
+  80,120 texts, 0 differences in the hook and in every function alone.
+- **Random-token texts** from the hook's vocabulary and its patterns' whole shapes, half of them all
+  ASCII: 120,000 (two seeds), 0 differences in the hook, in the cheap test, in bytes against units
+  and in the hoisted call against the applied one; 1,646 of them the reference leaves with half of a
+  surrogate pair, each deferred by the kernel. 5.6 million comparisons of a function alone, 0
+  differences but for the inputs that hold half of a pair, which cannot be handed to a function
+  alone across N-API (counted apart). 11,844 of the texts extracted whole, route against reference:
+  0 differences.
+- **The hoisted call against the applied one**: buffers equal on every real, damaged, scrambled and
+  random text.
+- **Extraction**, the route against `CODEGRAPH_KERNEL=0`, full objects in order: 9,907 files as
+  written and 80,120 damaged and scrambled texts, 0 differences, 0 deferred, 0 kernel failures.
+- **Graphs**: OpenSSL, libgit2 and git indexed by the build before this change and by this one,
+  kernel on and off: the same graphs (343,028, 156,201 and 169,865 dump lines).
+- **Speed** (macOS, medians of 7, the arms interleaved). The hook alone, kernel against TypeScript:
+  redis 188 against 571 ms, git 155 against 482 ms, SQLite 187 against 651 ms. Each pass alone
+  on git's files is faster than its TypeScript function, from 1.4 times (`va_arg`, the initializer
+  rewrite) to 9.6 times (`looksLikeCudaSource`); the slowest in TypeScript, the conditional groups,
+  92 against 15 ms. Before the substring search read two units at a time, the cheap first tests
+  of five passes were slower than V8's `indexOf` (the enum macros' 13 against 4 ms on redis).
+  Generated files of 0.3, 1.2 and 3.9 MB grow with the size in every shape, and the kernel is 2.2
+  to 15 times faster: plain C 1.6 / 6.3 / 20.5 against 3.4 / 13.5 / 45.3 ms, annotated
+  declarations 1.7 / 6.6 / 21.4 against 11.5 / 49.9 / 175.5 ms, statement macros 2.6 / 10.3 / 33.6
+  against 8.8 / 39.4 / 128.5 ms, nested conditional groups 3.4 / 13.3 / 43.4 against 11.1 / 45.8 /
+  160.5 ms, one function of a million characters with an unbalanced conditional at its end 1.6 /
+  6.4 / 20.6 against 3.6 / 14.4 / 50.3 ms, one raw-string literal 1.0 / 4.0 / 13.0 against 10.0 /
+  54.7 / 195.7 ms. Whole-repository extraction through the engine, against the build before this
+  change: redis 1,884 against 2,314 ms, git 1,727 against 2,121 ms, SQLite 1,912 against 2,426
+  ms.
+- **A shape that is quadratic in the reference, and so in the port**: lines `FOO(` that never
+  close, each scanned to the end of the file by `blankCppAnnotationMacroCalls` and
+  `blankCDesignatedMacroArgs`. 0.3 MB: 7.2 s against 16.6 s; 1.2 MB: 112.5 s against 259.7 s
+  (3.9 MB not run). Kept for parity; a fix belongs to both engines.
 
 ## A recipe for one more language's hook
 
@@ -703,3 +867,25 @@ most of the proof.
    separate build of the port (behind an environment variable, loaded with
    `CODEGRAPH_KERNEL_PATH`) and see each found by the random texts and by the tests; put the
    shapes of the ones missed into both.
+9. **A hook that is a large share of its language's extraction** (C's is about 30%): write the
+   functions once over a unit type that a byte and a UTF-16 unit both are, and rewrite a text that
+   is all ASCII as its bytes (no conversion; prove the two paths equal on every text). Correct the
+   recipe's "on `&[u16]`" for such a hook. Run a chain of passes on one buffer, and decide per
+   pass: where the reference scans its input and writes into a copy, find every match first and
+   write afterwards (a pass that reads back over a line, as `blankCParameterizedAnnotationMacros`
+   does, reads the unwritten text then); where it edits an array of lines in order and reads a line
+   it edited, edit in the same order. Time each pass alone against its TypeScript function
+   (`debugPreParseStepTime`) as well as the whole hook.
+10. **A hook with no first test of its own** (C's): the cheap test is the union of what its passes
+   need in the text they are given, which no pass writes where there was none. Say per pass why.
+11. **The reference's module-local functions** are compared too: the tests load the language file
+   transpiled as it is with one line appended that exports them (`__tests__/c-preparse-reference.ts`),
+   never a copy of the functions and never a change to the language file.
+12. **Prove the random vocabulary with planted faults.** For C, two planted faults (a `//` strip
+   that ignored a lone `\r`, an opener slice ten units longer) passed 4,000 random texts made of
+   tokens; with each pattern's whole shapes at their edge lengths added (a type name of 145 to 162
+   units, a lone macro under a line ending in a comment with U+2028), both were found in the next
+   4,000.
+13. **A hook that changes the text's length**: the parse budget is the reference's only if it is
+   scaled from the text the hook wrote; the route passes the base (`parseBudgetBaseMs`) and reads
+   the budget back from a `timeout:`.

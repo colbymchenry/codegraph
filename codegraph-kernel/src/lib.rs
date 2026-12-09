@@ -359,21 +359,36 @@ pub fn extract_file(
 /// arena's budget and the parse budget set by the text the hook wrote, as
 /// `extract_file` given that text sets them; a panic in the hook is this
 /// file's error.
+///
+/// `parse_budget_base_ms`: the base the route scales a file's parse budget
+/// from (`resolveParseTimeoutMs`). Given, the budget is scaled here by the
+/// length of the text the hook wrote, as the reference scales it
+/// (`indexParseBudgetMs(parsed.length)`): C's hook can change the text's
+/// length, and the step of the budget at every 100,000 units then falls
+/// where the reference's does. A `timeout:` names the budget the parse ran
+/// under. Absent (an older route), `parse_budget_ms` is used as it is.
 #[napi]
 pub fn extract_file_as_written(
     file_path: String,
     content: String,
     language: String,
     parse_budget_ms: Option<u32>,
+    parse_budget_base_ms: Option<u32>,
 ) -> Result<ExtractBuffers> {
     let prepared = panic_guard::catch(|| preparse::apply(&language, &file_path, &content)).map_err(Error::from_reason)?;
     let text = prepared.text.as_deref().unwrap_or(&content);
     let written = prepared.re_exports_as_written.then_some(content.as_str());
-    // A hook that changes the text's length (VB.NET, COBOL): the parse runs
-    // under the budget the reference gives the text the hook wrote, which a
-    // timeout's message names (`preparse::rewritten_budget`).
-    let parse_budget_ms = preparse::rewritten_budget(parse_budget_ms, &content, prepared.text.as_deref());
-    let out = guarded(parse_budget_ms, text.len(), || match language.as_str() {
+    // A hook can change the text's length (VB.NET and COBOL make it longer; C's can make it
+    // shorter or longer, by two faults of the reference): the parse runs under the budget the
+    // reference gives the text the hook wrote, which a timeout's message names. A route that
+    // passes the budget's base has it scaled by that text's length, the reference's own rule
+    // (`scaled_parse_budget_ms`); for a route that passes none, the budget it passed is moved
+    // by the steps the text gained (`preparse::rewritten_budget`).
+    let budget = match parse_budget_base_ms {
+        Some(base) => Some(scaled_parse_budget_ms(base, utf16_len(text))),
+        None => preparse::rewritten_budget(parse_budget_ms, &content, prepared.text.as_deref()),
+    };
+    let out = guarded(budget, text.len(), || match language.as_str() {
         "csharp" => csharp::extract(&file_path, text),
         "kotlin" => kotlin::extract(&file_path, text),
         // Signatures read the text as written (`signatureAsWritten`) where the hook changed it.
@@ -382,6 +397,7 @@ pub fn extract_file_as_written(
         "swift" => swift::extract(&file_path, text),
         "vbnet" => vbnet::extract(&file_path, text),
         "cobol" => cobol::extract(&file_path, text),
+        "c" => ccpp::extract(&file_path, text, "c"),
         _ => tsjs::extract_with(&file_path, text, &language, written),
     })
     .map_err(Error::from_reason)?;
@@ -392,6 +408,31 @@ pub fn extract_file_as_written(
         refs: out.refs.into(),
         arena: out.arena.into(),
     })
+}
+
+/// `resolveParseBudgetMs(baseMs, contentLength)` (parse-budget.ts): the base,
+/// and 10,000 ms more for each whole 100,000 units, held to the larger of
+/// the base and 20,000 ms.
+pub fn scaled_parse_budget_ms(base_ms: u32, content_length: usize) -> u32 {
+    let steps = (content_length / 100_000) as u64;
+    let scaled = u64::from(base_ms) + steps * 10_000;
+    scaled.min(u64::from(base_ms.max(20_000))) as u32
+}
+
+/// A text's length in UTF-16 code units (`string.length`).
+fn utf16_len(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().map(char::len_utf16).sum()
+    }
+}
+
+/// Test support: `scaled_parse_budget_ms`, to pin it against the route's
+/// `resolveParseBudgetMs`.
+#[napi]
+pub fn debug_scaled_parse_budget(base_ms: u32, content_length: u32) -> u32 {
+    scaled_parse_budget_ms(base_ms, content_length as usize)
 }
 
 /// Test support: `language`'s `preParse` hook alone on `text` at
@@ -421,6 +462,14 @@ pub fn debug_pre_parse_time(language: String, file_path: String, text: String, r
         Ok(best)
     })
     .map_err(Error::from_reason)
+}
+
+/// Test support: the milliseconds one pass of C's hook takes alone
+/// (`preparse::c::time_step`), the least of `repeat` runs: the speed of a
+/// pass against its TypeScript function.
+#[napi]
+pub fn debug_pre_parse_step_time(name: String, text: String, arg: String, repeat: u32) -> Result<f64> {
+    panic_guard::catch(|| preparse::c::time_step(&name, &text, &arg, repeat)).map_err(Error::from_reason)
 }
 
 /// Test support: one named function of a hook alone (`preparse::debug_step`):
