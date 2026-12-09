@@ -59,6 +59,25 @@ public class Gen {
     }
 }
 `,
+  'src/a/Outer.java': `package a;
+public class Outer {
+    public static class Inner {
+        public static Builder make() { return new Builder(); }
+        public static final class Builder {
+            public Inner get() { return new Inner(); }
+        }
+    }
+}
+`,
+  'src/a/Kind.java': `package a;
+public enum Kind {
+    ONE;
+    public static Builder builder() { return new Builder(); }
+    public static final class Builder {
+        public Kind get() { return ONE; }
+    }
+}
+`,
   'src/a/Product.java': `package a;
 public class Product {
     public void run() {}
@@ -79,6 +98,8 @@ public class Use {
     Option direct() { return Option.builder("a").get(); }
     Option local() { Option.Builder b = Option.builder("a"); return b.get(); }
     CommandLine other() { return CommandLine.builder().get(); }
+    Outer.Inner nested() { return Outer.Inner.make().get(); }
+    Kind enumFactory() { return Kind.builder().get(); }
     Object inherited() { return Shell.Sub.make().get(); }
     Object marked() { return Shell.Marked.make().get(); }
     Gen generic() { return Gen.builder().get(); }
@@ -137,6 +158,11 @@ describe.each(['default', 'wasm'])('a factory\'s nested return type is read wher
   it('a nested type the factory\'s class declares, whichever class declares one first', () => {
     expect(use('direct')).toEqual(['method Option.Builder.get', 'method Option.builder']);
     expect(use('other')).toEqual(['method CommandLine.Builder.get', 'method CommandLine.builder']);
+  });
+
+  it('a factory whose class is itself nested, and an enum factory', () => {
+    expect(use('nested')).toEqual(['method Outer.Inner.Builder.get', 'method Outer.Inner.make']);
+    expect(use('enumFactory')).toEqual(['method Kind.Builder.get', 'method Kind.builder']);
   });
 
   it('a generic return type', () => {
