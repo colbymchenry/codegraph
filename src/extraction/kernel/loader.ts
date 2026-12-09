@@ -68,6 +68,14 @@ export interface KernelContractInfo {
    * Absent on a binary built before this, for which both read them as before.
    */
   commonJsRequires?: string[];
+  /**
+   * The language ids whose methods a file's own macros define
+   * (`appendCppMacroMethods`, cpp-macro-methods.ts) the binary mints itself,
+   * after its walker's rows, in `extractFileAsWritten` when asked (never in
+   * `extractFile`): for such a result the route runs no TypeScript pass.
+   * Absent on a binary built before this, for which it runs as before.
+   */
+  cppMacroMethods?: string[];
 }
 
 export interface KernelGrammarInfo {
@@ -141,6 +149,11 @@ export interface KernelModule {
    * `contractInfo().commonJsRequires`. Written on request only: an older
    * route calls with four arguments and reads them beside the tables itself,
    * and an old call shape keeps meaning what it meant.
+   * `mintCppMacroMethods`: append the methods a C++ file's own macros define
+   * (`appendCppMacroMethods`) after the walker's rows, for a language of
+   * `contractInfo().cppMacroMethods`. On request only, for the same reason,
+   * and because the reference runs that pass for a whole C++ file alone,
+   * never for an Objective-C++ file's C++ part.
    */
   extractFileAsWritten?(
     filePath: string,
@@ -148,7 +161,8 @@ export interface KernelModule {
     language: string,
     parseBudgetMs?: number,
     parseBudgetBaseMs?: number,
-    writeCommonJsRequires?: boolean
+    writeCommonJsRequires?: boolean,
+    mintCppMacroMethods?: boolean
   ): KernelBuffers;
   /**
    * A whole document: a file of a template format, by its kind (one of
@@ -276,6 +290,8 @@ let kernelDocuments: ReadonlySet<string> = new Set();
 let kernelPreParse: ReadonlySet<string> = new Set();
 /** Languages whose whole file's CommonJS references the loaded binary writes itself. Empty when no kernel or none. */
 let kernelCommonJs: ReadonlySet<string> = new Set();
+/** Languages whose macro-defined methods the loaded binary mints itself. Empty when no kernel or none. */
+let kernelMacroMethods: ReadonlySet<string> = new Set();
 /** undefined = not attempted yet; null = attempted and unavailable. */
 let cached: KernelModule | null | undefined;
 
@@ -349,6 +365,10 @@ export function getKernel(): KernelModule | null {
       kernelCommonJs = new Set(
         Array.isArray(info.commonJsRequires) ? info.commonJsRequires.filter((l) => kernelPreParse.has(l)) : []
       );
+      // Minted only by extractFileAsWritten too.
+      kernelMacroMethods = new Set(
+        Array.isArray(info.cppMacroMethods) ? info.cppMacroMethods.filter((l) => kernelPreParse.has(l)) : []
+      );
       debug(
         `loaded ${candidate} (languages: ${[...kernelLanguages].join(', ')}; documents: ${[...kernelDocuments].join(', ') || 'none'}; ` +
           `preParse: ${[...kernelPreParse].join(', ') || 'none'}; commonJsRequires: ${[...kernelCommonJs].join(', ') || 'none'})`
@@ -402,6 +422,16 @@ export function kernelWritesCommonJsRequires(language: string): boolean {
   return getKernel() !== null && kernelCommonJs.has(language);
 }
 
+/**
+ * True when the kill switch is off, a verified binary is loaded, and its
+ * `extractFileAsWritten` mints the methods a file's own macros define for
+ * `language` itself (`contractInfo().cppMacroMethods`), when asked.
+ */
+export function kernelMintsCppMacroMethods(language: string): boolean {
+  if (process.env.CODEGRAPH_KERNEL === '0') return false;
+  return getKernel() !== null && kernelMacroMethods.has(language);
+}
+
 /** Test hook: forget the loaded module so a changed env is re-evaluated. */
 export function resetKernelForTests(): void {
   cached = undefined;
@@ -409,4 +439,5 @@ export function resetKernelForTests(): void {
   kernelDocuments = new Set();
   kernelPreParse = new Set();
   kernelCommonJs = new Set();
+  kernelMacroMethods = new Set();
 }

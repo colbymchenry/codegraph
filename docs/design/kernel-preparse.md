@@ -5,9 +5,10 @@ grammars cannot parse what real code writes, and for those the TypeScript extrac
 file's text just before the grammar parses it: a language's **pre-parse hook**
 (`LanguageExtractor.preParse`, `src/extraction/tree-sitter-types.ts`). This page is about the
 layer that applies those hooks in the kernel itself, which C#, TypeScript and TSX were the first
-languages to use, then JavaScript and JSX, then ArkTS (TypeScript's hook under its own id). One
-pass that is no hook moved into the kernel beside them: the CommonJS references of a whole file
-(`commonJsRequireRefs`), which TypeScript read after the kernel's call.
+languages to use, then JavaScript and JSX, then ArkTS (TypeScript's hook under its own id). Two
+passes that are no hook moved into the kernel beside them: the CommonJS references of a whole file
+(`commonJsRequireRefs`), which TypeScript read after the kernel's call, and the methods a C++
+file's own macros define (`appendCppMacroMethods`), which TypeScript minted after it.
 The last TypeScript reader that stood in front of the kernel for a routed language moved in too:
 an Objective-C++ file's (`extractObjcpp`, "Objective-C++" below), read whole as a document.
 
@@ -1541,6 +1542,153 @@ Firestore of firebase-ios-sdk, gecko's `widget/cocoa`, electron's `shell` and op
   read the same way by both builds, 907 against 823 ms (other jobs ran on the machine beside the
   measurement).
 
+## The methods a C++ file's own macros define
+
+**The reference.** `appendCppMacroMethods(result, filePath, source, preParse)`
+(`src/extraction/languages/cpp-macro-methods.ts`; its header says why: protobuf's descriptor
+accessors exist only as macro expansions). `extractFromSource` runs it after a C++ file's
+extraction, whichever extractor made the result, on the source as written: when
+`mayDefineCppMacroMethods` passes, it reads the file's function-like `#define`s and `#undef`s past
+comments and literals (`cppCodeScan`, `cppMacroDirectives`), keeps the macros whose body (its `##`
+pasted) defines a method at its top level (`cppDefinitionHeads`), takes the brace scopes of the
+text C++'s hook writes (`scanCppBraceScopes(preParse(source))`), and for each invocation at
+namespace scope (`cppMacroInvocations`) of the macro in effect there (`liveMacro`) expands it
+(`expandCppMacro`) and pushes a method node per definition that is no constructor or destructor,
+with a `contains` edge from the file and one from the first node of the result named as the
+receiver is written that can hold a method. It is no hook: `TreeSitterExtractor` never calls it, and
+`extractObjcpp` reads an Objective-C++ file's C++ through `extractWithGrammar`, so the pass never runs
+on that part.
+
+**The port.** `codegraph-kernel/src/preparse/cpp_macro_methods.rs`, each function a port of the one
+of its name, on UTF-16 code units. `extract_file_as_written` runs it after the walk, inside the same
+guards, when its caller asks (a seventh argument, `mintCppMacroMethods`): the macros, the
+invocations and the expansions are read from the text as written, the scopes from the text the
+hook wrote, which the kernel already holds. The rows go after the walker's, in the reference's
+order: a node row per method (every field the reference writes; the decoder sets `filePath`,
+`language` and `updatedAt` as for any node), then per method its edge from the file node's row and
+from its owner's row. Ids are the reference's: `generateNodeId(filePath, 'method', name, line)`,
+then `:column`, then `:column:k`, against every id of the walker's and of the methods minted before.
+
+- **The first test**, `METHOD_MACRO_CANDIDATE` with `g` and `m`, is exact on the bytes: it reads ASCII
+  but for `^`, which holds after `\n`, `\r`, U+2028 and U+2029 (E2 80 A8 and E2 80 A9 on the bytes),
+  and `[^)\n]` and `[^\n]`, which take any unit, so a character outside ASCII is as many bytes as
+  units to it. Its runs are each followed by a unit outside their class, so none gives back; each
+  iteration of the group takes one line that ends in `\` or `\` CR, all of them, then the rest of the
+  next line. A candidate starts at the run of blanks before a `#` whose start is where `^` holds and
+  not before the last match's end. The text is converted to units only when it passes.
+- **`liveMacro` and the owner** were a pass over every macro, every `#undef` and every node per
+  invocation. The port answers both from an index built once: per name, the positions of its
+  defining macros and of its `#undef`s (both rise with the directives), and the first node of each
+  name that can own a method. A unit test holds the index to the reference's pass at every offset of
+  a text with redefinitions and `#undef`s of two names.
+- **The scopes** are the walker's port of `scanCppBraceScopes` (`ccpp/brace_scopes.rs`, on bytes),
+  which now also keeps every namespace's `{` (`namespaceBraces`) and the named ones' intervals; the
+  pass moves their offsets to units (an increasing map that keeps every comparison the intervals
+  make) and builds `atNamespaceScope`'s intervals from the closes, as the reference does lazily.
+  `positionOf` reads the line starts of the text the hook wrote at offsets of the text as written:
+  where a dialect's blank of a line feed changes the length (CUDA's `__launch_bounds__`, a Metal
+  attribute), the reference's positions are read on the shifted lines, and so are the port's.
+- **The patterns**: the `operator` pattern of `qualifiedCallableAt` is tried alternative by alternative
+  at the unit after its spaces; the third, `[^\s\w(]+`, gives nothing back (a shorter run leaves a unit
+  of its class next, which is neither a space nor `(`), and takes a `[` the second cannot (`[]=`).
+  `cppTypeText`'s third replace, `[A-Z][A-Z0-9]*_[A-Z0-9_]*(?:\s*\([^()]*\))?\s+`, can end its name only
+  where the run of `[A-Z0-9_]` ends, and when the group matches and no space follows it the engine
+  drops the group and asks `\s+` after the name (`FOO_BAR (x)y int` loses `FOO_BAR `). `\s*##\s*` starts
+  at the first space of the run before a `##`, never before the last match's end. A block comment is
+  `/*` to the first `*/` after it; one without starts no match, and then none after it can.
+  `expandCppMacro`'s `Map` keeps the last of two parameters of one name.
+- **The debug steps** (`debugPreParseStep`): `may_define_cpp_macro_methods` (and `_bytes`),
+  `cpp_code_scan`, `cpp_macro_directives`, `cpp_macro_invocations`, `expand_cpp_macro`,
+  `cpp_definition_heads`, `qualified_callable_at`, `body_open_after`, `cpp_type_text`,
+  `compose_qualified_name`, `matching`, `quoted_end`, `without_comments`, `without_line_comment`,
+  `skip_blank_and_comments`, and `cpp_macro_methods`: `cppMacroMethods` itself on the nodes the
+  caller gives, without its caller's first test (an early version applied the test there and
+  differed from the function on the texts that fail it); `debugPreParseStepTime('cpp_macro_methods')`
+  times the pass alone. `__tests__/cpp-macro-methods-reference.ts` loads the module as it is with one
+  line appended that exports its functions.
+- **No half of a pair**: every text the pass stores is a slice whose ends stand at an ASCII unit (a
+  `,`, a paren, a brace, a word's start, the end of a run of spaces) or a whole run of units outside
+  the `operator` class, which holds both halves of a pair; a unit test puts a pair in every place of
+  the macros and their arguments. A conversion that failed would defer the file.
+
+**The contract and the route.** `contractInfo().cppMacroMethods` lists `cpp`; the loader takes it only
+when the binary also applies C++'s hook. `extractFromSource` asks for them through
+`extractWithGrammar` for a whole C++ file (`tryKernelExtract`'s fifth argument), and runs the
+TypeScript pass on any result the kernel did not mint into (`kernelMintedCppMacroMethods`, a set of
+results beside them, so the result's shape is the reference's): a deferred file, a timed-out one,
+a binary that lists none, the kill switch. The parse worker's fast path keeps a C++ file whatever
+`mayDefineCppMacroMethods` says when the binary mints them, and `tryKernelExtractRaw` asks for them.
+An Objective-C++ file's C++ part is never asked, as the reference never runs the pass on it. An older
+route calls `extractFileAsWritten` with six arguments and runs the pass itself; an older binary
+ignores a seventh argument; a test plays each.
+
+### Results (the C++ macro-method pass)
+
+Measured on macOS, on nine projects: protobuf, abseil, Godot's `core` (its `GDCLASS` is declared in
+class bodies and mints nothing), gRPC's `src/core`, V8's `src/objects`, LLVM's ADT and Support with
+Clang's AST headers, Boost.Optional, Boost.Variant2 and {fmt}.
+
+- **The pass alone, real files** (as written): 4,649 C++ files, 119 pass the first test, 15 mint (859
+  methods: protobuf 257, LLVM 491, V8 98, {fmt} 13); 0 differences in the pass (`cppMacroMethods` on
+  the nodes of the walker's result) and in its first test on the bytes and on the units. The applied
+  call asked for them is the hoisted call's buffers with the reference's methods appended, byte for
+  byte, on 4,610 files, the same deferral on the other 39.
+- **Damaged and scrambled** (three damaged copies and four scrambled texts of each file, two seeds):
+  57,532 texts, 951 pass the first test, 115 mint (6,254 methods); 0 differences; the asked call
+  equals the hoisted call with the reference's methods on 45,282 texts, the same deferral on 12,250.
+- **Random-token texts** from the pass's vocabulary (every shape the brief names and each pattern's
+  whole shape: continuations with CR and a lone CR, U+2028 before a `#define`, the attribute macro
+  whose group no space follows, `operator` in each of its forms, raw strings with delimiters of 16
+  and 17 units, a pair outside the BMP in an argument, a CUDA or Metal text whose hook changes the
+  length, redefinitions and `#undef`s, invocations in every scope; under C++, CUDA, Metal, header and
+  `.mm` paths): two seeds of 60,000, 71,399 of them all ASCII; 21,197 mint (41,146 methods); 0
+  differences in every function alone (`qualifiedCallableAt` and `bodyOpenAfter` also at every offset of the bodies and expansions of one text in twenty); 30,000
+  of them through `extractFromSource` against `CODEGRAPH_KERNEL=0`, 0 differences (17,991 minted by
+  the kernel, the rest deferred or minting nothing).
+- **Extraction**, the route (asking) against `CODEGRAPH_KERNEL=0`, full objects in order: 4,649 files
+  as written (39 deferred, trees with an error and a character outside ASCII) and 28,764 damaged and
+  scrambled texts (6,126 deferred, the texts the hoisted call defers too): 0 differences, 0 kernel
+  failures.
+- **Every entry point** (`extractFromSource`; `tryKernelExtract` asked, the caller's pass where the
+  kernel did not mint; the parse worker's choice of path, with its transport and
+  `materializeKernelResult`), against the reference, on protobuf's 1,226 C++ files, with the contract's
+  field and with a binary that lists none and takes no seventh argument: 0 differences, and each of
+  the 257 methods in its file's result once through every entry point (the 7 deferred files minted by
+  the TypeScript pass once).
+- **The regression gate's projects**: none holds a C++ file the first test passes (its generated
+  C++, CUDA and Metal projects and the engine's own source at its tag; its real files hold no C++).
+- **Graphs**: protobuf, gRPC's `src/core`, abseil, the LLVM and Clang headers above and V8's
+  `src/objects`, indexed whole (through the parse worker, whose fast path now keeps the files that
+  mint) by the build before this change and by this one: the same, kernel on and off.
+- **Planted faults** (in a copy of the port behind an environment variable, never in it), each
+  against the real files, 6,000 random texts and the parity tests: a class one unit short (`_` no
+  longer a word's start) refused by 18 random texts; `cppTypeText`'s group that no longer gives
+  back, 139; `^` no longer after U+2028 and U+2029, 5; the scan resuming one unit past a line
+  comment's end, 114; the first test narrowed to the group's first line, 117 real files and 2,281
+  random texts; a raw string's delimiter limit of 15, 2; the first of two parameters of one name
+  winning, 295; positions read on the text as written, 29; U+FEFF no longer a space, 41; `##`
+  pasting without the spaces before it, 101. The real files refused only the narrower first test,
+  and the parity tests three of the ten; a shape for each of the other seven went into the tests,
+  which then refused all ten.
+- **Speed** (macOS, medians of 7 interleaved rounds, under a strict window). The pass alone, the
+  kernel's (the first test, the conversion to units, the scan and the minting; the text C++'s hook
+  wrote given, as the kernel holds it) against `appendCppMacroMethods` given the same text, on every
+  C++ file: protobuf 20.2 against 56.2 ms (1,243 files; 135.8 ms with the TypeScript pass's own call
+  of the hook, which is what it cost after the kernel until now), V8's `src/objects` 5.3 against
+  16.9 ms (29.6), abseil 6.3 against 18.4 ms (13.2: no macro of abseil defines a method, so the
+  hook is never called there, and the two TypeScript figures differ by their order in the round). Generated files of 0.3, 1.2 and 3.9 MB grow
+  with the size in every shape: one macro invoked at namespace scope 22.4 / 92.0 / 291.1 against
+  34.5 / 144.3 / 460.8 ms; a macro per invocation 11.5 / 45.8 / 147.4 against 57.5 / 749.6 / 7,558.6
+  ms (the reference's `liveMacro` is a pass over every macro per invocation); a macro of a hundred
+  definitions per invocation 14.7 / 58.8 / 192.2 against 22.2 / 89.4 / 295.7 ms; each invocation in
+  a namespace of its own 25.4 / 103.0 / 336.0 against 34.8 / 148.7 / 481.5 ms; ten invocations inside
+  ten thousand nested namespaces 5.1 against 7.1 ms. A header with no `#define` (the first test
+  alone) is the one shape where the port is slower: 0.008 / 0.032 / 0.104 against 0.006 / 0.022 /
+  0.076 ms, V8's search for `define` against a scan of 64-byte blocks. Whole-repository extraction
+  of the C++ files through the engine, the build before this change against this one: protobuf
+  4,206 against 4,112 ms, V8's `src/objects` 1,494 against 1,479 ms, abseil 2,207 against 2,204 ms,
+  the same nodes; within a few percent, as a pass that runs on few files should be.
+
 ## A recipe for one more language's hook
 
 1. **Read the reference whole**: the hook and every function it calls, and every place
@@ -1697,3 +1845,13 @@ Firestore of firebase-ios-sdk, gecko's `widget/cocoa`, electron's `shell` and op
    objects (Objective-C++'s bracket frames, kept by each `#if` group), and a change made through one
    copy is seen through the other; port them as indexes into one arena, never as copies, and plant
    the copy as a fault to see the vocabulary reach it (brackets closed in two branches of an `#if`).
+23. **A pass the reference runs for one caller only** (the C++ macro-method pass: `extractFromSource`
+   runs it on a whole C++ file, never on an Objective-C++ file's C++ part, which reaches the same
+   entry with the same language) is asked for by that caller, not decided by the language in the
+   route: an argument of the entry the caller reaches (`tryKernelExtract`'s fifth), and the answer
+   kept beside the result (a set of results), so the result's shape stays the reference's and a
+   test comparing full objects sees no new field.
+24. **A debug step of a function whose caller holds its first test** (`cppMacroMethods`, whose
+   caller `appendCppMacroMethods` tests `mayDefineCppMacroMethods` first) is the function alone: an
+   early version applied the test inside the step, and the random texts that fail the test but on
+   which the function still mints showed it differing from the function it names.

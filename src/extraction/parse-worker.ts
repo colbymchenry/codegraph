@@ -15,6 +15,7 @@ import * as path from 'path';
 import { extractFromSource } from './tree-sitter';
 import { detectLanguage, loadGrammarsForLanguages, resetParser } from './grammars';
 import { tryKernelExtractRaw } from './kernel';
+import { kernelMintsCppMacroMethods } from './kernel';
 import { commonJsRequireRefs } from './commonjs-requires';
 import { frameworks } from './lazy-frameworks';
 import { mayDefineCppMacroMethods } from './languages/cpp-macro-methods';
@@ -90,7 +91,8 @@ parentPort!.on('message', async (msg: { type: string; id?: number; filePath?: st
       // an extract() hook: those merge extra nodes/refs into the DECODED
       // result inside extractFromSource, so such files keep the decoded path.
       // So does a C++ file that may define methods with its own macros: they
-      // are minted after the kernel, in extractFromSource. An Objective-C++
+      // are minted after the kernel, in extractFromSource, unless the kernel
+      // mints them itself (contractInfo().cppMacroMethods). An Objective-C++
       // `.mm` file takes it as a document of kind `objcpp` (kernel/index.ts):
       // the kernel reads its C++ with the C++ grammar and the rest with the
       // Objective-C one, as objcpp-extractor.ts does; with a binary that reads
@@ -112,7 +114,7 @@ parentPort!.on('message', async (msg: { type: string; id?: number; filePath?: st
           : false;
       if (
         !frameworksNeedDecode &&
-        !(language === 'cpp' && mayDefineCppMacroMethods(content!)) &&
+        !(language === 'cpp' && !kernelMintsCppMacroMethods(language) && mayDefineCppMacroMethods(content!)) &&
         language !== 'cfscript'
       ) {
         const raw = tryKernelExtractRaw(filePath!, content!, language, objcpp ? 'objcpp' : undefined);

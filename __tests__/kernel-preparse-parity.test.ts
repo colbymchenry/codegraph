@@ -60,6 +60,13 @@
  *      entry point (tryKernelExtract, the fast path with the worker's
  *      transport, extractFromSource), the text they are read from, an older
  *      binary, the hoisted entry, a deferral, a document's parts.
+ *   3n. The methods a C++ file's own macros define (`appendCppMacroMethods`),
+ *      minted by the kernel after its walker's rows for a binary that says so
+ *      (`contractInfo().cppMacroMethods`) when the caller asks: each function
+ *      of the pass alone against the reference's (its module-local ones
+ *      too), the whole result through every entry point, the route's
+ *      request, the old call shapes, an older binary and an older route, a
+ *      deferred and a timed-out file, an Objective-C++ file's C++ part.
  *   4. The hoisted call (`extractFile` given the TypeScript hook's output)
  *      against the kernel-applied call, on every fixture and text above, the
  *      applied call's CommonJS references accounted for.
@@ -130,6 +137,10 @@ import { TreeSitterExtractor } from '../src/extraction/tree-sitter';
 import { rewriteRctExternShims } from '../src/extraction/languages/objc-rn-extern';
 import { renameReservedJsxNames } from '../src/extraction/languages/jsx-reserved-names';
 import { commonJsRequireRefs } from '../src/extraction/commonjs-requires';
+import { kernelMintsCppMacroMethods, kernelMintedCppMacroMethods } from '../src/extraction/kernel';
+import { cppMacroMethodsReference } from './cpp-macro-methods-reference';
+import { TreeSitterExtractor } from '../src/extraction/tree-sitter';
+import { appendCppMacroMethods } from '../src/extraction/languages/cpp-macro-methods';
 import { pushAll } from '../src/utils';
 
 const KERNEL_PATH = path.join(
@@ -2626,6 +2637,386 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
     });
   });
 
+  // --- 3n. The methods a C++ file's own macros define ----------------------------
+
+  describe("3n. the methods a C++ file's own macros define (appendCppMacroMethods)", () => {
+    /** One shape each (path, text); the fixture holds every one the brief names. */
+    const SHAPES: Array<[string, string, string]> = [
+      ['the fixture', 'src/cpp-macro-methods.h', fixture('cpp-macro-methods.h')],
+      [
+        'protobuf\'s descriptor accessors',
+        'src/descriptor.h',
+        'namespace google {\nnamespace protobuf {\nclass FieldDescriptor {\n public:\n  int number() const;\n};\n#define PROTOBUF_DEFINE_ACCESSOR(CLASS, FIELD, TYPE) \\\n  inline TYPE CLASS::FIELD() const { return FIELD##_; }\nPROTOBUF_DEFINE_ACCESSOR(FieldDescriptor, number, int)\n#undef PROTOBUF_DEFINE_ACCESSOR\n}  // namespace protobuf\n}  // namespace google\n',
+      ],
+      // CUDA's `__launch_bounds__` takes a line feed and the directive restore shifts a line: the
+      // text the hook writes is longer, and the positions are read on it at the offsets of the text as written.
+      ['the hook changes the length', 'kernels/shift.cu', '__launch_bounds__\n(256) k();\n#define M(C) int C::f() { return 1; }\nM(A)\n#define LONGER 2\nM(B)\nnamespace n {\nM(C)\n}\n'],
+      ['two macros of one name, an #undef between', 'src/redefine.cc', '#define M(C) int C::f() {}\nM(A)\n#undef M\nM(B)\n#define M(C) int C::g() {}\n#define M(C) int y;\nM(D)\n'],
+      // Ids the walker took, and one invocation defining two methods of a name: `id:column`, then `id:column:k`.
+      ['taken ids', 'src/taken.cc', 'class A { int f(); };\n#define M(C) int C::f() {} int C::f(int) {}\nint A::f() { return 1; } M(A) M(A)\n'],
+      ['a qualified receiver owns nothing; the first class of its name owns', 'src/owner.cc', 'namespace ns { class A {}; }\nstruct A {};\nclass A;\n#define M(C) void C::f() {}\nM(ns::A) M(A) M(::A)\n'],
+      ['no macro defines a method', 'src/none.cc', '#define M(x) x\nint f() { return M(1); }\n'],
+      ['the first test passes, no definition', 'src/first.cc', '#define M(x) A::x {\nM(y)\n'],
+      ['a variadic macro', 'src/variadic.cc', '#define V(C, ...) void C::f() {}\nV(A, 1)\n'],
+      ['braces that do not balance: no scopes', 'src/unbalanced.cc', '#define M(C) int C::f() {}\nM(A)\n}\n'],
+      ['a branch of an #if opens the same scope twice', 'src/branches.cc', '#define M(C) int C::f() {}\n#if X\nnamespace a {\n#else\nnamespace b {\n#endif\nM(A)\n}\n'],
+      ['an argument outside the BMP (deferred: a parse error and a character outside ASCII)', 'src/pair.h', '#define PASTE(a, b) int a ## b::g() { }\nPASTE(Pair\u{1F600}, Name) PASTE(Name, Pair\u{1F600})\nint x = ;\n'],
+      ['a CRLF continuation and a lone CR', 'src/crlf.cc', '#define M(C) \\\r\n  int C::f() { } \\\r\r\n  int C::g() { }\rM(A)\nM(B)\n'],
+      // Each shape below is one a planted fault of the port was refused by on random texts alone.
+      ['an identifier that starts with an underscore', 'src/underscore.cc', '#define M(C) int C::_get() { } int _C::f() { }\nM(_Impl)\n'],
+      ['an attribute macro whose group no space follows', 'src/attr.cc', '#define M(C) FOO_BAR (x)y int C::f() { } FOO_BAR(x)\tint C::g() { }\nM(A)\n'],
+      ['a #define after U+2028 or U+2029', 'src/ls.cc', 'int x;\u2028#define M(C) int C::f() { }\nM(A)\nint y;\u2029#define N(C) int C::g() { }\nN(B)\n'],
+      ['a #define after a line comment that ends a line of code', 'src/after-comment.cc', 'int x; // c\n#define M(C) int C::f() { }\nM(A)\n'],
+      ['raw strings with a delimiter of 16 and of 17 units', 'src/raw.cc', '#define M(C) int C::f() { }\nconst char* r = R"abcdefghijklmnop(\nM(A)\n)abcdefghijklmnop";\nconst char* s = R"abcdefghijklmnopq(\nM(B)\n)abcdefghijklmnopq";\n'],
+      ['two parameters of one name', 'src/dup.cc', '#define M(C, C) int C::f() { }\nM(A, B)\n'],
+      ['a BOM between the tokens of a definition', 'src/feff.cc', '#define M(C) int C::\ufefff() \ufeff{ }\nM(A)\n'],
+      ['pasting with spaces around it', 'src/paste.cc', '#define M(C, n) int C ## Impl::get ##   n() { }\nM(A, X)\n'],
+    ];
+
+    /** The reference's result nodes before the pass: the wasm walker's. */
+    const walkerNodes = (filePath: string, text: string) => new TreeSitterExtractor(filePath, text, 'cpp').extract().nodes;
+
+    /** The pass alone (`cppMacroMethods`, without its caller's first test) on `nodes`, against the kernel's step. */
+    function assertPass(filePath: string, text: string, nodes: ExtractionResult['nodes'], label: string): number {
+      const want = cppMacroMethodsReference().cppMacroMethods(filePath, text, (t) => hook('cpp', filePath, t), nodes);
+      const arg = [filePath, ...nodes.flatMap((n) => [n.id, n.kind, n.name])].join('\u0000');
+      expect(step('cpp_macro_methods', text, arg), `${label}: the pass`).toEqual({
+        nodes: want.nodes.map(({ updatedAt: _u, ...n }) => n),
+        edges: want.edges,
+      });
+      return want.nodes.length;
+    }
+
+    /** Each function of the pass alone against the reference's, on the text and what it reads. */
+    function assertSteps(filePath: string, text: string, label: string): void {
+      const r = cppMacroMethodsReference();
+      const may = r.mayDefineCppMacroMethods(text);
+      expect(step('may_define_cpp_macro_methods', text), `${label}: the first test`).toBe(may);
+      expect(step('may_define_cpp_macro_methods_bytes', text), `${label}: the first test on the bytes`).toBe(may);
+      expect(step('cpp_code_scan', text), `${label}: cppCodeScan`).toEqual(r.cppCodeScan(text, null));
+      const directives = r.cppMacroDirectives(text);
+      expect(step('cpp_macro_directives', text), `${label}: cppMacroDirectives`).toEqual(directives);
+      const names = [...new Set(directives.macros.map((m) => m.name))];
+      if (names.length > 0) expect(step('cpp_code_scan', text, names.join('\n')), `${label}: cppCodeScan with names`).toEqual(r.cppCodeScan(text, new Set(names)));
+      const calls = r.cppMacroInvocations(text, new Set(names));
+      expect(step('cpp_macro_invocations', text, names.join('\n')), `${label}: cppMacroInvocations`).toEqual(calls);
+      for (const m of directives.macros) {
+        const pasted = m.body.replace(/\s*##\s*/g, '');
+        expect(step('cpp_definition_heads', pasted), `${label}: cppDefinitionHeads of ${m.name}`).toEqual(r.cppDefinitionHeads(pasted));
+        for (const c of calls.filter((x) => x.name === m.name)) {
+          const expansion = r.expandCppMacro(m, c.args);
+          expect(step('expand_cpp_macro', m.body, `${m.params.join('\u0001')}\u0000${c.args.join('\u0001')}`), `${label}: expandCppMacro ${m.name} at ${c.at}`).toEqual(expansion);
+          for (const h of expansion === null ? [] : r.cppDefinitionHeads(expansion)) {
+            expect(step('cpp_type_text', h.returnText), `${label}: cppTypeText ${h.returnText}`).toBe(r.cppTypeText(h.returnText));
+          }
+        }
+      }
+    }
+
+    /**
+     * Every entry point against the reference, full objects in emission
+     * order: extractFromSource with the route on; tryKernelExtract asked;
+     * tryKernelExtractRaw with the parse worker's transport and
+     * materializeKernelResult. `mints`: whether the kernel minted them.
+     * Each minted method is in the result once.
+     */
+    function assertEntryPoints(filePath: string, text: string, label: string, mints: boolean): void {
+      const expected = reference(filePath, text, 'cpp');
+      const routed = extractFromSource(filePath, text, 'cpp');
+      expectSame(`${label} (extractFromSource)`, routed, expected);
+      const ids = routed.nodes.map((n) => n.id);
+      expect(new Set(ids).size, `${label}: each node once`).toBe(ids.length);
+      const direct = tryKernelExtract(filePath, text, 'cpp', undefined, true);
+      if (mints) expect(direct, `${label}: the kernel reads it`).not.toBeNull();
+      if (direct) {
+        expect(kernelMintedCppMacroMethods(direct), `${label}: minted by the kernel`).toBe(mints);
+        if (mints) expectSame(`${label} (tryKernelExtract)`, direct, expected);
+      }
+      const raw = tryKernelExtractRaw(filePath, text, 'cpp');
+      if (raw && mints) {
+        // The transport exactly as parse-worker.ts builds it.
+        const transport: ExtractionResult = {
+          nodes: [],
+          edges: [],
+          unresolvedReferences: raw.requiresWritten ? [] : commonJsRequireRefs(filePath, text, 'cpp'),
+          errors: raw.errors,
+          durationMs: 0,
+          kernelBuffers: raw.buffers,
+          kernelCounts: raw.counts,
+        };
+        expectSame(`${label} (worker transport)`, materializeKernelResult(transport, filePath, 'cpp'), expected);
+      }
+    }
+
+    /**
+     * Runs `fn` with a binary that does not say it mints them (its contract
+     * lists no `cppMacroMethods`, its hooks still listed) and behaves as one
+     * built before them: `extractFileAsWritten` takes no seventh argument. Each
+     * call's seventh argument is checked: the route does not ask.
+     */
+    function withoutMacroMethods<T>(fn: () => T): T {
+      const kernel = getKernel() as KernelModule;
+      const contractInfo = kernel.contractInfo;
+      const extractFileAsWritten = kernel.extractFileAsWritten!;
+      kernel.extractFileAsWritten = ((...args: Parameters<NonNullable<KernelModule['extractFileAsWritten']>>) => {
+        expect(args[6], `${args[0]}: not asked for its macro-defined methods`).not.toBe(true);
+        return extractFileAsWritten.apply(kernel, args.slice(0, 6) as typeof args);
+      }) as KernelModule['extractFileAsWritten'];
+      kernel.contractInfo = () => {
+        const info = contractInfo.call(kernel);
+        delete info.cppMacroMethods;
+        return info;
+      };
+      resetKernelForTests();
+      try {
+        expect(getKernel(), 'the patched binary loads').toBe(kernel);
+        return fn();
+      } finally {
+        kernel.contractInfo = contractInfo;
+        kernel.extractFileAsWritten = extractFileAsWritten;
+        resetKernelForTests();
+      }
+    }
+
+    it('the contract says the kernel mints them, for C++ alone, with its hook listed', () => {
+      expect(getKernel()!.contractInfo().cppMacroMethods).toEqual(['cpp']);
+      expect(kernelMintsCppMacroMethods('cpp')).toBe(true);
+      for (const language of ['c', 'objc', 'typescript', 'java']) expect(kernelMintsCppMacroMethods(language), language).toBe(false);
+      process.env.CODEGRAPH_KERNEL = '0';
+      expect(kernelMintsCppMacroMethods('cpp'), 'kill switch').toBe(false);
+      delete process.env.CODEGRAPH_KERNEL;
+      withoutMacroMethods(() => expect(kernelMintsCppMacroMethods('cpp')).toBe(false));
+      withOlderContract(() => expect(kernelMintsCppMacroMethods('cpp')).toBe(false));
+      // Minted only by extractFileAsWritten: a binary that applies no C++ hook mints none.
+      withoutPreParseOf('cpp', () => expect(kernelMintsCppMacroMethods('cpp')).toBe(false));
+      // The parse worker keeps a C++ file on its fast path only when the binary mints them.
+      const worker = fs.readFileSync(path.join(__dirname, '..', 'src', 'extraction', 'parse-worker.ts'), 'utf8');
+      expect(worker).toMatch(/!\(language === 'cpp' && !kernelMintsCppMacroMethods\(language\) && mayDefineCppMacroMethods\(content!\)\)/);
+    });
+
+    it('each function of the pass alone, and the pass on the walker\'s nodes, in every variant', () => {
+      for (const [label, filePath, text] of SHAPES) {
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          const name = `${label}, ${variant}`;
+          assertSteps(filePath, t, name);
+          assertPass(filePath, t, walkerNodes(filePath, t), name);
+          // On no nodes at all, and on the kernel's own (where it reads the file).
+          assertPass(filePath, t, [], `${name}, no nodes`);
+          const kernelNodes = tryKernelExtract(filePath, t, 'cpp');
+          if (kernelNodes) assertPass(filePath, t, kernelNodes.nodes, `${name}, the kernel's nodes`);
+        }
+      }
+      // The fixture mints, and in every place of it the reference does.
+      expect(assertPass('src/cpp-macro-methods.h', SHAPES[0]![2], walkerNodes('src/cpp-macro-methods.h', SHAPES[0]![2]), 'the fixture')).toBeGreaterThan(20);
+    });
+
+    it('the scanners and the patterns at every offset of what they read', () => {
+      const r = cppMacroMethodsReference();
+      const texts = [
+        ' inline int Foo::bar() const { return bar_; }',
+        ' void A::operator()() { } bool A::operator==(const A& o) const noexcept { } A& A::operator[]=(int) { }',
+        ' template <class T> T Box<T>::get() const & { } ::A::b() -> int { } A::c() = default; A::d() : x_(0) { }',
+        ' [[nodiscard]] PROTOBUF_NOINLINE int A::e() ABSL_LOCKS_EXCLUDED(mu_) override final { } "A::f() {" \'{\'',
+        ' A::~A() {} A::operator new(size_t) {} A :: operator <<  (int) {} A::operator""_x(int) {}',
+        'A(") (")::f( /* ) */ ) const && { }',
+      ];
+      for (const text of texts) {
+        for (let i = 0; i <= text.length; i++) {
+          expect(step('qualified_callable_at', text, String(i)), `qualifiedCallableAt ${JSON.stringify(text)} at ${i}`).toEqual(r.qualifiedCallableAt(text, i));
+          expect(step('body_open_after', text, String(i)), `bodyOpenAfter ${JSON.stringify(text)} at ${i}`).toBe(r.bodyOpenAfter(text, i));
+          expect(Number(step('quoted_end', text.slice(i) || '"', '0')), `quotedEnd ${JSON.stringify(text)} at ${i}`).toBe(r.quotedEnd(text.slice(i) || '"', 0));
+          expect(Number(step('skip_blank_and_comments', text, String(i))), `skipBlankAndComments at ${i}`).toBe(r.skipBlankAndComments(text, i));
+          for (const [o, c] of [['(', ')'], ['{', '}'], ['<', '>']] as const) {
+            expect(step('matching', text, `${i} ${o} ${c}`), `matching ${o} at ${i}`).toBe(r.matching(text, i, o, c));
+          }
+        }
+        expect(step('cpp_definition_heads', text), JSON.stringify(text)).toEqual(r.cppDefinitionHeads(text));
+        expect(step('without_comments', text)).toBe(r.withoutComments(text));
+        expect(step('without_line_comment', text)).toBe(r.withoutLineComment(text));
+      }
+      for (const [prefix, receiver, name] of [[[], 'A', 'f'], [['a', 'b'], 'b::A', 'f'], [['a', 'b'], 'x::A', 'f'], [['a', 'a'], 'a::A', 'f']] as Array<[string[], string, string]>) {
+        expect(step('compose_qualified_name', receiver, [name, ...prefix].join('\u0000'))).toBe(r.composeQualifiedName(prefix, receiver, name));
+      }
+    });
+
+    it('every entry point is the reference, the methods minted once, in every variant', () => {
+      for (const [label, filePath, text] of SHAPES) {
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          // The kernel reads every shape but the one with a parse error and a pair, and a text with a BOM or U+2028 that has an error.
+          const read = tryKernelExtract(filePath, t, 'cpp', undefined, true) !== null;
+          assertEntryPoints(filePath, t, `${label}, ${variant}`, read);
+        }
+      }
+      // The fixture as written is read by the kernel, its methods minted there.
+      const fx = SHAPES[0]!;
+      const direct = tryKernelExtract(fx[1], fx[2], 'cpp', undefined, true)!;
+      expect(kernelMintedCppMacroMethods(direct)).toBe(true);
+      expect(direct.nodes.filter((n) => n.kind === 'method' && n.signature?.includes('::')).length).toBeGreaterThan(20);
+    });
+
+    it('the route asks for them for a whole C++ file only, and the parse worker\'s fast path asks too', () => {
+      const kernel = getKernel() as KernelModule;
+      const own = kernel.extractFileAsWritten!;
+      const asked: Array<[string, string, unknown]> = [];
+      kernel.extractFileAsWritten = ((...args: Parameters<NonNullable<KernelModule['extractFileAsWritten']>>) => {
+        asked.push([args[0], args[2], args[6]]);
+        return own.apply(kernel, args);
+      }) as KernelModule['extractFileAsWritten'];
+      const text = SHAPES[1]![2];
+      try {
+        extractFromSource('src/ask.h', text, 'cpp');
+        tryKernelExtract('src/ask-direct.h', text, 'cpp');
+        tryKernelExtractRaw('src/ask-raw.h', text, 'cpp');
+        extractFromSource('src/ask.c', text, 'c');
+        tryKernelExtractRaw('src/ask-raw.c', text, 'c');
+      } finally {
+        kernel.extractFileAsWritten = own;
+      }
+      expect(asked).toEqual([
+        ['src/ask.h', 'cpp', true],
+        ['src/ask-direct.h', 'cpp', false],
+        ['src/ask-raw.h', 'cpp', true],
+        ['src/ask.c', 'c', false],
+        ['src/ask-raw.c', 'c', false],
+      ]);
+    });
+
+    it('the old call shapes mint none; asked, the rows follow the walker\'s', () => {
+      const kernel = getKernel() as KernelModule;
+      const [, filePath, text] = SHAPES[0]!;
+      const pre = hook('cpp', filePath, text);
+      const hoisted = kernel.extractFile(filePath, pre, 'cpp', BUDGET_MS);
+      for (const unasked of [
+        kernel.extractFileAsWritten!(filePath, text, 'cpp', BUDGET_MS),
+        kernel.extractFileAsWritten!(filePath, text, 'cpp', BUDGET_MS, undefined),
+        kernel.extractFileAsWritten!(filePath, text, 'cpp', BUDGET_MS, undefined, false),
+        kernel.extractFileAsWritten!(filePath, text, 'cpp', BUDGET_MS, undefined, true),
+        kernel.extractFileAsWritten!(filePath, text, 'cpp', BUDGET_MS, undefined, false, false),
+      ]) {
+        for (const k of ['nodes', 'edges', 'refs', 'arena'] as const) expect(unasked[k].equals(hoisted[k]), `unasked: ${k}`).toBe(true);
+      }
+      const asked = decodeExtractBuffers(kernel.extractFileAsWritten!(filePath, text, 'cpp', BUDGET_MS, undefined, false, true), filePath, 'cpp');
+      const walk = decodeExtractBuffers(hoisted, filePath, 'cpp');
+      expectSame('the walker\'s rows first', { ...asked, nodes: asked.nodes.slice(0, walk.nodes.length), edges: asked.edges.slice(0, walk.edges.length) }, walk);
+      // The rest: the reference's pass on the walker's nodes, in its order.
+      const want = cppMacroMethodsReference().cppMacroMethods(filePath, text, (t) => hook('cpp', filePath, t), walk.nodes);
+      expectSame(
+        'the minted rows',
+        { ...asked, nodes: asked.nodes.slice(walk.nodes.length), edges: asked.edges.slice(walk.edges.length), unresolvedReferences: [], errors: [] },
+        { nodes: want.nodes, edges: want.edges, unresolvedReferences: [], errors: [], durationMs: 0 }
+      );
+      // Another language is never given them.
+      const c = kernel.extractFileAsWritten!('src/a.c', text, 'c', BUDGET_MS, undefined, false, true);
+      const c0 = kernel.extractFileAsWritten!('src/a.c', text, 'c', BUDGET_MS);
+      expect(c.nodes.equals(c0.nodes) && c.edges.equals(c0.edges)).toBe(true);
+    });
+
+    it('an older binary and an older route: each method minted once, by the TypeScript pass', () => {
+      for (const contract of [withoutMacroMethods, withOlderContract]) {
+        contract(() => {
+          for (const [label, filePath, text] of SHAPES) {
+            const routed = extractFromSource(filePath, text, 'cpp');
+            expectSame(`${label}, older binary`, routed, reference(filePath, text, 'cpp'));
+            const direct = tryKernelExtract(filePath, text, 'cpp', undefined, true);
+            if (direct) expect(kernelMintedCppMacroMethods(direct), label).toBe(false);
+          }
+        });
+      }
+      // A route built before them calls extractFileAsWritten with six arguments and runs the pass itself.
+      const kernel = getKernel() as KernelModule;
+      for (const [label, filePath, text] of SHAPES) {
+        let buffers: KernelBuffers;
+        try {
+          buffers = kernel.extractFileAsWritten!(filePath, text, 'cpp', BUDGET_MS, undefined, false);
+        } catch {
+          continue;
+        }
+        const result = decodeExtractBuffers(buffers, filePath, 'cpp');
+        appendCppMacroMethods(result, filePath, text, (t) => hook('cpp', filePath, t));
+        const ids = result.nodes.map((n) => n.id);
+        expect(new Set(ids).size, `${label}: each once`).toBe(ids.length);
+        expectSame(`${label}, older route`, result, reference(filePath, text, 'cpp'));
+      }
+    });
+
+    it('a deferred file, the kill switch and a timed-out file: the TypeScript pass, once', () => {
+      const [, pairPath, pairText] = SHAPES.find(([label]) => label.startsWith('an argument outside the BMP'))!;
+      for (const entry of ['tryKernelExtract', 'tryKernelExtractRaw'] as const) {
+        const file = `${entry}/${pairPath}`;
+        expect((entry === 'tryKernelExtract' ? tryKernelExtract(file, pairText, 'cpp', undefined, true) : tryKernelExtractRaw(file, pairText, 'cpp')), entry).toBeNull();
+        const routed = extractFromSource(file, pairText, 'cpp');
+        expect(kernelMintedCppMacroMethods(routed)).toBe(false);
+        expect(routed.nodes.filter((n) => n.name === 'PairName' || n.name === 'g').length, `${entry}: minted`).toBeGreaterThan(0);
+        expectSame(`${entry} fallback`, routed, reference(file, pairText, 'cpp'));
+      }
+      process.env.CODEGRAPH_KERNEL = '0';
+      const killed = extractFromSource(SHAPES[0]![1], SHAPES[0]![2], 'cpp');
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernelMintedCppMacroMethods(killed)).toBe(false);
+      expectSame('kill switch', killed, reference(SHAPES[0]![1], SHAPES[0]![2], 'cpp'));
+      // C++ not routed (CODEGRAPH_KERNEL_LANGS): the wasm extractor's result, the TypeScript pass on it.
+      process.env.CODEGRAPH_KERNEL_LANGS = 'c';
+      const unrouted = kernelCalls(() => extractFromSource('src/unrouted.h', SHAPES[0]![2], 'cpp'));
+      delete process.env.CODEGRAPH_KERNEL_LANGS;
+      expect(unrouted.calls).toEqual([]);
+      expect(kernelMintedCppMacroMethods(unrouted.value)).toBe(false);
+      expectSame('not routed', unrouted.value, reference('src/unrouted.h', SHAPES[0]![2], 'cpp'));
+      // A parse that runs past its budget: the timeout is the file's result, and the TypeScript pass
+      // mints the methods on it, as it does after the kernel today.
+      const kernel = getKernel() as KernelModule;
+      const own = kernel.extractFileAsWritten!;
+      kernel.extractFileAsWritten = ((...args: Parameters<NonNullable<KernelModule['extractFileAsWritten']>>) =>
+        own.call(kernel, args[0], args[1], args[2], 0, undefined, args[5], args[6])) as KernelModule['extractFileAsWritten'];
+      const big = SHAPES[1]![2] + 'int f() { return g(1, 2, 3); }\n'.repeat(5_000);
+      try {
+        const timedOut = extractFromSource('src/big.h', big, 'cpp');
+        expect(timedOut.errors[0]!.message).toMatch(/Parse timed out after|ran past its/);
+        expect(kernelMintedCppMacroMethods(timedOut)).toBe(false);
+        const want = cppMacroMethodsReference().cppMacroMethods('src/big.h', big, (t) => hook('cpp', 'src/big.h', t), []);
+        expect(want.nodes.length).toBe(1);
+        expect(timedOut.nodes.map(({ updatedAt: _u, ...n }) => n)).toEqual(want.nodes.map(({ updatedAt: _u, ...n }) => n));
+      } finally {
+        kernel.extractFileAsWritten = own;
+      }
+    });
+
+    it('an Objective-C++ file\'s C++ part is never given them, as the reference never runs the pass on it', () => {
+      const mm = '#define M(C) int C::f() { return 1; }\nnamespace n {\nclass A { int f(); };\nM(A)\n}\n@interface B : NSObject\n- (void)g;\n@end\n@implementation B\n- (void)g { }\n@end\n';
+      const kernel = getKernel() as KernelModule;
+      const own = kernel.extractFileAsWritten!;
+      const asked: unknown[] = [];
+      kernel.extractFileAsWritten = ((...args: Parameters<NonNullable<KernelModule['extractFileAsWritten']>>) => {
+        asked.push(args[6]);
+        return own.apply(kernel, args);
+      }) as KernelModule['extractFileAsWritten'];
+      const ownDocument = kernel.extractDocument;
+      try {
+        // Read whole by the kernel (a document of kind `objcpp`, section 3m): no part call is
+        // made, and the result is the reference's, which holds no such method.
+        const routed = extractFromSource('src/A.mm', mm, 'objc');
+        const expected = reference('src/A.mm', mm, 'objc');
+        expectSame('objcpp', routed, expected);
+        expect(expected.nodes.filter((n) => n.kind === 'method' && n.name === 'f' && n.signature?.includes('A::f'))).toEqual([]);
+        expect(asked.every((a) => a !== true), 'no part asked').toBe(true);
+        // Where the document defers, the TypeScript reader makes its reads one by one, each
+        // part through extractFileAsWritten: none is asked for the methods.
+        asked.length = 0;
+        kernel.extractDocument = ((filePath: string, content: string, kind: string, language: string, budget?: number) => {
+          if (kind === 'objcpp') throw new Error('defer: part-deferred: this test defers the document');
+          return ownDocument!.call(kernel, filePath, content, kind, language, budget);
+        }) as KernelModule['extractDocument'];
+        expectSame('objcpp, in parts', extractFromSource('src/A.mm', mm, 'objc'), expected);
+        expect(asked.length).toBeGreaterThan(0);
+        expect(asked.every((a) => a !== true), 'no part asked').toBe(true);
+      } finally {
+        kernel.extractFileAsWritten = own;
+        kernel.extractDocument = ownDocument;
+      }
+    });
+  });
+
   // --- 4. The hoisted call against the kernel-applied call ------------------------
 
   describe('4. the hoisted call against the kernel-applied call', () => {
@@ -2760,6 +3151,49 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
           sameBuffers(label, hoisted, applied);
         }
       }
+    });
+
+    it('C++ asked for its macro-defined methods: the hoisted call\'s buffers, then the reference\'s methods after them', () => {
+      const kernel = getKernel() as KernelModule;
+      const cpp = TEXTS.filter(([, language]) => language === 'cpp');
+      cpp.push(['src/cpp-macro-methods.h', 'cpp', fixture('cpp-macro-methods.h')]);
+      cpp.push(['kernels/macro-shift.cu', 'cpp', '__launch_bounds__\n(256) k();\n#define M(C) int C::f() { return 1; }\nM(A)\n#define LONGER 2\nM(B)\n']);
+      let minting = 0;
+      for (const [filePath, , text] of cpp) {
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          const label = `${filePath}, ${variant}`;
+          let hoisted: KernelBuffers | string;
+          let asked: KernelBuffers | string;
+          try {
+            hoisted = kernel.extractFile(filePath, hook('cpp', filePath, t), 'cpp', BUDGET_MS);
+          } catch (err) {
+            hoisted = String((err as Error).message);
+          }
+          try {
+            asked = kernel.extractFileAsWritten!(filePath, t, 'cpp', BUDGET_MS, undefined, false, true);
+          } catch (err) {
+            asked = String((err as Error).message);
+          }
+          if (typeof hoisted === 'string' || typeof asked === 'string') {
+            expect(asked, `${label}: the same deferral`).toBe(hoisted);
+            continue;
+          }
+          // Byte for byte up to the rows the pass appends; the references and the errors as they were.
+          for (const k of ['nodes', 'edges', 'arena'] as const) expect(asked[k].subarray(0, hoisted[k].length).equals(hoisted[k]), `${label}: ${k}`).toBe(true);
+          expect(asked.refs.equals(hoisted.refs), `${label}: refs`).toBe(true);
+          const walk = decodeExtractBuffers(hoisted, filePath, 'cpp');
+          const got = decodeExtractBuffers(asked, filePath, 'cpp');
+          const want = cppMacroMethodsReference().cppMacroMethods(filePath, t, (x) => hook('cpp', filePath, x), walk.nodes);
+          if (cppMacroMethodsReference().mayDefineCppMacroMethods(t) && want.nodes.length > 0) minting++;
+          else expect(asked.nodes.length, `${label}: nothing minted`).toBe(hoisted.nodes.length);
+          if (!cppMacroMethodsReference().mayDefineCppMacroMethods(t)) continue;
+          pushAll(walk.nodes, want.nodes);
+          pushAll(walk.edges, want.edges);
+          expectSame(label, got, walk);
+        }
+      }
+      expect(minting, 'texts that mint').toBeGreaterThan(5);
     });
 
     it('pascal: buffers are equal, the hoisted call given the text as written for its signatures', async () => {
