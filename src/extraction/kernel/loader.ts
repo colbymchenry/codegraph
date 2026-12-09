@@ -26,7 +26,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { createRequire } from 'module';
 import { NODE_KINDS, EDGE_KINDS } from '../../types';
-import { KERNEL_ABI_VERSION, REF_LANGUAGE_IDS } from './layout';
+import { KERNEL_ABI_VERSION, REF_LANGUAGE_IDS, RESOLVE_MEMBERS } from './layout';
 
 /** Raw buffer tables for one file — see layout.ts for the byte layout. */
 export interface KernelBuffers {
@@ -76,6 +76,17 @@ export interface KernelContractInfo {
    * Absent on a binary built before this, for which it runs as before.
    */
   cppMacroMethods?: string[];
+  /**
+   * The resolution functions the binary answers (`resolveRun`), by the
+   * TypeScript reference's name, in the order the binary numbers them; with
+   * the members of `ResolutionContext` in the order its callbacks number them
+   * (`resolveMembers`) and the unported functions its callbacks name
+   * (`resolveHelpers`). Absent on a binary built before resolution, for which
+   * the route (src/resolution/kernel-route.ts) runs every reference itself.
+   */
+  resolve?: string[];
+  resolveMembers?: string[];
+  resolveHelpers?: string[];
 }
 
 export interface KernelGrammarInfo {
@@ -275,6 +286,56 @@ export interface KernelModule {
    * newline and the path) and `includes_require` (the first test).
    */
   debugCommonJsRequiresTime?(language: string, text: string, repeat: number): number[];
+  /**
+   * Resolution (src/resolution/kernel-route.ts): hand over the reference the
+   * next runs of a session are for; run a ported function for it, reading the
+   * context through `host`; forget a session. Absent on a binary built before
+   * resolution.
+   */
+  /** A new session or view id, unique in the process. */
+  resolveNewId?(): number;
+  resolveBegin?(
+    session: number,
+    fromNodeId: string,
+    referenceName: string,
+    referenceKind: string,
+    line: number,
+    column: number,
+    filePath: string,
+    language: string,
+    candidates?: string[],
+    rowId?: number,
+    nameTail?: string
+  ): number;
+  resolveRun?(
+    session: number,
+    serial: number,
+    keeps: boolean,
+    view: number,
+    textView: number,
+    epoch: number,
+    generation: number,
+    presence: number,
+    id: number,
+    host: (code: number, a: string | null, b: string | null, c: string | null) => unknown
+  ): Buffer;
+  resolveEndSession?(session: number): void;
+  /** Move a session to an epoch and generation now, freeing what they end. */
+  resolveSessionEpoch?(session: number, epoch: number, generation: number): void;
+  /** Test support: the bytes of the answers the calling thread's sessions keep. */
+  debugResolveKeptBytes?(): number;
+  /** Test support: how many answers a session keeps, `[epoch-long, generation-long]`. */
+  debugResolveSession?(session: number): number[];
+  /** Test support: a ported function on a context given as data (JSON), no callback. */
+  debugResolveRunOnData?(id: number, reference: string, context: string): Buffer;
+  /** Test support: members of a context called by name through the callbacks, the answers as JSON. */
+  debugResolveMembers?(
+    presence: number,
+    calls: string,
+    host: (code: number, a: string | null, b: string | null, c: string | null) => unknown
+  ): string;
+  /** Test support: one helper of a ported function alone, as JSON. */
+  debugResolveStep?(name: string, text: string, arg: string): string;
 }
 
 const debugEnabled = () => process.env.CODEGRAPH_KERNEL_DEBUG === '1';
@@ -292,6 +353,10 @@ let kernelPreParse: ReadonlySet<string> = new Set();
 let kernelCommonJs: ReadonlySet<string> = new Set();
 /** Languages whose macro-defined methods the loaded binary mints itself. Empty when no kernel or none. */
 let kernelMacroMethods: ReadonlySet<string> = new Set();
+/** The resolution functions the loaded binary answers, by name, to the id `resolveRun` takes. */
+let kernelResolve: ReadonlyMap<string, number> = new Map();
+/** The unported functions the loaded binary's callbacks name, in their order. */
+let kernelResolveHelpers: readonly string[] = [];
 /** undefined = not attempted yet; null = attempted and unavailable. */
 let cached: KernelModule | null | undefined;
 
@@ -369,6 +434,19 @@ export function getKernel(): KernelModule | null {
       kernelMacroMethods = new Set(
         Array.isArray(info.cppMacroMethods) ? info.cppMacroMethods.filter((l) => kernelPreParse.has(l)) : []
       );
+      // Resolution: only a binary whose context members are numbered as the
+      // route numbers them, and that has the three exports.
+      const membersAgree =
+        Array.isArray(info.resolveMembers) &&
+        info.resolveMembers.length === RESOLVE_MEMBERS.length &&
+        info.resolveMembers.every((m, i) => m === RESOLVE_MEMBERS[i]);
+      kernelResolve = new Map(
+        Array.isArray(info.resolve) && membersAgree && typeof mod.resolveBegin === 'function' && typeof mod.resolveRun === 'function' &&
+          typeof mod.resolveNewId === 'function'
+          ? info.resolve.map((name, id) => [name, id] as const)
+          : []
+      );
+      kernelResolveHelpers = kernelResolve.size > 0 && Array.isArray(info.resolveHelpers) ? info.resolveHelpers : [];
       debug(
         `loaded ${candidate} (languages: ${[...kernelLanguages].join(', ')}; documents: ${[...kernelDocuments].join(', ') || 'none'}; ` +
           `preParse: ${[...kernelPreParse].join(', ') || 'none'}; commonJsRequires: ${[...kernelCommonJs].join(', ') || 'none'})`
@@ -432,9 +510,36 @@ export function kernelMintsCppMacroMethods(language: string): boolean {
   return getKernel() !== null && kernelMacroMethods.has(language);
 }
 
+/**
+ * The id `resolveRun` takes for the resolution function `name`, when the kill
+ * switch is off and a verified binary answers it; undefined otherwise.
+ * (`CODEGRAPH_KERNEL_RESOLVE` is the route's own switch, read there.)
+ */
+export function kernelResolveId(name: string): number | undefined {
+  if (process.env.CODEGRAPH_KERNEL === '0') return undefined;
+  if (getKernel() === null) return undefined;
+  return kernelResolve.get(name);
+}
+
+/**
+ * `kernelResolveId` for a caller that has read the kill switch itself (the
+ * route reads it once per call: an environment read costs about 165 ns).
+ */
+export function kernelResolveIdAfterSwitches(name: string): number | undefined {
+  if (getKernel() === null) return undefined;
+  return kernelResolve.get(name);
+}
+
+/** The unported functions the loaded binary's resolution callbacks name, in their order. */
+export function kernelResolveHelperNames(): readonly string[] {
+  return getKernel() === null ? [] : kernelResolveHelpers;
+}
+
 /** Test hook: forget the loaded module so a changed env is re-evaluated. */
 export function resetKernelForTests(): void {
   cached = undefined;
+  kernelResolve = new Map();
+  kernelResolveHelpers = [];
   kernelLanguages = new Set();
   kernelDocuments = new Set();
   kernelPreParse = new Set();

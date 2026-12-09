@@ -142,3 +142,51 @@ export const VISIBILITIES = [undefined, 'public', 'private', 'protected', 'inter
 
 /** provenance byte values (0 = absent). */
 export const PROVENANCES = [undefined, 'tree-sitter', 'scip', 'heuristic'] as const;
+
+/**
+ * Resolution (codegraph-kernel/src/resolve, src/resolution/kernel-route.ts):
+ * the members of `ResolutionContext` in the order the kernel's callbacks
+ * number them. Mirror of `resolve::context::MEMBERS`; the loader routes no
+ * resolution to a binary whose table differs.
+ */
+export const RESOLVE_MEMBERS = [
+  'getNodesInFile', 'fileHasExportedNode', 'getExportedNodesInFile', 'getNodesInFileNamed', 'getNodesByName',
+  'isAbsentName', 'getNodesByQualifiedName', 'getNodesByKind', 'iterateNodesByKind', 'fileExists', 'readFile',
+  'noteModuleConfigFile', 'fileContains', 'scanFile', 'getFileLines', 'getMethodMatches', 'getProjectRoot',
+  'getAllFiles', 'getNodesByLowerName', 'getNodeNamesOfKinds', 'getNodeNamesOfLanguageKinds', 'rememberNode',
+  'getSupertypes', 'getSupertypeNodes', 'getSuperclassNodes', 'getNodeById', 'getImportMappings', 'resolveImport',
+  'isOutOfRepoImport', 'resolveModuleFile', 'isDeclaredPackage', 'isIndexedFile', 'getProjectAliases',
+  'getNearestAliases', 'getPhpWebRoot', 'getGoPackageDir', 'getWorkspacePackages', 'getReExports', 'listDirectories',
+  'getCppIncludeDirs', 'getCargoCrates', 'getCppIncludeNodes',
+] as const;
+
+/** The codes past the members in a resolution callback: the first unported function, then the stream steps. */
+export const RESOLVE_HELPER_BASE = 64;
+export const RESOLVE_ITER_NEXT = 120;
+export const RESOLVE_ITER_END = 121;
+
+/**
+ * A node list as resolution hands it over (`resolve::node`): a 16-byte header
+ * (version, count, handle, arena offset), a 128-byte row per node (the
+ * extraction node row's 96 bytes, then filePath, language, updatedAt and a
+ * flag byte), then the UTF-8 arena.
+ */
+export const RNODE_VERSION = 1;
+export const RNODE_HEADER = 16;
+export const RNODE_ROW = 128;
+export const RNODE = {
+  filePath: 96, // str
+  language: 104, // str
+  updatedAt: 112, // f64
+  flags: 120, // u8 — RNODE_FLAG bits
+} as const;
+export const RNODE_FLAG = {
+  unreadable: 1,
+  decoratorsEmpty: 2,
+  typeParametersEmpty: 4,
+  noUpdatedAt: 8,
+} as const;
+/** A ResolvedRef's `resolvedBy`, by the code the outcome record carries. */
+export const RESOLVED_BY = [
+  'exact-match', 'import', 'qualified-name', 'framework', 'fuzzy', 'instance-method', 'file-path', 'function-ref',
+] as const;

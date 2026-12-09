@@ -13,6 +13,12 @@ them are the ORIGINAL plan and carry expectations that measurement later correct
 
 ## 0. Status checklist (R1–R6 done; what remains)
 
+- [ ] **Resolution in the kernel** (`docs/design/kernel-resolution.md`) — the base landed
+      2026-12-09: the context seam and its callback backend, the route and check mode,
+      `scripts/resolve-parity.mjs`, and three functions routed by default (`matchJsSuperCall`,
+      `isJsSuperCallSite`, `isCppConstructorRef`, `matchCppConstructor`,
+      `matchShopifyThemeFile`): zero differences over six real projects in check mode, graphs
+      identical with both parsers. The rest of `src/resolution/` follows package by package.
 - [x] **R1. Scaffold the napi-rs crate** — done 2026-07-16, §3a. Buffer contract v1,
       routing + per-file wasm fallback, kill switch, build/release wiring,
       grammar-source-parity CI.
@@ -318,10 +324,16 @@ and for a preParsed text that is not well-formed where the hook changed the sour
 from disk never holds one (`readFileSync(…, 'utf8')` writes U+FFFD for invalid bytes before either
 engine sees it); a string made in memory and passed to `extractFromSource` can.
 
-**Never ported (works unchanged for all languages from day one):** name-matcher +
-import-resolver, all framework resolvers (`src/resolution/frameworks/`), all 36 synthesis
-passes, MCP/explore, sync/watcher, installer. They consume the graph and raw source, not
-the parse tree.
+**Not ported by the extraction milestones (works unchanged for all languages from day one):**
+name-matcher + import-resolver, all framework resolvers (`src/resolution/frameworks/`), all
+synthesis passes, MCP/explore, sync/watcher, installer. They consume the graph and raw source,
+not the parse tree. **Resolution moves into the kernel next, function by function (2026-12-09,
+`docs/design/kernel-resolution.md`):** the seam (`trait Context`, the 42 members of
+`ResolutionContext`, answered at first by callbacks into the resolver's own context, answers kept
+per resolver, epoch, generation and view), the route (`routed`, `contractInfo().resolve`,
+`CODEGRAPH_KERNEL_RESOLVE=0|check`) and check mode landed with three functions
+(`js-super-calls.ts`, `cpp-constructor.ts`, `shopify-themes.ts`); every TypeScript function stays
+as the reference and the fallback.
 
 **Coexistence is permanent:** a language routes to the kernel only after its gate passes;
 everything else stays on the wasm path forever if need be. No flag-day. Rollback per
