@@ -41,6 +41,8 @@
 //! text as written. Nothing here assumes a length; the caller scales the
 //! parse budget by the text this writes.
 
+use std::collections::HashMap;
+
 use super::ccpp::*;
 use crate::jstext::{is_line_terminator, is_space, is_word};
 
@@ -1406,20 +1408,56 @@ fn blank_line_within<T: Unit>(code: &[T], p: usize, ms: usize) -> bool {
     false
 }
 
-/// CPP_TRAILING_ATTR_RUN_RE, sticky at `ms`:
-/// `(?:[A-Z][A-Z0-9_]{2,}\b(?:\s*\((…three deep…)\))?\s*)+`. Nothing follows
-/// the loop, so the greedy reading is the match: each name whole, its
-/// arguments when they close, the spaces after. The macros and the end.
+/// CPP_TRAILING_ATTR_ITEM_RE, sticky at `q`:
+/// `[A-Z][A-Z0-9_]{2,}\b(?:\s*\((…three deep…)\))?\s*`, read the one way
+/// the run reads it: the name whole, its arguments when they close, the
+/// spaces after. The macro's end and where the next may start.
+fn trailing_item<T: Unit>(code: &[T], q: usize) -> Option<(usize, usize)> {
+    let te = caps3_at(code, q)?;
+    let end = macro_args_end(code, te, true);
+    Some((end, skip_space(code, end)))
+}
+
+/// The run `(?:CPP_TRAILING_ATTR_ITEM_RE)+`, sticky at `ms`. Nothing follows
+/// the loop, so the greedy reading is the match: the items one after
+/// another. The macros and the end.
 fn trailing_run<T: Unit>(code: &[T], ms: usize) -> (Vec<Tok>, usize) {
     let mut toks = Vec::new();
     let mut q = ms;
-    while let Some(te) = caps3_at(code, q) {
-        let end = macro_args_end(code, te, true);
-        let ns = skip_space(code, end);
+    while let Some((end, ns)) = trailing_item(code, q) {
         toks.push(Tok { start: q, end, next: ns });
         q = ns;
     }
     (toks, q)
+}
+
+/// `cppMacroRunEnd(code, start, item, ends)`: where the run of `item`s read
+/// at `start` ends (`start` when no item starts there). Each item depends
+/// only on where it starts, so a run read from an item of an earlier run is
+/// the rest of that run: `ends` keeps the end for the start of every item
+/// read, and a run that reaches one stops there with that end. Each item is
+/// read once a pass, where reading every run whole read the rest of a file of
+/// macro lines from each line.
+fn macro_run_end<T: Unit>(
+    code: &[T],
+    start: usize,
+    item: impl Fn(&[T], usize) -> Option<(usize, usize)>,
+    ends: &mut HashMap<usize, usize>,
+) -> usize {
+    let mut read = Vec::new();
+    let mut at = start;
+    let end = loop {
+        if let Some(&e) = ends.get(&at) {
+            break e;
+        }
+        let Some((_, next)) = item(code, at) else { break at };
+        read.push(at);
+        at = next;
+    };
+    for s in read {
+        ends.insert(s, end);
+    }
+    end
 }
 
 /// CPP_TRAILING_ATTR_FOLLOW_RE, sticky at `f`:
@@ -1522,11 +1560,13 @@ fn operator_before<T: Unit>(b: &[T]) -> bool {
 
 /// The spans `blankCppTrailingAttributeMacros` blanks on the mask `code`:
 /// at each candidate (each `)` from where the scan is), when the qualifiers
-/// hold no blank line, the run is followed by what may end a declarator, and
-/// the `)` closes a parameter list, the run's macros; the scan then resumes
-/// after the run, and otherwise after the candidate's match.
+/// hold no blank line, the run (its end from [`macro_run_end`]) is followed
+/// by what may end a declarator, and the `)` closes a parameter list, the
+/// run's macros; the scan then resumes after the run, and otherwise after
+/// the candidate's match.
 fn trailing_spans<T: Unit>(code: &[T]) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
+    let mut ends = HashMap::new();
     let mut li = 0;
     while let Some(p) = find(code, li, |c| c == 0x29) {
         let Some(ms) = trailing_candidate(code, p) else {
@@ -1537,10 +1577,11 @@ fn trailing_spans<T: Unit>(code: &[T]) -> Vec<(usize, usize)> {
         if blank_line_within(code, p, ms) {
             continue;
         }
-        let (toks, end) = trailing_run(code, ms);
-        if !trailing_follow(code, end) || !closes_parameter_list(code, p) {
+        let end = macro_run_end(code, ms, trailing_item, &mut ends);
+        if end == ms || !trailing_follow(code, end) || !closes_parameter_list(code, p) {
             continue;
         }
+        let (toks, _) = trailing_run(code, ms);
         spans.extend(toks.iter().map(|t| (t.start, t.end)));
         li = end;
     }
@@ -1609,15 +1650,21 @@ fn declarator_hint<T: Unit>(v: &[T]) -> bool {
     false
 }
 
-/// CPP_DECLARATOR_ATTR_RUN_RE, sticky at `ms`:
-/// `(?:[A-Z][A-Z0-9]*_[A-Z0-9_]*\b(?:\s*\((…three deep…)\))?\s*)+`, read
-/// greedily (nothing follows the loop).
+/// CPP_DECLARATOR_ATTR_ITEM_RE, sticky at `q`:
+/// `[A-Z][A-Z0-9]*_[A-Z0-9_]*\b(?:\s*\((…three deep…)\))?\s*`: the macro's
+/// end and where the next may start.
+fn declarator_item<T: Unit>(code: &[T], q: usize) -> Option<(usize, usize)> {
+    let te = underscore_macro_at(code, q).filter(|&te| !word_at(code, te))?;
+    let end = macro_args_end(code, te, true);
+    Some((end, skip_space(code, end)))
+}
+
+/// The run `(?:CPP_DECLARATOR_ATTR_ITEM_RE)+`, sticky at `ms`, read
+/// greedily (nothing follows the loop): the items one after another.
 fn declarator_run<T: Unit>(code: &[T], ms: usize) -> (Vec<Tok>, usize) {
     let mut toks = Vec::new();
     let mut q = ms;
-    while let Some(te) = underscore_macro_at(code, q).filter(|&te| !word_at(code, te)) {
-        let end = macro_args_end(code, te, true);
-        let ns = skip_space(code, end);
+    while let Some((end, ns)) = declarator_item(code, q) {
         toks.push(Tok { start: q, end, next: ns });
         q = ns;
     }
@@ -1682,11 +1729,12 @@ pub fn follows_declared_name<T: Unit>(code: &[T], last: usize) -> bool {
 /// matches a whole `[A-Z0-9_]` run that holds a `_`, starts with a capital
 /// after a unit that is no word unit and no `$`, and is followed by no word
 /// unit (each `_` finds its run). Then: spaces and a name or `]` before it,
-/// the run followed by `;`, `,`, `)` or a `=` that is no `==`, and a `]` or
-/// a declared name before. The scan resumes after the run, and otherwise
-/// after the candidate.
+/// the run (its end from [`macro_run_end`]) followed by `;`, `,`, `)` or a
+/// `=` that is no `==`, and a `]` or a declared name before. The scan
+/// resumes after the run, and otherwise after the candidate.
 fn declarator_spans<T: Unit>(code: &[T]) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
+    let mut ends = HashMap::new();
     let mut li = 0;
     while let Some(k) = find(code, li, |c| c == 0x5F) {
         let mut ms = k;
@@ -1716,14 +1764,15 @@ fn declarator_spans<T: Unit>(code: &[T]) -> Vec<(usize, usize)> {
         if !(word_at(code, lu) || is(code, lu, b']')) {
             continue;
         }
-        let (toks, end) = declarator_run(code, ms);
+        let end = macro_run_end(code, ms, declarator_item, &mut ends);
         let follows = matches!(at(code, end), 0x3B | 0x2C | 0x29) || (is(code, end, b'=') && !is(code, end + 1, b'='));
-        if !follows {
+        if end == ms || !follows {
             continue;
         }
         if !is(code, lu, b']') && !follows_declared_name(code, lu) {
             continue;
         }
+        let (toks, _) = declarator_run(code, ms);
         spans.extend(toks.iter().map(|t| (t.start, t.end)));
         li = end;
     }
@@ -1989,32 +2038,66 @@ fn leading_follow<T: Unit>(v: &[T], q: usize) -> bool {
     word_run_is(v, q, LEADING_KEYWORDS) || has(v, q, b"[[") || out_of_line_structor(v, q) || typed_declaration(v, q)
 }
 
-/// The run of CPP_LEADING_ATTR_RE from `s` (after the line start's or the
-/// `]]`'s blanks): `((?:[A-Z][A-Z0-9]*_[A-Z0-9_]*\s+)+)(?=…)`. Each macro is
-/// read whole and needs spaces after it (all of them: a shorter `\s+` leaves
-/// a space where the lookahead needs something else). The run is greedy;
-/// when the lookahead fails after it, the engine gives back macros from the
-/// end one at a time and tries the lookahead at each, so the run is the
-/// longest whose lookahead holds. The macros and the run's end.
-fn leading_run<T: Unit>(code: &[T], s: usize) -> Option<(Vec<Tok>, usize)> {
+/// CPP_LEADING_ATTR_ITEM_RE at `q`, `[A-Z][A-Z0-9]*_[A-Z0-9_]*\s+`: a macro,
+/// read whole, and all the spaces after it (it needs one). The macro's end
+/// and where the next may start.
+fn leading_item<T: Unit>(code: &[T], q: usize) -> Option<(usize, usize)> {
+    let te = underscore_macro_at(code, q)?;
+    let ns = skip_space(code, te);
+    (ns != te).then_some((te, ns))
+}
+
+/// `cppLeadingRunEnd(code, s, item, follow, farthest)`: where the run of
+/// CPP_LEADING_ATTR_RE from `s` (after the line start's or the `]]`'s
+/// blanks), `((?:[A-Z][A-Z0-9]*_[A-Z0-9_]*\s+)+)(?=…)`, ends, or `None` for no
+/// match. Each macro is read whole and needs spaces after it (all of them: a
+/// shorter `\s+` leaves a space where the lookahead needs something else).
+/// The run is greedy; when the lookahead fails after it, the engine gives
+/// back macros from the end one at a time and tries the lookahead at each, so
+/// the run is the longest whose lookahead holds: it ends at the farthest
+/// place after its first macro where the lookahead holds. Each macro depends
+/// only on where it starts, so a run from a later macro of an earlier run is
+/// the rest of it: `farthest` keeps, for the start of every macro read, the
+/// farthest place at or after it in its run where the lookahead holds, and a
+/// run that reaches one stops there.
+fn leading_run_end<T: Unit>(code: &[T], s: usize, farthest: &mut HashMap<usize, Option<usize>>) -> Option<usize> {
+    let (_, first) = leading_item(code, s)?;
+    let mut read = Vec::new();
+    let mut at = first;
+    let mut found = loop {
+        if let Some(&f) = farthest.get(&at) {
+            break f;
+        }
+        match leading_item(code, at) {
+            Some((_, next)) => {
+                read.push(at);
+                at = next;
+            }
+            // The run's end, after its last macro.
+            None => break leading_follow(code, at).then_some(at),
+        }
+    };
+    for &r in read.iter().rev() {
+        if found.is_none() && leading_follow(code, r) {
+            found = Some(r);
+        }
+        farthest.insert(r, found);
+    }
+    found
+}
+
+/// The run of CPP_LEADING_ATTR_RE from `s` ([`leading_run_end`]): the macros
+/// and the run's end.
+fn leading_run<T: Unit>(code: &[T], s: usize, farthest: &mut HashMap<usize, Option<usize>>) -> Option<(Vec<Tok>, usize)> {
+    let end = leading_run_end(code, s, farthest)?;
     let mut toks = Vec::new();
     let mut q = s;
-    while let Some(te) = underscore_macro_at(code, q) {
-        let ns = skip_space(code, te);
-        if ns == te {
-            break;
-        }
+    while q < end {
+        let Some((te, ns)) = leading_item(code, q) else { break };
         toks.push(Tok { start: q, end: te, next: ns });
         q = ns;
     }
-    while let Some(t) = toks.last() {
-        if leading_follow(code, t.next) {
-            let e = t.next;
-            return Some((toks, e));
-        }
-        toks.pop();
-    }
-    None
+    Some((toks, end))
 }
 
 /// The spans `blankCppLeadingAttributeMacros` blanks on the mask `code`:
@@ -2024,6 +2107,7 @@ fn leading_run<T: Unit>(code: &[T], s: usize) -> Option<(Vec<Tok>, usize)> {
 fn leading_spans<T: Unit>(code: &[T]) -> Vec<(usize, usize)> {
     let n = code.len();
     let mut spans = Vec::new();
+    let mut farthest = HashMap::new();
     let mut li = 0;
     loop {
         // The next place at or after `li` that is a line start or holds `]]`.
@@ -2049,10 +2133,10 @@ fn leading_spans<T: Unit>(code: &[T]) -> Vec<(usize, usize)> {
         let Some(p) = found else { return spans };
         let mut hit = None;
         if p == 0 || lt_at(code, p - 1) {
-            hit = leading_run(code, skip_blank(code, p));
+            hit = leading_run(code, skip_blank(code, p), &mut farthest);
         }
         if hit.is_none() && has(code, p, b"]]") {
-            hit = leading_run(code, skip_blank(code, p + 2));
+            hit = leading_run(code, skip_blank(code, p + 2), &mut farthest);
         }
         match hit {
             Some((toks, end)) => {

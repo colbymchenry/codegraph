@@ -689,6 +689,14 @@ above, `blankCUnbalancedConditionalBranches` an inner group it collapsed), the p
 in the same order. A pass that changes the length (`va_arg`, and the code-point fault below)
 writes a new buffer.
 
+**Lone macro lines, once each.** `blankLoneMacroLines` keeps the nearest line above with code as
+it goes, rather than walking back to it (it walked back over every macro it had blanked); reads
+that line's code once (`withoutLineComments`, which keeps where the next `*/` and line terminator
+stand, where the pattern read to the line's end from every `/*`); and keeps what the code below a
+line is by the line and whether a block comment is open at its start (`firstCodeCharAfter`), so a
+search that reaches a line read before stops there. Each was the square of a file of macros alone
+on their lines, or of one long line above one.
+
 **The raw-string mask.** A raw literal becomes NUL units, line ends kept, found by one pattern that
 first steps over comments, strings and character literals: the alternatives start with `/`, `"`
 or `'`, or with a prefix of at most three units right before a `"` or a `'` (`u8R"`, `LR"`,
@@ -969,7 +977,9 @@ greedily, and when no name follows its last macro (`{`, `:`, `final`, a `(`), th
 macro back and the name is the macro itself, which always matches: so the run is all the macros but
 the last, and there is no match with one (`class FOO_API final : Base {` keeps its macro). The
 pointer run does the same with its lookahead, which a capital always satisfies. The leading run's
-lookahead does not accept a capital by itself, so each shorter run is tried, longest first; its
+lookahead does not accept a capital by itself, so each shorter run is tried, longest first (the
+run ends after the farthest macro the lookahead follows, kept for the start of every macro read,
+`cppLeadingRunEnd` and `leading_run_end`, as the trailing and declarator runs keep their ends); its
 fourth alternative (a type and a declared name) is decided over every reading the engine can take:
 the type ending after any of its `::` parts (`Foo ::Bar::baz(` is the type `Foo` and the name
 `::Bar::baz`), a part's name shortened to leave a `const` or `volatile` at its end as the qualifier
@@ -980,6 +990,12 @@ takes one `&`), its run and its follow test are sticky, and `closesParameterList
 units before the `(` as a slice (a `\b` at the slice's start holds before a word unit; the name
 regex takes the first letter of the trailing word run, digits before it left out). Three deep:
 the arguments of a run's macro (two deep in the export run), the template arguments of a type.
+The trailing and declarator runs are read a macro at a time: nothing follows their loop, so the
+run is its macros one after another, each read where the last ends. A pass keeps, for the start of
+each macro it has read, where that run ended (`cppMacroRunEnd`, `macro_run_end`): a run read from
+a later macro of the same run is the rest of it and ends there, and a macro inside another's
+arguments starts no macro of that run and is read on its own. Reading each run whole from every
+`)` before a macro took the square of a file of macro lines.
 
 **The CRLF fault, kept.** `flattenMidStatementConditionals` strips a line's comment with
 `/\/\/.*$/`; `.` stops at a `\r` and `$` is the end of the line's text, so on a CRLF file no line
@@ -1082,7 +1098,9 @@ rapidjson, DirectXTK, MetalPetal, an Unreal sample project and an Unreal plugin,
   every shape (a protobuf header of annotated members 2.2 / 8.5 / 28.1 ms against 22.5 / 89.8 /
   297.2 ms; one raw string 0.8 / 3.2 / 10.8 against 10.7 / 57.7 / 206.6; a line of 3.9 MB 8.6
   against 31.1; a file the hook leaves as it is 0.9 / 3.6 / 11.5 against 3.1 / 12.1 / 39.4; Metal
-  13.9 and CUDA 15.9 against 49.6 and 67.0 at 3.9 MB). Whole-repository extraction through the
+  13.9 and CUDA 15.9 against 49.6 and 67.0 at 3.9 MB). A file of macro-invocation lines, or of
+  macros alone on their lines, did not, in either, until the runs and the lone macro lines were
+  read once (above, and in C's section). Whole-repository extraction through the
   engine, this build against the one before (whose route applied the TypeScript hook): protobuf
   3,295 against 3,940 ms, abseil 2,179 against 2,579, rocksdb 6,086 against 7,198, about 15%
   faster on each.
