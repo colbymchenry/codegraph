@@ -53,7 +53,8 @@
  * Pre-parse hooks (docs/design/kernel-preparse.md): a language's `preParse`
  * rewrites a file's text just before the grammar parses it. For a language
  * the loaded binary lists in `contractInfo().preParse` (C#, TypeScript, TSX,
- * Kotlin, Pascal, PHP, Swift, VB.NET, COBOL, JavaScript and JSX), the route hands
+ * Kotlin, Pascal, PHP, Swift, VB.NET, COBOL, JavaScript and JSX, and ArkTS,
+ * whose hook is TypeScript's under its own id), the route hands
  * `extractFileAsWritten` the text as written and the kernel applies the hook
  * itself, reading a re-export's statement from the text as written where
  * TypeScript's hook says so, Pascal's signatures where its hook changed the
@@ -78,6 +79,19 @@
  * Foundation enum macros and the lone macro lines it shares with C) keeps the
  * text's length and reads nothing as written; an Objective-C++ file's
  * Objective-C parts are handed over as written too.
+ *
+ * CommonJS references (`commonJsRequireRefs`, a `require('./x')` as the
+ * file's import of the module): for a language the binary lists in
+ * `contractInfo().commonJsRequires` (JavaScript, JSX, TypeScript, TSX), a
+ * file handed to `extractFileAsWritten` comes back with them after its
+ * walker's rows (the route asks for them, its sixth argument: written on
+ * request, so an older route's four-argument call keeps its meaning), read as TreeSitterExtractor reads them (from the text the
+ * hook wrote for TypeScript and TSX, from the text as written for JavaScript
+ * and JSX), and the route reads none beside the tables, nor does the parse
+ * worker's transport carry any (KernelRawResult.requiresWritten). A file the
+ * route hoists (`extractFile`, which writes none), every file with a binary
+ * that lists none, and a document (whose parts read their own) read them
+ * here as before, from the source as written.
  */
 
 import * as path from 'path';
@@ -91,6 +105,7 @@ import {
   kernelSupports,
   kernelReadsDocument,
   kernelAppliesPreParse,
+  kernelWritesCommonJsRequires,
   type KernelBuffers,
   type KernelModule,
 } from './loader';
@@ -103,6 +118,7 @@ import {
 } from './layout';
 
 export { getKernel, kernelSupports, kernelReadsDocument, kernelAppliesPreParse, resetKernelForTests } from './loader';
+export { kernelWritesCommonJsRequires } from './loader';
 export { decodeExtractBuffers } from './decode';
 
 /**
@@ -313,8 +329,9 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // 0-diff on HarmoneyOpenEye / CoolMallArkTS / the OpenHarmony samples
   // monorepo + full-init dump-diffs byte-identical; the native grammar is
   // crate tree-sitter-arkts =0.2.0, every table identical to the shipped
-  // wasm. preParse (TypeScript's, offset-preserving) rides the hoist: the
-  // kernel applies it for `typescript` and `tsx`, not yet under `arkts`. ArkTS
+  // wasm. preParse (TypeScript's, offset-preserving) is applied by the kernel
+  // under `arkts` as under `typescript` (contractInfo().preParse), its
+  // re-exports read as written there; an older binary hoists it. ArkTS
   // reads its files with parse errors natively too when the text is all
   // ASCII (2026-12-03, policy Ascii, as TypeScript), at parity in emission
   // order (docs/design/kernel-error-trees.md); one with a character outside
@@ -740,9 +757,17 @@ function kernelExtract(
   const kind = documentKind ?? documentRoute(filePath, language);
   if (kind !== undefined) return kernel.extractDocument!(filePath, pre ?? source, kind, language, budgetMs);
   // The kernel scales the budget from its base by the length of the text
-  // the hook wrote, as the reference does (C's hook can change it).
+  // the hook wrote, as the reference does (C's hook can change it); the
+  // sixth argument asks for the file's CommonJS references.
   if (pre === undefined) {
-    return kernel.extractFileAsWritten!(filePath, source, language, budgetMs, resolveParseTimeoutMs(process.env.CODEGRAPH_PARSE_TIMEOUT_MS));
+    return kernel.extractFileAsWritten!(
+      filePath,
+      source,
+      language,
+      budgetMs,
+      resolveParseTimeoutMs(process.env.CODEGRAPH_PARSE_TIMEOUT_MS),
+      kernelWritesCommonJsRequires(language)
+    );
   }
   return kernel.extractFile(filePath, pre, language, budgetMs, signatureSourceFor(source, pre, language));
 }
@@ -762,6 +787,17 @@ function ranPast(message: string, pre: string | undefined, budgetMs: number): nu
   if (pre !== undefined) return budgetMs;
   const named = /ran past its (\d+)ms budget/.exec(message);
   return named ? Number(named[1]) : budgetMs;
+}
+
+/**
+ * Whether the kernel's buffers already hold the file's CommonJS references:
+ * the route handed it the source as written (`pre` undefined, so
+ * `extractFileAsWritten`, which it then asked for them) and the binary
+ * writes them for the language. When
+ * not, they are read beside the tables (commonJsRequireRefs), as before.
+ */
+function requiresWrittenByKernel(pre: string | undefined, language: Language): boolean {
+  return pre === undefined && kernelWritesCommonJsRequires(language);
 }
 
 /** Warned-once registry so a broken language logs a single line, not one per file. */
@@ -841,6 +877,12 @@ export interface KernelRawResult {
   buffers: NonNullable<ExtractionResult['kernelBuffers']>;
   counts: { nodes: number; edges: number; refs: number };
   errors: ExtractionResult['errors'];
+  /**
+   * The buffers hold the file's CommonJS references (the binary writes them,
+   * `contractInfo().commonJsRequires`): the caller's transport carries none.
+   * False: the caller reads them beside the tables (commonJsRequireRefs).
+   */
+  requiresWritten: boolean;
 }
 
 /**
@@ -898,7 +940,7 @@ export function tryKernelExtractRaw(
         buffers.arena.toString('utf8', errorsOff, errorsOff + errorsLen)
       ) as ExtractionResult['errors'];
     }
-    return { buffers, counts, errors };
+    return { buffers, counts, errors, requiresWritten: requiresWrittenByKernel(pre, language) };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (message.includes('defer:')) {
@@ -939,7 +981,8 @@ export function materializeKernelResult(
     language
   );
   decoded.durationMs = result.durationMs;
-  // References read beside the tables (a CommonJS `require`) ride on the transport.
+  // References read beside the tables (a CommonJS `require`) ride on the
+  // transport; none where the kernel wrote them into the buffers.
   if (result.unresolvedReferences.length > 0) pushAll(decoded.unresolvedReferences, result.unresolvedReferences);
   return decoded;
 }
@@ -992,8 +1035,9 @@ export function tryKernelExtract(
     const result = decodeExtractBuffers(buffers, filePath, language);
     if (pre !== undefined && keepsReExportsAsWritten(source, pre, language)) restoreReExportSignatures(result, source);
     POST_PASSES[language]?.(result, source);
-    // Read beside the tables, as TreeSitterExtractor does (a CommonJS `require`).
-    pushAll(result.unresolvedReferences, commonJsRequireRefs(filePath, source, language));
+    // Read beside the tables, as TreeSitterExtractor does (a CommonJS
+    // `require`), unless the kernel wrote them after its walker's rows.
+    if (!requiresWrittenByKernel(pre, language)) pushAll(result.unresolvedReferences, commonJsRequireRefs(filePath, source, language));
     result.durationMs = Date.now() - t0;
     return result;
   } catch (err) {

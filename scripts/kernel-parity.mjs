@@ -111,6 +111,15 @@
  * `rewriteFoundationEnumMacros` and `blankLoneMacroLines` with Objective-C's
  * rules), and `--hook-steps` compares each alone, on the text the composition
  * gives it, and the hook on bytes against the hook on units.
+ * The CommonJS references of a whole file (`commonJsRequireRefs`), for a
+ * language the kernel writes them for (`contractInfo().commonJsRequires`):
+ * the kernel's scan alone (`debugPreParseStep('common_js_require_refs')`)
+ * against the reference's on the text the reference reads them from (the
+ * hook's for TypeScript and TSX, the text as written for JavaScript and JSX),
+ * full objects in order, and its first test; a difference fails. The applied
+ * call's buffers end with those references and the hoisted call's do not, so
+ * the hoisted buffers are compared with the reference's references appended
+ * as the kernel appends them (`withRequireRows`).
  *
  * Every sweep also reports: files compared whose tree (the reference's) has an
  * error, files deferred by reason (the kernel's text after `defer:`), parse
@@ -706,6 +715,7 @@ function hookStat(lang) {
       files: 0, changed: 0, rewrites: new Map(), diffs: 0, cheapMissed: 0, deferred: new Map(),
       buffersEqual: 0, buffersDiffer: 0, sameError: 0, errorDiffers: 0, asWritten: 0, restoreDiffers: 0,
       standInRead: 0, standInDiffers: 0, handOff: 0, standInCut: 0,
+      requireTexts: 0, requireFiles: 0, requireRefs: 0, requireDiffs: 0, requireCheapDiffs: 0,
     }));
   }
   return s;
@@ -1121,6 +1131,42 @@ function restoreReExportSignatures(result, source) {
     node.signature = source.slice(start, end).trim();
   }
 }
+/**
+ * The hoisted call's buffers with the file's CommonJS references appended as
+ * `extractFileAsWritten` appends them (rows from the file node's row, kind
+ * `imports`, the decode call's path and language; names at the arena's end),
+ * for a language the kernel writes them for: the applied call's buffers then.
+ */
+const { EDGE_KINDS } = await import(pathToFileURL(dist('types.js')).href);
+function withRequireRows(b, rel, lang, source, ref) {
+  if (!kernel.kernelWritesCommonJsRequires(lang)) return b;
+  const refs = commonJsRequireRefs(rel, lang === 'javascript' || lang === 'jsx' ? source : ref, lang);
+  if (refs.length === 0) return b;
+  const rows = [];
+  const names = [];
+  let off = b.arena.length;
+  for (const r of refs) {
+    const name = Buffer.from(r.referenceName, 'utf8');
+    const row = Buffer.alloc(40);
+    row.writeUInt32LE(0, 0); // the file node's row
+    row.writeUInt8(EDGE_KINDS.indexOf('imports'), 4);
+    row.writeUInt8(1, 5); // REF_FLAG_FILE_PATH
+    row.writeUInt8(1, 6); // REF_LANGUAGE_FILE
+    row.writeUInt32LE(r.line, 8);
+    row.writeUInt32LE(r.column, 12);
+    row.writeUInt32LE(off, 16);
+    row.writeUInt32LE(name.length, 20);
+    row.writeUInt32LE(0xffffffff, 24);
+    row.writeUInt32LE(0xffffffff, 32);
+    rows.push(row);
+    names.push(name);
+    off += name.length;
+  }
+  const meta = Buffer.from(b.meta);
+  meta.writeUInt32LE(meta.readUInt32LE(12) + refs.length, 12);
+  meta.writeUInt32LE(off, 16);
+  return { ...b, meta, refs: Buffer.concat([b.refs, ...rows]), arena: Buffer.concat([b.arena, ...names]) };
+}
 function sameKernelBuffers(a, b) {
   const meta = (m) => Buffer.concat([m.subarray(0, 28), m.subarray(36)]);
   return meta(a.meta).equals(meta(b.meta)) && ['nodes', 'edges', 'refs', 'arena'].every((t) => a[t].equals(b[t]));
@@ -1168,6 +1214,25 @@ function compareHook(lang, rel, source, label) {
     report(`hook:units-reading-differs:${lang}`, label);
     return;
   }
+  // The CommonJS references alone, on the text the reference reads them from.
+  if (kernel.kernelWritesCommonJsRequires(lang)) {
+    const read = lang === 'javascript' || lang === 'jsx' ? source : ref;
+    const want = commonJsRequireRefs(rel, read, lang);
+    s.requireTexts++;
+    if (want.length > 0) {
+      s.requireFiles++;
+      s.requireRefs += want.length;
+    }
+    const got = k.debugPreParseStep('common_js_require_refs', read, `${lang}\n${rel}`);
+    if (JSON.stringify(JSON.parse(got)) !== JSON.stringify(want)) {
+      s.requireDiffs++;
+      report(`hook:commonjs-requires-differ:${lang}`, `${label}: reference ${JSON.stringify(want).slice(0, 300)} kernel ${got.slice(0, 300)}`);
+    }
+    if (JSON.parse(k.debugPreParseStep('includes_require', read, '')) !== read.includes('require')) {
+      s.requireCheapDiffs++;
+      report(`hook:commonjs-first-test-differs:${lang}`, label);
+    }
+  }
   // The hoisted call against the applied one.
   const run = (f) => {
     try {
@@ -1178,8 +1243,9 @@ function compareHook(lang, rel, source, label) {
   };
   // A language whose signatures read the text as written (Pascal) gets it as the hoist's fifth argument.
   const asWritten = ref !== source && EXTRACTORS[lang].signatureAsWritten === true ? source : undefined;
-  const hoisted = run(() => k.extractFile(rel, ref, lang, HOOK_BUDGET_MS, asWritten));
-  const applied = run(() => k.extractFileAsWritten(rel, source, lang, HOOK_BUDGET_MS));
+  let hoisted = run(() => k.extractFile(rel, ref, lang, HOOK_BUDGET_MS, asWritten));
+  // Asked for the CommonJS references, as the route asks (withRequireRows appends them to the hoisted call's).
+  const applied = run(() => k.extractFileAsWritten(rel, source, lang, HOOK_BUDGET_MS, undefined, kernel.kernelWritesCommonJsRequires(lang)));
   if (typeof hoisted === 'string' || typeof applied === 'string') {
     if (hoisted === applied) s.sameError++;
     else {
@@ -1188,6 +1254,8 @@ function compareHook(lang, rel, source, label) {
     }
     return;
   }
+  // The applied call's buffers end with the file's CommonJS references; the hoisted call writes none.
+  hoisted = withRequireRows(hoisted, rel, lang, source, ref);
   if (ref !== source && EXTRACTORS[lang].reExportAsWritten?.(source) === true) {
     s.asWritten++;
     const h = kernel.decodeExtractBuffers(hoisted, rel, lang);
@@ -1213,7 +1281,7 @@ function compareHook(lang, rel, source, label) {
     s.standInRead++;
     if (!hoisted.arena.includes('_$')) s.standInCut++;
     const a = kernel.decodeExtractBuffers(applied, rel, lang);
-    a.unresolvedReferences.push(...commonJsRequireRefs(rel, source, lang));
+    if (!kernel.kernelWritesCommonJsRequires(lang)) a.unresolvedReferences.push(...commonJsRequireRefs(rel, source, lang));
     process.env.CODEGRAPH_KERNEL = '0';
     const r = extractFromSource(rel, source, lang);
     delete process.env.CODEGRAPH_KERNEL;
@@ -1432,7 +1500,11 @@ if (hooks) {
     console.log(`hoisted = applied ${lang}: buffers equal ${s.buffersEqual}, differ ${s.buffersDiffer}; the same error ${s.sameError}, ` +
       `a different one ${s.errorDiffers}; re-exports read as written ${s.asWritten} (the route's restore differs on ${s.restoreDiffers})` +
       (s.standInRead > 0 || s.handOff > 0 ? `; the hoisted reading stores a \`_$\` (the route's hand-off to wasm) ${s.handOff}; hoisted and applied differ ${s.standInRead} (${s.standInCut} with a stand-in cut and no \`_$\` stored), read as written: differs from the reference on ${s.standInDiffers}` : ''));
-    if (s.diffs + s.cheapMissed + s.buffersDiffer + s.errorDiffers + s.standInDiffers > 0) worst = 1;
+    if (s.requireTexts > 0) {
+      console.log(`commonjs ${lang}: ${s.requireTexts} texts, ${s.requireFiles} with references (${s.requireRefs} references), ` +
+        `${s.requireDiffs} differences, ${s.requireCheapDiffs} first-test differences`);
+    }
+    if (s.diffs + s.cheapMissed + s.buffersDiffer + s.errorDiffers + s.standInDiffers + s.requireDiffs + s.requireCheapDiffs > 0) worst = 1;
     for (const [name, x] of s.steps ?? []) {
       console.log(`    step ${name}: ${x.texts} texts, ${x.changed} changed, ${x.diffs} differences${x.deferred ? `, ${x.deferred} not well-formed (deferred alike)` : ''}${x.illFormedInput ? `, ${x.illFormedInput} inputs with half a pair not compared` : ''}`);
       if (x.diffs > 0) worst = 1;

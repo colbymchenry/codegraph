@@ -46,8 +46,17 @@
  *      reference's module-local ones too), the two rewrites it shares with C
  *      given the text the composition gives them, the hook on bytes and on
  *      units, the cheap test, and the hook's output kept the same length.
+ *   3f. ArkTS: TypeScript's hook under its own id, its re-exports read as
+ *      written in the kernel, the route, an older binary, a deferral.
+ *   3g. The CommonJS references of a whole file (`commonJsRequireRefs`),
+ *      written by the kernel after its walker's rows for a binary that lists
+ *      them (`contractInfo().commonJsRequires`): the references alone, every
+ *      entry point (tryKernelExtract, the fast path with the worker's
+ *      transport, extractFromSource), the text they are read from, an older
+ *      binary, the hoisted entry, a deferral, a document's parts.
  *   4. The hoisted call (`extractFile` given the TypeScript hook's output)
- *      against the kernel-applied call, on every fixture and text above.
+ *      against the kernel-applied call, on every fixture and text above, the
+ *      applied call's CommonJS references accounted for.
  *   5. Pascal: `preParsePascal` and each of its functions alone (the reference
  *      exports only the hook: its functions are read from the file as it is),
  *      the signatures read as written.
@@ -97,12 +106,15 @@ import {
 } from '../src/extraction/kernel';
 import type { KernelBuffers, KernelModule } from '../src/extraction/kernel/loader';
 import { META } from '../src/extraction/kernel/layout';
+import { NONE, REF, REF_ROW_SIZE, REF_FLAG_FILE_PATH, REF_LANGUAGE_FILE } from '../src/extraction/kernel/layout';
+import { EDGE_KINDS } from '../src/types';
+import { kernelWritesCommonJsRequires, materializeKernelResult } from '../src/extraction/kernel';
 import type { ExtractionResult, Language } from '../src/types';
 import { preParsePascal } from '../src/extraction/languages/pascal-preparse';
 import ts from 'typescript';
 import { joinSwiftCompositionContinuations } from '../src/extraction/languages/swift';
 import { ensureTrailingNewline } from '../src/extraction/languages/vbnet';
-import { resolveParseBudgetMs } from '../src/extraction/parse-budget';
+import { resolveParseBudgetMs, resolveParseTimeoutMs } from '../src/extraction/parse-budget';
 import { cPreParseReference, referenceStep, compositionInputs, C_COMPOSITION } from './c-preparse-reference';
 import { cppPreParseReference, cppCompositionInputs, cppReferenceStep, CPP_COMPOSITION, CPP_SPAN_STEPS } from './cpp-preparse-reference';
 import { objcPreParseReference, objcReferenceStep } from './objc-preparse-reference';
@@ -258,6 +270,25 @@ function withOlderContract<T>(fn: () => T): T {
   }
 }
 
+/** Runs `fn` with a binary whose contract lists every hook but `language`'s: the route hoists that language. */
+function withoutPreParseOf<T>(language: string, fn: () => T): T {
+  const kernel = getKernel() as KernelModule;
+  const contractInfo = kernel.contractInfo;
+  kernel.contractInfo = () => {
+    const info = contractInfo.call(kernel);
+    info.preParse = (info.preParse ?? []).filter((l) => l !== language);
+    return info;
+  };
+  resetKernelForTests();
+  try {
+    expect(getKernel(), 'the patched binary loads').toBe(kernel);
+    return fn();
+  } finally {
+    kernel.contractInfo = contractInfo;
+    resetKernelForTests();
+  }
+}
+
 /** The kernel's hook output for a text (the text itself for "as it is"). */
 function kernelHook(language: string, filePath: string, text: string): string {
   return getKernel()!.debugPreParse!(language, filePath, text) ?? text;
@@ -285,6 +316,83 @@ function assertHookParity(language: Language, filePath: string, text: string, la
   const want = hook(language, filePath, text);
   expect(kernelHook(language, filePath, text), `${label}: the hook's text`).toBe(want);
   if (want !== text) expect(step('may_change', text, `${language}\n${filePath}`), `${label}: the cheap test`).toBe(true);
+}
+
+/**
+ * The rows and the arena bytes `extractFileAsWritten` appends for a file's
+ * CommonJS references (`contractInfo().commonJsRequires`), from the
+ * reference's own references: read from the text `TreeSitterExtractor`
+ * reads them from (the hook's text for TypeScript and TSX, the text as
+ * written for JavaScript and JSX), each from the file node's row, kind
+ * `imports`, carrying the decode call's path and language.
+ */
+function requireRows(filePath: string, language: Language, written: string): { rows: Buffer[]; names: Buffer[] } {
+  const rows: Buffer[] = [];
+  const names: Buffer[] = [];
+  const read = language === 'javascript' || language === 'jsx' ? written : hook(language, filePath, written);
+  for (const r of commonJsRequireRefs(filePath, read, language)) {
+    const name = Buffer.from(r.referenceName, 'utf8');
+    const row = Buffer.alloc(REF_ROW_SIZE);
+    row.writeUInt32LE(0, REF.fromIdx); // the file node's row
+    row.writeUInt8(EDGE_KINDS.indexOf('imports'), REF.kind);
+    row.writeUInt8(REF_FLAG_FILE_PATH, REF.flags);
+    row.writeUInt8(REF_LANGUAGE_FILE, REF.language);
+    row.writeUInt32LE(r.line, REF.line);
+    row.writeUInt32LE(r.column, REF.column);
+    row.writeUInt32LE(name.length, REF.referenceName + 4); // the offset is set where it is placed
+    row.writeUInt32LE(NONE, REF.candidates);
+    row.writeUInt32LE(NONE, REF.fromIdStr);
+    rows.push(row);
+    names.push(name);
+  }
+  return { rows, names };
+}
+
+/** `b` with `rows` after its refs and their names at the end of its arena, the meta's counts moved: what `extractFileAsWritten` writes after its walker when asked. */
+function withRequireRows(b: KernelBuffers, { rows, names }: { rows: Buffer[]; names: Buffer[] }): KernelBuffers {
+  if (rows.length === 0) return b;
+  let off = b.arena.length;
+  const placed = rows.map((row, i) => {
+    const r = Buffer.from(row);
+    r.writeUInt32LE(off, REF.referenceName);
+    off += names[i]!.length;
+    return r;
+  });
+  const meta = Buffer.from(b.meta);
+  meta.writeUInt32LE(meta.readUInt32LE(META.refCount) + rows.length, META.refCount);
+  meta.writeUInt32LE(off, META.arenaLen);
+  return { ...b, meta, refs: Buffer.concat([b.refs, ...placed]), arena: Buffer.concat([b.arena, ...names]) };
+}
+
+/**
+ * Runs `fn` with a binary that does not say it writes a file's CommonJS
+ * references (its contract lists no `commonJsRequires`, its hooks still
+ * listed): the route then never asks `extractFileAsWritten` for them (its
+ * sixth argument), and the binary writes none unasked, so this is the binary
+ * as one built before them. Each call's sixth argument is checked.
+ */
+function withoutCommonJsRequires<T>(fn: () => T): T {
+  const kernel = getKernel() as KernelModule;
+  const contractInfo = kernel.contractInfo;
+  const extractFileAsWritten = kernel.extractFileAsWritten!;
+  kernel.extractFileAsWritten = ((...args: Parameters<NonNullable<KernelModule['extractFileAsWritten']>>) => {
+    expect(args[5], `${args[0]}: not asked for its CommonJS references`).not.toBe(true);
+    return extractFileAsWritten.apply(kernel, args);
+  }) as KernelModule['extractFileAsWritten'];
+  kernel.contractInfo = () => {
+    const info = contractInfo.call(kernel);
+    delete info.commonJsRequires;
+    return info;
+  };
+  resetKernelForTests();
+  try {
+    expect(getKernel(), 'the patched binary loads').toBe(kernel);
+    return fn();
+  } finally {
+    kernel.contractInfo = contractInfo;
+    kernel.extractFileAsWritten = extractFileAsWritten;
+    resetKernelForTests();
+  }
 }
 
 /** The reference's functions of `jsx-reserved-names.ts`, the unexported ones included. */
@@ -355,10 +463,10 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
 
     it('the contract lists the languages whose hook the kernel applies', () => {
       const info = getKernel()!.contractInfo();
-      expect(info.preParse).toEqual(['csharp', 'typescript', 'tsx', 'kotlin', 'pascal', 'php', 'swift', 'vbnet', 'cobol', 'c', 'javascript', 'jsx', 'cpp', 'objc']);
-      for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'pascal', 'php', 'swift', 'vbnet', 'cobol', 'c', 'javascript', 'jsx', 'cpp', 'objc']) expect(kernelAppliesPreParse(language), language).toBe(true);
-      // ArkTS (TypeScript's hook, under its own id) and a language with none.
-      for (const language of ['arkts', 'java']) {
+      expect(info.preParse).toEqual(['csharp', 'typescript', 'tsx', 'kotlin', 'pascal', 'php', 'swift', 'vbnet', 'cobol', 'c', 'javascript', 'jsx', 'cpp', 'objc', 'arkts']);
+      for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'pascal', 'php', 'swift', 'vbnet', 'cobol', 'c', 'javascript', 'jsx', 'cpp', 'objc', 'arkts']) expect(kernelAppliesPreParse(language), language).toBe(true);
+      // A language with no hook.
+      for (const language of ['java']) {
         expect(kernelAppliesPreParse(language), language).toBe(false);
       }
     });
@@ -391,14 +499,20 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
     });
 
     it('a language not in the list is hoisted: the route hands extractFile the TypeScript hook\'s output', () => {
+      // This binary lists every language that has a hook, so the list is read with one taken out.
       for (const [language, filePath, text] of [
         ['arkts', 'src/a.ets', 'export interface Effect<out A, in E> { run(e: E): A; }\n'],
+        ['cpp', 'src/torture.cpp', fixture('torture.cpp')],
       ] as const) {
         const pre = hook(language, filePath, text);
         expect(pre, `${language}: the hook changes the text`).not.toBe(text);
-        const direct = kernelCalls(() => tryKernelExtract(filePath, text, language));
-        expect(direct.calls.map((c) => c.fn), language).toEqual(['extractFile']);
-        expect(direct.calls[0]!.content === pre, `${language}: the hoisted text`).toBe(true);
+        expect(kernelAppliesPreParse(language), `${language}: listed`).toBe(true);
+        withoutPreParseOf(language, () => {
+          expect(kernelAppliesPreParse(language), `${language}: taken out`).toBe(false);
+          const direct = kernelCalls(() => tryKernelExtract(filePath, text, language));
+          expect(direct.calls.map((c) => c.fn), language).toEqual(['extractFile']);
+          expect(direct.calls[0]!.content === pre, `${language}: the hoisted text`).toBe(true);
+        });
       }
     });
 
@@ -1775,6 +1889,320 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
     });
   });
 
+  // --- 3f. ArkTS -------------------------------------------------------------------
+
+  describe("3f. ArkTS: TypeScript's hook under its own id", () => {
+    const BARREL = 'export type * from "./types.js";\nexport { a } from "./a.js";\n';
+    /** One shape each; `read`: the kernel reads it (no deferral) in every variant. */
+    const SHAPES: Array<[string, string, string, boolean]> = [
+      ['variance', 'src/a.ets', 'export interface Effect<out A, in E> { run(e: E): A; }\nexport function f() { return g(); }\n', true],
+      ['export type *, its re-exports read as written', 'src/index.ets', BARREL, true],
+      ['a struct with variance', 'src/c.ets', '@Component\nstruct Row<in T> {\n  @State n: number = 0;\n  build() { Text("x").fontSize(1) }\n}\n', true],
+      ['Flow under a .js path', 'src/flow.js', '// @flow\nconst a: ?string = f();\ntype T = {| a: number |};\nexport function g() { return h(); }\n', true],
+      ['nothing to rewrite', 'src/plain.ets', 'export function f(a: number) { return g(a); }\n', true],
+      ['a mention in a comment and a string', 'src/m.ets', '// export type * from "./c"\nconst s = "export type * from \'./s\'";\nclass A { in = 1; out = 2 }\n', true],
+      ['the ArkTS rewrite fixture', 'src/preparse-arkts.ets', fixture('preparse-arkts.ets'), true],
+      ['the torture fixture', 'src/torture.ets', fixture('torture.ets'), false],
+      ['the TypeScript torture fixture', 'src/torture-ts.ets', fixture('torture-ts.ets'), false],
+      ['the shapes fixture', 'src/torture-shapes.ets', fixture('torture-shapes.ets'), false],
+      ['the broken shapes fixture', 'src/broken-shapes.ets', fixture('broken-shapes.ets'), false],
+    ];
+
+    it('the hook is TypeScript\'s, unit for unit, and the whole result is the reference\'s, in every line-end variant', () => {
+      for (const [label, filePath, text, read] of SHAPES) {
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          const name = `${label}, ${variant}`;
+          assertHookParity('arkts', filePath, t, name);
+          expect(kernelHook('arkts', filePath, t), `${name}: TypeScript's hook`).toBe(kernelHook('typescript', filePath, t));
+          expect(step('may_change', t, `arkts\n${filePath}`), `${name}: TypeScript's cheap test`).toBe(step('may_change', t, `typescript\n${filePath}`));
+          // A text outside ASCII whose tree has an error defers (policy Ascii).
+          assertRouteParity(filePath, t, 'arkts', read && /^[\x00-\x7f]*$/.test(t));
+        }
+      }
+      // The rewrite fixture is changed by every rewrite outside Flow.
+      const text = fixture('preparse-arkts.ets');
+      expect(hook('arkts', 'src/preparse-arkts.ets', text)).not.toBe(text);
+      expect(blanksExportTypeStar(text)).toBe(true);
+      expect(blankVarianceAnnotations(text)).not.toBe(text);
+    });
+
+    it('the route hands the kernel the source as written, on both entry points, and reads re-exports as written there', () => {
+      const direct = kernelCalls(() => tryKernelExtract('src/index.ets', BARREL, 'arkts'));
+      expect(direct.calls).toEqual([{ fn: 'extractFileAsWritten', language: 'arkts', content: BARREL }]);
+      expect(direct.value!.nodes.filter((n) => n.kind === 'import').map((n) => n.signature)).toEqual([
+        'export type * from "./types.js";',
+        'export { a } from "./a.js";',
+      ]);
+      expectSame('arkts barrel', direct.value!, reference('src/index.ets', BARREL, 'arkts'));
+      // The fast path takes a barrel: its re-exports are read as written in the kernel.
+      const raw = kernelCalls(() => tryKernelExtractRaw('src/index.ets', BARREL, 'arkts'));
+      expect(raw.calls).toEqual([{ fn: 'extractFileAsWritten', language: 'arkts', content: BARREL }]);
+      expect(raw.value!.requiresWritten, 'ArkTS reads no CommonJS references').toBe(false);
+      expectSame('arkts barrel (raw)', decodeExtractBuffers(raw.value!.buffers as KernelBuffers, 'src/index.ets', 'arkts'), reference('src/index.ets', BARREL, 'arkts'));
+    });
+
+    it('an older binary hoists ArkTS and restores its re-exports on the decoded path, as before', () => {
+      withOlderContract(() => {
+        expect(kernelAppliesPreParse('arkts')).toBe(false);
+        expect(tryKernelExtractRaw('src/older.ets', BARREL, 'arkts'), 'the fast path steps aside').toBeNull();
+        const hoisted = kernelCalls(() => tryKernelExtract('src/older.ets', BARREL, 'arkts'));
+        expect(hoisted.calls).toEqual([{ fn: 'extractFile', language: 'arkts', content: hook('arkts', 'src/older.ets', BARREL) }]);
+        expectSame('arkts barrel hoisted', hoisted.value!, reference('src/older.ets', BARREL, 'arkts'));
+      });
+    });
+
+    it('the kill switch and CODEGRAPH_KERNEL_LANGS', () => {
+      const text = SHAPES[0]![2];
+      process.env.CODEGRAPH_KERNEL = '0';
+      expect(kernelAppliesPreParse('arkts')).toBe(false);
+      expect(kernelCalls(() => tryKernelExtract('src/a.ets', text, 'arkts')).calls).toEqual([]);
+      delete process.env.CODEGRAPH_KERNEL;
+      process.env.CODEGRAPH_KERNEL_LANGS = 'typescript';
+      const off = kernelCalls(() => tryKernelExtract('src/a.ets', text, 'arkts'));
+      expect(off.value).toBeNull();
+      expect(off.calls).toEqual([]);
+      process.env.CODEGRAPH_KERNEL_LANGS = 'arkts';
+      expect(kernelCalls(() => tryKernelExtract('src/a.ets', text, 'arkts')).calls.map((c) => c.fn)).toEqual(['extractFileAsWritten']);
+    });
+
+    it('a deferred ArkTS file: the kernel is asked once, and the fallback applies the hook itself', () => {
+      // A parse error and a character outside ASCII: ArkTS is on policy Ascii.
+      const text = 'export interface E<out A> { é: A; }\nexport type * from "./é";\nlet x = ;\n';
+      for (const entry of ['tryKernelExtract', 'tryKernelExtractRaw'] as const) {
+        const file = `${entry}/src/defer.ets`;
+        const first = kernelCalls(() => (entry === 'tryKernelExtract' ? tryKernelExtract : tryKernelExtractRaw)(file, text, 'arkts'));
+        expect(first.value, `${entry}: deferred`).toBeNull();
+        expect(first.calls.map((c) => c.fn), entry).toEqual(['extractFileAsWritten']);
+        expect(takeDeferredPreParse(file, text, 'arkts'), `${entry}: no hoisted text`).toBeNull();
+        const routed = kernelCalls(() => extractFromSource(file, text, 'arkts'));
+        expect(routed.calls, `${entry}: not asked again`).toEqual([]);
+        expectSame(`${entry} fallback`, routed.value, reference(file, text, 'arkts'));
+      }
+    });
+  });
+
+  // --- 3g. The CommonJS references of a whole file ------------------------------------
+
+  describe('3g. the CommonJS references of a whole file (commonJsRequireRefs)', () => {
+    const LANGS = ['javascript', 'jsx', 'typescript', 'tsx'] as const;
+    const PATHS: Record<(typeof LANGS)[number], string> = { javascript: 'src/r.js', jsx: 'src/r.jsx', typescript: 'src/r.ts', tsx: 'src/r.tsx' };
+    /** One shape each of `REQUIRE_CALL`, `LOCAL_SPECIFIER` and `IMPORT_EQUALS`, and of the stripper they read through. */
+    const SHAPES: Array<[string, string]> = [
+      ['each quote', 'const a = require(\'./a\');\nconst b = require("../b");\nconst c = require(`./c`);\n'],
+      ['a template with a hole', 'const d = require(`./${d}`);\nconst e = require(`./e$`);\n'],
+      ['packages and project aliases', "require('pkg'); require('@/x'); require('~/y'); require('#z'); require('/abs'); require('@scope/p'); require('lodash/fp');\n"],
+      ['spaces and line breaks around it', "require( './sp' );\nrequire\n('./nl');\nrequire\t(\u00a0'./nbsp'\u2028);\nrequire\u0085('./nel');\n"],
+      ["a member's, a property's and a name's", "foo.require('./m'); $require('./n'); require.resolve('./o'); _require('./u'); x.\nrequire('./v'); requirex('./w');\n"],
+      ['import-equals', "import x = require('./p');\nimport type y = require('./q');\nexport import w = require('./w');\nconst z = require('./r');\nimport x2 =\nrequire('./p2');\n"],
+      ['the same specifier twice', "require('./s'); require( './s' ); require(' ./s ');\nrequire(\"./s\");\nimport s = require('./t'); require('./t');\n"],
+      ['in a comment, a string and a template', "// require('./c1')\n/* require('./c2') */\nconst s = 'require(\"./c3\")';\nconst t = `require('./c4')`;\n"],
+      ['a line of only spaces before it', "   \nrequire('./after-spaces');\n\t \u00a0require('./after-tabs');\n"],
+      ['a character outside the BMP before it on its line', "const e = '\u{1F600}'; const f = require('./after-pair');\n"],
+      ['dots', "require('.'); require('..'); require('...'); require('.x'); require('..x'); require('./');\n"],
+      ['an unclosed string and comment', "const a = require('./a'); 'unclosed\nrequire('./b'); /* never closed\nrequire('./c');\n"],
+      ['a lone CR before it', "const a = 1;\rconst b = require('./cr');\n"],
+      ['side by side', "require('./a')require('./b');require(require('./c'));\n"],
+      ['nothing', 'export function f() { return g(); }\n'],
+      ['the word only', 'const requirement = required;\n'],
+      ['the CommonJS fixture', fixture('commonjs-requires.js')],
+      ['the TypeScript CommonJS fixture', fixture('commonjs-requires.ts')],
+    ];
+
+    /**
+     * Every entry point against the reference, full objects in emission
+     * order: tryKernelExtract; tryKernelExtractRaw with the parse worker's
+     * transport and materializeKernelResult; extractFromSource with the route
+     * on. `writes`: whether the kernel's buffers hold the references.
+     */
+    function assertEntryPoints(filePath: string, text: string, language: Language, label: string, writes: boolean): void {
+      const expected = reference(filePath, text, language);
+      const direct = tryKernelExtract(filePath, text, language);
+      if (direct) expectSame(`${label} (tryKernelExtract)`, direct, expected);
+      const raw = tryKernelExtractRaw(filePath, text, language);
+      if (raw) {
+        expect(raw.requiresWritten, `${label}: requiresWritten`).toBe(writes);
+        // The transport exactly as parse-worker.ts builds it.
+        const transport: ExtractionResult = {
+          nodes: [],
+          edges: [],
+          unresolvedReferences: raw.requiresWritten ? [] : commonJsRequireRefs(filePath, text, language),
+          errors: raw.errors,
+          durationMs: 0,
+          kernelBuffers: raw.buffers,
+          kernelCounts: raw.counts,
+        };
+        expectSame(`${label} (worker transport)`, materializeKernelResult(transport, filePath, language), expected);
+      }
+      expectSame(`${label} (extractFromSource)`, extractFromSource(filePath, text, language), expected);
+    }
+
+    it('the contract says the kernel writes them, for the four languages it reads them for', () => {
+      expect(getKernel()!.contractInfo().commonJsRequires).toEqual(['javascript', 'jsx', 'typescript', 'tsx']);
+      for (const language of LANGS) expect(kernelWritesCommonJsRequires(language), language).toBe(true);
+      for (const language of ['arkts', 'csharp', 'svelte', 'vue', 'c', 'python']) expect(kernelWritesCommonJsRequires(language), language).toBe(false);
+      process.env.CODEGRAPH_KERNEL = '0';
+      for (const language of LANGS) expect(kernelWritesCommonJsRequires(language), `${language}, kill switch`).toBe(false);
+      delete process.env.CODEGRAPH_KERNEL;
+      // An older binary: none written, whether it lists the hooks or not.
+      withoutCommonJsRequires(() => {
+        for (const language of LANGS) expect(kernelWritesCommonJsRequires(language), language).toBe(false);
+      });
+      withOlderContract(() => {
+        for (const language of LANGS) expect(kernelWritesCommonJsRequires(language), language).toBe(false);
+      });
+      // The parse worker's transport carries none where the kernel wrote them.
+      const worker = fs.readFileSync(path.join(__dirname, '..', 'src', 'extraction', 'parse-worker.ts'), 'utf8');
+      expect(worker).toMatch(/unresolvedReferences: raw\.requiresWritten \? \[\] : commonJsRequireRefs\(filePath!, content!, language\)/);
+    });
+
+    it('each shape: the references alone, their first test, and the whole result through every entry point, in every variant', () => {
+      for (const [label, text] of SHAPES) {
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          for (const language of LANGS) {
+            const filePath = PATHS[language];
+            const name = `${label}, ${variant}, ${language}`;
+            // The references of this text alone (the debug step reads the text it is given).
+            expect(JSON.stringify(step('common_js_require_refs', t, `${language}\n${filePath}`)), `${name}: the references`).toBe(
+              JSON.stringify(commonJsRequireRefs(filePath, t, language))
+            );
+            expect(step('includes_require', t), `${name}: the first test`).toBe(t.includes('require'));
+            assertEntryPoints(filePath, t, language, name, true);
+          }
+        }
+      }
+      // Another language reads none, the kernel's step as the reference.
+      for (const language of ['arkts', 'csharp', 'python', 'svelte'] as const) {
+        expect(step('common_js_require_refs', SHAPES[0]![1], `${language}\nsrc/x`), language).toEqual([]);
+        expect(commonJsRequireRefs('src/x', SHAPES[0]![1], language), language).toEqual([]);
+      }
+    });
+
+    it('read from the text the reference reads: the hook\'s for TypeScript and TSX, the text as written for JavaScript and JSX', () => {
+      // A Flow file whose specifier holds a unit Flow blanks: the reference
+      // reads `this.source`, the text TypeScript's hook wrote, so its name is
+      // `./a{ b`. The route used to read the text as written (`./a{|b`); a
+      // binary that writes the references reads the reference's text.
+      const flow = '// @flow\nconst A = require(\'./a{|b\');\nconst B = require("./c...}");\ntype T = {| a: ?string, ... |};\n';
+      const names = (r: ExtractionResult) => r.unresolvedReferences.filter((x) => x.referenceKind === 'imports').map((x) => x.referenceName);
+      const expected = reference('src/flow.js', flow, 'tsx');
+      expect(names(expected)).toEqual(['./a{ b', './c   }']);
+      const routed = tryKernelExtract('src/flow.js', flow, 'tsx')!;
+      expect(names(routed)).toEqual(['./a{ b', './c   }']);
+      expectSame('flow', routed, expected);
+      assertEntryPoints('src/flow.js', flow, 'tsx', 'flow', true);
+      // The difference that closed: the route's own read, an older binary's.
+      withoutCommonJsRequires(() => {
+        expect(names(tryKernelExtract('src/flow-older.js', flow, 'tsx')!)).toEqual(['./a{|b', './c...}']);
+      });
+      // A JavaScript file reads its own words: a stand-in is no specifier's.
+      const js = 'const m = require("./m");\nexport const B = () => <div class="b" for="x">{m()}</div>;\n';
+      expect(hook('javascript', 'src/j.js', js)).not.toBe(js);
+      assertEntryPoints('src/j.js', js, 'javascript', 'a stand-in beside a require', true);
+      for (const [filePath, language, text] of [
+        ['src/commonjs-flow.js', 'tsx', fixture('commonjs-flow.js')],
+        ['src/commonjs-requires.ts', 'typescript', fixture('commonjs-requires.ts')],
+        ['src/commonjs-requires.js', 'javascript', fixture('commonjs-requires.js')],
+      ] as const) {
+        for (const [variant, make] of VARIANTS) assertEntryPoints(filePath, make(text), language, `${filePath}, ${variant}`, true);
+      }
+    });
+
+    it('an older binary: the route and the transport read them beside the tables, none lost or doubled', () => {
+      for (const contract of [withoutCommonJsRequires, withOlderContract]) {
+        contract(() => {
+          for (const [label, text] of SHAPES) {
+            for (const language of LANGS) assertEntryPoints(PATHS[language], text, language, `${label}, ${language}, older`, false);
+          }
+        });
+      }
+    });
+
+    it('extractFile (the hoisted entry) writes none; extractFileAsWritten writes them after the walker\'s rows when asked, and none unasked', () => {
+      const kernel = getKernel() as KernelModule;
+      const text = fixture('commonjs-requires.js');
+      const file = (b: KernelBuffers, language: Language) =>
+        decodeExtractBuffers(b, 'src/c.js', language).unresolvedReferences.filter((r) => r.fromNodeId === 'file:src/c.js' && r.referenceKind === 'imports' && r.filePath !== undefined);
+      for (const language of LANGS) {
+        const hoisted = kernel.extractFile('src/c.js', hook(language, 'src/c.js', text), language, BUDGET_MS);
+        const applied = kernel.extractFileAsWritten!('src/c.js', text, language, BUDGET_MS, undefined, true);
+        // The old call shape (four arguments, an older route's) and an explicit no: none written.
+        for (const unasked of [kernel.extractFileAsWritten!('src/c.js', text, language, BUDGET_MS), kernel.extractFileAsWritten!('src/c.js', text, language, BUDGET_MS, undefined, false)]) {
+          expect(file(unasked, language), `${language}: unasked`).toEqual([]);
+          expect(unasked.refs.equals(hoisted.refs) || language === 'javascript' || language === 'jsx', `${language}: unasked, the hoisted call's rows`).toBe(true);
+        }
+        expect(file(hoisted, language), language).toEqual([]);
+        expect(file(applied, language).map((r) => r.referenceName), language).toEqual(
+          commonJsRequireRefs('src/c.js', text, language).map((r) => r.referenceName)
+        );
+        const a = decodeExtractBuffers(applied, 'src/c.js', language).unresolvedReferences;
+        const h = decodeExtractBuffers(hoisted, 'src/c.js', language).unresolvedReferences;
+        expect(a.slice(0, h.length), `${language}: the walker's rows first`).toEqual(h);
+      }
+    });
+
+    it('an older route (four arguments, its own pass beside the tables) stores each reference once', () => {
+      // A route built before the kernel wrote them calls extractFileAsWritten with four arguments
+      // and appends commonJsRequireRefs(filePath, source, language) itself: with this binary each
+      // local require is stored once, as before, whatever the contract says.
+      const kernel = getKernel() as KernelModule;
+      for (const [label, text] of SHAPES) {
+        for (const language of LANGS) {
+          const filePath = PATHS[language];
+          const result = decodeExtractBuffers(kernel.extractFileAsWritten!(filePath, text, language, BUDGET_MS), filePath, language);
+          pushAll(result.unresolvedReferences, commonJsRequireRefs(filePath, text, language));
+          const imports = result.unresolvedReferences.filter((r) => r.filePath !== undefined).map((r) => r.referenceName);
+          expect(new Set(imports).size, `${label}, ${language}: each once`).toBe(imports.length);
+          if (language === 'javascript' || language === 'jsx') expectSame(`${label}, ${language}, older route`, result, reference(filePath, text, language));
+        }
+      }
+    });
+
+    it('the route asks for them exactly when the binary says it writes them', () => {
+      const kernel = getKernel() as KernelModule;
+      const own = kernel.extractFileAsWritten!;
+      const asked: Array<[string, unknown]> = [];
+      kernel.extractFileAsWritten = ((...args: Parameters<NonNullable<KernelModule['extractFileAsWritten']>>) => {
+        asked.push([args[2], args[5]]);
+        expect(args[4], 'the fifth argument is the parse budget\'s base').toBe(resolveParseTimeoutMs(process.env.CODEGRAPH_PARSE_TIMEOUT_MS));
+        return own.apply(kernel, args);
+      }) as KernelModule['extractFileAsWritten'];
+      try {
+        for (const language of [...LANGS, 'arkts', 'csharp'] as const) tryKernelExtract(`src/ask.${language}`, 'const a = require("./a");\n', language);
+      } finally {
+        kernel.extractFileAsWritten = own;
+      }
+      expect(asked).toEqual([['javascript', true], ['jsx', true], ['typescript', true], ['tsx', true], ['arkts', false], ['csharp', false]]);
+    });
+
+    it('a deferred file is the reference\'s, its references once', () => {
+      // A parse error and a character outside ASCII: deferred on both entry points.
+      for (const language of LANGS) {
+        const text = 'const é = require("./e");\nlet x = ;\nrequire("./f");\n';
+        for (const entry of ['tryKernelExtract', 'tryKernelExtractRaw'] as const) {
+          const file = `${entry}/${PATHS[language]}`;
+          expect((entry === 'tryKernelExtract' ? tryKernelExtract : tryKernelExtractRaw)(file, text, language), `${language} ${entry}`).toBeNull();
+          const routed = extractFromSource(file, text, language);
+          expect(routed.unresolvedReferences.filter((r) => r.referenceKind === 'imports').map((r) => r.referenceName), `${language} ${entry}`).toEqual(['./e', './f']);
+          expectSame(`${language} ${entry} fallback`, routed, reference(file, text, language));
+        }
+      }
+    });
+
+    it('a document\'s parts read their own, with any contract', () => {
+      const svelte = '<script>\n  const m = require("./m");\n  const n = require(\'./n\');\n</script>\n<p>{g()}</p>\n';
+      const check = (): void => {
+        const routed = kernelCalls(() => tryKernelExtract('src/R.svelte', svelte, 'svelte'));
+        expect(routed.calls.map((c) => c.fn)).toEqual(['extractDocument']);
+        expectSame('svelte', routed.value!, reference('src/R.svelte', svelte, 'svelte'));
+        expect(commonJsRequireRefs('src/R.svelte', svelte, 'svelte'), 'the route reads none for a document').toEqual([]);
+      };
+      check();
+      withoutCommonJsRequires(check);
+    });
+  });
+
   // --- 4. The hoisted call against the kernel-applied call ------------------------
 
   describe('4. the hoisted call against the kernel-applied call', () => {
@@ -1844,6 +2272,16 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
       ['src/torture-free.cob', 'cobol', fixture('torture-free.cob')],
       ['src/broken-free.cob', 'cobol', fixture('broken-free.cob')],
       ['src/torture.cbl', 'cobol', fixture('torture.cbl')],
+      // ArkTS (TypeScript's hook under its own id), and the CommonJS references of a whole file.
+      ['src/preparse-arkts.ets', 'arkts', fixture('preparse-arkts.ets')],
+      ['src/torture.ets', 'arkts', fixture('torture.ets')],
+      ['src/broken-shapes.ets', 'arkts', fixture('broken-shapes.ets')],
+      ['src/commonjs-requires.js', 'javascript', fixture('commonjs-requires.js')],
+      ['src/commonjs-requires.jsx', 'jsx', fixture('commonjs-requires.js')],
+      ['src/commonjs-requires.ts', 'typescript', fixture('commonjs-requires.ts')],
+      ['src/commonjs-requires.tsx', 'tsx', fixture('commonjs-requires.ts')],
+      ['src/commonjs-flow.js', 'tsx', fixture('commonjs-flow.js')],
+      ['src/commonjs-jsx.js', 'javascript', 'const m = require("./m");\nexport const B = () => <div class="b">{m()}</div>;\n'],
     ];
 
     it('buffers are equal on every text, but for a re-export read as written', () => {
@@ -1861,7 +2299,7 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
             hoisted = String((err as Error).message);
           }
           try {
-            applied = kernel.extractFileAsWritten!(filePath, t, language, BUDGET_MS);
+            applied = kernel.extractFileAsWritten!(filePath, t, language, BUDGET_MS, undefined, kernelWritesCommonJsRequires(language));
           } catch (err) {
             applied = String((err as Error).message);
           }
@@ -1869,6 +2307,8 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
             expect(applied, `${label}: the same deferral`).toBe(hoisted);
             continue;
           }
+          // The applied call's buffers end with the file's CommonJS references, which the hoisted call does not write.
+          if (kernelWritesCommonJsRequires(language)) hoisted = withRequireRows(hoisted, requireRows(filePath, language, t));
           if ((language === 'javascript' || language === 'jsx') && pre !== t && !buffersEqual(hoisted, applied)) {
             // Given the hook's output the kernel reads the stand-ins it
             // parsed; applying the hook it reads the text as written, as the
@@ -1877,7 +2317,7 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
             // extractor) or cut by a length limit (a signature's end, which
             // the route did not see), and the applied one is the reference's.
             const decoded = decodeExtractBuffers(applied, filePath, language);
-            pushAll(decoded.unresolvedReferences, commonJsRequireRefs(filePath, t, language));
+            if (!kernelWritesCommonJsRequires(language)) pushAll(decoded.unresolvedReferences, commonJsRequireRefs(filePath, t, language));
             expectSame(label, decoded, reference(filePath, t, language));
             continue;
           }
