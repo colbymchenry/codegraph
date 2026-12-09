@@ -207,6 +207,12 @@ export interface KernelModule {
    */
   debugDocument?(op: string, content: string, arg: string): string;
   /**
+   * Test support: an Objective-C++ file read as a document of kind `objcpp`
+   * with each of its reads answered by the next of `reads`, in order (the
+   * merge alone, given its reads' results); throws when it makes more reads.
+   */
+  debugObjcppReads?(filePath: string, content: string, reads: KernelBuffers[]): KernelBuffers;
+  /**
    * Test support: reads `content` as a Svelte document under extractFile's
    * guards and then panics inside them; throws `kernel panic: …`.
    */

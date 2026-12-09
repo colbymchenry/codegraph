@@ -250,12 +250,21 @@ describe.skipIf(!kernelBuilt)('kernel Objective-C extraction parity', () => {
         return extractFileAsWritten.call(kernel, filePath, content, language, ...rest);
       }) as typeof kernel.extractFileAsWritten;
     }
+    // A binary that reads an Objective-C++ file whole (a document of kind `objcpp`,
+    // kernel-preparse-parity.test.ts 3m) is called once, for the file: counted by its kind.
+    const extractDocument = kernel!.extractDocument;
+    if (extractDocument) {
+      kernel!.extractDocument = ((filePath: string, content: string, kind: string, language: string, budget?: number) => {
+        calls.push(kind);
+        return extractDocument.call(kernel, filePath, content, kind, language, budget);
+      }) as typeof kernel.extractDocument;
+    }
     try {
-      // The split file: its C++ part, its Objective-C part, and its message
-      // sends read alone. The plain file (no C++): read whole, once.
+      // The split file and the plain file (no C++): each read whole by the
+      // kernel, the split and its three reads inside it.
       const expected: Record<string, string[]> = {
-        'torture-objcpp.mm': ['cpp', 'objc', 'objc'],
-        'torture-plain.mm': ['objc'],
+        'torture-objcpp.mm': ['objcpp'],
+        'torture-plain.mm': ['objcpp'],
       };
       for (const [name, languages] of Object.entries(expected)) {
         const source = read(name);
@@ -273,15 +282,18 @@ describe.skipIf(!kernelBuilt)('kernel Objective-C extraction parity', () => {
     } finally {
       kernel!.extractFile = extractFile;
       kernel!.extractFileAsWritten = extractFileAsWritten;
+      kernel!.extractDocument = extractDocument;
     }
   });
 
-  it("the parse worker's undecoded fast path steps aside for a .mm file", () => {
-    // Read whole, an Objective-C++ file would skip the C++ split. The worker
-    // hands `.mm` to extractFromSource instead (parse-worker.ts); the raw entry
-    // point itself still reads whatever it is given.
+  it("the parse worker's undecoded fast path takes a .mm file as a document of kind objcpp", () => {
+    // Read whole as Objective-C, an Objective-C++ file would skip the C++
+    // split. The worker names the kind for a `.mm` (parse-worker.ts), which
+    // the kernel reads with the split, as extractFromSource does; the raw
+    // entry point itself still reads whatever it is given.
     const worker = fs.readFileSync(path.join(__dirname, '..', 'src', 'extraction', 'parse-worker.ts'), 'utf8');
-    expect(worker).toMatch(/language === 'objc' && path\.extname\(filePath!\)\.toLowerCase\(\) === '\.mm'/);
+    expect(worker).toMatch(/const objcpp = language === 'objc' && path\.extname\(filePath!\)\.toLowerCase\(\) === '\.mm'/);
+    expect(worker).toMatch(/tryKernelExtractRaw\(filePath!, content!, language, objcpp \? 'objcpp' : undefined\)/);
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
     expect(tryKernelExtractRaw('fixtures/torture.m', read('torture.m'), 'objc')).not.toBeNull();

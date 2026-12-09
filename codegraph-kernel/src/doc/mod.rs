@@ -45,6 +45,7 @@ pub mod fold;
 pub mod liquid;
 pub mod liquid_json;
 pub mod mybatis;
+pub mod objcpp;
 pub mod parts;
 pub mod razor;
 pub mod razor_script;
@@ -61,13 +62,19 @@ pub mod vue_template;
 use crate::buffers::EmitOut;
 
 /// The document kinds this binary reads (`contract_info().documents`).
-pub const DOCUMENTS: [&str; 8] = ["svelte", "vue", "astro", "cfml", "mybatis", "liquid", "dfm", "razor"];
+/// `objcpp`: an Objective-C++ file (`.mm`), in an `objc` file (`objcpp.rs`).
+pub const DOCUMENTS: [&str; 9] = ["svelte", "vue", "astro", "cfml", "mybatis", "liquid", "dfm", "razor", "objcpp"];
 
 /// Read a document of kind `kind` in a file of language `language` whole.
 /// The caller (`extract_document`) runs it under the guards `extract_file`
 /// runs a walker under.
 pub fn extract(file_path: &str, content: &str, kind: &str, language: &str) -> Result<EmitOut, String> {
     let t0 = std::time::Instant::now();
+    // An Objective-C++ file: its reads' own rows, merged (`objcpp.rs`), or
+    // the Objective-C reading of the whole file where the reference gives null.
+    if (kind, language) == ("objcpp", "objc") {
+        return objcpp::extract(file_path, content);
+    }
     let values = match (kind, language) {
         ("svelte", "svelte") => svelte::extract(file_path, content)?,
         ("vue", "vue") => vue::extract(file_path, content)?,
@@ -200,6 +207,8 @@ pub fn debug(op: &str, content: &str, arg: &str) -> Result<String, String> {
             }
             out.push(']');
         }
+        // The texts an Objective-C++ file's reads are given, in order (`arg` the path).
+        "objcppRuns" => return objcpp::debug_runs(arg, content),
         "isBareScriptCfml" => return Ok(cfml::is_bare_script(t.units()).to_string()),
         // Razor's scans (`razor-script.ts`, `razor-extractor.ts`) and C#'s `preParse`.
         "razorBlankComments" | "razorBlankScript" | "csharpPreParse" => {

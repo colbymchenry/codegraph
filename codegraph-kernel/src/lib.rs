@@ -648,6 +648,26 @@ pub fn debug_document(op: String, content: String, arg: String) -> Result<String
     panic_guard::catch(|| doc::debug(&op, &content, &arg)).map_err(Error::from_reason)
 }
 
+/// Test support: an Objective-C++ file read as a document of kind `objcpp`
+/// (`doc/objcpp.rs`) with each of its reads answered by the next of `reads`,
+/// in order, whatever text the read is given: the merge alone, given its
+/// reads' results, under `extract_file`'s guards.
+#[napi]
+pub fn debug_objcpp_reads(file_path: String, content: String, reads: Vec<ExtractBuffers>) -> Result<ExtractBuffers> {
+    let reads = reads
+        .into_iter()
+        .map(|b| buffers::EmitOut { meta: b.meta.to_vec(), nodes: b.nodes.to_vec(), edges: b.edges.to_vec(), refs: b.refs.to_vec(), arena: b.arena.to_vec() })
+        .collect();
+    let out = guarded(None, content.len(), || doc::objcpp::debug_reads(&file_path, &content, reads)).map_err(Error::from_reason)?;
+    Ok(ExtractBuffers {
+        meta: out.meta.into(),
+        nodes: out.nodes.into(),
+        edges: out.edges.into(),
+        refs: out.refs.into(),
+        arena: out.arena.into(),
+    })
+}
+
 /// Test support: a panic raised inside a document's read (after its scan,
 /// its parts and its fold have run on `content` as a Svelte component), under
 /// `extract_file`'s guards, so a test can show a document's panic is that
