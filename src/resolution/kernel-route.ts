@@ -1,0 +1,996 @@
+/**
+ * The route from a resolution function to its port in the native kernel
+ * (codegraph-kernel/src/resolve; docs/design/kernel-resolution.md).
+ *
+ * A ported function is wrapped where it is defined:
+ *
+ *   export const matchJsSuperCall = routed('matchJsSuperCall', gate, matchJsSuperCallReference, undefined);
+ *
+ * The TypeScript function stays the reference (the definition of correct)
+ * and the fallback. `routed` answers a call from the kernel when the loaded
+ * binary lists the name (`contractInfo().resolve`) and the switches allow it,
+ * and from the reference otherwise:
+ *
+ * - `CODEGRAPH_KERNEL_RESOLVE=0` (or `CODEGRAPH_KERNEL=0`): the reference, always.
+ * - unset: the kernel; a call the kernel cannot answer exactly (a value it
+ *   cannot hold, a callback that threw: a *defer*) or that fails (a panic)
+ *   is answered by the reference.
+ * - `check`: both, for every call; the answers are compared field by field,
+ *   and the first difference throws `KernelResolveDifference` with the
+ *   function's name and the reference. The reference's answer is returned.
+ *
+ * The gate is the cheap test that keeps a reference from crossing at all: it
+ * must be exactly the reference function's own first refusals, so that a
+ * reference it keeps back is answered `notMine` without either engine. Check
+ * mode proves it: it runs the reference on every reference the gate keeps
+ * back and requires `notMine`.
+ *
+ * The kernel reads the graph through the context the reference would read
+ * (the view `resolveOne` chose), by calling back into it (`host`). What it was
+ * told it keeps for one resolver (a *session*), never past the resolver's
+ * epoch (moved wherever the resolver's caches could start answering
+ * differently), the supertype members never past its generation, and the
+ * answers of one context object (a *view*) never for another. A context no
+ * resolver made (a test's own object) has nothing kept.
+ */
+import { threadId, isMainThread } from 'worker_threads';
+import * as fs from 'fs';
+import type { Node } from '../types';
+import { EDGE_KINDS, NODE_KINDS } from '../types';
+import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
+import { getKernel, kernelResolveHelperNames, kernelResolveIdAfterSwitches, type KernelModule } from '../extraction/kernel/loader';
+import {
+  NONE,
+  RESOLVED_BY,
+  RESOLVE_HELPER_BASE,
+  RESOLVE_ITER_END,
+  RESOLVE_ITER_NEXT,
+  RESOLVE_MEMBERS,
+  RNODE,
+  RNODE_FLAG,
+  RNODE_HEADER,
+  RNODE_ROW,
+  RNODE_VERSION,
+} from '../extraction/kernel/layout';
+import { logWarn } from '../errors';
+
+export type RouteMode = 'off' | 'on' | 'check';
+
+/** The route's mode as the environment says it now. */
+export function resolveRouteMode(): RouteMode {
+  const v = process.env.CODEGRAPH_KERNEL_RESOLVE;
+  if (v === '0' || process.env.CODEGRAPH_KERNEL === '0') return 'off';
+  return v === 'check' ? 'check' : 'on';
+}
+
+/** The mode for the duration of a `withRouteMode` call (one resolveOne), or null: read per call. */
+let scopedMode: RouteMode | null = null;
+
+/**
+ * Run `fn` with the route's switches read once, for every routed call it makes
+ * (the resolver wraps each `resolveOne` in it: an environment read costs about
+ * 165 ns, and a reference passes several routed functions). A routed function
+ * called outside one reads the switches itself, so a test that flips them
+ * between direct calls sees each flip.
+ */
+export function withRouteMode<T>(fn: () => T): T {
+  const saved = scopedMode;
+  scopedMode = resolveRouteMode();
+  try {
+    return fn();
+  } finally {
+    scopedMode = saved;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Sessions, epochs, generations, views
+// ---------------------------------------------------------------------------
+
+/**
+ * What the kernel keeps for one resolver: its id, epoch and generation, and
+ * the reference handed over last. The id is the kernel's (`resolveNewId`,
+ * unique in the process), given at the session's first run: the kernel's
+ * state belongs to the thread and outlives any one instance of this module.
+ */
+export interface KernelSession {
+  /** 0 until the session first runs in the kernel. */
+  id: number;
+  /** Whether the kernel keeps answers for it (a resolver's) or answers by callbacks alone. */
+  readonly keeps: boolean;
+  epoch: number;
+  generation: number;
+  begun: Begun | null;
+  /** Ended (`endKernelSession`): it runs no more in the kernel. */
+  ended: boolean;
+}
+
+/** The reference a session handed over, as it was then (a field changed since is a new hand-over). */
+interface Begun {
+  ref: UnresolvedRef;
+  fromNodeId: unknown;
+  referenceName: unknown;
+  referenceKind: unknown;
+  line: unknown;
+  column: unknown;
+  filePath: unknown;
+  language: unknown;
+  candidates: unknown;
+  rowId: unknown;
+  nameTail: unknown;
+  /** Whether the kernel holds it exactly; when not, the reference answers. */
+  fit: boolean;
+  /** The kernel's serial of the hand-over, which every run names. */
+  serial: number;
+}
+
+/** Contexts no resolver made, in this instance of the module: answered by callbacks alone, nothing kept. */
+const ANONYMOUS: KernelSession = { id: 0, keeps: false, epoch: 0, generation: 0, begun: null, ended: false };
+const sessionOfContext = new WeakMap<object, KernelSession>();
+const sessionEnded = new FinalizationRegistry<KernelSession>((session) => {
+  try {
+    if (session.id !== 0 && !session.ended) getKernel()?.resolveEndSession?.(session.id);
+  } catch {
+    // The kernel's state for it goes with the thread.
+  }
+});
+
+/**
+ * A session for one resolver (`owner`). The resolver ends it when it is done
+ * (`endKernelSession`); if it never does, its state in the kernel goes when the
+ * garbage collector collects the owner.
+ */
+export function createKernelSession(owner: object): KernelSession {
+  const session: KernelSession = { id: 0, keeps: true, epoch: 0, generation: 0, begun: null, ended: false };
+  sessionEnded.register(owner, session, session);
+  return session;
+}
+
+/** The resolver is done: the kernel frees what it kept for it now. */
+export function endKernelSession(session: KernelSession | undefined): void {
+  if (!session || session.ended) return;
+  session.ended = true;
+  sessionEnded.unregister(session);
+  if (session.id !== 0) {
+    try {
+      getKernel()?.resolveEndSession?.(session.id);
+    } catch {
+      // As above.
+    }
+  }
+}
+
+/** Say that `context` (the resolver's own, or a view of it) reads for `session`. */
+export function bindKernelContext(context: ResolutionContext, session: KernelSession): void {
+  sessionOfContext.set(context, session);
+}
+
+/** Tell the kernel the session's epoch and generation now, so it frees what they end at once. */
+function pushEpoch(session: KernelSession): void {
+  if (session.id === 0 || session.ended) return;
+  try {
+    getKernel()?.resolveSessionEpoch?.(session.id, session.epoch, session.generation);
+  } catch {
+    // The next run moves it.
+  }
+}
+
+/** Every answer the kernel kept for the session goes: the resolver's caches may answer differently now. */
+export function advanceKernelEpoch(session: KernelSession | undefined): void {
+  if (!session) return;
+  session.epoch = (session.epoch + 1) >>> 0;
+  pushEpoch(session);
+}
+
+/** The supertype answers the kernel kept for the session go: resolved edges may have grown. */
+export function advanceKernelGeneration(session: KernelSession | undefined): void {
+  if (!session) return;
+  session.generation = (session.generation + 1) >>> 0;
+  pushEpoch(session);
+}
+
+/** An id from the kernel, unique in the process. */
+function newId(kernel: KernelModule): number {
+  return kernel.resolveNewId!();
+}
+
+const viewIds = new WeakMap<object, number>();
+function viewOf(kernel: KernelModule, context: object): number {
+  let id = viewIds.get(context);
+  if (id === undefined) {
+    id = newId(kernel);
+    viewIds.set(context, id);
+  }
+  return id;
+}
+
+/**
+ * The id a context's text members are kept under: one per set of the
+ * functions that answer them (`readFile`, `getFileLines`, `fileContains`). A
+ * view the resolver makes spreads its base, so it shares its base's functions
+ * and its file text is kept once, whatever the view; a context that answers
+ * text its own way (`diskContext`) gets an id of its own.
+ *
+ * Weak by construction: the id hangs off the three function objects through
+ * three nested WeakMaps (one stand-in object for a member a context lacks),
+ * so an entry goes with the functions, which go with their resolver's
+ * context. Every resolver's `createContext` makes new closures, and a server
+ * that syncs makes a resolver per synthesis refresh: nothing of them stays.
+ */
+const textViews = new WeakMap<object, number>();
+const textViewByFunctions = new WeakMap<object, WeakMap<object, WeakMap<object, number>>>();
+/** Stands for a text member a context does not have. */
+const NO_MEMBER = Object.freeze({});
+function textViewOf(kernel: KernelModule, context: object): number {
+  const hit = textViews.get(context);
+  if (hit !== undefined) return hit;
+  const c = context as Record<string, unknown>;
+  const key = (f: unknown): object => (typeof f === 'function' ? f : NO_MEMBER);
+  let byLines = textViewByFunctions.get(key(c.readFile));
+  if (!byLines) textViewByFunctions.set(key(c.readFile), (byLines = new WeakMap()));
+  let byContains = byLines.get(key(c.getFileLines));
+  if (!byContains) byLines.set(key(c.getFileLines), (byContains = new WeakMap()));
+  let id = byContains.get(key(c.fileContains));
+  if (id === undefined) {
+    id = newId(kernel);
+    byContains.set(key(c.fileContains), id);
+  }
+  textViews.set(context, id);
+  return id;
+}
+
+/** Which members a context has: bit i for `RESOLVE_MEMBERS[i]`. Kept for a resolver's contexts, read afresh for others. */
+const presences = new WeakMap<object, number>();
+function presenceOf(context: object, keep: boolean): number {
+  const hit = keep ? presences.get(context) : undefined;
+  if (hit !== undefined) return hit;
+  let bits = 0;
+  const c = context as Record<string, unknown>;
+  for (let i = 0; i < RESOLVE_MEMBERS.length; i++) if (typeof c[RESOLVE_MEMBERS[i]!] === 'function') bits += 2 ** i;
+  if (keep) presences.set(context, bits);
+  return bits;
+}
+
+// ---------------------------------------------------------------------------
+// Node lists (codegraph-kernel/src/resolve/node.rs)
+// ---------------------------------------------------------------------------
+
+const NODE_KIND_INDEX = new Map<string, number>(NODE_KINDS.map((k, i) => [k, i]));
+const VISIBILITY_CODE = new Map<unknown, number>([[undefined, 0], ['public', 1], ['private', 2], ['protected', 3], ['internal', 4], [null, 5]]);
+
+/** A string the kernel holds exactly: no lone surrogate. */
+function wellFormed(s: string): boolean {
+  const f = (s as { isWellFormed?: () => boolean }).isWellFormed;
+  return typeof f === 'function' ? f.call(s) : !/\p{Surrogate}/u.test(s);
+}
+
+/** The encoded list of an array, and its handle, kept while the array lives (cached arrays are read-only). */
+const encodedLists = new WeakMap<object, Buffer>();
+/** A handle to the array a node of the kernel came from, so the very object can be handed back (`rememberNode`). */
+const handles = new Map<number, WeakRef<readonly Node[]>>();
+const handleGone = new FinalizationRegistry<number>((h) => handles.delete(h));
+/** A lone node's one-element list (getNodeById), by the node. */
+const singles = new WeakMap<object, readonly Node[]>();
+
+let scratch = Buffer.allocUnsafe(1 << 16);
+
+function encodeNodeList(nodes: readonly Node[]): Buffer {
+  const hit = encodedLists.get(nodes);
+  if (hit) return hit;
+  // From the kernel, like session and view ids: unique in the process, so a
+  // port may key a memo by a list's handle whatever instance of this module encoded it.
+  const handle = getKernel()!.resolveNewId!();
+  handles.set(handle, new WeakRef(nodes));
+  handleGone.register(nodes, handle);
+  const buf = writeNodes(nodes, handle);
+  encodedLists.set(nodes, buf);
+  return buf;
+}
+
+function encodeNode(node: Node): Buffer {
+  let list = singles.get(node);
+  if (!list) {
+    list = [node];
+    singles.set(node, list);
+  }
+  return encodeNodeList(list);
+}
+
+const len = (s: unknown): number => (typeof s === 'string' ? s.length : 0);
+
+/** The packed list (node.rs's layout): what the kernel decodes, byte for byte. */
+export function writeNodes(nodes: readonly Node[], handle: number): Buffer {
+  const rowsEnd = RNODE_HEADER + nodes.length * RNODE_ROW;
+  // The JSON of each node's object members, made once: its UTF-8 length is bounded by three bytes a unit.
+  const extras = nodes.map((n) => (n.objectMembers === undefined ? undefined : JSON.stringify({ objectMembers: n.objectMembers })));
+  let max = rowsEnd;
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i]!;
+    const d = n.decorators;
+    const t = n.typeParameters;
+    max += 3 * (len(n.name) + len(n.qualifiedName) + len(n.id) + len(n.docstring) + len(n.signature) + len(n.returnType) +
+      len(n.filePath) + len(n.language) + (Array.isArray(d) ? d.reduce((a: number, s) => a + len(s) + 1, 0) : 0) +
+      (Array.isArray(t) ? t.reduce((a: number, s) => a + len(s) + 1, 0) : 0) + len(extras[i]));
+  }
+  if (scratch.length < max) scratch = Buffer.allocUnsafe(Math.max(max, scratch.length * 2));
+  const b = scratch;
+  b.fill(0, 0, rowsEnd);
+  b.writeUInt32LE(RNODE_VERSION, 0);
+  b.writeUInt32LE(nodes.length, 4);
+  b.writeUInt32LE(handle, 8);
+  b.writeUInt32LE(rowsEnd, 12);
+  let arena = rowsEnd;
+  let bad = false;
+  const put = (at: number, s: unknown, optional: boolean): void => {
+    if (s === undefined && optional) {
+      b.writeUInt32LE(NONE, at);
+      b.writeUInt32LE(0, at + 4);
+      return;
+    }
+    if (typeof s !== 'string' || !wellFormed(s)) {
+      bad = true;
+      s = '';
+    }
+    const n = b.write(s as string, arena, 'utf8');
+    // The bound above makes room for every string; a short write would shift every later one.
+    if (n !== Buffer.byteLength(s as string, 'utf8')) throw new Error('a node list larger than its bound');
+    b.writeUInt32LE(arena - rowsEnd, at);
+    b.writeUInt32LE(n, at + 4);
+    arena += n;
+  };
+  const putList = (at: number, list: unknown, emptyFlag: number): number => {
+    if (list === undefined) {
+      put(at, undefined, true);
+      return 0;
+    }
+    if (!Array.isArray(list) || list.some((s) => typeof s !== 'string' || s.includes('\0'))) {
+      bad = true;
+      put(at, undefined, true);
+      return 0;
+    }
+    if (list.length === 0) {
+      put(at, undefined, true);
+      return emptyFlag;
+    }
+    put(at, list.join('\0'), true);
+    return 0;
+  };
+  const u32 = (at: number, v: unknown): void => {
+    if (typeof v === 'number' && Number.isInteger(v) && v >= 0 && v < NONE) b.writeUInt32LE(v, at);
+    else bad = true;
+  };
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i]!;
+    const row = RNODE_HEADER + i * RNODE_ROW;
+    bad = false;
+    const kind = NODE_KIND_INDEX.get(n.kind);
+    if (kind === undefined) bad = true;
+    b[row] = kind ?? 0;
+    const vis = VISIBILITY_CODE.get(n.visibility);
+    if (vis === undefined) bad = true;
+    b[row + 1] = vis ?? 0;
+    let flags = 0;
+    const flag = (pair: number, v: unknown): void => {
+      if (v === undefined) return;
+      if (typeof v !== 'boolean') {
+        bad = true;
+        return;
+      }
+      flags |= 1 << (pair * 2);
+      if (v) flags |= 1 << (pair * 2 + 1);
+    };
+    flag(0, n.isExported);
+    flag(1, n.isAsync);
+    flag(2, n.isStatic);
+    flag(3, n.isAbstract);
+    b.writeUInt16LE(flags, row + 2);
+    u32(row + 4, n.startLine);
+    u32(row + 8, n.endLine);
+    u32(row + 12, n.startColumn);
+    u32(row + 16, n.endColumn);
+    put(row + 20, n.name, false);
+    put(row + 28, n.qualifiedName, false);
+    put(row + 36, n.id, false);
+    put(row + 44, n.docstring, true);
+    put(row + 52, n.signature, true);
+    let rflags = putList(row + 60, n.decorators, RNODE_FLAG.decoratorsEmpty);
+    rflags |= putList(row + 68, n.typeParameters, RNODE_FLAG.typeParametersEmpty);
+    put(row + 76, n.returnType, true);
+    put(row + 84, extras[i], true);
+    put(row + RNODE.filePath, n.filePath, false);
+    put(row + RNODE.language, n.language, false);
+    if (n.updatedAt === undefined) rflags |= RNODE_FLAG.noUpdatedAt;
+    else if (typeof n.updatedAt === 'number') b.writeDoubleLE(n.updatedAt, row + RNODE.updatedAt);
+    else bad = true;
+    if (bad) rflags |= RNODE_FLAG.unreadable;
+    b[row + RNODE.flags] = rflags;
+  }
+  return Buffer.from(b.subarray(0, arena));
+}
+
+// ---------------------------------------------------------------------------
+// The host: the kernel's callbacks into the context
+// ---------------------------------------------------------------------------
+
+/** An unported function a ported one calls, answered here (see `HELPERS` in context.rs). */
+export type HostHelper = (arg: string | null, ref: UnresolvedRef, context: ResolutionContext) => unknown;
+const hostHelpers = new Map<string, HostHelper>();
+
+/** Register the TypeScript function the kernel's callback `name` answers with. */
+export function registerHostHelper(name: string, helper: HostHelper): void {
+  hostHelpers.set(name, helper);
+}
+
+interface Frame {
+  context: ResolutionContext;
+  ref: UnresolvedRef;
+  /** The streams `iterateNodesByKind` opened in this run, made on the first. */
+  iterators: Map<number, Iterator<Node>> | null;
+}
+let frame: Frame | null = null;
+let nextIterator = 1;
+const ITER_CHUNK = 256;
+
+const counted = (list: readonly string[], sep: string): string => `${list.length}:${list.join(sep)}`;
+const mapsAsPairs = (_key: string, value: unknown): unknown =>
+  value instanceof Map ? { $map: [...value] } : value instanceof Set ? { $set: [...value] } : value;
+
+function stringOrNull(v: unknown): string | null {
+  if (v === null || typeof v === 'string') return v;
+  throw new Error('a member answered neither a string nor null');
+}
+
+function nodeOrNull(v: unknown): Buffer | null {
+  if (v === null || v === undefined) return null;
+  return encodeNode(v as Node);
+}
+
+/** Without `original`: the kernel takes the reference it gave. */
+function resolvedJson(r: ResolvedRef | null): string | null {
+  if (r === null) return null;
+  const { original: _original, ...rest } = r;
+  return JSON.stringify(rest);
+}
+
+function host(code: number, a: string | null, b: string | null, c: string | null): unknown {
+  const f = frame!;
+  const ctx = f.context as unknown as Record<string, (...args: unknown[]) => unknown>;
+  const m = (name: string, ...args: unknown[]): unknown => ctx[name]!(...args);
+  switch (code) {
+    case 0: return encodeNodeList(m('getNodesInFile', a) as Node[]);
+    case 1: return m('fileHasExportedNode', a);
+    case 2: return encodeNodeList(m('getExportedNodesInFile', a) as Node[]);
+    case 3: return encodeNodeList(m('getNodesInFileNamed', a, b) as Node[]);
+    case 4: return encodeNodeList(m('getNodesByName', a) as Node[]);
+    case 5: return m('isAbsentName', a);
+    case 6: return encodeNodeList(m('getNodesByQualifiedName', a) as Node[]);
+    case 7: return encodeNodeList(m('getNodesByKind', a) as Node[]);
+    case 8: {
+      const id = nextIterator++;
+      f.iterators ??= new Map();
+      f.iterators.set(id, (m('iterateNodesByKind', a) as Iterable<Node>)[Symbol.iterator]());
+      return id;
+    }
+    case 9: return m('fileExists', a);
+    case 10: return stringOrNull(m('readFile', a));
+    case 11: m('noteModuleConfigFile', a); return undefined;
+    case 12: return m('fileContains', a, b);
+    case 13: return stringOrNull(m('scanFile', a));
+    case 14: {
+      const lines = m('getFileLines', a) as string[] | null | undefined;
+      return lines === null || lines === undefined ? null : counted(lines, '\n');
+    }
+    case 15: return encodeNodeList(m('getMethodMatches', a, b, c) as Node[]);
+    case 16: return m('getProjectRoot');
+    case 17: return counted(m('getAllFiles') as string[], '\0');
+    case 18: return encodeNodeList(m('getNodesByLowerName', a) as Node[]);
+    case 19: return counted(m('getNodeNamesOfKinds', a, b === '' ? [] : b!.split('\0')) as string[], '\0');
+    case 20: return counted(m('getNodeNamesOfLanguageKinds', a, b === '' ? [] : b!.split('\0')) as string[], '\0');
+    case 21: {
+      const node = handles.get(Number(a))?.deref()?.[Number(b)];
+      if (!node) throw new Error('a node the route no longer holds');
+      m('rememberNode', node);
+      return undefined;
+    }
+    case 22: return JSON.stringify(m('getSupertypes', a, b));
+    case 23: return encodeNodeList(m('getSupertypeNodes', a) as Node[]);
+    case 24: return encodeNodeList(m('getSuperclassNodes', a) as Node[]);
+    case 25: return nodeOrNull(m('getNodeById', a));
+    case 26: return JSON.stringify(m('getImportMappings', a, b));
+    // The run's own reference: the caller's object itself (identity-keyed memos, `original`).
+    case 27: return resolvedJson(m('resolveImport', b === 'current' ? f.ref : JSON.parse(a!)) as ResolvedRef | null);
+    case 28: return m('isOutOfRepoImport', a, b, c);
+    case 29: return stringOrNull(m('resolveModuleFile', a, b, c));
+    case 30: return m('isDeclaredPackage', a, b);
+    case 31: return m('isIndexedFile', a);
+    case 32: { const v = m('getProjectAliases'); return v === null ? null : JSON.stringify(v, mapsAsPairs); }
+    case 33: { const v = m('getNearestAliases', a); return v === null ? null : JSON.stringify(v, mapsAsPairs); }
+    case 34: return stringOrNull(m('getPhpWebRoot', a));
+    case 35: return stringOrNull(m('getGoPackageDir', a, b ?? undefined));
+    case 36: { const v = m('getWorkspacePackages'); return v === null ? null : JSON.stringify(v, mapsAsPairs); }
+    case 37: return JSON.stringify(m('getReExports', a, b));
+    case 38: return counted(m('listDirectories', a) as string[], '\0');
+    case 39: return counted(m('getCppIncludeDirs') as string[], '\0');
+    case 40: return JSON.stringify(m('getCargoCrates'), mapsAsPairs);
+    case 41: return JSON.stringify(m('getCppIncludeNodes'));
+    case RESOLVE_ITER_NEXT: {
+      const id = Number(a);
+      const it = f.iterators?.get(id);
+      const chunk: Node[] = [];
+      while (it && chunk.length < ITER_CHUNK) {
+        const step = it.next();
+        if (step.done) {
+          f.iterators!.delete(id);
+          break;
+        }
+        chunk.push(step.value);
+      }
+      // A handle of its own, so a node of the stream can be handed back too.
+      return encodeNodeList(chunk);
+    }
+    case RESOLVE_ITER_END: {
+      const id = Number(a);
+      f.iterators?.get(id)?.return?.();
+      f.iterators?.delete(id);
+      return undefined;
+    }
+    default: {
+      const name = kernelResolveHelperNames()[code - RESOLVE_HELPER_BASE];
+      const helper = name === undefined ? undefined : hostHelpers.get(name);
+      if (!helper) throw new Error(`no host function ${code}`);
+      return helper(a, f.ref, f.context);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Handing over a reference, running, decoding
+// ---------------------------------------------------------------------------
+
+function sameAsBegun(begun: Begun, ref: UnresolvedRef): boolean {
+  return begun.ref === ref && begun.fromNodeId === ref.fromNodeId && begun.referenceName === ref.referenceName &&
+    begun.referenceKind === ref.referenceKind && begun.line === ref.line && begun.column === ref.column &&
+    begun.filePath === ref.filePath && begun.language === ref.language && begun.candidates === ref.candidates &&
+    begun.rowId === ref.rowId && begun.nameTail === ref.nameTail;
+}
+
+const fitString = (s: unknown): s is string => typeof s === 'string' && wellFormed(s);
+
+/** Hand `ref` over to the session unless it is the one it holds; whether the kernel holds it exactly. */
+function begin(kernel: KernelModule, session: KernelSession, ref: UnresolvedRef): boolean {
+  if (session.begun && sameAsBegun(session.begun, ref)) return session.begun.fit;
+  const candidates = ref.candidates;
+  const fit = fitString(ref.fromNodeId) && fitString(ref.referenceName) && fitString(ref.referenceKind) &&
+    typeof ref.line === 'number' && typeof ref.column === 'number' && fitString(ref.filePath) && fitString(ref.language) &&
+    (candidates === undefined || (Array.isArray(candidates) && candidates.every(fitString))) &&
+    (ref.rowId === undefined || typeof ref.rowId === 'number') && (ref.nameTail === undefined || fitString(ref.nameTail));
+  const serial = fit
+    ? kernel.resolveBegin!(session.id, ref.fromNodeId, ref.referenceName, ref.referenceKind, ref.line, ref.column, ref.filePath,
+      ref.language, candidates, ref.rowId, ref.nameTail)
+    : 0;
+  session.begun = {
+    ref, fromNodeId: ref.fromNodeId, referenceName: ref.referenceName, referenceKind: ref.referenceKind, line: ref.line,
+    column: ref.column, filePath: ref.filePath, language: ref.language, candidates: ref.candidates, rowId: ref.rowId,
+    nameTail: ref.nameTail, fit, serial,
+  };
+  return fit;
+}
+
+const NO_WRITES: [string, unknown][] = [];
+
+type KernelAnswer =
+  | { kind: 'answer'; value: unknown; writes: [string, unknown][] }
+  | { kind: 'defer'; reason: string }
+  | { kind: 'failed'; error: unknown };
+
+const EMPTY_CONTEXT = {} as ResolutionContext;
+
+function runKernel(kernel: KernelModule, id: number, ref: UnresolvedRef, context: ResolutionContext | undefined): KernelAnswer {
+  const ctx = context ?? EMPTY_CONTEXT;
+  let session = sessionOfContext.get(ctx);
+  // A context no resolver made, or one of a resolver that ended: answered by callbacks alone.
+  if (!session || session.ended) session = ANONYMOUS;
+  if (session.id === 0) {
+    session.id = newId(kernel);
+    // A resolver's caches may have moved before its first run: the kernel starts at its epoch.
+  }
+  if (!begin(kernel, session, ref)) return { kind: 'defer', reason: 'a reference the kernel cannot hold exactly' };
+  const saved = frame;
+  const here: Frame = { context: ctx, ref, iterators: null };
+  frame = here;
+  let buf: Buffer;
+  try {
+    const keeps = session.keeps;
+    buf = kernel.resolveRun!(session.id, session.begun!.serial, keeps, viewOf(kernel, ctx), keeps ? textViewOf(kernel, ctx) : 0,
+      session.epoch, session.generation, presenceOf(ctx, keeps), id, host);
+  } catch (error) {
+    return { kind: 'failed', error };
+  } finally {
+    frame = saved;
+    if (here.iterators) for (const it of here.iterators.values()) it.return?.();
+  }
+  return decodeOutcome(buf, ref);
+}
+
+/** The reference `debugResolveMembers` runs for (lib.rs). */
+export const PROBE_REFERENCE: Readonly<UnresolvedRef> = { fromNodeId: '', referenceName: '', referenceKind: 'calls', line: 1, column: 0, filePath: '', language: 'unknown' };
+
+/**
+ * Test support: members of `context` called by the kernel through the
+ * callbacks, by name (`{ m, a }`), and the answers `JsContext` decoded, as
+ * JSON (`{ v }`, or `{ absent: true }` for a member the context lacks).
+ */
+export function probeContextMembers(context: ResolutionContext, calls: { m: string; a?: string[] }[], ref?: UnresolvedRef): unknown[] {
+  const kernel = getKernel();
+  if (!kernel?.debugResolveMembers) throw new Error('no kernel with debugResolveMembers');
+  const saved = frame;
+  // The run's reference: the kernel's is `PROBE_REFERENCE`'s fields; `ref`, when given, is the caller's object of them.
+  frame = { context, ref: ref ?? { ...PROBE_REFERENCE }, iterators: null };
+  try {
+    return JSON.parse(kernel.debugResolveMembers(presenceOf(context, false), JSON.stringify(calls), host)) as unknown[];
+  } finally {
+    frame = saved;
+  }
+}
+
+/** The answer of an outcome record (outcome.rs), with `original` the caller's own reference object. */
+const PLAIN: readonly unknown[] = [undefined, null, false, true];
+
+export function decodeOutcome(buf: Buffer, ref: UnresolvedRef): KernelAnswer {
+  // `undefined`, `null`, `false`, `true` with no write: the common record, five bytes.
+  if (buf.length === 5 && buf[0]! < 4 && buf.readUInt32LE(1) === 0) return { kind: 'answer', value: PLAIN[buf[0]!], writes: NO_WRITES };
+  let at = 0;
+  const u8 = (): number => buf[at++]!;
+  const u32 = (): number => {
+    const v = buf.readUInt32LE(at);
+    at += 4;
+    return v;
+  };
+  const str = (): string | undefined => {
+    const n = u32();
+    if (n === NONE) return undefined;
+    const s = buf.toString('utf8', at, at + n);
+    at += n;
+    return s;
+  };
+  const metadata = (): Record<string, unknown> | undefined => {
+    const n = u32();
+    if (n === NONE) return undefined;
+    const m: Record<string, unknown> = {};
+    for (let i = 0; i < n; i++) {
+      const key = str()!;
+      const value = str();
+      m[key] = value === undefined ? undefined : JSON.parse(value);
+    }
+    return m;
+  };
+  const tag = u8();
+  let value: unknown;
+  switch (tag) {
+    case 0: value = undefined; break;
+    case 1: value = null; break;
+    case 2: value = false; break;
+    case 3: value = true; break;
+    case 5: return { kind: 'defer', reason: str() ?? '' };
+    case 4: {
+      const confidence = buf.readDoubleLE(at);
+      at += 8;
+      const resolvedBy = RESOLVED_BY[u8()]!;
+      const edgeKind = u8();
+      const byName = u8();
+      u8();
+      const targetNodeId = str()!;
+      const r: ResolvedRef = { original: ref, targetNodeId, confidence, resolvedBy };
+      if (edgeKind !== 0xff) r.edgeKind = EDGE_KINDS[edgeKind];
+      const meta = metadata();
+      if (meta !== undefined) r.metadata = meta;
+      if (byName !== 0) r.byName = byName === 2;
+      const also = u32();
+      if (also !== NONE) {
+        r.alsoTargets = [];
+        for (let i = 0; i < also; i++) {
+          const targetNodeId = str()!;
+          const m = metadata();
+          r.alsoTargets.push(m === undefined ? { targetNodeId } : { targetNodeId, metadata: m });
+        }
+      }
+      value = r;
+      break;
+    }
+    default:
+      return { kind: 'failed', error: new Error(`an outcome record of tag ${tag}`) };
+  }
+  const writes: [string, unknown][] = [];
+  const n = u32();
+  for (let i = 0; i < n; i++) writes.push([str()!, JSON.parse(str()!)]);
+  return { kind: 'answer', value, writes };
+}
+
+// ---------------------------------------------------------------------------
+// Counts
+// ---------------------------------------------------------------------------
+
+export interface RouteCounts {
+  /** Every call of the wrapped function. */
+  calls: number;
+  /** Answered by the reference because the route is off, no binary answers it, or the binary lists it not. */
+  reference: number;
+  /** Kept back by the gate (answered `notMine`; in check mode the reference agreed). */
+  gated: number;
+  /** Answered by the kernel (in check mode: and the answers agreed). */
+  answered: number;
+  /** The kernel could not answer exactly; the reference did. */
+  deferred: number;
+  /** The kernel failed (a panic, a broken record); the reference answered (check mode throws). */
+  failed: number;
+  /** Check mode: answers that differed (each throws). */
+  differences: number;
+  /** Check mode: references the gate kept back that the reference answered (each throws). */
+  gateViolations: number;
+  /** Of the calls answered past the gate (by the kernel, or by the reference where it deferred): a result, `null`, `true`. */
+  results: number;
+  nulls: number;
+  trues: number;
+}
+
+const counts = new Map<string, RouteCounts>();
+const zero = (): RouteCounts => ({ calls: 0, reference: 0, gated: 0, answered: 0, deferred: 0, failed: 0, differences: 0, gateViolations: 0, results: 0, nulls: 0, trues: 0 });
+/** One counts object per name, kept for the thread's life (a reset zeroes it). */
+function countsOf(name: string): RouteCounts {
+  let c = counts.get(name);
+  if (!c) {
+    c = zero();
+    counts.set(name, c);
+  }
+  return c;
+}
+
+/** The counts of every routed function on this thread since the last reset (a function not called since: absent). */
+export function kernelRouteCounts(): Record<string, RouteCounts> {
+  return Object.fromEntries([...counts].filter(([, v]) => v.calls > 0).map(([k, v]) => [k, { ...v }]));
+}
+
+export function resetKernelRouteCounts(): void {
+  for (const c of counts.values()) Object.assign(c, zero());
+}
+
+/**
+ * With `CODEGRAPH_KERNEL_RESOLVE_STATS` set to a file, append this thread's
+ * counts to it as one JSON line, and start counting again (scripts/resolve-parity.mjs
+ * adds up every thread's lines). The main thread does it as the process exits;
+ * a resolver worker as it closes.
+ */
+export function flushKernelRouteCounts(): void {
+  const file = process.env.CODEGRAPH_KERNEL_RESOLVE_STATS;
+  const now = kernelRouteCounts();
+  if (!file || Object.keys(now).length === 0) return;
+  try {
+    fs.appendFileSync(file, JSON.stringify({ pid: process.pid, thread: threadId, main: isMainThread, counts: now }) + '\n');
+  } catch {
+    // A count that cannot be written is not a reason to fail an index.
+  }
+  resetKernelRouteCounts();
+}
+process.once('exit', flushKernelRouteCounts);
+
+// ---------------------------------------------------------------------------
+// Check mode
+// ---------------------------------------------------------------------------
+
+/** A difference between the kernel and the reference, in check mode. */
+export class KernelResolveDifference extends Error {
+  constructor(readonly fn: string, readonly ref: UnresolvedRef, readonly why: string) {
+    super(`kernel resolve check: ${fn} differs (${why}) for ${describeRef(ref)}`);
+    this.name = 'KernelResolveDifference';
+  }
+}
+
+function describeRef(ref: UnresolvedRef): string {
+  return JSON.stringify({ referenceName: ref.referenceName, referenceKind: ref.referenceKind, filePath: ref.filePath, line: ref.line, column: ref.column, fromNodeId: ref.fromNodeId, language: ref.language });
+}
+
+function show(v: unknown): string {
+  if (v === undefined) return 'undefined';
+  try {
+    return JSON.stringify(v, (k, x) => (k === 'original' ? '<ref>' : x));
+  } catch {
+    return String(v);
+  }
+}
+
+/** Same value as JSON writes it and reads it back, keys in order; `undefined` only equal to itself. */
+function sameJson(a: unknown, b: unknown): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function sameMetadata(a: Record<string, unknown> | undefined, b: Record<string, unknown> | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  const ka = Object.keys(a);
+  const kb = Object.keys(b);
+  return ka.length === kb.length && ka.every((k, i) => k === kb[i] && sameJson(a[k], b[k]));
+}
+
+const RESOLVED_KEYS = new Set(['original', 'targetNodeId', 'confidence', 'resolvedBy', 'edgeKind', 'metadata', 'byName', 'alsoTargets']);
+const definedKeys = (o: object): string[] => Object.keys(o).filter((k) => (o as Record<string, unknown>)[k] !== undefined).sort();
+
+/** Why the kernel's answer is not the reference's, or null when they agree field for field. */
+export function outcomeDifference(want: unknown, got: unknown, ref: UnresolvedRef): string | null {
+  if (want === undefined || want === null || typeof want === 'boolean' || typeof want !== 'object') {
+    return Object.is(want, got) ? null : `reference ${show(want)}, kernel ${show(got)}`;
+  }
+  if (got === null || typeof got !== 'object') return `reference ${show(want)}, kernel ${show(got)}`;
+  const w = want as ResolvedRef;
+  const g = got as ResolvedRef;
+  const wk = definedKeys(w);
+  const unknown = wk.find((k) => !RESOLVED_KEYS.has(k));
+  if (unknown) return `the reference's result has a field the record cannot carry: ${unknown}`;
+  const gk = definedKeys(g);
+  if (wk.join() !== gk.join()) return `fields ${wk.join()} against ${gk.join()}`;
+  if (w.original !== ref) return 'the reference\'s result is not for the reference given';
+  if (g.original !== ref) return 'the kernel\'s result is not for the reference given';
+  if (w.targetNodeId !== g.targetNodeId) return `targetNodeId ${w.targetNodeId} against ${g.targetNodeId}`;
+  if (!Object.is(w.confidence, g.confidence)) return `confidence ${w.confidence} against ${g.confidence}`;
+  if (w.resolvedBy !== g.resolvedBy) return `resolvedBy ${w.resolvedBy} against ${g.resolvedBy}`;
+  if (w.edgeKind !== g.edgeKind) return `edgeKind ${w.edgeKind} against ${g.edgeKind}`;
+  if (w.byName !== g.byName) return `byName ${w.byName} against ${g.byName}`;
+  if (!sameMetadata(w.metadata, g.metadata)) return `metadata ${show(w.metadata)} against ${show(g.metadata)}`;
+  const wa = w.alsoTargets;
+  const ga = g.alsoTargets;
+  if ((wa === undefined) !== (ga === undefined)) return 'alsoTargets present on one side';
+  if (wa && ga) {
+    if (wa.length !== ga.length) return `alsoTargets ${wa.length} against ${ga.length}`;
+    for (let i = 0; i < wa.length; i++) {
+      if (wa[i]!.targetNodeId !== ga[i]!.targetNodeId || !sameMetadata(wa[i]!.metadata, ga[i]!.metadata)) return `alsoTargets[${i}]`;
+    }
+  }
+  return null;
+}
+
+type RefState = Record<string, unknown>;
+const snapshot = (ref: UnresolvedRef): RefState => ({ ...ref });
+function restore(ref: UnresolvedRef, state: RefState): void {
+  const r = ref as unknown as RefState;
+  for (const k of Object.keys(r)) if (!(k in state)) delete r[k];
+  Object.assign(r, state);
+}
+function sameState(a: RefState, b: RefState): boolean {
+  const ka = Object.keys(a).sort();
+  const kb = Object.keys(b).sort();
+  return ka.join('\0') === kb.join('\0') && ka.every((k) => Object.is(a[k], b[k]) || sameJson(a[k], b[k]));
+}
+
+// ---------------------------------------------------------------------------
+// routed
+// ---------------------------------------------------------------------------
+
+const warned = new Set<string>();
+
+function tally<R>(c: RouteCounts, value: R): R {
+  if (value === null) c.nulls++;
+  else if (value === true) c.trues++;
+  else if (typeof value === 'object') c.results++;
+  return value;
+}
+
+/**
+ * `reference`, answered by the kernel's port of it where the binary has one
+ * (see the file comment). `gate(ref)` false: the reference function's own
+ * first refusal applies, and the answer is `notMine` without a crossing.
+ */
+export function routed<R>(
+  name: string,
+  gate: (ref: UnresolvedRef) => boolean,
+  reference: (ref: UnresolvedRef, context: ResolutionContext) => R,
+  notMine: R,
+): (ref: UnresolvedRef, context: ResolutionContext) => R {
+  return route(name, gate, reference, notMine);
+}
+
+/** `routed` for a function of the reference alone (`isCppConstructorRef(ref)`): the kernel runs it on an empty context. */
+export function routedOnReference<R>(
+  name: string,
+  gate: (ref: UnresolvedRef) => boolean,
+  reference: (ref: UnresolvedRef) => R,
+  notMine: R,
+): (ref: UnresolvedRef) => R {
+  const run = route<R>(name, gate, (ref) => reference(ref), notMine);
+  return (ref) => run(ref, undefined);
+}
+
+function route<R>(
+  name: string,
+  gate: (ref: UnresolvedRef) => boolean,
+  reference: (ref: UnresolvedRef, context: ResolutionContext) => R,
+  notMine: R,
+): (ref: UnresolvedRef, context: ResolutionContext | undefined) => R {
+  const call = reference as (ref: UnresolvedRef, context: ResolutionContext | undefined) => R;
+  const c = countsOf(name);
+  return (ref: UnresolvedRef, context: ResolutionContext | undefined): R => {
+    c.calls++;
+    const mode = scopedMode ?? resolveRouteMode();
+    const id = mode === 'off' ? undefined : kernelResolveIdAfterSwitches(name);
+    const kernel = id === undefined ? null : getKernel();
+    if (id === undefined || kernel === null) {
+      c.reference++;
+      return call(ref, context);
+    }
+    if (!gate(ref)) {
+      c.gated++;
+      if (mode !== 'check') return notMine;
+      const want = call(ref, context);
+      if (!Object.is(want, notMine)) {
+        c.gateViolations++;
+        throw new KernelResolveDifference(name, ref, `the gate kept back a reference the function answers ${show(want)}`);
+      }
+      return want;
+    }
+    if (mode === 'check') return tally(c, checked(name, c, kernel, id, ref, context, call));
+    const got = runKernel(kernel, id, ref, context);
+    if (got.kind === 'answer') {
+      c.answered++;
+      for (const [field, value] of got.writes) (ref as unknown as RefState)[field] = value;
+      return tally(c, got.value as R);
+    }
+    if (got.kind === 'failed') {
+      c.failed++;
+      if (!warned.has(name)) {
+        warned.add(name);
+        logWarn(`native kernel failed in ${name}; the TypeScript reference answers instead`, { error: String(got.error) });
+      }
+    } else {
+      c.deferred++;
+    }
+    return tally(c, call(ref, context));
+  };
+}
+
+/**
+ * Both engines for one call. Each sees the reference as it was before the
+ * call (what the reference function writes to it is put back before the
+ * kernel runs, and compared with what the kernel says it writes); the
+ * reference's answer and writes are the ones that stand. An effect outside
+ * the reference object and the result happens once, the reference's: a port
+ * returns such an effect as data in its record and the wrapper performs it,
+ * so in check mode it is compared, not performed (docs/design/kernel-resolution.md).
+ */
+function checked<R>(
+  name: string,
+  c: RouteCounts,
+  kernel: KernelModule,
+  id: number,
+  ref: UnresolvedRef,
+  context: ResolutionContext | undefined,
+  reference: (ref: UnresolvedRef, context: ResolutionContext | undefined) => R,
+): R {
+  const before = snapshot(ref);
+  const want = reference(ref, context);
+  const after = snapshot(ref);
+  restore(ref, before);
+  let got: KernelAnswer;
+  try {
+    got = runKernel(kernel, id, ref, context);
+  } finally {
+    restore(ref, after);
+  }
+  if (got.kind === 'defer') {
+    c.deferred++;
+    return want;
+  }
+  if (got.kind === 'failed') {
+    c.failed++;
+    throw new KernelResolveDifference(name, ref, `the kernel failed: ${String(got.error)}`);
+  }
+  let why = outcomeDifference(want, got.value, ref);
+  if (why === null) {
+    const written = { ...before };
+    for (const [field, value] of got.writes) written[field] = value;
+    if (!sameState(written, after)) why = `the reference written ${show(after)}, the kernel's ${show(written)}`;
+  }
+  if (why !== null) {
+    c.differences++;
+    throw new KernelResolveDifference(name, ref, why);
+  }
+  c.answered++;
+  return want;
+}

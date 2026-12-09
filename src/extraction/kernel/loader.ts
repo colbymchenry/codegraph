@@ -26,7 +26,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { createRequire } from 'module';
 import { NODE_KINDS, EDGE_KINDS } from '../../types';
-import { KERNEL_ABI_VERSION, REF_LANGUAGE_IDS } from './layout';
+import { KERNEL_ABI_VERSION, REF_LANGUAGE_IDS, RESOLVE_MEMBERS } from './layout';
 
 /** Raw buffer tables for one file — see layout.ts for the byte layout. */
 export interface KernelBuffers {
@@ -60,6 +60,33 @@ export interface KernelContractInfo {
    * for every language.
    */
   preParse?: string[];
+  /**
+   * The language ids whose whole file's CommonJS references
+   * (`commonJsRequireRefs`) the binary writes itself, after its walker's rows,
+   * in `extractFileAsWritten` (never in `extractFile`): for such a file the
+   * route and the parse worker's transport read none beside the tables.
+   * Absent on a binary built before this, for which both read them as before.
+   */
+  commonJsRequires?: string[];
+  /**
+   * The language ids whose methods a file's own macros define
+   * (`appendCppMacroMethods`, cpp-macro-methods.ts) the binary mints itself,
+   * after its walker's rows, in `extractFileAsWritten` when asked (never in
+   * `extractFile`): for such a result the route runs no TypeScript pass.
+   * Absent on a binary built before this, for which it runs as before.
+   */
+  cppMacroMethods?: string[];
+  /**
+   * The resolution functions the binary answers (`resolveRun`), by the
+   * TypeScript reference's name, in the order the binary numbers them; with
+   * the members of `ResolutionContext` in the order its callbacks number them
+   * (`resolveMembers`) and the unported functions its callbacks name
+   * (`resolveHelpers`). Absent on a binary built before resolution, for which
+   * the route (src/resolution/kernel-route.ts) runs every reference itself.
+   */
+  resolve?: string[];
+  resolveMembers?: string[];
+  resolveHelpers?: string[];
 }
 
 export interface KernelGrammarInfo {
@@ -124,9 +151,31 @@ export interface KernelModule {
    * (a re-export's statement read from the text as written where
    * TypeScript's hook says so). The same five buffers as extractFile; a
    * language the binary applies no hook for is an error. Absent on a binary
-   * built before the hooks.
+   * built before the hooks. `parseBudgetBaseMs`: the base the parse budget
+   * is scaled from (resolveParseTimeoutMs); given, the kernel scales it by
+   * the length of the text the hook wrote, as the reference does (C's hook
+   * can change the length), and a `timeout:` names that budget. A binary
+   * built before C's hook ignores it and uses `parseBudgetMs`.
+   * `writeCommonJsRequires`: append the file's CommonJS references
+   * (`commonJsRequireRefs`) after the walker's rows, for a language of
+   * `contractInfo().commonJsRequires`. Written on request only: an older
+   * route calls with four arguments and reads them beside the tables itself,
+   * and an old call shape keeps meaning what it meant.
+   * `mintCppMacroMethods`: append the methods a C++ file's own macros define
+   * (`appendCppMacroMethods`) after the walker's rows, for a language of
+   * `contractInfo().cppMacroMethods`. On request only, for the same reason,
+   * and because the reference runs that pass for a whole C++ file alone,
+   * never for an Objective-C++ file's C++ part.
    */
-  extractFileAsWritten?(filePath: string, content: string, language: string, parseBudgetMs?: number): KernelBuffers;
+  extractFileAsWritten?(
+    filePath: string,
+    content: string,
+    language: string,
+    parseBudgetMs?: number,
+    parseBudgetBaseMs?: number,
+    writeCommonJsRequires?: boolean,
+    mintCppMacroMethods?: boolean
+  ): KernelBuffers;
   /**
    * A whole document: a file of a template format, by its kind (one of
    * `contractInfo().documents`) and the file's language, the tag the result
@@ -184,6 +233,12 @@ export interface KernelModule {
    */
   debugDocument?(op: string, content: string, arg: string): string;
   /**
+   * Test support: an Objective-C++ file read as a document of kind `objcpp`
+   * with each of its reads answered by the next of `reads`, in order (the
+   * merge alone, given its reads' results); throws when it makes more reads.
+   */
+  debugObjcppReads?(filePath: string, content: string, reads: KernelBuffers[]): KernelBuffers;
+  /**
    * Test support: reads `content` as a Svelte document under extractFile's
    * guards and then panics inside them; throws `kernel panic: …`.
    */
@@ -212,6 +267,76 @@ export interface KernelModule {
    * of the text not included), for measuring the hook alone.
    */
   debugPreParseTime?(language: string, filePath: string, text: string, repeat: number): number;
+  /**
+   * Test support: the budget extractFileAsWritten scales from a base for a
+   * text of `contentLength` units, to pin it against resolveParseBudgetMs.
+   */
+  debugScaledParseBudget?(baseMs: number, contentLength: number): number;
+  /**
+   * Test support: the milliseconds one pass of C's hook takes alone (the
+   * least of `repeat` runs), for measuring a pass against its TypeScript
+   * function.
+   */
+  debugPreParseStepTime?(name: string, text: string, arg: string, repeat: number): number;
+  /**
+   * Test support: `[milliseconds, references]` of the kernel's pass over a
+   * whole file's CommonJS references (the first test, the conversion, the
+   * comment stripper and the scan; the least of `repeat` runs), for
+   * measuring it against `commonJsRequireRefs`. `debugPreParseStep` takes
+   * `common_js_require_refs` (the references as JSON, `arg` the language, a
+   * newline and the path) and `includes_require` (the first test).
+   */
+  debugCommonJsRequiresTime?(language: string, text: string, repeat: number): number[];
+  /**
+   * Resolution (src/resolution/kernel-route.ts): hand over the reference the
+   * next runs of a session are for; run a ported function for it, reading the
+   * context through `host`; forget a session. Absent on a binary built before
+   * resolution.
+   */
+  /** A new session or view id, unique in the process. */
+  resolveNewId?(): number;
+  resolveBegin?(
+    session: number,
+    fromNodeId: string,
+    referenceName: string,
+    referenceKind: string,
+    line: number,
+    column: number,
+    filePath: string,
+    language: string,
+    candidates?: string[],
+    rowId?: number,
+    nameTail?: string
+  ): number;
+  resolveRun?(
+    session: number,
+    serial: number,
+    keeps: boolean,
+    view: number,
+    textView: number,
+    epoch: number,
+    generation: number,
+    presence: number,
+    id: number,
+    host: (code: number, a: string | null, b: string | null, c: string | null) => unknown
+  ): Buffer;
+  resolveEndSession?(session: number): void;
+  /** Move a session to an epoch and generation now, freeing what they end. */
+  resolveSessionEpoch?(session: number, epoch: number, generation: number): void;
+  /** Test support: the bytes of the answers the calling thread's sessions keep. */
+  debugResolveKeptBytes?(): number;
+  /** Test support: how many answers a session keeps, `[epoch-long, generation-long]`. */
+  debugResolveSession?(session: number): number[];
+  /** Test support: a ported function on a context given as data (JSON), no callback. */
+  debugResolveRunOnData?(id: number, reference: string, context: string): Buffer;
+  /** Test support: members of a context called by name through the callbacks, the answers as JSON. */
+  debugResolveMembers?(
+    presence: number,
+    calls: string,
+    host: (code: number, a: string | null, b: string | null, c: string | null) => unknown
+  ): string;
+  /** Test support: one helper of a ported function alone, as JSON. */
+  debugResolveStep?(name: string, text: string, arg: string): string;
 }
 
 const debugEnabled = () => process.env.CODEGRAPH_KERNEL_DEBUG === '1';
@@ -225,6 +350,14 @@ let kernelLanguages: ReadonlySet<string> = new Set();
 let kernelDocuments: ReadonlySet<string> = new Set();
 /** Languages whose preParse hook the loaded binary applies itself. Empty when no kernel or none. */
 let kernelPreParse: ReadonlySet<string> = new Set();
+/** Languages whose whole file's CommonJS references the loaded binary writes itself. Empty when no kernel or none. */
+let kernelCommonJs: ReadonlySet<string> = new Set();
+/** Languages whose macro-defined methods the loaded binary mints itself. Empty when no kernel or none. */
+let kernelMacroMethods: ReadonlySet<string> = new Set();
+/** The resolution functions the loaded binary answers, by name, to the id `resolveRun` takes. */
+let kernelResolve: ReadonlyMap<string, number> = new Map();
+/** The unported functions the loaded binary's callbacks name, in their order. */
+let kernelResolveHelpers: readonly string[] = [];
 /** undefined = not attempted yet; null = attempted and unavailable. */
 let cached: KernelModule | null | undefined;
 
@@ -294,9 +427,30 @@ export function getKernel(): KernelModule | null {
       kernelPreParse = new Set(
         Array.isArray(info.preParse) && typeof mod.extractFileAsWritten === 'function' ? info.preParse : []
       );
+      // Written only by extractFileAsWritten, so only for a language whose hook it applies.
+      kernelCommonJs = new Set(
+        Array.isArray(info.commonJsRequires) ? info.commonJsRequires.filter((l) => kernelPreParse.has(l)) : []
+      );
+      // Minted only by extractFileAsWritten too.
+      kernelMacroMethods = new Set(
+        Array.isArray(info.cppMacroMethods) ? info.cppMacroMethods.filter((l) => kernelPreParse.has(l)) : []
+      );
+      // Resolution: only a binary whose context members are numbered as the
+      // route numbers them, and that has the three exports.
+      const membersAgree =
+        Array.isArray(info.resolveMembers) &&
+        info.resolveMembers.length === RESOLVE_MEMBERS.length &&
+        info.resolveMembers.every((m, i) => m === RESOLVE_MEMBERS[i]);
+      kernelResolve = new Map(
+        Array.isArray(info.resolve) && membersAgree && typeof mod.resolveBegin === 'function' && typeof mod.resolveRun === 'function' &&
+          typeof mod.resolveNewId === 'function'
+          ? info.resolve.map((name, id) => [name, id] as const)
+          : []
+      );
+      kernelResolveHelpers = kernelResolve.size > 0 && Array.isArray(info.resolveHelpers) ? info.resolveHelpers : [];
       debug(
         `loaded ${candidate} (languages: ${[...kernelLanguages].join(', ')}; documents: ${[...kernelDocuments].join(', ') || 'none'}; ` +
-          `preParse: ${[...kernelPreParse].join(', ') || 'none'})`
+          `preParse: ${[...kernelPreParse].join(', ') || 'none'}; commonJsRequires: ${[...kernelCommonJs].join(', ') || 'none'})`
       );
       cached = mod;
       break;
@@ -336,10 +490,60 @@ export function kernelAppliesPreParse(language: string): boolean {
   return getKernel() !== null && kernelPreParse.has(language);
 }
 
+/**
+ * True when the kill switch is off, a verified binary is loaded, and its
+ * `extractFileAsWritten` writes the whole file's CommonJS references for
+ * `language` itself (`contractInfo().commonJsRequires`), so a file the route
+ * hands it as written needs none read beside the tables.
+ */
+export function kernelWritesCommonJsRequires(language: string): boolean {
+  if (process.env.CODEGRAPH_KERNEL === '0') return false;
+  return getKernel() !== null && kernelCommonJs.has(language);
+}
+
+/**
+ * True when the kill switch is off, a verified binary is loaded, and its
+ * `extractFileAsWritten` mints the methods a file's own macros define for
+ * `language` itself (`contractInfo().cppMacroMethods`), when asked.
+ */
+export function kernelMintsCppMacroMethods(language: string): boolean {
+  if (process.env.CODEGRAPH_KERNEL === '0') return false;
+  return getKernel() !== null && kernelMacroMethods.has(language);
+}
+
+/**
+ * The id `resolveRun` takes for the resolution function `name`, when the kill
+ * switch is off and a verified binary answers it; undefined otherwise.
+ * (`CODEGRAPH_KERNEL_RESOLVE` is the route's own switch, read there.)
+ */
+export function kernelResolveId(name: string): number | undefined {
+  if (process.env.CODEGRAPH_KERNEL === '0') return undefined;
+  if (getKernel() === null) return undefined;
+  return kernelResolve.get(name);
+}
+
+/**
+ * `kernelResolveId` for a caller that has read the kill switch itself (the
+ * route reads it once per call: an environment read costs about 165 ns).
+ */
+export function kernelResolveIdAfterSwitches(name: string): number | undefined {
+  if (getKernel() === null) return undefined;
+  return kernelResolve.get(name);
+}
+
+/** The unported functions the loaded binary's resolution callbacks name, in their order. */
+export function kernelResolveHelperNames(): readonly string[] {
+  return getKernel() === null ? [] : kernelResolveHelpers;
+}
+
 /** Test hook: forget the loaded module so a changed env is re-evaluated. */
 export function resetKernelForTests(): void {
   cached = undefined;
+  kernelResolve = new Map();
+  kernelResolveHelpers = [];
   kernelLanguages = new Set();
   kernelDocuments = new Set();
   kernelPreParse = new Set();
+  kernelCommonJs = new Set();
+  kernelMacroMethods = new Set();
 }

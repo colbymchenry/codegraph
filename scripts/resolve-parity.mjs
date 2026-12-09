@@ -1,0 +1,121 @@
+#!/usr/bin/env node
+// Check mode over real projects: index each one with CODEGRAPH_KERNEL_RESOLVE=check,
+// so every call of every resolution function the native kernel answers is
+// answered by both engines and compared field by field (src/resolution/kernel-route.ts),
+// and print per function: the calls, those the gate kept in TypeScript, those the
+// kernel answered, those it deferred to the reference, and the differences.
+// Check mode also runs the reference on every reference the gate kept back and
+// requires "not mine": the gate never keeps back a reference the function
+// would have answered ("gate violations", which must be 0).
+//
+//   node scripts/resolve-parity.mjs [--dist <dist>] [--pool] [--keep] <project> [project…]
+//
+// A project is copied (without .codegraph, node_modules, .git) and indexed in a
+// process of its own with the build in <dist> (default: this checkout's dist/).
+// Resolution runs on one thread unless --pool (then the resolver workers count
+// too: each thread appends its counts to the same file). Exits 1 on any
+// difference, gate violation or kernel failure, or when an index fails.
+// See docs/design/kernel-resolution.md.
+import { spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const args = process.argv.slice(2);
+let dist = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist');
+let pool = false;
+let keep = false;
+const projects = [];
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === '--dist') dist = resolve(args[++i]);
+  else if (args[i] === '--pool') pool = true;
+  else if (args[i] === '--keep') keep = true;
+  else projects.push(resolve(args[i]));
+}
+if (projects.length === 0) {
+  console.error('usage: resolve-parity.mjs [--dist <dist>] [--pool] [--keep] <project> [project…]');
+  process.exit(2);
+}
+const cli = join(dist, 'bin', 'codegraph.js');
+if (!existsSync(cli)) {
+  console.error(`no build at ${dist} (npm run build)`);
+  process.exit(2);
+}
+
+const FIELDS = ['calls', 'gated', 'answered', 'deferred', 'reference', 'failed', 'differences', 'gateViolations', 'results', 'nulls', 'trues'];
+const SKIP = new Set(['.codegraph', 'node_modules', '.git']);
+let bad = false;
+const all = {};
+
+for (const project of projects) {
+  const work = mkdtempSync(join(tmpdir(), 'cg-resolve-parity-'));
+  const copy = join(work, basename(project));
+  const stats = join(work, 'counts.jsonl');
+  try {
+    cpSync(project, copy, { recursive: true, filter: (src) => !SKIP.has(basename(src)) });
+    const t0 = Date.now();
+    const run = spawnSync(process.execPath, [cli, 'init', '-y', copy], {
+      cwd: copy,
+      encoding: 'utf8',
+      maxBuffer: 1 << 28,
+      env: {
+        ...process.env,
+        CODEGRAPH_KERNEL_RESOLVE: 'check',
+        CODEGRAPH_KERNEL_RESOLVE_STATS: stats,
+        CODEGRAPH_NO_DAEMON: '1',
+        CODEGRAPH_TELEMETRY: '0',
+        DO_NOT_TRACK: '1',
+        CODEGRAPH_NO_UPDATE_CHECK: '1',
+        ...(pool ? {} : { CODEGRAPH_NO_PARALLEL_RESOLVE: '1' }),
+      },
+    });
+    const ms = Date.now() - t0;
+    if (run.status !== 0) {
+      bad = true;
+      console.log(`${project}: the index failed (exit ${run.status})\n${(run.stderr || '').split('\n').slice(-20).join('\n')}`);
+    }
+    const counts = {};
+    let threads = 0;
+    if (existsSync(stats)) {
+      for (const line of readFileSync(stats, 'utf8').split('\n')) {
+        if (!line.trim()) continue;
+        threads++;
+        for (const [fn, c] of Object.entries(JSON.parse(line).counts)) {
+          counts[fn] ??= Object.fromEntries(FIELDS.map((f) => [f, 0]));
+          all[fn] ??= Object.fromEntries(FIELDS.map((f) => [f, 0]));
+          for (const f of FIELDS) {
+            counts[fn][f] += c[f] ?? 0;
+            all[fn][f] += c[f] ?? 0;
+          }
+        }
+      }
+    }
+    const differences = (run.stderr || '').match(/kernel resolve check: .*/g) ?? [];
+    console.log(`\n${project} (${(ms / 1000).toFixed(1)} s, ${threads} thread(s) counted${pool ? ', pool allowed' : ''})`);
+    print(counts);
+    for (const d of differences.slice(0, 5)) console.log(`  ${d}`);
+    for (const c of Object.values(counts)) if (c.differences || c.gateViolations || c.failed) bad = true;
+    if (differences.length) bad = true;
+  } finally {
+    if (!keep) rmSync(work, { recursive: true, force: true });
+    else console.log(`  kept ${work}`);
+  }
+}
+if (projects.length > 1) {
+  console.log('\nall projects');
+  print(all);
+}
+console.log(bad ? '\nRESOLVE PARITY: DIFFERENCES' : '\nRESOLVE PARITY: no difference');
+process.exit(bad ? 1 : 0);
+
+function print(counts) {
+  const names = Object.keys(counts).sort();
+  if (names.length === 0) {
+    console.log('  (no routed call)');
+    return;
+  }
+  const w = Math.max(...names.map((n) => n.length));
+  console.log(`  ${'function'.padEnd(w)}  ${FIELDS.map((f) => f.padStart(15)).join('')}`);
+  for (const n of names) console.log(`  ${n.padEnd(w)}  ${FIELDS.map((f) => String(counts[n][f]).padStart(15)).join('')}`);
+}

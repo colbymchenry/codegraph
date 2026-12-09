@@ -24,7 +24,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { extractFromSource } from '../src/extraction';
 import { initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
-import { tryKernelExtract, resetKernelForTests } from '../src/extraction/kernel';
+import { tryKernelExtract, resetKernelForTests, getKernel } from '../src/extraction/kernel';
+import { cExtractor, cppExtractor } from '../src/extraction/languages/c-cpp';
 import type { ExtractionResult, Language } from '../src/types';
 
 const KERNEL_PATH = path.join(
@@ -196,6 +197,90 @@ describe.skipIf(!kernelBuilt)('kernel and wasm extraction agree on files of some
     // The first specifier among a parent's children decides for all of them.
     expect(['unmarked', 'hidden', 'open', 'bare', 'shown', 'thing0', `thing${N - 1}`, 'method0', `method${N - 1}`].map(visibility))
       .toEqual(['private', 'private', 'private', undefined, 'public', undefined, undefined, 'public', 'public']);
+  });
+
+  it('C++: the pre-parse rewrite of runs of macro calls, the same text from both, each in the time its size asks for', () => {
+    // A `)` before a macro starts a run of the macros after it, and a declarator's name one of
+    // its own. Both rewrites read each run to its end again from every macro in it, which on
+    // these took minutes. A macro inside one's arguments (`GUARD_`) still starts a run of its
+    // own, and a run that ends where a declarator may end (`RUNMAC`) is blanked whole.
+    const MB = 1024 * 1024;
+    const part = (unit: (i: number) => string, head: string, tail: string): string => {
+      const parts = [head];
+      for (let i = 0, n = head.length; n < 0.35 * MB; i++) {
+        parts.push(unit(i));
+        n += parts[parts.length - 1]!.length;
+      }
+      return parts.join('') + tail;
+    };
+    const guard = (i: number, other: string) => (i % 500 === 7 ? `ENTRY(void g${i}() GUARD_${i};)` : other);
+    const count = (text: string, pattern: RegExp) => text.match(pattern)?.length ?? 0;
+    const source = [
+      part((i) => `${guard(i, `ACCESSOR(Klass${i % 100}, field${i}, int)`)}\n`, 'namespace a {\n', '}\n'),
+      part((i) => `${guard(i, `ACCESSOR(Klass${i % 100}, other${i}, int)`)}\r\n`, 'namespace b {\r\n', '}\r\n'),
+      part((i) => `  ${guard(i, `DECLARE_FIELD(int, member${i})`)}\n`, 'class Big {\n public:\n', '};\n'),
+      part((i) => `  ${guard(i, `ROW(${i}, "name${i}")`)}\n`, 'TABLE(\n', ');\n'),
+      part((i) => `XENT(${i}) `, 'LIST(', ');\n'),
+      part((i) => `  RUNMAC(${i})\n`, 'void f()\n', '{}\n'),
+      part((i) => (i % 500 === 7 ? `FOO_A(int y${i} GUARD_${i})\n` : `FIELD_${i % 100} GUARDED_BY(mu${i})\n`), 'int x\n', '+ 1;\n'),
+    ].join('');
+
+    let started = Date.now();
+    const viaKernel = getKernel()!.debugPreParse!('cpp', 'src/big.cpp', source) ?? source;
+    expect(Date.now() - started, 'kernel time').toBeLessThan(ALLOWED_MS);
+    started = Date.now();
+    const viaTypeScript = cppExtractor.preParse!(source, 'src/big.cpp');
+    expect(Date.now() - started, 'TypeScript time').toBeLessThan(ALLOWED_MS);
+
+    expect(viaKernel === viaTypeScript, 'the same text').toBe(true);
+    expect(viaTypeScript).toHaveLength(source.length);
+    expect(count(source, /GUARD_\d+/g)).toBeGreaterThan(20);
+    expect(count(viaTypeScript, /GUARD_\d+|RUNMAC/g)).toBe(0);
+    for (const kept of [/GUARDED_BY/g, /XENT/g]) expect(count(viaTypeScript, kept), kept.source).toBe(count(source, kept));
+  });
+
+  it('C and C++: the pre-parse rewrite of lines of lone macros, the same text from both, each in the time its size asks for', () => {
+    // From each line C++'s rewrite read every line after it (the macros that might open a
+    // declaration), and C's and C++'s lone-macro rewrite looked back over every macro it had
+    // blanked, read on to where a comment opened below closed from every macro, and read a
+    // long line of comment marks above a macro once for each mark: ten seconds at a tenth of a
+    // megabyte, minutes at a megabyte.
+    const MB = 1024 * 1024;
+    const part = (unit: (i: number) => string, head: string, tail: string): string => {
+      const parts = [head];
+      for (let i = 0, n = head.length; n < 0.35 * MB; i++) {
+        parts.push(unit(i));
+        n += parts[parts.length - 1]!.length;
+      }
+      return parts.join('') + tail;
+    };
+    const count = (text: string, pattern: RegExp) => text.match(pattern)?.length ?? 0;
+    const source = [
+      part((i) => (i % 500 === 7 ? `FOO_X${i} v${i};\n` : i % 3 === 0 ? `PLAIN_${i}\r\n` : `PLAIN_${i}\n`), 'int x;\n', ''),
+      part((i) => `  PLAIN_${i}\n`, 'class Big {\n public:\n', '};\n'),
+      part((i) => (i % 500 === 7 ? `int y${i} =\n` : `PLAIN_${i}\n`), 'int q;\n', 'int r;\n'),
+      part((i) => `PLAIN_${i}\n/* note ${i}\n`, 'int p;\n', '*/\nint z;\n'),
+      part((i) => `AAA(${i}) BBB(x, y)\n`, 'int w;\n', ''),
+      part((i) => `AAA(${i}) `, 'int u;\n', ';\n'),
+      `int t; ${'a /* '.repeat(0.35 * MB / 5)}b\nFOO_BAR\nint s;\n`,
+    ].join('');
+    expect(count(source, /PLAIN_/g)).toBeGreaterThan(100_000);
+    for (const [language, file, extractor] of [['cpp', 'src/big.cpp', cppExtractor], ['c', 'src/big.c', cExtractor]] as const) {
+      let started = Date.now();
+      const viaKernel = getKernel()!.debugPreParse!(language, file, source) ?? source;
+      expect(Date.now() - started, `${file}: kernel time`).toBeLessThan(ALLOWED_MS);
+      started = Date.now();
+      const viaTypeScript = extractor.preParse!(source, file);
+      expect(Date.now() - started, `${file}: TypeScript time`).toBeLessThan(ALLOWED_MS);
+
+      expect(viaKernel === viaTypeScript, `${file}: the same text`).toBe(true);
+      expect(viaTypeScript, file).toHaveLength(source.length);
+      // Every lone macro blanked but those under a line that goes on (`int y… =`, and in C the
+      // class's `public:`), every declaration kept.
+      expect(count(viaTypeScript, /PLAIN_/g), file).toBeLessThanOrEqual(count(source, /^int y\d+ =$/gm) + 1);
+      expect(count(viaTypeScript, /FOO_X\d+/g), file).toBe(count(source, /FOO_X\d+/g));
+      expect(count(viaTypeScript, /FOO_BAR/g), file).toBe(0);
+    }
   });
 
   it('JavaScript: stores exported where they are declared, by a later statement, or not at all', () => {
