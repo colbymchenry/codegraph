@@ -233,6 +233,15 @@ describe.skipIf(!kernelBuilt)('kernel Objective-C extraction parity', () => {
       calls.push(language);
       return extractFile(filePath, content, language, budget, asWritten);
     }) as typeof kernel.extractFile;
+    // A C++ part reaches the kernel as written where the binary applies C++'s
+    // pre-parse hook itself (kernel-preparse-parity.test.ts): counted the same.
+    const extractFileAsWritten = kernel!.extractFileAsWritten;
+    if (extractFileAsWritten) {
+      kernel!.extractFileAsWritten = ((filePath: string, content: string, language: string, ...rest: [number?, number?]) => {
+        calls.push(language);
+        return extractFileAsWritten.call(kernel, filePath, content, language, ...rest);
+      }) as typeof kernel.extractFileAsWritten;
+    }
     try {
       // The split file: its C++ part, its Objective-C part, and its message
       // sends read alone. The plain file (no C++): read whole, once.
@@ -255,6 +264,7 @@ describe.skipIf(!kernelBuilt)('kernel Objective-C extraction parity', () => {
       }
     } finally {
       kernel!.extractFile = extractFile;
+      kernel!.extractFileAsWritten = extractFileAsWritten;
     }
   });
 

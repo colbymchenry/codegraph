@@ -402,6 +402,7 @@ pub fn extract_file_as_written(
         "c" => ccpp::extract(&file_path, text, "c"),
         // `readAsWritten`: the tree of the text the hook wrote, every text read from the file's own.
         "javascript" | "jsx" => tsjs::extract_as_written(&file_path, text, &content, &language),
+        "cpp" => ccpp::extract(&file_path, text, "cpp"),
         _ => tsjs::extract_with(&file_path, text, &language, written),
     })
     .map_err(Error::from_reason)?;
@@ -473,6 +474,10 @@ pub fn debug_pre_parse_time(language: String, file_path: String, text: String, r
 /// pass against its TypeScript function.
 #[napi]
 pub fn debug_pre_parse_step_time(name: String, text: String, arg: String, repeat: u32) -> Result<f64> {
+    // C++'s own passes by C++'s, the rest (C's, and what C++ shares with C) by C's.
+    if preparse::cpp::STEPS.contains(&name.as_str()) {
+        return panic_guard::catch(|| preparse::cpp::time_step(&name, &text, &arg, repeat)).map_err(Error::from_reason);
+    }
     panic_guard::catch(|| preparse::c::time_step(&name, &text, &arg, repeat)).map_err(Error::from_reason)
 }
 

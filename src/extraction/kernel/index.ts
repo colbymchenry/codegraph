@@ -69,6 +69,11 @@
  * C's hook (`c`, listed too) can change the text's length: the kernel scales
  * the parse budget from the base this route passes by the length of the text
  * it wrote, as the reference does, and a timeout names that budget.
+ * C++'s hook (`cpp`, listed too, the Metal and CUDA dialects by the path) can
+ * change it the same way. An Objective-C++ file's C++ part, read one by one
+ * through extractWithGrammar, is a `cpp` text like any other: handed over as
+ * written, with the `.mm` file's path, which the hook reads as the reference
+ * does.
  */
 
 import * as path from 'path';
@@ -144,8 +149,8 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // (docs/design/kernel-error-trees.md). C reads every such file; C++ every
   // all-ASCII one (its scanner asks the platform about characters), so only
   // a C++ file with a parse error and a character outside ASCII defers.
-  // C's preParse is applied by the kernel itself (2026-12-08,
-  // docs/design/kernel-preparse.md); C++'s rides the hoist.
+  // C's preParse and C++'s are applied by the kernel itself (2026-12-08,
+  // docs/design/kernel-preparse.md).
   'c',
   'cpp',
   // R7b (2026-07-20): parity swept 0-diff on ripgrep/tokio/rust-analyzer
@@ -572,8 +577,9 @@ const POST_PASSES: Partial<Record<Language, KernelPostPass>> = {
 
 /**
  * The preParse hoist (checklist §arch-1): a language with a `preParse` hook
- * that the loaded binary does not apply itself (cpp macro blanking, metal
- * #1121, cuda #1172, and every hook of a binary built before the hooks) has
+ * that the loaded binary does not apply itself (every hook of a binary built
+ * before the hooks; for one that lists `cpp`, the C++ macro blanking with its
+ * metal #1121 and cuda #1172 dialects is the kernel's) has
  * it applied HERE, before the kernel call, so both arms parse identical bytes.
  * The wasm fallback path is untouched — TreeSitterExtractor applies the same
  * hook itself on the RAW source it receives, so a kernel error/defer still

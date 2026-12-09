@@ -37,6 +37,11 @@
  *      composition gives it, and the text itself) against the reference's,
  *      the two faults that change the text's length, the text the hook
  *      cannot hold, bytes against units, the mask memo, the parse budget.
+ *   3d. C++: `preParseCppSource` and each of its functions alone (with the
+ *      memo the composition gives a span pass, and the mask it keeps), the
+ *      Metal and CUDA dialects by path and by content, the line shift that
+ *      changes the length, the text the hook cannot hold, the CRLF fault,
+ *      the scanners, the path's lowercasing, the parse budget.
  *   4. The hoisted call (`extractFile` given the TypeScript hook's output)
  *      against the kernel-applied call, on every fixture and text above.
  *   5. Pascal: `preParsePascal` and each of its functions alone (the reference
@@ -95,6 +100,7 @@ import { joinSwiftCompositionContinuations } from '../src/extraction/languages/s
 import { ensureTrailingNewline } from '../src/extraction/languages/vbnet';
 import { resolveParseBudgetMs } from '../src/extraction/parse-budget';
 import { cPreParseReference, referenceStep, compositionInputs, C_COMPOSITION } from './c-preparse-reference';
+import { cppPreParseReference, cppCompositionInputs, cppReferenceStep, CPP_COMPOSITION, CPP_SPAN_STEPS } from './cpp-preparse-reference';
 import { renameReservedJsxNames } from '../src/extraction/languages/jsx-reserved-names';
 import { commonJsRequireRefs } from '../src/extraction/commonjs-requires';
 import { pushAll } from '../src/utils';
@@ -338,13 +344,14 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
     const COBOL_TEXT = 'IDENTIFICATION DIVISION.\nPROGRAM-ID. A.\nPROCEDURE DIVISION.\nMAIN-PARA.\n    CALL "B"\n    STOP RUN.\n';
     const C_TEXT = 'static int __init f(void) { return g(); }\nvoid h(int a UNUSED) { va_arg (ap, const char *); }\n';
     const JS_TEXT = 'export const banner = <div class="b" for="x">{f()}</div>;\nexport function g() { return <this.props.as default />; }\n';
+    const CPP_TEXT = 'class FOO_API Widget : public Base {\n  void Wait() LOCKS_EXCLUDED(mu_) { run(); }\n};\n';
 
     it('the contract lists the languages whose hook the kernel applies', () => {
       const info = getKernel()!.contractInfo();
-      expect(info.preParse).toEqual(['csharp', 'typescript', 'tsx', 'kotlin', 'pascal', 'php', 'swift', 'vbnet', 'cobol', 'c', 'javascript', 'jsx']);
-      for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'pascal', 'php', 'swift', 'vbnet', 'cobol', 'c', 'javascript', 'jsx']) expect(kernelAppliesPreParse(language), language).toBe(true);
-      // ArkTS (TypeScript's hook, under its own id), C++ (a hook not ported) and a language with none.
-      for (const language of ['arkts', 'cpp', 'java']) {
+      expect(info.preParse).toEqual(['csharp', 'typescript', 'tsx', 'kotlin', 'pascal', 'php', 'swift', 'vbnet', 'cobol', 'c', 'javascript', 'jsx', 'cpp']);
+      for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'pascal', 'php', 'swift', 'vbnet', 'cobol', 'c', 'javascript', 'jsx', 'cpp']) expect(kernelAppliesPreParse(language), language).toBe(true);
+      // ArkTS (TypeScript's hook, under its own id) and a language with none.
+      for (const language of ['arkts', 'java']) {
         expect(kernelAppliesPreParse(language), language).toBe(false);
       }
     });
@@ -362,6 +369,7 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
         ['c', 'src/a.c', C_TEXT],
         ['javascript', 'src/a.js', JS_TEXT],
         ['jsx', 'src/a.jsx', JS_TEXT],
+        ['cpp', 'src/a.cpp', CPP_TEXT],
       ] as const) {
         expect(hook(language, filePath, text), `${language}: the hook changes the text`).not.toBe(text);
         const direct = kernelCalls(() => tryKernelExtract(filePath, text, language));
@@ -376,7 +384,6 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
 
     it('a language not in the list is hoisted: the route hands extractFile the TypeScript hook\'s output', () => {
       for (const [language, filePath, text] of [
-        ['cpp', 'src/torture.cpp', fixture('torture.cpp')],
         ['arkts', 'src/a.ets', 'export interface Effect<out A, in E> { run(e: E): A; }\n'],
       ] as const) {
         const pre = hook(language, filePath, text);
@@ -390,7 +397,7 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
     it('a binary whose contract has no list hoists every language, and restores re-exports on the decoded path', () => {
       const barrel = 'export type * from "./types.js";\nexport { a } from "./a.js";\n';
       withOlderContract(() => {
-        for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'php', 'swift', 'vbnet', 'cobol', 'c', 'javascript', 'jsx']) expect(kernelAppliesPreParse(language), language).toBe(false);
+        for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'php', 'swift', 'vbnet', 'cobol', 'c', 'javascript', 'jsx', 'cpp']) expect(kernelAppliesPreParse(language), language).toBe(false);
         for (const [language, filePath, text] of [
           ['typescript', 'src/a.ts', TS_TEXT],
           ['csharp', 'src/A.cs', CS_TEXT],
@@ -401,6 +408,7 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
           ['cobol', 'src/a.cob', COBOL_TEXT],
           ['c', 'src/a.c', C_TEXT],
           ['javascript', 'src/plain.js', 'export function g() { return <div class="b">{f()}</div>; }\n'],
+          ['cpp', 'src/a.cpp', CPP_TEXT],
         ] as const) {
           const direct = kernelCalls(() => tryKernelExtract(filePath, text, language));
           expect(direct.calls, language).toEqual([{ fn: 'extractFile', language, content: hook(language, filePath, text) }]);
@@ -424,7 +432,7 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
       for (const langs of [undefined, 'all']) {
         process.env.CODEGRAPH_KERNEL = '0';
         if (langs) process.env.CODEGRAPH_KERNEL_LANGS = langs;
-        for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'php', 'swift', 'vbnet', 'cobol', 'c', 'javascript', 'jsx'] as const) {
+        for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'php', 'swift', 'vbnet', 'cobol', 'c', 'javascript', 'jsx', 'cpp'] as const) {
           expect(kernelAppliesPreParse(language), language).toBe(false);
           const direct = kernelCalls(() => tryKernelExtract('src/a.ts', TS_TEXT, language));
           expect(direct.value).toBeNull();
@@ -528,11 +536,17 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
       withOlderContract(check);
     });
 
-    it('a part read one by one (the Objective-C++ extractor\'s extractWithGrammar) is hoisted as before', () => {
+    it('a part read one by one (the Objective-C++ extractor\'s extractWithGrammar): hoisted, or applied in the kernel for C++, read as before', () => {
       const text = fixture('torture-objcpp.mm');
       const routed = kernelCalls(() => extractFromSource('src/torture-objcpp.mm', text, 'objc'));
       expect(routed.calls.length).toBeGreaterThan(0);
-      expect(routed.calls.every((c) => c.fn === 'extractFile'), 'no part of a .mm is a listed language').toBe(true);
+      // Its C++ part is a listed language (the route decides by language and the .mm is no document
+      // yet): handed over as written, the kernel applies the C++ hook with the .mm's path, as the
+      // reference does. Its Objective-C parts are hoisted.
+      for (const c of routed.calls) {
+        expect(c.fn, `${c.language}: the call`).toBe(c.language === 'cpp' ? 'extractFileAsWritten' : 'extractFile');
+      }
+      expect(routed.calls.some((c) => c.language === 'cpp'), 'a C++ part').toBe(true);
       for (const c of routed.calls) expect(c.language === 'cpp' || c.language === 'objc', c.language).toBe(true);
       expectSame('objcpp', routed.value, reference('src/torture-objcpp.mm', text, 'objc'));
     });
@@ -558,7 +572,7 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
 
     it('a language the kernel has no hook for is refused by extractFileAsWritten, not guessed', () => {
       const kernel = getKernel() as KernelModule;
-      for (const language of ['cpp', 'java']) {
+      for (const language of ['java']) {
         expect(() => kernel.extractFileAsWritten!('src/a.x', 'let a = 1;\n', language, BUDGET_MS), language).toThrow(/applies no pre-parse hook/);
         expect(() => kernel.debugPreParse!(language, 'src/a.x', 'let a = 1;\n'), language).toThrow(/applies no pre-parse hook/);
       }
@@ -1265,6 +1279,236 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
     });
   });
 
+  // --- 3d. C++ ----------------------------------------------------------------------------
+
+  describe('3d. C++', () => {
+    const PAIR = '\u{1F600}';
+    /** One shape each: every function of the composition, its patterns' edges, and the reference's faults. */
+    const SHAPES: Array<[string, string, string]> = [
+      ['raw strings', 'src/a.cpp', 'const char *s = R"x(class FOO_API A {};)x";\nauto t = u8R"(UMETA(x))" LR"--(y)--";\nclass FOO_API B {};\nconst char *u = R"(unterminated\nclass BAR_API C {};\n'],
+      ['enum and access macros', 'src/a.cpp', 'typedef NS_ENUM(NSInteger, Kind) {\n  A\n};\nclass X {\n JSON_PRIVATE_UNLESS_TESTED:\n  int a;\n Q_SIGNALS:\n  void s();\n  Q_SLOTS : // c\n  X_PROTECTED:  x\n  AB_PUBLIC  :\r\n  Q_SIGNALSX:\n  A_B::c;\n  A_PUBLIC: \n};\n'],
+      ['mid-statement conditionals', 'src/a.cpp', 'basic_json() noexcept\n#ifdef JSON_NO_THREAD_LOCAL\n  : m_okay(false)\n#else\n  : m_okay(true)\n#endif\n{}\ntemplate <typename T>\n#if defined(JSON_HAS_CPP_14)\nconstexpr\n#endif\nauto get();\nRAPIDJSON_DIAG_OFF(padded)\n#if A\nx;\n#endif\nf(a,\n#if A \\\n && B\n b,\n#elif C\n c,\n#endif\n d);\nint a = 1; // done\n#ifdef X\n e;\n#else\n f;\n#endif\n'],
+      ['COM interfaces', 'src/a.h', 'interface IFoo : public IUnknown { virtual void f(); };\ninterface IBar { void g(); };\ninterface IBaz { virtual void h(); interface INested : IUnknown { }; };\n// interface ICommented : IUnknown {\nconst char *s = "interface IString : IUnknown {";\n'],
+      ['an alias of interface', 'src/a.h', '#define interface struct\ninterface IPlain { void f(); };\n'],
+      ['export macros', 'src/a.h', 'class PROTOBUF_EXPORT Any final : public Message {};\nclass ABSL_ATTRIBUTE_WARN_UNUSED\nPROTOBUF_DECLSPEC_EMPTY_BASES RepeatedField final {};\nstruct ALIGN_AS(64U) HandleImpl : public ClockHandle {};\nclass FOO_API BAR {};\nclass FOO_API final : Base {};\nclass FOO_API Bar<T, U> {};\nclass FOO_API Baz<a < b> {};\nclass X_Y Z :: W {};\nclass FOO (((x))) Qux {};\nsubclass FOO Bar {};\n'],
+      ['inline and API macros', 'src/a.h', 'FORCEINLINE FString GetName();\nFORCEINLINE_DEBUGGABLE int f();\nx = FORCEINLINE ? a : b;\n_FORCE_INLINE_ int z;\nWINAPIV g();\nENGINE_API virtual void Tick();\nint v = SOME_API;\nA_APIx int y;\nFOO_EXPORT_API int w;\n'],
+      ['inline annotations', 'src/a.h', 'enum E { A UMETA(DisplayName="a)"), B UMETA(Hidden) };\nvoid f(UPARAM(ref) int& x);\nusing F UE_DEPRECATED(5.5, "x") = T;\nxUMETA(x) y;\nUMETA (open\n'],
+      ['pointer annotations', 'src/a.pb.h', 'const Descriptor* PROTOBUF_NONNULL descriptor();\nAny* PROTOBUF_RESTRICT PROTOBUF_NONNULL other;\nconst FieldDescriptor* PROTOBUF_NULLABLE* PROTOBUF_NONNULL field;\nx = a * MAX_LEN + 1;\nf(flags & FOO_BIT) && ok;\nsizeof(int) * CHAR_BIT * 3;\ny = abc1 * A_B c;\nz = 1.5e3 * A_B c;\nFoo* A_B and c;\nFoo* A_B C_D and;\nFoo& A_B *c;\n'],
+      ['trailing attributes', 'src/a.h', 'void Wait() LOCKS_EXCLUDED(mu_) {}\nconst T& unknown_fields() const\n ABSL_ATTRIBUTE_LIFETIME_BOUND {}\n~Any() PROTOBUF_FINAL;\nif (x) FOO;\nint x = (int) MAX_VALUE;\nvoid f() && FOO {}\nvoid g()\n\n FOO {}\nbool operator==(const A&) const FOO_X;\nauto operator()() FOO_X {}\noperator bool() FOO_X;\nFMT_PRAGMA(x) TEST(a, b) {}\nvoid h() FOO_X(a(b(c))) BAR_Y = 0;\n'],
+      ['declarator attributes', 'src/a.h', 'port::CondVar cv GUARDED_BY(mu);\nFoo DEFAULT_OPTIONS;\nconst Foo kMAX_SIZE;\ntypedef Foo BAR_T;\nreturn x FOO_X;\nf(a, b FOO_X);\nint offsets[] ABSL_ATTRIBUTE_SECTION_VARIABLE(protodesc_cold) = {};\nFoo* const name A_B;\nint n A_B C_D;\nx == y A_B == 2;\n'],
+      ['annotation calls and C leading macros', 'src/a.h', 'UCLASS(Blueprintable)\nclass UThing : public UObject {\n  GENERATED_BODY()\n  UPROPERTY(EditAnywhere, Category = "a)b")\n  float Speed;\n  UFUNCTION()\n  void Fire();\n};\nCJSON_PUBLIC(char *) cJSON_Print(const cJSON *item);\nSEC_ATTR UINT32 LostName(VOID) { return 0; }\n'],
+      ['leading attributes', 'src/a.h', 'PROTOBUF_FUTURE_ADD_EARLY_NODISCARD absl::string_view name() const {}\nABSL_ATTRIBUTE_REINITIALIZES void Clear();\n[[nodiscard]] PROTOBUF_NDEBUG_INLINE Ptr<T> Make(int);\nGTEST_API_ std::string JoinAsTuple(int);\nFMT_EXPORT struct foo;\nDWORD_PTR value = 0;\nHANDLE_T Open(int);\nSIZE_T const n = 1;\nFOO_API BAR_T name;\nA_B Any::Impl_::Impl_(int);\nA_B Any::~Any();\nA_B Fooconst * x;\nA_B Foo ::Bar::baz();\nA_B Foo<a<b<c<d>>>> deep;\n'],
+      ['lone macros and directives written back', 'src/a.h', '#define FMT_API FMT_VISIBILITY("default")\n#define A \\\n  FOO_API int x;\nFMT_BEGIN_NAMESPACE // c\nclass Q {\n  Q_OBJECT\n};\nFMT_API void f();\nFMT_END_NAMESPACE\n'],
+      ['CUDA by content', 'src/a.h', '__global__ void k(float *a) {}\n__device__ __forceinline__ int d(void) { return 0; }\nvoid run(cudaStream_t s) { k<<<dim3{1,1,1}, 256>>>(p); m<<<a; b>>>(q); }\n'],
+      ['CUDA by path', 'src/a.cu', 'void run() { k<<<g, b>>>(x); n<<<}{>>>(); }\ntemplate <int N> void t() { k<N><<<1, N>>>(); }\n'],
+      ['Metal attributes', 'src/a.metal', 'struct V { float4 position [[position]]; float2 uv [[user(uv)]]; };\nfragment float4 f(V in [[stage_in]], texture2d<float> t [[texture(0), raster_order_group(0)]]) { return a[[]{ return 0; }()]; }\n'],
+      ['Metal attributes in a C++ file stay', 'src/a.cpp', 'struct V { float4 position [[position]]; };\n'],
+      ['nothing to rewrite', 'src/a.cpp', 'int main() { return 0; }\n'],
+      ['empty', 'src/a.cpp', ''],
+    ];
+
+    /** The text the reference writes for C++ (its own extractor object). */
+    const refHook = (t: string, p: string): string => EXTRACTORS.cpp!.preParse!(t, p);
+
+    /** Each function of the composition alone, on the input the composition gives it (with its memo) and on `t`. */
+    function assertEachFunction(t: string, p: string, label: string): void {
+      const { steps, result } = cppCompositionInputs(t, p);
+      expect(result, `${label}: the reference's copy is the reference`).toBe(refHook(t, p));
+      for (const [name, input, arg, memo] of steps) {
+        const cases: Array<[string, string]> = [[input, memo]];
+        if (input !== t && name !== 'restore_directive_lines' && name !== 'mask_cpp_raw_strings_restore') cases.push([t, '']);
+        for (const [text, held] of cases) {
+          if (!text.isWellFormed() || !arg.isWellFormed()) continue;
+          const want = cppReferenceStep(name, text, arg, held);
+          // The kernel's step takes the restores' second text, or a span pass's memo, as its argument.
+          const kernelArg = CPP_SPAN_STEPS.has(name) ? held : arg;
+          if (!want.text.isWellFormed()) {
+            expect(() => step(name, text, kernelArg), `${label}: ${name} defers`).toThrow(/preparse-ill-formed/);
+            continue;
+          }
+          expect(step(name, text, kernelArg), `${label}: ${name}`).toBe(want.text);
+          if (CPP_SPAN_STEPS.has(name)) expect(step(`${name}_memo`, text, held), `${label}: ${name}'s memo`).toBe(want.memo);
+        }
+      }
+      const want = refHook(t, p);
+      if (want.isWellFormed()) {
+        expect(step('pre_parse_cpp_source', t, p), `${label}: bytes`).toBe(want);
+        expect(step('pre_parse_cpp_source_wide', t, p), `${label}: units`).toBe(want);
+        expect(step('pre_parse_cpp_source_fresh_masks', t, p), `${label}: fresh masks`).toBe(want);
+      }
+    }
+
+    for (const [name, p, text] of SHAPES) {
+      it(`${name}: each function, the hook's text and the whole result`, () => {
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          const label = `${name}, ${variant}`;
+          assertHookParity('cpp', p, t, label);
+          assertEachFunction(t, p, label);
+          assertRouteParity(`src/${variant.replace(/\W/g, '')}/${path.basename(p)}`, t, 'cpp', false);
+        }
+      });
+    }
+
+    for (const [name, p] of [
+      ['preparse-cpp.cpp', 'src/preparse-cpp.cpp'],
+      ['preparse-cpp.metal', 'shaders/preparse-cpp.metal'],
+      ['preparse-cpp.cu', 'kernels/preparse-cpp.cu'],
+      ['torture.cpp', 'src/torture.cpp'],
+      ['torture.hpp', 'src/torture.hpp'],
+      ['torture-macros-ctors.cpp', 'src/torture-macros-ctors.cpp'],
+    ] as const) {
+      it(`fixture ${name}`, () => {
+        const text = fixture(name);
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          assertHookParity('cpp', p, t, `${name}, ${variant}`);
+          assertEachFunction(t, p, `${name}, ${variant}`);
+          assertRouteParity(`src/${variant.replace(/\W/g, '')}/${path.basename(p)}`, t, 'cpp', false);
+        }
+      });
+    }
+
+    it('the C++ fixtures are read by the kernel, and every function of the composition changes one', () => {
+      const changed = new Set<string>();
+      for (const [name, p] of [['preparse-cpp.cpp', 'src/preparse-cpp.cpp'], ['preparse-cpp.metal', 's/preparse-cpp.metal'], ['preparse-cpp.cu', 'k/preparse-cpp.cu']]) {
+        const text = fixture(name);
+        expect(tryKernelExtract(p, text, 'cpp'), `${name}: read`).not.toBeNull();
+        for (const [step, input, arg, memo] of cppCompositionInputs(text, p).steps) {
+          const out = cppReferenceStep(step, input, arg, memo).text;
+          if (step === 'restore_directive_lines' ? out !== arg : step !== 'mask_cpp_raw_strings_restore' && out !== input) changed.add(step);
+        }
+      }
+      for (const name of [...CPP_COMPOSITION, 'mask_cpp_raw_strings', 'rewrite_foundation_enum_macros', 'rewrite_cpp_access_macros', 'flatten_mid_statement_conditionals', 'blank_metal_attributes', 'blank_cuda_constructs', 'restore_directive_lines']) {
+        expect(changed.has(name), name).toBe(true);
+      }
+    });
+
+    it('a dialect\'s blank of a line feed shifts the lines restoreDirectiveLines pairs: the length changes, and with a raw string the text is as written', () => {
+      const cu = '__launch_bounds__\n(256) k();\n#define AB 1\nint y;\n#define LONGER 2\nint z;\n';
+      expect(refHook(cu, 'src/a.cu').length).toBe(cu.length + 16);
+      expect(kernelHook('cpp', 'src/a.cu', cu)).toBe(refHook(cu, 'src/a.cu'));
+      const metal = 'struct V { float4 p [[\nposition]];\n#define AB 1\nint y;\n#define LONGER 2\n};\n';
+      expect(refHook(metal, 'src/a.metal').length).not.toBe(metal.length);
+      expect(kernelHook('cpp', 'src/a.metal', metal)).toBe(refHook(metal, 'src/a.metal'));
+      const raw = `${metal}auto r = R"(x)";\n`;
+      expect(refHook(raw, 'src/a.metal')).toBe(raw);
+      expect(getKernel()!.debugPreParse!('cpp', 'src/a.metal', raw)).toBeNull();
+      // Every other file keeps its length.
+      for (const [, p, text] of SHAPES) {
+        if (p.endsWith('.cu') || p.endsWith('.metal') || text.includes('__launch_bounds__')) continue;
+        for (const [, make] of VARIANTS) expect(refHook(make(text), p).length, text).toBe(make(text).length);
+      }
+    });
+
+    it('a text whose hook output is not well-formed UTF-16 defers, and the reference reads it', () => {
+      // The launch bounds' line feed blanked, `#define X R"()"` (its raw literal masked as NUL) is written
+      // over the next line, and the raw strings' restore fills those NULs from that line's units.
+      const text = `__launch_bounds__\n(1) void k();\n#define X R"()"\nR"(bbbb${PAIR}${PAIR})" +\nint z;\n`;
+      expect(refHook(text, 'src/ill.cu').isWellFormed(), 'the reference writes half of a pair').toBe(false);
+      expect(() => getKernel()!.debugPreParse!('cpp', 'src/ill.cu', text)).toThrow(/defer: preparse-ill-formed/);
+      const routed = kernelCalls(() => extractFromSource('src/ill.cu', text, 'cpp'));
+      expect(routed.calls.map((c) => c.fn)).toEqual(['extractFileAsWritten']);
+      expect(kernelDeferred('src/ill.cu', text, 'cpp')).toBe(true);
+      expectSame('ill-formed', routed.value, reference('src/ill.cu', text, 'cpp'));
+    });
+
+    it('a line that keeps its \\r strips no line comment, so a CRLF file\'s #else branch is blanked (the reference\'s, kept)', () => {
+      const lf = 'int a = 1; // done\n#ifdef X\nint b;\n#else\nint c;\n#endif\n';
+      const crlf = lf.replace(/\n/g, '\r\n');
+      expect(refHook(lf, 'src/a.cpp')).toBe(lf);
+      expect(refHook(crlf, 'src/a.cpp')).not.toBe(crlf);
+      expect(kernelHook('cpp', 'src/a.cpp', lf)).toBe(lf);
+      expect(kernelHook('cpp', 'src/a.cpp', crlf)).toBe(refHook(crlf, 'src/a.cpp'));
+    });
+
+    it('a span pass reads the mask the memo holds for its text, and keeps the mask it blanked', () => {
+      const r = cppPreParseReference();
+      // A carried mask can differ from a fresh one (blankCppSpans blanks the mask as it blanks the
+      // text): `FOO` blanked before `#define` leaves a line a fresh mask reads as a directive. Each span
+      // pass, handed such a memo, writes what the reference writes with it.
+      const text = 'FOO #define X\nint * A_B c;\nvoid f() LOCKS_EXCLUDED(m) {}\nint n GUARDED_BY(m);\nA_B static int g;\nclass E_X Y {};\n';
+      const carried: string = (step('blank_cpp_spans', text, '0:3') as string[])[1]!;
+      const blanked: string = (step('blank_cpp_spans', text, '0:3') as string[])[0]!;
+      r.__memo.set(null);
+      expect(carried).not.toBe(r.__internals.maskCppCode(blanked));
+      for (const name of CPP_SPAN_STEPS) {
+        for (const held of [carried, '']) {
+          const want = cppReferenceStep(name, blanked, '', held);
+          expect(step(name, blanked, held), `${name} ${held ? 'carried' : 'fresh'}`).toBe(want.text);
+          expect(step(`${name}_memo`, blanked, held), `${name}'s memo ${held ? 'carried' : 'fresh'}`).toBe(want.memo);
+        }
+      }
+      // A mask that hides a macro keeps it: the pass reads the mask, not the text.
+      expect(step('blank_cpp_pointer_annotation_macros', 'Foo* A_B c;', 'Foo*     c;')).toBe('Foo* A_B c;');
+      expect(cppReferenceStep('blank_cpp_pointer_annotation_macros', 'Foo* A_B c;', '', 'Foo*     c;').text).toBe('Foo* A_B c;');
+    });
+
+    it('the scanners beside the patterns answer what the reference answers, at the text\'s ends too', () => {
+      const i = cppPreParseReference().__internals;
+      const cases: Array<[string, string, number]> = [
+        ['skip_cpp_angle_args', 'Foo<a<b>> x', 3], ['skip_cpp_angle_args', 'Foo<a->b> x', 3], ['skip_cpp_angle_args', 'Foo<sizeof(a) < 4> x', 3],
+        ['skip_cpp_angle_args', 'Foo<a) x', 3], ['skip_cpp_angle_args', `<${'x'.repeat(3998)}>`, 0], ['skip_cpp_angle_args', `<${'x'.repeat(3999)}>`, 0],
+        ['closes_parameter_list', 'void f(a)', 8], ['closes_parameter_list', 'if (a)', 5], ['closes_parameter_list', 'FOO(a)', 5], ['closes_parameter_list', '(a)', 2],
+        ['closes_parameter_list', 'operator()()', 11], ['closes_parameter_list', 'operator ==(a)', 13], ['closes_parameter_list', '9abc(x)', 6],
+        ['closes_parameter_list', `f(${'x'.repeat(3997)})`, 3999], ['closes_parameter_list', `f(${'x'.repeat(3998)})`, 4000], ['closes_parameter_list', `${'x'.repeat(201)}(x)`, 203],
+        ['follows_declared_name', 'name', 3], ['follows_declared_name', '>name', 4], ['follows_declared_name', '->name', 5], ['follows_declared_name', 'const name', 9],
+        ['follows_declared_name', 'Foo* const name', 14], ['follows_declared_name', 'Foo 9name', 8], ['skip_cpp_space', '  ﻿ x', 0], ['skip_cpp_space', '\u0085x', 0],
+      ];
+      const fns: Record<string, (t: string, n: number) => unknown> = {
+        skip_cpp_angle_args: (t, n) => i.skipCppAngleArgs(t, n), closes_parameter_list: (t, n) => i.closesParameterList(t, n),
+        follows_declared_name: (t, n) => i.followsDeclaredName(t, n), skip_cpp_space: (t, n) => i.skipCppSpace(t, n),
+      };
+      for (const [name, text, n] of cases) expect(step(name, text, String(n)), `${name} ${text.slice(0, 30)} ${n}`).toEqual(fns[name]!(text, n));
+    });
+
+    it('the path is lowercased as JavaScript does: no character outside ASCII lowercases into a dialect\'s suffix', () => {
+      const intoAscii: number[] = [];
+      for (let cp = 0x80; cp <= 0x10ffff; cp++) {
+        if (cp >= 0xd800 && cp <= 0xdfff) continue;
+        const lower = String.fromCodePoint(cp).toLowerCase();
+        if ([...lower].some((c) => c.charCodeAt(0) < 0x80)) intoAscii.push(cp);
+      }
+      expect(intoAscii).toEqual([0x130, 0x212a]);
+      for (const p of ['A.METAL', 'a.Cu', 'a.CUH', 'a.metalx', 'a.cux', 'İ.cu', 'a.cİ', 'a.Ku']) {
+        const t = 'x [[a]];\nk<<<a, b>>>(x);\n';
+        expect(kernelHook('cpp', p, t), p).toBe(refHook(t, p));
+      }
+    });
+
+    it('the parse budget is scaled by the text the hook wrote: a .cu file whose two lengths lie on both sides of 100,000 units', () => {
+      // The launch bounds near the end shift the last lines: a directive `#` written over a long line.
+      const body = 'int f0(int a) { return a + 1; }\n';
+      let text = '';
+      while (text.length < 99_900) text += body;
+      text += `__launch_bounds__\n(1) void k();\n#\n${'x'.repeat(120)};\nint z;\n`;
+      const out = refHook(text, 'src/budget.cu');
+      expect(text.length).toBeGreaterThanOrEqual(100_000);
+      expect(out.length).toBeLessThan(100_000);
+      expect(kernelHook('cpp', 'src/budget.cu', text)).toBe(out);
+      process.env.CODEGRAPH_PARSE_TIMEOUT_MS = '1';
+      try {
+        const expected = reference('src/budget.cu', text, 'cpp');
+        expect(expected.errors.map((e) => e.message)).toEqual(['Parse timed out after 1ms']);
+        const viaKernel = tryKernelExtract('src/budget.cu', text, 'cpp');
+        expect(viaKernel, 'a timeout is the file\'s result').not.toBeNull();
+        expect(JSON.stringify(viaKernel!.errors)).toBe(JSON.stringify(expected.errors));
+      } finally {
+        delete process.env.CODEGRAPH_PARSE_TIMEOUT_MS;
+      }
+    });
+
+    it('the cheap test passes every text a function of the hook changes', () => {
+      for (const [, p, text] of SHAPES) {
+        if (refHook(text, p) !== text) expect(step('may_change', text, `cpp\n${p}`), text).toBe(true);
+      }
+      for (const [p, text] of [['src/a.cpp', 'int a;'], ['src/a.cpp', 'x = y + z;'], ['src/a.cpp', ''], ['src/a.cpp', 'é = 😀;'], ['src/a.cpp', 'x [[a]] <<<'], ['src/a.cu', 'x [[a]]'], ['src/a.metal', 'k<<<a>>>']]) {
+        expect(step('may_change', text, `cpp\n${p}`), text).toBe(false);
+        expect(getKernel()!.debugPreParse!('cpp', p, text), text).toBeNull();
+      }
+    });
+  });
+
   // --- 3k. Kotlin -------------------------------------------------------------------
 
   describe('3k. Kotlin', () => {
@@ -1427,6 +1671,12 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
       ['src/broken-shapes.c', 'c', fixture('broken-shapes.c')],
       ['src/va-arg.c', 'c', 'void f(va_list ap) {\n  s = va_arg (ap, const char *);\n}\n'],
       ['src/code-points.c', 'c', '/* \u{1F600} */ void f(void) { x = kzalloc_obj(struct foo); }\n/*' + '\u{1F600}'.repeat(10) + '*/f(struct a)\n'],
+      ['src/preparse-cpp.cpp', 'cpp', fixture('preparse-cpp.cpp')],
+      ['shaders/preparse-cpp.metal', 'cpp', fixture('preparse-cpp.metal')],
+      ['kernels/preparse-cpp.cu', 'cpp', fixture('preparse-cpp.cu')],
+      ['src/torture.cpp', 'cpp', fixture('torture.cpp')],
+      ['src/torture-macros-ctors.cpp', 'cpp', fixture('torture-macros-ctors.cpp')],
+      ['src/shift.cu', 'cpp', '__launch_bounds__\n(256) k();\n#define AB 1\nint y;\n#define LONGER 2\nint z;\n'],
       ['src/preparse-kotlin.kt', 'kotlin', fixture('preparse-kotlin.kt')],
       ['src/broken-funinterface.kt', 'kotlin', fixture('broken-funinterface.kt')],
       ['src/broken-shapes.kt', 'kotlin', fixture('broken-shapes.kt')],

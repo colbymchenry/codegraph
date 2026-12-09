@@ -834,8 +834,162 @@ function compareCSteps(rel, source, label, s) {
     }
   }
 }
-/** Which of a composed hook's rewrites change `text` (TypeScript's three; C#'s one; COBOL's two; PHP's, Swift's and VB.NET's one; C's functions). */
+/**
+ * C++'s hook as the reference defines it: dist's c-cpp.js run once more, its
+ * module-local functions and its `maskCppCode` memo (`cppMaskMemo`) exported
+ * by one appended line, so each function can be run with the memo the
+ * composition gives it.
+ */
+let cppReferenceLoaded = null;
+function cppReference() {
+  if (cppReferenceLoaded) return cppReferenceLoaded;
+  const file = dist('extraction/languages/c-cpp.js');
+  const code = `${fs.readFileSync(file, 'utf8')}\nexports.__internals = { maskCppCode, restoreDirectiveLines, looksLikeCudaSource, preParseCppSource, normalizeCppComInterfaces };\n` +
+    'exports.__memo = { get: () => cppMaskMemo, set: (m) => { cppMaskMemo = m; } };\n';
+  const mod = { exports: {} };
+  new Function('exports', 'require', 'module', '__filename', '__dirname', code)(mod.exports, createRequire(file), mod, file, path.dirname(file));
+  return (cppReferenceLoaded = mod.exports);
+}
+/** The five passes of C++'s hook that take their mask from the memo and keep it. */
+const CPP_SPAN_STEPS = new Set(['blank_cpp_export_macros', 'blank_cpp_pointer_annotation_macros', 'blank_cpp_trailing_attribute_macros', 'blank_cpp_declarator_attribute_macros', 'blank_cpp_leading_attribute_macros']);
+/**
+ * The input of each function of `preParseCppSource` for `text` at `file`, by
+ * the reference's own functions on a fresh memo: `[step, input, arg,
+ * reference function, reference name, memo]`, `memo` the mask the
+ * reference's `maskCppCode` would return for the input ('' for none).
+ */
+function cppCompositionInputs(text, file) {
+  const r = cppReference();
+  const i = r.__internals;
+  const steps = [
+    ['rewrite_foundation_enum_macros', (t) => r.rewriteFoundationEnumMacros(t), 'rewriteFoundationEnumMacros'],
+    ['rewrite_cpp_access_macros', (t) => r.rewriteCppAccessMacros(t), 'rewriteCppAccessMacros'],
+    ['flatten_mid_statement_conditionals', (t) => r.flattenMidStatementConditionals(t), 'flattenMidStatementConditionals'],
+    ['normalize_cpp_com_interfaces', (t) => i.normalizeCppComInterfaces(t), 'normalizeCppComInterfaces'],
+    ['blank_cpp_export_macros', (t) => r.blankCppExportMacros(t), 'blankCppExportMacros'],
+    ['blank_cpp_inline_macros', (t) => r.blankCppInlineMacros(t), 'blankCppInlineMacros'],
+    ['blank_cpp_api_prefix_macros', (t) => r.blankCppApiPrefixMacros(t), 'blankCppApiPrefixMacros'],
+    ['blank_cpp_inline_annotation_macros', (t) => r.blankCppInlineAnnotationMacros(t), 'blankCppInlineAnnotationMacros'],
+    ['blank_cpp_pointer_annotation_macros', (t) => r.blankCppPointerAnnotationMacros(t), 'blankCppPointerAnnotationMacros'],
+    ['blank_cpp_trailing_attribute_macros', (t) => r.blankCppTrailingAttributeMacros(t), 'blankCppTrailingAttributeMacros'],
+    ['blank_cpp_declarator_attribute_macros', (t) => r.blankCppDeclaratorAttributeMacros(t), 'blankCppDeclaratorAttributeMacros'],
+    ['blank_cpp_annotation_macro_calls', (t) => r.blankCppAnnotationMacroCalls(t), 'blankCppAnnotationMacroCalls'],
+    ['blank_c_leading_attr_macros', (t) => r.blankCLeadingAttrMacros(t), 'blankCLeadingAttrMacros'],
+    ['blank_cpp_leading_attribute_macros', (t) => r.blankCppLeadingAttributeMacros(t), 'blankCppLeadingAttributeMacros'],
+    ['blank_lone_macro_lines', (t) => r.blankLoneMacroLines(t), 'blankLoneMacroLines'],
+  ];
+  r.__memo.set(null);
+  const out = [['mask_cpp_raw_strings', text, '', (t) => r.maskCppRawStrings(t).source, 'maskCppRawStrings', '']];
+  const raw = r.maskCppRawStrings(text);
+  let t = raw.source;
+  let s0 = null;
+  for (const [name, fn, refName] of steps) {
+    if (name === 'normalize_cpp_com_interfaces') s0 = t;
+    const m = r.__memo.get();
+    out.push([name, t, '', fn, refName, m && m.source === t ? m.code : '']);
+    t = fn(t);
+  }
+  r.__memo.set(null);
+  const lower = file.toLowerCase();
+  if (lower.endsWith('.metal')) {
+    out.push(['blank_metal_attributes', t, '', (x) => r.blankMetalAttributes(x), 'blankMetalAttributes', '']);
+    t = r.blankMetalAttributes(t);
+  } else if (lower.endsWith('.cu') || lower.endsWith('.cuh') || i.looksLikeCudaSource(s0)) {
+    out.push(['blank_cuda_constructs', t, '', (x) => r.blankCudaConstructs(x), 'blankCudaConstructs', '']);
+    t = r.blankCudaConstructs(t);
+  }
+  out.push(['restore_directive_lines', s0, t, (x, b) => i.restoreDirectiveLines(x, b), 'restoreDirectiveLines', '']);
+  t = i.restoreDirectiveLines(s0, t);
+  out.push(['mask_cpp_raw_strings_restore', text, t, (x, b) => r.maskCppRawStrings(x).restore(b), 'maskCppRawStrings.restore', '']);
+  return out;
+}
+/**
+ * --hook-steps for C++: each function alone, the kernel's against the
+ * reference's, on the input the composition gives it (a span pass with the
+ * memo's mask, and the mask it leaves) and on the text itself; and the hook on
+ * bytes against the hook on units.
+ */
+function compareCppSteps(rel, source, label, s) {
+  const k = kernel.getKernel();
+  const r = cppReference();
+  s.steps ??= new Map();
+  const stat = (name) => {
+    let x = s.steps.get(name);
+    if (!x) s.steps.set(name, (x = { texts: 0, changed: 0, diffs: 0, deferred: 0 }));
+    return x;
+  };
+  const check = (name, refName, t, arg, want, changedFrom) => {
+    const x = stat(refName);
+    if (!t.isWellFormed() || !arg.isWellFormed()) {
+      x.illFormedInput = (x.illFormedInput ?? 0) + 1;
+      return;
+    }
+    x.texts++;
+    if (typeof want === 'string' && changedFrom !== undefined && want !== changedFrom) x.changed++;
+    let mine;
+    try {
+      mine = JSON.parse(k.debugPreParseStep(name, t, arg));
+    } catch (err) {
+      if (typeof want === 'string' && !want.isWellFormed() && String(err?.message ?? err).includes('preparse-ill-formed')) {
+        x.deferred++;
+        return;
+      }
+      mine = `ERROR ${String(err?.message ?? err)}`;
+    }
+    if (mine !== want) {
+      x.diffs++;
+      report(`hook-step:differs:${refName}`, `${label}: ${typeof want === 'string' && typeof mine === 'string' ? firstDifference(want, mine) : `${want} / ${mine}`}`);
+    }
+  };
+  for (const [name, input, arg, fn, refName, memo] of cppCompositionInputs(source, rel)) {
+    if (name === 'restore_directive_lines' || name === 'mask_cpp_raw_strings_restore') {
+      check(name, refName, input, arg, fn(input, arg), arg);
+      continue;
+    }
+    if (CPP_SPAN_STEPS.has(name)) {
+      r.__memo.set(memo ? { source: input, code: memo } : null);
+      const want = fn(input);
+      const m = r.__memo.get();
+      check(name, refName, input, memo, want, input);
+      check(`${name}_memo`, `${refName} (memo)`, input, memo, m && m.source === want ? m.code : null);
+    } else {
+      r.__memo.set(null);
+      check(name, refName, input, '', fn(input), input);
+    }
+    if (input !== source) {
+      r.__memo.set(null);
+      check(name, refName, source, '', fn(source));
+    }
+  }
+  r.__memo.set(null);
+  const ref = r.__internals.preParseCppSource(source, rel);
+  if (ref.isWellFormed()) {
+    const x = stat('bytes = units');
+    x.texts++;
+    const bytes = JSON.parse(k.debugPreParseStep('pre_parse_cpp_source', source, rel));
+    const units = JSON.parse(k.debugPreParseStep('pre_parse_cpp_source_wide', source, rel));
+    if (bytes !== units || units !== ref) {
+      x.diffs++;
+      report('hook-step:bytes-units-differ', label);
+    }
+  }
+}
+/** Which of a composed hook's rewrites change `text` (TypeScript's three; C#'s one; COBOL's two; PHP's, Swift's and VB.NET's one; C's and C++'s functions). */
 function rewritesOf(lang, file, text) {
+  if (lang === 'cpp') {
+    const changed = [];
+    const r = cppReference();
+    for (const [name, input, arg, fn, refName, memo] of cppCompositionInputs(text, file)) {
+      if (name === 'mask_cpp_raw_strings_restore') continue;
+      if (name === 'restore_directive_lines') {
+        if (fn(input, arg) !== arg) changed.push(refName);
+        continue;
+      }
+      r.__memo.set(memo ? { source: input, code: memo } : null);
+      if (fn(input) !== input) changed.push(refName);
+    }
+    return changed;
+  }
   if (lang === 'csharp') return blankCsharpPreprocessorDirectives(text) !== text ? ['blankCsharpPreprocessorDirectives'] : [];
   if (lang === 'kotlin') {
     // Kotlin's four, each on the last one's output.
@@ -925,6 +1079,7 @@ function compareHook(lang, rel, source, label) {
     }
   }
   if (lang === 'c' && hookSteps) compareCSteps(rel, source, label, s);
+  if (lang === 'cpp' && hookSteps) compareCppSteps(rel, source, label, s);
   let mine;
   try {
     mine = k.debugPreParse(lang, rel, source) ?? source;
