@@ -25,6 +25,8 @@
 //! reference edits its array of lines one after another (and may read a line
 //! it edited) edits the buffer in the same order.
 
+use std::collections::HashMap;
+
 use crate::jstext::{is_line_terminator, is_space, is_word};
 
 /// A code unit of a text being rewritten: `u8` for a text that is all ASCII
@@ -1263,35 +1265,53 @@ fn content<T: Unit>(v: &[T], a: usize, b: usize) -> (usize, usize) {
 
 /// `prevCode` of `blankLoneMacroLines`, from the line's content `[a, b)`:
 /// empty when it starts with `//`, `/*` or `*`, else the content with every
-/// match of `/\/\*.*?\*\/|\/\/.*$/g` removed, trimmed. Returned as its
-/// units. `.` is any unit but a line terminator (the content can hold a lone
-/// `\r` or U+2028 inside): `/*…*/` needs its `*/` before one, and `//.*$`
-/// holds only where no line terminator follows to the end; a position
-/// neither starts moves one unit on.
+/// match of `/\/\*.*?\*\/|\/\/.*$/g` removed (`withoutLineComments`),
+/// trimmed. Returned as its units. `.` is any unit but a line terminator (the
+/// content can hold a lone `\r` or U+2028 inside): `/*…*/` needs its `*/`
+/// before one, and `//.*$` holds only where no line terminator follows to the
+/// end; a position neither starts moves one unit on. Where the next `*/` and
+/// the next line terminator stand is kept and looked for again only once
+/// passed (reading on from each `/*` or `//` was the square of a line of them).
 fn prev_code<T: Unit>(v: &[T], a: usize, b: usize) -> Vec<T> {
     if has(v, a, b"//") || has(v, a, b"/*") || is(v, a, b'*') {
         return Vec::new();
     }
+    let line = &v[..b];
+    // The next `*/` and line terminator at or after where each was looked for
+    // (`None`: none to `b`), and where that was.
+    let mut close: Option<(usize, Option<usize>)> = None;
+    let mut terminator: Option<(usize, Option<usize>)> = None;
     let mut out: Vec<T> = Vec::with_capacity(b - a);
     let mut p = a;
     while p < b {
         if is(v, p, b'/') && p + 1 < b {
+            let x = p + 2;
+            let mut terminator_from = |x: usize| match terminator {
+                Some((_, None)) => None,
+                Some((_, Some(t))) if t >= x => Some(t),
+                _ => {
+                    let t = find(line, x, is_line_terminator);
+                    terminator = Some((x, t));
+                    t
+                }
+            };
             if is(v, p + 1, b'*') {
-                // `.*?\*\/`: the first `*/` before a line terminator.
-                let mut k = p + 2;
-                let mut close = None;
-                while k + 1 < b && !lt_at(v, k) {
-                    if is(v, k, b'*') && is(v, k + 1, b'/') {
-                        close = Some(k + 2);
-                        break;
+                let c = match close {
+                    Some((_, None)) => None,
+                    Some((_, Some(c))) if c >= x => Some(c),
+                    _ => {
+                        let c = find_ascii(line, x, b"*/");
+                        close = Some((x, c));
+                        c
                     }
-                    k += 1;
+                };
+                if let Some(c) = c {
+                    if terminator_from(x).is_none_or(|t| t > c) {
+                        p = c + 2;
+                        continue;
+                    }
                 }
-                if let Some(c) = close {
-                    p = c;
-                    continue;
-                }
-            } else if is(v, p + 1, b'/') && !(p + 2..b).any(|k| lt_at(v, k)) {
+            } else if is(v, p + 1, b'/') && terminator_from(x).is_none() {
                 break;
             }
         }
@@ -1312,26 +1332,33 @@ pub fn blank_lone_macro_lines<T: Unit>(v: &mut [T], rules: LoneMacroRules) -> bo
     }
     let lines = line_ranges(v);
     let mut changed = false;
+    // The nearest line above whose content is not blank, as the lines are now
+    // (a macro blanked above is blank), kept as the loop goes rather than
+    // looked for (that walked back over every macro blanked before it); and
+    // `prevCode` of it, read once for it.
+    let mut prev_text: Option<(usize, usize)> = None;
+    let mut code_of: Option<(usize, usize)> = None;
+    let mut pc: Vec<T> = Vec::new();
+    let mut first_code = HashMap::new();
     for i in 0..lines.len() {
+        if i > 0 {
+            let (x, y) = content(v, lines[i - 1].0, lines[i - 1].1);
+            if x < y {
+                prev_text = Some((x, y));
+            }
+        }
         let (a, b) = lines[i];
         let Some((ms, me)) = lone_macro_line(v, a, b) else { continue };
         if !v[ms..me].iter().any(|c| c.u() == 0x5F) {
             continue;
         }
-        let mut prev = i;
-        let mut prev_text = None;
-        while prev > 0 {
-            prev -= 1;
-            let (x, y) = content(v, lines[prev].0, lines[prev].1);
-            if x < y {
-                prev_text = Some((x, y));
-                break;
-            }
+        if code_of != prev_text {
+            pc = match prev_text {
+                Some((x, y)) => prev_code(v, x, y),
+                None => Vec::new(),
+            };
+            code_of = prev_text;
         }
-        let pc: Vec<T> = match prev_text {
-            Some((x, y)) => prev_code(v, x, y),
-            None => Vec::new(),
-        };
         let directive_ends = is(&pc, 0, b'#') && !pc.last().is_some_and(|c| c.u() == 0x5C);
         if !pc.is_empty() && !directive_ends && !starts_template(&pc) {
             let last = pc[pc.len() - 1].u();
@@ -1340,7 +1367,7 @@ pub fn blank_lone_macro_lines<T: Unit>(v: &mut [T], rules: LoneMacroRules) -> bo
                 continue;
             }
         }
-        let first = first_code_char_after(v, &lines, i + 1);
+        let first = first_code_char_after(v, &lines, i + 1, &mut first_code);
         if let Some(f) = first {
             if !(rules.next_code)(f) {
                 continue;
@@ -1362,14 +1389,28 @@ fn starts_template<T: Unit>(pc: &[T]) -> bool {
     has(pc, 0, b"template") && is(pc, skip_space(pc, 8), b'<')
 }
 
-/// `firstCodeCharAfter(lines, from)`: the first unit of code at or after
-/// line `from`, past blank lines and comments (a block comment may span
-/// lines); `None` at the end of the file. Each line is trimmed; after a
-/// block comment closes, the rest is trimmed again; a `/*` is stepped over
-/// untrimmed.
-fn first_code_char_after<T: Unit>(v: &[T], lines: &[(usize, usize)], from: usize) -> Option<u16> {
+/// `firstCodeCharAfter(lines, from, known)`: the first unit of code at or
+/// after line `from`, past blank lines and comments (a block comment may span
+/// lines); `None` at the end of the file. Each line is trimmed; after a block
+/// comment closes, the rest is trimmed again; a `/*` is stepped over
+/// untrimmed. A line read with or without a block comment open at its start
+/// always gives the same answer: `known` keeps it by the line and that state,
+/// and a search that reaches a line read before stops there.
+fn first_code_char_after<T: Unit>(
+    v: &[T],
+    lines: &[(usize, usize)],
+    from: usize,
+    known: &mut HashMap<(usize, bool), Option<u16>>,
+) -> Option<u16> {
     let mut in_block = false;
-    for &(a0, b0) in lines.iter().skip(from) {
+    let mut read = Vec::new();
+    let mut found = None;
+    for (k, &(a0, b0)) in lines.iter().enumerate().skip(from) {
+        if let Some(&answer) = known.get(&(k, in_block)) {
+            found = answer;
+            break;
+        }
+        read.push((k, in_block));
         let (mut a, b) = trim_range(v, a0, b0);
         loop {
             if in_block {
@@ -1394,10 +1435,14 @@ fn first_code_char_after<T: Unit>(v: &[T], lines: &[(usize, usize)], from: usize
             break;
         }
         if a < b {
-            return Some(v[a].u());
+            found = Some(v[a].u());
+            break;
         }
     }
-    None
+    for key in read {
+        known.insert(key, found);
+    }
+    found
 }
 
 // --- blankCLeadingAttrMacros ---------------------------------------------------
