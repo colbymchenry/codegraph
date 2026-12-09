@@ -48,6 +48,7 @@ mod panic_guard;
 mod parse_budget;
 mod php;
 mod preparse;
+mod resolve;
 mod rlang;
 mod ruby;
 mod rustlang;
@@ -145,6 +146,18 @@ pub struct ContractInfo {
     /// result. `extract_file` mints none. Absent on a binary built before
     /// this, for which the route runs the TypeScript pass as before.
     pub cpp_macro_methods: Vec<String>,
+    /// The resolution functions this binary answers (`resolve::RESOLVE`), by
+    /// the TypeScript reference's name, in the order `resolve_run` numbers
+    /// them. Absent on a binary built before resolution, for which the route
+    /// runs every reference function itself.
+    pub resolve: Vec<String>,
+    /// The members of `ResolutionContext` in the order the kernel numbers
+    /// them in its callbacks (`resolve::context::MEMBERS`): the route checks
+    /// them equal to its own table and routes nothing when they differ.
+    pub resolve_members: Vec<String>,
+    /// The TypeScript functions not ported yet that a ported one calls
+    /// (`resolve::context::HELPERS`), numbered from `HELPER_BASE` in the callbacks.
+    pub resolve_helpers: Vec<String>,
 }
 
 /// Grammar identity for the grammar-source-parity gate: the wasm grammar and
@@ -172,6 +185,9 @@ pub fn contract_info() -> ContractInfo {
         pre_parse: preparse::PRE_PARSE.iter().map(|s| s.to_string()).collect(),
         common_js_requires: commonjs::COMMON_JS.iter().map(|s| s.to_string()).collect(),
         cpp_macro_methods: vec!["cpp".to_string()],
+        resolve: resolve::RESOLVE.iter().map(|s| s.to_string()).collect(),
+        resolve_members: resolve::context::MEMBERS.iter().map(|s| s.to_string()).collect(),
+        resolve_helpers: resolve::context::HELPERS.iter().map(|s| s.to_string()).collect(),
     }
 }
 
@@ -807,6 +823,153 @@ pub fn debug_error_tree_policy(language: String) -> String {
         tree::Policy::All => "all",
     }
     .to_string()
+}
+
+/// A new session or view id, unique in the process (`resolve::js_context::new_id`).
+#[napi]
+pub fn resolve_new_id() -> u32 {
+    resolve::js_context::new_id()
+}
+
+/// Hand over the reference the next `resolve_run` calls of a session are for
+/// (`resolveOne`'s, or the one a routed function was called with): once per
+/// reference, not per function. `session` is an id `resolve_new_id` gave.
+/// Returns the hand-over's serial, which each `resolve_run` names; the
+/// reference stays the session's current one until the next `resolve_begin`.
+#[napi]
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_begin(
+    session: u32,
+    from_node_id: String,
+    reference_name: String,
+    reference_kind: String,
+    line: f64,
+    column: f64,
+    file_path: String,
+    language: String,
+    candidates: Option<Vec<String>>,
+    row_id: Option<f64>,
+    name_tail: Option<String>,
+) -> u32 {
+    let r = resolve::outcome::Ref {
+        from_node_id,
+        reference_name,
+        reference_kind,
+        line,
+        column,
+        file_path,
+        language,
+        candidates,
+        row_id,
+        name_tail,
+    };
+    resolve::js_context::with_session(session, |s| {
+        let serial = s.current.as_ref().map_or(1, |c| c.0.wrapping_add(1));
+        s.current = Some((serial, std::rc::Rc::new(r)));
+        serial
+    })
+}
+
+/// Run the ported function `RESOLVE[id]` for the session's current reference,
+/// the hand-over `serial` (else a defer: the session's reference is another's,
+/// or the thread no longer holds it), reading the graph through `host` (the
+/// route's callback into the context the reference would read: `view` is the
+/// id of that context object, `text_view` the id its text members are kept
+/// under, `presence` the bit set of the members it has). `keeps`: whether the
+/// session keeps answers (a resolver's) or is answered by callbacks alone.
+/// `epoch` and `generation` are the resolver's: an answer the kernel kept is
+/// never used past either (see `resolve::js_context`). The answer is the
+/// record of `resolve::outcome`; a defer when the kernel cannot answer
+/// exactly. A panic is an error.
+#[napi]
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_run(
+    env: Env,
+    session: u32,
+    serial: u32,
+    keeps: bool,
+    view: u32,
+    text_view: u32,
+    epoch: u32,
+    generation: u32,
+    presence: f64,
+    id: u32,
+    host: resolve::js_context::HostFn<'_>,
+) -> Result<Buffer> {
+    if keeps {
+        resolve::js_context::enter(session, epoch, generation);
+    }
+    let current = resolve::js_context::with_session(session, |s| s.current.as_ref().filter(|c| c.0 == serial).map(|c| c.1.clone()));
+    let Some(current) = current else {
+        return Ok(resolve::outcome::encode(&resolve::outcome::Outcome::Defer("the session holds no such hand-over".into()), &[]).into());
+    };
+    let ctx = resolve::js_context::JsContext::new(&env, &host, session, keeps, view, text_view, presence as u64, current.clone());
+    let outcome = resolve::guarded_run(id, &current, &ctx).map_err(Error::from_reason)?;
+    let outcome = match ctx.deferred() {
+        Some(why) => resolve::outcome::Outcome::Defer(why),
+        None => outcome,
+    };
+    Ok(resolve::outcome::encode(&outcome, &[]).into())
+}
+
+/// Forget a session's state (its resolver is gone), freeing what it kept.
+#[napi]
+pub fn resolve_end_session(session: u32) {
+    resolve::js_context::drop_session(session);
+}
+
+/// Move a session to `epoch` and `generation` now (the resolver cleared its
+/// caches, or a batch stored edges), freeing at once what they end.
+#[napi]
+pub fn resolve_session_epoch(session: u32, epoch: u32, generation: u32) {
+    resolve::js_context::enter(session, epoch, generation);
+}
+
+/// Test support: the bytes of the answers the calling thread's sessions keep.
+#[napi]
+pub fn debug_resolve_kept_bytes() -> f64 {
+    resolve::js_context::kept_bytes() as f64
+}
+
+/// Test support: how many answers a session keeps, `[epoch-long, generation-long]`.
+#[napi]
+pub fn debug_resolve_session(session: u32) -> Vec<u32> {
+    let (a, b) = resolve::js_context::session_sizes(session);
+    vec![a as u32, b as u32]
+}
+
+/// Test support: `RESOLVE[id]` run on a context given as data (`resolve::data_context`),
+/// with no callback: the reference and the context as JSON. The outcome's record.
+#[napi]
+pub fn debug_resolve_run_on_data(id: u32, reference: String, context: String) -> Result<Buffer> {
+    let run = || -> std::result::Result<Vec<u8>, String> {
+        let r = resolve::data_context::ref_from_json(&resolve::json::parse(&reference)?)?;
+        let ctx = resolve::data_context::DataContext::from_json(&resolve::json::parse(&context)?)?;
+        let outcome = resolve::guarded_run(id, &r, &ctx)?;
+        Ok(resolve::outcome::encode(&outcome, &[]))
+    };
+    run().map(Buffer::from).map_err(Error::from_reason)
+}
+
+/// Test support: members of a context called by name through the callbacks
+/// (`resolve::probe`): `calls` a JSON list of `{"m": member, "a": [args]}`, the
+/// answers as JSON, each decoded by `JsContext` from what `host` returned. An
+/// answer the kernel could not take is the error `deferred: <why>`.
+#[napi]
+pub fn debug_resolve_members(env: Env, presence: f64, calls: String, host: resolve::js_context::HostFn<'_>) -> Result<String> {
+    let current = std::rc::Rc::new(resolve::outcome::Ref::new("", "", "calls", 1.0, 0.0, "", "unknown"));
+    let ctx = resolve::js_context::JsContext::new(&env, &host, 0, false, 0, 0, presence as u64, current);
+    let out = panic_guard::catch(|| resolve::probe::probe(&ctx, &calls)).map_err(Error::from_reason)?;
+    match ctx.deferred() {
+        Some(why) => Err(Error::from_reason(format!("deferred: {why}"))),
+        None => Ok(out),
+    }
+}
+
+/// Test support: one helper of a ported function alone (`resolve::debug_step`), as JSON.
+#[napi]
+pub fn debug_resolve_step(name: String, text: String, arg: String) -> Result<String> {
+    panic_guard::catch(|| resolve::debug_step(&name, &text, &arg)).map_err(Error::from_reason)
 }
 
 #[cfg(test)]

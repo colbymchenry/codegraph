@@ -25,6 +25,7 @@ import { SYNTH_PASSES } from './callback-synthesizer';
 import { createYielder } from './cooperative-yield';
 import { collectBeforeExit } from '../worker-teardown';
 import type { ProjectScans } from './project-scans';
+import { flushKernelRouteCounts } from './kernel-route';
 import type { UnresolvedReference } from '../types';
 
 if (!parentPort) {
@@ -58,6 +59,7 @@ port.on('message', (msg: InMessage) => {
         db.pragma('cache_size = -32000');
         const tDb = Date.now();
         queries = new QueryBuilder(db);
+        resolver?.endKernelSession();
         resolver = new ReferenceResolver(msg.projectRoot, queries);
         resolver.initialize(msg.frameworks);
         if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[pool-timing] worker open: db=${tDb - tOpen}ms init=${Date.now() - tDb}ms`);
@@ -124,6 +126,10 @@ port.on('message', (msg: InMessage) => {
       case 'close': {
         try {
           resolver?.dumpResolveProfile(`worker#${threadId}`);
+          // The native route's counts of this thread (CODEGRAPH_KERNEL_RESOLVE_STATS).
+          flushKernelRouteCounts();
+          // And what the native kernel kept for this thread's resolver, freed now.
+          resolver?.endKernelSession();
         } catch { /* diagnostics never block shutdown */ }
         try {
           db?.close();
