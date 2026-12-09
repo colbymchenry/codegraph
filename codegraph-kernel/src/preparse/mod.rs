@@ -25,6 +25,7 @@ pub mod kotlin;
 pub mod pascal;
 pub mod javascript;
 pub mod objc;
+pub mod objcpp;
 pub mod typescript;
 pub mod php;
 pub mod swift;
@@ -410,6 +411,8 @@ pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
         cpp_step if cpp::STEPS.contains(&cpp_step) => cpp::debug_step(cpp_step, text, arg),
         // Objective-C's own functions (its other two are C's, above).
         objc_step if objc::STEPS.contains(&objc_step) => objc::debug_step(objc_step, text, arg),
+        // Objective-C++'s split (`languages/objcpp.ts`), function by function.
+        objcpp_step if objcpp::STEPS.contains(&objcpp_step) => objcpp::debug_step(objcpp_step, text, arg),
         other => Err(format!("no pre-parse step {other}")),
     }
 }

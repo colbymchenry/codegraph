@@ -106,6 +106,13 @@
  * wasm extractor before the kernel applied the hook) or cut by a length
  * limit, the two calls differ, and the applied result is compared decoded
  * with the reference's extraction instead; a difference there fails.
+ * An Objective-C++ file (`.mm`), which a binary that lists the document kind
+ * `objcpp` reads whole: as written, damaged and scrambled, its split
+ * (`splitObjcpp`, every field) and the Objective-C grammar's text
+ * (`withoutObjcppItems`) are compared with the reference's in both modes, and
+ * in the extraction mode the texts of every read the kernel's document makes,
+ * in order, with the reads `extractObjcpp` makes, before the result is; the
+ * documents read and deferred by class are counted (`objcpp` line).
  * For Objective-C, `rewritesOf` names each of its three rewrites that changed
  * the text it was given (`rewriteRctExternShims`, then C's
  * `rewriteFoundationEnumMacros` and `blankLoneMacroLines` with Objective-C's
@@ -429,6 +436,7 @@ if (files.length === 0) {
 // As file:// URLs: import() rejects a bare `C:\...` path on Windows
 // (ERR_UNSUPPORTED_ESM_URL_SCHEME).
 const { extractFromSource } = await import(pathToFileURL(dist('extraction/tree-sitter.js')).href);
+const { TreeSitterExtractor } = await import(pathToFileURL(dist('extraction/tree-sitter.js')).href);
 const { initGrammars, loadGrammarsForLanguages, detectLanguage, getParser, isShopifyLiquidJson } = await import(pathToFileURL(dist('extraction/grammars.js')).href);
 const kernel = await import(pathToFileURL(dist('extraction/kernel/index.js')).href);
 const { EXTRACTORS } = await import(pathToFileURL(dist('extraction/languages/index.js')).href);
@@ -1173,6 +1181,87 @@ function sameKernelBuffers(a, b) {
 }
 const HOOK_BUDGET_MS = 60_000;
 /** One text of a language whose hook the kernel applies: the hook's output, then the two calls. */
+/**
+ * An Objective-C++ file's split as the reference defines it: dist's
+ * objcpp.js and objcpp-extractor.js run a second time each with one line
+ * appended that exports their module-local functions.
+ */
+let objcppReferenceLoaded = null;
+function objcppReference() {
+  if (objcppReferenceLoaded) return objcppReferenceLoaded;
+  const load = (file, append, require) => {
+    const code = `${fs.readFileSync(file, 'utf8')}\n${append}\n`;
+    const mod = { exports: {} };
+    new Function('exports', 'require', 'module', '__filename', '__dirname', code)(mod.exports, require, mod, file, path.dirname(file));
+    return mod.exports;
+  };
+  const splitFile = dist('extraction/languages/objcpp.js');
+  const split = load(splitFile, 'exports.__internals = { placeholder, directiveEnd, directiveName, groupEnd, OPERATOR_NAME };', createRequire(splitFile));
+  const readerFile = dist('extraction/objcpp-extractor.js');
+  const readerRequire = createRequire(readerFile);
+  const reader = load(readerFile, '', (id) => (id === './languages/objcpp' ? split : readerRequire(id)));
+  return (objcppReferenceLoaded = { split, reader });
+}
+const objcppStats = { files: 0, split: 0, splitDiffs: 0, readsDiffs: 0, documentsRead: 0, documentsDeferred: new Map() };
+/**
+ * An Objective-C++ file's three texts before any result (a `.mm` file read
+ * whole by the kernel, a document of kind `objcpp`): the split
+ * (`splitObjcpp`: the C++ grammar's text, the sends' text, the items and the
+ * spans) and the Objective-C grammar's text given the reference's items
+ * (`withoutObjcppItems`), against the kernel's (`debugPreParseStep`); then,
+ * with `reads`, the texts of every read the kernel's document makes, in
+ * order (`debugDocument('objcppRuns')`), against the reads `extractObjcpp`
+ * makes, the wasm walker reading each (the kernel off). A difference is
+ * reported and fails the sweep.
+ */
+function compareObjcppTexts(rel, source, label, reads) {
+  const k = kernel.getKernel();
+  if (typeof k.debugDocument !== 'function' || !(k.contractInfo().documents ?? []).includes('objcpp')) return;
+  const { split, reader } = objcppReference();
+  objcppStats.files++;
+  const want = split.splitObjcpp(source);
+  if (want !== null) objcppStats.split++;
+  const got = JSON.parse(k.debugPreParseStep('split_objcpp', source, ''));
+  if (JSON.stringify(got) !== JSON.stringify(want)) {
+    objcppStats.splitDiffs++;
+    report('objcpp:split-differs', `${label}: reference ${JSON.stringify(want).slice(0, 200)} kernel ${JSON.stringify(got).slice(0, 200)}`);
+    return;
+  }
+  if (want !== null) {
+    const items = want.items.map((i) => `${i.start} ${i.end}`).join(',');
+    if (JSON.parse(k.debugPreParseStep('without_objcpp_items', source, items)) !== split.withoutObjcppItems(source, want.items)) {
+      objcppStats.splitDiffs++;
+      report('objcpp:without-items-differs', label);
+      return;
+    }
+  }
+  if (!reads) return;
+  const runs = [];
+  const before = process.env.CODEGRAPH_KERNEL;
+  process.env.CODEGRAPH_KERNEL = '0';
+  try {
+    const r = reader.extractObjcpp(rel, source, (t, language) => {
+      runs.push({ language, text: t });
+      return new TreeSitterExtractor(rel, t, language).extract();
+    });
+    if (r === null) runs.push({ language: 'objc', text: source });
+  } finally {
+    if (before === undefined) delete process.env.CODEGRAPH_KERNEL;
+    else process.env.CODEGRAPH_KERNEL = before;
+  }
+  const mine = JSON.parse(k.debugDocument('objcppRuns', source, rel));
+  const n = mine.error === null ? Math.max(runs.length, mine.runs.length) : mine.runs.length;
+  for (let i = 0; i < n; i++) {
+    const a = runs[i];
+    const b = mine.runs[i];
+    if (!a || !b || a.language !== b.language || a.text !== b.text) {
+      objcppStats.readsDiffs++;
+      report('objcpp:reads-differ', `${label}: read ${i} (${a?.language}/${b?.language})${a && b ? `: ${firstDifference(a.text, b.text)}` : ''}`);
+      return;
+    }
+  }
+}
+
 function compareHook(lang, rel, source, label) {
   const k = kernel.getKernel();
   const s = hookStat(lang);
@@ -1335,6 +1424,8 @@ for (const { file, lang: fileLang, root } of files) {
     if (isDoc || !kernel.kernelAppliesPreParse(lang)) continue;
     processed++;
     compareHook(lang, rel, source, label);
+    // An Objective-C++ file's split and its texts (a document of kind `objcpp`).
+    if (lang === 'objc' && path.extname(file).toLowerCase() === '.mm') compareObjcppTexts(rel, source, label, false);
     continue;
   }
   processed++;
@@ -1388,8 +1479,21 @@ for (const { file, lang: fileLang, root } of files) {
     // deferred is the wasm extractor's on both arms. (Counted apart from the
     // per-file deferrals below; the summary line reports them.)
     engineMm++;
+    // With a binary that reads it whole (a document of kind `objcpp`): its
+    // split and the texts of its reads first, then the document read or
+    // deferred, by class (the deferred one is the reference's, parts and all).
+    compareObjcppTexts(rel, source, label, true);
+    const documentsBefore = documentCalls.get('objcpp') ?? 0;
+    lastDocumentError = null;
     const before = { ...objcCalls };
     kres = extractFromSource(rel, source, lang);
+    if ((documentCalls.get('objcpp') ?? 0) > documentsBefore) {
+      if (lastDocumentError === null) objcppStats.documentsRead++;
+      else if (lastDocumentError.includes('defer:')) {
+        const cls = lastDocumentError.slice(lastDocumentError.indexOf('defer:') + 6).trim().split(':')[0];
+        objcppStats.documentsDeferred.set(cls, (objcppStats.documentsDeferred.get(cls) ?? 0) + 1);
+      }
+    }
     const calls = objcCalls.calls - before.calls;
     if (calls > 0 && objcCalls.deferred - before.deferred === calls) {
       report('mm-objc-parts-all-deferred', rel);
@@ -1510,6 +1614,10 @@ if (hooks) {
       if (x.diffs > 0) worst = 1;
     }
   }
+  if (objcppStats.files > 0) {
+    console.log(`objcpp (.mm split): ${objcppStats.files} texts, ${objcppStats.split} split, ${objcppStats.splitDiffs} differences`);
+    if (objcppStats.splitDiffs > 0) worst = 1;
+  }
   console.log(`kernel failures (neither defer: nor timeout:): ${kernelFailures.length}`);
   for (const f of kernelFailures.slice(0, maxSamples)) console.log(`    ${f.length > 400 ? f.slice(0, 400) + '…' : f}`);
   for (const [cat, { count, samples }] of [...buckets.entries()].sort((a, b) => b[1].count - a[1].count)) {
@@ -1541,6 +1649,13 @@ console.log(
       ? ` | ${files.length} files, ${damage} damaged copies and ${scramble} scrambled texts each, seed ${seed}`
       : '')
 );
+if (objcppStats.files > 0) {
+  console.log(
+    `objcpp (.mm read whole): ${objcppStats.files} texts, ${objcppStats.split} split, ${objcppStats.splitDiffs} split differences, ` +
+      `${objcppStats.readsDiffs} read differences; documents read ${objcppStats.documentsRead}, deferred ` +
+      `${[...objcppStats.documentsDeferred].map(([c, n]) => `${c} ${n}`).join(', ') || 'none'}`
+  );
+}
 console.log(`deferred by reason: ${deferReasons.size === 0 ? 'none' : ''}`);
 for (const [reason, n] of [...deferReasons.entries()].sort((a, b) => b[1] - a[1])) console.log(`    ${n}  ${reason}`);
 for (const [format, s] of documentStats) {
@@ -1588,4 +1703,6 @@ if (kernelFailures.length > 0) {
   console.error(`${kernelFailures.length} kernel failure(s) — each is a finding`);
   process.exit(1);
 }
+// An Objective-C++ file's split or reads that differ is a finding before any result.
+if (objcppStats.splitDiffs + objcppStats.readsDiffs > 0) process.exit(1);
 process.exit(filesWithDiffs > 0 ? 1 : 0);

@@ -8,6 +8,8 @@ layer that applies those hooks in the kernel itself, which C#, TypeScript and TS
 languages to use, then JavaScript and JSX, then ArkTS (TypeScript's hook under its own id). One
 pass that is no hook moved into the kernel beside them: the CommonJS references of a whole file
 (`commonJsRequireRefs`), which TypeScript read after the kernel's call.
+The last TypeScript reader that stood in front of the kernel for a routed language moved in too:
+an Objective-C++ file's (`extractObjcpp`, "Objective-C++" below), read whole as a document.
 
 The rule is the kernel's rule: the TypeScript hook is the reference. The kernel's hook writes the
 same text, unit for unit, and the extraction that follows is the reference's, object for object in
@@ -1347,6 +1349,198 @@ CoolMallArkTS and the OpenHarmony samples.
   extraction should be.
 
 
+## Objective-C++
+
+**Not a hook.** An Objective-C++ file (`.mm`) was the last file of a routed language a TypeScript
+extractor read in front of the kernel: `extractFromSource` handed it to `extractObjcpp`
+(`objcpp-extractor.ts`), which splits it by its text (`splitObjcpp`, `languages/objcpp.ts`), reads
+the C++ items with the C++ grammar, checks that read against the text (`checkCppPass`), splits again
+with the items the grammar misread left to Objective-C when there are any, reads the file with the
+kept items blanked with the Objective-C grammar (`withoutObjcppItems`), reads the message sends of
+the C++ items alone with the Objective-C grammar, and merges the three results. Each read is
+`extractWithGrammar(filePath, text, language)`: the language's hook (C++'s with the `.mm` path,
+Objective-C's), the grammar, the walker, through the kernel where the language routes. The kernel
+now does all of it.
+
+**A document of kind `objcpp` in an `objc` file**, by the layer's own rules
+(`docs/design/kernel-documents.md`): the file's text is split by its own scanner, parts of two
+languages are read with those languages' walkers, and their results are merged into one file's.
+The language is the file's (`objc`), the one decode stamps; a C++ node carries
+`{"language":"cpp"}` in its extra JSON, which decode applies after it (the wire anticipated it), and
+a reference its language in its own byte (`cpp` for the C++ read's, `objc` for the sends'), with the
+file's path flag. A Delphi form is the precedent of a kind read in files of a grammar language;
+unlike a form, an Objective-C++ file is not every file of its extension's language a project's
+mapping can give it (a `.mm` given `cpp` is read as C++, and `extractObjcpp` runs only when the C++
+grammar is loaded), so the kind is not derived from the path: the Objective-C++ branch of
+`extractFromSource` names it, as the CFML branch names a `.cfs` file's `cfml`
+(`tryKernelExtract(…, 'objc', 'objcpp')`), and so does the parse worker for its fast path
+(`tryKernelExtractRaw`'s new optional `documentKind`). A call that names no kind is a language's,
+whatever its path: the reads of a `.mm` file the reference makes one by one, on a deferral, are
+`cpp` and `objc` texts, and the defer and timeout memos keep the document and its reads apart by
+the kind. The document is routed with `objc` (`CODEGRAPH_KERNEL_LANGS=objc`), and read only when
+the reference could read each of its parts (the C++ and the Objective-C grammars loaded,
+`DOCUMENT_PART_GRAMMARS`); it is handed over as written (a named document takes no hoist, whatever
+hook its language has). `cpp` and `objc` are read inside the document by the same entry a whole
+file of the language is read by (`preparse::apply`, then the walker): they are not
+`PART_LANGUAGES` of `doc/parts.rs`, whose part errors mode and CommonJS pass are for script parts
+(neither language reads CommonJS references); the C++ and Objective-C walkers write one error, the
+warning for a tree with no symbol, which the document reads as `checkCppPass` and the merge do.
+
+**The contract.** `contractInfo().documents` lists `objcpp`; `preParse` gains nothing. That entry
+is the field: an older route never asks `extractDocument` for the kind (its `documentKindOf`
+knows none for a `.mm`), so its calls (`extractFileAsWritten` for each read) mean what they meant;
+this route with a binary that lists no `objcpp` reads every `.mm` file as before, through
+`extractObjcpp` and its reads (the tests play such a binary with the entry deleted and the kind
+refused). Nothing new is written by an existing export.
+
+**`null` is an answer.** Where `extractObjcpp` returns null (no C++ in the file, by the first test
+or by the split; a block keyword inside a body; a C++ read with an error of severity `error`; a
+symbol outside every item; the second split naming nothing; the second read still misreading an
+item or placing a symbol outside them; nothing C++ kept) the document gives the Objective-C reading
+of the whole file, which is `extractWithGrammar(filePath, source, 'objc')`, the reads before it
+made all the same. The first test is `splitObjcpp`'s own pattern, read exactly on the file's
+bytes, so a `.mm` with no C++ (half of the real ones) costs one scan and the Objective-C read.
+
+**Deferrals.** A read the kernel cannot make as the reference's run makes it defers the whole
+document, and the reference reads the file, its reads through the kernel one by one: a walker that
+defers (`part-deferred`: a C++ read with a tree with an error and a character outside ASCII, C++
+being on policy `Ascii`), a parse past the document's budget (`part-timeout`; the reference gives
+each read a budget of its own, the document has one), an error a walker wrote that is not the
+warning for a tree with no symbol (`part-errors`, which no walker writes), a text the kernel cannot
+hold (no read can be given one: a pair is kept or blanked whole). A C++ read with an error of
+severity `error` is in the reference a parse that failed (a timeout, an exception): the kernel's
+walker writes none, its timeout is the deferral above.
+
+**The split, ported.** `preparse/objcpp.rs` is `splitObjcpp` statement for statement, with
+`placeholder`, `directiveEnd`, `directiveName`, `groupEnd`, `withoutObjcppItems`, and what they
+read from `cpp-brace-scopes.ts` (`isBlank`, `isWordStart`, `isWordChar`, `lineCommentEnd`,
+`skipBlank`, `wordEnd`, `quotedEnd`), over a unit type a byte and a UTF-16 unit both are: a text all
+ASCII is split as its bytes, any other as its code units, and the outputs are the reference's unit
+for unit. `doc/objcpp.rs` is `extractObjcpp` with `checkCppPass`, `lineStartsOf`,
+`lastStartingBefore` and a `NestedIntervals` on signed offsets. What the port had to keep:
+
+- **Reads past the ends.** `charCodeAt` past either end is NaN, which no class holds (`isWordStart`
+  is `c >= 128` for the rest, and `NaN >= 128` is false); `charCodeAt(prevEnd - 2)` at the file's
+  start is NaN too. A backslash in a literal takes the unit after it and may step past the end.
+- **Frames are shared.** A bracket's frame is an object the scan's stack and every `#if` group's
+  copy of it (`stack.slice()`) share: a branch that marks a frame (two values in a row: a send) marks
+  it for the next branch, which can pop the same frame again and record a second span from the same
+  `[`. The port keeps every frame in one arena for the whole scan, the stacks as its indexes. A group
+  outlives the item it was opened in and can hand that item's frames to the next.
+- **Two passes over lists are counts.** `wrappers.includes(true)` at every item and `finish`'s loop
+  over every open group are a count of `true` wrappers and of the open groups the current item
+  pushed (only its own scan can push a group under its index): the same answers in one step, where a
+  file of thousands of unclosed `#if`s made each item read them all.
+- **`OPERATOR_NAME`** on the 64 units after `operator`, decided over every reading the engine can
+  take: the first four alternatives start with a unit no space is, so they match only after every
+  leading space; the lazy class-run fifth holds `\s` in its class, so `^\s*` giving spaces back to it
+  makes it hold for the run of its class from the slice's start followed by `(` (`operator (int x)`
+  is an operator to it, `operator new[](` is not).
+- **The first test** (`::`, `[\w>]\{`, the keyword list with `\w+_cast`) is a scan of ASCII word
+  runs: each word alternative must be a whole run, and `\w+_cast\b` gives back from the run until
+  `_cast` ends it (a run of six units or more).
+- **Edits and spans** are sorted as the reference sorts them (stable by position; spans by start,
+  then the longer first) and only the outermost span is kept. An edit can reach past its item's end
+  (`^{ ` rewritten as `[]{` where the item ends at the `{`): the text written is then a unit longer
+  than the file, and the next item's blanks start where the source's do, as the reference's do.
+- **Offsets** come from lines and UTF-16 columns on the file's line starts by `\n`
+  (`(lineStarts[line - 1] ?? source.length) + column`); a function's interval opens one before its
+  start (`owners.add(start - 1, …)`), -1 for one that starts the file.
+
+**Speed and size.** The split is one pass; nothing per item reads the file again (the template
+parameter and `typeof` scans read to their own end, as the reference's do). A text all ASCII is
+split as its bytes, with no conversion; the reads are three parses where the reference makes three
+too. The numbers are under "Results" below.
+
+**Test support**: `debugPreParseStep` answers the split's functions by their names in snake case
+(`split_objcpp` with the offsets it leaves to Objective-C as its argument, and `_bytes`;
+`without_objcpp_items` with the items as `start end` pairs; `placeholder`; `directive_end`,
+`directive_name`; `group_end`; `operator_name`; `may_split` and `_bytes`), `check_cpp_pass` given a
+C++ result (its nodes' kinds, lines and columns, and its errors' severities), `line_of`
+(`lineStartsOf` and `lastStartingBefore`) and `split_objcpp_time`; `debugDocument('objcppRuns')`
+gives the texts of every read the document makes, in order. `__tests__/objcpp-reference.ts` loads
+`objcpp.ts` and `objcpp-extractor.ts` as they are with one line appended to each that exports their
+module-local functions, and reads the first test out of the module's text. The merge alone is
+compared by handing the reference's `extractObjcpp` the kernel's own reads.
+
+**Not here**: the C++ macro-method pass (`appendCppMacroMethods`) is made by `extractFromSource`
+for a file of language `cpp` only; no `.mm` file gets it, from either reader.
+
+### Results (Objective-C++)
+
+Measured on macOS, on the Objective-C++ files of eight projects: React Native (`React`,
+`Libraries`, `ReactCommon`, `ReactApple`), realm-swift, Texture, WebKit's `WebCore/platform`,
+Firestore of firebase-ios-sdk, gecko's `widget/cocoa`, electron's `shell` and opencv's `modules`:
+1,178 `.mm` files, 607 of which the split finds C++ in.
+
+- **The split and its texts, real files** (as written): 0 differences in the split (every field:
+  the C++ text, the sends' text, the items, the spans), in the Objective-C text, in each function
+  alone at the places each file asks it about (81,338 checks), on bytes against units, and in the
+  texts of every read the document makes, in order (2,235 reads), against the reads
+  `extractObjcpp` makes. The reference's exits reached by real files: no C++ (571), merged with sends
+  (432) and without (159), merged after a second split (9, WebKit's and gecko's), nothing C++ kept
+  (7).
+- **Damaged and scrambled** (three damaged copies and four scrambled texts of each file, two seeds):
+  18,848 texts, 0 differences in any of the above or in the result; the second split naming nothing
+  (35) and a second read that still misreads an item (1) reached as well.
+- **Random-token texts** from the split's vocabulary (whole shapes of every branch, the reference's
+  reads at the ends, characters outside the BMP and JavaScript's spaces, a third of them sparse so
+  that one shape is a text's only C++; two seeds): 200,000 texts, 0 differences in 5,099,803 checks
+  of the split and its functions; 20,000 of them read whole, 0 differences in the reads, the merge
+  alone and the result (161 deferred, each a C++ read with a tree with an error and a character
+  outside ASCII, and 2 parses past the sweep's budget of 3 seconds; the fallback of each read as the
+  reference reads it).
+- **Extraction**, the route against `CODEGRAPH_KERNEL=0`, full objects in order: the eight projects'
+  2,378 Objective-C files (`.m`, `.mm`, `.h`): 0 differences; of the 1,178 `.mm` files the kernel
+  read 1,172 whole and deferred 6 (`part-deferred`: a C++ read with a tree with an error and a
+  character outside ASCII), whose fallback is the reference's too. Damaged and scrambled (three
+  damaged copies and four scrambled texts of each file, two seeds): 30,974 Objective-C texts, 18,848
+  of them `.mm`, 0 differences (250 documents deferred, the same class); the parse worker's fast path
+  and its transport against the reference on the fixtures and the test shapes.
+- **The merge alone**, the reference's `extractObjcpp` given the kernel's own reads, on every text
+  above: 0 differences; and given C++ results no walker gives (a function from where a send starts,
+  a misread item read twice, a symbol outside every item), in the tests.
+- **Graphs**: WebKit's `WebCore/platform`, Texture and React Native indexed whole, the regression
+  gate's two projects that hold a `.mm` file (a Fabric view and a TurboModule) and the test fixtures:
+  the same as the base build's, kernel on and off.
+- **Planted faults** (one at a time, in a separate build of the port, each against 20,000 random
+  texts, the 1,178 real files and 2,000 random texts read whole): a class one unit short (`$` no word
+  start: 10 splits of the random texts), a run that no longer gives back (`^\s*` keeping its spaces
+  from `OPERATOR_NAME`'s last alternative: 223 splits, 26 results), an anchor dropped (`_cast`
+  anywhere in a word run: 2 first tests), a resume point off by one (a block comment in `skipBlank`
+  resuming one unit early: 764 splits, 14 results), the first test narrower (`>{` left out: 473
+  splits), a limit off by one (a raw string's delimiter of 16 units refused: 92 splits, 4 results),
+  the spans' tie broken the other way (412 splits, 4 results), the bracket frames copied at an
+  `#if` instead of shared (292 splits; one WebKit file, `MediaDeviceRoute.mm`, whose result
+  differs), a symbol ending at its item's end counted as misread (95 real files read again, 190
+  results), the C++ language not carried on a C++ reference (1,140 results of 570 real files), and a
+  function's interval opened at its start instead of one unit before it, refused by the test that
+  gives both merges a function starting where a send does (no real or random text reaches it through
+  the C++ walker). In a first round seven of them (the `$`, the give-back, the narrower first test,
+  the 16-unit delimiter, the spans' tie, the copied frames, the interval) passed every real and
+  random text; the vocabulary then took their shapes (a `$` word, `operator (`, sparse texts whose
+  one C++ shape is a lone `>{`, delimiters of 15, 16 and 17 units, brackets closed in two branches of
+  an `#if`, which also showed that two spans can start at one `[`: a frame popped in each branch),
+  and the resume point, refused by 2 random texts of the first round and none of the second, took a
+  comment between a keyword and what the scan reads after it.
+- **Speed** (macOS, medians of seven interleaved rounds, this build against the base build, whose
+  route read a `.mm` file with `extractObjcpp` and its reads through the kernel). The split alone,
+  the kernel's against `splitObjcpp`: React Native's 257 `.mm` files 5.9 against 85.4 ms,
+  realm-swift's 50 3.2 against 41.8 ms, Texture's 264 6.7 against 33.6 ms; generated files of 0.3,
+  1.2 and 3.9 MB, linear in every shape: no C++ (the first test) 0.5 / 2.0 / 6.2 against 1.1 / 4.2 /
+  13.6 ms, thousands of small C++ functions with a send each 3.2 / 11.9 / 39.0 against 18.4 / 89.9 /
+  309.4 ms, one C++ function of megabytes 2.3 / 8.8 / 29.4 against 18.0 / 71.5 / 277.1 ms, thousands
+  of `#if` groups around items 2.2 / 8.6 / 29.1 against 20.1 / 134.0 / 475.1 ms, an `@implementation`
+  of thousands of methods beside one C++ function 0.5 / 2.1 / 6.3 against 31.7 / 136.6 / 461.9 ms.
+  The whole file through the engine: the `.mm` files of React Native 614 against 733 ms, realm-swift
+  384 against 403 ms, Texture 525 against 564 ms; the generated files at 3.9 MB 1.12 against 1.61 s
+  (`#if` groups), 1.37 against 1.83 s (functions with sends), 1.18 against 1.65 s (one function), 2.64
+  against 3.15 s (methods), 0.65 against 0.66 s (no C++), each linear. Whole-repository extraction
+  (`.m`, `.mm` and `.h`): React Native 1,203 against 1,326 ms, Texture 737 against 759 ms,
+  realm-swift 1,291 against 1,226 ms, where its `.mm` files took 384 against 403 ms and the rest,
+  read the same way by both builds, 907 against 823 ms (other jobs ran on the machine beside the
+  measurement).
+
 ## A recipe for one more language's hook
 
 1. **Read the reference whole**: the hook and every function it calls, and every place
@@ -1489,3 +1683,17 @@ CoolMallArkTS and the OpenHarmony samples.
    the same references itself, would have stored each twice (the buffer layout did not change, so
    nothing refused the pair); a test that played an older binary by deleting the contract's field
    alone showed the same doubling.
+21. **A reader that is no hook** (Objective-C++'s `extractObjcpp`): port it on the document layer,
+   a kind in the file's language. Where the kind is not every file of a language its extension can
+   give, the caller names it (`tryKernelExtract`'s `documentKind`, the parse worker's too), and a
+   call that names none stays a language's, so the reader's own reads, made one by one on a
+   deferral, are never taken for the document; the memos key on the kind. A named document is read
+   as written: no hoist, whatever hook its language has. Each of the reference's reads (`run`) is
+   the kernel's entry for that language (the hook, then the walker), under the document's guards; a
+   read that would defer or time out defers the document. Test the merge alone by giving both the
+   reference's reader and the kernel's the same reads' results (`debugObjcppReads`): a reader's exit
+   that no walker's result reaches is reached that way.
+22. **Objects the reference shares**: a JavaScript array copied with `slice()` holds the same
+   objects (Objective-C++'s bracket frames, kept by each `#if` group), and a change made through one
+   copy is seen through the other; port them as indexes into one arena, never as copies, and plant
+   the copy as a fault to see the vocabulary reach it (brackets closed in two branches of an `#if`).

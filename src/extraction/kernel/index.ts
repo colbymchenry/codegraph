@@ -79,6 +79,21 @@
  * Foundation enum macros and the lone macro lines it shares with C) keeps the
  * text's length and reads nothing as written; an Objective-C++ file's
  * Objective-C parts are handed over as written too.
+ * An Objective-C++ file (`.mm`) is read whole where the binary reads documents
+ * of kind `objcpp` (2026-12-08): a document in an `objc` file, named by the
+ * Objective-C++ branch of extractFromSource and by the parse worker
+ * (tryKernelExtract's and tryKernelExtractRaw's `documentKind`, as a `.cfs`
+ * file's `cfml` is named), routed with `objc`, read only when the reference
+ * could read each of its parts (the C++ and the Objective-C grammars loaded).
+ * The kernel splits it, reads its C++ items, its Objective-C and its message
+ * sends with those languages' hooks and walkers, and merges them as
+ * extractObjcpp does; where extractObjcpp gives null it gives the Objective-C
+ * reading of the whole file. The document is handed over as written (no
+ * hoist, whatever hook its language has). A document that defers (a part
+ * whose walker defers, a parse past the budget) is extractObjcpp's, its parts
+ * through this route one by one as above; so is every `.mm` file with a
+ * binary that reads no such document. A call that names no kind is a
+ * language's, whatever its path: an Objective-C++ file's part.
  *
  * CommonJS references (`commonJsRequireRefs`, a `require('./x')` as the
  * file's import of the module): for a language the binary lists in
@@ -365,6 +380,8 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // (docs/design/kernel-error-trees.md): no Objective-C file defers for a
   // parse error, so none is parsed by both engines. A `.mm` reaches the kernel in parts
   // (objcpp-extractor.ts): its Objective-C parts here, its C++ parts as C++.
+  // Since 2026-12-08 it is read whole, a document of kind `objcpp` routed with
+  // `objc` (the header), where the binary reads one; in parts where it defers.
   // Parity 0-diff in emission order on AFNetworking / SDWebImage / Texture /
   // YYKit / realm-swift / FLEX / RestKit / ShareKit / CocoaLumberjack /
   // asi-http-request (3,314 files, 364 read from a tree with an error, 318
@@ -562,6 +579,8 @@ const DOCUMENT_PART_GRAMMARS: Record<string, readonly Language[]> = {
   liquid: [],
   dfm: [],
   razor: ['csharp', 'javascript', 'typescript'],
+  // An Objective-C++ file's reads: its C++ items, its Objective-C, its message sends.
+  objcpp: ['cpp', 'objc'],
 };
 
 /** Whether the kernel reads documents of `kind` now: in the binary, and the reference's grammars for its parts loaded. */
@@ -575,8 +594,17 @@ function documentRoute(filePath: string, language: Language): string | undefined
   return kind !== undefined && isRouted(language) && documentReadable(kind) ? kind : undefined;
 }
 
+/**
+ * The language of a document kind its caller names that is no language's
+ * every file: an Objective-C++ file (`.mm`) is kind `objcpp` in an `objc`
+ * file, named by the Objective-C++ branch of extractFromSource, and routed
+ * with `objc`.
+ */
+const NAMED_KIND_LANGUAGES: Readonly<Record<string, Language>> = { objcpp: 'objc' };
+
 /** The language a document kind is routed by: the one whose files are all documents of it (`cfml` for kind `cfml`). */
 function kindLanguage(kind: string): Language | undefined {
+  if (NAMED_KIND_LANGUAGES[kind] !== undefined) return NAMED_KIND_LANGUAGES[kind];
   return (Object.keys(DOCUMENT_KINDS) as Language[]).find((language) => DOCUMENT_KINDS[language] === kind);
 }
 
@@ -627,6 +655,9 @@ function preParsedSource(filePath: string, source: string, language: Language): 
  * as written by its kind's reader.
  */
 function hoistedSource(filePath: string, source: string, language: Language, documentKind?: string): string | undefined {
+  // A document named by its caller is read from its text as written too,
+  // whatever hook its file's language has (Objective-C's, for a `.mm` file).
+  if (documentKind !== undefined) return source;
   if (documentKind === undefined && documentKindOf(filePath, language) === undefined && kernelAppliesPreParse(language)) {
     return undefined;
   }
@@ -901,16 +932,20 @@ export interface KernelRawResult {
 export function tryKernelExtractRaw(
   filePath: string,
   source: string,
-  language: Language
+  language: Language,
+  // A document kind the caller names, as tryKernelExtract's (an
+  // Objective-C++ file's `objcpp`, from the parse worker).
+  documentKind?: string
 ): KernelRawResult | null {
-  if (!kernelRoutes(language) || POST_PASSES[language] || unreadDocument(filePath, language)) return null;
+  if (documentKind !== undefined ? !namedDocumentRoutes(documentKind) || POST_PASSES[language] : !kernelRoutes(language) || POST_PASSES[language] || unreadDocument(filePath, language)) return null;
+  const kind = documentKind ?? documentKindOf(filePath, language);
   if (!source.isWellFormed()) return null; // a lone surrogate half: the reference's (see tryKernelExtract)
   const kernel = getKernel();
   if (!kernel) return null;
-  if (kernelDeferred(filePath, source, language)) return null; // already deferred
-  if (takeTimedOut(filePath, source, language) !== null) return null; // already timed out
+  if (kernelDeferred(filePath, source, language, kind)) return null; // already deferred
+  if (takeTimedOut(filePath, source, language, kind) !== null) return null; // already timed out
   // Undefined: the kernel applies the language's hook itself (hoistedSource).
-  const pre = hoistedSource(filePath, source, language);
+  const pre = hoistedSource(filePath, source, language, documentKind);
   if (pre !== undefined && pre !== source && !pre.isWellFormed()) return null;
   // Its signatures come from the source as written, which needs the decoded path.
   if (pre !== undefined && keepsReExportsAsWritten(source, pre, language)) return null;
@@ -918,13 +953,13 @@ export function tryKernelExtractRaw(
   // to the text the hook wrote where that is longer (ranPast).
   const budgetMs = indexParseBudgetMs((pre ?? source).length);
   try {
-    const buffers = kernelExtract(kernel, filePath, source, pre, language, budgetMs);
+    const buffers = kernelExtract(kernel, filePath, source, pre, language, budgetMs, documentKind);
     const meta = buffers.meta;
     if (meta.readUInt8(LAYOUT_META.version) !== LAYOUT_ABI) {
       throw new Error(`kernel buffer ABI ${meta.readUInt8(0)} != expected ${LAYOUT_ABI}`);
     }
     if (pre !== undefined && storesStandIn(source, pre, language, buffers.arena)) {
-      deferSlot = { filePath, source, language, kind: documentKindOf(filePath, language), pre };
+      deferSlot = { filePath, source, language, kind, pre };
       return null;
     }
     const counts = {
@@ -944,12 +979,12 @@ export function tryKernelExtractRaw(
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (message.includes('defer:')) {
-      deferSlot = { filePath, source, language, kind: documentKindOf(filePath, language), pre };
+      deferSlot = { filePath, source, language, kind, pre };
       return null;
     }
     // The decoded path (extractFromSource) records the timeout from the slot.
     if (message.startsWith('timeout:')) {
-      timeoutSlot = { filePath, source, language, kind: documentKindOf(filePath, language), budgetMs: ranPast(message, pre, budgetMs) };
+      timeoutSlot = { filePath, source, language, kind, budgetMs: ranPast(message, pre, budgetMs) };
       return null;
     }
     if (!warned.has(language)) {

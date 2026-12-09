@@ -11105,9 +11105,15 @@ export function extractFromSource(
     // An Objective-C++ file's C++ is read with the C++ grammar and the rest
     // with the Objective-C one (objcpp-extractor.ts); null when it has no C++
     // in it, and it is read as Objective-C alone, like a `.m` file.
+    // Read whole by the native kernel first where it routes (a document of
+    // kind `objcpp` in an `objc` file, named here: kernel/index.ts), which
+    // gives the Objective-C reading itself where the reference gives null;
+    // by extractObjcpp otherwise, the reference and the fallback when the
+    // kernel defers, its parts through the kernel one by one.
     const objcpp =
       detectedLanguage === 'objc' && fileExtension === '.mm' && isGrammarLoaded('cpp')
-        ? extractObjcpp(filePath, source, (text, language) => extractWithGrammar(filePath, text, language))
+        ? tryKernelExtract(filePath, source, 'objc', 'objcpp') ??
+          extractObjcpp(filePath, source, (text, language) => extractWithGrammar(filePath, text, language))
         : null;
     result = objcpp ?? extractWithGrammar(filePath, source, detectedLanguage);
     // C++ methods the file's own macros define, read from the original source

@@ -48,6 +48,12 @@
  *      units, the cheap test, and the hook's output kept the same length.
  *   3f. ArkTS: TypeScript's hook under its own id, its re-exports read as
  *      written in the kernel, the route, an older binary, a deferral.
+ *   3m. Objective-C++: a `.mm` file read whole by the kernel, a document of
+ *      kind `objcpp` (`splitObjcpp` and each of its functions alone, the
+ *      reference's module-local ones too; the texts of the reads in order;
+ *      `checkCppPass` alone; the merge alone; every exit of `extractObjcpp`;
+ *      a part that defers or runs past the budget; an older binary and an
+ *      older route; the parse worker's fast path; the kill switch).
  *   3g. The CommonJS references of a whole file (`commonJsRequireRefs`),
  *      written by the kernel after its walker's rows for a binary that lists
  *      them (`contractInfo().commonJsRequires`): the references alone, every
@@ -118,6 +124,9 @@ import { resolveParseBudgetMs, resolveParseTimeoutMs } from '../src/extraction/p
 import { cPreParseReference, referenceStep, compositionInputs, C_COMPOSITION } from './c-preparse-reference';
 import { cppPreParseReference, cppCompositionInputs, cppReferenceStep, CPP_COMPOSITION, CPP_SPAN_STEPS } from './cpp-preparse-reference';
 import { objcPreParseReference, objcReferenceStep } from './objc-preparse-reference';
+import { objcppReference, type ObjcppReference } from './objcpp-reference';
+import { splitObjcpp } from '../src/extraction/languages/objcpp';
+import { TreeSitterExtractor } from '../src/extraction/tree-sitter';
 import { rewriteRctExternShims } from '../src/extraction/languages/objc-rn-extern';
 import { renameReservedJsxNames } from '../src/extraction/languages/jsx-reserved-names';
 import { commonJsRequireRefs } from '../src/extraction/commonjs-requires';
@@ -661,10 +670,16 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
 
     it('a part read one by one (the Objective-C++ extractor\'s extractWithGrammar): each part given as written, its hook applied in the kernel', () => {
       const text = fixture('torture-objcpp.mm');
-      const routed = kernelCalls(() => extractFromSource('src/torture-objcpp.mm', text, 'objc'));
+      // A binary that reads `.mm` files whole (3m) is handed the file as written, once.
+      const whole = kernelCalls(() => extractFromSource('src/torture-objcpp.mm', text, 'objc'));
+      expect(whole.calls.map((c) => c.fn)).toEqual(['extractDocument']);
+      expectSame('objcpp document', whole.value, reference('src/torture-objcpp.mm', text, 'objc'));
+      // Read one by one, the extractor's way (the reference and the fallback): each read through the route.
+      const routed = kernelCalls(() =>
+        objcppReference().extractObjcpp('src/torture-objcpp.mm', text, (t, language) => tryKernelExtract('src/torture-objcpp.mm', t, language)!)!
+      );
       expect(routed.calls.length).toBeGreaterThan(0);
-      // Both of its languages are listed (the route decides by language and the .mm is no document
-      // yet): each part is handed over as written, and the kernel applies the C++ hook with the .mm's
+      // Both of its languages are listed (the route decides each read by its language): each part is handed over as written, and the kernel applies the C++ hook with the .mm's
       // path, as the reference does, and Objective-C's.
       expect(routed.calls.every((c) => c.fn === 'extractFileAsWritten'), 'each part as written').toBe(true);
       expect(new Set(routed.calls.map((c) => c.language)), 'both languages are read').toEqual(new Set(['cpp', 'objc']));
@@ -2203,6 +2218,414 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
     });
   });
 
+  // --- 3m. Objective-C++ ----------------------------------------------------------------
+
+  describe('3m. Objective-C++: a .mm file read whole by the kernel (document kind objcpp)', () => {
+    const PAIR = '\u{1F600}';
+    const MM = (text: string): ReturnType<ObjcppReference['splitObjcpp']> => objcppReference().splitObjcpp(text);
+    /** One shape each: every exit of extractObjcpp, every way an item is found to be C++, every rewrite in one. */
+    const SHAPES: Array<[string, string, string]> = [
+      // [name, the exit the reference takes, text]
+      ['no C++ (the first test)', 'objc', '@interface A : NSObject\n- (void)m;\n@end\n@implementation A\n- (void)m { [self n]; }\n@end\n'],
+      ['the first test passes and no item names anything', 'objc', 'using namespace std;\nclass Forward;\n@interface A\n@end\n'],
+      ['a block keyword inside a body', 'objc', 'void f() { int x{1}; @interface A\n@end\n}\n'],
+      ['nothing C++ kept', 'objc', 'auto x = [](int a) { return a; };\nint y;\n'],
+      ['a C++ class and an Objective-C class', 'merged', 'namespace engine {\nclass Counter {\n public:\n  int increment() { return ++value_; }\n private:\n  int value_;\n};\n}\n@interface Bridge : NSObject\n@end\n'],
+      ['a C++ function with no send', 'merged', 'template <typename T> T f(T x) { return x; }\n'],
+      ['sends in C++ functions, nested, in a lambda and a block', 'merged', 'int C::f(id o) {\n  [o run:[[A alloc] init]];\n  auto g = [&](int x) { return [o value:x]; };\n  dispatch_async(q, ^{ [o done]; });\n  return 0;\n}\n'],
+      ['a misread item read again as Objective-C', 'merged', 'int f() { return nullptr; } - (void)m { }\nint g() { return nullptr; }\n'],
+      ['the second split names nothing', 'objc', '}\n[[A alloc] init] != C::~C() { } - (void)m { }\nvirtual\n'],
+      ['#if groups around items and inside one', 'merged', '#if A\nint p() { return static_cast<int>(1); }\n#else\nint p() { return static_cast<int>(2); }\n#endif\nint q(int x) {\n#if DEBUG\n  return [o a:x];\n#else\n  return x;\n#endif\n}\n'],
+      ['literals, selectors, blocks, qualifiers, typeof and for-in in a C++ item', 'merged', 'void C::m(NSArray *list) {\n  __weak typeof(self) weakSelf = self;\n  NSDictionary *d = @{@"a": @1, @"b": @[@2, @(x)]};\n  SEL s = @selector(a:b:);\n  for (id x in list) { [x run]; }\n  @autoreleasepool { f(); }\n  @synchronized(self) { g(); }\n  int (^add)(int, int) = ^int(int a, int b) { return a + b; };\n  NSString *t = (__bridge NSString *)r;\n}\n'],
+      ['raw strings, digit separators, operators, a constructor and a try block', 'merged', 'static const char *r = R"x(a ) "b" {)x";\nconstexpr int k = 1\'000;\nstruct S { S() : a_{1}, b_(2) {} S& operator<<(int x) { return *this; } bool operator()() const { return true; } int a_, b_; };\nint t() try { return 1; } catch (...) { return 0; }\n'],
+      ['namespaces, linkage blocks and a forward declaration', 'merged', 'namespace a {\nnamespace {\nint hidden() { return nullptr != 0; }\n}\n}\nextern "C" {\nint c_entry(int x);\n}\nextern "C" int c_def(void) { return a::hidden(); }\nclass Later;\n'],
+      ['characters outside the BMP in and around C++ items', 'merged', `${PAIR}\nint ${PAIR}f() { return [${PAIR}a ${PAIR}b:@"${PAIR}"]; }\nnamespace ${PAIR} {\nclass ${PAIR}C { int ${PAIR}x; };\n}\n${PAIR}`],
+      ['comments that end an item\'s line, and a lone macro', 'merged', 'NS_ASSUME_NONNULL_BEGIN\nint a() { return nullptr; } // a\'s\n/* b */ int b() { return nullptr; }\nNS_ASSUME_NONNULL_END\n'],
+      ['an edit past its item\'s end: the C++ text a unit longer than the file', 'merged', 'namespace a::^{ int x; }\nint f() { return nullptr; }\n'],
+      ['a $ in names, operator with a space, a lone >{, a raw delimiter of 16 units', 'merged', 'int $f(int a$b) { return g(vector<int>{a$b}); }\nstruct O { bool operator (int x) const { return x; } };\nconst char *r = R"abcdefghijklmnop(x)abcdefghijklmnop";\n'],
+      ['a bracket closed in two branches: the frame shared', 'merged', 'int f() { return [a\n#if A\n b];\n#else\n ];\n#endif\n}\nint g() { x = [p\n#if B\n q]\n#else\n r s]\n#endif\n; return nullptr; }\n'],
+      ['comments between a keyword and what the scan reads after it', 'merged', 'class /* c */ Foo { int a; };\nauto /* c */ x = new /* c */ T(1);\nint f() { try /* c */ { [a /* c */ b]; } catch /* c */ (...) { } return 0; }\n'],
+      ['empty', 'objc', ''],
+    ];
+
+    /** The reference's reads of `text` at `filePath`, in order, and its result: extractObjcpp's runs with the kernel off. */
+    function referenceReads(filePath: string, text: string): { runs: Array<{ language: string; text: string }>; result: ExtractionResult } {
+      const runs: Array<{ language: string; text: string }> = [];
+      process.env.CODEGRAPH_KERNEL = '0';
+      try {
+        const r = objcppReference().extractObjcpp(filePath, text, (t, language) => {
+          runs.push({ language, text: t });
+          return new TreeSitterExtractor(filePath, t, language).extract();
+        });
+        if (r !== null) return { runs, result: r };
+        runs.push({ language: 'objc', text });
+        return { runs, result: new TreeSitterExtractor(filePath, text, 'objc').extract() };
+      } finally {
+        delete process.env.CODEGRAPH_KERNEL;
+      }
+    }
+
+    /** The split and each of its functions alone, at every place the text asks them about, against the reference's. */
+    function assertSplitFunctions(t: string, label: string): void {
+      const r = objcppReference();
+      const want = r.splitObjcpp(t);
+      expect(want === null ? null : JSON.stringify(want), `${label}: the reference's copy is the reference`).toBe(
+        splitObjcpp(t) === null ? null : JSON.stringify(splitObjcpp(t))
+      );
+      expect(step('split_objcpp', t), `${label}: split_objcpp`).toEqual(want);
+      if (/^[\x00-\x7f]*$/.test(t)) expect(step('split_objcpp_bytes', t), `${label}: split_objcpp on bytes`).toEqual(want);
+      expect(step('may_split', t), `${label}: the first test`).toBe(r.FIRST_TEST.test(t));
+      expect(step('may_split_bytes', t), `${label}: the first test on bytes`).toBe(r.FIRST_TEST.test(t));
+      for (let k = 0; k < t.length; k++) {
+        const c = t[k];
+        if (c === '#') {
+          expect(step('directive_end', t, String(k)), `${label}: directive_end(${k})`).toBe(r.directiveEnd(t, k));
+          expect(step('directive_name', t, String(k)), `${label}: directive_name(${k})`).toBe(r.directiveName(t, k));
+        }
+        if (c === '(' || c === '[' || c === '{') {
+          const open = t.charCodeAt(k);
+          const close = open === 40 ? 41 : open === 91 ? 93 : 125;
+          expect(step('group_end', t, `${k} ${open} ${close}`), `${label}: group_end(${k})`).toBe(r.groupEnd(t, k, open, close));
+        }
+        if (t.startsWith('operator', k)) {
+          expect(step('operator_name', t, String(k + 8)), `${label}: operator_name(${k})`).toBe(r.OPERATOR_NAME.test(t.slice(k + 8, k + 8 + 64)));
+        }
+      }
+      if (want) {
+        for (const [a, b] of want.spans) expect(step('placeholder', t.slice(a, b)), `${label}: placeholder(${a}, ${b})`).toBe(r.placeholder(t.slice(a, b)));
+        const items = want.items.map((i) => `${i.start} ${i.end}`).join(',');
+        expect(step('without_objcpp_items', t, items), `${label}: without_objcpp_items`).toBe(r.withoutObjcppItems(t, want.items));
+        // The second split, each item left to Objective-C in turn.
+        for (const item of want.items.slice(0, 4)) {
+          expect(step('split_objcpp', t, String(item.start)), `${label}: split_objcpp without ${item.start}`).toEqual(r.splitObjcpp(t, new Set([item.start])));
+        }
+      }
+    }
+
+    /**
+     * The reads, in order, and the whole result: the document through the route against the
+     * reference. A text outside ASCII whose C++ read has a tree with an error is deferred by
+     * the C++ walker (policy Ascii), and so the document: then the reads made are the
+     * reference's first ones, and the route's fallback reads the file as the reference does.
+     */
+    function assertDocument(filePath: string, t: string, label: string, exit?: string): ExtractionResult | null {
+      const { runs, result } = referenceReads(filePath, t);
+      const kernelRuns = JSON.parse(getKernel()!.debugDocument!('objcppRuns', t, filePath)) as { runs: typeof runs; error: string | null };
+      if (kernelRuns.error !== null) {
+        expect(kernelRuns.error, `${label}: deferred by its C++ read`).toMatch(/^defer: part-deferred: an Objective-C\+\+ file's cpp part deferred \(parse tree contains errors/);
+        expect(/^[\x00-\x7f]*$/.test(t), `${label}: deferred only outside ASCII`).toBe(false);
+        expect(kernelRuns.runs, `${label}: the reads made, in order`).toEqual(runs.slice(0, kernelRuns.runs.length));
+        expect(tryKernelExtract(filePath, t, 'objc', 'objcpp'), `${label}: the document defers`).toBeNull();
+        expectSame(`${label} (extractFromSource, the fallback)`, extractFromSource(filePath, t, 'objc'), reference(filePath, t, 'objc'));
+        return null;
+      }
+      expect(kernelRuns.runs, `${label}: the reads, in order`).toEqual(runs);
+      if (exit === 'objc') expect(runs.map((r) => r.language), `${label}: read as Objective-C`).toEqual(runs.length === 1 ? ['objc'] : [...runs.slice(0, -1).map((r) => r.language), 'objc']);
+      if (exit === 'merged') expect(runs[runs.length - 1]!.text, `${label}: merged, not read whole`).not.toBe(t);
+      const routed = kernelCalls(() => tryKernelExtract(filePath, t, 'objc', 'objcpp'));
+      expect(routed.calls.map((c) => `${c.fn} ${c.language}`), label).toEqual(['extractDocument objc']);
+      expect(routed.calls[0]!.content === t, `${label}: the file as written`).toBe(true);
+      expectSame(label, routed.value!, result);
+      expectSame(`${label} (extractFromSource)`, extractFromSource(filePath, t, 'objc'), reference(filePath, t, 'objc'));
+      return routed.value!;
+    }
+
+    /** The merge alone: the reference's extractObjcpp given the kernel's own reads, against the kernel's document. */
+    function assertMerge(filePath: string, t: string, label: string): void {
+      const kernel = getKernel() as KernelModule;
+      const kernelRun = (text: string, language: Language): ExtractionResult =>
+        decodeExtractBuffers(kernel.extractFileAsWritten!(filePath, text, language, BUDGET_MS), filePath, language);
+      const merged = objcppReference().extractObjcpp(filePath, t, kernelRun) ?? kernelRun(t, 'objc');
+      const doc = decodeExtractBuffers(kernel.extractDocument!(filePath, t, 'objcpp', 'objc', BUDGET_MS), filePath, 'objc');
+      expectSame(`${label}: the merge alone`, doc, merged);
+    }
+
+    it('the contract lists the kind; the route names it for a .mm file of objc, and for no other file', () => {
+      const info = getKernel()!.contractInfo();
+      expect(info.documents).toContain('objcpp');
+      // No language is added to the hooks' list: the document reads its parts with C++'s and Objective-C's.
+      expect(info.preParse).not.toContain('objcpp');
+      const text = fixture('torture-objcpp.mm');
+      // extractFromSource names the kind for a `.mm` file read as Objective-C.
+      const routed = kernelCalls(() => extractFromSource('src/torture-objcpp.mm', text, 'objc'));
+      expect(routed.calls.map((c) => `${c.fn} ${c.language}`)).toEqual(['extractDocument objc']);
+      expectSame('routed', routed.value, reference('src/torture-objcpp.mm', text, 'objc'));
+      // A call without the kind is a language's: an `.mm` file's part, or an Objective-C `.m` file.
+      const part = kernelCalls(() => tryKernelExtract('src/torture-objcpp.mm', text, 'objc'));
+      expect(part.calls.map((c) => c.fn)).toEqual(['extractFileAsWritten']);
+      const m = kernelCalls(() => extractFromSource('src/torture-objcpp.m', text, 'objc'));
+      expect(m.calls.map((c) => c.fn)).toEqual(['extractFileAsWritten']);
+      // A `.mm` file given another language is that language's (a project mapping).
+      const asCpp = kernelCalls(() => extractFromSource('src/torture-objcpp.mm', text, 'cpp'));
+      expect(asCpp.calls.map((c) => c.fn)).toEqual(['extractFileAsWritten']);
+      // The kind in another language is refused, not guessed.
+      expect(() => (getKernel() as KernelModule).extractDocument!('a.mm', text, 'objcpp', 'cpp', BUDGET_MS)).toThrow(/reads no document of kind objcpp in a cpp file/);
+    });
+
+    for (const [name, exit, text] of SHAPES) {
+      it(`${name}: the split, each function, the reads and the whole result`, () => {
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          const label = `${name}, ${variant}`;
+          const filePath = `src/${variant.replace(/\W/g, '')}/Shape.mm`;
+          assertSplitFunctions(t, label);
+          if (assertDocument(filePath, t, label, variant === 'as written' ? exit : undefined)) assertMerge(filePath, t, label);
+        }
+      });
+    }
+
+    for (const name of ['torture-objcpp.mm', 'torture-plain.mm', 'broken-impl.mm', 'objcpp-shapes.mm']) {
+      it(`fixture ${name}`, () => {
+        const text = fixture(name);
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          const filePath = `src/${variant.replace(/\W/g, '')}/${name}`;
+          assertSplitFunctions(t, `${name}, ${variant}`);
+          if (assertDocument(filePath, t, `${name}, ${variant}`)) assertMerge(filePath, t, `${name}, ${variant}`);
+        }
+      });
+    }
+
+    it('an edit past its item\'s end writes a C++ text a unit longer than the file, as the reference does', () => {
+      const text = 'namespace a::^{ int x; }\nint f() { return nullptr; }\n';
+      const parts = MM(text)!;
+      expect(parts.cpp.length).toBe(text.length + 1);
+      expect(step('split_objcpp', text)).toEqual(parts);
+    });
+
+    it('the shapes fixture holds every rewrite and its C++ symbols are C++\'s', () => {
+      const text = fixture('objcpp-shapes.mm');
+      const parts = MM(text)!;
+      expect(parts.sends, 'it has sends').not.toBeNull();
+      const result = tryKernelExtract('src/objcpp-shapes.mm', text, 'objc', 'objcpp')!;
+      const lang = (name: string) => result.nodes.find((n) => n.name === name)?.language;
+      expect(lang('Engine')).toBe('cpp');
+      expect(lang('twice')).toBe('cpp');
+      expect(lang('Bridge')).toBe('objc');
+      expect(lang('cOnly'), 'a function of plain C stays Objective-C\'s').toBe('objc');
+      // A send in a C++ method is the Objective-C language's, from the method.
+      const report = result.nodes.find((n) => n.name === 'report')!;
+      const sends = result.unresolvedReferences.filter((r) => r.fromNodeId === report.id && r.language === 'objc');
+      expect(sends.length).toBeGreaterThan(0);
+      expect(sends.every((r) => r.filePath === 'src/objcpp-shapes.mm')).toBe(true);
+      // The C++ references carry their language and the file's path; one file node.
+      expect(result.unresolvedReferences.some((r) => r.language === 'cpp' && r.filePath === 'src/objcpp-shapes.mm')).toBe(true);
+      expect(result.nodes.filter((n) => n.kind === 'file')).toHaveLength(1);
+      expect(result.errors).toEqual([]);
+    });
+
+    it("the merge alone, given its reads' results: the reference's extractObjcpp given the same, results no walker gives among them", () => {
+      const kernel = getKernel() as KernelModule;
+      const filePath = 'src/M.mm';
+      const read = (text: string, language: Language): KernelBuffers => kernel.extractFileAsWritten!(filePath, text, language, BUDGET_MS);
+      /** Both merges given the results of `reads` in order: the reference's `run` and the kernel's reads take the next one. */
+      const assertGiven = (label: string, source: string, reads: Array<[string, Language]>): ExtractionResult => {
+        const results = reads.map(([t, l]) => read(t, l));
+        let k = 0;
+        const next = (language: Language): ExtractionResult => {
+          expect(k < results.length, `${label}: a read the case gives no result for`).toBe(true);
+          expect(reads[k]![1], `${label}: read ${k}'s language`).toBe(language);
+          return decodeExtractBuffers(results[k++]!, filePath, language);
+        };
+        const want = objcppReference().extractObjcpp(filePath, source, (_t, language) => next(language)) ?? next('objc');
+        expect(k, `${label}: every result read`).toBe(results.length);
+        const got = decodeExtractBuffers(kernel.debugObjcppReads!(filePath, source, results), filePath, 'objc');
+        expectSame(label, got, want);
+        return got;
+      };
+      const source = 'int f() { [a b]; return nullptr; }\n';
+      const parts = MM(source)!;
+      const objcText = objcppReference().withoutObjcppItems(source, parts.items);
+      // The real reads, given.
+      assertGiven('the real reads', source, [[parts.cpp, 'cpp'], [objcText, 'objc'], [parts.sends!, 'objc']]);
+      // A function that starts where a send does: its interval opens one unit before it (`start - 1`), so the send is its.
+      const sent = decodeExtractBuffers(read(parts.sends!, 'objc'), filePath, 'objc').unresolvedReferences;
+      const at = sent[0]!.column;
+      const body = parts.items[0]!.bodyEnd;
+      const fake = `${' '.repeat(at)}void g(){${' '.repeat(body - at - 10)}}\n`;
+      const merged = assertGiven('a function from where a send starts', source, [[fake, 'cpp'], [objcText, 'objc'], [parts.sends!, 'objc']]);
+      const g = merged.nodes.find((n) => n.name === 'g');
+      expect(g, 'the C++ read placed g').toBeDefined();
+      expect(merged.unresolvedReferences.filter((r) => r.language === 'objc').map((r) => r.fromNodeId)).toContain(g!.id);
+      // Misread twice, and placed outside every item on the second read: the Objective-C reading of the file.
+      const two = 'int a() { return nullptr; }\nint b() { return nullptr; }\n';
+      const misreadA = 'int a() { return nullptr;}\nint b() { return nullptr; }\n';
+      const misreadB = `${' '.repeat(27)}\nint b() { return nullptr;}\n`;
+      assertGiven('still misread', two, [[misreadA, 'cpp'], [misreadB, 'cpp'], [two, 'objc']]);
+      assertGiven('the second read outside every item', two, [[misreadA, 'cpp'], ['\n\n\nint g() { return 0; }\n', 'cpp'], [two, 'objc']]);
+      assertGiven('a symbol outside every item', 'int a() { return nullptr; }\n@interface A\n@end\nint b() { return nullptr; }\n', [['\nint g() { return 0; }\n', 'cpp'], ['int a() { return nullptr; }\n@interface A\n@end\nint b() { return nullptr; }\n', 'objc']]);
+      assertGiven('a C++ read with no symbol', two, [['', 'cpp'], [two, 'objc']]);
+    });
+
+    it('checkCppPass alone, given a C++ result: every answer, the two that give null among them', () => {
+      const r = objcppReference();
+      const text = 'int a() { return nullptr; }\n// gap\nint b() { return nullptr; }\nint c;\n';
+      const parts = r.splitObjcpp(text)!;
+      const starts = r.lineStartsOf(text);
+      const offsetOf = (line: number, column: number): number => (starts[line - 1] ?? text.length) + column;
+      const node = (kind: string, sl: number, sc: number, el: number, ec: number) => ({ kind, startLine: sl, startColumn: sc, endLine: el, endColumn: ec });
+      const cases: Array<[string, Array<ReturnType<typeof node>>, string[]]> = [
+        ['read as written', [node('file', 1, 0, 4, 0), node('function', 1, 0, 1, 27), node('function', 3, 0, 3, 27), node('variable', 4, 0, 4, 6)], []],
+        ['a function ending past its item', [node('function', 1, 0, 3, 5), node('function', 3, 0, 3, 27)], []],
+        ['a function ending before its body', [node('function', 1, 0, 1, 20), node('variable', 3, 4, 3, 6)], []],
+        ['a body with no function', [node('variable', 1, 4, 1, 5)], []],
+        ['a symbol in the gap between items: null', [node('function', 2, 0, 2, 5)], []],
+        ['a symbol before every item: null', [node('variable', 0, 0, 0, 1)], []],
+        ['a symbol past the end: null', [node('variable', 9, 0, 9, 1)], []],
+        ['an error of severity error: null', [node('function', 1, 0, 1, 27)], ['error']],
+        ['a warning', [node('function', 1, 0, 1, 27)], ['warning']],
+        ['a method ends it too', [node('method', 1, 0, 1, 27), node('function', 1, 4, 1, 9)], []],
+      ];
+      for (const [label, nodes, severities] of cases) {
+        const cpp = { nodes, edges: [], unresolvedReferences: [], errors: severities.map((severity) => ({ message: 'x', severity })), durationMs: 0 } as unknown as ExtractionResult;
+        const want = r.checkCppPass(cpp, parts, offsetOf);
+        const arg = [`severities ${severities.join(' ')}`, ...nodes.map((n) => `${n.kind} ${n.startLine} ${n.startColumn} ${n.endLine} ${n.endColumn}`)].join('\n');
+        expect(step('check_cpp_pass', text, arg), label).toEqual(want === null ? null : { misread: [...want.misread].sort((a, b) => a - b), found: [...want.found] });
+      }
+      expect(step('check_cpp_pass', text, `exclude ${parts.items[0]!.start}\nfunction 3 0 3 27`)).toEqual(
+        (() => {
+          const p2 = r.splitObjcpp(text, new Set([parts.items[0]!.start]))!;
+          const w = r.checkCppPass({ nodes: [node('function', 3, 0, 3, 27)], errors: [] } as unknown as ExtractionResult, p2, offsetOf)!;
+          return { misread: [...w.misread], found: [...w.found] };
+        })()
+      );
+      // lineStartsOf and lastStartingBefore at every offset, past the ends too.
+      for (const t of [text, '', '\n', 'a\r\nb\n\nc', `${PAIR}\n${PAIR}`]) {
+        for (let k = -1; k <= t.length + 1; k++) {
+          const ls = r.lineStartsOf(t);
+          expect(step('line_of', t, String(k)), `${JSON.stringify(t)} at ${k}`).toEqual([r.lastStartingBefore(ls, k), ls]);
+        }
+      }
+    });
+
+    it('a part that defers, a part past the budget: the document defers, and the reference reads the file, its parts through the kernel', () => {
+      const kernel = getKernel() as KernelModule;
+      // A C++ part with a parse error and a character outside ASCII: C++ is on policy Ascii.
+      const wide = 'int f() { auto é = ; return nullptr; }\n@interface A\n@end\n';
+      expect(() => kernel.extractDocument!('src/Wide.mm', wide, 'objcpp', 'objc', BUDGET_MS)).toThrow(/^defer: part-deferred: an Objective-C\+\+ file's cpp part deferred/);
+      for (const entry of ['tryKernelExtract', 'tryKernelExtractRaw'] as const) {
+        const file = `${entry}/src/Wide.mm`;
+        const first = kernelCalls(() => (entry === 'tryKernelExtract' ? tryKernelExtract(file, wide, 'objc', 'objcpp') : tryKernelExtractRaw(file, wide, 'objc', 'objcpp')));
+        expect(first.value, entry).toBeNull();
+        expect(kernelDeferred(file, wide, 'objc', 'objcpp'), `${entry}: remembered as the document`).toBe(true);
+        expect(kernelDeferred(file, wide, 'objc'), `${entry}: not as the file's language`).toBe(false);
+        // The fallback: extractObjcpp, its parts through the kernel one by one (the C++ part defers, to the wasm walker).
+        const routed = kernelCalls(() => extractFromSource(file, wide, 'objc'));
+        expect(routed.calls.map((c) => `${c.fn} ${c.language}`), entry).toEqual(['extractFileAsWritten cpp', 'extractFileAsWritten objc']);
+        expectSame(`${entry} fallback`, routed.value, reference(file, wide, 'objc'));
+      }
+      // A parse past the document's budget: a deferral (`part-timeout`), never the document's timeout.
+      // (A budget of 0 is seen at the parse's first report of progress: a text long enough to make one.)
+      const text = fixture('torture-objcpp.mm').repeat(200);
+      expect(() => kernel.extractDocument!('src/Slow.mm', text, 'objcpp', 'objc', 0)).toThrow(/^defer: part-timeout: /);
+      expect(() => kernel.extractDocument!('src/Slow.mm', '@interface A\n- (void)m;\n@end\n'.repeat(20_000), 'objcpp', 'objc', 0)).toThrow(/^defer: part-timeout: /);
+      const own = kernel.extractDocument!;
+      kernel.extractDocument = ((p: string, c: string, k: string, l: string) => own.call(kernel, p, c, k, l, 0)) as KernelModule['extractDocument'];
+      try {
+        const routed = kernelCalls(() => extractFromSource('src/Slow.mm', text, 'objc'));
+        expect(routed.calls.map((c) => c.fn)).toEqual(['extractDocument', 'extractFileAsWritten', 'extractFileAsWritten', 'extractFileAsWritten']);
+        expectSame('timeout fallback', routed.value, reference('src/Slow.mm', text, 'objc'));
+      } finally {
+        kernel.extractDocument = own;
+      }
+    });
+
+    it('a binary that reads no objcpp document: each part one by one, as before; and the binary refuses the kind', () => {
+      const kernel = getKernel() as KernelModule;
+      const contractInfo = kernel.contractInfo;
+      const extractDocument = kernel.extractDocument!;
+      // The binary as one built before this: no `objcpp` in its list, and it refuses the kind.
+      kernel.contractInfo = () => {
+        const info = contractInfo.call(kernel);
+        info.documents = (info.documents ?? []).filter((d) => d !== 'objcpp');
+        return info;
+      };
+      kernel.extractDocument = ((p: string, c: string, k: string, l: string, b?: number) => {
+        if (k === 'objcpp') throw new Error(`the kernel reads no document of kind ${k} in a ${l} file`);
+        return extractDocument.call(kernel, p, c, k, l, b);
+      }) as KernelModule['extractDocument'];
+      resetKernelForTests();
+      try {
+        expect(getKernel(), 'the patched binary loads').toBe(kernel);
+        for (const name of ['torture-objcpp.mm', 'torture-plain.mm', 'objcpp-shapes.mm']) {
+          const text = fixture(name);
+          const routed = kernelCalls(() => extractFromSource(`src/old/${name}`, text, 'objc'));
+          expect(routed.calls.every((c) => c.fn === 'extractFileAsWritten'), name).toBe(true);
+          expect(routed.calls.length, name).toBeGreaterThan(0);
+          expectSame(name, routed.value, reference(`src/old/${name}`, text, 'objc'));
+          expect(tryKernelExtractRaw(`src/old/${name}`, text, 'objc', 'objcpp'), `${name}: no fast path as a document`).toBeNull();
+        }
+      } finally {
+        kernel.contractInfo = contractInfo;
+        kernel.extractDocument = extractDocument;
+        resetKernelForTests();
+      }
+    });
+
+    it('a route that names no kind (an older one) with this binary: its reads give the result it gave', () => {
+      // An older route reads an `.mm` file with extractObjcpp, each read through tryKernelExtract by the
+      // file's path and the read's language: the binary answers those as before (no document is read).
+      for (const name of ['torture-objcpp.mm', 'objcpp-shapes.mm', 'broken-impl.mm']) {
+        const text = fixture(name);
+        const filePath = `src/older/${name}`;
+        const reads = kernelCalls(() =>
+          objcppReference().extractObjcpp(filePath, text, (t, language) => tryKernelExtract(filePath, t, language) ?? new TreeSitterExtractor(filePath, t, language).extract())
+        );
+        expect(reads.calls.every((c) => c.fn === 'extractFileAsWritten'), name).toBe(true);
+        const whole = reads.value ?? tryKernelExtract(filePath, text, 'objc')!;
+        expectSame(name, whole, reference(filePath, text, 'objc'));
+      }
+    });
+
+    it("the parse worker's fast path takes a .mm file as a document, and its transport decodes it to the reference's", () => {
+      const worker = fs.readFileSync(path.join(__dirname, '..', 'src', 'extraction', 'parse-worker.ts'), 'utf8');
+      expect(worker).toMatch(/tryKernelExtractRaw\(filePath!, content!, language, objcpp \? 'objcpp' : undefined\)/);
+      for (const name of ['torture-objcpp.mm', 'torture-plain.mm', 'objcpp-shapes.mm']) {
+        const text = fixture(name);
+        const filePath = `src/raw/${name}`;
+        const raw = kernelCalls(() => tryKernelExtractRaw(filePath, text, 'objc', 'objcpp'));
+        expect(raw.calls.map((c) => c.fn), name).toEqual(['extractDocument']);
+        expect(raw.value!.requiresWritten).toBe(false);
+        const carried: ExtractionResult = { nodes: [], edges: [], unresolvedReferences: [], errors: raw.value!.errors, durationMs: 0, kernelBuffers: raw.value!.buffers };
+        expectSame(`${name} materialized`, materializeKernelResult(carried, filePath, 'objc'), reference(filePath, text, 'objc'));
+        expectSame(`${name} decoded`, decodeExtractBuffers(raw.value!.buffers as KernelBuffers, filePath, 'objc'), reference(filePath, text, 'objc'));
+      }
+    });
+
+    it('the kill switch and CODEGRAPH_KERNEL_LANGS: objc routes the document, cpp alone does not', () => {
+      const text = fixture('torture-objcpp.mm');
+      process.env.CODEGRAPH_KERNEL = '0';
+      expect(kernelCalls(() => extractFromSource('src/k/a.mm', text, 'objc')).calls).toEqual([]);
+      delete process.env.CODEGRAPH_KERNEL;
+      process.env.CODEGRAPH_KERNEL_LANGS = 'objc';
+      expect(kernelCalls(() => extractFromSource('src/k/b.mm', text, 'objc')).calls.map((c) => c.fn)).toEqual(['extractDocument']);
+      // Only C++ routed: no document; the C++ part through the kernel, the rest the wasm walker's.
+      process.env.CODEGRAPH_KERNEL_LANGS = 'cpp';
+      const cppOnly = kernelCalls(() => extractFromSource('src/k/c.mm', text, 'objc'));
+      expect(cppOnly.calls.map((c) => `${c.fn} ${c.language}`)).toEqual(['extractFileAsWritten cpp']);
+      expectSame('cpp only', cppOnly.value, reference('src/k/c.mm', text, 'objc'));
+    });
+
+    it('no read is given half of a surrogate pair, and a text outside ASCII is read as the reference reads it', () => {
+      for (const [, , text] of SHAPES) {
+        for (const t of [text, `${PAIR}${text}${PAIR}`, text.replace(/\(/g, `(${PAIR}`), text.replace(/ /g, ' ')]) {
+          const parts = MM(t);
+          if (parts) {
+            expect(parts.cpp.isWellFormed(), t).toBe(true);
+            expect(parts.sends === null || parts.sends.isWellFormed(), t).toBe(true);
+            expect(objcppReference().withoutObjcppItems(t, parts.items).isWellFormed(), t).toBe(true);
+          }
+          expect(step('split_objcpp', t), t).toEqual(parts);
+          const kernelRuns = JSON.parse(getKernel()!.debugDocument!('objcppRuns', t, 'src/Wide.mm')) as { runs: unknown[]; error: string | null };
+          const want = referenceReads('src/Wide.mm', t);
+          expect(kernelRuns.runs.slice(0, kernelRuns.error ? kernelRuns.runs.length : undefined), t).toEqual(want.runs.slice(0, kernelRuns.runs.length));
+          if (kernelRuns.error === null) expectSame(t, tryKernelExtract('src/Wide.mm', t, 'objc', 'objcpp')!, want.result);
+          else expect(kernelRuns.error, t).toMatch(/^defer: part-/);
+        }
+      }
+    });
+  });
+
   // --- 4. The hoisted call against the kernel-applied call ------------------------
 
   describe('4. the hoisted call against the kernel-applied call', () => {
@@ -2282,6 +2705,11 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
       ['src/commonjs-requires.tsx', 'tsx', fixture('commonjs-requires.ts')],
       ['src/commonjs-flow.js', 'tsx', fixture('commonjs-flow.js')],
       ['src/commonjs-jsx.js', 'javascript', 'const m = require("./m");\nexport const B = () => <div class="b">{m()}</div>;\n'],
+      // An Objective-C++ file's reads (3m), each a text of its language read with the `.mm` path.
+      ...(['torture-objcpp.mm', 'objcpp-shapes.mm'] as const).flatMap((name): Array<[string, Language, string]> => {
+        const parts = objcppReference().splitObjcpp(fixture(name))!;
+        return [[`src/${name}`, 'cpp', parts.cpp], [`src/${name}`, 'objc', parts.sends!], [`src/${name}`, 'objc', objcppReference().withoutObjcppItems(fixture(name), parts.items)]];
+      }),
     ];
 
     it('buffers are equal on every text, but for a re-export read as written', () => {
