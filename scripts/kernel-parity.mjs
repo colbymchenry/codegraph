@@ -106,6 +106,11 @@
  * wasm extractor before the kernel applied the hook) or cut by a length
  * limit, the two calls differ, and the applied result is compared decoded
  * with the reference's extraction instead; a difference there fails.
+ * For Objective-C, `rewritesOf` names each of its three rewrites that changed
+ * the text it was given (`rewriteRctExternShims`, then C's
+ * `rewriteFoundationEnumMacros` and `blankLoneMacroLines` with Objective-C's
+ * rules), and `--hook-steps` compares each alone, on the text the composition
+ * gives it, and the hook on bytes against the hook on units.
  *
  * Every sweep also reports: files compared whose tree (the reference's) has an
  * error, files deferred by reason (the kernel's text after `defer:`), parse
@@ -426,6 +431,7 @@ const { blankCsharpPreprocessorDirectives } = await import(pathToFileURL(dist('e
 const ktHooks = await import(pathToFileURL(dist('extraction/languages/kotlin.js')).href);
 const { renameReservedJsxNames } = await import(pathToFileURL(dist('extraction/languages/jsx-reserved-names.js')).href);
 const { commonJsRequireRefs } = await import(pathToFileURL(dist('extraction/commonjs-requires.js')).href);
+const { rewriteRctExternShims } = await import(pathToFileURL(dist('extraction/languages/objc-rn-extern.js')).href);
 const { blankRazorComments } = await import(pathToFileURL(dist('extraction/razor-script.js')).href);
 
 await initGrammars();
@@ -974,7 +980,52 @@ function compareCppSteps(rel, source, label, s) {
     }
   }
 }
-/** Which of a composed hook's rewrites change `text` (TypeScript's three; C#'s one; COBOL's two; PHP's, Swift's and VB.NET's one; C's and C++'s functions). */
+/**
+ * --hook-steps for Objective-C: each of its three rewrites alone, the
+ * kernel's against the reference's, on the text the composition gives it;
+ * and the hook on bytes (a text all ASCII) against the hook on units.
+ */
+function compareObjcSteps(source, label, s) {
+  const k = kernel.getKernel();
+  const r = cReference();
+  s.steps ??= new Map();
+  const stat = (name) => {
+    let x = s.steps.get(name);
+    if (!x) s.steps.set(name, (x = { texts: 0, changed: 0, diffs: 0, deferred: 0 }));
+    return x;
+  };
+  let t = source;
+  for (const [name, fn, refName, arg] of [
+    ['rewrite_rct_extern_shims', (x) => rewriteRctExternShims(x), 'rewriteRctExternShims', ''],
+    ['rewrite_foundation_enum_macros', (x) => r.rewriteFoundationEnumMacros(x), 'rewriteFoundationEnumMacros', ''],
+    ['blank_lone_macro_lines', (x) => r.blankLoneMacroLines(x, r.OBJC_LONE_MACROS), 'blankLoneMacroLines', 'objc'],
+  ]) {
+    const x = stat(refName);
+    const want = fn(t);
+    x.texts++;
+    if (want !== t) x.changed++;
+    let mine;
+    try {
+      mine = JSON.parse(k.debugPreParseStep(name, t, arg));
+    } catch (err) {
+      mine = `ERROR ${String(err?.message ?? err)}`;
+    }
+    if (mine !== want) {
+      x.diffs++;
+      report(`hook-step:differs:${refName}`, `${label}: ${typeof mine === 'string' ? firstDifference(want, mine) : mine}`);
+    }
+    t = want;
+  }
+  const x = stat('bytes = units');
+  x.texts++;
+  const bytes = JSON.parse(k.debugPreParseStep('pre_parse_objc', source, ''));
+  const units = JSON.parse(k.debugPreParseStep('pre_parse_objc_wide', source, ''));
+  if (bytes !== units || units !== t) {
+    x.diffs++;
+    report('hook-step:bytes-units-differ', label);
+  }
+}
+/** Which of a composed hook's rewrites change `text` (TypeScript's three; C#'s one; COBOL's two; PHP's, Swift's and VB.NET's one; C's and C++'s functions; Objective-C's three). */
 function rewritesOf(lang, file, text) {
   if (lang === 'cpp') {
     const changed = [];
@@ -991,6 +1042,17 @@ function rewritesOf(lang, file, text) {
     return changed;
   }
   if (lang === 'csharp') return blankCsharpPreprocessorDirectives(text) !== text ? ['blankCsharpPreprocessorDirectives'] : [];
+  if (lang === 'objc') {
+    // blankLoneMacroLines(rewriteFoundationEnumMacros(rewriteRctExternShims(source)), OBJC_LONE_MACROS), each given the last one's text.
+    const r = cReference();
+    const changed = [];
+    const shims = rewriteRctExternShims(text);
+    if (shims !== text) changed.push('rewriteRctExternShims');
+    const enums = r.rewriteFoundationEnumMacros(shims);
+    if (enums !== shims) changed.push('rewriteFoundationEnumMacros');
+    if (r.blankLoneMacroLines(enums, r.OBJC_LONE_MACROS) !== enums) changed.push('blankLoneMacroLines');
+    return changed;
+  }
   if (lang === 'kotlin') {
     // Kotlin's four, each on the last one's output.
     const out = [];
@@ -1080,6 +1142,7 @@ function compareHook(lang, rel, source, label) {
   }
   if (lang === 'c' && hookSteps) compareCSteps(rel, source, label, s);
   if (lang === 'cpp' && hookSteps) compareCppSteps(rel, source, label, s);
+  if (lang === 'objc' && hookSteps) compareObjcSteps(source, label, s);
   let mine;
   try {
     mine = k.debugPreParse(lang, rel, source) ?? source;

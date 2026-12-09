@@ -24,6 +24,7 @@ pub mod csharp;
 pub mod kotlin;
 pub mod pascal;
 pub mod javascript;
+pub mod objc;
 pub mod typescript;
 pub mod php;
 pub mod swift;
@@ -36,7 +37,7 @@ use crate::jstext::{is_space, starts_with_ascii};
 /// (`contract_info().pre_parse`). `tsx` is TypeScript's extractor
 /// (`languages/index.ts`), and its hook TypeScript's. `jsx` is JavaScript's
 /// extractor, and its hook JavaScript's.
-pub const PRE_PARSE: [&str; 13] = ["csharp", "typescript", "tsx", "kotlin", "pascal", "php", "swift", "vbnet", "cobol", "c", "javascript", "jsx", "cpp"];
+pub const PRE_PARSE: [&str; 14] = ["csharp", "typescript", "tsx", "kotlin", "pascal", "php", "swift", "vbnet", "cobol", "c", "javascript", "jsx", "cpp", "objc"];
 
 /// Whether the walker reads every text of `language`'s file from the text as
 /// written, the tree from the text the hook wrote (`readAsWritten`:
@@ -79,6 +80,11 @@ pub fn apply(language: &str, file_path: &str, text: &str) -> Result<Prepared, St
     // C++'s the same way (`cpp::pre_parse`, the path naming the dialect).
     if language == "cpp" {
         return cpp::pre_parse(file_path, text).map(|text| Prepared { text, re_exports_as_written: false });
+    }
+    // Objective-C's the same way (`objc::pre_parse`): a text all ASCII as its
+    // bytes; it keeps the text's length, and nothing is read as written.
+    if language == "objc" {
+        return objc::pre_parse(text).map(|text| Prepared { text, re_exports_as_written: false });
     }
     let units = match language {
         "csharp" => csharp::pre_parse(text),
@@ -158,6 +164,7 @@ pub fn may_change(language: &str, file_path: &str, text: &str) -> bool {
         "c" => c::may_change(text),
         "javascript" | "jsx" => javascript::may_change(text),
         "cpp" => cpp::may_change(file_path, text),
+        "objc" => objc::may_change(text),
         _ => false,
     }
 }
@@ -389,6 +396,8 @@ pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
         c_step if c::STEPS.contains(&c_step) => c::debug_step(c_step, text, arg),
         // C++'s own functions.
         cpp_step if cpp::STEPS.contains(&cpp_step) => cpp::debug_step(cpp_step, text, arg),
+        // Objective-C's own functions (its other two are C's, above).
+        objc_step if objc::STEPS.contains(&objc_step) => objc::debug_step(objc_step, text, arg),
         other => Err(format!("no pre-parse step {other}")),
     }
 }

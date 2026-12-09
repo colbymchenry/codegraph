@@ -74,6 +74,10 @@
  * through extractWithGrammar, is a `cpp` text like any other: handed over as
  * written, with the `.mm` file's path, which the hook reads as the reference
  * does.
+ * Objective-C's hook (`objc`, listed too: React Native extern shims, then the
+ * Foundation enum macros and the lone macro lines it shares with C) keeps the
+ * text's length and reads nothing as written; an Objective-C++ file's
+ * Objective-C parts are handed over as written too.
  */
 
 import * as path from 'path';
@@ -350,6 +354,8 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // `.mm` on the engine path) + full-init graphs identical to the reference's
   // on all ten. Extraction measured 1.21x-2.48x faster than the reference on
   // the ten (realm-swift, the most error-heavy, 1.21x).
+  // Its preParse is applied by the kernel itself (2026-12-08,
+  // docs/design/kernel-preparse.md).
   'objc',
   // Pascal / Delphi (2026-12-02): the walker is at parity (0-diff on SynEdit /
   // HeidiSQL / mORMot2 / DelphiMVCFramework / DWScript / doublecmd / jcl /

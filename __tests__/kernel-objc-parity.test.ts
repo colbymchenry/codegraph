@@ -166,6 +166,13 @@ describe.skipIf(!kernelBuilt)('kernel Objective-C extraction parity', () => {
       calls.push(language);
       return extractFile(filePath, content, language, budget, asWritten);
     }) as typeof kernel.extractFile;
+    // Objective-C's pre-parse hook is applied in the kernel (kernel-preparse-parity.test.ts): the
+    // route hands such a file over as written, through the second entry point. Both are counted.
+    const extractFileAsWritten = kernel!.extractFileAsWritten!.bind(kernel);
+    kernel!.extractFileAsWritten = ((filePath: string, content: string, language: string, budget?: number, base?: number) => {
+      calls.push(language);
+      return extractFileAsWritten(filePath, content, language, budget, base);
+    }) as typeof kernel.extractFileAsWritten;
     try {
       const source = read('torture.m');
       process.env.CODEGRAPH_KERNEL = '0';
@@ -192,6 +199,7 @@ describe.skipIf(!kernelBuilt)('kernel Objective-C extraction parity', () => {
       expect(tryKernelExtractRaw('fixtures/torture.m', source, 'objc')).not.toBeNull();
     } finally {
       kernel!.extractFile = extractFile;
+      kernel!.extractFileAsWritten = extractFileAsWritten;
     }
   });
 
@@ -233,8 +241,8 @@ describe.skipIf(!kernelBuilt)('kernel Objective-C extraction parity', () => {
       calls.push(language);
       return extractFile(filePath, content, language, budget, asWritten);
     }) as typeof kernel.extractFile;
-    // A C++ part reaches the kernel as written where the binary applies C++'s
-    // pre-parse hook itself (kernel-preparse-parity.test.ts): counted the same.
+    // A C++ part and an Objective-C part reach the kernel as written where the binary applies
+    // their pre-parse hooks itself (kernel-preparse-parity.test.ts): counted the same.
     const extractFileAsWritten = kernel!.extractFileAsWritten;
     if (extractFileAsWritten) {
       kernel!.extractFileAsWritten = ((filePath: string, content: string, language: string, ...rest: [number?, number?]) => {
