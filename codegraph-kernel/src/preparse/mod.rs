@@ -37,7 +37,9 @@ use crate::jstext::{is_space, starts_with_ascii};
 /// (`contract_info().pre_parse`). `tsx` is TypeScript's extractor
 /// (`languages/index.ts`), and its hook TypeScript's. `jsx` is JavaScript's
 /// extractor, and its hook JavaScript's.
-pub const PRE_PARSE: [&str; 14] = ["csharp", "typescript", "tsx", "kotlin", "pascal", "php", "swift", "vbnet", "cobol", "c", "javascript", "jsx", "cpp", "objc"];
+/// `arkts` is TypeScript's extractor spread (`languages/arkts.ts`): the same
+/// `preParse` and `reExportAsWritten`, under its own id.
+pub const PRE_PARSE: [&str; 15] = ["csharp", "typescript", "tsx", "kotlin", "pascal", "php", "swift", "vbnet", "cobol", "c", "javascript", "jsx", "cpp", "objc", "arkts"];
 
 /// Whether the walker reads every text of `language`'s file from the text as
 /// written, the tree from the text the hook wrote (`readAsWritten`:
@@ -100,6 +102,8 @@ pub fn apply(language: &str, file_path: &str, text: &str) -> Result<Prepared, St
         "cobol" => cobol::pre_parse(text),
         // A stand-in is ASCII over ASCII: the text it writes is a Rust string.
         "javascript" | "jsx" => return Ok(Prepared { text: javascript::pre_parse(text), re_exports_as_written: false }),
+        // ArkTS: TypeScript's hook, with the file's path (Flow's path test included).
+        "arkts" => typescript::pre_parse(file_path, text),
         _ => return Err(format!("the kernel applies no pre-parse hook for {language}")),
     };
     let Some(units) = units else {
@@ -111,8 +115,8 @@ pub fn apply(language: &str, file_path: &str, text: &str) -> Result<Prepared, St
     // `out`), so the text differs from the one written. PHP writes a bracket
     // over a brace, Swift moves a `&` to another line, COBOL adds units.
     debug_assert!(rewritten != text);
-    // TypeScript's `reExportAsWritten`: no other language reads as written.
-    let re_exports_as_written = matches!(language, "typescript" | "tsx") && typescript::blanks_export_type_star_str(text);
+    // TypeScript's `reExportAsWritten`, and ArkTS's, which spreads TypeScript's extractor: no other language reads as written.
+    let re_exports_as_written = matches!(language, "typescript" | "tsx" | "arkts") && typescript::blanks_export_type_star_str(text);
     Ok(Prepared { text: Some(rewritten), re_exports_as_written })
 }
 
@@ -165,6 +169,7 @@ pub fn may_change(language: &str, file_path: &str, text: &str) -> bool {
         "javascript" | "jsx" => javascript::may_change(text),
         "cpp" => cpp::may_change(file_path, text),
         "objc" => objc::may_change(text),
+        "arkts" => typescript::may_change(file_path, text),
         _ => false,
     }
 }
@@ -387,6 +392,13 @@ pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
             let end = javascript::read_jsx_name(&units, from, &mut spans).map_or(-1, |e| e as i64);
             Ok(format!("{{\"end\":{end},\"spans\":{}}}", spans_json(Some(spans))))
         }
+        // A whole file's CommonJS references (`commonJsRequireRefs`), `arg`
+        // the language, a newline and the path, as JSON; and their first test.
+        "common_js_require_refs" => {
+            let (language, path) = arg.split_once('\n').unwrap_or((arg, ""));
+            Ok(crate::commonjs::debug_refs_json(path, text, language))
+        }
+        "includes_require" => Ok(crate::commonjs::may_require(text).to_string()),
         // `arg` is the language, a newline and the path: the cheap test of `apply`.
         "may_change" => {
             let (language, path) = arg.split_once('\n').unwrap_or((arg, ""));
@@ -568,5 +580,33 @@ mod tests {
         assert_eq!(rewritten_budget(Some(10), &short, Some(&format!("{short}\n\n"))), Some(10_010));
         assert_eq!(rewritten_budget(None, "a", Some("a\n")), None);
         assert_eq!(rewritten_budget(Some(7), "a", None), Some(7));
+    }
+
+    /// ArkTS takes TypeScript's hook under its own id: the same text, the
+    /// same re-export verdict and the same cheap test, by the file's path
+    /// (Flow's path test included), and no half of a pair.
+    #[test]
+    fn arkts_is_typescripts_hook() {
+        let texts = [
+            "",
+            "let a = 1;\n",
+            "export type * from './t';\nexport { a } from './a';\n",
+            "interface I<out A, in B> {}\n@Component struct S<in T> { build() {} }\n",
+            "// @flow\nconst a: ?string = f();\ntype T = {| a: number |};\n",
+            "\u{1F600}export type * as n from 'y';\u{1F600}class A<\u{1F600}in T> {}",
+        ];
+        for path in ["src/a.ets", "src/a.js", "src/a.ts", ""] {
+            for text in texts {
+                let (a, t) = (apply("arkts", path, text).unwrap(), apply("typescript", path, text).unwrap());
+                assert_eq!(a.text, t.text, "{path} {text:?}");
+                assert_eq!(a.re_exports_as_written, t.re_exports_as_written, "{path} {text:?}");
+                assert_eq!(may_change("arkts", path, text), may_change("typescript", path, text), "{path} {text:?}");
+                if let Some(out) = a.text {
+                    assert_eq!(units_of(&out).len(), units_of(text).len());
+                }
+            }
+        }
+        assert!(apply("arkts", "src/a.ets", "export type * from './t';\n").unwrap().re_exports_as_written);
+        assert!(PRE_PARSE.contains(&"arkts"));
     }
 }

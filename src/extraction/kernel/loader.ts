@@ -60,6 +60,14 @@ export interface KernelContractInfo {
    * for every language.
    */
   preParse?: string[];
+  /**
+   * The language ids whose whole file's CommonJS references
+   * (`commonJsRequireRefs`) the binary writes itself, after its walker's rows,
+   * in `extractFileAsWritten` (never in `extractFile`): for such a file the
+   * route and the parse worker's transport read none beside the tables.
+   * Absent on a binary built before this, for which both read them as before.
+   */
+  commonJsRequires?: string[];
 }
 
 export interface KernelGrammarInfo {
@@ -128,13 +136,19 @@ export interface KernelModule {
    * the length of the text the hook wrote, as the reference does (C's hook
    * can change the length), and a `timeout:` names that budget. A binary
    * built before C's hook ignores it and uses `parseBudgetMs`.
+   * `writeCommonJsRequires`: append the file's CommonJS references
+   * (`commonJsRequireRefs`) after the walker's rows, for a language of
+   * `contractInfo().commonJsRequires`. Written on request only: an older
+   * route calls with four arguments and reads them beside the tables itself,
+   * and an old call shape keeps meaning what it meant.
    */
   extractFileAsWritten?(
     filePath: string,
     content: string,
     language: string,
     parseBudgetMs?: number,
-    parseBudgetBaseMs?: number
+    parseBudgetBaseMs?: number,
+    writeCommonJsRequires?: boolean
   ): KernelBuffers;
   /**
    * A whole document: a file of a template format, by its kind (one of
@@ -232,6 +246,15 @@ export interface KernelModule {
    * function.
    */
   debugPreParseStepTime?(name: string, text: string, arg: string, repeat: number): number;
+  /**
+   * Test support: `[milliseconds, references]` of the kernel's pass over a
+   * whole file's CommonJS references (the first test, the conversion, the
+   * comment stripper and the scan; the least of `repeat` runs), for
+   * measuring it against `commonJsRequireRefs`. `debugPreParseStep` takes
+   * `common_js_require_refs` (the references as JSON, `arg` the language, a
+   * newline and the path) and `includes_require` (the first test).
+   */
+  debugCommonJsRequiresTime?(language: string, text: string, repeat: number): number[];
 }
 
 const debugEnabled = () => process.env.CODEGRAPH_KERNEL_DEBUG === '1';
@@ -245,6 +268,8 @@ let kernelLanguages: ReadonlySet<string> = new Set();
 let kernelDocuments: ReadonlySet<string> = new Set();
 /** Languages whose preParse hook the loaded binary applies itself. Empty when no kernel or none. */
 let kernelPreParse: ReadonlySet<string> = new Set();
+/** Languages whose whole file's CommonJS references the loaded binary writes itself. Empty when no kernel or none. */
+let kernelCommonJs: ReadonlySet<string> = new Set();
 /** undefined = not attempted yet; null = attempted and unavailable. */
 let cached: KernelModule | null | undefined;
 
@@ -314,9 +339,13 @@ export function getKernel(): KernelModule | null {
       kernelPreParse = new Set(
         Array.isArray(info.preParse) && typeof mod.extractFileAsWritten === 'function' ? info.preParse : []
       );
+      // Written only by extractFileAsWritten, so only for a language whose hook it applies.
+      kernelCommonJs = new Set(
+        Array.isArray(info.commonJsRequires) ? info.commonJsRequires.filter((l) => kernelPreParse.has(l)) : []
+      );
       debug(
         `loaded ${candidate} (languages: ${[...kernelLanguages].join(', ')}; documents: ${[...kernelDocuments].join(', ') || 'none'}; ` +
-          `preParse: ${[...kernelPreParse].join(', ') || 'none'})`
+          `preParse: ${[...kernelPreParse].join(', ') || 'none'}; commonJsRequires: ${[...kernelCommonJs].join(', ') || 'none'})`
       );
       cached = mod;
       break;
@@ -356,10 +385,22 @@ export function kernelAppliesPreParse(language: string): boolean {
   return getKernel() !== null && kernelPreParse.has(language);
 }
 
+/**
+ * True when the kill switch is off, a verified binary is loaded, and its
+ * `extractFileAsWritten` writes the whole file's CommonJS references for
+ * `language` itself (`contractInfo().commonJsRequires`), so a file the route
+ * hands it as written needs none read beside the tables.
+ */
+export function kernelWritesCommonJsRequires(language: string): boolean {
+  if (process.env.CODEGRAPH_KERNEL === '0') return false;
+  return getKernel() !== null && kernelCommonJs.has(language);
+}
+
 /** Test hook: forget the loaded module so a changed env is re-evaluated. */
 export function resetKernelForTests(): void {
   cached = undefined;
   kernelLanguages = new Set();
   kernelDocuments = new Set();
   kernelPreParse = new Set();
+  kernelCommonJs = new Set();
 }

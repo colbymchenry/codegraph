@@ -5,7 +5,9 @@ grammars cannot parse what real code writes, and for those the TypeScript extrac
 file's text just before the grammar parses it: a language's **pre-parse hook**
 (`LanguageExtractor.preParse`, `src/extraction/tree-sitter-types.ts`). This page is about the
 layer that applies those hooks in the kernel itself, which C#, TypeScript and TSX were the first
-languages to use, then JavaScript and JSX.
+languages to use, then JavaScript and JSX, then ArkTS (TypeScript's hook under its own id). One
+pass that is no hook moved into the kernel beside them: the CommonJS references of a whole file
+(`commonJsRequireRefs`), which TypeScript read after the kernel's call.
 
 The rule is the kernel's rule: the TypeScript hook is the reference. The kernel's hook writes the
 same text, unit for unit, and the extraction that follows is the reference's, object for object in
@@ -23,7 +25,7 @@ everything from the text it wrote, with three exceptions, each a flag of the ext
 | Flag | Language | What is read from the text as written |
 |---|---|---|
 | `signatureAsWritten` | Pascal | every signature |
-| `reExportAsWritten(source)` | TypeScript | a re-export's import node (`importSource`): its statement and its module name, when the hook changed the text and blanks an `export type *` in the text as written |
+| `reExportAsWritten(source)` | TypeScript (and ArkTS, its extractor spread) | a re-export's import node (`importSource`): its statement and its module name, when the hook changed the text and blanks an `export type *` in the text as written |
 | `readAsWritten` + `standInStored(arena)` | JavaScript | every text: the grammar gets the rewritten text, the walker reads the file's own |
 
 A few hooks change the text's length (VB.NET appends a final newline; COBOL shifts free-format
@@ -75,7 +77,8 @@ test pins it on a pair beside every construct each hook rewrites.
 `contractInfo().preParse` lists the language ids whose hook the binary applies: `csharp`,
 `typescript`, `tsx` (`tsx` is TypeScript's extractor, and its hook TypeScript's), `kotlin`,
 `pascal`, `php`, `swift`, `vbnet`, `cobol`, `javascript`, `jsx` (`jsx` is JavaScript's extractor,
-and its hook JavaScript's). For such a
+and its hook JavaScript's), `arkts` (ArkTS's extractor spreads TypeScript's: the same hook and the
+same `reExportAsWritten`). For such a
 language the route calls a second export, `extractFileAsWritten(filePath, sourceAsWritten,
 language, parseBudgetMs)`, which applies the hook (under the panic guard) and then extracts the
 text it wrote under the same guards as `extractFile`, the arena budget set by the rewritten text's
@@ -1205,6 +1208,144 @@ Objective-C files (`.m`, `.mm` and the `.h` files detected as Objective-C).
   through the engine is the same as before the change to within one percent (ObjFW 863 against 870
   ms, react-native-firebase 236 against 238, realm-swift 785 against 786): the hook is a small share
   of an Objective-C file's extraction.
+## ArkTS
+
+**The hook.** `arktsExtractor` (`languages/arkts.ts`) is `...typescriptExtractor` with ArkUI's own
+shapes added: its `preParse` is TypeScript's (`blankVarianceAnnotations(blankExportTypeStar(
+blankFlowSyntax(source, filePath)))`) and its `reExportAsWritten` is `blanksExportTypeStar`, neither
+overridden. The route hoisted it under its own id, with the route's restore of re-export
+signatures by line and column, while the kernel applied the same hook under `typescript` and `tsx`.
+`arkts` is now in the list: `preparse::apply` runs `typescript::pre_parse` with the file's path
+(Flow's path test included: an ArkTS file under a `.js` path, which only a project's own language
+mapping makes, is a Flow path to the reference too), the re-export verdict is TypeScript's, the
+cheap test is TypeScript's, and `extract_file_as_written` hands the walker's ArkTS variant
+(`tsjs::extract_with`) the text as written for a re-export's statement, as for TypeScript. Nothing
+of the port is new: the text it writes is TypeScript's port's, which the earlier sections prove.
+What is proved here is that the id reaches it and that the walker's ArkTS variant reads re-exports
+as written (`importSource` is not gated by language in the reference).
+
+**What changes.** A binary that lists `arkts` reads an ArkTS barrel (`export type * from`) on the
+undecoded fast path as well, its statements as written in the kernel; with an older binary the
+route hoists and restores as before. ArkTS reads no CommonJS references (it is not one of
+`commonJsRequireRefs`' languages).
+
+## The CommonJS references of a whole file
+
+**The reference.** `commonJsRequireRefs(filePath, source, language)`
+(`src/extraction/commonjs-requires.ts`): for `javascript`, `jsx`, `typescript` and `tsx`, when
+`source.includes('require')`, it blanks the comments (`stripCommentsForRegex`, `stripCStyle` with
+single-quoted strings: comments become spaces, every `\n` kept, strings stepped over and kept), runs
+`REQUIRE_CALL` with `exec`, and for each match whose trimmed specifier is a project module
+(`LOCAL_SPECIFIER`: a relative or rooted path, `@/`, `~/`, `#`), not seen before, and not an
+`import x = require(…)` by the text before the call on its line (`IMPORT_EQUALS`), writes an
+`imports` reference from `file:<path>` with the line (`lineAt`) and the UTF-16 column on the
+stripped text, the file's path and its language. `TreeSitterExtractor.extract` pushes them after
+its walk, read from `this.source`: the text TypeScript's hook wrote for TypeScript and TSX, the
+text as written for JavaScript and JSX (which read as written). The route appended them to the
+decoded result itself, and the parse worker's transport carried them beside the buffers, both read
+from the source as written.
+
+**The port** was the document layer's, for a part (`doc/parts.rs`); it moved to
+`codegraph-kernel/src/commonjs.rs`, where both callers reach it: a part reads it as values, a whole
+file as rows. `REQUIRE_CALL`,
+`` /(?<![\w$.])require\s*\(\s*(?:'([^'\n]+)'|"([^"\n]+)"|`([^`$\n]+)`)\s*\)/g ``, is matched
+at each occurrence of `require` in order (a match starts with that word): the
+look-behind reads the one unit before it; each `\s*` is followed by a unit no space is, so giving
+a space back never lets the next part match; the three alternatives start with three different
+quotes; each body is a greedy run of units outside its class that must end on its own quote, so it
+gives nothing back. A failed try moves to the next occurrence, a match moves the search past its
+`)` whether the reference keeps it or not (its `continue`s come after `exec`). `LOCAL_SPECIFIER` is
+read at offset 0, `\.{1,2}` giving a dot back; `IMPORT_EQUALS` is read backwards from the end of
+the line (`$` without `m` holds only there, and every part is fixed from the end); `trim` and every
+`\s` are JavaScript's. The first test is `includes('require')` on the UTF-8 bytes, exact: each `q`
+(the word's third letter) is found sixteen bytes at a time and the seven bytes around it compared.
+
+**Rows, on request.** `extract_file_as_written` appends them after the walker's rows, inside the
+same guards, when its caller asks (`extractFileAsWritten`'s sixth argument,
+`writeCommonJsRequires`; the fifth is the C package's parse budget base, accepted and ignored
+here). Not by default: an older route calls the export with four arguments and appends
+`commonJsRequireRefs` itself, and an old call shape must keep meaning what it meant (the layer's
+rule, "A second export, not a parameter", above), or each reference would be stored twice. Each
+row is from row 0 (the file node, `file:<path>`), kind `imports`, flagged to carry the decode call's
+path and language (`REF_FLAG_FILE_PATH`, `REF_LANG_FILE`: the route's own `filePath` and
+`language`), the specifiers at the end of the arena after every string the walker wrote (its
+errors' JSON included, whose offset does not move), within the arena's budget. Read from the text
+the reference reads: the hook's for TypeScript and TSX, the text as written for JavaScript and
+JSX. `extract_file`, the hoisted entry, writes none: its `content` is a hook's output and it cannot
+know the text as written a JavaScript file's references are read from.
+
+**The contract.** `contractInfo().commonJsRequires` lists the languages whose references
+`extractFileAsWritten` writes when asked (`javascript`, `jsx`, `typescript`, `tsx`); the loader
+takes a language only if the binary also applies its hook. For such a language the route asks, and
+for a file handed to `extractFileAsWritten` it reads none beside the tables, `tryKernelExtractRaw` answers `requiresWritten`, and the parse
+worker's transport carries none, so `materializeKernelResult` has none to re-attach. A file the
+route hoists, any file with a binary that lists none, a deferred file (the reference's) and a
+document (whose parts read their own) are read as before.
+
+**A difference that closed.** The route read the text as written for TypeScript and TSX, where
+the reference reads the text the hook wrote. They differ in a Flow file whose specifier holds a
+unit Flow blanks: `require('./a{|b')` is `./a{ b` to the reference and was `./a{|b` through the
+route. The kernel reads the reference's text. No real file of the corpora below and no project of
+the regression gate does it: of the gate's projects (its generated projects, the engine's source
+at its tag, its real files), 1,745 files are of the five languages, 48 of them have CommonJS
+references (93 references), and every one is read the same from either text.
+
+### Results (ArkTS, the CommonJS references)
+
+Measured on macOS. JavaScript, JSX, TypeScript and TSX on ten projects (Express, lodash,
+body-parser, Mocha, ESLint, Metro with its Flow files, Node's `lib/`, the TypeScript compiler's
+`scripts/`, VS Code's `build/`, webpack with its test cases); ArkTS on HarmoneyOpenEye,
+CoolMallArkTS and the OpenHarmony samples.
+
+- **The hook and the references alone, real files** (as written): 46,959 texts. JavaScript 38,182
+  (5,284 with CommonJS references, 11,423 references), TypeScript 630 (12, 18), TSX 584 (Flow
+  files; 213 changed by the hook, 85 with references, 130 references), JSX 6, ArkTS 7,557. No
+  real ArkTS file is changed by the hook: none writes a variance annotation, `export type *` or
+  Flow. 0 differences in the hook's text, in the references (the kernel's scan against
+  `commonJsRequireRefs` on the text the reference reads), in the first tests.
+- **Damaged and scrambled** (three damaged copies and four scrambled texts of each file, one
+  seed): 375,672 texts (JavaScript 307,839, ArkTS 60,456, TypeScript 5,040, TSX 2,289, JSX 48);
+  0 differences.
+- **Random-token texts** from the references' vocabulary (every shape of `REQUIRE_CALL`,
+  `LOCAL_SPECIFIER` and `IMPORT_EQUALS`, comments, strings, templates, Flow's `{|` and `...}` in
+  a specifier under a Flow path, every JavaScript space and line terminator, characters outside
+  the BMP, whole statements; half all ASCII): 200,000 each for JavaScript and JSX, 150,000 each
+  for TypeScript and TSX, compared alone and through every entry point; and 120,000 ArkTS texts
+  from TypeScript's hook's vocabulary with ArkUI's shapes. 0 differences. A random text outside
+  ASCII whose result differs outside its references (the native and the wasm parser disagreeing
+  on such a character) was checked against the build before this change: the same result.
+- **The hoisted call against the applied one** (the applied call asked for the references, the
+  hoisted call's buffers given them as the kernel appends them): 46,904 real files and 275,499
+  damaged and scrambled texts byte for byte, the same error on 48 and 100,149, re-exports read as
+  written compared decoded on 7 and 24; 0 differ.
+- **Extraction**, the route against `CODEGRAPH_KERNEL=0`, full objects in order: 46,959 files as
+  written (48 deferred) and 375,672 damaged and scrambled texts; 0 kernel failures. The
+  differences, one written file and nine damaged texts, are the build before this change's, text
+  for text (a webpack test file with an em space, where the two parsers disagree; scrambled
+  texts); none is in the references.
+- **Every entry point** (`tryKernelExtract`; `tryKernelExtractRaw` with the parse worker's
+  transport and `materializeKernelResult`; `extractFromSource`), against the reference, on the
+  46,966 files of the corpora: the same, but the em-space file above; and the same with a binary
+  that lists no `commonJsRequires`, which the route does not ask.
+- **Graphs**: the thirteen projects (webpack's `lib/`, Node's `lib/`, the OpenHarmony samples among
+  them) indexed by the build before this change and by this one: the same, kernel on and off.
+
+- **Speed** (macOS, medians of 7, interleaved). The CommonJS pass alone inside the kernel against
+  `commonJsRequireRefs`, on generated files of 0.3, 1.2 and 3.9 MB, linear in every shape: ten
+  thousand distinct local requires per 0.3 MB 2.3 / 9.2 / 30.1 ms against 2.6 / 12.8 / 43.4 ms; one
+  specifier repeated 0.9 / 3.7 / 12.3 against 1.6 / 6.3 / 20.7 ms; a one-line bundle of package
+  requires 0.7 / 2.8 / 9.3 against 1.4 / 5.3 / 17.2 ms; the word without a call 0.5 / 2.1 / 6.8
+  against 1.2 / 4.9 / 17.3 ms; a file without the word (the first test alone) 0.06 / 0.22 / 0.76
+  against 0.16 / 0.62 / 2.00 ms, but for a text holding neither an `r` nor a `q`, where V8's
+  search for the word's first letter is faster (0.47 against 0.07 ms at 3.9 MB). On real projects
+  the pass costs Express 1.4 against 2.5 ms, lodash 9.5 against 15.1 ms, webpack (35,722 files)
+  78 against 125 ms. ArkTS's hook, which changes no real ArkTS file, costs about what TypeScript's
+  does (21.5 against 19.8 ms on 23 MB, the N-API crossing included; 9.5 ms inside the kernel).
+  Whole-project extraction through the engine, the build before this change against this one:
+  Express 96 against 97 ms, lodash 459 against 449 ms, webpack's `lib/` 2,268 against 2,213 ms,
+  CoolMallArkTS 147 against 141 ms: the same within noise, as a pass of a few percent of a file's
+  extraction should be.
+
 
 ## A recipe for one more language's hook
 
@@ -1238,8 +1379,12 @@ Objective-C files (`.m`, `.mm` and the `.h` files detected as Objective-C).
    the length, the route passes the budget's base and the kernel scales it by the text the hook
    wrote (for a route that passes none, `rewritten_budget` moves the budget it passed), and the
    route's timeout result reads the budget back (`ranPast`). `apply`'s `re_exports_as_written` is
-   TypeScript's alone: a new arm must not reach it (it tested `language != "csharp"` before PHP,
-   Swift, VB.NET and COBOL, which ran TypeScript's test on their texts for nothing).
+   TypeScript's alone, and ArkTS's, which is TypeScript's hook under another id: a new arm must
+   not reach it (it tested `language != "csharp"` before PHP, Swift, VB.NET and COBOL, which ran
+   TypeScript's test on their texts for nothing). A pass the reference makes after the walk (the
+   CommonJS references) is appended to the walker's rows inside the same guards, read from the
+   same text the reference reads it from, and the route and the transport stop reading it only
+   for a binary whose contract says it writes it.
 5. **Prove it**: Rust tests for each class, anchor and quantifier edge and the empty text; a section
    of `__tests__/kernel-preparse-parity.test.ts` with fixtures and one inline text per shape, each
    compared hook for hook and result for result in every line-end variant; `kernel-parity.mjs
@@ -1338,3 +1483,9 @@ Objective-C files (`.m`, `.mm` and the `.h` files detected as Objective-C).
    suite for such spies (`grep -rn "extractFile = " __tests__`) and count both entry points, the
    asserted calls unchanged. A language read in parts by another extractor (Objective-C in a `.mm`)
    changes entry point part by part.
+20. **A binary serves an older route too**: anything new an export writes is written on the
+   caller's request (an argument an older route never passes), never by default. The CommonJS
+   rows were first written whenever `extractFileAsWritten` ran, and an older route, which appends
+   the same references itself, would have stored each twice (the buffer layout did not change, so
+   nothing refused the pair); a test that played an older binary by deleting the contract's field
+   alone showed the same doubling.

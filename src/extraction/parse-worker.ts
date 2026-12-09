@@ -118,8 +118,9 @@ parentPort!.on('message', async (msg: { type: string; id?: number; filePath?: st
           result = {
             nodes: [],
             edges: [],
-            // Read beside the kernel's tables (extractFromSource's own post-step).
-            unresolvedReferences: commonJsRequireRefs(filePath!, content!, language),
+            // Read beside the kernel's tables (extractFromSource's own post-step),
+            // unless the kernel wrote them into its buffers.
+            unresolvedReferences: raw.requiresWritten ? [] : commonJsRequireRefs(filePath!, content!, language),
             errors: raw.errors,
             durationMs: 0,
             kernelBuffers: raw.buffers,

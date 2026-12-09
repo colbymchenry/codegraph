@@ -33,6 +33,7 @@ macro_rules! stack_guard {
 mod buffers;
 mod ccpp;
 mod cfnptr;
+mod commonjs;
 mod csharp;
 mod dart;
 mod docstring;
@@ -124,6 +125,18 @@ pub struct ContractInfo {
     /// text it wrote, as before. Absent on a binary built before the hooks,
     /// which the route then hoists for every language.
     pub pre_parse: Vec<String>,
+    /// The language ids whose whole file's CommonJS references
+    /// (`commonJsRequireRefs`) this binary writes itself
+    /// (`commonjs::COMMON_JS`): `extract_file_as_written` appends them to the
+    /// walker's rows when its caller asks (its sixth argument), read from the
+    /// text the reference reads them from, and the route reads none beside the
+    /// tables for such a file. `extract_file`
+    /// writes none: its `content` is the text a hook wrote, and it cannot
+    /// know the text as written the reference reads a JavaScript file's
+    /// references from, so for a file the route hoists (a binary that lists
+    /// none, a language not listed) the route reads them as before. Absent on
+    /// a binary built before this, which the route then treats so.
+    pub common_js_requires: Vec<String>,
 }
 
 /// Grammar identity for the grammar-source-parity gate: the wasm grammar and
@@ -149,6 +162,7 @@ pub fn contract_info() -> ContractInfo {
         documents: doc::DOCUMENTS.iter().map(|s| s.to_string()).collect(),
         ref_languages: buffers::REF_LANGUAGE_IDS.iter().map(|s| s.to_string()).collect(),
         pre_parse: preparse::PRE_PARSE.iter().map(|s| s.to_string()).collect(),
+        common_js_requires: commonjs::COMMON_JS.iter().map(|s| s.to_string()).collect(),
     }
 }
 
@@ -369,6 +383,14 @@ pub fn extract_file(
 /// length, and the step of the budget at every 100,000 units then falls
 /// where the reference's does. A `timeout:` names the budget the parse ran
 /// under. Absent (an older route), `parse_budget_ms` is used as it is.
+///
+/// `write_common_js_requires`: when the caller asks (for a language of
+/// `contract_info().common_js_requires`) the buffers end with the file's
+/// CommonJS references (`commonJsRequireRefs`), which `extract_file` never
+/// writes. They are written on request, not by default: an older route calls
+/// this export with four arguments and appends those references itself, so an
+/// old call shape must keep meaning what it meant (with the rows by default it
+/// would store each reference twice).
 #[napi]
 pub fn extract_file_as_written(
     file_path: String,
@@ -376,36 +398,16 @@ pub fn extract_file_as_written(
     language: String,
     parse_budget_ms: Option<u32>,
     parse_budget_base_ms: Option<u32>,
+    write_common_js_requires: Option<bool>,
 ) -> Result<ExtractBuffers> {
-    let prepared = panic_guard::catch(|| preparse::apply(&language, &file_path, &content)).map_err(Error::from_reason)?;
-    let text = prepared.text.as_deref().unwrap_or(&content);
-    let written = prepared.re_exports_as_written.then_some(content.as_str());
-    // A hook can change the text's length (VB.NET and COBOL make it longer; C's can make it
-    // shorter or longer, by two faults of the reference): the parse runs under the budget the
-    // reference gives the text the hook wrote, which a timeout's message names. A route that
-    // passes the budget's base has it scaled by that text's length, the reference's own rule
-    // (`scaled_parse_budget_ms`); for a route that passes none, the budget it passed is moved
-    // by the steps the text gained (`preparse::rewritten_budget`).
-    let budget = match parse_budget_base_ms {
-        Some(base) => Some(scaled_parse_budget_ms(base, utf16_len(text))),
-        None => preparse::rewritten_budget(parse_budget_ms, &content, prepared.text.as_deref()),
-    };
-    let out = guarded(budget, text.len(), || match language.as_str() {
-        "csharp" => csharp::extract(&file_path, text),
-        "kotlin" => kotlin::extract(&file_path, text),
-        // Signatures read the text as written (`signatureAsWritten`) where the hook changed it.
-        "pascal" => pascal::extract(&file_path, text, prepared.text.is_some().then_some(content.as_str())),
-        "php" => php::extract(&file_path, text),
-        "swift" => swift::extract(&file_path, text),
-        "vbnet" => vbnet::extract(&file_path, text),
-        "cobol" => cobol::extract(&file_path, text),
-        "c" => ccpp::extract(&file_path, text, "c"),
-        // `readAsWritten`: the tree of the text the hook wrote, every text read from the file's own.
-        "javascript" | "jsx" => tsjs::extract_as_written(&file_path, text, &content, &language),
-        "cpp" => ccpp::extract(&file_path, text, "cpp"),
-        "objc" => objc::extract(&file_path, text),
-        _ => tsjs::extract_with(&file_path, text, &language, written),
-    })
+    let out = extract_as_written(
+        &file_path,
+        &content,
+        &language,
+        parse_budget_ms,
+        parse_budget_base_ms,
+        write_common_js_requires == Some(true),
+    )
     .map_err(Error::from_reason)?;
     Ok(ExtractBuffers {
         meta: out.meta.into(),
@@ -439,6 +441,60 @@ fn utf16_len(text: &str) -> usize {
 #[napi]
 pub fn debug_scaled_parse_budget(base_ms: u32, content_length: u32) -> u32 {
     scaled_parse_budget_ms(base_ms, content_length as usize)
+}
+
+/// [`extract_file_as_written`]'s work, the buffers as bytes: the hook, the
+/// walk under the budget of the text the hook wrote, and the CommonJS
+/// references when `write_requires` (the caller asked).
+fn extract_as_written(
+    file_path: &str,
+    content: &str,
+    language: &str,
+    parse_budget_ms: Option<u32>,
+    parse_budget_base_ms: Option<u32>,
+    write_requires: bool,
+) -> std::result::Result<buffers::EmitOut, String> {
+    let prepared = panic_guard::catch(|| preparse::apply(language, file_path, content))?;
+    let text = prepared.text.as_deref().unwrap_or(content);
+    let written = prepared.re_exports_as_written.then_some(content);
+    // A hook can change the text's length (VB.NET and COBOL make it longer; C's can make it
+    // shorter or longer, by two faults of the reference): the parse runs under the budget the
+    // reference gives the text the hook wrote, which a timeout's message names. A route that
+    // passes the budget's base has it scaled by that text's length, the reference's own rule
+    // (`scaled_parse_budget_ms`); for a route that passes none, the budget it passed is moved
+    // by the steps the text gained (`preparse::rewritten_budget`).
+    let budget = match parse_budget_base_ms {
+        Some(base) => Some(scaled_parse_budget_ms(base, utf16_len(text))),
+        None => preparse::rewritten_budget(parse_budget_ms, content, prepared.text.as_deref()),
+    };
+    let walk = || match language {
+        "csharp" => csharp::extract(file_path, text),
+        "kotlin" => kotlin::extract(file_path, text),
+        // Signatures read the text as written (`signatureAsWritten`) where the hook changed it.
+        "pascal" => pascal::extract(file_path, text, prepared.text.is_some().then_some(content)),
+        "php" => php::extract(file_path, text),
+        "swift" => swift::extract(file_path, text),
+        "vbnet" => vbnet::extract(file_path, text),
+        "cobol" => cobol::extract(file_path, text),
+        "c" => ccpp::extract(file_path, text, "c"),
+        // `readAsWritten`: the tree of the text the hook wrote, every text read from the file's own.
+        "javascript" | "jsx" => tsjs::extract_as_written(file_path, text, content, language),
+        "cpp" => ccpp::extract(file_path, text, "cpp"),
+        "objc" => objc::extract(file_path, text),
+        _ => tsjs::extract_with(file_path, text, language, written),
+    };
+    // The file's CommonJS references after the walker's rows (`commonjs`),
+    // under the same guards, read from `this.source` as the reference reads
+    // them: the text as written for a language that reads as written, the
+    // text the hook wrote for any other.
+    let requires = if preparse::reads_as_written(language) { content } else { text };
+    guarded(budget, text.len(), || {
+        let mut out = walk()?;
+        if write_requires {
+            commonjs::append_file_requires(&mut out, requires, language);
+        }
+        Ok(out)
+    })
 }
 
 /// Test support: `language`'s `preParse` hook alone on `text` at
@@ -480,6 +536,32 @@ pub fn debug_pre_parse_step_time(name: String, text: String, arg: String, repeat
         return panic_guard::catch(|| preparse::cpp::time_step(&name, &text, &arg, repeat)).map_err(Error::from_reason);
     }
     panic_guard::catch(|| preparse::c::time_step(&name, &text, &arg, repeat)).map_err(Error::from_reason)
+}
+
+/// Test support: the milliseconds the kernel's pass over a whole file's
+/// CommonJS references takes (`commonjs::append_file_requires` without its
+/// buffers: the first test, the conversion to code units, the comment
+/// stripper and the scan), the least of `repeat` runs, and how many it found:
+/// the speed of the pass alone, against `commonJsRequireRefs`.
+#[napi]
+pub fn debug_common_js_requires_time(language: String, text: String, repeat: u32) -> Result<Vec<f64>> {
+    panic_guard::catch(|| {
+        let mut best = f64::INFINITY;
+        let mut found = 0;
+        for _ in 0..repeat.max(1) {
+            let t0 = std::time::Instant::now();
+            let refs = if commonjs::COMMON_JS.contains(&language.as_str()) && commonjs::may_require(&text) {
+                commonjs::require_refs(&preparse::units_of(&text))
+            } else {
+                Vec::new()
+            };
+            std::hint::black_box(&refs);
+            best = best.min(t0.elapsed().as_secs_f64() * 1000.0);
+            found = refs.len();
+        }
+        Ok(vec![best, found as f64])
+    })
+    .map_err(Error::from_reason)
 }
 
 /// Test support: one named function of a hook alone (`preparse::debug_step`):
@@ -664,4 +746,28 @@ pub fn debug_error_tree_policy(language: String) -> String {
         tree::Policy::All => "all",
     }
     .to_string()
+}
+
+#[cfg(test)]
+mod as_written_tests {
+    /// The CommonJS rows are written on request only: the old call shape (no
+    /// sixth argument) writes none, as before them, so an older route that
+    /// appends the references itself stores each once.
+    #[test]
+    fn the_requires_are_written_on_request() {
+        let text = "const a = require('./a');\nexport interface E<out A> { f(): A; }\nconst b = require('../b');\n";
+        for language in ["javascript", "jsx", "typescript", "tsx"] {
+            let plain = super::extract_as_written("src/a.js", text, language, None, None, false).unwrap();
+            let asked = super::extract_as_written("src/a.js", text, language, None, None, true).unwrap();
+            let (p, _) = crate::doc::values::read(&plain);
+            let (a, _) = crate::doc::values::read(&asked);
+            assert!(p.refs.iter().all(|r| !r.file_path), "{language}: no CommonJS row unasked");
+            let names: Vec<_> = a.refs[p.refs.len()..].iter().map(|r| r.name.clone()).collect();
+            assert_eq!(names, ["./a", "../b"], "{language}");
+            assert_eq!(&a.refs[..p.refs.len()], &p.refs[..], "{language}: the walker's rows first");
+        }
+        // A language with no CommonJS references writes none even when asked.
+        let cs = super::extract_as_written("A.cs", "class A { }\n// require('./a')\n", "csharp", None, None, true).unwrap();
+        assert!(crate::doc::values::read(&cs).0.refs.iter().all(|r| !r.file_path));
+    }
 }
