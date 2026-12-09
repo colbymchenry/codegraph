@@ -1223,7 +1223,10 @@ impl<'t> Walker<'t> {
             let receiver_raw = self.text(object_field);
             let receiver = receiver_raw.strip_prefix('$').unwrap_or(receiver_raw);
             if !method_name.is_empty() {
-                if matches!(receiver, "self" | "this" | "cls" | "super" | "parent" | "static") {
+                // `$this`, and `self` / `parent` / `static` before `::`; read
+                // before the `$` is stripped, since `$parent->tag()` is a call on
+                // a variable (#3719).
+                if matches!(receiver_raw, "$this" | "self" | "parent" | "static") {
                     callee_name = method_name.to_string();
                 } else {
                     callee_name = format!("{receiver}.{method_name}");
