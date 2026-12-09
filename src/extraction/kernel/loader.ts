@@ -52,6 +52,30 @@ export interface KernelContractInfo {
   documents?: string[];
   /** The language ids a reference row's language byte names (layout.ts REF_LANGUAGE_IDS). */
   refLanguages: string[];
+  /**
+   * The language ids whose `preParse` hook the binary applies itself
+   * (`extractFileAsWritten`): the route hands it the file's text as written
+   * for these, and applies the hook in TypeScript for any other (the hoist).
+   * Absent on a binary built before the hooks, which the route then hoists
+   * for every language.
+   */
+  preParse?: string[];
+  /**
+   * The language ids whose whole file's CommonJS references
+   * (`commonJsRequireRefs`) the binary writes itself, after its walker's rows,
+   * in `extractFileAsWritten` (never in `extractFile`): for such a file the
+   * route and the parse worker's transport read none beside the tables.
+   * Absent on a binary built before this, for which both read them as before.
+   */
+  commonJsRequires?: string[];
+  /**
+   * The language ids whose methods a file's own macros define
+   * (`appendCppMacroMethods`, cpp-macro-methods.ts) the binary mints itself,
+   * after its walker's rows, in `extractFileAsWritten` when asked (never in
+   * `extractFile`): for such a result the route runs no TypeScript pass.
+   * Absent on a binary built before this, for which it runs as before.
+   */
+  cppMacroMethods?: string[];
 }
 
 export interface KernelGrammarInfo {
@@ -107,6 +131,38 @@ export interface KernelModule {
     language: string,
     parseBudgetMs?: number,
     sourceAsWritten?: string
+  ): KernelBuffers;
+  /**
+   * A file from its text AS WRITTEN, for a language of
+   * `contractInfo().preParse`: the kernel applies the language's `preParse`
+   * hook itself and reads the text it writes, as TreeSitterExtractor does
+   * (a re-export's statement read from the text as written where
+   * TypeScript's hook says so). The same five buffers as extractFile; a
+   * language the binary applies no hook for is an error. Absent on a binary
+   * built before the hooks. `parseBudgetBaseMs`: the base the parse budget
+   * is scaled from (resolveParseTimeoutMs); given, the kernel scales it by
+   * the length of the text the hook wrote, as the reference does (C's hook
+   * can change the length), and a `timeout:` names that budget. A binary
+   * built before C's hook ignores it and uses `parseBudgetMs`.
+   * `writeCommonJsRequires`: append the file's CommonJS references
+   * (`commonJsRequireRefs`) after the walker's rows, for a language of
+   * `contractInfo().commonJsRequires`. Written on request only: an older
+   * route calls with four arguments and reads them beside the tables itself,
+   * and an old call shape keeps meaning what it meant.
+   * `mintCppMacroMethods`: append the methods a C++ file's own macros define
+   * (`appendCppMacroMethods`) after the walker's rows, for a language of
+   * `contractInfo().cppMacroMethods`. On request only, for the same reason,
+   * and because the reference runs that pass for a whole C++ file alone,
+   * never for an Objective-C++ file's C++ part.
+   */
+  extractFileAsWritten?(
+    filePath: string,
+    content: string,
+    language: string,
+    parseBudgetMs?: number,
+    parseBudgetBaseMs?: number,
+    writeCommonJsRequires?: boolean,
+    mintCppMacroMethods?: boolean
   ): KernelBuffers;
   /**
    * A whole document: a file of a template format, by its kind (one of
@@ -165,10 +221,60 @@ export interface KernelModule {
    */
   debugDocument?(op: string, content: string, arg: string): string;
   /**
+   * Test support: an Objective-C++ file read as a document of kind `objcpp`
+   * with each of its reads answered by the next of `reads`, in order (the
+   * merge alone, given its reads' results); throws when it makes more reads.
+   */
+  debugObjcppReads?(filePath: string, content: string, reads: KernelBuffers[]): KernelBuffers;
+  /**
    * Test support: reads `content` as a Svelte document under extractFile's
    * guards and then panics inside them; throws `kernel panic: …`.
    */
   debugDocumentPanic?(content: string, parseBudgetMs?: number): void;
+  /**
+   * Test support: a language's `preParse` hook alone, as
+   * extractFileAsWritten applies it: the text the kernel would parse, null
+   * for the text as it is; throws the hook's `defer:` or, for a language
+   * the binary applies no hook for, an error.
+   */
+  debugPreParse?(language: string, filePath: string, text: string): string | null;
+  /**
+   * Test support: one named function of a hook alone, as JSON (a text as a
+   * string, a test as a boolean): `name` the reference function's in snake
+   * case (`blank_flow_syntax`, `blank_export_type_star`,
+   * `blanks_export_type_star`, `blank_variance_annotations`,
+   * `has_flow_pragma`, `export_type_star_hint`, `variance_hint`,
+   * `blank_csharp_preprocessor_directives`; `may_change`, the cheap test,
+   * with `arg` the language, a newline and the path), `arg` its second
+   * argument (a path).
+   */
+  debugPreParseStep?(name: string, text: string, arg: string): string;
+  /**
+   * Test support: the milliseconds one application of a language's hook
+   * takes inside the kernel (the least of `repeat` runs; the N-API crossing
+   * of the text not included), for measuring the hook alone.
+   */
+  debugPreParseTime?(language: string, filePath: string, text: string, repeat: number): number;
+  /**
+   * Test support: the budget extractFileAsWritten scales from a base for a
+   * text of `contentLength` units, to pin it against resolveParseBudgetMs.
+   */
+  debugScaledParseBudget?(baseMs: number, contentLength: number): number;
+  /**
+   * Test support: the milliseconds one pass of C's hook takes alone (the
+   * least of `repeat` runs), for measuring a pass against its TypeScript
+   * function.
+   */
+  debugPreParseStepTime?(name: string, text: string, arg: string, repeat: number): number;
+  /**
+   * Test support: `[milliseconds, references]` of the kernel's pass over a
+   * whole file's CommonJS references (the first test, the conversion, the
+   * comment stripper and the scan; the least of `repeat` runs), for
+   * measuring it against `commonJsRequireRefs`. `debugPreParseStep` takes
+   * `common_js_require_refs` (the references as JSON, `arg` the language, a
+   * newline and the path) and `includes_require` (the first test).
+   */
+  debugCommonJsRequiresTime?(language: string, text: string, repeat: number): number[];
 }
 
 const debugEnabled = () => process.env.CODEGRAPH_KERNEL_DEBUG === '1';
@@ -180,6 +286,12 @@ function debug(msg: string): void {
 let kernelLanguages: ReadonlySet<string> = new Set();
 /** Documents (template formats) the loaded binary reads whole. Empty when no kernel or none. */
 let kernelDocuments: ReadonlySet<string> = new Set();
+/** Languages whose preParse hook the loaded binary applies itself. Empty when no kernel or none. */
+let kernelPreParse: ReadonlySet<string> = new Set();
+/** Languages whose whole file's CommonJS references the loaded binary writes itself. Empty when no kernel or none. */
+let kernelCommonJs: ReadonlySet<string> = new Set();
+/** Languages whose macro-defined methods the loaded binary mints itself. Empty when no kernel or none. */
+let kernelMacroMethods: ReadonlySet<string> = new Set();
 /** undefined = not attempted yet; null = attempted and unavailable. */
 let cached: KernelModule | null | undefined;
 
@@ -246,8 +358,20 @@ export function getKernel(): KernelModule | null {
       const info = mod.contractInfo();
       kernelLanguages = new Set(info.languages);
       kernelDocuments = new Set(Array.isArray(info.documents) ? info.documents : []);
+      kernelPreParse = new Set(
+        Array.isArray(info.preParse) && typeof mod.extractFileAsWritten === 'function' ? info.preParse : []
+      );
+      // Written only by extractFileAsWritten, so only for a language whose hook it applies.
+      kernelCommonJs = new Set(
+        Array.isArray(info.commonJsRequires) ? info.commonJsRequires.filter((l) => kernelPreParse.has(l)) : []
+      );
+      // Minted only by extractFileAsWritten too.
+      kernelMacroMethods = new Set(
+        Array.isArray(info.cppMacroMethods) ? info.cppMacroMethods.filter((l) => kernelPreParse.has(l)) : []
+      );
       debug(
-        `loaded ${candidate} (languages: ${[...kernelLanguages].join(', ')}; documents: ${[...kernelDocuments].join(', ') || 'none'})`
+        `loaded ${candidate} (languages: ${[...kernelLanguages].join(', ')}; documents: ${[...kernelDocuments].join(', ') || 'none'}; ` +
+          `preParse: ${[...kernelPreParse].join(', ') || 'none'}; commonJsRequires: ${[...kernelCommonJs].join(', ') || 'none'})`
       );
       cached = mod;
       break;
@@ -277,9 +401,43 @@ export function kernelReadsDocument(kind: string): boolean {
   return kernel !== null && typeof kernel.extractDocument === 'function' && kernelDocuments.has(kind);
 }
 
+/**
+ * True when the kill switch is off, a verified binary is loaded, and it
+ * applies `language`'s `preParse` hook itself (`extractFileAsWritten`), so the
+ * route hands it the file's text as written instead of the hook's output.
+ */
+export function kernelAppliesPreParse(language: string): boolean {
+  if (process.env.CODEGRAPH_KERNEL === '0') return false;
+  return getKernel() !== null && kernelPreParse.has(language);
+}
+
+/**
+ * True when the kill switch is off, a verified binary is loaded, and its
+ * `extractFileAsWritten` writes the whole file's CommonJS references for
+ * `language` itself (`contractInfo().commonJsRequires`), so a file the route
+ * hands it as written needs none read beside the tables.
+ */
+export function kernelWritesCommonJsRequires(language: string): boolean {
+  if (process.env.CODEGRAPH_KERNEL === '0') return false;
+  return getKernel() !== null && kernelCommonJs.has(language);
+}
+
+/**
+ * True when the kill switch is off, a verified binary is loaded, and its
+ * `extractFileAsWritten` mints the methods a file's own macros define for
+ * `language` itself (`contractInfo().cppMacroMethods`), when asked.
+ */
+export function kernelMintsCppMacroMethods(language: string): boolean {
+  if (process.env.CODEGRAPH_KERNEL === '0') return false;
+  return getKernel() !== null && kernelMacroMethods.has(language);
+}
+
 /** Test hook: forget the loaded module so a changed env is re-evaluated. */
 export function resetKernelForTests(): void {
   cached = undefined;
   kernelLanguages = new Set();
   kernelDocuments = new Set();
+  kernelPreParse = new Set();
+  kernelCommonJs = new Set();
+  kernelMacroMethods = new Set();
 }

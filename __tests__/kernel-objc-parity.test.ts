@@ -166,6 +166,13 @@ describe.skipIf(!kernelBuilt)('kernel Objective-C extraction parity', () => {
       calls.push(language);
       return extractFile(filePath, content, language, budget, asWritten);
     }) as typeof kernel.extractFile;
+    // Objective-C's pre-parse hook is applied in the kernel (kernel-preparse-parity.test.ts): the
+    // route hands such a file over as written, through the second entry point. Both are counted.
+    const extractFileAsWritten = kernel!.extractFileAsWritten!.bind(kernel);
+    kernel!.extractFileAsWritten = ((filePath: string, content: string, language: string, budget?: number, base?: number) => {
+      calls.push(language);
+      return extractFileAsWritten(filePath, content, language, budget, base);
+    }) as typeof kernel.extractFileAsWritten;
     try {
       const source = read('torture.m');
       process.env.CODEGRAPH_KERNEL = '0';
@@ -192,6 +199,7 @@ describe.skipIf(!kernelBuilt)('kernel Objective-C extraction parity', () => {
       expect(tryKernelExtractRaw('fixtures/torture.m', source, 'objc')).not.toBeNull();
     } finally {
       kernel!.extractFile = extractFile;
+      kernel!.extractFileAsWritten = extractFileAsWritten;
     }
   });
 
@@ -233,12 +241,30 @@ describe.skipIf(!kernelBuilt)('kernel Objective-C extraction parity', () => {
       calls.push(language);
       return extractFile(filePath, content, language, budget, asWritten);
     }) as typeof kernel.extractFile;
+    // A C++ part and an Objective-C part reach the kernel as written where the binary applies
+    // their pre-parse hooks itself (kernel-preparse-parity.test.ts): counted the same.
+    const extractFileAsWritten = kernel!.extractFileAsWritten;
+    if (extractFileAsWritten) {
+      kernel!.extractFileAsWritten = ((filePath: string, content: string, language: string, ...rest: [number?, number?]) => {
+        calls.push(language);
+        return extractFileAsWritten.call(kernel, filePath, content, language, ...rest);
+      }) as typeof kernel.extractFileAsWritten;
+    }
+    // A binary that reads an Objective-C++ file whole (a document of kind `objcpp`,
+    // kernel-preparse-parity.test.ts 3m) is called once, for the file: counted by its kind.
+    const extractDocument = kernel!.extractDocument;
+    if (extractDocument) {
+      kernel!.extractDocument = ((filePath: string, content: string, kind: string, language: string, budget?: number) => {
+        calls.push(kind);
+        return extractDocument.call(kernel, filePath, content, kind, language, budget);
+      }) as typeof kernel.extractDocument;
+    }
     try {
-      // The split file: its C++ part, its Objective-C part, and its message
-      // sends read alone. The plain file (no C++): read whole, once.
+      // The split file and the plain file (no C++): each read whole by the
+      // kernel, the split and its three reads inside it.
       const expected: Record<string, string[]> = {
-        'torture-objcpp.mm': ['cpp', 'objc', 'objc'],
-        'torture-plain.mm': ['objc'],
+        'torture-objcpp.mm': ['objcpp'],
+        'torture-plain.mm': ['objcpp'],
       };
       for (const [name, languages] of Object.entries(expected)) {
         const source = read(name);
@@ -255,15 +281,19 @@ describe.skipIf(!kernelBuilt)('kernel Objective-C extraction parity', () => {
       }
     } finally {
       kernel!.extractFile = extractFile;
+      kernel!.extractFileAsWritten = extractFileAsWritten;
+      kernel!.extractDocument = extractDocument;
     }
   });
 
-  it("the parse worker's undecoded fast path steps aside for a .mm file", () => {
-    // Read whole, an Objective-C++ file would skip the C++ split. The worker
-    // hands `.mm` to extractFromSource instead (parse-worker.ts); the raw entry
-    // point itself still reads whatever it is given.
+  it("the parse worker's undecoded fast path takes a .mm file as a document of kind objcpp", () => {
+    // Read whole as Objective-C, an Objective-C++ file would skip the C++
+    // split. The worker names the kind for a `.mm` (parse-worker.ts), which
+    // the kernel reads with the split, as extractFromSource does; the raw
+    // entry point itself still reads whatever it is given.
     const worker = fs.readFileSync(path.join(__dirname, '..', 'src', 'extraction', 'parse-worker.ts'), 'utf8');
-    expect(worker).toMatch(/language === 'objc' && path\.extname\(filePath!\)\.toLowerCase\(\) === '\.mm'/);
+    expect(worker).toMatch(/const objcpp = language === 'objc' && path\.extname\(filePath!\)\.toLowerCase\(\) === '\.mm'/);
+    expect(worker).toMatch(/tryKernelExtractRaw\(filePath!, content!, language, objcpp \? 'objcpp' : undefined\)/);
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
     expect(tryKernelExtractRaw('fixtures/torture.m', read('torture.m'), 'objc')).not.toBeNull();

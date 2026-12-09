@@ -33,18 +33,21 @@ macro_rules! stack_guard {
 mod buffers;
 mod ccpp;
 mod cfnptr;
+mod commonjs;
 mod csharp;
 mod dart;
 mod docstring;
 mod ids;
 mod go;
 mod java;
+mod jstext;
 mod kotlin;
 mod langs;
 mod lua;
 mod panic_guard;
 mod parse_budget;
 mod php;
+mod preparse;
 mod rlang;
 mod ruby;
 mod rustlang;
@@ -57,6 +60,7 @@ mod python;
 mod tsjs;
 mod nix;
 mod vbnet;
+mod written;
 mod terraform;
 mod solidity;
 mod erlang;
@@ -114,6 +118,33 @@ pub struct ContractInfo {
     /// The language ids a reference row's language byte indexes
     /// (`buffers::REF_LANGUAGE_IDS`, from 2): checked equal to the loader's.
     pub ref_languages: Vec<String>,
+    /// The language ids whose `preParse` hook this binary applies itself
+    /// (`preparse::PRE_PARSE`): for these the route hands
+    /// `extract_file_as_written` the file's text as written, and for any
+    /// other it applies the hook in TypeScript and hands `extract_file` the
+    /// text it wrote, as before. Absent on a binary built before the hooks,
+    /// which the route then hoists for every language.
+    pub pre_parse: Vec<String>,
+    /// The language ids whose whole file's CommonJS references
+    /// (`commonJsRequireRefs`) this binary writes itself
+    /// (`commonjs::COMMON_JS`): `extract_file_as_written` appends them to the
+    /// walker's rows when its caller asks (its sixth argument), read from the
+    /// text the reference reads them from, and the route reads none beside the
+    /// tables for such a file. `extract_file`
+    /// writes none: its `content` is the text a hook wrote, and it cannot
+    /// know the text as written the reference reads a JavaScript file's
+    /// references from, so for a file the route hoists (a binary that lists
+    /// none, a language not listed) the route reads them as before. Absent on
+    /// a binary built before this, which the route then treats so.
+    pub common_js_requires: Vec<String>,
+    /// The language ids whose methods a file's own macros define
+    /// (`appendCppMacroMethods`, `cpp-macro-methods.ts`) this binary mints
+    /// itself (`preparse::cpp_macro_methods`): `extract_file_as_written`
+    /// appends them to the walker's rows when its caller asks (its seventh
+    /// argument), and the route then does not run the TypeScript pass on that
+    /// result. `extract_file` mints none. Absent on a binary built before
+    /// this, for which the route runs the TypeScript pass as before.
+    pub cpp_macro_methods: Vec<String>,
 }
 
 /// Grammar identity for the grammar-source-parity gate: the wasm grammar and
@@ -138,6 +169,9 @@ pub fn contract_info() -> ContractInfo {
         languages: langs::LANGUAGES.iter().map(|s| s.to_string()).collect(),
         documents: doc::DOCUMENTS.iter().map(|s| s.to_string()).collect(),
         ref_languages: buffers::REF_LANGUAGE_IDS.iter().map(|s| s.to_string()).collect(),
+        pre_parse: preparse::PRE_PARSE.iter().map(|s| s.to_string()).collect(),
+        common_js_requires: commonjs::COMMON_JS.iter().map(|s| s.to_string()).collect(),
+        cpp_macro_methods: vec!["cpp".to_string()],
     }
 }
 
@@ -336,6 +370,262 @@ pub fn extract_file(
     })
 }
 
+/// Extract a file from its text AS WRITTEN: the kernel applies the
+/// language's `preParse` hook itself (`preparse::apply`) and reads the text it
+/// writes, as `TreeSitterExtractor.extract` does, reading a re-export's
+/// statement from the text as written where TypeScript's hook says so
+/// (`reExportAsWritten`), and every text from the text as written where
+/// JavaScript's does (`readAsWritten`: the tree of the text it wrote). Only
+/// for a language of `contract_info().pre_parse`: any other language is an
+/// error (not a `defer:`), since the kernel cannot
+/// know what that language's hook would write. `extract_file` keeps its
+/// meaning: its `content` is the text the grammar parses, a hook already
+/// applied by the caller. The same five buffers, under the same guards, the
+/// arena's budget and the parse budget set by the text the hook wrote, as
+/// `extract_file` given that text sets them; a panic in the hook is this
+/// file's error.
+///
+/// `parse_budget_base_ms`: the base the route scales a file's parse budget
+/// from (`resolveParseTimeoutMs`). Given, the budget is scaled here by the
+/// length of the text the hook wrote, as the reference scales it
+/// (`indexParseBudgetMs(parsed.length)`): C's hook can change the text's
+/// length, and the step of the budget at every 100,000 units then falls
+/// where the reference's does. A `timeout:` names the budget the parse ran
+/// under. Absent (an older route), `parse_budget_ms` is used as it is.
+///
+/// `write_common_js_requires`: when the caller asks (for a language of
+/// `contract_info().common_js_requires`) the buffers end with the file's
+/// CommonJS references (`commonJsRequireRefs`), which `extract_file` never
+/// writes. They are written on request, not by default: an older route calls
+/// this export with four arguments and appends those references itself, so an
+/// old call shape must keep meaning what it meant (with the rows by default it
+/// would store each reference twice).
+///
+/// `mint_cpp_macro_methods`: when the caller asks (for a language of
+/// `contract_info().cpp_macro_methods`) the buffers end with the methods the
+/// file's own macros define (`appendCppMacroMethods`), node rows after the
+/// walker's and their `contains` edges after its edges, which
+/// `extract_file` never writes. On request, not by default, for the same
+/// reason: an older route, and a caller reading a part of a file (an
+/// Objective-C++ file's C++, which the reference never gives the pass), call
+/// with fewer arguments.
+#[napi]
+pub fn extract_file_as_written(
+    file_path: String,
+    content: String,
+    language: String,
+    parse_budget_ms: Option<u32>,
+    parse_budget_base_ms: Option<u32>,
+    write_common_js_requires: Option<bool>,
+    mint_cpp_macro_methods: Option<bool>,
+) -> Result<ExtractBuffers> {
+    let out = extract_as_written(
+        &file_path,
+        &content,
+        &language,
+        parse_budget_ms,
+        parse_budget_base_ms,
+        write_common_js_requires == Some(true),
+        mint_cpp_macro_methods == Some(true),
+    )
+    .map_err(Error::from_reason)?;
+    Ok(ExtractBuffers {
+        meta: out.meta.into(),
+        nodes: out.nodes.into(),
+        edges: out.edges.into(),
+        refs: out.refs.into(),
+        arena: out.arena.into(),
+    })
+}
+
+/// `resolveParseBudgetMs(baseMs, contentLength)` (parse-budget.ts): the base,
+/// and 10,000 ms more for each whole 100,000 units, held to the larger of
+/// the base and 20,000 ms.
+pub fn scaled_parse_budget_ms(base_ms: u32, content_length: usize) -> u32 {
+    let steps = (content_length / 100_000) as u64;
+    let scaled = u64::from(base_ms) + steps * 10_000;
+    scaled.min(u64::from(base_ms.max(20_000))) as u32
+}
+
+/// A text's length in UTF-16 code units (`string.length`).
+fn utf16_len(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().map(char::len_utf16).sum()
+    }
+}
+
+/// Test support: `scaled_parse_budget_ms`, to pin it against the route's
+/// `resolveParseBudgetMs`.
+#[napi]
+pub fn debug_scaled_parse_budget(base_ms: u32, content_length: u32) -> u32 {
+    scaled_parse_budget_ms(base_ms, content_length as usize)
+}
+
+/// [`extract_file_as_written`]'s work, the buffers as bytes: the hook, the
+/// walk under the budget of the text the hook wrote, and the CommonJS
+/// references when `write_requires` (the caller asked), and the methods a C++
+/// file's own macros define when `mint_macro_methods` (the caller asked).
+fn extract_as_written(
+    file_path: &str,
+    content: &str,
+    language: &str,
+    parse_budget_ms: Option<u32>,
+    parse_budget_base_ms: Option<u32>,
+    write_requires: bool,
+    mint_macro_methods: bool,
+) -> std::result::Result<buffers::EmitOut, String> {
+    let prepared = panic_guard::catch(|| preparse::apply(language, file_path, content))?;
+    let text = prepared.text.as_deref().unwrap_or(content);
+    let written = prepared.re_exports_as_written.then_some(content);
+    // A hook can change the text's length (VB.NET and COBOL make it longer; C's can make it
+    // shorter or longer, by two faults of the reference): the parse runs under the budget the
+    // reference gives the text the hook wrote, which a timeout's message names. A route that
+    // passes the budget's base has it scaled by that text's length, the reference's own rule
+    // (`scaled_parse_budget_ms`); for a route that passes none, the budget it passed is moved
+    // by the steps the text gained (`preparse::rewritten_budget`).
+    let budget = match parse_budget_base_ms {
+        Some(base) => Some(scaled_parse_budget_ms(base, utf16_len(text))),
+        None => preparse::rewritten_budget(parse_budget_ms, content, prepared.text.as_deref()),
+    };
+    let walk = || match language {
+        "csharp" => csharp::extract(file_path, text),
+        "kotlin" => kotlin::extract(file_path, text),
+        // Signatures read the text as written (`signatureAsWritten`) where the hook changed it.
+        "pascal" => pascal::extract(file_path, text, prepared.text.is_some().then_some(content)),
+        "php" => php::extract(file_path, text),
+        "swift" => swift::extract(file_path, text),
+        "vbnet" => vbnet::extract(file_path, text),
+        "cobol" => cobol::extract(file_path, text),
+        "c" => ccpp::extract(file_path, text, "c"),
+        // `readAsWritten`: the tree of the text the hook wrote, every text read from the file's own.
+        "javascript" | "jsx" => tsjs::extract_as_written(file_path, text, content, language),
+        "cpp" => ccpp::extract(file_path, text, "cpp"),
+        "objc" => objc::extract(file_path, text),
+        _ => tsjs::extract_with(file_path, text, language, written),
+    };
+    // The file's CommonJS references after the walker's rows (`commonjs`),
+    // under the same guards, read from `this.source` as the reference reads
+    // them: the text as written for a language that reads as written, the
+    // text the hook wrote for any other.
+    let requires = if preparse::reads_as_written(language) { content } else { text };
+    guarded(budget, text.len(), || {
+        let mut out = walk()?;
+        if write_requires {
+            commonjs::append_file_requires(&mut out, requires, language);
+        }
+        // The methods a C++ file's own macros define (`appendCppMacroMethods`),
+        // after the walker's rows: read from the text as written, the scopes
+        // from the text the hook wrote, as the reference reads them.
+        if mint_macro_methods && language == "cpp" {
+            preparse::cpp_macro_methods::append(&mut out, file_path, content, text)?;
+        }
+        Ok(out)
+    })
+}
+
+/// Test support: `language`'s `preParse` hook alone on `text` at
+/// `file_path`, as `extract_file_as_written` applies it: the text the kernel
+/// would parse, `null` for the text as it is, or the hook's error (a
+/// `defer:`, or a language this binary applies no hook for).
+#[napi]
+pub fn debug_pre_parse(language: String, file_path: String, text: String) -> Result<Option<String>> {
+    let prepared = panic_guard::catch(|| preparse::apply(&language, &file_path, &text)).map_err(Error::from_reason)?;
+    Ok(prepared.text)
+}
+
+/// Test support: the milliseconds one application of `language`'s hook to
+/// `text` takes inside the kernel (`preparse::apply`, the conversions to and
+/// from code units included, the crossing of N-API not), the least of
+/// `repeat` runs: the speed of the hook alone.
+#[napi]
+pub fn debug_pre_parse_time(language: String, file_path: String, text: String, repeat: u32) -> Result<f64> {
+    panic_guard::catch(|| {
+        let mut best = f64::INFINITY;
+        for _ in 0..repeat.max(1) {
+            let t0 = std::time::Instant::now();
+            let out = preparse::apply(&language, &file_path, &text)?;
+            std::hint::black_box(&out.text);
+            best = best.min(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        Ok(best)
+    })
+    .map_err(Error::from_reason)
+}
+
+/// Test support: the milliseconds one pass of C's hook takes alone
+/// (`preparse::c::time_step`), the least of `repeat` runs: the speed of a
+/// pass against its TypeScript function. `cpp_macro_methods`: the C++
+/// macro-method pass alone, its first test included, `arg` the path, a NUL
+/// and the text C++'s hook wrote.
+#[napi]
+pub fn debug_pre_parse_step_time(name: String, text: String, arg: String, repeat: u32) -> Result<f64> {
+    // The C++ macro-method pass alone (`arg` the path, then a NUL and the text
+    // C++'s hook wrote): the milliseconds and the methods it mints.
+    if name == "cpp_macro_methods" {
+        return panic_guard::catch(|| {
+            let (path, parsed) = arg.split_once('\0').unwrap_or((arg.as_str(), text.as_str()));
+            preparse::cpp_macro_methods::time(path, &text, parsed, repeat).map(|t| t[0])
+        })
+        .map_err(Error::from_reason);
+    }
+    // C++'s own passes by C++'s, the rest (C's, and what C++ shares with C) by C's.
+    if preparse::cpp::STEPS.contains(&name.as_str()) {
+        return panic_guard::catch(|| preparse::cpp::time_step(&name, &text, &arg, repeat)).map_err(Error::from_reason);
+    }
+    panic_guard::catch(|| preparse::c::time_step(&name, &text, &arg, repeat)).map_err(Error::from_reason)
+}
+
+/// Test support: the milliseconds the kernel's pass over a whole file's
+/// CommonJS references takes (`commonjs::append_file_requires` without its
+/// buffers: the first test, the conversion to code units, the comment
+/// stripper and the scan), the least of `repeat` runs, and how many it found:
+/// the speed of the pass alone, against `commonJsRequireRefs`.
+#[napi]
+pub fn debug_common_js_requires_time(language: String, text: String, repeat: u32) -> Result<Vec<f64>> {
+    panic_guard::catch(|| {
+        let mut best = f64::INFINITY;
+        let mut found = 0;
+        for _ in 0..repeat.max(1) {
+            let t0 = std::time::Instant::now();
+            let refs = if commonjs::COMMON_JS.contains(&language.as_str()) && commonjs::may_require(&text) {
+                commonjs::require_refs(&preparse::units_of(&text))
+            } else {
+                Vec::new()
+            };
+            std::hint::black_box(&refs);
+            best = best.min(t0.elapsed().as_secs_f64() * 1000.0);
+            found = refs.len();
+        }
+        Ok(vec![best, found as f64])
+    })
+    .map_err(Error::from_reason)
+}
+
+/// Test support: one named function of a hook alone (`preparse::debug_step`):
+/// `name` the reference function's in snake case (`blank_flow_syntax`,
+/// `blank_export_type_star`, `blanks_export_type_star`,
+/// `blank_variance_annotations`, `has_flow_pragma`, the hints,
+/// `blank_csharp_preprocessor_directives`, `may_change`), `arg` its second
+/// argument (a path). A text as a JSON string, a test as `true` / `false`.
+/// Pascal's functions by their names too (`preparse::pascal::debug_step`).
+/// PHP, Swift, VB.NET and COBOL: `php_code_only`,
+/// `php_brace_offsets_as_brackets`, `join_swift_composition_continuations`,
+/// `composition_head` and `composition_continuation` (on one line),
+/// `ensure_trailing_newline`, `cobol_deciding_line` (and `_bytes`: the line
+/// and its indent, or null), `terminate_sql_includes`.
+/// JavaScript's: `rename_reserved_jsx_names`, `reserved_jsx_name_spans`
+/// (`null` when the reading stopped), `may_hold_jsx`, `ends_on_value` (`arg`
+/// `from to carried`), `read_jsx_name` (`arg` the offset), and the first two
+/// on the bytes of an all-ASCII text (`_bytes`).
+/// The C++ macro-method pass's functions (`preparse::cpp_macro_methods::STEPS`),
+/// `cpp_macro_methods` among them: `cppMacroMethods` on the nodes `arg` names.
+#[napi]
+pub fn debug_pre_parse_step(name: String, text: String, arg: String) -> Result<String> {
+    panic_guard::catch(|| preparse::debug_step(&name, &text, &arg)).map_err(Error::from_reason)
+}
+
 /// Read a whole document (doc/mod.rs): a file of a template format, named by
 /// its kind (`contract_info().documents`), with the file's language, the tag
 /// the caller decodes the result with (`svelte` for a Svelte component; a
@@ -397,6 +687,26 @@ pub fn debug_part(file_path: String, content: String, language: String, parse_bu
 #[napi]
 pub fn debug_document(op: String, content: String, arg: String) -> Result<String> {
     panic_guard::catch(|| doc::debug(&op, &content, &arg)).map_err(Error::from_reason)
+}
+
+/// Test support: an Objective-C++ file read as a document of kind `objcpp`
+/// (`doc/objcpp.rs`) with each of its reads answered by the next of `reads`,
+/// in order, whatever text the read is given: the merge alone, given its
+/// reads' results, under `extract_file`'s guards.
+#[napi]
+pub fn debug_objcpp_reads(file_path: String, content: String, reads: Vec<ExtractBuffers>) -> Result<ExtractBuffers> {
+    let reads = reads
+        .into_iter()
+        .map(|b| buffers::EmitOut { meta: b.meta.to_vec(), nodes: b.nodes.to_vec(), edges: b.edges.to_vec(), refs: b.refs.to_vec(), arena: b.arena.to_vec() })
+        .collect();
+    let out = guarded(None, content.len(), || doc::objcpp::debug_reads(&file_path, &content, reads)).map_err(Error::from_reason)?;
+    Ok(ExtractBuffers {
+        meta: out.meta.into(),
+        nodes: out.nodes.into(),
+        edges: out.edges.into(),
+        refs: out.refs.into(),
+        arena: out.arena.into(),
+    })
 }
 
 /// Test support: a panic raised inside a document's read (after its scan,
@@ -497,4 +807,28 @@ pub fn debug_error_tree_policy(language: String) -> String {
         tree::Policy::All => "all",
     }
     .to_string()
+}
+
+#[cfg(test)]
+mod as_written_tests {
+    /// The CommonJS rows are written on request only: the old call shape (no
+    /// sixth argument) writes none, as before them, so an older route that
+    /// appends the references itself stores each once.
+    #[test]
+    fn the_requires_are_written_on_request() {
+        let text = "const a = require('./a');\nexport interface E<out A> { f(): A; }\nconst b = require('../b');\n";
+        for language in ["javascript", "jsx", "typescript", "tsx"] {
+            let plain = super::extract_as_written("src/a.js", text, language, None, None, false, false).unwrap();
+            let asked = super::extract_as_written("src/a.js", text, language, None, None, true, false).unwrap();
+            let (p, _) = crate::doc::values::read(&plain);
+            let (a, _) = crate::doc::values::read(&asked);
+            assert!(p.refs.iter().all(|r| !r.file_path), "{language}: no CommonJS row unasked");
+            let names: Vec<_> = a.refs[p.refs.len()..].iter().map(|r| r.name.clone()).collect();
+            assert_eq!(names, ["./a", "../b"], "{language}");
+            assert_eq!(&a.refs[..p.refs.len()], &p.refs[..], "{language}: the walker's rows first");
+        }
+        // A language with no CommonJS references writes none even when asked.
+        let cs = super::extract_as_written("A.cs", "class A { }\n// require('./a')\n", "csharp", None, None, true, false).unwrap();
+        assert!(crate::doc::values::read(&cs).0.refs.iter().all(|r| !r.file_path));
+    }
 }
