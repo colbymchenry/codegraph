@@ -24,6 +24,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Razor views and Blazor components are now read by the native engine, with the same results as before.
 - Svelte, Vue, Astro and Razor files whose TypeScript uses variance annotations (`in` / `out`) or `export type *` are now read by the native engine.
 - The handling of macros and annotations in C files now runs in the native Rust engine, so indexing C projects is faster.
+- Svelte, Vue and Razor files whose JavaScript uses a reserved word as a JSX name (`<div class="x">`, `<this.props.as />`) are now read by the native engine.
 - Nix files now parse in the native Rust engine, so indexing Nix projects such as nixpkgs and NixOS configurations is faster.
 - Visual Basic .NET now parses in the native Rust engine, so indexing VB.NET projects is faster.
 - Terraform and OpenTofu files now parse in the native Rust engine, so indexing infrastructure projects is faster.
@@ -61,6 +62,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- In a JavaScript or JSX file, the value shown for a constant that holds a JSX element no longer has a `$` in place of a reserved attribute name (`for`, `class`) where the value is cut short; re-index such projects to correct it.
 - Indexing no longer runs out of memory on a file with an extremely long chain of nested calls.
 - A doc comment that begins or ends with an invisible character such as a byte-order mark is now indexed without it.
 - A file that uses a rare character in a name, such as a mathematical letter or an uncommon CJK character, could be indexed with a parse error and lose symbols depending on where the character fell in the file; it now parses correctly.

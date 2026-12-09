@@ -101,6 +101,11 @@
  * functions too), on the text the composition gives it and on the text
  * itself, reported per function (texts, texts it changes, differences); and
  * the hook on bytes (a text all ASCII) against the hook on UTF-16 units.
+ * JavaScript and JSX read every text as written (`readAsWritten`): where the
+ * hoisted call stored a stand-in, whole (the files the route handed to the
+ * wasm extractor before the kernel applied the hook) or cut by a length
+ * limit, the two calls differ, and the applied result is compared decoded
+ * with the reference's extraction instead; a difference there fails.
  *
  * Every sweep also reports: files compared whose tree (the reference's) has an
  * error, files deferred by reason (the kernel's text after `defer:`), parse
@@ -419,6 +424,8 @@ const { RazorExtractor } = await import(pathToFileURL(dist('extraction/razor-ext
 const tsHooks = await import(pathToFileURL(dist('extraction/languages/typescript.js')).href);
 const { blankCsharpPreprocessorDirectives } = await import(pathToFileURL(dist('extraction/languages/csharp.js')).href);
 const ktHooks = await import(pathToFileURL(dist('extraction/languages/kotlin.js')).href);
+const { renameReservedJsxNames } = await import(pathToFileURL(dist('extraction/languages/jsx-reserved-names.js')).href);
+const { commonJsRequireRefs } = await import(pathToFileURL(dist('extraction/commonjs-requires.js')).href);
 const { blankRazorComments } = await import(pathToFileURL(dist('extraction/razor-script.js')).href);
 
 await initGrammars();
@@ -692,6 +699,7 @@ function hookStat(lang) {
     hookStats.set(lang, (s = {
       files: 0, changed: 0, rewrites: new Map(), diffs: 0, cheapMissed: 0, deferred: new Map(),
       buffersEqual: 0, buffersDiffer: 0, sameError: 0, errorDiffers: 0, asWritten: 0, restoreDiffers: 0,
+      standInRead: 0, standInDiffers: 0, handOff: 0, standInCut: 0,
     }));
   }
   return s;
@@ -856,6 +864,7 @@ function rewritesOf(lang, file, text) {
     }
     return changed;
   }
+  if (lang === 'javascript' || lang === 'jsx') return renameReservedJsxNames(text) !== text ? ['renameReservedJsxNames'] : [];
   const out = [];
   const flowed = tsHooks.blankFlowSyntax(text, file);
   if (flowed !== text) out.push('blankFlowSyntax');
@@ -970,6 +979,30 @@ function compareHook(lang, rel, source, label) {
     if (canon(h) !== canon(a)) {
       s.restoreDiffers++;
       report(`hook:route-restore-differs-from-as-written:${lang}`, label);
+    }
+    return;
+  }
+  const js = lang === 'javascript' || lang === 'jsx';
+  if (js && ref !== source && hoisted.arena.includes('_$')) s.handOff++;
+  if (js && ref !== source && !sameKernelBuffers(hoisted, applied)) {
+    // JavaScript reads as written (`readAsWritten`): given the hook's output
+    // the kernel reads the stand-ins it parsed, applying the hook it reads
+    // the file's own words, as the reference does. They differ where the
+    // hoisted reading stored a stand-in, whole (the files the route handed to
+    // the wasm extractor, storesStandIn) or cut by a text's length limit (a
+    // signature's end, which the route did not see): the applied result must
+    // then be the reference's.
+    s.standInRead++;
+    if (!hoisted.arena.includes('_$')) s.standInCut++;
+    const a = kernel.decodeExtractBuffers(applied, rel, lang);
+    a.unresolvedReferences.push(...commonJsRequireRefs(rel, source, lang));
+    process.env.CODEGRAPH_KERNEL = '0';
+    const r = extractFromSource(rel, source, lang);
+    delete process.env.CODEGRAPH_KERNEL;
+    const canon = (x) => JSON.stringify([x.nodes.map(canonNode), x.edges.map(canonEdge), x.unresolvedReferences.map(canonRef), x.errors]);
+    if (canon(a) !== canon(r)) {
+      s.standInDiffers++;
+      report(`hook:read-as-written-differs:${lang}`, label);
     }
     return;
   }
@@ -1179,8 +1212,9 @@ if (hooks) {
       `${s.cheapMissed} missed by the cheap test, ${deferredN} deferred`);
     for (const [reason, n] of s.deferred) console.log(`    ${n}  ${reason}`);
     console.log(`hoisted = applied ${lang}: buffers equal ${s.buffersEqual}, differ ${s.buffersDiffer}; the same error ${s.sameError}, ` +
-      `a different one ${s.errorDiffers}; re-exports read as written ${s.asWritten} (the route's restore differs on ${s.restoreDiffers})`);
-    if (s.diffs + s.cheapMissed + s.buffersDiffer + s.errorDiffers > 0) worst = 1;
+      `a different one ${s.errorDiffers}; re-exports read as written ${s.asWritten} (the route's restore differs on ${s.restoreDiffers})` +
+      (s.standInRead > 0 || s.handOff > 0 ? `; the hoisted reading stores a \`_$\` (the route's hand-off to wasm) ${s.handOff}; hoisted and applied differ ${s.standInRead} (${s.standInCut} with a stand-in cut and no \`_$\` stored), read as written: differs from the reference on ${s.standInDiffers}` : ''));
+    if (s.diffs + s.cheapMissed + s.buffersDiffer + s.errorDiffers + s.standInDiffers > 0) worst = 1;
     for (const [name, x] of s.steps ?? []) {
       console.log(`    step ${name}: ${x.texts} texts, ${x.changed} changed, ${x.diffs} differences${x.deferred ? `, ${x.deferred} not well-formed (deferred alike)` : ''}${x.illFormedInput ? `, ${x.illFormedInput} inputs with half a pair not compared` : ''}`);
       if (x.diffs > 0) worst = 1;

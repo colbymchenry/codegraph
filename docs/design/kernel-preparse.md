@@ -4,8 +4,8 @@ The native kernel (`codegraph-kernel/`) reads a file by walking the tree its gra
 grammars cannot parse what real code writes, and for those the TypeScript extractor rewrites the
 file's text just before the grammar parses it: a language's **pre-parse hook**
 (`LanguageExtractor.preParse`, `src/extraction/tree-sitter-types.ts`). This page is about the
-layer that applies those hooks in the kernel itself, which C#, TypeScript and TSX are the first
-languages to use.
+layer that applies those hooks in the kernel itself, which C#, TypeScript and TSX were the first
+languages to use, then JavaScript and JSX.
 
 The rule is the kernel's rule: the TypeScript hook is the reference. The kernel's hook writes the
 same text, unit for unit, and the extraction that follows is the reference's, object for object in
@@ -66,13 +66,15 @@ three hooks can write one: C#'s blanks from a `#` to a line feed, so a pair is b
 at all; TypeScript's blank ASCII units and JavaScript's spaces, all in the BMP. Nor can PHP's (an
 ASCII bracket over an ASCII brace), Swift's (a `&` moved from between ASCII units to after one),
 VB.NET's (a line feed appended) or COBOL's (ASCII at a line's start, after `END-EXEC`, or over the
-space or tab after it). A Rust test pins it on a pair beside every construct each hook rewrites.
+space or tab after it), nor JavaScript's (a stand-in, ASCII, over a reserved word, ASCII). A Rust
+test pins it on a pair beside every construct each hook rewrites.
 
 ## The entry and the contract
 
 `contractInfo().preParse` lists the language ids whose hook the binary applies: `csharp`,
 `typescript`, `tsx` (`tsx` is TypeScript's extractor, and its hook TypeScript's), `kotlin`,
-`pascal`, `php`, `swift`, `vbnet`, `cobol`. For such a
+`pascal`, `php`, `swift`, `vbnet`, `cobol`, `javascript`, `jsx` (`jsx` is JavaScript's extractor,
+and its hook JavaScript's). For such a
 language the route calls a second export, `extractFileAsWritten(filePath, sourceAsWritten,
 language, parseBudgetMs)`, which applies the hook (under the panic guard) and then extracts the
 text it wrote under the same guards as `extractFile`, the arena budget set by the rewritten text's
@@ -150,9 +152,10 @@ Seams for the other shapes, each the next language's:
   written as `extractFile`'s fifth argument; with Pascal's hook in the kernel,
   `extractFileAsWritten` has both texts and hands the walker the text as written itself; Pascal
   keeps reading by row and column (its hook keeps rows).
-- **JavaScript's `readAsWritten`**: the walker parses the rewritten text and reads every text from
-  the source as written, at the same byte offsets (a stand-in replaces an ASCII word with an ASCII
-  word of its length); `standInStored` and its hand-off to the wasm extractor end.
+- **JavaScript's `readAsWritten`** (done, see "JavaScript and JSX" below): the walker parses the
+  rewritten text and reads every text from the source as written, at the same byte offsets (a
+  stand-in replaces an ASCII word with an ASCII word of its length); `standInStored` and its
+  hand-off to the wasm extractor end for a binary that applies the hook.
 - **A hook that changes the text's length** (VB.NET, COBOL, C, done): nothing is read as written.
   The parse budget the route passes is computed from the text as written; the route also passes
   the budget's base, which the kernel scales by the length of the text the hook wrote (above),
@@ -167,8 +170,10 @@ A document has no hoist: its parts get their language's hook inside the kernel
 with the DOCUMENT's path (the reference reads a part with `new TreeSitterExtractor(documentPath,
 text, language)`, so `blankFlowSyntax` sees the document's path), its re-exports read as written
 as above, and its CommonJS references read from the text the hook wrote, as `TreeSitterExtractor`
-reads them. The deferral class `part-preparse` ends for those three; it stays for `javascript` and
-`jsx` (`mayHoldJsx`) until JavaScript's hook is ported.
+reads them. A part in `javascript` is parsed from the text its hook writes and read, every text
+and its CommonJS references, from the part as written, as `TreeSitterExtractor` reads a file that
+reads as written. The deferral class `part-preparse` ends: no part defers for its hook (the
+`preParseHook` debug operation answers `null` for every language).
 
 ## The proof
 
@@ -791,6 +796,129 @@ sources (its enum macros); every file the engine reads as C.
   `blankCDesignatedMacroArgs`. 0.3 MB: 7.2 s against 16.6 s; 1.2 MB: 112.5 s against 259.7 s
   (3.9 MB not run). Kept for parity; a fix belongs to both engines.
 
+## JavaScript and JSX
+
+**The hook.** tree-sitter-javascript 0.25 refuses a reserved word as a JSX name (`<div class="x">`,
+`<label for="y">`, `<NotFound default />`, `<this.props.as />`, `<Icons.default />`), and the
+statement around the element is lost. `renameReservedJsxNames` (`languages/jsx-reserved-names.ts`)
+gives each such word a stand-in of its length (`_$` for two letters, `$`, underscores, `_$` for
+more): `mayHoldJsx` first (a `</` or a `/>` anywhere), then `reservedJsxNameSpans`, a tokenizer on
+char codes with four frames (code, template text, an opening tag's attributes, an element's
+children) that passes strings, comments, template text, regular expressions and JSX text over and
+stops, renaming nothing, at the first thing it cannot place. `jsx` is JavaScript's extractor, so
+both ids take the hook.
+
+**The port** (`codegraph-kernel/src/preparse/javascript.rs`) is the tokenizer statement for
+statement: `rename_reserved_jsx_names`, `reserved_jsx_name_spans`, `read_jsx_name`,
+`ends_on_value`, `expression_follows`, `may_hold_jsx`. Two facts of JavaScript carry it:
+
+- `source.charCodeAt(k)` past either end is NaN, and every comparison with NaN is false (`!==`
+  true). The port reads every unit through one accessor that gives a value no ASCII test equals
+  and every `<= 32` refuses; the one test that would take it, `c > 127` in `isNameStart` and
+  `isNamePart`, refuses it by name. So each place the reference reads past the end without a
+  bounds test answers the same: the `<= 32` skips of a tag and a closing tag, `isNamePart` after a
+  regular expression's flags, `charCodeAt(i + 1)` after a `<` or a `/` and after a template's `$`,
+  `charCodeAt(j)` / `charCodeAt(j + 1)` at a name's end and its joint, `charCodeAt(-1)` before a
+  line break, and the offsets that step past the end (`i += 2` after a template's backslash, the
+  regular expression's escape).
+- The three sticky patterns (`` [^"'`/<{}]+ ``, `` [^`\\$]+ ``, `[^<{]+`, no `u` flag) are runs of code units
+  outside a set of ASCII units, matched at `lastIndex` only: the end of the run, or its start when
+  none starts there. A `+` run with nothing after it in the pattern gives nothing back.
+
+The string rule is ported as written: the closing quote is the next one with an even number of
+backslashes before it, counted back to the opening quote and not past it; then every line break
+between the two must have a backslash right before it (a `\r` stepped over first), else the
+reading stops. `lineBreak` is a memo that only moves forward, which decides which line breaks are
+looked at; it is ported as it is.
+
+The scan reads ASCII units by value and asks of every other unit only whether it is above 127, so
+it is written once over a unit type both a UTF-16 code unit and a byte satisfy: an all-ASCII text
+is read on its bytes, which are its units, and is never converted; any other text on its units. A
+Rust test and the parity tests run both paths on every ASCII text (`_bytes` steps). The cheap test
+is `mayHoldJsx` on the UTF-8 bytes, exact: `<`, `/` and `>` are one byte and one unit, and two
+characters stand side by side in the one where they do in the other.
+
+**Reading as written.** JavaScript's extractor is `readAsWritten`: `TreeSitterExtractor.extract`
+gives the grammar the hook's text and keeps `this.source` the file's own, so every text it reads,
+names, signatures, docstrings, values, the CommonJS `require`s and every scan of the source, is the
+text as written. The kernel does the same (`tsjs::extract_as_written`): the tree is parsed from the
+text the hook wrote, and the walker's source, the only text it reads (its line table, the minified
+test, every node's text, the comment marks, the later exports), is the text as written. A stand-in
+is an ASCII word of the length of the ASCII word it replaces, so the two texts have every byte
+offset, line and UTF-16 column in common; `extract_as_written` refuses two texts of different
+lengths. The reference reads no text from the tree itself for these languages (`node.text`, which
+web-tree-sitter answers from the parsed text, is read only on Dart's, Rust's, PHP's, ArkTS's and
+TypeScript's paths). TypeScript, TSX and ArkTS read the rewritten text, as before.
+
+**The hand-off ends.** Before, the kernel read the bytes it parsed, so a stand-in that reached a
+stored string (a constant's value, an element's own name) sent the file to the wasm extractor
+(`storesStandIn`, `standInStored`, `holdsJsxStandIn`), and so did a name of the file's own ending in
+`_$`. For a binary that lists `javascript` and `jsx` the route hands over the text as written and
+makes no such check; with an older binary it hoists and checks as before. The check was not exact: a
+stored text cut by a length limit (a constant's value is cut at its signature's length) can end
+inside a stand-in, so that `$__` is stored and no `_$`, and the route kept the kernel's result:
+six files of the corpora below (a JSX fixture of a Solid compiler, under six output modes) stored
+`<label $...` where the reference stores `<label f...`. The kernel's reading as written stores the
+reference's text.
+
+**Documents.** A JavaScript part (a Svelte or Vue `<script>`, a Razor view's script after its Razor
+is blanked) takes the hook in the kernel with the same reading as written, its CommonJS references
+read from the part as written; `part-preparse` ends, and no part defers for its hook.
+
+**Traps met.** Two test expectations written from a reading of the reference were wrong where the
+port was right: `..yield` (two dots before a keyword make a spread, not a member: the keyword
+answers) and a no-break space before a `<` (a unit above 127 is a name's, so the stretch ends on a
+value). The base's `apply` computed TypeScript's re-export verdict for every language but C#; it is
+TypeScript's and TSX's alone now.
+
+### Results (JavaScript, JSX)
+
+Measured on macOS on 20 projects that write JSX in `.js` and `.jsx` files (Material UI, Next.js,
+Babel, Gatsby, React, ant-design-vue 1.7, wmr, React-Bootstrap 0.33, Create React App,
+dom-expressions, preact-cli, preact-www, preact-render-to-string, preact-iso, preact-router,
+preact-boilerplate, solid-realworld, jsx-vue2, Redux, Express): 61,749 JavaScript and 725 JSX files.
+
+- **The hook alone, real files** (as written): JavaScript 61,749 files, 154 changed by the hook;
+  JSX 725, 213 changed. 0 differences, none missed by the cheap test, none deferred.
+- **Damaged and scrambled** (three damaged copies and four scrambled texts of each file of 17
+  projects for JavaScript, two seeds; thirty and forty of each JSX file, two seeds): JavaScript
+  143,222 texts, JSX 102,950; 0 differences.
+- **Random texts** from the hook's vocabulary, half of them built from the constructs' own shapes
+  (two seeds of 100,000, the two languages drawn at random, 57% all ASCII): 0 differences in the
+  hook, in each named function alone (spans, `readJsxName`, `endsOnValue`, on units and on bytes),
+  in the cheap test, in the two calls, and in the route against the reference on the 59,456 texts
+  compared. A planted fault (the spread rule of `endsOnValue` dropped) was found by the hand texts
+  and by 3,000 random texts.
+- **The hoisted call against the applied one**: buffers equal on every real file where the hoisted
+  reading stored no stand-in. It stored one on 28 JavaScript files (0 JSX): 22 whole (the files the
+  route handed to the wasm extractor) and 6 cut by a signature's length limit (above); the applied
+  result equals the reference on all 28, and on every such damaged, scrambled and random text.
+- **Extraction**, the route against `CODEGRAPH_KERNEL=0`, full objects in order: 0 differences on
+  the 61,749 JavaScript files (27 deferred, trees with an error and a character outside ASCII) and
+  the 725 JSX files; damaged and scrambled, 0 differences on 5,800 JSX texts and 4 on 71,613
+  JavaScript texts, the same 4 on the build before the change (trees with an error, not the hook's).
+  Graphs of Material UI, Gatsby, ant-design-vue, dom-expressions, wmr and eight Svelte, Vue,
+  Astro and Razor projects the same as before the change with the kernel off; with it on, the same
+  but for the six cut stand-ins of dom-expressions, now the reference's.
+- **Documents**: `part-preparse` 0 in every format. As written: Svelte 6,908 components, 69
+  deferred for JavaScript's hook before, 0 after; Vue 5,417, 748 before, 0 after; Razor 6,421 and
+  Astro 727, none before or after. Damaged and scrambled (seed 1): Svelte 55,264 texts, 569 before,
+  0 after; Vue 43,336, 3,069 before, 0 after; Razor 51,368, 10 before, 0 after (5 of them now defer
+  for a part's tree with an error and a character outside ASCII). 0 differences, 0 kernel failures.
+- **Speed** (medians of 7, the hook alone inside the kernel against the TypeScript hook): generated
+  files of 0.3, 1.2 and 3.9 MB grow with the size in every shape and the kernel's hook is the
+  faster: no JSX and one `</` in a string near the end 0.5 / 2.1 / 6.8 ms against 0.9 / 3.5 /
+  11.1 ms; many small elements with reserved attribute names 0.9 / 3.5 / 11.3 against 2.0 / 9.5 /
+  37.8; one element nested 3,990 deep holding the rest 0.9 / 3.2 / 10.1 against 2.6 / 8.2 / 34.4;
+  the rest, then 4,001 frames (the reading stops at the end) 0.5 / 1.8 / 5.6 against 1.4 / 5.0 /
+  11.9; a minified bundle of one line 0.8 / 2.9 / 9.5 against 2.1 / 7.4 / 25.5. On real projects,
+  whose files are small, it is slower: Material UI's 24,244 files 15.3 ms inside the kernel (24.8
+  with the crossing of N-API) against 12.7, Next.js's 11,674 files 46.3 (62.8) against 41.9,
+  ant-design-vue's 283 JSX files 2.4 (3.2) against 2.3; a cost per call, not per unit, and a
+  small share of an extraction. Whole-folder extraction through the engine, the build before
+  against this one: ant-design-vue 148 against 144 ms (JavaScript) and 190 against 184 ms (JSX),
+  Gatsby 710 against 714 ms, wmr 100 against 96 ms.
+
 ## A recipe for one more language's hook
 
 1. **Read the reference whole**: the hook and every function it calls, and every place
@@ -817,12 +945,14 @@ sources (its enum macros); every file the engine reads as C.
    walker in `extract_file_as_written` (`lib.rs`) and, for a part language, in `parts.rs`; the named
    functions in `debug_step`. If anything is read as written, give the walker the text as written
    (`Prepared`) and read it at the node's UTF-16 offsets (`crate::written`), or by row and column
-   where the hook keeps rows. If the hook changes the length, the budget is already moved for you
-   (`rewritten_budget`, from the route's budget for the text as written, with no base to hand: the
-   route passes a budget, not its base) and the route's timeout result reads it back (`ranPast`).
-   `apply`'s `re_exports_as_written` is TypeScript's alone: a new arm must not reach it (it tested
-   `language != "csharp"` before PHP, Swift, VB.NET and COBOL, which ran TypeScript's test on their
-   texts for nothing).
+   where the hook keeps rows; where EVERY text is read as written and the hook keeps every byte
+   offset (JavaScript's), the walker's source is the text as written and only the parse is given
+   the hook's text (`preparse::reads_as_written`, `tsjs::extract_as_written`). If the hook changes
+   the length, the route passes the budget's base and the kernel scales it by the text the hook
+   wrote (for a route that passes none, `rewritten_budget` moves the budget it passed), and the
+   route's timeout result reads the budget back (`ranPast`). `apply`'s `re_exports_as_written` is
+   TypeScript's alone: a new arm must not reach it (it tested `language != "csharp"` before PHP,
+   Swift, VB.NET and COBOL, which ran TypeScript's test on their texts for nothing).
 5. **Prove it**: Rust tests for each class, anchor and quantifier edge and the empty text; a section
    of `__tests__/kernel-preparse-parity.test.ts` with fixtures and one inline text per shape, each
    compared hook for hook and result for result in every line-end variant; `kernel-parity.mjs
@@ -889,3 +1019,12 @@ sources (its enum macros); every file the engine reads as C.
 13. **A hook that changes the text's length**: the parse budget is the reference's only if it is
    scaled from the text the hook wrote; the route passes the base (`parseBudgetBaseMs`) and reads
    the budget back from a `timeout:`.
+14. **Found with JavaScript's hook.** JavaScript's
+   port added two more wrong expectations from a reading (`..yield`, a no-break space before a
+   `<`). A hook whose internal functions the module does not export is compared function by
+   function by transpiling the module as it is and handing its functions out from its own scope
+   (the parity test's `jsxReferenceInternals`), not by changing the module. Random texts of tokens
+   alone mostly stop a tokenizer's reading early; generate half of them from the constructs'
+   grammar (balanced elements, strings, templates, comments) and drop a few tokens in. The defer
+   memo remembers the last file deferred across tests: a pin of the older contract's deferral needs
+   a path of its own.

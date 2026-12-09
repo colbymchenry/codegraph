@@ -351,8 +351,10 @@ pub fn extract_file(
 /// language's `preParse` hook itself (`preparse::apply`) and reads the text it
 /// writes, as `TreeSitterExtractor.extract` does, reading a re-export's
 /// statement from the text as written where TypeScript's hook says so
-/// (`reExportAsWritten`). Only for a language of `contract_info().pre_parse`:
-/// any other language is an error (not a `defer:`), since the kernel cannot
+/// (`reExportAsWritten`), and every text from the text as written where
+/// JavaScript's does (`readAsWritten`: the tree of the text it wrote). Only
+/// for a language of `contract_info().pre_parse`: any other language is an
+/// error (not a `defer:`), since the kernel cannot
 /// know what that language's hook would write. `extract_file` keeps its
 /// meaning: its `content` is the text the grammar parses, a hook already
 /// applied by the caller. The same five buffers, under the same guards, the
@@ -398,6 +400,8 @@ pub fn extract_file_as_written(
         "vbnet" => vbnet::extract(&file_path, text),
         "cobol" => cobol::extract(&file_path, text),
         "c" => ccpp::extract(&file_path, text, "c"),
+        // `readAsWritten`: the tree of the text the hook wrote, every text read from the file's own.
+        "javascript" | "jsx" => tsjs::extract_as_written(&file_path, text, &content, &language),
         _ => tsjs::extract_with(&file_path, text, &language, written),
     })
     .map_err(Error::from_reason)?;
@@ -484,6 +488,10 @@ pub fn debug_pre_parse_step_time(name: String, text: String, arg: String, repeat
 /// `composition_head` and `composition_continuation` (on one line),
 /// `ensure_trailing_newline`, `cobol_deciding_line` (and `_bytes`: the line
 /// and its indent, or null), `terminate_sql_includes`.
+/// JavaScript's: `rename_reserved_jsx_names`, `reserved_jsx_name_spans`
+/// (`null` when the reading stopped), `may_hold_jsx`, `ends_on_value` (`arg`
+/// `from to carried`), `read_jsx_name` (`arg` the offset), and the first two
+/// on the bytes of an all-ASCII text (`_bytes`).
 #[napi]
 pub fn debug_pre_parse_step(name: String, text: String, arg: String) -> Result<String> {
     panic_guard::catch(|| preparse::debug_step(&name, &text, &arg)).map_err(Error::from_reason)

@@ -22,6 +22,7 @@ pub mod ccpp;
 pub mod csharp;
 pub mod kotlin;
 pub mod pascal;
+pub mod javascript;
 pub mod typescript;
 pub mod php;
 pub mod swift;
@@ -32,8 +33,18 @@ use crate::jstext::{is_space, starts_with_ascii};
 
 /// The language ids whose `preParse` this binary applies itself
 /// (`contract_info().pre_parse`). `tsx` is TypeScript's extractor
-/// (`languages/index.ts`), and its hook TypeScript's.
-pub const PRE_PARSE: [&str; 10] = ["csharp", "typescript", "tsx", "kotlin", "pascal", "php", "swift", "vbnet", "cobol", "c"];
+/// (`languages/index.ts`), and its hook TypeScript's. `jsx` is JavaScript's
+/// extractor, and its hook JavaScript's.
+pub const PRE_PARSE: [&str; 12] = ["csharp", "typescript", "tsx", "kotlin", "pascal", "php", "swift", "vbnet", "cobol", "c", "javascript", "jsx"];
+
+/// Whether the walker reads every text of `language`'s file from the text as
+/// written, the tree from the text the hook wrote (`readAsWritten`:
+/// JavaScript's, whose stand-ins no stored text may hold). The hook keeps
+/// every byte offset (a stand-in is an ASCII word of its word's length), so
+/// the walker reads the text as written at the tree's offsets.
+pub fn reads_as_written(language: &str) -> bool {
+    matches!(language, "javascript" | "jsx")
+}
 
 /// What the grammar is to parse for a file of `language` at `file_path`
 /// whose text as written is `text`.
@@ -75,6 +86,8 @@ pub fn apply(language: &str, file_path: &str, text: &str) -> Result<Prepared, St
         // A line feed appended to the string: nothing to convert.
         "vbnet" => return Ok(Prepared { text: vbnet::ensure_trailing_newline(text), re_exports_as_written: false }),
         "cobol" => cobol::pre_parse(text),
+        // A stand-in is ASCII over ASCII: the text it writes is a Rust string.
+        "javascript" | "jsx" => return Ok(Prepared { text: javascript::pre_parse(text), re_exports_as_written: false }),
         _ => return Err(format!("the kernel applies no pre-parse hook for {language}")),
     };
     let Some(units) = units else {
@@ -137,6 +150,7 @@ pub fn may_change(language: &str, file_path: &str, text: &str) -> bool {
         "vbnet" => vbnet::may_change(text),
         "cobol" => cobol::may_change(text),
         "c" => c::may_change(text),
+        "javascript" | "jsx" => javascript::may_change(text),
         _ => false,
     }
 }
@@ -331,6 +345,34 @@ pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
             Ok(found.map_or_else(|| "null".to_string(), |(line, indent)| format!("[{line},{indent}]")))
         }
         "terminate_sql_includes" => text_out(cobol::terminate_sql_includes(&units)),
+        // JavaScript's (`jsx-reserved-names.ts`), on units; `_bytes` on the
+        // bytes of an all-ASCII text, the path `pre_parse` takes for one.
+        "rename_reserved_jsx_names" => text_out(javascript::rename_reserved_jsx_names(&units)),
+        "rename_reserved_jsx_names_bytes" => {
+            let out = javascript::rename_reserved_jsx_names(ascii_bytes(text)?);
+            text_out(out.map(|b| b.into_iter().map(u16::from).collect()))
+        }
+        "reserved_jsx_name_spans" => Ok(spans_json(javascript::reserved_jsx_name_spans(&units))),
+        "reserved_jsx_name_spans_bytes" => Ok(spans_json(javascript::reserved_jsx_name_spans(ascii_bytes(text)?))),
+        "may_hold_jsx" => Ok(javascript::may_hold_jsx(&units).to_string()),
+        // `arg`: `from to carried` (carried `true` / `false`).
+        "ends_on_value" => {
+            let mut parts = arg.split(' ');
+            let mut num = || parts.next().and_then(|p| p.parse::<usize>().ok()).ok_or_else(|| format!("ends_on_value: bad arg {arg:?}"));
+            let (from, to) = (num()?, num()?);
+            let carried = arg.ends_with(" true");
+            if from > to || to > units.len() {
+                return Err(format!("ends_on_value: bad range {arg:?}"));
+            }
+            Ok(javascript::ends_on_value(&units, from, to, carried).to_string())
+        }
+        // `arg`: the offset; the end (`-1` for none) and the spans pushed.
+        "read_jsx_name" => {
+            let from = arg.parse::<usize>().map_err(|_| format!("read_jsx_name: bad arg {arg:?}"))?;
+            let mut spans = Vec::new();
+            let end = javascript::read_jsx_name(&units, from, &mut spans).map_or(-1, |e| e as i64);
+            Ok(format!("{{\"end\":{end},\"spans\":{}}}", spans_json(Some(spans))))
+        }
         // `arg` is the language, a newline and the path: the cheap test of `apply`.
         "may_change" => {
             let (language, path) = arg.split_once('\n').unwrap_or((arg, ""));
@@ -339,6 +381,23 @@ pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
         // C's functions, and what C shares with C++ and Objective-C.
         c_step if c::STEPS.contains(&c_step) => c::debug_step(c_step, text, arg),
         other => Err(format!("no pre-parse step {other}")),
+    }
+}
+
+/// The bytes of an all-ASCII text (its units), for a step's `_bytes` reading.
+fn ascii_bytes(text: &str) -> Result<&[u8], String> {
+    if text.is_ascii() {
+        Ok(text.as_bytes())
+    } else {
+        Err("a _bytes step reads an all-ASCII text only".to_string())
+    }
+}
+
+/// Spans as JSON: `[start,end,…]`, or `null` for a reading that stopped.
+fn spans_json(spans: Option<Vec<usize>>) -> String {
+    match spans {
+        None => "null".to_string(),
+        Some(v) => format!("[{}]", v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")),
     }
 }
 
@@ -390,8 +449,10 @@ mod tests {
 
     #[test]
     fn apply_refuses_a_language_it_has_no_hook_for() {
-        assert!(apply("javascript", "a.js", "x").is_err());
+        assert!(apply("java", "a.java", "x").is_err());
         assert!(apply("cpp", "a.cpp", "x").is_err());
+        assert!(apply("javascript", "a.js", "x").unwrap().text.is_none());
+        assert_eq!(apply("jsx", "a.jsx", "<a class=\"b\"/>").unwrap().text.as_deref(), Some("<a $___$=\"b\"/>"));
         assert!(apply("typescript", "a.ts", "let a = 1;").unwrap().text.is_none());
         assert!(apply("csharp", "a.cs", "class A {}").unwrap().text.is_none());
         assert_eq!(apply("csharp", "a.cs", "#if X\nclass A {}\n#endif").unwrap().text.as_deref(), Some("     \nclass A {}\n      "));
@@ -409,8 +470,9 @@ mod tests {
             "export type * from 'x'😀;😀export type * as n from 'y';",
             "class A<😀in out T😀, in U> {}\ntype B<const out T> = T;😀",
             "// @flow\n😀const a: ?😀string = {|😀a: 1|}; import typeof😀 X from 'x'; opaque type T = 1; type O = {a: 1, ...};😀",
+            "x = <a😀 class=\"😀\" for={😀}>😀<this.b😀 in />😀</a😀>;😀",
         ];
-        for (language, path) in [("csharp", "a.cs"), ("typescript", "a.js"), ("tsx", "a.jsx"), ("typescript", "a.ts")] {
+        for (language, path) in [("csharp", "a.cs"), ("typescript", "a.js"), ("tsx", "a.jsx"), ("typescript", "a.ts"), ("javascript", "a.js"), ("jsx", "a.jsx")] {
             for shape in shapes {
                 for text in [shape.to_string(), shape.replace('😀', ""), format!("{pair}{shape}{pair}")] {
                     let out = apply(language, path, &text).expect("no deferral");
