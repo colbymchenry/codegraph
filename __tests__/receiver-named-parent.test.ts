@@ -37,6 +37,7 @@ public class Walker extends Base {
     String e() { return this.parent.tag(); }
     String f() { return this.tag(); }
     String g() { return super.tag(); }
+    String h(Walker $this) { return $this.tag(); }
     public String tag() { return "w"; }
 }
 `,
@@ -55,6 +56,17 @@ class Base {
     public function tag() { return 0; }
 }
 `,
+  'php/Other.php': `<?php
+class Other {
+    public function ping() { return 3; }
+}
+`,
+  'php/Loose.php': `<?php
+class Loose {
+    public function a($self) { return $self->ping(); }
+    public function b($up) { return $up->ping(); }
+}
+`,
   'php/Walker.php': `<?php
 class Walker extends Base {
     public function a(Node $parent) { return $parent->tag(); }
@@ -71,9 +83,12 @@ class Walker extends Base {
 `,
 };
 
-describe('a call on a variable named parent, self or cls keeps its receiver (#3719)', () => {
+// Java and PHP are read by the native kernel when it loads and by the TS
+// extractor otherwise; both must give the same graph.
+describe.each(['default', 'wasm'])('a call on a variable named parent, self or cls keeps its receiver (#3719, %s)', (backend) => {
   let dir: string;
   let cg: CodeGraph;
+  let kernel: string | undefined;
 
   // The `calls` targets of method `method` in `file`, as `kind Owner.name`.
   const callsFrom = (file: string, method: string): string[] => {
@@ -88,6 +103,9 @@ describe('a call on a variable named parent, self or cls keeps its receiver (#37
   const php = (method: string) => callsFrom('php/Walker.php', method);
 
   beforeAll(async () => {
+    kernel = process.env.CODEGRAPH_KERNEL;
+    if (backend === 'wasm') process.env.CODEGRAPH_KERNEL = '0';
+    else delete process.env.CODEGRAPH_KERNEL;
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-receiver-named-parent-'));
     for (const [rel, text] of Object.entries(FILES)) {
       fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
@@ -99,6 +117,8 @@ describe('a call on a variable named parent, self or cls keeps its receiver (#37
   afterAll(() => {
     cg?.close();
     if (dir) fs.rmSync(dir, { recursive: true, force: true });
+    if (kernel === undefined) delete process.env.CODEGRAPH_KERNEL;
+    else process.env.CODEGRAPH_KERNEL = kernel;
   });
 
   it('Java: a parameter named parent, self or cls is the receiver', () => {
@@ -115,6 +135,8 @@ describe('a call on a variable named parent, self or cls keeps its receiver (#37
     expect(java('d')).toEqual(['method Node.tag']);
     expect(java('f')).toEqual(['method Walker.tag']);
     expect(java('g')).toEqual(['method Base.tag']);
+    // A `$`-prefixed name is read without its `$`, as before.
+    expect(java('h')).toEqual(['method Walker.tag']);
   });
 
   it('PHP: a variable named $parent, $self, $cls or $static is the receiver', () => {
@@ -130,5 +152,10 @@ describe('a call on a variable named parent, self or cls keeps its receiver (#37
     expect(php('g')).toEqual(['method Base.tag']);
     expect(php('h')).toEqual(['method Walker.tag']);
     expect(php('i')).toEqual(['method Walker.tag']);
+  });
+
+  it('PHP: an untyped $self is untyped like any other variable', () => {
+    expect(callsFrom('php/Loose.php', 'a')).toEqual([]);
+    expect(callsFrom('php/Loose.php', 'b')).toEqual([]);
   });
 });

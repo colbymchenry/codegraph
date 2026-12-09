@@ -30839,7 +30839,10 @@ function matchMethodCallOn(
         // `options.setdefault(…)`) is the library type's.
         !(isStdMethodName(ref.language, methodName!) &&
           !/^(?:self|Self|this|base)$/.test(objectOrClass!) && !receiverNamesOwner(receiverLink(objectOrClass!), targetMethods[0]!, context)) &&
-        !(UNTYPED_RECEIVER_LANGUAGES.has(ref.language) && !/^(?:self|self\.class|this|super|weak_?self|strong_?self)$/i.test(objectOrClass!) &&
+        // PHP's `$self` is a variable like any other (#3719): its own object is
+        // `$this`, which the extractor drops.
+        !(UNTYPED_RECEIVER_LANGUAGES.has(ref.language) &&
+          !(ref.language !== 'php' && /^(?:self|self\.class|this|super|weak_?self|strong_?self)$/i.test(objectOrClass!)) &&
           !sharesReceiverWord(objectOrClass!, targetMethods[0]!) &&
           !(ref.language === 'objc' && objcReceiverReaches(objectOrClass!, targetMethods[0]!, context)) &&
           !(ref.language === 'php' && phpReceiverReaches(objectOrClass!, targetMethods[0]!, context)))) {

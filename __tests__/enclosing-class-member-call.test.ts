@@ -192,8 +192,8 @@ describe('which inherited member a call reaches', () => {
   });
 
   it('Java: a variable named `parent` is not `super`', async () => {
-    // The extractor drops the `parent.` receiver, so the call arrives as a
-    // bare `getName()`; it must not be read as `super.getName()`.
+    // The extractor keeps the `parent.` receiver (#3719), so the call is
+    // `parent.getName()` on the field; it must not be read as `super.getName()`.
     const out = await calleesIn({
       'p/Base.java': 'package p;\nclass Base {\n  String getName() { return "base"; }\n}\n',
       'p/Child.java': 'package p;\nclass Node {\n  String getName() { return "node"; }\n}\nclass Child extends Base {\n  Node parent;\n  String getName() { return "child"; }\n  String show() { return parent.getName(); }\n}\n',
