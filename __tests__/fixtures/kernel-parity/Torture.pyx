@@ -171,3 +171,53 @@ ctypedef const char* name_t "const char *"
 ctypedef struct named_t "c_named_t":
     int x
 ctypedef double vec_t[4]
+
+
+cdef extern from *:
+    """
+    static inline int add_one(int x) { return x + 1; }
+    #define LIMIT 8
+    """
+    int add_one(int x) nogil
+    const int LIMIT
+
+
+cdef extern from "tokenizer.h" namespace "pd" nogil:
+    ctypedef enum ParserState:
+        START_RECORD
+        START_FIELD,
+        IN_FIELD = 4
+
+    enum: ERROR_OVERFLOW, ERROR_INVALID_CHARS
+
+    enum:
+        CALLING_READ_FAILED = 2
+
+    ctypedef struct tokenizer_t:
+        char *stream
+        int64_t lines
+
+    cdef union value_t:
+        int64_t i
+        double f
+
+    ctypedef char* (*read_callback)(void *src, size_t nbytes,
+                                    int *status)
+
+    int tokenize_nrows(
+        tokenizer_t *self, uint64_t nrows
+    ) except -1
+    struct tm* to_tm(int64_t stamp)
+    vector[int] split_lines(const char *text)
+    int64_t NPY_DATETIME_NAT  # a variable: no node
+    npy_datetimestruct _MIN_DTS, _MAX_DTS
+
+    cppclass Buffer:
+        Buffer()
+        int size()
+
+
+def use_tokenizer(tokenizer_t *t):
+    if tokenize_nrows(t, 1) == ERROR_OVERFLOW:
+        return add_one(LIMIT)
+    return to_tm(0)

@@ -1870,6 +1870,13 @@ export class TreeSitterExtractor {
       this.extractFunction(node);
       skipChildren = true;
     }
+    // A Cython anonymous enum (`cdef enum:`, `enum: A, B`), which the
+    // preParse writes as `if 1:`: its members are the file's.
+    else if (nodeType === 'if_statement' && this.declarationAsWritten(node)?.kind === 'enum') {
+      const block = getChildByField(node, 'consequence');
+      for (const statement of block?.namedChildren ?? []) if (statement) this.extractCythonEnumMembers(statement);
+      skipChildren = true;
+    }
     // Check for class declarations
     else if (this.isClassTypeNode(node, nodeType)) {
       // Some languages reuse class_declaration for structs/enums (e.g. Swift)
@@ -2962,7 +2969,8 @@ export class TreeSitterExtractor {
   private extractClass(node: SyntaxNode, kind: NodeKind = 'class'): void {
     if (!this.extractor) return;
     // A Cython struct, union or enum the preParse wrote as a `class`.
-    const declared = kind === 'class' ? this.declarationAsWritten(node) : undefined;
+    const written = kind === 'class' ? this.declarationAsWritten(node) : undefined;
+    const declared = written?.kind === 'struct' || written?.kind === 'union' || written?.kind === 'enum' ? written : undefined;
     if (declared) kind = declared.kind;
 
     // Skip forward declarations / elaborated type references (`class Foo;`) in
@@ -3354,7 +3362,8 @@ export class TreeSitterExtractor {
   /**
    * The members a statement of a Cython enum's body names: `RED = 1`, `RED`,
    * `RED, GREEN` (an enum written on one line), each an `enum_member` on its
-   * name. Mirrored in the kernel (python.rs `extract_cython_enum_members`).
+   * name, the enum's or, for an anonymous enum, the file's. Mirrored in the
+   * kernel (python.rs `extract_cython_enum_members`).
    */
   private extractCythonEnumMembers(statement: SyntaxNode): void {
     let names: SyntaxNode[] = [];
@@ -4837,8 +4846,10 @@ export class TreeSitterExtractor {
         // Skip if name starts with lowercase and looks like a function call result
         // Python constants are usually UPPER_CASE
         const initSignature = initSignatureOf(right ? getNodeText(right, this.source) : undefined);
-        // A Cython `ctypedef` the preParse wrote as `name = ...`.
-        const declared = this.declarationAsWritten(node);
+        // A Cython `ctypedef`, or a C function a `cdef extern` block
+        // declares, the preParse wrote as `name = ...`.
+        const written = this.declarationAsWritten(node);
+        const declared = written?.kind === 'type_alias' || written?.kind === 'function' ? written : undefined;
 
         assigned = this.createNode(declared?.kind ?? kind, name, node, {
           docstring,

@@ -36,17 +36,26 @@
  *   becomes `if 1:`, so the block keeps its indentation.
  * - `cdef struct Name:`, `ctypedef struct Name:`, `cpdef enum Name:` (and
  *   union, packed) become `class Name:`; a struct's fields are declarations as
- *   above, an enum's members are Python already. A forward declaration
- *   (`cdef struct Name`) becomes `pass`. The extractor reads the kind back
- *   from the text as written at the class's offset (`cythonDeclarationAt`):
- *   a struct, union or enum node, and an enum's members.
+ *   above, an enum's members are Python already. An anonymous `cdef enum:`
+ *   becomes `if 1:`, its members the file's. A forward declaration (`cdef
+ *   struct Name`) becomes `pass`. The extractor reads the kind back from the
+ *   text as written at the statement's offset (`cythonDeclarationAt`): a
+ *   struct, union or enum node, and an enum's members.
  * - `ctypedef <type> name` and `ctypedef fused name:` become `name = ...` (a
  *   function-pointer typedef names the alias inside its parentheses, a C name
  *   string or an array's dimensions may follow the name); a fused type's list
  *   of types is blanked. The extractor makes each a type alias whose
- *   signature is its line as written.
- * - `cdef extern from "header.h":` becomes `pass` and every line of its block
- *   is blanked: what it declares is C, defined elsewhere.
+ *   signature is its declaration as written (to the end of its line, or of
+ *   the line that closes a bracket it opens).
+ * - `cdef extern from "header.h":` (with `nogil`, `namespace "n"`, or `from
+ *   *`) becomes `if 1:`, and its block is read as C declarations: a struct,
+ *   union, enum or `ctypedef` as outside it; a function prototype becomes
+ *   `name = ...`, which the extractor makes a function signed with its
+ *   declaration as written, so a call to it reaches the declaration the
+ *   caller cimports; a variable is a declaration without a value (no node,
+ *   as anywhere); a C++ class is blanked; a string (the verbatim C of `from
+ *   *`) is kept. A rewrite never writes over a line break: where `name =
+ *   ...` does not fit before the line ends, `name=...` does, else `pass`.
  * - Casts (`<int64_t>x`, `<int64_t*>ptr`, `<object>`, `<_Timestamp?>`) and
  *   address-of (`&dts`) are blanked where an operand starts, which is where
  *   neither can be Python (`a < b > c` stays a comparison).
@@ -67,10 +76,18 @@
 /** Whether a file is a Cython source, by its extension (the hook's gate). */
 export const CYTHON_FILE = /\.(?:pyx|pxd|pxi)$/i;
 
+/**
+ * How the lines of a block are read, while their first token is deeper than
+ * the block's header: 'blank' (a fused type's list, a C++ class in an extern
+ * block), 'declare' (a `cdef:` block, a struct's fields), 'extern' (a `cdef
+ * extern from` block's declarations).
+ */
+type BlockMode = 'blank' | 'declare' | 'extern';
+
 /** What a Cython declaration is, read from the text as written: see {@link cythonDeclarationAt}. */
 export interface CythonDeclaration {
-  kind: 'struct' | 'union' | 'enum' | 'type_alias';
-  /** A `ctypedef`'s line as written, without its comment. */
+  kind: 'struct' | 'union' | 'enum' | 'type_alias' | 'function';
+  /** A `ctypedef`'s or an extern prototype's declaration as written, without its comment. */
   signature?: string;
 }
 
@@ -104,23 +121,86 @@ export function cythonDeclarationAt(written: string, offset: number): CythonDecl
   const lead = w;
   if (w === 'cdef' || w === 'cpdef' || w === 'ctypedef') w = word();
   while (DECLARATION_MODIFIERS.has(w)) w = word();
-  if (w === 'struct' || w === 'union' || w === 'enum') return { kind: w };
-  if (lead !== 'ctypedef') return undefined;
-  return { kind: 'type_alias', signature: lineWithoutComment(written, offset) };
+  if (w === 'struct' || w === 'union' || w === 'enum') {
+    // A definition: a name (none for an anonymous enum), a C name string,
+    // then its body's `:`. Anything else (`ctypedef struct tm tm_t`) is not.
+    let name = word();
+    if (w === 'enum' && name === 'class') name = word();
+    const q = written.charCodeAt(i);
+    if (q === CH_DQUOTE || q === CH_SQUOTE) {
+      const close = written.indexOf(written[i]!, i + 1);
+      if (close > 0) {
+        i = close + 1;
+        CY_BLANKS.lastIndex = i;
+        CY_BLANKS.exec(written);
+        i = CY_BLANKS.lastIndex;
+      }
+    }
+    if (written.charCodeAt(i) === CH_COLON) return { kind: w };
+  }
+  if (lead === 'ctypedef') return { kind: 'type_alias', signature: lineWithoutComment(written, offset) };
+  // A C function a `cdef extern` block declares: words (its return type,
+  // then its name) and stars, then the name's `(`.
+  i = offset;
+  let words = 0;
+  let lastWasWord = false;
+  for (;;) {
+    CY_BLANKS.lastIndex = i;
+    CY_BLANKS.exec(written);
+    i = CY_BLANKS.lastIndex;
+    const c = written.charCodeAt(i);
+    if (c === CH_STAR || c === CH_AMP) {
+      i++;
+      lastWasWord = false;
+    } else if (c === CH_LBRACKET) {
+      // A C++ template's arguments in the return type: `vector[int] f(`.
+      let depth = 0;
+      for (; i < written.length; i++) {
+        const d = written.charCodeAt(i);
+        if (d === CH_LBRACKET) depth++;
+        else if (d === CH_RBRACKET && --depth === 0) break;
+      }
+      i++;
+      lastWasWord = false;
+    } else if (c === CH_LPAREN) {
+      return words >= 2 && lastWasWord ? { kind: 'function', signature: lineWithoutComment(written, offset) } : undefined;
+    } else if (word() !== '') {
+      words++;
+      lastWasWord = true;
+    } else {
+      return undefined;
+    }
+  }
 }
 
-/** The line from `offset` to its end, cut at a `#` outside quotes, trailing blanks trimmed. */
+/**
+ * The declaration from `offset` as written: to the end of its line, or of
+ * the line that closes a bracket it opens (a parameter list over several
+ * lines), cut at a `#` outside quotes and brackets, trailing blanks trimmed.
+ */
 function lineWithoutComment(s: string, offset: number): string {
   let quote = 0;
+  let depth = 0;
   let end = offset;
   for (; end < s.length; end++) {
     const c = s.charCodeAt(end);
-    if (c === CH_LF || c === CH_CR) break;
     if (quote !== 0) {
-      if (c === quote) quote = 0;
+      if (c === quote) {
+        quote = 0;
+        continue;
+      }
+      if (c !== CH_LF && c !== CH_CR) continue;
+      quote = 0; // an unclosed quote ends with its line
+    }
+    if (c === CH_LF || c === CH_CR) {
+      if (depth <= 0) break;
     } else if (c === CH_SQUOTE || c === CH_DQUOTE) {
       quote = c;
-    } else if (c === CH_HASH) {
+    } else if (c === CH_LPAREN || c === CH_LBRACKET || c === CH_LBRACE) {
+      depth++;
+    } else if (c === CH_RPAREN || c === CH_RBRACKET || c === CH_RBRACE) {
+      depth--;
+    } else if (c === CH_HASH && depth <= 0) {
       break;
     }
   }
@@ -128,7 +208,7 @@ function lineWithoutComment(s: string, offset: number): string {
 }
 
 const CH_TAB = 9, CH_LF = 10, CH_FF = 12, CH_CR = 13, CH_SPACE = 32;
-const CH_DQUOTE = 34, CH_HASH = 35, CH_SQUOTE = 39;
+const CH_DQUOTE = 34, CH_HASH = 35, CH_AMP = 38, CH_SQUOTE = 39, CH_STAR = 42, CH_COLON = 58;
 const CH_LPAREN = 40, CH_RPAREN = 41, CH_LBRACKET = 91, CH_BACKSLASH = 92, CH_RBRACKET = 93;
 const CH_LBRACE = 123, CH_RBRACE = 125;
 
@@ -362,11 +442,24 @@ class Edits {
   blank(from: number, to: number): void {
     if (to > from) this.list.push([from, to, '']);
   }
-  /** Write `word` at `from` and blank the rest of `[from, to)`; nothing when it does not fit. */
+  /**
+   * Write `word` at `from` and blank the rest of `[from, to)`; nothing when
+   * it does not fit, in the range or before the line ends (a line break is
+   * never written over).
+   */
   write(from: number, to: number, word: string): boolean {
     if (word.length > to - from) return false;
+    for (let i = from; i < from + word.length; i++) {
+      const c = this.source.charCodeAt(i);
+      if (c === CH_LF || c === CH_CR) return false;
+    }
     this.list.push([from, to, word]);
     return true;
+  }
+
+  /** Write `name = ...` (or `name=...`, where that is all that fits) over `[from, to)`. */
+  writeAssignment(from: number, to: number, name: string): boolean {
+    return this.write(from, to, `${name} = ...`) || this.write(from, to, `${name}=...`);
   }
 }
 
@@ -405,7 +498,7 @@ export function preParseCython(source: string, isDeclarationFile: boolean): stri
   // logical line's first token is deeper than its header's: 'blank' (an
   // extern block, a fused type's list) or 'declare' (a `cdef:` block, a
   // struct's fields, which can hold an enum or a struct of their own).
-  const blocks: Array<{ mode: 'blank' | 'declare'; indent: number }> = [];
+  const blocks: Array<{ mode: BlockMode; indent: number }> = [];
   let i = 0;
   while (i < n) {
     const lineStart = i;
@@ -423,6 +516,18 @@ export function preParseCython(source: string, isDeclarationFile: boolean): stri
     }
     blankCastsAndAddresses(line, edits);
     blankIntegerSuffixes(line, source, edits);
+    if (block?.mode === 'extern') {
+      let from = 0;
+      for (let k = 0; k <= tokens.length; k++) {
+        if (k < tokens.length && !(tokens[k]!.kind === Kind.Op && tokens[k]!.ch === 59)) continue;
+        if (k > from) {
+          const opened = externStatement(line, from, k, edits);
+          if (opened && k === tokens.length) blocks.push({ mode: opened, indent });
+        }
+        from = k + 1;
+      }
+      continue;
+    }
     if (block?.mode === 'declare') {
       let k = 0;
       while (isWord(tokens[k], 'packed')) k++;
@@ -484,7 +589,7 @@ function statement(
   to: number,
   isDeclarationFile: boolean,
   edits: Edits,
-): 'blank' | 'declare' | null {
+): BlockMode | null {
   const tokens = line.tokens;
   const head = tokens[from]!;
   if (head.kind !== Kind.Name) return null;
@@ -558,7 +663,7 @@ function cdefStatement(
   to: number,
   isDeclarationFile: boolean,
   edits: Edits,
-): 'blank' | 'declare' | null {
+): BlockMode | null {
   const tokens = line.tokens;
   const start = tokens[from]!.start;
   const end = tokens[to - 1]!.end;
@@ -575,9 +680,15 @@ function cdefStatement(
     return 'declare';
   }
   if (word.text === 'extern') {
+    // `cdef extern from "h.h" [nogil] [namespace "n"]:` (or `from *`) opens a
+    // block of C declarations, read by `externStatement`.
     const colon = topLevelColon(line, k + 1, to);
-    edits.write(start, end, 'pass');
-    return colon === to - 1 ? 'blank' : null;
+    if (colon !== to - 1) {
+      edits.write(start, end, 'pass');
+      return null;
+    }
+    edits.write(start, tokens[colon]!.start, 'if 1');
+    return 'extern';
   }
   if (word.text === 'class') return classHeader(line, from, k, to, isDeclarationFile, edits);
   if (word.text === 'struct' || word.text === 'union' || word.text === 'enum') return aggregate(line, from, k, to, edits);
@@ -657,7 +768,7 @@ function classHeader(
 }
 
 /** A C struct, union or enum, `[from, to)`, its keyword at `k` (`packed` already skipped). */
-function aggregate(line: LogicalLine, from: number, k: number, to: number, edits: Edits): 'blank' | 'declare' | null {
+function aggregate(line: LogicalLine, from: number, k: number, to: number, edits: Edits): BlockMode | null {
   const tokens = line.tokens;
   const start = tokens[from]!.start;
   const end = tokens[to - 1]!.end;
@@ -671,7 +782,9 @@ function aggregate(line: LogicalLine, from: number, k: number, to: number, edits
     // they are, or a struct's fields as declarations); inline or bodiless,
     // nothing of it is Python.
     if (colon !== to - 1) {
-      edits.write(start, end, 'pass');
+      // `enum: A, B` keeps its members, as an enum block does.
+      if (keyword !== 'enum' || colon < 0) edits.write(start, end, 'pass');
+      else edits.write(start, tokens[colon]!.start, 'if 1');
       return null;
     }
     edits.write(start, tokens[colon]!.start, 'if 1');
@@ -687,8 +800,53 @@ function aggregate(line: LogicalLine, from: number, k: number, to: number, edits
   return keyword === 'enum' ? null : 'declare';
 }
 
+/**
+ * A declaration of a `cdef extern` block, tokens `[from, to)`: C, written
+ * without the `cdef` it may also have. A struct, union, enum or `ctypedef`
+ * is read as it is outside the block; a C++ class is blanked; a string (the
+ * verbatim C of `cdef extern from *`) stays a string; a function prototype
+ * becomes `name = ...` (or `pass`, where that does not fit); a variable is a
+ * declaration.
+ */
+function externStatement(line: LogicalLine, from: number, to: number, edits: Edits): BlockMode | null {
+  const tokens = line.tokens;
+  const head = tokens[from]!;
+  if (head.kind !== Kind.Name) return null;
+  const start = head.start;
+  const end = tokens[to - 1]!.end;
+  if (head.text === 'ctypedef') return ctypedefStatement(line, from, to, edits);
+  if (head.text === 'pass') return null;
+  let k = from;
+  if (head.text === 'cdef' || head.text === 'cpdef') k++;
+  while (k < to && (isWord(tokens[k], 'packed') || isWord(tokens[k], 'public'))) k++;
+  const word = tokens[k];
+  if (word === undefined || k >= to) {
+    edits.write(start, end, 'pass');
+    return null;
+  }
+  // A struct, union or enum with a body; without one (`struct tm* f(int)`,
+  // `struct tm t`) it names the type of a function or a variable.
+  if (word.kind === Kind.Name && (word.text === 'struct' || word.text === 'union' || word.text === 'enum') && topLevelColon(line, k + 1, to) >= 0) {
+    return aggregate(line, from, k, to, edits);
+  }
+  if (isWord(word, 'cppclass')) {
+    const colon = topLevelColon(line, k + 1, to);
+    edits.write(start, end, 'pass');
+    return colon === to - 1 ? 'blank' : null;
+  }
+  const fn = functionHeader(line, k, to);
+  if (fn !== null) {
+    // A C function: `name = ...`, a function node signed with its
+    // declaration as written (`cythonDeclarationAt`).
+    if (fn.colon >= 0 || !edits.writeAssignment(start, end, tokens[fn.name]!.text)) edits.write(start, end, 'pass');
+    return null;
+  }
+  declare(line, k, to, start, edits);
+  return null;
+}
+
 /** A `ctypedef` statement, tokens `[from, to)`; see `statement`. */
-function ctypedefStatement(line: LogicalLine, from: number, to: number, edits: Edits): 'blank' | 'declare' | null {
+function ctypedefStatement(line: LogicalLine, from: number, to: number, edits: Edits): BlockMode | null {
   const tokens = line.tokens;
   const start = tokens[from]!.start;
   const end = tokens[to - 1]!.end;
@@ -703,7 +861,7 @@ function ctypedefStatement(line: LogicalLine, from: number, to: number, edits: E
     const name = tokens[k + 1];
     const colon = topLevelColon(line, k + 1, to);
     if (name?.kind === Kind.Name && colon >= 0) {
-      edits.write(start, tokens[colon]!.end, `${name.text} = ...`);
+      if (!edits.writeAssignment(start, tokens[colon]!.end, name.text)) edits.write(start, end, 'pass');
       edits.blank(tokens[colon]!.end, end);
       return colon === to - 1 ? 'blank' : null;
     }
@@ -730,7 +888,7 @@ function ctypedefStatement(line: LogicalLine, from: number, to: number, edits: E
   if (tokens[last]!.kind === Kind.Str) last--;
   while (last > k && isOp(tokens[last], CH_RBRACKET) && line.pair[last]! > k) last = line.pair[last]! - 1;
   if (alias === undefined && last > k && tokens[last]!.kind === Kind.Name) alias = tokens[last];
-  if (alias === undefined || !edits.write(start, end, `${alias.text} = ...`)) edits.write(start, end, 'pass');
+  if (alias === undefined || !edits.writeAssignment(start, end, alias.text)) edits.write(start, end, 'pass');
   return null;
 }
 

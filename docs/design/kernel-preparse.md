@@ -23,7 +23,7 @@ everything from the text it wrote, with four exceptions, each a flag of the extr
 | Flag | Language | What is read from the text as written |
 |---|---|---|
 | `signatureAsWritten` | Pascal; Python, for a Cython file (`.pyx`, `.pxd`, `.pxi`) | every signature |
-| `declarationAsWritten(written, offset)` | Python, for a Cython file | the kind of a class or an assignment the hook wrote over a struct, union, enum or `ctypedef` (and a `ctypedef`'s signature, its line) |
+| `declarationAsWritten(written, offset)` | Python, for a Cython file | the kind of a class, an assignment or an `if 1:` the hook wrote over a struct, union, enum, `ctypedef` or a `cdef extern` block's C function (and a `ctypedef`'s or C function's signature, its declaration as written) |
 | `reExportAsWritten(source)` | TypeScript | a re-export's import node (`importSource`): its statement and its module name, when the hook changed the text and blanks an `export type *` in the text as written |
 | `readAsWritten` + `standInStored(arena)` | JavaScript | every text: the grammar gets the rewritten text, the walker reads the file's own |
 

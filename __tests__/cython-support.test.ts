@@ -79,7 +79,18 @@ describe('Cython: the preParse', () => {
     expect(line('for i from 0 <= i < n by 2:\n    pass\n')).toBe('while      0 <= i < n     :\n    pass\n');
     expect(line('DEF SIZE = 4\nIF SIZE > 2:\n    pass\nELSE:\n    pass\n')).toBe('SIZE     = 4\nif SIZE > 2:\n    pass\nelse:\n    pass\n');
     expect(line('ctypedef fused real:\n    float\n    double\n')).toBe('real = ...          \n         \n          \n');
-    expect(line('cdef extern from "x.h":\n    int f(int)\n')).toBe('pass                   \n              \n');
+    // An extern block: its header opens a block, a prototype is `name = ...`
+    // (or `name=...` where the line has room for no more), a variable a
+    // declaration, a struct returned by a prototype no struct of its own.
+    expect(line('cdef extern from "x.h":\n    int f(int)\n')).toBe('if 1                  :\n    f = ...   \n');
+    expect(line('cdef extern from *:\n    struct tm* to_tm(int s)\n    int64_t X, Y\n')).toBe(
+      'if 1              :\n    to_tm = ...            \n    X        ; Y\n'
+    );
+    expect(line('cdef extern from "t.h" nogil:\n    int tokenize_nrows(\n        int a)\n')).toBe(
+      'if 1                        :\n    tokenize_nrows=... \n              \n'
+    );
+    // An anonymous enum on one line keeps its members.
+    expect(line('cdef enum: A, B\n')).toBe('if 1     : A, B\n');
     // A struct nested in a `cdef:` block's anonymous enum and struct.
     expect(line('cdef:\n    enum:\n        LIMIT = 8\n    int64_t n = 0\n')).toBe('if 1:\n    if 1:\n        LIMIT = 8\n    n         = 0\n');
     // A .pxd's class body declares; its `cdef class` is the .pyx's to index.
@@ -189,6 +200,8 @@ describe('Cython: what a file yields', () => {
       index_t: 'ctypedef public int64_t index_t',
       name_t: 'ctypedef const char* name_t "const char *"',
       vec_t: 'ctypedef double vec_t[4]',
+      // In an extern block, over the lines its parameter list spans.
+      read_callback: 'ctypedef char* (*read_callback)(void *src, size_t nbytes,\n                                    int *status)',
     });
   });
 
@@ -197,9 +210,12 @@ describe('Cython: what a file yields', () => {
     expect(py.nodes.filter((n) => n.kind !== 'file').map((n) => `${n.kind}:${n.name}`)).toEqual(['class:Moments', 'variable:alias']);
   });
 
-  it('module names: an anonymous enum\'s members and DEF constants', () => {
-    expect(node('variable', 'MAX_DEPTH')?.signature).toBe('= 32');
+  it('DEF constants are module names; an anonymous enum\'s members are the file\'s enum members', () => {
     expect(node('variable', 'BUFFER_SIZE')?.signature).toBe('= 64');
+    for (const name of ['MAX_DEPTH', 'ERROR_OVERFLOW', 'ERROR_INVALID_CHARS', 'CALLING_READ_FAILED']) {
+      expect(node('enum_member', name), name).toBeDefined(); // qualified by no enum
+    }
+    expect(result.nodes.some((n) => n.kind === 'variable' && n.name === 'MAX_DEPTH')).toBe(false);
   });
 
   it('module-level cdef declarations with a value, in a block or alone', () => {
@@ -209,12 +225,38 @@ describe('Cython: what a file yields', () => {
     expect(node('variable', 'SCALE')?.signature).toBe('= 1.5');
   });
 
-  it('cimports are imports; an extern block and an include yield nothing', () => {
+  it('cimports are imports; an include yields nothing', () => {
     expect(refs('imports')).toEqual(
       expect.arrayContaining(['cython', 'numpy', 'int64_t', 'INT64_MAX', '.np_datetime', 'npy_datetimestruct', 'pydatetime_to_dt64'])
     );
-    expect(result.nodes.some((n) => n.name === 'make_ordinal' || n.name === 'pandas_datetime_struct')).toBe(false);
     expect(result.nodes.some((n) => n.name.includes('helpers'))).toBe(false);
+  });
+
+  it("an extern block's types and functions, signed as written; its variables and C++ classes yield nothing", () => {
+    // `cdef extern from "h.h" nogil:`, `from *` with verbatim C, `namespace "pd"`.
+    expect(node('struct', 'pandas_datetime_struct')?.startLine).toBe(44);
+    expect(node('struct', 'tokenizer_t')).toBeDefined();
+    expect(node('union', 'value_t')).toBeDefined();
+    expect(node('enum', 'ParserState')).toBeDefined();
+    expect(result.nodes.filter((n) => n.qualifiedName.startsWith('ParserState::')).map((n) => n.name)).toEqual([
+      'START_RECORD', 'START_FIELD', 'IN_FIELD',
+    ]);
+    expect(node('type_alias', 'read_callback')?.signature).toBe(
+      'ctypedef char* (*read_callback)(void *src, size_t nbytes,\n                                    int *status)'
+    );
+    const functions = Object.fromEntries(
+      result.nodes.filter((n) => n.kind === 'function' && !n.signature?.startsWith('(')).map((n) => [n.name, n.signature])
+    );
+    expect(functions).toEqual({
+      make_ordinal: 'int64_t make_ordinal(pandas_datetime_struct* dts)',
+      add_one: 'int add_one(int x) nogil',
+      tokenize_nrows: 'int tokenize_nrows(\n        tokenizer_t *self, uint64_t nrows\n    ) except -1',
+      to_tm: 'struct tm* to_tm(int64_t stamp)',
+      split_lines: 'vector[int] split_lines(const char *text)',
+    });
+    for (const name of ['LIMIT', 'NPY_DATETIME_NAT', '_MIN_DTS', '_MAX_DTS', 'Buffer', 'size', 'tm']) {
+      expect(result.nodes.some((n) => n.name === name), name).toBe(false);
+    }
   });
 
   it('calls through casts, address-of and f-strings, and decorators', () => {
@@ -258,6 +300,42 @@ describe('Cython: resolution across .py, .pyx and .pxd', () => {
       .map((n) => `${n.kind}:${n.name}@${n.filePath.replace(/\\/g, '/')}`)
       .sort();
   }
+
+  it("a call to a C function reaches the declaration its cimport names, not a same-named C definition", async () => {
+    write({
+      'pkg/__init__.py': '',
+      'pkg/_libs/__init__.py': '',
+      'pkg/_libs/dt.pxd': `from libc.stdint cimport int64_t
+
+cdef extern from "dt.h" nogil:
+    ctypedef struct dts_t:
+        int64_t year
+    int64_t to_ordinal_c(dts_t *d)
+`,
+      'pkg/_libs/src/dt.c': '#include <stdint.h>\ntypedef struct { int64_t year; } dts_t;\nint64_t to_ordinal_c(dts_t *d) { return d->year * 365; }\n',
+      'pkg/_libs/user.pyx': `from pkg._libs.dt cimport dts_t, to_ordinal_c
+
+
+def run():
+    cdef dts_t d
+    return to_ordinal_c(&d)
+`,
+    });
+    cg = await CodeGraph.init(tempDir, { index: true });
+
+    expect(targets('run', 'pkg/_libs/user.pyx', 'calls')).toEqual(['function:to_ordinal_c@pkg/_libs/dt.pxd']);
+    expect(targets('user.pyx', 'pkg/_libs/user.pyx', 'imports')).toEqual([
+      'file:dt.pxd@pkg/_libs/dt.pxd',
+      'function:to_ordinal_c@pkg/_libs/dt.pxd',
+      'struct:dts_t@pkg/_libs/dt.pxd',
+    ]);
+    const declared = cg.getNodesInFile('pkg/_libs/dt.pxd').find((n) => n.name === 'to_ordinal_c')!;
+    expect(declared).toMatchObject({ kind: 'function', signature: 'int64_t to_ordinal_c(dts_t *d)' });
+    // The C definition keeps its own node, and no edge from Cython.
+    const defined = cg.getNodesInFile('pkg/_libs/src/dt.c').find((n) => n.name === 'to_ordinal_c')!;
+    expect(defined.kind).toBe('function');
+    expect(cg.getIncomingEdges(defined.id).filter((e) => e.kind === 'calls')).toEqual([]);
+  });
 
   it('a .py import reaches the .pyx; a cimport reaches the .pyx implementation or the .pxd-only name', async () => {
     write({

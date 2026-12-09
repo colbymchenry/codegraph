@@ -500,6 +500,17 @@ impl<'t> Walker<'t> {
                 self.extract_function(node);
             }
             skip_children = true;
+        } else if kind == "if_statement"
+            && matches!(self.declaration_as_written(node), Some(("enum", _)))
+        {
+            // A Cython anonymous enum (`cdef enum:`, `enum: A, B`) the
+            // preParse writes as `if 1:`: its members are the file's.
+            if let Some(block) = node.child_by_field_name("consequence") {
+                for statement in block.named_children(&mut block.walk()) {
+                    self.extract_cython_enum_members(statement);
+                }
+            }
+            skip_children = true;
         } else if kind == "class_definition" {
             self.extract_class(node);
             skip_children = true;
@@ -607,7 +618,10 @@ impl<'t> Walker<'t> {
             ..Extra::default()
         };
         // A Cython struct, union or enum the preParse wrote as a `class`.
-        let declared = self.declaration_as_written(node).map(|(kind, _)| kind);
+        let declared = self
+            .declaration_as_written(node)
+            .map(|(kind, _)| kind)
+            .filter(|kind| matches!(*kind, "struct" | "union" | "enum"));
         let kind = declared.unwrap_or("class");
         let Some(row) = self.create_node(kind, &name, node, extra) else { return };
 
@@ -660,7 +674,10 @@ impl<'t> Walker<'t> {
                 // included), but a Cython `ctypedef` the preParse wrote as
                 // `name = ...` is a type alias with its line as written.
                 let mut kind = "variable";
-                if let Some((declared, sig)) = self.declaration_as_written(node) {
+                if let Some((declared, sig)) = self
+                    .declaration_as_written(node)
+                    .filter(|(kind, _)| matches!(*kind, "type_alias" | "function"))
+                {
                     kind = declared;
                     signature = sig;
                 }
@@ -1265,35 +1282,119 @@ fn cython_declaration(at: &str) -> Option<(&'static str, Option<String>)> {
     while matches!(w, "public" | "api" | "packed" | "readonly") {
         w = word();
     }
-    match w {
-        "struct" => return Some(("struct", None)),
-        "union" => return Some(("union", None)),
-        "enum" => return Some(("enum", None)),
-        _ => {}
+    let aggregate = match w {
+        "struct" => Some("struct"),
+        "union" => Some("union"),
+        "enum" => Some("enum"),
+        _ => None,
+    };
+    if let Some(kind) = aggregate {
+        // A definition: a name (none for an anonymous enum), a C name
+        // string, then its body's `:`. Anything else is not.
+        let name = word();
+        if kind == "enum" && name == "class" {
+            word();
+        }
+        drop(word);
+        if i < b.len() && (b[i] == b'"' || b[i] == b'\'') {
+            if let Some(close) = at[i + 1..].find(b[i] as char) {
+                i += close + 2;
+                while i < b.len() && matches!(b[i], b' ' | b'\t' | 0x0c) {
+                    i += 1;
+                }
+            }
+        }
+        if i < b.len() && b[i] == b':' {
+            return Some((kind, None));
+        }
     }
-    if lead != "ctypedef" {
-        return None;
+    if lead == "ctypedef" {
+        return Some(("type_alias", Some(declaration_line(at))));
     }
+    // A C function a `cdef extern` block declares: words (its return type,
+    // then its name) and stars, then the name's `(`.
+    let mut i = 0;
+    let mut words = 0;
+    let mut last_was_word = false;
+    loop {
+        while i < b.len() && matches!(b[i], b' ' | b'\t' | 0x0c) {
+            i += 1;
+        }
+        let c = b.get(i).copied().unwrap_or(0);
+        if c == b'*' || c == b'&' {
+            i += 1;
+            last_was_word = false;
+        } else if c == b'[' {
+            // A C++ template's arguments in the return type: `vector[int] f(`.
+            let mut depth = 0;
+            while i < b.len() {
+                if b[i] == b'[' {
+                    depth += 1;
+                } else if b[i] == b']' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            i += 1;
+            last_was_word = false;
+        } else if c == b'(' {
+            return if words >= 2 && last_was_word {
+                Some(("function", Some(declaration_line(at))))
+            } else {
+                None
+            };
+        } else if c.is_ascii_alphabetic() || c == b'_' {
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            words += 1;
+            last_was_word = true;
+        } else {
+            return None;
+        }
+    }
+}
+
+/// lineWithoutComment (cython-preparse.ts): the declaration that starts `at`,
+/// to the end of its line or of the line that closes a bracket it opens, cut
+/// at a `#` outside quotes and brackets, trailing blanks trimmed.
+fn declaration_line(at: &str) -> String {
+    let b = at.as_bytes();
     let mut quote = 0u8;
+    let mut depth = 0i32;
     let mut end = 0;
     while end < b.len() {
         let c = b[end];
-        if c == b'\n' || c == b'\r' {
-            break;
-        }
+        end += 1;
         if quote != 0 {
             if c == quote {
                 quote = 0;
+                continue;
             }
-        } else if c == b'\'' || c == b'"' {
-            quote = c;
-        } else if c == b'#' {
-            break;
+            if c != b'\n' && c != b'\r' {
+                continue;
+            }
+            quote = 0; // an unclosed quote ends with its line
         }
-        end += 1;
+        match c {
+            b'\n' | b'\r' if depth <= 0 => {
+                end -= 1;
+                break;
+            }
+            b'\'' | b'"' => quote = c,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'#' if depth <= 0 => {
+                end -= 1;
+                break;
+            }
+            _ => {}
+        }
     }
-    let line = at[..end].trim_end_matches([' ', '\t', '\x0c']);
-    Some(("type_alias", Some(line.to_string())))
+    at[..end].trim_end_matches([' ', '\t', '\x0c']).to_string()
 }
 
 fn is_literal_receiver(kind: &str) -> bool {
@@ -1345,5 +1446,37 @@ mod tests {
             cython_declaration("ctypedef long n_t \"x#y\"  # note\r\nz"),
             Some(("type_alias", Some("ctypedef long n_t \"x#y\"".to_string())))
         );
+        // An aggregate needs its body's colon: a name string may stand
+        // before it, and an anonymous enum has no name.
+        assert_eq!(
+            kind("ctypedef struct named_t \"c_named_t\":"),
+            Some("struct")
+        );
+        assert_eq!(kind("cdef enum:"), Some("enum"));
+        assert_eq!(kind("enum: A, B"), Some("enum"));
+        assert_eq!(kind("struct tm t"), None);
+        // A C function an extern block declares, over the lines its
+        // parameters span; not a call, an assignment or a struct.
+        assert_eq!(
+            cython_declaration("struct tm* to_tm(int64_t s)  # c\nx"),
+            Some(("function", Some("struct tm* to_tm(int64_t s)".to_string())))
+        );
+        assert_eq!(
+            cython_declaration("vector[int] split(const char *t)"),
+            Some((
+                "function",
+                Some("vector[int] split(const char *t)".to_string())
+            ))
+        );
+        assert_eq!(
+            cython_declaration("int f(\n    int a  # c\n) nogil\ny"),
+            Some((
+                "function",
+                Some("int f(\n    int a  # c\n) nogil".to_string())
+            ))
+        );
+        assert_eq!(kind("f(x)"), None);
+        assert_eq!(kind("x = f(1)"), None);
+        assert_eq!(kind("int* (x)"), None);
     }
 }
