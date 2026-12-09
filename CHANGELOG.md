@@ -64,7 +64,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
-- Java and PHP: a method call on a variable named `parent`, `self` or `cls`, such as `parent.tag()` or PHP's `$parent->tag()`, now links the method of that variable's class instead of a same-named method or field elsewhere (#3719).
+- Java and PHP: a method call on a variable named `parent`, `self` or `cls`, such as `parent.tag()` or PHP's `$parent->tag()`, is now read as a call on that variable: it links the method of the variable's class when its type is known, and no longer links an unrelated method or field of the same name (#3719).
 - In a JavaScript or JSX file, the value shown for a constant that holds a JSX element no longer has a `$` in place of a reserved attribute name (`for`, `class`) where the value is cut short; re-index such projects to correct it.
 - Indexing no longer runs out of memory on a file with an extremely long chain of nested calls.
 - A doc comment that begins or ends with an invisible character such as a byte-order mark is now indexed without it.
