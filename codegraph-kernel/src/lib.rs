@@ -403,6 +403,7 @@ pub fn extract_file_as_written(
         // `readAsWritten`: the tree of the text the hook wrote, every text read from the file's own.
         "javascript" | "jsx" => tsjs::extract_as_written(&file_path, text, &content, &language),
         "cpp" => ccpp::extract(&file_path, text, "cpp"),
+        "objc" => objc::extract(&file_path, text),
         _ => tsjs::extract_with(&file_path, text, &language, written),
     })
     .map_err(Error::from_reason)?;

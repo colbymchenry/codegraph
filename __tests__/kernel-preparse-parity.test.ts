@@ -42,6 +42,10 @@
  *      Metal and CUDA dialects by path and by content, the line shift that
  *      changes the length, the text the hook cannot hold, the CRLF fault,
  *      the scanners, the path's lowercasing, the parse budget.
+ *   3e. Objective-C: `rewriteRctExternShims` and its functions alone (the
+ *      reference's module-local ones too), the two rewrites it shares with C
+ *      given the text the composition gives them, the hook on bytes and on
+ *      units, the cheap test, and the hook's output kept the same length.
  *   4. The hoisted call (`extractFile` given the TypeScript hook's output)
  *      against the kernel-applied call, on every fixture and text above.
  *   5. Pascal: `preParsePascal` and each of its functions alone (the reference
@@ -101,6 +105,8 @@ import { ensureTrailingNewline } from '../src/extraction/languages/vbnet';
 import { resolveParseBudgetMs } from '../src/extraction/parse-budget';
 import { cPreParseReference, referenceStep, compositionInputs, C_COMPOSITION } from './c-preparse-reference';
 import { cppPreParseReference, cppCompositionInputs, cppReferenceStep, CPP_COMPOSITION, CPP_SPAN_STEPS } from './cpp-preparse-reference';
+import { objcPreParseReference, objcReferenceStep } from './objc-preparse-reference';
+import { rewriteRctExternShims } from '../src/extraction/languages/objc-rn-extern';
 import { renameReservedJsxNames } from '../src/extraction/languages/jsx-reserved-names';
 import { commonJsRequireRefs } from '../src/extraction/commonjs-requires';
 import { pushAll } from '../src/utils';
@@ -345,11 +351,12 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
     const C_TEXT = 'static int __init f(void) { return g(); }\nvoid h(int a UNUSED) { va_arg (ap, const char *); }\n';
     const JS_TEXT = 'export const banner = <div class="b" for="x">{f()}</div>;\nexport function g() { return <this.props.as default />; }\n';
     const CPP_TEXT = 'class FOO_API Widget : public Base {\n  void Wait() LOCKS_EXCLUDED(mu_) { run(); }\n};\n';
+    const OBJC_TEXT = '@interface RCT_EXTERN_MODULE(Camera, NSObject)\nRCT_EXTERN_METHOD(start)\n+ (BOOL)requiresMainQueueSetup { return NO; }\n@end\n';
 
     it('the contract lists the languages whose hook the kernel applies', () => {
       const info = getKernel()!.contractInfo();
-      expect(info.preParse).toEqual(['csharp', 'typescript', 'tsx', 'kotlin', 'pascal', 'php', 'swift', 'vbnet', 'cobol', 'c', 'javascript', 'jsx', 'cpp']);
-      for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'pascal', 'php', 'swift', 'vbnet', 'cobol', 'c', 'javascript', 'jsx', 'cpp']) expect(kernelAppliesPreParse(language), language).toBe(true);
+      expect(info.preParse).toEqual(['csharp', 'typescript', 'tsx', 'kotlin', 'pascal', 'php', 'swift', 'vbnet', 'cobol', 'c', 'javascript', 'jsx', 'cpp', 'objc']);
+      for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'pascal', 'php', 'swift', 'vbnet', 'cobol', 'c', 'javascript', 'jsx', 'cpp', 'objc']) expect(kernelAppliesPreParse(language), language).toBe(true);
       // ArkTS (TypeScript's hook, under its own id) and a language with none.
       for (const language of ['arkts', 'java']) {
         expect(kernelAppliesPreParse(language), language).toBe(false);
@@ -370,6 +377,7 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
         ['javascript', 'src/a.js', JS_TEXT],
         ['jsx', 'src/a.jsx', JS_TEXT],
         ['cpp', 'src/a.cpp', CPP_TEXT],
+        ['objc', 'src/A.m', OBJC_TEXT],
       ] as const) {
         expect(hook(language, filePath, text), `${language}: the hook changes the text`).not.toBe(text);
         const direct = kernelCalls(() => tryKernelExtract(filePath, text, language));
@@ -397,7 +405,7 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
     it('a binary whose contract has no list hoists every language, and restores re-exports on the decoded path', () => {
       const barrel = 'export type * from "./types.js";\nexport { a } from "./a.js";\n';
       withOlderContract(() => {
-        for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'php', 'swift', 'vbnet', 'cobol', 'c', 'javascript', 'jsx', 'cpp']) expect(kernelAppliesPreParse(language), language).toBe(false);
+        for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'php', 'swift', 'vbnet', 'cobol', 'c', 'javascript', 'jsx', 'cpp', 'objc']) expect(kernelAppliesPreParse(language), language).toBe(false);
         for (const [language, filePath, text] of [
           ['typescript', 'src/a.ts', TS_TEXT],
           ['csharp', 'src/A.cs', CS_TEXT],
@@ -409,6 +417,7 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
           ['c', 'src/a.c', C_TEXT],
           ['javascript', 'src/plain.js', 'export function g() { return <div class="b">{f()}</div>; }\n'],
           ['cpp', 'src/a.cpp', CPP_TEXT],
+          ['objc', 'src/A.m', OBJC_TEXT],
         ] as const) {
           const direct = kernelCalls(() => tryKernelExtract(filePath, text, language));
           expect(direct.calls, language).toEqual([{ fn: 'extractFile', language, content: hook(language, filePath, text) }]);
@@ -432,7 +441,7 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
       for (const langs of [undefined, 'all']) {
         process.env.CODEGRAPH_KERNEL = '0';
         if (langs) process.env.CODEGRAPH_KERNEL_LANGS = langs;
-        for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'php', 'swift', 'vbnet', 'cobol', 'c', 'javascript', 'jsx', 'cpp'] as const) {
+        for (const language of ['csharp', 'typescript', 'tsx', 'kotlin', 'php', 'swift', 'vbnet', 'cobol', 'c', 'javascript', 'jsx', 'cpp', 'objc'] as const) {
           expect(kernelAppliesPreParse(language), language).toBe(false);
           const direct = kernelCalls(() => tryKernelExtract('src/a.ts', TS_TEXT, language));
           expect(direct.value).toBeNull();
@@ -536,17 +545,15 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
       withOlderContract(check);
     });
 
-    it('a part read one by one (the Objective-C++ extractor\'s extractWithGrammar): hoisted, or applied in the kernel for C++, read as before', () => {
+    it('a part read one by one (the Objective-C++ extractor\'s extractWithGrammar): each part given as written, its hook applied in the kernel', () => {
       const text = fixture('torture-objcpp.mm');
       const routed = kernelCalls(() => extractFromSource('src/torture-objcpp.mm', text, 'objc'));
       expect(routed.calls.length).toBeGreaterThan(0);
-      // Its C++ part is a listed language (the route decides by language and the .mm is no document
-      // yet): handed over as written, the kernel applies the C++ hook with the .mm's path, as the
-      // reference does. Its Objective-C parts are hoisted.
-      for (const c of routed.calls) {
-        expect(c.fn, `${c.language}: the call`).toBe(c.language === 'cpp' ? 'extractFileAsWritten' : 'extractFile');
-      }
-      expect(routed.calls.some((c) => c.language === 'cpp'), 'a C++ part').toBe(true);
+      // Both of its languages are listed (the route decides by language and the .mm is no document
+      // yet): each part is handed over as written, and the kernel applies the C++ hook with the .mm's
+      // path, as the reference does, and Objective-C's.
+      expect(routed.calls.every((c) => c.fn === 'extractFileAsWritten'), 'each part as written').toBe(true);
+      expect(new Set(routed.calls.map((c) => c.language)), 'both languages are read').toEqual(new Set(['cpp', 'objc']));
       for (const c of routed.calls) expect(c.language === 'cpp' || c.language === 'objc', c.language).toBe(true);
       expectSame('objcpp', routed.value, reference('src/torture-objcpp.mm', text, 'objc'));
     });
@@ -1509,6 +1516,141 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
     });
   });
 
+  // --- 3e. Objective-C -------------------------------------------------------------------
+
+  describe('3e. Objective-C', () => {
+    const PAIR = '\u{1F600}';
+    const SHIM = '@interface RCT_EXTERN_MODULE(CaptureView, RCTEventEmitter)\nRCT_EXTERN_METHOD(start:(NSString *)name resolver:(RCTPromiseResolveBlock)resolve)\nRCT_EXPORT_VIEW_PROPERTY(isActive, BOOL);\n+ (BOOL)requiresMainQueueSetup { return NO; }\n@end\n';
+    /** One shape each: every function of the hook, every way a shim is left as written, the reference's reads at the ends. */
+    const SHAPES: Array<[string, string]> = [
+      ['a module shim', SHIM],
+      ['a remapped module, its head over two lines', '@interface\tRCT_EXTERN_REMAP_MODULE (CameraView,\n  CameraViewManager, RCTViewManager)\n\n// Properties\nRCT_EXPORT_VIEW_PROPERTY(isActive, BOOL) ;\nRCT_REMAP_VIEW_PROPERTY(zoom, zoomFactor, NSNumber)\n_RCT_EXTERN_REMAP_METHOD(a, b:(id)c, NO)\nRCT_EXTERN__BLOCKING_SYNCHRONOUS_METHOD(value)\n@end\n'],
+      ['a macro with a body, and one inside a method', '@interface RCT_EXTERN_MODULE(A, RCTViewManager)\nRCT_CUSTOM_VIEW_PROPERTY(torch, NSString, UIView)\n{\n  view.torch = json;\n}\n- (void)f {\n  RCT_LOG(@"x");\n}\n} } RCT_EXTERN_METHOD(after)\n@end\n'],
+      ['words that are no macro', '@interface RCT_EXTERN_MODULE(A, B)\nRCT_ (a)\nRCT_extern(b)\nxRCT_Y(c)\n9RCT_Z(d)\n__RCT_E(e)\nRCT_W\n(f)\nRCT_V\t(g)\t;\n@endx\n@end\n'],
+      ['heads that name no class', '@interface RCT_EXTERN_MODULE(1A, B)\nRCT_EXTERN_METHOD(x)\n@end\n@interface RCT_EXTERN_REMAP_MODULE(js Name)\n@end\n@interface RCT_EXTERN_MODULE(Na-me, B)\n@end\n@interface RCT_EXTERN_MODULE()\n@end\n@interface RCT_EXTERN_REMAPX_MODULE(A, B)\n@end\n@interfaceRCT_EXTERN_MODULE(A, B)\n@end\n'],
+      ['a shim that does not close, and one whose macro does not', '@interface RCT_EXTERN_MODULE(A, B)\nRCT_EXTERN_METHOD(x)\n@interface RCT_EXTERN_MODULE(C, D)\nRCT_EXTERN_METHOD(y:(id\n@end\n@interface RCT_EXTERN_MODULE(E, F)\nRCT_EXTERN_METHOD(z)\n'],
+      ['a head whose parenthesis does not close', '@interface RCT_EXTERN_MODULE(A, B\nRCT_EXTERN_METHOD(x)\n@end\n'],
+      ['comments and strings', '// @interface RCT_EXTERN_MODULE(A, B)\n/* @interface RCT_EXTERN_MODULE(C, D) */\nNSString *s = @"@interface RCT_EXTERN_MODULE(E, F)";\n@interface RCT_EXTERN_MODULE(G, H)\nRCT_EXTERN_METHOD(a:(NSString *)b) // )\nRCT_EXTERN_METHOD(c:")") /* @end */\nchar q = \'@\';\n@end\n'],
+      ['a literal that does not close, a backslash at a line end', '@interface RCT_EXTERN_MODULE(A, B)\nRCT_EXTERN_METHOD(f:(id)x)\'\n"a\\\n@end"\n@end\n@end\n'],
+      ['two shims, one after the other on a line', '@interface RCT_EXTERN_MODULE(A, B)\n@end@interface RCT_EXTERN_MODULE(C, D)\nRCT_EXTERN_METHOD(x)\n@end\n'],
+      ['JavaScript spaces in a head', '@interface RCT_EXTERN_MODULE  (﻿A , B)\n@end\n@interface RCT_EXTERN_MODULE\u0085(C, D)\n@end\n'],
+      ['characters outside the BMP in and around a shim', `${PAIR}@interface RCT_EXTERN_REMAP_MODULE(${PAIR}${PAIR}, Name, Super)\n${PAIR}RCT_EXTERN_METHOD(${PAIR})${PAIR};${PAIR}\n@end${PAIR}\n@interface RCT_EXTERN_MODULE(${PAIR}, B)\n@end\n`],
+      ['a shim and both rewrites shared with C', `#import <Foundation/Foundation.h>\nNS_ASSUME_NONNULL_BEGIN\ntypedef NS_ENUM(NSInteger, Kind) {\n  KindA,\n};\n${SHIM}FOO_BAR RCT_EXTERN_METHOD(y)\nNS_ASSUME_NONNULL_END\n`],
+      ['a shim\'s blank that leaves a macro alone on its line', '@interface RCT_EXTERN_MODULE(A, B)\nFOO_BAR RCT_EXTERN_METHOD(x)\n- (void)f {}\n@end\n'],
+      ['Foundation enum macros', 'typedef NS_ENUM(NSInteger, Kind) {\n  KindA,\n};\ntypedef CF_OPTIONS(uint32_t, Flags) { F1 = 1 };\nNS_ERROR_ENUM(Domain , Code ) { E1 };\n#define NS_ENUM(a, b) enum b\nNSString *s = @"NS_ENUM(a, b)";\ntypedef NS_ENUM(NSInteger,\nMY_KIND) {\n  A\n};\n'],
+      ['lone macros with Objective-C\'s rules', '#import <Foundation/Foundation.h>\nNS_ASSUME_NONNULL_BEGIN\n@interface X : NSObject\n@end\n@implementation X\nOF_SINGLETON_METHODS\n@end\n@implementation Y\n- (void)f {\nOF_UNRECOGNIZED_SELECTOR\n}\n- (void)g { // c\nOF_UNRECOGNIZED_SELECTOR // d\n}\n- (void)h {\n  [self f];\nOF_UNRECOGNIZED_SELECTOR\n}\nint x =\n  SOME_CONST\n  | OTHER;\n@end\nNS_ASSUME_NONNULL_END\n'],
+      ['a lone macro before U+2028 is no lone macro', 'x;\nAB_C @end\n'],
+      ['nothing to rewrite', '@interface A : NSObject\n- (void)f;\n@end\n'],
+      ['RCT_EXTERN_ and nothing else', 'RCT_EXTERN_\n'],
+      ['empty', ''],
+    ];
+
+    /** The text the reference writes for Objective-C (its own extractor object). */
+    const refHook = (t: string): string => EXTRACTORS.objc!.preParse!(t, 'src/A.m');
+
+    /** Every place each of rewriteRctExternShims' functions is asked about in `t`, the kernel's answer against the reference's. */
+    function assertShimFunctions(t: string, label: string): void {
+      const r = objcPreParseReference();
+      expect(r.rewriteRctExternShims(t), `${label}: the reference's copy is the reference`).toBe(rewriteRctExternShims(t));
+      const cases: Array<[string, string]> = [['rewrite_rct_extern_shims', '']];
+      for (let k = 0; k <= t.length; k++) {
+        const c = t[k];
+        if (c === '/' || c === '"' || c === "'" || k === t.length) cases.push(['skip_comment_or_literal', String(k)]);
+        if (c === '(') {
+          cases.push(['closing_paren', String(k)]);
+          const close = r.__internals.closingParen(t, k);
+          if (close >= 0) {
+            cases.push(['class_name_span', `${k + 1},${close}`], ['class_name_span', `${k + 1},${close},remap`], ['scan_shim_body', String(close + 1)]);
+          }
+        }
+        if (c === '@' || c === '\n') cases.push(['scan_shim_body', String(k)]);
+      }
+      for (const [name, arg] of cases) {
+        expect(step(name, t, arg), `${label}: ${name}(${arg})`).toEqual(objcReferenceStep(name, t, arg));
+      }
+    }
+
+    /** The composition, each function given what the one before it wrote, and the hook on bytes and units. */
+    function assertComposition(t: string, label: string): void {
+      const c = cPreParseReference();
+      const shims = rewriteRctExternShims(t);
+      expect(step('rewrite_rct_extern_shims', t), `${label}: the shims`).toBe(shims);
+      const enums = c.rewriteFoundationEnumMacros(shims);
+      expect(step('rewrite_foundation_enum_macros', shims), `${label}: the enum macros`).toBe(enums);
+      const lone = c.blankLoneMacroLines(enums, c.OBJC_LONE_MACROS);
+      expect(step('blank_lone_macro_lines', enums, 'objc'), `${label}: the lone macros`).toBe(lone);
+      expect(lone, `${label}: the composition is the hook`).toBe(refHook(t));
+      expect(lone.length, `${label}: the same length`).toBe(t.length);
+      expect(step('pre_parse_objc', t), `${label}: bytes`).toBe(lone);
+      expect(step('pre_parse_objc_wide', t), `${label}: units`).toBe(lone);
+    }
+
+    for (const [name, text] of SHAPES) {
+      it(`${name}: each function, the hook's text and the whole result`, () => {
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          const label = `${name}, ${variant}`;
+          assertHookParity('objc', 'src/A.m', t, label);
+          assertShimFunctions(t, label);
+          assertComposition(t, label);
+          assertRouteParity(`src/${variant.replace(/\W/g, '')}/A.m`, t, 'objc', false);
+        }
+      });
+    }
+
+    for (const name of ['preparse-objc.m', 'torture.m', 'broken-shapes.m', 'broken-wide.m', 'torture-objc.h']) {
+      it(`fixture ${name}`, () => {
+        const text = fixture(name);
+        for (const [variant, make] of VARIANTS) {
+          const t = make(text);
+          assertHookParity('objc', `src/${name}`, t, `${name}, ${variant}`);
+          assertComposition(t, `${name}, ${variant}`);
+          assertRouteParity(`src/${variant.replace(/\W/g, '')}/${name}`, t, 'objc', false);
+        }
+      });
+    }
+
+    it('the Objective-C fixture is read by the kernel, and every function of the hook changes it', () => {
+      const text = fixture('preparse-objc.m');
+      expect(tryKernelExtract('src/preparse-objc.m', text, 'objc'), 'read').not.toBeNull();
+      const c = cPreParseReference();
+      const shims = rewriteRctExternShims(text);
+      const enums = c.rewriteFoundationEnumMacros(shims);
+      const lone = c.blankLoneMacroLines(enums, c.OBJC_LONE_MACROS);
+      expect(shims, 'the shims').not.toBe(text);
+      expect(enums, 'the enum macros').not.toBe(shims);
+      expect(lone, 'the lone macros').not.toBe(enums);
+      // The two shims that close are read as implementations of their classes.
+      const classes = tryKernelExtract('src/preparse-objc.m', text, 'objc')!.nodes.filter((n) => n.kind === 'class').map((n) => n.name);
+      expect(classes).toEqual(expect.arrayContaining(['CaptureModule', 'CaptureViewManager']));
+      expect(classes).not.toContain('RCT_EXTERN_MODULE');
+    });
+
+    it('the hook keeps the length and writes no half of a surrogate pair', () => {
+      for (const [, text] of SHAPES) {
+        for (const t of [text, `${PAIR}${text}${PAIR}`, text.replace(/\(/g, `(${PAIR}`)]) {
+          const out = kernelHook('objc', 'src/A.m', t);
+          expect(out, t).toBe(refHook(t));
+          expect(out.length, t).toBe(t.length);
+          expect(out.isWellFormed(), t).toBe(true);
+        }
+      }
+    });
+
+    it('the cheap test passes every text the hook changes, and passes over a text with no `_`', () => {
+      for (const [, text] of SHAPES) {
+        for (const [, make] of VARIANTS) {
+          const t = make(text);
+          if (refHook(t) !== t) expect(step('may_change', t, 'objc\nsrc/A.m'), t).toBe(true);
+        }
+      }
+      for (const text of ['int a;', '', '@interface A\n@end\n', 'é = 😀;', 'int a_b;', 'RCTEXTERN(A)']) {
+        expect(step('may_change', text, 'objc\nsrc/A.m'), text).toBe(false);
+        expect(getKernel()!.debugPreParse!('objc', 'src/A.m', text), text).toBeNull();
+      }
+    });
+  });
+
   // --- 3k. Kotlin -------------------------------------------------------------------
 
   describe('3k. Kotlin', () => {
@@ -1677,6 +1819,12 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
       ['src/torture.cpp', 'cpp', fixture('torture.cpp')],
       ['src/torture-macros-ctors.cpp', 'cpp', fixture('torture-macros-ctors.cpp')],
       ['src/shift.cu', 'cpp', '__launch_bounds__\n(256) k();\n#define AB 1\nint y;\n#define LONGER 2\nint z;\n'],
+      ['src/preparse-objc.m', 'objc', fixture('preparse-objc.m')],
+      ['src/torture.m', 'objc', fixture('torture.m')],
+      ['src/broken-shapes.m', 'objc', fixture('broken-shapes.m')],
+      ['src/broken-wide.m', 'objc', fixture('broken-wide.m')],
+      ['src/torture-objc.h', 'objc', fixture('torture-objc.h')],
+      ['src/Shim.m', 'objc', '@interface RCT_EXTERN_REMAP_MODULE(js, Name, RCTViewManager)\nRCT_EXPORT_VIEW_PROPERTY(p, BOOL);\n- (void)f { g(); }\n@end\n'],
       ['src/preparse-kotlin.kt', 'kotlin', fixture('preparse-kotlin.kt')],
       ['src/broken-funinterface.kt', 'kotlin', fixture('broken-funinterface.kt')],
       ['src/broken-shapes.kt', 'kotlin', fixture('broken-shapes.kt')],

@@ -102,6 +102,9 @@ argument ignores it; a route that does not pass it gets the budget it passed. Th
 against the route's (`debugScaledParseBudget`) and on a text whose two lengths lie on both sides of
 a step.
 
+`objc` is on the list too (Objective-C's hook, below): it keeps the text's length, and the budget
+scaled from the text it wrote is the one the route would compute.
+
 Test support: `debugPreParse(language, filePath, text)` is the hook alone (the text the kernel
 would parse, `null` for the text as it is, or the hook's error), and `debugPreParseStep(name, text,
 arg)` one named function of a hook alone (`blank_flow_syntax`, `blank_export_type_star`,
@@ -1001,7 +1004,8 @@ is the pattern itself, exact.
 
 **Objective-C++.** A `.mm` file's C++ part reaches the kernel through `extractWithGrammar` with the
 `.mm` path and language `cpp`, so it is handed over as written now, and the kernel applies the hook
-with that path, as the reference does; its Objective-C parts still ride the hoist. Its result is the
+with that path, as the reference does; its Objective-C parts are handed over as written too (Objective-C's
+section). Its result is the
 reference's (the parity tests' `.mm` fixtures).
 
 **Test support**: `debugPreParseStep` answers C++'s own functions by their names in snake case,
@@ -1076,6 +1080,131 @@ rapidjson, DirectXTK, MetalPetal, an Unreal sample project and an Unreal plugin,
   engine, this build against the one before (whose route applied the TypeScript hook): protobuf
   3,295 against 3,940 ms, abseil 2,179 against 2,579, rocksdb 6,086 against 7,198, about 15%
   faster on each.
+
+## Objective-C
+
+`preparse/objc.rs` is Objective-C's hook:
+`blankLoneMacroLines(rewriteFoundationEnumMacros(rewriteRctExternShims(source)), OBJC_LONE_MACROS)`.
+The first rewrite is Objective-C's own (`objc-rn-extern.ts`), ported here function by function; the
+other two are C's, in `preparse/ccpp.rs`, called with Objective-C's rules (the code after a lone macro
+may start with `@`, and a macro that is a body's only statement, between `{` and `}`, stays). No
+raw-string mask is made around this hook, unlike C's and C++'s, and `maskCppCode` is given a memo of
+its own (`rewriteFoundationEnumMacros` is its only caller here). The hook keeps the text's length, and
+nothing is read as written: the walker reads the text the hook wrote, and the React Native bridge
+(resolution) reads the file itself, later. Like C's, the functions are written once over
+`ccpp::Unit`: a text all ASCII is rewritten as its bytes, any other as its UTF-16 code units.
+
+**The shims.** A React Native extern shim (`@interface RCT_EXTERN_MODULE(Name, Super)` … `@end`) is
+written as the implementation its macros expand to: `@implementation` over the head's first fifteen
+units, the rest of the head blanked but the class's name (the second argument of
+`RCT_EXTERN_REMAP_MODULE`), and each bodiless React Native macro at brace depth 0 blanked with the `;`
+after it. The reference is a scanner on char codes with one sticky pattern, and the port follows it
+step for step: `skipCommentOrLiteral` (a `//` comment ends before its line feed; a string or character
+literal ends at its closing quote, or at a line feed it does not close before, or at the end; a
+backslash takes the unit after it, a line feed included), `closingParen`, `classNameSpan` (the remap
+form's first comma is found with `indexOf`, so one inside a string counts; `\s` is JavaScript's, read
+one unit at a time; a name that starts with a digit is none; after the name, the head's end or a
+comma), `scanShimBody` (the depth never below zero; a word is read whole, digit-led ones included; it
+is a macro to blank when it starts with `_` or `R`, matches `/^_?RCT_[A-Z0-9_]+$/`, is followed by
+spaces or tabs only and a `(` that closes, and no `{` follows its `)` after `\s*`; an `@end` followed
+by a name unit is not the end). The reference reads its input and writes the parts of a copy; every
+write of a shim lies before its `@end`, every later read after it, and each shim is read whole before
+it is written, so the port writes in place. A shim that does not close, whose head names no class or
+whose head's parenthesis does not close is left as written, and the scan goes on right after the
+head's `(` (so a head inside it may still be read). `SHIM_HEAD`
+(`/@interface[ \t]+RCT_EXTERN_(REMAP_)?MODULE\s*\(/y`) needs no backtracking: each run is followed by
+a unit outside its class, and the optional group is taken whenever it is written (skipping it leaves
+`R` where `MODULE` must start).
+
+**Reads at the ends**: `charCodeAt` past the end is NaN and equals nothing (`@end` at the text's end
+is the end; a `\` as the last unit of a literal steps past the end, which ends the literal at the
+text's length); `source[k]` past the end is undefined (no `(` after a macro's name, no `{` after its
+`)`); `closingParen` gives -1 for an unclosed parenthesis, and `scanShimBody` -1 for an unclosed macro
+or no `@end`, which leaves the whole shim as written. A `)` before any `(` takes the depth to -1,
+which no later `)` brings back to 0 (`x)(a))` closes nothing).
+
+**The cheap test** (`objc::may_change`): every rewrite needs a `_` in the text it is given
+(`RCT_EXTERN_`, `NS_` or `CF_`, a lone macro with a `_`) and none writes one, so a text without one is
+as it is. A text all ASCII is its own units, and the three first tests are read on its bytes exactly:
+`source.includes('RCT_EXTERN_')` (when it fails, the shims' rewrite gives back its input, so the other
+two are given the text as written), `rewriteFoundationEnumMacros`' hint, `blankLoneMacroLines`' hint.
+A text with a unit outside ASCII passes when it holds a `_`: its spaces and line terminators outside
+ASCII (U+00A0 before an enum macro's `(`, U+2028 after a lone macro) are not read on its bytes. Exact
+on a text all ASCII with respect to the three first tests, wider on any other.
+
+**Half of a surrogate pair**: the hook cannot write one. Every span it blanks starts at an ASCII unit
+and ends after one (a shim's head, a macro's name to its `)` or `;`, the remap form's first argument
+up to the spaces before the name), so a pair is blanked whole or not at all; the shared rewrites blank
+the same way (C's section). A Rust test and a parity test pin it with pairs beside and inside every
+construct.
+
+**Not here**: an Objective-C++ file is read in parts (`extractObjcpp`); its Objective-C parts reach the
+kernel through the same route and are now handed over as written, as its C++ parts are (C++'s section). A
+`.h` is sent to `objc` by its content before any hook.
+
+**Test support**: `debugPreParseStep` answers `rewrite_rct_extern_shims`, `skip_comment_or_literal`
+(a position), `closing_paren` (a position, -1 for none), `class_name_span` (`from,to` and `,remap`;
+the span or `null`), `scan_shim_body` (`{end, spans}`, `end` -1 for none), `pre_parse_objc` (as
+`apply` runs it) and `pre_parse_objc_wide` (on units whatever the text); the shared rewrites by C's
+names (`blank_lone_macro_lines` with `objc` takes Objective-C's rules).
+`__tests__/objc-preparse-reference.ts` gives the tests the reference's module-local functions:
+`objc-rn-extern.ts` transpiled as it is, with one line appended that exports them.
+
+### Results (Objective-C)
+
+Measured on macOS, on fifteen projects with Objective-C (AFNetworking, ObjFW, SDWebImage, realm-swift,
+expo's iOS sources, react-native-firebase, react-native-maps, react-native-reanimated,
+react-native-vision-camera at its head and at 3.9.2, stripe-react-native, react-native-track-player,
+react-native-video, lottie-react-native, react-native-iap 12) and on the Objective-C sources of 161
+further public repositories found by a code search for React Native's extern macros: 8,390
+Objective-C files (`.m`, `.mm` and the `.h` files detected as Objective-C).
+
+- **The hook alone, real files** (as written): 8,390 files, 1,907 changed by the hook
+  (`blankLoneMacroLines` 1,475, `rewriteFoundationEnumMacros` 260, `rewriteRctExternShims` 259); 0
+  differences in the hook or in each of its three rewrites alone, none missed by the cheap test, none
+  deferred; the hook on bytes equal to the hook on units on every file.
+- **The shims**: 264 files hold one (19 of them `.mm`), 301 heads, 294 rewritten (the reference
+  leaves the other 7 as written); on every one of the 264 files the result through the kernel equals
+  the reference's in full objects and order: 312 classes, none named for the macro, and 95 methods.
+- **Damaged and scrambled** (three damaged copies and four scrambled texts of each file, two seeds):
+  102,823 texts, 0 differences, the same for each rewrite alone.
+- **Random-token texts** from the hook's vocabulary (whole heads, macros at every edge of
+  `RN_MACRO`, bodies, `@end` and its look-alikes, comments, literals, a backslash at a line's end,
+  JavaScript's spaces and line terminators, characters outside the BMP, the enum macros and lone
+  macros of C's rewrites; half of them all ASCII): 100,000 texts, 0 differences in the hook, in each
+  function alone (3.2 million checks of `skipCommentOrLiteral`, `closingParen`, `classNameSpan`,
+  `scanShimBody` at the places the scan asks them about, and of the three rewrites), in the cheap
+  test, and on bytes against units.
+- **The hoisted call against the applied one**: buffers equal on every text above (8,390 real files,
+  102,823 damaged and scrambled, 100,000 random but one, which both calls refused with the same
+  error).
+- **Extraction**, the route against `CODEGRAPH_KERNEL=0`, full objects in order: 0 differences on the
+  8,390 files as written (1,215 `.mm` on the engine path) and on 51,431 damaged and scrambled texts
+  (25,631 read from a tree with an error), none deferred, no timeout, no kernel failure; and on 10,000
+  of the random texts. The whole-project graphs of ObjFW, react-native-firebase and realm-swift are
+  the same as before the change, kernel on and off.
+- **Planted faults** (one at a time, in a scratch copy of the port): a class one unit short
+  (`classNameSpan`'s `\s` without U+FEFF), a run's class wider (`[ \t]*` before a macro's `(` read as
+  `\s*`), a run dropped (the `\s*` before a body's `{`), two anchors dropped (`@end` whatever follows,
+  `RN_MACRO`'s `$`), a resume point off by one (a block comment ending a unit early), the cheap test
+  narrower, a limit off by one (`RCT_` with nothing after it), the depth allowed below zero, a
+  literal's backslash taking no unit. Every one was refused by 10,000 random texts (from 1 to 2,348
+  hook differences, and from 104 to 46,183 differences of a function alone); the real files refused
+  only the narrower cheap test (1,211 files), since none of them holds the other shapes.
+- **Speed** (medians of seven rounds, the arms interleaved, in a window with no other job starting):
+  the hook alone, the kernel's (the crossing of N-API included) against TypeScript's, on ObjFW 7.8
+  against 13.8 ms (1,096 files), react-native-firebase 2.0 against 3.5 ms, realm-swift 6.7 against
+  10.8 ms, and the 5,819 Objective-C files of the shim repositories 37.2 against 112.5 ms. Generated
+  files of 0.3, 1.2 and 3.9 MB, inside the kernel against TypeScript: one the hook does not touch
+  0.01 / 0.02 / 0.07 against 0.3 / 1.3 / 4.1 ms; one that passes the cheap test and changes nothing
+  0.18 / 0.68 / 2.16 against 1.1 / 4.2 / 13.6; one shim of tens of thousands of `RCT_EXTERN_METHOD`
+  lines 0.76 / 3.01 / 9.75 against 10.4 / 54.1 / 181.3; thousands of shims 0.63 / 2.5 / 8.2 against
+  4.6 / 21.0 / 69.9; a shim that never closes before thousands of lines 0.77 / 2.92 / 9.23 against
+  2.7 / 10.8 / 35.4; a header of thousands of Foundation enums and lone macros 0.99 / 3.91 / 12.58
+  against 5.8 / 26.4 / 105.5. Every shape grows with the file's size. Whole-folder extraction
+  through the engine is the same as before the change to within one percent (ObjFW 863 against 870
+  ms, react-native-firebase 236 against 238, realm-swift 785 against 786): the hook is a small share
+  of an Objective-C file's extraction.
 
 ## A recipe for one more language's hook
 
@@ -1203,3 +1332,9 @@ rapidjson, DirectXTK, MetalPetal, an Unreal sample project and an Unreal plugin,
    change opens before deciding there is none.
 18. **A path read by the hook** is the reference's string operation on it: compute in Node what
    `toLowerCase()` does to every code point before comparing as ASCII.
+19. **Tests that watch the kernel's entry points**: once a language is listed, its files reach
+   `extractFileAsWritten`, not `extractFile`. A test that spies on `extractFile` alone to count the
+   kernel's calls for that language (`kernel-objc-parity.test.ts` did, twice) sees none: search the
+   suite for such spies (`grep -rn "extractFile = " __tests__`) and count both entry points, the
+   asserted calls unchanged. A language read in parts by another extractor (Objective-C in a `.mm`)
+   changes entry point part by part.
