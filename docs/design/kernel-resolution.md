@@ -1004,3 +1004,274 @@ closure.
   hand-over is the three strings; the answers of `fileExists` and the module configuration are kept
   for the epoch), and where the reference answers from its memo or after one probe the crossing costs
   more than it saves.
+
+## Import mappings and re-exports
+
+`extractImportMappings(filePath, content, language)` and `extractReExports(content, language)`
+(`src/resolution/import-resolver.ts`) read a file's text into the list of what it imports and the
+list of what it re-exports. They answer the context members `getImportMappings` and `getReExports`
+and `module-importers.ts`'s import reader, so every import-bound resolution reads their lists. They
+are ported whole in `resolve/import_mappings.rs`, with their closure: the dispatcher by language;
+`extractJSImports` with `splitSpecifierList`, `cleanSpecifierList`, `withoutJsDocPrefixes`,
+`unquoteSpecifier`, `parseSpecifier` and `SIMPLE_ESCAPES`; `pythonFromImports` and
+`extractPythonImports`; `extractGoImports`, `goImportsEnd` and `goAssumedPackageName`;
+`extractJavaImports`; `extractPHPImports`; `extractCppImports`; `stripJsComments`;
+`extractPythonReExports`; and the patterns built at run time from `JS_IDENT`, `JS_STRING`,
+`SPECIFIER_NAME`, `TYPE_MODIFIER` and `SPECIFIER_LIST` (`SPECIFIER_ALIAS`, `SPECIFIER_PLAIN`,
+`ES_IMPORT_RE`, `WILDCARD_REEXPORT_RE`, `NAMED_REEXPORT_RE`), with every regex literal the closure
+holds. Python's text goes through `strip::strip_comments_for_regex(…, "python")` (twice for the
+imports, as the reference strips in the dispatcher and again in `extractPythonImports`), Go's
+through `strip_comments_for_regex(…, "go")`. Nothing is routed: they are leaves a later port reaches
+through the context.
+
+| Reference | Port | Answer |
+|---|---|---|
+| `extractImportMappings(filePath, content, language)` | `import_mappings::extract_import_mappings(file, &units, language)` | `Option<Mappings>`: the list as `getImportMappings` hands it out (an `ImportList`, so `imports_bound_to` and its siblings take it as it is); `None` is "not exact" |
+| `extractReExports(content, language)` | `import_mappings::extract_re_exports(&units, language)` | `Option<Rc<Vec<ReExport>>>`, `getReExports`' type |
+| `stripJsComments(content)` | `import_mappings::strip_js_comments(&units)` | the text (this closure's own stripper, not `stripCommentsJavaScript`) |
+
+The `_with` forms take the Unicode tables to read (a test names a version); the plain forms read
+the running Node's (`jsunicode::runtime()`). The text is UTF-16 units (a `SourceText` derefs to
+them); every offset is a unit.
+
+### The matchers
+
+Every pattern is a plain function beside its JavaScript source, none through the regex layer:
+
+- The five built at run time hold a lookbehind and lookaheads under `u`; `ES_IMPORT_RE` holds a
+  positive lookahead inside an optional group, the shape the layer refuses ("V8 answering two
+  ways"), and the layer's tier 2 is many times slower than V8 on patterns that run over every
+  JavaScript file whole.
+- The literals anchored per line (`^…` under `m`: Python's two, Go's `goImportsEnd`, Java's, C's
+  include) run over a whole file. The layer hands a text holding `\r` (every CRLF file) to its tier
+  2, whose backtracking from every line start of a blank run is quadratic in the run, as V8's is.
+- The rest are small (an item's name, an escape, an extension) and cheaper as a few comparisons.
+
+So the port reads no V8 profile and takes no tier: nothing of it depends on which V8 runs. They are
+plain functions, not tier-3 registrations (`jsre/hand.rs`), because each hands back its captures as
+spans the caller cuts the text with, asks Unicode properties of the tables the caller passes (the
+version step) and can answer "not exact", none of which `HandMatcher` carries.
+
+Each is the specification's reading because the engine's backtracking has, at each point, only the
+choices the function tries, in the order it tries them. The argument repeats through the module
+(each function's comment says it for its pattern):
+
+- **A greedy run followed by a unit the run cannot hold.** Every blank run in these patterns is
+  followed by a keyword, a name, a brace, a quote or a `*`, none of which is a blank: a run given
+  back leaves a blank where that unit is wanted, so only the whole run can match. The same holds for
+  a name followed by a blank or a `=`, a path followed by a quote, a list followed by its brace.
+- **The few real choices** are tried in the engine's order: `ES_IMPORT_RE`'s modifier (`typeof`,
+  `type`, `defer`, then none), its default binding (taken, then skipped: `import from 'x'`), the
+  namespace identifier that gives back the `from` it ends with (`* as nsfrom 'x'` binds `ns`; only a
+  run ending just before a `from` at the identifier's end can be followed by the clause), the
+  `as` group of a wildcard re-export (identifier, shorter identifier, string, none), Python's empty
+  module (`from[ \t]+` giving one blank back) and its list's last blank given back to the line run,
+  Go's empty block list given one blank, Java's `static` (taken, then read as the class), its
+  `name.*` (the run one unit shorter), its alias and its `$` before a shorter blank run
+  (`\s*(?:;|$)` under `m`), PHP's alias.
+- **Code points under `u`:** a pair is one code point for the identifier classes and the
+  lookbehind (`cp_at`, `cp_before`), a lone surrogate is a code point in no property; `[^'"]` and
+  `.` span the same units whether a pair is read as one or two.
+- **Leftmost start:** the scan tries the places a match can start (a keyword, a comma, a line
+  start) in order and moves on from a match's end, as a global `exec` loop and `matchAll` do.
+
+Where the reference reads the text more than once, the port reads it once and gives the same
+answer: the next quote, brace or `)` is remembered from where it was last looked for (`NextOf`: a
+query between where it looked and what it found has the same answer), a line start inside a blank
+run that an earlier line start of the run already failed on is passed (the run reaches the same
+keyword from each), Java's unclosed `/*` is looked past once (no later opener has a closer either),
+Go's two `lastIndexOf`s move forward with the matches.
+
+### Not exact
+
+`None` when the answer cannot be given exactly, and the caller then defers to the reference:
+
+- **A property outside ASCII with no tables.** `\p{ID_Start}`, `\p{ID_Continue}` (the JavaScript
+  patterns) and `\p{L}`, `\p{Nd}` (`goAssumedPackageName`) follow the running Node's Unicode
+  version. They are read from the kernel's tables of that version (or of the version a test
+  names); ASCII is answered from its definition (a Rust test holds it equal to every table). With no
+  tables held for the version, a property asked of a code point outside ASCII makes the answer not
+  exact. Properties are asked lazily, in the order the engine's backtracking asks them, so a text
+  whose answer turns on no such property (an all-ASCII file, or one whose only non-ASCII units are in
+  strings and comments the patterns never test) is exact without tables.
+- **A field the kernel cannot hold.** `ImportMapping` and `ReExport` hold Rust strings; a name or a
+  source holding a lone surrogate (from the text, or from an escape such as `"\uD800"`) makes the
+  answer not exact. Only for a field the reference pushes: `import from '<lone surrogate>'` binds
+  nothing and is answered exactly (the first random run found the port answering it "not exact",
+  the source made a string before anything was pushed).
+
+The version step: U+10940 is `ID_Start` and `L` in Unicode 17.0 and in neither in 16.0.
+`import \u{10940} from 'm'` binds `\u{10940}` under 17.0 and nothing under 16.0;
+`import "a/go-\u{10940}b"` adds the assumed name `\u{10940}b` under 17.0 only; under a version the
+kernel does not hold (15.1) both are not exact, and `import a from 'é'` (no property asked) is exact.
+
+### Quirks kept
+
+The module's comment lists them; in short: Python stripped twice; `import from 'x'` matched with
+nothing bound; `nsfrom`; a list ends at the first brace of either kind and a source at the first
+quote of either kind; `export * as "" from 'x'` a wildcard and a string-named namespace kept with
+its escapes, where a string-named specifier is decoded (`\u{…}` past U+10FFFF and a bare `\u` or
+`\x` read as the letter); `stripJsComments` reads every kind of string across lines, blanks an
+unclosed block comment to the end with one space and knows no regex literal; a JSDoc `@import`
+list loses a `*` at each line start (after any of the four line terminators) unless `/` follows;
+`require('./x')(…)` binds nothing, a destructured item that is no `a: b` is bound as its trimmed
+text; Python's `from  import x` reads an empty module and is skipped, `import a.` binds the empty
+name, `^` holds after `\r`; Go's imports end at the first `func`/`type`/`var`/`const` line where
+`lastIndexOf('/*')` is not after `lastIndexOf('*/')` (`/*/` counts as closed), a block's name may
+start inside a word, the assumed name is cut at the running version's `[\p{L}\p{Nd}_]`; Java strips
+block comments then line comments, `^\s*` crosses lines, `import static;` imports a class named
+`static`; PHP's `use` matches inside a word; C's name loses one of nine extensions only at its end.
+
+### Growth, and where the reference reads more than the text
+
+`resolve-imports-proof.mjs growth`: each function on six shapes per family (imports alone, `{`
+lists or parentheses left open, long blank runs between `import` and its clause, `export` lines
+that re-export nothing, comment openers that never close, one long line) at 0.3, 1.2 and 3.9 MB;
+the median of three interleaved runs, the port timed inside the kernel with its answer written as
+JSON; the reference skipped at a size where its last time grown with the square of the size would
+pass 20 seconds (a probe at a sixteenth of the first size counts as the last). Taken as a one-core
+sweep beside other jobs, not under the heavy lock, so the ratios between sizes are the measurement,
+not the times. Linear is 4 and 13.
+
+The port is linear on all 48 rows: 1.2 MB costs 3.5 to 4.5 times 0.3 MB and 3.9 MB 11.0 to 14.7
+times, except three rows of 0.1 ms at 0.3 MB, which read up to 6.0 and 18.0 (timer noise at that size). The first run found one
+row that was not: Go's imports, 43, 504 and 6,187 ms, from a name looked up by a pass over a list
+once per import (the explicit names and the assumed names); with hash lookups in insertion order it
+is 8.1, 31.9 and 107.2 ms, and the test file now holds every shape to a ratio of the time at four
+million units to one million, which refuses that lookup restored.
+
+The reference is not linear on these (ms at 0.3 / 1.2 / 3.9 MB):
+
+| Function | Shape | Reference | Port | Why |
+|---|---|---|---|---|
+| `extractImportMappings`, `extractReExports` (Python) | `from m import (a, b` left open, blank lines after | 1,747 / skipped / skipped | 10.4 / 41.5 / 134.4 | `\([^)]*\)` reads to the end from each `(`, then the line alternative is tried |
+| `extractImportMappings` (Go) | `import (` left open | skipped at every size (the probe) | 0.9 / 3.7 / 11.5 | `[^)]+` reads to the end from each `import (` |
+| `extractImportMappings` (Java, Kotlin) | `/* import a.B;` never closed | 696 / 10,957 / skipped | 0.8 / 3.1 / 10.6 | the lazy `[\s\S]*?\*\/` reads to the end from each `/*` |
+| `extractImportMappings` (C, C++) | `#include <a.h` never closed, CRLF blank runs | 3,801 / skipped / skipped | 0.4 / 1.6 / 4.7 | `[^>"]+` reads to the end from each `#include` |
+| `extractReExports` (TypeScript) | every shape but the open comment | 4.7–5.0 / 37–47 / 149–172 (31 to 37 times for 13) | 0.4–1.4 / 1.8–5.6 / 5.6–18.4 | not measured further; `stripJsComments` builds its text a unit at a time |
+
+**Speed** (reported, not a gate; `resolve-imports-proof.mjs speed`, the same one-core sweep,
+medians of five): every file of each project through each function, the reference, the port
+inside the kernel, and the port through the debug entry (the text framed, crossed and the answer
+parsed back as JSON):
+
+| Project | Files | `extractImportMappings` ref / port / entry (ms) | `extractReExports` ref / port / entry (ms) |
+|---|---|---|---|
+| React | 4,481 | 53 / 59 / 101 | 216 / 57 / 94 |
+| Pydantic | 3,170 | 100 / 42 / 66 | 61 / 29 / 51 |
+| Laravel | 3,218 | 18 / 24 / 63 | 3 / 1 / 32 |
+
+### How a later package answers the two members from Rust
+
+Today `JsContext::get_import_mappings` and `get_re_exports` call back into the resolver's own
+members, and keep the answer under (file, language) for the epoch. The reference's members
+(`createContext` in `src/resolution/index.ts`) are:
+
+- `getImportMappings(filePath, language)`: an LRU (`importMappingCache`, `resolveCacheLimit()`
+  entries, 5,000 unless `CODEGRAPH_RESOLVER_CACHE_SIZE` says otherwise) keyed by the **file alone**;
+  on a miss it reads `this.context.readFile(filePath)` (the resolver's `readFileCached`: the file
+  through `withoutLongRuns`, from its own content cache), answers and caches `[]` when the text is
+  absent or empty, else `extractImportMappings(filePath, content, language)`. The first caller's
+  language decides for every later one until the entry is evicted or `clearCaches()` empties the
+  cache; after an eviction the next caller's language decides.
+- `getReExports(filePath, language)`: the same shape (`reExportCache`, keyed by the file alone,
+  `[]` for an absent or empty text), with the language re-keyed by the barrel's own extension: a
+  name matching `/\.(?:d\.ts|[cm]?tsx?|[cm]?jsx?|ets)$/i` is read as `typescript`, one matching
+  `/\.py$/i` as `python`, any other with the caller's language (a `.vue` barrel asked by a
+  TypeScript reference is read as TypeScript).
+- `module-importers.ts`' `createImportReader` reads the disk itself (`fs.readFileSync(…, 'utf8')`,
+  not `withoutLongRuns`), keeps both lists per file in a `Map` with no bound, with the caller's
+  language for both functions.
+
+A package that answers these members natively reads the text through the context's `read_file`
+(the same text the reference's member reads), answers `[]` for an absent or empty text, calls
+`extract_import_mappings` / `extract_re_exports` with the reference's language (re-keyed by the
+extension for re-exports), and on `None` asks the resolver's member instead. To give the
+reference's answer it must also reproduce the cache that decides the language: key by the file
+alone, with the same LRU bound and order of gets and sets, emptied when `clearCaches()` empties it,
+or answer by the callback whenever a file is asked under a second language within an epoch. The
+kernel's own keeping by (file, language) is a different key from the reference's and is correct
+today only because it asks the resolver, which applies its own.
+
+### How they were proven
+
+`scripts/resolve-imports-proof.mjs` (with `resolve-imports-lib.mjs`) holds the port to the
+reference text for text: each text through each function, the reference's answer as
+`JSON.stringify` writes its list, the port's as `debugResolveLookup('extractImportMappings' |
+'extractReExports', …)` writes it (the same keys in the same order), or `null` for not exact, which
+counts as a match only where the reference's answer holds a lone surrogate. The reference is
+computed in two child Nodes, one per V8 regexp engine (`--regexp-interpret-all` and
+`--regexp-tier-up-ticks=0`, `resolve-imports-v8-worker.mjs`); a text the two answer differently is
+listed and not compared. No text was answered two ways on any run below (V8 12.4.254.21, Node
+22.22.0, Unicode 16.0, macOS).
+
+| Run | Texts | Non-empty answers | Not exact | Differences |
+|---|---|---|---|---|
+| Real files: 35 projects (`projects`) | 567,924 | 227,765 | 0 | 0 |
+| Every text of up to N tokens (`enumerate`) | 1,131,055,862 | 8,239,442 | 0 | 0 |
+| The import grammar (`grammar`) | 74,623,984 | 30,042,864 | 0 | 0 |
+| Random texts (`random`) | 32,000,000 | 164,202 | 364 | 0 |
+
+- **Real files**: every file of 35 shallow clones whose extension names a language (40,566 files,
+  190 MB; React and Relay with Flow's `import typeof`, Acorn's tests with ES2022 string names,
+  TanStack Query and Vite as barrel-heavy TypeScript monorepos, shadcn-svelte, Element Plus and
+  Starlight for Svelte, Vue and Astro, Pydantic and FastAPI for `__init__.py` re-exports and star
+  imports, controller-runtime and esbuild for grouped and aliased Go imports, kotlinx.serialization
+  and Okio for Kotlin's `import … as`, Livewire for PHP's grouped `use`, Redis, LevelDB, spdlog and
+  jq for both include forms, Sinatra as the language the dispatcher does not serve), each as
+  written, with CRLF line ends, and five damaged copies (cut at a random unit, a quote dropped, a
+  brace or parenthesis dropped, a comment opener inserted, the halves swapped), through both
+  functions under the file's language.
+- **Enumeration**: each family's vocabulary (`ALPHABETS`), its tokens side by side and one space
+  apart: the JavaScript vocabulary whole (33 tokens: the keywords, the punctuation, `from`, `type`
+  and `as` as names, `$`, `é`, a string name holding a comma and a brace, both quotes, white space of
+  each class and every line end, both comment openers, a backtick and `${`, `.` and `@`) to 5
+  tokens; the import and re-export statements (16 tokens) to 7; a list's inside (22 tokens) to 5,
+  wrapped in an import, a re-export and a JSDoc `@import`; `require` (17) to 6; Python (17) to 6;
+  Go (16) to 6; Java (14) to 7; PHP (9) to 7; C (11) to 7; and every language at 3 tokens for the
+  dispatch.
+- **Grammar**: each statement of the import grammar of each family (`GRAMMAR`), every gap as
+  nothing, a space, two or a line end, every slot from its values (a default binding named `from`,
+  `type`, `as` or `é`; a namespace `nsfrom`; lists with `type`, `typeof`, string names and
+  `default`; two statements so that the passes' order shows).
+- **Random**: a million texts per language (all 16) and function, up to 60 tokens of the family's
+  vocabulary and units a scanner might mistake (U+2028, U+2029, NUL, lone surrogates, astral
+  characters, `\r`, U+FEFF, U+3000, U+200C, U+10940). The 364 not exact are the texts whose
+  reference answer holds a lone surrogate, every one.
+
+`__tests__/kernel-resolve-import-mappings.test.ts` holds, in about four seconds of tests (50 of
+them, none above half a second here): every input the reference's own tests hand the two functions
+(453 texts captured from six test files, `fixtures/kernel-resolve/import-mappings-cases.json`, as
+written and with CRLF), every quirk above, the enumeration at three or four tokens both ways, the
+grammar of the other families, random and damaged texts in every language, the version step, the
+not-exact answers, and fourteen shapes of a text of four million units, each held to a ratio of the
+port's time against one million units (under 8, where linear is 4) and to three seconds, and held to
+the reference on a copy of 5,000 units (never larger: several shapes cost the reference the square
+of the size).
+
+**Planted faults**, each a slip this port could make, one at a time in a scratch copy, each built
+into a binary of its own and run through the Rust tests, the test file, and a short run of each
+sweep (the grammar whole, the enumeration within 2,000,000 texts a list, 50,000 random texts a
+language and function, nine of the projects). The Rust column is the second pass, after a case was
+added for each fault the first pass left to the other checks; the test-file column counts failing
+tests of seven:
+
+| Fault | Rust | Test file | Grammar | Enumeration | Random | Projects |
+|---|---|---|---|---|---|---|
+| the lookbehind dropped | 1 | 3 | 432 | 14 | 28 | 12 |
+| `type` read as a modifier before `from` (the tail's negative lookahead dropped) | 1 | 3 | 936 | 123 | 7 | 0 |
+| a string name split at its comma | 1 | 3 | 1,226,752 | 22,458 | 0 | 0 |
+| `ID_Continue` from Rust's own `is_alphanumeric` outside ASCII | 1 | 1 | 0 | 0 | 3 | 0 |
+| the wildcard and the named re-exports in one pass | 1 | 1 | 6,291,456 | 0 | 0 | 158 |
+| an alias's two names swapped | 2 | 4 | 4,907,008 | 6,180 | 0 | 4,724 |
+| a continuation `\` before CRLF in a Python list not joined | 1 | 1 | 0 | 20 | 1 | 0 |
+| Go's assumed name from the first path element, not the one before `vN` | 1 | 3 | 79,951 | 0 | 0 | 67 |
+| the namespace never giving back its `from` (`nsfrom`) | 1 | 1 | 125,952 | 0 | 0 | 0 |
+| the next-quote memo answering a place before where it looked | 1 | 0 | 0 | 0 | 0 | 0 |
+| Java's `$` before `\n` only | 1 | 2 | 0 | 1,118 | 283 | 0 |
+| Go's import names looked up by a pass over a list (the fault the growth run found, put back) | 0 | 1 (the time at four million units against one million: 151 ms, then 2,370) | 0 | 0 | 0 | 0 |
+
+The last row changes no answer, only the time; the growth run and the test file's ratio check refuse it (the ratio check was added for it: the first run of that fault, with a bound of three seconds alone, passed). The memo's fault changes no answer of the reference's call order (every pass asks from places in
+order), so only the Rust test, which asks in any order, sees it. The first pass found the grammar
+blind to the order of the two re-export passes (no statement held both kinds); the grammar now has
+two-statement forms.
