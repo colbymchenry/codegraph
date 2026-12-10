@@ -634,6 +634,17 @@ const pythonModuleIndexes = new WeakMap<ResolutionContext, PythonModuleIndex>();
  * `.pyx` includes, never a module of its own.
  */
 const PYTHON_MODULE_FILE = /\.(?:py|pyx|pxd)$/;
+/** A package's own module, whose dotted name is the package's: `__init__.py`, or Cython's `__init__.pyx` / `__init__.pxd`. */
+const PYTHON_PACKAGE_INIT = /(?:^|\/)__init__\.(?:py|pyx|pxd)$/;
+
+/** The `__init__` module of the package directory `base`, in the order `pythonModuleAt` reads modules; null when it has none. */
+function packageInitAt(base: string, index: PythonModuleIndex): string | null {
+  for (const ext of ['.pyx', '.py', '.pxd']) {
+    const init = joinRel(base, `__init__${ext}`);
+    if (index.files.has(init)) return init;
+  }
+  return null;
+}
 const PYTHON_MODULE_LEVEL_KINDS = new Set<string>(['function', 'class', 'variable', 'constant']);
 /**
  * Directory names that, by near-universal convention, hold code that is not
@@ -722,7 +733,7 @@ function buildPythonModuleIndex(context: ResolutionContext): PythonModuleIndex {
     if (!PYTHON_MODULE_FILE.test(norm)) continue;
     files.add(norm);
     const dir = parentDir(norm);
-    if (norm === '__init__.py' || norm.endsWith('/__init__.py')) packageDirs.add(dir);
+    if (PYTHON_PACKAGE_INIT.test(norm)) packageDirs.add(dir);
     for (let d = dir; d && !dirs.has(d); d = parentDir(d)) dirs.add(d);
   }
 
@@ -1084,7 +1095,8 @@ let lastIniTables: { content: string; tables: Array<[string, string]> } | null =
 
 /**
  * The module file at `base` (dir-relative path), in Python's own order: a
- * regular package `base/__init__.py` beats a module `base.py`; a bare
+ * regular package `base/__init__.py` (or Cython's `__init__.pyx` /
+ * `__init__.pxd`, `packageInitAt`) beats a module `base.py`; a bare
  * directory (a namespace portion) has no file of its own. A Cython module
  * (#1819): its implementation `base.pyx` beats a `base.py` beside it, as the
  * extension it builds comes first in Python's search, and its declarations
@@ -1092,8 +1104,8 @@ let lastIniTables: { content: string; tables: Array<[string, string]> } | null =
  * inline functions, fused types and enums, is what a `cimport` reads).
  */
 function pythonModuleAt(base: string, index: PythonModuleIndex): string | null {
-  const init = joinRel(base, '__init__.py');
-  if (index.files.has(init)) return init;
+  const init = packageInitAt(base, index);
+  if (init) return init;
   for (const ext of ['.pyx', '.py', '.pxd']) {
     if (index.files.has(`${base}${ext}`)) return `${base}${ext}`;
   }
@@ -1117,7 +1129,7 @@ function pythonModuleUnder(root: string, relPath: string, index: PythonModuleInd
   let base = root;
   for (let i = 0; i < parts.length - 1; i++) {
     base = joinRel(base, parts[i]!);
-    if (index.files.has(joinRel(base, '__init__.py'))) continue;
+    if (packageInitAt(base, index)) continue;
     if (isPythonModuleFile(base, index) || !index.dirs.has(base)) return null;
   }
   return pythonModuleAt(joinRel(root, relPath), index);
@@ -1176,8 +1188,7 @@ function resolvePythonModule(
     const rest = specifier.slice(dots);
     if (rest) return pythonModuleUnder(base, rest.replace(/\./g, '/'), index);
     // `from . import x` — the package itself, i.e. its `__init__.py`.
-    const init = joinRel(base, '__init__.py');
-    return index.files.has(init) ? init : null;
+    return packageInitAt(base, index);
   }
 
   const relPath = specifier.replace(/\./g, '/');
@@ -1302,7 +1313,7 @@ export function pythonReopenScope(
   const roots = [...index.projectRoots, ...index.localRoots.keys()];
   const moduleNames = (file: string): string[] => {
     const out: string[] = [];
-    const mod = file.replace(/(?:^|\/)__init__\.py$/, '').replace(PYTHON_MODULE_FILE, '');
+    const mod = file.replace(PYTHON_PACKAGE_INIT, '').replace(PYTHON_MODULE_FILE, '');
     for (const root of roots) {
       if (root && !mod.startsWith(`${root}/`)) continue;
       const rel = root ? mod.slice(root.length + 1) : mod;
@@ -1316,7 +1327,7 @@ export function pythonReopenScope(
     const file = raw.replace(/\\/g, '/');
     if (!PYTHON_MODULE_FILE.test(file)) continue;
     for (const m of moduleNames(file)) affected.add(m);
-    if (file === '__init__.py' || file.endsWith('/__init__.py')) sourceDirs.add(parentDir(file));
+    if (PYTHON_PACKAGE_INIT.test(file)) sourceDirs.add(parentDir(file));
   }
   const targetFiles: string[] = [];
   for (const file of index.files) {
@@ -1352,7 +1363,7 @@ export function pythonScriptModuleScope(
   for (const raw of editedFiles) {
     const file = raw.replace(/\\/g, '/');
     if (!PYTHON_MODULE_FILE.test(file)) continue;
-    const mod = file.replace(/(?:^|\/)__init__\.py$/, '').replace(PYTHON_MODULE_FILE, '');
+    const mod = file.replace(PYTHON_PACKAGE_INIT, '').replace(PYTHON_MODULE_FILE, '');
     for (let dir = parentDir(mod); dir; dir = parentDir(dir)) {
       const specifier = mod.slice(dir.length + 1).replace(/\//g, '.');
       if (PYTHON_STDLIB_MODULES.has(specifier.split('.')[0]!)) continue;

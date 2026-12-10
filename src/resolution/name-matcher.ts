@@ -28,6 +28,7 @@ import { isTestFile, isTestPath } from '../search/query-utils';
 import { ambientModuleDeclarations, declaringFileAnswers, inBlock, isDeclarationFile, isMergedAmbientDeclaration, scanGlobalScope, type GlobalScopeScan } from './ambient-modules';
 import { leavesWorkspaceRoot } from './workspace-packages';
 import { isMinifiedContent } from '../extraction/generated-detection';
+import { CYTHON_FILE, preParseCython } from '../extraction/languages/cython-preparse';
 import { getCargoWorkspaceCrateMap, parsePackageName, parseTargetPaths, parseWorkspaceMembers } from './frameworks/cargo-workspace';
 import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInnerBlockAt, rustBoundsOf, rustFnAt, rustImplAt, splitRustTopLevel, type RustBinding, type RustClosureCallee, type RustPatternSite, type RustScopes } from './rust-scopes';
 import { lineAt, linesOf } from './synth-utils';
@@ -635,12 +636,21 @@ function isPythonProperty(node: Node, context: ResolutionContext): boolean {
 }
 
 const PYTHON_MEMBER_LINES = new WeakMap<ResolutionContext, Map<string, string[]>>();
+/**
+ * A Python file's lines, comments stripped, as the scope readers below read
+ * them. A Cython file's are its preParse's (#1819), which keeps every offset
+ * and line and reads as Python: `cdef int f(object get):` is `def f(       get):`
+ * and `cdef object get = make()` is `get = make()`, so a parameter or a local
+ * whatever its C type binds as a Python one does.
+ */
 function pythonMemberLines(filePath: string, context: ResolutionContext): string[] {
   let files = PYTHON_MEMBER_LINES.get(context);
   if (!files) { files = new Map(); PYTHON_MEMBER_LINES.set(context, files); }
   let lines = files.get(filePath);
   if (!lines) {
-    lines = stripCommentsForRegex(context.readFile(filePath) ?? '', 'python').split('\n');
+    const text = context.readFile(filePath) ?? '';
+    const python = CYTHON_FILE.test(filePath) ? preParseCython(text, /\.pxd$/i.test(filePath)) : text;
+    lines = stripCommentsForRegex(python, 'python').split('\n');
     files.set(filePath, lines);
   }
   return lines;

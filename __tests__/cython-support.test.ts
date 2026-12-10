@@ -18,6 +18,7 @@ import { detectLanguage, isSourceFile, initGrammars, loadGrammarsForLanguages } 
 import { EXTRACTORS } from '../src/extraction/languages';
 import { cythonDeclarationAt, preParseCython } from '../src/extraction/languages/cython-preparse';
 import type { ExtractionResult } from '../src/types';
+import { pythonReopenScope } from '../src/resolution/import-resolver';
 
 const FIXTURE = fs.readFileSync(path.join(__dirname, 'fixtures', 'kernel-parity', 'Torture.pyx'), 'utf8');
 
@@ -420,6 +421,45 @@ def run():
     expect(cg.getIncomingEdges(defined.id).filter((e) => e.kind === 'calls')).toEqual([]);
   });
 
+  it('a parameter or a cdef local shadows a module-level name, whatever C type it is declared with', async () => {
+    write({
+      'pkg/__init__.py': '',
+      'pkg/a.pyx': `def get():
+    return 1
+
+
+def make():
+    return None
+
+
+cdef int f(object get):
+    return get()
+
+
+def g(get):
+    return get()
+
+
+def k(int64_t get):
+    return get()
+
+
+cpdef int h(int x):
+    cdef object get = make()
+    return get()
+
+
+cdef int u():
+    return get()
+`,
+    });
+    cg = await CodeGraph.init(tempDir, { index: true });
+    const A = 'pkg/a.pyx';
+    for (const shadowed of ['f', 'g', 'k']) expect(targets(shadowed, A, 'calls'), shadowed).toEqual([]);
+    expect(targets('h', A, 'calls')).toEqual([`function:make@${A}`]);
+    expect(targets('u', A, 'calls')).toEqual([`function:get@${A}`]);
+  });
+
   it("a .pxd class's inline method is not a module-level name a cimport or a bare call reaches", async () => {
     write({
       'pkg/__init__.py': '',
@@ -430,6 +470,28 @@ def run():
     cg = await CodeGraph.init(tempDir, { index: true });
     expect(cg.getNodesInFile('pkg/m.pxd').filter((n) => n.name === 'get')).toEqual([]);
     expect(targets('use', 'pkg/user.pyx', 'calls')).toEqual([]);
+  });
+
+  it('`__init__.pxd` and `__init__.pyx` make a package, which they are the module of', async () => {
+    write({
+      'pkg/__init__.pxd': 'cdef inline int twice(int x):\n    return 2 * x\n',
+      'pkg/mod.pyx': 'from pkg cimport twice\n\n\ndef run():\n    return twice(2)\n',
+      'pkg/sub/__init__.pyx': 'def hello():\n    return 1\n',
+      'app.py': 'from pkg.sub import hello\n\n\ndef main():\n    return hello()\n',
+      // Same-named decoys: only the package's own module can pick the right one.
+      'other/__init__.py': 'def twice(x):\n    return x\n\n\ndef hello():\n    return 0\n',
+    });
+    cg = await CodeGraph.init(tempDir, { index: true });
+    expect(targets('mod.pyx', 'pkg/mod.pyx', 'imports')).toEqual(['file:__init__.pxd@pkg/__init__.pxd', 'function:twice@pkg/__init__.pxd']);
+    expect(targets('run', 'pkg/mod.pyx', 'calls')).toEqual(['function:twice@pkg/__init__.pxd']);
+    expect(targets('main', 'app.py', 'calls')).toEqual(['function:hello@pkg/sub/__init__.pyx']);
+
+    // A sync re-opens a package by its dotted name, never `pkg.__init__`.
+    const files = ['pkg/__init__.pxd', 'pkg/mod.pyx', 'pkg/sub/__init__.pyx', 'app.py', 'other/__init__.py'];
+    const context = { getAllFiles: () => files, fileExists: () => false, readFile: () => null } as unknown as Parameters<typeof pythonReopenScope>[0];
+    const scope = pythonReopenScope(context, ['pkg/__init__.pxd', 'pkg/sub/__init__.pyx']);
+    expect(scope.moduleLeaves.sort()).toEqual(['pkg', 'sub']);
+    expect(scope.sourceDirs.sort()).toEqual(['pkg', 'pkg/sub']);
   });
 
   it('a .py import reaches the .pyx; a cimport reaches the .pyx implementation or the .pxd-only name', async () => {
