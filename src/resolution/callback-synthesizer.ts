@@ -798,7 +798,7 @@ async function cppOverrideEdges(queries: QueryBuilder, ctx: ResolutionContext, o
 // is often in a `.ts` file, or the other way round.
 const IFACE_OVERRIDE_LANGS = new Set([
   'java', 'kotlin', 'csharp', 'typescript', 'tsx', 'javascript', 'jsx', 'swift', 'scala', 'go', 'rust',
-  'arkts', 'haskell',
+  'arkts', 'haskell', 'daml',
 ]);
 /**
  * Languages whose static and instance methods override only their own kind:
@@ -5320,7 +5320,7 @@ export function hasSynthesisPattern(filePath: string, source: string): boolean {
     /\b(?:struct|union|typedef|virtual|override)\b|#\s*(?:include|define|if)|=|->|\[|</.test(content)) return true;
   if (/\b(?:class|interface|protocol|trait|impl|extends|implements|expect|actual)\b/.test(content)) return true;
   // A Haskell instance implements its class: the interface pass links it.
-  if (/\.hs$/.test(filePath) && /^\s*instance\b/m.test(content)) return true;
+  if (/\.(?:hs|daml)$/.test(filePath) && /^\s*instance\b/m.test(content)) return true;
   // Every Go file: besides the declarations the interface passes read, a call
   // through a func field, or a function put in one, can sit in any of them.
   if (/\.go$/.test(filePath)) return true;
@@ -5382,7 +5382,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'cppEdges', gate: (has) => has('cpp'), run: (q, c, y) => cppOverrideEdges(q, c, y) },
   {
     name: 'ifaceEdges',
-    gate: (has) => has('java', 'kotlin', 'csharp', 'swift', 'scala', 'go', 'rust', 'arkts', 'haskell', ...JS_FAMILY),
+    gate: (has) => has('java', 'kotlin', 'csharp', 'swift', 'scala', 'go', 'rust', 'arkts', 'haskell', 'daml', ...JS_FAMILY),
     run: (q, c, y) => interfaceOverrideEdges(q, c, y),
   },
   { name: 'kotlinExpectActual', gate: (has) => has('kotlin'), run: (q, _c, y) => kotlinExpectActualEdges(q, y) },

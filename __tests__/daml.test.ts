@@ -114,6 +114,44 @@ template Auction with
       expect(owner('Pong')).toBe('A::Beta::owner');
     });
 
+    it('runs an interface method through each template\'s interface instance', async () => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-daml-'));
+      fs.mkdirSync(path.join(dir, 'Settlement'));
+      fs.writeFileSync(path.join(dir, 'Settlement', 'Batch.daml'),
+        'module Settlement.Batch where\n\ntype I = Batch\n\ninterface Batch where\n' +
+        '  settle : Party -> Update ()\n  choice Settle : ()\n    with actor : Party\n    controller actor\n' +
+        '    do settle this actor\n');
+      fs.writeFileSync(path.join(dir, 'Settlement', 'Impl.daml'),
+        'module Settlement.Impl where\n\nimport Settlement.Batch qualified as Batch\n\ntemplate Batch with\n' +
+        '    owner : Party\n  where\n    signatory owner\n    interface instance Batch.I for Batch where\n' +
+        '      settle actor = pure ()\n');
+      cg = await CodeGraph.init(dir, { index: true });
+      cg.resolveReferences();
+      const out = (qualifiedName: string, kind: string) => {
+        const from = cg!.getNodesByQualifiedName(qualifiedName)[0]!;
+        return cg!.getOutgoingEdges(from.id).filter((e) => e.kind === kind).map((e) => cg!.getNode(e.target)!.qualifiedName);
+      };
+      const instance = 'Settlement.Impl::Batch::Batch.I for Batch';
+      // `Batch.I` is the synonym `type I = Batch`: the instance implements the interface.
+      expect(out(instance, 'implements')).toEqual(['Settlement.Batch::Batch']);
+      expect(out('Settlement.Batch::Batch::Settle', 'calls')).toEqual(['Settlement.Batch::Batch::settle']);
+      expect(out('Settlement.Batch::Batch::settle', 'calls')).toEqual([`${instance}::settle`]);
+    });
+
+    it('links a controller to its template\'s field, never a choice argument to another template\'s', async () => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-daml-'));
+      fs.writeFileSync(path.join(dir, 'Request.daml'),
+        'module Request where\n\ntemplate Request with\n    actor : Party\n  where\n    signatory actor\n');
+      fs.writeFileSync(path.join(dir, 'Batch.daml'),
+        'module Batch where\n\nimport Request\n\ntemplate Batch with\n    owner : Party\n  where\n    signatory owner\n' +
+        '    choice Settle : ()\n      with actor : Party\n      controller actor, owner\n      do pure ()\n');
+      cg = await CodeGraph.init(dir, { index: true });
+      cg.resolveReferences();
+      const settle = cg.getNodesByName('Settle')[0]!;
+      const named = cg.getOutgoingEdges(settle.id).filter((e) => e.kind === 'references').map((e) => cg!.getNode(e.target)!.qualifiedName);
+      expect(named).toEqual(['Batch::Batch::owner']);
+    });
+
     it('links an exercise to the choice it runs, and nothing to another language', async () => {
       dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-daml-'));
       fs.writeFileSync(path.join(dir, 'Settlement.daml'),
