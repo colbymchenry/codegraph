@@ -162,8 +162,10 @@ impl Member {
     }
 }
 
-/// A text as JavaScript holds it: UTF-16 code units (offsets and columns are in units).
-pub type Text = Rc<Vec<u16>>;
+/// A text as JavaScript holds it: UTF-16 code units (offsets and columns are
+/// in units), with its newline index (`synth_utils::SourceText`, which derefs
+/// to the units).
+pub type Text = Rc<super::synth_utils::SourceText>;
 /// Lines of a text, each as code units.
 pub type Lines = Rc<Vec<Vec<u16>>>;
 pub type Strings = Rc<Vec<String>>;
@@ -190,6 +192,10 @@ pub struct ImportMapping {
     pub is_namespace: bool,
     pub resolved_path: Option<String>,
 }
+
+/// A file's import mappings as the context hands them out, with the indexes of
+/// `import_lookup.rs` (`ImportList` derefs to `[ImportMapping]`).
+pub type Mappings = Rc<super::import_lookup::ImportList>;
 
 /// `ReExport` (types.ts).
 #[derive(Clone, Debug, PartialEq)]
@@ -280,7 +286,7 @@ pub trait Context {
     /// A node by id (an object literal's listed member too), null when none.
     fn get_node_by_id(&self, id: &str) -> Option<Option<Rc<Node>>>;
     /// A file's import mappings (cached by file only: the first caller's language decides).
-    fn get_import_mappings(&self, file_path: &str, language: &str) -> Rc<Vec<ImportMapping>>;
+    fn get_import_mappings(&self, file_path: &str, language: &str) -> Mappings;
     /// The import resolver's answer for a reference (`original` is that reference), null when none.
     fn resolve_import(&self, r: &Ref) -> Option<Option<Resolved>>;
     /// Whether an import specifier names a module outside the repository.

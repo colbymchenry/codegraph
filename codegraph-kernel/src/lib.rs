@@ -981,6 +981,15 @@ pub fn debug_resolve_step(name: String, text: String, arg: String) -> Result<Str
     panic_guard::catch(|| resolve::debug_step(&name, &text, &arg)).map_err(Error::from_reason)
 }
 
+/// Test support: one step of a ported module on data that is not a text
+/// (`resolve::debug_step_on`): a packed node list as the route writes it
+/// (`writeNodes`), import mappings as JSON, or a text as UTF-16 units. `arg`
+/// holds the queries; the answers as the module's `debug_step` writes them.
+#[napi]
+pub fn debug_resolve_lookup(name: String, data: Buffer, arg: String) -> Result<String> {
+    panic_guard::catch(|| resolve::debug_step_on(&name, &data, &arg)).map_err(Error::from_reason)
+}
+
 // ---------------------------------------------------------------------------
 // JavaScript's regular expressions and string operations (src/jsre/,
 // src/jsstring.rs; docs/design/kernel-js-semantics.md). Test support only:

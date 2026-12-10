@@ -21,7 +21,7 @@
 
 use super::context::*;
 use super::json::{self, Json};
-use super::node::{decode_nodes, Node, Nodes};
+use super::node::{decode_nodes, Node, NodeList, Nodes};
 use super::outcome::{AlsoTarget, Ref, Resolved, RESOLVED_BY};
 use crate::buffers::EDGE_KINDS;
 use napi::bindgen_prelude::*;
@@ -57,7 +57,7 @@ enum Answer {
     Str(Option<String>),
     Strings(Strings),
     Json(Option<JsonText>),
-    Mappings(Rc<Vec<ImportMapping>>),
+    Mappings(Mappings),
     ReExports(Rc<Vec<ReExport>>),
     Pairs(Rc<Vec<(String, String)>>),
     /// A port's value derived from a file's text (`Context::file_memo`), and its bytes.
@@ -159,6 +159,38 @@ thread_local! {
     static CLOCK: Cell<u64> = const { Cell::new(0) };
     /// The bytes every session of the thread keeps.
     static KEPT: Cell<usize> = const { Cell::new(0) };
+    /// The bytes of the indexes built on the thread's lists, texts and import
+    /// lists that are alive (`nodes_around.rs`, `synth_utils.rs`,
+    /// `import_lookup.rs`): each is added when an index is built and released
+    /// when its value is dropped.
+    static INDEX_KEPT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// An index of `bytes` was built on a list (or a text) of the thread. Its
+/// bytes count against the budget beside the kept answers: one that takes the
+/// thread past it drops every kept answer of the thread (the list it was built
+/// on too, when kept: the index then lives as long as the run holds the list).
+pub fn index_grew(bytes: usize) {
+    let total = INDEX_KEPT.with(|k| {
+        k.set(k.get() + bytes);
+        k.get()
+    });
+    if total + KEPT.with(Cell::get) > ANSWER_BUDGET {
+        drop_all_answers();
+    }
+}
+
+/// A value whose indexes held `bytes` was dropped.
+pub fn index_freed(bytes: usize) {
+    if bytes > 0 {
+        // A value dropped as the thread ends finds the counter gone: nothing to count then.
+        let _ = INDEX_KEPT.try_with(|k| k.set(k.get().saturating_sub(bytes)));
+    }
+}
+
+/// The bytes of the indexes alive on the thread: test support.
+pub fn index_bytes() -> usize {
+    INDEX_KEPT.with(Cell::get)
 }
 
 /// The bytes the thread's sessions keep: test support.
@@ -243,7 +275,7 @@ fn keep_answer(id: u32, generation: bool, key: Key, answer: Answer) {
     if bytes > ANSWER_BUDGET {
         return;
     }
-    if KEPT.with(Cell::get) + bytes > ANSWER_BUDGET {
+    if KEPT.with(Cell::get) + INDEX_KEPT.with(Cell::get) + bytes > ANSWER_BUDGET {
         drop_all_answers();
     }
     with_session(id, |s| {
@@ -479,17 +511,17 @@ impl<'a> JsContext<'a> {
     fn nodes_of(&self, v: Option<HostVal>) -> Nodes {
         match v {
             Some(HostVal::Bytes(b)) => match decode_nodes(&b) {
-                Ok(n) => Rc::new(n),
+                Ok(n) => Rc::new(NodeList::new(n)),
                 Err(why) => {
                     self.fail(why);
-                    Rc::new(Vec::new())
+                    Rc::new(NodeList::new(Vec::new()))
                 }
             },
             Some(_) => {
                 self.fail("a node list that is not a buffer".into());
-                Rc::new(Vec::new())
+                Rc::new(NodeList::new(Vec::new()))
             }
-            None => Rc::new(Vec::new()),
+            None => Rc::new(NodeList::new(Vec::new())),
         }
     }
 
@@ -602,7 +634,7 @@ impl<'a> JsContext<'a> {
             return t;
         }
         let t = match self.call(member as u32, args[0], args[1], args[2]) {
-            Some(HostVal::Units(u)) => Some(Rc::new(u)),
+            Some(HostVal::Units(u)) => Some(Rc::new(super::synth_utils::SourceText::new(u))),
             Some(HostVal::Null) => None,
             Some(_) => {
                 self.fail(format!("{} answered no text", member.name()));
@@ -639,7 +671,7 @@ impl Iterator for JsIter<'_, '_> {
                 self.done = true;
                 return None;
             }
-            self.chunk = (*nodes).clone().into_iter();
+            self.chunk = nodes.to_vec().into_iter();
         }
     }
 }
@@ -813,7 +845,7 @@ impl Context for JsContext<'_> {
         }
         Some(n)
     }
-    fn get_import_mappings(&self, file_path: &str, language: &str) -> Rc<Vec<ImportMapping>> {
+    fn get_import_mappings(&self, file_path: &str, language: &str) -> Mappings {
         let key = Self::key(&[Some(file_path), Some(language)]);
         if let Some(Answer::Mappings(m)) = self.cached(Member::GetImportMappings, &key) {
             return m;
@@ -834,10 +866,10 @@ impl Context for JsContext<'_> {
                 })
                 .collect::<Option<Vec<_>>>()
         });
-        let list = Rc::new(list.unwrap_or_else(|| {
+        let list = Rc::new(super::import_lookup::ImportList::new(list.unwrap_or_else(|| {
             self.fail("import mappings of an unexpected shape".into());
             Vec::new()
-        }));
+        })));
         self.keep(Member::GetImportMappings, &key, Answer::Mappings(list.clone()));
         list
     }
@@ -1059,7 +1091,7 @@ mod tests {
     /// answer larger than the budget is never kept; ending a session frees its bytes.
     #[test]
     fn the_budget_holds() {
-        let text = |units: usize| Answer::Text(Some(Rc::new(vec![b'x' as u16; units])));
+        let text = |units: usize| Answer::Text(Some(Rc::new(super::super::synth_utils::SourceText::new(vec![b'x' as u16; units]))));
         let mb = 1 << 20;
         let mut most = 0;
         for i in 0..200u32 {
