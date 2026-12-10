@@ -207,6 +207,21 @@ export interface KernelModule {
   debugTree?(language: string, content: string, encoding: string, parseBudgetMs?: number): string;
   /** Test support: a real panic inside the guards extractFile runs under; throws `kernel panic: …`. */
   debugPanic?(kind: number, parseBudgetMs?: number): void;
+  /**
+   * The running Node's Unicode version (`process.versions.unicode`), handed
+   * over once at load (docs/design/kernel-js-semantics.md): what the kernel
+   * reads that depends on the Unicode version follows it, or is refused.
+   * OPTIONAL: absent on older binaries. Answers whether the kernel holds
+   * that version's tables.
+   */
+  setUnicodeVersion?(version: string): boolean;
+  /**
+   * The running `process.versions.v8`, handed over once at load with the
+   * Unicode version: the kernel's regular expressions are exact only under
+   * the V8 versions their proof has run under, and refuse every pattern
+   * under any other. OPTIONAL: absent on older binaries.
+   */
+  setV8Version?(version: string): boolean;
   /** Test support: set or clear a language's error-tree policy on the calling thread only. */
   debugSetErrorTreePolicy?(language: string, policy?: string): string;
   /** Test support: a language's error-tree policy on the calling thread ('defer', 'ascii', 'all'). */
@@ -420,6 +435,11 @@ export function getKernel(): KernelModule | null {
         continue;
       }
       if (!verifyContract(mod, candidate)) continue;
+      // Before anything can use the binary: the kernel's answers that depend
+      // on this Node's Unicode and V8 versions follow them, or are refused
+      // (set once per process; the same values from every thread that loads it).
+      if (typeof mod.setUnicodeVersion === 'function') mod.setUnicodeVersion(process.versions.unicode ?? '');
+      if (typeof mod.setV8Version === 'function') mod.setV8Version(process.versions.v8 ?? '');
       const info = mod.contractInfo();
       kernelLanguages = new Set(info.languages);
       kernelDocuments = new Set(Array.isArray(info.documents) ? info.documents : []);
