@@ -69,11 +69,25 @@ pub struct DataContext {
     pub cpp_include_dirs: Vec<String>,
     pub go_packages: HashMap<String, String>,
     pub declared_packages: HashSet<String>,
-    pub import_mappings: HashMap<String, Vec<ImportMapping>>,
+    pub import_mappings: HashMap<String, Mappings>,
     pub cwd: Option<String>,
     pub drives: HashMap<String, String>,
     pub windows: bool,
     pub module_file_self: bool,
+    // What resolveViaImport reads besides (see `from_json`).
+    /// `getReExports`, by file (`"reExports": { file: [ReExport…] }`).
+    pub re_exports: HashMap<String, Rc<Vec<ReExport>>>,
+    /// The host helpers' answers, `"name\u0001arg\u0001run"` (a node in `arg` as its id; `run` the
+    /// number of the reference they were asked for, `current_run`, since a helper reads the run's
+    /// reference) → the answer's JSON (`{"$undefined": true}` for `undefined`): `"helpers": {…}`.
+    /// A helper asked otherwise is not answered.
+    pub helpers: HashMap<String, Json>,
+    /// The number of the reference being run (`debugResolveViaImportOnData` sets it).
+    pub current_run: std::cell::Cell<usize>,
+    /// `getPhpWebRoot`'s answer for every file (`"phpWebRoot"`; absent: `null`).
+    pub php_web_root: Option<String>,
+    /// Indexes of `nodes` by file, name and qualified name (built on first use; the lists keep `nodes`' order).
+    index: std::cell::OnceCell<NodeIndex>,
     /// The import resolver's memos of this context object.
     pub import_memo: std::cell::RefCell<Option<Rc<super::import_path::ImportMemos>>>,
     /// The effects ports returned, in order.
@@ -83,7 +97,45 @@ pub struct DataContext {
     pub trace: std::cell::RefCell<Option<Vec<String>>>,
 }
 
+/// `nodes` by file, name and qualified name, each list in `nodes`' order.
+#[derive(Default)]
+struct NodeIndex {
+    by_file: HashMap<String, Vec<Rc<Node>>>,
+    by_name: HashMap<String, Vec<Rc<Node>>>,
+    by_qualified: HashMap<String, Vec<Rc<Node>>>,
+}
+
+/// A helper's argument with every node (`{"$node":…,"id":…}`) written as its id.
+pub fn canonical_helper_arg(arg: &str) -> String {
+    fn walk(j: &Json) -> Json {
+        match j {
+            Json::Obj(pairs) if pairs.iter().any(|(k, _)| k == "$node") => pairs.iter().find(|(k, _)| k == "id").map(|(_, v)| v.clone()).unwrap_or(Json::Null),
+            Json::Obj(pairs) => Json::Obj(pairs.iter().map(|(k, v)| (k.clone(), walk(v))).collect()),
+            Json::Arr(items) => Json::Arr(items.iter().map(walk).collect()),
+            other => other.clone(),
+        }
+    }
+    match super::json::parse(arg) {
+        Ok(j) => walk(&j).to_text(),
+        Err(_) => arg.to_string(),
+    }
+}
+
 impl DataContext {
+    fn ix(&self) -> &NodeIndex {
+        self.index.get_or_init(|| {
+            let mut ix = NodeIndex::default();
+            for n in &self.nodes {
+                ix.by_file.entry(n.file_path.clone()).or_default().push(n.clone());
+                ix.by_name.entry(n.name.clone()).or_default().push(n.clone());
+                ix.by_qualified.entry(n.qualified_name.clone()).or_default().push(n.clone());
+            }
+            ix
+        })
+    }
+    fn indexed_list(&self, list: Option<&Vec<Rc<Node>>>, keep: impl Fn(&Node) -> bool) -> Nodes {
+        Rc::new(list.map(|l| l.iter().filter(|n| keep(n)).cloned().collect()).unwrap_or_else(|| super::node::NodeList::new(Vec::new())))
+    }
     fn traced(&self, member: &str, args: &[&str]) {
         // A member the context lacks is never asked (`context.m?.(…)`).
         if MEMBERS.iter().position(|m| *m == member).and_then(|i| Member::from_index(i as u8)).is_some_and(|m| !self.has(m)) {
@@ -254,7 +306,7 @@ impl DataContext {
                     })
                     .collect::<Option<Vec<_>>>()
                     .ok_or("an import mapping of an unexpected shape")?;
-                c.import_mappings.insert(file.clone(), list);
+                c.import_mappings.insert(file.clone(), Rc::new(super::import_lookup::ImportList::new(list)));
             }
         }
         c.cwd = j.get("cwd").and_then(Json::as_str).map(str::to_string);
@@ -263,6 +315,39 @@ impl DataContext {
                 c.drives.insert(k.clone(), v.as_str().ok_or("a drive directory that is not text")?.to_string());
             }
         }
+        if let Some(map) = j.get("reExports").and_then(Json::as_obj) {
+            for (file, list) in map {
+                let list = list
+                    .as_arr()
+                    .ok_or("re-exports that are not a list")?
+                    .iter()
+                    .map(|r| {
+                        let source = r.get("source")?.as_str()?.to_string();
+                        Some(match r.get("kind")?.as_str()? {
+                            "named" => ReExport::Named { exported_name: r.get("exportedName")?.as_str()?.into(), original_name: r.get("originalName")?.as_str()?.into(), source },
+                            "wildcard" => ReExport::Wildcard { source },
+                            "namespace" => ReExport::Namespace { exported_name: r.get("exportedName")?.as_str()?.into(), source },
+                            _ => return None,
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or("a re-export of an unexpected shape")?;
+                c.re_exports.insert(file.clone(), Rc::new(list));
+            }
+        }
+        if let Some(map) = j.get("helpers").and_then(Json::as_obj) {
+            // Keys written by JavaScript (`JSON.stringify`) are read back and
+            // written as the kernel writes an argument, so both meet.
+            for (k, v) in map {
+                let parts: Vec<&str> = k.split('\u{1}').collect();
+                let key = match parts.as_slice() {
+                    [name, arg, run] => format!("{name}\u{1}{}\u{1}{run}", canonical_helper_arg(arg)),
+                    _ => k.clone(),
+                };
+                c.helpers.insert(key, v.clone());
+            }
+        }
+        c.php_web_root = j.get("phpWebRoot").and_then(Json::as_str).map(str::to_string);
         // Absent: the platform the kernel runs on, as a resolver's context reads it (bare `path.x` is win32 on Windows).
         c.windows = j.get("windows").and_then(Json::as_bool).unwrap_or(cfg!(windows));
         c.module_file_self = j.get("moduleFileSelf").and_then(Json::as_bool).unwrap_or(false);
@@ -316,31 +401,35 @@ impl Context for DataContext {
         if let Some(n) = self.recorded_nodes(Member::GetNodesInFile, &[file_path]) {
             return n;
         }
-        self.filter(|n| n.file_path == file_path)
+        self.indexed_list(self.ix().by_file.get(file_path), |_| true)
     }
     fn file_has_exported_node(&self, file_path: &str) -> Option<bool> {
         self.present(Member::FileHasExportedNode, || self.nodes.iter().any(|n| n.file_path == file_path && n.is_exported == Some(true)))
     }
     fn get_exported_nodes_in_file(&self, file_path: &str) -> Option<Nodes> {
-        self.present(Member::GetExportedNodesInFile, || self.filter(|n| n.file_path == file_path && n.is_exported == Some(true)))
+        self.traced("getExportedNodesInFile", &[file_path]);
+        self.present(Member::GetExportedNodesInFile, || self.indexed_list(self.ix().by_file.get(file_path), |n| n.is_exported == Some(true)))
     }
     fn get_nodes_in_file_named(&self, file_path: &str, name: &str) -> Option<Nodes> {
-        self.present(Member::GetNodesInFileNamed, || self.filter(|n| n.file_path == file_path && n.name == name))
+        self.traced("getNodesInFileNamed", &[file_path, name]);
+        self.present(Member::GetNodesInFileNamed, || self.indexed_list(self.ix().by_file.get(file_path), |n| n.name == name))
     }
     fn get_nodes_by_name(&self, name: &str) -> Nodes {
+        self.traced("getNodesByName", &[name]);
         if let Some(n) = self.recorded_nodes(Member::GetNodesByName, &[name]) {
             return n;
         }
-        self.filter(|n| n.name == name)
+        self.indexed_list(self.ix().by_name.get(name), |_| true)
     }
     fn is_absent_name(&self, name: &str) -> Option<bool> {
         self.present(Member::IsAbsentName, || !self.nodes.iter().any(|n| n.name == name))
     }
     fn get_nodes_by_qualified_name(&self, qualified_name: &str) -> Nodes {
+        self.traced("getNodesByQualifiedName", &[qualified_name]);
         if let Some(n) = self.recorded_nodes(Member::GetNodesByQualifiedName, &[qualified_name]) {
             return n;
         }
-        self.filter(|n| n.qualified_name == qualified_name)
+        self.indexed_list(self.ix().by_qualified.get(qualified_name), |_| true)
     }
     fn get_nodes_by_kind(&self, kind: &str) -> Nodes {
         self.traced("getNodesByKind", &[kind]);
@@ -370,16 +459,24 @@ impl Context for DataContext {
         self.present(Member::NoteModuleConfigFile, || ())
     }
     fn file_contains(&self, file_path: &str, needle: &str) -> Option<bool> {
+        self.traced("fileContains", &[file_path, needle]);
         self.present(Member::FileContains, || self.files.get(file_path).is_some_and(|t| t.contains(needle)))
     }
     fn scan_file(&self, file_path: &str) -> Option<Option<Text>> {
         self.present(Member::ScanFile, || self.read_file(file_path))
     }
     fn get_file_lines(&self, file_path: &str) -> Option<Option<Lines>> {
+        self.traced("getFileLines", &[file_path]);
         if let (true, Some(v)) = (self.has(Member::GetFileLines), self.recorded(Member::GetFileLines, &[file_path])) {
             return Some(v.strings().map(|l| Rc::new(l.iter().map(|s| s.encode_utf16().collect()).collect())));
         }
-        self.present(Member::GetFileLines, || self.read_file(file_path).map(|t| Rc::new(split_lines(&t))))
+        self.present(Member::GetFileLines, || {
+            let text = match self.recorded(Member::ReadFile, &[file_path]) {
+                Some(v) => v.as_str().map(str::to_string),
+                None => self.files.get(file_path).cloned(),
+            };
+            text.map(|t| Rc::new(split_lines(&t.encode_utf16().collect::<Vec<u16>>())))
+        })
     }
     fn get_method_matches(&self, type_name: &str, method_name: &str, _language: &str) -> Option<Nodes> {
         let want = format!("{type_name}::{method_name}");
@@ -448,7 +545,8 @@ impl Context for DataContext {
     }
     fn get_import_mappings(&self, file_path: &str, language: &str) -> Mappings {
         self.traced("getImportMappings", &[file_path, language]);
-        Rc::new(super::import_lookup::ImportList::new(self.import_mappings.get(file_path).cloned().unwrap_or_default()))
+        // One list per file, as a context hands out its cached array (its indexes built once).
+        self.import_mappings.get(file_path).cloned().unwrap_or_else(|| Rc::new(super::import_lookup::ImportList::new(Vec::new())))
     }
     fn resolve_import(&self, _r: &Ref) -> Option<Option<Resolved>> {
         self.present(Member::ResolveImport, || None)
@@ -476,18 +574,24 @@ impl Context for DataContext {
     fn get_nearest_aliases(&self, _from_file: &str) -> Option<Option<JsonText>> {
         self.present(Member::GetNearestAliases, || None)
     }
-    fn get_php_web_root(&self, _from_file: &str) -> Option<Option<String>> {
-        self.present(Member::GetPhpWebRoot, || None)
+    fn get_php_web_root(&self, from_file: &str) -> Option<Option<String>> {
+        self.traced("getPhpWebRoot", &[from_file]);
+        self.present(Member::GetPhpWebRoot, || self.php_web_root.clone())
     }
-    fn get_go_package_dir(&self, import_path: &str, _from_file: Option<&str>) -> Option<Option<String>> {
-        self.traced("getGoPackageDir", &[import_path]);
+    fn get_go_package_dir(&self, import_path: &str, from_file: Option<&str>) -> Option<Option<String>> {
+        // As the reference writes the call: `(importPath)` from resolveImportPath, `(importPath, fromFile)` from findGoPackageMember.
+        match from_file {
+            Some(f) => self.traced("getGoPackageDir", &[import_path, f]),
+            None => self.traced("getGoPackageDir", &[import_path]),
+        }
         self.present(Member::GetGoPackageDir, || self.go_packages.get(import_path).cloned())
     }
     fn get_workspace_packages(&self) -> Option<Option<JsonText>> {
         self.present(Member::GetWorkspacePackages, || None)
     }
-    fn get_re_exports(&self, _file_path: &str, _language: &str) -> Option<Rc<Vec<ReExport>>> {
-        self.present(Member::GetReExports, || Rc::new(Vec::new()))
+    fn get_re_exports(&self, file_path: &str, language: &str) -> Option<Rc<Vec<ReExport>>> {
+        self.traced("getReExports", &[file_path, language]);
+        self.present(Member::GetReExports, || self.re_exports.get(file_path).cloned().unwrap_or_default())
     }
     fn list_directories(&self, _relative_path: &str) -> Option<Strings> {
         self.present(Member::ListDirectories, || Rc::new(Vec::new()))
@@ -542,5 +646,14 @@ impl Context for DataContext {
     }
     fn module_file_is_self(&self) -> bool {
         self.module_file_self
+    }
+    fn helper(&self, h: Helper, arg: &str) -> Option<Option<Json>> {
+        let canonical = canonical_helper_arg(arg);
+        // The helper by name (its argument is held to the reference's by the lookup itself).
+        if let Some(t) = self.trace.borrow_mut().as_mut() {
+            t.push(format!("helper:{}", h.name()));
+        }
+        let v = self.helpers.get(&format!("{}\u{1}{}\u{1}{}", h.name(), canonical, self.current_run.get()))?;
+        Some(if v.get("$undefined").is_some() { None } else { Some(v.clone()) })
     }
 }

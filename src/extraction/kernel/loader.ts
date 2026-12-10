@@ -381,6 +381,22 @@ export interface KernelModule {
   debugResolveImportMemoSize?(session: number): number[];
   /** Test support: how many views of a session hold the import resolver's memos. */
   debugResolveImportMemoViews?(session: number): number;
+  /** Check mode, before the reference's run: a journal frame opens on the session's import memos. */
+  resolveCheckBegin?(session: number): void;
+  /** Check mode, after the reference's run: the import-path memo entries it made are taken out. */
+  resolveCheckSwap?(session: number): void;
+  /** Check mode, after the kernel's run: the entries taken out come back (`keepReference`) or go. */
+  resolveCheckEnd?(session: number, keepReference: boolean): void;
+  /** Test support: `resolveViaImport`'s memos of a session, `[views holding any, entries]`. */
+  debugResolveViaMemoSize?(session: number): number[];
+  /** Test support: the keys of `resolveViaImport`'s keyed memos per view of a session, JSON `[[view, [key, …]], …]`. */
+  debugResolveViaMemoKeys?(session: number): string;
+  /** Test support: what a run that defers does to a view's memos (its import-path entries out, its `ViaMemos` dropped). */
+  debugResolveMemoRollback?(session: number, view: number): void;
+  /** Test support: `resolveViaImport` on a context given as data, one reference after another; the answers as JSON. */
+  debugResolveViaImportOnData?(context: string, refs: string): string;
+  /** Test support: the milliseconds `resolveViaImport` takes on a context given as data, `[ms, resolved]`. */
+  debugResolveViaImportTime?(context: string, refs: string): number[];
   /** Test support: what a ported caller reaches for `context.resolveModuleFile`, as JSON. */
   debugResolveModuleFileViaPort?(
     session: number,

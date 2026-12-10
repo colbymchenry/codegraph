@@ -918,11 +918,29 @@ pub fn resolve_run(
         return Ok(resolve::outcome::encode(&resolve::outcome::Outcome::Defer("the session holds no such hand-over".into()), &[]).into());
     };
     let ctx = resolve::js_context::JsContext::new(&env, &host, session, keeps, view, text_view, presence as u64, current.clone());
-    let outcome = resolve::guarded_run(id, &current, &ctx).map_err(Error::from_reason)?;
-    let outcome = match ctx.deferred() {
-        Some(why) => resolve::outcome::Outcome::Defer(why),
-        None => outcome,
+    // The import memos' journal (import_path.rs `Journal`): a run that defers
+    // or fails stores nothing (the reference, asked next, reads and notes for itself).
+    if keeps {
+        resolve::js_context::memo_mark(session);
+    }
+    let outcome = resolve::guarded_run(id, &current, &ctx);
+    let outcome = match (outcome, ctx.deferred()) {
+        (Err(e), _) => {
+            if keeps {
+                resolve::js_context::memo_rollback(session, view);
+            }
+            return Err(Error::from_reason(e));
+        }
+        (Ok(_), Some(why)) => resolve::outcome::Outcome::Defer(why),
+        (Ok(o), None) => o,
     };
+    if keeps {
+        if matches!(outcome, resolve::outcome::Outcome::Defer(_)) {
+            resolve::js_context::memo_rollback(session, view);
+        } else {
+            resolve::js_context::memo_commit(session);
+        }
+    }
     let mut record = resolve::outcome::encode(&outcome, &[]);
     // The effects a port returned (a ported caller of resolveImportPath's
     // `noteModuleConfigFile`), after the writes, only when there are some: a
@@ -967,11 +985,27 @@ pub fn resolve_run_strings(
     }
     let current = std::rc::Rc::new(resolve::outcome::Ref::new("", "", "calls", 1.0, 0.0, "", "unknown"));
     let ctx = resolve::js_context::JsContext::new(&env, &host, session, keeps, view, text_view, presence as u64, current);
-    let outcome = resolve::guarded_run_strings(id, &a, &b, &c, &ctx).map_err(Error::from_reason)?;
-    let outcome = match ctx.deferred() {
-        Some(why) => resolve::StringOutcome::Defer(why),
-        None => outcome,
+    if keeps {
+        resolve::js_context::memo_mark(session);
+    }
+    let outcome = resolve::guarded_run_strings(id, &a, &b, &c, &ctx);
+    let outcome = match (outcome, ctx.deferred()) {
+        (Err(e), _) => {
+            if keeps {
+                resolve::js_context::memo_rollback(session, view);
+            }
+            return Err(Error::from_reason(e));
+        }
+        (Ok(_), Some(why)) => resolve::StringOutcome::Defer(why),
+        (Ok(o), None) => o,
     };
+    if keeps {
+        if matches!(outcome, resolve::StringOutcome::Defer(_)) {
+            resolve::js_context::memo_rollback(session, view);
+        } else {
+            resolve::js_context::memo_commit(session);
+        }
+    }
     let effects = ctx.effects.borrow();
     Ok(resolve::encode_strings(&outcome, &effects).into())
 }
@@ -988,6 +1022,55 @@ pub fn resolve_drop_import_memos(session: u32, view: u32) {
 #[napi]
 pub fn resolve_drop_import_memos_except(session: u32, keep_view: u32) {
     resolve::js_context::drop_import_memos_except(session, keep_view);
+}
+
+/// Check mode, before the reference's run of a routed function: a journal
+/// frame opens on the session's import memos (import_path.rs `Journal`).
+#[napi]
+pub fn resolve_check_begin(session: u32) {
+    resolve::js_context::memo_mark(session);
+}
+
+/// Check mode, after the reference's run: the `importPathMemos` entries it
+/// made are taken out, so the kernel's run sees the memo as it was before.
+#[napi]
+pub fn resolve_check_swap(session: u32) {
+    resolve::js_context::check_swap(session);
+}
+
+/// Check mode, after the kernel's run: the entries taken out come back where
+/// the kernel made none when it deferred or failed (`keep_reference`), else go.
+#[napi]
+pub fn resolve_check_end(session: u32, keep_reference: bool) {
+    resolve::js_context::check_end(session, keep_reference);
+}
+
+/// Test support: `resolveViaImport`'s memos of a session, `[views holding any, entries]`.
+#[napi]
+pub fn debug_resolve_via_memo_size(session: u32) -> Vec<f64> {
+    let (v, e) = resolve::js_context::via_memo_size(session);
+    vec![v as f64, e as f64]
+}
+
+/// Test support: the keys of `resolveViaImport`'s keyed memos per view of a
+/// session, as JSON `[[view, [key, …]], …]` (a key's NUL as `\u0000`).
+#[napi]
+pub fn debug_resolve_via_memo_keys(session: u32) -> String {
+    use resolve::json::Json;
+    Json::Arr(
+        resolve::js_context::via_memo_keys(session)
+            .into_iter()
+            .map(|(v, keys)| Json::Arr(vec![Json::Num(v as f64), Json::Arr(keys.into_iter().map(Json::Str).collect())]))
+            .collect(),
+    )
+    .to_text()
+}
+
+/// Test support: what a run that defers or fails does to a view's memos
+/// (`memo_rollback`: its frame's import-path entries out, its `ViaMemos` dropped).
+#[napi]
+pub fn debug_resolve_memo_rollback(session: u32, view: u32) {
+    resolve::js_context::memo_rollback(session, view);
 }
 
 /// Test support: a session's import memos, `[views, keys, bytes]`.
@@ -1083,6 +1166,71 @@ pub fn debug_resolve_import_path_on_data(context: String, calls: String) -> Resu
             out.push(format!("{{\"answer\":{answer},\"effects\":[{}]{trace}}}", effects.join(",")));
         }
         Ok(format!("[{}]", out.join(",")))
+    };
+    panic_guard::catch(run).map_err(Error::from_reason)
+}
+
+/// Test support: `resolveViaImport` on a context given as data
+/// (`resolve::data_context`), one reference after another on the same context
+/// (its memos kept between them). `refs`: a JSON list of references; the
+/// answers a JSON list of `{"answer": null | {"targetNodeId", "confidence",
+/// "resolvedBy"} | {"defer": why}, "effects": [path…], "trace": […]}` (the trace
+/// with `"trace": true` in the context: every member and helper asked, in order).
+#[napi]
+pub fn debug_resolve_via_import_on_data(context: String, refs: String) -> Result<String> {
+    let run = || -> std::result::Result<String, String> {
+        let ctx = resolve::data_context::DataContext::from_json(&resolve::json::parse(&context)?)?;
+        let refs = resolve::json::parse(&refs)?;
+        let refs = refs.as_arr().ok_or("references that are not a list")?;
+        let id = resolve::RESOLVE.iter().position(|n| *n == "resolveViaImport").unwrap() as u32;
+        let q = |s: &str| String::from_utf16_lossy(&jsstring::json_stringify(&s.encode_utf16().collect::<Vec<u16>>()));
+        let mut out = Vec::with_capacity(refs.len());
+        for (i, r) in refs.iter().enumerate() {
+            let r = resolve::data_context::ref_from_json(r)?;
+            ctx.current_run.set(i);
+            ctx.effects.borrow_mut().clear();
+            if let Some(t) = ctx.trace.borrow_mut().as_mut() {
+                t.clear();
+            }
+            let answer = match resolve::guarded_run(id, &r, &ctx)? {
+                resolve::outcome::Outcome::Stop => "null".to_string(),
+                resolve::outcome::Outcome::Resolved(res) => {
+                    format!("{{\"targetNodeId\":{},\"confidence\":{},\"resolvedBy\":{}}}", q(&res.target_node_id), jsstring::number_to_string(res.confidence), q(res.resolved_by))
+                }
+                resolve::outcome::Outcome::Defer(why) => format!("{{\"defer\":{}}}", q(&why)),
+                other => format!("{{\"defer\":{}}}", q(&format!("an unexpected outcome {other:?}"))),
+            };
+            let effects: Vec<String> = ctx.effects.borrow().iter().map(|(_, a)| q(a)).collect();
+            let trace = match ctx.trace.borrow().as_ref() {
+                Some(t) => format!(",\"trace\":[{}]", t.iter().map(|x| q(x)).collect::<Vec<_>>().join(",")),
+                None => String::new(),
+            };
+            out.push(format!("{{\"answer\":{answer},\"effects\":[{}]{trace}}}", effects.join(",")));
+        }
+        Ok(format!("[{}]", out.join(",")))
+    };
+    panic_guard::catch(run).map_err(Error::from_reason)
+}
+
+/// Test support: the milliseconds `resolveViaImport` takes on a context given
+/// as data for every reference in order (`refs` as for
+/// `debugResolveViaImportOnData`), the context read and the references parsed
+/// before the clock starts: `[ms, answers that resolved]`.
+#[napi]
+pub fn debug_resolve_via_import_time(context: String, refs: String) -> Result<Vec<f64>> {
+    let run = || -> std::result::Result<Vec<f64>, String> {
+        let ctx = resolve::data_context::DataContext::from_json(&resolve::json::parse(&context)?)?;
+        let refs = resolve::json::parse(&refs)?;
+        let refs: Vec<resolve::outcome::Ref> = refs.as_arr().ok_or("references that are not a list")?.iter().map(resolve::data_context::ref_from_json).collect::<std::result::Result<_, _>>()?;
+        let id = resolve::RESOLVE.iter().position(|n| *n == "resolveViaImport").unwrap() as u32;
+        let t0 = std::time::Instant::now();
+        let mut found = 0.0;
+        for r in &refs {
+            if let resolve::outcome::Outcome::Resolved(_) = resolve::guarded_run(id, r, &ctx)? {
+                found += 1.0;
+            }
+        }
+        Ok(vec![t0.elapsed().as_secs_f64() * 1000.0, found])
     };
     panic_guard::catch(run).map_err(Error::from_reason)
 }

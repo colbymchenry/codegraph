@@ -440,6 +440,44 @@ export function registerHostHelper(name: string, helper: HostHelper): void {
 registerHostHelper('processCwd', () => process.cwd());
 registerHostHelper('driveCwd', (device) => process.env[`=${device}`]);
 
+/** Host helper calls made on this thread, by helper (the interim price of a port that calls unported functions). */
+const helperCounts = new Map<string, number>();
+
+/** The host helper calls of this thread since the last reset, by name. */
+export function kernelHelperCounts(): Record<string, number> {
+  return Object.fromEntries(helperCounts);
+}
+
+/**
+ * The node a host helper's argument names (`{"$node":[handle,index],"id":…}`,
+ * via_import.rs `node_arg`): the very object the route encoded, so a helper
+ * reads the node the reference would hand it. A handle whose array is gone,
+ * or an id that is not the node's, throws (the run defers).
+ */
+export function nodeOfHelperArg(v: unknown): Node {
+  const o = v as { $node?: [number, number]; id?: string } | null;
+  if (!o || !Array.isArray(o.$node)) throw new Error('a helper argument that names no node');
+  const node = handles.get(o.$node[0])?.deref()?.[o.$node[1]];
+  if (node && node.id === o.id) return node;
+  // The array the node was read from is gone (a list the context made for one
+  // call, `getExportedNodesInFile`'s filter or `getNodesInFileNamed`'s copy,
+  // which the kernel keeps decoded for the epoch). The reference's own call
+  // hands on an element of such a fresh list too, so no helper can rest on
+  // the object's identity across calls: the context's row for the id is the
+  // same node.
+  const byId = typeof o.id === 'string' ? frame?.context.getNodeById?.(o.id) : undefined;
+  if (!byId) throw new Error('a node the route no longer holds');
+  helperCounts.set('(node read again by id)', (helperCounts.get('(node read again by id)') ?? 0) + 1);
+  return byId;
+}
+
+/** A helper's ResolvedRef for the run's reference, without `original` (null as null). */
+export function helperResolved(r: ResolvedRef | null, ref: UnresolvedRef): string | null {
+  if (r === null) return null;
+  if (r.original !== ref) throw new Error('a helper answered for another reference');
+  return resolvedJson(r);
+}
+
 interface Frame {
   context: ResolutionContext;
   ref: UnresolvedRef;
@@ -582,6 +620,7 @@ function host(code: number, a: string | null, b: string | null, c: string | null
       const name = kernelResolveHelperNames()[code - RESOLVE_HELPER_BASE];
       const helper = name === undefined ? undefined : hostHelpers.get(name);
       if (!helper) throw new Error(`no host function ${code}`);
+      helperCounts.set(name!, (helperCounts.get(name!) ?? 0) + 1);
       return helper(a, f.ref, f.context);
     }
   }
@@ -842,6 +881,8 @@ export function kernelRouteCounts(): Record<string, RouteCounts> {
 
 export function resetKernelRouteCounts(): void {
   for (const c of counts.values()) Object.assign(c, zero());
+  helperCounts.clear();
+  deferrals.clear();
 }
 
 /**
@@ -855,7 +896,7 @@ export function flushKernelRouteCounts(): void {
   const now = kernelRouteCounts();
   if (!file || Object.keys(now).length === 0) return;
   try {
-    fs.appendFileSync(file, JSON.stringify({ pid: process.pid, thread: threadId, main: isMainThread, counts: now }) + '\n');
+    fs.appendFileSync(file, JSON.stringify({ pid: process.pid, thread: threadId, main: isMainThread, counts: now, helpers: kernelHelperCounts(), defers: kernelDeferralReasons() }) + '\n');
   } catch {
     // A count that cannot be written is not a reason to fail an index.
   }
@@ -1031,9 +1072,23 @@ function route<R>(
       }
     } else {
       c.deferred++;
+      noteDeferral(name, got.reason);
     }
     return tally(c, call(ref, context));
   };
+}
+
+/** Why calls deferred on this thread, by function and reason (the stats line's `defers`). */
+const deferrals = new Map<string, Map<string, number>>();
+function noteDeferral(name: string, reason: string): void {
+  let m = deferrals.get(name);
+  if (!m) deferrals.set(name, (m = new Map()));
+  if (m.size < 64 || m.has(reason)) m.set(reason, (m.get(reason) ?? 0) + 1);
+}
+
+/** The reasons calls deferred on this thread since the last reset, by function. */
+export function kernelDeferralReasons(): Record<string, Record<string, number>> {
+  return Object.fromEntries([...deferrals].map(([k, v]) => [k, Object.fromEntries(v)]));
 }
 
 /**
@@ -1056,20 +1111,48 @@ function checked<R>(
 ): R {
   const before = snapshot(ref);
   const noted: string[] = [];
-  const want = recordingEffects(context, noted, () => reference(ref, context));
+  // The import memos the reference's run fills through the routed string form
+  // (`resolveImportPath` in check mode runs the kernel too) are the kernel's:
+  // a journal frame takes the reference's entries out before the kernel runs,
+  // so the kernel's run meets the memo as the reference's run met it and
+  // notes what it reads (a hit notes nothing), and puts them back if the
+  // kernel defers. While the kernel runs, routed calls made through its
+  // callbacks answer as when the route is on: each was checked in the
+  // reference's run, and checking it again would compare a memo already filled.
+  const session = context ? sessionOfContext.get(context) : undefined;
+  const journal = !!session && session.keeps && !session.ended && typeof kernel.resolveCheckBegin === 'function';
+  if (journal && session!.id === 0) session!.id = newId(kernel);
+  if (journal) kernel.resolveCheckBegin!(session!.id);
+  let want: R;
+  try {
+    want = recordingEffects(context, noted, () => reference(ref, context));
+  } catch (error) {
+    // The reference's entries stay (the frame closes as if the kernel deferred).
+    if (journal) {
+      kernel.resolveCheckSwap!(session!.id);
+      kernel.resolveCheckEnd!(session!.id, true);
+    }
+    throw error;
+  }
+  if (journal) kernel.resolveCheckSwap!(session!.id);
   const after = snapshot(ref);
   restore(ref, before);
-  let got: KernelAnswer;
+  let got: KernelAnswer = { kind: 'failed', error: new Error('the kernel did not run') };
   // What the kernel's run noted through the host (a member answered by the
   // reference's code), beside the effects its record returns.
   const notedByHost: string[] = [];
+  const savedMode = scopedMode;
+  scopedMode = 'on';
   try {
     got = recordingEffects(context, notedByHost, () => runKernel(kernel, id, ref, context));
   } finally {
+    scopedMode = savedMode;
     restore(ref, after);
+    if (journal) kernel.resolveCheckEnd!(session!.id, got.kind !== 'answer');
   }
   if (got.kind === 'defer') {
     c.deferred++;
+    noteDeferral(name, got.reason);
     return want;
   }
   if (got.kind === 'failed') {
