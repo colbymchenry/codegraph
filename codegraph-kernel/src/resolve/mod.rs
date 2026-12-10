@@ -30,6 +30,14 @@ pub mod probe;
 pub mod shopify_themes;
 pub mod strip;
 
+// The lookup leaves (nodes-around.ts, synth-utils.ts, import-lookup.ts,
+// object-members.ts, js-builtins.ts): what almost every function asks of a file.
+pub mod import_lookup;
+pub mod js_builtins;
+pub mod nodes_around;
+pub mod object_members;
+pub mod synth_utils;
+
 use context::Context;
 use outcome::{Outcome, Ref};
 
@@ -116,6 +124,33 @@ pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
         }
         _ => Err(format!("no step {name}")),
     }
+}
+
+/// Test support: one step of a ported module on data that is not a text
+/// (`debugResolveLookup`): a packed node list, import mappings as JSON, or a
+/// text as UTF-16 units with its own framing. Each module answers its own
+/// steps (`debug_step` in it, `None` for a name not its own); one line per module.
+pub fn debug_step_on(name: &str, data: &[u8], arg: &str) -> Result<String, String> {
+    if let Some(r) = nodes_around::debug_step(name, data, arg) {
+        return r;
+    }
+    if let Some(r) = synth_utils::debug_step(name, data, arg) {
+        return r;
+    }
+    if let Some(r) = import_lookup::debug_step(name, data, arg) {
+        return r;
+    }
+    if let Some(r) = object_members::debug_step(name, data, arg) {
+        return r;
+    }
+    if let Some(r) = js_builtins::debug_step(name, data, arg) {
+        return r;
+    }
+    if name == "indexBytes" {
+        // The bytes of the indexes alive on the calling thread.
+        return Ok(js_context::index_bytes().to_string());
+    }
+    Err(format!("no step {name}"))
 }
 
 #[cfg(test)]
@@ -256,7 +291,7 @@ mod tests {
             fn get_node_by_id(&self, _i: &str) -> Option<Option<std::rc::Rc<super::node::Node>>> {
                 unreachable!()
             }
-            fn get_import_mappings(&self, _f: &str, _l: &str) -> std::rc::Rc<Vec<super::context::ImportMapping>> {
+            fn get_import_mappings(&self, _f: &str, _l: &str) -> super::context::Mappings {
                 unreachable!()
             }
             fn resolve_import(&self, _r: &Ref) -> Option<Option<super::outcome::Resolved>> {

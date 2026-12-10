@@ -151,7 +151,76 @@ impl Node {
     }
 }
 
-pub type Nodes = Rc<Vec<Rc<Node>>>;
+/// A list of nodes as the context hands it out (`Node[]`), with the indexes
+/// the lookups of `nodes_around.rs` and `synth_utils.rs` build on it the first
+/// time each is asked. The reference keeps those in `WeakMap`s keyed by the
+/// array's identity; here they live inside the list's own value and go with
+/// it: a list is never changed once made (the reference writes to no list a
+/// context handed out: docs/design/kernel-resolution.md), so its indexes never
+/// go stale, and two lists never share one.
+pub struct NodeList {
+    nodes: Vec<Rc<Node>>,
+    /// Made the first time a lookup is asked of the list: most lists (a name's
+    /// nodes, a node's supertypes) are never asked one, and keep a word for it.
+    indexes: std::cell::OnceCell<Box<super::nodes_around::NodeIndexes>>,
+}
+
+impl NodeList {
+    pub fn new(nodes: Vec<Rc<Node>>) -> NodeList {
+        NodeList { nodes, indexes: std::cell::OnceCell::new() }
+    }
+
+    /// The list's indexes (made empty on first use).
+    pub(crate) fn ix(&self) -> &super::nodes_around::NodeIndexes {
+        self.indexes.get_or_init(Default::default)
+    }
+
+    /// The bytes the list's indexes hold now (counted against the thread's budget while it lives).
+    pub fn index_bytes(&self) -> usize {
+        self.indexes.get().map_or(0, |ix| ix.bytes.get())
+    }
+}
+
+impl std::ops::Deref for NodeList {
+    type Target = [Rc<Node>];
+    fn deref(&self) -> &[Rc<Node>] {
+        &self.nodes
+    }
+}
+
+impl From<Vec<Rc<Node>>> for NodeList {
+    fn from(nodes: Vec<Rc<Node>>) -> NodeList {
+        NodeList::new(nodes)
+    }
+}
+
+impl FromIterator<Rc<Node>> for NodeList {
+    fn from_iter<I: IntoIterator<Item = Rc<Node>>>(it: I) -> NodeList {
+        NodeList::new(it.into_iter().collect())
+    }
+}
+
+impl PartialEq for NodeList {
+    fn eq(&self, other: &NodeList) -> bool {
+        self.nodes == other.nodes
+    }
+}
+
+impl std::fmt::Debug for NodeList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.nodes.iter()).finish()
+    }
+}
+
+impl Drop for NodeList {
+    fn drop(&mut self) {
+        if let Some(ix) = self.indexes.get() {
+            super::js_context::index_freed(ix.bytes.get());
+        }
+    }
+}
+
+pub type Nodes = Rc<NodeList>;
 
 /// The kind's `&'static str` in NODE_KINDS.
 pub fn static_kind(kind: &str) -> Option<&'static str> {

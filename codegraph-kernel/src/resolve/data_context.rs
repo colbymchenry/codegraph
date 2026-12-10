@@ -233,9 +233,9 @@ impl Context for DataContext {
     }
     fn read_file(&self, file_path: &str) -> Option<Text> {
         if let Some(v) = self.recorded(Member::ReadFile, &[file_path]) {
-            return v.as_str().map(|t| Rc::new(t.encode_utf16().collect()));
+            return v.as_str().map(|t| Rc::new(super::synth_utils::SourceText::from_str(t)));
         }
-        self.files.get(file_path).map(|t| Rc::new(t.encode_utf16().collect()))
+        self.files.get(file_path).map(|t| Rc::new(super::synth_utils::SourceText::from_str(t)))
     }
     fn note_module_config_file(&self, _file_path: &str) -> Option<()> {
         self.present(Member::NoteModuleConfigFile, || ())
@@ -312,8 +312,8 @@ impl Context for DataContext {
         }
         self.present(Member::GetNodeById, || self.nodes.iter().find(|n| n.id == id).cloned())
     }
-    fn get_import_mappings(&self, _file_path: &str, _language: &str) -> Rc<Vec<ImportMapping>> {
-        Rc::new(Vec::new())
+    fn get_import_mappings(&self, _file_path: &str, _language: &str) -> Mappings {
+        Rc::new(super::import_lookup::ImportList::new(Vec::new()))
     }
     fn resolve_import(&self, _r: &Ref) -> Option<Option<Resolved>> {
         self.present(Member::ResolveImport, || None)

@@ -351,6 +351,8 @@ export interface KernelModule {
   ): string;
   /** Test support: one helper of a ported function alone, as JSON. */
   debugResolveStep?(name: string, text: string, arg: string): string;
+  /** Test support: one step of a ported module on a packed node list, import mappings (JSON) or a text (UTF-16), the answers as text. */
+  debugResolveLookup?(name: string, data: Buffer, arg: string): string;
 }
 
 const debugEnabled = () => process.env.CODEGRAPH_KERNEL_DEBUG === '1';
