@@ -1808,6 +1808,12 @@ async function interfaceOverrideEdges(queries: QueryBuilder, ctx: ResolutionCont
           // `static s()` of `class A extends B` are unrelated, and a call to
           // one never runs the other.
           if (STATIC_SPLIT_LANGS.has(m.language) && (bm.isStatic === true) !== (m.isStatic === true)) continue;
+          // PHP constructors and static methods never dispatch through a
+          // parent: `parent::__construct()` and `parent::create()` resolve
+          // statically, so bridging them links every subclass to every
+          // other and a change to one constructor looks like it affects
+          // them all (#3491 follow-up).
+          if (m.language === 'php' && (m.name === '__construct' || m.isStatic === true || bm.isStatic === true)) continue;
           const key = `${bm.id}>${m.id}`;
           if (seen.has(key)) continue;
           seen.add(key);

@@ -38,6 +38,8 @@ describe('PHP interface dispatch (#3491)', () => {
   const FILE_ORPHAN = 'src/OrphanInterface.php';
   const FILE_BASE = 'src/BaseNotifier.php';
   const FILE_CHILD = 'src/ChildNotifier.php';
+  const FILE_PLUGIN = 'src/Plugins.php';
+  const FILE_CTRL = 'src/Controllers.php';
 
   /** The issue's fixture, plus a second implementation, a same-name outsider,
    *  an implementation-less interface, and an abstract-base `extends` pair. */
@@ -47,7 +49,8 @@ describe('PHP interface dispatch (#3491)', () => {
     name: string,
     qualifiedName: string,
     filePath: string,
-    startLine: number
+    startLine: number,
+    isStatic = false
   ): Node => ({
     id,
     kind,
@@ -60,6 +63,7 @@ describe('PHP interface dispatch (#3491)', () => {
     startColumn: 0,
     endColumn: 1,
     updatedAt: 0,
+    ...(isStatic ? { isStatic: true } : {}),
   });
 
   const nodes: Node[] = [
@@ -79,6 +83,21 @@ describe('PHP interface dispatch (#3491)', () => {
     node('method:BaseNotifier::send', 'method', 'send', 'BaseNotifier::send', FILE_BASE, 4),
     node('class:ChildNotifier', 'class', 'ChildNotifier', 'ChildNotifier', FILE_CHILD, 3),
     node('method:ChildNotifier::send', 'method', 'send', 'ChildNotifier::send', FILE_CHILD, 4),
+    // Constructors and statics through an abstract parent (#3491 follow-up):
+    // `parent::__construct()` / `parent::create()` resolve statically, so
+    // bridging them would link every subclass to every other.
+    node('class:PluginBase', 'class', 'PluginBase', 'PluginBase', FILE_PLUGIN, 2),
+    node('method:PluginBase::__construct', 'method', '__construct', 'PluginBase::__construct', FILE_PLUGIN, 3),
+    node('class:AlphaPlugin', 'class', 'AlphaPlugin', 'AlphaPlugin', FILE_PLUGIN, 5),
+    node('method:AlphaPlugin::__construct', 'method', '__construct', 'AlphaPlugin::__construct', FILE_PLUGIN, 6),
+    node('class:BetaPlugin', 'class', 'BetaPlugin', 'BetaPlugin', FILE_PLUGIN, 8),
+    node('method:BetaPlugin::__construct', 'method', '__construct', 'BetaPlugin::__construct', FILE_PLUGIN, 9),
+    node('class:ControllerBase', 'class', 'ControllerBase', 'ControllerBase', FILE_CTRL, 2),
+    node('method:ControllerBase::create', 'method', 'create', 'ControllerBase::create', FILE_CTRL, 3, true),
+    node('class:AlphaController', 'class', 'AlphaController', 'AlphaController', FILE_CTRL, 5),
+    node('method:AlphaController::create', 'method', 'create', 'AlphaController::create', FILE_CTRL, 6, true),
+    node('class:BetaController', 'class', 'BetaController', 'BetaController', FILE_CTRL, 8),
+    node('method:BetaController::create', 'method', 'create', 'BetaController::create', FILE_CTRL, 9, true),
   ];
 
   const contains = (source: string, target: string): Edge => ({ source, target, kind: 'contains', provenance: 'tree-sitter' });
@@ -96,9 +115,19 @@ describe('PHP interface dispatch (#3491)', () => {
     contains('interface:OrphanInterface', 'method:OrphanInterface::ping'),
     contains('class:BaseNotifier', 'method:BaseNotifier::send'),
     contains('class:ChildNotifier', 'method:ChildNotifier::send'),
+    contains('class:PluginBase', 'method:PluginBase::__construct'),
+    contains('class:AlphaPlugin', 'method:AlphaPlugin::__construct'),
+    contains('class:BetaPlugin', 'method:BetaPlugin::__construct'),
+    contains('class:ControllerBase', 'method:ControllerBase::create'),
+    contains('class:AlphaController', 'method:AlphaController::create'),
+    contains('class:BetaController', 'method:BetaController::create'),
     { source: 'class:EmailNotifier', target: 'interface:NotifierInterface', kind: 'implements', line: 3, provenance: 'tree-sitter' },
     { source: 'class:SmsNotifier', target: 'interface:NotifierInterface', kind: 'implements', line: 3, provenance: 'tree-sitter' },
     { source: 'class:ChildNotifier', target: 'class:BaseNotifier', kind: 'extends', line: 3, provenance: 'tree-sitter' },
+    { source: 'class:AlphaPlugin', target: 'class:PluginBase', kind: 'extends', line: 5, provenance: 'tree-sitter' },
+    { source: 'class:BetaPlugin', target: 'class:PluginBase', kind: 'extends', line: 8, provenance: 'tree-sitter' },
+    { source: 'class:AlphaController', target: 'class:ControllerBase', kind: 'extends', line: 5, provenance: 'tree-sitter' },
+    { source: 'class:BetaController', target: 'class:ControllerBase', kind: 'extends', line: 8, provenance: 'tree-sitter' },
     // `$this->notifier->send('hi')` in `Thing::run`, resolved to the interface.
     { source: 'method:Thing::run', target: 'method:NotifierInterface::send', kind: 'calls', line: 7, provenance: 'tree-sitter' },
   ];
@@ -146,7 +175,7 @@ describe('PHP interface dispatch (#3491)', () => {
       },
     };
     const ctx = {
-      getAllFiles: () => [FILE_IFACE, FILE_EMAIL, FILE_SMS, FILE_THING, FILE_UNRELATED, FILE_ORPHAN, FILE_BASE, FILE_CHILD],
+      getAllFiles: () => [FILE_IFACE, FILE_EMAIL, FILE_SMS, FILE_THING, FILE_UNRELATED, FILE_ORPHAN, FILE_BASE, FILE_CHILD, FILE_PLUGIN, FILE_CTRL],
       readFile: () => null,
       getNodesInFile: (filePath: string) => nodes.filter((n) => n.filePath === filePath),
       getNodeById: (id: string) => byId.get(id) ?? null,
@@ -191,6 +220,32 @@ describe('PHP interface dispatch (#3491)', () => {
     // An abstract base reached through `extends` bridges the same way.
     expect(to('method:ChildNotifier::send')).toHaveLength(1);
     expect(to('method:ChildNotifier::send')[0]!.source).toBe('method:BaseNotifier::send');
+  });
+
+  it('does not bridge PHP constructors or static methods through a parent', async () => {
+    // `parent::__construct()` and `parent::create()` resolve statically, so
+    // a call through the parent never runs another subclass's method — but
+    // the pass used to link the parent's method to every subclass's, so a
+    // change to one constructor looked like it affected them all (#3491
+    // follow-up, reported by @inth3shadows).
+    const { queries, ctx } = fakeGraph();
+    const edges = await ifacePass().run(queries, ctx, async () => {});
+
+    for (const target of [
+      'method:PluginBase::__construct',
+      'method:AlphaPlugin::__construct',
+      'method:BetaPlugin::__construct',
+      'method:ControllerBase::create',
+      'method:AlphaController::create',
+      'method:BetaController::create',
+    ]) {
+      expect(edges.filter((e) => e.target === target)).toHaveLength(0);
+      expect(edges.filter((e) => e.source === target)).toHaveLength(0);
+    }
+
+    // The pass still bridges the real dispatch case in the same run.
+    expect(edges.filter((e) => e.target === 'method:EmailNotifier::send')).toHaveLength(1);
+    expect(edges.filter((e) => e.target === 'method:ChildNotifier::send')).toHaveLength(1);
   });
 
   it('creates no edge for a same-name method with no implements edge', async () => {
