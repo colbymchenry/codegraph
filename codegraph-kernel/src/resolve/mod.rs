@@ -49,6 +49,10 @@ pub mod python_modules;
 // extractReExports): leaves a later port reaches through the context.
 pub mod import_mappings;
 
+// Rust scopes (rust-scopes.ts, RES-7): a Rust file read into its scopes and bindings, the leaf
+// the name matcher's Rust rules read; a later port calls it from Rust.
+pub mod rust_scopes;
+
 use context::Context;
 use outcome::{Outcome, Ref};
 
@@ -231,6 +235,10 @@ pub fn debug_step_on(name: &str, data: &[u8], arg: &str) -> Result<String, Strin
         return r;
     }
     if let Some(r) = import_mappings::debug_step(name, data, arg) {
+        return r;
+    }
+    // Rust scopes (RES-7).
+    if let Some(r) = rust_scopes::debug_step(name, data, arg) {
         return r;
     }
     if name == "indexBytes" {
