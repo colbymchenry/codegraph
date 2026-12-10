@@ -681,3 +681,52 @@ itself, and it was not available. What was measured without that condition: the 
 `many_matches_on_a_large_non_ascii_text` finds about 267,000 matches of `\w+` in a text of 4 MB
 (as UTF-8) with non-ASCII characters on every line, within the unit-test run. Offsets convert through a table, never by a scan from the
 start.
+
+## Node's path (`jspath.rs`)
+
+`src/resolution/` calls these functions of Node's `path` module (a census of `path.x` and
+`path.posix.x` in every file that imports it): `join`, `resolve`, `relative`, `dirname`, `basename`
+(with and without a suffix), `normalize`, `isAbsolute` and `sep`, bare and under `path.posix`.
+`codegraph-kernel/src/jspath.rs` holds both flavours of each, written from Node v22.22.0's
+`lib/path.js` statement for statement, on UTF-16 code units (`normalizeString`,
+`isWindowsReservedName` and the root matching of `resolve`, `normalize` and `dirname` included).
+Node v24.22.1's text of the same functions (the bundled runtime; read from the official image) differs
+only in spelling: `posix.resolve` and `posix.normalize` test `path[0] === '/'` where 22 compares
+char codes, on a string they have already found non-empty. Its `win32` functions are the same text.
+
+**The two flavours.** `jspath::posix::x` is `path.posix.x` and `jspath::win32::x` is `path.win32.x`,
+the same on every platform. A bare `path.x` in the reference is the platform's flavour:
+`jspath::bare::x`, which runs `win32` when `PathEnv::is_windows` and `posix` otherwise. In the kernel
+`is_windows` is `cfg!(windows)` (the kernel is built for the platform Node runs on); a test sets it to
+run the other platform's branches. A port calls the module its reference line names, so a review
+reads `bare::join` against `path.join` and `posix::join` against `path.posix.join`.
+
+**What they read of the process.** `resolve` (and `relative`, through it) reads `process.cwd()` for a
+relative argument, and `win32.resolve` reads `process.env['=X:']` for a drive with no root (on
+Windows a name is matched in any case). `isWindows` is read by `win32.resolve` (its fast path for
+the working directory turns `/` to `\` elsewhere) and by `posix.resolve` (its working directory on
+Windows drops the drive). These cross as host values (`PathEnv::cwd`, `PathEnv::drive_cwd`; the
+route's helpers `processCwd` and `driveCwd`), asked only by a call that needs them; a working
+directory with a lone surrogate is held as units.
+
+**Unicode.** `win32.relative` lower-cases both paths, `win32.resolve` two devices, and
+`win32.normalize` and `win32.join` upper-case the part before a colon (`isWindowsReservedName`).
+Outside ASCII these read the running Node's case tables (`jsstring`); with no tables for its version
+the function answers `None` (not exact) and the caller defers. `posix` reads no Unicode data.
+
+**Proven** (`scripts/jspath-proof.mjs`, Node 22.22.0 on macOS, the kernel told the process's own
+working directory, platform and drive directories): every function of both flavours against
+Node's, on every argument list over the alphabet `/`, `\`, `.`, `..`, `a`, `C:`, `c:`, `\\`, `//`,
+`?`, the empty string, a space, `é`, a lone surrogate, `İ` (whose lower case is two units, which
+sends `win32.relative` down its other branch) and `CON:` (a reserved name): a unary function every
+string of up to five pieces (1,118,481), `join` and `resolve` every list of up to five arguments of
+one piece (1,118,481), `relative` and `basename` with a suffix every pair of strings of up to three
+pieces (19,088,161); then a million random calls a function (0 to 4 arguments of 0 to 8 pieces, among
+them U+2028, NUL, a lone trail surrogate, an astral character, `ß`, `ﬁ`, `LPT1`, `COM¹`). Again
+under a working directory whose name holds a space and `é` (size 4, 200,000 random calls). No
+difference. The test file runs the enumeration at size 3 and 20,000 random calls a function.
+
+What a Mac or Linux run cannot show: `process.env['=C:']` (such a name cannot be set there) and
+`isWindows` true. The test file holds the port's Windows-only branches to written answers read off
+Node's code (a drive's own directory matched in any case; the fast path), and the orchestrator's
+Windows run holds them to Node.

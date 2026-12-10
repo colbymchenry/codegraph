@@ -700,3 +700,307 @@ not meet). `enclosingFn`'s build is the block index's plus one memo entry.
   pipeline's port removes most of it. `matchJsSuperCall`'s gate lets every TS/JS call by an
   identifier cross (its first refusal is the line at the call, which only the context knows): on
   nest 49,924 crossings for 43 answers that were not `undefined`.
+
+## The string form of the route, and `resolveImportPath`
+
+`resolveImportPath(importPath, fromFile, language, context)` (import-resolver.ts) turns what an
+import statement names into the project file it means. Its arguments are strings, not a reference,
+so it is routed by a second form of the route, and its port answers every import-bound resolution
+that reaches it: fifteen files call it, and the context member `resolveModuleFile` is it.
+
+### `routedStrings`
+
+```ts
+export const resolveImportPath = routedStrings('resolveImportPath', gate, resolveImportPathReference);
+```
+
+`routedStrings(name, gate, reference)` wraps a function of up to three strings and a context that
+answers a string or null; it is registered in `RESOLVE` like any port (`STRING_FORM` in
+`resolve/mod.rs` says which entries take strings), and runs through `resolveRunStrings` (lib.rs),
+which takes the strings where `resolveRun` takes a hand-over. A call:
+
+1. **Off** (as `routed`): the reference.
+2. **Kept with the reference** (counted `gated`): the gate is false, or the context has no session
+   that keeps. Unlike `routed`'s gate, this gate does not stand for the function's first refusals:
+   it says which calls the port answers at all, and a call it keeps is answered by the reference,
+   never refused. A context no resolver made is kept back because the port's memos are the
+   session's (below): the reference would keep a memo for that object for as long as it lives.
+3. **A string the kernel cannot hold** (a lone surrogate in any of the three): deferred, the
+   reference answers.
+4. **On**: the kernel answers; its record (`encode_strings`) carries the answer and the **effects**
+   the port returned (`noteModuleConfigFile` calls, in order), which the route performs on the
+   context, as the reference would have.
+5. **Check**: the reference runs with `context.noteModuleConfigFile` recording what it notes (and
+   still noting it), then the kernel; the answers and the two lists of effects must be equal, in
+   order. Then both run again with the same strings: the second answers must be equal and neither
+   may note anything (the memo's effect). The first difference throws `KernelResolveDifference`;
+   the reference's answer is returned and its effects stand.
+
+**Effects in the reference form.** The record of `resolveRun` now carries the effects too (after
+the writes, only when there are some), and `routed` performs them when on. In check mode the files
+the reference noted are compared, as a set, with those the kernel's run noted: through the record,
+and through the host (a member answered by the reference's own code notes for itself during the
+kernel's run). A set, because `noteModuleConfigFile` adds to one, and the two engines can note in
+another order when one answers a nested call directly and the other through the member.
+
+**How a ported caller reaches it.** A port that calls `context.resolveModuleFile?.(s, f, l)` calls
+`import_path::resolve_module_file(ctx, s, f, l)`: `None` without the member; the port itself when
+the context's member is `resolveImportPath` on that very context (`module_file_is_self`: the route
+sets bit 48 of the presence for a context `markKernelModuleFileSelf` names, which the resolver does
+for its own context; a view spreads the base's member, which resolves against the base, so a view
+is never marked) and the context keeps memos; the host's member otherwise, or where the port is
+not exact. One limit for the port that first uses it: while `resolveOneWith` runs a view, the
+resolver's `this.context` IS that view, so the base's member resolves against the view at that
+moment; a ported caller handed the base context during a view's resolution would take the direct
+path on the base. Today every strategy is handed the view, never the base, inside a view's run. A direct answer's effects join the run's effects, which the record carries.
+`probeModuleFileFromKernel` (test support) shows both paths: the direct one calls the member 0
+times and returns the effect, the other calls it once and the member's own code notes the file.
+
+### The port
+
+`resolve/import_path.rs` (the dispatcher and its memo, relative and aliased imports, the extension
+tables, a folder's `package.json` `main`, emitted `.js` specifiers, the app's own config,
+`isExternalImport`, COBOL copybooks, the C and C++ include-directory search),
+`resolve/module_config.rs` (`applyAliases`, `aliasAndBaseUrlCandidates`, `escapesRoot`,
+`resolveWorkspaceImport`, `workspaceImportTargets` and what they call), `resolve/python_modules.rs`
+(the module index and its declared roots: pyproject, setup.cfg, pytest and Pyright settings) and
+`resolve/jsonc.rs` (`jsonc-parser` 3.3.1's `parse`, for `pyrightconfig.json`). Node's `path` is
+`crate::jspath` (see kernel-js-semantics.md, "Node's path"); `JSON.parse` of a `package.json` is
+`crate::jsjson`. Every file read and existence test goes through the context: the closure calls no
+`fs` itself.
+
+Each module's comment lists its quirks, kept: a relative import may leave the project root (only
+`relativeDirectoryMain` and `applyAliases` refuse one); `target.replace('*', captured)` reads `$`
+patterns in the captured text; a COBOL file with no `.` has its last character as its extension; a
+workspace import that resolves to `''` is no workspace import to `isExternalImport`; the nearest
+alias map is asked only for a non-empty `fromFile`; a context without `isIndexedFile` or
+`isDeclaredPackage` indexes every file and declares every package; `findSourceForEmittedSpecifier`
+stops at the first emitted extension a path ends with; `builtSourcesOf` reads the first folder
+only; `isWithin(dir, undefined)` compares with the text `undefined/`; jsonc-parser's `__proto__` key
+sets the object's prototype, through which `extraPaths` is then read.
+
+**Patterns.** No pattern of the closure is built at run time. Twelve run through the
+regular-expression layer (`jsre_try!`, the TOML and INI readers), every one translated (tier 1) in
+`jsre-inventory`; those with a line anchor under `m` go to tier 2 through the line guard on a text
+holding `\r`, U+2028 or U+2029. The rest are written by hand beside their source: `/\\/g`,
+`/\.h$/`, `/^\uFEFF/`, the four emitted extensions, `indexedSpelling`'s
+`/\/\/|(?:^|\/)\.\.?(?:\/|$)/`, `BROWSER_GLOBAL_READ` (a lookbehind), `BUILD_ROOT`,
+`BUILD_FORMAT`, `EMITTED_EXTENSION`, the URL scheme, `/\/{2,}/g`, Python's `/^\.*[\w.]*$/`,
+`/^\.+/`, `/\./g`, the quote and slash trims of `declaredPythonRoots` and `iniTables`.
+
+**The gate.** Every language of `LANGUAGES` (types.ts). Any other string stays with the reference,
+which reads `EXTENSION_RESOLUTION[language]` from `Object.prototype` for a name such as
+`constructor` (and throws). Nothing else is gated out: every family the closure serves is
+answered. A call defers (and is counted) when a value cannot cross exactly (a lone surrogate in
+an argument, a path, a member's answer), when a case mapping outside ASCII meets a Node whose
+Unicode version the kernel does not hold (`toLowerCase` of COBOL stems, `path.win32`'s), when a
+pattern has no exact tier under the running V8, or when `pyrightconfig.json` nests past 200 levels
+(where the reference's recursive parser would meet the stack).
+
+### Its memos, and where they live
+
+| Reference memo | Cleared in the reference | In the kernel |
+|---|---|---|
+| `importPathMemos` (`language\0fromFile\0importPath`) | `clearImportResolverMemos(context)`, from the resolver's `clearCaches` | `ImportMemos::paths` |
+| `cppIncludeSearches` (`language\0importPath`) | the same | `ImportMemos::cpp` |
+| `cobolCopybookIndexes` | the same | `ImportMemos::cobol` |
+| `pythonModuleIndexes` (with its `headsByName`) | the same | `ImportMemos::python` |
+| `lastIniTables` (the last text split, process-wide) | never (keyed by the text) | none: the tables are read again; the answer is the same |
+| `IMPORTS_BY_SOURCE` (import-lookup.ts) | with the mapping array | the `ImportList` of RES-2 |
+
+`ImportMemos` is kept per session and per view (`Session::import_memos`), one per context object as
+the reference keeps one per object, and dropped when the reference's become unreachable:
+- the resolver's own context: `clearImportResolverMemos` calls `dropKernelImportMemos(context)`
+  (`resolveDropImportMemos`);
+- its views: `clearCaches`, where the resolver lets go of the mockless view and every
+  class-expression-free view (it replaces the fields and the two `WeakMap`s that hold them), calls
+  `releaseKernelViews(this.context)` (`resolveDropImportMemosExcept`): the memos of every view of
+  the session but the resolver's own context go. This is exact because `clearCaches` is the only
+  place the resolver drops a view, and every view of the session is dropped there: a mockless view
+  is replaced only after `clearCaches` set it to null (its base is always the resolver's context),
+  and the two maps are replaced nowhere else. Not a garbage-collection callback: the count is right
+  at once. (`lastResolved` keeps the last view of `resolveOne` alive until the next one, for
+  `parkable`, which reads it for that very reference right after it is resolved, never across a
+  `clearCaches`.)
+
+They do
+NOT go with the session's epoch: the epoch also moves at `warmCaches`, `adoptProjectScans` and
+`getModuleConfigSnapshot`, where the reference keeps its memos, and a port that dropped its own
+there would answer again (with the warmed `fileExists`) where the reference answers from its memo,
+and would note a manifest the reference does not note again. Nor are they counted in the byte
+budget, for the same reason; they hold what the reference holds. A view's memos go with the view's
+id (a new context object is a new view, as it is a new key of the reference's `WeakMap`), the
+session's with the session. A run that defers stores nothing in them; the reference then answers
+and memoizes, so the next same call is computed by the port where the reference hits its memo: the
+answer is the same unless the context's answers changed in between (check mode would then show
+it). The other memos `clearImportResolverMemos` drops (`exportedSymbolMemos`, `fileExportIndexes`,
+`luaFileBasenameIndexes`, `PROJECT_FOLDER_SUFFIXES`, `pythonStarExportMemos`) are not read by this
+closure.
+
+### What the context hands out
+
+- `getProjectAliases`, `getNearestAliases`, `getWorkspacePackages` cross as `<identity>\u0001<json>`:
+  the route gives each object the kernel's id once (`identifiedJson`, a `WeakMap`) and writes its
+  JSON once (the loaders never change a map they handed out). The kernel keeps the answer for the
+  epoch and parses each identity once per epoch (`Session::parsed`), so `nearest !== rootMap` is
+  `nearest.id != root.id`, a pattern list keeps its order, and a workspace map is asked by name and
+  by directory from maps built once. `get_project_aliases` and its siblings still answer the JSON
+  alone.
+- `getCppIncludeDirs`, `getGoPackageDir`, `isIndexedFile`, `isDeclaredPackage`, `fileExists`,
+  `readFile`, `getAllFiles`, `getNodesByKind`, `getNodesInFile`, `getImportMappings` stay members,
+  kept by their rules in the table above.
+- `process.cwd()` and `process.env['=X:']` are host helpers (`processCwd`, `driveCwd`), asked only by
+  a `path` function that needs them, the working directory once per run.
+
+### How it was proven
+
+- **Check mode** over 34 projects, cloned shallow (`scripts/resolve-parity.mjs`, one resolution
+  thread; calls / answered; gated, deferred, differences and failures 0 on every one; one parse worker):
+
+  | Family | Project @ commit | Calls (all answered) | Of them a file |
+  |---|---|---|---|
+  | JS/TS | colinhacks/zod @ 9758cb66 | 57,507 | 31,960 |
+  | JS/TS | excalidraw/excalidraw @ 02fbf77d | 75,366 | 67,638 |
+  | JS/TS | jaredpalmer/formik @ 91475adb | 3,747 | 1,718 |
+  | JS/TS | npm/cli @ 62337349 | 35,674 | 6,662 |
+  | JS/TS | vuejs/core @ fc6940a2 | 39,220 | 36,532 |
+  | Vue | antfu/vitesse @ a8785264 | 970 | 32 |
+  | Svelte | huntabyte/shadcn-svelte @ 7da90a37 | 121,303 | 12,557 |
+  | Svelte | skeletonlabs/skeleton @ 61e36f2a | 45,665 | 24,702 |
+  | Svelte | sveltejs/realworld @ df796708 | 338 | 46 |
+  | Astro | onwidget/astrowind @ 14e1a691 | 2,392 | 1,532 |
+  | Astro | satnaing/astro-paper @ 217c4e33 | 1,121 | 656 |
+  | Astro | withastro/starlight @ 29c3c9d8 | 10,624 | 3,279 |
+  | Python | LagoLunatic/wwrando @ 99281a37 | 6,989 | 1,155 |
+  | Python | PriorLabs/tabpfn-client @ 5d506eaa | 12,425 | 3,976 |
+  | Python | obsei/obsei @ cd3e51cd | 14,495 | 5,969 |
+  | Python | pallets/flask @ 49943b5a | 5,307 | 2,640 |
+  | Python | psf/requests @ 76dfda3d | 4,297 | 2,035 |
+  | Python | turicas/rows @ ac41be21 | 6,523 | 2,947 |
+  | Python | zopefoundation/zope.interface @ c3a31aca | 3,896 | 2,626 |
+  | Go | gin-gonic/gin @ eb4d4b52 | 3,059 | 0 |
+  | Go | go-chi/chi @ 7a71d409 | 421 | 0 |
+  | Go | spf13/cobra @ adbc8813 | 164 | 0 |
+  | C/C++ | google/leveldb @ 29465588 | 1,390 | 1,011 |
+  | C/C++ | jqlang/jq @ 2fea8e43 | 638 | 21 |
+  | C/C++ | libuv/libuv @ 26f0ed0d | 3,365 | 756 |
+  | C/C++, compile database | davemoore22/sorcery @ 7d6aa90c | 3,626 | 0 |
+  | C/C++, compile database | fenrus75/powertop @ ff1ebb0c | 2,173 | 40 |
+  | C/C++, compile database | libclang-vim/libclang-vim @ d0fa9432 | 74 | 0 |
+  | COBOL | aws-samples/aws-mainframe-modernization-carddemo @ 59cc6c2f | 356 | 285 |
+  | COBOL | openmainframeproject/cobol-programming-course @ 780b1c96 | 3 | 0 |
+  | COBOL | zosconnect/sample-cics-api-first @ c756eea2 | 16 | 16 |
+  | PHP | PHPMailer/PHPMailer @ ad15bcbb | 310 | 0 |
+  | PHP | bcit-ci/CodeIgniter @ 3658d731 | 39 | 0 |
+  | PHP | slimphp/Slim @ a5deedcc | 1,883 | 762 |
+  | All | 34 projects | 465,376 | 211,553 |
+
+- **Function against function on data** (`scripts/resolve-import-path-harness.mjs`): the same
+  projects' file lists and config texts as a `DataContext` and as the reference's context; calls
+  from each project's own imports with their extension dropped, swapped and doubled, behind `./` and
+  `../` chains up to and past the root, as a directory, with a trailing slash, in another case, an
+  alias prefix alone, again (memo hits) and under a second language. Compared per call: the answer,
+  the effects and every member asked, in order. Two seeds over the 34 projects (up to 300 importers
+  a language a project): 332,874 and 330,613 calls, of them 36,477 and 35,848 answered by a file;
+  per language (seed 2) TypeScript 75,413, C++ 51,447, Python 50,291, TSX 30,424, C 29,796, JavaScript
+  28,702, Svelte 25,132, Astro 13,020, Go 11,377, PHP 9,796, COBOL 4,997, Vue 217. No difference, no
+  deferral.
+- **With the resolver workers allowed** (excalidraw, obsei, shadcn-svelte; every thread counted):
+  243,573 calls, all answered, no difference.
+- **The config readers** (`scripts/import-path-readers-proof.mjs`: `iniTables`, `tomlPathList` three
+  ways, `iniPathList`, `pythonImportRootAt` twice, `pyrightExtraPaths`, `declaredPythonImportPaths`,
+  `declaredPythonRoots`), on texts of their own vocabulary (every kind of table header, the keys,
+  quotes, brackets, comments, `\n`, `\r\n`, a lone `\r`, U+2028, paths that climb, are absolute
+  or hold a variable, `é`, a lone surrogate): a million texts a reader, two seeds. No difference, none
+  not exact.
+- **The test file** (`__tests__/kernel-resolve-import-path.test.ts`): the tables, the written cases
+  of the reference's own tests (resolution.test.ts, tsconfig-baseurl-imports, import-emitted-specifier,
+  python-declared-import-roots, the C include cases), the route in check, on and off, the gate, the
+  memos' lifetime, a ported caller's two paths, the win32 branches (below), and time bounds.
+- **The views a resolver drops**, through the real resolver: a project with a class expression,
+  indexed, then one file edited and synced 25 times, in check mode. Views holding import memos: 2
+  after the index (the resolver's own context and its class-expression-free view), then 1 after
+  every sync (`clearCaches` dropped the base's memos and every view's; the changed file's references
+  are resolved through the new view). The answers after the last sync agree with the reference.
+- **What the memos hold** (the index's peak, read just before each `clearCaches`, which the index's
+  last step calls; one parse worker): shadcn-svelte, the largest project by calls, 18,546 keys
+  (`importPathMemos` and `cppIncludeSearches`) over 2 views, about 3.75 MB in the kernel, and 18,546
+  entries over 2 context objects in the reference with the route off; excalidraw 6,533 keys, about
+  1.25 MB, and 6,533 entries. Both are empty at the end of the index. They stay outside the byte
+  budget, as the reference's stay outside any.
+- **Both flavours, on every platform.** On Windows the reference reads bare `path.x` as
+  `path.win32`. The data entry (`DataContext`, `debugResolveImportPathOnData`) reads a bare `path.x`
+  as the platform's flavour unless the data says `"windows"`, as a resolver's context does; the first
+  version read it as posix everywhere, which made two cases of the test file fail on Windows (a
+  relative project root; nearest-against-root alias maps and a `baseUrl`, written with Windows
+  directories) while a real index there was right. Every case the test file runs on data now runs in
+  both flavours: the platform's own, and the other platform's, emulated (`asFlavour`,
+  `referenceUnder`, `withProcess` in the harness): the compiled reference loaded afresh with
+  `require('path')` standing for that flavour in every module of it (its `path.posix` stays posix),
+  `process.cwd()` answering a directory of that platform (`C:\work`, or `C:\work\a\b` beside a
+  relative root) and `process.env` holding its drive directories (`=C:`, `=D:`), the data's root and
+  every alias map's `baseUrl` written as that platform writes them, and the kernel told the same. The
+  harness does the same (`--flavour both`, the default): over the 34 projects, 334,454 calls in each
+  flavour, no difference. What only a real Windows run shows: Node's own `isWindows` true (the
+  emulated reference runs `path.win32` on a host where it is false; the two differ only on
+  `win32.resolve`'s fast path for the working directory, which no call of the closure takes with a
+  working directory holding `/`), `process.env` matching `=C:` in any case (the emulation's
+  `process.env` is a plain object), the real working directory and drive directories, a checkout with
+  CRLF in every text, and a file system that answers in any case.
+- **Planted faults**, one at a time in a copy, each built into a binary of its own and run through
+  the test file, the harness (six projects), check mode (three projects), the path proof (size 3 and
+  20,000 random calls a function) and the readers proof (20,000 texts a reader):
+
+  | Fault | Refused by |
+  |---|---|
+  | the posix flavour where the reference's line is a bare `path.` (`resolveRelativeImport`) | test file (7: the other flavour, emulated, and the win32 branches), harness (both flavours) |
+  | an extension list in the wrong order (`.tsx` before `.ts`) | test file (9, the tables among them), harness |
+  | the memo key missing the language | test file (3), harness |
+  | `nearest` compared by content where identity decides | test file (the identity case, 1), harness (the members asked) |
+  | `noteModuleConfigFile` made on the memo's hit path | test file (9), harness, check mode |
+  | a `..` that leaves the root accepted (`relativeDirectoryMain`) | test file (the `package.json` main case, 1: the members asked) |
+  | `relative` case-sensitive on win32 | test file (2), the path proof |
+  | an index built per call (the Python module index never kept) | test file (1), harness (the members asked) |
+  | a workspace import resolving to `''` taken as one by `isExternalImport` | test file (the workspace case, 1) |
+  | the import memos dropped with the session's epoch | test file (the memos' lifetime, 1) |
+  | `tomlPathList`'s basic-string escape not taken | test file (2: the reference's own written case) |
+  | the posix flavour where `resolveImportPathUncached`'s `fromDir` is a bare `path.join` / `path.dirname` | test file (the other flavour, emulated: an importer written with backslashes, one above the root; before those two calls were added, nothing) |
+  | the posix flavour where `applyAliases` is a bare `path.resolve` / `path.relative` | test file (the other flavour, emulated) |
+  | the posix flavour where `aliasAndBaseUrlCandidates`' `baseUrl` is a bare `path.resolve` / `path.relative` | test file (the other flavour, emulated) |
+  | the data entry reading a bare `path.` as posix on every platform (the cause of the Windows failures) | only on Windows, where it is a different binary: the two cases of the test file there (on another platform it is the same code) |
+  | the views' memos kept when `clearCaches` drops the views (`resolveDropImportMemosExcept` a no-op) | test file (the real resolver synced 25 times: the views grow 2, 3, … where they stay at 1) |
+
+  Check mode over three real projects refused only the fault on the memo's hit path: the others change
+  an answer only on shapes those projects do not hold, or change only which members are asked, which
+  the harness and the test file compare and check mode does not. The comparison of every member asked
+  (the harness's trace) was added for the identity fault, which no answer shows: the root map tried
+  again after an equal copy gives the same candidates.
+- **Growth** (`scripts/resolve-import-path-growth.mjs`: a project of 1,000, 4,000 and 16,000 files
+  with as many imports, each call on one context, so an index is built once by the first call that
+  needs one; milliseconds, median of three interleaved runs; the port timed inside the kernel on a
+  `DataContext`, the reference on the same model; Apple silicon, Node 22, measured as a one-core
+  sweep beside other jobs, NOT under the heavy lock, which the platform runs held: read the ratios,
+  not the times):
+
+  | Shape | 1,000 ref / port | 4,000 | 16,000 | 16,000 / 1,000, ref | port |
+  |---|---|---|---|---|---|
+  | relative (TS) | 3.5 / 3.0 | 10.0 / 8.9 | 40.1 / 39.2 | 11.4 | 12.9 |
+  | tsconfig paths | 2.8 / 2.7 | 12.4 / 10.9 | 37.3 / 45.0 | 13.5 | 16.9 |
+  | workspace, 50 packages | 4.4 / 2.3 | 17.0 / 10.0 | 67.9 / 40.3 | 15.4 | 17.2 |
+  | Python modules | 4.0 / 1.6 | 9.5 / 6.1 | 39.6 / 25.3 | 9.9 | 16.1 |
+  | C include directories (10) | 7.2 / 6.1 | 16.7 / 25.2 | 65.7 / 104.6 | 9.1 | 17.0 |
+  | COBOL copybooks | 1.3 / 1.0 | 5.6 / 4.2 | 19.2 / 19.5 | 14.4 | 20.3 |
+  | workspace, packages = files / 10 | 7.6 / 2.7 | 86.2 / 22.2 | 1,302.1 / 209.0 | 172.0 | 78.4 |
+
+  One file with 100,000 imports: 204.7 ms in the reference, 219.2 in the port. Every shape is linear
+  in both (16 times the imports, 9 to 20 times the time) but the last: **the reference is not linear
+  when the workspace's packages grow with the files**, because `longestName` reads every package
+  name (and `scopedPackage` every name of each manifest above the file) for each import; the port
+  reads them the same way, as the reference does, and is quadratic there too. Not fixed here.
+- **Speed** (reported, not a gate; `scripts/resolve-import-path-speed.mjs`: every import mapping of
+  an indexed project through the routed function, caches cleared each round, medians of seven,
+  interleaved, the same informal conditions): excalidraw, 10,789 imports, route off 117.3 ms, on
+  84.7 ms; shadcn-svelte, 11,846 imports, off 94.5 ms, on 131.0 ms. Each call crosses once (the
+  hand-over is the three strings; the answers of `fileExists` and the module configuration are kept
+  for the epoch), and where the reference answers from its memo or after one probe the crossing costs
+  more than it saves.

@@ -8,7 +8,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { parse as parseJsonc } from 'jsonc-parser';
-import { Language, Node } from '../types';
+import { Language, LANGUAGES, Node } from '../types';
 import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, ReExport } from './types';
 import { importsBoundTo, importsFrom, importsReadBy, pythonMemberImports } from './import-lookup';
 import { applyAliases, aliasAndBaseUrlCandidates } from './path-aliases';
@@ -49,6 +49,7 @@ import {
 } from './name-matcher';
 import { JS_ARRAY_METHODS } from './js-builtins';
 import { nodesNamed } from './nodes-around';
+import { dropKernelImportMemos, routedStrings } from './kernel-route';
 
 /**
  * Extension resolution order by language
@@ -430,9 +431,30 @@ export function clearImportResolverMemos(context: ResolutionContext): void {
   PROJECT_FOLDER_SUFFIXES.delete(context);
   pythonModuleIndexes.delete(context);
   pythonStarExportMemos.delete(context);
+  // The native kernel's port keeps the same memos for this context object: they go together.
+  dropKernelImportMemos(context);
 }
 
-export function resolveImportPath(
+/**
+ * The languages the native kernel's port of `resolveImportPath` answers for
+ * (codegraph-kernel/src/resolve/import_path.rs): every language the index
+ * knows. Any other string stays with the reference, which reads
+ * `EXTENSION_RESOLUTION[language]` from `Object.prototype` for a name such as
+ * `constructor`.
+ */
+const IMPORT_PATH_LANGUAGES: ReadonlySet<string> = new Set<string>(LANGUAGES);
+
+/**
+ * The project file an import specifier written in `fromFile` names, or null:
+ * the reference below, answered by the native kernel's port where it is
+ * loaded (kernel-route.ts, `routedStrings`).
+ */
+export const resolveImportPath: (importPath: string, fromFile: string, language: Language, context: ResolutionContext) => string | null =
+  routedStrings('resolveImportPath', (_importPath, _fromFile, language) => IMPORT_PATH_LANGUAGES.has(language), (a, b, c, context) =>
+    resolveImportPathReference(a, b, c as Language, context)
+  );
+
+export function resolveImportPathReference(
   importPath: string,
   fromFile: string,
   language: Language,
@@ -5303,3 +5325,31 @@ export function isModuleBindingName(name: string): boolean {
 const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
 /** The receiver of a direct member reference: `store` of `store.get`, none of `store.get().then` or `a.b.c`. */
 const MEMBER_RECEIVER = /^([A-Za-z_$][\w$]*)\.[A-Za-z_$][\w$]*$/;
+
+/**
+ * Test support: the functions and tables of this module that the native
+ * kernel's port of `resolveImportPath` is held to one by one
+ * (codegraph-kernel/src/resolve/import_path.rs, python_modules.rs;
+ * __tests__/kernel-resolve-import-path.test.ts). Nothing else reads it.
+ */
+export const IMPORT_PATH_INTERNALS_FOR_TESTS = {
+  EXTENSION_RESOLUTION,
+  PYTHON_STDLIB_MODULES,
+  PYTHON_NON_PROJECT_DIRS,
+  PYTHON_MODULE_LEVEL_KINDS,
+  C_CPP_STDLIB_HEADERS,
+  ESM_IMPORT_LANGUAGES,
+  FOLDER_MAIN_LANGUAGES,
+  EMITTED_SPECIFIER_LANGUAGES,
+  EMITTED_TO_SOURCE_EXTENSIONS,
+  iniTables,
+  tomlPathList,
+  iniPathList,
+  pythonImportRootAt,
+  pyrightExtraPaths,
+  declaredPythonRoots,
+  builtSourcesOf,
+  /** The entries of `importPathMemos` and `cppIncludeSearches` the reference holds for `context`. */
+  importMemoEntries: (context: ResolutionContext): number =>
+    (importPathMemos.get(context)?.size ?? 0) + (cppIncludeSearches.get(context)?.size ?? 0),
+};
