@@ -63,6 +63,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Objective-C files with syntax errors are now read by the native engine as well, with the same results as before.
 - Solidity files with syntax errors are now read by the native engine as well, with the same results as before.
 - Python, Java, Go, C, Objective-C and Pascal files with syntax errors are now parsed once instead of twice, so projects with many of them, Pascal and Delphi code most of all, index faster.
+- Haskell is now supported: functions with their type signatures and Haddock comments, data types and their record fields and constructors, type classes and their instances, imports, and the calls between them, operators included.
 
 ### Fixes
 
