@@ -26,6 +26,7 @@ import { NestedIntervals, scanCppBraceScopes, type CppBraceScopes } from './lang
 import { appendCppMacroMethods } from './languages/cpp-macro-methods';
 import { rustImplItemOwner, rustImplTypeName } from './languages/rust';
 import { haskellCallee, spineHead } from './languages/haskell';
+import { HASKELL_FAMILY } from './languages/haskell-family';
 import { rustDeclaredExpressionMacros, rustMacroArgRefs } from './languages/rust-macro-calls';
 import { goAliasTypeNames, goEmbeddedTypeName, goInterfaceMethodTypeNames, goStructFieldTypeNames } from './languages/go';
 import {
@@ -104,12 +105,6 @@ const ERLANG_PREDEFINED_MACROS = new Set([
   'FUNCTION_NAME', 'FUNCTION_ARITY', 'OTP_RELEASE',
   'FEATURE_AVAILABLE', 'FEATURE_ENABLED',
 ]);
-
-/**
- * The languages read by Haskell's expression and definition rules: curried
- * application, operators as functions, one symbol per multi-equation definition.
- */
-const HASKELL_FAMILY: ReadonlySet<Language> = new Set<Language>(['haskell']);
 
 /**
  * Haskell operators, all Prelude's, whose operand runs and not the operator:

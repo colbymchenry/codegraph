@@ -280,6 +280,28 @@ x \`plus\` y = x
       expect(implemented).toEqual([expect.objectContaining({ kind: 'trait', name: 'HasArea' })]);
     });
 
+    it('resolves a qualified name through the import that names its module', async () => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-haskell-'));
+      fs.mkdirSync(path.join(dir, 'Data'));
+      fs.writeFileSync(path.join(dir, 'Data', 'Stack.hs'),
+        'module Data.Stack where\n\nsink :: Int -> Int\nsink n = n\n\ndata Point = Point { current :: Int }\n');
+      // A second `sink`, which a match on the bare name could take instead.
+      fs.writeFileSync(path.join(dir, 'Other.hs'), 'module Other where\n\nsink :: Int -> Int\nsink n = n + 1\n');
+      fs.writeFileSync(path.join(dir, 'Main.hs'),
+        'module Main where\n\nimport qualified Data.Stack as W\nimport Other ()\n\n' +
+        'main :: IO ()\nmain = print (W.sink (W.current (W.Point 1)))\n');
+      cg = await CodeGraph.init(dir, { index: true });
+      cg.resolveReferences();
+      const main = cg.getNodesByName('main')[0]!;
+      const edges = cg.getOutgoingEdges(main.id).map((e) => `${e.kind} ${cg!.getNode(e.target)?.qualifiedName}`);
+      expect(edges).toEqual(expect.arrayContaining([
+        'calls Data.Stack::sink',
+        'calls Data.Stack::Point::current',
+        'instantiates Data.Stack::Point',
+      ]));
+      expect(edges).not.toContain('calls Other::sink');
+    });
+
     it('never links a call to a same-named definition in another language', async () => {
       dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-haskell-'));
       fs.writeFileSync(path.join(dir, 'Main.hs'), 'module Main where\n\nmain :: IO ()\nmain = report 1\n');

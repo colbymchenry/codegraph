@@ -28,6 +28,7 @@ import { isTestFile, isTestPath } from '../search/query-utils';
 import { ambientModuleDeclarations, declaringFileAnswers, inBlock, isDeclarationFile, isMergedAmbientDeclaration, scanGlobalScope, type GlobalScopeScan } from './ambient-modules';
 import { leavesWorkspaceRoot } from './workspace-packages';
 import { isMinifiedContent } from '../extraction/generated-detection';
+import { HASKELL_FAMILY } from '../extraction/languages/haskell-family';
 import { getCargoWorkspaceCrateMap, parsePackageName, parseTargetPaths, parseWorkspaceMembers } from './frameworks/cargo-workspace';
 import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInnerBlockAt, rustBoundsOf, rustFnAt, rustImplAt, splitRustTopLevel, type RustBinding, type RustClosureCallee, type RustPatternSite, type RustScopes } from './rust-scopes';
 import { lineAt, linesOf } from './synth-utils';
@@ -25495,6 +25496,7 @@ function getInferScanStates(context: ResolutionContext): Map<string, InferScanSt
 
 /** Drop the per-context scan states (see ReferenceResolver.clearCaches). */
 export function clearNameMatcherMemos(context: ResolutionContext): void {
+  HASKELL_QUALIFIERS.delete(context);
   lastRustNameRead = null;
   lastJavaNameRead = null;
   INFER_SCAN_STATES.delete(context);
@@ -39424,6 +39426,48 @@ function overloadSetOf(id: string, context: ResolutionContext): { name: string; 
   return { name, own: arity(self), siblings: siblings.map((n) => ({ id: n.id, arity: arity(n) })) };
 }
 
+/** Per file, the modules each qualifier names: `import qualified Data.Map as M` makes `M` (and `Data.Map`) name `Data.Map`. */
+const HASKELL_QUALIFIERS = new WeakMap<ResolutionContext, Map<string, Map<string, string[]>>>();
+
+function haskellQualifiers(filePath: string, context: ResolutionContext): Map<string, string[]> {
+  let files = HASKELL_QUALIFIERS.get(context);
+  if (!files) HASKELL_QUALIFIERS.set(context, (files = new Map()));
+  const known = files.get(filePath);
+  if (known) return known;
+  const qualifiers = new Map<string, string[]>();
+  for (const imported of context.getNodesInFile(filePath)) {
+    if (imported.kind !== 'import') continue;
+    const alias = /\bas\s+([A-Z][\w'.]*)/.exec(imported.signature ?? '')?.[1];
+    for (const qualifier of alias ? [alias, imported.name] : [imported.name]) {
+      const modules = qualifiers.get(qualifier) ?? [];
+      if (!modules.includes(imported.name)) modules.push(imported.name);
+      qualifiers.set(qualifier, modules);
+    }
+  }
+  files.set(filePath, qualifiers);
+  return qualifiers;
+}
+
+/**
+ * A Haskell `M.f` is `f` in the module `M` names by the file's imports, its
+ * alias or its own name; a member nested in a declaration of that module (a
+ * record field, a Daml template's choice) is found under it too. Undefined
+ * when `M` names no module that holds `f`, so the other strategies still run.
+ */
+function matchHaskellQualified(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | undefined {
+  const written = /^((?:[A-Z][\w']*\.)+)([^.]+)$/.exec(ref.referenceName);
+  const modules = written && haskellQualifiers(ref.filePath, context).get(written[1]!.slice(0, -1));
+  if (!modules) return undefined;
+  const member = written[2]!;
+  const ours = (n: Node) => sameLanguageFamily(n.language, ref.language);
+  for (const module of modules) {
+    const top = context.getNodesByQualifiedName(`${module}::${member}`).filter(ours);
+    const found = top.length > 0 ? top : context.getNodesByName(member).filter((n) => ours(n) && n.qualifiedName.startsWith(`${module}::`));
+    if (found[0]) return { original: ref, targetNodeId: found[0].id, confidence: 0.95, resolvedBy: 'qualified-name' };
+  }
+  return undefined;
+}
+
 function matchReferenceInner(
   ref: UnresolvedRef,
   context: ResolutionContext
@@ -39433,6 +39477,12 @@ function matchReferenceInner(
   // worse than none).
   if (ref.referenceKind === 'function_ref') {
     return matchFunctionRef(ref, context);
+  }
+
+  // A Haskell `M.f`: no name match knows that `M` is an import's alias.
+  if (HASKELL_FAMILY.has(ref.language) && ref.referenceKind !== 'imports') {
+    const qualified = matchHaskellQualified(ref, context);
+    if (qualified) return qualified;
   }
 
   // `parent::x()`, `self::x()` or `$this->x()` inside a PHP anonymous class:
