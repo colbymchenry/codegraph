@@ -1275,3 +1275,334 @@ The last row changes no answer, only the time; the growth run and the test file'
 order), so only the Rust test, which asks in any order, sees it. The first pass found the grammar
 blind to the order of the two re-export passes (no statement held both kinds); the grammar now has
 two-statement forms.
+
+## Rust scopes
+
+`src/resolution/rust-scopes.ts` reads a Rust file's text into its scopes: the functions with a body
+(their generics, `where` clause and parameter span), the `impl` and `trait` blocks, the brackets
+and braces, and, on the first lookup, every name the file binds (parameters, closures, `let`,
+`if let` / `while let` / `let … else`, `for`, match arms), each with where it is visible and what
+the source writes of its type, value, pattern or callee. The name matcher's Rust rules ask it of
+every Rust reference that has a receiver or a local name. It is ported whole in
+`resolve/rust_scopes.rs`, with everything it reaches. It has no import, no context and no memo of
+its own; nothing is routed: a later port (Rust's name matching) calls it from Rust.
+
+| Reference | Port | Answer |
+|---|---|---|
+| `blankRustCode(src)` | `rust_scopes::blank_rust_code(&units)` | the blanked units, the same length |
+| `readRustScopes(source)` | `rust_scopes::read_rust_scopes(&units)` | a `RustScopes`: `code`, `line_starts`, `fns`, `impls`, `close` (`.get(at)`, and `.pairs` in the `Map`'s order), `events`, `open_after`; the bindings are read on the first lookup (`scopes.bindings()`) |
+| `rustInnerBlockAt(scopes, offset)` | `rust_inner_block_at(&scopes, offset)` | `Option<(open, close)>` (`None`: `null`) |
+| `rustImplAt(scopes, offset)` | `rust_impl_at(&scopes, offset)` | the block's place in `scopes.impls` (`None`: `undefined`) |
+| `rustFnAt(scopes, offset)` | `rust_fn_at(&scopes, offset)` | the function's place in `scopes.fns` |
+| `rustBindingAt(scopes, name, offset)` | `rust_binding_at(&scopes, name, offset)` | `Option<Option<(place, ambiguous)>>`: the binding's place in its name's list (`scopes.bindings().unwrap().get(name)`); the inner `None` is `undefined`, the outer `None` not exact |
+| `rustBindsNameAt(scopes, name, offset)` | `rust_binds_name_at(&scopes, name, offset)` | `Option<bool>` (`None`: not exact) |
+| `splitRustTopLevel(text, sep)` | `split_rust_top_level(&text, &sep)` | the trimmed parts as spans of `text` |
+| `rustBoundsOf(name, items)` | `rust_bounds_of(&name, &[(generics, where)])` | `Option<Vec<Vec<u16>>>` (`None`: `undefined`) |
+
+Every offset is a UTF-16 unit and every offset argument an `f64`, read as the reference compares a
+number (NaN, a fraction and the infinities included). A string of an answer is a `RustStr`, a piece
+of the blanked text: `Code(start, end)` (a slice, trimmed where the reference trims) or
+`Collapsed(start, end)` (a closure's receiver, `replace(/\s+/g, ' ').trim()` of the slice), read with
+`scopes.text(&s)`. So an answer copies no text, a lone surrogate needs no deferral, and the pieces
+the reference shares between bindings (a `for`'s scrutinee, a run of overlapping `let`s' values) cost
+nothing per binding. A name, a pattern's path and field, and a closure's method are ASCII by their
+patterns and are `String`s; a binding's `site` and `callee` are `Rc`s (the reference shares one
+object between the names of one sub-pattern, or the bindings of one closure; the port shares at least
+that much, and a site recorded by a pattern walk with every walk that reads the record: which
+bindings share one is not part of the answer, and no reader compares them). A binding's
+absent field is the reference's `undefined` (its object may still hold the key: JSON and every
+reader of the name matcher see the same).
+
+### The patterns
+
+None goes through the regex layer; each is written by hand beside its source, and each function's
+comment says why it is the specification's reading. They run once per unit (`/[/"']/g`,
+`/[()[\]{}]/g`, `/[{}]/g`, `/\s/`, `/[A-Za-z_]/`, `IDENT_CHAR`, `/[\uD800-\uDBFF]/`), once per
+keyword (`/\bfn\b/g`, `/\b(impl|trait)\b/g`, `/\blet\b/g`, `/\bfor\b/g`, `/\bmatch\b/g`, the windows
+`/\b(?:unsafe|default)$/`, `/(?:\bif|\bwhile|&&)\s*$/`, `/([A-Za-z_]\w*)$/`, `/\}\s*$/`), or once per
+name or bound (`IDENT_AT`, the three name patterns `/^\s*(?:ref\s+)?(?:mut\s+)?([A-Za-z_]\w*)\s*$/`
+and its two shorter forms, `/^\w+$/`, `/^[a-z_][A-Za-z0-9_]*$/`, `/^[a-z_]\w*$/`, `/\s+/g`,
+`/[^\n]/g`, `/^for\s*<[^>]*>\s*/`, `/^([A-Za-z_]\w*)\s*(?::([\s\S]*?))?(?:=[\s\S]*)?$/`,
+`/^([A-Za-z_]\w*)\s*:([\s\S]*)$/`), where a general engine would cost more than the test. None is
+built at run time. The inventory lists 34 literals in the module, every one translated (tier 1); the
+port runs none of them through the layer, so nothing of it reads the V8 profile. Each is exact by
+one of two arguments: a run (of white space, of word units, of `[^>]`)
+followed by a unit the run cannot hold, so only the whole run can match; or the few real choices
+(the name patterns' optional `ref` and `mut` groups, the bound's optional `:` group and its lazy
+text up to the first `=`, a window's leftmost start) tried in the engine's order. None reads Unicode
+data: `\s` and `trim()` are the fixed set of JavaScript's white space (`jstext::is_space`), `\w`, `\b`
+and the letters are ASCII (no `u` flag), `isIdentChar` takes every unit above 127. So nothing here
+depends on the Unicode or the V8 version, and none of it answers "not exact" for either.
+
+### Not exact
+
+`walkPattern` recurses once per nested tuple, slice, tuple-struct or struct pattern, and the
+reference throws `RangeError` past V8's stack: measured on Node 22.22.0, from the top of the main
+thread's stack, at 1,785 levels of tuples, 1,784 of slices and 1,954 of tuple-struct patterns; with
+the stack cut to 200 KB, at 391. The port reads a file's bindings only while no pattern is nested
+deeper than 256 (`MAX_PATTERN_DEPTH`); past it the lookups answer `None` (not exact) and the caller
+defers. Real code nests a few levels. Nothing else answers "not exact".
+
+### Quirks kept
+
+The module's comment lists them. In short: `blankRustCode` ends a string at an unescaped `"` (an
+escape skips the next unit, a `\n` too), opens a raw string at an `r` (after `b` or `c` too) that ends
+no longer name and closes it at the first `"` followed by as many `#`s, takes `'\…'` as a character
+only when its `'` is within 12 units, `'x'` for any unit but `\n` and a lead surrogate with its trail,
+and nests block comments; keywords are found with ASCII `\b` (`éfn` is a `fn`) while `wordAt` and
+`isIdentChar` count every unit above 127 (U+00A0 and U+2028 among them) as an identifier's;
+`angleClose` stops at `;`, `{`, `}`; `->` and `=>` close no `<` except in `closureCallee`'s
+turbofish, which counts every `>`; `walkTop`'s `<` depth never goes below zero and a group unclosed
+before the walk's end ends it; a function's body is the first top-level `{` before any `;` or `}`,
+its `where` the first whole word on the way; `impl` is an item only after `{`, `}`, `;`, `]`, the
+start, or `unsafe` / `default` in the 8 units before it, `trait` always (with a name), and an `impl`'s
+generics are followed by no skipped space; the windows (`9move |x|` opens a closure; `if`, `while`
+with `\b` from the window's start and `&&` in the 16 units before `let`; `}` in the 64 units before
+`else`); every `[a-z_]` name of a pattern's span not in `PATTERN_WORDS` is bound (`let let let x = 1`
+binds `let` three times, the second `let` twice, and `x` three times); a destructuring `let` passes its value as the scrutinee; a
+`let` keeps `init` only when it writes no type; a closure's parameter list is looked for within
+2,000 units, its callee within 4,000; `rustBoundsOf` reads `T::A: B` in a `where` as `T` bounded by
+`:A: B`.
+
+### Where the reference reads more than the text
+
+The port gives the same answers and is linear in the text (the growth table below measures both):
+
+- **The walks to the end.** `angleClose` (every `fn`, `impl` and `trait` generics and every
+  turbofish of a pattern's path), the search for a body and `where` of every `fn` and `impl`, and
+  every `walkTop` to the end of the text in `readRustBindings` (a `let`'s pattern, type, value and
+  statement, a condition's value and block, a `for`'s `in` and block, a `match`'s block) and
+  `expressionEnd` scan as the reference does until the scans of one walk have read twice the text,
+  then answer from a table of the first stop from each position, built by one backward pass. The
+  walk that counts `<` (a `let`'s type) reads the depth through, for each position, the first later
+  point of its path where the count falls below it (`build_angle_walk`).
+- **The backward matches.** `chainStart`'s `)` and `]` and `closureCallee`'s turbofish `>`: the
+  same, with a table from one forward pass of a stack.
+- **`chainStart`** is kept per position it steps through (its answer from a step depends on the
+  position alone), so a chain of calls with a closure each is read back once; `closureCallee`'s
+  receiver and method are kept per argument list, its count of commas carried on from the last
+  closure of the list, and its search for the bracket a closure stands in (4,000 units back) is one
+  forward pass of a stack as the closures come.
+- **`indexOf('{')`** after a closure's `->` goes on from where it last looked.
+- **The trims** of slices that share an end (a run of `let`s with no `;` between them) are kept by
+  position.
+- **The patterns.** The walk at the top of a pattern goes on from each place the same way, whatever
+  it started from, so the walks that end at one offset are recorded together: a later walk that
+  reaches a place an earlier one stood at binds what that one bound from there (a run of `let`s,
+  `for`s or conditions whose patterns all end at one `=` or `in`, `let élet élet … x = 1`, is walked
+  once, not once per `let`). A `match` body's arms are read once for a run of `match`es before it.
+- **The lookups.** `rustFnAt`, `rustImplAt` and `rustBindingAt` read every function, block or
+  binding of the name per query. The port answers an integer offset from a step function built once
+  (sorted ends, a heap: the greatest key, the first on a tie), `rustBindsNameAt` from a set, the
+  ambiguity from a count per scope. A fraction is answered as its floor for a binding (`[from, to)`
+  over integers holds of `x` exactly when it holds of `⌊x⌋`) and by the reference's loop for a
+  function or a block.
+
+Where the answer itself grows faster than the text, so does the port: a run of `let`s with no `=` or
+`;` between them binds every later `let` once per earlier one, and a run of `match`es before one
+body binds its arms' names once per `match`. One bound stays as the reference has it: a closure's parameter list
+is looked for up to 2,000 units on from each `|` that may open one (`=|<` repeated reads 2,000 units
+a `|`, linear with that constant).
+
+### What a later port calls
+
+The name matcher's Rust rules (name-matcher.ts) call `readRustScopes` once per file text they read
+(`rustScopesOf`), `blankRustCode` on file texts, and the queries with offsets made from
+`lineStarts` and a node's column. A port of those rules reads the file through `ctx.read_file`,
+calls `read_rust_scopes(&text)` once and keeps the `RustScopes` as the reference keeps its own
+(`RUST_SCOPES`: per context object, by file, the last 64 files used, `null` for a file with no
+text), so that the bindings are read once per file as they are there, and then:
+
+- `rust_binding_at(&scopes, name, offset as f64)`: on `None` defer the reference (not exact); on
+  `Some(Some((k, ambiguous)))` the binding is `&scopes.bindings().unwrap().get(name).unwrap()[k]`;
+- `rust_binds_name_at`, `rust_fn_at`, `rust_impl_at`, `rust_inner_block_at` likewise, the place in
+  `scopes.fns` / `scopes.impls` standing for the reference's object;
+- a binding's `ty`, `init`, `scrutinee`, `callee.receiver` and a block's `generics` / `where_` as
+  units through `scopes.text(&s)` (a `Collapsed` receiver is built at that call);
+- `split_rust_top_level(&text, &[b',' as u16])` and `rust_bounds_of(&name, &items)` on any units, an
+  item's generics and `where` taken from a `RustFn` or `RustImplBlock` through `scopes.text`.
+
+The reference compares identities in one place: `rustBindingAt`'s ambiguity (`b !== best`), which
+the port answers by places in the list. At each of the name matcher's calls the objects it gets back
+are read by their fields (`kind`, `generics`, `type`, `site`, …), never compared with one another.
+
+### How it was proven
+
+`scripts/resolve-rust-scopes-proof.mjs` (with `resolve-rust-scopes-lib.mjs`) reads each text with
+both and asks both the same queries: `debugResolveLookup('rustScopes', …)` answers the scopes and the
+bindings as the reference's `JSON.stringify` writes them (`close` and the bindings `Map` as their
+entries), a block as `[open, close]`, an `impl` or a function as its place in the scopes' list, a
+binding as its place in its name's list with its ambiguity, `rustBindsNameAt` as 1 or 0, or `null`
+for not exact; the script writes the reference's answer the same way and compares the two as text.
+Every text is answered by the port three ways and each held to the reference: its own choice of walk,
+the walks' tables always (`tables:always:`), and the reference's own procedure for every walk, search,
+chain, count and trim, nothing kept (`tables:never:`). The module's patterns hold no lookahead, so
+V8 answers them one way in both of its regexp engines and the reference runs in the script's process.
+Node 22.22.0 (V8 12.4, Unicode 16.0), macOS, one-core sweeps beside other jobs.
+
+| Run | Texts | Queries | Bound a name | Not exact | Differences |
+|---|---|---|---|---|---|
+| Real files (`projects`) | 107,456 | 1,483,511,950 | 79,654 | 0 | 0 |
+| Real files, every bound name at every token (`projects --every-name`) | 13,432 | 1,901,835,825 | 10,984 | 0 | 0 |
+| Every text of up to N tokens (`enumerate`) | 23,457,335 | 1,643,252,747 | 4,025,242 | 0 | 0 |
+| The scope grammar (`grammar`) | 2,086,243 | 469,296,510 | 1,169,102 | 0 | 0 |
+| Random texts, two seeds (`random`) | 2,000,000 | 1,161,041,152 | 852,520 | 0 | 0 |
+| `blankRustCode`, `splitRustTopLevel`, `rustBoundsOf` (`leaves`) | 3,000,000 calls | – | – | – | 0 |
+
+- **Real files**: every `.rs` file of 28 shallow clones (13,432 files): the standard library's
+  crates (`rust-lang/rust`'s `library/`), rust-analyzer (compiler-sized), Tokio, async-std and smol
+  (async runtimes), axum, actix-web and hyper (web), nom and chumsky (parser combinators, deep
+  generics and closures), syn, serde and clap (macro-heavy), embedded-hal, heapless, hashbrown and
+  embassy (`no_std`), Bevy's crates and wgpu (workspaces of many crates), ripgrep, rayon, rand,
+  crossbeam, regex, alacritty, futures-rs and itertools. Each as written, with CRLF line ends, and six
+  damaged copies (cut at a random unit, a brace dropped, a quote dropped, `/*` inserted, `r#"`
+  inserted, the halves swapped); every lookup at every offset that starts a token and at every
+  seventh other offset (every 23rd in a damaged copy), at -1, the end and past it, a fraction past a
+  fifth of them and NaN; `rustBindingAt` and `rustBindsNameAt` for every bound name at each of its
+  bindings' edges (`from - 1`, `from`, `to - 1`, `to`, `at - 1`, `at`, `at + 1`, a fraction), for the
+  name each token writes when it is bound, and for 64 names and offsets drawn at random. Then each
+  file as written again, with every name it binds asked at every token start (`--every-name`, the
+  port's own choice of walk; at most 500,000 pairs a file, the token starts spread evenly past it).
+- **Enumeration**: every text of up to N tokens of an alphabet, side by side and one space apart,
+  every lookup at every offset for every bound name: the scope vocabulary (52 tokens: the keywords
+  `fn` `impl` `let` `mut` `for` `in` `if` `match` `while` `loop` `move` `async` `unsafe` `where`
+  `dyn` `trait` `else`, the punctuation `<` `>` `(` `)` `{` `}` `[` `]` `|` `||` `=>` `->` `::` `:` `;`
+  `,` `=` `&` `.` `?` `@`, `'a`, `r#"`, `"#`, `"`, `'c'`, `//`, `/*`, `*/`, a line end, `x`, `T`,
+  `Some`, `é`, `r#type`) to 4 tokens side by side (7,454,980) and 3 a space apart (143,364); the
+  binding forms (18 tokens) to 5 both ways (2,000,718 each); items (17) to 5 a space apart
+  (1,508,597); closures (16) to 5 (1,118,480); `blankRustCode`'s lexical units (13: both quotes, `\`,
+  `r`, `#`, `b`, `/`, `*`, a letter, `\n`, `\r`, an astral character, `x`) to 6 (5,229,042);
+  and the binding forms inside a function's body (`fn f(a: u8) { … }`, where a `let` has a block to
+  be in) to 5 both ways (2,000,718 each; every one binds the parameter `a`, which the count of texts
+  that bound a name includes).
+- **Grammar**: sixteen templates of functions with generics and `where` clauses, `impl` and `trait`
+  blocks, every `let` form, `if let` / `while let` chains, `let … else`, `for` with a tuple and with
+  `for<'a>`, a `match` with alternatives, a struct pattern and a guard, closures as arguments with a
+  turbofish, `?` and `->`, each gap as nothing, a space or a line end (at most 200,000 texts a
+  template, spread evenly), every lookup at every offset for every bound name.
+- **Random**: up to 60 tokens of the vocabulary, pieces of the binding forms (a function head, every
+  `let` form, a condition, `for`, a `match` arm, a closure handed to `map`, `fold` and a turbofish,
+  `@`), spaces, and units a scanner might mistake (U+00A0, U+2028, U+2029, U+FEFF, U+3000, NUL, a
+  lone lead and trail surrogate, an astral character, `\r\n`, `\r`, a tab, `é`, U+0085); every
+  lookup at every offset, every bound name at every offset of a text under 120 units and at the
+  edges, its tokens and 16 random places otherwise.
+- **`blankRustCode`, `splitRustTopLevel`, `rustBoundsOf`** (`leaves`): random texts of each one's
+  vocabulary (separators of none, one and two units; names that are and are not declared, `é`, '').
+
+`__tests__/kernel-resolve-rust-scopes.test.ts`: every input the reference's own tests hand the
+module, captured from the 58 test files that reach it through the name matcher
+(`fixtures/kernel-resolve/rust-scopes-cases.json`: 548 texts, with every query the tests asked of
+the 132 they looked into, 101 `splitRustTopLevel` and 139 `rustBoundsOf` calls), as written and
+with CRLF, each text also with every edge query; every quirk above; the enumeration at 3 and 4
+tokens; the grammar and 2,000 random texts; this repository's Rust fixtures with their damaged
+copies; the not-exact cases (200 levels exact, 300 not exact where the reference answers, 50,000
+where it throws); and fifteen shapes of four million units where the reference reads more than the
+text, each held to the reference on a copy of 5,000 units, and the port read at 15,625, 62,500,
+250,000, one million and four million units: each step below ten times the last (linear is four,
+the square sixteen; a time under 5 ms counts as 5), so a port gone quadratic fails in seconds instead
+of hanging the run; four million units in fifteen seconds (about one on a Mac); 10,000 lookups in
+200 ms. One measurement can be slowed by a loaded machine, so a step or a bound found over its limit
+has that size and the one before it measured twice more and is judged by the least of each: a pause
+inside one call is not refused, a quadratic port still is.
+
+**Growth** (`resolve-rust-scopes-proof.mjs growth`: `readRustScopes` with its bindings and the
+lookups' indexes read, then 2,000 lookups of each kind, at 0.3, 1.2 and 3.9 MB; medians of three
+interleaved; the port inside the kernel; one-core sweep beside other jobs, not under the heavy lock,
+so the ratios are the measurement; linear is 13 from 0.3 to 3.9 MB). The first eight shapes are
+the ones the task named (many small functions, one enormous function, deeply nested blocks, closures
+in closures, unclosed braces, unclosed block comments, unclosed raw strings, one long line), the
+rest the shapes on which the reference reads more than the text. The reference is skipped at a size
+where its last time grown with the square of the size would pass 20 seconds (probes at 9.4 and 18.8
+KB count as the last).
+
+| Shape | Reference: read (lookups), ms at 0.3 / 1.2 / 3.9 MB | Port: read (lookups) | Port 3.9 / 0.3 |
+|---|---|---|---|
+| smallFns | 33.9 (36.4) / 67.4 (177.7) / 272.3 (659.6) | 12.5 (0.50) / 51.1 (0.93) / 163.7 (1.77) | 13.1 |
+| oneFn | 19.8 (28.0) / 89.8 (190.8) / 257.0 (696.1) | 9.9 (0.21) / 48.1 (0.41) / 186.8 (0.81) | 18.9 |
+| nestedBlocks | 8.0 (68.6) / 41.0 (320.2) / 116.1 (861.5) | 6.6 (0.35) / 32.4 (0.65) / 111.9 (1.01) | 17.0 |
+| closuresInClosures | 27.6 (0.1) / 122.5 (0.1) / 455.0 (0.1) | 16.7 (0.06) / 90.0 (0.07) / 302.6 (0.06) | 18.1 |
+| unclosedBraces | 18.0 (86.8) / 99.3 (605.9) / 353.1 (2,037.8) | 19.0 (0.50) / 69.6 (1.06) / 276.8 (1.81) | 14.6 |
+| unclosedComments | 2.6 (0.1) / 8.1 (0.1) / 23.7 (0.1) | 2.2 (0.03) / 9.4 (0.03) / 29.8 (0.05) | 13.5 |
+| unclosedRawStrings | 6.2 (0.1) / 21.6 (0.1) / 56.8 (0.1) | 3.5 (0.03) / 14.4 (0.05) / 38.6 (0.03) | 11.0 |
+| longLine | 16.3 (46.7) / 69.2 (212.4) / 275.6 (676.4) | 9.2 (0.55) / 46.4 (0.95) / 157.2 (1.64) | 17.0 |
+| openGenerics (`fn a< ` repeated) | skipped | 4.1 (0.03) / 18.1 (0.03) / 64.7 (0.04) | 15.8 |
+| bodilessFns (`fn a() ` repeated, one `{}`) | skipped | 9.1 (0.38) / 40.6 (0.39) / 141.4 (0.62) | 15.5 |
+| openLetTypes (`let a: Vec< ` repeated) | skipped | 5.5 (0.03) / 22.5 (0.03) / 80.8 (0.05) | 14.8 |
+| closureChain (`.f(\|a\| a)` repeated) | skipped | 28.6 (0.28) / 130.5 (0.36) / 443.5 (0.61) | 15.5 |
+| matchRun (`match a + ` repeated, one `{}`) | skipped | 7.4 (0.03) / 32.0 (0.03) / 99.5 (0.03) | 13.5 |
+| forRun (`for x in ` repeated, one `{}`) | skipped | 26.2 (0.08) / 129.1 (0.11) / 484.0 (0.13) | 18.5 |
+| arrowClosures (`= \|x\| -> T ` repeated) | 557.0 (179.9) / 3,694.1 (742.7) / skipped | 11.6 (0.20) / 46.6 (0.40) / 154.8 (0.59) | 13.3 |
+| letRun (`let x = a ` repeated) | skipped | 12.8 (0.07) / 53.7 (0.07) / 187.0 (0.10) | 14.6 |
+| ifLetRun (`if let x = a ` repeated, one `{}`) | skipped | 18.6 (0.07) / 85.9 (0.09) / 320.1 (0.11) | 17.2 |
+| turbofishCalls (`a>(\|x\| x) ` repeated) | 10,330.3 (78.2) / skipped | 13.3 (0.24) / 64.4 (0.37) / 207.8 (0.52) | 15.7 |
+| closureArgs (`\|a\| a, ` repeated in one call) | 623.3 (135.0) / 2,581.6 (535.8) / skipped | 12.1 (0.28) / 53.7 (0.45) / 183.3 (0.57) | 15.1 |
+| expressionClosures (`= \|x\| x ` repeated) | skipped | 16.1 (0.23) / 71.8 (0.36) / 242.2 (0.57) | 15.0 |
+| patternRun (`let` then `élet ` repeated, ` x = 1`) | skipped | 49.3 (0.09) / 241.7 (0.10) / 871.5 (0.11) | 17.7 |
+| matchArms (`match a + ` repeated, then `{ _ => 0, … }`) | skipped | 10.3 (0.03) / 54.4 (0.03) / 201.6 (0.04) | 19.5 |
+
+The port is linear on all 22 shapes (3.9 MB costs 11.0 to 19.5 times 0.3 MB), and a lookup costs
+the same at every size (10,000 lookups in 0.03 to 1.8 ms; the lookups' indexes are built in the
+read). The reference is not linear:
+
+- **Its lookups** read every function, block or binding of the name each time: 10,000 cost 36 ms at
+  0.3 MB and 660 at 3.9 MB on many small functions, 87 and 2,038 on unclosed braces (every shape
+  with many functions or bindings).
+- **Its reads**, on the thirteen shapes it is skipped at or past 0.3 MB, from the probes (ms at 9.4 /
+  18.8 KB, read and lookups): openGenerics 37.5 / 134.1, bodilessFns 61.9 / 160.0, openLetTypes 25.9
+  / 84.2, closureChain 106.0 / 393.9, matchRun 55.3 / 216.3, forRun 63.2 / 247.6, letRun 75.4 /
+  264.1, ifLetRun 44.5 / 154.7, expressionClosures 44.8 / 143.4, patternRun 428.4 / 1,622.9,
+  matchArms 105.9 / 285.2 (twice the text, three to four times the time); turbofishCalls 33.1 / 68.6
+  and then 10,330 at 0.3 MB; arrowClosures 557 at 0.3 MB and 3,694 at 1.2 MB.
+- closureArgs is linear in the reference, with a constant of up to 4,000 units a closure (its search
+  for the call a closure stands in): 623 ms at 0.3 MB.
+
+**Speed** (reported, not a gate; `resolve-rust-scopes-proof.mjs speed`, medians of five, the same
+conditions): every file read and its bindings read, then `rustFnAt` at every token start and
+`rustBindingAt` at every token that writes a bound name and at every binding's edges.
+
+| Project | Files | Lookups | Reference | Port inside the kernel | Through the debug entry |
+|---|---|---|---|---|---|
+| The standard library's crates | 2,098 | 14,253,057 | 46,211 ms | 2,624 ms | 3,394 ms |
+| rust-analyzer | 1,520 | 5,249,728 | 2,065 ms | 1,096 ms | 1,278 ms |
+
+The reference's time on the standard library is its lookups: each reads every function of a file
+or every binding of a name, and the library has files of thousands of functions.
+
+**Planted faults**, each a slip this port could make, one at a time in a scratch copy, each built
+into a binary of its own and run through the module's Rust tests, the test file, and a short run of
+each sweep (100,000 random texts, the grammar at 3,000 texts a template, the enumeration at 3 tokens,
+30,000 calls of the three leaves, Tokio, nom, syn and chumsky); the columns count failing tests (of
+12 Rust tests and 7 in the test file) and differences (a text counts once for each of the port's
+three ways that differs):
+
+| Fault | Rust | Test file | Random | Grammar | Enumeration | Leaves | Projects |
+|---|---|---|---|---|---|---|---|
+| a nested block's end off by one (`blockAt` answers the closer + 1) | 3 | 7 | 66,921 | 87,624 | 33,675 | 0 | 23,073 |
+| a closure's parameter bound past its closure (its scope one unit longer) | 1 | 5 | 112,335 | 45,000 | 309 | 0 | 7,998 |
+| a shadowed binding answered by the outer one (the least `at` wins) | 2 | 5 | 13,305 | 0 | 0 | 0 | 10,521 |
+| a bound split at a comma inside `<…>` (`splitRustTopLevel` not counting `<`) | 1 | 2 | 0 | 0 | 0 | 925 | 0 |
+| a raw string's hashes miscounted (one more than written) | 1 | 4 | 5,955 | 0 | 840 | 294 | 618 |
+| a lifetime read as a character (`'a` blanked when an identifier unit follows) | 1 | 5 | 41,262 | 2,187 | 43,776 | 3,110 | 10,251 |
+| a block comment not nested | 1 * | 3 | 915 | 0 | 0 | 29 | 78 |
+| an `impl`'s generics read with their brackets | 1 | 4 | 987 | 14,994 | 0 | 0 | 6,462 |
+| an offset counted in bytes (the line starts as UTF-8 offsets) | 0, then 1 | 3 | 58,746 | 0 | 1,011 | 0 | 33 |
+| a match arm's binding leaking to the next arm (its scope to the match's end) | 1 | 3 | 24 | 2,997 | 0 | 0 | 7,272 |
+| the `<` walk's table back at depth 0 one level early | 1 | 0, then 1 | 1 | 0 | 0 | 0 | 0 |
+| a binding's scope read as closed (`offset <= to`) in the index | 0, then 1 | 7 | 125,499 | 73,971 | 37,317 | 0 | 20,628 |
+| the closure's bracket search seeing a `;` of the level around it | 2 | 3 | 406 | 0 | 0 | 0 | 2,954 |
+| a receiver chain's kept start set to the step's place, not the start it hands on | 0, then 1 | 1 | 538 | 0 | 0 | 0 | 448 |
+| the pattern walks not kept (time only: a run of `let`s walked once per `let`) | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+
+"0, then 1": the first pass found the check missing, and the second pass, after a case was added
+for it, refused the fault: the Rust tests now hold the line starts of a text with `é` and an astral
+character, the end of a binding's scope, and receivers that start at a bracket or end in `?`; the
+test file holds nested generics in a `let`'s type, which reach the `<` walk's table (the sweeps
+refused that fault once, in 100,000 random texts, and the projects never: its shape is rare). (*)
+the first pass's Rust run was cut by its time limit while it waited for a build slot; the second
+run refused it. The last fault changes no answer: the test file refuses it in its growth steps, the
+whole file in 12.7 s (patternRun read in 49.6, 45.5, 44.7 ms at 15,625 units and 697.5, 733.0,
+675.3 ms at 62,500: the step measured three times, the least of each fifteen times the other), and
+before those steps started small, the first pass's run of the test file hung past half an hour on
+four million units. With one measurement slowed instead (a scratch copy of the test adding 400 ms
+to forRun's first read at 250,000 units, as a pause inside that call would), the step is measured
+again (37.2 ms read as 437.2, then 23.4 and 27.8) and passes.
