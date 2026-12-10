@@ -75,6 +75,13 @@ export const EXTENSION_MAP: Record<string, Language> = {
   '.jsx': 'jsx',
   '.py': 'python',
   '.pyw': 'python',
+  // Cython: a `.pyx` module, its `.pxd` declarations and a `.pxi` include
+  // ride the Python grammar (as `.metal` and `.cu` ride C++'s); the Python
+  // extractor's preParse rewrites what is Cython's alone into Python
+  // (cython-preparse.ts). (#1819)
+  '.pyx': 'python',
+  '.pxd': 'python',
+  '.pxi': 'python',
   '.go': 'go',
   '.rs': 'rust',
   '.java': 'java',

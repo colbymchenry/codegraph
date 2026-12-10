@@ -1,6 +1,7 @@
 import { getNodeText, getChildByField } from '../tree-sitter-helpers';
 import type { LanguageExtractor } from '../tree-sitter-types';
 import { minOf } from '../../utils';
+import { CYTHON_FILE, cythonDeclarationAt, preParseCython } from './cython-preparse';
 
 export const pythonExtractor: LanguageExtractor = {
   functionTypes: ['function_definition'],
@@ -17,6 +18,24 @@ export const pythonExtractor: LanguageExtractor = {
   bodyField: 'body',
   paramsField: 'parameters',
   returnField: 'return_type',
+  /**
+   * A Cython file (`.pyx`, `.pxd`, `.pxi`) is read as Python once what is
+   * Cython's alone is rewritten into Python (cython-preparse.ts, #1819). A
+   * `.py` file is given back as it is.
+   */
+  preParse: (source, filePath) =>
+    filePath !== undefined && CYTHON_FILE.test(filePath) ? preParseCython(source, /\.pxd$/i.test(filePath)) : source,
+  /**
+   * A Cython signature shows its parameters' C types, which the preParse
+   * blanks (`(npy_datetimestruct* dts, int64_t n)`, not `(dts, n)`). A `.py`
+   * file's preParse changes nothing, so its signatures read as before.
+   */
+  signatureAsWritten: true,
+  /**
+   * A Cython struct, union or enum is a `class` to the grammar and a
+   * `ctypedef` an assignment; the text as written says which it is.
+   */
+  declarationAsWritten: cythonDeclarationAt,
   /**
    * Python states intent in a docstring — a bare string literal as the first
    * statement of the body — not in a preceding comment, so the comment-sibling

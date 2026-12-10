@@ -160,6 +160,14 @@ pub struct ContractInfo {
     /// result. `extract_file` mints none. Absent on a binary built before
     /// this, for which the route runs the TypeScript pass as before.
     pub cpp_macro_methods: Vec<String>,
+    /// The language ids whose walker reads a declaration's kind and its
+    /// signature from the source as written (`extract_file`'s
+    /// `source_as_written`): Python's, for a Cython file (`declarationAsWritten`,
+    /// `signatureAsWritten`), whose hook writes a struct as a `class` and blanks
+    /// the C types a signature shows. Absent on a binary built before this,
+    /// which the route then treats so: a file of such a language that its
+    /// hook changed goes to the wasm extractor.
+    pub declarations_as_written: Vec<String>,
     /// The resolution functions this binary answers (`resolve::RESOLVE`), by
     /// the TypeScript reference's name, in the order `resolve_run` numbers
     /// them. Absent on a binary built before resolution, for which the route
@@ -199,6 +207,7 @@ pub fn contract_info() -> ContractInfo {
         pre_parse: preparse::PRE_PARSE.iter().map(|s| s.to_string()).collect(),
         common_js_requires: commonjs::COMMON_JS.iter().map(|s| s.to_string()).collect(),
         cpp_macro_methods: vec!["cpp".to_string()],
+        declarations_as_written: vec!["python".to_string()],
         resolve: resolve::RESOLVE.iter().map(|s| s.to_string()).collect(),
         resolve_members: resolve::context::MEMBERS.iter().map(|s| s.to_string()).collect(),
         resolve_helpers: resolve::context::HELPERS.iter().map(|s| s.to_string()).collect(),
@@ -340,9 +349,10 @@ pub fn cfnptr_strip_c(text: String) -> String {
 }
 
 /// `source_as_written`: the file's text before the language's preParse, passed
-/// only when preParse changed it. Only the Pascal walker reads it (its
-/// signatures read the source as written, `signatureAsWritten`); with it
-/// absent every language extracts exactly as before.
+/// only when preParse changed it. The Pascal and Python walkers read it (their
+/// signatures read the source as written, `signatureAsWritten`; Python's
+/// preParse rewrites only Cython files); with it absent every language
+/// extracts exactly as before.
 #[napi]
 pub fn extract_file(
     file_path: String,
@@ -365,7 +375,7 @@ pub fn extract_file(
     // A document (a template format) is read by `extract_document`, not here.
     let out = guarded(parse_budget_ms, content.len(), || match language.as_str() {
         "java" => java::extract(&file_path, &content),
-        "python" => python::extract(&file_path, &content),
+        "python" => python::extract(&file_path, &content, source_as_written.as_deref()),
         "go" => go::extract(&file_path, &content),
         "c" | "cpp" => ccpp::extract(&file_path, &content, &language),
         "rust" => rustlang::extract(&file_path, &content),

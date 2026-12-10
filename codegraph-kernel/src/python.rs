@@ -12,6 +12,9 @@
 //! UTF-16 tree, the reference's own (`crate::tree`, policy `All`): the walk
 //! is the same, and the file carries the reference's parse warning when no
 //! symbol survived (docs/design/kernel-error-trees.md has the shapes checked).
+//! A Cython file is Python once the route's preParse hoist has rewritten it
+//! (languages/cython-preparse.ts); its signatures read the text as written
+//! (`signatureAsWritten`), given beside it.
 
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
@@ -20,6 +23,8 @@ use crate::buffers::{
 use crate::docstring::preceding_docstring;
 use crate::ids;
 use crate::textutil as util;
+use crate::written::WrittenIndex;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use crate::tree::{Node, Parser};
 
@@ -145,6 +150,10 @@ struct Cand {
 
 pub struct Walker<'t> {
     src: &'t str,
+    /// The source as written, when preParse changed it (signatures read it).
+    written: Option<&'t str>,
+    /// An index of `written`, made the first time a signature reads it.
+    written_index: OnceCell<WrittenIndex>,
     file_path: &'t str,
     line_starts: util::LineStarts,
     arena: Arena,
@@ -160,7 +169,11 @@ pub struct Walker<'t> {
     value_scopes: Vec<ValueScope<'t>>,
 }
 
-pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
+/// `as_written`: the file's text as written, when the route's preParse hoist
+/// changed it (a Cython file): a function's signature reads it
+/// (`signatureAsWritten`), at the parameters' row and UTF-16 columns, which
+/// the Cython hook keeps.
+pub fn extract(file_path: &str, source: &str, as_written: Option<&str>) -> Result<EmitOut, String> {
     let grammar = crate::langs::grammar_for("python").ok_or("no python grammar")?;
     let t0 = std::time::Instant::now();
     let mut parser = Parser::new();
@@ -171,6 +184,8 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
 
     let mut w = Walker {
         src: source,
+        written: as_written.filter(|s| *s != source),
+        written_index: OnceCell::new(),
         file_path,
         line_starts: util::line_starts(source),
         arena: Arena::default(),
@@ -258,7 +273,7 @@ impl<'t> Walker<'t> {
     fn inside_class_like(&self) -> bool {
         self.stack
             .last()
-            .map(|s| matches!(s.kind, "class" | "struct" | "interface" | "trait" | "enum" | "module"))
+            .map(|s| matches!(s.kind, "class" | "struct" | "union" | "interface" | "trait" | "enum" | "module"))
             .unwrap_or(false)
     }
 
@@ -390,15 +405,67 @@ impl<'t> Walker<'t> {
         "<anonymous>".to_string()
     }
 
-    /// pythonExtractor.getSignature: params + ` -> returnType`.
+    /// pythonExtractor.getSignature: params + ` -> returnType`, read from the
+    /// source as written (`signatureSource`).
     fn signature_of(&self, node: Node) -> Option<String> {
         let params = node.child_by_field_name("parameters")?;
-        let mut sig = self.text(params).to_string();
+        let mut sig = self.written_text(params);
         if let Some(ret) = node.child_by_field_name("return_type") {
             sig.push_str(" -> ");
-            sig.push_str(self.text(ret));
+            sig.push_str(&self.written_text(ret));
         }
         Some(sig)
+    }
+
+    /// `getNodeText(node, this.signatureSource)`: the source as written when
+    /// preParse changed it, read at the node's row and UTF-16 columns.
+    fn written_text(&self, node: Node) -> String {
+        let Some(w) = self.written else {
+            return self.text(node).to_string();
+        };
+        let start = (node.start_position().row, self.col_of(node));
+        let end = (node.end_position().row, util::col16(self.src, &self.line_starts, node.end_position().row, node.end_byte()));
+        let index = self.written_index.get_or_init(|| WrittenIndex::new(w));
+        match (index.byte_at(w, start), index.byte_at(w, end)) {
+            (Some(s), Some(e)) if s <= e => w[s..e].to_string(),
+            _ => self.text(node).to_string(),
+        }
+    }
+
+    /// `declarationAsWritten`: the Cython declaration the source as written
+    /// holds where `node` starts (a struct, union, enum or `ctypedef`), when
+    /// preParse changed the text.
+    fn declaration_as_written(&self, node: Node) -> Option<(&'static str, Option<String>)> {
+        let w = self.written?;
+        let index = self.written_index.get_or_init(|| WrittenIndex::new(w));
+        let at = index.byte_at(w, (node.start_position().row, self.col_of(node)))?;
+        cython_declaration(&w[at..])
+    }
+
+    /// extractCythonEnumMembers: the members a statement of a Cython enum's
+    /// body names (`RED = 1`, `RED`, `RED, GREEN`), each an `enum_member`.
+    fn extract_cython_enum_members(&mut self, statement: Node<'t>) {
+        if statement.kind() != "expression_statement" {
+            return;
+        }
+        let mut names: Vec<Node<'t>> = Vec::new();
+        let only = if statement.named_child_count() == 1 { statement.named_child(0) } else { None };
+        if let Some(only) = only.filter(|n| n.kind() == "assignment") {
+            if let Some(left) = only.child_by_field_name("left").filter(|l| l.kind() == "identifier") {
+                names.push(left);
+            }
+        } else {
+            let holder = only.filter(|n| matches!(n.kind(), "tuple" | "expression_list")).unwrap_or(statement);
+            for c in holder.named_children(&mut holder.walk()) {
+                if c.kind() == "identifier" {
+                    names.push(c);
+                }
+            }
+        }
+        for name in names {
+            let text = self.text(name).to_string();
+            self.create_node("enum_member", &text, name, Extra::default());
+        }
     }
 
     /// pythonExtractor.isAsync: the PREVIOUS SIBLING token is `async`.
@@ -431,6 +498,17 @@ impl<'t> Walker<'t> {
                 self.extract_method(node);
             } else {
                 self.extract_function(node);
+            }
+            skip_children = true;
+        } else if kind == "if_statement"
+            && matches!(self.declaration_as_written(node), Some(("enum", _)))
+        {
+            // A Cython anonymous enum (`cdef enum:`, `enum: A, B`) the
+            // preParse writes as `if 1:`: its members are the file's.
+            if let Some(block) = node.child_by_field_name("consequence") {
+                for statement in block.named_children(&mut block.walk()) {
+                    self.extract_cython_enum_members(statement);
+                }
             }
             skip_children = true;
         } else if kind == "class_definition" {
@@ -539,7 +617,13 @@ impl<'t> Walker<'t> {
             docstring: docstring_for(node, self.src),
             ..Extra::default()
         };
-        let Some(row) = self.create_node("class", &name, node, extra) else { return };
+        // A Cython struct, union or enum the preParse wrote as a `class`.
+        let declared = self
+            .declaration_as_written(node)
+            .map(|(kind, _)| kind)
+            .filter(|kind| matches!(*kind, "struct" | "union" | "enum"));
+        let kind = declared.unwrap_or("class");
+        let Some(row) = self.create_node(kind, &name, node, extra) else { return };
 
         // Inheritance: `class Flask(Scaffold, Mixin):` — argument_list children.
         // A parameterized base, `class Leaf(Base[str])`, is a `subscript`
@@ -563,9 +647,12 @@ impl<'t> Walker<'t> {
         }
         self.extract_decorators_for(node, row);
 
-        self.stack.push(Scope { row, kind: "class", name });
+        self.stack.push(Scope { row, kind, name });
         let body = node.child_by_field_name("body").unwrap_or(node);
         for c in body.named_children(&mut body.walk()) {
+            if declared == Some("enum") {
+                self.extract_cython_enum_members(c);
+            }
             self.visit_node(c);
         }
         self.stack.pop();
@@ -582,10 +669,20 @@ impl<'t> Walker<'t> {
         if let Some(left) = left {
             if matches!(left.kind(), "identifier" | "constant") {
                 let name = self.text(left).to_string();
-                let signature = right.and_then(|r| util::init_signature(self.text(r)));
-                // No isConst hook ⇒ always `variable` (UPPER_CASE constants included).
+                let mut signature = right.and_then(|r| util::init_signature(self.text(r)));
+                // No isConst hook ⇒ always `variable` (UPPER_CASE constants
+                // included), but a Cython `ctypedef` the preParse wrote as
+                // `name = ...` is a type alias with its line as written.
+                let mut kind = "variable";
+                if let Some((declared, sig)) = self
+                    .declaration_as_written(node)
+                    .filter(|(kind, _)| matches!(*kind, "type_alias" | "function"))
+                {
+                    kind = declared;
+                    signature = sig;
+                }
                 let row = self.create_node(
-                    "variable",
+                    kind,
                     &name,
                     node,
                     Extra { docstring, signature, ..Extra::default() },
@@ -1155,6 +1252,151 @@ fn collapse_js_whitespace(s: &str) -> String {
 }
 
 /// LITERAL_RECEIVER_TYPES membership (shared table; python names among them).
+/// cythonDeclarationAt (languages/cython-preparse.ts): what the text as
+/// written that starts at `at` declares, where the preParse wrote a `class`
+/// or an assignment: a struct, union or enum, or a `ctypedef` (a type alias,
+/// with its line, without its comment, as the signature).
+fn cython_declaration(at: &str) -> Option<(&'static str, Option<String>)> {
+    let b = at.as_bytes();
+    let mut i = 0;
+    let mut word = || -> &str {
+        let start = i;
+        if i < b.len() && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+        }
+        let w = &at[start..i];
+        if !w.is_empty() {
+            while i < b.len() && matches!(b[i], b' ' | b'\t' | 0x0c) {
+                i += 1;
+            }
+        }
+        w
+    };
+    let lead = word();
+    let mut w = lead;
+    if matches!(w, "cdef" | "cpdef" | "ctypedef") {
+        w = word();
+    }
+    while matches!(w, "public" | "api" | "packed" | "readonly") {
+        w = word();
+    }
+    let aggregate = match w {
+        "struct" => Some("struct"),
+        "union" => Some("union"),
+        "enum" => Some("enum"),
+        _ => None,
+    };
+    if let Some(kind) = aggregate {
+        // A definition: a name (none for an anonymous enum), a C name
+        // string, then its body's `:`. Anything else is not.
+        let name = word();
+        if kind == "enum" && name == "class" {
+            word();
+        }
+        drop(word);
+        if i < b.len() && (b[i] == b'"' || b[i] == b'\'') {
+            if let Some(close) = at[i + 1..].find(b[i] as char) {
+                i += close + 2;
+                while i < b.len() && matches!(b[i], b' ' | b'\t' | 0x0c) {
+                    i += 1;
+                }
+            }
+        }
+        if i < b.len() && b[i] == b':' {
+            return Some((kind, None));
+        }
+    }
+    if lead == "ctypedef" {
+        return Some(("type_alias", Some(declaration_line(at))));
+    }
+    // A C function a `cdef extern` block declares: words (its return type,
+    // then its name) and stars, then the name's `(`.
+    let mut i = 0;
+    let mut words = 0;
+    let mut last_was_word = false;
+    loop {
+        while i < b.len() && matches!(b[i], b' ' | b'\t' | 0x0c) {
+            i += 1;
+        }
+        let c = b.get(i).copied().unwrap_or(0);
+        if c == b'*' || c == b'&' {
+            i += 1;
+            last_was_word = false;
+        } else if c == b'[' {
+            // A C++ template's arguments in the return type: `vector[int] f(`.
+            let mut depth = 0;
+            while i < b.len() {
+                if b[i] == b'[' {
+                    depth += 1;
+                } else if b[i] == b']' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            i += 1;
+            last_was_word = false;
+        } else if c == b'(' {
+            return if words >= 2 && last_was_word {
+                Some(("function", Some(declaration_line(at))))
+            } else {
+                None
+            };
+        } else if c.is_ascii_alphabetic() || c == b'_' {
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            words += 1;
+            last_was_word = true;
+        } else {
+            return None;
+        }
+    }
+}
+
+/// lineWithoutComment (cython-preparse.ts): the declaration that starts `at`,
+/// to the end of its line or of the line that closes a bracket it opens, cut
+/// at a `#` outside quotes and brackets, trailing blanks trimmed.
+fn declaration_line(at: &str) -> String {
+    let b = at.as_bytes();
+    let mut quote = 0u8;
+    let mut depth = 0i32;
+    let mut end = 0;
+    while end < b.len() {
+        let c = b[end];
+        end += 1;
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+                continue;
+            }
+            if c != b'\n' && c != b'\r' {
+                continue;
+            }
+            quote = 0; // an unclosed quote ends with its line
+        }
+        match c {
+            b'\n' | b'\r' if depth <= 0 => {
+                end -= 1;
+                break;
+            }
+            b'\'' | b'"' => quote = c,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'#' if depth <= 0 => {
+                end -= 1;
+                break;
+            }
+            _ => {}
+        }
+    }
+    at[..end].trim_end_matches([' ', '\t', '\x0c']).to_string()
+}
+
 fn is_literal_receiver(kind: &str) -> bool {
     matches!(
         kind,
@@ -1175,5 +1417,66 @@ fn opt_str(arena: &mut Arena, s: Option<&str>) -> StrRef {
     match s {
         Some(s) => arena.put(s),
         None => NONE_STR,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cython_declarations_as_written() {
+        let kind = |s: &str| cython_declaration(s).map(|(k, _)| k);
+        assert_eq!(kind("cdef struct S:"), Some("struct"));
+        assert_eq!(kind("cdef packed struct S:"), Some("struct"));
+        assert_eq!(kind("packed struct S:"), Some("struct"));
+        assert_eq!(kind("cdef public union U:"), Some("union"));
+        assert_eq!(kind("cpdef enum E:"), Some("enum"));
+        assert_eq!(kind("ctypedef enum E:"), Some("enum"));
+        assert_eq!(kind("cdef class C:"), None);
+        assert_eq!(kind("class C:"), None);
+        assert_eq!(kind("cdef struct_t x = 1"), None);
+        assert_eq!(kind("x = 1"), None);
+        assert_eq!(
+            cython_declaration("ctypedef fused real:\n    float\n"),
+            Some(("type_alias", Some("ctypedef fused real:".to_string())))
+        );
+        // The comment is cut, a `#` in a C name string is not, and CRLF ends the line.
+        assert_eq!(
+            cython_declaration("ctypedef long n_t \"x#y\"  # note\r\nz"),
+            Some(("type_alias", Some("ctypedef long n_t \"x#y\"".to_string())))
+        );
+        // An aggregate needs its body's colon: a name string may stand
+        // before it, and an anonymous enum has no name.
+        assert_eq!(
+            kind("ctypedef struct named_t \"c_named_t\":"),
+            Some("struct")
+        );
+        assert_eq!(kind("cdef enum:"), Some("enum"));
+        assert_eq!(kind("enum: A, B"), Some("enum"));
+        assert_eq!(kind("struct tm t"), None);
+        // A C function an extern block declares, over the lines its
+        // parameters span; not a call, an assignment or a struct.
+        assert_eq!(
+            cython_declaration("struct tm* to_tm(int64_t s)  # c\nx"),
+            Some(("function", Some("struct tm* to_tm(int64_t s)".to_string())))
+        );
+        assert_eq!(
+            cython_declaration("vector[int] split(const char *t)"),
+            Some((
+                "function",
+                Some("vector[int] split(const char *t)".to_string())
+            ))
+        );
+        assert_eq!(
+            cython_declaration("int f(\n    int a  # c\n) nogil\ny"),
+            Some((
+                "function",
+                Some("int f(\n    int a  # c\n) nogil".to_string())
+            ))
+        );
+        assert_eq!(kind("f(x)"), None);
+        assert_eq!(kind("x = f(1)"), None);
+        assert_eq!(kind("int* (x)"), None);
     }
 }

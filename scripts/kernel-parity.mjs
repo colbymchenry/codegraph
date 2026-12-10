@@ -359,6 +359,7 @@ const EXTS = new Map([
   ['.ts', 'typescript'], ['.mts', 'typescript'], ['.cts', 'typescript'],
   ['.tsx', 'tsx'], ['.js', 'javascript'], ['.mjs', 'javascript'],
   ['.cjs', 'javascript'], ['.jsx', 'jsx'], ['.java', 'java'], ['.py', 'python'], ['.pyw', 'python'], ['.go', 'go'],
+  ['.pyx', 'python'], ['.pxd', 'python'], ['.pxi', 'python'], // Cython rides Python (#1819)
   // C/C++ (R7a). `.h` needs CONTENT sniffing (C vs C++) — resolved per file
   // in the run loop via detectLanguage, matching the real indexer's routing.
   ['.c', 'c'], ['.h', 'detect'],

@@ -77,6 +77,15 @@ export interface KernelContractInfo {
    */
   cppMacroMethods?: string[];
   /**
+   * The language ids whose walker reads a declaration's kind and its
+   * signature from the source as written (`extractFile`'s fifth argument):
+   * Python's, for a Cython file (`declarationAsWritten`, `signatureAsWritten`).
+   * Absent on a binary built before this, which the route then treats so: a
+   * file of such a language that its hook changed goes to the wasm extractor,
+   * as the binary would read it from the text the hook wrote.
+   */
+  declarationsAsWritten?: string[];
+  /**
    * The resolution functions the binary answers (`resolveRun`), by the
    * TypeScript reference's name, in the order the binary numbers them; with
    * the members of `ResolutionContext` in the order its callbacks number them
@@ -130,7 +139,8 @@ export interface KernelModule {
    *
    * `sourceAsWritten`: the file's text before the language's preParse, passed
    * only when preParse changed it and the language's signatures read the
-   * source as written (`signatureAsWritten`: Pascal). `content` stays the
+   * source as written (`signatureAsWritten`: Pascal, and Python for a
+   * Cython file). `content` stays the
    * preParsed text the tree is built from; positions agree between the two
    * in UTF-16 units (every blank is an equal-length replacement), so the
    * kernel reads a signature from it by row and UTF-16 column. Absent, every
@@ -434,6 +444,8 @@ let kernelPreParse: ReadonlySet<string> = new Set();
 let kernelCommonJs: ReadonlySet<string> = new Set();
 /** Languages whose macro-defined methods the loaded binary mints itself. Empty when no kernel or none. */
 let kernelMacroMethods: ReadonlySet<string> = new Set();
+/** Languages whose walker the loaded binary reads declarations as written for. Empty when no kernel or none. */
+let kernelDeclarationsAsWritten: ReadonlySet<string> = new Set();
 /** The resolution functions the loaded binary answers, by name, to the id `resolveRun` takes. */
 let kernelResolve: ReadonlyMap<string, number> = new Map();
 /** The unported functions the loaded binary's callbacks name, in their order. */
@@ -520,6 +532,7 @@ export function getKernel(): KernelModule | null {
       kernelMacroMethods = new Set(
         Array.isArray(info.cppMacroMethods) ? info.cppMacroMethods.filter((l) => kernelPreParse.has(l)) : []
       );
+      kernelDeclarationsAsWritten = new Set(Array.isArray(info.declarationsAsWritten) ? info.declarationsAsWritten : []);
       // Resolution: only a binary whose context members are numbered as the
       // route numbers them, and that has the three exports.
       const membersAgree =
@@ -597,6 +610,17 @@ export function kernelMintsCppMacroMethods(language: string): boolean {
 }
 
 /**
+ * True when the kill switch is off, a verified binary is loaded, and its
+ * walker for `language` reads a declaration's kind and signature from the
+ * source as written (`contractInfo().declarationsAsWritten`: Python, for a
+ * Cython file).
+ */
+export function kernelReadsDeclarationsAsWritten(language: string): boolean {
+  if (process.env.CODEGRAPH_KERNEL === '0') return false;
+  return getKernel() !== null && kernelDeclarationsAsWritten.has(language);
+}
+
+/**
  * The id `resolveRun` takes for the resolution function `name`, when the kill
  * switch is off and a verified binary answers it; undefined otherwise.
  * (`CODEGRAPH_KERNEL_RESOLVE` is the route's own switch, read there.)
@@ -631,4 +655,5 @@ export function resetKernelForTests(): void {
   kernelPreParse = new Set();
   kernelCommonJs = new Set();
   kernelMacroMethods = new Set();
+  kernelDeclarationsAsWritten = new Set();
 }

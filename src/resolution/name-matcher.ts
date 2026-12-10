@@ -28,6 +28,7 @@ import { isTestFile, isTestPath } from '../search/query-utils';
 import { ambientModuleDeclarations, declaringFileAnswers, inBlock, isDeclarationFile, isMergedAmbientDeclaration, scanGlobalScope, type GlobalScopeScan } from './ambient-modules';
 import { leavesWorkspaceRoot } from './workspace-packages';
 import { isMinifiedContent } from '../extraction/generated-detection';
+import { CYTHON_FILE, preParseCython } from '../extraction/languages/cython-preparse';
 import { getCargoWorkspaceCrateMap, parsePackageName, parseTargetPaths, parseWorkspaceMembers } from './frameworks/cargo-workspace';
 import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInnerBlockAt, rustBoundsOf, rustFnAt, rustImplAt, splitRustTopLevel, type RustBinding, type RustClosureCallee, type RustPatternSite, type RustScopes } from './rust-scopes';
 import { lineAt, linesOf } from './synth-utils';
@@ -635,12 +636,21 @@ function isPythonProperty(node: Node, context: ResolutionContext): boolean {
 }
 
 const PYTHON_MEMBER_LINES = new WeakMap<ResolutionContext, Map<string, string[]>>();
+/**
+ * A Python file's lines, comments stripped, as the scope readers below read
+ * them. A Cython file's are its preParse's (#1819), which keeps every offset
+ * and line and reads as Python: `cdef int f(object get):` is `def f(       get):`
+ * and `cdef object get = make()` is `get = make()`, so a parameter or a local
+ * whatever its C type binds as a Python one does.
+ */
 function pythonMemberLines(filePath: string, context: ResolutionContext): string[] {
   let files = PYTHON_MEMBER_LINES.get(context);
   if (!files) { files = new Map(); PYTHON_MEMBER_LINES.set(context, files); }
   let lines = files.get(filePath);
   if (!lines) {
-    lines = stripCommentsForRegex(context.readFile(filePath) ?? '', 'python').split('\n');
+    const text = context.readFile(filePath) ?? '';
+    const python = CYTHON_FILE.test(filePath) ? preParseCython(text, /\.pxd$/i.test(filePath)) : text;
+    lines = stripCommentsForRegex(python, 'python').split('\n');
     files.set(filePath, lines);
   }
   return lines;
@@ -782,7 +792,8 @@ function pythonLineBindings(lines: string[], index: number, statements: boolean[
   if (statements[index]) for (let j = index + 1; j < lines.length && !statements[j]; j++) line += '\n' + lines[j];
   const out: PythonBinding[] = [];
   // An import statement can name `name` on a continuation line: `from x import (\n    name,\n)`.
-  const imported = statements[index] && line.includes('import') ? line.match(/^\s*(?:from\s+([\w.]+)\s+)?import\s+([\s\S]*)$/) : null;
+  // Cython's `cimport` binds as `import` does (#1819); a `.py` file never spells it.
+  const imported = statements[index] && line.includes('import') ? line.match(/^\s*(?:from\s+([\w.]+)\s+)?c?import\s+([\s\S]*)$/) : null;
   if (imported) {
     const names = imported[2]!;
     // `from x import *` can bind any name.
@@ -1233,7 +1244,7 @@ function pythonDeclaresGlobal(statement: string, name: string): boolean {
  * doesn't bind it, undefined for any other statement.
  */
 function pythonImportBinds(statement: string, name: string): Exclude<PythonReceiverBinding, string> | null | undefined {
-  const plain = /^import\s+([\s\S]+)$/.exec(statement);
+  const plain = /^c?import\s+([\s\S]+)$/.exec(statement);
   if (plain) {
     for (const part of plain[1]!.replace(/[()]/g, ' ').split(',')) {
       const m = /^([\w.]+)(?:\s+as\s+(\w+))?$/.exec(part.trim());
@@ -1243,7 +1254,7 @@ function pythonImportBinds(statement: string, name: string): Exclude<PythonRecei
     }
     return null;
   }
-  const from = /^from\s+(\.*[\w.]*)\s+import\s+([\s\S]+)$/.exec(statement);
+  const from = /^from\s+(\.*[\w.]*)\s+c?import\s+([\s\S]+)$/.exec(statement);
   if (!from) return undefined;
   for (const part of from[2]!.replace(/[()]/g, ' ').split(',')) {
     const m = /^(\w+)(?:\s+as\s+(\w+))?$/.exec(part.trim());
@@ -5851,7 +5862,8 @@ function pythonFromImports(filePath: string, context: ResolutionContext): Map<st
   if (hit) return hit;
   const names = new Map<string, string>();
   const text = context.readFile(filePath) ?? '';
-  for (const m of text.matchAll(/^\s*from\s+([\w.]+)\s+import\s+(\([^)]*\)|[^\n#]+)/gm)) {
+  // `cimport` too: Cython's from-cimport binds names as a from-import does (#1819).
+  for (const m of text.matchAll(/^\s*from\s+([\w.]+)\s+c?import\s+(\([^)]*\)|[^\n#]+)/gm)) {
     const module = m[1]!;
     for (const item of m[2]!.replace(/[()]/g, '').split(',')) {
       const bound = /(\w+)\s*$/.exec(item.trim())?.[1];
@@ -31836,7 +31848,7 @@ export function isPythonFromImportModule(ref: UnresolvedRef, context: Resolution
   }
   const name = text.trimStart();
   return name.length < text.length && name.startsWith(ref.referenceName) &&
-    /^\s+import\b/.test(name.slice(ref.referenceName.length));
+    /^\s+c?import\b/.test(name.slice(ref.referenceName.length));
 }
 
 /**
@@ -31858,7 +31870,7 @@ export function isPythonImportStatementModule(ref: UnresolvedRef, context: Resol
     before = lines![above]!.replace(/\\\s*$/, ' ') + before;
   }
   // The statement starts the line, or follows `;` or a compound statement's `:`.
-  return /(?:^|[;:])\s*import\s+(?:[\w.]+(?:\s+as\s+\w+)?\s*,\s*)*$/.test(before);
+  return /(?:^|[;:])\s*c?import\s+(?:[\w.]+(?:\s+as\s+\w+)?\s*,\s*)*$/.test(before);
 }
 
 /**

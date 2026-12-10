@@ -1871,6 +1871,13 @@ export class TreeSitterExtractor {
       this.extractFunction(node);
       skipChildren = true;
     }
+    // A Cython anonymous enum (`cdef enum:`, `enum: A, B`), which the
+    // preParse writes as `if 1:`: its members are the file's.
+    else if (nodeType === 'if_statement' && this.declarationAsWritten(node)?.kind === 'enum') {
+      const block = getChildByField(node, 'consequence');
+      for (const statement of block?.namedChildren ?? []) if (statement) this.extractCythonEnumMembers(statement);
+      skipChildren = true;
+    }
     // Check for class declarations
     else if (this.isClassTypeNode(node, nodeType)) {
       // Some languages reuse class_declaration for structs/enums (e.g. Swift)
@@ -2962,6 +2969,10 @@ export class TreeSitterExtractor {
 
   private extractClass(node: SyntaxNode, kind: NodeKind = 'class'): void {
     if (!this.extractor) return;
+    // A Cython struct, union or enum the preParse wrote as a `class`.
+    const written = kind === 'class' ? this.declarationAsWritten(node) : undefined;
+    const declared = written?.kind === 'struct' || written?.kind === 'union' || written?.kind === 'enum' ? written : undefined;
+    if (declared) kind = declared.kind;
 
     // Skip forward declarations / elaborated type references (`class Foo;`) in
     // languages that opt in — bodiless there means "not a definition", so it
@@ -3017,6 +3028,7 @@ export class TreeSitterExtractor {
     // Visit all children for methods and properties
     for (const child of body.namedChildren) {
       if (child) {
+        if (kind === 'enum' && declared) this.extractCythonEnumMembers(child);
         this.visitNode(child);
       }
     }
@@ -3336,6 +3348,38 @@ export class TreeSitterExtractor {
       }
     }
     this.nodeStack.pop();
+  }
+
+  /**
+   * The declaration the source as written holds where `node` starts, when
+   * preParse changed the text and the extractor reads it there
+   * (`declarationAsWritten`): a Cython struct, union, enum or `ctypedef`.
+   */
+  private declarationAsWritten(node: SyntaxNode): { kind: NodeKind; signature?: string } | undefined {
+    if (this.sourceAsWritten === null || !this.extractor?.declarationAsWritten) return undefined;
+    return this.extractor.declarationAsWritten(this.sourceAsWritten, node.startIndex);
+  }
+
+  /**
+   * The members a statement of a Cython enum's body names: `RED = 1`, `RED`,
+   * `RED, GREEN` (an enum written on one line), each an `enum_member` on its
+   * name, the enum's or, for an anonymous enum, the file's. Mirrored in the
+   * kernel (python.rs `extract_cython_enum_members`).
+   */
+  private extractCythonEnumMembers(statement: SyntaxNode): void {
+    let names: SyntaxNode[] = [];
+    if (statement.type === 'expression_statement') {
+      const only = statement.namedChildCount === 1 ? statement.namedChild(0) : null;
+      if (only?.type === 'assignment') {
+        const left = getChildByField(only, 'left');
+        if (left?.type === 'identifier') names = [left];
+      } else {
+        // `RED` or `RED, GREEN` (the statement holds the names) or `RED,` (a tuple).
+        const parts = only?.type === 'tuple' || only?.type === 'expression_list' ? only.namedChildren : statement.namedChildren;
+        names = parts.filter((c): c is SyntaxNode => c?.type === 'identifier');
+      }
+    }
+    for (const name of names) this.createNode('enum_member', getNodeText(name, this.source), name);
   }
 
   /**
@@ -4803,10 +4847,14 @@ export class TreeSitterExtractor {
         // Skip if name starts with lowercase and looks like a function call result
         // Python constants are usually UPPER_CASE
         const initSignature = initSignatureOf(right ? getNodeText(right, this.source) : undefined);
+        // A Cython `ctypedef`, or a C function a `cdef extern` block
+        // declares, the preParse wrote as `name = ...`.
+        const written = this.declarationAsWritten(node);
+        const declared = written?.kind === 'type_alias' || written?.kind === 'function' ? written : undefined;
 
-        assigned = this.createNode(kind, name, node, {
+        assigned = this.createNode(declared?.kind ?? kind, name, node, {
           docstring,
-          signature: initSignature,
+          signature: declared ? declared.signature : initSignature,
         });
       }
       // Walk the initializer ATTRIBUTED to the assigned name (#693). A

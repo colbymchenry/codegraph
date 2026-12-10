@@ -120,7 +120,7 @@ mod tests {
             assert!(!crate::stack::exhausted(), "the guard must not outlive the panic");
             assert_eq!(crate::stack::arena_limit(), crate::stack::ARENA_BUDGET_CAP);
         }
-        let ok = crate::guarded(Some(10_000), 6, || crate::python::extract("ok.py", "x = 1\n"));
+        let ok = crate::guarded(Some(10_000), 6, || crate::python::extract("ok.py", "x = 1\n", None));
         assert!(ok.is_ok(), "{:?}", ok.err());
     }
 
