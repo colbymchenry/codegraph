@@ -28,7 +28,7 @@ everything from the text it wrote, with four exceptions, each a flag of the extr
 | Flag | Language | What is read from the text as written |
 |---|---|---|
 | `signatureAsWritten` | Pascal; Python, for a Cython file (`.pyx`, `.pxd`, `.pxi`) | every signature |
-| `declarationAsWritten(written, offset)` | Python, for a Cython file | the kind of a class, an assignment or an `if 1:` the hook wrote over a struct, union, enum, `ctypedef` or a `cdef extern` block's C function (and a `ctypedef`'s or C function's signature, its declaration as written) |
+| `declarationAsWritten(written, offset)` | Python, for a Cython file | the kind of a class, an assignment or an `if 1:` the hook wrote over a struct, union, enum, `ctypedef` or a `cdef extern` block's C function (and a `ctypedef`'s or C function's signature, its declaration as written). The kernel reads it as written (`extractFile`'s fifth argument) when its contract lists the language in `contractInfo().declarationsAsWritten`; a binary built before that lists none, and the route hands a Cython file the hook changed to the wasm extractor |
 | `reExportAsWritten(source)` | TypeScript (and ArkTS, its extractor spread) | a re-export's import node (`importSource`): its statement and its module name, when the hook changed the text and blanks an `export type *` in the text as written |
 | `readAsWritten` + `standInStored(arena)` | JavaScript | every text: the grammar gets the rewritten text, the walker reads the file's own |
 

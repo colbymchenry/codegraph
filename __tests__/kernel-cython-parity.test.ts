@@ -19,7 +19,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { extractFromSource } from '../src/extraction';
 import { initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
-import { tryKernelExtract, getKernel, decodeExtractBuffers, resetKernelForTests } from '../src/extraction/kernel';
+import { tryKernelExtract, tryKernelExtractRaw, getKernel, decodeExtractBuffers, resetKernelForTests } from '../src/extraction/kernel';
 import { EXTRACTORS } from '../src/extraction/languages';
 import type { ExtractionResult } from '../src/types';
 
@@ -110,6 +110,37 @@ describe.skipIf(!kernelBuilt)('kernel Cython extraction parity', () => {
     assertParity('src/Torture.pyx', FIXTURE.replace(/\n/g, '\r\n'));
     // A BOM before line 1's Cython statement.
     assertParity('src/Torture.pyx', '\uFEFFcimport numpy as cnp\ncdef int first(int x):\n    return x\n' + FIXTURE);
+  });
+
+  it('a binary whose contract lists no declarationsAsWritten leaves a Cython file to the wasm extractor', () => {
+    const kernel = getKernel()!;
+    expect(kernel.contractInfo().declarationsAsWritten).toEqual(['python']);
+    const mod = kernel as unknown as { contractInfo: () => Record<string, unknown> };
+    const original = mod.contractInfo;
+    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+    try {
+      mod.contractInfo = () => {
+        const info = original.call(kernel);
+        delete info.declarationsAsWritten;
+        return info;
+      };
+      resetKernelForTests();
+      expect(getKernel()).not.toBeNull();
+      // A Cython file the hook changes: neither path reads it.
+      expect(tryKernelExtract('src/Torture.pyx', FIXTURE, 'python')).toBeNull();
+      expect(tryKernelExtractRaw('src/Torture.pyx', FIXTURE, 'python')).toBeNull();
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource('src/Torture.pyx', FIXTURE, 'python');
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(ordered(extractFromSource('src/Torture.pyx', FIXTURE, 'python'))).toEqual(ordered(viaWasm));
+      // One it leaves alone, and a .py file, are the kernel's as before.
+      expect(tryKernelExtract('src/plain.pyx', 'def f(x):\n    return x\n', 'python')).not.toBeNull();
+      expect(tryKernelExtract('src/plain.py', 'cdef = 1\n', 'python')).not.toBeNull();
+    } finally {
+      mod.contractInfo = original;
+      resetKernelForTests();
+    }
+    expect(tryKernelExtract('src/Torture.pyx', FIXTURE, 'python')).not.toBeNull();
   });
 
   it('a .pxd and a .pxi', () => {

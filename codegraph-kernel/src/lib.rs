@@ -146,6 +146,14 @@ pub struct ContractInfo {
     /// result. `extract_file` mints none. Absent on a binary built before
     /// this, for which the route runs the TypeScript pass as before.
     pub cpp_macro_methods: Vec<String>,
+    /// The language ids whose walker reads a declaration's kind and its
+    /// signature from the source as written (`extract_file`'s
+    /// `source_as_written`): Python's, for a Cython file (`declarationAsWritten`,
+    /// `signatureAsWritten`), whose hook writes a struct as a `class` and blanks
+    /// the C types a signature shows. Absent on a binary built before this,
+    /// which the route then treats so: a file of such a language that its
+    /// hook changed goes to the wasm extractor.
+    pub declarations_as_written: Vec<String>,
     /// The resolution functions this binary answers (`resolve::RESOLVE`), by
     /// the TypeScript reference's name, in the order `resolve_run` numbers
     /// them. Absent on a binary built before resolution, for which the route
@@ -185,6 +193,7 @@ pub fn contract_info() -> ContractInfo {
         pre_parse: preparse::PRE_PARSE.iter().map(|s| s.to_string()).collect(),
         common_js_requires: commonjs::COMMON_JS.iter().map(|s| s.to_string()).collect(),
         cpp_macro_methods: vec!["cpp".to_string()],
+        declarations_as_written: vec!["python".to_string()],
         resolve: resolve::RESOLVE.iter().map(|s| s.to_string()).collect(),
         resolve_members: resolve::context::MEMBERS.iter().map(|s| s.to_string()).collect(),
         resolve_helpers: resolve::context::HELPERS.iter().map(|s| s.to_string()).collect(),

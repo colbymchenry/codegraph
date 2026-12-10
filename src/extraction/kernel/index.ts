@@ -134,6 +134,7 @@ import {
   kernelAppliesPreParse,
   kernelWritesCommonJsRequires,
   kernelMintsCppMacroMethods,
+  kernelReadsDeclarationsAsWritten,
   type KernelBuffers,
   type KernelModule,
 } from './loader';
@@ -147,7 +148,7 @@ import {
 
 export { getKernel, kernelSupports, kernelReadsDocument, kernelAppliesPreParse, resetKernelForTests } from './loader';
 export { kernelWritesCommonJsRequires } from './loader';
-export { kernelMintsCppMacroMethods } from './loader';
+export { kernelMintsCppMacroMethods, kernelReadsDeclarationsAsWritten } from './loader';
 export { decodeExtractBuffers } from './decode';
 
 /**
@@ -691,6 +692,22 @@ function signatureSourceFor(source: string, pre: string, language: Language): st
 }
 
 /**
+ * Whether the loaded binary would read a hoisted file from the text its hook
+ * wrote where the reference reads a declaration's kind and signature from the
+ * text as written (`declarationAsWritten`: a Cython file): a binary built
+ * before `contractInfo().declarationsAsWritten` does, so such a file is the
+ * wasm extractor's.
+ */
+function declarationsReadElsewhere(source: string, pre: string | undefined, language: Language): boolean {
+  return (
+    pre !== undefined &&
+    pre !== source &&
+    EXTRACTORS[language]?.declarationAsWritten !== undefined &&
+    !kernelReadsDeclarationsAsWritten(language)
+  );
+}
+
+/**
  * A Delphi form (`.dfm`, `.fmx`, the extension lowercased, as
  * extractFromSource tests it) is language `pascal` but is no Pascal source: it
  * is a document of kind `dfm` (documentKindOf), which the kernel reads with
@@ -994,6 +1011,7 @@ export function tryKernelExtractRaw(
   // Undefined: the kernel applies the language's hook itself (hoistedSource).
   const pre = hoistedSource(filePath, source, language, documentKind);
   if (pre !== undefined && pre !== source && !pre.isWellFormed()) return null;
+  if (declarationsReadElsewhere(source, pre, language)) return null;
   // Its signatures come from the source as written, which needs the decoded path.
   if (pre !== undefined && keepsReExportsAsWritten(source, pre, language)) return null;
   // For the text as written when the kernel applies the hook, which moves it
@@ -1112,6 +1130,7 @@ export function tryKernelExtract(
   // it cannot hold.
   const pre = hoistedSource(filePath, source, language, documentKind);
   if (pre !== undefined && pre !== source && !pre.isWellFormed()) return null;
+  if (declarationsReadElsewhere(source, pre, language)) return null;
   // For the text as written when the kernel applies the hook, which moves it
   // to the text the hook wrote where that is longer (ranPast).
   const budgetMs = indexParseBudgetMs((pre ?? source).length);
