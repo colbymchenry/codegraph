@@ -233,10 +233,157 @@ the context, as a **host helper** (`HELPERS` in `context.rs`, `registerHostHelpe
 kernel-route.ts, numbered from 64 in the callbacks): the TypeScript function runs for the current
 reference and through the same context view, and its answer crosses as JSON. `matchCppConstructor`
 calls `resolveCppAliasedType` (cpp-type-aliases.ts, 956 lines) so; when that module is ported, the
-port calls the Rust function and the helper goes. `stripCommentsForRegex(text, 'javascript')` is the
-stripper the CommonJS pass already ported (`commonjs::strip_c_style`); `blankStringContents` is
-ported in `resolve/strip.rs` for the callers here (the rest of strip-comments.ts goes with the shared
-leaves).
+port calls the Rust function and the helper goes. strip-comments.ts, jsx-code.ts and
+cpp-raw-strings.ts are ported whole: see "The text leaves" below.
+
+## The text leaves (strip-comments, jsx-code, cpp-raw-strings)
+
+Almost every resolution function reads source text through three small modules: it strips
+comments (and strings) before it runs a pattern, reads a JSX file as code, or asks which lines of a
+C++ file a raw string or a block comment covers. They are ported whole, statement for statement,
+so a later port calls Rust for them and never a host helper. Nothing is routed by them: they are
+leaves a ported function calls.
+
+| Reference | Port | What a port calls |
+|---|---|---|
+| `stripCommentsForRegex(content, lang)` | `resolve/strip.rs` | `strip::strip_comments_for_regex(&units, lang)` (a `Vec<u16>` of the same length); each stripper alone: `strip_python`, `strip_ruby`, `strip_rust`, `strip_erlang`, `strip_php`, `strip_go`, `strip_c_style(&units, single_quotes)`; `strip_comments_javascript` |
+| `blankStringContents(text, regexLiterals?)` | `resolve/strip.rs` | `strip::blank_string_contents(&units, Some(&mut offsets))` or `None` |
+| `templateLiteralTextAt(src)` | `resolve/strip.rs` | `strip::template_literal_text_at(&units)`: `None` (the reference's `null`) or a `TemplateText` whose `.at(offset as f64)` is the closure's answer |
+| `REGEX_START_BEFORE.test(w)`, `REGEX_AFTER_KEYWORD.test(w)` | `resolve/strip.rs` | `strip::regex_start_before(w)`, `strip::regex_after_keyword(w)` |
+| `jsxCode(src)` | `resolve/jsx_code.rs` | `jsx_code::jsx_code(&units)`: `Option<Vec<u16>>` |
+| `cppNonCodeLines(file, context)` | `resolve/cpp_raw_strings.rs` | `cpp_raw_strings::cpp_non_code_lines(file, ctx)`: an `Rc<NonCodeLines>`, `.get(line)` as the map's `get` |
+| `cppLiteralsBlanked(text, line, rawLines)` | `resolve/cpp_raw_strings.rs` | `cpp_raw_strings::cpp_literals_blanked(&line_units, line, &raw)` |
+| `clearCppRawStringMemos(context)` | the epoch | nothing: see below |
+
+Every offset, column and length is a UTF-16 code unit; a text may hold a lone surrogate, `\r`
+without `\n`, U+2028, U+2029 or a NUL, and each port reads it as the reference does. The base's
+`matchJsSuperCall` port now calls these (`strip_comments_javascript`, which is
+`strip_c_style(&units, true)`, and `blank_string_contents(…, None)`); `commonjs::strip_c_style`, the
+CommonJS pass's copy of the same stripper, is left where it is, and a Rust test holds the two equal.
+
+**The memo of `cppNonCodeLines`.** The reference keeps its answer per context object and file
+(`RAW_STRING_LINES`, a `WeakMap`), dropped by `clearCppRawStringMemos` in the resolver's
+`clearCaches`. The port keeps it through `Context::file_memo` / `keep_file_memo`, a context's way to
+keep a value a port derives from one file's text (not a member: no host call). `JsContext` keeps it
+beside `readFile`'s own answer: under the session's text view, with `readFile`'s rule (the epoch),
+counted in the thread's byte budget, and freed when the epoch moves, which `clearCaches` does. So
+nothing in the kernel clears it by name, and there is no process-wide cache. A context that keeps
+nothing (a context no resolver made, which the route answers by callbacks alone) reads the file
+again on each call; the reference's `WeakMap` would keep it for that context object, which differs
+only if such a context's `readFile` answers differently over time. `DataContext` keeps it per
+object, as one context object does.
+
+**Patterns.** All seven are written by hand beside their JavaScript source, because each runs once
+per character, per `/` or per quote, where a general pattern engine would cost more than the test: `REGEX_START_BEFORE`, `REGEX_AFTER_KEYWORD`,
+`/[\w$]/` (strip.rs); `/(?:u8|[uUL])?R$/`, `/^[^\s()\\]*$/` (cpp_raw_strings.rs); `/[\r\n]/` and
+`/[^\r\n]/g` in `blankRanges` (jsx_code.rs). Each module's comment says how.
+
+**Quirks kept** (each module's comment has the full list): the strippers blank comments and
+Python's triple-quoted strings only, keep each `\n` and blank a `\r`; a string ends at `\n`, never at
+`\r`, U+2028 or U+2029, and an escape skips the unit after it, a `\n` too; C-style mode without
+single quotes (Java, C#, Swift, C, C++) reads `'"'` as opening a string at its `"`, and a backtick
+opens a string over lines in every C-style language; Ruby's `=begin` counts after spaces and tabs only
+(a `\r` ends a line's start) and `=beginx` counts; Rust's block comments nest and a lifetime `'a`
+hides a comment opener up to the next `'` on its line; Erlang's `$` takes the next unit as data;
+`stripCommentsForRegex` returns a text of an unknown language as it is. `blankStringContents` reads a
+`/` as a regex literal from the 32 units before it (`^` is that window's start, so 32 units of white
+space open a regex), blanks an escaped `\n` with its backslash (the line count changes) and keeps a
+template's own `\n`s. `templateLiteralTextAt` looks back past spaces, tabs, `\n` and `\r` only, and
+reads `REGEX_AFTER_KEYWORD` on the 11 units up to the word unit before a `/`. `jsxCode`'s white space
+is eight units (U+2028, U+2029 and every other unit above 127 but U+00A0 and U+FEFF is an
+identifier's unit, a lone surrogate too), a string ends at `\n` or `\r` but an escape takes `\r\n`
+whole, a `}` closing an interpolation leaves "the last token ends an expression" as the code inside
+left it, the steps are counted (four a unit plus 65,536) over every reading together and at most 64
+elements are read again. `cppNonCodeLines` cuts lines at `\n` only and does not count a `\r` in a
+column, takes a raw string's delimiter only within 16 units with no white space, `)` or `\`, and keeps
+a line only for a range wider than 0; `cppLiteralsBlanked` blanks a raw range whole, past the line's
+end too, and counts an entry with no ranges as an entry.
+
+**Where the reference reads more than the text.** Each of these is kept equal in output and made
+linear in the port; the reference is not fixed here (the growth table below measures them):
+`BlankedText.blank` looks for the next `\n` past each blanked range (a text of one line with many
+comments reads to its end for each); a `/` that may open a regex literal and does not close is read
+to the end of its line from each such `/` (blankStringContents, templateLiteralTextAt and jsxCode's
+`regexEnd`; the port's `SlashScan` keeps its answers by offset and class once it has read past twice
+the text); `cppNonCodeLines`'s `seek` and `mark` look past the range for a `\n` and count `\r`s from
+the line's start for each mark, and look for the `(` after each `R"` to the end of the file (only 17
+units can give a delimiter); `cppLiteralsBlanked` tests each quote against every range of its line.
+
+**Steps** (`debugResolveStep`): each function by its reference's name (`stripCommentsForRegex` with
+the language as `arg`, `blankStringContents`, `blankStringContentsRegexLiterals`,
+`templateLiteralTextAt`, `regexStartBefore`, `regexAfterKeyword`, `jsxCode`, `cppNonCodeLines`,
+`cppLiteralsBlanked` with `arg` `[line, [...rawLines]]`) and each stripper alone (`stripPython`,
+`stripRuby`, `stripRust`, `stripErlang`, `stripPhp`, `stripGo`, `stripCStyle`,
+`stripCStyleSingleQuotes`). Three forms: the name with a text (the answer as JSON); `json:<name>` with
+a JSON list of inputs, each as `JSON.stringify` writes it (so a lone surrogate crosses), and a JSON
+list of answers; `time:<name>` with one input as JSON, answering the milliseconds the port took.
+Answers that are not text are JSON: the offsets of `regexLiterals` (`{"text":…,"regexLiterals":[…]}`),
+the map of `cppNonCodeLines` (`[...map]`), and `templateLiteralTextAt`'s answers at every offset from
+-1 to the length + 1 (a string of `1` and `0`, or `null`).
+
+**Proof** (`scripts/resolve-leaves-parity.mjs`, `scripts/resolve-leaves-lib.mjs`,
+`__tests__/kernel-resolve-leaves.test.ts`): each function's steps give the reference's answer, as JSON text, on:
+
+- **Real projects**: 38 shallow clones, three or more per family the strippers serve (Python,
+  Ruby, Rust, Erlang, PHP, Go, JavaScript, JSX, TSX, Java, C#, Swift, C, C++): 9,668 source files,
+  each as written, three damaged copies (cut, spliced, a quote or comment opener dropped or added)
+  and four scrambled ones (lines shuffled, tokens of the functions' vocabulary inserted), 67,676
+  copies, every function on every text (every stripper, whatever the file's language; the
+  predicates on the windows before each `/`; `cppLiteralsBlanked` on each line with its file's raw
+  ranges): 0 differences.
+- **Every text of a few tokens** over each function's own alphabet (its quotes, escapes, comment
+  openers and closers, `\n`, `\r`, a letter, and what its syntax turns on): up to 6 to 9 tokens,
+  as many as about three minutes of one core allows: 18 to 153 million texts a function (835 million
+  in all), `stripCommentsForRegex` 3.3 million in each of its 14 languages: 0 differences.
+- **Random texts**: a million a function, up to 60 tokens of the alphabet and of units a scanner
+  might mistake (U+2028, U+2029, NUL, lone surrogates, astral characters, `\r\n`, U+FEFF): 0
+  differences.
+- The test file: the references' own cases and every quirk above (with CRLF line ends too), the
+  windows' edges, jsxCode's two bounds (one case where the step budget decides), the enumeration at a
+  size that runs in seconds, random texts, this repository's sources, and a text of megabytes for
+  each function on the shapes where the reference reads more than the text, bounded in time and
+  checked against an answer built by hand and held to the reference on a small copy.
+
+**Growth** (`resolve-leaves-parity.mjs growth`: 13 functions on 16 shapes at 0.3, 1.2 and 3.9 MB,
+milliseconds, median of three interleaved runs, the port's time taken inside the kernel with its
+answer written as JSON; one Apple silicon machine under the heavy lock, with other jobs' single-core
+sweeps beside it). The port is linear on all 208: 3.9 MB costs 9 to 21 times 0.3 MB (13 for
+linear), the widest being `templateLiteralTextAt` on strings, whose step asks the answer at every
+offset (a binary search each). The reference is not linear on these shapes (a size is skipped when
+the last time grown with the square of the size would pass 20 seconds):
+
+| Function | Shape | Reference | Port |
+|---|---|---|---|
+| `stripCommentsForRegex`, C-style (both modes), PHP, Go, Rust | one line of `/* c */ x; ` | 96–114 / 1,467–1,707 / 15,651–18,230 | 1.3–1.4 / 4.8–5.9 / 16–23 |
+| C-style without single quotes | one line of `'/**/' ` | 151 / 2,352 / skipped | 1.4 / 5.9 / 19.9 |
+| `blankStringContents` | one line of `(/[ ` | 56,299 / skipped / skipped | 6.0 / 21.3 / 73.5 |
+| `blankStringContents` | one line of `x = /[ ` | 33,243 / skipped / skipped | 4.2 / 18.5 / 61.5 |
+| `templateLiteralTextAt` | `(/[ ` / `x = /[ ` | 44,839 / 23,308 at 0.3 MB, the rest skipped | 4.8–3.7 / 15.2–14.1 / 53.0–47.0 |
+| `jsxCode` | `(/[ ` / `x = /[ ` | 48,365 / 27,832 at 0.3 MB, the rest skipped | 5.8–4.4 / 23.4–17.6 / 78.1–58.2 |
+| `cppNonCodeLines` | one line of `/* c */ x; ` | 306 / 4,665 / skipped | 4.7 / 16.3 / 54.6 |
+| `cppNonCodeLines` | `R"` repeated | 281 / 4,200 / skipped | 1.3 / 5.0 / 16.2 |
+
+`cppLiteralsBlanked`'s test of each quote against every range of its line is not in the table (the
+growth shapes give a line few ranges with quotes); the test file's megabyte case has that shape.
+
+**Planted faults**, one at a time in a copy, each built into a binary of its own and run through
+the Rust tests, the test file, the enumeration (a small size), a hundred thousand random texts a
+function and thirteen of the projects:
+
+| Fault | Refused by |
+|---|---|
+| an escape skipped one unit short (the strippers' strings) | Rust tests, test file, enumeration, random, projects |
+| a `\n` blanked by `BlankedText` | Rust tests, test file, enumeration, random, projects |
+| PHP's backtick forgotten as a quote | test file, enumeration, random, projects |
+| a raw string's delimiter compared one unit short | Rust tests, test file, enumeration, random, projects |
+| `REGEX_START_BEFORE` read on 31 units, not 32 | test file (the windows' edges), projects |
+| a column counted in characters (a surrogate pair as one) | test file, random, projects |
+| the slash scan's kept answers keyed by offset alone | Rust tests; the test file once it had the case of a slash read in a class by long scans and later out of one |
+| `default` dropped from jsxCode's keywords | the test file, once it had each keyword right before a `<` and a `/` (before, nothing: `default:` resets the state at its colon) |
+| `REGEX_AFTER_KEYWORD` read on 10 units, not 11 | test file (the windows' edges) |
+
+The enumeration does not reach the windows' edges (32 and 11 units) nor astral characters in C++;
+the written cases and the real projects do.
 
 ## Adding a function: the recipe
 

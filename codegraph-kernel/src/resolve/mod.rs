@@ -17,11 +17,13 @@
 
 pub mod context;
 pub mod cpp_constructor;
+pub mod cpp_raw_strings;
 pub mod data_context;
 pub mod js;
 pub mod js_context;
 pub mod js_super_calls;
 pub mod json;
+pub mod jsx_code;
 pub mod node;
 pub mod outcome;
 pub mod probe;
@@ -58,12 +60,12 @@ pub fn guarded_run(id: u32, r: &Ref, context: &dyn Context) -> Result<Outcome, S
 /// for the differential tests against the TypeScript function.
 pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
     use json::Json;
+    // A module's own steps, one line a module (`None`: not a name it knows).
+    if let Some(out) = strip::debug_step(name, text, arg) { return out; }
+    if let Some(out) = jsx_code::debug_step(name, text, arg) { return out; }
+    if let Some(out) = cpp_raw_strings::debug_step(name, text, arg) { return out; }
     let units = js::units(text);
-    let units_json = |u: &[u16]| String::from_utf16(u).map(|s| Json::Str(s).to_text()).map_err(|_| "a lone surrogate".to_string());
     match name {
-        "blankStringContents" => units_json(&strip::blank_string_contents(&units)),
-        "stripCommentsForRegexJavascript" => units_json(&strip::strip_comments_javascript(&units)),
-        "regexStartBefore" => Ok(strip::regex_start_before(&units).to_string()),
         "splitLines" => {
             let lines: Result<Vec<Json>, String> =
                 js_super_calls::split_lines(&units).iter().map(|l| String::from_utf16(l).map(Json::Str).map_err(|_| "a lone surrogate".into())).collect();

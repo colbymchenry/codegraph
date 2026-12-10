@@ -60,6 +60,8 @@ enum Answer {
     Mappings(Rc<Vec<ImportMapping>>),
     ReExports(Rc<Vec<ReExport>>),
     Pairs(Rc<Vec<(String, String)>>),
+    /// A port's value derived from a file's text (`Context::file_memo`), and its bytes.
+    Memo(Rc<dyn std::any::Any>, usize),
 }
 
 fn node_bytes(n: &Node) -> usize {
@@ -99,6 +101,7 @@ impl Answer {
                 ReExport::Namespace { exported_name, source } => exported_name.len() + source.len(),
             }).sum::<usize>(),
             Answer::Pairs(p) => p.iter().map(|(a, b)| a.len() + b.len() + 48).sum(),
+            Answer::Memo(_, bytes) => *bytes,
         }
     }
 }
@@ -1001,6 +1004,19 @@ impl Context for JsContext<'_> {
             }
         }
     }
+
+    // A port's per-file value is kept beside `readFile`'s answer: under the
+    // text view, with `readFile`'s rule (the epoch), within the budget. The key
+    // starts with a unit no member's key starts with (`key` writes 1 or 2 first).
+    fn file_memo(&self, kind: &'static str, file: &str) -> Option<Rc<dyn std::any::Any>> {
+        match self.cached(Member::ReadFile, &format!("\u{3}{kind}\u{0}{file}")) {
+            Some(Answer::Memo(v, _)) => Some(v),
+            _ => None,
+        }
+    }
+    fn keep_file_memo(&self, kind: &'static str, file: &str, value: Rc<dyn std::any::Any>, bytes: usize) {
+        self.keep(Member::ReadFile, &format!("\u{3}{kind}\u{0}{file}"), Answer::Memo(value, bytes));
+    }
 }
 
 #[cfg(test)]
@@ -1067,5 +1083,24 @@ mod tests {
         enter(7100, 2, 1);
         assert_eq!(kept_bytes(), 0);
         drop_session(7100);
+    }
+
+    /// A port's per-file value (`file_memo`) is kept as `readFile`'s answer is:
+    /// counted in the budget, freed at once when the epoch moves, never by a
+    /// generation alone.
+    #[test]
+    fn a_file_memo_goes_with_the_epoch() {
+        with_session(7200, |_| ());
+        enter(7200, 1, 1);
+        let memo = Answer::Memo(Rc::new(5u32), 4000);
+        keep_answer(7200, false, (1, Member::ReadFile, "\u{3}cppNonCodeLines\u{0}a.cc".into()), memo);
+        assert_eq!(session_sizes(7200), (1, 0));
+        assert!(kept_bytes() >= 4000);
+        enter(7200, 1, 2);
+        assert_eq!(session_sizes(7200), (1, 0), "a generation keeps it");
+        enter(7200, 2, 2);
+        assert_eq!(session_sizes(7200), (0, 0), "the epoch frees it");
+        assert_eq!(kept_bytes(), 0);
+        drop_session(7200);
     }
 }

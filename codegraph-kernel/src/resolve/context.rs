@@ -321,6 +321,18 @@ pub trait Context {
     /// the current reference: `None` for `undefined` (not an alias), `Some(None)`
     /// for `null` (an alias that names no particular class).
     fn resolve_cpp_aliased_type(&self, raw_type: &str) -> Option<Option<CppAliasedType>>;
+
+    /// A value a port derives from one file's text where the reference keeps
+    /// it per context object (`WeakMap<ResolutionContext, Map<file, …>>`,
+    /// dropped by the resolver's `clearCaches`), by the port's `kind`: kept as
+    /// `readFile`'s own answer is (`JsContext`: the session, its text view, the
+    /// epoch, the byte budget). `None` when nothing is kept. Not a member of
+    /// `ResolutionContext`: no host call.
+    fn file_memo(&self, _kind: &'static str, _file: &str) -> Option<Rc<dyn std::any::Any>> {
+        None
+    }
+    /// Keep `value` (about `bytes` bytes) for `file_memo`; a context that keeps nothing drops it.
+    fn keep_file_memo(&self, _kind: &'static str, _file: &str, _value: Rc<dyn std::any::Any>, _bytes: usize) {}
 }
 
 /// The host functions (unported dependencies) by name, in the order the
