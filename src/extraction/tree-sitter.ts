@@ -8716,9 +8716,11 @@ export class TreeSitterExtractor {
    * Extract inheritance relationships
    */
   private extractInheritance(node: SyntaxNode, classId: string): void {
-    // Haskell: `instance Show Foo` implements the class it names.
-    if (node.type === 'instance' && HASKELL_FAMILY.has(this.language)) {
-      const cls = getChildByField(node, 'name');
+    // Haskell: `instance Show Foo` implements the class it names, and Daml's
+    // `interface instance Batch for T` the interface.
+    const implementedField = node.type === 'instance' ? 'name' : node.type === 'interface_instance' ? 'interface' : undefined;
+    if (implementedField && HASKELL_FAMILY.has(this.language)) {
+      const cls = getChildByField(node, implementedField);
       if (cls) {
         this.unresolvedReferences.push({
           fromNodeId: classId,

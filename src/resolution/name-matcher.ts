@@ -39158,10 +39158,13 @@ export function matchReference(
     if (target && (target.kind === 'variable' || target.kind === 'constant') && !isRFunctionValue(target, context)) return null;
   }
   // Whatever strategy found it, an instance's method is not reached by name,
-  // nor a definition in a module the file cannot see.
+  // nor a definition in a module the file cannot see; and an instance of a
+  // synonym implements the class the synonym names.
   if (result && HASKELL_FAMILY.has(ref.language)) {
     const target = context.getNodeById?.(result.targetNodeId);
     if (target && (isHaskellInstanceMember(target) || isOutOfHaskellScope(target, ref, context))) return null;
+    const named = target && isInheritanceRef(ref) ? haskellSynonymTarget(target, context) : undefined;
+    if (named) return { ...result, targetNodeId: named.id };
   }
   // C has no methods, and C code cannot call a C++ one: hiredis' function
   // pointer `c->funcs->read(c, buf, …)` is no Qt adapter's `read`.
@@ -39610,6 +39613,18 @@ function haskellNamed(name: string, context: ResolutionContext): { reachable: No
     named.set(name, known);
   }
   return known;
+}
+
+/**
+ * The class or interface a Haskell-family synonym names in its own module:
+ * daml-finance's `type I = Batch` beside `interface Batch`.
+ */
+function haskellSynonymTarget(alias: Node, context: ResolutionContext): Node | undefined {
+  if (alias.kind !== 'type_alias') return undefined;
+  const line = context.getFileLines?.(alias.filePath)?.[alias.startLine - 1] ?? context.readFile(alias.filePath)?.split(/\r?\n/)[alias.startLine - 1] ?? '';
+  const named = new RegExp(`^\\s*type\\s+${escapeRegExp(alias.name)}\\s*=\\s*([A-Z][\\w']*)\\s*(?:--.*)?$`).exec(line)?.[1];
+  const module = alias.qualifiedName.slice(0, Math.max(0, alias.qualifiedName.lastIndexOf('::')));
+  return named ? context.getNodesByQualifiedName(`${module}::${named}`).find(isSupertypeTarget) : undefined;
 }
 
 /**
