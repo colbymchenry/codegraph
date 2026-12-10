@@ -7,6 +7,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src';
 import { extractFromSource } from '../src/extraction';
+import { hasSynthesisPattern } from '../src/resolution/callback-synthesizer';
 import { detectLanguage, initGrammars, isSourceFile, loadGrammarsForLanguages } from '../src/extraction/grammars';
 
 beforeAll(async () => {
@@ -32,27 +33,19 @@ urlEncode = escape
 multi :: Int -> Int
 multi 0 = 0
 multi n = n
-`;
-    const result = extractFromSource('M.hs', code);
-    // The type lives in a separate sibling declaration, so this only works if
-    // getSignature correlates the two by name.
-    expect(result.nodes.find((n) => n.name === 'urlEncode')?.signature).toBe('Text -> Text');
-    // Still found across the intervening clause of a multi-clause definition.
-    expect(result.nodes.find((n) => n.name === 'multi')?.signature).toBe('Int -> Int');
-  });
 
-  it('does not mint a function for the type-level arrow', () => {
-    const code = `
-module M where
-
-handle :: Request a -> Env m a
-handle req = run req
+first, second :: Pair -> Int
+first (Pair a _) = a
+second (Pair _ b) = b
 `;
-    const result = extractFromSource('M.hs', code);
-    // `Request a -> Env m a` is ALSO a `function` node in this grammar, with
-    // no name. Left alone, every arrow in every signature becomes a symbol.
-    const functions = result.nodes.filter((n) => n.kind === 'function');
-    expect(functions.map((n) => n.name)).toEqual(['handle']);
+    // No signature's arrow is a definition, though the grammar calls it a `function` too.
+    expect(extractFromSource('M.hs', code).nodes.filter((n) => n.kind === 'function').map((n) => [n.name, n.signature]))
+      .toEqual([
+        ['urlEncode', 'Text -> Text'],
+        ['multi', 'Int -> Int'],
+        ['first', 'Pair -> Int'],
+        ['second', 'Pair -> Int'],
+      ]);
   });
 
   it('extracts data types, newtypes, type synonyms, and each name of a record field', () => {
@@ -252,12 +245,31 @@ x \`plus\` y = x
       .toEqual(['K::Show (Proxy (a))', 'K::Show (Proxy (a))::show']);
   });
 
-  it('records that an instance implements its class', () => {
-    const result = extractFromSource('Shapes.hs', shapes);
-    const instance = result.nodes.find((n) => n.kind === 'class' && n.name === 'HasArea Shape')!;
-    expect(result.unresolvedReferences).toContainEqual(
-      expect.objectContaining({ fromNodeId: instance.id, referenceName: 'HasArea', referenceKind: 'implements' })
-    );
+  it('links dispatch again when a sync changes a file that holds an instance', () => {
+    expect(hasSynthesisPattern('Cube.hs', 'module Cube where\n\ninstance Solid Cube where\n  volume _ = 1\n')).toBe(true);
+    expect(hasSynthesisPattern('Cube.hs', 'module Cube where\n\nvolume :: Cube -> Double\nvolume _ = 1\n')).toBe(false);
+  });
+
+  it('declares a class\'s methods, and makes an instance\'s definitions its methods', () => {
+    const code = `module Geometry where
+
+class Solid a where
+  -- | Square units.
+  volume, surface :: a -> Double
+  describe :: a -> String
+  describe _ = "solid"
+
+instance Solid Cube where
+  volume (Cube s) = s * s * s
+`;
+    const methods = extractFromSource('Geometry.hs', code).nodes.filter((n) => n.kind === 'method');
+    expect(methods.map((n) => [n.qualifiedName, n.signature ?? null, n.docstring ?? null])).toEqual([
+      ['Geometry::Solid::volume', 'a -> Double', 'Square units.'],
+      ['Geometry::Solid::surface', 'a -> Double', 'Square units.'],
+      // The default definition is the method, and takes the signature.
+      ['Geometry::Solid::describe', 'a -> String', null],
+      ['Geometry::Solid Cube::volume', null, null],
+    ]);
   });
 
   describe('once resolved', () => {
@@ -300,6 +312,41 @@ x \`plus\` y = x
         'instantiates Data.Stack::Point',
       ]));
       expect(edges).not.toContain('calls Other::sink');
+    });
+
+    it('calls a class method through the class, which runs each instance\'s definition', async () => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-haskell-'));
+      fs.writeFileSync(path.join(dir, 'Geometry.hs'), `module Geometry where
+
+class Solid a where
+  volume :: a -> Double
+
+data Cube = Cube Double
+data Ball = Ball Double
+
+instance Solid Cube where
+  volume (Cube s) = s * s * s
+
+instance Solid Ball where
+  volume (Ball r) = 4 * r * r * r
+
+instance Show Cube where
+  show (Cube s) = "cube " ++ show s
+`);
+      fs.writeFileSync(path.join(dir, 'Main.hs'),
+        'module Main where\n\nimport Geometry\n\nmain :: IO ()\nmain = putStrLn (show (volume (Cube 1)))\n');
+      cg = await CodeGraph.init(dir, { index: true });
+      cg.resolveReferences();
+      const calls = (qualifiedName: string) => {
+        const from = cg!.getNodesByQualifiedName(qualifiedName)[0]!;
+        return cg!.getOutgoingEdges(from.id).filter((e) => e.kind === 'calls')
+          .map((e) => cg!.getNode(e.target)!.qualifiedName).sort();
+      };
+      // `show` is Prelude's: the project's one instance of it is not what a bare name calls.
+      expect(calls('Main::main')).toEqual(['Geometry::Solid::volume']);
+      expect(calls('Geometry::Solid::volume')).toEqual(['Geometry::Solid Ball::volume', 'Geometry::Solid Cube::volume']);
+      // Nor inside the instance: `show s` shows a Double.
+      expect(calls('Geometry::Show Cube::show')).toEqual([]);
     });
 
     it('never links a call to a same-named definition in another language', async () => {

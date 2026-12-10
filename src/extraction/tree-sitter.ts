@@ -2615,7 +2615,9 @@ export class TreeSitterExtractor {
     const isStatic = this.extractor.isStatic?.(node);
     const returnType = this.extractor.getReturnType?.(node, this.source);
 
-    const funcNode = this.createNode('function', name, node, {
+    // Haskell: a class's or an instance's definitions are its methods.
+    const kind = haskellLike && this.isInsideClassLikeNode() ? 'method' : 'function';
+    const funcNode = this.createNode(kind, name, node, {
       docstring,
       signature,
       visibility,

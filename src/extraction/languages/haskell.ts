@@ -59,9 +59,7 @@ function signatureOf(node: SyntaxNode, source: string): SyntaxNode | undefined {
   if (!name) return undefined;
   let sib = node.previousNamedSibling;
   for (let hops = 0; sib && hops < SIGNATURE_LOOKBACK; hops++) {
-    const sigName = sib.type === 'signature' ? getChildByField(sib, 'name') : null;
-    const used = sigName && unwrapped(sigName);
-    if (used && getNodeText(used, source) === name) return sib;
+    if (sib.type === 'signature' && signatureNames(sib).some((n) => getNodeText(n, source) === name)) return sib;
     sib = sib.previousNamedSibling;
   }
   return undefined;
@@ -85,7 +83,24 @@ export function haddockFor(node: SyntaxNode, source: string): string | undefined
   return text.replace(opener, '').replace(/-\}$/, '').replace(/^\s*--\s?/gm, '').trim() || undefined;
 }
 
-/** What a definition or case alternative binds: its patterns, or a definition written infix's operands. */
+/** The names a signature declares: `f :: T`, `f, g :: T`, or `(<+>) :: T`. */
+function signatureNames(signature: SyntaxNode): SyntaxNode[] {
+  // Asked for `name`, the grammar answers a list's first.
+  const list = getChildByField(signature, 'names');
+  const names = list ? list.childrenForFieldName('name') : [getChildByField(signature, 'name')];
+  return names.map((n) => n && unwrapped(n)).filter((n): n is SyntaxNode => !!n);
+}
+
+function hasDefinitionAfter(signature: SyntaxNode, name: string, source: string): boolean {
+  let sib = signature.nextNamedSibling;
+  for (let hops = 0; sib && hops < SIGNATURE_LOOKBACK; hops++) {
+    if ((sib.type === 'function' || sib.type === 'bind') && definedName(sib, source) === name) return true;
+    sib = sib.nextNamedSibling;
+  }
+  return false;
+}
+
+/** What a definition or case alternative binds; written infix, a definition's operands. */
 function patternsOf(owner: SyntaxNode | null): SyntaxNode | null {
   if (!owner) return null;
   const infix = owner.firstNamedChild?.type === 'infix' ? owner.firstNamedChild : null;
@@ -221,7 +236,18 @@ export const haskellExtractor: LanguageExtractor = {
       if (name) ctx.createNode('enum_member', name, node, { docstring: haddockFor(node, ctx.source) });
     }
 
-    // `a, b :: Int` declares both, each with the type.
+    // A class's `area, perimeter :: a -> Double` declares methods. One with a
+    // default definition is that definition's, which takes this signature.
+    if (node.type === 'signature' && node.parent?.type === 'class_declarations') {
+      const docstring = haddockFor(node, ctx.source);
+      const signature = typeText(node, ctx.source);
+      for (const name of signatureNames(node)) {
+        const text = getNodeText(name, ctx.source);
+        if (!hasDefinitionAfter(node, text, ctx.source)) ctx.createNode('method', text, node, { docstring, signature });
+      }
+      return true;
+    }
+
     if (node.type === 'field') {
       const docstring = haddockFor(node, ctx.source);
       const signature = typeText(node, ctx.source);

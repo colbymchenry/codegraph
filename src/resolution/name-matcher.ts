@@ -16972,6 +16972,7 @@ export function matchByExactName(
   const rubyVisible = ref.language === 'ruby' ? rubyVisibleFrom(ref.filePath) : null;
   const rubyHidden = (n: Node): boolean => rubyVisible !== null && n.language === 'ruby' && !rubyVisible(n);
   const filtered = sameName.filter((n) =>
+    !isHaskellInstanceMember(n, context) &&
     !(kotlinStdChain !== null && !isKotlinStdChainTarget(n, kotlinStdChain)) &&
     !(swiftShape && !isSwiftCallTarget(n, swiftShape, ref, context)) &&
     !(rustGoShape && !isRustGoCallTarget(n, rustGoShape)) &&
@@ -39154,6 +39155,11 @@ export function matchReference(
     const target = context.getNodeById?.(result.targetNodeId);
     if (target && (target.kind === 'variable' || target.kind === 'constant') && !isRFunctionValue(target, context)) return null;
   }
+  // Whatever strategy found it, an instance's method is not reached by name.
+  if (result && HASKELL_FAMILY.has(ref.language)) {
+    const target = context.getNodeById?.(result.targetNodeId);
+    if (target && isHaskellInstanceMember(target, context)) return null;
+  }
   // C has no methods, and C code cannot call a C++ one: hiredis' function
   // pointer `c->funcs->read(c, buf, …)` is no Qt adapter's `read`.
   if (result && ref.language === 'c' && ref.referenceKind === 'calls' &&
@@ -39449,6 +39455,17 @@ function haskellQualifiers(filePath: string, context: ResolutionContext): Map<st
 }
 
 /**
+ * Whether `n` is a method of a Haskell instance (the family's `class` nodes).
+ * No name reaches one, not even inside the instance: `show x` names the
+ * class's method, which runs whichever instance `x`'s type picks.
+ */
+function isHaskellInstanceMember(n: Node, context: ResolutionContext): boolean {
+  if (n.kind !== 'method' || !HASKELL_FAMILY.has(n.language)) return false;
+  const owner = n.qualifiedName.slice(0, Math.max(0, n.qualifiedName.lastIndexOf('::')));
+  return context.getNodesByQualifiedName(owner).some((p) => p.kind === 'class' && p.filePath === n.filePath);
+}
+
+/**
  * A Haskell `M.f` is `f` in the module `M` names by the file's imports, its
  * alias or its own name; a member nested in a declaration of that module (a
  * record field, a Daml template's choice) is found under it too. Undefined
@@ -39462,7 +39479,8 @@ function matchHaskellQualified(ref: UnresolvedRef, context: ResolutionContext): 
   const ours = (n: Node) => sameLanguageFamily(n.language, ref.language);
   for (const module of modules) {
     const top = context.getNodesByQualifiedName(`${module}::${member}`).filter(ours);
-    const found = top.length > 0 ? top : context.getNodesByName(member).filter((n) => ours(n) && n.qualifiedName.startsWith(`${module}::`));
+    const found = top.length > 0 ? top : context.getNodesByName(member).filter((n) =>
+      ours(n) && n.qualifiedName.startsWith(`${module}::`) && !isHaskellInstanceMember(n, context));
     if (found[0]) return { original: ref, targetNodeId: found[0].id, confidence: 0.95, resolvedBy: 'qualified-name' };
   }
   return undefined;
