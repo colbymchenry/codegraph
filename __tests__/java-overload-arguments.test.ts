@@ -19,6 +19,20 @@ import CodeGraph from '../src/index';
 import type { Node } from '../src/types';
 
 const FILES: Record<string, string> = {
+  'src/p/Check.java': String.raw`package p;
+public class Check {
+    public static void isTrue(boolean v) {}
+    public static void isTrue(boolean v, String msg) {}
+    void runLiteralParens(boolean b) {
+        Check.isTrue(b, "plain message");
+        Check.isTrue(b, "message (with a parenthesis");
+        Check.isTrue(b, "message )with a parenthesis");
+        Check.isTrue(b != ('(' == 'x'), "char literal");
+        Check.isTrue(b, "escaped \"( in a string");
+        Check.isTrue(b, /* ) in a comment */ "comment");
+    }
+}
+`,
   // jsoup's Node, Element and Elements, and rocksdb's iterator.
   'src/n/Node.java': `package n;
 
@@ -467,6 +481,12 @@ describe('a Java call\'s arguments pick its overload', () => {
   afterAll(() => {
     cg?.close();
     if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('ignores parentheses inside string and character arguments when choosing an overload', () => {
+    for (const text of ['plain message', 'message (with', 'message )with', 'char literal', 'escaped', 'comment']) {
+      expect(calledFrom('runLiteralParens', text, 'isTrue'), text).toEqual(['(boolean v, String msg)']);
+    }
   });
 
   it('reads what a call passed as an argument returns', () => {
