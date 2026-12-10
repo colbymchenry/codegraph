@@ -221,3 +221,26 @@ def use_tokenizer(tokenizer_t *t):
     if tokenize_nrows(t, 1) == ERROR_OVERFLOW:
         return add_one(LIMIT)
     return to_tm(0)
+
+
+# Python's keywords beside a star or in sizeof(...), a header a backslash
+# joins, an enum's comma-separated members, a struct's alias.
+ctypedef struct tm tm_t
+
+cdef enum Pair:
+    LEFT = 1, RIGHT = 2
+
+cdef enum Sides: TOP = 1, BOTTOM = 2
+
+cdef extern from "time.h":
+    ctypedef union tz_u tz_t
+
+
+def keyword_star():
+    pick = lambda *, k=0: k
+    return pick(k=sizeof(i for i in range(3)))
+
+
+cdef int joined(int x) \
+        nogil:
+    return x

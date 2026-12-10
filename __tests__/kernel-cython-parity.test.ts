@@ -92,12 +92,15 @@ describe.skipIf(!kernelBuilt)('kernel Cython extraction parity', () => {
     const kinds = (kind: string): string[] => result.nodes.filter((n) => n.kind === kind).map((n) => n.name);
     expect(kinds('struct')).toEqual(['pandas_datetime_struct', 'Moments', 'Packed', 'pair_struct', 'named_t', 'tokenizer_t']);
     expect(kinds('union')).toEqual(['Number', 'raw_t', 'value_t']);
-    expect(kinds('enum')).toEqual(['Resolution', 'Inline', 'Flags', 'Visibility', 'ParserState']);
+    expect(kinds('enum')).toEqual(['Resolution', 'Inline', 'Flags', 'Visibility', 'ParserState', 'Pair', 'Sides']);
     expect(kinds('enum_member')).toEqual([
       'RESO_NS', 'RESO_US', 'RED', 'GREEN', 'MAX_DEPTH', 'FLAG_A', 'FLAG_B', 'HIDDEN', 'SHOWN',
       'START_RECORD', 'START_FIELD', 'IN_FIELD', 'ERROR_OVERFLOW', 'ERROR_INVALID_CHARS', 'CALLING_READ_FAILED',
+      'LEFT', 'RIGHT', 'TOP', 'BOTTOM',
     ]);
-    expect(kinds('type_alias')).toEqual(['uint64_alias', 'scale_func', 'pair_t', 'numeric_t', 'index_t', 'name_t', 'vec_t', 'read_callback']);
+    expect(kinds('type_alias')).toEqual(['uint64_alias', 'scale_func', 'pair_t', 'numeric_t', 'index_t', 'name_t', 'vec_t', 'read_callback', 'tm_t', 'tz_t']);
+    // A header a backslash joins across lines.
+    expect(result.nodes.find((n) => n.name === 'joined')).toMatchObject({ kind: 'function', signature: '(int x)' });
     // A C function an extern block declares, signed as written over its lines.
     expect(result.nodes.find((n) => n.name === 'tokenize_nrows')).toMatchObject({
       kind: 'function',
@@ -105,13 +108,16 @@ describe.skipIf(!kernelBuilt)('kernel Cython extraction parity', () => {
     });
     expect(result.nodes.find((n) => n.name === 'scale_func')?.signature).toBe('ctypedef double (*scale_func)(double value) noexcept nogil');
     assertParity('src/Torture.pyx', FIXTURE.replace(/\n/g, '\r\n'));
-    assertParity('src/Torture.pyx', '﻿' + FIXTURE);
+    // A BOM before line 1's Cython statement.
+    assertParity('src/Torture.pyx', '\uFEFFcimport numpy as cnp\ncdef int first(int x):\n    return x\n' + FIXTURE);
   });
 
   it('a .pxd and a .pxi', () => {
-    const pxd = 'cdef class Holder:\n    cdef readonly long value\n    cpdef long get(self)\n\ncdef inline bint is_leap(long year) noexcept nogil:\n    return year % 4 == 0\n';
+    const pxd =
+      'cdef class Holder:\n    cdef readonly long value\n    cpdef long get(self)\n    cdef inline long twice(self):\n        return 2 * self.value\n\n' +
+      'cdef inline bint is_leap(long year) noexcept nogil:\n    return year % 4 == 0\n';
     const declared = assertParity('src/np_datetime.pxd', pxd, 2);
-    expect(declared.nodes.some((n) => n.name === 'Holder')).toBe(false);
+    expect(declared.nodes.some((n) => n.name === 'Holder' || n.name === 'twice')).toBe(false);
     expect(declared.nodes.find((n) => n.name === 'is_leap')?.signature).toBe('(long year)');
     assertParity('src/helpers.pxi', FIXTURE);
   });

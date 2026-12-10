@@ -16,8 +16,10 @@
  * - `cdef class Name(Base):` becomes `class Name(Base):` (with `class` at the
  *   statement's column and the rest blanked); a `[object …, type …]` clause
  *   is blanked. In a `.pxd`, the class is declared again by the `.pyx` that
- *   implements it, so the header becomes `if 1:` and the class is the
- *   `.pyx`'s alone.
+ *   implements it, so the header becomes `if 1:` (on its first line, however
+ *   many it spans) and the class is the `.pyx`'s alone, its methods too: one
+ *   with a body (`cdef inline int get(self): ...`) becomes `pass`, its body
+ *   blanked.
  * - A `cdef` or `cpdef` function with a body becomes a `def`: the keyword,
  *   its modifiers and the C return type become `def` and spaces, and the
  *   clause between `)` and `:` (`noexcept`, `nogil`, `except -1`, `except?
@@ -36,12 +38,13 @@
  *   becomes `if 1:`, so the block keeps its indentation.
  * - `cdef struct Name:`, `ctypedef struct Name:`, `cpdef enum Name:` (and
  *   union, packed) become `class Name:`; a struct's fields are declarations as
- *   above, an enum's members are Python already. An anonymous `cdef enum:`
+ *   above, an enum's members are Python but for the commas between them
+ *   (`A = 1, B = 2`), which become `;`. An anonymous `cdef enum:`
  *   becomes `if 1:`, its members the file's. A forward declaration (`cdef
  *   struct Name`) becomes `pass`. The extractor reads the kind back from the
  *   text as written at the statement's offset (`cythonDeclarationAt`): a
  *   struct, union or enum node, and an enum's members.
- * - `ctypedef <type> name` and `ctypedef fused name:` become `name = ...` (a
+ * - `ctypedef <type> name` (`ctypedef struct tm tm_t` too) and `ctypedef fused name:` become `name = ...` (a
  *   function-pointer typedef names the alias inside its parentheses, a C name
  *   string or an array's dimensions may follow the name); a fused type's list
  *   of types is blanked. The extractor makes each a type alias whose
@@ -58,7 +61,12 @@
  *   ...` does not fit before the line ends, `name=...` does, else `pass`.
  * - Casts (`<int64_t>x`, `<int64_t*>ptr`, `<object>`, `<_Timestamp?>`) and
  *   address-of (`&dts`) are blanked where an operand starts, which is where
- *   neither can be Python (`a < b > c` stays a comparison).
+ *   neither can be Python (`a < b > c` stays a comparison). A pointer's `*`
+ *   (`int*)`) and a C type's words in `sizeof(...)` are blanked; a Python
+ *   keyword is never a C type's (`lambda *, k: k`, `sizeof(x for x in xs)`).
+ *
+ * A blank keeps a backslash that ends a line, so a header a backslash joins
+ * across lines is still one, and a leading byte order mark is no token's.
  * - `DEF NAME = value` becomes `NAME = value`; `IF` / `ELIF` / `ELSE` become
  *   `if` / `elif` / `else`; `for i from 0 <= i < n:` becomes `while 0 <= i <
  *   n:` (a `by` step blanked); a `c` before a character literal is blanked.
@@ -79,10 +87,12 @@ export const CYTHON_FILE = /\.(?:pyx|pxd|pxi)$/i;
 /**
  * How the lines of a block are read, while their first token is deeper than
  * the block's header: 'blank' (a fused type's list, a C++ class in an extern
- * block), 'declare' (a `cdef:` block, a struct's fields), 'extern' (a `cdef
- * extern from` block's declarations).
+ * block, a `.pxd` class's method's body), 'declare' (a `cdef:` block, a
+ * struct's fields), 'extern' (a `cdef extern from` block's declarations),
+ * 'enum' (an enum's members, whose commas become `;`), 'pxdclass' (a `.pxd`
+ * class's body, whose methods with a body become `pass`).
  */
-type BlockMode = 'blank' | 'declare' | 'extern';
+type BlockMode = 'blank' | 'declare' | 'extern' | 'enum' | 'pxdclass';
 
 /** What a Cython declaration is, read from the text as written: see {@link cythonDeclarationAt}. */
 export interface CythonDeclaration {
@@ -245,6 +255,18 @@ const OPERAND_KEYWORDS: ReadonlySet<string> = new Set([
   'return', 'yield', 'in', 'not', 'and', 'or', 'if', 'elif', 'else', 'while', 'is', 'lambda',
   'assert', 'del', 'await', 'from', 'with', 'print', 'raise',
 ]);
+
+/** Python's keywords: never a C type's word, so no star or word beside one is a C type's. */
+const PYTHON_KEYWORDS: ReadonlySet<string> = new Set([
+  'False', 'None', 'True', 'and', 'as', 'assert', 'async', 'await', 'break', 'class', 'continue', 'def', 'del',
+  'elif', 'else', 'except', 'finally', 'for', 'from', 'global', 'if', 'import', 'in', 'is', 'lambda', 'nonlocal',
+  'not', 'or', 'pass', 'raise', 'return', 'try', 'while', 'with', 'yield',
+]);
+
+/** Whether `t` is a name and no Python keyword. */
+function isPlainName(t: Token | undefined): boolean {
+  return t !== undefined && t.kind === Kind.Name && !PYTHON_KEYWORDS.has(t.text);
+}
 
 /** Words that cannot start the operand a cast is applied to. */
 const NO_OPERAND_WORDS: ReadonlySet<string> = new Set(['in', 'and', 'or', 'if', 'else', 'is', 'for', 'as', 'from']);
@@ -472,7 +494,8 @@ function applyEdits(s: string, list: Array<[number, number, string]>): string {
     const from = Math.max(start, last);
     if (to <= from) continue;
     const written = from === start ? word : '';
-    parts.push(s.slice(last, from), written, s.slice(from + written.length, to).replace(/[^\r\n]/g, ' '));
+    // A backslash before a line break stays: the line it joins is still joined.
+    parts.push(s.slice(last, from), written, s.slice(from + written.length, to).replace(/(\\(?=\r?\n))|[^\r\n]/g, (_, kept: string | undefined) => kept ?? ' '));
     last = to;
   }
   parts.push(s.slice(last));
@@ -499,7 +522,8 @@ export function preParseCython(source: string, isDeclarationFile: boolean): stri
   // extern block, a fused type's list) or 'declare' (a `cdef:` block, a
   // struct's fields, which can hold an enum or a struct of their own).
   const blocks: Array<{ mode: BlockMode; indent: number }> = [];
-  let i = 0;
+  // A byte order mark is no part of line 1's first token, nor of its indent.
+  let i = source.charCodeAt(0) === 0xfeff ? 1 : 0;
   while (i < n) {
     const lineStart = i;
     const line = readLogicalLine(source, i, hooks);
@@ -526,6 +550,18 @@ export function preParseCython(source: string, isDeclarationFile: boolean): stri
         }
         from = k + 1;
       }
+      continue;
+    }
+    if (block?.mode === 'enum') {
+      enumMembers(line, 0, tokens.length, edits);
+      continue;
+    }
+    if (block?.mode === 'pxdclass' && opensFunctionBody(line)) {
+      // A method with a body in a `.pxd` class is the `.pyx` class's, as a
+      // prototype is: `pass`, its body blanked.
+      const last = tokens[tokens.length - 1]!;
+      edits.write(first.start, last.end, 'pass');
+      if (isOp(last, CH_COLON)) blocks.push({ mode: 'blank', indent });
       continue;
     }
     if (block?.mode === 'declare') {
@@ -745,7 +781,7 @@ function classHeader(
   to: number,
   isDeclarationFile: boolean,
   edits: Edits,
-): null {
+): BlockMode | null {
   const tokens = line.tokens;
   const start = tokens[from]!.start;
   const name = tokens[k + 1];
@@ -756,9 +792,15 @@ function classHeader(
   }
   if (isDeclarationFile) {
     // The `.pyx` declares the class again and implements it: one node, its.
+    // `if 1:` on the header's first line, whatever lines the header spans;
+    // its body's methods with a body are the `.pyx`'s too ('pxdclass').
     const colonTok = tokens[colon]!;
-    edits.write(start, colonTok.start, 'if 1');
-    return null;
+    if (colon !== to - 1) {
+      edits.write(start, colonTok.start, 'if 1');
+      return null;
+    }
+    edits.write(start, colonTok.end, 'if 1:');
+    return 'pxdclass';
   }
   edits.write(start, name.start, 'class');
   // `cdef public class Name [object NameObject, type NameType]:`
@@ -783,12 +825,16 @@ function aggregate(line: LogicalLine, from: number, k: number, to: number, edits
     // nothing of it is Python.
     if (colon !== to - 1) {
       // `enum: A, B` keeps its members, as an enum block does.
-      if (keyword !== 'enum' || colon < 0) edits.write(start, end, 'pass');
-      else edits.write(start, tokens[colon]!.start, 'if 1');
+      if (keyword !== 'enum' || colon < 0) {
+        edits.write(start, end, 'pass');
+      } else {
+        edits.write(start, tokens[colon]!.start, 'if 1');
+        enumMembers(line, colon + 1, to, edits);
+      }
       return null;
     }
     edits.write(start, tokens[colon]!.start, 'if 1');
-    return keyword === 'enum' ? null : 'declare';
+    return keyword === 'enum' ? 'enum' : 'declare';
   }
   if (colon < 0) {
     edits.write(start, end, 'pass'); // a forward declaration
@@ -796,8 +842,41 @@ function aggregate(line: LogicalLine, from: number, k: number, to: number, edits
   }
   edits.write(start, name.start, 'class');
   edits.blank(name.end, tokens[colon]!.start);
-  if (colon !== to - 1) return null; // an inline body: `cdef enum Color: RED, GREEN`
-  return keyword === 'enum' ? null : 'declare';
+  if (colon !== to - 1) {
+    // An inline body: `cdef enum Color: RED, GREEN`.
+    if (keyword === 'enum') enumMembers(line, colon + 1, to, edits);
+    return null;
+  }
+  return keyword === 'enum' ? 'enum' : 'declare';
+}
+
+/**
+ * An enum's members in tokens `[from, to)`: each top-level comma becomes a
+ * `;`, so `A = 1, B = 2` is two statements, not the chained `A = (1, B) = 2`.
+ */
+function enumMembers(line: LogicalLine, from: number, to: number, edits: Edits): void {
+  const tokens = line.tokens;
+  for (let j = from; j < to; j++) {
+    const t = tokens[j]!;
+    if (t.kind !== Kind.Op) continue;
+    if ((t.ch === CH_LPAREN || t.ch === CH_LBRACKET || t.ch === CH_LBRACE) && line.pair[j]! > j) {
+      j = line.pair[j]!;
+      continue;
+    }
+    if (t.ch === 44) edits.write(t.start, t.end, ';');
+  }
+}
+
+/** Whether `line` is a function's header with a body (`def`, `async def`, a `cdef` / `cpdef` function). */
+function opensFunctionBody(line: LogicalLine): boolean {
+  const tokens = line.tokens;
+  let k = 0;
+  if (isWord(tokens[k], 'async')) k++;
+  if (isWord(tokens[k], 'def')) return topLevelColon(line, k + 1, tokens.length) >= 0;
+  if (!isWord(tokens[k], 'cdef') && !isWord(tokens[k], 'cpdef')) return false;
+  k++;
+  while (k < tokens.length && tokens[k]!.kind === Kind.Name && CDEF_MODIFIERS.has(tokens[k]!.text)) k++;
+  return (functionHeader(line, k, tokens.length)?.colon ?? -1) >= 0;
 }
 
 /**
@@ -854,7 +933,9 @@ function ctypedefStatement(line: LogicalLine, from: number, to: number, edits: E
   while (k < to && (isWord(tokens[k], 'public') || isWord(tokens[k], 'api') || isWord(tokens[k], 'packed'))) k++;
   const word = tokens[k];
   if (word === undefined || k >= to) return null;
-  if (word.kind === Kind.Name && (word.text === 'struct' || word.text === 'union' || word.text === 'enum')) {
+  // A struct, union or enum with a body; without one (`ctypedef struct tm
+  // tm_t`) it is the type an alias names, read below.
+  if (word.kind === Kind.Name && (word.text === 'struct' || word.text === 'union' || word.text === 'enum') && topLevelColon(line, k + 1, to) >= 0) {
     return aggregate(line, from, k, to, edits);
   }
   if (isWord(word, 'fused')) {
@@ -1028,7 +1109,7 @@ function blankCastsAndAddresses(line: LogicalLine, edits: Edits): void {
     if (t.kind === Kind.Name && t.text === 'sizeof' && isOp(tokens[k + 1], CH_LPAREN)) {
       // A C type of several words: `sizeof(unsigned long long)` keeps the last.
       let j = k + 2;
-      while (tokens[j]?.kind === Kind.Name && tokens[j + 1]?.kind === Kind.Name) edits.blank(tokens[j]!.start, tokens[j++]!.end);
+      while (isPlainName(tokens[j]) && isPlainName(tokens[j + 1])) edits.blank(tokens[j]!.start, tokens[j++]!.end);
       continue;
     }
     if (t.kind !== Kind.Op) continue;
@@ -1038,7 +1119,7 @@ function blankCastsAndAddresses(line: LogicalLine, edits: Edits): void {
       if (after?.kind === Kind.Op && (after.ch === CH_RPAREN || after.ch === 44 || after.ch === CH_RBRACKET)) {
         let j = k;
         while (j > 0 && isOp(tokens[j - 1], 42)) j--;
-        if (j > 0 && tokens[j - 1]!.kind === Kind.Name) edits.blank(tokens[j]!.start, t.end);
+        if (j > 0 && isPlainName(tokens[j - 1])) edits.blank(tokens[j]!.start, t.end);
       }
       continue;
     }

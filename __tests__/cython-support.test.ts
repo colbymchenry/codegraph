@@ -89,12 +89,12 @@ describe('Cython: the preParse', () => {
     expect(line('cdef extern from "t.h" nogil:\n    int tokenize_nrows(\n        int a)\n')).toBe(
       'if 1                        :\n    tokenize_nrows=... \n              \n'
     );
-    // An anonymous enum on one line keeps its members.
-    expect(line('cdef enum: A, B\n')).toBe('if 1     : A, B\n');
+    // An anonymous enum on one line keeps its members, one statement each.
+    expect(line('cdef enum: A, B\n')).toBe('if 1     : A; B\n');
     // A struct nested in a `cdef:` block's anonymous enum and struct.
     expect(line('cdef:\n    enum:\n        LIMIT = 8\n    int64_t n = 0\n')).toBe('if 1:\n    if 1:\n        LIMIT = 8\n    n         = 0\n');
     // A .pxd's class body declares; its `cdef class` is the .pyx's to index.
-    expect(line('cdef class A:\n    cpdef int f(self)\n', 'm.pxd')).toBe('if 1        :\n    pass             \n');
+    expect(line('cdef class A:\n    cpdef int f(self)\n', 'm.pxd')).toBe('if 1:        \n    pass             \n');
   });
 
   it('the declaration as written at an offset (the cases of python.rs `cython_declarations_as_written`)', () => {
@@ -112,6 +112,37 @@ describe('Cython: the preParse', () => {
     expect(cythonDeclarationAt('ctypedef fused real:\n    float\n', 0)).toEqual({ kind: 'type_alias', signature: 'ctypedef fused real:' });
     expect(cythonDeclarationAt('ctypedef long n_t "x#y"  # note\r\nz', 0)).toEqual({ kind: 'type_alias', signature: 'ctypedef long n_t "x#y"' });
     expect(cythonDeclarationAt('    cdef enum E:', 4)?.kind).toBe('enum');
+  });
+
+  it('Python stays Python: a keyword is never a C type, and a backslash before a line break is kept', () => {
+    // `lambda *` is no pointer, `x for x in xs` no C type of several words.
+    for (const src of ['f = lambda *, k=0: k\n', 'n = sizeof(x for x in xs)\n', 'n = sizeof(not_a_type if x else y)\n']) {
+      expect(preParse(src, 'm.pyx')).toBe(src);
+    }
+    // A header a backslash joins across lines keeps the join, so its `:` is still the header's.
+    expect(preParse('cdef int f(int x) \\\n        nogil:\n    return helper(x)\n', 'm.pyx')).toBe(
+      'def      f(    x) \\\n             :\n    return helper(x)\n'
+    );
+    // A .pxd's class header over several lines: `if 1:` on its first.
+    expect(preParse('cdef class A(\\\n    Base):\n    cdef int x\n', 'm.pxd')).toBe('if 1:        \\\n          \n    x         \n');
+    expect(preParse('cdef class A(\n        Base):\n    cdef int x\n', 'm.pxd')).toBe('if 1:        \n              \n    x         \n');
+  });
+
+  it("a .pxd class's method with a body is the .pyx's, as a prototype is", () => {
+    expect(preParse('cdef class A:\n    cdef int x\n    cdef inline int get(self):\n        return self.x\n', 'm.pxd')).toBe(
+      'if 1:        \n    x         \n    ' + 'pass'.padEnd(26) + '\n' + ' '.repeat(21) + '\n'
+    );
+  });
+
+  it('an enum body\'s commas are statements; `ctypedef struct tm tm_t` is an alias; a leading BOM is blank', () => {
+    expect(preParse('cdef enum E:\n    A = 1, B = 2\n', 'm.pyx')).toBe('class     E:\n    A = 1; B = 2\n');
+    expect(preParse('cdef enum E: A = 1, B = 2\n', 'm.pyx')).toBe('class     E: A = 1; B = 2\n');
+    expect(preParse('ctypedef struct tm tm_t\n', 'm.pyx')).toBe('tm_t = ...'.padEnd(23) + '\n');
+    expect(preParse('cdef extern from "t.h":\n    ctypedef union u u_t\n', 'm.pyx')).toBe(
+      'if 1                  :\n    ' + 'u_t = ...'.padEnd(20) + '\n'
+    );
+    expect(preParse('\uFEFFcdef int f(int x):\n    return x\n', 'm.pyx')).toBe('\uFEFFdef      f(    x):\n    return x\n');
+    expect(preParse('\uFEFFcimport numpy as cnp\n', 'm.pyx')).toBe('\uFEFFimport  numpy as cnp\n');
   });
 
   it('every pandas-shaped construct in the fixture parses without an error', async () => {
@@ -202,6 +233,9 @@ describe('Cython: what a file yields', () => {
       vec_t: 'ctypedef double vec_t[4]',
       // In an extern block, over the lines its parameter list spans.
       read_callback: 'ctypedef char* (*read_callback)(void *src, size_t nbytes,\n                                    int *status)',
+      // A struct's or a union's alias, with no body of its own.
+      tm_t: 'ctypedef struct tm tm_t',
+      tz_t: 'ctypedef union tz_u tz_t',
     });
   });
 
@@ -264,6 +298,55 @@ describe('Cython: what a file yields', () => {
     expect(calls).toEqual(
       expect.arrayContaining(['cython.boundscheck', 'cython.wraparound', 'malloc', 'free', 'pydatetime_to_dt64', '_check', 'shift_value', 'scale'])
     );
+  });
+});
+
+describe('Cython: what a file yields, shape by shape', () => {
+  const saved = process.env.CODEGRAPH_KERNEL;
+  beforeAll(async () => {
+    await initGrammars();
+    await loadGrammarsForLanguages(['python']);
+  });
+
+  /** `kind:qualifiedName` of each node but the file, from the wasm extractor. */
+  function yields(file: string, source: string): string[] {
+    process.env.CODEGRAPH_KERNEL = '0';
+    try {
+      const result = extractFromSource(file, source);
+      expect(result.errors, file).toEqual([]);
+      return result.nodes.filter((n) => n.kind !== 'file').map((n) => `${n.kind}:${n.qualifiedName}`);
+    } finally {
+      if (saved === undefined) delete process.env.CODEGRAPH_KERNEL;
+      else process.env.CODEGRAPH_KERNEL = saved;
+    }
+  }
+
+  it("a .pxd class's inline method is no module-level function", () => {
+    expect(yields('m.pxd', 'cdef class A:\n    cdef int x\n    cdef inline int get(self):\n        return self.x\n\ncdef inline int free(int y):\n    return y\n')).toEqual([
+      'function:free',
+    ]);
+  });
+
+  it('`ctypedef struct tm tm_t` (and union, enum) is a type alias, in an extern block or not', () => {
+    process.env.CODEGRAPH_KERNEL = '0';
+    const result = extractFromSource('m.pyx', 'ctypedef struct tm tm_t\ncdef extern from "t.h":\n    ctypedef union u u_t\n    ctypedef enum color color_t\n');
+    if (saved === undefined) delete process.env.CODEGRAPH_KERNEL;
+    else process.env.CODEGRAPH_KERNEL = saved;
+    expect(result.nodes.filter((n) => n.kind === 'type_alias').map((n) => [n.name, n.signature])).toEqual([
+      ['tm_t', 'ctypedef struct tm tm_t'],
+      ['u_t', 'ctypedef union u u_t'],
+      ['color_t', 'ctypedef enum color color_t'],
+    ]);
+  });
+
+  it("an enum's members separated by commas, on their own line or after the colon", () => {
+    expect(yields('m.pyx', 'cdef enum E:\n    A = 1, B = 2\n    C\n')).toEqual(['enum:E', 'enum_member:E::A', 'enum_member:E::B', 'enum_member:E::C']);
+    expect(yields('m.pyx', 'cdef enum F: X = 1, Y = 2\n')).toEqual(['enum:F', 'enum_member:F::X', 'enum_member:F::Y']);
+  });
+
+  it("a BOM before line 1's Cython statement", () => {
+    expect(yields('m.pyx', '\uFEFFcdef int f(int x):\n    return x\n')).toEqual(['function:f']);
+    expect(yields('m.pyx', '\uFEFFcimport numpy as cnp\n')).toEqual(['import:numpy']);
   });
 });
 
@@ -335,6 +418,18 @@ def run():
     const defined = cg.getNodesInFile('pkg/_libs/src/dt.c').find((n) => n.name === 'to_ordinal_c')!;
     expect(defined.kind).toBe('function');
     expect(cg.getIncomingEdges(defined.id).filter((e) => e.kind === 'calls')).toEqual([]);
+  });
+
+  it("a .pxd class's inline method is not a module-level name a cimport or a bare call reaches", async () => {
+    write({
+      'pkg/__init__.py': '',
+      'pkg/m.pxd': 'cdef class A:\n    cdef int x\n    cdef inline int get(self):\n        return self.x\n',
+      'pkg/m.pyx': 'cdef class A:\n    def run(self):\n        return self.get()\n',
+      'pkg/user.pyx': 'from pkg.m cimport get\n\n\ndef use():\n    return get()\n',
+    });
+    cg = await CodeGraph.init(tempDir, { index: true });
+    expect(cg.getNodesInFile('pkg/m.pxd').filter((n) => n.name === 'get')).toEqual([]);
+    expect(targets('use', 'pkg/user.pyx', 'calls')).toEqual([]);
   });
 
   it('a .py import reaches the .pyx; a cimport reaches the .pyx implementation or the .pxd-only name', async () => {
