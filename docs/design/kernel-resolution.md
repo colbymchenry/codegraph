@@ -233,10 +233,157 @@ the context, as a **host helper** (`HELPERS` in `context.rs`, `registerHostHelpe
 kernel-route.ts, numbered from 64 in the callbacks): the TypeScript function runs for the current
 reference and through the same context view, and its answer crosses as JSON. `matchCppConstructor`
 calls `resolveCppAliasedType` (cpp-type-aliases.ts, 956 lines) so; when that module is ported, the
-port calls the Rust function and the helper goes. `stripCommentsForRegex(text, 'javascript')` is the
-stripper the CommonJS pass already ported (`commonjs::strip_c_style`); `blankStringContents` is
-ported in `resolve/strip.rs` for the callers here (the rest of strip-comments.ts goes with the shared
-leaves).
+port calls the Rust function and the helper goes. strip-comments.ts, jsx-code.ts and
+cpp-raw-strings.ts are ported whole: see "The text leaves" below.
+
+## The text leaves (strip-comments, jsx-code, cpp-raw-strings)
+
+Almost every resolution function reads source text through three small modules: it strips
+comments (and strings) before it runs a pattern, reads a JSX file as code, or asks which lines of a
+C++ file a raw string or a block comment covers. They are ported whole, statement for statement,
+so a later port calls Rust for them and never a host helper. Nothing is routed by them: they are
+leaves a ported function calls.
+
+| Reference | Port | What a port calls |
+|---|---|---|
+| `stripCommentsForRegex(content, lang)` | `resolve/strip.rs` | `strip::strip_comments_for_regex(&units, lang)` (a `Vec<u16>` of the same length); each stripper alone: `strip_python`, `strip_ruby`, `strip_rust`, `strip_erlang`, `strip_php`, `strip_go`, `strip_c_style(&units, single_quotes)`; `strip_comments_javascript` |
+| `blankStringContents(text, regexLiterals?)` | `resolve/strip.rs` | `strip::blank_string_contents(&units, Some(&mut offsets))` or `None` |
+| `templateLiteralTextAt(src)` | `resolve/strip.rs` | `strip::template_literal_text_at(&units)`: `None` (the reference's `null`) or a `TemplateText` whose `.at(offset as f64)` is the closure's answer |
+| `REGEX_START_BEFORE.test(w)`, `REGEX_AFTER_KEYWORD.test(w)` | `resolve/strip.rs` | `strip::regex_start_before(w)`, `strip::regex_after_keyword(w)` |
+| `jsxCode(src)` | `resolve/jsx_code.rs` | `jsx_code::jsx_code(&units)`: `Option<Vec<u16>>` |
+| `cppNonCodeLines(file, context)` | `resolve/cpp_raw_strings.rs` | `cpp_raw_strings::cpp_non_code_lines(file, ctx)`: an `Rc<NonCodeLines>`, `.get(line)` as the map's `get` |
+| `cppLiteralsBlanked(text, line, rawLines)` | `resolve/cpp_raw_strings.rs` | `cpp_raw_strings::cpp_literals_blanked(&line_units, line, &raw)` |
+| `clearCppRawStringMemos(context)` | the epoch | nothing: see below |
+
+Every offset, column and length is a UTF-16 code unit; a text may hold a lone surrogate, `\r`
+without `\n`, U+2028, U+2029 or a NUL, and each port reads it as the reference does. The base's
+`matchJsSuperCall` port now calls these (`strip_comments_javascript`, which is
+`strip_c_style(&units, true)`, and `blank_string_contents(…, None)`); `commonjs::strip_c_style`, the
+CommonJS pass's copy of the same stripper, is left where it is, and a Rust test holds the two equal.
+
+**The memo of `cppNonCodeLines`.** The reference keeps its answer per context object and file
+(`RAW_STRING_LINES`, a `WeakMap`), dropped by `clearCppRawStringMemos` in the resolver's
+`clearCaches`. The port keeps it through `Context::file_memo` / `keep_file_memo`, a context's way to
+keep a value a port derives from one file's text (not a member: no host call). `JsContext` keeps it
+beside `readFile`'s own answer: under the session's text view, with `readFile`'s rule (the epoch),
+counted in the thread's byte budget, and freed when the epoch moves, which `clearCaches` does. So
+nothing in the kernel clears it by name, and there is no process-wide cache. A context that keeps
+nothing (a context no resolver made, which the route answers by callbacks alone) reads the file
+again on each call; the reference's `WeakMap` would keep it for that context object, which differs
+only if such a context's `readFile` answers differently over time. `DataContext` keeps it per
+object, as one context object does.
+
+**Patterns.** All seven are written by hand beside their JavaScript source, because each runs once
+per character, per `/` or per quote, where a general pattern engine would cost more than the test: `REGEX_START_BEFORE`, `REGEX_AFTER_KEYWORD`,
+`/[\w$]/` (strip.rs); `/(?:u8|[uUL])?R$/`, `/^[^\s()\\]*$/` (cpp_raw_strings.rs); `/[\r\n]/` and
+`/[^\r\n]/g` in `blankRanges` (jsx_code.rs). Each module's comment says how.
+
+**Quirks kept** (each module's comment has the full list): the strippers blank comments and
+Python's triple-quoted strings only, keep each `\n` and blank a `\r`; a string ends at `\n`, never at
+`\r`, U+2028 or U+2029, and an escape skips the unit after it, a `\n` too; C-style mode without
+single quotes (Java, C#, Swift, C, C++) reads `'"'` as opening a string at its `"`, and a backtick
+opens a string over lines in every C-style language; Ruby's `=begin` counts after spaces and tabs only
+(a `\r` ends a line's start) and `=beginx` counts; Rust's block comments nest and a lifetime `'a`
+hides a comment opener up to the next `'` on its line; Erlang's `$` takes the next unit as data;
+`stripCommentsForRegex` returns a text of an unknown language as it is. `blankStringContents` reads a
+`/` as a regex literal from the 32 units before it (`^` is that window's start, so 32 units of white
+space open a regex), blanks an escaped `\n` with its backslash (the line count changes) and keeps a
+template's own `\n`s. `templateLiteralTextAt` looks back past spaces, tabs, `\n` and `\r` only, and
+reads `REGEX_AFTER_KEYWORD` on the 11 units up to the word unit before a `/`. `jsxCode`'s white space
+is eight units (U+2028, U+2029 and every other unit above 127 but U+00A0 and U+FEFF is an
+identifier's unit, a lone surrogate too), a string ends at `\n` or `\r` but an escape takes `\r\n`
+whole, a `}` closing an interpolation leaves "the last token ends an expression" as the code inside
+left it, the steps are counted (four a unit plus 65,536) over every reading together and at most 64
+elements are read again. `cppNonCodeLines` cuts lines at `\n` only and does not count a `\r` in a
+column, takes a raw string's delimiter only within 16 units with no white space, `)` or `\`, and keeps
+a line only for a range wider than 0; `cppLiteralsBlanked` blanks a raw range whole, past the line's
+end too, and counts an entry with no ranges as an entry.
+
+**Where the reference reads more than the text.** Each of these is kept equal in output and made
+linear in the port; the reference is not fixed here (the growth table below measures them):
+`BlankedText.blank` looks for the next `\n` past each blanked range (a text of one line with many
+comments reads to its end for each); a `/` that may open a regex literal and does not close is read
+to the end of its line from each such `/` (blankStringContents, templateLiteralTextAt and jsxCode's
+`regexEnd`; the port's `SlashScan` keeps its answers by offset and class once it has read past twice
+the text); `cppNonCodeLines`'s `seek` and `mark` look past the range for a `\n` and count `\r`s from
+the line's start for each mark, and look for the `(` after each `R"` to the end of the file (only 17
+units can give a delimiter); `cppLiteralsBlanked` tests each quote against every range of its line.
+
+**Steps** (`debugResolveStep`): each function by its reference's name (`stripCommentsForRegex` with
+the language as `arg`, `blankStringContents`, `blankStringContentsRegexLiterals`,
+`templateLiteralTextAt`, `regexStartBefore`, `regexAfterKeyword`, `jsxCode`, `cppNonCodeLines`,
+`cppLiteralsBlanked` with `arg` `[line, [...rawLines]]`) and each stripper alone (`stripPython`,
+`stripRuby`, `stripRust`, `stripErlang`, `stripPhp`, `stripGo`, `stripCStyle`,
+`stripCStyleSingleQuotes`). Three forms: the name with a text (the answer as JSON); `json:<name>` with
+a JSON list of inputs, each as `JSON.stringify` writes it (so a lone surrogate crosses), and a JSON
+list of answers; `time:<name>` with one input as JSON, answering the milliseconds the port took.
+Answers that are not text are JSON: the offsets of `regexLiterals` (`{"text":…,"regexLiterals":[…]}`),
+the map of `cppNonCodeLines` (`[...map]`), and `templateLiteralTextAt`'s answers at every offset from
+-1 to the length + 1 (a string of `1` and `0`, or `null`).
+
+**Proof** (`scripts/resolve-leaves-parity.mjs`, `scripts/resolve-leaves-lib.mjs`,
+`__tests__/kernel-resolve-leaves.test.ts`): each function's steps give the reference's answer, as JSON text, on:
+
+- **Real projects**: 38 shallow clones, three or more per family the strippers serve (Python,
+  Ruby, Rust, Erlang, PHP, Go, JavaScript, JSX, TSX, Java, C#, Swift, C, C++): 9,668 source files,
+  each as written, three damaged copies (cut, spliced, a quote or comment opener dropped or added)
+  and four scrambled ones (lines shuffled, tokens of the functions' vocabulary inserted), 67,676
+  copies, every function on every text (every stripper, whatever the file's language; the
+  predicates on the windows before each `/`; `cppLiteralsBlanked` on each line with its file's raw
+  ranges): 0 differences.
+- **Every text of a few tokens** over each function's own alphabet (its quotes, escapes, comment
+  openers and closers, `\n`, `\r`, a letter, and what its syntax turns on): up to 6 to 9 tokens,
+  as many as about three minutes of one core allows: 18 to 153 million texts a function (835 million
+  in all), `stripCommentsForRegex` 3.3 million in each of its 14 languages: 0 differences.
+- **Random texts**: a million a function, up to 60 tokens of the alphabet and of units a scanner
+  might mistake (U+2028, U+2029, NUL, lone surrogates, astral characters, `\r\n`, U+FEFF): 0
+  differences.
+- The test file: the references' own cases and every quirk above (with CRLF line ends too), the
+  windows' edges, jsxCode's two bounds (one case where the step budget decides), the enumeration at a
+  size that runs in seconds, random texts, this repository's sources, and a text of megabytes for
+  each function on the shapes where the reference reads more than the text, bounded in time and
+  checked against an answer built by hand and held to the reference on a small copy.
+
+**Growth** (`resolve-leaves-parity.mjs growth`: 13 functions on 16 shapes at 0.3, 1.2 and 3.9 MB,
+milliseconds, median of three interleaved runs, the port's time taken inside the kernel with its
+answer written as JSON; one Apple silicon machine under the heavy lock, with other jobs' single-core
+sweeps beside it). The port is linear on all 208: 3.9 MB costs 9 to 21 times 0.3 MB (13 for
+linear), the widest being `templateLiteralTextAt` on strings, whose step asks the answer at every
+offset (a binary search each). The reference is not linear on these shapes (a size is skipped when
+the last time grown with the square of the size would pass 20 seconds):
+
+| Function | Shape | Reference | Port |
+|---|---|---|---|
+| `stripCommentsForRegex`, C-style (both modes), PHP, Go, Rust | one line of `/* c */ x; ` | 96–114 / 1,467–1,707 / 15,651–18,230 | 1.3–1.4 / 4.8–5.9 / 16–23 |
+| C-style without single quotes | one line of `'/**/' ` | 151 / 2,352 / skipped | 1.4 / 5.9 / 19.9 |
+| `blankStringContents` | one line of `(/[ ` | 56,299 / skipped / skipped | 6.0 / 21.3 / 73.5 |
+| `blankStringContents` | one line of `x = /[ ` | 33,243 / skipped / skipped | 4.2 / 18.5 / 61.5 |
+| `templateLiteralTextAt` | `(/[ ` / `x = /[ ` | 44,839 / 23,308 at 0.3 MB, the rest skipped | 4.8–3.7 / 15.2–14.1 / 53.0–47.0 |
+| `jsxCode` | `(/[ ` / `x = /[ ` | 48,365 / 27,832 at 0.3 MB, the rest skipped | 5.8–4.4 / 23.4–17.6 / 78.1–58.2 |
+| `cppNonCodeLines` | one line of `/* c */ x; ` | 306 / 4,665 / skipped | 4.7 / 16.3 / 54.6 |
+| `cppNonCodeLines` | `R"` repeated | 281 / 4,200 / skipped | 1.3 / 5.0 / 16.2 |
+
+`cppLiteralsBlanked`'s test of each quote against every range of its line is not in the table (the
+growth shapes give a line few ranges with quotes); the test file's megabyte case has that shape.
+
+**Planted faults**, one at a time in a copy, each built into a binary of its own and run through
+the Rust tests, the test file, the enumeration (a small size), a hundred thousand random texts a
+function and thirteen of the projects:
+
+| Fault | Refused by |
+|---|---|
+| an escape skipped one unit short (the strippers' strings) | Rust tests, test file, enumeration, random, projects |
+| a `\n` blanked by `BlankedText` | Rust tests, test file, enumeration, random, projects |
+| PHP's backtick forgotten as a quote | test file, enumeration, random, projects |
+| a raw string's delimiter compared one unit short | Rust tests, test file, enumeration, random, projects |
+| `REGEX_START_BEFORE` read on 31 units, not 32 | test file (the windows' edges), projects |
+| a column counted in characters (a surrogate pair as one) | test file, random, projects |
+| the slash scan's kept answers keyed by offset alone | Rust tests; the test file once it had the case of a slash read in a class by long scans and later out of one |
+| `default` dropped from jsxCode's keywords | the test file, once it had each keyword right before a `<` and a `/` (before, nothing: `default:` resets the state at its colon) |
+| `REGEX_AFTER_KEYWORD` read on 10 units, not 11 | test file (the windows' edges) |
+
+The enumeration does not reach the windows' edges (32 and 11 units) nor astral characters in C++;
+the written cases and the real projects do.
 
 ## Adding a function: the recipe
 
@@ -317,6 +464,216 @@ call each, the resolver workers as the defaults set them; two rounds each, inter
 peak 5,704 and 5,568 MB, resident after the index 1,033 and 918 MB; route off, peak 5,662 and
 6,216 MB, resident after 696 and 1,133 MB. Before the byte budget and the early frees, the route on
 peaked at 6,220 and 6,416 MB and held 1,933 and 1,902 MB after the index.
+
+## The lookup leaves
+
+Almost every resolution function asks a file the same few questions: which nodes are around this
+line, which have this name, which function encloses this line, which import binds this name, which
+line is this offset on. The reference answers them through five small modules whose point is that a
+question costs the same in a file of forty thousand nodes as in one of forty
+(`docs/design/large-file-performance.md`). They are ported, with the same answers in the same order:
+
+| Reference | Port | What |
+|---|---|---|
+| `nodes-around.ts` | `resolve/nodes_around.rs` | `nodesAroundLine(In)`, `nodesNamed(In)`, `nodesUnder`, `nodesNamedLower`; `BLOCK_LINES`, `FEW_NODES` |
+| `synth-utils.ts` | `resolve/synth_utils.rs` | `makeLineAt`, `lineAt`, `linesOf`, `releaseLineAtTexts`, `enclosingFn`, `enclosingValue`, `firstIndexOfEach`, `FN_KINDS` |
+| `import-lookup.ts` | `resolve/import_lookup.rs` | `importsBoundTo`, `importsFrom`, `importsReadBy`, `pythonMemberImports`; `FEW_IMPORTS` |
+| `object-members.ts` | `resolve/object_members.rs` | `isObjectDataMember` (the SQL fragment and the two filters stay on the context's side) |
+| `js-builtins.ts` | `resolve/js_builtins.rs` | the six tables, generated by `scripts/gen-js-builtins.mjs` (`--check` fails when the TypeScript module changed and the file did not) |
+
+Nothing is routed by this: no reference function changed, and the ports are what the functions
+ported next call.
+
+### Where each index lives, and when it goes
+
+The reference keeps each index in a `WeakMap` keyed by the very array the context handed out: built
+the first time a lookup is asked of the array, gone when the array goes. In the kernel a list the
+context hands out is a value the session keeps for its epoch (above), so each index lives inside
+that value:
+
+| Reference memo | In the kernel | Built | Goes |
+|---|---|---|---|
+| `BLOCKS`, `BY_NAME`, `UNDER`, `BY_LOWER_NAME` (by the node array) | `NodeList` (`Nodes` = `Rc<NodeList>`, `node.rs`): one `OnceCell` each | the first lookup of its kind on the list, at 64 nodes or more | with the list |
+| `ENCLOSING_FN`, `ENCLOSING_VALUE` (by the node array, then by line) | the same `NodeList` | one entry per line asked, at 64 nodes or more | with the list |
+| `IMPORTS_BY_LOCAL_NAME`, `IMPORTS_BY_SOURCE` (by the mapping array) | `ImportList` (`Mappings` = `Rc<ImportList>`, `getImportMappings`' answer) | the first lookup of its kind, at 16 imports or more | with the list |
+| `LINE_AT_TEXTS`, `LINES_OF_TEXTS` (the last four long texts, by the string) | `SourceText` (`Text` = `Rc<SourceText>`, `readFile`'s and `scanFile`'s answer): the newline index | the first line asked of a text of 2,048 units or more (`lineAt`, `linesOf`; `makeLineAt` at any length) | with the text |
+
+A list the context hands out goes when the session lets go of it (the epoch moves, the budget is
+passed, the session ends) and the run that holds it ends; a list or text a port made itself goes when
+the port drops it. Two lists never share an index, whatever their contents or handles. A list is
+never changed once made, so an index never goes stale (the reference would answer from a stale index
+if a caller pushed to an array it had already asked; none does, see "What the reference may change in
+place").
+
+The base's types changed for this: `Nodes` was `Rc<Vec<Rc<Node>>>`, `Text` was `Rc<Vec<u16>>`,
+`getImportMappings` answered `Rc<Vec<ImportMapping>>`. Each new type dereferences to the slice the
+old one did (`[Rc<Node>]`, `[u16]`, `[ImportMapping]`), so code that read a list reads it unchanged;
+`JsContext` and `DataContext` make them; the three ported functions of the base did not change and
+still pass their proof.
+
+**The budget.** An index's bytes count against `ANSWER_BUDGET` while it lives: each value adds what
+its index holds when it builds it (`js_context::index_grew`: tables by capacity, keys by their
+length, the line memo by its table's growth) and gives it back when dropped (`index_freed`). A kept
+answer is admitted only when the kept answers, the live indexes and it fit the budget; an index that
+takes the thread past it drops every kept answer, as an answer would (its own list too, if kept: the
+index then lives as long as the run holds the list, and the next run that asks builds it again, as
+an answer larger than the budget is asked again).
+
+A view of its own decodes a list of its own: a file's nodes asked under two views (the mockless view
+and the resolver's) are two lists with an index each, where the reference may have one array. Only
+the cost differs. A session that keeps nothing (a context no resolver made) decodes a new list for
+every run, and builds its index again in each run that asks; within one run a port asks the context
+once and holds the list.
+
+**Beside a port's per-file memo** (`Context::file_memo`, kept as `readFile`'s answer under the text
+view). A text is fetched once per text view, so a `SourceText` kept under one text view is one value
+whatever view asked for it, and its newline index is built and counted once (`INDEX_KEPT` counts per
+value built, never per answer that holds it). Two text views (a resolver's context and one with text
+functions of its own) fetch two texts, each with its own index, as each text is kept and counted
+apart. A memo's bytes are the size its port declares for its own value (`keep_file_memo`); an index
+built on a value inside a memo (a `SourceText` a port made and kept there) counts itself through
+`INDEX_KEPT`. So nothing is counted twice provided a port declares its value's bytes without the
+indexes of the lists or texts inside it, which it cannot know at the time it keeps them anyway.
+
+### What a port calls
+
+- **The nodes around a line**: `nodes_around_line_in(&nodes, line)` (or `nodes_around_line(ctx,
+  file, line)`), `line` the reference's number as an `f64`. The answer is a `Picked`: iterate it
+  (`iter()`, `positions()` for the places in the list), and filter it exactly as the reference
+  filters (`n.start_line as f64 <= line && n.end_line as f64 >= line`). `is_whole_list()` is the
+  reference's `=== nodes`.
+- **By name, by owner, by name in any case**: `nodes_named_in(&nodes, Some(name))` (`None` for a
+  name that is not a string), `nodes_under(ctx, file, qn)`, `nodes_named_lower(ctx, file, lower)`;
+  the `_in` forms take a list in hand. The caller still filters by name where the reference does.
+  `nodes_named_lower` answers an `Option`: `None` means not exact (below), and the port defers that
+  call to the reference.
+- **The function or value around a line**: `enclosing_fn(&nodes, line)` / `enclosing_value(&nodes,
+  line)` (`Option<Rc<Node>>`, the list's own node), or `enclosing_fn_at` / `enclosing_value_at` for its
+  place in the list.
+- **The line of an offset**: `line_at(&text, idx)` on a `SourceText` (a context's text is one; a text
+  a port made, `SourceText::new(units)` once, then every line asked of it); `make_line_at(&text,
+  base)` gives a resolver whose `at(idx)` is the reference's closure; `lines_of(&text)` the
+  `split('\n')`, each line a slice of the text. `release_line_at_texts()` does nothing and may be
+  called where the reference calls it. An `undefined` index is `f64::INFINITY`.
+- **Where names first occur**: `first_index_of_each(&units, names)` (names as UTF-16 slices; a
+  `JsMap` in the reference's order) or `first_index_of_each_str`.
+- **Imports**: `imports_bound_to`, `imports_from`, `imports_read_by`, `python_member_imports` on
+  `getImportMappings`' `Mappings`; the answer (`PickedImports`) iterates the mappings in their order.
+- **The rest**: `object_members::is_object_data_member(&node)`; `js_builtins::is_js_built_in(name)`
+  and its five siblings, the tables as arrays in the sets' order.
+
+### Quirks kept
+
+- `nodesAroundLineIn` and `nodesNamedIn` answer the very list below 64 nodes (a superset the caller
+  filters); `nodesUnder` and `nodesNamedLower` filter below it. `pythonMemberImports` answers the
+  very list below 16 imports.
+- A list with a node that ends before it starts has no block index: every line answers the whole
+  list. A start line that is not a number at or above zero does the same in the reference; the kernel
+  cannot hold such a node (the list is unreadable and the call defers).
+- A negative or NaN line answers the whole list; a fractional line is read in its block; a line past
+  the last block, Infinity included, answers nothing.
+- `nodesUnder` reads overlapping `::` (`a:::b` is under `a` and under `a:`).
+- `nodesNamedLower` folds the nodes' names with JavaScript's `toLowerCase` and never the name asked.
+- `enclosingFn` / `enclosingValue`: the node that starts last, the later in the list on a tie; the
+  memo keys a line as a `Map` does (every NaN one key, -0 and +0 one key).
+- `lineAt` is the idiom as written on a text under 2,048 units or at an index that is negative or NaN
+  (a fraction truncated); on a longer text at an index at or above zero it counts the newlines before
+  the index as a number. At a fraction just past a newline the two paths disagree (`3000.5` after a
+  newline at 3000: 2 on the long path, where `slice(0, 3000.5)` gives 1). Only `\n` ends a line.
+- `makeLineAt` answers `baseLine` plus the count for any base, NaN and fractions included.
+- `firstIndexOfEach` puts the empty name first in its map, whatever its place among the names.
+- `importsReadBy` reads every `.` of a name (`a..b` reads `a` and `a.`).
+
+Of these, one answer follows the running engine rather than the language: `nodesNamedLower` (both
+its paths) folds names with `toLowerCase`, whose mapping outside ASCII is the running Node's
+Unicode version. The port folds with the case tables of that version (`jsstring::to_lower_case_with`
+on `jsunicode::runtime()`, the version the loader hands over at load; never Rust's own
+`to_lowercase`). When the kernel holds no tables for the running version and a name of the list is
+outside ASCII, the lookup is not exact whatever the name asked (a name outside ASCII can fold to
+an ASCII one: U+212A to `k`): `nodes_named_lower` answers `None` and builds no index (the list
+remembers that it could not), and the port defers. An all-ASCII list needs no tables. The list's
+index remembers the tables it was folded with; asked with others (`nodes_named_lower_in_with`, the
+test entry that names a version, never the route), it answers by a pass and keeps nothing. U+A7CE
+folds to U+A7CF under 17.0 and to itself under 16.0, and the test holds both. Nothing else here reads
+Unicode data, uses a regular expression of the regex layer (so nothing here depends on the V8
+version), sorts with a comparator that ties (`importsReadBy` sorts places, each once), iterates a
+`Map` other than in insertion order, or formats a number outside the test support.
+
+### How they were proven
+
+`scripts/resolve-lookups-proof.mjs` runs both engines on the same lists and compares every answer as
+text: `L` for the very list a lookup was asked of, else the places of what it returned, in order (so
+identity and order are both compared). A node list crosses as the route writes it (`writeNodes`) to
+`debugResolveLookup`, which runs each module's `debug_step`; `__tests__/kernel-resolve-lookups.test.ts`
+holds written cases from the references' own tests and comments, a bounded run of the script, the
+lifetime of the indexes (built once per list, their bytes given back with it) and two time bounds.
+
+- **Random** (`random`): 1,100,000 node lists over two seeds, of which 1,088,983 were compared and
+  11,017 held a node the kernel cannot read (a lone surrogate, a NaN, fractional or negative line) and
+  were refused, every one; every list was asked every lookup. 392,421 lists were below 64 nodes,
+  64,836 had a node that ends before it starts (no block index), 669,011 held lines past a billion.
+  89.2 million `nodesAroundLineIn` queries, 95.7 million each of `enclosingFn` and `enclosingValue`,
+  22.3 million each of `nodesNamedIn` and `nodesNamedLower`, 20.9 million `nodesUnder`. 1,000,000
+  import lists (433,138 below 16 imports), 41.0 million queries each of `importsBoundTo`,
+  `importsFrom`, `importsReadBy`, 82.0 million of `pythonMemberImports`. 100,000 texts (187 of a
+  megabyte or more), 33.4 million indexes each for `lineAt` and `makeLineAt`, `linesOf` (and whether
+  it is kept) on each, `firstIndexOfEach` on each. No difference.
+- **Real** (`real`): sixteen projects of fourteen languages (Express, Lodash, Zustand, Flask,
+  Requests, Gin, Sinatra, Slim, Axum, Okio, Spring PetClinic, Alamofire, LevelDB, jq, Dart's `http`,
+  MediatR): every file's list as the resolver's own context hands it out (2,518 files, 52,444 nodes),
+  every lookup at every line that starts or ends a node and the lines beside, on every name, every
+  owner and every lowered name in the file and on names that are not (909,072 queries); every file's
+  import mappings on every local name, source and dotted name made of them (7,337 imports, 116,908
+  queries). No difference. The context answers no import mappings for Swift, C#, Rust and Ruby files.
+- **The base**: `kernel-resolve-parity.test.ts` and check mode over Express, LevelDB and Zustand
+  (`resolve-parity.mjs`) give the base's counts and no difference.
+- **Planted faults**, each built alone into a binary and run through the Rust tests, the test file and
+  the script:
+
+  | Fault | Refused by |
+  |---|---|
+  | a block boundary off by one (a node left out of the block of its end line) | Rust (2), test file (5), random, real |
+  | the name index kept thread-wide by the list's handle | Rust (3), test file (2), random (a handle seen again) |
+  | `importsReadBy` without its sort by place after merging groups | Rust (1), test file (4), random, real |
+  | a list of exactly 64 nodes read as a few | test file (2), random, real |
+  | `nodesNamedLower` folding the name asked too | Rust (2), test file (4), random, real |
+  | `lineAt` counting `\r` as a line end | Rust (1), test file (3), random |
+  | `enclosingFn`'s tie broken towards the earlier node | Rust (1), test file (8), random, real |
+  | the line memo keyed by the line truncated (5.5 answered from 5) | test file (the bounded random run), random |
+  | an index's bytes never given back when its list goes | Rust (1), test file (1) |
+  | the fold falling back to Rust's `to_lowercase` when the version has no tables | Rust (2), test file (1) (the random and real runs fold with the running version's tables, which are held) |
+
+### What an index costs
+
+All the indexes of a list together, measured on lists shaped as a parser leaves them, hold 0.30 to
+0.41 times the bytes the session counts for the list itself (1,000 to 100,000 nodes; the name and
+lower-name indexes are most of it). A list of 40,000 nodes: 16.2 MB of answer, 5.6 MB of indexes when
+every lookup has been asked and 40,000 lines memoized.
+
+**Growth** (`resolve-lookups-proof.mjs growth`: lists shaped as a parser leaves them; the index
+built on the first lookup, then 25 passes over 2,000 lookups; medians of five; the port timed inside
+the kernel, the decode left out; Apple silicon, Node 22, the machine to itself). Measured on the
+binary before the last change to the block index, which then read every node three times; it now
+reads each node once into an array of block spans (an informal rerun of the build alone: 1.47 ms at
+100,000 nodes, 4.74 ms at 300,000, where it had taken 3.4 and 12.8). Build in ms, a lookup in ns,
+reference / port:
+
+| What | 1,000: build | lookup | 10,000: build | lookup | 100,000: build | lookup |
+|---|---|---|---|---|---|---|
+| `nodesAroundLineIn` | 0.091 / 0.007 | 44 / 7 | 0.081 / 0.105 | 30 / 7 | 0.748 / 5.205 | 34 / 8 |
+| `nodesNamedIn` | 0.086 / 0.114 | 66 / 24 | 0.485 / 0.717 | 81 / 27 | 3.363 / 4.722 | 78 / 21 |
+| `nodesUnder` | 0.051 / 0.032 | 52 / 18 | 0.491 / 0.370 | 64 / 28 | 4.715 / 5.049 | 73 / 26 |
+| `nodesNamedLower` | 0.053 / 0.122 | 65 / 28 | 0.621 / 0.925 | 69 / 29 | 3.866 / 8.320 | 50 / 29 |
+| `enclosingFn` | 0.013 / 0.009 | 71 / 21 | 0.079 / 0.092 | 71 / 25 | 1.514 / 2.756 | 111 / 75 |
+| `enclosingValue` | 0.012 / 0.008 | 65 / 21 | 0.075 / 0.080 | 63 / 25 | 0.779 / 7.361 | 81 / 69 |
+| `importsBoundTo` | 0.076 / 0.128 | 80 / 17 | 2.176 / 1.764 | 84 / 41 | 49.68 / 32.15 | 97 / 35 |
+| `importsReadBy` | 0.139 / 0.206 | 489 / 336 | 0.830 / 1.743 | 420 / 299 | 23.97 / 23.20 | 764 / 245 |
+| `lineAt` (lines of text) | 0.032 / 0.014 | 105 / 24 | 0.122 / 0.137 | 191 / 56 | 1.546 / 1.776 | 180 / 184 |
+
+A lookup costs the same at every size on both sides, the port's at or below the reference's; an
+index is built in time linear in the list (the time bounds of the test file hold 300,000 lookups in
+40,000 nodes and 400,000 lines of four megabytes to three seconds each, which a pass per lookup could
+not meet). `enclosingFn`'s build is the block index's plus one memo entry.
 
 ## What the base does not have yet
 

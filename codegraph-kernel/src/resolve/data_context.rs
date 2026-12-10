@@ -35,6 +35,8 @@ pub struct DataContext {
     pub aliased: HashMap<String, Option<CppAliasedType>>,
     pub lacks: HashSet<Member>,
     pub answers: HashMap<String, Json>,
+    /// What ports keep per file (`Context::file_memo`), as one context object keeps it.
+    pub memos: std::cell::RefCell<HashMap<(&'static str, String), Rc<dyn std::any::Any>>>,
 }
 
 fn opt_str(j: &Json, key: &str) -> Option<String> {
@@ -231,9 +233,9 @@ impl Context for DataContext {
     }
     fn read_file(&self, file_path: &str) -> Option<Text> {
         if let Some(v) = self.recorded(Member::ReadFile, &[file_path]) {
-            return v.as_str().map(|t| Rc::new(t.encode_utf16().collect()));
+            return v.as_str().map(|t| Rc::new(super::synth_utils::SourceText::from_str(t)));
         }
-        self.files.get(file_path).map(|t| Rc::new(t.encode_utf16().collect()))
+        self.files.get(file_path).map(|t| Rc::new(super::synth_utils::SourceText::from_str(t)))
     }
     fn note_module_config_file(&self, _file_path: &str) -> Option<()> {
         self.present(Member::NoteModuleConfigFile, || ())
@@ -310,8 +312,8 @@ impl Context for DataContext {
         }
         self.present(Member::GetNodeById, || self.nodes.iter().find(|n| n.id == id).cloned())
     }
-    fn get_import_mappings(&self, _file_path: &str, _language: &str) -> Rc<Vec<ImportMapping>> {
-        Rc::new(Vec::new())
+    fn get_import_mappings(&self, _file_path: &str, _language: &str) -> Mappings {
+        Rc::new(super::import_lookup::ImportList::new(Vec::new()))
     }
     fn resolve_import(&self, _r: &Ref) -> Option<Option<Resolved>> {
         self.present(Member::ResolveImport, || None)
@@ -360,5 +362,11 @@ impl Context for DataContext {
     }
     fn resolve_cpp_aliased_type(&self, raw_type: &str) -> Option<Option<CppAliasedType>> {
         self.aliased.get(raw_type).cloned()
+    }
+    fn file_memo(&self, kind: &'static str, file: &str) -> Option<Rc<dyn std::any::Any>> {
+        self.memos.borrow().get(&(kind, file.to_string())).cloned()
+    }
+    fn keep_file_memo(&self, kind: &'static str, file: &str, value: Rc<dyn std::any::Any>, _bytes: usize) {
+        self.memos.borrow_mut().insert((kind, file.to_string()), value);
     }
 }

@@ -17,16 +17,26 @@
 
 pub mod context;
 pub mod cpp_constructor;
+pub mod cpp_raw_strings;
 pub mod data_context;
 pub mod js;
 pub mod js_context;
 pub mod js_super_calls;
 pub mod json;
+pub mod jsx_code;
 pub mod node;
 pub mod outcome;
 pub mod probe;
 pub mod shopify_themes;
 pub mod strip;
+
+// The lookup leaves (nodes-around.ts, synth-utils.ts, import-lookup.ts,
+// object-members.ts, js-builtins.ts): what almost every function asks of a file.
+pub mod import_lookup;
+pub mod js_builtins;
+pub mod nodes_around;
+pub mod object_members;
+pub mod synth_utils;
 
 use context::Context;
 use outcome::{Outcome, Ref};
@@ -58,12 +68,12 @@ pub fn guarded_run(id: u32, r: &Ref, context: &dyn Context) -> Result<Outcome, S
 /// for the differential tests against the TypeScript function.
 pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
     use json::Json;
+    // A module's own steps, one line a module (`None`: not a name it knows).
+    if let Some(out) = strip::debug_step(name, text, arg) { return out; }
+    if let Some(out) = jsx_code::debug_step(name, text, arg) { return out; }
+    if let Some(out) = cpp_raw_strings::debug_step(name, text, arg) { return out; }
     let units = js::units(text);
-    let units_json = |u: &[u16]| String::from_utf16(u).map(|s| Json::Str(s).to_text()).map_err(|_| "a lone surrogate".to_string());
     match name {
-        "blankStringContents" => units_json(&strip::blank_string_contents(&units)),
-        "stripCommentsForRegexJavascript" => units_json(&strip::strip_comments_javascript(&units)),
-        "regexStartBefore" => Ok(strip::regex_start_before(&units).to_string()),
         "splitLines" => {
             let lines: Result<Vec<Json>, String> =
                 js_super_calls::split_lines(&units).iter().map(|l| String::from_utf16(l).map(Json::Str).map_err(|_| "a lone surrogate".into())).collect();
@@ -114,6 +124,33 @@ pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
         }
         _ => Err(format!("no step {name}")),
     }
+}
+
+/// Test support: one step of a ported module on data that is not a text
+/// (`debugResolveLookup`): a packed node list, import mappings as JSON, or a
+/// text as UTF-16 units with its own framing. Each module answers its own
+/// steps (`debug_step` in it, `None` for a name not its own); one line per module.
+pub fn debug_step_on(name: &str, data: &[u8], arg: &str) -> Result<String, String> {
+    if let Some(r) = nodes_around::debug_step(name, data, arg) {
+        return r;
+    }
+    if let Some(r) = synth_utils::debug_step(name, data, arg) {
+        return r;
+    }
+    if let Some(r) = import_lookup::debug_step(name, data, arg) {
+        return r;
+    }
+    if let Some(r) = object_members::debug_step(name, data, arg) {
+        return r;
+    }
+    if let Some(r) = js_builtins::debug_step(name, data, arg) {
+        return r;
+    }
+    if name == "indexBytes" {
+        // The bytes of the indexes alive on the calling thread.
+        return Ok(js_context::index_bytes().to_string());
+    }
+    Err(format!("no step {name}"))
 }
 
 #[cfg(test)]
@@ -254,7 +291,7 @@ mod tests {
             fn get_node_by_id(&self, _i: &str) -> Option<Option<std::rc::Rc<super::node::Node>>> {
                 unreachable!()
             }
-            fn get_import_mappings(&self, _f: &str, _l: &str) -> std::rc::Rc<Vec<super::context::ImportMapping>> {
+            fn get_import_mappings(&self, _f: &str, _l: &str) -> super::context::Mappings {
                 unreachable!()
             }
             fn resolve_import(&self, _r: &Ref) -> Option<Option<super::outcome::Resolved>> {

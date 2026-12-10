@@ -41,6 +41,15 @@ mod ids;
 mod go;
 mod java;
 mod jstext;
+// The interface the resolution ports will use; until they land, only the
+// tests and the debug entries call most of it.
+#[allow(dead_code)]
+#[macro_use]
+mod jsre;
+#[allow(dead_code)]
+mod jsstring;
+mod jsunicode_tables;
+mod jsunicode;
 mod kotlin;
 mod langs;
 mod lua;
@@ -980,6 +989,278 @@ pub fn debug_resolve_members(env: Env, presence: f64, calls: String, host: resol
 #[napi]
 pub fn debug_resolve_step(name: String, text: String, arg: String) -> Result<String> {
     panic_guard::catch(|| resolve::debug_step(&name, &text, &arg)).map_err(Error::from_reason)
+}
+
+/// Test support: one step of a ported module on data that is not a text
+/// (`resolve::debug_step_on`): a packed node list as the route writes it
+/// (`writeNodes`), import mappings as JSON, or a text as UTF-16 units. `arg`
+/// holds the queries; the answers as the module's `debug_step` writes them.
+#[napi]
+pub fn debug_resolve_lookup(name: String, data: Buffer, arg: String) -> Result<String> {
+    panic_guard::catch(|| resolve::debug_step_on(&name, &data, &arg)).map_err(Error::from_reason)
+}
+
+// ---------------------------------------------------------------------------
+// JavaScript's regular expressions and string operations (src/jsre/,
+// src/jsstring.rs; docs/design/kernel-js-semantics.md). Test support only:
+// nothing in the route calls these.
+
+/// UTF-16LE bytes as units (a lone surrogate kept).
+fn le_units(b: &[u8]) -> Vec<u16> {
+    b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
+}
+
+fn units_le(u: &[u16]) -> Buffer {
+    let mut out = Vec::with_capacity(u.len() * 2);
+    for &c in u {
+        out.extend_from_slice(&c.to_le_bytes());
+    }
+    out.into()
+}
+
+fn jsre_tier(tier: &str) -> std::result::Result<Option<jsre::Tier>, String> {
+    Ok(match tier {
+        "auto" => None,
+        "translated" => Some(jsre::Tier::Translated),
+        "fallback" => Some(jsre::Tier::Fallback),
+        "hand" => Some(jsre::Tier::Hand),
+        other => return Err(format!("unknown tier {other}")),
+    })
+}
+
+/// A pattern in a tier (None: the one `JsRegex::new` picks), with the
+/// tables given, judged under V8 `v8` (None: the version handed over).
+fn jsre_build(source: &str, flags: &str, tier: Option<jsre::Tier>, tables: Option<&jsunicode::Tables>, v8: Option<&str>) -> std::result::Result<jsre::JsRegex, jsre::CompileError> {
+    match v8 {
+        Some(v) => jsre::JsRegex::with_runtime(source, flags, tier, tables, v),
+        None => jsre::JsRegex::with_tables(source, flags, tier, tables),
+    }
+}
+
+fn jsre_compile(source: &str, flags: &str, tier: &str, v8: Option<&str>) -> std::result::Result<jsre::JsRegex, String> {
+    jsre_build(source, flags, jsre_tier(tier)?, jsunicode::runtime(), v8).map_err(|e| e.0)
+}
+
+fn js_regex_info(source: &str, flags: &str, tables: Option<&'static jsunicode::Tables>, v8: Option<&str>) -> std::result::Result<String, String> {
+    let q = |s: &str| String::from_utf16_lossy(&jsstring::json_stringify(&s.encode_utf16().collect::<Vec<u16>>()));
+    Ok(match jsre_build(source, flags, None, tables, v8) {
+        Ok(re) => format!(
+            "{{\"tier\":\"{}\",\"groups\":{},\"reason\":{},\"translated\":{},\"regressSource\":{},\"inexact\":{}}}",
+            re.tier().name(),
+            re.group_count(),
+            re.refusal().map_or("null".into(), q),
+            re.translated().map_or("null".into(), q),
+            q(re.regress_source()),
+            re.inexact().map_or("null".into(), q),
+        ),
+        Err(e) if e.0.starts_with("no exact tier") || e.0.starts_with("regress refused") => match jsre_build(source, flags, Some(jsre::Tier::Fallback), tables, v8) {
+            Ok(re) => format!(
+                "{{\"tier\":\"none\",\"groups\":{},\"reason\":{},\"inexact\":{}}}",
+                re.group_count(),
+                re.refusal().map_or("null".into(), q),
+                q(re.inexact().unwrap_or(&e.0))
+            ),
+            Err(e2) => format!("{{\"tier\":\"none\",\"reason\":null,\"inexact\":{}}}", q(&format!("{}; {}", e.0, e2.0))),
+        },
+        Err(e) => format!("{{\"tier\":\"error\",\"error\":{}}}", q(&e.0)),
+    })
+}
+
+/// Test support: what the kernel does with a pattern, as JSON: its tier
+/// (`translated`, `fallback`, `hand`, or `error` with V8's message when the
+/// source is no pattern, or `none` when no tier reads it exactly), the
+/// translator's refusal, the translated pattern, tier 2's source. Read with
+/// the running Unicode version's tables.
+#[napi]
+pub fn debug_js_regex_info(source: String, flags: String, v8: Option<String>) -> Result<String> {
+    panic_guard::catch(|| js_regex_info(&source, &flags, jsunicode::runtime(), v8.as_deref())).map_err(Error::from_reason)
+}
+
+/// Test support: the same as a Node of Unicode `version` would have it read
+/// (a version not held: no tables), without touching the process's version.
+#[napi]
+pub fn debug_js_regex_info_under(source: String, flags: String, version: String, v8: Option<String>) -> Result<String> {
+    panic_guard::catch(|| js_regex_info(&source, &flags, jsunicode::tables_for(&version), v8.as_deref())).map_err(Error::from_reason)
+}
+
+/// Hand over the running `process.versions.v8`, once per process (the
+/// loader does it with the Unicode version). True when the proof has run
+/// under that V8 (by major.minor); false when it has not, and then no
+/// pattern has an exact tier (`jsre::engine`).
+#[napi]
+pub fn set_v8_version(version: String) -> bool {
+    jsre::engine::set_runtime(&version)
+}
+
+/// Test support: the V8 versions (major.minor) the proof has run under.
+#[napi]
+pub fn debug_js_v8_proven() -> Vec<String> {
+    jsre::engine::V8_PROVEN.iter().map(|s| s.to_string()).collect()
+}
+
+/// Test support: the operations of `jsre::debug::run_one` on each text
+/// (UTF-16LE), one serialized line per text, the pattern compiled in `tier`
+/// (`auto` for the tier `JsRegex::new` picks).
+#[napi]
+pub fn debug_js_regex_run(source: String, flags: String, tier: String, texts: Vec<Buffer>, v8: Option<String>) -> Result<Vec<String>> {
+    panic_guard::catch(|| {
+        let re = jsre_compile(&source, &flags, &tier, v8.as_deref())?;
+        Ok(texts
+            .iter()
+            .map(|b| {
+                let u = le_units(b);
+                let t = jsre::JsText::from_units(&u);
+                jsre::debug::run_one(&re, &t)
+            })
+            .collect())
+    })
+    .map_err(Error::from_reason)
+}
+
+/// Test support: where each match starts in each text (UTF-16LE), as
+/// `matchAll` finds them (the pattern needs `g`), in the tier
+/// `JsRegex::new` picks.
+#[napi]
+pub fn debug_js_regex_match_starts(source: String, flags: String, texts: Vec<Buffer>, v8: Option<String>) -> Result<Vec<Vec<u32>>> {
+    panic_guard::catch(|| {
+        let re = jsre_compile(&source, &flags, "auto", v8.as_deref())?;
+        texts
+            .iter()
+            .map(|b| {
+                let u = le_units(b);
+                let t = jsre::JsText::from_units(&u);
+                re.match_all(&t, 0).map(|ms| ms.iter().map(|m| m.start() as u32).collect()).map_err(|e| e.0.to_string())
+            })
+            .collect()
+    })
+    .map_err(Error::from_reason)
+}
+
+/// Test support: texts generated from a pattern's tree and its vocabulary
+/// (`jsre::sample`), as UTF-16LE.
+#[napi]
+pub fn debug_js_regex_texts(source: String, flags: String, seed: u32, count: u32) -> Vec<Buffer> {
+    let mut out: Vec<Buffer> = jsre::sample::samples(&source, &flags, u64::from(seed), count as usize).iter().map(|u| units_le(u)).collect();
+    out.extend(jsre::sample::vocabulary(&source, &flags).iter().map(|u| units_le(u)));
+    out
+}
+
+/// Test support: the milliseconds of each of `repeat` runs of one operation
+/// on a text (UTF-16LE) inside the kernel: `scan` (every match, as a `g`
+/// loop or `matchAll` does; a pattern without `g` scans from each match's
+/// end), `test` (once from 0), `replace` (the template `$&`).
+#[napi]
+pub fn debug_js_regex_time(source: String, flags: String, tier: String, text: Buffer, op: String, repeat: u32, v8: Option<String>) -> Result<Vec<f64>> {
+    panic_guard::catch(|| {
+        let re = jsre_compile(&source, &flags, &tier, v8.as_deref())?;
+        let u = le_units(&text);
+        let mut times = Vec::new();
+        for _ in 0..repeat.max(1) {
+            // The text's views are built inside the measured time, as they
+            // would be for each new text.
+            let t0 = std::time::Instant::now();
+            let t = jsre::JsText::from_units(&u);
+            let n = match op.as_str() {
+                "scan" => {
+                    let mut n = 0usize;
+                    let mut at = 0usize;
+                    while at <= t.len() {
+                        let Some(m) = re.find_at(&t, at, false) else { break };
+                        n += 1;
+                        at = if m.end() == m.start() { m.end() + 1 } else { m.end() };
+                    }
+                    n
+                }
+                "test" => usize::from(re.find_at(&t, 0, false).is_some()),
+                // Each line (split at `\n`) tested alone from 0, a text of
+                // its own as the reference makes one for each line.
+                "lines" => {
+                    let mut n = 0usize;
+                    let mut a = 0usize;
+                    loop {
+                        let b = u[a..].iter().position(|&c| c == 10).map_or(u.len(), |k| a + k);
+                        let line = jsre::JsText::from_units(&u[a..b]);
+                        n += usize::from(re.find_at(&line, 0, false).is_some());
+                        if b == u.len() {
+                            break;
+                        }
+                        a = b + 1;
+                    }
+                    n
+                }
+                "replace" => {
+                    let mut li = 0;
+                    re.replace(&t, jsre::Replacement::Template(jsre::JsStr::Ascii(b"$&")), &mut li).len()
+                }
+                other => return Err(format!("unknown op {other}")),
+            };
+            std::hint::black_box(n);
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        Ok(times)
+    })
+    .map_err(Error::from_reason)
+}
+
+/// Hand over the running Node's Unicode version (`process.versions.unicode`)
+/// before any pattern is compiled or case mapping asked for. True when the
+/// kernel holds that version's tables; false when it does not, and then
+/// everything that depends on the version is refused (`jsunicode`).
+#[napi]
+pub fn set_unicode_version(version: String) -> bool {
+    jsunicode::set_runtime(&version)
+}
+
+/// Test support: the versions held, and one version's tables as JSON
+/// (`{"versions":[…],"props":{name:[[lo,hi],…]},"lower":{cp:str},"upper":{…},"space":[…]}`),
+/// for comparing them with a Node of that version.
+#[napi]
+pub fn debug_js_unicode(version: String) -> String {
+    let q = |s: &str| String::from_utf16_lossy(&jsstring::json_stringify(&s.encode_utf16().collect::<Vec<u16>>()));
+    let mut out = format!("{{\"versions\":[{}]", jsunicode::versions().iter().map(|v| q(v)).collect::<Vec<_>>().join(","));
+    if let Some(t) = jsunicode::tables_for(&version) {
+        let rs = |r: &[(u32, u32)]| r.iter().map(|(a, b)| format!("[{a},{b}]")).collect::<Vec<_>>().join(",");
+        out.push_str(",\"props\":{");
+        out.push_str(&t.property_names().iter().map(|n| format!("{}:[{}]", q(n), rs(t.property(n).unwrap()))).collect::<Vec<_>>().join(","));
+        out.push_str("},\"space\":[");
+        out.push_str(&rs(t.space()));
+        out.push(']');
+        for (key, f) in [("lower", jsunicode::Tables::lower as fn(&jsunicode::Tables, u32) -> Option<&str>), ("upper", jsunicode::Tables::upper)] {
+            let mut entries = Vec::new();
+            for c in 0..=0x10FFFFu32 {
+                if let Some(m) = f(t, c) {
+                    entries.push(format!("\"{c}\":{}", q(m)));
+                }
+            }
+            out.push_str(&format!(",\"{key}\":{{{}}}", entries.join(",")));
+        }
+    }
+    out.push('}');
+    out
+}
+
+/// Test support: one of JavaScript's string operations (`jsstring.rs`) on
+/// UTF-16LE arguments; the answer serialized as `jsre::debug::ser` writes
+/// it.
+#[napi]
+pub fn debug_js_string(op: String, args: Vec<Buffer>, nums: Vec<f64>) -> Result<String> {
+    panic_guard::catch(|| {
+        let a: Vec<Vec<u16>> = args.iter().map(|b| le_units(b)).collect();
+        jsstring::debug_op(&op, &a, &nums, jsunicode::runtime())
+    })
+    .map_err(Error::from_reason)
+}
+
+/// Test support: a string operation as a Node of Unicode `version` would
+/// answer it (a version not held: case mappings outside ASCII REFUSED),
+/// without touching the process's version.
+#[napi]
+pub fn debug_js_string_under(op: String, args: Vec<Buffer>, nums: Vec<f64>, version: String) -> Result<String> {
+    panic_guard::catch(|| {
+        let a: Vec<Vec<u16>> = args.iter().map(|b| le_units(b)).collect();
+        jsstring::debug_op(&op, &a, &nums, jsunicode::tables_for(&version))
+    })
+    .map_err(Error::from_reason)
 }
 
 #[cfg(test)]

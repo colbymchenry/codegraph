@@ -162,8 +162,10 @@ impl Member {
     }
 }
 
-/// A text as JavaScript holds it: UTF-16 code units (offsets and columns are in units).
-pub type Text = Rc<Vec<u16>>;
+/// A text as JavaScript holds it: UTF-16 code units (offsets and columns are
+/// in units), with its newline index (`synth_utils::SourceText`, which derefs
+/// to the units).
+pub type Text = Rc<super::synth_utils::SourceText>;
 /// Lines of a text, each as code units.
 pub type Lines = Rc<Vec<Vec<u16>>>;
 pub type Strings = Rc<Vec<String>>;
@@ -190,6 +192,10 @@ pub struct ImportMapping {
     pub is_namespace: bool,
     pub resolved_path: Option<String>,
 }
+
+/// A file's import mappings as the context hands them out, with the indexes of
+/// `import_lookup.rs` (`ImportList` derefs to `[ImportMapping]`).
+pub type Mappings = Rc<super::import_lookup::ImportList>;
 
 /// `ReExport` (types.ts).
 #[derive(Clone, Debug, PartialEq)]
@@ -280,7 +286,7 @@ pub trait Context {
     /// A node by id (an object literal's listed member too), null when none.
     fn get_node_by_id(&self, id: &str) -> Option<Option<Rc<Node>>>;
     /// A file's import mappings (cached by file only: the first caller's language decides).
-    fn get_import_mappings(&self, file_path: &str, language: &str) -> Rc<Vec<ImportMapping>>;
+    fn get_import_mappings(&self, file_path: &str, language: &str) -> Mappings;
     /// The import resolver's answer for a reference (`original` is that reference), null when none.
     fn resolve_import(&self, r: &Ref) -> Option<Option<Resolved>>;
     /// Whether an import specifier names a module outside the repository.
@@ -321,6 +327,18 @@ pub trait Context {
     /// the current reference: `None` for `undefined` (not an alias), `Some(None)`
     /// for `null` (an alias that names no particular class).
     fn resolve_cpp_aliased_type(&self, raw_type: &str) -> Option<Option<CppAliasedType>>;
+
+    /// A value a port derives from one file's text where the reference keeps
+    /// it per context object (`WeakMap<ResolutionContext, Map<file, …>>`,
+    /// dropped by the resolver's `clearCaches`), by the port's `kind`: kept as
+    /// `readFile`'s own answer is (`JsContext`: the session, its text view, the
+    /// epoch, the byte budget). `None` when nothing is kept. Not a member of
+    /// `ResolutionContext`: no host call.
+    fn file_memo(&self, _kind: &'static str, _file: &str) -> Option<Rc<dyn std::any::Any>> {
+        None
+    }
+    /// Keep `value` (about `bytes` bytes) for `file_memo`; a context that keeps nothing drops it.
+    fn keep_file_memo(&self, _kind: &'static str, _file: &str, _value: Rc<dyn std::any::Any>, _bytes: usize) {}
 }
 
 /// The host functions (unported dependencies) by name, in the order the
