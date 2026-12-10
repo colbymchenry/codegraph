@@ -179,7 +179,7 @@ fn writes_class_before(member: &Node, r: &Ref, context: &dyn Context) -> bool {
     if !writes_class_keyword(&text) {
         return false;
     }
-    writes_class_keyword(&blank_string_contents(&strip_comments_javascript(&text)))
+    writes_class_keyword(&blank_string_contents(&strip_comments_javascript(&text), None))
 }
 
 /// `inheritedMethod`: the nearest method named `name` of `cls`'s ancestors, static or instance as asked.
