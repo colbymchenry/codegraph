@@ -17,6 +17,27 @@
 //! A recorded answer is used before the model above (the fixtures record what
 //! a resolver's own context answered the reference); members the data says
 //! nothing of answer empty.
+//!
+//! What `resolveImportPath` reads (resolve/import_path.rs), each optional:
+//!
+//! ```text
+//! { "projectRoot": "/p"                    getProjectRoot (else "/project")
+//!   "allFiles": [path…]                    getAllFiles, in this order (else `files`' paths, sorted)
+//!   "indexed": [path…]                     isIndexedFile (else `files`' paths)
+//!   "aliasMaps": [AliasMap…]               the alias map objects; an index is an object's identity
+//!   "projectAliases": index | null         getProjectAliases
+//!   "nearestAliases": { fromFile: index }  getNearestAliases (null for a file not listed)
+//!   "workspace": WorkspacePackages | null  getWorkspacePackages, Maps as {"$map": [[k, v], …]}
+//!   "cppIncludeDirs": [dir…]               getCppIncludeDirs
+//!   "goPackages": { importPath: dir }      getGoPackageDir
+//!   "declaredPackages": [specifier…]       isDeclaredPackage
+//!   "importMappings": { file: [mapping…] } getImportMappings
+//!   "cwd": "/w", "drives": { "C:": "C:\x" }, "windows": false   what `path` reads
+//!                                      (`windows` absent: the platform the kernel runs on)
+//!   "moduleFileSelf": true }               resolveModuleFile is resolveImportPath on this context
+//! ```
+//! The context keeps the import resolver's memos as one context object does
+//! (`import_memos`), and records the effects a port returns (`effects`).
 
 use super::context::*;
 use super::js_super_calls::split_lines;
@@ -37,6 +58,41 @@ pub struct DataContext {
     pub answers: HashMap<String, Json>,
     /// What ports keep per file (`Context::file_memo`), as one context object keeps it.
     pub memos: std::cell::RefCell<HashMap<(&'static str, String), Rc<dyn std::any::Any>>>,
+    // What resolveImportPath reads (see the module comment).
+    pub project_root: Option<String>,
+    pub all_files: Option<Vec<String>>,
+    pub indexed: Option<HashSet<String>>,
+    pub alias_maps: Vec<Rc<super::module_config::AliasMap>>,
+    pub project_alias: Option<usize>,
+    pub nearest: HashMap<String, usize>,
+    pub workspace: Option<Rc<super::module_config::WorkspacePackages>>,
+    pub cpp_include_dirs: Vec<String>,
+    pub go_packages: HashMap<String, String>,
+    pub declared_packages: HashSet<String>,
+    pub import_mappings: HashMap<String, Vec<ImportMapping>>,
+    pub cwd: Option<String>,
+    pub drives: HashMap<String, String>,
+    pub windows: bool,
+    pub module_file_self: bool,
+    /// The import resolver's memos of this context object.
+    pub import_memo: std::cell::RefCell<Option<Rc<super::import_path::ImportMemos>>>,
+    /// The effects ports returned, in order.
+    pub effects: std::cell::RefCell<Vec<(Member, String)>>,
+    /// With `"trace": true`, every member the port asks, `name(args…)`, in order
+    /// (the TypeScript harness records the reference's the same way).
+    pub trace: std::cell::RefCell<Option<Vec<String>>>,
+}
+
+impl DataContext {
+    fn traced(&self, member: &str, args: &[&str]) {
+        // A member the context lacks is never asked (`context.m?.(…)`).
+        if MEMBERS.iter().position(|m| *m == member).and_then(|i| Member::from_index(i as u8)).is_some_and(|m| !self.has(m)) {
+            return;
+        }
+        if let Some(t) = self.trace.borrow_mut().as_mut() {
+            t.push(format!("{member}({})", args.join(",")));
+        }
+    }
 }
 
 fn opt_str(j: &Json, key: &str) -> Option<String> {
@@ -144,6 +200,75 @@ impl DataContext {
                 c.answers.insert(k.clone(), v.clone());
             }
         }
+        if let Some(root) = j.get("projectRoot").and_then(Json::as_str) {
+            c.project_root = Some(root.to_string());
+        }
+        if let Some(list) = j.get("allFiles").and_then(Json::strings) {
+            c.all_files = Some(list);
+        }
+        if let Some(list) = j.get("indexed").and_then(Json::strings) {
+            c.indexed = Some(list.into_iter().collect());
+        }
+        if let Some(maps) = j.get("aliasMaps").and_then(Json::as_arr) {
+            for (i, m) in maps.iter().enumerate() {
+                c.alias_maps.push(Rc::new(super::module_config::AliasMap::from_json(i as u64 + 1, m)?));
+            }
+        }
+        c.project_alias = j.get("projectAliases").and_then(Json::as_f64).map(|i| i as usize);
+        if let Some(map) = j.get("nearestAliases").and_then(Json::as_obj) {
+            for (k, v) in map {
+                if let Some(i) = v.as_f64() {
+                    c.nearest.insert(k.clone(), i as usize);
+                }
+            }
+        }
+        if let Some(ws) = j.get("workspace").filter(|w| !matches!(w, Json::Null)) {
+            c.workspace = Some(Rc::new(super::module_config::WorkspacePackages::from_json(1, ws)?));
+        }
+        if let Some(list) = j.get("cppIncludeDirs").and_then(Json::strings) {
+            c.cpp_include_dirs = list;
+        }
+        if let Some(map) = j.get("goPackages").and_then(Json::as_obj) {
+            for (k, v) in map {
+                c.go_packages.insert(k.clone(), v.as_str().ok_or("a Go package dir that is not text")?.to_string());
+            }
+        }
+        if let Some(list) = j.get("declaredPackages").and_then(Json::strings) {
+            c.declared_packages = list.into_iter().collect();
+        }
+        if let Some(map) = j.get("importMappings").and_then(Json::as_obj) {
+            for (file, list) in map {
+                let list = list
+                    .as_arr()
+                    .ok_or("import mappings that are not a list")?
+                    .iter()
+                    .map(|m| {
+                        Some(ImportMapping {
+                            local_name: m.get("localName")?.as_str()?.into(),
+                            exported_name: m.get("exportedName")?.as_str()?.into(),
+                            source: m.get("source")?.as_str()?.into(),
+                            is_default: m.get("isDefault").and_then(Json::as_bool).unwrap_or(false),
+                            is_namespace: m.get("isNamespace").and_then(Json::as_bool).unwrap_or(false),
+                            resolved_path: None,
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or("an import mapping of an unexpected shape")?;
+                c.import_mappings.insert(file.clone(), list);
+            }
+        }
+        c.cwd = j.get("cwd").and_then(Json::as_str).map(str::to_string);
+        if let Some(map) = j.get("drives").and_then(Json::as_obj) {
+            for (k, v) in map {
+                c.drives.insert(k.clone(), v.as_str().ok_or("a drive directory that is not text")?.to_string());
+            }
+        }
+        // Absent: the platform the kernel runs on, as a resolver's context reads it (bare `path.x` is win32 on Windows).
+        c.windows = j.get("windows").and_then(Json::as_bool).unwrap_or(cfg!(windows));
+        c.module_file_self = j.get("moduleFileSelf").and_then(Json::as_bool).unwrap_or(false);
+        if j.get("trace").and_then(Json::as_bool) == Some(true) {
+            *c.trace.borrow_mut() = Some(Vec::new());
+        }
         if let Some(list) = j.get("lacks").and_then(Json::strings) {
             for name in list {
                 let i = MEMBERS.iter().position(|m| *m == name).ok_or_else(|| format!("no member {name}"))?;
@@ -187,6 +312,7 @@ impl Context for DataContext {
         !self.lacks.contains(&member)
     }
     fn get_nodes_in_file(&self, file_path: &str) -> Nodes {
+        self.traced("getNodesInFile", &[file_path]);
         if let Some(n) = self.recorded_nodes(Member::GetNodesInFile, &[file_path]) {
             return n;
         }
@@ -217,6 +343,7 @@ impl Context for DataContext {
         self.filter(|n| n.qualified_name == qualified_name)
     }
     fn get_nodes_by_kind(&self, kind: &str) -> Nodes {
+        self.traced("getNodesByKind", &[kind]);
         self.filter(|n| n.kind == kind)
     }
     fn iterate_nodes_by_kind<'s>(&'s self, kind: &str) -> Option<Box<dyn Iterator<Item = Rc<Node>> + 's>> {
@@ -226,12 +353,14 @@ impl Context for DataContext {
         })
     }
     fn file_exists(&self, file_path: &str) -> bool {
+        self.traced("fileExists", &[file_path]);
         if let Some(b) = self.recorded(Member::FileExists, &[file_path]).and_then(Json::as_bool) {
             return b;
         }
         self.exists.contains(file_path) || self.files.contains_key(file_path)
     }
     fn read_file(&self, file_path: &str) -> Option<Text> {
+        self.traced("readFile", &[file_path]);
         if let Some(v) = self.recorded(Member::ReadFile, &[file_path]) {
             return v.as_str().map(|t| Rc::new(super::synth_utils::SourceText::from_str(t)));
         }
@@ -259,9 +388,14 @@ impl Context for DataContext {
         })
     }
     fn get_project_root(&self) -> String {
-        "/project".into()
+        self.traced("getProjectRoot", &[]);
+        self.project_root.clone().unwrap_or_else(|| "/project".into())
     }
     fn get_all_files(&self) -> Strings {
+        self.traced("getAllFiles", &[]);
+        if let Some(all) = &self.all_files {
+            return Rc::new(all.clone());
+        }
         let mut files: Vec<String> = self.files.keys().cloned().collect();
         files.sort();
         Rc::new(files)
@@ -312,8 +446,9 @@ impl Context for DataContext {
         }
         self.present(Member::GetNodeById, || self.nodes.iter().find(|n| n.id == id).cloned())
     }
-    fn get_import_mappings(&self, _file_path: &str, _language: &str) -> Mappings {
-        Rc::new(super::import_lookup::ImportList::new(Vec::new()))
+    fn get_import_mappings(&self, file_path: &str, language: &str) -> Mappings {
+        self.traced("getImportMappings", &[file_path, language]);
+        Rc::new(super::import_lookup::ImportList::new(self.import_mappings.get(file_path).cloned().unwrap_or_default()))
     }
     fn resolve_import(&self, _r: &Ref) -> Option<Option<Resolved>> {
         self.present(Member::ResolveImport, || None)
@@ -324,11 +459,16 @@ impl Context for DataContext {
     fn resolve_module_file(&self, _source: &str, _from_file: &str, _language: &str) -> Option<Option<String>> {
         self.present(Member::ResolveModuleFile, || None)
     }
-    fn is_declared_package(&self, _source: &str, _from_file: &str) -> Option<bool> {
-        self.present(Member::IsDeclaredPackage, || false)
+    fn is_declared_package(&self, source: &str, from_file: &str) -> Option<bool> {
+        self.traced("isDeclaredPackage", &[source, from_file]);
+        self.present(Member::IsDeclaredPackage, || self.declared_packages.contains(source))
     }
     fn is_indexed_file(&self, file_path: &str) -> Option<bool> {
-        self.present(Member::IsIndexedFile, || self.files.contains_key(file_path))
+        self.traced("isIndexedFile", &[file_path]);
+        self.present(Member::IsIndexedFile, || match &self.indexed {
+            Some(set) => set.contains(file_path),
+            None => self.files.contains_key(file_path),
+        })
     }
     fn get_project_aliases(&self) -> Option<Option<JsonText>> {
         self.present(Member::GetProjectAliases, || None)
@@ -339,8 +479,9 @@ impl Context for DataContext {
     fn get_php_web_root(&self, _from_file: &str) -> Option<Option<String>> {
         self.present(Member::GetPhpWebRoot, || None)
     }
-    fn get_go_package_dir(&self, _import_path: &str, _from_file: Option<&str>) -> Option<Option<String>> {
-        self.present(Member::GetGoPackageDir, || None)
+    fn get_go_package_dir(&self, import_path: &str, _from_file: Option<&str>) -> Option<Option<String>> {
+        self.traced("getGoPackageDir", &[import_path]);
+        self.present(Member::GetGoPackageDir, || self.go_packages.get(import_path).cloned())
     }
     fn get_workspace_packages(&self) -> Option<Option<JsonText>> {
         self.present(Member::GetWorkspacePackages, || None)
@@ -352,7 +493,8 @@ impl Context for DataContext {
         self.present(Member::ListDirectories, || Rc::new(Vec::new()))
     }
     fn get_cpp_include_dirs(&self) -> Option<Strings> {
-        self.present(Member::GetCppIncludeDirs, || Rc::new(Vec::new()))
+        self.traced("getCppIncludeDirs", &[]);
+        self.present(Member::GetCppIncludeDirs, || Rc::new(self.cpp_include_dirs.clone()))
     }
     fn get_cargo_crates(&self) -> Option<Rc<Vec<(String, String)>>> {
         self.present(Member::GetCargoCrates, || Rc::new(Vec::new()))
@@ -368,5 +510,37 @@ impl Context for DataContext {
     }
     fn keep_file_memo(&self, kind: &'static str, file: &str, value: Rc<dyn std::any::Any>, _bytes: usize) {
         self.memos.borrow_mut().insert((kind, file.to_string()), value);
+    }
+
+    fn project_aliases(&self) -> Option<Option<Result<Rc<super::module_config::AliasMap>, String>>> {
+        self.traced("getProjectAliases", &[]);
+        self.present(Member::GetProjectAliases, || self.project_alias.and_then(|i| self.alias_maps.get(i).cloned()).map(Ok))
+    }
+    fn nearest_aliases(&self, from_file: &str) -> Option<Option<Result<Rc<super::module_config::AliasMap>, String>>> {
+        self.traced("getNearestAliases", &[from_file]);
+        self.present(Member::GetNearestAliases, || self.nearest.get(from_file).and_then(|&i| self.alias_maps.get(i).cloned()).map(Ok))
+    }
+    fn workspace_packages(&self) -> Option<Option<Result<Rc<super::module_config::WorkspacePackages>, String>>> {
+        self.traced("getWorkspacePackages", &[]);
+        self.present(Member::GetWorkspacePackages, || self.workspace.clone().map(Ok))
+    }
+    fn process_cwd(&self) -> Option<Vec<u16>> {
+        Some(self.cwd.as_deref().unwrap_or("/project").encode_utf16().collect())
+    }
+    fn drive_cwd(&self, device: &[u16]) -> Option<Option<Vec<u16>>> {
+        let device = String::from_utf16(device).ok()?;
+        Some(self.drives.get(&device).map(|d| d.encode_utf16().collect()))
+    }
+    fn path_platform_is_windows(&self) -> bool {
+        self.windows
+    }
+    fn import_memos(&self) -> Option<Rc<super::import_path::ImportMemos>> {
+        Some(self.import_memo.borrow_mut().get_or_insert_with(Default::default).clone())
+    }
+    fn push_effect(&self, member: Member, arg: &str) {
+        self.effects.borrow_mut().push((member, arg.to_string()));
+    }
+    fn module_file_is_self(&self) -> bool {
+        self.module_file_self
     }
 }

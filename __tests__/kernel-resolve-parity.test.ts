@@ -121,10 +121,10 @@ describe.skipIf(!kernelBuilt)('resolution in the native kernel', () => {
 
   it('the binary lists the functions it answers, and numbers the context members as the route does', () => {
     const info = getKernel()!.contractInfo();
-    expect(info.resolve).toEqual(['isCppConstructorRef', 'matchCppConstructor', 'matchShopifyThemeFile', 'isJsSuperCallSite', 'matchJsSuperCall']);
+    expect(info.resolve).toEqual(['isCppConstructorRef', 'matchCppConstructor', 'matchShopifyThemeFile', 'isJsSuperCallSite', 'matchJsSuperCall', 'resolveImportPath']);
     expect(info.resolveMembers).toEqual([...RESOLVE_MEMBERS]);
     expect(RESOLVE_MEMBERS.length).toBe(42);
-    expect(info.resolveHelpers).toEqual(['resolveCppAliasedType']);
+    expect(info.resolveHelpers).toEqual(['resolveCppAliasedType', 'processCwd', 'driveCwd']);
     for (const name of info.resolve!) expect(kernelResolveId(name)).toBe(info.resolve!.indexOf(name));
   });
 
