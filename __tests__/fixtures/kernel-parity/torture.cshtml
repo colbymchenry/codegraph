@@ -1,0 +1,57 @@
+@model Shop.Web.ViewModels.CatalogIndexViewModel
+@inherits Microsoft.AspNetCore.Mvc.Razor.RazorPage<CatalogIndexViewModel>
+@inject IViewLocalizer Localizer
+@inject Shop.Services.IBasketService  Basket
+@using Shop.Web.Extensions
+@{
+    ViewData["Title"] = Localizer["Catalog"];
+    Layout = "_Layout";
+    var featured = Model.Items.Where(i => i.IsFeatured).Select(i => new FeaturedItem(i)).ToList();
+    var brace = "}";
+    // a stray } in a comment
+}
+@* @{ InAComment(); } is still read as C#: code blocks are found in the raw text *@
+
+<section class="esh-catalog-hero">
+    <Grid TItem="NotABlazorTag" />
+    <h1>@ViewData["Title"] @typeof(Shop.Web.Pages.IndexModel)</h1>
+    <partial name="_pagination" for="PaginationInfo" />
+    @foreach (var item in Model.CatalogItems)
+    {
+        <partial name="_product" model="item" />
+        @Html.DisplayFor(m => item.Price)
+    }
+    @if (featured.Count == 0)
+    {
+        @:<p>No featured items</p>
+    }
+</section>
+
+@section Scripts {
+    <script>
+        $(function () {
+            var basketCount = @Model.BasketCount;
+            var labels = @Html.Raw(Json.Serialize(Model.Labels));
+            @if (Model.ShowBanner) {
+                showBanner(basketCount, "@Model.BannerText");
+            }
+            catalog.filters.bind('#brands', '@Url.Action("Index", "Catalog")');
+            refresh();
+        });
+        function refresh() { return Catalog.reload(); }
+    </script>
+    <script lang="ts">
+        const total: number = sumPrices(@Model.CatalogItems.Count);
+    </script>
+}
+
+@functions {
+    public string PriceLabel(decimal price) => PriceFormatter.Format(price);
+#if NETCOREAPP
+    public bool Modern => RuntimeInfo.IsCore();
+#elif NET48
+    public bool Modern => false;
+#endif
+}
+
+@{ /* an unclosed block after a closed one: @{ never closes

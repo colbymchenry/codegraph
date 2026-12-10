@@ -42,34 +42,56 @@ function collapseWs(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }
 
-// --- Per-file memos. Extraction is file-sequential within a worker, so a
-// single-entry memo keyed by filePath is safe (and resets naturally). ---
+// --- Per-extraction state. ---
+//
+// It hangs on `ctx.nodes`: the result array of the one TreeSitterExtractor
+// that runs one extraction (tree-sitter.ts declares it `private nodes: Node[]
+// = []`, never assigns it again, and builds a new extractor for every
+// extraction). A new extraction brings a new array, which the WeakMap has no
+// entry for, so nothing one extraction learned reaches the next, whether it
+// reads the same path or another; within one extraction every hook sees the
+// same array, so the state carries exactly as far as it did when it was keyed
+// on the file's path. (Keyed on the path alone it outlived the extraction: a
+// second read of a path in one process took the first read's export set, and
+// a one-function module's function for a continuation of a node that was no
+// longer there.)
 
-/**
- * Exported `name/arity` keys for the current file ('all' for
- * -compile(export_all)). Keyed by arity because `-export([f/1])` exports
- * exactly f/1 — f/2 in the same module stays private (#1610). A malformed
- * `fa` with no arity node falls back to the bare name key.
- */
-let exportsFile = '';
-let exportsMemo: Set<string> | 'all' = new Set();
+interface ErlangFileState {
+  /**
+   * Exported `name/arity` keys for the file ('all' for
+   * -compile(export_all)), read once per extraction, on first need; null
+   * until then. Keyed by arity because `-export([f/1])` exports exactly f/1 —
+   * f/2 in the same module stays private (#1610). A malformed `fa` with no
+   * arity node falls back to the bare name key.
+   */
+  exports: Set<string> | 'all' | null;
+  /**
+   * Clause-merge state: the previous fun_decl's name, arity, and node id. A
+   * fun_decl whose clause repeats that (name, arity) is a continuation clause
+   * of the SAME function and attaches to the existing node instead of creating
+   * a duplicate. A same-name DIFFERENT-arity fun_decl is an unrelated function
+   * (Erlang identity is `name/arity`) and gets its own node (#1610). Keying on
+   * adjacency stays safe: clauses of one function must be adjacent in Erlang —
+   * a non-adjacent redefinition of the same name/arity is a compile error.
+   */
+  lastFnName: string;
+  lastFnArity: number;
+  lastFnId: string;
+}
 
-/**
- * Clause-merge state: the previous fun_decl's name, arity, and node id. A
- * fun_decl whose clause repeats that (name, arity) is a continuation clause of
- * the SAME function and attaches to the existing node instead of creating a
- * duplicate. A same-name DIFFERENT-arity fun_decl is an unrelated function
- * (Erlang identity is `name/arity`) and gets its own node (#1610). Keying on
- * adjacency stays safe: clauses of one function must be adjacent in Erlang —
- * a non-adjacent redefinition of the same name/arity is a compile error.
- */
-let lastFnFile = '';
-let lastFnName = '';
-let lastFnArity = -1;
-let lastFnId = '';
+const fileStates = new WeakMap<ExtractorContext['nodes'], ErlangFileState>();
 
-function moduleExports(node: SyntaxNode, source: string, filePath: string): Set<string> | 'all' {
-  if (filePath === exportsFile) return exportsMemo;
+function fileState(ctx: ExtractorContext): ErlangFileState {
+  let state = fileStates.get(ctx.nodes);
+  if (!state) {
+    state = { exports: null, lastFnName: '', lastFnArity: -1, lastFnId: '' };
+    fileStates.set(ctx.nodes, state);
+  }
+  return state;
+}
+
+function moduleExports(node: SyntaxNode, source: string, state: ErlangFileState): Set<string> | 'all' {
+  if (state.exports !== null) return state.exports;
   let root: SyntaxNode = node;
   while (root.parent) root = root.parent;
   let result: Set<string> | 'all' = new Set<string>();
@@ -95,8 +117,7 @@ function moduleExports(node: SyntaxNode, source: string, filePath: string): Set<
       }
     }
   }
-  exportsFile = filePath;
-  exportsMemo = result;
+  state.exports = result;
   return result;
 }
 
@@ -140,10 +161,12 @@ function handleFunDecl(node: SyntaxNode, ctx: ExtractorContext): boolean {
   const name = atomText(nameNode, ctx.source);
   if (!name) return true;
   const arity = nodeArity(first);
+  const state = fileState(ctx);
 
   // Continuation clause of the SAME function (same name AND arity): extend the
   // existing node's span and attribute this clause's calls to it.
-  if (ctx.filePath === lastFnFile && name === lastFnName && arity === lastFnArity && lastFnId) {
+  if (name === state.lastFnName && arity === state.lastFnArity && state.lastFnId) {
+    const lastFnId = state.lastFnId;
     for (let i = ctx.nodes.length - 1; i >= 0; i--) {
       const n = ctx.nodes[i];
       if (n && n.id === lastFnId) {
@@ -158,7 +181,7 @@ function handleFunDecl(node: SyntaxNode, ctx: ExtractorContext): boolean {
   }
 
   const spec = precedingSpec(node, name, arity, ctx.source);
-  const exports = moduleExports(node, ctx.source, ctx.filePath);
+  const exports = moduleExports(node, ctx.source, state);
   const fn = ctx.createNode('function', name, node, {
     docstring: getPrecedingDocstring(spec ?? node, ctx.source),
     signature: spec
@@ -176,10 +199,9 @@ function handleFunDecl(node: SyntaxNode, ctx: ExtractorContext): boolean {
   // arguments and guard calls contribute references too.
   for (const clause of clauses) ctx.visitFunctionBody(clause, fn.id);
   ctx.popScope();
-  lastFnFile = ctx.filePath;
-  lastFnName = name;
-  lastFnArity = arity;
-  lastFnId = fn.id;
+  state.lastFnName = name;
+  state.lastFnArity = arity;
+  state.lastFnId = fn.id;
   return true;
 }
 

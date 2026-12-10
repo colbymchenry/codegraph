@@ -15,6 +15,12 @@ napi-derive = "3"
 tree-sitter = "0.25"
 sha2 = "0.10"
 regex = "1"
+# JavaScript's regular expressions (src/jsre/, docs/design/kernel-js-semantics.md):
+# the regex crate's automata, searched in a range with the text around it
+# (lastIndex, sticky), for the patterns the translator rewrites; regress, an
+# engine written to ECMAScript's semantics on UTF-16 units, for the rest.
+regex-automata = "0.4"
+regress = { version = "0.12", features = ["utf16"] }
 
 # Grammars — MUST stay revision-matched with the wasm grammars the fallback
 # path loads (tree-sitter-wasms npm package / src/extraction/wasm/). The
@@ -35,9 +41,13 @@ tree-sitter-rust = "=0.24.2"
 # table-identical to this crate's tarball (ABI 15, STATE_COUNT 8053, node-kind
 # and field tables — csharp checklist header). Bump crate + wasm together.
 tree-sitter-c-sharp = "=0.23.5"
-# ruby: content bump, ABI stays 14 (the v0.23.1 tag predates the ABI-15
-# generator) — kernel-grammar-parity asserts same-revision, not same-ABI.
-tree-sitter-ruby = "=0.23.1"
+# ruby: NOT a crate dep — the kernel compiles tree-sitter-ruby 0.23.1's
+# tarball src/ itself (grammars/ruby, build.rs), with upstream's scanner fix
+# for a heredoc word of 256 characters or more (ad907a69, in no release yet;
+# 0.23.1 aborts the process on one), which the crate cannot carry
+# (docs/grammars/tree-sitter-ruby.md). The vendored wasm is built from the
+# same files. ABI stays 14 (the v0.23.1 tag predates the ABI-15 generator) —
+# kernel-grammar-parity asserts same-revision, not same-ABI.
 # php: the walker calls LANGUAGE_PHP (the full HTML-interleaving variant the
 # wasm ships) — NEVER LANGUAGE_PHP_ONLY, which errors on leading HTML.
 tree-sitter-php = "=0.24.2"
@@ -81,7 +91,7 @@ tree-sitter-pascal = "=0.10.2"
 # scanner.
 
 # tree-sitter-language: the version-agnostic LanguageFn shim for the vendored
-# grammar C (kotlin, lua, scala, dart, swift — see build.rs).
+# grammar C (kotlin, lua, scala, dart, swift, ruby — see build.rs).
 tree-sitter-language = "0.1"
 
 # Stack-bounds queries for the walker stack guard (src/stack.rs, #1581):

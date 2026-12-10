@@ -231,18 +231,81 @@ describe.skipIf(!kernelBuilt)('kernel Pascal extraction parity', () => {
     assertParity('src/TortureInclude.inc', crlf(fixture('TortureInclude.inc')), 3);
   });
 
-  it('a Delphi form never reaches the kernel, on either entry point', () => {
+  it('a Delphi form never reaches the Pascal walker: the kernel reads it as a form, on either entry point', () => {
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
     const form = 'object Form1: TForm1\n  Caption = \'x\'\n  object Button1: TButton\n    OnClick = Button1Click\n  end\nend\n';
-    expect(tryKernelExtractRaw('src/Main.dfm', form, 'pascal')).toBeNull();
-    expect(tryKernelExtractRaw('src/Main.FMX', form, 'pascal')).toBeNull();
-    expect(tryKernelExtract('src/Main.dfm', form, 'pascal')).toBeNull();
-    // extractFromSource hands it to the form extractor.
-    const viaSource = extractFromSource('src/Main.dfm', form, 'pascal');
-    expect(viaSource.nodes.some((n) => n.name === 'Button1')).toBe(true);
-    // A `.pas` file takes the raw path.
-    expect(tryKernelExtractRaw('src/Main.pas', 'unit Main;\ninterface\nimplementation\nend.\n', 'pascal')).not.toBeNull();
+    const kernel = getKernel()!;
+    const extractFile = kernel.extractFile;
+    const walked: string[] = [];
+    kernel.extractFile = (...args: Parameters<typeof extractFile>) => {
+      walked.push(args[0]);
+      return extractFile.apply(kernel, args);
+    };
+    // A binary that applies Pascal's hook itself walks a `.pas` file from its own entry point.
+    const extractFileAsWritten = kernel.extractFileAsWritten;
+    if (extractFileAsWritten) {
+      kernel.extractFileAsWritten = (...args: Parameters<typeof extractFileAsWritten>) => {
+        walked.push(args[0]);
+        return extractFileAsWritten.apply(kernel, args);
+      };
+    }
+    try {
+      // The form reader's result, on the raw path and the decoded one, is DfmExtractor's.
+      process.env.CODEGRAPH_KERNEL = '0';
+      const reference = ordered(extractFromSource('src/Main.dfm', form, 'pascal'));
+      delete process.env.CODEGRAPH_KERNEL;
+      for (const p of ['src/Main.dfm', 'src/Main.FMX']) {
+        const raw = tryKernelExtractRaw(p, form, 'pascal');
+        expect(raw, p).not.toBeNull();
+        const decoded = decodeExtractBuffers(raw!.buffers as Parameters<typeof decodeExtractBuffers>[0], p, 'pascal');
+        process.env.CODEGRAPH_KERNEL = '0';
+        expect(ordered(decoded), p).toEqual(ordered(extractFromSource(p, form, 'pascal')));
+        delete process.env.CODEGRAPH_KERNEL;
+      }
+      expect(ordered(tryKernelExtract('src/Main.dfm', form, 'pascal')!)).toEqual(reference);
+      // extractFromSource asks the kernel's form reader first.
+      const viaSource = extractFromSource('src/Main.dfm', form, 'pascal');
+      expect(viaSource.nodes.some((n) => n.name === 'Button1')).toBe(true);
+      expect(ordered(viaSource)).toEqual(reference);
+      expect(walked, 'no form reached the Pascal walker').toEqual([]);
+      // A `.pas` file takes the raw path, through the Pascal walker.
+      expect(tryKernelExtractRaw('src/Main.pas', 'unit Main;\ninterface\nimplementation\nend.\n', 'pascal')).not.toBeNull();
+      expect(walked).toEqual(['src/Main.pas']);
+    } finally {
+      kernel.extractFile = extractFile;
+      if (extractFileAsWritten) kernel.extractFileAsWritten = extractFileAsWritten;
+    }
+  });
+
+  it('a Delphi form never reaches the kernel when the binary reads no forms, on either entry point', () => {
+    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+    delete process.env.CODEGRAPH_KERNEL;
+    const form = 'object Form1: TForm1\n  Caption = \'x\'\n  object Button1: TButton\n    OnClick = Button1Click\n  end\nend\n';
+    const mod = getKernel()! as unknown as { contractInfo: () => Record<string, unknown> };
+    const original = mod.contractInfo;
+    try {
+      // A binary built before forms lists no `dfm` among its documents.
+      mod.contractInfo = () => {
+        const info = original.call(mod);
+        info.documents = (info.documents as string[]).filter((kind) => kind !== 'dfm');
+        return info;
+      };
+      resetKernelForTests();
+      expect(getKernel()).not.toBeNull();
+      expect(kernelRoutes('pascal')).toBe(true);
+      expect(tryKernelExtractRaw('src/Main.dfm', form, 'pascal')).toBeNull();
+      expect(tryKernelExtractRaw('src/Main.FMX', form, 'pascal')).toBeNull();
+      expect(tryKernelExtract('src/Main.dfm', form, 'pascal')).toBeNull();
+      // extractFromSource hands it to the form extractor.
+      const viaSource = extractFromSource('src/Main.dfm', form, 'pascal');
+      expect(viaSource.nodes.some((n) => n.name === 'Button1')).toBe(true);
+      // A `.pas` file takes the raw path.
+      expect(tryKernelExtractRaw('src/Main.pas', 'unit Main;\ninterface\nimplementation\nend.\n', 'pascal')).not.toBeNull();
+    } finally {
+      mod.contractInfo = original;
+      resetKernelForTests();
+    }
   });
 
   // Verification round 1: a signature was read from the text as written by
@@ -341,6 +404,15 @@ describe.skipIf(!kernelBuilt)('kernel Pascal extraction parity', () => {
       calls.push(language);
       return extractFile(filePath, content, language, budget, asWritten);
     }) as typeof kernel.extractFile;
+    // A binary that applies Pascal's hook itself is handed the text as written on its own entry point.
+    const ownAsWritten = kernel!.extractFileAsWritten;
+    const extractFileAsWritten = ownAsWritten?.bind(kernel);
+    if (extractFileAsWritten) {
+      kernel!.extractFileAsWritten = ((filePath: string, content: string, language: string, budget?: number) => {
+        calls.push(language);
+        return extractFileAsWritten(filePath, content, language, budget);
+      }) as typeof kernel.extractFileAsWritten;
+    }
     try {
       // A clean file and one whose tree has an error (TortureEdge.pas has a
       // stray block and a program-level `begin`; the uses clause below does
@@ -377,6 +449,7 @@ describe.skipIf(!kernelBuilt)('kernel Pascal extraction parity', () => {
       }
     } finally {
       kernel!.extractFile = extractFile;
+      if (ownAsWritten) kernel!.extractFileAsWritten = ownAsWritten;
     }
   });
 

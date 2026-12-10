@@ -19,7 +19,7 @@
  *    enums walked in dispatch mode, return types, docstrings.
  *  - TortureTopLevel.vb — top-level statements (variables with no
  *    initializer walk, calls to the file node), class-level statements and a
- *    file with no final newline (the preParse the route point hoists).
+ *    file with no final newline (the preParse the kernel applies itself).
  *
  * CRLF and no-final-newline variants are derived in memory so no checkout
  * can normalize them away. The full-repo sweep lives in
@@ -118,7 +118,7 @@ describe.skipIf(!kernelBuilt)('kernel VB.NET extraction parity', () => {
     });
 
     // The grammar has no end-of-file token: preParse appends the newline,
-    // at the route point for the kernel and in the extractor for wasm.
+    // in the kernel for the kernel and in the extractor for wasm.
     it(`${file} without a final newline (LF and CRLF)`, () => {
       const lf = withoutFinalNewline(read());
       const viaWasm = assertParity(`fixtures/${file} (no-eol)`, lf, minNodes);
@@ -205,13 +205,21 @@ describe.skipIf(!kernelBuilt)('kernel VB.NET extraction parity', () => {
     });
   }
 
-  it('files with parse errors defer to the wasm extractor (recovery is encoding-dependent)', () => {
+  // A file with a parse error is read natively when it is all ASCII (policy Ascii, on the UTF-16
+  // parse that is the reference's own tree); the same text with one character outside ASCII still
+  // defers to the wasm extractor (the grammar's scanner asks the platform about characters).
+  it('an all-ASCII file with a parse error extracts at parity; one outside ASCII defers', () => {
     const broken = 'Class F\n    Sub M()\n        x!Key = 1\n    End Sub\nEnd Class\n';
+    const result = assertParity('src/Broken.vb', broken, 3);
+    expect(result.nodes.some((n) => n.kind === 'file')).toBe(true);
+
+    const wide = broken.replace('x!Key', 'x!Kéy');
+    expect(wide).not.toBe(broken);
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
-    expect(tryKernelExtract('src/Broken.vb', broken, 'vbnet')).toBeNull();
+    expect(tryKernelExtract('src/BrokenWide.vb', wide, 'vbnet')).toBeNull();
     process.env.CODEGRAPH_KERNEL = '0';
-    const viaWasm = extractFromSource('src/Broken.vb', broken, 'vbnet');
+    const viaWasm = extractFromSource('src/BrokenWide.vb', wide, 'vbnet');
     delete process.env.CODEGRAPH_KERNEL;
     expect(viaWasm.nodes.some((n) => n.kind === 'file')).toBe(true);
   });

@@ -20,10 +20,11 @@
 import type { Node } from '../types';
 import type { ResolvedRef, ResolutionContext, UnresolvedRef } from './types';
 import { resolveCppAliasedType } from './cpp-type-aliases';
+import { registerHostHelper, routed, routedOnReference } from './kernel-route';
 
 const CONSTRUCTOR_REF = /^(.*)::([^:]+)\/(\d+)$/;
 
-export function isCppConstructorRef(ref: UnresolvedRef): boolean {
+export function isCppConstructorRefReference(ref: UnresolvedRef): boolean {
   return ref.language === 'cpp' && ref.referenceKind === 'calls' && /::[^:]+\/\d+$/.test(ref.referenceName);
 }
 
@@ -80,7 +81,7 @@ function constructorShape(signature: string | undefined): { min: number; max: nu
   };
 }
 
-export function matchCppConstructor(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+export function matchCppConstructorReference(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   const match = ref.referenceName.match(CONSTRUCTOR_REF);
   if (!match) return null;
   const [, rawType, ctorName, count] = match;
@@ -139,3 +140,26 @@ export function matchCppConstructor(ref: UnresolvedRef, context: ResolutionConte
   }
   return null;
 }
+
+/** isCppConstructorRefReference, answered by the native kernel's port where it has one (kernel-route.ts). */
+export const isCppConstructorRef = routedOnReference(
+  'isCppConstructorRef',
+  (ref) => ref.language === 'cpp' && ref.referenceKind === 'calls',
+  isCppConstructorRefReference,
+  false,
+);
+
+/** matchCppConstructorReference, answered by the native kernel's port where it has one; its first refusal is a name not shaped `T::T/<n>`. */
+export const matchCppConstructor = routed(
+  'matchCppConstructor',
+  (ref) => CONSTRUCTOR_REF.test(ref.referenceName),
+  matchCppConstructorReference,
+  null,
+);
+
+// The port calls resolveCppAliasedType, not ported yet, through the kernel's
+// callback: answered here, for the reference and the context the port runs on.
+registerHostHelper('resolveCppAliasedType', (rawType, ref, context) => {
+  const aliased = resolveCppAliasedType(rawType!, ref, context);
+  return aliased === undefined ? undefined : aliased === null ? null : JSON.stringify(aliased);
+});

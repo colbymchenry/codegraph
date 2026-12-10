@@ -356,11 +356,70 @@ pub struct Walker<'t> {
     /// statements made, which are no symbols of the file's own when the
     /// parse warning counts them.
     re_export_imports: usize,
+    /// The file's text as written, when a re-export's statement is read from
+    /// it (`TreeSitterExtractor.importSource`: TypeScript's preParse changed
+    /// the text and `blanksExportTypeStar(text as written)`). None for every
+    /// other file and every caller but `extract_file_as_written` and a part.
+    written: Option<Written<'t>>,
+}
+
+/// The text as written beside the text the walker parsed, which a pre-parse
+/// hook wrote from it: the same text unit for unit in UTF-16 but for blanked
+/// units (`crate::preparse`), so a node's text is read from it at the node's
+/// UTF-16 offsets, as `source.substring(node.startIndex, node.endIndex)`
+/// reads it. Not by row and column: Flow's `import\s+typeof` blank can take
+/// a line feed. The two indexes are built at the first read.
+pub(crate) struct Written<'t> {
+    text: &'t str,
+    index: std::cell::OnceCell<(crate::written::WrittenIndex, crate::written::WrittenIndex)>,
+}
+
+impl<'t> Written<'t> {
+    pub(crate) fn new(text: &'t str) -> Self {
+        Written { text, index: std::cell::OnceCell::new() }
+    }
+
+    /// `parsed[from..to]`'s place in the text as written.
+    fn slice(&self, parsed: &str, from: usize, to: usize) -> &'t str {
+        let (p, w) = self
+            .index
+            .get_or_init(|| (crate::written::WrittenIndex::new(parsed), crate::written::WrittenIndex::new(self.text)));
+        let a = w.byte_of_unit(self.text, p.unit_of_byte(from));
+        let b = w.byte_of_unit(self.text, p.unit_of_byte(to));
+        &self.text[a..b.max(a)]
+    }
 }
 
 const MAX_VALUE_REF_NODES: usize = 20_000;
 
 pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut, String> {
+    extract_with(file_path, source, language, None)
+}
+
+/// [`extract`] of `source`, the text a pre-parse hook wrote, with the text
+/// as written when a re-export's statement is read from it (see [`Written`]).
+pub fn extract_with(file_path: &str, source: &str, language: &str, as_written: Option<&str>) -> Result<EmitOut, String> {
+    extract_reading(file_path, source, source, language, as_written)
+}
+
+/// [`extract`] of a file whose hook writes stand-ins (`readAsWritten`:
+/// JavaScript's, `crate::preparse::reads_as_written`): the grammar parses
+/// `parsed`, the text the hook wrote, and every text the walker reads comes
+/// from `written`, the file's own, as `TreeSitterExtractor.extract` keeps
+/// `this.source` the text as written and gives the grammar the hook's output.
+/// A stand-in is an ASCII word of the length of the ASCII word it replaces,
+/// so the two texts have the same byte offsets, the same lines and the same
+/// UTF-16 columns: the tree's offsets are offsets of `written`.
+pub fn extract_as_written(file_path: &str, parsed: &str, written: &str, language: &str) -> Result<EmitOut, String> {
+    if parsed.len() != written.len() {
+        return Err(format!("the text a {language} hook wrote does not keep the offsets of the text as written"));
+    }
+    extract_reading(file_path, parsed, written, language, None)
+}
+
+/// The walk: the tree of `parsed`, every text read from `source` (the same
+/// text but where `extract_as_written` is given another).
+fn extract_reading(file_path: &str, parsed: &str, source: &str, language: &str, as_written: Option<&str>) -> Result<EmitOut, String> {
     let variant = Variant::from_language(language)
         .ok_or_else(|| format!("tsjs walker does not handle language: {language}"))?;
     let grammar = langs::grammar_for(language)
@@ -376,7 +435,7 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
     // scanners ask the platform about characters, so a text outside ASCII
     // with an error still defers, `defer:`). See crate::tree and
     // docs/design/kernel-error-trees.md. A clean file takes its UTF-8 tree.
-    let tree = crate::tree::parse(&mut parser, source, language)?;
+    let tree = crate::tree::parse(&mut parser, parsed, language)?;
 
     let mut w = Walker {
         src: source,
@@ -405,6 +464,7 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
         later_exports: std::cell::OnceCell::new(),
         arkts: None,
         re_export_imports: 0,
+        written: as_written.map(Written::new),
     };
     // ArkTS is not one of TS_JS_CHAIN_LANGUAGES: it owns no object literals
     // (ownsObjectLiterals), and its parents and siblings are read up front.

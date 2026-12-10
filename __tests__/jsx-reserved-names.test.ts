@@ -26,7 +26,8 @@ import * as path from 'path';
 import CodeGraph from '../src/index';
 import { extractFromSource } from '../src/extraction';
 import { getParser, initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
-import { tryKernelExtract, tryKernelExtractRaw, takeDeferredPreParse, resetKernelForTests } from '../src/extraction/kernel';
+import { getKernel, tryKernelExtract, tryKernelExtractRaw, takeDeferredPreParse, resetKernelForTests } from '../src/extraction/kernel';
+import type { KernelModule } from '../src/extraction/kernel/loader';
 import { JSX_RESERVED_WORDS, renameReservedJsxNames } from '../src/extraction/languages/jsx-reserved-names';
 import type { ExtractionResult, Language, Node } from '../src/types';
 
@@ -263,6 +264,29 @@ export function after() {
 
 const ENV_KEYS = ['CODEGRAPH_KERNEL', 'CODEGRAPH_KERNEL_LANGS'] as const;
 
+/**
+ * Runs `fn` with a binary whose contract lists no hook it applies itself (one
+ * built before JavaScript's hook was in the kernel): the route then hands the
+ * kernel the hook's output, and a file whose stand-in the kernel would store
+ * goes to the wasm extractor.
+ */
+function withOlderContract<T>(fn: () => T): T {
+  const kernel = getKernel() as KernelModule;
+  const contractInfo = kernel.contractInfo;
+  kernel.contractInfo = () => {
+    const info = contractInfo.call(kernel);
+    delete info.preParse;
+    return info;
+  };
+  resetKernelForTests();
+  try {
+    return fn();
+  } finally {
+    kernel.contractInfo = contractInfo;
+    resetKernelForTests();
+  }
+}
+
 describe('a file with reserved words as JSX names is read by both engines', () => {
   let savedEnv: Record<string, string | undefined> = {};
 
@@ -362,17 +386,29 @@ describe('a file with reserved words as JSX names is read by both engines', () =
       expect(kernel(file, IN_BODIES, language), 'the kernel left the file to the wasm extractor').not.toBeNull();
     });
 
-    it.runIf(kernelAvailable)(`${file}: the kernel leaves the file to the wasm extractor when it would store a stand-in`, () => {
-      expect(kernel(file, IN_STORED_TEXT, language)).toBeNull();
+    it.runIf(kernelAvailable)(`${file}: the kernel reads as written a file whose stand-in a hoisted reading would store; an older binary leaves it to the wasm extractor`, () => {
+      // The kernel applies the hook itself and reads every text as written.
+      const read = kernel(file, IN_STORED_TEXT, language);
+      expect(read, 'the kernel read the file').not.toBeNull();
+      expect(canon(read!)).toEqual(canon(wasm(file, IN_STORED_TEXT, language)));
+      // Given the hook's output (a binary that does not apply it), it would store a stand-in.
+      // (Under a path of its own: the defer memo remembers the last file deferred.)
+      withOlderContract(() => expect(kernel(`older/${file}`, IN_STORED_TEXT, language)).toBeNull());
     });
 
     it.runIf(kernelAvailable)(`${file}: the bulk route, which stores the kernel's tables undecoded, makes the same choice`, () => {
       delete process.env.CODEGRAPH_KERNEL;
       process.env.CODEGRAPH_KERNEL_LANGS = 'all';
       expect(tryKernelExtractRaw(file, IN_BODIES, language)).not.toBeNull();
-      expect(tryKernelExtractRaw(file, IN_STORED_TEXT, language)).toBeNull();
-      // Handed on with the text it parsed, which the wasm extractor parses without renaming again.
-      expect(takeDeferredPreParse(file, IN_STORED_TEXT, language)).toBe(renameReservedJsxNames(IN_STORED_TEXT));
+      expect(tryKernelExtractRaw(file, IN_STORED_TEXT, language)).not.toBeNull();
+      expect(takeDeferredPreParse(file, IN_STORED_TEXT, language)).toBeNull();
+      withOlderContract(() => {
+        const older = `older-raw/${file}`;
+        expect(tryKernelExtractRaw(older, IN_BODIES, language)).not.toBeNull();
+        expect(tryKernelExtractRaw(older, IN_STORED_TEXT, language)).toBeNull();
+        // Handed on with the text it parsed, which the wasm extractor parses without renaming again.
+        expect(takeDeferredPreParse(older, IN_STORED_TEXT, language)).toBe(renameReservedJsxNames(IN_STORED_TEXT));
+      });
     });
 
     it.runIf(kernelAvailable)(`${file}: both routes give the same result`, () => {

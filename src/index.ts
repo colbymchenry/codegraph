@@ -305,6 +305,8 @@ export class CodeGraph {
     this.queries.setDeprioritizedPathMatcher(deprioritized);
 
     this.builtOrchestrator = null;
+    // A resolver replaced frees what the native kernel kept for it now.
+    this.builtResolver?.endKernelSession();
     this.builtResolver = null;
     if (!this.db.readOnly) {
       void this.orchestrator;
@@ -658,6 +660,8 @@ export class CodeGraph {
     // Release file lock if held
     this.hasRebuildLock = false;
     this.fileLock.release();
+    // What the native kernel kept for the resolver goes with it.
+    this.builtResolver?.endKernelSession();
     this.db.close();
   }
 

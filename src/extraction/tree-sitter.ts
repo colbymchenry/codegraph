@@ -43,6 +43,7 @@ import { MyBatisExtractor } from './mybatis-extractor';
 import { CfmlExtractor } from './cfml-extractor';
 import { extractObjcpp } from './objcpp-extractor';
 import { tryKernelExtract, takeDeferredPreParse } from './kernel';
+import { kernelMintedCppMacroMethods } from './kernel';
 import { indexParseBudgetMs, parseTimeoutMessage, parseWithinBudget } from './parse-budget';
 import { commonJsRequireRefs } from './commonjs-requires';
 import { frameworks } from './lazy-frameworks';
@@ -11003,8 +11004,15 @@ class ParseTimeoutError extends Error {
  * language and null when not routed or available or on a kernel error, and
  * by the wasm TreeSitterExtractor otherwise, the fallback either way.
  */
-function extractWithGrammar(filePath: string, source: string, language: Language): ExtractionResult {
-  const kernelResult = tryKernelExtract(filePath, source, language);
+function extractWithGrammar(
+  filePath: string,
+  source: string,
+  language: Language,
+  // A whole C++ file (extractFromSource): the kernel is asked for the methods
+  // its own macros define, never for an Objective-C++ file's C++ part.
+  mintCppMacroMethods = false
+): ExtractionResult {
+  const kernelResult = tryKernelExtract(filePath, source, language, undefined, mintCppMacroMethods);
   if (kernelResult) return kernelResult;
   // A kernel-deferred file already paid the (offset-preserving) preParse
   // at the route point — reuse those bytes instead of blanking again.
@@ -11036,31 +11044,38 @@ export function extractFromSource(
 
   let result: ExtractionResult;
 
-  // Use custom extractor for Svelte
+  // A Svelte component: read whole by the native kernel where it routes (a
+  // document, kernel/index.ts), and by the SvelteExtractor otherwise, the
+  // reference and the fallback when the kernel defers.
   if (detectedLanguage === 'svelte') {
-    const extractor = new SvelteExtractor(filePath, source);
-    result = extractor.extract();
+    result = tryKernelExtract(filePath, source, 'svelte') ?? new SvelteExtractor(filePath, source).extract();
   } else if (detectedLanguage === 'vue') {
-    // Use custom extractor for Vue
-    const extractor = new VueExtractor(filePath, source);
-    result = extractor.extract();
+    // A Vue component: read whole by the native kernel where it routes, and
+    // by the VueExtractor otherwise, the reference and the fallback.
+    result = tryKernelExtract(filePath, source, 'vue') ?? new VueExtractor(filePath, source).extract();
   } else if (detectedLanguage === 'astro') {
-    // Use custom extractor for Astro (frontmatter + template delegation)
-    const extractor = new AstroExtractor(filePath, source);
-    result = extractor.extract();
+    // An Astro component: read whole by the native kernel where it routes,
+    // and by the AstroExtractor (frontmatter + template delegation) otherwise,
+    // the reference and the fallback when the kernel defers.
+    result = tryKernelExtract(filePath, source, 'astro') ?? new AstroExtractor(filePath, source).extract();
   } else if (detectedLanguage === 'liquid') {
-    // Use custom extractor for Liquid
-    const extractor = new LiquidExtractor(filePath, source);
-    result = extractor.extract();
+    // A Liquid template or a Shopify theme's JSON file: read whole by the
+    // native kernel where it routes (a document, kernel/index.ts), and by the
+    // LiquidExtractor otherwise, the reference and the fallback when the
+    // kernel defers.
+    result = tryKernelExtract(filePath, source, 'liquid') ?? new LiquidExtractor(filePath, source).extract();
   } else if (detectedLanguage === 'razor') {
-    // Use custom extractor for ASP.NET Razor (.cshtml) / Blazor (.razor) markup
-    const extractor = new RazorExtractor(filePath, source);
-    result = extractor.extract();
+    // ASP.NET Razor (.cshtml) / Blazor (.razor) markup: read whole by the
+    // native kernel where it routes (a document, kernel/index.ts), and by the
+    // RazorExtractor otherwise, the reference and the fallback when it defers.
+    result = tryKernelExtract(filePath, source, 'razor') ?? new RazorExtractor(filePath, source).extract();
   } else if (detectedLanguage === 'xml') {
     // Custom extractor for MyBatis mapper XML. Non-mapper XML returns just a
-    // file node so the watcher tracks it without emitting symbols.
-    const extractor = new MyBatisExtractor(filePath, source);
-    result = extractor.extract();
+    // file node so the watcher tracks it without emitting symbols. Read whole
+    // by the native kernel where it routes (a document of kind `mybatis`,
+    // kernel/index.ts), and by the MyBatisExtractor otherwise, the reference
+    // and the fallback when the kernel defers.
+    result = tryKernelExtract(filePath, source, 'xml') ?? new MyBatisExtractor(filePath, source).extract();
   } else if (detectedLanguage === 'cfml' || detectedLanguage === 'cfscript') {
     // Custom extractor for CFML (.cfc/.cfm) — dialect-switches between the
     // tag-based cfml grammar and the bare-script cfscript grammar. Standalone
@@ -11071,9 +11086,14 @@ export function extractFromSource(
     // CFML never spells one in source) stays `<anonymous>`.
     // Each part a grammar reads goes through the kernel where its language
     // routes, as an Objective-C++ file's parts do (extractObjcpp, below).
-    const extractor = new CfmlExtractor(filePath, source, detectedLanguage,
-      (text, language) => extractWithGrammar(filePath, text, language));
-    result = extractor.extract();
+    // The whole file is read by the native kernel first where it routes (a
+    // document of kind `cfml`, named here since a `.cfs` file's language is
+    // its part's: kernel/index.ts), and by the CFML extractor otherwise, the
+    // reference and the fallback when the kernel defers.
+    result =
+      tryKernelExtract(filePath, source, detectedLanguage, 'cfml') ??
+      new CfmlExtractor(filePath, source, detectedLanguage,
+        (text, language) => extractWithGrammar(filePath, text, language)).extract();
   } else if (isFileLevelOnlyLanguage(detectedLanguage)) {
     // No symbol extraction at this stage — files are tracked at the file-record
     // level only. Framework extractors (Drupal routing yml, Spring `@Value`
@@ -11084,21 +11104,30 @@ export function extractFromSource(
     detectedLanguage === 'pascal' &&
     (fileExtension === '.dfm' || fileExtension === '.fmx')
   ) {
-    // Use custom extractor for DFM/FMX form files
-    const extractor = new DfmExtractor(filePath, source);
-    result = extractor.extract();
+    // A DFM/FMX form file: read whole by the native kernel where it routes (a
+    // document of kind `dfm` in a `pascal` file, kernel/index.ts), and by the
+    // DfmExtractor otherwise, the reference and the fallback when the kernel
+    // defers. It never reaches the Pascal walker.
+    result = tryKernelExtract(filePath, source, 'pascal') ?? new DfmExtractor(filePath, source).extract();
   } else {
     // An Objective-C++ file's C++ is read with the C++ grammar and the rest
     // with the Objective-C one (objcpp-extractor.ts); null when it has no C++
     // in it, and it is read as Objective-C alone, like a `.m` file.
+    // Read whole by the native kernel first where it routes (a document of
+    // kind `objcpp` in an `objc` file, named here: kernel/index.ts), which
+    // gives the Objective-C reading itself where the reference gives null;
+    // by extractObjcpp otherwise, the reference and the fallback when the
+    // kernel defers, its parts through the kernel one by one.
     const objcpp =
       detectedLanguage === 'objc' && fileExtension === '.mm' && isGrammarLoaded('cpp')
-        ? extractObjcpp(filePath, source, (text, language) => extractWithGrammar(filePath, text, language))
+        ? tryKernelExtract(filePath, source, 'objc', 'objcpp') ??
+          extractObjcpp(filePath, source, (text, language) => extractWithGrammar(filePath, text, language))
         : null;
-    result = objcpp ?? extractWithGrammar(filePath, source, detectedLanguage);
+    result = objcpp ?? extractWithGrammar(filePath, source, detectedLanguage, detectedLanguage === 'cpp');
     // C++ methods the file's own macros define, read from the original source
-    // after either extractor so both mint them (cpp-macro-methods.ts).
-    if (detectedLanguage === 'cpp') {
+    // after either extractor so both mint them (cpp-macro-methods.ts): by the
+    // kernel itself where it says so (kernelMintedCppMacroMethods).
+    if (detectedLanguage === 'cpp' && !kernelMintedCppMacroMethods(result)) {
       const preParse = EXTRACTORS.cpp?.preParse;
       appendCppMacroMethods(result, filePath, source, (text) => (preParse ? preParse(text, filePath) : text));
     }

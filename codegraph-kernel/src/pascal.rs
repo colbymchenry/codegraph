@@ -47,6 +47,7 @@ use crate::buffers::{
 use crate::docstring::clean_comment_markers;
 use crate::ids;
 use crate::textutil as util;
+use crate::written::WrittenIndex;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -581,73 +582,6 @@ impl Mode {
             Mode::Ref => "ref",
             Mode::Recv => "recv",
         }
-    }
-}
-
-/// One character of more than one byte in the text as written.
-#[derive(Clone, Copy)]
-struct Wide {
-    /// Where it starts, in bytes and in UTF-16 units.
-    byte: usize,
-    unit: usize,
-    len8: usize,
-    len16: usize,
-    /// The bytes spent up to and including it beyond the units counted.
-    spare: usize,
-}
-
-/// The text as written, indexed once so a (row, UTF-16 column) is found in it
-/// by two binary searches. Walked from the line's start for each signature,
-/// a one-line file preParse changed cost a read of the whole line per
-/// routine (16,000 routines on one 1.2 MB line: 33 s).
-struct WrittenIndex {
-    starts: Vec<usize>,
-    /// Empty for a text that is all ASCII.
-    wide: Vec<Wide>,
-}
-
-impl WrittenIndex {
-    fn new(w: &str) -> Self {
-        let mut starts = vec![0usize];
-        for (i, b) in w.bytes().enumerate() {
-            if b == b'\n' {
-                starts.push(i + 1);
-            }
-        }
-        let mut wide = Vec::new();
-        if !w.is_ascii() {
-            let mut spare = 0usize;
-            for (byte, c) in w.char_indices() {
-                if c.len_utf8() > 1 {
-                    let unit = byte - spare;
-                    spare += c.len_utf8() - c.len_utf16();
-                    wide.push(Wide { byte, unit, len8: c.len_utf8(), len16: c.len_utf16(), spare });
-                }
-            }
-        }
-        WrittenIndex { starts, wide }
-    }
-
-    /// The byte at (row, UTF-16 column): the first character boundary at or
-    /// past that many units from the row's start (past the end of the text,
-    /// its end), as counting the characters from the row's start finds it.
-    fn byte_at(&self, w: &str, (row, col): (usize, u32)) -> Option<usize> {
-        let row_byte = *self.starts.get(row)?;
-        let spare = match self.wide.partition_point(|e| e.byte < row_byte) {
-            0 => 0,
-            n => self.wide[n - 1].spare,
-        };
-        let target = row_byte - spare + col as usize;
-        let pos = match self.wide.partition_point(|e| e.unit < target) {
-            0 => target,
-            n => {
-                let e = self.wide[n - 1];
-                let (end16, end8) = (e.unit + e.len16, e.byte + e.len8);
-                // Inside a surrogate pair, the count steps past it.
-                if end16 >= target { end8 } else { end8 + (target - end16) }
-            }
-        };
-        Some(pos.min(w.len()))
     }
 }
 
@@ -3424,40 +3358,6 @@ mod tests {
         let src = "unit U;\ninterface\ntype\n  TFoo = class\n    procedure Bar;\n  end;\nimplementation\nprocedure TFoo.Bar;\nbegin\n  Baz(1);\nend;\nend.\n";
         let out = crate::stack::run_guarded(src.len(), || extract("U.pas", src, None)).expect("extracts");
         assert!(out.nodes.len() >= 4 * crate::buffers::NODE_ROW_SIZE);
-    }
-
-    /// `WrittenIndex::byte_at` finds what counting characters from the row's
-    /// start finds, for every (row, column) of a text with one-, two-, three-
-    /// and four-byte characters (a column inside a surrogate pair included),
-    /// CRLF and CR, and columns past a row's end and the text's.
-    #[test]
-    fn written_index_matches_a_count_from_the_row_start() {
-        let w = "a é😀b\r\nΣΑΣ x\rq\n\n😀😀 [ref] é\nend";
-        let naive = |row: usize, col: u32| -> Option<usize> {
-            let starts: Vec<usize> =
-                std::iter::once(0).chain(w.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i + 1)).collect();
-            let mut pos = *starts.get(row)?;
-            let mut units = 0u32;
-            for c in w[pos..].chars() {
-                if units >= col {
-                    break;
-                }
-                units += c.len_utf16() as u32;
-                pos += c.len_utf8();
-            }
-            Some(pos)
-        };
-        let index = WrittenIndex::new(w);
-        for row in 0..7 {
-            for col in 0..60 {
-                assert_eq!(index.byte_at(w, (row, col)), naive(row, col), "row {row} col {col}");
-            }
-        }
-        let ascii = "ab\ncd";
-        let index = WrittenIndex::new(ascii);
-        assert_eq!(index.byte_at(ascii, (1, 1)), Some(4));
-        assert_eq!(index.byte_at(ascii, (1, 9)), Some(5));
-        assert_eq!(index.byte_at(ascii, (2, 0)), None);
     }
 
     /// A long call chain names the rest of the chain at every link; charged

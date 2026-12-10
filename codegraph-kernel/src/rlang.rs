@@ -19,7 +19,19 @@
 //! minting nothing while its body calls leak to file scope, raw-text callees
 //! verbatim (`pkg::fn`, `obj$meth`, `"strfn"` quotes kept), and duplicate
 //! same-(kind,name,line) ids emitted twice. Positions in UTF-16 code units.
-//! Files with parse errors defer to wasm (~0% incidence on real repos).
+//!
+//! Trees with errors (policy `Ascii`, crate::tree): an all-ASCII file whose
+//! tree has an error is parsed again as UTF-16, the reference's own tree, and
+//! walked like any other; a file with an error and a character outside ASCII
+//! still defers. The hook decides everything from the tree as it stands, so
+//! what a broken tree reaches is the reference's text read with its absent
+//! and EMPTY children (docs/design/kernel-error-trees.md, R's table): a
+//! zero-width MISSING name is the empty string and every `if (!x)` of r.ts
+//! takes it as absent (an import consumes the call, a class or a generic
+//! falls to the generic call, `createNode` makes nothing and the body is not
+//! walked); "top level" is tree-sitter's own parent, so an assignment inside
+//! an `ERROR` under the program is not one; a tree with an error and no
+//! symbol carries the reference's parse warning (`tree::no_symbols_warning`).
 
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
@@ -126,8 +138,16 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     w.visit(tree.root_node());
     w.stack.pop();
 
+    // TreeSitterExtractor.extract: a tree with an error that gave no symbol
+    // carries the reference's parse warning. Every node but the file node is
+    // a symbol (an import too); R has no re-export imports to discount.
+    let errors = if tree.root_node().has_error() && w.tables.node_count <= 1 {
+        w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else {
+        NONE_STR
+    };
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
+    let meta = build_meta(&w.tables, w.arena.len(), errors, duration_ms);
     Ok(EmitOut {
         meta,
         nodes: w.tables.nodes,
@@ -335,10 +355,13 @@ impl<'t> Walker<'t> {
                 Some(m) if !m.is_empty() => m,
                 _ => return true,
             };
-            // signature: whole call text .trim().slice(0, 100) — UTF-16 slice.
-            // (A call node's text starts at the callee and ends at `)`, so
-            // trim() never has anything to strip on reachable inputs.)
-            let (sig, _) = util::slice_utf16(self.text(node).trim(), 100);
+            // signature: sliceUnits(text.trim(), 100) — JavaScript's trim()
+            // (U+FEFF yes, U+0085 no), then the first 100 UTF-16 units, a
+            // pair the cut would split left out. (A call node's text starts
+            // at its callee and ends at its last token, a MISSING `)`
+            // zero-width right after the token before it, so the trim has
+            // nothing to strip on any tree met so far.)
+            let (sig, _) = util::slice_utf16(util::js_trim(self.text(node)), 100);
             let module = module.to_string();
             let imp = self.create_node("import", &module, node, Some(&sig));
             if imp.is_some() && !self.stack.is_empty() {
@@ -511,11 +534,11 @@ impl<'t> Walker<'t> {
             let arg_name_text = self.text(arg_name);
             // R6 `inherit = Parent` / S4 `contains = "Parent"` — a falsy
             // resolution (`inherit = pkg::Parent`, empty string) emits nothing.
-            if (arg_name_text == "inherit" || arg_name_text == "contains") && value.is_some() {
-                if let Some(parent) = self.literal_or_identifier(value) {
+            if let (true, Some(v)) = (arg_name_text == "inherit" || arg_name_text == "contains", value) {
+                if let Some(parent) = self.literal_or_identifier(Some(v)) {
                     if !parent.is_empty() {
                         let parent = parent.to_string();
-                        self.push_ref_at(class_row, &parent, "extends", value.unwrap());
+                        self.push_ref_at(class_row, &parent, "extends", v);
                     }
                 }
                 continue;

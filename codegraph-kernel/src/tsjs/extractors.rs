@@ -2148,13 +2148,20 @@ impl<'t> Walker<'t> {
     // --- extractImport + binding refs ---------------------------------------------------
 
     pub(super) fn extract_import(&mut self, node: Node<'t>) {
+        // `importSource(node)`: a re-export's statement is read from the
+        // text as written when the file's re-exports keep it (`written`).
+        let statement_text = |w: &Self, n: Node<'t>| -> &'t str {
+            match &w.written {
+                Some(written) if node.kind() == "export_statement" => written.slice(w.src, n.start_byte(), n.end_byte()),
+                _ => w.text(n),
+            }
+        };
         // The hook's `signature`: the statement's text, JavaScript's `trim()`.
-        let import_text = util::js_trim(self.text(node)).to_string();
+        let import_text = util::js_trim(statement_text(self, node)).to_string();
         // typescriptExtractor.extractImport: the `source` field, quotes stripped
         // globally. A missing/empty module means the hook declined — no node.
         let Some(source_field) = node.child_by_field_name("source") else { return };
-        let module_name: String = self
-            .text(source_field)
+        let module_name: String = statement_text(self, source_field)
             .chars()
             .filter(|c| *c != '\'' && *c != '"')
             .collect();

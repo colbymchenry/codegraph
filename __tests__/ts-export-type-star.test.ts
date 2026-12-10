@@ -22,7 +22,13 @@ import * as path from 'path';
 import { CodeGraph } from '../src';
 import { extractFromSource } from '../src/extraction';
 import { initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
-import { tryKernelExtract, tryKernelExtractRaw, resetKernelForTests } from '../src/extraction/kernel';
+import {
+  tryKernelExtract,
+  tryKernelExtractRaw,
+  resetKernelForTests,
+  kernelAppliesPreParse,
+  decodeExtractBuffers,
+} from '../src/extraction/kernel';
 import { blankExportTypeStar, blanksExportTypeStar } from '../src/extraction/languages/typescript';
 import type { ExtractionResult, Language } from '../src/types';
 
@@ -191,8 +197,16 @@ describe('a type-only star re-export parses in both engines', () => {
   it.runIf(kernelAvailable)('leaves the undecoded kernel path to files with nothing to keep as written', () => {
     delete process.env.CODEGRAPH_KERNEL;
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
-    // Its import nodes' text is restored on the decoded path, which the parse worker falls back to.
-    expect(tryKernelExtractRaw('src/index.ts', BARREL, 'typescript')).toBeNull();
+    // A kernel that applies TypeScript's preParse itself reads the import nodes'
+    // statements as written, so the barrel takes the undecoded path too, with
+    // the reference's result. (A binary that does not, whose output the route
+    // hoists, restores them on the decoded path, and the undecoded one steps
+    // aside: kernel-preparse-parity.test.ts.)
+    expect(kernelAppliesPreParse('typescript')).toBe(true);
+    const raw = tryKernelExtractRaw('src/index.ts', BARREL, 'typescript');
+    expect(raw).not.toBeNull();
+    const decoded = decodeExtractBuffers(raw!.buffers as Parameters<typeof decodeExtractBuffers>[0], 'src/index.ts', 'typescript');
+    expect(decoded.nodes.filter((n) => n.kind === 'import').map((n) => n.signature)).toEqual(BARREL_STATEMENTS);
     const plain = 'export { FooClient } from "./client.js";\nexport * from "./types.js";\n';
     expect(tryKernelExtractRaw('src/plain.ts', plain, 'typescript')).not.toBeNull();
     expect(blanksExportTypeStar(BARREL)).toBe(true);

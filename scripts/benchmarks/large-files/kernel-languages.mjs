@@ -168,6 +168,8 @@ const LANGUAGES = {
     data: () => fill((i) => `  {"name${i}", ${i}, ${i} * 2},\n`, 'struct row { const char *name; int n; int h; };\n\nstatic const struct row ROWS[] = {\n', '};\n'),
     calls: () => fill((i) => `  helper(${i}, "name${i}");\n`, 'int helper(int x, const char *y) { return x; }\n\nvoid run(void) {\n', '}\n'),
     types: () => fill((i) => `struct thing${i} {\n  int name;\n};\n\n`),
+    // Macros alone on their lines (see cpp's).
+    macronames: () => fill((i) => `PLAIN_${i}\n`, 'int helper(void) { return 1; }\nint run(void) { return helper(); }\n\n'),
   },
   cpp: {
     ext: 'cpp',
@@ -175,6 +177,16 @@ const LANGUAGES = {
     methods: () => fill((i) => `  int thing${i}(int name) {\n    return name + ${i};\n  }\n\n`, 'class Big {\npublic:\n', '};\n'),
     calls: () => fill((i) => `  helper(${i}, "name${i}");\n`, 'int helper(int x, const char *y) { return x; }\n\nvoid run() {\n', '}\n'),
     classes: () => fill((i) => `class Thing${i} {\npublic:\n  int run() {\n    return ${i};\n  }\n};\n\n`),
+    // A file of macro invocations, one a line: each line's `)` starts a run of the macros
+    // after it, which C++'s pre-parse rewrite read to the end of the file from every line.
+    macrocalls: () => fill((i) => `ACCESSOR(Klass${i % 100}, field${i}, int)\n`, '#define ACCESSOR(CLASS, FIELD, TYPE) \\\n  inline TYPE CLASS::FIELD() const { return FIELD##_; }\nnamespace a {\n', '}\n'),
+    // Macros alone on their lines, and no declaration after them: from each line the rewrite
+    // read every line after it (the run of macros that might open one), and looked back over
+    // every one it blanked.
+    macronames: () => fill((i) => `PLAIN_${i}\n`, 'int helper() { return 1; }\nint run() { return helper(); }\n\n'),
+    // Two macro calls a line, and one line of them.
+    macropairs: () => fill((i) => `AAA(${i}) BBB(x, y)\n`, 'int helper() { return 1; }\n\n', 'int run() { return helper(); }\n'),
+    macroline: () => fill((i) => `AAA(${i}) `, 'int helper() { return 1; }\n\n', ';\nint run() { return helper(); }\n'),
   },
   lua: {
     ext: 'lua',

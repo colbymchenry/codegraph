@@ -17,7 +17,7 @@ visitNode hook).
 
 1. **Erlang is a hook language with a thin shared surface.** Every
    symbol-bearing form goes through `erlangExtractor.visitNode`
-   (`languages/erlang.ts:354-387`); the generic dispatch ladder only ever
+   (`languages/erlang.ts:376-409`); the generic dispatch ladder only ever
    reaches `importTypes` (`extractImport`) and `callTypes` (`extractCall`'s
    erlang branch). Bodies are walked by `visitFunctionBody`, which for Erlang
    reduces to "`extractCall` on every callTypes node, pre-order, children
@@ -104,12 +104,13 @@ Routing: `.erl`, `.hrl`, `.escript` → `erlang` via EXTENSION_MAP
    children. The results are the same nodes, so the output is identical.
 5. **REF_FLAG_FILE_PATH is NOT needed** — no Erlang ref carries `filePath`
    (hook refs pass only {fromNodeId, referenceName, referenceKind, line,
-   column}: erlang.ts:246-252, 274-280).
-6. **The reference's module-level memos are per-file, not per-run** — see
-   §Quirks Q1. The walker computes each file's facts fresh, which equals the
-   reference on the first extraction of a path in a process (every gate).
+   column}: erlang.ts:268-274, 296-302).
+6. **Each file's facts are computed fresh** — the walker for every call, the
+   reference for every extraction (its per-file state belongs to one
+   extraction since §Quirks Q1 was fixed), so the two agree on every read of
+   a path, not only the first in a process.
 
-## Extractor config (languages/erlang.ts — 388 lines)
+## Extractor config (languages/erlang.ts — 410 lines)
 
 `functionTypes=['fun_decl']`, `structTypes=['record_decl']`,
 `typeAliasTypes=['type_alias','opaque']` — all three are claimed by the hook
@@ -219,7 +220,7 @@ top-level expression is walked generically (`other_call(1).` → `calls
 other_call/1` from the file). The same text under a `.erl` path is all
 generic.
 
-## extractImport (tree-sitter.ts:5435-5502, 5614) with the erlang hook (erlang.ts:337-352)
+## extractImport (tree-sitter.ts:5435-5502, 5614) with the erlang hook (erlang.ts:359-374)
 
 - `import_attribute`: `module` field → atomText → import node named so,
   sig = collapse(text).slice(0,200); no `module` → hook null → nothing.
@@ -351,18 +352,19 @@ derived in memory) and a 400,000-terminator timing test.
 
 ## Quirks preserved (bugs to fix on both sides later, never in the port)
 
-- **Q1 — module-level memos outlive the file (erlang.ts:54-69).**
-  `exportsFile/exportsMemo` and `lastFnFile/Name/Arity/Id` are keyed by
-  filePath and survive across extractions. Re-extracting the same path in
+- **Q1 — module-level memos outlived the file. Fixed.** The export set
+  and the last function made (for joining clauses) were module state keyed
+  by filePath and survived across extractions. Re-extracting the same path in
   one process (a watch-mode re-sync of an edited file in the same worker,
-  or a test that extracts one path twice) (a) reuses the stale export set,
-  so an edited `-export` does not change isExported, and (b) when the
-  file's first function has the name/arity of its last one (any
-  one-function module), treats it as a continuation of a node that no
-  longer exists: no function node, its calls attributed to a dangling id.
-  The kernel is stateless per call and reproduces the first extraction;
-  the gates extract each path once per process. Fix on the TS side by
-  resetting the memos per extraction (e.g. keyed by the extractor instance).
+  or a test that extracts one path twice) (a) reused the stale export set,
+  so an edited `-export` did not change isExported, and (b) when the
+  file's first function had the name/arity of its last one (any
+  one-function module), treated it as a continuation of a node that no
+  longer existed: no function node, its calls attributed to a dangling id.
+  The cure: erlang.ts keeps that state in a WeakMap keyed on the extractor's
+  own result array (`ctx.nodes`), which is new for every extraction, so the
+  reference now gives every read of a path what the stateless kernel gives
+  (pinned by `erlang-reextraction.test.ts`).
 - Q2 — `-nominal` types are walked generically: their `call` type nodes
   mint `calls integer/0`-style refs (the leak `-type` is hooked to avoid).
 - Q3 — record field defaults are never walked (`a = default_val()` mints no

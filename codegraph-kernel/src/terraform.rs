@@ -20,7 +20,24 @@
 //! attribute is read, every local-path `source` attribute emits its own
 //! `:file` import, unrecognized blocks are walked so nested blocks mint at
 //! file scope, and the `.tfvars` check is case-sensitive on the path.
-//! Positions in UTF-16 code units. Files with parse errors defer to wasm.
+//! Positions in UTF-16 code units.
+//!
+//! Trees with errors (policy `Ascii`, docs/design/kernel-error-trees.md): an
+//! all-ASCII file whose tree has an error is read from its UTF-16 tree, the
+//! reference's own; one with a character outside ASCII defers. What a tree
+//! with an error needs beyond a clean one:
+//! - a file that gave no symbol carries the reference's parse warning
+//!   (`tree::no_symbols_warning`; every node but the file node is a symbol);
+//! - a provider selection whose head is a zero-width MISSING identifier is
+//!   the empty string, which `if (sel)` declines;
+//! - the walker reads a node's parent and its later named siblings from the
+//!   walk and from the parent's child list, where the reference asks
+//!   tree-sitter (`node.parent`, `nextNamedSibling`). The two agree on every
+//!   node with a width; tree-sitter's sibling search passes over a zero-width
+//!   node at a node's end (and a zero-width node's own parent is found by
+//!   another search), so wherever a zero-width node is met in a tree with an
+//!   error the walker asks tree-sitter itself ([`NextNamed`], the `.tfvars`
+//!   branch of the hook; a clean tree holds no such node where these read).
 
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
@@ -28,7 +45,6 @@ use crate::buffers::{
 };
 use crate::ids;
 use crate::textutil as util;
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use crate::tree::{Node, Parser, TreeCursor};
@@ -79,6 +95,9 @@ pub struct Walker<'t> {
     /// kept as a stack to mirror the reference.
     stack: Vec<u32>,
     is_tfvars: bool,
+    /// The tree has an error: only then may a node have no width where the
+    /// walker reads a parent or a sibling itself (see [`NextNamed`]).
+    error_tree: bool,
     /// The one cursor every child scan of the hook goes through (`reset`
     /// keeps its buffer). A cursor per scan is an allocation and a free per
     /// node, which on the hook's breadth-first walks was most of the walk.
@@ -106,10 +125,11 @@ struct ExprBufs<'t> {
 ///
 /// The reference reads a node's later siblings with `nextNamedSibling`, which
 /// tree-sitter answers by finding the node's parent from the root down on
-/// every call: a cost per reference that grows with the file. The sequence is
-/// the same: the next named sibling of a node is the next entry of its
-/// parent's named children (both walk the visible tree and never leave the
-/// parent).
+/// every call: a cost per reference that grows with the file. Between two
+/// nodes that each have a width the sequence is the same: the next named
+/// sibling of a node is the next entry of its parent's named children (both
+/// walk the visible tree and never leave the parent). See [`NextNamed`] for a
+/// zero-width node.
 #[derive(Clone, Copy)]
 struct SibPos {
     index: usize,
@@ -120,19 +140,75 @@ impl SibPos {
     const ROOT: SibPos = SibPos { index: usize::MAX, end: 0 };
 }
 
-/// `n`'s next named siblings, in order.
-fn later_siblings<'a, 't>(n: Node<'t>, pos: SibPos, flat: &'a [Node<'t>]) -> Cow<'a, [Node<'t>]> {
-    if pos.index == usize::MAX {
-        // The walk's start node: no listed parent, ask tree-sitter.
-        let mut out = Vec::new();
-        let mut cursor = n.next_named_sibling();
-        while let Some(c) = cursor {
-            out.push(c);
-            cursor = c.next_named_sibling();
+/// `n`'s next named siblings, one at a time, as the reference's chain of
+/// `nextNamedSibling` calls yields them, read only as far as the caller asks.
+///
+/// tree-sitter's sibling search (`ts_node__next_sibling`) passes over every
+/// child that ends at or before the node's end: a zero-width sibling right
+/// after the node is skipped, and a hidden child whose named children are all
+/// such is the end of the search. Neither can happen between two nodes that
+/// have a width, where the parent's next named child is the answer (a
+/// zero-width node is where recovery inserted a MISSING token). So the walker
+/// takes the next entry of the parent's list while the node and that entry
+/// both have a width, and from the first zero-width one on asks tree-sitter
+/// itself. The walk's start node has no listed parent and always asks
+/// tree-sitter.
+///
+/// The widths are looked at in a tree with an error only (`error_tree`). In a
+/// clean tree a named node has no width only when it is made of
+/// external-scanner tokens that matched nothing: tree-sitter's own lexer never
+/// makes an empty token, and this grammar's scanner makes one only for a
+/// heredoc identifier and a template literal chunk (`accept_inplace` before
+/// any `advance`), which live in a heredoc or a template, never beside a
+/// `variable_expr` and never as an attribute. Counted with the reference's
+/// parser over 9,035 clean files: 127,984 `variable_expr` nodes, none beside a
+/// zero-width named node, and 147,820 attributes, none zero-width (the only
+/// zero-width named node is the `config_file` of an empty file).
+struct NextNamed<'a, 't> {
+    cur: Node<'t>,
+    flat: &'a [Node<'t>],
+    ask_tree: bool,
+    check_width: bool,
+}
+
+impl<'a, 't> NextNamed<'a, 't> {
+    fn new(n: Node<'t>, pos: SibPos, flat: &'a [Node<'t>], error_tree: bool) -> Self {
+        if pos.index == usize::MAX {
+            return NextNamed { cur: n, flat: &[], ask_tree: true, check_width: error_tree };
         }
-        return Cow::Owned(out);
+        NextNamed { cur: n, flat: &flat[pos.index + 1..pos.end], ask_tree: false, check_width: error_tree }
     }
-    Cow::Borrowed(&flat[pos.index + 1..pos.end])
+}
+
+fn zero_width(n: Node) -> bool {
+    n.start_byte() == n.end_byte()
+}
+
+impl<'t> Iterator for NextNamed<'_, 't> {
+    type Item = Node<'t>;
+
+    fn next(&mut self) -> Option<Node<'t>> {
+        if !self.ask_tree {
+            if self.check_width && zero_width(self.cur) {
+                self.ask_tree = true;
+            } else {
+                match self.flat.first() {
+                    // The parent's last named child: tree-sitter's search
+                    // never leaves the parent either.
+                    None => return None,
+                    Some(&c) if !self.check_width || !zero_width(c) => {
+                        self.flat = &self.flat[1..];
+                        self.cur = c;
+                        return Some(c);
+                    }
+                    Some(_) => self.ask_tree = true,
+                }
+            }
+        }
+        let n = self.cur.next_named_sibling()?;
+        self.cur = n;
+        Some(n)
+    }
 }
 
 pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
@@ -156,6 +232,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
         // sensitive on the path as passed, though detectLanguage routes
         // `.TFVARS` here too (lowercased extension).
         is_tfvars: file_path.ends_with(".tfvars"),
+        error_tree: tree.root_node().has_error(),
         scratch: RefCell::new(tree.root_node().walk()),
         expr_bufs: RefCell::new(ExprBufs::default()),
         body_queue: RefCell::new(VecDeque::new()),
@@ -197,8 +274,16 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     w.visit(&mut cursor, "", "");
     w.stack.pop();
 
+    // TreeSitterExtractor.extract: a tree with an error that gave no symbol
+    // carries the reference's parse warning. Every node but the file node is
+    // a symbol; Terraform has no re-export imports to discount.
+    let errors = if w.error_tree && w.tables.node_count <= 1 {
+        w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else {
+        NONE_STR
+    };
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
+    let meta = build_meta(&w.tables, w.arena.len(), errors, duration_ms);
     Ok(EmitOut {
         meta,
         nodes: w.tables.nodes,
@@ -422,7 +507,18 @@ impl<'t> Walker<'t> {
             // a `var.<name>` ref from the FILE at the attribute. Consumed even
             // when no identifier is found (terraform.ts:209-227).
             if kind == "attribute" && self.is_tfvars {
-                let top = parent_kind == "body" && grand_kind == "config_file";
+                // `node.parent?.type === 'body' && node.parent.parent?.type ===
+                // 'config_file'`. tree-sitter finds a node's parent by its
+                // range and then by its id, so for a node with a width it is
+                // the node the walk came from; a zero-width attribute (all
+                // its tokens MISSING) asks tree-sitter.
+                let top = if self.error_tree && zero_width(node) {
+                    let parent = node.parent();
+                    parent.is_some_and(|p| p.kind() == "body")
+                        && parent.and_then(|p| p.parent()).is_some_and(|g| g.kind() == "config_file")
+                } else {
+                    parent_kind == "body" && grand_kind == "config_file"
+                };
                 if top {
                     if let Some(id_node) = self.first_named(node, "identifier") {
                         let r = self.pending_at(format!("var.{}", self.text(id_node)), "references", node);
@@ -649,8 +745,7 @@ impl<'t> Walker<'t> {
         bufs.queue.push_back((expr, SibPos::ROOT));
         while let Some((n, pos)) = bufs.queue.pop_front() {
             if n.kind() == "variable_expr" {
-                let later = later_siblings(n, pos, &bufs.flat);
-                self.emit_ref_from_variable_expr(n, &later, &mut out);
+                self.emit_ref_from_variable_expr(n, NextNamed::new(n, pos, &bufs.flat, self.error_tree), &mut out);
             }
             self.enqueue_children(n, &mut bufs);
         }
@@ -661,7 +756,7 @@ impl<'t> Walker<'t> {
     /// emitRefFromVariableExpr + qualifyReference (terraform.ts:111-183).
     /// `later` is the variable_expr's next named siblings in order — the
     /// chain the reference walks with nextNamedSibling.
-    fn emit_ref_from_variable_expr(&self, var_expr: Node<'t>, later: &[Node<'t>], out: &mut Vec<PendingRef>) {
+    fn emit_ref_from_variable_expr(&self, var_expr: Node<'t>, later: NextNamed<'_, 't>, out: &mut Vec<PendingRef>) {
         let id = match self.first_named(var_expr, "identifier") {
             Some(i) => i,
             None => return,
@@ -675,7 +770,7 @@ impl<'t> Walker<'t> {
         for c in later {
             let kind = c.kind();
             if kind == "get_attr" {
-                match self.first_named(*c, "identifier") {
+                match self.first_named(c, "identifier") {
                     Some(attr_id) => attrs.push(self.text(attr_id)),
                     None => break,
                 }
@@ -758,7 +853,9 @@ impl<'t> Walker<'t> {
                 Some(e) => e,
                 None => return,
             };
-            if let Some(sel) = self.provider_selection_from_expr(expr) {
+            // `if (sel)`: a head that is a zero-width MISSING identifier is
+            // the empty string, and no selection.
+            if let Some(sel) = self.provider_selection_from_expr(expr).filter(|s| !s.is_empty()) {
                 let r = self.pending_at(format!("provider.{sel}"), "references", attr);
                 self.push_ref(from_row, &r);
             }
@@ -784,7 +881,8 @@ impl<'t> Walker<'t> {
             while let Some(n) = queue.pop_front() {
                 if n.kind() == "object_elem" {
                     if let Some(val) = n.child_by_field_name("val") {
-                        if let Some(sel) = self.provider_selection_from_expr(val) {
+                        // `if (sel)`: the empty string is no selection.
+                        if let Some(sel) = self.provider_selection_from_expr(val).filter(|s| !s.is_empty()) {
                             out.push(self.pending_at(format!("provider.{sel}"), "references", n));
                         }
                     }
@@ -819,15 +917,15 @@ impl<'t> Walker<'t> {
             if kind == "variable_expr" {
                 let id = self.first_named(n, "identifier")?;
                 let head = self.text(id);
-                let later = later_siblings(n, pos, &bufs.flat);
-                if let Some(next) = later.first() {
+                let mut later = NextNamed::new(n, pos, &bufs.flat, self.error_tree);
+                if let Some(next) = later.next() {
                     if next.kind() == "get_attr" {
-                        let attr_id = self.first_named(*next, "identifier");
                         // A second segment means something dynamic — bail.
-                        if attr_id.is_none() || later.len() > 1 {
+                        let attr_id = self.first_named(next, "identifier")?;
+                        if later.next().is_some() {
                             return None;
                         }
-                        return Some(format!("{head}.{}", self.text(attr_id.unwrap())));
+                        return Some(format!("{head}.{}", self.text(attr_id)));
                     }
                     return None;
                 }

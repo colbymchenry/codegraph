@@ -6,11 +6,24 @@
 //! path, bug-for-bug, verified by scripts/kernel-parity.mjs and the full-index
 //! dump-diff gate. The authoritative quirk list is
 //! docs/design/vbnet-kernel-port-checklist.md. Positions in UTF-16 code
-//! units. Files whose parse tree contains ERRORS defer to the wasm extractor.
+//! units.
 //!
 //! preParse (`ensureTrailingNewline`) stays TS-side: the route point hoists
 //! it, so the kernel receives the source with its final newline already
-//! appended — identical bytes on both arms.
+//! appended — identical bytes on both arms, and the text a tree with an
+//! error is parsed again from.
+//!
+//! Trees with errors (policy `Ascii`, docs/design/kernel-error-trees.md): an
+//! all-ASCII file whose tree has an error is read here from its UTF-16 tree,
+//! the reference's own; one with a character outside ASCII still defers. What
+//! that took, each the reference's text:
+//! - a receiver path whose TEXT is empty (a zero-width MISSING identifier,
+//!   which error recovery puts inside empty parentheses: `().X`, `With ()`)
+//!   is no receiver: `!receiver` in `extractCall` and `extractVbMemberRead`,
+//!   `head ? … : null` in `vbReceiverPath`;
+//! - the parse warning of a tree with an error and no symbol
+//!   (`tree::no_symbols_warning`; every node but the file node is a symbol,
+//!   an import and the namespace node too).
 //!
 //! What VB.NET never reaches, so this walker has none of it: function-as-
 //! value capture (no FN_REF_SPECS entry), value-reference edges (not in
@@ -21,6 +34,11 @@
 //! object creation, the body walker's root). tree-sitter answers that by
 //! descending from the root again, so this walker keeps the chain of
 //! ancestors of the node it is visiting (`anc`) and reads parents from it.
+//! On a tree with an error too: a node the walk reaches through
+//! `named_children` has the walk's node as tree-sitter's parent unless it is
+//! zero-width, and no node whose parent is read here (a member access, a
+//! `With` read, an initializer, an object creation, a `With` statement, a
+//! call) was zero-width in any tree searched (docs/design/kernel-error-trees.md).
 
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
@@ -289,8 +307,17 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     }
     w.stack.pop();
 
+    // TreeSitterExtractor.extract: a tree with an error that gave no symbol
+    // carries the reference's parse warning. Every node but the file node is
+    // a symbol (the namespace node and an import too); VB.NET has no
+    // re-export imports to discount.
+    let errors = if tree.root_node().has_error() && w.tables.node_count <= 1 {
+        w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else {
+        NONE_STR
+    };
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
+    let meta = build_meta(&w.tables, w.arena.len(), errors, duration_ms);
     Ok(EmitOut {
         meta,
         nodes: w.tables.nodes,
@@ -965,9 +992,14 @@ impl<'t> Walker<'t> {
                 let member = func.named_child(0);
                 let mut chain = self.anc.clone();
                 chain.push(node);
-                let receiver = self.vb_with_target(func, &chain).and_then(|(target, target_chain)| {
-                    self.vb_receiver_path(target, 0, &target_chain, &mut Vec::new())
-                });
+                // `!receiver`: an empty path (a zero-width MISSING identifier
+                // as the `With` expression) is none.
+                let receiver = self
+                    .vb_with_target(func, &chain)
+                    .and_then(|(target, target_chain)| {
+                        self.vb_receiver_path(target, 0, &target_chain, &mut Vec::new())
+                    })
+                    .filter(|r| !r.is_empty());
                 let (Some(member), Some(receiver)) = (member, receiver) else { return };
                 if member.kind() != "identifier" {
                     return;
@@ -1070,7 +1102,9 @@ impl<'t> Walker<'t> {
             }
             _ => return,
         };
-        let (Some(receiver), Some(member)) = (receiver, member) else { return };
+        // `!receiver`: an empty path (a zero-width MISSING identifier as the
+        // object or the `With` expression) is none.
+        let (Some(receiver), Some(member)) = (receiver.filter(|r| !r.is_empty()), member) else { return };
         if member.kind() != "identifier" || is_non_type_receiver(receiver.split('.').next().unwrap_or("")) {
             return;
         }
@@ -1134,7 +1168,9 @@ impl<'t> Walker<'t> {
                 extra.push(node);
                 let head = self.vb_receiver_path(object, depth + 1, base, extra);
                 extra.pop();
-                head.map(|h| format!("{}.{}", h, self.text(member)))
+                // `head ? … : null`: an empty head (a zero-width MISSING
+                // identifier) is none.
+                head.filter(|h| !h.is_empty()).map(|h| format!("{}.{}", h, self.text(member)))
             }
             "with_member_access_expression" => {
                 let member = node.named_child(0)?;
@@ -1145,6 +1181,9 @@ impl<'t> Walker<'t> {
                 chain.extend_from_slice(extra);
                 let (target, target_chain) = self.vb_with_target(node, &chain)?;
                 let head = self.vb_receiver_path(target, depth + 1, &target_chain, &mut Vec::new())?;
+                if head.is_empty() {
+                    return None; // `head ? … : null`
+                }
                 Some(format!("{}.{}", head, self.text(member)))
             }
             "cast_expression" | "object_creation_expression" => {

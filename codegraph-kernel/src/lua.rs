@@ -22,7 +22,21 @@
 //! divergence (lua functions: flag ABSENT; luau functions: present-false;
 //! methods: absent in both; variables: present-false in both), and duplicate
 //! same-(kind,name,line) ids emitted twice. Positions in UTF-16 code units.
-//! Files with parse errors defer to wasm (lua ~0%; luau 1.4–7.1% both-arm).
+//!
+//! Trees with errors (policy `Ascii`, docs/design/kernel-error-trees.md): an
+//! all-ASCII file whose tree has an error is read here from its UTF-16 tree,
+//! the reference's own. What that took, each the reference's text:
+//! - a receiver whose TEXT is empty (`function .f()`: a zero-width MISSING
+//!   table) is no receiver (`if (getReceiverType(...))` tests the text);
+//! - a nested `function_declaration` whose name is empty or `<anonymous>` is
+//!   walked as body code (`visitFunctionBody` extracts only a truthy name);
+//! - every `trim()` / `trimStart()` of the reference is JavaScript's
+//!   (`js_trim`): an identifier may end in U+FEFF and a string's content in
+//!   U+0085, so these differed on CLEAN trees too;
+//! - luau's `isExported` reads seven units of the SOURCE from the node's start,
+//!   past the node's end if it is shorter;
+//! - the parse warning of a tree with an error and no symbol
+//!   (`tree::no_symbols_warning`; an import is a symbol).
 
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
@@ -142,8 +156,16 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
     w.flush_fn_ref_candidates();
     w.stack.pop();
 
+    // TreeSitterExtractor.extract: a tree with an error that gave no symbol
+    // carries the reference's parse warning. Every node but the file node is
+    // a symbol (an import node too); Lua has no re-export imports to discount.
+    let errors = if tree.root_node().has_error() && w.node_ids.len() <= 1 {
+        w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else {
+        NONE_STR
+    };
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
+    let meta = build_meta(&w.tables, w.arena.len(), errors, duration_ms);
     Ok(EmitOut {
         meta,
         nodes: w.tables.nodes,
@@ -300,14 +322,16 @@ impl<'t> Walker<'t> {
         }
         let args = call.child_by_field_name("arguments")?;
 
-        // String win: first string_content descendant, BFS order.
+        // String win: first string_content descendant, BFS order. Every trim
+        // here is JavaScript's `trim()` (U+FEFF goes, U+0085 stays).
         if let Some(content) = self.find_descendant(args, "string_content") {
-            let t = self.text(content).trim();
+            let t = util::js_trim(self.text(content));
             return if t.is_empty() { None } else { Some(t.to_string()) };
         }
-        // Fallback: a string node with no content child — strip [[ ]] / quotes.
+        // Fallback: a string node with no content child — strip [[ ]] / quotes
+        // (`^\[\[`, `\]\]$`, `^["']`, `["']$`, in that order, once each).
         if let Some(s) = self.find_descendant(args, "string") {
-            let mut t = self.text(s).trim();
+            let mut t = util::js_trim(self.text(s));
             t = t.strip_prefix("[[").unwrap_or(t);
             t = t.strip_suffix("]]").unwrap_or(t);
             t = t.strip_prefix(['"', '\'']).unwrap_or(t);
@@ -325,7 +349,7 @@ impl<'t> Walker<'t> {
                 .child_by_field_name("field")
                 .or_else(|| idx.child_by_field_name("method"))
             {
-                let t = self.text(field).trim();
+                let t = util::js_trim(self.text(field));
                 return if t.is_empty() { None } else { Some(t.to_string()) };
             }
         }
@@ -333,9 +357,10 @@ impl<'t> Walker<'t> {
     }
 
     /// The hook's `emit` (lua.ts:108-126): import node at the CALL node +
-    /// imports ref from the stack top.
+    /// imports ref from the stack top. The signature is
+    /// `sliceUnits(getNodeText(callNode).trim(), 100)`: JavaScript's trim.
     fn emit_require(&mut self, call: Node<'t>, module: &str) {
-        let (sig, _) = util::slice_utf16(self.text(call).trim(), 100);
+        let (sig, _) = util::slice_utf16(util::js_trim(self.text(call)), 100);
         let imp = self.create_node(
             "import",
             module,
@@ -348,11 +373,16 @@ impl<'t> Walker<'t> {
         }
     }
 
-    /// getReceiverType (lua.ts:92-99).
+    /// getReceiverType (lua.ts:92-99), as its callers read it: the TEXT is
+    /// tested (`if (getReceiverType(...))`), so a table whose text is empty
+    /// (a zero-width MISSING identifier: `function .f()`) is no receiver.
     fn receiver_type(&self, node: Node<'t>) -> Option<&'t str> {
         let name = node.child_by_field_name("name")?;
         if name.kind() == "dot_index_expression" || name.kind() == "method_index_expression" {
-            return name.child_by_field_name("table").map(|t| self.text(t));
+            return name
+                .child_by_field_name("table")
+                .map(|t| self.text(t))
+                .filter(|t| !t.is_empty());
         }
         None
     }
@@ -404,10 +434,13 @@ impl<'t> Walker<'t> {
         Some(sig)
     }
 
-    /// isExported (luau.ts:23) — the raw 7-unit slice is an ASCII prefix test.
+    /// isExported (luau.ts:23): the seven UTF-16 units of the SOURCE from the
+    /// node's start, compared with `export ` (`source.slice(…)`). It reads
+    /// past the node's end when the node is shorter. Seven units equal to
+    /// seven ASCII characters are exactly those seven bytes from its start.
     fn is_exported_of(&self, node: Node<'t>) -> Option<bool> {
         if self.is_luau {
-            Some(self.text(node).starts_with("export "))
+            Some(self.src[node.start_byte()..].starts_with("export "))
         } else {
             None
         }
@@ -622,9 +655,11 @@ impl<'t> Walker<'t> {
         }
     }
 
+    /// luaAssignmentTarget (tree-sitter.ts). Every `trim()` is JavaScript's:
+    /// an identifier may hold U+FEFF (the grammars' identifier admits it).
     fn lua_assignment_target(&self, node: Node<'t>) -> Option<(String, Option<String>, String)> {
         if node.kind() == "identifier" {
-            let name = self.text(node).trim().to_string();
+            let name = util::js_trim(self.text(node)).to_string();
             if name.is_empty() {
                 return None;
             }
@@ -640,7 +675,7 @@ impl<'t> Walker<'t> {
         let field = node
             .child_by_field_name("field")
             .or_else(|| node.child_by_field_name("method"))?;
-        let receiver = self.text(table).trim().to_string();
+        let receiver = util::js_trim(self.text(table)).to_string();
         let name = self.lua_static_field_name(field, node.kind() == "bracket_index_expression");
         if receiver.is_empty() || name.is_empty() {
             return None;
@@ -649,19 +684,20 @@ impl<'t> Walker<'t> {
         Some((name, Some(receiver), full_name))
     }
 
+    /// luaStaticFieldName (tree-sitter.ts), JavaScript's `trim()`.
     fn lua_static_field_name(&self, node: Node<'t>, bracketed: bool) -> String {
         if node.kind() == "identifier" {
             return if bracketed {
                 String::new()
             } else {
-                self.text(node).trim().to_string()
+                util::js_trim(self.text(node)).to_string()
             };
         }
         if node.kind() == "string" {
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 if child.kind() == "string_content" {
-                    return self.text(child).trim().to_string();
+                    return util::js_trim(self.text(child)).to_string();
                 }
             }
         }
@@ -713,7 +749,8 @@ impl<'t> Walker<'t> {
             }
             let Some(name_node) = field.child_by_field_name("name") else { continue };
             let Some(value) = field.child_by_field_name("value") else { continue };
-            let bracketed = self.text(field).trim_start().starts_with('[');
+            // `getNodeText(field).trimStart().startsWith('[')`: JavaScript's whitespace.
+            let bracketed = self.text(field).trim_start_matches(util::is_js_space).starts_with('[');
             let name = self.lua_static_field_name(name_node, bracketed);
             if name.is_empty() {
                 continue;
@@ -787,11 +824,17 @@ impl<'t> Walker<'t> {
             self.extract_call(node);
             // falls through to recursion — chains emit every link
         } else if kind == "function_declaration" {
-            // Nested NAMED functions (5245-5250): extractFunction walks the
-            // nested body itself, so return. extractName is never
-            // `<anonymous>` for function_declaration.
-            self.extract_function(node);
-            return;
+            // Nested NAMED functions: `if (nestedName && nestedName !==
+            // '<anonymous>')` extractFunction walks the nested body itself, so
+            // return. A name that is empty (a zero-width MISSING identifier, a
+            // dotted name whose field is one) or `<anonymous>` falls through:
+            // the reference's other tests are TS/JS-only, and the declaration
+            // is walked as body code, its calls the enclosing function's.
+            let nested = self.extract_name(node);
+            if !nested.is_empty() && nested != "<anonymous>" {
+                self.extract_function(node);
+                return;
+            }
         }
         // variable_declaration / type_definition have NO branch here → plain
         // recursion: body-local initializers ARE walked (calls emit), no
@@ -847,7 +890,8 @@ impl<'t> Walker<'t> {
                         .captures(lhs_text)
                         .and_then(|c| c.get(1))
                         .map(|m| m.as_str());
-                    if !(lhs_last.is_some() && lhs_last == Some(self.text(rhs).trim())) {
+                    // `getNodeText(rhs, source).trim()`: JavaScript's trim.
+                    if !(lhs_last.is_some() && lhs_last == Some(util::js_trim(self.text(rhs)))) {
                         values.push(rhs);
                     }
                 }

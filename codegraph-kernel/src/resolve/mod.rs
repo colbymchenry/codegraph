@@ -1,0 +1,354 @@
+//! Resolution in the kernel: the functions of `src/resolution/` ported one by
+//! one, each answering for its TypeScript reference through the route
+//! (`src/resolution/kernel-route.ts`). See docs/design/kernel-resolution.md.
+//!
+//! - `context.rs`: the seam, `trait Context` (the 42 members of
+//!   `ResolutionContext`), and its two backends: `js_context.rs` (callbacks
+//!   into the resolver's own context, answers kept per resolver, epoch,
+//!   generation and view) and `data_context.rs` (data, for tests).
+//! - `outcome.rs`: the reference handed over (`Ref`) and the answer's record.
+//! - `node.rs`: the packed node list.
+//! - The ported functions, one module per reference module, registered in
+//!   `RESOLVE` by the reference's name.
+
+// The seam is the whole of `ResolutionContext`; the functions ported so far
+// read a few of its members. What no port reads yet is kept, not trimmed.
+#![allow(dead_code)]
+
+pub mod context;
+pub mod cpp_constructor;
+pub mod cpp_raw_strings;
+pub mod data_context;
+pub mod js;
+pub mod js_context;
+pub mod js_super_calls;
+pub mod json;
+pub mod jsx_code;
+pub mod node;
+pub mod outcome;
+pub mod probe;
+pub mod shopify_themes;
+pub mod strip;
+
+// The lookup leaves (nodes-around.ts, synth-utils.ts, import-lookup.ts,
+// object-members.ts, js-builtins.ts): what almost every function asks of a file.
+pub mod import_lookup;
+pub mod js_builtins;
+pub mod nodes_around;
+pub mod object_members;
+pub mod synth_utils;
+
+use context::Context;
+use outcome::{Outcome, Ref};
+
+/// The functions this binary answers, by the reference's name, in the order
+/// `resolveRun` numbers them (`contractInfo().resolve`). Append only within
+/// one binary's life; the route numbers them by this list, not by its own.
+pub const RESOLVE: [&str; 5] = ["isCppConstructorRef", "matchCppConstructor", "matchShopifyThemeFile", "isJsSuperCallSite", "matchJsSuperCall"];
+
+/// Run the function `RESOLVE[id]` for reference `r` on `context`.
+pub fn run(id: u32, r: &Ref, context: &dyn Context) -> Outcome {
+    match RESOLVE.get(id as usize).copied() {
+        Some("isCppConstructorRef") => Outcome::Bool(cpp_constructor::is_cpp_constructor_ref(r)),
+        Some("matchCppConstructor") => cpp_constructor::match_cpp_constructor(r, context),
+        Some("matchShopifyThemeFile") => shopify_themes::match_shopify_theme_file(r, context),
+        Some("isJsSuperCallSite") => Outcome::Bool(js_super_calls::is_js_super_call_site(r, context)),
+        Some("matchJsSuperCall") => js_super_calls::match_js_super_call(r, context),
+        _ => Outcome::Defer(format!("no function {id}")),
+    }
+}
+
+/// `run` under `extract_file`'s guards: a panic is an error, not the end of
+/// the process; the stack guard is armed (a recursive port uses `stack_guard!`).
+pub fn guarded_run(id: u32, r: &Ref, context: &dyn Context) -> Result<Outcome, String> {
+    crate::panic_guard::catch(|| crate::stack::run_guarded(0, || Ok(run(id, r, context))))
+}
+
+/// Test support: one helper of a port alone, on a text, its answer as JSON,
+/// for the differential tests against the TypeScript function.
+pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
+    use json::Json;
+    // A module's own steps, one line a module (`None`: not a name it knows).
+    if let Some(out) = strip::debug_step(name, text, arg) { return out; }
+    if let Some(out) = jsx_code::debug_step(name, text, arg) { return out; }
+    if let Some(out) = cpp_raw_strings::debug_step(name, text, arg) { return out; }
+    let units = js::units(text);
+    match name {
+        "splitLines" => {
+            let lines: Result<Vec<Json>, String> =
+                js_super_calls::split_lines(&units).iter().map(|l| String::from_utf16(l).map(Json::Str).map_err(|_| "a lone surrogate".into())).collect();
+            Ok(Json::Arr(lines?).to_text())
+        }
+        "shopifyThemeRoot" => {
+            // `arg`: the paths that exist, NUL-joined.
+            let exists: Vec<&str> = arg.split('\0').collect();
+            Ok(match shopify_themes::shopify_theme_root(text, |p| exists.contains(&p)) {
+                Some(root) => Json::Str(root).to_text(),
+                None => "null".into(),
+            })
+        }
+        "outcomeRecord" => {
+            // `text`: a result as JSON (`metadata` as [[key, value], …], a value
+            // `{"undefined": true}` for `undefined`); the record, in hex.
+            let j = json::parse(text)?;
+            let meta = |m: Option<&Json>| -> Option<outcome::Metadata> {
+                m.and_then(Json::as_arr).map(|pairs| {
+                    pairs
+                        .iter()
+                        .map(|p| {
+                            let p = p.as_arr().unwrap();
+                            let v = &p[1];
+                            (p[0].as_str().unwrap().to_string(), if v.get("undefined").is_some() { None } else { Some(v.clone()) })
+                        })
+                        .collect()
+                })
+            };
+            let mut r = outcome::Resolved::new(
+                j.get("targetNodeId").and_then(Json::as_str).ok_or("no targetNodeId")?,
+                j.get("confidence").and_then(Json::as_f64).ok_or("no confidence")?,
+                outcome::RESOLVED_BY.iter().copied().find(|x| Some(*x) == j.get("resolvedBy").and_then(Json::as_str)).ok_or("no resolvedBy")?,
+            );
+            r.edge_kind = j.get("edgeKind").and_then(Json::as_str).and_then(|k| crate::buffers::EDGE_KINDS.iter().copied().find(|x| *x == k));
+            r.by_name = j.get("byName").and_then(Json::as_bool);
+            r.metadata = meta(j.get("metadata"));
+            r.also_targets = j.get("alsoTargets").and_then(Json::as_arr).map(|list| {
+                list.iter()
+                    .map(|t| outcome::AlsoTarget { target_node_id: t.get("targetNodeId").and_then(Json::as_str).unwrap().to_string(), metadata: meta(t.get("metadata")) })
+                    .collect()
+            });
+            let writes: Vec<(String, Json)> = match arg {
+                "" => Vec::new(),
+                w => vec![("nameTail".to_string(), Json::Str(w.to_string()))],
+            };
+            Ok(outcome::encode(&Outcome::Resolved(r), &writes).iter().map(|b| format!("{b:02x}")).collect())
+        }
+        _ => Err(format!("no step {name}")),
+    }
+}
+
+/// Test support: one step of a ported module on data that is not a text
+/// (`debugResolveLookup`): a packed node list, import mappings as JSON, or a
+/// text as UTF-16 units with its own framing. Each module answers its own
+/// steps (`debug_step` in it, `None` for a name not its own); one line per module.
+pub fn debug_step_on(name: &str, data: &[u8], arg: &str) -> Result<String, String> {
+    if let Some(r) = nodes_around::debug_step(name, data, arg) {
+        return r;
+    }
+    if let Some(r) = synth_utils::debug_step(name, data, arg) {
+        return r;
+    }
+    if let Some(r) = import_lookup::debug_step(name, data, arg) {
+        return r;
+    }
+    if let Some(r) = object_members::debug_step(name, data, arg) {
+        return r;
+    }
+    if let Some(r) = js_builtins::debug_step(name, data, arg) {
+        return r;
+    }
+    if name == "indexBytes" {
+        // The bytes of the indexes alive on the calling thread.
+        return Ok(js_context::index_bytes().to_string());
+    }
+    Err(format!("no step {name}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::data_context::{ref_from_json, DataContext};
+    use super::json::{self, Json};
+    use super::outcome::{Outcome, Resolved, RESOLVED_BY};
+    use super::*;
+
+    /// The cases the TypeScript suite shares (`__tests__/fixtures/kernel-resolve/cases.json`):
+    /// each expectation was produced by running the reference function on the
+    /// case, and the TypeScript suite checks it still is.
+    const CASES: &str = include_str!("../../../__tests__/fixtures/kernel-resolve/cases.json");
+
+    pub fn expected_outcome(j: &Json) -> Outcome {
+        match j.get("outcome").and_then(Json::as_str).unwrap() {
+            "undefined" => Outcome::NotMine,
+            "null" => Outcome::Stop,
+            "true" => Outcome::Bool(true),
+            "false" => Outcome::Bool(false),
+            "result" => {
+                let r = j.get("result").unwrap();
+                let by = r.get("resolvedBy").and_then(Json::as_str).unwrap();
+                Outcome::Resolved(Resolved::new(
+                    r.get("targetNodeId").and_then(Json::as_str).unwrap(),
+                    r.get("confidence").and_then(Json::as_f64).unwrap(),
+                    RESOLVED_BY.iter().copied().find(|x| *x == by).unwrap(),
+                ))
+            }
+            other => panic!("unknown outcome {other}"),
+        }
+    }
+
+    #[test]
+    fn every_shared_case_gives_the_reference_answer() {
+        let cases = json::parse(CASES).unwrap();
+        let cases = cases.get("cases").and_then(Json::as_arr).unwrap();
+        assert!(cases.len() >= 40, "the shared cases are there");
+        let mut by_function = std::collections::BTreeMap::<String, usize>::new();
+        for case in cases {
+            let name = case.get("fn").and_then(Json::as_str).unwrap();
+            let id = RESOLVE.iter().position(|n| *n == name).unwrap() as u32;
+            let r = ref_from_json(case.get("ref").unwrap()).unwrap();
+            let ctx = DataContext::from_json(case.get("context").unwrap()).unwrap();
+            let got = guarded_run(id, &r, &ctx).unwrap();
+            let want = expected_outcome(case.get("expected").unwrap());
+            assert_eq!(got, want, "{}: {}", name, case.get("title").and_then(Json::as_str).unwrap_or(""));
+            *by_function.entry(name.to_string()).or_default() += 1;
+        }
+        for name in RESOLVE {
+            assert!(by_function.get(name).copied().unwrap_or(0) >= 5, "{name} has cases");
+        }
+    }
+
+    /// A panic inside a ported function is that call's error, and the thread goes on.
+    #[test]
+    fn a_panic_is_an_error() {
+        struct Panics;
+        impl super::context::Context for Panics {
+            fn has(&self, _m: super::context::Member) -> bool {
+                true
+            }
+            fn get_nodes_in_file(&self, _f: &str) -> super::node::Nodes {
+                unreachable!()
+            }
+            fn file_has_exported_node(&self, _f: &str) -> Option<bool> {
+                unreachable!()
+            }
+            fn get_exported_nodes_in_file(&self, _f: &str) -> Option<super::node::Nodes> {
+                unreachable!()
+            }
+            fn get_nodes_in_file_named(&self, _f: &str, _n: &str) -> Option<super::node::Nodes> {
+                unreachable!()
+            }
+            fn get_nodes_by_name(&self, _n: &str) -> super::node::Nodes {
+                panic!("a context that panics")
+            }
+            fn is_absent_name(&self, _n: &str) -> Option<bool> {
+                unreachable!()
+            }
+            fn get_nodes_by_qualified_name(&self, _q: &str) -> super::node::Nodes {
+                unreachable!()
+            }
+            fn get_nodes_by_kind(&self, _k: &str) -> super::node::Nodes {
+                unreachable!()
+            }
+            fn iterate_nodes_by_kind<'s>(&'s self, _k: &str) -> Option<Box<dyn Iterator<Item = std::rc::Rc<super::node::Node>> + 's>> {
+                unreachable!()
+            }
+            fn file_exists(&self, _f: &str) -> bool {
+                true
+            }
+            fn read_file(&self, _f: &str) -> Option<super::context::Text> {
+                unreachable!()
+            }
+            fn note_module_config_file(&self, _f: &str) -> Option<()> {
+                unreachable!()
+            }
+            fn file_contains(&self, _f: &str, _n: &str) -> Option<bool> {
+                unreachable!()
+            }
+            fn scan_file(&self, _f: &str) -> Option<Option<super::context::Text>> {
+                unreachable!()
+            }
+            fn get_file_lines(&self, _f: &str) -> Option<Option<super::context::Lines>> {
+                unreachable!()
+            }
+            fn get_method_matches(&self, _t: &str, _m: &str, _l: &str) -> Option<super::node::Nodes> {
+                unreachable!()
+            }
+            fn get_project_root(&self) -> String {
+                unreachable!()
+            }
+            fn get_all_files(&self) -> super::context::Strings {
+                unreachable!()
+            }
+            fn get_nodes_by_lower_name(&self, _l: &str) -> super::node::Nodes {
+                unreachable!()
+            }
+            fn get_node_names_of_kinds(&self, _l: &str, _k: &[&str]) -> Option<super::context::Strings> {
+                unreachable!()
+            }
+            fn get_node_names_of_language_kinds(&self, _l: &str, _k: &[&str]) -> Option<super::context::Strings> {
+                unreachable!()
+            }
+            fn remember_node(&self, _n: &super::node::Node) -> Option<()> {
+                unreachable!()
+            }
+            fn get_supertypes(&self, _t: &str, _l: &str) -> Option<super::context::Strings> {
+                unreachable!()
+            }
+            fn get_supertype_nodes(&self, _i: &str) -> Option<super::node::Nodes> {
+                unreachable!()
+            }
+            fn get_superclass_nodes(&self, _i: &str) -> Option<super::node::Nodes> {
+                unreachable!()
+            }
+            fn get_node_by_id(&self, _i: &str) -> Option<Option<std::rc::Rc<super::node::Node>>> {
+                unreachable!()
+            }
+            fn get_import_mappings(&self, _f: &str, _l: &str) -> super::context::Mappings {
+                unreachable!()
+            }
+            fn resolve_import(&self, _r: &Ref) -> Option<Option<super::outcome::Resolved>> {
+                unreachable!()
+            }
+            fn is_out_of_repo_import(&self, _s: &str, _f: &str, _l: &str) -> Option<bool> {
+                unreachable!()
+            }
+            fn resolve_module_file(&self, _s: &str, _f: &str, _l: &str) -> Option<Option<String>> {
+                unreachable!()
+            }
+            fn is_declared_package(&self, _s: &str, _f: &str) -> Option<bool> {
+                unreachable!()
+            }
+            fn is_indexed_file(&self, _f: &str) -> Option<bool> {
+                unreachable!()
+            }
+            fn get_project_aliases(&self) -> Option<Option<super::context::JsonText>> {
+                unreachable!()
+            }
+            fn get_nearest_aliases(&self, _f: &str) -> Option<Option<super::context::JsonText>> {
+                unreachable!()
+            }
+            fn get_php_web_root(&self, _f: &str) -> Option<Option<String>> {
+                unreachable!()
+            }
+            fn get_go_package_dir(&self, _i: &str, _f: Option<&str>) -> Option<Option<String>> {
+                unreachable!()
+            }
+            fn get_workspace_packages(&self) -> Option<Option<super::context::JsonText>> {
+                unreachable!()
+            }
+            fn get_re_exports(&self, _f: &str, _l: &str) -> Option<std::rc::Rc<Vec<super::context::ReExport>>> {
+                unreachable!()
+            }
+            fn list_directories(&self, _r: &str) -> Option<super::context::Strings> {
+                unreachable!()
+            }
+            fn get_cpp_include_dirs(&self) -> Option<super::context::Strings> {
+                unreachable!()
+            }
+            fn get_cargo_crates(&self) -> Option<std::rc::Rc<Vec<(String, String)>>> {
+                unreachable!()
+            }
+            fn get_cpp_include_nodes(&self) -> Option<std::rc::Rc<Vec<super::context::CppIncludeNode>>> {
+                unreachable!()
+            }
+            fn resolve_cpp_aliased_type(&self, _r: &str) -> Option<Option<super::context::CppAliasedType>> {
+                unreachable!()
+            }
+        }
+        let r = Ref::new("f", "snippets/a.liquid", "references", 1.0, 0.0, "snippets/b.liquid", "liquid");
+        let err = guarded_run(2, &r, &Panics).unwrap_err();
+        assert!(err.starts_with("kernel panic:"), "{err}");
+        assert!(!err.contains("defer:"));
+        // The next call on the thread runs.
+        let ok = guarded_run(0, &r, &Panics).unwrap();
+        assert_eq!(ok, Outcome::Bool(false));
+    }
+}

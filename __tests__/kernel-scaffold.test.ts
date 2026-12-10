@@ -91,7 +91,8 @@ describe.skipIf(!kernelBuilt)('kernel scaffold', () => {
     // Pascal is routed by default (2026-12-02); a language the kernel has no walker for stays wasm.
     expect(kernelRoutes('pascal')).toBe(true);
     expect(tryKernelExtract('src/a.pas', 'program A;\nbegin\nend.\n', 'pascal')).not.toBeNull();
-    expect(kernelRoutes('liquid')).toBe(false);
+    expect(kernelRoutes('liquid')).toBe(true); // a document since 2026-12-08 (kernel-document-parity.test.ts)
+    expect(kernelRoutes('yaml')).toBe(false);
     // CODEGRAPH_KERNEL_LANGS REPLACES the default set when present.
     process.env.CODEGRAPH_KERNEL_LANGS = 'tsx';
     expect(kernelRoutes('typescript')).toBe(false);
