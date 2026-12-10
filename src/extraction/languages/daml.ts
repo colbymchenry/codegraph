@@ -169,6 +169,8 @@ function visitField(node: SyntaxNode, ctx: ExtractorContext): void {
 export const damlExtractor: LanguageExtractor = {
   ...haskellExtractor,
 
+  // An `interface instance` holds its interface's methods for one template.
+  classTypes: ['instance', 'interface_instance'],
   methodTypes: ['interface_method'],
   interfaceTypes: ['class', 'interface'],
   // The fork predates tree-sitter-haskell 0.24's fix of this misspelling.
@@ -192,6 +194,11 @@ export const damlExtractor: LanguageExtractor = {
     if (node.type === 'interface') {
       const nameNode = getChildByField(node, 'name');
       return nameNode ? getNodeText(nameNode, source) : undefined;
+    }
+    if (node.type === 'interface_instance') {
+      // `Batch.I for Batch`, as a Haskell instance is named for its class and type.
+      const [iface, template] = ['interface', 'template'].map((field) => getChildByField(node, field));
+      return iface && template ? `${getNodeText(iface, source)} for ${getNodeText(template, source)}` : undefined;
     }
     return haskellExtractor.resolveName?.(node, source);
   },
