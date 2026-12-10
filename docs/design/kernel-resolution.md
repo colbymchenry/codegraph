@@ -2310,3 +2310,399 @@ counted per thread (`kernelHelperCounts`).
   window (bounded per head). The figures: the readers' growth below.
 - Thirteen host helpers cross back per call; Python (0.7 to 1 a reference), Go (1) and Rust (0.4)
   pay most. They go when the name matcher is ported.
+
+## Dart's local scopes
+
+`src/resolution/dart-local-scope.ts` reads a Dart file's text into the names its functions,
+closures and blocks bind (parameters, `for` and `catch` variables, locals, pattern variables, local
+functions), each with the span it is bound in, and answers two questions with them:
+`gateDartLocal(resolved, ref, context)` (the resolver's result gate drops a receiver-less Dart call,
+or a function passed by name, whose name a parameter or local around it binds) and
+`isDartLocallyBound(filePath, name, at, context)` (the name matcher asks whether a name is bound at
+an offset). It is ported whole in `resolve/dart_local_scope.rs`, as a leaf: nothing is routed, no
+file under `src/` changed, and nothing of the port holds a context or a memo.
+
+| Reference | Port | Answer |
+|---|---|---|
+| `readScopes(source)` (with `blankDartLiterals`, `blankTypeArguments`, `typeArgumentsEnd`, `matchBrackets` and the bracket lookups, `bindParameters`, `isCallArguments`, `isConstructorHead`, `endOfConstructor`, `parameterNames`, `splitParameters`, `forHeadNames`, `patternBinders`, `bindLocals`, `isDeclarationType`, `isTypeBody` with `TYPE_BODY_HEAD`, `enclosingBlock`, `blockEnd`, `endOfStatement`, `tokenBefore`, `skipSpace`, the keyword tables) | `dart_local_scope::read_scopes(&units)` | `Option<DartFileScopes>`: `line_starts`, and `names` in the `Map`'s insertion order, each a `BoundName` with its `scopes` (`Scope { start, end, fn_ }`) in the order bound; `None` is "not exact" |
+| `isDartLocallyBound`, once the scopes are read | `is_dart_locally_bound(&scopes, name, at)` | `bool`; `at` any `f64` |
+| `gateDartLocal`, for a `resolved` that is not null | `gate_keeps(Some(&scopes), Some(&lines), &GateRef { language, kind, name, line, column })` | `true`: the result is kept; `false`: the reference's `null`. `scopes` `None` is a file with no text, `lines` `None` lines that are absent |
+| `getFileLines?.(f) ?? readFile(f)?.split('\n')` | `DartLines::split_crlf(text)` (the resolver's `getFileLines`, `split(/\r?\n/)`), `DartLines::split_lf(text)` (no `getFileLines`), `DartLines::from_lines(&lines)` | the lines, with what the gate asks of each line kept once asked |
+| `nameColumn(line, name, column)` | `name_column(&line, name, column)` | `f64` |
+| `blankDartLiterals`, `blankTypeArguments` | `blank_dart_literals`, `blank_type_arguments` | the text, units for units |
+| `TYPE_BODY_HEAD.test(head)` | `type_body_head(&head)` | `bool` |
+
+Every offset, length and column is a UTF-16 unit, the text crosses as units (a lone surrogate as it
+is), and every name the reader binds is ASCII (a `[\w$]` run), so names are Rust strings; a name
+asked that is not ASCII is bound nowhere, as in the reference.
+
+### The patterns
+
+All 31 (`node scripts/jsre-inventory.mjs --list | grep dart-local-scope`: 25 translated, 6 in tier
+2 for a lookbehind or a lookahead) are written by hand beside their JavaScript source, none through
+the regex layer. Six have no tier-1 form; three run over the whole file and two once per brace or
+parameter list; and the type patterns' `\s*\??\s+` is quadratic in V8 on a blank run (it tries
+every split of the run), which a hand reading reads once. So nothing here depends on the V8 version
+or waits on the layer's gate. Each function's comment says why its reading is the specification's;
+the argument is the same throughout:
+
+- **A greedy run is followed by a unit it cannot hold** (a name by a blank, `=`, `;`, a bracket; a
+  blank run by a name, `?`, `=`, a bracket; an annotation's `[\w$.]` run by a blank or `(`), so a run
+  given back leaves a unit of the run where the next item is wanted, and only the whole run can be
+  followed. This makes `/(?<![\w$.])([A-Za-z_$][\w$]*)(?=\s*(?:=(?![=>])|;))/g`, the destructuring
+  and initializer patterns, `parameterNames`' `/([A-Za-z_$][\w$]*)$/` (the leftmost start from which
+  a name reaches the end: the trailing run's first unit that is no digit), the annotation `replace`
+  and `forHeadNames`' three patterns deterministic.
+- **The anchored declared-type pattern** (`/^(?:(?:final|var|const)\s+(?:[\w$.]+\s*\??\s+)?|[\w$.]+\s*\??\s+)([A-Za-z_$][\w$]*)$/`):
+  both alternatives end in a blank and the name holds none, so group 1 is the text after the last
+  blank, and the rest must be one alternative whole.
+- **The two real choices**, tried in the engine's order: the pattern variable's name gives back
+  only to an end right after a `$` before a whole `when` (any other end has a `[\w$]` next, which no
+  alternative of the lookahead takes): `final x$when ;` binds `x$`; and `TYPE_BODY_HEAD`'s annotation
+  name gives back to any unit inside it, after which only the modifiers and a type keyword can follow
+  right there (`@fooclass {` opens a type body). `TYPE_BODY_HEAD` is a `test`, so the port asks
+  whether any path matches.
+- **Lookarounds** read the one unit before (no `u` flag) and the blank run after: a negative
+  lookahead `(?!\s*[:(])` fails only if the unit after the whole run is `:` or `(` (a shorter run
+  leaves a blank next).
+- `\s`, `trim()`, `trimEnd()` are JavaScript's (`jstext::is_space`), `\w` and `\b` ASCII; no pattern
+  has `u` or `i`, nothing reads a case mapping or a Unicode property: no answer depends on the
+  Unicode version. No positive lookahead stands inside a quantifier, so V8 answers each pattern one
+  way in both its engines (the pattern sweep ran under `--regexp-interpret-all` and
+  `--regexp-tier-up-ticks=0` and agreed).
+
+Each matcher is a debug step of its own (`dartPattern` with the pattern's id) and is held to V8
+directly, apart from the functions that use it (below).
+
+### Not exact
+
+`read_scopes` answers `None` past two bounds set far below where the reference throws `RangeError`,
+so also on texts the reference still answers (257 nested levels, 16,385 items spread: the Rust test
+`not_exact_past_the_bounds` and the test file hold both sides of each bound); a text the reference
+throws on is always `None`.
+`splitParameters` is the one recursion: it calls itself for an optional group (`{` or `[`) opened at
+the start of an item, and spreads the group's items into the outer list with `push(...items)`.
+Measured with Node 22 (`probe-limits`): it throws at about 4,600 to 7,900 levels with the default
+stack (1,046 at `--stack-size=200`), and the spread at about 110,000 items (25,104). The port
+follows the levels without recursing and counts them: past `MAX_GROUP_DEPTH` = 256 levels, or more
+than `MAX_SPREAD` = 16,384 items spread at one level, the scopes are not exact. An item of the outer
+list does not count towards a spread. Nothing else recurses or spreads (`[...matchAll()]` iterates),
+and no pattern met V8's regexp stack on four megabytes.
+
+Every other function always answers (`is_dart_locally_bound`, `gate_keeps`, `name_column`, the two
+blanking passes, `type_body_head`): the questions are exact given the scopes. `ref.line` and `ref.column` are any numbers:
+`lines[ref.line - 1]` is a line only at a whole index in range (`js::index`); a column that is not
+whole reads the name at its integer part with no unit on either side (`line[1.5]` is undefined),
+NaN and the infinities fall to the search, which keeps the first whole-word occurrence (no distance
+is smaller than NaN or the first infinite one), and `-0` reads as `0`.
+
+### JavaScript's operations, where each matters
+
+- **`Map` order**: the names in the order first bound, each name's scopes in the order bound
+  (`DartFileScopes::names`, a list with a hash index; the reference never deletes). The gate's
+  nearest scope is the first bound among those that start last, so the order decides a tie.
+- **`Set`**: `parameterLists` is asked only for membership (a flag per bracket).
+- **`split`**: `split('\n')` and `split(/\r?\n/)` give the same count and differ by the `\r` a line
+  keeps (`DartLines::split_lf` / `split_crlf`); `head.split(';')[0]` is the text before the first `;`.
+- **`slice`, `startsWith`, array reads with any number**: `line.slice(0, column)` truncates a
+  fractional column; `line.startsWith(name, at)` clamps the position; `line[at - 1]` is a unit only
+  at a whole index in range (`resolve/js.rs`). `lastIndexOf(c, brace - 1)` reads index 0 when the
+  brace is at 0.
+- **Sorting**: the reference sorts nothing. The port sorts a name's scopes for its index (by start,
+  then latest bound first), which only finds the answer the reference's pass finds.
+- **Numbers**: compared as doubles (`at >= start`, `Math.abs(at - column) < …`) exactly as written;
+  formatted (`String(x)`) only by the debug entry's `nameColumn` answers.
+
+### Quirks kept
+
+The module's comment lists them all; in short: a string's quotes stay in the code, an escape skips
+the next unit (a line end too, so a single-quoted string goes on past an escaped line end), a raw
+string's `r` counts only with no `[\w$]` before it, an interpolation's own `{`/`}` stay; a `<` opens
+type arguments only within 400 units of type syntax; an unmatched close leaves the opens it skips
+unpaired, and a function whose body never closes binds no parameter; `async`/`sync*` are read in
+the 8 units after the `)`; a `for` variable is bound from the `(`; `splitParameters` reads an
+optional group to the last close of its kind in the whole list and drops the rest; a parameter's
+leading digits are skipped (`9abc` binds `abc`); `in` needs only an ASCII word boundary and `var`
+none (`variable (a) in xs`); a destructuring's `=` is looked for in the 3 units after its close
+(`)  =>` reads as `=`) and `varFoo(` counts; any word but a keyword is a declaration's type; the
+gate strips a `//` comment from the line before only when no line terminator follows it, so with
+`split('\n')` on a CRLF file it stays (`a. // c\r` does not end in a dot), and a `//` inside a
+string counts.
+
+### Where the reference reads more than the text
+
+The port gives the same answers and reads each of these once:
+
+- `isTypeBody` reads a block's head back to the previous `;`, `{` or `}` and runs `TYPE_BODY_HEAD`
+  for each declaration in the block (kept by brace; heads of different braces do not overlap);
+- `endOfStatement` and `endOfConstructor` read to the end of the text from each call
+  (`endOfConstructor` with an `indexOf(';')` per bracket group): the loop's state after a group is
+  the group's close, so the answer from each close is kept for every close the loop passes, and the
+  next `;` (and `,`) is found by binary search;
+- `matchBrackets` searches its stack for the nearest open of a close's kind (a stray `)` under a
+  thousand `{` reads all of them): the port keeps, per kind, the stack places of its opens;
+- a pattern variable walks to the nearest `{` through every `(` and `[` around it (kept by bracket);
+- `splitParameters` reads `lastIndexOf` from the end of each level and `trim()`s the item at each
+  bracket (positions by binary search; whether the item is blank kept as it grows);
+- the declared-type patterns try every split of a blank run (quadratic in the run);
+- `typeArgumentsEnd` reads up to 400 units from each `<` (linear, but 400 units a `<` on a run of
+  them): the port jumps between the units that can end the scan (`>`, `)`, `}`, a unit outside type
+  syntax), counting `<` and `(`/`{` between them from prefix sums; a Rust test holds the two equal;
+- the gate reads the whole line for each question whose column is not at the name, and tests every
+  scope of the name for each question: the port indexes a line's words when first asked and a
+  name's scopes (sorted by start, with the largest end of each prefix and a tree of ends) when a
+  name has 16 scopes or more, so a question costs a binary search. (Below 16 it is the reference's
+  pass.)
+
+### What a later port calls, and where the memo lives
+
+The reference keeps one `DartFileScopes` per (context, file), in a `WeakMap` by context
+(`memos`), cleared by `clearDartLocalScopeMemos(context)` from the resolver's `clearCaches`. The
+port holds no memo; the package that routes `gateDartLocal` (the resolver's result gate) and the
+name matcher's `isDartLocallyBound` keeps one, and should keep it where the file's text is kept:
+
+1. On the first question of a file in a resolution window, read the text through the context's
+   `read_file` (the reference's `fileScopes` reads `readFile`, so a file with no text is `None` and
+   keeps every result) and call `read_scopes`. Keep the answer, `None` ("not exact") included, with
+   `Context::keep_file_memo` beside the text, under the session's text view, with `readFile`'s rule
+   (the epoch: `clearCaches` moves it, which is where the reference drops its memo) and counted in
+   the byte budget. A not-exact file defers every question of that file to the reference. The
+   reference keeps one per context object, so one per view of the resolver; every view reads the
+   same text, so one per text view gives the same answers.
+2. For the gate, ask the lines as the reference does: `get_file_lines` when the context has the
+   member (`DartLines::from_lines` of its answer, or `split_crlf` of the same text when the lines are
+   known to be the resolver's), else `split_lf` of `read_file`'s text. Keep the `DartLines` beside the
+   scopes: its per-line facts and word index are built on demand and are what keeps a question from
+   reading the line. Note the reference asks the lines only when the name is bound in the file.
+3. `gate_keeps(scopes, lines, &GateRef { language, kind, name, line, column })` with the
+   reference's own fields; `is_dart_locally_bound(&scopes, name, at)` with the name matcher's.
+   A name or a `ref.language` holding a lone surrogate cannot be bound or be `dart`; pass it as
+   units or answer as the reference (unbound, kept).
+
+### How it was proven
+
+`scripts/resolve-dart-scopes-proof.mjs` (with `resolve-dart-scopes-lib.mjs`) holds the port to the
+reference function for function: each text's scopes as JSON (the names as entries in the `Map`'s
+order, each scope `[start, end, fn]`), `isDartLocallyBound` for each (name, offset), the gate's keep
+or drop for each (language, kind, name, line, column) with the lines split each way, `nameColumn`
+for each (line, name, column), both blanking passes, and each hand-written matcher against V8's own
+pattern. The reference is the compiled module (`dist/resolution/dart-local-scope.js`) evaluated
+with one line appended that hands out its inner functions; its exported `gateDartLocal` and
+`isDartLocallyBound` are called with a context object made per text whose `getFileLines` keeps its
+lines, as the resolver's does. The port's side is `debugResolveLookup` (`dartScopes`,
+`dartLocallyBound`, `dartGate`, `dartNameColumn`, `dartBlankLiterals`, `dartBlankTypeArguments`,
+`dartPattern`, and `time:` of each). A text the reference throws on must be "not exact" in the port;
+"not exact" anywhere else is counted (none was).
+
+| Run | Texts | Binding something | `isDartLocallyBound` | Gate | `nameColumn` | Differences |
+|---|---|---|---|---|---|---|
+| Real files: 27 projects (`projects`) | 110,611 | 86,640 | 2,227,519,529 | 1,482,834,756 | 96,742,040 | 0 |
+| Every sequence of up to 4 tokens, and of up to 3 in nine places (`enumerate`) | 48,460,413 | 1,855,335 | 96,897,229 | 322,213,704 | – | 0 |
+| The scope grammar (`grammar`) | 128,600 | 126,595 | 27,392,975 | 47,848,416 | – | 0 |
+| Random texts (`random`) | 1,000,000 | 202,486 | 34,490,367 | 126,466,008 | – | 0 |
+| The 18 matchers of the patterns that read more than one unit, against V8 in each of its two engines (`patterns`) | 76,434,182 | – | – | – | – | 0 |
+
+- **Real files**: every `.dart` file of 27 shallow clones (12,384 files, 107 MB; listed with their
+  commits below): a part of the Flutter framework (widgets, material, rendering and the widget tests)
+  and of the Dart SDK's packages (the front end's parser, the analyzer's resolver, the analysis
+  server's fixes, the linter's rules), co19's Dart 3 tests of patterns, records and class modifiers,
+  large apps (AppFlowy, LocalSend, Wonderous, the Flutter samples), packages heavy in closures and
+  patterns (GetX, RxDart, MobX, Super Editor, dart_style, the core packages, pub, the native
+  interop packages, melos, mason, shelf, test, build), and code generators with their outputs
+  (json_serializable, freezed, built_value, drift, pigeon in flutter/packages), each as written, with
+  CRLF line ends, and as up to seven damaged copies (cut at a random unit, one brace dropped, one
+  quote dropped, a block comment opener, a triple quote and an interpolation opener inserted, the
+  halves swapped). Each copy's scopes and both blanking passes; `isDartLocallyBound` for every name
+  it binds at the edges of each of its scopes, at odd numbers (-1, -0.5, NaN, ±Infinity, past the
+  end, 1e300, 0.5) and at every offset that starts a token (on 3,652 large texts at a sample of them,
+  at most 200,000 offsets a text); the gate for every identifier as a call and as a function value
+  with the column at the name, just past it, in UTF-8 bytes (both), -1 and past the line's end, the
+  lines split both ways (without `getFileLines` the reference splits the whole text for each
+  question, so on 4,879 large texts those questions are every k-th, at most 500 million units split
+  a text); `nameColumn` on every identifier's line at ten columns.
+
+  | Project @ commit | Files |
+  |---|---|
+  | AppFlowy-IO/AppFlowy @ 8fcee27d | 1,526 |
+  | dart-lang/build @ ae981df8 | 812 |
+  | google/built_value.dart @ b66e292a | 191 |
+  | Baseflow/flutter_cache_manager @ 4e205525 | 61 |
+  | dart-lang/co19 @ 3058bb04 | 1,243 |
+  | dart-lang/core @ ea275f84 | 184 |
+  | dart-lang/sdk @ 380a881d | 727 |
+  | dart-lang/dart_style @ a8901d92 | 104 |
+  | simolus3/drift @ 12703d7e | 459 |
+  | flutter/packages @ a6c7ab98 | 144 |
+  | flutter/flutter @ db568003 | 879 |
+  | firebase/flutterfire @ 6f05ff4a | 311 |
+  | rrousselGit/freezed @ 0de587e7 | 119 |
+  | jonataslaw/getx @ a294d2fb | 218 |
+  | google/json_serializable.dart @ d6158efe | 181 |
+  | localsend/localsend @ f52c48fa | 422 |
+  | felangel/mason @ ad11fc37 | 165 |
+  | invertase/melos @ 2462acfb | 129 |
+  | mobxjs/mobx.dart @ 4fe5e0f9 | 268 |
+  | dart-lang/native @ 534e43d7 | 1,475 |
+  | dart-lang/pub @ 7ce78044 | 548 |
+  | ReactiveX/rxdart @ d1f3ba64 | 198 |
+  | flutter/samples @ 6e54d900 | 482 |
+  | dart-lang/shelf @ ec6c15dc | 105 |
+  | superlistapp/super_editor @ 068a20d3 | 683 |
+  | dart-lang/test @ 2e392d18 | 557 |
+  | gskinnerTeam/flutter-wonderous-app @ 30ccc36a | 193 |
+
+- **Enumeration**: the scope vocabulary (61 tokens: the types, names, brackets, operators, modifiers, keywords, annotations, quotes, interpolations and comment openers a scope turns on, a name outside ASCII, `é`, and one with `$`, `a$b`), every sequence
+  of up to four tokens with each gap nothing, a space and a line end (42,229,812 texts), and every
+  sequence of up to three inside each of nine places the reader looks (a parameter list, a body, a
+  `for` head, a `catch` clause, a constructor with an initializer list, a closure passed as an
+  argument, a class body, a `switch` expression's arm, a destructuring pattern: 6,230,601 texts, of
+  them 1,853,244 binding something). Every text that binds anything is asked `isDartLocallyBound` at
+  every offset that starts a token, the edges of its scopes and odd numbers, and the gate for every identifier at six columns, both ways of lines.
+- **Grammar**: functions (return types, parameter lists of every kind, bodies of every kind),
+  constructors with initializer lists, closures passed as arguments, loops, `catch`, patterns,
+  strings and comments; each form with its gaps as written, as line ends, as blanks around a line end
+  and as nothing, with CRLF, inside each of the nine places, and 100,000 random pairs side by side or
+  one inside the other: 128,600 texts.
+- **Random**: a million texts (seed 1), half of up to 60 tokens of the vocabulary and odd units
+  (U+2028, U+2029, NUL, lone surrogates, an astral character, `\r`, `\r\n`, U+FEFF, U+3000, `\\`,
+  `r"`, `"""`, `${`), half of up to 40 larger pieces of the places the reader looks: 202,486 bind
+  something; 34,490,367 `isDartLocallyBound` and 126,466,008 gate questions.
+- **The patterns**, each against V8's own (the 18 that read more than one unit; the other 13 test one
+  unit against a class or a set of one-unit strings, `/[\w$]/`, `/\s/`, `/^[=:,]$/` and the like,
+  which every run above reaches): every text of its own vocabulary up to five to seven
+  tokens and 200,000 random texts: 38,217,091 texts, under `--regexp-interpret-all` and again under
+  `--regexp-tier-up-ticks=0` (V8's two engines), no difference in either.
+
+All on Node 22.22.0 (V8 12.4.254.21, Unicode 16.0), macOS: 0 differences, 0 texts the reference threw
+on, 0 "not exact".
+
+`__tests__/kernel-resolve-dart-local-scope.test.ts` holds, in 16 to 19 seconds a run on this Mac beside other jobs: every text,
+gate question and `isDartLocallyBound` question the reference's own tests hand the module (126 texts
+from 26 test files, 574 gate and 16 `isDartLocallyBound` questions, captured by running those test
+files with a recorder appended to the module and taken off again:
+`fixtures/kernel-resolve/dart-local-scope-cases.json`), as written and with CRLF and with the lines
+split both ways; every quirk above; every column and line number a caller may hand in; each
+pattern against V8; the "not exact" bounds and the reference's `RangeError` beyond them; the
+vocabulary at one and two tokens in eight places; texts on which one rule of the reference alone
+decides an answer (a review broke the reference one rule at a time, 75 breaks, and found 16 the file
+did not notice, then two of 22 more it held back: the clauses after a `for` head's first `;`, and
+`late` read as a type; with their texts, and those of 11 of 59 further breaks it had missed, it notices
+every break that can change an answer (`CODEGRAPH_DART_SCOPE_REFERENCE` names a broken copy of
+the module for the file to hold the port to): three cannot, `=>` inside type arguments, whose `=`
+ends the scan first, a line comment's scan resuming past its line feed, and the later of two scopes
+that start together); random and damaged texts; and eighteen growth shapes at 250,000, one million and four
+million units (whole pieces, never cut), the scopes and the questions alone, each step held to ten
+times the step before (four for linear, sixteen for the square) and the last to a bound: a step or
+bound that looks at or over its limit is measured twice more, with the size before it, and judged
+by the least of each, which one slow measurement does not decide and a quadratic reading does not
+escape (its least is still sixteen times). The bounds are 10 s for the scopes and 5 s for the
+questions at four million units, over twenty times the largest time measured on this Mac in twenty
+runs beside other jobs (442.6 and 242.6 ms). Each shape is held to the reference on a copy of about
+4,000 units. A planted quadratic reading (`endOfStatement`'s continuation never kept) fails it:
+`for heads without bodies: scopes 370.4, 370.3, 373.0 ms, then 5657.4, 5531.3, 6050.4 ms at 1000000
+units: expected 14.935488051886594 to be less than 10`. The file passes ten runs in a row beside other jobs (load
+average 7.3 to 9.0), and ten more before them; its slowest tests, the most of the last ten runs:
+the megabytes, 16.2 s (timeout 400 s); random and damaged texts, 0.7 s; the patterns against V8,
+0.7 s; the reference tests' inputs, 0.2 s; the vocabulary in eight places, 0.1 s (the suite's
+default timeout, 30 s).
+
+**Growth** (`resolve-dart-scopes-proof.mjs growth`: 22 shapes at 0.3, 1.2 and 3.9 MB; the scopes, and
+the gate's questions alone (the text already read, on both sides: a warm context for the
+reference, `time:dartGate` with `questions` for the port) for every fourth identifier as a call
+with the column past the name and with -1; milliseconds, median of three interleaved runs; each
+size held to the reference where it runs; the reference skipped at a size where its last time grown
+with the square of the size would pass 20 seconds, a probe at a sixteenth of the first size counting
+as the last. Taken as a one-core sweep beside other jobs, not under the heavy lock: read the ratios
+between sizes, not the times. Linear is 13.)
+
+| Shape | 0.3 MB: scopes ref / port | 1.2 MB: scopes ref / port | 3.9 MB: scopes ref / port | questions ref / port at 0.3 / 1.2 / 3.9 MB | port 3.9 / 0.3 MB |
+|---|---|---|---|---|---|
+| many small functions | 23 / 9.5 | 90 / 39 | 372 / 132 | 100 / 11 · 1,554 / 44 · 18,511 / 156 (34,440 / 136,008 / 439,346 questions) | 13.9; questions 13.8 |
+| one function of locals | 23 / 8.4 | 88 / 35 | 335 / 125 | 1.4 / 1.5 · 12 / 6.1 · 24 / 21 (14,034 / 53,356 / 165,834 questions) | 15.0; questions 13.9 |
+| closures in closures | 28 / 12 | 121 / 56 | 517 / 179 | 1.9 / 1.7 · 9.5 / 7.3 · 36 / 25 (26,216 / 104,858 / 340,788 questions) | 14.4; questions 14.5 |
+| nested blocks | 634 / 5.5 | 9,913 / 22 | skipped / 74 | 1.1 / 1.4 · 6.2 / 5.5 · skipped / 17 (20,972 / 83,888 / 272,630 questions) | 13.3; questions 12.4 |
+| unclosed braces | 736 / 5.9 | 10,590 / 22 | skipped / 68 | 1,443 / 7.6 · skipped / 27 · skipped / 91 (33,482 / 130,674 / 420,056 questions) | 11.6; questions 12.0 |
+| stray closes | 13,797 / 2.7 | skipped / 11 | skipped / 38 | 0.0 / 0.0 · skipped / 0.0 · skipped / 0.0 (0 / 0 / 0 questions) | 14.1; questions 1.3 |
+| unclosed block comment | 5.7 / 2.1 | 22 / 8.4 | 79 / 30 | 7.4 / 4.3 · 37 / 17 · 127 / 62 (78,640 / 314,570 / 1,022,358 questions) | 14.2; questions 14.4 |
+| nested block comments | 6.3 / 2.2 | 24 / 8.9 | 78 / 28 | 0.0 / 0.0 · 0.0 / 0.0 · 0.0 / 0.0 (0 / 2 / 2 questions) | 12.6; questions 3.6 |
+| unclosed triple quote | 12 / 7.0 | 48 / 28 | 162 / 90 | 7.8 / 4.5 · 38 / 18 · 122 / 59 (78,640 / 314,570 / 1,022,360 questions) | 12.7; questions 13.0 |
+| interpolations in interpolations | 6.2 / 1.7 | 32 / 7.9 | 88 / 24 | 17,077 / 5.6 · skipped / 24 · skipped / 75 (26,218 / 104,860 / 340,790 questions) | 13.9; questions 13.4 |
+| one long line | 19 / 7.3 | 73 / 26 | 286 / 82 | 6,434 / 8.0 · skipped / 33 · skipped / 114 (26,314 / 100,040 / 317,036 questions) | 11.3; questions 14.2 |
+| for heads | 24 / 7.1 | 95 / 29 | 373 / 96 | 4.0 / 4.5 · 15 / 18 · 58 / 55 (22,180 / 84,238 / 268,878 questions) | 13.5; questions 12.2 |
+| for heads without bodies | 1,721 / 7.0 | skipped / 31 | skipped / 94 | 6,749 / 7.2 · skipped / 31 · skipped / 100 (39,322 / 157,286 / 511,182 questions) | 13.4; questions 13.8 |
+| runs of < that never close | 412 / 3.8 | 1,666 / 16 | 5,893 / 51 | 5.1 / 2.4 · 22 / 9.7 · 125 / 37 (44,940 / 179,756 / 584,206 questions) | 13.5; questions 15.2 |
+| a class of fields | 15 / 4.2 | 58 / 16 | 184 / 48 | 1.0 / 0.9 · 7.4 / 3.5 · 26 / 11 (15,310 / 58,206 / 179,654 questions) | 11.5; questions 11.8 |
+| a parameter list | 9.9 / 2.3 | 105 / 57 | 154 / 31 | 1.9 / 1.6 · 26 / 37 · 46 / 20 (27,142 / 105,340 / 323,120 questions) | 13.3; questions 12.7 |
+| blanks after a declaration | skipped / 3.0 | skipped / 11 | skipped / 37 | skipped / 0.0 · skipped / 0.0 · skipped / 0.0 (4 / 4 / 4 questions) | 12.2; questions 1.7 |
+| a for head of blanks | 5.8 / 2.4 | 24 / 9.2 | 76 / 30 | 0.0 / 0.0 · 0.0 / 0.0 · 0.0 / 0.0 (4 / 4 / 4 questions) | 12.5; questions 1.9 |
+| declarations each before 100 blanks | 60 / 3.1 | 244 / 13 | 837 / 43 | 0.2 / 0.3 · 1.0 / 1.0 · 5.5 / 3.5 (4,106 / 16,414 / 53,344 questions) | 13.9; questions 12.6 |
+| arrow bodies without an end | 6,904 / 21 | skipped / 97 | skipped / 302 | skipped / 14 · skipped / 72 · skipped / 266 (32,568 / 126,940 / 393,802 questions) | 14.4; questions 19.6 |
+| constructors with initializers | 27 / 8.5 | 115 / 34 | 456 / 121 | 105 / 12 · 1,850 / 47 · 22,519 / 159 (34,010 / 136,032 / 442,104 questions) | 14.2; questions 13.8 |
+| pattern variables in deep parens | 7,593 / 9.2 | skipped / 34 | skipped / 109 | 10,800 / 7.3 · skipped / 26 · skipped / 86 (17,480 / 69,908 / 227,196 questions) | 11.9; questions 11.8 |
+
+The port is linear on every shape: 3.9 MB costs 11.3 to 15.0 times 0.3 MB for the scopes, 11.8 to
+19.6 for the questions (the widest, arrow bodies, asks 12.1 times as many questions; a question
+costs a binary search among the name's scopes, never a pass over them). **The reference is not
+linear** on these (`refgrowth`: the reference alone at 5, 10, 20 and 40 KB, ms; "a; b" is scopes;
+questions):
+
+| Shape | Reference at 5 / 10 / 20 / 40 KB | Why |
+|---|---|---|
+| nested blocks | 0.6 / 1.1 / 3.1 / 12.0 | each local re-reads its block's head for `isTypeBody` |
+| unclosed braces | 0.5; 1.1 / 1.3; 2.9 / 5.6; 10.2 / 17.7; 29.8 | the same, and each question passes every scope of the name |
+| stray closes (`{` then `)`) | 5.5 / 14.9 / 70.5 / 280.9 | each `)` searches the whole stack of `{` |
+| for heads without bodies | 1.5; 4.7 / 2.9; 20.1 / 15.0; 120.3 / 90.2; 380.3 | each `for` reads to the end of the text for its statement's end |
+| arrow bodies without an end | 4.8; 15.4 / 13.0; 58.4 / 47.1; 196.9 / 161.3; 712.6 | each `=>` body reads to the end |
+| blanks after a declaration (`final Foo` and blanks) | 88.2 / 381.3 / 845.6 / 2,371.4 | `\s*\??\s+` tries every split of the blank run |
+| pattern variables in deep parens | 4.7; 2.7 / 11.0; 12.3 / 42.7; 56.2 / 181.2; 208.1 | each variable walks every `(` around it to the `{` |
+| interpolations in interpolations; one long line | questions 8.3 / 49.8 / 329.1 / 922.5; 3.9 / 31.3 / 91.3 / 383.8 | a question whose column is not at the name reads the whole line |
+| many small functions; constructors with initializers | questions at 0.3 / 1.2 / 3.9 MB (the table): 100 / 1,554 / 18,511; 105 / 1,850 / 22,519 | a question passes every scope of the name (one per function) |
+
+Not fixed here. The reference's other shapes in the table are linear (runs of `<` cost it 400 units
+a `<`: slow, not super-linear).
+
+**Speed** (reported, not a gate; `resolve-dart-scopes-proof.mjs speed`, the same one-core sweep,
+medians of five): every file of two projects, the scopes, then the gate for every identifier as a
+call with the column past the name (each text read again on both sides, the reference's lines kept
+once per text as the resolver keeps them):
+
+| Project | Files | Scopes: reference / port inside the kernel / through the debug entry (ms) | Gate questions | Reference / port inside / through the entry (ms) |
+|---|---|---|---|---|
+| Flutter (part) | 879 | 1,960 / 566 / 685 | 2,381,630 | 2,569 / 915 / 1,277 |
+| AppFlowy | 1,526 | 460 / 181 / 217 | 568,752 | 614 / 260 / 342 |
+
+**Planted faults**, twenty slips this port could make, one at a time in a scratch copy of the crate,
+each built into a binary of its own and run through the Rust tests, the test file (failing tests of
+eight), and short runs of each sweep with that binary (the patterns at their default depth and 2,000
+random texts each, the grammar, 20,000 random texts, the vocabulary to two tokens, and five of the
+projects, cache_manager, rxdart, dart_style, getx and freezed, stopped at the first difference):
+
+| Fault | Rust | Test file (of 8) | Patterns | Grammar | Random | Enumeration | Projects |
+|---|---|---|---|---|---|---|---|
+| a block comment not nested | 1 | 3 | 0 | 321 | 32 | 0 | refused |
+| an interpolation's brace depth lost | 0 | 1 | 0 | 405 | 213 | 0 | refused |
+| a parameter's scope ended at the wrong brace (the one before the body's close) | 1 | 7 | 0 | 110,056 | 216 | 0 | refused |
+| a constructor's initializer list left out of the scope | 1 | 4 | 0 | 28,336 | 310 | 0 | refused |
+| a for variable bound past its loop (to the end of the text) | 1 | 4 | 0 | 11,326 | 807 | 0 | refused |
+| a catch variable missed (catch read as a control head) | 1 | 2 | 0 | 1,802 | 33 | 0 | refused |
+| a pattern's binder before a comma missed | 0 | 2 | 1,706 | 240 | 6 | 0 | refused |
+| a local function bound without its fn flag | 1 | 5 | 0 | 56,247 | 515 | 0 | refused |
+| type arguments blanked one unit short (the > kept) | 0 | 3 | 0 | 29,349 | 1,478 | 0 | refused |
+| _ bound | 0 | 3 | 0 | 359 | 5 | 0 | refused |
+| a reserved word bound | 0 | 2 | 0 | 1,698 | 92 | 0 | refused |
+| lineStarts counted in UTF-8 bytes | 0 | 2 | 0 | 0 | 9,928 | 61 | refused |
+| nameColumn's nearest occurrence taken as the later on a tie | 0 | 2 | 0 | 0 | 216 | 0 | 0 |
+| a member call across a line end with a comment read as a bare call (the comment not stripped) | 0 | 1 | 0 | 0 | 0 | 0 | refused |
+| the two ways of splitting lines swapped (split('\n') dropping the \r) | 0 | 1 | 0 | 0 | 0 | 0 | refused |
+| the line comment stripped across a line terminator (.* read as [^\n]*) | 0 | 2 | 227,156 | 0 | 0 | 0 | refused |
+| the async window read as 9 units | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| a pattern variable's walk not stopped at a parameter list | 0 | 1 | 0 | 286 | 5 | 0 | refused |
+| the pattern variable's name never given back to a $ before when | 0 | 2 | 2,865 | 0 | 0 | 0 | 0 |
+| TYPE_BODY_HEAD's annotation name never given back to a keyword | 1 | 2 | 253,576 | 0 | 0 | 0 | 0 |
+
+The test file refuses every one, and one only it: the `async` window read as nine units (only its quirk
+case puts a `*` nine units on). The two faults of the lines (the comment kept on a CRLF line before
+a call, the two splits swapped) are refused by the test file's quirk cases and by the real files,
+where both ways of lines are compared, and by nothing generated: no random or enumerated text has a
+call on the line after a dot. `lineStarts` in bytes reached the random texts' and the enumeration's
+non-ASCII units and the real files, never the ASCII grammar.
