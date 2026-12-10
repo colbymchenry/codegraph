@@ -164,8 +164,24 @@ scanner as upstream has it and the cfquery scanner as the patch leaves it, `comm
 and `common/tag.h`, and the three `tree_sitter/` headers of each grammar (`alloc.h` `b29c1c9f…`,
 `array.h` `20e6ba85…`, `parser.h` `180b893c…`), with the tag's `LICENSE` (`7e17ba5e…`). Each
 grammar's own `src/tag.h` is not vendored: no compiled file includes it (the scanners include
-`common/tag.h`), and it is unchanged since v0.26.29. The tag grammar is not compiled natively.
-The crate `tree-sitter-cfml` is not used: a crate's sources cannot be patched.
+`common/tag.h`), and it is unchanged since v0.26.29. The crate `tree-sitter-cfml` is not used: a
+crate's sources cannot be patched.
+
+**The tag grammar, natively (since the kernel reads a CFML file whole as a document).** Its
+`cfml/src/parser.c` and `cfml/src/scanner.c` are vendored from v0.26.46 unpatched (the patch
+touches only `cfquery/src/scanner.c`), byte-identical to the hashes below, with its three
+`tree_sitter/` headers (the same bytes as the other two grammars'). `cfml/src/tag.c` is not
+vendored: it is one `#include` of `common/tag.h`, and upstream's own Rust binding compiles only
+`parser.c` and `scanner.c`. The scanner is compiled through `cg_cfml_scanner.c`, which includes
+`cg_wctype.h` first, as for the other two: the tag scanner calls no wide-character function
+itself, and `common/scanner.h`, which it includes, calls the seven the header defines. The
+grammar is the kernel's language `cfml` for `debugTree` and `grammarInfo` (the grammar parity
+test compares its tables with the wasm's) and is not a language the kernel extracts: the
+document reader walks its tree. The reader parses the tag text as UTF-16, as the wasm parses
+it: parsed as UTF-8 natively, trees with an error or with characters outside ASCII differ from
+the wasm's (error costs count bytes). Over every CFML file of sixteen projects and damaged and
+scrambled copies of each, the native UTF-16 tree equals the wasm tree, node for node
+(docs/design/kernel-documents.md, "CFML results").
 
 One thing differs natively, and it is not in those files: **the scanners' wide-character
 functions.** Since v0.26.32 both scanners answer ASCII inline and call `iswspace`, `iswalpha`,

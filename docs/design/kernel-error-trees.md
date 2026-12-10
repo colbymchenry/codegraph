@@ -2,9 +2,9 @@
 
 **Status:** the mechanism is in every walker; Python, Java, Go, C, Objective-C, Pascal, Solidity, Nix, COBOL, Erlang, CFScript and CFQuery use it for
 every file (policy `All`; Python, Java, Go, C, Objective-C and Pascal parse
-every file once, as UTF-16 only: "Which parse comes first" below) and C++, Rust, TypeScript, TSX, JavaScript, JSX, ArkTS, PHP, C# and Ruby for every all-ASCII file (policy `Ascii`);
-every other language still defers a tree with an error (policy `Defer`). This document is the design, the evidence, and the recipe for
-moving one more language over.
+every file once, as UTF-16 only: "Which parse comes first" below) and C++, Rust, TypeScript, TSX, JavaScript, JSX, ArkTS, PHP, C#, Ruby, Swift, Kotlin, Scala, Dart, R, Lua, Luau, VB.NET and Terraform for every all-ASCII file (policy `Ascii`);
+no language id is on policy `Defer` any more ("What still defers", below, says what does). This document is the design, the evidence, and the recipe for
+moving a language added later over.
 
 ## Why
 
@@ -16,7 +16,7 @@ skips in bytes, web-tree-sitter hands the grammar UTF-16 while the kernel parsed
 UTF-8, and the two encodings build different trees for some broken files.
 
 The fallback costs a deferring file two parses, keeps the TypeScript walkers
-alive, and is why one language is not routed by default. A native parse of
+alive, and was why one language was not routed by default. A native parse of
 the same text **as UTF-16** builds the reference's own tree, so the kernel can
 read it.
 
@@ -399,6 +399,79 @@ Windows CRT answer differently again, and by locale) and the wasm runtime's
 (musl's tables) in the reference. They disagree outside ASCII. This is also a
 fault on clean trees today, independent of this work.
 
+## Signed characters
+
+The C type `char` is signed in the WebAssembly build the reference runs, and
+on macOS, Windows and x86-64 Linux; it is unsigned on Linux ARM64, a platform
+the kernel is released for (the AArch64, 32-bit ARM, PowerPC, s390x and
+RISC-V ABIs make it unsigned everywhere but on Apple's and Microsoft's
+systems). A scanner that keeps a character in a `char` and compares it with
+the lexer's full character, that reads `CHAR_MAX`, or that reads its saved
+state back through a `char` and widens it, therefore behaved differently
+there: on Linux ARM64 the kernel closed a Ruby heredoc whose quoted end word
+has a Latin-1 letter (`<<'é'`) where the reference never does, saved a
+Terraform heredoc identifier of 128 to 255 characters where the reference
+cannot, and kept the count of a Swift raw string with 128 or more `#` between
+its tokens where the reference loses it. Both trees were clean in the first
+case, the native one clean and the reference's with an error in the other
+two, and the kernel's graph was not the reference's; on every other platform
+the two were the same.
+
+**The rule: every C file of the kernel is compiled with a signed `char`, as
+the wasm build is.** `codegraph-kernel/build.rs` makes every `cc::Build`
+through one function that passes `-fsigned-char` (MSVC's `char` is signed and
+it rejects the flag). The grammar crates and tree-sitter's own C are compiled
+by their own build scripts, which take C flags from the environment alone:
+`codegraph-kernel/.cargo/config.toml` sets `CFLAGS_<target>` to
+`-fsigned-char` for every target the kernel is released for and for the
+other common targets whose `char` is unsigned. Cargo reads that file when it
+runs from `codegraph-kernel/` (as `scripts/build-kernel.sh` and a plain
+`cargo build` or `cargo test` there do), and leaves a variable that is
+already set alone. Whatever reaches the compiler, `build.rs` asks it, with
+exactly the environment the crates see, whether `char` is signed, and stops a
+build whose answer is no with a message that says what to set. On macOS the
+object code of every grammar is byte for byte what it was without the flag.
+
+What depends on it, in every external scanner the kernel compiles (vendored
+and crate) and in tree-sitter's own C. Each file was compiled twice on Linux
+ARM64, with `-fsigned-char` and with `-funsigned-char`, the source lines whose
+byte loads, extensions or compares differ between the two objects were listed,
+and every one of them was read; `CHAR_MAX`, `CHAR_MIN` and their kin, which the
+compiler folds into constants, were searched for by name:
+
+| Grammar | Where | A text that shows it |
+|---|---|---|
+| ruby | the heredoc word is an `Array(char)` of `lexer->lookahead`, compared with `lexer->lookahead` | a quoted word with a letter of U+0080 to U+00FF (`ruby-heredoc-accented-word.test.ts`) |
+| terraform | `serialize` saves no heredoc identifier longer than `CHAR_MAX` | an identifier of 128 to 255 characters, all ASCII (`terraform-heredoc-long-identifier.test.ts`) |
+| terraform | the identifier is kept in `char`s and compared with `lexer->lookahead` | a letter outside ASCII in an identifier, which the platform's `iswalnum` decides first (above): deferred |
+| swift | `deserialize` reads the saved count of `#` of an open raw string from `const char *` bytes, widened before they are shifted | a raw string with 128 to 255 `#` (any count whose low byte is 0x80 or more) and an interpolation or several lines, all ASCII (`swift-raw-string-many-hashes.test.ts`) |
+| every other | nothing: a `char` is compared only with ASCII, with another `char`, through `memchr` / `memcmp` / `strcmp`, or holds a value under 0x80, and saved state is read back through an unsigned type | — |
+
+The other scanners: kotlin, lua, scala, dart, nix, vbnet, cobol,
+cfscript, cfquery (vendored); arkts, c-sharp, cpp (its raw-string delimiter
+is `wchar_t`), erlang, javascript, luau, php (its heredoc word is
+`int32_t`), python, r, rust, typescript and tsx (crates). c, go, java,
+pascal, solidity and objc have no scanner. Terraform's other `CHAR_MAX` test
+(the number of open contexts) cannot differ: the 1,024-byte state runs out
+at the same count either way.
+
+All three are known upstream (as of 2026-12-04). Ruby:
+[tree-sitter/tree-sitter-ruby issue 305](https://github.com/tree-sitter/tree-sitter-ruby/issues/305),
+open, and upstream's scanner at its newest commit is the vendored one.
+Terraform: the `CHAR_MAX` bound is
+[tree-sitter-grammars/tree-sitter-hcl issue 78](https://github.com/tree-sitter-grammars/tree-sitter-hcl/issues/78),
+open, with
+[pull request 79](https://github.com/tree-sitter-grammars/tree-sitter-hcl/pull/79)
+open; the identifier outside ASCII is
+[issue 80](https://github.com/tree-sitter-grammars/tree-sitter-hcl/issues/80),
+open; upstream's terraform scanner at its newest commit is the vendored one.
+Swift: fixed in
+[alex-pinkus/tree-sitter-swift commit 40735af9](https://github.com/alex-pinkus/tree-sitter-swift/commit/40735af9c8f50ff420963866186882ab583d2336),
+in no release yet, so not in the vendored 0.7.4 scanner
+(`docs/grammars/tree-sitter-swift.md`). The signed `char` makes the kernel
+read each of them as the reference does; a fix upstream changes what both
+read, and comes in as a grammar update, wasm and native together.
+
 ## The policy table
 
 One line per language id in `tree::policy_for`, each with a comment. What each
@@ -406,7 +479,7 @@ policy requires:
 
 | Policy | The grammar | The walker |
 |---|---|---|
-| `Defer` | anything | anything (today's behaviour) |
+| `Defer` | anything | anything (the behaviour before this work; no language id ships on it) |
 | `Ascii` | anything: every grammar's UTF-16 tree equals the wasm tree on ASCII text | equal to the reference on trees with errors (the recipe below) |
 | `All` | a scanner that asks the platform nothing, or answers from the wasm runtime's tables | the same |
 
@@ -416,6 +489,38 @@ cobol, cfscript, cfquery. Every other grammar asks the platform: typescript,
 tsx, javascript, jsx, arkts, cpp, csharp, ruby, php, rust, r, luau, and the
 vendored dart, kotlin, lua, scala, swift, terraform, vbnet. Those can take
 `Ascii` now and `All` once their scanners answer from one wide-character table.
+
+### What still defers
+
+Every one of the 31 language ids is on `All` or `Ascii`. `Defer` is the
+table's last arm, the policy of an id the table does not know (a language
+added to the kernel later starts there), and a policy the test-support
+override can set: section 3 of `kernel-error-tree-parity.test.ts` puts each
+language on it in turn and checks that a broken file defers and that the
+engine then gives the reference's result. A file is handed to the reference
+with a `defer:` error in these cases only:
+
+- **A text outside ASCII in a language on `Ascii`:** its UTF-8 tree has an
+  error and it holds any character outside ASCII, a byte order mark included
+  (cpp, rust, typescript, tsx, javascript, jsx, arkts, php, csharp, ruby,
+  swift, kotlin, scala, dart, r, lua, luau, vbnet, terraform). Each
+  language's results below count these files where they were measured.
+- **A walker's own shape:** one is left. The CFScript walker, which reads
+  CFQuery parts too, returns `defer: cfscript shape outside the ported
+  surface` for four node kinds the reference's shared code handles for other
+  grammars (`modifier_invocation`, a `navigation_suffix` call property,
+  `composite_literal`, `instance_expression`); neither the cfscript nor the
+  cfquery grammar has any of them, so no text is known to reach it.
+- **The depth guard** (`stack.rs`): a file nested deeper than the thread's
+  stack allows (`defer: nesting too deep for the native walker`), and a walk
+  past its arena budget (`defer: the walk passed its arena budget`, a long
+  nested chain; the Pascal walker stops its own walk with the same message).
+
+Two other ways out of the native walk are not deferrals. A parse past the
+extraction's deadline (the parse budget) is a `timeout:` error, which is the
+file's result: the reference would run the same parse, so it is not asked. A
+panic is a `kernel panic:` error, which the engine reports once per language
+before the reference extracts the file ("The panic guard" above).
 
 ## Python (policy `All`)
 
@@ -3449,7 +3554,15 @@ Natively the assertion aborts the process, on the UTF-8 parse every Ruby file
 gets, so the previous build aborts on them as this one does; in the wasm
 build the assertion has no function behind it, the parse throws, and the
 reference's Ruby parser fails every file after it. Such a text was counted
-apart and not compared.
+apart and not compared. *Fixed since:* the cause is the scanner's saved state,
+which held an open heredoc's word length in one byte, so a word of 256 to
+about 1,019 characters (here a backtick heredoc whose word ran to the end of
+the text; in real code `out <<"…"` with a long string, or a half-typed
+`<<'SQL`) came back too short. The grammar is now carried in the repository
+with upstream's fix (ad907a69, in no release yet), natively and in the wasm
+(`docs/grammars/tree-sitter-ruby.md`); both texts, and the shrunk one, now
+parse in both engines and extract the same, and
+`ruby-heredoc-long-word.test.ts` pins the shapes.
 
 **Nothing else moved:** `compare-graphs.mjs` against the previous build, both
 parsers (the default environment and `CODEGRAPH_KERNEL=0`), on one repository
@@ -3575,7 +3688,2230 @@ repository of each language landed before (19 ids in 18 sweeps); 42 sweeps in
 all, 0 differences. The full suite: 1,031 files passed and 2 skipped, 13,918
 tests passed, 0 failed. Speed was not measured on Linux.
 
+## Swift (policy `Ascii`)
+
+tree-sitter-swift's scanner asks the platform about characters (`iswspace`,
+`iswalnum`), so its UTF-16 tree is the reference's only for an all-ASCII
+text: `swift` is on `Ascii`, as C++, Rust and the TypeScript family are. A
+Swift file with a parse error and a character outside ASCII still defers,
+with the ordinary `defer:` message; every other Swift file is read natively.
+The route point runs Swift's pre-parse (a protocol composition's
+line-leading `&` moved up a line, same length and line count) and the kernel
+parses its output, as the reference parses it; nothing of Swift reads the
+source as written (no `signatureAsWritten`, `readAsWritten` or
+`reExportAsWritten`), so every text and column the walker reports is the
+pre-parsed text's, the reference's own. Swift has no branch of its own that
+tests `hasError`: the work was the walker (`swift.rs`) read against
+`languages/swift.ts` and every path of `tree-sitter.ts`, `function-ref.ts`
+and `tree-sitter-helpers.ts` a Swift node reaches, function by function.
+
+| Shape | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse | warns `parse produced no symbols (tree has errors)`; every node but the file is a symbol, an import too | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| a call whose callee is a `#selector(…)` (*clean*: `#selector(f)(x)`) or an `attribute` | the member branch takes `selector_expression` and `attribute` callees as it takes `navigation_expression`: the second named child is the method, and a `#selector` has none, so no call | `extractCall` | the callee's text as the call's name, `#selector(f)` | the member branch for the reference's five callee kinds |
+| an extension of a member type whose last segment is a zero-width MISSING node | `resolveName`'s `if (hookName)`: an empty last segment is no answer, the `name` field's text is the name | `extractNameRaw` | named it `''` (no node, body unwalked) | an empty last segment falls through |
+| a function written in a body whose name is empty: `func (x: Int) -> Int { … }`, its name a `bang` around a zero-width MISSING `!` | `nestedName && nestedName !== '<anonymous>'` is false: walked as any node, its calls the enclosing scope's | `visitFunctionBody` | extracted it: no node, body unwalked | an empty name is no name |
+| a return type that is an optional with no user type (`[Int]?`) | `if (typeNode)`: passed over, the loop goes on to the next child | `extractSwiftReturnType` | returned no type there | the loop goes on |
+| an enum entry with a `class_body`, or without a `name` field | the body walked with the member pushed (`enum_member` is class-like); each identifier-like child, else the entry's own text | `extractEnum`, `extractEnumMembers` | not looked for | ported (the grammar gives an entry neither: kept as the reference's text) |
+| a `function_body` right after a value-reference scope's node | taken into the scope (Dart's and Pascal's shape) | `flushValueRefs` | not looked for | ported: tree-sitter's `nextNamedSibling`, asked only of a tree with an error (no scope node of a clean tree is followed by one: below) |
+| JavaScript's `trim()` and `trimStart()` on an import's statement, a decorator name, a return type, an assignment's right side, a labelled argument, a `#selector` text, a binding's `let` | U+FEFF trimmed, U+0085 kept | `extractImport`, `extractDecoratorsFor`, `extractSwiftReturnType`, `captureFnRefCandidates`, `swiftPropertyInfo` | Rust's `trim` | `js_trim` (no text reaches it: a node's text starts and ends on a token, and the scanner reads either character between tokens as an error, which defers) |
+| an `ERROR` child of the file, of a type body, of a body | recursed into like any node | `dispatchNode`, `visitFunctionBody` | the same | none |
+| a declaration, a property, an enum case or an import named by a zero-width MISSING node | `createNode` returns null for an empty name; a computed property without a node walks nothing of its getter | `createNode` | the same | none |
+| `#if` around half a declaration (both branches open the same body), syntax newer than the grammar (a `sending` result) | `ERROR` nodes and loose tokens, walked as above | — | — | none |
+| a text with an error and a character outside ASCII | — | — | defers (`Ascii`) | none |
+
+Read against the reference with no change needed: the dispatch ladder and the
+body walker branch by branch (of the kinds the other grammars' branches test,
+Swift has `assignment`, `macro_invocation` and `identifier`, each read as the
+reference reads it; `constant_declaration`, `struct_declaration`,
+`enum_declaration`, `block` and `assignment_expression`, named in Swift's
+extractor or the shared code, are none of its kinds), `createNode`, the hooks
+(`getVisibility`, `isStatic`, `isAsync` and `classifyClassNode` by a
+`modifiers` node's text and a keyword child; `getSignature` and the parameter
+type references read a `parameter` field the grammar does not have),
+`extractFunction` / `extractMethod` / `extractClass` / `extractStruct`
+(`extractAggregate`) / `extractEnum` / `extractInterface` /
+`extractTypeAlias`, the dedicated property branch (#1020) and
+`swiftPropertyInfo`, `extractVariable`'s Swift branch, `extractImport` and its
+hook, `extractCall`'s Swift paths (the wrappers, the `<inner>().m` encoding,
+the type path, literal receivers), `extractStaticMemberRef`,
+`extractInheritance`, `extractDecoratorsFor`, the type annotations, the
+function-value capture (`SWIFT_SPEC`; `normalizeSpecial`'s `field` read is
+none of Swift's fields) and its flush, and the value-reference capture,
+shadow prune and flush. No hash container's order reaches the output, no path
+asks the runtime's Unicode tables, and `languages/swift.ts` keeps no state
+between files. The walker asks tree-sitter for every parent and sibling it
+reads (`node.parent()` in the static member read, the previous siblings of a
+decorated declaration, a value-reference scope's next sibling), so a
+zero-width node is answered as the reference's. The scope's next sibling is
+asked only of a tree with an error, so a clean file pays nothing for it: the
+grammar has no `block` node (its `_block` is hidden), and a `function_body`
+is the last child of a function, `init`, `deinit` or protocol function
+declaration, after the parts of that declaration's own head, so no scope node
+(a `function_declaration`, `property_declaration` or
+`protocol_property_declaration`) is followed by one on a clean tree; over the
+3,780 clean Swift files of the seven projects below, the reference's parser
+gives no node of those kinds a `function_body` or `block` for its next named
+sibling (nor over their 636 files with an error).
+
+Which rows a text reaches: the base build put on `Ascii` for one thread and
+the hand-built and random texts below run against it. The parse warning, the
+`#selector` callee (on a clean tree too) and the nameless nested function
+gave differences: a `func` in a body with parameters and a return type and no
+name parses as a function declaration whose name is a `bang` around a MISSING
+`!` (without the return type it is an `ERROR` and `<anonymous>` on both
+sides). The empty extension segment, the optional return type, the enum
+entry's body and fallbacks and the value scope's sibling gave none, and no
+text could be shown to reach them: an extension's dotted name that ends in a
+dot is a one-segment `user_type` and an `ERROR` holding the dot, not a
+`user_type` with a missing last segment; a second return type after an
+optional is an `ERROR` beside it; the grammar's `enum_entry` has a required
+`name` and no `class_body` (a `{` after a case is an `ERROR` in the enum's
+body); and a `function_body` is only ever
+reduced inside the declaration it belongs to in the texts tried (`init`,
+`deinit`, `subscript` and nameless `func` after a declaration on one line).
+Those rows are the reference's text kept on reading alone; the JavaScript
+`trim` row cannot be reached (above).
+
+Shapes left deferring: a file with a parse error and a character outside
+ASCII (policy). Of the 636 files with a parse error among 4,416 Swift files of
+the seven projects below, 582 are all ASCII and now read natively; 54 still
+defer, and none of them begins with a byte order mark. The share of files
+with an error was the share deferred before; after, the share that defers:
+Alamofire 6 of 102 files, 0 defer; IceCubesApp 2 of 431, 0; GRDB.swift 15 of
+481, 4; swift-crypto 35 of 264, 11; swift-composable-architecture 50 of 798,
+14; swift-protobuf 4 of 502, 0; the Swift compiler's test inputs 524 of
+1,838, 25.
+
+### Results for Swift
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Where the errors are.** Seven projects: Alamofire, IceCubesApp (a SwiftUI
+application with property wrappers), GRDB.swift and swift-crypto (libraries
+that compile for several platforms, with many `#if` blocks),
+swift-composable-architecture (macros and the newest syntax), swift-protobuf
+(generated code) and the Swift compiler's test inputs (`test/Parse`, `decl`,
+`expr`, `Macros`, `stmt`, `Generics`, `Sema`). The first error of a file is
+most often a `#if` line inside a declaration (swift-crypto), a call whose only
+argument is `()` (`send(())`), an attribute with arguments, an editor
+placeholder (`<#T#>`), and in the compiler's inputs the deliberately broken
+texts, macro expansion names and embedded JSON. Most of the newest syntax
+parses on this grammar; a `sending` result and `borrowing x = y` do not.
+
+**Parity, real code** (`kernel-parity.mjs --lang swift`, then the
+emission-order check over the same files): Alamofire 102 files (6 read from a
+tree with an error), IceCubesApp 431 (2), GRDB.swift 481 (11, 4 deferred),
+swift-crypto 264 (24, 11 deferred), swift-composable-architecture 798 (36, 14
+deferred), swift-protobuf 502 (4), the compiler's test inputs 1,838 (499, 25
+deferred); every deferral a file with a parse error and a character outside
+ASCII. 0 differences and 0 kernel failures.
+
+**Parity, damaged and scrambled code** (six of the corpora, 3,914 files):
+`--damage 3` with seeds 101 and 202, 23,484 damaged texts, 10,489 read from a
+tree with an error, 2,772 deferred by policy; `--scramble 15` with seeds 303
+and 404, 117,420 scrambled texts, 61,791 read from a tree with an error,
+55,266 deferred by policy; 0 differences, 0 kernel failures, 0 timeouts.
+Random-token and hand-built texts (a Swift profile: declarations, names cut
+short, `#if`, attributes and property wrappers, `#selector`, compositions the
+pre-parse joins, and characters outside ASCII at every position class),
+68,960 over two seeds, 68,046 with an error: every tree read through the
+policy equal to the wasm tree, 0 differences, 0 failures, 0 deferrals outside
+the policy. The same texts on the previous build put on `Ascii` for one
+thread: 14,448 differences, every one a row of the table above (the parse
+warning 14,314, the nameless nested function 71, the `#selector` callee 63).
+The crash check (the Swift walker fed cut and damaged Swift, Python, Kotlin,
+Java and JavaScript files through `extractFile`): 9,738 cases, 0 crashes, 0
+errors that were neither `defer:` nor `timeout:`.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build, both
+parsers, on one repository per kernel language, four CFML repositories and
+the test fixtures: 31 of 31 graphs identical each way; with the kernel, six
+of the Swift projects above (all but the compiler's test inputs, whose index
+the previous build did not finish: its resolution ran past seven minutes and
+was stopped): 6 of 6 identical. The every-language sweep over one repository
+per language: the same counts, deferrals and differences per language as the
+previous build but Swift's (48 texts read from a tree with an error and 10
+deferred, where the previous build deferred all 58).
+
+**Speed** (interleaved medians of seven rounds, whole-folder extraction on
+the engine's path; load average 2 to 27 from other tasks):
+
+- Files with errors, this build's kernel arm, the reference arm, and the
+  previous build's kernel arm (which deferred every Swift file with an
+  error): the compiler's test inputs (524 of 1,838 files with an error) 1,260
+  / 1,555 / 1,695 ms; swift-composable-architecture (50 of 798) 573 / 784 /
+  609 ms; IceCubesApp (2 of 431) 247 / 444 / 262 ms.
+- Clean path against the previous build (`swift` now asks every text
+  whether it is all ASCII before the parse; no shared code changed), the
+  clean files of three projects: Alamofire 234.9 → 235.5 ms, GRDB.swift
+  1,216.4 → 1,225.2 ms, swift-protobuf 2,642.5 → 2,659.9 ms (0.3 to 0.7%
+  slower on all three).
+- Large files (best of five, the kernel's arm against the reference's; three
+  shapes, each clean and broken; all ASCII): one class of many methods, a
+  file constant read by each, broken by local errors (every method a value
+  scope whose next sibling is asked of tree-sitter), 126 / 501 / 1,614 ms at
+  0.3 / 1.2 / 3.9 MB against 206 / 746 / 2,407 ms; many `#if` blocks, each
+  around one member, 136 / 538 / 1,732 against 212 / 843 / 2,701 ms; one
+  `switch` of many cases that ends in an error at the end of the file (parsed
+  twice), 112 / 429 / 1,408 against 160 / 537 / 1,847 ms. Linear in the size
+  (3.85 to 3.98 times the time for 4 times the size, 3.22 to 3.28 for 3.25).
+  The clean twins take 81 / 322 / 1,039, 90 / 357 / 1,170 and 70 / 265 / 853
+  ms (the previous build: 81 / 323 / 1,037, 90 / 355 / 1,163, 67 / 259 / 847):
+  a broken file costs its second, UTF-16 parse, and the error at the end of
+  the `switch` makes it 1.6 times its clean twin's time, still faster than
+  the reference.
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): the walker in full against `languages/swift.ts` and every
+path of the shared extractor a Swift node reaches (the call wrappers and the
+member branch of `extractCall`, an extension's name, the visibility, static
+and async tests, the return type's loop, the dedicated property branch, the
+body walker's nested-function test, the enum entries, the function-value
+capture and the value-reference flush), and each field and node kind the
+walker asks for against the grammar. The review raised one finding, fixed
+before this commit: the walker found a value-reference scope's next sibling
+with its own copy of tree-sitter's lookup. It now asks tree-sitter, and only
+for a tree with an error. That a clean tree never needs the question was then
+counted with the reference's parser on repositories the author did not use:
+39,617 declarations of the kinds a scope can be, in 1,630 clean files, none
+followed by a `function_body` or a `block`. Asked once per scope the lookup is
+linear: 117 / 452 / 1,880 ms for one broken file of 5,000 / 20,000 / 80,000
+members.
+
+The reviewer's own build and repositories the runs above did not use (vapor,
+swift-nio, Kingfisher, SnapKit, swift-argument-parser, RxSwift: 1,819 files),
+macOS: random-token and hand-built texts (768 of them written from the
+reference's side before the change was reported) 111,728 over two seeds, every
+tree equal to the wasm tree where read; `--damage 3`, two seeds, 14,430 texts,
+3,004 from a tree with an error; `--scramble 8`, two seeds, 23,120 compares,
+18,426 on a tree with an error; 0 differences in all three. Whole-project
+graphs against the previous build, one repository per language and the six
+above: 32 of 32 identical. Speed (medians of seven rounds, three arms in turn;
+the previous kernel build / this one / the reference): vapor 324 / 319 / 464
+ms, RxSwift 1,088 / 1,089 / 1,603 ms, Kingfisher 354 / 296 / 498 ms, swift-nio
+2,067 / 1,661 / 2,203 ms, the Swift compiler's `test/Parse` 294 / 227 / 262
+ms. Broken files of 0.31 / 1.26 / 4.09 MB, linear in three shapes: members of
+one class 132 / 500 / 1,603 ms against the reference's 194 / 736 / 2,382,
+`#if` blocks 142 / 540 / 1,739 against 209 / 831 / 2,650, one `switch` with
+its error at the end 112 / 425 / 1,391 against 159 / 536 / 1,741.
+
+The change was then put on the stack by the reviewer: main gained three
+languages after the commit was written, so the shared test file, the
+changelog, the document and the policy table were merged keeping every
+language, this change's section of the test file under the next letter; the
+walker, its fixtures and its parity test are the reviewed commit's, byte for
+byte. This change was checked as the first of three changes stacked on main in
+the order they land (Swift, Kotlin, Scala): each layer on its own tree, and
+the whole on the head of the stack. On this change's own tree, macOS: the
+build and the kernel build are clean; `cargo test --release` 99 passed; the
+kernel suites 32 files, 1,109 tests passed. On the head of the stack, macOS:
+the regression gate (`npm run gate`) PASS (174 projects, 171 growth cases,
+`expected.json` unchanged); the full suite 1,031 files passed and 2 skipped,
+14,046 tests passed, 0 failed. Swift against the reference there, full objects
+in emission order: 35,857 random-token and hand-built texts (the reviewer's
+768 among them), every tree equal to the wasm tree where read, 0 differences.
+`kernel-parity.mjs --damage 1 --scramble 4` over Kingfisher, SnapKit,
+swift-argument-parser and vapor: 4,038 texts, 2,741 compared (1,297 deferred:
+a text with an error and a character outside ASCII), 1,660 of them on a tree
+with an error, 0 differences; the same sweep over one repository of each
+language landed before (22 ids in 21 sweeps), 0 differences. Speed on macOS,
+whole folders on the engine's path, the default route against the reference
+(medians of seven interleaved rounds, node counts equal): Kingfisher 490 → 294
+ms, vapor 456 → 312 ms, RxSwift 1,593 → 1,088 ms, swift-nio 2,204 → 1,664 ms
+(1.32 to 1.67 times the reference's speed).
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,194 tests passed; the error-tree test file and the languages' own test files
+40 files, 915 tests passed. Swift against the reference in emission order:
+Kingfisher, SnapKit, swift-argument-parser and vapor with damage, 2,668 texts,
+698 from a tree with an error, 0 differences; 35,857 random-token and
+hand-built texts, 1 difference and 1 tree that is not the wasm tree.
+`kernel-parity.mjs --damage 1 --scramble 4` with one seed gives macOS's counts
+line for line on SnapKit and on one repository of each language landed before
+(22 ids in 21 sweeps); on Kingfisher, swift-argument-parser and vapor Windows
+reads 1, 1 and 2 texts that macOS defers, one of them (a damaged file of
+Kingfisher) with a difference. Each of those texts, and the random one that
+differs, holds a character outside ASCII that the native parser reads
+differently on the two platforms. Measured: on Windows it takes U+0085, U+2028
+and U+3000 for spaces, as the wasm parser does, and U+00A0, U+1680, U+2007 and
+U+202F as well, which the wasm parser does not; on macOS it takes none of
+them. So on Windows such a text's native tree is clean and it is read, where
+on macOS the native tree has an error and it defers. Where the wasm parser
+does not take the character for a space its tree has an error and the result
+differs from the reference: the damaged file of Kingfisher (a U+00A0) and the
+random text (a U+1680), on the previous build on Windows as well. It is the
+known class in which the two parsers disagree on a text outside ASCII, not a
+read of a tree with an error. The tree that is not the wasm tree is an
+all-ASCII random text with a NUL character right after `#endif`: there the
+grammar's scanner reads one byte past the end of its own table, the native
+parser on Windows takes the NUL into the directive's token, and the tree
+differs from the wasm tree on the previous build as on this one; the
+extraction of that text is the reference's. The grammar is the same before and
+after this change. Speed there, the default route against the reference
+(medians of three passes, arms in turn, twice): Kingfisher 605 → 350 ms, vapor
+562 → 387 ms (1.46 to 1.73 times). The full suite: 1,028 files passed and 5
+skipped, 13,947 tests passed, 0 failed. *Fixed since* (the NUL after
+`#endif`): the scanner matched `#if`, `#elseif`, `#else` and `#endif` against
+string literals and kept a word that had matched up to its terminator as a
+candidate when the next character was a NUL (or the end of the file), so it
+went on matching the bytes after the literal against the text: on Windows the
+native token went on over the NUL, and on macOS the two engines' tokens
+differed after `#elseif` or `#if` and a NUL. A directive word now ends at its terminator, in the vendored
+scanner and in the wasm alike: upstream's commit `0c5444e4`, in no release
+yet, carried in the patch (`docs/grammars/tree-sitter-swift.md`).
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,194 tests passed; the error-tree and function-pointer test files 679 tests
+passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on Kingfisher, SnapKit, swift-argument-parser and
+vapor, and on one repository of each language landed before (22 ids in 21
+sweeps); 45 sweeps in all (12 more repositories of the languages landed
+before), 0 differences. The full suite: 1,031 files passed and 2 skipped,
+14,036 tests passed, 0 failed. Speed was not measured on Linux.
+
+## Kotlin (policy `Ascii`)
+
+tree-sitter-kotlin's scanner asks the platform about characters, so its UTF-16
+tree is the reference's only for an all-ASCII text: `kotlin` is on `Ascii`, as
+C++, Rust and the TypeScript family are. A Kotlin file with a parse error and a
+character outside ASCII still defers, with the ordinary `defer:` message; every
+other Kotlin file is read natively. The text the kernel receives is already
+pre-parsed (`preParseKotlin`: the `fun` of a `fun interface` at a line's start
+blanked, a function type's receiver qualifier blanked, a split primary
+constructor's keyword blanked, a `when` guard's `if`, `..<` and `?.()`
+rewritten, each keeping every offset), and nothing of Kotlin reads the source as
+written (no `readAsWritten`, `signatureAsWritten` or `reExportAsWritten`), so
+every text the walker reads is the one the reference reads. `languages/kotlin.ts`
+keeps no state between files or calls.
+
+Kotlin is the first language whose own hook reads `ERROR` nodes on purpose. The
+reference's `visitNode` recovers a `fun interface` the grammar misread: an
+`ERROR` or a `function_declaration` holding an anonymous `fun` and a type whose
+first `type_identifier` reads `interface` (as a child, or as a child of an
+`ERROR` child) is an `interface`, named by the first `simple_identifier` of an
+`ERROR` child or else its own, and a `lambda_literal` right after such an
+`ERROR` is its body, walked by it. The port had left that branch out, since a
+deferring file never reached it; it is ported. The grammar the engine uses now
+reads `fun interface` itself, so what reaches the branch is a function whose
+return type is the word `interface`, which the grammar takes as a type name
+there: `fun f(): interface { g() }` is an interface named `f` in the
+reference, on a clean tree too (and the walker made a function of it, a
+difference on clean trees before this change). `resolveBody`'s `ERROR` body
+(an `ERROR` whose first child is `{`, taken before a `class_body`) was ported
+already. The rest was the walker (`kotlin.rs`) read against
+`languages/kotlin.ts` and every path of `tree-sitter.ts`, `function-ref.ts` and
+`tree-sitter-helpers.ts` a Kotlin node reaches, function by function.
+
+**Phantom errors.** A tree may have the error flag and show no `ERROR` and no
+MISSING node to a cursor: the MISSING node is a hidden one. An assignment
+without its right-hand side (`x = }`), a class or an enum class without a name
+(`enum class { A }`), a property without a name (`val = 1`), an `if` or a
+`while` with an empty condition, a contract block (`fun f() contract [...]`),
+a receiver type written as type arguments only (`fun <T><T>.f()`), a nested
+extension without a name (`fun A?.() { … }` in a body) each leave one: a
+zero-width name or type node whose own error flag is set, which is how the
+hidden MISSING token shows. The kernel deferred such a file on the flag; the reference
+reads the tree as it stands, and only its parse warning reads the flag. Under
+`Ascii` the kernel reads it too. On every corpus below the native UTF-16
+tree's flag equals the UTF-8 tree's and the wasm tree's, file for file.
+
+| Shape | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse | warns `parse produced no symbols (tree has errors)`; the package's `namespace` node and an import are symbols | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| an `ERROR` or a `function_declaration` holding `fun` and a type named `interface` (`fun f(): interface { g( }`; *clean* without the error) | an `interface` named by the `ERROR` child's `simple_identifier`, else its own; the `lambda_literal` after such an `ERROR` is its body | `kotlinExtractor.visitNode` (`isFunInterfaceNode`) | a function, or the node walked as any | the hook's branch ported; a `lambda_literal` is asked for its previous sibling only in a tree with an error (a clean tree has no `ERROR`) |
+| an extension whose receiver type's first `type_identifier` is a zero-width node (`fun <T><T>.foo()`) | `getReceiverType` gives `''`, which `if (getReceiverType(…))` and `if (receiverType)` read as no receiver | `extractFunction`, `extractMethod` | `Some("")`: a method qualified `::f` | an empty receiver text is no receiver |
+| a `function_declaration` in a body whose name is an empty text (`fun A?.() { g() }`) | `nestedName && nestedName !== '<anonymous>'` is false: walked as code of the enclosing scope (the hooks after the test are JavaScript's) | `visitFunctionBody` | extracted it: no node, and the body not walked | an empty name is no name |
+| a value scope whose next named sibling is a `function_body` | the value-reference flush takes the sibling in, walked first | `flushValueRefs` | the scope node alone | the sibling, asked of tree-sitter only in a tree with an error (`function_body` is only a function's, an accessor's or an anonymous function's child in a clean tree, and the grammar has no `block`) |
+| an import whose glued comment ends in a NEXT LINE or a BOM (*clean*); a package, a return type, a decorator's name, an assignment's right-hand side at their edges | JavaScript's `trim()` | `extractImport`, `extractPackage`, `getReturnType`, `extractDecoratorsFor`, `captureFnRefCandidates` | Rust's `trim` | `js_trim` |
+| an enum entry with no named child | the entry's own text names an `enum_member` | `extractEnumMembers` | nothing | the fallback (an `enum_entry` holds its `simple_identifier`, a MISSING one too: not reachable) |
+| a `this::` navigation whose `::` suffix has no named child | `if (id) return …`: the loop goes on to the next suffix | `normalizeSpecial` | returned | the loop goes on (one suffix per navigation: not reachable) |
+| a property whose name is an empty text | the hook declines; `extractField` / `extractVariable` look for an `identifier` child and find none | `dispatchNode` | the fn-ref scan only | none: no production of `property_declaration` holds an `identifier` (said at the site) |
+| a literal receiver | `LITERAL_RECEIVER_TYPES`, `nil_literal` included | `extractCall` | without `nil_literal` | added (not a Kotlin kind) |
+| an `ERROR` child of the file, a class body, a body, a lambda | recursed into like any node | `dispatchNode`, `visitFunctionBody` | the same | none |
+| a declaration, a member, an import named by a zero-width MISSING node | `createNode` returns null for an empty name; a class's body is not walked | `createNode` | the same | none |
+| a text each pre-parse rewrite changed, with an error left in it | the tree of the pre-parsed text | `preParseKotlin` | the same text (the route point pre-parses) | none |
+| a Kotlin text with an error and a character outside ASCII | — | — | defers (`Ascii`) | none |
+
+Read against the reference with no change needed: the dispatch ladder and the
+body walker branch by branch, `extractName` (the `nameField` is a node kind
+used as a field name, which never resolves: the first identifier-like child
+names a node), `createNode` (the end line through `resolveBody`, the
+`expect` / `actual` modifiers as decorators, the value-reference bookkeeping),
+`extractFunction` / `extractMethod` (receivers, the owner fallback of an
+extension), `extractClass` with `kotlinClassHeaderCode`, `extractInterface`,
+`extractEnum` with the entries' bodies, `extractTypeAlias`, the property hook
+(`kotlinPropertyKind`, `kotlinPropertyInitializers`, the own-line accessors and
+their owner), `extractCall` (the navigation branch, the call-result
+re-encoding with JavaScript's `\s`, the receiver chain), the infix call, the
+static member reads, `extractKotlinObjectLiteral`, `extractDecoratorsFor`, the
+inheritance of a `delegation_specifier`, the type annotations (no field the
+generic path asks for exists in this grammar, so none), the function-value
+capture and its flush, the value reads and their shadow prune. No hash
+container's order reaches the output, and no path asks the runtime's Unicode
+tables. Every parent and sibling the walker reads it asks of tree-sitter, as
+the reference does (both are tree-sitter 0.25.10). The Kotlin Multiplatform
+`expect` / `actual` pairing is made in resolution
+(`callback-synthesizer.ts`), from the decorators extraction writes.
+
+Which rows a text reaches: the changes were set back together in a build of
+their own (the policy left on `Ascii`) and the test file's texts and the
+hand-built and random texts below run against it. The parse warning, the
+hook's `fun interface` branch (on trees with an error and on clean ones), the
+empty receiver, the empty nested name and JavaScript's `trim()` at an import
+each change the result there: 16 of the test file's Kotlin cases fail on that
+build. The empty receiver and the empty nested name were found by a search of
+the trees alone (36,200 texts built around each row and from random tokens):
+68 and 74 texts reach them; the first 40 of each are equal to the reference on
+this build, and 35 and 40 of those differ on the set-back one. The value scope's next sibling was reached by
+no text: of 316,200 such texts none puts a `function_body` beside a
+declaration (a `function_body` is reduced only as the last part of a function,
+an accessor or an anonymous function, so it would lie beside a complete
+declaration only where error recovery left that production unreduced in the
+same `ERROR` as the declaration before it). The enum fallback, the `this::`
+loop and the property fallback are not reachable in this grammar, as their
+rows say.
+
+Shapes left deferring: a Kotlin file with a parse error and a character outside
+ASCII (policy): 6 of the 1,192 files with an error on the corpora below, none
+of them beginning with a byte order mark.
+
+Reference bugs met and kept: none new. The interface the hook makes of a
+function typed `interface` is the reference's reading, kept.
+
+### Results for Kotlin
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Where the errors are.** On the grammar in use (fwcd d6af96d) real Kotlin
+parses clean: okio (327 files), kotlinx.coroutines (1,082), ktor (2,645),
+nowinandroid (350), mihon (966) and wire (614) have no file whose tree has an
+error, so the 4.7 to 8.5% of files the routing note once recorded as deferring
+(on grammar 0.3.8) is now 0. The files with errors are the compiler's own test
+data: its PSI tests, 327 of 843 (29 of them phantoms), and its diagnostics
+tests with the standard library, 865 of 1,316 (10 phantoms). Of those 1,192
+files 1,186 are all ASCII and now read natively; 6 defer by policy, none with
+a byte order mark. On every file the native UTF-8 tree's error flag equals the
+native UTF-16 tree's and the wasm tree's. 21 of them are texts a pre-parse
+rewrite changed and whose tree still has an error.
+
+**Parity, real code** (`kernel-parity.mjs --lang kotlin`, then the
+emission-order check over the same files): the six repositories above, 5,984
+files, all on a clean tree; the PSI tests 516 on a clean tree, 321 on a tree
+with an error, 6 deferred; the diagnostics tests 451 and 865, 0 deferred. 0
+differences, 0 kernel failures, the same in emission order.
+
+**Parity, damaged and scrambled code** (the eight corpora, 8,143 files):
+`--damage 3` with seeds 505 and 707, 48,858 damaged texts (65,144 compares
+with the files as written), 21,542 compares read from a tree with an error,
+4,934 deferred by policy; `--scramble 7` with seeds 606 and 808, 114,002 texts
+(130,288 compares), 61,573 read from a tree with an error, 53,267 deferred by
+policy; 0 kernel failures, 0 timeouts, and 0 differences but one, the known
+scanner class: a scrambled text outside ASCII whose native trees are clean and
+whose wasm tree has an error (the reference warns, the kernel does not, on the
+previous build alike). Random-token and hand-built texts (the shapes of the
+table, `fun interface` in every position, missing receivers and names, the
+characters JavaScript and Rust disagree on), 65,651 over two seeds, 64,011
+with an error: every tree read through the policy equal to the wasm tree, 0
+differences, 0 failures, 0 deferrals outside the policy. The crash check (the
+Kotlin walker fed cut and damaged Kotlin, Java, Swift and TypeScript files
+through `extractFile`): 13,122 cases, 0 crashes, 0 errors that were neither
+`defer:` nor `timeout:`.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build, both
+parsers, on one repository per kernel language, four CFML repositories and the
+test fixtures: 31 of 31 graphs identical each way; the seven Kotlin corpora
+other than okio: 7 of 7 identical each way. The every-language sweep over one
+repository per language: the same counts, deferrals and differences per
+language as the previous build but Kotlin's (deferred 140 → 39 damaged okio
+texts, 101 read from a tree with an error, 0 differences).
+
+**Speed** (interleaved medians of seven rounds, whole-folder extraction on
+the engine's path; load average 2 to 8 from other tasks):
+
+- Error files, this build's kernel arm, the reference arm, and the previous
+  build's kernel arm (which deferred every file with an error): the
+  diagnostics tests (865 of 1,316 files with an error) 533 / 652 / 831 ms;
+  the PSI tests (327 of 843) 158 / 215 / 223 ms.
+- Clean repositories, the same three arms: okio 252 / 537 / 252 ms,
+  kotlinx.coroutines 527 / 1,053 / 527 ms, ktor 1,498 / 2,997 / 1,495 ms,
+  mihon 558 / 1,119 / 559 ms.
+- Clean path against the previous build, the kernel's own time (the minimum
+  of nine passes in one process, seven rounds, the builds alternating, the
+  median of the minima): okio 250.8 → 250.5 ms, kotlinx.coroutines 524.0 →
+  524.0 ms, ktor 1,489.9 → 1,488.4 ms, mihon 557.1 → 555.8 ms; four clean
+  files of 3.9 MB (five passes) 0.1 to 0.6% faster. The hook's `fun
+  interface` test is asked of every function, clean trees included. A first
+  version of this change cost 0.3 to 1.0% here, and the same build with the
+  policy set back to `Defer` for the run cost as much, so it was the walker's
+  and not the second parse's: it searched each file for the word `interface`
+  with `str::match_indices`, which reads a byte at a time on this target, and
+  read each node's kind four times in the hook. The search is the regex
+  crate's vectorized literal search now and the kind is read once, and the
+  cost is gone.
+- Large files (the kernel's best of seven against the reference's best of
+  three; four shapes, all ASCII, each clean and broken): many members of one
+  class, each method broken, 97 / 391 / 1,256 ms at 0.3 / 1.2 / 3.9 MB
+  against 149 / 570 / 1,828 ms; many top-level functions each with a small
+  error, 162 / 639 / 2,067 against 221 / 872 / 2,814 ms; many properties
+  with errors, 147 / 586 / 1,889 against 240 / 947 / 3,195 ms; one deeply
+  nested expression whose error is at the end of the file, 130 / 521 / 1,675
+  against 383 / 1,590 / 5,395 ms. Linear in the size (3.95 to 4.04 times the
+  time for 4 times the size, 3.22 to 3.24 for 3.25), as the reference's. The
+  clean twins take 817, 1,026, 1,256 and 1,210 ms at 3.9 MB: a broken file
+  costs its second, UTF-16 parse, and the one whose error is at its end is
+  parsed twice in full (1.38 times its clean twin, 3.2 times faster than the
+  reference).
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): the walker in full against `languages/kotlin.ts` and every
+path of the shared extractor a Kotlin node reaches: the property hook in the
+reference's order (a property with no name node, with an empty name, a local
+one), `isFunInterfaceNode` and the lambda after an `ERROR` (the list of where
+`interface` is written is exact: a type that reads `interface` lies inside its
+node's text), the receiver type and each caller's test of it, the body walker,
+the one member kind of `extractCall`, the object literal, the function-value
+capture (`this::x`, callable references) and the value-reference flush. The
+review raised no finding. Asking tree-sitter for a scope's next sibling only
+in a tree with an error was counted exact with the reference's parser on
+repositories the author did not use (86,047 function and property declarations
+in 4,207 clean files, none followed by a `function_body` or a `block`) and
+timed linear (113 / 454 / 1,892 ms for one broken file of 5,000 / 20,000 /
+80,000 members).
+
+The reviewer's own build and repositories the runs above did not use (okhttp,
+moshi, Exposed, leakcanary, koin, detekt: 4,210 files), macOS: random-token
+and hand-built texts (696 of them written from the reference's side before the
+change was reported) 111,945 over two seeds, every tree equal to the wasm tree
+where read; `--damage 3`, two seeds, 33,387 texts, 8,454 from a tree with an
+error; `--scramble 8`, two seeds, 44,241 compares, 34,867 on a tree with an
+error; 0 differences in all three. Whole-project graphs against the previous
+build, one repository per language and the six above: 32 of 32 identical.
+Speed (medians of seven rounds, three arms in turn; the previous kernel build
+/ this one / the reference): okhttp 666 / 670 / 1,403 ms, leakcanary 563 / 561
+/ 1,205 ms, koin 198 / 197 / 432 ms, moshi 89.8 / 90.4 / 193.7 ms, the Kotlin
+compiler's test data 1,056 / 698 / 893 ms. Broken files of 0.3 / 1.2 / 3.9 MB,
+linear in four shapes: top-level functions 163 / 637 / 2,051 ms against the
+reference's 218 / 867 / 2,787, members of one class 98 / 389 / 1,252 against
+145 / 578 / 1,863, properties 153 / 587 / 1,885 against 242 / 944 / 3,183, one
+nested expression with its error at the end 135 / 522 / 1,683 against 380 /
+1,524 / 5,349.
+
+The change was then put on the stack by the reviewer: main gained three
+languages after the commit was written, so the shared test file, the
+changelog, the document, the plan's rows and the policy table were merged
+keeping every language, this change's section of the test file under the next
+letter; the walker, its fixtures and its parity test are the reviewed
+commit's, byte for byte. This change was checked as the second of three
+changes stacked on main in the order they land (Swift, Kotlin, Scala): each
+layer on its own tree, and the whole on the head of the stack. On this
+change's own tree, macOS: the build and the kernel build are clean; `cargo
+test --release` 99 passed; the kernel suites 32 files, 1,162 tests passed. On
+the head of the stack, macOS: the regression gate (`npm run gate`) PASS (174
+projects, 171 growth cases, `expected.json` unchanged); the full suite 1,031
+files passed and 2 skipped, 14,046 tests passed, 0 failed. Kotlin against the
+reference there, full objects in emission order: 35,952 random-token and
+hand-built texts (the reviewer's 696 among them), every tree equal to the wasm
+tree where read, 0 differences. `kernel-parity.mjs --damage 1 --scramble 4`
+over Exposed, koin, moshi and okhttp: 13,878 texts, 9,408 compared (4,470
+deferred: a text with an error and a character outside ASCII), 5,576 of them
+on a tree with an error, 0 differences; the same sweep over one repository of
+each language landed before (22 ids in 21 sweeps), 0 differences. Speed on
+macOS, whole folders on the engine's path, the default route against the
+reference (medians of seven interleaved rounds, node counts equal): okhttp
+1,402 → 670 ms, koin 432 → 198 ms, leakcanary 1,206 → 562 ms, detekt
+1,165 → 558 ms (2.09 to 2.18 times the reference's speed).
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,194 tests passed; the error-tree test file and the languages' own test files
+40 files, 915 tests passed. Kotlin against the reference in emission order:
+Exposed, koin, moshi and okhttp with damage, 9,182 texts, 2,377 from a tree
+with an error, 0 differences; 35,952 random-token and hand-built texts, 2
+differences. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on koin, moshi and on one repository of each
+language landed before (22 ids in 21 sweeps); on Exposed and okhttp Windows
+reads 1 text each that macOS defers, with no difference. The two texts that
+differ hold characters outside ASCII (a no-break space and U+1680 among them):
+their native tree is clean on Windows where the wasm tree has an error, and
+they differ the same way on the previous build there. It is the known class in
+which the two parsers disagree on a text outside ASCII, not a read of a tree
+with an error. Speed there, the default route against the reference (medians
+of three passes, arms in turn, twice): okhttp 1,791 → 790 ms, koin 566 → 241
+ms (2.27 to 2.35 times). The full suite: 1,028 files passed and 5 skipped,
+13,947 tests passed, 0 failed.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,194 tests passed; the error-tree and function-pointer test files 679 tests
+passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on Exposed, koin, moshi and okhttp, and on one
+repository of each language landed before (22 ids in 21 sweeps); 45 sweeps in
+all (12 more repositories of the languages landed before), 0 differences. The
+full suite: 1,031 files passed and 2 skipped, 14,036 tests passed, 0 failed.
+Speed was not measured on Linux.
+
+## Scala (policy `Ascii`)
+
+tree-sitter-scala's scanner asks the platform about characters, so its UTF-16
+tree is the reference's only for an all-ASCII text: `scala` is on `Ascii`, as
+C++, Rust and the TypeScript family are. A Scala file with a parse error and a
+character outside ASCII still defers, with the ordinary `defer:` message;
+every other Scala file is read natively. Scala has no branch of its own that
+tests `hasError`: the work was the walker (`scala.rs`) read against
+`languages/scala.ts` and every path of `tree-sitter.ts`, `function-ref.ts` and
+`tree-sitter-helpers.ts` a Scala node reaches, function by function. Two of
+the differences it found were on clean trees, there before the walker read
+trees with errors (marked *clean* below). Every one a text reaches is pinned
+in `kernel-error-tree-parity.test.ts`.
+
+**Phantoms.** A Scala tree may say `hasError` and hold no `ERROR` node and no
+MISSING node a walk meets: the missing token is a hidden one of the external
+scanner (the outdent that ends an indented region, the end of a single-line
+string), which no cursor and no list of children shows. The kernel used to
+defer such a tree on the flag. The reference reads it as it stands, and only
+its parse warning reads the flag; so does the walker now. They are rare on
+this grammar: 2 of the 653 files with an error on the
+corpora below, both in the Scala 3 compiler's tests (`tests/pos/i25513.scala`,
+a match type in parentheses; `tests/untried/neg/t8266-invalid-interp.scala`,
+`f"a\"`). (The 10 to 18% share of files with an error, most of them phantoms,
+that the routing comment records for Scala 3 code was measured on an older
+grammar revision.) On every file the UTF-16 tree says `hasError` exactly when
+the UTF-8 tree does, and equals the wasm tree.
+
+| Shape | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse (`$$$ ( ( (`) | warns `parse produced no symbols (tree has errors)`; every node but the file is a symbol, an import too | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| a `val` / `var` whose pattern names nothing: an `identifier` holding a zero-width MISSING keyword (`val , ] = f(x)`) | `getValVarName` gives `''`, `if (!name) return false`: the hook declines and the ladder walks the node as any, its initializer's calls the enclosing scope's | the `visitNode` hook | took the node, made none and walked nothing | an empty name declines (`val = x` recovers as a MISSING `_` wildcard, which names nothing on both) |
+| a supertype, or the type of a `new`, that is a zero-width MISSING node (`class A extends` at the end of a file, `object O { def f = new }`) | `if (name)`: no `extends` / `instantiates` reference | `extractInheritance` (Scala branch), `extractInstantiation` | a reference named `''` | no reference for an empty name |
+| a return type with a letter outside ASCII (`def f(): Café`, *clean*) | `/^[A-Za-z_]\w*$/`: JavaScript's `\w` is ASCII, no return type | `getReturnType` (scala.ts) | the `regex` crate's Unicode `\w`: `Café` | `[A-Za-z0-9_]` |
+| U+FEFF or U+0085 in a companion chain's inner callee (`Foo/*﻿*/.create().bar()`, *clean*, in a comment) | `.replace(/\s+/g, '')`: JavaScript's `\s`, U+FEFF yes, U+0085 no | `extractCall` (#750 re-encode), `getReturnType` | `char::is_whitespace`, the reverse for both | `is_js_space` |
+| the same characters at the edge of an import's statement, a return type, an annotation's name, an assignment's right side | JavaScript's `trim()` | `extractImport`, `getReturnType`, `extractDecoratorsFor`, `captureFnRefCandidates` | Rust's `trim` | `js_trim` (no text reaches it today: a node's text starts and ends on a token) |
+| an import with an error in it (`import a.{b, c(d)}`, `import`) | `extractImport`, then the children walked (`skipChildren` stays false) | `dispatchNode` | skipped the children | the children walked (no text found in 400,000 texts built to look for one puts a call, a `new`, a definition or an argument in an import) |
+| a `def` in a class with no name at all | `extractMethod` has no `<anonymous>` test: a method named `<anonymous>`; `extractFunction` walks the body | `extractMethod`, `extractFunction` | walked the body in both | the reference's two paths (the grammar requires `name`, so a MISSING node keeps it present, and an empty name makes no node on either: kept as the reference's text) |
+| a type alias's `value` field; `nil_literal` among literal receivers; `union` / `enum_member` on the stack | `extractTypeRefsFromSubtree` of the `value`; the shared lists | `extractTypeAlias`, `extractCall`, `isInsideClassLikeNode` | none of the three | the reference's text (none reachable: Scala's alias field is `type`, the grammar has no `nil_literal`, a Scala walk never pushes those kinds) |
+| an `ERROR` child of the file, of a template body, of a block, of an indented block | recursed into like any node | `dispatchNode`, `visitFunctionBody` | the same | none |
+| a definition named by a zero-width MISSING identifier (`case class (a: Int)`, `def = (x: Int) = g(x)` in a class) | `createNode` returns null for an empty name, and nothing below it is walked | `createNode` | the same | none |
+| braceless code whose indentation error recovery guessed at, tabs against spaces, CRLF | the reference's tree as it stands | — | read through the same tree | none |
+| a Scala text with an error and a character outside ASCII | — | — | defers (`Ascii`) | none |
+
+Read against the reference with no change needed: the val/var hook's
+enclosing-definition walk (tree-sitter's own `parent`, exact on any tree),
+its type references and initializer walk; `enum_case_definitions` and
+`extension_definition`; `extractClass` (a bodiless class walks its header),
+`extractEnum`, `extractTypeAlias`'s plain path; `scalaBaseTypeName`;
+`extractTypeAnnotations` (every curried parameter list, the first type
+parameter list); `extractStaticMemberRef`; `extractDecoratorsFor` (the
+leading mark is dropped once, as the reference's `replace(/^[:.]/, '')`
+does: the same names as before on every text); the body walker
+`visitFunctionBody`, where no hook runs; the function-value capture
+(`SCALA_SPEC`, its `postfix_expression` unwrap) and flush; the
+value-reference flush with its look at a scope's next sibling;
+`extractVisibility` and `isStatic` (a modifiers node's TEXT with `includes`,
+the same test in both); the signature (`sig || undefined`). `scala.ts` keeps
+no state between files or calls.
+
+Shapes left deferring: a Scala file with a parse error and a character
+outside ASCII (policy).
+
+Reference bugs met and kept: none new. A type alias references nothing (the
+shared code reads a `value` field, Scala's is `type`), as the walker's
+`extract_type_alias` says.
+
+### Results for Scala
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Where the errors are.** Mainstream Scala parses clean: os-lib (61 files),
+playframework (861) and scalachess (194, 1 with an error) are clean or close
+to it, and so is lila (1,569 files written without braces, 3 with an
+error). The files with errors are test inputs and generated code: the Scala
+3 compiler's repository 511 of 19,315 (its `tests/neg` and `tests/pos` hold
+the deliberate errors and the newest syntax), scala/scala 127 of 9,465, and
+ScalaPB's generated protobuf code 4 of 472. Of those 653 files 646 are all
+ASCII and now read natively (99%); 7 still defer by policy (the compiler's
+repository 4, scala/scala 3), and none of the 7 begins with a byte order
+mark.
+
+**Parity, real code** (`kernel-parity.mjs --lang scala`, then the
+emission-order check over the same files): os-lib 61 files (0 read from a
+tree with an error), scalachess 194 (1), playframework 861 (0), ScalaPB 472
+(4), lila 1,569 (3), the Scala 3 compiler 19,315 (511, 4 deferred),
+scala/scala 9,465 (127, 3 deferred); every deferral a file with a parse
+error and a character outside ASCII. 0 differences and 0 kernel failures,
+in sets and in emission order.
+
+**Parity, damaged and scrambled code** (os-lib, scalachess, playframework,
+ScalaPB, the compiler's `tests/neg` and scala/scala's `test/files/neg`,
+5,284 files): `--damage 3` with seeds 101 and 202, 31,704 damaged texts
+(42,272 compares with the files as written), 12,694 read from a tree with an
+error, 2,991 deferred by policy; `--scramble 10` with seeds 303 and 404,
+105,680 scrambled texts, 54,473 read from a tree with an error, 48,844
+deferred by policy; 0 differences, 0 kernel failures, 0 timeouts.
+Random-token and hand-built texts (the characters JavaScript and Rust
+disagree on, braced and braceless shapes, tabs, CRLF, empty names, broken
+imports, givens, extensions, match types, XML, interpolations), 43,229 over
+two seeds: every tree read through the policy equal to the wasm tree, 0
+differences, 0 failures, 0 deferrals outside the policy. The same texts of
+one seed on the previous build's walker with the policy forced to `Ascii`:
+7,230 differences (7,186 parse warnings, 17 references named `''`, 18 calls
+of an initializer whose `val` names nothing, 9 return types outside ASCII).
+The crash check (the Scala walker fed cut and damaged Scala, Kotlin and Java
+files through `extractFile`): 8,982 cases, 0 crashes, 0 errors that were
+neither `defer:` nor `timeout:`. One of its synthetic texts, 20,000 `[`
+then 20,000 `]`, is a tree with an error that the kernel now reads in two
+native parses of about 3.5 s each; the reference's wasm parse of it runs out
+of its 10 s budget, on the previous build as on this one, so the file's
+result is the reference's timeout there and the kernel's reading here.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build, both
+parsers, on one repository per kernel language, four CFML repositories and
+the test fixtures: 31 of 31 graphs identical each way; scalachess,
+playframework, ScalaPB and lila, both parsers: 4 of 4 identical (the Scala 3
+compiler's repository and scala/scala are not compared as graphs: a whole
+index of the compiler's repository does not finish resolution on the
+previous build either). The every-language sweep over one repository per
+language: the same counts, deferrals and differences per language as the
+previous build, but for Scala's own row (27 texts with an error: 27 deferred
+before, 20 read and 7 deferred by policy now, 0 differences).
+
+**Speed** (interleaved medians of seven rounds, whole-folder extraction on
+the engine's path; load average about 2):
+
+- Error files, this build's kernel arm, the reference arm, and the previous
+  build's kernel arm (which deferred every file with an error): the
+  compiler's `tests/neg` (2,112 files, 152 deferred before, 0 now) 252.8 /
+  447.2 / 277.1 ms; scala/scala's `test/files/neg` (1,584 files, 88
+  deferred before, 2 now) 219.3 / 389.1 / 236.7 ms.
+- Clean path against the previous build (`scala` now asks every text
+  whether it is all ASCII before the parse): os-lib 64.2 → 63.9 ms,
+  playframework 765.8 → 771.3 ms, lila 1,314.2 → 1,307.8 ms, scalachess
+  206.3 → 204.3 ms (no shared code changed; no sign common to all four).
+- Large files (best of five, one generated file a shape at 0.3, 1.2 and 3.9
+  MB, kernel against reference): many members of a class with braces, broken
+  locally, 146 / 189, 578 / 713, 1,872 / 2,325 ms; the same without braces
+  130 / 195, 517 / 750, 1,674 / 2,438 ms; one large `match` that ends in an
+  error 109 / 202, 437 / 791, 1,432 / 2,692 ms. Four times the size costs
+  four times the time on both arms. A broken file is parsed twice in full
+  (UTF-8, then UTF-16), wherever its error is: the clean twins of the same
+  files take 1,265, 1,094 and 1,049 ms at 3.9 MB, so a broken file costs the
+  kernel 1.4 to 1.5 times a clean one, still under the reference's time.
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): the walker in full against `languages/scala.ts` and every
+path of the shared extractor a Scala node reaches: the `val` / `var` hook (the
+name it reads, its signature, which tests the type node and not its text, its
+walk to the enclosing definition), the enum cases and extensions, the two
+paths of a `def` (a function's body is walked for `<anonymous>`, a method has
+no such test), `extractCall` with the companion-chain encoding and its
+JavaScript character classes, the `lastIndexOf` arithmetic of an annotation's
+name, inheritance and instantiation, the function-value capture and the
+value-reference flush. The review raised no finding. Scala's walker asks
+tree-sitter for a value-reference scope's next sibling on every tree, as it
+did before this change; that was timed linear (75 / 300 / 1,252 ms for one
+clean object of 5,000 / 20,000 / 80,000 members).
+
+The reviewer's own build and repositories the runs above did not use (cats,
+circe, fs2, scalafmt, scopt, upickle: 2,011 files), macOS: random-token and
+hand-built texts (572 of them written from the reference's side before the
+change was reported) 104,872 over two seeds, every tree equal to the wasm tree
+where read; `--damage 3`, two seeds, 16,000 texts, 3,291 from a tree with an
+error; `--scramble 8`, two seeds, 21,121 compares, 16,154 on a tree with an
+error; 0 differences in all three. Whole-project graphs against the previous
+build, one repository per language and the six above: 32 of 32 identical.
+Speed (medians of seven rounds, three arms in turn; the previous kernel build
+/ this one / the reference): cats 617 / 618 / 1,156 ms, fs2 385 / 387 / 726
+ms, scalafmt 384 / 367 / 631 ms, circe 173 / 173 / 337 ms, the Scala 3
+compiler's `tests/neg` 277 / 253 / 446 ms. Broken files of 0.3 / 1.2 / 3.9 MB,
+linear in three shapes: a class with braces 147 / 581 / 1,870 ms against the
+reference's 186 / 722 / 2,353, the same without braces 128 / 522 / 1,628
+against 200 / 762 / 2,324, one `match` that ends in an error 111 / 443 / 1,426
+against 199 / 801 / 2,719.
+
+The change was then put on the stack by the reviewer: main gained three
+languages after the commit was written, so the shared test file, the changelog
+and the document were merged keeping every language, this change's section of
+the test file under the next letter; the walker, its fixtures and its parity
+test are the reviewed commit's, byte for byte. This change was checked as the
+third of three changes stacked on main in the order they land (Swift, Kotlin,
+Scala): each layer on its own tree, and the whole on the head of the stack. On
+this change's own tree, macOS: the build and the kernel build are clean;
+`cargo test --release` 99 passed; the kernel suites 32 files, 1,197 tests
+passed. On the head of the stack, macOS: the regression gate (`npm run gate`)
+PASS (174 projects, 171 growth cases, `expected.json` unchanged); the full
+suite 1,031 files passed and 2 skipped, 14,046 tests passed, 0 failed. Scala
+against the reference there, full objects in emission order: 32,434
+random-token and hand-built texts (the reviewer's 572 among them), every tree
+equal to the wasm tree where read, 0 differences. `kernel-parity.mjs --damage
+1 --scramble 4` over circe, fs2, scopt and upickle: 5,202 texts, 3,548
+compared (1,654 deferred: a text with an error and a character outside ASCII),
+2,040 of them on a tree with an error, 0 differences; the same sweep over one
+repository of each language landed before (22 ids in 21 sweeps), 0
+differences. Speed on macOS, whole folders on the engine's path, the default
+route against the reference (medians of seven interleaved rounds, node counts
+equal): circe 337 → 174 ms, fs2 727 → 386 ms, cats 1,166 → 620 ms, scalafmt
+631 → 368 ms (1.71 to 1.94 times the reference's speed).
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,194 tests passed; the error-tree test file and the languages' own test files
+40 files, 915 tests passed. Scala against the reference in emission order:
+circe, fs2, scopt and upickle with damage, 3,456 texts, 698 from a tree with
+an error, and 32,434 random-token and hand-built texts; 0 differences.
+`kernel-parity.mjs --damage 1 --scramble 4` with one seed gives macOS's counts
+line for line on all four repositories and on one repository of each language
+landed before (22 ids in 21 sweeps). Speed there, the default route against
+the reference (medians of three passes, arms in turn, twice): circe 418 → 195
+ms, fs2 914 → 434 ms (2.11 to 2.14 times). The full suite: 1,028 files passed
+and 5 skipped, 13,947 tests passed, 0 failed.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,194 tests passed; the error-tree and function-pointer test files 679 tests
+passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on circe, fs2, scopt and upickle, and on one
+repository of each language landed before (22 ids in 21 sweeps); 45 sweeps in
+all (12 more repositories of the languages landed before), 0 differences. The
+full suite: 1,031 files passed and 2 skipped, 14,036 tests passed, 0 failed.
+Speed was not measured on Linux.
+
+## Dart (policy `Ascii`)
+
+tree-sitter-dart's scanner asks the platform about characters, so its UTF-16
+tree is the reference's only for an all-ASCII text: `dart` is on `Ascii`, as
+C++, Rust and the TypeScript family are. A Dart file with a parse error and a
+character outside ASCII still defers, with the ordinary `defer:` message;
+every other Dart file is read natively. Dart has no `preParse`, nothing of it
+reads the source as written (no `sourceAsWritten`, `signatureAsWritten` or
+`readAsWritten`), and `languages/dart.ts` keeps no state between files or
+calls (its module-level sets are constant; a typedef's type-parameter scope
+is built per call). Dart has no branch of its own that tests `hasError` or
+names `ERROR`: the work was the walker (`dart.rs`) read against
+`languages/dart.ts` and every path of `tree-sitter.ts`, `function-ref.ts` and
+`tree-sitter-helpers.ts` a Dart node reaches, function by function. One of
+the differences it found was on clean trees, there before the walker read
+trees with errors (marked *clean* below). Every one a text reaches is pinned
+in `kernel-error-tree-parity.test.ts`.
+
+| Shape | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse (`$$$ ( ( (`, `@Foo(` and then a function) | warns `parse produced no symbols (tree has errors)`; every node but the file is a symbol, an import too | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| a call whose callee is a zero-width MISSING identifier (`obj.value(v).();`, `super.(1);`) | `extractBareCall` gives `''`, and `if (calleeName && …)` makes no `calls` reference | `visitFunctionBody` | a `calls` reference named `''` | an empty callee is no call |
+| a `new` whose first named child is a line comment ending in a NEXT LINE or a BOM (`new // c` and U+0085, *clean*) | `className.trim()`: JavaScript's, U+0085 kept, U+FEFF dropped | `extractInstantiation` | Rust's `trim`, the reverse for both | `js_trim` |
+| the same characters at the edge of a signature, an import's statement, a return type, an annotation's name, a primary constructor's parameters, an assignment's right side | JavaScript's `trim()` | `getSignature`, `extractImport` (dart.ts), `extractDartReturnType`, `extractDecoratorsFor`, `extractDartNamedPrimaryCtor`, `captureFnRefCandidates` | Rust's `trim` | `js_trim` (no text reaches it today: each of these texts starts and ends on a token) |
+| a return type with a letter outside ASCII | `/^[A-Za-z_]\w*$/`: JavaScript's `\w` is ASCII | `extractDartReturnType` | the `regex` crate's Unicode `\w` | `[A-Za-z0-9_]` (the grammar's identifiers are ASCII: such a text has an error and defers by policy) |
+| a typedef, a mixin application or a named constructor whose name is a zero-width MISSING node (`typedef = int;`) | `resolveName` gives `''`, and `if (hookName)` falls through to the `name` field and the first identifier-like child | `extractNameRaw` | took the empty text | an empty answer of the hook falls through (reached by typedefs only, and there the fallback finds the same empty node: no output changes) |
+| a constructor whose enclosing type's name is an empty text | `dartCtorInfo`'s `if (!className)`: no constructor | `dartCtorInfo` | a constructor of the type `''` | an empty name is none (not reachable: a type named `''` makes no node, and its body is not walked) |
+| a callee called through type arguments after a zero-width MISSING type name | `dartTypeArgumentsReceiver` gives `''`, and `if (typeName)` goes on to the bare method name | `dartCallee`, `dartCalleeOfArgPart` | `.m` | an empty type is none (not reached) |
+| a function in a body whose name is an empty text or `<anonymous>` | `nestedName && nestedName !== '<anonymous>'` is false: walked as code of the enclosing scope (the binding paths after the test are JavaScript's) | `visitFunctionBody` | extracted it: no node, the signature not walked | the reference's test (not reached: error recovery leaves an `ERROR` there, not a MISSING name) |
+| a `class_definition` or an `enum_declaration` in a body | `isClassTypeNode` and `enumTypes`: extracted with their members (a mixin, an extension or an extension type is walked as code) | `visitFunctionBody` | walked as code | the reference's two lists (not reached: error recovery leaves such a class outside the body, or in an `ERROR` of the file) |
+| a static member read or a getter read in a body | `extractStaticMemberRef(node, knownParent)` makes its two comparison tests only with a `relational_expression` handed down as the parent; `dartMemberRead(node, parent)` takes the parent handed down, `node.parent` at a body's root | `visitFunctionBody` | asked tree-sitter for the parent, and made the second test whatever the parent | the parent handed down, as the reference's walk does (a body's root is never a `selector`, and no searched tree has a zero-width `selector`: the same answers on every tree seen, now by construction) |
+| an inner signature of a `method_signature` with no identifier, then another | the loop goes on to the next inner signature | `extractNameRaw` | the first only | each in turn (every production of `method_signature` holds one) |
+| an import whose URI is empty | `if (!moduleName)` looks for an export too | `extractImport` (dart.ts) | only when there was no URI | an empty URI is none (an `import_or_export` holds one of the two) |
+| an enum constant without a `name` field, a constant with a `class_body`, `union` or `enum_member` on the stack | `extractEnumMembers`' fallbacks, `extractEnum`'s entry body, `isInsideClassLikeNode` | `extractEnumMembers`, `extractEnum` | none of the three | the reference's text (not reachable: every production of `enum_constant` has its `name` field, a Dart enum constant holds no `class_body`, a Dart walk never pushes those kinds) |
+| an `ERROR` child of the file, of a class body, of a block | recursed into like any node | `dispatchNode`, `visitFunctionBody` | the same | none |
+| a declaration named by a zero-width MISSING identifier (`const = 1;`, `enum {`) | `createNode` returns null for an empty name, and a class's body is not walked | `createNode` | the same | none |
+| a generic call or a generic constructor call the grammar misparses, beside an error | the readers ask tree-sitter for every parent and sibling | `dartMisparsedGenericCall` and the rest | the same calls | none |
+| a Dart text with an error and a character outside ASCII | — | — | defers (`Ascii`) | none |
+
+Read against the reference with no change needed: the four rows of the
+`visitNode` hook (a `static_final_declaration` as a `constant` whose
+initializer is walked under it, and the function-value scan of one with no
+name or an empty one; a field `declaration`'s types for the class on the
+stack; a field's or a top-level variable's `initialized_identifier`, its
+initializer walked and its scan skipped; a top-level variable's types under
+`program`), each asking tree-sitter for the parents it tests;
+`getDeclarationWrapper`, the docstring walk over annotations and the
+decorator scan over comments; `resolveBody` (a signature's body is its next
+named sibling, asked of tree-sitter) and its `?? getChildByField(node,
+'body')` fallback, inert because no signature kind of this grammar has a
+`body` field; `isMisparsedFunction`, `getSignature`, `getVisibility`,
+`isAsync`, `isStatic`; `dartCtorInfo` but for its empty class name;
+`extractClass`, `extractEnum`, `extractTypeAlias` with
+`pushDartTypeAliasRefs`; the inheritance of a superclass, its mixins, its
+interfaces, a mixin application and an extension's `on` type (a reference
+pushed whatever its name, an empty one too, on both); the type annotations,
+the primary constructor's types and the named primary constructor;
+`extractBareCall`'s other arms; the misparse readers
+(`dartMisparsedGenericCall`, `dartInMisparsedGenericCall`,
+`dartMisparsedCtor`, `dartMisparsedCtorIn`, `dartNextListedCtor`,
+`dartPrevListedExpression`, `dartTypeArgPart`, `dartCtorCallee`,
+`dartCtorTypeArgsStart`, `dartReceiverOf`, `dartPrevNamed`,
+`dartNextNamed`), every absent child or node answering as the reference's
+does, and every parent and sibling they read asked of tree-sitter as the
+reference asks it (they run on clean trees too, so an `ERROR`, a zero-width
+node or a comment among the siblings meets the same calls on both sides); the
+function-value capture (`DART_SPEC`) and its flush; the value-reference
+flush, its shadow prune and its look at a scope's next sibling, which
+tree-sitter answers on every tree as before. No path the reference takes for
+an object literal, a `variable_declarator`, an anonymous class body or a
+JavaScript binding reaches a Dart node: the grammar has none of those kinds.
+No hash container's order reaches the output, and no path asks the runtime's
+Unicode tables.
+
+Which rows a text reaches: the hand-built texts and the test file's texts
+were run on the previous build with the policy forced to `Ascii`, and the
+trees of 1,307,516 texts were searched for each row with the reference's own
+functions (random tokens, templates around each row, and valid snippets with
+one or two tokens deleted or one inserted). The parse warning, the empty
+callee and the comment's trim each change the result on the previous build.
+The typedef with an empty name is reached (by 28 of the first 54,400 searched
+texts) and changes nothing: the fallback finds the same empty node. No
+searched tree reaches the empty constructor name, the empty type-argument
+receiver, a nested function without a name, a class or an enum in a body, a
+mixin application or a named constructor with an empty name, or a zero-width
+`selector`: error recovery puts an `ERROR` in those places, not a MISSING
+node. They are the reference's text all the same. The rows the table calls
+not reachable follow from the grammar.
+
+Shapes left deferring: a Dart file with a parse error and a character outside
+ASCII (policy): 7 of the 688 files with an error on the corpora below, none
+of them beginning with a byte order mark.
+
+Reference bugs met and kept: none new.
+
+### Results for Dart
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Where the errors are.** On the grammar in use (0038280) ordinary Dart
+parses clean: flutter (6,652 files), shelf (105) and grpc-dart (190) have no
+file whose tree has an error, flutter/packages 1 of 4,173, and bloc 16 of 616,
+all of them mason brick templates (`{{#use_freezed}}`,
+`{{name.pascalCase()}}`). So the 3.4 to 20.7% of files the routing comment
+once recorded (on grammar d4d8f3e: empty object patterns and an unnamed
+`library;`, which 0038280 parses) is now 0 to 2.6%. The files with errors are
+the SDK's test inputs: its language tests 284 of 4,702 (variance modifiers on
+type parameters, deliberately broken syntax, newer syntax), its front-end
+test cases 364 of 4,128, and 23 of the 3,717 files of its other test folders
+(web, lib, corelib, standalone, hot_reload, ffi). Of those 688 files 681 are
+all ASCII and now read natively; 7 defer by policy (all in the front-end test
+cases), and none begins with a byte order mark. No tree on these corpora is a
+phantom, and on every file the native UTF-8 tree's error flag equals the
+native UTF-16 tree's and the wasm tree's.
+
+**Parity, real code** (`kernel-parity.mjs --lang dart`, then the
+emission-order check over the same files): bloc 616 files (16 read from a tree
+with an error), shelf 105 (0), grpc-dart 190 (0), flutter/packages 4,173 (1),
+flutter 6,656 (0; 4 of them reached through symbolic links, which the
+emission-order check does not follow), the SDK's language tests 4,702 (284),
+its front-end test cases 4,128 (357, 7 deferred by policy), its other test
+folders 3,717 (23). 0 differences and 0 kernel failures, in multisets and in
+emission order. Two of the language tests, `syntax/deep_nesting_*_test.dart`,
+clean trees nested thousands of levels deep, defer on the kernel's stack
+guard (`nesting too deep`), on the previous build as on this one.
+
+**Parity, damaged and scrambled code** (bloc, shelf, grpc-dart, flutter's
+`packages/flutter/lib` and the SDK's language tests, 6,308 files):
+`--damage 3` with seeds 101 and 202, 37,848 damaged texts (50,464 compares
+with the files as written), 12,320 read from a tree with an error, 3,447
+deferred by policy; `--scramble 8` with seeds 303 and 404, 100,928 scrambled
+texts, 54,564 read from a tree with an error, 46,827 deferred by policy; 0
+kernel failures, 0 timeouts, and 0 differences but one: a damaged copy (seed
+202) of `deep_nesting_expression_test.dart` with an error in it, on which the
+reference's JavaScript stack overflows (`Maximum call stack size exceeded`)
+and the kernel reads the file whole, the class the Rust section records.
+Each seed's damage sweep also counts one deferral without a kernel error: a
+damaged copy identical to an earlier copy of the same file that deferred,
+which the route's one-file memo answers. Random-token and hand-built texts
+(one per doubt of the reading, the row searches' hits, the characters
+JavaScript and Rust disagree on, every misparsed generic call and
+constructor call shape), 49,324 over two seeds, 49,064 with an error: every
+tree read through the policy equal to the wasm tree, 0 differences, 0
+failures, 0 deferrals outside the policy. The same texts of one seed on the
+previous build's walker with the policy forced to `Ascii`: 7,028 differences
+(6,468 parse warnings, 534 calls named `''`, 26 instantiations named by a
+comment's text). The crash check (the Dart walker fed cut and damaged Dart,
+Kotlin and Java files through `extractFile`): 8,136 cases, 0 crashes, 0
+errors that were neither `defer:` nor `timeout:`.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build, both
+parsers, on one repository per kernel language, four CFML repositories and
+the test fixtures: 31 of 31 graphs identical each way; shelf, grpc-dart,
+bloc, flutter's `packages/flutter/lib` and flutter/packages' pigeon, both
+parsers: 5 of 5 identical (the whole flutter/packages monorepo's graph is too
+large for the comparison to hold in one string; the SDK's test folders are
+not compared as graphs). The every-language sweep over one repository per
+language: the same counts, deferrals and differences per language as the
+previous build, but for Dart's own row (1,219 texts: 370 deferred before, 273
+read from a tree with an error and 97 deferred by policy now, 0 differences).
+
+**Speed** (interleaved medians of seven rounds, whole-folder extraction on
+the engine's path; load average 2 to 6):
+
+- Error files, this build's kernel arm, the reference arm, and the previous
+  build's kernel arm (which deferred every file with an error): the SDK's
+  front-end test cases (364 of 4,128 files deferred before, 7 now) 946 /
+  1,778 / 1,080 ms; its language tests (285 deferred before, 2 now: the deep
+  nesting files above) 6,156 / 11,277 / 6,422 ms; bloc (16 before, 0 now)
+  446 / 897 / 465 ms.
+- Clean repositories, the same three arms: flutter's `packages/flutter/lib`
+  4,787 / 8,215 / 5,031 ms, grpc-dart 246 / 479 / 254 ms.
+- Clean path against the previous build, the kernel's own time (the minimum
+  of seven passes in one process, seven rounds, the builds alternating, the
+  median of the minima): grpc-dart 254.2 → 246.6 ms, shelf 133.8 → 128.4 ms;
+  four clean files of 3.9 MB (three passes, five rounds) 2,128.0 → 2,129.6,
+  1,383.1 → 1,377.6, 3,147.6 → 3,040.7 and 4,002.8 → 4,008.9 ms. The clean
+  repositories are 3 to 5% faster on both measures, flutter's lib included;
+  the walker no longer asks tree-sitter for the parent of each `selector` in
+  a body, which walks down from the root, and that is the likely cause (not
+  measured apart). `dart` now asks every text whether it is all ASCII before
+  the parse; no shared code changed.
+- Large files (the kernel's best of five against the reference's best of
+  five; four shapes, all ASCII, each broken and clean): many members of one
+  class, every fiftieth method broken, 178 / 675 / 2,144 ms at 0.3 / 1.2 /
+  3.9 MB against 389 / 1,564 / 5,264 ms; many top-level constants each read
+  by a function, every fiftieth function broken, 143 / 561 / 1,856 against
+  256 / 987 / 3,346 ms; one list literal whose last element never closes,
+  350 / 1,360 / 4,368 against 428 / 1,657 / 5,437 ms; many generic
+  constructor calls the grammar splits at the comma of their type
+  arguments, every fiftieth broken, 473 / 1,897 / 6,204 against 679 / 2,685 /
+  9,091 ms. Four times the size costs 3.79 to 4.04 times the time, 3.25 times
+  the size 3.18 to 3.45 times, on both arms. A broken file is parsed twice
+  (UTF-8, then UTF-16): the clean twins take 2,123, 1,359, 3,004 and 3,976 ms
+  at 3.9 MB, and the list literal whose error is at its end costs 1.45 times
+  its clean twin, still faster than the reference.
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): every change to the walker against `languages/dart.ts` and
+the shared extractor: the naming hook's order and `extractNameRaw`'s test of
+its answer, the constructor reader's empty type name, the class-like kinds, an
+import's empty module name, the two readers of a type-arguments receiver,
+`extractStaticMemberRef` with the parent the body walk hands down and
+`dartMemberRead`'s default parent, the body walk's bare call, its nested
+function and its class and enum rows (the three binding paths after the
+nested-function test are gated to TypeScript and JavaScript), the trims and
+the ASCII class of the return type's pattern. The review raised one finding,
+outside the code: the shared test file's header did not list the new section;
+it does now.
+
+The reviewer's own build and repositories the runs above did not use (dio,
+flame, get_it, http, provider, riverpod: 4,281 files), macOS: random-token and
+hand-built texts (572 of them written from the reference's side before the
+change was reported) 103,929 over two seeds, every tree equal to the wasm tree
+where read; `--damage 3`, two seeds, 33,844 texts; `--scramble 8`, two seeds,
+44,125 compares, 35,502 on a tree with an error; 0 differences in all three.
+Whole-project graphs against the previous build, one repository per language
+and the six above: 32 of 32 identical. Speed on clean code (medians of seven
+interleaved rounds; the previous kernel build → this one): dio 219.4 → 209.8
+ms, http 1,275.6 → 1,211.2, flame 2,325.4 → 2,235.8, riverpod
+1,942.1 → 1,885.7 (2.9 to 5.0% less). Files of 0.3 / 1.2 / 3.9 MB in three
+shapes of the reviewer's own, linear in each: very many top-level functions,
+broken, 190 / 759 / 2,477 ms against the reference's 311 / 1,268 / 4,164; one
+class of very many members, broken, 180 / 731 / 2,381 against 295 / 1,170 /
+3,872; one function with a very long body, broken, 323 / 1,299 / 4,222 against
+505 / 1,979 / 6,642; their clean twins 2 to 7% under the previous kernel
+build.
+
+The change was then put on the stack by the reviewer: main gained the Ruby
+heredoc fix after the commit was written, and the Linux ARM build fix below it
+on the stack touches the same files, so the changelog, the document and the
+plan were merged keeping every change; the walker, its own tests and its
+fixtures are the reviewed commit's byte for byte. This change was checked as
+the second of four changes stacked on main in the order they land (the Linux
+ARM build fix, Dart, R, Lua and Luau): each layer on its own tree, and the
+whole on the head of the stack. On this change's own tree, macOS: the build
+and the kernel build are clean; `cargo test --release` 99 passed; the kernel
+suites 32 files, 1,221 tests passed. On the head of the stack, macOS: the
+regression gate (`npm run gate`) PASS (174 projects, 171 growth cases,
+`expected.json` unchanged); the full suite 1,035 files passed and 2 skipped,
+14,316 tests passed, 0 failed. Dart against the reference there, full objects
+in emission order: 31,943 random-token and hand-built texts (the reviewer's
+572 among them), every tree equal to the wasm tree where read, 0 differences.
+`kernel-parity.mjs --damage 1 --scramble 4` over dio, get_it, http and
+provider: 3,522 texts, 2,350 compared (1,172 deferred: a text with an error
+and a character outside ASCII), 1,441 of them on a tree with an error, 0
+differences; the same sweep over one repository of each language landed before
+(25 ids in 24 sweeps), 0 differences. Speed on macOS, whole folders on the
+engine's path, the default route against the reference (medians of seven
+interleaved rounds, node counts equal): dio 449 → 212 ms, http 2,272 → 1,219
+ms, riverpod 3,790 → 1,893 ms, flame 4,629 → 2,241 ms (1.86 to 2.12 times the
+reference's speed).
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,310 tests passed; the error-tree test file and the languages' own test files
+36 files, 1,033 tests passed. Dart against the reference in emission order:
+dio, get_it, http and provider with damage, 2,322 texts, 655 from a tree with
+an error, 0 differences; 31,943 random-token and hand-built texts, 2
+differences. Each of the two holds one no-break space (U+00A0), which Windows'
+C library takes for a space and the wasm parser does not (measured on the
+previous stack's run). The native parser's tree is clean there, so the kernel
+reads the text from it, where the reference's tree has an error or another
+shape: the text differs from the reference on main's build on Windows as on
+this one (each was written out and run on both). It is the known class in
+which the two parsers disagree on a text outside ASCII, not a read of a tree
+with an error. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on all four repositories and on one repository of
+each language landed before (25 ids in 24 sweeps). The reference's own totals
+are macOS's in 40 of the 44 sweeps: R's three differ by the texts Windows
+reads and macOS defers, and Ruby's rack by 233 references that the sweep
+script's back-slash path drops in both engines on Windows, on main as here (a
+fault of the script, not of an engine). Speed there, the default route against
+the reference (medians of three passes, arms in turn, twice): dio 544 → 231
+ms, http 2,802 → 1,315 ms (2.13 to 2.36 times). The full suite: 1,032 files
+passed and 5 skipped, 14,217 tests passed, 0 failed.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,310 tests passed; the error-tree and function-pointer test files 795 tests
+passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on dio, get_it, http and provider, and on one
+repository of each language landed before (25 ids in 24 sweeps); 56 sweeps in
+all (12 more repositories of the languages landed before), 0 differences, and
+the reference's own totals are macOS's in every sweep macOS ran. The full
+suite: 1,035 files passed and 2 skipped, 14,306 tests passed, 0 failed. Speed
+was not measured on Linux.
+
+## R (policy `Ascii`)
+
+tree-sitter-r's scanner asks the platform about characters, so its UTF-16
+tree is the reference's only for an all-ASCII text: `r` is on `Ascii`, as
+C++, Rust, Swift, Kotlin and Scala are. An R file with a parse error and a
+character outside ASCII still defers, with the ordinary `defer:` message;
+every other R file is read natively. R has no declaration syntax: every
+symbol comes from the `visitNode` hook of `languages/r.ts` (assignments,
+and the `library` / `setClass` / `setGeneric` families of calls), and the
+only shared paths an R node reaches are `extract`'s parse warning,
+`dispatchNode`'s call branch, `extractCall`'s generic tail and
+`createNode`. The work was the walker (`rlang.rs`) read against those,
+function by function, and a search of the trees for each place where the
+hook reads an absent or EMPTY child.
+
+**Phantoms.** An R tree may say `hasError` and hold no `ERROR` node and no
+MISSING node a walk meets: a `::` with nothing on its left leaves a
+zero-width `string` whose hidden tokens are the missing ones
+(`library(::)`). The reference reads such a tree as it stands and only its
+parse warning reads the flag; so does the walker. They are rare: 51 of 48,671
+random-token and hand-built texts with an error in one search, none of the
+47 real files with an error below.
+
+| Shape (in a tree with an error) | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse (`f <- function`, `x\(x)::`) | warns `parse produced no symbols (tree has errors)`; every node but the file is a symbol, an import too | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| an import whose `)` never comes, its text ended by a comment (`library(dplyr # note  `) | the signature is `sliceUnits(text.trim(), 100)`: JavaScript's `trim()` takes the comment's trailing spaces | the hook's import branch | Rust's `trim`, the same on every text read: the two differ only on U+FEFF and U+0085, which a clean call never ends on (it ends on its `)`) and a broken text outside ASCII defers | `js_trim`, the reference's text |
+| an import whose first argument names nothing: a call, a name that is a zero-width MISSING identifier, a bare `::` (`library(\nf(1)`, `library(=)`, `library(::)`) | `if (!mod) return true`: the call is claimed, nothing is made, its arguments are never walked | the hook | the same | none |
+| a class or a generic whose first argument names nothing (`setClass(\nf(1)`, `setGeneric(\nf(1)`) | `if (!name) return false`: the generic call (`calls setClass`), its arguments walked | the hook, `extractCall` | the same | none |
+| an argument list that never closes (a MISSING `)`) | the call's text as written is the import's signature; a class's and a generic's members are read as far as they go | the hook | the same | none |
+| a name that is a zero-width MISSING identifier: of a function (`=( <- function() g()`), of a top-level variable (`=( y <- f(1)`), of a right assignment (`f(1) -> `) | `createNode` makes nothing for `''`; the function's body is not walked (`if (fn && body)`), the variable's value is (`visitNode(rhs)`) | the hook, `createNode` | `create_node` makes nothing for `''`, the same walks | none |
+| a value or a body that is a zero-width MISSING identifier (`x <-`, `f <- function(x)`, `list(f = function() ,)`, `setMethod("f", "A", function(x) ,`) | the variable, function or method is made; its body is walked and holds nothing | the hook, `emitMethodArg` | the same | none |
+| an assignment whose parent is an `ERROR` (`((x <- f(1)`, a mismatched bracket in a function's braces: `a <- function() { b( ] }` and the rest of the file in an `ERROR`), or inside a function the recovery ran to the end of the file (a stray `)` takes the `}` with it) | `node.parent?.type === 'program'` is false: no variable; the value's calls are walked by the ladder, the enclosing scope's | the hook | tree-sitter's own `parent` | none |
+| ggproto's second positional argument an identifier that is the empty string (`ggproto("A", <-(, …)`) | an `extends` reference named `''` | `extractClassMembers` | the same | none |
+| `inherit =` with no value, an argument whose name is MISSING, a list entry with no name (`list( = function() g())`) | no `extends`; `emitMethodArg` needs a name | `extractClassMembers`, `emitMethodArg` | the same | none |
+| an `ERROR` child of the program, of a brace, of an argument list | walked like any node; in an argument list it is no `argument`, so the first-argument search, the class members and the generic's search pass over it | `dispatchNode`, the hook | `named_children` includes `ERROR` | none |
+| a PHANTOM tree (above) | read as it stands | — | the same | none |
+| an R text with an error and a character outside ASCII | — | — | defers (`Ascii`) | none |
+
+Searched for and not reached (218,981 texts built for it, 208,362 of
+them with an error, and the random-token texts below): an operator that is
+a zero-width MISSING node (the program and a brace take expressions back
+to back, so recovery never needs an operator between two); a call without
+its `function` field, or whose callee is the empty string (a call is an
+expression before `(`, which recovery keeps or drops whole); an import, a
+class or a generic whose first argument's value is a MISSING identifier
+(an argument's value is optional, so recovery never inserts one); a list
+method with a MISSING name and a function value. The walker is the
+reference's text at each of them.
+
+Read against the reference with no change needed: `calleeName` (an
+identifier's text, `pkg::fn`'s `rhs`; the empty string declines as `null`
+does, through every branch), `firstArgValue` and `literalOrIdentifier`
+(the first `string_content`, `''` for a string without one), the import,
+class and generic branches with the generic's search for its implementing
+function (a cursor over the arguments, as `namedChild(i)` reads them),
+the five assignment operators by the operator's TEXT (a MISSING operator
+would be `''` and decline in both), `CONSTANT_NAME` (ASCII classes), the
+class idiom's check of the value's callee, `extractClassMembers`'
+positional count over `argument` children only, `emitMethodArg` (the
+name's text as written), `extractCall`'s generic tail for R (the
+`function` field or the first named child, the parenthesized-conversion
+pattern with JavaScript's `\s` and ASCII `\w`, `if (calleeName)`),
+`createNode` and the qualified name. `r.ts` keeps no state between files
+or calls (its module-level sets are read by key, never iterated); R has no
+`preParse`, no function-value spec, and is in none of the value-reference,
+type-annotation and static-member lists, so the value-reference flush and
+its look at a scope's next sibling are not R's; no row of the dispatch
+ladder names an R node kind but the call.
+
+Shapes left deferring: an R file with a parse error and a character
+outside ASCII (policy).
+
+Reference bugs met and kept: none new. (The ones the port already preserves
+are listed at the top of `rlang.rs` and in the R port checklist.)
+
+### Results for R
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Where the errors are.** Real R almost never has one (on tree-sitter-r
+1.2.0, the reference's tree): dplyr (195 files), ggplot2 (360), Matrix
+(80), S4Vectors (70), usethis (184), golem (129) and languageserver (423)
+have none; shiny 1 of 280 (an app template with moustaches), R's own
+sources and tests 3 of 963, styler 3 of 652 (a formatter's test inputs and
+a manual "invalid" file), the R binding of tree-sitter-r 8 of 56 (its test
+references), and the R files of two Rust projects, air (a formatter) and
+ark (a kernel), 1 of 55 and 1 of 60. tree-sitter-r's own test corpus, split
+into its 89 examples, has 30 with an error. Of those 47 files 45 are all
+ASCII and now read natively; 2 still defer by policy (R's
+`tests/utf8-regex.R` and the corpus's identifiers that begin with `else` in
+letters outside ASCII), and neither begins with a byte order mark. On every
+file the native UTF-8 tree says `hasError` exactly when the reference's
+tree does.
+
+**Parity, real code** (`kernel-parity.mjs --lang r`, then the
+emission-order check over the same files; files read from a tree with an
+error in brackets): dplyr 195 (0), ggplot2 360 (0), shiny 280 (1), Matrix
+80 (0), styler 652 (3), R's own sources and tests 963 (2, 1 deferred),
+tree-sitter-r 56 (8), usethis 184 (0), S4Vectors 70 (0), golem 129 (0),
+languageserver 423 (0), air 55 (1), ark 60 (1), the corpus's 89 examples
+(29, 1 deferred); every deferral a file with a parse error and a character
+outside ASCII. 0 differences and 0 kernel failures, in sets and in
+emission order. (R's own repository is compared file by file only.)
+
+**Parity, damaged and scrambled code** (the fourteen corpora above, 3,598
+files): `--damage 3` with seeds 101 and 202, 21,588 damaged texts (28,784
+compares with the files as written), 6,270 read from a tree with an error,
+1,488 deferred by policy; `--scramble 14` with seeds 303 and 404, 100,744
+scrambled texts, 49,702 read from a tree with an error, 45,786 deferred by
+policy; 0 differences, 0 kernel failures, 0 timeouts. Random-token and
+hand-built texts (the shapes above, the import / class / generic families,
+broken assignments, templates, raw strings, lambdas, CR and CRLF, the
+characters JavaScript and Rust disagree on at every position), 88,674 over
+two seeds, 45,211 of them read: every tree read equal to the wasm tree, 0
+differences, 0 failures, 0 deferrals outside the policy. The same texts of
+one seed on the previous build's walker with the policy forced to `Ascii`:
+19,494 differences, every one the parse warning; this change's tests on
+the previous walker with the policy kept: 16 fail, each on the parse
+warning alone. The crash check (the R walker fed cut and damaged R files of
+R's sources, styler, shiny and the corpus, and Python, Ruby and TypeScript
+files, through `extractFile`): 12,384 cases, 0 crashes, 0 errors that were
+neither `defer:` nor `timeout:`.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build,
+both parsers, on one repository per kernel language, four CFML repositories
+and the test fixtures: 31 of 31 graphs identical each way; ggplot2, shiny,
+Matrix, styler, usethis, S4Vectors, golem, languageserver, tree-sitter-r and
+the corpus's examples, both parsers: 10 of 10 identical (R's own repository
+is not compared as a graph). The every-language sweep over one repository
+per language: the same counts, deferrals and differences per language as
+the previous build, but for R's own row (dplyr with one damaged copy a
+file, 388 texts: 74 deferred before; 58 read from a tree with an error and
+16 deferred by policy now, 0 differences).
+
+**Speed** (interleaved medians of seven rounds, while other agents used the
+machine):
+
+- Folders with files in error, whole-folder extraction on the engine's
+  path, the previous build's kernel arm (which deferred every file with an
+  error) / this build's kernel arm / the reference: the 17 real files with
+  an error 31.8 / 22.1 / 24.9 ms; the corpus's 89 examples 6.3 / 4.2 / 8.0
+  ms; tree-sitter-r 11.3 / 7.7 / 16.6 ms; styler 58.7 / 57.2 / 164.9 ms.
+- Clean path against the previous build (the kernel's own time over a
+  folder in one process, the minimum of nine passes; `r` now asks every
+  text whether it is all ASCII before the parse, and an ASCII text's UTF-8
+  parse may stop early): dplyr 125.9 → 125.2 ms, ggplot2 207.9 → 207.2 ms,
+  shiny 135.4 → 135.3 ms, R's `src/library` 927.6 → 923.7 ms (no shared code
+  changed; 0.1 to 0.6% less on all four).
+- Large files (best of seven, one generated file a shape at 0.3, 1.2 and
+  3.9 MB, kernel against reference): many function assignments with three
+  local errors 88 / 161, 357 / 661, 1,163 / 2,227 ms; one `list(…)` call
+  that never closes, its error at the end 77 / 190, 304 / 748, 979 / 2,475
+  ms; many `R6Class` / `setRefClass` / `setMethod` calls with three local
+  errors 82 / 117, 336 / 485, 1,098 / 1,609 ms. Four times the size costs
+  four times the time on both arms. A broken file is parsed twice in full
+  (UTF-8, then UTF-16), wherever its error is: the clean twins take 711,
+  581 and 679 ms at 3.9 MB, so a broken file costs the kernel 1.6 to 1.7
+  times a clean one, still under the reference's time.
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): the whole walker (622 lines) against `languages/r.ts`,
+line by line, and the paths of the shared extractor an R node reaches: the
+parse warning's count of symbols, the call branch, `extractCall`'s generic
+tail and `createNode`. An empty callee declines through every branch as `null`
+does; a function whose name is a missing node makes nothing and its body is
+not walked, where a variable's value is; "top level" is tree-sitter's own
+parent in both. The hook asks tree-sitter for the parent of every binary
+operator it does not turn into a function, so files of very many top-level
+statements were timed: linear (below). The review raised no finding in the
+code; the commit's title said "a R tree" and is corrected here.
+
+The reviewer's own build and repositories the runs above did not use
+(data.table, knitr, lintr, purrr, rlang, testthat: 1,037 files), macOS:
+random-token and hand-built texts (460 of them written from the reference's
+side before the change was reported) 101,042 over two seeds, every tree equal
+to the wasm tree where read; `--damage 3`, two seeds, 8,159 texts; `--scramble
+8`, two seeds, 11,072 compares, 8,419 on a tree with an error; 0 differences
+in all three. Whole-project graphs against the previous build, one repository
+per language and the six above: 32 of 32 identical. Speed on clean code
+(medians of seven interleaved rounds; the previous kernel build → this one):
+testthat 65.2 → 64.3 ms, knitr 57.5 → 57.0, data.table 68.6 → 68.4, rlang
+129.0 → 128.3. Files of 0.3 / 1.2 / 3.9 MB in shapes of the reviewer's own,
+linear in each: 84,029 top-level statements that are no assignment 49 / 192 /
+652 ms against the reference's 155 / 620 / 2,068; top-level assignments,
+broken, 79 / 306 / 1,002 against 148 / 589 / 1,966; a few functions with very
+long bodies, broken, 67 / 276 / 903 against 139 / 551 / 1,847.
+
+The change was then put on the stack by the reviewer: main gained the Ruby
+heredoc fix after the commit was written, and the Linux ARM build fix and the
+languages below it on the stack touch the same files, so the shared test file,
+the changelog, the document, the plan, the policy table and the routing
+comments were merged keeping every change, this change's section of the test
+file under the next letter; the walker, its own tests and its fixtures are the
+reviewed commit's byte for byte. This change was checked as the third of four
+changes stacked on main in the order they land (the Linux ARM build fix, Dart,
+R, Lua and Luau): each layer on its own tree, and the whole on the head of the
+stack. On this change's own tree, macOS: the build and the kernel build are
+clean; `cargo test --release` 99 passed; the kernel suites 32 files, 1,263
+tests passed. On the head of the stack, macOS: the regression gate (`npm run
+gate`) PASS (174 projects, 171 growth cases, `expected.json` unchanged); the
+full suite 1,035 files passed and 2 skipped, 14,316 tests passed, 0 failed. R
+against the reference there, full objects in emission order: 30,505
+random-token and hand-built texts (the reviewer's 460 among them), every tree
+equal to the wasm tree where read, 0 differences. `kernel-parity.mjs --damage
+1 --scramble 4` over knitr, lintr, purrr and testthat: 4,740 texts, 3,219
+compared (1,521 deferred: a text with an error and a character outside ASCII),
+1,807 of them on a tree with an error, 0 differences; the same sweep over one
+repository of each language landed before (25 ids in 24 sweeps), 0
+differences. Speed on macOS, whole folders on the engine's path, the default
+route against the reference (medians of seven interleaved rounds, node counts
+equal): lintr 374 → 120 ms, testthat 192 → 64.2 ms, data.table 212 → 68.6 ms,
+rlang 405 → 129 ms (2.99 to 3.14 times the reference's speed).
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,310 tests passed; the error-tree test file and the languages' own test files
+36 files, 1,033 tests passed. R against the reference in emission order:
+knitr, lintr, purrr and testthat with damage, 3,118 texts, 694 from a tree
+with an error, 4 differences; 30,505 random-token and hand-built texts, 19
+differences. Each of the 23 holds one no-break space (U+00A0) or one ogham
+space mark (U+1680), which Windows' C library takes for a space and the wasm
+parser does not (measured on the previous stack's run). The native parser's
+tree is clean there, so the kernel reads the text from it, where the
+reference's tree has an error or another shape: the text differs from the
+reference on main's build on Windows as on this one (each was written out and
+run on both). It is the known class in which the two parsers disagree on a
+text outside ASCII, not a read of a tree with an error. R's scanner skips the
+white space before every token by asking the C library (`iswspace`, read in
+its source), which is why R shows more of these texts than the languages
+before it. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on purrr and on one repository of each language
+landed before (25 ids in 24 sweeps); on knitr, lintr and testthat Windows
+reads 1, 4 and 2 texts from a clean native tree that macOS defers, with no
+difference. The reference's own totals are macOS's in 40 of the 44 sweeps: R's
+three differ by the texts Windows reads and macOS defers, and Ruby's rack by
+233 references that the sweep script's back-slash path drops in both engines
+on Windows, on main as here (a fault of the script, not of an engine). Speed
+there, the default route against the reference (medians of three passes, arms
+in turn, twice): lintr 472 → 140 ms, testthat 250 → 74.2 ms (3.37 to 3.38
+times). The full suite: 1,032 files passed and 5 skipped, 14,217 tests passed,
+0 failed.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,310 tests passed; the error-tree and function-pointer test files 795 tests
+passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on knitr, lintr, purrr and testthat, and on one
+repository of each language landed before (25 ids in 24 sweeps); 56 sweeps in
+all (12 more repositories of the languages landed before), 0 differences, and
+the reference's own totals are macOS's in every sweep macOS ran. The full
+suite: 1,035 files passed and 2 skipped, 14,306 tests passed, 0 failed. Speed
+was not measured on Linux.
+
+## Lua and Luau (policy `Ascii`)
+
+One walker (`lua.rs`) reads both ids, each with its own grammar: Lua's is
+compiled from the sources in `codegraph-kernel/grammars/lua`, Luau's is the
+`tree-sitter-luau` crate. Both external scanners ask the platform about
+characters (`iswspace`), so a UTF-16 tree is the reference's only for an
+all-ASCII text: `lua` and `luau` are on `Ascii`, as Scala is. A file with a
+parse error and a character outside ASCII still defers, with the ordinary
+`defer:` message; every other file is read natively. Neither language has a
+branch of its own that tests `hasError`, keeps state between files or calls,
+or has a `preParse`; neither is in `VALUE_REF_LANGS`,
+`TYPE_ANNOTATION_LANGUAGES` or `STATIC_MEMBER_LANGS`. The work was the walker
+read against `languages/lua.ts`, `languages/luau.ts` and every path of
+`tree-sitter.ts`, `function-ref.ts` and `tree-sitter-helpers.ts` a node of
+either reaches, function by function. Three of the differences it found were
+on clean trees, there before the walker read trees with errors (marked
+*clean* below): the grammars' identifier admits U+FEFF (it is no control
+character and no space to them), and a string's content may hold anything.
+Every one a text reaches is pinned in `kernel-error-tree-parity.test.ts`.
+
+The errors are where a file is newer than its grammar or written for the
+other one: Luau written in a `.lua` file, as much Roblox code is, is read by
+the Lua grammar, and every type annotation, `continue`, compound assignment
+and `type` statement in it is an error; a `.luau` file with a default type
+parameter or a type pack is one for the Luau grammar.
+
+| Shape | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse (`$$$ ( ( (`, `f(`) | warns `parse produced no symbols (tree has errors)`; every node but the file is a symbol, an import too | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| a dotted or colon name whose table is a zero-width MISSING identifier (`function .--[[c]]f()`) | `if (getReceiverType(...))` tests the table's TEXT: `''` is no receiver, so a function named `f`, qualified by the stack | `extractFunction`, `getReceiverType` (lua.ts) | a method `::f` | an empty table text is no receiver |
+| a nested declaration whose name is empty or `<anonymous>` (`function () g() end`, `function --[[c]]() … end` in a body) | `if (nestedName && nestedName !== '<anonymous>')`; the other tests are TS/JS-only, so the declaration is walked as body code and its calls are the enclosing function's | `visitFunctionBody` | extracted it, which made no node and walked nothing | the reference's test |
+| an identifier, a table or a field name that begins or ends with U+FEFF (`local x﻿ = 1`, `M﻿.f = function`), *clean* | `trim()`: JavaScript's, U+FEFF goes | `luaAssignmentTarget`, `luaStaticFieldName` | Rust's `trim`, U+FEFF stays | `js_trim` |
+| a `require` string or field that begins or ends with U+0085 or U+FEFF (`require("\u0085m")`, `require(script.Parent.Sig﻿)`), *clean* | `getNodeText(...).trim() \|\| null`: U+0085 stays, U+FEFF goes; `require("﻿")` is no import | `requireModule` (lua.ts) | Rust's `trim`, the reverse for both | `js_trim` |
+| a table key string that begins or ends with U+0085 or U+FEFF (`["a\u0085"] = function`), *clean* | `trim()` of the first `string_content` | `luaStaticFieldName` | Rust's `trim` | `js_trim` |
+| the same characters at the edge of an import's statement, a call's right side in the parameter-storage test, a field's text before `[` | `trim()`, `trimStart()` | the hook's `emit`, `captureFnRefCandidates`, `extractLuaTableFunctions` | Rust's | `js_trim` (no text reaches these: a node's text starts and ends on a token) |
+| Luau's `isExported` of a node shorter than seven units | `source.slice(start, start + 7) === 'export '` reads the SOURCE past the node's end | `isExported` (luau.ts) | the node's own text | the source from the node's start (no text found in 136,384 built to look for one: every declaration that can begin with `export` is longer) |
+| Luau's return type when a zero-width node starts where `parameters` does (`function --[[c]]()`) | `findIndex` takes the first named child starting there: the signature reads the parameters twice | `getSignature` (luau.ts) | the same search | none (reached only with an empty name, which makes no node) |
+| `require`'s searches over a broken argument list | breadth-first over named children: the first `string_content`, then `string`, then a dot, then a method index, an `ERROR` among them walked like any node | `findDescendant` (lua.ts) | the same order, a queue | none |
+| targets and values paired by index with a comment or an `ERROR` among either list | `namedChildren[i]`: the pairing shifts | `extractVariable` (Lua branch) | the same lists | none |
+| a call whose arguments never close, a chain glued across lines, a parenthesized callee | the callee is `namedChild(0)`'s text, the paren conversion with JavaScript's `\s` | `extractCall` | the same | none |
+| an `ERROR` child of the chunk, of a block, of a table | recursed into like any node: a declaration in it at the top is extracted, a `require` in it is an import | `dispatchNode`, `visitFunctionBody` | the same | none |
+| a Lua or Luau text with an error and a character outside ASCII | — | — | defers (`Ascii`) | none |
+
+Read against the reference with no change needed: `requireModule`'s name
+test and its four patterns on a string without content (`^\[\[`, `\]\]$`,
+`^["']`, `["']$`, once each, so `[==[x]==]` keeps its brackets); the hook on
+a `variable_declaration` (an import for each call value, then the generic
+branch); `extractVariable`'s `assignment_statement ?? node`; the method and
+function paths of `extractLuaFunctionValue` and `extractLuaTableFunctions`
+(the bracketed test reads the field's TEXT, as the walker does);
+`extractTypeAlias`'s plain path (an empty name makes no node; the children
+are walked); `extractDecoratorsFor` (no decorator, annotation or attribute is
+ever a direct child of a function declaration in either grammar: Luau's
+`attribute` lives in a `variable_list`); `visitParameterDefaults`
+(TypeScript only); the function-value capture (`LUA_SPEC`: arguments, the
+right side's last named child, a field's `value` or last named child) and
+its flush (the import names are the module names the hook made); the
+docstring walk (tree-sitter's own `parent` and `prev_named_sibling`); the
+signatures (`sliceUnits` of the import's statement cuts at a hundred units
+and never splits a surrogate pair, pinned on a clean file).
+
+Shapes left deferring: a Lua or Luau file with a parse error and a character
+outside ASCII (policy).
+
+Reference bugs met and kept: none new. A comment right after a Luau
+function's parameters is its "return type" (`function f(a) --c` signs
+`(a): --c`), clean trees included, as the port already did.
+
+### Results for Lua and Luau
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Where the errors are.** Ordinary Lua parses clean: kong 1 of 1,312 files
+has an error, lazy.nvim, lua-resty-core, lualine.nvim, testez, osyrisrblx/t
+and Kampfkarren's Roblox modules none. The errors are in Luau written in
+`.lua` files and in tests: NevermoreEngine 1,388 of 1,814, TopbarPlus 15 of
+21, ProfileService 3 of 4, AeroGameFramework 4 of 34, Lua's own test suite 20
+of 34, Luau's benchmarks written as `.lua` 40 of 171. In `.luau` files: lune
+3 of 222, Fusion 8 of 113, Cmdr 69 of 86 (syntax newer than the grammar),
+Luau's tests 153 of 435, its benchmarks 21 of 81. Of Lua's 1,471 files with
+an error 1,402 are all ASCII and now read natively, and 69 still defer by
+policy; of Luau's 255, 252 and 3. None of the 72 that defer begins with a
+byte order mark.
+
+**Parity, real code** (`kernel-parity.mjs --lang lua` and `--lang luau`,
+then the emission-order check over the same files): the nineteen folders
+above, 3,705 Lua files and 938 Luau files, every file compared but the 72
+deferred by policy; 0 differences and 0 kernel failures, in sets and in
+emission order. (Lua's and Luau's own test folders were compared file by
+file only, never indexed whole.)
+
+**Parity, damaged and scrambled code** (the same folders): Lua `--damage 3`
+with seeds 101 and 202, 22,230 damaged texts (29,640 compares with the files
+as written), 14,664 read from a tree with an error, 2,694 deferred by
+policy; Luau `--damage 10` with seeds 101 and 202 and `--damage 3` with seed
+303, 21,574 damaged texts (24,388 compares), 11,394 read from a tree with an
+error, 2,016 deferred by policy. Lua `--scramble 15` with seeds 303 and 404,
+111,150 scrambled texts, 61,185 read from a tree with an error, 52,574
+deferred by policy; Luau `--scramble 50` with seeds 303 and 404 and `--scramble 10` with seed
+505, 103,180 scrambled texts, 55,222 read from a tree with an error, 48,191
+deferred by policy. No difference on a text read from a tree with
+an error, 0 kernel failures, 0 timeouts. Seven Luau texts differ on a CLEAN
+tree: each is a file with one U+3000 or U+2028 put in where a space was, which
+the native and the wasm scanner read differently (the base build differs on
+the same seven: the scanner class, not this change). Random-token and
+hand-built texts (`lang-adversarial`, two seeds each; empty names, MISSING
+tables, broken `require`s, Luau in `.lua`, the characters JavaScript and Rust
+disagree on, CRLF, a lone CR, NUL): 54,143 Lua texts, 53,582 with an error
+tree, and 54,923 Luau texts, 54,150 with an error tree; every tree read
+through the policy equal to the wasm tree, 0 differences but one Luau text of
+the same scanner class (U+2028 and U+2029), 0 failures, 0 deferrals outside
+the policy. The same texts of one seed on the previous build's walker with the
+policy forced to `Ascii`: 9,663 Lua differences (9,595 parse warnings, 59
+methods made of a MISSING table, 9 nested declarations without a name) and
+10,145 Luau ones (10,072, 62, 11). The crash check (the walker fed cut and
+damaged kong, NevermoreEngine, lune and Luau-test files, and Python and Ruby
+files as Lua and Luau, through `extractFile`): 12,186 cases, 0 crashes, 0
+errors that were neither `defer:` nor `timeout:`.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build, both
+parsers, on one repository per kernel language, four CFML repositories, the
+test fixtures and twelve Lua and Luau projects (kong, lua-resty-core,
+lualine.nvim, NevermoreEngine, AeroGameFramework, ProfileService, TopbarPlus,
+testez, t, Kampfkarren's Roblox modules, Cmdr, Fusion): 43 of 43 graphs
+identical each way. The every-language sweep over one repository per language (one damaged copy
+of each file, seed 3): the same counts, deferrals and differences per
+language as the previous build, but for Lua's and Luau's own rows (Lua 130
+texts: 29 deferred before, 25 read and 4 deferred by policy now; Luau 438
+texts: 115 deferred before, 96 read and 19 deferred by policy now; 0
+differences).
+
+**Speed** (macOS, the machine otherwise idle under one lock):
+
+- Folders with errors, whole-folder extraction on the engine's path, medians
+  of seven interleaved rounds (the previous build's kernel arm, which deferred
+  every file with an error / this build's kernel arm / the reference):
+  NevermoreEngine 13,770 / 7,468 / 10,634 ms, TopbarPlus 84.7 / 49.1 / 67.2
+  ms, Cmdr 133.9 / 86.2 / 98.6 ms, Luau's tests 439.7 / 275.5 / 457.8 ms.
+- Clean path, the kernel's own time over the clean files alone (minimum of
+  five passes in one process, the two builds alternating, medians of seven
+  rounds; `lua` and `luau` now ask every text whether it is all ASCII before
+  the parse): kong 1,067.2 → 1,063.4 ms, lazy.nvim 46.7 → 46.8 ms,
+  lualine.nvim 41.2 → 41.0 ms, lune 36.2 → 36.3 ms, Fusion 40.7 → 40.6 ms,
+  Luau's benchmarks 68.0 → 68.0 ms (no sign common to them; no shared code
+  changed).
+- Large files (best of five, kernel against reference, 0.3 / 1.2 / 3.9 MB):
+  one `return { … }` of rows that ends in an error, Lua 80 / 183, 321 / 711,
+  1,032 / 2,398 ms and Luau 84 / 188, 336 / 737, 1,086 / 2,462 ms (its error
+  is at the end, so the file is parsed twice in full: the clean twins take
+  48, 193, 617 ms and 50, 200, 645 ms on the kernel); thousands of
+  `local mN = require("…")` lines with one error, Lua 110 / 140, 443 / 544,
+  1,460 / 1,872 ms and Luau 112 / 142, 446 / 547, 1,471 / 1,885 ms. Four
+  times the size costs four times the time on both arms. A file with an
+  error in every one of its functions (`function M.fN(a)` with
+  `local = …` in each) is another matter: tree-sitter's own parse of it grows
+  with the square of the number of errors, in the wasm parser as in the
+  native one (1,000 functions of 80 KB: the wasm parse alone 650 ms, the
+  kernel's whole extraction 459 ms; the same for four other kinds of error),
+  so 0.3 MB takes the kernel 5.0 s and the reference 6.8 s, and at 1.2 MB both
+  reach the parse budget. The walk is not the cost, and the kernel stays under
+  the reference; the previous build parsed such a file natively and then gave
+  it to the reference. (The clean twin is linear on the kernel, 63 / 257 / 833
+  ms, and not on the reference, 157 / 850 / 5,654 ms.)
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): every change to the walker against `languages/lua.ts`,
+`languages/luau.ts` and the shared Lua helpers: `requireModule` line for line
+(a string content that trims to nothing is no module and does not fall to the
+next form; the string fallback's four strips and its fall-through; the
+instance path), the truthiness of the receiver in `extractFunction` and
+`extractMethod`, Luau's `isExported` slice of the source,
+`luaAssignmentTarget`, `luaStaticFieldName`, the bracketed-field test, and the
+body walk's nested-function row. The review raised no finding.
+
+The reviewer's own build and repositories the runs above did not use (Lua:
+Penlight, awesome, busted, luarocks, nvim-cmp, telescope.nvim, 1,378 files;
+Luau: ByteNet, Knit, RbxUtil, matter, react-lua, vide, 545 files; Luau written
+in `.lua` files and read as Lua: jest-lua, roact, rodux, roblox-lua-promise,
+594 files), macOS: random-token and hand-built texts (472 Lua and 740 Luau
+ones written from the reference's side before the change was reported) 101,618
+Lua and 112,150 Luau over two seeds, every tree equal to the wasm tree where
+read; `--damage 3`, two seeds, 10,862, 4,301 and 4,670 texts on the three
+sets; `--scramble 8`, two seeds, 14,444, 5,774 and 6,244 compares, 11,520,
+4,798 and 5,644 of them on a tree with an error; 0 differences but one Luau
+text on a clean tree with U+3000 (below). Whole-project graphs against the
+previous build: 32 of 32 and 36 of 36 identical. Speed (medians of seven
+interleaved rounds; the previous kernel build → this one): clean Lua within
+0.3% (awesome 377.9 → 377.7 ms, luarocks 125.6 → 126.0); Luau repositories
+with files in error, which the previous kernel handed to the reference:
+RbxUtil 858.6 → 385.6 ms, react-lua 376.7 → 345.6, vide 38.4 → 29.6, matter
+26.5 → 26.7. Files of 0.3 / 1.2 / 3.9 MB in three shapes of the reviewer's
+own: clean ones linear (very many functions 48 / 195 / 640 ms against the
+reference's 109 / 511 / 2,512); broken ones, with a stray token every 400
+lines, under the reference at every size (86 / 472 / 2,715 against 122 / 721 /
+4,889) and not linear in either engine (below).
+
+The change was then put on the stack by the reviewer: main gained the Ruby
+heredoc fix after the commit was written, and the Linux ARM build fix and the
+languages below it on the stack touch the same files, so the shared test file,
+the changelog, the document, the plan, the policy table and the routing
+comments were merged keeping every change, this change's section of the test
+file under the next letter; the walker, its own tests and its fixtures are the
+reviewed commit's byte for byte. This change was checked as the fourth of four
+changes stacked on main in the order they land (the Linux ARM build fix, Dart,
+R, Lua and Luau): each layer on its own tree, and the whole on the head of the
+stack. On this change's own tree, macOS: the build and the kernel build are
+clean; `cargo test --release` 99 passed; the kernel suites 32 files, 1,313
+tests passed. On the head of the stack, macOS: the regression gate (`npm run
+gate`) PASS (174 projects, 171 growth cases, `expected.json` unchanged); the
+full suite 1,035 files passed and 2 skipped, 14,316 tests passed, 0 failed.
+Lua and Luau against the reference there, full objects in emission order:
+30,809 Lua and 36,088 Luau random-token and hand-built texts (the reviewer's
+472 and 740 among them), every tree equal to the wasm tree where read; 0
+differences in Lua and 1 in Luau. That one is `require(f("x"),<U+2029> "y")`,
+a text with no syntax error for which the native parser and the wasm parser
+build different trees, so the two engines name the import differently; main's
+build gives the same difference on that text and on four of nine neighbours of
+it written for the check. It is the known class in which the two parsers
+disagree on a text outside ASCII, not a read of a tree with an error.
+`kernel-parity.mjs --damage 1 --scramble 4` over Penlight, busted, luarocks
+and telescope.nvim, over roact, roblox-lua-promise and rodux (Luau written in
+`.lua` files) and over ByteNet, Knit, RbxUtil, matter and vide: 4,632 texts,
+3,077 compared (1,555 deferred: a text with an error and a character outside
+ASCII), 1,968 of them on a tree with an error, 0 differences; the same sweep
+over one repository of each language landed before (25 ids in 24 sweeps), 0
+differences. Speed on macOS, whole folders on the engine's path, the default
+route against the reference (medians of seven interleaved rounds, node counts
+equal): luarocks 264 → 127 ms, Penlight 214 → 95.1 ms, awesome 773 → 379 ms,
+roact 81.2 → 40.7 ms, RbxUtil 745 → 387 ms, matter 56.8 → 26.5 ms, react-lua
+738 → 348 ms, vide 62.9 → 29.7 ms (1.92 to 2.25 times the reference's speed).
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,310 tests passed; the error-tree test file and the languages' own test files
+36 files, 1,033 tests passed. Lua and Luau against the reference in emission
+order: busted, luarocks, Penlight, telescope.nvim, roact, roblox-lua-promise
+and rodux with damage, 2,218 Lua texts, 713 from a tree with an error, and
+30,809 random-token and hand-built Lua texts, 0 differences; ByteNet, Knit,
+matter, RbxUtil and vide with damage, 832 Luau texts, 361 from a tree with an
+error, 1 difference, and 36,088 random-token and hand-built Luau texts, 2
+differences. Each of the three holds one no-break space (U+00A0), which
+Windows' C library takes for a space and the wasm parser does not (measured on
+the previous stack's run). The native parser's tree is clean there, so the
+kernel reads the text from it, where the reference's tree has an error or
+another shape: the text differs from the reference on main's build on Windows
+as on this one (each was written out and run on both). It is the known class
+in which the two parsers disagree on a text outside ASCII, not a read of a
+tree with an error. The paragraph-separator text that differs on macOS does
+not differ on Windows. `kernel-parity.mjs --damage 1 --scramble 4` with one
+seed gives macOS's counts line for line on all twelve repositories and on one
+repository of each language landed before (25 ids in 24 sweeps). The
+reference's own totals are macOS's in 40 of the 44 sweeps: R's three differ by
+the texts Windows reads and macOS defers, and Ruby's rack by 233 references
+that the sweep script's back-slash path drops in both engines on Windows, on
+main as here (a fault of the script, not of an engine). Speed there, the
+default route against the reference (medians of three passes, arms in turn,
+twice): luarocks 325 → 139 ms, Penlight 272 → 102 ms, RbxUtil 1,011 → 479 ms,
+matter 74.8 → 29.3 ms (2.11 to 2.66 times). The full suite: 1,032 files passed
+and 5 skipped, 14,217 tests passed, 0 failed.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,310 tests passed; the error-tree and function-pointer test files 795 tests
+passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on the seven Lua and five Luau repositories, and
+on one repository of each language landed before (25 ids in 24 sweeps); 56
+sweeps in all (12 more repositories of the languages landed before), 0
+differences, and the reference's own totals are macOS's in every sweep macOS
+ran. The full suite: 1,035 files passed and 2 skipped, 14,306 tests passed, 0
+failed. Speed was not measured on Linux.
+
+## VB.NET (policy `Ascii`)
+
+The vendored VB.NET grammar's scanner asks the platform about characters
+(`iswalpha` and `towlower`), so its UTF-16 tree is the reference's only for
+an all-ASCII text: `vbnet` is on `Ascii`, as C++, Rust and the TypeScript
+family are. A VB.NET file with a parse error and a character outside ASCII
+still defers, with the ordinary `defer:` message; every other VB.NET file is
+read natively. VB.NET has a `preParse`, `ensureTrailingNewline`: the grammar
+has no end-of-file token, so a text that does not end in a newline gets one.
+The route point applies it before the kernel is called, so the text parsed
+again as UTF-16 is the pre-parsed one, the reference's own: a file with and
+without a final newline, LF and CRLF, one whose lines end in a lone CR, an
+empty file and one line with no newline each give the reference's line
+count, positions and texts. No VB.NET path reads the source as written.
+`languages/vbnet.ts` keeps no state between files or calls and has no branch
+that tests `hasError` or names `ERROR`. VB.NET is in `STATIC_MEMBER_LANGS`
+(its member reads, `extractVbMemberRead`) and in none of `VALUE_REF_LANGS`,
+`TYPE_ANNOTATION_LANGUAGES` or the function-value specs, so the
+value-reference flush and its look at a scope's next sibling are not
+VB.NET's. Its `functionTypes` is empty: the body walker extracts no nested
+function, and a method written in a body is walked as code, by both. The work
+was the walker (`vbnet.rs`) read against `languages/vbnet.ts` and every path
+of `tree-sitter.ts` and `tree-sitter-helpers.ts` a VB.NET node reaches,
+function by function, and a search of the trees for each place where the
+reference reads an absent or EMPTY child.
+
+| Shape (in a tree with an error) | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse (`$$$ ( ( (`, `F(`) | warns `parse produced no symbols (tree has errors)`; every node but the file is a symbol, the namespace node and an import too | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| a `With` block over empty parentheses, read through by `.Run()` and `.Value` (`With ()`: a zero-width MISSING identifier inside) | the receiver path is `''`, and `!receiver` makes no `calls` and no `references` | `extractCall` (vbnet branch), `extractVbMemberRead` | `calls .Run`, `references .Value` | an empty receiver is none |
+| a member read or written through empty parentheses (`y = ().Baz`, `().Baz = 1`, `.X = ().Y` in an initializer) | the same, `!receiver` | `extractVbMemberRead` | `references .Baz` | the same |
+| a path one link or more past an empty head (`().Baz.Qux`, `With ().B`, a `With .Inner` nested in `With ()`) | `head ? … : null` | `vbReceiverPath` | `.Baz.Qux`, `.B.Run`, `.Inner` | an empty head is none |
+| a declaration whose name is a zero-width MISSING identifier (class, module, structure, interface, enum, method, property, field, event, delegate, namespace) | `createNode` makes nothing for `''`; the body of a class, a method or an event is not walked; a delegate's and a namespace's children are | `createNode`, `extractFilePackage`, the hook | the same | none |
+| a method, a property, a field or a `Dim` outside a class-like scope (at the top of the file, after recovery closed the class) | `extractMethod` is `extractFunction` (there is no parent of type `object` in this grammar), a property or a field is walked as children, a `Dim` is a variable whose initializer is not walked | `dispatchNode`, `extractMethod`, `extractFunction`, `extractVariable` | the same | none |
+| a method without its `End Sub`, `Sub New` with a broken parameter list | the node is its own body (`resolveBody`): it ends where recovery closes it, and so does its `endLine`; `Sub New` is a method named `New` whatever its parameters | `createNode`, `extractMethod`, the hook | the same | none |
+| `Imports` with nothing after it, `Imports X =` | the hook's last name child: none gives no node and no reference (an `Imports` alone may take the next line's first word as its name) | `extractImport` (vbnet.ts) | the same | none |
+| an `As` without its type, a generic type that never closes | the first `as_clause`'s `declared_type`, absent or cut: no return type | `extractVbnetReturnType` | the same | none |
+| `Inherits` / `Implements` with no name, or a list that ends in a comma | only name children, an empty name after the `(Of …)` strip skipped | `extractInheritance` | the same | none |
+| an attribute that never closes (`<Serializable` above a class) | the `attribute` is a child of an `ERROR`, never a declaration's direct child, so `extractDecoratorsFor`, which is not language-gated, reads nothing | `extractDecoratorsFor` | no decorators | none |
+| the errors real VB.NET code has for this grammar: an omitted first argument (`Save(, True)`), a one-line `If … Then AddHandler …`, a handler added as a one-line lambda, a `Default` property, a `Select` without `Case`, a one-line `If … Then Yield`, a label inside a `Try`, a nullable `ByRef` parameter, an array bound written with `To`, `x!Key` | read as the tree stands | — | the same | none |
+| an `ERROR` child of the file, of a class, of a body | recursed into like any node | `dispatchNode`, `visitFunctionBody` | `named_children` includes `ERROR` | none |
+| a VB.NET text with an error and a character outside ASCII (a byte order mark first among them) | — | — | defers (`Ascii`) | none |
+
+Which rows a text reaches: this change's tests and hand-built texts were run
+on the previous build's walker with the policy forced to `Ascii`. Every
+empty-receiver row and the parse warning change the result there: 31 of the
+test file's VB.NET tests fail on the previous walker with the policy kept,
+each on the parse warning or on a path that starts with an empty receiver.
+The empty receiver is reached only through parentheses: in 120,148 texts
+searched (random tokens, templates of `With` blocks and member accesses, the
+hand-built texts with one or two tokens dropped or put in), error recovery
+put a zero-width MISSING identifier as a `With` block's expression in 2
+(`With :`, with no member read in the block) and as a member access's object
+in none; inside parentheses, in many. No tree of the corpora below or of the
+searched texts holds a zero-width node of the kinds whose parent either side
+reads (member accesses, `With` reads, initializers, object creations, `With`
+statements, calls and index reads). An `attribute` outside an
+`attribute_list` is never a declaration's child: in the corpora below 1,101,
+941 of them in a `global_attribute_section` (an `<Assembly: …>` line) and 160
+in an `ERROR`; in the searched texts 794, every one in an `ERROR`.
+
+Read against the reference with no change needed: the hook (an event is a
+`field` named by its `name` field, a Custom Event's blocks walked only for a
+node made; `Sub New` is a method named `New`, its body walked);
+`hasModifier`'s seven patterns (`/^private$/i` and the rest: JavaScript's
+`/i` without `u` folds ASCII letters only, which is `eq_ignore_ascii_case`;
+a MISSING modifier is `''` and matches none) and the order of
+`getVisibility`'s tests; `extractVbnetReturnType` (`trim()`, `\s`, `\b`,
+`\w` and `/i` the JavaScript way, the non-nesting `(Of …)` strip);
+`extractImport`'s last name child and trimmed statement; the namespace node
+of the first `namespace_declaration` (an empty name makes none);
+`extractClass`, `extractAggregate`, `extractInterface`, `extractEnum` with
+`extractEnumMembers` and its fallbacks (a VB.NET enum member has no
+`class_body`); `extractProperty` with `propertyBodies` (the declaration
+walked whole) and its type scan; `extractField` (declarators direct or in a
+`variable_declaration`, each walked whole); `extractTypeAlias`;
+`extractCall`'s vbnet branch (`toLowerCase` of `Me` / `MyBase` / `MyClass`:
+no character outside ASCII lowercases into those letters, so the ASCII
+compare is exact); `extractInstantiation` and the constructor-shaped array
+creation; `vbReceiverPath`'s other arms and `isVbSplitNew`; the docstring
+walk (tree-sitter's own `parent` and `prev_named_sibling`). Generic paths a
+VB.NET node reaches and leaves without output: `extractAssignedObjectOwner`
+and `extractLocalObjectOwner` (VB.NET has `assignment_expression` and
+`variable_declarator`, but no object-literal kind, and the owning of object
+literals is TypeScript's and JavaScript's alone) and `extractInheritance`'s
+other branches (their kinds are not VB.NET's). The walker reads parents from
+the chain of ancestors its walk descended through, where the reference asks
+tree-sitter (`vbWithTarget`, a member initializer's object creation, the body
+walker's root): a node the walk reaches through `named_children` has the
+walk's node as its tree-sitter parent unless it is zero-width, and no node
+whose parent either side reads is (above).
+
+**Byte order marks.** Visual Studio begins a VB.NET file with a byte order
+mark, and a file with one is not all ASCII: of the 578 files with an error in
+the eight corpora below, 562 begin with a mark and 14 more hold Chinese text
+(PCL2); 2 are all ASCII. So most real VB.NET files with an error still defer
+by policy. The same files with their mark taken off (the derived corpus
+below) are read natively at parity. The shared parse step is unchanged.
+
+Shapes left deferring: a VB.NET file with a parse error and a character
+outside ASCII (policy): 576 of the 578 files with an error in the corpora
+below, 562 of them beginning with a byte order mark.
+
+Reference bugs met and kept: none new. (The ones the port already preserves
+are listed in `docs/design/vbnet-kernel-port-checklist.md`.)
+
+### Results for VB.NET
+
+All measured on the build of this change (macOS, Apple silicon).
+
+**Where the errors are.** On the grammar in use (the patched revision
+`docs/grammars/tree-sitter-vbnet.md` describes), with the pre-parsed text:
+PolicyPlus (94 files) has no file whose tree has an error, CompactGUI 1 of
+61, staxrip 4 of 145, PCL2 14 of 113, SCrawler 42 of 314, the .NET desktop
+guide's VB.NET samples 85 of 1,578, Roslyn's VB.NET compiler sources 33 of
+919 and its VB.NET test sources 399 of 475. What breaks a tree is syntax the
+grammar lacks: an omitted first argument (`Save(, True)`), a one-line `If`
+that adds a handler or yields, a `Default` property (`Default` reads as a
+label), a handler added as a one-line lambda, a `Select` without `Case`,
+a nullable `ByRef` parameter, an array bound written with `To`. Of those 578
+files 2 are all ASCII and are now read natively; 576 still defer by policy,
+562 of them because they begin with a byte order mark and 14 because they hold
+Chinese text. To read real broken code at scale, every file of those corpora
+that begins with a byte order mark and is otherwise all ASCII was copied with
+the mark taken off (3,288 files, 539 of them with an error): those are read
+natively and compared below as "the copies without a mark".
+
+**Parity, real code** (`kernel-parity.mjs --lang vbnet`, then the
+emission-order check over the same files; files read from a tree with an
+error in brackets, files deferred by policy after them): PolicyPlus 94 (0),
+CompactGUI 61 (1), staxrip 145 (1, 3 deferred), PCL2 113 (0, 14 deferred),
+SCrawler 314 (0, 42 deferred), the desktop guide's samples 1,578 (0, 85
+deferred), Roslyn's compiler sources 919 (0, 33 deferred) and test sources
+475 (0, 399 deferred); the copies without a mark: SCrawler 306 (42), staxrip
+122 (3), the desktop guide's samples 1,461 (84), Roslyn's compiler sources
+903 (32) and test sources 453 (378), CompactGUI 43 (0). 0 kernel failures,
+and 0 differences in sets and in emission order but one file: Roslyn's test
+`Semantic/Binding/T_68086.vb` (a clean tree, as written and without its
+mark), on which the reference's JavaScript stack overflows (`Maximum call
+stack size exceeded`) and the kernel reads the file whole, the class the
+Rust and Dart sections record; the previous build gives the same difference.
+(Roslyn's test sources are compared file by file only.)
+
+**Parity, damaged and scrambled code** (PolicyPlus and the copies without a
+mark, 3,382 files): `--damage 4` with seeds 101 and 202, 27,056 damaged texts
+(33,820 compares with the files as written), 13,007 read from a tree with an
+error, 3,030 deferred by policy; `--scramble 16` with seeds 303 and 404,
+108,224 scrambled texts, 55,792 read from a tree with an error, 49,749
+deferred by policy; 0 kernel failures, 0 timeouts, and 0 differences but
+`T_68086.vb` and its damaged copies (6 clean and 1 with an error), each the
+reference's stack overflow above. Random-token and hand-built texts
+(`lang-adversarial`, the shapes above, every declaration with and without a
+name, `With` blocks and initializers, directives, attributes, continuations,
+the real causes, the file ends, characters JavaScript and Rust disagree on),
+two seeds: 82,713 texts, 82,433 with an error tree, 41,269 read: every tree
+read through the policy equal to the wasm tree, 0 differences, 0 failures, 0
+deferrals outside the policy; with the receiver texts added, 6,894 more, 0
+differences. The same texts on the previous build's walker with the policy
+forced to `Ascii`: 17,093 differences of one seed, every one the parse
+warning, and 2,638 of the added ones, 69 of them an empty receiver and the
+rest the parse warning. The crash check (the walker fed cut and damaged
+VB.NET files, as written and without their mark, and C# and Python files,
+through `extractFile`): 16,659 cases, 0 crashes, 0 errors that were neither
+`defer:` nor `timeout:`.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build,
+both parsers, on one repository per kernel language, four CFML repositories,
+the test fixtures and the VB.NET projects (CompactGUI, staxrip, PCL2,
+SCrawler, the desktop guide's samples): 35 of 36 identical each way; the
+desktop guide's samples identical with the resolver in one process
+(`CODEGRAPH_NO_PARALLEL_RESOLVE=1`), both parsers, since its default-mode
+graph varies from run to run on the previous build against itself (a few
+`references` edges to same-named fields of different samples), the class the
+port checklist records for Roslyn's compiler sources, which are compared the
+same way: identical, both parsers. The every-language sweep over one repository per language:
+the same counts, deferrals and differences per language as the previous
+build, but for VB.NET's own row (PolicyPlus with one damaged copy a file, 188
+texts: 56 deferred before; 1 read from a tree with an error and 55 deferred by
+policy now, 0 differences).
+
+**Speed** (macOS, the machine otherwise idle under one lock):
+
+- Folders with errors, whole-folder extraction on the engine's path, medians
+  of seven interleaved rounds (the previous build's kernel arm, which deferred
+  every file with an error / this build's kernel arm / the reference):
+  SCrawler as written (42 of 314 files with an error, all deferred by policy
+  on both builds) 864.7 / 863.3 / 1,136.2 ms; the copies without a mark of
+  SCrawler (42 of 306) 857.5 / 606.8 / 1,126.3 ms and of Roslyn's test sources
+  (378 of 453) 61,535 / 29,386 / 51,312 ms.
+- Clean path against the previous build, the kernel's own time over the
+  clean files alone (minimum of five passes in one process, the two builds
+  alternating, medians of seven rounds; `vbnet` now asks every text whether
+  it is all ASCII before the parse; no shared code changed): PolicyPlus 70.3
+  → 70.4 ms, staxrip 514.9 → 514.9 ms, SCrawler 318.4 → 317.2 ms, CompactGUI
+  30.8 → 30.7 ms (within 0.4% either way).
+- Large files (the engine's path, best of five, this build against the
+  reference and against the previous build's engine path, which deferred; 0.3
+  / 1.2 / 3.9 MB, all ASCII; ms): many small classes each with one local
+  error 106 / 390 / 1,234 against 188 / 762 / 2,524 and 259 / 1,048 / 3,466;
+  one `InitializeComponent`-like method whose last statement never closes (the
+  error at the end, so the file is parsed twice in full) 79 / 322 / 1,049
+  against 152 / 638 / 2,118 and 188 / 779 / 2,586; one class of many members
+  where a call that never closes leaves the rest of the file to error
+  recovery 853 / 2,839 / 7,062 against 487 / 2,077 / 6,823 and 909 / 3,926 /
+  12,859. The last is slower than the reference, and the parse is why: tree-
+  sitter's recovery of that file costs the native parser what it costs the
+  wasm one (433 / 1,859 / 6,138 ms natively, 444 / 1,908 / 6,349 ms in wasm,
+  as UTF-8 and as UTF-16 alike), and the kernel parses it twice, as UTF-8 and
+  then as UTF-16, where the reference parses once; the walk is a few percent.
+  Four times the size costs 3.3 to 4.3 times the time and 3.25 times the
+  size 2.5 to 3.3 times, on both arms: linear in the size. The clean twins: 32 / 129 / 423, 62 / 247 / 803 and 41 / 167 /
+  542 ms, the same as the previous build's.
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): the three changed places against `extractCall`'s VB.NET
+branch, `extractVbMemberRead` and `vbReceiverPath`, and then every path of the
+reference a VB.NET node reaches against the walker: the dispatch ladder row by
+row, the body walker, the method, function, interface, class-like, enum,
+property, field, variable, delegate, import and package extractors, and the
+docstring walk, which asks tree-sitter for parents and siblings in both
+engines. The decorator pass, which no language gates, was shown to read
+nothing from the grammar itself: an `attribute` is only ever a child of an
+attribute list, never a declaration's own child. The review raised one
+finding, outside the code: the document counted 4 clean damaged copies of one
+Roslyn test file where the logs have 6; it is corrected in the commit as it
+lands.
+
+The reviewer's own build and repositories the runs above did not use
+(CodeConverter 143 files, winforms 138, Mono's VB compiler 4,746; 104, 134 and
+86 of them begin with a byte order mark), each as written and with the mark
+taken off, macOS: random-token and hand-built texts (3,506 hand texts, 3,153
+of them written from the reference's side before the change was reported and
+325 after reading it) 320,402 over two seeds, every tree read equal to the
+wasm tree; `--damage 3`, two seeds, 79,237 texts, 28,196 read from a tree with
+an error; `--scramble 8`, two seeds, 107,462 compares, 82,106 on a tree with
+an error; 0 differences in all three. Taking the mark off moves the damaged
+copies read natively from 78 to 248 in CodeConverter and from 3 to 167 in
+winforms. Whole-project graphs against the previous build: 30 of 30 identical
+(one repository per language, CodeConverter and winforms as written and
+without the mark). The desktop guide's samples on the reviewer's builds: the
+previous build differs from itself in the default mode, twice out of twice,
+and the previous build against this one is identical with the resolver in one
+process, with both parsers. Speed (medians of seven interleaved rounds; the
+previous kernel build → this one): CodeConverter 186.3 → 156.2 ms, winforms
+55.0 → 54.6; without the mark 186.8 → 133.8 and 54.8 → 50.6. Files of 0.3 /
+1.2 / 3.9 MB in four shapes of the reviewer's own: clean ones equal to the
+previous kernel build; broken ones linear and about twice as fast as the
+reference in three (a long method body 69 / 281 / 841 ms against 142 / 568 /
+1,898; very many classes 59 / 238 / 780 against 115 / 459 / 1,518; one class
+of very many members 61 / 246 / 690 against 112 / 439 / 1,412) and slower in
+one (a designer file whose first statement never closes: 1,020 and 4,724 ms
+against 635 and 3,047 at 0.3 and 1.2 MB; at 3.9 MB both engines stop at the
+parser's 10-second limit).
+
+The change was then put on the stack by the reviewer. The tree it was written
+on is main's but for paragraphs the previous landings added to the design
+document, so only that document was merged, keeping every line of both; every
+other file is the reviewed commit's byte for byte, and the one corrected count
+is the only edit. This change was checked as the second of five changes
+stacked on main in the order they land (the Swift grammar fix, VB.NET,
+Terraform, the Erlang reader fix, the closing test of the Defer policy): each
+layer on its own tree, and the whole on the head of the stack. On this
+change's own tree, macOS: the build and the kernel build are clean; `cargo
+test --release` 99 passed; the kernel suites 32 files, 1,371 tests passed. On
+the head of the stack, macOS: the regression gate (`npm run gate`) PASS (174
+projects, 171 growth cases, `expected.json` unchanged); the full suite 1,037
+files passed and 2 skipped, 14,588 tests passed, 0 failed. VB.NET against the
+reference there, full objects in emission order: 140,134 random-token and
+hand-built texts (the reviewer's 3,506 hand texts among them), every tree
+equal to the wasm tree where read, 0 differences. `kernel-parity.mjs --damage
+1 --scramble 4` over CodeConverter and winforms as written, and CodeConverter,
+winforms and Mono's VB compiler sources with their byte order marks taken off:
+6,510 texts, 4,319 compared (2,191 deferred: a text with an error and a
+character outside ASCII), 2,561 on a tree with an error, 0 differences. The
+same sweep over one repository of each language landed before (29 ids in 28
+sweeps): 0 differences. Speed on macOS, whole folders on the engine's path,
+the default route against the reference (medians of seven interleaved rounds,
+node counts equal): CodeConverter 261 → 156 ms, winforms 135 → 55.1 ms, Mono's
+VB compiler without its marks 876 → 417 ms, winforms without its marks
+136 → 50.4 ms (1.67 to 2.70 times the reference's speed).
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,402 tests passed; the error-tree test file and the languages' own test files
+17 files, 1,006 tests passed. VB.NET against the reference in emission order:
+the same five folders with damage, 4,275 texts, 1,044 from a tree with an
+error, 0 differences; 140,134 random-token and hand-built texts, 0
+differences. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on winforms as written and on winforms and Mono's
+VB compiler sources without their marks; CodeConverter's two sweeps lack two
+files with Japanese names that the guest's `tar` did not extract, and macOS
+without those two files gives Windows' lines exactly, the reference's totals
+too. On one repository of each language landed before (29 ids in 28 sweeps)
+the counts are macOS's but for R's lintr, which differs as it did on the
+previous stack (texts with a character Windows' C library takes for a space).
+Speed there, the default route against the reference (medians of three passes,
+arms in turn, twice): CodeConverter 347 → 215 ms, winforms 178 → 80.9 ms,
+Mono's VB compiler without its marks 1,098 → 635 ms (1.62 to 2.20 times). The
+full suite: 1,034 files passed and 5 skipped, 14,489 tests passed, 0 failed.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,402 tests passed; the error-tree and function-pointer test files 887 tests
+passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on the five VB.NET sweeps and on one repository
+of each language landed before (29 ids in 28 sweeps); 49 sweeps in all (12
+more repositories of the languages landed before), 0 differences in VB.NET and
+in the languages landed before, and the reference's own totals are macOS's in
+every sweep macOS ran. The full suite: 1,037 files passed and 2 skipped,
+14,578 tests passed, 0 failed. Speed was not measured on Linux.
+
+## Terraform (policy `Ascii`)
+
+The Terraform grammar (the terraform dialect of tree-sitter-hcl, vendored) has
+a scanner that asks the platform about characters (`iswspace`, `iswalnum`), so
+its UTF-16 tree is the reference's only for an all-ASCII text: `terraform` is
+on `Ascii`, as R and Lua are. A Terraform file (`.tf`, `.tfvars`, `.tofu`;
+`.hcl` is not read) with a parse error and a character outside ASCII still
+defers, with the ordinary `defer:` message; every other file is read natively.
+Every symbol and reference comes from the `visitNode` hook of
+`languages/terraform.ts`: every type list of the extractor is empty and
+`tree-sitter.ts` names Terraform nowhere, so the only shared paths a Terraform
+node reaches are `extract`'s parse warning, `dispatchNode`'s recursion over
+named children (no branch of its ladder names an HCL node kind, an `ERROR`
+included) and `createNode`. The work was the walker (`terraform.rs`) read
+against those, function by function, and a search of the trees for each place
+where the hook reads an absent or EMPTY child, and for each place where the
+walker reads the tree another way than the reference: it takes a node's
+parent from its walk and a node's next named siblings from its parent's list
+of children, where the reference asks tree-sitter (`node.parent`,
+`nextNamedSibling`), because tree-sitter answers both with a descent from the
+root on every call.
+
+**Zero-width nodes.** tree-sitter's sibling search (`ts_node__next_sibling`)
+passes over every child that ends at or before the node's own end: a
+zero-width sibling right after a node (a MISSING token recovery inserted) is
+skipped, and a hidden child whose named children are all such ends the
+search. Between two nodes that each have a width the answer is the parent's
+next named child, as the walker's list says. The walker now takes the list's
+next entry only while the node and that entry both have a width, and from the
+first zero-width one on asks tree-sitter itself; the `.tfvars` branch asks
+tree-sitter for the parent of a zero-width attribute. Measured on the
+reference's own trees (wasm), over 160,192 texts built for it (152,705 with an
+error): for every named node, its `nextNamedSibling` and its parent's next
+named child differ in tens of thousands of places, every time with one of the
+two zero-width, never between two nodes with a width; `node.parent` and the
+node the walk came from never differ. In 100,000 of those texts, written to
+put short runs of tokens where the hook reads chains, no reference chain and
+no provider selection comes out differently from the two readings, and no
+attribute is zero-width: the change is for exactness, not a difference a text
+was seen to reach.
+
+| Shape (in a tree with an error) | The reference | Where | The walker | Change |
+|---|---|---|---|---|
+| no symbol survived the parse (`= = =`, a broken block of an unknown type) | warns `parse produced no symbols (tree has errors)`; every node but the file is a symbol | `extract` | emitted nothing | `no_symbols_warning` when only the file node was made |
+| a provider selection whose head is a zero-width MISSING identifier (`provider = .:`, `provider = ()`, `providers = { aws = () }`) | `providerSelectionFromExpr` returns the head's text, `''`, and `if (sel)` makes no reference | `emitProviderSelectionRef`, `emitModuleProvidersRefs` | a reference named `provider.` | the empty string is no selection |
+| a zero-width node beside a reference chain or a provider selection's chain | `nextNamedSibling`, which passes over a zero-width node at the node's end | `emitRefFromVariableExpr`, `providerSelectionFromExpr` | the parent's next named child | tree-sitter's own search from the first zero-width node on (no text reached a different result) |
+| a zero-width attribute in a `.tfvars` file | `node.parent`, `node.parent.parent` | the hook | the walk's parent and grandparent | tree-sitter's `parent` for a zero-width attribute (no text reached it) |
+| a block whose first named child is no identifier, or whose type is the empty string | `readBlockHeader` returns null or the type `''`; the hook declines and the block is walked | the hook | the same | none |
+| a label that is an empty string, a template without a literal, an interpolation or a directive only | `stringLitValue` is `''` or the first literal's text; `describeBlock`'s `!first` / `!second` decline `''` | `readBlockHeader`, `describeBlock` | the same | none |
+| an `ERROR` among a block's labels | ends the label run (`else break`) | `readBlockHeader` | the same | none |
+| a block without its `{` or its `}`, a body that is an `ERROR` only, an `ERROR` in a body, an object or a tuple | `getBlockBody` is the first `body` child or none; the loops read named children by kind and pass over the rest; the breadth-first walks descend into an `ERROR` like any node | the hook's readers | the same | none |
+| an attribute whose name is a zero-width MISSING identifier | a local named `''` makes no node (`createNode`); a module input is `module.M:var.`; a `.tfvars` attribute is `var.` | `emitLocals`, `emitModuleWiring`, the hook | the same | none |
+| a reference whose head or attribute is a zero-width MISSING identifier (`.foo.bar`, `aws_x.y.`, `var.`) | the head `''` reads as a resource type (`.foo`); an attribute `''` is pushed and `attrs[0] ?` declines it | `emitRefFromVariableExpr`, `qualifyReference` | the same | none |
+| an alias or a module source that is no string literal, a broken string, a call | the first `string_lit` anywhere under the expression, breadth-first; `''` is no alias and no local path | `readStringAttr`, `findStringLit`, `emitModuleWiring` | the same | none |
+| a template, a directive or a heredoc that never closes, a heredoc identifier the scanner cannot save | the rest of the file is read as the tree holds it | every reader | the same | none |
+| a Terraform text with an error and a character outside ASCII | — | — | defers (`Ascii`) | none |
+
+Searched for and not reached (the 160,192 texts above and the hand-built ones):
+a PHANTOM tree (`hasError` with no `ERROR` and no MISSING node; none
+found); a zero-width attribute; a reference chain or a provider selection that
+the parent's list and `nextNamedSibling` read differently. The walker is
+tree-sitter's own reading at each of them.
+
+Read against the reference with no change needed: `readBlockHeader` (the type
+by kind, the labels by kind, `stringLitValue`'s first `template_literal`);
+`getBlockBody`; `describeBlock` and the provider alias (`if (alias)`,
+`readStringAttr`'s first attribute of the name, an alias of `''` none);
+`emitLocals`; `emitReferencesInBody` (the skipped top attributes: a name that
+is `''` is never skipped, and the empty set of a variable, output or provider
+skips nothing) and `collectReferences`; `emitRefFromVariableExpr` and
+`qualifyReference` (`BUILTIN_HEADS` and `BUILTIN_KEYWORDS` by key; every
+`attrs[i] ?` on the empty string); `emitModuleWiring` (`MODULE_META_ARGS` by
+key, `''` no meta-argument); `findStringLit`; the `.tfvars` branch (case
+sensitive on the path, consumed with or without an identifier); `createNode`
+and the qualified name (the hook's own). `terraform.ts` keeps no state between
+files or calls: its three module-level sets are read by key, never iterated;
+it has no `preParse`, no function-value spec, no docstring hook, and is in
+none of the value-reference, type-annotation and static-member lists, so the
+value-reference flush and its look at a scope's next sibling are not
+Terraform's. No pattern, `trim()` or `split` of the reference reads a
+Terraform text: only `endsWith('.tfvars')` on the path, `startsWith('./')` on
+a module source and `includes(':')` on a reference name.
+
+Shapes left deferring: a Terraform file with a parse error and a character
+outside ASCII (policy).
+
+Reference bugs met and kept: none new. (The ones the port already preserves
+are listed at the top of `terraform.rs` and in the Terraform port checklist.)
+Two faults of the grammar are the same in both engines and stay: a heredoc
+whose identifier is longer than 127 characters is lost (its file has an error
+and is now read natively, as the reference reads it), and an identifier with a
+letter outside ASCII is an error.
+
+### Results for Terraform
+
+All measured on the walker of this change (macOS, Apple silicon).
+
+**Where the errors are.** Real Terraform almost never has one (on the
+reference's tree): terraform-aws-vpc (77 files), terraform-aws-eks (87),
+terraform-google-kubernetes-engine (541), cloudposse's
+terraform-aws-components (1,809), tree-sitter-hcl's 1,749 examples of real
+code, trivy (45), terraform-docs (27), tfupdate (3) and three cookiecutter
+templates of Terraform modules (22 files, their moustaches inside strings)
+have none; hashicorp/terraform 4 of 1,814 and opentofu 3 of 1,493 (their
+deliberately invalid test inputs), terraform-ls 14 of 520 (a language
+server's test inputs), terraform-config-inspect 1 of 22 and infracost 6 of
+682 (test inputs). The files with many errors are test inputs written to be
+wrong: HCL's specification tests and fuzzing inputs read as `.tf`, 39 of 53,
+and the parser fixtures of HCL 1, 27 of 83 (tree-sitter-hcl's own test
+corpus, split into its 102 examples, has none). Of those 94 files 92 are all
+ASCII and now read natively; 2 still defer by policy (HCL's specification
+tests), and neither begins with a byte order mark.
+
+**Parity, real code** (`kernel-parity.mjs --lang terraform`, then the
+emission-order check over the same files): the seventeen folders above, 9,133
+files, 92 read from a tree with an error, 2 deferred (a parse error and a
+character outside ASCII); 0 differences and 0 kernel failures, in sets and in
+emission order. (hashicorp/terraform's and opentofu's folders, the language's
+own implementations, were compared file by file only, never indexed whole.)
+
+**Parity, damaged and scrambled code** (the same folders): `--damage 3` with
+seeds 101 and 202, 54,798 damaged texts (73,064 compares with the files as
+written), 19,549 read from a tree with an error, 4,015 deferred by policy; 51
+texts differ, every one outside ASCII with a CLEAN native tree that differs
+on the base build too (a wide space, U+0085 and the like in a name: the
+scanner class, not a tree with an error). Each seed also has one copy that
+equals the copy before it, of a text that defers: the route point's one-slot
+memo answers the repeat with a null, counted with the deferrals. `--scramble
+7` with seeds 303 and 404, 146,128 scrambled texts, 66,407 read from a tree
+with an error, 58,996 deferred by policy; 0 differences, 0 kernel failures, 0
+timeouts. Random-token and hand-built texts (`lang-adversarial`, two seeds;
+the shapes above, the provider and module readers, broken templates and
+heredocs, the 1,427 texts the row searches found, the characters JavaScript
+and Rust disagree on, CRLF, a lone CR, NUL): 137,504 texts, 137,245 with an
+error tree, 62,321 deferred by policy; every tree read through the policy
+equal to the wasm tree; 0 differences but one text of the scanner class
+(U+0085 inside a label, a clean tree, the same on the base), 0 failures, 0
+deferrals outside the policy. The same texts of one seed on the previous
+build's walker with the policy forced to `Ascii`: 35,038 differences in the
+parse warning and 80 in the references (`provider.`, the empty selection).
+The crash check (the walker fed cut and damaged hashicorp/terraform,
+opentofu, cloudposse and HCL files, and Python, Ruby and Nix files as
+Terraform, through `extractFile`): 12,888 cases, 0 crashes, 0 errors that
+were neither `defer:` nor `timeout:`.
+
+**Nothing else moved:** `compare-graphs.mjs` against the previous build,
+both parsers, on one repository per kernel language, four CFML repositories
+and the test fixtures: 31 of 31 graphs identical each way; thirteen Terraform
+folders (terraform-aws-eks, terraform-google-kubernetes-engine,
+terraform-aws-components, terraform-ls, tree-sitter-hcl's examples and corpus,
+HCL's specification tests, HCL 1's fixtures, infracost,
+terraform-config-inspect, trivy, terraform-docs, the cookiecutter templates),
+both parsers: 13 of 13 identical. The every-language sweep over one
+repository per language (one damaged copy of each file, seed 3): the same
+counts, deferrals and differences per language as the previous build, but for
+Terraform's own row (terraform-aws-vpc, 153 texts: 45 deferred before; 40
+read from a tree with an error and 5 deferred by policy now, 0 differences).
+
+**Speed** (macOS, the machine otherwise idle under one lock):
+
+- Folders with errors, whole-folder extraction on the engine's path, medians
+  of seven interleaved rounds (the previous build's kernel arm, which deferred
+  every file with an error / this build's kernel arm / the reference): HCL's
+  specification tests 5.0 / 2.4 / 6.8 ms, HCL 1's fixtures 6.4 / 3.0 / 6.4 ms,
+  terraform-ls 64.6 / 61.7 / 116.3 ms.
+- Clean path, the kernel's own time over the clean files alone (minimum of
+  five passes in one process, the arms rotating, medians of seven rounds;
+  `terraform` now asks every text whether it is all ASCII before the parse):
+  the previous build / the previous build with Terraform put on `Ascii` for
+  the run / this build, terraform-aws-vpc 66.7 / 66.7 / 66.9 ms,
+  terraform-aws-components 753.3 / 754.4 / 757.5 ms,
+  terraform-google-kubernetes-engine 276.1 / 276.3 / 281.1 ms,
+  terraform-aws-eks 72.2 / 72.2 / 72.5 ms: the policy costs 0.0 to 0.1%, this
+  build 0.3 to 1.8%. The width checks are made on trees with an error only;
+  the walker of this build against the previous walker built into this tree
+  (a binary each, the same text): -0.9, +0.4, +2.0 and +0.6% on the four, and
+  on the third, file by file (the minimum of nine passes a file, summed),
+  +0.45%.
+- Large files (one generated file a shape at 0.3, 1.2 and 3.9 MB; the kernel
+  alone best of three, the reference and the previous build's engine path,
+  which parses natively, defers and hands the file to the reference): many
+  small resource blocks, three of them broken, kernel 115 / 467 / 1,517 ms,
+  reference 110 / 1,197 / 8,213 ms, the previous build 164 / 1,364 / 9,753
+  ms; one `locals` map that ends in an error (parsed twice in full; the error
+  leaves no local), kernel 103 / 419 / 1,357 ms, reference 258 / 1,097 / 3,809
+  ms, the previous build 353 / 1,327 / 4,706 ms; many `module` blocks with
+  providers and inputs, three broken, kernel 90 / 361 / 1,181 ms, reference
+  119 / 1,938 / 18,157 ms, the previous build 163 / 1,727 / 19,229 ms; one
+  resource whose user data is one very long heredoc of interpolations, an
+  error after it, kernel 110 / 445 / 1,457 ms, reference 2.2 s at 0.3 MB, the
+  previous build 1.7 s at 0.3 MB. Four times the size costs four times the
+  time on the kernel, broken or clean (the clean twins 52 / 217 / 695, 61 /
+  253 / 831, 53 / 214 / 689 and 57 / 238 / 786 ms), so a broken file costs the
+  kernel 1.6 to 2.2 times its clean twin, mostly the second parse. The
+  reference grows faster on four of the shapes, and not in its parse: the wasm
+  parse of the heredoc file alone is linear (74 / 298 / 979 ms) while the
+  reference takes 1.9 s for the clean heredoc at 0.3 MB and 21.3 s at 1.2 MB,
+  and the clean `locals` map 2.8 s and 44.8 s (its parse 74 / 293 / 943 ms):
+  each `nextNamedSibling` the reference asks finds its node's parent from the
+  root, across every element of the map or the template before it. The kernel
+  reads those siblings from the parent's list, which is why it stays linear
+  (and why the reference arm at 3.9 MB for those two shapes was not run).
+
+**The review** (a second model, on its own build and on repositories the runs
+above did not use): the whole change to the walker against
+`languages/terraform.ts`: the two callers of the provider selection (`if
+(sel)`), the selection reader rewritten on the sibling iterator, line for line
+against `providerSelectionFromExpr`, the parse warning, and the
+variable-definitions file's top-level test. The sibling iterator's rule was
+checked against tree-sitter's own source (version 0.25.10,
+`ts_node__next_sibling`): the search skips every child that ends at or before
+the node's end, so only a zero-width node sitting there is passed over, and
+between two nodes with a width the parent's next named child is the answer.
+The width checks run only when the tree has an error; on a clean tree the
+walker is the previous one, so a clean file cannot read differently because of
+them. The review raised no finding.
+
+The reviewer's own build and repositories the runs above did not use (checkov
+1,577 files, cloud-foundation-fabric 1,233, terragrunt 1,257, tflint 131,
+terraform-aws-iam 99), macOS: random-token and hand-built texts, each hand
+text read as `.tf`, `.tfvars` and `.tofu` (3,065 hand texts, 2,481 of them
+written from the reference's side before the change was reported and 588 after
+reading it), 294,409 over two seeds, every tree read equal to the wasm tree;
+`--damage 3`, two seeds, 33,455 texts, 10,031 read from a tree with an error;
+`--scramble 8`, two seeds, 46,223 compares, 35,100 on a tree with an error, 0
+differences. 108 of the random and hand-built texts and 9 of the damaged
+copies differ, and each of the 117 was run on the previous build as well:
+every one holds a character outside ASCII, has a clean native tree, and
+differs there in the same way (below). Whole-project graphs against the
+previous build: 31 of 31 identical (one repository per language and the five
+above). Speed on clean code (medians of seven interleaved rounds; the previous
+kernel build → this one): cloud-foundation-fabric 506.7 → 507.6 ms, checkov
+488.8 → 486.4, terragrunt 51.0 → 51.4, terraform-aws-iam 33.0 → 33.1. Files of
+0.3 / 1.2 / 3.9 MB in five shapes of the reviewer's own: clean ones equal to
+the previous kernel build; broken ones linear and under the reference at every
+size (very many blocks 235 / 1,147 / 3,737 ms against 273 / 1,291 / 4,292; one
+`locals` block of very many attributes 58 / 217 / 700 against 121 / 493 /
+1,651; very many `module` blocks 83 / 338 / 1,115 against 112 / 442 / 1,524; a
+heredoc that never ends 96 / 388 / 1,291 against 109 / 6,628 / 50,951; a
+variable-definitions file 169 / 687 / 2,230 against 234 / 1,006 / 3,224).
+
+The change was then put on the stack by the reviewer: VB.NET below it on the
+stack touches the same shared files, so the shared test file, the changelog,
+the document and the policy table were merged keeping every change, this
+change's section of the test file under the next letter (2x); the walker, its
+own tests and its fixtures are the reviewed commit's byte for byte. This
+change was checked as the third of five changes stacked on main in the order
+they land (the Swift grammar fix, VB.NET, Terraform, the Erlang reader fix,
+the closing test of the Defer policy): each layer on its own tree, and the
+whole on the head of the stack. On this change's own tree, macOS: the build
+and the kernel build are clean; `cargo test --release` 99 passed; the kernel
+suites 32 files, 1,405 tests passed. On the head of the stack, macOS: the
+regression gate (`npm run gate`) PASS (174 projects, 171 growth cases,
+`expected.json` unchanged); the full suite 1,037 files passed and 2 skipped,
+14,588 tests passed, 0 failed. Terraform against the reference there, full
+objects in emission order: 127,136 random-token and hand-built texts (the
+reviewer's 3,065 hand texts among them, each read as `.tf`, `.tfvars` and
+`.tofu`), every tree equal to the wasm tree where read; 65 differ, each a text
+outside ASCII with a clean native tree, and each differs on main's build in
+the same way (every one was written out and run on both). `kernel-parity.mjs
+--damage 1 --scramble 4` over cloud-foundation-fabric, terraform-aws-iam,
+terragrunt and tflint: 16,320 texts, 11,362 compared (4,958 deferred: a text
+with an error and a character outside ASCII), 6,477 on a tree with an error; 2
+damaged copies differ, each with a U+2028 at the edge of a quoted name or
+string in a file with no error, and each the same on main's build. The same
+sweep over one repository of each language landed before (29 ids in 28
+sweeps): 0 differences. Speed on macOS, whole folders on the engine's path,
+the default route against the reference (medians of seven interleaved rounds,
+node counts equal): terraform-aws-iam 62.8 → 32.9 ms, terragrunt 92.0 → 51.2
+ms, cloud-foundation-fabric 1,002 → 504 ms, checkov 884 → 485 ms (1.80 to 1.99
+times the reference's speed).
+
+**Windows 11 (ARM64, MSVC), the head of the stack, with the host quiet:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,402 tests passed; the error-tree test file and the languages' own test files
+17 files, 1,006 tests passed. Terraform against the reference in emission
+order: the same four repositories with damage, 10,517 texts, 3,084 from a tree
+with an error, 1 difference; 127,136 random-token and hand-built texts, 115
+differences. Each of the 116 holds one no-break space (U+00A0) or one ogham
+space mark (U+1680), which Windows' C library takes for a space and the wasm
+parser does not: the native parser's tree is clean there, so the kernel reads
+the text from it, where the reference's tree has an error or another shape,
+and the text differs from the reference on main's build on Windows as on this
+one (every one was written out and run on both). It is the known class in
+which the two parsers disagree on a text outside ASCII, not a read of a tree
+with an error. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on terraform-aws-iam; the other three differ by
+texts of that kind: one more damaged copy with a U+00A0 differs in terragrunt
+(the same on main's build), Windows reads four texts that macOS defers, and
+the two copies with a U+2028 that differ on macOS do not differ on Windows.
+Speed there, the default route against the reference (medians of three passes,
+arms in turn, twice): terragrunt 118 → 68.4 ms, cloud-foundation-fabric
+1,187 → 611 ms (1.72 to 1.94 times). The full suite: 1,034 files passed and 5
+skipped, 14,489 tests passed, 0 failed.
+
+**Linux (Docker, arm64, `node:22-bookworm`), the head of the stack:** the
+kernel builds; `cargo test --release` 99 passed; the kernel suites 31 files,
+1,402 tests passed; the error-tree and function-pointer test files 887 tests
+passed. `kernel-parity.mjs --damage 1 --scramble 4` with one seed gives
+macOS's counts line for line on the four Terraform repositories, the two
+damaged copies that differ on macOS included (each differs on main's image in
+the same way), and on one repository of each language landed before (29 ids in
+28 sweeps); 49 sweeps in all (12 more repositories of the languages landed
+before), and the reference's own totals are macOS's in every sweep macOS ran.
+The full suite: 1,037 files passed and 2 skipped, 14,578 tests passed, 0
+failed. Speed was not measured on Linux.
+
 ## The recipe: moving one more language off `Defer`
+
+No language id is on `Defer` today; this is the path of a language added to
+the kernel later, which starts there.
 
 1. **Read the reference with one question**: what does each step do when a
    child, a field or a text it expects is absent, empty, an `ERROR` node or a

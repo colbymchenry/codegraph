@@ -31,9 +31,9 @@
  * which the kernel reads itself (kernel-error-tree-parity.test.ts has more).
  *
  * Every wasm extraction here uses a path no other wasm extraction in this
- * process used: languages/erlang.ts keeps its per-file facts in module
- * state keyed by path (checklist Q1), so extracting one path twice is not
- * what an index does.
+ * process used. That was needed while languages/erlang.ts kept its per-file
+ * facts past one extraction (checklist Q1, fixed); a path read twice is now
+ * covered by erlang-reextraction.test.ts.
  *
  * The full-repo sweeps live in scripts/kernel-parity.mjs (cowboy / ejabberd /
  * emqx for the gate); this suite keeps the invariant alive in `npm test`.

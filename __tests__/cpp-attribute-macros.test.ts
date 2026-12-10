@@ -31,6 +31,7 @@ import {
   blankCppDeclaratorAttributeMacros,
   blankCppLeadingAttributeMacros,
   blankLoneMacroLines,
+  OBJC_LONE_MACROS,
   cppExtractor,
 } from '../src/extraction/languages/c-cpp';
 
@@ -144,6 +145,73 @@ describe('C++ attribute-macro blanks', () => {
       'bool operator==(const A& a) const ABSL_MUST_USE_RESULT;',
       ['ABSL_MUST_USE_RESULT']
     );
+  });
+
+  it('reads a run of macro lines once, and a macro inside one\'s arguments on its own', () => {
+    // Each line's `)` starts a run of every line after it, which ends at the `}` and is no
+    // attribute; the `)` of `g()` inside the arguments starts a run of its own, which is.
+    expectBlanked(blankCppTrailingAttributeMacros, 'namespace a {\nENTRY(a)\nENTRY(void g() GUARD_X;)\nENTRY(c)\n}\n', ['GUARD_X']);
+    expectBlanked(blankCppTrailingAttributeMacros, 'namespace a {\nENTRY(void g() GUARD_X;)\nENTRY(b)\nENTRY(c)\n}\n', ['GUARD_X']);
+    // A run that ends where a declarator may end is blanked whole, blank lines and all.
+    expectBlanked(blankCppTrailingAttributeMacros, 'void f()\r\nENTRY(1)\r\nENTRY(2)\r\n\r\nENTRY(3)\r\n{}\r\n', ['ENTRY(1)', 'ENTRY(2)', 'ENTRY(3)']);
+    expect(blankCppTrailingAttributeMacros('MACRO_X(a) ENTRY(b) ENTRY(c) {}\n')).toBe('MACRO_X(a) ENTRY(b) ENTRY(c) {}\n');
+    // Thousands of lines, each line's run the rest of the one before it.
+    const lines = Array.from({ length: 3000 }, (_, i) => (i % 500 === 7 ? `ENTRY(void g${i}() GUARD_${i};)\n` : `ENTRY(Klass${i}, field${i})\n`));
+    const guards = lines.filter((l) => l.includes('GUARD_')).map((l) => /GUARD_\d+/.exec(l)![0]);
+    expect(guards).toHaveLength(6);
+    expectBlanked(blankCppTrailingAttributeMacros, `namespace a {\n${lines.join('')}}\n`, guards);
+  });
+
+  it('reads a declarator\'s run of macros once, and a macro inside one\'s arguments on its own', () => {
+    expect(blankCppDeclaratorAttributeMacros('return x FOO_A FOO_B(1) FOO_C;\n')).toBe('return x FOO_A FOO_B(1) FOO_C;\n');
+    expectBlanked(blankCppDeclaratorAttributeMacros, 'int x FOO_A FOO_B(1) FOO_C;\n', ['FOO_A FOO_B(1) FOO_C']);
+    expectBlanked(blankCppDeclaratorAttributeMacros, 'int x FOO_A(int y GUARD_Y) FOO_B +\n', ['GUARD_Y']);
+    // The second line's run is the end of the first line's, which ends at `+`; its own ends at `;`.
+    expect(blankCppDeclaratorAttributeMacros('int x FOO_A FOO_B FOO_C +\nint y FOO_B FOO_C;\n')).toBe('int x FOO_A FOO_B FOO_C +\nint y            ;\n');
+    const lines = Array.from({ length: 3000 }, (_, i) => (i % 500 === 7 ? `FOO_A(int y${i} GUARD_${i})\n` : `FIELD_${i}\n`));
+    const guards = lines.filter((l) => l.includes('GUARD_')).map((l) => /GUARD_\d+/.exec(l)![0]);
+    expect(guards).toHaveLength(6);
+    expectBlanked(blankCppDeclaratorAttributeMacros, `int x\n${lines.join('')}+ 1;\n`, guards);
+  });
+
+  it('reads a run of leading macros once: the run ends after the farthest macro a declaration follows', () => {
+    expectBlanked(blankCppLeadingAttributeMacros, 'FOO_A\nFOO_B\nstatic int f();\n', ['FOO_A', 'FOO_B']);
+    expectBlanked(blankCppLeadingAttributeMacros, 'FOO_A\r\nFOO_B\r\nint x;\r\n', ['FOO_A', 'FOO_B']);
+    expectBlanked(blankCppLeadingAttributeMacros, 'FOO_A\nFOO_B\nFoo* bar(int);\nBAR_C\nBAR_D\n+ x;\n', ['FOO_A', 'FOO_B']);
+    // `FOO_C x;` declares `x` of the type `FOO_C`: the run before it ends there.
+    expectBlanked(blankCppLeadingAttributeMacros, 'A_B Any::Impl_::Impl_(int);\nFOO_A\nFOO_B\nFOO_C x;\n', ['A_B', 'FOO_A', 'FOO_B']);
+    expectBlanked(blankCppLeadingAttributeMacros, '[[nodiscard]] PROTOBUF_A PROTOBUF_B Ptr<T> Make(int);\n', ['PROTOBUF_A PROTOBUF_B']);
+    // `FOO_B FOO_C [` could declare `FOO_C`, and `[[` opens one: the run ends at the farther
+    // (on one line: the next match starts at a line's start).
+    expectBlanked(blankCppLeadingAttributeMacros, 'FOO_A FOO_B FOO_C [[nodiscard]] int f();\n', ['FOO_A FOO_B FOO_C']);
+    // Thousands of lines: each line's run is the rest of the one before it, to the next declaration.
+    const lines = Array.from({ length: 3000 }, (_, i) => (i % 500 === 7 ? `FOO_X${i} x;\n` : `PLAIN_${i}\n`));
+    const out = blankCppLeadingAttributeMacros(lines.join('')).split('\n');
+    expect(out).toEqual([...lines.map((l, i) => (i < 2507 && !l.startsWith('FOO') ? ' '.repeat(l.length - 1) : l.slice(0, -1))), '']);
+  });
+
+  it('blanks lines of lone macros as it did, reading each line once', () => {
+    expect(blankLoneMacroLines('int x;\nFOO_A\nFOO_B\nFOO_C\nint y;\n')).toBe('int x;\n     \n     \n     \nint y;\n');
+    // The line above a macro is the nearest one left with code: `FOO_A`, kept, is FOO_B's.
+    expect(blankLoneMacroLines('int x =\nFOO_A\nFOO_B\nint y;\n')).toBe('int x =\nFOO_A\n     \nint y;\n');
+    // The code below is read past comments, with what a comment opened above it still open.
+    expect(blankLoneMacroLines('int x;\nFOO_A\n/* open\nFOO_B\n+ */ b\n')).toBe('int x;\n     \n/* open\nFOO_B\n+ */ b\n');
+    expect(blankLoneMacroLines('int x;\nFOO_A\n/* open\nFOO_B\n/* again\nFOO_C\n*/\nint y;\n')).toBe('int x;\n     \n/* open\n     \n/* again\nFOO_C\n*/\nint y;\n');
+    // The comments of the line above are read off its code, and a lone CR ends what `//` takes.
+    expect(blankLoneMacroLines('int x; a /* b /* c // d\nFOO_A\nint y;\n')).toBe('int x; a /* b /* c // d\n     \nint y;\n');
+    for (const kept of ['int x; a // b \r c ,\nFOO_A\nint y;\n', 'int x; a /* b */ ,\nFOO_A\nint y;\n']) expect(blankLoneMacroLines(kept)).toBe(kept);
+    // A comment after a lone CR is read for its own close: the line's code ends in `c`.
+    expect(blankLoneMacroLines('int s; /* a \r b */ c /* , */\nFOO_A\nint y;\n')).toBe('int s; /* a \r b */ c /* , */\n     \nint y;\n');
+    expect(blankLoneMacroLines('{\nOF_X\n}\nNS_ASSUME_NONNULL_BEGIN\n@interface X\n', OBJC_LONE_MACROS)).toBe('{\nOF_X\n}\n                       \n@interface X\n');
+    // Objective-C keeps a body's sole macro: once the first is blanked, the second is that.
+    expect(blankLoneMacroLines('{\nOF_A\nOF_B\n}\n', OBJC_LONE_MACROS)).toBe('{\n    \nOF_B\n}\n');
+    // Thousands of lines, a continued line among them now and then.
+    const lines = Array.from({ length: 3000 }, (_, i) => (i % 500 === 7 ? `int y${i} =\n` : `PLAIN_${i}\n`));
+    const want = lines.map((l, i) => (l.startsWith('PLAIN') && i % 500 !== 8 ? `${' '.repeat(l.length - 1)}\n` : l)).join('');
+    expect(blankLoneMacroLines(`int x;\n${lines.join('')}int z;\n`)).toBe(`int x;\n${want}int z;\n`);
+    // One long line of comment marks above a macro.
+    const marks = `int x; ${'a /* '.repeat(20_000)}b`;
+    expect(blankLoneMacroLines(`${marks}\nFOO_A\nint y;\n`)).toBe(`${marks}\n     \nint y;\n`);
   });
 
   it('leaves statements, casts and macro calls followed by macros alone', () => {

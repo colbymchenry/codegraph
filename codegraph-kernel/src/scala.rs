@@ -22,9 +22,22 @@
 //! keep only the FIRST parameter list and type params win the `parameters`
 //! field; static-member WRITES emit (unlike kotlin); infix calls are
 //! invisible; `derives` emits nothing; value-ref same-name targets take the
-//! LAST registration. Positions in UTF-16 code units. Files with parse errors
-//! defer to wasm — including scala-3 PHANTOM hasError files (flag-true, zero
-//! ERROR nodes): trust the flag.
+//! LAST registration. Positions in UTF-16 code units.
+//!
+//! Trees with errors (policy `Ascii`, crate::tree): an all-ASCII file whose
+//! tree has an error is parsed again as UTF-16, the reference's own tree, and
+//! walked like any other, scala-3 PHANTOM hasError trees (flag-true, no ERROR
+//! and no MISSING node) included: the reference reads such a tree as it
+//! stands, and only its parse warning (`tree::no_symbols_warning`) reads the
+//! flag. A file with an error and a character outside ASCII still defers. What
+//! a tree with errors reaches that a clean one did not (each the reference's
+//! text, docs/design/kernel-error-trees.md, Scala's table): a `val` / `var`
+//! whose pattern names nothing (`val = 1`) is no hook's (`if (!name) return
+//! false`) and is walked as any node; a supertype or a `new` whose type is a
+//! zero-width MISSING node names nothing (`if (name)`); a `def` without a name
+//! in a class is a method named `<anonymous>`; an import's children are walked
+//! after it; JavaScript's `trim()`, `\s` and ASCII `\w` wherever the reference
+//! reads a text with them.
 
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
@@ -61,7 +74,7 @@ fn is_literal_receiver(kind: &str) -> bool {
             | "float_literal" | "int_literal" | "decimal_integer_literal" | "real_literal"
             | "char_literal" | "character_literal" | "rune_literal" | "regex" | "regex_literal"
             | "true" | "false" | "boolean_literal" | "bool_literal" | "none" | "null" | "nil"
-            | "null_literal" | "undefined"
+            | "nil_literal" | "null_literal" | "undefined"
             | "list" | "list_literal" | "array" | "array_literal" | "array_creation_expression"
             | "dictionary" | "dict_literal" | "object" | "tuple" | "set"
     )
@@ -92,10 +105,11 @@ fn is_scala_builtin(name: &str) -> bool {
     )
 }
 
-/// extractScalaReturnType's simple-name gate (`/^[A-Za-z_]\w*$/`).
+/// extractScalaReturnType's simple-name gate (`/^[A-Za-z_]\w*$/`): JavaScript's
+/// `\w` is ASCII, the `regex` crate's Unicode (`def f(): Fooé` names no type).
 fn simple_type_name_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[A-Za-z_]\w*$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").unwrap())
 }
 /// extractScalaReturnType's generic-args strip (`/\[[^\]]*\]/g`).
 fn bracket_args_re() -> &'static Regex {
@@ -112,10 +126,11 @@ fn starts_upper_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[A-Z]").unwrap())
 }
-/// JS `\s+` for the re-encode/return-type strips (Unicode whitespace).
-fn ws_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\s+").unwrap())
+/// `.replace(/\s+/g, '')`: every JavaScript whitespace character dropped (the
+/// re-encode's inner callee, the return type). U+FEFF is one, U+0085 is not:
+/// the reverse of `char::is_whitespace` for both.
+fn strip_js_space(s: &str) -> String {
+    s.chars().filter(|c| !util::is_js_space(*c)).collect()
 }
 
 struct Scope {
@@ -174,9 +189,9 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(scala) failed: {e}"))?;
-    // Defers a tree with an error (policy `Defer`, crate::tree) on the flag,
-    // which includes scala-3 PHANTOMS (flag-true, zero ERROR nodes): the flag
-    // is the test, never node-scanning.
+    // Policy `Ascii` (crate::tree): an all-ASCII text with an error comes back
+    // as its UTF-16 tree, the reference's, scala-3 PHANTOMS (flag-true, no
+    // ERROR and no MISSING node) included; one outside ASCII defers.
     let tree = crate::tree::parse(&mut parser, source, "scala")?;
 
     let mut w = Walker {
@@ -231,8 +246,16 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     w.flush_value_refs(tree.root_node());
     w.stack.pop();
 
+    // TreeSitterExtractor.extract: a tree with an error that gave no symbol
+    // carries the reference's parse warning. Every node but the file node is
+    // a symbol (an import node too); Scala has no re-export imports to discount.
+    let errors = if tree.root_node().has_error() && w.node_ids.len() <= 1 {
+        w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else {
+        NONE_STR
+    };
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let meta = build_meta(&w.tables, w.arena.len(), NONE_STR, duration_ms);
+    let meta = build_meta(&w.tables, w.arena.len(), errors, duration_ms);
     Ok(EmitOut {
         meta,
         nodes: w.tables.nodes,
@@ -258,11 +281,17 @@ impl<'t> Walker<'t> {
     fn top_row(&self) -> u32 {
         self.stack.last().map(|s| s.row).unwrap_or(0)
     }
-    /// isInsideClassLikeNode (:1486) — stack-top kind only.
+    /// isInsideClassLikeNode — stack-top kind only. (`union` and `enum_member`
+    /// are never on a Scala walk's stack: the reference's list, kept whole.)
     fn inside_class_like(&self) -> bool {
         self.stack
             .last()
-            .map(|s| matches!(s.kind, "class" | "struct" | "interface" | "trait" | "enum" | "module"))
+            .map(|s| {
+                matches!(
+                    s.kind,
+                    "class" | "struct" | "union" | "interface" | "trait" | "enum" | "module" | "enum_member"
+                )
+            })
             .unwrap_or(false)
     }
 
@@ -452,15 +481,15 @@ impl<'t> Walker<'t> {
         }
     }
 
-    /// extractScalaReturnType (scala.ts:56-67).
+    /// extractScalaReturnType (scala.ts): JavaScript's `trim()` and `\s`.
     fn return_type_of(&self, node: Node<'t>) -> Option<String> {
         let rt = node.child_by_field_name("return_type")?;
-        let raw = self.text(rt).trim();
+        let raw = util::js_trim(self.text(rt));
         if raw.starts_with("this.") {
             return None;
         }
         let base = bracket_args_re().replace_all(raw, "");
-        let base = ws_re().replace_all(&base, "");
+        let base = strip_js_space(&base);
         let last = base.split('.').next_back()?;
         if last.is_empty() || !simple_type_name_re().is_match(last) {
             return None;
@@ -571,8 +600,10 @@ impl<'t> Walker<'t> {
                 // plain path → false → children re-visited (nothing matches).
             }
             "import_declaration" => {
+                // The reference leaves skipChildren false after extractImport:
+                // the children are walked (identifiers on a clean tree, and
+                // whatever error recovery put in a broken import).
                 self.extract_import(node);
-                return; // skipChildren
             }
             "call_expression" => {
                 self.extract_call(node);
@@ -601,9 +632,12 @@ impl<'t> Walker<'t> {
         match node.kind() {
             "val_definition" | "var_definition" => {
                 let is_val = node.kind() == "val_definition";
+                // `if (!name) return false`: a pattern that is a zero-width
+                // MISSING identifier (`val = 1`) names nothing, and the node is
+                // no hook's: the ladder walks it as any node.
                 let name = match self.val_var_name(node) {
-                    Some(n) => n.to_string(),
-                    None => return false,
+                    Some(n) if !n.is_empty() => n.to_string(),
+                    _ => return false,
                 };
                 // Enclosing-definition NODE-TYPE walk (scala.ts:146-156).
                 let mut enclosing: Option<&'static str> = None;
@@ -716,9 +750,11 @@ impl<'t> Walker<'t> {
         // matches scala node kinds).
         let is_method = self.inside_class_like();
         let name = self.extract_name(node);
-        if name == "<anonymous>" {
-            // Unreachable for scala defs (name field required) — preserved:
-            // walk the body with nothing pushed.
+        if !is_method && name == "<anonymous>" {
+            // extractFunction: walk the body with nothing pushed. extractMethod
+            // has no such test and makes a method named `<anonymous>`. (The
+            // grammar's `name` is required, so a MISSING node keeps it present:
+            // neither is reachable today; the reference's text kept.)
             if let Some(body) = node.child_by_field_name("body") {
                 self.visit_body(body);
             }
@@ -826,8 +862,12 @@ impl<'t> Walker<'t> {
         let docstring = preceding_docstring(node, self.src);
         // isExported hook absent; visibility not read on this path. The
         // alias-value ref walk reads field 'value' — scala's field is 'type'
-        // → no reference to the aliased type, ever.
-        self.create_node("type_alias", &name, node, Extra { docstring, ..Default::default() });
+        // → no reference to the aliased type on any tree seen; the
+        // reference's read is kept all the same (TYPE_ANNOTATION_LANGUAGES).
+        let row = self.create_node("type_alias", &name, node, Extra { docstring, ..Default::default() });
+        if let (Some(row), Some(value)) = (row, node.child_by_field_name("value")) {
+            self.type_refs_from_subtree(value, row);
+        }
         false
     }
 
@@ -835,7 +875,7 @@ impl<'t> Walker<'t> {
 
     fn extract_import(&mut self, node: Node<'t>) {
         stack_guard!();
-        let import_text = self.text(node).trim();
+        let import_text = util::js_trim(self.text(node));
         // extractImport hook (scala.ts:200-211): `path` field is FIRST-MATCH-
         // WINS → the FIRST dotted segment names the import.
         let module = if let Some(path) = node.child_by_field_name("path") {
@@ -910,10 +950,7 @@ impl<'t> Walker<'t> {
                         // capitalized (companion-factory / apply) chains.
                         let inner_fn = receiver.child_by_field_name("function");
                         let inner_callee = inner_fn
-                            .map(|f| {
-                                let t = self.text(f).replace("->", ".");
-                                ws_re().replace_all(&t, "").into_owned()
-                            })
+                            .map(|f| strip_js_space(&self.text(f).replace("->", ".")))
                             .unwrap_or_default();
                         let reencode = starts_upper_re().is_match(&inner_callee);
                         callee = Some(if reencode {
@@ -960,7 +997,8 @@ impl<'t> Walker<'t> {
             .or_else(|| node.child_by_field_name("name"))
             .or_else(|| node.named_child(0));
         let Some(ctor) = ctor else { return };
-        if let Some(name) = self.scala_base_type_name(Some(ctor)) {
+        // `if (name)`: a type that is a zero-width MISSING node names nothing.
+        if let Some(name) = self.scala_base_type_name(Some(ctor)).filter(|n| !n.is_empty()) {
             self.push_ref_at(from_row, &name, "instantiates", node);
         }
     }
@@ -1082,14 +1120,16 @@ impl<'t> Walker<'t> {
                 name.truncate(lt);
             }
         }
+        // `Math.max(lastIndexOf('.'), lastIndexOf('::'))`, then
+        // `.slice(lastDot + 1).replace(/^[:.]/, '')`: one leading mark dropped.
         let last_dot = name.rfind('.').map(|i| i as i64).unwrap_or(-1);
-        let last_colons = name.rfind("::").map(|i| (i + 1) as i64).unwrap_or(-1);
+        let last_colons = name.rfind("::").map(|i| i as i64).unwrap_or(-1);
         let last = last_dot.max(last_colons);
         if last >= 0 {
-            name = name[(last as usize + 1)..].to_string();
-            name = name.trim_start_matches([':', '.']).to_string();
+            let rest = &name[(last as usize + 1)..];
+            name = rest.strip_prefix([':', '.']).unwrap_or(rest).to_string();
         }
-        let name = name.trim().to_string();
+        let name = util::js_trim(&name).to_string();
         if name.is_empty() {
             return;
         }
@@ -1112,7 +1152,9 @@ impl<'t> Walker<'t> {
                 let mut cc = child.walk();
                 let targets: Vec<Node<'t>> = child.named_children(&mut cc).collect();
                 for target in targets {
-                    if let Some(name) = self.scala_base_type_name(Some(target)) {
+                    // `if (name)`: a supertype that is a zero-width MISSING
+                    // node (`class A extends`) names nothing.
+                    if let Some(name) = self.scala_base_type_name(Some(target)).filter(|n| !n.is_empty()) {
                         self.push_ref_at(class_row, &name, "extends", target);
                     }
                 }
@@ -1253,7 +1295,7 @@ impl<'t> Walker<'t> {
                         .captures(lhs_text)
                         .and_then(|c| c.get(1))
                         .map(|m| m.as_str());
-                    if !(lhs_last.is_some() && lhs_last == Some(self.text(rhs).trim())) {
+                    if !(lhs_last.is_some() && lhs_last == Some(util::js_trim(self.text(rhs)))) {
                         values.push(rhs);
                     }
                 }

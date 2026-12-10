@@ -66,7 +66,53 @@
  *    errors included; LF and CRLF; the differences its walker had on clean
  *    trees before. A broken Ruby file outside ASCII still defers; a clean one
  *    does not.
- * 3. A language on policy Defer still defers a broken file.
+ * 2q. Swift (policy Ascii): all-ASCII broken files extract through the kernel
+ *    without deferring and equal the reference in full objects, in order,
+ *    errors included, on the text the composition pre-parse gives both arms;
+ *    LF and CRLF; the differences its walker had on clean trees before. A
+ *    broken Swift file outside ASCII still defers; a clean one does not.
+ * 2r. Kotlin (policy Ascii): all-ASCII broken files extract through the
+ *    kernel without deferring and equal the reference in full objects, in
+ *    order, errors included, on the pre-parsed text both arms parse; LF and
+ *    CRLF; a PHANTOM error (the flag and no ERROR or MISSING node a cursor
+ *    shows) is read too. A broken Kotlin file outside ASCII still defers; a
+ *    clean one does not. The differences the walker had on clean trees before.
+ * 2s. Scala (policy Ascii): broken files, with braces and without, extract
+ *    through the kernel without deferring and equal the reference in full
+ *    objects (an edge's metadata too), in order, errors included; LF and CRLF,
+ *    spaces and tabs; the differences its walker had on clean trees before. A
+ *    broken Scala file outside ASCII still defers; a clean one does not.
+ * 2t. Dart (policy Ascii): a broken fixture, LF and CRLF, and one text per
+ *    shape of the table extract through the kernel without deferring and
+ *    equal the reference in full objects, in order, errors included; the
+ *    differences the walker had on clean trees before; the parse warning of a
+ *    file with no symbol. A broken Dart file outside ASCII still defers; a
+ *    clean one does not.
+ * 2u. R (policy Ascii): broken files extract through the kernel without
+ *    deferring and equal the reference in full objects, in order, errors
+ *    included; LF and CRLF; one text per shape of the hook a tree with an
+ *    error reaches, PHANTOM trees (the flag and no ERROR or MISSING node a
+ *    cursor shows) among them. A broken R file outside ASCII still defers; a
+ *    clean one does not.
+ * 2v. Lua and Luau (policy Ascii, one walker): broken files extract through
+ *    the kernel without deferring and equal the reference in full objects,
+ *    in order, errors included; LF and CRLF; Luau written in a `.lua` file;
+ *    the differences the walker had on clean trees before. A broken file
+ *    outside ASCII still defers; a clean one does not.
+ * 2w. VB.NET (policy Ascii): broken files extract through the kernel without
+ *    deferring and equal the reference in full objects, in order, errors
+ *    included; LF and CRLF; the file ends preParse handles (no final newline,
+ *    a lone CR, an empty file, one line). A broken VB.NET file outside ASCII
+ *    still defers; a clean one does not.
+ * 2x. Terraform (policy Ascii): broken files and variable-definitions files
+ *    extract through the kernel without deferring and equal the reference in
+ *    full objects, in order, errors included; LF and CRLF; one text per shape
+ *    of the hook a tree with an error reaches; the parse warning of a file
+ *    with no symbol. A broken Terraform file outside ASCII still defers; a
+ *    clean one does not.
+ * 3. Policy Defer, set per thread through the test-support export on each
+ *    language in turn (none ships on it), defers a broken file, and the
+ *    engine's route then gives the reference's result.
  * 4. Policy Ascii, set per thread through the test-support export, on
  *    languages that ship on All.
  * 5. A panic inside the kernel is one file's error: the process lives and
@@ -87,7 +133,15 @@ import { extractFromSource } from '../src/extraction';
 import { TreeSitterExtractor } from '../src/extraction/tree-sitter';
 import { EXTRACTORS } from '../src/extraction/languages';
 import { getParser, initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
-import { getKernel, tryKernelExtract, resetKernelForTests } from '../src/extraction/kernel';
+import {
+  getKernel,
+  tryKernelExtract,
+  resetKernelForTests,
+  kernelRoutes,
+  takeDeferredPreParse,
+  kernelDeferred,
+  kernelAppliesPreParse,
+} from '../src/extraction/kernel';
 import { parseWithinBudget } from '../src/extraction/parse-budget';
 import type { ExtractionResult, Language } from '../src/types';
 
@@ -2147,10 +2201,1323 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
     });
   });
 
-  describe('3. a language on policy Defer still defers a broken file', () => {
+  describe('2q. Swift reads its all-ASCII trees with errors natively', () => {
+    // The route point runs Swift's preParse (a composition's line-leading `&` moved up a line) and
+    // the kernel parses its output, as the reference does: the tree compared is that text's.
+    const preParsed = (filePath: string, s: string): string => EXTRACTORS.swift?.preParse?.(s, filePath) ?? s;
+
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertSwiftParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'swift';
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('swift', preParsed(filePath, source), 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'swift');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'swift');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = canon(viaKernel!);
+      const w = canon(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      // canon's key list leaves a nested object's own keys out: an edge's metadata, in full.
+      expect(viaKernel!.edges.map((e) => e.metadata), `${filePath}: edge metadata`).toEqual(viaWasm.edges.map((e) => e.metadata));
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    it('is on policy Ascii', () => {
+      expect(kernel.debugErrorTreePolicy('swift')).toBe('ascii');
+    });
+
+    for (const [name, minNodes] of [['broken-shapes.swift', 20], ['broken-ifdef.swift', 8], ['broken-newer.swift', 8]] as const) {
+      it(`${name}, LF and CRLF`, () => {
+        assertSwiftParity(`Sources/${name}`, read(name), 'E', minNodes);
+        assertSwiftParity(`Sources/crlf-${name}`, crlf(read(name)), 'E', minNodes);
+      });
+    }
+
+    // One shape per text (kernel-error-trees.md, Swift's table).
+    const SHAPES: Record<string, string> = {
+      'an import with nothing to import': 'import\nimport Foo.\n@testable import\nfunc f() { g() }\n',
+      'a function named by a zero-width MISSING identifier': 'func (x: Int) { g(x) }\nfunc k() {}\n',
+      'a function written in a body without a name: walked as any node': 'func outer() {\n    func (x: Int) { inner() }\n    func named() { k() }\n    after()\n}\n',
+      'a function written in a body named by a number': 'func outer() {\n    func 1() { inner() }\n    after()\n}\n',
+      // With a return type the name is a `bang` around a zero-width MISSING `!`: its text is empty,
+      // so the reference walks it as any node and its calls are the enclosing function's (the
+      // walker before extracted it: no node, body unwalked).
+      'a function written in a body whose name is empty, with a return type: walked as any node':
+        'func outer() {\n    func (x: Int) -> Int { inner() }\n    func () async throws -> Int { func (y: Int) -> Int { deep() } }\n    after()\n}\nfunc cb() {}\nclass C {\n    var p: Int {\n        func (x: Int) -> Int { run(cb) }\n        return 1\n    }\n}\n',
+      'a call through a #selector written as a member, and one cut short': 'func f() {\n    a.#selector(b)(x)\n    #selector(A.b)(x\n}\n',
+      'an extension of a member type whose last segment is missing': 'extension KF. { func m() { n() } }\nstruct S {}\n',
+      'a class, a struct and a protocol named by nothing': 'class : Base { func m() { n() } }\nstruct { func o() {} }\nprotocol : P {}\nfunc k() {}\n',
+      'an optional return type that holds no user type, then a type': 'func f() -> [Int]? Foo { g() }\nfunc k() -> Foo? { nil }\n',
+      'enum entries cut short': 'enum E { case a, , b; case = 1; case c(Int, ; indirect case d }\nfunc f() -> E { .a }\n',
+      'properties cut short in a type': 'class A {\n  @State var a = \n  static let = 1\n  var : Int\n  var body: some View {\n    Text(f(\n  }\n  let x = g()\n}\n',
+      'accessors and observers with errors': 'class A {\n  var x: Int { get { g() } set { h( } }\n  var y = 1 { didSet { z() } willSet { }\n}\n',
+      'a property wrapper whose arguments never close': 'class A {\n  @Siblings(through: Pivot.self, from: \\.$a, to: \n  var tags: [Tag]\n}\n',
+      'calls whose arguments never close; member calls without a name': 'func f() {\n    g(1\n    a.b().c(\n    a.()\n    self.\n    x.0.y()\n}\nfunc h() {}\n',
+      'call wrappers and type paths beside an error': 'func f() {\n    try! A().b(\n    !store.contains(x\n    API.Route.Get.query(on: \n    -(a + b)\n    .success(\n}\n',
+      'literal receivers and parenthesized callees beside an error': 'func f() {\n    "x".count()\n    5.advanced(\n    (g)(1)\n    ( h )(2)\n    (a.b)(\n}\n',
+      'function values beside an error': 'func cb() {}\nfunc f() {\n    run(cb, \n    x.handler = cb\n    go(value: value, other: cb\n    t.addTarget(self, action: #selector(cb), for: \n}\n',
+      'static constants read beside an error': 'struct S {\n  static let MAXV = 1\n  static var LIMIT_X = MAXV + \n  func f() -> Int { MAXV }\n}\n',
+      'file constants, one shadowed, beside an error': 'let MAXV = 1\nlet X = { MAXV }\nfunc f() { let MAXV = 2; g(MAXV) }\nvar = 3\n',
+      'inheritance clauses cut short': 'class A: Base, { func m() { n() } }\nstruct S: { }\nenum E: String, { case a }\nextension KF.Builder: P where T: { func m() {} }\n',
+      'a composition the pre-parse joins, beside an error': 'struct S {\n    typealias Client = A.Client\n      & B.Client\n    let c: any P\n      & Q\n    func f() { g( }\n}\n',
+      'nothing but an error (no symbol: the parse warning)': '))) ]]] }}} (\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertSwiftParity('Sources/Shape.swift', text);
+        assertSwiftParity('Sources/ShapeCRLF.swift', crlf(text));
+      });
+    }
+
+    // Differences the walker had on CLEAN trees before it read trees with errors.
+    const CLEAN: Record<string, string> = {
+      // The reference's member branch takes a `selector_expression` callee, whose second named
+      // child is none: no call. The walker read the callee's text as the call's name.
+      'a call through a #selector': 'func f() {\n    #selector(fire)(x)\n}\nfunc fire() {}\n',
+      'a call through a dotted #selector, beside a static member read': 'func f() {\n    #selector(A.b)(x)\n}\n',
+    };
+    for (const [shape, text] of Object.entries(CLEAN)) {
+      it(`clean tree: ${shape}, and the same text broken`, () => {
+        assertSwiftParity('Sources/Clean.swift', text, 'C');
+        assertSwiftParity('Sources/CleanCRLF.swift', crlf(text), 'C');
+        const broken = `${text}func z( {\n}\n`;
+        // eslint-disable-next-line no-control-regex
+        if (/^[\x00-\x7f]*$/.test(text)) assertSwiftParity('Sources/Broken.swift', broken);
+        else expect(() => kernel.extractFile('Sources/Broken.swift', broken, 'swift', BUDGET_MS)).toThrow(/^defer: parse tree contains errors/);
+      });
+    }
+
+    it('the parse warning of a file with no symbol is the reference\'s; an import is a symbol', () => {
+      const result = assertSwiftParity('Sources/OnlyErrors.swift', '))) ]]] }}} (\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'Sources/OnlyErrors.swift: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertSwiftParity('Sources/ImportOnly.swift', 'import Foundation\n))) ]]] }}}\n').errors).toEqual([]);
+    });
+
+    it('a broken file outside ASCII defers (policy Ascii); the same file repaired is read', () => {
+      const wide = read('broken-wide.swift');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('swift', source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('Sources/BrokenWide.swift', source, 'swift', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      // The same text repaired: clean, outside ASCII, read by the kernel, at parity. The pattern
+      // holds no line end, so a CRLF checkout (Windows) is repaired too, and a pattern that
+      // matches nothing fails here by name.
+      const clean = wide.replace('grüße("ü😀"', 'grüße("ü😀")');
+      expect(clean).not.toBe(wide);
+      assertSwiftParity('Sources/CleanWide.swift', clean, 'C', 5);
+      assertSwiftParity('Sources/CleanWideCRLF.swift', crlf(clean), 'C', 5);
+    });
+  });
+
+  describe('2r. Kotlin reads its all-ASCII trees with errors natively', () => {
+    // Both arms parse the pre-parsed text (the `fun interface` blank, the receiver qualifier,
+    // the split constructor, the `when` guard rewrites): the tree's state is asked of it.
+    const preParsed = (filePath: string, s: string): string => EXTRACTORS.kotlin?.preParse?.(s, filePath) ?? s;
+
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertKotlinParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'kotlin';
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('kotlin', preParsed(filePath, source), 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'kotlin');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'kotlin');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = canon(viaKernel!);
+      const w = canon(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      // canon's key list leaves a nested object's own keys out: an edge's metadata and a
+      // node's decorators, in full.
+      expect(viaKernel!.edges.map((e) => e.metadata), `${filePath}: edge metadata`).toEqual(viaWasm.edges.map((e) => e.metadata));
+      expect(viaKernel!.nodes.map((n) => n.decorators), `${filePath}: decorators`).toEqual(viaWasm.nodes.map((n) => n.decorators));
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    it('Kotlin is on policy Ascii', () => {
+      expect(kernel.debugErrorTreePolicy('kotlin')).toBe('ascii');
+    });
+
+    for (const [name, minNodes] of [['broken-shapes.kt', 20], ['broken-funinterface.kt', 6]] as const) {
+      it(`${name}, LF and CRLF`, () => {
+        assertKotlinParity(`src/${name}`, read(name), 'E', minNodes);
+        assertKotlinParity(`src/crlf-${name}`, crlf(read(name)), 'E', minNodes);
+      });
+    }
+
+    // One shape per text (kernel-error-trees.md, Kotlin's table).
+    const SHAPES: Record<string, string> = {
+      // The hook's `fun interface` recovery (the pre-parse blanks `fun` only at a line's start).
+      'a `fun interface` with arguments: an ERROR the hook names': 'fun interface I(x) { fun r() }\nfun after() {}\n',
+      'a `fun interface` mid-line in a class body': 'class A { fun interface I { fun r() } fun b() { c() } }\n',
+      'an annotated `fun interface` whose method never closes': '@A fun interface I { fun r( }\nclass B { fun c() {} }\n',
+      'an extension on a receiver named `interface`: the function is an interface': 'fun interface.foo() { g() }\nfun h() {}\n',
+      'two stray annotations before a `fun interface`': '@ @ fun interface I { fun r() }\n{ stray() }\nfun after() {}\n',
+      // `isFunInterfaceNode` on a function_declaration of a tree with an error: a `fun` and a
+      // return type the grammar reads as a type named `interface` make an interface of it.
+      'a function typed `interface` whose call never closes': 'fun f(): interface { g( }\nfun h() {}\n',
+      'a function typed `interface` in a class, its call never closing': 'class A {\n  fun f(): interface { g( }\n  fun k() { m() }\n}\n',
+      'a function typed `interface, interface`': 'fun f(): interface, interface { g() }\nfun h() {}\n',
+      'a stray token before a function typed `interface`': '$ fun f(): interface { g() }\nfun h() {}\n',
+      'a class body cut short by a function typed `interface`': 'class A {\n  fun a() { f() }\n  fun b(): interface { g(\n}\nclass C { fun d() {} }\n',
+      // Errors in class bodies and headers.
+      'a class header with a stray parenthesis': 'class A ) { fun f() { g() } }\nclass B { fun h() {} }\n',
+      'a class whose supertype call never closes': 'class A : B( { fun f() { g() } }\nclass C { fun h() {} }\n',
+      'a stray `) ;` in a class body': 'class A {\n  fun a() { f() }\n  ) ;\n  fun b() { g() }\n}\n',
+      // Receivers and names that are missing.
+      'an extension whose receiver is only a dot': 'fun .foo() { g() }\nfun Int.bar() {}\n',
+      'receivers without a type, at file level and in a class': 'fun <T> .foo() { g() }\nclass A { fun .m() { h() } }\n',
+      'a qualified receiver with an empty segment': 'fun a..b.c() { g() }\nclass W\nfun W.ext() { h() }\n',
+      // A receiver type that is only type arguments: its first `type_identifier` is a zero-width
+      // MISSING node, an empty text the reference reads as no receiver (a function, not a method).
+      'a receiver that is only type arguments: no receiver': 'fun <T><T>.foo() { g() }\nclass C { fun <T><T>.m() { h() } }\nfun k() {}\n',
+      // A nested extension without a name: an empty name, so the reference walks it as code of
+      // the enclosing function (its calls are that function's).
+      'a nested extension without a name is walked as code': 'fun o() {\n  fun A?.() { g() }\n  q()\n}\nfun k() {}\n',
+      // Value references around an error.
+      'a function whose return type is followed by an error': 'const val LIMIT = 2\nclass A {\n  fun f(): Int ) { return LIMIT }\n}\n',
+      'a return type whose type arguments never close': 'const val MAXV = 1\nfun f(): List< { return MAXV }\nfun g() {}\n',
+      // Enums, properties, object literals, calls.
+      'an enum with an empty entry': 'enum class E { A, , B; fun f() {} }\n',
+      'an enum entry whose arguments never close': 'enum class E { A(1, B { override fun f() {} }, C }\n',
+      'an enum class without a name': 'enum class { A, B }\nfun g() {}\n',
+      'a property without a name': 'val = 1\nfun g() {}\n',
+      'a class property without a name': 'class A { val : Int = f() }\n',
+      'destructuring declarations cut short': 'val (a, ) = t()\nval () = u()\nfun g() {}\n',
+      'an own-line accessor after a broken getter': 'class A {\n  val x: Int\n    get() = g(\n  fun h() {}\n}\n',
+      'properties without a value or a type': 'val x =\nval y: = 2\nfun g() {}\n',
+      'an object literal whose supertype call never closes': 'fun f() { val x = object : A.B( { override fun r() {} } }\n',
+      'an object literal without a supertype': 'fun f() { val x = object : { fun r() { g() } } }\n',
+      'calls and navigations cut short': 'fun f() { a.b.(c); Foo.bar(.baz(); x?.y?.z( }\n',
+      'infix calls without a right operand': 'fun f() { a to ; Users.id eq ; 1 shl }\n',
+      'callable references cut short': 'fun f() { run(::g, Other::h, this::k, x::; ::) }\nfun g() {}\nfun k() {}\n',
+      'annotations whose arguments never close': '@Marker( fun f() {}\n@A.B<T fun g() {}\nfun h() {}\n',
+      'assignments of function values with a side missing': 'fun f() { cb = ::g; this.cb = cb; = g; }\nfun g() {}\n',
+      // A text each pre-parse rewrite changed, with an error left in it.
+      'a split primary constructor (blanked) and an error': 'expect open class ByteString\ninternal constructor(data: ByteArray) : Comparable<ByteString> {\n  fun a(): Int\n  fun b() { c( }\n}\n',
+      'a qualified function-type receiver (blanked) and an error': 'class A { val c: (X.Y.() -> Unit)? = null; fun f() { g( } }\n',
+      'a `when` guard (rewritten) and an error': 'fun f(d: Any) {\n  when (d) {\n    is String if d.isEmpty() -> b(\n    else -> k()\n  }\n}\n',
+      'a `fun interface` (blanked) and an error': 'fun interface I { fun r( }\nfun after() {}\n',
+      'an open range and a nullable function-type receiver (rewritten) and an error': 'fun f(n: Int) { for (i in 0..<n) g(i; val k: Op?.() -> Op = { this } }\n',
+      // Nothing but errors.
+      'nothing but an error (no symbol: the parse warning)': '$$$ ( ( (\n',
+      'nothing but closers': '))) ]]] }}}\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertKotlinParity('src/Shape.kt', text);
+        assertKotlinParity('src/ShapeCrlf.kt', crlf(text));
+      });
+    }
+
+    it('the parse warning of a file with no symbol is the reference\'s; an import and a package are symbols', () => {
+      const result = assertKotlinParity('src/OnlyErrors.kt', '$$$ ( ( (\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'src/OnlyErrors.kt: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertKotlinParity('src/ImportOnly.kt', 'import a.b\n$$$ ( ( (\n').errors).toEqual([]);
+      expect(assertKotlinParity('src/PackageOnly.kt', 'package p\n$$$ ( ( (\n').errors).toEqual([]);
+    });
+
+    it('a PHANTOM error (the flag, and no ERROR or MISSING node a cursor shows) is read as it stands', () => {
+      const text = 'class A {\n  fun f() { x = }\n  fun g() { h() }\n}\n';
+      for (const source of [text, crlf(text)]) {
+        // The UTF-8 tree has the flag, the UTF-16 tree (the reference's) too, and no node a cursor
+        // shows is an ERROR or a MISSING one.
+        expect(kernel.debugTree('kotlin', source, 'utf8', BUDGET_MS)[0]).toBe('E');
+        const dump = kernel.debugTree('kotlin', source, 'utf16', BUDGET_MS);
+        expect(dump[0]).toBe('E');
+        // Each line ends in the flags: named, missing, error, has-error, extra.
+        const flags = dump.trim().split('\n').slice(1).map((l) => l.slice(l.lastIndexOf(' ') + 1));
+        expect(flags.length).toBeGreaterThan(10);
+        expect(flags.filter((f) => f[1] === 'm' || f[2] === 'e')).toEqual([]);
+        expect(wasmDump('kotlin', source)).toBe(dump);
+        const result = assertKotlinParity('src/Phantom.kt', source, 'E', 4);
+        expect(result.errors).toEqual([]);
+      }
+    });
+
+    it('a broken file outside ASCII defers (policy Ascii); the same file repaired is read', () => {
+      const wide = read('broken-wide.kt');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('kotlin', source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('src/broken-wide.kt', source, 'kotlin', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      // The pattern holds no line end, so a CRLF checkout (Windows) is repaired too, and a
+      // pattern that matches nothing fails here by name.
+      const clean = wide.replace('greet("ü😀"', 'greet("ü😀")');
+      expect(clean).not.toBe(wide);
+      assertKotlinParity('src/clean-wide.kt', clean, 'C', 4);
+      assertKotlinParity('src/clean-wide-crlf.kt', crlf(clean), 'C', 4);
+    });
+
+    // Texts with a CLEAN tree the walker read differently before this change: the hook's
+    // `fun interface` test holds for a function whose return type is named `interface` (the
+    // grammar takes the word as a type there), and the reference's `trim()` is JavaScript's
+    // (U+FEFF is a space, U+0085 is not). Each ASCII one is also read with an error after it.
+    const CLEAN_BEFORE: Array<[string, string]> = [
+      ['a function whose return type is named `interface` is an interface', 'fun f(): interface { g() }\nfun h() {}\n'],
+      ['the same with an expression body', 'fun f() : interface = { g() }\nfun h() {}\n'],
+      ['the same after a second `fun`', 'fun fun f(): interface { g() }\nfun h() {}\n'],
+      ['an import whose glued comment ends in a NEXT LINE', 'package p\nimport a.B // x\u0085\nfun f() { B() }\n'],
+      ['an import whose glued comment ends in a BOM', 'import a.B // x﻿\nfun f() {}\n'],
+    ];
+    for (const [shape, text] of CLEAN_BEFORE) {
+      it(`clean tree read differently before: ${shape}`, () => {
+        for (const source of [text, crlf(text)]) assertKotlinParity('src/Clean.kt', source, 'C');
+        // eslint-disable-next-line no-control-regex
+        if (/^[\x00-\x7f]*$/.test(text)) {
+          assertKotlinParity('src/Clean.kt', `${text}fun broken( {\n}\n`);
+          assertKotlinParity('src/Clean.kt', crlf(`${text}fun broken( {\n}\n`));
+        }
+      });
+    }
+  });
+
+  describe('2s. Scala reads its all-ASCII trees with errors natively', () => {
+    /** Every field and every nested value (an edge's metadata too), keys sorted, row order kept. */
+    const full = (result: ExtractionResult) => {
+      const norm = (v: unknown): unknown =>
+        Array.isArray(v) ? v.map(norm)
+          : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, norm((v as Record<string, unknown>)[k])]))
+          : v;
+      const rows = (list: object[]) => list.map((o) => {
+        const { updatedAt: _u, ...rest } = o as Record<string, unknown>;
+        return JSON.stringify(norm(rest));
+      });
+      return { nodes: rows(result.nodes), edges: rows(result.edges), refs: rows(result.unresolvedReferences), errors: rows(result.errors) };
+    };
+
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertScalaParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      delete process.env.CODEGRAPH_KERNEL_LANGS;
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('scala', source, 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'scala');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'scala');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = full(viaKernel!);
+      const w = full(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+    const tabs = (s: string): string => s.replace(/^((?: {2})+)/gm, (m) => '\t'.repeat(m.length / 2));
+
+    it('Scala is on policy Ascii', () => {
+      expect(kernel.debugErrorTreePolicy('scala')).toBe('ascii');
+    });
+
+    for (const [name, minNodes] of [['broken-shapes.scala', 25], ['broken-indent.scala', 15]] as const) {
+      it(`${name}, LF and CRLF, spaces and tabs`, () => {
+        assertScalaParity(`src/${name}`, read(name), 'E', minNodes);
+        assertScalaParity(`src/crlf-${name}`, crlf(read(name)), 'E', minNodes);
+        const tabbed = tabs(read(name));
+        expect(tabbed, `${name}: indented with tabs`).not.toBe(read(name));
+        assertScalaParity(`src/tabs-${name}`, tabbed, 'E', minNodes);
+        assertScalaParity(`src/tabs-crlf-${name}`, crlf(tabbed), 'E', minNodes);
+      });
+    }
+
+    // One shape per text (kernel-error-trees.md, Scala's table).
+    const SHAPES: Record<string, string> = {
+      // `val = …` recovers as a MISSING `_` wildcard: the hook finds no identifier and declines.
+      'a val without a name: no hook, walked as any node': 'object O {\n  val = compute(x)\n  def f = g()\n}\n',
+      'a var without a name, in a class and at the top': 'class A {\n  var = new B(helper(1))\n}\nvar = run(cb)\ndef cb(): Unit = ()\n',
+      // `val , ]` recovers as an `identifier` holding a zero-width MISSING keyword: the name is
+      // '', `if (!name) return false`, and the initializer's call is the enclosing scope's.
+      'a val whose name is empty: no hook, its initializer walked as any node': 'object O {\n  val , ] = f(x)\n}\n',
+      'a var whose name is empty, in a class': 'class C {\n  var , ^] = g(1)\n  def g(a: Int) = a\n}\n',
+      'a val with a missing initializer (the MISSING-only tree)': 'object O { val x = }\n',
+      'a supertype that is a zero-width MISSING type': 'object O { def f = 1 }\nclass A extends\n',
+      'a class header that ends at `extends`': 'class Empty extends\nobject O { def f = new Empty }\n',
+      'a `new` without a type': 'object O {\n  def f = new\n  def g = new A(\n}\n',
+      'an import with an error in it': 'import a.{b, => }\nimport c.d(e(f))\nimport\nobject O { def h = e(1) }\n',
+      'a def without a name, in an object and at the top': 'object O {\n  def (x: Int) = g(x)\n  def k = 1\n}\ndef (y: Int): Int = h(y)\n',
+      'a def whose parameters never close, then a good one': 'class A {\n  def f(a: Int, b: = a\n  def g(): Int = f(1, 2)\n}\n',
+      'enum cases with an empty name and parameters that never close': 'enum E {\n  case A, , B\n  case C(x: Int extends E\n  case D\n}\n',
+      'an extension whose method is broken, braced and braceless': 'extension (s: String) {\n  def twice = s +\n  def thrice = s * 3\n}\nextension (i: Int)\n  def half = i /\n  def double = i * 2\n',
+      'a given with a broken body': 'given Ordering[Int] with\n  def compare(a: Int, b: Int) = a.compare(\ngiven x: Show[Int] = Show.from(_.toString\n',
+      'an annotation on a broken def': '@deprecated("x") @inline def f(a: Int = g(a\nobject O { @tailrec def h(n: Int): Int = h(n - 1) }\n',
+      'a chain on a companion factory and an instance, broken': 'object O {\n  Foo.create().bar(\n  list.map(_ + 1).filter(\n  Foo(1).baz()\n}\n',
+      'function values beside an error': 'object O {\n  def cb(): Unit = ()\n  def f = run(cb, handler _, \n  x.cb = cb\n  y = cb\n}\n',
+      'constants read by a broken method': 'object Limits {\n  val MaxSize = 3\n  val MinSize = MaxSize - 1\n  def ok(n: Int) = n < MaxSize && (\n}\n',
+      'an XML literal that never closes': 'object V {\n  def page = <div>{render()</div>\n  def render() = 1\n}\n',
+      'a match whose case never closes': 'def f(x: Any) = x match {\n  case s: String => g(s\n  case _ => h()\n}\n',
+      'a bare end marker, then a body that never closes': 'object A:\n  def f = 1\nend\nobject C:\n  def g = f(\n',
+      'a type alias without a type': 'type T =\ntype U[A] = List[A]\nobject O { type V = }\n',
+      'a package clause and a package object, broken': 'package a.b\npackage object c {\n  def f = g(\n}\npackage d {\n  class E\n',
+      'string interpolations that never close': 'object O {\n  val a = s"x ${f(1)"\n  val b = f"${g}%d\n  def h = 1\n}\n',
+      'nothing but an error (no symbol: the parse warning)': '$$$ ( ( (\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertScalaParity('src/shape.scala', text);
+        assertScalaParity('src/shape-crlf.scala', crlf(text));
+      });
+    }
+
+    // Differences the walker had on CLEAN trees before it read trees with errors.
+    const CLEAN: Record<string, string> = {
+      // extractScalaReturnType's `/^[A-Za-z_]\w*$/`: JavaScript's `\w` is ASCII.
+      'a return type with a letter outside ASCII': 'object O {\n  def f(): Café = ???\n  def g(): Größe.Typ = ???\n}\n',
+      // The #750 re-encode's inner callee drops JavaScript's `\s` (U+FEFF yes, U+0085 no), here in a comment.
+      'a BOM in a comment inside a companion chain\'s inner callee': 'object O {\n  def f = Foo/*\ufeff*/.create().bar()\n}\n',
+      'a NEXT LINE in a comment inside a companion chain\'s inner callee': 'object O {\n  def f = Foo/*\u0085*/.create().bar()\n}\n',
+    };
+    for (const [shape, text] of Object.entries(CLEAN)) {
+      it(`clean tree: ${shape}, and the same text broken`, () => {
+        assertScalaParity('src/clean.scala', text, 'C');
+        assertScalaParity('src/clean-crlf.scala', crlf(text), 'C');
+        const broken = `${text}def z( = {\n`;
+        // eslint-disable-next-line no-control-regex
+        if (/^[\x00-\x7f]*$/.test(text)) assertScalaParity('src/broken.scala', broken);
+        else expect(() => kernel.extractFile('src/broken.scala', broken, 'scala', BUDGET_MS)).toThrow(/^defer: parse tree contains errors/);
+      });
+    }
+
+    // A PHANTOM tree: the root says hasError and the walk meets no ERROR and no MISSING node,
+    // because the one MISSING node is a hidden token of the external scanner (an outdent, the
+    // end of a string). The reference reads such a tree as it stands; so does the kernel.
+    const PHANTOMS: Record<string, string> = {
+      'a match type in parentheses (a MISSING outdent)': 'type T = (A match\n  case B => C,\n  D)\nobject O { def f = g(1) }\n',
+      'an interpolated string ended by an escape (a MISSING string end)': 'object O {\n  def f = f"a\\"\n  def g = h()\n}\n',
+    };
+    for (const [shape, text] of Object.entries(PHANTOMS)) {
+      it(`phantom: ${shape}`, () => {
+        for (const source of [text, crlf(text)]) {
+          const dump = kernel.debugTree('scala', source, 'utf16', BUDGET_MS);
+          expect(dump[0], 'the root says hasError').toBe('E');
+          const flags = dump.split('\n').slice(1).filter(Boolean).map((l) => l.split(' ').pop()!);
+          expect(flags.filter((f) => f[1] === 'm' || f[2] === 'e'), 'no ERROR and no MISSING node is walked').toEqual([]);
+          assertScalaParity('src/phantom.scala', source);
+        }
+      });
+    }
+
+    it('the parse warning of a file with no symbol is the reference\'s; an import is a symbol', () => {
+      const result = assertScalaParity('src/only_errors.scala', '$$$ ( ( (\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'src/only_errors.scala: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertScalaParity('src/import_only.scala', 'import a.b\n$$$ ( ( (\n').errors).toEqual([]);
+    });
+
+    it('a broken file outside ASCII defers, a clean one does not', () => {
+      const wide = read('broken-wide.scala');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('scala', source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('src/broken-wide.scala', source, 'scala', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      // The same text repaired: clean, outside ASCII, read by the kernel, at parity. The pattern
+      // holds no line end, so a CRLF checkout (Windows) is repaired too, and a pattern that
+      // matches nothing fails here by name.
+      const clean = wide.replace('hallo("ü😀"', 'hallo("ü😀")');
+      expect(clean).not.toBe(wide);
+      expect(kernel.debugTree('scala', clean, 'utf8', BUDGET_MS).startsWith('C')).toBe(true);
+      assertScalaParity('src/clean-wide.scala', clean, 'C', 5);
+      assertScalaParity('src/clean-wide-crlf.scala', crlf(clean), 'C', 5);
+    });
+  });
+
+  describe('2t. Dart reads its all-ASCII trees with errors natively', () => {
+    /** Every field and every nested value (an edge's metadata too), keys sorted, row order kept. */
+    const full = (result: ExtractionResult) => {
+      const norm = (v: unknown): unknown =>
+        Array.isArray(v) ? v.map(norm)
+          : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, norm((v as Record<string, unknown>)[k])]))
+          : v;
+      const rows = (list: object[]) => list.map((o) => {
+        const { updatedAt: _u, ...rest } = o as Record<string, unknown>;
+        return JSON.stringify(norm(rest));
+      });
+      return { nodes: rows(result.nodes), edges: rows(result.edges), refs: rows(result.unresolvedReferences), errors: rows(result.errors) };
+    };
+
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertDartParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      delete process.env.CODEGRAPH_KERNEL_LANGS;
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('dart', source, 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'dart');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'dart');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = full(viaKernel!);
+      const w = full(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    it('Dart is on policy Ascii', () => {
+      expect(kernel.debugErrorTreePolicy('dart')).toBe('ascii');
+    });
+
+    it('broken-shapes.dart, LF and CRLF', () => {
+      assertDartParity('lib/broken-shapes.dart', read('broken-shapes.dart'), 'E', 30);
+      assertDartParity('lib/crlf-broken-shapes.dart', crlf(read('broken-shapes.dart')), 'E', 30);
+    });
+
+    // One shape per text (kernel-error-trees.md, Dart's table).
+    const SHAPES: Record<string, string> = {
+      // `if (calleeName && …)`: a call whose callee is a zero-width MISSING identifier names nothing.
+      'a call on an empty member': 'void f() {\n  z = BlocProvider<C>.value(v).();\n  g(1);\n}\n',
+      'a constructor call with type arguments and an empty name': 'void f() {\n  x = Box<int>.();\n  y = p.Box<int>.named();\n}\n',
+      'a call on an empty member of `super`': 'void f() {\n  x = super.<int>.m();\n  super.(1);\n}\n',
+      // `if (hookName)`: a typedef whose name is a zero-width MISSING node names nothing.
+      'a typedef without a name, then a good one': 'typedef = int;\ntypedef Mapper<T> = T Function(T a);\n',
+      'a legacy typedef without a name': 'typedef R (int n);\ntypedef <T> = T Function(T a);\nclass A {}\n',
+      'a class whose header and members are broken': 'class A extends with M implements {\n  A.();\n  factory A.() => B();\n  void m() { g(1,, 2); }\n}\n',
+      'a class without a name, a mixin application without one': 'class {\n  Foo.a();\n}\nclass = B with C;\nclass D = with E;\n',
+      'an enum and an extension with errors': 'enum E { , a, b(,) }\nenum { c }\nextension on {}\nextension X on Y { void m() { h(1,, 2); } }\n',
+      'imports, exports and parts with errors': "import ;\nimport 'a.dart' as ;\nexport 'b.dart' show ;\npart ;\nvoid f() { g(); }\n",
+      'constants and fields without a name or a value': 'const = 1;\nconst X = ;\nclass A {\n  static const = f;\n  final Foo x = ;\n  void m() { use(X); }\n}\n',
+      'generic calls and constructor calls the grammar misparses, broken': 'void f() {\n  ref.read<Repo>(p;\n  final x = Future<void>.delayed(d;\n  (x) => ref.watch<int>(p\n}\n',
+      'a function inside a body whose signature is broken': 'void f() {\n  void (int x) { g(); }\n  int k(, ) => 1;\n  k();\n}\n',
+      'a class and an enum after a call that never closes': 'void f() {\n  g(\nclass A { void m() { h(); } }\nenum E { a, b }\n',
+      'an annotation that never closes': '@Foo(\nvoid f() {}\n',
+      'function values beside an error': 'void cb() {}\nvoid f() {\n  run(cb, handler,, );\n  x.cb = cb;\n  y = cb;\n  list = [cb, ];\n}\n',
+      'constants read by a broken function': 'const MaxSize = 3;\nconst MinSize = MaxSize - 1;\nbool ok(int n) { return n < MaxSize && ; }\n',
+      'a string interpolation that never closes': "void f() {\n  final s = 'a ${g(1)';\n  h();\n}\n",
+      'nothing but an error (no symbol: the parse warning)': '$$$ ( ( (\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertDartParity('lib/shape.dart', text);
+        assertDartParity('lib/shape-crlf.dart', crlf(text));
+      });
+    }
+
+    // Differences the walker had on CLEAN trees before it read trees with errors.
+    const CLEAN: Record<string, string> = {
+      // extractInstantiation's `className.trim()`: a `new` whose first named child is a line
+      // comment keeps a NEXT LINE at its end (JavaScript's trim) and drops a BOM.
+      'a NEXT LINE at the end of a comment after `new`': 'void f() {\n  var x = new // c\u0085\n    Foo();\n}\n',
+      'a BOM at the end of a comment after `new`': 'void f() {\n  var x = new // c﻿\n    Foo();\n}\n',
+    };
+    for (const [shape, text] of Object.entries(CLEAN)) {
+      it(`clean tree: ${shape}, and the same text broken`, () => {
+        assertDartParity('lib/clean.dart', text, 'C');
+        assertDartParity('lib/clean-crlf.dart', crlf(text), 'C');
+        const broken = `${text}void z( {\n`;
+        // eslint-disable-next-line no-control-regex
+        if (/^[\x00-\x7f]*$/.test(text)) assertDartParity('lib/broken.dart', broken);
+        else expect(() => kernel.extractFile('lib/broken.dart', broken, 'dart', BUDGET_MS)).toThrow(/^defer: parse tree contains errors/);
+      });
+    }
+
+    it('the parse warning of a file with no symbol is the reference\'s; an import is a symbol', () => {
+      const result = assertDartParity('lib/only_errors.dart', '$$$ ( ( (\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'lib/only_errors.dart: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertDartParity('lib/import_only.dart', "import 'a.dart';\n$$$ ( ( (\n").errors).toEqual([]);
+    });
+
+    it('a broken file outside ASCII defers, a clean one does not', () => {
+      const wide = read('broken-wide.dart');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('dart', source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('lib/broken-wide.dart', source, 'dart', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      // The same text repaired: clean, outside ASCII, read by the kernel, at parity. The pattern
+      // holds no line end, so a CRLF checkout (Windows) is repaired too, and a pattern that
+      // matches nothing fails here by name.
+      const clean = wide.replace('hallo2("ü😀" }', 'hallo2("ü😀"); }');
+      expect(clean).not.toBe(wide);
+      expect(kernel.debugTree('dart', clean, 'utf8', BUDGET_MS).startsWith('C')).toBe(true);
+      assertDartParity('lib/clean-wide.dart', clean, 'C', 5);
+      assertDartParity('lib/clean-wide-crlf.dart', crlf(clean), 'C', 5);
+    });
+  });
+
+  describe('2u. R reads its all-ASCII trees with errors natively', () => {
+    /** Every field and every nested value (an edge's metadata too), keys sorted, row order kept. */
+    const full = (result: ExtractionResult) => {
+      const norm = (v: unknown): unknown =>
+        Array.isArray(v) ? v.map(norm)
+          : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, norm((v as Record<string, unknown>)[k])]))
+          : v;
+      const rows = (list: object[]) => list.map((o) => {
+        const { updatedAt: _u, ...rest } = o as Record<string, unknown>;
+        return JSON.stringify(norm(rest));
+      });
+      return { nodes: rows(result.nodes), edges: rows(result.edges), refs: rows(result.unresolvedReferences), errors: rows(result.errors) };
+    };
+
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertRParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      delete process.env.CODEGRAPH_KERNEL_LANGS;
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('r', source, 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'r');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'r');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = full(viaKernel!);
+      const w = full(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    it('R is on policy Ascii', () => {
+      expect(kernel.debugErrorTreePolicy('r')).toBe('ascii');
+    });
+
+    it('broken-shapes.R, LF and CRLF', () => {
+      const text = read('broken-shapes.R');
+      for (const [file, source] of [['R/broken-shapes.R', text], ['R/crlf-broken-shapes.R', crlf(text)]] as const) {
+        const result = assertRParity(file, source, 'E', 20);
+        // Every region of the hook survives its stray token.
+        const names = result.nodes.map((n) => `${n.kind}:${n.name}`);
+        for (const want of ['import:stats', 'constant:MAX_ITEMS', 'constant:RESULT_X', 'class:Account', 'method:deposit', 'class:Stack',
+          'method:push', 'class:GeomThing', 'method:setup', 'function:area', 'function:inner', 'function:orphan', 'variable:final_value']) {
+          expect(names, `${file}: ${want}`).toContain(want);
+        }
+      }
+    });
+
+    // One text per shape a tree with an error reaches (kernel-error-trees.md, R's table).
+    const SHAPES: Record<string, string> = {
+      'nothing but an error (no symbol: the parse warning)': 'f <- function\n',
+      'an import whose arguments never close: its text is the signature': 'library(dplyr\nx <- 1\n',
+      // The trailing spaces of the comment end the call's text: the signature is trimmed.
+      'an import ended by a comment that never closes the call': 'library(dplyr # note  ',
+      // `if (!mod) return true`: the call is consumed and its argument's call is never walked.
+      'an import whose first argument names nothing: consumed, nothing made': 'library(\nf(1)\n',
+      'an import whose only argument has a zero-width MISSING name': 'library(=)\ng(1)\n',
+      // `if (!name) return false`: the generic call, its arguments walked.
+      'a class whose first argument names nothing: the generic call': 'setClass(\nf(1)\n',
+      'a generic whose first argument names nothing: the generic call': 'setGeneric(\nf(1)\n',
+      'a class whose list of methods never closes': 'A <- R6Class("A", public = list(f = function() g(1), h = function() k(\n',
+      'a class method whose body is a zero-width MISSING node': 'R6Class("A", public = list(f = function() ,, g = function() k()))\n',
+      'a direct method whose body is a zero-width MISSING node': 'ggproto("A", B, f = function() ,)\n',
+      'a list function without a name': 'R6Class("A", public = list( = function() g(), h = function() k()))\n',
+      // ggproto's second positional identifier is the parent, even when it is the empty string.
+      'a second positional class argument that names nothing': 'ggproto("A", <-(, f = function() 1)\n',
+      'inherit without a value, then an argument whose name is MISSING': 'R6Class("A", inherit = ,=)\n',
+      'a generic whose function never closes': 'setGeneric("area", function(shape) {\n  standardGeneric("area")\n',
+      'a generic whose function body is a zero-width MISSING node': 'setMethod("f", "A", function(x) ,\n',
+      'a function whose body is a zero-width MISSING node': 'f <- function(x)\n',
+      // createNode returns null for an empty name, and `if (fn && body)` walks nothing.
+      'a function whose name is a zero-width MISSING node': '=( <- function() g()\n',
+      'a top-level variable whose name is a zero-width MISSING node: its value walked': '=( y <- f(1)\n',
+      'a top-level variable whose value is a zero-width MISSING node': 'ok_fn <- function() 1\nx <-\n',
+      'a right assignment whose name is a zero-width MISSING node': 'f(1) -> \n',
+      // `node.parent?.type === 'program'`: an assignment whose parent is an ERROR is no variable.
+      'an assignment inside an ERROR is not at the top level': '((x <- f(1)\n',
+      // A stray `)` takes the `}` with it: the rest of the file is the function's (a MISSING `}`).
+      'a stray bracket inside a function: the rest of the file is its body': 'f <- function(x) {\n  g(x) )\n}\ny <- h(1)\n',
+      'a mismatched bracket inside a function: an ERROR under the program holds the rest': 'a <- function() { b( ] }\nc <- d(1)\n',
+      'an import, a class and a generic inside a broken function': 'f <- function() {\n  library(dplyr)\n  setRefClass("Inner", methods = list(m = function() q()))\n  setGeneric("g", function(x) h(x))\n  @\n}\n',
+      'namespaced imports, classes and callees in a broken file': 'base::library(x)\nmethods::setClass("A")\npkg::(1)\n]\n',
+      'calls whose callee is a call, a string, a subset, a parenthesis': '(handler)(1)\n"strfn"(2)\nx[[1]](3)\nf(1)(2)\nreturn(g(4))\n]\n',
+      'a template with moustaches that never closes': 'library({{package}}\n{{name}} <- function() {\n  {{body}}\n}\n',
+      'CR line ends': 'f <- function() {\r  g(1\r}\r',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertRParity('R/shape.R', text);
+        assertRParity('R/shape-crlf.R', crlf(text));
+      });
+    }
+
+    // A PHANTOM tree: the root says hasError and the walk meets no ERROR and no MISSING node, because
+    // the one missing token is a hidden one of the external scanner (a zero-width `string` left as
+    // the left side of a `::` with nothing before it). The reference reads such a tree as it stands,
+    // and only its parse warning reads the flag; so does the kernel.
+    const PHANTOMS: Record<string, string> = {
+      'an import whose argument is a bare `::`': 'library(::)\nh(2)\n',
+      'a call whose argument is a bare `::`': 'x <- f(::)\n',
+      'a lambda whose body is a bare `::`': 'a <- 1\nx\\(x)::\n',
+      'nothing but a phantom (no symbol: the parse warning)': 'x\\(x)::\n',
+    };
+    for (const [shape, text] of Object.entries(PHANTOMS)) {
+      it(`phantom: ${shape}`, () => {
+        for (const source of [text, crlf(text)]) {
+          const dump = kernel.debugTree('r', source, 'utf16', BUDGET_MS);
+          expect(dump[0], 'the root says hasError').toBe('E');
+          const flags = dump.split('\n').slice(1).filter(Boolean).map((l) => l.split(' ').pop()!);
+          expect(flags.filter((f) => f[1] === 'm' || f[2] === 'e'), 'no ERROR and no MISSING node is walked').toEqual([]);
+          assertRParity('R/phantom.R', source);
+        }
+      });
+    }
+
+    it('an import ended by a comment: the call text trimmed is the signature', () => {
+      const result = assertRParity('R/trim.R', SHAPES['an import ended by a comment that never closes the call']!);
+      expect(result.nodes.find((n) => n.kind === 'import')?.signature).toBe('library(dplyr # note');
+    });
+
+    // Clean trees outside ASCII, and the same text broken (it defers: a character outside ASCII).
+    const CLEAN: Record<string, string> = {
+      // sliceUnits: the first 100 UTF-16 units, the pair the cut would split left out.
+      'an import cut at 100 units inside a surrogate pair': `library("${'a'.repeat(90)}😀b")\n`,
+      'an import with a NEXT LINE in a comment inside its call': 'library(dplyr # \u0085\n)\n',
+      'a byte order mark first': '﻿library(dplyr)\nx <- 1\n',
+      'names, strings and comments outside ASCII': 'grüße <- function(名前) helper(名前, "é😀")\n# 漢字\nlibrary("ü")\n',
+    };
+    for (const [shape, text] of Object.entries(CLEAN)) {
+      it(`clean tree: ${shape}, and the same text broken`, () => {
+        assertRParity('R/clean.R', text, 'C');
+        assertRParity('R/clean-crlf.R', crlf(text), 'C');
+        const broken = `${text}f(\n`;
+        expect(() => kernel.extractFile('R/broken.R', broken, 'r', BUDGET_MS)).toThrow(/^defer: parse tree contains errors/);
+      });
+    }
+
+    it('the import cut keeps the reference\'s 99 units', () => {
+      const result = assertRParity('R/cut.R', CLEAN['an import cut at 100 units inside a surrogate pair']!, 'C');
+      expect(result.nodes.find((n) => n.kind === 'import')?.signature).toBe(`library("${'a'.repeat(90)}`);
+    });
+
+    it('the parse warning of a file with no symbol is the reference\'s; an import is a symbol', () => {
+      const result = assertRParity('R/only_errors.R', 'f <- function\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'R/only_errors.R: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertRParity('R/import_only.R', 'library(dplyr)\nf <- function\n').errors).toEqual([]);
+    });
+
+    it('a broken file outside ASCII defers, a clean one does not', () => {
+      const wide = read('broken-wide.R');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('r', source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('R/broken-wide.R', source, 'r', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      // The same text repaired: clean, outside ASCII, read by the kernel, at parity. The pattern
+      // holds no line end, so a CRLF checkout (Windows) is repaired too, and a pattern that
+      // matches nothing fails here by name.
+      const clean = wide.replace('hallo("ü😀" ]', 'hallo("ü😀")');
+      expect(clean).not.toBe(wide);
+      expect(kernel.debugTree('r', clean, 'utf8', BUDGET_MS).startsWith('C')).toBe(true);
+      assertRParity('R/clean-wide.R', clean, 'C', 4);
+      assertRParity('R/clean-wide-crlf.R', crlf(clean), 'C', 4);
+    });
+  });
+
+  describe('2v. Lua and Luau read their all-ASCII trees with errors natively', () => {
+    /** Every field and every nested value (an edge's metadata too), keys sorted, row order kept. */
+    const full = (result: ExtractionResult) => {
+      const norm = (v: unknown): unknown =>
+        Array.isArray(v) ? v.map(norm)
+          : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, norm((v as Record<string, unknown>)[k])]))
+          : v;
+      const rows = (list: object[]) => list.map((o) => {
+        const { updatedAt: _u, ...rest } = o as Record<string, unknown>;
+        return JSON.stringify(norm(rest));
+      });
+      return { nodes: rows(result.nodes), edges: rows(result.edges), refs: rows(result.unresolvedReferences), errors: rows(result.errors) };
+    };
+
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertLuaParity(language: 'lua' | 'luau', filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      delete process.env.CODEGRAPH_KERNEL_LANGS;
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree(language, source, 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, language);
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, language);
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = full(viaKernel!);
+      const w = full(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+    const LANGUAGES = ['lua', 'luau'] as const;
+
+    for (const language of LANGUAGES) {
+      it(`${language} is on policy Ascii`, () => {
+        expect(kernel.debugErrorTreePolicy(language)).toBe('ascii');
+      });
+
+      it(`broken-shapes.${language}, LF and CRLF`, () => {
+        const text = read(`broken-shapes.${language}`);
+        assertLuaParity(language, `src/broken-shapes.${language}`, text, 'E', 15);
+        assertLuaParity(language, `src/crlf-broken-shapes.${language}`, crlf(text), 'E', 15);
+      });
+    }
+
+    // One shape per text (kernel-error-trees.md, Lua and Luau's table), read by both ids.
+    const SHAPES: Record<string, string> = {
+      'nothing but an error (no symbol: the parse warning)': '$$$ ( ( (\n',
+      'a call that never closes, and nothing else (a call is no symbol)': 'f(\n',
+      'a require that never closes, and nothing else (an import is a symbol)': 'require("a"\n',
+      // A zero-width MISSING table: getReceiverType's text is '', falsy, so a function, not a method.
+      'a dotted name whose table is a zero-width MISSING identifier': 'function .--[[c]]f() g() end\nfunction h() end\n',
+      'the same in a function body': 'function outer()\n  function .local () g() end\n  k()\nend\n',
+      // visitFunctionBody extracts a nested declaration only for a truthy name; else it is body code.
+      'a nested function without a name: walked as body code': 'function outer()\n  function () g() end\n  h()\nend\n',
+      'a nested function named by a comment only': 'function outer()\n  function --[[c]]() g() end\n  k()\nend\n',
+      'a nameless function at the top': 'function (a) return h(a) end\n',
+      'a nameless local function, and a local without a name': 'local function (a) return g(a) end\nlocal = f()\n',
+      'a broken dotted target and a broken bracket target': 't. = function() end\nt[ = 1\n',
+      'a table of functions with a broken field': 'M = {\n  a = function() g() end,\n  [ = function() end,\n  b =\n}\n',
+      'function values beside an error': 'local function cb() end\nlocal t = { on = cb, cb }\nregister(cb, \nM.cb = cb\nM.x = cb\n',
+      'a parameter stored beside an error': 'function M.new(cb)\n  self.cb = cb\n  self.d = cb +\nend\n',
+      'statements in an ERROR at the top': 'local x = 1 +\nfunction g() return h() end\nlocal y = require("y")\n',
+      'requires in a broken expression list': 'local a, b = require("c"), require(\nfunction f() end\n',
+      'a require of an instance path ending in a dot': 'local S = require(script.Parent.)\nlocal T = require(script.Parent.Signal)\n',
+      'a function value that never closes': 'local f = function(a)\n  return g(a\nend\nlocal h = 1\n',
+      'an if without then, then a function': 'if x\n  g()\nend\nfunction f() end\n',
+      'a numeric for without its limit': 'for i = 1, do\n  g(i)\nend\n',
+      'a broken function returned at the top': 'return function(\n  local x = require("a")\nend\n',
+      'a method with an extra end': 'function M.n(a) return a end end\nfunction M.o() end\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        for (const language of LANGUAGES) {
+          assertLuaParity(language, `src/shape.${language}`, text);
+          assertLuaParity(language, `src/shape-crlf.${language}`, crlf(text));
+        }
+      });
+    }
+
+    // Luau written in a `.lua` file: the Lua grammar reads every annotation, `continue`,
+    // compound assignment and `type` statement as an error (Roblox code), and the kernel reads it.
+    const LUAU_IN_LUA: Record<string, string> = {
+      'typed locals and a typed function': 'local x: number = 5\nfunction f(a: string): number\n  return g(a)\nend\n',
+      'a type statement and an exported type': 'type Foo = { a: number }\nexport type Bar = Foo\nlocal x = 1\n',
+      'continue and compound assignment': 'for i = 1, 3 do\n  if i then continue end\n  g(i)\nend\nx += 1\n',
+      'a generic function and an interpolated string': 'local function id<T>(x: T): T return x end\nlocal s = `a{f(1)}b`\n',
+      'a module in the Roblox style': 'local Signal = require(script.Parent.Signal)\nlocal M = {}\nM.__index = M\nfunction M.new(): Thing\n  return setmetatable({}, M)\nend\nfunction M:Fire(...: any)\n  self._signal:Fire(...)\nend\nreturn M\n',
+    };
+    for (const [shape, text] of Object.entries(LUAU_IN_LUA)) {
+      it(`Luau in a .lua file: ${shape}`, () => {
+        assertLuaParity('lua', 'src/roblox.lua', text);
+        assertLuaParity('lua', 'src/roblox-crlf.lua', crlf(text));
+      });
+    }
+
+    // Luau's own: its type statements, `isExported`'s seven units, the return type after `parameters`.
+    const LUAU_SHAPES: Record<string, string> = {
+      'a type without a name': 'type = number\nexport type = string\ntype Z = 1\n',
+      'a typeof require that never closes': 'type T = typeof(require(\nlocal u = 1\n',
+      'return types, broken': 'function f(a): end\nfunction g(a) : ( end\n',
+      'a nameless function with a return type': 'function (a): number return a end\n',
+      'an exported type, then garbage': 'export type X = { a: number,\n$$$\n',
+      'export written before a short node': 'export x\nexport t\n',
+      'a docstring before a broken exported type': '--!strict\n-- doc\nexport type X = {\n',
+      'a default type parameter (newer than the grammar)': 'type S<T = U> = {}\nlocal x = f()\n',
+    };
+    for (const [shape, text] of Object.entries(LUAU_SHAPES)) {
+      it(`luau shape: ${shape}`, () => {
+        assertLuaParity('luau', 'src/shape.luau', text);
+        assertLuaParity('luau', 'src/shape-crlf.luau', crlf(text));
+      });
+    }
+
+    // Differences the walker had on CLEAN trees before it read trees with errors: every `trim()` of
+    // the reference is JavaScript's (U+FEFF goes, U+0085 stays), and an identifier may hold U+FEFF.
+    const CLEAN: Record<string, string> = {
+      'an identifier ending in a BOM (luaAssignmentTarget)': 'local x﻿ = 1\nlocal y﻿, z = f(), 2\n',
+      'an identifier that is a BOM': 'local ﻿ = 1\n',
+      'a dotted target whose table ends in a BOM': 'M﻿.f = function() end\nM﻿.g = 1\n',
+      'a dotted target and a table key whose name ends in a BOM': 'M.f﻿ = function() end\nlocal T = { a﻿ = function() end }\n',
+      'a require of a string starting with a NEXT LINE (requireModule)': 'local x = require("\u0085m")\nrequire("\u0085")\n',
+      'a require of a string ending in a BOM': 'local x = require("m﻿")\nrequire("﻿")\n',
+      'a require of an instance path whose field ends in a BOM': 'local x = require(script.Parent.Sig﻿)\n',
+      'a table key string with a NEXT LINE and a BOM (luaStaticFieldName)': 'local M = { ["a\u0085"] = function() end, ["﻿b"] = function() end }\n',
+      // sliceUnits cuts at 100 UTF-16 units and never splits a surrogate pair.
+      'a require statement over a hundred units outside ASCII': `local x = require("${'é'.repeat(98)}😀z")\nlocal y = require("${'a'.repeat(97)}😀")\n`,
+    };
+    for (const [shape, text] of Object.entries(CLEAN)) {
+      it(`clean tree: ${shape}, and the same text broken`, () => {
+        for (const language of LANGUAGES) {
+          assertLuaParity(language, `src/clean.${language}`, text, 'C');
+          assertLuaParity(language, `src/clean-crlf.${language}`, crlf(text), 'C');
+          const broken = `${text}function z( = {\n`;
+          expect(kernel.debugTree(language, broken, 'utf8', BUDGET_MS)[0], `${shape}: broken`).toBe('E');
+          expect(() => kernel.extractFile(`src/broken.${language}`, broken, language, BUDGET_MS)).toThrow(/^defer: parse tree contains errors/);
+        }
+      });
+    }
+
+    it('the parse warning of a file with no symbol is the reference\'s; an import is a symbol', () => {
+      for (const language of LANGUAGES) {
+        const result = assertLuaParity(language, `src/only_errors.${language}`, '$$$ ( ( (\n');
+        expect(result.errors).toEqual([
+          {
+            message: `src/only_errors.${language}: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph`,
+            severity: 'warning',
+            code: 'parse_error',
+          },
+        ]);
+        expect(assertLuaParity(language, `src/import_only.${language}`, 'require("a")\n$$$ ( ( (\n').errors).toEqual([]);
+      }
+    });
+
+    for (const language of LANGUAGES) {
+      it(`a broken ${language} file outside ASCII defers, a clean one does not`, () => {
+        const wide = read(`broken-wide.${language}`);
+        for (const source of [wide, crlf(wide)]) {
+          expect(kernel.debugTree(language, source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+          expect(() => kernel.extractFile(`src/broken-wide.${language}`, source, language, BUDGET_MS)).toThrow(
+            /^defer: parse tree contains errors/
+          );
+        }
+        // The same text repaired: clean, outside ASCII, read by the kernel, at parity. The pattern
+        // holds no line end, so a CRLF checkout (Windows) is repaired too, and a pattern that
+        // matches nothing fails here by name.
+        const clean = wide.replace('hallo("ü😀"', 'hallo("ü😀"))');
+        expect(clean).not.toBe(wide);
+        expect(kernel.debugTree(language, clean, 'utf8', BUDGET_MS).startsWith('C')).toBe(true);
+        assertLuaParity(language, `src/clean-wide.${language}`, clean, 'C', 5);
+        assertLuaParity(language, `src/clean-wide-crlf.${language}`, crlf(clean), 'C', 5);
+      });
+    }
+  });
+
+  describe('2w. VB.NET reads its all-ASCII trees with errors natively', () => {
+    /** Every field and every nested value (an edge's metadata too), keys sorted, row order kept. */
+    const full = (result: ExtractionResult) => {
+      const norm = (v: unknown): unknown =>
+        Array.isArray(v) ? v.map(norm)
+          : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, norm((v as Record<string, unknown>)[k])]))
+          : v;
+      const rows = (list: object[]) => list.map((o) => {
+        const { updatedAt: _u, ...rest } = o as Record<string, unknown>;
+        return JSON.stringify(norm(rest));
+      });
+      return { nodes: rows(result.nodes), edges: rows(result.edges), refs: rows(result.unresolvedReferences), errors: rows(result.errors) };
+    };
+    // The text both arms parse: preParse appends a final newline when the file has none.
+    const preParsed = (source: string): string => EXTRACTORS.vbnet!.preParse!(source, 'x.vb');
+
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertVbParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      delete process.env.CODEGRAPH_KERNEL_LANGS;
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('vbnet', preParsed(source), 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'vbnet');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'vbnet');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = full(viaKernel!);
+      const w = full(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    it('VB.NET is on policy Ascii', () => {
+      expect(kernel.debugErrorTreePolicy('vbnet')).toBe('ascii');
+    });
+
+    it('broken-shapes.vb, LF and CRLF', () => {
+      const text = read('broken-shapes.vb');
+      for (const [file, source] of [['src/BrokenShapes.vb', text], ['src/CrlfBrokenShapes.vb', crlf(text)]] as const) {
+        const result = assertVbParity(file, source, 'E', 19);
+        // Every region survives its error.
+        const names = result.nodes.map((n) => `${n.kind}:${n.name}`);
+        for (const want of ['import:System.Collections.Generic', 'namespace:Acme.Billing', 'class:Invoice', 'field:_total', 'field:Changed', 'property:Item',
+          'method:New', 'method:Total', 'method:Watch', 'method:Make', 'method:Odd', 'class:Helpers', 'method:Twice', 'method:Tail', 'enum:Kind']) {
+          expect(names, `${file}: ${want}`).toContain(want);
+        }
+      }
+    });
+
+    // One text per shape a tree with an error reaches (kernel-error-trees.md, VB.NET's table).
+    const SHAPES: Record<string, string> = {
+      'nothing but an error (no symbol: the parse warning)': '$$$ ( ( (\n',
+      'a call that never closes, and nothing else (a call is no symbol)': 'F(\n',
+      // `!receiver` / `head ? … : null`: `()` holds a zero-width MISSING identifier, whose path is
+      // the empty string, so nothing is read or called through it.
+      'a member read through empty parentheses': 'Class A\n    Sub M()\n        y = ().Baz\n    End Sub\nEnd Class\n',
+      'a member read two links past empty parentheses': 'Class A\n    Sub M()\n        y = ().Baz.Qux\n        F(1)\n    End Sub\nEnd Class\n',
+      'a member written through empty parentheses': 'Class A\n    Sub M()\n        ().Baz = 1\n    End Sub\nEnd Class\n',
+      'a With block over empty parentheses': 'Class A\n    Sub M()\n        With ()\n            .Run()\n            x = .Value\n        End With\n        G()\n    End Sub\nEnd Class\n',
+      'a With block nested in one over empty parentheses': 'Class A\n    Sub M()\n        With ()\n            With .Inner\n                .Run()\n                x = .Value\n            End With\n        End With\n    End Sub\nEnd Class\n',
+      'a With block over a member of empty parentheses': 'Class A\n    Sub M()\n        With ().B\n            .Run()\n            x = .Value\n        End With\n    End Sub\nEnd Class\n',
+      'an initializer member set from empty parentheses': 'Class A\n    Sub M()\n        Dim p = New Point With {.X = ().Y}\n        x = DirectCast((), Foo).Bar\n    End Sub\nEnd Class\n',
+      'calls through empty parentheses': 'Class A\n    Sub M()\n        ().Baz()\n        x = ().Qux(1)\n        G()\n    End Sub\nEnd Class\n',
+      'a With block whose expression never closes': 'Class A\n    Sub M()\n        With (\n            .Run()\n            .A.B = .C\n        End With\n    End Sub\nEnd Class\n',
+      'nested With blocks, the inner one broken': 'Class A\n    Sub M()\n        With Me._h\n            With .Inner\n                .Run(\n                y = .Value\n            End With\n        End With\n    End Sub\nEnd Class\n',
+      'an initializer that never closes': 'Class A\n    Sub M()\n        Dim p = New Point With {.X = 1, .Y = F(2)\n        Dim q = New With {.Z = 3}\n    End Sub\nEnd Class\n',
+      // createNode makes nothing for an empty name, and the body is not walked.
+      'a class, a module and a structure without a name': 'Class\n    Sub M()\n        F()\n    End Sub\nEnd Class\nModule\n    Function G() As Integer\n        Return H()\n    End Function\nEnd Module\nStructure\n    Public X As Integer\nEnd Structure\n',
+      'an interface, an enum and a namespace without a name': 'Interface\n    Sub M()\nEnd Interface\nEnum\n    A\n    B\nEnd Enum\nNamespace\n    Class A\n    End Class\nEnd Namespace\n',
+      'methods, properties and fields without a name': 'Class A\n    Sub ()\n        F()\n    End Sub\n    Property As Integer\n    Private As Integer = G()\nEnd Class\n',
+      'events and delegates without a name': 'Class A\n    Event\n    Public Event (x As Integer)\nEnd Class\nDelegate Sub ()\nPublic Delegate Sub OK()\n',
+      // The node is its own body: a method without its end runs to where recovery closes it.
+      'a Sub without its End Sub': 'Class A\n    Sub M()\n        F()\n    Sub N()\n        G()\n    End Sub\nEnd Class\n',
+      'a Sub without its End Sub at the end of the file': 'Class A\n    Sub M()\n        F()\n',
+      'Sub New with a broken parameter list': 'Class A\n    Sub New(a As\n        Init(a)\n    End Sub\n    Sub New(ByVal b As Integer,\n        Init(b)\n    End Sub\nEnd Class\n',
+      // extractMethod outside a class-like scope is extractFunction.
+      'a Sub and a Function at the top of the file': 'Sub Main()\n    F()\nEnd Sub\nFunction G() As Integer\n    Return H()\nEnd Function\n',
+      'properties, fields and declarations at the top of the file': 'Property P As Integer\nPrivate x As Integer = F()\nDim y = G()\nConst Z As Integer = 2\n',
+      'Imports with nothing after it': 'Imports\nImports System\nImports X =\nClass A\nEnd Class\n',
+      'a return type without its type': 'Class A\n    Function F() As\n        Return 1\n    End Function\n    Function G() As List(Of\n    End Function\nEnd Class\n',
+      'Inherits and Implements with no name': 'Class A\n    Inherits\n    Implements\n    Implements IFoo,\n    Sub M(\nEnd Class\n',
+      // An `attribute` left outside its list is a child of an ERROR, never of the declaration.
+      'an attribute that never closes': '<Serializable\nClass A\n    Sub M()\n        F()\n    End Sub\nEnd Class\n',
+      'a string that never ends': 'Class A\n    Sub M()\n        F("abc\n    End Sub\n    Sub N()\n        G()\n    End Sub\nEnd Class\n',
+      'a doc comment above a broken member': "''' <summary>An A.</summary>\nClass A\n    ''' <summary>M.</summary>\n    Sub M(\n    End Sub\n    ''' doc of N\n    Function N() As Integer\n        Return 1\n    End Function\nEnd Class\n",
+      'an #If that splits a declaration': 'Class A\n#If DEBUG Then\n    Sub M()\n#Else\n    Sub M(x As Integer)\n#End If\n        F()\n    End Sub\nEnd Class\n',
+      'a #Region without its name': 'Class A\n    #Region\n    Sub M(\n    End Sub\nEnd Class\n',
+      'a line continuation at the end of the file': 'Class A\n    Sub M()\n        F(1, _\n',
+      // The errors real VB.NET code has for this grammar.
+      'an omitted first argument': 'Class A\n    Sub M()\n        Save(, True)\n        Run()\n    End Sub\nEnd Class\n',
+      'a one-line If that adds a handler': 'Class A\n    Sub M()\n        If Enabled Then AddHandler R.Received, AddressOf OnReceived\n        Run()\n    End Sub\nEnd Class\n',
+      'a handler added as a one-line lambda': 'Class A\n    Sub M()\n        AddHandler tb.TextChanged, Sub() RaiseEvent Changed(tb.Text)\n        Run()\n    End Sub\nEnd Class\n',
+      'a Default property': 'Class A\n    Default Public ReadOnly Property Item(i As Integer) As Line\n        Get\n            Return Lines(i)\n        End Get\n    End Property\n    Sub M()\n        F()\n    End Sub\nEnd Class\n',
+      'a Select without Case': 'Class A\n    Sub M()\n        Select Params.Frame\n            Case 1\n                F()\n        End Select\n    End Sub\nEnd Class\n',
+      'a one-line If that yields': 'Class A\n    Iterator Function M() As IEnumerable(Of Integer)\n        If x Then Yield 1\n        F()\n    End Function\nEnd Class\n',
+      'a label inside a Try': 'Class A\n    Sub M()\nRetry:\n        Try\n            F()\n        Catch\n            GoTo Retry\n        End Try\n    End Sub\nEnd Class\n',
+      'a nullable ByRef parameter and an array bound written with To': 'Class A\n    Sub M(ByRef isLifted? As Boolean, b As Integer)\n        Dim a(0 To n - 1) As Integer\n        F()\n    End Sub\nEnd Class\n',
+      'dictionary access with `!`': 'Class A\n    Sub M()\n        x!Key = 1\n        y = d!Name.Trim()\n        F(rs!Id)\n    End Sub\nEnd Class\n',
+      'a namespace without End Namespace': 'Namespace Acme.Billing\n    Class A\n        Sub M()\n            F()\n        End Sub\n    End Class\nImports X\nClass B\nEnd Class\n',
+      'calls, creations and member reads in a broken body': 'Class A\n    Sub M()\n        Me.Run(\n        MyBase.Init()\n        x = AppSession.SessionId\n        DirectCast(o, Foo).Bar = 1\n        Dim l As New List(Of Bar)(\n        Dim w = New Widget(5)\n        Dim c = New System.Drawing.Size(1, 2)\n    End Sub\nEnd Class\n',
+      'a Custom Event whose block never ends': 'Class A\n    Custom Event E As EventHandler\n        AddHandler(value As EventHandler)\n            F()\n        End AddHandler\n    Sub M()\n    End Sub\nEnd Class\n',
+      'a designer file with a broken statement': '<Global.Microsoft.VisualBasic.CompilerServices.DesignerGenerated()> _\nPartial Class Form1\n    Inherits System.Windows.Forms.Form\n    Private Sub InitializeComponent()\n        Me.Button1 = New System.Windows.Forms.Button()\n        Me.Button1.Location = New System.Drawing.Point(12, 12\n        Me.Controls.Add(Me.Button1)\n    End Sub\n    Friend WithEvents Button1 As System.Windows.Forms.Button\nEnd Class\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertVbParity('src/Shape.vb', text);
+        assertVbParity('src/ShapeCrlf.vb', crlf(text));
+      });
+    }
+
+    // preParse appends a final newline when the file has none: both arms parse that text, with
+    // and without a final newline, LF and CRLF, a lone CR at the end, an empty file, one line.
+    const ENDS: Record<string, [string, 'E' | 'C']> = {
+      'a broken file with no final newline': ['Class A\n    Sub M(\nEnd Class', 'E'],
+      'a broken CRLF file with no final newline': ['Class A\r\n    Sub M(\r\n        F()\r\nEnd Class', 'E'],
+      'a broken file whose lines end in a lone CR': ['Class A\r    Sub M(\r    End Sub\rEnd Class\r', 'E'],
+      'a broken file ending in a lone CR after CRLF lines': ['Class A\r\n    Sub M(\r\nEnd Class\r', 'E'],
+      'one broken line with no newline': ['Sub(', 'E'],
+      'Imports alone, no newline': ['Imports', 'E'],
+      'an empty file': ['', 'C'],
+      'a clean file with no final newline': ['Class A\n    Sub M()\n        F()\n    End Sub\nEnd Class', 'C'],
+    };
+    for (const [shape, [text, tree]] of Object.entries(ENDS)) {
+      it(`file end: ${shape}`, () => {
+        assertVbParity('src/End.vb', text, tree);
+      });
+    }
+
+    it('the parse warning of a file with no symbol is the reference\'s; an import is a symbol', () => {
+      const result = assertVbParity('src/OnlyErrors.vb', '$$$ ( ( (\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'src/OnlyErrors.vb: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertVbParity('src/ImportOnly.vb', 'Imports System\n$$$ ( ( (\n').errors).toEqual([]);
+    });
+
+    // Section 3 pinned that this text deferred while VB.NET was on Defer: now it is read at parity,
+    // and the same text with a character outside ASCII still defers.
+    it('the damaged snippet section 3 pinned as deferring: read at parity; outside ASCII it defers', () => {
+      const broken = damaged(SNIPPETS.vbnet!, false).find((t) => kernel.debugTree('vbnet', preParsed(t), 'utf8', BUDGET_MS).startsWith('E'));
+      expect(broken, 'a damaged text with an error').toBeDefined();
+      assertVbParity('src/Damaged.vb', broken!);
+      expect(() => kernel.extractFile('src/DamagedWide.vb', preParsed(`${broken!}é\n`), 'vbnet', BUDGET_MS)).toThrow(/^defer: parse tree contains errors/);
+    });
+
+    it('nothing is read or called through an empty receiver path', () => {
+      for (const shape of ['a member read through empty parentheses', 'a member read two links past empty parentheses',
+        'a member written through empty parentheses', 'a With block over empty parentheses',
+        'a With block nested in one over empty parentheses', 'a With block over a member of empty parentheses',
+        'an initializer member set from empty parentheses']) {
+        const result = assertVbParity('src/EmptyReceiver.vb', SHAPES[shape]!);
+        const names = result.unresolvedReferences.map((r) => r.referenceName);
+        expect(names.filter((n) => n.startsWith('.')), `${shape}: no path starts with an empty receiver`).toEqual([]);
+      }
+    });
+
+    it('a broken file outside ASCII defers, a clean one does not', () => {
+      const wide = read('broken-wide.vb');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('vbnet', preParsed(source), 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('src/BrokenWide.vb', preParsed(source), 'vbnet', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      // The same text repaired: clean, outside ASCII, read by the kernel, at parity. The pattern
+      // holds no line end, so a CRLF checkout (Windows) is repaired too, and a pattern that
+      // matches nothing fails here by name.
+      const clean = wide.replace('Messen("ü😀"', 'Messen("ü😀")');
+      expect(clean).not.toBe(wide);
+      expect(kernel.debugTree('vbnet', preParsed(clean), 'utf8', BUDGET_MS).startsWith('C')).toBe(true);
+      assertVbParity('src/CleanWide.vb', clean, 'C', 4);
+      assertVbParity('src/CleanWideCrlf.vb', crlf(clean), 'C', 4);
+    });
+  });
+
+  describe('2x. Terraform reads its all-ASCII trees with errors natively', () => {
+    /** Every field and every nested value (an edge's metadata too), keys sorted, row order kept. */
+    const full = (result: ExtractionResult) => {
+      const norm = (v: unknown): unknown =>
+        Array.isArray(v) ? v.map(norm)
+          : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, norm((v as Record<string, unknown>)[k])]))
+          : v;
+      const rows = (list: object[]) => list.map((o) => {
+        const { updatedAt: _u, ...rest } = o as Record<string, unknown>;
+        return JSON.stringify(norm(rest));
+      });
+      return { nodes: rows(result.nodes), edges: rows(result.edges), refs: rows(result.unresolvedReferences), errors: rows(result.errors) };
+    };
+
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertTfParity(filePath: string, source: string, tree: 'E' | 'C' = 'E', minNodes = 1): ExtractionResult {
+      delete process.env.CODEGRAPH_KERNEL_LANGS;
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('terraform', source, 'utf8', BUDGET_MS)[0], `${filePath}: the tree's state`).toBe(tree);
+      const viaKernel = tryKernelExtract(filePath, source, 'terraform');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'terraform');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = full(viaKernel!);
+      const w = full(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const read = (name: string): string => fs.readFileSync(path.join(FIXTURE_DIR, name), 'utf8');
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    it('Terraform is on policy Ascii', () => {
+      expect(kernel.debugErrorTreePolicy('terraform')).toBe('ascii');
+    });
+
+    it('broken-shapes.tf, LF and CRLF', () => {
+      const text = read('broken-shapes.tf');
+      for (const [file, source] of [['infra/broken-shapes.tf', text], ['infra/crlf-broken-shapes.tf', crlf(text)]] as const) {
+        const result = assertTfParity(file, source, 'E', 10);
+        // Every region of the hook survives its error.
+        const names = result.nodes.map((n) => `${n.kind}:${n.name}`);
+        for (const want of ['variable:region', 'namespace:aws.east', 'class:aws_s3_bucket.logs', 'class:aws_ami.ubuntu', 'module:vpc',
+          'constant:name', 'variable:vpc_id', 'class:aws_instance.web']) {
+          expect(names, `${file}: ${want}`).toContain(want);
+        }
+        const refs = result.unresolvedReferences.map((r) => r.referenceName);
+        for (const want of ['provider.aws.east', 'module.vpc:file', 'module.vpc:var.cidr', 'var.region']) {
+          expect(refs, `${file}: ${want}`).toContain(want);
+        }
+      }
+    });
+
+    // One text per shape a tree with an error reaches (kernel-error-trees.md, Terraform's table).
+    const SHAPES: Record<string, string> = {
+      'nothing but an error (no symbol: the parse warning)': '= = =\n',
+      'a broken block of an unknown type only': 'thing {\n  a = \n',
+      'a block whose type is a string': '"resource" "a" "b" {\n  x = var.y\n}\nvariable "v" {}\n',
+      'a resource whose second label never closes': 'resource "aws_x" "y {\n  a = var.b\n}\nvariable "v" {}\n',
+      'labels that are an interpolation and a directive only': 'resource "${var.t}" "x" {\n  a = 1\n  b = \n}\nresource "%{ if x }y%{ endif }" "n" {\n  a = var.b\n  c =\n}\n',
+      'an error between the labels ends the label run': 'resource "a" $ "b" {\n  x = var.y\n}\nvariable "v" {}\n',
+      'a block without its closing brace': 'variable "ok" {}\nresource "a" "b" {\n  x = var.y\n',
+      'a block without its opening brace': 'resource "a" "b"\n  x = var.y\n}\nvariable "v" {}\n',
+      'an attribute without a value, a value without a name, two equals': 'resource "a" "b" {\n  x =\n  = var.z\n  y = = var.w\n  z = var.q\n}\n',
+      'reference chains cut at a dot and after the head': 'locals {\n  a = aws_x.y.\n  b = var.\n  c = module.m.outputs.\n  d = data.t.\n  e = var.c\n}\n',
+      'a reference chain whose head is missing': 'locals {\n  a = .foo.bar\n  b = var.c\n}\n',
+      'an index that never closes, a splat cut': 'locals {\n  a = var.x[0\n  b = aws_x.y[*].\n  c = var.c\n}\n',
+      'a template that never closes': 'locals {\n  a = "${var.x"\n  b = var.y\n}\n',
+      'a directive without its end': 'locals {\n  a = "%{ if var.x }yes"\n  b = var.y\n}\n',
+      'a heredoc that never ends': 'locals {\n  a = <<EOT\n  ${var.x}\n  b = var.y\n}\n',
+      'a for expression cut in half among locals': 'locals {\n  a = 1\n  b = [for s in var.list : s.id\n  c = var.z\n}\n',
+      'a function call and a conditional cut among locals': 'locals {\n  a = merge(var.x,\n  b = var.y ? \n  c = var.z\n}\n',
+      // `if (sel)`: a selection whose head is a zero-width MISSING identifier is the empty string, no reference.
+      'a provider selection that is the empty string': 'resource "a" "b" {\n  provider = .:\n  y = var.z\n}\n',
+      'a provider selection that is the empty string, in parentheses': 'data "a" "b" {\n  provider = ()\n  y = var.z\n}\n',
+      'a providers map value that is the empty string': 'module "m" {\n  source = "./m"\n  providers = {\n    aws = ()\n    aws.b = aws.c\n  }\n}\n',
+      'provider = aws. and a provider with no value':'resource "a" "b" {\n  provider = aws.\n  x = var.y\n}\nresource "a" "c" {\n  provider =\n  x = 1\n}\n',
+      'a providers map with an empty value': 'module "m" {\n  source = "./m"\n  providers = {\n    aws = \n    aws.dns = aws.east\n  }\n}\n',
+      'a module source that is no string literal, inputs around an error': 'module "m" {\n  source = var.x\n  a = var.b\n  $$\n  c = local.d\n}\n',
+      'a provider alias with no value': 'provider "aws" {\n  alias = \n  region = var.r\n}\n',
+      'an ERROR in an object and in a tuple': 'locals {\n  a = { x = var.y, $, z = var.w }\n  b = [var.x, $, var.y]\n}\n',
+      'a moved block and an assert, broken': 'moved {\n  from = module.a.aws_x.b\n  to = \n}\ncheck "c" {\n  assert {\n    condition = var.x ==\n  }\n}\n',
+      'CR line ends': 'variable "a" {\r  x = \r}\rvariable "b" {}\r',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertTfParity('infra/shape.tf', text);
+        assertTfParity('infra/shape-crlf.tf', crlf(text));
+      });
+    }
+
+    // A variable-definitions file: each top attribute is a `var.` reference from the file, an
+    // attribute inside an ERROR is not one.
+    const TFVARS: Record<string, string> = {
+      'top attributes around an error': 'region = "us"\nbad = \nzone = var.x\n$$\nlast = 1\n',
+      'a top attribute inside an ERROR': '((region = 1\nzone = 2\n',
+    };
+    for (const [shape, text] of Object.entries(TFVARS)) {
+      it(`tfvars shape: ${shape}`, () => {
+        assertTfParity('envs/shape.tfvars', text);
+        assertTfParity('envs/shape-crlf.tfvars', crlf(text));
+      });
+    }
+
+    it('a provider selection that is the empty string is no reference (pinned on the kernel arm)', () => {
+      for (const shape of ['a provider selection that is the empty string', 'a provider selection that is the empty string, in parentheses', 'a providers map value that is the empty string']) {
+        const result = assertTfParity('infra/selection.tf', SHAPES[shape]!);
+        const names = result.unresolvedReferences.map((r) => r.referenceName);
+        expect(names, shape).not.toContain('provider.');
+        if (shape.includes('map')) expect(names, shape).toContain('provider.aws.c');
+      }
+    });
+
+    it('the parse warning of a file with no symbol is the reference\'s', () => {
+      const result = assertTfParity('infra/only_errors.tf', '= = =\n');
+      expect(result.errors).toEqual([
+        {
+          message: 'infra/only_errors.tf: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertTfParity('infra/one_symbol.tf', 'variable "v" {}\n= = =\n').errors).toEqual([]);
+    });
+
+    it('a broken file outside ASCII defers, a clean one does not', () => {
+      const wide = read('broken-wide.tf');
+      for (const source of [wide, crlf(wide)]) {
+        expect(kernel.debugTree('terraform', source, 'utf8', BUDGET_MS).startsWith('E')).toBe(true);
+        expect(() => kernel.extractFile('infra/broken-wide.tf', source, 'terraform', BUDGET_MS)).toThrow(
+          /^defer: parse tree contains errors/
+        );
+      }
+      // The same text repaired: clean, outside ASCII, read by the kernel, at parity. The pattern
+      // holds no line end, so a CRLF checkout (Windows) is repaired too, and a pattern that
+      // matches nothing fails here by name.
+      const clean = wide.replace('"hallo-ü😀" ]', '"hallo-ü😀"');
+      expect(clean).not.toBe(wide);
+      expect(kernel.debugTree('terraform', clean, 'utf8', BUDGET_MS).startsWith('C')).toBe(true);
+      assertTfParity('infra/clean-wide.tf', clean, 'C', 4);
+      assertTfParity('infra/clean-wide-crlf.tf', crlf(clean), 'C', 4);
+    });
+  });
+
+  describe('3. policy Defer, set on this thread for each language in turn, defers a broken file', () => {
+    /** The policy each language id ships with (tree::policy_for). */
+    const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii', php: 'ascii', csharp: 'ascii', ruby: 'ascii', swift: 'ascii', kotlin: 'ascii', scala: 'ascii', dart: 'ascii', r: 'ascii', lua: 'ascii', luau: 'ascii', vbnet: 'ascii', terraform: 'ascii' };
+
+    // No language ships on Defer, but the path is live: it is where a language added later
+    // starts (the table's last arm), and the same `defer:` return is what policy Ascii gives a
+    // text outside ASCII. So each language is put on Defer here through the test-support
+    // override. The override is a thread-local of the kernel (tree.rs, OVERRIDES), and
+    // extractFile is a synchronous call that walks on the calling thread: the set, every
+    // extraction below and the clear all run on this test's own thread, so the override
+    // reaches exactly this test's extractions and no other test file's worker. The routing
+    // variables each test sets are put back too, so no later test sees them.
+    let routingEnv: Record<string, string | undefined> = {};
+    beforeEach(() => {
+      routingEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+    });
+    afterEach(() => {
+      for (const language of Object.keys(SNIPPETS)) kernel.debugSetErrorTreePolicy(language);
+      for (const k of ENV_KEYS) {
+        if (routingEnv[k] === undefined) delete process.env[k];
+        else process.env[k] = routingEnv[k];
+      }
+    });
+
     for (const language of Object.keys(SNIPPETS)) {
       it(language, () => {
-        if (kernel.debugErrorTreePolicy(language) !== 'defer') return;
+        expect(kernel.debugSetErrorTreePolicy(language, 'defer'), language).toBe('defer');
         const broken = damaged(SNIPPETS[language]!, false).find((t) =>
           kernel.debugTree(language, t, 'utf8', BUDGET_MS).startsWith('E')
         );
@@ -2158,15 +3525,46 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
         expect(() => kernel.extractFile(`x.${language}`, broken!, language, BUDGET_MS)).toThrow(/defer:/);
         // The clean text extracts.
         expect(() => kernel.extractFile(`x.${language}`, SNIPPETS[language]!, language, BUDGET_MS)).not.toThrow();
+
+        // The route the engine takes: tryKernelExtract turns the `defer:` into null (and
+        // remembers the deferred file), and a caller then gets the reference's result.
+        const filePath = `defer/broken.${language}`;
+        process.env.CODEGRAPH_KERNEL_LANGS = language;
+        delete process.env.CODEGRAPH_KERNEL;
+        expect(kernelRoutes(language as Language), `${language}: routed to the kernel`).toBe(true);
+        expect(takeDeferredPreParse(filePath, broken!, language as Language), `${language}: not deferred before`).toBeNull();
+        expect(tryKernelExtract(filePath, broken!, language as Language), `${language}: the kernel defers it`).toBeNull();
+        expect(kernelDeferred(filePath, broken!, language as Language), `${language}: the null is a deferral`).toBe(true);
+        // The memo holds the hoisted text for the fallback, or none where the
+        // kernel applied the language's preParse itself (the fallback applies it).
+        if (kernelAppliesPreParse(language)) {
+          expect(takeDeferredPreParse(filePath, broken!, language as Language), `${language}: no hoisted text`).toBeNull();
+        } else {
+          expect(takeDeferredPreParse(filePath, broken!, language as Language), `${language}: the null is a deferral`).not.toBeNull();
+        }
+        const viaRoute = canon(extractFromSource(filePath, broken!, language as Language));
+        process.env.CODEGRAPH_KERNEL = '0';
+        const viaWasm = canon(extractFromSource(filePath, broken!, language as Language));
+        delete process.env.CODEGRAPH_KERNEL;
+        expect(viaWasm.nodes.length, `${language}: the reference extracts it`).toBeGreaterThan(0);
+        expect(viaRoute.nodes, `${language}: nodes`).toEqual(viaWasm.nodes);
+        expect(viaRoute.edges, `${language}: edges`).toEqual(viaWasm.edges);
+        expect(viaRoute.refs, `${language}: refs`).toEqual(viaWasm.refs);
+        expect(viaRoute.errors, `${language}: errors`).toEqual(viaWasm.errors);
+
+        // Cleared: the shipped policy again.
+        expect(kernel.debugSetErrorTreePolicy(language), language).toBe(shipped[language]);
       });
     }
 
-    it('every language but python, java, go, c, cpp, objc, pascal, solidity, nix, cobol, erlang, rust, cfscript, cfquery, typescript, tsx, javascript, jsx, arkts, php, csharp and ruby is on Defer', () => {
-      const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii', php: 'ascii', csharp: 'ascii', ruby: 'ascii' };
+    it('no language ships on Defer, and an id the table does not know is on Defer', () => {
       const policies = Object.fromEntries(Object.keys(SNIPPETS).map((l) => [l, kernel.debugErrorTreePolicy(l)]));
       for (const [language, policy] of Object.entries(policies)) {
         expect(policy, language).toBe(shipped[language] ?? 'defer');
+        expect(policy, `${language}: ships on Defer`).not.toBe('defer');
       }
+      // The table's last arm: the safe start of a language added later.
+      expect(kernel.debugErrorTreePolicy('no-such-language')).toBe('defer');
     });
   });
 

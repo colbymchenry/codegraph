@@ -31,7 +31,12 @@
  *   returns or an abort, neither of which this worker could survive.
  *
  * cfscript and cfquery are routed by default (2026-12-02: src/extraction/
- * kernel/index.ts). The routing pin and the indexed project take the default
+ * kernel/index.ts). Since 2026-12-08 a whole CFML file is routed by default
+ * too, as a document of kind `cfml` the kernel reads itself (its parity lives
+ * in kernel-document-parity.test.ts); the CFML extractor then sends parts to
+ * the kernel only for a file the document reader defers, or with the parts
+ * named alone (`CODEGRAPH_KERNEL_LANGS=cfscript,cfquery`), which is how every
+ * case here but the routing pin and the indexed project reaches them. The routing pin and the indexed project take the default
  * route; the other cases still name both languages, so they reach the kernel
  * whatever the default set holds. The full-repo sweeps
  * live in scripts/kernel-parity.mjs (fw1 / coldbox / Preside / cfwheels /
@@ -167,11 +172,25 @@ function queryBodies(source: string): string[] {
   return out;
 }
 
-/** Count the kernel's calls per language while `f` runs. */
+/**
+ * Count the kernel's calls per language while `f` runs. A whole document
+ * (`extractDocument`) counts as `<kind> document`.
+ */
 function countingKernelCalls<T>(f: (calls: { language: string; deferred: boolean }[]) => T): T {
   const kernel = getKernel();
   expect(kernel).not.toBeNull();
   const calls: { language: string; deferred: boolean }[] = [];
+  const extractDocument = kernel!.extractDocument!.bind(kernel);
+  kernel!.extractDocument = ((filePath: string, content: string, kind: string, language: string, budget?: number) => {
+    const call = { language: `${kind} document`, deferred: false };
+    calls.push(call);
+    try {
+      return extractDocument(filePath, content, kind, language, budget);
+    } catch (err) {
+      if (String(err instanceof Error ? err.message : err).includes('defer:')) call.deferred = true;
+      throw err;
+    }
+  }) as typeof extractDocument;
   const extractFile = kernel!.extractFile.bind(kernel);
   kernel!.extractFile = ((filePath: string, content: string, language: string, budget?: number) => {
     const call = { language, deferred: false };
@@ -187,6 +206,7 @@ function countingKernelCalls<T>(f: (calls: { language: string; deferred: boolean
     return f(calls);
   } finally {
     kernel!.extractFile = extractFile;
+    kernel!.extractDocument = extractDocument;
   }
 }
 
@@ -443,7 +463,9 @@ describe.skipIf(!kernelBuilt)('kernel CFML (cfscript / cfquery) extraction parit
     process.env.CODEGRAPH_KERNEL_LANGS = OPT_IN;
     delete process.env.CODEGRAPH_KERNEL;
     expect(tryKernelExtractRaw('fixtures/torture.cfs', read('torture.cfs'), 'cfscript')).not.toBeNull();
-    // A `.cfc`/`.cfm` file is language `cfml`, which the kernel does not take.
+    // A `.cfc`/`.cfm` file is language `cfml`, a document the kernel takes
+    // only when `cfml` is routed (by default: kernel-document-parity.test.ts),
+    // not with the parts named alone.
     expect(kernelRoutes('cfml' as never)).toBe(false);
   });
 
@@ -452,7 +474,9 @@ describe.skipIf(!kernelBuilt)('kernel CFML (cfscript / cfquery) extraction parit
   // (kernel/index.ts). With no variable set the parts go to the kernel and the
   // result is the reference's; CODEGRAPH_KERNEL=0 still sends every part to
   // the reference, even with CODEGRAPH_KERNEL_LANGS=all; routing them by name
-  // is the same as the default.
+  // is the same as the default. Since 2026-12-08 the default reads each file
+  // whole, a document (`cfml document`), and the parts reach the kernel one by
+  // one when they are named alone: both give the reference's result.
   it('is routed by default: the default route gives the reference result, and CODEGRAPH_KERNEL=0 is the reference', () => {
     const languagesCalled: Record<string, string[]> = {};
     // A tag file with a <cfscript> body and a <cfquery> body, a bare-script
@@ -477,32 +501,29 @@ describe.skipIf(!kernelBuilt)('kernel CFML (cfscript / cfquery) extraction parit
         expect(tryKernelExtractRaw(`fixtures/${name}`, source, 'cfscript')).toBeNull();
         expect(calls, `${name}: no kernel call with CODEGRAPH_KERNEL=0`).toEqual([]);
 
-        // A clean environment: the parts go to the kernel, and the result is the reference's.
+        // A clean environment: the file goes to the kernel whole, and the result is the reference's.
         delete process.env.CODEGRAPH_KERNEL;
         delete process.env.CODEGRAPH_KERNEL_LANGS;
         expect(kernelRoutes('cfscript')).toBe(true);
         expect(kernelRoutes('cfquery')).toBe(true);
         expect(kernelRoutes('java')).toBe(true);
-        // The tag walk stays the CFML extractor's own.
+        // The tag walk is the kernel's too: a CFML file is a document.
+        expect(kernelRoutes('cfml' as never)).toBe(true);
+        calls.length = 0;
+        expect(canon(extractFromSource(`fixtures/${name}`, source)), name).toEqual(reference);
+        expect(calls, name).toEqual([{ language: 'cfml document', deferred: false }]);
+
+        // The parts routed by name: each part read by the kernel, the same result.
+        process.env.CODEGRAPH_KERNEL_LANGS = OPT_IN;
         expect(kernelRoutes('cfml' as never)).toBe(false);
         calls.length = 0;
         expect(canon(extractFromSource(`fixtures/${name}`, source)), name).toEqual(reference);
         expect(calls.length, name).toBeGreaterThan(0);
         expect(calls.some((c) => !c.deferred), name).toBe(true);
-        const byDefault = calls.map((c) => `${c.language}${c.deferred ? ' deferred' : ''}`);
         languagesCalled[name] = [...new Set(calls.map((c) => c.language))].sort();
-
-        // Routed by name: the same parts read by the kernel, the same result.
-        // (The one-slot defer memo still holds the last part that deferred, so
-        // that one is not sent again.)
-        process.env.CODEGRAPH_KERNEL_LANGS = OPT_IN;
-        calls.length = 0;
-        expect(canon(extractFromSource(`fixtures/${name}`, source)), name).toEqual(reference);
-        const readParts = (list: string[]) => list.filter((c) => !c.endsWith(' deferred'));
-        expect(readParts(calls.map((c) => `${c.language}${c.deferred ? ' deferred' : ''}`)), name).toEqual(readParts(byDefault));
       });
     }
-    // Each kind of part reaches the kernel on the default route.
+    // Each kind of part reaches the kernel with the parts named alone.
     expect(languagesCalled['torture-template.cfm']).toEqual(['cfquery', 'cfscript']);
     expect(languagesCalled['torture-tags.cfc']).toEqual(['cfquery', 'cfscript']);
     expect(languagesCalled['torture.cfs']).toEqual(['cfscript']);

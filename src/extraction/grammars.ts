@@ -412,9 +412,13 @@ const VENDORED_WASM_LANGS: ReadonlySet<GrammarLanguage> = new Set([
   // 2023-era tree-sitter-wasms build (ABI 14 → 15).
   'rust',
   // R7b (Ruby kernel port prep): tree-sitter-ruby v0.23.1 (71bd32f),
-  // parser.c/scanner.c sha-matched against the crates.io tarball. Replaces the
+  // parser.c sha-matched against the crates.io tarball. Replaces the
   // ^0.20.1 tree-sitter-wasms build. Content bump only — the tag's checked-in
-  // parser.c is still ABI 14 (predates the ABI-15 generator).
+  // parser.c is still ABI 14 (predates the ABI-15 generator). scanner.c is
+  // upstream's at ad907a69 (a heredoc word of 256 characters or more aborted
+  // 0.23.1's scanner; no release carries the fix yet), and the kernel compiles
+  // the same files (codegraph-kernel/grammars/ruby) — see
+  // docs/grammars/tree-sitter-ruby.md.
   'ruby',
   // R7b (PHP kernel port prep): tree-sitter-php v0.24.2 (5b5627f), the FULL
   // `php` grammar variant (HTML interleaving — php_only errors on leading
@@ -429,8 +433,9 @@ const VENDORED_WASM_LANGS: ReadonlySet<GrammarLanguage> = new Set([
   // alex-pinkus keeps generated files off main), and the kernel compiles the
   // same tarball's src/ (codegraph-kernel/grammars/swift) — table identity by
   // construction. Both carry docs/grammars/tree-sitter-swift.patch (the
-  // scanner's out-of-memory report uses stdio, which a wasm parser lacks) —
-  // see that doc's .md.
+  // scanner's out-of-memory report uses stdio, which a wasm parser lacks; and
+  // upstream's unreleased 0c5444e4: a directive word at the end of the input
+  // or before a NUL made it read past the word's string) — see that doc's .md.
   'swift',
   // fwcd/tree-sitter-kotlin main@d6af96d2e23e (untagged; 0.3.8, the newest
   // tag, read a call named after a modifier keyword as a modifier, #3410),

@@ -69,7 +69,9 @@ pub enum Policy {
 ///   character outside ASCII still defers.
 /// - Either: the walker equals the reference on trees with errors, byte for
 ///   byte and in order (the recipe in docs/design/kernel-error-trees.md). A
-///   walker that has not been through that stays on `Defer`.
+///   walker that has not been through that stays on `Defer`: every id below
+///   has, and the last arm gives `Defer` to an id the table does not know
+///   (a language added later starts there).
 pub fn policy_for(language: &str) -> Policy {
     if let Some(p) = override_for(language) {
         return p;
@@ -89,16 +91,16 @@ pub fn policy_for(language: &str) -> Policy {
         "csharp" => Policy::Ascii,     // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
         "ruby" => Policy::Ascii,       // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
         "php" => Policy::Ascii,        // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
-        "swift" => Policy::Defer,      // scanner asks the platform; walker not yet at parity on error trees
-        "kotlin" => Policy::Defer,     // scanner asks the platform; walker not yet at parity on error trees
-        "r" => Policy::Defer,          // scanner asks the platform; walker not yet at parity on error trees
-        "lua" => Policy::Defer,        // scanner asks the platform; walker not yet at parity on error trees
-        "luau" => Policy::Defer,       // scanner asks the platform; walker not yet at parity on error trees
-        "scala" => Policy::Defer,      // scanner asks the platform; walker not yet at parity on error trees
-        "dart" => Policy::Defer,       // scanner asks the platform; walker not yet at parity on error trees
+        "swift" => Policy::Ascii,      // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
+        "kotlin" => Policy::Ascii,     // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
+        "r" => Policy::Ascii,          // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
+        "lua" => Policy::Ascii,        // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
+        "luau" => Policy::Ascii,       // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
+        "scala" => Policy::Ascii,      // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
+        "dart" => Policy::Ascii,       // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
         "nix" => Policy::All,          // no platform calls; walker at parity on error trees
-        "vbnet" => Policy::Defer,      // scanner asks the platform; walker not yet at parity on error trees
-        "terraform" => Policy::Defer,  // scanner asks the platform; walker not yet at parity on error trees
+        "vbnet" => Policy::Ascii,      // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
+        "terraform" => Policy::Ascii,  // scanner asks the platform (All once it answers from wasm's tables); walker at parity on error trees
         "solidity" => Policy::All,     // no scanner; walker at parity on error trees
         "erlang" => Policy::All,       // no platform calls; walker at parity on error trees
         "objc" => Policy::All,         // no platform calls; walker at parity on error trees

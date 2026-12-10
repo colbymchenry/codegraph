@@ -14,6 +14,20 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### New Features
 
+- Svelte components are now read by the native engine, with the same results as before.
+- Vue single-file components are now read by the native engine, with the same results as before.
+- Astro components are now read by the native engine, with the same results as before.
+- CFML components and templates, tag-based and script-based, are now read whole by the native engine, with the same results as before.
+- MyBatis and iBatis mapper XML files are now read by the native engine, with the same results as before.
+- Liquid templates and Shopify theme files are now read by the native engine, with the same results as before.
+- Delphi form files are now read by the native engine, with the same results as before.
+- Razor views and Blazor components are now read by the native engine, with the same results as before.
+- Svelte, Vue, Astro and Razor files whose TypeScript uses variance annotations (`in` / `out`) or `export type *` are now read by the native engine.
+- The handling of macros and annotations in C files now runs in the native Rust engine, so indexing C projects is faster.
+- The handling of macros and annotations in C++ files, CUDA and Metal included, now runs in the native Rust engine too, so indexing C++ projects is faster.
+- Objective-C++ files (`.mm`) are now read by the native engine.
+- Linking calls to the right definitions starts moving into the native engine, with the same results as before: `super.` calls in JavaScript and TypeScript, local object constructions in C++, and Shopify theme sections and snippets come first; set `CODEGRAPH_KERNEL_RESOLVE=0` to turn it off.
+- Svelte, Vue and Razor files whose JavaScript uses a reserved word as a JSX name (`<div class="x">`, `<this.props.as />`) are now read by the native engine.
 - Nix files now parse in the native Rust engine, so indexing Nix projects such as nixpkgs and NixOS configurations is faster.
 - Visual Basic .NET now parses in the native Rust engine, so indexing VB.NET projects is faster.
 - Terraform and OpenTofu files now parse in the native Rust engine, so indexing infrastructure projects is faster.
@@ -24,9 +38,17 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - ColdFusion files are read with a newer CFML parser, so code it used to stumble over is now indexed: `elseif` chains, brace-less `try`, `savecontent` and function-listener expressions, dotted struct keys and property names, `java:` and `cfml:` static calls, and word operators such as `EQV` in queries; text that ColdFusion itself prints as written, like a `#…#` in a function without `output="true"` or inside a CFML comment, is no longer mistaken for calls.
 - ColdFusion (CFML) files are now read by the native engine by default, which indexes most CFML projects faster.
 - Python files with syntax errors are now read by the native engine as well, with the same results as before.
+- VB.NET files with syntax errors are now read by the native engine as well, with the same results as before.
+- Terraform files with syntax errors are now read by the native engine as well, with the same results as before.
+- Dart files with syntax errors are now read by the native engine as well, with the same results as before.
+- R files with syntax errors are now read by the native engine as well, with the same results as before.
+- Lua and Luau files with syntax errors are now read by the native engine as well, with the same results as before.
 - PHP files with syntax errors are now read by the native engine as well, with the same results as before.
 - C# files with syntax errors are now read by the native engine as well, with the same results as before.
 - Ruby files with syntax errors are now read by the native engine as well, with the same results as before.
+- Swift files with syntax errors are now read by the native engine as well, with the same results as before.
+- Kotlin files with syntax errors are now read by the native engine as well, with the same results as before.
+- Scala files with syntax errors are now read by the native engine as well, with the same results as before.
 - Rust files with syntax errors are now read by the native engine as well, with the same results as before.
 - CFScript and CFQuery files with syntax errors are now read by the native engine as well, with the same results as before.
 - TypeScript and JavaScript files with syntax errors are now read by the native engine as well, with the same results as before.
@@ -43,6 +65,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- In a JavaScript or JSX file, the value shown for a constant that holds a JSX element no longer has a `$` in place of a reserved attribute name (`for`, `class`) where the value is cut short; re-index such projects to correct it.
 - Indexing no longer runs out of memory on a file with an extremely long chain of nested calls.
 - A doc comment that begins or ends with an invisible character such as a byte-order mark is now indexed without it.
 - A file that uses a rare character in a name, such as a mathematical letter or an uncommon CJK character, could be indexed with a parse error and lose symbols depending on where the character fell in the file; it now parses correctly.
@@ -51,6 +74,13 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Windows a CodeGraph server could fail to record that it had finished catching up when another CodeGraph process read its lock file at that moment, so a second session in the same project waited half a minute before answering; the server now records it.
 - A fault in the native engine on one unusual file no longer stops indexing: that file is read by the fallback parser instead.
 - Indexing a Rust project no longer hangs on a file whose `use` paths start with the very names they bring in, like `use a::{b, a};` in rustfmt's import-formatting tests; such projects, rustfmt itself included, now index in seconds.
+- A Ruby file with a very long heredoc word, or a long string written right after `<<`, no longer stops indexing or a running server, and no longer makes every Ruby file after it fail to parse.
+- On Linux ARM, a Ruby file with an accented letter in a heredoc's end word, like `<<'é'`, a Terraform file with a heredoc whose name is longer than 127 characters, and a Swift file with a raw string written with 128 or more `#` are now read the same way as on every other platform.
+- A Swift file with a NUL character right after `#if`, `#elseif`, `#else` or `#endif` is now read the same way on every platform.
+- In a long-running session, an edited Erlang module could keep the exported flags it had before the edit, and a module with a single function could lose that function and its calls when the file was synced again; an edited Erlang file is now indexed as if it were read for the first time.
+- Indexing no longer stalls on projects that reuse the same class names across many files, such as a compiler's test suite.
+- Text passed in directly that holds half of a surrogate pair is now read the same way by the native engine and the TypeScript engine.
+- Indexing a C, C++ or Objective-C file made of thousands of macro invocations, or of macros alone on their lines, no longer slows down with the square of its size.
 - A Drupal hook implementation such as `mymodule_node_insert` no longer links to itself when no other implementation of the hook is indexed; it now links to another module`s implementation when one exists.
 
 
