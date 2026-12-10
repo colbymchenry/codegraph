@@ -67,6 +67,10 @@ pub mod via_import_jvm;
 pub mod via_import_python;
 pub mod via_import_steps;
 
+// Dart's local scopes (dart-local-scope.ts: readScopes, gateDartLocal's decision,
+// isDartLocallyBound, nameColumn): leaves a later port calls with a file's text and lines.
+pub mod dart_local_scope;
+
 use context::Context;
 use outcome::{Outcome, Ref};
 
@@ -256,6 +260,9 @@ pub fn debug_step_on(name: &str, data: &[u8], arg: &str) -> Result<String, Strin
     }
     // Rust scopes (RES-7).
     if let Some(r) = rust_scopes::debug_step(name, data, arg) {
+        return r;
+    }
+    if let Some(r) = dart_local_scope::debug_step(name, data, arg) {
         return r;
     }
     if name == "indexBytes" {
