@@ -5,4 +5,4 @@ import type { Language } from '../../types';
  * functions, one symbol per multi-equation definition, and `M.f` naming `f`
  * in the module the file's imports call `M`.
  */
-export const HASKELL_FAMILY: ReadonlySet<Language> = new Set<Language>(['haskell']);
+export const HASKELL_FAMILY: ReadonlySet<Language> = new Set<Language>(['haskell', 'daml']);
