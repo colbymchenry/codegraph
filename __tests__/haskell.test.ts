@@ -349,6 +349,35 @@ instance Show Cube where
       expect(calls('Geometry::Show Cube::show')).toEqual([]);
     });
 
+    it('resolves a bare name only into a module the file imports, or to what an import passes on', async () => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-haskell-'));
+      const write = (file: string, code: string) => fs.writeFileSync(path.join(dir, file), code);
+      write('Util.hs', 'module Util where\n\nsingleton :: a -> [a]\nsingleton x = [x]\n');
+      write('Api.hs', 'module Api (module Util) where\n\nimport Util\n');
+      write('ViaApi.hs', 'module ViaApi where\n\nimport Api\n\none = singleton 1\n');
+      // Data.List's `singleton`, which the project does not define.
+      write('Elsewhere.hs', 'module Elsewhere where\n\nimport Data.List\n\ntwo = singleton 2\n');
+      write('Qualified.hs', 'module Qualified where\n\nimport qualified Util as U\n\nthree = singleton 3\nfour = U.singleton 4\n');
+      // An export list passes names on one by one, and a type's members with `(..)`.
+      write('Shapes.hs', 'module Shapes where\n\nscale :: Int -> Int\nscale n = n\n\n(<+>) :: Int -> Int -> Int\na <+> b = a\n\ndata Shape = Circle Int | Square\n');
+      write('Facade.hs', 'module Facade (scale, Shape (..), (<+>)) where\n\nimport Shapes\n');
+      write('Narrow.hs', 'module Narrow (scale) where\n\nimport Shapes\n');
+      write('ViaFacade.hs', 'module ViaFacade where\n\nimport Facade\n\nfive = scale 5 <+> 1\nsix = Circle 6\n');
+      write('ViaNarrow.hs', 'module ViaNarrow where\n\nimport Narrow\n\nseven = scale 7\neight = Circle 8\n');
+      cg = await CodeGraph.init(dir, { index: true });
+      cg.resolveReferences();
+      const out = (name: string, kind = 'calls') => cg!.getOutgoingEdges(cg!.getNodesByName(name)[0]!.id)
+        .filter((e) => e.kind === kind).map((e) => cg!.getNode(e.target)!.qualifiedName);
+      expect(out('one')).toEqual(['Util::singleton']);
+      expect(out('two')).toEqual([]);
+      expect(out('three')).toEqual([]);
+      expect(out('four')).toEqual(['Util::singleton']);
+      expect(out('five').sort()).toEqual(['Shapes::<+>', 'Shapes::scale']);
+      expect(out('six', 'instantiates')).toEqual(['Shapes::Shape::Circle']);
+      expect(out('seven')).toEqual(['Shapes::scale']);
+      expect(out('eight', 'instantiates')).toEqual([]);
+    });
+
     it('never links a call to a same-named definition in another language', async () => {
       dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-haskell-'));
       fs.writeFileSync(path.join(dir, 'Main.hs'), 'module Main where\n\nmain :: IO ()\nmain = report 1\n');

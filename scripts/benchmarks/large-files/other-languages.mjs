@@ -100,6 +100,9 @@ const CASES = {
   'terraform/resources': () => one('main.tf', fill((i) => `variable "name${i}" {\n  type = string\n}\n\nresource "null_resource" "thing${i}" {\n  triggers = {\n    value = var.name${i}\n    prev  = null_resource.thing${p(i)}.id\n  }\n}\n\n`)),
   'nix/bindings': () => one('default.nix', fill((i) => `  thing${i} = name: let value = helper name; in thing${p(i)} value;\n`, '{ pkgs }:\nlet\n  helper = x: x;\n', 'in { inherit thing0; }\n')),
   'haskell/mixed': () => one('src/Big.hs', fill((i) => `-- | Thing ${i}.\nthing${i} :: Int -> Int\nthing${i} 0 = helper 0\nthing${i} n = thing${p(i)} $ helper n\n\n`, 'module Big where\n\nhelper :: Int -> Int\nhelper x = x\n\n')),
+  // A class of the file's and Prelude's Show, an instance of each per type, and a call to each
+  // method per type: every call has as many same-named instance methods as the file has types.
+  'haskell/instances': () => one('src/Big.hs', fill((i) => `data T${i} = T${i}\n\ninstance Pretty T${i} where\n  pretty T${i} = "t${i}"\n\ninstance Show T${i} where\n  show T${i} = "T${i}"\n\nuse${i} :: T${i} -> String\nuse${i} t = pretty t ++ show t\n\n`, 'module Big where\n\nclass Pretty a where\n  pretty :: a -> String\n\n')),
   'mybatis/mapper': () => ({ files: {
     'src/main/java/x/BigMapper.java': `package x;\n\npublic interface BigMapper {\n${Array.from({ length: Math.min(2000, count(90)) }, (_, i) => `  Object find${i}(int id);\n`).join('')}}\n`,
     'src/main/resources/x/BigMapper.xml': fill((i) => `  <select id="find${i}" resultType="x.Thing">\n    select * from things where id = #{id} and n = ${i}\n  </select>\n`, '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">\n<mapper namespace="x.BigMapper">\n', '</mapper>\n'),

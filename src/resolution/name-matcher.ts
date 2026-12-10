@@ -16927,7 +16927,9 @@ export function matchByExactName(
   // Import statements are dropped from the name's nodes once, not for each
   // reference to it: every `use crate::…` of a Rust project is an import
   // named `crate`, and each of them went through all the others.
-  const named = withoutImportNodes(context.getNodesByName(ref.referenceName));
+  const named = HASKELL_FAMILY.has(ref.language)
+    ? haskellNamed(ref.referenceName, context).reachable
+    : withoutImportNodes(context.getNodesByName(ref.referenceName));
   const sameName = outOfRepoCall ? innerScopeShadows(named, ref, context) : named;
   // `NAME(...)` where NAME is a function-like macro somewhere in the project is
   // an expansion or a call to a same-named function — never the macro itself
@@ -16972,7 +16974,7 @@ export function matchByExactName(
   const rubyVisible = ref.language === 'ruby' ? rubyVisibleFrom(ref.filePath) : null;
   const rubyHidden = (n: Node): boolean => rubyVisible !== null && n.language === 'ruby' && !rubyVisible(n);
   const filtered = sameName.filter((n) =>
-    !isHaskellInstanceMember(n, context) &&
+    !isOutOfHaskellScope(n, ref, context) &&
     !(kotlinStdChain !== null && !isKotlinStdChainTarget(n, kotlinStdChain)) &&
     !(swiftShape && !isSwiftCallTarget(n, swiftShape, ref, context)) &&
     !(rustGoShape && !isRustGoCallTarget(n, rustGoShape)) &&
@@ -25497,7 +25499,7 @@ function getInferScanStates(context: ResolutionContext): Map<string, InferScanSt
 
 /** Drop the per-context scan states (see ReferenceResolver.clearCaches). */
 export function clearNameMatcherMemos(context: ResolutionContext): void {
-  HASKELL_QUALIFIERS.delete(context);
+  HASKELL_SCOPES.delete(context);
   lastRustNameRead = null;
   lastJavaNameRead = null;
   INFER_SCAN_STATES.delete(context);
@@ -39155,10 +39157,11 @@ export function matchReference(
     const target = context.getNodeById?.(result.targetNodeId);
     if (target && (target.kind === 'variable' || target.kind === 'constant') && !isRFunctionValue(target, context)) return null;
   }
-  // Whatever strategy found it, an instance's method is not reached by name.
+  // Whatever strategy found it, an instance's method is not reached by name,
+  // nor a definition in a module the file cannot see.
   if (result && HASKELL_FAMILY.has(ref.language)) {
     const target = context.getNodeById?.(result.targetNodeId);
-    if (target && isHaskellInstanceMember(target, context)) return null;
+    if (target && (isHaskellInstanceMember(target) || isOutOfHaskellScope(target, ref, context))) return null;
   }
   // C has no methods, and C code cannot call a C++ one: hiredis' function
   // pointer `c->funcs->read(c, buf, …)` is no Qt adapter's `read`.
@@ -39432,37 +39435,181 @@ function overloadSetOf(id: string, context: ResolutionContext): { name: string; 
   return { name, own: arity(self), siblings: siblings.map((n) => ({ id: n.id, arity: arity(n) })) };
 }
 
-/** Per file, the modules each qualifier names: `import qualified Data.Map as M` makes `M` (and `Data.Map`) name `Data.Map`. */
-const HASKELL_QUALIFIERS = new WeakMap<ResolutionContext, Map<string, Map<string, string[]>>>();
+/** What a Haskell file's header and imports say about the names it can use. */
+interface HaskellFile {
+  /** Its `module` name; null for a script, which no file can import. */
+  module: string | null;
+  /** The modules each qualifier names: `import qualified Data.Map as M` makes `M` and `Data.Map` name `Data.Map`. */
+  qualifiers: Map<string, string[]>;
+  /** The modules whose names it uses bare: every import but `import qualified M` and `import M ()`. */
+  open: string[];
+  defined: Set<string>;
+}
 
-function haskellQualifiers(filePath: string, context: ResolutionContext): Map<string, string[]> {
-  let files = HASKELL_QUALIFIERS.get(context);
-  if (!files) HASKELL_QUALIFIERS.set(context, (files = new Map()));
+/** What a project module's export list passes on from the modules it imports. */
+interface HaskellExports {
+  /** Its `module M` entries: all of M. */
+  modules: string[];
+  /** The names it lists and does not declare: `acquire`, from the module it imports. */
+  names: Set<string>;
+  /** The types and classes it lists with `(..)` and does not declare: their constructors, fields or methods. */
+  owners: Set<string>;
+}
+
+/** What a name written in a file can be: a definition of one of `modules`, or one of the names or members other modules pass on. */
+interface HaskellScope {
+  modules: Set<string>;
+  names: Set<string>;
+  owners: Set<string>;
+}
+
+/** Per resolution, each Haskell file read, each module's exports, and each scope built from them. */
+interface HaskellScopes {
+  files: Map<string, HaskellFile>;
+  exports: Map<string, HaskellExports>;
+  scopes: Map<string, HaskellScope>;
+  /** By name: the definitions it can reach, and how many it has, imports aside. */
+  named: Map<string, { reachable: Node[]; all: number }>;
+}
+
+const HASKELL_SCOPES = new WeakMap<ResolutionContext, HaskellScopes>();
+
+function haskellScopes(context: ResolutionContext): HaskellScopes {
+  let state = HASKELL_SCOPES.get(context);
+  if (!state) HASKELL_SCOPES.set(context, (state = { files: new Map(), exports: new Map(), scopes: new Map(), named: new Map() }));
+  return state;
+}
+
+function haskellFile(filePath: string, context: ResolutionContext): HaskellFile {
+  const { files } = haskellScopes(context);
   const known = files.get(filePath);
   if (known) return known;
-  const qualifiers = new Map<string, string[]>();
-  for (const imported of context.getNodesInFile(filePath)) {
-    if (imported.kind !== 'import') continue;
-    const alias = /\bas\s+([A-Z][\w'.]*)/.exec(imported.signature ?? '')?.[1];
-    for (const qualifier of alias ? [alias, imported.name] : [imported.name]) {
-      const modules = qualifiers.get(qualifier) ?? [];
-      if (!modules.includes(imported.name)) modules.push(imported.name);
-      qualifiers.set(qualifier, modules);
+  const file: HaskellFile = { module: null, qualifiers: new Map(), open: [], defined: new Set() };
+  for (const n of context.getNodesInFile(filePath)) {
+    if (n.kind === 'namespace') file.module ??= n.name;
+    if (n.kind !== 'import') {
+      if (n.kind !== 'namespace' && n.kind !== 'file') file.defined.add(n.name);
+      continue;
     }
+    const signature = n.signature ?? '';
+    const alias = /\bas\s+([A-Z][\w'.]*)/.exec(signature)?.[1];
+    for (const qualifier of alias ? [alias, n.name] : [n.name]) {
+      const modules = file.qualifiers.get(qualifier) ?? [];
+      if (!modules.includes(n.name)) modules.push(n.name);
+      file.qualifiers.set(qualifier, modules);
+    }
+    if (!/\bqualified\b/.test(signature) && !/\(\s*\)$/.test(signature)) file.open.push(n.name);
   }
-  files.set(filePath, qualifiers);
-  return qualifiers;
+  files.set(filePath, file);
+  return file;
+}
+
+/** Words of an export list that name nothing: `type (+)`, `pattern P`. */
+const HASKELL_EXPORT_KEYWORDS = new Set(['type', 'pattern']);
+
+/**
+ * What a project module's export list passes on:
+ * `module Hasql.Connection (Connection, acquire, (<+>), module Hasql.Session) where`.
+ * A module with no export list passes on only its own definitions.
+ */
+function haskellExports(module: string, context: ResolutionContext): HaskellExports {
+  const { exports } = haskellScopes(context);
+  const known = exports.get(module);
+  if (known) return known;
+  const found: HaskellExports = { modules: [], names: new Set(), owners: new Set() };
+  exports.set(module, found);
+  const header = context.getNodesByQualifiedName(module).find((n) => n.kind === 'namespace' && HASKELL_FAMILY.has(n.language));
+  if (!header) return found;
+  const lines = context.getFileLines?.(header.filePath) ?? context.readFile(header.filePath)?.split(/\r?\n/) ?? [];
+  let text = '';
+  for (let at = header.startLine - 1; at < lines.length; at++) {
+    const line = lines[at]!.replace(/--.*$/, '');
+    text += ` ${line}`;
+    if (/\bwhere\b/.test(line)) break;
+  }
+  const list = /\(([\s\S]*)\)\s*where\b/.exec(text.replace(/\{-[\s\S]*?-\}/g, ''))?.[1] ?? '';
+  const { defined } = haskellFile(header.filePath, context);
+  for (const m of list.matchAll(/\bmodule\s+([A-Z][\w'.]*)/g)) if (m[1] !== module) found.modules.push(m[1]!);
+  for (const m of list.matchAll(/([A-Z][\w']*)\s*\(\s*\.\.\s*\)/g)) if (!defined.has(m[1]!)) found.owners.add(m[1]!);
+  for (const [, operator] of list.matchAll(/\(\s*([!#$%&*+.\/<=>?@\\^|~:-]+)\s*\)/g)) {
+    if (operator !== '..' && !defined.has(operator!)) found.names.add(operator!);
+  }
+  for (const [name] of list.replace(/\bmodule\s+[A-Z][\w'.]*/g, '').matchAll(/[A-Za-z_][\w']*/g)) {
+    if (!HASKELL_EXPORT_KEYWORDS.has(name) && !defined.has(name)) found.names.add(name);
+  }
+  return found;
 }
 
 /**
- * Whether `n` is a method of a Haskell instance (the family's `class` nodes).
- * No name reaches one, not even inside the instance: `show x` names the
- * class's method, which runs whichever instance `x`'s type picks.
+ * What a name written in `filePath` can be: a definition of the file's own
+ * module or of one its imports open (or, for `Q.x`, one `Q` names), and
+ * whatever those pass on, whole or by name. Prelude is always open.
  */
-function isHaskellInstanceMember(n: Node, context: ResolutionContext): boolean {
+function haskellScope(filePath: string, qualifier: string | undefined, context: ResolutionContext): HaskellScope {
+  const { scopes } = haskellScopes(context);
+  const key = `${filePath}\0${qualifier ?? ''}`;
+  const known = scopes.get(key);
+  if (known) return known;
+  const file = haskellFile(filePath, context);
+  const scope: HaskellScope = { modules: new Set(), names: new Set(), owners: new Set() };
+  const pending = qualifier === undefined
+    ? [...file.open, 'Prelude', ...(file.module ? [file.module] : [])]
+    : [...(file.qualifiers.get(qualifier) ?? [])];
+  while (pending.length > 0) {
+    const module = pending.pop()!;
+    if (scope.modules.has(module)) continue;
+    scope.modules.add(module);
+    const exported = haskellExports(module, context);
+    pending.push(...exported.modules);
+    for (const name of exported.names) scope.names.add(name);
+    for (const owner of exported.owners) scope.owners.add(owner);
+  }
+  scopes.set(key, scope);
+  return scope;
+}
+
+/**
+ * Whether `n`, in another Haskell-family file, is a definition `ref` cannot
+ * name: neither its module nor its name (or, for a constructor, field or
+ * method, its type's `T (..)`) reaches the file through its imports.
+ */
+function isOutOfHaskellScope(n: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  if (n.filePath === ref.filePath || ref.referenceKind === 'imports' || !HASKELL_FAMILY.has(n.language) || !HASKELL_FAMILY.has(ref.language)) return false;
+  const module = haskellFile(n.filePath, context).module;
+  if (module === null) return true;
+  const qualifier = /^((?:[A-Z][\w']*\.)+)[^.]+$/.exec(ref.referenceName)?.[1]?.slice(0, -1);
+  const scope = haskellScope(ref.filePath, qualifier, context);
+  const owner = n.qualifiedName.split('::').at(-2);
+  return !scope.modules.has(module) && !scope.names.has(n.name) && !(owner !== undefined && scope.owners.has(owner));
+}
+
+/**
+ * Whether `n` is a method of a Haskell instance, which no name reaches, not
+ * even inside the instance: `show x` names the class's method. An instance
+ * is named for its class and type (`Show Foo`, Daml's `I for T`), and no
+ * other declaration of the family has a space in its name.
+ */
+function isHaskellInstanceMember(n: Node): boolean {
   if (n.kind !== 'method' || !HASKELL_FAMILY.has(n.language)) return false;
-  const owner = n.qualifiedName.slice(0, Math.max(0, n.qualifiedName.lastIndexOf('::')));
-  return context.getNodesByQualifiedName(owner).some((p) => p.kind === 'class' && p.filePath === n.filePath);
+  const owner = n.qualifiedName.split('::').at(-2);
+  return owner !== undefined && owner.includes(' ');
+}
+
+/**
+ * A name's definitions other than the instances' methods, worked out once per
+ * name and not per reference: every call of a class method would otherwise
+ * weigh each instance's definition.
+ */
+function haskellNamed(name: string, context: ResolutionContext): { reachable: Node[]; all: number } {
+  const { named } = haskellScopes(context);
+  let known = named.get(name);
+  if (!known) {
+    const all = withoutImportNodes(context.getNodesByName(name));
+    const reachable = all.filter((n) => !isHaskellInstanceMember(n));
+    known = { reachable: reachable.length === all.length ? all : reachable, all: all.length };
+    named.set(name, known);
+  }
+  return known;
 }
 
 /**
@@ -39473,14 +39620,14 @@ function isHaskellInstanceMember(n: Node, context: ResolutionContext): boolean {
  */
 function matchHaskellQualified(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | undefined {
   const written = /^((?:[A-Z][\w']*\.)+)([^.]+)$/.exec(ref.referenceName);
-  const modules = written && haskellQualifiers(ref.filePath, context).get(written[1]!.slice(0, -1));
+  const modules = written && haskellFile(ref.filePath, context).qualifiers.get(written[1]!.slice(0, -1));
   if (!modules) return undefined;
   const member = written[2]!;
   const ours = (n: Node) => sameLanguageFamily(n.language, ref.language);
   for (const module of modules) {
     const top = context.getNodesByQualifiedName(`${module}::${member}`).filter(ours);
-    const found = top.length > 0 ? top : context.getNodesByName(member).filter((n) =>
-      ours(n) && n.qualifiedName.startsWith(`${module}::`) && !isHaskellInstanceMember(n, context));
+    const found = top.length > 0 ? top : haskellNamed(member, context).reachable.filter((n) =>
+      ours(n) && n.qualifiedName.startsWith(`${module}::`));
     if (found[0]) return { original: ref, targetNodeId: found[0].id, confidence: 0.95, resolvedBy: 'qualified-name' };
   }
   return undefined;
@@ -39501,6 +39648,10 @@ function matchReferenceInner(
   if (HASKELL_FAMILY.has(ref.language) && ref.referenceKind !== 'imports') {
     const qualified = matchHaskellQualified(ref, context);
     if (qualified) return qualified;
+    // Every definition of the name is an instance's method (Prelude's `show`):
+    // nothing it names is the project's, and each strategy would weigh them all.
+    const named = haskellNamed(ref.referenceName, context);
+    if (named.all > 0 && named.reachable.length === 0) return null;
   }
 
   // `parent::x()`, `self::x()` or `$this->x()` inside a PHP anonymous class:
