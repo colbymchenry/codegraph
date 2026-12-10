@@ -45,6 +45,10 @@ pub mod jsonc;
 pub mod module_config;
 pub mod python_modules;
 
+// Import mappings and re-exports (import-resolver.ts: extractImportMappings,
+// extractReExports): leaves a later port reaches through the context.
+pub mod import_mappings;
+
 use context::Context;
 use outcome::{Outcome, Ref};
 
@@ -224,6 +228,9 @@ pub fn debug_step_on(name: &str, data: &[u8], arg: &str) -> Result<String, Strin
         return r;
     }
     if let Some(r) = js_builtins::debug_step(name, data, arg) {
+        return r;
+    }
+    if let Some(r) = import_mappings::debug_step(name, data, arg) {
         return r;
     }
     if name == "indexBytes" {
