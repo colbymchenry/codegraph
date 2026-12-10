@@ -76,12 +76,22 @@ for (const project of projects) {
       console.log(`${project}: the index failed (exit ${run.status})\n${(run.stderr || '').split('\n').slice(-20).join('\n')}`);
     }
     const counts = {};
+    const helpers = {};
+    const defers = {};
     let threads = 0;
     if (existsSync(stats)) {
       for (const line of readFileSync(stats, 'utf8').split('\n')) {
         if (!line.trim()) continue;
         threads++;
-        for (const [fn, c] of Object.entries(JSON.parse(line).counts)) {
+        const parsed = JSON.parse(line);
+        for (const [h, n] of Object.entries(parsed.helpers ?? {})) helpers[h] = (helpers[h] ?? 0) + n;
+        for (const [fn, reasons] of Object.entries(parsed.defers ?? {})) {
+          for (const [why, n] of Object.entries(reasons)) {
+            const key = `${fn}: ${why}`;
+            defers[key] = (defers[key] ?? 0) + n;
+          }
+        }
+        for (const [fn, c] of Object.entries(parsed.counts)) {
           counts[fn] ??= Object.fromEntries(FIELDS.map((f) => [f, 0]));
           all[fn] ??= Object.fromEntries(FIELDS.map((f) => [f, 0]));
           for (const f of FIELDS) {
@@ -94,6 +104,10 @@ for (const project of projects) {
     const differences = (run.stderr || '').match(/kernel resolve check: .*/g) ?? [];
     console.log(`\n${project} (${(ms / 1000).toFixed(1)} s, ${threads} thread(s) counted${pool ? ', pool allowed' : ''})`);
     print(counts);
+    // Host helpers (the name matcher's functions a port calls back) and why calls deferred.
+    const helperTotal = Object.values(helpers).reduce((a, b) => a + b, 0);
+    if (helperTotal > 0) console.log(`  host helper calls: ${helperTotal} (${Object.entries(helpers).sort((a, b) => b[1] - a[1]).map(([h, n]) => `${h} ${n}`).join(', ')})`);
+    for (const [why, n] of Object.entries(defers).sort((a, b) => b[1] - a[1]).slice(0, 10)) console.log(`  deferred ${n}: ${why}`);
     for (const d of differences.slice(0, 5)) console.log(`  ${d}`);
     for (const c of Object.values(counts)) if (c.differences || c.gateViolations || c.failed) bad = true;
     if (differences.length) bad = true;

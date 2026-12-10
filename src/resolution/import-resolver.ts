@@ -49,7 +49,7 @@ import {
 } from './name-matcher';
 import { JS_ARRAY_METHODS } from './js-builtins';
 import { nodesNamed } from './nodes-around';
-import { dropKernelImportMemos, routedStrings } from './kernel-route';
+import { dropKernelImportMemos, helperResolved, nodeOfHelperArg, registerHostHelper, routed, routedStrings } from './kernel-route';
 
 /**
  * Extension resolution order by language
@@ -3586,7 +3586,68 @@ function namespaceExportModule(
   return null;
 }
 
-export function resolveViaImport(
+/**
+ * A reference resolved through the imports of the file it is written in: the
+ * reference below, answered by the native kernel's port where it is loaded
+ * (codegraph-kernel/src/resolve/via_import.rs; kernel-route.ts, `routed`).
+ * The function has no first refusal of its own that the reference alone
+ * shows (every branch asks the context), so the gate passes every reference,
+ * and `null` is its answer when nothing resolves.
+ */
+export const resolveViaImport: (ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null = routed(
+  'resolveViaImport',
+  () => true,
+  (ref, context) => resolveViaImportReference(ref, context),
+  null,
+);
+
+// The name matcher's functions the port of resolveViaImport calls back, until
+// the name-matching packages port them (codegraph-kernel/src/resolve/context.rs,
+// `HELPERS`): each is the reference's own function, run for the run's
+// reference and through the same context view. Arguments arrive as JSON (a
+// node as its handle in the route, so the very object is handed on); answers
+// leave as JSON (`undefined` as itself, a result without `original`, a node as
+// its id, a set as its list, a pattern as `[source, flags]`).
+const helperArgs = (a: string | null): unknown[] => (a === null ? [] : (JSON.parse(a) as unknown[]));
+const asJson = (v: unknown): string | undefined => (v === undefined ? undefined : JSON.stringify(v));
+registerHostHelper('goRefQualifier', (_a, ref, context) => asJson(goRefQualifier(ref, context)));
+registerHostHelper('isKotlinExtensionInScope', (a, ref, context) =>
+  JSON.stringify(isKotlinExtensionInScope(nodeOfHelperArg(JSON.parse(a!)), ref, context)));
+registerHostHelper('localReceiverTypePatterns', (a) => {
+  const [language, receiver] = helperArgs(a) as [Language, string];
+  return JSON.stringify(localReceiverTypePatterns(language, receiver).map((p) => [p.source, p.flags]));
+});
+registerHostHelper('pythonFunctionImportKeys', (a, _ref, context) => {
+  const [name, filePath] = helperArgs(a) as [string, string];
+  return JSON.stringify([...pythonFunctionImportKeys(name, filePath, context)]);
+});
+registerHostHelper('pythonFunctionModuleAlias', (a, ref, context) => JSON.stringify(pythonFunctionModuleAlias(JSON.parse(a!) as string, ref, context)));
+registerHostHelper('pythonModuleImportKeys', (a, _ref, context) => {
+  const [name, filePath] = helperArgs(a) as [string, string];
+  return JSON.stringify([...pythonModuleImportKeys(name, filePath, context)]);
+});
+registerHostHelper('pythonReceiverBinding', (a, ref, context) => JSON.stringify(pythonReceiverBinding(JSON.parse(a!) as string, ref, context)));
+registerHostHelper('resolveMethodOnType', (a, ref, context) => {
+  const [typeName, member, confidence, resolvedBy, declaring] = helperArgs(a) as [string, string, number, ResolvedRef['resolvedBy'], string | null];
+  return helperResolved(resolveMethodOnType(typeName, member, ref, context, confidence, resolvedBy, declaring ?? undefined), ref);
+});
+registerHostHelper('resolveObjectLiteralBinding', (a, ref, context) => {
+  const [node, member] = helperArgs(a) as [unknown, string];
+  return helperResolved(resolveObjectLiteralBinding(nodeOfHelperArg(node), member, ref, context), ref);
+});
+registerHostHelper('resolveObjectLiteralMember', (a, ref, context) => {
+  const [node, member, confidence, resolvedBy] = helperArgs(a) as [unknown, string, number, ResolvedRef['resolvedBy']];
+  return helperResolved(resolveObjectLiteralMember(nodeOfHelperArg(node), member, ref, context, confidence, resolvedBy), ref);
+});
+registerHostHelper('retargetSelfOverload', (a, ref, context) =>
+  helperResolved(retargetSelfOverload({ original: ref, ...(JSON.parse(a!) as Omit<ResolvedRef, 'original'>) }, ref, context), ref));
+registerHostHelper('rustPathTarget', (_a, ref, context) => JSON.stringify(rustPathTarget(ref, context)?.id ?? null));
+registerHostHelper('tsImportedTypeFile', (a, ref, context) => {
+  const [written, filePath, language] = helperArgs(a) as [string, string, Language];
+  return asJson(tsImportedTypeFile(written, { ...ref, filePath, language }, context));
+});
+
+export function resolveViaImportReference(
   ref: UnresolvedRef,
   context: ResolutionContext
 ): ResolvedRef | null {

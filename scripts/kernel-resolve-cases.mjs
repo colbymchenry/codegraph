@@ -73,7 +73,13 @@ export function dataContext(data) {
     },
     getProjectRoot: () => '/project',
     getAllFiles: () => Object.keys(files).sort(),
-    getImportMappings: () => [],
+    // `importMappings` and `reExports` by file, as data_context.rs reads them (resolveViaImport's cases).
+    getImportMappings: (f) => (data.importMappings?.[f] ?? []).map((m) => ({ isDefault: false, isNamespace: false, ...m })),
+    getReExports: (f) => data.reExports?.[f] ?? [],
+    getExportedNodesInFile: (f) => nodes.filter((n) => n.filePath === f && n.isExported === true),
+    getNodesInFileNamed: (f, name) => nodes.filter((n) => n.filePath === f && n.name === name),
+    fileContains: (f, needle) => Object.prototype.hasOwnProperty.call(files, f) && files[f].includes(needle),
+    getPhpWebRoot: () => null,
   };
   for (const m of data.lacks ?? []) delete ctx[m];
   return ctx;
@@ -274,6 +280,86 @@ function writtenCases() {
   cases.push(sh('upper-case folders count', 'snippets/price.liquid', 'themes/a/SECTIONS/main.liquid'));
   cases.push(sh('the nearest folder first', 'snippets/price.liquid', 'themes/a/snippets/sections/x.liquid'));
   cases.push(['matchShopifyThemeFile', 'not Liquid', { ...ref('snippets/price.liquid', 'sections/main.liquid', 'json', 1, 0, 'f'), referenceKind: 'references' }, theme]);
+
+  // ---- resolveViaImport (the shapes of its reference tests that call no host helper) ----
+  const fileOf = (path, language) => node(`file:${path}`, 'file', path.split('/').pop(), path, path, language, 1, 1);
+  const fn = (name, path, language, line = 1, extra = {}) => node(`function:${path}:${name}`, 'function', name, name, path, language, line, line, { isExported: true, ...extra });
+  const imp = (localName, exportedName, source, extra = {}) => ({ localName, exportedName, source, isDefault: false, isNamespace: false, ...extra });
+  const ts = {
+    nodes: [
+      fileOf('src/util.ts', 'typescript'), fn('helper', 'src/util.ts', 'typescript'), fn('other', 'src/util.ts', 'typescript', 2),
+      fileOf('src/index.ts', 'typescript'), fileOf('src/barrel.ts', 'typescript'),
+      fileOf('src/page.ts', 'typescript'), fn('loader', 'src/page.ts', 'typescript', 1), fn('Page', 'src/page.ts', 'typescript', 2),
+      fileOf('src/use.ts', 'typescript'),
+    ],
+    files: {
+      'src/util.ts': 'export function helper() {}\nexport function other() {}\n',
+      'src/index.ts': "export * from './util';\n",
+      'src/barrel.ts': "export { helper as aid } from './util';\n",
+      'src/page.ts': 'export function loader() {}\nexport default function Page() {}\n',
+      'src/use.ts': "import { helper } from './util';\nimport { other } from './index';\nimport { aid } from './barrel';\nimport Page from './page';\nimport * as u from './util';\n",
+    },
+    importMappings: {
+      'src/use.ts': [imp('helper', 'helper', './util'), imp('other', 'other', './index'), imp('aid', 'aid', './barrel'), imp('Page', 'default', './page', { isDefault: true }), imp('u', '*', './util', { isNamespace: true })],
+    },
+    reExports: {
+      'src/index.ts': [{ kind: 'wildcard', source: './util' }],
+      'src/barrel.ts': [{ kind: 'named', exportedName: 'aid', originalName: 'helper', source: './util' }],
+    },
+  };
+  const v = (title, name, kind = 'calls', data = ts, from = 'src/use.ts', language = 'typescript') => ['resolveViaImport', title, ref(name, from, language, 1, 0, `file:${from}`, kind), data];
+  cases.push(v('a named import', 'helper'));
+  cases.push(v('through an `export *` barrel', 'other'));
+  cases.push(v('through a renamed re-export', 'aid'));
+  cases.push(v("a default import: the statement's declaration, not the first export", 'Page'));
+  cases.push(v("a namespace import's member", 'u.other'));
+  cases.push(v('a namespace import, as an import: the module file', 'u', 'imports'));
+  cases.push(v('a module path, as an import: its file', './util', 'imports'));
+  cases.push(v('a name nothing binds: null', 'nothing'));
+  cases.push(v('a member the module does not export: null', 'u.missing'));
+  const c = {
+    nodes: [fileOf('src/util.h', 'c'), fileOf('src/main.c', 'c'), fileOf('lib/util.h', 'c')],
+    files: { 'src/util.h': 'int util(void);\n', 'src/main.c': '#include "util.h"\n', 'lib/util.h': 'int util(void);\n' },
+  };
+  cases.push(v('a C include: the header beside the file first', 'util.h', 'imports', c, 'src/main.c', 'c'));
+  cases.push(v('a C include of no project file: null', 'stdio.h', 'imports', c, 'src/main.c', 'c'));
+  const lua = { nodes: [fileOf('lua/a/b.lua', 'lua'), fileOf('lua/init.lua', 'lua')], files: { 'lua/a/b.lua': 'return {}\n', 'lua/init.lua': 'local b = require("a.b")\n' } };
+  cases.push(v('a Lua require by a dotted path', 'a.b', 'imports', lua, 'lua/init.lua', 'lua'));
+  const php = { nodes: [fileOf('web/inc/db.php', 'php'), fileOf('web/index.php', 'php')], files: { 'web/inc/db.php': '<?php\n', 'web/index.php': '<?php\n' } };
+  cases.push(v('a PHP include beside the file', './inc/db.php', 'imports', php, 'web/index.php', 'php'));
+  cases.push(v('a PHP include anchored to its folder takes no extension: null', './inc/db', 'imports', php, 'web/index.php', 'php'));
+  const nix = { nodes: [fileOf('nix/x.nix', 'nix'), fileOf('nix/default.nix', 'nix')], files: { 'nix/x.nix': '{ }: { }\n', 'nix/default.nix': 'import ./x.nix\n' } };
+  cases.push(v('a Nix path import', './x.nix', 'imports', nix, 'nix/default.nix', 'nix'));
+  cases.push(v('a Nix channel is no path: null', '<nixpkgs>', 'imports', nix, 'nix/default.nix', 'nix'));
+  // A class's static member in a namespace merged with an imported function (`typeMemberIn` to
+  // `containerMember`). An index settles `f.K.sm()` before resolveViaImport is asked, so only data reaches it.
+  const merged = {
+    nodes: [
+      fileOf('src/merged.ts', 'typescript'), fn('f', 'src/merged.ts', 'typescript', 1),
+      node('class:src/merged.ts:K', 'class', 'K', 'K', 'src/merged.ts', 'typescript', 3, 5, { isExported: true }),
+      node('method:src/merged.ts:K.sm', 'method', 'sm', 'K::sm', 'src/merged.ts', 'typescript', 4, 4, { isStatic: true }),
+      node('method:src/merged.ts:K.im', 'method', 'im', 'K::im', 'src/merged.ts', 'typescript', 5, 5),
+      fileOf('src/use.ts', 'typescript'),
+    ],
+    files: {
+      'src/merged.ts': 'export function f() { return 1; }\nexport namespace f {\n  export class K {\n    static sm() { return 2; }\n    im() { return 3; } }\n}\n',
+      'src/use.ts': "import { f } from './merged';\nf.K.sm();\n",
+    },
+    importMappings: { 'src/use.ts': [imp('f', 'f', './merged')] },
+  };
+  cases.push(v("a class's static member in a namespace merged with an imported function (containerMember)", 'f.K.sm', 'calls', merged));
+  cases.push(v('the same class, an instance member', 'f.K.im', 'calls', merged));
+  cases.push(v('the same class, a member it does not have: null', 'f.K.none', 'calls', merged));
+  cases.push(v('the class itself', 'f.K', 'calls', merged));
+  // An import mapping that names `default` without being a default import (`hasEsmDefaultExport`, at the
+  // top of the walk). The extractor writes `import { default as X }` as a default import, so only data reaches it.
+  const namedDefault = (text) => ({
+    nodes: [fileOf('src/m.ts', 'typescript'), fn('helper', 'src/m.ts', 'typescript', 1), fn('Main', 'src/m.ts', 'typescript', 2), fileOf('src/use.ts', 'typescript')],
+    files: { 'src/m.ts': text, 'src/use.ts': "import { default as Main } from './m';\nMain();\n" },
+    importMappings: { 'src/use.ts': [imp('Main', 'default', './m')] },
+  });
+  cases.push(v("`default` named, not a default import: the module's own `export default` (hasEsmDefaultExport)", 'Main', 'calls', namedDefault('export function helper() { return 0; }\nexport default function Main() { return 1; }\n')));
+  cases.push(v('the same, a module that writes no `export default`: null', 'Main', 'calls', namedDefault('export function helper() { return 0; }\nexport function Main() { return 1; }\n')));
   return cases;
 }
 
@@ -449,6 +535,7 @@ async function main() {
     isCppConstructorRef: req(join(dist, 'resolution/cpp-constructor.js')).isCppConstructorRefReference,
     matchCppConstructor: req(join(dist, 'resolution/cpp-constructor.js')).matchCppConstructorReference,
     matchShopifyThemeFile: req(join(dist, 'resolution/shopify-themes.js')).matchShopifyThemeFileReference,
+    resolveViaImport: req(join(dist, 'resolution/import-resolver.js')).resolveViaImportReference,
   };
   const cases = [];
   for (const [fn, title, r, data, recorded] of [...writtenCases(), ...(await recordedCases(dist, tmp))]) {

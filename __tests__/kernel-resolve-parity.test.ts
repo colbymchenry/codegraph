@@ -52,6 +52,7 @@ import {
 import { isJsSuperCallSite, isJsSuperCallSiteReference, matchJsSuperCall, matchJsSuperCallReference } from '../src/resolution/js-super-calls';
 import { isCppConstructorRef, isCppConstructorRefReference, matchCppConstructor, matchCppConstructorReference } from '../src/resolution/cpp-constructor';
 import { matchShopifyThemeFile, matchShopifyThemeFileReference } from '../src/resolution/shopify-themes';
+import { resolveViaImport, resolveViaImportReference } from '../src/resolution/import-resolver';
 import { blankStringContents, REGEX_START_BEFORE, stripCommentsForRegex } from '../src/resolution/strip-comments';
 import { shopifyThemeRoot } from '../src/extraction/grammars';
 import type { ResolutionContext, UnresolvedRef } from '../src/resolution/types';
@@ -71,6 +72,7 @@ const ROUTED: Record<string, Fn> = {
   isCppConstructorRef: (ref) => isCppConstructorRef(ref),
   matchCppConstructor,
   matchShopifyThemeFile,
+  resolveViaImport,
 };
 const REFERENCE: Record<string, Fn> = {
   isJsSuperCallSite: isJsSuperCallSiteReference,
@@ -78,6 +80,7 @@ const REFERENCE: Record<string, Fn> = {
   isCppConstructorRef: (ref) => isCppConstructorRefReference(ref),
   matchCppConstructor: matchCppConstructorReference,
   matchShopifyThemeFile: matchShopifyThemeFileReference,
+  resolveViaImport: resolveViaImportReference,
 };
 
 interface Case { fn: string; title: string; ref: UnresolvedRef; context: Record<string, unknown>; expected: unknown }
@@ -121,10 +124,16 @@ describe.skipIf(!kernelBuilt)('resolution in the native kernel', () => {
 
   it('the binary lists the functions it answers, and numbers the context members as the route does', () => {
     const info = getKernel()!.contractInfo();
-    expect(info.resolve).toEqual(['isCppConstructorRef', 'matchCppConstructor', 'matchShopifyThemeFile', 'isJsSuperCallSite', 'matchJsSuperCall', 'resolveImportPath']);
+    expect(info.resolve).toEqual(['isCppConstructorRef', 'matchCppConstructor', 'matchShopifyThemeFile', 'isJsSuperCallSite', 'matchJsSuperCall', 'resolveImportPath', 'resolveViaImport']);
     expect(info.resolveMembers).toEqual([...RESOLVE_MEMBERS]);
     expect(RESOLVE_MEMBERS.length).toBe(42);
-    expect(info.resolveHelpers).toEqual(['resolveCppAliasedType', 'processCwd', 'driveCwd']);
+    expect(info.resolveHelpers).toEqual([
+      'resolveCppAliasedType', 'processCwd', 'driveCwd',
+      // resolveViaImport's (via_import.rs): the name matcher's functions, until its packages land.
+      'goRefQualifier', 'isKotlinExtensionInScope', 'localReceiverTypePatterns', 'pythonFunctionImportKeys', 'pythonFunctionModuleAlias',
+      'pythonModuleImportKeys', 'pythonReceiverBinding', 'resolveMethodOnType', 'resolveObjectLiteralBinding', 'resolveObjectLiteralMember',
+      'retargetSelfOverload', 'rustPathTarget', 'tsImportedTypeFile',
+    ]);
     for (const name of info.resolve!) expect(kernelResolveId(name)).toBe(info.resolve!.indexOf(name));
   });
 

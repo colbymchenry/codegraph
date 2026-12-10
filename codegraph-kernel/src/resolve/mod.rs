@@ -53,13 +53,28 @@ pub mod import_mappings;
 // the name matcher's Rust rules read; a later port calls it from Rust.
 pub mod rust_scopes;
 
+// resolveViaImport (RES-5): a reference through the imports of its file, with
+// what a module exports, Python's and the JVM's branches, the repository's own
+// `declare module` blocks, Dart's directive URIs, `isTestFile` and the three
+// small functions of the name matcher it calls.
+pub mod ambient_modules;
+pub mod dart_libraries;
+pub mod name_matcher;
+pub mod test_paths;
+pub mod via_import;
+pub mod via_import_exports;
+pub mod via_import_jvm;
+pub mod via_import_python;
+pub mod via_import_steps;
+
 use context::Context;
 use outcome::{Outcome, Ref};
 
 /// The functions this binary answers, by the reference's name, in the order
 /// `resolveRun` numbers them (`contractInfo().resolve`). Append only within
 /// one binary's life; the route numbers them by this list, not by its own.
-pub const RESOLVE: [&str; 6] = ["isCppConstructorRef", "matchCppConstructor", "matchShopifyThemeFile", "isJsSuperCallSite", "matchJsSuperCall", "resolveImportPath"];
+pub const RESOLVE: [&str; 7] =
+    ["isCppConstructorRef", "matchCppConstructor", "matchShopifyThemeFile", "isJsSuperCallSite", "matchJsSuperCall", "resolveImportPath", "resolveViaImport"];
 
 /// The functions of `RESOLVE` that take strings, not a reference
 /// (`routedStrings` in kernel-route.ts; `resolveRunStrings`): a function of up
@@ -139,6 +154,7 @@ pub fn run(id: u32, r: &Ref, context: &dyn Context) -> Outcome {
         Some("matchShopifyThemeFile") => shopify_themes::match_shopify_theme_file(r, context),
         Some("isJsSuperCallSite") => Outcome::Bool(js_super_calls::is_js_super_call_site(r, context)),
         Some("matchJsSuperCall") => js_super_calls::match_js_super_call(r, context),
+        Some("resolveViaImport") => via_import::resolve_via_import(r, context),
         // A string-form function is run by `run_strings`, never on a reference.
         _ => Outcome::Defer(format!("no function {id}")),
     }
@@ -159,6 +175,7 @@ pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
     if let Some(out) = jsx_code::debug_step(name, text, arg) { return out; }
     if let Some(out) = cpp_raw_strings::debug_step(name, text, arg) { return out; }
     if let Some(out) = python_modules::debug_step(name, &js::units(text), arg) { return out; }
+    if let Some(out) = via_import_steps::debug_step(name, text, arg) { return out; }
     let units = js::units(text);
     match name {
         "splitLines" => {

@@ -131,6 +131,8 @@ pub struct Session {
     /// Module configuration parsed once per epoch, by the identity of the
     /// object the route wrote it from (kind 0 an alias map, 1 workspace packages).
     parsed: HashMap<(u8, u64), Rc<dyn std::any::Any>>,
+    /// The journal of `importPathMemos` entries (import_path.rs `Journal`), shared by every view's memos.
+    pub journal: Rc<RefCell<super::import_path::Journal>>,
 }
 
 impl Session {
@@ -257,6 +259,111 @@ pub fn drop_import_memos_except(id: u32, keep: u32) {
             session.import_memos.retain(|view, _| *view == keep);
         }
     });
+}
+
+/// Open a journal frame on session `id` (import_path.rs `Journal`).
+pub fn memo_mark(id: u32) {
+    with_session(id, |s| s.journal.borrow_mut().frames.push(Vec::new()));
+}
+
+/// Close the innermost frame, its entries kept (they join the frame around it).
+pub fn memo_commit(id: u32) {
+    with_session(id, |s| {
+        let mut j = s.journal.borrow_mut();
+        if let Some(top) = j.frames.pop() {
+            if let Some(parent) = j.frames.last_mut() {
+                parent.extend(top);
+            }
+        }
+    });
+}
+
+/// The `paths` entries of the innermost frame, taken out of their views' memos.
+fn take_frame(s: &mut Session) -> Vec<(u32, String, Option<String>)> {
+    let top = s.journal.borrow_mut().frames.pop().unwrap_or_default();
+    let mut out = Vec::new();
+    for (view, key) in top {
+        if let Some(m) = s.import_memos.get(&view) {
+            if let Some(v) = m.paths.borrow_mut().remove(&key) {
+                out.push((view, key, v));
+            }
+        }
+    }
+    out
+}
+
+/// Close the innermost frame, its entries dropped (a run that deferred), and
+/// the `ViaMemos` of `view` with them (what a run that deferred computed may
+/// rest on a callback that failed).
+pub fn memo_rollback(id: u32, view: u32) {
+    with_session(id, |s| {
+        take_frame(s);
+        if let Some(m) = s.import_memos.get(&view) {
+            m.via.clear();
+        }
+    });
+}
+
+/// Check mode, after the reference's run: its entries are taken out (and
+/// kept aside), so the kernel's run sees the memo as it was before.
+pub fn check_swap(id: u32) {
+    with_session(id, |s| {
+        let taken = take_frame(s);
+        s.journal.borrow_mut().stashed.push(taken);
+    });
+}
+
+/// Check mode, after the kernel's run: the entries kept aside come back
+/// where the kernel made none (`keep_reference`: the kernel deferred or
+/// failed, and the memo must hold what the reference's run left), else they go.
+pub fn check_end(id: u32, keep_reference: bool) {
+    with_session(id, |s| {
+        let stashed = s.journal.borrow_mut().stashed.pop().unwrap_or_default();
+        if !keep_reference {
+            return;
+        }
+        for (view, key, v) in stashed {
+            if let Some(m) = s.import_memos.get(&view) {
+                let fresh = !m.paths.borrow().contains_key(&key);
+                if fresh {
+                    m.paths.borrow_mut().insert(key.clone(), v);
+                    m.journaled(&key);
+                }
+            }
+        }
+    });
+}
+
+/// The entries every view's `ViaMemos` of session `id` holds, and the views (test support).
+pub fn via_memo_size(id: u32) -> (usize, usize) {
+    SESSIONS.with(|s| {
+        s.borrow().get(&id).map_or((0, 0), |v| {
+            let views = v.import_memos.values().filter(|m| m.via.entries() > 0).count();
+            (views, v.import_memos.values().map(|m| m.via.entries()).sum())
+        })
+    })
+}
+
+/// The keys of `resolveViaImport`'s two keyed memos (`exportedSymbolMemos`
+/// and `fileExportIndexes`) per view of session `id`, by view id: test
+/// support, so a test can see that an entry one view made is not another's.
+pub fn via_memo_keys(id: u32) -> Vec<(u32, Vec<String>)> {
+    SESSIONS.with(|s| {
+        s.borrow().get(&id).map_or(Vec::new(), |v| {
+            let mut out: Vec<(u32, Vec<String>)> = v
+                .import_memos
+                .iter()
+                .map(|(view, m)| {
+                    let mut keys: Vec<String> = m.via.exported.borrow().keys().map(|k| format!("exported:{k}")).collect();
+                    keys.extend(m.via.indexes.borrow().keys().map(|k| format!("index:{k}")));
+                    keys.sort();
+                    (*view, keys)
+                })
+                .collect();
+            out.sort_by_key(|x| x.0);
+            out
+        })
+    })
 }
 
 /// What a session's import memos hold: views, keys (`importPathMemos` and
@@ -1215,7 +1322,39 @@ impl Context for JsContext<'_> {
         if !self.keeps {
             return None;
         }
-        Some(with_session(self.session, |s| s.import_memos.entry(self.view).or_default().clone()))
+        let view = self.view;
+        Some(with_session(self.session, |s| {
+            let journal = s.journal.clone();
+            s.import_memos
+                .entry(view)
+                .or_insert_with(|| {
+                    let m = super::import_path::ImportMemos::default();
+                    *m.journal.borrow_mut() = Some((view, journal));
+                    Rc::new(m)
+                })
+                .clone()
+        }))
+    }
+    fn helper(&self, h: Helper, arg: &str) -> Option<Option<Json>> {
+        match self.call(HELPER_BASE + h as u32, Some(arg), None, None) {
+            None => None,
+            Some(HostVal::Undefined) => Some(None),
+            Some(HostVal::Null) => Some(Some(Json::Null)),
+            Some(HostVal::Units(u)) => match units_to_string(&u).and_then(|s| json::parse(&s)) {
+                Ok(j) => Some(Some(j)),
+                Err(e) => {
+                    self.fail(format!("{} answered no JSON: {e}", h.name()));
+                    None
+                }
+            },
+            Some(_) => {
+                self.fail(format!("{} answered an unexpected value", h.name()));
+                None
+            }
+        }
+    }
+    fn failed(&self) -> bool {
+        self.defer.borrow().is_some()
     }
     fn push_effect(&self, member: Member, arg: &str) {
         self.effects.borrow_mut().push((member, arg.to_string()));

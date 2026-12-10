@@ -226,6 +226,23 @@ for the kernel's answer when the route is on, and in check mode only compares it
 reference did (the reference's effect is the one that happens). None of the three functions here
 has such an effect; the record's write list is the channel a later one extends.
 
+**A memo both engines fill** (since `resolveViaImport`, the first ported caller of
+`resolveImportPath`). The import-path memo's miss has an effect (`noteModuleConfigFile`), and in
+check mode the reference's own run fills the kernel's memo too: its nested `resolveImportPath`
+calls are routed and checked, so the kernel answers each of them beside the reference. A port that
+then calls `resolve_import_path` directly would meet a hit where the reference met a miss, and note
+nothing where the reference noted a manifest. So the session keeps a journal of the `paths`
+entries it makes (`Journal` in import_path.rs): `checked` opens a frame before the reference runs
+(`resolveCheckBegin`), takes that run's entries out of the memo after it (`resolveCheckSwap`), runs
+the kernel on the memo as the reference met it, and then (`resolveCheckEnd`) puts the reference's
+entries back where the kernel made none if the kernel deferred or failed, or drops them otherwise
+(the kernel's run has made the same ones). While the kernel runs, routed calls its callbacks make
+(a host helper calling `resolveImportPath`, `context.resolveImport`) answer as when the route is
+on: each was checked in the reference's run, and checking it again would compare a memo the
+kernel's run has already filled. Every run of the kernel opens a frame of its own too (lib.rs): a
+run that defers or fails drops the entries it made, so the reference, which answers it then, reads
+and notes for itself, and a run that answers keeps them.
+
 ### Functions not ported yet
 
 A ported function may call a TypeScript function whose package has not landed. It calls it through
@@ -233,7 +250,12 @@ the context, as a **host helper** (`HELPERS` in `context.rs`, `registerHostHelpe
 kernel-route.ts, numbered from 64 in the callbacks): the TypeScript function runs for the current
 reference and through the same context view, and its answer crosses as JSON. `matchCppConstructor`
 calls `resolveCppAliasedType` (cpp-type-aliases.ts, 956 lines) so; when that module is ported, the
-port calls the Rust function and the helper goes. strip-comments.ts, jsx-code.ts and
+port calls the Rust function and the helper goes. `resolveViaImport` calls thirteen of the name
+matcher's functions so (see its section): `Context::helper(Helper, arg)`, the argument and the
+answer as JSON, a node as `{"$node":[handle,index],"id":…}` (the route hands the helper the very
+object, `nodeOfHelperArg`), a result without `original` (`helperResolved`, which refuses one for
+another reference). The route counts the helper calls per thread (`kernelHelperCounts`, the stats
+line's `helpers`) and the reasons calls deferred (`kernelDeferralReasons`, `defers`). strip-comments.ts, jsx-code.ts and
 cpp-raw-strings.ts are ported whole: see "The text leaves" below.
 
 ## The text leaves (strip-comments, jsx-code, cpp-raw-strings)
@@ -1606,3 +1628,685 @@ before those steps started small, the first pass's run of the test file hung pas
 four million units. With one measurement slowed instead (a scratch copy of the test adding 400 ms
 to forRun's first read at 250,000 units, as a pause inside that call would), the step is measured
 again (37.2 ms read as 437.2, then 23.4 and 27.8) and passes.
+
+## `resolveViaImport`
+
+`resolveViaImport(ref, context)` (import-resolver.ts) resolves a reference through the imports of the
+file it is written in: a JS/TS module specifier to its file; a named, default or namespace import to
+what the module exports (through barrels, re-export chains, CommonJS and the repository's own
+`declare module` blocks); C and C++ includes, COBOL copybooks, PHP includes, Nix path imports and
+Dart directive URIs to files; Go's cross-package references; Java's and Kotlin's imports (static
+imports, aliases, file facades, Kotlin Multiplatform's `expect` and `actual`); Python's module members,
+package re-exports and star imports; Rust paths; Lua `require`. The resolver calls it at six places
+(and `context.resolveImport` is it). It is routed where it is defined:
+
+```ts
+export const resolveViaImport = routed('resolveViaImport', () => true, (ref, context) => resolveViaImportReference(ref, context), null);
+```
+
+### The port
+
+| Reference | Port |
+|---|---|
+| `resolveViaImport` and the JS/TS paths (`jsModuleFile`, `isJsPathImportRef`, `isJsPathSpecifier`, `isJsBareModuleRef`, `findImportedExport`, `declaredModuleFile`, `isRepositoryModule`, `isBareModuleSpecifier`, `namespaceExportModule`, `resolveModuleImportToFile`, `resolveStaticMember`, `resolveImportedInstanceMember`, `resolveObjectLiteralAlias`, `hasNamespace`, `typeMemberIn`, `declarationsIn`, `innermostBlock`, `containerMember`, `typesFirst`); C, COBOL, PHP (`resolvePhpIncludePath`, php-web-root.ts' `underWebRoot`), Nix, Go (`resolveGoCrossPackageReference`, `findGoPackageMember`), Rust (`resolveRustPathReference`), Lua (`resolveLuaRequire`, `luaBasenameIndex`); the predicates (`isNixPathImportRef`, `isPhpIncludePathRef`, `isCobolCopybookRef`, `isDartImportRef`) | `resolve/via_import.rs` |
+| What a module exports: `getFileExportIndex`, `readDefaultExport`, `statedDefaultExport`, `commonJsDefaultExport`, `esmDefaultExport`, `hasEsmDefaultExport`, `isStatedDefaultExport`, `exportedByName`, `moduleBindingsFirst`, `nodesInFileNamed`, `findExportedSymbol`, `findExportedSymbolWalk`, `exportedMember`, `REEXPORT_MAX_DEPTH`, `pythonStarExports`, `pythonStarAllows`; alias-binding.ts' `extractLocalExportAliases` | `resolve/via_import_exports.rs` |
+| Python: `pythonImportsInScope`, `pythonBareImportsInScope`, `resolvePythonModuleMember`, `pythonPackageBinds`, `resolvePythonAbsoluteModule`, `pythonModuleFileNode` | `resolve/via_import_python.rs` |
+| Java and Kotlin: `resolveJavaImportedReference`, `jvmImportedDeclarations`, `kotlinFileFacadeMembers`, `jvmImportedMember`, `resolveJvmAlias`, `pickClosestJvmCandidate`, `pickJvmDeclaration`, `kmpSourceSet`, `kmpBuildTarget`, `KMP_JVM_TARGET` | `resolve/via_import_jvm.rs` |
+| ambient-modules.ts (36 items, the part reached): `tokenize`, `scanAmbientModules`, `scanNamespaceBlocks`, `namespaceBlocks`, the declaration files' scan (`scanned`), `inBlock`, `isBlockLevel`, `blockMembers`, `parseManifest`, `packageManifest`, `packageFolder`, `reachesProgram`, `declarationsFor`, `kindRank`, `findAmbientModuleExport`, `findAmbientModuleFile`, `isDeclarationFile` | `resolve/ambient_modules.rs` |
+| dart-libraries.ts: `dartDirectiveFile` and what it reaches (`resolveDartUri`, `packagesNamed`, `packageOfDir`, `pathDependencies`, `yamlPathDependencies`, `parentDir`, `PUBSPEC_NAME`) | `resolve/dart_libraries.rs` |
+| search/query-utils.ts' `isTestFile` (`readsAsTestPath`, `matchesNonProductionDir`), ambient modules' `isTestCode` | `resolve/test_paths.rs` |
+| name-matcher.ts' `reExportSource`, `normalizeInferredTypeName`, `isPythonFromImportModule` | `resolve/name_matcher.rs` |
+
+Not reached and not ported: the rest of ambient-modules.ts (`scanGlobalScope`,
+`ambientModuleDeclarations`, `isInModuleBlock`, `isMergedAmbientDeclaration`,
+`declaringFileAnswers`) and of dart-libraries.ts (the library scopes), and the exported functions of
+import-resolver.ts the next package ports (`resolveJvmImport`, `resolvePhpImportedStaticCall`,
+`resolvePhpQualifiedClassRef`, `resolveTsQualifiedTypeRef`, `reachesAmbientModule`,
+`isBoundToOutOfRepoImport`, `importBindingTail`, `pythonPackageImporters`, `pythonReopenScope`,
+`pythonScriptModuleScope`).
+
+**Already in the kernel, called here**: `import_path::resolve_import_path_in` (one `Run` for the
+whole call, so its `noteModuleConfigFile` effects reach the context only if the call answers), the
+lookup leaves (`imports_read_by`, `imports_bound_to`, `imports_from`, `python_member_imports`,
+`nodes_named`, `make_line_at`), the text leaves (`strip_comments_for_regex`,
+`template_literal_text_at`), `module_config::workspace_import_targets`, `jspath` (the bare flavour
+where the reference's line writes `path.` — PHP includes, `isTestFile`'s basename — and `path.posix`
+where it writes that), `jsjson` (a package.json), `jsstring` (`toLowerCase`, the UTF-16 sort of
+`getAllFiles`), the regex layer. `getImportMappings` and `getReExports` are asked of the context as
+the reference asks them, never extracted in their place: their answers come from the resolver's
+LRU caches keyed by the file alone (the first caller's language decides), which only the member
+applies.
+
+**Quirks kept** (each module's comment lists its own): a JS/TS module reference names its file before
+any other branch; `isBareModuleSpecifier` holds for any ESM specifier not starting with `.` or `/`
+(an `@/` alias too); `ref.referenceName.replace(imp.localName + '.', '')` replaces the first
+occurrence wherever it is; a namespace the module exports, found but not read through a member, skips
+the import for anything but an `imports` reference; an import path answered `''` is none where the
+reference tests truthiness and a path where it compares with `null` (`isRepositoryModule`, the
+barrel's last lookup); a default is read from 2,048 units after `export default`, so
+`DEFAULT_BINDING_RE`'s `$` holds at that cut; `function$x` names `$x`; `export default class
+extends B` is anonymous and `class extendsFoo` names `extendsFoo`; `async(x) => …` is no arrow and
+names nothing; a head inside template text is skipped only where the template scan closes every
+template; alias-binding's clause has no `\b` before `export` (`reexport { a }` is a clause) and reads a
+`\n` inside the white space after its `}` as its end unless `from` follows; the export memo writes a
+null member and an empty one alike; the `__all__` reader takes its opening at the match's last unit; a
+C/C++ sibling is the path `path.posix.normalize` writes; a PHP include anchored with `./` or `../`
+takes no extension; Lua's shared prefix counts UTF-16 units; `/android/i` is read on the whole path;
+ambient modules' words start at any unit above 127, a regex literal is guessed from the token before
+it, a `}` with no `{` keeps the depth at 0, and a manifest's dependencies that are a string count its
+indexes; a pubspec's `name` is the first line that starts with it, the quote never required to close.
+
+### Its gate, and how a view is handled
+
+The function has no first refusal the reference alone shows: every branch asks the context (the C,
+COBOL, PHP, Nix and Dart branches read files; every other reference asks `getImportMappings` and,
+with none, `readFile`). So the gate passes every reference (`() => true`) and `notMine` is `null`, the
+function's own answer when nothing resolves; nothing is gated out, and check mode's gate-violation
+count is 0 by construction. A call defers (and is counted) where it cannot be answered exactly: a
+context that keeps no import memos (a context no resolver made: the reference keeps its memos per
+context object for as long as the object lives), a PHP `$_SERVER['DOCUMENT_ROOT']` include on a
+context without `getPhpWebRoot` (the reference's `loadWebRoot` reads the disk), `toLowerCase` of a
+path outside ASCII with no case tables for the running Node (`isTestFile`), a literal pattern with no
+exact tier for the running V8, a pattern `localReceiverTypePatterns` built that the translator refuses
+and that may match (below), a value that cannot cross (a lone surrogate), a host call that threw.
+
+**Views.** The resolver hands the function a view of its context for most references (the mockless
+view, a class-expression-free view): it hides nodes, and its memos are its own. Every lookup the port
+makes goes through the context it was handed (`JsContext` asks the very object), and the import-path
+port runs on that view's memos (`resolve_import_path_in` on `ctx.import_memos()`), as the reference's
+`resolveImportPath(…, context)` does with the view. The port never calls `context.resolveModuleFile`,
+so the note on `resolveOneWith` does not arise. Check mode over every project below ran through the
+views the resolver chose, and the 25 syncs of the test (a project with a class expression) resolve
+the changed file through a new view each time.
+
+### The host helpers
+
+Thirteen of the sixteen name-matcher functions the closure calls are host helpers
+(`Helper` in context.rs, registered in import-resolver.ts), each the reference's own function, run for
+the run's reference and through the same context view; three are ported (`reExportSource`,
+`normalizeInferredTypeName`, `isPythonFromImportModule`: their whole closures are small and reach
+nothing else of the name matcher). None of the thirteen writes to the reference object (no
+assignment to a field of a reference exists in resolution but `parkable`'s `nameTail`, in index.ts,
+which runs after); their effects on the context (a nested `resolveImportPath`'s note, a nested
+`resolveViaImport` through `context.resolveImport`) are made by their own code through the route,
+where check mode records them as the kernel's (`notedByHost`).
+
+| Helper | Argument (JSON) | Answer (JSON) |
+|---|---|---|
+| `goRefQualifier(ref, ctx)` | none (the run's reference) | an `ImportMapping`, or `undefined` |
+| `isKotlinExtensionInScope(n, ref, ctx)` | the node `n` | a boolean |
+| `localReceiverTypePatterns(language, r)` | `[language, r]` (`r` the value's name escaped as the reference escapes it) | `[[source, flags], …]`; the port compiles each (below) |
+| `pythonFunctionImportKeys(name, filePath, ctx)` | `[name, filePath]` | the set's keys, in its order |
+| `pythonFunctionModuleAlias(name, ref, ctx)` | `name` | a string or `null` |
+| `pythonModuleImportKeys(name, filePath, ctx)` | `[name, filePath]` | the set's keys |
+| `pythonReceiverBinding(name, ref, ctx)` | `name` | `"module"`, `"local"`, `{"module":…}` or `{"source":…,"exportedName":…}` |
+| `resolveMethodOnType(type, member, ref, ctx, conf, by, declaring)` | `[type, member, 0.85, "instance-method", declaring \| null]` (`null` for `undefined`) | a result without `original`, or `null` |
+| `resolveObjectLiteralBinding(container, member, ref, ctx)` | `[node, member]` | a result or `null` (the port sets confidence 0.9 and `import`, as the reference spreads it) |
+| `resolveObjectLiteralMember(container, member, ref, ctx, conf, by)` | `[node, member, 0.9, "import"]` | a result or `null` |
+| `retargetSelfOverload(result, ref, ctx)` | `{targetNodeId, confidence, resolvedBy}` (the wrapper adds `original`: the run's reference, first, as the reference writes it) | a result |
+| `rustPathTarget(ref, ctx)` | none | the node's id, or `null` (only its id is read) |
+| `tsImportedTypeFile(written, ref', ctx)` | `[written, filePath, language]` (`ref'` is `{...ref, filePath, language}`, rebuilt on the route's side) | a string or `undefined` |
+
+A node crosses as `{"$node":[handle,index],"id":…}`: the route hands the helper the very object it
+encoded (`nodeOfHelperArg`). When that list is gone (a list the context made for one call, such as
+`getExportedNodesInFile`'s filter or `getNodesInFileNamed`'s copy, which the kernel keeps decoded for
+the epoch), the node is read again by id from the context (`getNodeById`, the same row): the
+reference's own call hands the helper an element of such a fresh list too, and no helper keys
+anything by a node object (no `WeakMap<Node, …>` exists in resolution). A result crosses without
+`original`; the wrapper refuses one for another reference (`helperResolved`), and the route puts the
+caller's own object there. `null` and `undefined` cross apart (`Some(Json::Null)` against `None`).
+
+The crossings a reference costs (helper calls on the kernel's side per `resolveViaImport` call, from
+check mode over the projects below; each call crosses once itself, and the members it asks are kept
+for the epoch; the name-matching packages remove these):
+
+| Project | Calls | Helper calls | Per call | Which |
+|---|---|---|---|---|
+| pydantic (Python) | 129,670 | 96,144 | 0.74 | `pythonFunctionModuleAlias` 34,867, `pythonFunctionImportKeys` 31,983, `pythonReceiverBinding` 22,793, `rustPathTarget` 5,102, `pythonModuleImportKeys` 1,391, two others 8 |
+| psf/requests (Python) | 3,097 | 2,956 | 0.95 | the Python four |
+| gin (Go) | 9,165 | 9,165 | 1.00 | `goRefQualifier`, once for every Go reference |
+| axum (Rust) | 17,621 | 7,025 | 0.40 | `rustPathTarget`, once for every Rust path |
+| vite (TS) | 38,961 | 7,343 | 0.19 | the five of an imported value's member |
+| commons-lang (Java) | 114,843 | 2,778 | 0.02 | `retargetSelfOverload`, once for every JVM import that resolves |
+| excalidraw (TS) | 70,795 | 359 | 0.005 | the five of an imported value's member |
+
+On top, a node handed to a helper whose list was gone was read again by id 189 times on excalidraw,
+2,994 on vite.
+
+### The memos, and where they live
+
+| Reference memo | Cleared in the reference | In the kernel |
+|---|---|---|
+| `exportedSymbolMemos` (the walk's key → node) | `clearImportResolverMemos(context)` | `ViaMemos::exported` |
+| `fileExportIndexes` (with each index's `statedDefault`, `commonJsDefault`, `clauseAliases`) | the same | `ViaMemos::indexes` (`FileExportIndex`, its lazily read fields cells) |
+| `luaFileBasenameIndexes` | the same | `ViaMemos::lua` |
+| `pythonStarExportMemos` | the same | `ViaMemos::python_star` |
+| `importPathMemos`, `cppIncludeSearches`, `cobolCopybookIndexes`, `pythonModuleIndexes` (read through `resolveImportPath`) | the same | `ImportMemos` (RES-3) |
+| ambient-modules' `MEMO` (`scanned`, `members`, `declarations`, `namespaces`, `manifests`; `declarationIds`, `otherBlocks`, `merged` not reached) | `clearAmbientModuleMemos(context)` | `ViaMemos::ambient` |
+| dart-libraries' `memos` (`packageOfDir`, `packages`, `pathDependencies`; the rest not reached) | `clearDartLibraryMemos(context)` | `ViaMemos::dart` |
+| `TEST_PATHS` (query-utils, process-wide, a pure function of the path) | never | none: computed each time |
+| name-matcher's `PATTERN_MEMO` (the compiled patterns) | never (bounded) | `RECEIVER_PATTERNS`, thread-local, by source and flags (bounded at 4,096) |
+| the lookup leaves' indexes (by the array) | with the array | with the list (RES-2) |
+
+`ViaMemos` lives inside the import resolver's memos of the same context object
+(`ImportMemos::via`), per session and view. The resolver's `clearCaches` calls all three clears on the
+same object in one block, after letting go of every view: so the kernel's go when the reference's do,
+by `dropKernelImportMemos` (`clearImportResolverMemos`) for the resolver's own context and by
+`releaseKernelViews` for every view, never by the epoch and never process-wide. A run that defers or
+fails drops its view's `ViaMemos` (a callback that failed may have left answers computed from
+nothing; they are caches, so only time is lost) and the import-path entries it made (the journal,
+above). The test's 25 syncs count them (a project with a class expression, check mode,
+`debugResolveViaMemoSize`): after the index 2 views hold `ViaMemos` (12 entries), the resolver's own
+context and its class-expression-free view; after every sync 1 view (6 entries), the view the sync
+resolved the changed file through: never growing, and every answer equal to the reference's.
+
+### Writes and effects
+
+- **The reference object**: neither the function nor any helper writes to it (above). The record's
+  write list stays empty; check mode compares the object after each side all the same.
+- **`noteModuleConfigFile`**: through `resolveImportPath` (a relative directory's `package.json`
+  `main`, read on an import-path memo's miss). The port's own calls return it in the record (only when
+  the run answers), the route performs it when on, and check mode compares the files noted, as sets,
+  with the reference's (`notedByHost` too, for a helper's own nested calls). The journal makes the
+  kernel's run meet the memo as the reference's did (see "Check mode").
+- **The memos**: above. No other effect (`rememberNode` is reached by no part of this closure).
+
+### Patterns
+
+By hand, beside their source, each with its reading in a comment (every greedy run is followed by a
+unit it cannot hold, so the first reading that succeeds is the one written, or the comment says how
+the cuts are tried): `JS_FAMILY_FILE`, `PYTHON_MODULE_FILE`, `EXPORT_DEFAULT_HEAD`,
+`DEFAULT_DECLARATION_RE`, `DEFAULT_ARROW_RE`, `DEFAULT_BINDING_RE` (whose `\s*` may give back
+units), `/^\s*(?:=>|:)/`, `/\bexport\s+default\b/`, `ESM_DEFAULT_EXPORT_RE`,
+`COMMONJS_DEFAULT_EXPORT`, Python's `__all__` statement and its literals, `/^[A-Za-z_]\w*$/`,
+`/(?:^|\/)__init__\.py$/`, `/^\w+Kt$/`, `/(?:^|\/)src\/([^/]+)\//`, `kmpBuildTarget`'s ending,
+`KMP_JVM_TARGET`, `/android/i` (no `u`: no unit outside ASCII folds to these letters),
+`/^(?:call|apply|bind)$/`, `/[\s{}()[\];"'<>$]/` (Nix), the escape of `localReceiverTypePatterns`'
+receiver, `/\./g`, `/\\/g`; alias-binding's clause (`/export\s*\{([^}]*)\}\s*(?!\s*from)[;\n]/g`, a
+lookahead the translator refuses), its specifier patterns, its member pattern (`exports.x = …`, a
+lookahead too) and its object pattern (`/^[ \t]*module\.exports\s*=\s*\{([^{}]*)\}/gm`); ambient
+modules' token reader, `DECLARATION_FILE` (`/i`: ASCII folds only without `u`),
+`/\b(?:namespace|module)\s+[A-Za-z_$]/`, `/\bdeclare\s+module\s*['"]/`; dart-libraries'
+`PUBSPEC_NAME` and `yamlPathDependencies`' five (a key line, its `#` comment, a flow mapping and its
+`path:`, a blank line, a child `path:`), `/^[A-Za-z][\w+.-]*:/`; `isTestFile`'s five.
+
+`COMMONJS_DEFAULT_EXPORT` and the object pattern went through the layer in the first round, in its
+translated tier; but a pattern with a line anchor under `m` reads a text holding `\r` (every CRLF
+file), U+2028 or U+2029 by the backup tier, a backtracking engine with no bound on its steps, which
+reads the binding's `\s*;?[ \t]*$` as the reference's own engine does (once per cut of a run of
+blanks). Both are by hand now, so their time does not hang on the text's line ends. Through the layer remains only alias-binding's entry
+pattern (`/^\s*([A-Za-z_$][\w$]*)\s*(?::\s*([A-Za-z_$][\w$]*)\s*)?$/`, no `m`: translated for every
+text, read on one entry of an object at a time).
+
+**Every reader of a whole text is in time proportional to the text**, and its comment says why
+(`trailing_line_end` tries the binding's cuts in one pass from the run's end, carrying where the
+blanks from each cut end; the clause keeps the next `}` and the answer that there is none, and reads
+what follows a `}` once; `all_names` keeps the next `]` and `)`, reads a closing bracket's rest of line
+once, and stops a literals' scan where an earlier one up to the same bracket stood; the ambient block's
+export aliases are a map; `yamlPathDependencies` reads each line's indent, its blank-or-comment test
+and its `path:` once, and a line is walked at most as many times as its indent is long;
+`strip_comment` finds the value's last line terminator once). `scanNamespaceBlocks` is in time
+proportional to the text and its answer: a nesting n deep writes paths whose lengths add up to n²,
+in both engines. The growth rows below measure each.
+
+**Built from a project's data**: only `localReceiverTypePatterns`' (the helper builds them from the
+imported value's name, escaped, for its language). The port compiles each with `JsRegex::new` and
+matches it only in the translated tier and only on a text that tier reads
+(`JsRegex::falls_back_on`, new in the layer: the backup tier has no step budget). One the
+translator refuses (a lookahead in most languages' lists, such as TypeScript's dependency-injection
+patterns) is passed over exactly where it cannot match: a lookaround only narrows where a match may
+be, so the pattern with its lookarounds taken out (`without_lookarounds`; none read so when it holds
+a backreference or a quantified lookaround) matches wherever the pattern does; where that translated
+pattern finds no match the pattern has none and the loop goes on, as the reference's `continue`, and
+otherwise the call defers. Over the 56 projects below, 8 calls of 1,370,599 deferred, every one for
+this reason (Python's patterns hold `(?!=)` and `(?![^\n]*,\s*$)`, and a value bound as
+`app = Flask(__name__)` makes them, without those, match; flask 3, fastapi 2, obsei, zope.interface
+and pydantic 1 each); the reference answered them.
+
+### Unicode and V8
+
+`toLowerCase` (`isTestFile`) folds with the running Node's tables, and is not exact (a deferral) for a
+path outside ASCII when the kernel holds none; the literal patterns are compiled for the running V8
+(`jsre_try!`: no exact tier, a deferral); the built patterns likewise (`JsRegex::new`). Nothing else
+reads Unicode data: every other class is ASCII, and names and paths are compared as the reference
+compares them (UTF-16 lengths where it counts: Lua's shared prefix, `reduce` over pub package roots).
+
+### How it was proven
+
+- **Check mode over real projects** (`scripts/resolve-parity.mjs`, one resolution thread; cloned
+  shallow): 56 projects of every family the function serves, 1,370,599 calls, 1,370,591 answered by
+  the kernel, 8 deferred (the receiver patterns above), 0 gated, 0 differences, 0 gate violations, 0
+  failures; 272,431 answered a result (the rest `null`):
+
+| Family | Project @ commit | Calls (all answered but the deferred) | Deferred | A result | Host helper calls |
+|---|---|---|---|---|---|
+| JS/TS | colinhacks/zod @ 9758cb66 | 47,204 | 0 | 17,697 | 153 |
+| JS/TS | excalidraw/excalidraw @ 02fbf77d | 70,795 | 0 | 40,310 | 359 |
+| JS/TS | expressjs/express @ 43fca52d | 6,538 | 0 | 975 | 12 |
+| JS/TS | jaredpalmer/formik @ 91475adb | 2,843 | 0 | 931 | 12 |
+| JS/TS | npm/cli @ 62337349 | 43,905 | 0 | 6,173 | 87 |
+| JS/TS | TanStack/query @ 57aa5545 | 96,072 | 0 | 34,130 | 1,872 |
+| JS/TS | vitejs/vite @ f6409546 | 38,961 | 0 | 13,446 | 7,343 |
+| JS/TS | vuejs/core @ fc6940a2 | 53,552 | 0 | 31,331 | 1,650 |
+| Vue | antfu/vitesse @ a8785264 | 541 | 0 | 21 | 0 |
+| Vue | element-plus/element-plus @ 02f0f94e | 73,193 | 0 | 18,541 | 220 |
+| Vue | vuejs/pinia @ 6a42c76b | 5,522 | 0 | 1,315 | 33 |
+| Svelte | huntabyte/shadcn-svelte @ 7da90a37 | 60,836 | 0 | 9,500 | 206 |
+| Svelte | skeletonlabs/skeleton @ 61e36f2a | 29,309 | 0 | 14,168 | 1,299 |
+| Svelte | sveltejs/realworld @ df796708 | 203 | 0 | 36 | 0 |
+| Astro | onwidget/astrowind @ 14e1a691 | 2,051 | 0 | 1,218 | 5 |
+| Astro | satnaing/astro-paper @ 217c4e33 | 1,035 | 0 | 497 | 0 |
+| Astro | withastro/starlight @ 29c3c9d8 | 8,951 | 0 | 3,051 | 115 |
+| Python | fastapi/fastapi @ 91a97072 | 29,746 | 2 | 7,132 | 21,236 |
+| Python | LagoLunatic/wwrando @ 99281a37 | 5,198 | 0 | 880 | 4,943 |
+| Python | obsei/obsei @ cd3e51cd | 12,678 | 1 | 4,283 | 7,328 |
+| Python | pallets/flask @ 49943b5a | 5,200 | 3 | 1,840 | 5,128 |
+| Python | psf/requests @ 76dfda3d | 3,097 | 0 | 1,275 | 2,956 |
+| Python | pydantic/pydantic @ 84e14d21 | 129,670 | 1 | 38,427 | 96,144 |
+| Python | turicas/rows @ ac41be21 | 4,631 | 0 | 1,290 | 5,495 |
+| Python | zopefoundation/zope.interface @ c3a31aca | 6,284 | 1 | 1,872 | 4,447 |
+| Java | apache/commons-lang @ 30975d57 | 114,843 | 0 | 2,778 | 2,778 |
+| Java | google/gson @ b222bd63 | 28,543 | 0 | 3,589 | 3,589 |
+| Java | spring-projects/spring-petclinic @ 1a87d298 | 1,973 | 0 | 20 | 20 |
+| Kotlin | JakeWharton/timber @ 91ee0460 | 1,209 | 0 | 45 | 45 |
+| Kotlin | Kotlin/kotlinx.serialization @ 99172ab9 | 23,433 | 0 | 325 | 325 |
+| Kotlin | square/okio @ f0e3f479 | 25,130 | 0 | 625 | 625 |
+| Go | gin-gonic/gin @ eb4d4b52 | 9,165 | 0 | 148 | 9,165 |
+| Go | go-chi/chi @ 7a71d409 | 3,466 | 0 | 151 | 3,466 |
+| Go | spf13/cobra @ adbc8813 | 3,258 | 0 | 58 | 3,258 |
+| Rust | BurntSushi/ripgrep @ 3e85c6c1 | 19,446 | 0 | 1,517 | 4,092 |
+| Rust | serde-rs/serde @ 0233d417 | 16,970 | 0 | 582 | 4,620 |
+| Rust | tokio-rs/axum @ d88cac27 | 17,621 | 0 | 1,610 | 7,025 |
+| PHP | bcit-ci/CodeIgniter @ 3658d731 | 4,943 | 0 | 0 | 12 |
+| PHP | laravel/framework @ 6e22a171 | 185,434 | 0 | 38 | 0 |
+| PHP | PHPMailer/PHPMailer @ ad15bcbb | 2,073 | 0 | 0 | 0 |
+| PHP | slimphp/Slim @ a5deedcc | 5,381 | 0 | 0 | 0 |
+| Dart | dart-lang/http @ d3063afd | 31,584 | 0 | 771 | 0 |
+| Dart | felangel/bloc @ 77b719ce | 15,736 | 0 | 1,273 | 36 |
+| Dart | rrousselGit/riverpod @ a16873f9 | 72,424 | 0 | 3,201 | 10 |
+| Lua | folke/lazy.nvim @ 306a0552 | 2,114 | 0 | 133 | 0 |
+| Lua | nvim-telescope/telescope.nvim @ 1e1bab73 | 3,353 | 0 | 199 | 0 |
+| Luau | Sleitnick/Knit @ bb1ecf3d | 61 | 0 | 2 | 2 |
+| COBOL | aws-samples/aws-mainframe-modernization-carddemo @ 59cc6c2f | 6,621 | 0 | 285 | 0 |
+| COBOL | openmainframeproject/cobol-programming-course @ 780b1c96 | 419 | 0 | 0 | 0 |
+| COBOL | zosconnect/sample-cics-api-first @ c756eea2 | 391 | 0 | 16 | 0 |
+| Nix | nix-community/disko @ 4c531161 | 1,394 | 0 | 28 | 0 |
+| Nix | NixOS/nixos-hardware @ 1a1580fd | 3,920 | 0 | 2,099 | 61 |
+| Nix | numtide/flake-utils @ cd489559 | 88 | 0 | 7 | 0 |
+| C/C++ | google/leveldb @ 29465588 | 8,112 | 0 | 889 | 0 |
+| C/C++ | jqlang/jq @ 2fea8e43 | 6,322 | 0 | 230 | 126 |
+| C/C++ | libuv/libuv @ 26f0ed0d | 17,157 | 0 | 1,473 | 38 |
+
+  JS/TS holds barrels and re-export chains (zod, tanstack-query, vite), every kind of default
+  export, CommonJS (express, npm/cli), `declare module` blocks and namespaces (excalidraw, vite,
+  vuejs/core), object-literal modules, monorepos (tanstack-query, vite, element-plus); Python
+  packages re-exporting through `__init__.py`, star imports with and without `__all__`, relative
+  imports, src layouts (pydantic, fastapi, obsei); Java and Kotlin static imports, aliases, file
+  facades and Kotlin Multiplatform (okio, kotlinx.serialization, timber); Rust crate paths in a
+  workspace (ripgrep, axum, serde); Dart parts, libraries and prefixes (riverpod, bloc, http). With
+  the resolver workers allowed (every thread counted): excalidraw 70,841, obsei 12,678 (1 deferred),
+  shadcn-svelte 60,837, okio 25,131 calls, no difference. On the second round's build, 16 of them again (express, npm/cli, zod,
+  excalidraw, vite, vuejs/core, tanstack-query, starlight, shadcn-svelte, flask, pydantic, fastapi,
+  obsei, bloc, riverpod, http): 723,852 calls, 7 deferred (receiver patterns), 0 differences.
+- **Function against function on data** (`scripts/resolve-via-import-harness.mjs`): a project is
+  indexed (route off) recording the references `resolveViaImport` is asked, and its graph, texts,
+  import mappings, re-exports and module configuration are read through the resolver's own context
+  into a model, which both engines read (the kernel's `DataContext`, the same model as a plain
+  object for the reference). The references are those recorded (up to 400 a language), and from each
+  file's imports: each import's name, a member the module exports and one it does not, the name
+  renamed, the name under another language, an alias of it added to the model, an import dropped from
+  it, barrel chains of 1, 8 and 9 links (`REEXPORT_MAX_DEPTH` is 8), and a cycle of two barrels; then
+  15% of them again in another order (memo hits). Compared per reference: the answer, the effects and
+  the trace of every member asked, in order, and every host helper asked (the helpers' answers come
+  from the reference's own calls, wrapped to record them; a helper the kernel asks with other
+  arguments is not answered and counts as a difference). 30 projects, 149,028 references, 31,694
+  resolved, 40 deferred (the receiver patterns), 0 differences; per language: TypeScript 44,829,
+  Python 30,733, Java 13,187, TSX 12,125, Kotlin 9,482, Svelte 8,592, JavaScript 7,253, Go 3,665, PHP
+  3,529, Astro 3,350, C++ 3,318, Rust 2,720, Dart 1,906, Vue 1,877, COBOL 612, Nix 549, Lua 539, C
+  253, JSX 229, Objective-C 154, Luau 65, Swift 49, Ruby 12. With every text written with CRLF
+  (`--crlf`), 16 projects, 68,875 references, 0 differences, 25 deferred.
+- **The reference's own tests in check mode**: the 133 test files of the reference's import
+  suites (`import-*`, `*default*`, `barrel*`, `ambient*`, `require-*`, `sync-*`, `resolution*`, the
+  Python, Go, Rust, PHP, Dart, Lua and JVM import suites…) run with `CODEGRAPH_KERNEL_RESOLVE=check`:
+  133 files, 1,612 tests passed; 33,878 calls of the function, 33,512 answered by the kernel and
+  compared, 2 deferred (a receiver pattern), 364 run by the reference alone (tests that turn the
+  kernel or the route off), 0 differences, 0 gate violations; every one of the thirteen helpers crossed.
+- **The test file** (`__tests__/kernel-resolve-via-import.test.ts`, 47 tests, 23.3 s with the
+  transform, 18.8 s in the tests, on this machine under load): one project per family shaped like
+  the reference's own tests, and a function merged with nested namespaces, indexed in check mode with
+  the edges those tests assert (LF and CRLF); the same projects on the harness (LF and CRLF), in both
+  path flavours; the route on, off and deferring; every host helper crossed at least once with its
+  answer compared; the journal (a relative directory's `package.json` main, and the journal itself);
+  the memos' lifetime over 25 syncs (the views holding memos and their entries after the index and
+  after each sync, and an entry one view made not found through the other); the win32 branches; each
+  hand-written reader against the reference's own function on a small enumeration (11 to 644 ms
+  each, with frames, written texts and witnesses since the third round, below); a run that defers
+  and what it drops; time bounds. Its five slowest tests: the 25 syncs 4,955 ms (timeout 180 s), the
+  harness on the case projects 4,296 ms (300 s), the same with CRLF 1,137 ms (200 s), the reader
+  tests of the ambient modules 644 ms and of the export clauses 581 ms (30 s each); every test on the
+  default timeout under 400 ms. Loaded harder on an earlier night, the slowest took 6,690 ms against
+  its 180 s. The shared cases (`__tests__/fixtures/kernel-resolve/cases.json`,
+  `scripts/kernel-resolve-cases.mjs`) hold 22 cases of the function, held by the Rust unit test and
+  `kernel-resolve-parity.test.ts`.
+- **The hand-written readers, each against the reference's own function**
+  (`scripts/resolve-via-import-readers-proof.mjs`; each reader of a text alone is a debug step of the
+  kernel, `via_import_steps.rs`, one line where the kernel dispatches its steps; the reference's
+  functions that src/ does not export are reached in a second, test-only load of the compiled
+  module, with one line appended that hands its own bindings out, and the one inline literal is read
+  out of the compiled text, `scripts/resolve-via-import-readers.mjs`). Each reader on: every text of
+  up to N tokens of its vocabulary, each gap between two tokens nothing, a blank, a line end or CRLF;
+  every text of up to N - 1 tokens after each of its prefixes; the files of 16 projects (express,
+  zod, excalidraw, vite, tanstack-query, vuejs/core, npm/cli, starlight, shadcn-svelte, flask,
+  pydantic, fastapi, obsei, bloc, riverpod, http) that its first test lets in, as written, with CRLF
+  and as nine damaged copies (cut short, a unit removed, a token inserted); and 200,000 random texts.
+  1,247,028,747 texts, 0 differences (a reader that is not exact on its input, a path with a lone
+  surrogate, defers as the route would, and is counted apart):
+
+  | Reader | Vocabulary | N | Enumerated | Files (texts) | Random |
+  |---|---|---|---|---|---|
+  | `extractLocalExportAliases` (the clause, member, object and entry patterns) | 18 tokens | 4 | 6,813,090 | 7,115 (78,265) | 200,000 |
+  | the default-export heads with `readDefaultExport` | 17 | 5 | 368,908,517 | 1,526 (16,786) | 200,000 |
+  | `/\bexport\s+default\b/` | 6 | 6 | 49,852,950 | 9,418 (103,520) | 200,000 |
+  | `ESM_DEFAULT_EXPORT_RE` | 7 | 6 | 124,934,523 | 3,826 (42,086) | 200,000 |
+  | `COMMONJS_DEFAULT_EXPORT`'s answer | 16 | 5 | 272,696,336 | 986 (10,846) | 200,000 |
+  | the `__all__` names (`pythonStarExports`) | 14 | 5 | 140,186,270 | 49 (539) | 200,000 |
+  | `scanAmbientModules` (the token reader) | 19 | 4 | 8,451,751 | 71 (781) | 200,000 |
+  | `scanNamespaceBlocks`, `declarationFile` false and true | 12 | 5 | 2 × 65,056,332 | 354 (3,894) each | 200,000 each |
+  | `PUBSPEC_NAME` | 9 | 5 | 15,548,445 | 104 (1,144) | 200,000 |
+  | `yamlPathDependencies(text, 'dep')` | 12 | 5 | 65,056,332 | 104 (1,144) | 200,000 |
+  | `isTestFile`, posix and win32 | 14 | 4 | 2 × 2,503,326 | 38,878 paths each | 200,000 each (20,641 not exact) |
+  | `normalizeInferredTypeName` | 11 | 5 | 42,187,871 | (none) | 200,000 |
+  | `isPythonFromImportModule`, three positions | 7 | 5 | 3 × 4,461,947 | 4,450 (48,950) each | 200,000 each (20,641 not exact) |
+
+  After the prefixes (`export {`, `exports.a =`, `module.exports = {`, `export default ` and with a line end, `module.exports = `, `exports = module.exports = `, `__all__ = [`, `__all__`, `declare module 'm' {` and with `export `, `namespace A`, `declare global {`, `name`, a dependency's key, `src/`, `a/test`, `from a`, `from`), each joined by each gap, N - 1 tokens: 138,335,332 texts more, 0 differences. With a `\r` alone, U+2028 and U+2029 added to the vocabulary of each reader of lines (the gaps hold none of them), one token fewer, and the texts written out for shapes the sizes do not reach (an object body holding `{`, a `from` after a line end, a `\r` alone after a default's binding, an `__all__` literal starting with a digit, two `declare module` blocks the first of which ends after `export`, four pubspec shapes): 84,023,941 texts more, 0 differences. A small enumeration of each (about 20,000 texts a reader and prefix)
+  is in the test file.
+- **What the checks reach.** A scratch build of the kernel with a counter at the start of each of
+  the port's 182 functions (the eight modules, not their tests; the build is a test's tool, not
+  committed) ran the Rust tests of resolution, the test file and `kernel-resolve-parity.test.ts` (the
+  shared cases). Before the second round's last additions, 7 functions were reached by none:
+  `ViaMemos::clear`, `hasEsmDefaultExport`, `pickClosestJvmCandidate`, `kmpJvmTarget`,
+  `pickJvmDeclaration`, `kindRank` and `pathDependencies`; `containerMember` was reached only by the
+  shared cases added for it. Each now has a check: the shared cases gain a class's members in a
+  namespace merged with an imported function (`f.K.sm`, `f.K.im`, a member the class lacks, `f.K`:
+  `typeMemberIn` to `containerMember`) and an import mapping that names `default` without being a
+  default import (`hasEsmDefaultExport`); the test file gains Kotlin Multiplatform's `expect` class
+  with two `actual`s imported from a JVM set, from Java in a plain `main` and from Kotlin, a
+  `declare module` block's interface and constant of one name, two Dart packages of one name with the
+  pubspec naming one by path, and a Python run that defers (its view's memos dropped, and a test of
+  that drop). After them, all 182 are reached (2 by the Rust tests alone: `set_alias` and
+  `is_word_or_dot`). An index does not reach `containerMember`: indexed in check mode, `f.K.sm()` and
+  `new f.K().im()` from an importer are settled before `resolveViaImport` is asked of them, so only
+  data reaches it; likewise `{ default as X }`, which the extractor writes as a default import.
+- **What the suite itself holds of the readers** (the third round). The proof script is run by
+  hand; the suite is what keeps the readers in place. The review broke the compiled reference's
+  readers one piece at a time (54 breaks, each a one-line change of dist/) and found the test file's
+  reader block, near 20,000 texts a reader, noticed 19: two tokens of most vocabularies do not reach
+  `export { a as b }`, `module.exports = require('m');` or `export default A;` with CRLF. The block
+  now reads, for each reader and each argument: the enumeration as before; the same tokens inside
+  each of the reader's *frames*, a statement around them (`export {` … `}`, `module.exports =
+  require(` … `)`, `__all__ = [` … `]`, `declare module 'm' {` … `}`, `dependencies:\n  dep:` …
+  `\n    path: ../x`, `src/` … `.ts`, …), which costs nothing in count and reaches two tokens inside
+  the statement; texts written for each reader's alternatives (every alternative of the default
+  declaration and arrow patterns, every `__all__` form, every test-path word of `isTestFile` in nine
+  places, …); and the *witnesses*, the shortest text on which a break of the review or a planted
+  fault of this port shows. A difference between the port and the reference on any of them is a
+  finding (there was none). The 54 breaks, run against the test file's reader block in vitest in a
+  scratch copy (dist/, scripts/ and __tests__/ copied, the suite's dist setup a no-op so the break
+  stays): all 54 noticed, each by its reader's test. A break of dist/ reaches only what reads dist/
+  (the reader block and the harness); the tests that index in check mode read src/, and for those the
+  planted faults of the port are the measure. Rebuilt on the third round's base, each of the 39
+  faults of the second round that is not equivalent is refused by the test file (or, for the two in
+  what only the shared cases reach, by `kernel-resolve-parity.test.ts`), none by the proof script
+  alone:
+
+  | # | Fault | Refused by |
+  |---|---|---|
+  | 6 | a namespace member taken from the outermost block around a node | a function merged with nested namespaces, members read through the import (inner…; every case project: answers, effects and every member and helper asked, referenc… |
+  | 8 | one ImportMemos for a session, shared by a view and its base | synced 25 times: the kernel's memos of the views the resolver dropped go with th… |
+  | 21 | JS_FAMILY_FILE without `[cm]?` (a .mjs file is not of the family) | default exports: a declaration, a binding, an object, anonymous, CommonJS (defau…; the default-export and Python cases written with CRLF, indexed in check mode; every case project: answers, effects and every member and helper asked, referenc…; the same with every text written with CRLF, as a Windows checkout holds it |
+  | 22 | EXPORT_DEFAULT_HEAD's `\s+` after `default` read as `\s*` | reader test `viaDefaultHeads` |
+  | 23 | DEFAULT_DECLARATION_RE: the `\b` after `function` dropped | reader test `viaDefaultHeads` |
+  | 24 | DEFAULT_ARROW_RE: `async` taken with no white space after it | reader test `viaDefaultHeads` |
+  | 25 | DEFAULT_BINDING_RE's `\r?\n` read as any line end (a `\r` alone ends the line) | reader test `viaDefaultHeads` |
+  | 26 | readDefaultExport's `/^\s*(?:=>\|:)/` without `:` | reader test `viaDefaultHeads` |
+  | 27 | `/\bexport\s+default\b/`: the `\b` before `export` dropped | reader test `viaSaysExportDefault` |
+  | 28 | ESM_DEFAULT_EXPORT_RE: a line start only after `\n` (U+2028, U+2029 and `\r` missed) | reader test `viaEsmDefaultExport` |
+  | 29 | COMMONJS_DEFAULT_EXPORT: the binding's `\s*` never gives back (only the whole run is tried) | reader test `viaCommonJsDefault` |
+  | 30 | alias-binding's member pattern: the `(?!extends\b)` lookahead dropped | reader test `viaExportAliases` |
+  | 31 | alias-binding's object pattern: `[^{}]*` read as `[^}]*` | reader test `viaExportAliases` |
+  | 32 | alias-binding's clause: the lookahead's cut at the first line end of the run, not the last | equivalent: the cut only moves the match's end within the white space after `}`, where no later `export` can start (58 plants the lookahead's own slip) |
+  | 33 | alias-binding's `/^type\s/`: `type` followed by anything skipped | reader test `viaExportAliases` |
+  | 34 | the `__all__` statement: `:[^=\n]*=` reads across a line end | reader test `viaAllNames` |
+  | 35 | the `__all__` literals: a name may start with a digit | reader test `viaAllNames` |
+  | 36 | the tokenizer: a string leaves the regex-allowed state as it was | reader test `viaAmbientModules`; reader test `viaNamespaceBlocks(false)`; reader test `viaNamespaceBlocks(true)` |
+  | 37 | scanAmbientModules: the export state not reset when a block closes | reader test `viaAmbientModules` |
+  | 38 | scanNamespaceBlocks: `afterDot` not reset at a `{` | reader test `viaNamespaceBlocks(false)` |
+  | 39 | `/\b(?:namespace\|module)\s+…/` and `/\bdeclare\s+module…/`: the `\b` dropped | equivalent: both prefilters only let a text on to a token scan that reads the same words with or without the `\b` (59 plants a slip in the same reader) |
+  | 40 | DECLARATION_FILE without its `i` flag | a repository's own `declare module` (ambient-module-imports); every case project: answers, effects and every member and helper asked, referenc… |
+  | 41 | PUBSPEC_NAME: a line start only after `\n` | reader test `viaPubspecName` |
+  | 42 | yamlPathDependencies' comment strip: the `^#` alternative dropped | reader test `viaYamlPathDependencies(dep)` |
+  | 43 | yamlPathDependencies' flow mapping: `path` only after `,`, not after `{` | reader test `viaYamlPathDependencies(dep)` |
+  | 44 | yamlPathDependencies' key line: the closing quote `\2` not checked | reader test `viaYamlPathDependencies(dep)` |
+  | 45 | yamlPathDependencies: a comment line not skipped | reader test `viaYamlPathDependencies(dep)` |
+  | 46 | isTestFile: `[._-]` before `test.` not required | reader test `viaIsTestFile(posix)`; reader test `viaIsTestFile(win32)` |
+  | 47 | normalizeInferredTypeName: `*` kept | reader test `viaNormalizeInferredTypeName` |
+  | 48 | isPythonFromImportModule's `/^\s+import\b/`: the `\b` dropped | reader test `viaIsPythonFromImportModule([1,0,"a"])`; reader test `viaIsPythonFromImportModule([2,0,"a"])` |
+  | 49 | member pattern's binding: `$` read as a line end only at `\n` (a `\r` or U+2028 missed) | the default-export and Python cases written with CRLF, indexed in check mode; the same with every text written with CRLF, as a Windows checkout holds it; reader test `viaExportAliases`; reader test `viaCommonJsDefault` |
+  | 50 | containerMember answers nothing (a class's member in a namespace merged with an imported function) | shared case "a class's static member in a namespace merged with an …"; shared case "the same class, an instance member" |
+  | 51 | ViaMemos::clear keeps the exported-symbol memo (a run that defers leaves its entries) | a run that defers drops its view's memos (memo_rollback, ViaMemos::clear) |
+  | 52 | hasEsmDefaultExport answers no when no component is the default | shared case "`default` named, not a default import: the module's ow…" |
+  | 53 | pickClosestJvmCandidate: an `expect` not preferred on a tie | Kotlin Multiplatform: an expect class and two actuals, imported from a JVM set, …; every case project: answers, effects and every member and helper asked, referenc… |
+  | 54 | kmpJvmTarget without `jvm` | Kotlin Multiplatform: an expect class and two actuals, imported from a JVM set, …; every case project: answers, effects and every member and helper asked, referenc… |
+  | 55 | pickJvmDeclaration: the actuals of the importer's own set not preferred | Kotlin Multiplatform: an expect class and two actuals, imported from a JVM set, …; every case project: answers, effects and every member and helper asked, referenc… |
+  | 56 | kindRank: a type and a value ranked the same for a type position | a repository's `declare module` with an interface and a constant of one name (ki…; every case project: answers, effects and every member and helper asked, referenc… |
+  | 57 | pathDependencies reads no pubspec | Dart: two packages of one name, the one the pubspec names by path (pathDependenc…; every case project: answers, effects and every member and helper asked, referenc… |
+  | 58 | alias-binding's clause: the lookahead `(?!\s*from)` read as `(?!from)` (a `from` after a line end no longer refuses the cut) | reader test `viaExportAliases` |
+  | 59 | `/\bdeclare\s+module\s*['"]/` without the double quote (a declaration file written `declare module "x"` is not scanned) | a repository's own `declare module` (ambient-module-imports); every case project: answers, effects and every member and helper asked, referenc… |
+
+  The reader block now costs 3.9 s for its 19 tests (the slowest 644 ms, each with a limit of 30 s),
+  where it cost under a second; the test file 47 tests, 23.3 s with the transform.
+
+  The fourth round added five breaks the third did not notice, and the test file notices each: a
+  name with a dollar sign in an export clause (`export { $a, b$ };`) and in an exported member
+  (`exports.$a = b`), `export{ a };` with no blank before its brace (now also a frame, as is
+  `exports.$a =`), a pubspec path with a comment glued to it (`path: ../x#c`, read `../x`), all by
+  their reader's test; and a line `export default Helper` inside a template literal before the file's
+  own `export default function Main()`, which no reader test reaches because the loop around the
+  default-head reader is the reference's own: a case of the default-export project (`src/tpl.ts`, the
+  answer Main), noticed by the harness on data in both line ends.
+- **Both path flavours.** The data entry reads a bare `path.x` as the platform's, as the reference
+  does (on Windows, `path.win32`). Every case project of the test file runs on data in both flavours,
+  and so does the harness by default (`--flavour both`): the platform's own, then the other
+  platform's, emulated as the import-path harness does it (the compiled reference loaded afresh with
+  `require('path')` answering that flavour, `process.cwd()` and the drive directories answering for
+  that platform, the model's root and alias maps written as it writes them, the kernel told
+  `windows`). The PHP include branch and `isTestFile` (through the ambient modules) read bare `path`;
+  `isTestFile` is also held to the reference's own function in both flavours on its enumeration, the
+  projects' paths and random paths, and the test loads the compiled reference on `path.win32` for PHP
+  includes from a project rooted at `C:\work\proj`. On 19 projects of every family (the harness, both flavours): 92,922 references in each, 18,236 resolved, 18 deferred (the receiver patterns), 0 differences in either. What only a Windows run can
+  still show: Node's `path` as Windows' own Node runs it (here `path.win32` runs on macOS),
+  `process.cwd()` and drive-relative directories as Windows answers them, a checkout git wrote with
+  CRLF (the harness and the test write CRLF themselves), a file system that answers in any case, and
+  the kernel built and run as a Windows binary.
+- **Planted faults**, one at a time in a copy, each built into a binary of its own and run through
+  the Rust tests of the modules and the test file; 3 to 16 also through the harness (zod, flask,
+  cobra, petclinic, Slim) and check mode (zod, flask, timber), and those these passed again in check
+  mode on two projects of their family (axum and ripgrep, gin and chi, excalidraw, vite, vuejs/core,
+  tanstack-query, flask and fastapi). Seven passed that first round, and the test file gained a shape
+  for each (a head in JSX text, a namespace inside a namespace, a class expression under its own
+  name, a crate path to nothing, two packages ending alike, the journal itself, an examples folder):
+
+  | # | Fault | Refused by |
+  |---|---|---|
+  | 1 | the re-export chase stops one link short (`depth >= REEXPORT_MAX_DEPTH`) | the test file: the harness on the case projects (the chain of 8 links), the same with CRLF, the 16,000-name barrel's count |
+  | 2 | the chase goes one link long | the test file: the harness on the case projects (the chain of 9 links) and with CRLF |
+  | 3 | a cycle not stopped (a visited file never recorded) | the test file's harness; the harness on zod, flask, cobra, petclinic and Slim |
+  | 4 | a default export read from the last head that names a node, not the first | the test file (a head in JSX text before the file's own `export default`: the reference takes the first) |
+  | 5 | `__all__` ignored by a star import | the test file (the Python case and its harness) |
+  | 6 | a namespace member looked up in the outermost block around a node, not the innermost | in the first round nothing; since the second, the test file: a function merged with nested namespaces (`f.inner.g` against `f.g`), indexed in check mode and on data (round 2's fault 6, below) |
+  | 7 | an alias's two names swapped (`export { a as b }`) | the Rust unit test of the clause reader; the harness and check mode on zod |
+  | 8 | one `ImportMemos` for a session, shared by a view and its base | in the first round nothing (the lookups an import reads a module's exports by are whole in a view, so no data reaches it); since the second, the test of the memos' lifetime: the views holding memos and their entries after the index, and an entry one view made not found through the other (`debugResolveViaMemoKeys`) (round 2's fault 8, below) |
+  | 9 | a view's memos kept after the view is released | the test file's 25 syncs |
+  | 10 | a host helper's `null` read as an answer (`rustPathTarget`) | check mode on axum and ripgrep |
+  | 11 | a Kotlin facade's file name keeps its `Kt` | the test file (the JVM case, its harness, and the helper tally: `isKotlinExtensionInScope` no longer crossed) |
+  | 12 | a Go package matched by its folder's last segment | the test file (two packages in `x/util` and `y/util`) |
+  | 13 | the run's `noteModuleConfigFile` never handed to the context | the test file (the relative directory import's check) |
+  | 14 | check mode's journal not putting the reference's entries back when the kernel defers | the test file (the journal itself) |
+  | 15 | a namespace re-export continued from the wrong side of the dot | the harness and check mode on zod |
+  | 16 | `isTestFile` without the non-production folders | the Rust unit test of `isTestFile`; the test file (a declaration in an `examples` folder) |
+
+  The unit tests of the modules (the Rust tests, run on each fault's source) refused 7 and 16; the
+  other faults are in code the unit tests read only through the cases.
+
+  The second round planted 41 faults, faults 6 and 8 again, at least one in each hand-written
+  reader, and one in each function the reach count (below) found no check reaching, each built
+  into a binary of its own and run through the test file and the parity test file (the shared
+  cases; the test file's reader checks hold every reader to the reference's own function on a small
+  enumeration and on texts written for it), and, where those let it pass, that reader's full proof.
+  39 are refused; two are equivalent faults (no input tells them apart from the port), each
+  replaced by one in the same reader that is refused (58, 59):
+
+  | # | Fault | Refused by |
+  |---|---|---|
+  | 6 | a namespace member taken from the outermost block around a node | a function merged with nested namespaces, members read through the import (innermostBlock); every case project: answers, effects and every member and helper asked, references as aske… |
+  | 8 | one ImportMemos for a session, shared by a view and its base | synced 25 times: the kernel's memos of the views the resolver dropped go with them, never … |
+  | 21 | JS_FAMILY_FILE without `[cm]?` (a .mjs file is not of the family) | default exports: a declaration, a binding, an object, anonymous, CommonJS (default-export-…; the default-export and Python cases written with CRLF, indexed in check mode; every case project: answers, effects and every member and helper asked, references as aske…; the same with every text written with CRLF, as a Windows checkout holds it |
+  | 22 | EXPORT_DEFAULT_HEAD's `\s+` after `default` read as `\s*` | the test file's reader check of `viaDefaultHeads` (its enumeration and written texts) |
+  | 23 | DEFAULT_DECLARATION_RE: the `\b` after `function` dropped | the test file's reader check of `viaDefaultHeads` (its enumeration and written texts) |
+  | 24 | DEFAULT_ARROW_RE: `async` taken with no white space after it | the test file's reader check of `viaDefaultHeads` (its enumeration and written texts) |
+  | 25 | DEFAULT_BINDING_RE's `\r?\n` read as any line end (a `\r` alone ends the line) | the test file's reader check of `viaDefaultHeads` (its enumeration and written texts) |
+  | 26 | readDefaultExport's `/^\s*(?:=>\|:)/` without `:` | the full proof of `viaDefaultHeads` (144 differences; the test file's enumeration is too small for it) |
+  | 27 | `/\bexport\s+default\b/`: the `\b` before `export` dropped | the test file's reader check of `viaSaysExportDefault` (its enumeration and written texts) |
+  | 28 | ESM_DEFAULT_EXPORT_RE: a line start only after `\n` (U+2028, U+2029 and `\r` missed) | the test file's reader check of `viaEsmDefaultExport` (its enumeration and written texts) |
+  | 29 | COMMONJS_DEFAULT_EXPORT: the binding's `\s*` never gives back (only the whole run is tried) | the test file's reader check of `viaCommonJsDefault` (its enumeration and written texts) |
+  | 30 | alias-binding's member pattern: the `(?!extends\b)` lookahead dropped | the test file's reader check of `viaExportAliases` (its enumeration and written texts) |
+  | 31 | alias-binding's object pattern: `[^{}]*` read as `[^}]*` | the test file's reader check of `viaExportAliases` (its enumeration and written texts) |
+  | 32 | alias-binding's clause: the lookahead's cut at the first line end of the run, not the last | nothing, and nothing can: the cut only moves the match's end within the white space after `}`, where no later `export` can start (an equivalent fault; 58 plants the lookahead's own slip) |
+  | 33 | alias-binding's `/^type\s/`: `type` followed by anything skipped | the full proof of `viaExportAliases` (32 differences; the test file's enumeration is too small for it) |
+  | 34 | the `__all__` statement: `:[^=\n]*=` reads across a line end | the full proof of `viaAllNames` (1 difference; the test file's enumeration is too small for it) |
+  | 35 | the `__all__` literals: a name may start with a digit | the test file's reader check of `viaAllNames` (its enumeration and written texts) |
+  | 36 | the tokenizer: a string leaves the regex-allowed state as it was | the full proof of `viaAmbientModules` (12 differences; the test file's enumeration is too small for it) |
+  | 37 | scanAmbientModules: the export state not reset when a block closes | the test file's reader check of `viaAmbientModules` (its enumeration and written texts) |
+  | 38 | scanNamespaceBlocks: `afterDot` not reset at a `{` | the full proof of `viaNamespaceBlocks` (1 difference; the test file's enumeration is too small for it) |
+  | 39 | `/\b(?:namespace\|module)\s+…/` and `/\bdeclare\s+module…/`: the `\b` dropped | nothing, and nothing can: both tests only let a text on to a token scan that reads the same words with or without the `\b` (an equivalent fault; 59 plants a slip in the same reader that changes what is scanned) |
+  | 40 | DECLARATION_FILE without its `i` flag | a repository's own `declare module` (ambient-module-imports); every case project: answers, effects and every member and helper asked, references as aske… |
+  | 41 | PUBSPEC_NAME: a line start only after `\n` | the full proof of `viaPubspecName` (12 differences; the test file's enumeration is too small for it) |
+  | 42 | yamlPathDependencies' comment strip: the `^#` alternative dropped | the test file's reader check of `viaYamlPathDependencies` (its enumeration and written texts) |
+  | 43 | yamlPathDependencies' flow mapping: `path` only after `,`, not after `{` | the test file's reader check of `viaYamlPathDependencies` (its enumeration and written texts) |
+  | 44 | yamlPathDependencies' key line: the closing quote `\2` not checked | the test file's reader check of `viaYamlPathDependencies` (its enumeration and written texts) |
+  | 45 | yamlPathDependencies: a comment line not skipped | the test file's reader check of `viaYamlPathDependencies` (its enumeration and written texts) |
+  | 46 | isTestFile: `[._-]` before `test.` not required | the full proof of `viaIsTestFile` (3 differences; the test file's enumeration is too small for it) |
+  | 47 | normalizeInferredTypeName: `*` kept | the test file's reader check of `viaNormalizeInferredTypeName` (its enumeration and written texts) |
+  | 48 | isPythonFromImportModule's `/^\s+import\b/`: the `\b` dropped | the test file's reader check of `viaIsPythonFromImportModule` (its enumeration and written texts) |
+  | 49 | member pattern's binding: `$` read as a line end only at `\n` (a `\r` or U+2028 missed) | the default-export and Python cases written with CRLF, indexed in check mode; the same with every text written with CRLF, as a Windows checkout holds it |
+  | 50 | containerMember answers nothing (a class's member in a namespace merged with an imported function) | the shared case "a class's static member in a namespace merged with an imported f…"; the shared case "the same class, an instance member" |
+  | 51 | ViaMemos::clear keeps the exported-symbol memo (a run that defers leaves its entries) | a run that defers drops its view's memos (memo_rollback, ViaMemos::clear) |
+  | 52 | hasEsmDefaultExport answers no when no component is the default | the shared case "`default` named, not a default import: the module's own `export …" |
+  | 53 | pickClosestJvmCandidate: an `expect` not preferred on a tie | Kotlin Multiplatform: an expect class and two actuals, imported from a JVM set, from Java …; every case project: answers, effects and every member and helper asked, references as aske… |
+  | 54 | kmpJvmTarget without `jvm` | Kotlin Multiplatform: an expect class and two actuals, imported from a JVM set, from Java …; every case project: answers, effects and every member and helper asked, references as aske… |
+  | 55 | pickJvmDeclaration: the actuals of the importer's own set not preferred | Kotlin Multiplatform: an expect class and two actuals, imported from a JVM set, from Java …; every case project: answers, effects and every member and helper asked, references as aske… |
+  | 56 | kindRank: a type and a value ranked the same for a type position | a repository's `declare module` with an interface and a constant of one name (kindRank); every case project: answers, effects and every member and helper asked, references as aske… |
+  | 57 | pathDependencies reads no pubspec | Dart: two packages of one name, the one the pubspec names by path (pathDependencies); every case project: answers, effects and every member and helper asked, references as aske… |
+  | 58 | alias-binding's clause: the lookahead `(?!\s*from)` read as `(?!from)` (a `from` after a line end no longer refuses the cut) | the test file's reader check of `viaExportAliases` (its enumeration and written texts) |
+  | 59 | `/\bdeclare\s+module\s*['"]/` without the double quote (a declaration file written `declare module "x"` is not scanned) | a repository's own `declare module` (ambient-module-imports); every case project: answers, effects and every member and helper asked, references as aske… |
+
+- **Growth** (`scripts/resolve-via-import-growth.mjs`: the reference on a plain context over a
+  model, the port on `DataContext`, a fresh context per run; ms, the fastest of five interleaved runs;
+  a one-core sweep beside other jobs, NOT under the heavy lock, which the platform runs held: read the
+  ratios, not the times; linear is 16 between the first size and the last, 4 for `refs`):
+
+  | Shape | Sizes | Reference | Port | Ratio, reference / port |
+  |---|---|---|---|---|
+  | a barrel behind 1 `export *` | 1,000 / 4,000 / 16,000 names and references | 3.3 / 7.5 / 40.9 | 2.0 / 7.4 / 34.5 | 12.5 / 17.7 |
+  | behind 4 | the same | 3.3 / 16.9 / 74.7 | 3.0 / 12.3 / 52.7 | 22.4 / 17.6 |
+  | behind 8 (`REEXPORT_MAX_DEPTH`) | the same | 5.4 / 28.8 / 123.9 | 4.5 / 18.5 / 79.5 | 23.0 / 17.7 |
+  | behind 1 barrel of named re-exports (one line a name) | the same | 5.0 / 62.4 / 815.6 | 3.0 / 23.4 / 251.8 | 163.9 / 82.6 |
+  | behind 4 | the same | 16.7 / 229.5 / 3,551.3 | 8.6 / 78.2 / 959.6 | 212.3 / 111.8 |
+  | behind 8 | the same | 42.3 / 471.4 / 8,467.5 | 21.0 / 165.3 / 2,695.2 | 200.3 / 128.6 |
+  | one file, references through its imports | 25,000 / 50,000 / 100,000 | 31.7 / 65.9 / 187.8 | 23.8 / 48.3 / 101.7 | 5.9 / 4.3 |
+  | a project, each file importing 16 others | 1,000 / 4,000 / 16,000 files | 68.0 / 221.3 / 994.3 | 52.3 / 235.5 / 1,094.7 | 14.6 / 20.9 |
+
+  **The reference is not linear in a barrel of named re-exports**: `findExportedSymbolWalk` reads
+  every re-export of a barrel for each name asked (`for (const rex of reExports) if (rex.kind ===
+  'named' && rex.exportedName === targetName)`), so N names through a barrel of N lines cost N², at
+  every link of the chain. The port reads them the same way and is quadratic there too. Not fixed
+  here. Every other shape is linear in both.
+- **Growth of the readers of a whole text** (`scripts/resolve-via-import-readers-growth.mjs`): each
+  reader on its worst shapes, the port alone inside the kernel (`debugResolveStep('time:…')`, no
+  crossing) at 0.3, 1.2 and 3.9 million units (linear: x13), the reference's own function at 10,000,
+  40,000 and 160,000 (linear: x16; a size skipped once the last took over 3 s); the fastest of three,
+  a one-core sweep under load (logs: the round-2 growth run):
+
+  | Shape | Port, 0.3 / 1.2 / 3.9 M units (ms) | Ratio | Reference, 10 / 40 / 160 k units (ms) | Ratio |
+  |---|---|---|---|---|
+  | member: blanks after a binding | 1.61 / 6.49 / 21.23 | x13.1 | 252.56 / 4007.36 / skipped | x- |
+  | member: blanks ; blanks after a binding | 1.61 / 6.45 / 23.17 | x14.4 | 191.65 / 3799.45 / skipped | x- |
+  | member: bindings each with 1,000 blanks | 1.63 / 6.98 / 25.92 | x15.9 | 22.45 / 92.79 / 399.94 | x17.8 |
+  | commonjs: blanks after the binding | 0.75 / 3.02 / 10.23 | x13.6 | 275.84 / 3969.35 / skipped | x- |
+  | commonjs: lines each with 1,000 blanks | 0.76 / 2.86 / 10.15 | x13.3 | 21.05 / 95.58 / 392.79 | x18.7 |
+  | commonjs: require( never closed | 0.66 / 2.71 / 8.64 | x13.0 | 0.07 / 0.27 / 1.48 | x22.2 |
+  | clause: export { never closed | 1.41 / 5.72 / 18.95 | x13.4 | 4.19 / 61.38 / 1326.59 | x316.5 |
+  | clause: many export { before one } from | 1.43 / 5.69 / 21.57 | x15.1 | 4.11 / 75.95 / 1324.49 | x322.5 |
+  | clause: export { } then white space, many | 2.07 / 7.76 / 27.40 | x13.2 | 2.61 / 10.80 / 38.31 | x14.7 |
+  | object: module.exports = { never closed | 1.54 / 6.15 / 22.66 | x14.7 | 0.05 / 0.20 / 0.82 | x16.3 |
+  | heads: export default a, 2,000 blanks | 1.71 / 6.85 / 22.99 | x13.4 | 15.24 / 79.33 / 346.70 | x22.7 |
+  | heads: export default ( never closed | 14.90 / 67.48 / 220.21 | x14.8 | 5.07 / 13.45 / 59.30 | x11.7 |
+  | heads: export default, short | 9.48 / 42.52 / 144.59 | x15.3 | 1.00 / 2.60 / 10.08 | x10.1 |
+  | says: export export … | 0.92 / 3.73 / 12.99 | x14.2 | 0.01 / 0.05 / 0.20 | x15.7 |
+  | esm: export and line ends | 0.39 / 1.55 / 5.59 | x14.4 | 0.03 / 0.10 / 0.38 | x14.7 |
+  | __all__ = [ never closed | 0.68 / 2.65 / 10.56 | x15.6 | 0.51 / 1.04 / 1.65 | x3.2 |
+  | __all__ = [ lines sharing one ] | 2.34 / 13.21 / 34.80 | x14.9 | 19.25 / 303.44 / 4695.67 | x244.0 |
+  | __all__ lines | 2.04 / 8.63 / 38.33 | x18.8 | 0.35 / 1.41 / 3.18 | x9.1 |
+  | declare module 'x' { never closed | 2.08 / 8.37 / 26.90 | x12.9 | 0.78 / 2.30 / 1.80 | x2.3 |
+  | tokenizer: unclosed template | 0.50 / 1.50 / 5.05 | x10.1 | 0.33 / 0.20 / 0.78 | x2.3 |
+  | tokenizer: unclosed strings | 1.51 / 6.01 / 18.85 | x12.5 | 0.40 / 1.61 / 1.50 | x3.7 |
+  | tokenizer: unclosed block comment | 0.16 / 0.61 / 2.29 | x14.2 | 0.37 / 1.46 / 0.68 | x1.8 |
+  | namespace headers with no brace | 4.85 / 22.19 / 68.93 | x14.2 | 0.87 / 2.47 / 2.24 | x2.6 |
+  | namespace blocks, many | 15.63 / 68.35 / 226.77 | x14.5 | 1.08 / 1.65 / 5.46 | x5.1 |
+  | pubspec: 100,000 keys, no name | 0.22 / 0.89 / 3.13 | x14.0 | 0.01 / 0.03 / 0.06 | x7.8 |
+  | pubspec: keys and a dependency | 0.49 / 2.00 / 8.64 | x17.7 | 0.11 / 0.43 / 1.44 | x13.2 |
+  | pubspec: a staircase of the key | 1.22 / 4.57 / 15.83 | x13.0 | 3.42 / 31.94 / 172.99 | x50.6 |
+  | pubspec: # comments after blanks | 0.24 / 0.97 / 3.47 | x14.4 | 0.11 / 0.44 / 1.76 | x15.9 |
+
+  The port is linear on every shape (x10.1 to x18.8). The reference is not on six: the two blank
+  runs after a binding (4 s at 40,000 units, where the port reads 3.9 million in 21 ms), the two
+  clause shapes (x316, x322), `__all__` statements sharing one bracket (x244) and the staircase of
+  pubspec keys (x51); the heads' window shape grows a little past linear in the reference (x22.7).
+- **Speed** (reported, not a gate; `scripts/resolve-via-import-speed.mjs`, the same one-core sweep):
+  every reference `resolveViaImport` was asked during an index, asked again of the resolver's own
+  context with its caches cleared each round, medians of five interleaved: excalidraw, 70,795
+  references, route off 1,772.7 ms, on 2,140.2 ms (+21%); pydantic, 129,670 references, off 1,750.1
+  ms, on 2,263.7 ms (+29%; 0.74 host helper calls a reference). A whole index, one resolution thread,
+  medians of three: excalidraw off 11,993 ms, on 13,261 ms; pydantic off 18,171 ms, on 19,125 ms (each
+  round's times spread over 2 to 4 seconds on the shared machine). The crossing per call (the run, and
+  the helpers' callbacks) costs more than the port saves while the reference's caches answer most of
+  the members; it is the interim price, which the per-reference pipeline's port removes.
+
+### What the name-matching packages will replace
+
+Each host helper above, by the Rust function of the same name, called directly with the same
+arguments (a node as the kernel's `Node`, a result as `Resolved`); the helper's line in `HELPERS`, its
+registration in import-resolver.ts and its branch in `JsContext::helper` then go. `retargetSelfOverload`
+and `resolveMethodOnType` are the widest (every JVM import that resolves, every instance member of an
+imported value). Until then a reference that reaches a helper pays one crossing back per helper call,
+counted per thread (`kernelHelperCounts`).
+
+### Open
+
+- A barrel of named re-exports costs N² in both engines (`findExportedSymbolWalk` reads every
+  re-export of the barrel for each name asked); an index by exported name would make it linear and
+  must keep the order in which the reference meets them.
+- **The reference's own slow shapes** (the port is linear on each; the reference is unchanged, as it
+  is the definition): alias-binding's member pattern and `COMMONJS_DEFAULT_EXPORT` on a binding
+  followed by a run of blanks and then anything but a line end (V8 tries `;?[ \t]*$` once per cut of
+  the run: a whole index of a two-file project with 50,000 and 100,000 blanks took 13.1 and 50.5 s
+  with the route off; with it on, 0.52, 0.26 and 0.35 s at 50,000, 100,000 and 200,000 blanks, and
+  0.53 s at a million);
+  alias-binding's clause on an `export {` never closed and on many `export {` before one `}` (each
+  reads to the next `}`: x316 and x322 for 16 times the text); `pythonStarExports` on `__all__`
+  statements sharing one closing bracket (each reads to it, its line and the literals between:
+  x244); `yamlPathDependencies` on a staircase of the key (every walk reads each line again: x51,
+  the text to the power 1.5); `readDefaultExport` reads the binding's cuts one by one in its 2,048-unit
+  window (bounded per head). The figures: the readers' growth below.
+- Thirteen host helpers cross back per call; Python (0.7 to 1 a reference), Go (1) and Rust (0.4)
+  pay most. They go when the name matcher is ported.

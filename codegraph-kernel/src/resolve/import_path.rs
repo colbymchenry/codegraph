@@ -78,9 +78,40 @@ pub struct ImportMemos {
     pub python: RefCell<Option<Rc<python_modules::PythonModuleIndex>>>,
     /// How many indexes were built (test support: an index is built once per memo).
     pub builds: std::cell::Cell<u32>,
+    /// `resolveViaImport`'s memos of the same context object (via_import.rs):
+    /// the reference drops them in the same `clearCaches` block, on the same
+    /// object, so they live and go with these.
+    pub via: super::via_import::ViaMemos,
+    /// The view these memos are of, and the session's journal of `paths`
+    /// inserts (`Journal`): set by the context that keeps them.
+    pub journal: RefCell<Option<(u32, Rc<RefCell<Journal>>)>>,
+}
+
+/// A session's journal of the `importPathMemos` entries made since a mark,
+/// the only memo whose miss has an effect (`noteModuleConfigFile`). Frames
+/// nest: a run of a ported caller marks one (lib.rs: its entries go when the
+/// run defers, so a deferred run stores nothing and the reference, asked
+/// next, notes what it reads), and check mode marks one around the
+/// reference's run (kernel-route.ts: the kernel's run then sees the memo as it
+/// was before the reference ran, and its own effects are compared with the
+/// reference's; the reference's entries come back if the kernel defers).
+#[derive(Default)]
+pub struct Journal {
+    /// Open frames, innermost last: each entry's view and key.
+    pub frames: Vec<Vec<(u32, String)>>,
+    /// Entries a check frame took out (`swap`), innermost last, with their answers.
+    pub stashed: Vec<Vec<(u32, String, Option<String>)>>,
 }
 
 impl ImportMemos {
+    /// Record a `paths` entry just made in the innermost open frame.
+    pub fn journaled(&self, key: &str) {
+        if let Some((view, j)) = self.journal.borrow().as_ref() {
+            if let Some(top) = j.borrow_mut().frames.last_mut() {
+                top.push((*view, key.to_string()));
+            }
+        }
+    }
     /// The entries of the two answer memos, and about the bytes every memo
     /// holds (strings by their length and a few words each; the indexes by
     /// their strings).
@@ -234,7 +265,8 @@ pub fn resolve_import_path_in(run: &Run, import_path: &str, from_file: &str, lan
         return Ok(hit.clone());
     }
     let resolved = resolve_import_path_uncached(run, import_path, from_file, language)?;
-    run.memos.paths.borrow_mut().insert(key, resolved.clone());
+    run.memos.paths.borrow_mut().insert(key.clone(), resolved.clone());
+    run.memos.journaled(&key);
     Ok(resolved)
 }
 
