@@ -8,7 +8,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { parse as parseJsonc } from 'jsonc-parser';
-import { Language, Node } from '../types';
+import { Language, LANGUAGES, Node } from '../types';
 import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, ReExport } from './types';
 import { importsBoundTo, importsFrom, importsReadBy, pythonMemberImports } from './import-lookup';
 import { applyAliases, aliasAndBaseUrlCandidates } from './path-aliases';
@@ -49,6 +49,7 @@ import {
 } from './name-matcher';
 import { JS_ARRAY_METHODS } from './js-builtins';
 import { nodesNamed } from './nodes-around';
+import { dropKernelImportMemos, helperResolved, nodeOfHelperArg, registerHostHelper, routed, routedStrings } from './kernel-route';
 
 /**
  * Extension resolution order by language
@@ -430,9 +431,30 @@ export function clearImportResolverMemos(context: ResolutionContext): void {
   PROJECT_FOLDER_SUFFIXES.delete(context);
   pythonModuleIndexes.delete(context);
   pythonStarExportMemos.delete(context);
+  // The native kernel's port keeps the same memos for this context object: they go together.
+  dropKernelImportMemos(context);
 }
 
-export function resolveImportPath(
+/**
+ * The languages the native kernel's port of `resolveImportPath` answers for
+ * (codegraph-kernel/src/resolve/import_path.rs): every language the index
+ * knows. Any other string stays with the reference, which reads
+ * `EXTENSION_RESOLUTION[language]` from `Object.prototype` for a name such as
+ * `constructor`.
+ */
+const IMPORT_PATH_LANGUAGES: ReadonlySet<string> = new Set<string>(LANGUAGES);
+
+/**
+ * The project file an import specifier written in `fromFile` names, or null:
+ * the reference below, answered by the native kernel's port where it is
+ * loaded (kernel-route.ts, `routedStrings`).
+ */
+export const resolveImportPath: (importPath: string, fromFile: string, language: Language, context: ResolutionContext) => string | null =
+  routedStrings('resolveImportPath', (_importPath, _fromFile, language) => IMPORT_PATH_LANGUAGES.has(language), (a, b, c, context) =>
+    resolveImportPathReference(a, b, c as Language, context)
+  );
+
+export function resolveImportPathReference(
   importPath: string,
   fromFile: string,
   language: Language,
@@ -3564,7 +3586,68 @@ function namespaceExportModule(
   return null;
 }
 
-export function resolveViaImport(
+/**
+ * A reference resolved through the imports of the file it is written in: the
+ * reference below, answered by the native kernel's port where it is loaded
+ * (codegraph-kernel/src/resolve/via_import.rs; kernel-route.ts, `routed`).
+ * The function has no first refusal of its own that the reference alone
+ * shows (every branch asks the context), so the gate passes every reference,
+ * and `null` is its answer when nothing resolves.
+ */
+export const resolveViaImport: (ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null = routed(
+  'resolveViaImport',
+  () => true,
+  (ref, context) => resolveViaImportReference(ref, context),
+  null,
+);
+
+// The name matcher's functions the port of resolveViaImport calls back, until
+// the name-matching packages port them (codegraph-kernel/src/resolve/context.rs,
+// `HELPERS`): each is the reference's own function, run for the run's
+// reference and through the same context view. Arguments arrive as JSON (a
+// node as its handle in the route, so the very object is handed on); answers
+// leave as JSON (`undefined` as itself, a result without `original`, a node as
+// its id, a set as its list, a pattern as `[source, flags]`).
+const helperArgs = (a: string | null): unknown[] => (a === null ? [] : (JSON.parse(a) as unknown[]));
+const asJson = (v: unknown): string | undefined => (v === undefined ? undefined : JSON.stringify(v));
+registerHostHelper('goRefQualifier', (_a, ref, context) => asJson(goRefQualifier(ref, context)));
+registerHostHelper('isKotlinExtensionInScope', (a, ref, context) =>
+  JSON.stringify(isKotlinExtensionInScope(nodeOfHelperArg(JSON.parse(a!)), ref, context)));
+registerHostHelper('localReceiverTypePatterns', (a) => {
+  const [language, receiver] = helperArgs(a) as [Language, string];
+  return JSON.stringify(localReceiverTypePatterns(language, receiver).map((p) => [p.source, p.flags]));
+});
+registerHostHelper('pythonFunctionImportKeys', (a, _ref, context) => {
+  const [name, filePath] = helperArgs(a) as [string, string];
+  return JSON.stringify([...pythonFunctionImportKeys(name, filePath, context)]);
+});
+registerHostHelper('pythonFunctionModuleAlias', (a, ref, context) => JSON.stringify(pythonFunctionModuleAlias(JSON.parse(a!) as string, ref, context)));
+registerHostHelper('pythonModuleImportKeys', (a, _ref, context) => {
+  const [name, filePath] = helperArgs(a) as [string, string];
+  return JSON.stringify([...pythonModuleImportKeys(name, filePath, context)]);
+});
+registerHostHelper('pythonReceiverBinding', (a, ref, context) => JSON.stringify(pythonReceiverBinding(JSON.parse(a!) as string, ref, context)));
+registerHostHelper('resolveMethodOnType', (a, ref, context) => {
+  const [typeName, member, confidence, resolvedBy, declaring] = helperArgs(a) as [string, string, number, ResolvedRef['resolvedBy'], string | null];
+  return helperResolved(resolveMethodOnType(typeName, member, ref, context, confidence, resolvedBy, declaring ?? undefined), ref);
+});
+registerHostHelper('resolveObjectLiteralBinding', (a, ref, context) => {
+  const [node, member] = helperArgs(a) as [unknown, string];
+  return helperResolved(resolveObjectLiteralBinding(nodeOfHelperArg(node), member, ref, context), ref);
+});
+registerHostHelper('resolveObjectLiteralMember', (a, ref, context) => {
+  const [node, member, confidence, resolvedBy] = helperArgs(a) as [unknown, string, number, ResolvedRef['resolvedBy']];
+  return helperResolved(resolveObjectLiteralMember(nodeOfHelperArg(node), member, ref, context, confidence, resolvedBy), ref);
+});
+registerHostHelper('retargetSelfOverload', (a, ref, context) =>
+  helperResolved(retargetSelfOverload({ original: ref, ...(JSON.parse(a!) as Omit<ResolvedRef, 'original'>) }, ref, context), ref));
+registerHostHelper('rustPathTarget', (_a, ref, context) => JSON.stringify(rustPathTarget(ref, context)?.id ?? null));
+registerHostHelper('tsImportedTypeFile', (a, ref, context) => {
+  const [written, filePath, language] = helperArgs(a) as [string, string, Language];
+  return asJson(tsImportedTypeFile(written, { ...ref, filePath, language }, context));
+});
+
+export function resolveViaImportReference(
   ref: UnresolvedRef,
   context: ResolutionContext
 ): ResolvedRef | null {
@@ -5303,3 +5386,31 @@ export function isModuleBindingName(name: string): boolean {
 const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
 /** The receiver of a direct member reference: `store` of `store.get`, none of `store.get().then` or `a.b.c`. */
 const MEMBER_RECEIVER = /^([A-Za-z_$][\w$]*)\.[A-Za-z_$][\w$]*$/;
+
+/**
+ * Test support: the functions and tables of this module that the native
+ * kernel's port of `resolveImportPath` is held to one by one
+ * (codegraph-kernel/src/resolve/import_path.rs, python_modules.rs;
+ * __tests__/kernel-resolve-import-path.test.ts). Nothing else reads it.
+ */
+export const IMPORT_PATH_INTERNALS_FOR_TESTS = {
+  EXTENSION_RESOLUTION,
+  PYTHON_STDLIB_MODULES,
+  PYTHON_NON_PROJECT_DIRS,
+  PYTHON_MODULE_LEVEL_KINDS,
+  C_CPP_STDLIB_HEADERS,
+  ESM_IMPORT_LANGUAGES,
+  FOLDER_MAIN_LANGUAGES,
+  EMITTED_SPECIFIER_LANGUAGES,
+  EMITTED_TO_SOURCE_EXTENSIONS,
+  iniTables,
+  tomlPathList,
+  iniPathList,
+  pythonImportRootAt,
+  pyrightExtraPaths,
+  declaredPythonRoots,
+  builtSourcesOf,
+  /** The entries of `importPathMemos` and `cppIncludeSearches` the reference holds for `context`. */
+  importMemoEntries: (context: ResolutionContext): number =>
+    (importPathMemos.get(context)?.size ?? 0) + (cppIncludeSearches.get(context)?.size ?? 0),
+};

@@ -14,6 +14,21 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### New Features
 
+- Svelte components are now read by the native engine, with the same results as before.
+- Vue single-file components are now read by the native engine, with the same results as before.
+- Astro components are now read by the native engine, with the same results as before.
+- CFML components and templates, tag-based and script-based, are now read whole by the native engine, with the same results as before.
+- MyBatis and iBatis mapper XML files are now read by the native engine, with the same results as before.
+- Liquid templates and Shopify theme files are now read by the native engine, with the same results as before.
+- Delphi form files are now read by the native engine, with the same results as before.
+- Razor views and Blazor components are now read by the native engine, with the same results as before.
+- Svelte, Vue, Astro and Razor files whose TypeScript uses variance annotations (`in` / `out`) or `export type *` are now read by the native engine.
+- The handling of macros and annotations in C files now runs in the native Rust engine, so indexing C projects is faster.
+- The handling of macros and annotations in C++ files, CUDA and Metal included, now runs in the native Rust engine too, so indexing C++ projects is faster.
+- Objective-C++ files (`.mm`) are now read by the native engine.
+- Linking calls to the right definitions starts moving into the native engine, with the same results as before: `super.` calls in JavaScript and TypeScript, local object constructions in C++, and Shopify theme sections and snippets come first; set `CODEGRAPH_KERNEL_RESOLVE=0` to turn it off.
+- Imports are now resolved by the native engine (the file an import path names, and the symbol a name reaches through its import), with the same results as before.
+- Svelte, Vue and Razor files whose JavaScript uses a reserved word as a JSX name (`<div class="x">`, `<this.props.as />`) are now read by the native engine.
 - Nix files now parse in the native Rust engine, so indexing Nix projects such as nixpkgs and NixOS configurations is faster.
 - Visual Basic .NET now parses in the native Rust engine, so indexing VB.NET projects is faster.
 - Terraform and OpenTofu files now parse in the native Rust engine, so indexing infrastructure projects is faster.
@@ -51,6 +66,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- In a JavaScript or JSX file, the value shown for a constant that holds a JSX element no longer has a `$` in place of a reserved attribute name (`for`, `class`) where the value is cut short; re-index such projects to correct it.
 - Indexing no longer runs out of memory on a file with an extremely long chain of nested calls.
 - A doc comment that begins or ends with an invisible character such as a byte-order mark is now indexed without it.
 - A file that uses a rare character in a name, such as a mathematical letter or an uncommon CJK character, could be indexed with a parse error and lose symbols depending on where the character fell in the file; it now parses correctly.
@@ -64,6 +80,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A Swift file with a NUL character right after `#if`, `#elseif`, `#else` or `#endif` is now read the same way on every platform.
 - In a long-running session, an edited Erlang module could keep the exported flags it had before the edit, and a module with a single function could lose that function and its calls when the file was synced again; an edited Erlang file is now indexed as if it were read for the first time.
 - Indexing no longer stalls on projects that reuse the same class names across many files, such as a compiler's test suite.
+- Text passed in directly that holds half of a surrogate pair is now read the same way by the native engine and the TypeScript engine.
+- Indexing a C, C++ or Objective-C file made of thousands of macro invocations, or of macros alone on their lines, no longer slows down with the square of its size.
+- Indexing a project that ships a large compiled JavaScript bundle, such as a Flutter web build, no longer takes minutes.
 - TypeScript and JavaScript: a value whose name starts with `_`, such as `_ky.create()`, is no longer linked to a static method of the class it is named like, the same as `ky.create()`, and a sync that makes a method `static`, or stops it being one, now gives the same calls as indexing the project again. Thanks @inth3shadows for the report. (#3438)
 
 

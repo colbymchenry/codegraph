@@ -84,6 +84,7 @@ import { JS_BUILT_INS } from './js-builtins';
 import { builtinModules } from 'module';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { nodesNamed } from './nodes-around';
+import { advanceKernelEpoch, advanceKernelGeneration, bindKernelContext, createKernelSession, endKernelSession, markKernelModuleFileSelf, releaseKernelViews, withRouteMode, type KernelSession } from './kernel-route';
 
 const NODE_BUILTINS = new Set(builtinModules);
 
@@ -523,6 +524,8 @@ export class ReferenceResolver {
   /** Invalidate the getSupertypes memo — call when resolved edges may have advanced. */
   private advanceSupertypeGeneration(): void {
     this.supertypeGen++;
+    // The native kernel's supertype answers go with it (kernel-route.ts).
+    advanceKernelGeneration(this.kernelSession);
     // Lazy invalidation via the gen tag; bound the map so a long run over many
     // batches doesn't accrete dead entries.
     if (this.supertypeMemo.size > 50_000) this.supertypeMemo.clear();
@@ -607,6 +610,25 @@ export class ReferenceResolver {
     this.methodMatchCache = new LRUCache(limit);
 
     this.context = this.createContext();
+    // What the native kernel keeps of this resolver's answers (kernel-route.ts):
+    // its own, never another resolver's, and never past an epoch below.
+    this.kernelSession = createKernelSession(this);
+    bindKernelContext(this.context, this.kernelSession);
+    // Its `resolveModuleFile` is `resolveImportPath` on this very context: a
+    // ported caller may run the port in its place (kernel-route.ts).
+    markKernelModuleFileSelf(this.context);
+  }
+
+  /** This resolver's state in the native kernel's route (kernel-route.ts). */
+  private kernelSession: KernelSession | undefined;
+
+  /**
+   * This resolver is done: the native kernel frees what it kept for it now
+   * (kernel-route.ts), instead of when the garbage collector collects it. Its
+   * contexts are still answered afterwards, by callbacks alone.
+   */
+  endKernelSession(): void {
+    endKernelSession(this.kernelSession);
   }
 
   /**
@@ -777,6 +799,8 @@ export class ReferenceResolver {
     this.knownNames = new Set(this.queries.getAllNodeNames());
 
     this.cachesWarmed = true;
+    // fileExists and isAbsentName answer from the sets now: what the native kernel kept goes.
+    advanceKernelEpoch(this.kernelSession);
   }
 
   /**
@@ -801,6 +825,7 @@ export class ReferenceResolver {
     this.knownNames = names;
 
     this.cachesWarmed = true;
+    advanceKernelEpoch(this.kernelSession);
   }
 
   /** What this resolver has read from the whole project, or reads now, for the workers (see ./project-scans). */
@@ -811,6 +836,8 @@ export class ReferenceResolver {
   /** Take another thread's reads of the whole project instead of making them here. */
   adoptProjectScans(scans: ProjectScans): void {
     adoptProjectScans(this.context, scans, this.fileExistsMemo);
+    // The existence memo was filled from another thread's probes.
+    advanceKernelEpoch(this.kernelSession);
   }
 
   /** `queries.getNodeById` through the resolver's own id → node cache. */
@@ -826,6 +853,13 @@ export class ReferenceResolver {
    * Clear internal caches
    */
   clearCaches(): void {
+    // Every answer the native kernel kept for this resolver goes with the caches.
+    advanceKernelEpoch(this.kernelSession);
+    // The views go here (the mockless one and every class-expression-free
+    // one), and the reference's import memos of each with them: the native
+    // kernel's go now too (its memos of this.context go below, with
+    // clearImportResolverMemos).
+    if (this.context) releaseKernelViews(this.context);
     this.mocklessContext = null;
     this.mocklessBase = null;
     this.manualMocks = undefined;
@@ -1719,7 +1753,8 @@ export class ReferenceResolver {
     const mockless = this.mocklessContextFor(ref, base) ?? base;
     const context = this.classExpressionFreeContextFor(ref, mockless) ?? mockless;
     this.lastResolved = { ref, context };
-    return this.resolveOneWith(context, ref);
+    // The native route's switches are read once for the whole reference.
+    return withRouteMode(() => this.resolveOneWith(context, ref));
   }
 
   /** The reference resolveOne read last and the context it read it through, for parkable. */
@@ -3497,12 +3532,14 @@ export class ReferenceResolver {
   ): Promise<number> {
     this.clearCaches();
     const stage = new SynthesisStage(dbPath);
+    let fresh: ReferenceResolver | undefined;
     try {
-      const fresh = new ReferenceResolver(this.projectRoot, stage.queries);
+      fresh = new ReferenceResolver(this.projectRoot, stage.queries);
       const count = await synthesizeCallbackEdges(stage.queries, fresh.context, onProgress, null, backpressure);
       await stage.publish(backpressure);
       return count;
     } finally {
+      fresh?.endKernelSession();
       stage.close();
       this.clearCaches();
     }
@@ -3562,6 +3599,7 @@ export class ReferenceResolver {
     if (treeMoved || !('Cargo.toml' in was)) {
       this.cargoCrates = undefined;
       this.layoutIncludeDirs = undefined;
+      advanceKernelEpoch(this.kernelSession);
       this.readCargoCrates();
     }
     const files = new Set<string>(this.moduleConfigFiles);
@@ -4836,6 +4874,7 @@ export class ReferenceResolver {
         }
         : undefined,
     };
+    if (this.kernelSession) bindKernelContext(this.mocklessContext, this.kernelSession);
     return this.mocklessContext;
   }
 
@@ -4887,6 +4926,7 @@ export class ReferenceResolver {
     let view = this.classExpressionFreeViews.get(base);
     if (!view) {
       view = this.classExpressionFreeView(base);
+      if (this.kernelSession) bindKernelContext(view, this.kernelSession);
       this.classExpressionFreeViews.set(base, view);
       this.classExpressionFreeBases.set(view, base);
     }

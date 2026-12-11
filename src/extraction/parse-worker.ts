@@ -15,6 +15,7 @@ import * as path from 'path';
 import { extractFromSource } from './tree-sitter';
 import { detectLanguage, loadGrammarsForLanguages, resetParser } from './grammars';
 import { tryKernelExtractRaw } from './kernel';
+import { kernelMintsCppMacroMethods } from './kernel';
 import { commonJsRequireRefs } from './commonjs-requires';
 import { frameworks } from './lazy-frameworks';
 import { mayDefineCppMacroMethods } from './languages/cpp-macro-methods';
@@ -90,14 +91,20 @@ parentPort!.on('message', async (msg: { type: string; id?: number; filePath?: st
       // an extract() hook: those merge extra nodes/refs into the DECODED
       // result inside extractFromSource, so such files keep the decoded path.
       // So does a C++ file that may define methods with its own macros: they
-      // are minted after the kernel, in extractFromSource. And so does an
-      // Objective-C++ `.mm` file: extractFromSource reads its C++ with the C++
-      // grammar and the rest with the Objective-C one (objcpp-extractor.ts),
-      // each through the kernel, where the fast path would read it whole. So
+      // are minted after the kernel, in extractFromSource, unless the kernel
+      // mints them itself (contractInfo().cppMacroMethods). An Objective-C++
+      // `.mm` file takes it as a document of kind `objcpp` (kernel/index.ts):
+      // the kernel reads its C++ with the C++ grammar and the rest with the
+      // Objective-C one, as objcpp-extractor.ts does; with a binary that reads
+      // no such document, or one that defers, it is extractFromSource's, which
+      // splits it and reads each part through the kernel. So
       // does a CFScript `.cfs` file: extractFromSource hands it to the CFML
       // extractor (cfml-extractor.ts), which names its component after the
-      // file, and reaches the kernel from there.
+      // file, and reaches the kernel from there. (Its document is named as
+      // kind `cfml` there, where a `.cfc` or `.cfm` file takes this path as
+      // its language's document: kernel/index.ts.)
       let result: ExtractionResult | undefined;
+      const objcpp = language === 'objc' && path.extname(filePath!).toLowerCase() === '.mm';
       const frameworksNeedDecode =
         frameworkNames && frameworkNames.length > 0
           ? frameworks().getApplicableFrameworks(
@@ -107,17 +114,17 @@ parentPort!.on('message', async (msg: { type: string; id?: number; filePath?: st
           : false;
       if (
         !frameworksNeedDecode &&
-        !(language === 'cpp' && mayDefineCppMacroMethods(content!)) &&
-        !(language === 'objc' && path.extname(filePath!).toLowerCase() === '.mm') &&
+        !(language === 'cpp' && !kernelMintsCppMacroMethods(language) && mayDefineCppMacroMethods(content!)) &&
         language !== 'cfscript'
       ) {
-        const raw = tryKernelExtractRaw(filePath!, content!, language);
+        const raw = tryKernelExtractRaw(filePath!, content!, language, objcpp ? 'objcpp' : undefined);
         if (raw) {
           result = {
             nodes: [],
             edges: [],
-            // Read beside the kernel's tables (extractFromSource's own post-step).
-            unresolvedReferences: commonJsRequireRefs(filePath!, content!, language),
+            // Read beside the kernel's tables (extractFromSource's own post-step),
+            // unless the kernel wrote them into its buffers.
+            unresolvedReferences: raw.requiresWritten ? [] : commonJsRequireRefs(filePath!, content!, language),
             errors: raw.errors,
             durationMs: 0,
             kernelBuffers: raw.buffers,

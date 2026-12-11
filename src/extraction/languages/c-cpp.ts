@@ -897,30 +897,63 @@ const CPP_PAREN_KEYWORDS = new Set([
  */
 const CPP_TRAILING_ATTR_CANDIDATE_RE =
   /\)((?:\s*(?:const|volatile|noexcept|override|final|&&|&)(?![\w]))*)\s*(?=[A-Z][A-Z0-9_]{2,}\b)/g;
-const CPP_TRAILING_ATTR_RUN_RE =
-  /(?:[A-Z][A-Z0-9_]{2,}\b(?:\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))?\s*)+/y;
+// One macro of the run, sticky. The run is `(?:…)+` of these, and as nothing
+// follows it, the run is these read one after another, each the one way the
+// run reads it: see cppMacroRunEnd.
+const CPP_TRAILING_ATTR_ITEM_RE =
+  /[A-Z][A-Z0-9_]{2,}\b(?:\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))?\s*/y;
 const CPP_TRAILING_ATTR_FOLLOW_RE = /(?:\{|;|=(?!=)|:(?!:)|->|(?:override|final|const|noexcept)\b)/y;
 export function blankCppTrailingAttributeMacros(source: string): string {
   if (!/\)[\s\w&]*?\b[A-Z][A-Z0-9_]{2,}\b/.test(source)) return source;
   const code = maskCppCode(source);
   const spans: Array<[number, number]> = [];
   const re = new RegExp(CPP_TRAILING_ATTR_CANDIDATE_RE.source, 'g');
-  const run = new RegExp(CPP_TRAILING_ATTR_RUN_RE.source, 'y');
+  const item = new RegExp(CPP_TRAILING_ATTR_ITEM_RE.source, 'y');
   const follow = new RegExp(CPP_TRAILING_ATTR_FOLLOW_RE.source, 'y');
+  const runEnds = new Map<number, number>();
   let m: RegExpExecArray | null;
   while ((m = re.exec(code)) !== null) {
     const macroStart = m.index + m[0].length;
     if (/\n[ \t]*\r?\n/.test(m[0])) continue;
-    run.lastIndex = macroStart;
-    const r = run.exec(code);
-    if (!r) continue;
-    follow.lastIndex = macroStart + r[0].length;
+    const runEnd = cppMacroRunEnd(code, macroStart, item, runEnds);
+    if (runEnd === macroStart) continue;
+    follow.lastIndex = runEnd;
     if (!follow.test(code)) continue;
     if (!closesParameterList(code, m.index)) continue;
-    pushCppRunTokens(spans, r[0], macroStart);
-    re.lastIndex = macroStart + r[0].length;
+    pushCppRunTokens(spans, code.slice(macroStart, runEnd), macroStart);
+    re.lastIndex = runEnd;
   }
   return blankCppSpans(source, spans, code);
+}
+
+/**
+ * Where the run `(?:item)+` read at `start` ends (`start` itself when no
+ * macro starts there), with `item` sticky. Nothing follows the loop, so the
+ * run is `item`'s match at `start`, then at where that ends, and so on until
+ * it fails; each match depends only on where it starts. So a run read from a
+ * macro of an earlier run is the rest of that run and ends where it ends:
+ * `ends` keeps that end for the start of every macro read, and a run that
+ * reaches one stops there. A candidate inside a macro's arguments starts no
+ * macro of the run around it, and reads its own. Without this, a file of
+ * thousands of macro lines read every line after each line's `)` (the square
+ * of the file); with it, each macro is read once a pass.
+ */
+function cppMacroRunEnd(code: string, start: number, item: RegExp, ends: Map<number, number>): number {
+  const read: number[] = [];
+  let at = start;
+  let end = ends.get(at);
+  while (end === undefined) {
+    item.lastIndex = at;
+    if (!item.test(code)) {
+      end = at;
+      break;
+    }
+    read.push(at);
+    at = item.lastIndex;
+    end = ends.get(at);
+  }
+  for (const s of read) ends.set(s, end);
+  return end;
 }
 
 // Type keywords that may stand right before a declared name (`int count_ …`).
@@ -958,14 +991,17 @@ const CPP_KEYWORDS = new Set([
  * C++-only.
  */
 const CPP_DECLARATOR_ATTR_CANDIDATE_RE = /(?<![\w$])[A-Z][A-Z0-9]*_[A-Z0-9_]*\b/g;
-const CPP_DECLARATOR_ATTR_RUN_RE =
-  /(?:[A-Z][A-Z0-9]*_[A-Z0-9_]*\b(?:\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))?\s*)+/y;
+// One macro of a declarator's run of them (`(?:…)+` of these is the run),
+// sticky: see cppMacroRunEnd.
+const CPP_DECLARATOR_ATTR_ITEM_RE =
+  /[A-Z][A-Z0-9]*_[A-Z0-9_]*\b(?:\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))?\s*/y;
 export function blankCppDeclaratorAttributeMacros(source: string): string {
   if (!/[\w\]]\s+[A-Z][A-Z0-9]*_[A-Z0-9_]*\s*[(;=,)]/.test(source)) return source;
   const code = maskCppCode(source);
   const spans: Array<[number, number]> = [];
   const re = new RegExp(CPP_DECLARATOR_ATTR_CANDIDATE_RE.source, 'g');
-  const run = new RegExp(CPP_DECLARATOR_ATTR_RUN_RE.source, 'y');
+  const item = new RegExp(CPP_DECLARATOR_ATTR_ITEM_RE.source, 'y');
+  const runEnds = new Map<number, number>();
   let m: RegExpExecArray | null;
   while ((m = re.exec(code)) !== null) {
     const macroStart = m.index;
@@ -973,12 +1009,11 @@ export function blankCppDeclaratorAttributeMacros(source: string): string {
     let last = macroStart - 1;
     while (last >= 0 && /\s/.test(code[last] as string)) last--;
     if (last === macroStart - 1 || last < 0 || !/[\w\]]/.test(code[last] as string)) continue;
-    run.lastIndex = macroStart;
-    const r = run.exec(code);
-    if (!r || !/^[;,)]|^=(?!=)/.test(code.slice(macroStart + r[0].length, macroStart + r[0].length + 2))) continue;
+    const runEnd = cppMacroRunEnd(code, macroStart, item, runEnds);
+    if (runEnd === macroStart || !/^[;,)]|^=(?!=)/.test(code.slice(runEnd, runEnd + 2))) continue;
     if (code[last] !== ']' && !followsDeclaredName(code, last)) continue;
-    pushCppRunTokens(spans, r[0], macroStart);
-    re.lastIndex = macroStart + r[0].length;
+    pushCppRunTokens(spans, code.slice(macroStart, runEnd), macroStart);
+    re.lastIndex = runEnd;
   }
   return blankCppSpans(source, spans, code);
 }
@@ -1050,27 +1085,90 @@ function closesParameterList(code: string, close: number): boolean {
 const CPP_TYPE_ARGS = '<(?:[^<>;{}]|<(?:[^<>;{}]|<[^<>;{}]*>)*>)*>';
 const CPP_TYPE_NAME = `(?:::\\s*)?(?!(?:const|volatile|operator|return)\\b)[A-Za-z_]\\w*(?:\\s*${CPP_TYPE_ARGS})?(?:\\s*::\\s*[A-Za-z_]\\w*(?:\\s*${CPP_TYPE_ARGS})?)*`;
 const CPP_DECLARED_NAME = '(?:(?:::\\s*)?~?[A-Za-z_]\\w*(?:\\s*::\\s*~?[A-Za-z_]\\w*)*\\s*[(;=[{]|operator\\b)';
-const CPP_LEADING_ATTR_RE = new RegExp(
-  '(^[ \\t]*|\\]\\][ \\t]*)((?:[A-Z][A-Z0-9]*_[A-Z0-9_]*\\s+)+)(?=' +
-    '(?:static|inline|virtual|explicit|constexpr|consteval|constinit|friend|extern|thread_local|mutable|' +
-    'typedef|using|template|typename|class|struct|union|enum|void|bool|char|char8_t|char16_t|char32_t|' +
-    'wchar_t|short|int|long|float|double|signed|unsigned|auto|decltype|return)\\b|\\[\\[|' +
-    // An out-of-line constructor or destructor: `Any::Impl_::Impl_(`, `Any::~Any(`.
-    '(?:[A-Za-z_]\\w*\\s*::\\s*)*([A-Za-z_]\\w*)\\s*::\\s*~?\\3\\s*\\(|' +
-    `(?:(?:const|volatile)\\s+)*${CPP_TYPE_NAME}(?:\\s*(?:const|volatile)\\b)?(?:\\s*[*&]+\\s*|\\s+)(?:(?:const|volatile)\\s+)?${CPP_DECLARED_NAME})`,
-  'gm'
-);
+/**
+ * What must follow the macros (the lookahead), its constructor's name the
+ * group numbered `nameGroup`.
+ */
+const cppLeadingAttrFollow = (nameGroup: number): string =>
+  '(?:static|inline|virtual|explicit|constexpr|consteval|constinit|friend|extern|thread_local|mutable|' +
+  'typedef|using|template|typename|class|struct|union|enum|void|bool|char|char8_t|char16_t|char32_t|' +
+  'wchar_t|short|int|long|float|double|signed|unsigned|auto|decltype|return)\\b|\\[\\[|' +
+  // An out-of-line constructor or destructor: `Any::Impl_::Impl_(`, `Any::~Any(`.
+  `(?:[A-Za-z_]\\w*\\s*::\\s*)*([A-Za-z_]\\w*)\\s*::\\s*~?\\${nameGroup}\\s*\\(|` +
+  `(?:(?:const|volatile)\\s+)*${CPP_TYPE_NAME}(?:\\s*(?:const|volatile)\\b)?(?:\\s*[*&]+\\s*|\\s+)(?:(?:const|volatile)\\s+)?${CPP_DECLARED_NAME}`;
+/**
+ * The pattern, CPP_LEADING_ATTR_RE, is `(^[ \t]*|\]\][ \t]*)((?:ITEM)+)(?=FOLLOW)`
+ * under `gm`, with ITEM a macro and the spaces after it, and FOLLOW
+ * cppLeadingAttrFollow(3). It is read in three pieces (see
+ * cppLeadingRunEnd): where a match may start (a line start or `]]`, its
+ * blanks, and a macro), each macro of the run, and the lookahead.
+ */
+const CPP_LEADING_ATTR_START_RE = /(^[ \t]*|\]\][ \t]*)(?=[A-Z][A-Z0-9]*_[A-Z0-9_]*\s)/gm;
+const CPP_LEADING_ATTR_ITEM_RE = /[A-Z][A-Z0-9]*_[A-Z0-9_]*\s+/y;
+const CPP_LEADING_ATTR_FOLLOW_RE = new RegExp(`(?=${cppLeadingAttrFollow(1)})`, 'y');
 export function blankCppLeadingAttributeMacros(source: string): string {
   if (!/(?:^|\]\])[ \t]*[A-Z][A-Z0-9]*_[A-Z0-9_]*\s/m.test(source)) return source;
   const code = maskCppCode(source);
   const spans: Array<[number, number]> = [];
-  const re = new RegExp(CPP_LEADING_ATTR_RE.source, 'gm');
+  const re = new RegExp(CPP_LEADING_ATTR_START_RE.source, 'gm');
+  const item = new RegExp(CPP_LEADING_ATTR_ITEM_RE.source, 'y');
+  const follow = new RegExp(CPP_LEADING_ATTR_FOLLOW_RE.source, 'y');
+  const farthest = new Map<number, number>();
   let m: RegExpExecArray | null;
   while ((m = re.exec(code)) !== null) {
     const start = m.index + (m[1] as string).length;
-    pushCppRunTokens(spans, m[2] as string, start);
+    const end = cppLeadingRunEnd(code, start, item, follow, farthest);
+    if (end < 0) {
+      re.lastIndex = m.index + 1;
+      continue;
+    }
+    pushCppRunTokens(spans, code.slice(start, end), start);
+    re.lastIndex = end;
   }
   return blankCppSpans(source, spans, code);
+}
+
+/**
+ * Where CPP_LEADING_ATTR_RE's run that starts with the macro at `start` ends,
+ * or -1 for no match. The run is greedy, and when the lookahead fails after
+ * it the engine gives back macros from the end one at a time (a shorter
+ * macro or fewer of its spaces leaves a name unit or a space where the
+ * lookahead needs neither), so the match ends after the macro farthest along
+ * the run after which the lookahead holds. Each macro depends only on where
+ * it starts, so the run from a later macro of an earlier run is the rest of
+ * it: `farthest` keeps, for the start of every macro read, the farthest place
+ * at or after it in its run where the lookahead holds (-1 for none), and a
+ * run that reaches one stops there. Without it, a file of macros alone on
+ * their lines read every line after each line (the square of the file), and
+ * tried the lookahead at each.
+ */
+function cppLeadingRunEnd(code: string, start: number, item: RegExp, follow: RegExp, farthest: Map<number, number>): number {
+  const holds = (at: number): boolean => {
+    follow.lastIndex = at;
+    return follow.test(code);
+  };
+  item.lastIndex = start;
+  if (!item.test(code)) return -1;
+  const read: number[] = [];
+  let at = item.lastIndex;
+  let found = farthest.get(at);
+  while (found === undefined) {
+    item.lastIndex = at;
+    if (!item.test(code)) {
+      // The run's end, after its last macro.
+      found = holds(at) ? at : -1;
+      break;
+    }
+    read.push(at);
+    at = item.lastIndex;
+    found = farthest.get(at);
+  }
+  for (let k = read.length - 1; k >= 0; k--) {
+    const s = read[k] as number;
+    if (found < 0 && holds(s)) found = s;
+    farthest.set(s, found);
+  }
+  return found;
 }
 
 /**
@@ -1473,25 +1571,35 @@ export function blankLoneMacroLines(source: string, rules: LoneMacroRules = C_LO
   const lines = source.split('\n');
   const content = (l: string): string => l.replace(/\r$/, '').trim();
   let changed = false;
+  // The nearest line above whose content is not blank, as the lines are now
+  // (a macro blanked above is blank): kept as the loop goes rather than
+  // looked for, which walked back over every macro blanked before it. And
+  // what the code of that line ends in, read once for it.
+  let prev = -1;
+  let codeOf = -1;
+  let prevCode = '';
+  const firstCode = new Map<number, string | null>();
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] as string;
+    if (i > 0 && content(lines[i - 1] as string) !== '') prev = i - 1;
     const m = LONE_MACRO_LINE_RE.exec(line);
     if (!m) continue;
     // Underscore requirement rides the macro convention (FMT_BEGIN_NAMESPACE,
     // Q_OBJECT); a solid all-caps word (`NDEBUG`-style) alone is too risky.
     if (!(m[1] as string).includes('_')) continue;
-    let prev = i - 1;
-    while (prev >= 0 && content(lines[prev] as string) === '') prev--;
     // Judged on the line's code: a comment — `/// @sa https://…/meta/`, a
     // block comment's `*/` — ends in whatever it likes but continues nothing,
     // while `CURLE_TOO_LARGE, /* 100 */` continues with its comma. A template
     // head (`template<typename T, typename... Args>`) before a declaration
     // continues nothing either.
-    const prevText = prev >= 0 ? content(lines[prev] as string) : '';
-    const prevCode = /^(?:\/\/|\/\*|\*)/.test(prevText) ? '' : prevText.replace(/\/\*.*?\*\/|\/\/.*$/g, '').trim();
+    if (codeOf !== prev) {
+      const prevText = prev >= 0 ? content(lines[prev] as string) : '';
+      prevCode = /^(?:\/\/|\/\*|\*)/.test(prevText) ? '' : withoutLineComments(prevText).trim();
+      codeOf = prev;
+    }
     const directiveEnds = prevCode.startsWith('#') && !prevCode.endsWith('\\');
     if (prevCode !== '' && !directiveEnds && !/^template\s*</.test(prevCode) && LONE_MACRO_CONTINUATION_END_RE.test(prevCode)) continue;
-    const first = firstCodeCharAfter(lines, i + 1);
+    const first = firstCodeCharAfter(lines, i + 1, firstCode);
     if (first !== undefined && !rules.nextCode.test(first)) continue;
     if (rules.keepsSoleStatement && prevCode.endsWith('{') && first === '}') continue;
     const start = line.indexOf(m[1] as string);
@@ -1503,10 +1611,23 @@ export function blankLoneMacroLines(source: string, rules: LoneMacroRules = C_LO
 }
 
 /** The first character of code at or after line `from`, past blank lines and
- * comments; undefined at the end of the file. */
-function firstCodeCharAfter(lines: readonly string[], from: number): string | undefined {
+ * comments; undefined at the end of the file. A line read with or without a
+ * block comment open at its start always gives the same answer, so `known`
+ * keeps it by the line and that state, and a search that reaches a line read
+ * before stops there: lines of lone macros, each followed by a line that opens
+ * a comment closed only far below, read to that close from every macro. */
+function firstCodeCharAfter(lines: readonly string[], from: number, known: Map<number, string | null>): string | undefined {
   let inBlock = false;
+  const read: number[] = [];
+  let found: string | null = null;
   for (let k = from; k < lines.length; k++) {
+    const key = 2 * k + (inBlock ? 1 : 0);
+    const answer = known.get(key);
+    if (answer !== undefined) {
+      found = answer;
+      break;
+    }
+    read.push(key);
     let text = (lines[k] as string).trim();
     for (;;) {
       if (inBlock) {
@@ -1519,9 +1640,58 @@ function firstCodeCharAfter(lines: readonly string[], from: number): string | un
       else if (text.startsWith('/*')) { inBlock = true; text = text.slice(2); continue; }
       break;
     }
-    if (text !== '') return text[0];
+    if (text !== '') {
+      found = text[0] as string;
+      break;
+    }
   }
-  return undefined;
+  for (const key of read) known.set(key, found);
+  return found ?? undefined;
+}
+
+/**
+ * `text.replace(/\/\*.*?\*\/|\/\/.*$/g, '')`, read once from the left: a
+ * comment's opening goes with the first close after it when no line
+ * terminator stands between (`.` reads none), and a `//` with the rest when
+ * no line terminator follows it (`$` is the text's end). Where the next close
+ * and the next line terminator stand is kept and looked for again only once
+ * passed: the pattern read the text to its end for every opening with no
+ * close after it, and for every `//` before a lone `\r`.
+ */
+function withoutLineComments(text: string): string {
+  let close = -2;
+  let terminator = -2;
+  const closeFrom = (x: number): number => {
+    if (close === -2 || (close !== -1 && close < x)) close = text.indexOf('*/', x);
+    return close;
+  };
+  const terminatorFrom = (x: number): number => {
+    if (terminator === -2 || (terminator !== -1 && terminator < x)) {
+      const re = /[\n\r\u2028\u2029]/g;
+      re.lastIndex = x;
+      terminator = re.exec(text)?.index ?? -1;
+    }
+    return terminator;
+  };
+  let out = '';
+  let kept = 0;
+  for (let p = 0; p + 1 < text.length; ) {
+    if (text[p] === '/' && text[p + 1] === '*') {
+      const c = closeFrom(p + 2);
+      const t = terminatorFrom(p + 2);
+      if (c >= 0 && (t < 0 || t > c)) {
+        out += text.slice(kept, p);
+        p = kept = c + 2;
+        continue;
+      }
+    } else if (text[p] === '/' && text[p + 1] === '/' && terminatorFrom(p + 2) < 0) {
+      out += text.slice(kept, p);
+      kept = text.length;
+      break;
+    }
+    p++;
+  }
+  return out + text.slice(kept);
 }
 
 /**

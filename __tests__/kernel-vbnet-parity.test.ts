@@ -19,7 +19,7 @@
  *    enums walked in dispatch mode, return types, docstrings.
  *  - TortureTopLevel.vb — top-level statements (variables with no
  *    initializer walk, calls to the file node), class-level statements and a
- *    file with no final newline (the preParse the route point hoists).
+ *    file with no final newline (the preParse the kernel applies itself).
  *
  * CRLF and no-final-newline variants are derived in memory so no checkout
  * can normalize them away. The full-repo sweep lives in
@@ -118,7 +118,7 @@ describe.skipIf(!kernelBuilt)('kernel VB.NET extraction parity', () => {
     });
 
     // The grammar has no end-of-file token: preParse appends the newline,
-    // at the route point for the kernel and in the extractor for wasm.
+    // in the kernel for the kernel and in the extractor for wasm.
     it(`${file} without a final newline (LF and CRLF)`, () => {
       const lf = withoutFinalNewline(read());
       const viaWasm = assertParity(`fixtures/${file} (no-eol)`, lf, minNodes);

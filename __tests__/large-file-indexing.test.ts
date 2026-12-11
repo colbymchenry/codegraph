@@ -27,6 +27,7 @@ import * as os from 'os';
 import * as path from 'path';
 import CodeGraph from '../src/index';
 import { LONGEST_NAME_RUN, MAX_SOURCE_FILE_SIZE_BYTES, withoutLongRuns } from '../src/file-limits';
+import { cExtractor, cppExtractor } from '../src/extraction/languages/c-cpp';
 import type { Node } from '../src/types';
 
 vi.setConfig({ testTimeout: 240_000, hookTimeout: 60_000 });
@@ -152,6 +153,50 @@ describe('a large file indexes in the time its size asks for', () => {
     expect(inFile('src/big.cpp', 'function')).toHaveLength(count);
     // The class's first specifier decides for all of its members, as it did.
     expect(['unmarked', 'hidden', 'open'].map((n) => named('src/big.cpp', n).visibility)).toEqual(['private', 'private', 'private']);
+  });
+
+  it('a C++ file of macro invocations, one a line: the method each defines, and the attribute macros among and after them', async () => {
+    // Each line's `)` starts a run of the macro lines after it, which C++'s pre-parse rewrite
+    // read to the end of the file from every line: two and a half minutes at this size, four
+    // and a half without the kernel. A macro inside one's arguments still starts a run of its own.
+    const head = '#define ACCESSOR(CLASS, FIELD, TYPE) \\\n  inline TYPE CLASS::FIELD() const { return FIELD##_; }\nint helper() { return 1; }\nnamespace a {\n';
+    const tail = '}\nvoid a::Klass0::tail() const LOCKS_EXCLUDED(mu_) { helper(); }\n';
+    const { text, count } = fill(3.9 * MB, (i) => (i % 5000 === 7 ? `ENTRY(void g${i}() GUARD_${i};)\n` : `ACCESSOR(Klass${i % 100}, field${i}, int)\n`), head, tail);
+    const guards = text.match(/GUARD_\d+/g)!.length;
+    expect(guards).toBeGreaterThan(20);
+    expect(await index({ 'src/big.cpp': text })).toBeLessThan(ALLOWED_MS);
+    expect(inFile('src/big.cpp', 'method').filter((n) => /^field\d+$/.test(n.name))).toHaveLength(count - guards);
+    expect(callersOf(named('src/big.cpp', 'helper'))).toEqual(['tail']);
+
+    const started = Date.now();
+    const rewritten = cppExtractor.preParse!(text, 'src/big.cpp');
+    expect(Date.now() - started).toBeLessThan(ALLOWED_MS);
+    expect(rewritten).toHaveLength(text.length);
+    expect(rewritten.match(/GUARD_\d+|LOCKS_EXCLUDED/g)).toBeNull();
+  });
+
+  it('C and C++ files of macros alone on their lines: each blanked, and the declaration among them kept', async () => {
+    // From each line, C++'s rewrite read every line after it, the run of macros that might
+    // open a declaration, and the lone-macro rewrite of both looked back over every macro it
+    // had blanked: ten seconds at a tenth of a megabyte in the kernel, minutes at a megabyte.
+    const unit = (i: number) => (i % 15000 === 7 ? `FOO_X${i} v${i};\n` : i % 3 === 0 ? `PLAIN_${i}\r\n` : `PLAIN_${i}\n`);
+    // Nothing declared after the last of them: a run that ends there opens no declaration.
+    const cpp = fill(3.9 * MB, unit, 'int helper() { return 1; }\nint run() { return helper(); }\n');
+    const c = fill(1.2 * MB, unit, 'int helper(void) { return 1; }\nint run(void) { return helper(); }\n');
+    const declared = (text: string) => text.match(/FOO_X\d+/g)!.length;
+    expect(declared(cpp.text)).toBeGreaterThan(20);
+    expect(await index({ 'src/big.cpp': cpp.text, 'src/big.c': c.text })).toBeLessThan(ALLOWED_MS);
+    // C++ reads each `FOO_X… v…;` as the variable it declares.
+    expect(inFile('src/big.cpp', 'variable').filter((n) => /^v\d+$/.test(n.name))).toHaveLength(declared(cpp.text));
+    for (const file of ['src/big.cpp', 'src/big.c']) expect(callersOf(named(file, 'helper')), file).toEqual(['run']);
+    for (const [extractor, file, text] of [[cppExtractor, 'src/big.cpp', cpp.text], [cExtractor, 'src/big.c', c.text]] as const) {
+      const started = Date.now();
+      const rewritten = extractor.preParse!(text, file);
+      expect(Date.now() - started, file).toBeLessThan(ALLOWED_MS);
+      expect(rewritten, file).toHaveLength(text.length);
+      expect(rewritten.match(/PLAIN_/g), file).toBeNull();
+      expect(rewritten.match(/FOO_X\d+/g)!.length, file).toBe(declared(text));
+    }
   });
 
   it('a TypeScript function of many calls: a name is the local\'s once the function has declared it, the module\'s before', async () => {

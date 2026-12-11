@@ -1,0 +1,26 @@
+/*
+ * ------------------------------------------------------------
+ * IMPORTANT: The contents of this file are auto-generated.
+ * ------------------------------------------------------------
+ */
+{
+  "sections": {
+    "main": {
+      "type": "main-product",
+      "blocks": {
+        "title": { "type": "title", "settings": {} }
+      },
+      "block_order": ["title"],
+    },
+    "related": { "type": "related-products", "settings": { "heading": "You may also like" } },
+    "again": { "type": "main-product" },
+    "escaped": { "type": "escaped\/name" },
+    "astral": { "type": "𝒳-section" },
+    "no-type": { "settings": {} },
+    "number-type": { "type": 7 },
+    "first-wins": { "type": "first", "type": "second" },
+    // a line comment
+    "trailing": { "type": "last", },
+  },
+  "order": ["main", "related", "again", "escaped", "astral", "no-type", "number-type", "first-wins", "trailing"],
+}

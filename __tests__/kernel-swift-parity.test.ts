@@ -116,7 +116,8 @@ describe.skipIf(!kernelBuilt)('kernel Swift extraction parity', () => {
   });
 
   // A composition's `&` line in a type body errored and swallowed the type;
-  // the Swift preParse moves the `&` up a line, hoisted so both arms parse the
+  // the Swift preParse moves the `&` up a line (applied in the kernel, as the
+  // reference applies it, kernel-preparse-parity.test.ts) so both arms parse the
   // same bytes — and the file no longer defers.
   it('a composition typealias in a type body parses on both arms, LF and CRLF', () => {
     const source = [

@@ -1,0 +1,55 @@
+{%- comment -%}
+  A section that uses every tag the Liquid extractor reads.
+  {% render 'not-a-snippet' %} {% assign hidden = 1 %}
+{%- endcomment -%}
+<div class="hero">
+  {% render 'card', product: product %}{% render 'card' %}
+  {%- include "price" with product -%}
+  {% render 'mixed" %}{% render "spaced name" %}
+  {%render'no-space'%}
+  {% render
+     'split-line' %}
+  {% section 'header' %}{% sections 'footer-group' %}
+  {% sectionx 'no' %}{% sections'no' %}
+  {%- # an inline comment render 'no' -%}
+  {% raw %}{% render 'raw-example' %}{% assign raw_var = 2 %}{% endraw %}
+  {% assign title-text = section.settings.title | escape %}
+  {% assign a.b = 3 %}{% assign spaced  =  4 %}{% assign t-= 5 %}
+  {% capture body %}<p>{{ title-text }}</p>{% endcapture %}
+  {% capture 'quoted' %}x{% endcapture %}{% capture "dq"-%}y{% endcapture %}
+  {% capture trimmed-%}z{% endcapture %}{% capture a-b-%}z{% endcapture %}
+  {% capture x.y %}no{% endcapture %}{% capture 'open %}no{% endcapture %}
+  {% assign shared = 1 %}{% capture shared %}{% endcapture %}
+  𝒳𝒳 {% render 'after-astral' %} é {% assign after_accent = 1 %}
+</div>
+{% liquid
+  assign heading = section.settings.heading
+  render 'line-card', title: heading
+	include "tabbed"
+  section 'in-liquid'
+  sections 'group-in-liquid'
+  comment
+    render 'suppressed'
+    assign suppressed_var = 1
+  endcomment
+  raw
+    render 'raw-suppressed'
+  endraw
+  capture line_capture
+    echo heading
+  endcapture
+  capture 'quoted_line'
+  # render 'inline-hash-comment'
+  echo 'render "not-at-start"'
+  renderx 'no'
+%}
+{% liquid render 'one-line' %}
+{% schema %}
+{
+  "name": {"fr": "Héros", "en": "Hero"},
+  "settings": [{"type": "text", "id": "heading", "default": "{% render 'in-schema' %}"}]
+}
+{% endschema %}
+{%- comment -%}{% schema %}{"name": "Commented"}{% endschema %}{%- endcomment -%}
+{% schema %}{"name": "Second"}{%- endschema -%}
+{% schema %}not json{% endschema %}

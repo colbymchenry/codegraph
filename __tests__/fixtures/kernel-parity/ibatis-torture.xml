@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE sqlMap PUBLIC "-//ibatis.apache.org//DTD SQL Map 2.0//EN" "http://ibatis.apache.org/dtd/sql-map-2.dtd">
+<!-- An iBatis 2 sqlMap with no namespace: each id carries its qualifier. -->
+<sqlMap>
+
+  <typeAlias alias="account" type="com.example.domain.Account"/>
+
+  <resultMap id="accountResult" class="account">
+    <result property="id" column="ACC_ID"/>
+  </resultMap>
+
+  <sql id="Account.columns">ACC_ID, ACC_FIRST_NAME, ACC_LAST_NAME, ACC_EMAIL</sql>
+  <sql id="whereId">WHERE ACC_ID = #id#</sql>
+
+  <select id="Account.getById" parameterClass="int" resultClass="account">
+    SELECT <include refid="Account.columns"/> FROM ACCOUNT <include refid="whereId"/>
+  </select>
+
+  <select id="Account.findAll" resultMap="accountResult">
+    SELECT * FROM ACCOUNT
+    <dynamic prepend="WHERE">
+      <isNotNull prepend="AND" property="firstName">ACC_FIRST_NAME = #firstName#</isNotNull>
+      <isNotEmpty prepend="AND" property="email">ACC_EMAIL LIKE #email#</isNotEmpty>
+    </dynamic>
+  </select>
+
+  <insert id="Account.insert" parameterClass="account">
+    INSERT INTO ACCOUNT (ACC_ID, ACC_FIRST_NAME) VALUES (#id#, #firstName#)
+    <selectKey resultClass="int" keyProperty="id">SELECT LAST_INSERT_ID()</selectKey>
+  </insert>
+
+  <update id="Account.update" parameterClass="account">UPDATE ACCOUNT SET ACC_EMAIL = #email# WHERE ACC_ID = #id#</update>
+
+  <delete id="deleteAll">DELETE FROM ACCOUNT</delete>
+
+  <statement id="Account.createTable">
+    CREATE TABLE ACCOUNT (ACC_ID INT, ACC_FIRST_NAME VARCHAR(40))
+  </statement >
+
+  <procedure id="Pkg.Sub.callIt" parameterMap="callParams">{ call do_it(?, ?) }</procedure>
+
+  <!-- <statement id="Account.dropTable">DROP TABLE ACCOUNT</statement> -->
+
+  <statement id='Account.quoted' resultClass='int'>SELECT COUNT(*) FROM ACCOUNT</statement>
+
+</sqlMap>
