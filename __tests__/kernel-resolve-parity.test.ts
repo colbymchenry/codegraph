@@ -53,6 +53,7 @@ import { isJsSuperCallSite, isJsSuperCallSiteReference, matchJsSuperCall, matchJ
 import { isCppConstructorRef, isCppConstructorRefReference, matchCppConstructor, matchCppConstructorReference } from '../src/resolution/cpp-constructor';
 import { matchShopifyThemeFile, matchShopifyThemeFileReference } from '../src/resolution/shopify-themes';
 import { resolveViaImport, resolveViaImportReference } from '../src/resolution/import-resolver';
+import { resolveSwiftTypePathCall, resolveSwiftTypePathCallReference } from '../src/resolution/swift-type-visibility';
 import { blankStringContents, REGEX_START_BEFORE, stripCommentsForRegex } from '../src/resolution/strip-comments';
 import { shopifyThemeRoot } from '../src/extraction/grammars';
 import type { ResolutionContext, UnresolvedRef } from '../src/resolution/types';
@@ -73,6 +74,7 @@ const ROUTED: Record<string, Fn> = {
   matchCppConstructor,
   matchShopifyThemeFile,
   resolveViaImport,
+  resolveSwiftTypePathCall,
 };
 const REFERENCE: Record<string, Fn> = {
   isJsSuperCallSite: isJsSuperCallSiteReference,
@@ -81,6 +83,7 @@ const REFERENCE: Record<string, Fn> = {
   matchCppConstructor: matchCppConstructorReference,
   matchShopifyThemeFile: matchShopifyThemeFileReference,
   resolveViaImport: resolveViaImportReference,
+  resolveSwiftTypePathCall: resolveSwiftTypePathCallReference,
 };
 
 interface Case { fn: string; title: string; ref: UnresolvedRef; context: Record<string, unknown>; expected: unknown }
@@ -124,7 +127,9 @@ describe.skipIf(!kernelBuilt)('resolution in the native kernel', () => {
 
   it('the binary lists the functions it answers, and numbers the context members as the route does', () => {
     const info = getKernel()!.contractInfo();
-    expect(info.resolve).toEqual(['isCppConstructorRef', 'matchCppConstructor', 'matchShopifyThemeFile', 'isJsSuperCallSite', 'matchJsSuperCall', 'resolveImportPath', 'resolveViaImport']);
+    expect(info.resolve).toEqual(['isCppConstructorRef', 'matchCppConstructor', 'matchShopifyThemeFile', 'isJsSuperCallSite', 'matchJsSuperCall', 'resolveImportPath', 'resolveViaImport',
+      // The seam gates (the gate form, held by kernel-resolve-seam-gates.test.ts) and a call through a Swift type path.
+      'gateTypeParameter', 'preferPythonImplementation', 'gateSwiftTypeTarget', 'resolveSwiftTypePathCall']);
     expect(info.resolveMembers).toEqual([...RESOLVE_MEMBERS]);
     expect(RESOLVE_MEMBERS.length).toBe(42);
     expect(info.resolveHelpers).toEqual([

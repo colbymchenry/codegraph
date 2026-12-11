@@ -90,6 +90,8 @@ pub struct DataContext {
     index: std::cell::OnceCell<NodeIndex>,
     /// The import resolver's memos of this context object.
     pub import_memo: std::cell::RefCell<Option<Rc<super::import_path::ImportMemos>>>,
+    /// The seam gates' memos (RES-9), as one context object keeps them.
+    pub seam: Rc<super::seam_gates::SeamMemos>,
     /// The effects ports returned, in order.
     pub effects: std::cell::RefCell<Vec<(Member, String)>>,
     /// With `"trace": true`, every member the port asks, `name(args…)`, in order
@@ -640,6 +642,9 @@ impl Context for DataContext {
     }
     fn import_memos(&self) -> Option<Rc<super::import_path::ImportMemos>> {
         Some(self.import_memo.borrow_mut().get_or_insert_with(Default::default).clone())
+    }
+    fn seam_memos(&self) -> Option<Rc<super::seam_gates::SeamMemos>> {
+        Some(self.seam.clone())
     }
     fn push_effect(&self, member: Member, arg: &str) {
         self.effects.borrow_mut().push((member, arg.to_string()));

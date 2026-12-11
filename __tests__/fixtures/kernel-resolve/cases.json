@@ -9515,6 +9515,3124 @@
    }
   },
   {
+   "fn": "resolveSwiftTypePathCall",
+   "title": "a static method on a path of nested types (@Reducer)",
+   "ref": {
+    "fromNodeId": "",
+    "referenceName": "API.PackageController.GetRoute.query",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "S/Use.swift",
+    "language": "swift"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "enum:api",
+      "kind": "enum",
+      "name": "API",
+      "qualifiedName": "API",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 8,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:pc",
+      "kind": "enum",
+      "name": "PackageController",
+      "qualifiedName": "API::PackageController",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 7,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:gr",
+      "kind": "enum",
+      "name": "GetRoute",
+      "qualifiedName": "API::PackageController::GetRoute",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 6,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:query",
+      "kind": "method",
+      "name": "query",
+      "qualifiedName": "API::PackageController::GetRoute::query",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 4,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:model",
+      "kind": "struct",
+      "name": "Model",
+      "qualifiedName": "API::PackageController::GetRoute::Model",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 5,
+      "endLine": 5,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "class:gr.ext",
+      "kind": "class",
+      "name": "GetRoute",
+      "qualifiedName": "GetRoute",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:helper",
+      "kind": "method",
+      "name": "helper",
+      "qualifiedName": "GetRoute::helper",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:path",
+      "kind": "enum",
+      "name": "Path",
+      "qualifiedName": "Path",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "member:detail",
+      "kind": "enum_member",
+      "name": "detail",
+      "qualifiedName": "Path::detail",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:status",
+      "kind": "struct",
+      "name": "HTTPStatus",
+      "qualifiedName": "HTTPStatus",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "property:ok",
+      "kind": "property",
+      "name": "ok",
+      "qualifiedName": "HTTPStatus::ok",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "S/API.swift": "enum API {\n  enum PackageController {\n    enum GetRoute {\n      static func query() {}\n      struct Model {}\n    }\n  }\n}\n",
+     "S/Ext.swift": "extension API.PackageController.GetRoute {\n  static func helper() {}\n}\n",
+     "S/Feature.swift": "@Reducer\nenum Path {\n  case detail(D)\n}\n",
+     "S/Status.swift": "struct HTTPStatus {\n  static let ok = 1\n}\n"
+    }
+   },
+   "expected": {
+    "outcome": "result",
+    "result": {
+     "targetNodeId": "method:query",
+     "confidence": 0.9,
+     "resolvedBy": "qualified-name"
+    }
+   }
+  },
+  {
+   "fn": "resolveSwiftTypePathCall",
+   "title": "a nested type constructed (@Reducer)",
+   "ref": {
+    "fromNodeId": "",
+    "referenceName": "API.PackageController.GetRoute.Model",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "S/Use.swift",
+    "language": "swift"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "enum:api",
+      "kind": "enum",
+      "name": "API",
+      "qualifiedName": "API",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 8,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:pc",
+      "kind": "enum",
+      "name": "PackageController",
+      "qualifiedName": "API::PackageController",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 7,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:gr",
+      "kind": "enum",
+      "name": "GetRoute",
+      "qualifiedName": "API::PackageController::GetRoute",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 6,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:query",
+      "kind": "method",
+      "name": "query",
+      "qualifiedName": "API::PackageController::GetRoute::query",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 4,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:model",
+      "kind": "struct",
+      "name": "Model",
+      "qualifiedName": "API::PackageController::GetRoute::Model",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 5,
+      "endLine": 5,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "class:gr.ext",
+      "kind": "class",
+      "name": "GetRoute",
+      "qualifiedName": "GetRoute",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:helper",
+      "kind": "method",
+      "name": "helper",
+      "qualifiedName": "GetRoute::helper",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:path",
+      "kind": "enum",
+      "name": "Path",
+      "qualifiedName": "Path",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "member:detail",
+      "kind": "enum_member",
+      "name": "detail",
+      "qualifiedName": "Path::detail",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:status",
+      "kind": "struct",
+      "name": "HTTPStatus",
+      "qualifiedName": "HTTPStatus",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "property:ok",
+      "kind": "property",
+      "name": "ok",
+      "qualifiedName": "HTTPStatus::ok",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "S/API.swift": "enum API {\n  enum PackageController {\n    enum GetRoute {\n      static func query() {}\n      struct Model {}\n    }\n  }\n}\n",
+     "S/Ext.swift": "extension API.PackageController.GetRoute {\n  static func helper() {}\n}\n",
+     "S/Feature.swift": "@Reducer\nenum Path {\n  case detail(D)\n}\n",
+     "S/Status.swift": "struct HTTPStatus {\n  static let ok = 1\n}\n"
+    }
+   },
+   "expected": {
+    "outcome": "result",
+    "result": {
+     "targetNodeId": "struct:model",
+     "confidence": 0.9,
+     "resolvedBy": "qualified-name"
+    }
+   }
+  },
+  {
+   "fn": "resolveSwiftTypePathCall",
+   "title": "a path shortened by its namespace (@Reducer)",
+   "ref": {
+    "fromNodeId": "",
+    "referenceName": "PackageController.GetRoute.query",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "S/Use.swift",
+    "language": "swift"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "enum:api",
+      "kind": "enum",
+      "name": "API",
+      "qualifiedName": "API",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 8,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:pc",
+      "kind": "enum",
+      "name": "PackageController",
+      "qualifiedName": "API::PackageController",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 7,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:gr",
+      "kind": "enum",
+      "name": "GetRoute",
+      "qualifiedName": "API::PackageController::GetRoute",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 6,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:query",
+      "kind": "method",
+      "name": "query",
+      "qualifiedName": "API::PackageController::GetRoute::query",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 4,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:model",
+      "kind": "struct",
+      "name": "Model",
+      "qualifiedName": "API::PackageController::GetRoute::Model",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 5,
+      "endLine": 5,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "class:gr.ext",
+      "kind": "class",
+      "name": "GetRoute",
+      "qualifiedName": "GetRoute",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:helper",
+      "kind": "method",
+      "name": "helper",
+      "qualifiedName": "GetRoute::helper",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:path",
+      "kind": "enum",
+      "name": "Path",
+      "qualifiedName": "Path",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "member:detail",
+      "kind": "enum_member",
+      "name": "detail",
+      "qualifiedName": "Path::detail",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:status",
+      "kind": "struct",
+      "name": "HTTPStatus",
+      "qualifiedName": "HTTPStatus",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "property:ok",
+      "kind": "property",
+      "name": "ok",
+      "qualifiedName": "HTTPStatus::ok",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "S/API.swift": "enum API {\n  enum PackageController {\n    enum GetRoute {\n      static func query() {}\n      struct Model {}\n    }\n  }\n}\n",
+     "S/Ext.swift": "extension API.PackageController.GetRoute {\n  static func helper() {}\n}\n",
+     "S/Feature.swift": "@Reducer\nenum Path {\n  case detail(D)\n}\n",
+     "S/Status.swift": "struct HTTPStatus {\n  static let ok = 1\n}\n"
+    }
+   },
+   "expected": {
+    "outcome": "result",
+    "result": {
+     "targetNodeId": "method:query",
+     "confidence": 0.9,
+     "resolvedBy": "qualified-name"
+    }
+   }
+  },
+  {
+   "fn": "resolveSwiftTypePathCall",
+   "title": "a member of an extension of the path (@Reducer)",
+   "ref": {
+    "fromNodeId": "",
+    "referenceName": "API.PackageController.GetRoute.helper",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "S/Use.swift",
+    "language": "swift"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "enum:api",
+      "kind": "enum",
+      "name": "API",
+      "qualifiedName": "API",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 8,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:pc",
+      "kind": "enum",
+      "name": "PackageController",
+      "qualifiedName": "API::PackageController",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 7,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:gr",
+      "kind": "enum",
+      "name": "GetRoute",
+      "qualifiedName": "API::PackageController::GetRoute",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 6,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:query",
+      "kind": "method",
+      "name": "query",
+      "qualifiedName": "API::PackageController::GetRoute::query",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 4,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:model",
+      "kind": "struct",
+      "name": "Model",
+      "qualifiedName": "API::PackageController::GetRoute::Model",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 5,
+      "endLine": 5,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "class:gr.ext",
+      "kind": "class",
+      "name": "GetRoute",
+      "qualifiedName": "GetRoute",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:helper",
+      "kind": "method",
+      "name": "helper",
+      "qualifiedName": "GetRoute::helper",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:path",
+      "kind": "enum",
+      "name": "Path",
+      "qualifiedName": "Path",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "member:detail",
+      "kind": "enum_member",
+      "name": "detail",
+      "qualifiedName": "Path::detail",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:status",
+      "kind": "struct",
+      "name": "HTTPStatus",
+      "qualifiedName": "HTTPStatus",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "property:ok",
+      "kind": "property",
+      "name": "ok",
+      "qualifiedName": "HTTPStatus::ok",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "S/API.swift": "enum API {\n  enum PackageController {\n    enum GetRoute {\n      static func query() {}\n      struct Model {}\n    }\n  }\n}\n",
+     "S/Ext.swift": "extension API.PackageController.GetRoute {\n  static func helper() {}\n}\n",
+     "S/Feature.swift": "@Reducer\nenum Path {\n  case detail(D)\n}\n",
+     "S/Status.swift": "struct HTTPStatus {\n  static let ok = 1\n}\n"
+    }
+   },
+   "expected": {
+    "outcome": "result",
+    "result": {
+     "targetNodeId": "method:helper",
+     "confidence": 0.9,
+     "resolvedBy": "qualified-name"
+    }
+   }
+  },
+  {
+   "fn": "resolveSwiftTypePathCall",
+   "title": "a module qualifier (@Reducer)",
+   "ref": {
+    "fromNodeId": "",
+    "referenceName": "Vapor.HTTPStatus.ok",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "S/Use.swift",
+    "language": "swift"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "enum:api",
+      "kind": "enum",
+      "name": "API",
+      "qualifiedName": "API",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 8,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:pc",
+      "kind": "enum",
+      "name": "PackageController",
+      "qualifiedName": "API::PackageController",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 7,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:gr",
+      "kind": "enum",
+      "name": "GetRoute",
+      "qualifiedName": "API::PackageController::GetRoute",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 6,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:query",
+      "kind": "method",
+      "name": "query",
+      "qualifiedName": "API::PackageController::GetRoute::query",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 4,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:model",
+      "kind": "struct",
+      "name": "Model",
+      "qualifiedName": "API::PackageController::GetRoute::Model",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 5,
+      "endLine": 5,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "class:gr.ext",
+      "kind": "class",
+      "name": "GetRoute",
+      "qualifiedName": "GetRoute",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:helper",
+      "kind": "method",
+      "name": "helper",
+      "qualifiedName": "GetRoute::helper",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:path",
+      "kind": "enum",
+      "name": "Path",
+      "qualifiedName": "Path",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "member:detail",
+      "kind": "enum_member",
+      "name": "detail",
+      "qualifiedName": "Path::detail",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:status",
+      "kind": "struct",
+      "name": "HTTPStatus",
+      "qualifiedName": "HTTPStatus",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "property:ok",
+      "kind": "property",
+      "name": "ok",
+      "qualifiedName": "HTTPStatus::ok",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "S/API.swift": "enum API {\n  enum PackageController {\n    enum GetRoute {\n      static func query() {}\n      struct Model {}\n    }\n  }\n}\n",
+     "S/Ext.swift": "extension API.PackageController.GetRoute {\n  static func helper() {}\n}\n",
+     "S/Feature.swift": "@Reducer\nenum Path {\n  case detail(D)\n}\n",
+     "S/Status.swift": "struct HTTPStatus {\n  static let ok = 1\n}\n"
+    }
+   },
+   "expected": {
+    "outcome": "null"
+   }
+  },
+  {
+   "fn": "resolveSwiftTypePathCall",
+   "title": "a reducer's State case (@Reducer)",
+   "ref": {
+    "fromNodeId": "",
+    "referenceName": "Path.State.detail",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "S/Use.swift",
+    "language": "swift"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "enum:api",
+      "kind": "enum",
+      "name": "API",
+      "qualifiedName": "API",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 8,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:pc",
+      "kind": "enum",
+      "name": "PackageController",
+      "qualifiedName": "API::PackageController",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 7,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:gr",
+      "kind": "enum",
+      "name": "GetRoute",
+      "qualifiedName": "API::PackageController::GetRoute",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 6,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:query",
+      "kind": "method",
+      "name": "query",
+      "qualifiedName": "API::PackageController::GetRoute::query",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 4,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:model",
+      "kind": "struct",
+      "name": "Model",
+      "qualifiedName": "API::PackageController::GetRoute::Model",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 5,
+      "endLine": 5,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "class:gr.ext",
+      "kind": "class",
+      "name": "GetRoute",
+      "qualifiedName": "GetRoute",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:helper",
+      "kind": "method",
+      "name": "helper",
+      "qualifiedName": "GetRoute::helper",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:path",
+      "kind": "enum",
+      "name": "Path",
+      "qualifiedName": "Path",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "member:detail",
+      "kind": "enum_member",
+      "name": "detail",
+      "qualifiedName": "Path::detail",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:status",
+      "kind": "struct",
+      "name": "HTTPStatus",
+      "qualifiedName": "HTTPStatus",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "property:ok",
+      "kind": "property",
+      "name": "ok",
+      "qualifiedName": "HTTPStatus::ok",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "S/API.swift": "enum API {\n  enum PackageController {\n    enum GetRoute {\n      static func query() {}\n      struct Model {}\n    }\n  }\n}\n",
+     "S/Ext.swift": "extension API.PackageController.GetRoute {\n  static func helper() {}\n}\n",
+     "S/Feature.swift": "@Reducer\nenum Path {\n  case detail(D)\n}\n",
+     "S/Status.swift": "struct HTTPStatus {\n  static let ok = 1\n}\n"
+    }
+   },
+   "expected": {
+    "outcome": "result",
+    "result": {
+     "targetNodeId": "member:detail",
+     "confidence": 0.9,
+     "resolvedBy": "qualified-name"
+    }
+   }
+  },
+  {
+   "fn": "resolveSwiftTypePathCall",
+   "title": "a reducer's Action case (@Reducer)",
+   "ref": {
+    "fromNodeId": "",
+    "referenceName": "Path.Action.detail",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "S/Use.swift",
+    "language": "swift"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "enum:api",
+      "kind": "enum",
+      "name": "API",
+      "qualifiedName": "API",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 8,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:pc",
+      "kind": "enum",
+      "name": "PackageController",
+      "qualifiedName": "API::PackageController",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 7,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:gr",
+      "kind": "enum",
+      "name": "GetRoute",
+      "qualifiedName": "API::PackageController::GetRoute",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 6,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:query",
+      "kind": "method",
+      "name": "query",
+      "qualifiedName": "API::PackageController::GetRoute::query",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 4,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:model",
+      "kind": "struct",
+      "name": "Model",
+      "qualifiedName": "API::PackageController::GetRoute::Model",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 5,
+      "endLine": 5,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "class:gr.ext",
+      "kind": "class",
+      "name": "GetRoute",
+      "qualifiedName": "GetRoute",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:helper",
+      "kind": "method",
+      "name": "helper",
+      "qualifiedName": "GetRoute::helper",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:path",
+      "kind": "enum",
+      "name": "Path",
+      "qualifiedName": "Path",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "member:detail",
+      "kind": "enum_member",
+      "name": "detail",
+      "qualifiedName": "Path::detail",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:status",
+      "kind": "struct",
+      "name": "HTTPStatus",
+      "qualifiedName": "HTTPStatus",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "property:ok",
+      "kind": "property",
+      "name": "ok",
+      "qualifiedName": "HTTPStatus::ok",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "S/API.swift": "enum API {\n  enum PackageController {\n    enum GetRoute {\n      static func query() {}\n      struct Model {}\n    }\n  }\n}\n",
+     "S/Ext.swift": "extension API.PackageController.GetRoute {\n  static func helper() {}\n}\n",
+     "S/Feature.swift": "@Reducer\nenum Path {\n  case detail(D)\n}\n",
+     "S/Status.swift": "struct HTTPStatus {\n  static let ok = 1\n}\n"
+    }
+   },
+   "expected": {
+    "outcome": "result",
+    "result": {
+     "targetNodeId": "member:detail",
+     "confidence": 0.9,
+     "resolvedBy": "qualified-name"
+    }
+   }
+  },
+  {
+   "fn": "resolveSwiftTypePathCall",
+   "title": "nothing on the path (@Reducer)",
+   "ref": {
+    "fromNodeId": "",
+    "referenceName": "API.Missing.call",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "S/Use.swift",
+    "language": "swift"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "enum:api",
+      "kind": "enum",
+      "name": "API",
+      "qualifiedName": "API",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 8,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:pc",
+      "kind": "enum",
+      "name": "PackageController",
+      "qualifiedName": "API::PackageController",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 7,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:gr",
+      "kind": "enum",
+      "name": "GetRoute",
+      "qualifiedName": "API::PackageController::GetRoute",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 6,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:query",
+      "kind": "method",
+      "name": "query",
+      "qualifiedName": "API::PackageController::GetRoute::query",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 4,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:model",
+      "kind": "struct",
+      "name": "Model",
+      "qualifiedName": "API::PackageController::GetRoute::Model",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 5,
+      "endLine": 5,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "class:gr.ext",
+      "kind": "class",
+      "name": "GetRoute",
+      "qualifiedName": "GetRoute",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:helper",
+      "kind": "method",
+      "name": "helper",
+      "qualifiedName": "GetRoute::helper",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:path",
+      "kind": "enum",
+      "name": "Path",
+      "qualifiedName": "Path",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "member:detail",
+      "kind": "enum_member",
+      "name": "detail",
+      "qualifiedName": "Path::detail",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:status",
+      "kind": "struct",
+      "name": "HTTPStatus",
+      "qualifiedName": "HTTPStatus",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "property:ok",
+      "kind": "property",
+      "name": "ok",
+      "qualifiedName": "HTTPStatus::ok",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "S/API.swift": "enum API {\n  enum PackageController {\n    enum GetRoute {\n      static func query() {}\n      struct Model {}\n    }\n  }\n}\n",
+     "S/Ext.swift": "extension API.PackageController.GetRoute {\n  static func helper() {}\n}\n",
+     "S/Feature.swift": "@Reducer\nenum Path {\n  case detail(D)\n}\n",
+     "S/Status.swift": "struct HTTPStatus {\n  static let ok = 1\n}\n"
+    }
+   },
+   "expected": {
+    "outcome": "null"
+   }
+  },
+  {
+   "fn": "resolveSwiftTypePathCall",
+   "title": "two types on the path (@Reducer)",
+   "ref": {
+    "fromNodeId": "",
+    "referenceName": "GetRoute.query",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "S/Use.swift",
+    "language": "swift"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "enum:api",
+      "kind": "enum",
+      "name": "API",
+      "qualifiedName": "API",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 8,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:pc",
+      "kind": "enum",
+      "name": "PackageController",
+      "qualifiedName": "API::PackageController",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 7,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:gr",
+      "kind": "enum",
+      "name": "GetRoute",
+      "qualifiedName": "API::PackageController::GetRoute",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 6,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:query",
+      "kind": "method",
+      "name": "query",
+      "qualifiedName": "API::PackageController::GetRoute::query",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 4,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:model",
+      "kind": "struct",
+      "name": "Model",
+      "qualifiedName": "API::PackageController::GetRoute::Model",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 5,
+      "endLine": 5,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "class:gr.ext",
+      "kind": "class",
+      "name": "GetRoute",
+      "qualifiedName": "GetRoute",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:helper",
+      "kind": "method",
+      "name": "helper",
+      "qualifiedName": "GetRoute::helper",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:path",
+      "kind": "enum",
+      "name": "Path",
+      "qualifiedName": "Path",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "member:detail",
+      "kind": "enum_member",
+      "name": "detail",
+      "qualifiedName": "Path::detail",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:status",
+      "kind": "struct",
+      "name": "HTTPStatus",
+      "qualifiedName": "HTTPStatus",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "property:ok",
+      "kind": "property",
+      "name": "ok",
+      "qualifiedName": "HTTPStatus::ok",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:other.query",
+      "kind": "method",
+      "name": "query",
+      "qualifiedName": "Other::GetRoute::query",
+      "filePath": "S/Other.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "S/API.swift": "enum API {\n  enum PackageController {\n    enum GetRoute {\n      static func query() {}\n      struct Model {}\n    }\n  }\n}\n",
+     "S/Ext.swift": "extension API.PackageController.GetRoute {\n  static func helper() {}\n}\n",
+     "S/Feature.swift": "@Reducer\nenum Path {\n  case detail(D)\n}\n",
+     "S/Status.swift": "struct HTTPStatus {\n  static let ok = 1\n}\n"
+    }
+   },
+   "expected": {
+    "outcome": "null"
+   }
+  },
+  {
+   "fn": "resolveSwiftTypePathCall",
+   "title": "a static method on a path of nested types",
+   "ref": {
+    "fromNodeId": "",
+    "referenceName": "API.PackageController.GetRoute.query",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "S/Use.swift",
+    "language": "swift"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "enum:api",
+      "kind": "enum",
+      "name": "API",
+      "qualifiedName": "API",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 8,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:pc",
+      "kind": "enum",
+      "name": "PackageController",
+      "qualifiedName": "API::PackageController",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 7,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:gr",
+      "kind": "enum",
+      "name": "GetRoute",
+      "qualifiedName": "API::PackageController::GetRoute",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 6,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:query",
+      "kind": "method",
+      "name": "query",
+      "qualifiedName": "API::PackageController::GetRoute::query",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 4,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:model",
+      "kind": "struct",
+      "name": "Model",
+      "qualifiedName": "API::PackageController::GetRoute::Model",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 5,
+      "endLine": 5,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "class:gr.ext",
+      "kind": "class",
+      "name": "GetRoute",
+      "qualifiedName": "GetRoute",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:helper",
+      "kind": "method",
+      "name": "helper",
+      "qualifiedName": "GetRoute::helper",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:path",
+      "kind": "enum",
+      "name": "Path",
+      "qualifiedName": "Path",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "member:detail",
+      "kind": "enum_member",
+      "name": "detail",
+      "qualifiedName": "Path::detail",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:status",
+      "kind": "struct",
+      "name": "HTTPStatus",
+      "qualifiedName": "HTTPStatus",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "property:ok",
+      "kind": "property",
+      "name": "ok",
+      "qualifiedName": "HTTPStatus::ok",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "S/API.swift": "enum API {\n  enum PackageController {\n    enum GetRoute {\n      static func query() {}\n      struct Model {}\n    }\n  }\n}\n",
+     "S/Ext.swift": "extension API.PackageController.GetRoute {\n  static func helper() {}\n}\n",
+     "S/Feature.swift": "enum Path {\n  case detail(D)\n}\n",
+     "S/Status.swift": "struct HTTPStatus {\n  static let ok = 1\n}\n"
+    }
+   },
+   "expected": {
+    "outcome": "result",
+    "result": {
+     "targetNodeId": "method:query",
+     "confidence": 0.9,
+     "resolvedBy": "qualified-name"
+    }
+   }
+  },
+  {
+   "fn": "resolveSwiftTypePathCall",
+   "title": "a nested type constructed",
+   "ref": {
+    "fromNodeId": "",
+    "referenceName": "API.PackageController.GetRoute.Model",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "S/Use.swift",
+    "language": "swift"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "enum:api",
+      "kind": "enum",
+      "name": "API",
+      "qualifiedName": "API",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 8,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:pc",
+      "kind": "enum",
+      "name": "PackageController",
+      "qualifiedName": "API::PackageController",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 7,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:gr",
+      "kind": "enum",
+      "name": "GetRoute",
+      "qualifiedName": "API::PackageController::GetRoute",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 6,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:query",
+      "kind": "method",
+      "name": "query",
+      "qualifiedName": "API::PackageController::GetRoute::query",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 4,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:model",
+      "kind": "struct",
+      "name": "Model",
+      "qualifiedName": "API::PackageController::GetRoute::Model",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 5,
+      "endLine": 5,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "class:gr.ext",
+      "kind": "class",
+      "name": "GetRoute",
+      "qualifiedName": "GetRoute",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:helper",
+      "kind": "method",
+      "name": "helper",
+      "qualifiedName": "GetRoute::helper",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:path",
+      "kind": "enum",
+      "name": "Path",
+      "qualifiedName": "Path",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "member:detail",
+      "kind": "enum_member",
+      "name": "detail",
+      "qualifiedName": "Path::detail",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:status",
+      "kind": "struct",
+      "name": "HTTPStatus",
+      "qualifiedName": "HTTPStatus",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "property:ok",
+      "kind": "property",
+      "name": "ok",
+      "qualifiedName": "HTTPStatus::ok",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "S/API.swift": "enum API {\n  enum PackageController {\n    enum GetRoute {\n      static func query() {}\n      struct Model {}\n    }\n  }\n}\n",
+     "S/Ext.swift": "extension API.PackageController.GetRoute {\n  static func helper() {}\n}\n",
+     "S/Feature.swift": "enum Path {\n  case detail(D)\n}\n",
+     "S/Status.swift": "struct HTTPStatus {\n  static let ok = 1\n}\n"
+    }
+   },
+   "expected": {
+    "outcome": "result",
+    "result": {
+     "targetNodeId": "struct:model",
+     "confidence": 0.9,
+     "resolvedBy": "qualified-name"
+    }
+   }
+  },
+  {
+   "fn": "resolveSwiftTypePathCall",
+   "title": "a path shortened by its namespace",
+   "ref": {
+    "fromNodeId": "",
+    "referenceName": "PackageController.GetRoute.query",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "S/Use.swift",
+    "language": "swift"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "enum:api",
+      "kind": "enum",
+      "name": "API",
+      "qualifiedName": "API",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 8,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:pc",
+      "kind": "enum",
+      "name": "PackageController",
+      "qualifiedName": "API::PackageController",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 7,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:gr",
+      "kind": "enum",
+      "name": "GetRoute",
+      "qualifiedName": "API::PackageController::GetRoute",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 6,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:query",
+      "kind": "method",
+      "name": "query",
+      "qualifiedName": "API::PackageController::GetRoute::query",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 4,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:model",
+      "kind": "struct",
+      "name": "Model",
+      "qualifiedName": "API::PackageController::GetRoute::Model",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 5,
+      "endLine": 5,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "class:gr.ext",
+      "kind": "class",
+      "name": "GetRoute",
+      "qualifiedName": "GetRoute",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:helper",
+      "kind": "method",
+      "name": "helper",
+      "qualifiedName": "GetRoute::helper",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:path",
+      "kind": "enum",
+      "name": "Path",
+      "qualifiedName": "Path",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "member:detail",
+      "kind": "enum_member",
+      "name": "detail",
+      "qualifiedName": "Path::detail",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:status",
+      "kind": "struct",
+      "name": "HTTPStatus",
+      "qualifiedName": "HTTPStatus",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "property:ok",
+      "kind": "property",
+      "name": "ok",
+      "qualifiedName": "HTTPStatus::ok",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "S/API.swift": "enum API {\n  enum PackageController {\n    enum GetRoute {\n      static func query() {}\n      struct Model {}\n    }\n  }\n}\n",
+     "S/Ext.swift": "extension API.PackageController.GetRoute {\n  static func helper() {}\n}\n",
+     "S/Feature.swift": "enum Path {\n  case detail(D)\n}\n",
+     "S/Status.swift": "struct HTTPStatus {\n  static let ok = 1\n}\n"
+    }
+   },
+   "expected": {
+    "outcome": "result",
+    "result": {
+     "targetNodeId": "method:query",
+     "confidence": 0.9,
+     "resolvedBy": "qualified-name"
+    }
+   }
+  },
+  {
+   "fn": "resolveSwiftTypePathCall",
+   "title": "a member of an extension of the path",
+   "ref": {
+    "fromNodeId": "",
+    "referenceName": "API.PackageController.GetRoute.helper",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "S/Use.swift",
+    "language": "swift"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "enum:api",
+      "kind": "enum",
+      "name": "API",
+      "qualifiedName": "API",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 8,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:pc",
+      "kind": "enum",
+      "name": "PackageController",
+      "qualifiedName": "API::PackageController",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 7,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:gr",
+      "kind": "enum",
+      "name": "GetRoute",
+      "qualifiedName": "API::PackageController::GetRoute",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 6,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:query",
+      "kind": "method",
+      "name": "query",
+      "qualifiedName": "API::PackageController::GetRoute::query",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 4,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:model",
+      "kind": "struct",
+      "name": "Model",
+      "qualifiedName": "API::PackageController::GetRoute::Model",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 5,
+      "endLine": 5,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "class:gr.ext",
+      "kind": "class",
+      "name": "GetRoute",
+      "qualifiedName": "GetRoute",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:helper",
+      "kind": "method",
+      "name": "helper",
+      "qualifiedName": "GetRoute::helper",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:path",
+      "kind": "enum",
+      "name": "Path",
+      "qualifiedName": "Path",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "member:detail",
+      "kind": "enum_member",
+      "name": "detail",
+      "qualifiedName": "Path::detail",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:status",
+      "kind": "struct",
+      "name": "HTTPStatus",
+      "qualifiedName": "HTTPStatus",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "property:ok",
+      "kind": "property",
+      "name": "ok",
+      "qualifiedName": "HTTPStatus::ok",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "S/API.swift": "enum API {\n  enum PackageController {\n    enum GetRoute {\n      static func query() {}\n      struct Model {}\n    }\n  }\n}\n",
+     "S/Ext.swift": "extension API.PackageController.GetRoute {\n  static func helper() {}\n}\n",
+     "S/Feature.swift": "enum Path {\n  case detail(D)\n}\n",
+     "S/Status.swift": "struct HTTPStatus {\n  static let ok = 1\n}\n"
+    }
+   },
+   "expected": {
+    "outcome": "result",
+    "result": {
+     "targetNodeId": "method:helper",
+     "confidence": 0.9,
+     "resolvedBy": "qualified-name"
+    }
+   }
+  },
+  {
+   "fn": "resolveSwiftTypePathCall",
+   "title": "a module qualifier",
+   "ref": {
+    "fromNodeId": "",
+    "referenceName": "Vapor.HTTPStatus.ok",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "S/Use.swift",
+    "language": "swift"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "enum:api",
+      "kind": "enum",
+      "name": "API",
+      "qualifiedName": "API",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 8,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:pc",
+      "kind": "enum",
+      "name": "PackageController",
+      "qualifiedName": "API::PackageController",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 7,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:gr",
+      "kind": "enum",
+      "name": "GetRoute",
+      "qualifiedName": "API::PackageController::GetRoute",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 6,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:query",
+      "kind": "method",
+      "name": "query",
+      "qualifiedName": "API::PackageController::GetRoute::query",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 4,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:model",
+      "kind": "struct",
+      "name": "Model",
+      "qualifiedName": "API::PackageController::GetRoute::Model",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 5,
+      "endLine": 5,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "class:gr.ext",
+      "kind": "class",
+      "name": "GetRoute",
+      "qualifiedName": "GetRoute",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:helper",
+      "kind": "method",
+      "name": "helper",
+      "qualifiedName": "GetRoute::helper",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:path",
+      "kind": "enum",
+      "name": "Path",
+      "qualifiedName": "Path",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "member:detail",
+      "kind": "enum_member",
+      "name": "detail",
+      "qualifiedName": "Path::detail",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:status",
+      "kind": "struct",
+      "name": "HTTPStatus",
+      "qualifiedName": "HTTPStatus",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "property:ok",
+      "kind": "property",
+      "name": "ok",
+      "qualifiedName": "HTTPStatus::ok",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "S/API.swift": "enum API {\n  enum PackageController {\n    enum GetRoute {\n      static func query() {}\n      struct Model {}\n    }\n  }\n}\n",
+     "S/Ext.swift": "extension API.PackageController.GetRoute {\n  static func helper() {}\n}\n",
+     "S/Feature.swift": "enum Path {\n  case detail(D)\n}\n",
+     "S/Status.swift": "struct HTTPStatus {\n  static let ok = 1\n}\n"
+    }
+   },
+   "expected": {
+    "outcome": "null"
+   }
+  },
+  {
+   "fn": "resolveSwiftTypePathCall",
+   "title": "a reducer's State case",
+   "ref": {
+    "fromNodeId": "",
+    "referenceName": "Path.State.detail",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "S/Use.swift",
+    "language": "swift"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "enum:api",
+      "kind": "enum",
+      "name": "API",
+      "qualifiedName": "API",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 8,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:pc",
+      "kind": "enum",
+      "name": "PackageController",
+      "qualifiedName": "API::PackageController",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 7,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:gr",
+      "kind": "enum",
+      "name": "GetRoute",
+      "qualifiedName": "API::PackageController::GetRoute",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 6,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:query",
+      "kind": "method",
+      "name": "query",
+      "qualifiedName": "API::PackageController::GetRoute::query",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 4,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:model",
+      "kind": "struct",
+      "name": "Model",
+      "qualifiedName": "API::PackageController::GetRoute::Model",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 5,
+      "endLine": 5,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "class:gr.ext",
+      "kind": "class",
+      "name": "GetRoute",
+      "qualifiedName": "GetRoute",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:helper",
+      "kind": "method",
+      "name": "helper",
+      "qualifiedName": "GetRoute::helper",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:path",
+      "kind": "enum",
+      "name": "Path",
+      "qualifiedName": "Path",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "member:detail",
+      "kind": "enum_member",
+      "name": "detail",
+      "qualifiedName": "Path::detail",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:status",
+      "kind": "struct",
+      "name": "HTTPStatus",
+      "qualifiedName": "HTTPStatus",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "property:ok",
+      "kind": "property",
+      "name": "ok",
+      "qualifiedName": "HTTPStatus::ok",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "S/API.swift": "enum API {\n  enum PackageController {\n    enum GetRoute {\n      static func query() {}\n      struct Model {}\n    }\n  }\n}\n",
+     "S/Ext.swift": "extension API.PackageController.GetRoute {\n  static func helper() {}\n}\n",
+     "S/Feature.swift": "enum Path {\n  case detail(D)\n}\n",
+     "S/Status.swift": "struct HTTPStatus {\n  static let ok = 1\n}\n"
+    }
+   },
+   "expected": {
+    "outcome": "null"
+   }
+  },
+  {
+   "fn": "resolveSwiftTypePathCall",
+   "title": "a reducer's Action case",
+   "ref": {
+    "fromNodeId": "",
+    "referenceName": "Path.Action.detail",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "S/Use.swift",
+    "language": "swift"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "enum:api",
+      "kind": "enum",
+      "name": "API",
+      "qualifiedName": "API",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 8,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:pc",
+      "kind": "enum",
+      "name": "PackageController",
+      "qualifiedName": "API::PackageController",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 7,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:gr",
+      "kind": "enum",
+      "name": "GetRoute",
+      "qualifiedName": "API::PackageController::GetRoute",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 6,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:query",
+      "kind": "method",
+      "name": "query",
+      "qualifiedName": "API::PackageController::GetRoute::query",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 4,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:model",
+      "kind": "struct",
+      "name": "Model",
+      "qualifiedName": "API::PackageController::GetRoute::Model",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 5,
+      "endLine": 5,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "class:gr.ext",
+      "kind": "class",
+      "name": "GetRoute",
+      "qualifiedName": "GetRoute",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:helper",
+      "kind": "method",
+      "name": "helper",
+      "qualifiedName": "GetRoute::helper",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:path",
+      "kind": "enum",
+      "name": "Path",
+      "qualifiedName": "Path",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "member:detail",
+      "kind": "enum_member",
+      "name": "detail",
+      "qualifiedName": "Path::detail",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:status",
+      "kind": "struct",
+      "name": "HTTPStatus",
+      "qualifiedName": "HTTPStatus",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "property:ok",
+      "kind": "property",
+      "name": "ok",
+      "qualifiedName": "HTTPStatus::ok",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "S/API.swift": "enum API {\n  enum PackageController {\n    enum GetRoute {\n      static func query() {}\n      struct Model {}\n    }\n  }\n}\n",
+     "S/Ext.swift": "extension API.PackageController.GetRoute {\n  static func helper() {}\n}\n",
+     "S/Feature.swift": "enum Path {\n  case detail(D)\n}\n",
+     "S/Status.swift": "struct HTTPStatus {\n  static let ok = 1\n}\n"
+    }
+   },
+   "expected": {
+    "outcome": "null"
+   }
+  },
+  {
+   "fn": "resolveSwiftTypePathCall",
+   "title": "nothing on the path",
+   "ref": {
+    "fromNodeId": "",
+    "referenceName": "API.Missing.call",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "S/Use.swift",
+    "language": "swift"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "enum:api",
+      "kind": "enum",
+      "name": "API",
+      "qualifiedName": "API",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 8,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:pc",
+      "kind": "enum",
+      "name": "PackageController",
+      "qualifiedName": "API::PackageController",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 7,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:gr",
+      "kind": "enum",
+      "name": "GetRoute",
+      "qualifiedName": "API::PackageController::GetRoute",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 6,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:query",
+      "kind": "method",
+      "name": "query",
+      "qualifiedName": "API::PackageController::GetRoute::query",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 4,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:model",
+      "kind": "struct",
+      "name": "Model",
+      "qualifiedName": "API::PackageController::GetRoute::Model",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 5,
+      "endLine": 5,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "class:gr.ext",
+      "kind": "class",
+      "name": "GetRoute",
+      "qualifiedName": "GetRoute",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:helper",
+      "kind": "method",
+      "name": "helper",
+      "qualifiedName": "GetRoute::helper",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:path",
+      "kind": "enum",
+      "name": "Path",
+      "qualifiedName": "Path",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "member:detail",
+      "kind": "enum_member",
+      "name": "detail",
+      "qualifiedName": "Path::detail",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:status",
+      "kind": "struct",
+      "name": "HTTPStatus",
+      "qualifiedName": "HTTPStatus",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "property:ok",
+      "kind": "property",
+      "name": "ok",
+      "qualifiedName": "HTTPStatus::ok",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "S/API.swift": "enum API {\n  enum PackageController {\n    enum GetRoute {\n      static func query() {}\n      struct Model {}\n    }\n  }\n}\n",
+     "S/Ext.swift": "extension API.PackageController.GetRoute {\n  static func helper() {}\n}\n",
+     "S/Feature.swift": "enum Path {\n  case detail(D)\n}\n",
+     "S/Status.swift": "struct HTTPStatus {\n  static let ok = 1\n}\n"
+    }
+   },
+   "expected": {
+    "outcome": "null"
+   }
+  },
+  {
+   "fn": "resolveSwiftTypePathCall",
+   "title": "two types on the path",
+   "ref": {
+    "fromNodeId": "",
+    "referenceName": "GetRoute.query",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "S/Use.swift",
+    "language": "swift"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "enum:api",
+      "kind": "enum",
+      "name": "API",
+      "qualifiedName": "API",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 8,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:pc",
+      "kind": "enum",
+      "name": "PackageController",
+      "qualifiedName": "API::PackageController",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 7,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:gr",
+      "kind": "enum",
+      "name": "GetRoute",
+      "qualifiedName": "API::PackageController::GetRoute",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 3,
+      "endLine": 6,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:query",
+      "kind": "method",
+      "name": "query",
+      "qualifiedName": "API::PackageController::GetRoute::query",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 4,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:model",
+      "kind": "struct",
+      "name": "Model",
+      "qualifiedName": "API::PackageController::GetRoute::Model",
+      "filePath": "S/API.swift",
+      "language": "swift",
+      "startLine": 5,
+      "endLine": 5,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "class:gr.ext",
+      "kind": "class",
+      "name": "GetRoute",
+      "qualifiedName": "GetRoute",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:helper",
+      "kind": "method",
+      "name": "helper",
+      "qualifiedName": "GetRoute::helper",
+      "filePath": "S/Ext.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "enum:path",
+      "kind": "enum",
+      "name": "Path",
+      "qualifiedName": "Path",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "member:detail",
+      "kind": "enum_member",
+      "name": "detail",
+      "qualifiedName": "Path::detail",
+      "filePath": "S/Feature.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "struct:status",
+      "kind": "struct",
+      "name": "HTTPStatus",
+      "qualifiedName": "HTTPStatus",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 3,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "property:ok",
+      "kind": "property",
+      "name": "ok",
+      "qualifiedName": "HTTPStatus::ok",
+      "filePath": "S/Status.swift",
+      "language": "swift",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "method:other.query",
+      "kind": "method",
+      "name": "query",
+      "qualifiedName": "Other::GetRoute::query",
+      "filePath": "S/Other.swift",
+      "language": "swift",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "S/API.swift": "enum API {\n  enum PackageController {\n    enum GetRoute {\n      static func query() {}\n      struct Model {}\n    }\n  }\n}\n",
+     "S/Ext.swift": "extension API.PackageController.GetRoute {\n  static func helper() {}\n}\n",
+     "S/Feature.swift": "enum Path {\n  case detail(D)\n}\n",
+     "S/Status.swift": "struct HTTPStatus {\n  static let ok = 1\n}\n"
+    }
+   },
+   "expected": {
+    "outcome": "null"
+   }
+  },
+  {
    "fn": "isJsSuperCallSite",
    "title": "super-ts src/base.ts:4:25 Base",
    "ref": {

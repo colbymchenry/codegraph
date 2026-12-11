@@ -406,6 +406,17 @@ pub trait Context {
     fn failed(&self) -> bool {
         false
     }
+
+    // ---- The seam gates (RES-9; resolve/seam_gates.rs) ----
+
+    /// The memos of type-parameters.ts, python-overloads.ts and
+    /// swift-type-visibility.ts for this context object, kept as long as the
+    /// reference keeps its own (until the module's clear function, or the
+    /// resolver lets go of the view); `None` for a context that keeps none
+    /// (each call then starts from empty memos).
+    fn seam_memos(&self) -> Option<Rc<super::seam_gates::SeamMemos>> {
+        None
+    }
 }
 
 /// The host functions (unported dependencies, and the process values a port

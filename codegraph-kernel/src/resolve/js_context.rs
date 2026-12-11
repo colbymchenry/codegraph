@@ -133,6 +133,11 @@ pub struct Session {
     parsed: HashMap<(u8, u64), Rc<dyn std::any::Any>>,
     /// The journal of `importPathMemos` entries (import_path.rs `Journal`), shared by every view's memos.
     pub journal: Rc<RefCell<super::import_path::Journal>>,
+    /// The seam gates' memos of each view (RES-9): kept until the route says
+    /// the reference dropped its own (`drop_seam_memos`, by module) or let go
+    /// of the view (`drop_seam_memos_except`), or the session ends; never by
+    /// the epoch or the budget, as the import memos.
+    pub seam_memos: HashMap<u32, Rc<super::seam_gates::SeamMemos>>,
 }
 
 impl Session {
@@ -259,6 +264,46 @@ pub fn drop_import_memos_except(id: u32, keep: u32) {
             session.import_memos.retain(|view, _| *view == keep);
         }
     });
+}
+
+/// The reference dropped one module's memos of a context object (`mask`: the
+/// `seam_gates::DROP_*` bits): the session's of that view go too.
+pub fn drop_seam_memos(id: u32, view: u32, mask: u32) {
+    SESSIONS.with(|s| {
+        if let Some(session) = s.borrow_mut().get_mut(&id) {
+            if let Some(m) = session.seam_memos.get(&view) {
+                m.drop_masked(mask);
+            }
+        }
+    });
+}
+
+/// The resolver dropped every view of the session but `keep`: their seam memos go.
+pub fn drop_seam_memos_except(id: u32, keep: u32) {
+    SESSIONS.with(|s| {
+        if let Some(session) = s.borrow_mut().get_mut(&id) {
+            session.seam_memos.retain(|view, _| *view == keep);
+        }
+    });
+}
+
+/// A run that deferred: what it put in its view's seam memos may rest on a
+/// callback that failed, so they go (they are caches: only time is lost).
+pub fn seam_rollback(id: u32, view: u32) {
+    SESSIONS.with(|s| {
+        if let Some(session) = s.borrow_mut().get_mut(&id) {
+            session.seam_memos.remove(&view);
+        }
+    });
+}
+
+/// The entries of each view's seam memos (test support): `(view, [type parameters, python, swift])`.
+pub fn seam_memo_sizes(id: u32) -> Vec<(u32, [usize; 3])> {
+    SESSIONS.with(|s| {
+        let mut v: Vec<(u32, [usize; 3])> = s.borrow().get(&id).map_or(Vec::new(), |x| x.seam_memos.iter().map(|(k, m)| (*k, m.sizes())).collect());
+        v.sort_by_key(|(k, _)| *k);
+        v
+    })
 }
 
 /// Open a journal frame on session `id` (import_path.rs `Journal`).
@@ -1317,6 +1362,13 @@ impl Context for JsContext<'_> {
             }
             None => None,
         }
+    }
+    fn seam_memos(&self) -> Option<Rc<super::seam_gates::SeamMemos>> {
+        if !self.keeps {
+            return None;
+        }
+        let view = self.view;
+        Some(with_session(self.session, |s| s.seam_memos.entry(view).or_default().clone()))
     }
     fn import_memos(&self) -> Option<Rc<super::import_path::ImportMemos>> {
         if !self.keeps {

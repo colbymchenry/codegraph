@@ -860,10 +860,13 @@ export interface RouteCounts {
   results: number;
   nulls: number;
   trues: number;
+  /** A gate's results (`routedGate`): the very object it was handed, or another target (each a result too). */
+  kept: number;
+  retargeted: number;
 }
 
 const counts = new Map<string, RouteCounts>();
-const zero = (): RouteCounts => ({ calls: 0, reference: 0, gated: 0, answered: 0, deferred: 0, failed: 0, differences: 0, gateViolations: 0, results: 0, nulls: 0, trues: 0 });
+const zero = (): RouteCounts => ({ calls: 0, reference: 0, gated: 0, answered: 0, deferred: 0, failed: 0, differences: 0, gateViolations: 0, results: 0, nulls: 0, trues: 0, kept: 0, retargeted: 0 });
 /** One counts object per name, kept for the thread's life (a reset zeroes it). */
 function countsOf(name: string): RouteCounts {
   let c = counts.get(name);
@@ -896,13 +899,29 @@ export function flushKernelRouteCounts(): void {
   const now = kernelRouteCounts();
   if (!file || Object.keys(now).length === 0) return;
   try {
-    fs.appendFileSync(file, JSON.stringify({ pid: process.pid, thread: threadId, main: isMainThread, counts: now, helpers: kernelHelperCounts(), defers: kernelDeferralReasons() }) + '\n');
+    // RES-9: how often each branch of the seam gates answered (the kernel's count; absent on an older binary).
+    let branches: unknown;
+    try {
+      const b = getKernel()?.debugResolveSeamBranches?.(true);
+      branches = b === undefined ? undefined : JSON.parse(b);
+    } catch {
+      branches = undefined;
+    }
+    fs.appendFileSync(file, JSON.stringify({ pid: process.pid, thread: threadId, main: isMainThread, counts: now, helpers: kernelHelperCounts(), defers: kernelDeferralReasons(), branches }) + '\n');
   } catch {
     // A count that cannot be written is not a reason to fail an index.
   }
   resetKernelRouteCounts();
 }
 process.once('exit', flushKernelRouteCounts);
+// RES-9: with a counts file asked for, this thread counts the seam gates' branches too (off otherwise).
+if (process.env.CODEGRAPH_KERNEL_RESOLVE_STATS) {
+  try {
+    getKernel()?.resolveSeamBranchCounting?.(true);
+  } catch {
+    // No kernel: nothing to count.
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Check mode
@@ -1387,6 +1406,12 @@ export function releaseKernelViews(base: ResolutionContext): void {
   } catch {
     // Nothing kept to drop.
   }
+  // RES-9: the seam gates' memos of those views too.
+  try {
+    getKernel()?.resolveDropSeamMemosExcept?.(session.id, viewIds.get(base) ?? 0);
+  } catch {
+    // Nothing kept to drop.
+  }
 }
 
 /**
@@ -1415,4 +1440,322 @@ export function probeModuleFileFromKernel(context: ResolutionContext, s: string,
 /** Test support: the session a context reads for (its id, 0 before its first run). */
 export function kernelSessionIdOf(context: ResolutionContext): number {
   return sessionOfContext.get(context)?.id ?? 0;
+}
+
+// ---------------------------------------------------------------------------
+// The gate form (RES-9): a function of the result another step resolved
+// ---------------------------------------------------------------------------
+
+/**
+ * A gate's answer from the kernel (`encode_gate`, resolve/seam_gates.rs): the
+ * closed set every gate answers in. `keep` is the very object the gate was
+ * handed; `null` no edge; `retarget` the reference's spread of that object
+ * with the fields given replaced (`{ ...resolved, targetNodeId }`, and
+ * `confidence` and `resolvedBy` where the gate sets them).
+ */
+export type GateAnswer =
+  | { kind: 'keep'; effects: Effect[] }
+  | { kind: 'null'; effects: Effect[] }
+  | { kind: 'retarget'; targetNodeId: string; confidence?: number; resolvedBy?: ResolvedRef['resolvedBy']; effects: Effect[] }
+  | { kind: 'defer'; reason: string }
+  | { kind: 'failed'; error: unknown };
+
+/** Read a gate's record (resolve/seam_gates.rs `encode_gate`, then the writes and effects of `resolve_run_gate`). */
+export function decodeGate(buf: Buffer): GateAnswer {
+  let at = 0;
+  const u32 = (): number => {
+    const v = buf.readUInt32LE(at);
+    at += 4;
+    return v;
+  };
+  const str = (): string => {
+    const n = u32();
+    const s = buf.toString('utf8', at, at + n);
+    at += n;
+    return s;
+  };
+  const tag = buf[at++]!;
+  if (tag === 5) return { kind: 'defer', reason: str() };
+  let answer: GateAnswer;
+  if (tag === 0) answer = { kind: 'keep', effects: [] };
+  else if (tag === 1) answer = { kind: 'null', effects: [] };
+  else if (tag === 6) {
+    const targetNodeId = str();
+    const flags = buf[at++]!;
+    const confidence = buf.readDoubleLE(at);
+    at += 8;
+    const by = RESOLVED_BY[buf[at++]!];
+    answer = { kind: 'retarget', targetNodeId, effects: [] };
+    if (flags & 1) answer.confidence = confidence;
+    if (flags & 2) answer.resolvedBy = by;
+  } else return { kind: 'failed', error: new Error(`a gate record of tag ${tag}`) };
+  // No gate writes to the reference object: the count is 0 (a port that does extends this).
+  if (u32() !== 0) return { kind: 'failed', error: new Error('a gate record with writes') };
+  if (at < buf.length) {
+    const e = u32();
+    for (let i = 0; i < e; i++) {
+      const member = buf[at++]!;
+      answer.effects.push([member, str()]);
+    }
+  }
+  return answer;
+}
+
+/** The object a gate's answer stands for, built as the reference builds it. */
+function applyGate(resolved: ResolvedRef, a: GateAnswer): ResolvedRef | null {
+  if (a.kind === 'keep') return resolved;
+  if (a.kind === 'null') return null;
+  if (a.kind !== 'retarget') throw new Error(`no object for a gate answer of kind ${a.kind}`);
+  const out: ResolvedRef = { ...resolved, targetNodeId: a.targetNodeId };
+  if (a.confidence !== undefined) out.confidence = a.confidence;
+  if (a.resolvedBy !== undefined) out.resolvedBy = a.resolvedBy;
+  return out;
+}
+
+/** Why the kernel's gate answer is not the reference's, or null: identity for `keep`, every own field in order for a retarget. */
+export function gateDifference(want: unknown, got: GateAnswer, resolved: ResolvedRef): string | null {
+  if (want === resolved) return got.kind === 'keep' ? null : `reference: the result itself, kernel: ${got.kind}`;
+  if (want === null) return got.kind === 'null' ? null : `reference: null, kernel: ${got.kind}`;
+  if (want === undefined || typeof want !== 'object') return `the reference answered ${show(want)}, which no gate answer stands for`;
+  if (got.kind !== 'retarget') return `reference: another object ${show(want)}, kernel: ${got.kind}`;
+  const built = applyGate(resolved, got)!;
+  const wk = Object.keys(want);
+  const gk = Object.keys(built);
+  if (wk.join('\0') !== gk.join('\0')) return `fields ${wk.join()} against ${gk.join()}`;
+  for (const k of wk) {
+    const a = (want as Record<string, unknown>)[k];
+    const b = (built as unknown as Record<string, unknown>)[k];
+    if (!Object.is(a, b)) return `${k}: ${show(a)} against ${show(b)}`;
+  }
+  return null;
+}
+
+function tallyGate(c: RouteCounts, resolved: ResolvedRef | null, value: ResolvedRef | null): ResolvedRef | null {
+  if (value === null) c.nulls++;
+  else if (typeof value === 'object') {
+    c.results++;
+    if (value === resolved) c.kept++;
+    else c.retargeted++;
+  }
+  return value;
+}
+
+function runKernelGate(kernel: KernelModule, id: number, resolved: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext): GateAnswer {
+  let session = sessionOfContext.get(context);
+  if (!session || session.ended) session = ANONYMOUS;
+  if (session.id === 0) session.id = newId(kernel);
+  if (!begin(kernel, session, ref)) return { kind: 'defer', reason: 'a reference the kernel cannot hold exactly' };
+  const saved = frame;
+  const here: Frame = { context, ref, iterators: null };
+  frame = here;
+  let buf: Buffer;
+  try {
+    const keeps = session.keeps;
+    buf = kernel.resolveRunGate!(session.id, session.begun!.serial, keeps, viewOf(kernel, context), keeps ? textViewOf(kernel, context) : 0,
+      session.epoch, session.generation, presenceOf(context, keeps), id, resolved.targetNodeId, resolved.confidence, resolved.resolvedBy, host);
+  } catch (error) {
+    return { kind: 'failed', error };
+  } finally {
+    frame = saved;
+    if (here.iterators) for (const it of here.iterators.values()) it.return?.();
+  }
+  return decodeGate(buf);
+}
+
+/**
+ * `reference`, a GATE of a resolved result (`(resolved, ref, context) =>
+ * ResolvedRef | null`), answered by the kernel's port where the binary lists
+ * it (`contractInfo().resolve`, run by `resolveRunGate`), the TypeScript
+ * function otherwise. The base's `routed` has no place for the result: this
+ * is its form for every gate at resolveOne's seam (docs/design/kernel-resolution.md,
+ * "The gate form").
+ *
+ * - `gate(resolved, ref)` false: the function's own first refusal applies and
+ *   the answer is `resolved` itself, with no crossing (check mode runs the
+ *   reference and requires exactly that object back, else a gate violation).
+ * - What crosses: the result's `targetNodeId`, `confidence` and `resolvedBy`
+ *   (a string the kernel cannot hold, or a confidence that is no number,
+ *   defers), and the reference, handed over as `routed` hands it.
+ * - What comes back: `keep` (the route returns the very object it was
+ *   handed), `null`, or `retarget` (the route returns `{ ...resolved,
+ *   targetNodeId }`, with `confidence` and `resolvedBy` too when the kernel
+ *   sets them): every field the gate does not set is the object's own,
+ *   `metadata` and `alsoTargets` included, by reference as the reference's
+ *   spread keeps them. A gate whose answer is none of these (a new object
+ *   with fields of its own) cannot use the form as it is.
+ * - Check mode: both engines; the answer is compared by identity for `keep`,
+ *   and field by field (the keys in order, each value by `Object.is`) for an
+ *   object that is not the one handed in; the reference object and the
+ *   result object must be as they were (no gate writes to either), and the
+ *   files noted (`noteModuleConfigFile`) the same set. The reference's answer
+ *   is returned.
+ * - Counts: as `routed`'s, and of the results, `kept` and `retargeted`.
+ */
+export function routedGate(
+  name: string,
+  gate: (resolved: ResolvedRef | null, ref: UnresolvedRef) => boolean,
+  reference: (resolved: ResolvedRef | null, ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null,
+): (resolved: ResolvedRef | null, ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null {
+  const c = countsOf(name);
+  return (resolved: ResolvedRef | null, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null => {
+    c.calls++;
+    const mode = scopedMode ?? resolveRouteMode();
+    const id = mode === 'off' ? undefined : kernelResolveIdAfterSwitches(name);
+    const kernel = id === undefined ? null : getKernel();
+    if (id === undefined || kernel === null || typeof kernel.resolveRunGate !== 'function') {
+      c.reference++;
+      return reference(resolved, ref, context);
+    }
+    if (!gate(resolved, ref)) {
+      c.gated++;
+      if (mode !== 'check') return resolved;
+      const want = reference(resolved, ref, context);
+      if (!Object.is(want, resolved)) {
+        c.gateViolations++;
+        throw new KernelResolveDifference(name, ref, `the gate kept back a result the function answers ${show(want)}`);
+      }
+      return want;
+    }
+    if (resolved === null || typeof resolved !== 'object' || !fitString(resolved.targetNodeId) || !fitString(resolved.resolvedBy) ||
+        typeof resolved.confidence !== 'number') {
+      c.deferred++;
+      noteDeferral(name, 'a result the kernel cannot hold exactly');
+      return tallyGate(c, resolved, reference(resolved, ref, context));
+    }
+    if (mode === 'check') return tallyGate(c, resolved, checkedGate(name, c, kernel, id!, resolved, ref, context, reference));
+    const got = runKernelGate(kernel, id!, resolved, ref, context);
+    if (got.kind === 'keep' || got.kind === 'null' || got.kind === 'retarget') {
+      c.answered++;
+      performEffects(context, got.effects);
+      return tallyGate(c, resolved, applyGate(resolved, got));
+    }
+    if (got.kind === 'failed') {
+      c.failed++;
+      if (!warned.has(name)) {
+        warned.add(name);
+        logWarn(`native kernel failed in ${name}; the TypeScript reference answers instead`, { error: String(got.error) });
+      }
+    } else {
+      c.deferred++;
+      noteDeferral(name, got.reason);
+    }
+    return tallyGate(c, resolved, reference(resolved, ref, context));
+  };
+}
+
+/** Both engines for one gate call (see `routedGate`); the reference's answer. */
+function checkedGate(
+  name: string,
+  c: RouteCounts,
+  kernel: KernelModule,
+  id: number,
+  resolved: ResolvedRef,
+  ref: UnresolvedRef,
+  context: ResolutionContext,
+  reference: (resolved: ResolvedRef | null, ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null,
+): ResolvedRef | null {
+  const before = snapshot(ref);
+  const resultBefore: RefState = { ...resolved };
+  const noted: string[] = [];
+  // The import memos' journal, as `checked` keeps it (a gate whose port reaches resolveImportPath meets the memo as the reference did).
+  const session = sessionOfContext.get(context);
+  const journal = !!session && session.keeps && !session.ended && typeof kernel.resolveCheckBegin === 'function';
+  if (journal && session!.id === 0) session!.id = newId(kernel);
+  if (journal) kernel.resolveCheckBegin!(session!.id);
+  let want: ResolvedRef | null;
+  try {
+    want = recordingEffects(context, noted, () => reference(resolved, ref, context));
+  } catch (error) {
+    if (journal) {
+      kernel.resolveCheckSwap!(session!.id);
+      kernel.resolveCheckEnd!(session!.id, true);
+    }
+    throw error;
+  }
+  if (journal) kernel.resolveCheckSwap!(session!.id);
+  const after = snapshot(ref);
+  restore(ref, before);
+  let got: GateAnswer = { kind: 'failed', error: new Error('the kernel did not run') };
+  const notedByHost: string[] = [];
+  const savedMode = scopedMode;
+  scopedMode = 'on';
+  try {
+    got = recordingEffects(context, notedByHost, () => runKernelGate(kernel, id, resolved, ref, context));
+  } finally {
+    scopedMode = savedMode;
+    restore(ref, after);
+    if (journal) kernel.resolveCheckEnd!(session!.id, got.kind === 'defer' || got.kind === 'failed');
+  }
+  if (got.kind === 'defer') {
+    c.deferred++;
+    noteDeferral(name, got.reason);
+    return want;
+  }
+  if (got.kind === 'failed') {
+    c.failed++;
+    throw new KernelResolveDifference(name, ref, `the kernel failed: ${String(got.error)}`);
+  }
+  let why = gateDifference(want, got, resolved);
+  if (why === null && !sameState(before, after)) why = `the reference wrote to the reference object: ${show(after)}`;
+  if (why === null && !sameState(resultBefore, { ...resolved })) why = 'the result object was written to';
+  if (why === null) {
+    const kernelNoted = [...notedByHost, ...got.effects.filter(([m]) => m === NOTE_MODULE_CONFIG_FILE).map(([, a]) => a)];
+    const a = [...new Set(noted)].sort();
+    const b = [...new Set(kernelNoted)].sort();
+    if (a.join('\0') !== b.join('\0')) why = `the reference noted ${show(a)}, the kernel ${show(b)}`;
+  }
+  if (why !== null) {
+    c.differences++;
+    throw new KernelResolveDifference(name, ref, why);
+  }
+  c.answered++;
+  return want;
+}
+
+/**
+ * The reference dropped one gate module's memos of `context` (`mask`: 1
+ * `clearTypeParameterMemos`, 2 `clearPythonOverloadMemos`, 4
+ * `clearSwiftTypeVisibility`): the kernel's of that view go too.
+ */
+export function dropKernelSeamMemos(context: ResolutionContext, mask: number): void {
+  const session = sessionOfContext.get(context);
+  const view = viewIds.get(context);
+  if (!session || session.id === 0 || view === undefined) return;
+  try {
+    getKernel()?.resolveDropSeamMemos?.(session.id, view, mask);
+  } catch {
+    // Nothing kept to drop.
+  }
+}
+
+/** Test support: the kernel's seam memo entries for the session a context reads for, per view. */
+export function kernelSeamMemoSizes(context: ResolutionContext): [number, [number, number, number]][] {
+  const session = sessionOfContext.get(context);
+  if (!session || session.id === 0) return [];
+  return JSON.parse(getKernel()?.debugResolveSeamMemoSizes?.(session.id) ?? '[]') as [number, [number, number, number]][];
+}
+
+/** Test support: the view id the kernel knows a context object by (undefined before its first run). */
+export function kernelViewIdOf(context: ResolutionContext): number | undefined {
+  return viewIds.get(context);
+}
+
+/** Test support: an override filter of the kernel run through `context` (callbacks alone): `(base, methods) => places kept`, and its drop. */
+export function kernelOverrideFilter(context: ResolutionContext): { call: (base: Node, methods: readonly Node[]) => number[]; drop: () => number[] } {
+  const kernel = getKernel();
+  if (!kernel?.debugResolveOverrideFilterNew) throw new Error('no kernel with debugResolveOverrideFilterNew');
+  const id = kernel.debugResolveOverrideFilterNew();
+  return {
+    call: (base, methods) => {
+      const saved = frame;
+      frame = { context, ref: { ...PROBE_REFERENCE }, iterators: null };
+      try {
+        const list = [base, ...methods];
+        return JSON.parse(kernel.debugResolveOverrideFilterCall!(id, presenceOf(context, false), writeNodes(list, 0), host)) as number[];
+      } finally {
+        frame = saved;
+      }
+    },
+    drop: () => kernel.debugResolveOverrideFilterDrop!(id),
+  };
 }
