@@ -360,6 +360,37 @@ function writtenCases() {
   });
   cases.push(v("`default` named, not a default import: the module's own `export default` (hasEsmDefaultExport)", 'Main', 'calls', namedDefault('export function helper() { return 0; }\nexport default function Main() { return 1; }\n')));
   cases.push(v('the same, a module that writes no `export default`: null', 'Main', 'calls', namedDefault('export function helper() { return 0; }\nexport function Main() { return 1; }\n')));
+  // ---- resolveSwiftTypePathCall ----
+  // A path of nested types, an extension's member, a module qualifier, a reducer's generated
+  // `State` / `Action`, and paths that fit nothing or two types.
+  for (const reducer of ['@Reducer\n', '']) {
+    const files = {
+      'S/API.swift': 'enum API {\n  enum PackageController {\n    enum GetRoute {\n      static func query() {}\n      struct Model {}\n    }\n  }\n}\n',
+      'S/Ext.swift': 'extension API.PackageController.GetRoute {\n  static func helper() {}\n}\n',
+      'S/Feature.swift': `${reducer}enum Path {\n  case detail(D)\n}\n`,
+      'S/Status.swift': 'struct HTTPStatus {\n  static let ok = 1\n}\n',
+    };
+    const at = reducer ? 1 : 0;
+    const nodes = [
+      node('enum:api', 'enum', 'API', 'API', 'S/API.swift', 'swift', 1, 8), node('enum:pc', 'enum', 'PackageController', 'API::PackageController', 'S/API.swift', 'swift', 2, 7),
+      node('enum:gr', 'enum', 'GetRoute', 'API::PackageController::GetRoute', 'S/API.swift', 'swift', 3, 6), node('method:query', 'method', 'query', 'API::PackageController::GetRoute::query', 'S/API.swift', 'swift', 4, 4),
+      node('struct:model', 'struct', 'Model', 'API::PackageController::GetRoute::Model', 'S/API.swift', 'swift', 5, 5),
+      node('class:gr.ext', 'class', 'GetRoute', 'GetRoute', 'S/Ext.swift', 'swift', 1, 3), node('method:helper', 'method', 'helper', 'GetRoute::helper', 'S/Ext.swift', 'swift', 2, 2),
+      node('enum:path', 'enum', 'Path', 'Path', 'S/Feature.swift', 'swift', 1 + at, 3 + at), node('member:detail', 'enum_member', 'detail', 'Path::detail', 'S/Feature.swift', 'swift', 2 + at, 2 + at),
+      node('struct:status', 'struct', 'HTTPStatus', 'HTTPStatus', 'S/Status.swift', 'swift', 1, 3), node('property:ok', 'property', 'ok', 'HTTPStatus::ok', 'S/Status.swift', 'swift', 2, 2),
+    ];
+    const other = [...nodes, node('method:other.query', 'method', 'query', 'Other::GetRoute::query', 'S/Other.swift', 'swift', 1, 1)];
+    const call = (title, name, data = { nodes, files }) => cases.push(['resolveSwiftTypePathCall', `${title}${reducer ? ' (@Reducer)' : ''}`, ref(name, 'S/Use.swift', 'swift', 1, 0, ''), data]);
+    call('a static method on a path of nested types', 'API.PackageController.GetRoute.query');
+    call('a nested type constructed', 'API.PackageController.GetRoute.Model');
+    call('a path shortened by its namespace', 'PackageController.GetRoute.query');
+    call('a member of an extension of the path', 'API.PackageController.GetRoute.helper');
+    call('a module qualifier', 'Vapor.HTTPStatus.ok');
+    call('a reducer\'s State case', 'Path.State.detail');
+    call('a reducer\'s Action case', 'Path.Action.detail');
+    call('nothing on the path', 'API.Missing.call');
+    call('two types on the path', 'GetRoute.query', { nodes: other, files });
+  }
   return cases;
 }
 
@@ -535,6 +566,7 @@ async function main() {
     isCppConstructorRef: req(join(dist, 'resolution/cpp-constructor.js')).isCppConstructorRefReference,
     matchCppConstructor: req(join(dist, 'resolution/cpp-constructor.js')).matchCppConstructorReference,
     matchShopifyThemeFile: req(join(dist, 'resolution/shopify-themes.js')).matchShopifyThemeFileReference,
+    resolveSwiftTypePathCall: req(join(dist, 'resolution/swift-type-visibility.js')).resolveSwiftTypePathCallReference,
     resolveViaImport: req(join(dist, 'resolution/import-resolver.js')).resolveViaImportReference,
   };
   const cases = [];

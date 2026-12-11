@@ -71,19 +71,73 @@ pub mod via_import_steps;
 // isDartLocallyBound, nameColumn): leaves a later port calls with a file's text and lines.
 pub mod dart_local_scope;
 
+// The seam gates (RES-9): type-parameters.ts, override-parameters.ts,
+// python-overloads.ts and swift-type-visibility.ts, with the gate form of the
+// route (`seam_gates.rs`: a function of a resolved result).
+pub mod override_parameters;
+pub mod python_overloads;
+pub mod seam_gates;
+pub mod swift_type_visibility;
+pub mod type_parameters;
+
 use context::Context;
 use outcome::{Outcome, Ref};
 
 /// The functions this binary answers, by the reference's name, in the order
 /// `resolveRun` numbers them (`contractInfo().resolve`). Append only within
 /// one binary's life; the route numbers them by this list, not by its own.
-pub const RESOLVE: [&str; 7] =
-    ["isCppConstructorRef", "matchCppConstructor", "matchShopifyThemeFile", "isJsSuperCallSite", "matchJsSuperCall", "resolveImportPath", "resolveViaImport"];
+pub const RESOLVE: [&str; 11] = [
+    "isCppConstructorRef",
+    "matchCppConstructor",
+    "matchShopifyThemeFile",
+    "isJsSuperCallSite",
+    "matchJsSuperCall",
+    "resolveImportPath",
+    "resolveViaImport",
+    // RES-9: the seam gates (the gate form) and a call through a Swift type path.
+    "gateTypeParameter",
+    "preferPythonImplementation",
+    "gateSwiftTypeTarget",
+    "resolveSwiftTypePathCall",
+];
 
 /// The functions of `RESOLVE` that take strings, not a reference
 /// (`routedStrings` in kernel-route.ts; `resolveRunStrings`): a function of up
 /// to three strings and a context that answers a string or null.
 pub const STRING_FORM: [&str; 1] = ["resolveImportPath"];
+
+/// The functions of `RESOLVE` that take a resolved result too (`routedGate` in
+/// kernel-route.ts; `resolveRunGate`): a gate of the result another step
+/// resolved, answering a `seam_gates::GateOutcome`.
+pub const GATE_FORM: [&str; 3] = ["gateTypeParameter", "preferPythonImplementation", "gateSwiftTypeTarget"];
+
+/// Run the gate `RESOLVE[id]` on the result `input` for reference `r`. Each
+/// gate refuses as its reference does first (a result that is not null reaches
+/// it: the route keeps a null back).
+pub fn run_gate(id: u32, input: &seam_gates::GateInput, r: &Ref, context: &dyn Context) -> seam_gates::GateOutcome {
+    use seam_gates::GateOutcome;
+    match RESOLVE.get(id as usize).copied() {
+        Some("gateTypeParameter") => type_parameters::gate_type_parameter(input, r, context),
+        Some("preferPythonImplementation") => {
+            if r.language != "python" {
+                return GateOutcome::Keep;
+            }
+            python_overloads::prefer_python_implementation(input, context)
+        }
+        Some("gateSwiftTypeTarget") => {
+            if r.language != "swift" || r.reference_kind == "imports" {
+                return GateOutcome::Keep;
+            }
+            swift_type_visibility::gate_swift_type_target(input, r, context)
+        }
+        _ => GateOutcome::Defer(format!("no gate {id}")),
+    }
+}
+
+/// `run_gate` under the guards of `guarded_run`.
+pub fn guarded_run_gate(id: u32, input: &seam_gates::GateInput, r: &Ref, context: &dyn Context) -> Result<seam_gates::GateOutcome, String> {
+    crate::panic_guard::catch(|| crate::stack::run_guarded(0, || Ok(run_gate(id, input, r, context))))
+}
 
 /// The languages `resolveImportPath`'s gate passes (`LANGUAGES` of types.ts):
 /// any other string would index `EXTENSION_RESOLUTION` with a name such as
@@ -159,6 +213,9 @@ pub fn run(id: u32, r: &Ref, context: &dyn Context) -> Outcome {
         Some("isJsSuperCallSite") => Outcome::Bool(js_super_calls::is_js_super_call_site(r, context)),
         Some("matchJsSuperCall") => js_super_calls::match_js_super_call(r, context),
         Some("resolveViaImport") => via_import::resolve_via_import(r, context),
+        Some("resolveSwiftTypePathCall") => swift_type_visibility::resolve_swift_type_path_call(r, context),
+        // A gate is run by `run_gate`, with the result it gates.
+        Some(name) if GATE_FORM.contains(&name) => Outcome::Defer(format!("{name} is a gate")),
         // A string-form function is run by `run_strings`, never on a reference.
         _ => Outcome::Defer(format!("no function {id}")),
     }
@@ -178,6 +235,11 @@ pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
     if let Some(out) = strip::debug_step(name, text, arg) { return out; }
     if let Some(out) = jsx_code::debug_step(name, text, arg) { return out; }
     if let Some(out) = cpp_raw_strings::debug_step(name, text, arg) { return out; }
+    // RES-9's readers (before python_modules, which takes every `json:` name it is handed).
+    if let Some(out) = type_parameters::debug_step(name, text, arg) { return out; }
+    if let Some(out) = override_parameters::debug_step(name, text, arg) { return out; }
+    if let Some(out) = python_overloads::debug_step(name, text, arg) { return out; }
+    if let Some(out) = swift_type_visibility::debug_step(name, text, arg) { return out; }
     if let Some(out) = python_modules::debug_step(name, &js::units(text), arg) { return out; }
     if let Some(out) = via_import_steps::debug_step(name, text, arg) { return out; }
     let units = js::units(text);
@@ -319,7 +381,8 @@ mod tests {
             assert_eq!(got, want, "{}: {}", name, case.get("title").and_then(Json::as_str).unwrap_or(""));
             *by_function.entry(name.to_string()).or_default() += 1;
         }
-        for name in RESOLVE.iter().filter(|n| !STRING_FORM.contains(n)) {
+        // A gate takes a result as well as the reference: its cases are the seam gates' test file's.
+        for name in RESOLVE.iter().filter(|n| !STRING_FORM.contains(n) && !GATE_FORM.contains(n)) {
             assert!(by_function.get(*name).copied().unwrap_or(0) >= 5, "{name} has cases");
         }
     }

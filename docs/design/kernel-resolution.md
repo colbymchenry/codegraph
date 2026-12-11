@@ -2812,3 +2812,407 @@ a call, the two splits swapped) are refused by the test file's quirk cases and b
 where both ways of lines are compared, and by nothing generated: no random or enumerated text has a
 call on the line after a dot. `lineStarts` in bytes reached the random texts' and the enumeration's
 non-ASCII units and the real files, never the ASCII grammar.
+
+## The gate form, and the seam gates
+
+Four modules of `src/resolution/` stand alone in the call graph (their closure is themselves,
+`nodes-around.ts` and the context) and are ported whole: `type-parameters.ts`,
+`override-parameters.ts`, `python-overloads.ts` and `swift-type-visibility.ts`. Three of their
+functions are gates at `resolveOne`'s seam: each takes the result another step resolved and answers
+that result, `null`, or the result moved to another target. The base's `routed` has no place for
+the result, so they are routed by a third form of the route.
+
+### `routedGate`
+
+```ts
+export const preferPythonImplementation = routedGate('preferPythonImplementation', (r, ref) => !!r && ref.language === 'python', preferPythonImplementationReference);
+```
+
+`routedGate(name, gate, reference)` (kernel-route.ts) wraps a function
+`(resolved: ResolvedRef | null, ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null`;
+the name is listed in `RESOLVE` and in `GATE_FORM` (resolve/mod.rs), and the kernel runs it through
+`resolveRunGate` (lib.rs) and `run_gate` (mod.rs), a Rust function
+`(&GateInput, &Ref, &dyn Context) -> GateOutcome` (resolve/seam_gates.rs). A call:
+
+1. **Off**: the reference, as `routed`.
+2. **The gate** `gate(resolved, ref)` false: the function's own first refusal, so the answer is
+   `resolved` itself, with no crossing. Check mode runs the reference on every such call and
+   requires the very object back (`Object.is`), else a gate violation, which throws.
+3. **What crosses**: the reference, handed over as `routed` hands it (`resolveBegin`), and of the
+   result only what a gate reads: `targetNodeId`, `confidence`, `resolvedBy` (`GateInput`). A
+   result whose id or `resolvedBy` holds a lone surrogate, or whose confidence is no number,
+   defers. None of the three gates here reads more than `targetNodeId` of the result
+   (`byName`, `original`, `metadata`, `alsoTargets`, `edgeKind`: never; see each section).
+4. **What comes back**, a closed set (`GateOutcome`, `encode_gate`, `decodeGate`):
+   - `Keep`: the route returns the very object it was handed (the reference's `return result`);
+   - `Null`: `null`;
+   - `Retarget { target_node_id, confidence?, resolved_by? }`: the route returns the reference's
+     own spread, `{ ...resolved, targetNodeId }` (with `confidence` and `resolvedBy` when the
+     port sets them): every other field is the object's own, in its place and by reference
+     (`metadata` and `alsoTargets` are the same objects, as the reference's spread keeps them);
+   - `Defer(reason)`: the reference answers, and the call is counted.
+   A gate whose answer is none of these (an object with fields of its own) cannot use the form as
+   it is; check mode would show it (below).
+5. **Effects** ride after the record as in `resolve_run`'s, and the route performs them through the
+   same `performEffects` as `routed` (one function: a later package that adds an effect adds it
+   there, for every form).
+6. **Check mode** (`checkedGate`, the reference called at one place): both engines; a `keep` is
+   compared by identity, an object that is not the one handed in key by key (the keys in order,
+   each value by `Object.is`, so a retarget that loses, adds or replaces a field differs), `null`
+   as `null`; the reference object and the result object must be unwritten after both runs; the
+   files noted (`noteModuleConfigFile`) compared as sets; the import-path journal kept as in
+   `checked`. The reference's answer is returned.
+7. **Counts**: `routed`'s, and of the results `kept` (the very object) and `retargeted`.
+
+`resolveSwiftTypePathCall(ref, context)` has the base's form: `routed(name, () => true, reference,
+null)` (no first refusal reads the reference alone; the name matcher calls it only for a name
+`SWIFT_TYPE_PATH_CALL` matches).
+
+**Views.** Each gate is handed `this.context` at `resolveOneIn`, which while `resolveOneWith` runs a
+view IS that view (the mockless view, a class-expression-free view): a target only a view knows is
+asked of that view, as the reference asks it, because `JsContext` calls back into the very object.
+The seam memos are kept per view (below).
+
+### For the next gate: routing it with this form
+
+1. Rename the function `fooReference` and export
+   `const foo = routedGate('foo', gate, fooReference)`; the gate is exactly its first refusals (the
+   null result, the language, the kind).
+2. Port it as `fn foo(input: &GateInput, r: &Ref, ctx: &dyn Context) -> GateOutcome`, answering
+   `Keep` where the reference returns its argument, `GateOutcome::to(id)` (or `Retarget` with
+   `confidence` / `resolved_by`) where it returns `{ ...result, targetNodeId: id, … }`.
+3. Append the name to `RESOLVE` and `GATE_FORM` and add its arm to `run_gate`.
+4. If it has an effect (`rememberNode`), push it as an effect and extend `performEffects` and the
+   check's comparison; if it reads more of the result than the three fields, extend `GateInput`,
+   `resolveRunGate`'s arguments and `runKernelGate`.
+
+### The ports
+
+| Reference | Port | Routed |
+|---|---|---|
+| `gateTypeParameter` (with `scalaMemberInScope`, `isMemberOfDefault`, `enclosingDeclarations`, `declaredTypeParameters`, `declaredValueParameters`, `nameIndex`, `collect`, `matchingBracket`, `splitTopLevel`, `isOpener`, `isCloser`) | `resolve/type_parameters.rs` | gate form |
+| `typeParametersInScope(node, context)` | `type_parameters::type_parameters_in_scope` | leaf (its TypeScript caller stays) |
+| `preferPythonImplementation` (with `implementationOf`, `overloadSpellings`, `isOverloadStub`) | `resolve/python_overloads.rs` | gate form |
+| `gateSwiftTypeTarget` (with `writtenName`, `writtenPath`, `fitsPath`, `sharedDirs`, `declarationFor`, `bareScopeDepth`, `parentPath`, `inheritedTypeNames`, `declaredSupertypes`, `blankSwiftCommentsAndStrings`) | `resolve/swift_type_visibility.rs` | gate form |
+| `resolveSwiftTypePathCall` (with `ownerPath`, `extendedPath`, `moduleQualified`, `isReducerEnum`) | the same | reference form |
+| `swiftExtendedConformances`, `isSwiftExtension`, `declaresExtension` | the same | leaves |
+| `SWIFT_TYPE_PATH_CALL` (the name matcher's test of which calls reach the path call) | `swift_type_visibility::is_swift_type_path_call` | leaf, no caller yet; compared through `debugResolveStep('swPathCall')` on every text of up to four tokens of `Self`, capitalized and lower words, dots, digits, `_`, an empty part and odd units |
+| `overrideFilter(context)` (with `compareTypes`, `fitsWithTypeParameters`, `looseType`, `parameterTypes`, `parameterList`, `csharpParameterList`, `blankCsharpTrivia`, `parameterType`, `csharpParameterType`, `normalizeType`, `stripAnnotations`, `splitParameters`, `topLevelIndex`, `parenGroups`, `closingBracket`, `closingQuote`) | `resolve/override_parameters.rs` (`OverrideFilter`) | leaf |
+
+**The three gates' route gates** are each function's refusals that read the reference alone:
+`preferPythonImplementation` a null result or a reference that is not Python; `gateSwiftTypeTarget`
+a null result, a reference that is not Swift, or an import; `gateTypeParameter`
+(`mayGateTypeParameter`) passes a Scala reference always, a C++ name qualified by a name
+(`/^[A-Za-z_]\w*::/`), and a type reference (`references`, `type_of`, `returns`, `instantiates`) of a
+generic language whose name is `/^[A-Z][A-Za-z0-9_]*$/`; every other call the reference answers
+`result`, which is `resolved` itself for every language but Scala. The Rust functions keep their own
+refusals, so the data entry answers `Keep` for a call the route would keep back. Measured in check
+mode (calls / kept back / answered, one thread, before and after this gate; gate violations 0 after):
+pallets/click 9,771 / 4,845 / 4,926, then 9,771 / 9,771 / 0; square/okio 28,395 / 15,546 / 12,849,
+then 28,395 / 27,740 / 655; colinhacks/zod 69,029 / 40,857 / 28,172, then 69,029 / 65,511 / 3,518;
+nlohmann/json 72,547 / 43,925 / 28,622, then 72,547 / 66,352 / 6,195; typelevel/cats 79,454 / 37,923 /
+41,531, then 79,454 / 37,939 / 41,515 (Scala always crosses). With the resolver workers (click, okio,
+zod, pydantic) the same counts as one thread, no difference, no violation.
+
+**The branch counts** (`seam_gates::branch`, the proof's per-branch table) are kept only when a
+thread asks (`resolveSeamBranchCounting(true)`: the route asks when `CODEGRAPH_KERNEL_RESOLVE_STATS`
+names a counts file, the harness and the test file ask): otherwise each answer costs one test of a
+thread-local flag.
+
+**Left as leaves, and why.** `swiftExtendedConformances` and `isSwiftExtension` are called inside
+the context itself (the resolver's `getSupertypes` member) and by the Swift name matcher: a routed
+form with a node in would cross back into the kernel from inside a host callback, for a function
+the memo answers after its first call; the supertype port calls the Rust functions directly.
+`overrideFilter`'s calls come from the override pass with lists it makes per class (the encode-once
+cache never holds them), so a crossing per call would encode the base and the methods afresh where
+the reference answers most calls from its two maps; the pass's port calls `OverrideFilter`
+directly. `typeParametersInScope` and `declaresExtension` keep their TypeScript callers (the override
+filter, the viewer). Each leaf has debug entries (`debugResolveStep`, `debugResolveOverrideFilter*`,
+and `debugResolveLeafOnData` for `swiftExtendedConformances`, `isSwiftExtension` and
+`typeParametersInScope` on a context given as data) that run it on the reference's own inputs.
+
+**What each gate reads of the result**: `gateTypeParameter` reads `resolved.targetNodeId` (in
+`scalaMemberInScope` and `isMemberOfDefault`) and spreads the result once (`{ ...result, targetNodeId }`);
+`gateSwiftTypeTarget` reads `result.targetNodeId` and spreads; `preferPythonImplementation` reads
+`resolved.targetNodeId` and spreads. None reads `byName`, `original`, `metadata`, `alsoTargets`,
+`edgeKind`, `confidence` or `resolvedBy` (their source holds no other property access on the
+result), and none writes to the result or the reference.
+
+**Writes and effects.** None of the four modules writes to the reference object, to the result, or
+to the context (no `rememberNode`, no `noteModuleConfigFile`): their only state is their memos.
+Check mode compares the reference object and the result object before and after both runs.
+
+### The memos, and where they live
+
+| Reference memo | Cleared in the reference | In the kernel |
+|---|---|---|
+| `memos`, `valueMemos` (type-parameters.ts, by node id) | `clearTypeParameterMemos(context)` | `SeamMemos::type_parameters` |
+| `RUNS_INSTEAD` (python-overloads.ts, by target id) | `clearPythonOverloadMemos(context)` | `SeamMemos::python` (and its table of each scope of overloads, below) |
+| `Memo` (swift-type-visibility.ts: `extension`, `declaration`, `conformances`, `clauses`, `inherited`, `owners`) | `clearSwiftTypeVisibility(context)` | `SeamMemos::swift` |
+| `overrideFilter`'s `types` and `scopes` | with the closure (one run of the override pass) | `OverrideFilter`, the value |
+
+`SeamMemos` is kept per session and per view (`Session::seam_memos`, js_context.rs), one per context
+object as the reference keeps one per object, and dropped when the reference's become unreachable:
+each clear function calls `dropKernelSeamMemos(context, mask)` (`resolveDropSeamMemos`: 1 type
+parameters, 2 Python overloads, 4 Swift types, only that module's), and `releaseKernelViews` (the
+resolver's `clearCaches`, where it lets go of its views) drops every view's but the resolver's own
+(`resolveDropSeamMemosExcept`). Never by the epoch, nor the budget. A run that defers or fails drops
+its view's seam memos (a callback that failed may have left answers computed from nothing; they are
+caches). A context that keeps nothing (a context no resolver made) gets empty memos per call
+(`memos_of`). `DataContext` keeps one per object.
+
+The Python port keeps, beside `RUNS_INSTEAD` and under the same memo (so for exactly as long), one
+table per scope of overloads (file, name, kind, qualified name): the scope sorted as the reference
+sorts it (stable, by start line), each member's stub-ness, and from each place the first that is
+no stub. It is made from what the reference reads for any def of that scope (the file's nodes of
+that name, its lines, its imports), which do not change before the memo is dropped.
+
+`OverrideFilter`'s two maps are fields of the value one `overrideFilter(context)` call makes: they
+cannot outlive it, so a file changed between two runs of the pass is read afresh by the next.
+
+### What the pipeline package will replace
+
+The per-reference pipeline (`resolveOne` in Rust) calls `gate_type_parameter`,
+`gate_swift_type_target` and `prefer_python_implementation` directly on its `Resolved`, in the
+reference's order (`gateTargetKind`, then Swift, then type parameters, then Dart's local gate; the
+Python one after `preferGoBuildTwin`), and `GateInput` becomes the pipeline's own result; the three
+`routedGate` wrappers and their crossings go. The supertype port calls `swift_extended_conformances`
+and `is_swift_extension`; the Swift name matcher `resolve_swift_type_path_call` (and
+`is_swift_type_path_call`, `SWIFT_TYPE_PATH_CALL` by hand); the override pass `OverrideFilter`.
+
+### Patterns, Unicode and V8
+
+Every pattern of the four modules is written by hand beside its source (each module's comment lists
+them and argues each reading); none goes through the regex layer, so none waits on a tier or reads
+the V8 profile. None has `u` or `i`; `\s` and `trim()` are JavaScript's fixed set (`jstext::is_space`),
+`\w` and `\b` ASCII; no case mapping and no Unicode property is read. So no answer of these modules
+depends on the running Node's Unicode or V8 version, and none defers for it.
+
+Patterns **built from a project's data**, each matched by hand for any value the reference can build:
+the Scala import test (`scala_imports`: the owner and target names, each `/^[A-Za-z_]\w*$/`, the test
+asked only then), `fitsWithTypeParameters`' pattern (`glob_match`: literal pieces and runs of one or
+more units that are no line terminator, from a base type up to 200 units; past 200, a plain search
+for each type parameter between non-`[\w$]` units), C#'s name pattern (`csharp_name_open`, from the
+method's name, empty included), and the Swift chain `^((?:SEG)+)NAME\b` (`qualifier_chain`, from the
+reference's name). The layer's backup tier is never reached.
+
+**Not exact.** One answer only: `declarationFor` spreads every candidate's depth into `Math.max`,
+which throws past V8's limit of arguments; past 16,384 candidates the port defers (never met).
+
+### Where the reference reads more than the text
+
+The port gives the same answers in time linear in the text (the growth table below measures both):
+`matchingBracket` and `splitTopLevel` read from each `<` of a head to its close, so nested lists before
+a name, or `template <` nested above a C++ head, cost the square of the nesting (`Brackets` matches
+every bracket of a text once); the Scala import test re-reads an open brace's text from each import
+inside it (the next `}` and the qualifying names are indexed once); `looseType` passes over a type once
+per level of nesting (matched pairs taken in one pass); `normalizeType`'s qualifier pattern reads a
+`[\w$]` run from each start inside it (one read per run); `splitParameters`,
+`csharpParameterType` and `stripAnnotations` slice the rest of the list after each item; the
+string-literal pattern of a Swift head reads to the end of the line from each `"` that no quote closes
+(the scan's answer from each place is read backwards once); `isOverloadStub`, for a name with N stubs,
+is asked of every stub below each one (the scope's table answers each once).
+
+### How it was proven
+
+- **Check mode over real projects** (`scripts/resolve-parity.mjs`, one resolution thread, cloned
+  shallow; calls / gated / answered for each function, deferred, differences, gate violations and
+  failures 0 on every project): 60 projects. `gateTypeParameter`, `preferPythonImplementation` and
+  `gateSwiftTypeTarget` are called for every resolved reference (3,278,947 calls each), and answered
+  past their gates 1,441,069, 245,095 and 167,407 times; `resolveSwiftTypePathCall` 2,643 calls, all
+  answered. Projects (language: owner/repo @ commit): Scala: typelevel/cats @ f5b36d25, circe/circe @
+  a0b1292f, com-lihaoyi/fastparse @ 475d042b, scopt/scopt @ 59877724; Java: google/gson @ b222bd63,
+  square/javapoet @ b9017a95, square/retrofit @ 4ae48f58, spring-projects/spring-petclinic @ 1a87d298;
+  Kotlin: square/okio @ f0e3f479, square/moshi @ aa414fc5, coil-kt/coil @ ca468d05, JakeWharton/timber @
+  91ee0460; C#: App-vNext/Polly @ b10be127, AutoMapper/AutoMapper @ 6fb123e2, jbogard/MediatR @
+  1fad4c7a, serilog/serilog @ 85e3cbad; TypeScript: colinhacks/zod @ 9758cb66, jaredpalmer/formik @
+  91475adb, pmndrs/zustand @ e76346b3, sindresorhus/ky @ 1feef4d0; Swift: Alamofire/Alamofire @
+  e2b7fd32, pointfreeco/swift-composable-architecture @ bf66bd83, vapor/vapor @ b486a146,
+  nalexn/clean-architecture-swiftui @ 9eca97b8, SwiftPackageIndex/SwiftPackageIndex-Server @ cdbbf58d,
+  home-assistant/iOS @ fe40fbb9, pointfreeco/isowords @ c727d3a7, pointfreeco/pointfreeco @ 6ca74243,
+  pointfreeco/syncups @ 170bc1ad; Rust: tokio-rs/axum @ d88cac27, serde-rs/serde @ 0233d417,
+  BurntSushi/ripgrep @ 3e85c6c1, dtolnay/anyhow @ d31ea481; Dart: dart-lang/http @ d3063afd,
+  felangel/bloc @ 77b719ce, rrousselGit/riverpod @ a16873f9, jonataslaw/getx @ a294d2fb; Go: samber/lo @
+  9996d8ff, gin-gonic/gin @ eb4d4b52, go-chi/chi @ 7a71d409, spf13/cobra @ adbc8813; C++: google/leveldb
+  @ 29465588, fmtlib/fmt @ f66293d7, nlohmann/json @ 0d64be77, gabime/spdlog @ e6a32f33,
+  protocolbuffers/protobuf @ 4fdea425; VB.NET: IridiumIO/CompactGUI @ a71142fd, kimmknight/remoteapptool
+  @ 9c97cbde, Fleex255/PolicyPlus @ e26bca2f, AAndyProgram/SCrawler @ 161e53f6; ArkTS:
+  AlkaidLab/moonlight-harmony @ a2c600e6, YuanChu-Tec/JMComic-HarmonyOS @ dbd73323, mason173/aira-browser
+  @ d2cfcf0a, miramira8295/Petrelgram @ 876838cd; Python: pydantic/pydantic @ af63680d, python-attrs/attrs
+  @ 024bf014, pallets/click @ 656c391b, pallets/markupsafe @ 4e111271, sqlalchemy/sqlalchemy @ 99a14215,
+  pandas-dev/pandas-stubs @ af46aedf.
+- **Each branch answered** (the kernel's own count of the branch each answer took, the same runs):
+
+  | Branch | Answers |
+  |---|---|
+  | `gateTypeParameter`: kept, no type reference / not a capitalized name / no type parameter of the name | 1,122,841 / 45,603 / 255,130 |
+  | `gateTypeParameter`: a type parameter (null) | 273 |
+  | `gateTypeParameter`: Scala value parameter / out of scope, no type / none in scope / retarget | 2,651 / 785 / 13,371 / 185 |
+  | `gateTypeParameter`: C++ template parameter (null) / member of the default (kept) | 230 / 0 |
+  | `preferPythonImplementation`: memo / not a Python def / one def of the name / no stub | 213,880 / 16,797 / 13,838 / 207 |
+  | `preferPythonImplementation`: stub, implementation below / stub, none below | 373 / 0 |
+  | `gateSwiftTypeTarget`: not a Swift type / bare, in scope / qualified, fits | 72,575 / 50,968 / 835 |
+  | `gateSwiftTypeTarget`: no declaration / another declaration / its own declaration | 25,862 / 17,167 / 0 |
+  | `resolveSwiftTypePathCall`: a member / a nested type / a reducer's case / nothing on the path | 580 / 152 / 24 / 1,887 |
+
+  Four branches answered fewer than fifty times on real code: a C++ name qualified by a template
+  parameter whose default class owns the target (no project reached it with a resolved target), a
+  Python stub with no implementation below (the `.pyi` stubs of pandas-stubs and attrs are not where
+  their callers' references land), a Swift declaration that is the target itself (a target out of
+  scope whose only declaration is itself), and a reducer's case through `Path.State` (24, in the
+  Composable Architecture's own examples). Each is taken by the generated data cases of the test file
+  and by the branch projects (below), both engines agreeing.
+- **With the resolver workers on** (`--pool`: zod, pydantic, the Composable Architecture, okio; every
+  thread's counts added, 3 to 5 threads): 286,045 calls of each gate, the same answers, 0 differences.
+- **The override pass**, call by call (`scripts/resolve-seam-gates-harness.mjs override`: every
+  `overrideFilter(ctx)(base, methods)` of an index answered by the reference and by `OverrideFilter`
+  through the same context, the methods kept compared in order and by identity): 30 Java, Kotlin, C# and
+  Scala projects (the 16 above of those languages, google/guava, apache/commons-lang,
+  apache/commons-collections, Kotlin/kotlinx.coroutines, JamesNK/Newtonsoft.Json, nodatime/nodatime,
+  square/okhttp, JetBrains/Exposed, eclipse/eclipse-collections, spring-projects/spring-framework,
+  apache/kafka, jOOQ/jOOQ, hibernate/hibernate-orm, apache/lucene): 27,028 calls, 22,873 where the
+  filter drops a method, 33 with a method in another language than the base's (a Kotlin class over a
+  Java interface: okhttp, spring-framework, kafka), 0 differences. Scala bases never reach the pass
+  (its languages are those of `IFACE_OVERRIDE_LANGS`).
+- **The readers, function against function** (`scripts/resolve-seam-gates-proof.mjs`; the reference
+  is the compiled module with its inner functions handed out, the port `debugResolveStep`):
+  every text of up to 4 tokens of each reader's vocabulary (5 for Go heads and C++ defaults, 3 for
+  parameter lists and Swift heads), with CRLF where a text holds a line end: 18,049,692 heads through
+  `declaredTypeParameters` under eleven languages and C++, 16,545,551 through
+  `declaredValueParameters`, 2,727,122 `nameIndex`, 1,898,715 Go and 286,617 C++ heads, 133,561 Scala
+  import texts, 756,156 defaults, 1,599,364 types each through `normalizeType` and `looseType`, 799,682
+  `fitsWithTypeParameters`, 399,841 `compareTypes`, 43,930 parameter lists through each of
+  `stripAnnotations`, `splitParameters`, `parenGroups`, `topLevelIndex` (175,720 `parameterType`,
+  263,580 signatures), 467,601 C# texts blanked and 528,301 C# heads read, 134,222 decorator runs, 27,755
+  Swift heads through each Swift reader, 215,266 written names; 200,000 random texts a family with odd
+  units (lone surrogates, U+2028, NUL, CRLF; 18,194,150 inputs in all); and every file of 17 real
+  projects (10,961 files) as written, with CRLF and twice damaged (11,445,422 inputs). The enumeration is
+  46,959,466 inputs in all. 0 differences.
+- **The shared cases** (`scripts/kernel-resolve-cases.mjs`): 18 written cases of
+  `resolveSwiftTypePathCall` (a path of nested types, an extension's member, a module qualifier, a
+  reducer's `State` and `Action`, nothing or two types on the path, with and without `@Reducer`) join
+  `cases.json`, each answered by the reference, the port on data and the route in check mode
+  (`kernel-resolve-parity.test.ts`) and by the Rust unit test. The three gates take a result as well as
+  the reference, which the shared case's shape does not carry: their cases are the seam test file's.
+- **Every gate on generated data** (`scripts/resolve-seam-gates-data.mjs`: contexts written as data
+  over every value each condition turns on, one context for every call of a case so the memos live
+  across calls): 46,771 `gateTypeParameter` calls, 34,506 `preferPythonImplementation`, 30,549 Swift
+  `gateSwiftTypeTarget` calls over the written shapes and 21,000 over 3,500 random small Swift projects,
+  with 868 and 10,500 `resolveSwiftTypePathCall` calls over the same two sets (`swiftRandomCases`:
+  nodes of every kind under nested paths of a few names, framework-style qualified names, files of
+  a few directories whose lines are heads, extensions, cases, attributes and sites; references bare
+  and qualified, at their columns and off them); the leaves on their own data (21,306 calls, every node asked);
+  0 differences. The same data runs through the routed gates in check mode (every fourth case): no
+  difference and no gate violation, which holds each route gate to the calls the reference answers
+  with `resolved` itself.
+- **The reference broken, piece by piece, against the test file.** Each break is a one-line change
+  of the compiled reference in `dist/`, which a scratch copy's `src/resolution/<module>.ts`
+  re-exports; the test file runs alone in it (one process, one worker, under a 180-second limit, its
+  five slowest tests left out: the time test, the captured projects, the override pass's child
+  process, the projects with CRLF and the branch roll-up). 211 breaks over the four modules
+  (type-parameters 69, override-parameters 65, python-overloads 18, swift-type-visibility 59) and a
+  no-op control, which passes. 202 change an answer; the test file notices 200 of them with a failing
+  test, and one loops (a value-parameter list never closed, its `break` made a `continue`: stopped at
+  the limit; the bounds suite's 40-line `def` is the input that never ends). The first round noticed
+  143 and the loop. The file then gained what each missed break showed it lacked: every head read
+  under each name it writes, keywords with no name after them (`class Foo<class, typename>`,
+  `<out T, in U, out>`), overlapping occurrences for `nameIndex`, Go functions beside methods, Scala
+  sites off their column or after `. `, targets of another language, containers ending above the
+  target, members on the owner's first line, a namesake around the site, owners and targets whose
+  names are not words, declared names with digits, C++ `T:m`; for the override filter bases of
+  languages it reads no types of, bases inside generic classes, signatures whose list is not first,
+  C# starts past the file and ends above the start, attributes that name the method, `x@Put`,
+  `@$"…"`, `in` before `this` or `scoped`, `;` and `<=` in a list, a type parameter filled with
+  nothing, angles that close twice, and the reader suites holding the reference to no throw; a
+  reference of another language for the Python gate; for Swift type aliases, a struct whose line
+  opens `extension`, chains and cycles of supertypes, framework-style qualified names, a deeper
+  namesake, raw strings with backslashes, the type-path call's shapes and the random projects; the
+  leaves' own test; the routed gates in check mode on the data. Run again, every one of the 59 is
+  noticed. The nine that change no answer: the target dropped from the in-scope list it is filtered
+  out of anyway (its own scope test is the one that failed); the same list returned as a copy; a C#
+  end above the start, which slices nothing either way; one def in its scope, which has nothing
+  below; a def on the stub's own line, which reads the stub's decorators; an empty parent path, read
+  as none; a string compared with `undefined`; the declaration found being the target itself, which
+  the early return's own scope test rules out; two enums opening on one line, which read the same
+  lines. The one not noticed then, `SWIFT_TYPE_PATH_CALL` without its `(?!Self\.)`, is now compared
+  through its port's debug step (below).
+- **The reference broken by rule (second round).** A review broke the compiled reference 369 ways
+  of its own choosing; the file then missed 40. The second round widened the file with each of them
+  and its neighbours (every member of every list and set in a case of its own, every bound at, below
+  and above, every condition with a case only it decides) and broke all four compiled modules once
+  per piece by rule (a generator over the compiled modules' syntax trees: each `===`/`!==`, `<`/`<=`, `&&`/`||` turned; each
+  conjunct and disjunct dropped; each `!` dropped; each `+ 1`/`- 1` turned or dropped and each
+  integer moved by one; each boolean flipped and each returned boolean negated; each
+  `continue`/`break` swapped; each member of each list and object dropped; each piece and
+  alternative of each pattern dropped, template patterns included; each memo clear removed), both
+  copies broken (the source module's re-export and `dist/`). Of the 2,422 breaks, 2,272 fail a
+  comparison the test file makes, 43 make the reference loop (the file never ends) and 107 change no
+  answer: each of those was searched for a call the two would answer differently, and none was found.
+- **A third set, by rule, from pieces neither earlier set broke.** 180 breaks, 45 a module: 153
+  fail the file, 3 make the reference loop, 15 change no answer, and 9 showed inputs the file
+  lacked, each now a written case: a context that hands out a file's text but not its lines (with
+  LF and with CRLF text), in a Scala value parameter, in Python written stubs and in a Swift leaf
+  (`swiftExtendedConformances`); C# parameter names that begin with an underscore; a modifier
+  followed by a tab or a line feed; a Go receiver written without a space before its type; a Java
+  annotation whose name begins with an underscore; a decorator's dot followed by a tab, a space or
+  a form feed; a decorator written over several lines.
+- **Planted faults**: twenty slips the port could make, one at a time in a scratch copy of the crate,
+  each built into its own binary and run through the whole test file but its time test: a bracket
+  matched across a `;`, `->` closing an angle list, a C++ default lost, the Scala import test
+  matching a longer name, a view's memo answered from its base, a memo kept past a sync, keep
+  answered as a copy, a retarget that sets a field it should keep, an overload count off by one, C#'s
+  `String` and `string` told apart, a Swift extension taken for its type, a nested type reachable
+  bare from outside, `nameIndex`'s word test without `$`, the Go receiver's optional name never
+  tried, `looseType` dropping an unmatched `>`, Swift block comments not nested, a Swift string's
+  escape taking a line end, decorators read 23 lines up, a `<` after `]` opening no type arguments,
+  the qualifier window one unit short. All 20 are refused. The escape taking a line end passed the
+  first round (no head held a backslash before U+2028, U+2029 or a lone CR); the Swift readers' heads
+  now do, and it is refused.
+- **Growth** (`resolve-seam-gates-proof.mjs growth`: each reader on its worst shapes at 100,000,
+  400,000 and 1.6 million units, ms, the fastest of three for the port (inside the kernel) and one run of
+  the reference, a size skipped once the last took past 20 seconds' reach; a one-core sweep beside
+  other jobs, not under the heavy lock: read the ratios, linear is 16):
+
+  | Reader | Shape | Port | Ratio | Reference | Ratio |
+  |---|---|---|---|---|---|
+  | `declaredTypeParameters` | nested `<` before the name | 0.41 / 1.76 / 7.33 | x17.7 | 7,864 at 100,000, the rest skipped | – |
+  | `declaredTypeParameters` | a list of many parameters | 16.5 / 70.5 / 278.4 | x16.9 | 9.1 / 33.3 / 119.6 | x13.2 |
+  | `declaredTypeParameters` | nested brackets after the name | 0.45 / 1.82 / 8.72 | x19.3 | 3.7 / 7.3 / 32.7 | x8.7 |
+  | `declaredTypeParameters` | a head of 40 lines, one long | 1.09 / 4.32 / 18.77 | x17.2 | 2.1 / 12.1 / 33.7 | x16.1 |
+  | `declaredTypeParameters` | C++ templates nested above | 0.50 / 1.88 / 7.70 | x15.3 | 1,790 at 100,000, the rest skipped | – |
+  | `declaredValueParameters` | many value parameters | 8.4 / 34.9 / 140.5 | x16.7 | 4.3 / 17.6 / 113.5 | x26.3 |
+  | `nameIndex` | the name everywhere inside words | 0.19 / 0.70 / 2.72 | x14.7 | 2.0 / 3.4 / 14.1 | x7.0 |
+  | Scala import test | imports inside one open brace | 1.56 / 6.61 / 29.32 | x18.8 | 981 / 13,726, the last skipped | x14.0 for 4 |
+  | Scala import test | a run of dots after an import | 0.85 / 3.42 / 15.48 | x18.2 | 0.28 / 1.33 / 3.82 | x13.7 |
+  | C++ default's type | words then an angle | 0.42 / 1.58 / 8.36 | x19.9 | 6.5 / 24.6 / 131.1 | x20.2 |
+  | `splitParameters` | many parameters | 0.96 / 3.81 / 16.19 | x16.9 | 2.1 / 8.6 / 28.8 | x13.8 |
+  | `stripAnnotations` | many annotations | 0.63 / 3.13 / 10.87 | x17.4 | 17.8 / 56.2 / 204.2 | x11.5 |
+  | `normalizeType` | a run of `$` and words, no dot | 1.17 / 4.68 / 20.51 | x17.6 | 25,928 at 100,000, the rest skipped | – |
+  | `normalizeType` | a long qualified name | 0.91 / 3.62 / 15.71 | x17.3 | 0.9 / 4.6 / 21.7 | x23.7 |
+  | `looseType` | nested angles | 0.21 / 0.86 / 3.41 | x16.2 | 8,377 at 100,000, the rest skipped | – |
+  | `blankCsharpTrivia` | strings and comments | 0.43 / 1.74 / 7.04 | x16.5 | 5.4 / 17.9 / 98.9 | x18.5 |
+  | C# parameter list | a head of attributes | 0.63 / 2.39 / 10.33 | x16.4 | 2.4 / 16.3 / 117.5 | x49.8 |
+  | `parameterType` (Java) | many `[ ]` pairs | 1.12 / 4.56 / 21.59 | x19.2 | 2.1 / 12.2 / 118.8 | x57.2 |
+  | `isOverloadStub` | a decorator line of dots | 0.73 / 2.95 / 12.51 | x17.1 | 0.52 / 1.88 / 22.03 | x42.7 |
+  | `blankSwiftCommentsAndStrings` | quotes never closed | 1.75 / 7.05 / 29.72 | x17.0 | 9.1 / 16.0 / 88.8 | x9.8 |
+  | `declaresExtension` | a head of quotes never closed | 0.16 / 0.65 / 3.38 | x21.0 | 1.4 / 8.0 / 60.5 | x44.8 |
+  | `declaredSupertypes` | a clause of many types | 9.4 / 43.9 / 154.6 | x16.4 | 11.5 / 44.3 / 215.6 | x18.8 |
+  | `declaredSupertypes` | many `>` before no brace | 0.88 / 3.54 / 14.43 | x16.3 | 2.9 / 11.4 / 39.0 | x13.3 |
+  | `GENERIC_ARGS` | pairs never closed | 0.21 / 0.85 / 3.28 | x16.0 | 1.5 / 4.9 / 24.0 | x16.5 |
+  | `extendedPath` | a long path | 2.18 / 8.53 / 36.84 | x16.9 | 2.4 / 9.4 / 40.5 | x16.9 |
+
+  The port is linear on every shape (x14.7 to x21.0 for sixteen times the text). **The reference is
+  not linear** on: nested `<` before a name and nested `template <` above a C++ head (each list
+  re-read per level), an open brace holding imports (the Scala test from each import), a `$` run
+  (`normalizeType`), nested angles (`looseType`, a pass per level), and grows past linear on a C# head
+  of attributes, Java's `[ ]` pairs, a decorator line of dots, a Swift head of unclosed quotes (x42 to
+  x57) and many value parameters (x26). Not fixed here. The test file holds eighteen shapes at
+  250,000, one million and four million units to ten times a step and five seconds: a step or a bound
+  over its limit is measured again with the size before it until it is not, six times more at most,
+  and judged by the least of each (a pause of a loaded machine passes; a reader gone quadratic does
+  not).
+- **Speed** (reported, not a gate; a whole index, `codegraph init`, route on against off, three rounds
+  interleaved, medians, one-core sweeps beside other jobs): typelevel/cats off 6,936 ms, on 7,642;
+  colinhacks/zod off 7,154, on 6,743; the Composable Architecture off 4,492, on 5,110. The rounds spread
+  over two seconds on the shared machine; the crossing per gate call is the interim price, which the
+  per-reference pipeline removes.
