@@ -23960,7 +23960,40 @@ export function matchDottedCallChain(
     }
     return null;
   }
+  // Java: the factory's return type is a name written in the factory's class,
+  // so a type nested there is the one it means, whatever the calling file
+  // calls `Builder` (#3729).
+  const nested = ref.language === 'java' ? javaFactoryNestedReturnType(factoryClass, factoryMethod, context) : undefined;
+  if (nested) return resolveMethodOnType(nested.qualifiedName, method, ref, context, 0.85, 'instance-method');
   return resolveMethodOnType(ret, method, ref, context, 0.85, 'instance-method', importedFqnOf(ret, ref, context));
+}
+
+/**
+ * The project's Java type that a static factory's declared return type names
+ * where the factory declares it (#3729): `Builder` in `Option` is
+ * `Option.Builder`, a type the factory's own class nests. That one hides any
+ * type of the name the class inherits, so the class's supertypes don't matter.
+ * Undefined when a factory's return type isn't a simple name, its class nests
+ * no type of the name (a type around the class, or one it inherits, may be the
+ * one meant), or the factories `<factoryClass>::<factoryMethod>` names don't
+ * all mean the same type: the call is then read as before.
+ */
+function javaFactoryNestedReturnType(factoryClass: string, factoryMethod: string, context: ResolutionContext): Node | undefined {
+  const want = `${factoryClass}::${factoryMethod}`;
+  const factories = context.getNodesByName(factoryMethod).filter((n) =>
+    n.kind === 'method' && n.language === 'java' && !!n.returnType &&
+    (n.qualifiedName === want || n.qualifiedName.endsWith(`::${want}`)));
+  let found: Node | undefined;
+  for (const factory of factories) {
+    const ret = factory.returnType!.trim();
+    if (!/^[A-Z][\w$]*$/.test(ret)) return undefined;
+    const owner = factory.qualifiedName.slice(0, factory.qualifiedName.lastIndexOf('::'));
+    const types = context.getNodesByQualifiedName(`${owner}::${ret}`)
+      .filter((t) => t.language === 'java' && JAVA_TYPE_KINDS_VISIBLE.has(t.kind) && t.filePath === factory.filePath);
+    if (types.length !== 1 || (found && found.id !== types[0]!.id)) return undefined;
+    found = types[0];
+  }
+  return found;
 }
 
 /**
