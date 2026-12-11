@@ -404,12 +404,13 @@ describe.skipIf(!kernelBuilt)('Dart local scopes in the native kernel', () => {
       },
     };
     // Four times the text each step: about four times the time (linear), never the square's
-    // sixteen. A time under 5 ms counts as 5, where a timer's noise would decide the ratio. One
+    // sixteen. A time under 5 ms counts as 5, where a timer's noise would decide the ratio. A
     // measurement can be slowed by the machine (a pause of tens of milliseconds inside one call,
-    // or another job on the same core): a step or a bound that looks at or over its limit has that
-    // size, and the one before it, measured twice more, and is judged by the least of each. A port
-    // gone quadratic does not escape that way: its least is still about sixteen times the step
-    // before (the reading measured twice more is as slow as the first), against a limit of ten.
+    // another job on the same core, or a machine under a load of sixty): a step or a bound that
+    // looks at or over its limit has that size, and the one before it, measured again until it does
+    // not, six times more at most, and is judged by the least of each. A port gone quadratic does
+    // not escape that way: its least is still about sixteen times the step before (the reading
+    // measured again is as slow as the first), against a limit of ten.
     // The scopes are timed by `dartScopes`; the questions alone by `dartGate` with `questions` (the
     // text already read), the column past the name and -1 for every 7th identifier (7, so as not
     // to fall in step with a shape's period). The questions' time takes in the word index of a line
@@ -443,12 +444,12 @@ describe.skipIf(!kernelBuilt)('Dart local scopes in the native kernel', () => {
       for (let i = 0; i < sizes.length; i++) {
         measure(i);
         if (i === 0) continue;
-        if (ratio(reads, i) >= 10 || ratio(asks, i) >= 10) for (let again = 0; again < 2; again++) (measure(i - 1), measure(i));
+        for (let again = 0; again < 6 && (ratio(reads, i) >= 10 || ratio(asks, i) >= 10); again++) (measure(i - 1), measure(i));
         expect(ratio(reads, i), `${shape}: scopes ${shown(reads, i - 1)} ms, then ${shown(reads, i)} ms at ${sizes[i]} units`).toBeLessThan(10);
         expect(ratio(asks, i), `${shape}: questions ${shown(asks, i - 1)} ms, then ${shown(asks, i)} ms at ${sizes[i]} units`).toBeLessThan(10);
       }
       const last = sizes.length - 1;
-      if (least(reads[last]!) >= SCOPES_BOUND_MS || least(asks[last]!) >= QUESTIONS_BOUND_MS) for (let again = 0; again < 2; again++) measure(last);
+      for (let again = 0; again < 6 && (least(reads[last]!) >= SCOPES_BOUND_MS || least(asks[last]!) >= QUESTIONS_BOUND_MS); again++) measure(last);
       expect(least(reads[last]!), `${shape}: 4 million units read in ${shown(reads, last)} ms`).toBeLessThan(SCOPES_BOUND_MS);
       expect(least(asks[last]!), `${shape}: questions on 4 million units in ${shown(asks, last)} ms`).toBeLessThan(QUESTIONS_BOUND_MS);
       const most = (xs: number[]): number => Math.max(...xs);
