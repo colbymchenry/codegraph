@@ -65,11 +65,16 @@ fn is_not_routine(lower: &str) -> bool {
     matches!(lower, "self" | "result" | "true" | "false" | "nil" | "exit" | "break" | "continue")
 }
 
-/// PASCAL_SYSTEM_NAMES (languages/pascal-system.ts), lowercased.
-fn is_system_name(lower: &str) -> bool {
+/// PASCAL_SYSTEM_NAMES (languages/pascal-system.ts), lowercased: the
+/// extractor's table, which resolution's Pascal scope reads too
+/// (resolve/pascal_scope.rs); a test holds it equal to the TypeScript set.
+pub(crate) fn is_system_name(lower: &str) -> bool {
     static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
-    SET.get_or_init(|| {
-        [
+    SET.get_or_init(|| SYSTEM_NAMES.into_iter().collect()).contains(lower)
+}
+
+/// PASCAL_SYSTEM_NAMES, in the set's order.
+pub(crate) const SYSTEM_NAMES: [&str; 154] = [
             "abs", "addr", "arctan", "assert", "assigned", "assignfile", "atomiccmpexchange", "atomicdecrement",
             "atomicexchange", "atomicincrement", "blockread", "blockwrite", "break", "chdir", "chr", "closefile",
             "concat", "continue", "copy", "cos", "dec", "default", "delete", "dispose", "eof", "eoln", "exclude",
@@ -90,12 +95,7 @@ fn is_system_name(lower: &str) -> bool {
             "rawbytestring", "real", "shortint", "shortstring", "single", "smallint", "string", "uint16",
             "uint32", "uint64", "uint8", "unicodestring", "utf8string", "variant", "widechar", "widestring",
             "word", "wordbool",
-        ]
-        .into_iter()
-        .collect()
-    })
-    .contains(lower)
-}
+        ];
 
 /// NAME_STOPLIST (function-ref.ts).
 fn is_stoplisted(name: &str) -> bool {

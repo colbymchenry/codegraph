@@ -1274,6 +1274,85 @@ pub fn resolve_drop_import_memos_except(session: u32, keep_view: u32) {
     resolve::js_context::drop_import_memos_except(session, keep_view);
 }
 
+// ---- pascal-scope.ts ----
+
+/// The reference dropped the Pascal scope's memos of a context object
+/// (`clearPascalScopeMemos`): the kernel's of that view (`view`) go too.
+#[napi]
+pub fn resolve_drop_pascal_memos(session: u32, view: u32) {
+    resolve::js_context::drop_pascal_memos(session, view);
+}
+
+/// A Pascal call of a view deferred (`handOverPascal` in kernel-route.ts): the
+/// view is marked so its later calls defer, and with `export` its
+/// `nestedInScope` and `subjectTypes` entries come back as JSON for the
+/// reference's memos of that context object to adopt.
+#[napi]
+pub fn resolve_pascal_hand_over(session: u32, view: u32, export: bool) -> String {
+    resolve::js_context::pascal_hand_over(session, view, export)
+}
+
+/// The resolver dropped every view of a session but its own context
+/// (`clearCaches`, `releaseKernelViews`): their Pascal memos go (`keep_view` 0: none kept).
+#[napi]
+pub fn resolve_drop_pascal_memos_except(session: u32, keep_view: u32) {
+    resolve::js_context::drop_pascal_memos_except(session, keep_view);
+}
+
+/// Test support: per view of a session, the entries its Pascal memos hold, as `[[view, entries], …]`.
+#[napi]
+pub fn debug_resolve_pascal_memos(session: u32) -> String {
+    let v = resolve::js_context::pascal_memo_sizes(session);
+    format!("[{}]", v.iter().map(|(a, b)| format!("[{a},{b}]")).collect::<Vec<_>>().join(","))
+}
+
+/// Proof support: the branches the Pascal port answered through on this
+/// thread since the last call, as a JSON object (then reset).
+#[napi]
+pub fn debug_resolve_pascal_branches() -> String {
+    resolve::pascal_scope::take_branches()
+}
+
+/// `gatePascalCall(result, ref, context)` in the kernel, for the session's
+/// current reference (the hand-over `serial`), as `resolve_run` reads the
+/// context: `result` is the result as the route writes it (no `original`).
+/// The answer as JSON: `{"answer": "same" | null | {…result…} | {"defer": why},
+/// "effects": [[member, arg], …]}`. A debug step beside the gate form's
+/// `resolveRunGate` (the test file's and the replay's tool: the answer as
+/// the reference writes it, the route's encoding aside).
+#[napi]
+#[allow(clippy::too_many_arguments)]
+pub fn debug_resolve_pascal_gate(
+    env: Env,
+    session: u32,
+    serial: u32,
+    keeps: bool,
+    view: u32,
+    text_view: u32,
+    epoch: u32,
+    generation: u32,
+    presence: f64,
+    result: String,
+    host: resolve::js_context::HostFn<'_>,
+) -> Result<String> {
+    if keeps {
+        resolve::js_context::enter(session, epoch, generation);
+    }
+    let current = resolve::js_context::with_session(session, |s| s.current.as_ref().filter(|c| c.0 == serial).map(|c| c.1.clone()));
+    let Some(current) = current else {
+        return Ok("{\"answer\":{\"defer\":\"the session holds no such hand-over\"},\"effects\":[]}".into());
+    };
+    let ctx = resolve::js_context::JsContext::new(&env, &host, session, keeps, view, text_view, presence as u64, current.clone());
+    let out = crate::panic_guard::catch(|| crate::stack::run_guarded(0, || Ok(resolve::pascal_steps::gate_run(&current, &ctx, &result))))
+        .map_err(Error::from_reason)?;
+    let out = match ctx.deferred() {
+        Some(why) => Err(why),
+        None => out,
+    };
+    let effects = if out.is_ok() { ctx.effects.borrow().clone() } else { Vec::new() };
+    Ok(resolve::pascal_steps::gate_json(&out, &effects))
+}
+
 /// Check mode, before the reference's run of a routed function: a journal
 /// frame opens on the session's import memos (import_path.rs `Journal`).
 #[napi]

@@ -434,6 +434,30 @@ export interface KernelModule {
   ): string;
   debugResolveOverrideFilterDrop?(id: number): number[];
   debugResolveOverrideFilterOnData?(context: string, calls: string): string;
+  // ---- pascal-scope.ts ----
+  /** A Pascal call of a view deferred: the view is marked (its later calls defer); with `exportHistory`, its history memos as JSON. */
+  resolvePascalHandOver?(session: number, view: number, exportHistory: boolean): string;
+  /** The reference dropped the Pascal scope's memos of a context object (`clearPascalScopeMemos`). */
+  resolveDropPascalMemos?(session: number, view: number): void;
+  /** The resolver dropped every view of a session but its own context: their Pascal memos go. */
+  resolveDropPascalMemosExcept?(session: number, keepView: number): void;
+  /** Test support: per view of a session, the entries its Pascal memos hold, JSON `[[view, entries], …]`. */
+  debugResolvePascalMemos?(session: number): string;
+  /** Proof support: the branches the Pascal port answered through on this thread since the last call, JSON (then reset). */
+  debugResolvePascalBranches?(): string;
+  /** `gatePascalCall` in the kernel for the session's current reference (a debug step beside the route's `resolveRunGate`: the test file's and the replay's tool), JSON. */
+  debugResolvePascalGate?(
+    session: number,
+    serial: number,
+    keeps: boolean,
+    view: number,
+    textView: number,
+    epoch: number,
+    generation: number,
+    presence: number,
+    result: string,
+    host: (code: number, a: string | null, b: string | null, c: string | null) => unknown
+  ): string;
   /** Test support: `resolveViaImport`'s memos of a session, `[views holding any, entries]`. */
   debugResolveViaMemoSize?(session: number): number[];
   /** Test support: the keys of `resolveViaImport`'s keyed memos per view of a session, JSON `[[view, [key, …]], …]`. */

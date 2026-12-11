@@ -1,0 +1,648 @@
+{
+ "note": "The projects the reference's own Pascal suites (__tests__/pascal-*.test.ts) index, captured as written by running those suites with CodeGraph.init wrapped; held to check mode by kernel-resolve-pascal-scope.test.ts.",
+ "projects": [
+  {
+   "name": "project 0",
+   "files": {
+    "Client.pas": "unit Client;\n\ninterface\n\nuses\n  Records, Ledger;\n\nprocedure Use(R: TRecord; var P: TPoint2);\n\nimplementation\n\nprocedure Use(R: TRecord; var P: TPoint2);\nvar\n  N: Integer;\n  S: string;\n  Sp: TSpecial;\n  List: TNodeList;\nbegin\n  N := List.Add(R); // c-exact-arity\n  N := Sp.Total(5); // c-descendant-own\n  N := TSpecial(R).Total(6); // c-descendant-cast\n  S := R.Describe(); // c-value-hides\n  N := R.Total(3); // c-value-call\n  N := R.Count; // c-value-parenless\n  P.Offset(1); // c-record-value\n  with R do\n    N := Total(4); // c-with-subject\nend;\n\nend.\n",
+    "Client2.pas": "unit Client2;\n\ninterface\n\nuses\n  Records;\n\nprocedure Use2(R: TRecord);\n\nimplementation\n\nprocedure Use2(R: TRecord);\nvar\n  N: Integer;\nbegin\n  with R do\n    N := Archive(1); // c-helper-not-in-scope\nend;\n\nend.\n",
+    "Controls2.pas": "unit Controls2;\n\ninterface\n\nuses\n  Vcl.Controls;\n\ntype\n  TWinControlHelper = class helper for TWinControl\n    procedure TrySetFocus;\n  end;\n\nimplementation\n\nprocedure TWinControlHelper.TrySetFocus;\nbegin\nend;\n\nend.\n",
+    "Extras.pas": "unit Extras;\n\ninterface\n\nuses\n  Records;\n\ntype\n  TRecordExtras = class helper for TRecord\n    function Archive(Days: Integer): Integer;\n  end;\n\nimplementation\n\nfunction TRecordExtras.Archive(Days: Integer): Integer;\nbegin\n  Result := Days;\nend;\n\nend.\n",
+    "FmxHelpers.pas": "unit FmxHelpers;\n\ninterface\n\nuses\n  FMX.Graphics;\n\ntype\n  TFmxCanvasHelper = class helper for TCanvas\n    procedure FillRect(const R: TRect);\n  end;\n\nimplementation\n\nprocedure TFmxCanvasHelper.FillRect(const R: TRect);\nbegin\nend;\n\nend.\n",
+    "Form1.pas": "unit Form1;\n\ninterface\n\nuses\n  Trees, Controls2;\n\ntype\n  TForm1 = class\n    Tree: TTree;\n    Memo: TMemoX;\n    procedure Go;\n  end;\n\nimplementation\n\nprocedure TForm1.Go;\nbegin\n  Tree.TrySetFocus; // c-own-beside-outside-helper\n  Memo.TrySetFocus; // c-outside-helper-unknown\nend;\n\nend.\n",
+    "JsonHelpers.pas": "unit JsonHelpers;\n\ninterface\n\nuses\n  System.JSON;\n\ntype\n  TJsonObjectHelper = class helper for TJsonObject\n    procedure Reset;\n  end;\n\nimplementation\n\nprocedure TJsonObjectHelper.Reset;\nbegin\n  Clear(); // c-outside-helped\nend;\n\nend.\n",
+    "JsonLib.pas": "unit JsonLib;\n\ninterface\n\ntype\n  TJsonObject = class\n    procedure Clear;\n  end;\n\nimplementation\n\nprocedure TJsonObject.Clear;\nbegin\nend;\n\nend.\n",
+    "Ledger.pas": "unit Ledger;\n\ninterface\n\ntype\n  TLedger = class\n    function Total(Scale: Integer): Integer;\n    function Count: Integer;\n    procedure Offset(DX: Integer);\n  end;\n\nimplementation\n\nfunction TLedger.Total(Scale: Integer): Integer;\nbegin\n  Result := Scale;\nend;\n\nfunction TLedger.Count: Integer;\nbegin\n  Result := 0;\nend;\n\nprocedure TLedger.Offset(DX: Integer);\nbegin\nend;\n\nend.\n",
+    "Painter.pas": "unit Painter;\n\ninterface\n\nuses\n  Vcl.Controls, Vcl.Graphics;\n\ntype\n  TBox = class(TCustomControl)\n    procedure PaintBox(const R: TRect);\n  end;\n\nimplementation\n\nprocedure TBox.PaintBox(const R: TRect);\nbegin\n  Canvas.FillRect(R); // c-helper-unit-unused\nend;\n\nend.\n",
+    "Records.pas": "unit Records;\n\ninterface\n\ntype\n  TRecord = class\n  public\n    function ExecQuery(const SQL: string): Integer;\n    procedure Refresh;\n    function Describe: string;\n  end;\n\n  TRecordHelper = class helper for TRecord\n  public\n    function Count: Integer;\n    function Total(Scale: Integer): Integer;\n    function Describe: string;\n  end;\n\n  TMoreHelper = class helper(TRecordHelper) for TRecord\n  public\n    procedure Touch;\n  end;\n\n  // A descendant declaring a method a helper for its ancestor declares too.\n  TSpecial = class(TRecord)\n  public\n    function Total(Scale: Integer): Integer;\n  end;\n\n  TPoint2 = record\n    X, Y: Integer;\n  end;\n\n  TPoint2Helper = record helper for TPoint2\n    procedure Offset(DX: Integer);\n    procedure Add(DX, DY: Integer);\n  end;\n\n  // Overloads a call's argument count alone can't tell apart.\n  TNodeList = class\n    function Add(Value: TObject): Integer; overload;\n    function Add(Kind: Integer = 0): TObject; overload;\n  end;\n\n  TStringsHelper = class helper for TStrings\n    procedure AddAll;\n  end;\n\nimplementation\n\nfunction TRecord.ExecQuery(const SQL: string): Integer;\nbegin\n  Result := 0;\nend;\n\nprocedure TRecord.Refresh;\nbegin\n  Total(2); // c-own-class-to-helper\n  Describe; // c-own-describe\nend;\n\nfunction TRecord.Describe: string;\nbegin\n  Result := 'record';\nend;\n\nfunction TSpecial.Total(Scale: Integer): Integer;\nbegin\n  Result := Scale;\nend;\n\nfunction TRecordHelper.Describe: string;\nbegin\n  Result := 'helper';\nend;\n\nfunction TRecordHelper.Count: Integer;\n\n  function Twice(N: Integer): Integer;\n  begin\n    Result := N * 2;\n  end;\n\nbegin\n  Result := Twice(ExecQuery('select count(*)')); // c-helper-body\nend;\n\nfunction TRecordHelper.Total(Scale: Integer): Integer;\nbegin\n  Result := Count * Scale; // c-helper-own-parenless\nend;\n\nprocedure TMoreHelper.Touch;\nbegin\n  Total(1); // c-parent-helper\n  Refresh; // c-helped-parenless\nend;\n\nprocedure TPoint2Helper.Offset(DX: Integer);\nbegin\n  Inc(X, DX);\nend;\n\nprocedure TPoint2Helper.Add(DX, DY: Integer);\nbegin\nend;\n\nfunction TNodeList.Add(Value: TObject): Integer;\nbegin\n  Result := 0;\nend;\n\nfunction TNodeList.Add(Kind: Integer): TObject;\nbegin\n  Result := nil;\nend;\n\nprocedure TStringsHelper.AddAll;\nbegin\n  Add('x'); // c-rtl-helped\nend;\n\nend.\n",
+    "Trees.pas": "unit Trees;\n\ninterface\n\nuses\n  Vcl.Controls;\n\ntype\n  TTree = class(TCustomControl)\n    procedure TrySetFocus;\n  end;\n\n  TMemoX = class(TCustomControl)\n    procedure Paint2;\n  end;\n\nimplementation\n\nprocedure TTree.TrySetFocus;\nbegin\nend;\n\nprocedure TMemoX.Paint2;\nbegin\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "project 1",
+   "files": {
+    "Bench.dpr": "program Bench;\n\nuses\n  {$I bench.uses.inc}\n  Editor;\n\nvar\n  W: Integer;\nbegin\n  W := Max(1, 2); // c-uses-include\nend.\n",
+    "Editor.pas": "unit Editor;\n\ninterface\n\nuses\n  MiscProcs;\n\ntype\n  TEditor = class\n    procedure Paint;\n  end;\n\nimplementation\n\nprocedure TEditor.Paint;\nvar\n  W: Integer;\nbegin\n  W := Max(1, 2); // c-used-max\nend;\n\nend.\n",
+    "Jobs.pas": "unit Jobs;\n\ninterface\n\nuses\n  Writers, Registry, Generics.Collections;\n\ntype\n  // Namesakes of the writer's members, in the calling unit.\n  TStrList = class\n  public\n    procedure Add(const S: string);\n    procedure SetText(var Dest: string);\n    procedure AddDirect(C: Char);\n    procedure OpenKeyReadOnly(const Key: string);\n    procedure Offset(DX: Integer);\n  end;\n\n  // An ancestor outside the project.\n  TMyList = class(TStringList)\n  public\n    procedure Sort2;\n  end;\n\n  TJob = class\n  private\n    FWriter: TWriter;\n    FItems: TObjectList<TWriter>;\n    FList: TWriterList;\n    FDyn: TWriterDynArray;\n  public\n    procedure Indexed(Box: TBox);\n    procedure Run(Obj: TObject);\n    procedure Extent(Cond: Boolean);\n    procedure Blocks(N: Integer);\n    procedure Nested;\n    procedure Param(Writer: TWriter; P: PPoint2);\n    procedure Report;\n    procedure Log(const S: string);\n    function Make: TWriter;\n  end;\n\n  TCollector = class\n  public\n    procedure Add(const S: string);\n    procedure Gather;\n  end;\n\nprocedure Note(const S: string);\n\nimplementation\n\nprocedure Note(const S: string);\nbegin\nend;\n\nprocedure TStrList.Add(const S: string);\nbegin\nend;\n\nprocedure TStrList.SetText(var Dest: string);\nbegin\nend;\n\nprocedure TStrList.AddDirect(C: Char);\nbegin\nend;\n\nprocedure TStrList.OpenKeyReadOnly(const Key: string);\nbegin\nend;\n\nprocedure TStrList.Offset(DX: Integer);\nbegin\nend;\n\nprocedure TMyList.Sort2;\nbegin\nend;\n\nprocedure TJob.Run(Obj: TObject);\nvar\n  S: string;\n  W: TWriter;\n  Reg: TRegistry;\nbegin\n  with TWriter.CreateOwned(16) do\n  try\n    Add('x'); // c-ctor-add\n    AddDirect('\"'); // c-ctor-inherited\n    SetText(S); // c-ctor-settext\n    Add('x', 2); // c-ctor-overload\n  finally\n    Free;\n  end;\n  with W do Add('y'); // c-local\n  with FWriter do Add('z'); // c-field\n  with TWriter(Obj) do Add('cast'); // c-typecast\n  with Obj as TWriter do Add('as'); // c-as\n  with FItems[0] do Add('item'); // c-generic-item\n  with FList.Items[0] do Add('items'); // c-array-property\n  Reg := TRegistry.Create;\n  with Reg do OpenKeyReadOnly('Software'); // c-rtl-subject\n  with TMyList.Create do Add('outside-ancestor'); // c-outside-ancestor\n  with W do Note('n'); // c-unit-routine\nend;\n\nprocedure TJob.Extent(Cond: Boolean);\nvar\n  W: TWriter;\nbegin\n  with W do\n    Add('in'); // c-in\n  Add('after'); // c-after\n  if Cond then\n    with W do\n      Add('then') // c-then\n  else\n    Add('else'); // c-else\n  with W do\n    if Cond then\n      Add('inner-then') // c-inner-then\n    else\n      Add('inner-else'); // c-inner-else\n  Add('last'); // c-last\nend;\n\nprocedure TJob.Blocks(N: Integer);\nvar\n  W: TWriter;\nbegin\n  case N of\n    1: with W do\n         Add('case-in'); // c-case-in\n    2: Add('case-out'); // c-case-out\n  end;\n  repeat\n    with W do\n      Add('repeat-in') // c-repeat-in\n  until N > 0;\n  Add('repeat-out'); // c-repeat-out\n  try\n    with W do\n      Add('try-in') // c-try-in\n  except\n    Add('except-out'); // c-except-out\n  end;\n  with W do\n  begin\n    Add('begin-in'); // c-begin-in\n  end;\n  Add('begin-out'); // c-begin-out\nend;\n\nprocedure TJob.Nested;\nvar\n  W: TWriter;\n  Reg: TRegistry;\nbegin\n  with W do\n    with Reg do\n      Add('inner-rtl'); // c-nested-blocked\n  with Reg do\n    with W do\n      Add('inner-typed'); // c-nested-typed\n  with W, Reg do\n    Add('pair'); // c-pair-blocked\nend;\n\nprocedure TJob.Param(Writer: TWriter; P: PPoint2);\nbegin\n  with Writer do\n    Add('param'); // c-param\n  with P^ do\n    Offset(1); // c-pointer-record\nend;\n\nprocedure TJob.Report;\nvar\n  Reg: TRegistry;\nbegin\n  with Reg do\n    Log('x'); // c-in-scope-blocked\n  Log('y'); // c-own\nend;\n\nprocedure TJob.Log(const S: string);\nbegin\nend;\n\nfunction TJob.Make: TWriter;\nbegin\n  Result := TWriter.CreateOwned(1);\n  with Result do\n    Add('result'); // c-result\nend;\n\nprocedure TJob.Indexed(Box: TBox);\nbegin\n  with FDyn[0] do\n    Add('dyn'); // c-dyn-alias\n  with FList[0] do\n    Add('default'); // c-default-property\n  with Box do\n    with Writers[0] do\n      Add('outer'); // c-outer-subject\nend;\n\nprocedure TCollector.Add(const S: string);\nbegin\nend;\n\nprocedure TCollector.Gather;\nvar\n  W: TWriter;\nbegin\n  Add('own'); // c-own-add\n  with W do\n    Add('subject'); // c-shadow\nend;\n\nend.\n",
+    "Layout.pas": "unit Layout;\n\ninterface\n\nprocedure Arrange;\n\nimplementation\n\n{$I LayoutImpl.inc}\n\nend.\n",
+    "LayoutImpl.inc": "procedure Arrange;\nvar\n  W: Integer;\nbegin\n  W := Max(1, 2); // c-included-inc\nend;\n",
+    "Main.pas": "unit Main;\n\ninterface\n\nuses\n  System.Math, System.Classes;\n\ntype\n  TMainForm = class\n    procedure Layout;\n  end;\n\nimplementation\n\nprocedure TMainForm.Layout;\nvar\n  W: Integer;\nbegin\n  W := Max(1, 2); // c-max\n  W := Min(W, 3); // c-min\nend;\n\nend.\n",
+    "MiscProcs.pas": "unit MiscProcs;\n\ninterface\n\n{$IFNDEF HAS_MATH}\nfunction Max(A, B: Integer): Integer;\nfunction Min(A, B: Integer): Integer;\n{$ENDIF}\n\nimplementation\n\n{$IFNDEF HAS_MATH}\nfunction Max(A, B: Integer): Integer;\nbegin\n  if A > B then Result := A else Result := B;\nend;\n\nfunction Min(A, B: Integer): Integer;\nbegin\n  if A < B then Result := A else Result := B;\nend;\n{$ENDIF}\n\nend.\n",
+    "Records.pas": "unit Records;\n\ninterface\n\ntype\n  TRecord = class\n  public\n    function ExecQuery(const SQL: string): Integer;\n  end;\n\n  TRecordHelper = class helper for TRecord\n  public\n    function Count: Integer;\n  end;\n\nimplementation\n\nfunction TRecord.ExecQuery(const SQL: string): Integer;\nbegin\n  Result := 0;\nend;\n\nfunction TRecordHelper.Count: Integer;\n\n  function Twice(N: Integer): Integer;\n  begin\n    Result := N * 2;\n  end;\n\nvar\n  N: Integer;\nbegin\n  N := ExecQuery('select count(*)'); // c-helper-member\n  Result := Twice(N); // c-helper-nested\n  Check(N > 0); // c-helper-outside\nend;\n\nend.\n",
+    "Script.pas": "unit Script;\n\ninterface\n\ntype\n  TBase = class\n    procedure Check(Cond: Boolean; const Msg: string = '');\n  end;\n\nimplementation\n\nprocedure TBase.Check(Cond: Boolean; const Msg: string);\nbegin\nend;\n\nend.\n",
+    "UtilsTests.pas": "unit UtilsTests;\n\ninterface\n\nuses\n  TestFramework;\n\ntype\n  TUtilsTests = class(TTestCase)\n  published\n    procedure TestIt;\n  end;\n\nimplementation\n\nprocedure TUtilsTests.TestIt;\nbegin\n  Check(True, 'one'); // c-check\nend;\n\nend.\n",
+    "Writers.pas": "unit Writers;\n\ninterface\n\ntype\n  TBaseWriter = class\n  public\n    procedure SetText(var Dest: string);\n    procedure AddDirect(C: Char);\n  end;\n\n  TWriter = class(TBaseWriter)\n  public\n    constructor CreateOwned(Size: Integer);\n    procedure Add(const S: string); overload;\n    procedure Add(const S: string; Count: Integer); overload;\n  end;\n\n  TWriterList = class\n  public\n    function GetItem(I: Integer): TWriter;\n    property Items[I: Integer]: TWriter read GetItem; default;\n  end;\n\n  PPoint2 = ^TPoint2;\n  TPoint2 = record\n    X, Y: Integer;\n    procedure Offset(DX: Integer);\n  end;\n\n  TWriterDynArray = array of TWriter;\n\n  TBox = class\n  public\n    Writers: array of TWriter;\n  end;\n\nimplementation\n\nprocedure TBaseWriter.SetText(var Dest: string);\nbegin\nend;\n\nprocedure TBaseWriter.AddDirect(C: Char);\nbegin\nend;\n\nconstructor TWriter.CreateOwned(Size: Integer);\nbegin\nend;\n\nprocedure TWriter.Add(const S: string);\nbegin\nend;\n\nprocedure TWriter.Add(const S: string; Count: Integer);\nbegin\nend;\n\nfunction TWriterList.GetItem(I: Integer): TWriter;\nbegin\n  Result := nil;\nend;\n\nprocedure TPoint2.Offset(DX: Integer);\nbegin\n  Inc(X, DX);\nend;\n\nend.\n",
+    "bench.uses.inc": "{$ifdef FPC}\n  MiscProcs, // the memory manager\n{$endif}\n",
+    "setup/Project.inc": "function LoadProject(const Name: string): string;\nbegin\n  Result := ReadNodeText(Name); // c-orphan-inc\nend;\n",
+    "setup/Utils.inc": "function ReadNodeText(const Path: string): string; forward;\n\nfunction ReadNodeText(const Path: string): string;\nbegin\n  Result := Path;\nend;\n"
+   }
+  },
+  {
+   "name": "Delphi calls without parentheses (#2514) > links the issue's paren-less call as a call and the event's method as a reference",
+   "files": {
+    "UnitA.pas": "unit UnitA;\n\ninterface\n\ntype\n  TGetIntEvent = function: Integer of object;\n\n  TProvider = class\n  public\n    function Value: Integer;\n    function ValueParens(): Integer;\n  end;\n\n  TConsumer = class\n  private\n    FProvider: TProvider;\n    FOnGet: TGetIntEvent;\n  public\n    function UseNoParens: Integer;\n    function UseParens: Integer;\n    function UseEvent: Integer;\n    procedure Wire;\n    property OnGet: TGetIntEvent read FOnGet write FOnGet;\n  end;\n\nimplementation\n\nfunction TProvider.Value: Integer;\nbegin\n  Result := 1;\nend;\n\nfunction TProvider.ValueParens(): Integer;\nbegin\n  Result := 2;\nend;\n\nfunction TConsumer.UseNoParens: Integer;\nbegin\n  Result := FProvider.Value + 1;\nend;\n\nfunction TConsumer.UseParens: Integer;\nbegin\n  Result := FProvider.ValueParens() + 1;\nend;\n\nprocedure TConsumer.Wire;\nbegin\n  OnGet := FProvider.Value;\nend;\n\nfunction TConsumer.UseEvent: Integer;\nbegin\n  Result := FOnGet;\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal reference boundaries (#2550) > keeps calls to overloaded methods on their declared receiver",
+   "files": {
+    "Main.pas": "unit Main;\ninterface\ntype\n TLog = class\n  procedure Add(const S: string); overload;\n  procedure Add(I: Integer); overload;\n end;\nimplementation\nprocedure TLog.Add(const S: string); begin end;\nprocedure TLog.Add(I: Integer); begin end;\nprocedure Run(Log: TLog); begin Log.Add('x'); end;\nend."
+   }
+  },
+  {
+   "name": "Pascal calls to the System unit and to data > links an intrinsic, a System routine or a built-in typecast to no project namesake, whatever its case",
+   "files": {
+    "Lib.pas": "unit Lib;\n\ninterface\n\ntype\n  TRec = record\n    length: Integer;\n    high: Integer;\n  end;\n\n  TOther = class\n  private\n    FObj: TObject;\n  public\n    function TypeInfo: Pointer;\n    procedure Move(A, B: Integer);\n    function SizeOf: Integer;\n    property Pointer: TObject read FObj;\n  end;\n\nvar\n  dec: Integer;\n\nimplementation\n\nfunction TOther.TypeInfo: Pointer; begin Result := nil; end;\nprocedure TOther.Move(A, B: Integer); begin end;\nfunction TOther.SizeOf: Integer; begin Result := 0; end;\n\nend.\n",
+    "Main.pas": "unit Main;\n\ninterface\n\nuses Lib;\n\ntype\n  TList2 = class\n  public\n    procedure Run(const S: string; var A: array of Integer);\n  end;\n\nimplementation\n\nprocedure TList2.Run(const S: string; var A: array of Integer);\nvar\n  P: Pointer;\n  N: Integer;\nbegin\n  N := length(S) + High(A) + SIZEOF(N);\n  dec(N);\n  P := TypeInfo(TList2);\n  Move(P, P, 0);\n  P := Pointer(Self);\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "conditionals whose branches each open a block that the code after them closes > links a call in the routine after the conditional to that routine",
+   "files": {
+    "Fakes.pas": "unit Fakes;\n\ninterface\n\ntype\n  TFake = class\n    procedure GetParams(var Ctxt: TContext);\n    function Find(const Name: string): Integer;\n  end;\n\nimplementation\n\nuses Lib;\n\nprocedure TFake.GetParams(var Ctxt: TContext);\nvar\n  V: Pointer;\n  Arg: Integer;\nbegin\n  for Arg := 1 to Ctxt.Count do\n  begin\n    V := nil;\n    {$ifdef CPUX86}\n    case Ctxt.Reg[Arg] of\n      1:\n        RaiseError(Ctxt);\n      2:\n        V := @Ctxt.EDX;\n    else\n    {$else}\n    {$ifdef HAS_FPREG}\n    if Ctxt.FPReg[Arg] > 0 then\n      V := @Ctxt.FPRegs[Arg]\n    else\n    {$endif HAS_FPREG}\n      if Ctxt.Reg[Arg] > 0 then\n        V := @Ctxt.Regs[Arg];\n    if V = nil then\n    begin\n    {$endif CPUX86}\n      if Ctxt.OnStack[Arg] then\n        V := @Ctxt.Stack[Arg]\n      else\n        V := @Ctxt.Vars[Arg];\n    end;\n    Ctxt.Value[Arg] := Deref(V);\n  end;\n  Finish(Ctxt);\nend;\n\nfunction TFake.Find(const Name: string): Integer;\nbegin\n  Result := LockedFind(Name);\nend;\n\nend.\n",
+    "Lib.pas": "unit Lib;\n\ninterface\n\nfunction LockedFind(const Name: string): Integer;\nfunction Deref(P: Pointer): Pointer;\n\nimplementation\n\nfunction LockedFind(const Name: string): Integer; begin Result := 0; end;\nfunction Deref(P: Pointer): Pointer; begin Result := P; end;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Delphi calls without parentheses (#2514) > links a bare name to the class's method or the unit's routine, as a statement or for its value",
+   "files": {
+    "Unit1.pas": "unit Unit1;\n\ninterface\n\ntype\n  TMin = class\n  public\n    procedure Before;\n    procedure After;\n    function Value: Integer;\n    procedure UseValue;\n  end;\n\nprocedure FreeProc;\n\nimplementation\n\nprocedure FreeProc;\nbegin\nend;\n\nprocedure TMin.Before;\nbegin\nend;\n\nprocedure TMin.After;\nbegin\n  Before;\n  freeproc;\nend;\n\nfunction TMin.Value: Integer;\nbegin\n  Result := 1;\nend;\n\nprocedure TMin.UseValue;\nvar\n  X: Integer;\nbegin\n  X := Value;\n  if Value > 0 then\n    Before;\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal calls to the System unit and to data > takes `system.` for the System unit whatever its case, and a lowercase `data.` for a variable",
+   "files": {
+    "Lib.pas": "unit Lib;\n\ninterface\n\ntype\n  TRec = record\n    length: Integer;\n    high: Integer;\n  end;\n\n  TOther = class\n  private\n    FObj: TObject;\n  public\n    function TypeInfo: Pointer;\n    procedure Move(A, B: Integer);\n    function SizeOf: Integer;\n    property Pointer: TObject read FObj;\n  end;\n\nvar\n  dec: Integer;\n\nimplementation\n\nfunction TOther.TypeInfo: Pointer; begin Result := nil; end;\nprocedure TOther.Move(A, B: Integer); begin end;\nfunction TOther.SizeOf: Integer; begin Result := 0; end;\n\nend.\n",
+    "Main.pas": "unit Main;\n\ninterface\n\nuses Lib;\n\ntype\n  TStore = class\n  public\n    function GetObjectFrom(const Name: string): TObject;\n  end;\n\nprocedure Run(data: TStore);\n\nimplementation\n\nfunction TStore.GetObjectFrom(const Name: string): TObject; begin Result := nil; end;\n\nprocedure Run(data: TStore);\nvar\n  P: Pointer;\nbegin\n  P := system.TypeInfo(TStore);\n  data.GetObjectFrom('setting');\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal reference boundaries (#2550) > keeps the constructed receiver type for an argument constructor",
+   "files": {
+    "Main.pas": "unit Main;\ninterface\ntype\n TBuilder = class(TObject)\n  constructor Create(I: Integer);\n  procedure Build;\n end;\n TDecoy = class procedure Build; end;\nimplementation\n constructor TBuilder.Create(I: Integer); begin end;\nprocedure TBuilder.Build; begin end;\nprocedure TDecoy.Build; begin end;\nprocedure Run; begin TBuilder.Create(1).Build; end;\nend."
+   }
+  },
+  {
+   "name": "Delphi calls without parentheses (#2514) > never links a name that reads a field, property, variable, constant or parameter",
+   "files": {
+    "Base.pas": "unit Base;\n\ninterface\n\ntype\n  TBase = class\n  protected\n    FReady: Boolean;\n  public\n    property Ready: Boolean read FReady;\n  end;\n\nimplementation\n\nend.\n",
+    "Decoys.pas": "unit Decoys;\n\ninterface\n\nfunction Ready: Boolean;\nfunction Count: Integer;\nfunction Items: Integer;\nfunction Limit: Integer;\nfunction Total: Integer;\nfunction FItems: Integer;\n\nimplementation\n\nfunction Ready: Boolean; begin Result := True; end;\nfunction Count: Integer; begin Result := 0; end;\nfunction Items: Integer; begin Result := 0; end;\nfunction Limit: Integer; begin Result := 0; end;\nfunction Total: Integer; begin Result := 0; end;\nfunction FItems: Integer; begin Result := 0; end;\n\nend.\n",
+    "Main.pas": "unit Main;\n\ninterface\n\nuses Decoys, Base;\n\ntype\n  TList = class(TBase)\n  private\n    FItems: Integer;\n    function GetCount: Integer;\n  public\n    property Count: Integer read GetCount;\n    function Run(Total: Integer): Integer;\n  end;\n\nconst\n  Limit = 10;\n\nvar\n  Items: Integer;\n\nimplementation\n\nfunction TList.GetCount: Integer;\nbegin\n  Result := 0;\nend;\n\nfunction TList.Run(Total: Integer): Integer;\nbegin\n  Result := Count + Items + Limit + Total + FItems;\n  if Ready then\n    Result := 0;\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal reference boundaries (#2550) > keeps the constructed receiver type for an inherited constructor",
+   "files": {
+    "Main.pas": "unit Main;\ninterface\ntype\n TBuilder = class(TObject)\n  \n  procedure Build;\n end;\n TDecoy = class procedure Build; end;\nimplementation\n \nprocedure TBuilder.Build; begin end;\nprocedure TDecoy.Build; begin end;\nprocedure Run; begin TBuilder.Create().Build; end;\nend."
+   }
+  },
+  {
+   "name": "Pascal calls to the System unit and to data > links one to the declaration that shadows it in the call's scope",
+   "files": {
+    "Lib.pas": "unit Lib;\n\ninterface\n\ntype\n  TRec = record\n    length: Integer;\n    high: Integer;\n  end;\n\n  TOther = class\n  private\n    FObj: TObject;\n  public\n    function TypeInfo: Pointer;\n    procedure Move(A, B: Integer);\n    function SizeOf: Integer;\n    property Pointer: TObject read FObj;\n  end;\n\nvar\n  dec: Integer;\n\nimplementation\n\nfunction TOther.TypeInfo: Pointer; begin Result := nil; end;\nprocedure TOther.Move(A, B: Integer); begin end;\nfunction TOther.SizeOf: Integer; begin Result := 0; end;\n\nend.\n",
+    "Main.pas": "unit Main;\n\ninterface\n\nuses Lib;\n\ntype\n  TList2 = class\n  public\n    procedure Delete(Index: Integer);\n    procedure Clear;\n  end;\n\nfunction Length(const S: string): Integer;\nprocedure Tidy;\n\nimplementation\n\nfunction Length(const S: string): Integer; begin Result := 0; end;\n\nprocedure TList2.Delete(Index: Integer); begin end;\n\nprocedure TList2.Clear;\nbegin\n  Delete(0);\nend;\n\nprocedure Tidy;\nbegin\n  Length('x');\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal reference boundaries (#2550) > evaluates intermediate receivers in a plain method-pointer assignment",
+   "files": {
+    "Main.pas": "unit Main;\ninterface\ntype\n TGet = function: Integer of object;\n TSeries = class function GetCount: Integer; end;\n TPanel = class function Series: TSeries; end;\n TConsumer = class\n  FPanel: TPanel;\n  Callback: TGet;\n  procedure Wire;\n end;\nimplementation\nfunction TSeries.GetCount: Integer; begin Result := 1; end;\nfunction TPanel.Series: TSeries; begin Result := nil; end;\nprocedure TConsumer.Wire; begin Callback := FPanel.Series.GetCount; end;\nend."
+   }
+  },
+  {
+   "name": "Delphi calls without parentheses (#2514) > follows the class's ancestors and the units it uses, the last one first",
+   "files": {
+    "Lib.pas": "unit Lib;\n\ninterface\n\ntype\n  TBase = class\n  public\n    procedure Setup;\n  end;\n\nprocedure Helper;\n\nimplementation\n\nprocedure TBase.Setup; begin end;\nprocedure Helper; begin end;\n\nend.\n",
+    "Main.pas": "unit Main;\n\ninterface\n\nuses Other, Lib;\n\ntype\n  TChild = class(TBase)\n  public\n    procedure Run;\n  end;\n\nimplementation\n\nprocedure TChild.Run;\nbegin\n  Setup;\n  Helper;\n  Teardown;\nend;\n\nend.\n",
+    "Other.pas": "unit Other;\n\ninterface\n\nprocedure Helper;\n\nimplementation\n\nprocedure Helper; begin end;\n\nend.\n",
+    "Unused.pas": "unit Unused;\n\ninterface\n\nprocedure Teardown;\n\nimplementation\n\nprocedure Teardown; begin end;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal calls to the System unit and to data > takes a unit's stand-in declared under a condition for the System unit's own",
+   "files": {
+    "Lib.pas": "unit Lib;\n\ninterface\n\ntype\n{$IFNDEF UNICODE}\n  UnicodeString = WideString;\n{$ENDIF}\n  RawUtf8 = type AnsiString;\n\n{$IFNDEF COMPILER_3_UP}\nprocedure Assert(Expr: Boolean); { stub for Delphi 2 }\n{$ENDIF}\nfunction UpperCase(const S: RawUtf8): RawUtf8;\n\nimplementation\n\n{$IFNDEF COMPILER_3_UP}\nprocedure Assert(Expr: Boolean); begin end;\n{$ENDIF}\nfunction UpperCase(const S: RawUtf8): RawUtf8; begin Result := S; end;\n\nend.\n",
+    "Main.pas": "unit Main;\n\ninterface\n\nuses SysUtils, Lib;\n\nprocedure Run(P: Pointer; const S: RawUtf8);\n\nimplementation\n\nprocedure Run(P: Pointer; const S: RawUtf8);\nbegin\n  Assert(P <> nil);\n  if UnicodeString(P) <> '' then\n    UpperCase(S);\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal reference boundaries (#2550) > evaluates intermediate receivers in a address-of method-pointer assignment",
+   "files": {
+    "Main.pas": "unit Main;\ninterface\ntype\n TGet = function: Integer of object;\n TSeries = class function GetCount: Integer; end;\n TPanel = class function Series: TSeries; end;\n TConsumer = class\n  FPanel: TPanel;\n  Callback: TGet;\n  procedure Wire;\n end;\nimplementation\nfunction TSeries.GetCount: Integer; begin Result := 1; end;\nfunction TPanel.Series: TSeries; begin Result := nil; end;\nprocedure TConsumer.Wire; begin Callback := @FPanel.Series.GetCount; end;\nend."
+   }
+  },
+  {
+   "name": "Delphi calls without parentheses (#2514) > links a function used as a receiver, through fields, parameters and locals of a declared type",
+   "files": {
+    "Unit1.pas": "unit Unit1;\n\ninterface\n\ntype\n  TSeries = class\n  public\n    procedure BeginUpdate;\n    function Visible: Boolean;\n  end;\n\n  TPanel = class\n  public\n    function ActiveSeries: TSeries;\n  end;\n\n  TForm1 = class\n  private\n    FPanel: TPanel;\n    function CurrentPanel: TPanel;\n  public\n    procedure Run;\n    procedure RunWith(APanel: TPanel);\n  end;\n\nimplementation\n\nprocedure TSeries.BeginUpdate; begin end;\nfunction TSeries.Visible: Boolean; begin Result := True; end;\nfunction TPanel.ActiveSeries: TSeries; begin Result := nil; end;\nfunction TForm1.CurrentPanel: TPanel; begin Result := FPanel; end;\n\nprocedure TForm1.Run;\nbegin\n  FPanel.ActiveSeries.BeginUpdate;\n  if CurrentPanel.ActiveSeries.Visible then\n    Exit;\nend;\n\nprocedure TForm1.RunWith(APanel: TPanel);\nvar\n  S: TSeries;\nbegin\n  S := APanel.ActiveSeries;\n  if S.Visible then\n    Exit;\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal calls to the System unit and to data > reaches a class's ancestor through a type alias",
+   "files": {
+    "Base.pas": "unit Base;\n\ninterface\n\ntype\n  TSearchEvent = procedure(Sender: TObject; const Text: string) of object;\n\n  TBaseTree = class\n  private\n    FOnSearch: TSearchEvent;\n  public\n    function Ready: Boolean;\n    property OnSearch: TSearchEvent read FOnSearch write FOnSearch;\n  end;\n\nimplementation\n\nfunction TBaseTree.Ready: Boolean; begin Result := True; end;\n\nend.\n",
+    "Main.pas": "unit Main;\n\ninterface\n\nuses Base;\n\ntype\n  TAncestor = TBaseTree;\n\n  TStringTree = class(TAncestor)\n  public\n    procedure Search(const Text: string);\n  end;\n\nimplementation\n\nprocedure TStringTree.Search(const Text: string);\nbegin\n  if Ready then\n    OnSearch(Self, Text);\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal reference boundaries (#2550) > references procedure handlers even when the event type is external",
+   "files": {
+    "Main.pas": "unit Main;\ninterface\nuses System.Classes;\ntype\n TController = class procedure HandleClick(Sender: TObject); end;\n TConsumer = class\n  FController: TController;\n  Callback: TNotifyEvent;\n  procedure Wire;\n end;\nimplementation\nprocedure TController.HandleClick(Sender: TObject); begin end;\nprocedure TConsumer.Wire; begin Callback := FController.HandleClick; end;\nend."
+   }
+  },
+  {
+   "name": "Delphi calls without parentheses (#2514) > gives a method to an event or an argument as a reference, a method pointer",
+   "files": {
+    "Unit1.pas": "unit Unit1;\n\ninterface\n\ntype\n  TNotify = procedure of object;\n\n  TButton = class\n  public\n    OnClick: TNotify;\n    procedure Click;\n  end;\n\n  TItem = class\n  public\n    constructor Create(AOwner: TObject);\n  end;\n\n  TForm1 = class\n  private\n    FButton: TButton;\n    procedure ButtonClick;\n    procedure Register(Handler: TNotify);\n    function Title: string;\n    function Compare(A, B: Integer): Integer;\n    procedure Sort(Fn: TCompare);\n  public\n    procedure Setup;\n    procedure SetupWith;\n  end;\n\nimplementation\n\nconstructor TItem.Create(AOwner: TObject); begin end;\nprocedure TButton.Click; begin end;\nprocedure TForm1.ButtonClick; begin end;\nprocedure TForm1.Register(Handler: TNotify); begin end;\nfunction TForm1.Title: string; begin Result := ''; end;\nfunction TForm1.Compare(A, B: Integer): Integer; begin Result := A - B; end;\nprocedure TForm1.Sort(Fn: TCompare); begin end;\n\nprocedure TForm1.Setup;\nvar\n  Item: TObject;\nbegin\n  FButton.OnClick := ButtonClick;\n  Register(ButtonClick);\n  // A function that needs arguments, written without them, is its pointer.\n  Sort(Compare);\n  // A constructor written without the arguments it needs is an inherited\n  // one outside the project, TObject.Create.\n  Item := TItem.Create;\nend;\n\nprocedure TForm1.SetupWith;\nvar\n  S: string;\nbegin\n  with FButton do\n  begin\n    Click;\n    OnClick := ButtonClick;\n    S := Title;\n  end;\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal calls to the System unit and to data > links a name its scope doesn't declare to the one routine-holding field of that name, unless the routine declares ",
+   "files": {
+    "Lib.pas": "unit Lib;\n\ninterface\n\ntype\n  THandleAlloc = function(Parent: Pointer; var Handle: Pointer): Integer;\n  THasher = function(Crc: Cardinal; Buf: Pointer; Len: Cardinal): Cardinal;\n\n  TOciLib = class\n  public\n    HandleAlloc: THandleAlloc;\n  end;\n\n  TDynHasher = class\n  private\n    FHasher: THasher;\n  public\n    property Hasher: THasher read FHasher;\n    property Direct: THasher read FHasher;\n  end;\n\nimplementation\n\nend.\n",
+    "Main.pas": "unit Main;\n\ninterface\n\nuses Lib;\n\ntype\n  TConn = class\n  private\n    FOci: TOciLib;\n    FEnv: Pointer;\n  public\n    procedure Connect;\n  end;\n\nfunction Hash(Item: Pointer; Hasher: THasher): Cardinal;\nprocedure Test;\n\nimplementation\n\nprocedure TConn.Connect;\nbegin\n  with FOci do\n    HandleAlloc(nil, FEnv);\nend;\n\nfunction Hash(Item: Pointer; Hasher: THasher): Cardinal;\nbegin\n  Result := Hasher(0, Item, 4);\nend;\n\nprocedure Test;\n\n  procedure Direct(const Url: string);\n  begin\n  end;\n\nbegin\n  Direct('/root');\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal reference boundaries (#2550) > calls a factory that returns a callback instead of referencing the factory",
+   "files": {
+    "Main.pas": "unit Main;\ninterface\ntype\n TGet = function: Integer of object;\n TFactory = class function MakeHandler: TGet; end;\n TConsumer = class\n  FFactory: TFactory;\n  Callback: TGet;\n  procedure Wire;\n end;\nimplementation\nfunction TFactory.MakeHandler: TGet; begin Result := nil; end;\nprocedure TConsumer.Wire; begin Callback := FFactory.MakeHandler; end;\nend."
+   }
+  },
+  {
+   "name": "Delphi calls without parentheses (#2514) > finds the class of a generic class's method, whose node spells its constraints",
+   "files": {
+    "Unit1.pas": "unit Unit1;\n\ninterface\n\ntype\n  TBox<T: class> = class\n  public\n    procedure Clear;\n    procedure Reset;\n  end;\n\n  TOther = class\n  public\n    procedure Clear;\n    procedure Reset;\n  end;\n\nimplementation\n\nprocedure TOther.Clear; begin end;\nprocedure TOther.Reset; begin end;\nprocedure TBox<T>.Clear; begin end;\n\nprocedure TBox<T>.Reset;\nbegin\n  Clear;\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal calls to the System unit and to data > takes a parameter or a local of the calling routine for what its name calls",
+   "files": {
+    "Lib.pas": "unit Lib;\n\ninterface\n\ntype\n  TLoad = procedure(Data: Pointer);\n\nvar\n  load: TLoad;\n\nimplementation\n\nend.\n",
+    "Main.pas": "unit Main;\n\ninterface\n\nuses Classes, Lib;\n\ntype\n  TFoo = class\n  private\n    FOnChange: TNotifyEvent;\n  public\n    procedure Fire(OnChange: TNotifyEvent);\n    procedure Run(Data: Pointer);\n    property OnChange: TNotifyEvent read FOnChange;\n  end;\n\nimplementation\n\nprocedure TFoo.Fire(OnChange: TNotifyEvent);\nbegin\n  OnChange(Self);\nend;\n\nprocedure TFoo.Run(Data: Pointer);\nvar\n  load: TLoad;\nbegin\n  load := nil;\n  load(Data);\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal reference boundaries (#2550) > references a handler before else without a semicolon",
+   "files": {
+    "Main.pas": "unit Main;\ninterface\ntype\n TGet = function: Integer of object;\n TProvider = class function Value: Integer; end;\n TConsumer = class\n  FProvider: TProvider;\n  Callback: TGet;\n  Ready: Boolean;\n  procedure Wire;\n end;\nimplementation\nfunction TProvider.Value: Integer; begin Result := 1; end;\nprocedure TConsumer.Wire; begin if Ready then Callback := FProvider.Value else Callback := nil; end;\nend."
+   }
+  },
+  {
+   "name": "Delphi calls without parentheses (#2514) > links a form's event handler named after its component, and a C library's function",
+   "files": {
+    "Unit1.pas": "unit Unit1;\n\ninterface\n\ntype\n  TNotify = procedure(Sender: TObject) of object;\n\n  TButton = class\n  public\n    OnClick: TNotify;\n  end;\n\n  TForm1 = class\n  private\n    btnOK: TButton;\n  public\n    procedure btnOKClick(Sender: TObject);\n    procedure Setup;\n    function Check: Integer;\n  end;\n\nfunction ERR_get_error: Cardinal; cdecl;\nfunction mach_absolute_time: UInt64; cdecl;\n\nimplementation\n\nfunction ERR_get_error: Cardinal; cdecl;\nbegin\n  Result := 0;\nend;\n\nfunction mach_absolute_time: UInt64; cdecl;\nbegin\n  Result := 0;\nend;\n\nprocedure TForm1.btnOKClick(Sender: TObject);\nbegin\nend;\n\nprocedure TForm1.Setup;\nbegin\n  btnOK.OnClick := btnOKClick;\nend;\n\nfunction TForm1.Check: Integer;\nbegin\n  Result := ERR_get_error + mach_absolute_time;\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal calls to the System unit and to data > reads a routine type declared on two lines, generic, or as an alias of another",
+   "files": {
+    "Main.pas": "unit Main;\n\ninterface\n\nuses SysUtils;\n\ntype\n  THelperEvent =\n    procedure(const Value: Variant) of object;\n  TSetParams<T: class> = reference to procedure(const Obj: T);\n  TFormatter = TFunc<Exception, string>;\n  TCounter = Integer;\n  TCount = TCounter;\n\n  TWriter<T: class> = class\n  private\n    FOnHelp: THelperEvent;\n    FSetParams: TSetParams<T>;\n    FFormatter: TFormatter;\n    FCount: TCount;\n  public\n    procedure Write(Obj: T; E: Exception);\n  end;\n\nimplementation\n\nprocedure TWriter<T>.Write(Obj: T; E: Exception);\nbegin\n  FOnHelp(1);\n  FSetParams(Obj);\n  FFormatter(E);\n  FCount(1);\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal reference boundaries (#2550) > references a handler before end without a semicolon",
+   "files": {
+    "Main.pas": "unit Main;\ninterface\ntype\n TGet = function: Integer of object;\n TProvider = class function Value: Integer; end;\n TConsumer = class\n  FProvider: TProvider;\n  Callback: TGet;\n  Ready: Boolean;\n  procedure Wire;\n end;\nimplementation\nfunction TProvider.Value: Integer; begin Result := 1; end;\nprocedure TConsumer.Wire; begin Callback := FProvider.Value end;\nend."
+   }
+  },
+  {
+   "name": "Delphi calls without parentheses (#2514) > reads an ancestor through a class the unit declares ahead (`TBase = class;`)",
+   "files": {
+    "Unit1.pas": "unit Unit1;\n\ninterface\n\ntype\n  TChild = class;\n\n  TBase = class\n  public\n    function Ready: Boolean;\n  end;\n\n  TChild = class(TBase)\n  public\n    procedure Run;\n  end;\n\nimplementation\n\nfunction TBase.Ready: Boolean;\nbegin\n  Result := True;\nend;\n\nprocedure TChild.Run;\nbegin\n  if Ready then\n    Exit;\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Delphi syntax the Pascal grammar has no rule for > links a routine past a conditional after its header to what it calls",
+   "files": {
+    "Headers.pas": "unit Headers;\n\ninterface\n\nprocedure KeyUp;\nfunction Size: Integer;\nprocedure Generate;\n\nimplementation\n\nuses Lib;\n\nprocedure KeyUp;\n{$IFDEF LINUX}\nvar\n  Code: Byte;\n{$ENDIF}\nbegin\n  Translate(1);\nend;\n\nfunction Size: Integer; {$IFDEF HASINLINE}inline;{$ENDIF}\nbegin\n  Result := Measure(1);\nend;\n\nprocedure Generate;\n{$IFDEF LLVM}\n{$IFDEF LLVM_EXECUTE}\nvar\n  Engine: Pointer;\n{$ENDIF}\n{$ENDIF}\nbegin\n  Emit(1);\nend;\n\nend.\n",
+    "Lib.pas": "unit Lib;\n\ninterface\n\nprocedure Translate(N: Integer);\nprocedure Emit(N: Integer);\n\nimplementation\n\nprocedure Translate(N: Integer); begin end;\nprocedure Emit(N: Integer); begin end;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal calls to the System unit and to data > sees the declarations of a used unit whose header the parser lost",
+   "files": {
+    "Lib.pas": "unit Lib;\n\ninterface\n\ntype\n  THasher = function(Crc: Cardinal; Buf: Pointer; Len: Cardinal): Cardinal;\n\nvar\n  crc32c: THasher;\n\nfunction FileSize(const FileName: string): Int64;\n\nimplementation\n\nfunction FileSize(const FileName: string): Int64;\nbegin\n  Result := 0;\nend;\n\nbegin\n  crc32c := nil;\nend.\n",
+    "Main.pas": "unit Main;\n\ninterface\n\nuses Lib;\n\nprocedure Run(const Name: string);\n\nimplementation\n\nprocedure Run(const Name: string);\nbegin\n  if FileSize(Name) > 0 then\n    crc32c(0, nil, 0);\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal reference boundaries (#2550) > resolves chains through a forward-declared class",
+   "files": {
+    "Main.pas": "unit Main;\ninterface\ntype\n TModel = class;\n TPanel = class Model: TModel; end;\n TModel = class procedure Recalc; end;\nimplementation\nprocedure TModel.Recalc; begin end;\nprocedure Run(Panel: TPanel); begin Panel.Model.Recalc; end;\nend."
+   }
+  },
+  {
+   "name": "project 32",
+   "files": {
+    "Caller.pas": "unit Caller;\n\ninterface\n\nuses\n  MathUnit;\n\ntype\n  // Namesakes in the calling file, which a guess by name prefers.\n  TOther = class\n    function Max(A, B: Integer): Integer;\n    procedure Log(const S: string);\n    procedure Hook(N: Integer);\n    function Fact(N: Integer): Integer;\n  end;\n\n  TColorRec = record\n    R, G, B: Byte;\n  end;\n\n  TWorker = class\n    procedure Log(const S: string);\n    procedure Run;\n  end;\n\nvar\n  Hook: procedure(N: Integer);\n\nprocedure UseMax;\nprocedure Show(Log: TProc<string>);\nfunction Fact(N: Integer): Integer;\n\nimplementation\n\nfunction TOther.Max(A, B: Integer): Integer;\nbegin\n  Result := A;\nend;\n\nprocedure TOther.Log(const S: string);\nbegin\nend;\n\nprocedure TOther.Hook(N: Integer);\nbegin\nend;\n\nfunction TOther.Fact(N: Integer): Integer;\nbegin\n  Result := N;\nend;\n\nprocedure TWorker.Log(const S: string);\nbegin\nend;\n\nprocedure TWorker.Run;\nbegin\n  Log('working'); // c-class-member\nend;\n\nprocedure UseMax;\nvar\n  C: Integer;\nbegin\n  C := Max(1, 2); // c-used-unit\n  Hook(3); // c-procedural-variable\n  C := TColorRec(C); // c-typecast\nend;\n\nprocedure Show(Log: TProc<string>);\nbegin\n  Log('x'); // c-parameter\nend;\n\nfunction Fact(N: Integer): Integer;\nbegin\n  if N > 1 then\n    Result := N * Fact(N - 1) // c-recursion\n  else\n    Result := 1;\nend;\n\nend.\n",
+    "Consumer.pas": "unit Consumer;\n\ninterface\n\nuses\n  FastUnit, Sections, Native, Headers, SysInfo;\n\nprocedure Consume;\n\nimplementation\n\nprocedure Consume;\nvar\n  A, B: Integer;\n  C: Cardinal;\nbegin\n  MoveFast(A, B, 4); // c-alt-variable\n  C := ToByte(C); // c-alt-type\n  Visible(1); // c-comment-implementation\n  NativeCall(2); // c-ifdef-implementation\n  FromInclude(3); // c-interface-include\n  C := CpuCount(); // c-directive-in-header\nend;\n\nend.\n",
+    "FastUnit.asm.inc": "procedure MoveFast(const Source; var Dest; Count: Integer);\nbegin\nend;\n",
+    "FastUnit.pas": "unit FastUnit;\n\ninterface\n\n{$ifdef PUREPASCAL}\nvar\n  MoveFast: procedure(const Source; var Dest; Count: Integer) = nil;\n{$else}\nprocedure MoveFast(const Source; var Dest; Count: Integer);\n{$endif}\n\n{$ifdef NOINLINE}\ntype\n  ToByte = Byte;\n{$else}\nfunction ToByte(Value: Cardinal): Cardinal;\n{$endif}\n\nimplementation\n\n{$ifndef PUREPASCAL}\n  {$I FastUnit.asm.inc}\n{$endif}\n\n{$ifndef NOINLINE}\nfunction ToByte(Value: Cardinal): Cardinal;\nbegin\n  Result := Value and 255;\nend;\n{$endif}\n\nend.\n",
+    "Headers.decl.inc": "procedure FromInclude(N: Integer);\n",
+    "Headers.pas": "unit Headers;\n\ninterface\n\n{$I Headers.decl.inc}\n\nimplementation\n\nprocedure FromInclude(N: Integer);\nbegin\nend;\n\nend.\n",
+    "MathUnit.pas": "unit MathUnit;\n\ninterface\n\nfunction Max(A, B: Integer): Integer;\nprocedure Log(const S: string);\nprocedure Hook(N: Integer);\nfunction TColorRec(R, G, B: Byte): Integer;\n\nimplementation\n\nfunction Max(A, B: Integer): Integer;\nbegin\n  if A > B then Result := A else Result := B;\nend;\n\nprocedure Log(const S: string);\nbegin\nend;\n\nprocedure Hook(N: Integer);\nbegin\nend;\n\nfunction TColorRec(R, G, B: Byte): Integer;\nbegin\n  Result := R;\nend;\n\nend.\n",
+    "Native.pas": "unit Native;\n\ninterface\n\n{$ifdef OSPOSIX}\n\nimplementation // do-nothing unit on POSIX\n\n{$else}\n\nprocedure NativeCall(N: Integer);\n\nimplementation\n\nprocedure NativeCall(N: Integer);\nbegin\nend;\n\n{$endif}\n\nend.\n",
+    "Say1.pas": "unit Say1;\n\ninterface\n\nprocedure Say(const S: string);\n\nimplementation\n\nprocedure Say(const S: string);\nbegin\nend;\n\nprocedure Secret(N: Integer);\nbegin\nend;\n\nend.\n",
+    "Say2.pas": "unit Say2;\n\ninterface\n\nprocedure Say(const Fmt: string; const Args: array of const);\n\nimplementation\n\nprocedure Say(const Fmt: string; const Args: array of const);\nbegin\nend;\n\nend.\n",
+    "Sections.pas": "unit Sections;\n\ninterface\n\n{ The routines below are documented in the\n  implementation. }\n\nprocedure Visible(N: Integer);\n\nimplementation\n\nprocedure Visible(N: Integer);\nbegin\nend;\n\nend.\n",
+    "SysInfo.pas": "unit SysInfo;\n\ninterface\n\nvar\n  Ready: Boolean;\n\n{$ifdef LINUX} function {$endif} CpuCount: Cardinal;\n\nimplementation\n\n{$ifdef LINUX}\nfunction CpuCount: Cardinal;\nbegin\n  Result := 1;\nend;\n{$endif}\n\nend.\n",
+    "Talk.pas": "unit Talk;\n\ninterface\n\nuses\n  Say1, Say2;\n\ntype\n  TNoise = class\n    procedure Say(const S: string);\n    procedure Secret(N: Integer);\n  end;\n\nprocedure Speak;\n\nimplementation\n\nprocedure TNoise.Say(const S: string);\nbegin\nend;\n\nprocedure TNoise.Secret(N: Integer);\nbegin\nend;\n\nprocedure Speak;\nbegin\n  Say('x'); // c-overload-one\n  Say('%d', [1]); // c-overload-two\n  Secret(1); // c-private\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Delphi calls without parentheses (#2514) > links the calls of a unit's initialization and finalization sections",
+   "files": {
+    "Unit1.pas": "unit Unit1;\n\ninterface\n\nprocedure Setup;\nprocedure Teardown;\n\nimplementation\n\nprocedure Setup;\nbegin\nend;\n\nprocedure Teardown;\nbegin\nend;\n\ninitialization\n  Setup;\n\nfinalization\n  Teardown;\n\nend.\n"
+   }
+  },
+  {
+   "name": ".inc language detection (#2279) > index and sync > indexes a tree of Pascal includes with no .pas file",
+   "files": {
+    "inc/defs.inc": "{ Compiler version switches }\n{$IFDEF VER150}\n  {$DEFINE DELPHI7}\n{$ENDIF}\n{$IFNDEF FPC}\n  {$WARN SYMBOL_PLATFORM OFF}\n{$ELSE}\n  {$MODE DELPHI}{$H+}\n{$ENDIF}\n",
+    "inc/routines.inc": "procedure Foo;\nbegin\n  WriteLn('foo');\nend;\n\nfunction Bar(A: Integer): Integer;\nbegin\n  Result := A + 1;\nend;\n"
+   }
+  },
+  {
+   "name": "Pascal calls to the System unit and to data > gives an include file's code the scope of the unit that includes it",
+   "files": {
+    "Extra.pas": "unit Extra;\n\ninterface\n\nvar\n  ExtraLog: procedure(const S: string);\n\nimplementation\n\nend.\n",
+    "Hash.pas": "unit Hash;\n\ninterface\n\ntype\n  THasher = function(Crc: Cardinal; Buf: Pointer; Len: Cardinal): Cardinal;\n\nvar\n  DefaultHasher: THasher;\n\nimplementation\n\nend.\n",
+    "Os.pas": "unit Os;\n\ninterface\n\nuses Hash;\n\nprocedure Entropy;\nprocedure Init;\n\nimplementation\n\n{$I Os.windows.inc}\n\nprocedure Init;\nbegin\n  OsLog('init');\nend;\n\nend.\n",
+    "Os.windows.inc": "uses\n  Extra;\n\nvar\n  OsLog: procedure(const S: string);\n\nprocedure Entropy;\nvar\n  Seed: Cardinal;\nbegin\n  Seed := DefaultHasher(0, nil, 0);\n  ExtraLog('seeded');\nend;\n"
+   }
+  },
+  {
+   "name": "Delphi calls without parentheses (#2514) > takes a name the class's code assigns or passes to Inc for a variable, as Delphi does",
+   "files": {
+    "Helpers.pas": "unit Helpers;\n\ninterface\n\nfunction Run: Integer;\nfunction Limit: Integer;\n\nimplementation\n\nfunction Run: Integer; begin Result := 0; end;\nfunction Limit: Integer; begin Result := 0; end;\n\nend.\n",
+    "Main.pas": "unit Main;\n\ninterface\n\nuses Helpers;\n\ntype\n  TMyHighlighter = class(TSynCustomHighlighter)\n  public\n    procedure Next;\n    procedure Reset;\n    function Count: Integer;\n  end;\n\nimplementation\n\nprocedure TMyHighlighter.Next;\nvar\n  C: Char;\nbegin\n  Inc(Run);\n  C := FLine[Run];\n  if Limit > 0 then\n    Exit;\nend;\n\nprocedure TMyHighlighter.Reset;\nbegin\n  Limit := 0;\nend;\n\nfunction TMyHighlighter.Count: Integer;\nbegin\n  Count := Run;\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal reference boundaries (#2550) > records a parameterless Self method used as a root receiver",
+   "files": {
+    "Main.pas": "unit Main;\ninterface\ntype\n TPanel = class procedure Refresh; end;\n TConsumer = class\n  function ActivePanel: TPanel;\n  procedure Run;\n end;\nimplementation\nprocedure TPanel.Refresh; begin end;\nfunction TConsumer.ActivePanel: TPanel; begin Result := nil; end;\nprocedure TConsumer.Run; begin ActivePanel.Refresh; end;\nend."
+   }
+  },
+  {
+   "name": "Pascal nested routines > indexes a nested routine as a function of its own, called by the routine that declares it",
+   "files": {
+    "Host.pas": "unit Host;\n\ninterface\n\nuses Lib;\n\ntype\n  THost = class\n  public\n    procedure Read;\n    procedure Fire;\n    function Count(O: TObject): Integer;\n  end;\n\n  TOther = class\n  public\n    function Count(O: TObject): Integer;\n  end;\n\nimplementation\n\nfunction THost.Count(O: TObject): Integer; begin Result := 0; end;\nprocedure THost.Read; begin end;\nfunction TOther.Count(O: TObject): Integer; begin Result := 1; end;\n\nprocedure THost.Fire;\nvar\n  Count: Integer;\n\n  procedure Inner(N: Integer);\n  var\n    K: Integer;\n  begin\n    K := N + Count;\n    Helper(K);\n  end;\n\nbegin\n  Inner(1);\nend;\n\nend.\n",
+    "Lib.pas": "unit Lib;\n\ninterface\n\nprocedure Inner(N: Integer);\nprocedure Helper(N: Integer);\nprocedure Log(const S: string);\n\nimplementation\n\nprocedure Inner(N: Integer); begin end;\nprocedure Helper(N: Integer); begin end;\nprocedure Log(const S: string); begin end;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal calls to the System unit and to data > takes no member of a class such a unit's parse lost for a routine of the unit",
+   "files": {
+    "Lib.pas": "unit Lib;\n\ninterface\n\ntype\n  TClient = class\n    Items: record\n      Name: string;\n      procedure Clear;\n    end;\n    procedure Insert(Index: Integer; const S: string);\n  end;\n\nprocedure Log(const S: string);\n\nimplementation\n\nprocedure TClient.Insert(Index: Integer; const S: string); begin end;\n\nprocedure Log(const S: string);\nbegin\nend;\n\nbegin\nend.\n",
+    "Main.pas": "unit Main;\n\ninterface\n\nuses Lib;\n\nprocedure Run(var S: string);\n\nimplementation\n\nprocedure Run(var S: string);\nbegin\n  Insert('x', S, 1);\n  Log(S);\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal reference boundaries (#2550) > resolves a global receiver imported from another unit",
+   "files": {
+    "Globals.pas": "unit Globals;\ninterface\ntype\n TPanel = class procedure Refresh; end;\n TApplication = class Panel: TPanel; end;\nvar MainForm: TApplication;\nimplementation\nprocedure TPanel.Refresh; begin end;\nend.",
+    "Main.pas": "unit Main;\ninterface\nuses Globals;\nimplementation\nprocedure Run; begin MainForm.Panel.Refresh; end;\nend."
+   }
+  },
+  {
+   "name": "Delphi calls without parentheses (#2514) > leaves out names a routine declares itself, even where a method shares the name",
+   "files": {
+    "Unit1.pas": "unit Unit1;\n\ninterface\n\ntype\n  TMin = class\n  public\n    function Value: Integer;\n    function Items: Integer;\n    procedure Run(Value: Integer);\n  end;\n\nimplementation\n\nfunction TMin.Value: Integer; begin Result := 1; end;\nfunction TMin.Items: Integer; begin Result := 1; end;\n\nprocedure TMin.Run(Value: Integer);\nvar\n  X: Integer;\nbegin\n  X := Value;\n  for var Items in [1, 2] do\n    X := X + Items;\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": ".inc language detection (#2279) > index and sync > classifies each include by content, and sync keeps the language",
+   "files": {
+    "U.pas": "unit U;\n\ninterface\n\n{$I defs.inc}\n\nprocedure Foo;\n\nimplementation\n\n{$I routines.inc}\n\nend.\n",
+    "defs.inc": "{ Compiler version switches }\n{$IFDEF VER150}\n  {$DEFINE DELPHI7}\n{$ENDIF}\n{$IFNDEF FPC}\n  {$WARN SYMBOL_PLATFORM OFF}\n{$ELSE}\n  {$MODE DELPHI}{$H+}\n{$ENDIF}\n",
+    "drupal/mymodule.inc": "<?php\n\nfunction mymodule_helper() {\n  return 1;\n}\n",
+    "native/table.inc": "#define X 1\n#define Y 2\n",
+    "routines.inc": "procedure Foo;\nbegin\n  WriteLn('foo');\nend;\n\nfunction Bar(A: Integer): Integer;\nbegin\n  Result := A + 1;\nend;\n"
+   }
+  },
+  {
+   "name": "Pascal calls to the System unit and to data > leaves out such a call in a `with` body, which may be the `with` object's",
+   "files": {
+    "Main.pas": "unit Main;\n\ninterface\n\ntype\n  TItem = class\n  public\n    procedure Delete(Index: Integer);\n  end;\n\n  TItems = class\n  public\n    function Add: TItem;\n    procedure Delete(Index: Integer);\n    procedure Assign(Source: TObject);\n  end;\n\nimplementation\n\nprocedure TItem.Delete(Index: Integer); begin end;\nfunction TItems.Add: TItem; begin Result := nil; end;\nprocedure TItems.Delete(Index: Integer); begin end;\n\nprocedure TItems.Assign(Source: TObject);\nbegin\n  with Add do\n    Delete(0);\n  Delete(1);\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal reference boundaries (#2550) > resolves unit-qualified class receivers",
+   "files": {
+    "Builders.pas": "unit Builders;\ninterface\ntype TBuilder = class procedure Build; end;\nimplementation\nprocedure TBuilder.Build; begin end;\nend.",
+    "Main.pas": "unit Main;\ninterface\nuses Builders;\nimplementation\nprocedure Run; begin Builders.TBuilder.Create().Build; end;\nend."
+   }
+  },
+  {
+   "name": "Pascal nested routines > follows calls through nesting levels, siblings above and the routine itself",
+   "files": {
+    "Host.pas": "unit Host;\n\ninterface\n\nuses Lib;\n\ntype\n  THost = class\n  public\n    procedure Read;\n    procedure Fire;\n    function Count(O: TObject): Integer;\n  end;\n\n  TOther = class\n  public\n    function Count(O: TObject): Integer;\n  end;\n\nimplementation\n\nfunction THost.Count(O: TObject): Integer; begin Result := 0; end;\nprocedure THost.Read; begin end;\nfunction TOther.Count(O: TObject): Integer; begin Result := 1; end;\n\nprocedure THost.Fire;\n\n  procedure First;\n  begin\n    Log('first');\n  end;\n\n  procedure Again(N: Integer);\n  begin\n    if N > 0 then\n      Again(N - 1);\n    First;\n  end;\n\n  procedure Level1;\n\n    procedure Level2;\n    begin\n      Again(2);\n      Level1;\n    end;\n\n  begin\n    Level2;\n  end;\n\nbegin\n  Level1;\nend;\n\nend.\n",
+    "Lib.pas": "unit Lib;\n\ninterface\n\nprocedure Inner(N: Integer);\nprocedure Helper(N: Integer);\nprocedure Log(const S: string);\n\nimplementation\n\nprocedure Inner(N: Integer); begin end;\nprocedure Helper(N: Integer); begin end;\nprocedure Log(const S: string); begin end;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal reference boundaries (#2550) > does not use a field type when an inline local shadows that field",
+   "files": {
+    "Main.pas": "unit Main;\ninterface\ntype\n TField = class procedure Run; end;\n TLocal = class procedure Run; end;\n TConsumer = class\n  Receiver: TField;\n  procedure UseLocal;\n end;\nimplementation\nprocedure TField.Run; begin end;\nprocedure TLocal.Run; begin end;\nprocedure TConsumer.UseLocal;\nbegin\n var Receiver: TLocal;\n Receiver.Run;\nend;\nend."
+   }
+  },
+  {
+   "name": "Pascal calls to the System unit and to data > links a call to data only when the data holds a routine and the call's scope reaches it",
+   "files": {
+    "Lib.pas": "unit Lib;\n\ninterface\n\ntype\n  TNotifyEvent = procedure(Sender: TObject) of object;\n\n  TStranger = class\n  private\n    FOnChange: TNotifyEvent;\n  end;\n\nimplementation\n\nend.\n",
+    "Main.pas": "unit Main;\n\ninterface\n\nuses Lib;\n\ntype\n  TList2 = class\n  private\n    FOnChange: TNotifyEvent;\n    FCount: Integer;\n    FProc: procedure of object;\n    FGetter: reference to function: Integer;\n    FOnLoad,                 // a list's type comes at its end\n    FOnSave: TNotifyEvent;\n  public\n    procedure Run;\n    procedure Other;\n    property OnChange: TNotifyEvent read FOnChange write FOnChange;\n  end;\n\n  TOtherList = class\n  public\n    procedure Fire;\n  end;\n\nvar\n  GLog: procedure(const Msg: string);\n  GCount: Integer;\n\nimplementation\n\nprocedure TList2.Run;\nbegin\n  FOnChange(Self);\n  OnChange(Self);\n  FProc();\n  FGetter();\n  GLog('x');\n  FCount(1);\n  GCount(1);\n  FOnLoad(Self);\nend;\n\nprocedure TList2.Other; begin end;\n\nprocedure TOtherList.Fire;\nbegin\n  FOnChange(Self);\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal nested routines > keeps a nested routine to the routine it is nested in",
+   "files": {
+    "Host.pas": "unit Host;\n\ninterface\n\nuses Lib;\n\ntype\n  THost = class\n  public\n    procedure Read;\n    procedure Fire;\n    function Count(O: TObject): Integer;\n  end;\n\n  TOther = class\n  public\n    function Count(O: TObject): Integer;\n  end;\n\nimplementation\n\nfunction THost.Count(O: TObject): Integer; begin Result := 0; end;\nprocedure THost.Read; begin end;\nfunction TOther.Count(O: TObject): Integer; begin Result := 1; end;\n\nprocedure THost.Fire;\n\n  procedure Outer;\n\n    procedure Hidden(N: Integer);\n    begin\n    end;\n\n  begin\n    Hidden(1);\n  end;\n\n  procedure Peer;\n  begin\n    Hidden(2);\n    Helper(3);\n  end;\n\nbegin\n  Outer;\n  Peer;\nend;\n\nprocedure Tidy;\n\n  procedure Helper(N: Integer);\n  begin\n  end;\n\nbegin\n  Helper(4);\nend;\n\nend.\n",
+    "Lib.pas": "unit Lib;\n\ninterface\n\nprocedure Inner(N: Integer);\nprocedure Helper(N: Integer);\nprocedure Log(const S: string);\n\nimplementation\n\nprocedure Inner(N: Integer); begin end;\nprocedure Helper(N: Integer); begin end;\nprocedure Log(const S: string); begin end;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal reference boundaries (#2550) > keeps typed as-cast receiver calls",
+   "files": {
+    "Main.pas": "unit Main;\ninterface\ntype TPanel = class procedure Refresh; end;\nimplementation\nprocedure TPanel.Refresh; begin end;\nprocedure Run(Sender: TObject); begin (Sender as TPanel).Refresh; end;\nend."
+   }
+  },
+  {
+   "name": ".inc language detection (#2279) > index and sync > honors a codegraph.json .inc mapping through index and sync",
+   "files": {
+    "codegraph.json": "{\"extensions\":{\".inc\":\"php\"}}",
+    "defs.inc": "{ Compiler version switches }\n{$IFDEF VER150}\n  {$DEFINE DELPHI7}\n{$ENDIF}\n{$IFNDEF FPC}\n  {$WARN SYMBOL_PLATFORM OFF}\n{$ELSE}\n  {$MODE DELPHI}{$H+}\n{$ENDIF}\n"
+   }
+  },
+  {
+   "name": "Pascal nested routines > keeps a later sibling out of scope, and a nested routine out of another unit",
+   "files": {
+    "Host.pas": "unit Host;\n\ninterface\n\nuses Lib;\n\ntype\n  THost = class\n  public\n    procedure Read;\n    procedure Fire;\n    function Count(O: TObject): Integer;\n  end;\n\n  TOther = class\n  public\n    function Count(O: TObject): Integer;\n  end;\n\nimplementation\n\nfunction THost.Count(O: TObject): Integer; begin Result := 0; end;\nprocedure THost.Read; begin end;\nfunction TOther.Count(O: TObject): Integer; begin Result := 1; end;\n\nprocedure THost.Fire;\n\n  procedure Early;\n  begin\n    Inner(1);\n  end;\n\n  procedure Inner(N: Integer);\n  begin\n  end;\n\nbegin\n  Early;\n  Inner(2);\nend;\n\nend.\n",
+    "Lib.pas": "unit Lib;\n\ninterface\n\nprocedure Inner(N: Integer);\nprocedure Helper(N: Integer);\nprocedure Log(const S: string);\n\nimplementation\n\nprocedure Inner(N: Integer); begin end;\nprocedure Helper(N: Integer); begin end;\nprocedure Log(const S: string); begin end;\n\nend.\n",
+    "Other.pas": "unit Other;\n\ninterface\n\nuses Lib, Host;\n\nprocedure Run;\n\nimplementation\n\nprocedure Run;\nbegin\n  Inner(3);\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal reference boundaries (#2550) > keeps calls on indexed receivers",
+   "files": {
+    "Main.pas": "unit Main;\ninterface\ntype TPanel = class procedure Refresh; end;\nimplementation\nprocedure TPanel.Refresh; begin end;\nprocedure Run; var Panels: array of TPanel; begin Panels[0].Refresh; end;\nend."
+   }
+  },
+  {
+   "name": "Pascal nested routines > gives a nested routine the class and the locals of the routines around it",
+   "files": {
+    "Host.pas": "unit Host;\n\ninterface\n\nuses Lib;\n\ntype\n  THost = class\n  public\n    procedure Read;\n    procedure Fire;\n    function Count(O: TObject): Integer;\n  end;\n\n  TOther = class\n  public\n    function Count(O: TObject): Integer;\n  end;\n\nimplementation\n\nfunction THost.Count(O: TObject): Integer; begin Result := 0; end;\nprocedure THost.Read; begin end;\nfunction TOther.Count(O: TObject): Integer; begin Result := 1; end;\n\nprocedure THost.Fire;\nvar\n  Before: TObject;\n\n  procedure Inner;\n  begin\n    Read;\n    Before.Free;\n    Helper(Count(Before));\n  end;\n\nvar\n  Log: Integer;\n\n  procedure Second(Helper: Integer);\n  begin\n    Log := Helper + 1;\n  end;\n\nbegin\n  Inner;\n  Second(1);\nend;\n\nend.\n",
+    "Lib.pas": "unit Lib;\n\ninterface\n\nprocedure Inner(N: Integer);\nprocedure Helper(N: Integer);\nprocedure Log(const S: string);\n\nimplementation\n\nprocedure Inner(N: Integer); begin end;\nprocedure Helper(N: Integer); begin end;\nprocedure Log(const S: string); begin end;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal reference boundaries (#2550) > does not bind an external receiver to an unrelated same-named method",
+   "files": {
+    "Main.pas": "unit Main;\ninterface\nuses System.Classes;\ntype TDecoy = class procedure Clear; end;\nimplementation\nprocedure TDecoy.Clear; begin end;\nprocedure Run(List: TStringList); begin List.Clear; end;\nend."
+   }
+  },
+  {
+   "name": "Pascal nested routines > takes a routine a broken parse nests, at the start of its line, for one of the unit",
+   "files": {
+    "Lib.pas": "unit Lib;\n\ninterface\n\nfunction Helper(N: Integer): Integer;\n\nimplementation\n\nfunction Helper(N: Integer): Integer; begin Result := N; end;\n\nend.\n",
+    "Script.pas": "uses Lib;\n\nprocedure First\nbegin\nend;\n\nfunction Second : Integer\nvar\n   i : Integer;\nbegin\n   i := 1;\n   Result := Helper(i);\nend;\n\ntype\n   TThing = class\n      method Run : String;\n      method Stop;\n   end;\n\nmethod TThing.Run : String\nbegin\n   Result := '';\nend;\n\nmethod TThing.Stop\nconst\n   c = 2;\nbegin\nend;\n"
+   }
+  },
+  {
+   "name": "Pascal reference boundaries (#2550) > scopes locals when a after nested declaration exists",
+   "files": {
+    "Main.pas": "unit Main;\ninterface\ntype\n TField = class procedure Run; end;\n TLocal = class procedure Run; end;\n TConsumer = class Receiver: TField; procedure UseLocal; end;\nimplementation\nprocedure TField.Run; begin end;\nprocedure TLocal.Run; begin end;\nprocedure TConsumer.UseLocal;\n procedure Inner;\n var Receiver: TLocal;\n begin end;\n var Receiver: TLocal;\nbegin Receiver.Run; end;\nend."
+   }
+  },
+  {
+   "name": "Pascal nested routines > takes a nested function's own name for its result, and a nested name like a System routine's for the nested one",
+   "files": {
+    "Host.pas": "unit Host;\n\ninterface\n\nuses Lib;\n\ntype\n  THost = class\n  public\n    procedure Read;\n    procedure Fire;\n    function Count(O: TObject): Integer;\n  end;\n\n  TOther = class\n  public\n    function Count(O: TObject): Integer;\n  end;\n\nimplementation\n\nfunction THost.Count(O: TObject): Integer; begin Result := 0; end;\nprocedure THost.Read; begin end;\nfunction TOther.Count(O: TObject): Integer; begin Result := 1; end;\n\nprocedure THost.Fire;\n\n  function Calc: Integer;\n  begin\n    Calc := 5;\n  end;\n\n  procedure Delete(Index: Integer);\n  begin\n  end;\n\nbegin\n  if Calc > 0 then\n    Delete(1);\nend;\n\nend.\n",
+    "Lib.pas": "unit Lib;\n\ninterface\n\nprocedure Inner(N: Integer);\nprocedure Helper(N: Integer);\nprocedure Log(const S: string);\n\nimplementation\n\nprocedure Inner(N: Integer); begin end;\nprocedure Helper(N: Integer); begin end;\nprocedure Log(const S: string); begin end;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal reference boundaries (#2550) > scopes locals when a nested local does not escape exists",
+   "files": {
+    "Main.pas": "unit Main;\ninterface\ntype\n TField = class procedure Run; end;\n TLocal = class procedure Run; end;\n TConsumer = class Receiver: TField; procedure UseLocal; end;\nimplementation\nprocedure TField.Run; begin end;\nprocedure TLocal.Run; begin end;\nprocedure TConsumer.UseLocal;\n procedure Inner;\n var Receiver: TLocal;\n begin end;\n \nbegin Receiver.Run; end;\nend."
+   }
+  },
+  {
+   "name": "project 59",
+   "files": {
+    "Base.pas": "unit Base;\n\ninterface\n\ntype\n  TBase = class\n  private\n    function GetItem(I: Integer): Integer;\n  public\n    constructor Create; overload; virtual;\n    constructor Create(AOwner: TObject); overload; virtual;\n    procedure Run(N: Integer); virtual;\n    procedure Stop; virtual;\n    function Value: Integer; virtual;\n    procedure Put(const S: string); overload; virtual;\n    procedure Put(N: Integer); overload; virtual;\n    procedure Log(const S: string; N: Integer); overload; virtual;\n    property Items[I: Integer]: Integer read GetItem;\n  end;\n\n  IRunner = interface\n    procedure Walk(N: Integer);\n  end;\n\nimplementation\n\nconstructor TBase.Create;\nbegin\nend;\n\nconstructor TBase.Create(AOwner: TObject);\nbegin\nend;\n\nfunction TBase.GetItem(I: Integer): Integer;\nbegin\n  Result := I;\nend;\n\nprocedure TBase.Run(N: Integer);\nbegin\nend;\n\nprocedure TBase.Stop;\nbegin\nend;\n\nfunction TBase.Value: Integer;\nbegin\n  Result := 0;\nend;\n\nprocedure TBase.Put(const S: string);\nbegin\nend;\n\nprocedure TBase.Put(N: Integer);\nbegin\nend;\n\nprocedure TBase.Log(const S: string; N: Integer);\nbegin\nend;\n\nend.\n",
+    "Child.pas": "unit Child;\n\ninterface\n\nuses Classes, Base, Mid;\n\ntype\n  TChild = class(TMid)\n  private\n    FList: TObject;\n  public\n    constructor Create(AOwner: TObject); override;\n    constructor CreateEmpty;\n    procedure Run(N: Integer); override;\n    procedure Stop; override;\n    function Value: Integer; override;\n    procedure Put(N: Integer); override;\n    procedure Go;\n  end;\n\n  TImpl = class(TPlain, IRunner)\n  public\n    procedure Walk(N: Integer);\n  end;\n\n  TOutside = class(TComponent)\n  public\n    constructor Create(AOwner: TComponent); override;\n  end;\n\n  TBaseHelper = class helper for TBase\n  public\n    procedure Run(N: Integer);\n  end;\n\nfunction Compute(N: Integer): Integer;\n\nimplementation\n\nfunction Compute(N: Integer): Integer;\nbegin\n  Result := N;\nend;\n\nconstructor TChild.Create(AOwner: TObject);\nbegin\n  inherited; // c-bare-overload\nend;\n\nconstructor TChild.CreateEmpty;\nbegin\n  inherited Create; // c-named-overload\nend;\n\nprocedure TChild.Run(N: Integer);\nbegin\n  inherited Run(N); // c-named\n  inherited; // c-bare\nend;\n\nprocedure TChild.Stop;\nbegin\n  inherited Stop; // c-nearest\nend;\n\nfunction TChild.Value: Integer;\nbegin\n  Result := inherited Value + 1; // c-read\nend;\n\nprocedure TChild.Put(N: Integer);\nbegin\n  inherited; // c-bare-types\nend;\n\nprocedure TChild.Go;\nvar\n  X: Integer;\nbegin\n  inherited Run(1); // c-other-name\n  Run(2); // c-self\n  inherited Log('a', 1); // c-overload-up\n  X := inherited Items[0]; // c-property\n  with FList do inherited Run(3); // c-with\n  inherited Run(Compute(4)); // c-args\nend;\n\nprocedure TImpl.Walk(N: Integer);\nbegin\n  inherited Walk(N); // c-interface\nend;\n\nconstructor TOutside.Create(AOwner: TComponent);\nbegin\n  inherited Create(AOwner); // c-outside\nend;\n\nprocedure TBaseHelper.Run(N: Integer);\nbegin\n  inherited Run(N); // c-helper\nend;\n\nend.\n",
+    "Mid.pas": "unit Mid;\n\ninterface\n\nuses Classes, Base;\n\ntype\n  TMid = class(TBase)\n  public\n    class constructor Create;\n    procedure Stop; override;\n    procedure Log(const S: string); overload;\n  end;\n\n  TPlain = class(TPersistent)\n  public\n    procedure Idle;\n  end;\n\nimplementation\n\nclass constructor TMid.Create;\nbegin\nend;\n\nprocedure TMid.Stop;\nbegin\nend;\n\nprocedure TMid.Log(const S: string);\nbegin\nend;\n\nprocedure TPlain.Idle;\nbegin\nend;\n\nend.\n",
+    "Other.pas": "unit Other;\n\ninterface\n\ntype\n  TComponent = class\n  public\n    constructor Create(AOwner: TComponent); virtual;\n  end;\n\nimplementation\n\nconstructor TComponent.Create(AOwner: TComponent);\nbegin\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal nested routines > gives a nested routine the constants it reads, not those its routine's body reads after it",
+   "files": {
+    "Values.pas": "unit Values;\n\ninterface\n\nconst\n  MAX_DEPTH = 10;\n  OP_EXACTLY = 3;\n  OP_ANY = 4;\n\nfunction Parse(N: Integer): Integer;\n\nimplementation\n\nfunction Parse(N: Integer): Integer;\n\n  function Unquote(C: Integer): Integer;\n  begin\n    Result := C + OP_ANY;\n  end;\n\nbegin\n  if N > MAX_DEPTH then\n    Result := OP_EXACTLY\n  else\n    Result := Unquote(N);\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal reference boundaries (#2550) > keeps inherited field receiver calls after relocating method ranges: Receiver.Run;",
+   "files": {
+    "Main.pas": "unit Main;\ninterface\ntype\n TField = class procedure Run; end;\n TBase = class Receiver: TField; end;\n TConsumer = class(TBase) procedure UseField; end;\nimplementation\nprocedure TField.Run; begin end;\nprocedure TConsumer.UseField;\nbegin Receiver.Run; end;\nend."
+   }
+  },
+  {
+   "name": "Delphi chained calls (#2547) > links each routine to all three callees the issue names",
+   "files": {
+    "Unit1.pas": "unit Chain;\n\ninterface\n\ntype\n  TKey = record\n    function IsSame(const AOther: TKey): Boolean;\n    procedure Reset;\n  end;\n\n  TMeta = class\n    class function ExtendedPath(const APath: string): string; static;\n  end;\n\nfunction MD5FileSized(const APath: string): TKey;\nfunction TargetIsTheSame(const APath: string; const AKey: TKey): Boolean;\nprocedure Stmt(const APath: string);\n\nimplementation\n\nfunction TKey.IsSame(const AOther: TKey): Boolean;\nbegin\n  Result := True;\nend;\n\nprocedure TKey.Reset;\nbegin\nend;\n\nclass function TMeta.ExtendedPath(const APath: string): string;\nbegin\n  Result := APath;\nend;\n\nfunction MD5FileSized(const APath: string): TKey;\nbegin\nend;\n\nfunction TargetIsTheSame(const APath: string; const AKey: TKey): Boolean;\nbegin\n  Result := MD5FileSized(TMeta.ExtendedPath(APath)).IsSame(AKey);\nend;\n\nprocedure Stmt(const APath: string);\nbegin\n  MD5FileSized(TMeta.ExtendedPath(APath)).Reset;\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal reference boundaries (#2550) > keeps inherited field receiver calls after relocating method ranges: Receiver.Run();",
+   "files": {
+    "Main.pas": "unit Main;\ninterface\ntype\n TField = class procedure Run; end;\n TBase = class Receiver: TField; end;\n TConsumer = class(TBase) procedure UseField; end;\nimplementation\nprocedure TField.Run; begin end;\nprocedure TConsumer.UseField;\nbegin Receiver.Run(); end;\nend."
+   }
+  },
+  {
+   "name": "Delphi parameter attributes (#2545) > indexes the issue unit with TMin.After resolvable and no field from the parameter",
+   "files": {
+    "Min.pas": "unit Min;\n\ninterface\n\ntype\n  TMin = class\n  public\n    procedure Before;\n    procedure WithRef(const [ref] AValue: Integer; const AOther: string);\n    procedure After;\n  end;\n\n  TNext = class\n  public\n    procedure Other;\n  end;\n\nconst\n  CAfterClass = 1;\n\nimplementation\n\nprocedure TMin.Before;\nbegin\nend;\n\nprocedure TMin.WithRef(const [ref] AValue: Integer; const AOther: string);\nbegin\n  Self.Before;\nend;\n\nprocedure TMin.After;\nbegin\n  Self.Before;\nend;\n\nprocedure TNext.Other;\nbegin\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Delphi chained calls (#2547) > gives a factory its caller and still resolves the chain on what it returns",
+   "files": {
+    "Unit1.pas": "unit Unit1;\n\ninterface\n\ntype\n  TBar = class\n    procedure DoIt;\n  end;\n  TDecoy = class\n    procedure DoIt;\n  end;\n  TFoo = class\n    class function GetInstance: TBar;\n  end;\n\nprocedure Run;\n\nimplementation\n\nprocedure TBar.DoIt; begin end;\nprocedure TDecoy.DoIt; begin end;\nclass function TFoo.GetInstance: TBar; begin Result := nil; end;\n\nprocedure Run;\nbegin\n  TFoo.GetInstance().DoIt();\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal reference boundaries (#2550) > does not infer field types from unrelated method parameters",
+   "files": {
+    "Main.pas": "unit Main;\ninterface\ntype\n TGet = function: Integer of object;\n TProvider = class function Value: Integer; end;\n TDecoy = class function Value: Integer; end;\n TConsumer = class\n  procedure Other(FProvider: TDecoy; Callback: TGet);\n  FProvider: TProvider;\n  Callback: Integer;\n  procedure Evaluate;\n end;\nimplementation\nfunction TProvider.Value: Integer; begin Result := 1; end;\nfunction TDecoy.Value: Integer; begin Result := 2; end;\nprocedure TConsumer.Other(FProvider: TDecoy; Callback: TGet); begin end;\nprocedure TConsumer.Evaluate; begin Callback := FProvider.Value; end;\nend."
+   }
+  },
+  {
+   "name": "Delphi chained calls (#2547) > reads a typecast as a reference to its type, never a construction, wherever it is written",
+   "files": {
+    "Unit1.pas": "unit Unit1;\n\ninterface\n\ntype\n  TFoo = class\n  public\n    procedure DoIt;\n    function Ready: Boolean;\n  end;\n\n  TDecoy = class\n  public\n    procedure DoIt;\n  end;\n\n  NullableInt = record\n    procedure SetNull;\n  end;\n\n  TPair = record\n    Lo, Hi: Integer;\n  end;\n  PPair = ^TPair;\n\nfunction GetObj(N: Integer): TObject;\nprocedure Run(Sender: TObject; var V; P: Pointer);\n\nimplementation\n\nprocedure TFoo.DoIt; begin end;\nfunction TFoo.Ready: Boolean; begin Result := True; end;\nprocedure TDecoy.DoIt; begin end;\nprocedure NullableInt.SetNull; begin end;\nfunction GetObj(N: Integer): TObject; begin Result := nil; end;\n\nprocedure Run(Sender: TObject; var V; P: Pointer);\nvar\n  F: TFoo;\nbegin\n  TFoo(Sender).DoIt;\n  TFoo(GetObj(1)).DoIt();\n  if TFoo(Sender).Ready then Exit;\n  F := TFoo(Sender);\n  NullableInt(V).SetNull;\n  PPair(P)^.Lo := 1;\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Delphi `for var … in` loops (#2546) > links both routines to the method the issue names",
+   "files": {
+    "Loop.pas": "unit Loop;\n\ninterface\n\ntype\n  TItem = class\n  public\n    function DropIfEmpty: Boolean;\n  end;\n\nprocedure WithVar(const AList: TArray<TItem>);\nprocedure WithDecl(const AList: TArray<TItem>);\n\nimplementation\n\nfunction TItem.DropIfEmpty: Boolean;\nbegin\n  Result := True;\nend;\n\nprocedure WithVar(const AList: TArray<TItem>);\nbegin\n  for var lItem in AList do\n    lItem.DropIfEmpty;\nend;\n\nprocedure WithDecl(const AList: TArray<TItem>);\nvar\n  lItem: TItem;\nbegin\n  for lItem in AList do\n    lItem.DropIfEmpty;\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal reference boundaries (#2550) > does not turn a field hiding an inherited method into a call",
+   "files": {
+    "Main.pas": "unit Main;\ninterface\ntype\n TBase = class function Visible: Boolean; end;\n TSeries = class(TBase) Visible: Boolean; end;\n TConsumer = class\n  Series: TSeries;\n  function Evaluate: Boolean;\n end;\nimplementation\nfunction TBase.Visible: Boolean; begin Result := True; end;\nfunction TConsumer.Evaluate: Boolean; begin Result := Series.Visible; end;\nend."
+   }
+  },
+  {
+   "name": "Delphi chained calls (#2547) > captures a routine passed by name to a receiver call, as for any call",
+   "files": {
+    "Unit1.pas": "unit Unit1;\n\ninterface\n\ntype\n  TJob = class\n    procedure Start;\n  end;\n\nfunction Schedule(Proc: TProc): TJob;\nprocedure Worker;\nprocedure Run;\n\nimplementation\n\nprocedure TJob.Start; begin end;\nfunction Schedule(Proc: TProc): TJob; begin Result := nil; end;\nprocedure Worker; begin end;\n\nprocedure Run;\nbegin\n  Schedule(Worker).Start;\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "project 71",
+   "files": {
+    "Win.pas": "unit Win;\ninterface\ntype\n  TWin = class\n    procedure SetRedraw(const Value: Boolean); overload;\n    procedure SetRedraw(Handle: Integer; const Value: Boolean); overload;\n    procedure Log(const Text: string); overload;\n    procedure Log(const Text, Detail: string); overload;\n    procedure Show(const Caption: string; Flags: Integer = 0); overload;\n    procedure Show(Left, Top, Width: Integer); overload;\n    procedure Paint;\n    procedure Trace;\n  end;\nimplementation\nprocedure TWin.SetRedraw(const Value: Boolean);\nbegin\nend;\nprocedure TWin.Log(const Text: string);\nbegin\nend;\nprocedure TWin.Show(const Caption: string; Flags: Integer = 0);\nbegin\nend;\nprocedure Filler0;\nbegin\nend;\nprocedure Filler1;\nbegin\nend;\nprocedure Filler2;\nbegin\nend;\nprocedure Filler3;\nbegin\nend;\nprocedure Filler4;\nbegin\nend;\nprocedure Filler5;\nbegin\nend;\nprocedure Filler6;\nbegin\nend;\nprocedure Filler7;\nbegin\nend;\nprocedure Filler8;\nbegin\nend;\nprocedure Filler9;\nbegin\nend;\nprocedure Filler10;\nbegin\nend;\nprocedure Filler11;\nbegin\nend;\nprocedure Filler12;\nbegin\nend;\nprocedure Filler13;\nbegin\nend;\nprocedure Filler14;\nbegin\nend;\nprocedure Filler15;\nbegin\nend;\nprocedure Filler16;\nbegin\nend;\nprocedure Filler17;\nbegin\nend;\nprocedure Filler18;\nbegin\nend;\nprocedure Filler19;\nbegin\nend;\nprocedure Filler20;\nbegin\nend;\nprocedure Filler21;\nbegin\nend;\nprocedure Filler22;\nbegin\nend;\nprocedure Filler23;\nbegin\nend;\nprocedure Filler24;\nbegin\nend;\nprocedure Filler25;\nbegin\nend;\nprocedure Filler26;\nbegin\nend;\nprocedure Filler27;\nbegin\nend;\nprocedure Filler28;\nbegin\nend;\nprocedure Filler29;\nbegin\nend;\nprocedure TWin.SetRedraw(Handle: Integer; const Value: Boolean);\nbegin\nend;\nprocedure TWin.Log(const Text, Detail: string);\nbegin\nend;\nprocedure TWin.Show(Left, Top, Width: Integer);\nbegin\nend;\nprocedure TWin.Paint;\nbegin\n  SetRedraw(False);\n  SetRedraw(0, True);\n  Log(Format('%d, %d', [1, 2]));\n  Log('a, b', { a comment, with a comma }\n    'c');\n  Show('title');\n  Show('title', 1);\n  Show(1, 2, 3);\nend;\nprocedure TWin.Trace;\nvar\n  log: TWin;\nbegin\n  log := Self;\n  log.Log('a', 'b');\nend;\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal calls without parentheses, from #2550's resolution cases > extracts paren-less method calls inside expressions",
+   "files": {
+    "UnitA.pas": "unit UnitA;\ninterface\ntype\n  TProvider = class\n  public\n    function Value: Integer;\n    function ValueParens(): Integer;\n  public\n    Count: Integer;\n    property Total: Integer read Value;\n  end;\n  TConsumer = class\n  private\n    FProvider: TProvider;\n  public\n    function UseNoParens: Integer;\n    function UseParens: Integer;\n    function UseFieldRead: Integer;\n  end;\nimplementation\nfunction TProvider.Value: Integer; begin Result := 1; end;\nfunction TProvider.ValueParens(): Integer; begin Result := 2; end;\nfunction TConsumer.UseNoParens: Integer;\nbegin\n  Result := FProvider.Value + 1;\nend;\nfunction TConsumer.UseParens: Integer;\nbegin\n  Result := FProvider.ValueParens() + 1;\nend;\nfunction TConsumer.UseFieldRead: Integer;\nbegin\n  Result := FProvider.Count + FProvider.Total;\nend;\nend.\n"
+   }
+  },
+  {
+   "name": "Delphi `for var … in` loops (#2546) > resolves a typed loop variable on its declared type, not on a namesake",
+   "files": {
+    "Recv.pas": "unit Recv;\n\ninterface\n\ntype\n  THandleBox = class\n  public\n    procedure Close;\n  end;\n\n  TDecoy = class\n  public\n    procedure Close;\n  end;\n\nprocedure UseTyped(const AHandles: TArray<THandleBox>);\n\nimplementation\n\nprocedure THandleBox.Close;\nbegin\nend;\n\nprocedure TDecoy.Close;\nbegin\nend;\n\nprocedure UseTyped(const AHandles: TArray<THandleBox>);\nbegin\n  for var lHandle: THandleBox in AHandles do\n    lHandle.Close;\nend;\n\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal calls without parentheses, from #2550's resolution cases > records each method evaluated in an instance receiver chain",
+   "files": {
+    "Chain.pas": "unit Chain;\ninterface\ntype\n  TSeries = class\n    Visible: Boolean;\n    procedure BeginUpdate;\n  end;\n  TPanel = class\n    function ActiveModelSeries: TSeries;\n  end;\n  TConsumer = class\n    FProjectPanel: TPanel;\n    procedure UseStatement;\n    procedure UseExplicit;\n    function UseCondition: Boolean;\n    function UseAssignment: TSeries;\n  end;\n  TDecoy = class\n    function Visible: Boolean;\n    procedure BeginUpdate;\n  end;\nimplementation\nprocedure TSeries.BeginUpdate; begin end;\nfunction TPanel.ActiveModelSeries: TSeries; begin Result := nil; end;\nprocedure TConsumer.UseStatement;\nbegin FProjectPanel.ActiveModelSeries.BeginUpdate; end;\nprocedure TConsumer.UseExplicit;\nbegin FProjectPanel.ActiveModelSeries().BeginUpdate(); end;\nfunction TConsumer.UseCondition: Boolean;\nbegin\n  if FProjectPanel.ActiveModelSeries.Visible then Result := True;\nend;\nfunction TConsumer.UseAssignment: TSeries;\nbegin Result := FProjectPanel.ActiveModelSeries; end;\nfunction TDecoy.Visible: Boolean; begin Result := False; end;\nprocedure TDecoy.BeginUpdate; begin end;\nend."
+   }
+  },
+  {
+   "name": "a Pascal call reaches the overload its arguments fit > counts a parameter with a default as one an argument may leave out",
+   "files": {
+    "Highlighter.pas": "unit Highlighter;\ninterface\ntype\n  TAttr = class\n    procedure Assign(Source: TAttr);\n  end;\n  THighlighter = class\n  private\n    function GetAttribute(Index: Integer): TAttr;\n  public\n    procedure Assign(Source: THighlighter);\n    property Attribute[Index: Integer]: TAttr read GetAttribute;\n  end;\nimplementation\nprocedure TAttr.Assign(Source: TAttr);\nbegin\nend;\nfunction THighlighter.GetAttribute(Index: Integer): TAttr;\nbegin\n  Result := nil;\nend;\nprocedure THighlighter.Assign(Source: THighlighter);\nvar\n  i: Integer;\nbegin\n  for i := 0 to 3 do\n    Attribute[i].Assign(Source.Attribute[i]);\nend;\nend.\n"
+   }
+  },
+  {
+   "name": "Pascal calls without parentheses, from #2550's resolution cases > distinguishes method-pointer assignments from evaluated function results",
+   "files": {
+    "Consumer.pas": "unit Consumer;\ninterface\nuses Provider;\ntype\n  TConsumer = class\n    FProvider: TProvider;\n    FEvents: TEvents;\n    FOnGet: TGetIntEvent;\n    procedure Wire;\n    function Evaluate: Integer;\n    property OnGet: TGetIntEvent read FOnGet write FOnGet;\n  end;\nimplementation\nprocedure TConsumer.Wire;\nvar Callback: TEventAlias;\nbegin\n  OnGet :=\n    FProvider.Value;\n  FOnGet := FProvider.Value;\n  FEvents.OnGet := FProvider.Value;\n  Callback := FProvider.Value;\nend;\nfunction TConsumer.Evaluate: Integer;\nvar Number: Integer;\nbegin\n  Number := FProvider.Value;\n  Result := FProvider.Value;\nend;\nend.",
+    "Provider.pas": "unit Provider;\ninterface\ntype\n  TGetIntEvent = function: Integer of object;\n  TEventAlias = TGetIntEvent;\n  TProvider = class\n    function Value: Integer;\n  end;\n  TEvents = class\n    FOnGet: TEventAlias;\n    property OnGet: TEventAlias read FOnGet write FOnGet;\n  end;\nimplementation\nfunction TProvider.Value: Integer; begin Result := 1; end;\nend."
+   }
+  },
+  {
+   "name": "Delphi chains, method pointers, nested scopes and forward routines (#2550) > calls the method of what a constructor makes, the class's own or inherited",
+   "files": {
+    "Wire.pas": "unit Wire;\ninterface\ntype\n TLogger2 = class procedure Emit(const S: string); procedure Write(const S: string); end;\n TBuilder = class constructor Make(N: Integer); procedure Build; end;\n TDecoy = class procedure Emit(const S: string); procedure Write(const S: string); procedure Build; end;\n TWirer = class procedure CallEmit; end;\nimplementation\nprocedure TLogger2.Emit(const S: string); begin end;\nprocedure TLogger2.Write(const S: string); begin end;\nconstructor TBuilder.Make(N: Integer); begin end;\nprocedure TBuilder.Build; begin end;\nprocedure TDecoy.Emit(const S: string); begin end;\nprocedure TDecoy.Write(const S: string); begin end;\nprocedure TDecoy.Build; begin end;\nprocedure TWirer.CallEmit;\nbegin\n  TLogger2.Create.Emit('x');\n  TLogger2.Create.Write('y');\n  TBuilder.Make(1).Build;\nend;\nend."
+   }
+  },
+  {
+   "name": "Delphi chains, method pointers, nested scopes and forward routines (#2550) > reads a class its unit's name qualifies, through its constructor",
+   "files": {
+    "Logger.pas": "unit Logger;\ninterface\ntype TLogger = class procedure Write(const S: string); end;\nimplementation\nprocedure TLogger.Write(const S: string); begin end;\nend.",
+    "Scope.pas": "unit Scope;\ninterface\nuses Logger;\nimplementation\nprocedure RunLog; begin Logger.TLogger.Create.Write('x'); end;\nprocedure RunLog2; begin Logger.TLogger.Create().Write('x'); end;\nend."
+   }
+  },
+  {
+   "name": "Delphi chains, method pointers, nested scopes and forward routines (#2550) > reads a routine a dotted unit name qualifies",
+   "files": {
+    "App.pas": "unit App;\ninterface\nuses My.Core.Utils;\nimplementation\nprocedure Run;\nvar X: Integer;\nbegin\n  X := My.Core.Utils.Helper(1);\n  My.Core.Utils.Reset;\nend;\nend.",
+    "My.Core.Utils.pas": "unit My.Core.Utils;\ninterface\nfunction Helper(N: Integer): Integer;\nprocedure Reset;\nimplementation\nfunction Helper(N: Integer): Integer; begin Result := N; end;\nprocedure Reset; begin end;\nend."
+   }
+  },
+  {
+   "name": "Delphi chains, method pointers, nested scopes and forward routines (#2550) > links no namesake for a chain through a type from outside the project",
+   "files": {
+    "Main.pas": "unit Main;\ninterface\nuses Vcl.ExtCtrls;\ntype\n TDecoy = class procedure Clear; procedure Refresh(N: Integer); end;\n TOwner = class\n  FPanel: TPanel;\n  procedure Run;\n end;\nimplementation\nprocedure TDecoy.Clear; begin end;\nprocedure TDecoy.Refresh(N: Integer); begin end;\nprocedure TOwner.Run;\nbegin\n  FPanel.Controls.Clear;\n  FPanel.Parent.Refresh(1);\nend;\nend."
+   }
+  },
+  {
+   "name": "Delphi chains, method pointers, nested scopes and forward routines (#2550) > gives a method pointer to a local of a routine type, named, aliased or written out",
+   "files": {
+    "Wire.pas": "unit Wire;\ninterface\ntype\n TGet = function: Integer of object;\n TGetAlias = TGet;\n TProvider = class function Value: Integer; end;\n TWirer = class\n  FProvider: TProvider;\n  procedure Locals;\n end;\nimplementation\nfunction TProvider.Value: Integer; begin Result := 1; end;\nprocedure TWirer.Locals;\nvar\n  Named: TGet;\n  Aliased: TGetAlias;\n  Written: function: Integer of object;\n  Closure: reference to function: Integer;\n  Number: Integer;\nbegin\n  Named := FProvider.Value;\n  Aliased := FProvider.Value;\n  Written := FProvider.Value;\n  Closure := FProvider.Value;\n  Number := FProvider.Value;\nend;\nend."
+   }
+  },
+  {
+   "name": "Delphi chains, method pointers, nested scopes and forward routines (#2550) > takes `@Obj.Method` for a method pointer, whatever it is given to",
+   "files": {
+    "Wire.pas": "unit Wire;\ninterface\ntype\n TGet = function: Integer of object;\n TProvider = class function Value: Integer; end;\n TWirer = class\n  FProvider: TProvider;\n  Callback: TGet;\n  FOnGet: TGet;\n  function Own: Integer;\n  procedure AtOnNamed;\n  procedure AtCallback;\n  procedure AtBareOwn;\n end;\nimplementation\nfunction TProvider.Value: Integer; begin Result := 1; end;\nfunction TWirer.Own: Integer; begin Result := 2; end;\nprocedure TWirer.AtOnNamed; begin FOnGet := @FProvider.Value; end;\nprocedure TWirer.AtCallback; begin Callback := @FProvider.Value; end;\nprocedure TWirer.AtBareOwn; begin Callback := @Own; end;\nend."
+   }
+  },
+  {
+   "name": "Delphi chains, method pointers, nested scopes and forward routines (#2550) > calls a function given to a target named like an event that holds data",
+   "files": {
+    "Wire.pas": "unit Wire;\ninterface\ntype\n TProvider = class function Value: Integer; function IsTop: Boolean; end;\n TWirer = class\n  FProvider: TProvider;\n  FOnCount: Integer;\n  FOnTop: Boolean;\n  procedure Wire;\n end;\nimplementation\nfunction TProvider.Value: Integer; begin Result := 1; end;\nfunction TProvider.IsTop: Boolean; begin Result := True; end;\nprocedure TWirer.Wire;\nbegin\n  FOnCount := FProvider.Value;\n  FOnTop := FProvider.IsTop;\nend;\nend."
+   }
+  },
+  {
+   "name": "Delphi chains, method pointers, nested scopes and forward routines (#2550) > keeps a nested routine's locals to it, and the routine around it its own",
+   "files": {
+    "Scope.pas": "unit Scope;\ninterface\ntype\n TField = class procedure Run; end;\n TLocal = class procedure Run; end;\n TScoped = class Receiver: TField; procedure UseLocalNested; end;\nimplementation\nprocedure TField.Run; begin end;\nprocedure TLocal.Run; begin end;\nprocedure TScoped.UseLocalNested;\n procedure Inner;\n var Receiver: TLocal;\n begin Receiver.Run; end;\nbegin Receiver.Run; end;\nend."
+   }
+  },
+  {
+   "name": "Delphi chains, method pointers, nested scopes and forward routines (#2550) > types a receiver by the routine's own name list, not a nested routine's parameter",
+   "files": {
+    "Docs.pas": "unit Docs;\ninterface\ntype\n TDocData = class procedure Clear; end;\n TOther = class procedure Clear; end;\n TItem = class procedure Clear; end;\n TTests = class procedure Run; end;\nimplementation\nprocedure TDocData.Clear; begin end;\nprocedure TOther.Clear; begin end;\nprocedure TItem.Clear; begin end;\nprocedure TTests.Run;\n  procedure Check(var Item: TOther);\n  begin\n    Item.Clear;\n  end;\nvar\n  Item, Spare: TDocData;\nbegin\n  Item.Clear;\n  Spare.Clear;\nend;\nend."
+   }
+  },
+  {
+   "name": "Delphi chains, method pointers, nested scopes and forward routines (#2550) > calls a class method through a class reference type",
+   "files": {
+    "Meta.pas": "unit Meta;\ninterface\ntype\n TFoo = class\n   class function Make(N: Integer): TFoo;\n end;\n TFooClass = class of TFoo;\n TOther = class\n   class function Make(N: Integer): TOther;\n end;\nprocedure Run(Cls: TFooClass);\nimplementation\nclass function TFoo.Make(N: Integer): TFoo; begin Result := nil; end;\nclass function TOther.Make(N: Integer): TOther; begin Result := nil; end;\nprocedure Run(Cls: TFooClass);\nbegin\n  Cls.Make(1);\nend;\nend."
+   }
+  },
+  {
+   "name": "Delphi chains, method pointers, nested scopes and forward routines (#2550) > reads no other routine's name list for a receiver",
+   "files": {
+    "Mongo.pas": "unit Mongo;\ninterface\ntype\n  RawUtf8 = type AnsiString;\n  TMongoDatabase = class\n    procedure RunCommand(const Cmd: string);\n  end;\n  TMongoRequest = class\n    constructor Create(const Database, Collection: RawUtf8);\n  end;\n  TMongoCollection = class\n    function GetDatabase: TMongoDatabase;\n    property Database: TMongoDatabase read GetDatabase;\n    procedure Aggregate;\n  end;\nimplementation\nprocedure TMongoDatabase.RunCommand(const Cmd: string); begin end;\nconstructor TMongoRequest.Create(const Database, Collection: RawUtf8); begin end;\nfunction TMongoCollection.GetDatabase: TMongoDatabase; begin Result := nil; end;\nprocedure TMongoCollection.Aggregate;\nbegin\n  Database.RunCommand('x');\nend;\nend."
+   }
+  },
+  {
+   "name": "Delphi chains, method pointers, nested scopes and forward routines (#2550) > calls the record's method through a pointer to it, declared alone or in a name list",
+   "files": {
+    "Ptr.pas": "unit Ptr;\ninterface\ntype\n  PBigInt = ^TBigInt;\n  TBigInt = record\n    procedure RightShift(N: Integer);\n  end;\n  TOther = class\n    procedure RightShift(N: Integer);\n  end;\nprocedure Single(q: PBigInt);\nprocedure Listed;\nimplementation\nprocedure TBigInt.RightShift(N: Integer); begin end;\nprocedure TOther.RightShift(N: Integer); begin end;\nprocedure Single(q: PBigInt);\nbegin\n  q.RightShift(2);\nend;\nprocedure Listed;\nvar\n  q, r1: PBigInt;\nbegin\n  q.RightShift(2);\nend;\nend."
+   }
+  },
+  {
+   "name": "Delphi chains, method pointers, nested scopes and forward routines (#2550) > reads a chain through a class reference type and an explicit dereference",
+   "files": {
+    "Logs.pas": "unit Logs;\ninterface\ntype\n  TSynLog = class\n    class function Add: TSynLog;\n    procedure Log(const Msg: string);\n  end;\n  TSynLogClass = class of TSynLog;\n  ISynLogLike = interface\n    procedure Log(const Msg: string);\n  end;\n  PBigInt = ^TBigInt;\n  TBigInt = record\n    function Copy: PBigInt;\n    function MultiplyLow(Other: PBigInt): PBigInt;\n  end;\n  TDecoy = class\n    function MultiplyLow(Other: Pointer): Pointer;\n  end;\nvar\n  DBLog: TSynLogClass;\nprocedure Run(a, b: PBigInt);\nimplementation\nclass function TSynLog.Add: TSynLog; begin Result := nil; end;\nprocedure TSynLog.Log(const Msg: string); begin end;\nfunction TBigInt.Copy: PBigInt; begin Result := @Self; end;\nfunction TBigInt.MultiplyLow(Other: PBigInt): PBigInt; begin Result := @Self; end;\nfunction TDecoy.MultiplyLow(Other: Pointer): Pointer; begin Result := nil; end;\nprocedure Run(a, b: PBigInt);\nbegin\n  DBLog.Add.Log('x');\n  a^.Copy.MultiplyLow(b);\nend;\nend."
+   }
+  },
+  {
+   "name": "Delphi chains, method pointers, nested scopes and forward routines (#2550) > reads a chain in a with body only from a name the routine declares",
+   "files": {
+    "Emf.pas": "unit Emf;\ninterface\ntype\n  TCanvas2 = class procedure Stroke; end;\n  TEnum = class Canvas: TCanvas2; end;\n  TDecoy = class procedure Stroke; end;\n  TRec = record X: Integer; end;\n  PRec = ^TRec;\n  THost = class\n    FEnum: TEnum;\n    procedure Run(R: PRec; E: TEnum);\n  end;\nimplementation\nprocedure TCanvas2.Stroke; begin end;\nprocedure TDecoy.Stroke; begin end;\nprocedure THost.Run(R: PRec; E: TEnum);\nbegin\n  with R^ do\n  begin\n    E.Canvas.Stroke;\n    FEnum.Canvas.Stroke;\n  end;\nend;\nend."
+   }
+  },
+  {
+   "name": "Delphi chains, method pointers, nested scopes and forward routines (#2550) > reads a chain through pointer types, which Delphi dereferences",
+   "files": {
+    "Tree.pas": "unit Tree;\ninterface\ntype\n  PNode = ^TNode;\n  TNode = record\n    LastChild: PNode;\n    procedure SetNextSibling(Value: PNode);\n  end;\n  TDecoy = class\n    procedure SetNextSibling(Value: Pointer);\n  end;\nprocedure Attach(Node, Child: PNode);\nimplementation\nprocedure TNode.SetNextSibling(Value: PNode); begin end;\nprocedure TDecoy.SetNextSibling(Value: Pointer); begin end;\nprocedure Attach(Node, Child: PNode);\nbegin\n  Node.LastChild.SetNextSibling(Child);\nend;\nend."
+   }
+  },
+  {
+   "name": "Delphi chains, method pointers, nested scopes and forward routines (#2550) > keeps a nested routine's locals to it where the unit's tree has errors",
+   "files": {
+    "Brk.pas": "unit Brk;\n\ninterface\n\ntype\n  TField = class\n    function Value: Integer;\n  end;\n  TLocal = class\n    function Value: Integer;\n  end;\n  TScoped = class\n    Receiver: TField;\n    function UseLocal: Integer;\n  end;\n\nimplementation\n\nfunction TField.Value: Integer;\nbegin\n  Result := 1;\nend;\n\nfunction TLocal.Value: Integer;\nbegin\n  Result := 2;\nend;\n\nfunction TScoped.UseLocal: Integer;\n\n  procedure Inner;\n  var\n    Receiver: TLocal;\n  begin\n    Receiver := nil;\n  end;\n\nvar\n  N: Integer;\nbegin\n  N := Receiver.Value;\n  Result := N;\nend;\n\nbegin\nend.\n"
+   }
+  },
+  {
+   "name": "Delphi chains, method pointers, nested scopes and forward routines (#2550) > calls a nested routine declared forward above the call",
+   "files": {
+    "Scope.pas": "unit Scope;\ninterface\ntype\n TScoped = class procedure Fire; end;\nimplementation\nprocedure TScoped.Fire;\n  procedure Late; forward;\n  function Later(N: Integer;\n    M: Integer): Integer; forward;\n  procedure Early;\n  begin\n    Late;\n    Later(1, 2);\n  end;\n  procedure Late; begin end;\n  function Later(N: Integer; M: Integer): Integer; begin Result := N + M; end;\nbegin\n  Early;\nend;\nend."
+   }
+  }
+ ]
+}

@@ -3216,3 +3216,390 @@ is asked of every stub below each one (the scope's table answers each once).
   colinhacks/zod off 7,154, on 6,743; the Composable Architecture off 4,492, on 5,110. The rounds spread
   over two seconds on the shared machine; the crossing per gate call is the interim price, which the
   per-reference pipeline removes.
+## Pascal's scope rules
+
+`src/resolution/pascal-scope.ts` is how a Pascal or Delphi name finds its routine: names written
+without parentheses (`{call}`, `{read}`, `{ref}`, `{recv}`, `{args}` references, chains typed link by
+link, assignment targets), calls the compiler or the System unit gives meaning to, `inherited` calls,
+bare calls to nested routines, calls through class and record helpers, `with` subjects, overloads by
+argument count, `{$ifdef}` blocks, and the result gate that keeps a call from landing on data or out of
+scope. It is ported whole in `resolve/pascal_scope.rs` (the entry points, classes, ancestors, helpers,
+units, includes and `uses`), `resolve/pascal_with.rs` (the scope lookup of a bare name, dotted names,
+`with` statements, a routine's own declarations, declared types, the result gate),
+`resolve/pascal_text.rs` (every pattern and reader of a text, by hand) and `resolve/pascal_fast.rs` (the
+port's own indexes, below); `resolve/pascal_steps.rs` holds the debug steps.
+
+### What is routed, and each gate
+
+| Function | Form | Gate (the reference's own first refusals) | `notMine` |
+|---|---|---|---|
+| `isPascalParenlessRef(ref)` | `routedOnReference` | Pascal, `references` | `false` |
+| `matchPascalParenlessRef(ref, ctx)` | `routed` | `PARENLESS` holds of the name | `null` |
+| `isPascalSystemCall(ref, ctx)` | `routed` | Pascal, `calls`, the name lowercased is a System name | `false` |
+| `matchPascalSystemCall(ref, ctx)` | `routed` | none (it refuses nothing before its scope lookup) | `null` |
+| `isPascalInheritedCall(ref)` | `routedOnReference` | Pascal, `calls` | `false` |
+| `matchPascalInheritedCall(ref, ctx)` | `routed` | `INHERITED` holds of the name | `null` |
+| `matchPascalNestedCall(ref, ctx)` | `routed` | Pascal, `calls`, a bare name (`/^[A-Za-z_]\w*$/`, `isBareCall`'s first test) | `undefined` |
+| `matchPascalHelperCall(ref, ctx)` | `routed` | Pascal, `calls`, a `.` after the name's first unit | `undefined` |
+| `gatePascalCall(result, ref, ctx)` | `routedGate` | not an `inherited` call (`isPascalInheritedCallReference`, its first statement) | the result itself |
+
+The reference module renames each to `…Reference` and calls the references among themselves
+(`gatePascalCall` asks `isPascalInheritedCallReference`); the routed names are the module's exports the
+resolver imports. The resolver calls them nine times in `index.ts`: the gate in `resolveOneIn`,
+the eight in `resolveOneInner`, both run by `resolveOneWith` while `this.context` is the view
+`resolveOne` chose (the mock-free view or a class-expression-free one): each function is handed that
+view, and the port reads through it.
+
+### What it reads outside itself
+
+- The context, the members the reference asks with the arguments it asks them with:
+  `getNodeById`, `getNodesByQualifiedName`, `getNodesInFile`, `getNodesByKind`, `iterateNodesByKind`,
+  `getNodeNamesOfKinds`, `getAllFiles`, `getNodesByName`, `getNodesByLowerName`, `getFileLines` (else
+  `readFile` split at `/\r?\n/`), and `rememberNode` (an effect, below). Not always in its order or as
+  often: `helperMemberNames` reads the whole class iteration and then one `getNodesInFile` a file (the
+  reference one a helper as it iterates), a kind's iteration is taken whole before it is read, a file's
+  lines are asked once a run, and the port's indexes ask when they are built. Each is a read of the
+  index, so neither changes an answer.
+- The name matcher's `declaredSupertypes`: every class this module hands it is a Pascal node (each comes
+  from `pascalNamed`, a Pascal-filtered qualified-name lookup or a Pascal helper), so only its Pascal
+  branch is reachable: `=\s*class\s*(?:sealed|abstract)?\s*\(([^)]*)\)` on the class's first three lines,
+  each name the last piece of the name split left to right at `::`, `.` and `\` (so `A:::B` gives `:B`), `metaclass` and `object` left out. Ported in
+  `pascal_scope.rs` (`declared_supertypes`), with the name matcher's memo `DECLARED_SUPERS` beside the
+  module's (both dropped in the same `clearCaches` block); a class of another language defers. No host
+  helper.
+- `PASCAL_SYSTEM_NAMES`: the extractor's own table in the kernel (`pascal.rs`, `SYSTEM_NAMES`, 154
+  names); the test file holds it equal to the TypeScript set, in the set's order.
+
+### `rememberNode`
+
+The resolver puts the node it is handed into its node cache when the cache holds none of that id, so a
+later `getNodeById` of the id answers that very object. The port returns each call as an effect
+(`Member::RememberNode`, the node as `{"$node":[handle,index],"id":…}`) in the reference's order; the
+route performs it when the kernel answers (`performEffects`: the very object the route encoded, else the
+context's row of the id), and check mode wraps the context's `rememberNode` around the reference's run
+(recording each id and calling it) and around the kernel's (recording, not calling) and compares the ids
+in order with the kernel's effects (`rememberedDifference`, the one helper every form of the route
+uses). A run that defers makes no effect. Within one call the reference reads `getNodeById` of a node
+it has just remembered (`pascalOverloadFor` after a helper's member or a `with` subject's): the port
+reads it before the effect is made, which answers the same node; a context that answers null for an id
+the run remembered defers the call (counted under its own reason in the stats line's `defers`). The
+test file holds both: the node read back within the call, and a context whose `getNodeById` answers
+only what was remembered.
+
+### The memos
+
+| Reference memo (`MEMOS`, per context object) | What it holds | Notes |
+|---|---|---|
+| `named` | the Pascal nodes of a lowercased name | |
+| `inScope` | a bare name's first declaration from a class and file | |
+| `nestedInScope` | the nested routine a name reaches from a routine | keyed without the reference's line: the first reference decides (a quirk, kept) |
+| `classOfRoutine`, `classByQn`, `classByName` | classes | |
+| `ancestors`, `inheritedChains`, `hierarchy`, `wholeHierarchies` | hierarchies | |
+| `usedFiles`, `ownFiles`, `unitFileSets`, `unitFiles`, `includes`, `includers`, `usesIncludes`, `interfaceNames`, `projectFiles`, `unitsByName` | units and include files | |
+| `memberTypes`, `procedural`, `keywords`, `defaultProperties` | declared types | `defaultProperties` set to null while it is read |
+| `headerClasses`, `outlines`, `conditionDepths`, `withOutlines`, `nestedSpans` | per file | |
+| `subjectTypes` | a `with` subject's type | keyed by file, statement and subject, without the reference's line or routine: the first reference decides (a quirk, kept); null while it is typed (a cycle answers null) |
+| `routineNames`, `routineNodes`, `routineQns`, `genericTypes`, `helpers`, `helperNames`, `helperMembers` | the rest | |
+| name matcher's `DECLARED_SUPERS` | a class's declared supertypes | dropped by `clearNameMatcherMemos`, the same block |
+
+In the kernel they are `PascalMemos`, kept per session and view (`Session::pascal_memos`, one per
+context object as the reference keeps one per object): the resolver's own context's go when
+`clearPascalScopeMemos` runs (`dropKernelPascalMemos` → `resolveDropPascalMemos`), every view's when the
+resolver drops its views (`releaseKernelViews` → `resolveDropPascalMemosExcept`, the same moment the
+reference's view objects become unreachable), never with the epoch (which also moves at `warmCaches`
+and `adoptProjectScans`, where the reference keeps its memos) and never in the byte budget. A context
+that keeps nothing (no resolver made it) defers: the reference would keep its memos for that object's
+life. A run that defers takes out what it put in (a journal of the run's inserts), so the reference,
+which answers that call, is the only one to fill its keys.
+
+Two memos of the reference are history, a value the first reference to ask a key decides:
+`subjectTypes` (keyed by file, `with` statement and subject, not by the asking line, routine or class,
+and a cycle guard's null while the subjects around it are typed) and `nestedInScope` (keyed by caller,
+header and name, not by the line, whose `declaredForward` and "declared below" tests read it, nor, from
+a routine node, by the file). The port keeps both exactly, and its `OuterMember` (the first member of
+the subjects from one on) is built on `subjectTypes`, so history too. While every call of a view is the
+kernel's, or in check mode both engines', the histories are the same. A deferral parts them: the
+kernel's journal takes its entries out while the reference keeps its own (check mode), or the kernel's
+answers never reached the reference's memo (route on). So the first Pascal call of a view the kernel
+does not answer (a deferral, a failure, a result the kernel cannot hold, or in check mode a reference
+that threw before the kernel ran) hands the view over (`handOverPascal` in kernel-route.ts, `resolvePascalHandOver`):
+with the route on the kernel answers the view's entries of the two memos (after its rollback) and the
+reference's memos of that context object adopt each key they do not hold (a node by its id through the
+context; every instance of the module adopts, since a test that compiles the module again to reach its
+internals makes a second one over the same route) before the reference answers the call; in either mode the view is marked, and every later
+Pascal call of it defers under its own reason ("the view's Pascal history went to the reference"), so
+the reference, which now holds the whole history, answers them all, and check mode compares no later
+call against a kernel history that lost a run. The history is exported once a view; each later call of a handed-over view defers and asks again, and gets none. The mark goes with the view's memos
+(`clearPascalScopeMemos`, `releaseKernelViews`). The tests ("the history memos after a deferral") run
+the same references in both orders, a kernel answer then a deferral, a deferral then a call of the same
+key, and the gate after a deferral, each with the route on and in check mode, deferring two ways (a
+name outside ASCII, a node on line 0).
+
+Every other memo, of both engines, is a function of its key: each is keyed by everything its value
+reads (a file, a node id, a class id with a name and a calling file, a unit and a name), reads the
+index and other memos of the same kind only, and has no cycle guard a different first caller could trip
+(`defaultProperties` sets null first, but nothing below it reaches it again: it asks `valueTypeOf`
+unindexed, which names a class and never a default property). The list, reference then port:
+`named`, `inScope` (class, file, name: `memberOfSelf`, the file's own and used units), `classOfRoutine`,
+`classByQn` (file, qualified name), `ancestors`, `inheritedChains`, `usedFiles`, `classByName` (file,
+name: the alias walk reads no memo), `unitFiles`, `hierarchy`, `memberTypes`, `keywords`, `procedural`
+(the depth starts at 0 from the memo), `headerClasses`, `outlines`, `conditionDepths`, `unitFileSets`,
+`includes`, `includers`, `ownFiles`, `routineNodes`, `routineQns`, `withOutlines`, `nestedSpans`,
+`wholeHierarchies`, `helperMembers`, `defaultProperties`, `usesIncludes`, `interfaceNames`,
+`routineNames`, `helpers`, `helperNames`, `unitsByName`, `projectFiles`, `genericTypes`; the port's
+`DeclaredSupers` and its indexes (`RoutineUpto`, `LineWords`, `SpansIndex`, `Declaring`,
+`OverloadSets`, `GateOverloads`, `UsedIndex`, `HelperVisible`, `UnitDecl`, `AnyNested`, `UsedDecl`,
+`NearestHelper`, `HelpersSeen`, `ForwardIndex`, `KeptIndex`), each built from a file, a project list or
+a key's own lookups.
+
+The port's own indexes (`pascal_fast.rs`) live in the same memos and are pure functions of what they
+were built from, never observable: a file's routine headers with the last routine header at or before
+each (`routineHeaderAt` reads the list from its start for each reference); a file's words by line, and
+per name the lines on which a routine's own declaration of it holds (`localTypeText`,
+`declaredAsLocal`, `declaredInRoutine` read every line from the routine's header to the reference for
+each reference), with the nested routines' spans as a merge-sort tree of their ends; overload sets with
+their ranges and, per argument count, the first routines each choice takes (`gatePascalCall`,
+`pascalOverloadFor`, `overloadByArity` filter the whole set and read each one's parameters for each
+call); the used units' places by file (a name is looked up only in the used units that declare
+something of it, in the same order); `unitDeclaration` per unit file, name and calling file, and
+whether any routine of a name is nested (the reference filters the name's nodes for each call);
+`helperVisible` per helper and file; and, per `with` subject and name, the first member the subjects
+from it on hold (the subjects after one are the same whatever reference reaches it: a statement's
+parent ends where it ends or later), not kept when a subject on the way is being typed. The line
+readers were held to the reference's own loops: `pascalFastSlow` answers every line of every file with
+the index and with the loop (the `FORCE_SLOW` switch), for each name the file writes.
+
+The reference types the subjects around a `with` subject by recursion, one level a subject; the port
+follows it while fewer than 400 are being typed within one another and defers past that (real code
+nests a few; the 10,000-deep shape of the growth test defers, see "Open").
+
+### Writes
+
+- The reference object: no function writes to it. The record's write list stays empty; check mode
+  compares the object after each side all the same.
+- The result: `gatePascalCall` answers the result it was handed, null, or a spread of it with
+  `targetNodeId` (and `confidence`, `resolvedBy`) replaced; the other fields are the result's own.
+- The context: `rememberNode` (above), ten call sites.
+- The memos: above.
+
+### Patterns and readers
+
+Every pattern and every reader of a text is by hand (`pascal_text.rs`, `pascal_with.rs`), none through
+the regex layer: several hold a lookbehind or a lookahead (no tier-1 form), two run under `m` on texts
+that may hold `\r` (the backup tier, which has no step budget), and many read more than their text in
+V8. Each function's comment says why its reading is the specification's (a greedy run followed by a
+unit it cannot hold; the real choices tried in the engine's order; the leftmost start). The patterns
+built from a name (`\b${name}\b`, `declaredAsLocal`'s, `declaredInRoutine`'s, `localTypeText`'s two,
+`declaredTypeText`'s two, `valueTypeOf`'s array property) are matched by hand with the name as a
+literal (`Lit`); a name outside ASCII would be compared through V8's canonicalization under `i`, which the
+port does not read, so such a call defers. Nothing here reads the V8 version; `toLowerCase` of a name
+outside ASCII reads the running Node's case tables (`jsstring`) and defers without them.
+
+The readers, 67 of them, each a debug step (`pascal:<reader>`) the readers proof
+(`scripts/resolve-pascal-readers-proof.mjs`) holds against the reference's own expression, function
+against function: the eight comment strippers, the paren-less and `inherited` names, parameter groups,
+ranges, types and names, `needsArguments`, `conditionDepthAfter`, the header list and its forward
+and type readers, the type-text readers (array and generic elements, casts, helpers, class parents,
+supertypes, default and array properties, routine types, aliases, routine keywords), includes and
+`uses` clauses, directives, trivia, `with` statements, subjects and links, a routine's own
+declarations, declared types, `wordMatches`, `pascalCallArgumentCount`, and the small ones (`isIdent`,
+`isDotted`, `doubledQuote`, …). Each held to the reference over the thirteen projects' 6,650 Pascal and include files: every file as written, with CRLF and with LF, and three damaged copies of each (cut short, a unit removed, a token inserted); every text of up to a few tokens of each reader's vocabulary with every gap between them (nothing, a blank, a line feed, CRLF); and 20,000 random texts, odd units among them (lone surrogates, NUL, U+2028 and U+2029, a BOM, a no-break space, `İ`), 370,709,918 cases in all with no difference (from 121,592 cases for `includesIn` to 19,884,748 for `wordMatches`; `scripts/resolve-pascal-readers-proof.mjs` prints each reader's count).
+
+### Quirks kept
+
+The modules' comments list them; in short: `subjectTypes` and `nestedInScope` answer the first
+reference's answer for every later one with the same key (neither key holds the reference's line);
+`//.*$` without `m` strips nothing where a lone `\r`, U+2028 or U+2029 follows on the line, and
+`'(?:[^']|'')*'` with no closing quote ends after the first quote of the last `''` of its run;
+`pascalCallArgumentCount` reads a string to the end of what it has read so far (lines appended
+included) and resumes past the next line's line feed, counts a place past the text as an argument
+(`/\s/.test(undefined)` is false), takes no `(` at the end of what it has read as a comment opener
+when `*` starts the next line, and searches up to 40 more lines; `withSubjectsAt` reads 2,000 units
+after `with`; a header line is one whose first unit, with `| 0x20`, is one of `cdefiop`;
+`routineHeaderAt` of a NaN line is the file's last routine header; `declaredTypeText` and
+`aliasedTypeText` throw for a node on line 0 (the port defers); `helper\s*for` holds of
+`helperfor` and `array\s*of` of `arrayof`; a cast subject is read from its end (the trailing
+`[\w.]` run, then `as` between blank runs); `typeOfText` follows aliases three deep and
+`classThroughAliases` 1,000 keys; a unit whose `unit` header the parse lost is named by its file name
+less its last four units; `includerOf` ranks a file by `lastIndexOf('/', n - 1) * 1000 + n` (at
+`n = 0` the search reads index 0 alone); `needsArguments` ends the list at the first `)` that brings
+the depth to 0 and splits at every `;`; `declaredForward`'s indent counts every `\s` unit;
+`groupNames` reads `constref` only where `const` is not followed by a word boundary;
+`scanInterface` takes an `{$else}` with no open `{$if}` to the include branch, and a word after
+`procedure` or `function` in the interface as a name even when it is `implementation`;
+`/^t\w*(?:event|proc|method|callback)$/` is read on the lowercased name; owners compare
+lowercased.
+
+### How it was proven
+
+Check mode (`scripts/resolve-parity.mjs`, `CODEGRAPH_KERNEL_RESOLVE=check`) over thirteen Pascal
+projects, Delphi and Free Pascal (counts of their Pascal and include files): forms applications
+(HeidiSQL, 44 forms; DelphiMVCFramework, 156), Lazarus projects (BGRABitmap, 142 project files;
+CudaText, 26 Lazarus forms), `{$ifdef}`- and include-heavy code (mORMot 2, 8,787 conditions and 664
+includes; Indy, 8,131 and 724), `with`-heavy code (mORMot 2, 8,354), helpers (Pascal Script, DWScript,
+skia4delphi, BGRABitmap), generics (DWScript), files that are not UTF-8 (HeidiSQL 85, SynEdit 67, Indy
+56, DWScript 22), CRLF and LF files mixed in one project (DWScript 1,832 and 665, mORMot 2 237 and
+370), and JsonDataObjects, DUnitX, Virtual-TreeView. Every call of the eight compared, none deferred, no difference and no gate
+violation; four of them (HeidiSQL, mORMot 2, DWScript, Indy) again with three resolver workers, the
+same. Answers per function, all projects:
+
+| Function | Answered | Results | Nulls / trues |
+|---|---|---|---|
+| `isPascalParenlessRef` | 298,580 | | 294,466 true |
+| `matchPascalParenlessRef` | 294,466 | 64,100 | 230,366 |
+| `isPascalSystemCall` | 131,951 | | 131,905 true |
+| `matchPascalSystemCall` | 131,905 | 978 | 130,927 |
+| `isPascalInheritedCall` | 546,142 | | 9,388 true |
+| `matchPascalInheritedCall` | 9,388 | 5,086 | 4,302 |
+| `matchPascalNestedCall` | 257,932 | 19,549 | |
+| `matchPascalHelperCall` | 146,915 | 3,769 | |
+
+The port counts each answer by the branch that gave it (`stats.branches`, the parity script's table):
+every branch of the eight above fifty on the projects but two, `with: a cast subject` (5) and
+`with: an indexed element` (12), which the test file's projects reach, as they reach every branch
+(its branch test fails on one no project there answers through).
+
+`gatePascalCall` until it is routed: `scripts/resolve-pascal-gate-replay.mjs` records every input
+the resolver hands it while each project is indexed with the route off and answers each with the
+reference and the port's debug step: 306,770 calls on the thirteen projects, 262,746 kept, 34,399
+moved to another node, 9,625 null, 34,649 nodes remembered, no difference and no deferral. Its
+branches: what the scope declares first 17,071, a nested routine 10,993, a bare call out of every
+scope 8,281, a call to data 6,422, an inherited call 5,086, an overload among units 2,250, a helper
+in scope 1,264, a helper out of scope 278, a parameter or local of the caller 2 (and the test file's
+projects).
+
+The port's own line indexes against the loops they replace (`--fastslow`, `pascalFastSlow`): `routineHeaderAt`, `localTypeText`, `declaredAsLocal` and `declaredInRoutine` at every line of 304 files of the thirteen projects (up to 25 a project, each under 60 KB, as written and with CRLF), for 24 names each file writes: 9,414,078 questions, no difference.
+
+The test file (`__tests__/kernel-resolve-pascal-scope.test.ts`) runs alone: 179 tests, all passing in three runs in a row. Check mode
+and the gate replayed over the projects the reference's own suites index (94, captured in
+`fixtures/kernel-resolve/pascal-scope-projects.json`) and six written ones, as written and with CRLF
+(the two slowest tests, about 4 s each loaded, 120 s allowed); every routed function and the gate on
+every reference of the written projects and its odd copies (no routine node, the name lowercased and
+uppercased, line 0, past the end, fractional and NaN lines and columns), on contexts as the resolver
+gives them, with CRLF, without `getFileLines`, and from no routine node, a class of another language
+of each Pascal class's name first; every reader against the reference's; the memos across a sync
+on one resolver; `rememberNode` within one call and a context that answers null; route on, off and
+check giving the same graph; the System names; every branch answered; and growth, three sizes of
+every reader shape and of eight project shapes (four for a unit using n units) through `time:pascalRunAll`, a step judged by the
+least of three runs when it is over ×10. Its written projects reach every branch the projects
+leave under fifty.
+
+Breaks of the compiled reference (`dist/resolution/pascal-scope.js`), one at a time, the test file
+alone against each: 240 drawn from every mutation of an operator, a comparison, a logical operator,
+an `!`, a number, a regular expression, a string, an array element, an `if`, a ternary, a `break`,
+`continue` or `return`, and a statement that remembers or memoizes, at least one in each of the
+module's 136 functions. 216 of the 240 are seen (one by the test file never finishing). Each of the
+others changes no answer: a memo not kept or not read (`usedUnitFiles`, `ownUnitFiles`,
+`includesOf`, `ancestorsOf`, `headerRoutineAt`'s `?? []` after `headerClassAt` always sets it,
+`routineKeyword`'s `?? null`, whose callers compare with strings); the compiled `(0, f)(x)` with
+another number (`clearPascalScopeMemos`, `hierarchyInProject`); bounds no input reaches
+(`pascalCallArgumentCount`'s last line, where the text past it holds no `)`, `}`, `*)`, `>` or `'`;
+`find`'s match at 0, as every search starts past a unit read; `blanks` at the text's end, where
+`/\s/.test(undefined)` is false; a nested routine's owner of length 0; a closing bracket at 0;
+`withStatementsAt`'s halving, where `lo` stays 0 until the statement is found and the search reads
+down to the same one; `memberInHierarchy` with no candidate); every node the extractor hands has an
+end line, and every routine with a result a `returnType` (`typeOfMember`'s two patterns, the
+fallback, never match a signature that ends at `)`); `escapeRegExp`'s `^` (the texts it escapes are
+names); a dotted call's dot first (`matchPascalHelperCall`: the receiver's links are null either
+way); `subjectLinks` restarting at a generic's unclosed `<` (the head name again, no `.`: null);
+`routineNames` never kept (past the early return only routines answer, and a routine of the name
+would be in the set); and two the parser never builds an input for (`declaredForward`'s joining
+blank before a continuation line that starts with `forward;`, and `declaredTypeText` read past a
+file that ends a declaration with a comma: neither text declares a node there).
+
+A review then broke the compiled reference 549 more ways of its own choosing, none taken from the 240. The test file as it first stood saw 338 of them; it was widened with a written case for each shape it had missed, and now fails on 548. The one left changes no answer: it makes the includer's nearness count the characters two paths share instead of the folders, and a longer shared start holds every slash of a shorter one, so the two counts order paths alike; only a path that starts with a slash and shares nothing could differ, and the index holds relative paths.
+
+Planted faults of the port (each alone, the crate built apart, `CODEGRAPH_KERNEL_PATH`), the test
+file run against each:
+
+| Fault | Tests failed |
+|---|---|
+| the unit's own declaration before the class's ancestors | 6 |
+| used units read first to last | 5 |
+| owners compared with their case | 12 |
+| a helper out of scope taken | 4 |
+| a chain typed by the link's name, not its declared type | 6 |
+| a unit's routine taken before its data of the name | 5 |
+| an argument count one short | 10 |
+| a default parameter counted as needed | 7 |
+| `inherited` reaching the class's own method | 8 |
+| a nested routine visible from outside its routine | 5 |
+| `{$ifdef}` never closing | 6 |
+| a `with` statement's first subject missed | 7 |
+| `rememberNode` skipped | 13 |
+| every view's memos the base context's | 2 |
+| the memos kept past `clearPascalScopeMemos` | 1 |
+| the reference's null answered as undefined | 5 |
+| a null `getNodeById` of a remembered node answered | 1 |
+| `//.*$` stripped to the next line terminator (the reference strips nothing when one follows) | 1 |
+| the subject memo keyed by the reference's line | 5 |
+| the nested-routine memo keyed by the reference's line | 6 |
+| a header's name read past `(`, `:` or `;` | 10 |
+| the last overload of the exact count taken, not the first | 3 |
+| a bare call compared with its case | 12 |
+| the reference's own loops where the port keeps an index (`FORCE_SLOW`) | 1 (growth) |
+| the outer subjects' member kept by name alone | 5 |
+| a unit's declaration kept without the calling file | 5 |
+| a doubled quote read as a string's end and a new start | 0 |
+
+The last changes nothing: `pascalCallArgumentCount` reads `''` inside a string as an end and a new
+start, which reaches the same place, and a string's units are never counted.
+
+Growth (`scripts/resolve-pascal-growth.mjs`): generated projects of three sizes per shape, indexed
+once with the route off while every reference this module is handed and every input of the gate is
+recorded; then each routed function on every reference and the gate on every input, through the
+reference and through the route (the kernel, one crossing a call), on a fresh resolver, the least of
+three interleaved runs. Milliseconds, all functions together, at the three sizes (references ×4 a step):
+
+| Shape | Sizes | Reference | Port |
+|---|---|---|---|
+| a unit of n routines | 1k / 4k / 16k | 25 / 97 / 416 | 79 / 323 / 1,440 |
+| one routine of n lines | 6,250 / 25k / 100k | 9 / 38 / 145 | 107 / 366 / 1,563 |
+| n routines nested in one | 625 / 2,500 / 10k | 9 / 38 / 156 | 26 / 95 / 395 |
+| `with` n deep | 625 / 2,500 / 10k | 1 / 3 / 9 | 9 / 40 / 129 |
+| a hierarchy past `MAX_HIERARCHY_DEPTH` (12 levels), n calls | 1k / 4k / 16k | 142 / 1,826 / 29,847 | 54 / 188 / 815 |
+| n overloads of one name | 625 / 2,500 / 10k | 11 / 165 / 2,830 | 10 / 36 / 174 |
+| a unit using n units | 125 / 500 / 2,000 | 11 / 76 / 771 | 16 / 66 / 348 |
+| calls on one line of n bytes | 64 KB / 256 KB / 1 MB | 17 / 58 / 241 | 188 / 661 / 2,761 |
+
+The port grows with the references in every shape (×13 to ×22 for ×16 references, function by
+function; `matchPascalSystemCall` on a unit using n units takes 8.0 ms at 500 units and 36.0 ms at 2,000, ×4.5 for ×4). The reference does not in three: the gate on the hierarchy (×224: a call whose target is not
+the name's first declaration in scope reads every line from its routine's header down to it, for
+`declaredAsLocal`), `matchPascalSystemCall` and `matchPascalNestedCall` on the
+overloads (×221, ×302: each call filters every node of the name, in `unitDeclaration` and in
+`nestedRoutineInScope`'s first test) and the used units (×128: the used
+units looked through one by one, last first). The port's indexes above are what keep those linear.
+Per call the port costs more than the reference where the reference's answer is cheap (one crossing
+a call, a few microseconds).
+
+Speed: the two largest projects indexed whole (`codegraph init`), the route on against off, three
+runs interleaved, under the machine's heavy lock (a timed step; this work's own test runs ran during its first
+two minutes): mORMot 2 off 14,029 / 14,095 / 12,180 ms, on 17,003 / 14,705 / 13,716 ms, medians
+14,029 and 14,705 (+4.8%); DelphiMVCFramework off 11,174 / 11,358 / 10,975 ms, on 13,700 / 11,908 /
+12,289 ms, medians 11,174 and 12,289 (+10.0%). The route costs a crossing a call, and most of these
+calls are cheap in the reference (a gate refusing, a name no routine has); where the reference reads
+more than its text (growth, above) the port is faster.
+
+### Open
+
+- `with` subjects typed within one another past 400 defer (the reference recurses one level a
+  subject; real code nests a few).
+- The reference's own non-linear shapes (growth, above) stay the reference's.
+- `includerOf` (both engines, reported, not changed): for each include file asked about, every Pascal unit of the project is read and sorted by the path it shares with that file, so the cost is the count of units for each include file, quadratic when both grow. `includesOf` is memoized per file and reads that file's lines and the project's files of each included name, so it is not on this list.
+
+### `gatePascalCall` in the gate form
+
+`gatePascalCall` is routed by `routedGate` (above, "The gate form, and the seam gates"):
+`gatePascalCallReference` is the reference, and the route's gate is its first statement, the one
+refusal that reads the reference alone (an `inherited` call keeps the result it was handed: Keep with
+no crossing). Of the result it reads the target alone (its target's node, `pascalOverloadFor`'s
+overloads) and writes a spread of it with `targetNodeId`, and with `confidence` and `resolvedBy` where
+the scope's declaration sets them; the port (`pascal_steps::gate_outcome`, on
+`pascal_with::gate_pascal_call`) answers Keep where the reference returns the result itself, Null, or a
+Retarget carrying the spread's three fields (the result's own where it keeps them, so the spread the
+route makes is the reference's, key for key). Its `rememberNode` calls ride as effects, performed by
+the same `performEffects`, and `checkedGate` records and compares them in order with the helpers
+`checked` uses (`recordingRemembered`, `rememberedDifference`). Its memos are the Pascal scope's, per
+session and view. The debug step (`debugResolvePascalGate`, `runKernelPascalGate`) stays: the test
+file and `scripts/resolve-pascal-gate-replay.mjs` hold it to the reference on the resolver's own
+inputs, the replay now through the route in check mode.

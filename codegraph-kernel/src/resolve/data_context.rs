@@ -94,6 +94,10 @@ pub struct DataContext {
     pub seam: Rc<super::seam_gates::SeamMemos>,
     /// The effects ports returned, in order.
     pub effects: std::cell::RefCell<Vec<(Member, String)>>,
+    /// The Pascal scope's memos of this context object.
+    pub pascal_memo: std::cell::RefCell<Option<Rc<super::pascal_scope::PascalMemos>>>,
+    /// Each file's lines once split (pascal-scope.ts' growth tests: a resolver's context keeps them too).
+    pub lines_memo: std::cell::RefCell<HashMap<String, Option<Lines>>>,
     /// With `"trace": true`, every member the port asks, `name(args…)`, in order
     /// (the TypeScript harness records the reference's the same way).
     pub trace: std::cell::RefCell<Option<Vec<String>>>,
@@ -105,6 +109,9 @@ struct NodeIndex {
     by_file: HashMap<String, Vec<Rc<Node>>>,
     by_name: HashMap<String, Vec<Rc<Node>>>,
     by_qualified: HashMap<String, Vec<Rc<Node>>>,
+    // pascal-scope.ts: lowercased names and ids, so a generated project's growth is the port's, not this context's.
+    by_lower: HashMap<String, Vec<Rc<Node>>>,
+    by_id: HashMap<String, Rc<Node>>,
 }
 
 /// A helper's argument with every node (`{"$node":…,"id":…}`) written as its id.
@@ -131,6 +138,8 @@ impl DataContext {
                 ix.by_file.entry(n.file_path.clone()).or_default().push(n.clone());
                 ix.by_name.entry(n.name.clone()).or_default().push(n.clone());
                 ix.by_qualified.entry(n.qualified_name.clone()).or_default().push(n.clone());
+                ix.by_lower.entry(n.name.to_ascii_lowercase()).or_default().push(n.clone());
+                ix.by_id.entry(n.id.clone()).or_insert_with(|| n.clone());
             }
             ix
         })
@@ -473,11 +482,16 @@ impl Context for DataContext {
             return Some(v.strings().map(|l| Rc::new(l.iter().map(|s| s.encode_utf16().collect()).collect())));
         }
         self.present(Member::GetFileLines, || {
+            if let Some(l) = self.lines_memo.borrow().get(file_path) {
+                return l.clone();
+            }
             let text = match self.recorded(Member::ReadFile, &[file_path]) {
                 Some(v) => v.as_str().map(str::to_string),
                 None => self.files.get(file_path).cloned(),
             };
-            text.map(|t| Rc::new(split_lines(&t.encode_utf16().collect::<Vec<u16>>())))
+            let l = text.map(|t| Rc::new(split_lines(&t.encode_utf16().collect::<Vec<u16>>())));
+            self.lines_memo.borrow_mut().insert(file_path.to_string(), l.clone());
+            l
         })
     }
     fn get_method_matches(&self, type_name: &str, method_name: &str, _language: &str) -> Option<Nodes> {
@@ -500,8 +514,7 @@ impl Context for DataContext {
         Rc::new(files)
     }
     fn get_nodes_by_lower_name(&self, lower_name: &str) -> Nodes {
-        let l = lower_name.to_ascii_lowercase();
-        self.filter(|n| n.name.to_ascii_lowercase() == l)
+        self.indexed_list(self.ix().by_lower.get(&lower_name.to_ascii_lowercase()), |_| true)
     }
     fn get_node_names_of_kinds(&self, language: &str, kinds: &[&str]) -> Option<Strings> {
         self.present(Member::GetNodeNamesOfKinds, || {
@@ -543,7 +556,7 @@ impl Context for DataContext {
                 n => Some(Rc::new(node_from_json(n, 0).expect("a recorded node"))),
             });
         }
-        self.present(Member::GetNodeById, || self.nodes.iter().find(|n| n.id == id).cloned())
+        self.present(Member::GetNodeById, || self.ix().by_id.get(id).cloned())
     }
     fn get_import_mappings(&self, file_path: &str, language: &str) -> Mappings {
         self.traced("getImportMappings", &[file_path, language]);
@@ -645,6 +658,9 @@ impl Context for DataContext {
     }
     fn seam_memos(&self) -> Option<Rc<super::seam_gates::SeamMemos>> {
         Some(self.seam.clone())
+    }
+    fn pascal_memos(&self) -> Option<Rc<super::pascal_scope::PascalMemos>> {
+        Some(self.pascal_memo.borrow_mut().get_or_insert_with(Default::default).clone())
     }
     fn push_effect(&self, member: Member, arg: &str) {
         self.effects.borrow_mut().push((member, arg.to_string()));
