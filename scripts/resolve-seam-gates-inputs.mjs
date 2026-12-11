@@ -1,4 +1,4 @@
-// The test file's reader suites (RES-9): each suite's inputs, per reader, built here so that
+// The test file's reader suites: each suite's inputs, per reader, built here so that
 // __tests__/kernel-resolve-seam-gates.test.ts and a stand-in run of its reader checks (one break of the
 // reference at a time) hold the port to the very same inputs.
 import { sequences, rng, ODD, VOCAB } from './resolve-seam-gates-lib.mjs';

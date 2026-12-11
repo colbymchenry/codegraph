@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// The seam gates' readers of a text (RES-9), function against function: each
+// The seam gates' readers of a text, function against function: each
 // reader of the port (`debugResolveStep`) held to the reference's own function
 // (scripts/resolve-seam-gates-lib.mjs) on
 //

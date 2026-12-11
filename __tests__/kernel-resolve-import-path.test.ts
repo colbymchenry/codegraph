@@ -629,10 +629,12 @@ run('resolveImportPath in the native kernel', () => {
           counts.push(views());
         }
         // After the index: the resolver's own context and its class-expression-free view (2). After
-        // each sync: 1, the view the sync made (clearCaches dropped the base's memos and every view's;
-        // the changed file's references are resolved through the new view). Never growing.
+        // each sync: the view the sync made (clearCaches dropped the base's memos and every view's;
+        // the changed file's references are resolved through the new view), and the resolver's own
+        // context, whose module index the sync's pythonScriptModuleScope builds (the rest of the import resolver: the port, as
+        // the reference's pythonModuleIndex does on that context). Never growing.
         expect(counts[0]).toBeLessThanOrEqual(2);
-        expect(counts.slice(1)).toEqual(Array(25).fill(1));
+        expect(counts.slice(1)).toEqual(Array(25).fill(2));
         // The answers after the last sync are still right.
         const from = cg.getNodesByKind('function').find((x) => x.name === 'main')!;
         const callees = cg.getOutgoingEdges(from.id).filter((e) => e.kind === 'calls').map((e) => `${cg!.getNode(e.target)!.name}@${cg!.getNode(e.target)!.filePath}`).sort();

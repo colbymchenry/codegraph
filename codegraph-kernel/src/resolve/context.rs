@@ -407,7 +407,7 @@ pub trait Context {
         false
     }
 
-    // ---- The seam gates (RES-9; resolve/seam_gates.rs) ----
+    // ---- The seam gates (resolve/seam_gates.rs) ----
 
     /// The memos of type-parameters.ts, python-overloads.ts and
     /// swift-type-visibility.ts for this context object, kept as long as the
@@ -434,7 +434,7 @@ pub trait Context {
 /// `process.cwd()` and `process.env['=' + device]` for Node's `path` (jspath.rs).
 /// The rest are the name matcher's functions `resolveViaImport` calls (RES-5),
 /// until the name-matching packages port them.
-pub const HELPERS: [&str; 16] = [
+pub const HELPERS: [&str; 20] = [
     "resolveCppAliasedType",
     "processCwd",
     "driveCwd",
@@ -451,6 +451,11 @@ pub const HELPERS: [&str; 16] = [
     "retargetSelfOverload",
     "rustPathTarget",
     "tsImportedTypeFile",
+    // The rest of the import resolver (import_rest.rs): what it calls of the name matcher.
+    "tsGlobalScope",
+    "isRustNameFromStd",
+    "jsReceiverTypeFile",
+    "inferLocalReceiverType",
 ];
 pub const HELPER_BASE: u32 = 64;
 
@@ -471,6 +476,11 @@ pub enum Helper {
     RetargetSelfOverload,
     RustPathTarget,
     TsImportedTypeFile,
+    // The rest of the import resolver.
+    TsGlobalScope,
+    IsRustNameFromStd,
+    JsReceiverTypeFile,
+    InferLocalReceiverType,
 }
 
 impl Helper {
@@ -493,6 +503,10 @@ impl Helper {
             RetargetSelfOverload,
             RustPathTarget,
             TsImportedTypeFile,
+            TsGlobalScope,
+            IsRustNameFromStd,
+            JsReceiverTypeFile,
+            InferLocalReceiverType,
         ]
         .into_iter()
         .find(|h| h.name() == name)

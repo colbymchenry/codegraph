@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// The seam gates (RES-9: type-parameters.ts, override-parameters.ts,
+// The seam gates (type-parameters.ts, override-parameters.ts,
 // python-overloads.ts, swift-type-visibility.ts) on whole projects, in one
 // process with the built dist/:
 //
