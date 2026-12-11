@@ -84,7 +84,7 @@ import { JS_BUILT_INS } from './js-builtins';
 import { builtinModules } from 'module';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { nodesNamed } from './nodes-around';
-import { advanceKernelEpoch, advanceKernelGeneration, bindKernelContext, createKernelSession, endKernelSession, withRouteMode, type KernelSession } from './kernel-route';
+import { advanceKernelEpoch, advanceKernelGeneration, bindKernelContext, createKernelSession, endKernelSession, markKernelModuleFileSelf, releaseKernelViews, withRouteMode, type KernelSession } from './kernel-route';
 
 const NODE_BUILTINS = new Set(builtinModules);
 
@@ -614,6 +614,9 @@ export class ReferenceResolver {
     // its own, never another resolver's, and never past an epoch below.
     this.kernelSession = createKernelSession(this);
     bindKernelContext(this.context, this.kernelSession);
+    // Its `resolveModuleFile` is `resolveImportPath` on this very context: a
+    // ported caller may run the port in its place (kernel-route.ts).
+    markKernelModuleFileSelf(this.context);
   }
 
   /** This resolver's state in the native kernel's route (kernel-route.ts). */
@@ -852,6 +855,11 @@ export class ReferenceResolver {
   clearCaches(): void {
     // Every answer the native kernel kept for this resolver goes with the caches.
     advanceKernelEpoch(this.kernelSession);
+    // The views go here (the mockless one and every class-expression-free
+    // one), and the reference's import memos of each with them: the native
+    // kernel's go now too (its memos of this.context go below, with
+    // clearImportResolverMemos).
+    if (this.context) releaseKernelViews(this.context);
     this.mocklessContext = null;
     this.mocklessBase = null;
     this.manualMocks = undefined;

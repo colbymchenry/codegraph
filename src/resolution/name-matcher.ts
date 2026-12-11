@@ -7,7 +7,7 @@
 import { importsBoundTo } from './import-lookup';
 import * as fs from 'fs';
 import * as path from 'path';
-import { readRegularFileSync } from '../file-limits';
+import { MAX_SOURCE_FILE_SIZE_BYTES, readRegularFileSync } from '../file-limits';
 import { Language, Node, IMPLICIT_RECORD_ACCESSOR_DOC } from '../types';
 import { escapeRegExp, escapesRoot, maxOf, minOf } from '../utils';
 import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, isSupertypeTarget, CPP_DEFINE_SIGNATURE, isInheritanceRef, isImportableKind } from './types';
@@ -31,7 +31,7 @@ import { isMinifiedContent } from '../extraction/generated-detection';
 import { getCargoWorkspaceCrateMap, parsePackageName, parseTargetPaths, parseWorkspaceMembers } from './frameworks/cargo-workspace';
 import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInnerBlockAt, rustBoundsOf, rustFnAt, rustImplAt, splitRustTopLevel, type RustBinding, type RustClosureCallee, type RustPatternSite, type RustScopes } from './rust-scopes';
 import { lineAt, linesOf } from './synth-utils';
-import { nodesAroundLine, nodesNamed, nodesAroundLineIn } from './nodes-around';
+import { nodesAroundLine, nodesNamed, nodesNamedIn, nodesAroundLineIn } from './nodes-around';
 /**
  * Ceiling on how many same-named definitions a FUZZY name-match strategy will
  * score. A name defined more times than this is "ubiquitous" — a method/symbol
@@ -17823,6 +17823,224 @@ function rangeWithin(inner: Node, outer: Node): boolean {
   return true;
 }
 
+/** Under this many nodes around a line, the object-literal lookups read them as they always did. */
+const FEW_AROUND = 64;
+
+/**
+ * A file's functions and methods by where they start, for asking which of them
+ * holds a range: on a line of thousands of nodes (a script minified to one
+ * line) every node of the file is "around" each candidate, and reading them
+ * all for each call through a holder is the square of the file.
+ *
+ * A place is (line, column) as one number, line * 2^23 + column, which orders
+ * as rangeWithin compares; `ends` is each callable's end (`endLine ??
+ * startLine`, `endColumn`). `tree` is a segment tree over the callables in
+ * start order: each of its nodes holds its callables' ends, sorted.
+ */
+interface CallableSpans {
+  nodes: Node[];
+  starts: number[];
+  ends: number[];
+  /** Each callable's index, by id. */
+  ids: Map<string, number>;
+  size: number;
+  tree: number[][];
+}
+
+/** By a file's nodes, as the context hands them out (dropped with them). */
+const CALLABLE_SPANS = new WeakMap<readonly Node[], CallableSpans | null>();
+
+const PLACE_LINE = 2 ** 23;
+/** A place as one number, or null for one that does not fit (not whole, negative, too large): the caller then reads the nodes. */
+function placeOf(line: number | null | undefined, column: number): number | null {
+  if (!Number.isInteger(line) || !Number.isInteger(column) || line! < 0 || column < 0 || column >= PLACE_LINE || line! >= 2 ** 29) return null;
+  return line! * PLACE_LINE + column;
+}
+
+/** CallableSpans of a file's nodes; null when an id is repeated or a callable's place does not fit (the caller then reads the nodes). */
+function callableSpansOf(nodes: readonly Node[]): CallableSpans | null {
+  let spans = CALLABLE_SPANS.get(nodes);
+  if (spans !== undefined) return spans;
+  spans = null;
+  const all = new Set<string>();
+  const callables: Array<{ node: Node; start: number; end: number }> = [];
+  let fits = true;
+  for (const n of nodes) {
+    if (all.has(n.id)) { fits = false; break; }
+    all.add(n.id);
+    if (n.kind !== 'function' && n.kind !== 'method') continue;
+    const start = placeOf(n.startLine, n.startColumn);
+    const end = placeOf(n.endLine ?? n.startLine, n.endColumn);
+    if (start === null || end === null) { fits = false; break; }
+    callables.push({ node: n, start, end });
+  }
+  if (fits) {
+    callables.sort((a, b) => a.start - b.start);
+    let size = 1;
+    while (size < callables.length) size *= 2;
+    const tree: number[][] = new Array(2 * size);
+    for (let i = 0; i < size; i++) tree[size + i] = i < callables.length ? [callables[i]!.end] : [];
+    for (let k = size - 1; k >= 1; k--) {
+      const a = tree[2 * k]!;
+      const b = tree[2 * k + 1]!;
+      const merged: number[] = new Array(a.length + b.length);
+      let i = 0, j = 0, o = 0;
+      while (i < a.length && j < b.length) merged[o++] = a[i]! <= b[j]! ? a[i++]! : b[j++]!;
+      while (i < a.length) merged[o++] = a[i++]!;
+      while (j < b.length) merged[o++] = b[j++]!;
+      tree[k] = merged;
+    }
+    spans = {
+      nodes: callables.map((c) => c.node),
+      starts: callables.map((c) => c.start),
+      ends: callables.map((c) => c.end),
+      ids: new Map(callables.map((c, i) => [c.node.id, i])),
+      size,
+      tree,
+    };
+  }
+  CALLABLE_SPANS.set(nodes, spans);
+  return spans;
+}
+
+/** The first index whose start is at least `place` (or past it, with `after`). */
+function startIndex(spans: CallableSpans, place: number, after = false): number {
+  let low = 0;
+  let high = spans.starts.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (after ? spans.starts[mid]! <= place : spans.starts[mid]! < place) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+/** Whether a callable of index [from, to) ends within [low, high]. */
+function someEndBetween(spans: CallableSpans, from: number, to: number, low: number, high: number): boolean {
+  if (from >= to || low > high) return false;
+  const holds = (k: number): boolean => {
+    const ends = spans.tree[k]!;
+    let a = 0;
+    let b = ends.length;
+    while (a < b) {
+      const mid = (a + b) >> 1;
+      if (ends[mid]! < low) a = mid + 1;
+      else b = mid;
+    }
+    return a < ends.length && ends[a]! <= high;
+  };
+  for (let l = from + spans.size, r = to + spans.size; l < r; l >>= 1, r >>= 1) {
+    if (l & 1 && holds(l++)) return true;
+    if (r & 1 && holds(--r)) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether a callable inside `container` (and not it) holds `c` with another
+ * range than c's own: what `nodesAroundLine(…).some((b) => inside(b) &&
+ * callable(b) && b.id !== c.id && !sameRange(b, c) && rangeWithin(c, b))`
+ * answers, asked of the file's callables by range. Undefined when it can't be
+ * asked that way (see callableSpansOf; a place that does not fit; an id of the
+ * container's or of c's among the callables with another range): the caller
+ * reads the nodes.
+ */
+function callableHolds(nodes: readonly Node[], container: Node, c: Node): boolean | undefined {
+  const spans = callableSpansOf(nodes);
+  if (!spans || spans.ids.has(container.id)) return undefined;
+  const outerStart = placeOf(container.startLine, container.startColumn);
+  const outerEnd = placeOf(container.endLine ?? container.startLine, container.endColumn);
+  const start = placeOf(c.startLine, c.startColumn);
+  const end = placeOf(c.endLine ?? c.startLine, c.endColumn);
+  if (outerStart === null || outerEnd === null || start === null || end === null || start < outerStart) return undefined;
+  const own = spans.ids.get(c.id);
+  if (own !== undefined && (spans.starts[own] !== start || spans.ends[own] !== end)) return undefined;
+  // A holder starts at or after the container's start and at or before c's, and ends at or
+  // after c's end and at or before the container's. One with c's very range is no body: those
+  // start where c starts, so a holder starting there must end past c's end.
+  const first = startIndex(spans, outerStart);
+  const atStart = startIndex(spans, start);
+  const pastStart = startIndex(spans, start, true);
+  return someEndBetween(spans, first, atStart, end, outerEnd) || someEndBetween(spans, atStart, pastStart, end + 1, outerEnd);
+}
+
+/**
+ * The callables that may hold `container` (each starts at or before it and
+ * ends at or after it): a superset of those the caller's test keeps, which it
+ * applies to these as it did to the nodes around the container's line.
+ * Undefined when they can't be asked that way: the caller reads the nodes.
+ */
+function callablesHolding(nodes: readonly Node[], container: Node): Node[] | undefined {
+  const spans = callableSpansOf(nodes);
+  if (!spans) return undefined;
+  const start = placeOf(container.startLine, container.startColumn);
+  const end = placeOf(container.endLine ?? container.startLine, container.endColumn);
+  if (start === null || end === null) return undefined;
+  const found: Node[] = [];
+  const to = startIndex(spans, start, true);
+  const walk = (k: number, from: number, upTo: number): void => {
+    // Tree node k covers [from, upTo); its largest end is its last.
+    const ends = spans.tree[k]!;
+    if (from >= to || ends.length === 0 || ends[ends.length - 1]! < end) return;
+    if (k >= spans.size) { found.push(spans.nodes[k - spans.size]!); return; }
+    const mid = (from + upTo) >> 1;
+    walk(2 * k, from, mid);
+    walk(2 * k + 1, mid, upTo);
+  };
+  walk(1, 0, spans.size);
+  return found;
+}
+
+/** By a file's nodes, as the context hands them out: for a name held many times, its nodes' first places in order (see namesakesWithin). */
+const NAMESAKE_PLACES = new WeakMap<readonly Node[], Map<string, { places: number[]; order: number[] } | null>>();
+
+/**
+ * The nodes of `container`'s file named `member` that start within its range,
+ * in the order nodesNamed gives them: every one of them that can lie inside
+ * it (each starts no later than it ends), for a caller that filters them as it
+ * filtered all the nodes of the name. Undefined for a name held a few dozen
+ * times or fewer, or when a place does not fit or a node ends before it
+ * starts: the caller then reads them all, as before.
+ */
+function namesakesWithin(context: ResolutionContext, container: Node, member: string): readonly Node[] | undefined {
+  const nodes = context.getNodesInFile(container.filePath);
+  const named = nodesNamedIn(nodes, member);
+  if (named.length <= FEW_AROUND || named === nodes) return undefined;
+  let byName = NAMESAKE_PLACES.get(nodes);
+  if (!byName) NAMESAKE_PLACES.set(nodes, (byName = new Map()));
+  let entry = byName.get(member);
+  if (entry === undefined) {
+    entry = null;
+    const starts: number[] = [];
+    let fits = true;
+    for (const n of named) {
+      const start = placeOf(n.startLine, n.startColumn);
+      const end = placeOf(n.endLine ?? n.startLine, n.endColumn);
+      if (start === null || end === null || end < start) { fits = false; break; }
+      starts.push(start);
+    }
+    if (fits) {
+      const order = starts.map((_, i) => i).sort((a, b) => starts[a]! - starts[b]! || a - b);
+      entry = { places: order.map((i) => starts[i]!), order };
+    }
+    byName.set(member, entry);
+  }
+  if (!entry) return undefined;
+  const low = placeOf(container.startLine, container.startColumn);
+  const high = placeOf(container.endLine ?? container.startLine, container.endColumn);
+  if (low === null || high === null) return undefined;
+  let from = 0;
+  let to = entry.places.length;
+  while (from < to) {
+    const mid = (from + to) >> 1;
+    if (entry.places[mid]! < low) from = mid + 1;
+    else to = mid;
+  }
+  const picked: number[] = [];
+  for (let i = from; i < entry.places.length && entry.places[i]! <= high; i++) picked.push(entry.order[i]!);
+  return picked.sort((a, b) => a - b).map((i) => named[i]!);
+}
+
 function sameRange(a: Node, b: Node): boolean {
   return (
     a.startLine === b.startLine &&
@@ -17869,7 +18087,9 @@ export function resolveObjectLiteralMember(
   const inside = (n: Node): boolean => n.id !== container.id && rangeWithin(n, container);
   const property = objectLiteralProperty(container, member, context);
   if (property === null || property?.binding) return null;
-  let candidates = nodesNamed(context, container.filePath, member)
+  // A name a file holds thousands of times (`a` in each of thousands of small holders) is
+  // asked by range: only those starting within the holder can be inside it.
+  let candidates = (namesakesWithin(context, container, member) ?? nodesNamed(context, container.filePath, member))
     .filter((n) => inside(n) && n.name === member && accepts(n) && (!property || property.contains(n)));
   if (candidates.length === 0) return null;
 
@@ -17878,10 +18098,14 @@ export function resolveObjectLiteralMember(
   // member). Strict containment: an identically-ranged sibling node for the
   // same member (a property node over an arrow function) is not a body.
   // A body a candidate is nested in holds the candidate's first line.
-  candidates = candidates.filter(
-    (c) => !nodesAroundLine(context, container.filePath, c.startLine)
-      .some((b) => inside(b) && callable(b) && b.id !== c.id && !sameRange(b, c) && rangeWithin(c, b))
-  );
+  // On a line of many nodes (a holder minified to one line) every node of the
+  // file is around every candidate: the file's callables are asked by range.
+  candidates = candidates.filter((c) => {
+    const around = nodesAroundLine(context, container.filePath, c.startLine);
+    const held = around.length > FEW_AROUND ? callableHolds(context.getNodesInFile(container.filePath), container, c) : undefined;
+    if (held !== undefined) return !held;
+    return !around.some((b) => inside(b) && callable(b) && b.id !== c.id && !sameRange(b, c) && rangeWithin(c, b));
+  });
   if (candidates.length === 0) return null;
 
   // Several survivors (a property AND a function for one arrow member, say):
@@ -18000,34 +18224,158 @@ export function objectLiteralMembers(holder: Node, lines: string[]): Map<string,
   return members;
 }
 
+/**
+ * A holder's text as the object-literal lookups read it (holderExtentOf),
+ * read once for all the references through it. A bundle's holder is an
+ * object of megabytes with tens of thousands of calls through it, and its
+ * text was sliced, joined and stripped again for each of them: a compiled
+ * Flutter web build of 2.7 MB took a minute and a half.
+ */
+interface HolderRead {
+  /** The file's lines the extent was cut from: the array getFileLines handed out, or readFile's text split. */
+  lines: string[];
+  /** readFile's text, when the lines are its split (a context with no getFileLines); else null. */
+  source: string | null;
+  extent: string;
+  code: string;
+  /** The literal's own members (objectLiteralMemberSpans), undefined when the holder is no `name = { … }`. */
+  spans: Array<{ start: number; end: number }> | undefined;
+  /** Built on first use: for each key, the member a lookup of it selects (see holderMembers). */
+  members?: Map<string, { start: number; end: number; binding: string | null }>;
+  /** Built as far as asked: where each of the holder's lines starts in the extent, from its first. */
+  lineStarts?: number[];
+}
+
+/** Per context: the holders read, most recent last, by file and extent (holderReadKey), and the length of the text they hold together. */
+const HOLDER_READS = new WeakMap<ResolutionContext, { reads: Map<string, HolderRead>; chars: number }>();
+
+/**
+ * How much is kept. A file's references arrive together, and a bundle calls
+ * through its holders in any order (`A.f()`, then `K.g()`, then `C.h()`), so
+ * every holder of the file being resolved must stay, however many it has:
+ * a count of holders is the wrong bound (with eight kept, sixteen holders
+ * called in turn were each read again for nearly every call). The bound is
+ * the text held: the holders of one file are no longer together than the
+ * file, and twice the largest file the engine indexes leaves room for a
+ * holder written inside another. A file of thousands of small holders is
+ * bounded by their count. The holder just read always stays.
+ */
+const HOLDER_READS_KEEP_CHARS = 2 * MAX_SOURCE_FILE_SIZE_BYTES;
+const HOLDER_READS_KEEP_COUNT = 4096;
+
+/** What holderExtentOf reads of a holder: its file, and the four ends of its range, each as it is (undefined included). */
+function holderReadKey(container: Node): string {
+  return `${container.filePath}\u0000${container.startLine}:${container.startColumn}:${container.endLine}:${container.endColumn}`;
+}
+
+/**
+ * holderExtent of `container`, with its members' spans, read once while its
+ * file's text stays the text it was read from: a kept read is used only when
+ * the context hands out the very lines array it was cut from (getFileLines),
+ * or, with no getFileLines, the same text (readFile). Anything else reads it
+ * again, as every reference did before, so an answer is what reading it again
+ * would give. A holder that can't be read (no text, no extent) is not kept.
+ */
+function holderRead(container: Node, context: ResolutionContext): HolderRead | null {
+  // What holderExtent reads: the lines getFileLines hands out, else readFile's text split.
+  const given = context.getFileLines?.(container.filePath);
+  const handed = given !== null && given !== undefined;
+  const text = handed ? null : context.readFile(container.filePath);
+  let held = HOLDER_READS.get(context);
+  if (!held) HOLDER_READS.set(context, (held = { reads: new Map(), chars: 0 }));
+  const { reads } = held;
+  const key = holderReadKey(container);
+  const kept = reads.get(key);
+  if (kept && (handed ? kept.lines === given : typeof text === 'string' && kept.source === text)) {
+    reads.delete(key);
+    reads.set(key, kept);
+    return kept;
+  }
+  const lines = given ?? text?.split('\n');
+  if (!lines) return null;
+  const extent = holderExtentOf(container, lines);
+  if (!extent) return null;
+  const read: HolderRead = {
+    lines,
+    source: handed ? null : text!,
+    extent: extent.extent,
+    code: extent.code,
+    spans: objectLiteralMemberSpans(extent.code),
+  };
+  if (kept) {
+    reads.delete(key);
+    held.chars -= kept.extent.length;
+  }
+  reads.set(key, read);
+  held.chars += read.extent.length;
+  // The oldest go while too much is held; the one just read stays.
+  while (reads.size > 1 && (held.chars > HOLDER_READS_KEEP_CHARS || reads.size > HOLDER_READS_KEEP_COUNT)) {
+    const oldest = reads.keys().next().value!;
+    held.chars -= reads.get(oldest)!.extent.length;
+    reads.delete(oldest);
+  }
+  return read;
+}
+
+/**
+ * For each key of a holder's literal, the member a lookup of it selects:
+ * the last own member of that key, unless a spread or a computed key comes
+ * after it, which throws away what came before (its members are unknowable).
+ */
+function holderMembers(read: HolderRead): Map<string, { start: number; end: number; binding: string | null }> {
+  if (read.members) return read.members;
+  const members = new Map<string, { start: number; end: number; binding: string | null }>();
+  for (const part of read.spans ?? []) {
+    const text = read.extent.slice(part.start, part.end).trim();
+    if (/^(?:\.\.\.|\[)/.test(text)) { members.clear(); continue; }
+    const found = objectLiteralMemberOf(text);
+    if (found) members.set(found.key, { start: part.start, end: part.end, binding: found.binding });
+  }
+  return (read.members = members);
+}
+
+/**
+ * Where `node` starts in a holder's extent: its column less the holder's,
+ * plus the length of each of the holder's lines before the node's, each with
+ * its line break. The sums are kept per line of the holder, built as far as
+ * asked. A range that is no whole line of the lines read (a line before the
+ * first, past the last, a fraction) is added up line by line as it always
+ * was, and fails as it always did.
+ */
+function holderOffset(read: HolderRead, container: Node, node: Node): number {
+  const result = node.startColumn - container.startColumn;
+  const first = container.startLine;
+  const before = node.startLine - first;
+  if (!(before > 0)) return result;
+  const { lines } = read;
+  if (!Number.isInteger(first) || !Number.isInteger(node.startLine) || first < 1 || node.startLine - 1 > lines.length ||
+      !Number.isInteger(node.startColumn) || !Number.isInteger(container.startColumn)) {
+    let sum = result;
+    for (let line = first; line < node.startLine; line++) sum += lines[line - 1]!.length + 1;
+    return sum;
+  }
+  const starts = (read.lineStarts ??= [0]);
+  for (let i = starts.length - 1; i < before; i++) starts.push(starts[i]! + lines[first - 1 + i]!.length + 1);
+  return result + starts[before]!;
+}
+
 /** The last own property wins; an unknown spread/computed key invalidates earlier evidence. */
 function objectLiteralProperty(
   container: Node,
   member: string,
   context: ResolutionContext,
 ): { binding: string | null; contains: (node: Node) => boolean } | null | undefined {
-  const read = holderExtent(container, context);
-  if (!read) return undefined;
-  const { lines, extent, code } = read;
-  const members = objectLiteralMemberSpans(code);
-  if (!members) return undefined;
-
-  let selected: { start: number; end: number; binding: string | null } | null = null;
-  for (const part of members) {
-    const text = extent.slice(part.start, part.end).trim();
-    if (/^(?:\.\.\.|\[)/.test(text)) { selected = null; continue; }
-    const found = objectLiteralMemberOf(text);
-    if (found?.key !== member) continue;
-    selected = { ...part, binding: found.binding };
-  }
-  if (!selected) return null;
-  const offset = (node: Node): number => {
-    let result = node.startColumn - container.startColumn;
-    for (let line = container.startLine; line < node.startLine; line++) result += lines[line - 1]!.length + 1;
-    return result;
+  const read = holderRead(container, context);
+  if (!read?.spans) return undefined;
+  const property = holderMembers(read).get(member);
+  if (!property) return null;
+  return {
+    binding: property.binding,
+    contains: (node) => {
+      const at = holderOffset(read, container, node);
+      return at >= property.start && at < property.end;
+    },
   };
-  const property = selected;
-  return { binding: property.binding, contains: (node) => offset(node) >= property.start && offset(node) < property.end };
 }
 
 /**
@@ -18135,8 +18483,11 @@ export function resolveObjectLiteralBinding(
   if (!binding) return null;
   const at: UnresolvedRef = { ...ref, filePath: container.filePath, language: container.language,
     fromNodeId: container.id, line: container.startLine, column: container.startColumn };
-  // A function around the literal holds its first line.
-  if (nodesAroundLine(context, container.filePath, container.startLine).some((n) => (n.kind === 'function' || n.kind === 'method') &&
+  // A function around the literal holds its first line. On a line of many
+  // nodes (a script minified to one line) the file's callables are asked by range.
+  const around = nodesAroundLine(context, container.filePath, container.startLine);
+  const holding = around.length > FEW_AROUND ? callablesHolding(context.getNodesInFile(container.filePath), container) : undefined;
+  if ((holding ?? around).some((n) => (n.kind === 'function' || n.kind === 'method') &&
       rangeWithin(container, n) && n.signature &&
       hasParameterBinding(`${n.signature} {`, binding.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))) return null;
 
@@ -25337,6 +25688,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   JS_FN_LOCAL_MEMO.delete(context);
   JS_CODE_BINDS.delete(context);
   JS_FILE_BRACES.delete(context);
+  HOLDER_READS.delete(context);
   SCALA_SCOPE_CODE.delete(context);
   JS_NAME_TO_PROPERTY.delete(context);
   JS_FN_CODE.delete(context);

@@ -393,6 +393,21 @@ impl JsRegex {
         self.flags.unicode_mode()
     }
 
+    /// Whether `text` is read by the backup tier (`regress`): a pattern of
+    /// that tier, or a translated one whose view cannot hold the text (a line
+    /// break besides `\n` under a line anchor, a lone surrogate under `u`). A
+    /// caller that builds a pattern from a project's own data asks this
+    /// before matching, since the backup tier has no step budget.
+    pub fn falls_back_on(&self, text: &JsText<'_>) -> bool {
+        match &self.engine {
+            Engine::Hand(_) => false,
+            Engine::Fallback => true,
+            Engine::Translated { line_guard, .. } => {
+                (*line_guard && text.has_line_breaks_besides_lf()) || (self.unicode() && text.ascii().is_none() && text.cp_view().is_none())
+            }
+        }
+    }
+
     /// The leftmost match at or after `start` (at `start` only when
     /// `sticky`); `start <= text.len()`.
     pub fn find_at(&self, text: &JsText<'_>, start: usize, sticky: bool) -> Option<Match> {

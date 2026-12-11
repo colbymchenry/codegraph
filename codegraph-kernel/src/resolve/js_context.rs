@@ -123,6 +123,16 @@ pub struct Session {
     last_used: u64,
     /// The reference `resolveBegin` handed over last, and its serial (`resolveRun` names the serial it is for).
     pub current: Option<(u32, Rc<Ref>)>,
+    /// The import resolver's memos of each view (`resolveImportPath`): kept
+    /// until the route says the reference dropped its own
+    /// (`clearImportResolverMemos` -> `drop_import_memos`) or the session
+    /// ends, never by the epoch or the budget (see import_path.rs).
+    pub import_memos: HashMap<u32, Rc<super::import_path::ImportMemos>>,
+    /// Module configuration parsed once per epoch, by the identity of the
+    /// object the route wrote it from (kind 0 an alias map, 1 workspace packages).
+    parsed: HashMap<(u8, u64), Rc<dyn std::any::Any>>,
+    /// The journal of `importPathMemos` entries (import_path.rs `Journal`), shared by every view's memos.
+    pub journal: Rc<RefCell<super::import_path::Journal>>,
 }
 
 impl Session {
@@ -137,6 +147,7 @@ impl Session {
             }
             // Give the maps' tables back too.
             self.epoch_answers.shrink_to_fit();
+            self.parsed.clear();
         }
         self.generation_answers.shrink_to_fit();
         self.bytes -= freed;
@@ -226,6 +237,154 @@ pub fn drop_session(id: u32) {
             KEPT.with(|k| k.set(k.get() - gone.bytes));
         }
     });
+}
+
+/// The reference dropped the import resolver's memos of a context object
+/// (`clearImportResolverMemos`): the session's memos of that view go too.
+pub fn drop_import_memos(id: u32, view: u32) {
+    SESSIONS.with(|s| {
+        if let Some(session) = s.borrow_mut().get_mut(&id) {
+            session.import_memos.remove(&view);
+        }
+    });
+}
+
+/// The resolver dropped every view of the session but `keep` (its own
+/// context): `clearCaches` replaces the views, and the reference's memos of
+/// each go with the view object (`releaseKernelViews` in kernel-route.ts).
+/// `keep` 0 keeps none.
+pub fn drop_import_memos_except(id: u32, keep: u32) {
+    SESSIONS.with(|s| {
+        if let Some(session) = s.borrow_mut().get_mut(&id) {
+            session.import_memos.retain(|view, _| *view == keep);
+        }
+    });
+}
+
+/// Open a journal frame on session `id` (import_path.rs `Journal`).
+pub fn memo_mark(id: u32) {
+    with_session(id, |s| s.journal.borrow_mut().frames.push(Vec::new()));
+}
+
+/// Close the innermost frame, its entries kept (they join the frame around it).
+pub fn memo_commit(id: u32) {
+    with_session(id, |s| {
+        let mut j = s.journal.borrow_mut();
+        if let Some(top) = j.frames.pop() {
+            if let Some(parent) = j.frames.last_mut() {
+                parent.extend(top);
+            }
+        }
+    });
+}
+
+/// The `paths` entries of the innermost frame, taken out of their views' memos.
+fn take_frame(s: &mut Session) -> Vec<(u32, String, Option<String>)> {
+    let top = s.journal.borrow_mut().frames.pop().unwrap_or_default();
+    let mut out = Vec::new();
+    for (view, key) in top {
+        if let Some(m) = s.import_memos.get(&view) {
+            if let Some(v) = m.paths.borrow_mut().remove(&key) {
+                out.push((view, key, v));
+            }
+        }
+    }
+    out
+}
+
+/// Close the innermost frame, its entries dropped (a run that deferred), and
+/// the `ViaMemos` of `view` with them (what a run that deferred computed may
+/// rest on a callback that failed).
+pub fn memo_rollback(id: u32, view: u32) {
+    with_session(id, |s| {
+        take_frame(s);
+        if let Some(m) = s.import_memos.get(&view) {
+            m.via.clear();
+        }
+    });
+}
+
+/// Check mode, after the reference's run: its entries are taken out (and
+/// kept aside), so the kernel's run sees the memo as it was before.
+pub fn check_swap(id: u32) {
+    with_session(id, |s| {
+        let taken = take_frame(s);
+        s.journal.borrow_mut().stashed.push(taken);
+    });
+}
+
+/// Check mode, after the kernel's run: the entries kept aside come back
+/// where the kernel made none (`keep_reference`: the kernel deferred or
+/// failed, and the memo must hold what the reference's run left), else they go.
+pub fn check_end(id: u32, keep_reference: bool) {
+    with_session(id, |s| {
+        let stashed = s.journal.borrow_mut().stashed.pop().unwrap_or_default();
+        if !keep_reference {
+            return;
+        }
+        for (view, key, v) in stashed {
+            if let Some(m) = s.import_memos.get(&view) {
+                let fresh = !m.paths.borrow().contains_key(&key);
+                if fresh {
+                    m.paths.borrow_mut().insert(key.clone(), v);
+                    m.journaled(&key);
+                }
+            }
+        }
+    });
+}
+
+/// The entries every view's `ViaMemos` of session `id` holds, and the views (test support).
+pub fn via_memo_size(id: u32) -> (usize, usize) {
+    SESSIONS.with(|s| {
+        s.borrow().get(&id).map_or((0, 0), |v| {
+            let views = v.import_memos.values().filter(|m| m.via.entries() > 0).count();
+            (views, v.import_memos.values().map(|m| m.via.entries()).sum())
+        })
+    })
+}
+
+/// The keys of `resolveViaImport`'s two keyed memos (`exportedSymbolMemos`
+/// and `fileExportIndexes`) per view of session `id`, by view id: test
+/// support, so a test can see that an entry one view made is not another's.
+pub fn via_memo_keys(id: u32) -> Vec<(u32, Vec<String>)> {
+    SESSIONS.with(|s| {
+        s.borrow().get(&id).map_or(Vec::new(), |v| {
+            let mut out: Vec<(u32, Vec<String>)> = v
+                .import_memos
+                .iter()
+                .map(|(view, m)| {
+                    let mut keys: Vec<String> = m.via.exported.borrow().keys().map(|k| format!("exported:{k}")).collect();
+                    keys.extend(m.via.indexes.borrow().keys().map(|k| format!("index:{k}")));
+                    keys.sort();
+                    (*view, keys)
+                })
+                .collect();
+            out.sort_by_key(|x| x.0);
+            out
+        })
+    })
+}
+
+/// What a session's import memos hold: views, keys (`importPathMemos` and
+/// `cppIncludeSearches` entries), and about how many bytes (test support).
+pub fn import_memo_size(id: u32) -> (usize, usize, usize) {
+    SESSIONS.with(|s| {
+        s.borrow().get(&id).map_or((0, 0, 0), |v| {
+            let (mut keys, mut bytes) = (0, 0);
+            for m in v.import_memos.values() {
+                let (k, b) = m.size();
+                keys += k;
+                bytes += b;
+            }
+            (v.import_memos.len(), keys, bytes)
+        })
+    })
+}
+
+/// How many views of a session hold import memos: test support.
+pub fn import_memo_views(id: u32) -> usize {
+    SESSIONS.with(|s| s.borrow().get(&id).map_or(0, |v| v.import_memos.len()))
 }
 
 /// How many answers session `id` keeps (epoch, generation): test support.
@@ -318,7 +477,17 @@ pub struct JsContext<'a> {
     defer: RefCell<Option<String>>,
     /// Host calls made (test support and the parity counts).
     pub calls: Cell<u32>,
+    /// Effects the port returns for the route to perform or compare (`push_effect`).
+    pub effects: RefCell<Vec<(Member, String)>>,
+    /// `process.cwd()`, asked once per run, when first needed.
+    cwd: RefCell<Option<Option<Vec<u16>>>>,
+    /// Host calls made per member (test support: which members a run asked).
+    member_calls: RefCell<HashMap<u32, u32>>,
 }
+
+/// Presence bit: the context's `resolveModuleFile` is `resolveImportPath` on
+/// itself (the route sets it for a resolver's own context).
+pub const MODULE_FILE_SELF_BIT: u32 = 48;
 
 fn units_to_string(u: &[u16]) -> Result<String, String> {
     String::from_utf16(u).map_err(|_| "a string with a lone surrogate".to_string())
@@ -413,7 +582,26 @@ pub fn ref_json(r: &Ref) -> String {
 impl<'a> JsContext<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(env: &Env, host: &'a HostFn<'a>, session: u32, keeps: bool, view: u32, text_view: u32, presence: u64, current: Rc<Ref>) -> JsContext<'a> {
-        JsContext { env: env.raw(), host, session, keeps, view, text_view, presence, current, defer: RefCell::new(None), calls: Cell::new(0) }
+        JsContext {
+            env: env.raw(),
+            host,
+            session,
+            keeps,
+            view,
+            text_view,
+            presence,
+            current,
+            defer: RefCell::new(None),
+            calls: Cell::new(0),
+            effects: RefCell::new(Vec::new()),
+            cwd: RefCell::new(None),
+            member_calls: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// How many times the run called `member` on the host (test support).
+    pub fn called_member(&self, member: Member) -> u32 {
+        self.member_calls.borrow().get(&(member as u32)).copied().unwrap_or(0)
     }
 
     /// Why the run cannot be answered by the kernel, if a call failed.
@@ -434,6 +622,7 @@ impl<'a> JsContext<'a> {
             return None;
         }
         self.calls.set(self.calls.get() + 1);
+        *self.member_calls.borrow_mut().entry(code).or_default() += 1;
         let mut scope = std::ptr::null_mut();
         // SAFETY: `env` is the env of the napi call this context lives in.
         if unsafe { sys::napi_open_handle_scope(self.env, &mut scope) } != sys::Status::napi_ok {
@@ -613,8 +802,19 @@ impl<'a> JsContext<'a> {
 
     /// A member's JSON answer, asked every time: for a caller that keeps what it reads from it.
     fn fetch_json(&self, member: Member, args: [Option<&str>; 3]) -> Option<JsonText> {
+        self.fetch_identified(member, args).map(|(_, j)| j)
+    }
+
+    /// A member's JSON answer and the identity of the object it was written
+    /// from: the module configuration members are written `<id>\u{1}<json>`
+    /// (kernel-route.ts), every other member as JSON alone (identity 0).
+    fn fetch_identified(&self, member: Member, args: [Option<&str>; 3]) -> Option<(u64, JsonText)> {
+        let identified = matches!(member, Member::GetProjectAliases | Member::GetNearestAliases | Member::GetWorkspacePackages);
         match self.call(member as u32, args[0], args[1], args[2]) {
-            Some(HostVal::Units(u)) => units_to_string(&u).map_err(|e| self.fail(e)).ok().map(|s| JsonText(s.into())),
+            Some(HostVal::Units(u)) => units_to_string(&u).map_err(|e| self.fail(e)).ok().map(|s| match s.split_once('\u{1}') {
+                Some((id, json)) if identified && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => (id.parse().unwrap_or(0), JsonText(json.into())),
+                _ => (0, JsonText(s.into())),
+            }),
             Some(HostVal::Null) => None,
             Some(_) => {
                 self.fail(format!("{} answered no JSON", member.name()));
@@ -626,6 +826,42 @@ impl<'a> JsContext<'a> {
 
     fn parsed(&self, text: Option<JsonText>) -> Option<Json> {
         text.and_then(|t| t.parse().map_err(|e| self.fail(e)).ok())
+    }
+
+    /// A module configuration member's answer with its identity, kept for the
+    /// epoch (under a key of its own beside the member's JSON answer).
+    fn identified(&self, member: Member, args: [Option<&str>; 3]) -> Option<(u64, JsonText)> {
+        let key = format!("\u{4}{}", Self::key(&args));
+        if let Some(Answer::Memo(v, _)) = self.cached(member, &key) {
+            if let Some(hit) = v.downcast_ref::<Option<(u64, JsonText)>>() {
+                return hit.clone();
+            }
+        }
+        let got = self.fetch_identified(member, args);
+        let bytes = got.as_ref().map_or(0, |(_, j)| j.0.len());
+        self.keep(member, &key, Answer::Memo(Rc::new(got.clone()), bytes));
+        got
+    }
+
+    /// The value parsed from `text`, once per epoch per identity (`kind`: 0 an
+    /// alias map, 1 workspace packages).
+    fn parse_once<T: 'static>(&self, kind: u8, id: u64, text: &JsonText, parse: impl FnOnce(&Json) -> Result<T, String>) -> Result<Rc<T>, String> {
+        if self.keeps && id != 0 {
+            let hit = with_session(self.session, |s| s.parsed.get(&(kind, id)).cloned());
+            if let Some(v) = hit.and_then(|v| v.downcast::<T>().ok()) {
+                return Ok(v);
+            }
+        }
+        let v = Rc::new(text.parse().and_then(|j| parse(&j))?);
+        if self.keeps && id != 0 {
+            let any: Rc<dyn std::any::Any> = v.clone();
+            with_session(self.session, |s| s.parsed.insert((kind, id), any));
+        }
+        Ok(v)
+    }
+
+    fn helper(&self, index: u32, arg: Option<&str>) -> Option<HostVal> {
+        self.call(HELPER_BASE + index, arg, None, None)
     }
 
     fn text(&self, member: Member, args: [Option<&str>; 3]) -> Option<Text> {
@@ -1035,6 +1271,96 @@ impl Context for JsContext<'_> {
                 None
             }
         }
+    }
+
+    fn project_aliases(&self) -> Option<Option<Result<Rc<super::module_config::AliasMap>, String>>> {
+        if !self.has(Member::GetProjectAliases) {
+            return None;
+        }
+        Some(self.identified(Member::GetProjectAliases, [None, None, None]).map(|(id, t)| self.parse_once(0, id, &t, |j| super::module_config::AliasMap::from_json(id, j))))
+    }
+    fn nearest_aliases(&self, from_file: &str) -> Option<Option<Result<Rc<super::module_config::AliasMap>, String>>> {
+        if !self.has(Member::GetNearestAliases) {
+            return None;
+        }
+        Some(self.identified(Member::GetNearestAliases, [Some(from_file), None, None]).map(|(id, t)| self.parse_once(0, id, &t, |j| super::module_config::AliasMap::from_json(id, j))))
+    }
+    fn workspace_packages(&self) -> Option<Option<Result<Rc<super::module_config::WorkspacePackages>, String>>> {
+        if !self.has(Member::GetWorkspacePackages) {
+            return None;
+        }
+        Some(self.identified(Member::GetWorkspacePackages, [None, None, None]).map(|(id, t)| self.parse_once(1, id, &t, |j| super::module_config::WorkspacePackages::from_json(id, j))))
+    }
+    fn process_cwd(&self) -> Option<Vec<u16>> {
+        if let Some(c) = self.cwd.borrow().as_ref() {
+            return c.clone();
+        }
+        let c = match self.helper(1, None) {
+            Some(HostVal::Units(u)) => Some(u),
+            Some(_) => {
+                self.fail("processCwd answered no string".into());
+                None
+            }
+            None => None,
+        };
+        *self.cwd.borrow_mut() = Some(c.clone());
+        c
+    }
+    fn drive_cwd(&self, device: &[u16]) -> Option<Option<Vec<u16>>> {
+        let device = String::from_utf16(device).ok()?;
+        match self.helper(2, Some(&device)) {
+            Some(HostVal::Units(u)) => Some(Some(u)),
+            Some(HostVal::Undefined) | Some(HostVal::Null) => Some(None),
+            Some(_) => {
+                self.fail("driveCwd answered no string".into());
+                None
+            }
+            None => None,
+        }
+    }
+    fn import_memos(&self) -> Option<Rc<super::import_path::ImportMemos>> {
+        if !self.keeps {
+            return None;
+        }
+        let view = self.view;
+        Some(with_session(self.session, |s| {
+            let journal = s.journal.clone();
+            s.import_memos
+                .entry(view)
+                .or_insert_with(|| {
+                    let m = super::import_path::ImportMemos::default();
+                    *m.journal.borrow_mut() = Some((view, journal));
+                    Rc::new(m)
+                })
+                .clone()
+        }))
+    }
+    fn helper(&self, h: Helper, arg: &str) -> Option<Option<Json>> {
+        match self.call(HELPER_BASE + h as u32, Some(arg), None, None) {
+            None => None,
+            Some(HostVal::Undefined) => Some(None),
+            Some(HostVal::Null) => Some(Some(Json::Null)),
+            Some(HostVal::Units(u)) => match units_to_string(&u).and_then(|s| json::parse(&s)) {
+                Ok(j) => Some(Some(j)),
+                Err(e) => {
+                    self.fail(format!("{} answered no JSON: {e}", h.name()));
+                    None
+                }
+            },
+            Some(_) => {
+                self.fail(format!("{} answered an unexpected value", h.name()));
+                None
+            }
+        }
+    }
+    fn failed(&self) -> bool {
+        self.defer.borrow().is_some()
+    }
+    fn push_effect(&self, member: Member, arg: &str) {
+        self.effects.borrow_mut().push((member, arg.to_string()));
+    }
+    fn module_file_is_self(&self) -> bool {
+        self.presence & (1u64 << MODULE_FILE_SELF_BIT) != 0
     }
 
     // A port's per-file value is kept beside `readFile`'s answer: under the

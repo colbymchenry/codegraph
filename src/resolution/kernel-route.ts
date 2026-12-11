@@ -241,14 +241,29 @@ function textViewOf(kernel: KernelModule, context: object): number {
 
 /** Which members a context has: bit i for `RESOLVE_MEMBERS[i]`. Kept for a resolver's contexts, read afresh for others. */
 const presences = new WeakMap<object, number>();
+/**
+ * Contexts whose `resolveModuleFile` member is `resolveImportPath` on the
+ * context itself (a resolver's own context, `markKernelModuleFileSelf`): a
+ * ported caller may run the port in its place (bit 48 of the presence,
+ * `MODULE_FILE_SELF_BIT` in js_context.rs).
+ */
+const moduleFileSelf = new WeakSet<object>();
+const MODULE_FILE_SELF = 2 ** 48;
 function presenceOf(context: object, keep: boolean): number {
   const hit = keep ? presences.get(context) : undefined;
   if (hit !== undefined) return hit;
   let bits = 0;
   const c = context as Record<string, unknown>;
   for (let i = 0; i < RESOLVE_MEMBERS.length; i++) if (typeof c[RESOLVE_MEMBERS[i]!] === 'function') bits += 2 ** i;
+  if (moduleFileSelf.has(context)) bits += MODULE_FILE_SELF;
   if (keep) presences.set(context, bits);
   return bits;
+}
+
+/** Say that `context.resolveModuleFile(s, f, l)` is `resolveImportPath(s, f, l, context)` (the resolver's own context). */
+export function markKernelModuleFileSelf(context: ResolutionContext): void {
+  moduleFileSelf.add(context);
+  presences.delete(context);
 }
 
 // ---------------------------------------------------------------------------
@@ -421,6 +436,48 @@ export function registerHostHelper(name: string, helper: HostHelper): void {
   hostHelpers.set(name, helper);
 }
 
+// What Node's `path` reads of the process (jspath.rs), asked only by a call that needs it.
+registerHostHelper('processCwd', () => process.cwd());
+registerHostHelper('driveCwd', (device) => process.env[`=${device}`]);
+
+/** Host helper calls made on this thread, by helper (the interim price of a port that calls unported functions). */
+const helperCounts = new Map<string, number>();
+
+/** The host helper calls of this thread since the last reset, by name. */
+export function kernelHelperCounts(): Record<string, number> {
+  return Object.fromEntries(helperCounts);
+}
+
+/**
+ * The node a host helper's argument names (`{"$node":[handle,index],"id":…}`,
+ * via_import.rs `node_arg`): the very object the route encoded, so a helper
+ * reads the node the reference would hand it. A handle whose array is gone,
+ * or an id that is not the node's, throws (the run defers).
+ */
+export function nodeOfHelperArg(v: unknown): Node {
+  const o = v as { $node?: [number, number]; id?: string } | null;
+  if (!o || !Array.isArray(o.$node)) throw new Error('a helper argument that names no node');
+  const node = handles.get(o.$node[0])?.deref()?.[o.$node[1]];
+  if (node && node.id === o.id) return node;
+  // The array the node was read from is gone (a list the context made for one
+  // call, `getExportedNodesInFile`'s filter or `getNodesInFileNamed`'s copy,
+  // which the kernel keeps decoded for the epoch). The reference's own call
+  // hands on an element of such a fresh list too, so no helper can rest on
+  // the object's identity across calls: the context's row for the id is the
+  // same node.
+  const byId = typeof o.id === 'string' ? frame?.context.getNodeById?.(o.id) : undefined;
+  if (!byId) throw new Error('a node the route no longer holds');
+  helperCounts.set('(node read again by id)', (helperCounts.get('(node read again by id)') ?? 0) + 1);
+  return byId;
+}
+
+/** A helper's ResolvedRef for the run's reference, without `original` (null as null). */
+export function helperResolved(r: ResolvedRef | null, ref: UnresolvedRef): string | null {
+  if (r === null) return null;
+  if (r.original !== ref) throw new Error('a helper answered for another reference');
+  return resolvedJson(r);
+}
+
 interface Frame {
   context: ResolutionContext;
   ref: UnresolvedRef;
@@ -434,6 +491,31 @@ const ITER_CHUNK = 256;
 const counted = (list: readonly string[], sep: string): string => `${list.length}:${list.join(sep)}`;
 const mapsAsPairs = (_key: string, value: unknown): unknown =>
   value instanceof Map ? { $map: [...value] } : value instanceof Set ? { $set: [...value] } : value;
+
+/**
+ * The module configuration (`getProjectAliases`, `getNearestAliases`,
+ * `getWorkspacePackages`) as `<identity>\u0001<json>`: the reference compares
+ * two alias maps by identity (`nearest !== rootMap`), so the port is told which
+ * object each is. The identity is the kernel's id of the object, and its JSON
+ * is written once per object (the loader never changes one it handed out).
+ */
+const configIds = new WeakMap<object, number>();
+const configJson = new WeakMap<object, string>();
+function identifiedJson(v: unknown): string | null | undefined {
+  if (v === null) return null;
+  if (typeof v !== 'object') return JSON.stringify(v, mapsAsPairs);
+  let id = configIds.get(v);
+  if (id === undefined) {
+    id = getKernel()!.resolveNewId!();
+    configIds.set(v, id);
+  }
+  let json = configJson.get(v);
+  if (json === undefined) {
+    json = JSON.stringify(v, mapsAsPairs);
+    configJson.set(v, json);
+  }
+  return `${id}\u0001${json}`;
+}
 
 function stringOrNull(v: unknown): string | null {
   if (v === null || typeof v === 'string') return v;
@@ -503,11 +585,11 @@ function host(code: number, a: string | null, b: string | null, c: string | null
     case 29: return stringOrNull(m('resolveModuleFile', a, b, c));
     case 30: return m('isDeclaredPackage', a, b);
     case 31: return m('isIndexedFile', a);
-    case 32: { const v = m('getProjectAliases'); return v === null ? null : JSON.stringify(v, mapsAsPairs); }
-    case 33: { const v = m('getNearestAliases', a); return v === null ? null : JSON.stringify(v, mapsAsPairs); }
+    case 32: return identifiedJson(m('getProjectAliases'));
+    case 33: return identifiedJson(m('getNearestAliases', a));
     case 34: return stringOrNull(m('getPhpWebRoot', a));
     case 35: return stringOrNull(m('getGoPackageDir', a, b ?? undefined));
-    case 36: { const v = m('getWorkspacePackages'); return v === null ? null : JSON.stringify(v, mapsAsPairs); }
+    case 36: return identifiedJson(m('getWorkspacePackages'));
     case 37: return JSON.stringify(m('getReExports', a, b));
     case 38: return counted(m('listDirectories', a) as string[], '\0');
     case 39: return counted(m('getCppIncludeDirs') as string[], '\0');
@@ -538,6 +620,7 @@ function host(code: number, a: string | null, b: string | null, c: string | null
       const name = kernelResolveHelperNames()[code - RESOLVE_HELPER_BASE];
       const helper = name === undefined ? undefined : hostHelpers.get(name);
       if (!helper) throw new Error(`no host function ${code}`);
+      helperCounts.set(name!, (helperCounts.get(name!) ?? 0) + 1);
       return helper(a, f.ref, f.context);
     }
   }
@@ -578,8 +661,13 @@ function begin(kernel: KernelModule, session: KernelSession, ref: UnresolvedRef)
 
 const NO_WRITES: [string, unknown][] = [];
 
+/** An effect a port returned for the route to perform or compare: a member's index in `RESOLVE_MEMBERS` and its argument. */
+type Effect = [number, string];
+const NO_EFFECTS: Effect[] = [];
+const NOTE_MODULE_CONFIG_FILE = RESOLVE_MEMBERS.indexOf('noteModuleConfigFile');
+
 type KernelAnswer =
-  | { kind: 'answer'; value: unknown; writes: [string, unknown][] }
+  | { kind: 'answer'; value: unknown; writes: [string, unknown][]; effects?: Effect[] }
   | { kind: 'defer'; reason: string }
   | { kind: 'failed'; error: unknown };
 
@@ -638,7 +726,7 @@ const PLAIN: readonly unknown[] = [undefined, null, false, true];
 
 export function decodeOutcome(buf: Buffer, ref: UnresolvedRef): KernelAnswer {
   // `undefined`, `null`, `false`, `true` with no write: the common record, five bytes.
-  if (buf.length === 5 && buf[0]! < 4 && buf.readUInt32LE(1) === 0) return { kind: 'answer', value: PLAIN[buf[0]!], writes: NO_WRITES };
+  if (buf.length === 5 && buf[0]! < 4 && buf.readUInt32LE(1) === 0) return { kind: 'answer', value: PLAIN[buf[0]!], writes: NO_WRITES, effects: NO_EFFECTS };
   let at = 0;
   const u8 = (): number => buf[at++]!;
   const u32 = (): number => {
@@ -703,7 +791,48 @@ export function decodeOutcome(buf: Buffer, ref: UnresolvedRef): KernelAnswer {
   const writes: [string, unknown][] = [];
   const n = u32();
   for (let i = 0; i < n; i++) writes.push([str()!, JSON.parse(str()!)]);
-  return { kind: 'answer', value, writes };
+  // The effects, after the writes, when the port returned any (lib.rs resolve_run).
+  const effects: Effect[] = [];
+  if (at < buf.length) {
+    const e = u32();
+    for (let i = 0; i < e; i++) {
+      const member = u8();
+      effects.push([member, str()!]);
+    }
+  }
+  return { kind: 'answer', value, writes, effects };
+}
+
+/** Perform a port's effects on the context (the route is on). */
+function performEffects(context: ResolutionContext | undefined, effects: readonly Effect[] | undefined): void {
+  if (!context || !effects) return;
+  for (const [member, arg] of effects) {
+    if (member === NOTE_MODULE_CONFIG_FILE) context.noteModuleConfigFile?.(arg);
+    else throw new Error(`an effect of member ${member} the route does not perform`);
+  }
+}
+
+/**
+ * Run `fn` with `context.noteModuleConfigFile` recording what it is called
+ * with (and still calling it): the reference's effects, which check mode
+ * compares with the port's. Null when the member cannot be replaced.
+ */
+function recordingEffects<T>(context: ResolutionContext | undefined, into: string[], fn: () => T): T {
+  const c = context as unknown as Record<string, unknown> | undefined;
+  const original = c?.noteModuleConfigFile;
+  if (!c || typeof original !== 'function') return fn();
+  const own = Object.prototype.hasOwnProperty.call(c, 'noteModuleConfigFile');
+  c.noteModuleConfigFile = (path: string): unknown => {
+    into.push(path);
+    return (original as (p: string) => unknown).call(c, path);
+  };
+  if (c.noteModuleConfigFile === original) throw new Error('a context whose noteModuleConfigFile cannot be recorded');
+  try {
+    return fn();
+  } finally {
+    if (own) c.noteModuleConfigFile = original;
+    else delete c.noteModuleConfigFile;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -752,6 +881,8 @@ export function kernelRouteCounts(): Record<string, RouteCounts> {
 
 export function resetKernelRouteCounts(): void {
   for (const c of counts.values()) Object.assign(c, zero());
+  helperCounts.clear();
+  deferrals.clear();
 }
 
 /**
@@ -765,7 +896,7 @@ export function flushKernelRouteCounts(): void {
   const now = kernelRouteCounts();
   if (!file || Object.keys(now).length === 0) return;
   try {
-    fs.appendFileSync(file, JSON.stringify({ pid: process.pid, thread: threadId, main: isMainThread, counts: now }) + '\n');
+    fs.appendFileSync(file, JSON.stringify({ pid: process.pid, thread: threadId, main: isMainThread, counts: now, helpers: kernelHelperCounts(), defers: kernelDeferralReasons() }) + '\n');
   } catch {
     // A count that cannot be written is not a reason to fail an index.
   }
@@ -930,6 +1061,7 @@ function route<R>(
     if (got.kind === 'answer') {
       c.answered++;
       for (const [field, value] of got.writes) (ref as unknown as RefState)[field] = value;
+      performEffects(context, got.effects);
       return tally(c, got.value as R);
     }
     if (got.kind === 'failed') {
@@ -940,9 +1072,23 @@ function route<R>(
       }
     } else {
       c.deferred++;
+      noteDeferral(name, got.reason);
     }
     return tally(c, call(ref, context));
   };
+}
+
+/** Why calls deferred on this thread, by function and reason (the stats line's `defers`). */
+const deferrals = new Map<string, Map<string, number>>();
+function noteDeferral(name: string, reason: string): void {
+  let m = deferrals.get(name);
+  if (!m) deferrals.set(name, (m = new Map()));
+  if (m.size < 64 || m.has(reason)) m.set(reason, (m.get(reason) ?? 0) + 1);
+}
+
+/** The reasons calls deferred on this thread since the last reset, by function. */
+export function kernelDeferralReasons(): Record<string, Record<string, number>> {
+  return Object.fromEntries([...deferrals].map(([k, v]) => [k, Object.fromEntries(v)]));
 }
 
 /**
@@ -964,17 +1110,49 @@ function checked<R>(
   reference: (ref: UnresolvedRef, context: ResolutionContext | undefined) => R,
 ): R {
   const before = snapshot(ref);
-  const want = reference(ref, context);
+  const noted: string[] = [];
+  // The import memos the reference's run fills through the routed string form
+  // (`resolveImportPath` in check mode runs the kernel too) are the kernel's:
+  // a journal frame takes the reference's entries out before the kernel runs,
+  // so the kernel's run meets the memo as the reference's run met it and
+  // notes what it reads (a hit notes nothing), and puts them back if the
+  // kernel defers. While the kernel runs, routed calls made through its
+  // callbacks answer as when the route is on: each was checked in the
+  // reference's run, and checking it again would compare a memo already filled.
+  const session = context ? sessionOfContext.get(context) : undefined;
+  const journal = !!session && session.keeps && !session.ended && typeof kernel.resolveCheckBegin === 'function';
+  if (journal && session!.id === 0) session!.id = newId(kernel);
+  if (journal) kernel.resolveCheckBegin!(session!.id);
+  let want: R;
+  try {
+    want = recordingEffects(context, noted, () => reference(ref, context));
+  } catch (error) {
+    // The reference's entries stay (the frame closes as if the kernel deferred).
+    if (journal) {
+      kernel.resolveCheckSwap!(session!.id);
+      kernel.resolveCheckEnd!(session!.id, true);
+    }
+    throw error;
+  }
+  if (journal) kernel.resolveCheckSwap!(session!.id);
   const after = snapshot(ref);
   restore(ref, before);
-  let got: KernelAnswer;
+  let got: KernelAnswer = { kind: 'failed', error: new Error('the kernel did not run') };
+  // What the kernel's run noted through the host (a member answered by the
+  // reference's code), beside the effects its record returns.
+  const notedByHost: string[] = [];
+  const savedMode = scopedMode;
+  scopedMode = 'on';
   try {
-    got = runKernel(kernel, id, ref, context);
+    got = recordingEffects(context, notedByHost, () => runKernel(kernel, id, ref, context));
   } finally {
+    scopedMode = savedMode;
     restore(ref, after);
+    if (journal) kernel.resolveCheckEnd!(session!.id, got.kind !== 'answer');
   }
   if (got.kind === 'defer') {
     c.deferred++;
+    noteDeferral(name, got.reason);
     return want;
   }
   if (got.kind === 'failed') {
@@ -987,10 +1165,254 @@ function checked<R>(
     for (const [field, value] of got.writes) written[field] = value;
     if (!sameState(written, after)) why = `the reference written ${show(after)}, the kernel's ${show(written)}`;
   }
+  if (why === null) {
+    // `noteModuleConfigFile` adds to a set: the files noted, whichever engine's code noted them.
+    const kernelNoted = [...notedByHost, ...(got.effects ?? []).filter(([m]) => m === NOTE_MODULE_CONFIG_FILE).map(([, a]) => a)];
+    const a = [...new Set(noted)].sort();
+    const b = [...new Set(kernelNoted)].sort();
+    if (a.join('\0') !== b.join('\0')) why = `the reference noted ${show(a)}, the kernel ${show(b)}`;
+  }
   if (why !== null) {
     c.differences++;
     throw new KernelResolveDifference(name, ref, why);
   }
   c.answered++;
   return want;
+}
+
+// ---------------------------------------------------------------------------
+// The string form: a function of up to three strings and a context
+// ---------------------------------------------------------------------------
+
+/** A string-form function's answer from the kernel (`encode_strings`, resolve/mod.rs). */
+type StringAnswer =
+  | { kind: 'answer'; value: string | null; effects: Effect[] }
+  | { kind: 'defer'; reason: string }
+  | { kind: 'failed'; error: unknown };
+
+function decodeStrings(buf: Buffer): StringAnswer {
+  let at = 0;
+  const u32 = (): number => {
+    const v = buf.readUInt32LE(at);
+    at += 4;
+    return v;
+  };
+  const str = (): string => {
+    const n = u32();
+    const s = buf.toString('utf8', at, at + n);
+    at += n;
+    return s;
+  };
+  const tag = buf[at++]!;
+  const text = str();
+  if (tag === 5) return { kind: 'defer', reason: text };
+  if (tag !== 0 && tag !== 1) return { kind: 'failed', error: new Error(`a string record of tag ${tag}`) };
+  const effects: Effect[] = [];
+  const n = u32();
+  for (let i = 0; i < n; i++) {
+    const member = buf[at++]!;
+    effects.push([member, str()]);
+  }
+  return { kind: 'answer', value: tag === 1 ? text : null, effects };
+}
+
+/** The reference a string-form run's host helpers see (they read none of it). */
+const STRING_RUN_REFERENCE: UnresolvedRef = { ...PROBE_REFERENCE };
+
+/** `tally` for a string answer: a string is a result. */
+function tallyString(c: RouteCounts, value: string | null): string | null {
+  if (value === null) c.nulls++;
+  else c.results++;
+  return value;
+}
+
+function runKernelStrings(kernel: KernelModule, id: number, session: KernelSession, a: string, b: string, c: string, context: ResolutionContext): StringAnswer {
+  if (session.id === 0) session.id = newId(kernel);
+  const saved = frame;
+  const here: Frame = { context, ref: STRING_RUN_REFERENCE, iterators: null };
+  frame = here;
+  let buf: Buffer;
+  try {
+    buf = kernel.resolveRunStrings!(session.id, true, viewOf(kernel, context), textViewOf(kernel, context), session.epoch, session.generation,
+      presenceOf(context, true), id, a, b, c, host);
+  } catch (error) {
+    return { kind: 'failed', error };
+  } finally {
+    frame = saved;
+    if (here.iterators) for (const it of here.iterators.values()) it.return?.();
+  }
+  return decodeStrings(buf);
+}
+
+/**
+ * `reference`, a function of up to three strings and a context that answers a
+ * string or null, answered by the kernel's port where the binary has one
+ * (`resolveRunStrings`). Unlike `routed`, the gate says which calls the port
+ * answers at all: a call it keeps back is answered by the reference (counted
+ * `gated`), not refused. A call also stays with the reference when its context
+ * has no session that keeps (the port's memos are the session's: a context no
+ * resolver made would see its memo answered by callbacks alone), and defers
+ * when a string cannot cross exactly (a lone surrogate).
+ *
+ * Check mode runs both engines on every call and compares the answer and the
+ * effects (each engine's `noteModuleConfigFile` calls, in order), then runs
+ * both again with the same arguments: the memo's effect (the same answer and
+ * no effect) is compared too. The reference's answer is returned.
+ */
+export function routedStrings(
+  name: string,
+  gate: (a: string, b: string, c: string) => boolean,
+  reference: (a: string, b: string, c: string, context: ResolutionContext) => string | null,
+): (a: string, b: string, c: string, context: ResolutionContext) => string | null {
+  const counts = countsOf(name);
+  return (a: string, b: string, c: string, context: ResolutionContext): string | null => {
+    counts.calls++;
+    const mode = scopedMode ?? resolveRouteMode();
+    const id = mode === 'off' ? undefined : kernelResolveIdAfterSwitches(name);
+    const kernel = id === undefined ? null : getKernel();
+    if (id === undefined || kernel === null || typeof kernel.resolveRunStrings !== 'function') {
+      counts.reference++;
+      return reference(a, b, c, context);
+    }
+    const session = sessionOfContext.get(context);
+    if (!gate(a, b, c) || !session || !session.keeps || session.ended) {
+      counts.gated++;
+      return reference(a, b, c, context);
+    }
+    if (!fitString(a) || !fitString(b) || !fitString(c)) {
+      counts.deferred++;
+      return tallyString(counts, reference(a, b, c, context));
+    }
+    if (mode === 'check') return tallyString(counts, checkedStrings(name, counts, kernel, id, session, a, b, c, context, reference));
+    const got = runKernelStrings(kernel, id, session, a, b, c, context);
+    if (got.kind === 'answer') {
+      counts.answered++;
+      performEffects(context, got.effects);
+      return tallyString(counts, got.value);
+    }
+    if (got.kind === 'failed') {
+      counts.failed++;
+      if (!warned.has(name)) {
+        warned.add(name);
+        logWarn(`native kernel failed in ${name}; the TypeScript reference answers instead`, { error: String(got.error) });
+      }
+    } else {
+      counts.deferred++;
+    }
+    return tallyString(counts, reference(a, b, c, context));
+  };
+}
+
+function checkedStrings(
+  name: string,
+  counts: RouteCounts,
+  kernel: KernelModule,
+  id: number,
+  session: KernelSession,
+  a: string,
+  b: string,
+  c: string,
+  context: ResolutionContext,
+  reference: (a: string, b: string, c: string, context: ResolutionContext) => string | null,
+): string | null {
+  const call = describeCall(a, b, c);
+  const noted: string[] = [];
+  const want = recordingEffects(context, noted, () => reference(a, b, c, context));
+  const got = runKernelStrings(kernel, id, session, a, b, c, context);
+  if (got.kind === 'defer') {
+    counts.deferred++;
+    return want;
+  }
+  if (got.kind === 'failed') {
+    counts.failed++;
+    throw new KernelResolveDifference(name, call, `the kernel failed: ${String(got.error)}`);
+  }
+  const effects = (e: Effect[]): string[] => e.map(([m, arg]) => (m === NOTE_MODULE_CONFIG_FILE ? arg : `<member ${m}> ${arg}`));
+  let why: string | null = null;
+  if (want !== got.value) why = `reference ${show(want)}, kernel ${show(got.value)}`;
+  else if (noted.join('\0') !== effects(got.effects).join('\0')) why = `the reference noted ${show(noted)}, the kernel ${show(effects(got.effects))}`;
+  if (why === null) {
+    // The memo's effect: asked again, both answer the same and note nothing.
+    const notedAgain: string[] = [];
+    const wantAgain = recordingEffects(context, notedAgain, () => reference(a, b, c, context));
+    const again = runKernelStrings(kernel, id, session, a, b, c, context);
+    if (again.kind !== 'answer') why = `the kernel's second call: ${again.kind === 'defer' ? `deferred (${again.reason})` : String(again.error)}`;
+    else if (again.value !== wantAgain) why = `second call: reference ${show(wantAgain)}, kernel ${show(again.value)}`;
+    else if (notedAgain.join('\0') !== effects(again.effects).join('\0')) {
+      why = `second call: the reference noted ${show(notedAgain)}, the kernel ${show(effects(again.effects))}`;
+    }
+  }
+  if (why !== null) {
+    counts.differences++;
+    throw new KernelResolveDifference(name, call, why);
+  }
+  counts.answered++;
+  return want;
+}
+
+/** A string-form call, shaped as a reference for `KernelResolveDifference`. */
+function describeCall(a: string, b: string, c: string): UnresolvedRef {
+  return { fromNodeId: '', referenceName: a, referenceKind: 'imports', line: 0, column: 0, filePath: b, language: c as UnresolvedRef['language'] };
+}
+
+/**
+ * The reference dropped the import resolver's memos of `context`
+ * (`clearImportResolverMemos`): the kernel's go too, so that the port's memos
+ * live exactly as long as the reference's (not for the session's epoch).
+ */
+export function dropKernelImportMemos(context: ResolutionContext): void {
+  const session = sessionOfContext.get(context);
+  const view = viewIds.get(context);
+  if (!session || session.id === 0 || view === undefined) return;
+  try {
+    getKernel()?.resolveDropImportMemos?.(session.id, view);
+  } catch {
+    // Nothing kept to drop.
+  }
+}
+
+/**
+ * The resolver drops every view it made of `base` (its own context):
+ * `clearCaches` replaces the mockless view and the class-expression-free
+ * views, and the reference's memos of each go with the view object. The
+ * kernel's import memos of every view of the session but `base` go now, so
+ * that they live exactly as long as the reference's. (`base`'s own memos go
+ * with `clearImportResolverMemos(base)`, as before.)
+ */
+export function releaseKernelViews(base: ResolutionContext): void {
+  const session = sessionOfContext.get(base);
+  if (!session || session.id === 0) return;
+  try {
+    getKernel()?.resolveDropImportMemosExcept?.(session.id, viewIds.get(base) ?? 0);
+  } catch {
+    // Nothing kept to drop.
+  }
+}
+
+/**
+ * Test support: what a ported Rust caller reaches for
+ * `context.resolveModuleFile(s, f, l)` (`import_path::resolve_module_file`):
+ * the port itself for a context that keeps and whose member is
+ * `resolveImportPath` on itself, the member otherwise.
+ */
+export function probeModuleFileFromKernel(context: ResolutionContext, s: string, f: string, l: string): { answer: string | null | 'absent'; hostCalls: number; calledMember: number; effects: [string, string][] } {
+  const kernel = getKernel();
+  if (!kernel?.debugResolveModuleFileViaPort) throw new Error('no kernel with debugResolveModuleFileViaPort');
+  const session = sessionOfContext.get(context);
+  const keeps = !!session && session.keeps && !session.ended;
+  const s0 = keeps ? session! : ANONYMOUS;
+  if (s0.id === 0) s0.id = newId(kernel);
+  const saved = frame;
+  frame = { context, ref: STRING_RUN_REFERENCE, iterators: null };
+  try {
+    return JSON.parse(kernel.debugResolveModuleFileViaPort(s0.id, keeps, viewOf(kernel, context), keeps ? textViewOf(kernel, context) : 0, s0.epoch,
+      s0.generation, presenceOf(context, keeps), s, f, l, host)) as never;
+  } finally {
+    frame = saved;
+  }
+}
+
+/** Test support: the session a context reads for (its id, 0 before its first run). */
+export function kernelSessionIdOf(context: ResolutionContext): number {
+  return sessionOfContext.get(context)?.id ?? 0;
 }

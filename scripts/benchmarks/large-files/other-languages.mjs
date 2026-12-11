@@ -441,6 +441,33 @@ Object.assign(CASES, {
   // short name used again and again, a method of `this`, a name nothing in the file declares;
   // and one event emitted and listened to from every function, which is every pair of them.
   'js/events-minified': () => ({ files: { 'package.json': '{"name":"big"}\n', 'static/lib/bundle.min.js': fill((i) => `function f${i}(t,e){var n=this;t.on("click",function(t){return e(t)});t.on("move",u);t.on("up",this._end,this);t.on("log",console.log);t.on("change",u);n.emit("change",e)}`, 'function u(t){return t}', '\n') }, main: 'static/lib/bundle.min.js' }),
+  // A compiled bundle's namespaces (a Flutter web build): several object literals declared in
+  // one `var`, a member a line, each member calling a member of another through its holder
+  // (`A.m(…)`). Each call read its holder's whole text again: a 2.7 MB build took a minute
+  // and a half. And the same holder minified to one line.
+  'js/object-members': () => {
+    const n = count(50);
+    const per = Math.ceil(n / 4);
+    const member = (i) => { const j = (i * 13 + 1) % n; return `m${i}:function m${i}(a){return ${'JABC'[Math.floor(j / per)]}.m${j}(a)},\n`; };
+    const holders = [...'JABC'].map((h, k) => `${h}={${Array.from({ length: Math.max(0, Math.min(per, n - k * per)) }, (_, x) => member(k * per + x)).join('')}z:0}`);
+    return { files: { 'package.json': '{"name":"big"}\n', 'web/main.dart.js': `(function dartProgram(){var ${holders.join(',')}\nA.m${per}(0)})()\n` }, main: 'web/main.dart.js' };
+  },
+  'js/object-members-minified': () => {
+    const n = count(80);
+    return one('static/bundle.min.js', `var A={${Array.from({ length: n }, (_, i) => `m${i}:function(t){return t+${i}},`).join('')}z:0};${Array.from({ length: n }, (_, i) => `function f${i}(){return A.m${(i * 7) % n}(${i})}`).join('')}\n`);
+  },
+  // The same namespaces, sixteen of them, each member calling a member of ANOTHER holder chosen
+  // out of order: no two calls in a row go through the same holder. Holders kept by a count (the
+  // last eight read) were each read again for nearly every call: 57 s at 1.1 MB, 270 s at 3.5 MB.
+  'js/object-members-scattered': () => {
+    const n = count(50);
+    const holders = 16;
+    const per = Math.ceil(n / holders);
+    const name = (k) => `H${k}`;
+    const member = (i) => { const j = (i * 7919 + 1) % n; return `m${i}:function m${i}(a){return ${name(Math.floor(j / per))}.m${j}(a)},\n`; };
+    const parts = Array.from({ length: holders }, (_, k) => `${name(k)}={${Array.from({ length: Math.max(0, Math.min(per, n - k * per)) }, (_, x) => member(k * per + x)).join('')}z:0}`);
+    return { files: { 'package.json': '{"name":"big"}\n', 'web/main.dart.js': `(function dartProgram(){var ${parts.join(',')}\n${name(1)}.m${per}(0)})()\n` }, main: 'web/main.dart.js' };
+  },
   'c/fnptr-table': () => {
     const n = count(75);
     return one('src/big.c', `struct op { const char *name; int (*run)(int); };\n\n${Array.from({ length: n }, (_, i) => `static int op${i}(int x) { return x + ${i}; }\n`).join('')}\nstatic const struct op OPS[] = {\n${Array.from({ length: n }, (_, i) => `  {"op${i}", op${i}},\n`).join('')}};\n\nint dispatch(int i, int x) {\n  return OPS[i].run(x);\n}\n`);
