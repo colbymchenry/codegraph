@@ -39246,7 +39246,7 @@ type Arity = { min: number; max: number } | null;
 /** Per context: node id → its same-owner overloads with their arities (null: none). */
 const OVERLOAD_SETS = new WeakMap<ResolutionContext, Map<string, { name: string; own: Arity; siblings: Array<{ id: string; arity: Arity }> } | null>>();
 
-export function retargetSelfOverload(result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef {
+export function retargetSelfOverload(result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   if (ref.referenceKind !== 'calls' || !OVERLOADING_LANGUAGES.has(ref.language)) return result;
   // C++ overload sets (templates, SFINAE tags, a `data()` on any container) are
   // only trusted for a method's call to itself.
@@ -39263,6 +39263,9 @@ export function retargetSelfOverload(result: ResolvedRef, ref: UnresolvedRef, co
   if (ref.language === 'swift') {
     const byClosure = swiftOverloadForClosure(result.targetNodeId, set, ref, context);
     if (byClosure) return byClosure === result.targetNodeId ? result : { ...result, targetNodeId: byClosure };
+  }
+  if (ref.language === 'kotlin') {
+    return overloadByCount(result, set.own, set.siblings, kotlinArgumentCount(ref.filePath, ref.line, Math.max(0, ref.column), set.name, context));
   }
   const args = cppParenListAfter(ref.filePath, ref.line, Math.max(0, ref.column), set.name, context);
   if (args === null) return result;
@@ -39293,10 +39296,53 @@ export function retargetSelfOverload(result: ResolvedRef, ref: UnresolvedRef, co
     const fit = set.siblings.filter((sib) => fitsLabels(sib.id) === true);
     return fit.length === 1 ? { ...result, targetNodeId: fit[0]!.id } : result;
   }
-  const argc = args.trim() === '' ? 0 : splitCppTopLevel(args).length;
-  if (argc >= set.own.min && argc <= set.own.max) return result;
-  const fits = set.siblings.filter((s) => s.arity !== null && argc >= s.arity.min && argc <= s.arity.max);
-  return fits.length === 1 ? { ...result, targetNodeId: fits[0]!.id } : result;
+  return overloadByCount(result, set.own, set.siblings, args.trim() === '' ? 0 : splitCppTopLevel(args).length);
+}
+
+/**
+ * The overload an argument count leaves: the one found when the count fits it,
+ * else the one sibling it fits. Several fit when overloads differ only in
+ * parameter types, like C#'s `Read(value, null)` inside `Read(string value)`
+ * among `Read(string, string)` and `Read(string, int)`; types aren't compared
+ * here, so the call links none of them rather than a guess or the one found,
+ * which can't take it. Java's types are weighed before this.
+ */
+function overloadByCount(result: ResolvedRef, own: { min: number; max: number }, siblings: Array<{ id: string; arity: Arity }>, argc: number | null): ResolvedRef | null {
+  if (argc === null || (argc >= own.min && argc <= own.max)) return result;
+  const fits = siblings.filter((s) => s.arity !== null && argc >= s.arity.min && argc <= s.arity.max);
+  if (fits.length === 0) return result;
+  return fits.length === 1 ? { ...result, targetNodeId: fits[0]!.id } : null;
+}
+
+/**
+ * How many arguments a Kotlin call of `name` at `column` passes, a trailing
+ * lambda among them: `r.route("/x") { … }` passes two, `r.route { … }` one.
+ * Null when the name there is followed by neither, so no later line's
+ * parentheses are read as its arguments.
+ */
+function kotlinArgumentCount(file: string, line: number, column: number, name: string, context: ResolutionContext): number | null {
+  const lines = context.getFileLines?.(file) ?? context.readFile(file)?.split(/\r?\n/) ?? [];
+  const text = lines.slice(line - 1, line + 11).join('\n');
+  let at = text.indexOf(name, column);
+  while (at >= 0 && ((at > column && isWordCode(text.charCodeAt(at - 1))) || isWordCode(text.charCodeAt(at + name.length)))) {
+    at = text.indexOf(name, at + 1);
+  }
+  if (at < 0) return null;
+  const after = /[ \t]*(?:<[^<>()]*>)?[ \t]*([({])/y;
+  after.lastIndex = at + name.length;
+  const open = after.exec(text);
+  if (!open) return null;
+  if (open[1] === '{') return 1;
+  const from = after.lastIndex - 1;
+  let close = -1;
+  for (let i = from, depth = 0; i < text.length && close < 0; i++) {
+    if (text[i] === '(') depth++;
+    else if (text[i] === ')' && --depth === 0) close = i;
+  }
+  if (close < 0) return null;
+  const list = text.slice(from + 1, close);
+  const argc = list.trim() === '' ? 0 : splitCppTopLevel(list).length;
+  return /^[ \t]*\{/.test(text.slice(close + 1)) ? argc + 1 : argc;
 }
 
 /** Whether a Swift parameter (`_ body: @escaping (Int) -> Void`) takes a function: its type has a `->` outside any brackets of the type's own. */
