@@ -4,13 +4,16 @@
  * git cannot see: one branch renames a function while the other adds a caller
  * in a different file, so the textual merge is clean and the program is broken.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
+
+// Each run of the command indexes up to three commits, and a test may run it several times.
+vi.setConfig({ testTimeout: 240_000, hookTimeout: 60_000 });
 
 let dir: string;
 let cache: string;
@@ -98,6 +101,87 @@ describe('codegraph diff', () => {
     const res = run('one', 'two');
     expect(res.stdout).toContain('No semantic conflicts');
     expect(res.status).toBe(0);
+  });
+
+  describe('a merge that is fine, or broken, in a way the first version got wrong', () => {
+    const kinds = (res: ReturnType<typeof run>) =>
+      JSON.parse(res.stdout).conflicts.map((c: { kind: string; symbol: string }) => c.kind);
+    /** A branch off main holding these files. */
+    function branch(name: string, files: Record<string, string>): void {
+      git('checkout', '-q', '-b', name, 'main');
+      for (const [rel, content] of Object.entries(files)) write(rel, content);
+      commitAll(name);
+      git('checkout', '-q', 'main');
+    }
+    const test = (...bodies: string[]) =>
+      "import { it, expect } from 'vitest';\nimport { compute } from '../lib';\n" +
+      bodies.map((b, i) => `\nit('case ${i}', () => {\n  ${b}\n});\n`).join('');
+
+    it('finds a test that calls what the other branch renamed, in a new file or an old one', () => {
+      write('__tests__/old.test.ts', test('expect(compute(1)).toBe(2);'));
+      commitAll('a test');
+      branch('rename', {
+        'lib.ts': 'export function calculate(x: number) { return x * 2; }\n',
+        'app.ts': "import { calculate } from './lib';\nexport function main() { return calculate(1); }\n",
+        '__tests__/old.test.ts': test('expect(compute(1)).toBe(2);').replace(/compute/g, 'calculate'),
+      });
+      branch('new-file', { '__tests__/new.test.ts': test('expect(compute(3)).toBe(6);') });
+      branch('old-file', {
+        '__tests__/old.test.ts': test('expect(compute(1)).toBe(2);', 'expect(compute(3)).toBe(6);'),
+      });
+
+      for (const [name, rel] of [['new-file', '__tests__/new.test.ts'], ['old-file', '__tests__/old.test.ts']] as const) {
+        const res = run('rename', name, '--json');
+        const broken = JSON.parse(res.stdout).conflicts.filter((c: { kind: string }) => c.kind === 'broken-caller');
+        expect(broken, name).toHaveLength(1);
+        expect(broken[0].dependents, name).toEqual([`${rel} (file)`]);
+        expect(res.status, name).toBe(1);
+      }
+    });
+
+    it('accepts a caller of a function that gained an optional parameter, not a required one', () => {
+      branch('optional', { 'lib.ts': 'export function compute(x: number, by?: number) { return x * (by ?? 2); }\n' });
+      branch('required', { 'lib.ts': 'export function compute(x: number, by: number) { return x * by; }\n' });
+      branch('caller', { 'extra.ts': "import { compute } from './lib';\nexport function extra() { return compute(2); }\n" });
+
+      const fine = run('optional', 'caller', '--json');
+      expect(kinds(fine)).toEqual([]);
+      expect(fine.status).toBe(0);
+      expect(kinds(run('required', 'caller', '--json'))).toEqual(['broken-caller']);
+    });
+
+    it('accepts edits to two methods of a class, and flags two edits of one method', () => {
+      const store = (one: string, two: string) =>
+        `export class Store {\n  one(id: string) {\n    return ${one};\n  }\n\n  size() {\n    return 0;\n  }\n\n  two() {\n    return ${two};\n  }\n}\n`;
+      write('store.ts', store('id', '1'));
+      commitAll('a class');
+      branch('one', { 'store.ts': store('id.trim()', '1') });
+      branch('two', { 'store.ts': store('id', '2') });
+      branch('one-too', { 'store.ts': store('id.toLowerCase()', '1') });
+
+      const fine = run('one', 'two', '--json');
+      expect(kinds(fine)).toEqual([]);
+      expect(fine.status).toBe(0);
+      const report = JSON.parse(run('one', 'one-too', '--json').stdout);
+      expect(report.conflicts.map((c: { symbol: string }) => c.symbol)).toEqual(['Store::one (method, store.ts)']);
+    });
+
+    it('indexes a commit again when another version of CodeGraph indexed it', () => {
+      branch('one', { 'one.ts': 'export function one() { return 1; }\n' });
+      expect(run('one', 'main').stderr).toContain('indexing');
+      const cached = run('one', 'main').stderr;
+      expect(cached).toContain('using cached index');
+      expect(cached).not.toContain('indexing');
+
+      for (const rel of fs.readdirSync(cache, { recursive: true }) as string[]) {
+        if (path.basename(rel) !== '.codegraph-ref-done') continue;
+        const marker = path.join(cache, rel);
+        fs.writeFileSync(marker, fs.readFileSync(marker, 'utf8').replace(/extraction-\d+/, 'extraction-1'));
+      }
+      const again = run('one', 'main').stderr;
+      expect(again).toContain('indexing');
+      expect(again.split('\n')[0]).not.toContain('cached');
+    });
   });
 
   it('does not call a line shift a change', () => {

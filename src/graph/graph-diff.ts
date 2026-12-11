@@ -7,6 +7,7 @@
  * overloads that share one. This module is a pure function of plain snapshots,
  * so it needs neither git nor SQLite to test.
  */
+import { acceptsSameCalls } from './signature-compat';
 
 export interface SnapshotNodeInput {
   id: string;
@@ -46,12 +47,20 @@ export interface SnapNode {
 
 export interface GraphSnapshot {
   nodes: Map<string, SnapNode>;
-  /** Edge keys (see `edgeKey`) over symbol keys. */
-  edges: Set<string>;
+  /**
+   * Edge keys (see `edgeKey`) over symbol keys, with how many times each occurs:
+   * one per call site. The source is a file's key for top-level code.
+   */
+  edges: Map<string, number>;
 }
 
 /** Kinds that describe structure rather than a symbol someone edits. */
 const NON_SYMBOL_KINDS = new Set(['file', 'import', 'export', 'parameter']);
+
+export function isSymbolKind(kind: string): boolean {
+  return !NON_SYMBOL_KINDS.has(kind);
+}
+
 /** Edges that are scaffolding, not dependencies. */
 const NON_DEPENDENCY_EDGES = new Set(['contains']);
 
@@ -70,7 +79,13 @@ export function parseEdgeKey(key: string): { source: string; kind: string; targe
 /** Human-readable form of a symbol key. */
 export function describeKey(key: string): string {
   const [file = '', kind = '', qn = ''] = key.split('\0');
+  if (kind === 'file') return `${file} (file)`;
   return `${qn.split('#')[0]} (${kind}, ${file})`;
+}
+
+/** Key of a file: what its top-level code, a test's body included, depends from. */
+export function fileKey(file: string): string {
+  return `${file}\0file\0${file}`;
 }
 
 function shapeOf(n: SnapshotNodeInput): Record<string, string> {
@@ -92,6 +107,10 @@ export function buildSnapshot(
   edges: readonly SnapshotEdgeInput[],
 ): GraphSnapshot {
   const idToKey = new Map<string, string>();
+  // Files are not symbols anyone edits, but a call written at the top level of
+  // one, or inside a test's callback, has only the file for its source.
+  const fileKeys = new Map<string, string>();
+  for (const n of nodes) if (n.kind === 'file') fileKeys.set(n.id, fileKey(n.filePath));
   const out = new Map<string, SnapNode>();
   const ordered = nodes
     .filter((n) => !NON_SYMBOL_KINDS.has(n.kind))
@@ -115,14 +134,16 @@ export function buildSnapshot(
       shape: shapeOf(n),
     });
   }
-  const edgeSet = new Set<string>();
+  const edgeCounts = new Map<string, number>();
   for (const e of edges) {
     if (NON_DEPENDENCY_EDGES.has(e.kind)) continue;
-    const s = idToKey.get(e.source);
+    const s = idToKey.get(e.source) ?? fileKeys.get(e.source);
     const t = idToKey.get(e.target);
-    if (s && t && s !== t) edgeSet.add(edgeKey(s, e.kind, t));
+    if (!s || !t || s === t) continue;
+    const key = edgeKey(s, e.kind, t);
+    edgeCounts.set(key, (edgeCounts.get(key) ?? 0) + 1);
   }
-  return { nodes: out, edges: edgeSet };
+  return { nodes: out, edges: edgeCounts };
 }
 
 export interface ChangedSymbol {
@@ -139,8 +160,12 @@ export interface GraphDiff {
   changed: ChangedSymbol[];
   /** Same symbol, same shape, different line only. Counted, never listed. */
   movedCount: number;
+  /** Dependencies that are new, or written in more places than before. */
   edgesAdded: string[];
+  /** Dependencies that are gone, or written in fewer places. */
   edgesRemoved: string[];
+  /** How many more (or, below zero, fewer) times each of those edges occurs. */
+  edgeDelta: Map<string, number>;
 }
 
 export function diffGraphs(before: GraphSnapshot, after: GraphSnapshot): GraphDiff {
@@ -161,8 +186,14 @@ export function diffGraphs(before: GraphSnapshot, after: GraphSnapshot): GraphDi
   }
   for (const [key, node] of before.nodes) if (!after.nodes.has(key)) removed.push(node);
 
-  const edgesAdded = [...after.edges].filter((e) => !before.edges.has(e)).sort();
-  const edgesRemoved = [...before.edges].filter((e) => !after.edges.has(e)).sort();
+  const edgeDelta = new Map<string, number>();
+  for (const [e, count] of after.edges) {
+    const delta = count - (before.edges.get(e) ?? 0);
+    if (delta !== 0) edgeDelta.set(e, delta);
+  }
+  for (const [e, count] of before.edges) if (!after.edges.has(e)) edgeDelta.set(e, -count);
+  const edgesAdded = [...edgeDelta.keys()].filter((e) => edgeDelta.get(e)! > 0).sort();
+  const edgesRemoved = [...edgeDelta.keys()].filter((e) => edgeDelta.get(e)! < 0).sort();
   const byKey = (a: { key: string }, b: { key: string }) => a.key.localeCompare(b.key);
   return {
     added: added.sort(byKey),
@@ -171,6 +202,7 @@ export function diffGraphs(before: GraphSnapshot, after: GraphSnapshot): GraphDi
     movedCount,
     edgesAdded,
     edgesRemoved,
+    edgeDelta,
   };
 }
 
@@ -185,9 +217,12 @@ export function applyDiff(snap: GraphSnapshot, diff: GraphDiff): GraphSnapshot {
   for (const n of diff.removed) nodes.delete(n.key);
   for (const n of diff.added) nodes.set(n.key, n);
   for (const c of diff.changed) nodes.set(c.key, c.after);
-  const edges = new Set(snap.edges);
-  for (const e of diff.edgesRemoved) edges.delete(e);
-  for (const e of diff.edgesAdded) edges.add(e);
+  const edges = new Map(snap.edges);
+  for (const [e, delta] of diff.edgeDelta) {
+    const count = (edges.get(e) ?? 0) + delta;
+    if (count > 0) edges.set(e, count);
+    else edges.delete(e);
+  }
   return { nodes, edges };
 }
 
@@ -199,6 +234,38 @@ function changedFields(a: Record<string, string>, b: Record<string, string>): st
 /** Attributes that change what a caller sees, as opposed to the body. */
 export const CONTRACT_FIELDS = ['signature', 'returnType', 'visibility', 'exported', 'static', 'abstract', 'async'];
 
-export function changesContract(c: ChangedSymbol): boolean {
-  return c.fields.some((f) => CONTRACT_FIELDS.includes(f));
+/**
+ * The attributes of `c` whose change breaks code written against it. A
+ * function's signature that only gains optional parameters is not among them.
+ */
+export function brokenContractFields(c: ChangedSymbol): string[] {
+  return c.fields.filter(
+    (f) => CONTRACT_FIELDS.includes(f) && !(f === 'signature' && signatureStillFits(c.before, c.after)),
+  );
+}
+
+/** Calls written against `expected`'s signature are valid against `actual`'s. */
+export function signatureStillFits(expected: SnapNode, actual: SnapNode): boolean {
+  if (expected.shape.signature === actual.shape.signature) return true;
+  // Elsewhere a signature is not a parameter list: a constant's is its value.
+  if (actual.kind !== 'function' && actual.kind !== 'method') return false;
+  return acceptsSameCalls(expected.shape.signature, actual.shape.signature);
+}
+
+/** One end of a dependency: who depends, and by which kind of edge. */
+export interface Dependent {
+  source: string;
+  kind: string;
+}
+
+/**
+ * The distinct sources among `uses`, sorted. A file that only imports the
+ * symbol is left out when something in that file is listed for using it: it is
+ * the same break, seen from the import line.
+ */
+export function dependentKeys(uses: readonly Dependent[]): string[] {
+  const fileOf = (key: string): string => key.split('\0')[0] ?? '';
+  const usingFiles = new Set(uses.filter((u) => u.kind !== 'imports').map((u) => fileOf(u.source)));
+  const kept = uses.filter((u) => u.kind !== 'imports' || !usingFiles.has(fileOf(u.source)));
+  return [...new Set(kept.map((u) => u.source))].sort();
 }

@@ -7,7 +7,16 @@
  * on the target, in the shape the commit expects? Pure over snapshots, like
  * `graph-diff.ts`.
  */
-import { diffGraphs, parseEdgeKey, type GraphDiff, type GraphSnapshot } from './graph-diff';
+import {
+  dependentKeys,
+  diffGraphs,
+  parseEdgeKey,
+  signatureStillFits,
+  type Dependent,
+  type GraphDiff,
+  type GraphSnapshot,
+  type SnapNode,
+} from './graph-diff';
 import { analyzeMerge, type SemanticConflict } from './merge-conflicts';
 
 export type MissingKind =
@@ -42,21 +51,24 @@ export function analyzeCherryPick(
   // Symbols the commit itself introduces travel with it, so only what it
   // reaches that already existed in its parent can be missing.
   const introduced = new Set(change.added.map((n) => n.key));
-  const usedBy = new Map<string, Set<string>>();
+  const usedBy = new Map<string, Dependent[]>();
   for (const e of change.edgesAdded) {
-    const { source, target } = parseEdgeKey(e);
+    const { source, kind, target } = parseEdgeKey(e);
     if (introduced.has(target) || !parent.nodes.has(target)) continue;
-    let set = usedBy.get(target);
-    if (!set) usedBy.set(target, (set = new Set()));
-    set.add(source);
+    const list = usedBy.get(target) ?? [];
+    list.push({ source, kind });
+    usedBy.set(target, list);
   }
-  for (const [key, users] of usedBy) {
+  for (const [key, uses] of usedBy) {
     const there = onto.nodes.get(key);
     const expected = parent.nodes.get(key)!;
     if (!there) {
-      missing.push({ kind: 'absent', key, usedBy: [...users].sort() });
-    } else if (shapeSignature(there.shape) !== shapeSignature(expected.shape)) {
-      missing.push({ kind: 'contract-changed', key, usedBy: [...users].sort() });
+      missing.push({ kind: 'absent', key, usedBy: dependentKeys(uses) });
+    } else if (!sameContract(expected, there)) {
+      // An import only needs the symbol to be there and exported.
+      const exportChanged = there.shape.exported !== expected.shape.exported;
+      if (!exportChanged && uses.every((u) => u.kind === 'imports')) continue;
+      missing.push({ kind: 'contract-changed', key, usedBy: dependentKeys(uses) });
     }
   }
   for (const c of change.changed) {
@@ -75,9 +87,10 @@ export function analyzeCherryPick(
 }
 
 /** Signature and visibility are the parts a caller depends on; the body is not. */
-function shapeSignature(shape: Record<string, string>): string {
-  const { body: _body, ...contract } = shape;
-  return JSON.stringify(Object.entries(contract).sort(([a], [b]) => a.localeCompare(b)));
+function sameContract(expected: SnapNode, actual: SnapNode): boolean {
+  const rest = ({ body: _body, signature: _signature, ...contract }: Record<string, string>): string =>
+    JSON.stringify(Object.entries(contract).sort(([a], [b]) => a.localeCompare(b)));
+  return rest(expected.shape) === rest(actual.shape) && signatureStillFits(expected, actual);
 }
 
 export type CherryPickVerdict = 'safe' | 'missing-dependencies' | 'conflicts';

@@ -5,10 +5,13 @@
  * other adds a call to it. Pure over snapshots, like `graph-diff.ts`.
  */
 import {
-  changesContract,
+  brokenContractFields,
+  dependentKeys,
   describeKey,
   diffGraphs,
+  fileKey,
   parseEdgeKey,
+  type Dependent,
   type GraphDiff,
   type GraphSnapshot,
 } from './graph-diff';
@@ -75,27 +78,34 @@ function bothChanged(da: GraphDiff, db: GraphDiff): SemanticConflict[] {
  * edges `other` added, not among the edges of the breaker's graph.
  */
 function brokenCallers(breaker: GraphDiff, other: GraphDiff, side: 'a' | 'b'): SemanticConflict[] {
-  const broken = new Map<string, string>();
-  for (const r of breaker.removed) broken.set(r.key, 'removed');
-  for (const c of breaker.changed) if (changesContract(c)) broken.set(c.key, `changed (${c.fields.join(', ')})`);
+  /** How it changed, and whether an import of it breaks too, not only a use. */
+  const broken = new Map<string, { how: string; breaksImport: boolean }>();
+  for (const r of breaker.removed) broken.set(r.key, { how: 'removed', breaksImport: true });
+  for (const c of breaker.changed) {
+    const fields = brokenContractFields(c);
+    if (fields.length === 0) continue;
+    broken.set(c.key, { how: `changed (${c.fields.join(', ')})`, breaksImport: fields.includes('exported') });
+  }
   if (broken.size === 0) return [];
 
-  const dependents = new Map<string, string[]>();
+  const dependents = new Map<string, Dependent[]>();
   for (const e of other.edgesAdded) {
-    const { source, target } = parseEdgeKey(e);
-    if (!broken.has(target)) continue;
+    const { source, kind, target } = parseEdgeKey(e);
+    const change = broken.get(target);
+    if (!change || (kind === 'imports' && !change.breaksImport)) continue;
     const list = dependents.get(target) ?? [];
-    list.push(source);
+    list.push({ source, kind });
     dependents.set(target, list);
   }
   const out: SemanticConflict[] = [];
-  for (const [key, callers] of dependents) {
+  for (const [key, uses] of dependents) {
+    const callers = dependentKeys(uses);
     out.push({
       kind: 'broken-caller',
       key,
       side,
-      message: `${describeKey(key)} is ${broken.get(key)} on side ${side}, but the other side adds ${callers.length} use(s) of it`,
-      dependents: [...new Set(callers)].sort(),
+      message: `${describeKey(key)} is ${broken.get(key)!.how} on side ${side}, but the other side adds ${callers.length} use(s) of it`,
+      dependents: callers,
     });
   }
   return out;
@@ -126,7 +136,7 @@ function deleteVsEdit(
     if (removed !== baseFiles.get(file) || filesLeft.has(file) || !editedFiles.has(file)) continue;
     out.push({
       kind: 'delete-vs-edit',
-      key: `${file}\0file\0${file}`,
+      key: fileKey(file),
       side,
       message: `${file} loses all its symbols on side ${side}, but the other side edits it`,
       dependents: [],

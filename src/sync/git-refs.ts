@@ -10,14 +10,13 @@ import * as path from 'path';
 
 const GIT_TIMEOUT_MS = 30_000;
 
-function git(cwd: string, args: string[], opts: { input?: Buffer; timeout?: number } = {}): Buffer {
+function git(cwd: string, args: string[]): Buffer {
   return execFileSync('git', args, {
     cwd,
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
-    timeout: opts.timeout ?? GIT_TIMEOUT_MS,
+    timeout: GIT_TIMEOUT_MS,
     maxBuffer: 512 * 1024 * 1024,
-    ...(opts.input ? { input: opts.input } : {}),
   });
 }
 

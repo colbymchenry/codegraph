@@ -3,6 +3,8 @@ import { applyDiff, buildSnapshot, diffGraphs, type SnapshotNodeInput } from '..
 import { replayCommits } from '../src/graph/rebase';
 import { analyzeMerge } from '../src/graph/merge-conflicts';
 import { analyzeCherryPick } from '../src/graph/cherry-pick';
+import { acceptsSameCalls } from '../src/graph/signature-compat';
+import { textOutsideMembers } from '../src/graph/member-text';
 
 let nextId = 0;
 function fn(file: string, name: string, line: number, extra: Partial<SnapshotNodeInput> = {}): SnapshotNodeInput {
@@ -18,6 +20,7 @@ function fn(file: string, name: string, line: number, extra: Partial<SnapshotNod
     ...extra,
   };
 }
+const file = (path: string) => fn(path, path, 1, { id: `file:${path}`, kind: 'file', qualifiedName: path });
 const call = (s: SnapshotNodeInput, t: SnapshotNodeInput) => ({ source: s.id, target: t.id, kind: 'calls' });
 
 describe('diffGraphs', () => {
@@ -59,6 +62,93 @@ describe('diffGraphs', () => {
     const d = diffGraphs(before, after);
     expect(d.edgesAdded).toHaveLength(1);
     expect(d.edgesRemoved).toHaveLength(0);
+  });
+
+  it('counts call sites, so one more use of the same symbol is a new dependency', () => {
+    const snap = (calls: number) => {
+      const f = fn('a.ts', 'f', 1);
+      const g = fn('a.ts', 'g', 5);
+      return buildSnapshot([f, g], Array.from({ length: calls }, () => call(f, g)));
+    };
+    const more = diffGraphs(snap(1), snap(3));
+    expect([more.edgesAdded.length, more.edgesRemoved.length]).toEqual([1, 0]);
+    expect([...applyDiff(snap(1), more).edges.values()]).toEqual([3]);
+    const fewer = diffGraphs(snap(2), snap(1));
+    expect([fewer.edgesAdded.length, fewer.edgesRemoved.length]).toEqual([0, 1]);
+    expect([...applyDiff(snap(1), diffGraphs(snap(1), snap(0))).edges.values()]).toEqual([]);
+  });
+
+  it('keeps a dependency of top-level code under its file, without listing the file as a symbol', () => {
+    const f = fn('a.ts', 'f', 1);
+    const snap = buildSnapshot([file('a.test.ts'), f], [call(file('a.test.ts'), f)]);
+    expect(snap.nodes.size).toBe(1);
+    expect(snap.edges.size).toBe(1);
+  });
+});
+
+describe('acceptsSameCalls', () => {
+  it.each([
+    ['(a: string): void', '(a: string, limit?: number): void'],
+    ['(a: string): void', '(a: string, limit = 5, ...rest: string[]): void'],
+    ['(): void', '(opts: { a: number } = {}): void'],
+    ['(a: Map<string, number>): void', '(a: Map<string, number>, cb: (x: number) => void = () => {}): void'],
+    ['(a: string,\n b: number): void', '(a: string, b: number): void'],
+    ['(self, a) -> int', '(self, a, *, b=None, **kw) -> int'],
+    ['(a int) error', '(a int, opts ...Option) error'],
+    ['(x: Int): Int', '(x: Int, y: Int = 1): Int'],
+  ])('%s -> %s', (before, after) => expect(acceptsSameCalls(before, after)).toBe(true));
+
+  it.each([
+    ['a required parameter', '(a: string): void', '(a: string, b: number): void'],
+    ['a required one after an optional one', '(self, a)', '(self, a, *, b=1, c)'],
+    ['an optional one put first', '(a: string): void', '(b?: number, a: string): void'],
+    ['a parameter gone', '(a: string, b?: number): void', '(a: string): void'],
+    ['another type', '(a: string): void', '(a: number): void'],
+    ['another return type', '(a: string): void', '(a: string, b?: number): string'],
+    ['a nullable type, which is still required', '(x: Int): Int', '(x: Int, y: Int?): Int'],
+    ['a callback type, whose arrow is no default', '(a: string): void', '(a: string, cb: (x: number) => void): void'],
+    ['an `=` inside brackets', '(&self) -> u8', '(&self, x: impl Iterator<Item = u8>) -> u8'],
+    ['an `=` inside a literal type', '(a: string): void', "(a: string, mode: 'x=y'): void"],
+    ['no parameter list', 'x', 'y'],
+    ['an unbalanced one', '(a: string', '(a: string, b?: number'],
+  ])('is not fooled by %s', (_why, before, after) => expect(acceptsSameCalls(before, after)).toBe(false));
+});
+
+describe('textOutsideMembers', () => {
+  const at = (startLine: number, startColumn: number, endLine: number, endColumn: number) => ({
+    startLine, startColumn, endLine, endColumn,
+  });
+  const lines = [
+    'export class Store extends Base {',
+    '  // Reads one.',
+    '  @logged',
+    '  one(id) {',
+    '    return id;',
+    '  }',
+    '  static { setup(); }',
+    '',
+    '  two() { return 2; }',
+    '}',
+  ];
+  const members = [at(4, 2, 6, 3), at(9, 2, 9, 21)];
+
+  it('keeps the header and what is in no member, and drops members with their comments', () => {
+    expect(textOutsideMembers(lines, at(1, 7, 10, 1), members)).toBe(
+      'export class Store extends Base {\nstatic { setup(); }\n}',
+    );
+  });
+
+  it('is the same whichever members are there', () => {
+    expect(textOutsideMembers([...lines.slice(0, 7), '}'], at(1, 7, 8, 1), [members[0]!])).toBe(
+      textOutsideMembers(lines, at(1, 7, 10, 1), members),
+    );
+  });
+
+  it('cuts inside a line by column, and leaves a member written elsewhere alone', () => {
+    const one = ['class A { a() { return "é"; } b; }', 'function x() {}'];
+    expect(textOutsideMembers(one, at(1, 0, 1, 34), [at(1, 10, 1, 29), at(1, 30, 1, 31), at(2, 0, 2, 15)])).toMatch(
+      /^class A \{\s+;\s\}$/,
+    );
   });
 });
 
@@ -133,6 +223,16 @@ describe('analyzeCherryPick', () => {
     expect(analyzeCherryPick(parent, commit, onto).missing.map((x) => x.kind)).toEqual(['contract-changed']);
   });
 
+  it('accepts a target whose signature only gained an optional parameter', () => {
+    const parent = buildSnapshot([fn('l.ts', 'f', 1, { signature: '(a: string): void' }), fn('a.ts', 'g', 1)], []);
+    const f = fn('l.ts', 'f', 1, { signature: '(a: string): void' });
+    const g = fn('a.ts', 'g', 1);
+    const commit = buildSnapshot([f, g], [call(g, f)]);
+    const onto = (signature: string) => buildSnapshot([fn('l.ts', 'f', 1, { signature }), fn('a.ts', 'g', 1)], []);
+    expect(analyzeCherryPick(parent, commit, onto('(a: string, b?: number): void')).missing).toEqual([]);
+    expect(analyzeCherryPick(parent, commit, onto('(a: string, b: number): void')).missing).toHaveLength(1);
+  });
+
   it('flags editing a symbol the target does not have, and is safe otherwise', () => {
     const parent = buildSnapshot([fn('a.ts', 'f', 1)], []);
     const commit = buildSnapshot([fn('a.ts', 'f', 1, { signature: 'f(x)' })], []);
@@ -158,6 +258,58 @@ describe('analyzeMerge', () => {
     expect(broken).toHaveLength(1);
     expect(broken[0]!.side).toBe('a');
     expect(broken[0]!.dependents[0]).toContain('extra');
+  });
+
+  describe('a file that uses a symbol outside any function', () => {
+    const f = (signature = '(a: string): void') => fn('lib.ts', 'f', 1, { signature });
+    const snap = (target: SnapshotNodeInput | null, kinds: string[], users: SnapshotNodeInput[] = []) => {
+      const t = file('a.test.ts');
+      const edges = target ? kinds.map((kind) => ({ source: t.id, target: target.id, kind })) : [];
+      return buildSnapshot(
+        [t, ...(target ? [target] : []), ...users],
+        [...edges, ...users.map((u) => call(u, target!))],
+      );
+    };
+    const dependents = (base: ReturnType<typeof snap>, a: ReturnType<typeof snap>, b: ReturnType<typeof snap>) =>
+      analyzeMerge(base, a, b).conflicts.map((c) => [c.kind, c.dependents.map((d) => d.split('\0')[0])]);
+
+    it('is a broken caller when the symbol goes', () => {
+      expect(dependents(snap(f(), []), snap(null, []), snap(f(), ['imports', 'calls']))).toEqual([
+        ['broken-caller', ['a.test.ts']],
+      ]);
+    });
+
+    it('is one when it already used the symbol and now does so again', () => {
+      expect(dependents(snap(f(), ['imports', 'calls']), snap(null, []), snap(f(), ['imports', 'calls', 'calls']))).toEqual([
+        ['broken-caller', ['a.test.ts']],
+      ]);
+    });
+
+    it('is not broken by a new signature when all it does is import', () => {
+      const changed = f('(a: string, b: number): void');
+      expect(dependents(snap(f(), []), snap(changed, []), snap(f(), ['imports']))).toEqual([]);
+      expect(dependents(snap(f(), []), snap(changed, []), snap(f(), ['imports', 'calls']))).toHaveLength(1);
+    });
+
+    it('is not listed beside the function in it that makes the call', () => {
+      const m = analyzeMerge(snap(f(), []), snap(null, []), snap(f(), ['imports'], [fn('a.test.ts', 'helper', 3)]));
+      expect(m.conflicts).toHaveLength(1);
+      expect(m.conflicts[0]!.dependents).toHaveLength(1);
+      expect(m.conflicts[0]!.dependents[0]).toContain('helper');
+      expect(m.conflicts[0]!.message).toContain('adds 1 use(s)');
+    });
+  });
+
+  it('does not call a new optional parameter a break', () => {
+    const caller = () => {
+      const f = fn('lib.ts', 'f', 1, { signature: '(a: string): void' });
+      const g = fn('app.ts', 'g', 1);
+      return buildSnapshot([f, g], [call(g, f)]);
+    };
+    const only = (signature: string) => buildSnapshot([fn('lib.ts', 'f', 1, { signature })], []);
+    const base = only('(a: string): void');
+    expect(analyzeMerge(base, only('(a: string, b?: number): void'), caller()).conflicts).toEqual([]);
+    expect(analyzeMerge(base, only('(a: string, b: number): void'), caller()).conflicts).toHaveLength(1);
   });
 
   it('flags a symbol edited differently on both sides, not identically', () => {
