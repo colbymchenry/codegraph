@@ -26702,7 +26702,11 @@ export function inferLocalReceiverType(
     for (let assigned = false; local; assigned = true) {
       const type = local.type;
       if (type !== undefined) {
-        const named = goNamedType(type);
+        // A type parameter (`c C` of `func f[C Creator]`) has the methods of
+        // its constraint, and none of the project's for `any` or a union
+        // (#3685): its name is no package's type, and can shadow one.
+        const constraint = goTypeParamConstraint(type, ref, context);
+        const named = constraint === undefined ? goNamedType(type) : constraint && goNamedType(constraint);
         decl.declared = named;
         if (!named) return null;
         decl.raw = named;
@@ -32817,8 +32821,9 @@ function goMethodOnElement(t: GoTypeText, ref: UnresolvedRef, context: Resolutio
   const constraint = t.params?.get(text);
   if (constraint !== undefined) {
     if (!constraint) return undefined;
-    text = goNormalizeType(constraint);
-    if (!/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?(?:\[[\s\S]*\])?$/.test(text) || text === 'comparable') return null;
+    const named = goConstraintType(constraint);
+    if (named === null) return null;
+    text = named;
   }
   const named = goNamedTypeDecls({ ...t, text }, context);
   if (named == null) return named;
@@ -32826,6 +32831,34 @@ function goMethodOnElement(t: GoTypeText, ref: UnresolvedRef, context: Resolutio
   // has that type's methods, none the project declares.
   if (named.nodes.every((n) => goAliasTarget(n, context) === null)) return null;
   return resolveMethodOnType(named.name, ref.referenceName, ref, context, 0.9, 'instance-method', named.dir);
+}
+
+/**
+ * The named type whose methods a Go type parameter's constraint gives it, as
+ * written: a named interface (`Validator`, `model.Validator`, `Maker[T]`).
+ * Null for one that declares no method of the project's: `any`,
+ * `comparable`, an interface literal, a union.
+ */
+function goConstraintType(constraint: string): string | null {
+  const text = goNormalizeType(constraint);
+  const m = /^([A-Za-z_]\w*)(?:\.[A-Za-z_]\w*)?(?:\[[\s\S]*\])?$/.exec(text);
+  return m && text !== 'comparable' && !(text === m[1] && GO_BUILTIN_FIELD_TYPES.has(text)) ? text : null;
+}
+
+/**
+ * The constraint's named type (goConstraintType) of the type parameter a Go
+ * declaration in scope at `ref` writes as its type — `c C` or `var c C` in
+ * `func f[C Creator]`, `var m M` in a method of `Holder[T, M Maker[T]]` —
+ * or null for a constraint that names none. Undefined when the type written
+ * is no type parameter in scope, or its constraint can't be read.
+ */
+function goTypeParamConstraint(written: string, ref: UnresolvedRef, context: ResolutionContext): string | null | undefined {
+  const name = /^\s*([A-Za-z_]\w*)\s*$/.exec(written)?.[1];
+  const index = name ? goScopeIndex(ref.filePath, context) : null;
+  if (!index) return undefined;
+  const at = (index.lineStarts[ref.line - 1] ?? index.code.length) + Math.max(ref.column, 0);
+  const constraint = goTypeParamsAt(index, ref.filePath, at, context)?.get(name!);
+  return constraint ? goConstraintType(constraint) : undefined;
 }
 
 /**
@@ -35619,7 +35652,17 @@ function matchGoFieldChainCall(
       const line = rawLine.replace(/\/\/.*$/, '').replace(/\/\*.*?\*\//g, '');
       const m = line.match(fieldTypeRe);
       if (!m || !m[1]) continue;
-      const rawType = m[1];
+      let rawType = m[1];
+      // A field typed by one of the struct's type parameters (`creator VC`
+      // in `FlagBase[T any, C any, VC ValueCreator[T, C]]`) has the methods of
+      // its constraint, and none of the project's for `any` or a union (#3685).
+      const constraint = goTypeSpec(s, context)?.params.get(rawType);
+      if (constraint !== undefined) {
+        const named = constraint ? goConstraintType(constraint) : null;
+        const type = named && goNamedType(named);
+        if (!type) continue;
+        rawType = type;
+      }
       // The package that declares the field's type: for a bare type name the
       // struct's own, or one its file dot-imports (harbor's config tests read
       // `controller Controller` from `. ".../controller/config"`) — none of
