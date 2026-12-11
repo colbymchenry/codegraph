@@ -563,9 +563,9 @@ describe('drupalResolver.resolve', () => {
     expect(drupalResolver.resolve(ref, ctx)).toBeNull();
   });
 
-  it('still resolves a procedural hook ref to another module\'s implementation (#3490)', () => {
-    // The source function comes first in the index, as it does when several
-    // modules implement the hook: it must be skipped, not answered with.
+  it('does not resolve a procedural hook ref to another module\'s implementation (#3490)', () => {
+    // Two modules implement the hook and its definition is not indexed: neither
+    // implementation calls or references the other, so no edge is right.
     const selfPath = 'web/modules/custom/mymodule/mymodule.module';
     const otherPath = 'web/modules/custom/othermodule/othermodule.module';
     const selfNode = {
@@ -606,10 +606,53 @@ describe('drupalResolver.resolve', () => {
       filePath: selfPath,
       language: 'php' as const,
     };
-    const resolved = drupalResolver.resolve(ref, ctx);
-    expect(resolved).not.toBeNull();
-    expect(resolved!.targetNodeId).toBe(otherNode.id);
-    expect(resolved!.confidence).toBe(0.75);
+    expect(drupalResolver.resolve(ref, ctx)).toBeNull();
+  });
+
+  it('does not resolve a helper whose name ends like a hook to another module\'s implementation (#3490)', () => {
+    // `aaa_insert` reads as hook_insert by name alone; `zzz_node_insert` ends in
+    // `_insert` too, but it is no answer to a function that never calls it.
+    const helperPath = 'web/modules/custom/aaa/aaa.module';
+    const implPath = 'web/modules/custom/zzz/zzz.module';
+    const helperNode = {
+      id: generateNodeId(helperPath, 'function', 'aaa_insert', 2),
+      kind: 'function' as const,
+      name: 'aaa_insert',
+      qualifiedName: 'aaa_insert',
+      filePath: helperPath,
+      language: 'php' as const,
+      startLine: 2,
+      endLine: 2,
+      startColumn: 0,
+      endColumn: 0,
+      updatedAt: 0,
+    };
+    const implNode = {
+      id: generateNodeId(implPath, 'function', 'zzz_node_insert', 3),
+      kind: 'function' as const,
+      name: 'zzz_node_insert',
+      qualifiedName: 'zzz_node_insert',
+      filePath: implPath,
+      language: 'php' as const,
+      startLine: 3,
+      endLine: 3,
+      startColumn: 0,
+      endColumn: 0,
+      updatedAt: 0,
+    };
+    const ctx = makeContext({
+      getNodesByKind: (kind) => (kind === 'function' ? [helperNode, implNode] : []),
+    });
+    const ref = {
+      fromNodeId: helperNode.id,
+      referenceName: 'hook_insert',
+      referenceKind: 'references' as const,
+      line: 2,
+      column: 0,
+      filePath: helperPath,
+      language: 'php' as const,
+    };
+    expect(drupalResolver.resolve(ref, ctx)).toBeNull();
   });
 
   it('still resolves a hook ref from a non-function node to the first implementation (#3490)', () => {
@@ -760,6 +803,79 @@ describe('Drupal end-to-end — route node linked to controller method', () => {
     const edges = cg.getOutgoingEdges(route!.id);
     expect(edges.length).toBeGreaterThan(0);
 
+    cg.close();
+  });
+});
+
+describe('Drupal end-to-end — procedural hook implementations (#3490)', () => {
+  let tmpDir: string | undefined;
+  afterEach(() => {
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+    tmpDir = undefined;
+  });
+
+  const writeModule = (root: string, name: string, body: string): void => {
+    const dir = path.join(root, 'web', 'modules', 'custom', name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `${name}.module`), `<?php\n${body}\n`);
+  };
+  const hookImpl = (module: string): string =>
+    `/** Implements hook_node_insert(). */\nfunction ${module}_node_insert($node) {}`;
+
+  async function indexProject(build: (root: string) => void): Promise<CodeGraph> {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-drupal-hooks-'));
+    fs.writeFileSync(
+      path.join(tmpDir, 'composer.json'),
+      JSON.stringify({ name: 'x/site', require: { 'drupal/core-recommended': '^11' } }),
+    );
+    build(tmpDir);
+    const cg = CodeGraph.initSync(tmpDir);
+    await cg.indexAll();
+    return cg;
+  }
+
+  const fn = (cg: CodeGraph, name: string) => {
+    const node = cg.getNodesByKind('function').find((n) => n.name === name);
+    expect(node).toBeDefined();
+    return node!;
+  };
+
+  it('links no implementation to another module\'s, or to itself, when the hook is not indexed', async () => {
+    const cg = await indexProject((root) => {
+      writeModule(root, 'aaa', hookImpl('aaa'));
+      writeModule(root, 'zzz', hookImpl('zzz'));
+    });
+    const aaa = fn(cg, 'aaa_node_insert');
+    const zzz = fn(cg, 'zzz_node_insert');
+    expect(cg.getCallers(aaa.id)).toEqual([]);
+    expect(cg.getCallers(zzz.id)).toEqual([]);
+    cg.close();
+  });
+
+  it('links no helper whose name ends like a hook to another module\'s implementation', async () => {
+    const cg = await indexProject((root) => {
+      writeModule(root, 'aaa', 'function aaa_insert($x) {}');
+      writeModule(root, 'zzz', hookImpl('zzz'));
+    });
+    expect(cg.getCallers(fn(cg, 'zzz_node_insert').id)).toEqual([]);
+    cg.close();
+  });
+
+  it('still links an implementation to the hook\'s definition when core is indexed', async () => {
+    const cg = await indexProject((root) => {
+      writeModule(root, 'aaa', hookImpl('aaa'));
+      const nodeDir = path.join(root, 'web', 'core', 'modules', 'node');
+      fs.mkdirSync(nodeDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(nodeDir, 'node.api.php'),
+        '<?php\n/** Respond to creation of a new node. */\nfunction hook_node_insert($node) {}\n',
+      );
+    });
+    const definition = fn(cg, 'hook_node_insert');
+    const aaa = fn(cg, 'aaa_node_insert');
+    const callers = cg.getCallers(definition.id).map((c) => c.node.id);
+    expect(callers).toContain(aaa.id);
+    expect(cg.getCallers(aaa.id)).toEqual([]);
     cg.close();
   });
 });
