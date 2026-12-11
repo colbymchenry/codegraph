@@ -941,7 +941,9 @@ impl<'t> Walker<'t> {
             let receiver_name = receiver_name.strip_prefix('$').unwrap_or(&receiver_name);
 
             if !method_name.is_empty() {
-                if matches!(receiver_name, "self" | "this" | "cls" | "super" | "parent" | "static") {
+                // Only `this` and `super` are keywords; `parent.tag()` is a call
+                // on a variable (#3719).
+                if matches!(receiver_name, "this" | "super") {
                     callee_name = method_name.to_string();
                 } else {
                     callee_name = format!("{receiver_name}.{method_name}");

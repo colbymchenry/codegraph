@@ -6566,12 +6566,18 @@ export class TreeSitterExtractor {
         receiverName = getNodeText(objectField, this.source);
       }
       // Strip PHP $ prefix from variable names
+      const writtenReceiver = receiverName;
       receiverName = receiverName.replace(/^\$/, '');
+      // A receiver that is the object or class itself doesn't aid resolution:
+      // Java's `this` and `super`, PHP's `$this` and `self`, `parent`, `static`
+      // before `::`. PHP's is read as written, because `$parent->tag()` is a
+      // call on a variable, as is Java's `parent.tag()` (#3719).
+      const skipReceiver = this.language === 'java'
+        ? receiverName === 'this' || receiverName === 'super'
+        : writtenReceiver === '$this' || writtenReceiver === 'self' || writtenReceiver === 'parent' || writtenReceiver === 'static';
 
       if (methodName) {
-        // Skip self/this/parent/static receivers — they don't aid resolution
-        const SKIP_RECEIVERS = new Set(['self', 'this', 'cls', 'super', 'parent', 'static']);
-        if (SKIP_RECEIVERS.has(receiverName)) {
+        if (skipReceiver) {
           calleeName = methodName;
         } else {
           calleeName = `${receiverName}.${methodName}`;
