@@ -1523,9 +1523,115 @@ text, each held to the reference on a copy of 5,000 units, and the port read at 
 250,000, one million and four million units: each step below ten times the last (linear is four,
 the square sixteen; a time under 5 ms counts as 5), so a port gone quadratic fails in seconds instead
 of hanging the run; four million units in fifteen seconds (about one on a Mac); 10,000 lookups in
-200 ms. One measurement can be slowed by a loaded machine, so a step or a bound found over its limit
-has that size and the one before it measured twice more and is judged by the least of each: a pause
-inside one call is not refused, a quadratic port still is.
+200 ms. A measurement can be slowed by a loaded machine, so a step found over its limit has that
+size and the one before it measured again until it is not, six times more at most (a bound twice
+more), and each is judged by the least of its measurements: a pause inside one call is not refused,
+nor a machine under a load of sixty (three of ten runs failed there when a step was measured only
+twice more), and a quadratic port still is.
+
+**What the file holds without the reference.** A review broke the compiled reference one piece at a
+time (102 breaks) and ran this file against each, the test's import of the module replaced by the
+broken one: the file noticed 68 of 100 and passed against 30 (two made the broken reference loop).
+The 30 were look-back and look-ahead distances (the callee's 4,000 units, the closing `|`'s 2,000,
+the 16 units before a condition's `let`), pattern forms (a slice, a tuple followed by something, a
+struct field that starts with a capital, `box`), the `match` forms (no scrutinee, a `}` before the
+block, an arm block's comma), lexing details (the `c` prefix of a raw string, `'\…'` at 12 units, a
+newline as a character, the vertical tab in `skipSpace`, a digit starting a name, `;` in `<…>`, the
+`>` of `->` in a walk, `|=`, `<=` in a pattern, `static` before a closure, a callee that is no `(`,
+a capitalised method, a path in a chain, a blank last part of a list, `::` in a parameter), the
+ambiguity's kind, and two of `rustBoundsOf` (a lifetime bound, `for <…>` with a space). The test
+"holds every piece a review broke one at a time" holds each break's witness, cut short, with the
+forms beside it: each distance at its bound and one unit to each side, each pattern form alone and
+nested, each lexical form with its neighbours: 129 texts, as written and with CRLF, and five
+`rustBoundsOf` calls, about 0.2 s. Two of the breaks showed more than a missing case. On the first
+run of these cases one break still passed though its witness was among them: the file's comparison
+asked the names the reference bound, and read the bindings only when there were some, so a broken
+reference that bound nothing on a text left the bindings unread on both sides. Every text is now
+compared with its bindings read. Another passed because its witness reached the broken line with
+nothing visible after it: the arm after a block arm's comma is read the same with or without the
+comma unless it is a tuple, which is read as a tuple only when the comma is passed; the cases now
+hold such arms. Against the 30 breaks the file now fails every one (the new test each time, the
+grammar and random texts too for one), and passes against the unbroken reference.
+
+A second review set broke 32 more pieces, and the file passed against six that change answers: a
+form feed in `skipSpace`, the `>` of `=>` in a list that counts `<`, `{` in `<…>`, white space
+after a path's `::`, a shorthand whose name occurs earlier in its own text (`ref r`), one colon
+before a turbofish. The test "holds every unit, stop and form beside the pieces a review broke"
+holds each with the forms beside it: every unit `skipSpace` passes (and U+00A0, which it does not),
+single and doubled, in every place it is called; `=>`, `->`, `>=`, `<=`, `==`, `>>`, `<<`, `>` in
+every list that counts `<`; `;`, `{`, `}` and their neighbours in every place `<…>` is read; a name
+that occurs earlier in its own pattern with `ref`, `mut` and both, in a struct, a tuple, a parameter
+and a closure; zero to three colons, with white space, before a callee's turbofish: 267 texts, as
+written and with CRLF, about 0.15 s. Then the compiled reference was broken by a script, one piece
+at a time, over the whole module: each comparison flipped, each `&&` and `||` swapped, each bound
+moved by one each way, each number moved by one, each `skipSpace` and `trim` dropped, each
+`indexOf` turned to `lastIndexOf`, each `continue`, `break` and early `return` dropped, each
+condition dropped and negated, each one-unit string replaced, each member of each list and
+character class taken out, and each piece of each pattern (alternatives, quantifiers, anchors):
+1,715 breaks. Twelve do not load (the script's edit leaves a syntax error) and 55 make the broken
+reference loop on a text of this file (a loop is noticed by the file never finishing; Vitest cannot
+stop a synchronous loop, so the run is stopped by its time limit). Of the 1,648 others, the file
+as it stood noticed 1,395; for each of the 253 it did not, a search over the grammar, random texts,
+the enumeration and four real crates looked for a text on which it answers differently and cut the
+first one short. 98 change answers, and the test "holds every piece of the module broken one at a
+time" holds each one's text with its neighbours (80 texts, as written and with CRLF, and twelve
+`rustBoundsOf` calls, under 0.05 s): a name unit above 127 or `~`, `r` after a name unit at the
+text's second unit, `'\u{…}'` one unit past its window, a surrogate pair in quotes, `<` at the end
+of the text, a capital inside a name, a group followed by a name, `{x}` without white space, `_`
+and two spaces in a field, a word before `move` within its window, `fn` before a tab, `[…]` for
+parameters, `impl` after a comma, chains that start at a group, `]::` or `.0`, one colon before a
+turbofish, an argument list opening with a comma or a group, `mut` with two units of white space,
+a type ended by `}` or holding `==`, `!=`, `>=`, a value opening with `{`, `(`, `;` or `&&`, the
+`else` window at 63 and 64 units, `}else` and `else{`, `in(`, an arm right after a block arm's `}`,
+a group holding `=>`, `for<>`, `for<…>` not at a bound's start, lower-case and `_` names, an empty
+bound and a default. The other 155 can change no answer, each for a reason written down with it
+(most often: a position compared with 0 or 1 that is never 0, `-2` for `-1` as "not found", a read
+of `code[-1]` or `code[n]`, which is `undefined` either way, a walk started on a unit none of its
+tests take). The search screened each break by replaying every call this file makes of the
+reference (checked on the review's 36 breaks: it agreed with running the file on every one); the
+file itself was then run against the six, each of the 98, six of the loops and 60 of the noticed
+breaks (in each function, those the fewest texts notice first), each run alone under a time limit.
+It fails on every one of the six (the second set's test, and for one the new test too) and the 98
+(the new test). None of the six loops passes: two reach the limit, three run out of memory, one is
+stopped by a signal. Of the 60, 59 fail, and the last fails three tests when they run alone, but in
+a whole run the growth test then spends more than two minutes in that broken reference (it no
+longer takes `é` for a name unit, so the shape built of `élet` becomes a run of `let`s) and the run
+ends at its limit. So of the 1,548 breaks that can change an answer the file notices every one, the
+55 loops by never finishing. Against the unbroken reference all ten tests pass.
+
+That last count was wrong in one way and short in another. A third review set broke 192 pieces and
+the file passed against twelve that change answers: four words taken out of the pattern words
+(`true`, `false`, `crate`, `super`), a walk's flag for `<` flipped in three places (a parameter's
+colon, a callee's arguments, an arm's end), the `;` that ends a closure's parameter list taken out,
+three pieces of `rustBoundsOf` (an empty bound kept, the white space before a colon, a where clause
+of another name read), and one of the ambiguity's conjuncts. The script had made none of these
+kinds (it took a word out of a string, not out of a list, and flipped no argument and dropped no
+conjunct), save one: replacing the `;` by an unused unit is the same break as taking it out, and the
+replay had called it noticed where the file passed. The replay compared every call the file makes
+of the reference, including the ones it makes only to choose its questions, so a break could
+differ there and still be answered alike where the file compares. Since then no break is judged by
+a replay: the file's own tests run against each broken module (in batches of ten, one process a
+batch under a time limit, a batch that loops run again one module at a time), with only the growth
+test left out. The script's kinds were added: each operand of each `&&`, `||` and `??` removed,
+each boolean argument flipped, each member of each list removed, each unit of an `includes` string
+removed, each `!` removed, each conditional made its either branch, and in each pattern each
+alternative, each quantified piece, each quantifier, each anchor and each class member: 576 breaks
+more. The test "holds every word, flag, stop and bound form of the module" holds the twelve with
+their neighbours: every pattern word and its neighbours (`truex`, `refx`, `ref  mut  x`) in every
+place a pattern stands, opensClosure's words and every word `wordAt` reads, every list reader and
+walk with each stop, arrow, comparison and bracket in its place (so each walk read with its flag
+flipped differs), the ties of bindings of each kind, `rustBoundsOf` on 21 forms of bound and 13 of
+where clause for four names, and the texts the new kinds needed (a field with no name, nested
+generics in a turbofish, a typed pattern as a closure's parameter, two spaces after `let`, a second
+`where`, `<` after `&&` and before a guard's `if`, `else` without a block, blocks left open, `;`
+inside `<…>` in a type): about 1,100 texts as written and with CRLF and 1,113 `rustBoundsOf` calls,
+about 0.5 s. Of the 2,291 breaks the two scripts make, 12 do not load and 60 make the reference loop
+on this file's texts; the file fails on every one of the other 2,013 that can change an answer
+(1,493 of the first kinds, 520 of the new), and passes against 206 that cannot (155 and 51). For
+those 206 the reasons are written down, and each was also searched directly: 300,000 texts aimed
+at the broken line (its words and units with the scope vocabulary, alone and in each place code
+stands) with as many `rustBoundsOf` and `splitRustTopLevel` calls, the broken copy against the
+reference, no port involved: none differs, so none of the 155 moved.
 
 **Growth** (`resolve-rust-scopes-proof.mjs growth`: `readRustScopes` with its bindings and the
 lookups' indexes read, then 2,000 lookups of each kind, at 0.3, 1.2 and 3.9 MB; medians of three
