@@ -45,10 +45,11 @@ It indexes a fixed set of projects with the build, each in a process of its own:
 - a small generated project for every language, framework, router and bridge the README lists
   (the generators in `scripts/benchmarks/large-files/`);
 - the engine's own source at a release tag, as a real codebase;
-- real files that reports named, of two kinds: files out of a package on the npm registry
-  (the tarball checked by its sha1, each file by its sha256), and one file on its own, fetched
-  from a URL pinned to a commit and checked by its sha256, for a project that is not on npm
-  (Lucee's `LDEV5143.cfc`, #3576).
+- real files that reports named, of three kinds: files out of a package on the npm registry
+  (the tarball checked by its sha1, each file by its sha256), and for a project that is not on
+  npm, one file on its own, fetched from a URL pinned to a commit and checked by its sha256
+  (Lucee's `LDEV5143.cfc`, #3576), or several fetched that way, where the fault takes them
+  together (commons-cli's two `HelpFormatter`s, #3730).
 
 and compares what it gets with `expected.json`, the results of the last build that was accepted.
 
@@ -100,7 +101,8 @@ the one you want and you can say why.
   its file and its checksum, and it is the first entry. A file that is not in an npm package
   goes in as one file: a `url` pinned to a commit (a raw GitHub URL with the full sha, never a
   branch) and the `sha256` of the bytes that URL serves, hashed from a download, not from a
-  checkout whose line endings git may have changed.
+  checkout whose line endings git may have changed. Where it takes several files to show the
+  fault, give the part of the URL they share as `base`, and each one's path and sha256 in `files`.
 - A new language, framework or bridge gets a case in `other-languages.mjs` (already the rule),
   and with that a project here.
 - Then `npm run gate -- --update`.
