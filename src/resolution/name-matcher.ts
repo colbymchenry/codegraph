@@ -39258,6 +39258,14 @@ export function retargetSelfOverload(result: ResolvedRef, ref: UnresolvedRef, co
     set = overloadSetOf(result.targetNodeId, context);
     memo.set(result.targetNodeId, set);
   }
+  // Java: a call whose argument count rules out every overload the class declares
+  // is to one it inherits (#3721).
+  if (ref.language === 'java') {
+    const target = context.getNodeById?.(result.targetNodeId);
+    const own = target ? [target, ...(set?.siblings ?? []).flatMap((sib) => context.getNodeById?.(sib.id) ?? [])] : [];
+    const inherited = javaInheritedOverload(own, ref, context);
+    if (inherited) return { ...result, targetNodeId: inherited.id };
+  }
   // Only an overload set has a sibling to move to.
   if (!set || set.own === null) return result;
   if (ref.language === 'swift') {
@@ -39297,6 +39305,263 @@ export function retargetSelfOverload(result: ResolvedRef, ref: UnresolvedRef, co
   if (argc >= set.own.min && argc <= set.own.max) return result;
   const fits = set.siblings.filter((s) => s.arity !== null && argc >= s.arity.min && argc <= s.arity.max);
   return fits.length === 1 ? { ...result, targetNodeId: fits[0]!.id } : result;
+}
+
+/** Where the string or character literal opening at `start` of `line` closes: its quote, or past the line when it doesn't. */
+function javaLiteralEnd(line: string, start: number): number {
+  const quote = line[start]!;
+  let j = start + 1;
+  while (j < line.length && line[j] !== quote) j += line[j] === '\\' ? 2 : 1;
+  return j;
+}
+
+/**
+ * The Java statement from `column` of line `line` (1-based) of `lines` on, up to
+ * its `;` or the close of the bracket it is written in, with each comment
+ * blanked to spaces, over a dozen lines at most. Null when it doesn't end in
+ * them, or holds a text block or a literal left open.
+ */
+function javaStatementFrom(lines: readonly string[], line: number, column: number): string | null {
+  let out = '';
+  let depth = 0;
+  let inComment = false;
+  for (let l = line - 1; l < Math.min(lines.length, line + 11); l++) {
+    const text = lines[l]!;
+    if (l > line - 1) out += '\n';
+    for (let i = l === line - 1 ? column : 0; i < text.length; i++) {
+      const c = text[i]!;
+      if (inComment) {
+        if (c === '*' && text[i + 1] === '/') {
+          inComment = false;
+          out += ' ';
+          i++;
+        }
+        out += ' ';
+      } else if (c === '"' || c === "'") {
+        if (text.startsWith('"""', i)) return null;
+        const end = javaLiteralEnd(text, i);
+        if (end >= text.length) return null;
+        out += text.slice(i, end + 1);
+        i = end;
+      } else if (c === '/' && text[i + 1] === '/') {
+        out += ' '.repeat(text.length - i);
+        break;
+      } else if (c === '/' && text[i + 1] === '*') {
+        inComment = true;
+        out += '  ';
+        i++;
+      } else {
+        if (c === '(' || c === '[' || c === '{') depth++;
+        else if ((c === ')' || c === ']' || c === '}') && --depth < 0) return out;
+        else if (c === ';' && depth === 0) return out;
+        out += c;
+      }
+    }
+  }
+  return null;
+}
+
+/** A receiver parameter (`Foo this`), which the parameter reader counts as one. */
+const JAVA_RECEIVER_PARAMETER = /\bthis\s*[,)]/;
+
+/** A parameter type named like a type variable: a capital letter, perhaps a digit after it (`T`, `K`, `E1`). */
+const JAVA_TYPE_VARIABLE = /^[A-Z]\d?(?:\.\.\.)?$/;
+
+/** A name, `)`, `]` or `>` and then the `.` that explicit type arguments follow. */
+const QUALIFIER_BEFORE_DOT = /(?:(?<![\w$])[A-Za-z_$][\w$]*|[)\]>])\s*\.\s*$/;
+
+/** Java text without its explicit type arguments (`Map.<String, List<Integer>>of()` is `Map.of()`, `Use::<A, B>pair` is `Use::pair`), at any depth. */
+function javaWithoutExplicitTypeArguments(text: string): string {
+  if (!text.includes('<')) return text;
+  let out = '';
+  let last = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (c === '"' || c === "'") {
+      const end = Math.min(javaLiteralEnd(text, i), text.length - 1);
+      out += text.slice(i, end + 1);
+      last = text[end]!;
+      i = end;
+      continue;
+    }
+    // (After a `.` with a name, `)`, `]` or `>` before it, not a number: `1.<n` is a
+    // comparison; or after a method reference's `::`.)
+    if (c === '<' && ((last === '.' && QUALIFIER_BEFORE_DOT.test(out.slice(-256))) || (last === ':' && /::\s*$/.test(out.slice(-16))))) {
+      let depth = 0;
+      let j = i;
+      for (; j < text.length; j++) {
+        if (text[j] === '<') depth++;
+        else if (text[j] === '>' && --depth === 0) break;
+      }
+      if (j < text.length) {
+        i = j;
+        continue;
+      }
+    }
+    out += c;
+    if (!/\s/.test(c)) last = c;
+  }
+  return out;
+}
+
+/** What may follow type arguments in a Java expression: the end, `)`, `,`, `[`, `::`, or `&`, `|`, `?`, `:` after an `instanceof`. */
+const AFTER_TYPE_ARGUMENTS = /\s*(?:$|[),[&|?]|::|:)/y;
+/** `new` and a type's name, right before its type arguments, which a `(` may then follow. */
+const NEW_BEFORE_TYPE_ARGUMENTS = /\bnew\s+[\w$.]+\s*$/;
+
+/**
+ * Whether `written` has a `<…>` the argument splitter reads as type arguments
+ * that Java may not: two comparisons (`i<n, j>=0`, `MAX<b, c>e`) read as one
+ * argument. Type arguments in an expression are followed only by what
+ * `AFTER_TYPE_ARGUMENTS` lists, or by `(` after `new`.
+ */
+function javaComparisonReadAsTypeArguments(written: string): boolean {
+  for (let at = written.indexOf('<'); at >= 0; at = written.indexOf('<', at + 1)) {
+    const end = cppTemplateArgumentsEnd(written, at);
+    if (end < 0) continue;
+    AFTER_TYPE_ARGUMENTS.lastIndex = end + 1;
+    const typeArguments = AFTER_TYPE_ARGUMENTS.test(written)
+      || (/^\s*\(/.test(written.slice(end + 1, end + 64)) && NEW_BEFORE_TYPE_ARGUMENTS.test(written.slice(Math.max(0, at - 256), at)));
+    if (!typeArguments) return true;
+    // (The type arguments nested in these are theirs.)
+    at = end;
+  }
+  return false;
+}
+
+/**
+ * The arguments of the Java call `ref` to `name`, as written and split, read
+ * with comments and explicit type arguments (`Map.<String, Integer>of()`) left
+ * out and literals skipped, whose commas and parentheses would miscount them.
+ * Null when they can't be read for certain: the statement from the call on
+ * calls `name` twice (`d.text().text("x")`, on one line or along a chain's),
+ * since then each call has the same position; it doesn't end in the lines
+ * read; a `<` could be a comparison or a type argument; or a constructor call
+ * has type arguments.
+ */
+function javaCallArguments(ref: UnresolvedRef, name: string, context: ResolutionContext): { written: string; args: string[] } | null {
+  const lines = context.getFileLines?.(ref.filePath) ?? context.readFile(ref.filePath)?.split(/\r?\n/) ?? [];
+  const statement = javaStatementFrom(lines, ref.line, Math.max(0, ref.column));
+  if (statement === null) return null;
+  const open = cppOpeningParenAfter(statement, 0, name);
+  if (open < 0 || cppOpeningParenAfter(statement, open + 1, name) >= 0) return null;
+  let close = -1;
+  for (let i = open, depth = 0; i < statement.length; i++) {
+    const c = statement[i]!;
+    if (c === '"' || c === "'") i = javaLiteralEnd(statement, i);
+    else if (c === '(') depth++;
+    else if (c === ')' && --depth === 0) {
+      close = i;
+      break;
+    }
+  }
+  if (close < 0) return null;
+  const written = javaWithoutExplicitTypeArguments(statement.slice(open + 1, close));
+  // (A constructor's type arguments, `new <A, B>Foo()`, which the splitter doesn't see.)
+  if (javaComparisonReadAsTypeArguments(written) || /\bnew\s*</.test(written)) return null;
+  return { written, args: written.trim() === '' ? [] : splitCppTopLevel(written) };
+}
+
+/**
+ * The superclass method a Java call is to when its argument count rules out
+ * every overload its class declares (`own`). jsoup's `doc.text()`, with
+ * `Document` declaring only `text(String)`, is `Element.text()` (#3721). It is
+ * the method of the name the nearest superclass declaring one the count fits
+ * declares (the arguments' types picking among several there), unless another
+ * method of the name the count fits is inherited with other parameter types
+ * (from a farther superclass, or an interface, static ones aside), when which
+ * of them Java picks depends on the arguments' types. Only the count moves a
+ * call: an own overload the count fits keeps it, whatever its parameters'
+ * types, since an argument's type is not always read. Null when an own overload
+ * fits, a signature of the name up the hierarchy can't be read (a Kotlin
+ * supertype's), the arguments can't be read for certain, or no single
+ * superclass method is the one.
+ */
+function javaInheritedOverload(own: Node[], ref: UnresolvedRef, context: ResolutionContext): Node | null {
+  const supertypesOf = context.getSupertypeNodes;
+  if (!supertypesOf || own.length === 0) return null;
+  const name = own[0]!.name;
+  const call = javaCallArguments(ref, name, context);
+  if (!call) return null;
+  const count = call.args.length;
+  const takes = (params: JavaParameter[]): boolean =>
+    params[params.length - 1]?.varargs ? count >= params.length - 1 : count === params.length;
+  // A method declared in a way the parameter reader may miscount is not read: a line
+  // comment (`put(String key, // never null`), whose comma or parenthesis it counts; an
+  // annotation with arguments or a comment on the return type (`Map<String, @A(1) Integer>
+  // put(…)`), whose `(` it takes for the list's; a receiver parameter (`put(Foo this, …)`); a block
+  // comment beside a literal, which may hold its opening.
+  const readable = (n: Node): JavaParameter[] | null => {
+    const signature = n.signature ?? '';
+    if (signature.includes('//') || JAVA_RECEIVER_PARAMETER.test(signature)) return null;
+    const beforeList = signature.slice(0, signature.indexOf('('));
+    if (/@[\w$.]+\s*$/.test(beforeList) || beforeList.includes('/*')) return null;
+    if (signature.includes('/*') && /["']/.test(signature)) return null;
+    return javaOverloadParameters(n, context);
+  };
+  if (own.some((n) => { const params = readable(n); return !params || takes(params); })) return null;
+  const ownerQn = own[0]!.qualifiedName.slice(0, Math.max(0, own[0]!.qualifiedName.lastIndexOf('::')));
+  const owner = (context.getNodesInFileNamed?.(own[0]!.filePath, ownerQn.split('::').pop()!) ?? [])
+    .find((n) => JVM_DECLARED_TYPE_KINDS.has(n.kind) && n.qualifiedName === ownerQn);
+  if (!owner) return null;
+  const seen = new Set<string>([owner.id]);
+  const above = (types: Node[]): Node[] => {
+    const out: Node[] = [];
+    for (const type of types) {
+      for (const s of supertypesOf(type.id)) {
+        if (seen.has(s.id) || !JVM_DECLARED_TYPE_KINDS.has(s.kind)) continue;
+        seen.add(s.id);
+        out.push(s);
+      }
+    }
+    return out;
+  };
+  const isInterface = (type: Node): boolean => type.kind === 'interface' || type.kind === 'trait';
+  // The methods of the name `types` declare that the count fits, with their parameter types; null when one can't be read.
+  // (A private method is not inherited, nor an interface's static one.)
+  const fitting = (types: Node[]): { node: Node; signature: string }[] | null => {
+    const out: { node: Node; signature: string }[] = [];
+    for (const type of types) {
+      for (const n of context.getNodesInFileNamed?.(type.filePath, name) ?? []) {
+        if (n.kind !== 'method' || n.visibility === 'private' || n.qualifiedName !== `${type.qualifiedName}::${name}`) continue;
+        if (n.isStatic && isInterface(type)) continue;
+        const params = readable(n);
+        if (!params) return null;
+        if (takes(params)) out.push({ node: n, signature: params.map((p) => `${p.type}${p.varargs ? '...' : ''}`).join(',') });
+      }
+    }
+    return out;
+  };
+  let chosen: { node: Node; signature: string } | null = null;
+  const others: { node: Node; signature: string }[] = [];
+  const interfaces: Node[] = [];
+  // (Every superclass: a farther one's method may compete. `seen` ends a cycle.)
+  for (let level = [owner]; level.length > 0;) {
+    const classes: Node[] = [];
+    for (const s of above(level)) (isInterface(s) ? interfaces : classes).push(s);
+    const fits = fitting(classes);
+    if (!fits) return null;
+    if (!chosen && fits.length > 0) {
+      const picked = fits.length === 1 ? fits : (javaOverloadsFitting(fits.map((f) => f.node), call.written, ref, context) ?? [])
+        .flatMap((n) => fits.filter((f) => f.node.id === n.id));
+      if (picked.length !== 1) return null;
+      chosen = picked[0]!;
+    } else {
+      others.push(...fits);
+    }
+    level = classes;
+  }
+  if (!chosen) return null;
+  for (let level = interfaces; level.length > 0; level = above(level)) {
+    const fits = fitting(level);
+    if (!fits) return null;
+    others.push(...fits);
+  }
+  if (others.length === 0) return chosen.node;
+  // Another method with the same parameters is the one chosen overrides, unless a
+  // parameter is a type variable (`T`), which each class may bind to another type.
+  if (chosen.signature.split(',').some((type) => JAVA_TYPE_VARIABLE.test(type))) return null;
+  return others.every((o) => o.signature === chosen!.signature) ? chosen.node : null;
 }
 
 /** Whether a Swift parameter (`_ body: @escaping (Int) -> Void`) takes a function: its type has a `->` outside any brackets of the type's own. */
