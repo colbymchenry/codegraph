@@ -80,6 +80,10 @@ export function dataContext(data) {
     getNodesInFileNamed: (f, name) => nodes.filter((n) => n.filePath === f && n.name === name),
     fileContains: (f, needle) => Object.prototype.hasOwnProperty.call(files, f) && files[f].includes(needle),
     getPhpWebRoot: () => null,
+    // pascal-scope.ts reads: the names of a language's nodes of some kinds, a kind's nodes as a stream, and the node cache's hand-over (nothing kept here).
+    getNodeNamesOfKinds: (language, kinds) => nodes.filter((n) => n.language === language && kinds.includes(n.kind)).map((n) => n.name),
+    iterateNodesByKind: (k) => nodes.filter((n) => n.kind === k),
+    rememberNode: () => {},
   };
   for (const m of data.lacks ?? []) delete ctx[m];
   return ctx;
@@ -107,7 +111,8 @@ export function outcomeJson(v) {
   if (v === null) return { outcome: 'null' };
   if (typeof v === 'boolean') return { outcome: String(v) };
   const { original: _original, ...result } = v;
-  const extra = Object.keys(result).filter((k) => !['targetNodeId', 'confidence', 'resolvedBy'].includes(k));
+  // `edgeKind` and `metadata` since pascal-scope.ts: a paren-less name links a call or a method pointer.
+  const extra = Object.keys(result).filter((k) => !['targetNodeId', 'confidence', 'resolvedBy', 'edgeKind', 'metadata'].includes(k));
   if (extra.length) throw new Error(`a result field the fixtures do not carry: ${extra}`);
   return { outcome: 'result', result };
 }
@@ -553,6 +558,80 @@ async function recordedCases(dist, tmp) {
   return out;
 }
 
+// ---- pascal-scope.ts ----
+
+/** Small Pascal projects shaped like the reference's own tests (the `pascal-*` suites). */
+const PASCAL_PROJECTS = {
+  'pascal-unit': {
+    'A.pas': [
+      'unit A;', 'interface', 'uses B;', 'type',
+      '  TBase = class', '    FOnRun: TNotifyEvent;', '    procedure Run(N: Integer); overload; virtual;', '    procedure Run(A, B: Integer); overload; virtual;',
+      '    function Next: TBase;', '  end;',
+      '  TKid = class(TBase)', '    procedure Run(N: Integer); override;', '  end;',
+      '  TBaseHelper = class helper for TBase', '    procedure Spin(N: Integer = 0);', '  end;',
+      'procedure Delete(I: Integer);', 'implementation',
+      'procedure TBase.Run(N: Integer);', 'begin', '  FOnRun(Self);', 'end;',
+      'procedure TBase.Run(A, B: Integer);', 'begin', '  Run(A);', 'end;',
+      'function TBase.Next: TBase;', 'begin', '  Result := Self;', 'end;',
+      'procedure TKid.Run(N: Integer);', '  procedure Inner;', '  begin', '    Run(1, 2);', '  end;', 'begin',
+      '  inherited;', '  inherited Run(N);', '  inherited Run(1, 2);', '  Inner;', '  Next.Spin(1);', '  Next.Next.Run;', '  Next;', '  if Next <> nil then Inner;',
+      '  FOnRun := Inner;', '  Delete(1);', '  SizeOf(N);', '  Length(\'x\');', '  Max(1, 2);', '  Shared;', 'end;',
+      'procedure TBaseHelper.Spin(N: Integer);', 'begin', 'end;',
+      'procedure Delete(I: Integer);', 'begin', 'end;', 'end.', '',
+    ].join('\r\n'),
+    'B.pas': ['unit B;', 'interface', 'function Max(A, B: Integer): Integer;', 'procedure Shared;', 'implementation',
+      'function Max(A, B: Integer): Integer;', 'begin', '  Result := A;', 'end;', 'procedure Shared;', 'begin', 'end;', 'end.', ''].join('\n'),
+  },
+};
+
+/** The fields of a node the Pascal functions read (the rest left out of the cases). */
+const PASCAL_NODE_FIELDS = ['id', 'kind', 'name', 'qualifiedName', 'filePath', 'language', 'startLine', 'endLine', 'startColumn', 'endColumn', 'signature', 'returnType', 'isStatic'];
+
+/** The routed functions of pascal-scope.ts, by name. */
+const PASCAL_FUNCTIONS = ['isPascalParenlessRef', 'matchPascalParenlessRef', 'isPascalSystemCall', 'matchPascalSystemCall', 'isPascalInheritedCall',
+  'matchPascalInheritedCall', 'matchPascalNestedCall', 'matchPascalHelperCall'];
+
+/**
+ * The Pascal cases: each project extracted with the real extractor, its nodes
+ * and texts the case's data (no recorded answer), every reference of its
+ * files through each routed function's reference on that data; at most 30 a
+ * function a project, every outcome kept.
+ */
+function pascalCases(dist) {
+  const req = createRequire(join(dist, 'index.js'));
+  const { extractFromSource } = req(join(dist, 'extraction/tree-sitter.js'));
+  const ps = req(join(dist, 'resolution/pascal-scope.js'));
+  const out = [];
+  for (const [name, files] of Object.entries(PASCAL_PROJECTS)) {
+    const nodes = [];
+    const refs = [];
+    for (const file of Object.keys(files).sort()) {
+      const result = extractFromSource(file, files[file]);
+      for (const n of result.nodes) nodes.push({ ...Object.fromEntries(PASCAL_NODE_FIELDS.filter((k) => n[k] !== undefined).map((k) => [k, n[k]])), updatedAt: 0 });
+      for (const r of result.unresolvedReferences) {
+        refs.push({ fromNodeId: r.fromNodeId, referenceName: r.referenceName, referenceKind: r.referenceKind, line: r.line, column: r.column, filePath: r.filePath ?? file, language: r.language ?? 'pascal' });
+      }
+    }
+    const data = { nodes, files };
+    for (const fn of PASCAL_FUNCTIONS) {
+      const list = [];
+      for (const r of refs) list.push([fn, `${name} ${r.filePath}:${r.line}:${r.column} ${r.referenceName}`, r, data, ps[`${fn}Reference`](r, dataContext(data))]);
+      const kept = [];
+      const seenKind = new Set();
+      for (const c of list) {
+        const k = JSON.stringify(outcomeJson(c[4]));
+        if (!seenKind.has(k)) {
+          seenKind.add(k);
+          kept.push(c);
+        }
+      }
+      for (const c of list) if (kept.length < 16 && !kept.includes(c)) kept.push(c);
+      out.push(...kept.map(([f, t, r, d]) => [f, t, r, d]));
+    }
+  }
+  return out;
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const tmpAt = args.indexOf('--tmp');
@@ -569,8 +648,9 @@ async function main() {
     resolveSwiftTypePathCall: req(join(dist, 'resolution/swift-type-visibility.js')).resolveSwiftTypePathCallReference,
     resolveViaImport: req(join(dist, 'resolution/import-resolver.js')).resolveViaImportReference,
   };
+  for (const fn of PASCAL_FUNCTIONS) references[fn] = req(join(dist, 'resolution/pascal-scope.js'))[`${fn}Reference`];
   const cases = [];
-  for (const [fn, title, r, data, recorded] of [...writtenCases(), ...(await recordedCases(dist, tmp))]) {
+  for (const [fn, title, r, data, recorded] of [...writtenCases(), ...(await recordedCases(dist, tmp)), ...pascalCases(dist)]) {
     // The answers resolveCppAliasedType gives on the case's data, for the port's data context.
     if (fn === 'matchCppConstructor' && !data.answers) {
       const m = r.referenceName.match(/^(.*)::([^:]+)\/(\d+)$/);

@@ -665,6 +665,8 @@ const NO_WRITES: [string, unknown][] = [];
 type Effect = [number, string];
 const NO_EFFECTS: Effect[] = [];
 const NOTE_MODULE_CONFIG_FILE = RESOLVE_MEMBERS.indexOf('noteModuleConfigFile');
+/** `rememberNode` as an effect (pascal-scope.ts): the node as `{"$node":[handle,index],"id":…}`. */
+const REMEMBER_NODE = RESOLVE_MEMBERS.indexOf('rememberNode');
 
 type KernelAnswer =
   | { kind: 'answer'; value: unknown; writes: [string, unknown][]; effects?: Effect[] }
@@ -808,7 +810,62 @@ function performEffects(context: ResolutionContext | undefined, effects: readonl
   if (!context || !effects) return;
   for (const [member, arg] of effects) {
     if (member === NOTE_MODULE_CONFIG_FILE) context.noteModuleConfigFile?.(arg);
-    else throw new Error(`an effect of member ${member} the route does not perform`);
+    else if (member === REMEMBER_NODE) {
+      const node = nodeOfEffect(arg, context);
+      if (node) context.rememberNode?.(node);
+    } else throw new Error(`an effect of member ${member} the route does not perform`);
+  }
+}
+
+/**
+ * The node a `rememberNode` effect names: the very object the route encoded
+ * (what the reference would have handed the resolver), else, when its array
+ * is gone, the context's row of the id (the resolver's cache then already
+ * holds an object of that id, and keeps it).
+ */
+function nodeOfEffect(arg: string, context: ResolutionContext): Node | null {
+  const o = JSON.parse(arg) as { $node?: [number, number]; id?: string };
+  const node = o.$node ? handles.get(o.$node[0])?.deref()?.[o.$node[1]] : undefined;
+  if (node && node.id === o.id) return node;
+  return typeof o.id === 'string' ? (context.getNodeById?.(o.id) ?? null) : null;
+}
+
+/** The id a `rememberNode` effect names. */
+function idOfEffect(arg: string): string {
+  return String((JSON.parse(arg) as { id?: string }).id);
+}
+
+/**
+ * Check mode's comparison of `rememberNode` (shared by every form of the
+ * route): the ids the reference handed the resolver, in order, against those
+ * the kernel's run handed it through the host (none, for a port that returns
+ * them as effects) followed by its `rememberNode` effects. Null when equal.
+ */
+function rememberedDifference(remembered: readonly string[], rememberedByHost: readonly string[], effects: readonly Effect[] | undefined): string | null {
+  const kernelRemembered = [...rememberedByHost, ...(effects ?? []).filter(([m]) => m === REMEMBER_NODE).map(([, a]) => idOfEffect(a))];
+  return remembered.join('\0') === kernelRemembered.join('\0') ? null : `the reference remembered ${show(remembered)}, the kernel ${show(kernelRemembered)}`;
+}
+
+/**
+ * Run `fn` with `context.rememberNode` recording the id of each node it is
+ * handed, in order: calling it still (`pass`, the reference's run) or not
+ * (the kernel's run in check mode, whose effects are compared, never made a
+ * second time). A context without the member runs `fn` as it is.
+ */
+function recordingRemembered<T>(context: ResolutionContext | undefined, into: string[], pass: boolean, fn: () => T): T {
+  const c = context as unknown as Record<string, unknown> | undefined;
+  const original = c?.rememberNode;
+  if (!c || typeof original !== 'function') return fn();
+  const own = Object.prototype.hasOwnProperty.call(c, 'rememberNode');
+  c.rememberNode = (node: Node): unknown => {
+    into.push(node.id);
+    return pass ? (original as (n: Node) => unknown).call(c, node) : undefined;
+  };
+  try {
+    return fn();
+  } finally {
+    if (own) c.rememberNode = original;
+    else delete c.rememberNode;
   }
 }
 
@@ -906,6 +963,13 @@ export function flushKernelRouteCounts(): void {
       branches = b === undefined ? undefined : JSON.parse(b);
     } catch {
       branches = undefined;
+    }
+    // The Pascal port's answers by branch too, counted in the kernel.
+    try {
+      const text = getKernel()?.debugResolvePascalBranches?.();
+      if (text) branches = { ...((branches as Record<string, number> | undefined) ?? {}), ...JSON.parse(text) };
+    } catch {
+      // Nothing counted.
     }
     fs.appendFileSync(file, JSON.stringify({ pid: process.pid, thread: threadId, main: isMainThread, counts: now, helpers: kernelHelperCounts(), defers: kernelDeferralReasons(), branches }) + '\n');
   } catch {
@@ -1093,6 +1157,8 @@ function route<R>(
       c.deferred++;
       noteDeferral(name, got.reason);
     }
+    // pascal-scope.ts: the reference answers this call, so it gets the view's history first.
+    handOverPascal(name, context, true);
     return tally(c, call(ref, context));
   };
 }
@@ -1143,14 +1209,18 @@ function checked<R>(
   if (journal && session!.id === 0) session!.id = newId(kernel);
   if (journal) kernel.resolveCheckBegin!(session!.id);
   let want: R;
+  // `rememberNode`: the nodes the reference hands the resolver, in order.
+  const remembered: string[] = [];
   try {
-    want = recordingEffects(context, noted, () => reference(ref, context));
+    want = recordingRemembered(context, remembered, true, () => recordingEffects(context, noted, () => reference(ref, context)));
   } catch (error) {
     // The reference's entries stay (the frame closes as if the kernel deferred).
     if (journal) {
       kernel.resolveCheckSwap!(session!.id);
       kernel.resolveCheckEnd!(session!.id, true);
     }
+    // pascal-scope.ts: the kernel never ran this call, whose reference filled memos before it threw.
+    handOverPascal(name, context, false);
     throw error;
   }
   if (journal) kernel.resolveCheckSwap!(session!.id);
@@ -1160,10 +1230,12 @@ function checked<R>(
   // What the kernel's run noted through the host (a member answered by the
   // reference's code), beside the effects its record returns.
   const notedByHost: string[] = [];
+  // A node the kernel's run handed the resolver through the host (none: a port returns it as an effect).
+  const rememberedByHost: string[] = [];
   const savedMode = scopedMode;
   scopedMode = 'on';
   try {
-    got = recordingEffects(context, notedByHost, () => runKernel(kernel, id, ref, context));
+    got = recordingRemembered(context, rememberedByHost, false, () => recordingEffects(context, notedByHost, () => runKernel(kernel, id, ref, context)));
   } finally {
     scopedMode = savedMode;
     restore(ref, after);
@@ -1172,6 +1244,8 @@ function checked<R>(
   if (got.kind === 'defer') {
     c.deferred++;
     noteDeferral(name, got.reason);
+    // pascal-scope.ts: the kernel's history lost this run; its later calls of the view defer.
+    handOverPascal(name, context, false);
     return want;
   }
   if (got.kind === 'failed') {
@@ -1191,6 +1265,7 @@ function checked<R>(
     const b = [...new Set(kernelNoted)].sort();
     if (a.join('\0') !== b.join('\0')) why = `the reference noted ${show(a)}, the kernel ${show(b)}`;
   }
+  if (why === null) why = rememberedDifference(remembered, rememberedByHost, got.effects);
   if (why !== null) {
     c.differences++;
     throw new KernelResolveDifference(name, ref, why);
@@ -1412,6 +1487,136 @@ export function releaseKernelViews(base: ResolutionContext): void {
   } catch {
     // Nothing kept to drop.
   }
+  // The Pascal scope's memos of the views go with them too.
+  try {
+    getKernel()?.resolveDropPascalMemosExcept?.(session.id, viewIds.get(base) ?? 0);
+  } catch {
+    // Nothing kept to drop.
+  }
+}
+
+// ---------------------------------------------------------------------------
+// pascal-scope.ts
+// ---------------------------------------------------------------------------
+
+/**
+ * The reference dropped the Pascal scope's memos of `context`
+ * (`clearPascalScopeMemos`): the kernel's of that view go too, so they live
+ * exactly as long as the reference's (not for the session's epoch).
+ */
+/**
+ * The Pascal functions whose port keeps the Pascal scope's memos. Two of those
+ * memos answer from history (`nestedInScope`, `subjectTypes`: the first
+ * reference to ask a key decides its value), so once a call of a view is
+ * answered by the reference alone, the two engines' histories part. The first
+ * such call of a view hands the history over (`handOverPascal`).
+ */
+const PASCAL_MEMO_FUNCTIONS: ReadonlySet<string> = new Set([
+  'matchPascalParenlessRef', 'isPascalSystemCall', 'matchPascalSystemCall', 'matchPascalInheritedCall', 'matchPascalNestedCall',
+  'matchPascalHelperCall', 'gatePascalCall',
+]);
+/**
+ * pascal-scope.ts' adoption of a view's history into its memos, added by that
+ * module as it loads (it imports this one). Every instance of it is kept and
+ * each adopts: a second instance of the module over this one (a test that
+ * compiles it again to reach its internals) keeps memos of its own, and only
+ * the instance whose reference answers the context reads its entries.
+ */
+const pascalHistoryAdopters = new Set<(context: ResolutionContext, entries: [string, string, unknown][]) => void>();
+export function addPascalHistoryAdopter(adopt: (context: ResolutionContext, entries: [string, string, unknown][]) => void): void {
+  pascalHistoryAdopters.add(adopt);
+}
+
+/**
+ * A Pascal call of `context`'s view the kernel did not answer. The kernel
+ * marks the view handed over (every later call of it defers, counted under its
+ * own reason), and with `adopt` (the route on: the reference answers this call
+ * and every later one) answers the view's entries of the two history memos,
+ * which the reference's memos of the same context object adopt before it runs:
+ * the reference then holds the whole history the kernel's answers built. In
+ * check mode (no adoption: the reference ran every call itself) the mark alone
+ * keeps a later call from being compared against a kernel history that lost
+ * this run. The mark goes with the view's memos. The kernel answers the
+ * history the first time only: a view handed over is asked again by each of
+ * its later calls.
+ */
+function handOverPascal(name: string, context: ResolutionContext | undefined, adopt: boolean): void {
+  if (!context || !PASCAL_MEMO_FUNCTIONS.has(name)) return;
+  const session = sessionOfContext.get(context);
+  const kernel = getKernel();
+  if (!session || session.ended || !session.keeps || !kernel?.resolvePascalHandOver) return;
+  // The session and the view get their ids here when the kernel has not run on them yet (a reference
+  // that threw in check mode, a result the kernel cannot hold): the mark must meet the kernel's first run.
+  if (session.id === 0) session.id = newId(kernel);
+  const view = viewOf(kernel, context);
+  let text: string | undefined;
+  try {
+    text = kernel.resolvePascalHandOver(session.id, view, adopt);
+  } catch {
+    // The kernel could not mark the view (it holds no such session any more): nothing was handed over.
+    noteDeferral(name, 'the hand-over of the Pascal history failed');
+    return;
+  }
+  // The history comes once a view; every later call of it gets none.
+  if (!adopt || !text || text === '[]') return;
+  const entries = JSON.parse(text) as [string, string, unknown][];
+  for (const adopter of pascalHistoryAdopters) adopter(context, entries);
+}
+
+export function dropKernelPascalMemos(context: ResolutionContext): void {
+  const session = sessionOfContext.get(context);
+  const view = viewIds.get(context);
+  if (!session || session.id === 0 || view === undefined) return;
+  try {
+    getKernel()?.resolveDropPascalMemos?.(session.id, view);
+  } catch {
+    // Nothing kept to drop.
+  }
+}
+
+/** Test support: per view of `context`'s session, the entries its Pascal memos hold (`[[view, entries], …]`). */
+export function kernelPascalMemoSizes(context: ResolutionContext): [number, number][] {
+  const session = sessionOfContext.get(context);
+  if (!session || session.id === 0) return [];
+  return JSON.parse(getKernel()?.debugResolvePascalMemos?.(session.id) ?? '[]') as [number, number][];
+}
+
+/** What `debugResolvePascalGate` answers: the gate's answer (`'same'`, null, a result without `original`, or `{ defer }`) and its effects. */
+export interface PascalGateAnswer {
+  answer: 'same' | null | { defer: string } | Omit<ResolvedRef, 'original'>;
+  effects: [string, string][];
+}
+
+/**
+ * `gatePascalCall(result, ref, context)` run in the kernel on the context the
+ * reference reads, as a routed call runs (the hand-over, the session, the
+ * view): a debug step beside the gate form (`routedGate`), which routes it.
+ * Proof and test support; the reference is never answered from it.
+ */
+export function runKernelPascalGate(result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext): PascalGateAnswer | null {
+  const kernel = getKernel();
+  if (!kernel?.debugResolvePascalGate) return null;
+  let session = sessionOfContext.get(context);
+  if (!session || session.ended) session = ANONYMOUS;
+  if (session.id === 0) session.id = newId(kernel);
+  if (!begin(kernel, session, ref)) return { answer: { defer: 'a reference the kernel cannot hold exactly' }, effects: [] };
+  const saved = frame;
+  const here: Frame = { context, ref, iterators: null };
+  frame = here;
+  try {
+    const keeps = session.keeps;
+    const text = kernel.debugResolvePascalGate(session.id, session.begun!.serial, keeps, viewOf(kernel, context), keeps ? textViewOf(kernel, context) : 0,
+      session.epoch, session.generation, presenceOf(context, keeps), resolvedJson(result)!, host);
+    return JSON.parse(text) as PascalGateAnswer;
+  } finally {
+    frame = saved;
+    if (here.iterators) for (const it of here.iterators.values()) it.return?.();
+  }
+}
+
+/** Perform a debug gate run's effects on the context, through the route's own `performEffects` (proof and test support). */
+export function performKernelEffects(context: ResolutionContext, effects: [string, string][]): void {
+  performEffects(context, effects.map(([m, a]) => [RESOLVE_MEMBERS.indexOf(m as never), a] as Effect));
 }
 
 /**
@@ -1620,6 +1825,7 @@ export function routedGate(
         typeof resolved.confidence !== 'number') {
       c.deferred++;
       noteDeferral(name, 'a result the kernel cannot hold exactly');
+      handOverPascal(name, context, true);
       return tallyGate(c, resolved, reference(resolved, ref, context));
     }
     if (mode === 'check') return tallyGate(c, resolved, checkedGate(name, c, kernel, id!, resolved, ref, context, reference));
@@ -1639,6 +1845,7 @@ export function routedGate(
       c.deferred++;
       noteDeferral(name, got.reason);
     }
+    handOverPascal(name, context, true);
     return tallyGate(c, resolved, reference(resolved, ref, context));
   };
 }
@@ -1663,13 +1870,17 @@ function checkedGate(
   if (journal && session!.id === 0) session!.id = newId(kernel);
   if (journal) kernel.resolveCheckBegin!(session!.id);
   let want: ResolvedRef | null;
+  // pascal-scope.ts: the nodes each side hands `rememberNode`, compared in order (the helpers `checked` uses).
+  const remembered: string[] = [];
+  const rememberedByHost: string[] = [];
   try {
-    want = recordingEffects(context, noted, () => reference(resolved, ref, context));
+    want = recordingRemembered(context, remembered, true, () => recordingEffects(context, noted, () => reference(resolved, ref, context)));
   } catch (error) {
     if (journal) {
       kernel.resolveCheckSwap!(session!.id);
       kernel.resolveCheckEnd!(session!.id, true);
     }
+    handOverPascal(name, context, false);
     throw error;
   }
   if (journal) kernel.resolveCheckSwap!(session!.id);
@@ -1680,7 +1891,7 @@ function checkedGate(
   const savedMode = scopedMode;
   scopedMode = 'on';
   try {
-    got = recordingEffects(context, notedByHost, () => runKernelGate(kernel, id, resolved, ref, context));
+    got = recordingRemembered(context, rememberedByHost, false, () => recordingEffects(context, notedByHost, () => runKernelGate(kernel, id, resolved, ref, context)));
   } finally {
     scopedMode = savedMode;
     restore(ref, after);
@@ -1689,6 +1900,8 @@ function checkedGate(
   if (got.kind === 'defer') {
     c.deferred++;
     noteDeferral(name, got.reason);
+    // pascal-scope.ts: the kernel's history lost this run; its later calls of the view defer.
+    handOverPascal(name, context, false);
     return want;
   }
   if (got.kind === 'failed') {
@@ -1696,6 +1909,7 @@ function checkedGate(
     throw new KernelResolveDifference(name, ref, `the kernel failed: ${String(got.error)}`);
   }
   let why = gateDifference(want, got, resolved);
+  if (why === null) why = rememberedDifference(remembered, rememberedByHost, got.effects);
   if (why === null && !sameState(before, after)) why = `the reference wrote to the reference object: ${show(after)}`;
   if (why === null && !sameState(resultBefore, { ...resolved })) why = 'the result object was written to';
   if (why === null) {

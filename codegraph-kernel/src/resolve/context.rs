@@ -417,6 +417,15 @@ pub trait Context {
     fn seam_memos(&self) -> Option<Rc<super::seam_gates::SeamMemos>> {
         None
     }
+
+    // ---- pascal-scope.ts (resolve/pascal_scope.rs) ----
+
+    /// The Pascal scope's memos of this context object (`PascalMemos`), kept
+    /// as long as the reference keeps its own (until `clearPascalScopeMemos`,
+    /// or the view goes); `None` for a context that keeps nothing.
+    fn pascal_memos(&self) -> Option<Rc<super::pascal_scope::PascalMemos>> {
+        None
+    }
 }
 
 /// The host functions (unported dependencies, and the process values a port

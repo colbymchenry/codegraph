@@ -54,6 +54,7 @@ import { isCppConstructorRef, isCppConstructorRefReference, matchCppConstructor,
 import { matchShopifyThemeFile, matchShopifyThemeFileReference } from '../src/resolution/shopify-themes';
 import { resolveViaImport, resolveViaImportReference } from '../src/resolution/import-resolver';
 import { resolveSwiftTypePathCall, resolveSwiftTypePathCallReference } from '../src/resolution/swift-type-visibility';
+import * as pascal from '../src/resolution/pascal-scope';
 import { blankStringContents, REGEX_START_BEFORE, stripCommentsForRegex } from '../src/resolution/strip-comments';
 import { shopifyThemeRoot } from '../src/extraction/grammars';
 import type { ResolutionContext, UnresolvedRef } from '../src/resolution/types';
@@ -75,6 +76,15 @@ const ROUTED: Record<string, Fn> = {
   matchShopifyThemeFile,
   resolveViaImport,
   resolveSwiftTypePathCall,
+  // pascal-scope.ts
+  isPascalParenlessRef: (ref) => pascal.isPascalParenlessRef(ref),
+  matchPascalParenlessRef: pascal.matchPascalParenlessRef,
+  isPascalSystemCall: pascal.isPascalSystemCall,
+  matchPascalSystemCall: pascal.matchPascalSystemCall,
+  isPascalInheritedCall: (ref) => pascal.isPascalInheritedCall(ref),
+  matchPascalInheritedCall: pascal.matchPascalInheritedCall,
+  matchPascalNestedCall: pascal.matchPascalNestedCall,
+  matchPascalHelperCall: pascal.matchPascalHelperCall,
 };
 const REFERENCE: Record<string, Fn> = {
   isJsSuperCallSite: isJsSuperCallSiteReference,
@@ -84,6 +94,15 @@ const REFERENCE: Record<string, Fn> = {
   matchShopifyThemeFile: matchShopifyThemeFileReference,
   resolveViaImport: resolveViaImportReference,
   resolveSwiftTypePathCall: resolveSwiftTypePathCallReference,
+  // pascal-scope.ts
+  isPascalParenlessRef: (ref) => pascal.isPascalParenlessRefReference(ref),
+  matchPascalParenlessRef: pascal.matchPascalParenlessRefReference,
+  isPascalSystemCall: pascal.isPascalSystemCallReference,
+  matchPascalSystemCall: pascal.matchPascalSystemCallReference,
+  isPascalInheritedCall: (ref) => pascal.isPascalInheritedCallReference(ref),
+  matchPascalInheritedCall: pascal.matchPascalInheritedCallReference,
+  matchPascalNestedCall: pascal.matchPascalNestedCallReference,
+  matchPascalHelperCall: pascal.matchPascalHelperCallReference,
 };
 
 interface Case { fn: string; title: string; ref: UnresolvedRef; context: Record<string, unknown>; expected: unknown }
@@ -129,7 +148,10 @@ describe.skipIf(!kernelBuilt)('resolution in the native kernel', () => {
     const info = getKernel()!.contractInfo();
     expect(info.resolve).toEqual(['isCppConstructorRef', 'matchCppConstructor', 'matchShopifyThemeFile', 'isJsSuperCallSite', 'matchJsSuperCall', 'resolveImportPath', 'resolveViaImport',
       // The seam gates (the gate form, held by kernel-resolve-seam-gates.test.ts) and a call through a Swift type path.
-      'gateTypeParameter', 'preferPythonImplementation', 'gateSwiftTypeTarget', 'resolveSwiftTypePathCall']);
+      'gateTypeParameter', 'preferPythonImplementation', 'gateSwiftTypeTarget', 'resolveSwiftTypePathCall',
+      // pascal-scope.ts
+      'isPascalParenlessRef', 'matchPascalParenlessRef', 'isPascalSystemCall', 'matchPascalSystemCall', 'isPascalInheritedCall',
+      'matchPascalInheritedCall', 'matchPascalNestedCall', 'matchPascalHelperCall', 'gatePascalCall']);
     expect(info.resolveMembers).toEqual([...RESOLVE_MEMBERS]);
     expect(RESOLVE_MEMBERS.length).toBe(42);
     expect(info.resolveHelpers).toEqual([

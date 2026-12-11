@@ -111,7 +111,7 @@ for (const project of projects) {
     const helperTotal = Object.values(helpers).reduce((a, b) => a + b, 0);
     if (helperTotal > 0) console.log(`  host helper calls: ${helperTotal} (${Object.entries(helpers).sort((a, b) => b[1] - a[1]).map(([h, n]) => `${h} ${n}`).join(', ')})`);
     for (const [why, n] of Object.entries(defers).sort((a, b) => b[1] - a[1]).slice(0, 10)) console.log(`  deferred ${n}: ${why}`);
-    // The seam gates' branches (RES-9), each as often as it answered.
+    // The branches the ports answered through (the seam gates', the Pascal scope's), each as often as it answered.
     for (const [b, n] of Object.entries(branches).sort()) {
       console.log(`  branch ${b}: ${n}`);
       allBranches[b] = (allBranches[b] ?? 0) + n;

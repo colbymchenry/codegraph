@@ -128,6 +128,12 @@ pub struct Session {
     /// (`clearImportResolverMemos` -> `drop_import_memos`) or the session
     /// ends, never by the epoch or the budget (see import_path.rs).
     pub import_memos: HashMap<u32, Rc<super::import_path::ImportMemos>>,
+    /// The Pascal scope's memos of each view (`PascalMemos`): kept
+    /// until the route says the reference dropped its own
+    /// (`clearPascalScopeMemos` -> `drop_pascal_memos`; the views at
+    /// `releaseKernelViews` -> `drop_pascal_memos_except`) or the session
+    /// ends, never by the epoch or the budget.
+    pub pascal_memos: HashMap<u32, Rc<super::pascal_scope::PascalMemos>>,
     /// Module configuration parsed once per epoch, by the identity of the
     /// object the route wrote it from (kind 0 an alias map, 1 workspace packages).
     parsed: HashMap<(u8, u64), Rc<dyn std::any::Any>>,
@@ -303,6 +309,52 @@ pub fn seam_memo_sizes(id: u32) -> Vec<(u32, [usize; 3])> {
         let mut v: Vec<(u32, [usize; 3])> = s.borrow().get(&id).map_or(Vec::new(), |x| x.seam_memos.iter().map(|(k, m)| (*k, m.sizes())).collect());
         v.sort_by_key(|(k, _)| *k);
         v
+    })
+}
+
+/// The reference dropped the Pascal scope's memos of a context object
+/// (`clearPascalScopeMemos`): the session's of that view go too.
+pub fn drop_pascal_memos(id: u32, view: u32) {
+    SESSIONS.with(|s| {
+        if let Some(session) = s.borrow_mut().get_mut(&id) {
+            session.pascal_memos.remove(&view);
+        }
+    });
+}
+
+/// The resolver dropped every view of the session but `keep` (`clearCaches`):
+/// the Pascal memos of those views go with them. `keep` 0 keeps none.
+pub fn drop_pascal_memos_except(id: u32, keep: u32) {
+    SESSIONS.with(|s| {
+        if let Some(session) = s.borrow_mut().get_mut(&id) {
+            session.pascal_memos.retain(|view, _| *view == keep);
+        }
+    });
+}
+
+/// A Pascal call of view `view` deferred: the view is marked handed over (its
+/// later calls defer), and with `export` its history memos are answered as
+/// JSON for the reference to adopt (`PascalMemos::history_json`) the first time
+/// it is asked with `export`; `[]` after that and when the view keeps none yet.
+pub fn pascal_hand_over(id: u32, view: u32, export: bool) -> String {
+    SESSIONS.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(session) = s.get_mut(&id) else { return "[]".to_string() };
+        let memos = session.pascal_memos.entry(view).or_default().clone();
+        memos.handed_over.set(true);
+        // Once a view: every later call of it defers and asks again, and the history has not changed.
+        if export && !memos.history_exported.replace(true) { memos.history_json() } else { "[]".to_string() }
+    })
+}
+
+/// Per view of session `id`, the entries its Pascal memos hold (test support), by view id.
+pub fn pascal_memo_sizes(id: u32) -> Vec<(u32, usize)> {
+    SESSIONS.with(|s| {
+        s.borrow().get(&id).map_or(Vec::new(), |v| {
+            let mut out: Vec<(u32, usize)> = v.pascal_memos.iter().map(|(view, m)| (*view, m.entries())).collect();
+            out.sort_by_key(|x| x.0);
+            out
+        })
     })
 }
 
@@ -1386,6 +1438,13 @@ impl Context for JsContext<'_> {
                 })
                 .clone()
         }))
+    }
+    fn pascal_memos(&self) -> Option<Rc<super::pascal_scope::PascalMemos>> {
+        if !self.keeps {
+            return None;
+        }
+        let view = self.view;
+        Some(with_session(self.session, |s| s.pascal_memos.entry(view).or_default().clone()))
     }
     fn helper(&self, h: Helper, arg: &str) -> Option<Option<Json>> {
         match self.call(HELPER_BASE + h as u32, Some(arg), None, None) {

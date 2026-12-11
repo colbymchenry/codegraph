@@ -46,6 +46,7 @@ import type { Node } from '../types';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
 import { declaredSupertypes } from './name-matcher';
 import { PASCAL_SYSTEM_NAMES } from '../extraction/languages/pascal-system';
+import { addPascalHistoryAdopter, dropKernelPascalMemos, routed, routedGate, routedOnReference } from './kernel-route';
 
 type Mode = 'call' | 'read' | 'ref' | 'recv' | 'args';
 interface Found {
@@ -74,12 +75,12 @@ const RTL_PROCEDURAL_TYPES: ReadonlySet<string> = new Set([
 const MAX_HIERARCHY_DEPTH = 8;
 
 /** Whether `ref` is a paren-less Pascal name (see the file comment), which only this module resolves. */
-export function isPascalParenlessRef(ref: UnresolvedRef): boolean {
+export function isPascalParenlessRefReference(ref: UnresolvedRef): boolean {
   return ref.language === 'pascal' && ref.referenceKind === 'references' && PARENLESS.test(ref.referenceName);
 }
 
 /** The routine a paren-less Pascal name reaches in its scope, or null (see the file comment). */
-export function matchPascalParenlessRef(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+export function matchPascalParenlessRefReference(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   const m = PARENLESS.exec(ref.referenceName);
   if (!m) return null;
   let mode = m[1] as Mode;
@@ -135,7 +136,7 @@ export function matchPascalParenlessRef(ref: UnresolvedRef, context: ResolutionC
 }
 
 /** Whether `ref` is a bare Pascal call to one of the System unit's names (see PASCAL_SYSTEM_NAMES). */
-export function isPascalSystemCall(ref: UnresolvedRef, context: ResolutionContext): boolean {
+export function isPascalSystemCallReference(ref: UnresolvedRef, context: ResolutionContext): boolean {
   return ref.language === 'pascal' && ref.referenceKind === 'calls' && PASCAL_SYSTEM_NAMES.has(ref.referenceName.toLowerCase()) &&
     isBareCall(ref, context);
 }
@@ -161,7 +162,7 @@ function isBareCall(ref: UnresolvedRef, context: ResolutionContext): boolean {
  * (`{$IFNDEF UNICODE} UnicodeString = WideString; {$ENDIF}`): the code is
  * most likely built with one that has it.
  */
-export function matchPascalSystemCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+export function matchPascalSystemCallReference(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   const decl = declarationInScope(ref.referenceName.toLowerCase(), classOfCall(ref, context), ref, context);
   if (!decl) return null;
   if (DATA_KINDS.has(decl.node.kind) && !isProceduralData(decl.node, context)) return null;
@@ -178,7 +179,7 @@ export function matchPascalSystemCall(ref: UnresolvedRef, context: ResolutionCon
 const INHERITED = /^\{inherited(?:\/(\d+))?@([^}]+)\}\.([A-Za-z_]\w*)$/;
 
 /** Whether `ref` is a Pascal `inherited` call (see INHERITED), which only this module resolves. */
-export function isPascalInheritedCall(ref: UnresolvedRef): boolean {
+export function isPascalInheritedCallReference(ref: UnresolvedRef): boolean {
   return ref.language === 'pascal' && ref.referenceKind === 'calls' && INHERITED.test(ref.referenceName);
 }
 
@@ -193,7 +194,7 @@ export function isPascalInheritedCall(ref: UnresolvedRef): boolean {
  * property, a field), when none of the project's ancestors declares it (the
  * RTL's `TComponent.Create`), or when no overload takes the arguments.
  */
-export function matchPascalInheritedCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+export function matchPascalInheritedCallReference(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   const m = INHERITED.exec(ref.referenceName);
   if (!m) return null;
   const cls = classByQualifiedName(m[2]!, ref.filePath!, context);
@@ -308,9 +309,9 @@ function inheritedAncestry(cls: Node, context: ResolutionContext): Node[] {
  * A call that landed on a routine reaches the overload its arguments fit
  * (pascalOverloadFor).
  */
-export function gatePascalCall(result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+export function gatePascalCallReference(result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   // An `inherited` call is settled where it is matched, overload included.
-  if (isPascalInheritedCall(ref)) return result;
+  if (isPascalInheritedCallReference(ref)) return result;
   const target = context.getNodeById?.(result.targetNodeId);
   if (!target) return result;
   const bare = isBareCall(ref, context);
@@ -955,7 +956,7 @@ function routineNode(id: string, context: ResolutionContext): Node | null {
  * the units it uses. Undefined when that scope holds no routine of the name,
  * for the other strategies to resolve.
  */
-export function matchPascalNestedCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | undefined {
+export function matchPascalNestedCallReference(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | undefined {
   if (ref.language !== 'pascal' || ref.referenceKind !== 'calls' || !isBareCall(ref, context)) return undefined;
   const lower = ref.referenceName.toLowerCase();
   let found = nestedRoutineInScope(lower, ref, context);
@@ -1863,9 +1864,44 @@ function pascalNamed(lower: string, context: ResolutionContext): Node[] {
   return nodes;
 }
 
+/**
+ * The native kernel's history of a view (`nestedInScope`, `subjectTypes`: see
+ * `handOverPascal` in kernel-route.ts), adopted when a call of the view
+ * deferred and this module answers it: each key this context's memos don't
+ * hold yet takes the kernel's value, a node by its id through the context.
+ * An entry whose node the context does not give is left out: the reference then decides that
+ * key itself.
+ */
+function adoptPascalHistory(context: ResolutionContext, entries: [string, string, unknown][]): void {
+  const m = memos(context);
+  for (const [memo, key, value] of entries) {
+    if (memo === 'nested') {
+      if (m.nestedInScope.has(key)) continue;
+      if (value === null) {
+        m.nestedInScope.set(key, null);
+        continue;
+      }
+      const v = value as { id: string; resolvedBy: Found['resolvedBy']; confidence: number };
+      const node = context.getNodeById?.(v.id);
+      if (node) m.nestedInScope.set(key, { node, resolvedBy: v.resolvedBy, confidence: v.confidence });
+    } else if (memo === 'subject') {
+      if (m.subjectTypes.has(key)) continue;
+      if (value === null) {
+        m.subjectTypes.set(key, null);
+        continue;
+      }
+      const node = context.getNodeById?.(value as string);
+      if (node) m.subjectTypes.set(key, node);
+    }
+  }
+}
+addPascalHistoryAdopter(adoptPascalHistory);
+
 /** Drops this module's per-context memos (the resolver clears them between runs). */
 export function clearPascalScopeMemos(context: ResolutionContext): void {
   MEMOS.delete(context);
+  // The native kernel's port keeps the same memos for the same context object.
+  dropKernelPascalMemos(context);
 }
 
 /**
@@ -2073,7 +2109,7 @@ function ownMember(cls: Node, lower: string, context: ResolutionContext): Node |
  * before: a name no helper declares, a receiver whose type isn't read, a
  * method its type doesn't reach.
  */
-export function matchPascalHelperCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | undefined {
+export function matchPascalHelperCallReference(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | undefined {
   if (ref.language !== 'pascal' || ref.referenceKind !== 'calls') return undefined;
   const dot = ref.referenceName.lastIndexOf('.');
   if (dot <= 0) return undefined;
@@ -2803,3 +2839,46 @@ function routineKeyword(routine: Node, context: ResolutionContext): string | nul
   memo.set(routine.id, keyword);
   return keyword;
 }
+
+// ---------------------------------------------------------------------------
+// The native kernel's port (codegraph-kernel/src/resolve/pascal_scope.rs)
+// ---------------------------------------------------------------------------
+// Each function above is the reference (the definition of correct); the
+// names the resolver calls are routed to the port, each behind a gate that is
+// exactly the function's own first refusals (its language, its kind, the
+// shape of its name), which check mode proves (docs/design/kernel-resolution.md).
+
+/** A bare name's shape (`isBareCall`'s first refusal). */
+const BARE_NAME = /^[A-Za-z_]\w*$/;
+
+export const isPascalParenlessRef = routedOnReference('isPascalParenlessRef',
+  (ref) => ref.language === 'pascal' && ref.referenceKind === 'references', isPascalParenlessRefReference, false);
+export const matchPascalParenlessRef = routed('matchPascalParenlessRef',
+  (ref) => PARENLESS.test(ref.referenceName), matchPascalParenlessRefReference, null);
+export const isPascalSystemCall = routed('isPascalSystemCall',
+  (ref) => ref.language === 'pascal' && ref.referenceKind === 'calls' && PASCAL_SYSTEM_NAMES.has(ref.referenceName.toLowerCase()),
+  isPascalSystemCallReference, false);
+export const matchPascalSystemCall = routed('matchPascalSystemCall', () => true, matchPascalSystemCallReference, null);
+export const isPascalInheritedCall = routedOnReference('isPascalInheritedCall',
+  (ref) => ref.language === 'pascal' && ref.referenceKind === 'calls', isPascalInheritedCallReference, false);
+export const matchPascalInheritedCall = routed('matchPascalInheritedCall',
+  (ref) => INHERITED.test(ref.referenceName), matchPascalInheritedCallReference, null);
+export const matchPascalNestedCall = routed('matchPascalNestedCall',
+  (ref) => ref.language === 'pascal' && ref.referenceKind === 'calls' && BARE_NAME.test(ref.referenceName),
+  matchPascalNestedCallReference, undefined);
+export const matchPascalHelperCall = routed('matchPascalHelperCall',
+  (ref) => ref.language === 'pascal' && ref.referenceKind === 'calls' && ref.referenceName.lastIndexOf('.') > 0,
+  matchPascalHelperCallReference, undefined);
+
+/**
+ * `gatePascalCall`'s own first refusal that reads the reference alone (its
+ * first statement): an `inherited` call keeps the result it was handed. The
+ * gate form's (`routedGate`): the port answers Keep, Null or a Retarget, and
+ * its `rememberNode` calls ride as effects. The gate does not look at the
+ * result it is handed: the resolver returns before the gate when that result
+ * is null, so the gate is never handed one, and the route gate tests the
+ * reference alone.
+ */
+const mayGatePascalCall = (_resolved: ResolvedRef | null, ref: UnresolvedRef): boolean => !isPascalInheritedCallReference(ref);
+export const gatePascalCall = routedGate('gatePascalCall', mayGatePascalCall,
+  (resolved, ref, context) => gatePascalCallReference(resolved!, ref, context));

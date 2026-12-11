@@ -79,6 +79,14 @@ pub mod python_overloads;
 pub mod seam_gates;
 pub mod swift_type_visibility;
 pub mod type_parameters;
+// Pascal's scope rules (pascal-scope.ts): the paren-less names, the
+// System unit's names, `inherited`, nested routines, helpers, `with` subjects
+// and the result gate; its readers of a text and its patterns by hand.
+pub mod pascal_fast;
+pub mod pascal_scope;
+pub mod pascal_steps;
+pub mod pascal_text;
+pub mod pascal_with;
 
 use context::Context;
 use outcome::{Outcome, Ref};
@@ -86,7 +94,7 @@ use outcome::{Outcome, Ref};
 /// The functions this binary answers, by the reference's name, in the order
 /// `resolveRun` numbers them (`contractInfo().resolve`). Append only within
 /// one binary's life; the route numbers them by this list, not by its own.
-pub const RESOLVE: [&str; 11] = [
+pub const RESOLVE: [&str; 20] = [
     "isCppConstructorRef",
     "matchCppConstructor",
     "matchShopifyThemeFile",
@@ -99,6 +107,17 @@ pub const RESOLVE: [&str; 11] = [
     "preferPythonImplementation",
     "gateSwiftTypeTarget",
     "resolveSwiftTypePathCall",
+    // pascal-scope.ts
+    "isPascalParenlessRef",
+    "matchPascalParenlessRef",
+    "isPascalSystemCall",
+    "matchPascalSystemCall",
+    "isPascalInheritedCall",
+    "matchPascalInheritedCall",
+    "matchPascalNestedCall",
+    "matchPascalHelperCall",
+    // pascal-scope.ts: the result gate (the gate form).
+    "gatePascalCall",
 ];
 
 /// The functions of `RESOLVE` that take strings, not a reference
@@ -109,7 +128,7 @@ pub const STRING_FORM: [&str; 1] = ["resolveImportPath"];
 /// The functions of `RESOLVE` that take a resolved result too (`routedGate` in
 /// kernel-route.ts; `resolveRunGate`): a gate of the result another step
 /// resolved, answering a `seam_gates::GateOutcome`.
-pub const GATE_FORM: [&str; 3] = ["gateTypeParameter", "preferPythonImplementation", "gateSwiftTypeTarget"];
+pub const GATE_FORM: [&str; 4] = ["gateTypeParameter", "preferPythonImplementation", "gateSwiftTypeTarget", "gatePascalCall"];
 
 /// Run the gate `RESOLVE[id]` on the result `input` for reference `r`. Each
 /// gate refuses as its reference does first (a result that is not null reaches
@@ -130,6 +149,8 @@ pub fn run_gate(id: u32, input: &seam_gates::GateInput, r: &Ref, context: &dyn C
             }
             swift_type_visibility::gate_swift_type_target(input, r, context)
         }
+        // pascal-scope.ts
+        Some("gatePascalCall") => pascal_steps::gate_outcome(input, r, context),
         _ => GateOutcome::Defer(format!("no gate {id}")),
     }
 }
@@ -216,6 +237,11 @@ pub fn run(id: u32, r: &Ref, context: &dyn Context) -> Outcome {
         Some("resolveSwiftTypePathCall") => swift_type_visibility::resolve_swift_type_path_call(r, context),
         // A gate is run by `run_gate`, with the result it gates.
         Some(name) if GATE_FORM.contains(&name) => Outcome::Defer(format!("{name} is a gate")),
+        // pascal-scope.ts
+        Some(
+            name @ ("isPascalParenlessRef" | "matchPascalParenlessRef" | "isPascalSystemCall" | "matchPascalSystemCall" | "isPascalInheritedCall"
+            | "matchPascalInheritedCall" | "matchPascalNestedCall" | "matchPascalHelperCall"),
+        ) => pascal_scope::run(name, r, context),
         // A string-form function is run by `run_strings`, never on a reference.
         _ => Outcome::Defer(format!("no function {id}")),
     }
@@ -327,6 +353,9 @@ pub fn debug_step_on(name: &str, data: &[u8], arg: &str) -> Result<String, Strin
     if let Some(r) = dart_local_scope::debug_step(name, data, arg) {
         return r;
     }
+    if let Some(r) = pascal_steps::debug_step(name, data, arg) {
+        return r;
+    }
     if name == "indexBytes" {
         // The bytes of the indexes alive on the calling thread.
         return Ok(js_context::index_bytes().to_string());
@@ -355,11 +384,18 @@ mod tests {
             "result" => {
                 let r = j.get("result").unwrap();
                 let by = r.get("resolvedBy").and_then(Json::as_str).unwrap();
-                Outcome::Resolved(Resolved::new(
+                let mut out = Resolved::new(
                     r.get("targetNodeId").and_then(Json::as_str).unwrap(),
                     r.get("confidence").and_then(Json::as_f64).unwrap(),
                     RESOLVED_BY.iter().copied().find(|x| *x == by).unwrap(),
-                ))
+                );
+                // `edgeKind` and `metadata` (pascal-scope.ts).
+                out.edge_kind = r.get("edgeKind").and_then(Json::as_str).map(|k| crate::buffers::EDGE_KINDS.iter().copied().find(|x| *x == k).unwrap());
+                out.metadata = match r.get("metadata") {
+                    Some(Json::Obj(pairs)) => Some(pairs.iter().map(|(k, v)| (k.clone(), Some(v.clone()))).collect()),
+                    _ => None,
+                };
+                Outcome::Resolved(out)
             }
             other => panic!("unknown outcome {other}"),
         }
