@@ -37890,22 +37890,24 @@ function tsFieldCall(
  * `kind` picks between a Ruby class's two methods of the name, `def self.m`
  * and `def m`, which share one qualified name (rubyMethodsOfKindFirst).
  */
-function findOwnMethod(nodesInFile: Node[], classNode: Node, methodName: string, kind?: RubyMethodKind): Node | undefined {
+function findOwnMethod(nodesInFile: Node[], classNode: Node, methodName: string, kind?: RubyMethodKind, foldCase = true): Node | undefined {
   const methods = rubyMethodsOfKindFirst(nodesInFile.filter((n) => n.kind === 'method' && n.name === methodName), kind);
   const exact = `${classNode.qualifiedName}::${methodName}`;
   const byName = `${classNode.name}::${methodName}`;
   const found =
     methods.find((n) => n.qualifiedName === exact) ??
     methods.find((n) => n.qualifiedName === byName || n.qualifiedName.endsWith(`::${byName}`));
-  if (found || classNode.language !== 'php') return found;
+  if (found || !foldCase || classNode.language !== 'php') return found;
   // PHP reads a method name without regard to case (#3297): `$c->GetRate()`
-  // calls `getRate()`. Try each spelling the file declares for it.
+  // calls `getRate()`. Try each spelling the file declares for it, exactly:
+  // folding again would send `run` to `RUN` and back for ever when the file
+  // declares both and this class neither (#3772).
   const lower = methodName.toLowerCase();
   const spellings = new Set(nodesInFile
     .filter((n) => n.kind === 'method' && n.language === 'php' && n.name !== methodName && n.name.toLowerCase() === lower)
     .map((n) => n.name));
   for (const declared of spellings) {
-    const own = findOwnMethod(nodesInFile, classNode, declared, kind);
+    const own = findOwnMethod(nodesInFile, classNode, declared, kind, false);
     if (own) return own;
   }
   return undefined;
