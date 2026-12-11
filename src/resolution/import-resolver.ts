@@ -49,7 +49,7 @@ import {
 } from './name-matcher';
 import { JS_ARRAY_METHODS } from './js-builtins';
 import { nodesNamed } from './nodes-around';
-import { dropKernelImportMemos, helperResolved, nodeOfHelperArg, registerHostHelper, routed, routedStrings } from './kernel-route';
+import { dropKernelImportMemos, helperResolved, jsonAnswer, nodeOfAnswer, nodeOfHelperArg, registerHostHelper, routed, routedJson, routedStrings } from './kernel-route';
 
 /**
  * Extension resolution order by language
@@ -1279,6 +1279,10 @@ function pythonModuleOfScript(
  * touch; see {@link pythonReopenScope}. Built fresh, not from the memo.
  */
 export function pythonRootFingerprint(context: ResolutionContext): string {
+  return pythonRootFingerprintRoute(undefined, context, undefined);
+}
+
+export function pythonRootFingerprintReference(context: ResolutionContext): string {
   const index = buildPythonModuleIndex(context);
   if (index.files.size === 0) return '';
   const hash = crypto.createHash('sha1');
@@ -1300,6 +1304,13 @@ export function pythonRootFingerprint(context: ResolutionContext): string {
  * resolve.
  */
 export function pythonReopenScope(
+  context: ResolutionContext,
+  changedFiles: string[]
+): { targetFiles: string[]; sourceDirs: string[]; moduleLeaves: string[] } {
+  return pythonReopenScopeRoute(undefined, context, undefined, changedFiles);
+}
+
+export function pythonReopenScopeReference(
   context: ResolutionContext,
   changedFiles: string[]
 ): { targetFiles: string[]; sourceDirs: string[]; moduleLeaves: string[] } {
@@ -1351,6 +1362,13 @@ export function pythonScriptModuleScope(
   context: ResolutionContext,
   editedFiles: string[]
 ): { targetFiles: string[]; sourceDirs: string[]; moduleLeaves: string[] } {
+  return pythonScriptModuleScopeRoute(undefined, context, undefined, editedFiles);
+}
+
+export function pythonScriptModuleScopeReference(
+  context: ResolutionContext,
+  editedFiles: string[]
+): { targetFiles: string[]; sourceDirs: string[]; moduleLeaves: string[] } {
   const index = pythonModuleIndex(context);
   const targetFiles: string[] = [];
   const moduleLeaves: string[] = [];
@@ -1388,6 +1406,13 @@ export function pythonScriptModuleScope(
  * its own importers are included too, to a fixed point.
  */
 export function pythonPackageImporters(
+  context: ResolutionContext,
+  initFiles: string[]
+): Map<string, Map<string, string | null>> {
+  return pythonPackageImportersRoute(undefined, context, undefined, initFiles);
+}
+
+export function pythonPackageImportersReference(
   context: ResolutionContext,
   initFiles: string[]
 ): Map<string, Map<string, string | null>> {
@@ -3013,7 +3038,7 @@ function extractPythonReExports(content: string): ReExport[] {
  * `qualifiedName` index instead — populated by the package_header /
  * package_declaration namespace wrappers in the extractor.
  */
-export function resolveJvmImport(
+export function resolveJvmImportReference(
   ref: UnresolvedRef,
   context: ResolutionContext
 ): ResolvedRef | null {
@@ -3157,7 +3182,7 @@ function pickJvmDeclaration(declarations: Node[], ref: UnresolvedRef): Node {
  * undefined means this is not an imported static call; null means the import
  * owns the call but its method is unavailable, so name fallbacks must not guess.
  */
-export function resolvePhpImportedStaticCall(
+export function resolvePhpImportedStaticCallReference(
   ref: UnresolvedRef,
   context: ResolutionContext,
 ): ResolvedRef | null | undefined {
@@ -3269,7 +3294,7 @@ const PHP_CLASS_NAME_REFS: ReadonlySet<string> = new Set(['instantiates', 'exten
  * class inherits); null means it is but no single project class has that name
  * — it lives outside the project — so name fallbacks must not guess.
  */
-export function resolvePhpQualifiedClassRef(
+export function resolvePhpQualifiedClassRefReference(
   ref: UnresolvedRef,
   context: ResolutionContext,
 ): ResolvedRef | null | undefined {
@@ -3345,7 +3370,7 @@ const TS_JS_FILE = /\.[cm]?[jt]sx?$/i;
  * package's or a global the project doesn't declare, or has no such member —
  * so name fallbacks must not guess.
  */
-export function resolveTsQualifiedTypeRef(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+export function resolveTsQualifiedTypeRefReference(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
   if (ref.referenceKind !== 'references' || !ESM_IMPORT_LANGUAGES.has(ref.language) || !TS_JS_FILE.test(ref.filePath)) return undefined;
   const qualifier = typeQualifier(ref, context);
   if (!qualifier) return undefined;
@@ -4119,6 +4144,10 @@ const LAST_NAME_KINDS: ReadonlySet<string> = new Set(['references', 'extends', '
  * count for the file (see declaringFileAnswers).
  */
 export function reachesAmbientModule(ref: UnresolvedRef, specifier: string, declaringFile: string, context: ResolutionContext): boolean {
+  return reachesAmbientModuleRoute(ref, context, undefined, specifier, declaringFile);
+}
+
+export function reachesAmbientModuleReference(ref: UnresolvedRef, specifier: string, declaringFile: string, context: ResolutionContext): boolean {
   const answers = declaringFileAnswers(declaringFile, ref.filePath, context);
   if (answers && isInModuleBlock(ref.filePath, ref.line, ref.column ?? 0, specifier, context)) return true;
   const mappings = context.getImportMappings(ref.filePath, ref.language);
@@ -5126,6 +5155,14 @@ export function isBoundToOutOfRepoImport(
   context: ResolutionContext,
   target?: Node | null
 ): boolean {
+  return isBoundToOutOfRepoImportRoute(ref, context, undefined, target);
+}
+
+export function isBoundToOutOfRepoImportReference(
+  ref: UnresolvedRef,
+  context: ResolutionContext,
+  target?: Node | null
+): boolean {
   const name = ref.referenceName;
   if (name.includes('::') || name.includes('.')) return false; // qualified refs resolve by path
 
@@ -5202,6 +5239,10 @@ export function isBoundToOutOfRepoImport(
  * only. `readContext` is the one the attempt to resolve `ref` read it in.
  */
 export function importBindingTail(ref: UnresolvedRef, context: ResolutionContext, readContext: ResolutionContext = context): string | undefined {
+  return importBindingTailRoute(ref, context, readContext, readContext);
+}
+
+export function importBindingTailReference(ref: UnresolvedRef, context: ResolutionContext, readContext: ResolutionContext = context): string | undefined {
   if (ref.language === 'python') return pythonImportBindingTail(ref, context);
   if (!ESM_IMPORT_LANGUAGES.has(ref.language)) return undefined;
   // An import's dotted name is a path, not a member.
@@ -5365,6 +5406,10 @@ function localTypeBinding(receiver: string, ref: UnresolvedRef, context: Resolut
  * The lookup resolveViaImport makes for that binding, memoized with it.
  */
 export function moduleDefaultExport(filePath: string, language: Language, context: ResolutionContext): Node | undefined {
+  return moduleDefaultExportRoute(undefined, context, undefined, filePath, language);
+}
+
+export function moduleDefaultExportReference(filePath: string, language: Language, context: ResolutionContext): Node | undefined {
   return findExportedSymbol(filePath, { isDefault: true, isNamespace: false, exportedName: 'default', memberName: null }, language, context, new Set());
 }
 
@@ -5386,6 +5431,147 @@ export function isModuleBindingName(name: string): boolean {
 const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
 /** The receiver of a direct member reference: `store` of `store.get`, none of `store.get().then` or `a.b.c`. */
 const MEMBER_RECEIVER = /^([A-Za-z_$][\w$]*)\.[A-Za-z_$][\w$]*$/;
+
+// ---------------------------------------------------------------------------
+// The rest of the import resolver: the functions the resolver calls from this module, answered by the native
+// kernel's port where it is loaded (codegraph-kernel/src/resolve/import_rest.rs,
+// import_rest_python.rs; kernel-route.ts, `routed` and `routedJson`). Each
+// `…Reference` above is the definition; each gate is the function's own first
+// refusals that read the reference alone.
+
+/** `resolveJvmImport`'s first refusals: a Java or Kotlin import whose name has a `.` past its start and no `.*` end. */
+function jvmImportGate(ref: UnresolvedRef): boolean {
+  if (ref.referenceKind !== 'imports' || (ref.language !== 'java' && ref.language !== 'kotlin')) return false;
+  const lastDot = ref.referenceName.lastIndexOf('.');
+  return lastDot > 0 && ref.referenceName.substring(lastDot + 1) !== '*';
+}
+export const resolveJvmImport: (ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null =
+  routed('resolveJvmImport', jvmImportGate, resolveJvmImportReference, null);
+
+export const resolvePhpImportedStaticCall: (ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null | undefined = routed(
+  'resolvePhpImportedStaticCall',
+  (ref) => ref.language === 'php' && ref.referenceKind === 'calls' && /^(\w+)\.(\w+)$/.test(ref.referenceName),
+  resolvePhpImportedStaticCallReference,
+  undefined,
+);
+
+export const resolvePhpQualifiedClassRef: (ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null | undefined = routed(
+  'resolvePhpQualifiedClassRef',
+  (ref) => ref.language === 'php' && (ref.referenceKind === 'calls'
+    ? !/^\(\s*new\s/i.test(ref.referenceName) && /^(.*\\[^\\.:]+)(?:\.|::)(\w+)$/.test(ref.referenceName)
+    : PHP_CLASS_NAME_REFS.has(ref.referenceKind) && ref.referenceName.includes('\\')),
+  resolvePhpQualifiedClassRefReference,
+  undefined,
+);
+
+export const resolveTsQualifiedTypeRef: (ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null | undefined = routed(
+  'resolveTsQualifiedTypeRef',
+  (ref) => ref.referenceKind === 'references' && ESM_IMPORT_LANGUAGES.has(ref.language) && TS_JS_FILE.test(ref.filePath),
+  resolveTsQualifiedTypeRefReference,
+  undefined,
+);
+
+const asBoolean = (v: boolean): string => JSON.stringify(v);
+const asStringOrUndefined = (v: string | undefined): string | undefined => (v === undefined ? undefined : JSON.stringify(v));
+type Scope = { targetFiles: string[]; sourceDirs: string[]; moduleLeaves: string[] };
+
+/** No refusal reads the reference alone: the first step asks the context (`declaringFileAnswers` reads a package.json). */
+const reachesAmbientModuleRoute = routedJson<[string, string], boolean>(
+  'reachesAmbientModule',
+  { withRef: true, gate: () => true, notMine: false, args: (specifier: string, declaringFile: string) => [specifier, declaringFile], answer: asBoolean, decode: (v) => v as boolean },
+  (ref, context, specifier: string, declaringFile: string) => reachesAmbientModuleReference(ref!, specifier, declaringFile, context),
+);
+
+const isBoundToOutOfRepoImportRoute = routedJson<[(Node | null)?], boolean>(
+  'isBoundToOutOfRepoImport',
+  {
+    withRef: true,
+    // A qualified name, or a language that is neither Rust, Python nor an ES module's: false at once.
+    gate: (ref) => !ref!.referenceName.includes('::') && !ref!.referenceName.includes('.') &&
+      (ref!.language === 'rust' || ref!.language === 'python' || ESM_IMPORT_LANGUAGES.has(ref!.language)),
+    notMine: false,
+    // Only the target's file and whether there is one are read.
+    args: (target?: Node | null) => [target ? { filePath: target.filePath } : null],
+    answer: asBoolean,
+    decode: (v) => v as boolean,
+  },
+  (ref, context, target?: Node | null) => isBoundToOutOfRepoImportReference(ref!, context, target),
+);
+
+const importBindingTailRoute = routedJson<[ResolutionContext], string | undefined>(
+  'importBindingTail',
+  {
+    withRef: true,
+    // Python with an identifier; an ES module's language with an identifier or (but for an import) a direct member of one.
+    gate: (ref) => (ref!.language === 'python' ? IDENTIFIER.test(ref!.referenceName)
+      : ESM_IMPORT_LANGUAGES.has(ref!.language) &&
+        ((ref!.referenceKind !== 'imports' && MEMBER_RECEIVER.test(ref!.referenceName)) || IDENTIFIER.test(ref!.referenceName))),
+    notMine: undefined as string | undefined,
+    // The read context crosses as the route's second context (its helper reads through it), not as JSON.
+    args: (_readContext: ResolutionContext) => [],
+    answer: asStringOrUndefined,
+    decode: (v) => v as string | undefined,
+  },
+  (ref, context, readContext: ResolutionContext) => importBindingTailReference(ref!, context, readContext),
+);
+
+/** Strings in, a node out: no refusal before the export walk, which asks the context. */
+const moduleDefaultExportRoute = routedJson<[string, Language], Node | undefined>(
+  'moduleDefaultExport',
+  {
+    withRef: false,
+    gate: () => true,
+    notMine: undefined as Node | undefined,
+    args: (filePath: string, language: Language) => [filePath, language],
+    answer: (v) => (v === undefined ? undefined : JSON.stringify(v)),
+    decode: (v, context) => (v === undefined ? undefined : nodeOfAnswer(v, context)),
+  },
+  (_ref, context, filePath: string, language: Language) => moduleDefaultExportReference(filePath, language, context),
+);
+
+/** A context in, a string out: the index is built before any refusal. */
+const pythonRootFingerprintRoute = routedJson<[], string>(
+  'pythonRootFingerprint',
+  { withRef: false, gate: () => true, notMine: '', args: () => [], answer: (v: string) => JSON.stringify(v), decode: (v) => v as string },
+  (_ref, context) => pythonRootFingerprintReference(context),
+);
+
+const scopeRoute = (name: string, reference: (context: ResolutionContext, files: string[]) => Scope) => routedJson<[string[]], Scope>(
+  name,
+  { withRef: false, gate: () => true, notMine: { targetFiles: [], sourceDirs: [], moduleLeaves: [] } as Scope, args: (files: string[]) => [files], answer: (v: Scope) => JSON.stringify(v), decode: (v) => v as Scope },
+  (_ref, context, files: string[]) => reference(context, files),
+);
+const pythonReopenScopeRoute = scopeRoute('pythonReopenScope', pythonReopenScopeReference);
+const pythonScriptModuleScopeRoute = scopeRoute('pythonScriptModuleScope', pythonScriptModuleScopeReference);
+
+const pythonPackageImportersRoute = routedJson<[string[]], Map<string, Map<string, string | null>>>(
+  'pythonPackageImporters',
+  {
+    withRef: false,
+    gate: () => true,
+    notMine: new Map() as Map<string, Map<string, string | null>>,
+    args: (initFiles: string[]) => [initFiles],
+    answer: (v: Map<string, Map<string, string | null>>) => jsonAnswer(v),
+    decode: (v) => v as Map<string, Map<string, string | null>>,
+  },
+  (_ref, context, initFiles: string[]) => pythonPackageImportersReference(context, initFiles),
+);
+
+// The name matcher's functions this closure calls back from the rest of the import resolver, until the
+// name-matching packages port them: each the reference's own function, run
+// for the run's reference; `jsReceiverTypeFile` through the second context
+// `importBindingTail` was handed.
+registerHostHelper('tsGlobalScope', (a, _ref, context) => {
+  const scope = tsGlobalScope(JSON.parse(a!) as string, context);
+  return JSON.stringify(scope ? [...scope.importAliases] : null);
+});
+registerHostHelper('isRustNameFromStd', (_a, ref, context) => JSON.stringify(isRustNameFromStd(ref, context)));
+registerHostHelper('jsReceiverTypeFile', (a, ref, _context, second) => asJson(jsReceiverTypeFile(JSON.parse(a!) as string, ref, second)));
+registerHostHelper('inferLocalReceiverType', (a, ref, context) => {
+  const decl: { raw?: string } = {};
+  const type = inferLocalReceiverType(JSON.parse(a!) as string, ref, context, decl);
+  return JSON.stringify([type ?? null, decl.raw ?? null]);
+});
 
 /**
  * Test support: the functions and tables of this module that the native

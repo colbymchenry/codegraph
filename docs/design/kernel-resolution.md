@@ -3603,3 +3603,453 @@ the same `performEffects`, and `checkedGate` records and compares them in order 
 session and view. The debug step (`debugResolvePascalGate`, `runKernelPascalGate`) stays: the test
 file and `scripts/resolve-pascal-gate-replay.mjs` hold it to the reference on the resolver's own
 inputs, the replay now through the route in check mode.
+## The rest of the import resolver
+
+Four functions of `import-resolver.ts` were in the kernel before this package (`resolveImportPath`,
+`extractImportMappings`, `extractReExports`, `resolveViaImport`). The rest the resolver calls
+(index.ts) is ported here, in `resolve/import_rest.rs` and `resolve/import_rest_python.rs`:
+
+| Reference | Port | Form | Gate (first refusals that read the reference alone) |
+|---|---|---|---|
+| `resolveJvmImport` | `resolve_jvm_import` | `routed`, `null` | an `imports` reference of Java or Kotlin whose name has a `.` past its start and does not end `.*` |
+| `resolvePhpImportedStaticCall` (`phpOwnMethods`) | `resolve_php_imported_static_call` | `routed`, `undefined` | PHP, `calls`, the name `/^(\w+)\.(\w+)$/` |
+| `resolvePhpQualifiedClassRef` (`PHP_CLASS_NAME_REFS`) | `resolve_php_qualified_class_ref` | `routed`, `undefined` | PHP; a call written `Ns\Class.m` (not `(new …`), or a class-name kind whose name holds a `\` |
+| `resolveTsQualifiedTypeRef` (`typeQualifier`, `importedTypeMember`, `ownTypeMember`, `globalTypeMember`, `namespaceDeclaringFile`, `TS_JS_FILE`) | `resolve_ts_qualified_type_ref` | `routed`, `undefined` | `references`, a language of ES modules, a file `TS_JS_FILE` names |
+| `reachesAmbientModule(ref, specifier, declaringFile, context)` | `reaches_ambient_module` | `routedJson`, with the reference | none: its first step (`declaringFileAnswers`) reads a package.json through the context |
+| `isBoundToOutOfRepoImport(ref, context, target?)` | `is_bound_to_out_of_repo_import` | `routedJson`, with the reference | no `::` and no `.` in the name, and Rust, Python or a language of ES modules |
+| `importBindingTail(ref, context, readContext)` (`pythonImportBindingTail`, `localTypeBinding`, `isProjectPythonModule`, `projectFolderSuffixes`, `namesOwnConfigModule`, `MEMBER_RECEIVER`) | `import_binding_tail` | `routedJson`, with the reference and a second context | Python with an identifier; a language of ES modules with an identifier, or (but for an import) a direct member of one |
+| `moduleDefaultExport(filePath, language, context)` | `module_default_export` | `routedJson`, no reference | none: the export walk asks the context first |
+| `pythonRootFingerprint(context)` | `python_root_fingerprint` | `routedJson`, no reference | none |
+| `pythonReopenScope(context, changedFiles)` | `python_reopen_scope` | `routedJson`, no reference | none |
+| `pythonScriptModuleScope(context, editedFiles)` | `python_script_module_scope` | `routedJson`, no reference | none |
+| `pythonPackageImporters(context, initFiles)` | `python_package_importers` | `routedJson`, no reference | none |
+| `isLuaRequireRef`, `isJsFamilyFile`, `isModuleBindingName` (`IDENTIFIER`), `pythonModulePath`, `LAST_NAME_KINDS` | leaves (`is_lua_require_ref`, `via_import_exports::is_js_family_file`, `is_module_binding_name`, `python_module_path`) | not routed: a crossing would cost more than the function | — |
+
+What they reach outside the module, ported with them: ambient-modules.ts' `declaringFileAnswers`,
+`isInModuleBlock` (with its `otherBlocks` memo) and `ambientModuleDeclares`; db/reference-tail.ts'
+`moduleTail`, `moduleReferenceKeys`, `importPathKeys`, `pathStem`, `fileNameStem`; the name
+matcher's `isPythonNameFromOutside`, `isInPythonModulePath` and `arrayElementType` (small; their
+closures reach nothing else of the name matcher). Not in this package: the compile-database
+readers (`loadCppIncludeDirsFromCompileDB`, `readCompileDbIncludeDirs`, `shlexSplit`,
+`loadCppIncludeDirsHeuristic`, `CPP_COMPILE_DB_FILES`: they read the disk) and module-importers.ts
+(it reads the database).
+
+**Already in the kernel, called here**: `resolve_import_path_in` (one `Run` a call), `is_external_import`,
+`find_exported_symbol` and `find_imported_export`, the namespace blocks and type members of
+`via_import.rs` (`has_namespace`, `declarations_in`, `type_member_in`, `container_member`,
+`innermost_block`, `types_first`, made `pub(crate)`), `pick_jvm_declaration` and `is_facade`, the
+ambient-module readers (`scanned`, `reaches_program` made `pub(crate)`), `is_test_file`,
+`import_lookup::imports_bound_to`, `python_modules::build_python_module_index` and
+`python_module_index` (made `pub(crate)`; the index now also keeps its files in the `Set`'s order,
+`file_order`, which `pythonReopenScope` walks), `jspath::posix`, `jsstring`.
+
+### The JSON form of the route
+
+The base's forms take a reference (`routed`) or three strings (`routedStrings`). The rest needs
+a reference with one or two strings, a reference with an optional node, a reference with a second
+context, strings in and a node out, and a context and a list of files in and a structure out. One
+form covers them all, `routedJson(name, spec, reference)` (kernel-route.ts, its own block):
+
+```ts
+const reachesAmbientModuleRoute = routedJson<[string, string], boolean>('reachesAmbientModule',
+  { withRef: true, gate, notMine: false, args: (s, d) => [s, d], answer: JSON.stringify, decode: (v) => v },
+  (ref, context, s, d) => reachesAmbientModuleReference(ref!, s, d, context));
+// called as reachesAmbientModuleRoute(ref, context, second /* or undefined */, ...args)
+```
+
+- **What crosses**: the reference, handed over as `routed` hands one (`resolveBegin`; `withRef:
+  false` runs on a probe reference, serial 0); the arguments past the reference and the context as a
+  JSON list (`spec.args`: a node as what the port reads of it, `{filePath}` for
+  `isBoundToOutOfRepoImport`'s target); the answer as JSON (`resolveRunJson`, lib.rs: a tag, 0 a
+  value, 1 `undefined`, 5 a deferral, then the text and the effects as `encode_strings` writes
+  them). A `Map` crosses as `{"$map": [[key, value], …]}` and is read back into a `Map`; a node as
+  `{"$node":[handle,index],"id":…}`, read back as the very object the route encoded while its
+  array lives, else the context's row for the id (`nodeOfAnswer`).
+- **The second context** is not JSON: the route keeps it in the run's frame (`Frame.second`) and
+  hands it to the host helpers (a fourth argument of `HostHelper`). `importBindingTail` asks its
+  `readContext` only through `jsReceiverTypeFile`, a host helper, which reads the second context;
+  every other lookup is the first context's, as in the reference.
+- **Off, gate, on**: as `routed`. A call whose reference does not match `withRef` (one given to a form
+  without, none to a form with) defers. The arguments cross only when JSON carries them exactly (`fitArgs`):
+  `null`, booleans, finite numbers but `-0`, well-formed strings, arrays with no hole and no other property,
+  and plain objects (prototype `Object.prototype` or `null`, no symbol key, no cycle) of those. Anything else
+  (`undefined`, NaN, an infinity, `-0`, a `Map`, a `Set`, a `BigInt`, a function, a class instance, a cycle)
+  defers ("an argument the kernel cannot hold exactly"), and nothing throws out of the route.
+- **`notMine`** is returned as it is, one value for every call the gate keeps back. An object there is one
+  shared object, which a caller could change for every later call; none is returned today (every gate of an
+  object `notMine` here is `() => true`), and a gate that can refuse needs a primitive or a frozen object.
+- **Check**: both engines; the reference's `noteModuleConfigFile` recorded, the import memos'
+  journal kept as `routed`'s check keeps it; the answers compared as JSON text (`spec.answer`: the
+  whole answer, a `Map`'s key order and a list's order included; a node by its whole JSON); the
+  reference object unchanged by either; the files noted compared as sets. A difference throws
+  `KernelResolveDifference`. A call the gate keeps back is run through the reference, which must
+  answer `notMine` (else a gate violation).
+- **Registered** in `RESOLVE` and listed in `JSON_FORM` (mod.rs).
+
+### Host helpers (the name matcher, until its packages land)
+
+| Helper | Argument | Answer | Why a helper, not a port |
+|---|---|---|---|
+| `tsGlobalScope(file, ctx)` | the file | its `importAliases` as a list, `null` for an unreadable file (the port asks the set) | its closure is the global-scope scanner and the name matcher's own per-context memo |
+| `isRustNameFromStd(ref, ctx)` | none | a boolean | Rust's `use` reader, module tree and crate graph |
+| `jsReceiverTypeFile(receiver, ref, readContext)` | the receiver | a string or `undefined` | the JS binding readers; read through the SECOND context |
+| `inferLocalReceiverType(receiver, ref, ctx, decl)` | the receiver | `[type, decl.raw]` | the per-language receiver patterns |
+
+Crossings (check mode, one thread; the helper calls of a whole index, on the kernel's side):
+`jsReceiverTypeFile` and `inferLocalReceiverType` once each for most binding tails of a member call whose receiver
+no import binds (copilot-chat 23,504 and 22,305 for 106,211 binding tails answered; excalidraw 10,673 and
+10,064 for 36,824; tanstack-query 13,479 and 12,727 for 68,766); `isRustNameFromStd` once for every bare Rust name
+`isBoundToOutOfRepoImport` asks of (ripgrep 126, axum 72, serde 33, pydantic's Rust extension 227);
+`tsGlobalScope` once for every qualified TypeScript type whose head the file does not import (copilot-chat 361, zod 50). Each is the
+reference's own function; they go when the name matcher is ported.
+
+### Memos
+
+The reference's per-context memos this closure reads are the kernel's of the same view. They go when the
+reference's go (`dropKernelImportMemos`, `releaseKernelViews`), and earlier too: a run of the view that defers
+or fails drops the view's whole `ViaMemos` and the import-path entries the run made (`memo_rollback`, the via-import port's
+rule), where the reference keeps its own until its clear functions run. That is safe for every memo below,
+because none is of the kind that depends on the order of the calls:
+
+| Memo (kernel) | Reference | Kind | Why not (c) |
+|---|---|---|---|
+| `ImportMemos` (import paths) | `importPathMemos` | (b) the file list, the config files | a path's answer reads files and configs, not what was asked before |
+| `exported` | `exportedSymbolMemos` | (b) the files' texts and nodes | filled only at the top of a walk, with an empty `visited` set (a walk cut short by a cycle is never kept) |
+| `indexes` | `fileExportIndexes` | (b) a file's text | one file's exports |
+| `python_modules` index | `pythonModuleIndexes` | (b) the file list | built from `getAllFiles` whole |
+| `folders` (new) | `PROJECT_FOLDER_SUFFIXES` | (b) the file list | built from `getAllFiles` whole, then read |
+| ambient `scanned`, `namespaces`, `other_blocks` (new) | `MEMO` | (b) the files' texts | one file's blocks each |
+| ambient `members`, `declarations` | `MEMO` | (b) nodes and texts | a block's members; the declarations of a specifier ordered from one importing folder, the folder in the key |
+| ambient `manifests` | `MEMO` | (b) the `package.json` files | one folder's manifest |
+| PHP's lower-cased aliases (new, `Context::file_memo`) | none (the reference walks the list) | (a) the list it was built from | kept beside the very list, checked by identity; the base's context layer hands one list per file for a view's life |
+
+(a) is a function of its key alone; (b) of its key and of the window's state at its first fill (the file list,
+a file's text, the config files); (c), a function of the order in which calls ask, would not be safe to drop
+after a deferral, and none is. Dropping (a) and (b) on a deferral leaves every answer the same inside a window:
+the next call fills them again from the same state. `pythonRootFingerprint` and `pythonReopenScope` build the
+index afresh, as the reference does, on memos of their own run (the resolver hands them `diskContext`, a new
+object each time).
+
+A deferral costs the next call of the view the rebuild of what it reads: the folder suffixes took 82 ms at
+8,000 files in a review's run.
+
+**Known limit.** Kind (b) assumes the window's state does not change inside one memo window. Where it does,
+the two engines can differ: fill the memos in check mode, let `getAllFiles` grow with no `clearCaches`, make one
+run of the view defer, ask again: the kernel answers from the grown file list (`importBindingTail`
+`"module:fastapi"`), the reference from its kept memo (`undefined`). The reference's own rule excludes the case
+(its memos answer stale there too), so the mechanism stays as the via-import port has it.
+
+One memo the reference does not have, PHP's aliases by their lower-cased name (`lower_alias_index`), lets a
+file of 10,000 `use` statements ask each in constant time where the reference walks the list; its answer is
+the reference's first match, and where a name cannot be folded exactly the reference's own loop runs.
+
+### Writes and effects
+
+No function of this package writes to the reference object (`parkable` writes `nameTail` with
+`importBindingTail`'s answer, after it, in index.ts). The one effect is `noteModuleConfigFile`, through
+`resolveImportPath` (a relative folder's `package.json`): the port's run returns it in its record,
+the route performs it when on and compares it in check mode. No other write.
+
+### Patterns
+
+All by hand beside their source, none through the regular-expression layer, none built from a project's
+data; each function's comment gives its reading: `/^\w+Kt$/` (via_import_jvm), `/^(\w+)\.(\w+)$/` (two word
+runs joined by the name's one `.`), `/^\(\s*new\s/i` (a greedy blank run followed by `n`, which no blank is),
+`/^(.*\\[^\\.:]+)(?:\.|::)(\w+)$/` (the trailing word run is the member, the separator before it is
+decided by one unit, the class run goes back to the nearest `\`, `.` or `:`, which must be the `\`, and the
+prefix holds no line terminator), `TS_JS_FILE`, `/[\w$]/`, `IDENTIFIER`, `MEMBER_RECEIVER` (two identifiers
+joined by the name's one `.`), the `\r?\n` and `\n` splits, `arrayElementType`'s `/^(.+?)\s*\[\s*\]$/` (the
+`[` is the last non-blank before the final `]`; the lazy group is the shortest prefix before the blank run
+ahead of it, at least one unit, with no line terminator), `/[.<[\s]/`, `/\./g`, `/^\.+/`, `/\/+$/`,
+`/^\.*$/`, `/\\/g`, `/\.py$/`, `/(?:^|\/)__init__\.py$/`. Every reader reads a name, a path or one line,
+in time proportional to it; none reads a whole text.
+
+### Unicode and V8
+
+`toLowerCase` (PHP's aliases and methods, `phpOwnMethods`) folds with the running Node's tables, and a name
+outside ASCII with no tables for that version is not exact (the call defers; the alias index is then not
+built and the reference's own loop runs, lazily, so a match before such a name is still exact). Nothing else
+reads Unicode data (every class is ASCII, `\s` is JavaScript's fixed set), and no pattern runs through the
+layer, so nothing depends on the V8 version.
+
+### Quirks kept
+
+Each module's comment lists them: `resolvePhpImportedStaticCall` reads a line from `readFile` split on `\n`
+alone where `typeQualifier` splits on `\r?\n`; a fractional column reads no qualifier; the PHP namespace that
+applies is the last-starting one at or before the line, the first in the file on a tie; `reachesAmbientModule`
+takes `''` from `resolveImportPath` as a file; `importBindingTail` asks the nearest alias map's patterns even
+where the root map answered; `pythonImportBindingTail` asks `isExternalImport` with no importing file;
+`projectFolderSuffixes` stops walking up at the first folder already seen; `moduleReferenceKeys` adds the
+folder above a package's `__init__.py`; `pythonModulePath` of dots alone keeps the slash `'../'.repeat(n)`
+leaves (`..` from `app/sub/views.py` is `app/`, where its comment says `app`); `pythonPackageImporters` reads a
+package it adds within a pass in the same pass. And one of the base, met here: `getFileLines` answering `[]`
+crosses as a deferral (a file of no lines is framed `0:`; the decoder splits the text after the count, which
+gives one empty line, so its check of the count refuses the frame).
+
+### How it was proven
+
+- **Check mode over real projects** (`scripts/resolve-parity.mjs --branches`, one parse worker, one resolution
+  thread; 26 shallow clones; calls / kept back by the gate / answered, per function a project's index reached
+  with an answer; 0 deferred, 0 differences, 0 gate violations, 0 failures on every one):
+
+| Project | Index | Calls / gated / answered |
+|---|---|---|
+| flask | 2.1 s | out of repo 80 / 27 / 53; binding tail 3,297 / 2,079 / 1,218; fingerprint 1 / 0 / 1 |
+| timber | 0.7 s | JVM import 1,162 / 1,014 / 148; fingerprint 1 / 0 / 1 |
+| Slim | 1.2 s | PHP static 5,634 / 4,019 / 1,615; PHP qualified 8,597 / 8,595 / 2; fingerprint 1 / 0 / 1 |
+| axum | 2.8 s | out of repo 75 / 3 / 72; binding tail 16,432 / 16,407 / 25; fingerprint 1 / 0 / 1 |
+| commons-lang | 10.2 s | JVM import 115,116 / 110,197 / 4,919; fingerprint 1 / 0 / 1 |
+| gson | 2.8 s | JVM import 29,584 / 26,754 / 2,830; fingerprint 1 / 0 / 1 |
+| okio | 3.5 s | JVM import 25,101 / 22,584 / 2,517; fingerprint 1 / 0 / 1 |
+| kotlinx.serialization | 4.6 s | JVM import 23,571 / 20,935 / 2,636; fingerprint 1 / 0 / 1 |
+| spring-petclinic | 0.8 s | JVM import 2,012 / 1,544 / 468; fingerprint 1 / 0 / 1 |
+| framework | 22.0 s | PHP static 202,498 / 139,419 / 63,079; PHP qualified 256,570 / 256,206 / 364; binding tail 140,970 / 140,937 / 33; fingerprint 1 / 0 / 1 |
+| console | 3.0 s | PHP static 22,179 / 14,866 / 7,313; PHP qualified 30,564 / 30,102 / 462; fingerprint 1 / 0 / 1 |
+| livewire | 5.6 s | PHP static 33,005 / 26,818 / 6,187; PHP qualified 43,436 / 42,762 / 674; out of repo 862 / 860 / 2; binding tail 31,937 / 28,354 / 3,583; fingerprint 1 / 0 / 1 |
+| PHPMailer | 0.9 s | PHP static 2,186 / 1,954 / 232; PHP qualified 4,120 / 4,107 / 13; fingerprint 1 / 0 / 1 |
+| excalidraw | 14.1 s | TS qualified 72,317 / 63,216 / 9,101; out of repo 22 / 0 / 22; binding tail 49,301 / 12,477 / 36,824; fingerprint 1 / 0 / 1 |
+| zod | 7.6 s | TS qualified 53,354 / 47,252 / 6,102; out of repo 678 / 70 / 608; binding tail 40,860 / 13,307 / 27,553; fingerprint 1 / 0 / 1 |
+| query | 17.9 s | TS qualified 96,836 / 91,797 / 5,039; out of repo 132 / 1 / 131; binding tail 88,109 / 19,343 / 68,766; fingerprint 1 / 0 / 1 |
+| core | 9.6 s | TS qualified 54,073 / 48,528 / 5,545; out of repo 154 / 0 / 154; binding tail 42,926 / 12,696 / 30,230; fingerprint 1 / 0 / 1 |
+| vite | 9.5 s | TS qualified 40,447 / 36,905 / 3,542; reaches ambient 1 / 0 / 1; out of repo 51 / 0 / 51; binding tail 30,851 / 6,802 / 24,049; fingerprint 1 / 0 / 1 |
+| requests | 1.2 s | out of repo 40 / 1 / 39; binding tail 2,325 / 1,249 / 1,076; fingerprint 1 / 0 / 1 |
+| pydantic | 20.6 s | out of repo 8,824 / 573 / 8,251; binding tail 94,516 / 55,553 / 38,963; fingerprint 1 / 0 / 1 |
+| fastapi | 12.5 s | out of repo 121 / 2 / 119; binding tail 24,956 / 13,880 / 11,076; fingerprint 1 / 0 / 1 |
+| black | 3.9 s | out of repo 43 / 1 / 42; binding tail 10,338 / 4,491 / 5,847; fingerprint 1 / 0 / 1 |
+| ripgrep | 3.3 s | out of repo 126 / 0 / 126; fingerprint 1 / 0 / 1 |
+| serde | 2.5 s | out of repo 46 / 13 / 33; fingerprint 1 / 0 / 1 |
+| anyhow | 0.8 s | out of repo 4 / 0 / 4; fingerprint 1 / 0 / 1 |
+| vscode-copilot-chat | 46.5 s | JVM import 246,360 / 246,355 / 5; TS qualified 256,908 / 204,600 / 52,308; reaches ambient 525 / 0 / 525; out of repo 2,126 / 65 / 2,061; binding tail 133,482 / 27,271 / 106,211; fingerprint 1 / 0 / 1 |
+
+  All projects:
+
+| Function | Calls | Gated | Answered | Deferred | Differences | Gate violations |
+|---|---|---|---|---|---|---|
+| resolveJvmImport | 1,236,750 | 1,223,227 | 13,523 | 0 | 0 | 0 |
+| resolvePhpImportedStaticCall | 1,234,374 | 1,155,948 | 78,426 | 0 | 0 | 0 |
+| resolvePhpQualifiedClassRef | 1,533,154 | 1,531,639 | 1,515 | 0 | 0 | 0 |
+| resolveTsQualifiedTypeRef | 1,271,475 | 1,189,838 | 81,637 | 0 | 0 | 0 |
+| reachesAmbientModule | 526 | 0 | 526 | 0 | 0 | 0 |
+| isBoundToOutOfRepoImport | 19,793 | 8,025 | 11,768 | 0 | 0 | 0 |
+| importBindingTail | 891,203 | 535,749 | 355,454 | 0 | 0 | 0 |
+| pythonRootFingerprint | 26 | 0 | 26 | 0 | 0 | 0 |
+
+  With the resolver workers allowed (`--pool`, `CODEGRAPH_RESOLVE_WORKERS=2`; excalidraw, pydantic,
+  laravel/framework, okio; three threads counted each): the same counts, no difference.
+- **The functions an index asks seldom or never** (`scripts/resolve-import-rest-calls.mjs`: after an index, in
+  check mode through the resolver's own context: `moduleDefaultExport` of every JS-family file,
+  `reachesAmbientModule` of every declaration a `declare module` holds from a sample of files, the bindings'
+  out-of-repo and tail questions, the Python scopes on file sets drawn from the project): flask, requests,
+  excalidraw, zod, pydantic, fastapi, black, tanstack-query, vuejs/core, vite, copilot-chat, laravel/framework,
+  livewire: moduleDefaultExport 8,813 calls, reachesAmbientModule 9,555, isBoundToOutOfRepoImport 58,092 answered,
+  importBindingTail 85,496 answered, pythonRootFingerprint 935, pythonReopenScope, pythonScriptModuleScope and
+  pythonPackageImporters 1,073 each; 0 deferred, 0 differences.
+- **Python's sync scopes on real syncs** (`scripts/resolve-import-rest-sync.mjs`: a module added, renamed or
+  deleted, an `__init__.py` edited or added, a script edited, a tool configuration added, edited or removed,
+  then a sync in check mode): 410 syncs over seven projects (flask, requests twice, black; pydantic, fastapi,
+  httpx, pluggy with CRLF), 0 differences, 0 failed: pythonRootFingerprint 418 answered, pythonReopenScope 226,
+  pythonScriptModuleScope 388, pythonPackageImporters 73; importBindingTail 269,576 and
+  isBoundToOutOfRepoImport 33,708 answered on the way.
+- **The reference's own suites in check mode** (18 files: ts-qualified-type-names, the PHP alias, namespace and
+  method-case suites, jvm-cross-language-imports, kotlin-expect-actual-callers, ambient-module-imports,
+  out-of-repo-import-shadow, the sync suites of import bindings, Python bindings and default exports,
+  python-module-resolution, …): 292 tests passed, 0 differences, 0 gate violations; every function of the
+  package answered (resolveTsQualifiedTypeRef 161, importBindingTail 770, pythonRootFingerprint 320,
+  pythonScriptModuleScope 68, isBoundToOutOfRepoImport 38, moduleDefaultExport 29, resolveJvmImport 25,
+  resolvePhpImportedStaticCall 22, reachesAmbientModule 20, pythonReopenScope 17, resolvePhpQualifiedClassRef 17,
+  pythonPackageImporters 10).
+- **Function against function on data** (`scripts/resolve-import-rest-harness.mjs`, the via-import harness's
+  model and contexts): the calls an index records and the calls generated from a project's own data for every
+  function (every shape and branch input, columns beside the name, file sets for the scopes), each answer,
+  effect and member and helper asked compared, in both path flavours (the other emulated) and with CRLF. The
+  test file runs it over its six families; over 13 real projects (okio, kotlinx.serialization, gson,
+  laravel/framework, livewire, Slim, excalidraw, zod, vuejs/core, flask, fastapi, black, axum) it made 479,172
+  calls a flavour (156,941 of them recorded from the index, the rest generated), no difference, none deferred:
+  resolvePhpQualifiedClassRef 95,901, resolveTsQualifiedTypeRef 88,594, isBoundToOutOfRepoImport 83,016,
+  importBindingTail 103,056, resolvePhpImportedStaticCall 53,136, resolveJvmImport 50,300, reachesAmbientModule
+  2,235, moduleDefaultExport 1,838, the Python scopes 358 to 364 each.
+- **Branches** (`CODEGRAPH_KERNEL_RESOLVE_BRANCHES=1`: a counter behind a flag read once, drained into the stats
+  line as `branches`): every one of the port's 80 branches taken at least 50 times, counted on the real indexes of
+  the check-mode table / the calls and sync scripts / the harness over 13 projects / the test file. Two are taken
+  by the test file alone, from fixtures written for them (a script folder's module a script below it imports,
+  and a bare specifier the app's `baseUrl` maps to its own file used as a receiver); several more were taken
+  under 50 times by real code and reach 50 with the harness and the fixtures (a Kotlin facade, a PHP class name
+  in a file with no namespace, a `(new …)` receiver, a TypeScript import alias of a namespace).
+
+| Function | Branch: real / calls and syncs / harness / test file |
+|---|---|
+| defaultExport | found 3,725 / 3,725 / 1,706 / 475; none 5,088 / 5,088 / 1,970 / 136 |
+| fingerprint | localRoots 939 / 934 / 8 / 36; noPython 20 / 0 / 22 / 37; projectRoots 2 / 62 / 0 / 0 |
+| importers | grew 53 / 53 / 168 / 14; submodule 1,086 / 1,110 / 1,770 / 208; symbol 11,118 / 11,120 / 8,500 / 56 |
+| jvm | facadeFile 0 / 0 / 236 / 34; facadeNone 0 / 0 / 4 / 78; noCandidate 11,147 / 0 / 15,028 / 333; one 2,117 / 0 / 2,256 / 92; picked 259 / 0 / 336 / 34 |
+| outOfRepo | esmAmbient 11,391 / 11,370 / 8,116 / 192; esmInternal 30,755 / 29,376 / 49,550 / 105,360; esmResolves 360 / 360 / 0 / 268; esmUnbound 1,622 / 0 / 38,072 / 100; pythonBound 24,318 / 16,993 / 8,404 / 392; pythonUnbound 21 / 0 / 52 / 0; rust 463 / 0 / 210 / 2 |
+| phpOwnMethods | anyCase 8,486 / 0 / 6,474 / 32; exact 9,197 / 0 / 5,598 / 22 |
+| phpQualified | absolute 1,024 / 0 / 34,622 / 114; alias 26 / 0 / 41,684 / 149; class 482 / 0 / 8,362 / 81; global 31 / 0 / 6 / 64; inherited 16 / 0 / 1,986 / 11; method 16 / 0 / 62 / 4; namespace 434 / 0 / 1,392 / 46; newReceiver 0 / 0 / 1,544 / 44; noClass 1,001 / 0 / 53,302 / 221; noClassReference 0 / 0 / 13,992 / 56; unqualified 0 / 0 / 4,286 / 0 |
+| phpStatic | methods 8,469 / 0 / 2,552 / 11; noImport 57,120 / 0 / 3,180 / 3; owners 3,643 / 0 / 1,888 / 5; result 9,182 / 0 / 7,472 / 28; variable 12 / 0 / 6,090 / 55 |
+| reaches | binding 6,656 / 6,240 / 3,112 / 368; inBlock 53 / 8 / 410 / 432; lastName 2,269 / 2,204 / 656 / 1,068; notLastName 1,103 / 1,103 / 292 / 468; package 8,710 / 8,666 / 3,474 / 252; relative 11,582 / 11,164 / 1,326 / 180; specifier 976 / 912 / 2 / 32 |
+| reopen | module 6,092 / 6,125 / 8,178 / 1,471; package 705 / 706 / 1,396 / 442; target 32,364 / 32,383 / 19,746 / 2,593 |
+| script | folder 0 / 0 / 0 / 538; notReached 28,969 / 28,979 / 19,540 / 2,470; package 6 / 6 / 10 / 228; stdlib 3,134 / 3,134 / 84 / 12 |
+| tail | binding 28,139 / 23,199 / 24,226 / 473; localType 2,007 / 0 / 160 / 4; namedGiven 19,959 / 15,345 / 6,622 / 76; namedNoModule 2,701 / 318 / 112 / 0; namedNotKeyed 12,222 / 9,840 / 5,710 / 12; namedWaits 4,414 / 858 / 906 / 56; nearestAlias 790 / 600 / 0 / 8; noLocalType 66,436 / 0 / 19,600 / 62; ownConfig 0 / 0 / 0 / 212; package 122,698 / 18,950 / 14,966 / 270; pythonExternal 14,068 / 4,180 / 3,412 / 12; pythonModule 18,555 / 8,652 / 3,654 / 95; pythonOwnName 18,958 / 6,026 / 5,690 / 931; pythonUnbound 23,583 / 1,949 / 3,422 / 28; receiverTypeFile 257 / 0 / 62 / 2; unbound 175,396 / 0 / 43,752 / 224 |
+| tsImported | containerMember 59 / 0 / 1,884 / 158; declaringFile 308 / 0 / 254 / 83; namespaceExport 3,980 / 0 / 3,600 / 62; outside 473 / 0 / 0 / 22; typeMemberIn 55 / 0 / 1,664 / 8; unfollowed 2,374 / 0 / 1,930 / 54 |
+| tsQualified | global 1 / 0 / 84 / 33; importAlias 8 / 0 / 0 / 67; noGlobal 88 / 0 / 32,182 / 65; noQualifier 73,910 / 0 / 43,316 / 403; own 368 / 0 / 518 / 42; ownNone 13 / 0 / 2,428 / 8 |
+- **The readers, each against the reference's own** (`scripts/resolve-import-rest-readers-proof.mjs`: the
+  reference's own function or literal pattern, read out of the compiled module; every text of the reader's
+  vocabulary up to a size, the names, paths and lines of four projects as written, with CRLF, cut and damaged,
+  and random texts; 0 differences each; the first two to five tokens, the rest to four): `IDENTIFIER`
+  78,169,072 texts, `MEMBER_RECEIVER` 43,567,724, `typeQualifier` 28,922,306 (nine columns each), `TS_JS_FILE` 8,428,647, `isInPythonModulePath`
+  5,447,463, the `(new` test 4,742,130, PHP's class-call pattern 3,410,241, `arrayElementType` 1,641,520,
+  PHP's static-call pattern 1,100,313, `pythonModulePath` 1,032,048 (six importing files), `moduleTail` 312,415
+  and `moduleReferenceKeys` 312,373. `typeQualifier` reads no project's lines (its real texts
+  are the test file's fixtures, through the route).
+- **SHA-1**: the test file holds `sha1_hex` to Node's `crypto` on 12 random inputs of every length from 0 to
+  300 bytes (3,612) and on inputs of 1 and 3 MB; the readers proof (`--sha 400`) on 120,403 more: 400 of every
+  length from 0 to 300 and inputs of 1, 2 and 5 MB, 0 differences.
+- **The test file** (`__tests__/kernel-resolve-import-rest.test.ts`, 81 tests, about 30 s): the families indexed in
+  check mode as written and with CRLF with the edges the reference's tests assert, the Python syncs, the
+  harness, the route (gates, on/off/check, a deferral, the second context, shapes no index makes on a plain or a
+  bound context), the memos' lifetime (a run that defers empties the view's memos, the next call builds them
+  again to the same answer), the arguments the JSON form refuses, every reader, SHA-1, and three time bounds,
+  the places where the port's algorithm is its own: a file of many references, a PHP file of thousands of `use`
+  statements each asked once (the lower-cased alias index), and a line of many dotted names (the qualifier walk).
+  Three sizes each, x4 apart; at or over a ratio of 8 the size and the one before are measured again, five
+  times a round for up to three rounds, and judged by the least: one slow measurement passes and a quadratic
+  reading fails, both shown by distorting the times in a copy. Each absolute bound is over twenty times the
+  measurement.
+### Windows and CRLF
+
+Nothing here reads the disk or a path separator of its own: paths are the index's (forward slashes), and the one
+`\` the code turns is `pythonReopenScope`'s and `pythonPackageImporters`' `replace(/\\/g, '/')` on what the
+resolver hands them, ported as written. The harness runs every call in both path flavours (the other one
+emulated: `path` is the win32 one on POSIX), and with CRLF; the test file indexes the families with CRLF; the sync
+proof's second run writes CRLF. Lines are split as the reference splits them (`\r?\n` for a type qualifier, `\n`
+for a PHP line read from `readFile`, which keeps a `\r` the qualifier reads only after the name). Not run on
+Windows or Linux.
+
+### Breaks of the reference, run against the test file alone
+
+168 breaks of the reference (a condition widened or dropped, a bound moved by one, a pattern's piece loosened,
+a memo's key or a loop's exit changed), each applied to the compiled reference in a copy of the tree and the
+test file run against it alone: 162 seen, 1 seen as a loop the time limit ends (`pythonPackageImporters` adding
+a package it already holds), 5 not seen.
+
+| Function | Breaks | Seen | Not seen |
+|---|---|---|---|
+| resolveJvmImport | 12 | 12 | |
+| resolvePhpImportedStaticCall, phpOwnMethods | 16 | 16 | |
+| resolvePhpQualifiedClassRef | 21 | 21 | |
+| resolveTsQualifiedTypeRef | 9 | 9 | |
+| typeQualifier | 11 | 9 | 2 |
+| importedTypeMember | 9 | 8 | 1 |
+| ownTypeMember, globalTypeMember, namespaceDeclaringFile | 14 | 14 | |
+| reachesAmbientModule | 9 | 9 | |
+| isBoundToOutOfRepoImport | 6 | 6 | |
+| importBindingTail, pythonImportBindingTail | 19 | 19 | |
+| isProjectPythonModule, projectFolderSuffixes, pythonModulePath | 9 | 8 | 1 |
+| moduleDefaultExport | 2 | 1 | 1 |
+| the four Python scopes | 23 | 23 | |
+| the leaves and tables | 8 | 8 | |
+
+The five not seen, and why:
+
+- `typeQualifier`'s split keeping the `\r`: the `\r` stays after the line's last unit, and the qualifier is read
+  from the column back and the name from the column on; no name holds a `\r`. Equivalent.
+- `typeQualifier`'s name pattern without its end anchor: the name is a run of `[\w$]` already. Equivalent.
+- `importedTypeMember` asking a default import by its exported name: every default mapping an extractor makes
+  says `default` (equivalent at the index; a hand-made mapping is the route test's, which did not reach it).
+- `isProjectPythonModule` with `slash >= 0`: an index's paths never start with `/`. Equivalent at the index.
+- `moduleDefaultExport` asking `Default`: a default want is looked up by `isDefault`, not by its name, through
+  every re-export. Equivalent.
+
+A review then broke the reference 379 more ways of its own choosing. The test file fails on 375 of them. The
+four others cannot change an answer:
+
+- `pythonPackageImporters` binding the empty value where a name's package file is not found: that branch
+  cannot be reached, because the candidate loop has already required the same import to resolve into the
+  package set.
+- `importedTypeMember` looking a default import up by its own name: with `isDefault` set and no member name,
+  the export walk never reads `exportedName`; the target is `default`, and only the memo's key changes.
+- `isBoundToOutOfRepoImport` sending a name with `::` on to the Rust standard-library test: that test looks
+  the whole name up among `use`-bound names, which never hold a `::`, so it answers false as the early return
+  does.
+- `moduleDefaultExport` asking for the whole module instead of its default export: with `isDefault` set and no
+  member name, the export walk never reads `isNamespace`.
+
+### Faults planted in the port
+
+Twenty faults planted in the port (19 in the Rust, one in the route), each built and the test file run against
+it alone: 19 refused, one not. What refused each:
+
+| Fault | Refused by |
+|---|---|
+| F01 a JVM import split at its first dot (the class read one package too deep) | the JVM family indexed in check mode; the JVM harness |
+| F02 a PHP alias compared with its case | the PHP family in check mode; the PHP harness; the PHP shapes on a plain context |
+| F03 a PHP static call's receiver bound to the last `use` of its name | the PHP shapes on a plain context (an alias written twice) |
+| F04 a namespace member taken from the outermost block | the TypeScript qualified family in check mode; its harness |
+| F05 `null` answered as `undefined` (a static call whose class is no one project class) | the PHP harness; the PHP shapes |
+| F06 the second context's lookup asked of the first (route) | the route test of `importBindingTail`'s second context |
+| F07 an importer's `Map` of names in another order | the Python syncs; the Python harness; the JSON form's `Map` order test |
+| F08 the fingerprint over unsorted roots | the Python family; the Python syncs; the Python harness; the JSON form's `Map` order test |
+| F09 SHA-1 without its length block past 55 bytes | the SHA-1 test |
+| F10 a view's memo answered from another's (`projectFolderSuffixes` per thread) | the Python harness; the memo test of a folder added and synced |
+| F11 `typeQualifier` not skipping a tab | the TypeScript qualified family; its harness; the `readFile` fallback test |
+| F12 `reachesAmbientModule` reading `''` from `resolveImportPath` as no file | the bindings on a plain context (an import of `.` from the root) |
+| F13 an absent `resolveModuleFile` read as `null` | the bindings on a plain context (a context with no `resolveModuleFile`) |
+| F14 a catch-all alias prefix counted as the app's | the TS imports harness |
+| F15 `moduleReferenceKeys` without the package above an `__init__.py` | the readers' test (deeper paths) |
+| F16 a module's folder taken as a source folder too | the Python syncs; every family's harness |
+| F17 the standard library matched by the whole specifier | the Python harness |
+| F18 `arrayElementType` taking a line terminator into the element type | the readers' test |
+| F19 the PHP alias index answering for a list other than its own | not refused (below) |
+| F20 PHP's class call with an empty class name after the `\` | the PHP shapes on a plain context; the readers' test |
+
+Four needed the test file extended first, and are refused by what was added: F03 (an alias written twice),
+F12 (a root import on a plain context) and F13 (a context without the member) passed the first test file, as did
+F15 (its readers' enumeration stopped short of three folders); F03 and F12 had first been refused only by the
+time bound, on a machine busy with other builds, which is why that bound now measures again in rounds.
+
+F19 is not refused, and cannot be through the route: the base's context layer keeps one mapping list per file for
+a view's life (the list the alias index is built from is the very list every later call of the view hands over),
+so the guard that the index belongs to its list only matters to a context of the kernel's own that hands back a
+new list for a file within a view. A test of a context that changes its list between two calls showed the
+base's cache, not the guard (the kernel answers from the first list in both builds), and was not kept.
+
+
+### Growth
+
+`scripts/resolve-import-rest-growth.mjs` (one core, the least of three runs, ms at 1,000 / 4,000 / 16,000; x16 is
+linear): the port grows linearly in every shape; the reference grows faster than linear in two, which the port
+does not copy.
+
+| Shape | Reference | Growth | Port | Growth |
+|---|---|---|---|---|
+| out-of-repo bindings, one file | 1.4 / 4.2 / 15.3 | x11.2 | 0.6 / 2.3 / 9.4 | x15.6 |
+| N imports, N references (out-of-repo, ambient) | 9.9 / 80.1 / 992.5 | x99.9 | 14.6 / 59.7 / 283.2 | x19.4 |
+| binding tails, one file | 1.2 / 2.2 / 8.7 | x7.0 | 0.8 / 3.3 / 13.5 | x17.2 |
+| qualified types, one file | 2.3 / 6.6 / 24.0 | x10.5 | 1.6 / 6.3 / 26.2 | x16.8 |
+| a namespace of N members | 6.8 / 22.0 / 80.3 | x11.8 | 3.2 / 14.3 / 52.8 | x16.7 |
+| PHP: N use statements | 16.5 / 129.4 / 1,833.7 | x111.5 | 1.3 / 5.4 / 22.3 | x16.9 |
+| Python: N modules, every one changed | 7.7 / 17.6 / 67.3 | x8.7 | 3.6 / 13.9 / 60.3 | x16.7 |
+
+At 25,000 / 50,000 / 100,000 references in one file (x4 is linear): out-of-repo bindings reference 23.5 / 45.6 /
+92.0, port 14.7 / 29.1 / 65.6; binding tails 12.2 / 25.6 / 48.4 and 17.8 / 36.0 / 78.5; qualified types 38.1 /
+67.3 / 144.6 and 37.3 / 72.2 / 146.9. Python, 16,000 modules with 1,000 / 4,000 / 16,000 changed: reference 58.6
+/ 57.8 / 64.7, port 47.1 / 47.8 / 63.2 (the index's build dominates). The test file's time bound measures the
+out-of-repo shape at 5,000 / 20,000 / 80,000 (ratio under 8 a step, measured again while over it): a copy that
+makes one measurement ten times slower passes, a copy that makes the reading quadratic fails (`20000 against
+5000: 0.9 / 14.1 / 290.8 ms`, a ratio of 16). One run with the measurements taken once more only, beside three
+fault builds, failed at 80,000 against 20,000; hence the rounds.
+
+The qualifier walk first prepended each name (`names.insert(0, …)`, as the reference `unshift`s): a review
+measured 1.7 / 28.9 / 610 ms at 2,500 / 10,000 / 40,000 names, three times the reference at 80,000. It now
+pushes each name and turns the list once: on the review's reproducer, port 4.2 / 3.4 / 9.1 / 29.0 ms at 10,000 /
+20,000 / 40,000 / 80,000 names, reference 9.5 / 48.5 / 479.2 / 1,224.3 ms, the same answers.
+
+### Speed
+
+Whole index, one core, three runs interleaved, the route on against off (`CODEGRAPH_KERNEL_RESOLVE=0`), medians:
+laravel/framework 18,106 ms on, 17,143 off (+5.6%); excalidraw 13,312 on, 12,604 off (+5.6%). The route is
+slower: most of these functions are cheap in the reference, and a call the gate lets through pays a crossing
+(and `importBindingTail`'s pays two more, its host helpers) for work of a few microseconds. Their value is the
+next packages': once the name matcher is in the kernel, the helpers go and the callers call these without a
+crossing.
+

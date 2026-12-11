@@ -428,7 +428,7 @@ export function writeNodes(nodes: readonly Node[], handle: number): Buffer {
 // ---------------------------------------------------------------------------
 
 /** An unported function a ported one calls, answered here (see `HELPERS` in context.rs). */
-export type HostHelper = (arg: string | null, ref: UnresolvedRef, context: ResolutionContext) => unknown;
+export type HostHelper = (arg: string | null, ref: UnresolvedRef, context: ResolutionContext, second: ResolutionContext) => unknown;
 const hostHelpers = new Map<string, HostHelper>();
 
 /** Register the TypeScript function the kernel's callback `name` answers with. */
@@ -483,6 +483,8 @@ interface Frame {
   ref: UnresolvedRef;
   /** The streams `iterateNodesByKind` opened in this run, made on the first. */
   iterators: Map<number, Iterator<Node>> | null;
+  /** A second context the function was handed (`importBindingTail`'s `readContext`, in the rest of the import resolver), for the helpers that read through it. */
+  second?: ResolutionContext;
 }
 let frame: Frame | null = null;
 let nextIterator = 1;
@@ -621,7 +623,7 @@ function host(code: number, a: string | null, b: string | null, c: string | null
       const helper = name === undefined ? undefined : hostHelpers.get(name);
       if (!helper) throw new Error(`no host function ${code}`);
       helperCounts.set(name!, (helperCounts.get(name!) ?? 0) + 1);
-      return helper(a, f.ref, f.context);
+      return helper(a, f.ref, f.context, f.second ?? f.context);
     }
   }
 }
@@ -956,7 +958,7 @@ export function flushKernelRouteCounts(): void {
   const now = kernelRouteCounts();
   if (!file || Object.keys(now).length === 0) return;
   try {
-    // RES-9: how often each branch of the seam gates answered (the kernel's count; absent on an older binary).
+    // How often each branch of the seam gates answered (the kernel's count; absent on an older binary).
     let branches: unknown;
     try {
       const b = getKernel()?.debugResolveSeamBranches?.(true);
@@ -971,6 +973,9 @@ export function flushKernelRouteCounts(): void {
     } catch {
       // Nothing counted.
     }
+    // The rest of the import resolver's answers by branch too (CODEGRAPH_KERNEL_RESOLVE_BRANCHES=1).
+    const rest = restBranchCounts();
+    if (Object.keys(rest).length > 0) branches = { ...((branches as Record<string, number> | undefined) ?? {}), ...rest };
     fs.appendFileSync(file, JSON.stringify({ pid: process.pid, thread: threadId, main: isMainThread, counts: now, helpers: kernelHelperCounts(), defers: kernelDeferralReasons(), branches }) + '\n');
   } catch {
     // A count that cannot be written is not a reason to fail an index.
@@ -978,7 +983,7 @@ export function flushKernelRouteCounts(): void {
   resetKernelRouteCounts();
 }
 process.once('exit', flushKernelRouteCounts);
-// RES-9: with a counts file asked for, this thread counts the seam gates' branches too (off otherwise).
+// With a counts file asked for, this thread counts the seam gates' branches too (off otherwise).
 if (process.env.CODEGRAPH_KERNEL_RESOLVE_STATS) {
   try {
     getKernel()?.resolveSeamBranchCounting?.(true);
@@ -1481,7 +1486,7 @@ export function releaseKernelViews(base: ResolutionContext): void {
   } catch {
     // Nothing kept to drop.
   }
-  // RES-9: the seam gates' memos of those views too.
+  // The seam gates' memos of those views too.
   try {
     getKernel()?.resolveDropSeamMemosExcept?.(session.id, viewIds.get(base) ?? 0);
   } catch {
@@ -1648,7 +1653,7 @@ export function kernelSessionIdOf(context: ResolutionContext): number {
 }
 
 // ---------------------------------------------------------------------------
-// The gate form (RES-9): a function of the result another step resolved
+// The gate form: a function of the result another step resolved
 // ---------------------------------------------------------------------------
 
 /**
@@ -1972,4 +1977,317 @@ export function kernelOverrideFilter(context: ResolutionContext): { call: (base:
     },
     drop: () => kernel.debugResolveOverrideFilterDrop!(id),
   };
+}
+
+// ---------------------------------------------------------------------------
+// The JSON form of the rest of the import resolver: a function of a reference or of none, with arguments
+// past the reference and the context and an optional second context, whose
+// answer crosses as JSON
+// ---------------------------------------------------------------------------
+
+/**
+ * What `routedJson` needs of a function beside its reference:
+ * - `withRef`: whether it takes a reference (handed over as `routed` hands one);
+ * - `gate`: its first refusals that read the reference and the arguments alone
+ *   (false: `notMine` without a crossing, as `routed`'s gate);
+ * - `notMine`: its answer to a call the gate keeps back;
+ * - `args`: the arguments as the JSON list the port reads (a node as what the port reads of it);
+ * - `answer`: the answer as JSON text, the way check mode compares it (`undefined` as itself);
+ * - `decode`: the kernel's answer (parsed JSON; `undefined` as itself) as the reference's value.
+ */
+export interface JsonRoute<A extends unknown[], R> {
+  withRef: boolean;
+  gate: (ref: UnresolvedRef | undefined, ...args: A) => boolean;
+  notMine: R;
+  args: (...args: A) => unknown[];
+  answer: (value: R) => string | undefined;
+  decode: (value: unknown, context: ResolutionContext) => R;
+}
+
+/** `JSON.stringify` with `Map`s and `Set`s as the kernel writes them (`{"$map": [...]}`). */
+export function jsonAnswer(value: unknown): string | undefined {
+  return value === undefined ? undefined : JSON.stringify(value, mapsAsPairs);
+}
+
+/** Parse the kernel's answer, `{"$map": [...]}` back into `Map`s. */
+export function jsonWithMaps(text: string): unknown {
+  return JSON.parse(text, (_k, v) => (v && typeof v === 'object' && !Array.isArray(v) && Array.isArray((v as { $map?: unknown }).$map) && Object.keys(v).length === 1 ? new Map((v as { $map: [unknown, unknown][] }).$map) : v));
+}
+
+/**
+ * A node the kernel answered (`{"$node":[handle,index],"id":…}`): the very
+ * object the route encoded while its array lives, else the context's row for
+ * the id (as `nodeOfHelperArg`). Throws when neither holds it.
+ */
+export function nodeOfAnswer(v: unknown, context: ResolutionContext): Node {
+  const o = v as { $node?: [number, number]; id?: string } | null;
+  if (!o || !Array.isArray(o.$node)) throw new Error('an answer that names no node');
+  const node = handles.get(o.$node[0])?.deref()?.[o.$node[1]];
+  if (node && node.id === o.id) return node;
+  const byId = typeof o.id === 'string' ? context.getNodeById?.(o.id) : undefined;
+  if (!byId) throw new Error('a node the route no longer holds');
+  return byId;
+}
+
+type JsonAnswer =
+  | { kind: 'answer'; text: string | undefined; effects: Effect[] }
+  | { kind: 'defer'; reason: string }
+  | { kind: 'failed'; error: unknown };
+
+function decodeJson(buf: Buffer): JsonAnswer {
+  let at = 0;
+  const u32 = (): number => {
+    const v = buf.readUInt32LE(at);
+    at += 4;
+    return v;
+  };
+  const str = (): string => {
+    const n = u32();
+    const s = buf.toString('utf8', at, at + n);
+    at += n;
+    return s;
+  };
+  const tag = buf[at++]!;
+  const text = str();
+  if (tag === 5) return { kind: 'defer', reason: text };
+  if (tag !== 0 && tag !== 1) return { kind: 'failed', error: new Error(`a JSON record of tag ${tag}`) };
+  const effects: Effect[] = [];
+  const n = u32();
+  for (let i = 0; i < n; i++) {
+    const member = buf[at++]!;
+    effects.push([member, str()]);
+  }
+  return { kind: 'answer', text: tag === 0 ? text : undefined, effects };
+}
+
+/**
+ * Whether a value crosses as JSON exactly, so that the kernel reads what the
+ * reference is handed: `null`, booleans, finite numbers but `-0`, well-formed
+ * strings, arrays with no hole and no other property, and plain objects
+ * (prototype `Object.prototype` or `null`, no symbol key, no cycle) of those.
+ * Anything else (`undefined`, NaN, an infinity, `-0`, a `Map`, a `Set`, a
+ * `BigInt`, a function, a class instance, a cycle) is refused, never thrown on:
+ * `JSON.stringify` would turn it into something else or throw.
+ */
+function fitArgs(v: unknown, open: Set<object> = new Set()): boolean {
+  if (v === null || typeof v === 'boolean') return true;
+  if (typeof v === 'number') return Number.isFinite(v) && !Object.is(v, -0);
+  if (typeof v === 'string') return wellFormed(v);
+  if (typeof v !== 'object') return false;
+  if (open.has(v)) return false;
+  open.add(v);
+  try {
+    if (Array.isArray(v)) {
+      if (Object.keys(v).length !== v.length || Object.getOwnPropertySymbols(v).length > 0) return false;
+      for (let i = 0; i < v.length; i++) if (!(i in v) || !fitArgs(v[i], open)) return false;
+      return true;
+    }
+    const proto = Object.getPrototypeOf(v);
+    if (proto !== Object.prototype && proto !== null) return false;
+    if (Object.getOwnPropertySymbols(v).length > 0) return false;
+    for (const k of Object.keys(v)) {
+      const d = Object.getOwnPropertyDescriptor(v, k)!;
+      if (!('value' in d) || !wellFormed(k) || !fitArgs(d.value, open)) return false;
+    }
+    return true;
+  } finally {
+    open.delete(v);
+  }
+}
+
+function runKernelJson(kernel: KernelModule, id: number, ref: UnresolvedRef | undefined, context: ResolutionContext, args: string, second: ResolutionContext | undefined): JsonAnswer {
+  let session = sessionOfContext.get(context);
+  if (!session || session.ended) session = ANONYMOUS;
+  if (session.id === 0) session.id = newId(kernel);
+  let serial = 0;
+  if (ref) {
+    if (!begin(kernel, session, ref)) return { kind: 'defer', reason: 'a reference the kernel cannot hold exactly' };
+    serial = session.begun!.serial;
+  }
+  const saved = frame;
+  const here: Frame = { context, ref: ref ?? STRING_RUN_REFERENCE, iterators: null, second };
+  frame = here;
+  let buf: Buffer;
+  try {
+    const keeps = session.keeps;
+    buf = kernel.resolveRunJson!(session.id, serial, keeps, viewOf(kernel, context), keeps ? textViewOf(kernel, context) : 0, session.epoch,
+      session.generation, presenceOf(context, keeps), id, args, host);
+  } catch (error) {
+    return { kind: 'failed', error };
+  } finally {
+    frame = saved;
+    if (here.iterators) for (const it of here.iterators.values()) it.return?.();
+  }
+  return decodeJson(buf);
+}
+
+/**
+ * A function of the JSON form, answered by the kernel's port where the binary
+ * lists it (`resolveRunJson`). The wrapper takes the reference (or `undefined`
+ * for a function of none), the context, the arguments past them and an
+ * optional second context the port's host helpers read through. Off, the gate,
+ * on and check as `routed`:
+ * - the gate false: `notMine`, no crossing (check mode runs the reference and
+ *   requires `notMine`: a gate violation otherwise);
+ * - an argument or the reference the kernel cannot hold exactly: deferred;
+ * - check: both engines, the reference's effects recorded and the import
+ *   memos' journal kept as `routed`'s check keeps it; the answers compared as
+ *   JSON text (`answer`: a `Map`'s order and a list's order are part of it), the
+ *   reference object unchanged by either, and the files noted compared as sets.
+ */
+export function routedJson<A extends unknown[], R>(
+  name: string,
+  spec: JsonRoute<A, R>,
+  reference: (ref: UnresolvedRef | undefined, context: ResolutionContext, ...args: A) => R,
+): (ref: UnresolvedRef | undefined, context: ResolutionContext, second: ResolutionContext | undefined, ...args: A) => R {
+  const c = countsOf(name);
+  return (ref, context, second, ...args) => {
+    c.calls++;
+    const mode = scopedMode ?? resolveRouteMode();
+    const id = mode === 'off' ? undefined : kernelResolveIdAfterSwitches(name);
+    const kernel = id === undefined ? null : getKernel();
+    if (id === undefined || kernel === null || typeof kernel.resolveRunJson !== 'function') {
+      c.reference++;
+      return reference(ref, context, ...args);
+    }
+    if (!spec.gate(ref, ...args)) {
+      c.gated++;
+      if (mode !== 'check') return spec.notMine;
+      const want = reference(ref, context, ...args);
+      if (spec.answer(want) !== spec.answer(spec.notMine)) {
+        c.gateViolations++;
+        throw new KernelResolveDifference(name, ref ?? describeCall(name, '', ''), `the gate kept back a call the function answers ${show(want)}`);
+      }
+      return want;
+    }
+    if (spec.withRef !== (ref !== undefined)) {
+      c.deferred++;
+      noteDeferral(name, spec.withRef ? 'a call of a form with a reference, made without one' : 'a call of a form without a reference, made with one');
+      return tally(c, reference(ref, context, ...args));
+    }
+    const argList = spec.args(...args);
+    if (!fitArgs(argList)) {
+      c.deferred++;
+      noteDeferral(name, 'an argument the kernel cannot hold exactly');
+      return tally(c, reference(ref, context, ...args));
+    }
+    const argText = JSON.stringify(argList);
+    if (mode === 'check') return tally(c, checkedJson(name, c, kernel, id!, spec as unknown as JsonRoute<unknown[], R>, ref, context, second, argText, () => reference(ref, context, ...args)));
+    const got = runKernelJson(kernel, id!, ref, context, argText, second);
+    if (got.kind === 'answer') {
+      let value: R;
+      try {
+        value = spec.decode(got.text === undefined ? undefined : jsonWithMaps(got.text), context);
+      } catch (error) {
+        c.failed++;
+        noteDeferral(name, `an answer the route cannot read: ${String(error)}`);
+        return tally(c, reference(ref, context, ...args));
+      }
+      c.answered++;
+      performEffects(context, got.effects);
+      return tally(c, value);
+    }
+    if (got.kind === 'failed') {
+      c.failed++;
+      if (!warned.has(name)) {
+        warned.add(name);
+        logWarn(`native kernel failed in ${name}; the TypeScript reference answers instead`, { error: String(got.error) });
+      }
+    } else {
+      c.deferred++;
+      noteDeferral(name, got.reason);
+    }
+    return tally(c, reference(ref, context, ...args));
+  };
+}
+
+function checkedJson<R>(
+  name: string,
+  c: RouteCounts,
+  kernel: KernelModule,
+  id: number,
+  spec: JsonRoute<unknown[], R>,
+  ref: UnresolvedRef | undefined,
+  context: ResolutionContext,
+  second: ResolutionContext | undefined,
+  argText: string,
+  reference: () => R,
+): R {
+  const before = ref ? snapshot(ref) : null;
+  const noted: string[] = [];
+  const session = sessionOfContext.get(context);
+  const journal = !!session && session.keeps && !session.ended && typeof kernel.resolveCheckBegin === 'function';
+  if (journal && session!.id === 0) session!.id = newId(kernel);
+  if (journal) kernel.resolveCheckBegin!(session!.id);
+  let want: R;
+  try {
+    want = recordingEffects(context, noted, reference);
+  } catch (error) {
+    if (journal) {
+      kernel.resolveCheckSwap!(session!.id);
+      kernel.resolveCheckEnd!(session!.id, true);
+    }
+    throw error;
+  }
+  if (journal) kernel.resolveCheckSwap!(session!.id);
+  const after = ref ? snapshot(ref) : null;
+  if (ref) restore(ref, before!);
+  let got: JsonAnswer = { kind: 'failed', error: new Error('the kernel did not run') };
+  const notedByHost: string[] = [];
+  const savedMode = scopedMode;
+  scopedMode = 'on';
+  try {
+    got = recordingEffects(context, notedByHost, () => runKernelJson(kernel, id, ref, context, argText, second));
+  } finally {
+    scopedMode = savedMode;
+    if (ref) restore(ref, after!);
+    if (journal) kernel.resolveCheckEnd!(session!.id, got.kind !== 'answer');
+  }
+  const call = ref ?? describeCall(name, argText, '');
+  if (got.kind === 'defer') {
+    c.deferred++;
+    noteDeferral(name, got.reason);
+    return want;
+  }
+  if (got.kind === 'failed') {
+    c.failed++;
+    throw new KernelResolveDifference(name, call, `the kernel failed: ${String(got.error)}`);
+  }
+  let why: string | null = null;
+  let gotText: string | undefined;
+  try {
+    gotText = spec.answer(spec.decode(got.text === undefined ? undefined : jsonWithMaps(got.text), context));
+  } catch (error) {
+    why = `the kernel's answer cannot be read: ${String(error)}`;
+  }
+  const wantText = spec.answer(want);
+  if (why === null && wantText !== gotText) why = `reference ${wantText ?? 'undefined'}, kernel ${gotText ?? 'undefined'}`;
+  if (why === null && ref && !sameState(before!, after!)) why = `the reference wrote to the reference object: ${show(after)}`;
+  if (why === null) {
+    const kernelNoted = [...notedByHost, ...got.effects.filter(([m]) => m === NOTE_MODULE_CONFIG_FILE).map(([, a]) => a)];
+    const a = [...new Set(noted)].sort();
+    const b = [...new Set(kernelNoted)].sort();
+    if (a.join('\0') !== b.join('\0')) why = `the reference noted ${show(a)}, the kernel ${show(b)}`;
+  }
+  if (why !== null) {
+    c.differences++;
+    throw new KernelResolveDifference(name, call, why);
+  }
+  c.answered++;
+  return want;
+}
+
+/**
+ * Extra fields of the stats line (`CODEGRAPH_KERNEL_RESOLVE_STATS`): the rest of the import resolver's
+ * branch counts, when `CODEGRAPH_KERNEL_RESOLVE_BRANCHES=1`. The variable is
+ * read at each flush; the kernel reads its own once, so set it before the
+ * process starts (a flush with it set and a kernel without it answers `{}`).
+ */
+export function restBranchCounts(): Record<string, number> {
+  if (process.env.CODEGRAPH_KERNEL_RESOLVE_BRANCHES !== '1') return {};
+  try {
+    return JSON.parse(getKernel()?.debugResolveRestBranches?.() ?? '{}') as Record<string, number>;
+  } catch {
+    return {};
+  }
 }

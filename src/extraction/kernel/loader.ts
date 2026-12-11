@@ -373,6 +373,31 @@ export interface KernelModule {
     c: string,
     host: (code: number, a: string | null, b: string | null, c: string | null) => unknown
   ): Buffer;
+  /**
+   * Run a JSON-form function (the rest of the import resolver, `routedJson` in kernel-route.ts) with its
+   * arguments past the reference and the context as a JSON list: `serial` the
+   * hand-over of a function of a reference, 0 for one of none. The record:
+   * a tag (0 a value, 1 `undefined`, 5 defer), the JSON or the reason, the effects.
+   */
+  resolveRunJson?(
+    session: number,
+    serial: number,
+    keeps: boolean,
+    view: number,
+    textView: number,
+    epoch: number,
+    generation: number,
+    presence: number,
+    id: number,
+    args: string,
+    host: (code: number, a: string | null, b: string | null, c: string | null) => unknown
+  ): Buffer;
+  /** Test support: the rest of the import resolver's branch counts since the last read (read and reset), when `CODEGRAPH_KERNEL_RESOLVE_BRANCHES=1` was set at load; `{}` otherwise. */
+  debugResolveRestBranches?(): string;
+  /** Test support (the rest of the import resolver): the functions on a context given as data, call after call (see lib.rs). */
+  debugResolveRestOnData?(context: string, calls: string): string;
+  /** Test support (the rest of the import resolver): the milliseconds those calls take on data, `[ms, answers]`. */
+  debugResolveRestTime?(context: string, calls: string): number[];
   /** The reference dropped the import resolver's memos of a context object (`clearImportResolverMemos`). */
   resolveDropImportMemos?(session: number, view: number): void;
   /** The resolver dropped every view of a session but its own context (`clearCaches`). */
@@ -387,7 +412,7 @@ export interface KernelModule {
   resolveCheckSwap?(session: number): void;
   /** Check mode, after the kernel's run: the entries taken out come back (`keepReference`) or go. */
   resolveCheckEnd?(session: number, keepReference: boolean): void;
-  // RES-9: the gate form (`routedGate`) and the seam gates' memos.
+  // The gate form (`routedGate`) and the seam gates' memos.
   /**
    * Run a gate (`routedGate`: a function of a resolved result, the reference
    * and a context) on the result's target, confidence and `resolvedBy`, for

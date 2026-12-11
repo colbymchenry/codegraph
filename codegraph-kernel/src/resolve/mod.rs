@@ -71,7 +71,7 @@ pub mod via_import_steps;
 // isDartLocallyBound, nameColumn): leaves a later port calls with a file's text and lines.
 pub mod dart_local_scope;
 
-// The seam gates (RES-9): type-parameters.ts, override-parameters.ts,
+// The seam gates: type-parameters.ts, override-parameters.ts,
 // python-overloads.ts and swift-type-visibility.ts, with the gate form of the
 // route (`seam_gates.rs`: a function of a resolved result).
 pub mod override_parameters;
@@ -87,6 +87,11 @@ pub mod pascal_scope;
 pub mod pascal_steps;
 pub mod pascal_text;
 pub mod pascal_with;
+// The rest of import-resolver.ts the resolver calls: the matchers `resolveJvmImport`,
+// `resolvePhpImportedStaticCall`, `resolvePhpQualifiedClassRef`, `resolveTsQualifiedTypeRef`; the
+// JSON form's functions; Python's sync scopes.
+pub mod import_rest;
+pub mod import_rest_python;
 
 use context::Context;
 use outcome::{Outcome, Ref};
@@ -94,7 +99,7 @@ use outcome::{Outcome, Ref};
 /// The functions this binary answers, by the reference's name, in the order
 /// `resolveRun` numbers them (`contractInfo().resolve`). Append only within
 /// one binary's life; the route numbers them by this list, not by its own.
-pub const RESOLVE: [&str; 20] = [
+pub const RESOLVE: [&str; 32] = [
     "isCppConstructorRef",
     "matchCppConstructor",
     "matchShopifyThemeFile",
@@ -102,7 +107,7 @@ pub const RESOLVE: [&str; 20] = [
     "matchJsSuperCall",
     "resolveImportPath",
     "resolveViaImport",
-    // RES-9: the seam gates (the gate form) and a call through a Swift type path.
+    // The seam gates (the gate form) and a call through a Swift type path.
     "gateTypeParameter",
     "preferPythonImplementation",
     "gateSwiftTypeTarget",
@@ -118,6 +123,19 @@ pub const RESOLVE: [&str; 20] = [
     "matchPascalHelperCall",
     // pascal-scope.ts: the result gate (the gate form).
     "gatePascalCall",
+    // The rest of the import resolver (import_rest.rs, import_rest_python.rs).
+    "resolveJvmImport",
+    "resolvePhpImportedStaticCall",
+    "resolvePhpQualifiedClassRef",
+    "resolveTsQualifiedTypeRef",
+    "reachesAmbientModule",
+    "isBoundToOutOfRepoImport",
+    "importBindingTail",
+    "moduleDefaultExport",
+    "pythonRootFingerprint",
+    "pythonReopenScope",
+    "pythonScriptModuleScope",
+    "pythonPackageImporters",
 ];
 
 /// The functions of `RESOLVE` that take strings, not a reference
@@ -168,6 +186,72 @@ pub const KNOWN_LANGUAGES: [&str; 42] = [
     "kotlin", "dart", "svelte", "vue", "astro", "liquid", "pascal", "scala", "lua", "luau", "objc", "r", "solidity", "nix", "yaml", "twig", "xml",
     "properties", "cfml", "cfscript", "cfquery", "cobol", "vbnet", "erlang", "terraform", "unknown",
 ];
+
+/// The functions of `RESOLVE` of the JSON form (the rest of the import resolver; `routedJson` in
+/// kernel-route.ts, `resolveRunJson`): arguments past the reference and the
+/// context as a JSON list, the answer as JSON (`undefined` apart). The first
+/// four are handed the reference (`withRef`), the others none.
+pub const JSON_FORM: [&str; 8] = [
+    "reachesAmbientModule", "isBoundToOutOfRepoImport", "importBindingTail", "moduleDefaultExport",
+    "pythonRootFingerprint", "pythonReopenScope", "pythonScriptModuleScope", "pythonPackageImporters",
+];
+
+/// What a JSON-form function answers.
+pub enum JsonOutcome {
+    /// The answer as JSON; `None` is `undefined`.
+    Value(Option<json::Json>),
+    Defer(String),
+}
+
+/// Run the JSON-form function `RESOLVE[id]` for reference `r` (a probe for a
+/// function of no reference) with `args` on `context`.
+pub fn run_json(id: u32, r: &Ref, args: &json::Json, context: &dyn Context) -> JsonOutcome {
+    match RESOLVE.get(id as usize).copied() {
+        Some(name) if JSON_FORM.contains(&name) => match import_rest::run_json(name, r, args, context) {
+            Ok(v) => JsonOutcome::Value(v),
+            Err(why) => JsonOutcome::Defer(why),
+        },
+        _ => JsonOutcome::Defer(format!("no JSON-form function {id}")),
+    }
+}
+
+/// `run_json` under the guards of `guarded_run`.
+pub fn guarded_run_json(id: u32, r: &Ref, args: &json::Json, context: &dyn Context) -> Result<JsonOutcome, String> {
+    crate::panic_guard::catch(|| crate::stack::run_guarded(0, || Ok(run_json(id, r, args, context))))
+}
+
+/// The record of a JSON-form answer: a tag (0 a value, 1 `undefined`, 5
+/// defer), the value's JSON or the reason (u32 length + UTF-8), then the
+/// effects as `encode_strings` writes them.
+pub fn encode_json(outcome: &JsonOutcome, effects: &[(context::Member, String)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let s = |out: &mut Vec<u8>, t: &str| {
+        out.extend_from_slice(&(t.len() as u32).to_le_bytes());
+        out.extend_from_slice(t.as_bytes());
+    };
+    let defer = matches!(outcome, JsonOutcome::Defer(_));
+    match outcome {
+        JsonOutcome::Value(Some(v)) => {
+            out.push(0);
+            s(&mut out, &v.to_text());
+        }
+        JsonOutcome::Value(None) => {
+            out.push(1);
+            s(&mut out, "");
+        }
+        JsonOutcome::Defer(why) => {
+            out.push(5);
+            s(&mut out, why);
+        }
+    }
+    let effects: &[(context::Member, String)] = if defer { &[] } else { effects };
+    out.extend_from_slice(&(effects.len() as u32).to_le_bytes());
+    for (m, arg) in effects {
+        out.push(*m as u8);
+        s(&mut out, arg);
+    }
+    out
+}
 
 /// What a string-form function answers: a string, null, or why it defers.
 pub enum StringOutcome {
@@ -242,6 +326,10 @@ pub fn run(id: u32, r: &Ref, context: &dyn Context) -> Outcome {
             name @ ("isPascalParenlessRef" | "matchPascalParenlessRef" | "isPascalSystemCall" | "matchPascalSystemCall" | "isPascalInheritedCall"
             | "matchPascalInheritedCall" | "matchPascalNestedCall" | "matchPascalHelperCall"),
         ) => pascal_scope::run(name, r, context),
+        // The rest of the import resolver: its matchers.
+        Some(name @ ("resolveJvmImport" | "resolvePhpImportedStaticCall" | "resolvePhpQualifiedClassRef" | "resolveTsQualifiedTypeRef")) => {
+            import_rest::run_matcher(name, r, context)
+        }
         // A string-form function is run by `run_strings`, never on a reference.
         _ => Outcome::Defer(format!("no function {id}")),
     }
@@ -261,13 +349,14 @@ pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
     if let Some(out) = strip::debug_step(name, text, arg) { return out; }
     if let Some(out) = jsx_code::debug_step(name, text, arg) { return out; }
     if let Some(out) = cpp_raw_strings::debug_step(name, text, arg) { return out; }
-    // RES-9's readers (before python_modules, which takes every `json:` name it is handed).
+    // The seam gates' readers (before python_modules, which takes every `json:` name it is handed).
     if let Some(out) = type_parameters::debug_step(name, text, arg) { return out; }
     if let Some(out) = override_parameters::debug_step(name, text, arg) { return out; }
     if let Some(out) = python_overloads::debug_step(name, text, arg) { return out; }
     if let Some(out) = swift_type_visibility::debug_step(name, text, arg) { return out; }
     if let Some(out) = python_modules::debug_step(name, &js::units(text), arg) { return out; }
     if let Some(out) = via_import_steps::debug_step(name, text, arg) { return out; }
+    if let Some(out) = import_rest::debug_step(name, text, arg) { return out; }
     let units = js::units(text);
     match name {
         "splitLines" => {
@@ -418,7 +507,7 @@ mod tests {
             *by_function.entry(name.to_string()).or_default() += 1;
         }
         // A gate takes a result as well as the reference: its cases are the seam gates' test file's.
-        for name in RESOLVE.iter().filter(|n| !STRING_FORM.contains(n) && !GATE_FORM.contains(n)) {
+        for name in RESOLVE.iter().filter(|n| !STRING_FORM.contains(n) && !GATE_FORM.contains(n) && !JSON_FORM.contains(n)) {
             assert!(by_function.get(*name).copied().unwrap_or(0) >= 5, "{name} has cases");
         }
     }

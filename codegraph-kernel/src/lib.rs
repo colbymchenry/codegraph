@@ -937,7 +937,7 @@ pub fn resolve_run(
     if keeps {
         if matches!(outcome, resolve::outcome::Outcome::Defer(_)) {
             resolve::js_context::memo_rollback(session, view);
-            // RES-9: the seam gates' memos of the view too (resolveSwiftTypePathCall fills them).
+            // The seam gates' memos of the view too (resolveSwiftTypePathCall fills them).
             resolve::js_context::seam_rollback(session, view);
         } else {
             resolve::js_context::memo_commit(session);
@@ -1013,7 +1013,7 @@ pub fn resolve_run_strings(
 }
 
 // ---------------------------------------------------------------------------
-// The gate form (RES-9): a function of the result another step resolved
+// The gate form: a function of the result another step resolved
 // ---------------------------------------------------------------------------
 
 /// Run the gate `RESOLVE[id]` (`resolve::GATE_FORM`) on the result the route
@@ -1258,6 +1258,78 @@ pub fn debug_resolve_override_filter_on_data(context: String, calls: String) -> 
         Ok(format!("[{}]", out.join(",")))
     };
     panic_guard::catch(run).map_err(Error::from_reason)
+}
+
+/// Run the JSON-form function `RESOLVE[id]` (`resolve::JSON_FORM`, the rest of the import resolver) with
+/// `args` (the JSON list of its arguments past the reference and the context),
+/// reading the graph through `host` as `resolve_run` does. `serial` names the
+/// hand-over of the session's current reference for a function of a reference
+/// (`resolve_run`'s rule: another one, or none held, defers); 0 for a function
+/// of none, which runs on a probe reference. The record is
+/// `resolve::encode_json`: the answer's JSON, `undefined` or a defer, then the
+/// effects the port returned.
+#[napi]
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_run_json(
+    env: Env,
+    session: u32,
+    serial: u32,
+    keeps: bool,
+    view: u32,
+    text_view: u32,
+    epoch: u32,
+    generation: u32,
+    presence: f64,
+    id: u32,
+    args: String,
+    host: resolve::js_context::HostFn<'_>,
+) -> Result<Buffer> {
+    if keeps {
+        resolve::js_context::enter(session, epoch, generation);
+    }
+    let current = if serial == 0 {
+        Some(std::rc::Rc::new(resolve::outcome::Ref::new("", "", "calls", 1.0, 0.0, "", "unknown")))
+    } else {
+        resolve::js_context::with_session(session, |s| s.current.as_ref().filter(|c| c.0 == serial).map(|c| c.1.clone()))
+    };
+    let Some(current) = current else {
+        return Ok(resolve::encode_json(&resolve::JsonOutcome::Defer("the session holds no such hand-over".into()), &[]).into());
+    };
+    let args = match resolve::json::parse(&args) {
+        Ok(a) => a,
+        Err(e) => return Ok(resolve::encode_json(&resolve::JsonOutcome::Defer(format!("arguments that are no JSON: {e}")), &[]).into()),
+    };
+    let ctx = resolve::js_context::JsContext::new(&env, &host, session, keeps, view, text_view, presence as u64, current.clone());
+    if keeps {
+        resolve::js_context::memo_mark(session);
+    }
+    let outcome = resolve::guarded_run_json(id, &current, &args, &ctx);
+    let outcome = match (outcome, ctx.deferred()) {
+        (Err(e), _) => {
+            if keeps {
+                resolve::js_context::memo_rollback(session, view);
+            }
+            return Err(Error::from_reason(e));
+        }
+        (Ok(_), Some(why)) => resolve::JsonOutcome::Defer(why),
+        (Ok(o), None) => o,
+    };
+    if keeps {
+        if matches!(outcome, resolve::JsonOutcome::Defer(_)) {
+            resolve::js_context::memo_rollback(session, view);
+        } else {
+            resolve::js_context::memo_commit(session);
+        }
+    }
+    let effects = ctx.effects.borrow();
+    Ok(resolve::encode_json(&outcome, &effects).into())
+}
+
+/// Test support: the rest of the import resolver's branch counts since the last read, as a JSON object
+/// (read and reset; empty unless `CODEGRAPH_KERNEL_RESOLVE_BRANCHES=1`).
+#[napi]
+pub fn debug_resolve_rest_branches() -> String {
+    resolve::import_rest::take_branches()
 }
 
 /// The reference dropped the import resolver's memos of a context object
@@ -1537,6 +1609,108 @@ pub fn debug_resolve_via_import_on_data(context: String, refs: String) -> Result
             out.push(format!("{{\"answer\":{answer},\"effects\":[{}]{trace}}}", effects.join(",")));
         }
         Ok(format!("[{}]", out.join(",")))
+    };
+    panic_guard::catch(run).map_err(Error::from_reason)
+}
+
+/// Test support (the rest of the import resolver): the functions of `import_rest.rs` and
+/// `import_rest_python.rs` on a context given as data (`resolve::data_context`),
+/// one call after another on the same context (its memos kept between them).
+/// `calls`: a JSON list of `{"fn": name, "ref": reference | null, "args": [...]}`
+/// (`args` as the route writes them). The answers: a JSON list of `{"answer":
+/// …, "effects": [path…], "trace": […]}`; an answer is `{"undefined": true}`,
+/// `null`, a boolean, `{"targetNodeId", "confidence", "resolvedBy"}` (a matcher's
+/// result), the JSON-form value (a node as `{"node": id}`), or `{"defer": why}`.
+/// The time of such calls, without the answers, is `debugResolveRestTime`'s.
+#[napi]
+pub fn debug_resolve_rest_on_data(context: String, calls: String) -> Result<String> {
+    let run = || -> std::result::Result<String, String> {
+        use resolve::json::Json;
+        let ctx = resolve::data_context::DataContext::from_json(&resolve::json::parse(&context)?)?;
+        let calls = resolve::json::parse(&calls)?;
+        let calls = calls.as_arr().ok_or("calls that are not a list")?;
+        let q = |s: &str| String::from_utf16_lossy(&jsstring::json_stringify(&s.encode_utf16().collect::<Vec<u16>>()));
+        let probe = resolve::outcome::Ref::new("", "", "calls", 1.0, 0.0, "", "unknown");
+        let mut out = Vec::with_capacity(calls.len());
+        for (i, call) in calls.iter().enumerate() {
+            let name = call.get("fn").and_then(Json::as_str).ok_or("a call with no fn")?;
+            let r = match call.get("ref") {
+                Some(Json::Null) | None => probe.clone(),
+                Some(j) => resolve::data_context::ref_from_json(j)?,
+            };
+            let empty = Json::Arr(Vec::new());
+            let args = call.get("args").unwrap_or(&empty);
+            ctx.current_run.set(i);
+            ctx.effects.borrow_mut().clear();
+            if let Some(t) = ctx.trace.borrow_mut().as_mut() {
+                t.clear();
+            }
+            let id = resolve::RESOLVE.iter().position(|n| *n == name).ok_or_else(|| format!("no function {name}"))? as u32;
+            let answer = if resolve::JSON_FORM.contains(&name) {
+                match resolve::guarded_run_json(id, &r, args, &ctx)? {
+                    resolve::JsonOutcome::Value(None) => "{\"undefined\":true}".to_string(),
+                    resolve::JsonOutcome::Value(Some(v)) => match (v.get("$node"), v.get("id").and_then(Json::as_str)) {
+                        (Some(_), Some(id)) => format!("{{\"node\":{}}}", q(id)),
+                        _ => v.to_text(),
+                    },
+                    resolve::JsonOutcome::Defer(why) => format!("{{\"defer\":{}}}", q(&why)),
+                }
+            } else {
+                match resolve::guarded_run(id, &r, &ctx)? {
+                    resolve::outcome::Outcome::NotMine => "{\"undefined\":true}".to_string(),
+                    resolve::outcome::Outcome::Stop => "null".to_string(),
+                    resolve::outcome::Outcome::Bool(b) => b.to_string(),
+                    resolve::outcome::Outcome::Resolved(res) => {
+                        format!("{{\"targetNodeId\":{},\"confidence\":{},\"resolvedBy\":{}}}", q(&res.target_node_id), jsstring::number_to_string(res.confidence), q(res.resolved_by))
+                    }
+                    resolve::outcome::Outcome::Defer(why) => format!("{{\"defer\":{}}}", q(&why)),
+                }
+            };
+            let effects: Vec<String> = ctx.effects.borrow().iter().map(|(_, a)| q(a)).collect();
+            let trace = match ctx.trace.borrow().as_ref() {
+                Some(t) => format!(",\"trace\":[{}]", t.iter().map(|x| q(x)).collect::<Vec<_>>().join(",")),
+                None => String::new(),
+            };
+            out.push(format!("{{\"answer\":{answer},\"effects\":[{}]{trace}}}", effects.join(",")));
+        }
+        Ok(format!("[{}]", out.join(",")))
+    };
+    panic_guard::catch(run).map_err(Error::from_reason)
+}
+
+/// Test support (the rest of the import resolver): the milliseconds the calls of `debugResolveRestOnData`
+/// take on a context given as data, in order, the context read and the calls
+/// parsed before the clock starts: `[ms, answers that are neither undefined nor null nor false]`.
+#[napi]
+pub fn debug_resolve_rest_time(context: String, calls: String) -> Result<Vec<f64>> {
+    let run = || -> std::result::Result<Vec<f64>, String> {
+        use resolve::json::Json;
+        let ctx = resolve::data_context::DataContext::from_json(&resolve::json::parse(&context)?)?;
+        let calls = resolve::json::parse(&calls)?;
+        let probe = resolve::outcome::Ref::new("", "", "calls", 1.0, 0.0, "", "unknown");
+        let mut parsed: Vec<(u32, bool, resolve::outcome::Ref, Json)> = Vec::new();
+        for call in calls.as_arr().ok_or("calls that are not a list")? {
+            let name = call.get("fn").and_then(Json::as_str).ok_or("a call with no fn")?;
+            let id = resolve::RESOLVE.iter().position(|n| *n == name).ok_or_else(|| format!("no function {name}"))? as u32;
+            let r = match call.get("ref") {
+                Some(Json::Null) | None => probe.clone(),
+                Some(j) => resolve::data_context::ref_from_json(j)?,
+            };
+            parsed.push((id, resolve::JSON_FORM.contains(&name), r, call.get("args").cloned().unwrap_or(Json::Arr(Vec::new()))));
+        }
+        let t0 = std::time::Instant::now();
+        let mut found = 0.0;
+        for (id, json_form, r, args) in &parsed {
+            let some = if *json_form {
+                matches!(resolve::guarded_run_json(*id, r, args, &ctx)?, resolve::JsonOutcome::Value(Some(ref v)) if *v != Json::Null && *v != Json::Bool(false))
+            } else {
+                matches!(resolve::guarded_run(*id, r, &ctx)?, resolve::outcome::Outcome::Resolved(_) | resolve::outcome::Outcome::Bool(true))
+            };
+            if some {
+                found += 1.0;
+            }
+        }
+        Ok(vec![t0.elapsed().as_secs_f64() * 1000.0, found])
     };
     panic_guard::catch(run).map_err(Error::from_reason)
 }

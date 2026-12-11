@@ -139,7 +139,7 @@ pub struct Session {
     parsed: HashMap<(u8, u64), Rc<dyn std::any::Any>>,
     /// The journal of `importPathMemos` entries (import_path.rs `Journal`), shared by every view's memos.
     pub journal: Rc<RefCell<super::import_path::Journal>>,
-    /// The seam gates' memos of each view (RES-9): kept until the route says
+    /// The seam gates' memos of each view: kept until the route says
     /// the reference dropped its own (`drop_seam_memos`, by module) or let go
     /// of the view (`drop_seam_memos_except`), or the session ends; never by
     /// the epoch or the budget, as the import memos.

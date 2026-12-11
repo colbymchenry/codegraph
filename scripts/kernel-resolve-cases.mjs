@@ -396,6 +396,152 @@ function writtenCases() {
     call('nothing on the path', 'API.Missing.call');
     call('two types on the path', 'GetRoute.query', { nodes: other, files });
   }
+
+  // ---- The matchers of the rest of the import resolver (no host helper on these shapes) ----
+  const jvm = {
+    nodes: [
+      node('class:Strings', 'class', 'Strings', 'com.acme::Strings', 'lib/Strings.java', 'java', 1, 3),
+      node('file:lib/Utils.kt', 'file', 'Utils.kt', 'lib/Utils.kt', 'lib/Utils.kt', 'kotlin', 1, 3),
+      node('ns:lib/Utils.kt', 'namespace', 'com.acme', 'com.acme', 'lib/Utils.kt', 'kotlin', 1, 3),
+      node('class:Clock:common', 'class', 'Clock', 'com.k::Clock', 'k/src/commonMain/kotlin/Clock.kt', 'kotlin', 1, 1, { decorators: ['expect'] }),
+      node('class:Clock:android', 'class', 'Clock', 'com.k::Clock', 'k/src/androidMain/kotlin/Clock.kt', 'kotlin', 1, 1, { decorators: ['actual'] }),
+      node('class:Clock:ios', 'class', 'Clock', 'com.k::Clock', 'k/src/iosMain/kotlin/Clock.kt', 'kotlin', 1, 1, { decorators: ['actual'] }),
+      node('class:Inner', 'class', 'Inner', 'com.acme.util::Inner', 'lib/util/Inner.java', 'java', 1, 1),
+    ],
+  };
+  const j = (title, name, language = 'java', from = 'app/App.java', kind = 'imports') => ['resolveJvmImport', title, ref(name, from, language, 1, 0, `file:${from}`, kind), jvm];
+  cases.push(j('a Java import of a class by its FQN', 'com.acme.Strings'));
+  cases.push(j('a Kotlin import of the same', 'com.acme.Strings', 'kotlin', 'app/Main.kt'));
+  cases.push(j("Java's import of a Kotlin file's facade (`UtilsKt`)", 'com.acme.UtilsKt'));
+  cases.push(j('a facade from Kotlin is no facade: null', 'com.acme.UtilsKt', 'kotlin', 'app/Main.kt'));
+  cases.push(j('a wildcard punts: null', 'com.acme.*'));
+  cases.push(j('a name with no package: null', 'Strings'));
+  cases.push(j('a common source set reads the expect', 'com.k.Clock', 'kotlin', 'k/src/commonMain/kotlin/Use.kt'));
+  cases.push(j('an Android source set reads its actual', 'com.k.Clock', 'kotlin', 'k/src/androidMain/kotlin/Use.kt'));
+  cases.push(j('Java reads the JVM actual', 'com.k.Clock', 'java', 'sample/src/main/java/S.java'));
+  cases.push(j('a call is no import: null', 'com.acme.Strings', 'java', 'app/App.java', 'calls'));
+  cases.push(j("a facade whose file declares another package: null", 'com.other.UtilsKt'));
+  cases.push(j('`Kt` alone is no facade: null', 'com.acme.Kt'));
+  cases.push(j('a name with its only dot first: null', '.Strings'));
+  cases.push(j('an iOS source set reads its own actual', 'com.k.Clock', 'kotlin', 'k/src/iosMain/kotlin/Use.kt'));
+  cases.push(j('a class of a nested package, its one declaration', 'com.acme.util.Inner', 'kotlin', 'app/Main.kt'));
+  const phpData = {
+    nodes: [
+      node('class:Settle', 'class', 'SettleService', 'App\\Services::SettleService', 'app/S.php', 'php', 1, 5),
+      node('method:get', 'method', 'getSettles', 'App\\Services::SettleService::getSettles', 'app/S.php', 'php', 2, 2),
+      node('method:mixed', 'method', 'MixedCase', 'App\\Services::SettleService::MixedCase', 'app/S.php', 'php', 3, 3),
+      node('class:First', 'class', 'FirstName', 'App\\Fields::FirstName', 'app/F.php', 'php', 1, 3),
+      node('method:make', 'method', 'make', 'App\\Fields::FirstName::make', 'app/F.php', 'php', 2, 2),
+      node('ns:ctl', 'namespace', 'App\\Http', 'App\\Http', 'app/C.php', 'php', 1, 1),
+      node('class:Thing', 'class', 'Thing', 'App\\Http\\Sub::Thing', 'app/T.php', 'php', 1, 1),
+    ],
+    files: { 'app/C.php': '<?php\nnamespace App\\Http;\nuse App\\Services\\SettleService as Settle;\nuse App\\Fields as Field;\n$Settle->x();\nSettle::getSettles();\n' },
+    importMappings: { 'app/C.php': [imp('Settle', 'SettleService', 'App\\Services\\SettleService'), imp('Field', 'Fields', 'App\\Fields')] },
+  };
+  const ps = (title, name, line = 6, column = 0) => ['resolvePhpImportedStaticCall', title, ref(name, 'app/C.php', 'php', line, column, 'file:app/C.php', 'calls'), phpData];
+  cases.push(ps('a static call through a `use` alias', 'Settle.getSettles'));
+  cases.push(ps('a method in another case', 'Settle.mixedcase'));
+  cases.push(ps('a method the class lacks: null', 'Settle.missing'));
+  cases.push(ps('a receiver no `use` binds: undefined', 'Other.getSettles'));
+  cases.push(ps('a `$` at the column: a variable, undefined', 'Settle.x', 5, 0));
+  cases.push(ps('the alias in another case: undefined (a `use` binds its own spelling)', 'settle.getSettles'));
+  cases.push(ps('a namespace alias is no class: null', 'Field.make'));
+  cases.push(ps('a name of two dots: undefined', 'Settle.a.b'));
+  cases.push(ps('an empty member: undefined', 'Settle.'));
+  cases.push(ps('a column past the `$`: the line read there', 'Settle.x', 5, 1));
+  cases.push(['resolvePhpImportedStaticCall', 'a reference, not a call: undefined', ref('Settle.getSettles', 'app/C.php', 'php', 6, 0, 'file:app/C.php', 'references'), phpData]);
+  cases.push(['resolvePhpImportedStaticCall', 'no text for the file: the line is not read', ref('Settle.getSettles', 'app/C.php', 'php', 6, 0, 'file:app/C.php', 'calls'), { ...phpData, files: {} }]);
+  const phpMore = {
+    nodes: [
+      ...phpData.nodes,
+      node('class:Dup:1', 'class', 'Dup', 'App\\Services::Dup', 'app/D1.php', 'php', 1, 3),
+      node('method:Dup:1', 'method', 'run', 'App\\Services::Dup::run', 'app/D1.php', 'php', 2, 2),
+      node('class:Dup:2', 'class', 'Dup', 'App\\Services::Dup', 'app/D2.php', 'php', 1, 3),
+      node('class:Ts', 'class', 'Tsx', 'App\\Services::Tsx', 'app/Tsx.ts', 'typescript', 1, 3),
+      node('method:Ts', 'method', 'run', 'App\\Services::Tsx::run', 'app/Tsx.ts', 'typescript', 2, 2),
+      node('prop:Settle', 'property', 'count', 'App\\Services::SettleService::count', 'app/S.php', 'php', 4, 4),
+    ],
+    files: phpData.files,
+    importMappings: { 'app/C.php': [imp('Settle', 'SettleService', 'App\\Services\\SettleService'), imp('Settle', 'Fields', 'App\\Fields'), imp('Dup', 'Dup', 'App\\Services\\Dup'), imp('Tsx', 'Tsx', 'App\\Services\\Tsx')] },
+  };
+  const ps2 = (title, name) => ['resolvePhpImportedStaticCall', title, ref(name, 'app/C.php', 'php', 6, 0, 'file:app/C.php', 'calls'), phpMore];
+  cases.push(ps2('an alias written twice: the first `use` binds it', 'Settle.getSettles'));
+  cases.push(ps2('a class declared in two files: null', 'Dup.run'));
+  cases.push(ps2('a namesake class of another language: null', 'Tsx.run'));
+  cases.push(ps2('a property is no method: null', 'Settle.count'));
+  const pq = (title, name, kind) => ['resolvePhpQualifiedClassRef', title, ref(name, 'app/C.php', 'php', 6, 0, 'file:app/C.php', kind), phpData];
+  cases.push(pq('`new Field\\FirstName()` through a namespace alias', 'Field\\FirstName', 'instantiates'));
+  cases.push(pq('the alias in another case', 'FIELD\\FirstName', 'extends'));
+  cases.push(pq('a static call on the class', 'Field\\FirstName.make', 'calls'));
+  cases.push(pq('an absolute name', '\\App\\Fields\\FirstName', 'references'));
+  cases.push(pq('a name relative to the namespace', 'Sub\\Thing', 'instantiates'));
+  cases.push(pq('no class of the name, a reference: undefined', 'Field\\Nowhere', 'references'));
+  cases.push(pq('no class of the name, an instantiation: null', 'Field\\Nowhere', 'instantiates'));
+  cases.push(pq('a method the class inherits: undefined', 'Field\\FirstName.label', 'calls'));
+  cases.push(pq('`(new …)` is the object built: undefined', '(new Field\\FirstName())->make', 'calls'));
+  cases.push(pq('a static call written with `::`', 'Field\\FirstName::make', 'calls'));
+  cases.push(pq('a type position is no class-name kind: undefined', 'Field\\FirstName', 'type_of'));
+  cases.push(pq('a `:` inside the class: undefined', 'Field\\First:Name.make', 'calls'));
+  cases.push(['resolvePhpQualifiedClassRef', 'TypeScript: undefined', ref('Field\\FirstName', 'app/C.ts', 'typescript', 6, 0, 'file:app/C.ts', 'instantiates'), phpData]);
+  const phpGlobal = {
+    nodes: [...phpData.nodes, node('iface:Shape', 'interface', 'Shape', 'Geo::Shape', 'app/Shape.php', 'php', 1, 3), node('method:area', 'method', 'area', 'Geo::Shape::area', 'app/Shape.php', 'php', 2, 2)],
+    files: { 'app/G.php': '<?php\nclass G implements Geo\\Shape {}\n' },
+    importMappings: {},
+  };
+  const pg = (title, name, kind) => ['resolvePhpQualifiedClassRef', title, ref(name, 'app/G.php', 'php', 2, 0, 'file:app/G.php', kind), phpGlobal];
+  cases.push(pg('a file with no namespace: the name as written', 'Geo\\Shape', 'implements'));
+  cases.push(pg("an interface's method, called on it", 'Geo\\Shape.area', 'calls'));
+  cases.push(pg('no class of that name, in a file with no namespace: null', 'Geo\\Circle', 'extends'));
+  const tsq = {
+    nodes: [
+      fileOf('src/k.ts', 'typescript'),
+      node('enum:Kind', 'enum', 'Kind', 'Kind', 'src/k.ts', 'typescript', 1, 3),
+      node('member:Kind.Line', 'enum_member', 'Line', 'Kind::Line', 'src/k.ts', 'typescript', 2, 2),
+      fileOf('src/d.ts', 'typescript'),
+      node('enum:E', 'enum', 'E', 'E', 'src/d.ts', 'typescript', 1, 3, { isExported: true }),
+      node('member:E.A', 'enum_member', 'A', 'E::A', 'src/d.ts', 'typescript', 2, 2),
+      fileOf('src/u.ts', 'typescript'),
+      fileOf('src/n.ts', 'typescript'),
+      node('ns:NS', 'namespace', 'NS', 'NS', 'src/n.ts', 'typescript', 1, 5),
+      node('enum:NS.K', 'enum', 'K', 'K', 'src/n.ts', 'typescript', 2, 4),
+      node('member:K.A', 'enum_member', 'A', 'K::A', 'src/n.ts', 'typescript', 3, 3),
+      fileOf('src/w.ts', 'typescript'),
+    ],
+    files: {
+      'src/k.ts': 'enum Kind {\n  Line,\n}\nexport type L = Kind.Line;\nexport type M = Kind.Bar;\n',
+      'src/d.ts': 'export enum E {\n  A,\n}\n',
+      'src/u.ts': "import { E } from './d';\nimport * as R from 'react';\nexport type X = E.A;\nexport type Y = R.Node;\nexport type Z = E.B;\nimport * as D from './d';\nexport type T = D.E;\nexport type W = E\t.\tA;\nexport type V = D.E.A;\n",
+      'src/n.ts': 'namespace NS {\n  export enum K {\n    A,\n  }\n}\nexport type P = NS.K.A;\nexport type Q = NS.K;\n',
+      'src/w.ts': 'namespace Geo {\n  export enum K { A }\n}\nimport G2 = Geo;\nexport type R2 = G2.K;\n',
+    },
+    importMappings: { 'src/u.ts': [imp('E', 'E', './d'), imp('R', '*', 'react', { isNamespace: true }), imp('D', '*', './d', { isNamespace: true })] },
+    // The host helper tsGlobalScope (the file's import aliases) for a head the file does not import.
+    helpers: { 'tsGlobalScope\u0001"src/k.ts"\u00010': [], 'tsGlobalScope\u0001"src/n.ts"\u00010': [], 'tsGlobalScope\u0001"src/w.ts"\u00010': ['G2'] },
+  };
+  // `column` null: the column of `name` after the line's last `.` before it (a qualified type as written).
+  const qcol = (name, file, line) => {
+    const l = tsq.files[file].split('\n')[line - 1];
+    let at = -1;
+    for (const m of l.matchAll(/\.[ \t]*([A-Za-z_$][\w$]*)/g)) if (m[1] === name) at = m.index + m[0].length - name.length;
+    if (at < 0) throw new Error(`${name} after a dot not on ${file}:${line}`);
+    return at;
+  };
+  const tq = (title, name, file, line, column = null) => ['resolveTsQualifiedTypeRef', title, ref(name, file, 'typescript', line, column ?? qcol(name, file, line), `file:${file}`, 'references'), tsq];
+  cases.push(tq("an imported enum's member", 'A', 'src/u.ts', 3));
+  cases.push(tq("a package's member: undefined", 'Node', 'src/u.ts', 4));
+  cases.push(tq("a member the imported enum lacks: null", 'B', 'src/u.ts', 5));
+  cases.push(tq("the file's own enum's member", 'Line', 'src/k.ts', 4));
+  cases.push(tq("a member its own enum lacks: null", 'Bar', 'src/k.ts', 5));
+  cases.push(tq('a name written alone: undefined', 'E', 'src/u.ts', 3, 15));
+  cases.push(tq('a column the name is not at: undefined', 'A', 'src/u.ts', 3, 3));
+  cases.push(tq("a namespace import's enum", 'E', 'src/u.ts', 7));
+  cases.push(tq('blanks and tabs around the dot', 'A', 'src/u.ts', 8));
+  cases.push(tq("a member two steps through a namespace import", 'A', 'src/u.ts', 9));
+  cases.push(tq("the file's own namespace, two steps", 'A', 'src/n.ts', 6));
+  cases.push(tq("the file's own namespace, one step", 'K', 'src/n.ts', 7));
+  cases.push(tq('a fractional column: undefined', 'A', 'src/u.ts', 3, qcol('A', 'src/u.ts', 3) + 0.5));
+  cases.push(tq('an import alias of a namespace: undefined (the alias names no import to follow)', 'K', 'src/w.ts', 5));
+  cases.push(['resolveTsQualifiedTypeRef', 'an `extends` is no type reference here: undefined', ref('A', 'src/u.ts', 'typescript', 3, qcol('A', 'src/u.ts', 3), 'file:src/u.ts', 'extends'), tsq]);
   return cases;
 }
 
@@ -647,6 +793,10 @@ async function main() {
     matchShopifyThemeFile: req(join(dist, 'resolution/shopify-themes.js')).matchShopifyThemeFileReference,
     resolveSwiftTypePathCall: req(join(dist, 'resolution/swift-type-visibility.js')).resolveSwiftTypePathCallReference,
     resolveViaImport: req(join(dist, 'resolution/import-resolver.js')).resolveViaImportReference,
+    resolveJvmImport: req(join(dist, 'resolution/import-resolver.js')).resolveJvmImportReference,
+    resolvePhpImportedStaticCall: req(join(dist, 'resolution/import-resolver.js')).resolvePhpImportedStaticCallReference,
+    resolvePhpQualifiedClassRef: req(join(dist, 'resolution/import-resolver.js')).resolvePhpQualifiedClassRefReference,
+    resolveTsQualifiedTypeRef: req(join(dist, 'resolution/import-resolver.js')).resolveTsQualifiedTypeRefReference,
   };
   for (const fn of PASCAL_FUNCTIONS) references[fn] = req(join(dist, 'resolution/pascal-scope.js'))[`${fn}Reference`];
   const cases = [];

@@ -1,4 +1,4 @@
-// Small projects that take each branch of the seam gates (RES-9), indexed in
+// Small projects that take each branch of the seam gates, indexed in
 // check mode by __tests__/kernel-resolve-seam-gates.test.ts (in the process,
 // through src/) and by scripts/resolve-seam-gates-harness.mjs (through dist/):
 // every call of a routed function is answered by both engines and compared,

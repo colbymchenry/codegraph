@@ -26,11 +26,14 @@ const args = process.argv.slice(2);
 let dist = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist');
 let pool = false;
 let keep = false;
+let branchesOut = null;
 const projects = [];
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--dist') dist = resolve(args[++i]);
   else if (args[i] === '--pool') pool = true;
   else if (args[i] === '--keep') keep = true;
+  // The rest of the import resolver's branch counts (CODEGRAPH_KERNEL_RESOLVE_BRANCHES=1), every project's, written as JSON.
+  else if (args[i] === '--branches') branchesOut = resolve(args[++i]);
   else projects.push(resolve(args[i]));
 }
 if (projects.length === 0) {
@@ -48,6 +51,7 @@ const SKIP = new Set(['.codegraph', 'node_modules', '.git']);
 let bad = false;
 const all = {};
 const allBranches = {};
+const perProject = {};
 
 for (const project of projects) {
   const work = mkdtempSync(join(tmpdir(), 'cg-resolve-parity-'));
@@ -69,6 +73,7 @@ for (const project of projects) {
         DO_NOT_TRACK: '1',
         CODEGRAPH_NO_UPDATE_CHECK: '1',
         ...(pool ? {} : { CODEGRAPH_NO_PARALLEL_RESOLVE: '1' }),
+        ...(branchesOut ? { CODEGRAPH_KERNEL_RESOLVE_BRANCHES: '1' } : {}),
       },
     });
     const ms = Date.now() - t0;
@@ -117,6 +122,8 @@ for (const project of projects) {
       allBranches[b] = (allBranches[b] ?? 0) + n;
     }
     for (const d of differences.slice(0, 5)) console.log(`  ${d}`);
+    if (Object.keys(branches).length) console.log(`  branches: ${Object.entries(branches).sort().map(([b, n]) => `${b} ${n}`).join(', ')}`);
+    perProject[project] = { counts, helpers, branches, defers, ms, threads };
     for (const c of Object.values(counts)) if (c.differences || c.gateViolations || c.failed) bad = true;
     if (differences.length) bad = true;
   } finally {
@@ -128,6 +135,10 @@ if (projects.length > 1) {
   console.log('\nall projects');
   print(all);
   for (const [b, n] of Object.entries(allBranches).sort()) console.log(`  branch ${b}: ${n}`);
+}
+if (branchesOut) {
+  const { writeFileSync } = await import('node:fs');
+  writeFileSync(branchesOut, JSON.stringify({ all, allBranches, perProject }, null, 1));
 }
 console.log(bad ? '\nRESOLVE PARITY: DIFFERENCES' : '\nRESOLVE PARITY: no difference');
 process.exit(bad ? 1 : 0);

@@ -623,6 +623,8 @@ pub struct PackageManifest {
 
 pub struct Scanned {
     pub by_file: Vec<(String, Vec<Rc<AmbientModule>>)>,
+    /// Where each file sits in `by_file` (the reference's `Map` lookup by file, in the rest of the import resolver).
+    pub file_at: HashMap<String, usize>,
     pub by_specifier: HashMap<U, Vec<Rc<AmbientModule>>>,
 }
 
@@ -634,6 +636,9 @@ pub struct Memo {
     pub declarations: RefCell<HashMap<String, Rc<Vec<Rc<AmbientModule>>>>>,
     pub namespaces: RefCell<HashMap<String, Rc<Vec<NamespaceBlock>>>>,
     pub manifests: RefCell<HashMap<String, Option<Rc<PackageManifest>>>>,
+    /// `otherBlocks`: the `declare module` blocks of a TypeScript file that is no
+    /// declaration file, read the first time `isInModuleBlock` asks of it, in the rest of the import resolver.
+    pub other_blocks: RefCell<HashMap<String, Rc<Vec<AmbientModuleBlock>>>>,
 }
 
 impl Memo {
@@ -644,6 +649,7 @@ impl Memo {
             + self.declarations.borrow().len()
             + self.namespaces.borrow().len()
             + self.manifests.borrow().len()
+            + self.other_blocks.borrow().len()
     }
 }
 
@@ -712,7 +718,7 @@ pub fn namespace_blocks(memo: &Memo, ctx: &dyn Context, file: &str) -> Rc<Vec<Na
 }
 
 /// `scanned(context)`: the blocks of the project's declaration files.
-fn scanned(memo: &Memo, ctx: &dyn Context, env: &PathEnv) -> X<Rc<Scanned>> {
+pub(crate) fn scanned(memo: &Memo, ctx: &dyn Context, env: &PathEnv) -> X<Rc<Scanned>> {
     if let Some(s) = memo.scanned.borrow().as_ref() {
         return Ok(s.clone());
     }
@@ -746,7 +752,8 @@ fn scanned(memo: &Memo, ctx: &dyn Context, env: &PathEnv) -> X<Rc<Scanned>> {
         }
         by_file.push((file, modules));
     }
-    let s = Rc::new(Scanned { by_file, by_specifier });
+    let file_at = by_file.iter().enumerate().map(|(i, (f, _))| (f.clone(), i)).collect();
+    let s = Rc::new(Scanned { by_file, file_at, by_specifier });
     *memo.scanned.borrow_mut() = Some(s.clone());
     Ok(s)
 }
@@ -859,7 +866,7 @@ fn package_folder(memo: &Memo, ctx: &dyn Context, dir: &str) -> String {
 }
 
 /// `reachesProgram(file, test, fromFile, fromTest, context)`.
-fn reaches_program(memo: &Memo, ctx: &dyn Context, file: &str, test: bool, from_file: &str, from_test: bool) -> bool {
+pub(crate) fn reaches_program(memo: &Memo, ctx: &dyn Context, file: &str, test: bool, from_file: &str, from_test: bool) -> bool {
     if test && !from_test {
         return false;
     }
@@ -982,6 +989,43 @@ pub fn find_ambient_module_file(memo: &Memo, ctx: &dyn Context, env: &PathEnv, s
         return Ok(None);
     }
     Ok(ctx.get_nodes_in_file(&m.file).iter().find(|n| n.kind == "file").cloned())
+}
+
+/// `declaringFileAnswers(declaringFile, fromFile, context)`, in the rest of the import resolver.
+pub fn declaring_file_answers(memo: &Memo, ctx: &dyn Context, env: &PathEnv, declaring_file: &str, from_file: &str) -> X<bool> {
+    let test = |f: &str| is_test_file(env, f).ok_or_else(|| "isTestFile is not exact here".to_string());
+    let (t, from_test) = (test(declaring_file)?, test(from_file)?);
+    Ok(reaches_program(memo, ctx, declaring_file, t, from_file, from_test))
+}
+
+/// `isInModuleBlock(file, line, column, specifier, context)`, in the rest of the import resolver: a
+/// declaration file's blocks are the scanned ones; another TypeScript file's
+/// are read the first time one is asked about (`otherBlocks`).
+pub fn is_in_module_block(memo: &Memo, ctx: &dyn Context, env: &PathEnv, file: &str, line: f64, column: f64, specifier: &str) -> X<bool> {
+    let s = scanned(memo, ctx, env)?;
+    let spec = u(specifier);
+    let inside = |b: &AmbientModuleBlock| b.specifier == spec && in_block(line, column, b.start_line, b.start_column, b.end_line, b.end_column);
+    if let Some(&i) = s.file_at.get(file) {
+        return Ok(s.by_file[i].1.iter().any(|m| inside(&m.block)));
+    }
+    if is_declaration_file(file) {
+        return Ok(false);
+    }
+    let hit = memo.other_blocks.borrow().get(file).cloned();
+    let blocks = match hit {
+        Some(b) => b,
+        None => {
+            let source = ctx.read_file(file);
+            let blocks = match source {
+                Some(t) if !t.is_empty() && declares_a_module(&t) => scan_ambient_modules(&t).blocks,
+                _ => Vec::new(),
+            };
+            let blocks = Rc::new(blocks);
+            memo.other_blocks.borrow_mut().insert(file.to_string(), blocks.clone());
+            blocks
+        }
+    };
+    Ok(blocks.iter().any(inside))
 }
 
 #[cfg(test)]

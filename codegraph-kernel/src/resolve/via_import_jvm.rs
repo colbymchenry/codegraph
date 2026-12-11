@@ -47,7 +47,7 @@ fn retarget(cx: &Cx, id: &str) -> X<Option<Resolved>> {
 }
 
 /// `/^\w+Kt$/`: word units only, at least one before `Kt`.
-fn is_facade(s: &str) -> bool {
+pub(crate) fn is_facade(s: &str) -> bool {
     s.len() >= 3 && s.ends_with("Kt") && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
@@ -224,7 +224,7 @@ fn kmp_jvm_target(t: &str) -> bool {
 }
 
 /// `pickJvmDeclaration(declarations, ref)`.
-fn pick_jvm_declaration(declarations: &[Rc<Node>], r: &Ref) -> Rc<Node> {
+pub(crate) fn pick_jvm_declaration(declarations: &[Rc<Node>], r: &Ref) -> Rc<Node> {
     let actuals: Vec<Rc<Node>> = declarations.iter().filter(|n| n.decorators.as_ref().is_some_and(|d| d.iter().any(|x| x == "actual"))).cloned().collect();
     if actuals.is_empty() || actuals.len() == declarations.len() {
         return pick_closest_jvm_candidate(declarations, &r.file_path);

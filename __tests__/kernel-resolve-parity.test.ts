@@ -54,6 +54,16 @@ import { isCppConstructorRef, isCppConstructorRefReference, matchCppConstructor,
 import { matchShopifyThemeFile, matchShopifyThemeFileReference } from '../src/resolution/shopify-themes';
 import { resolveViaImport, resolveViaImportReference } from '../src/resolution/import-resolver';
 import { resolveSwiftTypePathCall, resolveSwiftTypePathCallReference } from '../src/resolution/swift-type-visibility';
+import {
+  resolveJvmImport,
+  resolveJvmImportReference,
+  resolvePhpImportedStaticCall,
+  resolvePhpImportedStaticCallReference,
+  resolvePhpQualifiedClassRef,
+  resolvePhpQualifiedClassRefReference,
+  resolveTsQualifiedTypeRef,
+  resolveTsQualifiedTypeRefReference,
+} from '../src/resolution/import-resolver';
 import * as pascal from '../src/resolution/pascal-scope';
 import { blankStringContents, REGEX_START_BEFORE, stripCommentsForRegex } from '../src/resolution/strip-comments';
 import { shopifyThemeRoot } from '../src/extraction/grammars';
@@ -85,6 +95,11 @@ const ROUTED: Record<string, Fn> = {
   matchPascalInheritedCall: pascal.matchPascalInheritedCall,
   matchPascalNestedCall: pascal.matchPascalNestedCall,
   matchPascalHelperCall: pascal.matchPascalHelperCall,
+  // The rest of the import resolver: its matchers.
+  resolveJvmImport,
+  resolvePhpImportedStaticCall,
+  resolvePhpQualifiedClassRef,
+  resolveTsQualifiedTypeRef,
 };
 const REFERENCE: Record<string, Fn> = {
   isJsSuperCallSite: isJsSuperCallSiteReference,
@@ -103,6 +118,11 @@ const REFERENCE: Record<string, Fn> = {
   matchPascalInheritedCall: pascal.matchPascalInheritedCallReference,
   matchPascalNestedCall: pascal.matchPascalNestedCallReference,
   matchPascalHelperCall: pascal.matchPascalHelperCallReference,
+  // The rest of the import resolver: its matchers.
+  resolveJvmImport: resolveJvmImportReference,
+  resolvePhpImportedStaticCall: resolvePhpImportedStaticCallReference,
+  resolvePhpQualifiedClassRef: resolvePhpQualifiedClassRefReference,
+  resolveTsQualifiedTypeRef: resolveTsQualifiedTypeRefReference,
 };
 
 interface Case { fn: string; title: string; ref: UnresolvedRef; context: Record<string, unknown>; expected: unknown }
@@ -151,7 +171,11 @@ describe.skipIf(!kernelBuilt)('resolution in the native kernel', () => {
       'gateTypeParameter', 'preferPythonImplementation', 'gateSwiftTypeTarget', 'resolveSwiftTypePathCall',
       // pascal-scope.ts
       'isPascalParenlessRef', 'matchPascalParenlessRef', 'isPascalSystemCall', 'matchPascalSystemCall', 'isPascalInheritedCall',
-      'matchPascalInheritedCall', 'matchPascalNestedCall', 'matchPascalHelperCall', 'gatePascalCall']);
+      'matchPascalInheritedCall', 'matchPascalNestedCall', 'matchPascalHelperCall', 'gatePascalCall',
+      // The rest of the import resolver: four matchers, then the JSON form's functions.
+      'resolveJvmImport', 'resolvePhpImportedStaticCall', 'resolvePhpQualifiedClassRef', 'resolveTsQualifiedTypeRef',
+      'reachesAmbientModule', 'isBoundToOutOfRepoImport', 'importBindingTail', 'moduleDefaultExport',
+      'pythonRootFingerprint', 'pythonReopenScope', 'pythonScriptModuleScope', 'pythonPackageImporters']);
     expect(info.resolveMembers).toEqual([...RESOLVE_MEMBERS]);
     expect(RESOLVE_MEMBERS.length).toBe(42);
     expect(info.resolveHelpers).toEqual([
@@ -160,6 +184,8 @@ describe.skipIf(!kernelBuilt)('resolution in the native kernel', () => {
       'goRefQualifier', 'isKotlinExtensionInScope', 'localReceiverTypePatterns', 'pythonFunctionImportKeys', 'pythonFunctionModuleAlias',
       'pythonModuleImportKeys', 'pythonReceiverBinding', 'resolveMethodOnType', 'resolveObjectLiteralBinding', 'resolveObjectLiteralMember',
       'retargetSelfOverload', 'rustPathTarget', 'tsImportedTypeFile',
+      // The rest of the import resolver (import_rest.rs).
+      'tsGlobalScope', 'isRustNameFromStd', 'jsReceiverTypeFile', 'inferLocalReceiverType',
     ]);
     for (const name of info.resolve!) expect(kernelResolveId(name)).toBe(info.resolve!.indexOf(name));
   });
@@ -168,7 +194,7 @@ describe.skipIf(!kernelBuilt)('resolution in the native kernel', () => {
     it('there are enough of each function', () => {
       const by: Record<string, number> = {};
       for (const c of CASES) by[c.fn] = (by[c.fn] ?? 0) + 1;
-      for (const fn of Object.keys(ROUTED)) expect(by[fn]).toBeGreaterThanOrEqual(15);
+      for (const fn of Object.keys(ROUTED)) expect(by[fn], fn).toBeGreaterThanOrEqual(15);
     });
 
     it.each(CASES.map((c, i) => [i, c.fn, c.title] as const))('case %i %s: %s', (i) => {

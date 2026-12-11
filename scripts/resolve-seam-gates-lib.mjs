@@ -1,4 +1,4 @@
-// The seam gates' readers of a text (RES-9), each held to the reference's own
+// The seam gates' readers of a text, each held to the reference's own
 // function: shared by scripts/resolve-seam-gates-proof.mjs and
 // __tests__/kernel-resolve-seam-gates.test.ts.
 //

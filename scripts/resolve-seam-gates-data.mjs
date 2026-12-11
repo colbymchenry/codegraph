@@ -1,4 +1,4 @@
-// The seam gates on data (RES-9): small contexts written as data, generated over
+// The seam gates on data: small contexts written as data, generated over
 // every value each condition of the gates turns on (languages, reference kinds,
 // names, node kinds, line spans, decorators and imports, qualified names,
 // files and directories), each run through the reference function on a context

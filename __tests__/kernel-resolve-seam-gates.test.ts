@@ -1,5 +1,5 @@
 /**
- * The seam gates in the native kernel (RES-9): type-parameters.ts
+ * The seam gates in the native kernel: type-parameters.ts
  * (`gateTypeParameter`, `typeParametersInScope`), override-parameters.ts
  * (`overrideFilter`), python-overloads.ts (`preferPythonImplementation`) and
  * swift-type-visibility.ts (`gateSwiftTypeTarget`, `resolveSwiftTypePathCall`,

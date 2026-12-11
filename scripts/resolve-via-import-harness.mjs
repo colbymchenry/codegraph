@@ -79,7 +79,7 @@ export function distUnder(flavour) {
 
 const SKIP = new Set(['.codegraph', 'node_modules', '.git']);
 
-function rng(seed) {
+export function rng(seed) {
   let x = seed >>> 0 || 1;
   return () => {
     x ^= x << 13;
@@ -144,7 +144,7 @@ async function indexAndRecord(root, perLanguage, seed) {
 }
 
 /** The data model of an indexed project, read through the resolver's own context. */
-function modelOf(cg, copy) {
+export function modelOf(cg, copy) {
   const resolver = cg.resolver;
   const ctx = resolver.context;
   const files = [...ctx.getAllFiles()];
@@ -437,8 +437,12 @@ export function referenceContext(model, state, ir = distUnder('native').ir) {
     noteModuleConfigFile: (f) => state.noted.push(f),
   };
   ctx.resolveImport = (ref) => ir.resolveViaImportReference(ref, ctx);
-  ctx.isOutOfRepoImport = () => false;
+  // `outOfRepo`: the import sources the context calls out of the repository (absent: none).
+  const outOfRepo = new Set(model.outOfRepo ?? []);
+  ctx.isOutOfRepoImport = (s) => outOfRepo.has(s);
   ctx.resolveModuleFile = (s, f, l) => ir.resolveImportPathReference(s, f, l, ctx);
+  // `lacks`: members the context does not have (as the kernel's DataContext reads it).
+  for (const member of model.lacks ?? []) delete ctx[member];
   // The helpers run on a context of their own over the same model: their own
   // memos (the import resolver's, keyed by the context object) and notes stay
   // theirs, as the kernel's DataContext answers them from the table and keeps
