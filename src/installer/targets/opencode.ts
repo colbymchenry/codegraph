@@ -38,7 +38,8 @@
  * `disabled` instead of `enabled`, and defaults tools through Code Mode —
  * `codemode: false` keeps `codegraph_explore` on the provider's native
  * tool list (#1698). Pre-#1698 installs wrote the v1 `mcp.codegraph` +
- * `enabled` shape; re-install migrates, uninstall removes either.
+ * `enabled` shape; re-install migrates, uninstall removes either. Set
+ * CODEGRAPH_OPENCODE_LEGACY_MCP=1 for a host that still requires v1.
  *
  * Reads + writes go through `jsonc-parser` so any `//` and `/* *\/`
  * comments the user has added to their `.jsonc` survive idempotent
@@ -143,6 +144,14 @@ function getOpencodeServerEntry(): {
   };
 }
 
+function useLegacyMcpShape(): boolean {
+  return process.env.CODEGRAPH_OPENCODE_LEGACY_MCP === '1';
+}
+
+function getLegacyServerEntry(): { type: string; command: string[]; enabled: boolean } {
+  return { type: 'local', command: ['codegraph', 'serve', '--mcp'], enabled: true };
+}
+
 /** True when either the OpenCode 2 native entry or a pre-#1698 v1 entry is present. */
 function hasCodegraphEntry(config: Record<string, any>): boolean {
   return !!(config.mcp?.servers?.codegraph || config.mcp?.codegraph);
@@ -203,7 +212,9 @@ class OpencodeTarget implements AgentTarget {
     const target = configPath(loc);
     const snippet = JSON.stringify({
       $schema: 'https://opencode.ai/config.json',
-      mcp: { servers: { codegraph: getOpencodeServerEntry() } },
+      mcp: useLegacyMcpShape()
+        ? { codegraph: getLegacyServerEntry() }
+        : { servers: { codegraph: getOpencodeServerEntry() } },
     }, null, 2);
     return `# Add to ${target}\n\n${snippet}\n`;
   }
@@ -226,6 +237,20 @@ function writeMcpEntry(loc: Location): WriteResult['files'][number] {
   }
 
   const config = parseConfig(text);
+  if (useLegacyMcpShape()) {
+    // A v2 wrapper cannot safely be mixed with v1 servers. Do not remove it:
+    // it may contain other servers the user configured.
+    if (config.mcp && Object.prototype.hasOwnProperty.call(config.mcp, 'servers')) {
+      throw new Error('Cannot install legacy OpenCode MCP config alongside mcp.servers; choose a v1 config or unset CODEGRAPH_OPENCODE_LEGACY_MCP');
+    }
+    const legacy = getLegacyServerEntry();
+    if (jsonDeepEqual(config.mcp?.codegraph, legacy)) {
+      return { path: file, action: 'unchanged' };
+    }
+    const edits = modify(text, ['mcp', 'codegraph'], legacy, { formattingOptions: FORMATTING });
+    atomicWriteFileSync(file, applyEdits(text, edits));
+    return { path: file, action: existed ? 'updated' : 'created' };
+  }
   const before = config.mcp?.servers?.codegraph;
   const after = getOpencodeServerEntry();
   const hasLegacy = !!config.mcp?.codegraph;
