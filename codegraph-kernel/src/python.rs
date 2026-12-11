@@ -507,6 +507,7 @@ impl<'t> Walker<'t> {
         let Some(row) = self.create_node("function", &name, node, extra) else { return };
         // (python is not a TYPE_ANNOTATION language — no type refs)
         self.extract_decorators_for(node, row);
+        self.visit_definition_defaults(node);
         self.stack.push(Scope { row, kind: "function", name });
         if let Some(body) = node.child_by_field_name("body") {
             self.visit_function_body(body);
@@ -525,11 +526,35 @@ impl<'t> Walker<'t> {
         };
         let Some(row) = self.create_node("method", &name, node, extra) else { return };
         self.extract_decorators_for(node, row);
+        self.visit_definition_defaults(node);
         self.stack.push(Scope { row, kind: "method", name });
         if let Some(body) = node.child_by_field_name("body") {
             self.visit_function_body(body);
         }
         self.stack.pop();
+    }
+
+    /// Defaults run once in the scope executing the definition, not its body.
+    fn visit_definition_defaults(&mut self, node: Node<'t>) {
+        let Some(params) = node.child_by_field_name("parameters") else { return };
+        for param in params.named_children(&mut params.walk()) {
+            if matches!(param.kind(), "default_parameter" | "typed_default_parameter") {
+                if let Some(value) = param.child_by_field_name("value") {
+                    // The general walker enters deferred bodies; do not report
+                    // those as calls executed by this definition.
+                    let mut pending = vec![value];
+                    let mut deferred = false;
+                    while let Some(part) = pending.pop() {
+                        if matches!(part.kind(), "lambda" | "generator_expression") {
+                            deferred = true;
+                            break;
+                        }
+                        pending.extend(part.named_children(&mut part.walk()));
+                    }
+                    if !deferred { self.visit_function_body(value); }
+                }
+            }
+        }
     }
 
     fn extract_class(&mut self, node: Node<'t>) {
