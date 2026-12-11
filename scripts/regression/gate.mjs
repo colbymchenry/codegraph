@@ -75,11 +75,24 @@ const ENGINE_TAG = 'v1.6.5';
  * a generated file has the shapes someone thought of, and these have the ones nobody did.
  * Add the file of every report of slow or wrong indexing that names a public one.
  *
- * Two kinds: files out of an npm tarball (`tarball`, checked by its `sha1`, then each of `files`
- * by its sha256), and one file on its own (`url`, pinned to a commit, checked by its `sha256`),
- * for a project that is not on npm. Each is fetched once and kept in the cache.
+ * Three kinds: files out of an npm tarball (`tarball`, checked by its `sha1`, then each of `files`
+ * by its sha256), and for a project that is not on npm, one file on its own (`url`, pinned to a
+ * commit, checked by its `sha256`) or several that only show the fault together (`base`, the url
+ * they are all under, pinned to a commit, each of `files` checked by its sha256 and kept at its
+ * own path). Each is fetched once and kept in the cache.
  */
 const REAL_FILES = [
+  {
+    project: 'real/commons-cli-help-formatter',
+    why: '#3730: a class that inherits its methods, beside a same-named class of another package that declares them: calls went to the namesake',
+    base: 'https://raw.githubusercontent.com/apache/commons-cli/ef1162e8ff788607cb23cb907824f9ec6f45c98c/',
+    files: {
+      'src/main/java/org/apache/commons/cli/HelpFormatter.java': '3efd4bfc6f7954b8c73a3f959838e170ec9acc26bb42cb7b5a438445e3fa571b',
+      'src/main/java/org/apache/commons/cli/help/AbstractHelpFormatter.java': '633671e7eb621ef47b789ac3bf64e6803822bc75ce247bf2ef45cddcdd89e660',
+      'src/main/java/org/apache/commons/cli/help/HelpFormatter.java': '6db8cfb8e3bd653030bcaa7863cd72e3ae24ce3bd96bb0112d63876691226fb2',
+      'src/test/java/org/apache/commons/cli/help/HelpFormatterTest.java': 'd2b82168826c642aeae723c03f98ca67eded7cfe04ef5e71dda360895e41005c',
+    },
+  },
   {
     project: 'real/echarts-min',
     why: '#3501: minified bundles that hung the pass that links events to listeners',
@@ -178,24 +191,30 @@ async function realFileProjects() {
   mkdirSync(cache, { recursive: true });
   const projects = [];
   for (const real of REAL_FILES) {
-    if (real.url) {
-      // One file on its own, kept in the cache under its checksum and written under its own name.
-      const name = real.url.split('/').pop();
-      const file = join(cache, `${real.sha256}-${name}`);
+    if (real.url || real.base) {
+      // Files on their own, each kept in the cache under its checksum, and written under its own
+      // name, or at its path under `base`.
+      const files = real.url ? [[real.url.split('/').pop(), real.url, real.sha256]]
+        : Object.entries(real.files).map(([path, sha256]) => [path, real.base + path, sha256]);
+      let from = real.url;
       try {
-        if (!existsSync(file) || sha('sha256', readFileSync(file)) !== real.sha256) {
-          const response = await fetch(real.url);
-          if (!response.ok) throw new Error(`${response.status}`);
-          const bytes = Buffer.from(await response.arrayBuffer());
-          if (sha('sha256', bytes) !== real.sha256) throw new Error('not the file this gate was written against (its sha256 differs)');
-          writeFileSync(file, bytes);
-        }
         const dir = join(work, real.project);
-        mkdirSync(dir, { recursive: true });
-        writeFileSync(join(dir, name), readFileSync(file));
+        for (const [path, url, sha256] of files) {
+          from = url;
+          const file = join(cache, `${sha256}-${path.split('/').pop()}`);
+          if (!existsSync(file) || sha('sha256', readFileSync(file)) !== sha256) {
+            const response = await fetch(url);
+            if (!response.ok) throw new Error(`${response.status}`);
+            const bytes = Buffer.from(await response.arrayBuffer());
+            if (sha('sha256', bytes) !== sha256) throw new Error('not the file this gate was written against (its sha256 differs)');
+            writeFileSync(file, bytes);
+          }
+          mkdirSync(dirname(join(dir, path)), { recursive: true });
+          writeFileSync(join(dir, path), readFileSync(file));
+        }
         projects.push({ id: real.project, dir, real: true, noQuestions: true });
       } catch (error) {
-        projects.push({ id: real.project, missing: `${real.url}: ${String(error?.message ?? error)}` });
+        projects.push({ id: real.project, missing: `${from}: ${String(error?.message ?? error)}` });
       }
       continue;
     }
