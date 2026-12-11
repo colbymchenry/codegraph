@@ -38,13 +38,117 @@ pub mod nodes_around;
 pub mod object_members;
 pub mod synth_utils;
 
+// resolveImportPath (RES-3): the import resolver's path resolution, Node's
+// `path` (`crate::jspath`), the module configuration and Python's module index.
+pub mod import_path;
+pub mod jsonc;
+pub mod module_config;
+pub mod python_modules;
+
+// Import mappings and re-exports (import-resolver.ts: extractImportMappings,
+// extractReExports): leaves a later port reaches through the context.
+pub mod import_mappings;
+
+// Rust scopes (rust-scopes.ts, RES-7): a Rust file read into its scopes and bindings, the leaf
+// the name matcher's Rust rules read; a later port calls it from Rust.
+pub mod rust_scopes;
+
+// resolveViaImport (RES-5): a reference through the imports of its file, with
+// what a module exports, Python's and the JVM's branches, the repository's own
+// `declare module` blocks, Dart's directive URIs, `isTestFile` and the three
+// small functions of the name matcher it calls.
+pub mod ambient_modules;
+pub mod dart_libraries;
+pub mod name_matcher;
+pub mod test_paths;
+pub mod via_import;
+pub mod via_import_exports;
+pub mod via_import_jvm;
+pub mod via_import_python;
+pub mod via_import_steps;
+
+// Dart's local scopes (dart-local-scope.ts: readScopes, gateDartLocal's decision,
+// isDartLocallyBound, nameColumn): leaves a later port calls with a file's text and lines.
+pub mod dart_local_scope;
+
 use context::Context;
 use outcome::{Outcome, Ref};
 
 /// The functions this binary answers, by the reference's name, in the order
 /// `resolveRun` numbers them (`contractInfo().resolve`). Append only within
 /// one binary's life; the route numbers them by this list, not by its own.
-pub const RESOLVE: [&str; 5] = ["isCppConstructorRef", "matchCppConstructor", "matchShopifyThemeFile", "isJsSuperCallSite", "matchJsSuperCall"];
+pub const RESOLVE: [&str; 7] =
+    ["isCppConstructorRef", "matchCppConstructor", "matchShopifyThemeFile", "isJsSuperCallSite", "matchJsSuperCall", "resolveImportPath", "resolveViaImport"];
+
+/// The functions of `RESOLVE` that take strings, not a reference
+/// (`routedStrings` in kernel-route.ts; `resolveRunStrings`): a function of up
+/// to three strings and a context that answers a string or null.
+pub const STRING_FORM: [&str; 1] = ["resolveImportPath"];
+
+/// The languages `resolveImportPath`'s gate passes (`LANGUAGES` of types.ts):
+/// any other string would index `EXTENSION_RESOLUTION` with a name such as
+/// `constructor`, which the reference reads from `Object.prototype`.
+pub const KNOWN_LANGUAGES: [&str; 42] = [
+    "typescript", "javascript", "tsx", "jsx", "arkts", "python", "go", "rust", "java", "c", "cpp", "csharp", "razor", "php", "ruby", "swift",
+    "kotlin", "dart", "svelte", "vue", "astro", "liquid", "pascal", "scala", "lua", "luau", "objc", "r", "solidity", "nix", "yaml", "twig", "xml",
+    "properties", "cfml", "cfscript", "cfquery", "cobol", "vbnet", "erlang", "terraform", "unknown",
+];
+
+/// What a string-form function answers: a string, null, or why it defers.
+pub enum StringOutcome {
+    Str(String),
+    Null,
+    Defer(String),
+}
+
+/// Run the string-form function `RESOLVE[id]` on `(a, b, c)` and `context`.
+pub fn run_strings(id: u32, a: &str, b: &str, c: &str, context: &dyn Context) -> StringOutcome {
+    match RESOLVE.get(id as usize).copied() {
+        Some("resolveImportPath") => match import_path::resolve_import_path(context, a, b, c) {
+            Ok(Some(s)) => StringOutcome::Str(s),
+            Ok(None) => StringOutcome::Null,
+            Err(why) => StringOutcome::Defer(why),
+        },
+        _ => StringOutcome::Defer(format!("no string-form function {id}")),
+    }
+}
+
+/// `run_strings` under the guards of `guarded_run`.
+pub fn guarded_run_strings(id: u32, a: &str, b: &str, c: &str, context: &dyn Context) -> Result<StringOutcome, String> {
+    crate::panic_guard::catch(|| crate::stack::run_guarded(0, || Ok(run_strings(id, a, b, c, context))))
+}
+
+/// The record of a string-form answer: a tag (0 null, 1 a string, 5 defer),
+/// the string or the reason (u32 length + UTF-8), then the effects: a u32
+/// count, each a member's index (u8) and its argument (u32 length + UTF-8).
+pub fn encode_strings(outcome: &StringOutcome, effects: &[(context::Member, String)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let s = |out: &mut Vec<u8>, t: &str| {
+        out.extend_from_slice(&(t.len() as u32).to_le_bytes());
+        out.extend_from_slice(t.as_bytes());
+    };
+    match outcome {
+        StringOutcome::Null => {
+            out.push(0);
+            s(&mut out, "");
+        }
+        StringOutcome::Str(v) => {
+            out.push(1);
+            s(&mut out, v);
+        }
+        StringOutcome::Defer(why) => {
+            out.push(5);
+            s(&mut out, why);
+        }
+    }
+    let effects: &[(context::Member, String)] = if matches!(outcome, StringOutcome::Defer(_)) { &[] } else { effects };
+    out.extend_from_slice(&(effects.len() as u32).to_le_bytes());
+    for (m, arg) in effects {
+        out.push(*m as u8);
+        s(&mut out, arg);
+    }
+    out
+}
 
 /// Run the function `RESOLVE[id]` for reference `r` on `context`.
 pub fn run(id: u32, r: &Ref, context: &dyn Context) -> Outcome {
@@ -54,6 +158,8 @@ pub fn run(id: u32, r: &Ref, context: &dyn Context) -> Outcome {
         Some("matchShopifyThemeFile") => shopify_themes::match_shopify_theme_file(r, context),
         Some("isJsSuperCallSite") => Outcome::Bool(js_super_calls::is_js_super_call_site(r, context)),
         Some("matchJsSuperCall") => js_super_calls::match_js_super_call(r, context),
+        Some("resolveViaImport") => via_import::resolve_via_import(r, context),
+        // A string-form function is run by `run_strings`, never on a reference.
         _ => Outcome::Defer(format!("no function {id}")),
     }
 }
@@ -72,6 +178,8 @@ pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
     if let Some(out) = strip::debug_step(name, text, arg) { return out; }
     if let Some(out) = jsx_code::debug_step(name, text, arg) { return out; }
     if let Some(out) = cpp_raw_strings::debug_step(name, text, arg) { return out; }
+    if let Some(out) = python_modules::debug_step(name, &js::units(text), arg) { return out; }
+    if let Some(out) = via_import_steps::debug_step(name, text, arg) { return out; }
     let units = js::units(text);
     match name {
         "splitLines" => {
@@ -79,6 +187,7 @@ pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
                 js_super_calls::split_lines(&units).iter().map(|l| String::from_utf16(l).map(Json::Str).map_err(|_| "a lone surrogate".into())).collect();
             Ok(Json::Arr(lines?).to_text())
         }
+        "importPathTables" => Ok(import_path::debug_tables()),
         "shopifyThemeRoot" => {
             // `arg`: the paths that exist, NUL-joined.
             let exists: Vec<&str> = arg.split('\0').collect();
@@ -146,6 +255,16 @@ pub fn debug_step_on(name: &str, data: &[u8], arg: &str) -> Result<String, Strin
     if let Some(r) = js_builtins::debug_step(name, data, arg) {
         return r;
     }
+    if let Some(r) = import_mappings::debug_step(name, data, arg) {
+        return r;
+    }
+    // Rust scopes (RES-7).
+    if let Some(r) = rust_scopes::debug_step(name, data, arg) {
+        return r;
+    }
+    if let Some(r) = dart_local_scope::debug_step(name, data, arg) {
+        return r;
+    }
     if name == "indexBytes" {
         // The bytes of the indexes alive on the calling thread.
         return Ok(js_context::index_bytes().to_string());
@@ -200,8 +319,8 @@ mod tests {
             assert_eq!(got, want, "{}: {}", name, case.get("title").and_then(Json::as_str).unwrap_or(""));
             *by_function.entry(name.to_string()).or_default() += 1;
         }
-        for name in RESOLVE {
-            assert!(by_function.get(name).copied().unwrap_or(0) >= 5, "{name} has cases");
+        for name in RESOLVE.iter().filter(|n| !STRING_FORM.contains(n)) {
+            assert!(by_function.get(*name).copied().unwrap_or(0) >= 5, "{name} has cases");
         }
     }
 

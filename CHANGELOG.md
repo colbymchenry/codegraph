@@ -27,6 +27,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The handling of macros and annotations in C++ files, CUDA and Metal included, now runs in the native Rust engine too, so indexing C++ projects is faster.
 - Objective-C++ files (`.mm`) are now read by the native engine.
 - Linking calls to the right definitions starts moving into the native engine, with the same results as before: `super.` calls in JavaScript and TypeScript, local object constructions in C++, and Shopify theme sections and snippets come first; set `CODEGRAPH_KERNEL_RESOLVE=0` to turn it off.
+- Imports are now resolved by the native engine (the file an import path names, and the symbol a name reaches through its import), with the same results as before.
 - Svelte, Vue and Razor files whose JavaScript uses a reserved word as a JSX name (`<div class="x">`, `<this.props.as />`) are now read by the native engine.
 - Nix files now parse in the native Rust engine, so indexing Nix projects such as nixpkgs and NixOS configurations is faster.
 - Visual Basic .NET now parses in the native Rust engine, so indexing VB.NET projects is faster.
@@ -81,6 +82,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Indexing no longer stalls on projects that reuse the same class names across many files, such as a compiler's test suite.
 - Text passed in directly that holds half of a surrogate pair is now read the same way by the native engine and the TypeScript engine.
 - Indexing a C, C++ or Objective-C file made of thousands of macro invocations, or of macros alone on their lines, no longer slows down with the square of its size.
+- Indexing a project that ships a large compiled JavaScript bundle, such as a Flutter web build, no longer takes minutes.
 - In a Drupal project, an event subscriber's methods now show up when you ask who calls them, instead of looking unused. (#3492)
 
 

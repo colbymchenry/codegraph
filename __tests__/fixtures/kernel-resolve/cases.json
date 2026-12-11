@@ -6593,6 +6593,2928 @@
    }
   },
   {
+   "fn": "resolveViaImport",
+   "title": "a named import",
+   "ref": {
+    "fromNodeId": "file:src/use.ts",
+    "referenceName": "helper",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "src/use.ts",
+    "language": "typescript"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "file:src/util.ts",
+      "kind": "file",
+      "name": "util.ts",
+      "qualifiedName": "src/util.ts",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "function:src/util.ts:helper",
+      "kind": "function",
+      "name": "helper",
+      "qualifiedName": "helper",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "function:src/util.ts:other",
+      "kind": "function",
+      "name": "other",
+      "qualifiedName": "other",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "file:src/index.ts",
+      "kind": "file",
+      "name": "index.ts",
+      "qualifiedName": "src/index.ts",
+      "filePath": "src/index.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:src/barrel.ts",
+      "kind": "file",
+      "name": "barrel.ts",
+      "qualifiedName": "src/barrel.ts",
+      "filePath": "src/barrel.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:src/page.ts",
+      "kind": "file",
+      "name": "page.ts",
+      "qualifiedName": "src/page.ts",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "function:src/page.ts:loader",
+      "kind": "function",
+      "name": "loader",
+      "qualifiedName": "loader",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "function:src/page.ts:Page",
+      "kind": "function",
+      "name": "Page",
+      "qualifiedName": "Page",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "file:src/use.ts",
+      "kind": "file",
+      "name": "use.ts",
+      "qualifiedName": "src/use.ts",
+      "filePath": "src/use.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "src/util.ts": "export function helper() {}\nexport function other() {}\n",
+     "src/index.ts": "export * from './util';\n",
+     "src/barrel.ts": "export { helper as aid } from './util';\n",
+     "src/page.ts": "export function loader() {}\nexport default function Page() {}\n",
+     "src/use.ts": "import { helper } from './util';\nimport { other } from './index';\nimport { aid } from './barrel';\nimport Page from './page';\nimport * as u from './util';\n"
+    },
+    "importMappings": {
+     "src/use.ts": [
+      {
+       "localName": "helper",
+       "exportedName": "helper",
+       "source": "./util",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "other",
+       "exportedName": "other",
+       "source": "./index",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "aid",
+       "exportedName": "aid",
+       "source": "./barrel",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "Page",
+       "exportedName": "default",
+       "source": "./page",
+       "isDefault": true,
+       "isNamespace": false
+      },
+      {
+       "localName": "u",
+       "exportedName": "*",
+       "source": "./util",
+       "isDefault": false,
+       "isNamespace": true
+      }
+     ]
+    },
+    "reExports": {
+     "src/index.ts": [
+      {
+       "kind": "wildcard",
+       "source": "./util"
+      }
+     ],
+     "src/barrel.ts": [
+      {
+       "kind": "named",
+       "exportedName": "aid",
+       "originalName": "helper",
+       "source": "./util"
+      }
+     ]
+    }
+   },
+   "expected": {
+    "outcome": "result",
+    "result": {
+     "targetNodeId": "function:src/util.ts:helper",
+     "confidence": 0.9,
+     "resolvedBy": "import"
+    }
+   }
+  },
+  {
+   "fn": "resolveViaImport",
+   "title": "through an `export *` barrel",
+   "ref": {
+    "fromNodeId": "file:src/use.ts",
+    "referenceName": "other",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "src/use.ts",
+    "language": "typescript"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "file:src/util.ts",
+      "kind": "file",
+      "name": "util.ts",
+      "qualifiedName": "src/util.ts",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "function:src/util.ts:helper",
+      "kind": "function",
+      "name": "helper",
+      "qualifiedName": "helper",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "function:src/util.ts:other",
+      "kind": "function",
+      "name": "other",
+      "qualifiedName": "other",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "file:src/index.ts",
+      "kind": "file",
+      "name": "index.ts",
+      "qualifiedName": "src/index.ts",
+      "filePath": "src/index.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:src/barrel.ts",
+      "kind": "file",
+      "name": "barrel.ts",
+      "qualifiedName": "src/barrel.ts",
+      "filePath": "src/barrel.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:src/page.ts",
+      "kind": "file",
+      "name": "page.ts",
+      "qualifiedName": "src/page.ts",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "function:src/page.ts:loader",
+      "kind": "function",
+      "name": "loader",
+      "qualifiedName": "loader",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "function:src/page.ts:Page",
+      "kind": "function",
+      "name": "Page",
+      "qualifiedName": "Page",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "file:src/use.ts",
+      "kind": "file",
+      "name": "use.ts",
+      "qualifiedName": "src/use.ts",
+      "filePath": "src/use.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "src/util.ts": "export function helper() {}\nexport function other() {}\n",
+     "src/index.ts": "export * from './util';\n",
+     "src/barrel.ts": "export { helper as aid } from './util';\n",
+     "src/page.ts": "export function loader() {}\nexport default function Page() {}\n",
+     "src/use.ts": "import { helper } from './util';\nimport { other } from './index';\nimport { aid } from './barrel';\nimport Page from './page';\nimport * as u from './util';\n"
+    },
+    "importMappings": {
+     "src/use.ts": [
+      {
+       "localName": "helper",
+       "exportedName": "helper",
+       "source": "./util",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "other",
+       "exportedName": "other",
+       "source": "./index",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "aid",
+       "exportedName": "aid",
+       "source": "./barrel",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "Page",
+       "exportedName": "default",
+       "source": "./page",
+       "isDefault": true,
+       "isNamespace": false
+      },
+      {
+       "localName": "u",
+       "exportedName": "*",
+       "source": "./util",
+       "isDefault": false,
+       "isNamespace": true
+      }
+     ]
+    },
+    "reExports": {
+     "src/index.ts": [
+      {
+       "kind": "wildcard",
+       "source": "./util"
+      }
+     ],
+     "src/barrel.ts": [
+      {
+       "kind": "named",
+       "exportedName": "aid",
+       "originalName": "helper",
+       "source": "./util"
+      }
+     ]
+    }
+   },
+   "expected": {
+    "outcome": "result",
+    "result": {
+     "targetNodeId": "function:src/util.ts:other",
+     "confidence": 0.9,
+     "resolvedBy": "import"
+    }
+   }
+  },
+  {
+   "fn": "resolveViaImport",
+   "title": "through a renamed re-export",
+   "ref": {
+    "fromNodeId": "file:src/use.ts",
+    "referenceName": "aid",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "src/use.ts",
+    "language": "typescript"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "file:src/util.ts",
+      "kind": "file",
+      "name": "util.ts",
+      "qualifiedName": "src/util.ts",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "function:src/util.ts:helper",
+      "kind": "function",
+      "name": "helper",
+      "qualifiedName": "helper",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "function:src/util.ts:other",
+      "kind": "function",
+      "name": "other",
+      "qualifiedName": "other",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "file:src/index.ts",
+      "kind": "file",
+      "name": "index.ts",
+      "qualifiedName": "src/index.ts",
+      "filePath": "src/index.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:src/barrel.ts",
+      "kind": "file",
+      "name": "barrel.ts",
+      "qualifiedName": "src/barrel.ts",
+      "filePath": "src/barrel.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:src/page.ts",
+      "kind": "file",
+      "name": "page.ts",
+      "qualifiedName": "src/page.ts",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "function:src/page.ts:loader",
+      "kind": "function",
+      "name": "loader",
+      "qualifiedName": "loader",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "function:src/page.ts:Page",
+      "kind": "function",
+      "name": "Page",
+      "qualifiedName": "Page",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "file:src/use.ts",
+      "kind": "file",
+      "name": "use.ts",
+      "qualifiedName": "src/use.ts",
+      "filePath": "src/use.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "src/util.ts": "export function helper() {}\nexport function other() {}\n",
+     "src/index.ts": "export * from './util';\n",
+     "src/barrel.ts": "export { helper as aid } from './util';\n",
+     "src/page.ts": "export function loader() {}\nexport default function Page() {}\n",
+     "src/use.ts": "import { helper } from './util';\nimport { other } from './index';\nimport { aid } from './barrel';\nimport Page from './page';\nimport * as u from './util';\n"
+    },
+    "importMappings": {
+     "src/use.ts": [
+      {
+       "localName": "helper",
+       "exportedName": "helper",
+       "source": "./util",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "other",
+       "exportedName": "other",
+       "source": "./index",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "aid",
+       "exportedName": "aid",
+       "source": "./barrel",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "Page",
+       "exportedName": "default",
+       "source": "./page",
+       "isDefault": true,
+       "isNamespace": false
+      },
+      {
+       "localName": "u",
+       "exportedName": "*",
+       "source": "./util",
+       "isDefault": false,
+       "isNamespace": true
+      }
+     ]
+    },
+    "reExports": {
+     "src/index.ts": [
+      {
+       "kind": "wildcard",
+       "source": "./util"
+      }
+     ],
+     "src/barrel.ts": [
+      {
+       "kind": "named",
+       "exportedName": "aid",
+       "originalName": "helper",
+       "source": "./util"
+      }
+     ]
+    }
+   },
+   "expected": {
+    "outcome": "result",
+    "result": {
+     "targetNodeId": "function:src/util.ts:helper",
+     "confidence": 0.9,
+     "resolvedBy": "import"
+    }
+   }
+  },
+  {
+   "fn": "resolveViaImport",
+   "title": "a default import: the statement's declaration, not the first export",
+   "ref": {
+    "fromNodeId": "file:src/use.ts",
+    "referenceName": "Page",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "src/use.ts",
+    "language": "typescript"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "file:src/util.ts",
+      "kind": "file",
+      "name": "util.ts",
+      "qualifiedName": "src/util.ts",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "function:src/util.ts:helper",
+      "kind": "function",
+      "name": "helper",
+      "qualifiedName": "helper",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "function:src/util.ts:other",
+      "kind": "function",
+      "name": "other",
+      "qualifiedName": "other",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "file:src/index.ts",
+      "kind": "file",
+      "name": "index.ts",
+      "qualifiedName": "src/index.ts",
+      "filePath": "src/index.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:src/barrel.ts",
+      "kind": "file",
+      "name": "barrel.ts",
+      "qualifiedName": "src/barrel.ts",
+      "filePath": "src/barrel.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:src/page.ts",
+      "kind": "file",
+      "name": "page.ts",
+      "qualifiedName": "src/page.ts",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "function:src/page.ts:loader",
+      "kind": "function",
+      "name": "loader",
+      "qualifiedName": "loader",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "function:src/page.ts:Page",
+      "kind": "function",
+      "name": "Page",
+      "qualifiedName": "Page",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "file:src/use.ts",
+      "kind": "file",
+      "name": "use.ts",
+      "qualifiedName": "src/use.ts",
+      "filePath": "src/use.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "src/util.ts": "export function helper() {}\nexport function other() {}\n",
+     "src/index.ts": "export * from './util';\n",
+     "src/barrel.ts": "export { helper as aid } from './util';\n",
+     "src/page.ts": "export function loader() {}\nexport default function Page() {}\n",
+     "src/use.ts": "import { helper } from './util';\nimport { other } from './index';\nimport { aid } from './barrel';\nimport Page from './page';\nimport * as u from './util';\n"
+    },
+    "importMappings": {
+     "src/use.ts": [
+      {
+       "localName": "helper",
+       "exportedName": "helper",
+       "source": "./util",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "other",
+       "exportedName": "other",
+       "source": "./index",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "aid",
+       "exportedName": "aid",
+       "source": "./barrel",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "Page",
+       "exportedName": "default",
+       "source": "./page",
+       "isDefault": true,
+       "isNamespace": false
+      },
+      {
+       "localName": "u",
+       "exportedName": "*",
+       "source": "./util",
+       "isDefault": false,
+       "isNamespace": true
+      }
+     ]
+    },
+    "reExports": {
+     "src/index.ts": [
+      {
+       "kind": "wildcard",
+       "source": "./util"
+      }
+     ],
+     "src/barrel.ts": [
+      {
+       "kind": "named",
+       "exportedName": "aid",
+       "originalName": "helper",
+       "source": "./util"
+      }
+     ]
+    }
+   },
+   "expected": {
+    "outcome": "result",
+    "result": {
+     "targetNodeId": "function:src/page.ts:Page",
+     "confidence": 0.9,
+     "resolvedBy": "import"
+    }
+   }
+  },
+  {
+   "fn": "resolveViaImport",
+   "title": "a namespace import's member",
+   "ref": {
+    "fromNodeId": "file:src/use.ts",
+    "referenceName": "u.other",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "src/use.ts",
+    "language": "typescript"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "file:src/util.ts",
+      "kind": "file",
+      "name": "util.ts",
+      "qualifiedName": "src/util.ts",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "function:src/util.ts:helper",
+      "kind": "function",
+      "name": "helper",
+      "qualifiedName": "helper",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "function:src/util.ts:other",
+      "kind": "function",
+      "name": "other",
+      "qualifiedName": "other",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "file:src/index.ts",
+      "kind": "file",
+      "name": "index.ts",
+      "qualifiedName": "src/index.ts",
+      "filePath": "src/index.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:src/barrel.ts",
+      "kind": "file",
+      "name": "barrel.ts",
+      "qualifiedName": "src/barrel.ts",
+      "filePath": "src/barrel.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:src/page.ts",
+      "kind": "file",
+      "name": "page.ts",
+      "qualifiedName": "src/page.ts",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "function:src/page.ts:loader",
+      "kind": "function",
+      "name": "loader",
+      "qualifiedName": "loader",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "function:src/page.ts:Page",
+      "kind": "function",
+      "name": "Page",
+      "qualifiedName": "Page",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "file:src/use.ts",
+      "kind": "file",
+      "name": "use.ts",
+      "qualifiedName": "src/use.ts",
+      "filePath": "src/use.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "src/util.ts": "export function helper() {}\nexport function other() {}\n",
+     "src/index.ts": "export * from './util';\n",
+     "src/barrel.ts": "export { helper as aid } from './util';\n",
+     "src/page.ts": "export function loader() {}\nexport default function Page() {}\n",
+     "src/use.ts": "import { helper } from './util';\nimport { other } from './index';\nimport { aid } from './barrel';\nimport Page from './page';\nimport * as u from './util';\n"
+    },
+    "importMappings": {
+     "src/use.ts": [
+      {
+       "localName": "helper",
+       "exportedName": "helper",
+       "source": "./util",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "other",
+       "exportedName": "other",
+       "source": "./index",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "aid",
+       "exportedName": "aid",
+       "source": "./barrel",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "Page",
+       "exportedName": "default",
+       "source": "./page",
+       "isDefault": true,
+       "isNamespace": false
+      },
+      {
+       "localName": "u",
+       "exportedName": "*",
+       "source": "./util",
+       "isDefault": false,
+       "isNamespace": true
+      }
+     ]
+    },
+    "reExports": {
+     "src/index.ts": [
+      {
+       "kind": "wildcard",
+       "source": "./util"
+      }
+     ],
+     "src/barrel.ts": [
+      {
+       "kind": "named",
+       "exportedName": "aid",
+       "originalName": "helper",
+       "source": "./util"
+      }
+     ]
+    }
+   },
+   "expected": {
+    "outcome": "result",
+    "result": {
+     "targetNodeId": "function:src/util.ts:other",
+     "confidence": 0.9,
+     "resolvedBy": "import"
+    }
+   }
+  },
+  {
+   "fn": "resolveViaImport",
+   "title": "a namespace import, as an import: the module file",
+   "ref": {
+    "fromNodeId": "file:src/use.ts",
+    "referenceName": "u",
+    "referenceKind": "imports",
+    "line": 1,
+    "column": 0,
+    "filePath": "src/use.ts",
+    "language": "typescript"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "file:src/util.ts",
+      "kind": "file",
+      "name": "util.ts",
+      "qualifiedName": "src/util.ts",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "function:src/util.ts:helper",
+      "kind": "function",
+      "name": "helper",
+      "qualifiedName": "helper",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "function:src/util.ts:other",
+      "kind": "function",
+      "name": "other",
+      "qualifiedName": "other",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "file:src/index.ts",
+      "kind": "file",
+      "name": "index.ts",
+      "qualifiedName": "src/index.ts",
+      "filePath": "src/index.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:src/barrel.ts",
+      "kind": "file",
+      "name": "barrel.ts",
+      "qualifiedName": "src/barrel.ts",
+      "filePath": "src/barrel.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:src/page.ts",
+      "kind": "file",
+      "name": "page.ts",
+      "qualifiedName": "src/page.ts",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "function:src/page.ts:loader",
+      "kind": "function",
+      "name": "loader",
+      "qualifiedName": "loader",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "function:src/page.ts:Page",
+      "kind": "function",
+      "name": "Page",
+      "qualifiedName": "Page",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "file:src/use.ts",
+      "kind": "file",
+      "name": "use.ts",
+      "qualifiedName": "src/use.ts",
+      "filePath": "src/use.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "src/util.ts": "export function helper() {}\nexport function other() {}\n",
+     "src/index.ts": "export * from './util';\n",
+     "src/barrel.ts": "export { helper as aid } from './util';\n",
+     "src/page.ts": "export function loader() {}\nexport default function Page() {}\n",
+     "src/use.ts": "import { helper } from './util';\nimport { other } from './index';\nimport { aid } from './barrel';\nimport Page from './page';\nimport * as u from './util';\n"
+    },
+    "importMappings": {
+     "src/use.ts": [
+      {
+       "localName": "helper",
+       "exportedName": "helper",
+       "source": "./util",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "other",
+       "exportedName": "other",
+       "source": "./index",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "aid",
+       "exportedName": "aid",
+       "source": "./barrel",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "Page",
+       "exportedName": "default",
+       "source": "./page",
+       "isDefault": true,
+       "isNamespace": false
+      },
+      {
+       "localName": "u",
+       "exportedName": "*",
+       "source": "./util",
+       "isDefault": false,
+       "isNamespace": true
+      }
+     ]
+    },
+    "reExports": {
+     "src/index.ts": [
+      {
+       "kind": "wildcard",
+       "source": "./util"
+      }
+     ],
+     "src/barrel.ts": [
+      {
+       "kind": "named",
+       "exportedName": "aid",
+       "originalName": "helper",
+       "source": "./util"
+      }
+     ]
+    }
+   },
+   "expected": {
+    "outcome": "result",
+    "result": {
+     "targetNodeId": "file:src/util.ts",
+     "confidence": 0.9,
+     "resolvedBy": "import"
+    }
+   }
+  },
+  {
+   "fn": "resolveViaImport",
+   "title": "a module path, as an import: its file",
+   "ref": {
+    "fromNodeId": "file:src/use.ts",
+    "referenceName": "./util",
+    "referenceKind": "imports",
+    "line": 1,
+    "column": 0,
+    "filePath": "src/use.ts",
+    "language": "typescript"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "file:src/util.ts",
+      "kind": "file",
+      "name": "util.ts",
+      "qualifiedName": "src/util.ts",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "function:src/util.ts:helper",
+      "kind": "function",
+      "name": "helper",
+      "qualifiedName": "helper",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "function:src/util.ts:other",
+      "kind": "function",
+      "name": "other",
+      "qualifiedName": "other",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "file:src/index.ts",
+      "kind": "file",
+      "name": "index.ts",
+      "qualifiedName": "src/index.ts",
+      "filePath": "src/index.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:src/barrel.ts",
+      "kind": "file",
+      "name": "barrel.ts",
+      "qualifiedName": "src/barrel.ts",
+      "filePath": "src/barrel.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:src/page.ts",
+      "kind": "file",
+      "name": "page.ts",
+      "qualifiedName": "src/page.ts",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "function:src/page.ts:loader",
+      "kind": "function",
+      "name": "loader",
+      "qualifiedName": "loader",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "function:src/page.ts:Page",
+      "kind": "function",
+      "name": "Page",
+      "qualifiedName": "Page",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "file:src/use.ts",
+      "kind": "file",
+      "name": "use.ts",
+      "qualifiedName": "src/use.ts",
+      "filePath": "src/use.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "src/util.ts": "export function helper() {}\nexport function other() {}\n",
+     "src/index.ts": "export * from './util';\n",
+     "src/barrel.ts": "export { helper as aid } from './util';\n",
+     "src/page.ts": "export function loader() {}\nexport default function Page() {}\n",
+     "src/use.ts": "import { helper } from './util';\nimport { other } from './index';\nimport { aid } from './barrel';\nimport Page from './page';\nimport * as u from './util';\n"
+    },
+    "importMappings": {
+     "src/use.ts": [
+      {
+       "localName": "helper",
+       "exportedName": "helper",
+       "source": "./util",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "other",
+       "exportedName": "other",
+       "source": "./index",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "aid",
+       "exportedName": "aid",
+       "source": "./barrel",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "Page",
+       "exportedName": "default",
+       "source": "./page",
+       "isDefault": true,
+       "isNamespace": false
+      },
+      {
+       "localName": "u",
+       "exportedName": "*",
+       "source": "./util",
+       "isDefault": false,
+       "isNamespace": true
+      }
+     ]
+    },
+    "reExports": {
+     "src/index.ts": [
+      {
+       "kind": "wildcard",
+       "source": "./util"
+      }
+     ],
+     "src/barrel.ts": [
+      {
+       "kind": "named",
+       "exportedName": "aid",
+       "originalName": "helper",
+       "source": "./util"
+      }
+     ]
+    }
+   },
+   "expected": {
+    "outcome": "result",
+    "result": {
+     "targetNodeId": "file:src/util.ts",
+     "confidence": 0.9,
+     "resolvedBy": "import"
+    }
+   }
+  },
+  {
+   "fn": "resolveViaImport",
+   "title": "a name nothing binds: null",
+   "ref": {
+    "fromNodeId": "file:src/use.ts",
+    "referenceName": "nothing",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "src/use.ts",
+    "language": "typescript"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "file:src/util.ts",
+      "kind": "file",
+      "name": "util.ts",
+      "qualifiedName": "src/util.ts",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "function:src/util.ts:helper",
+      "kind": "function",
+      "name": "helper",
+      "qualifiedName": "helper",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "function:src/util.ts:other",
+      "kind": "function",
+      "name": "other",
+      "qualifiedName": "other",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "file:src/index.ts",
+      "kind": "file",
+      "name": "index.ts",
+      "qualifiedName": "src/index.ts",
+      "filePath": "src/index.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:src/barrel.ts",
+      "kind": "file",
+      "name": "barrel.ts",
+      "qualifiedName": "src/barrel.ts",
+      "filePath": "src/barrel.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:src/page.ts",
+      "kind": "file",
+      "name": "page.ts",
+      "qualifiedName": "src/page.ts",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "function:src/page.ts:loader",
+      "kind": "function",
+      "name": "loader",
+      "qualifiedName": "loader",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "function:src/page.ts:Page",
+      "kind": "function",
+      "name": "Page",
+      "qualifiedName": "Page",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "file:src/use.ts",
+      "kind": "file",
+      "name": "use.ts",
+      "qualifiedName": "src/use.ts",
+      "filePath": "src/use.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "src/util.ts": "export function helper() {}\nexport function other() {}\n",
+     "src/index.ts": "export * from './util';\n",
+     "src/barrel.ts": "export { helper as aid } from './util';\n",
+     "src/page.ts": "export function loader() {}\nexport default function Page() {}\n",
+     "src/use.ts": "import { helper } from './util';\nimport { other } from './index';\nimport { aid } from './barrel';\nimport Page from './page';\nimport * as u from './util';\n"
+    },
+    "importMappings": {
+     "src/use.ts": [
+      {
+       "localName": "helper",
+       "exportedName": "helper",
+       "source": "./util",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "other",
+       "exportedName": "other",
+       "source": "./index",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "aid",
+       "exportedName": "aid",
+       "source": "./barrel",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "Page",
+       "exportedName": "default",
+       "source": "./page",
+       "isDefault": true,
+       "isNamespace": false
+      },
+      {
+       "localName": "u",
+       "exportedName": "*",
+       "source": "./util",
+       "isDefault": false,
+       "isNamespace": true
+      }
+     ]
+    },
+    "reExports": {
+     "src/index.ts": [
+      {
+       "kind": "wildcard",
+       "source": "./util"
+      }
+     ],
+     "src/barrel.ts": [
+      {
+       "kind": "named",
+       "exportedName": "aid",
+       "originalName": "helper",
+       "source": "./util"
+      }
+     ]
+    }
+   },
+   "expected": {
+    "outcome": "null"
+   }
+  },
+  {
+   "fn": "resolveViaImport",
+   "title": "a member the module does not export: null",
+   "ref": {
+    "fromNodeId": "file:src/use.ts",
+    "referenceName": "u.missing",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "src/use.ts",
+    "language": "typescript"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "file:src/util.ts",
+      "kind": "file",
+      "name": "util.ts",
+      "qualifiedName": "src/util.ts",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "function:src/util.ts:helper",
+      "kind": "function",
+      "name": "helper",
+      "qualifiedName": "helper",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "function:src/util.ts:other",
+      "kind": "function",
+      "name": "other",
+      "qualifiedName": "other",
+      "filePath": "src/util.ts",
+      "language": "typescript",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "file:src/index.ts",
+      "kind": "file",
+      "name": "index.ts",
+      "qualifiedName": "src/index.ts",
+      "filePath": "src/index.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:src/barrel.ts",
+      "kind": "file",
+      "name": "barrel.ts",
+      "qualifiedName": "src/barrel.ts",
+      "filePath": "src/barrel.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:src/page.ts",
+      "kind": "file",
+      "name": "page.ts",
+      "qualifiedName": "src/page.ts",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "function:src/page.ts:loader",
+      "kind": "function",
+      "name": "loader",
+      "qualifiedName": "loader",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "function:src/page.ts:Page",
+      "kind": "function",
+      "name": "Page",
+      "qualifiedName": "Page",
+      "filePath": "src/page.ts",
+      "language": "typescript",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "file:src/use.ts",
+      "kind": "file",
+      "name": "use.ts",
+      "qualifiedName": "src/use.ts",
+      "filePath": "src/use.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "src/util.ts": "export function helper() {}\nexport function other() {}\n",
+     "src/index.ts": "export * from './util';\n",
+     "src/barrel.ts": "export { helper as aid } from './util';\n",
+     "src/page.ts": "export function loader() {}\nexport default function Page() {}\n",
+     "src/use.ts": "import { helper } from './util';\nimport { other } from './index';\nimport { aid } from './barrel';\nimport Page from './page';\nimport * as u from './util';\n"
+    },
+    "importMappings": {
+     "src/use.ts": [
+      {
+       "localName": "helper",
+       "exportedName": "helper",
+       "source": "./util",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "other",
+       "exportedName": "other",
+       "source": "./index",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "aid",
+       "exportedName": "aid",
+       "source": "./barrel",
+       "isDefault": false,
+       "isNamespace": false
+      },
+      {
+       "localName": "Page",
+       "exportedName": "default",
+       "source": "./page",
+       "isDefault": true,
+       "isNamespace": false
+      },
+      {
+       "localName": "u",
+       "exportedName": "*",
+       "source": "./util",
+       "isDefault": false,
+       "isNamespace": true
+      }
+     ]
+    },
+    "reExports": {
+     "src/index.ts": [
+      {
+       "kind": "wildcard",
+       "source": "./util"
+      }
+     ],
+     "src/barrel.ts": [
+      {
+       "kind": "named",
+       "exportedName": "aid",
+       "originalName": "helper",
+       "source": "./util"
+      }
+     ]
+    }
+   },
+   "expected": {
+    "outcome": "null"
+   }
+  },
+  {
+   "fn": "resolveViaImport",
+   "title": "a C include: the header beside the file first",
+   "ref": {
+    "fromNodeId": "file:src/main.c",
+    "referenceName": "util.h",
+    "referenceKind": "imports",
+    "line": 1,
+    "column": 0,
+    "filePath": "src/main.c",
+    "language": "c"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "file:src/util.h",
+      "kind": "file",
+      "name": "util.h",
+      "qualifiedName": "src/util.h",
+      "filePath": "src/util.h",
+      "language": "c",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:src/main.c",
+      "kind": "file",
+      "name": "main.c",
+      "qualifiedName": "src/main.c",
+      "filePath": "src/main.c",
+      "language": "c",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:lib/util.h",
+      "kind": "file",
+      "name": "util.h",
+      "qualifiedName": "lib/util.h",
+      "filePath": "lib/util.h",
+      "language": "c",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "src/util.h": "int util(void);\n",
+     "src/main.c": "#include \"util.h\"\n",
+     "lib/util.h": "int util(void);\n"
+    }
+   },
+   "expected": {
+    "outcome": "result",
+    "result": {
+     "targetNodeId": "file:src/util.h",
+     "confidence": 0.92,
+     "resolvedBy": "import"
+    }
+   }
+  },
+  {
+   "fn": "resolveViaImport",
+   "title": "a C include of no project file: null",
+   "ref": {
+    "fromNodeId": "file:src/main.c",
+    "referenceName": "stdio.h",
+    "referenceKind": "imports",
+    "line": 1,
+    "column": 0,
+    "filePath": "src/main.c",
+    "language": "c"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "file:src/util.h",
+      "kind": "file",
+      "name": "util.h",
+      "qualifiedName": "src/util.h",
+      "filePath": "src/util.h",
+      "language": "c",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:src/main.c",
+      "kind": "file",
+      "name": "main.c",
+      "qualifiedName": "src/main.c",
+      "filePath": "src/main.c",
+      "language": "c",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:lib/util.h",
+      "kind": "file",
+      "name": "util.h",
+      "qualifiedName": "lib/util.h",
+      "filePath": "lib/util.h",
+      "language": "c",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "src/util.h": "int util(void);\n",
+     "src/main.c": "#include \"util.h\"\n",
+     "lib/util.h": "int util(void);\n"
+    }
+   },
+   "expected": {
+    "outcome": "null"
+   }
+  },
+  {
+   "fn": "resolveViaImport",
+   "title": "a Lua require by a dotted path",
+   "ref": {
+    "fromNodeId": "file:lua/init.lua",
+    "referenceName": "a.b",
+    "referenceKind": "imports",
+    "line": 1,
+    "column": 0,
+    "filePath": "lua/init.lua",
+    "language": "lua"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "file:lua/a/b.lua",
+      "kind": "file",
+      "name": "b.lua",
+      "qualifiedName": "lua/a/b.lua",
+      "filePath": "lua/a/b.lua",
+      "language": "lua",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:lua/init.lua",
+      "kind": "file",
+      "name": "init.lua",
+      "qualifiedName": "lua/init.lua",
+      "filePath": "lua/init.lua",
+      "language": "lua",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "lua/a/b.lua": "return {}\n",
+     "lua/init.lua": "local b = require(\"a.b\")\n"
+    }
+   },
+   "expected": {
+    "outcome": "result",
+    "result": {
+     "targetNodeId": "file:lua/a/b.lua",
+     "confidence": 0.9,
+     "resolvedBy": "import"
+    }
+   }
+  },
+  {
+   "fn": "resolveViaImport",
+   "title": "a PHP include beside the file",
+   "ref": {
+    "fromNodeId": "file:web/index.php",
+    "referenceName": "./inc/db.php",
+    "referenceKind": "imports",
+    "line": 1,
+    "column": 0,
+    "filePath": "web/index.php",
+    "language": "php"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "file:web/inc/db.php",
+      "kind": "file",
+      "name": "db.php",
+      "qualifiedName": "web/inc/db.php",
+      "filePath": "web/inc/db.php",
+      "language": "php",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:web/index.php",
+      "kind": "file",
+      "name": "index.php",
+      "qualifiedName": "web/index.php",
+      "filePath": "web/index.php",
+      "language": "php",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "web/inc/db.php": "<?php\n",
+     "web/index.php": "<?php\n"
+    }
+   },
+   "expected": {
+    "outcome": "result",
+    "result": {
+     "targetNodeId": "file:web/inc/db.php",
+     "confidence": 0.9,
+     "resolvedBy": "import"
+    }
+   }
+  },
+  {
+   "fn": "resolveViaImport",
+   "title": "a PHP include anchored to its folder takes no extension: null",
+   "ref": {
+    "fromNodeId": "file:web/index.php",
+    "referenceName": "./inc/db",
+    "referenceKind": "imports",
+    "line": 1,
+    "column": 0,
+    "filePath": "web/index.php",
+    "language": "php"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "file:web/inc/db.php",
+      "kind": "file",
+      "name": "db.php",
+      "qualifiedName": "web/inc/db.php",
+      "filePath": "web/inc/db.php",
+      "language": "php",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:web/index.php",
+      "kind": "file",
+      "name": "index.php",
+      "qualifiedName": "web/index.php",
+      "filePath": "web/index.php",
+      "language": "php",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "web/inc/db.php": "<?php\n",
+     "web/index.php": "<?php\n"
+    }
+   },
+   "expected": {
+    "outcome": "null"
+   }
+  },
+  {
+   "fn": "resolveViaImport",
+   "title": "a Nix path import",
+   "ref": {
+    "fromNodeId": "file:nix/default.nix",
+    "referenceName": "./x.nix",
+    "referenceKind": "imports",
+    "line": 1,
+    "column": 0,
+    "filePath": "nix/default.nix",
+    "language": "nix"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "file:nix/x.nix",
+      "kind": "file",
+      "name": "x.nix",
+      "qualifiedName": "nix/x.nix",
+      "filePath": "nix/x.nix",
+      "language": "nix",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:nix/default.nix",
+      "kind": "file",
+      "name": "default.nix",
+      "qualifiedName": "nix/default.nix",
+      "filePath": "nix/default.nix",
+      "language": "nix",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "nix/x.nix": "{ }: { }\n",
+     "nix/default.nix": "import ./x.nix\n"
+    }
+   },
+   "expected": {
+    "outcome": "result",
+    "result": {
+     "targetNodeId": "file:nix/x.nix",
+     "confidence": 0.9,
+     "resolvedBy": "import"
+    }
+   }
+  },
+  {
+   "fn": "resolveViaImport",
+   "title": "a Nix channel is no path: null",
+   "ref": {
+    "fromNodeId": "file:nix/default.nix",
+    "referenceName": "<nixpkgs>",
+    "referenceKind": "imports",
+    "line": 1,
+    "column": 0,
+    "filePath": "nix/default.nix",
+    "language": "nix"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "file:nix/x.nix",
+      "kind": "file",
+      "name": "x.nix",
+      "qualifiedName": "nix/x.nix",
+      "filePath": "nix/x.nix",
+      "language": "nix",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:nix/default.nix",
+      "kind": "file",
+      "name": "default.nix",
+      "qualifiedName": "nix/default.nix",
+      "filePath": "nix/default.nix",
+      "language": "nix",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "nix/x.nix": "{ }: { }\n",
+     "nix/default.nix": "import ./x.nix\n"
+    }
+   },
+   "expected": {
+    "outcome": "null"
+   }
+  },
+  {
+   "fn": "resolveViaImport",
+   "title": "a class's static member in a namespace merged with an imported function (containerMember)",
+   "ref": {
+    "fromNodeId": "file:src/use.ts",
+    "referenceName": "f.K.sm",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "src/use.ts",
+    "language": "typescript"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "file:src/merged.ts",
+      "kind": "file",
+      "name": "merged.ts",
+      "qualifiedName": "src/merged.ts",
+      "filePath": "src/merged.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "function:src/merged.ts:f",
+      "kind": "function",
+      "name": "f",
+      "qualifiedName": "f",
+      "filePath": "src/merged.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "class:src/merged.ts:K",
+      "kind": "class",
+      "name": "K",
+      "qualifiedName": "K",
+      "filePath": "src/merged.ts",
+      "language": "typescript",
+      "startLine": 3,
+      "endLine": 5,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "method:src/merged.ts:K.sm",
+      "kind": "method",
+      "name": "sm",
+      "qualifiedName": "K::sm",
+      "filePath": "src/merged.ts",
+      "language": "typescript",
+      "startLine": 4,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isStatic": true
+     },
+     {
+      "id": "method:src/merged.ts:K.im",
+      "kind": "method",
+      "name": "im",
+      "qualifiedName": "K::im",
+      "filePath": "src/merged.ts",
+      "language": "typescript",
+      "startLine": 5,
+      "endLine": 5,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:src/use.ts",
+      "kind": "file",
+      "name": "use.ts",
+      "qualifiedName": "src/use.ts",
+      "filePath": "src/use.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "src/merged.ts": "export function f() { return 1; }\nexport namespace f {\n  export class K {\n    static sm() { return 2; }\n    im() { return 3; } }\n}\n",
+     "src/use.ts": "import { f } from './merged';\nf.K.sm();\n"
+    },
+    "importMappings": {
+     "src/use.ts": [
+      {
+       "localName": "f",
+       "exportedName": "f",
+       "source": "./merged",
+       "isDefault": false,
+       "isNamespace": false
+      }
+     ]
+    }
+   },
+   "expected": {
+    "outcome": "result",
+    "result": {
+     "targetNodeId": "method:src/merged.ts:K.sm",
+     "confidence": 0.9,
+     "resolvedBy": "import"
+    }
+   }
+  },
+  {
+   "fn": "resolveViaImport",
+   "title": "the same class, an instance member",
+   "ref": {
+    "fromNodeId": "file:src/use.ts",
+    "referenceName": "f.K.im",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "src/use.ts",
+    "language": "typescript"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "file:src/merged.ts",
+      "kind": "file",
+      "name": "merged.ts",
+      "qualifiedName": "src/merged.ts",
+      "filePath": "src/merged.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "function:src/merged.ts:f",
+      "kind": "function",
+      "name": "f",
+      "qualifiedName": "f",
+      "filePath": "src/merged.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "class:src/merged.ts:K",
+      "kind": "class",
+      "name": "K",
+      "qualifiedName": "K",
+      "filePath": "src/merged.ts",
+      "language": "typescript",
+      "startLine": 3,
+      "endLine": 5,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "method:src/merged.ts:K.sm",
+      "kind": "method",
+      "name": "sm",
+      "qualifiedName": "K::sm",
+      "filePath": "src/merged.ts",
+      "language": "typescript",
+      "startLine": 4,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isStatic": true
+     },
+     {
+      "id": "method:src/merged.ts:K.im",
+      "kind": "method",
+      "name": "im",
+      "qualifiedName": "K::im",
+      "filePath": "src/merged.ts",
+      "language": "typescript",
+      "startLine": 5,
+      "endLine": 5,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:src/use.ts",
+      "kind": "file",
+      "name": "use.ts",
+      "qualifiedName": "src/use.ts",
+      "filePath": "src/use.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "src/merged.ts": "export function f() { return 1; }\nexport namespace f {\n  export class K {\n    static sm() { return 2; }\n    im() { return 3; } }\n}\n",
+     "src/use.ts": "import { f } from './merged';\nf.K.sm();\n"
+    },
+    "importMappings": {
+     "src/use.ts": [
+      {
+       "localName": "f",
+       "exportedName": "f",
+       "source": "./merged",
+       "isDefault": false,
+       "isNamespace": false
+      }
+     ]
+    }
+   },
+   "expected": {
+    "outcome": "result",
+    "result": {
+     "targetNodeId": "method:src/merged.ts:K.im",
+     "confidence": 0.9,
+     "resolvedBy": "import"
+    }
+   }
+  },
+  {
+   "fn": "resolveViaImport",
+   "title": "the same class, a member it does not have: null",
+   "ref": {
+    "fromNodeId": "file:src/use.ts",
+    "referenceName": "f.K.none",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "src/use.ts",
+    "language": "typescript"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "file:src/merged.ts",
+      "kind": "file",
+      "name": "merged.ts",
+      "qualifiedName": "src/merged.ts",
+      "filePath": "src/merged.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "function:src/merged.ts:f",
+      "kind": "function",
+      "name": "f",
+      "qualifiedName": "f",
+      "filePath": "src/merged.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "class:src/merged.ts:K",
+      "kind": "class",
+      "name": "K",
+      "qualifiedName": "K",
+      "filePath": "src/merged.ts",
+      "language": "typescript",
+      "startLine": 3,
+      "endLine": 5,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "method:src/merged.ts:K.sm",
+      "kind": "method",
+      "name": "sm",
+      "qualifiedName": "K::sm",
+      "filePath": "src/merged.ts",
+      "language": "typescript",
+      "startLine": 4,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isStatic": true
+     },
+     {
+      "id": "method:src/merged.ts:K.im",
+      "kind": "method",
+      "name": "im",
+      "qualifiedName": "K::im",
+      "filePath": "src/merged.ts",
+      "language": "typescript",
+      "startLine": 5,
+      "endLine": 5,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:src/use.ts",
+      "kind": "file",
+      "name": "use.ts",
+      "qualifiedName": "src/use.ts",
+      "filePath": "src/use.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "src/merged.ts": "export function f() { return 1; }\nexport namespace f {\n  export class K {\n    static sm() { return 2; }\n    im() { return 3; } }\n}\n",
+     "src/use.ts": "import { f } from './merged';\nf.K.sm();\n"
+    },
+    "importMappings": {
+     "src/use.ts": [
+      {
+       "localName": "f",
+       "exportedName": "f",
+       "source": "./merged",
+       "isDefault": false,
+       "isNamespace": false
+      }
+     ]
+    }
+   },
+   "expected": {
+    "outcome": "null"
+   }
+  },
+  {
+   "fn": "resolveViaImport",
+   "title": "the class itself",
+   "ref": {
+    "fromNodeId": "file:src/use.ts",
+    "referenceName": "f.K",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "src/use.ts",
+    "language": "typescript"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "file:src/merged.ts",
+      "kind": "file",
+      "name": "merged.ts",
+      "qualifiedName": "src/merged.ts",
+      "filePath": "src/merged.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "function:src/merged.ts:f",
+      "kind": "function",
+      "name": "f",
+      "qualifiedName": "f",
+      "filePath": "src/merged.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "class:src/merged.ts:K",
+      "kind": "class",
+      "name": "K",
+      "qualifiedName": "K",
+      "filePath": "src/merged.ts",
+      "language": "typescript",
+      "startLine": 3,
+      "endLine": 5,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "method:src/merged.ts:K.sm",
+      "kind": "method",
+      "name": "sm",
+      "qualifiedName": "K::sm",
+      "filePath": "src/merged.ts",
+      "language": "typescript",
+      "startLine": 4,
+      "endLine": 4,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isStatic": true
+     },
+     {
+      "id": "method:src/merged.ts:K.im",
+      "kind": "method",
+      "name": "im",
+      "qualifiedName": "K::im",
+      "filePath": "src/merged.ts",
+      "language": "typescript",
+      "startLine": 5,
+      "endLine": 5,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "file:src/use.ts",
+      "kind": "file",
+      "name": "use.ts",
+      "qualifiedName": "src/use.ts",
+      "filePath": "src/use.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "src/merged.ts": "export function f() { return 1; }\nexport namespace f {\n  export class K {\n    static sm() { return 2; }\n    im() { return 3; } }\n}\n",
+     "src/use.ts": "import { f } from './merged';\nf.K.sm();\n"
+    },
+    "importMappings": {
+     "src/use.ts": [
+      {
+       "localName": "f",
+       "exportedName": "f",
+       "source": "./merged",
+       "isDefault": false,
+       "isNamespace": false
+      }
+     ]
+    }
+   },
+   "expected": {
+    "outcome": "result",
+    "result": {
+     "targetNodeId": "class:src/merged.ts:K",
+     "confidence": 0.9,
+     "resolvedBy": "import"
+    }
+   }
+  },
+  {
+   "fn": "resolveViaImport",
+   "title": "`default` named, not a default import: the module's own `export default` (hasEsmDefaultExport)",
+   "ref": {
+    "fromNodeId": "file:src/use.ts",
+    "referenceName": "Main",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "src/use.ts",
+    "language": "typescript"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "file:src/m.ts",
+      "kind": "file",
+      "name": "m.ts",
+      "qualifiedName": "src/m.ts",
+      "filePath": "src/m.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "function:src/m.ts:helper",
+      "kind": "function",
+      "name": "helper",
+      "qualifiedName": "helper",
+      "filePath": "src/m.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "function:src/m.ts:Main",
+      "kind": "function",
+      "name": "Main",
+      "qualifiedName": "Main",
+      "filePath": "src/m.ts",
+      "language": "typescript",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "file:src/use.ts",
+      "kind": "file",
+      "name": "use.ts",
+      "qualifiedName": "src/use.ts",
+      "filePath": "src/use.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "src/m.ts": "export function helper() { return 0; }\nexport default function Main() { return 1; }\n",
+     "src/use.ts": "import { default as Main } from './m';\nMain();\n"
+    },
+    "importMappings": {
+     "src/use.ts": [
+      {
+       "localName": "Main",
+       "exportedName": "default",
+       "source": "./m",
+       "isDefault": false,
+       "isNamespace": false
+      }
+     ]
+    }
+   },
+   "expected": {
+    "outcome": "result",
+    "result": {
+     "targetNodeId": "function:src/m.ts:Main",
+     "confidence": 0.9,
+     "resolvedBy": "import"
+    }
+   }
+  },
+  {
+   "fn": "resolveViaImport",
+   "title": "the same, a module that writes no `export default`: null",
+   "ref": {
+    "fromNodeId": "file:src/use.ts",
+    "referenceName": "Main",
+    "referenceKind": "calls",
+    "line": 1,
+    "column": 0,
+    "filePath": "src/use.ts",
+    "language": "typescript"
+   },
+   "context": {
+    "nodes": [
+     {
+      "id": "file:src/m.ts",
+      "kind": "file",
+      "name": "m.ts",
+      "qualifiedName": "src/m.ts",
+      "filePath": "src/m.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     },
+     {
+      "id": "function:src/m.ts:helper",
+      "kind": "function",
+      "name": "helper",
+      "qualifiedName": "helper",
+      "filePath": "src/m.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "function:src/m.ts:Main",
+      "kind": "function",
+      "name": "Main",
+      "qualifiedName": "Main",
+      "filePath": "src/m.ts",
+      "language": "typescript",
+      "startLine": 2,
+      "endLine": 2,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0,
+      "isExported": true
+     },
+     {
+      "id": "file:src/use.ts",
+      "kind": "file",
+      "name": "use.ts",
+      "qualifiedName": "src/use.ts",
+      "filePath": "src/use.ts",
+      "language": "typescript",
+      "startLine": 1,
+      "endLine": 1,
+      "startColumn": 0,
+      "endColumn": 0,
+      "updatedAt": 0
+     }
+    ],
+    "files": {
+     "src/m.ts": "export function helper() { return 0; }\nexport function Main() { return 1; }\n",
+     "src/use.ts": "import { default as Main } from './m';\nMain();\n"
+    },
+    "importMappings": {
+     "src/use.ts": [
+      {
+       "localName": "Main",
+       "exportedName": "default",
+       "source": "./m",
+       "isDefault": false,
+       "isNamespace": false
+      }
+     ]
+    }
+   },
+   "expected": {
+    "outcome": "null"
+   }
+  },
+  {
    "fn": "isJsSuperCallSite",
    "title": "super-ts src/base.ts:4:25 Base",
    "ref": {

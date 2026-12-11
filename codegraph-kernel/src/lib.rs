@@ -50,6 +50,11 @@ mod jsre;
 mod jsstring;
 mod jsunicode_tables;
 mod jsunicode;
+// Node's `path` and `JSON.parse` on UTF-16 units (resolveImportPath, RES-3).
+mod jsjson;
+// Every function of both flavours, for the ports that follow; not all are called yet.
+#[allow(dead_code)]
+mod jspath;
 mod kotlin;
 mod langs;
 mod lua;
@@ -913,12 +918,354 @@ pub fn resolve_run(
         return Ok(resolve::outcome::encode(&resolve::outcome::Outcome::Defer("the session holds no such hand-over".into()), &[]).into());
     };
     let ctx = resolve::js_context::JsContext::new(&env, &host, session, keeps, view, text_view, presence as u64, current.clone());
-    let outcome = resolve::guarded_run(id, &current, &ctx).map_err(Error::from_reason)?;
-    let outcome = match ctx.deferred() {
-        Some(why) => resolve::outcome::Outcome::Defer(why),
-        None => outcome,
+    // The import memos' journal (import_path.rs `Journal`): a run that defers
+    // or fails stores nothing (the reference, asked next, reads and notes for itself).
+    if keeps {
+        resolve::js_context::memo_mark(session);
+    }
+    let outcome = resolve::guarded_run(id, &current, &ctx);
+    let outcome = match (outcome, ctx.deferred()) {
+        (Err(e), _) => {
+            if keeps {
+                resolve::js_context::memo_rollback(session, view);
+            }
+            return Err(Error::from_reason(e));
+        }
+        (Ok(_), Some(why)) => resolve::outcome::Outcome::Defer(why),
+        (Ok(o), None) => o,
     };
-    Ok(resolve::outcome::encode(&outcome, &[]).into())
+    if keeps {
+        if matches!(outcome, resolve::outcome::Outcome::Defer(_)) {
+            resolve::js_context::memo_rollback(session, view);
+        } else {
+            resolve::js_context::memo_commit(session);
+        }
+    }
+    let mut record = resolve::outcome::encode(&outcome, &[]);
+    // The effects a port returned (a ported caller of resolveImportPath's
+    // `noteModuleConfigFile`), after the writes, only when there are some: a
+    // u32 count, each a member's index (u8) and its argument (u32 + UTF-8).
+    let effects = ctx.effects.borrow();
+    if !effects.is_empty() && !matches!(outcome, resolve::outcome::Outcome::Defer(_)) {
+        record.extend_from_slice(&(effects.len() as u32).to_le_bytes());
+        for (m, arg) in effects.iter() {
+            record.push(*m as u8);
+            record.extend_from_slice(&(arg.len() as u32).to_le_bytes());
+            record.extend_from_slice(arg.as_bytes());
+        }
+    }
+    Ok(record.into())
+}
+
+/// Run the string-form function `RESOLVE[id]` (`resolve::STRING_FORM`: a
+/// function of up to three strings and a context that answers a string or
+/// null) on `a`, `b`, `c`, reading the graph through `host` as `resolve_run`
+/// does (no reference is handed over). The answer's record is
+/// `resolve::encode_strings`: a string, null or a defer, then the effects the
+/// port returned for the route to perform (on) or compare (check).
+#[napi]
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_run_strings(
+    env: Env,
+    session: u32,
+    keeps: bool,
+    view: u32,
+    text_view: u32,
+    epoch: u32,
+    generation: u32,
+    presence: f64,
+    id: u32,
+    a: String,
+    b: String,
+    c: String,
+    host: resolve::js_context::HostFn<'_>,
+) -> Result<Buffer> {
+    if keeps {
+        resolve::js_context::enter(session, epoch, generation);
+    }
+    let current = std::rc::Rc::new(resolve::outcome::Ref::new("", "", "calls", 1.0, 0.0, "", "unknown"));
+    let ctx = resolve::js_context::JsContext::new(&env, &host, session, keeps, view, text_view, presence as u64, current);
+    if keeps {
+        resolve::js_context::memo_mark(session);
+    }
+    let outcome = resolve::guarded_run_strings(id, &a, &b, &c, &ctx);
+    let outcome = match (outcome, ctx.deferred()) {
+        (Err(e), _) => {
+            if keeps {
+                resolve::js_context::memo_rollback(session, view);
+            }
+            return Err(Error::from_reason(e));
+        }
+        (Ok(_), Some(why)) => resolve::StringOutcome::Defer(why),
+        (Ok(o), None) => o,
+    };
+    if keeps {
+        if matches!(outcome, resolve::StringOutcome::Defer(_)) {
+            resolve::js_context::memo_rollback(session, view);
+        } else {
+            resolve::js_context::memo_commit(session);
+        }
+    }
+    let effects = ctx.effects.borrow();
+    Ok(resolve::encode_strings(&outcome, &effects).into())
+}
+
+/// The reference dropped the import resolver's memos of a context object
+/// (`clearImportResolverMemos`): the kernel's of that view (`view`) go too.
+#[napi]
+pub fn resolve_drop_import_memos(session: u32, view: u32) {
+    resolve::js_context::drop_import_memos(session, view);
+}
+
+/// The resolver dropped every view of a session but its own context
+/// (`clearCaches`): the import memos of those views go (`keep_view` 0: none kept).
+#[napi]
+pub fn resolve_drop_import_memos_except(session: u32, keep_view: u32) {
+    resolve::js_context::drop_import_memos_except(session, keep_view);
+}
+
+/// Check mode, before the reference's run of a routed function: a journal
+/// frame opens on the session's import memos (import_path.rs `Journal`).
+#[napi]
+pub fn resolve_check_begin(session: u32) {
+    resolve::js_context::memo_mark(session);
+}
+
+/// Check mode, after the reference's run: the `importPathMemos` entries it
+/// made are taken out, so the kernel's run sees the memo as it was before.
+#[napi]
+pub fn resolve_check_swap(session: u32) {
+    resolve::js_context::check_swap(session);
+}
+
+/// Check mode, after the kernel's run: the entries taken out come back where
+/// the kernel made none when it deferred or failed (`keep_reference`), else go.
+#[napi]
+pub fn resolve_check_end(session: u32, keep_reference: bool) {
+    resolve::js_context::check_end(session, keep_reference);
+}
+
+/// Test support: `resolveViaImport`'s memos of a session, `[views holding any, entries]`.
+#[napi]
+pub fn debug_resolve_via_memo_size(session: u32) -> Vec<f64> {
+    let (v, e) = resolve::js_context::via_memo_size(session);
+    vec![v as f64, e as f64]
+}
+
+/// Test support: the keys of `resolveViaImport`'s keyed memos per view of a
+/// session, as JSON `[[view, [key, …]], …]` (a key's NUL as `\u0000`).
+#[napi]
+pub fn debug_resolve_via_memo_keys(session: u32) -> String {
+    use resolve::json::Json;
+    Json::Arr(
+        resolve::js_context::via_memo_keys(session)
+            .into_iter()
+            .map(|(v, keys)| Json::Arr(vec![Json::Num(v as f64), Json::Arr(keys.into_iter().map(Json::Str).collect())]))
+            .collect(),
+    )
+    .to_text()
+}
+
+/// Test support: what a run that defers or fails does to a view's memos
+/// (`memo_rollback`: its frame's import-path entries out, its `ViaMemos` dropped).
+#[napi]
+pub fn debug_resolve_memo_rollback(session: u32, view: u32) {
+    resolve::js_context::memo_rollback(session, view);
+}
+
+/// Test support: a session's import memos, `[views, keys, bytes]`.
+#[napi]
+pub fn debug_resolve_import_memo_size(session: u32) -> Vec<f64> {
+    let (v, k, b) = resolve::js_context::import_memo_size(session);
+    vec![v as f64, k as f64, b as f64]
+}
+
+/// Test support: how many views of a session hold the import resolver's memos.
+#[napi]
+pub fn debug_resolve_import_memo_views(session: u32) -> u32 {
+    resolve::js_context::import_memo_views(session) as u32
+}
+
+/// Test support: what a ported caller reaches for `context.resolveModuleFile`
+/// (`resolve::import_path::resolve_module_file`), run as `resolve_run_strings`
+/// runs: `{"answer": …, "direct": bool, "hostCalls": n, "effects": [[member, arg], …]}`
+/// (`direct`: the port answered without calling the member).
+#[napi]
+#[allow(clippy::too_many_arguments)]
+pub fn debug_resolve_module_file_via_port(
+    env: Env,
+    session: u32,
+    keeps: bool,
+    view: u32,
+    text_view: u32,
+    epoch: u32,
+    generation: u32,
+    presence: f64,
+    a: String,
+    b: String,
+    c: String,
+    host: resolve::js_context::HostFn<'_>,
+) -> Result<String> {
+    if keeps {
+        resolve::js_context::enter(session, epoch, generation);
+    }
+    let current = std::rc::Rc::new(resolve::outcome::Ref::new("", "", "calls", 1.0, 0.0, "", "unknown"));
+    let ctx = resolve::js_context::JsContext::new(&env, &host, session, keeps, view, text_view, presence as u64, current);
+    let before = ctx.calls.get();
+    let answer = panic_guard::catch(|| Ok(resolve::import_path::resolve_module_file(&ctx, &a, &b, &c))).map_err(Error::from_reason)?;
+    if let Some(why) = ctx.deferred() {
+        return Err(Error::from_reason(format!("deferred: {why}")));
+    }
+    let q = |s: &str| String::from_utf16_lossy(&jsstring::json_stringify(&s.encode_utf16().collect::<Vec<u16>>()));
+    let answer = match answer {
+        None => "\"absent\"".to_string(),
+        Some(None) => "null".into(),
+        Some(Some(s)) => q(&s),
+    };
+    let effects: Vec<String> = ctx.effects.borrow().iter().map(|(m, arg)| format!("[{},{}]", q(m.name()), q(arg))).collect();
+    // The member's own call is one host call; a direct answer makes none of it.
+    let host_calls = ctx.calls.get() - before;
+    Ok(format!(
+        "{{\"answer\":{answer},\"hostCalls\":{host_calls},\"effects\":[{}],\"calledMember\":{}}}",
+        effects.join(","),
+        ctx.called_member(resolve::context::Member::ResolveModuleFile)
+    ))
+}
+
+/// Test support: `resolveImportPath` on a context given as data
+/// (`resolve::data_context`), one call after another on the same context (its
+/// memos kept between them). `calls`: a JSON list of `[importPath, fromFile,
+/// language]`; the answers a JSON list of `{"answer": string | null | {"defer": why}, "effects": [path…]}`.
+#[napi]
+pub fn debug_resolve_import_path_on_data(context: String, calls: String) -> Result<String> {
+    let run = || -> std::result::Result<String, String> {
+        let ctx = resolve::data_context::DataContext::from_json(&resolve::json::parse(&context)?)?;
+        let calls = resolve::json::parse(&calls)?;
+        let calls = calls.as_arr().ok_or("calls that are not a list")?;
+        let q = |s: &str| String::from_utf16_lossy(&jsstring::json_stringify(&s.encode_utf16().collect::<Vec<u16>>()));
+        let mut out = Vec::with_capacity(calls.len());
+        for call in calls {
+            let args = call.strings().ok_or("a call that is not three strings")?;
+            if args.len() != 3 {
+                return Err("a call that is not three strings".into());
+            }
+            ctx.effects.borrow_mut().clear();
+            if let Some(t) = ctx.trace.borrow_mut().as_mut() {
+                t.clear();
+            }
+            let answer = match resolve::guarded_run_strings(resolve::RESOLVE.iter().position(|n| *n == "resolveImportPath").unwrap() as u32, &args[0], &args[1], &args[2], &ctx)? {
+                resolve::StringOutcome::Str(s) => q(&s),
+                resolve::StringOutcome::Null => "null".into(),
+                resolve::StringOutcome::Defer(why) => format!("{{\"defer\":{}}}", q(&why)),
+            };
+            let effects: Vec<String> = ctx.effects.borrow().iter().map(|(_, a)| q(a)).collect();
+            let trace = match ctx.trace.borrow().as_ref() {
+                Some(t) => format!(",\"trace\":[{}]", t.iter().map(|x| q(x)).collect::<Vec<_>>().join(",")),
+                None => String::new(),
+            };
+            out.push(format!("{{\"answer\":{answer},\"effects\":[{}]{trace}}}", effects.join(",")));
+        }
+        Ok(format!("[{}]", out.join(",")))
+    };
+    panic_guard::catch(run).map_err(Error::from_reason)
+}
+
+/// Test support: `resolveViaImport` on a context given as data
+/// (`resolve::data_context`), one reference after another on the same context
+/// (its memos kept between them). `refs`: a JSON list of references; the
+/// answers a JSON list of `{"answer": null | {"targetNodeId", "confidence",
+/// "resolvedBy"} | {"defer": why}, "effects": [path…], "trace": […]}` (the trace
+/// with `"trace": true` in the context: every member and helper asked, in order).
+#[napi]
+pub fn debug_resolve_via_import_on_data(context: String, refs: String) -> Result<String> {
+    let run = || -> std::result::Result<String, String> {
+        let ctx = resolve::data_context::DataContext::from_json(&resolve::json::parse(&context)?)?;
+        let refs = resolve::json::parse(&refs)?;
+        let refs = refs.as_arr().ok_or("references that are not a list")?;
+        let id = resolve::RESOLVE.iter().position(|n| *n == "resolveViaImport").unwrap() as u32;
+        let q = |s: &str| String::from_utf16_lossy(&jsstring::json_stringify(&s.encode_utf16().collect::<Vec<u16>>()));
+        let mut out = Vec::with_capacity(refs.len());
+        for (i, r) in refs.iter().enumerate() {
+            let r = resolve::data_context::ref_from_json(r)?;
+            ctx.current_run.set(i);
+            ctx.effects.borrow_mut().clear();
+            if let Some(t) = ctx.trace.borrow_mut().as_mut() {
+                t.clear();
+            }
+            let answer = match resolve::guarded_run(id, &r, &ctx)? {
+                resolve::outcome::Outcome::Stop => "null".to_string(),
+                resolve::outcome::Outcome::Resolved(res) => {
+                    format!("{{\"targetNodeId\":{},\"confidence\":{},\"resolvedBy\":{}}}", q(&res.target_node_id), jsstring::number_to_string(res.confidence), q(res.resolved_by))
+                }
+                resolve::outcome::Outcome::Defer(why) => format!("{{\"defer\":{}}}", q(&why)),
+                other => format!("{{\"defer\":{}}}", q(&format!("an unexpected outcome {other:?}"))),
+            };
+            let effects: Vec<String> = ctx.effects.borrow().iter().map(|(_, a)| q(a)).collect();
+            let trace = match ctx.trace.borrow().as_ref() {
+                Some(t) => format!(",\"trace\":[{}]", t.iter().map(|x| q(x)).collect::<Vec<_>>().join(",")),
+                None => String::new(),
+            };
+            out.push(format!("{{\"answer\":{answer},\"effects\":[{}]{trace}}}", effects.join(",")));
+        }
+        Ok(format!("[{}]", out.join(",")))
+    };
+    panic_guard::catch(run).map_err(Error::from_reason)
+}
+
+/// Test support: the milliseconds `resolveViaImport` takes on a context given
+/// as data for every reference in order (`refs` as for
+/// `debugResolveViaImportOnData`), the context read and the references parsed
+/// before the clock starts: `[ms, answers that resolved]`.
+#[napi]
+pub fn debug_resolve_via_import_time(context: String, refs: String) -> Result<Vec<f64>> {
+    let run = || -> std::result::Result<Vec<f64>, String> {
+        let ctx = resolve::data_context::DataContext::from_json(&resolve::json::parse(&context)?)?;
+        let refs = resolve::json::parse(&refs)?;
+        let refs: Vec<resolve::outcome::Ref> = refs.as_arr().ok_or("references that are not a list")?.iter().map(resolve::data_context::ref_from_json).collect::<std::result::Result<_, _>>()?;
+        let id = resolve::RESOLVE.iter().position(|n| *n == "resolveViaImport").unwrap() as u32;
+        let t0 = std::time::Instant::now();
+        let mut found = 0.0;
+        for r in &refs {
+            if let resolve::outcome::Outcome::Resolved(_) = resolve::guarded_run(id, r, &ctx)? {
+                found += 1.0;
+            }
+        }
+        Ok(vec![t0.elapsed().as_secs_f64() * 1000.0, found])
+    };
+    panic_guard::catch(run).map_err(Error::from_reason)
+}
+
+/// Test support: the milliseconds `resolveImportPath` takes on a context given
+/// as data for every call in order (`calls` as for
+/// `debugResolveImportPathOnData`), the context read and the calls parsed
+/// before the clock starts. Answers are counted (`[ms, non-null answers]`).
+#[napi]
+pub fn debug_resolve_import_path_time(context: String, calls: String) -> Result<Vec<f64>> {
+    let run = || -> std::result::Result<Vec<f64>, String> {
+        let ctx = resolve::data_context::DataContext::from_json(&resolve::json::parse(&context)?)?;
+        let calls = resolve::json::parse(&calls)?;
+        let calls: Vec<Vec<String>> = calls.as_arr().ok_or("calls that are not a list")?.iter().map(|c| c.strings().ok_or("a call that is not strings")).collect::<std::result::Result<_, _>>()?;
+        let t0 = std::time::Instant::now();
+        let mut found = 0.0;
+        for c in &calls {
+            if let Ok(Some(_)) = resolve::import_path::resolve_import_path(&ctx, &c[0], &c[1], &c[2]) {
+                found += 1.0;
+            }
+        }
+        Ok(vec![t0.elapsed().as_secs_f64() * 1000.0, found])
+    };
+    panic_guard::catch(run).map_err(Error::from_reason)
+}
+
+/// Test support: one function of Node's `path` (`jspath`), `flavour` `posix`
+/// or `win32`, on each argument list of `cases` (a JSON list of lists, each
+/// string as `JSON.stringify` writes it); `cwd` a JSON string, `drives` a JSON
+/// list of `[device, value]` (the `process.env['=X:']` the platform holds),
+/// `isWindows` the platform, `unicode` the case tables (`""` the running
+/// version's, `"none"` none). The answers a JSON list (`null`: not exact).
+#[napi]
+pub fn debug_js_path(flavour: String, func: String, cases: String, cwd: String, drives: String, is_windows: bool, unicode: String) -> Result<String> {
+    panic_guard::catch(|| jspath::debug_run(&flavour, &func, &cases, &cwd, &drives, is_windows, &unicode)).map_err(Error::from_reason)
 }
 
 /// Forget a session's state (its resolver is gone), freeing what it kept.

@@ -353,6 +353,70 @@ export interface KernelModule {
   debugResolveStep?(name: string, text: string, arg: string): string;
   /** Test support: one step of a ported module on a packed node list, import mappings (JSON) or a text (UTF-16), the answers as text. */
   debugResolveLookup?(name: string, data: Buffer, arg: string): string;
+  /**
+   * Run a string-form function (`routedStrings`: up to three strings and a
+   * context, answering a string or null), reading the context through `host`.
+   * The record: a tag (0 null, 1 a string, 5 defer), the string or reason,
+   * then the effects the port returned.
+   */
+  resolveRunStrings?(
+    session: number,
+    keeps: boolean,
+    view: number,
+    textView: number,
+    epoch: number,
+    generation: number,
+    presence: number,
+    id: number,
+    a: string,
+    b: string,
+    c: string,
+    host: (code: number, a: string | null, b: string | null, c: string | null) => unknown
+  ): Buffer;
+  /** The reference dropped the import resolver's memos of a context object (`clearImportResolverMemos`). */
+  resolveDropImportMemos?(session: number, view: number): void;
+  /** The resolver dropped every view of a session but its own context (`clearCaches`). */
+  resolveDropImportMemosExcept?(session: number, keepView: number): void;
+  /** Test support: a session's import memos, `[views, keys, bytes]`. */
+  debugResolveImportMemoSize?(session: number): number[];
+  /** Test support: how many views of a session hold the import resolver's memos. */
+  debugResolveImportMemoViews?(session: number): number;
+  /** Check mode, before the reference's run: a journal frame opens on the session's import memos. */
+  resolveCheckBegin?(session: number): void;
+  /** Check mode, after the reference's run: the import-path memo entries it made are taken out. */
+  resolveCheckSwap?(session: number): void;
+  /** Check mode, after the kernel's run: the entries taken out come back (`keepReference`) or go. */
+  resolveCheckEnd?(session: number, keepReference: boolean): void;
+  /** Test support: `resolveViaImport`'s memos of a session, `[views holding any, entries]`. */
+  debugResolveViaMemoSize?(session: number): number[];
+  /** Test support: the keys of `resolveViaImport`'s keyed memos per view of a session, JSON `[[view, [key, …]], …]`. */
+  debugResolveViaMemoKeys?(session: number): string;
+  /** Test support: what a run that defers does to a view's memos (its import-path entries out, its `ViaMemos` dropped). */
+  debugResolveMemoRollback?(session: number, view: number): void;
+  /** Test support: `resolveViaImport` on a context given as data, one reference after another; the answers as JSON. */
+  debugResolveViaImportOnData?(context: string, refs: string): string;
+  /** Test support: the milliseconds `resolveViaImport` takes on a context given as data, `[ms, resolved]`. */
+  debugResolveViaImportTime?(context: string, refs: string): number[];
+  /** Test support: what a ported caller reaches for `context.resolveModuleFile`, as JSON. */
+  debugResolveModuleFileViaPort?(
+    session: number,
+    keeps: boolean,
+    view: number,
+    textView: number,
+    epoch: number,
+    generation: number,
+    presence: number,
+    a: string,
+    b: string,
+    c: string,
+    host: (code: number, a: string | null, b: string | null, c: string | null) => unknown
+  ): string;
+  /** Test support: `resolveImportPath` on a context given as data, one call after another; the answers as JSON. */
+  debugResolveImportPathOnData?(context: string, calls: string): string;
+  /** Test support: the milliseconds the port takes for the calls on a context given as data, and its non-null answers. */
+  debugResolveImportPathTime?(context: string, calls: string): number[];
+  /** Test support: one function of Node's `path` in the kernel (jspath.rs) on argument lists given as JSON. */
+  debugJsPath?(flavour: string, func: string, cases: string, cwd: string, drives: string, isWindows: boolean, unicode: string): string;
 }
 
 const debugEnabled = () => process.env.CODEGRAPH_KERNEL_DEBUG === '1';
