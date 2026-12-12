@@ -4557,3 +4557,204 @@ and for Java (`time:headSupertypes`); the timed test is in the test file.
 ### Not verified
 
 Linux and Windows. The growth ratios are not judged on Windows (see Growth).
+## Ruby's ancestry
+
+`src/resolution/name-matcher.ts` answers four questions about Ruby declarations from a context: what
+a class or module mixes in, and its superclass (`rubyMixinsOf`); the ordered ancestors of a namespace
+(`rubyAncestry`); the methods an owner declares under a name (`rubyMethodsOf`); and the class method a
+class answers past its own (`findRubyClassMethod`). The port is `resolve/ruby_ancestry.rs`. Like the
+Dart and Rust scope modules it is a set of leaves over the kernel's `Context` trait: nothing is
+routed, no file under `src/` changed, and the crate holds no state of its own. The reference keeps four
+memos per context; the port keeps the same four in a `RubyMemos` that the caller owns and passes to
+each call (see "Its memos" below).
+
+| Reference | Port | Answer |
+|---|---|---|
+| `rubyTestSuite`, `isRubyDeclarationVisible`, `rubyRunOf` | `ruby_test_suite`, `is_ruby_declaration_visible`, `ruby_run_of` | `Option<String>`, `bool`, `String` |
+| `rubyNamespacesNamed`, `rubyConstantQn`, `isRubyNamespace` | `ruby_namespaces_named`, `ruby_constant_qn`, `is_ruby_namespace` | the namespace nodes in the context's order; the qualified name |
+| `rubyMixinsOf(decl, ctx)` | `ruby_mixins_of(decl, ctx, memos)` | `Rc<RubyMixins>`: `prepended`, `included`, `extended`, `extended_when_included`, `superclass` |
+| `rubyAncestry(qn, ctx, instance, from)` | `ruby_ancestry(qn, ctx, memos, instance, from)` | `Rc<Vec<String>>`, the ancestors without repeats |
+| `rubyMethodsOf(owner, name, ctx, from)` | `ruby_methods_of(owner, name, ctx, memos, from)` | the method nodes, in the context's order |
+| `findRubyClassMethod(qn, name, ctx, from)` | `ruby_class_method_of(qn, name, ctx, memos, from)` | `Option<Rc<Node>>` |
+
+The debug step `rubyAncestry` answers each of them as JSON (the calls `testSuite`, `visible`,
+`namespacesNamed`, `constantQn`, `mixinsOf`, `ancestry`, `methodsOf` and `classMethodOf`), and
+`time:rubyAncestry` runs the same calls with the context built before the clock starts. The debug step
+builds its own index of the context's nodes by id, before the clock too (the first node of an id wins), and its
+`mixinsOf` call finds the declaration there: a call costs the same at any node count. The index is the step's
+lookup, not the reference's, and it changes no answer. A declaration's
+lines are read as the reference reads them: the context's lines when it has them, else the file's text
+split on `\r?\n` (`ruby_lines`).
+
+### The patterns
+
+Five matchers are written by hand, each beside its JavaScript source, none through the regex layer:
+
+- the suite folders, `/(?:^|\/)(?:tests?|specs?)\//`, and the code folders, `/(?:^|\/)(?:lib|app)\//`:
+  the first `test/`, `tests/`, `spec/` or `specs/` folder of a path, at its start or after a slash, and
+  whether a `lib/` or `app/` folder comes before it, up to and including the slash that closes it;
+- the superclass, `/^\s*class\s+[\w:]+\s*<\s*(::)?([A-Z][\w:]*)/`, on the declaration's first line;
+- the opener of a concern block, `/^(\s*)included\s+do\b/`, and its closer: the reference builds
+  `new RegExp("^" + blanks + "end\\b")` for each opener, and the port compares the line with the
+  opener's own blanks, the word `end` and a word boundary;
+- the mixin line, `/^\s*(include|extend|prepend)\s+([A-Z:][\w:]*(?:\s*,\s*[A-Z:][\w:]*)*)(?![\w:]|\s*[.(])/`.
+
+The mixin line gives a name back in one way only. Its list of names is read as far as it goes, and the
+lookahead then asks that the next unit be neither a name unit nor a `.` or a `(` after blanks. Where it
+is a `.` or a `(`, the engine gives back the last `, Name` of a list of two or more names (`include A, B.c`
+mixes in `A` alone), and a list of one name fails (`include A.new` and `include A (x)` mix in nothing).
+The port reads the longest list and does the same in `mixin_line`: it drops the last name of a list of
+two or more when a `.` or a `(` follows, and gives no match otherwise.
+
+### Its memos, and that no answer depends on their order
+
+The reference keeps four memos per context: the mixins of a declaration by its id (`RUBY_MIXINS`), the
+ancestors by instance, the run of `from` and the qualified name (`RUBY_ANCESTRY`), the owners of a method
+name (`RUBY_METHOD_OWNERS`), and the class method by the run of `from`, the qualified name and the name
+(`RUBY_CLASS_METHODS`). Each remembers a function of the context's data, so the answer to a question
+cannot depend on the questions asked before it. `RubyMemos` holds the four as `RefCell` maps and is
+`Default`; the caller owns it, and the debug step makes one for each call list, as the reference's memos
+live as long as its context. The test file asks the written models and the generated projects three
+ways (a fresh `RubyMemos` for each call, one for all calls in order, and one for all calls in reverse),
+and each way gives the reference's answers.
+
+The port keeps two more per-file reads in the same `RubyMemos`, for the same reason (a file is read once, not
+once per declaration): the file's lines (`lines_of`), and the `(start, end)` lines of its class and module
+nodes sorted by start line (`spans_of`, a stable sort). The nodes nested in a declaration are the spans between
+its first and last line, found by a binary search, and whether a line is inside one of them is one more
+search. The `included do` openers whose search found no `end` are kept by their indentation: a later opener
+with the same indentation searches a shorter stretch of the same lines up to the same limit, so it is not
+searched again.
+
+### Quirks kept
+
+- A nested class, of any language, hides its own lines from the enclosing declaration's mixin read: the
+  reference's `inNested` tests every class or module node of the file, whatever its language.
+- An `included do` whose `end` is indented differently never closes: an `extend` after it is not taken
+  into `extendedWhenIncluded`, though the lines after it still count as the class's own.
+- At most 250 names are ever seen by one ancestry, so a chain of 300 modules stops at the 250th.
+- A class written `::Name` is indexed under the name `::Name`, and `namespacesNamed('Name')` finds it
+  too; a constant written with a leading `::` in a mixin line or a superclass is looked up from the top
+  level.
+
+### How it was proven
+
+**The test file** (`__tests__/kernel-resolve-ruby-ancestry.test.ts`) runs the written models (every row
+of the mixin and superclass table, the `included do` shapes, CRLF text, a model without `getFileLines`,
+the paths of the suite table), and generated projects of 5 to 40 namespaces (300 with LF, 100 with CRLF,
+100 without `getFileLines`, seed 13) with every call each is held to. It was 17 of 17 when the port first
+landed, and 45 of 45 with the memos (`RubyMemos`); it is 76 of 76 at the final commit, the growth tests included
+(see "Growth"). The counts are from the logs of those runs.
+
+**The projects.** `scripts/resolve-ruby-ancestry-proof.mjs projects` indexes a copy of each project as the
+via-import harness does, with the route off, and reads its model: every Ruby class, module and method
+node, and the text of every `.rb` file. Its calls are: `mixinsOf` of every namespace; `namespacesNamed`
+and `ancestry` of every namespace name, with `instance` false and true, from absent and from the first
+production, test and spec file (the ones the project has); `methodsOf` of every owner and method name,
+with the same four `from`; and `classMethodOf` of every namespace with every name of the static methods
+and of the methods of the `ClassMethods` modules (300 at most, a seeded sample beyond that), from absent
+and from the first test file. The same model with CRLF texts and the same model without `getFileLines`
+are asked `mixinsOf` and `ancestry`. Each call list is one debug step, so the port's memos live for the
+whole project, as the reference's do.
+
+Eleven projects were asked this way, one process for each project's list: hanami (a framework with
+concerns), sinatra, devise, jekyll, minitest (a gem with a `test/` folder), factory_bot (a gem with a
+`spec/` folder), sidekiq, puma, rspec-core, rubocop and mastodon (an application). Each gave the same
+answers as the reference on every call, the CRLF texts and the model without `getFileLines` included:
+
+| Project | `.rb` files | Namespaces | Methods | Calls | CRLF / no `getFileLines` (`mixinsOf` and `ancestry`) | Differences |
+|---|---|---|---|---|---|---|
+| hanami | 265 | 431 | 727 | 24,690 | 1,427 / 1,427 | 0 |
+| sinatra | 147 | 269 | 836 | 56,579 | 1,789 / 1,789 | 0 |
+| devise | 197 | 361 | 679 | 45,575 | 1,951 / 1,951 | 0 |
+| jekyll | 162 | 333 | 1,042 | 50,195 | 1,497 / 1,497 | 0 |
+| minitest | 36 | 120 | 741 | 13,908 | 714 / 714 | 0 |
+| factory_bot | 135 | 127 | 314 | 4,036 | 523 / 523 | 0 |
+| sidekiq | 168 | 392 | 976 | 77,208 | 2,078 / 2,078 | 0 |
+| puma | 205 | 331 | 2,512 | 50,617 | 1,945 / 1,945 | 0 |
+| rspec-core | 233 | 466 | 1,297 | 92,477 | 2,266 / 2,266 | 0 |
+| rubocop | 1,800 | 3,696 | 8,439 | 302,934 | 10,194 / 10,194 | 0 |
+| mastodon | 3,368 | 2,503 | 8,492 | 545,472 | 16,747 / 16,747 | 0 |
+| **Total** (11) | **6,716** | **9,029** | **26,055** | **1,263,691** | | **0** |
+
+The calls by kind, over the eleven projects' main lists: `mixinsOf` 9,029, `namespacesNamed` 5,212,
+`ancestry` 32,102, `methodsOf` 79,792, `classMethodOf` 1,137,556. The two variant lists repeat
+`mixinsOf` and `ancestry` (41,131 calls each); 1,345,953 calls in all, none different.
+
+**rails is run on a sample.** Its 3,508 `.rb` files (10,854 namespaces, 7,575 of them with distinct
+names) were asked the same lists, except one: the class-method step asks 1,500 of the 7,575 qualified names,
+a seeded sample (seed 13), and the other steps ask all of them. The reference's `classMethodOf` scans every
+node of the context for each answer, so the full list (about three million calls) did not finish inside a
+5,400-second limit in an earlier run, and that run is not counted. The sampled run finished in 4,140 seconds
+with 1,200,909 calls and no difference, in its main lists and in both variants.
+
+**Planted faults.** Twelve faults were planted in the first port (one at a time, each caught or, for one,
+shown to change no answer) and fourteen in the memo port. Eleven of the first twelve were caught by the
+test file, and the twelfth changes no answer: the prefix check that a bare name is never tried is moved
+to the top of the loop, but both branches return the name, and the qualified-name check on it either
+returns the name or falls through to return it. The fourteen memo faults were each caught by two to
+seven tests and by the generated projects: a memo key that leaves out `instance`, one that leaves out
+the run of `from`, an ancestry that visits extended modules when `instance` is true, and so on. None of
+the fourteen changes no answer.
+
+**Planted faults in the reads.** Eight faults were planted in the port after its reads changed (one at a time,
+the intended copy restored and checked after each): the end filter of the nested classes dropped; a nested
+span taking the node's own end instead of the largest so far; the nested check strict on the start line; the
+`included do` search not kept by indentation; the mixin groups joined in line order, and then reversed with
+their names; one lines key for every file; the spans of every node kind. Six were caught on an answer by the
+existing tests. The `included do` search and the spans of every node kind were not, and each got a written model
+that the tests then hold (an `included do` that never closes, followed by one at another indentation that does,
+with an `extend` inside; an `include` line inside a method of the class). The test file also reads another copy
+of the reference, named by `CODEGRAPH_RUBY_ANCESTRY_REFERENCE`: with one line of that copy changed (`push` for
+`unshift` in `rubyMixinsOf`), 13 tests fail on an answer.
+
+### Growth
+
+`growth` asks four shapes at three sizes each, the reference and the port, the least of three readings
+each. A reference reading is taken on a fresh context; a size is not run for the reference when the size
+before it took over 30 seconds. An engine's steps are judged by the ratio of time to size: a step is in
+proportion when its time ratio stays under the size ratio raised to log 6 / log 4, which is a time ratio
+under 6 for 4 times the size. The shapes:
+
+- (i) one file of n classes, each `class C<i> < Base` with one `include M` line, and `mixinsOf` of every
+  class (n = 500, 2,000, 8,000);
+- (ii) a chain of n modules, each including the next (n = 50, 100, 200), and `ancestry` of the first,
+  asked 2,000 times with `from` a different file of one suite (`spec/`) each time;
+- (iii) one class of n lines that are all `included do`, with no `end`, and `mixinsOf` of the class
+  (n = 500, 2,000, 8,000);
+- (iv) one module of n nested classes of five lines each, the module's own `include` on its last line,
+  and `mixinsOf` of the module and of every class (n = 500, 2,000, 8,000).
+
+The reference is not changed. Its 4x steps in the first run are: `classes` 12.74 and 17.48, `includedDo` 5.05 and
+15.81, `nested` 15.64 and 17.37 (the second run, where it ran again: `classes` 13.02 and 17.44, `nested` 15.57 and 17.15).
+On `classes` and `nested` every step is 12.7 to 17.5, close to the square of 4 (16); `includedDo` grows more slowly at
+its first step (5.05). The port's time is below. Two runs under the heavy lock
+were taken: all four shapes, and then `classes` and `nested` again after the port's lookup of a declaration by
+id was built once per context. The reference figures are from the first run for every shape.
+
+| Shape | n | Calls | Reference, ms | Port, ms | Steps, reference | Steps, port |
+|---|---|---|---|---|---|---|
+| (i) classes | 500 / 2,000 / 8,000 | 500 / 2,000 / 8,000 | 22.4 / 285.6 / 4,991.3 | 0.61 / 2.55 / 10.73 | 12.7, 17.5 | 4.2, 4.2 |
+| (ii) chain (steps of 2x) | 50 / 100 / 200 | 2,000 each | 1.4 / 1.6 / 5.4 | 1.47 / 2.73 / 5.06 | 1.2, 3.3 | 1.9, 1.9 |
+| (iii) `included do`, no `end` | 500 / 2,000 / 8,000 | 1 | 3.8 / 19.2 / 303.0 | 0.02 / 0.08 / 0.29 | 5.1, 15.8 | 3.8, 3.8 |
+| (iv) module of nested classes | 500 / 2,000 / 8,000 | 501 / 2,001 / 8,001 | 27.9 / 435.6 / 7,567.3 | 0.77 / 2.97 / 12.55 | 15.6, 17.4 | 3.9, 4.2 |
+
+The steps are time ratios for a 4x step (for (ii), a 2x step): a step is in proportion under 6 for 4x and under
+2.45 for 2x. All answers were equal to the reference's at every size the reference ran, and every growth test
+passes: each step of the port is under ten for (i), (iii) and (iv), and under five for (ii).
+
+**The first reading of (i) and (iv).** In the first run the port's steps on (i) and (iv) from 2,000 to 8,000 were
+13.1 and 12.4, so the port grew with the square there too. The cause was the debug step's lookup of the
+declaration of each `mixinsOf` call: it scanned every node of the context, once per call, and (i) and (iv) ask
+one call per node. The lookup is now built once per context, and nothing else in the port changed; the steps
+are then 4.2 and 4.2 on (i), and 3.9 and 4.2 on (iv).
+
+**What the port keeps.** Per file, its lines and its sorted class and module spans, each read once; per
+declaration, the nested spans found by a binary search, and the `included do` openers whose search found no
+`end` by their indentation; the mixin lists are built as groups and joined once, in reverse order of lines. The
+growth of (iii), with one call, is the search of each opener for its `end`, which is now done once per indentation.
+
+**Undo checks.** Each growth test fails for its own reason when the change it measures is undone. With the old
+filter over every node of the file for each declaration put back, (i) and (iv) fail on their ratio from 2,000
+to 8,000 (17.1 and 16.4). With the search for every `included do` opener put back, (iii) fails (13.9 from 2,000
+to 8,000).
