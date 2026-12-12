@@ -1486,6 +1486,12 @@ program
 
       // Index stats
       console.log(chalk.bold('Index Statistics:'));
+      const indexBuildLabel = cg.getLastIndexedAt() == null
+        ? 'not indexed yet'
+        : buildInfo.version
+          ? `CodeGraph v${buildInfo.version.replace(/^v/, '')} (extraction ${buildInfo.extractionVersion ?? 'unknown'})`
+          : 'unknown (version not recorded)';
+      console.log(`  Last full index: ${indexBuildLabel}`);
       console.log(`  Files:     ${formatNumber(stats.fileCount)}`);
       console.log(`  Nodes:     ${formatNumber(stats.nodeCount)}`);
       console.log(`  Edges:     ${formatNumber(stats.edgeCount)}`);
