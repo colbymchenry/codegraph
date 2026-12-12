@@ -429,3 +429,35 @@ fn braced_counts_inside_repeats() {
     assert_eq!(re.tier(), Tier::Translated);
     assert!(JsRegex::with_tier(r"-((\s{2,3})+.){2}", "", Tier::Fallback).unwrap().inexact().is_some());
 }
+
+/// Searches over one text cost about linearly as the text grows: the text is read as ASCII once, not on every
+/// search (a search per match of a text of N matches was N times the text's length before). Each size is timed
+/// as the least of three runs over the same searches; the count of matches is checked against a byte count.
+#[test]
+fn searches_over_one_text_grow_linearly() {
+    let re = JsRegex::new("[{}]", "g").unwrap();
+    let mut times: Vec<f64> = Vec::new();
+    for lines in [500usize, 2000, 8000, 32000] {
+        let source = "fn f() { x { y } }\n".repeat(lines);
+        let want = source.bytes().filter(|&b| b == b'{' || b == b'}').count();
+        let t = JsText::from_str(&source);
+        let mut best = f64::MAX;
+        for _ in 0..3 {
+            let t0 = std::time::Instant::now();
+            let mut found = 0usize;
+            let mut from = 0usize;
+            while let Some(m) = re.find_at(&t, from, false) {
+                found += 1;
+                from = m.get(0).unwrap().1;
+            }
+            best = best.min(t0.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(found, want, "matches of a text of {lines} lines");
+        }
+        println!("JSRE-GROWTH lines={lines} matches={want} ms={best:.3}");
+        times.push(best);
+    }
+    for k in 1..times.len() {
+        let prev = times[k - 1].max(1.0);
+        assert!(times[k] < 8.0 * prev, "each step under 8 times the last (ms per size: {times:?})");
+    }
+}

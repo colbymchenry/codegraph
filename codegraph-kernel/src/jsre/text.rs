@@ -88,6 +88,9 @@ pub struct JsText<'a> {
     cp_view: OnceCell<Option<View>>,
     has_line_breaks: OnceCell<bool>,
     widened: OnceCell<Vec<u16>>,
+    /// The ASCII text as a Rust string, built on first use: the regex layer asks for it on every
+    /// search, and checking the whole text's UTF-8 on each call made a scan of many matches quadratic.
+    ascii_str: OnceCell<Option<String>>,
 }
 
 impl<'a> JsText<'a> {
@@ -122,7 +125,7 @@ impl<'a> JsText<'a> {
     }
 
     fn new(src: JsStr<'a>, owned: Option<JsString>, as_str: Option<&'a str>) -> JsText<'a> {
-        JsText { src, owned, as_str, unit_view: OnceCell::new(), cp_view: OnceCell::new(), has_line_breaks: OnceCell::new(), widened: OnceCell::new() }
+        JsText { src, owned, as_str, unit_view: OnceCell::new(), cp_view: OnceCell::new(), has_line_breaks: OnceCell::new(), widened: OnceCell::new(), ascii_str: OnceCell::new() }
     }
 
     /// The text's units.
@@ -147,8 +150,8 @@ impl<'a> JsText<'a> {
     /// All ASCII: the text is its own view, byte for unit.
     pub fn ascii(&self) -> Option<&str> {
         match self.js() {
-            // ASCII is UTF-8.
-            JsStr::Ascii(b) => std::str::from_utf8(b).ok(),
+            // ASCII is UTF-8; checked once per text, not per search.
+            JsStr::Ascii(b) => self.ascii_str.get_or_init(|| std::str::from_utf8(b).ok().map(str::to_owned)).as_deref(),
             JsStr::Units(_) => None,
         }
     }
