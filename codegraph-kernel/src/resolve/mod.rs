@@ -95,6 +95,7 @@ pub mod pascal_with;
 // JSON form's functions; Python's sync scopes.
 pub mod import_rest;
 pub mod import_rest_python;
+pub mod bare_calls;
 
 use context::Context;
 use outcome::{Outcome, Ref};
@@ -453,6 +454,9 @@ pub fn debug_step_on(name: &str, data: &[u8], arg: &str) -> Result<String, Strin
         return r;
     }
     if let Some(r) = go_scopes::debug_step(name, data, arg) {
+        return r;
+    }
+    if let Some(r) = bare_calls::debug_step(name, data, arg) {
         return r;
     }
     if name == "indexBytes" {
