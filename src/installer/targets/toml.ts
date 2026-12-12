@@ -1,9 +1,6 @@
 /**
- * Tiny TOML helpers — just enough to inject / replace / remove a
- * single dotted-key table block (`[mcp_servers.codegraph]`) inside an
- * existing `~/.codex/config.toml`. We deliberately do NOT try to be a
- * general TOML parser/serializer; that would mean pulling in a
- * dependency (~50KB) for ~6 lines of output.
+ * TOML helpers for editing a dotted-key server table (Codex and Grok) or
+ * named entries in a server array (Vibe), without reserializing the file.
  *
  * Strategy: treat the file as text. A small structural scan finds each
  * statement — table header, array-of-tables header, key/value — with its
@@ -13,7 +10,7 @@
  * until the next header or EOF) is spliced in or out. Everything outside
  * that block is preserved verbatim, byte-for-byte.
  *
- * Limitations (acceptable for our narrow use):
+ * Dotted-table editor limitations (acceptable for its narrow use):
  *   - Only writes a top-level table header. Array-of-tables and sibling
  *     subtables are preserved as opaque blocks (we always write the full
  *     dotted key `[mcp_servers.codegraph]`).
@@ -542,6 +539,8 @@ function scanTomlLine(line: string, state: TomlLexState): void {
       const end = findMultilineStringEnd(line, i, state.multilineString);
       if (end === -1) return;
       i = end + state.multilineString.length;
+      // TOML permits one or two quote characters after a multiline string's closing delimiter.
+      while (i < line.length && i < end + 5 && line[i] === state.multilineString[0]) i++;
       state.multilineString = null;
       continue;
     }
@@ -599,4 +598,401 @@ function skipSingleLineString(line: string, start: number, quote: '"' | "'"): nu
     if (line[i] === quote) return i + 1;
   }
   return line.length;
+}
+
+// ---------------------------------------------------------------------------
+// Strict scan for named arrays of tables
+// ---------------------------------------------------------------------------
+
+type TomlRange = [number, number];
+
+export type TomlValue =
+  | { kind: 'string'; value: string; range: TomlRange }
+  | { kind: 'boolean'; value: boolean; range: TomlRange }
+  | { kind: 'array'; elements: TomlValue[]; commas: number[]; range: TomlRange }
+  | { kind: 'inline-table'; fields: ReadonlyMap<string, TomlValue>; range: TomlRange }
+  | { kind: 'scalar'; range: TomlRange };
+
+export interface TomlArrayTable {
+  fields: ReadonlyMap<string, TomlValue>;
+  ranges: TomlRange[];
+}
+
+export type TomlRootArray =
+  | { kind: 'absent' }
+  | { kind: 'table' }
+  | { kind: 'value'; value: TomlValue }
+  | { kind: 'tables'; tables: TomlArrayTable[] };
+
+interface ScannedTable {
+  kind: 'table';
+  declaration: 'explicit' | 'implicit' | 'dotted';
+  entries: Map<string, ScannedEntry>;
+  ranges?: TomlRange[];
+}
+
+type ScannedEntry =
+  | ScannedTable
+  | { kind: 'tables'; tables: ScannedTable[] }
+  | { kind: 'value'; value: TomlValue };
+
+function scannedTable(declaration: ScannedTable['declaration'], ranges?: TomlRange[]): ScannedTable {
+  return { kind: 'table', declaration, entries: new Map(), ranges };
+}
+
+function directFields(table: ScannedTable): ReadonlyMap<string, TomlValue> {
+  const fields = new Map<string, TomlValue>();
+  for (const [key, entry] of table.entries) {
+    if (entry.kind === 'value') fields.set(key, entry.value);
+  }
+  return fields;
+}
+
+function defineTomlValue(table: ScannedTable, path: string[], value: TomlValue): void {
+  let parent = table;
+  for (const key of path.slice(0, -1)) {
+    let child = parent.entries.get(key);
+    if (!child) {
+      child = scannedTable('dotted', parent.ranges);
+      parent.entries.set(key, child);
+    }
+    if (child.kind !== 'table' || child.declaration === 'explicit') {
+      throw new Error(`TOML key "${path.join('.')}" redefines a table or value`);
+    }
+    child.declaration = 'dotted';
+    parent = child;
+  }
+  const last = path[path.length - 1]!;
+  if (parent.entries.has(last)) throw new Error(`TOML key "${path.join('.')}" is defined more than once`);
+  parent.entries.set(last, { kind: 'value', value });
+}
+
+function defineTomlTable(root: ScannedTable, path: string[], array: boolean, arrayKey: string): ScannedTable {
+  let parent = root;
+  for (let i = 0; i < path.length; i++) {
+    const key = path[i]!;
+    const last = i === path.length - 1;
+    let child = parent.entries.get(key);
+    if (last && array) {
+      if (!child) {
+        child = { kind: 'tables', tables: [] };
+        parent.entries.set(key, child);
+      }
+      if (child.kind !== 'tables') throw new Error(`TOML table "${path.join('.')}" redefines a value`);
+      const ranges = path.length === 1 && key === arrayKey ? [] : parent.ranges;
+      const table = scannedTable('explicit', ranges);
+      child.tables.push(table);
+      return table;
+    }
+    if (!child) {
+      child = scannedTable(last ? 'explicit' : 'implicit', parent.ranges);
+      parent.entries.set(key, child);
+    } else if (child.kind === 'tables' && !last) {
+      child = child.tables[child.tables.length - 1]!;
+    } else if (child.kind !== 'table') {
+      throw new Error(`TOML table "${path.join('.')}" redefines a value`);
+    } else if (last) {
+      if (child.declaration !== 'implicit') throw new Error(`TOML table "${path.join('.')}" is defined more than once`);
+      child.declaration = 'explicit';
+    }
+    parent = child;
+  }
+  return parent;
+}
+
+class TomlReader {
+  constructor(private readonly content: string, public position: number, private readonly end: number) {}
+
+  private fail(reason: string): never {
+    const line = this.content.slice(0, this.position).split('\n').length;
+    throw new Error(`Invalid TOML at line ${line}: ${reason}`);
+  }
+
+  private peek(): string {
+    return this.position < this.end ? this.content[this.position]! : '';
+  }
+
+  private take(char: string): void {
+    if (this.peek() !== char) this.fail(`expected "${char}"`);
+    this.position++;
+  }
+
+  skipSpaces(): void {
+    while (this.peek() === ' ' || this.peek() === '\t') this.position++;
+  }
+
+  private skipComment(): void {
+    this.take('#');
+    while (this.peek() && this.peek() !== '\n' && this.peek() !== '\r') {
+      const code = this.peek().charCodeAt(0);
+      if ((code < 0x20 && code !== 9) || code === 0x7f) this.fail('invalid control character in comment');
+      this.position++;
+    }
+  }
+
+  skipTrivia(): void {
+    while (this.position < this.end) {
+      this.skipSpaces();
+      if (this.peek() === '#') this.skipComment();
+      if (this.peek() === '\r') {
+        this.position++;
+        if (this.peek() !== '\n') this.fail('expected a line feed after carriage return');
+      }
+      if (this.peek() === '\n') {
+        this.position++;
+        continue;
+      }
+      break;
+    }
+  }
+
+  finishStatement(): void {
+    this.skipSpaces();
+    if (this.peek() === '#') this.skipComment();
+    if (this.peek() === '\r') {
+      this.position++;
+      if (this.peek() !== '\n') this.fail('expected a line feed after carriage return');
+    }
+    if (this.peek() === '\n') this.position++;
+    if (this.position !== this.end) this.fail('unexpected text after statement');
+  }
+
+  key(): string[] {
+    const path: string[] = [];
+    for (;;) {
+      this.skipSpaces();
+      const ch = this.peek();
+      if (ch === '"' || ch === "'") {
+        path.push(this.string(false).value);
+      } else {
+        const start = this.position;
+        while (/[A-Za-z0-9_-]/.test(this.peek()) && this.peek()) this.position++;
+        if (this.position === start) this.fail('expected a key');
+        path.push(this.content.slice(start, this.position));
+      }
+      this.skipSpaces();
+      if (this.peek() !== '.') return path;
+      this.position++;
+    }
+  }
+
+  header(array: boolean): { path: string[]; range: TomlRange } {
+    this.skipSpaces();
+    const start = this.position;
+    this.take('[');
+    if (array) this.take('[');
+    const path = this.key();
+    this.skipSpaces();
+    this.take(']');
+    if (array) this.take(']');
+    const end = this.position;
+    this.finishStatement();
+    return { path, range: [start, end] };
+  }
+
+  keyValue(): { path: string[]; value: TomlValue; range: TomlRange } {
+    this.skipSpaces();
+    const start = this.position;
+    const path = this.key();
+    this.take('=');
+    this.skipSpaces();
+    const value = this.value();
+    const end = this.position;
+    this.finishStatement();
+    return { path, value, range: [start, end] };
+  }
+
+  private string(multilineAllowed: boolean): Extract<TomlValue, { kind: 'string' }> {
+    const start = this.position;
+    const quote = this.peek();
+    const multiline = multilineAllowed && this.content.slice(start, start + 3) === quote.repeat(3);
+    this.position += multiline ? 3 : 1;
+    if (multiline && this.peek() === '\r' && this.content[this.position + 1] === '\n') this.position += 2;
+    else if (multiline && this.peek() === '\n') this.position++;
+    let value = '';
+
+    while (this.position < this.end) {
+      const ch = this.peek();
+      if (ch === quote) {
+        if (!multiline) {
+          this.position++;
+          return { kind: 'string', value, range: [start, this.position] };
+        }
+        let count = 0;
+        while (this.content[this.position + count] === quote && this.position + count < this.end) count++;
+        if (count >= 3) {
+          if (count > 5) this.fail('too many quotes at the end of a multiline string');
+          value += quote.repeat(count - 3);
+          this.position += count;
+          return { kind: 'string', value, range: [start, this.position] };
+        }
+        value += quote.repeat(count);
+        this.position += count;
+        continue;
+      }
+      if (quote === '"' && ch === '\\') {
+        let next = this.position + 1;
+        while (this.content[next] === ' ' || this.content[next] === '\t') next++;
+        if (multiline && (this.content[next] === '\n' || (
+          this.content[next] === '\r' && this.content[next + 1] === '\n'
+        ))) {
+          this.position = next;
+          while (this.position < this.end && /[ \t\r\n]/.test(this.peek())) {
+            if (this.peek() === '\r' && this.content[this.position + 1] !== '\n') this.fail('invalid line ending');
+            this.position++;
+          }
+          continue;
+        }
+        this.position++;
+        const escape = this.peek();
+        if ('btnfr"\\'.includes(escape) && escape) {
+          value += SIMPLE_ESCAPES[escape]!;
+          this.position++;
+          continue;
+        }
+        const width = escape === 'u' ? 4 : escape === 'U' ? 8 : 0;
+        const hex = this.content.slice(this.position + 1, this.position + 1 + width);
+        if (!width || hex.length !== width || !/^[0-9A-Fa-f]+$/.test(hex)) this.fail('invalid string escape');
+        const code = parseInt(hex, 16);
+        if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) this.fail('invalid Unicode escape');
+        value += String.fromCodePoint(code);
+        this.position += 1 + width;
+        continue;
+      }
+      const code = ch.charCodeAt(0);
+      if (ch === '\n' || ch === '\r') {
+        if (!multiline) this.fail('newline in a single-line string');
+        if (ch === '\r' && this.content[this.position + 1] !== '\n') this.fail('invalid line ending');
+      } else if ((code < 0x20 && code !== 9) || code === 0x7f) {
+        this.fail('invalid control character in string');
+      }
+      value += ch;
+      this.position++;
+    }
+    return this.fail('unterminated string');
+  }
+
+  private array(): Extract<TomlValue, { kind: 'array' }> {
+    const start = this.position;
+    this.take('[');
+    const elements: TomlValue[] = [];
+    const commas: number[] = [];
+    this.skipTrivia();
+    while (this.peek() !== ']') {
+      if (!this.peek()) this.fail('unterminated array');
+      elements.push(this.value());
+      this.skipTrivia();
+      if (this.peek() === ']') break;
+      commas.push(this.position);
+      this.take(',');
+      this.skipTrivia();
+    }
+    this.take(']');
+    return { kind: 'array', elements, commas, range: [start, this.position] };
+  }
+
+  private inlineTable(): Extract<TomlValue, { kind: 'inline-table' }> {
+    const start = this.position;
+    this.take('{');
+    const table = scannedTable('explicit');
+    this.skipSpaces();
+    while (this.peek() !== '}') {
+      if (!this.peek()) this.fail('unterminated inline table');
+      const path = this.key();
+      this.take('=');
+      this.skipSpaces();
+      defineTomlValue(table, path, this.value());
+      this.skipSpaces();
+      if (this.peek() === '}') break;
+      this.take(',');
+      this.skipSpaces();
+      if (this.peek() === '}') this.fail('trailing comma in an inline table');
+    }
+    this.take('}');
+    return { kind: 'inline-table', fields: directFields(table), range: [start, this.position] };
+  }
+
+  private value(): TomlValue {
+    const ch = this.peek();
+    if (ch === '"' || ch === "'") return this.string(true);
+    if (ch === '[') return this.array();
+    if (ch === '{') return this.inlineTable();
+
+    const start = this.position;
+    while (this.peek() && !/[ \t\r\n,\]}#]/.test(this.peek())) this.position++;
+    let text = this.content.slice(start, this.position);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(text) && this.peek() === ' ' &&
+        /^\d{2}:\d{2}:\d{2}/.test(this.content.slice(this.position + 1, this.end))) {
+      this.position++;
+      while (this.peek() && !/[ \t\r\n,\]}#]/.test(this.peek())) this.position++;
+      text = this.content.slice(start, this.position);
+    }
+    const range: TomlRange = [start, this.position];
+    if (text === 'true' || text === 'false') return { kind: 'boolean', value: text === 'true', range };
+    if (!validTomlScalar(text)) this.fail('invalid value');
+    return { kind: 'scalar', range };
+  }
+}
+
+function validTomlScalar(text: string): boolean {
+  const decimal = /^[+-]?(?:0|[1-9](?:_?[0-9])*)(?:\.[0-9](?:_?[0-9])*)?(?:[eE][+-]?[0-9](?:_?[0-9])*)?$/;
+  if (decimal.test(text) || /^[+-]?(?:inf|nan)$/.test(text) ||
+      /^0x[0-9A-Fa-f](?:_?[0-9A-Fa-f])*$/.test(text) ||
+      /^0o[0-7](?:_?[0-7])*$/.test(text) || /^0b[01](?:_?[01])*$/.test(text)) return true;
+
+  const dateTime = /^(\d{4})-(\d{2})-(\d{2})(?:[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|([+-])(\d{2}):(\d{2}))?)?$/.exec(text);
+  const time = /^(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?$/.exec(text);
+  const validTime = (hour: string, minute: string, second: string) =>
+    Number(hour) <= 23 && Number(minute) <= 59 && Number(second) <= 60;
+  if (time) return validTime(time[1]!, time[2]!, time[3]!);
+  if (!dateTime) return false;
+  const year = Number(dateTime[1]);
+  const month = Number(dateTime[2]);
+  const day = Number(dateTime[3]);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  if (month < 1 || month > 12 || day < 1 || day > days[month - 1]!) return false;
+  if (dateTime[4] && !validTime(dateTime[4], dateTime[5]!, dateTime[6]!)) return false;
+  return !dateTime[7] || (Number(dateTime[8]) <= 23 && Number(dateTime[9]) <= 59);
+}
+
+/**
+ * Read a root array of tables, including the source ranges owned by each
+ * element. Unlike the dotted-table editor, refuse malformed TOML before
+ * configuration is changed.
+ */
+export function scanTomlTableArray(content: string, key: string): TomlRootArray {
+  const statements = scanTomlStatements(content);
+  const root = scannedTable('explicit');
+  let current = root;
+  let cursor = 0;
+
+  for (const statement of statements) {
+    const trivia = new TomlReader(content, cursor, statement.start);
+    trivia.skipTrivia();
+    if (trivia.position !== statement.start) throw new Error(`Invalid TOML before line ${statement.line}`);
+    const reader = new TomlReader(content, statement.start, statement.end);
+    if (statement.kind === 'key') {
+      const entry = reader.keyValue();
+      defineTomlValue(current, entry.path, entry.value);
+      current.ranges?.push(entry.range);
+    } else {
+      const header = reader.header(statement.kind === 'array-table');
+      current = defineTomlTable(root, header.path, statement.kind === 'array-table', key);
+      current.ranges?.push(header.range);
+    }
+    cursor = statement.end;
+  }
+  const tail = new TomlReader(content, cursor, content.length);
+  tail.skipTrivia();
+  if (tail.position !== content.length) throw new Error('Invalid TOML after the last statement');
+
+  const result = root.entries.get(key);
+  if (!result) return { kind: 'absent' };
+  if (result.kind === 'value') return result;
+  if (result.kind === 'table') return { kind: 'table' };
+  return {
+    kind: 'tables',
+    tables: result.tables.map((table) => ({ fields: directFields(table), ranges: table.ranges! })),
+  };
 }

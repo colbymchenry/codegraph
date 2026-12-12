@@ -29,8 +29,9 @@ Each agent's `--target` id is in parentheses, followed by where the installer wr
 - **Kimi Code** (`kimi`) — `$KIMI_CODE_HOME/mcp.json` (default `~/.kimi-code`), or `.kimi-code/mcp.json`, which Kimi Code uses only in a trusted folder
 - **Qoder CLI** (`qoder`) — `$QODER_CONFIG_DIR/settings.json` (default `~/.qoder`), or `.qoder/settings.local.json`, which Qoder loads only in a trusted folder
 - **Pi** (`pi`) — `mcp.json` in Pi's agent directory (`$PI_CODING_AGENT_DIR`, default `~/.pi/agent`), or `.pi/mcp.json`, which Pi reads once you trust the project; `exposure: "direct"` keeps `codegraph_explore` on the model's tool list
+- **Mistral Vibe** (`vibe`) — the CLI and VS Code extension share `$VIBE_HOME/config.toml` (default `~/.vibe/config.toml`), or `.vibe/config.toml` in a trusted project; Vibe lists the tool as `codegraph_codegraph_explore`
 
-Claude Code, Codex CLI, Gemini CLI, opencode, Factory Droid, Qwen Code, DeepSeek Harness, Grok Build, Kimi Code and Pi also get the CodeGraph section in an instructions file. A global install writes it in the agent's own folder, such as `~/.claude/CLAUDE.md` or `~/.gemini/GEMINI.md`. A project install writes it at the project root, except Claude Code's, which goes in `.claude/CLAUDE.md`, and Grok Build's, in `.grok/rules/codegraph.md`.
+Claude Code, Codex CLI, Gemini CLI, opencode, Factory Droid, Qwen Code, DeepSeek Harness, Grok Build, Kimi Code, Pi and Mistral Vibe also get the CodeGraph section in an instructions file. A global install writes it in the agent's own folder, such as `~/.claude/CLAUDE.md` or `~/.gemini/GEMINI.md`. A project install writes it at the project root, except Claude Code's, which goes in `.claude/CLAUDE.md`, and Grok Build's, in `.grok/rules/codegraph.md`.
 
 Run `npx @colbymchenry/codegraph` and pick your agent(s); see [Installation](/codegraph/getting-started/installation/) for the non-interactive flags.
 
