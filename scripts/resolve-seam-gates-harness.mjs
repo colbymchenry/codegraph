@@ -40,7 +40,8 @@ for (let i = 0; i < args.length; i++) {
   else if (args[i] === '--check') check = true;
   else rest.push(args[i]);
 }
-if (mode === 'projects' || check) process.env.CODEGRAPH_KERNEL_RESOLVE = 'check';
+// The route is opt-in: `override` without --check indexes with the route on (=1), not in check mode.
+process.env.CODEGRAPH_KERNEL_RESOLVE = mode === 'projects' || check ? 'check' : '1';
 process.env.CODEGRAPH_NO_DAEMON = '1';
 process.env.CODEGRAPH_TELEMETRY = '0';
 process.env.DO_NOT_TRACK = '1';

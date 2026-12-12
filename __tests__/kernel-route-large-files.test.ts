@@ -92,15 +92,11 @@ function writeProject(shape: Shape): { dir: string; units: number } {
   return { dir, units };
 }
 
-/** Indexes the project with the route `mode` (`on`: the kernel's default; `off`: the TypeScript path). */
+/** Indexes the project with the route `mode` (`on`: the route on, `CODEGRAPH_KERNEL_RESOLVE=1`; `off`: the TypeScript path). The route is opt-in, so `on` is set, not left unset. */
 async function indexed(shape: Shape, mode: 'on' | 'off'): Promise<Run> {
   const saved = { resolve: process.env.CODEGRAPH_KERNEL_RESOLVE, kernel: process.env.CODEGRAPH_KERNEL };
-  if (mode === 'off') {
-    process.env.CODEGRAPH_KERNEL_RESOLVE = '0';
-  } else {
-    delete process.env.CODEGRAPH_KERNEL_RESOLVE;
-    delete process.env.CODEGRAPH_KERNEL;
-  }
+  process.env.CODEGRAPH_KERNEL_RESOLVE = mode === 'off' ? '0' : '1';
+  if (mode === 'on') delete process.env.CODEGRAPH_KERNEL;
   const { dir, units } = writeProject(shape);
   try {
     const started = performance.now();

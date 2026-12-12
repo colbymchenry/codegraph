@@ -22,7 +22,7 @@
  * - the branches every routed function answered through;
  * - growth: three sizes of the shapes where the reference reads more than the text.
  */
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, beforeEach } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -53,6 +53,17 @@ type CodeGraph = import('../src').CodeGraph;
 const kernel = getKernel();
 const ready = !!kernel?.debugResolvePascalGate && (kernel.contractInfo?.().resolve ?? []).includes('matchPascalHelperCall');
 const run = ready ? describe : describe.skip;
+
+// The route is opt-in (unset is the reference). These tests mean the route on, so each one sets it
+// (and puts the file's own value back after), unless it sets the switch itself.
+const routeSwitchBeforeFile = process.env.CODEGRAPH_KERNEL_RESOLVE;
+beforeEach(() => {
+  process.env.CODEGRAPH_KERNEL_RESOLVE = '1';
+});
+afterEach(() => {
+  if (routeSwitchBeforeFile === undefined) delete process.env.CODEGRAPH_KERNEL_RESOLVE;
+  else process.env.CODEGRAPH_KERNEL_RESOLVE = routeSwitchBeforeFile;
+});
 
 type Files = Record<string, string>;
 const FUNCTIONS = ['isPascalParenlessRef', 'matchPascalParenlessRef', 'isPascalSystemCall', 'matchPascalSystemCall', 'isPascalInheritedCall',

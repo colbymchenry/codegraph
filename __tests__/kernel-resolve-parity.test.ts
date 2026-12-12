@@ -16,7 +16,7 @@
  *
  * Skipped when no kernel is built (CODEGRAPH_KERNEL_EXPECT=1 makes that a failure elsewhere).
  */
-import { describe, it, expect, afterEach, beforeAll } from 'vitest';
+import { describe, it, expect, afterEach, beforeAll, beforeEach } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -155,6 +155,12 @@ function themeContext(file: Node | null, asked: { byName: number }): ResolutionC
   } as unknown as ResolutionContext;
 }
 
+// The route is opt-in (unset is the reference). The tests here mean the route on, so each one sets it;
+// a test that asks for the unset or another value sets that itself. restoreEnv (below) puts it back.
+beforeEach(() => {
+  process.env.CODEGRAPH_KERNEL_RESOLVE = '1';
+});
+
 describe.skipIf(!kernelBuilt)('resolution in the native kernel', () => {
   beforeAll(() => {
     resetKernelForTests();
@@ -217,7 +223,7 @@ describe.skipIf(!kernelBuilt)('resolution in the native kernel', () => {
       expect(counts.differences + counts.gateViolations + counts.failed).toBe(0);
       expect(counts.answered + counts.gated + counts.deferred).toBe(1);
       // And with the route on alone: the kernel's own answer, its `original` the caller's object.
-      delete process.env.CODEGRAPH_KERNEL_RESOLVE;
+      process.env.CODEGRAPH_KERNEL_RESOLVE = '1';
       const on = ROUTED[c.fn]!(ref, dataContext(c.context));
       expect(outcomeJson(on)).toEqual(c.expected);
       if (on && typeof on === 'object') expect((on as { original: unknown }).original).toBe(ref);
@@ -493,16 +499,20 @@ describe.skipIf(!kernelBuilt)('resolution in the native kernel', () => {
     const price = n('file:snippets/price.liquid', 'file', 'price.liquid', 'snippets/price.liquid', 'snippets/price.liquid', 'liquid');
     const call = (): unknown => matchShopifyThemeFile(liquidRef('snippets/price.liquid', 'sections/main.liquid'), themeContext(price, { byName: 0 }));
 
-    it('answers from the kernel by default, from the reference with CODEGRAPH_KERNEL_RESOLVE=0 or CODEGRAPH_KERNEL=0', () => {
+    it('answers from the reference by default (the route is opt-in), from the kernel with CODEGRAPH_KERNEL_RESOLVE=1, and from the reference with 0 or CODEGRAPH_KERNEL=0', () => {
+      delete process.env.CODEGRAPH_KERNEL_RESOLVE;
       call();
-      expect(kernelRouteCounts().matchShopifyThemeFile).toMatchObject({ calls: 1, answered: 1, reference: 0 });
-      process.env.CODEGRAPH_KERNEL_RESOLVE = '0';
+      expect(kernelRouteCounts().matchShopifyThemeFile).toMatchObject({ calls: 1, answered: 0, reference: 1 });
+      process.env.CODEGRAPH_KERNEL_RESOLVE = '1';
       call();
       expect(kernelRouteCounts().matchShopifyThemeFile).toMatchObject({ calls: 2, answered: 1, reference: 1 });
-      delete process.env.CODEGRAPH_KERNEL_RESOLVE;
-      process.env.CODEGRAPH_KERNEL = '0';
+      process.env.CODEGRAPH_KERNEL_RESOLVE = '0';
       call();
       expect(kernelRouteCounts().matchShopifyThemeFile).toMatchObject({ calls: 3, answered: 1, reference: 2 });
+      process.env.CODEGRAPH_KERNEL_RESOLVE = '1';
+      process.env.CODEGRAPH_KERNEL = '0';
+      call();
+      expect(kernelRouteCounts().matchShopifyThemeFile).toMatchObject({ calls: 4, answered: 1, reference: 3 });
     });
 
     it('a gate keeps back what the function refuses first, without a crossing', () => {
@@ -574,7 +584,7 @@ describe.skipIf(!kernelBuilt)('resolution in the native kernel', () => {
         process.env.CODEGRAPH_KERNEL_RESOLVE = '0';
         (await CodeGraph.init(root, { index: true })).close();
         const off = dump();
-        delete process.env.CODEGRAPH_KERNEL_RESOLVE;
+        process.env.CODEGRAPH_KERNEL_RESOLVE = '1';
         resetKernelRouteCounts();
         (await CodeGraph.init(root, { index: true })).close();
         const on = dump();
@@ -878,8 +888,7 @@ describe.skipIf(!kernelBuilt)('resolution in the native kernel', () => {
     const target = (v: unknown): string => (v && typeof v === 'object' ? (v as { targetNodeId: string }).targetNodeId : String(v));
 
     it.each(['on', 'check'])('two instances of the compiled route in one thread, two projects of the same paths, interleaved (%s)', async (mode) => {
-      if (mode === 'check') process.env.CODEGRAPH_KERNEL_RESOLVE = 'check';
-      else delete process.env.CODEGRAPH_KERNEL_RESOLVE;
+      process.env.CODEGRAPH_KERNEL_RESOLVE = mode === 'check' ? 'check' : '1';
       const M1 = loadRoute();
       const a = await projectIn(M1, A);
       const M2 = loadRoute();
@@ -1005,6 +1014,7 @@ describe.skipIf(!kernelBuilt)('resolution in the native kernel', () => {
     it('are read once for the duration of withRouteMode, and per call outside it', () => {
       const price = n('file:snippets/p.liquid', 'file', 'p.liquid', 'snippets/p.liquid', 'snippets/p.liquid', 'liquid');
       const call = (): unknown => matchShopifyThemeFile(liquidRef('snippets/p.liquid', 'sections/x.liquid'), themeContext(price, { byName: 0 }));
+      process.env.CODEGRAPH_KERNEL_RESOLVE = '1';
       withRouteMode(() => {
         call();
         process.env.CODEGRAPH_KERNEL_RESOLVE = '0';

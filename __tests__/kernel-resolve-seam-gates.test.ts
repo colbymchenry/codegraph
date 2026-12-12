@@ -22,7 +22,7 @@
  *   synced answers from the edited file;
  * - time: each reader linear on its worst shapes.
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -126,6 +126,17 @@ const pyNodes = () => [
   node('impl', 'function', 'go', 'go', 'lib.py', 'python', 7, 8),
 ];
 
+// The route is opt-in (unset is the reference). These tests mean the route on, so each one sets it
+// (and puts the file's own value back after), unless it sets the switch itself.
+const routeSwitchBeforeFile = process.env.CODEGRAPH_KERNEL_RESOLVE;
+beforeEach(() => {
+  process.env.CODEGRAPH_KERNEL_RESOLVE = '1';
+});
+afterEach(() => {
+  if (routeSwitchBeforeFile === undefined) delete process.env.CODEGRAPH_KERNEL_RESOLVE;
+  else process.env.CODEGRAPH_KERNEL_RESOLVE = routeSwitchBeforeFile;
+});
+
 describe.skipIf(!kernelBuilt)('the seam gates in the native kernel', () => {
   // The branches are counted only when asked (the proof and these tests ask).
   beforeAll(() => kernel?.resolveSeamBranchCounting?.(true));
@@ -136,7 +147,7 @@ describe.skipIf(!kernelBuilt)('the seam gates in the native kernel', () => {
 
     it('answers the very object, null, or the reference’s spread with another target, in every mode', () => {
       const g = gate();
-      for (const mode of [undefined, 'check', '0']) {
+      for (const mode of ['1', 'check', '0']) {
         withMode(mode, () => {
           const ctx = plainContext(pyNodes(), { 'lib.py': PY });
           const meta = { via: 'x' };
@@ -157,7 +168,7 @@ describe.skipIf(!kernelBuilt)('the seam gates in the native kernel', () => {
 
     it('a retarget keeps every other field of the object in place and order (edgeKind, byName, metadata, alsoTargets), in every mode', () => {
       const g = gate();
-      for (const mode of [undefined, 'check']) {
+      for (const mode of ['1', 'check']) {
         withMode(mode, () => {
           const ctx = plainContext(pyNodes(), { 'lib.py': PY });
           const ref = reference('go', 'calls', 'main.py', 1, 0, 'python');
@@ -182,13 +193,13 @@ describe.skipIf(!kernelBuilt)('the seam gates in the native kernel', () => {
       const stub: ResolvedRef = { original: ref, targetNodeId: 's1', confidence: 0.8, resolvedBy: 'import' };
       srcRoute.resetKernelRouteCounts();
       const notPython = { ...stub, original: { ...ref, language: 'go' } as UnresolvedRef };
-      expect(withMode(undefined, () => gate()(notPython, notPython.original, ctx))).toBe(notPython);
+      expect(withMode('1',() => gate()(notPython, notPython.original, ctx))).toBe(notPython);
       expect(srcRoute.kernelRouteCounts().preferPythonImplementation).toMatchObject({ calls: 1, gated: 1, answered: 0 });
       const liar = gate(true);
       expect(() => withMode('check', () => liar(stub, ref, ctx))).toThrow(srcRoute.KernelResolveDifference);
       expect(srcRoute.kernelRouteCounts().preferPythonImplementation).toMatchObject({ gateViolations: 1 });
       // The same lie with the route on answers `resolved` itself, as the gate says.
-      expect(withMode(undefined, () => liar(stub, ref, ctx))).toBe(stub);
+      expect(withMode('1',() => liar(stub, ref, ctx))).toBe(stub);
     });
 
     it('defers a result it cannot hold exactly, and answers by the reference then', () => {
@@ -196,7 +207,7 @@ describe.skipIf(!kernelBuilt)('the seam gates in the native kernel', () => {
       const ref = reference('go', 'calls', 'main.py', 1, 0, 'python');
       srcRoute.resetKernelRouteCounts();
       const odd: ResolvedRef = { original: ref, targetNodeId: 's1\ud800', confidence: 0.8, resolvedBy: 'import' };
-      expect(withMode(undefined, () => gate()(odd, ref, ctx))).toBe(odd);
+      expect(withMode('1',() => gate()(odd, ref, ctx))).toBe(odd);
       expect(srcRoute.kernelRouteCounts().preferPythonImplementation).toMatchObject({ deferred: 1 });
     });
 
@@ -318,7 +329,7 @@ describe.skipIf(!kernelBuilt)('the seam gates in the native kernel', () => {
       for (const [m, fn, ref, crosses] of TABLE) {
         resetCounts();
         const routed = referenceModule(m)[fn] as (r: ResolvedRef | null, ref: UnresolvedRef, ctx: ResolutionContext) => ResolvedRef | null;
-        withMode(undefined, () => routed({ original: ref, targetNodeId: 't', confidence: 0.7, resolvedBy: 'exact-match' }, ref, ctx));
+        withMode('1',() => routed({ original: ref, targetNodeId: 't', confidence: 0.7, resolvedBy: 'exact-match' }, ref, ctx));
         const c = counts()[fn] ?? {};
         if ((c.gated ?? 0) !== (crosses ? 0 : 1)) wrong.push(`${fn} ${ref.language} ${ref.referenceKind} ${ref.referenceName}: ${JSON.stringify(c)}`);
       }
@@ -326,7 +337,7 @@ describe.skipIf(!kernelBuilt)('the seam gates in the native kernel', () => {
       for (const [m, fn] of [['python-overloads', 'preferPythonImplementation'], ['swift-type-visibility', 'gateSwiftTypeTarget'], ['type-parameters', 'gateTypeParameter']]) {
         for (const ref of [r('T', 'type_of', 'scala'), r('go', 'calls', 'python'), r('Id', 'references', 'swift'), r('T::f', 'calls', 'cpp')]) {
           resetCounts();
-          expect(withMode(undefined, () => (referenceModule(m!)[fn!] as (r: null, ref: UnresolvedRef, ctx: ResolutionContext) => unknown)(null, ref, ctx))).toBeNull();
+          expect(withMode('1',() => (referenceModule(m!)[fn!] as (r: null, ref: UnresolvedRef, ctx: ResolutionContext) => unknown)(null, ref, ctx))).toBeNull();
           if ((counts()[fn!]?.gated ?? 0) !== 1) wrong.push(`${fn} null for ${ref.language} ${ref.referenceName}: ${JSON.stringify(counts()[fn!])}`);
         }
       }

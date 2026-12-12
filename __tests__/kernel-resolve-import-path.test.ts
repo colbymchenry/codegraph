@@ -52,6 +52,17 @@ const kernel = getKernel();
 const ready = !!kernel?.debugResolveImportPathOnData && !!kernel?.resolveRunStrings;
 const run = ready ? describe : describe.skip;
 
+// The route is opt-in (unset is the reference). These tests mean the route on, so each one sets it
+// (and puts the file's own value back after), unless it sets the switch itself.
+const routeSwitchBeforeFile = process.env.CODEGRAPH_KERNEL_RESOLVE;
+beforeEach(() => {
+  process.env.CODEGRAPH_KERNEL_RESOLVE = '1';
+});
+afterEach(() => {
+  if (routeSwitchBeforeFile === undefined) delete process.env.CODEGRAPH_KERNEL_RESOLVE;
+  else process.env.CODEGRAPH_KERNEL_RESOLVE = routeSwitchBeforeFile;
+});
+
 type Call = [string, string, string];
 type Data = Record<string, unknown>;
 
@@ -519,7 +530,7 @@ run('resolveImportPath in the native kernel', () => {
     });
 
     it('on: the kernel answers and the route performs its effects; off: the reference', () => {
-      delete process.env.CODEGRAPH_KERNEL_RESOLVE;
+      process.env.CODEGRAPH_KERNEL_RESOLVE = '1';
       const { ctx, noted } = bound(DATA);
       expect(CALLS.map(([a, b, c]) => resolveImportPath(a, b, c as never, ctx))).toEqual(['index.js', 'src/a.ts', 'src/a.ts', null, 'index.js']);
       expect(noted).toEqual(['package.json']);

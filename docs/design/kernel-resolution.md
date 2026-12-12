@@ -181,15 +181,28 @@ export const matchJsSuperCall = routed('matchJsSuperCall', writtenOnSuperGate, m
 ```
 
 `routedOnReference` wraps a function of the reference alone (`isCppConstructorRef(ref)`); the
-kernel runs it on an empty context. A call:
+kernel runs it on an empty context.
 
-1. **Off** (`CODEGRAPH_KERNEL_RESOLVE=0`, the kill switch `CODEGRAPH_KERNEL=0`, no binary, a
-   binary that does not list the name in `contractInfo().resolve`, or one whose
-   `resolveMembers` differ): the reference.
+**The route is opt-in.** Unset (or empty) it is off, and every call is the reference's. The
+reason is measured cost: each ported function is called once per reference from the TypeScript
+loop and crosses into the kernel every time, and on 2.4 MB files those crossings made resolving 2
+to 18% slower than the TypeScript path while the port gave nothing back until a whole language
+resolves in Rust. The rule is that the route is never slower than the release. So a function is
+switched on per language later, when that language resolves wholly in the kernel. The switches:
+
+- `CODEGRAPH_KERNEL_RESOLVE=1` (or `on`): the kernel answers, the reference is the fallback.
+- `CODEGRAPH_KERNEL_RESOLVE=check`: both engines answer, and the answers are compared (below).
+- `CODEGRAPH_KERNEL_RESOLVE` unset, empty or `0`, or `CODEGRAPH_KERNEL=0`: the reference. Any other
+  value is the reference too, with one warning per process.
+
+A call:
+
+1. **Off** (unset, `0`, the kill switch `CODEGRAPH_KERNEL=0`, no binary, a binary that does not
+   list the name in `contractInfo().resolve`, or one whose `resolveMembers` differ): the reference.
 2. **The gate** false: `notMine` (`undefined`, `null` or `false`, the reference's own first
    refusal) without a crossing. The gate is the cheap test of the function's first refusals (its
    language, its kind, the shape of its name), and must be exactly those: check mode proves it.
-3. **On** (unset): `resolveBegin` (once per reference object), then `resolveRun(session, view,
+3. **On** (`CODEGRAPH_KERNEL_RESOLVE=1`): `resolveBegin` (once per reference object), then `resolveRun(session, view,
    epoch, generation, presence, id, host)`. A *defer* (a value the kernel cannot hold, a callback
    that threw, a session the kernel no longer holds) is answered by the reference, which meets the
    same failure itself if it is one; a kernel failure (a panic, under `extract_file`'s guards:

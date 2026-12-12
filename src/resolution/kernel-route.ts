@@ -11,13 +11,18 @@
  * binary lists the name (`contractInfo().resolve`) and the switches allow it,
  * and from the reference otherwise:
  *
- * - `CODEGRAPH_KERNEL_RESOLVE=0` (or `CODEGRAPH_KERNEL=0`): the reference, always.
- * - unset: the kernel; a call the kernel cannot answer exactly (a value it
+ * - unset, empty or `0` (or `CODEGRAPH_KERNEL=0`): the reference, always. The
+ *   route is opt-in: a function called once per reference crosses into the
+ *   kernel on every call, so until a whole language resolves in the kernel the
+ *   crossings cost more than the port returns (the rule is never slower than
+ *   the release; docs/design/kernel-resolution.md).
+ * - `1` or `on`: the kernel; a call the kernel cannot answer exactly (a value it
  *   cannot hold, a callback that threw: a *defer*) or that fails (a panic)
  *   is answered by the reference.
  * - `check`: both, for every call; the answers are compared field by field,
  *   and the first difference throws `KernelResolveDifference` with the
  *   function's name and the reference. The reference's answer is returned.
+ * - any other value: the reference, with one warning per process.
  *
  * The gate is the cheap test that keeps a reference from crossing at all: it
  * must be exactly the reference function's own first refusals, so that a
@@ -56,11 +61,24 @@ import { logWarn } from '../errors';
 
 export type RouteMode = 'off' | 'on' | 'check';
 
-/** The route's mode as the environment says it now. */
+let warnedUnknownRouteSwitch = false;
+
+/**
+ * The route's mode as the environment says it now. Opt-in: unset or empty is
+ * off, as are `0` and `CODEGRAPH_KERNEL=0`; `1` or `on` is the kernel; `check`
+ * compares. Any other value is off, with one warning per process.
+ */
 export function resolveRouteMode(): RouteMode {
+  if (process.env.CODEGRAPH_KERNEL === '0') return 'off';
   const v = process.env.CODEGRAPH_KERNEL_RESOLVE;
-  if (v === '0' || process.env.CODEGRAPH_KERNEL === '0') return 'off';
-  return v === 'check' ? 'check' : 'on';
+  if (v === undefined || v === '' || v === '0') return 'off';
+  if (v === '1' || v === 'on') return 'on';
+  if (v === 'check') return 'check';
+  if (!warnedUnknownRouteSwitch) {
+    warnedUnknownRouteSwitch = true;
+    logWarn(`CODEGRAPH_KERNEL_RESOLVE=${v} is not a route switch (use 1, on, check or 0); the reference answers`);
+  }
+  return 'off';
 }
 
 /** The mode for the duration of a `withRouteMode` call (one resolveOne), or null: read per call. */

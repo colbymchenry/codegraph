@@ -25,7 +25,7 @@
  *   its vocabulary, every gap, CRLF and damaged texts), SHA-1 against Node's;
  * - time: three sizes of a file of many references, held to a ratio.
  */
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, beforeEach } from 'vitest';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -72,6 +72,17 @@ const require = createRequire(import.meta.url);
 const kernel = getKernel();
 const ready = !!kernel?.debugResolveRestOnData && (kernel.contractInfo?.().resolve ?? []).includes('importBindingTail');
 const run = ready ? describe : describe.skip;
+
+// The route is opt-in (unset is the reference). These tests mean the route on, so each one sets it
+// (and puts the file's own value back after), unless it sets the switch itself.
+const routeSwitchBeforeFile = process.env.CODEGRAPH_KERNEL_RESOLVE;
+beforeEach(() => {
+  process.env.CODEGRAPH_KERNEL_RESOLVE = '1';
+});
+afterEach(() => {
+  if (routeSwitchBeforeFile === undefined) delete process.env.CODEGRAPH_KERNEL_RESOLVE;
+  else process.env.CODEGRAPH_KERNEL_RESOLVE = routeSwitchBeforeFile;
+});
 
 type Files = Record<string, string>;
 
