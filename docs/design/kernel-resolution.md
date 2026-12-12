@@ -4282,3 +4282,169 @@ CRLF files, a result that is not known, a non-Go target), 360 generated projects
 (2,160 calls, seeded: `scripts/resolve-go-type-positions-lib.mjs`), the live route in check mode, and the
 growth of one file to 32,000 references. The reference is the compiled `name-matcher` module of the build,
 loaded whole: its closure spans most of the file, so it is not cut out by name.
+## Whether a call is written bare
+
+`src/resolution/name-matcher.ts` has three small functions that read one line of a file and say
+whether a reference is written with nothing before it: `isReceiverLessCall` (every language),
+`isGoBareName` (Go; it calls the first) and `isBarePhpCall` (PHP). They are ported in
+`resolve/bare_calls.rs` as leaves, as the Dart section describes its own: each takes the line it reads
+as an argument, nothing is routed, no file under `src/` changed, and nothing of the port holds a
+context or a memo.
+
+| Reference | Port | Answer |
+|---|---|---|
+| `isReceiverLessCall(ref, context)` (`CALL_OPENER`, `JS_PEELED_CALLEE_TAIL`, `RECEIVER_TAIL_CHAR`, `WHITESPACE`, `WORD_CHAR`, `BARE_CALL_KEYWORDS`, `JS_FAMILY`) | `receiver_less_call(is_calls, name, js_family, line, column)` | `bool`; `line` is `None` where the reference has no line |
+| `isBarePhpCall(ref, context)` | `bare_php_call(is_php, is_calls, name, line, column)` | `bool` |
+| `isGoBareName(ref, context)` (the name test, the conversion test, the blanking of literals, the search for the name) | `go_bare_name(is_go, is_calls, name, call_line, line, column)` | `bool` |
+
+A column is an `f64` (the reference adds to it, compares it and indexes with it as a number), and a
+text is a sequence of UTF-16 units. No function panics on any input.
+
+### How a caller reads the line
+
+The reference gets its line in two ways, and a caller must give the port the line the same way:
+
+- With a line cache (`getFileLines`), the line is the cache's line. The resolver's cache splits the
+  file on `\r?\n`.
+- Without one, `isReceiverLessCall` and `isBarePhpCall` read `readFile(f).split('\n')`, so a line
+  keeps a `\r` at its end. `isGoBareName` reads `readFile(f).split(/\r?\n/)` for its own answer,
+  after `isReceiverLessCall` has read the call line its way.
+
+So `isGoBareName` reads the line two ways, and the two differ only on a line that ends in `\r` before
+its `\n`. The port takes both lines as separate arguments (`call_line` and `line`); `None` is a line the
+file does not have.
+
+### JavaScript's behaviours the port keeps
+
+- **A column that is not a whole index reads no unit.** `line[1.5]` is `undefined`
+  (`unit_at`), and a pattern tested against `undefined` tests the word `undefined`: `RECEIVER_TAIL_CHAR`
+  is true for it and `WORD_CHAR` is true for it (`is_receiver_tail`, `is_word_char`).
+- **`startsWith` and `slice` with odd numbers.** A fraction is cut toward zero, a negative counts from
+  the end, NaN is 0, and `startsWith` clamps its position into the line (`to_integer`, `starts_with_at`,
+  `slice`, `slice_from`).
+- **A sticky pattern's `lastIndex`.** A value at or below zero starts at 0; a value past the line's end
+  fails the test (`sticky_start`).
+- **`Math.min` with NaN.** `Math.min(column, line.length)` is NaN when the column is NaN; Rust's `min`
+  would return the length, so the port has its own (`js_min`).
+
+### The patterns by hand
+
+Each is a hand-written matcher with its JavaScript source in a comment above it:
+
+| JavaScript | Port |
+|---|---|
+| `/\s*(?:\?\.\s*)?[(<]/y` | `call_opener` |
+| `/\s*[!)]\|\s+(?:as\|satisfies)(?![\w$])/y` | `peeled_callee_tail` |
+| `/[.\w$\])]/` (on `undefined`: true) | `is_receiver_tail` |
+| `/\s/`, `/\w/` | `is_ws` (`jstext::is_space`), `is_word_char` (`jstext::is_word`) |
+| `/^\w+$/` (PHP name) | the test in `bare_php_call` |
+| `/^[A-Za-z_]\w*$/` (Go name) | `is_go_name` |
+| `^\(\s*\*?\s*NAME\s*\)\s*\(` on the line from the column | `conversion_head` |
+| `/"(?:[^"\\]\|\\.)*"\|`[^`]*`/g`, replaced by spaces | `blank_strings`, `double_quoted_end` |
+| `(?<![\w.])NAME\b` | `holds_bare_name` |
+| the 19 keywords of `BARE_CALL_KEYWORDS` | `is_bare_call_keyword` |
+
+`isGoBareName`'s last step blanks the string literals of a line before it searches for the name. A line
+with no double quote and no backtick has nothing to blank, so the port searches the line itself and
+copies nothing (`go_bare_name`, step 6).
+
+### How it was proven
+
+`__tests__/kernel-resolve-bare-calls.test.ts` holds the port to the reference, answer for answer
+(`scripts/resolve-bare-calls-lib.mjs` cuts the reference's functions out of `name-matcher.ts` by name
+and evaluates them as the build compiles them). The counts below are the final file's: the file
+prints the queries each comparison made, in one run with the counts written out. The three final runs
+of the file passed after it. For the bare-call and PHP steps: 2,868 queries on the
+written bare-call lines and 1,410 on the written PHP-call lines (each with the odd columns of its line),
+648 on the family shapes, 252, 72 and 90 on the text lines of the three steps read through `readFile`,
+the grid of every line of up to three tokens of the vocabulary and up to four of a small one at every
+column (14,877,176 bare and 7,438,588 PHP queries), 20,000 random lines in four languages for both
+steps, and 20,000 timed queries on a 200-unit line for each step, which must take under 2 seconds. For
+`isGoBareName`: 852 queries on the written Go lines (with the odd columns), 32 queries on two-line texts,
+11,565,534 grid queries, 20,000 random Go lines, and 20,000 timed queries. The timings (under 1 ms for
+the bare and PHP steps, 7.78 to 7.93 ms for Go) are from the earlier final runs of the same timed
+queries; the final runs print no timings. Growth has five checks of its own, described below.
+
+`scripts/resolve-bare-calls-proof.mjs projects` runs every source file of 47 open-source projects through
+the three functions: every identifier of every line at its own column, one left and one right, as a call
+and as a non-call, with the CRLF copies. The runs compared:
+
+| Run | Files | Lines | `bareCall` queries | `barePhpCall` queries | `goBareName` queries | Differences |
+|---|---|---|---|---|---|---|
+| 1 | 5,851 | 750,144 | 19,692,492 | 399,906 | 1,478,052 | 0 |
+| 2 | 5,851 | 2,113,079 | 56,842,836 | 0 | 878,208 | 0 |
+| 3 | 5,847 | 1,275,611 | 36,969,762 | 0 | 0 | 0 |
+| 4 | 5,824 | 1,013,307 | 32,551,596 | 2,138,166 | 0 | 0 |
+| All | 23,373 | 5,152,141 | 146,056,686 | 2,538,072 | 2,356,260 | 0 |
+
+Two projects of the 47 hold no file the three functions read. Two projects of more than 3,000 files
+(prettier and effect) are sampled to 3,000 files each by a seeded generator. A file over 2 MB is skipped.
+
+The planted faults, one at a time, each followed by a run of the test file. Twelve faults were planted in `receiver_less_call` and `bare_php_call`, and all twelve made the file fail; eleven were planted in `go_bare_name`, nine made the file fail (the seventh only after a written query was added for it), and two change no answer. On the port, two faults broke the quote test of `go_bare_name` step 6: (a) reads only the double quote, and (b) reads only the backtick. Each made the file fail on an answer. On the growth shapes, a copy of the whole line
+at the top of `receiver_less_call` (c) makes the shape (i) checks of `bareCall` and `goBareName` fail on
+their ratio, and the same copy at the top of `bare_php_call` (d) makes the `barePhpCall` check fail. Two of the
+eleven faults planted on `isGoBareName` earlier change no answer the file can reach, and they are
+equivalent to the reference: taking the minimum of the column and the length in the non-call branch (a name is never at a
+column past the end), and reading the call line where the reference does not, which differs only in a
+trailing `\r` that no read of the line sees.
+
+### Growth
+
+Each row is 20,000 queries on one line, least of three for each engine; the port's time is the least of
+three readings of one frame of a batch, times the number of batches (the batches are equal).
+
+The sizes are counts of the shape's unit: repeats of `x ` (two UTF-16 units each, so the word before the
+name is one letter) for shapes (i) and (ii), characters for (iii) and (iv), letters or spaces for (v) and
+(vi). The times are milliseconds for 20,000 queries on one line, least of three, for each engine. Shapes
+(v) and (vi) run to 20,000 only.
+
+| Step | Shape | Engine | 200 | 2,000 | 20,000 | 200,000 |
+|---|---|---|---|---|---|---|
+| bareCall | (i) | port | 0.47 | 0.42 | 1.73 | 1.35 |
+| bareCall | (i) | reference | 2.28 | 2.28 | 2.19 | 2.39 |
+| bareCall | (ii) | port | 0.45 | 0.42 | 1.46 | 1.49 |
+| bareCall | (ii) | reference | 2.33 | 2.26 | 2.48 | 2.39 |
+| bareCall | (iii) | port | 0.06 | 0.07 | 0.07 | 0.08 |
+| bareCall | (iii) | reference | 0.11 | 0.11 | 0.12 | 0.12 |
+| bareCall | (iv) | port | 0.06 | 0.07 | 0.07 | 0.08 |
+| bareCall | (iv) | reference | 0.12 | 0.13 | 0.11 | 0.11 |
+| bareCall | (v) | port | 4.80 | 44.95 | 434.29 | not run |
+| bareCall | (v) | reference | 54.72 | 530.97 | 4677.09 | not run |
+| bareCall | (vi) | port | 4.57 | 43.97 | 427.57 | not run |
+| bareCall | (vi) | reference | 50.46 | 496.71 | 4976.97 | not run |
+| barePhpCall | (i) | port | 0.40 | 0.35 | 1.25 | 1.29 |
+| barePhpCall | (i) | reference | 1.67 | 1.68 | 1.63 | 1.45 |
+| barePhpCall | (ii) | port | 0.32 | 0.56 | 1.24 | 1.54 |
+| barePhpCall | (ii) | reference | 1.49 | 1.45 | 1.49 | 1.49 |
+| barePhpCall | (iii) | port | 0.02 | 0.03 | 0.03 | 0.03 |
+| barePhpCall | (iii) | reference | 0.05 | 0.11 | 0.04 | 0.05 |
+| barePhpCall | (iv) | port | 0.02 | 0.03 | 0.03 | 0.04 |
+| barePhpCall | (iv) | reference | 0.05 | 0.09 | 0.05 | 0.05 |
+| barePhpCall | (vi) | port | 4.57 | 43.64 | 426.83 | not run |
+| barePhpCall | (vi) | reference | 50.42 | 489.98 | 4892.92 | not run |
+| goBareName | (i) | port | 0.93 | 1.06 | 2.61 | 2.65 |
+| goBareName | (i) | reference | 2.82 | 2.75 | 2.70 | 2.62 |
+| goBareName | (ii) | port | 0.88 | 1.08 | 2.56 | 3.22 |
+| goBareName | (ii) | reference | 2.26 | 2.62 | 2.59 | 2.61 |
+| goBareName | (iii) | port | 8.32 | 82.13 | 804.20 | 7993.91 |
+| goBareName | (iii) | reference | 5.47 | 19.92 | 160.38 | 1570.45 |
+| goBareName | (iv) | port | 10.27 | 99.90 | 983.89 | 9732.25 |
+| goBareName | (iv) | reference | 15.63 | 114.78 | 1124.00 | 11035.34 |
+| goBareName | (v) | port | 4.86 | 44.55 | 435.40 | not run |
+| goBareName | (v) | reference | 54.92 | 530.76 | 4744.50 | not run |
+| goBareName | (vi) | port | 4.87 | 45.66 | 438.22 | not run |
+| goBareName | (vi) | reference | 52.46 | 508.06 | 4967.88 | not run |
+
+Plainly, from the table: the time of shapes (i) and (ii) does not grow with the line, in either
+engine. The time of shape (v), where the word before the name is the whole line, grows with that word,
+and the time of shape (vi), blanks before the name, grows with the blanks, in both engines: each walks
+back over what precedes its name. Neither makes a line of many calls slow: each call walks only the
+blanks and the one word before its own name, and no two calls of a line share them, so the calls of one
+line together read it at most once. The last branch of `isGoBareName`, for a non-call whose name is not
+at its column (shape (iii)) and for a line with an unclosed quote (shape (iv)), reads the whole line,
+once a question, in both engines. So the time grows with the line only where a question walks back over
+a word or over blanks (shapes (v) and (vi)), or where the last branch of `isGoBareName` reads the whole
+line (shapes (iii) and (iv)).
+
+On the Go line of shape (iii) at 200,000 characters the port takes 7,994 ms and the reference 1,570 ms:
+the port's search for the name is the slower of the two, though both grow alike.
