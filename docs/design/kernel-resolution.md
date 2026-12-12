@@ -4062,8 +4062,8 @@ pushes each name and turns the list once: on the review's reproducer, port 4.2 /
 Whole index, one core, three runs interleaved, the route on against off (`CODEGRAPH_KERNEL_RESOLVE=0`), medians:
 laravel/framework 18,106 ms on, 17,143 off (+5.6%); excalidraw 13,312 on, 12,604 off (+5.6%). The route is
 slower: most of these functions are cheap in the reference, and a call the gate lets through pays a crossing
-(and `importBindingTail`'s pays two more, its host helpers) for work of a few microseconds. Their value is the
-next packages': once the name matcher is in the kernel, the helpers go and the callers call these without a
+(and `importBindingTail`'s pays two more, its host helpers) for work of a few microseconds. Their value comes
+once the name matcher is in the kernel: the helpers go, and the callers call these without a
 crossing.
 
 ## Go's scopes and qualification
@@ -4448,3 +4448,112 @@ line (shapes (iii) and (iv)).
 
 On the Go line of shape (iii) at 200,000 characters the port takes 7,994 ms and the reference 1,570 ms:
 the port's search for the name is the slower of the two, though both grow alike.
+## The supertypes a class's head names
+
+`declaredSupertypes` (name-matcher.ts) answers the names a class declaration says it extends or implements. For
+eleven languages it reads them from the lines of the class's own head: Pascal (`TFoo = class(TBase, IFoo)`), Ruby
+(`class Foo < Bar`), PHP (`extends`), the TypeScript family (TypeScript, TSX, JavaScript, JSX: `extends` in the
+head, type parameters and arguments left out), Python (the base list), and Java, C# and Kotlin (the clause after
+`extends` or `implements`, or after the first `:`). Dart, Swift, Objective-C and Scala ask the project by the
+class's name; those are the supertypes a type's declarations name (a separate module), and the dispatcher joins them later.
+
+The port is `codegraph-kernel/src/resolve/head_supertypes.rs`, leaves over the kernel's `Context`: the core
+`head_supertypes_of` takes the lines directly, and `head_supertypes` is the core on the lines a context gives. The
+debug step `headSupertypes` frames a batch: the batch's reference side gets getFileLines (each file crosses as its
+lines) or only readFile (each file crosses as its text, which the port splits with the splitter `lines_of` uses).
+The port keeps no memo: the reference's memo only remembers answers that are pure functions of the class and its
+file, so each question is answered afresh.
+
+### Quirks kept
+
+- JavaScript's `slice` on the start line: a start line of 0 reads the last lines of the file (`slice(-1, …)`), and a
+  start past the file reads nothing. Python is different: its pythonBaseList reads `lines[startLine - 1]`, so
+  start line 0 never holds a name.
+- Python's base list is read from the head line to the larger of the end line and the start line; a comment is cut
+  after the last line terminator of its text (a `#` before a lone CR stays); the brackets inside the list are
+  removed innermost first (an unmatched `[` survives, so `class A(B[C):` gives B and C).
+- The Java family's head is the nine lines from the start line joined by spaces, so a `//` comment takes the rest
+  of the nine lines, and a `/* … */` comment is closed by a `*/` starting at least two units after its `/*` (`/*/`
+  is not closed by itself). The names are a capital letter starting a run of word units anywhere, also inside a
+  word (`myList, Other` gives List and Other).
+- TypeScript's head: a `>` directly after `=` (an arrow) does not close a type-argument list.
+
+### What the port reads once where the reference reads again
+
+The reference's bracket removal runs its regular expression again until no bracket group is left; the port takes
+the bracket pairs with one stack and removes them in one pass. The assignment and call cuts of Python judge each
+run of word units once: a run that is not followed by the pattern fails at every start inside it alike, so it is
+passed over whole. The Java family's comment search remembers how far a failed `/*` search read: every `/*` before
+the line terminator that stopped it fails the same way, so a head of many unclosed comments takes time linear in
+its length. Each of these is held by a growth test (see Growth).
+
+### Counts
+
+The proof (`scripts/resolve-head-supertypes-proof.mjs`, `projects` mode) indexed 45 real projects in the eleven
+languages (the Pascal, Ruby, PHP, WordPress, TypeScript and JavaScript, Python, Java, C# and Kotlin folders of the
+project corpus; WordPress with 3,000 files at most). It asked every class-like node (kinds class, interface, struct,
+trait, enum, record, module) of 19,276 files: 59,511 classes, each asked three ways (as written, with CRLF texts,
+and without getFileLines): 178,533 questions, of which 87,828 answers hold a name. Differences: 0 in every run.
+
+| Language | Classes asked (as written) |
+|---|---:|
+| Pascal | 5,042 |
+| Ruby | 5,103 |
+| PHP | 2,391 |
+| TypeScript | 2,699 |
+| TSX | 374 |
+| JavaScript | 7,180 |
+| JSX | 562 |
+| Python | 6,167 |
+| Java | 7,829 |
+| C# | 10,700 |
+| Kotlin | 11,464 |
+
+The test file (`__tests__/kernel-resolve-head-supertypes.test.ts`, 16 tests) holds the written rows: 28 Pascal,
+Ruby and PHP rows, 15 TypeScript-family rows (each through TypeScript, TSX, JavaScript and JSX), 16 inner-name rows
+(two with lone surrogates), 53 Python and Java-family rows (eight of them written to separate the planted faults).
+The generated questions: 20,000 heads per language for Pascal, Ruby, PHP and TypeScript at three start lines and
+three names (720,000 questions, in a looser and a tighter half), 20,000 each for Python, Java, C# and Kotlin (720,000
+more), CRLF and no-getFileLines sets of 5,000 heads each per language (720,000 questions), tsx, javascript and jsx at
+2,000 heads each (54,000), the inner names on 200,000 texts, the TypeScript class head and the two Python and
+Java-family leaves on 200,000 texts each. In the tighter half of each language over a fifth of the answers hold a
+name (measured with the reference alone: Pascal 35.9%, Ruby 31.4%, PHP 45.4%, TypeScript 41.6%, Python 22.2%, Java
+53.9%, C# 50.7%, Kotlin 47.2%; Python's rate is capped because its start line 0 never holds a name).
+
+### Planted faults
+
+Sixteen faults in the names, Pascal, Ruby, PHP, TypeScript-family and dispatcher rules, each applied alone to the port,
+built, and run against the test file: each failed a test on an answer, and the file was restored after each. Twenty
+faults in the Python and Java-family rules: eighteen fail a test on an answer; two are speed faults, and the
+growth tests catch them on their ratios: a bracket removal repeated until nothing changes (the plain way, innermost
+group by group), and a comment search started again from each `/*`. A copy of the reference with one line of the
+class head changed also fails on answers.
+
+### Growth
+
+The growth tests measure the port's `time:headSupertypes` on one question, the least of three sums of four runs,
+at 2,500, 10,000 and 40,000 units, in four shapes: Python nested brackets, a Python base list with no `=`, a Java
+run of capitals with no follower, and Java comments that never close (`/* ` repeated, a space after each opener: a
+`/*` repeated with no space closes itself at each `*/` it forms). Each step's ratio must stay under 10, and the
+largest size under 3 seconds. The ratios are judged off Windows only: there a reading follows the memory a call
+touches, so a ratio between sizes misreads.
+
+The growth readings of the port (taken once under a strict heavy ticket):
+
+| Shape | 2,500 | 10,000 | 40,000 | Ratios |
+|---|---:|---:|---:|---:|
+| Python nested brackets | 0.065 ms | 0.247 ms | 0.889 ms | 3.79, 3.60 |
+| Python base list, no `=` | 0.170 ms | 0.632 ms | 2.490 ms | 3.72, 3.94 |
+| Java run with no follower | 0.057 ms | 0.213 ms | 0.817 ms | 3.71, 3.84 |
+| Java comments, never closed | 0.268 ms | 1.045 ms | 4.205 ms | 3.90, 4.02 |
+
+Each shape grows with the size (a 4x step is about 4x), where the faults above grow about 16x.
+
+### Speed
+
+Twenty thousand questions on one file of 20,000 one-line classes answer under five seconds in the port, for Python
+and for Java (`time:headSupertypes`); the timed test is in the test file.
+
+### Not verified
+
+Linux and Windows. The growth ratios are not judged on Windows (see Growth).

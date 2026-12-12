@@ -73,6 +73,7 @@ pub mod dart_local_scope;
 pub mod go_scopes;
 // goTypePositionTarget (name-matcher.ts): the Go type position gate, with the closure it calls.
 pub mod go_type_positions;
+pub mod head_supertypes;
 
 // The seam gates: type-parameters.ts, override-parameters.ts,
 // python-overloads.ts and swift-type-visibility.ts, with the gate form of the
@@ -448,6 +449,9 @@ pub fn debug_step_on(name: &str, data: &[u8], arg: &str) -> Result<String, Strin
         return r;
     }
     if let Some(r) = dart_local_scope::debug_step(name, data, arg) {
+        return r;
+    }
+    if let Some(r) = head_supertypes::debug_step(name, data, arg) {
         return r;
     }
     if let Some(r) = pascal_steps::debug_step(name, data, arg) {
