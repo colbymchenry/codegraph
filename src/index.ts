@@ -682,7 +682,9 @@ export class CodeGraph {
    * Uses a mutex to prevent concurrent indexing operations.
    */
   async indexAll(options: IndexOptions = {}): Promise<IndexResult> {
-    return this.indexMutex.withLock(async () => {
+    const hook = process.env.CODEGRAPH_POST_INDEX_HOOK;
+    let notify = false;
+    const result = await this.indexMutex.withLock(async () => {
       const startedAt = Date.now();
       try {
         if (!this.hasRebuildLock) this.fileLock.acquire();
@@ -978,6 +980,10 @@ export class CodeGraph {
           }
         } catch { /* metadata is advisory — never fail an index over it */ }
 
+        if (hook) {
+          notify = result.success && !result.filesErrored && !options.signal?.aborted && this.getIndexState() === 'complete';
+        }
+
         // The time covers the whole run, like the totals above. The
         // orchestrator's covers extraction alone, and the summary printed it
         // as the run's, leaving out resolution and linking (#2334).
@@ -1004,6 +1010,15 @@ export class CodeGraph {
         this.fileLock.release();
       }
     });
+    if (notify && hook) await this.notifyPostIndex(hook, 'index');
+    return result;
+  }
+
+  private async notifyPostIndex(command: string, operation: 'index' | 'sync'): Promise<void> {
+    // Load process-spawning code only for a configured writer, after releasing
+    // the index mutex and file lock. Read-only commands never load the hook.
+    const { runPostIndexHook } = await import('./sync/post-index-hook');
+    await runPostIndexHook(command, operation, this.projectRoot, this.db.getPath());
   }
 
   /**
@@ -1194,7 +1209,9 @@ export class CodeGraph {
       reopenReferencesThroughRetargetedModules,
       trustedManifestList,
     } = engine();
-    return this.indexMutex.withLock(async () => {
+    const hook = process.env.CODEGRAPH_POST_INDEX_HOOK;
+    let notify = false;
+    const result = await this.indexMutex.withLock(async () => {
       const startedAt = Date.now();
       try {
         this.fileLock.acquire();
@@ -1981,6 +1998,13 @@ export class CodeGraph {
         // The config files this sync's resolution read join the snapshot, and
         // a changed one is recorded as it is now (#2977).
         this.stampModuleConfigSnapshotIfMoved();
+        if (hook && !options.signal?.aborted && !result.failedFilePaths?.length) {
+          const state = this.getIndexState();
+          // Explicit sync can retry a consumer on an unchanged index. Ignore
+          // scoped watcher events that didn't change the graph.
+          notify = (state === 'complete' || state === null) &&
+            (fullReconcile || filesChanged || result.filesRemoved > 0 || !!result.pendingRefsResolved || synthesized);
+        }
         // The whole sync, as for indexAll: resolution and linking included (#2334).
         result.durationMs = Date.now() - startedAt;
         return result;
@@ -1996,6 +2020,8 @@ export class CodeGraph {
         this.fileLock.release();
       }
     });
+    if (notify && hook) await this.notifyPostIndex(hook, 'sync');
+    return result;
   }
 
   /**
@@ -2043,7 +2069,7 @@ export class CodeGraph {
       this.armDeferredSynthesis(parseSynthMinIntervalEnv(process.env.CODEGRAPH_SYNTH_MIN_INTERVAL_MS) ?? 1000);
     };
     try {
-      await this.indexMutex.withLock(async () => {
+      const updated = await this.indexMutex.withLock(async () => {
         if (this.queries.getMetadata('synthesis_pending') !== '1') return;
         try {
           this.fileLock.acquire();
@@ -2056,10 +2082,13 @@ export class CodeGraph {
           this.reopenReplacedDatabase();
           if (this.queries.getMetadata('synthesis_pending') !== '1') return;
           await this.synthesizeWithWalDeferred();
+          return true;
         } finally {
           this.fileLock.release();
         }
       });
+      const hook = process.env.CODEGRAPH_POST_INDEX_HOOK;
+      if (updated && hook) await this.notifyPostIndex(hook, 'sync');
     } catch (err) {
       logWarn(`Put-off synthesis failed, trying again after the interval: ${err instanceof Error ? err.message : String(err)}`);
       retryLater();
