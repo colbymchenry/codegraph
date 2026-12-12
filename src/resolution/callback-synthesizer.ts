@@ -775,8 +775,9 @@ async function cppOverrideEdges(queries: QueryBuilder, ctx: ResolutionContext, o
 }
 
 /**
- * Phase 5.5: interface / abstract dispatch (Java, Kotlin). A call through an
- * injected interface (`@Autowired FooService svc; svc.list()`) or an abstract
+ * Phase 5.5: interface / abstract dispatch (Java, Kotlin, PHP). A call through an
+ * injected interface (`@Autowired FooService svc; svc.list()`, or a PHP
+ * `NotifierInterface $notifier; $notifier->send()`) or an abstract
  * base dispatches at runtime to the implementing class's override — a vtable
  * indirection with no static call edge — so a request→service flow stops at the
  * interface method. Bridge it like cpp-override: for each class that
@@ -785,7 +786,8 @@ async function cppOverrideEdges(queries: QueryBuilder, ctx: ResolutionContext, o
  * trace/callees reach the implementation. Of an overloaded name, an overload
  * links the methods with its parameters where the language makes an override
  * repeat them (./override-parameters, #2663). Over-approximation accepted
- * (reachability-correct); capped per class, gated to JVM languages.
+ * (reachability-correct); capped per class, gated to the languages in
+ * IFACE_OVERRIDE_LANGS below.
  */
 // Languages whose static `implements`/`extends` edges should bridge an
 // interface (or abstract base) method to the matching concrete-class method.
@@ -797,7 +799,7 @@ async function cppOverrideEdges(queries: QueryBuilder, ctx: ResolutionContext, o
 // `.jsx` class is a TypeScript or JavaScript class, and its base or interface
 // is often in a `.ts` file, or the other way round.
 const IFACE_OVERRIDE_LANGS = new Set([
-  'java', 'kotlin', 'csharp', 'typescript', 'tsx', 'javascript', 'jsx', 'swift', 'scala', 'go', 'rust',
+  'java', 'kotlin', 'csharp', 'php', 'typescript', 'tsx', 'javascript', 'jsx', 'swift', 'scala', 'go', 'rust',
   'arkts',
 ]);
 /**
@@ -1806,6 +1808,12 @@ async function interfaceOverrideEdges(queries: QueryBuilder, ctx: ResolutionCont
           // `static s()` of `class A extends B` are unrelated, and a call to
           // one never runs the other.
           if (STATIC_SPLIT_LANGS.has(m.language) && (bm.isStatic === true) !== (m.isStatic === true)) continue;
+          // PHP constructors and static methods never dispatch through a
+          // parent: `parent::__construct()` and `parent::create()` resolve
+          // statically, so bridging them links every subclass to every
+          // other and a change to one constructor looks like it affects
+          // them all (#3491 follow-up).
+          if (m.language === 'php' && (m.name === '__construct' || m.isStatic === true || bm.isStatic === true)) continue;
           const key = `${bm.id}>${m.id}`;
           if (seen.has(key)) continue;
           seen.add(key);
@@ -5380,7 +5388,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'cppEdges', gate: (has) => has('cpp'), run: (q, c, y) => cppOverrideEdges(q, c, y) },
   {
     name: 'ifaceEdges',
-    gate: (has) => has('java', 'kotlin', 'csharp', 'swift', 'scala', 'go', 'rust', 'arkts', ...JS_FAMILY),
+    gate: (has) => has('java', 'kotlin', 'csharp', 'php', 'swift', 'scala', 'go', 'rust', 'arkts', ...JS_FAMILY),
     run: (q, c, y) => interfaceOverrideEdges(q, c, y),
   },
   { name: 'kotlinExpectActual', gate: (has) => has('kotlin'), run: (q, _c, y) => kotlinExpectActualEdges(q, y) },
