@@ -98,6 +98,8 @@ pub mod import_rest;
 pub mod import_rest_python;
 pub mod bare_calls;
 
+pub mod ruby_ancestry;
+
 use context::Context;
 use outcome::{Outcome, Ref};
 
@@ -355,6 +357,7 @@ pub fn guarded_run(id: u32, r: &Ref, context: &dyn Context) -> Result<Outcome, S
 pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
     use json::Json;
     // A module's own steps, one line a module (`None`: not a name it knows).
+    if let Some(out) = ruby_ancestry::debug_step(name, text, arg) { return out; }
     if let Some(out) = strip::debug_step(name, text, arg) { return out; }
     if let Some(out) = jsx_code::debug_step(name, text, arg) { return out; }
     if let Some(out) = cpp_raw_strings::debug_step(name, text, arg) { return out; }
