@@ -21,9 +21,13 @@ import * as os from 'os';
 import { spawnSync } from 'child_process';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { ALL_TARGETS, getTarget, resolveTargetFlag } from '../src/installer/targets/registry';
-import { uninstallTargets, refreshTargets } from '../src/installer';
+import { uninstallTargets, refreshTargets, promptHookQuestion } from '../src/installer';
 import { upsertTomlTable, removeTomlTable, buildTomlTable, tomlDefinesTable } from '../src/installer/targets/toml';
 import { cleanupLegacyHooks, writePromptHookEntry, removePromptHookEntry } from '../src/installer/targets/claude';
+import {
+  writePromptHookEntry as writeCodexPromptHook,
+  removePromptHookEntry as removeCodexPromptHook,
+} from '../src/installer/targets/codex';
 import { configDirFromEnv, replaceOrAppendMarkedSection, removeMarkedSection } from '../src/installer/targets/shared';
 import {
   CODEGRAPH_INSTRUCTIONS_BLOCK,
@@ -197,8 +201,9 @@ describe('Installer targets — contract', () => {
             // and any target with no JSON config — they get covered
             // by their own dedicated tests below.
             const paths = target.describePaths(location);
-            // Match .json or .jsonc — opencode prefers .jsonc.
-            const jsonPath = paths.find((p) => /\.jsonc?$/.test(p));
+            // Match .json or .jsonc — opencode prefers .jsonc. Codex's
+            // hooks.json holds hooks, not MCP servers (#3335).
+            const jsonPath = paths.find((p) => /\.jsonc?$/.test(p) && path.basename(p) !== 'hooks.json');
             if (!jsonPath) return;
 
             // Seed pre-existing config.
@@ -4930,5 +4935,269 @@ describe('Antigravity macOS command persistence (#1443)', () => {
   it.runIf(process.platform === 'darwin')('falls back to the bare command when lookup fails', () => {
     vi.stubEnv('PATH', tmpHome);
     expect(installCommand()).toBe('codegraph');
+  });
+});
+
+describe('Installer targets — Codex prompt hook (#3335)', () => {
+  let tmpHome: string;
+  let tmpCwd: string;
+  let origCwd: string;
+  let homeRestore: { restore: () => void };
+
+  beforeEach(() => {
+    tmpHome = mkTmpDir('home');
+    tmpCwd = mkTmpDir('cwd');
+    origCwd = process.cwd();
+    process.chdir(tmpCwd);
+    homeRestore = setHome(tmpHome);
+  });
+
+  afterEach(() => {
+    homeRestore.restore();
+    process.chdir(origCwd);
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(tmpCwd, { recursive: true, force: true });
+  });
+
+  const codex = () => getTarget('codex')!;
+  const globalHooks = () => path.join(tmpHome, '.codex', 'hooks.json');
+  const localHooks = () => path.join(process.cwd(), '.codex', 'hooks.json');
+  const read = (file: string): any => JSON.parse(fs.readFileSync(file, 'utf-8'));
+  const promptHandlers = (json: any): any[] =>
+    (json.hooks?.UserPromptSubmit ?? []).flatMap((group: any) => group.hooks ?? []);
+  const seed = (file: string, content: unknown): string => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const text = typeof content === 'string' ? content : JSON.stringify(content, null, 2) + '\n';
+    fs.writeFileSync(file, text);
+    return text;
+  };
+  // The entry as Codex 0.157 lists it back from a hooks.json holding it.
+  const ENTRY = {
+    type: 'command',
+    command: 'codegraph prompt-hook',
+    commandWindows: 'codegraph.cmd prompt-hook',
+    timeout: 60,
+    statusMessage: 'Checking CodeGraph',
+    additionalContextLimit: 10000,
+  };
+
+  it('install with promptHook:true writes one UserPromptSubmit entry to hooks.json and says to review it', () => {
+    const result = codex().install('global', { autoAllow: false, promptHook: true });
+    expect(result.files).toContainEqual({ path: globalHooks(), action: 'created' });
+    // Nothing but what Codex reads: it refuses a hooks.json with a key it does not know.
+    expect(read(globalHooks())).toEqual({ hooks: { UserPromptSubmit: [{ hooks: [ENTRY] }] } });
+    expect(result.notes?.join('\n')).toMatch(/\/hooks/);
+    expect(result.notes?.join('\n')).toMatch(/skips it/);
+  });
+
+  it('the same entry serves every system: one command for Windows, one for the rest', () => {
+    codex().install('global', { autoAllow: false, promptHook: true });
+    const [handler] = promptHandlers(read(globalHooks()));
+    expect(handler.command).toBe('codegraph prompt-hook');
+    expect(handler.commandWindows).toBe('codegraph.cmd prompt-hook');
+  });
+
+  it('install without promptHook writes no hooks.json', () => {
+    codex().install('global', { autoAllow: false });
+    expect(fs.existsSync(globalHooks())).toBe(false);
+  });
+
+  it('a second install leaves the file byte for byte and adds no second entry', () => {
+    codex().install('global', { autoAllow: false, promptHook: true });
+    const first = fs.readFileSync(globalHooks(), 'utf-8');
+    const again = codex().install('global', { autoAllow: false, promptHook: true });
+    expect(fs.readFileSync(globalHooks(), 'utf-8')).toBe(first);
+    expect(again.files).toContainEqual({ path: globalHooks(), action: 'unchanged' });
+    // The hook is already there, reviewed or not: no second reminder.
+    expect(again.notes ?? []).toEqual([]);
+    expect(promptHandlers(read(globalHooks()))).toHaveLength(1);
+  });
+
+  it('keeps the hooks that were there: the same event, other events, and the description', () => {
+    seed(globalHooks(), {
+      description: 'my hooks',
+      hooks: {
+        PreToolUse: [{ matcher: '^Bash$', hooks: [{ type: 'command', command: 'audit-tool' }] }],
+        UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'my-own-hook', timeout: 5 }] }],
+      },
+    });
+    const result = codex().install('global', { autoAllow: false, promptHook: true });
+    expect(result.files).toContainEqual({ path: globalHooks(), action: 'updated' });
+    expect(read(globalHooks())).toEqual({
+      description: 'my hooks',
+      hooks: {
+        PreToolUse: [{ matcher: '^Bash$', hooks: [{ type: 'command', command: 'audit-tool' }] }],
+        UserPromptSubmit: [
+          { hooks: [{ type: 'command', command: 'my-own-hook', timeout: 5 }] },
+          { hooks: [ENTRY] },
+        ],
+      },
+    });
+  });
+
+  it('never rewrites an entry that is already there, whatever its spelling: Codex would stop trusting it', () => {
+    // Codex trusts a hook by a hash of the whole entry, so one the user has
+    // reviewed is switched off by any change to it.
+    for (const theirs of [
+      { type: 'command', command: 'codegraph prompt-hook' },
+      { type: 'command', command: 'codegraph prompt-hook', commandWindows: 'codegraph.cmd prompt-hook', timeout: 5 },
+      { type: 'command', command: 'npx @colbymchenry/codegraph prompt-hook', statusMessage: 'mine' },
+      { type: 'command', command: 'true', commandWindows: 'codegraph.cmd prompt-hook' },
+    ]) {
+      const before = seed(globalHooks(), { hooks: { UserPromptSubmit: [{ hooks: [theirs] }] } });
+      expect(writeCodexPromptHook('global')).toEqual({ file: { path: globalHooks(), action: 'unchanged' } });
+      expect(fs.readFileSync(globalHooks(), 'utf-8')).toBe(before);
+    }
+  });
+
+  it('install with promptHook:false takes out the hook an earlier install wrote, and the file with it', () => {
+    codex().install('global', { autoAllow: false, promptHook: true });
+    const result = codex().install('global', { autoAllow: false, promptHook: false });
+    expect(result.files).toContainEqual({ path: globalHooks(), action: 'removed' });
+    // Nothing of the user's was in it.
+    expect(fs.existsSync(globalHooks())).toBe(false);
+  });
+
+  it('uninstall removes only the CodeGraph handler, from a group it shares too', () => {
+    seed(globalHooks(), {
+      description: 'my hooks',
+      hooks: {
+        Stop: [{ hooks: [{ type: 'command', command: 'notify-done' }] }],
+        UserPromptSubmit: [
+          { hooks: [{ type: 'command', command: 'my-own-hook' }, ENTRY] },
+          { hooks: [{ type: 'command', command: 'codegraph.cmd prompt-hook' }] },
+        ],
+      },
+    });
+    codex().install('global', { autoAllow: false });
+    const result = codex().uninstall('global');
+    expect(result.files).toContainEqual({ path: globalHooks(), action: 'removed' });
+    expect(read(globalHooks())).toEqual({
+      description: 'my hooks',
+      hooks: {
+        Stop: [{ hooks: [{ type: 'command', command: 'notify-done' }] }],
+        UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'my-own-hook' }] }],
+      },
+    });
+  });
+
+  it('uninstall leaves a hooks.json with no CodeGraph hook exactly as it was', () => {
+    // Odd spacing on purpose: a rewrite would normalize it.
+    const before = seed(globalHooks(), '{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"my-own-hook"}]},{"hooks":[]}]}}');
+    codex().install('global', { autoAllow: false });
+    const result = codex().uninstall('global');
+    expect(result.files.some((f) => f.path === globalHooks())).toBe(false);
+    expect(fs.readFileSync(globalHooks(), 'utf-8')).toBe(before);
+    expect(removeCodexPromptHook('global')).toEqual({ path: globalHooks(), action: 'unchanged' });
+  });
+
+  it('removePromptHookEntry reports not-found when there is no hooks.json', () => {
+    expect(removeCodexPromptHook('global')).toEqual({ path: globalHooks(), action: 'not-found' });
+    expect(fs.existsSync(globalHooks())).toBe(false);
+  });
+
+  it('a hooks.json it cannot read is left alone, with no backup and a note saying so', () => {
+    for (const unreadable of ['{ "hooks": { // mine\n } }', '[]', '{"hooks": []}', '{"hooks": {"UserPromptSubmit": {}}}']) {
+      seed(globalHooks(), unreadable);
+      const result = codex().install('global', { autoAllow: false, promptHook: true });
+      expect(fs.readFileSync(globalHooks(), 'utf-8')).toBe(unreadable);
+      expect(fs.existsSync(globalHooks() + '.backup')).toBe(false);
+      expect(result.files.some((f) => f.path === globalHooks())).toBe(false);
+      expect(result.notes?.join('\n')).toMatch(/was not added/);
+      // And uninstall does not rewrite it either.
+      codex().uninstall('global');
+      expect(fs.readFileSync(globalHooks(), 'utf-8')).toBe(unreadable);
+    }
+  });
+
+  it('an empty hooks.json is filled in', () => {
+    seed(globalHooks(), '\n');
+    expect(writeCodexPromptHook('global').file).toEqual({ path: globalHooks(), action: 'updated' });
+    expect(promptHandlers(read(globalHooks()))).toEqual([ENTRY]);
+  });
+
+  it('local install writes ./.codex/hooks.json and says the project has to be trusted', () => {
+    const result = codex().install('local', { autoAllow: false, promptHook: true });
+    expect(result.files).toContainEqual({ path: localHooks(), action: 'created' });
+    expect(promptHandlers(read(localHooks()))).toEqual([ENTRY]);
+    expect(fs.existsSync(globalHooks())).toBe(false);
+    expect(result.notes?.join('\n')).toMatch(/hooks\.json/);
+    expect(result.notes?.join('\n')).toMatch(/marked trusted/);
+    codex().uninstall('local');
+    expect(fs.existsSync(localHooks())).toBe(false);
+  });
+
+  it('global install follows $CODEX_HOME', () => {
+    const custom = path.join(tmpHome, 'codex-profile');
+    process.env.CODEX_HOME = custom;
+    codex().install('global', { autoAllow: false, promptHook: true });
+    expect(promptHandlers(read(path.join(custom, 'hooks.json')))).toEqual([ENTRY]);
+    expect(fs.existsSync(globalHooks())).toBe(false);
+  });
+
+  it('adds no hooks.json beside hooks declared in config.toml, which Codex would warn about', () => {
+    const toml = path.join(tmpHome, '.codex', 'config.toml');
+    for (const declared of [
+      '[[hooks.PreToolUse]]\nmatcher = "^Bash$"\n\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "audit-tool"\n',
+      '[hooks]\nStop = [{ hooks = [{ type = "command", command = "notify-done" }] }]\n',
+      'hooks.Stop = [{ hooks = [{ type = "command", command = "notify-done" }] }]\n',
+    ]) {
+      seed(toml, declared);
+      const result = codex().install('global', { autoAllow: false, promptHook: true });
+      expect(fs.existsSync(globalHooks())).toBe(false);
+      expect(result.notes?.join('\n')).toMatch(/was not added: .*config\.toml declares this layer's hooks/);
+      fs.rmSync(toml);
+    }
+  });
+
+  it('says nothing when the hook is already declared in config.toml', () => {
+    seed(
+      path.join(tmpHome, '.codex', 'config.toml'),
+      '[[hooks.UserPromptSubmit]]\n\n[[hooks.UserPromptSubmit.hooks]]\ntype = "command"\ncommand = "codegraph prompt-hook"\n',
+    );
+    const result = codex().install('global', { autoAllow: false, promptHook: true });
+    expect(fs.existsSync(globalHooks())).toBe(false);
+    expect(result.notes ?? []).toEqual([]);
+  });
+
+  it('what Codex keeps in config.toml about reviewed hooks is not a declaration', () => {
+    // After /hooks, Codex records the trust there, under [hooks.state].
+    seed(
+      path.join(tmpHome, '.codex', 'config.toml'),
+      'model = "gpt-5"\n\n[hooks.state."/home/me/.codex/hooks.json:user_prompt_submit:0:0"]\ntrusted_hash = "sha256:abc"\n\n[projects."/home/me/hooks.d"]\ntrust_level = "trusted"\n',
+    );
+    const result = codex().install('global', { autoAllow: false, promptHook: true });
+    expect(result.files).toContainEqual({ path: globalHooks(), action: 'created' });
+    expect(promptHandlers(read(globalHooks()))).toEqual([ENTRY]);
+  });
+
+  it('a refresh, as `codegraph upgrade` runs it, neither adds the hook nor takes it away', () => {
+    codex().install('global', { autoAllow: false });
+    expect(refreshTargets([codex()], 'global')[0]!.status).toBe('unchanged');
+    expect(fs.existsSync(globalHooks())).toBe(false);
+
+    codex().install('global', { autoAllow: false, promptHook: true });
+    const before = fs.readFileSync(globalHooks(), 'utf-8');
+    expect(refreshTargets([codex()], 'global')[0]!.status).toBe('unchanged');
+    expect(fs.readFileSync(globalHooks(), 'utf-8')).toBe(before);
+  });
+
+  it('printConfig shows the hook to paste, and describePaths names hooks.json', () => {
+    const out = codex().printConfig('global');
+    const json = JSON.parse(out.slice(out.indexOf('{\n')));
+    expect(promptHandlers(json)).toEqual([ENTRY]);
+    expect(out).toContain(globalHooks());
+    expect(codex().describePaths('global')).toContain(globalHooks());
+    expect(codex().describePaths('local')).toContain(localHooks());
+  });
+
+  it('the installer asks its front-load question for the agents that have a prompt hook, and names them', () => {
+    const pick = (...ids: string[]) => ids.map((id) => getTarget(id)!);
+    expect(promptHookQuestion(pick('cursor', 'gemini'))).toBeNull();
+    expect(promptHookQuestion(pick('claude', 'cursor'))).toMatch(/\(adds a moment to those prompts; Claude Code only\)\.$/);
+    expect(promptHookQuestion(pick('codex'))).toMatch(/; Codex CLI only\)\.$/);
+    expect(promptHookQuestion(pick('claude', 'cursor', 'codex'))).toMatch(/; Claude Code and Codex CLI\)\.$/);
+    // Every target that says it has the hook does something with the option.
+    expect(ALL_TARGETS.filter((t) => t.supportsPromptHook).map((t) => t.id).sort()).toEqual(['claude', 'codex']);
   });
 });

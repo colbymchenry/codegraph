@@ -173,6 +173,28 @@ describe('a sync on one object resolves an edit as a fresh index does', () => {
     expect(state).toEqual(full);
   }, 120_000);
 
+  it('an object literal\'s members trade names, its extent unchanged', async () => {
+    // The holder is read once and kept by its file and extent: the same extent after the
+    // edit must not answer from the members it had before.
+    const api = (first: string, second: string): string =>
+      `export const api = {\n  ${first}() { return 1; },\n  ${second}: () => 2,\n  keep: ${first === 'run' ? 'load' : 'save'},\n};\nfunction load() {}\nfunction save() {}\n`;
+    const { state, full } = await syncEdit(
+      {
+        'package.json': '{"name":"app"}',
+        'api.js': api('run', 'ran'),
+        'use.js': "import { api } from './api.js';\nexport function go() { api.run(); api.keep(); }\n",
+      },
+      {
+        'api.js': api('ran', 'run'),
+        'use.js': "import { api } from './api.js';\n// edited\nexport function go() { api.run(); api.keep(); }\n",
+      }
+    );
+    const go = held(state, 'calls function use.js:go');
+    expect(go.some((line) => /-> function api\.js:\S*run:3 /.test(line)), go.join('\n')).toBe(true);
+    expect(go.some((line) => /-> function api\.js:\S*save:/.test(line)), go.join('\n')).toBe(true);
+    expect(state).toEqual(full);
+  }, 120_000);
+
   it('C++: a function template\'s specializations trade places', async () => {
     const head = (first: string, second: string): string =>
       `template <typename T> int read();\ntemplate <> int read<${first}>() { return 1; }\ntemplate <> int read<${second}>() { return 2; }\n`;

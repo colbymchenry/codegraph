@@ -48,6 +48,14 @@ at survey time: exactly 348) ride it (§Dedicated property branch).
 > with a one-line scanner patch, because the crate's MSVC build misread every
 > `try!` on Windows (`docs/grammars/tree-sitter-swift.md`). The wasm below is
 > unchanged.
+>
+> **Later:** the grammar is now the 0.7.4 tarball (#3212), and the patch
+> carries two changes, both in the kernel's scanner and in the wasm's: the
+> out-of-memory report without stdio, and upstream's unreleased commit
+> `0c5444e4`: a compiler directive's word ends at its terminator (a directive
+> at the end of the input, or a NUL right after `#endif`, made the scanner read
+> past the word's string). The hashes and the rebuild are in
+> `docs/grammars/tree-sitter-swift.md`; the ones below are 0.7.3's.
 
 swift is **not** in `VENDORED_WASM_LANGS` (grammars.ts:291) — production loads
 `require.resolve('tree-sitter-wasms/out/tree-sitter-swift.wasm')` (mapping

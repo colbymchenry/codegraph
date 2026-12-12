@@ -2,7 +2,7 @@ import { Node, Edge, ExtractionResult, ExtractionError, UnresolvedReference, Lan
 import { generateNodeId } from './tree-sitter-helpers';
 import { TreeSitterExtractor } from './tree-sitter';
 import { isLanguageSupported } from './grammars';
-import { foldScriptResult, sfcFileNode, sfcScriptLanguage, SFC_SCRIPT_ELEMENT, sfcBlockLineRanges } from './sfc-script';
+import { foldScriptResult, sfcFileNode, sfcScriptLanguage, sfcMarkupElements, sfcElementLineRanges, isJavaScriptBlock, type SfcMarkupElement } from './sfc-script';
 
 /** Svelte 5 rune names — compiler builtins, not real functions */
 const SVELTE_RUNES = new Set([
@@ -29,6 +29,8 @@ export class SvelteExtractor {
   private edges: Edge[] = [];
   private unresolvedReferences: UnresolvedReference[] = [];
   private errors: ExtractionError[] = [];
+  /** The `<script>` and `<style>` elements of the markup: not what a string, an expression or a comment spells (#3489). */
+  private elements: SfcMarkupElement[] = [];
 
   constructor(filePath: string, source: string) {
     this.filePath = filePath;
@@ -48,6 +50,7 @@ export class SvelteExtractor {
       this.edges.push({ source: `file:${this.filePath}`, target: componentNode.id, kind: 'contains' });
 
       // Extract and process script blocks
+      this.elements = sfcMarkupElements(this.source, 'svelte');
       const scriptBlocks = this.extractScriptBlocks();
 
       for (const block of scriptBlocks) {
@@ -126,15 +129,12 @@ export class SvelteExtractor {
     }> = [];
 
     // A self-closing `<script ... />` (e.g. a third-party script in
-    // `<svelte:head>`) has no body; match it on its own so it cannot run on to
-    // the next `</script>`.
-    const scriptRegex = new RegExp(SFC_SCRIPT_ELEMENT);
-    let match;
-
-    while ((match = scriptRegex.exec(this.source)) !== null) {
-      if (match.groups?.content === undefined) continue;
-      const attrs = match[1] || '';
-      const content = match.groups.content;
+    // `<svelte:head>`) has no body, and one whose `type` is not JavaScript
+    // (`application/ld+json`, `importmap`, a `text/template`) holds data.
+    for (const element of this.elements) {
+      if (element.tag !== 'script' || element.content === undefined || !isJavaScriptBlock(element.attrs)) continue;
+      const attrs = element.attrs;
+      const content = element.content;
 
       // Detect TypeScript from lang attribute
       const isTypeScript = sfcScriptLanguage(attrs, 'svelte') === 'typescript';
@@ -142,16 +142,12 @@ export class SvelteExtractor {
       // Detect module script: Svelte 4's `context="module"`, Svelte 5's `module`
       const isModule = /context\s*=\s*["']module["']|(?:^|\s)module(?=[\s=]|$)/.test(attrs);
 
-      // Calculate the 0-indexed line where the content begins. The content
-      // starts right after the opening tag's `>` — its leading `\n` is part
-      // of the content, so relative line 1 sits ON the tag's closing line
-      // (adding 1 here double-counted the embedded newline and shifted every
-      // script-block symbol down a line).
-      const beforeScript = this.source.substring(0, match.index);
-      const scriptTagLine = (beforeScript.match(/\n/g) || []).length;
-      const openingTag = match[0].substring(0, match[0].indexOf('>') + 1);
-      const openingTagLines = (openingTag.match(/\n/g) || []).length;
-      const contentStartLine = scriptTagLine + openingTagLines; // 0-indexed line
+      // The 0-indexed line where the content begins. The content starts right
+      // after the opening tag's `>` — its leading `\n` is part of the content,
+      // so relative line 1 sits ON the tag's closing line (adding 1 here
+      // double-counted the embedded newline and shifted every script-block
+      // symbol down a line).
+      const contentStartLine = (this.source.substring(0, element.contentIndex).match(/\n/g) || []).length;
 
       blocks.push({
         content,
@@ -207,7 +203,7 @@ export class SvelteExtractor {
     // Line ranges covered by <script> and <style> blocks, so we skip them. A
     // self-closing tag covers nothing: its attributes
     // (`src={assetUrl('/analytics.js')}`) are template expressions.
-    const coveredRanges = sfcBlockLineRanges(this.source);
+    const coveredRanges = sfcElementLineRanges(this.source, this.elements);
 
     // Find template expressions: {...} outside of script/style blocks
     // Matches curly-brace expressions, excluding Svelte block syntax ({#if}, {:else}, {/if}, {@html}, {@render})
@@ -256,7 +252,7 @@ export class SvelteExtractor {
    */
   private extractTemplateComponents(componentNodeId: string): void {
     // Build ranges covered by <script> and <style> blocks to skip them
-    const coveredRanges = sfcBlockLineRanges(this.source);
+    const coveredRanges = sfcElementLineRanges(this.source, this.elements);
 
     const lines = this.source.split('\n');
     // Match PascalCase opening/self-closing tags (closing tags </Foo> start with </ so won't match)

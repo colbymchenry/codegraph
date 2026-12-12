@@ -17,6 +17,7 @@ import type { Node } from '../types';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
 import { escapeRegExp } from '../utils';
 import { blankStringContents, stripCommentsForRegex } from './strip-comments';
+import { routed } from './kernel-route';
 
 const SUPER_CALL_LANGUAGES: ReadonlySet<string> = new Set(['typescript', 'tsx', 'javascript', 'jsx']);
 const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
@@ -33,7 +34,7 @@ export function isJsSuperCallLanguage(language: string): boolean {
  * `super.run(…)`, the member on the next line or two included. Only the
  * call's own position counts, so a `this.run()` on the same line is not one.
  */
-export function isJsSuperCallSite(ref: UnresolvedRef, context: ResolutionContext): boolean {
+export function isJsSuperCallSiteReference(ref: UnresolvedRef, context: ResolutionContext): boolean {
   if (ref.referenceKind !== 'calls' || !SUPER_CALL_LANGUAGES.has(ref.language) || !IDENTIFIER.test(ref.referenceName)) return false;
   const lines = context.getFileLines?.(ref.filePath) ?? context.readFile(ref.filePath)?.split(/\r?\n/);
   const line = lines?.[ref.line - 1];
@@ -50,14 +51,29 @@ export function isJsSuperCallSite(ref: UnresolvedRef, context: ResolutionContext
  * expression's), which leaves it to the other strategies; null when no
  * ancestor the project declares has the method.
  */
-export function matchJsSuperCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
-  if (!isJsSuperCallSite(ref, context) || !context.getSuperclassNodes) return undefined;
+export function matchJsSuperCallReference(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+  if (!isJsSuperCallSiteReference(ref, context) || !context.getSuperclassNodes) return undefined;
   const caller = context.getNodeById?.(ref.fromNodeId);
   const placed = caller ? classMemberAround(caller, context) : undefined;
   if (!placed || writesClassBefore(placed.member, ref, context)) return undefined;
   const target = inheritedMethod(placed.cls, ref.referenceName, placed.member.isStatic === true, context);
   return target ? { original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: 'instance-method' } : null;
 }
+
+/**
+ * The first refusals of both functions above: a call, of a TS/JS file, by a
+ * name written like an identifier. A reference it keeps back is answered
+ * `false` / `undefined` without reaching the native kernel (kernel-route.ts).
+ */
+function writtenOnSuperGate(ref: UnresolvedRef): boolean {
+  return ref.referenceKind === 'calls' && SUPER_CALL_LANGUAGES.has(ref.language) && IDENTIFIER.test(ref.referenceName);
+}
+
+/** isJsSuperCallSiteReference, answered by the native kernel's port where it has one (kernel-route.ts). */
+export const isJsSuperCallSite = routed('isJsSuperCallSite', writtenOnSuperGate, isJsSuperCallSiteReference, false);
+
+/** matchJsSuperCallReference, answered by the native kernel's port where it has one (kernel-route.ts). */
+export const matchJsSuperCall = routed('matchJsSuperCall', writtenOnSuperGate, matchJsSuperCallReference, undefined);
 
 /**
  * The class member a call made in `caller` belongs to, and its class: the

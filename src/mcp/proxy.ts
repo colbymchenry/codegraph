@@ -43,6 +43,7 @@ import { getTelemetry, ClientInfo } from '../telemetry';
 import { installMainThreadWatchdog, WatchdogHandle } from './liveness-watchdog';
 import type { MCPEngine } from './engine';
 import { WORKER_START_SETTLE_MS } from '../worker-teardown';
+import { RebuildInProgressError } from './writer-lock';
 
 /** Default poll cadence for the PPID watchdog (same as the direct server). */
 const DEFAULT_PPID_POLL_MS = 5000;
@@ -403,6 +404,13 @@ export async function runLocalHandshakeProxy(deps: LocalHandshakeDeps): Promise<
         writeClient({ jsonrpc: '2.0', id, result });
         getTelemetry().recordUsage('mcp_tool', params.name, !result.isError, clientInfo);
       } catch (err) {
+        // No engine can open the project while `codegraph index` rebuilds it.
+        // Expected and brief: guidance, never a JSON-RPC error, which an agent
+        // reads as the toolset being broken (#1325).
+        if (err instanceof RebuildInProgressError) {
+          writeClient({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: err.message }] } });
+          return;
+        }
         writeClient({ jsonrpc: '2.0', id, error: { code: -32603, message: err instanceof Error ? err.message : String(err) } });
       }
     } else if (msg.method === 'ping' && id !== undefined) {

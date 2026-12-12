@@ -208,21 +208,21 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
     }
   }
 
-  // Step 4¾: front-load prompt hook (Claude Code only). A UserPromptSubmit hook
-  // that runs `codegraph prompt-hook` — it injects codegraph_explore context on
+  // Step 4¾: front-load prompt hook. A UserPromptSubmit hook that runs
+  // `codegraph prompt-hook` — it injects codegraph_explore context on
   // structural ("how / where / trace / impact") prompts so the agent reliably
-  // reaches for the graph instead of grepping. Opt-in, default-yes. Only Claude
-  // Code has UserPromptSubmit, so it's offered only when Claude is a target;
-  // other targets ignore the option. `undefined` (no Claude / not asked) leaves
-  // any existing hook untouched.
+  // reaches for the graph instead of grepping. Opt-in, default-yes. Offered
+  // only when a chosen target has such a hook (Claude Code, Codex CLI: #3335);
+  // other targets ignore the option. `undefined` (none of them / not asked)
+  // leaves any existing hook untouched.
   let promptHook: boolean | undefined;
-  if (targets.some((t) => t.id === 'claude')) {
+  const hookQuestion = promptHookQuestion(targets);
+  if (hookQuestion !== null) {
     if (useDefaults) {
       promptHook = true; // --yes → on
     } else {
       const ans = await clack.confirm({
-        message:
-          'Front-load CodeGraph on “how / where / trace” prompts? Auto-injects structural context so answers need fewer steps (adds a moment to those prompts; Claude Code only).',
+        message: hookQuestion,
         initialValue: true,
       });
       if (clack.isCancel(ans)) {
@@ -400,6 +400,17 @@ export interface RefreshReport {
   changedPaths: string[];
   /** Why the refresh of this target failed (status `failed` only). */
   error?: string;
+}
+
+/**
+ * The front-load question, naming the chosen agents it applies to, or null
+ * when none of them has a prompt hook and there is nothing to ask.
+ */
+export function promptHookQuestion(targets: readonly AgentTarget[]): string | null {
+  const names = targets.filter((t) => t.supportsPromptHook).map((t) => t.displayName);
+  if (names.length === 0) return null;
+  const where = names.length === 1 ? `${names[0]} only` : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+  return `Front-load CodeGraph on “how / where / trace” prompts? Auto-injects structural context so answers need fewer steps (adds a moment to those prompts; ${where}).`;
 }
 
 /**

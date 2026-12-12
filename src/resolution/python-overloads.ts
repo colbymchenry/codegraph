@@ -18,12 +18,15 @@
  */
 import type { Node } from '../types';
 import type { ResolutionContext, ResolvedRef } from './types';
+import { nodesNamed } from './nodes-around';
+import { dropKernelSeamMemos, routedGate } from './kernel-route';
 
 /** Per context: a def's id → the id of the def a call to it runs, or null when that is the def itself. */
 const RUNS_INSTEAD = new WeakMap<ResolutionContext, Map<string, string | null>>();
 
 export function clearPythonOverloadMemos(context: ResolutionContext): void {
   RUNS_INSTEAD.delete(context);
+  dropKernelSeamMemos(context, 2);
 }
 
 /** The modules whose `overload` marks a stub. */
@@ -36,7 +39,7 @@ const DECORATOR_REACH = 24;
  * `resolved`, moved to the implementation when its target is a Python
  * `@overload` stub that has one below it in its scope.
  */
-export function preferPythonImplementation(
+export function preferPythonImplementationReference(
   resolved: ResolvedRef | null,
   ref: { language: string },
   context: ResolutionContext,
@@ -53,11 +56,23 @@ export function preferPythonImplementation(
   return runs === null ? resolved : { ...resolved, targetNodeId: runs };
 }
 
+/**
+ * `preferPythonImplementationReference`, answered by the native kernel's port
+ * where it has one (codegraph-kernel/src/resolve/python_overloads.rs; the gate
+ * form of kernel-route.ts). The gate is its first refusal: a null result or
+ * a reference that is not Python.
+ */
+export const preferPythonImplementation = routedGate(
+  'preferPythonImplementation',
+  (resolved, ref) => !!resolved && ref.language === 'python',
+  preferPythonImplementationReference,
+);
+
 /** The implementation a stub stands for: the first `def` of its scope and name below it that is no stub. */
 function implementationOf(def: Node, context: ResolutionContext): string | null {
   if (def.language !== 'python' || (def.kind !== 'function' && def.kind !== 'method')) return null;
   const named = context.getNodesInFileNamed?.(def.filePath, def.name) ??
-    context.getNodesInFile(def.filePath).filter((n) => n.name === def.name);
+    nodesNamed(context, def.filePath, def.name).filter((n) => n.name === def.name);
   const scope = named.filter((n) => n.kind === def.kind && n.qualifiedName === def.qualifiedName);
   // The one def of its name in its scope: the common case, decided without reading the file.
   if (scope.length < 2) return null;

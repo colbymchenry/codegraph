@@ -1,7 +1,9 @@
 /**
  * A stand-in for a project's daemon, for the prompt hook's tests (#3284): a
- * real socket server (a named pipe on Windows) on the path the hook looks for,
- * speaking the daemon's handshake. It says hello, reads the client-hello, and
+ * real socket server (a named pipe on Windows) on the path the daemon binds
+ * for the project, speaking the daemon's handshake. That is the in-project
+ * socket, or the temp-directory one when other users can write to
+ * `.codegraph/`, as under a umask of 0002 (#3417). It says hello, reads the client-hello, and
  * answers a client-hello's challenge with a proof line the way `proof` says:
  *   - `valid`: this user's key, this path, as the real daemon answers;
  *   - `other-key`: another key, as a stand-in another user put there would;
@@ -15,7 +17,7 @@ import * as fs from 'fs';
 import * as net from 'net';
 import * as path from 'path';
 import { randomBytes } from 'crypto';
-import { getDaemonSocketCandidates } from '../src/mcp/daemon-paths';
+import { getDaemonBindCandidates, getDaemonSocketCandidates } from '../src/mcp/daemon-paths';
 import { daemonKey, daemonProof } from '../src/mcp/daemon-proof';
 import { CodeGraphPackageVersion } from '../src/mcp/version';
 
@@ -34,7 +36,7 @@ export interface RecordedRequest {
 }
 
 export interface FakeDaemonOptions {
-  /** Listen here instead of on the project's own daemon path. */
+  /** Listen here instead of where the daemon binds for the project. */
   socketPath?: string;
   version?: string;
   proof?: FakeProof;
@@ -53,8 +55,18 @@ export interface FakeDaemon {
   close(): Promise<void>;
 }
 
+/**
+ * Where the daemon binds for `root`. It reads the mode of `.codegraph/`, which
+ * a project has by the time a daemon runs for it, so the folder is created
+ * first, as `codegraph init` would, with the mode the umask gives it.
+ */
+export function daemonBindPath(root: string): string {
+  if (process.platform !== 'win32') fs.mkdirSync(path.dirname(getDaemonSocketCandidates(root)[0]!), { recursive: true });
+  return getDaemonBindCandidates(root)[0]!;
+}
+
 export async function startFakeDaemon(root: string, opts: FakeDaemonOptions): Promise<FakeDaemon> {
-  const socketPath = opts.socketPath ?? getDaemonSocketCandidates(root)[0]!;
+  const socketPath = opts.socketPath ?? daemonBindPath(root);
   if (process.platform !== 'win32') fs.mkdirSync(path.dirname(socketPath), { recursive: true });
   const requests: RecordedRequest[] = [];
   const challenges: string[] = [];

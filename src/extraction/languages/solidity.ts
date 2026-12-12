@@ -1,5 +1,5 @@
 import type { Node as SyntaxNode } from 'web-tree-sitter';
-import { getNodeText, getChildByField } from '../tree-sitter-helpers';
+import { getNodeText, getChildByField, childrenOf, namedChildrenOf } from '../tree-sitter-helpers';
 import type { LanguageExtractor } from '../tree-sitter-types';
 
 /**
@@ -28,8 +28,7 @@ import type { LanguageExtractor } from '../tree-sitter-types';
 
 function getInheritanceAncestors(node: SyntaxNode, source: string): string[] {
   const ancestors: string[] = [];
-  for (let i = 0; i < node.namedChildCount; i++) {
-    const child = node.namedChild(i);
+  for (const child of node.namedChildren) {
     if (!child || child.type !== 'inheritance_specifier') continue;
     const ancestor = getChildByField(child, 'ancestor');
     if (!ancestor) continue;
@@ -47,8 +46,7 @@ function fallbackReceiveName(node: SyntaxNode): string {
   // tree-sitter-solidity reuses one node type for both `fallback() ...` and
   // `receive() ...` — the keyword is an unnamed/anonymous child. Walk all
   // children (named + unnamed) and pick the first whose text is one of these.
-  for (let i = 0; i < node.childCount; i++) {
-    const child = node.child(i);
+  for (const child of childrenOf(node)) {
     if (!child) continue;
     const t = child.text;
     if (t === 'fallback' || t === 'receive') return t;
@@ -102,8 +100,7 @@ export const solidityExtractor: LanguageExtractor = {
     let returnType: SyntaxNode | undefined;
     let visibility: SyntaxNode | undefined;
     let mutability: SyntaxNode | undefined;
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const child = node.namedChild(i);
+    for (const [i, child] of node.namedChildren.entries()) {
       if (!child) continue;
       const fieldName = node.fieldNameForNamedChild(i);
       if (child.type === 'parameter' && fieldName !== 'return_type') {
@@ -128,8 +125,7 @@ export const solidityExtractor: LanguageExtractor = {
   getVisibility: (node) => {
     // Solidity functions: public/private/internal/external — `external` maps
     // to 'public' for our purposes (callable from outside the contract).
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const child = node.namedChild(i);
+    for (const child of namedChildrenOf(node)) {
       if (child?.type !== 'visibility') continue;
       const t = child.text.trim();
       if (t === 'public' || t === 'external') return 'public';
@@ -189,8 +185,7 @@ export const solidityExtractor: LanguageExtractor = {
       }
       ctx.pushScope(created.id);
       if (body) {
-        for (let i = 0; i < body.namedChildCount; i++) {
-          const child = body.namedChild(i);
+        for (const child of body.namedChildren) {
           if (child) ctx.visitNode(child);
         }
       }
@@ -211,8 +206,7 @@ export const solidityExtractor: LanguageExtractor = {
       const created = ctx.createNode(kind, name, node);
       if (!created) return true;
       ctx.pushScope(created.id);
-      for (let i = 0; i < node.namedChildCount; i++) {
-        const child = node.namedChild(i);
+      for (const child of node.namedChildren) {
         if (!child) continue;
         if (child === nameNode) continue;
         ctx.visitNode(child);

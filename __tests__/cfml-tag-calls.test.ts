@@ -46,6 +46,22 @@ beforeAll(async () => {
 \t<cffunction name="search" access="public"></cffunction>
 </cfcomponent>
 `,
+    // A whole tag expression negated with `NOT` or `!`: since tree-sitter-cfml 0.26.37 a
+    // `not_expression`, no longer a `unary_expression`.
+    'model/Guard.cfc': `<cfcomponent>
+\t<cffunction name="a" output="true">
+\t\t<cfif NOT isReady()><cfelseif !isLate()></cfif>
+\t\t<cfset ok = !isDone()>
+\t\t<cfreturn not isOpen()>
+\t\t<cfoutput>#NOT isShown()#</cfoutput>
+\t</cffunction>
+\t<cffunction name="isReady"></cffunction>
+\t<cffunction name="isLate"></cffunction>
+\t<cffunction name="isDone"></cffunction>
+\t<cffunction name="isOpen"></cffunction>
+\t<cffunction name="isShown"></cffunction>
+</cfcomponent>
+`,
   };
   for (const [rel, content] of Object.entries(files)) {
     fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
@@ -71,6 +87,16 @@ const edgesFrom = (file: string, kind: string): string[] => {
 describe('tag-based CFML (#2091)', () => {
   it('links calls written in <cfset>, <cfif> and <cfreturn> to the methods they call', () => {
     expect(edgesFrom('model/Svc.cfc', 'calls')).toEqual(['Svc::a -> Svc::b', 'Svc::a -> Svc::c', 'Svc::a -> Svc::d']);
+  });
+
+  it('links the calls of a tag expression negated with NOT or !', () => {
+    expect(edgesFrom('model/Guard.cfc', 'calls')).toEqual([
+      'Guard::a -> Guard::isDone',
+      'Guard::a -> Guard::isLate',
+      'Guard::a -> Guard::isOpen',
+      'Guard::a -> Guard::isReady',
+      'Guard::a -> Guard::isShown',
+    ]);
   });
 
   it('indexes a method wrapped in <cfprocessingdirective> and the calls it makes', () => {

@@ -100,6 +100,21 @@ CREATE TABLE IF NOT EXISTS unresolved_refs (
     FOREIGN KEY (from_node_id) REFERENCES nodes(id) ON DELETE CASCADE
 );
 
+-- Object members: the members of a named object literal that have no node of
+-- their own, by name (#3408). One row for each declaration that lists any, in
+-- the two strings search/object-member-names.ts describes; `owner` is that
+-- declaration's node, and the row goes when the node does. A node for each
+-- member was measured at seventeen times the index on a project of settings
+-- files, and this is thirty bytes a member where that is a thousand.
+-- Migration v17 adds it to existing databases, empty until the next full index.
+CREATE TABLE IF NOT EXISTS object_members (
+    id INTEGER PRIMARY KEY,
+    owner TEXT NOT NULL UNIQUE,
+    lines TEXT NOT NULL,
+    names TEXT NOT NULL,
+    FOREIGN KEY (owner) REFERENCES nodes(id) ON DELETE CASCADE
+);
+
 -- =============================================================================
 -- Indexes for Query Performance
 -- =============================================================================
@@ -123,6 +138,27 @@ CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(
     content='nodes',
     content_rowid='rowid'
 );
+
+-- The words of the listed member names (object_members). Which rows hold a
+-- word is all that is asked of it: the names of a row are then read for the
+-- member, so no positions and no sizes are kept. A row is inserted and deleted,
+-- never updated; the delete also runs when the owner's node is deleted or
+-- replaced (the foreign key's cascade fires it).
+CREATE VIRTUAL TABLE IF NOT EXISTS object_members_fts USING fts5(
+    names,
+    content='object_members',
+    content_rowid='id',
+    detail=none,
+    columnsize=0
+);
+
+CREATE TRIGGER IF NOT EXISTS object_members_ai AFTER INSERT ON object_members BEGIN
+    INSERT INTO object_members_fts(rowid, names) VALUES (NEW.id, NEW.names);
+END;
+
+CREATE TRIGGER IF NOT EXISTS object_members_ad AFTER DELETE ON object_members BEGIN
+    INSERT INTO object_members_fts(object_members_fts, rowid, names) VALUES ('delete', OLD.id, OLD.names);
+END;
 
 -- Triggers to keep FTS index in sync
 CREATE TRIGGER IF NOT EXISTS nodes_ai AFTER INSERT ON nodes BEGIN

@@ -91,17 +91,17 @@ export interface CppBraceScopes {
 }
 
 const NEWLINE = 10;
-const isBlank = (c: number): boolean => c === 32 || c === 9 || c === 13 || c === 12 || c === 11;
-const isWordStart = (c: number): boolean =>
+export const isBlank = (c: number): boolean => c === 32 || c === 9 || c === 13 || c === 12 || c === 11;
+export const isWordStart = (c: number): boolean =>
   (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c === 95 || c === 36 || c >= 128;
-const isDigit = (c: number): boolean => c >= 48 && c <= 57;
-const isWordChar = (c: number): boolean => isWordStart(c) || isDigit(c);
+export const isDigit = (c: number): boolean => c >= 48 && c <= 57;
+export const isWordChar = (c: number): boolean => isWordStart(c) || isDigit(c);
 const RAW_STRING_PREFIX = /^(?:u8|[uUL])?R$/;
 // A raw string's delimiter: up to 16 printable ASCII characters but `"`, `(`, `)` and `\`.
 const RAW_STRING_DELIMITER = /^[!#-'*-[\]-~]{0,16}$/;
 
 /** The end of a `//` comment starting at `i`: its newline (a `\` before it continues the comment). */
-function lineCommentEnd(source: string, i: number): number {
+export function lineCommentEnd(source: string, i: number): number {
   for (;;) {
     const nl = source.indexOf('\n', i);
     if (nl < 0) return source.length;
@@ -113,7 +113,7 @@ function lineCommentEnd(source: string, i: number): number {
 }
 
 /** Past whitespace and comments from `i`. */
-function skipBlank(source: string, i: number): number {
+export function skipBlank(source: string, i: number): number {
   const n = source.length;
   while (i < n) {
     const c = source.charCodeAt(i);
@@ -128,7 +128,7 @@ function skipBlank(source: string, i: number): number {
 }
 
 /** The end of the identifier at `i`, or -1 when none starts there. */
-function wordEnd(source: string, i: number): number {
+export function wordEnd(source: string, i: number): number {
   if (!isWordStart(source.charCodeAt(i))) return -1;
   let j = i + 1;
   while (j < source.length && isWordChar(source.charCodeAt(j))) j++;
@@ -148,7 +148,7 @@ function parenGroupEnd(source: string, i: number): number {
 }
 
 /** Past the string or character literal whose quote is at `i` (it stops at a newline). */
-function quotedEnd(source: string, i: number): number {
+export function quotedEnd(source: string, i: number): number {
   const quote = source.charCodeAt(i);
   let j = i + 1;
   while (j < source.length) {

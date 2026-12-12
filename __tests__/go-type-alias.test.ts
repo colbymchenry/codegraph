@@ -10,9 +10,9 @@
  * `interface` when it names a struct or interface literal. Each reference sits
  * on the type's name, where resolution reads a package qualifier back. A
  * generic alias (`type Set[T any] = …`, Go 1.24) has no rule in this grammar:
- * it parses as a `type_spec` around an error, so the kernel hands the file to
- * the wasm extractor, which reads it as an alias too, without its type
- * parameters.
+ * it parses as a `type_spec` around an error, which both extractors (the
+ * kernel from the same tree as the wasm one) read as an alias too, without its
+ * type parameters.
  *
  * Resolution treats the alias as the type it names. A bare `Event{}` or
  * `*Event` in its package links to the alias, a method called on an `*Event`
@@ -85,7 +85,7 @@ type Type = string
 type Word = uint
 `;
 
-/** Generic aliases: no grammar rule, so a parse error the kernel defers. */
+/** Generic aliases: no grammar rule, so a parse error (the kernel reads it as the reference does). */
 const GENERIC_SOURCE = `package clientv3
 
 type List[T any] struct {
@@ -219,15 +219,21 @@ describe('Go alias declarations are extracted', () => {
     });
   }
 
-  it.each([false, true])('a generic alias is an alias without its type parameters (wasm; CRLF: %s)', (crlf) => {
+  it.each([false, true])('a generic alias is an alias without its type parameters (CRLF: %s)', (crlf) => {
     const source = crlf ? GENERIC_SOURCE.replace(/\n/g, '\r\n') : GENERIC_SOURCE;
-    if (kernelAvailable) {
-      delete process.env.CODEGRAPH_KERNEL;
-      process.env.CODEGRAPH_KERNEL_LANGS = 'all';
-      // No grammar rule: a parse error, which the kernel leaves to wasm.
-      expect(tryKernelExtract('client/v3/set.go', source, 'go')).toBeNull();
-    }
     const result = extract('wasm', 'client/v3/set.go', source);
+    if (kernelAvailable) {
+      // No grammar rule: a parse error, which the kernel reads from the
+      // reference's own tree, to the same result.
+      const viaKernel = extract('kernel', 'client/v3/set.go', source);
+      const same = (r: ExtractionResult) => ({
+        nodes: r.nodes.map(({ updatedAt: _u, ...n }) => n),
+        edges: r.edges,
+        refs: r.unresolvedReferences,
+        errors: r.errors,
+      });
+      expect(same(viaKernel)).toEqual(same(result));
+    }
     expect(declarations(result)).toEqual(['struct List', 'type_alias Set', 'type_alias Items', 'type_alias Pairs']);
     expect(result.nodes.find((n) => n.name === 'Set')!.isExported).toBe(true);
     expect(typeRefs(result)).toEqual(['Items List', 'Pairs List']);

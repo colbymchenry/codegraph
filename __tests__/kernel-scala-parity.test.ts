@@ -21,7 +21,8 @@
  * TortureMisc: package objects/braced packages/self-types/super-ctor args/
  * unicode columns; TortureScript.sc: top-level statements from the FILE)
  * and their CRLF variants (derived in-memory — #1329), plus MISSING-only and
- * real-error defer pins and the #1823 grammar-bump pins.
+ * real-error parity pins (each with its defer pin outside ASCII) and the
+ * #1823 grammar-bump pins.
  *
  * The full-repo sweeps live in scripts/kernel-parity.mjs (os-lib/cats +
  * scala3 compiler/src + library/src with --max-deferral 0.3); this suite
@@ -161,24 +162,44 @@ describe.skipIf(!kernelBuilt)('kernel Scala extraction parity', () => {
     );
   });
 
-  it('a hasError flag without ERROR nodes defers (MISSING-only tree)', () => {
-    // A tree whose only defect is a MISSING node: hasError is true, yet there
-    // is no ERROR node to find. The kernel must defer on the FLAG.
-    const missingOnly = 'object O { val x = }\n';
+  // Since the kernel reads Scala trees with errors (policy Ascii,
+  // docs/design/kernel-error-trees.md), a broken all-ASCII file is the kernel's
+  // and equals the reference, its errors too; the same text with a character
+  // outside ASCII still defers.
+  const withWide = (s: string): string => `${s}// é\n`;
+  function assertErrorsParity(filePath: string, source: string): void {
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
-    expect(tryKernelExtract('src/missing.scala', missingOnly, 'scala')).toBeNull();
+    const viaKernel = tryKernelExtract(filePath, source, 'scala');
+    process.env.CODEGRAPH_KERNEL = '0';
+    const viaWasm = extractFromSource(filePath, source, 'scala');
+    delete process.env.CODEGRAPH_KERNEL;
+    expect(viaKernel!.errors, `${filePath}: errors`).toEqual(viaWasm.errors);
+  }
+
+  it('a hasError flag without ERROR nodes (MISSING-only tree) is read at parity; outside ASCII it defers', () => {
+    // A tree whose only defect is a MISSING node: hasError is true, yet there
+    // is no ERROR node to find. The kernel reads it as the reference does.
+    const missingOnly = 'object O { val x = }\n';
+    assertParity('src/missing.scala', missingOnly, 1);
+    assertErrorsParity('src/missing.scala', missingOnly);
     process.env.CODEGRAPH_KERNEL = '0';
     const viaWasm = extractFromSource('src/missing.scala', missingOnly, 'scala');
     delete process.env.CODEGRAPH_KERNEL;
     expect(viaWasm.nodes.some((n) => n.kind === 'file')).toBe(true);
+    // The same tree with a character outside ASCII defers on the FLAG.
+    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+    expect(withWide(missingOnly)).not.toBe(missingOnly);
+    expect(tryKernelExtract('src/missing-wide.scala', withWide(missingOnly), 'scala')).toBeNull();
   });
 
-  it('real parse errors defer', () => {
+  it('real parse errors are read at parity; outside ASCII they defer', () => {
     const broken = 'class A {\n  def f( = 1\n}\n';
+    assertParity('src/broken.scala', broken, 1);
+    assertErrorsParity('src/broken.scala', broken);
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
-    expect(tryKernelExtract('src/broken.scala', broken, 'scala')).toBeNull();
+    expect(tryKernelExtract('src/broken-wide.scala', withWide(broken), 'scala')).toBeNull();
   });
 
   it('Scala 3 syntax the old grammar pin rejected now parses on both paths', () => {

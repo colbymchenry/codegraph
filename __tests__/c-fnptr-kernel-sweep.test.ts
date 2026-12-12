@@ -211,4 +211,51 @@ void fire(struct hook *h, int v) { h->func(v); }
     // inline-TABLE var check (`^\s*(\w+)`) — no candidate, like the JS scan.
     expect(out.inlineTags).toEqual([]);
   });
+  it('a native scan that throws mid-way falls back to the JS sweep: the same edges, one warning', async () => {
+    // More files than one native batch (16), so the scan fails after its
+    // first batch has already been merged.
+    for (let i = 0; i < 40; i++) {
+      write(`m${i}.c`, `
+#include "shared.h"
+static int on_${i}_a(int x) { return x + ${i}; }
+static int on_${i}_b(int x) { return x - ${i}; }
+static struct handler table_${i}[] = { { "a", on_${i}_a }, { "b", on_${i}_b } };
+int run_${i}(struct handler *h, int x) { return h->fn(x); }
+`);
+    }
+    write('shared.h', 'typedef int handler_fn(int x);\nstruct handler { const char *name; handler_fn *fn; };\n');
+
+    process.env.CODEGRAPH_KERNEL_CFNPTR = '0';
+    const js = await indexAndCollect();
+    delete process.env.CODEGRAPH_KERNEL_CFNPTR;
+    expect(js.edges.length).toBeGreaterThan(40);
+
+    const k = kernel!;
+    const real = k.cfnptrScanFiles!;
+    let calls = 0;
+    k.cfnptrScanFiles = (files) => {
+      calls++;
+      if (calls > 1) throw new Error('kernel panic: provoked by the test');
+      return real.call(k, files);
+    };
+    const stderr = process.stderr.write.bind(process.stderr);
+    const written: string[] = [];
+    process.stderr.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+      written.push(String(chunk));
+      return (stderr as (...a: unknown[]) => boolean)(chunk, ...rest);
+    }) as typeof process.stderr.write;
+    let fallback: { edges: EdgeRow[]; nodes: number };
+    try {
+      fallback = await indexAndCollect();
+    } finally {
+      k.cfnptrScanFiles = real;
+      process.stderr.write = stderr;
+    }
+    expect(calls).toBeGreaterThan(1);
+    expect(fallback.edges).toEqual(js.edges);
+    expect(fallback.nodes).toBe(js.nodes);
+    const warnings = written.filter((w) => w.includes('cFnPtr scan failed'));
+    expect(warnings.length).toBe(1);
+    expect(warnings.every((w) => w.startsWith('[codegraph-kernel] ') && w.includes('falling back to the JS sweep'))).toBe(true);
+  });
 });

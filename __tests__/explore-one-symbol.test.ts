@@ -369,3 +369,237 @@ describe('the answer for one Rust function with unit tests', () => {
     expect(text).toMatch(/\*\*In tests\*\* \(1 site, 1 file\)\n- `src\/store\.rs`: `checks_create_note` \(7\)/);
   });
 });
+
+/**
+ * A dotted name that only a test's stand-in defines under that spelling
+ * (#3428). `res.send = function send(body) {…}` is the project's `send`; a test
+ * that builds `var res = { send: function (val) {…} }` defines a `res.send`
+ * of its own, and that is the only node the dotted name finds. Answered as one
+ * symbol, the test's mock was the whole answer and the project's function was
+ * not mentioned.
+ */
+describe('a dotted name that only a test mock spells', () => {
+  let p: Project | undefined;
+
+  beforeAll(async () => {
+    p = await project('codegraph-one-symbol-mock-', {
+      'lib/response.js': [
+        'var res = Object.create(null);',
+        '',
+        'res.send = function send(body) {',
+        '  return body;',
+        '};',
+        '',
+        'res.json = function json(obj) {',
+        '  return this.send(JSON.stringify(obj));',
+        '};',
+        '',
+        'module.exports = res;',
+        '',
+      ].join('\n'),
+      'test/router.js': [
+        'var res = {',
+        '  send: function (val) {',
+        '    return val;',
+        '  }',
+        '};',
+        '',
+        "res.send('x');",
+        '',
+        'var fake = {',
+        '  onlyInTests: function (val) {',
+        '    return val;',
+        '  }',
+        '};',
+        '',
+        "fake.onlyInTests('y');",
+        '',
+      ].join('\n'),
+    });
+  }, 120_000);
+
+  afterAll(() => destroy(p));
+
+  it('answers with the project\'s own definition, not only the mock', async () => {
+    const text = await explore(p!, 'res.send');
+    expect(text).toContain('lib/response.js');
+    expect(text).toContain('res.send = function send(body) {');
+    expect(text).not.toMatch(/defined at `test\/router\.js:\d+`; no references outside tests/);
+  });
+
+  it('still answers a dotted name that really is defined only in tests as that one symbol', async () => {
+    const text = await explore(p!, 'fake.onlyInTests');
+    expect(text).toMatch(/\*\*`fake\.onlyInTests`\*\* \(function\) — defined at `test\/router\.js:\d+`/);
+  });
+});
+
+
+/**
+ * A linked function's other lines that name the definition are sites too (a
+ * type annotation beside the call, a second read of a constant). A line that
+ * names an attribute, a field or a member of something else that is only
+ * spelled the same is not (#3431): `self.prompt` is not the function `prompt`.
+ */
+describe('a line that names an attribute spelled like the definition', () => {
+  const projects: Project[] = [];
+  const build = async (prefix: string, files: Record<string, string>): Promise<Project> => {
+    const p = await project(prefix, files);
+    projects.push(p);
+    return p;
+  };
+  const text = (...lines: string[]): string => lines.join('\n') + '\n';
+  /** The lines under one heading of the answer, e.g. "Used by". */
+  const listed = (answer: string, heading: string): string[] => {
+    const lines = answer.split('\n');
+    const at = lines.findIndex((l) => l.startsWith(`**${heading}**`));
+    if (at < 0) return [];
+    const out: string[] = [];
+    for (let i = at + 1; i < lines.length && lines[i]!.startsWith('- '); i++) out.push(lines[i]!);
+    return out;
+  };
+
+  afterAll(() => { for (const p of projects) destroy(p); });
+
+  it('does not count `self.prompt` as a use of the function `prompt` (the report)', async () => {
+    const p = await build('codegraph-one-symbol-attr-py-', {
+      'pkg/__init__.py': '',
+      'pkg/termui.py': text('def prompt(text):', '    return input(text)'),
+      'pkg/core.py': text(
+        'from .termui import prompt',
+        '',
+        '',
+        'class Option:',
+        '    def __init__(self, text):',
+        '        self.prompt = text',
+        '',
+        '    def prompt_for_value(self):',
+        '        assert self.prompt is not None',
+        '        label = self.prompt.strip()',
+        '        return prompt(label)',
+      ),
+    });
+    const answer = await explore(p, 'prompt');
+    expect(answer).toContain('1 site in 1 file depends on it');
+    expect(listed(answer, 'Called by')).toEqual([expect.stringContaining('`pkg/core.py:11`: `return prompt(label)`')]);
+    expect(listed(answer, 'Used by')).toEqual([]);
+    expect(answer).not.toContain('self.prompt');
+  }, 120_000);
+
+  it('keeps a type annotation, a second read and a spread; drops a member of another value (TypeScript)', async () => {
+    const p = await build('codegraph-one-symbol-attr-ts-', {
+      'src/widget.ts': text('export class Widget {', '  size = 1;', '}', '', 'export const MAX_ITEMS = 10;'),
+      'src/use.ts': text(
+        "import { MAX_ITEMS, Widget } from './widget';",
+        '',
+        'export function build(holder: any): number {',
+        '  const first = new Widget();',
+        '  const second: Widget = first;',
+        '  return holder.Widget + holder?.Widget + second.size;',
+        '}',
+        '',
+        'export function clamp(n: number, box: any): number {',
+        '  if (n > MAX_ITEMS) return 0;',
+        '  const again = MAX_ITEMS + 1;',
+        '  const rest = [...[MAX_ITEMS]];',
+        '  return box.MAX_ITEMS + again + rest.length;',
+        '}',
+      ),
+    });
+    const widget = await explore(p, 'Widget');
+    expect(listed(widget, 'Instantiated by')).toEqual([expect.stringContaining('`src/use.ts:4`')]);
+    expect(listed(widget, 'Used by')).toEqual([expect.stringContaining('`src/use.ts:5`: `const second: Widget = first;`')]);
+    const max = await explore(p, 'MAX_ITEMS');
+    expect(listed(max, 'Used by').map((l) => /`src\/use\.ts:(\d+)`/.exec(l)?.[1])).toEqual(['10', '11', '12']);
+  }, 120_000);
+
+  it('keeps a use written with the definition\'s package or module in front (Go, Rust)', async () => {
+    const go = await build('codegraph-one-symbol-attr-go-', {
+      'go.mod': text('module example.com/app', '', 'go 1.21'),
+      'binding/binding.go': text('package binding', '', 'func Query(s string) string { return s }'),
+      'app/app.go': text(
+        'package app',
+        '',
+        'import "example.com/app/binding"',
+        '',
+        'type Ctx struct{ Query string }',
+        '',
+        'func Run(c Ctx) string {',
+        '\ta := binding.Query("x")',
+        '\tf := binding.Query',
+        '\treturn a + f("y") + c.Query',
+        '}',
+      ),
+    });
+    const query = await explore(go, 'Query');
+    expect(query).toContain('2 sites in 1 file depend on it');
+    expect(listed(query, 'Used by')).toEqual([expect.stringContaining('`app/app.go:9`: `f := binding.Query`')]);
+
+    const rust = await build('codegraph-one-symbol-attr-rs-', {
+      'Cargo.toml': text('[package]', 'name = "app"', 'version = "0.1.0"', 'edition = "2021"'),
+      'src/limits.rs': text('pub const LIMIT: usize = 5;'),
+      'src/main.rs': text(
+        'mod limits;',
+        'use limits::LIMIT;',
+        '',
+        'struct Cfg { size: usize }',
+        '',
+        'fn total(c: &Cfg, other: &Other) -> usize {',
+        '    let mut n = 0;',
+        '    for i in 0..LIMIT { n += i; }',
+        '    let again = limits::LIMIT;',
+        '    n + again + c.size + other.LIMIT',
+        '}',
+        '',
+        'struct Other { LIMIT: usize }',
+        '',
+        'fn main() {}',
+      ),
+    });
+    const limit = await explore(rust, 'LIMIT');
+    const used = listed(limit, 'Used by').map((l) => /`src\/main\.rs:(\d+)`/.exec(l)?.[1]);
+    expect(used).toContain('8'); // a range's end: `0..LIMIT`
+    expect(used).toContain('9'); // through its module: `limits::LIMIT`
+    expect(used).not.toContain('10'); // a field of another value: `other.LIMIT`
+  }, 120_000);
+
+  it('drops an instance variable and a `->` member (Ruby, C++)', async () => {
+    const ruby = await build('codegraph-one-symbol-attr-rb-', {
+      'lib/termui.rb': text('def prompt(text)', '  text', 'end'),
+      'lib/option.rb': text(
+        "require_relative 'termui'",
+        '',
+        'class Option',
+        '  def ask(label)',
+        '    @prompt = label',
+        '    value = prompt(label)',
+        '    value + @prompt',
+        '  end',
+        'end',
+      ),
+    });
+    const rb = await explore(ruby, 'prompt');
+    expect(rb).toContain('1 site in 1 file depends on it');
+    expect(listed(rb, 'Used by')).toEqual([]);
+
+    const cpp = await build('codegraph-one-symbol-attr-cpp-', {
+      'src/termui.h': text('#pragma once', 'int prompt(int x);'),
+      'src/termui.cpp': text('#include "termui.h"', 'int prompt(int x) { return x; }'),
+      'src/use.cpp': text(
+        '#include "termui.h"',
+        '',
+        'struct Opt { int prompt; };',
+        '',
+        'int ask(Opt* o, Opt& r) {',
+        '    int a = prompt(1);',
+        '    int b = o->prompt;',
+        '    int c = r.prompt;',
+        '    int d = ::prompt(2);',
+        '    return a + b + c + d;',
+        '}',
+      ),
+    });
+    const cc = await explore(cpp, 'prompt');
+    expect(listed(cc, 'Called by').map((l) => /`src\/use\.cpp:(\d+)`/.exec(l)?.[1])).toEqual(['6', '9']);
+    expect(listed(cc, 'Used by')).toEqual([]);
+  }, 120_000);
+});

@@ -59,15 +59,48 @@ export function indexParseBudgetMs(contentLength: number): number {
 }
 
 /**
+ * The most UTF-16 units web-tree-sitter hands the parser from one read: its
+ * input buffer is 10 KiB, two bytes of which hold a terminator, and both the
+ * copy into it and the C side's read length stop there.
+ */
+export const PARSE_CHUNK_UNITS = (10 * 1024 - 2) / 2;
+
+/**
  * `parser.parse(source)`, or null when it runs past the budget. A cancelled
  * parse is reset: the parser would otherwise resume it on its next parse,
  * of whatever file that is.
+ *
+ * The source goes in through a callback, not as the string. Given a string,
+ * the runtime copies the rest of the file from wherever the lexer asks and
+ * keeps the first PARSE_CHUNK_UNITS, so a read could end between the two
+ * halves of a character outside the Basic Multilingual Plane; the lexer then
+ * decoded two lone surrogates where the file has one character, and a
+ * mathematical letter used as a name was a parse error. A read here ends
+ * before a high surrogate whose low half would not fit. Once the parse is
+ * over, the same callback is what the tree reads `node.text` from, and it
+ * then returns the rest of the source, as the string form does, so a large
+ * node's text is one slice and not many reads joined.
  */
 export function parseWithinBudget(parser: Parser, source: string, budgetMs = REQUEST_PARSE_BUDGET_MS): Tree | null {
   const deadline = Date.now() + budgetMs;
   // The runtime hands the callback's return value to the parser: `true` cancels.
   const cancel = (() => Date.now() > deadline) as unknown as () => void;
-  const tree = parser.parse(source, null, { progressCallback: cancel }) ?? null;
+  let parsing = true;
+  const read = (index: number): string => {
+    if (!parsing) return source.slice(index);
+    let end = index + PARSE_CHUNK_UNITS;
+    if (end < source.length) {
+      const last = source.charCodeAt(end - 1);
+      if (last >= 0xd800 && last <= 0xdbff) end--;
+    }
+    return source.slice(index, end);
+  };
+  let tree: Tree | null;
+  try {
+    tree = parser.parse(read, null, { progressCallback: cancel }) ?? null;
+  } finally {
+    parsing = false;
+  }
   if (!tree) parser.reset();
   return tree;
 }
