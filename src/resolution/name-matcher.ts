@@ -3941,6 +3941,31 @@ interface GoScopeIndex {
   scopes: Map<string, Array<[number, number, GoDecl]>>;
   /** Whether the file declares a generic function or method, read on demand. */
   generic?: boolean;
+  /**
+   * Each block's `case` / `default` clause lines, by the block's opening brace, read on demand:
+   * the offset of the line feed before each, in order.
+   */
+  clauses?: Map<number, number[]>;
+  /** Each name's scopes arranged for {@link goLocalDeclAt}, read on demand. */
+  finders?: Map<string, GoScopeFinder>;
+  /** Each name's parameters and locals with their scopes, by the block that declares them, read on demand. */
+  blockScopes?: Map<string, Map<number, Array<[number, number, GoDecl]>>>;
+}
+
+/**
+ * A name's scopes arranged so that the one around an offset is found without reading them all:
+ * a file whose every function declares `err` has as many scopes of it as functions.
+ */
+interface GoScopeFinder {
+  /** The scopes by start; of two that start together, the one {@link goScopesOf} lists first comes last. */
+  sorted: Array<[number, number, GoDecl]>;
+  /** The least power of two that holds them all. */
+  size: number;
+  /**
+   * A tree of the greatest end: `ends[size + k]` is `sorted[k]`'s, and `ends[i]` the greater of
+   * `ends[2 * i]` and `ends[2 * i + 1]`.
+   */
+  ends: number[];
 }
 
 interface GoDecl {
@@ -3991,11 +4016,44 @@ function goLocalDecl(name: string, ref: Pick<UnresolvedRef, 'filePath' | 'line' 
 
 /** {@link goLocalDecl}, at an offset of the file `index` reads. */
 function goLocalDeclAt(index: GoScopeIndex, name: string, at: number): GoDecl | undefined {
-  let found: [number, number, GoDecl] | undefined;
-  for (const scope of goScopesOf(index, name)) {
-    if (at > scope[0] && at < scope[1] && (!found || scope[0] > found[0])) found = scope;
+  // Of the scopes around `at`, the one that starts last; of several that start together, the
+  // first goScopesOf lists. Those that start before `at` are the first `count` of the sorted
+  // ones, and the last of them that ends after `at` is that scope.
+  const { sorted, size, ends } = goScopeFinder(index, name);
+  let count = 0;
+  for (let hi = sorted.length; count < hi;) {
+    const mid = (count + hi) >> 1;
+    if (sorted[mid]![0] < at) count = mid + 1;
+    else hi = mid;
   }
-  return found?.[2];
+  if (count === 0) return undefined;
+  let i = size + count - 1;
+  if (ends[i]! > at) return sorted[count - 1]![2];
+  for (; i > 1; i >>= 1) {
+    if ((i & 1) === 0 || !(ends[i - 1]! > at)) continue;
+    // The scopes under the node to the left all start earlier: down to the last that ends after `at`.
+    i -= 1;
+    while (i < size) i = ends[2 * i + 1]! > at ? 2 * i + 1 : 2 * i;
+    return sorted[i - size]![2];
+  }
+  return undefined;
+}
+
+/** {@link GoScopeFinder} of `name`, built once a file. */
+function goScopeFinder(index: GoScopeIndex, name: string): GoScopeFinder {
+  const hit = index.finders?.get(name);
+  if (hit) return hit;
+  const scopes = goScopesOf(index, name);
+  const order = scopes.map((_, k) => k).sort((a, b) => scopes[a]![0] - scopes[b]![0] || b - a);
+  const sorted = order.map((k) => scopes[k]!);
+  let size = 1;
+  while (size < sorted.length) size *= 2;
+  const ends = new Array<number>(2 * size).fill(-Infinity);
+  for (let k = 0; k < sorted.length; k++) ends[size + k] = sorted[k]![1];
+  for (let i = size - 1; i >= 1; i--) ends[i] = Math.max(ends[2 * i]!, ends[2 * i + 1]!);
+  const finder: GoScopeFinder = { sorted, size, ends };
+  (index.finders ??= new Map()).set(name, finder);
+  return finder;
 }
 
 /**
@@ -4011,12 +4069,32 @@ function goRedeclared(index: GoScopeIndex, name: string, local: GoDecl): GoDecl 
   const block = goBlockAt(index, local.at);
   if (!block) return undefined;
   let found: GoDecl | undefined;
-  for (const [from, to, d] of goScopesOf(index, name)) {
+  for (const [from, to, d] of goBlockScopes(index, name).get(block[0]) ?? []) {
     if (d === local || local.at <= from || local.at >= to) continue;
-    const same = d.kind === 'param' ? d.body === block[0] : d.kind === 'local' && goBlockAt(index, d.at)?.[0] === block[0];
-    if (same && (!found || d.at > found.at)) found = d;
+    if (!found || d.at > found.at) found = d;
   }
   return found;
+}
+
+/**
+ * `name`'s parameters and locals with their scopes, by the block that declares them (a
+ * parameter's is its function's body), each block's in the order {@link goScopesOf} lists them:
+ * a redeclaration is looked for among its own block's, not among every scope of the name.
+ */
+function goBlockScopes(index: GoScopeIndex, name: string): Map<number, Array<[number, number, GoDecl]>> {
+  const hit = index.blockScopes?.get(name);
+  if (hit) return hit;
+  const byBlock = new Map<number, Array<[number, number, GoDecl]>>();
+  for (const scope of goScopesOf(index, name)) {
+    const d = scope[2];
+    const block = d.kind === 'param' ? d.body : d.kind === 'local' ? goBlockAt(index, d.at)?.[0] : undefined;
+    if (block === undefined) continue;
+    const list = byBlock.get(block);
+    if (list) list.push(scope);
+    else byBlock.set(block, [scope]);
+  }
+  (index.blockScopes ??= new Map()).set(name, byBlock);
+  return byBlock;
 }
 
 /**
@@ -4365,18 +4443,41 @@ function goScopesOf(index: GoScopeIndex, name: string): Array<[number, number, G
     }
     const from = goStatementEnd(index.code, d.at);
     let to = block[1];
-    // A `case` clause's names, header or body, end at the next clause.
-    {
-      const clause = /\n[ \t]*(?:case\b|default[ \t]*:)/g;
-      clause.lastIndex = from;
-      for (let m = clause.exec(index.code); m && m.index < to; m = clause.exec(index.code)) {
-        if (goBlockAt(index, m.index + 1)?.[0] === block[0]) { to = m.index; break; }
+    // A `case` clause's names, header or body, end at the next clause of their block.
+    const lines = goClauseLines(index).get(block[0]);
+    if (lines) {
+      let k = 0;
+      for (let hi = lines.length; k < hi;) {
+        const mid = (k + hi) >> 1;
+        if (lines[mid]! < from) k = mid + 1;
+        else hi = mid;
       }
+      if (k < lines.length && lines[k]! < to) to = lines[k]!;
     }
     if (from < to) scopes.push([from, to, d]);
   }
   index.scopes.set(name, scopes);
   return scopes;
+}
+
+/**
+ * Each block's `case` / `default` clause lines, by the block's opening brace: the offset of the
+ * line feed before each, in order. Read once a file: a search from each declaration ran to the
+ * next clause line anywhere in the file, so a file with none was read once a declaration.
+ */
+function goClauseLines(index: GoScopeIndex): Map<number, number[]> {
+  if (index.clauses) return index.clauses;
+  const clauses = new Map<number, number[]>();
+  const clause = /\n[ \t]*(?:case\b|default[ \t]*:)/g;
+  for (let m = clause.exec(index.code); m; m = clause.exec(index.code)) {
+    const block = goBlockAt(index, m.index + 1)?.[0];
+    if (block === undefined) continue;
+    const list = clauses.get(block);
+    if (list) list.push(m.index);
+    else clauses.set(block, [m.index]);
+  }
+  index.clauses = clauses;
+  return clauses;
 }
 
 /**
