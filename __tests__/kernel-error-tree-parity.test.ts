@@ -215,7 +215,7 @@ function damaged(text: string, wide: boolean): string[] {
 function wasmDump(language: Language, text: string): string {
   const parser = getParser(language);
   if (!parser) throw new Error(`no wasm parser for ${language}`);
-  const tree = parseWithinBudget(parser, text, BUDGET_MS);
+  const tree = parseWithinBudget(parser, text, language, BUDGET_MS);
   if (!tree) throw new Error(`the wasm parse of a ${language} text timed out`);
   const out = [tree.rootNode.hasError ? 'E' : 'C'];
   const c = tree.walk();
