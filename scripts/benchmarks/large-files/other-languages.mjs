@@ -99,6 +99,11 @@ const CASES = {
   'solidity/members': () => one('src/Big.sol', fill((i) => `  function thing${i}(uint name) public pure returns (uint) {\n    uint value = helper(name);\n    return thing${p(i)}(value);\n  }\n\n`, 'pragma solidity ^0.8.0;\n\ncontract Big {\n  function helper(uint x) internal pure returns (uint) { return x; }\n\n', '}\n')),
   'terraform/resources': () => one('main.tf', fill((i) => `variable "name${i}" {\n  type = string\n}\n\nresource "null_resource" "thing${i}" {\n  triggers = {\n    value = var.name${i}\n    prev  = null_resource.thing${p(i)}.id\n  }\n}\n\n`)),
   'nix/bindings': () => one('default.nix', fill((i) => `  thing${i} = name: let value = helper name; in thing${p(i)} value;\n`, '{ pkgs }:\nlet\n  helper = x: x;\n', 'in { inherit thing0; }\n')),
+  'haskell/mixed': () => one('src/Big.hs', fill((i) => `-- | Thing ${i}.\nthing${i} :: Int -> Int\nthing${i} 0 = helper 0\nthing${i} n = thing${p(i)} $ helper n\n\n`, 'module Big where\n\nhelper :: Int -> Int\nhelper x = x\n\n')),
+  // A class of the file's and Prelude's Show, an instance of each per type, and a call to each
+  // method per type: every call has as many same-named instance methods as the file has types.
+  'haskell/instances': () => one('src/Big.hs', fill((i) => `data T${i} = T${i}\n\ninstance Pretty T${i} where\n  pretty T${i} = "t${i}"\n\ninstance Show T${i} where\n  show T${i} = "T${i}"\n\nuse${i} :: T${i} -> String\nuse${i} t = pretty t ++ show t\n\n`, 'module Big where\n\nclass Pretty a where\n  pretty :: a -> String\n\n')),
+  'daml/templates': () => one('daml/Big.daml', fill((i) => `-- | Thing ${i}.\ntemplate Thing${i} with\n    owner${i} : Party\n    size${i} : Int\n  where\n    signatory owner${i}\n    choice Grow${i} : ContractId Thing${i}\n      with by : Int\n      controller owner${i}\n      do create this with size${i} = helper (size${i} + by)\n\n`, 'module Big where\n\nhelper : Int -> Int\nhelper x = x\n\n')),
   'mybatis/mapper': () => ({ files: {
     'src/main/java/x/BigMapper.java': `package x;\n\npublic interface BigMapper {\n${Array.from({ length: Math.min(2000, count(90)) }, (_, i) => `  Object find${i}(int id);\n`).join('')}}\n`,
     'src/main/resources/x/BigMapper.xml': fill((i) => `  <select id="find${i}" resultType="x.Thing">\n    select * from things where id = #{id} and n = ${i}\n  </select>\n`, '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">\n<mapper namespace="x.BigMapper">\n', '</mapper>\n'),
@@ -114,6 +119,8 @@ const CASES = {
   'erlang/hex': () => one('src/big.erl', `-module(big).\n-export([use/0]).\n\nblob() -> "${hex()}".\n\nuse() -> length(blob()).\n`),
   'terraform/hex': () => one('main.tf', `locals {\n  blob = "${hex()}"\n}\n\noutput "n" {\n  value = length(local.blob)\n}\n`),
   'nix/hex': () => one('default.nix', `{ pkgs }:\nlet\n  blob = "${hex()}";\nin { inherit blob; }\n`),
+  'haskell/hex': () => one('src/Big.hs', `module Big where\n\nblob :: String\nblob = "${hex()}"\n\nuse :: Int\nuse = length blob\n`),
+  'daml/hex': () => one('daml/Big.daml', `module Big where\n\nblob : Text\nblob = "${hex()}"\n\nuse : Int\nuse = length blob\n`),
   'cobol/comments': () => one('src/BIG.cbl', '       IDENTIFICATION DIVISION.\n       PROGRAM-ID. BIG.\n       PROCEDURE DIVISION.\n       MAIN-PARA.\n           STOP RUN.\n' + fill((i) => `      * a line of commentary, number ${i}\n`)),
   'pascal/comments': () => one('src/Big.pas', 'unit Big;\ninterface\nfunction Helper(X: string): string;\nimplementation\nfunction Helper(X: string): string;\nbegin\n  Result := X;\nend;\n' + fill((i) => `// a line of commentary, number ${i}\n`) + 'end.\n'),
   'vbnet/comments': () => one('src/Big.vb', 'Public Module Big\n  Public Function Use() As Integer\n    Return 1\n  End Function\nEnd Module\n' + fill((i) => `' a line of commentary, number ${i}\n`)),
@@ -122,6 +129,8 @@ const CASES = {
   'solidity/comments': () => one('src/Big.sol', 'pragma solidity ^0.8.0;\ncontract Big {\n  function use() public pure returns (uint) { return 1; }\n}\n' + fill((i) => `// a line of commentary, number ${i}\n`)),
   'terraform/comments': () => one('main.tf', 'variable "name" {\n  type = string\n}\n' + fill((i) => `# a line of commentary, number ${i}\n`)),
   'nix/comments': () => one('default.nix', '{ pkgs }:\n' + fill((i) => `# a line of commentary, number ${i}\n`) + '{ x = 1; }\n'),
+  'haskell/comments': () => one('src/Big.hs', 'module Big where\n\nuse :: Int\nuse = 1\n' + fill((i) => `-- a line of commentary, number ${i}\n`)),
+  'daml/comments': () => one('daml/Big.daml', 'module Big where\n\nuse : Int\nuse = 1\n' + fill((i) => `-- a line of commentary, number ${i}\n`)),
 
   // --- many small files that reuse the same type names --------------------------------------------
   // A compiler's test suite: thousands of independent files each declaring its own `P`, `P1`, `C`

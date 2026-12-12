@@ -51,6 +51,8 @@ const WASM_GRAMMAR_FILES: Record<GrammarLanguage, string> = {
   terraform: 'tree-sitter-terraform.wasm',
   arkts: 'tree-sitter-arkts.wasm',
   nix: 'tree-sitter-nix.wasm',
+  haskell: 'tree-sitter-haskell.wasm',
+  daml: 'tree-sitter-daml.wasm',
 };
 
 /**
@@ -142,6 +144,15 @@ export const EXTENSION_MAP: Record<string, Language> = {
   '.cu': 'cpp',
   '.cuh': 'cpp',
   '.nix': 'nix',
+  // Haskell. `.hs` only: tree-sitter-haskell has no literate-Haskell
+  // (`.lhs`) support -- bird-track and LaTeX styles would parse as garbage,
+  // so leaving them unmapped keeps them out of the index entirely.
+  '.hs': 'haskell',
+  // Daml (Digital Asset Modeling Language) -- Haskell-derived, but its own
+  // grammar: `template`/`choice`/`with` blocks are not valid Haskell, and
+  // the Haskell grammar drops them into ERROR nodes (6.5% clean parse on a
+  // real Daml codebase vs 91.4% with this grammar).
+  '.daml': 'daml',
   // XML: file-level tracking; the MyBatis extractor matches `<mapper namespace="...">`
   // shape and emits SQL-statement nodes (other XML returns empty).
   '.xml': 'xml',
@@ -454,6 +465,16 @@ const VENDORED_WASM_LANGS: ReadonlySet<GrammarLanguage> = new Set([
   // The kernel compiles the same-commit vendored C (codegraph-kernel/grammars/
   // dart); crates.io tree-sitter-dart is a different-lineage fork (rejected).
   'dart',
+  // tree-sitter/tree-sitter-haskell v0.24.1 (ABI 14), which tree-sitter-wasms
+  // does not build: `tree-sitter build --wasm` over the tag's checked-in
+  // parser.c and scanner.c, no `generate`. Not kernel-routed, so the
+  // kernel-grammar-parity gate does not apply.
+  'haskell',
+  // ProtasSemyon/tree-sitter-daml 0.1.0 (MIT, ABI 15), a fork of
+  // tree-sitter-haskell that tree-sitter-wasms does not build: `tree-sitter
+  // build --wasm` over the release's checked-in sources, no `generate`. Not
+  // kernel-routed, so the kernel-grammar-parity gate does not apply.
+  'daml',
 ]);
 
 /** Absolute path of a language's grammar WASM (vendored or tree-sitter-wasms). */
@@ -1176,6 +1197,8 @@ export function getLanguageDisplayName(language: Language): string {
     objc: 'Objective-C',
     solidity: 'Solidity',
     nix: 'Nix',
+    haskell: 'Haskell',
+    daml: 'Daml',
     yaml: 'YAML',
     twig: 'Twig',
     xml: 'XML',
