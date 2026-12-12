@@ -83,6 +83,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Text passed in directly that holds half of a surrogate pair is now read the same way by the native engine and the TypeScript engine.
 - Indexing a C, C++ or Objective-C file made of thousands of macro invocations, or of macros alone on their lines, no longer slows down with the square of its size.
 - Indexing a project that ships a large compiled JavaScript bundle, such as a Flutter web build, no longer takes minutes.
+- TypeScript and JavaScript: a value whose name starts with `_`, such as `_ky.create()`, is no longer linked to a static method of the class it is named like, the same as `ky.create()`, and a sync that makes a method `static`, or stops it being one, now gives the same calls as indexing the project again. Thanks @inth3shadows for the report. (#3438)
 
 
 ## [1.6.7] - 2026-11-30
