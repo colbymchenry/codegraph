@@ -50,6 +50,9 @@ function isLowValueFile(filePath: string, generated?: ReadonlySet<string>): bool
 
 const SQLITE_PARAM_CHUNK_SIZE = 500;
 
+/** The TS/JS languages, as a SQL list: the name matcher's JS_FAMILY. */
+const JS_FAMILY_SQL = "'typescript', 'tsx', 'javascript', 'jsx', 'vue', 'svelte', 'astro'";
+
 /** The outgoing edges past which a walk reads only those to the kinds it keeps (getOutgoingEdgesToKinds). */
 const WIDE_NODE_EDGES = 256;
 /** Sorts after every id: the last character there is, twice. */
@@ -6200,16 +6203,23 @@ export class QueryBuilder {
       const chunk = filePaths.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
       const placeholders = chunk.map(() => '?').join(',');
       const rows = this.db
-        .prepare(`SELECT file_path, name, SUM(language = 'python' AND kind IN ('function', 'method')) AS python_defs
+        .prepare(`SELECT file_path, name, SUM(language = 'python' AND kind IN ('function', 'method')) AS python_defs,
+                         GROUP_CONCAT(CASE WHEN kind = 'method' AND is_static = 1 AND language IN (${JS_FAMILY_SQL})
+                                      THEN qualified_name END, char(3)) AS js_statics
                     FROM nodes WHERE file_path IN (${placeholders}) AND NOT ${OBJECT_DATA_MEMBER_SQL} GROUP BY file_path, name`)
-        .all(...chunk) as Array<{ file_path: string; name: string; python_defs: number }>;
+        .all(...chunk) as Array<{ file_path: string; name: string; python_defs: number; js_statics: string | null }>;
       // NUL-joined: a path or a symbol name can contain a space, never a NUL.
       // A Python name a file defines more than once (typing.overload stubs and
       // the def below them) also counts its defs, behind a \u0001 in the file's
       // half: adding or removing the implementation moves every call to the
       // name (#2963) while the set of names stays the same.
+      // A TS/JS method that becomes `static`, or stops being one, changes the
+      // owners listed behind a \u0002: a value's call never reaches a static
+      // method (#3429), so the edit moves calls to the name while the set of
+      // names stays the same (#3438).
       for (const row of rows) {
-        const file = row.python_defs > 1 ? `${row.file_path}\u0001${row.python_defs}` : row.file_path;
+        let file = row.python_defs > 1 ? `${row.file_path}\u0001${row.python_defs}` : row.file_path;
+        if (row.js_statics) file += `\u0002${row.js_statics.split('\u0003').sort().join('\u0003')}`;
         pairs.add(`${file}\0${row.name}`);
       }
     }
