@@ -70,6 +70,7 @@ pub mod via_import_steps;
 // Dart's local scopes (dart-local-scope.ts: readScopes, gateDartLocal's decision,
 // isDartLocallyBound, nameColumn): leaves a later port calls with a file's text and lines.
 pub mod dart_local_scope;
+pub mod go_scopes;
 
 // The seam gates: type-parameters.ts, override-parameters.ts,
 // python-overloads.ts and swift-type-visibility.ts, with the gate form of the
@@ -443,6 +444,9 @@ pub fn debug_step_on(name: &str, data: &[u8], arg: &str) -> Result<String, Strin
         return r;
     }
     if let Some(r) = pascal_steps::debug_step(name, data, arg) {
+        return r;
+    }
+    if let Some(r) = go_scopes::debug_step(name, data, arg) {
         return r;
     }
     if name == "indexBytes" {

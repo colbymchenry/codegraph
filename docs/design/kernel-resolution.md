@@ -4066,3 +4066,177 @@ slower: most of these functions are cheap in the reference, and a call the gate 
 next packages': once the name matcher is in the kernel, the helpers go and the callers call these without a
 crossing.
 
+## Go's scopes and qualification
+
+`src/resolution/name-matcher.ts` reads a Go text into the names its functions, blocks and statements
+declare, and answers questions about them: which declaration a name at a line and column refers to,
+whether a declaration is redeclared in its block, and through which qualifier a reference is written.
+The port is `codegraph-kernel/src/resolve/go_scopes.rs`, a leaf: nothing is routed, no file under `src/`
+changed, and its entries are reached through `debugResolveLookup`.
+
+### What the port holds
+
+Each function of the reference is ported as its own function, with the same answer on every input,
+quirks included:
+
+- `blankGoCode` → `blank_go_code`: comments and the contents of strings, raw strings and runes become
+  spaces; line feeds and the length stay.
+- `goClosing` → `go_closing`: the offset of the bracket that closes the one at an offset.
+- `goParamNames` → `go_param_names`: the names of a parameter list, each with its offset and the type
+  text after it.
+- `goSignature` → `go_signature`: a `func`'s parameter groups and the offset of its body.
+- `readGoScopes` → `read_go_scopes`: the index of a text (its lines, its brace pairs, its `:=`, `var`,
+  `const` and `func` declarations), with `to_json` for the proof.
+- `goBlockAt`, `goContinuesAfterDot`, `goStatementEnd`, `goHeaderBlocks` → `go_block_at`,
+  `go_continues_after_dot`, `go_statement_end`, `go_header_blocks`: the block around an offset, where a
+  statement ends, and the blocks of a header.
+- `goScopesOf` → `scopes_of`: the scopes of one name in the index, each with the position of its
+  declaration in the name's list.
+- `goLocalDeclAt`, and the offset `goLocalDecl` computes → `go_local_decl_at`, `go_offset`: the
+  declaration a name at a line and column refers to.
+
+The index keeps three memos, each read on demand and kept with the index, so a caller that keeps the index
+keeps them too. The clause lines of each block (`clauses`) are read by one pass of the clause pattern over the
+text, the first time a name's scopes are computed, and a local's scope ends at the next clause of its own block
+by a search of that block's list. A name's scopes sorted by their start, with a tree of maxima over their ends
+(`finders`), answer the local-declaration question by a binary search and a walk down the tree. A name's scopes
+grouped by the block their declaration belongs to (`redeclared`) answer the redeclaration question from one
+group. None of the three changes an answer; each question reads what it needs rather than every declaration of
+its name. The reference keeps the same three on its own index (`goClauseLines`, `goScopeFinder` and
+`goBlockScopes`, in the index's `clauses`, `finders` and `blockScopes`), so the two read what they need alike.
+- `goRedeclared` → `go_redeclared`: the declaration that redeclares a given declaration of a name.
+- `goLocalDeclarationAt` → `go_declaration_place`: the line and column of a declaration, from its offset.
+- The text part of `goRefQualification` → `go_written_qualifier`: the qualifier a reference is written
+  through.
+
+### Units
+
+A text is a slice of UTF-16 code units, as JavaScript holds it. Every offset and length is in units, a
+lone surrogate is one unit, and no function converts a text to a Rust string. A read of a unit goes
+through `code.get(i)`, so an offset past the end reads as nothing, as `undefined` does in JavaScript;
+`sl(code, a, b)` clamps both ends the way `slice` does.
+
+### How the patterns are matched
+
+Each regular expression of the reference is a hand-written matcher beside its function, and its comment
+gives the JavaScript pattern. The matcher reads the same units in the same order: greedy where the pattern
+is greedy, a lookbehind reads the one unit before, and a match that the pattern would reach only by giving
+back a unit is not taken. Examples:
+
+- `/^\s*([A-Za-z_]\w*)/`: a parameter's name, after the blanks, one identifier, greedy.
+- `/^\s*\.(?!\.\.)/`: a dot after the blanks that is not the start of `...`.
+- `/(?<![\w.])(?:var|const)\b[ \t]*/g`: a `var` or `const` keyword that is not part of a longer word or a selector.
+- `/(?<![\w.])func\b/g`: the same test for `func`.
+- `/\n[ \t]*(?:case\b|default[ \t]*:)/g`: the start of a `case` or a `default :` clause in a block.
+- `/^[ \t]*&?[ \t]*((?:[A-Za-z_]\w*\.)?[A-Za-z_]\w*)[ \t]*\{/`: the type of a composite literal, with an
+  optional `&`; a qualified name with no identifier after its dot does not match.
+- `/(?:^|[^\w.]|\.{3})([A-Za-z_]\w*)\.$/`: a qualifier before a dot at the end of the text before a
+  reference, where the unit before it is not a word or a dot (or it is `...`).
+- `/(?:^|[^\w.]|\.{3})([A-Za-z_]\w*)\.name\b/`: a qualifier written before the name, the first one from the left.
+- `/[ \t]*([A-Za-z_]\w*(?:[ \t]*,[ \t]*[A-Za-z_]\w*)*)/y`: the names of a `var` spec, read whole, sticky at
+  the spec's start.
+- `/^[ \t]+([^\s=;][^=;\n]*?)[ \t]*(?:[=;\n]|$)/`: the type of a `var` spec, up to `=`, `;` or a line end.
+- `/^[ \t]*=(?!=)/`: a spec's `=`, not the start of `==`.
+- `/\.\s*\S/y`: a dot after which the statement goes on.
+
+The check that a matcher reads the reference's units is the comparison of each function's answer with the
+reference's, on the texts the proof and the tests give it.
+
+### Quirks kept
+
+- A `'` inside a word starts a rune: `x'y` blanks to the next `'` or to a line end.
+- A string or a rune ends at a line feed.
+- A function or parameter name is read from a window of 128 units, so a longer name is cut there.
+- A short declaration's right side is read through 158 units after its `:=` (`sl(i + 2, i + 160)`): a
+  callee or a written type beyond that is not seen.
+- A `var` spec's type is read through a window of 160 units, and the `=` after a name through one of 40.
+- A `}` with no `{` opens no block (`go_block_at` answers none for it), and `go_closing` from a closer
+  drives the depth below zero and goes on.
+- A group that never closes (`var (` with no `)`) runs to the end of the text, and its specs are read.
+- A commented-out declaration or directive has no part here: `blankGoCode` blanks every `//` and `/* */` comment
+  to spaces before the index is read, so `// x := 1` and `//go:build linux` declare nothing.
+
+### Where the reference grows with the square
+
+The proof's `square` mode times five shapes, each alone at three sizes, the reference and the port inside the
+kernel, median of three, in milliseconds. Each step's exponent is computed from the unrounded readings (1 is linear,
+2 is quadratic); a step whose smaller reading is under 1 ms is marked, and its exponent is a rough figure. The
+`--smoke` run compares each shape at its two smaller sizes with the reference: 15,008 comparisons, 0 differences.
+
+| Shape | Sizes | Reference | Port |
+|---|---|---|---|
+| `blankGoCode` of one line of `"s" ` repeated (units) | 200k / 400k / 800k | 92.5 / 356.5 / 1,393.3 (steps 1.95, 1.97): follows the square | 0.64 / 1.30 / 2.69 (steps 1.02, 1.05, the first near the floor): does not follow |
+| `goScopesOf` for `x`: 3,000 declarations of `x`, then 3,000 `case` lines | 300 / 1,500 / 3,000 | 0.51 / 1.73 / 2.46 (steps 0.76 near the floor, 0.51): does not follow | 0.09 / 0.44 / 0.91 (steps 1.00, 1.06): linear |
+| `goScopesOf` for `x`: a statement, a dot, then n blank lines | 2,000 / 10,000 / 20,000 | 22.5 / 580.5 / 2,292.1 (steps 2.02, 1.98): follows the square | 0.02 / 0.08 / 0.17 (steps 1.00, 1.04, near the floor): does not follow |
+| `goScopesOf` for `x`: a declaration group that never closes, `var (` on each of n lines | 2,000 / 10,000 / 20,000 lines | 77.0 / 1,925.3 / 5,213.0 (steps 2.00, 1.44): follows the square | 22.3 / 569.3 / 2,294.5 (steps 2.01, 2.01): follows the square |
+| `goLocalDecl` for `b`: n functions that each declare `b` and call it, one question at each `b.` | 2,500 / 5,000 / 10,000 functions | 16.6 / 15.0 / 28.7 (steps -0.15, 0.94): does not follow | 3.05 / 6.15 / 12.53 (steps 1.01, 1.03): linear |
+
+The reference still follows the square on three shapes: the one-line blank, which is not one of the three lookups,
+the statement with a dot, and the group that never closes. The port follows it on one, the group that never closes.
+On the dot shape the port no longer does: `go_statement_end` keeps the last unit since the statement's start, so a
+line feed is judged without walking back over the blank lines before it, and the time is about linear.
+
+The group that never closes is the port's one quadratic shape at this size, with exponents of 2.01 at both steps.
+Where its time goes: each `var (` with no `)` makes `scan_var_const` call `go_closing` from its `(`, which runs to the
+end of the text, and then read the group's specs over the same span. So n groups cost about n times the rest of the
+text, while the answer grows by about one declaration a group. The reference has the same shape (its exponents are 2.00
+and 1.44). The port keeps the reference's scan here; a later change would have to read each group's end once.
+
+The reference no longer follows the square on the two shapes the three lookups cover. Its case-line shape is about
+linear (its clause search reads each block's clause lines once; at 0.5 to 2.5 ms the readings are near the timer's
+floor, so the step ratio is only indicative). Its same-name shape is linear too (16.6, 15.0 and 28.7 ms at 2,500,
+5,000 and 10,000 functions). The port and the reference now use the same three structures: the clause lines of each
+block, a name's scopes sorted by their start with a tree of maxima over their ends, and a name's scopes grouped by the
+block their declaration belongs to.
+
+### Growth
+
+On the sixteen growth shapes (`GO_SHAPES`, at 0.3, 1.2 and 3.9 MB) the port is linear. Each step's exponent, computed
+from the unrounded readings, is 0.98 to 1.05 for the index's first step (0.3 to 1.2 MB) and 0.97 to 1.05 for the second
+(1.2 to 3.9 MB); the questions' exponents are 0.58 to 0.97 and 0.82 to 1.07. The reference's index is timed at the
+smallest size only: on one line of `x := f(y); ` repeated at 0.3 MB it takes 1,742.8 ms, against 15.0 ms for the
+port's index of the same text. The growth ticket was strict and ran alone: 16 shapes, 32 comparisons, 0 differences,
+0 errors.
+
+The test file holds six index shapes to the proportion (many small functions, one enormous function of locals, var and
+const groups, functions with a 30-parameter list, if headers, and a statement with a dot followed by 2,000 to 20,000
+blank lines, the last at ten times the text), each on three sizes from 250 thousand to 4 million units, except the dot
+shape, which is measured on its two sizes with the ratio under twenty. With the old statement end that ratio was 26.7.
+The three shapes of the lookups of one name (functions that each declare `b`, functions that each take `t`, and one
+function of `t.Run` closures) are held the same way, each on the same sizes with one question at every occurrence of
+the name.
+
+### What a later port calls, and where the memos live
+
+The port's entries are `go_scope_index_of_text` (a text's index as the reference reads it: blanked, then
+read), `scopes_of` (a name's scopes, kept in the index once asked), `go_local_decl_at`, `go_redeclared`,
+`go_offset`, `go_declaration_place` and `go_written_qualifier`. The port holds no memo across calls.
+
+The reference keeps two memos per context object, in a `WeakMap` by context: the index of each file,
+up to 64 files with the oldest out (`goScopeIndex`), and the qualification of each reference, keyed by
+file, line, column and name (`goRefQualification`). `clearNameMatcherMemos` drops both. A caller that asks
+these questions should keep the index per context and per file, and the qualifications per reference
+place and name, and drop both when the files of the context change. The index is read from the blanked
+text, with the lines joined by `\n`, as the reference reads them.
+
+### How it was proven
+
+`scripts/resolve-go-scopes-proof.mjs` (with `scripts/resolve-go-scopes-lib.mjs`) holds the port to the
+reference function for function. Per file, in four forms (as written, with CRLF line ends, and two
+damaged copies: cut at a random unit, and one `}` dropped): `blankGoCode`; the scope index of the blanked
+text; `goScopesOf` for every name the index declares (at most 400 a file); `goLocalDecl` at 60 token
+starts of each name and at each declaration's own place; `goRedeclared` at every position of 50 names;
+and `goWrittenQualifier` for 200 identifiers, each at its own column and one either side.
+
+| Run | Forms | Comparisons | Differences |
+|---|---|---|---|
+| 22 shallow clones of public Go projects, every `.go` file under 4 MB (`projects`): the standard library's `src`, Kubernetes client-go and API, etcd, Prometheus, Terraform, Docker CLI, Traefik, MinIO, Hugo, Caddy, Pebble, grpc-go, Fiber, Echo, testify, logrus, fx, protobuf, cobra, samber/lo, gorilla/mux | 99,040 | 226,091,809 | 0 |
+| Random texts of 1 to 60 tokens (`random`, 200,000 texts) | 200,000 | 10,574,843 | 0 |
+
+Across the projects, 24,760 files were compared in each of their forms, and none errored. The reference
+read every one of those files whole, up to 4 MB; the growth timings gave it at most 0.3 MB.
+
+`__tests__/kernel-resolve-go-scopes.test.ts` holds 54 tests: the written texts in every form, random
+texts, every text of a small vocabulary, each function held to the reference, the lookups of a name on written
+and random texts, and the growth tests (six for the index and three for the lookups of a name).
+The file took 15.5 seconds in each of three runs on the machine that measured it, of which the tests took 14.3 to 14.4 seconds.
