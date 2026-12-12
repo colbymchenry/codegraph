@@ -155,6 +155,8 @@ const SYNTAX: Partial<Record<string, Syntax>> = {
   lua: { line: ['--'], block: [['--[[', ']]']], quotes: ['"', "'"] },
   luau: { line: ['--'], block: [['--[[', ']]']], quotes: ['"', "'"] },
   erlang: { line: ['%'], block: [], quotes: ['"'] },
+  // `'` is not a quote: it ends names (`foldl'`, `x'`) far more often than it opens a Char.
+  haskell: { line: ['--'], block: [['{-', '-}']], quotes: ['"'] },
   vbnet: { line: ["'"], block: [], quotes: ['"'] },
   vue: { line: ['//'], block: [['/*', '*/'], ['<!--', '-->']], quotes: [] },
   svelte: { line: ['//'], block: [['/*', '*/'], ['<!--', '-->']], quotes: [] },

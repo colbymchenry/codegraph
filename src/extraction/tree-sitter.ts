@@ -25,6 +25,8 @@ import { stripCppTemplateArgs, isCppConstructorDeclaration, cAliasTypeNames, cDe
 import { NestedIntervals, scanCppBraceScopes, type CppBraceScopes } from './languages/cpp-brace-scopes';
 import { appendCppMacroMethods } from './languages/cpp-macro-methods';
 import { rustImplItemOwner, rustImplTypeName } from './languages/rust';
+import { haskellCallee, spineHead } from './languages/haskell';
+import { HASKELL_FAMILY } from './languages/haskell-family';
 import { rustDeclaredExpressionMacros, rustMacroArgRefs } from './languages/rust-macro-calls';
 import { goAliasTypeNames, goEmbeddedTypeName, goInterfaceMethodTypeNames, goStructFieldTypeNames } from './languages/go';
 import {
@@ -103,6 +105,28 @@ const ERLANG_PREDEFINED_MACROS = new Set([
   'FUNCTION_NAME', 'FUNCTION_ARITY', 'OTP_RELEASE',
   'FEATURE_AVAILABLE', 'FEATURE_ENABLED',
 ]);
+
+/**
+ * Haskell operators, all Prelude's, whose operand runs and not the operator:
+ * `f $ x` runs the left, `x & f` the right, `f . g` and `fetch >>= store`
+ * both. Any other operator is the function applied.
+ */
+const HASKELL_APPLICATION_OPERATORS: Record<string, readonly ('left' | 'right')[]> = {
+  $: ['left'],
+  '$!': ['left'],
+  '&': ['right'],
+  '<&>': ['right'],
+  '.': ['left', 'right'],
+  '>=>': ['left', 'right'],
+  '<=<': ['left', 'right'],
+  '<$>': ['left', 'right'],
+  '<*>': ['left', 'right'],
+  '*>': ['left', 'right'],
+  '<*': ['left', 'right'],
+  '>>=': ['left', 'right'],
+  '=<<': ['left', 'right'],
+  '>>': ['left', 'right'],
+};
 
 const ERLANG_MFA_CALLS = new Set([
   'spawn', 'spawn_link', 'spawn_monitor', 'spawn_opt', 'apply',
@@ -2566,6 +2590,23 @@ export class TreeSitterExtractor {
       return;
     }
 
+    // Haskell: `f 0 = 1` / `f n = ...` are sibling nodes, one per equation. A
+    // later clause extends the first's symbol rather than minting its own,
+    // which would split the definition's callers and callees.
+    const haskellLike = HASKELL_FAMILY.has(this.language);
+    if (haskellLike) {
+      const owner = this.haskellClauseOwner(node, name);
+      if (owner) {
+        owner.endLine = node.endPosition.row + 1;
+        owner.endColumn = node.endPosition.column;
+        this.haskellClauses.set(node.id, owner);
+        this.nodeStack.push(owner.id);
+        this.visitHaskellClause(node, owner.id);
+        this.nodeStack.pop();
+        return;
+      }
+    }
+
     const docstring = this.docstringFor(node);
     const signature = this.extractor.getSignature?.(node, this.signatureSource);
     const visibility = this.extractor.getVisibility?.(node);
@@ -2574,7 +2615,9 @@ export class TreeSitterExtractor {
     const isStatic = this.extractor.isStatic?.(node);
     const returnType = this.extractor.getReturnType?.(node, this.source);
 
-    const funcNode = this.createNode('function', name, node, {
+    // Haskell: a class's or an instance's definitions are its methods.
+    const kind = haskellLike && this.isInsideClassLikeNode() ? 'method' : 'function';
+    const funcNode = this.createNode(kind, name, node, {
       docstring,
       signature,
       visibility,
@@ -2595,6 +2638,12 @@ export class TreeSitterExtractor {
 
     // Push to stack and visit body
     this.nodeStack.push(funcNode.id);
+    if (haskellLike) {
+      this.haskellClauses.set(node.id, funcNode);
+      this.visitHaskellClause(node, funcNode.id);
+      this.nodeStack.pop();
+      return;
+    }
     const body = this.extractor.resolveBody?.(node, this.extractor.bodyField)
       ?? getChildByField(node, this.extractor.bodyField);
     this.visitParameterDefaults(node, body);
@@ -2602,6 +2651,34 @@ export class TreeSitterExtractor {
       this.visitFunctionBody(body, funcNode.id);
     }
     this.nodeStack.pop();
+  }
+
+  /** Haskell: syntax node id of each clause seen -> its definition's symbol. */
+  private haskellClauses = new Map<number, Node>();
+
+  /**
+   * The symbol an earlier clause of this definition created, if any. Clauses
+   * are adjacent siblings (comments aside), so the nearest one decides -- and
+   * siblings share a scope, so two instances' `show` never merge.
+   */
+  private haskellClauseOwner(node: SyntaxNode, name: string): Node | undefined {
+    let prev = node.previousNamedSibling;
+    while (prev && (prev.type === 'comment' || prev.type === 'haddock')) prev = prev.previousNamedSibling;
+    if (!prev) return undefined;
+    if (this.extractor?.resolveName?.(prev, this.source) !== name) return undefined;
+    return this.haskellClauses.get(prev.id);
+  }
+
+  /**
+   * A clause's code is not one `bodyField` child: each guard is its own
+   * `match`, and the `where` helpers sit beside them under `binds`.
+   */
+  private visitHaskellClause(node: SyntaxNode, functionId: string): void {
+    for (const field of ['match', 'binds']) {
+      for (const child of node.childrenForFieldName(field)) {
+        if (child) this.visitFunctionBody(child, functionId);
+      }
+    }
   }
 
   /**
@@ -5969,11 +6046,69 @@ export class TreeSitterExtractor {
     });
   }
 
+  /** Haskell's call sites: a curried application's spine head, and `f $ x`, an application written infix. */
+  private extractHaskellCall(node: SyntaxNode, callerId: string): void {
+    const emit = (n: SyntaxNode | null): void => {
+      const callee = n && haskellCallee(n, this.source);
+      if (!callee) return;
+      this.unresolvedReferences.push({
+        fromNodeId: callerId,
+        referenceName: callee.name,
+        referenceKind: callee.constructs ? 'instantiates' : 'calls',
+        line: n.startPosition.row + 1,
+        column: n.startPosition.column,
+      });
+    };
+
+    if (node.type === 'apply') {
+      // A partial application shares its parent's spine head; only the
+      // outermost link may emit.
+      const parent = node.parent;
+      if (parent?.type === 'apply' && getChildByField(parent, 'function')?.id === node.id) return;
+      // Type application has no `function` field: this skips every signature without walking ancestors.
+      if (!getChildByField(node, 'function')) return;
+      emit(spineHead(node));
+      return;
+    }
+
+    if (node.type !== 'infix') return;
+    // The grammar knows no fixities and nests every chain to the right, so a
+    // chain is read once, from its first infix, and each operand by the
+    // operators beside it, which holds however the chain really nests.
+    const parent = node.parent;
+    if (parent?.type === 'infix' && getChildByField(parent, 'right_operand')?.id === node.id) return;
+    const operands: (SyntaxNode | null)[] = [];
+    const operators: (SyntaxNode | null)[] = [];
+    for (let at: SyntaxNode | null = node; at; ) {
+      operands.push(getChildByField(at, 'left_operand'));
+      operators.push(getChildByField(at, 'operator'));
+      const right = getChildByField(at, 'right_operand');
+      if (right?.type === 'infix') {
+        at = right;
+      } else {
+        operands.push(right);
+        at = null;
+      }
+    }
+    const sides = (operator: SyntaxNode | null | undefined) =>
+      operator ? HASKELL_APPLICATION_OPERATORS[getNodeText(operator, this.source)] : undefined;
+    for (const operator of operators) if (!sides(operator)) emit(operator);
+    operands.forEach((operand, i) => {
+      if (sides(operators[i - 1])?.includes('right') || sides(operators[i])?.includes('left')) emit(operand);
+    });
+  }
+
   private extractCall(node: SyntaxNode): void {
     if (this.nodeStack.length === 0) return;
 
     const callerId = this.nodeStack[this.nodeStack.length - 1];
     if (!callerId) return;
+
+    // Haskell: the generic `function` field of `f a b` is the nested apply, whose text is no name.
+    if (HASKELL_FAMILY.has(this.language)) {
+      this.extractHaskellCall(node, callerId);
+      return;
+    }
 
     // CFML `cfinclude(template="x.cfm")` includes a template, as `include
     // "x.cfm";` does (#2651): an import of the file, never a call.
@@ -8581,6 +8716,21 @@ export class TreeSitterExtractor {
    * Extract inheritance relationships
    */
   private extractInheritance(node: SyntaxNode, classId: string): void {
+    // Haskell: `instance Show Foo` implements the class it names.
+    if (node.type === 'instance' && HASKELL_FAMILY.has(this.language)) {
+      const cls = getChildByField(node, 'name');
+      if (cls) {
+        this.unresolvedReferences.push({
+          fromNodeId: classId,
+          referenceName: getNodeText(cls, this.source),
+          referenceKind: 'implements',
+          line: cls.startPosition.row + 1,
+          column: cls.startPosition.column,
+        });
+      }
+      return;
+    }
+
     // Objective-C @interface MyClass : NSObject <ProtoA, ProtoB>
     if (node.type === 'class_interface') {
       const superclass = getChildByField(node, 'superclass');
