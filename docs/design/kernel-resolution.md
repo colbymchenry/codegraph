@@ -4240,3 +4240,45 @@ read every one of those files whole, up to 4 MB; the growth timings gave it at m
 texts, every text of a small vocabulary, each function held to the reference, the lookups of a name on written
 and random texts, and the growth tests (six for the index and three for the lookups of a name).
 The file took 15.5 seconds in each of three runs on the machine that measured it, of which the tests took 14.3 to 14.4 seconds.
+
+## Go's type positions (`goTypePositionTarget`)
+
+The port is `codegraph-kernel/src/resolve/go_type_positions.rs`, routed in the gate form (`routedGate`,
+as `gateTypeParameter` is: `gateOf` is `() => true`, see below). The reference is
+`goTypePositionTargetReference` in `src/resolution/name-matcher.ts`; `goTypePositionTarget` is the routed
+function the seam calls (`gateTargetKind` in `src/resolution/index.ts`, the branch "A Go type position").
+
+**The closure.** Each function the reference calls is ported in the module, statement for statement:
+`goImportPackageDir`, `goPackageDir` (the posix `dirname` of the path with `\` read as `/`), `goBareTypeDir`,
+`goDotImports` (per file, `GO_DOT_IMPORTS`), `goPackageTypes`, `preferCallSiteFile` (its first element),
+`GO_TYPE_KINDS`, and `goRefQualification` (per file and reference, `GO_QUALIFIERS`). Reused, not copied:
+`go_scopes.rs`'s `go_scope_index_of_text`, `go_offset`, `go_local_decl_at` and `GoDecl` (the scope index of a
+file and `goLocalDecl`), `import_lookup.rs`'s `imports_bound_to` (the first import bound to a name), and
+`jspath::posix::dirname`. The context members read are `getNodeById`, `getGoPackageDir`,
+`getImportMappings`, `getNodesByName`, `getFileLines` and `readFile`.
+
+**Memos.** The reference keeps three memos per context object (`GO_DOT_IMPORTS`, `GO_SCOPE_INDEXES`,
+`GO_QUALIFIERS`) and `clearNameMatcherMemos` drops them. The port keeps each as a file memo
+(`Context::file_memo`, the kind `goDotImports`, `goScopeIndex`, `goQualifiers`), which the session drops
+when its epoch moves, so a memo never outlives the epoch it was made in. The reference's cap of 64 files
+in `GO_SCOPE_INDEXES` is not mirrored: it bounds memory, not an answer.
+
+**The gate.** The reference's first refusal reads the target's language, which the gate form cannot
+see, so the route's gate is open for every reference. The seam calls the function for Go references
+only, so nothing is kept back for a reason it could not check.
+
+**Patterns.** Each regular expression is matched by hand, beside its JavaScript source in the code:
+`/^(?:func|type|var|const)\b/`, `/^\s*(?:import\s+)?\.\s+"([^"]+)"/`, `/\/\/.*$/` (the first `//` after the
+last line terminator), `/(?:^|[^\w.])type\s+([A-Za-z_]\w*)/g`, `/(?:^|[^\w.]|\.{3})([A-Za-z_]\w*)\.$/`, the
+`(?<![\w.])name\b` test and its dotted search, and `/^[*&\s]*([A-Za-z_]\w*)\.[A-Za-z_]\w*$/`. Each is a
+single pass over one line with no backtracking to give back: the word-character runs are maximal, so the
+identifier a pattern can take is fixed by its end.
+
+**Defers.** A position that is not a whole number, and a path or a declared type that holds a lone
+surrogate, is a defer: the route then answers with the reference.
+
+**Proof.** `__tests__/kernel-resolve-go-type-positions.test.ts` holds the written cases (each branch above,
+CRLF files, a result that is not known, a non-Go target), 360 generated projects of 2 to 4 packages
+(2,160 calls, seeded: `scripts/resolve-go-type-positions-lib.mjs`), the live route in check mode, and the
+growth of one file to 32,000 references. The reference is the compiled `name-matcher` module of the build,
+loaded whole: its closure spans most of the file, so it is not cut out by name.

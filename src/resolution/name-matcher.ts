@@ -13,6 +13,7 @@ import { escapeRegExp, escapesRoot, maxOf, minOf } from '../utils';
 import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, isSupertypeTarget, CPP_DEFINE_SIGNATURE, isInheritanceRef, isImportableKind } from './types';
 import { blankStringContents, stripCommentsForRegex } from './strip-comments';
 import { isJsSuperCallSite } from './js-super-calls';
+import { routedGate } from './kernel-route';
 import { JS_ARRAY_METHODS, JS_BROWSER_HOST_GLOBALS, JS_BUILT_INS, JS_BUILTIN_METHODS, JS_STANDARD_GLOBALS, TS_PRIMITIVE_TYPES } from './js-builtins';
 import { SWIFT_TYPE_PATH_CALL, resolveSwiftTypePathCall } from './swift-type-visibility';
 import { dartImportPrefixes, dartLibrarySees, dartPrefixSees, dartPrivateVisible, inSameDartLibrary } from './dart-libraries';
@@ -3814,7 +3815,7 @@ export function isGoUnknownQualified(ref: UnresolvedRef, context: ResolutionCont
  * that name when there is one: prometheus's `prompb` builds its own
  * `Histogram_CountInt`, not the `write/v2` one.
  */
-export function goTypePositionTarget(result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+export function goTypePositionTargetReference(result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   const target = context.getNodeById?.(result.targetNodeId);
   if (!target || target.language !== 'go') return result;
   const isType = GO_TYPE_KINDS.has(target.kind);
@@ -3841,6 +3842,19 @@ export function goTypePositionTarget(result: ResolvedRef, ref: UnresolvedRef, co
   if (types.length > 0) return { ...result, targetNodeId: preferCallSiteFile(types, ref.filePath)[0]!.id };
   return isType ? result : null;
 }
+
+/**
+ * `goTypePositionTargetReference`, answered by the native kernel's port where it has one
+ * (codegraph-kernel/src/resolve/go_type_positions.rs; the gate form of kernel-route.ts). The
+ * gate is open for every reference: the reference's own first refusal reads the target's language,
+ * which the gate form cannot see, and the seam calls it for Go references only.
+ */
+export const goTypePositionTarget: (result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null =
+  routedGate(
+    'goTypePositionTarget',
+    () => true,
+    goTypePositionTargetReference as (resolved: ResolvedRef | null, ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null,
+  );
 
 /**
  * Whether a Go reference is written through an imported package from outside

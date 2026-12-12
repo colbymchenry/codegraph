@@ -181,7 +181,9 @@ describe.skipIf(!kernelBuilt)('resolution in the native kernel', () => {
       // The rest of the import resolver: four matchers, then the JSON form's functions.
       'resolveJvmImport', 'resolvePhpImportedStaticCall', 'resolvePhpQualifiedClassRef', 'resolveTsQualifiedTypeRef',
       'reachesAmbientModule', 'isBoundToOutOfRepoImport', 'importBindingTail', 'moduleDefaultExport',
-      'pythonRootFingerprint', 'pythonReopenScope', 'pythonScriptModuleScope', 'pythonPackageImporters']);
+      'pythonRootFingerprint', 'pythonReopenScope', 'pythonScriptModuleScope', 'pythonPackageImporters',
+      // name-matcher.ts: the Go type position gate (the gate form, held by kernel-resolve-go-type-positions.test.ts).
+      'goTypePositionTarget']);
     expect(info.resolveMembers).toEqual([...RESOLVE_MEMBERS]);
     expect(RESOLVE_MEMBERS.length).toBe(42);
     expect(info.resolveHelpers).toEqual([

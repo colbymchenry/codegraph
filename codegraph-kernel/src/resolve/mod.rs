@@ -71,6 +71,8 @@ pub mod via_import_steps;
 // isDartLocallyBound, nameColumn): leaves a later port calls with a file's text and lines.
 pub mod dart_local_scope;
 pub mod go_scopes;
+// goTypePositionTarget (name-matcher.ts): the Go type position gate, with the closure it calls.
+pub mod go_type_positions;
 
 // The seam gates: type-parameters.ts, override-parameters.ts,
 // python-overloads.ts and swift-type-visibility.ts, with the gate form of the
@@ -100,7 +102,7 @@ use outcome::{Outcome, Ref};
 /// The functions this binary answers, by the reference's name, in the order
 /// `resolveRun` numbers them (`contractInfo().resolve`). Append only within
 /// one binary's life; the route numbers them by this list, not by its own.
-pub const RESOLVE: [&str; 32] = [
+pub const RESOLVE: [&str; 33] = [
     "isCppConstructorRef",
     "matchCppConstructor",
     "matchShopifyThemeFile",
@@ -137,6 +139,8 @@ pub const RESOLVE: [&str; 32] = [
     "pythonReopenScope",
     "pythonScriptModuleScope",
     "pythonPackageImporters",
+    // name-matcher.ts: the Go type position gate (the gate form).
+    "goTypePositionTarget",
 ];
 
 /// The functions of `RESOLVE` that take strings, not a reference
@@ -147,7 +151,7 @@ pub const STRING_FORM: [&str; 1] = ["resolveImportPath"];
 /// The functions of `RESOLVE` that take a resolved result too (`routedGate` in
 /// kernel-route.ts; `resolveRunGate`): a gate of the result another step
 /// resolved, answering a `seam_gates::GateOutcome`.
-pub const GATE_FORM: [&str; 4] = ["gateTypeParameter", "preferPythonImplementation", "gateSwiftTypeTarget", "gatePascalCall"];
+pub const GATE_FORM: [&str; 5] = ["gateTypeParameter", "preferPythonImplementation", "gateSwiftTypeTarget", "gatePascalCall", "goTypePositionTarget"];
 
 /// Run the gate `RESOLVE[id]` on the result `input` for reference `r`. Each
 /// gate refuses as its reference does first (a result that is not null reaches
@@ -170,6 +174,8 @@ pub fn run_gate(id: u32, input: &seam_gates::GateInput, r: &Ref, context: &dyn C
         }
         // pascal-scope.ts
         Some("gatePascalCall") => pascal_steps::gate_outcome(input, r, context),
+        // name-matcher.ts: the Go type position gate.
+        Some("goTypePositionTarget") => go_type_positions::gate_go_type_position(input, r, context),
         _ => GateOutcome::Defer(format!("no gate {id}")),
     }
 }
