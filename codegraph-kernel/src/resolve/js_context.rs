@@ -9,8 +9,10 @@
 //! past its generation either, and a member marked `Keep::Never` never (see
 //! `Member::keep`). A run whose session keeps nothing (a context no resolver
 //! made) is answered by callbacks alone. What a thread keeps, all its sessions
-//! together, is held to `ANSWER_BUDGET` bytes: past it, every kept answer of
-//! the thread goes and is asked again.
+//! together, is held to `ANSWER_BUDGET` bytes: past it, the answers least
+//! recently used go first, never one the last 16 runs have used (`evict`), so a
+//! run whose own working set is larger than the budget keeps it whole for those
+//! runs instead of asking the host again for every reference.
 //!
 //! A callback that throws, an answer of the wrong shape, or a value the kernel
 //! cannot hold exactly (a string with a lone surrogate, a node flagged
@@ -28,7 +30,7 @@ use napi::bindgen_prelude::*;
 use std::result::Result;
 use napi::sys;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -41,11 +43,18 @@ pub const ITER_END: u32 = 121;
 
 /// The most bytes of answers one thread keeps, every session together: the
 /// order of what a resolver keeps itself of file text (`fileCache` and
-/// `fileLinesCache`, 1,000 files each by default). Past it, every kept answer
-/// of the thread goes (and is asked again when needed).
+/// `fileLinesCache`, 1,000 files each by default). Past it, the answers least
+/// recently used go first, and never one the last 16 runs have used: a run that
+/// needs more than the budget keeps all of it for those runs (`evict`).
 pub const ANSWER_BUDGET: usize = 32 << 20;
 /// The most sessions a thread keeps; past it, the least recently used goes.
 const SESSION_CAP: usize = 64;
+/// How many runs an answer stays protected for: an answer used by any of the
+/// last `PROTECTED_RUNS` runs stays. A reference crosses in several routed
+/// calls, each a run of its own, and the file's text and lines are used by only
+/// some of them; protecting the current run alone let the next call's first keep
+/// evict what the call after it needs.
+const PROTECTED_RUNS: usize = 16;
 
 #[derive(Clone)]
 enum Answer {
@@ -112,12 +121,18 @@ fn key_bytes(k: &Key) -> usize {
     k.2.len() + 64
 }
 
+/// A kept answer, and the tick it was last used at (its LRU entry is under that tick).
+struct Kept {
+    answer: Answer,
+    used: u64,
+}
+
 #[derive(Default)]
 pub struct Session {
     epoch: u32,
     generation: u32,
-    epoch_answers: HashMap<Key, Answer>,
-    generation_answers: HashMap<Key, Answer>,
+    epoch_answers: HashMap<Key, Kept>,
+    generation_answers: HashMap<Key, Kept>,
     /// The bytes of both maps' answers and keys.
     bytes: usize,
     last_used: u64,
@@ -150,11 +165,13 @@ impl Session {
     fn drop_answers(&mut self, generation_only: bool) -> usize {
         let mut freed = 0;
         for (k, a) in self.generation_answers.drain() {
-            freed += key_bytes(&k) + a.bytes();
+            freed += key_bytes(&k) + a.answer.bytes();
+            unlink(a.used);
         }
         if !generation_only {
             for (k, a) in self.epoch_answers.drain() {
-                freed += key_bytes(&k) + a.bytes();
+                freed += key_bytes(&k) + a.answer.bytes();
+                unlink(a.used);
             }
             // Give the maps' tables back too.
             self.epoch_answers.shrink_to_fit();
@@ -163,6 +180,13 @@ impl Session {
         self.generation_answers.shrink_to_fit();
         self.bytes -= freed;
         freed
+    }
+
+    /// Takes the LRU entries of every answer the session keeps out: the session is leaving the thread.
+    fn unlink_all(&self) {
+        for a in self.generation_answers.values().chain(self.epoch_answers.values()) {
+            unlink(a.used);
+        }
     }
 }
 
@@ -186,19 +210,63 @@ thread_local! {
     /// `import_lookup.rs`): each is added when an index is built and released
     /// when its value is dropped.
     static INDEX_KEPT: Cell<usize> = const { Cell::new(0) };
+    /// Every kept answer of the thread, under the tick it was last used at:
+    /// (its session, whether it is a generation's answer, its key). Exactly one
+    /// entry per kept answer, and that answer's `used` is its tick.
+    static LRU: RefCell<BTreeMap<u64, (u32, bool, Key)>> = RefCell::new(BTreeMap::new());
+    /// The tick the current run began at (`begin_run`). An answer used at or
+    /// after it, by this run, moves to a new tick on its first use (`hit`).
+    static RUN_START: Cell<u64> = const { Cell::new(0) };
+    /// The start ticks of the last `PROTECTED_RUNS` runs, the current one last
+    /// (`begin_run`). The oldest of them is the protected mark (`protected_from`).
+    static RECENT_RUNS: RefCell<VecDeque<u64>> = RefCell::new(VecDeque::new());
+}
+
+/// The tick from which answers are protected: the start of the oldest of the
+/// last `PROTECTED_RUNS` runs, or 0 when no run has begun. Nothing used at or
+/// after it is evicted.
+fn protected_from() -> u64 {
+    RECENT_RUNS.with(|r| r.borrow().front().copied().unwrap_or(0))
+}
+
+/// Advance the thread's clock and return it: every use and every keep takes a tick of its own.
+fn tick() -> u64 {
+    CLOCK.with(|c| {
+        c.set(c.get() + 1);
+        c.get()
+    })
+}
+
+/// A routed run starts: its start tick becomes `RUN_START`, and it joins the
+/// last `PROTECTED_RUNS` runs (the oldest of them leaves).
+fn begin_run() {
+    let start = tick();
+    RUN_START.with(|r| r.set(start));
+    RECENT_RUNS.with(|r| {
+        let mut r = r.borrow_mut();
+        r.push_back(start);
+        while r.len() > PROTECTED_RUNS {
+            r.pop_front();
+        }
+    });
+}
+
+/// The LRU entry of an answer used at `used` goes (it is leaving its map).
+fn unlink(used: u64) {
+    let _ = LRU.try_with(|l| l.borrow_mut().remove(&used));
 }
 
 /// An index of `bytes` was built on a list (or a text) of the thread. Its
 /// bytes count against the budget beside the kept answers: one that takes the
-/// thread past it drops every kept answer of the thread (the list it was built
-/// on too, when kept: the index then lives as long as the run holds the list).
+/// thread past it makes room first (`evict`). The list it was built on lives
+/// as long as the run holds it, and the index then with it.
 pub fn index_grew(bytes: usize) {
     let total = INDEX_KEPT.with(|k| {
         k.set(k.get() + bytes);
         k.get()
     });
     if total + KEPT.with(Cell::get) > ANSWER_BUDGET {
-        drop_all_answers();
+        evict(0);
     }
 }
 
@@ -227,16 +295,13 @@ pub fn with_session<T>(id: u32, f: impl FnOnce(&mut Session) -> T) -> T {
         if !sessions.contains_key(&id) && sessions.len() >= SESSION_CAP {
             if let Some(oldest) = sessions.iter().min_by_key(|(_, v)| v.last_used).map(|(k, _)| *k) {
                 if let Some(gone) = sessions.remove(&oldest) {
+                    gone.unlink_all();
                     KEPT.with(|k| k.set(k.get() - gone.bytes));
                 }
             }
         }
-        let tick = CLOCK.with(|c| {
-            c.set(c.get() + 1);
-            c.get()
-        });
         let session = sessions.entry(id).or_default();
-        session.last_used = tick;
+        session.last_used = tick();
         f(session)
     })
 }
@@ -245,6 +310,7 @@ pub fn with_session<T>(id: u32, f: impl FnOnce(&mut Session) -> T) -> T {
 pub fn drop_session(id: u32) {
     SESSIONS.with(|s| {
         if let Some(gone) = s.borrow_mut().remove(&id) {
+            gone.unlink_all();
             KEPT.with(|k| k.set(k.get() - gone.bytes));
         }
     });
@@ -513,34 +579,107 @@ pub fn enter(id: u32, epoch: u32, generation: u32) {
     });
 }
 
-/// Drop every answer every session of the thread keeps (the budget is passed).
-fn drop_all_answers() {
-    SESSIONS.with(|s| {
-        for session in s.borrow_mut().values_mut() {
-            session.drop_answers(false);
+/// Make room for `incoming` bytes. While the kept answers and the indexes,
+/// with `incoming`, pass three quarters of the budget, the answer least recently
+/// used goes, down to that mark (so a run of small answers does not evict at
+/// every answer). An answer used by any of the last `PROTECTED_RUNS` runs (at or
+/// after `protected_from`) is never taken, and the walk stops at the first such:
+/// a run whose working set is larger than the budget keeps it whole for those
+/// runs, and a run that does not use an answer for `PROTECTED_RUNS` runs takes
+/// it. The policy, in short: answers used in the last 16 runs stay; the rest go
+/// oldest first.
+fn evict(incoming: usize) {
+    let target = ANSWER_BUDGET / 4 * 3;
+    let protected = protected_from();
+    while KEPT.with(Cell::get) + INDEX_KEPT.with(Cell::get) + incoming > target {
+        let Some((at, (id, generation, key))) = LRU.with(|l| l.borrow().iter().next().map(|(t, e)| (*t, e.clone()))) else {
+            break;
+        };
+        if at >= protected {
+            break;
         }
-    });
-    KEPT.with(|k| k.set(0));
+        LRU.with(|l| l.borrow_mut().remove(&at));
+        SESSIONS.with(|s| {
+            let mut sessions = s.borrow_mut();
+            let Some(session) = sessions.get_mut(&id) else { return };
+            let map = if generation { &mut session.generation_answers } else { &mut session.epoch_answers };
+            if let Some(gone) = map.remove(&key) {
+                let bytes = key_bytes(&key) + gone.answer.bytes();
+                session.bytes -= bytes;
+                KEPT.with(|k| k.set(k.get() - bytes));
+            }
+        });
+    }
 }
 
-/// Keep `answer` under `key` in session `id`, within the thread's budget: an
-/// answer larger than the budget is not kept; one that would take the thread
-/// past it drops every kept answer of the thread first.
+/// Keep `answer` under `key` in session `id`, within the thread's budget: when
+/// the kept answers and the indexes, with this one, would pass the budget,
+/// `evict` makes room first. An answer larger than the budget is kept too: it
+/// stays while the last 16 runs use it or keep under it, and goes at a keep once
+/// no run has used it for 16 runs.
 fn keep_answer(id: u32, generation: bool, key: Key, answer: Answer) {
     let bytes = key_bytes(&key) + answer.bytes();
-    if bytes > ANSWER_BUDGET {
-        return;
-    }
     if KEPT.with(Cell::get) + INDEX_KEPT.with(Cell::get) + bytes > ANSWER_BUDGET {
-        drop_all_answers();
+        evict(bytes);
     }
     with_session(id, |s| {
         let kb = key_bytes(&key);
+        let used = tick();
         let map = if generation { &mut s.generation_answers } else { &mut s.epoch_answers };
-        let old = map.insert(key, answer).map_or(0, |o| kb + o.bytes());
+        let old = map.insert(key.clone(), Kept { answer, used }).map_or(0, |o| {
+            unlink(o.used);
+            kb + o.answer.bytes()
+        });
+        LRU.with(|l| l.borrow_mut().insert(used, (id, generation, key)));
         s.bytes = s.bytes + bytes - old;
         KEPT.with(|c| c.set(c.get() + bytes - old));
     });
+}
+
+/// The answer kept under `key` in session `id` (its generation's map, or its
+/// epoch's). Its first use in a run moves it to the run's working set: its LRU
+/// entry goes to a new tick. Later uses in the same run leave the LRU alone.
+fn hit(id: u32, generation: bool, key: &Key) -> Option<Answer> {
+    with_session(id, |s| {
+        let map = if generation { &mut s.generation_answers } else { &mut s.epoch_answers };
+        let entry = map.get_mut(key)?;
+        if entry.used < RUN_START.with(Cell::get) {
+            let (before, used) = (entry.used, tick());
+            LRU.with(|l| {
+                let mut l = l.borrow_mut();
+                l.remove(&before);
+                l.insert(used, (id, generation, key.clone()));
+            });
+            entry.used = used;
+        }
+        Some(entry.answer.clone())
+    })
+}
+
+/// Whether the LRU holds exactly one entry per kept answer of every session, each
+/// under that answer's `used` tick, and the sessions' bytes add up to the thread's
+/// (test support).
+#[cfg(test)]
+pub fn lru_consistent() -> bool {
+    SESSIONS.with(|s| {
+        let sessions = s.borrow();
+        let kept: usize = sessions.values().map(|v| v.epoch_answers.len() + v.generation_answers.len()).sum();
+        let bytes: usize = sessions.values().map(|v| v.bytes).sum();
+        let lru_ok = LRU.with(|l| {
+            let l = l.borrow();
+            l.len() == kept
+                && l.iter().all(|(tick, (id, generation, key))| {
+                    sessions
+                        .get(id)
+                        .and_then(|v| {
+                            let map = if *generation { &v.generation_answers } else { &v.epoch_answers };
+                            map.get(key)
+                        })
+                        .is_some_and(|k| k.used == *tick)
+                })
+        });
+        lru_ok && bytes == KEPT.with(Cell::get)
+    })
 }
 
 /// Whether the members that answer a file's text (`readFile`, `getFileLines`,
@@ -679,6 +818,8 @@ pub fn ref_json(r: &Ref) -> String {
 impl<'a> JsContext<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(env: &Env, host: &'a HostFn<'a>, session: u32, keeps: bool, view: u32, text_view: u32, presence: u64, current: Rc<Ref>) -> JsContext<'a> {
+        // Every routed call makes one context: this marks where its run began.
+        begin_run();
         JsContext {
             env: env.raw(),
             host,
@@ -763,10 +904,7 @@ impl<'a> JsContext<'a> {
             return None;
         }
         let k = (self.view_of(member), member, key.to_string());
-        with_session(self.session, |s| match member.keep() {
-            Keep::Generation => s.generation_answers.get(&k).cloned(),
-            _ => s.epoch_answers.get(&k).cloned(),
-        })
+        hit(self.session, member.keep() == Keep::Generation, &k)
     }
 
     fn keep(&self, member: Member, key: &str, answer: Answer) {
@@ -1492,6 +1630,16 @@ impl Context for JsContext<'_> {
 mod tests {
     use super::*;
 
+    /// `n` runs, each keeping a small answer of its own and using none of the
+    /// earlier ones: the runs that age what came before them out of the window of
+    /// protected runs (session 7990; the test drops it).
+    fn idle_runs(n: usize) {
+        for _ in 0..n {
+            begin_run();
+            keep_answer(7990, false, (1, Member::ReadFile, format!("idle{}", tick())), Answer::Bool(true));
+        }
+    }
+
     fn u(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
     }
@@ -1524,26 +1672,46 @@ mod tests {
         assert_eq!(kept_bytes(), 0);
     }
 
-    /// What a thread keeps stays within the budget, whatever the sessions ask; an
-    /// answer larger than the budget is never kept; ending a session frees its bytes.
+    /// What a thread keeps stays within the budget, whatever the sessions ask, each
+    /// keep in a run of its own (the answers of the runs before make room); ending a
+    /// session frees its bytes. An answer larger than the budget is kept for the run
+    /// that asked for it (the old rule refused it: see `an_answer_larger_than_the_budget_goes_at_the_next_run`).
     #[test]
     fn the_budget_holds() {
         let text = |units: usize| Answer::Text(Some(Rc::new(super::super::synth_utils::SourceText::new(vec![b'x' as u16; units]))));
         let mb = 1 << 20;
         let mut most = 0;
         for i in 0..200u32 {
+            begin_run();
             keep_answer(7000 + i % 3, false, (1, Member::ReadFile, format!("f{i}")), text(mb / 2));
             assert!(kept_bytes() <= ANSWER_BUDGET, "{} kept at {i}", kept_bytes());
             most = most.max(kept_bytes());
         }
         assert!(most > ANSWER_BUDGET - 2 * mb, "the budget is used, not emptied at every answer");
-        let before = kept_bytes();
-        keep_answer(7000, false, (1, Member::ReadFile, "huge".into()), text(ANSWER_BUDGET));
-        assert_eq!(kept_bytes(), before, "an answer larger than the budget is not kept");
+        assert!(lru_consistent());
+        // The huge answer is kept for its run: past the budget by its own size, and the run's only one.
+        begin_run();
+        let huge: Key = (1, Member::ReadFile, "huge".into());
+        keep_answer(7000, false, huge.clone(), text(ANSWER_BUDGET));
+        assert!(kept_bytes() > ANSWER_BUDGET, "the run that asked keeps it");
+        assert!(hit(7000, false, &huge).is_some());
+        assert!(lru_consistent());
+        begin_run();
+        keep_answer(7001, false, (1, Member::ReadFile, "small".into()), text(1000));
+        assert!(hit(7000, false, &huge).is_some(), "the last 16 runs protect it: still kept past the budget");
+        assert!(kept_bytes() > ANSWER_BUDGET);
+        assert!(lru_consistent());
+        // Sixteen runs that do not use it: it goes at the fifteenth of their keeps (its run leaves the window).
+        idle_runs(16);
+        assert!(hit(7000, false, &huge).is_none(), "gone once 16 runs have passed without a use");
+        assert!(kept_bytes() <= ANSWER_BUDGET);
+        assert!(lru_consistent());
+        drop_session(7990);
         for i in 0..3 {
             drop_session(7000 + i);
         }
         assert_eq!(kept_bytes(), 0);
+        assert!(lru_consistent());
         // Freed at once when the epoch moves.
         with_session(7100, |_| ());
         enter(7100, 1, 1);
@@ -1571,5 +1739,167 @@ mod tests {
         assert_eq!(session_sizes(7200), (0, 0), "the epoch frees it");
         assert_eq!(kept_bytes(), 0);
         drop_session(7200);
+    }
+
+    /// A run whose own working set is larger than the budget keeps all of it for
+    /// the run: three answers of 20 MB each, kept in one run, are all still cached
+    /// at its end.
+    #[test]
+    fn a_run_larger_than_the_budget_keeps_its_working_set() {
+        let text = |units: usize| Answer::Text(Some(Rc::new(super::super::synth_utils::SourceText::new(vec![b'x' as u16; units]))));
+        let mb = 1 << 20;
+        let keys: Vec<Key> = (0..3).map(|i| (1, Member::ReadFile, format!("w{i}"))).collect();
+        begin_run();
+        for (i, k) in keys.iter().enumerate() {
+            keep_answer(7300 + i as u32, false, k.clone(), text(10 * mb));
+        }
+        assert!(kept_bytes() > ANSWER_BUDGET, "the working set is larger than the budget");
+        for (i, k) in keys.iter().enumerate() {
+            assert!(hit(7300 + i as u32, false, k).is_some(), "answer {i} of the run is still kept at its end");
+        }
+        assert!(lru_consistent());
+        for i in 0..3 {
+            drop_session(7300 + i);
+        }
+        assert_eq!(kept_bytes(), 0);
+        assert!(lru_consistent());
+    }
+
+    /// A keep evicts the answers no run has used for the last 16 runs, oldest first,
+    /// down to three quarters of the budget; an answer a run used stays, though it is
+    /// the oldest kept until that use. The sixteen idle runs before the evicting one
+    /// are what take the first three out of the protected window.
+    #[test]
+    fn the_next_run_evicts_the_answers_it_did_not_use() {
+        let text = |units: usize| Answer::Text(Some(Rc::new(super::super::synth_utils::SourceText::new(vec![b'x' as u16; units]))));
+        let mb = 1 << 20;
+        let keys: Vec<Key> = (0..3).map(|i| (1, Member::ReadFile, format!("n{i}"))).collect();
+        begin_run();
+        for k in &keys {
+            keep_answer(7310, false, k.clone(), text(10 * mb));
+        }
+        assert_eq!(session_sizes(7310), (3, 0));
+        // Sixteen runs that keep and use nothing: no keep happens in them, so nothing is evicted before the run below.
+        for _ in 0..16 {
+            begin_run();
+        }
+        begin_run();
+        assert!(hit(7310, false, &keys[1]).is_some(), "a cached hit");
+        assert!(lru_consistent());
+        keep_answer(7310, false, (1, Member::ReadFile, "small".into()), text(1000));
+        assert!(hit(7310, false, &keys[0]).is_none(), "unused and oldest: evicted");
+        assert!(hit(7310, false, &keys[2]).is_none(), "unused: evicted");
+        assert!(hit(7310, false, &keys[1]).is_some(), "used by this run: kept");
+        assert!(kept_bytes() <= ANSWER_BUDGET);
+        assert!(lru_consistent());
+        drop_session(7310);
+        assert_eq!(kept_bytes(), 0);
+    }
+
+    /// An answer larger than the budget is kept while the last 16 runs use it: a run
+    /// that uses it keeps it past its own first keep; sixteen runs without a use
+    /// take it at the next keep.
+    #[test]
+    fn an_answer_larger_than_the_budget_goes_at_the_next_run() {
+        let text = |units: usize| Answer::Text(Some(Rc::new(super::super::synth_utils::SourceText::new(vec![b'x' as u16; units]))));
+        let huge: Key = (1, Member::ReadFile, "huge".into());
+        begin_run();
+        keep_answer(7320, false, huge.clone(), text(ANSWER_BUDGET));
+        assert!(kept_bytes() > ANSWER_BUDGET);
+        assert!(hit(7320, false, &huge).is_some(), "kept for the run that asked");
+        begin_run();
+        assert!(hit(7320, false, &huge).is_some(), "a run that uses it");
+        keep_answer(7321, false, (1, Member::ReadFile, "small".into()), text(1000));
+        assert!(hit(7320, false, &huge).is_some(), "still kept: used by the run that keeps");
+        assert!(lru_consistent());
+        // Sixteen runs that use nothing (and keep nothing: no eviction before the run below), then the first keep of one of them.
+        for _ in 0..16 {
+            begin_run();
+        }
+        begin_run();
+        keep_answer(7321, false, (1, Member::ReadFile, "other".into()), text(1000));
+        assert!(hit(7320, false, &huge).is_none(), "16 runs without a use: gone at the next keep");
+        assert!(kept_bytes() <= ANSWER_BUDGET);
+        assert!(lru_consistent());
+        drop_session(7320);
+        drop_session(7321);
+        assert_eq!(kept_bytes(), 0);
+    }
+
+    /// A reference crosses in several routed calls, each a run: a call that does not
+    /// read the file keeps an answer, and the file's lines and text, used by the call
+    /// before, must survive it. Three answers of 60 MB in all are kept in one run; a
+    /// second run keeps a small answer and uses none of them; a third run uses all
+    /// three and they are all still cached. After 16 further runs that use none of
+    /// them, the eviction takes two and stops at three quarters of the budget.
+    #[test]
+    fn a_call_that_does_not_read_the_file_keeps_it_for_the_next_call() {
+        let text = |units: usize| Answer::Text(Some(Rc::new(super::super::synth_utils::SourceText::new(vec![b'x' as u16; units]))));
+        let mb = 1 << 20;
+        let keys: Vec<Key> = (0..3).map(|i| (1, Member::ReadFile, format!("c{i}"))).collect();
+        begin_run();
+        for k in &keys {
+            keep_answer(7330, false, k.clone(), text(10 * mb));
+        }
+        assert!(kept_bytes() > ANSWER_BUDGET, "the working set is past the budget");
+        assert!(lru_consistent());
+        begin_run();
+        keep_answer(7330, false, (1, Member::ReadFile, "small-2".into()), Answer::Bool(true));
+        assert!(lru_consistent());
+        begin_run();
+        for k in &keys {
+            assert!(hit(7330, false, k).is_some(), "the next call's run still has it");
+        }
+        assert!(lru_consistent());
+        idle_runs(16);
+        // Eviction stops at three quarters of the budget (24 MB): two of the 20 MB answers go, and the
+        // third, which fits under that mark, stays. So at most one of the three is left.
+        let left = keys.iter().filter(|k| hit(7330, false, k).is_some()).count();
+        assert!(left <= 1, "16 runs without a use: at most one of the three is left, got {left}");
+        assert!(kept_bytes() <= ANSWER_BUDGET);
+        assert!(lru_consistent());
+        drop_session(7330);
+        drop_session(7990);
+        assert_eq!(kept_bytes(), 0);
+        assert!(lru_consistent());
+    }
+
+    /// The LRU follows every way an answer leaves a map or the thread: an epoch and a
+    /// generation drop, a re-kept key, a session dropped whole and the session cap.
+    #[test]
+    fn the_lru_follows_every_way_an_answer_leaves() {
+        with_session(7400, |_| ());
+        enter(7400, 1, 1);
+        begin_run();
+        let a: Key = (1, Member::GetNodesByName, "a".into());
+        keep_answer(7400, false, a.clone(), Answer::Bool(true));
+        keep_answer(7400, false, a.clone(), Answer::Bool(false));
+        keep_answer(7400, true, (1, Member::GetSupertypes, "b".into()), Answer::Bool(true));
+        assert_eq!(session_sizes(7400), (1, 1), "a key kept again is one answer");
+        assert!(lru_consistent());
+        enter(7400, 1, 2);
+        assert_eq!(session_sizes(7400), (1, 0), "a generation drop");
+        assert!(lru_consistent());
+        enter(7400, 2, 2);
+        assert_eq!(session_sizes(7400), (0, 0), "an epoch drop");
+        assert!(lru_consistent());
+        keep_answer(7401, false, (1, Member::GetNodesByName, "c".into()), Answer::Bool(true));
+        keep_answer(7401, true, (1, Member::GetSupertypes, "d".into()), Answer::Bool(true));
+        drop_session(7401);
+        assert!(lru_consistent());
+        // The session cap: the oldest session, and its answers, go.
+        let ids: Vec<u32> = (7500..7500 + SESSION_CAP as u32 + 6).collect();
+        for id in &ids {
+            begin_run();
+            keep_answer(*id, false, (1, Member::GetNodesByName, "e".into()), Answer::Bool(true));
+            assert!(lru_consistent());
+        }
+        assert!(SESSIONS.with(|s| s.borrow().len()) <= SESSION_CAP);
+        assert_eq!(session_sizes(7500), (0, 0), "the oldest session is gone");
+        for id in ids.iter().chain(std::iter::once(&7400)) {
+            drop_session(*id);
+        }
+        assert_eq!(kept_bytes(), 0);
+        assert!(lru_consistent());
     }
 }
