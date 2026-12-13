@@ -91,6 +91,41 @@ the template rather than only inside its block.
 
 ---
 
+## Server-to-page data boundaries (outside the three axes)
+
+A framework that hands a page its data with no schema between them leaves a
+contract no call or import draws. These passes add none of the three facts
+above — no route, no `navigates` edge, no `WHEN` — so no tab depends on them;
+they put the contract in the graph, for impact and for finding a dead half.
+
+| Framework | Resolver | Synthesizer | Tests | Validated on |
+|---|---|---|---|---|
+| Inertia (Laravel, Rails, Phoenix) | `frameworks/inertia.ts` — a `property` node per literal top-level key of a render call's prop map (`Inertia::render` / `inertia()`, `render inertia: …, props:`, `render_inertia`, piped or not) | `inertia-prop-synthesizer.ts` — a `references` edge from each symbol of the page component that reads the prop, in the server's spelling or Phoenix's camelized one | `inertia-prop-boundary.test.ts`, `inertia-props.test.ts` | inertiajs/pingcrm (Laravel + Vue: 7 of 7 pages rendered with props linked, 11 props, all read, 29 edges), ledermann/pingcrm (Rails + Vue: 10 of 10, 18 props, all read, 40 edges) |
+
+How it stays cheap, which is what a review of the first version asked for:
+the pass is skipped unless the project has PHP, Ruby or Elixir files and
+returns at once unless a manifest (`composer.json`, `Gemfile`, `mix.exs`,
+`package.json`, at the root or below it) names Inertia — the same `detect` the
+resolver uses, the way the Next.js link pass asks `nextjsResolver.detect`. Page
+components are found through one index of every file below a `pages/`
+segment, built once from the file list, and each page's identifiers are read
+once whatever its number of props.
+
+What decides a consumer: the innermost symbol holding the occurrence, unless
+any symbol holding it is a type-level declaration (`interface`, `type`, trait,
+protocol). TypeScript interface members are nodes of their own, so the
+innermost node of a field declared in `interface Props` is the member — a
+`property` — and without that rule every typed prop would look read.
+
+Not read yet: a page name that is not a literal; a prop map built elsewhere
+and passed by name (`render inertia: 'X', props: props_for(x)`); shared props
+(`Inertia::share`, `inertia_share`, `assign_prop`), which every page receives
+and no render call writes; keys of a nested map, deliberately, since those are
+often data rather than schema; and a page resolved through a custom `resolve` that does not use a
+`pages/` directory.
+
+---
+
 ## What is left
 
 Ordered by cost-to-value. Each row says what is missing, not merely that
