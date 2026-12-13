@@ -4761,3 +4761,117 @@ growth of (iii), with one call, is the search of each opener for its `end`, whic
 filter over every node of the file for each declaration put back, (i) and (iv) fail on their ratio from 2,000
 to 8,000 (17.1 and 16.4). With the search for every `included do` opener put back, (iii) fails (13.9 from 2,000
 to 8,000).
+
+## The supertypes a type's declarations name
+
+`src/resolution/name-matcher.ts` asks the project by a type's name for four languages: Dart
+(`dartHeadOf`, `dartSupertypesOf`), Swift (`swiftHeadOf`, `swiftDeclOf`), Objective-C
+(`objcSupertypesOf`) and Scala (`scalaSupertypesOf`). The port is `resolve/named_supertypes.rs`. Its
+functions are leaves over the kernel's `Context` trait: each reads the declarations of a name, keeps no
+memo, and is answered for its own inputs. Nothing is routed, and no file under `src/` changed. The
+dispatcher (`declaredSupertypes`), which routes a type to these readers, comes with the port of the
+other languages' heads; the debug step answers its call `declared` with `"notPortedYet"` until then.
+
+| Reference | Port | Answer |
+|---|---|---|
+| `dartHeadOf(decl, ctx)`, `dartSupertypesOf(name, ctx)` | `dart_head_of`, `dart_head_in`, `dart_supertypes_of` | `{supers, extension}`; the names in order, repeats kept |
+| `swiftHeadOf(decl, ctx)`, `swiftDeclOf(name, ctx)` | `swift_head_of`, `swift_head_in`, `swift_decl_of` | `{supers, extension}`; `{supers, projectType}` or `NotAnswered` |
+| `objcSupertypesOf(name, ctx)` | `objc_supertypes_of`, `objc_super_in` | the superclass of each `class` declaration, once each, then the system row; or `NotAnswered` |
+| `scalaSupertypesOf(name, ctx)` | `scala_supers_in`, `scala_supertypes_of` | the names in order, without the type's own name, `with` or `derives` |
+
+The debug step `namedSupertypes` answers the calls `dartHead`, `dartSupers`, `swiftHead`, `swiftDecl`,
+`objcSupers` and `scalaSupers`; `time:namedSupertypes` runs them with the context built before the clock
+starts. Two binary-frame steps, `dartHeadLines` and `scalaSupersLines` (and `swiftHeadLines`,
+`objcSuperLines`), answer one declaration's head or superclass from its lines, each text carried as UTF-16
+units, so a lone surrogate reaches the readers. A declaration's lines are read as the reference reads them:
+the context's lines when it has them, else the file's text split on `\r?\n` (Dart, Swift, Scala), or on
+`\n` alone (Objective-C, where a `\r` stays at a line's end).
+
+### The quirks the port keeps
+
+- `mixin` and `extension` are Dart kinds the reference lists in `DART_TYPE_KINDS`. No node carries
+  either kind today (the engine extracts a Dart mixin or extension as a `class`, and the kind list has
+  neither), so the port keeps both strings and no fault is planted for them.
+- Twelve names every JavaScript object inherits (`constructor`, `toString`, `__proto__` and ten more)
+  are read by the reference from plain objects. For Swift the reference throws; for Objective-C it puts a
+  value that is no name into its list. The port answers `NotAnswered` (`"notAnswered"` on the debug step)
+  exactly there, and answers the superclasses it finds for them as it does for any other name.
+- The line limits: a Dart head reads 41 lines from its start, a Swift head 21, a Scala head 13. An
+  Objective-C declaration has no limit: its superclass is the first `@interface` line of its span, and a
+  span of any length is read to its end.
+- The Objective-C lines are split on `\n` alone, so a `\r` at a line's end stays in the line; the
+  superclass name stops before it, and the answer does not change.
+
+### What is held to the reference
+
+Every comparison is an answer as JSON, reference against port, through the debug step on a data context.
+The test file holds the written rows of each language's table (Dart 18, Scala 14, Swift heads 23, Swift
+declarations 9, Objective-C 15), the written models of the quirks above, generated projects of each
+language (300 with LF, 100 with CRLF and 100 without `getFileLines`, seed 15 and 17), and 100,000 generated
+heads per leaf step (seed 16 for Dart and Scala, seed 18 for Swift and Objective-C), with lone surrogates,
+NULs, U+2028 and lone carriage returns among their units.
+
+The real projects are indexed by the engine in a temporary copy, and every node of the four languages is
+asked as the reference asks it: each type node's head, and each name a node of each language carries, as
+written, with CRLF texts, and without `getFileLines`. The sweep ran on six projects per language:
+
+| Language | Projects | Calls compared (three variants) | Differences |
+|---|---|---|---|
+| Dart | dio, flame, get_it, http, provider, riverpod | 104,229 Dart calls, 402 Objective-C and 348 Swift | 0 |
+| Swift | Kingfisher, RxSwift, SnapKit, swift-argument-parser, swift-nio, vapor | 94,878 Swift calls, 426 Objective-C | 0 |
+| Objective-C | IGListKit, MBProgressHUD, Masonry, ReactiveObjC, fmdb, pop | 14,169 Objective-C calls, 2,238 Swift | 0 |
+| Scala | cats, circe, fs2, scalafmt, scopt, upickle | 56,016 Scala calls | 0 |
+
+### The planted faults
+
+For the Dart and Scala readers, twenty-one faults were planted in the readers, the walks, the matchers and
+the line windows, one at a time; each made at least one test fail on an answer. The mixin kind is not planted
+(see above). For the Swift and Objective-C readers, nineteen faults were planted, one at a time. Eighteen
+made at least one test fail on an answer. One does not change an answer: reading the file split on
+`\r?\n` where the port splits on `\n` alone, because the superclass name stops before the `\r` and the
+line count is the same. One fault (the Objective-C table consulted by a Swift name) was
+replaced by one that changes an answer: the Objective-C table is never consulted, so `UIButton` answers
+nothing.
+
+### Growth
+
+The port's time is linear in the input, and each step of a 4x size is judged against a ratio under eight.
+Shapes: `one`, n one-line declarations of different names in one file, each asked; `same`, one name in n
+files, asked; `head`, one declaration whose head is n lines, its name asked 2,000 times. Times are the
+least of three readings, in milliseconds, on the strict heavy ticket:
+
+| Language | Shape | 500 | 2,000 | 8,000 | Port step ratios | Reference step ratios |
+|---|---|---|---|---|---|---|
+| Dart | one | 0.43 | 1.71 | 6.85 | 4.00, 4.02 | 11.51, 15.73 |
+| Dart | same | 0.45 | 1.83 | 7.35 | 4.04, 4.02 | 1.96, 4.17 |
+| Dart | head | 4.25 | 4.32 | 4.46 | 1.02, 1.03 | 1.71, 2.62 |
+| Swift | one | 0.45 | 1.81 | 7.15 | 4.04, 3.95 | 13.06, 15.69 |
+| Swift | same | 0.45 | 1.78 | 7.20 | 3.98, 4.05 | 3.92, 3.82 |
+| Swift | head | 2.49 | 2.53 | 2.65 | 1.02, 1.05 | 0.70, 2.49 |
+| Objective-C | one | 0.35 | 1.37 | 5.55 | 3.95, 4.05 | 15.61, 16.15 |
+| Objective-C | same | 0.38 | 1.51 | 6.17 | 3.99, 4.08 | 4.09, 4.04 |
+| Objective-C | head | 0.57 | 0.60 | 0.74 | 1.05, 1.23 | 1.75, 2.25 |
+| Scala | one | 2.03 | 8.46 | 35.05 | 4.16, 4.14 | 11.06, 14.03 |
+| Scala | same | 0.43 | 1.71 | 7.03 | 3.94, 4.11 | 4.07, 4.35 |
+| Scala | head | 3.21 | 3.27 | 3.37 | 1.02, 1.03 | 1.57, 2.27 |
+
+The reference is quadratic in shape `one`: each of its calls filters every node of the context. The port
+answers the same calls with an index, so its time follows the input. Shape `head` is flat in the port at
+every size, because a head is read only to its line limit; the reference reads its whole span. The
+largest port time, 35 ms, is well under the three-second bound.
+
+Two faults were planted to show that the growth tests can fail, each measured under the strict ticket and
+restored before the next. The growth tests run the intended port at 500, 2,000, 8,000, 32,000 and 128,000
+lines, in increasing order. Each step is held under eight (four times the size takes at most eight times as
+long), and a size whose least reading is over three seconds fails at once, with no larger size measured. The
+intended port's steps are 3.91 to 4.76 up to 128,000 for all four languages and both shapes.
+
+The first fault reads every line of the file at the top of each head reader. It fails shape one for Dart
+(steps 4.70, 9.46, 14.85, 14.98; 5,609 ms at 128,000), Swift (4.42, 9.09, 12.66, 15.01; 4,887 ms) and Scala
+(4.16, 5.20, 7.75, 12.10; 5,722 ms), and passes shape same. Scala's head reader grows more slowly, so its
+steps stay under eight until 128,000, where the bound catches it. A Dart shape-one test on this fault fails in
+3.4 seconds of test time, so a regression of this kind ends within a minute.
+
+The second asks a name's nodes again inside the loop over its declarations. It fails shape same for all four
+languages: Dart (steps 10.37, 22.62, 9.77, 64.06), Scala (13.19, 17.95, 9.68, 58.81), Swift (13.79, 16.76,
+12.02, 50.02), and Objective-C (15.71, 16.65, 10.93, then 3,388 ms at 32,000, over the bound).

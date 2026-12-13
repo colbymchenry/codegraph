@@ -74,6 +74,7 @@ pub mod go_scopes;
 // goTypePositionTarget (name-matcher.ts): the Go type position gate, with the closure it calls.
 pub mod go_type_positions;
 pub mod head_supertypes;
+pub mod named_supertypes;
 
 // The seam gates: type-parameters.ts, override-parameters.ts,
 // python-overloads.ts and swift-type-visibility.ts, with the gate form of the
@@ -358,6 +359,7 @@ pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
     use json::Json;
     // A module's own steps, one line a module (`None`: not a name it knows).
     if let Some(out) = ruby_ancestry::debug_step(name, text, arg) { return out; }
+    if let Some(out) = named_supertypes::debug_step(name, text, arg) { return out; }
     if let Some(out) = strip::debug_step(name, text, arg) { return out; }
     if let Some(out) = jsx_code::debug_step(name, text, arg) { return out; }
     if let Some(out) = cpp_raw_strings::debug_step(name, text, arg) { return out; }
@@ -455,6 +457,9 @@ pub fn debug_step_on(name: &str, data: &[u8], arg: &str) -> Result<String, Strin
         return r;
     }
     if let Some(r) = head_supertypes::debug_step(name, data, arg) {
+        return r;
+    }
+    if let Some(r) = named_supertypes::debug_step_on(name, data, arg) {
         return r;
     }
     if let Some(r) = pascal_steps::debug_step(name, data, arg) {
