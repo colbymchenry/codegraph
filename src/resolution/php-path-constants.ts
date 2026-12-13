@@ -4,7 +4,7 @@
  * (`phpPathConstantInclude` in languages/php.ts).
  *
  * A constant's folder comes from the `define('NAME', …)` calls in the
- * project's PHP files. A value is read when it joins, with `.`, only string
+ * project's PHP files, outside comments. A value is read when it joins, with `.`, only string
  * literals, `DIRECTORY_SEPARATOR`, `__DIR__`, `__FILE__`, `dirname(__DIR__ |
  * __FILE__[, n])`, `plugin_dir_path(__DIR__ | __FILE__)` and other constants
  * read the same way. A definition built from anything else is skipped, and
@@ -18,14 +18,14 @@
  */
 import * as path from 'path';
 import type { ResolutionContext } from './types';
+import { stripCommentsForRegex } from './strip-comments';
 
 const PHP_PATH_CONSTANT_INCLUDE = /^constant\('([A-Za-z_]\w*)'\)([\s\S]*)$/;
 
 /** The project root, as values are computed: an absolute path no real folder shares. */
 const ROOT = '/\0project';
 
-const DEFINE = /\bdefine\s*\(\s*(['"])([A-Za-z_]\w*)\1\s*,\s*([^;]*?)\s*\)\s*;/g;
-const MAX_DEPTH = 6;
+const DEFINE = /\bdefine\s*\(\s*(['"])([A-Za-z_]\w*)\1\s*,\s*([^;]*?)\s*\)\s*(?:;|or\b|\|\|)/g;
 
 interface Definition {
   file: string;
@@ -35,16 +35,22 @@ interface Definition {
 const DEFINITIONS = new WeakMap<ResolutionContext, Map<string, Definition[]>>();
 const VALUES = new WeakMap<ResolutionContext, Map<string, string | null>>();
 
-/** Every `define()` in the project's PHP files, by constant name, read once per context. */
+/** Drop the define table and the constant values with the resolver's other per-context caches. */
+export function clearPhpPathConstantMemos(context: ResolutionContext): void {
+  DEFINITIONS.delete(context);
+  VALUES.delete(context);
+}
+
+/** Every `define()` in the project's PHP files, outside comments, by constant name, read once per context. */
 function definitions(context: ResolutionContext): Map<string, Definition[]> {
   let byName = DEFINITIONS.get(context);
   if (byName) return byName;
   byName = new Map();
   for (const file of context.getAllFiles()) {
-    if (!file.endsWith('.php') || context.fileContains?.(file, 'define') === false) continue;
-    const source = context.readFile(file);
-    if (!source) continue;
-    for (const m of source.matchAll(DEFINE)) {
+    if (!file.endsWith('.php') || context.fileContains?.(file, 'define(') === false) continue;
+    const raw = context.scanFile ? context.scanFile(file) : context.readFile(file);
+    if (!raw) continue;
+    for (const m of stripCommentsForRegex(raw, 'php').matchAll(DEFINE)) {
       const list = byName.get(m[2]!);
       const entry = { file, value: m[3]! };
       if (list) list.push(entry); else byName.set(m[2]!, [entry]);
@@ -84,7 +90,7 @@ function magic(name: string, file: string): string {
 }
 
 /** A definition's value read as text, or null when any part is built at run time. */
-function evaluate(expr: string, file: string, context: ResolutionContext, depth: number): string | null {
+function evaluate(expr: string, file: string, context: ResolutionContext, open: Set<string>): string | null {
   let out = '';
   for (const part of concatParts(expr)) {
     const single = /^'((?:[^'\\]|\\.)*)'$/.exec(part)?.[1];
@@ -104,7 +110,7 @@ function evaluate(expr: string, file: string, context: ResolutionContext, depth:
     const pluginDir = /^plugin_dir_path\(\s*(__DIR__|__FILE__)\s*\)$/i.exec(bare);
     if (pluginDir) { out += `${path.posix.dirname(magic(pluginDir[1]!, file))}/`; continue; }
     if (/^[A-Za-z_]\w*$/.test(bare)) {
-      const value = constantValue(bare, context, depth + 1);
+      const value = constantValue(bare, context, open);
       if (value === null) return null;
       out += value;
       continue;
@@ -114,17 +120,22 @@ function evaluate(expr: string, file: string, context: ResolutionContext, depth:
   return out;
 }
 
-/** The text a constant holds when every readable definition agrees, else null. */
-function constantValue(name: string, context: ResolutionContext, depth: number): string | null {
-  if (depth > MAX_DEPTH) return null;
+/**
+ * The text a constant holds when every readable definition agrees, else null.
+ * A definition that reaches a constant still being read (a cycle) is unreadable.
+ */
+function constantValue(name: string, context: ResolutionContext, open = new Set<string>()): string | null {
   let memo = VALUES.get(context);
   if (!memo) VALUES.set(context, (memo = new Map()));
   if (memo.has(name)) return memo.get(name)!;
+  if (open.has(name)) return null;
+  open.add(name);
   const values = new Set<string>();
   for (const def of definitions(context).get(name) ?? []) {
-    const value = evaluate(def.value, def.file, context, depth);
+    const value = evaluate(def.value, def.file, context, open);
     if (value !== null) values.add(value);
   }
+  open.delete(name);
   const result = values.size === 1 ? [...values][0]! : null;
   memo.set(name, result);
   return result;
@@ -136,8 +147,8 @@ function themeFolder(fromFile: string, template: boolean, context: ResolutionCon
   for (;;) {
     const style = dir === '.' ? 'style.css' : `${dir}/style.css`;
     const header = context.fileExists(style) ? context.readFile(style)?.slice(0, 8192) : null;
-    if (header && /^[\s*#@/]*Theme Name\s*:/im.test(header)) {
-      if (template && /^[\s*#@/]*Template\s*:\s*\S/im.test(header)) return null;
+    if (header && /^[\s*#@/]*Theme Name[ \t]*:/im.test(header)) {
+      if (template && /^[\s*#@/]*Template[ \t]*:[ \t]*\S/im.test(header)) return null;
       return dir === '.' ? ROOT : path.posix.join(ROOT, dir);
     }
     if (dir === '.' || dir === '' || dir === '/') return null;
@@ -157,7 +168,7 @@ export function resolvePhpPathConstantInclude(includePath: string, fromFile: str
   const [, name, rest] = m;
   const base = name === 'STYLESHEETPATH' || name === 'TEMPLATEPATH'
     ? themeFolder(fromFile.replace(/\\/g, '/'), name === 'TEMPLATEPATH', context)
-    : constantValue(name!, context, 0);
+    : constantValue(name!, context);
   if (base === null || !base.startsWith(ROOT)) return null;
   const joined = path.posix.normalize(base + rest!);
   if (!joined.startsWith(`${ROOT}/`)) return null;

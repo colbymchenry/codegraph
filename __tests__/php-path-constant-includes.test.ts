@@ -118,4 +118,53 @@ describe('PHP includes built from a path constant', () => {
     expect(importsOf(graph, 'solo/functions.php')).toEqual(['solo/inc/s.php', 'solo/inc/t.php']);
     expect(importsOf(graph, 'solo/assets/load.php')).toEqual(['solo/inc/s.php']);
   });
+
+  it('reads more value forms, and skips a commented-out or cyclic definition', async () => {
+    const graph = await index({
+      'app/deep/inner/boot.php': php(
+        "define('UP2', dirname(__DIR__, 2) . '/');",
+        "define('ROOTED', dirname(__FILE__, 3) . '/') or die;",
+        'define("DQ_LIB", ROOTED . "lib/");',
+        "// define('UP2', '/elsewhere/');",
+        "/* define('ROOTED', '/elsewhere/'); */",
+        "define('CYC_A', CYC_B . 'a/');",
+        "define('CYC_B', CYC_A . 'b/');",
+      ),
+      'app/main.php': php(
+        "require UP2 . 'lib/a.php';",
+        "require ROOTED . 'lib/b.php';",
+        "require CYC_A . 'lib/a.php';",
+        "require DQ_LIB . 'c.php';",
+      ),
+      'app/lib/a.php': fn('a_fn'),
+      'app/lib/b.php': fn('b_fn'),
+      'app/lib/c.php': fn('c_fn'),
+      // An empty Template: line is no parent theme.
+      'theme/style.css': '/*\nTheme Name: T\nTemplate:\nVersion: 1\n*/\n',
+      'theme/functions.php': php("require get_template_directory() . '/inc/t.php';"),
+      'theme/inc/t.php': fn('t_fn'),
+    });
+    expect(importsOf(graph, 'app/main.php')).toEqual(['app/lib/a.php', 'app/lib/b.php', 'app/lib/c.php']);
+    expect(importsOf(graph, 'theme/functions.php')).toEqual(['theme/inc/t.php']);
+  });
+
+  it('writes no include for a call with arguments, a lower-case name, a folder, or a WordPress core constant', async () => {
+    const graph = await index({
+      'style.css': '/*\nTheme Name: T\n*/\n',
+      'functions.php': php(
+        "define('MP', __DIR__ . '/');",
+        "define('lower_mp', __DIR__ . '/');",
+        "require get_stylesheet_directory('x') . '/inc/a.php';",
+        "require lower_mp . 'inc/a.php';",
+        "require MP . 'inc/';",
+        "require ABSPATH . 'inc/a.php';",
+        "require \\GET_STYLESHEET_DIRECTORY() . '/inc/b.php';",
+      ),
+      'inc/a.php': fn('a_fn'),
+      'inc/b.php': fn('b_fn'),
+    });
+    expect(importsOf(graph, 'functions.php')).toEqual(['inc/b.php']);
+    const names = graph.getNodesInFile('functions.php').filter((n) => n.kind === 'import').map((n) => n.name);
+    expect(names).toEqual(["constant('STYLESHEETPATH')/inc/b.php"]);
+  });
 });

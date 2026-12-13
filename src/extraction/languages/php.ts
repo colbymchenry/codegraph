@@ -28,8 +28,7 @@ export const PHP_DOCUMENT_ROOT = "$_SERVER['DOCUMENT_ROOT']";
  * A theme's folder functions are written as the WordPress constants that
  * mean the same: `get_stylesheet_directory()` as `STYLESHEETPATH`,
  * `get_template_directory()` as `TEMPLATEPATH`. The resolver reads the
- * constant's `define()`s across the project (php-path-constants.ts). No
- * single-quoted literal's text starts with it, since it can't hold a bare `'`.
+ * constant's `define()`s across the project (php-path-constants.ts).
  */
 export const phpPathConstantInclude = (name: string, rest: string): string => `constant('${name}')${rest}`;
 
@@ -41,6 +40,11 @@ const PHP_THEME_FOLDER_CONSTANT: Readonly<Record<string, string>> = {
 
 /** An upper-case constant name; the magic constants start with `__`. */
 const PHP_PATH_CONSTANT_NAME = /^[A-Z][A-Z0-9_]*$/;
+
+/** WordPress core's own folders, which are never inside a plugin or theme project. */
+const PHP_WP_CORE_PATH_CONSTANTS: ReadonlySet<string> = new Set([
+  'ABSPATH', 'WPINC', 'WP_CONTENT_DIR', 'WP_PLUGIN_DIR', 'WPMU_PLUGIN_DIR', 'WP_LANG_DIR',
+]);
 
 /**
  * Extract a static path from a PHP include/require expression: a string
@@ -171,13 +175,14 @@ function phpAppendedText(tail: SyntaxNode[], source: string): string | null {
 
 /**
  * The constant an include path starts from: an upper-case constant name
- * (`MY_PATH`, not `DIRECTORY_SEPARATOR`), or a theme folder function called
+ * (`MY_PATH`, not `DIRECTORY_SEPARATOR` nor a WordPress core folder such as
+ * `ABSPATH`), or a theme folder function called
  * with no arguments, read as its WordPress constant. Null for anything else.
  */
 function phpPathConstantName(head: SyntaxNode, source: string): string | null {
   if (head.type === 'name') {
     const name = getNodeText(head, source);
-    return PHP_PATH_CONSTANT_NAME.test(name) && name !== 'DIRECTORY_SEPARATOR' ? name : null;
+    return PHP_PATH_CONSTANT_NAME.test(name) && name !== 'DIRECTORY_SEPARATOR' && !PHP_WP_CORE_PATH_CONSTANTS.has(name) ? name : null;
   }
   if (head.type !== 'function_call_expression') return null;
   const fn = getChildByField(head, 'function');

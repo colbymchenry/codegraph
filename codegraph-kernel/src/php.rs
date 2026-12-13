@@ -1093,7 +1093,12 @@ impl<'t> Walker<'t> {
             let mut chars = name.chars();
             let upper = chars.next().is_some_and(|c| c.is_ascii_uppercase())
                 && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-            return (upper && name != "DIRECTORY_SEPARATOR").then(|| name.to_string());
+            // WordPress core's own folders are never inside a plugin or theme project.
+            let core = matches!(
+                name,
+                "ABSPATH" | "WPINC" | "WP_CONTENT_DIR" | "WP_PLUGIN_DIR" | "WPMU_PLUGIN_DIR" | "WP_LANG_DIR"
+            );
+            return (upper && name != "DIRECTORY_SEPARATOR" && !core).then(|| name.to_string());
         }
         if head.kind() != "function_call_expression" {
             return None;

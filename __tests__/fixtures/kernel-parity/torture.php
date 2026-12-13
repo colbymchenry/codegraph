@@ -32,6 +32,8 @@ require lower_const . 'includes/lower.php';
 require MY_PLUGIN_PATH . 'includes/';
 require MY_PLUGIN_PATH . $file;
 require DIRECTORY_SEPARATOR . 'root.php';
+require_once ABSPATH . 'wp-admin/includes/plugin.php';
+require WP_PLUGIN_DIR . '/other/other.php';
 
 const TOP_LEVEL_MAX = 10;
 
