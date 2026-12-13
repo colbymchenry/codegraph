@@ -7527,6 +7527,14 @@ export class TreeSitterExtractor {
     // `(!Config).shared.isOn`. Mirrored in the kernel (swift.rs).
     const recv = this.language === 'swift' ? peelSwiftCallWrappers(rawRecv, this.source) : rawRecv;
     const t = recv.type;
+    // PHP writes any namespaced receiver as a `qualified_name` — `Foo\Bar::class`,
+    // `\App\Models\User::TABLE`, `Alias\Bar::class`. Push it verbatim:
+    // resolvePhpQualifiedClassRef reads it the way PHP does (#2256).
+    if (this.language === 'php' && t === 'qualified_name') {
+      const text = getNodeText(recv, this.source);
+      if (/^[A-Z][A-Za-z0-9_]*$/.test(text.split('\\').pop() ?? '')) this.pushStaticMemberRef(text, ownerId, recv);
+      return;
+    }
     if (
       t === 'identifier' || t === 'type_identifier' || t === 'simple_identifier' ||
       t === 'name' || t === 'scoped_type_identifier'
