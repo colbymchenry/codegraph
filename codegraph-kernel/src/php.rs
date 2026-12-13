@@ -94,8 +94,49 @@ fn is_php_callable_hof(name: &str) -> bool {
             | "register_shutdown_function" | "register_tick_function"
             | "set_error_handler" | "set_exception_handler" | "spl_autoload_register"
             | "ob_start" | "iterator_apply" | "header_register_callback"
-            | "is_callable"
+            | "is_callable" | "function_exists"
     )
+}
+
+/// PHP_WP_CALLABLE_ARG (function-ref.ts): the 0-based position of the callable
+/// argument of a WordPress registry call. Only the string there counts, so the
+/// hook name in `add_action('init', 'boot')` never names a function.
+fn wp_callable_arg(name: &str) -> Option<usize> {
+    match name.strip_prefix('\\').unwrap_or(name) {
+        "add_action" | "add_filter" | "remove_action" | "remove_filter" | "has_action"
+            | "has_filter" | "register_activation_hook" | "register_deactivation_hook"
+            | "register_uninstall_hook" | "add_shortcode" => Some(1),
+        "add_meta_box" | "wp_add_dashboard_widget" | "add_settings_section"
+            | "add_settings_field" => Some(2),
+        "add_menu_page" | "add_options_page" | "add_management_page" | "add_theme_page" => Some(4),
+        "add_submenu_page" => Some(5),
+        _ => None,
+    }
+}
+
+/// isPhpWpCallableArg (function-ref.ts): `v`, a string, sits at the callable
+/// position of a WordPress registry call and is not a named argument.
+fn is_wp_callable_arg(v: Node, callee: &str) -> bool {
+    let Some(want) = wp_callable_arg(callee) else { return false };
+    let Some(arg) = v.parent() else { return false };
+    if arg.kind() != "argument" || arg.child_by_field_name("name").is_some() {
+        return false;
+    }
+    let Some(args) = arg.parent() else { return false };
+    if args.kind() != "arguments" {
+        return false;
+    }
+    let mut i = 0;
+    for c in args.named_children(&mut args.walk()) {
+        if c.kind() != "argument" {
+            continue;
+        }
+        if c.start_byte() == arg.start_byte() {
+            return i == want;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// `/^[A-Za-z_]\w*$/` with JS's ASCII `\w`.
@@ -1469,7 +1510,7 @@ impl<'t> Walker<'t> {
                 let Some(callee) = php_enclosing_call_name(v).map(|f| self.text(f)) else {
                     return;
                 };
-                if !is_php_callable_hof(callee) {
+                if !is_php_callable_hof(callee) && !is_wp_callable_arg(v, callee) {
                     return;
                 }
                 let Some(content) = self.php_string_content(v) else { return };

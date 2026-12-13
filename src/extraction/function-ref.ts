@@ -375,8 +375,7 @@ const PASCAL_SPEC: FnRefSpec = {
 /**
  * PHP core functions whose string arguments are CALLABLES — the positional
  * prior that makes a bare string trustworthy as a function reference.
- * Deliberately core-PHP only; framework registries (WordPress `add_action`)
- * belong in a frameworks/ resolver if ever added.
+ * Core PHP only; WordPress registries are in PHP_WP_CALLABLE_ARG, by position.
  */
 const PHP_CALLABLE_HOFS = new Set([
   'array_map', 'array_filter', 'array_walk', 'array_walk_recursive', 'array_reduce',
@@ -388,8 +387,43 @@ const PHP_CALLABLE_HOFS = new Set([
   'register_shutdown_function', 'register_tick_function',
   'set_error_handler', 'set_exception_handler', 'spl_autoload_register',
   'ob_start', 'iterator_apply', 'header_register_callback',
-  'is_callable',
+  'is_callable', 'function_exists',
 ]);
+
+/**
+ * WordPress functions that take a callable, keyed to the 0-based position of
+ * that argument. Only the string at that position counts: the hook name in
+ * `add_action('init', 'boot')` is a string too, and must not become a
+ * reference to a function named `init`. Mirrored in the kernel (php.rs
+ * wp_callable_arg).
+ */
+const PHP_WP_CALLABLE_ARG = new Map<string, number>([
+  ['add_action', 1], ['add_filter', 1], ['remove_action', 1], ['remove_filter', 1],
+  ['has_action', 1], ['has_filter', 1],
+  ['register_activation_hook', 1], ['register_deactivation_hook', 1], ['register_uninstall_hook', 1],
+  ['add_shortcode', 1],
+  ['add_meta_box', 2], ['wp_add_dashboard_widget', 2],
+  ['add_settings_section', 2], ['add_settings_field', 2],
+  ['add_menu_page', 4], ['add_options_page', 4], ['add_management_page', 4], ['add_theme_page', 4],
+  ['add_submenu_page', 5],
+]);
+
+/** Whether `node`, a string, is the callable argument of a WordPress registry call. */
+function isPhpWpCallableArg(node: SyntaxNode, callee: string): boolean {
+  const want = PHP_WP_CALLABLE_ARG.get(callee.replace(/^\\/, ''));
+  if (want === undefined) return false;
+  const arg = node.parent;
+  if (arg?.type !== 'argument' || getChildByField(arg, 'name')) return false;
+  const args = arg.parent;
+  if (args?.type !== 'arguments') return false;
+  let i = 0;
+  for (const c of args.namedChildren) {
+    if (c?.type !== 'argument') continue;
+    if (c.startIndex === arg.startIndex) return i === want;
+    i++;
+  }
+  return false;
+}
 
 const PHP_SPEC: FnRefSpec = {
   // PHP has no bare-identifier function values (the first-class callable
@@ -803,11 +837,14 @@ function normalizeSpecial(
     // callable-taking core function (`usort($a, 'cmp_items')`). PHP global
     // functions are referenced cross-file without imports, so these skip the
     // name gate and rely on resolution's unique-or-drop rule. A
-    // `'Cls::method'` string becomes a qualified candidate.
+    // `'Cls::method'` string becomes a qualified candidate. A WordPress
+    // registry call (`add_action('init', 'boot')`) counts only at its
+    // callable's position — see PHP_WP_CALLABLE_ARG.
     case 'encapsed_string':
     case 'string': {
       const callee = phpEnclosingCallName(node);
-      if (!callee || !PHP_CALLABLE_HOFS.has(callee)) return [];
+      if (!callee) return [];
+      if (!PHP_CALLABLE_HOFS.has(callee) && !isPhpWpCallableArg(node, callee)) return [];
       const content = phpStringContent(node, source);
       if (!content) return [];
       if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(content)) {
