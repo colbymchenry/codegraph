@@ -174,6 +174,12 @@ class Documented extends BaseThing implements HasColor, \JsonSerializable
         call_user_func([UserModel::class, 'sm']);
         call_user_func(['Cls', 'sm']);
         register_shutdown_function('Cls::shutdown');
+        add_action('init', 'wp_boot_cb', 20);
+        \add_filter('the_content', 'Cls::filter_cb');
+        add_submenu_page('tools.php', 'not_a_cb', 'Menu', 'manage_options', 'slug', 'wp_page_cb');
+        add_action(hook_name: 'init', callback: 'named_not_captured');
+        function_exists('wp_exists_cb');
+        $x->add_action('init', 'method_not_captured');
         $x->map('not_captured');
         plain_call('not_a_hof_string');
     }
