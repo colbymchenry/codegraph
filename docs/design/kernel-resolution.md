@@ -4875,3 +4875,62 @@ steps stay under eight until 128,000, where the bound catches it. A Dart shape-o
 The second asks a name's nodes again inside the loop over its declarations. It fails shape same for all four
 languages: Dart (steps 10.37, 22.62, 9.77, 64.06), Scala (13.19, 17.95, 9.68, 58.81), Swift (13.79, 16.76,
 12.02, 50.02), and Objective-C (15.71, 16.65, 10.93, then 3,388 ms at 32,000, over the bound).
+
+## Rust's module system, part one (the leaves)
+
+The first of three packages cut from the closure of `isRustNameInScope` (name-matcher.ts): the functions
+of the closure that call nothing not yet ported. `rust_modules.rs` ports them statement for statement, and
+`rustModules` (`json:rustModules`, `time:rustModules`) answers each on one input, through the debug step only.
+Nothing is routed: `RESOLVE` and `kernel-route.ts` are unchanged, and the route's timing is unchanged with it.
+
+**What is ported.** From `frameworks/cargo-workspace.ts`: `GLOB_CHARS`, `SKIP_DIRS`, `MAX_GLOB_WALK_DEPTH`,
+`getSection`, `extractQuotedValues`, `getArrayValue`, `parseTargetPaths`, `addCrateAlias`, `cleanPath`. From
+`name-matcher.ts`: `rustModuleDir`, `rustModuleName`, `rustJoin`, `rustParentDir`, `rustManifestDependencies`,
+`rustCrateDirOf` (with the crate graph's `fileCrate` kept), `rustUseTreeBindings`, `rustCodeBraces`,
+`isRustMacroBrace`, `rustBlockAt`, `rustBraceDepth`, `rustHasInlineModules`, `rustAttributesBefore`,
+`rustWalkKey`, `rustCfgChoice`, `rustEnumVariants`, `declaresRustVariant`, `rustImplLineAt`, `rustWrittenBare`,
+`isRustAssocBinding`, `rustQualifiedSelf`, `parseRustImplHeader`, and the constants `RUST_PRELUDE`,
+`RUST_STD_ROOTS`, `RUST_MODULE_ITEM_KINDS`, `RUST_ASSOCIATED_KINDS`, `RUST_MOD_DECL`.
+
+**What was reused.** The JavaScript string and regular-expression layer throughout: `jstext` (white space,
+`trim`, word and boundary tests, line terminators), `jspath::posix` (`basename`, `dirname`, `join`), `jsre` for
+every pattern (the reference's own source, kept beside each use), the `strip` step protocol (`steps`, `In`,
+`json_units`, `json_ints`), `node` and `data_context` for the context readers, and `context::Context`.
+`escapeRegExp` is not ported: the reference uses it to build a literal pattern, and the port matches the
+literal.
+
+**The memos.** The reference keeps `WeakMap<ResolutionContext, …>` constants. `Memo<K, V>` keeps a value under
+(session, key) and drops everything when the epoch moves, as `clearCaches()` does; `RustMemos` holds the
+memos whose value types this part states (RUST_CRATES, RUST_DEPENDENCIES, RUST_CRATE_GRAPHS, RUST_IMPL_HEADERS,
+RUST_SCOPED_REFS, RUST_FILES_BY_DIR). The memo constants left for parts two and three, each with the reference function that fills it: `RUST_PATH_DECLS` (`rustPathDeclsIn`), `RUST_PATH_LOADS` (`rustPathLoads`), `RUST_PATH_LOADERS` (`rustPathLoaders`), `NO_RUST_PATH_DECLS` (the shared empty answer of `rustReadPathDecls`, `rustPathDeclsIn` and `rustPathLoaders`), `RUST_USE_ITEMS` (`rustUseItems`), `RUST_VISIBLE_ITEMS` (`rustUseItemsAt`) and `RUST_GLOB_ITEMS` (`rustGlobItems`). Also left: `RUST_USES`, and `lastRustNameRead`, a `let` in the reference. The reference clears all of them in `clearNameMatcherMemos`; the port does not yet hold any of them.
+
+**How it was proven.** The reference is the TypeScript source, cut out by name and transpiled as the build
+compiles it (`scripts/resolve-rust-modules-lib.mjs`); every answer is canonical JSON text on both sides. Written
+cases cover each parser on the shapes the task names. Generated cases (seeded, `scripts/resolve-rust-modules-proof.mjs
+generated`) draw Rust texts, Cargo manifests, module lists, blocks, nodes and contexts from the generator's own
+alphabets; a generator that rarely reached a branch was reworked until each step's answers were varied.
+Real projects are read, never copied or indexed: each Rust file's names, braces, attributes, `use` trees, `impl`
+headers and lines, each manifest's sections, members and dependencies (`projects` mode). The growth of the four
+scanners is timed on 500, 2,000, 8,000 and 32,000 lines (`growth` mode and the test file's growth test, off
+Windows, under a strict heavy ticket).
+
+**Faults planted** (each fails a test; the file is restored from a pristine copy and compared after each one): a brace inside a string counted (fault 1: the string branch of the brace scanner no longer skips the string); `#[path …]` ignored; a cfg choice reversed; a renamed dependency read by its key; a memo kept across an epoch; and a whole-file read per call in the `rustBlockAt` step (fault 6). Faults 1 to 5 each made the module's Rust unit tests fail (cargo test rc 101, restored identical). Fault 6 is caught by the growth test under a heavy ticket: `rustBlockAt` read 0.02, 0.38, 5.84 and 92.67 ms at 500, 2,000, 8,000 and 32,000 lines, and the test's bound (8 times the last, with a 0.5 ms floor) failed at 8,000 lines; the file was restored identical.
+
+**Results.** On the final module (H4, after the helper reuse and the impl-line reader):
+
+- Generated cases: 3,000 seeded inputs for each of the 36 steps, 93,005 answers, 0 differences (`logs/h4-generated-3000.log`).
+- Real projects, read only (axum 309 Rust files, clap 337, regex 227, rustfmt 1,019, serde 208, syn 133): 351,628 answers, 0 differences.
+- Fuzzes of 200,000 random texts each, over the characters each scanner branches on: braces 0 differences; use trees 0 differences.
+- Rust unit tests of the module: 12 passed, 1 ignored (the benchmark `bench_bare`). Full kernel `cargo test --release`: 461 passed, 0 failed, 1 ignored (`logs/h4-cargo-full.log`).
+- The test file (31 tests) passed 31 of 31 under a light job (`logs/h4-test-file.log`). The strict heavy runs are waived for this package.
+- Growth, port in the test's own timing (the kernel's round trip and the reference's canonical JSON on both sides): `rustCodeBraces` 0.21, 0.21, 0.75 and 3.53 ms at 500, 2,000, 8,000 and 32,000 lines (step ratios 0.97, 3.65, 4.71); `rustBlockAt` step ratios 1.57, 3.28, 3.49; `rustUseTreeBindings` 0.70, 2.82, 10.98 and 43.18 ms against the reference's 1.06, 3.28, 7.78 and 45.02 (step ratios 4.01, 3.89, 3.93); `rustAttributesBefore` stays under 0.05 ms, below the bound's floor.
+- Bench, the Rust function alone against the reference function alone on the same texts (`bench_bare`, least of three): `rustCodeBraces` 0.02, 0.07, 0.27 and 1.07 ms against 0.13, 0.23, 0.73 and 3.37 ms; `rustUseTreeBindings` 0.24, 0.93, 3.74 and 15.12 ms against 0.59, 1.24, 4.66 and 26.45 ms. The port is faster than the reference on both at every size.
+- Reader of an impl header's line (`rust_impl_line_at`, 2,000 calls per size, `logs/h4-impl-line-growth.log`): 1.01, 2.32, 2.37 and 2.35 ms at 500, 2,000, 8,000 and 32,000 lines. The first version copied the file's lines on every call and grew with the file: 20.97, 89.79, 342.42 and 1,370.46 ms on the same run, where the growth test fails (`logs/h4-impl-line-growth-OLD.log`). The reader now uses the context's own line table and scans back from the query line only as far as the nearest header.
+- Per-call cost of `find` (`logs/h4-find-per-call.log`: 2,000 calls per size, each searching a text of that many lines for a pattern that never matches): 5.76, 19.93, 79.27 and 311.10 ms at 500, 2,000, 8,000 and 32,000 lines. Each `find` builds its text's search form, so its cost grows with the text it is given. No caller passes a file-sized text: the brace scanner's windows are 12 units, the other callers pass one line, one field or one path, and `rust_mod_decls` builds its text once. The doc comment on `find` says so.
+- Helpers: the port uses the kernel's own `json_units` and `json_ints` (`resolve/strip.rs`) and `find_units` (`preparse/ccpp.rs`) in place of local copies. The two split functions stay, because the Dart splitters are methods on their own line table, not slice helpers.
+- Each of the 26 patterns carries a line comment above it with its JavaScript source and flags, and the reference file it comes from (`name-matcher.ts` or `cargo-workspace.ts`); a script checked each one against the reference literal.
+- Kernel vitest, the whole `__tests__/kernel-` set, light job (`logs/h4-kernel-vitest.log`): 47 files passed, 3,490 tests passed, 4 skipped, 0 failed.
+
+**The earlier growth result, and its cause.** A light run had shown `rustCodeBraces` growing 10.5, 15.0 and 14.9 times per four times the lines. The reference grew linearly on the same texts (0.13, 0.24, 0.92 and 3.79 ms). The cause was in the shared regex layer: `JsText::ascii()` re-checked the whole text's UTF-8 on every search, and a scan that searches once per match paid for the whole text each time. The fix is its own commit, `c9145fa8`, which also carries the growth test for that layer (before: 0.80, 8.57, 153.64 and 2,428.25 ms, the test fails; after: 0.12, 0.47, 1.33 and 5.48 ms). The brace scanner was also rewritten by hand, since a regex search per match cost more than the scan itself. The use-tree scanner was rewritten the same way after the bare benchmark showed it slower than the reference.
+
+**Not in this package:** routing (`RESOLVE` is unchanged, and nothing reads these functions from the route yet), and the three parts that come after this one.
