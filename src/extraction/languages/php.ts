@@ -23,6 +23,26 @@ const PHP_INCLUDE_TYPES = new Set([
 export const PHP_DOCUMENT_ROOT = "$_SERVER['DOCUMENT_ROOT']";
 
 /**
+ * How an include built from a path constant is written, followed by the text
+ * appended to it: `MY_PATH . 'inc/a.php'` is `constant('MY_PATH')inc/a.php`.
+ * A theme's folder functions are written as the WordPress constants that
+ * mean the same: `get_stylesheet_directory()` as `STYLESHEETPATH`,
+ * `get_template_directory()` as `TEMPLATEPATH`. The resolver reads the
+ * constant's `define()`s across the project (php-path-constants.ts). No
+ * single-quoted literal's text starts with it, since it can't hold a bare `'`.
+ */
+export const phpPathConstantInclude = (name: string, rest: string): string => `constant('${name}')${rest}`;
+
+/** A theme folder function → the WordPress constant for the same folder. */
+const PHP_THEME_FOLDER_CONSTANT: Readonly<Record<string, string>> = {
+  get_stylesheet_directory: 'STYLESHEETPATH',
+  get_template_directory: 'TEMPLATEPATH',
+};
+
+/** An upper-case constant name; the magic constants start with `__`. */
+const PHP_PATH_CONSTANT_NAME = /^[A-Z][A-Z0-9_]*$/;
+
+/**
  * Extract a static path from a PHP include/require expression: a string
  * literal, or one appended to the including file's own directory or to the
  * web server's root (#3298).
@@ -137,13 +157,8 @@ function phpIsDocumentRoot(node: SyntaxNode, source: string): boolean {
     getNodeText(variable, source) === '$_SERVER' && phpLiteralText(key, source) === 'DOCUMENT_ROOT';
 }
 
-/**
- * The path that string literals (and `DIRECTORY_SEPARATOR`, read as `/`)
- * append to a directory: it starts with `/`, names a file rather than a
- * directory (no trailing `/`), and has no empty segment. Null when anything
- * else is appended.
- */
-function phpAppendedPath(tail: SyntaxNode[], source: string): string | null {
+/** The text string literals (and `DIRECTORY_SEPARATOR`, read as `/`) join into; null when anything else is joined. */
+function phpAppendedText(tail: SyntaxNode[], source: string): string | null {
   let rest = '';
   for (const part of tail) {
     const literal = phpLiteralText(part, source);
@@ -151,7 +166,36 @@ function phpAppendedPath(tail: SyntaxNode[], source: string): string | null {
     else if (getNodeText(part, source).replace(/^\\/, '') === 'DIRECTORY_SEPARATOR') rest += '/';
     else return null;
   }
-  if (!rest.startsWith('/') || rest.endsWith('/')) return null;
+  return rest;
+}
+
+/**
+ * The constant an include path starts from: an upper-case constant name
+ * (`MY_PATH`, not `DIRECTORY_SEPARATOR`), or a theme folder function called
+ * with no arguments, read as its WordPress constant. Null for anything else.
+ */
+function phpPathConstantName(head: SyntaxNode, source: string): string | null {
+  if (head.type === 'name') {
+    const name = getNodeText(head, source);
+    return PHP_PATH_CONSTANT_NAME.test(name) && name !== 'DIRECTORY_SEPARATOR' ? name : null;
+  }
+  if (head.type !== 'function_call_expression') return null;
+  const fn = getChildByField(head, 'function');
+  const args = getChildByField(head, 'arguments');
+  if (!fn || !args || args.namedChildCount !== 0) return null;
+  const name = getNodeText(fn, source).replace(/^\\/, '').toLowerCase();
+  return Object.hasOwn(PHP_THEME_FOLDER_CONSTANT, name) ? PHP_THEME_FOLDER_CONSTANT[name]! : null;
+}
+
+/**
+ * The path that string literals (and `DIRECTORY_SEPARATOR`, read as `/`)
+ * append to a directory: it starts with `/`, names a file rather than a
+ * directory (no trailing `/`), and has no empty segment. Null when anything
+ * else is appended.
+ */
+function phpAppendedPath(tail: SyntaxNode[], source: string): string | null {
+  const rest = phpAppendedText(tail, source);
+  if (rest === null || !rest.startsWith('/') || rest.endsWith('/')) return null;
   return rest.split('/').slice(1).every((seg) => seg !== '') ? rest : null;
 }
 
@@ -172,6 +216,11 @@ function phpDirectoryIncludePath(expr: SyntaxNode, source: string): string | nul
   if (phpIsDocumentRoot(head, source)) {
     const rest = phpAppendedPath(tail, source);
     return rest === null ? null : PHP_DOCUMENT_ROOT + rest;
+  }
+  const constant = phpPathConstantName(head, source);
+  if (constant !== null) {
+    const rest = phpAppendedText(tail, source);
+    return rest === null || rest === '' || rest.endsWith('/') ? null : phpPathConstantInclude(constant, rest);
   }
   const dir = PHP_OWN_DIRECTORY.exec(getNodeText(head, source).replace(/\s+/g, ''));
   if (!dir) return null;

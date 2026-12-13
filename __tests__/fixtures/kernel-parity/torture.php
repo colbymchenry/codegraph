@@ -23,6 +23,15 @@ require DIRNAME( __FILE__ , 2 , ) . '/../up_args.php';
 require __DIR__ . 'lib/no_slash.php';
 require dirname(__FILE__, 0) . '/lib/zero.php';
 require $_SERVER['DOCUMENT_ROOT'] . '/lib/docroot.php';
+require_once MY_PLUGIN_PATH . 'includes/const.php';
+require MY_PLUGIN_PATH . 'includes' . DIRECTORY_SEPARATOR . 'const_sep.php';
+require get_stylesheet_directory() . '/inc/theme.php';
+include \GET_TEMPLATE_DIRECTORY() . '/inc/template.php';
+require get_stylesheet_directory('x') . '/inc/args.php';
+require lower_const . 'includes/lower.php';
+require MY_PLUGIN_PATH . 'includes/';
+require MY_PLUGIN_PATH . $file;
+require DIRECTORY_SEPARATOR . 'root.php';
 
 const TOP_LEVEL_MAX = 10;
 

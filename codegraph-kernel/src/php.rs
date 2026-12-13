@@ -1065,11 +1065,9 @@ impl<'t> Walker<'t> {
             && node.named_child(1).and_then(|key| self.php_literal_text(key)) == Some("DOCUMENT_ROOT")
     }
 
-    /// phpAppendedPath (#3298): the path string literals (and
-    /// `DIRECTORY_SEPARATOR`, read as `/`) append to a directory. It starts
-    /// with `/`, doesn't end with one, and has no empty segment; None when
-    /// anything else is appended.
-    fn php_appended_path(&self, tail: &[Node<'t>]) -> Option<String> {
+    /// phpAppendedText: the text string literals (and `DIRECTORY_SEPARATOR`,
+    /// read as `/`) join into; None when anything else is joined.
+    fn php_appended_text(&self, tail: &[Node<'t>]) -> Option<String> {
         let mut rest = String::new();
         for part in tail {
             if let Some(literal) = self.php_literal_text(*part) {
@@ -1083,6 +1081,42 @@ impl<'t> Walker<'t> {
                 return None;
             }
         }
+        Some(rest)
+    }
+
+    /// phpPathConstantName: the constant an include path starts from — an
+    /// upper-case constant name (not `DIRECTORY_SEPARATOR`), or a theme folder
+    /// function called with no arguments, read as its WordPress constant.
+    fn php_path_constant_name(&self, head: Node<'t>) -> Option<String> {
+        if head.kind() == "name" {
+            let name = self.text(head);
+            let mut chars = name.chars();
+            let upper = chars.next().is_some_and(|c| c.is_ascii_uppercase())
+                && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+            return (upper && name != "DIRECTORY_SEPARATOR").then(|| name.to_string());
+        }
+        if head.kind() != "function_call_expression" {
+            return None;
+        }
+        let function = head.child_by_field_name("function")?;
+        let arguments = head.child_by_field_name("arguments")?;
+        if arguments.named_child_count() != 0 {
+            return None;
+        }
+        let text = self.text(function);
+        match text.strip_prefix('\\').unwrap_or(text).to_ascii_lowercase().as_str() {
+            "get_stylesheet_directory" => Some("STYLESHEETPATH".to_string()),
+            "get_template_directory" => Some("TEMPLATEPATH".to_string()),
+            _ => None,
+        }
+    }
+
+    /// phpAppendedPath (#3298): the path string literals (and
+    /// `DIRECTORY_SEPARATOR`, read as `/`) append to a directory. It starts
+    /// with `/`, doesn't end with one, and has no empty segment; None when
+    /// anything else is appended.
+    fn php_appended_path(&self, tail: &[Node<'t>]) -> Option<String> {
+        let rest = self.php_appended_text(tail)?;
         if !rest.starts_with('/') || rest.ends_with('/') {
             return None;
         }
@@ -1105,6 +1139,15 @@ impl<'t> Walker<'t> {
         if self.php_is_document_root(*head) {
             let rest = self.php_appended_path(tail)?;
             return Some(format!("{PHP_DOCUMENT_ROOT}{rest}"));
+        }
+        // phpPathConstantInclude: `MY_PATH . 'inc/a.php'` is
+        // `constant('MY_PATH')inc/a.php`; the resolver reads the define()s.
+        if let Some(constant) = self.php_path_constant_name(*head) {
+            let rest = self.php_appended_text(tail)?;
+            if rest.is_empty() || rest.ends_with('/') {
+                return None;
+            }
+            return Some(format!("constant('{constant}'){rest}"));
         }
         let head_text = self.text(*head);
         let squeezed: String = head_text.chars().filter(|c| !is_js_space(*c)).collect();
