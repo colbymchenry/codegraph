@@ -4934,3 +4934,84 @@ Windows, under a strict heavy ticket).
 **The earlier growth result, and its cause.** A light run had shown `rustCodeBraces` growing 10.5, 15.0 and 14.9 times per four times the lines. The reference grew linearly on the same texts (0.13, 0.24, 0.92 and 3.79 ms). The cause was in the shared regex layer: `JsText::ascii()` re-checked the whole text's UTF-8 on every search, and a scan that searches once per match paid for the whole text each time. The fix is its own commit, `c9145fa8`, which also carries the growth test for that layer (before: 0.80, 8.57, 153.64 and 2,428.25 ms, the test fails; after: 0.12, 0.47, 1.33 and 5.48 ms). The brace scanner was also rewritten by hand, since a regex search per match cost more than the scan itself. The use-tree scanner was rewritten the same way after the bare benchmark showed it slower than the reference.
 
 **Not in this package:** routing (`RESOLVE` is unchanged, and nothing reads these functions from the route yet), and the three parts that come after this one.
+
+## The name matcher's shared predicates, second half
+
+The second half of name-matcher.ts's shared core: the predicates and small matchers that every language's
+references run (`codegraph-kernel/src/resolve/nm_core_b.rs`). Nothing is routed: no TypeScript function calls
+these yet. Later Rust code calls them, and each is proven against its reference through the debug step
+`json:nmCoreB` (`scripts/resolve-name-matcher-core-b-lib.mjs`, `scripts/resolve-name-matcher-core-b-cases.mjs`, `scripts/resolve-name-matcher-core-b-written.mjs`,
+`scripts/resolve-name-matcher-core-b-proof.mjs`, `scripts/resolve-name-matcher-core-b-projects.mjs`, `__tests__/kernel-resolve-name-matcher-core-b.test.ts`).
+
+**Ported: 45 units.** `isDartChainLink`, `isDartMemberRead`, `isDartAnnotation`, `isUnnamedTestDouble`,
+`receiverLink`, `stdMethodNames`, `isStdMethodName`, `dartExtensionDecl`, `isDartUnnamedExtensionMember`,
+`isKotlinNumberBitwise`, `isVbScopedCall`, `isVbUnqualifiedName`, `phpSelfReceiver`, `rustNameSets`,
+`withoutImportNodes`, `callableNodes`, `endsAtScopeBoundary`, `isMethodOwnerKind`, `lastQualifiedSegment`,
+`isPathHolder`, `literalPlaceOf`, `objectLiteralOwnerOf`, `cppSpecializationPool`, `cppQualifierSpecializationPool`,
+`isUndeclaredTypeName`, `getInferScanStates`, `memoPatterns`, `anyReceiverPatterns`, `enclosingScopeStartLine`,
+`latestAround`, `isForeignReceiverSelfLoop`, `isPythonImportStatementModule`, `preferGoBuildTwin`,
+`rustChainedCallByName`, `rubyMethodsOfKindFirst`, `isUnresolvedJsMemberCall`, `namesExternalType`, `flatWord`,
+`splitCamelCase`, `pathProximityFromDirs`, `computePathProximity`, `isDecisiveSameFileMatch`, `sharedDirDepth`,
+`closestCopy`, `isReceiverLessSolidityCall`.
+
+**Not ported: seven units**, for a later port with their larger helpers. Each line names the helpers it needs
+that are not ported (sizes in lines):
+- `matchGoIndexedCall`: `goReceiverChainType` (84), `goChainLinks` (52).
+- `matchGoChainedCall`: `goReceiverChainType` (84), `goChainLinks` (52).
+- `matchGoBuiltinReceiverCall`: `goScopeIndex`, which reaches `readGoScopes` (114); ported only in the Go scopes port, not yet in this tree.
+- `matchJsStoreBindingCall`: `matchDestructuredStoreCall` (47), `matchSelectedStoreCall` (40).
+- `retargetSelfOverload`: `swiftOverloadForClosure` (53).
+- `isOutsideJsLocal`: `jsCodeWordSites` (44), reached through `jsFunctionLocalScope`.
+- `isKotlinSupertypeVisible`: `kotlinLambdaReceiver` (41), reached through `kotlinHierarchyAt`.
+
+**Helpers ported** (each under 40 lines, reached by the 45 units): `isReceiverLessDartCall`, `hasNoReceiverOnLine`
+(its memo dropped: the answer depends on the reference and the line only), `readNoReceiverOnLine`, the std-name
+sets, `literalPlaceOf`'s block reader (`holderExtent`, `readJsBlocks`, `jsOffset`, `jsBlockAt`), the C++
+template-argument readers (`cppTemplateArgumentsAfter`, `cppTemplateArgumentsEnd`, `splitCppTopLevel`,
+`cppTemplateArgumentKey`), the C++ template-parameter chain of cpp-type-aliases.ts (`cppTemplateParameters`,
+`collectTemplateHeader`, `addTemplateParameter`, `stripCppTemplateArguments`), the C# attribute and extension
+readers (`csharpPastAttributes`, `csharpDeclarationSource`, `isCsharpExtensionMethod`, `isCsharpExtensionElementCall`),
+Go's package clause and build constraints (`goPackageClause`, `goFileConstraint`, `goParseBuildExpr`,
+`goParsePlusBuild`, `goBuildTagHolds`, `GO_BUILD_TARGETS`), `enclosingScopeStartLine`'s `latestAround`, and the
+Kotlin, VB and PHP tables. The reference's own memos keyed by node, ref or file are not kept: each answer is a
+function of its inputs, so a fresh computation gives the same answer. Two are state, not cache:
+`getInferScanStates` keeps its map in the context's file memo, and `memoPatterns` keeps the reference's FIFO
+cap of 8,192 keys in a thread-local cache.
+
+**Reused from main**: the regular expressions of `jsre`, the JavaScript string helpers of `jsstring` and
+`jstext`, `strip` (`stripCommentsForRegex`, `blankStringContents`), `nodes_around` (`nodesAroundLine`),
+`jspath::posix` (`basename`, `dirname`), the DataContext and the `Context` seam.
+
+**Proof.**
+- Written cases: 326 over the 45 units, at least four each (CRLF texts, non-ASCII names, a file without the line,
+  a receiver on the line above, a Go build constraint, a Rust chain, a Dart extension, C++ template arguments
+  written with `->`): zero differences on the clean build.
+- Generated cases: 3,000 seeded inputs a unit, 135,000 in all, from generated projects of files, nodes and
+  references drawn from the shapes each unit reads, with the language each unit reads forced most of the time and
+  the references written as the calls of the text: zero differences on the clean build.
+- Real projects: the index of each project in its own copy, its real text, nodes and every call written in its
+  files. Thirteen projects (chi, Slim, guzzle, Twig, gson, junit4, zap, requests, black, hono, zod, Dapper, moshi),
+  4,650 cases each over the 31 units those inputs reach (the other 14 take a pattern list, a path or a text, and the
+  generated cases hold them): 60,450 cases, zero differences. The run prints one line per unit with its cases,
+  differences and true answers.
+- Rust unit tests: seven on the units of more than 20 lines and the memo cap, with expectations read off the
+  reference. The whole kernel, `cargo test --release`: 460 passed, 0 failed.
+- Growth, one case on a file of 500 to 128,000 lines, the median of five, under a strict heavy ticket: 19 units
+  (the ones that read a file's text or a list that grows with the project). Each step is between 3.38 and 4.87
+  times the last, and the largest time is 131.41 ms (`cppSpecializationPool` at 128,000 lines).
+  `cppSpecializationPool` was quadratic in the lines first (the file's lines were copied on every call); the lines
+  are shared now.
+- Planted faults: ten, one at a time, each build refused by the written proof, the generated proof, or (fault 10,
+  whole-line scan per call) the growth check. Each of the ten was refused in the final run.
+  The faults: a Dart receiver test inverted; a receiver test inverted in the no-receiver reader; camel case without
+  the acronym boundary; a Go build tag holding for iOS; latest-around ties broken the other way; a template argument
+  end not refusing `->`; the Dart extension's named test inverted; a closest-copy tie kept as unique; a shared
+  directory depth one short; and a whole-line scan per call. Fault 6 (`->`) was not refused by the first set of
+  cases; the written rows and the generator's C++ shapes now refuse it on both proofs. Fault 1 was missed by the first
+  generated run (no Dart answer was true in 3,000 cases); the generator now forces the language each unit reads.
+  Faults 4, 8 and 10 were also missed by earlier runs and are refused by the final run.
+
+**Two findings in the harness, not in the port.** Identity: the reference compares a node with the candidates
+by object, a case carries JSON, so a case gives the best node as the list's own object when the list holds it.
+Sets: the std-name list of Rust copied from the reference carried a comment's apostrophe as a name; the
+generator reads the sets without their comments.

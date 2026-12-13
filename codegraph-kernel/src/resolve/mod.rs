@@ -56,6 +56,9 @@ pub mod rust_modules;
 // the name matcher's Rust rules read; a later port calls it from Rust.
 pub mod rust_scopes;
 
+// The name matcher's shared predicates, second half (name-matcher.ts: the predicates and small matchers of its second half).
+pub mod nm_core_b;
+
 // resolveViaImport (RES-5): a reference through the imports of its file, with
 // what a module exports, Python's and the JVM's branches, the repository's own
 // `declare module` blocks, Dart's directive URIs, `isTestFile` and the three
@@ -368,6 +371,9 @@ pub fn debug_step(name: &str, text: &str, arg: &str) -> Result<String, String> {
     if let Some(out) = cpp_raw_strings::debug_step(name, text, arg) { return out; }
     // Rust's module system, part one: its steps take `json:rustModules` before python_modules, which takes every `json:` name.
     if let Some(out) = rust_modules::debug_step(name, text, arg) { return out; }
+    // The name matcher's shared core, part 1b (json:nmCoreB takes every case before python_modules).
+    // The name matcher's shared predicates, second half (json:nmCoreB takes every case before python_modules).
+    if let Some(out) = nm_core_b::debug_step(name, text, arg) { return out; }
     // The seam gates' readers (before python_modules, which takes every `json:` name it is handed).
     if let Some(out) = type_parameters::debug_step(name, text, arg) { return out; }
     if let Some(out) = override_parameters::debug_step(name, text, arg) { return out; }
