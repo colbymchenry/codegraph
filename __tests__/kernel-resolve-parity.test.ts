@@ -16,7 +16,7 @@
  *
  * Skipped when no kernel is built (CODEGRAPH_KERNEL_EXPECT=1 makes that a failure elsewhere).
  */
-import { describe, it, expect, afterEach, beforeAll } from 'vitest';
+import { describe, it, expect, afterEach, beforeAll, beforeEach } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -53,6 +53,18 @@ import { isJsSuperCallSite, isJsSuperCallSiteReference, matchJsSuperCall, matchJ
 import { isCppConstructorRef, isCppConstructorRefReference, matchCppConstructor, matchCppConstructorReference } from '../src/resolution/cpp-constructor';
 import { matchShopifyThemeFile, matchShopifyThemeFileReference } from '../src/resolution/shopify-themes';
 import { resolveViaImport, resolveViaImportReference } from '../src/resolution/import-resolver';
+import { resolveSwiftTypePathCall, resolveSwiftTypePathCallReference } from '../src/resolution/swift-type-visibility';
+import {
+  resolveJvmImport,
+  resolveJvmImportReference,
+  resolvePhpImportedStaticCall,
+  resolvePhpImportedStaticCallReference,
+  resolvePhpQualifiedClassRef,
+  resolvePhpQualifiedClassRefReference,
+  resolveTsQualifiedTypeRef,
+  resolveTsQualifiedTypeRefReference,
+} from '../src/resolution/import-resolver';
+import * as pascal from '../src/resolution/pascal-scope';
 import { blankStringContents, REGEX_START_BEFORE, stripCommentsForRegex } from '../src/resolution/strip-comments';
 import { shopifyThemeRoot } from '../src/extraction/grammars';
 import type { ResolutionContext, UnresolvedRef } from '../src/resolution/types';
@@ -73,6 +85,21 @@ const ROUTED: Record<string, Fn> = {
   matchCppConstructor,
   matchShopifyThemeFile,
   resolveViaImport,
+  resolveSwiftTypePathCall,
+  // pascal-scope.ts
+  isPascalParenlessRef: (ref) => pascal.isPascalParenlessRef(ref),
+  matchPascalParenlessRef: pascal.matchPascalParenlessRef,
+  isPascalSystemCall: pascal.isPascalSystemCall,
+  matchPascalSystemCall: pascal.matchPascalSystemCall,
+  isPascalInheritedCall: (ref) => pascal.isPascalInheritedCall(ref),
+  matchPascalInheritedCall: pascal.matchPascalInheritedCall,
+  matchPascalNestedCall: pascal.matchPascalNestedCall,
+  matchPascalHelperCall: pascal.matchPascalHelperCall,
+  // The rest of the import resolver: its matchers.
+  resolveJvmImport,
+  resolvePhpImportedStaticCall,
+  resolvePhpQualifiedClassRef,
+  resolveTsQualifiedTypeRef,
 };
 const REFERENCE: Record<string, Fn> = {
   isJsSuperCallSite: isJsSuperCallSiteReference,
@@ -81,6 +108,21 @@ const REFERENCE: Record<string, Fn> = {
   matchCppConstructor: matchCppConstructorReference,
   matchShopifyThemeFile: matchShopifyThemeFileReference,
   resolveViaImport: resolveViaImportReference,
+  resolveSwiftTypePathCall: resolveSwiftTypePathCallReference,
+  // pascal-scope.ts
+  isPascalParenlessRef: (ref) => pascal.isPascalParenlessRefReference(ref),
+  matchPascalParenlessRef: pascal.matchPascalParenlessRefReference,
+  isPascalSystemCall: pascal.isPascalSystemCallReference,
+  matchPascalSystemCall: pascal.matchPascalSystemCallReference,
+  isPascalInheritedCall: (ref) => pascal.isPascalInheritedCallReference(ref),
+  matchPascalInheritedCall: pascal.matchPascalInheritedCallReference,
+  matchPascalNestedCall: pascal.matchPascalNestedCallReference,
+  matchPascalHelperCall: pascal.matchPascalHelperCallReference,
+  // The rest of the import resolver: its matchers.
+  resolveJvmImport: resolveJvmImportReference,
+  resolvePhpImportedStaticCall: resolvePhpImportedStaticCallReference,
+  resolvePhpQualifiedClassRef: resolvePhpQualifiedClassRefReference,
+  resolveTsQualifiedTypeRef: resolveTsQualifiedTypeRefReference,
 };
 
 interface Case { fn: string; title: string; ref: UnresolvedRef; context: Record<string, unknown>; expected: unknown }
@@ -113,6 +155,12 @@ function themeContext(file: Node | null, asked: { byName: number }): ResolutionC
   } as unknown as ResolutionContext;
 }
 
+// The route is opt-in (unset is the reference). The tests here mean the route on, so each one sets it;
+// a test that asks for the unset or another value sets that itself. restoreEnv (below) puts it back.
+beforeEach(() => {
+  process.env.CODEGRAPH_KERNEL_RESOLVE = '1';
+});
+
 describe.skipIf(!kernelBuilt)('resolution in the native kernel', () => {
   beforeAll(() => {
     resetKernelForTests();
@@ -124,7 +172,18 @@ describe.skipIf(!kernelBuilt)('resolution in the native kernel', () => {
 
   it('the binary lists the functions it answers, and numbers the context members as the route does', () => {
     const info = getKernel()!.contractInfo();
-    expect(info.resolve).toEqual(['isCppConstructorRef', 'matchCppConstructor', 'matchShopifyThemeFile', 'isJsSuperCallSite', 'matchJsSuperCall', 'resolveImportPath', 'resolveViaImport']);
+    expect(info.resolve).toEqual(['isCppConstructorRef', 'matchCppConstructor', 'matchShopifyThemeFile', 'isJsSuperCallSite', 'matchJsSuperCall', 'resolveImportPath', 'resolveViaImport',
+      // The seam gates (the gate form, held by kernel-resolve-seam-gates.test.ts) and a call through a Swift type path.
+      'gateTypeParameter', 'preferPythonImplementation', 'gateSwiftTypeTarget', 'resolveSwiftTypePathCall',
+      // pascal-scope.ts
+      'isPascalParenlessRef', 'matchPascalParenlessRef', 'isPascalSystemCall', 'matchPascalSystemCall', 'isPascalInheritedCall',
+      'matchPascalInheritedCall', 'matchPascalNestedCall', 'matchPascalHelperCall', 'gatePascalCall',
+      // The rest of the import resolver: four matchers, then the JSON form's functions.
+      'resolveJvmImport', 'resolvePhpImportedStaticCall', 'resolvePhpQualifiedClassRef', 'resolveTsQualifiedTypeRef',
+      'reachesAmbientModule', 'isBoundToOutOfRepoImport', 'importBindingTail', 'moduleDefaultExport',
+      'pythonRootFingerprint', 'pythonReopenScope', 'pythonScriptModuleScope', 'pythonPackageImporters',
+      // name-matcher.ts: the Go type position gate (the gate form, held by kernel-resolve-go-type-positions.test.ts).
+      'goTypePositionTarget']);
     expect(info.resolveMembers).toEqual([...RESOLVE_MEMBERS]);
     expect(RESOLVE_MEMBERS.length).toBe(42);
     expect(info.resolveHelpers).toEqual([
@@ -133,6 +192,8 @@ describe.skipIf(!kernelBuilt)('resolution in the native kernel', () => {
       'goRefQualifier', 'isKotlinExtensionInScope', 'localReceiverTypePatterns', 'pythonFunctionImportKeys', 'pythonFunctionModuleAlias',
       'pythonModuleImportKeys', 'pythonReceiverBinding', 'resolveMethodOnType', 'resolveObjectLiteralBinding', 'resolveObjectLiteralMember',
       'retargetSelfOverload', 'rustPathTarget', 'tsImportedTypeFile',
+      // The rest of the import resolver (import_rest.rs).
+      'tsGlobalScope', 'isRustNameFromStd', 'jsReceiverTypeFile', 'inferLocalReceiverType',
     ]);
     for (const name of info.resolve!) expect(kernelResolveId(name)).toBe(info.resolve!.indexOf(name));
   });
@@ -141,7 +202,7 @@ describe.skipIf(!kernelBuilt)('resolution in the native kernel', () => {
     it('there are enough of each function', () => {
       const by: Record<string, number> = {};
       for (const c of CASES) by[c.fn] = (by[c.fn] ?? 0) + 1;
-      for (const fn of Object.keys(ROUTED)) expect(by[fn]).toBeGreaterThanOrEqual(15);
+      for (const fn of Object.keys(ROUTED)) expect(by[fn], fn).toBeGreaterThanOrEqual(15);
     });
 
     it.each(CASES.map((c, i) => [i, c.fn, c.title] as const))('case %i %s: %s', (i) => {
@@ -164,7 +225,7 @@ describe.skipIf(!kernelBuilt)('resolution in the native kernel', () => {
       expect(counts.differences + counts.gateViolations + counts.failed).toBe(0);
       expect(counts.answered + counts.gated + counts.deferred).toBe(1);
       // And with the route on alone: the kernel's own answer, its `original` the caller's object.
-      delete process.env.CODEGRAPH_KERNEL_RESOLVE;
+      process.env.CODEGRAPH_KERNEL_RESOLVE = '1';
       const on = ROUTED[c.fn]!(ref, dataContext(c.context));
       expect(outcomeJson(on)).toEqual(c.expected);
       if (on && typeof on === 'object') expect((on as { original: unknown }).original).toBe(ref);
@@ -440,16 +501,20 @@ describe.skipIf(!kernelBuilt)('resolution in the native kernel', () => {
     const price = n('file:snippets/price.liquid', 'file', 'price.liquid', 'snippets/price.liquid', 'snippets/price.liquid', 'liquid');
     const call = (): unknown => matchShopifyThemeFile(liquidRef('snippets/price.liquid', 'sections/main.liquid'), themeContext(price, { byName: 0 }));
 
-    it('answers from the kernel by default, from the reference with CODEGRAPH_KERNEL_RESOLVE=0 or CODEGRAPH_KERNEL=0', () => {
+    it('answers from the reference by default (the route is opt-in), from the kernel with CODEGRAPH_KERNEL_RESOLVE=1, and from the reference with 0 or CODEGRAPH_KERNEL=0', () => {
+      delete process.env.CODEGRAPH_KERNEL_RESOLVE;
       call();
-      expect(kernelRouteCounts().matchShopifyThemeFile).toMatchObject({ calls: 1, answered: 1, reference: 0 });
-      process.env.CODEGRAPH_KERNEL_RESOLVE = '0';
+      expect(kernelRouteCounts().matchShopifyThemeFile).toMatchObject({ calls: 1, answered: 0, reference: 1 });
+      process.env.CODEGRAPH_KERNEL_RESOLVE = '1';
       call();
       expect(kernelRouteCounts().matchShopifyThemeFile).toMatchObject({ calls: 2, answered: 1, reference: 1 });
-      delete process.env.CODEGRAPH_KERNEL_RESOLVE;
-      process.env.CODEGRAPH_KERNEL = '0';
+      process.env.CODEGRAPH_KERNEL_RESOLVE = '0';
       call();
       expect(kernelRouteCounts().matchShopifyThemeFile).toMatchObject({ calls: 3, answered: 1, reference: 2 });
+      process.env.CODEGRAPH_KERNEL_RESOLVE = '1';
+      process.env.CODEGRAPH_KERNEL = '0';
+      call();
+      expect(kernelRouteCounts().matchShopifyThemeFile).toMatchObject({ calls: 4, answered: 1, reference: 3 });
     });
 
     it('a gate keeps back what the function refuses first, without a crossing', () => {
@@ -521,7 +586,7 @@ describe.skipIf(!kernelBuilt)('resolution in the native kernel', () => {
         process.env.CODEGRAPH_KERNEL_RESOLVE = '0';
         (await CodeGraph.init(root, { index: true })).close();
         const off = dump();
-        delete process.env.CODEGRAPH_KERNEL_RESOLVE;
+        process.env.CODEGRAPH_KERNEL_RESOLVE = '1';
         resetKernelRouteCounts();
         (await CodeGraph.init(root, { index: true })).close();
         const on = dump();
@@ -825,8 +890,7 @@ describe.skipIf(!kernelBuilt)('resolution in the native kernel', () => {
     const target = (v: unknown): string => (v && typeof v === 'object' ? (v as { targetNodeId: string }).targetNodeId : String(v));
 
     it.each(['on', 'check'])('two instances of the compiled route in one thread, two projects of the same paths, interleaved (%s)', async (mode) => {
-      if (mode === 'check') process.env.CODEGRAPH_KERNEL_RESOLVE = 'check';
-      else delete process.env.CODEGRAPH_KERNEL_RESOLVE;
+      process.env.CODEGRAPH_KERNEL_RESOLVE = mode === 'check' ? 'check' : '1';
       const M1 = loadRoute();
       const a = await projectIn(M1, A);
       const M2 = loadRoute();
@@ -952,6 +1016,7 @@ describe.skipIf(!kernelBuilt)('resolution in the native kernel', () => {
     it('are read once for the duration of withRouteMode, and per call outside it', () => {
       const price = n('file:snippets/p.liquid', 'file', 'p.liquid', 'snippets/p.liquid', 'snippets/p.liquid', 'liquid');
       const call = (): unknown => matchShopifyThemeFile(liquidRef('snippets/p.liquid', 'sections/x.liquid'), themeContext(price, { byName: 0 }));
+      process.env.CODEGRAPH_KERNEL_RESOLVE = '1';
       withRouteMode(() => {
         call();
         process.env.CODEGRAPH_KERNEL_RESOLVE = '0';
