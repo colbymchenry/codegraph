@@ -226,6 +226,21 @@ int fmt::formatter<${type}>::format(int& ctx) const { return ctx; }
     expect(state).toEqual(full);
   }, 120_000);
 
+  it('PHP: a path constant is defined to another folder', async () => {
+    const plugin = (dir: string): string => `<?php\ndefine('MP_PATH', __DIR__ . '/${dir}/');\nfunction boot() {}\n`;
+    const { state, full } = await syncEdit(
+      {
+        'plugin.php': plugin('a'),
+        'main.php': "<?php\nrequire_once MP_PATH . 'x.php';\n",
+        'a/x.php': '<?php\nfunction ax() {}\n',
+        'b/x.php': '<?php\nfunction bx() {}\n',
+      },
+      { 'plugin.php': plugin('b'), 'main.php': "<?php\n// edited\nrequire_once MP_PATH . 'x.php';\n" }
+    );
+    expect(held(state, 'imports file main.php').some((line) => line.includes('b/x.php'))).toBe(true);
+    expect(state).toEqual(full);
+  }, 120_000);
+
   it('COBOL: a transaction id moves to another program', async () => {
     const program = (name: string, value: string): string => [
       'IDENTIFICATION DIVISION.',
