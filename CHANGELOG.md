@@ -84,6 +84,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Text passed in directly that holds half of a surrogate pair is now read the same way by the native engine and the TypeScript engine.
 - Indexing a C, C++ or Objective-C file made of thousands of macro invocations, or of macros alone on their lines, no longer slows down with the square of its size.
 - Indexing a project that ships a large compiled JavaScript bundle, such as a Flutter web build, no longer takes minutes.
+- In PHP, a call through an interface, an abstract method, a parent class or a trait now reaches the method that overrides it, as it already did in Java, C#, TypeScript and the other languages with classes. Callers of `RunnerImpl::run` now show `Runner::run`, and impact on the override reaches every function that calls through the interface. Method names match case-insensitively, as PHP does. A private method and a constructor never link to a subclass's namesake, because PHP does not dispatch them to it. Run `codegraph index` to pick this up.
 
 
 ## [1.6.7] - 2026-11-30

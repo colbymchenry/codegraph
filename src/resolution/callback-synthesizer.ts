@@ -795,11 +795,15 @@ async function cppOverrideEdges(queries: QueryBuilder, ctx: ResolutionContext, o
 // and are added below; their concrete-side nodes can be a `struct` (Swift)
 // or an `object` (Scala) so the loop also iterates those kinds. A `.tsx` or
 // `.jsx` class is a TypeScript or JavaScript class, and its base or interface
-// is often in a `.ts` file, or the other way round.
+// is often in a `.ts` file, or the other way round. A PHP trait's methods
+// reach the class that uses it, since the class's `use` is an `implements`
+// edge.
 const IFACE_OVERRIDE_LANGS = new Set([
   'java', 'kotlin', 'csharp', 'typescript', 'tsx', 'javascript', 'jsx', 'swift', 'scala', 'go', 'rust',
-  'arkts',
+  'arkts', 'php',
 ]);
+/** PHP method names are case-insensitive: `GREET()` overrides `greet()`. */
+const phpMethodKey = (m: Node): string => m.name.toLowerCase();
 /**
  * Languages whose static and instance methods override only their own kind:
  * a JS/TS class's statics are inherited and overridden by the subclass's
@@ -1781,7 +1785,10 @@ async function interfaceOverrideEdges(queries: QueryBuilder, ctx: ResolutionCont
       // interface's unexported method is matched in its own package only
       // (goMethodKey): a namesake the type declares elsewhere is another
       // method, and the one the interface asks for is promoted.
-      const keyOf = base.language === 'go' && base.kind === 'interface' ? goMethodKey : (m: Node): string => m.name;
+      const keyOf =
+        base.language === 'go' && base.kind === 'interface' ? goMethodKey
+        : base.language === 'php' ? phpMethodKey
+        : (m: Node): string => m.name;
       const implsByKey = new Map<string, Node[]>();
       for (const m of implMethods) {
         const key = keyOf(m);
@@ -1792,6 +1799,9 @@ async function interfaceOverrideEdges(queries: QueryBuilder, ctx: ResolutionCont
       const unmatched: Node[] = [];
       for (const bm of baseMethodsOf(base)) {
         if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
+        // PHP never dispatches a private method to a subclass, and a
+        // constructor is not called through its parent.
+        if (bm.language === 'php' && (bm.visibility === 'private' || phpMethodKey(bm) === '__construct')) continue;
         const impls = implsByKey.get(keyOf(bm));
         if (!impls) {
           if (promotes) unmatched.push(bm);
@@ -5380,7 +5390,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'cppEdges', gate: (has) => has('cpp'), run: (q, c, y) => cppOverrideEdges(q, c, y) },
   {
     name: 'ifaceEdges',
-    gate: (has) => has('java', 'kotlin', 'csharp', 'swift', 'scala', 'go', 'rust', 'arkts', ...JS_FAMILY),
+    gate: (has) => has('java', 'kotlin', 'csharp', 'swift', 'scala', 'go', 'rust', 'arkts', 'php', ...JS_FAMILY),
     run: (q, c, y) => interfaceOverrideEdges(q, c, y),
   },
   { name: 'kotlinExpectActual', gate: (has) => has('kotlin'), run: (q, _c, y) => kotlinExpectActualEdges(q, y) },
