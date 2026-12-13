@@ -58,6 +58,33 @@ describe('PHP override dispatch', () => {
       '',
       // Same method name, no supertype: never linked.
       'class Unrelated { public function run() {} public function greet() {} }',
+      '',
+      // A trait is copied into its class, so a private trait method the class
+      // declares again is replaced, and an abstract private one is supplied.
+      'trait Helps {',
+      '  private function assist() {}',
+      '  abstract private function supply();',
+      '  public function work() { $this->assist(); $this->supply(); }',
+      '}',
+      'class Helped { use Helps; private function assist() {} private function supply() {} }',
+      '',
+      // The implementation sits below an abstract base that does not redeclare it.
+      'interface Cache { public function get(); }',
+      'abstract class AbstractCache implements Cache { public function flush() {} }',
+      'class RedisCache extends AbstractCache { public function get() {} public function flush() {} }',
+      // An override two classes down, past a class that does not declare it,
+      // and a deeper override past one that does (linked only to the nearer one).
+      'class Top { public function foo() {} public function bar() {} private function secret() {} public static function build() {} }',
+      'class Middle extends Top { public function bar() {} }',
+      'class Bottom extends Middle { public function foo() {} public function bar() {} private function secret() {} public static function build() {} }',
+      '',
+      // An enum implementing an interface.
+      'interface HasLabel { public function label(); }',
+      'enum Suit: string implements HasLabel { case Hearts = "h"; public function label() { return "x"; } }',
+      '',
+      // A constructor spelled in upper case on the base side.
+      'class LoudBase { public function __CONSTRUCT() {} }',
+      'class LoudChild extends LoudBase { public function __construct() {} }',
     ]);
     // A namespaced interface implemented in another file through a `use` import.
     write('src/Contracts/Store.php', ['<?php', 'namespace App\\Contracts;', 'interface Store { public function save(); }']);
@@ -66,6 +93,29 @@ describe('PHP override dispatch', () => {
       'namespace App;',
       'use App\\Contracts\\Store;',
       'class DbStore implements Store { public function save() {} }',
+    ]);
+    // Siblings that each call `parent::` (constructor and static factory).
+    write('src/Plugins.php', [
+      '<?php',
+      'abstract class PluginBase {',
+      '  public function __construct(array $cfg) {}',
+      '  public static function create($c) { return new static([]); }',
+      '}',
+      'class AlphaPlugin extends PluginBase {',
+      '  public function __construct(array $cfg) { parent::__construct($cfg); }',
+      '  public static function create($c) { return parent::create($c); }',
+      '}',
+      'class BetaPlugin extends PluginBase {',
+      '  public function __construct(array $cfg) { parent::__construct($cfg); }',
+      '  public static function create($c) { return parent::create($c); }',
+      '}',
+    ]);
+    // Control: the PHP rules stay PHP's. Java links a private namesake as it
+    // always did, pairs names case-sensitively, and walks direct supertypes only.
+    write('src/Guard.java', [
+      'class JBase { private void h() {} void run() {} void foo() {} }',
+      'class JMid extends JBase { private void h() {} void Run() {} }',
+      'class JLeaf extends JMid { void foo() {} }',
     ]);
     graph = await CodeGraph.init(root, { index: true });
   }, 120_000);
@@ -77,10 +127,10 @@ describe('PHP override dispatch', () => {
   });
 
   /** Every `interface-impl` edge in the project, as `base -> override` by qualified name. */
-  function overrides(): string[] {
+  function overrides(files = ['src/classes.php', 'src/Contracts/Store.php', 'src/DbStore.php']): string[] {
     const g = graph!;
     const out: string[] = [];
-    for (const file of ['src/classes.php', 'src/Contracts/Store.php', 'src/DbStore.php']) {
+    for (const file of files) {
       for (const node of g.getNodesInFile(file)) {
         for (const e of g.getOutgoingEdges(node.id)) {
           if (e.kind === 'calls' && e.metadata?.synthesizedBy === 'interface-impl') {
@@ -94,14 +144,36 @@ describe('PHP override dispatch', () => {
 
   it('links each declaration to its override, and nothing else', () => {
     expect(overrides()).toEqual([
+      'AbstractCache::flush -> RedisCache::flush',
       'App\\Contracts::Store::save -> App::DbStore::save',
       'Base::step -> Concrete::step',
+      'Cache::get -> RedisCache::get',
       'Greeter::greet -> LoudGreeter::greet',
       'Greeter::greet -> ShoutGreeter::GREET',
-      'Greeter::make -> LoudGreeter::make',
+      'HasLabel::label -> Suit::label',
+      'Helps::assist -> Helped::assist',
+      'Helps::supply -> Helped::supply',
+      'Middle::bar -> Bottom::bar',
       'NeedsThing::thing -> HasThing::thing',
       'Runner::run -> RunnerImpl::run',
+      'Top::bar -> Middle::bar',
+      'Top::foo -> Bottom::foo',
     ]);
+  });
+
+  it("a change to one subclass's constructor or static factory does not reach its sibling", () => {
+    const g = graph!;
+    const nodes = g.getNodesInFile('src/Plugins.php');
+    for (const name of ['BetaPlugin::__construct', 'BetaPlugin::create']) {
+      const beta = nodes.find((n) => n.qualifiedName === name)!;
+      const reached = [...g.getImpactRadius(beta.id, 3).nodes.values()].map((n) => n.qualifiedName);
+      expect(reached.filter((q) => q.startsWith('AlphaPlugin::'))).toEqual([]);
+    }
+    expect(overrides(['src/Plugins.php'])).toEqual([]);
+  });
+
+  it('leaves Java override pairing as it was', () => {
+    expect(overrides(['src/Guard.java'])).toEqual(['JBase::h -> JMid::h']);
   });
 
   it('a change to the implementation reaches the function that calls through the interface', () => {

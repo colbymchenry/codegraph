@@ -804,6 +804,65 @@ const IFACE_OVERRIDE_LANGS = new Set([
 ]);
 /** PHP method names are case-insensitive: `GREET()` overrides `greet()`. */
 const phpMethodKey = (m: Node): string => m.name.toLowerCase();
+/** A PHP constructor or static method: reached by class name, not by dispatch. */
+const phpNotDispatched = (m: Node): boolean => m.isStatic === true || phpMethodKey(m) === '__construct';
+const PHP_SUPERTYPE_DEPTH = 8;
+/**
+ * A PHP class's overrides of declarations above its direct supertypes: the
+ * interface an abstract base implements without redeclaring the method, a
+ * grandparent's method the parent leaves alone. The walk up each path stops
+ * at the first class that declares the name, since that class's own link
+ * carries the call on. Private methods are left out: a class higher up never
+ * dispatches its private method to a descendant. Direct supertypes are the
+ * main loop's; this returns pairs from depth two up, capped per class.
+ */
+function phpAncestorOverrides(
+  clsId: string,
+  sups: Edge[],
+  implMethods: Node[],
+  methodsOf: (id: string) => Node[],
+  queries: QueryBuilder,
+): [Node, Node][] {
+  const impls = new Map<string, Node[]>();
+  for (const m of implMethods) {
+    const arr = impls.get(phpMethodKey(m));
+    if (arr) arr.push(m); else impls.set(phpMethodKey(m), [m]);
+  }
+  if (impls.size === 0) return [];
+  const pairs: [Node, Node][] = [];
+  const visited = new Set<string>([clsId]);
+  let frontier: { id: string; blocked: ReadonlySet<string> }[] = [];
+  for (const s of sups) {
+    if (visited.has(s.target)) continue;
+    visited.add(s.target);
+    frontier.push({ id: s.target, blocked: new Set() });
+  }
+  for (let depth = 2; depth <= PHP_SUPERTYPE_DEPTH && frontier.length > 0; depth++) {
+    const next: { id: string; blocked: ReadonlySet<string> }[] = [];
+    for (const { id, blocked } of frontier) {
+      const carried = new Set(blocked);
+      for (const m of methodsOf(id)) carried.add(phpMethodKey(m));
+      for (const up of queries.getOutgoingEdges(id, ['implements', 'extends'])) {
+        if (visited.has(up.target)) continue;
+        visited.add(up.target);
+        next.push({ id: up.target, blocked: carried });
+      }
+    }
+    for (const { id, blocked } of next) {
+      if (queries.getNodeById(id)?.language !== 'php') continue;
+      for (const bm of methodsOf(id)) {
+        const key = phpMethodKey(bm);
+        if (blocked.has(key) || phpNotDispatched(bm) || bm.visibility === 'private') continue;
+        for (const m of impls.get(key) ?? []) {
+          if (pairs.length >= MAX_CALLBACKS_PER_CHANNEL) return pairs;
+          pairs.push([bm, m]);
+        }
+      }
+    }
+    frontier = next;
+  }
+  return pairs;
+}
 /**
  * Languages whose static and instance methods override only their own kind:
  * a JS/TS class's statics are inherited and overridden by the subclass's
@@ -1745,11 +1804,13 @@ async function interfaceOverrideEdges(queries: QueryBuilder, ctx: ResolutionCont
   // C# / TS / Swift-classes / Scala-classes; `struct` covers Swift value
   // types that conform to protocols. Iterate both. A Go defined type
   // (`type HandlerFunc func(…)`) holds its methods as a struct does, as a
-  // `type_alias`; that kind is walked for Go alone.
+  // `type_alias`; that kind is walked for Go alone. A PHP enum implements
+  // interfaces, and a PHP trait uses other traits.
   const concreteKinds = ['class', 'struct', 'union'] as const;
   const concrete = [
     ...concreteKinds.map((kind) => () => queries.iterateNodesByKind(kind)),
     () => queries.iterateNodesByKindIn('type_alias', ['go']),
+    () => queries.iterateNodesByKindIn(['enum', 'trait'], ['php']),
   ];
   for (const nodesOfKind of concrete) {
   for (const cls of nodesOfKind()) {
@@ -1799,9 +1860,11 @@ async function interfaceOverrideEdges(queries: QueryBuilder, ctx: ResolutionCont
       const unmatched: Node[] = [];
       for (const bm of baseMethodsOf(base)) {
         if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
-        // PHP never dispatches a private method to a subclass, and a
-        // constructor is not called through its parent.
-        if (bm.language === 'php' && (bm.visibility === 'private' || phpMethodKey(bm) === '__construct')) continue;
+        // PHP never dispatches a private method to a subclass (a trait's is
+        // copied into the class, so the class's own replaces it). A
+        // constructor or a static method is called through a class name or
+        // `parent::`, which never reaches a sibling subclass.
+        if (bm.language === 'php' && ((bm.visibility === 'private' && base.kind !== 'trait') || phpNotDispatched(bm))) continue;
         const impls = implsByKey.get(keyOf(bm));
         if (!impls) {
           if (promotes) unmatched.push(bm);
@@ -1832,6 +1895,21 @@ async function interfaceOverrideEdges(queries: QueryBuilder, ctx: ResolutionCont
       }
       if (unmatched.length > 0 && added < MAX_CALLBACKS_PER_CHANNEL) {
         promoted.push({ cls, methods: unmatched, left: MAX_CALLBACKS_PER_CHANNEL - added });
+      }
+    }
+    if (cls.language === 'php') {
+      for (const [bm, m] of phpAncestorOverrides(cls.id, sups, implMethods, methodsOf, queries)) {
+        const key = `${bm.id}>${m.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        edges.push({
+          source: bm.id,
+          target: m.id,
+          kind: 'calls',
+          line: bm.startLine,
+          provenance: 'heuristic',
+          metadata: { synthesizedBy: 'interface-impl', via: m.name, registeredAt: `${m.filePath}:${m.startLine}` },
+        });
       }
     }
   }
