@@ -846,7 +846,7 @@ See [Get Started](#get-started) for the one-line install commands.
 The interactive installer auto-detects and configures each of these — wiring up
 the MCP server, which delivers its own usage guidance. For Claude Code, Codex
 CLI, Gemini CLI, opencode, Factory Droid, Qwen Code, DeepSeek Harness, Grok
-Build, Kimi Code and Pi it also writes a short marker-fenced CodeGraph section
+Build, Kimi Code, Pi and Maki it also writes a short marker-fenced CodeGraph section
 into the agent's instructions file (`CLAUDE.md` / `AGENTS.md` / `GEMINI.md` /
 `QWEN.md`, or `rules/codegraph.md` for Grok Build), so subagents and non-MCP
 agents learn the `codegraph explore` command:
@@ -869,6 +869,7 @@ agents learn the `codegraph explore` command:
 - **Kimi Code** (`kimi`) — `$KIMI_CODE_HOME/mcp.json` (default `~/.kimi-code`), or `.kimi-code/mcp.json`, which Kimi Code uses only in a trusted folder
 - **Qoder CLI** (`qoder`) — `$QODER_CONFIG_DIR/settings.json` (default `~/.qoder`), or `.qoder/settings.local.json`; in the Qoder IDE, add the server under Settings > MCP
 - **Pi** (`pi`) — `mcp.json` in Pi's agent directory (default `~/.pi/agent`), or `.pi/mcp.json`, which Pi reads once you trust the project; `exposure: "direct"` keeps `codegraph_explore` on the model's tool list
+- **Maki** (`maki`) — `mcp.toml` under `$XDG_CONFIG_HOME/maki` (default `~/.config/maki`, or `%APPDATA%\maki` on Windows), or `.maki/mcp.toml` at the Git checkout root. Maki loads the project file after you trust the folder.
 
 ### Codex prompt hook
 
