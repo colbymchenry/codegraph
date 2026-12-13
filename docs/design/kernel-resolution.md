@@ -723,6 +723,9 @@ not meet). `enclosingFn`'s build is the block index's plus one memo entry.
 
 - The regular-expression layer (a translator to the `regex` crate and `regress` behind one
   interface) is a separate package; the three functions here write their patterns out by hand.
+  Under `i` without `u` the layer reads non-ASCII units through a Canonicalize table per Unicode
+  version (16.0 and 17.0), and a back reference under `i` through the substitution of the
+  culprits described in `kernel-js-semantics.md` ("Tier 2"), refused where its gate says so.
 - A port that returns effects outside the reference object (a deferral queue, `rememberNode` on the
   kernel's answer) needs the record's effect list extended past the writes to the reference.
 - `iterateNodesByKind` streams by chunks through the callback; a synthesis pass over every node of a

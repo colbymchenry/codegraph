@@ -48,6 +48,7 @@ mod jstext;
 mod jsre;
 #[allow(dead_code)]
 mod jsstring;
+mod jsunicode_canon;
 mod jsunicode_tables;
 mod jsunicode;
 // Node's `path` and `JSON.parse` on UTF-16 units (resolveImportPath, RES-3).
@@ -2049,6 +2050,20 @@ pub fn debug_js_regex_time(source: String, flags: String, tier: String, text: Bu
 #[napi]
 pub fn set_unicode_version(version: String) -> bool {
     jsunicode::set_runtime(&version)
+}
+
+/// Test support: Canonicalize (`i` without `u`) of every code unit under
+/// `version`'s table, one number per unit; empty when no table is held for it.
+#[napi]
+pub fn debug_js_canonicalize(version: String) -> Vec<u32> {
+    jsunicode::tables_for(&version).and_then(|t| t.canon_table()).map_or(Vec::new(), |c| c.iter().map(|&u| u32::from(u)).collect())
+}
+
+/// Test support: the culprits of `version` (the units the back-reference tier substitutes; see
+/// `jsre::translate::subst_gate`), ascending; empty when none is held for it.
+#[napi]
+pub fn debug_js_culprits(version: String) -> Vec<u32> {
+    jsunicode::tables_for(&version).map_or(Vec::new(), |t| t.culprits().iter().map(|&u| u32::from(u)).collect())
 }
 
 /// Test support: the versions held, and one version's tables as JSON
