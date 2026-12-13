@@ -11332,6 +11332,67 @@ function matchPhpNewReceiverCall(ref: UnresolvedRef, context: ResolutionContext)
   return method ? { original: ref, targetNodeId: method.id, confidence: 0.9, resolvedBy: 'instance-method' } : null;
 }
 
+/** A PHP class name as written, optionally fully qualified: `Foo`, `\App\Foo`, `App\Foo`. */
+const PHP_CLASS_NAME = /^\\?[A-Za-z_]\w*(?:\\[A-Za-z_]\w*)*$/;
+
+/**
+ * The class a PHP local names where the call through it is static,
+ * `$c::bar()`, and the calling function assigns it exactly once above the
+ * call: from a plain string literal, which PHP always reads as a fully
+ * qualified name, or from `X::class`, which follows the file's namespace and
+ * `use` imports. Any other write to the variable — a parameter, a second
+ * assignment, a compound one, a `foreach` or `list()` target, a reference,
+ * `global` or `static` — or a value that is not one of those two forms makes
+ * it unknown, as does `self::class`, `static::class` or `parent::class`. In
+ * top-level code the window starts after the last function or class above
+ * the call.
+ */
+function phpClassNameVariableQn(receiver: string, ref: UnresolvedRef, context: ResolutionContext): string | null {
+  if (!/^\w+$/.test(receiver)) return null;
+  const lines = context.getFileLines?.(ref.filePath) ?? context.readFile(ref.filePath)?.split(/\r?\n/);
+  const callLine = lines?.[ref.line - 1];
+  if (!lines || callLine === undefined) return null;
+  const v = `\\$${receiver}(?!\\w)`;
+  if (!new RegExp(`^${v}\\s*::`).test(callLine.slice(ref.column))) return null;
+  let from = Math.max(0, enclosingScopeStartLine(ref, context) - 1);
+  for (const n of context.getNodesInFile(ref.filePath)) {
+    if ((n.kind === 'function' || n.kind === 'method' || n.kind === 'class') && n.endLine < ref.line && n.endLine > from) from = n.endLine;
+  }
+  const before = [...lines.slice(from, ref.line - 1), callLine.slice(0, ref.column)].join('\n');
+  const otherWrite = new RegExp(
+    `${v}\\s*(?:\\.|\\?\\?|\\+|-|\\*\\*?|/|%|\\||&|\\^|<<|>>)=|\\bas\\s+(?:&?\\$\\w+\\s*=>\\s*)?&?${v}|\\bas\\s*\\[[^\\]]*${v}|` +
+      `(?<!&)&(?!&)\\s*${v}|\\b(?:global|static)\\s[^;]*${v}|\\[[^\\]]*${v}[^\\]]*\\]\\s*=(?!=)|\\blist\\s*\\([^)]*${v}|` +
+      `\\b(?:function|fn)\\b[^{;]*?\\([^)]*${v}`,
+  );
+  if (otherWrite.test(before)) return null;
+  const assignments = [...before.matchAll(new RegExp(`${v}\\s*=(?![=>])\\s*([^;]*);`, 'g'))];
+  if (assignments.length !== 1) return null;
+  const value = assignments[0]![1]!.trim();
+  const constant = /^(\\?[A-Za-z_][\w\\]*)\s*::\s*class$/i.exec(value)?.[1];
+  if (constant && /^(?:self|static|parent)$/i.test(constant)) return null;
+  if (constant) return PHP_CLASS_NAME.test(constant) ? phpTypeQn(constant, ref.filePath, context) : null;
+  const quoted = /^'((?:[^'\\]|\\.)*)'$/.exec(value)?.[1] ?? /^"((?:[^"\\$]|\\[^$])*)"$/.exec(value)?.[1];
+  if (quoted === undefined) return null;
+  const name = quoted.replace(/\\\\/g, '\\');
+  return PHP_CLASS_NAME.test(name) ? phpTypeQn(`\\${name.replace(/^\\/, '')}`, ref.filePath, context) : null;
+}
+
+/**
+ * `$c = 'Foo'; $c::bar()`: `bar` of the class the variable names
+ * (phpClassNameVariableQn), its own or one it inherits. Null for a class the
+ * project doesn't declare or a method it doesn't have; undefined for any
+ * other shape, which the strategies below decide.
+ */
+function matchPhpClassNameVariableCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+  const shape = /^(\w+)\.(\w+)$/.exec(ref.referenceName);
+  if (!shape) return undefined;
+  const qn = phpClassNameVariableQn(shape[1]!, ref, context);
+  if (!qn) return undefined;
+  const found = phpTypeMethod(qn, shape[2]!, context);
+  if (!found) return null;
+  return found.method ? { original: ref, targetNodeId: found.method.id, confidence: 0.9, resolvedBy: 'instance-method' } : null;
+}
+
 /**
  * Eloquent's static methods that hand back a model of the class they are
  * called on, through Laravel's `tap(…)`, which hands back what it is given.
@@ -39558,6 +39619,9 @@ function matchReferenceInner(
     // `(new Foo())->bar()`: a method of the class built there, or nothing.
     const constructed = matchPhpNewReceiverCall(ref, context);
     if (constructed !== undefined) return constructed;
+    // `$c = 'Foo'; $c::bar()`: a method of the class the variable names.
+    const named = matchPhpClassNameVariableCall(ref, context);
+    if (named !== undefined) return named;
   }
 
   // A python name imported from a module the project does not provide — `from
