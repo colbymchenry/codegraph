@@ -65,8 +65,7 @@ function wpcb_setup() { add_action('init', 'wpcb_boot'); }
     write('plugin.php', `<?php
 add_filter('the_content', 'wpcb_filter', 20);
 `);
-    const edges = await load();
-    expect(edges.some((e) => e.endsWith('-> wpcb_filter'))).toBe(true);
+    expect(await load()).toContain('plugin.php -> wpcb_filter');
   });
 
   it('never reads the hook name as a function', async () => {
@@ -123,11 +122,58 @@ function wpcb_guard() { if (function_exists('wpcb_exists')) { wpcb_render(); } }
   });
 
   it('ignores a WordPress call written as a method', async () => {
-    // Negative control: the position table is for global functions only.
+    // Negative control, green before this change too: it guards a future
+    // resolver that starts reading method names, not today's code.
     write('targets.php', targets);
     write('obj.php', `<?php
 function wpcb_obj($o) { $o->add_action('init', 'wpcb_boot'); }
 `);
     expect(await load()).not.toContain('wpcb_obj -> wpcb_boot');
+  });
+
+  it('never reads a hook name moved to the callable position by named arguments', async () => {
+    // Mutation: drop the named-argument check in both walkers.
+    write('targets.php', targets);
+    write('named.php', `<?php
+function wpcb_named() { add_action(callback: 'wpcb_boot', hook_name: 'init'); }
+`);
+    expect(await load()).not.toContain('wpcb_named -> init');
+  });
+
+  it('counts positions past a comment in the argument list', async () => {
+    // Mutation: count every named child of the arguments, comments included.
+    write('targets.php', targets);
+    write('comment.php', `<?php
+function wpcb_commented() { add_action(/* hook */ 'init', 'wpcb_boot'); }
+`);
+    const edges = await load();
+    expect(edges).toContain('wpcb_commented -> wpcb_boot');
+    expect(edges).not.toContain('wpcb_commented -> init');
+  });
+
+  it('reads no fragment of an interpolated or escaped string', async () => {
+    // Mutation: return the first string_content of a multi-part string.
+    write('targets.php', targets + `function _boot() {}
+function My() {}
+`);
+    write('parts.php', `<?php
+function wpcb_parts($p) {
+  add_action('wp', "{$p}_boot");
+  add_action('wp', 'My\\\\Ns\\\\boot');
+}
+`);
+    const edges = await load();
+    expect(edges).not.toContain('wpcb_parts -> _boot');
+    expect(edges).not.toContain('wpcb_parts -> My');
+  });
+
+  it('links a fully-qualified core callable call', async () => {
+    // Mutation: drop the leading-backslash strip at the core-list check.
+    write('targets.php', targets);
+    write('guard.php', `<?php
+namespace Wpcb\\Plugin;
+function wpcb_ns_guard() { return \\function_exists('wpcb_exists'); }
+`);
+    expect(await load()).toContain('wpcb_ns_guard -> wpcb_exists');
   });
 });

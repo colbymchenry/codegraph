@@ -844,7 +844,7 @@ function normalizeSpecial(
     case 'string': {
       const callee = phpEnclosingCallName(node);
       if (!callee) return [];
-      if (!PHP_CALLABLE_HOFS.has(callee) && !isPhpWpCallableArg(node, callee)) return [];
+      if (!PHP_CALLABLE_HOFS.has(callee.replace(/^\\/, '')) && !isPhpWpCallableArg(node, callee)) return [];
       const content = phpStringContent(node, source);
       if (!content) return [];
       if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(content)) {
@@ -902,10 +902,11 @@ function normalizeSpecial(
 
 /** Content of a PHP string literal node (single- or double-quoted). */
 function phpStringContent(node: SyntaxNode, source: string): string | null {
-  for (const child of namedChildrenOf(node)) {
-    if (child?.type === 'string_content') return getNodeText(child, source).trim();
-  }
-  return null;
+  // Only a string that is one plain run of text names a callable: an escape or
+  // an interpolation (`"{$p}_boot"`, `'My\\Ns\\boot'`) would leave a fragment.
+  const children = [...namedChildrenOf(node)];
+  if (children.length !== 1 || children[0]?.type !== 'string_content') return null;
+  return getNodeText(children[0], source).trim();
 }
 
 /** The function name of the PHP call whose arguments contain `node`, if any. */

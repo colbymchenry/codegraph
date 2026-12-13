@@ -815,8 +815,14 @@ walker:5137, and scanFnRefSubtree (hook-consumed subtrees). Rules
   forward_static_call[_array], preg_replace_callback[_array],
   register_shutdown_function, register_tick_function, set_error_handler,
   set_exception_handler, spl_autoload_register, ob_start, iterator_apply,
-  header_register_callback, is_callable). Content = the `string_content`
-  child's trimmed text; `^[A-Za-z_][A-Za-z0-9_]*$` → bare candidate,
+  header_register_callback, is_callable, function_exists; a leading `\` on the
+  call name is stripped), or the string is the positional argument
+  PHP_WP_CALLABLE_ARG names for a WordPress registry call (`add_action` and
+  the other hook functions = 1, `add_meta_box` = 2, `add_menu_page` = 4,
+  `add_submenu_page` = 5, …; kernel `wp_callable_arg`; only `argument`
+  siblings are counted, a named argument never qualifies). Content = the
+  string's only named child, a `string_content`, trimmed — a string with an
+  escape or an interpolation yields nothing; `^[A-Za-z_][A-Za-z0-9_]*$` → bare candidate,
   `^\w+::\w+$`-shaped (`Cls::method`) → qualified candidate — both
   **skipGate: true** (flush :712 — bypasses definedHere/imports). QUIRK:
   namespaced strings (`'App\Svc\fn'`) match neither regex → dropped.

@@ -57,7 +57,7 @@ custom `visitNode` hooks like Scala's val/var handler) get a candidates-only
 | Dart | `arguments` (`argument`) | `assignment_expression.right` | `pair.value` | `list_literal`, `static_final_declaration` | — |
 | Lua / Luau | `arguments` | `assignment_statement` (`expression_list.value`) | `field.value` (keyed + positional) | (same) | — |
 | Pascal | `exprArgs` (via `visitPascalBlock`) | `assignment.rhs` (`OnFire := Handler`) | — | — | `@Handler` (`exprUnary.operand`) |
-| PHP | string callables ONLY as args of known core HOFs (`usort`, `array_map`, `call_user_func*`… — `PHP_CALLABLE_HOFS`), ungated + unique-or-drop (PHP globals aren't imported) | — | — | — | `[$this, 'm']` → class-scoped `this.m`; `[Foo::class, 'm']` → qualified; `'Cls::m'` → qualified; first-class callable `fn(...)` already extracts as `calls` |
+| PHP | string callables ONLY as args of known core HOFs (`usort`, `array_map`, `call_user_func*`, `function_exists`… — `PHP_CALLABLE_HOFS`), or at the callable position of a WordPress registry call (`add_action('init', 'boot')` → `boot` only — `PHP_WP_CALLABLE_ARG`); a string with an escape or an interpolation never qualifies; ungated + unique-or-drop (PHP globals aren't imported) | — | — | — | `[$this, 'm']` → class-scoped `this.m`; `[Foo::class, 'm']` → qualified; `'Cls::m'` → qualified; first-class callable `fn(...)` already extracts as `calls` |
 | Ruby hooks | `(skip_)?(before\|after\|around)_*` + `validate`/`set_callback`/`helper_method`/`rescue_from(with:)` symbols → class-scoped `this.<sym>` (rides the supertype pass: `before_action :authenticate` → ApplicationController). `validates` (plural) excluded — its symbols are ATTRIBUTES | — | — | — | symbols under any other call yield nothing |
 
 ## Precision rules (each one bought by a real-repo false positive)
@@ -215,11 +215,12 @@ Index cost on redis: +6% time, +5% db size.
   targets (rare — target-action is normally self) are scoped away too.
 - **`obj.method` member values** where `obj` isn't `this`/`self`: deferred —
   the receiver's type is statically unknowable without local data-flow.
-- **PHP strings outside known-HOF positions** (a bare `'handler'` to an
-  arbitrary function; framework registries like WordPress `add_action`):
-  deliberately uncaptured — a string is only trustworthy as a callable in a
-  known callable position. Framework registries belong in a `frameworks/`
-  resolver if ever added. **Ruby symbols outside the hook DSLs** likewise.
+- **PHP strings outside known callable positions** (a bare `'handler'` to an
+  arbitrary function; the hook name in `add_action('init', …)`): deliberately
+  uncaptured — a string is only trustworthy as a callable in a known callable
+  position. WordPress registries are captured only at the position
+  `PHP_WP_CALLABLE_ARG` names, never through a named argument or a method call.
+  **Ruby symbols outside the hook DSLs** likewise.
 - **The supertype pass is NODE-anchored** (file-anchored class node →
   implements/extends edge targets → `contains`-anchored member lookup): a
   name-keyed `getSupertypes('Engine')` unioned every rails `Engine`'s parents
