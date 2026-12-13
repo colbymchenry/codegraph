@@ -638,12 +638,70 @@ final class RequestSubscriber implements EventSubscriberInterface {
     expect(drupalResolver.extract!(filePath, src).references).toHaveLength(0);
   });
 
-  it('ignores a getSubscribedEvents that returns a variable', () => {
+  it('ignores a getSubscribedEvents that returns a variable it never assigns', () => {
     const src = subscriber.replace(
       "return [KernelEvents::REQUEST => ['onRequest', 100]];",
       'return $events;',
     );
     expect(drupalResolver.extract!(filePath, src).references).toHaveLength(0);
+  });
+
+  it('reads a registration built up in a returned variable', () => {
+    // The way Drupal core often writes it (ExceptionLoggingSubscriber,
+    // RedirectResponseSubscriber): keyed appends, then `return $events;`.
+    const src = subscriber.replace(
+      "return [KernelEvents::REQUEST => ['onRequest', 100]];",
+      "$events[KernelEvents::REQUEST][] = ['onRequest', 255];\n    return $events;",
+    );
+    const { references } = drupalResolver.extract!(filePath, src);
+    expect(references.map((r) => r.referenceName)).toEqual([
+      `drupal:event-subscriber:${filePath}#onRequest`,
+    ]);
+    expect(references[0]!.fromNodeId).toBe(
+      generateNodeId(filePath, 'method', 'getSubscribedEvents', 8),
+    );
+  });
+
+  it('reads a returned variable seeded with an array, then added to', () => {
+    const src = subscriber.replace(
+      "return [KernelEvents::REQUEST => ['onRequest', 100]];",
+      "$events = ['kernel.request' => 'onRequest'];\n" +
+        "    $events[KernelEvents::RESPONSE][] = ['onResponse', 10];\n" +
+        '    return $events;',
+    );
+    const { references } = drupalResolver.extract!(filePath, src);
+    expect(references.map((r) => r.referenceName).sort()).toEqual(
+      ['onRequest', 'onResponse']
+        .map((m) => `drupal:event-subscriber:${filePath}#${m}`)
+        .sort(),
+    );
+  });
+
+  it('does not read a closure return as the method return', () => {
+    const src = subscriber.replace(
+      "return [KernelEvents::REQUEST => ['onRequest', 100]];",
+      "$sort = static function (array $a) { return ['x' => 'sortHelper']; };\n" +
+        "    return ['kernel.request' => 'onRequest'];",
+    );
+    const { references } = drupalResolver.extract!(filePath, src);
+    expect(references.map((r) => r.referenceName)).toEqual([
+      `drupal:event-subscriber:${filePath}#onRequest`,
+    ]);
+  });
+
+  it('starts the ref at the modifier line when modifiers sit on their own line', () => {
+    const src = subscriber.replace(
+      '  public static function getSubscribedEvents(): array {',
+      '  public static\n    function getSubscribedEvents(): array {',
+    );
+    const { references } = drupalResolver.extract!(filePath, src);
+    expect(references).toHaveLength(1);
+    // `public static` is line 8; the method node starts there, so the ref
+    // must too, or the edge hangs off a node that does not exist.
+    expect(references[0]!.line).toBe(8);
+    expect(references[0]!.fromNodeId).toBe(
+      generateNodeId(filePath, 'method', 'getSubscribedEvents', 8),
+    );
   });
 
   it('emits no refs when there is no getSubscribedEvents', () => {
@@ -790,6 +848,71 @@ describe('drupalResolver.resolve — event subscribers', () => {
     };
     expect(drupalResolver.resolve(ref, ctx)).toBeNull();
   });
+
+  it('resolves to the registering class method when two classes share the file', () => {
+    // Other is defined first and carries an onFoo of its own; the link must
+    // land on Multi::onFoo, the class whose getSubscribedEvents named it.
+    const method = (cls: string, name: string, line: number) => ({
+      id: generateNodeId(filePath, 'method', name, line),
+      kind: 'method' as const,
+      name,
+      qualifiedName: `${cls}::${name}`,
+      filePath,
+      language: 'php' as const,
+      startLine: line,
+      endLine: line,
+      startColumn: 0,
+      endColumn: 0,
+      updatedAt: 0,
+    });
+    const otherOnFoo = method('Other', 'onFoo', 6);
+    const multiOnFoo = method('Multi', 'onFoo', 12);
+    const nodes = [otherOnFoo, method('Multi', 'getSubscribedEvents', 9), multiOnFoo];
+    const ctx = makeContext({
+      getNodesInFile: (f) => (f === filePath ? nodes : []),
+    });
+    const ref = {
+      fromNodeId: generateNodeId(filePath, 'method', 'getSubscribedEvents', 9),
+      referenceName: `drupal:event-subscriber:${filePath}#onFoo`,
+      referenceKind: 'references' as const,
+      line: 9,
+      column: 0,
+      filePath,
+      language: 'php' as const,
+    };
+    const resolved = drupalResolver.resolve(ref, ctx);
+    expect(resolved).not.toBeNull();
+    expect(resolved!.targetNodeId).toBe(multiOnFoo.id);
+  });
+
+  it('does not guess between same-named methods when the registering class is unknown', () => {
+    const method = (cls: string, line: number) => ({
+      id: generateNodeId(filePath, 'method', 'onFoo', line),
+      kind: 'method' as const,
+      name: 'onFoo',
+      qualifiedName: `${cls}::onFoo`,
+      filePath,
+      language: 'php' as const,
+      startLine: line,
+      endLine: line,
+      startColumn: 0,
+      endColumn: 0,
+      updatedAt: 0,
+    });
+    const ctx = makeContext({
+      getNodesInFile: (f) => (f === filePath ? [method('Other', 6), method('Multi', 12)] : []),
+    });
+    const ref = {
+      fromNodeId: 'method:not-in-the-index',
+      referenceName: `drupal:event-subscriber:${filePath}#onFoo`,
+      referenceKind: 'references' as const,
+      line: 9,
+      column: 0,
+      filePath,
+      language: 'php' as const,
+    };
+    expect(drupalResolver.resolve(ref, ctx)).toBeNull();
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -853,6 +976,51 @@ final class RequestSubscriber implements EventSubscriberInterface {
     expect(resolved!.original.fromNodeId).toBe(
       generateNodeId(filePath, 'method', 'getSubscribedEvents', 8),
     );
+  });
+
+  it('two classes in one file: the link lands on the subscriber class method', () => {
+    const filePath = 'web/modules/custom/m/src/EventSubscriber/Multi.php';
+    const src = `<?php
+namespace Drupal\\m\\EventSubscriber;
+use Symfony\\Component\\EventDispatcher\\EventSubscriberInterface;
+use Symfony\\Component\\HttpKernel\\KernelEvents;
+class Other {
+  public function onFoo(): void {}
+}
+class Multi implements EventSubscriberInterface {
+  public static function getSubscribedEvents(): array {
+    return ['a' => 'onFoo'];
+  }
+  public function onFoo(): void {}
+}
+`;
+    const { references } = drupalResolver.extract!(filePath, src);
+    expect(references).toHaveLength(1);
+    const method = (cls: string, name: string, line: number) => ({
+      id: generateNodeId(filePath, 'method', name, line),
+      kind: 'method' as const,
+      name,
+      qualifiedName: `Drupal\\m\\EventSubscriber::${cls}::${name}`,
+      filePath,
+      language: 'php' as const,
+      startLine: line,
+      endLine: line,
+      startColumn: 0,
+      endColumn: 0,
+      updatedAt: 0,
+    });
+    // File order, as indexed: Other::onFoo comes before Multi::onFoo.
+    const nodes = [
+      method('Other', 'onFoo', 6),
+      method('Multi', 'getSubscribedEvents', 9),
+      method('Multi', 'onFoo', 12),
+    ];
+    const ctx = makeContext({
+      getNodesInFile: (f) => (f === filePath ? nodes : []),
+    });
+    const resolved = drupalResolver.resolve(references[0]!, ctx);
+    expect(resolved).not.toBeNull();
+    expect(resolved!.targetNodeId).toBe(nodes[2]!.id);
   });
 });
 

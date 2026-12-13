@@ -37,9 +37,10 @@
  *    The folder is what Drupal's plugin discovery goes by, so a contrib module's own plugin
  *    types need no list.
  *
- * 6. **Event subscribers** — parses a class's `getSubscribedEvents()` return array
- *    and emits `references` edges from that method to each subscriber method it
- *    names (`'method'`, `['method', $priority]`, or a list of those), so
+ * 6. **Event subscribers** — parses a class's `getSubscribedEvents()` registration
+ *    (the array it returns, or one built up in a variable it returns) and emits
+ *    `references` edges from that method to each subscriber method it names
+ *    (`'method'`, `['method', $priority]`, or a list of those), so
  *    `codegraph_callers` on a subscriber method finds the registration instead
  *    of nothing.
  *
@@ -783,6 +784,206 @@ function returnArrayOpen(body: string): number {
 }
 
 /**
+ * `body` with nested function, arrow-function and class-like bodies blanked
+ * to spaces (newlines kept, length unchanged), so a `return` or an assignment
+ * inside a closure is never read as the method's own. Strings and comments
+ * are stepped over, and `Foo::class` is a constant, not a declaration.
+ */
+function maskNestedBodies(body: string): string {
+  const chars = body.split('');
+  const blank = (from: number, to: number): void => {
+    for (let i = from; i < to; i++) if (chars[i] !== '\n') chars[i] = ' ';
+  };
+  for (let i = 0; i < body.length; i++) {
+    const end = skipPhpTrivia(body, i);
+    if (end < 0) break;
+    if (end !== i) {
+      i = end - 1;
+      continue;
+    }
+    if (i > 0 && /[\w$]/.test(body[i - 1]!)) continue;
+    const word = /^(function|class|interface|trait|enum|fn)(?![\w$])/i.exec(body.slice(i, i + 10));
+    if (!word) continue;
+    const before = body.slice(Math.max(0, i - 2), i);
+    if (before.endsWith('::') || before.endsWith('->')) {
+      i += word[0].length - 1;
+      continue;
+    }
+    // Past the parameter list and any return type or `extends`/`implements`
+    // clause to the body brace; a `;` first means there is no body.
+    let brace = -1;
+    let arrow = -1;
+    for (let at = i + word[0].length; at < body.length; at++) {
+      const e = skipPhpTrivia(body, at);
+      if (e < 0) break;
+      if (e !== at) {
+        at = e - 1;
+        continue;
+      }
+      const ch = body[at]!;
+      if (ch === '(' || ch === '[') {
+        const close = matchPhpBracket(body, at);
+        if (close < 0) break;
+        at = close;
+        continue;
+      }
+      if (ch === '{') {
+        brace = at;
+        break;
+      }
+      if (ch === ';') break;
+      if (ch === '=' && body[at + 1] === '>') {
+        arrow = at;
+        break;
+      }
+    }
+    if (brace >= 0) {
+      const close = matchPhpBracket(body, brace);
+      if (close < 0) break;
+      blank(i, close + 1);
+      i = close;
+      continue;
+    }
+    if (arrow >= 0) {
+      // An arrow function's body is one expression: it ends at the first
+      // top-level `,`, `;` or closing bracket.
+      let depth = 0;
+      let at = arrow + 2;
+      for (; at < body.length; at++) {
+        const e = skipPhpTrivia(body, at);
+        if (e < 0) break;
+        if (e !== at) {
+          at = e - 1;
+          continue;
+        }
+        const ch = body[at]!;
+        if (ch === '[' || ch === '{' || ch === '(') depth++;
+        else if (ch === ']' || ch === '}' || ch === ')') {
+          if (depth === 0) break;
+          depth--;
+        } else if ((ch === ',' || ch === ';') && depth === 0) break;
+      }
+      blank(i, at);
+      i = at - 1;
+      continue;
+    }
+    i += word[0].length - 1;
+  }
+  return chars.join('');
+}
+
+/** The method names the entries of a registration array name, added to `out`. */
+function registrationArrayMethods(inner: string, out: Set<string>): void {
+  for (const entry of splitTopLevel(stripPhpComments(inner))) {
+    const kv = splitKeyValue(entry);
+    if (!kv) continue;
+    listenerMethods(kv[1], out);
+  }
+}
+
+/**
+ * The methods a variable-built registration names: Drupal core often writes
+ * `$events[KernelEvents::REQUEST][] = ['onFoo', 255]; return $events;`
+ * instead of returning the array itself. Assignments to the returned
+ * variable before the `return` are read in order — a plain assignment
+ * replaces what came before, a keyed one adds a listener — and anything
+ * else the variable is handed (a call, another variable) names nothing.
+ * `body` has nested bodies masked, so a closure's assignments never count.
+ */
+function variableRegistrationMethods(body: string, out: Set<string>): void {
+  let returned: RegExpExecArray | null = null;
+  for (const candidate of body.matchAll(/return\s+(\$[A-Za-z_]\w*)\s*;/g)) {
+    if (candidate.index > 0 && /[\w$]/.test(body[candidate.index - 1]!)) continue;
+    returned = candidate;
+    break;
+  }
+  if (!returned) return;
+  const varName = returned[1]!;
+  const before = body.slice(0, returned.index);
+  const assign = new RegExp('\\$' + varName.slice(1) + '(?![\\w$])', 'g');
+  let m: RegExpExecArray | null;
+  while ((m = assign.exec(before)) !== null) {
+    if (m.index > 0 && /[\w$]/.test(before[m.index - 1]!)) continue;
+    let at = m.index + varName.length;
+    const skipWs = (): void => {
+      while (at < before.length && /\s/.test(before[at]!)) at++;
+    };
+    // Key brackets: `$events[KernelEvents::REQUEST][]`. The first must hold
+    // the event; a bare append registers under no event and names nothing.
+    let keyed = false;
+    let bare = false;
+    for (;;) {
+      skipWs();
+      if (before[at] !== '[') break;
+      const close = matchPhpBracket(before, at);
+      if (close < 0) break;
+      if (before.slice(at + 1, close).trim() === '') bare = true;
+      else if (!keyed && !bare) keyed = true;
+      at = close + 1;
+    }
+    skipWs();
+    const union = before.startsWith('+=', at);
+    if (!union && !(before[at] === '=' && before[at + 1] !== '=' && before[at + 1] !== '>')) continue;
+    at += union ? 2 : 1;
+    // The right-hand side, to its top-level `;`.
+    let depth = 0;
+    let rhsEnd = at;
+    for (; rhsEnd < before.length; rhsEnd++) {
+      const e = skipPhpTrivia(before, rhsEnd);
+      if (e < 0) break;
+      if (e !== rhsEnd) {
+        rhsEnd = e - 1;
+        continue;
+      }
+      const ch = before[rhsEnd]!;
+      if (ch === '[' || ch === '{' || ch === '(') depth++;
+      else if (ch === ']' || ch === '}' || ch === ')') depth--;
+      else if (ch === ';' && depth === 0) break;
+    }
+    const rhs = stripPhpComments(before.slice(at, rhsEnd)).trim();
+    assign.lastIndex = rhsEnd;
+    if (keyed) {
+      listenerMethods(rhs, out);
+      continue;
+    }
+    if (bare) continue;
+    // `$events = [...]` (or `+=`): the array's entries, as a returned array's.
+    if (!union) out.clear();
+    const open = rhs.startsWith('[')
+      ? 0
+      : /^array(?![\w$])\s*\(/i.test(rhs)
+        ? rhs.indexOf('(')
+        : -1;
+    if (open < 0) continue;
+    const close = matchPhpBracket(rhs, open);
+    if (close < 0) continue;
+    registrationArrayMethods(rhs.slice(open + 1, close), out);
+  }
+}
+
+/**
+ * The offset a method declaration starts at, walking back from its
+ * `function` keyword over its modifiers: tree-sitter counts them as part
+ * of the node, so `public static` on the line above is where the node's
+ * id starts, not the `function` line.
+ */
+function declarationStart(content: string, matchIndex: number): number {
+  let at = matchIndex;
+  for (;;) {
+    let end = at;
+    while (end > 0 && /\s/.test(content[end - 1]!)) end--;
+    const word = /(?:abstract|final|readonly|public|protected|private|static)$/i.exec(
+      content.slice(0, end),
+    );
+    if (!word) break;
+    const start = end - word[0].length;
+    if (start > 0 && /[\w$]/.test(content[start - 1]!)) break;
+    at = start;
+  }
+  return at;
+}
+
+/**
  * The method names a listener spec names — `'m'`, `['m', $priority]`, or a list
  * of those — added to `out`. Nothing else: priorities are numbers, event names
  * sit left of `=>` and never reach here, and a constant or variable names no
@@ -816,18 +1017,22 @@ function listenerMethods(value: string, out: Set<string>): void {
 }
 
 /**
- * Event-subscriber method links, from `getSubscribedEvents()` return arrays.
+ * Event-subscriber method links, from `getSubscribedEvents()` registrations.
  *
  * A subscriber registers its methods as `'event.name' => 'method'`,
  * `KernelEvents::X => ['method', $priority]`, or `KernelEvents::X =>
- * [['method', $priority], ...]` (and the `array()` spelling of each). Only a
- * quoted string in a listener position names a method: the event name left of
- * `=>` and the priority after the method never do. Each method gets one
- * `references` edge from the `getSubscribedEvents` method node, so
- * `codegraph_callers` on a subscriber method finds the registration instead
- * of nothing — and a method registered for several events gets one edge, not
- * one per event. A body the scanner cannot read (a variable handed back, a
- * declaration without a body) yields no refs rather than a guessed one.
+ * [['method', $priority], ...]` (and the `array()` spelling of each), in
+ * the array it returns or built up in a variable it returns
+ * (`$events[KernelEvents::X][] = ['method', $priority]; return $events;`,
+ * the way Drupal core often writes it). Only a quoted string in a listener
+ * position names a method: the event name left of `=>` and the priority
+ * after the method never do, and a `return` inside a closure is not the
+ * method's own. Each method gets one `references` edge from the
+ * `getSubscribedEvents` method node, so `codegraph_callers` on a subscriber
+ * method finds the registration instead of nothing — and a method
+ * registered for several events gets one edge, not one per event. A body
+ * the scanner cannot read (a call's result handed back, a declaration
+ * without a body) yields no refs rather than a guessed one.
  */
 function extractEventSubscribers(
   filePath: string,
@@ -855,20 +1060,21 @@ function extractEventSubscribers(
     if (bodyOpen < 0) continue;
     const bodyClose = matchPhpBracket(content, bodyOpen);
     if (bodyClose < 0) continue;
-    const body = content.slice(bodyOpen + 1, bodyClose);
-    const arrayOpen = returnArrayOpen(body);
-    if (arrayOpen < 0) continue;
-    const arrayClose = matchPhpBracket(body, arrayOpen);
-    if (arrayClose < 0) continue;
+    // Nested bodies masked: a closure's `return` is not the method's own.
+    const body = maskNestedBodies(content.slice(bodyOpen + 1, bodyClose));
     const methods = new Set<string>();
-    for (const entry of splitTopLevel(stripPhpComments(body.slice(arrayOpen + 1, arrayClose)))) {
-      const kv = splitKeyValue(entry);
-      if (!kv) continue;
-      listenerMethods(kv[1], methods);
+    const arrayOpen = returnArrayOpen(body);
+    if (arrayOpen >= 0) {
+      const arrayClose = matchPhpBracket(body, arrayOpen);
+      if (arrayClose < 0) continue;
+      registrationArrayMethods(body.slice(arrayOpen + 1, arrayClose), methods);
+    } else {
+      variableRegistrationMethods(body, methods);
     }
     if (methods.size === 0) continue;
-    // The method node starts at its attributes when it has any — tree-sitter
-    // counts them as part of the node — else at the `function` keyword.
+    // The method node starts at its attributes or modifiers when it has any
+    // — tree-sitter counts them as part of the node — else at the
+    // `function` keyword. Modifiers split onto their own line still start it.
     const matchIndex = m.index;
     const marked = declarations.find(
       (other) =>
@@ -876,7 +1082,8 @@ function extractEventSubscribers(
         other.offset <= matchIndex &&
         matchIndex - other.offset < 200,
     );
-    const line = marked?.line ?? lineAt(content, matchIndex);
+    const declLine = lineAt(content, declarationStart(content, matchIndex));
+    const line = marked ? Math.min(marked.line, declLine) : declLine;
     const fromNodeId = generateNodeId(filePath, 'method', 'getSubscribedEvents', line);
     for (const method of methods) {
       references.push({
@@ -1024,14 +1231,34 @@ export const drupalResolver: FrameworkResolver = {
       return resolved(nodesNamed(context, file!, className).find((n) => n.kind === 'class' && n.name === className), 0.95);
     }
 
-    // getSubscribedEvents() — the method named after the `#` lives in the
-    // file before it, which is also the file the registration sits in.
+    // getSubscribedEvents() — the method named after the `#` is a method of
+    // the class that registered it, in the file before the `#`. Another
+    // class in the same file can carry a method of the same name; the first
+    // match in the file is not necessarily the subscriber's.
     if (name.startsWith(EVENT_SUBSCRIBER_REF)) {
       const [file, methodName] = name.slice(EVENT_SUBSCRIBER_REF.length).split('#');
-      return resolved(
-        nodesNamed(context, file!, methodName).find((n) => n.kind === 'method' && n.name === methodName),
-        0.9,
+      const inFile = context.getNodesInFile(file!);
+      const candidates = inFile.filter((n) => n.kind === 'method' && n.name === methodName);
+      const sources = inFile.filter(
+        (n) => n.kind === 'method' && n.name === 'getSubscribedEvents',
       );
+      const source =
+        sources.find((n) => n.id === ref.fromNodeId) ??
+        (sources.length === 1 ? sources[0] : undefined);
+      const suffix = '::getSubscribedEvents';
+      const prefix = source?.qualifiedName.endsWith(suffix)
+        ? source.qualifiedName.slice(0, -suffix.length)
+        : undefined;
+      if (prefix) {
+        const own = candidates.find((n) => n.qualifiedName === `${prefix}::${methodName}`);
+        if (own) return resolved(own, 0.9);
+        // Not defined on the class itself: an inherited subscriber method.
+        const cls = inFile.find((n) => n.kind === 'class' && n.qualifiedName === prefix);
+        return resolved(cls ? methodOf(cls, methodName!, context) : undefined, 0.9);
+      }
+      // The registering class is not in the index to scope by: answer only
+      // when the name is unambiguous in the file, never guess between classes.
+      return resolved(candidates.length === 1 ? candidates[0] : undefined, 0.9);
     }
 
     const onContainer = CONTAINER_CALL.exec(name);
