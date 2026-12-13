@@ -44,7 +44,17 @@ describe('PHP static call through a variable class name', () => {
       "function instance_form() { $c = 'Boot'; $c->run(); }",
       "function assigns_elsewhere() { $c = 'Boot'; }",
       'function uses_elsewhere() { $c::run(); }',
+      "function param_write($c) { if (!$c) { $c = 'Boot'; } $c::run(); }",
+      "function destructure($rows) { $c = 'Boot'; foreach ($rows as [$c, $m]) { $c::run(); } }",
+      "function list_write($p) { $c = 'Boot'; list($c) = $p; $c::run(); }",
+      "function global_write() { global $c; $c = 'Boot'; $c::run(); }",
+      "function ref_write() { $c = 'Boot'; $r = &$c; $c::run(); }",
+      "function and_call($ok) { $c = 'Boot'; if ($ok && $c) { $c::run(); } }",
     ]);
+    // Top-level code: an earlier function's assignment is not the script's.
+    write('src/top.php', ['<?php', "function earlier() { $c = 'Boot'; }", '$c::run();']);
+    // Same-named statics elsewhere, so no unique-name guess can stand in for the match.
+    write('src/Decoy.php', ['<?php', 'class Decoy { public static function find() {} public static function make() {} }']);
     write('src/Service.php', [
       '<?php',
       'namespace App\\Service;',
@@ -102,5 +112,22 @@ describe('PHP static call through a variable class name', () => {
 
   it("another function's assignment does not count", () => {
     expect(callsFrom('src/classes.php', 'uses_elsewhere')).toEqual([]);
+  });
+
+  it('a parameter, a destructuring, list(), global or a reference is another write', () => {
+    for (const fn of ['param_write', 'destructure', 'list_write', 'global_write', 'ref_write']) {
+      expect(callsFrom('src/classes.php', fn), fn).toEqual([]);
+    }
+  });
+
+  it('`&&` before the call is no reference', () => {
+    expect(callsFrom('src/classes.php', 'and_call')).toEqual(['Boot::run']);
+  });
+
+  it('top-level code does not read the functions above it', () => {
+    const g = graph!;
+    const file = g.getNodesInFile('src/top.php').find((n) => n.kind === 'file')!;
+    const targets = g.getOutgoingEdges(file.id).filter((e) => e.kind === 'calls').map((e) => g.getNode(e.target)!.qualifiedName);
+    expect(targets).toEqual([]);
   });
 });
