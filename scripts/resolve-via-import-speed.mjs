@@ -45,8 +45,7 @@ async function calls(root, rounds) {
     const resolver = cg.resolver;
     const ctx = resolver.context;
     const time = (mode) => {
-      if (mode === 'off') process.env.CODEGRAPH_KERNEL_RESOLVE = '0';
-      else delete process.env.CODEGRAPH_KERNEL_RESOLVE;
+      process.env.CODEGRAPH_KERNEL_RESOLVE = mode === 'off' ? '0' : '1';
       resolver.clearCaches();
       resetKernelRouteCounts();
       let found = 0;
@@ -81,8 +80,7 @@ function index(root, rounds) {
     const copy = path.join(work, path.basename(root));
     cpSync(root, copy, { recursive: true, filter: (src) => !SKIP.has(path.basename(src)) });
     const env = { ...process.env, CODEGRAPH_NO_DAEMON: '1', CODEGRAPH_TELEMETRY: '0', DO_NOT_TRACK: '1', CODEGRAPH_NO_UPDATE_CHECK: '1', CODEGRAPH_NO_PARALLEL_RESOLVE: '1' };
-    if (mode === 'off') env.CODEGRAPH_KERNEL_RESOLVE = '0';
-    else delete env.CODEGRAPH_KERNEL_RESOLVE;
+    env.CODEGRAPH_KERNEL_RESOLVE = mode === 'off' ? '0' : '1';
     const t0 = performance.now();
     const r = spawnSync(process.execPath, [cli, 'init', '-y', copy], { cwd: copy, env, encoding: 'utf8', maxBuffer: 1 << 28 });
     const ms = performance.now() - t0;

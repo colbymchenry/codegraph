@@ -71,6 +71,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A doc comment that begins or ends with an invisible character such as a byte-order mark is now indexed without it.
 - A file that uses a rare character in a name, such as a mathematical letter or an uncommon CJK character, could be indexed with a parse error and lose symbols depending on where the character fell in the file; it now parses correctly.
 - In Java, a call to a method that a class inherits no longer goes to a same-named class in another package that declares a method of that name: with a new `help.HelpFormatter` that inherits `printHelp` beside an old `HelpFormatter` that declares it, the call reaches the method the new one inherits. Thanks @inth3shadows for the report. (#3730)
+- Indexing a large Go file whose functions reuse the same variable names, such as `err` or `t`, no longer slows down sharply as the file grows.
 - Indexing a ColdFusion project could stall for over a minute on, and then skip, a file that calls `queryExecute` with a single-quoted string, and a sync or the file watcher could stop on it for good; such files now index with their symbols.
 - `codegraph index` now works while your agent's CodeGraph server is running without the shared daemon (with `CODEGRAPH_NO_DAEMON=1`, or when the daemon could not start): the server steps aside for the rebuild and picks up the rebuilt index when it is done, where before the rebuild was refused until that session ended; the same now holds for a project your agent reached by `projectPath`, such as a sub-project of a workspace, while every other project keeps answering.
 - On Windows a CodeGraph server could fail to record that it had finished catching up when another CodeGraph process read its lock file at that moment, so a second session in the same project waited half a minute before answering; the server now records it.
@@ -83,6 +84,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Indexing no longer stalls on projects that reuse the same class names across many files, such as a compiler's test suite.
 - Text passed in directly that holds half of a surrogate pair is now read the same way by the native engine and the TypeScript engine.
 - Indexing a C, C++ or Objective-C file made of thousands of macro invocations, or of macros alone on their lines, no longer slows down with the square of its size.
+- Indexing a project that ships a large compiled JavaScript bundle, such as a Flutter web build, no longer takes minutes.
 
 
 ## [1.6.7] - 2026-11-30

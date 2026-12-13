@@ -181,15 +181,28 @@ export const matchJsSuperCall = routed('matchJsSuperCall', writtenOnSuperGate, m
 ```
 
 `routedOnReference` wraps a function of the reference alone (`isCppConstructorRef(ref)`); the
-kernel runs it on an empty context. A call:
+kernel runs it on an empty context.
 
-1. **Off** (`CODEGRAPH_KERNEL_RESOLVE=0`, the kill switch `CODEGRAPH_KERNEL=0`, no binary, a
-   binary that does not list the name in `contractInfo().resolve`, or one whose
-   `resolveMembers` differ): the reference.
+**The route is opt-in.** Unset (or empty) it is off, and every call is the reference's. The
+reason is measured cost: each ported function is called once per reference from the TypeScript
+loop and crosses into the kernel every time, and on 2.4 MB files those crossings made resolving 2
+to 18% slower than the TypeScript path while the port gave nothing back until a whole language
+resolves in Rust. The rule is that the route is never slower than the release. So a function is
+switched on per language later, when that language resolves wholly in the kernel. The switches:
+
+- `CODEGRAPH_KERNEL_RESOLVE=1` (or `on`): the kernel answers, the reference is the fallback.
+- `CODEGRAPH_KERNEL_RESOLVE=check`: both engines answer, and the answers are compared (below).
+- `CODEGRAPH_KERNEL_RESOLVE` unset, empty or `0`, or `CODEGRAPH_KERNEL=0`: the reference. Any other
+  value is the reference too, with one warning per process.
+
+A call:
+
+1. **Off** (unset, `0`, the kill switch `CODEGRAPH_KERNEL=0`, no binary, a binary that does not
+   list the name in `contractInfo().resolve`, or one whose `resolveMembers` differ): the reference.
 2. **The gate** false: `notMine` (`undefined`, `null` or `false`, the reference's own first
    refusal) without a crossing. The gate is the cheap test of the function's first refusals (its
    language, its kind, the shape of its name), and must be exactly those: check mode proves it.
-3. **On** (unset): `resolveBegin` (once per reference object), then `resolveRun(session, view,
+3. **On** (`CODEGRAPH_KERNEL_RESOLVE=1`): `resolveBegin` (once per reference object), then `resolveRun(session, view,
    epoch, generation, presence, id, host)`. A *defer* (a value the kernel cannot hold, a callback
    that threw, a session the kernel no longer holds) is answered by the reference, which meets the
    same failure itself if it is one; a kernel failure (a panic, under `extract_file`'s guards:
@@ -710,6 +723,9 @@ not meet). `enclosingFn`'s build is the block index's plus one memo entry.
 
 - The regular-expression layer (a translator to the `regex` crate and `regress` behind one
   interface) is a separate package; the three functions here write their patterns out by hand.
+  Under `i` without `u` the layer reads non-ASCII units through a Canonicalize table per Unicode
+  version (16.0 and 17.0), and a back reference under `i` through the substitution of the
+  culprits described in `kernel-js-semantics.md` ("Tier 2"), refused where its gate says so.
 - A port that returns effects outside the reference object (a deferral queue, `rememberNode` on the
   kernel's answer) needs the record's effect list extended past the writes to the reference.
 - `iterateNodesByKind` streams by chunks through the callback; a synthesis pass over every node of a
@@ -2812,3 +2828,2190 @@ a call, the two splits swapped) are refused by the test file's quirk cases and b
 where both ways of lines are compared, and by nothing generated: no random or enumerated text has a
 call on the line after a dot. `lineStarts` in bytes reached the random texts' and the enumeration's
 non-ASCII units and the real files, never the ASCII grammar.
+
+## The gate form, and the seam gates
+
+Four modules of `src/resolution/` stand alone in the call graph (their closure is themselves,
+`nodes-around.ts` and the context) and are ported whole: `type-parameters.ts`,
+`override-parameters.ts`, `python-overloads.ts` and `swift-type-visibility.ts`. Three of their
+functions are gates at `resolveOne`'s seam: each takes the result another step resolved and answers
+that result, `null`, or the result moved to another target. The base's `routed` has no place for
+the result, so they are routed by a third form of the route.
+
+### `routedGate`
+
+```ts
+export const preferPythonImplementation = routedGate('preferPythonImplementation', (r, ref) => !!r && ref.language === 'python', preferPythonImplementationReference);
+```
+
+`routedGate(name, gate, reference)` (kernel-route.ts) wraps a function
+`(resolved: ResolvedRef | null, ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null`;
+the name is listed in `RESOLVE` and in `GATE_FORM` (resolve/mod.rs), and the kernel runs it through
+`resolveRunGate` (lib.rs) and `run_gate` (mod.rs), a Rust function
+`(&GateInput, &Ref, &dyn Context) -> GateOutcome` (resolve/seam_gates.rs). A call:
+
+1. **Off**: the reference, as `routed`.
+2. **The gate** `gate(resolved, ref)` false: the function's own first refusal, so the answer is
+   `resolved` itself, with no crossing. Check mode runs the reference on every such call and
+   requires the very object back (`Object.is`), else a gate violation, which throws.
+3. **What crosses**: the reference, handed over as `routed` hands it (`resolveBegin`), and of the
+   result only what a gate reads: `targetNodeId`, `confidence`, `resolvedBy` (`GateInput`). A
+   result whose id or `resolvedBy` holds a lone surrogate, or whose confidence is no number,
+   defers. None of the three gates here reads more than `targetNodeId` of the result
+   (`byName`, `original`, `metadata`, `alsoTargets`, `edgeKind`: never; see each section).
+4. **What comes back**, a closed set (`GateOutcome`, `encode_gate`, `decodeGate`):
+   - `Keep`: the route returns the very object it was handed (the reference's `return result`);
+   - `Null`: `null`;
+   - `Retarget { target_node_id, confidence?, resolved_by? }`: the route returns the reference's
+     own spread, `{ ...resolved, targetNodeId }` (with `confidence` and `resolvedBy` when the
+     port sets them): every other field is the object's own, in its place and by reference
+     (`metadata` and `alsoTargets` are the same objects, as the reference's spread keeps them);
+   - `Defer(reason)`: the reference answers, and the call is counted.
+   A gate whose answer is none of these (an object with fields of its own) cannot use the form as
+   it is; check mode would show it (below).
+5. **Effects** ride after the record as in `resolve_run`'s, and the route performs them through the
+   same `performEffects` as `routed` (one function: a later package that adds an effect adds it
+   there, for every form).
+6. **Check mode** (`checkedGate`, the reference called at one place): both engines; a `keep` is
+   compared by identity, an object that is not the one handed in key by key (the keys in order,
+   each value by `Object.is`, so a retarget that loses, adds or replaces a field differs), `null`
+   as `null`; the reference object and the result object must be unwritten after both runs; the
+   files noted (`noteModuleConfigFile`) compared as sets; the import-path journal kept as in
+   `checked`. The reference's answer is returned.
+7. **Counts**: `routed`'s, and of the results `kept` (the very object) and `retargeted`.
+
+`resolveSwiftTypePathCall(ref, context)` has the base's form: `routed(name, () => true, reference,
+null)` (no first refusal reads the reference alone; the name matcher calls it only for a name
+`SWIFT_TYPE_PATH_CALL` matches).
+
+**Views.** Each gate is handed `this.context` at `resolveOneIn`, which while `resolveOneWith` runs a
+view IS that view (the mockless view, a class-expression-free view): a target only a view knows is
+asked of that view, as the reference asks it, because `JsContext` calls back into the very object.
+The seam memos are kept per view (below).
+
+### For the next gate: routing it with this form
+
+1. Rename the function `fooReference` and export
+   `const foo = routedGate('foo', gate, fooReference)`; the gate is exactly its first refusals (the
+   null result, the language, the kind).
+2. Port it as `fn foo(input: &GateInput, r: &Ref, ctx: &dyn Context) -> GateOutcome`, answering
+   `Keep` where the reference returns its argument, `GateOutcome::to(id)` (or `Retarget` with
+   `confidence` / `resolved_by`) where it returns `{ ...result, targetNodeId: id, … }`.
+3. Append the name to `RESOLVE` and `GATE_FORM` and add its arm to `run_gate`.
+4. If it has an effect (`rememberNode`), push it as an effect and extend `performEffects` and the
+   check's comparison; if it reads more of the result than the three fields, extend `GateInput`,
+   `resolveRunGate`'s arguments and `runKernelGate`.
+
+### The ports
+
+| Reference | Port | Routed |
+|---|---|---|
+| `gateTypeParameter` (with `scalaMemberInScope`, `isMemberOfDefault`, `enclosingDeclarations`, `declaredTypeParameters`, `declaredValueParameters`, `nameIndex`, `collect`, `matchingBracket`, `splitTopLevel`, `isOpener`, `isCloser`) | `resolve/type_parameters.rs` | gate form |
+| `typeParametersInScope(node, context)` | `type_parameters::type_parameters_in_scope` | leaf (its TypeScript caller stays) |
+| `preferPythonImplementation` (with `implementationOf`, `overloadSpellings`, `isOverloadStub`) | `resolve/python_overloads.rs` | gate form |
+| `gateSwiftTypeTarget` (with `writtenName`, `writtenPath`, `fitsPath`, `sharedDirs`, `declarationFor`, `bareScopeDepth`, `parentPath`, `inheritedTypeNames`, `declaredSupertypes`, `blankSwiftCommentsAndStrings`) | `resolve/swift_type_visibility.rs` | gate form |
+| `resolveSwiftTypePathCall` (with `ownerPath`, `extendedPath`, `moduleQualified`, `isReducerEnum`) | the same | reference form |
+| `swiftExtendedConformances`, `isSwiftExtension`, `declaresExtension` | the same | leaves |
+| `SWIFT_TYPE_PATH_CALL` (the name matcher's test of which calls reach the path call) | `swift_type_visibility::is_swift_type_path_call` | leaf, no caller yet; compared through `debugResolveStep('swPathCall')` on every text of up to four tokens of `Self`, capitalized and lower words, dots, digits, `_`, an empty part and odd units |
+| `overrideFilter(context)` (with `compareTypes`, `fitsWithTypeParameters`, `looseType`, `parameterTypes`, `parameterList`, `csharpParameterList`, `blankCsharpTrivia`, `parameterType`, `csharpParameterType`, `normalizeType`, `stripAnnotations`, `splitParameters`, `topLevelIndex`, `parenGroups`, `closingBracket`, `closingQuote`) | `resolve/override_parameters.rs` (`OverrideFilter`) | leaf |
+
+**The three gates' route gates** are each function's refusals that read the reference alone:
+`preferPythonImplementation` a null result or a reference that is not Python; `gateSwiftTypeTarget`
+a null result, a reference that is not Swift, or an import; `gateTypeParameter`
+(`mayGateTypeParameter`) passes a Scala reference always, a C++ name qualified by a name
+(`/^[A-Za-z_]\w*::/`), and a type reference (`references`, `type_of`, `returns`, `instantiates`) of a
+generic language whose name is `/^[A-Z][A-Za-z0-9_]*$/`; every other call the reference answers
+`result`, which is `resolved` itself for every language but Scala. The Rust functions keep their own
+refusals, so the data entry answers `Keep` for a call the route would keep back. Measured in check
+mode (calls / kept back / answered, one thread, before and after this gate; gate violations 0 after):
+pallets/click 9,771 / 4,845 / 4,926, then 9,771 / 9,771 / 0; square/okio 28,395 / 15,546 / 12,849,
+then 28,395 / 27,740 / 655; colinhacks/zod 69,029 / 40,857 / 28,172, then 69,029 / 65,511 / 3,518;
+nlohmann/json 72,547 / 43,925 / 28,622, then 72,547 / 66,352 / 6,195; typelevel/cats 79,454 / 37,923 /
+41,531, then 79,454 / 37,939 / 41,515 (Scala always crosses). With the resolver workers (click, okio,
+zod, pydantic) the same counts as one thread, no difference, no violation.
+
+**The branch counts** (`seam_gates::branch`, the proof's per-branch table) are kept only when a
+thread asks (`resolveSeamBranchCounting(true)`: the route asks when `CODEGRAPH_KERNEL_RESOLVE_STATS`
+names a counts file, the harness and the test file ask): otherwise each answer costs one test of a
+thread-local flag.
+
+**Left as leaves, and why.** `swiftExtendedConformances` and `isSwiftExtension` are called inside
+the context itself (the resolver's `getSupertypes` member) and by the Swift name matcher: a routed
+form with a node in would cross back into the kernel from inside a host callback, for a function
+the memo answers after its first call; the supertype port calls the Rust functions directly.
+`overrideFilter`'s calls come from the override pass with lists it makes per class (the encode-once
+cache never holds them), so a crossing per call would encode the base and the methods afresh where
+the reference answers most calls from its two maps; the pass's port calls `OverrideFilter`
+directly. `typeParametersInScope` and `declaresExtension` keep their TypeScript callers (the override
+filter, the viewer). Each leaf has debug entries (`debugResolveStep`, `debugResolveOverrideFilter*`,
+and `debugResolveLeafOnData` for `swiftExtendedConformances`, `isSwiftExtension` and
+`typeParametersInScope` on a context given as data) that run it on the reference's own inputs.
+
+**What each gate reads of the result**: `gateTypeParameter` reads `resolved.targetNodeId` (in
+`scalaMemberInScope` and `isMemberOfDefault`) and spreads the result once (`{ ...result, targetNodeId }`);
+`gateSwiftTypeTarget` reads `result.targetNodeId` and spreads; `preferPythonImplementation` reads
+`resolved.targetNodeId` and spreads. None reads `byName`, `original`, `metadata`, `alsoTargets`,
+`edgeKind`, `confidence` or `resolvedBy` (their source holds no other property access on the
+result), and none writes to the result or the reference.
+
+**Writes and effects.** None of the four modules writes to the reference object, to the result, or
+to the context (no `rememberNode`, no `noteModuleConfigFile`): their only state is their memos.
+Check mode compares the reference object and the result object before and after both runs.
+
+### The memos, and where they live
+
+| Reference memo | Cleared in the reference | In the kernel |
+|---|---|---|
+| `memos`, `valueMemos` (type-parameters.ts, by node id) | `clearTypeParameterMemos(context)` | `SeamMemos::type_parameters` |
+| `RUNS_INSTEAD` (python-overloads.ts, by target id) | `clearPythonOverloadMemos(context)` | `SeamMemos::python` (and its table of each scope of overloads, below) |
+| `Memo` (swift-type-visibility.ts: `extension`, `declaration`, `conformances`, `clauses`, `inherited`, `owners`) | `clearSwiftTypeVisibility(context)` | `SeamMemos::swift` |
+| `overrideFilter`'s `types` and `scopes` | with the closure (one run of the override pass) | `OverrideFilter`, the value |
+
+`SeamMemos` is kept per session and per view (`Session::seam_memos`, js_context.rs), one per context
+object as the reference keeps one per object, and dropped when the reference's become unreachable:
+each clear function calls `dropKernelSeamMemos(context, mask)` (`resolveDropSeamMemos`: 1 type
+parameters, 2 Python overloads, 4 Swift types, only that module's), and `releaseKernelViews` (the
+resolver's `clearCaches`, where it lets go of its views) drops every view's but the resolver's own
+(`resolveDropSeamMemosExcept`). Never by the epoch, nor the budget. A run that defers or fails drops
+its view's seam memos (a callback that failed may have left answers computed from nothing; they are
+caches). A context that keeps nothing (a context no resolver made) gets empty memos per call
+(`memos_of`). `DataContext` keeps one per object.
+
+The Python port keeps, beside `RUNS_INSTEAD` and under the same memo (so for exactly as long), one
+table per scope of overloads (file, name, kind, qualified name): the scope sorted as the reference
+sorts it (stable, by start line), each member's stub-ness, and from each place the first that is
+no stub. It is made from what the reference reads for any def of that scope (the file's nodes of
+that name, its lines, its imports), which do not change before the memo is dropped.
+
+`OverrideFilter`'s two maps are fields of the value one `overrideFilter(context)` call makes: they
+cannot outlive it, so a file changed between two runs of the pass is read afresh by the next.
+
+### What the pipeline package will replace
+
+The per-reference pipeline (`resolveOne` in Rust) calls `gate_type_parameter`,
+`gate_swift_type_target` and `prefer_python_implementation` directly on its `Resolved`, in the
+reference's order (`gateTargetKind`, then Swift, then type parameters, then Dart's local gate; the
+Python one after `preferGoBuildTwin`), and `GateInput` becomes the pipeline's own result; the three
+`routedGate` wrappers and their crossings go. The supertype port calls `swift_extended_conformances`
+and `is_swift_extension`; the Swift name matcher `resolve_swift_type_path_call` (and
+`is_swift_type_path_call`, `SWIFT_TYPE_PATH_CALL` by hand); the override pass `OverrideFilter`.
+
+### Patterns, Unicode and V8
+
+Every pattern of the four modules is written by hand beside its source (each module's comment lists
+them and argues each reading); none goes through the regex layer, so none waits on a tier or reads
+the V8 profile. None has `u` or `i`; `\s` and `trim()` are JavaScript's fixed set (`jstext::is_space`),
+`\w` and `\b` ASCII; no case mapping and no Unicode property is read. So no answer of these modules
+depends on the running Node's Unicode or V8 version, and none defers for it.
+
+Patterns **built from a project's data**, each matched by hand for any value the reference can build:
+the Scala import test (`scala_imports`: the owner and target names, each `/^[A-Za-z_]\w*$/`, the test
+asked only then), `fitsWithTypeParameters`' pattern (`glob_match`: literal pieces and runs of one or
+more units that are no line terminator, from a base type up to 200 units; past 200, a plain search
+for each type parameter between non-`[\w$]` units), C#'s name pattern (`csharp_name_open`, from the
+method's name, empty included), and the Swift chain `^((?:SEG)+)NAME\b` (`qualifier_chain`, from the
+reference's name). The layer's backup tier is never reached.
+
+**Not exact.** One answer only: `declarationFor` spreads every candidate's depth into `Math.max`,
+which throws past V8's limit of arguments; past 16,384 candidates the port defers (never met).
+
+### Where the reference reads more than the text
+
+The port gives the same answers in time linear in the text (the growth table below measures both):
+`matchingBracket` and `splitTopLevel` read from each `<` of a head to its close, so nested lists before
+a name, or `template <` nested above a C++ head, cost the square of the nesting (`Brackets` matches
+every bracket of a text once); the Scala import test re-reads an open brace's text from each import
+inside it (the next `}` and the qualifying names are indexed once); `looseType` passes over a type once
+per level of nesting (matched pairs taken in one pass); `normalizeType`'s qualifier pattern reads a
+`[\w$]` run from each start inside it (one read per run); `splitParameters`,
+`csharpParameterType` and `stripAnnotations` slice the rest of the list after each item; the
+string-literal pattern of a Swift head reads to the end of the line from each `"` that no quote closes
+(the scan's answer from each place is read backwards once); `isOverloadStub`, for a name with N stubs,
+is asked of every stub below each one (the scope's table answers each once).
+
+### How it was proven
+
+- **Check mode over real projects** (`scripts/resolve-parity.mjs`, one resolution thread, cloned
+  shallow; calls / gated / answered for each function, deferred, differences, gate violations and
+  failures 0 on every project): 60 projects. `gateTypeParameter`, `preferPythonImplementation` and
+  `gateSwiftTypeTarget` are called for every resolved reference (3,278,947 calls each), and answered
+  past their gates 1,441,069, 245,095 and 167,407 times; `resolveSwiftTypePathCall` 2,643 calls, all
+  answered. Projects (language: owner/repo @ commit): Scala: typelevel/cats @ f5b36d25, circe/circe @
+  a0b1292f, com-lihaoyi/fastparse @ 475d042b, scopt/scopt @ 59877724; Java: google/gson @ b222bd63,
+  square/javapoet @ b9017a95, square/retrofit @ 4ae48f58, spring-projects/spring-petclinic @ 1a87d298;
+  Kotlin: square/okio @ f0e3f479, square/moshi @ aa414fc5, coil-kt/coil @ ca468d05, JakeWharton/timber @
+  91ee0460; C#: App-vNext/Polly @ b10be127, AutoMapper/AutoMapper @ 6fb123e2, jbogard/MediatR @
+  1fad4c7a, serilog/serilog @ 85e3cbad; TypeScript: colinhacks/zod @ 9758cb66, jaredpalmer/formik @
+  91475adb, pmndrs/zustand @ e76346b3, sindresorhus/ky @ 1feef4d0; Swift: Alamofire/Alamofire @
+  e2b7fd32, pointfreeco/swift-composable-architecture @ bf66bd83, vapor/vapor @ b486a146,
+  nalexn/clean-architecture-swiftui @ 9eca97b8, SwiftPackageIndex/SwiftPackageIndex-Server @ cdbbf58d,
+  home-assistant/iOS @ fe40fbb9, pointfreeco/isowords @ c727d3a7, pointfreeco/pointfreeco @ 6ca74243,
+  pointfreeco/syncups @ 170bc1ad; Rust: tokio-rs/axum @ d88cac27, serde-rs/serde @ 0233d417,
+  BurntSushi/ripgrep @ 3e85c6c1, dtolnay/anyhow @ d31ea481; Dart: dart-lang/http @ d3063afd,
+  felangel/bloc @ 77b719ce, rrousselGit/riverpod @ a16873f9, jonataslaw/getx @ a294d2fb; Go: samber/lo @
+  9996d8ff, gin-gonic/gin @ eb4d4b52, go-chi/chi @ 7a71d409, spf13/cobra @ adbc8813; C++: google/leveldb
+  @ 29465588, fmtlib/fmt @ f66293d7, nlohmann/json @ 0d64be77, gabime/spdlog @ e6a32f33,
+  protocolbuffers/protobuf @ 4fdea425; VB.NET: IridiumIO/CompactGUI @ a71142fd, kimmknight/remoteapptool
+  @ 9c97cbde, Fleex255/PolicyPlus @ e26bca2f, AAndyProgram/SCrawler @ 161e53f6; ArkTS:
+  AlkaidLab/moonlight-harmony @ a2c600e6, YuanChu-Tec/JMComic-HarmonyOS @ dbd73323, mason173/aira-browser
+  @ d2cfcf0a, miramira8295/Petrelgram @ 876838cd; Python: pydantic/pydantic @ af63680d, python-attrs/attrs
+  @ 024bf014, pallets/click @ 656c391b, pallets/markupsafe @ 4e111271, sqlalchemy/sqlalchemy @ 99a14215,
+  pandas-dev/pandas-stubs @ af46aedf.
+- **Each branch answered** (the kernel's own count of the branch each answer took, the same runs):
+
+  | Branch | Answers |
+  |---|---|
+  | `gateTypeParameter`: kept, no type reference / not a capitalized name / no type parameter of the name | 1,122,841 / 45,603 / 255,130 |
+  | `gateTypeParameter`: a type parameter (null) | 273 |
+  | `gateTypeParameter`: Scala value parameter / out of scope, no type / none in scope / retarget | 2,651 / 785 / 13,371 / 185 |
+  | `gateTypeParameter`: C++ template parameter (null) / member of the default (kept) | 230 / 0 |
+  | `preferPythonImplementation`: memo / not a Python def / one def of the name / no stub | 213,880 / 16,797 / 13,838 / 207 |
+  | `preferPythonImplementation`: stub, implementation below / stub, none below | 373 / 0 |
+  | `gateSwiftTypeTarget`: not a Swift type / bare, in scope / qualified, fits | 72,575 / 50,968 / 835 |
+  | `gateSwiftTypeTarget`: no declaration / another declaration / its own declaration | 25,862 / 17,167 / 0 |
+  | `resolveSwiftTypePathCall`: a member / a nested type / a reducer's case / nothing on the path | 580 / 152 / 24 / 1,887 |
+
+  Four branches answered fewer than fifty times on real code: a C++ name qualified by a template
+  parameter whose default class owns the target (no project reached it with a resolved target), a
+  Python stub with no implementation below (the `.pyi` stubs of pandas-stubs and attrs are not where
+  their callers' references land), a Swift declaration that is the target itself (a target out of
+  scope whose only declaration is itself), and a reducer's case through `Path.State` (24, in the
+  Composable Architecture's own examples). Each is taken by the generated data cases of the test file
+  and by the branch projects (below), both engines agreeing.
+- **With the resolver workers on** (`--pool`: zod, pydantic, the Composable Architecture, okio; every
+  thread's counts added, 3 to 5 threads): 286,045 calls of each gate, the same answers, 0 differences.
+- **The override pass**, call by call (`scripts/resolve-seam-gates-harness.mjs override`: every
+  `overrideFilter(ctx)(base, methods)` of an index answered by the reference and by `OverrideFilter`
+  through the same context, the methods kept compared in order and by identity): 30 Java, Kotlin, C# and
+  Scala projects (the 16 above of those languages, google/guava, apache/commons-lang,
+  apache/commons-collections, Kotlin/kotlinx.coroutines, JamesNK/Newtonsoft.Json, nodatime/nodatime,
+  square/okhttp, JetBrains/Exposed, eclipse/eclipse-collections, spring-projects/spring-framework,
+  apache/kafka, jOOQ/jOOQ, hibernate/hibernate-orm, apache/lucene): 27,028 calls, 22,873 where the
+  filter drops a method, 33 with a method in another language than the base's (a Kotlin class over a
+  Java interface: okhttp, spring-framework, kafka), 0 differences. Scala bases never reach the pass
+  (its languages are those of `IFACE_OVERRIDE_LANGS`).
+- **The readers, function against function** (`scripts/resolve-seam-gates-proof.mjs`; the reference
+  is the compiled module with its inner functions handed out, the port `debugResolveStep`):
+  every text of up to 4 tokens of each reader's vocabulary (5 for Go heads and C++ defaults, 3 for
+  parameter lists and Swift heads), with CRLF where a text holds a line end: 18,049,692 heads through
+  `declaredTypeParameters` under eleven languages and C++, 16,545,551 through
+  `declaredValueParameters`, 2,727,122 `nameIndex`, 1,898,715 Go and 286,617 C++ heads, 133,561 Scala
+  import texts, 756,156 defaults, 1,599,364 types each through `normalizeType` and `looseType`, 799,682
+  `fitsWithTypeParameters`, 399,841 `compareTypes`, 43,930 parameter lists through each of
+  `stripAnnotations`, `splitParameters`, `parenGroups`, `topLevelIndex` (175,720 `parameterType`,
+  263,580 signatures), 467,601 C# texts blanked and 528,301 C# heads read, 134,222 decorator runs, 27,755
+  Swift heads through each Swift reader, 215,266 written names; 200,000 random texts a family with odd
+  units (lone surrogates, U+2028, NUL, CRLF; 18,194,150 inputs in all); and every file of 17 real
+  projects (10,961 files) as written, with CRLF and twice damaged (11,445,422 inputs). The enumeration is
+  46,959,466 inputs in all. 0 differences.
+- **The shared cases** (`scripts/kernel-resolve-cases.mjs`): 18 written cases of
+  `resolveSwiftTypePathCall` (a path of nested types, an extension's member, a module qualifier, a
+  reducer's `State` and `Action`, nothing or two types on the path, with and without `@Reducer`) join
+  `cases.json`, each answered by the reference, the port on data and the route in check mode
+  (`kernel-resolve-parity.test.ts`) and by the Rust unit test. The three gates take a result as well as
+  the reference, which the shared case's shape does not carry: their cases are the seam test file's.
+- **Every gate on generated data** (`scripts/resolve-seam-gates-data.mjs`: contexts written as data
+  over every value each condition turns on, one context for every call of a case so the memos live
+  across calls): 46,771 `gateTypeParameter` calls, 34,506 `preferPythonImplementation`, 30,549 Swift
+  `gateSwiftTypeTarget` calls over the written shapes and 21,000 over 3,500 random small Swift projects,
+  with 868 and 10,500 `resolveSwiftTypePathCall` calls over the same two sets (`swiftRandomCases`:
+  nodes of every kind under nested paths of a few names, framework-style qualified names, files of
+  a few directories whose lines are heads, extensions, cases, attributes and sites; references bare
+  and qualified, at their columns and off them); the leaves on their own data (21,306 calls, every node asked);
+  0 differences. The same data runs through the routed gates in check mode (every fourth case): no
+  difference and no gate violation, which holds each route gate to the calls the reference answers
+  with `resolved` itself.
+- **The reference broken, piece by piece, against the test file.** Each break is a one-line change
+  of the compiled reference in `dist/`, which a scratch copy's `src/resolution/<module>.ts`
+  re-exports; the test file runs alone in it (one process, one worker, under a 180-second limit, its
+  five slowest tests left out: the time test, the captured projects, the override pass's child
+  process, the projects with CRLF and the branch roll-up). 211 breaks over the four modules
+  (type-parameters 69, override-parameters 65, python-overloads 18, swift-type-visibility 59) and a
+  no-op control, which passes. 202 change an answer; the test file notices 200 of them with a failing
+  test, and one loops (a value-parameter list never closed, its `break` made a `continue`: stopped at
+  the limit; the bounds suite's 40-line `def` is the input that never ends). The first round noticed
+  143 and the loop. The file then gained what each missed break showed it lacked: every head read
+  under each name it writes, keywords with no name after them (`class Foo<class, typename>`,
+  `<out T, in U, out>`), overlapping occurrences for `nameIndex`, Go functions beside methods, Scala
+  sites off their column or after `. `, targets of another language, containers ending above the
+  target, members on the owner's first line, a namesake around the site, owners and targets whose
+  names are not words, declared names with digits, C++ `T:m`; for the override filter bases of
+  languages it reads no types of, bases inside generic classes, signatures whose list is not first,
+  C# starts past the file and ends above the start, attributes that name the method, `x@Put`,
+  `@$"…"`, `in` before `this` or `scoped`, `;` and `<=` in a list, a type parameter filled with
+  nothing, angles that close twice, and the reader suites holding the reference to no throw; a
+  reference of another language for the Python gate; for Swift type aliases, a struct whose line
+  opens `extension`, chains and cycles of supertypes, framework-style qualified names, a deeper
+  namesake, raw strings with backslashes, the type-path call's shapes and the random projects; the
+  leaves' own test; the routed gates in check mode on the data. Run again, every one of the 59 is
+  noticed. The nine that change no answer: the target dropped from the in-scope list it is filtered
+  out of anyway (its own scope test is the one that failed); the same list returned as a copy; a C#
+  end above the start, which slices nothing either way; one def in its scope, which has nothing
+  below; a def on the stub's own line, which reads the stub's decorators; an empty parent path, read
+  as none; a string compared with `undefined`; the declaration found being the target itself, which
+  the early return's own scope test rules out; two enums opening on one line, which read the same
+  lines. The one not noticed then, `SWIFT_TYPE_PATH_CALL` without its `(?!Self\.)`, is now compared
+  through its port's debug step (below).
+- **The reference broken by rule (second round).** A review broke the compiled reference 369 ways
+  of its own choosing; the file then missed 40. The second round widened the file with each of them
+  and its neighbours (every member of every list and set in a case of its own, every bound at, below
+  and above, every condition with a case only it decides) and broke all four compiled modules once
+  per piece by rule (a generator over the compiled modules' syntax trees: each `===`/`!==`, `<`/`<=`, `&&`/`||` turned; each
+  conjunct and disjunct dropped; each `!` dropped; each `+ 1`/`- 1` turned or dropped and each
+  integer moved by one; each boolean flipped and each returned boolean negated; each
+  `continue`/`break` swapped; each member of each list and object dropped; each piece and
+  alternative of each pattern dropped, template patterns included; each memo clear removed), both
+  copies broken (the source module's re-export and `dist/`). Of the 2,422 breaks, 2,272 fail a
+  comparison the test file makes, 43 make the reference loop (the file never ends) and 107 change no
+  answer: each of those was searched for a call the two would answer differently, and none was found.
+- **A third set, by rule, from pieces neither earlier set broke.** 180 breaks, 45 a module: 153
+  fail the file, 3 make the reference loop, 15 change no answer, and 9 showed inputs the file
+  lacked, each now a written case: a context that hands out a file's text but not its lines (with
+  LF and with CRLF text), in a Scala value parameter, in Python written stubs and in a Swift leaf
+  (`swiftExtendedConformances`); C# parameter names that begin with an underscore; a modifier
+  followed by a tab or a line feed; a Go receiver written without a space before its type; a Java
+  annotation whose name begins with an underscore; a decorator's dot followed by a tab, a space or
+  a form feed; a decorator written over several lines.
+- **Planted faults**: twenty slips the port could make, one at a time in a scratch copy of the crate,
+  each built into its own binary and run through the whole test file but its time test: a bracket
+  matched across a `;`, `->` closing an angle list, a C++ default lost, the Scala import test
+  matching a longer name, a view's memo answered from its base, a memo kept past a sync, keep
+  answered as a copy, a retarget that sets a field it should keep, an overload count off by one, C#'s
+  `String` and `string` told apart, a Swift extension taken for its type, a nested type reachable
+  bare from outside, `nameIndex`'s word test without `$`, the Go receiver's optional name never
+  tried, `looseType` dropping an unmatched `>`, Swift block comments not nested, a Swift string's
+  escape taking a line end, decorators read 23 lines up, a `<` after `]` opening no type arguments,
+  the qualifier window one unit short. All 20 are refused. The escape taking a line end passed the
+  first round (no head held a backslash before U+2028, U+2029 or a lone CR); the Swift readers' heads
+  now do, and it is refused.
+- **Growth** (`resolve-seam-gates-proof.mjs growth`: each reader on its worst shapes at 100,000,
+  400,000 and 1.6 million units, ms, the fastest of three for the port (inside the kernel) and one run of
+  the reference, a size skipped once the last took past 20 seconds' reach; a one-core sweep beside
+  other jobs, not under the heavy lock: read the ratios, linear is 16):
+
+  | Reader | Shape | Port | Ratio | Reference | Ratio |
+  |---|---|---|---|---|---|
+  | `declaredTypeParameters` | nested `<` before the name | 0.41 / 1.76 / 7.33 | x17.7 | 7,864 at 100,000, the rest skipped | – |
+  | `declaredTypeParameters` | a list of many parameters | 16.5 / 70.5 / 278.4 | x16.9 | 9.1 / 33.3 / 119.6 | x13.2 |
+  | `declaredTypeParameters` | nested brackets after the name | 0.45 / 1.82 / 8.72 | x19.3 | 3.7 / 7.3 / 32.7 | x8.7 |
+  | `declaredTypeParameters` | a head of 40 lines, one long | 1.09 / 4.32 / 18.77 | x17.2 | 2.1 / 12.1 / 33.7 | x16.1 |
+  | `declaredTypeParameters` | C++ templates nested above | 0.50 / 1.88 / 7.70 | x15.3 | 1,790 at 100,000, the rest skipped | – |
+  | `declaredValueParameters` | many value parameters | 8.4 / 34.9 / 140.5 | x16.7 | 4.3 / 17.6 / 113.5 | x26.3 |
+  | `nameIndex` | the name everywhere inside words | 0.19 / 0.70 / 2.72 | x14.7 | 2.0 / 3.4 / 14.1 | x7.0 |
+  | Scala import test | imports inside one open brace | 1.56 / 6.61 / 29.32 | x18.8 | 981 / 13,726, the last skipped | x14.0 for 4 |
+  | Scala import test | a run of dots after an import | 0.85 / 3.42 / 15.48 | x18.2 | 0.28 / 1.33 / 3.82 | x13.7 |
+  | C++ default's type | words then an angle | 0.42 / 1.58 / 8.36 | x19.9 | 6.5 / 24.6 / 131.1 | x20.2 |
+  | `splitParameters` | many parameters | 0.96 / 3.81 / 16.19 | x16.9 | 2.1 / 8.6 / 28.8 | x13.8 |
+  | `stripAnnotations` | many annotations | 0.63 / 3.13 / 10.87 | x17.4 | 17.8 / 56.2 / 204.2 | x11.5 |
+  | `normalizeType` | a run of `$` and words, no dot | 1.17 / 4.68 / 20.51 | x17.6 | 25,928 at 100,000, the rest skipped | – |
+  | `normalizeType` | a long qualified name | 0.91 / 3.62 / 15.71 | x17.3 | 0.9 / 4.6 / 21.7 | x23.7 |
+  | `looseType` | nested angles | 0.21 / 0.86 / 3.41 | x16.2 | 8,377 at 100,000, the rest skipped | – |
+  | `blankCsharpTrivia` | strings and comments | 0.43 / 1.74 / 7.04 | x16.5 | 5.4 / 17.9 / 98.9 | x18.5 |
+  | C# parameter list | a head of attributes | 0.63 / 2.39 / 10.33 | x16.4 | 2.4 / 16.3 / 117.5 | x49.8 |
+  | `parameterType` (Java) | many `[ ]` pairs | 1.12 / 4.56 / 21.59 | x19.2 | 2.1 / 12.2 / 118.8 | x57.2 |
+  | `isOverloadStub` | a decorator line of dots | 0.73 / 2.95 / 12.51 | x17.1 | 0.52 / 1.88 / 22.03 | x42.7 |
+  | `blankSwiftCommentsAndStrings` | quotes never closed | 1.75 / 7.05 / 29.72 | x17.0 | 9.1 / 16.0 / 88.8 | x9.8 |
+  | `declaresExtension` | a head of quotes never closed | 0.16 / 0.65 / 3.38 | x21.0 | 1.4 / 8.0 / 60.5 | x44.8 |
+  | `declaredSupertypes` | a clause of many types | 9.4 / 43.9 / 154.6 | x16.4 | 11.5 / 44.3 / 215.6 | x18.8 |
+  | `declaredSupertypes` | many `>` before no brace | 0.88 / 3.54 / 14.43 | x16.3 | 2.9 / 11.4 / 39.0 | x13.3 |
+  | `GENERIC_ARGS` | pairs never closed | 0.21 / 0.85 / 3.28 | x16.0 | 1.5 / 4.9 / 24.0 | x16.5 |
+  | `extendedPath` | a long path | 2.18 / 8.53 / 36.84 | x16.9 | 2.4 / 9.4 / 40.5 | x16.9 |
+
+  The port is linear on every shape (x14.7 to x21.0 for sixteen times the text). **The reference is
+  not linear** on: nested `<` before a name and nested `template <` above a C++ head (each list
+  re-read per level), an open brace holding imports (the Scala test from each import), a `$` run
+  (`normalizeType`), nested angles (`looseType`, a pass per level), and grows past linear on a C# head
+  of attributes, Java's `[ ]` pairs, a decorator line of dots, a Swift head of unclosed quotes (x42 to
+  x57) and many value parameters (x26). Not fixed here. The test file holds eighteen shapes at
+  250,000, one million and four million units to ten times a step and five seconds: a step or a bound
+  over its limit is measured again with the size before it until it is not, six times more at most,
+  and judged by the least of each (a pause of a loaded machine passes; a reader gone quadratic does
+  not).
+- **Speed** (reported, not a gate; a whole index, `codegraph init`, route on against off, three rounds
+  interleaved, medians, one-core sweeps beside other jobs): typelevel/cats off 6,936 ms, on 7,642;
+  colinhacks/zod off 7,154, on 6,743; the Composable Architecture off 4,492, on 5,110. The rounds spread
+  over two seconds on the shared machine; the crossing per gate call is the interim price, which the
+  per-reference pipeline removes.
+## Pascal's scope rules
+
+`src/resolution/pascal-scope.ts` is how a Pascal or Delphi name finds its routine: names written
+without parentheses (`{call}`, `{read}`, `{ref}`, `{recv}`, `{args}` references, chains typed link by
+link, assignment targets), calls the compiler or the System unit gives meaning to, `inherited` calls,
+bare calls to nested routines, calls through class and record helpers, `with` subjects, overloads by
+argument count, `{$ifdef}` blocks, and the result gate that keeps a call from landing on data or out of
+scope. It is ported whole in `resolve/pascal_scope.rs` (the entry points, classes, ancestors, helpers,
+units, includes and `uses`), `resolve/pascal_with.rs` (the scope lookup of a bare name, dotted names,
+`with` statements, a routine's own declarations, declared types, the result gate),
+`resolve/pascal_text.rs` (every pattern and reader of a text, by hand) and `resolve/pascal_fast.rs` (the
+port's own indexes, below); `resolve/pascal_steps.rs` holds the debug steps.
+
+### What is routed, and each gate
+
+| Function | Form | Gate (the reference's own first refusals) | `notMine` |
+|---|---|---|---|
+| `isPascalParenlessRef(ref)` | `routedOnReference` | Pascal, `references` | `false` |
+| `matchPascalParenlessRef(ref, ctx)` | `routed` | `PARENLESS` holds of the name | `null` |
+| `isPascalSystemCall(ref, ctx)` | `routed` | Pascal, `calls`, the name lowercased is a System name | `false` |
+| `matchPascalSystemCall(ref, ctx)` | `routed` | none (it refuses nothing before its scope lookup) | `null` |
+| `isPascalInheritedCall(ref)` | `routedOnReference` | Pascal, `calls` | `false` |
+| `matchPascalInheritedCall(ref, ctx)` | `routed` | `INHERITED` holds of the name | `null` |
+| `matchPascalNestedCall(ref, ctx)` | `routed` | Pascal, `calls`, a bare name (`/^[A-Za-z_]\w*$/`, `isBareCall`'s first test) | `undefined` |
+| `matchPascalHelperCall(ref, ctx)` | `routed` | Pascal, `calls`, a `.` after the name's first unit | `undefined` |
+| `gatePascalCall(result, ref, ctx)` | `routedGate` | not an `inherited` call (`isPascalInheritedCallReference`, its first statement) | the result itself |
+
+The reference module renames each to `…Reference` and calls the references among themselves
+(`gatePascalCall` asks `isPascalInheritedCallReference`); the routed names are the module's exports the
+resolver imports. The resolver calls them nine times in `index.ts`: the gate in `resolveOneIn`,
+the eight in `resolveOneInner`, both run by `resolveOneWith` while `this.context` is the view
+`resolveOne` chose (the mock-free view or a class-expression-free one): each function is handed that
+view, and the port reads through it.
+
+### What it reads outside itself
+
+- The context, the members the reference asks with the arguments it asks them with:
+  `getNodeById`, `getNodesByQualifiedName`, `getNodesInFile`, `getNodesByKind`, `iterateNodesByKind`,
+  `getNodeNamesOfKinds`, `getAllFiles`, `getNodesByName`, `getNodesByLowerName`, `getFileLines` (else
+  `readFile` split at `/\r?\n/`), and `rememberNode` (an effect, below). Not always in its order or as
+  often: `helperMemberNames` reads the whole class iteration and then one `getNodesInFile` a file (the
+  reference one a helper as it iterates), a kind's iteration is taken whole before it is read, a file's
+  lines are asked once a run, and the port's indexes ask when they are built. Each is a read of the
+  index, so neither changes an answer.
+- The name matcher's `declaredSupertypes`: every class this module hands it is a Pascal node (each comes
+  from `pascalNamed`, a Pascal-filtered qualified-name lookup or a Pascal helper), so only its Pascal
+  branch is reachable: `=\s*class\s*(?:sealed|abstract)?\s*\(([^)]*)\)` on the class's first three lines,
+  each name the last piece of the name split left to right at `::`, `.` and `\` (so `A:::B` gives `:B`), `metaclass` and `object` left out. Ported in
+  `pascal_scope.rs` (`declared_supertypes`), with the name matcher's memo `DECLARED_SUPERS` beside the
+  module's (both dropped in the same `clearCaches` block); a class of another language defers. No host
+  helper.
+- `PASCAL_SYSTEM_NAMES`: the extractor's own table in the kernel (`pascal.rs`, `SYSTEM_NAMES`, 154
+  names); the test file holds it equal to the TypeScript set, in the set's order.
+
+### `rememberNode`
+
+The resolver puts the node it is handed into its node cache when the cache holds none of that id, so a
+later `getNodeById` of the id answers that very object. The port returns each call as an effect
+(`Member::RememberNode`, the node as `{"$node":[handle,index],"id":…}`) in the reference's order; the
+route performs it when the kernel answers (`performEffects`: the very object the route encoded, else the
+context's row of the id), and check mode wraps the context's `rememberNode` around the reference's run
+(recording each id and calling it) and around the kernel's (recording, not calling) and compares the ids
+in order with the kernel's effects (`rememberedDifference`, the one helper every form of the route
+uses). A run that defers makes no effect. Within one call the reference reads `getNodeById` of a node
+it has just remembered (`pascalOverloadFor` after a helper's member or a `with` subject's): the port
+reads it before the effect is made, which answers the same node; a context that answers null for an id
+the run remembered defers the call (counted under its own reason in the stats line's `defers`). The
+test file holds both: the node read back within the call, and a context whose `getNodeById` answers
+only what was remembered.
+
+### The memos
+
+| Reference memo (`MEMOS`, per context object) | What it holds | Notes |
+|---|---|---|
+| `named` | the Pascal nodes of a lowercased name | |
+| `inScope` | a bare name's first declaration from a class and file | |
+| `nestedInScope` | the nested routine a name reaches from a routine | keyed without the reference's line: the first reference decides (a quirk, kept) |
+| `classOfRoutine`, `classByQn`, `classByName` | classes | |
+| `ancestors`, `inheritedChains`, `hierarchy`, `wholeHierarchies` | hierarchies | |
+| `usedFiles`, `ownFiles`, `unitFileSets`, `unitFiles`, `includes`, `includers`, `usesIncludes`, `interfaceNames`, `projectFiles`, `unitsByName` | units and include files | |
+| `memberTypes`, `procedural`, `keywords`, `defaultProperties` | declared types | `defaultProperties` set to null while it is read |
+| `headerClasses`, `outlines`, `conditionDepths`, `withOutlines`, `nestedSpans` | per file | |
+| `subjectTypes` | a `with` subject's type | keyed by file, statement and subject, without the reference's line or routine: the first reference decides (a quirk, kept); null while it is typed (a cycle answers null) |
+| `routineNames`, `routineNodes`, `routineQns`, `genericTypes`, `helpers`, `helperNames`, `helperMembers` | the rest | |
+| name matcher's `DECLARED_SUPERS` | a class's declared supertypes | dropped by `clearNameMatcherMemos`, the same block |
+
+In the kernel they are `PascalMemos`, kept per session and view (`Session::pascal_memos`, one per
+context object as the reference keeps one per object): the resolver's own context's go when
+`clearPascalScopeMemos` runs (`dropKernelPascalMemos` → `resolveDropPascalMemos`), every view's when the
+resolver drops its views (`releaseKernelViews` → `resolveDropPascalMemosExcept`, the same moment the
+reference's view objects become unreachable), never with the epoch (which also moves at `warmCaches`
+and `adoptProjectScans`, where the reference keeps its memos) and never in the byte budget. A context
+that keeps nothing (no resolver made it) defers: the reference would keep its memos for that object's
+life. A run that defers takes out what it put in (a journal of the run's inserts), so the reference,
+which answers that call, is the only one to fill its keys.
+
+Two memos of the reference are history, a value the first reference to ask a key decides:
+`subjectTypes` (keyed by file, `with` statement and subject, not by the asking line, routine or class,
+and a cycle guard's null while the subjects around it are typed) and `nestedInScope` (keyed by caller,
+header and name, not by the line, whose `declaredForward` and "declared below" tests read it, nor, from
+a routine node, by the file). The port keeps both exactly, and its `OuterMember` (the first member of
+the subjects from one on) is built on `subjectTypes`, so history too. While every call of a view is the
+kernel's, or in check mode both engines', the histories are the same. A deferral parts them: the
+kernel's journal takes its entries out while the reference keeps its own (check mode), or the kernel's
+answers never reached the reference's memo (route on). So the first Pascal call of a view the kernel
+does not answer (a deferral, a failure, a result the kernel cannot hold, or in check mode a reference
+that threw before the kernel ran) hands the view over (`handOverPascal` in kernel-route.ts, `resolvePascalHandOver`):
+with the route on the kernel answers the view's entries of the two memos (after its rollback) and the
+reference's memos of that context object adopt each key they do not hold (a node by its id through the
+context; every instance of the module adopts, since a test that compiles the module again to reach its
+internals makes a second one over the same route) before the reference answers the call; in either mode the view is marked, and every later
+Pascal call of it defers under its own reason ("the view's Pascal history went to the reference"), so
+the reference, which now holds the whole history, answers them all, and check mode compares no later
+call against a kernel history that lost a run. The history is exported once a view; each later call of a handed-over view defers and asks again, and gets none. The mark goes with the view's memos
+(`clearPascalScopeMemos`, `releaseKernelViews`). The tests ("the history memos after a deferral") run
+the same references in both orders, a kernel answer then a deferral, a deferral then a call of the same
+key, and the gate after a deferral, each with the route on and in check mode, deferring two ways (a
+name outside ASCII, a node on line 0).
+
+Every other memo, of both engines, is a function of its key: each is keyed by everything its value
+reads (a file, a node id, a class id with a name and a calling file, a unit and a name), reads the
+index and other memos of the same kind only, and has no cycle guard a different first caller could trip
+(`defaultProperties` sets null first, but nothing below it reaches it again: it asks `valueTypeOf`
+unindexed, which names a class and never a default property). The list, reference then port:
+`named`, `inScope` (class, file, name: `memberOfSelf`, the file's own and used units), `classOfRoutine`,
+`classByQn` (file, qualified name), `ancestors`, `inheritedChains`, `usedFiles`, `classByName` (file,
+name: the alias walk reads no memo), `unitFiles`, `hierarchy`, `memberTypes`, `keywords`, `procedural`
+(the depth starts at 0 from the memo), `headerClasses`, `outlines`, `conditionDepths`, `unitFileSets`,
+`includes`, `includers`, `ownFiles`, `routineNodes`, `routineQns`, `withOutlines`, `nestedSpans`,
+`wholeHierarchies`, `helperMembers`, `defaultProperties`, `usesIncludes`, `interfaceNames`,
+`routineNames`, `helpers`, `helperNames`, `unitsByName`, `projectFiles`, `genericTypes`; the port's
+`DeclaredSupers` and its indexes (`RoutineUpto`, `LineWords`, `SpansIndex`, `Declaring`,
+`OverloadSets`, `GateOverloads`, `UsedIndex`, `HelperVisible`, `UnitDecl`, `AnyNested`, `UsedDecl`,
+`NearestHelper`, `HelpersSeen`, `ForwardIndex`, `KeptIndex`), each built from a file, a project list or
+a key's own lookups.
+
+The port's own indexes (`pascal_fast.rs`) live in the same memos and are pure functions of what they
+were built from, never observable: a file's routine headers with the last routine header at or before
+each (`routineHeaderAt` reads the list from its start for each reference); a file's words by line, and
+per name the lines on which a routine's own declaration of it holds (`localTypeText`,
+`declaredAsLocal`, `declaredInRoutine` read every line from the routine's header to the reference for
+each reference), with the nested routines' spans as a merge-sort tree of their ends; overload sets with
+their ranges and, per argument count, the first routines each choice takes (`gatePascalCall`,
+`pascalOverloadFor`, `overloadByArity` filter the whole set and read each one's parameters for each
+call); the used units' places by file (a name is looked up only in the used units that declare
+something of it, in the same order); `unitDeclaration` per unit file, name and calling file, and
+whether any routine of a name is nested (the reference filters the name's nodes for each call);
+`helperVisible` per helper and file; and, per `with` subject and name, the first member the subjects
+from it on hold (the subjects after one are the same whatever reference reaches it: a statement's
+parent ends where it ends or later), not kept when a subject on the way is being typed. The line
+readers were held to the reference's own loops: `pascalFastSlow` answers every line of every file with
+the index and with the loop (the `FORCE_SLOW` switch), for each name the file writes.
+
+The reference types the subjects around a `with` subject by recursion, one level a subject; the port
+follows it while fewer than 400 are being typed within one another and defers past that (real code
+nests a few; the 10,000-deep shape of the growth test defers, see "Open").
+
+### Writes
+
+- The reference object: no function writes to it. The record's write list stays empty; check mode
+  compares the object after each side all the same.
+- The result: `gatePascalCall` answers the result it was handed, null, or a spread of it with
+  `targetNodeId` (and `confidence`, `resolvedBy`) replaced; the other fields are the result's own.
+- The context: `rememberNode` (above), ten call sites.
+- The memos: above.
+
+### Patterns and readers
+
+Every pattern and every reader of a text is by hand (`pascal_text.rs`, `pascal_with.rs`), none through
+the regex layer: several hold a lookbehind or a lookahead (no tier-1 form), two run under `m` on texts
+that may hold `\r` (the backup tier, which has no step budget), and many read more than their text in
+V8. Each function's comment says why its reading is the specification's (a greedy run followed by a
+unit it cannot hold; the real choices tried in the engine's order; the leftmost start). The patterns
+built from a name (`\b${name}\b`, `declaredAsLocal`'s, `declaredInRoutine`'s, `localTypeText`'s two,
+`declaredTypeText`'s two, `valueTypeOf`'s array property) are matched by hand with the name as a
+literal (`Lit`); a name outside ASCII would be compared through V8's canonicalization under `i`, which the
+port does not read, so such a call defers. Nothing here reads the V8 version; `toLowerCase` of a name
+outside ASCII reads the running Node's case tables (`jsstring`) and defers without them.
+
+The readers, 67 of them, each a debug step (`pascal:<reader>`) the readers proof
+(`scripts/resolve-pascal-readers-proof.mjs`) holds against the reference's own expression, function
+against function: the eight comment strippers, the paren-less and `inherited` names, parameter groups,
+ranges, types and names, `needsArguments`, `conditionDepthAfter`, the header list and its forward
+and type readers, the type-text readers (array and generic elements, casts, helpers, class parents,
+supertypes, default and array properties, routine types, aliases, routine keywords), includes and
+`uses` clauses, directives, trivia, `with` statements, subjects and links, a routine's own
+declarations, declared types, `wordMatches`, `pascalCallArgumentCount`, and the small ones (`isIdent`,
+`isDotted`, `doubledQuote`, …). Each held to the reference over the thirteen projects' 6,650 Pascal and include files: every file as written, with CRLF and with LF, and three damaged copies of each (cut short, a unit removed, a token inserted); every text of up to a few tokens of each reader's vocabulary with every gap between them (nothing, a blank, a line feed, CRLF); and 20,000 random texts, odd units among them (lone surrogates, NUL, U+2028 and U+2029, a BOM, a no-break space, `İ`), 370,709,918 cases in all with no difference (from 121,592 cases for `includesIn` to 19,884,748 for `wordMatches`; `scripts/resolve-pascal-readers-proof.mjs` prints each reader's count).
+
+### Quirks kept
+
+The modules' comments list them; in short: `subjectTypes` and `nestedInScope` answer the first
+reference's answer for every later one with the same key (neither key holds the reference's line);
+`//.*$` without `m` strips nothing where a lone `\r`, U+2028 or U+2029 follows on the line, and
+`'(?:[^']|'')*'` with no closing quote ends after the first quote of the last `''` of its run;
+`pascalCallArgumentCount` reads a string to the end of what it has read so far (lines appended
+included) and resumes past the next line's line feed, counts a place past the text as an argument
+(`/\s/.test(undefined)` is false), takes no `(` at the end of what it has read as a comment opener
+when `*` starts the next line, and searches up to 40 more lines; `withSubjectsAt` reads 2,000 units
+after `with`; a header line is one whose first unit, with `| 0x20`, is one of `cdefiop`;
+`routineHeaderAt` of a NaN line is the file's last routine header; `declaredTypeText` and
+`aliasedTypeText` throw for a node on line 0 (the port defers); `helper\s*for` holds of
+`helperfor` and `array\s*of` of `arrayof`; a cast subject is read from its end (the trailing
+`[\w.]` run, then `as` between blank runs); `typeOfText` follows aliases three deep and
+`classThroughAliases` 1,000 keys; a unit whose `unit` header the parse lost is named by its file name
+less its last four units; `includerOf` ranks a file by `lastIndexOf('/', n - 1) * 1000 + n` (at
+`n = 0` the search reads index 0 alone); `needsArguments` ends the list at the first `)` that brings
+the depth to 0 and splits at every `;`; `declaredForward`'s indent counts every `\s` unit;
+`groupNames` reads `constref` only where `const` is not followed by a word boundary;
+`scanInterface` takes an `{$else}` with no open `{$if}` to the include branch, and a word after
+`procedure` or `function` in the interface as a name even when it is `implementation`;
+`/^t\w*(?:event|proc|method|callback)$/` is read on the lowercased name; owners compare
+lowercased.
+
+### How it was proven
+
+Check mode (`scripts/resolve-parity.mjs`, `CODEGRAPH_KERNEL_RESOLVE=check`) over thirteen Pascal
+projects, Delphi and Free Pascal (counts of their Pascal and include files): forms applications
+(HeidiSQL, 44 forms; DelphiMVCFramework, 156), Lazarus projects (BGRABitmap, 142 project files;
+CudaText, 26 Lazarus forms), `{$ifdef}`- and include-heavy code (mORMot 2, 8,787 conditions and 664
+includes; Indy, 8,131 and 724), `with`-heavy code (mORMot 2, 8,354), helpers (Pascal Script, DWScript,
+skia4delphi, BGRABitmap), generics (DWScript), files that are not UTF-8 (HeidiSQL 85, SynEdit 67, Indy
+56, DWScript 22), CRLF and LF files mixed in one project (DWScript 1,832 and 665, mORMot 2 237 and
+370), and JsonDataObjects, DUnitX, Virtual-TreeView. Every call of the eight compared, none deferred, no difference and no gate
+violation; four of them (HeidiSQL, mORMot 2, DWScript, Indy) again with three resolver workers, the
+same. Answers per function, all projects:
+
+| Function | Answered | Results | Nulls / trues |
+|---|---|---|---|
+| `isPascalParenlessRef` | 298,580 | | 294,466 true |
+| `matchPascalParenlessRef` | 294,466 | 64,100 | 230,366 |
+| `isPascalSystemCall` | 131,951 | | 131,905 true |
+| `matchPascalSystemCall` | 131,905 | 978 | 130,927 |
+| `isPascalInheritedCall` | 546,142 | | 9,388 true |
+| `matchPascalInheritedCall` | 9,388 | 5,086 | 4,302 |
+| `matchPascalNestedCall` | 257,932 | 19,549 | |
+| `matchPascalHelperCall` | 146,915 | 3,769 | |
+
+The port counts each answer by the branch that gave it (`stats.branches`, the parity script's table):
+every branch of the eight above fifty on the projects but two, `with: a cast subject` (5) and
+`with: an indexed element` (12), which the test file's projects reach, as they reach every branch
+(its branch test fails on one no project there answers through).
+
+`gatePascalCall` until it is routed: `scripts/resolve-pascal-gate-replay.mjs` records every input
+the resolver hands it while each project is indexed with the route off and answers each with the
+reference and the port's debug step: 306,770 calls on the thirteen projects, 262,746 kept, 34,399
+moved to another node, 9,625 null, 34,649 nodes remembered, no difference and no deferral. Its
+branches: what the scope declares first 17,071, a nested routine 10,993, a bare call out of every
+scope 8,281, a call to data 6,422, an inherited call 5,086, an overload among units 2,250, a helper
+in scope 1,264, a helper out of scope 278, a parameter or local of the caller 2 (and the test file's
+projects).
+
+The port's own line indexes against the loops they replace (`--fastslow`, `pascalFastSlow`): `routineHeaderAt`, `localTypeText`, `declaredAsLocal` and `declaredInRoutine` at every line of 304 files of the thirteen projects (up to 25 a project, each under 60 KB, as written and with CRLF), for 24 names each file writes: 9,414,078 questions, no difference.
+
+The test file (`__tests__/kernel-resolve-pascal-scope.test.ts`) runs alone: 179 tests, all passing in three runs in a row. Check mode
+and the gate replayed over the projects the reference's own suites index (94, captured in
+`fixtures/kernel-resolve/pascal-scope-projects.json`) and six written ones, as written and with CRLF
+(the two slowest tests, about 4 s each loaded, 120 s allowed); every routed function and the gate on
+every reference of the written projects and its odd copies (no routine node, the name lowercased and
+uppercased, line 0, past the end, fractional and NaN lines and columns), on contexts as the resolver
+gives them, with CRLF, without `getFileLines`, and from no routine node, a class of another language
+of each Pascal class's name first; every reader against the reference's; the memos across a sync
+on one resolver; `rememberNode` within one call and a context that answers null; route on, off and
+check giving the same graph; the System names; every branch answered; and growth, three sizes of
+every reader shape and of eight project shapes (four for a unit using n units) through `time:pascalRunAll`, a step judged by the
+least of three runs when it is over ×10. Its written projects reach every branch the projects
+leave under fifty.
+
+Breaks of the compiled reference (`dist/resolution/pascal-scope.js`), one at a time, the test file
+alone against each: 240 drawn from every mutation of an operator, a comparison, a logical operator,
+an `!`, a number, a regular expression, a string, an array element, an `if`, a ternary, a `break`,
+`continue` or `return`, and a statement that remembers or memoizes, at least one in each of the
+module's 136 functions. 216 of the 240 are seen (one by the test file never finishing). Each of the
+others changes no answer: a memo not kept or not read (`usedUnitFiles`, `ownUnitFiles`,
+`includesOf`, `ancestorsOf`, `headerRoutineAt`'s `?? []` after `headerClassAt` always sets it,
+`routineKeyword`'s `?? null`, whose callers compare with strings); the compiled `(0, f)(x)` with
+another number (`clearPascalScopeMemos`, `hierarchyInProject`); bounds no input reaches
+(`pascalCallArgumentCount`'s last line, where the text past it holds no `)`, `}`, `*)`, `>` or `'`;
+`find`'s match at 0, as every search starts past a unit read; `blanks` at the text's end, where
+`/\s/.test(undefined)` is false; a nested routine's owner of length 0; a closing bracket at 0;
+`withStatementsAt`'s halving, where `lo` stays 0 until the statement is found and the search reads
+down to the same one; `memberInHierarchy` with no candidate); every node the extractor hands has an
+end line, and every routine with a result a `returnType` (`typeOfMember`'s two patterns, the
+fallback, never match a signature that ends at `)`); `escapeRegExp`'s `^` (the texts it escapes are
+names); a dotted call's dot first (`matchPascalHelperCall`: the receiver's links are null either
+way); `subjectLinks` restarting at a generic's unclosed `<` (the head name again, no `.`: null);
+`routineNames` never kept (past the early return only routines answer, and a routine of the name
+would be in the set); and two the parser never builds an input for (`declaredForward`'s joining
+blank before a continuation line that starts with `forward;`, and `declaredTypeText` read past a
+file that ends a declaration with a comma: neither text declares a node there).
+
+A review then broke the compiled reference 549 more ways of its own choosing, none taken from the 240. The test file as it first stood saw 338 of them; it was widened with a written case for each shape it had missed, and now fails on 548. The one left changes no answer: it makes the includer's nearness count the characters two paths share instead of the folders, and a longer shared start holds every slash of a shorter one, so the two counts order paths alike; only a path that starts with a slash and shares nothing could differ, and the index holds relative paths.
+
+Planted faults of the port (each alone, the crate built apart, `CODEGRAPH_KERNEL_PATH`), the test
+file run against each:
+
+| Fault | Tests failed |
+|---|---|
+| the unit's own declaration before the class's ancestors | 6 |
+| used units read first to last | 5 |
+| owners compared with their case | 12 |
+| a helper out of scope taken | 4 |
+| a chain typed by the link's name, not its declared type | 6 |
+| a unit's routine taken before its data of the name | 5 |
+| an argument count one short | 10 |
+| a default parameter counted as needed | 7 |
+| `inherited` reaching the class's own method | 8 |
+| a nested routine visible from outside its routine | 5 |
+| `{$ifdef}` never closing | 6 |
+| a `with` statement's first subject missed | 7 |
+| `rememberNode` skipped | 13 |
+| every view's memos the base context's | 2 |
+| the memos kept past `clearPascalScopeMemos` | 1 |
+| the reference's null answered as undefined | 5 |
+| a null `getNodeById` of a remembered node answered | 1 |
+| `//.*$` stripped to the next line terminator (the reference strips nothing when one follows) | 1 |
+| the subject memo keyed by the reference's line | 5 |
+| the nested-routine memo keyed by the reference's line | 6 |
+| a header's name read past `(`, `:` or `;` | 10 |
+| the last overload of the exact count taken, not the first | 3 |
+| a bare call compared with its case | 12 |
+| the reference's own loops where the port keeps an index (`FORCE_SLOW`) | 1 (growth) |
+| the outer subjects' member kept by name alone | 5 |
+| a unit's declaration kept without the calling file | 5 |
+| a doubled quote read as a string's end and a new start | 0 |
+
+The last changes nothing: `pascalCallArgumentCount` reads `''` inside a string as an end and a new
+start, which reaches the same place, and a string's units are never counted.
+
+Growth (`scripts/resolve-pascal-growth.mjs`): generated projects of three sizes per shape, indexed
+once with the route off while every reference this module is handed and every input of the gate is
+recorded; then each routed function on every reference and the gate on every input, through the
+reference and through the route (the kernel, one crossing a call), on a fresh resolver, the least of
+three interleaved runs. Milliseconds, all functions together, at the three sizes (references ×4 a step):
+
+| Shape | Sizes | Reference | Port |
+|---|---|---|---|
+| a unit of n routines | 1k / 4k / 16k | 25 / 97 / 416 | 79 / 323 / 1,440 |
+| one routine of n lines | 6,250 / 25k / 100k | 9 / 38 / 145 | 107 / 366 / 1,563 |
+| n routines nested in one | 625 / 2,500 / 10k | 9 / 38 / 156 | 26 / 95 / 395 |
+| `with` n deep | 625 / 2,500 / 10k | 1 / 3 / 9 | 9 / 40 / 129 |
+| a hierarchy past `MAX_HIERARCHY_DEPTH` (12 levels), n calls | 1k / 4k / 16k | 142 / 1,826 / 29,847 | 54 / 188 / 815 |
+| n overloads of one name | 625 / 2,500 / 10k | 11 / 165 / 2,830 | 10 / 36 / 174 |
+| a unit using n units | 125 / 500 / 2,000 | 11 / 76 / 771 | 16 / 66 / 348 |
+| calls on one line of n bytes | 64 KB / 256 KB / 1 MB | 17 / 58 / 241 | 188 / 661 / 2,761 |
+
+The port grows with the references in every shape (×13 to ×22 for ×16 references, function by
+function; `matchPascalSystemCall` on a unit using n units takes 8.0 ms at 500 units and 36.0 ms at 2,000, ×4.5 for ×4). The reference does not in three: the gate on the hierarchy (×224: a call whose target is not
+the name's first declaration in scope reads every line from its routine's header down to it, for
+`declaredAsLocal`), `matchPascalSystemCall` and `matchPascalNestedCall` on the
+overloads (×221, ×302: each call filters every node of the name, in `unitDeclaration` and in
+`nestedRoutineInScope`'s first test) and the used units (×128: the used
+units looked through one by one, last first). The port's indexes above are what keep those linear.
+Per call the port costs more than the reference where the reference's answer is cheap (one crossing
+a call, a few microseconds).
+
+Speed: the two largest projects indexed whole (`codegraph init`), the route on against off, three
+runs interleaved, under the machine's heavy lock (a timed step; this work's own test runs ran during its first
+two minutes): mORMot 2 off 14,029 / 14,095 / 12,180 ms, on 17,003 / 14,705 / 13,716 ms, medians
+14,029 and 14,705 (+4.8%); DelphiMVCFramework off 11,174 / 11,358 / 10,975 ms, on 13,700 / 11,908 /
+12,289 ms, medians 11,174 and 12,289 (+10.0%). The route costs a crossing a call, and most of these
+calls are cheap in the reference (a gate refusing, a name no routine has); where the reference reads
+more than its text (growth, above) the port is faster.
+
+### Open
+
+- `with` subjects typed within one another past 400 defer (the reference recurses one level a
+  subject; real code nests a few).
+- The reference's own non-linear shapes (growth, above) stay the reference's.
+- `includerOf` (both engines, reported, not changed): for each include file asked about, every Pascal unit of the project is read and sorted by the path it shares with that file, so the cost is the count of units for each include file, quadratic when both grow. `includesOf` is memoized per file and reads that file's lines and the project's files of each included name, so it is not on this list.
+
+### `gatePascalCall` in the gate form
+
+`gatePascalCall` is routed by `routedGate` (above, "The gate form, and the seam gates"):
+`gatePascalCallReference` is the reference, and the route's gate is its first statement, the one
+refusal that reads the reference alone (an `inherited` call keeps the result it was handed: Keep with
+no crossing). Of the result it reads the target alone (its target's node, `pascalOverloadFor`'s
+overloads) and writes a spread of it with `targetNodeId`, and with `confidence` and `resolvedBy` where
+the scope's declaration sets them; the port (`pascal_steps::gate_outcome`, on
+`pascal_with::gate_pascal_call`) answers Keep where the reference returns the result itself, Null, or a
+Retarget carrying the spread's three fields (the result's own where it keeps them, so the spread the
+route makes is the reference's, key for key). Its `rememberNode` calls ride as effects, performed by
+the same `performEffects`, and `checkedGate` records and compares them in order with the helpers
+`checked` uses (`recordingRemembered`, `rememberedDifference`). Its memos are the Pascal scope's, per
+session and view. The debug step (`debugResolvePascalGate`, `runKernelPascalGate`) stays: the test
+file and `scripts/resolve-pascal-gate-replay.mjs` hold it to the reference on the resolver's own
+inputs, the replay now through the route in check mode.
+## The rest of the import resolver
+
+Four functions of `import-resolver.ts` were in the kernel before this package (`resolveImportPath`,
+`extractImportMappings`, `extractReExports`, `resolveViaImport`). The rest the resolver calls
+(index.ts) is ported here, in `resolve/import_rest.rs` and `resolve/import_rest_python.rs`:
+
+| Reference | Port | Form | Gate (first refusals that read the reference alone) |
+|---|---|---|---|
+| `resolveJvmImport` | `resolve_jvm_import` | `routed`, `null` | an `imports` reference of Java or Kotlin whose name has a `.` past its start and does not end `.*` |
+| `resolvePhpImportedStaticCall` (`phpOwnMethods`) | `resolve_php_imported_static_call` | `routed`, `undefined` | PHP, `calls`, the name `/^(\w+)\.(\w+)$/` |
+| `resolvePhpQualifiedClassRef` (`PHP_CLASS_NAME_REFS`) | `resolve_php_qualified_class_ref` | `routed`, `undefined` | PHP; a call written `Ns\Class.m` (not `(new …`), or a class-name kind whose name holds a `\` |
+| `resolveTsQualifiedTypeRef` (`typeQualifier`, `importedTypeMember`, `ownTypeMember`, `globalTypeMember`, `namespaceDeclaringFile`, `TS_JS_FILE`) | `resolve_ts_qualified_type_ref` | `routed`, `undefined` | `references`, a language of ES modules, a file `TS_JS_FILE` names |
+| `reachesAmbientModule(ref, specifier, declaringFile, context)` | `reaches_ambient_module` | `routedJson`, with the reference | none: its first step (`declaringFileAnswers`) reads a package.json through the context |
+| `isBoundToOutOfRepoImport(ref, context, target?)` | `is_bound_to_out_of_repo_import` | `routedJson`, with the reference | no `::` and no `.` in the name, and Rust, Python or a language of ES modules |
+| `importBindingTail(ref, context, readContext)` (`pythonImportBindingTail`, `localTypeBinding`, `isProjectPythonModule`, `projectFolderSuffixes`, `namesOwnConfigModule`, `MEMBER_RECEIVER`) | `import_binding_tail` | `routedJson`, with the reference and a second context | Python with an identifier; a language of ES modules with an identifier, or (but for an import) a direct member of one |
+| `moduleDefaultExport(filePath, language, context)` | `module_default_export` | `routedJson`, no reference | none: the export walk asks the context first |
+| `pythonRootFingerprint(context)` | `python_root_fingerprint` | `routedJson`, no reference | none |
+| `pythonReopenScope(context, changedFiles)` | `python_reopen_scope` | `routedJson`, no reference | none |
+| `pythonScriptModuleScope(context, editedFiles)` | `python_script_module_scope` | `routedJson`, no reference | none |
+| `pythonPackageImporters(context, initFiles)` | `python_package_importers` | `routedJson`, no reference | none |
+| `isLuaRequireRef`, `isJsFamilyFile`, `isModuleBindingName` (`IDENTIFIER`), `pythonModulePath`, `LAST_NAME_KINDS` | leaves (`is_lua_require_ref`, `via_import_exports::is_js_family_file`, `is_module_binding_name`, `python_module_path`) | not routed: a crossing would cost more than the function | — |
+
+What they reach outside the module, ported with them: ambient-modules.ts' `declaringFileAnswers`,
+`isInModuleBlock` (with its `otherBlocks` memo) and `ambientModuleDeclares`; db/reference-tail.ts'
+`moduleTail`, `moduleReferenceKeys`, `importPathKeys`, `pathStem`, `fileNameStem`; the name
+matcher's `isPythonNameFromOutside`, `isInPythonModulePath` and `arrayElementType` (small; their
+closures reach nothing else of the name matcher). Not in this package: the compile-database
+readers (`loadCppIncludeDirsFromCompileDB`, `readCompileDbIncludeDirs`, `shlexSplit`,
+`loadCppIncludeDirsHeuristic`, `CPP_COMPILE_DB_FILES`: they read the disk) and module-importers.ts
+(it reads the database).
+
+**Already in the kernel, called here**: `resolve_import_path_in` (one `Run` a call), `is_external_import`,
+`find_exported_symbol` and `find_imported_export`, the namespace blocks and type members of
+`via_import.rs` (`has_namespace`, `declarations_in`, `type_member_in`, `container_member`,
+`innermost_block`, `types_first`, made `pub(crate)`), `pick_jvm_declaration` and `is_facade`, the
+ambient-module readers (`scanned`, `reaches_program` made `pub(crate)`), `is_test_file`,
+`import_lookup::imports_bound_to`, `python_modules::build_python_module_index` and
+`python_module_index` (made `pub(crate)`; the index now also keeps its files in the `Set`'s order,
+`file_order`, which `pythonReopenScope` walks), `jspath::posix`, `jsstring`.
+
+### The JSON form of the route
+
+The base's forms take a reference (`routed`) or three strings (`routedStrings`). The rest needs
+a reference with one or two strings, a reference with an optional node, a reference with a second
+context, strings in and a node out, and a context and a list of files in and a structure out. One
+form covers them all, `routedJson(name, spec, reference)` (kernel-route.ts, its own block):
+
+```ts
+const reachesAmbientModuleRoute = routedJson<[string, string], boolean>('reachesAmbientModule',
+  { withRef: true, gate, notMine: false, args: (s, d) => [s, d], answer: JSON.stringify, decode: (v) => v },
+  (ref, context, s, d) => reachesAmbientModuleReference(ref!, s, d, context));
+// called as reachesAmbientModuleRoute(ref, context, second /* or undefined */, ...args)
+```
+
+- **What crosses**: the reference, handed over as `routed` hands one (`resolveBegin`; `withRef:
+  false` runs on a probe reference, serial 0); the arguments past the reference and the context as a
+  JSON list (`spec.args`: a node as what the port reads of it, `{filePath}` for
+  `isBoundToOutOfRepoImport`'s target); the answer as JSON (`resolveRunJson`, lib.rs: a tag, 0 a
+  value, 1 `undefined`, 5 a deferral, then the text and the effects as `encode_strings` writes
+  them). A `Map` crosses as `{"$map": [[key, value], …]}` and is read back into a `Map`; a node as
+  `{"$node":[handle,index],"id":…}`, read back as the very object the route encoded while its
+  array lives, else the context's row for the id (`nodeOfAnswer`).
+- **The second context** is not JSON: the route keeps it in the run's frame (`Frame.second`) and
+  hands it to the host helpers (a fourth argument of `HostHelper`). `importBindingTail` asks its
+  `readContext` only through `jsReceiverTypeFile`, a host helper, which reads the second context;
+  every other lookup is the first context's, as in the reference.
+- **Off, gate, on**: as `routed`. A call whose reference does not match `withRef` (one given to a form
+  without, none to a form with) defers. The arguments cross only when JSON carries them exactly (`fitArgs`):
+  `null`, booleans, finite numbers but `-0`, well-formed strings, arrays with no hole and no other property,
+  and plain objects (prototype `Object.prototype` or `null`, no symbol key, no cycle) of those. Anything else
+  (`undefined`, NaN, an infinity, `-0`, a `Map`, a `Set`, a `BigInt`, a function, a class instance, a cycle)
+  defers ("an argument the kernel cannot hold exactly"), and nothing throws out of the route.
+- **`notMine`** is returned as it is, one value for every call the gate keeps back. An object there is one
+  shared object, which a caller could change for every later call; none is returned today (every gate of an
+  object `notMine` here is `() => true`), and a gate that can refuse needs a primitive or a frozen object.
+- **Check**: both engines; the reference's `noteModuleConfigFile` recorded, the import memos'
+  journal kept as `routed`'s check keeps it; the answers compared as JSON text (`spec.answer`: the
+  whole answer, a `Map`'s key order and a list's order included; a node by its whole JSON); the
+  reference object unchanged by either; the files noted compared as sets. A difference throws
+  `KernelResolveDifference`. A call the gate keeps back is run through the reference, which must
+  answer `notMine` (else a gate violation).
+- **Registered** in `RESOLVE` and listed in `JSON_FORM` (mod.rs).
+
+### Host helpers (the name matcher, until its packages land)
+
+| Helper | Argument | Answer | Why a helper, not a port |
+|---|---|---|---|
+| `tsGlobalScope(file, ctx)` | the file | its `importAliases` as a list, `null` for an unreadable file (the port asks the set) | its closure is the global-scope scanner and the name matcher's own per-context memo |
+| `isRustNameFromStd(ref, ctx)` | none | a boolean | Rust's `use` reader, module tree and crate graph |
+| `jsReceiverTypeFile(receiver, ref, readContext)` | the receiver | a string or `undefined` | the JS binding readers; read through the SECOND context |
+| `inferLocalReceiverType(receiver, ref, ctx, decl)` | the receiver | `[type, decl.raw]` | the per-language receiver patterns |
+
+Crossings (check mode, one thread; the helper calls of a whole index, on the kernel's side):
+`jsReceiverTypeFile` and `inferLocalReceiverType` once each for most binding tails of a member call whose receiver
+no import binds (copilot-chat 23,504 and 22,305 for 106,211 binding tails answered; excalidraw 10,673 and
+10,064 for 36,824; tanstack-query 13,479 and 12,727 for 68,766); `isRustNameFromStd` once for every bare Rust name
+`isBoundToOutOfRepoImport` asks of (ripgrep 126, axum 72, serde 33, pydantic's Rust extension 227);
+`tsGlobalScope` once for every qualified TypeScript type whose head the file does not import (copilot-chat 361, zod 50). Each is the
+reference's own function; they go when the name matcher is ported.
+
+### Memos
+
+The reference's per-context memos this closure reads are the kernel's of the same view. They go when the
+reference's go (`dropKernelImportMemos`, `releaseKernelViews`), and earlier too: a run of the view that defers
+or fails drops the view's whole `ViaMemos` and the import-path entries the run made (`memo_rollback`, the via-import port's
+rule), where the reference keeps its own until its clear functions run. That is safe for every memo below,
+because none is of the kind that depends on the order of the calls:
+
+| Memo (kernel) | Reference | Kind | Why not (c) |
+|---|---|---|---|
+| `ImportMemos` (import paths) | `importPathMemos` | (b) the file list, the config files | a path's answer reads files and configs, not what was asked before |
+| `exported` | `exportedSymbolMemos` | (b) the files' texts and nodes | filled only at the top of a walk, with an empty `visited` set (a walk cut short by a cycle is never kept) |
+| `indexes` | `fileExportIndexes` | (b) a file's text | one file's exports |
+| `python_modules` index | `pythonModuleIndexes` | (b) the file list | built from `getAllFiles` whole |
+| `folders` (new) | `PROJECT_FOLDER_SUFFIXES` | (b) the file list | built from `getAllFiles` whole, then read |
+| ambient `scanned`, `namespaces`, `other_blocks` (new) | `MEMO` | (b) the files' texts | one file's blocks each |
+| ambient `members`, `declarations` | `MEMO` | (b) nodes and texts | a block's members; the declarations of a specifier ordered from one importing folder, the folder in the key |
+| ambient `manifests` | `MEMO` | (b) the `package.json` files | one folder's manifest |
+| PHP's lower-cased aliases (new, `Context::file_memo`) | none (the reference walks the list) | (a) the list it was built from | kept beside the very list, checked by identity; the base's context layer hands one list per file for a view's life |
+
+(a) is a function of its key alone; (b) of its key and of the window's state at its first fill (the file list,
+a file's text, the config files); (c), a function of the order in which calls ask, would not be safe to drop
+after a deferral, and none is. Dropping (a) and (b) on a deferral leaves every answer the same inside a window:
+the next call fills them again from the same state. `pythonRootFingerprint` and `pythonReopenScope` build the
+index afresh, as the reference does, on memos of their own run (the resolver hands them `diskContext`, a new
+object each time).
+
+A deferral costs the next call of the view the rebuild of what it reads: the folder suffixes took 82 ms at
+8,000 files in a review's run.
+
+**Known limit.** Kind (b) assumes the window's state does not change inside one memo window. Where it does,
+the two engines can differ: fill the memos in check mode, let `getAllFiles` grow with no `clearCaches`, make one
+run of the view defer, ask again: the kernel answers from the grown file list (`importBindingTail`
+`"module:fastapi"`), the reference from its kept memo (`undefined`). The reference's own rule excludes the case
+(its memos answer stale there too), so the mechanism stays as the via-import port has it.
+
+One memo the reference does not have, PHP's aliases by their lower-cased name (`lower_alias_index`), lets a
+file of 10,000 `use` statements ask each in constant time where the reference walks the list; its answer is
+the reference's first match, and where a name cannot be folded exactly the reference's own loop runs.
+
+### Writes and effects
+
+No function of this package writes to the reference object (`parkable` writes `nameTail` with
+`importBindingTail`'s answer, after it, in index.ts). The one effect is `noteModuleConfigFile`, through
+`resolveImportPath` (a relative folder's `package.json`): the port's run returns it in its record,
+the route performs it when on and compares it in check mode. No other write.
+
+### Patterns
+
+All by hand beside their source, none through the regular-expression layer, none built from a project's
+data; each function's comment gives its reading: `/^\w+Kt$/` (via_import_jvm), `/^(\w+)\.(\w+)$/` (two word
+runs joined by the name's one `.`), `/^\(\s*new\s/i` (a greedy blank run followed by `n`, which no blank is),
+`/^(.*\\[^\\.:]+)(?:\.|::)(\w+)$/` (the trailing word run is the member, the separator before it is
+decided by one unit, the class run goes back to the nearest `\`, `.` or `:`, which must be the `\`, and the
+prefix holds no line terminator), `TS_JS_FILE`, `/[\w$]/`, `IDENTIFIER`, `MEMBER_RECEIVER` (two identifiers
+joined by the name's one `.`), the `\r?\n` and `\n` splits, `arrayElementType`'s `/^(.+?)\s*\[\s*\]$/` (the
+`[` is the last non-blank before the final `]`; the lazy group is the shortest prefix before the blank run
+ahead of it, at least one unit, with no line terminator), `/[.<[\s]/`, `/\./g`, `/^\.+/`, `/\/+$/`,
+`/^\.*$/`, `/\\/g`, `/\.py$/`, `/(?:^|\/)__init__\.py$/`. Every reader reads a name, a path or one line,
+in time proportional to it; none reads a whole text.
+
+### Unicode and V8
+
+`toLowerCase` (PHP's aliases and methods, `phpOwnMethods`) folds with the running Node's tables, and a name
+outside ASCII with no tables for that version is not exact (the call defers; the alias index is then not
+built and the reference's own loop runs, lazily, so a match before such a name is still exact). Nothing else
+reads Unicode data (every class is ASCII, `\s` is JavaScript's fixed set), and no pattern runs through the
+layer, so nothing depends on the V8 version.
+
+### Quirks kept
+
+Each module's comment lists them: `resolvePhpImportedStaticCall` reads a line from `readFile` split on `\n`
+alone where `typeQualifier` splits on `\r?\n`; a fractional column reads no qualifier; the PHP namespace that
+applies is the last-starting one at or before the line, the first in the file on a tie; `reachesAmbientModule`
+takes `''` from `resolveImportPath` as a file; `importBindingTail` asks the nearest alias map's patterns even
+where the root map answered; `pythonImportBindingTail` asks `isExternalImport` with no importing file;
+`projectFolderSuffixes` stops walking up at the first folder already seen; `moduleReferenceKeys` adds the
+folder above a package's `__init__.py`; `pythonModulePath` of dots alone keeps the slash `'../'.repeat(n)`
+leaves (`..` from `app/sub/views.py` is `app/`, where its comment says `app`); `pythonPackageImporters` reads a
+package it adds within a pass in the same pass. And one of the base, met here: `getFileLines` answering `[]`
+crosses as a deferral (a file of no lines is framed `0:`; the decoder splits the text after the count, which
+gives one empty line, so its check of the count refuses the frame).
+
+### How it was proven
+
+- **Check mode over real projects** (`scripts/resolve-parity.mjs --branches`, one parse worker, one resolution
+  thread; 26 shallow clones; calls / kept back by the gate / answered, per function a project's index reached
+  with an answer; 0 deferred, 0 differences, 0 gate violations, 0 failures on every one):
+
+| Project | Index | Calls / gated / answered |
+|---|---|---|
+| flask | 2.1 s | out of repo 80 / 27 / 53; binding tail 3,297 / 2,079 / 1,218; fingerprint 1 / 0 / 1 |
+| timber | 0.7 s | JVM import 1,162 / 1,014 / 148; fingerprint 1 / 0 / 1 |
+| Slim | 1.2 s | PHP static 5,634 / 4,019 / 1,615; PHP qualified 8,597 / 8,595 / 2; fingerprint 1 / 0 / 1 |
+| axum | 2.8 s | out of repo 75 / 3 / 72; binding tail 16,432 / 16,407 / 25; fingerprint 1 / 0 / 1 |
+| commons-lang | 10.2 s | JVM import 115,116 / 110,197 / 4,919; fingerprint 1 / 0 / 1 |
+| gson | 2.8 s | JVM import 29,584 / 26,754 / 2,830; fingerprint 1 / 0 / 1 |
+| okio | 3.5 s | JVM import 25,101 / 22,584 / 2,517; fingerprint 1 / 0 / 1 |
+| kotlinx.serialization | 4.6 s | JVM import 23,571 / 20,935 / 2,636; fingerprint 1 / 0 / 1 |
+| spring-petclinic | 0.8 s | JVM import 2,012 / 1,544 / 468; fingerprint 1 / 0 / 1 |
+| framework | 22.0 s | PHP static 202,498 / 139,419 / 63,079; PHP qualified 256,570 / 256,206 / 364; binding tail 140,970 / 140,937 / 33; fingerprint 1 / 0 / 1 |
+| console | 3.0 s | PHP static 22,179 / 14,866 / 7,313; PHP qualified 30,564 / 30,102 / 462; fingerprint 1 / 0 / 1 |
+| livewire | 5.6 s | PHP static 33,005 / 26,818 / 6,187; PHP qualified 43,436 / 42,762 / 674; out of repo 862 / 860 / 2; binding tail 31,937 / 28,354 / 3,583; fingerprint 1 / 0 / 1 |
+| PHPMailer | 0.9 s | PHP static 2,186 / 1,954 / 232; PHP qualified 4,120 / 4,107 / 13; fingerprint 1 / 0 / 1 |
+| excalidraw | 14.1 s | TS qualified 72,317 / 63,216 / 9,101; out of repo 22 / 0 / 22; binding tail 49,301 / 12,477 / 36,824; fingerprint 1 / 0 / 1 |
+| zod | 7.6 s | TS qualified 53,354 / 47,252 / 6,102; out of repo 678 / 70 / 608; binding tail 40,860 / 13,307 / 27,553; fingerprint 1 / 0 / 1 |
+| query | 17.9 s | TS qualified 96,836 / 91,797 / 5,039; out of repo 132 / 1 / 131; binding tail 88,109 / 19,343 / 68,766; fingerprint 1 / 0 / 1 |
+| core | 9.6 s | TS qualified 54,073 / 48,528 / 5,545; out of repo 154 / 0 / 154; binding tail 42,926 / 12,696 / 30,230; fingerprint 1 / 0 / 1 |
+| vite | 9.5 s | TS qualified 40,447 / 36,905 / 3,542; reaches ambient 1 / 0 / 1; out of repo 51 / 0 / 51; binding tail 30,851 / 6,802 / 24,049; fingerprint 1 / 0 / 1 |
+| requests | 1.2 s | out of repo 40 / 1 / 39; binding tail 2,325 / 1,249 / 1,076; fingerprint 1 / 0 / 1 |
+| pydantic | 20.6 s | out of repo 8,824 / 573 / 8,251; binding tail 94,516 / 55,553 / 38,963; fingerprint 1 / 0 / 1 |
+| fastapi | 12.5 s | out of repo 121 / 2 / 119; binding tail 24,956 / 13,880 / 11,076; fingerprint 1 / 0 / 1 |
+| black | 3.9 s | out of repo 43 / 1 / 42; binding tail 10,338 / 4,491 / 5,847; fingerprint 1 / 0 / 1 |
+| ripgrep | 3.3 s | out of repo 126 / 0 / 126; fingerprint 1 / 0 / 1 |
+| serde | 2.5 s | out of repo 46 / 13 / 33; fingerprint 1 / 0 / 1 |
+| anyhow | 0.8 s | out of repo 4 / 0 / 4; fingerprint 1 / 0 / 1 |
+| vscode-copilot-chat | 46.5 s | JVM import 246,360 / 246,355 / 5; TS qualified 256,908 / 204,600 / 52,308; reaches ambient 525 / 0 / 525; out of repo 2,126 / 65 / 2,061; binding tail 133,482 / 27,271 / 106,211; fingerprint 1 / 0 / 1 |
+
+  All projects:
+
+| Function | Calls | Gated | Answered | Deferred | Differences | Gate violations |
+|---|---|---|---|---|---|---|
+| resolveJvmImport | 1,236,750 | 1,223,227 | 13,523 | 0 | 0 | 0 |
+| resolvePhpImportedStaticCall | 1,234,374 | 1,155,948 | 78,426 | 0 | 0 | 0 |
+| resolvePhpQualifiedClassRef | 1,533,154 | 1,531,639 | 1,515 | 0 | 0 | 0 |
+| resolveTsQualifiedTypeRef | 1,271,475 | 1,189,838 | 81,637 | 0 | 0 | 0 |
+| reachesAmbientModule | 526 | 0 | 526 | 0 | 0 | 0 |
+| isBoundToOutOfRepoImport | 19,793 | 8,025 | 11,768 | 0 | 0 | 0 |
+| importBindingTail | 891,203 | 535,749 | 355,454 | 0 | 0 | 0 |
+| pythonRootFingerprint | 26 | 0 | 26 | 0 | 0 | 0 |
+
+  With the resolver workers allowed (`--pool`, `CODEGRAPH_RESOLVE_WORKERS=2`; excalidraw, pydantic,
+  laravel/framework, okio; three threads counted each): the same counts, no difference.
+- **The functions an index asks seldom or never** (`scripts/resolve-import-rest-calls.mjs`: after an index, in
+  check mode through the resolver's own context: `moduleDefaultExport` of every JS-family file,
+  `reachesAmbientModule` of every declaration a `declare module` holds from a sample of files, the bindings'
+  out-of-repo and tail questions, the Python scopes on file sets drawn from the project): flask, requests,
+  excalidraw, zod, pydantic, fastapi, black, tanstack-query, vuejs/core, vite, copilot-chat, laravel/framework,
+  livewire: moduleDefaultExport 8,813 calls, reachesAmbientModule 9,555, isBoundToOutOfRepoImport 58,092 answered,
+  importBindingTail 85,496 answered, pythonRootFingerprint 935, pythonReopenScope, pythonScriptModuleScope and
+  pythonPackageImporters 1,073 each; 0 deferred, 0 differences.
+- **Python's sync scopes on real syncs** (`scripts/resolve-import-rest-sync.mjs`: a module added, renamed or
+  deleted, an `__init__.py` edited or added, a script edited, a tool configuration added, edited or removed,
+  then a sync in check mode): 410 syncs over seven projects (flask, requests twice, black; pydantic, fastapi,
+  httpx, pluggy with CRLF), 0 differences, 0 failed: pythonRootFingerprint 418 answered, pythonReopenScope 226,
+  pythonScriptModuleScope 388, pythonPackageImporters 73; importBindingTail 269,576 and
+  isBoundToOutOfRepoImport 33,708 answered on the way.
+- **The reference's own suites in check mode** (18 files: ts-qualified-type-names, the PHP alias, namespace and
+  method-case suites, jvm-cross-language-imports, kotlin-expect-actual-callers, ambient-module-imports,
+  out-of-repo-import-shadow, the sync suites of import bindings, Python bindings and default exports,
+  python-module-resolution, …): 292 tests passed, 0 differences, 0 gate violations; every function of the
+  package answered (resolveTsQualifiedTypeRef 161, importBindingTail 770, pythonRootFingerprint 320,
+  pythonScriptModuleScope 68, isBoundToOutOfRepoImport 38, moduleDefaultExport 29, resolveJvmImport 25,
+  resolvePhpImportedStaticCall 22, reachesAmbientModule 20, pythonReopenScope 17, resolvePhpQualifiedClassRef 17,
+  pythonPackageImporters 10).
+- **Function against function on data** (`scripts/resolve-import-rest-harness.mjs`, the via-import harness's
+  model and contexts): the calls an index records and the calls generated from a project's own data for every
+  function (every shape and branch input, columns beside the name, file sets for the scopes), each answer,
+  effect and member and helper asked compared, in both path flavours (the other emulated) and with CRLF. The
+  test file runs it over its six families; over 13 real projects (okio, kotlinx.serialization, gson,
+  laravel/framework, livewire, Slim, excalidraw, zod, vuejs/core, flask, fastapi, black, axum) it made 479,172
+  calls a flavour (156,941 of them recorded from the index, the rest generated), no difference, none deferred:
+  resolvePhpQualifiedClassRef 95,901, resolveTsQualifiedTypeRef 88,594, isBoundToOutOfRepoImport 83,016,
+  importBindingTail 103,056, resolvePhpImportedStaticCall 53,136, resolveJvmImport 50,300, reachesAmbientModule
+  2,235, moduleDefaultExport 1,838, the Python scopes 358 to 364 each.
+- **Branches** (`CODEGRAPH_KERNEL_RESOLVE_BRANCHES=1`: a counter behind a flag read once, drained into the stats
+  line as `branches`): every one of the port's 80 branches taken at least 50 times, counted on the real indexes of
+  the check-mode table / the calls and sync scripts / the harness over 13 projects / the test file. Two are taken
+  by the test file alone, from fixtures written for them (a script folder's module a script below it imports,
+  and a bare specifier the app's `baseUrl` maps to its own file used as a receiver); several more were taken
+  under 50 times by real code and reach 50 with the harness and the fixtures (a Kotlin facade, a PHP class name
+  in a file with no namespace, a `(new …)` receiver, a TypeScript import alias of a namespace).
+
+| Function | Branch: real / calls and syncs / harness / test file |
+|---|---|
+| defaultExport | found 3,725 / 3,725 / 1,706 / 475; none 5,088 / 5,088 / 1,970 / 136 |
+| fingerprint | localRoots 939 / 934 / 8 / 36; noPython 20 / 0 / 22 / 37; projectRoots 2 / 62 / 0 / 0 |
+| importers | grew 53 / 53 / 168 / 14; submodule 1,086 / 1,110 / 1,770 / 208; symbol 11,118 / 11,120 / 8,500 / 56 |
+| jvm | facadeFile 0 / 0 / 236 / 34; facadeNone 0 / 0 / 4 / 78; noCandidate 11,147 / 0 / 15,028 / 333; one 2,117 / 0 / 2,256 / 92; picked 259 / 0 / 336 / 34 |
+| outOfRepo | esmAmbient 11,391 / 11,370 / 8,116 / 192; esmInternal 30,755 / 29,376 / 49,550 / 105,360; esmResolves 360 / 360 / 0 / 268; esmUnbound 1,622 / 0 / 38,072 / 100; pythonBound 24,318 / 16,993 / 8,404 / 392; pythonUnbound 21 / 0 / 52 / 0; rust 463 / 0 / 210 / 2 |
+| phpOwnMethods | anyCase 8,486 / 0 / 6,474 / 32; exact 9,197 / 0 / 5,598 / 22 |
+| phpQualified | absolute 1,024 / 0 / 34,622 / 114; alias 26 / 0 / 41,684 / 149; class 482 / 0 / 8,362 / 81; global 31 / 0 / 6 / 64; inherited 16 / 0 / 1,986 / 11; method 16 / 0 / 62 / 4; namespace 434 / 0 / 1,392 / 46; newReceiver 0 / 0 / 1,544 / 44; noClass 1,001 / 0 / 53,302 / 221; noClassReference 0 / 0 / 13,992 / 56; unqualified 0 / 0 / 4,286 / 0 |
+| phpStatic | methods 8,469 / 0 / 2,552 / 11; noImport 57,120 / 0 / 3,180 / 3; owners 3,643 / 0 / 1,888 / 5; result 9,182 / 0 / 7,472 / 28; variable 12 / 0 / 6,090 / 55 |
+| reaches | binding 6,656 / 6,240 / 3,112 / 368; inBlock 53 / 8 / 410 / 432; lastName 2,269 / 2,204 / 656 / 1,068; notLastName 1,103 / 1,103 / 292 / 468; package 8,710 / 8,666 / 3,474 / 252; relative 11,582 / 11,164 / 1,326 / 180; specifier 976 / 912 / 2 / 32 |
+| reopen | module 6,092 / 6,125 / 8,178 / 1,471; package 705 / 706 / 1,396 / 442; target 32,364 / 32,383 / 19,746 / 2,593 |
+| script | folder 0 / 0 / 0 / 538; notReached 28,969 / 28,979 / 19,540 / 2,470; package 6 / 6 / 10 / 228; stdlib 3,134 / 3,134 / 84 / 12 |
+| tail | binding 28,139 / 23,199 / 24,226 / 473; localType 2,007 / 0 / 160 / 4; namedGiven 19,959 / 15,345 / 6,622 / 76; namedNoModule 2,701 / 318 / 112 / 0; namedNotKeyed 12,222 / 9,840 / 5,710 / 12; namedWaits 4,414 / 858 / 906 / 56; nearestAlias 790 / 600 / 0 / 8; noLocalType 66,436 / 0 / 19,600 / 62; ownConfig 0 / 0 / 0 / 212; package 122,698 / 18,950 / 14,966 / 270; pythonExternal 14,068 / 4,180 / 3,412 / 12; pythonModule 18,555 / 8,652 / 3,654 / 95; pythonOwnName 18,958 / 6,026 / 5,690 / 931; pythonUnbound 23,583 / 1,949 / 3,422 / 28; receiverTypeFile 257 / 0 / 62 / 2; unbound 175,396 / 0 / 43,752 / 224 |
+| tsImported | containerMember 59 / 0 / 1,884 / 158; declaringFile 308 / 0 / 254 / 83; namespaceExport 3,980 / 0 / 3,600 / 62; outside 473 / 0 / 0 / 22; typeMemberIn 55 / 0 / 1,664 / 8; unfollowed 2,374 / 0 / 1,930 / 54 |
+| tsQualified | global 1 / 0 / 84 / 33; importAlias 8 / 0 / 0 / 67; noGlobal 88 / 0 / 32,182 / 65; noQualifier 73,910 / 0 / 43,316 / 403; own 368 / 0 / 518 / 42; ownNone 13 / 0 / 2,428 / 8 |
+- **The readers, each against the reference's own** (`scripts/resolve-import-rest-readers-proof.mjs`: the
+  reference's own function or literal pattern, read out of the compiled module; every text of the reader's
+  vocabulary up to a size, the names, paths and lines of four projects as written, with CRLF, cut and damaged,
+  and random texts; 0 differences each; the first two to five tokens, the rest to four): `IDENTIFIER`
+  78,169,072 texts, `MEMBER_RECEIVER` 43,567,724, `typeQualifier` 28,922,306 (nine columns each), `TS_JS_FILE` 8,428,647, `isInPythonModulePath`
+  5,447,463, the `(new` test 4,742,130, PHP's class-call pattern 3,410,241, `arrayElementType` 1,641,520,
+  PHP's static-call pattern 1,100,313, `pythonModulePath` 1,032,048 (six importing files), `moduleTail` 312,415
+  and `moduleReferenceKeys` 312,373. `typeQualifier` reads no project's lines (its real texts
+  are the test file's fixtures, through the route).
+- **SHA-1**: the test file holds `sha1_hex` to Node's `crypto` on 12 random inputs of every length from 0 to
+  300 bytes (3,612) and on inputs of 1 and 3 MB; the readers proof (`--sha 400`) on 120,403 more: 400 of every
+  length from 0 to 300 and inputs of 1, 2 and 5 MB, 0 differences.
+- **The test file** (`__tests__/kernel-resolve-import-rest.test.ts`, 81 tests, about 30 s): the families indexed in
+  check mode as written and with CRLF with the edges the reference's tests assert, the Python syncs, the
+  harness, the route (gates, on/off/check, a deferral, the second context, shapes no index makes on a plain or a
+  bound context), the memos' lifetime (a run that defers empties the view's memos, the next call builds them
+  again to the same answer), the arguments the JSON form refuses, every reader, SHA-1, and three time bounds,
+  the places where the port's algorithm is its own: a file of many references, a PHP file of thousands of `use`
+  statements each asked once (the lower-cased alias index), and a line of many dotted names (the qualifier walk).
+  Three sizes each, x4 apart; at or over a ratio of 8 the size and the one before are measured again, five
+  times a round for up to three rounds, and judged by the least: one slow measurement passes and a quadratic
+  reading fails, both shown by distorting the times in a copy. Each absolute bound is over twenty times the
+  measurement.
+### Windows and CRLF
+
+Nothing here reads the disk or a path separator of its own: paths are the index's (forward slashes), and the one
+`\` the code turns is `pythonReopenScope`'s and `pythonPackageImporters`' `replace(/\\/g, '/')` on what the
+resolver hands them, ported as written. The harness runs every call in both path flavours (the other one
+emulated: `path` is the win32 one on POSIX), and with CRLF; the test file indexes the families with CRLF; the sync
+proof's second run writes CRLF. Lines are split as the reference splits them (`\r?\n` for a type qualifier, `\n`
+for a PHP line read from `readFile`, which keeps a `\r` the qualifier reads only after the name). Not run on
+Windows or Linux.
+
+### Breaks of the reference, run against the test file alone
+
+168 breaks of the reference (a condition widened or dropped, a bound moved by one, a pattern's piece loosened,
+a memo's key or a loop's exit changed), each applied to the compiled reference in a copy of the tree and the
+test file run against it alone: 162 seen, 1 seen as a loop the time limit ends (`pythonPackageImporters` adding
+a package it already holds), 5 not seen.
+
+| Function | Breaks | Seen | Not seen |
+|---|---|---|---|
+| resolveJvmImport | 12 | 12 | |
+| resolvePhpImportedStaticCall, phpOwnMethods | 16 | 16 | |
+| resolvePhpQualifiedClassRef | 21 | 21 | |
+| resolveTsQualifiedTypeRef | 9 | 9 | |
+| typeQualifier | 11 | 9 | 2 |
+| importedTypeMember | 9 | 8 | 1 |
+| ownTypeMember, globalTypeMember, namespaceDeclaringFile | 14 | 14 | |
+| reachesAmbientModule | 9 | 9 | |
+| isBoundToOutOfRepoImport | 6 | 6 | |
+| importBindingTail, pythonImportBindingTail | 19 | 19 | |
+| isProjectPythonModule, projectFolderSuffixes, pythonModulePath | 9 | 8 | 1 |
+| moduleDefaultExport | 2 | 1 | 1 |
+| the four Python scopes | 23 | 23 | |
+| the leaves and tables | 8 | 8 | |
+
+The five not seen, and why:
+
+- `typeQualifier`'s split keeping the `\r`: the `\r` stays after the line's last unit, and the qualifier is read
+  from the column back and the name from the column on; no name holds a `\r`. Equivalent.
+- `typeQualifier`'s name pattern without its end anchor: the name is a run of `[\w$]` already. Equivalent.
+- `importedTypeMember` asking a default import by its exported name: every default mapping an extractor makes
+  says `default` (equivalent at the index; a hand-made mapping is the route test's, which did not reach it).
+- `isProjectPythonModule` with `slash >= 0`: an index's paths never start with `/`. Equivalent at the index.
+- `moduleDefaultExport` asking `Default`: a default want is looked up by `isDefault`, not by its name, through
+  every re-export. Equivalent.
+
+A review then broke the reference 379 more ways of its own choosing. The test file fails on 375 of them. The
+four others cannot change an answer:
+
+- `pythonPackageImporters` binding the empty value where a name's package file is not found: that branch
+  cannot be reached, because the candidate loop has already required the same import to resolve into the
+  package set.
+- `importedTypeMember` looking a default import up by its own name: with `isDefault` set and no member name,
+  the export walk never reads `exportedName`; the target is `default`, and only the memo's key changes.
+- `isBoundToOutOfRepoImport` sending a name with `::` on to the Rust standard-library test: that test looks
+  the whole name up among `use`-bound names, which never hold a `::`, so it answers false as the early return
+  does.
+- `moduleDefaultExport` asking for the whole module instead of its default export: with `isDefault` set and no
+  member name, the export walk never reads `isNamespace`.
+
+### Faults planted in the port
+
+Twenty faults planted in the port (19 in the Rust, one in the route), each built and the test file run against
+it alone: 19 refused, one not. What refused each:
+
+| Fault | Refused by |
+|---|---|
+| F01 a JVM import split at its first dot (the class read one package too deep) | the JVM family indexed in check mode; the JVM harness |
+| F02 a PHP alias compared with its case | the PHP family in check mode; the PHP harness; the PHP shapes on a plain context |
+| F03 a PHP static call's receiver bound to the last `use` of its name | the PHP shapes on a plain context (an alias written twice) |
+| F04 a namespace member taken from the outermost block | the TypeScript qualified family in check mode; its harness |
+| F05 `null` answered as `undefined` (a static call whose class is no one project class) | the PHP harness; the PHP shapes |
+| F06 the second context's lookup asked of the first (route) | the route test of `importBindingTail`'s second context |
+| F07 an importer's `Map` of names in another order | the Python syncs; the Python harness; the JSON form's `Map` order test |
+| F08 the fingerprint over unsorted roots | the Python family; the Python syncs; the Python harness; the JSON form's `Map` order test |
+| F09 SHA-1 without its length block past 55 bytes | the SHA-1 test |
+| F10 a view's memo answered from another's (`projectFolderSuffixes` per thread) | the Python harness; the memo test of a folder added and synced |
+| F11 `typeQualifier` not skipping a tab | the TypeScript qualified family; its harness; the `readFile` fallback test |
+| F12 `reachesAmbientModule` reading `''` from `resolveImportPath` as no file | the bindings on a plain context (an import of `.` from the root) |
+| F13 an absent `resolveModuleFile` read as `null` | the bindings on a plain context (a context with no `resolveModuleFile`) |
+| F14 a catch-all alias prefix counted as the app's | the TS imports harness |
+| F15 `moduleReferenceKeys` without the package above an `__init__.py` | the readers' test (deeper paths) |
+| F16 a module's folder taken as a source folder too | the Python syncs; every family's harness |
+| F17 the standard library matched by the whole specifier | the Python harness |
+| F18 `arrayElementType` taking a line terminator into the element type | the readers' test |
+| F19 the PHP alias index answering for a list other than its own | not refused (below) |
+| F20 PHP's class call with an empty class name after the `\` | the PHP shapes on a plain context; the readers' test |
+
+Four needed the test file extended first, and are refused by what was added: F03 (an alias written twice),
+F12 (a root import on a plain context) and F13 (a context without the member) passed the first test file, as did
+F15 (its readers' enumeration stopped short of three folders); F03 and F12 had first been refused only by the
+time bound, on a machine busy with other builds, which is why that bound now measures again in rounds.
+
+F19 is not refused, and cannot be through the route: the base's context layer keeps one mapping list per file for
+a view's life (the list the alias index is built from is the very list every later call of the view hands over),
+so the guard that the index belongs to its list only matters to a context of the kernel's own that hands back a
+new list for a file within a view. A test of a context that changes its list between two calls showed the
+base's cache, not the guard (the kernel answers from the first list in both builds), and was not kept.
+
+
+### Growth
+
+`scripts/resolve-import-rest-growth.mjs` (one core, the least of three runs, ms at 1,000 / 4,000 / 16,000; x16 is
+linear): the port grows linearly in every shape; the reference grows faster than linear in two, which the port
+does not copy.
+
+| Shape | Reference | Growth | Port | Growth |
+|---|---|---|---|---|
+| out-of-repo bindings, one file | 1.4 / 4.2 / 15.3 | x11.2 | 0.6 / 2.3 / 9.4 | x15.6 |
+| N imports, N references (out-of-repo, ambient) | 9.9 / 80.1 / 992.5 | x99.9 | 14.6 / 59.7 / 283.2 | x19.4 |
+| binding tails, one file | 1.2 / 2.2 / 8.7 | x7.0 | 0.8 / 3.3 / 13.5 | x17.2 |
+| qualified types, one file | 2.3 / 6.6 / 24.0 | x10.5 | 1.6 / 6.3 / 26.2 | x16.8 |
+| a namespace of N members | 6.8 / 22.0 / 80.3 | x11.8 | 3.2 / 14.3 / 52.8 | x16.7 |
+| PHP: N use statements | 16.5 / 129.4 / 1,833.7 | x111.5 | 1.3 / 5.4 / 22.3 | x16.9 |
+| Python: N modules, every one changed | 7.7 / 17.6 / 67.3 | x8.7 | 3.6 / 13.9 / 60.3 | x16.7 |
+
+At 25,000 / 50,000 / 100,000 references in one file (x4 is linear): out-of-repo bindings reference 23.5 / 45.6 /
+92.0, port 14.7 / 29.1 / 65.6; binding tails 12.2 / 25.6 / 48.4 and 17.8 / 36.0 / 78.5; qualified types 38.1 /
+67.3 / 144.6 and 37.3 / 72.2 / 146.9. Python, 16,000 modules with 1,000 / 4,000 / 16,000 changed: reference 58.6
+/ 57.8 / 64.7, port 47.1 / 47.8 / 63.2 (the index's build dominates). The test file's time bound measures the
+out-of-repo shape at 5,000 / 20,000 / 80,000 (ratio under 8 a step, measured again while over it): a copy that
+makes one measurement ten times slower passes, a copy that makes the reading quadratic fails (`20000 against
+5000: 0.9 / 14.1 / 290.8 ms`, a ratio of 16). One run with the measurements taken once more only, beside three
+fault builds, failed at 80,000 against 20,000; hence the rounds.
+
+The qualifier walk first prepended each name (`names.insert(0, …)`, as the reference `unshift`s): a review
+measured 1.7 / 28.9 / 610 ms at 2,500 / 10,000 / 40,000 names, three times the reference at 80,000. It now
+pushes each name and turns the list once: on the review's reproducer, port 4.2 / 3.4 / 9.1 / 29.0 ms at 10,000 /
+20,000 / 40,000 / 80,000 names, reference 9.5 / 48.5 / 479.2 / 1,224.3 ms, the same answers.
+
+### Speed
+
+Whole index, one core, three runs interleaved, the route on against off (`CODEGRAPH_KERNEL_RESOLVE=0`), medians:
+laravel/framework 18,106 ms on, 17,143 off (+5.6%); excalidraw 13,312 on, 12,604 off (+5.6%). The route is
+slower: most of these functions are cheap in the reference, and a call the gate lets through pays a crossing
+(and `importBindingTail`'s pays two more, its host helpers) for work of a few microseconds. Their value comes
+once the name matcher is in the kernel: the helpers go, and the callers call these without a
+crossing.
+
+## Go's scopes and qualification
+
+`src/resolution/name-matcher.ts` reads a Go text into the names its functions, blocks and statements
+declare, and answers questions about them: which declaration a name at a line and column refers to,
+whether a declaration is redeclared in its block, and through which qualifier a reference is written.
+The port is `codegraph-kernel/src/resolve/go_scopes.rs`, a leaf: nothing is routed, no file under `src/`
+changed, and its entries are reached through `debugResolveLookup`.
+
+### What the port holds
+
+Each function of the reference is ported as its own function, with the same answer on every input,
+quirks included:
+
+- `blankGoCode` → `blank_go_code`: comments and the contents of strings, raw strings and runes become
+  spaces; line feeds and the length stay.
+- `goClosing` → `go_closing`: the offset of the bracket that closes the one at an offset.
+- `goParamNames` → `go_param_names`: the names of a parameter list, each with its offset and the type
+  text after it.
+- `goSignature` → `go_signature`: a `func`'s parameter groups and the offset of its body.
+- `readGoScopes` → `read_go_scopes`: the index of a text (its lines, its brace pairs, its `:=`, `var`,
+  `const` and `func` declarations), with `to_json` for the proof.
+- `goBlockAt`, `goContinuesAfterDot`, `goStatementEnd`, `goHeaderBlocks` → `go_block_at`,
+  `go_continues_after_dot`, `go_statement_end`, `go_header_blocks`: the block around an offset, where a
+  statement ends, and the blocks of a header.
+- `goScopesOf` → `scopes_of`: the scopes of one name in the index, each with the position of its
+  declaration in the name's list.
+- `goLocalDeclAt`, and the offset `goLocalDecl` computes → `go_local_decl_at`, `go_offset`: the
+  declaration a name at a line and column refers to.
+
+The index keeps three memos, each read on demand and kept with the index, so a caller that keeps the index
+keeps them too. The clause lines of each block (`clauses`) are read by one pass of the clause pattern over the
+text, the first time a name's scopes are computed, and a local's scope ends at the next clause of its own block
+by a search of that block's list. A name's scopes sorted by their start, with a tree of maxima over their ends
+(`finders`), answer the local-declaration question by a binary search and a walk down the tree. A name's scopes
+grouped by the block their declaration belongs to (`redeclared`) answer the redeclaration question from one
+group. None of the three changes an answer; each question reads what it needs rather than every declaration of
+its name. The reference keeps the same three on its own index (`goClauseLines`, `goScopeFinder` and
+`goBlockScopes`, in the index's `clauses`, `finders` and `blockScopes`), so the two read what they need alike.
+- `goRedeclared` → `go_redeclared`: the declaration that redeclares a given declaration of a name.
+- `goLocalDeclarationAt` → `go_declaration_place`: the line and column of a declaration, from its offset.
+- The text part of `goRefQualification` → `go_written_qualifier`: the qualifier a reference is written
+  through.
+
+### Units
+
+A text is a slice of UTF-16 code units, as JavaScript holds it. Every offset and length is in units, a
+lone surrogate is one unit, and no function converts a text to a Rust string. A read of a unit goes
+through `code.get(i)`, so an offset past the end reads as nothing, as `undefined` does in JavaScript;
+`sl(code, a, b)` clamps both ends the way `slice` does.
+
+### How the patterns are matched
+
+Each regular expression of the reference is a hand-written matcher beside its function, and its comment
+gives the JavaScript pattern. The matcher reads the same units in the same order: greedy where the pattern
+is greedy, a lookbehind reads the one unit before, and a match that the pattern would reach only by giving
+back a unit is not taken. Examples:
+
+- `/^\s*([A-Za-z_]\w*)/`: a parameter's name, after the blanks, one identifier, greedy.
+- `/^\s*\.(?!\.\.)/`: a dot after the blanks that is not the start of `...`.
+- `/(?<![\w.])(?:var|const)\b[ \t]*/g`: a `var` or `const` keyword that is not part of a longer word or a selector.
+- `/(?<![\w.])func\b/g`: the same test for `func`.
+- `/\n[ \t]*(?:case\b|default[ \t]*:)/g`: the start of a `case` or a `default :` clause in a block.
+- `/^[ \t]*&?[ \t]*((?:[A-Za-z_]\w*\.)?[A-Za-z_]\w*)[ \t]*\{/`: the type of a composite literal, with an
+  optional `&`; a qualified name with no identifier after its dot does not match.
+- `/(?:^|[^\w.]|\.{3})([A-Za-z_]\w*)\.$/`: a qualifier before a dot at the end of the text before a
+  reference, where the unit before it is not a word or a dot (or it is `...`).
+- `/(?:^|[^\w.]|\.{3})([A-Za-z_]\w*)\.name\b/`: a qualifier written before the name, the first one from the left.
+- `/[ \t]*([A-Za-z_]\w*(?:[ \t]*,[ \t]*[A-Za-z_]\w*)*)/y`: the names of a `var` spec, read whole, sticky at
+  the spec's start.
+- `/^[ \t]+([^\s=;][^=;\n]*?)[ \t]*(?:[=;\n]|$)/`: the type of a `var` spec, up to `=`, `;` or a line end.
+- `/^[ \t]*=(?!=)/`: a spec's `=`, not the start of `==`.
+- `/\.\s*\S/y`: a dot after which the statement goes on.
+
+The check that a matcher reads the reference's units is the comparison of each function's answer with the
+reference's, on the texts the proof and the tests give it.
+
+### Quirks kept
+
+- A `'` inside a word starts a rune: `x'y` blanks to the next `'` or to a line end.
+- A string or a rune ends at a line feed.
+- A function or parameter name is read from a window of 128 units, so a longer name is cut there.
+- A short declaration's right side is read through 158 units after its `:=` (`sl(i + 2, i + 160)`): a
+  callee or a written type beyond that is not seen.
+- A `var` spec's type is read through a window of 160 units, and the `=` after a name through one of 40.
+- A `}` with no `{` opens no block (`go_block_at` answers none for it), and `go_closing` from a closer
+  drives the depth below zero and goes on.
+- A group that never closes (`var (` with no `)`) runs to the end of the text, and its specs are read.
+- A commented-out declaration or directive has no part here: `blankGoCode` blanks every `//` and `/* */` comment
+  to spaces before the index is read, so `// x := 1` and `//go:build linux` declare nothing.
+
+### Where the reference grows with the square
+
+The proof's `square` mode times five shapes, each alone at three sizes, the reference and the port inside the
+kernel, median of three, in milliseconds. Each step's exponent is computed from the unrounded readings (1 is linear,
+2 is quadratic); a step whose smaller reading is under 1 ms is marked, and its exponent is a rough figure. The
+`--smoke` run compares each shape at its two smaller sizes with the reference: 15,008 comparisons, 0 differences.
+
+| Shape | Sizes | Reference | Port |
+|---|---|---|---|
+| `blankGoCode` of one line of `"s" ` repeated (units) | 200k / 400k / 800k | 92.5 / 356.5 / 1,393.3 (steps 1.95, 1.97): follows the square | 0.64 / 1.30 / 2.69 (steps 1.02, 1.05, the first near the floor): does not follow |
+| `goScopesOf` for `x`: 3,000 declarations of `x`, then 3,000 `case` lines | 300 / 1,500 / 3,000 | 0.51 / 1.73 / 2.46 (steps 0.76 near the floor, 0.51): does not follow | 0.09 / 0.44 / 0.91 (steps 1.00, 1.06): linear |
+| `goScopesOf` for `x`: a statement, a dot, then n blank lines | 2,000 / 10,000 / 20,000 | 22.5 / 580.5 / 2,292.1 (steps 2.02, 1.98): follows the square | 0.02 / 0.08 / 0.17 (steps 1.00, 1.04, near the floor): does not follow |
+| `goScopesOf` for `x`: a declaration group that never closes, `var (` on each of n lines | 2,000 / 10,000 / 20,000 lines | 77.0 / 1,925.3 / 5,213.0 (steps 2.00, 1.44): follows the square | 22.3 / 569.3 / 2,294.5 (steps 2.01, 2.01): follows the square |
+| `goLocalDecl` for `b`: n functions that each declare `b` and call it, one question at each `b.` | 2,500 / 5,000 / 10,000 functions | 16.6 / 15.0 / 28.7 (steps -0.15, 0.94): does not follow | 3.05 / 6.15 / 12.53 (steps 1.01, 1.03): linear |
+
+The reference still follows the square on three shapes: the one-line blank, which is not one of the three lookups,
+the statement with a dot, and the group that never closes. The port follows it on one, the group that never closes.
+On the dot shape the port no longer does: `go_statement_end` keeps the last unit since the statement's start, so a
+line feed is judged without walking back over the blank lines before it, and the time is about linear.
+
+The group that never closes is the port's one quadratic shape at this size, with exponents of 2.01 at both steps.
+Where its time goes: each `var (` with no `)` makes `scan_var_const` call `go_closing` from its `(`, which runs to the
+end of the text, and then read the group's specs over the same span. So n groups cost about n times the rest of the
+text, while the answer grows by about one declaration a group. The reference has the same shape (its exponents are 2.00
+and 1.44). The port keeps the reference's scan here; a later change would have to read each group's end once.
+
+The reference no longer follows the square on the two shapes the three lookups cover. Its case-line shape is about
+linear (its clause search reads each block's clause lines once; at 0.5 to 2.5 ms the readings are near the timer's
+floor, so the step ratio is only indicative). Its same-name shape is linear too (16.6, 15.0 and 28.7 ms at 2,500,
+5,000 and 10,000 functions). The port and the reference now use the same three structures: the clause lines of each
+block, a name's scopes sorted by their start with a tree of maxima over their ends, and a name's scopes grouped by the
+block their declaration belongs to.
+
+### Growth
+
+On the sixteen growth shapes (`GO_SHAPES`, at 0.3, 1.2 and 3.9 MB) the port is linear. Each step's exponent, computed
+from the unrounded readings, is 0.98 to 1.05 for the index's first step (0.3 to 1.2 MB) and 0.97 to 1.05 for the second
+(1.2 to 3.9 MB); the questions' exponents are 0.58 to 0.97 and 0.82 to 1.07. The reference's index is timed at the
+smallest size only: on one line of `x := f(y); ` repeated at 0.3 MB it takes 1,742.8 ms, against 15.0 ms for the
+port's index of the same text. The growth ticket was strict and ran alone: 16 shapes, 32 comparisons, 0 differences,
+0 errors.
+
+The test file holds six index shapes to the proportion (many small functions, one enormous function of locals, var and
+const groups, functions with a 30-parameter list, if headers, and a statement with a dot followed by 2,000 to 20,000
+blank lines, the last at ten times the text), each on three sizes from 250 thousand to 4 million units, except the dot
+shape, which is measured on its two sizes with the ratio under twenty. With the old statement end that ratio was 26.7.
+The three shapes of the lookups of one name (functions that each declare `b`, functions that each take `t`, and one
+function of `t.Run` closures) are held the same way, each on the same sizes with one question at every occurrence of
+the name.
+
+### What a later port calls, and where the memos live
+
+The port's entries are `go_scope_index_of_text` (a text's index as the reference reads it: blanked, then
+read), `scopes_of` (a name's scopes, kept in the index once asked), `go_local_decl_at`, `go_redeclared`,
+`go_offset`, `go_declaration_place` and `go_written_qualifier`. The port holds no memo across calls.
+
+The reference keeps two memos per context object, in a `WeakMap` by context: the index of each file,
+up to 64 files with the oldest out (`goScopeIndex`), and the qualification of each reference, keyed by
+file, line, column and name (`goRefQualification`). `clearNameMatcherMemos` drops both. A caller that asks
+these questions should keep the index per context and per file, and the qualifications per reference
+place and name, and drop both when the files of the context change. The index is read from the blanked
+text, with the lines joined by `\n`, as the reference reads them.
+
+### How it was proven
+
+`scripts/resolve-go-scopes-proof.mjs` (with `scripts/resolve-go-scopes-lib.mjs`) holds the port to the
+reference function for function. Per file, in four forms (as written, with CRLF line ends, and two
+damaged copies: cut at a random unit, and one `}` dropped): `blankGoCode`; the scope index of the blanked
+text; `goScopesOf` for every name the index declares (at most 400 a file); `goLocalDecl` at 60 token
+starts of each name and at each declaration's own place; `goRedeclared` at every position of 50 names;
+and `goWrittenQualifier` for 200 identifiers, each at its own column and one either side.
+
+| Run | Forms | Comparisons | Differences |
+|---|---|---|---|
+| 22 shallow clones of public Go projects, every `.go` file under 4 MB (`projects`): the standard library's `src`, Kubernetes client-go and API, etcd, Prometheus, Terraform, Docker CLI, Traefik, MinIO, Hugo, Caddy, Pebble, grpc-go, Fiber, Echo, testify, logrus, fx, protobuf, cobra, samber/lo, gorilla/mux | 99,040 | 226,091,809 | 0 |
+| Random texts of 1 to 60 tokens (`random`, 200,000 texts) | 200,000 | 10,574,843 | 0 |
+
+Across the projects, 24,760 files were compared in each of their forms, and none errored. The reference
+read every one of those files whole, up to 4 MB; the growth timings gave it at most 0.3 MB.
+
+`__tests__/kernel-resolve-go-scopes.test.ts` holds 54 tests: the written texts in every form, random
+texts, every text of a small vocabulary, each function held to the reference, the lookups of a name on written
+and random texts, and the growth tests (six for the index and three for the lookups of a name).
+The file took 15.5 seconds in each of three runs on the machine that measured it, of which the tests took 14.3 to 14.4 seconds.
+
+## Go's type positions (`goTypePositionTarget`)
+
+The port is `codegraph-kernel/src/resolve/go_type_positions.rs`, routed in the gate form (`routedGate`,
+as `gateTypeParameter` is: `gateOf` is `() => true`, see below). The reference is
+`goTypePositionTargetReference` in `src/resolution/name-matcher.ts`; `goTypePositionTarget` is the routed
+function the seam calls (`gateTargetKind` in `src/resolution/index.ts`, the branch "A Go type position").
+
+**The closure.** Each function the reference calls is ported in the module, statement for statement:
+`goImportPackageDir`, `goPackageDir` (the posix `dirname` of the path with `\` read as `/`), `goBareTypeDir`,
+`goDotImports` (per file, `GO_DOT_IMPORTS`), `goPackageTypes`, `preferCallSiteFile` (its first element),
+`GO_TYPE_KINDS`, and `goRefQualification` (per file and reference, `GO_QUALIFIERS`). Reused, not copied:
+`go_scopes.rs`'s `go_scope_index_of_text`, `go_offset`, `go_local_decl_at` and `GoDecl` (the scope index of a
+file and `goLocalDecl`), `import_lookup.rs`'s `imports_bound_to` (the first import bound to a name), and
+`jspath::posix::dirname`. The context members read are `getNodeById`, `getGoPackageDir`,
+`getImportMappings`, `getNodesByName`, `getFileLines` and `readFile`.
+
+**Memos.** The reference keeps three memos per context object (`GO_DOT_IMPORTS`, `GO_SCOPE_INDEXES`,
+`GO_QUALIFIERS`) and `clearNameMatcherMemos` drops them. The port keeps each as a file memo
+(`Context::file_memo`, the kind `goDotImports`, `goScopeIndex`, `goQualifiers`), which the session drops
+when its epoch moves, so a memo never outlives the epoch it was made in. The reference's cap of 64 files
+in `GO_SCOPE_INDEXES` is not mirrored: it bounds memory, not an answer.
+
+**The gate.** The reference's first refusal reads the target's language, which the gate form cannot
+see, so the route's gate is open for every reference. The seam calls the function for Go references
+only, so nothing is kept back for a reason it could not check.
+
+**Patterns.** Each regular expression is matched by hand, beside its JavaScript source in the code:
+`/^(?:func|type|var|const)\b/`, `/^\s*(?:import\s+)?\.\s+"([^"]+)"/`, `/\/\/.*$/` (the first `//` after the
+last line terminator), `/(?:^|[^\w.])type\s+([A-Za-z_]\w*)/g`, `/(?:^|[^\w.]|\.{3})([A-Za-z_]\w*)\.$/`, the
+`(?<![\w.])name\b` test and its dotted search, and `/^[*&\s]*([A-Za-z_]\w*)\.[A-Za-z_]\w*$/`. Each is a
+single pass over one line with no backtracking to give back: the word-character runs are maximal, so the
+identifier a pattern can take is fixed by its end.
+
+**Defers.** A position that is not a whole number, and a path or a declared type that holds a lone
+surrogate, is a defer: the route then answers with the reference.
+
+**Proof.** `__tests__/kernel-resolve-go-type-positions.test.ts` holds the written cases (each branch above,
+CRLF files, a result that is not known, a non-Go target), 360 generated projects of 2 to 4 packages
+(2,160 calls, seeded: `scripts/resolve-go-type-positions-lib.mjs`), the live route in check mode, and the
+growth of one file to 32,000 references. The reference is the compiled `name-matcher` module of the build,
+loaded whole: its closure spans most of the file, so it is not cut out by name.
+## Whether a call is written bare
+
+`src/resolution/name-matcher.ts` has three small functions that read one line of a file and say
+whether a reference is written with nothing before it: `isReceiverLessCall` (every language),
+`isGoBareName` (Go; it calls the first) and `isBarePhpCall` (PHP). They are ported in
+`resolve/bare_calls.rs` as leaves, as the Dart section describes its own: each takes the line it reads
+as an argument, nothing is routed, no file under `src/` changed, and nothing of the port holds a
+context or a memo.
+
+| Reference | Port | Answer |
+|---|---|---|
+| `isReceiverLessCall(ref, context)` (`CALL_OPENER`, `JS_PEELED_CALLEE_TAIL`, `RECEIVER_TAIL_CHAR`, `WHITESPACE`, `WORD_CHAR`, `BARE_CALL_KEYWORDS`, `JS_FAMILY`) | `receiver_less_call(is_calls, name, js_family, line, column)` | `bool`; `line` is `None` where the reference has no line |
+| `isBarePhpCall(ref, context)` | `bare_php_call(is_php, is_calls, name, line, column)` | `bool` |
+| `isGoBareName(ref, context)` (the name test, the conversion test, the blanking of literals, the search for the name) | `go_bare_name(is_go, is_calls, name, call_line, line, column)` | `bool` |
+
+A column is an `f64` (the reference adds to it, compares it and indexes with it as a number), and a
+text is a sequence of UTF-16 units. No function panics on any input.
+
+### How a caller reads the line
+
+The reference gets its line in two ways, and a caller must give the port the line the same way:
+
+- With a line cache (`getFileLines`), the line is the cache's line. The resolver's cache splits the
+  file on `\r?\n`.
+- Without one, `isReceiverLessCall` and `isBarePhpCall` read `readFile(f).split('\n')`, so a line
+  keeps a `\r` at its end. `isGoBareName` reads `readFile(f).split(/\r?\n/)` for its own answer,
+  after `isReceiverLessCall` has read the call line its way.
+
+So `isGoBareName` reads the line two ways, and the two differ only on a line that ends in `\r` before
+its `\n`. The port takes both lines as separate arguments (`call_line` and `line`); `None` is a line the
+file does not have.
+
+### JavaScript's behaviours the port keeps
+
+- **A column that is not a whole index reads no unit.** `line[1.5]` is `undefined`
+  (`unit_at`), and a pattern tested against `undefined` tests the word `undefined`: `RECEIVER_TAIL_CHAR`
+  is true for it and `WORD_CHAR` is true for it (`is_receiver_tail`, `is_word_char`).
+- **`startsWith` and `slice` with odd numbers.** A fraction is cut toward zero, a negative counts from
+  the end, NaN is 0, and `startsWith` clamps its position into the line (`to_integer`, `starts_with_at`,
+  `slice`, `slice_from`).
+- **A sticky pattern's `lastIndex`.** A value at or below zero starts at 0; a value past the line's end
+  fails the test (`sticky_start`).
+- **`Math.min` with NaN.** `Math.min(column, line.length)` is NaN when the column is NaN; Rust's `min`
+  would return the length, so the port has its own (`js_min`).
+
+### The patterns by hand
+
+Each is a hand-written matcher with its JavaScript source in a comment above it:
+
+| JavaScript | Port |
+|---|---|
+| `/\s*(?:\?\.\s*)?[(<]/y` | `call_opener` |
+| `/\s*[!)]\|\s+(?:as\|satisfies)(?![\w$])/y` | `peeled_callee_tail` |
+| `/[.\w$\])]/` (on `undefined`: true) | `is_receiver_tail` |
+| `/\s/`, `/\w/` | `is_ws` (`jstext::is_space`), `is_word_char` (`jstext::is_word`) |
+| `/^\w+$/` (PHP name) | the test in `bare_php_call` |
+| `/^[A-Za-z_]\w*$/` (Go name) | `is_go_name` |
+| `^\(\s*\*?\s*NAME\s*\)\s*\(` on the line from the column | `conversion_head` |
+| `/"(?:[^"\\]\|\\.)*"\|`[^`]*`/g`, replaced by spaces | `blank_strings`, `double_quoted_end` |
+| `(?<![\w.])NAME\b` | `holds_bare_name` |
+| the 19 keywords of `BARE_CALL_KEYWORDS` | `is_bare_call_keyword` |
+
+`isGoBareName`'s last step blanks the string literals of a line before it searches for the name. A line
+with no double quote and no backtick has nothing to blank, so the port searches the line itself and
+copies nothing (`go_bare_name`, step 6).
+
+### How it was proven
+
+`__tests__/kernel-resolve-bare-calls.test.ts` holds the port to the reference, answer for answer
+(`scripts/resolve-bare-calls-lib.mjs` cuts the reference's functions out of `name-matcher.ts` by name
+and evaluates them as the build compiles them). The counts below are the final file's: the file
+prints the queries each comparison made, in one run with the counts written out. The three final runs
+of the file passed after it. For the bare-call and PHP steps: 2,868 queries on the
+written bare-call lines and 1,410 on the written PHP-call lines (each with the odd columns of its line),
+648 on the family shapes, 252, 72 and 90 on the text lines of the three steps read through `readFile`,
+the grid of every line of up to three tokens of the vocabulary and up to four of a small one at every
+column (14,877,176 bare and 7,438,588 PHP queries), 20,000 random lines in four languages for both
+steps, and 20,000 timed queries on a 200-unit line for each step, which must take under 2 seconds. For
+`isGoBareName`: 852 queries on the written Go lines (with the odd columns), 32 queries on two-line texts,
+11,565,534 grid queries, 20,000 random Go lines, and 20,000 timed queries. The timings (under 1 ms for
+the bare and PHP steps, 7.78 to 7.93 ms for Go) are from the earlier final runs of the same timed
+queries; the final runs print no timings. Growth has five checks of its own, described below.
+
+`scripts/resolve-bare-calls-proof.mjs projects` runs every source file of 47 open-source projects through
+the three functions: every identifier of every line at its own column, one left and one right, as a call
+and as a non-call, with the CRLF copies. The runs compared:
+
+| Run | Files | Lines | `bareCall` queries | `barePhpCall` queries | `goBareName` queries | Differences |
+|---|---|---|---|---|---|---|
+| 1 | 5,851 | 750,144 | 19,692,492 | 399,906 | 1,478,052 | 0 |
+| 2 | 5,851 | 2,113,079 | 56,842,836 | 0 | 878,208 | 0 |
+| 3 | 5,847 | 1,275,611 | 36,969,762 | 0 | 0 | 0 |
+| 4 | 5,824 | 1,013,307 | 32,551,596 | 2,138,166 | 0 | 0 |
+| All | 23,373 | 5,152,141 | 146,056,686 | 2,538,072 | 2,356,260 | 0 |
+
+Two projects of the 47 hold no file the three functions read. Two projects of more than 3,000 files
+(prettier and effect) are sampled to 3,000 files each by a seeded generator. A file over 2 MB is skipped.
+
+The planted faults, one at a time, each followed by a run of the test file. Twelve faults were planted in `receiver_less_call` and `bare_php_call`, and all twelve made the file fail; eleven were planted in `go_bare_name`, nine made the file fail (the seventh only after a written query was added for it), and two change no answer. On the port, two faults broke the quote test of `go_bare_name` step 6: (a) reads only the double quote, and (b) reads only the backtick. Each made the file fail on an answer. On the growth shapes, a copy of the whole line
+at the top of `receiver_less_call` (c) makes the shape (i) checks of `bareCall` and `goBareName` fail on
+their ratio, and the same copy at the top of `bare_php_call` (d) makes the `barePhpCall` check fail. Two of the
+eleven faults planted on `isGoBareName` earlier change no answer the file can reach, and they are
+equivalent to the reference: taking the minimum of the column and the length in the non-call branch (a name is never at a
+column past the end), and reading the call line where the reference does not, which differs only in a
+trailing `\r` that no read of the line sees.
+
+### Growth
+
+Each row is 20,000 queries on one line, least of three for each engine; the port's time is the least of
+three readings of one frame of a batch, times the number of batches (the batches are equal).
+
+The sizes are counts of the shape's unit: repeats of `x ` (two UTF-16 units each, so the word before the
+name is one letter) for shapes (i) and (ii), characters for (iii) and (iv), letters or spaces for (v) and
+(vi). The times are milliseconds for 20,000 queries on one line, least of three, for each engine. Shapes
+(v) and (vi) run to 20,000 only.
+
+| Step | Shape | Engine | 200 | 2,000 | 20,000 | 200,000 |
+|---|---|---|---|---|---|---|
+| bareCall | (i) | port | 0.47 | 0.42 | 1.73 | 1.35 |
+| bareCall | (i) | reference | 2.28 | 2.28 | 2.19 | 2.39 |
+| bareCall | (ii) | port | 0.45 | 0.42 | 1.46 | 1.49 |
+| bareCall | (ii) | reference | 2.33 | 2.26 | 2.48 | 2.39 |
+| bareCall | (iii) | port | 0.06 | 0.07 | 0.07 | 0.08 |
+| bareCall | (iii) | reference | 0.11 | 0.11 | 0.12 | 0.12 |
+| bareCall | (iv) | port | 0.06 | 0.07 | 0.07 | 0.08 |
+| bareCall | (iv) | reference | 0.12 | 0.13 | 0.11 | 0.11 |
+| bareCall | (v) | port | 4.80 | 44.95 | 434.29 | not run |
+| bareCall | (v) | reference | 54.72 | 530.97 | 4677.09 | not run |
+| bareCall | (vi) | port | 4.57 | 43.97 | 427.57 | not run |
+| bareCall | (vi) | reference | 50.46 | 496.71 | 4976.97 | not run |
+| barePhpCall | (i) | port | 0.40 | 0.35 | 1.25 | 1.29 |
+| barePhpCall | (i) | reference | 1.67 | 1.68 | 1.63 | 1.45 |
+| barePhpCall | (ii) | port | 0.32 | 0.56 | 1.24 | 1.54 |
+| barePhpCall | (ii) | reference | 1.49 | 1.45 | 1.49 | 1.49 |
+| barePhpCall | (iii) | port | 0.02 | 0.03 | 0.03 | 0.03 |
+| barePhpCall | (iii) | reference | 0.05 | 0.11 | 0.04 | 0.05 |
+| barePhpCall | (iv) | port | 0.02 | 0.03 | 0.03 | 0.04 |
+| barePhpCall | (iv) | reference | 0.05 | 0.09 | 0.05 | 0.05 |
+| barePhpCall | (vi) | port | 4.57 | 43.64 | 426.83 | not run |
+| barePhpCall | (vi) | reference | 50.42 | 489.98 | 4892.92 | not run |
+| goBareName | (i) | port | 0.93 | 1.06 | 2.61 | 2.65 |
+| goBareName | (i) | reference | 2.82 | 2.75 | 2.70 | 2.62 |
+| goBareName | (ii) | port | 0.88 | 1.08 | 2.56 | 3.22 |
+| goBareName | (ii) | reference | 2.26 | 2.62 | 2.59 | 2.61 |
+| goBareName | (iii) | port | 8.32 | 82.13 | 804.20 | 7993.91 |
+| goBareName | (iii) | reference | 5.47 | 19.92 | 160.38 | 1570.45 |
+| goBareName | (iv) | port | 10.27 | 99.90 | 983.89 | 9732.25 |
+| goBareName | (iv) | reference | 15.63 | 114.78 | 1124.00 | 11035.34 |
+| goBareName | (v) | port | 4.86 | 44.55 | 435.40 | not run |
+| goBareName | (v) | reference | 54.92 | 530.76 | 4744.50 | not run |
+| goBareName | (vi) | port | 4.87 | 45.66 | 438.22 | not run |
+| goBareName | (vi) | reference | 52.46 | 508.06 | 4967.88 | not run |
+
+Plainly, from the table: the time of shapes (i) and (ii) does not grow with the line, in either
+engine. The time of shape (v), where the word before the name is the whole line, grows with that word,
+and the time of shape (vi), blanks before the name, grows with the blanks, in both engines: each walks
+back over what precedes its name. Neither makes a line of many calls slow: each call walks only the
+blanks and the one word before its own name, and no two calls of a line share them, so the calls of one
+line together read it at most once. The last branch of `isGoBareName`, for a non-call whose name is not
+at its column (shape (iii)) and for a line with an unclosed quote (shape (iv)), reads the whole line,
+once a question, in both engines. So the time grows with the line only where a question walks back over
+a word or over blanks (shapes (v) and (vi)), or where the last branch of `isGoBareName` reads the whole
+line (shapes (iii) and (iv)).
+
+On the Go line of shape (iii) at 200,000 characters the port takes 7,994 ms and the reference 1,570 ms:
+the port's search for the name is the slower of the two, though both grow alike.
+## The supertypes a class's head names
+
+`declaredSupertypes` (name-matcher.ts) answers the names a class declaration says it extends or implements. For
+eleven languages it reads them from the lines of the class's own head: Pascal (`TFoo = class(TBase, IFoo)`), Ruby
+(`class Foo < Bar`), PHP (`extends`), the TypeScript family (TypeScript, TSX, JavaScript, JSX: `extends` in the
+head, type parameters and arguments left out), Python (the base list), and Java, C# and Kotlin (the clause after
+`extends` or `implements`, or after the first `:`). Dart, Swift, Objective-C and Scala ask the project by the
+class's name; those are the supertypes a type's declarations name (a separate module), and the dispatcher joins them later.
+
+The port is `codegraph-kernel/src/resolve/head_supertypes.rs`, leaves over the kernel's `Context`: the core
+`head_supertypes_of` takes the lines directly, and `head_supertypes` is the core on the lines a context gives. The
+debug step `headSupertypes` frames a batch: the batch's reference side gets getFileLines (each file crosses as its
+lines) or only readFile (each file crosses as its text, which the port splits with the splitter `lines_of` uses).
+The port keeps no memo: the reference's memo only remembers answers that are pure functions of the class and its
+file, so each question is answered afresh.
+
+### Quirks kept
+
+- JavaScript's `slice` on the start line: a start line of 0 reads the last lines of the file (`slice(-1, …)`), and a
+  start past the file reads nothing. Python is different: its pythonBaseList reads `lines[startLine - 1]`, so
+  start line 0 never holds a name.
+- Python's base list is read from the head line to the larger of the end line and the start line; a comment is cut
+  after the last line terminator of its text (a `#` before a lone CR stays); the brackets inside the list are
+  removed innermost first (an unmatched `[` survives, so `class A(B[C):` gives B and C).
+- The Java family's head is the nine lines from the start line joined by spaces, so a `//` comment takes the rest
+  of the nine lines, and a `/* … */` comment is closed by a `*/` starting at least two units after its `/*` (`/*/`
+  is not closed by itself). The names are a capital letter starting a run of word units anywhere, also inside a
+  word (`myList, Other` gives List and Other).
+- TypeScript's head: a `>` directly after `=` (an arrow) does not close a type-argument list.
+
+### What the port reads once where the reference reads again
+
+The reference's bracket removal runs its regular expression again until no bracket group is left; the port takes
+the bracket pairs with one stack and removes them in one pass. The assignment and call cuts of Python judge each
+run of word units once: a run that is not followed by the pattern fails at every start inside it alike, so it is
+passed over whole. The Java family's comment search remembers how far a failed `/*` search read: every `/*` before
+the line terminator that stopped it fails the same way, so a head of many unclosed comments takes time linear in
+its length. Each of these is held by a growth test (see Growth).
+
+### Counts
+
+The proof (`scripts/resolve-head-supertypes-proof.mjs`, `projects` mode) indexed 45 real projects in the eleven
+languages (the Pascal, Ruby, PHP, WordPress, TypeScript and JavaScript, Python, Java, C# and Kotlin folders of the
+project corpus; WordPress with 3,000 files at most). It asked every class-like node (kinds class, interface, struct,
+trait, enum, record, module) of 19,276 files: 59,511 classes, each asked three ways (as written, with CRLF texts,
+and without getFileLines): 178,533 questions, of which 87,828 answers hold a name. Differences: 0 in every run.
+
+| Language | Classes asked (as written) |
+|---|---:|
+| Pascal | 5,042 |
+| Ruby | 5,103 |
+| PHP | 2,391 |
+| TypeScript | 2,699 |
+| TSX | 374 |
+| JavaScript | 7,180 |
+| JSX | 562 |
+| Python | 6,167 |
+| Java | 7,829 |
+| C# | 10,700 |
+| Kotlin | 11,464 |
+
+The test file (`__tests__/kernel-resolve-head-supertypes.test.ts`, 16 tests) holds the written rows: 28 Pascal,
+Ruby and PHP rows, 15 TypeScript-family rows (each through TypeScript, TSX, JavaScript and JSX), 16 inner-name rows
+(two with lone surrogates), 53 Python and Java-family rows (eight of them written to separate the planted faults).
+The generated questions: 20,000 heads per language for Pascal, Ruby, PHP and TypeScript at three start lines and
+three names (720,000 questions, in a looser and a tighter half), 20,000 each for Python, Java, C# and Kotlin (720,000
+more), CRLF and no-getFileLines sets of 5,000 heads each per language (720,000 questions), tsx, javascript and jsx at
+2,000 heads each (54,000), the inner names on 200,000 texts, the TypeScript class head and the two Python and
+Java-family leaves on 200,000 texts each. In the tighter half of each language over a fifth of the answers hold a
+name (measured with the reference alone: Pascal 35.9%, Ruby 31.4%, PHP 45.4%, TypeScript 41.6%, Python 22.2%, Java
+53.9%, C# 50.7%, Kotlin 47.2%; Python's rate is capped because its start line 0 never holds a name).
+
+### Planted faults
+
+Sixteen faults in the names, Pascal, Ruby, PHP, TypeScript-family and dispatcher rules, each applied alone to the port,
+built, and run against the test file: each failed a test on an answer, and the file was restored after each. Twenty
+faults in the Python and Java-family rules: eighteen fail a test on an answer; two are speed faults, and the
+growth tests catch them on their ratios: a bracket removal repeated until nothing changes (the plain way, innermost
+group by group), and a comment search started again from each `/*`. A copy of the reference with one line of the
+class head changed also fails on answers.
+
+### Growth
+
+The growth tests measure the port's `time:headSupertypes` on one question, the least of three sums of four runs,
+at 2,500, 10,000 and 40,000 units, in four shapes: Python nested brackets, a Python base list with no `=`, a Java
+run of capitals with no follower, and Java comments that never close (`/* ` repeated, a space after each opener: a
+`/*` repeated with no space closes itself at each `*/` it forms). Each step's ratio must stay under 10, and the
+largest size under 3 seconds. The ratios are judged off Windows only: there a reading follows the memory a call
+touches, so a ratio between sizes misreads.
+
+The growth readings of the port (taken once under a strict heavy ticket):
+
+| Shape | 2,500 | 10,000 | 40,000 | Ratios |
+|---|---:|---:|---:|---:|
+| Python nested brackets | 0.065 ms | 0.247 ms | 0.889 ms | 3.79, 3.60 |
+| Python base list, no `=` | 0.170 ms | 0.632 ms | 2.490 ms | 3.72, 3.94 |
+| Java run with no follower | 0.057 ms | 0.213 ms | 0.817 ms | 3.71, 3.84 |
+| Java comments, never closed | 0.268 ms | 1.045 ms | 4.205 ms | 3.90, 4.02 |
+
+Each shape grows with the size (a 4x step is about 4x), where the faults above grow about 16x.
+
+### Speed
+
+Twenty thousand questions on one file of 20,000 one-line classes answer under five seconds in the port, for Python
+and for Java (`time:headSupertypes`); the timed test is in the test file.
+
+### Not verified
+
+Linux and Windows. The growth ratios are not judged on Windows (see Growth).
+## Ruby's ancestry
+
+`src/resolution/name-matcher.ts` answers four questions about Ruby declarations from a context: what
+a class or module mixes in, and its superclass (`rubyMixinsOf`); the ordered ancestors of a namespace
+(`rubyAncestry`); the methods an owner declares under a name (`rubyMethodsOf`); and the class method a
+class answers past its own (`findRubyClassMethod`). The port is `resolve/ruby_ancestry.rs`. Like the
+Dart and Rust scope modules it is a set of leaves over the kernel's `Context` trait: nothing is
+routed, no file under `src/` changed, and the crate holds no state of its own. The reference keeps four
+memos per context; the port keeps the same four in a `RubyMemos` that the caller owns and passes to
+each call (see "Its memos" below).
+
+| Reference | Port | Answer |
+|---|---|---|
+| `rubyTestSuite`, `isRubyDeclarationVisible`, `rubyRunOf` | `ruby_test_suite`, `is_ruby_declaration_visible`, `ruby_run_of` | `Option<String>`, `bool`, `String` |
+| `rubyNamespacesNamed`, `rubyConstantQn`, `isRubyNamespace` | `ruby_namespaces_named`, `ruby_constant_qn`, `is_ruby_namespace` | the namespace nodes in the context's order; the qualified name |
+| `rubyMixinsOf(decl, ctx)` | `ruby_mixins_of(decl, ctx, memos)` | `Rc<RubyMixins>`: `prepended`, `included`, `extended`, `extended_when_included`, `superclass` |
+| `rubyAncestry(qn, ctx, instance, from)` | `ruby_ancestry(qn, ctx, memos, instance, from)` | `Rc<Vec<String>>`, the ancestors without repeats |
+| `rubyMethodsOf(owner, name, ctx, from)` | `ruby_methods_of(owner, name, ctx, memos, from)` | the method nodes, in the context's order |
+| `findRubyClassMethod(qn, name, ctx, from)` | `ruby_class_method_of(qn, name, ctx, memos, from)` | `Option<Rc<Node>>` |
+
+The debug step `rubyAncestry` answers each of them as JSON (the calls `testSuite`, `visible`,
+`namespacesNamed`, `constantQn`, `mixinsOf`, `ancestry`, `methodsOf` and `classMethodOf`), and
+`time:rubyAncestry` runs the same calls with the context built before the clock starts. The debug step
+builds its own index of the context's nodes by id, before the clock too (the first node of an id wins), and its
+`mixinsOf` call finds the declaration there: a call costs the same at any node count. The index is the step's
+lookup, not the reference's, and it changes no answer. A declaration's
+lines are read as the reference reads them: the context's lines when it has them, else the file's text
+split on `\r?\n` (`ruby_lines`).
+
+### The patterns
+
+Five matchers are written by hand, each beside its JavaScript source, none through the regex layer:
+
+- the suite folders, `/(?:^|\/)(?:tests?|specs?)\//`, and the code folders, `/(?:^|\/)(?:lib|app)\//`:
+  the first `test/`, `tests/`, `spec/` or `specs/` folder of a path, at its start or after a slash, and
+  whether a `lib/` or `app/` folder comes before it, up to and including the slash that closes it;
+- the superclass, `/^\s*class\s+[\w:]+\s*<\s*(::)?([A-Z][\w:]*)/`, on the declaration's first line;
+- the opener of a concern block, `/^(\s*)included\s+do\b/`, and its closer: the reference builds
+  `new RegExp("^" + blanks + "end\\b")` for each opener, and the port compares the line with the
+  opener's own blanks, the word `end` and a word boundary;
+- the mixin line, `/^\s*(include|extend|prepend)\s+([A-Z:][\w:]*(?:\s*,\s*[A-Z:][\w:]*)*)(?![\w:]|\s*[.(])/`.
+
+The mixin line gives a name back in one way only. Its list of names is read as far as it goes, and the
+lookahead then asks that the next unit be neither a name unit nor a `.` or a `(` after blanks. Where it
+is a `.` or a `(`, the engine gives back the last `, Name` of a list of two or more names (`include A, B.c`
+mixes in `A` alone), and a list of one name fails (`include A.new` and `include A (x)` mix in nothing).
+The port reads the longest list and does the same in `mixin_line`: it drops the last name of a list of
+two or more when a `.` or a `(` follows, and gives no match otherwise.
+
+### Its memos, and that no answer depends on their order
+
+The reference keeps four memos per context: the mixins of a declaration by its id (`RUBY_MIXINS`), the
+ancestors by instance, the run of `from` and the qualified name (`RUBY_ANCESTRY`), the owners of a method
+name (`RUBY_METHOD_OWNERS`), and the class method by the run of `from`, the qualified name and the name
+(`RUBY_CLASS_METHODS`). Each remembers a function of the context's data, so the answer to a question
+cannot depend on the questions asked before it. `RubyMemos` holds the four as `RefCell` maps and is
+`Default`; the caller owns it, and the debug step makes one for each call list, as the reference's memos
+live as long as its context. The test file asks the written models and the generated projects three
+ways (a fresh `RubyMemos` for each call, one for all calls in order, and one for all calls in reverse),
+and each way gives the reference's answers.
+
+The port keeps two more per-file reads in the same `RubyMemos`, for the same reason (a file is read once, not
+once per declaration): the file's lines (`lines_of`), and the `(start, end)` lines of its class and module
+nodes sorted by start line (`spans_of`, a stable sort). The nodes nested in a declaration are the spans between
+its first and last line, found by a binary search, and whether a line is inside one of them is one more
+search. The `included do` openers whose search found no `end` are kept by their indentation: a later opener
+with the same indentation searches a shorter stretch of the same lines up to the same limit, so it is not
+searched again.
+
+### Quirks kept
+
+- A nested class, of any language, hides its own lines from the enclosing declaration's mixin read: the
+  reference's `inNested` tests every class or module node of the file, whatever its language.
+- An `included do` whose `end` is indented differently never closes: an `extend` after it is not taken
+  into `extendedWhenIncluded`, though the lines after it still count as the class's own.
+- At most 250 names are ever seen by one ancestry, so a chain of 300 modules stops at the 250th.
+- A class written `::Name` is indexed under the name `::Name`, and `namespacesNamed('Name')` finds it
+  too; a constant written with a leading `::` in a mixin line or a superclass is looked up from the top
+  level.
+
+### How it was proven
+
+**The test file** (`__tests__/kernel-resolve-ruby-ancestry.test.ts`) runs the written models (every row
+of the mixin and superclass table, the `included do` shapes, CRLF text, a model without `getFileLines`,
+the paths of the suite table), and generated projects of 5 to 40 namespaces (300 with LF, 100 with CRLF,
+100 without `getFileLines`, seed 13) with every call each is held to. It was 17 of 17 when the port first
+landed, and 45 of 45 with the memos (`RubyMemos`); it is 76 of 76 at the final commit, the growth tests included
+(see "Growth"). The counts are from the logs of those runs.
+
+**The projects.** `scripts/resolve-ruby-ancestry-proof.mjs projects` indexes a copy of each project as the
+via-import harness does, with the route off, and reads its model: every Ruby class, module and method
+node, and the text of every `.rb` file. Its calls are: `mixinsOf` of every namespace; `namespacesNamed`
+and `ancestry` of every namespace name, with `instance` false and true, from absent and from the first
+production, test and spec file (the ones the project has); `methodsOf` of every owner and method name,
+with the same four `from`; and `classMethodOf` of every namespace with every name of the static methods
+and of the methods of the `ClassMethods` modules (300 at most, a seeded sample beyond that), from absent
+and from the first test file. The same model with CRLF texts and the same model without `getFileLines`
+are asked `mixinsOf` and `ancestry`. Each call list is one debug step, so the port's memos live for the
+whole project, as the reference's do.
+
+Eleven projects were asked this way, one process for each project's list: hanami (a framework with
+concerns), sinatra, devise, jekyll, minitest (a gem with a `test/` folder), factory_bot (a gem with a
+`spec/` folder), sidekiq, puma, rspec-core, rubocop and mastodon (an application). Each gave the same
+answers as the reference on every call, the CRLF texts and the model without `getFileLines` included:
+
+| Project | `.rb` files | Namespaces | Methods | Calls | CRLF / no `getFileLines` (`mixinsOf` and `ancestry`) | Differences |
+|---|---|---|---|---|---|---|
+| hanami | 265 | 431 | 727 | 24,690 | 1,427 / 1,427 | 0 |
+| sinatra | 147 | 269 | 836 | 56,579 | 1,789 / 1,789 | 0 |
+| devise | 197 | 361 | 679 | 45,575 | 1,951 / 1,951 | 0 |
+| jekyll | 162 | 333 | 1,042 | 50,195 | 1,497 / 1,497 | 0 |
+| minitest | 36 | 120 | 741 | 13,908 | 714 / 714 | 0 |
+| factory_bot | 135 | 127 | 314 | 4,036 | 523 / 523 | 0 |
+| sidekiq | 168 | 392 | 976 | 77,208 | 2,078 / 2,078 | 0 |
+| puma | 205 | 331 | 2,512 | 50,617 | 1,945 / 1,945 | 0 |
+| rspec-core | 233 | 466 | 1,297 | 92,477 | 2,266 / 2,266 | 0 |
+| rubocop | 1,800 | 3,696 | 8,439 | 302,934 | 10,194 / 10,194 | 0 |
+| mastodon | 3,368 | 2,503 | 8,492 | 545,472 | 16,747 / 16,747 | 0 |
+| **Total** (11) | **6,716** | **9,029** | **26,055** | **1,263,691** | | **0** |
+
+The calls by kind, over the eleven projects' main lists: `mixinsOf` 9,029, `namespacesNamed` 5,212,
+`ancestry` 32,102, `methodsOf` 79,792, `classMethodOf` 1,137,556. The two variant lists repeat
+`mixinsOf` and `ancestry` (41,131 calls each); 1,345,953 calls in all, none different.
+
+**rails is run on a sample.** Its 3,508 `.rb` files (10,854 namespaces, 7,575 of them with distinct
+names) were asked the same lists, except one: the class-method step asks 1,500 of the 7,575 qualified names,
+a seeded sample (seed 13), and the other steps ask all of them. The reference's `classMethodOf` scans every
+node of the context for each answer, so the full list (about three million calls) did not finish inside a
+5,400-second limit in an earlier run, and that run is not counted. The sampled run finished in 4,140 seconds
+with 1,200,909 calls and no difference, in its main lists and in both variants.
+
+**Planted faults.** Twelve faults were planted in the first port (one at a time, each caught or, for one,
+shown to change no answer) and fourteen in the memo port. Eleven of the first twelve were caught by the
+test file, and the twelfth changes no answer: the prefix check that a bare name is never tried is moved
+to the top of the loop, but both branches return the name, and the qualified-name check on it either
+returns the name or falls through to return it. The fourteen memo faults were each caught by two to
+seven tests and by the generated projects: a memo key that leaves out `instance`, one that leaves out
+the run of `from`, an ancestry that visits extended modules when `instance` is true, and so on. None of
+the fourteen changes no answer.
+
+**Planted faults in the reads.** Eight faults were planted in the port after its reads changed (one at a time,
+the intended copy restored and checked after each): the end filter of the nested classes dropped; a nested
+span taking the node's own end instead of the largest so far; the nested check strict on the start line; the
+`included do` search not kept by indentation; the mixin groups joined in line order, and then reversed with
+their names; one lines key for every file; the spans of every node kind. Six were caught on an answer by the
+existing tests. The `included do` search and the spans of every node kind were not, and each got a written model
+that the tests then hold (an `included do` that never closes, followed by one at another indentation that does,
+with an `extend` inside; an `include` line inside a method of the class). The test file also reads another copy
+of the reference, named by `CODEGRAPH_RUBY_ANCESTRY_REFERENCE`: with one line of that copy changed (`push` for
+`unshift` in `rubyMixinsOf`), 13 tests fail on an answer.
+
+### Growth
+
+`growth` asks four shapes at three sizes each, the reference and the port, the least of three readings
+each. A reference reading is taken on a fresh context; a size is not run for the reference when the size
+before it took over 30 seconds. An engine's steps are judged by the ratio of time to size: a step is in
+proportion when its time ratio stays under the size ratio raised to log 6 / log 4, which is a time ratio
+under 6 for 4 times the size. The shapes:
+
+- (i) one file of n classes, each `class C<i> < Base` with one `include M` line, and `mixinsOf` of every
+  class (n = 500, 2,000, 8,000);
+- (ii) a chain of n modules, each including the next (n = 50, 100, 200), and `ancestry` of the first,
+  asked 2,000 times with `from` a different file of one suite (`spec/`) each time;
+- (iii) one class of n lines that are all `included do`, with no `end`, and `mixinsOf` of the class
+  (n = 500, 2,000, 8,000);
+- (iv) one module of n nested classes of five lines each, the module's own `include` on its last line,
+  and `mixinsOf` of the module and of every class (n = 500, 2,000, 8,000).
+
+The reference is not changed. Its 4x steps in the first run are: `classes` 12.74 and 17.48, `includedDo` 5.05 and
+15.81, `nested` 15.64 and 17.37 (the second run, where it ran again: `classes` 13.02 and 17.44, `nested` 15.57 and 17.15).
+On `classes` and `nested` every step is 12.7 to 17.5, close to the square of 4 (16); `includedDo` grows more slowly at
+its first step (5.05). The port's time is below. Two runs under the heavy lock
+were taken: all four shapes, and then `classes` and `nested` again after the port's lookup of a declaration by
+id was built once per context. The reference figures are from the first run for every shape.
+
+| Shape | n | Calls | Reference, ms | Port, ms | Steps, reference | Steps, port |
+|---|---|---|---|---|---|---|
+| (i) classes | 500 / 2,000 / 8,000 | 500 / 2,000 / 8,000 | 22.4 / 285.6 / 4,991.3 | 0.61 / 2.55 / 10.73 | 12.7, 17.5 | 4.2, 4.2 |
+| (ii) chain (steps of 2x) | 50 / 100 / 200 | 2,000 each | 1.4 / 1.6 / 5.4 | 1.47 / 2.73 / 5.06 | 1.2, 3.3 | 1.9, 1.9 |
+| (iii) `included do`, no `end` | 500 / 2,000 / 8,000 | 1 | 3.8 / 19.2 / 303.0 | 0.02 / 0.08 / 0.29 | 5.1, 15.8 | 3.8, 3.8 |
+| (iv) module of nested classes | 500 / 2,000 / 8,000 | 501 / 2,001 / 8,001 | 27.9 / 435.6 / 7,567.3 | 0.77 / 2.97 / 12.55 | 15.6, 17.4 | 3.9, 4.2 |
+
+The steps are time ratios for a 4x step (for (ii), a 2x step): a step is in proportion under 6 for 4x and under
+2.45 for 2x. All answers were equal to the reference's at every size the reference ran, and every growth test
+passes: each step of the port is under ten for (i), (iii) and (iv), and under five for (ii).
+
+**The first reading of (i) and (iv).** In the first run the port's steps on (i) and (iv) from 2,000 to 8,000 were
+13.1 and 12.4, so the port grew with the square there too. The cause was the debug step's lookup of the
+declaration of each `mixinsOf` call: it scanned every node of the context, once per call, and (i) and (iv) ask
+one call per node. The lookup is now built once per context, and nothing else in the port changed; the steps
+are then 4.2 and 4.2 on (i), and 3.9 and 4.2 on (iv).
+
+**What the port keeps.** Per file, its lines and its sorted class and module spans, each read once; per
+declaration, the nested spans found by a binary search, and the `included do` openers whose search found no
+`end` by their indentation; the mixin lists are built as groups and joined once, in reverse order of lines. The
+growth of (iii), with one call, is the search of each opener for its `end`, which is now done once per indentation.
+
+**Undo checks.** Each growth test fails for its own reason when the change it measures is undone. With the old
+filter over every node of the file for each declaration put back, (i) and (iv) fail on their ratio from 2,000
+to 8,000 (17.1 and 16.4). With the search for every `included do` opener put back, (iii) fails (13.9 from 2,000
+to 8,000).
+
+## The supertypes a type's declarations name
+
+`src/resolution/name-matcher.ts` asks the project by a type's name for four languages: Dart
+(`dartHeadOf`, `dartSupertypesOf`), Swift (`swiftHeadOf`, `swiftDeclOf`), Objective-C
+(`objcSupertypesOf`) and Scala (`scalaSupertypesOf`). The port is `resolve/named_supertypes.rs`. Its
+functions are leaves over the kernel's `Context` trait: each reads the declarations of a name, keeps no
+memo, and is answered for its own inputs. Nothing is routed, and no file under `src/` changed. The
+dispatcher (`declaredSupertypes`), which routes a type to these readers, comes with the port of the
+other languages' heads; the debug step answers its call `declared` with `"notPortedYet"` until then.
+
+| Reference | Port | Answer |
+|---|---|---|
+| `dartHeadOf(decl, ctx)`, `dartSupertypesOf(name, ctx)` | `dart_head_of`, `dart_head_in`, `dart_supertypes_of` | `{supers, extension}`; the names in order, repeats kept |
+| `swiftHeadOf(decl, ctx)`, `swiftDeclOf(name, ctx)` | `swift_head_of`, `swift_head_in`, `swift_decl_of` | `{supers, extension}`; `{supers, projectType}` or `NotAnswered` |
+| `objcSupertypesOf(name, ctx)` | `objc_supertypes_of`, `objc_super_in` | the superclass of each `class` declaration, once each, then the system row; or `NotAnswered` |
+| `scalaSupertypesOf(name, ctx)` | `scala_supers_in`, `scala_supertypes_of` | the names in order, without the type's own name, `with` or `derives` |
+
+The debug step `namedSupertypes` answers the calls `dartHead`, `dartSupers`, `swiftHead`, `swiftDecl`,
+`objcSupers` and `scalaSupers`; `time:namedSupertypes` runs them with the context built before the clock
+starts. Two binary-frame steps, `dartHeadLines` and `scalaSupersLines` (and `swiftHeadLines`,
+`objcSuperLines`), answer one declaration's head or superclass from its lines, each text carried as UTF-16
+units, so a lone surrogate reaches the readers. A declaration's lines are read as the reference reads them:
+the context's lines when it has them, else the file's text split on `\r?\n` (Dart, Swift, Scala), or on
+`\n` alone (Objective-C, where a `\r` stays at a line's end).
+
+### The quirks the port keeps
+
+- `mixin` and `extension` are Dart kinds the reference lists in `DART_TYPE_KINDS`. No node carries
+  either kind today (the engine extracts a Dart mixin or extension as a `class`, and the kind list has
+  neither), so the port keeps both strings and no fault is planted for them.
+- Twelve names every JavaScript object inherits (`constructor`, `toString`, `__proto__` and ten more)
+  are read by the reference from plain objects. For Swift the reference throws; for Objective-C it puts a
+  value that is no name into its list. The port answers `NotAnswered` (`"notAnswered"` on the debug step)
+  exactly there, and answers the superclasses it finds for them as it does for any other name.
+- The line limits: a Dart head reads 41 lines from its start, a Swift head 21, a Scala head 13. An
+  Objective-C declaration has no limit: its superclass is the first `@interface` line of its span, and a
+  span of any length is read to its end.
+- The Objective-C lines are split on `\n` alone, so a `\r` at a line's end stays in the line; the
+  superclass name stops before it, and the answer does not change.
+
+### What is held to the reference
+
+Every comparison is an answer as JSON, reference against port, through the debug step on a data context.
+The test file holds the written rows of each language's table (Dart 18, Scala 14, Swift heads 23, Swift
+declarations 9, Objective-C 15), the written models of the quirks above, generated projects of each
+language (300 with LF, 100 with CRLF and 100 without `getFileLines`, seed 15 and 17), and 100,000 generated
+heads per leaf step (seed 16 for Dart and Scala, seed 18 for Swift and Objective-C), with lone surrogates,
+NULs, U+2028 and lone carriage returns among their units.
+
+The real projects are indexed by the engine in a temporary copy, and every node of the four languages is
+asked as the reference asks it: each type node's head, and each name a node of each language carries, as
+written, with CRLF texts, and without `getFileLines`. The sweep ran on six projects per language:
+
+| Language | Projects | Calls compared (three variants) | Differences |
+|---|---|---|---|
+| Dart | dio, flame, get_it, http, provider, riverpod | 104,229 Dart calls, 402 Objective-C and 348 Swift | 0 |
+| Swift | Kingfisher, RxSwift, SnapKit, swift-argument-parser, swift-nio, vapor | 94,878 Swift calls, 426 Objective-C | 0 |
+| Objective-C | IGListKit, MBProgressHUD, Masonry, ReactiveObjC, fmdb, pop | 14,169 Objective-C calls, 2,238 Swift | 0 |
+| Scala | cats, circe, fs2, scalafmt, scopt, upickle | 56,016 Scala calls | 0 |
+
+### The planted faults
+
+For the Dart and Scala readers, twenty-one faults were planted in the readers, the walks, the matchers and
+the line windows, one at a time; each made at least one test fail on an answer. The mixin kind is not planted
+(see above). For the Swift and Objective-C readers, nineteen faults were planted, one at a time. Eighteen
+made at least one test fail on an answer. One does not change an answer: reading the file split on
+`\r?\n` where the port splits on `\n` alone, because the superclass name stops before the `\r` and the
+line count is the same. One fault (the Objective-C table consulted by a Swift name) was
+replaced by one that changes an answer: the Objective-C table is never consulted, so `UIButton` answers
+nothing.
+
+### Growth
+
+The port's time is linear in the input, and each step of a 4x size is judged against a ratio under eight.
+Shapes: `one`, n one-line declarations of different names in one file, each asked; `same`, one name in n
+files, asked; `head`, one declaration whose head is n lines, its name asked 2,000 times. Times are the
+least of three readings, in milliseconds, on the strict heavy ticket:
+
+| Language | Shape | 500 | 2,000 | 8,000 | Port step ratios | Reference step ratios |
+|---|---|---|---|---|---|---|
+| Dart | one | 0.43 | 1.71 | 6.85 | 4.00, 4.02 | 11.51, 15.73 |
+| Dart | same | 0.45 | 1.83 | 7.35 | 4.04, 4.02 | 1.96, 4.17 |
+| Dart | head | 4.25 | 4.32 | 4.46 | 1.02, 1.03 | 1.71, 2.62 |
+| Swift | one | 0.45 | 1.81 | 7.15 | 4.04, 3.95 | 13.06, 15.69 |
+| Swift | same | 0.45 | 1.78 | 7.20 | 3.98, 4.05 | 3.92, 3.82 |
+| Swift | head | 2.49 | 2.53 | 2.65 | 1.02, 1.05 | 0.70, 2.49 |
+| Objective-C | one | 0.35 | 1.37 | 5.55 | 3.95, 4.05 | 15.61, 16.15 |
+| Objective-C | same | 0.38 | 1.51 | 6.17 | 3.99, 4.08 | 4.09, 4.04 |
+| Objective-C | head | 0.57 | 0.60 | 0.74 | 1.05, 1.23 | 1.75, 2.25 |
+| Scala | one | 2.03 | 8.46 | 35.05 | 4.16, 4.14 | 11.06, 14.03 |
+| Scala | same | 0.43 | 1.71 | 7.03 | 3.94, 4.11 | 4.07, 4.35 |
+| Scala | head | 3.21 | 3.27 | 3.37 | 1.02, 1.03 | 1.57, 2.27 |
+
+The reference is quadratic in shape `one`: each of its calls filters every node of the context. The port
+answers the same calls with an index, so its time follows the input. Shape `head` is flat in the port at
+every size, because a head is read only to its line limit; the reference reads its whole span. The
+largest port time, 35 ms, is well under the three-second bound.
+
+Two faults were planted to show that the growth tests can fail, each measured under the strict ticket and
+restored before the next. The growth tests run the intended port at 500, 2,000, 8,000, 32,000 and 128,000
+lines, in increasing order. Each step is held under eight (four times the size takes at most eight times as
+long), and a size whose least reading is over three seconds fails at once, with no larger size measured. The
+intended port's steps are 3.91 to 4.76 up to 128,000 for all four languages and both shapes.
+
+The first fault reads every line of the file at the top of each head reader. It fails shape one for Dart
+(steps 4.70, 9.46, 14.85, 14.98; 5,609 ms at 128,000), Swift (4.42, 9.09, 12.66, 15.01; 4,887 ms) and Scala
+(4.16, 5.20, 7.75, 12.10; 5,722 ms), and passes shape same. Scala's head reader grows more slowly, so its
+steps stay under eight until 128,000, where the bound catches it. A Dart shape-one test on this fault fails in
+3.4 seconds of test time, so a regression of this kind ends within a minute.
+
+The second asks a name's nodes again inside the loop over its declarations. It fails shape same for all four
+languages: Dart (steps 10.37, 22.62, 9.77, 64.06), Scala (13.19, 17.95, 9.68, 58.81), Swift (13.79, 16.76,
+12.02, 50.02), and Objective-C (15.71, 16.65, 10.93, then 3,388 ms at 32,000, over the bound).
+
+## Rust's module system, part one (the leaves)
+
+The first of three packages cut from the closure of `isRustNameInScope` (name-matcher.ts): the functions
+of the closure that call nothing not yet ported. `rust_modules.rs` ports them statement for statement, and
+`rustModules` (`json:rustModules`, `time:rustModules`) answers each on one input, through the debug step only.
+Nothing is routed: `RESOLVE` and `kernel-route.ts` are unchanged, and the route's timing is unchanged with it.
+
+**What is ported.** From `frameworks/cargo-workspace.ts`: `GLOB_CHARS`, `SKIP_DIRS`, `MAX_GLOB_WALK_DEPTH`,
+`getSection`, `extractQuotedValues`, `getArrayValue`, `parseTargetPaths`, `addCrateAlias`, `cleanPath`. From
+`name-matcher.ts`: `rustModuleDir`, `rustModuleName`, `rustJoin`, `rustParentDir`, `rustManifestDependencies`,
+`rustCrateDirOf` (with the crate graph's `fileCrate` kept), `rustUseTreeBindings`, `rustCodeBraces`,
+`isRustMacroBrace`, `rustBlockAt`, `rustBraceDepth`, `rustHasInlineModules`, `rustAttributesBefore`,
+`rustWalkKey`, `rustCfgChoice`, `rustEnumVariants`, `declaresRustVariant`, `rustImplLineAt`, `rustWrittenBare`,
+`isRustAssocBinding`, `rustQualifiedSelf`, `parseRustImplHeader`, and the constants `RUST_PRELUDE`,
+`RUST_STD_ROOTS`, `RUST_MODULE_ITEM_KINDS`, `RUST_ASSOCIATED_KINDS`, `RUST_MOD_DECL`.
+
+**What was reused.** The JavaScript string and regular-expression layer throughout: `jstext` (white space,
+`trim`, word and boundary tests, line terminators), `jspath::posix` (`basename`, `dirname`, `join`), `jsre` for
+every pattern (the reference's own source, kept beside each use), the `strip` step protocol (`steps`, `In`,
+`json_units`, `json_ints`), `node` and `data_context` for the context readers, and `context::Context`.
+`escapeRegExp` is not ported: the reference uses it to build a literal pattern, and the port matches the
+literal.
+
+**The memos.** The reference keeps `WeakMap<ResolutionContext, …>` constants. `Memo<K, V>` keeps a value under
+(session, key) and drops everything when the epoch moves, as `clearCaches()` does; `RustMemos` holds the
+memos whose value types this part states (RUST_CRATES, RUST_DEPENDENCIES, RUST_CRATE_GRAPHS, RUST_IMPL_HEADERS,
+RUST_SCOPED_REFS, RUST_FILES_BY_DIR). The memo constants left for parts two and three, each with the reference function that fills it: `RUST_PATH_DECLS` (`rustPathDeclsIn`), `RUST_PATH_LOADS` (`rustPathLoads`), `RUST_PATH_LOADERS` (`rustPathLoaders`), `NO_RUST_PATH_DECLS` (the shared empty answer of `rustReadPathDecls`, `rustPathDeclsIn` and `rustPathLoaders`), `RUST_USE_ITEMS` (`rustUseItems`), `RUST_VISIBLE_ITEMS` (`rustUseItemsAt`) and `RUST_GLOB_ITEMS` (`rustGlobItems`). Also left: `RUST_USES`, and `lastRustNameRead`, a `let` in the reference. The reference clears all of them in `clearNameMatcherMemos`; the port does not yet hold any of them.
+
+**How it was proven.** The reference is the TypeScript source, cut out by name and transpiled as the build
+compiles it (`scripts/resolve-rust-modules-lib.mjs`); every answer is canonical JSON text on both sides. Written
+cases cover each parser on the shapes the task names. Generated cases (seeded, `scripts/resolve-rust-modules-proof.mjs
+generated`) draw Rust texts, Cargo manifests, module lists, blocks, nodes and contexts from the generator's own
+alphabets; a generator that rarely reached a branch was reworked until each step's answers were varied.
+Real projects are read, never copied or indexed: each Rust file's names, braces, attributes, `use` trees, `impl`
+headers and lines, each manifest's sections, members and dependencies (`projects` mode). The growth of the four
+scanners is timed on 500, 2,000, 8,000 and 32,000 lines (`growth` mode and the test file's growth test, off
+Windows, under a strict heavy ticket).
+
+**Faults planted** (each fails a test; the file is restored from a pristine copy and compared after each one): a brace inside a string counted (fault 1: the string branch of the brace scanner no longer skips the string); `#[path …]` ignored; a cfg choice reversed; a renamed dependency read by its key; a memo kept across an epoch; and a whole-file read per call in the `rustBlockAt` step (fault 6). Faults 1 to 5 each made the module's Rust unit tests fail (cargo test rc 101, restored identical). Fault 6 is caught by the growth test under a heavy ticket: `rustBlockAt` read 0.02, 0.38, 5.84 and 92.67 ms at 500, 2,000, 8,000 and 32,000 lines, and the test's bound (8 times the last, with a 0.5 ms floor) failed at 8,000 lines; the file was restored identical.
+
+**Results.** On the final module (H4, after the helper reuse and the impl-line reader):
+
+- Generated cases: 3,000 seeded inputs for each of the 36 steps, 93,005 answers, 0 differences (`logs/h4-generated-3000.log`).
+- Real projects, read only (axum 309 Rust files, clap 337, regex 227, rustfmt 1,019, serde 208, syn 133): 351,628 answers, 0 differences.
+- Fuzzes of 200,000 random texts each, over the characters each scanner branches on: braces 0 differences; use trees 0 differences.
+- Rust unit tests of the module: 12 passed, 1 ignored (the benchmark `bench_bare`). Full kernel `cargo test --release`: 461 passed, 0 failed, 1 ignored (`logs/h4-cargo-full.log`).
+- The test file (31 tests) passed 31 of 31 under a light job (`logs/h4-test-file.log`). The strict heavy runs are waived for this package.
+- Growth, port in the test's own timing (the kernel's round trip and the reference's canonical JSON on both sides): `rustCodeBraces` 0.21, 0.21, 0.75 and 3.53 ms at 500, 2,000, 8,000 and 32,000 lines (step ratios 0.97, 3.65, 4.71); `rustBlockAt` step ratios 1.57, 3.28, 3.49; `rustUseTreeBindings` 0.70, 2.82, 10.98 and 43.18 ms against the reference's 1.06, 3.28, 7.78 and 45.02 (step ratios 4.01, 3.89, 3.93); `rustAttributesBefore` stays under 0.05 ms, below the bound's floor.
+- Bench, the Rust function alone against the reference function alone on the same texts (`bench_bare`, least of three): `rustCodeBraces` 0.02, 0.07, 0.27 and 1.07 ms against 0.13, 0.23, 0.73 and 3.37 ms; `rustUseTreeBindings` 0.24, 0.93, 3.74 and 15.12 ms against 0.59, 1.24, 4.66 and 26.45 ms. The port is faster than the reference on both at every size.
+- Reader of an impl header's line (`rust_impl_line_at`, 2,000 calls per size, `logs/h4-impl-line-growth.log`): 1.01, 2.32, 2.37 and 2.35 ms at 500, 2,000, 8,000 and 32,000 lines. The first version copied the file's lines on every call and grew with the file: 20.97, 89.79, 342.42 and 1,370.46 ms on the same run, where the growth test fails (`logs/h4-impl-line-growth-OLD.log`). The reader now uses the context's own line table and scans back from the query line only as far as the nearest header.
+- Per-call cost of `find` (`logs/h4-find-per-call.log`: 2,000 calls per size, each searching a text of that many lines for a pattern that never matches): 5.76, 19.93, 79.27 and 311.10 ms at 500, 2,000, 8,000 and 32,000 lines. Each `find` builds its text's search form, so its cost grows with the text it is given. No caller passes a file-sized text: the brace scanner's windows are 12 units, the other callers pass one line, one field or one path, and `rust_mod_decls` builds its text once. The doc comment on `find` says so.
+- Helpers: the port uses the kernel's own `json_units` and `json_ints` (`resolve/strip.rs`) and `find_units` (`preparse/ccpp.rs`) in place of local copies. The two split functions stay, because the Dart splitters are methods on their own line table, not slice helpers.
+- Each of the 26 patterns carries a line comment above it with its JavaScript source and flags, and the reference file it comes from (`name-matcher.ts` or `cargo-workspace.ts`); a script checked each one against the reference literal.
+- Kernel vitest, the whole `__tests__/kernel-` set, light job (`logs/h4-kernel-vitest.log`): 47 files passed, 3,490 tests passed, 4 skipped, 0 failed.
+
+**The earlier growth result, and its cause.** A light run had shown `rustCodeBraces` growing 10.5, 15.0 and 14.9 times per four times the lines. The reference grew linearly on the same texts (0.13, 0.24, 0.92 and 3.79 ms). The cause was in the shared regex layer: `JsText::ascii()` re-checked the whole text's UTF-8 on every search, and a scan that searches once per match paid for the whole text each time. The fix is its own commit, `c9145fa8`, which also carries the growth test for that layer (before: 0.80, 8.57, 153.64 and 2,428.25 ms, the test fails; after: 0.12, 0.47, 1.33 and 5.48 ms). The brace scanner was also rewritten by hand, since a regex search per match cost more than the scan itself. The use-tree scanner was rewritten the same way after the bare benchmark showed it slower than the reference.
+
+**Not in this package:** routing (`RESOLVE` is unchanged, and nothing reads these functions from the route yet), and the three parts that come after this one.
+
+## The name matcher's shared predicates, second half
+
+The second half of name-matcher.ts's shared core: the predicates and small matchers that every language's
+references run (`codegraph-kernel/src/resolve/nm_core_b.rs`). Nothing is routed: no TypeScript function calls
+these yet. Later Rust code calls them, and each is proven against its reference through the debug step
+`json:nmCoreB` (`scripts/resolve-name-matcher-core-b-lib.mjs`, `scripts/resolve-name-matcher-core-b-cases.mjs`, `scripts/resolve-name-matcher-core-b-written.mjs`,
+`scripts/resolve-name-matcher-core-b-proof.mjs`, `scripts/resolve-name-matcher-core-b-projects.mjs`, `__tests__/kernel-resolve-name-matcher-core-b.test.ts`).
+
+**Ported: 45 units.** `isDartChainLink`, `isDartMemberRead`, `isDartAnnotation`, `isUnnamedTestDouble`,
+`receiverLink`, `stdMethodNames`, `isStdMethodName`, `dartExtensionDecl`, `isDartUnnamedExtensionMember`,
+`isKotlinNumberBitwise`, `isVbScopedCall`, `isVbUnqualifiedName`, `phpSelfReceiver`, `rustNameSets`,
+`withoutImportNodes`, `callableNodes`, `endsAtScopeBoundary`, `isMethodOwnerKind`, `lastQualifiedSegment`,
+`isPathHolder`, `literalPlaceOf`, `objectLiteralOwnerOf`, `cppSpecializationPool`, `cppQualifierSpecializationPool`,
+`isUndeclaredTypeName`, `getInferScanStates`, `memoPatterns`, `anyReceiverPatterns`, `enclosingScopeStartLine`,
+`latestAround`, `isForeignReceiverSelfLoop`, `isPythonImportStatementModule`, `preferGoBuildTwin`,
+`rustChainedCallByName`, `rubyMethodsOfKindFirst`, `isUnresolvedJsMemberCall`, `namesExternalType`, `flatWord`,
+`splitCamelCase`, `pathProximityFromDirs`, `computePathProximity`, `isDecisiveSameFileMatch`, `sharedDirDepth`,
+`closestCopy`, `isReceiverLessSolidityCall`.
+
+**Not ported: seven units**, for a later port with their larger helpers. Each line names the helpers it needs
+that are not ported (sizes in lines):
+- `matchGoIndexedCall`: `goReceiverChainType` (84), `goChainLinks` (52).
+- `matchGoChainedCall`: `goReceiverChainType` (84), `goChainLinks` (52).
+- `matchGoBuiltinReceiverCall`: `goScopeIndex`, which reaches `readGoScopes` (114); ported only in the Go scopes port, not yet in this tree.
+- `matchJsStoreBindingCall`: `matchDestructuredStoreCall` (47), `matchSelectedStoreCall` (40).
+- `retargetSelfOverload`: `swiftOverloadForClosure` (53).
+- `isOutsideJsLocal`: `jsCodeWordSites` (44), reached through `jsFunctionLocalScope`.
+- `isKotlinSupertypeVisible`: `kotlinLambdaReceiver` (41), reached through `kotlinHierarchyAt`.
+
+**Helpers ported** (each under 40 lines, reached by the 45 units): `isReceiverLessDartCall`, `hasNoReceiverOnLine`
+(its memo dropped: the answer depends on the reference and the line only), `readNoReceiverOnLine`, the std-name
+sets, `literalPlaceOf`'s block reader (`holderExtent`, `readJsBlocks`, `jsOffset`, `jsBlockAt`), the C++
+template-argument readers (`cppTemplateArgumentsAfter`, `cppTemplateArgumentsEnd`, `splitCppTopLevel`,
+`cppTemplateArgumentKey`), the C++ template-parameter chain of cpp-type-aliases.ts (`cppTemplateParameters`,
+`collectTemplateHeader`, `addTemplateParameter`, `stripCppTemplateArguments`), the C# attribute and extension
+readers (`csharpPastAttributes`, `csharpDeclarationSource`, `isCsharpExtensionMethod`, `isCsharpExtensionElementCall`),
+Go's package clause and build constraints (`goPackageClause`, `goFileConstraint`, `goParseBuildExpr`,
+`goParsePlusBuild`, `goBuildTagHolds`, `GO_BUILD_TARGETS`), `enclosingScopeStartLine`'s `latestAround`, and the
+Kotlin, VB and PHP tables. The reference's own memos keyed by node, ref or file are not kept: each answer is a
+function of its inputs, so a fresh computation gives the same answer. Two are state, not cache:
+`getInferScanStates` keeps its map in the context's file memo, and `memoPatterns` keeps the reference's FIFO
+cap of 8,192 keys in a thread-local cache.
+
+**Reused from main**: the regular expressions of `jsre`, the JavaScript string helpers of `jsstring` and
+`jstext`, `strip` (`stripCommentsForRegex`, `blankStringContents`), `nodes_around` (`nodesAroundLine`),
+`jspath::posix` (`basename`, `dirname`), the DataContext and the `Context` seam.
+
+**Proof.**
+- Written cases: 326 over the 45 units, at least four each (CRLF texts, non-ASCII names, a file without the line,
+  a receiver on the line above, a Go build constraint, a Rust chain, a Dart extension, C++ template arguments
+  written with `->`): zero differences on the clean build.
+- Generated cases: 3,000 seeded inputs a unit, 135,000 in all, from generated projects of files, nodes and
+  references drawn from the shapes each unit reads, with the language each unit reads forced most of the time and
+  the references written as the calls of the text: zero differences on the clean build.
+- Real projects: the index of each project in its own copy, its real text, nodes and every call written in its
+  files. Thirteen projects (chi, Slim, guzzle, Twig, gson, junit4, zap, requests, black, hono, zod, Dapper, moshi),
+  4,650 cases each over the 31 units those inputs reach (the other 14 take a pattern list, a path or a text, and the
+  generated cases hold them): 60,450 cases, zero differences. The run prints one line per unit with its cases,
+  differences and true answers.
+- Rust unit tests: seven on the units of more than 20 lines and the memo cap, with expectations read off the
+  reference. The whole kernel, `cargo test --release`: 460 passed, 0 failed.
+- Growth, one case on a file of 500 to 128,000 lines, the median of five, under a strict heavy ticket: 19 units
+  (the ones that read a file's text or a list that grows with the project). Each step is between 3.38 and 4.87
+  times the last, and the largest time is 131.41 ms (`cppSpecializationPool` at 128,000 lines).
+  `cppSpecializationPool` was quadratic in the lines first (the file's lines were copied on every call); the lines
+  are shared now.
+- Planted faults: ten, one at a time, each build refused by the written proof, the generated proof, or (fault 10,
+  whole-line scan per call) the growth check. Each of the ten was refused in the final run.
+  The faults: a Dart receiver test inverted; a receiver test inverted in the no-receiver reader; camel case without
+  the acronym boundary; a Go build tag holding for iOS; latest-around ties broken the other way; a template argument
+  end not refusing `->`; the Dart extension's named test inverted; a closest-copy tie kept as unique; a shared
+  directory depth one short; and a whole-line scan per call. Fault 6 (`->`) was not refused by the first set of
+  cases; the written rows and the generator's C++ shapes now refuse it on both proofs. Fault 1 was missed by the first
+  generated run (no Dart answer was true in 3,000 cases); the generator now forces the language each unit reads.
+  Faults 4, 8 and 10 were also missed by earlier runs and are refused by the final run.
+
+**Two findings in the harness, not in the port.** Identity: the reference compares a node with the candidates
+by object, a case carries JSON, so a case gives the best node as the list's own object when the list holds it.
+Sets: the std-name list of Rust copied from the reference carried a comment's apostrophe as a name; the
+generator reads the sets without their comments.
