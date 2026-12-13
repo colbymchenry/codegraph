@@ -854,7 +854,7 @@ agents learn the `codegraph explore` command:
 - **Claude Code**
 - **Cursor**
 - **Codex CLI** — the Codex IDE extension reads the same config: a global install writes `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`), and a local install writes `.codex/config.toml`, which Codex uses only in a project you've marked as trusted. The optional [prompt hook](#codex-prompt-hook) goes in `hooks.json` beside it
-- **opencode** — MCP entry is OpenCode 2's `mcp.servers.codegraph` with `codemode: false` (keeps `codegraph_explore` on the native tool list; `codegraph install` migrates the older `mcp.codegraph` shape)
+- **opencode** — MCP entry is OpenCode 2's `mcp.servers.codegraph` with `codemode: false` (keeps `codegraph_explore` on the native tool list; `codegraph install` migrates the older `mcp.codegraph` shape). For an older embedded OpenCode that requires the v1 shape, set `CODEGRAPH_OPENCODE_LEGACY_MCP=1` when running `codegraph install` or `codegraph upgrade`. Keep the variable set for later upgrades too: without it, refresh migrates the entry to v2. The option refuses a config containing `mcp.servers`; it will not remove other servers or convert a v2 config to v1.
 - **Hermes Agent**
 - **Gemini CLI**
 - **Antigravity IDE**

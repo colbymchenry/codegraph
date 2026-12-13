@@ -3053,6 +3053,68 @@ describe('Installer targets — opencode native MCP shape (#1698)', () => {
 
   const configFile = () => path.join(tmpHome, '.config', 'opencode', 'opencode.jsonc');
 
+  it('keeps the legacy shape when explicitly requested for an older OpenCode host (#3761)', () => {
+    vi.stubEnv('CODEGRAPH_OPENCODE_LEGACY_MCP', '1');
+    try {
+      fs.mkdirSync(path.dirname(configFile()), { recursive: true });
+      fs.writeFileSync(configFile(), [
+        '{',
+        '  // preserve this comment',
+        '  "mcp": {',
+        '    "codegraph": { "type": "local", "command": ["old-codegraph"], "enabled": true },',
+        '    "other": { "type": "local", "command": ["other"], "enabled": true }',
+        '  }',
+        '}',
+      ].join('\n'));
+
+      const opencode = getTarget('opencode')!;
+      opencode.install('global', { autoAllow: true });
+      const text = fs.readFileSync(configFile(), 'utf-8');
+      const config = parseJsonc(text);
+      expect(text).toContain('// preserve this comment');
+      expect(config.mcp.codegraph).toEqual({
+        type: 'local', command: ['codegraph', 'serve', '--mcp'], enabled: true,
+      });
+      expect(config.mcp.other.command).toEqual(['other']);
+      expect(config.mcp.servers).toBeUndefined();
+      expect(opencode.install('global', { autoAllow: true }).files[0].action).toBe('unchanged');
+      expect(fs.readFileSync(configFile(), 'utf-8')).toBe(text);
+      const snippet = opencode.printConfig('global');
+      expect(snippet).toContain('"enabled": true');
+      expect(snippet).not.toContain('"servers"');
+      opencode.uninstall('global');
+      expect(parseJsonc(fs.readFileSync(configFile(), 'utf-8')).mcp.other).toBeDefined();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('writes the legacy shape on a fresh local install when requested (#3761)', () => {
+    vi.stubEnv('CODEGRAPH_OPENCODE_LEGACY_MCP', '1');
+    try {
+      const opencode = getTarget('opencode')!;
+      const file = opencode.install('local', { autoAllow: true }).files[0].path;
+      const config = parseJsonc(fs.readFileSync(file, 'utf-8'));
+      expect(config.mcp.codegraph.enabled).toBe(true);
+      expect(config.mcp.servers).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('refuses legacy mode when a native servers wrapper already exists (#3761)', () => {
+    vi.stubEnv('CODEGRAPH_OPENCODE_LEGACY_MCP', '1');
+    try {
+      fs.mkdirSync(path.dirname(configFile()), { recursive: true });
+      const original = '{"mcp":{"servers":{"other":{"type":"local","command":["other"]}}}}\n';
+      fs.writeFileSync(configFile(), original);
+      expect(() => getTarget('opencode')!.install('global', { autoAllow: true })).toThrow(/legacy/i);
+      expect(fs.readFileSync(configFile(), 'utf-8')).toBe(original);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('install writes mcp.servers.codegraph with disabled:false and codemode:false', () => {
     const opencode = getTarget('opencode')!;
     opencode.install('global', { autoAllow: true });
