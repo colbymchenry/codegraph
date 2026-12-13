@@ -461,3 +461,239 @@ fn searches_over_one_text_grow_linearly() {
         assert!(times[k] < 8.0 * prev, "each step under 8 times the last (ms per size: {times:?})");
     }
 }
+
+/// MEASUREMENT (not a check; run once and recorded in the commit):
+/// `cargo test --release -- --ignored measure_backref_under_i` on every ordered
+/// pair of code units (x, y), for `regress` with its `i` against the back
+/// reference `\1` of `(?=([\s\S])\1)`: `regress` says x is matched by the
+/// back reference when y matches it under its own `i`, and V8 when the
+/// Canonicalize of x and y are equal. Each unit x is one text of blocks
+/// `x y SEP`; the lookahead tests every position, so a match at a block's start
+/// is the pair (x, y). Prints the pairs where the two answers differ, the units
+/// they involve, and each one's V8 match class size.
+#[test]
+#[ignore]
+fn measure_backref_under_i() {
+    let version = std::env::var("MEASURE_VERSION").unwrap_or_else(|_| "16.0".to_owned());
+    let canon = crate::jsunicode::tables_for(&version).unwrap().canon_table().unwrap();
+    println!("BACKREF-MEASURE version {version}");
+    let flags = regress::Flags { icase: true, ..Default::default() };
+    let re = regress::Regex::with_flags(r"(?=([\s\S])\1)", flags).unwrap();
+    let mut class_size = vec![0u32; 0x1_0000];
+    for u in 0..0x1_0000usize {
+        class_size[usize::from(canon[u])] += 1;
+    }
+    let (from, to) = (std::env::var("MEASURE_FROM").ok().and_then(|s| s.parse().ok()).unwrap_or(0u32), std::env::var("MEASURE_TO").ok().and_then(|s| s.parse().ok()).unwrap_or(0x1_0000u32));
+    let mut differ: Vec<(u32, u32, bool, bool)> = Vec::new();
+    let mut pairs = 0u64;
+    let sep = 0xFFFFu16;
+    for x in from..to {
+        let x = x as u16;
+        let mut text: Vec<u16> = Vec::with_capacity(3 * 0x1_0000);
+        for y in 0..=0xFFFFu16 {
+            text.extend_from_slice(&[x, y, sep]);
+        }
+        let mut said = vec![false; 0x1_0000];
+        let mut s = 0usize;
+        while let Some(m) = re.find_from_ucs2(&text, s).next() {
+            let k = m.start();
+            if k % 3 == 0 {
+                said[usize::from(text[k + 1])] = true;
+            }
+            s = k + 1;
+        }
+        for y in 0..=0xFFFFu32 {
+            pairs += 1;
+            let v8 = canon[usize::from(x)] == canon[y as usize];
+            if said[y as usize] != v8 {
+                differ.push((u32::from(x), y, said[y as usize], v8));
+            }
+        }
+    }
+    println!("BACKREF-MEASURE x {from:#x}..{to:#x}: {pairs} ordered pairs, {} differ", differ.len());
+    let mut units: Vec<u32> = differ.iter().flat_map(|&(x, y, _, _)| [x, y]).collect();
+    units.sort_unstable();
+    units.dedup();
+    for u in &units {
+        println!("BACKREF-MEASURE unit {u:#06x} V8 class size {} canon {:#06x}", class_size[usize::from(canon[*u as usize])], canon[*u as usize]);
+    }
+    for (x, y, r, v) in differ.iter() {
+        println!("BACKREF-MEASURE pair x={x:#06x} y={y:#06x} regress={r} v8={v}");
+    }
+}
+
+/// `i` without `u` over non-ASCII units, with the Canonicalize table of Unicode
+/// 16.0: the closure of a set and its complement. The expectations were
+/// computed in Node (V8 12.4), never from the rule.
+#[test]
+fn ignore_case_over_non_ascii_units() {
+    let v = |s: &str, f: &str| JsRegex::with_unicode(s, f, None, "16.0").unwrap();
+    for (s, f, t, want) in [
+        ("é", "gi", "ÉéÈ", vec![(0, 1), (1, 2)]),
+        ("[é]", "gi", "éÉè", vec![(0, 1), (1, 2)]),
+        ("[^é]", "gi", "é É \u{17F}", vec![(1, 2), (3, 4), (4, 5)]),
+        ("\\u017F", "gi", "sSſ", vec![(2, 3)]),
+        ("[\\u0131]", "gi", "iIı", vec![(2, 3)]),
+        ("\\u0130", "gi", "iİı", vec![(1, 2)]),
+        ("[\\u0100-\\u017F]", "gi", "ā ſ ş", vec![(0, 1), (2, 3), (4, 5)]),
+        ("[\\u00E0-\\u00FF\\u0100]", "gi", "àÀāĀ", vec![(0, 1), (1, 2), (2, 3), (3, 4)]),
+    ] {
+        let re = v(s, f);
+        assert_eq!(spans(&re, t), want, "/{s}/{f} on {t:?}");
+    }
+    assert_eq!(v("é", "gi").tier(), Tier::Translated);
+    // No table without a Unicode version: a non-ASCII set has no exact tier, an ASCII one does.
+    assert!(JsRegex::new("é", "i").is_err());
+    assert!(JsRegex::with_unicode("é", "i", None, "17.0").is_ok());
+    assert!(JsRegex::with_unicode("é", "i", None, "99.0").is_err());
+    assert!(JsRegex::with_unicode("[a-z]", "gi", None, "99.0").is_ok());
+}
+
+/// The culprits of each held version (`jsunicode_canon`): ascending, each the only unit of its V8
+/// match class (a V8 class of one), and none in the private-use block the substitutes come from.
+#[test]
+fn culprits_are_singleton_classes_outside_the_block() {
+    for v in ["16.0", "17.0"] {
+        let t = crate::jsunicode::tables_for(v).unwrap();
+        let canon = t.canon_table().unwrap();
+        let mut size = vec![0u32; 0x1_0000];
+        for &c in canon {
+            size[usize::from(c)] += 1;
+        }
+        let culprits = t.culprits();
+        assert!(!culprits.is_empty(), "Unicode {v} holds culprits");
+        assert!(culprits.windows(2).all(|w| w[0] < w[1]), "Unicode {v}: ascending");
+        for &d in culprits {
+            assert_eq!(size[usize::from(canon[usize::from(d)])], 1, "Unicode {v}: {d:#06x} has a V8 class of one");
+            assert!(!(0xE000..=0xF8FF).contains(&d), "Unicode {v}: {d:#06x} is outside the block");
+        }
+    }
+}
+
+/// `i` without `u` with a back reference, tier 2 on the text with the culprits replaced (Unicode
+/// 16.0). The expectations were computed in Node (V8 12.4), never from the rule.
+#[test]
+fn back_references_under_i_substitute_the_culprits() {
+    for (s, t, want) in [
+        ("(s)\\1", "sſ sS ſs", vec![(3, 5)]),
+        ("(\\u00E9)\\1", "éÉ éé ÉÉ", vec![(0, 2), (3, 5), (6, 8)]),
+        ("(\\w)\\1", "ſſ ss kK", vec![(3, 5), (6, 8)]),
+        ("(\\w)\\1", "\u{131}\u{131} ii I\u{131}", vec![(3, 5)]),
+        ("(\\w)\\1", "Ii ſſ", vec![(0, 2)]),
+        ("(\\w)\\1", "II ſſ Ii", vec![(0, 2), (6, 8)]),
+        ("(.)\\1", "\u{E000}\u{E000}\u{17F}\u{17F}\u{E000}\u{17F}", vec![(0, 2), (2, 4)]),
+        ("(.)\\1", "\u{E000}\u{17F}\u{E001}\u{E001}", vec![(2, 4)]),
+        // A letter that is no culprit (U+1F88 is the upper case regress folds U+1F80 onto, and it is not in the cover).
+        ("(\\u1F88)\\1", "\u{1F88}\u{1F80} \u{1F88}\u{1F88}", vec![(3, 5)]),
+        ("([\\s\\S])\\1", "ſſ\u{131}\u{131}", vec![(0, 2), (2, 4)]),
+    ] {
+        let re = JsRegex::with_unicode(s, "gi", None, "16.0").unwrap();
+        assert_eq!(re.tier(), Tier::Fallback, "/{s}/gi");
+        assert_eq!(spans(&re, t), want, "/{s}/gi on {t:?}");
+    }
+    // A text holding no culprit is read as it is.
+    let re = JsRegex::with_unicode("(a)\\1", "gi", None, "16.0").unwrap();
+    assert_eq!(spans(&re, "aA aa"), vec![(0, 2), (3, 5)]);
+}
+
+/// The gate: a set holding a culprit must hold every unit; a set holding part of the block, or
+/// the block without every culprit, is refused; a literal is a set of one unit.
+#[test]
+fn back_reference_gate_refusals() {
+    for s in [
+        "(a)\\1\\u0131",
+        "(a)\\1[\\u0131]",
+        "(a)\\1[^\\u0131]",
+        "(a)\\1[\\u0100-\\u017F]",
+        "(\\u017F)\\1",
+        "(a)\\1[\\uE000]",
+        "(a)\\1[\\uE000-\\uF8FF]",
+        "(a)\\1[^\\uE000-\\uF8FF]",
+        "(a)\\1[\\uE000-\\uF8FF\\u0131]",
+    ] {
+        let e = JsRegex::with_unicode(s, "gi", None, "16.0").err().unwrap_or_else(|| panic!("/{s}/gi kept a tier"));
+        assert!(e.0.starts_with("no exact tier"), "/{s}/gi: {e:?}");
+    }
+    // Refused: a literal of a culprit (the set holds a culprit and not every unit).
+    for s in ["(\\u1F80)\\1", "(\\uA7CE)\\1", "(\\u0131)\\1"] {
+        let e = JsRegex::with_unicode(s, "gi", None, "16.0").err().unwrap_or_else(|| panic!("/{s}/gi kept a tier"));
+        assert!(e.0.starts_with("no exact tier"), "/{s}/gi: {e:?}");
+    }
+    // Refused: a class escape whose set is the complement of a class (it holds the culprits, not every unit).
+    for s in ["(a)\\1\\W", "(a)\\1\\S"] {
+        let e = JsRegex::with_unicode(s, "gi", None, "16.0").err().unwrap_or_else(|| panic!("/{s}/gi kept a tier"));
+        assert!(e.0.starts_with("no exact tier"), "/{s}/gi: {e:?}");
+    }
+    // Accepted: sets with no culprit and no block, a set of every unit, a negated class of none of them.
+    for s in ["(a)\\1[^a]", "(a)\\1\\w", "(a)\\1\\s", "([\\s\\S])\\1", "(a)\\1[\\x00-\\uFFFF]", "(a)\\1[^\\uFFFF]"] {
+        assert_eq!(JsRegex::with_unicode(s, "gi", None, "16.0").unwrap().tier(), Tier::Fallback, "/{s}/gi");
+    }
+}
+
+/// `JsText::units16_subst`: each culprit of the text gets its own block unit, in order, that the
+/// text does not hold; a text without a culprit is None.
+#[test]
+fn substitutes_are_one_unit_each() {
+    let culprits: &'static [u16] = crate::jsunicode::tables_for("16.0").unwrap().culprits();
+    let t = crate::jsre::JsText::from_str("aſ\u{E000}ı\u{E001}");
+    let sub = t.units16_subst(culprits).expect("the text is answered").expect("the text holds culprits");
+    let d: Vec<u16> = culprits.iter().copied().filter(|c| [0x17F, 0x131].contains(c)).collect();
+    assert_eq!(d.len(), 2);
+    // The culprits in ascending order take the block's free units in order: U+0131 (ı) the first
+    // (U+E002, since the text holds U+E000 and U+E001), U+017F (ſ) the second (U+E003).
+    assert_eq!(sub[1], 0xE003);
+    assert_eq!(sub[3], 0xE002);
+    assert_eq!(sub[2], 0xE000);
+    assert_eq!(sub[4], 0xE001);
+    assert!(matches!(crate::jsre::JsText::from_str("abc").units16_subst(culprits), Ok(None)));
+}
+
+/// The private-use block the substitutes come from: each of its units is its own V8 match class, and
+/// the one measured back-reference relation of regress (no disagreeing pair involves the block) holds for
+/// a sample of its units across every code unit (the exhaustive pass is `measure_backref_under_i`).
+#[test]
+fn private_use_block_is_its_own_class() {
+    for v in ["16.0", "17.0"] {
+        let t = crate::jsunicode::tables_for(v).unwrap();
+        let canon = t.canon_table().unwrap();
+        let mut size = vec![0u32; 0x1_0000];
+        for &c in canon {
+            size[usize::from(c)] += 1;
+        }
+        for p in 0xE000..=0xF8FFusize {
+            assert_eq!(usize::from(canon[p]), p, "Unicode {v}: U+{p:04X} is its own Canonicalize");
+            assert_eq!(size[p], 1, "Unicode {v}: U+{p:04X} has a V8 class of one");
+        }
+    }
+    let flags = regress::Flags { icase: true, ..Default::default() };
+    let all: Vec<u16> = (0..=0xFFFFu32).map(|c| c as u16).collect();
+    for p in (0xE000..=0xF8FFu32).step_by(101) {
+        let re = regress::Regex::with_flags(&format!("[\\u{{{p:X}}}]"), flags.clone()).unwrap();
+        let hits: Vec<usize> = re.find_from_ucs2(&all, 0).map(|m| m.start()).collect();
+        assert_eq!(hits, vec![p as usize], "regress matches only U+{p:04X} under i");
+    }
+}
+
+/// A text holding every unit of the substitutes' block and a culprit has no substitute for the culprit:
+/// the text is refused (`Exhausted`, `falls_back_on` true for a tier-2 pattern), with no panic and no
+/// answer. A text with 40 block units free (more than the culprits need) is answered exactly. The
+/// expectation was computed in Node (V8 12.4).
+#[test]
+fn exhausted_substitutes_refuse_the_text() {
+    use crate::jsre::text::Exhausted;
+    let culprits = crate::jsunicode::tables_for("16.0").unwrap().culprits();
+    let block: Vec<u16> = (0xE000..=0xF8FFu32).map(|c| c as u16).collect();
+    let mut full = block.clone();
+    full.extend([0x0131, 0x0131]);
+    let t = JsText::from_units(&full);
+    assert_eq!(t.units16_subst(culprits), Err(Exhausted));
+    let re = JsRegex::with_unicode("(.)\\1", "gi", None, "16.0").unwrap();
+    assert!(re.falls_back_on(&t), "a tier-2 pattern is refused for the text");
+    assert_eq!(re.find_at(&t, 0, false), None, "no answer, no panic");
+    let mut part: Vec<u16> = block[..block.len() - 40].to_vec();
+    part.extend([0x0131, 0x0131]);
+    let t2 = JsText::from_units(&part);
+    assert!(t2.units16_subst(culprits).is_ok());
+    let ms = re.match_all(&t2, 0).unwrap();
+    assert_eq!(ms.iter().map(|m| (m.start(), m.end())).collect::<Vec<_>>(), vec![(6360, 6362)]);
+}

@@ -5,8 +5,9 @@
 //! lookup (unit → byte) or one binary search (byte → unit), never by a scan
 //! from the start of the text.
 
-use super::translate::view_char_of_unit;
-use std::cell::OnceCell;
+use super::translate::{view_char_of_unit, SUBST_BLOCK};
+use std::cell::{OnceCell, RefCell};
+use std::rc::Rc;
 
 /// The source of a text.
 #[derive(Clone, Copy, Debug)]
@@ -62,6 +63,11 @@ impl<'a> JsStr<'a> {
     }
 }
 
+/// A text whose culprits cannot each be given a private-use substitute: it holds too many units of
+/// the block (`JsText::units16_subst`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Exhausted;
+
 /// A view: a Rust string in which each character is one character of the
 /// pattern's mode, and the byte of each unit.
 pub struct View {
@@ -88,6 +94,9 @@ pub struct JsText<'a> {
     cp_view: OnceCell<Option<View>>,
     has_line_breaks: OnceCell<bool>,
     widened: OnceCell<Vec<u16>>,
+    /// The text with its culprits replaced, for the culprits of one version (keyed by the
+    /// culprit list's address): see `units16_subst`.
+    subst: RefCell<Option<(usize, Result<Option<Rc<[u16]>>, Exhausted>)>>,
     /// The ASCII text as a Rust string, built on first use: the regex layer asks for it on every
     /// search, and checking the whole text's UTF-8 on each call made a scan of many matches quadratic.
     ascii_str: OnceCell<Option<String>>,
@@ -125,7 +134,7 @@ impl<'a> JsText<'a> {
     }
 
     fn new(src: JsStr<'a>, owned: Option<JsString>, as_str: Option<&'a str>) -> JsText<'a> {
-        JsText { src, owned, as_str, unit_view: OnceCell::new(), cp_view: OnceCell::new(), has_line_breaks: OnceCell::new(), widened: OnceCell::new(), ascii_str: OnceCell::new() }
+        JsText { src, owned, as_str, unit_view: OnceCell::new(), cp_view: OnceCell::new(), has_line_breaks: OnceCell::new(), widened: OnceCell::new(), subst: RefCell::new(None), ascii_str: OnceCell::new() }
     }
 
     /// The text's units.
@@ -212,6 +221,45 @@ impl<'a> JsText<'a> {
             let js = self.js();
             (0..js.len()).any(|i| matches!(js.at(i), 0x0D | 0x2028 | 0x2029))
         })
+    }
+
+    /// The text's units with each culprit replaced by a private-use unit of its own, for a
+    /// back reference under `i` (tier 2): `culprits` (ascending) get the first block units
+    /// the text does not hold, in order. One unit for one unit, so every offset holds. A text
+    /// with no culprit is `Ok(None)` (it is read as it is, with no copy); the one scan decides
+    /// it, and the copy is kept for the next search over the same text. A text that holds so many
+    /// block units that the culprits cannot each have one is `Err(Exhausted)`: no exact answer
+    /// exists for it in this tier, and the caller refuses it (`JsRegex::falls_back_on`).
+    pub fn units16_subst(&self, culprits: &'static [u16]) -> Result<Option<Rc<[u16]>>, Exhausted> {
+        let key = culprits.as_ptr() as usize;
+        if let Some((k, v)) = &*self.subst.borrow() {
+            if *k == key {
+                return v.clone();
+            }
+        }
+        let u = self.units16();
+        let out = if u.iter().any(|c| culprits.binary_search(c).is_ok()) {
+            let mut held = vec![false; usize::from(u16::MAX) + 1];
+            for &c in u {
+                held[usize::from(c)] = true;
+            }
+            let free: Vec<u16> = (SUBST_BLOCK.0..=SUBST_BLOCK.1).filter(|&c| !held[c as usize]).take(culprits.len()).map(|c| c as u16).collect();
+            if free.len() < culprits.len() {
+                Err(Exhausted)
+            } else {
+                let mut sub: Vec<u16> = u.to_vec();
+                for c in sub.iter_mut() {
+                    if let Ok(k) = culprits.binary_search(c) {
+                        *c = free[k];
+                    }
+                }
+                Ok(Some(Rc::from(sub)))
+            }
+        } else {
+            Ok(None)
+        };
+        *self.subst.borrow_mut() = Some((key, out.clone()));
+        out
     }
 
     /// The text's units (an ASCII text's built once, on first use).

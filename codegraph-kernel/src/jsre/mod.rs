@@ -105,6 +105,9 @@ pub struct JsRegex {
     /// hand-written one; `JsRegex::new` refuses it).
     inexact: Option<String>,
     fallback: OnceLock<Result<regress::Regex, String>>,
+    /// Tier 2 reads a back reference under `i` (without `u`) on the text with the
+    /// version's culprits replaced (`JsText::units16_subst`): their list.
+    subst: Option<&'static [u16]>,
     /// Under `u`, `exec` from inside a pair starts at the pair's lead (V8),
     /// except for a pattern V8 runs as a plain string search: one astral
     /// character alone, without `i` or `y` (`/😀/gu` from inside a pair finds
@@ -201,10 +204,12 @@ impl JsRegex {
         };
         let flags = Flags::parse(flags_str).map_err(|e| CompileError(format!("{e:?}")))?;
         let parsed = parse::parse_with(source, &flags, tables, profile.modifiers_and_duplicate_names);
+        // V8's Canonicalize for this Unicode version (None: no table held).
+        let canon = tables.and_then(|t| t.canon_table());
         let (groups, names, refusal, translated) = match &parsed {
             Err(parse::ParseError::Syntax(m)) => return Err(CompileError(format!("Invalid regular expression: /{source}/{flags_str}: {m}"))),
             Err(parse::ParseError::Unsupported(m)) => (None, Vec::new(), Some(m.clone()), None),
-            Ok(p) => match translate::translate(p, &flags) {
+            Ok(p) => match translate::translate(p, &flags, canon) {
                 Ok(t) => (Some(p.groups as usize), p.names.clone(), None, Some(t)),
                 Err(r) => (Some(p.groups as usize), p.names.clone(), Some(r), None),
             },
@@ -216,6 +221,9 @@ impl JsRegex {
             regress_source.0 = translate::regress_source(p, &flags);
         }
         let mut inexact = None;
+        // Tier 2 with a back reference under `i`: the culprits of this version (see `subst`).
+        let mut subst: Option<&'static [u16]> = None;
+        // V8's Canonicalize for this Unicode version (None: no table held).
         // V8 can match `\B` empty inside a surrogate pair under `u`
         // (`"r\u{10400}.".split(/\B/u)` cuts the pair); `regress` never
         // starts there.
@@ -251,7 +259,18 @@ impl JsRegex {
         }
         if flags.ignore_case && !flags.unicode_mode() {
             match &parsed {
-                Ok(p) => match translate::regress_source_without_i(p, &flags) {
+                // A back reference compares by Canonicalize under `i`, which `regress` folds
+                // differently for some units: tier 2 keeps its `i` (the source printed raw, as
+                // set up above) and reads the text with the culprits replaced, for a pattern
+                // the gate passes.
+                Ok(p) if translate::has_back_reference(&p.root) => match tables {
+                    Some(t) if canon.is_some() => match translate::subst_gate(p, t.culprits()) {
+                        Ok(()) => subst = Some(t.culprits()),
+                        Err(why) => inexact = Some(format!("a back reference under the i flag: {why}")),
+                    },
+                    _ => inexact = Some("a back reference under the i flag (no Canonicalize table for this Unicode version)".to_owned()),
+                },
+                Ok(p) => match translate::regress_source_without_i(p, &flags, canon) {
                     Ok(s) => {
                         regress_source.0 = s;
                         regress_source.1.icase = false;
@@ -294,6 +313,7 @@ impl JsRegex {
             regress_source,
             inexact,
             fallback: OnceLock::new(),
+            subst,
             steps_back: profile.lone_astral_atom_steps_back
                 || !(flags.unicode
                     && !flags.ignore_case
@@ -456,7 +476,19 @@ impl JsRegex {
         // The text's units (an ASCII text's widened once, kept with it):
         // regress's ASCII search was not used, so one search reads every
         // text the same way.
-        let units = text.units16();
+        // A text whose culprits have no substitutes is refused (`falls_back_on`, which every
+        // tier-2 pattern answers true to): no answer is given for it here.
+        let sub = match self.subst {
+            Some(c) => match text.units16_subst(c) {
+                Ok(s) => s,
+                Err(_) => return None,
+            },
+            None => None,
+        };
+        let units: &[u16] = match &sub {
+            Some(v) => v,
+            None => text.units16(),
+        };
         let m = if self.unicode() {
             re.find_from_utf16(units, start).next()
         } else {

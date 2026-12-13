@@ -45,19 +45,21 @@
 //!   unless the group takes part in every iteration: JavaScript resets the
 //!   body's captures at each iteration (`/(?:(a)|b)+/` on `ab` leaves group
 //!   1 undefined), an automaton keeps the last value;
-//! - under `i` without `u`, any set whose non-ASCII part is not closed under
-//!   JavaScript's canonicalization by the rule below (a non-ASCII literal,
-//!   `[À-ÿ]`, `[^é]`): JavaScript's `i` without `u` upper-cases single code
-//!   units and never lets a unit ≥ U+0080 match one below it, so an ASCII
-//!   set's closure is its ASCII case closure; a set is accepted when its
-//!   non-ASCII part, less the white-space and line-terminator units (each of
-//!   which canonicalizes alone), is empty or every other non-ASCII unit;
+//! - under `i` without `u`, a back reference to a group whose text holds a
+//!   culprit (see `subst_gate`, below the rewrite): a set or literal that
+//!   names a culprit without every unit, part of the private-use block the
+//!   substitutes come from, or the block without every culprit. The other
+//!   sets under `i` are not refused: each is closed by the Canonicalize table
+//!   of the running Unicode version (`ignore_case_closure`: every unit whose
+//!   Canonicalize is one the set holds, which is V8's CharacterSetMatcher; a
+//!   negated set is complemented after the closure). An ASCII set needs no
+//!   table, and a non-ASCII one is refused only for a version with no table;
 //! - `i` with `u` (case folding, where `\w` and `\b` grow U+017F and U+212A),
 //!   `\B` with `u` (V8 matches it empty inside a surrogate pair), `\p{…}`,
 //!   the `v` flag;
 //! - a counted repetition above 1,000 (the `regex` crate's limits).
 
-use super::parse::{space_ranges, Flags, Node, Parsed, Ranges};
+use super::parse::{Flags, Node, Parsed, Ranges};
 use std::fmt::Write;
 
 /// The translated pattern and its guard.
@@ -69,14 +71,16 @@ pub struct Translated {
     pub line_guard: bool,
 }
 
-pub fn translate(p: &Parsed, flags: &Flags) -> Result<Translated, String> {
+/// `canon`: Canonicalize of every unit for this Unicode version (`jsunicode::Tables::canon_table`),
+/// needed for a set with a non-ASCII unit under `i`.
+pub fn translate(p: &Parsed, flags: &Flags, canon: Option<&[u16]>) -> Result<Translated, String> {
     if flags.unicode_sets {
         return Err("the v flag".into());
     }
     if flags.ignore_case && flags.unicode {
         return Err("the i flag with u (Unicode case folding)".into());
     }
-    let mut t = Tr { flags, out: String::new(), line_guard: false };
+    let mut t = Tr { flags, out: String::new(), line_guard: false, canon };
     t.node(&p.root)?;
     Ok(Translated { pattern: t.out, line_guard: t.line_guard })
 }
@@ -85,6 +89,7 @@ struct Tr<'a> {
     flags: &'a Flags,
     out: String,
     line_guard: bool,
+    canon: Option<&'a [u16]>,
 }
 
 /// The first private character standing for a surrogate unit.
@@ -252,7 +257,7 @@ impl<'a> Tr<'a> {
         let u = self.flags.unicode;
         let mut set = set.clone();
         if self.flags.ignore_case {
-            set = ignore_case_closure(&set)?;
+            set = ignore_case_closure(&set, self.canon)?;
         }
         // The view's characters.
         let mut ranges: Vec<(u32, u32)> = Vec::new();
@@ -302,31 +307,45 @@ impl<'a> Tr<'a> {
     }
 }
 
-/// The units a set matches under `i` without `u`, or a refusal: see the
-/// module's comment for the rule (computed against V8 over every unit, the
-/// test `ignore-case canonicalization` in `__tests__/kernel-jsre.test.ts`).
-pub fn ignore_case_closure(set: &Ranges) -> Result<Ranges, String> {
-    let ascii = set.intersect(0, 0x7F);
-    let mut v = ascii.0.clone();
-    for &(lo, hi) in &ascii.0 {
+/// The units a set matches under `i` without `u`: every unit whose
+/// Canonicalize is the Canonicalize of a unit of the set (ECMA-262's
+/// CharacterSetMatcher, which canonicalizes the input and looks for a member
+/// with the same canonical form). A set of ASCII units needs no table: no
+/// unit at or above U+0080 canonicalizes to an ASCII unit, so its closure is
+/// its ASCII case closure. A set with a non-ASCII unit reads `canon` (the
+/// version's table); without one, a refusal.
+pub fn ignore_case_closure(set: &Ranges, canon: Option<&[u16]>) -> Result<Ranges, String> {
+    if set.intersect(0x80, 0xFFFF).is_empty() {
+        let mut v = set.0.clone();
+        for &(lo, hi) in &set.0 {
+            for c in lo..=hi {
+                if (0x41..=0x5A).contains(&c) {
+                    v.push((c + 32, c + 32));
+                } else if (0x61..=0x7A).contains(&c) {
+                    v.push((c - 32, c - 32));
+                }
+            }
+        }
+        return Ok(Ranges::from(v));
+    }
+    let canon = canon.ok_or_else(|| "a non-ASCII character under the i flag (no Canonicalize table for this Unicode version)".to_owned())?;
+    // The canonical forms the set holds, then every unit that has one of them.
+    let mut held = vec![false; 0x1_0000];
+    for &(lo, hi) in &set.intersect(0, 0xFFFF).0 {
         for c in lo..=hi {
-            if (0x41..=0x5A).contains(&c) {
-                v.push((c + 32, c + 32));
-            } else if (0x61..=0x7A).contains(&c) {
-                v.push((c - 32, c - 32));
+            held[usize::from(canon[c as usize])] = true;
+        }
+    }
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for y in 0..=0xFFFF_u32 {
+        if held[usize::from(canon[y as usize])] {
+            match out.last_mut() {
+                Some(r) if r.1 + 1 == y => r.1 = y,
+                _ => out.push((y, y)),
             }
         }
     }
-    let alone = space_ranges().intersect(0x80, 0xFFFF);
-    let rest = set.intersect(0x80, 0xFFFF);
-    // The non-ASCII part less the units that canonicalize alone.
-    let others = Ranges::from(rest.0.iter().flat_map(|&r| split_out(r, &alone)).collect());
-    let all_others = Ranges::from(split_out((0x80, 0xFFFF), &alone));
-    if !others.is_empty() && others != all_others {
-        return Err("a non-ASCII character under the i flag".into());
-    }
-    v.extend_from_slice(&rest.0);
-    Ok(Ranges::from(v))
+    Ok(Ranges::from(out))
 }
 
 /// `r` less the ranges of `cut`.
@@ -353,12 +372,15 @@ fn split_out(r: (u32, u32), cut: &Ranges) -> Vec<(u32, u32)> {
 /// at or above U+0080 from matching one below it (`/[^s]/i` would not match
 /// U+017F, `/s/i` would), so the pattern is written out without `i` (an
 /// ASCII letter `a` as `[aA]`, each set as its closure by the rule above)
-/// and handed to it with the other flags. Refused (and the pattern left
-/// with no exact tier but a hand-written one) for a back reference, which
-/// compares under `i`, or a set the rule does not close.
-pub fn regress_source_without_i(p: &Parsed, flags: &Flags) -> Result<String, String> {
+/// and handed to it with the other flags. A set is written as its closure
+/// under the Canonicalize table (`ignore_case_closure`; a negated set is
+/// complemented after it), and a non-ASCII set is refused only when no table
+/// is held for the version. A back reference is not written here: it keeps
+/// its `i` (`mod.rs` sends it through `subst_gate` and the substituted text),
+/// so this function never sees one under `i`; if it is asked, it refuses.
+pub fn regress_source_without_i(p: &Parsed, flags: &Flags, canon: Option<&[u16]>) -> Result<String, String> {
     let mut out = String::new();
-    print_js(&p.root, &Pr { fold: true, unicode: flags.unicode }, &p.names, &mut out)?;
+    print_js(&p.root, &Pr { fold: true, unicode: flags.unicode, canon }, &p.names, &mut out)?;
     Ok(out)
 }
 
@@ -372,13 +394,14 @@ pub fn regress_source_without_i(p: &Parsed, flags: &Flags) -> Result<String, Str
 /// same thing to both.
 pub fn regress_source(p: &Parsed, flags: &Flags) -> String {
     let mut out = String::new();
-    print_js(&p.root, &Pr { fold: false, unicode: flags.unicode }, &p.names, &mut out).expect("printing without i cannot fail");
+    print_js(&p.root, &Pr { fold: false, unicode: flags.unicode, canon: None }, &p.names, &mut out).expect("printing without i cannot fail");
     out
 }
 
-struct Pr {
+struct Pr<'a> {
     fold: bool,
     unicode: bool,
+    canon: Option<&'a [u16]>,
 }
 
 fn js_char(out: &mut String, c: u32, unicode: bool) {
@@ -389,7 +412,7 @@ fn js_char(out: &mut String, c: u32, unicode: bool) {
     }
 }
 
-fn print_js(n: &Node, flags: &Pr, names: &[(String, u32)], out: &mut String) -> Result<(), String> {
+fn print_js(n: &Node, flags: &Pr<'_>, names: &[(String, u32)], out: &mut String) -> Result<(), String> {
     match n {
         Node::Empty => out.push_str("(?:)"),
         Node::Char(c) => print_set(&Ranges::single(*c), false, flags, out)?,
@@ -462,8 +485,8 @@ fn print_js(n: &Node, flags: &Pr, names: &[(String, u32)], out: &mut String) -> 
     Ok(())
 }
 
-fn print_set(set: &Ranges, negated: bool, flags: &Pr, out: &mut String) -> Result<(), String> {
-    let set = if flags.fold { ignore_case_closure(set)? } else { set.clone() };
+fn print_set(set: &Ranges, negated: bool, flags: &Pr<'_>, out: &mut String) -> Result<(), String> {
+    let set = if flags.fold { ignore_case_closure(set, flags.canon)? } else { set.clone() };
     if flags.unicode {
         print_class(&set.0, negated, true, out);
         return Ok(());
@@ -666,4 +689,63 @@ pub fn v8_engines_disagree(n: &Node) -> bool {
         Node::Group(b, _) | Node::Look { body: b, .. } => v8_engines_disagree(b),
         _ => false,
     }
+}
+
+/// The private-use block the substitutes of the culprits come from
+/// (`JsText::units16_subst`). A pattern under `i` with a back reference names
+/// no unit of it (`subst_gate`): every unit of the block is alike to the
+/// pattern and to `regress`, since each is its own match class in both.
+pub const SUBST_BLOCK: (u32, u32) = (0xE000, 0xF8FF);
+
+/// The pattern holds a back reference.
+pub fn has_back_reference(n: &Node) -> bool {
+    match n {
+        Node::BackRef(_) | Node::NamedBackRef(_) => true,
+        Node::Alt(v) | Node::Concat(v) => v.iter().any(has_back_reference),
+        Node::Group(b, _) | Node::Repeat { body: b, .. } | Node::Look { body: b, .. } => has_back_reference(b),
+        _ => false,
+    }
+}
+
+/// Whether a pattern with a back reference under `i` (without `u`) is read by
+/// `regress` with its `i` on the text with the culprits replaced (see
+/// `JsText::units16_subst`). `culprits`: the version's culprits (`jsunicode`).
+/// The gate is conservative. Every disagreeing pair of the measurement holds a
+/// culprit, so a unit that is no culprit is read as V8 reads it; but how
+/// `regress` closes a class over a culprit was not measured, so a set holding a
+/// culprit is accepted only when it holds every unit (exact on every text, whatever
+/// the closure). A set holding part of the block, or the block without every
+/// culprit, is refused too. A literal is a set of one unit, so the same rules
+/// cover it.
+pub fn subst_gate(p: &Parsed, culprits: &[u16]) -> Result<(), String> {
+    fn contains(set: &Ranges, x: u32) -> bool {
+        set.0.iter().any(|&(a, b)| a <= x && x <= b)
+    }
+    fn check(set: &Ranges, culprits: &[u16]) -> Result<(), String> {
+        let (lo, hi) = SUBST_BLOCK;
+        let block = Ranges(vec![(lo, hi)]);
+        let held = set.intersect(lo, hi);
+        let holds_block = !held.is_empty();
+        if holds_block && held != block {
+            return Err("a set holding part of U+E000..U+F8FF (the substitutes of the culprits)".into());
+        }
+        let full = set.0 == [(0, 0xFFFF)];
+        if culprits.iter().any(|&d| contains(set, u32::from(d))) && !full {
+            return Err("a set holding a culprit (U+0131, U+017F, …) and not every unit".into());
+        }
+        if holds_block && !culprits.iter().all(|&d| contains(set, u32::from(d))) {
+            return Err("a set holding the private-use block but not every culprit".into());
+        }
+        Ok(())
+    }
+    fn walk(n: &Node, culprits: &[u16]) -> Result<(), String> {
+        match n {
+            Node::Char(c) => check(&Ranges::single(*c), culprits),
+            Node::Set { set, .. } => check(set, culprits),
+            Node::Alt(v) | Node::Concat(v) => v.iter().try_for_each(|c| walk(c, culprits)),
+            Node::Group(b, _) | Node::Repeat { body: b, .. } | Node::Look { body: b, .. } => walk(b, culprits),
+            _ => Ok(()),
+        }
+    }
+    walk(&p.root, culprits)
 }
