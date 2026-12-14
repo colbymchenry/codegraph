@@ -108,6 +108,12 @@ const REAL_FILES = [
     url: 'https://raw.githubusercontent.com/fluttercommunity/get_it/f4c447fc8d3fc2425dc43efe86905ef86905442e/extension/devtools/build/main.dart.js',
     sha256: '4f8b1344e171aa7f56c84c104f90a90558605fd94fc79f0d6c507ec44fd4998c',
   },
+  {
+    project: 'real/jsoup-printer',
+    why: "#3719: Java calls on a local variable named `parent` (`parent.tag()`), which lost their receiver and linked whatever the caller could see first",
+    url: 'https://raw.githubusercontent.com/jhy/jsoup/d90d57521d931db7bf7ee464a4c0a1a9293db088/src/main/java/org/jsoup/nodes/Printer.java',
+    sha256: '63972e16a946056b46d1cc6b92bfc4df3c5c6e559b865a4ba21c1a0a23452de5',
+  },
 ];
 /** A project may take this many times what it took when its budget was set, and never under 5 s. */
 const BUDGET_TIMES = 5;
