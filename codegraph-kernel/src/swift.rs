@@ -37,6 +37,7 @@
 //! a clean tree never holds; and JavaScript's `trim()` wherever the
 //! reference trims.
 
+use crate::chain_text::{chain_text, is_deep_chain};
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
     RefRow, StrRef, Tables, FLAG_IS_ASYNC, FLAG_IS_EXPORTED, FLAG_IS_STATIC, FUNCTION_REF_CODE,
@@ -1173,9 +1174,12 @@ impl<'t> Walker<'t> {
                     // Without a wrapper on its left edge
                     // (`try! Foo.make().bar().baz()`).
                     let inner = receiver.unwrap().named_child(0);
-                    let inner_callee =
-                        inner.map(|n| strip_js_ws(unwrapped_text(n, self.src))).unwrap_or_default();
-                    let reencode = inner_callee
+                    let written = inner.map(|n| unwrapped_text(n, self.src)).unwrap_or_default();
+                    let inner_callee = match inner {
+                        Some(n) if is_deep_chain(n, self.src) => strip_js_ws(&chain_text(n, self.src)),
+                        _ => strip_js_ws(written),
+                    };
+                    let reencode = written
                         .as_bytes()
                         .first()
                         .map(|b| b.is_ascii_uppercase())
@@ -1204,7 +1208,7 @@ impl<'t> Walker<'t> {
             // Raw func text: bare `helper`, `Foo` (constructor = plain call),
             // `arr` (subscript reads!), `m[i]`, `defer`, `.make`, tuple
             // callees (conv-regex below), array-literal callees (bump delta 8).
-            callee_name = self.text(func).to_string();
+            callee_name = chain_text(func, self.src).into_owned();
         }
 
         if !callee_name.is_empty() {

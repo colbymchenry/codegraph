@@ -31,9 +31,9 @@
 //! pointer. Hot path: one thread-local load and one compare.
 //!
 //! The same guard holds each extraction's string arena to a budget
-//! (`arena_budget_for`): a chain nested D levels deep stores the rest of the
-//! chain as a callee name at every level in several walkers, so its arena
-//! grows with D squared, and a 2 MB file asked for tens of gigabytes — an
+//! (`arena_budget_for`): calls nested D levels deep (`new B(new B(…).b()).b()`)
+//! store the rest of the text as a callee name at every level in several
+//! walkers, so their arena grows with D squared, and a 2 MB file asked for tens of gigabytes — an
 //! allocation failure, which is not a panic and aborts the process.
 //! `run_guarded` arms the budget for the thread, `Arena::put` checks it before
 //! copying, and a string past it trips the guard by setting the stack
@@ -172,11 +172,12 @@ pub fn begin() {
 }
 
 /// The arena budget of one extraction: 64 MiB, plus 32 bytes per byte of
-/// source, capped at 3 GiB. A callee name is the text of a subtree, so a
-/// chain nested D levels deep (`f()()()…`, `a.b().c().d()…`) stores the rest
-/// of the chain at every level and its arena grows with D squared; the budget
-/// turns that into a deferral where it would otherwise end in an allocation
-/// failure, which aborts the process. Real code stays far below it.
+/// source, capped at 3 GiB. A callee name is the text of a subtree, so calls
+/// nested D levels deep (`new B(new B(…).b()).b()`) store the rest of the text
+/// at every level and their arena grows with D squared; the budget turns that
+/// into a deferral where it would otherwise end in an allocation failure,
+/// which aborts the process. Real code stays far below it. (A plain chain,
+/// `a.b().c()…`, is stored shortened: chain_text.rs.)
 pub fn arena_budget_for(source_len: usize) -> usize {
     ARENA_BUDGET_BASE
         .saturating_add(source_len.saturating_mul(ARENA_BUDGET_PER_SOURCE_BYTE))
@@ -397,25 +398,38 @@ mod tests {
             .expect("walker thread panicked")
     }
 
-    /// `prefix` + `unit` × n + `suffix`, `bytes` long or a little under.
-    fn chain(prefix: &str, unit: &str, suffix: &str, bytes: usize) -> String {
-        let n = (bytes - prefix.len() - suffix.len()) / unit.len();
+    /// `prefix` + `unit` × n + `suffix`.
+    fn chain(prefix: &str, unit: &str, suffix: &str, n: usize) -> String {
         format!("{prefix}{}{suffix}", unit.repeat(n))
     }
 
-    /// The chains the walkers store as one callee name per level, 100 KB
-    /// each. Without the budget each asks for gigabytes (measured on the base
-    /// kernel in a 4 MiB worker: a peak of 1.5 to 3 GB before the stack guard
-    /// stopped the walk; at 2 MB, past 4 GB in two seconds).
+    /// `open` × n + `1` + `close` × n between `prefix` and `suffix`.
+    fn nested(prefix: &str, open: &str, close: &str, suffix: &str, n: usize) -> String {
+        format!("{prefix}{}1{}{suffix}", open.repeat(n), close.repeat(n))
+    }
+
+    /// Nested calls the walkers store one callee name per level for, the
+    /// level's text in it. Without the budget each asks for hundreds of
+    /// megabytes or more.
     fn quadratic_chains() -> Vec<(&'static str, Extract, String)> {
-        const KB100: usize = 100_000;
         vec![
-            ("python f()()…", |s| crate::python::extract("x.py", s), chain("def g():\n    return f", "()", "\n", KB100)),
-            ("lua f()()…", |s| crate::lua::extract("x.lua", s, "lua"), chain("function g()\n  return f", "()", "\nend\n", KB100)),
-            ("lua a:b():b()…", |s| crate::lua::extract("x.lua", s, "lua"), chain("function g()\n  return a", ":b()", "\nend\n", KB100)),
-            ("java a.b().b()…", |s| crate::java::extract("X.java", s), chain("class X { void m() { a", ".b()", "; } }\n", KB100)),
-            ("r f()()…", |s| crate::rlang::extract("x.R", s), chain("x <- f", "()", "\n", KB100)),
-            ("scala f()()…", |s| crate::scala::extract("x.scala", s), chain("object O { val x = f", "()", " }\n", KB100)),
+            ("php (new B(…))->b()", |s| crate::php::extract("x.php", s), nested("<?php\nfunction g() { ", "(new B(", "))->b()", "; }\n", 8_000)),
+            ("java new B(…).b()", |s| crate::java::extract("X.java", s), nested("class X { void m() { ", "new B(", ").b()", "; } }\n", 8_000)),
+            ("ruby (a(…)).b", |s| crate::ruby::extract("x.rb", s), nested("def g\n  ", "(a(", ")).b", "\nend\n", 9_000)),
+        ]
+    }
+
+    /// Plain chains, 12,000 calls each: stored as `(...)` and their last steps
+    /// since #3797, past the budget before it.
+    fn plain_chains() -> Vec<(&'static str, Extract, String)> {
+        const N: usize = 12_000;
+        vec![
+            ("python f()()…", |s| crate::python::extract("x.py", s), chain("def g():\n    return f", "()", "\n", N)),
+            ("lua f()()…", |s| crate::lua::extract("x.lua", s, "lua"), chain("function g()\n  return f", "()", "\nend\n", N)),
+            ("lua a:b():b()…", |s| crate::lua::extract("x.lua", s, "lua"), chain("function g()\n  return a", ":b()", "\nend\n", N)),
+            ("java a.b().b()…", |s| crate::java::extract("X.java", s), chain("class X { void m() { a", ".b()", "; } }\n", N)),
+            ("r f()()…", |s| crate::rlang::extract("x.R", s), chain("x <- f", "()", "\n", N)),
+            ("scala f()()…", |s| crate::scala::extract("x.scala", s), chain("object O { val x = f", "()", " }\n", N)),
         ]
     }
 
@@ -439,6 +453,21 @@ mod tests {
             let err = r.0.unwrap_or_else(|| panic!("{name}: a chain past the budget must defer"));
             assert!(err.starts_with(ARENA_DEFER), "{name}: unexpected error: {err}");
             assert!(r.1, "{name}: the budget latch must be set");
+        }
+    }
+
+    /// On a stack deep enough for every walker, so that only the arena could
+    /// stop one: on a worker's, some of these defer for their nesting.
+    #[test]
+    fn plain_chains_stay_under_the_arena_budget() {
+        for (name, extract, src) in plain_chains() {
+            let err = std::thread::Builder::new()
+                .stack_size(16 * WORKER_STACK)
+                .spawn(move || run_guarded(src.len(), || extract(&src)).err())
+                .expect("spawn")
+                .join()
+                .expect("walker thread panicked");
+            assert!(err.is_none(), "{name}: must be read: {err:?}");
         }
     }
 
@@ -489,11 +518,11 @@ mod tests {
     /// outside `run_guarded` is not cut short.
     #[test]
     fn arena_latch_resets_between_runs() {
-        let (python, _, deep_chain) = quadratic_chains().into_iter().next().unwrap();
+        let (name, extract, deep_chain) = quadratic_chains().into_iter().next().unwrap();
         let deep = format!("void foo(void) {{\n{}{}\n}}\n", "{".repeat(DEPTH), "}".repeat(DEPTH));
         on_worker_stack(move || {
-            let r = run_guarded(deep_chain.len(), || crate::python::extract("x.py", &deep_chain));
-            assert!(r.err().is_some_and(|e| e.starts_with(ARENA_DEFER)), "{python}: must defer");
+            let r = run_guarded(deep_chain.len(), || extract(&deep_chain));
+            assert!(r.err().is_some_and(|e| e.starts_with(ARENA_DEFER)), "{name}: must defer");
             assert!(!exhausted(), "the threshold must not outlive the run");
             assert_eq!(arena_limit(), ARENA_BUDGET_CAP, "the budget must not outlive the run");
             for (name, extract, src) in normal_files() {

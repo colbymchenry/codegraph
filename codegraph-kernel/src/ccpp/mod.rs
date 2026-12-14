@@ -86,6 +86,7 @@
 //! JavaScript's (`util::js_trim`, `JS_SPACE_CLASS`), `\w`, `\d` and `\b` are
 //! ASCII.
 
+use crate::chain_text::chain_text;
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
     RefRow, StrRef, Tables, FLAG_IS_ABSTRACT, FLAG_IS_EXPORTED, FUNCTION_REF_CODE, NONE, NONE_STR,
@@ -1812,7 +1813,7 @@ impl<'t> Walker<'t> {
                             // `<innerCallee>().<method>` — C/C++ re-encode any inner.
                             let inner_fn = receiver.unwrap().child_by_field_name("function");
                             let inner_callee =
-                                inner_fn.map(|f| arrow_dot_no_ws(self.text(f))).unwrap_or_default();
+                                inner_fn.map(|f| arrow_dot_no_ws(&chain_text(f, self.src))).unwrap_or_default();
                             if !inner_callee.is_empty() {
                                 callee_name = format!("{inner_callee}().{method_name}");
                             } else {
@@ -1826,7 +1827,7 @@ impl<'t> Walker<'t> {
                 }
             } else {
                 // Bare / qualified / templated / parenthesized callee.
-                callee_name = self.text(func).to_string();
+                callee_name = chain_text(func, self.src).into_owned();
             }
         }
 

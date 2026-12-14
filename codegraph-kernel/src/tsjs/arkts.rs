@@ -18,6 +18,7 @@
 //! what those reads answer in one pass over the tree with one cursor.
 
 use super::{body_of, is_literal_receiver, Extra, Scope, Walker};
+use crate::chain_text::chain_text;
 use crate::buffers::{StrRef, NONE_STR};
 use std::collections::{HashMap, HashSet};
 use crate::tree::Node;
@@ -415,7 +416,7 @@ impl<'t> Walker<'t> {
             }
         } else {
             // A scoped callee (not in this grammar) and any other: its text.
-            callee = self.text(func).to_string();
+            callee = chain_text(func, self.src).into_owned();
         }
         if let Some(inner) = paren_conversion_js(&callee) {
             callee = inner.to_string();

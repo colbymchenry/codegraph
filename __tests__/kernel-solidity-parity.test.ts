@@ -224,23 +224,25 @@ describe.skipIf(!kernelBuilt)('kernel Solidity extraction parity', () => {
     db.close();
   });
 
-  // Nested call options (`f{value: 1}{value: 1}…()`) and curried calls make
-  // each level's callee the whole remaining chain: an arena of ~11·D²/2 bytes
-  // that aborted the process at D = 200,000 (verify round 1, finding 1). The
-  // kernel defers once its arena passes its budget, so the file gets the
-  // reference's own result; shallow chains keep strict parity.
+  // Nested call options (`f{value: 1}{value: 1}…()`) make each level's callee
+  // the whole remaining chain: an arena of ~11·D²/2 bytes that aborted the
+  // process at D = 200,000 (verify round 1, finding 1). The kernel defers once
+  // its arena passes its budget, so the file gets the reference's own result;
+  // shallow chains keep strict parity. Curried calls did the same until #3797.
   const fnWrap = (body: string): string => `contract C { function f() public { ${body} } }\n`;
-  it('deep call-option and curried chains defer instead of growing the arena', () => {
+  it('deep call-option chains defer instead of growing the arena, and deep curried ones stay small', () => {
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
-    // Uncapped: about 200 MB and 144 MB of arena respectively.
+    // Uncapped: about 200 MB of arena.
     expect(tryKernelExtract('deep/callopts.sol', fnWrap('f' + '{value: 1}'.repeat(6000) + '();'), 'solidity')).toBeNull();
-    expect(tryKernelExtract('deep/curried.sol', fnWrap('f' + '()'.repeat(12000) + ';'), 'solidity')).toBeNull();
+    // A long chain's callee is stored as `(...)` and its last steps (#3797).
+    expect(tryKernelExtract('deep/curried.sol', fnWrap('f' + '()'.repeat(12000) + ';'), 'solidity')).not.toBeNull();
   });
 
   it('shallow call-option and curried chains keep strict parity', () => {
     assertParity('deep/callopts-shallow.sol', fnWrap('f' + '{value: 1}'.repeat(300) + '();'), 3);
     assertParity('deep/curried-shallow.sol', fnWrap('f' + '()'.repeat(300) + ';'), 3);
+    assertParity('deep/curried-shortened.sol', fnWrap('f' + '()'.repeat(1000) + ';'), 3);
     // Dotted option values: the instantiation name is found by position, not
     // by scanning each level's text (verification round 2, finding 2).
     assertParity('deep/dotted-callopts-shallow.sol', fnWrap('x = f' + '{value: a.b}'.repeat(300) + ';'), 3);

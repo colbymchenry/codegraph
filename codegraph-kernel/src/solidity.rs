@@ -39,6 +39,7 @@
 //! other grammars' inheritance clauses) are left out; `debugTree`'s parity
 //! with the wasm tree and the grammar-parity suite hold the tables equal.
 
+use crate::chain_text::chain_text;
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
     RefRow, Tables, FLAG_IS_EXPORTED, FLAG_IS_STATIC, NONE, NONE_STR,
@@ -1129,7 +1130,7 @@ impl<'t> Walker<'t> {
                         }
                     }
                 }
-                _ => callee = self.text(func).to_string(),
+                _ => callee = chain_text(func, self.src).into_owned(),
             }
         }
         if callee.is_empty() {

@@ -38,6 +38,7 @@
 //! - the parse warning of a tree with an error and no symbol
 //!   (`tree::no_symbols_warning`; an import is a symbol).
 
+use crate::chain_text::chain_text;
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
     RefRow, Tables, FLAG_IS_EXPORTED, FUNCTION_REF_CODE, NONE, NONE_STR, StrRef,
@@ -797,7 +798,8 @@ impl<'t> Walker<'t> {
             .child_by_field_name("function")
             .or_else(|| node.named_child(0));
         let Some(func) = func else { return };
-        let mut callee: &str = self.text(func);
+        let text = chain_text(func, self.src);
+        let mut callee: &str = &text;
         if let Some(caps) = util::paren_conversion().captures(callee) {
             if let Some(inner) = caps.get(1) {
                 callee = &callee[inner.range()];

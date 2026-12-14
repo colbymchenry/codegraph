@@ -14,7 +14,7 @@
  *    shared `slice_utf16_stored` is for a reference that cuts with a bare
  *    `.slice(0, n)` (its lone half is stored as U+FFFD): the last test pins
  *    that storage rule, the bytes textutil.rs's unit test expects.
- * 3. A chain whose callee names grow with the square of its depth defers on
+ * 3. Nested calls whose names grow with the square of their depth defer on
  *    the per-extraction arena budget (stack.rs) instead of asking for
  *    gigabytes, on the main thread and in a default-sized parse worker.
  *
@@ -284,16 +284,39 @@ describe.skipIf(!kernelBuilt || process.env.CODEGRAPH_KERNEL === '0')('kernel sh
 
   // --- 3. the arena budget ---------------------------------------------------------
 
-  /** 100 KB chains each walker stores one callee name per level for. */
+  /**
+   * Nested calls each walker stores one callee name per level for, the level's
+   * text in it. A plain chain no longer does: past its first steps it is
+   * stored as `(...)` and its last ones (#3797).
+   */
   const CHAINS: Array<[Language, string, string]> = [
-    ['python', 'chain.py', `def g():\n    return f${'()'.repeat(49_990)}\n`],
-    ['lua', 'chain.lua', `function g()\n  return f${'()'.repeat(49_985)}\nend\n`],
-    ['java', 'Chain.java', `class X { void m() { a${'.b()'.repeat(24_990)}; } }\n`],
-    ['r', 'chain.R', `x <- f${'()'.repeat(49_990)}\n`],
-    ['scala', 'chain.scala', `object O { val x = f${'()'.repeat(49_980)} }\n`],
+    ['php', 'chain.php', `<?php\nfunction g() { ${'(new B('.repeat(8_000)}1${'))->b()'.repeat(8_000)}; }\n`],
+    ['java', 'Chain.java', `class X { void m() { ${'new B('.repeat(8_000)}1${').b()'.repeat(8_000)}; } }\n`],
+    ['ruby', 'chain.rb', `def g\n  ${'(a('.repeat(9_000)}1${')).b'.repeat(9_000)}\nend\n`],
   ];
 
-  it('a 100 KB chain whose callee names grow with its square defers on the arena budget', () => {
+  it('a plain chain of 9,000 calls, past the arena budget before #3797, is read', () => {
+    const kernel = getKernel();
+    expect(kernel).not.toBeNull();
+    const plain: Array<[Language, string, string]> = [
+      ['python', 'plain.py', `def g():\n    return f${'()'.repeat(9_000)}\n`],
+      ['lua', 'plain.lua', `function g()\n  return f${'()'.repeat(9_000)}\nend\n`],
+      ['java', 'Plain.java', `class X { void m() { a${'.b()'.repeat(9_000)}; } }\n`],
+      ['r', 'plain.R', `x <- f${'()'.repeat(9_000)}\n`],
+      ['scala', 'plain.scala', `object O { val x = f${'()'.repeat(9_000)} }\n`],
+    ];
+    for (const [lang, file, source] of plain) {
+      let message = 'read';
+      try {
+        kernel!.extractFile(file, source, lang);
+      } catch (err) {
+        message = err instanceof Error ? err.message : String(err);
+      }
+      expect(message, lang).toBe('read');
+    }
+  }, 60_000);
+
+  it('nested calls whose names grow with the square of their depth defer on the arena budget', () => {
     const kernel = getKernel();
     expect(kernel).not.toBeNull();
     for (const [lang, file, source] of CHAINS) {
