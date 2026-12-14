@@ -1221,8 +1221,9 @@ impl<'t> Walker<'t> {
             // resolution machinery is TS-side); chains keep args
             // (`this->factory($cfg).m`); literals are NOT suppressed
             // (`"chain".upper`); scoped calls are DOT-joined (`UserModel.query`).
-            let receiver_raw = chain_text(object_field, self.src);
-            let receiver = receiver_raw.strip_prefix('$').unwrap_or(&receiver_raw);
+            let receiver_text = chain_text(object_field, self.src);
+            let receiver_raw = &*receiver_text;
+            let receiver = receiver_raw.strip_prefix('$').unwrap_or(receiver_raw);
             if !method_name.is_empty() {
                 if matches!(receiver, "self" | "this" | "cls" | "super" | "parent" | "static") {
                     callee_name = method_name.to_string();
