@@ -1,5 +1,5 @@
 import type { Node as SyntaxNode } from 'web-tree-sitter';
-import { getNodeText, getChildByField, namedChildrenOf } from '../tree-sitter-helpers';
+import { getNodeText, getChildByField, namedChildrenOf, sliceUnits } from '../tree-sitter-helpers';
 import type { LanguageExtractor } from '../tree-sitter-types';
 
 /**
@@ -36,6 +36,11 @@ const HASKELL_BODY_FIELDS: Record<string, string> = {
 };
 
 const CONSTRUCTOR_TYPES = new Set(['data_constructor', 'newtype_constructor', 'gadt_constructor']);
+
+const DECLARATION_TYPES = new Set(['data_type', 'newtype', 'type_synonym', 'class', 'instance']);
+
+/** A large sum type's whole text would swamp every listing that shows it. */
+const DECLARATION_SIGNATURE_UNITS = 300;
 
 /** How many siblings apart a definition and its detached signature may be. */
 const SIGNATURE_LOOKBACK = 40;
@@ -119,6 +124,22 @@ function typeText(holder: SyntaxNode, source: string): string | undefined {
   return type ? getNodeText(type, source).replace(/\s+/g, ' ').trim() : undefined;
 }
 
+/** A type declaration as written, on one line and without its comments; a class or instance up to its `where`. */
+function declarationText(node: SyntaxNode, source: string): string | undefined {
+  if (!DECLARATION_TYPES.has(node.type)) return undefined;
+  const members = node.type === 'class' || node.type === 'instance' ? getChildByField(node, 'declarations') : null;
+  const end = members?.startIndex ?? node.endIndex;
+  let text = '';
+  let from = node.startIndex;
+  for (const comment of node.descendantsOfType(['comment', 'haddock'])) {
+    if (!comment || comment.startIndex >= end) continue;
+    text += source.slice(from, comment.startIndex);
+    from = comment.endIndex;
+  }
+  text += source.slice(from, end);
+  return sliceUnits(text.replace(/\s+/g, ' ').replace(/ ?\bwhere ?$/, '').trim(), DECLARATION_SIGNATURE_UNITS);
+}
+
 const CALLEE_TYPES = new Set(['variable', 'operator', 'constructor', 'constructor_operator']);
 
 /** The name `n` applies, without a backticked name's backticks; a constructor (`Seq.:<|` too) constructs. */
@@ -195,6 +216,8 @@ export const haskellExtractor: LanguageExtractor = {
     const holder = node.type === 'function' || node.type === 'bind' ? signatureOf(node, source) : undefined;
     return holder && typeText(holder, source);
   },
+
+  getDeclarationSignature: declarationText,
 
   // Not inside the body: haddockFor finds what the preceding-comment lookup can't.
   getBodyDocstring: haddockFor,

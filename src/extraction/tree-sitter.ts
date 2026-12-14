@@ -2302,6 +2302,10 @@ export class TreeSitterExtractor {
       updatedAt: Date.now(),
       ...extra,
     };
+    if (newNode.signature === undefined) {
+      const declared = this.extractor?.getDeclarationSignature?.(node, this.signatureSource);
+      if (declared) newNode.signature = declared;
+    }
 
     // Persist extra symbol-level modifiers (e.g. Kotlin `expect`/`actual`) onto
     // the node's decorators list so the resolver can pair multiplatform

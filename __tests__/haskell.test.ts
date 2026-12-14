@@ -222,6 +222,20 @@ instance HasArea Shape where
     }
   });
 
+  it('signs a type declaration with itself as written, and a class or instance with its head', () => {
+    const declarations = extractFromSource('Shapes.hs', `${shapes}\ntype Area = Double\n`).nodes
+      .filter((n) => ['struct', 'type_alias', 'trait', 'class'].includes(n.kind));
+    expect(declarations.map((n) => n.signature)).toEqual([
+      'data Shape = Circle Double | Rect { width :: Double , height :: Double }',
+      'newtype Score = Score { unScore :: Int }',
+      'data Expr a where Lit :: Int -> Expr Int',
+      'data a :+: b = a :+: b',
+      'class HasArea a',
+      'instance HasArea Shape',
+      'type Area = Double',
+    ]);
+  });
+
   it('names an operator or backticked function however it is defined', () => {
     const result = extractFromSource('Ops.hs', `module Ops where
 
