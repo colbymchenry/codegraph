@@ -58,6 +58,20 @@ export function definedName(node: SyntaxNode, source: string): string | undefine
   return used ? getNodeText(used, source) : undefined;
 }
 
+/** A type's head written infix, perhaps in parentheses: `a :+: b`, ``(f `Sum` g)``. */
+function infixHead(node: SyntaxNode): SyntaxNode | undefined {
+  const head = node.namedChildren.find((c) => c?.type === 'infix' || c?.type === 'parens') ?? undefined;
+  return head?.type === 'parens' ? infixHead(head) : head;
+}
+
+/** `T`, or `:+:` of `data (:+:) a b` and of `data a :+: b`, which has no `name` field. */
+function declaredTypeName(node: SyntaxNode, source: string): string | undefined {
+  const head = getChildByField(node, 'name') ?? infixHead(node);
+  const name = head?.type === 'infix' ? getChildByField(head, 'operator') : head;
+  const used = name && unwrapped(name);
+  return used ? getNodeText(used, source) : undefined;
+}
+
 /** A definition's `f :: T`, which a multi-clause definition's other clauses may stand between. */
 function signatureOf(node: SyntaxNode, source: string): SyntaxNode | undefined {
   const name = definedName(node, source);
@@ -201,7 +215,7 @@ export const haskellExtractor: LanguageExtractor = {
 
   resolveName: (node, source) => {
     if (node.type === 'function' || node.type === 'bind') return definedName(node, source);
-    if (node.type !== 'instance') return undefined;
+    if (node.type !== 'instance') return DECLARATION_TYPES.has(node.type) ? declaredTypeName(node, source) : undefined;
     // `name` is the class, `patterns` the type it is instantiated at.
     const cls = getChildByField(node, 'name');
     if (!cls) return undefined;

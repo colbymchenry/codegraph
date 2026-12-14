@@ -253,6 +253,20 @@ x \`plus\` y = x
     ]);
   });
 
+  it('names a type operator however it is declared', () => {
+    const result = extractFromSource('TypeOps.hs', `module TypeOps where
+
+data a :+: b = L a
+data (:*:) a b = P a b
+newtype (f \`Sum\` g) a = InL (f a)
+type a ~> b = a -> b
+class a <: b where
+  up :: a -> b
+`);
+    expect(result.nodes.filter((n) => ['struct', 'type_alias', 'trait'].includes(n.kind)).map((n) => n.name))
+      .toEqual([':+:', ':*:', 'Sum', '~>', '<:']);
+  });
+
   it('keeps a kind annotation in an instance head out of its name', () => {
     const result = extractFromSource('K.hs', 'module K where\n\ninstance Show (Proxy (a :: Type)) where\n  show _ = "proxy"\n');
     expect(result.nodes.filter((n) => n.qualifiedName.startsWith('K::Show')).map((n) => n.qualifiedName))
