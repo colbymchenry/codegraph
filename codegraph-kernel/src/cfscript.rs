@@ -32,6 +32,7 @@
 //! walk back over the decorators written before a declaration, which only a
 //! tree with an error holds (`@d function f() {}` in an `ERROR`).
 
+use crate::chain_text::chain_text;
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
     RefRow, Tables, FLAG_IS_EXPORTED, FLAG_IS_STATIC, NONE, NONE_STR,
@@ -1566,7 +1567,7 @@ impl<'t> Walker<'t> {
                 }
                 // scoped_identifier / scoped_call_expression and every other
                 // callee: its text.
-                _ => callee = self.text(func).to_string(),
+                _ => callee = chain_text(func, self.src).into_owned(),
             }
         }
         if callee.is_empty() {

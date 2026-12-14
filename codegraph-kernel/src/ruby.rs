@@ -26,6 +26,7 @@
 //! follows its node, and a file whose every symbol was lost carries the parse
 //! warning.
 
+use crate::chain_text::chain_text;
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
     RefRow, StrRef, Tables, FLAG_IS_EXPORTED, FLAG_IS_STATIC, FUNCTION_REF_CODE, NONE, NONE_STR,
@@ -862,7 +863,8 @@ impl<'t> Walker<'t> {
             self.push_ref(caller, method_name, calls_kind, line, col);
             return;
         };
-        let receiver_name = self.text(receiver);
+        let receiver_name = chain_text(receiver, self.src);
+        let receiver_name: &str = &receiver_name;
 
         // `Foo.new` / `NS::Widget.new` → instantiates ref to the LAST `::`
         // segment; a non-capitalized receiver falls through to a calls ref

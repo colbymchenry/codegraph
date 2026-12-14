@@ -13,6 +13,7 @@
 //! is the same, and the file carries the reference's parse warning when no
 //! symbol survived (docs/design/kernel-error-trees.md has the shapes checked).
 
+use crate::chain_text::chain_text;
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
     RefRow, StrRef, Tables, FLAG_IS_ASYNC, FLAG_IS_STATIC, FUNCTION_REF_CODE, NONE, NONE_STR,
@@ -763,7 +764,7 @@ impl<'t> Walker<'t> {
                         // python branch — the whitespace collapse is JS `\s`
                         // semantics, not `char::is_whitespace`, so both arms emit the
                         // same bytes for the parity sweep.
-                        let receiver_text = collapse_js_whitespace(self.text(r));
+                        let receiver_text = collapse_js_whitespace(&chain_text(r, self.src));
                         callee_name = if receiver_text.is_empty() {
                             method_name.to_string()
                         } else {
@@ -774,7 +775,7 @@ impl<'t> Walker<'t> {
                     }
                 }
             } else {
-                callee_name = self.text(func).to_string();
+                callee_name = chain_text(func, self.src).into_owned();
             }
         }
 
