@@ -36073,6 +36073,37 @@ function matchGoFieldChainCall(
   const declared = structs.filter((n) => goPackageDir(n.filePath) === basePkg);
   if (declared.length > 0 || asserted) structs = declared;
   structs = preferCallSiteFile(structs, ref.filePath);
+  // The method on a field's type, written `rawType` in struct s's
+  // declaration; null when that type is none whose method can be named.
+  const onFieldType = (rawType: string, s: Node): ResolvedRef | null => {
+    // The package that declares the field's type: for a bare type name the
+    // struct's own, or one its file dot-imports (harbor's config tests read
+    // `controller Controller` from `. ".../controller/config"`) — none of
+    // the project's for a name only a package from outside it can give the
+    // file — the imported one for a package-qualified name.
+    let pkgDir = rawType.includes('.') ? undefined : goBareTypeDir(rawType, s.filePath, context);
+    if (pkgDir === null) return null;
+    // A package-qualified field type (`http.Handler`, `sql.DB`) is only
+    // followed when the package is one of the project's: stripping the
+    // qualifier and matching the bare name would conflate a stdlib or
+    // third-party type with any same-named project type — on chi, `handler
+    // http.Handler` bound to an example app's unrelated local `Handler`.
+    // That is the exact fabrication this matcher exists to prevent (#1276).
+    if (rawType.includes('.')) {
+      const imported = goImportPackageDir(rawType.split('.')[0]!, s.filePath, context);
+      if (imported == null) return null;
+      pkgDir = imported;
+    }
+    // Unexported (lowercase) types are idiomatic Go and stay eligible —
+    // chi's `mx.tree.FindRoute()` chains through `tree *node`. A
+    // mis-capture is harmless: resolveMethodOnType only returns a
+    // validated `<type>::<method>` match.
+    const fieldType = rawType.split('.').pop();
+    if (!fieldType || !/^[A-Za-z_]/.test(fieldType) || GO_BUILTIN_FIELD_TYPES.has(fieldType)) return null;
+    // Nor is an alias of an outside type (`ctx Ctx` with `type Ctx = context.Context`).
+    if (goHasNoProjectMethods(rawType, { ...ref, filePath: s.filePath }, context)) return null;
+    return resolveMethodOnType(fieldType, methodName, ref, context, 0.85, 'instance-method', pkgDir);
+  };
   for (const s of structs) {
     const source = context.readFile(s.filePath);
     if (!source) continue;
@@ -36086,34 +36117,17 @@ function matchGoFieldChainCall(
       const line = rawLine.replace(/\/\/.*$/, '').replace(/\/\*.*?\*\//g, '');
       const m = line.match(fieldTypeRe);
       if (!m || !m[1]) continue;
-      const rawType = m[1];
-      // The package that declares the field's type: for a bare type name the
-      // struct's own, or one its file dot-imports (harbor's config tests read
-      // `controller Controller` from `. ".../controller/config"`) — none of
-      // the project's for a name only a package from outside it can give the
-      // file — the imported one for a package-qualified name.
-      let pkgDir = rawType.includes('.') ? undefined : goBareTypeDir(rawType, s.filePath, context);
-      if (pkgDir === null) continue;
-      // A package-qualified field type (`http.Handler`, `sql.DB`) is only
-      // followed when the package is one of the project's: stripping the
-      // qualifier and matching the bare name would conflate a stdlib or
-      // third-party type with any same-named project type — on chi, `handler
-      // http.Handler` bound to an example app's unrelated local `Handler`.
-      // That is the exact fabrication this matcher exists to prevent (#1276).
-      if (rawType.includes('.')) {
-        const imported = goImportPackageDir(rawType.split('.')[0]!, s.filePath, context);
-        if (imported == null) continue;
-        pkgDir = imported;
-      }
-      // Unexported (lowercase) types are idiomatic Go and stay eligible —
-      // chi's `mx.tree.FindRoute()` chains through `tree *node`. A
-      // mis-capture is harmless: resolveMethodOnType only returns a
-      // validated `<type>::<method>` match.
-      const fieldType = rawType.split('.').pop();
-      if (!fieldType || !/^[A-Za-z_]/.test(fieldType) || GO_BUILTIN_FIELD_TYPES.has(fieldType)) continue;
-      // Nor is an alias of an outside type (`ctx Ctx` with `type Ctx = context.Context`).
-      if (goHasNoProjectMethods(rawType, { ...ref, filePath: s.filePath }, context)) continue;
-      const resolved = resolveMethodOnType(fieldType, methodName, ref, context, 0.85, 'instance-method', pkgDir);
+      const resolved = onFieldType(m[1], s);
+      if (resolved) return resolved;
+    }
+    // An embedded field is named after its type, without its package or
+    // type arguments: `e.Writer.Flush()` with `struct { *Writer }`, or
+    // `be.HTTPError.Error()` with `struct { *HTTPError }` (#3724). Go allows
+    // no named field beside it of the same name.
+    for (const e of goStructMembers(s, context)?.embedded ?? []) {
+      const rawType = goNormalizeType(e).replace(/\[[\s\S]*\]$/, '');
+      if (rawType.replace(/^[A-Za-z_]\w*\./, '') !== field) continue;
+      const resolved = onFieldType(rawType, s);
       if (resolved) return resolved;
     }
   }

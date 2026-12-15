@@ -84,6 +84,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Text passed in directly that holds half of a surrogate pair is now read the same way by the native engine and the TypeScript engine.
 - Indexing a C, C++ or Objective-C file made of thousands of macro invocations, or of macros alone on their lines, no longer slows down with the square of its size.
 - Indexing a project that ships a large compiled JavaScript bundle, such as a Flutter web build, no longer takes minutes.
+- Go: a method call through an embedded field written by its type's name, such as `e.Writer.Flush()` on a struct that embeds `*Writer`, now links the embedded type's method, as the same call through a named field already did (#3724).
 
 
 ## [1.6.7] - 2026-11-30
