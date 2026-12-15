@@ -254,6 +254,206 @@ public class UsesMid2 {
 `,
 };
 
+/**
+ * A supertype is read from a header only where the header reads exactly: a
+ * type-parameter bound, a `permits` list, a type argument or another
+ * declaration on the same line is no supertype, and a nested type's
+ * supertype is first a member type its enclosing types have (#3722).
+ */
+const HEADERS: Record<string, string> = {
+  // X2: a type parameter's bound is no supertype.
+  'src/k/Foo.java': `package k;
+
+public class Foo {
+    public static class Tag { public Tag() { } }
+}
+`,
+  'src/k/Base.java': `package k;
+
+public class Base { }
+`,
+  'src/k/Base2.java': `package k;
+
+public class Base2 {
+    public static class Tag { public Tag() { } }
+}
+`,
+  'src/k/Sub.java': `package k;
+
+public class Sub<T extends Foo, U> extends Base { }
+`,
+  'src/k/Sub2.java': `package k;
+
+public class Sub2<T extends Foo & Comparable<T>, U extends java.util.Map<String, Foo>> extends Base2 { }
+`,
+  'src/k/Rec.java': `package k;
+
+public record Rec<T extends Foo, U>(T t, U u) { }
+`,
+  'src/k/UsesK.java': `package k;
+
+public class UsesK {
+    Object typeParameterBound() { return new Sub.Tag(); }
+    Object typeParametersSkipped() { return new Sub2.Tag(); }
+    Object recordBound() { return new Rec.Tag(); }
+}
+`,
+  // X3: a declaration's header starts at its own column.
+  'src/q/Holder.java': `package q;
+
+public class Holder {
+    public static class Tag { public Tag() { } }
+}
+`,
+  'src/q/Plain.java': `package q;
+
+public class Plain { }
+`,
+  'src/q/Outer.java': `package q;
+
+public class Outer extends Holder { public static class Sub { } }
+class Left extends Holder { } class Right extends Plain { }
+`,
+  'src/q/UsesQ.java': `package q;
+
+public class UsesQ {
+    Object nestedOnOneLine() { return new Outer.Sub.Tag(); }
+    Object secondOnOneLine() { return new Right.Tag(); }
+    Object firstOnOneLine() { return new Left.Tag(); }
+}
+`,
+  // X4: a type nested in an unrelated class does not hide the import.
+  'src/l/c/Base.java': `package l.c;
+
+public class Base {
+    public static class Tag { public Tag() { } }
+}
+`,
+  'src/l/x/Sub.java': `package l.x;
+
+import l.c.Base;
+
+class Other { static class Base { static class Tag { Tag() { } } } }
+public class Sub extends Base { }
+`,
+  'src/l/x/UsesL.java': `package l.x;
+
+public class UsesL {
+    Object importNotHidden() { return new Sub.Tag(); }
+}
+`,
+  // X5: a dotted supertype's head is read as the file sees it before any exact name.
+  'src/Outer5.java': `public class Outer5 {
+    public static class Base { public static class Tag { public Tag() { } } }
+}
+`,
+  'src/m/c/Outer5.java': `package m.c;
+
+public class Outer5 {
+    public static class Base { public static class Tag { public Tag() { } } }
+}
+`,
+  'src/m/x/Sub.java': `package m.x;
+
+import m.c.Outer5;
+
+public class Sub extends Outer5.Base { }
+`,
+  'src/m/x/UsesM.java': `package m.x;
+
+public class UsesM {
+    Object headFirst() { return new Sub.Tag(); }
+}
+`,
+  // X6: a sealed type's permitted subtypes are no supertypes.
+  'src/s/Base.java': `package s;
+
+public class Base { }
+`,
+  'src/s/Shape.java': `package s;
+
+public sealed class Shape extends Base permits Circle, Square { }
+`,
+  'src/s/Circle.java': `package s;
+
+public final class Circle extends Shape { }
+`,
+  'src/s/Square.java': `package s;
+
+public final class Square extends Shape {
+    public static class Tag { public Tag() { } }
+}
+`,
+  'src/s/UsesS.java': `package s;
+
+public class UsesS {
+    Object permitted() { return new Shape.Tag(); }
+}
+`,
+  // X7: a type argument nested three deep is no supertype.
+  'src/h/AbstractHandler.java': `package h;
+
+public class AbstractHandler<A, B, C> { }
+`,
+  'src/h/Request.java': `package h;
+
+public class Request {
+    public static class Tag { public Tag() { } }
+}
+`,
+  'src/h/Item.java': `package h;
+
+public class Item { }
+`,
+  'src/h/Handler.java': `package h;
+
+import java.util.List;
+import java.util.Map;
+
+public class Handler extends AbstractHandler<Map<String, List<Item>>, Request, Object> { }
+`,
+  'src/h/UsesH.java': `package h;
+
+public class UsesH {
+    Object deepTypeArgument() { return new Handler.Tag(); }
+}
+`,
+  // X8: a nested type's supertype is first a member type its enclosing types inherit.
+  'src/n/c/Holder.java': `package n.c;
+
+public class Holder {
+    public static class Base { public static class Tag { public Tag() { } } }
+}
+`,
+  'src/n/p/Base.java': `package n.p;
+
+public class Base {
+    public static class Tag { public Tag() { } }
+}
+`,
+  'src/n/p/Outer.java': `package n.p;
+
+public class Outer extends n.c.Holder {
+    public static class Sub extends Base { }
+}
+`,
+  'src/n/p/Outer2.java': `package n.p;
+
+import org.lib.Thing;
+
+public class Outer2 extends Thing {
+    public static class Sub extends Base { }
+}
+`,
+  'src/n/p/UsesN.java': `package n.p;
+
+public class UsesN {
+    Object enclosingInherits() { return new Outer.Sub.Tag(); }
+    Object enclosingUnknown() { return new Outer2.Sub.Tag(); }
+}
+`,
+};
+
 describe('Java: new Outer.Inner(...) builds Outer\'s Inner (#3722)', () => {
   it('honours the qualifier against same-package, imported and other nested namesakes', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-java-qualified-new-'));
@@ -331,6 +531,35 @@ describe('Java: new Outer.Inner(...) builds Outer\'s Inner (#3722)', () => {
       };
       expect(built('libraryTag')).toEqual([]);
       expect(built('writtenPackage')).toEqual(['c::Eval::Attribute']);
+    } finally {
+      cg.close();
+    }
+  });
+  it('reads a supertype only where the header reads exactly', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-java-qualified-new-headers-'));
+    roots.push(root);
+    for (const [rel, content] of Object.entries(HEADERS)) {
+      fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+      fs.writeFileSync(path.join(root, rel), content);
+    }
+    const cg = await CodeGraph.init(root, { index: true });
+    try {
+      const built = (method: string): string[] => {
+        const from = cg.getNodesByName(method).find((n) => n.kind === 'method')!;
+        return cg.getOutgoingEdgesFrom([from.id], ['instantiates']).map((e) => cg.getNode(e.target)!.qualifiedName).sort();
+      };
+      expect.soft(built('typeParameterBound')).toEqual([]);
+      expect.soft(built('typeParametersSkipped')).toEqual(['k::Base2::Tag']);
+      expect.soft(built('recordBound')).toEqual([]);
+      expect.soft(built('nestedOnOneLine')).toEqual([]);
+      expect.soft(built('secondOnOneLine')).toEqual([]);
+      expect.soft(built('firstOnOneLine')).toEqual(['q::Holder::Tag']);
+      expect.soft(built('importNotHidden')).toEqual(['l.c::Base::Tag']);
+      expect.soft(built('headFirst')).toEqual(['m.c::Outer5::Base::Tag']);
+      expect.soft(built('permitted')).toEqual([]);
+      expect.soft(built('deepTypeArgument')).toEqual([]);
+      expect.soft(built('enclosingInherits')).toEqual(['n.c::Holder::Base::Tag']);
+      expect.soft(built('enclosingUnknown')).toEqual([]);
     } finally {
       cg.close();
     }
