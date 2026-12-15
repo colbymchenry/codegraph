@@ -1072,28 +1072,49 @@ export function pythonReceiverBinding(name: string, ref: UnresolvedRef, context:
 export function pythonDefLocalClass(name: string, ref: UnresolvedRef, context: ResolutionContext): Node | 'other' | null {
   if (ref.language !== 'python' || !/^[A-Za-z_]\w*$/.test(name)) return null;
   // Read only where the file declares a class of the name below its top level:
-  // a lookup, so that a function's calls to many names never scan its body per name.
-  const declared = nodesNamed(context, ref.filePath, name).filter((n) =>
-    n.name === name && n.kind === 'class' && n.language === 'python' && n.qualifiedName !== name);
-  if (declared.length === 0) return null;
+  // a function's calls to many names never scan its body per name.
+  const declared = pythonNestedClassesNamed(name, ref.filePath, context);
+  if (!declared) return null;
   if (pythonStatementBindsAt(name, ref, context)) return 'other';
   for (const scope of pythonScopesAround(ref, context)) {
     const binding = pythonNameScan(context, `binding\0${scope.id}\0${name}`, () => pythonScopeBinding(scope, name, context));
     if (binding === null) continue;
     if (binding === 'module') return null;
     if (binding !== 'local') return 'other';
-    const { params, statements, nested } = pythonScopeText(scope, context);
-    if (params.includes(name) || nested.filter((n) => n === name).length !== 1 ||
-        statements.some((st) => {
-          const imported = pythonImportBinds(st, name);
-          return imported === undefined ? pythonStatementBinds(st, name) : !!imported;
-        })) return 'other';
-    const classes = declared.filter((n) =>
-      n.filePath === scope.filePath && n.qualifiedName === `${scope.qualifiedName}::${name}` &&
-      n.startLine > scope.startLine && n.endLine <= scope.endLine);
-    return classes.length === 1 ? classes[0]! : 'other';
+    // What the scope binds the name to is the same for every reference in it:
+    // read its statements once per scope and name, not once per reference.
+    return pythonNameScan(context, `defclass\0${scope.id}\0${name}`, (): Node | 'other' => {
+      const { params, statements, nested } = pythonScopeText(scope, context);
+      if (params.includes(name) || nested.filter((n) => n === name).length !== 1 ||
+          statements.some((st) => {
+            const imported = pythonImportBinds(st, name);
+            return imported === undefined ? pythonStatementBinds(st, name) : !!imported;
+          })) return 'other';
+      const classes = declared.filter((n) =>
+        n.filePath === scope.filePath && n.qualifiedName === `${scope.qualifiedName}::${name}` &&
+        n.startLine > scope.startLine && n.endLine <= scope.endLine);
+      return classes.length === 1 ? classes[0]! : 'other';
+    });
   }
   return null;
+}
+
+/**
+ * The Python classes of `filePath` named `name` that are declared below its
+ * top level (in a function or another class), from one map per file, so no
+ * reference looks the file's nodes up itself. Undefined when there are none.
+ */
+function pythonNestedClassesNamed(name: string, filePath: string, context: ResolutionContext): Node[] | undefined {
+  return pythonNameScan(context, `nestedclasses\0${filePath}`, () => {
+    const byName = new Map<string, Node[]>();
+    for (const n of context.getNodesInFile(filePath)) {
+      if (n.kind !== 'class' || n.language !== 'python' || n.qualifiedName === n.name) continue;
+      const same = byName.get(n.name);
+      if (same) same.push(n);
+      else byName.set(n.name, [n]);
+    }
+    return byName;
+  }).get(name);
 }
 
 /**
@@ -30275,16 +30296,34 @@ function matchMethodCallOn(
       ref.language === 'cpp'
         ? inferCppReceiverType(objectOrClass!, ref, context, 0, cppDecl)
         : inferLocalReceiverType(objectOrClass!, ref, context, decl));
-    // A Python local of a class a def around the call declares itself (`s =
-    // MySchema()` beside a sibling test's own `class MySchema`, #3723): the
-    // type's name finds every class of the name, so the binding decides.
+    // A Python local whose type's name the file also gives a class declared
+    // in a function (`s = MySchema()` beside a sibling test's own `class
+    // MySchema`, or the module's imported `UserSchema` beside one test's
+    // local class of the name, #3723): the type's name finds every class of
+    // the name, the nested one first, so the binding decides. Where a def
+    // around the call declares the class itself, nothing else may guess.
     if (ref.language === 'python' && dotMatch && inferredType && /^[A-Za-z_]\w*$/.test(inferredType) &&
-        /^[A-Za-z_]\w*$/.test(objectOrClass!) && objectOrClass !== 'self' && objectOrClass !== 'cls') {
+        /^[A-Za-z_]\w*$/.test(objectOrClass!) && objectOrClass !== 'self' && objectOrClass !== 'cls' &&
+        pythonNestedClassesNamed(inferredType, ref.filePath, context)) {
       const local = pythonDefLocalClass(inferredType, ref, context);
-      if (local && local !== 'other') {
+      if (local !== 'other') {
         const typed = matchPythonLocalClassCall(objectOrClass!, methodName!, ref, context);
         if (typed !== undefined) return typed;
-        inferredType = null;
+        if (local) inferredType = null;
+        else {
+          // No def around the call declares it: the name is the module's, the
+          // class its import or its own top level gives (`def f(s): s:
+          // UserSchema = s`, whose untyped parameter leaves the binding unread).
+          const cls = pythonClassNamed(inferredType, ref.filePath, context);
+          if (cls && (cls.filePath !== ref.filePath || cls.qualifiedName === cls.name)) {
+            const read = new Set<string>();
+            const hit = pythonMethodOnClass(cls, methodName!, ref, context, read);
+            if (hit) {
+              read.delete(ref.filePath);
+              return read.size > 0 ? { ...hit, metadata: { typeFrom: [...read].sort() } } : hit;
+            }
+          }
+        }
       }
     }
     // A Python local built through a module (`client = pkg.b.AsyncClient()`) is

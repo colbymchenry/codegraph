@@ -187,6 +187,44 @@ describe('a class a function declares itself is the one its name means there (#3
     ]);
   });
 
+  it("another function's class of the name hides nothing from the module's import (the sibling functions' view)", async () => {
+    await index({
+      'models.py': MODELS,
+      'a.py': [
+        'from models import UserSchema', // 1
+        '',
+        '',
+        'def one():', // 4
+        '    class UserSchema:',
+        '        def dump(self):',
+        '            return 1',
+        '    return UserSchema()', // 8
+        '',
+        '',
+        'def two():', // 11
+        '    s = UserSchema()', // 12
+        '    return s.dump()', // 13
+        '',
+        '',
+        'def three(s: UserSchema):', // 16
+        '    return s.dump()', // 17
+        '',
+        '',
+        'def four(s):', // 20
+        '    s: UserSchema = s',
+        '    return s.dump()', // 22
+        '',
+      ].join('\n'),
+    });
+    expect(edgesIn('a.py')).toEqual([
+      '8 instantiates -> one::UserSchema@a.py',
+      '12 instantiates -> UserSchema@models.py',
+      '13 calls -> UserSchema::dump@models.py',
+      '17 calls -> UserSchema::dump@models.py',
+      '22 calls -> UserSchema::dump@models.py',
+    ]);
+  });
+
   it('a name the function binds some other way too is not taken for its class', async () => {
     await index({
       'models.py': MODELS,

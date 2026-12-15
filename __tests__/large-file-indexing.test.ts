@@ -129,6 +129,18 @@ describe('a large file indexes in the time its size asks for', () => {
     expect(cg!.getCallers(named('pkg/tool.py', 'in_loop').id)).toHaveLength(0);
   });
 
+  it('a Python test function that declares a class of a name the module imports: each call on it reads the function once (#3723)', async () => {
+    const { text, count } = fill(0.25 * MB, (i) => `    r${i} = Row()\n    r${i}.check()\n`,
+      'from models import Row\n\n\ndef test_big():\n    class Row:\n        def check(self):\n            return 1\n\n');
+    const models = 'class Row:\n    def check(self):\n        return 0\n';
+    expect(await index({ 'tests/test_big.py': text, 'models.py': models })).toBeLessThan(ALLOWED_MS);
+    const local = cg!.getNodesInFile('tests/test_big.py').find((n) => n.qualifiedName === 'test_big::Row::check')!;
+    const imported = cg!.getNodesInFile('models.py').find((n) => n.qualifiedName === 'Row::check')!;
+    // Every call is the local class's, none the module's import.
+    expect(cg!.getIncomingEdges(local.id).filter((e) => e.kind === 'calls')).toHaveLength(count);
+    expect(cg!.getIncomingEdges(imported.id).filter((e) => e.kind === 'calls')).toHaveLength(0);
+  });
+
   it('a Ruby class of methods: each as visible as the last visibility call above it says', async () => {
     const methods = (from: number, bytes: number) => fill(bytes, (i) => `  def thing${from + i}(name)\n    name.to_s + "${i}"\n  end\n\n`);
     const open = methods(0, 0.4 * MB);
