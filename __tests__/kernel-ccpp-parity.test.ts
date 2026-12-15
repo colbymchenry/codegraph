@@ -124,6 +124,24 @@ describe.skipIf(!kernelBuilt)('kernel C/C++ extraction parity', () => {
     expect(names).not.toContain('registration');
   });
 
+  it.each(['\n', '\r\n'])('infix and subscript operator uses emit the same receiver-qualified refs (%j) (#1258)', (eol) => {
+    const source = [
+      'struct V {',
+      '  V operator+(const V& o) const { return o; }',
+      '  V operator[](int i) const { return *this; }',
+      '};',
+      'V infixCaller(const V& a, const V& b) { return a + b; }',
+      'V subscriptCaller(const V& a) { return a[3]; }',
+      'int primitiveInfix(int a, int b) { return a + b; }',
+      '',
+    ].join(eol);
+    assertParity('fixtures/infix-operators.cpp', source, 'cpp');
+    const result = tryKernelExtract('fixtures/infix-operators.cpp', source, 'cpp')!;
+    const refs = result.unresolvedReferences.filter((r) => r.referenceKind === 'calls').map((r) => r.referenceName);
+    expect(refs.filter((r) => r === 'a.operator+')).toHaveLength(2);
+    expect(refs).toContain('a.operator[]');
+  });
+
   it.each(['\n', '\r\n'])('classes named with a scope or template arguments retain parity (%j)', (eol) => {
     const source = [
       'namespace leveldb {',

@@ -19673,6 +19673,16 @@ function cppOpeningParen(text: string, close: number): number {
   return -1;
 }
 
+/** Where the `{` that the `}` at `text[close]` closes opens, or -1. */
+function cppOpeningBrace(text: string, close: number): number {
+  let depth = 0;
+  for (let i = close; i >= 0; i--) {
+    if (text[i] === '}') depth++;
+    else if (text[i] === '{' && --depth === 0) return i;
+  }
+  return -1;
+}
+
 /** Where the `[` that the `]` at `text[close]` closes opens, or -1. */
 function cppOpeningBracket(text: string, close: number): number {
   let depth = 0;
@@ -20335,6 +20345,16 @@ function cppExpressionType(expr: string, at: UnresolvedRef, context: ResolutionC
     const container = open > 0 ? cppExpressionType(text.slice(0, open), at, context, depth + 1) : null;
     const followed = container && cppFollowWrittenAliases(container, at, context);
     return followed && cppSubscriptElement(followed, at, context);
+  }
+  // `Foo{…}` / `ns::Foo{…}`: what the braced construction makes. Braced
+  // initialization is as direct a construction as `Foo(…)`, and `auto` uses it
+  // often (`auto value = Foo{};`).
+  if (text.endsWith('}')) {
+    const open = cppOpeningBrace(text, text.length - 1);
+    const callee = open > 0 ? text.slice(0, open).trim() : '';
+    if (!/^(?:[A-Za-z_]\w*\s*::\s*)*[A-Za-z_]\w*(?:\s*<[\s\S]*>)?$/.test(callee)) return null;
+    const constructed = cppClassWritten(callee, callers, at, context);
+    return constructed?.exact && CPP_CLASS_KINDS.has(constructed.node.kind) ? { ...callers, text: callee } : null;
   }
   if (!text.endsWith(')')) {
     // `compact_->sub_compact_states`: a data member of the object's class, or
@@ -21012,9 +21032,10 @@ function matchCppDeclaredTypeCall(
   decl: CppReceiverDeclaration,
   ref: UnresolvedRef,
   context: ResolutionContext,
+  memberOperator: '.' | '->' | null = cppMemberOperator(receiver, ref, context),
 ): ResolvedRef | null | undefined {
   if (!decl.callers || decl.shadowed || !decl.raw) return undefined;
-  if (cppMemberOperator(receiver, ref, context) !== (decl.pointer ? '->' : '.')) return undefined;
+  if (memberOperator !== (decl.pointer ? '->' : '.')) return undefined;
   // (Not so for `->` on a value — a smart pointer, optional or iterator hands
   // the call to its element type — which the operator check above leaves be.)
   if (!decl.aliased && isCppLibraryType(decl.raw, context)) return null;
@@ -29625,6 +29646,27 @@ function matchMethodCallOn(
   }
 
   const [, objectOrClass, methodName] = match;
+
+  // An overloaded operator used infix or by subscript (`a + b`, `a[i]`,
+  // emitted as `a.operator+` / `a.operator[]`, #1258) has no member-access
+  // token at its use site. It is EXCLUSIVELY a member call on the receiver's
+  // declared class: a primitive (`int x; return x + n`), a pointer
+  // (`V* p; return p[0]`) or a class that declares no such operator uses the
+  // language's own operation — and when the type can't be established exactly,
+  // an exact-name guess would happily pick an unrelated `operator+` elsewhere
+  // in the project. Silent beats wrong: resolve through the declared-type
+  // reader with the operator's value semantics, or emit no edge.
+  if (
+    ref.language === 'cpp' &&
+    methodName!.startsWith('operator') &&
+    cppMemberOperator(objectOrClass!, ref, context) === null
+  ) {
+    const cppDecl: CppReceiverDeclaration = {};
+    if (!inferCppReceiverType(objectOrClass!, ref, context, 0, cppDecl)) return null;
+    const declared = nmTimedT('mc-cppinfix', ref, () =>
+      matchCppDeclaredTypeCall(objectOrClass!, methodName!, cppDecl, ref, context, '.'));
+    return declared && typeof declared === 'object' ? declared : null;
+  }
 
   // A call on one of the browser's own objects — `window.open()`,
   // `localStorage.getItem()`, `location.reload()`, `history.back()` — that

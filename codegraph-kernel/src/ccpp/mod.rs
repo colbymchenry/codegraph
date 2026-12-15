@@ -56,7 +56,10 @@
 //!    child is namespace_identifier/template_type/…, never a plain
 //!    identifier, so it can't emit.
 //!  - explicit operator calls (#1247) ride an ERROR child: `a.operator+(b)`
-//!    has a tree with an error, read from its UTF-16 parse.
+//!    has a tree with an error, read from its UTF-16 parse. Operators used
+//!    infix or by subscript (`a + b`, `a[i]`, #1258) emit the same
+//!    `<receiver>.operator<sym>` shape for a simple-identifier receiver; the
+//!    resolver's declared-type gate decides, never exact-name guessing.
 //!  - local fn-pointer fan-out (#932-adjacent): `auto k = &fn<…>;` records
 //!    per-caller targets (insertion-ordered, branch reassignments accumulate);
 //!    a later bare `k(args)` emits one `calls` ref PER target and suppresses
@@ -1232,6 +1235,12 @@ impl<'t> Walker<'t> {
 
         self.maybe_capture_fn_refs(node);
 
+        // Infix / subscript operator uses are expressions, not call syntax —
+        // emitted here and in the body walker, as tree-sitter.ts does (#1258).
+        if self.variant == Variant::Cpp && matches!(kind, "binary_expression" | "subscript_expression") {
+            self.extract_infix_operator_call(node);
+        }
+
         if self.is_cpp_constructor_declaration(node) {
             self.extract_method(node);
             skip_children = true;
@@ -1869,6 +1878,60 @@ impl<'t> Walker<'t> {
         }
     }
 
+    /// extractCppInfixOperatorCall (tree-sitter.ts): `a + b` / `a[i]` as
+    /// `a.operator+` / `a.operator[]` for a simple-identifier receiver only
+    /// (#1258). Parentheses peel; anything more complex has no static name to
+    /// type, and a bare operator name would guess among unrelated overloads.
+    fn extract_infix_operator_call(&mut self, node: Node<'t>) {
+        if self.stack.is_empty() {
+            return;
+        }
+        let caller_row = self.top_row();
+        let (mut receiver_node, operator_name): (Option<Node<'t>>, String) = if node.kind() == "binary_expression" {
+            let Some(op) = node.child_by_field_name("operator") else { return };
+            let written: String = self.text(op).chars().filter(|c| !util::is_js_space(*c)).collect();
+            let symbol = match written.as_str() {
+                "and" => "&&",
+                "bitand" => "&",
+                "bitor" => "|",
+                "or" => "||",
+                "xor" => "^",
+                "not_eq" => "!=",
+                other => other,
+            };
+            if !matches!(
+                symbol,
+                "+" | "-" | "*" | "/" | "%" | "^" | "&" | "|" | "<<" | ">>" | "<=>" | "<=" | ">="
+                    | "<" | ">" | "==" | "!=" | "&&" | "||"
+            ) {
+                return;
+            }
+            (node.child_by_field_name("left"), format!("operator{symbol}"))
+        } else if node.kind() == "subscript_expression" {
+            (
+                node.child_by_field_name("argument").or_else(|| node.named_child(0)),
+                "operator[]".to_string(),
+            )
+        } else {
+            return;
+        };
+
+        while let Some(n) = receiver_node.filter(|n| n.kind() == "parenthesized_expression") {
+            receiver_node = n.named_child(0);
+        }
+        let Some(recv) = receiver_node.filter(|n| matches!(n.kind(), "identifier" | "field_identifier")) else { return };
+        let receiver = self.text(recv);
+        if !simple_ident_re().is_match(receiver) || receiver == "this" {
+            return;
+        }
+        self.push_ref_at(
+            caller_row,
+            &format!("{receiver}.{operator_name}"),
+            edge_kind_index("calls").unwrap(),
+            node,
+        );
+    }
+
     /// extractInstantiation: `new Foo(...)` and stack constructions (both
     /// read the type from the `type` field; template args + qualifiers strip).
     fn extract_instantiation(&mut self, node: Node<'t>) {
@@ -2119,6 +2182,10 @@ impl<'t> Walker<'t> {
             return;
         }
         self.maybe_capture_fn_refs(node);
+
+        if self.variant == Variant::Cpp && matches!(kind, "binary_expression" | "subscript_expression") {
+            self.extract_infix_operator_call(node);
+        }
 
         if kind == "call_expression" {
             self.extract_call(node);

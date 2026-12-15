@@ -2169,6 +2169,15 @@ export class TreeSitterExtractor {
     ) {
       skipChildren = true;
     }
+    // C++ overloaded operators used infix (`a + b`) or by subscript (`a[i]`)
+    // are not call_expression nodes, so the generic call walker never sees
+    // them. Emit the member-call-shaped ref here; the resolver's receiver-type
+    // inference decides whether the receiver is a class with that operator
+    // (#1258). Kept out of `callTypes`: those node kinds are expressions in
+    // every other position the walker asks about, not call syntax.
+    else if (this.language === 'cpp' && (nodeType === 'binary_expression' || nodeType === 'subscript_expression')) {
+      this.extractCppInfixOperatorCall(node);
+    }
     // Check for function calls
     else if (this.extractor.callTypes.includes(nodeType)) {
       this.extractCall(node);
@@ -5968,6 +5977,59 @@ export class TreeSitterExtractor {
     });
   }
 
+  /**
+   * A C++ overloaded operator used infix (`a + b`) or by subscript (`a[i]`)
+   * (#1258). tree-sitter-cpp parses these as `binary_expression` /
+   * `subscript_expression`, not `call_expression`, so without this recovery no
+   * ref exists at all. Emit the same `<receiver>.operator<sym>` shape an
+   * explicit `a.operator+(b)` carries, but ONLY for a simple-identifier
+   * receiver (parentheses peeled): the resolver must infer that receiver's
+   * class and validate it declares the operator. Anything more complex has no
+   * static name to type, and a bare operator name would guess among unrelated
+   * overloads — a silent miss, never a wrong edge.
+   *
+   * Mirrored in the kernel's extract_infix_operator_call (ccpp/mod.rs).
+   */
+  private extractCppInfixOperatorCall(node: SyntaxNode): void {
+    if (this.nodeStack.length === 0) return;
+    const callerId = this.nodeStack[this.nodeStack.length - 1];
+    if (!callerId) return;
+
+    let receiverNode: SyntaxNode | null = null;
+    let operatorName = '';
+    if (node.type === 'binary_expression') {
+      receiverNode = getChildByField(node, 'left');
+      const op = getChildByField(node, 'operator');
+      const written = op ? getNodeText(op, this.source).replace(/\s+/g, '') : '';
+      const alternative: Record<string, string> = {
+        and: '&&', bitand: '&', bitor: '|', or: '||', xor: '^', not_eq: '!=',
+      };
+      const symbol = alternative[written] ?? written;
+      // Every binary_expression operator in the C++ grammar is overloadable.
+      // Compound assignments parse as assignment_expression, not here.
+      if (!/^(?:\+|-|\*|\/|%|\^|&|\||<<|>>|<=>|<=|>=|<|>|==|!=|&&|\|\|)$/.test(symbol)) return;
+      operatorName = `operator${symbol}`;
+    } else if (node.type === 'subscript_expression') {
+      receiverNode = getChildByField(node, 'argument') ?? node.namedChild(0);
+      operatorName = 'operator[]';
+    } else {
+      return;
+    }
+
+    while (receiverNode?.type === 'parenthesized_expression') receiverNode = receiverNode.namedChild(0);
+    if (!receiverNode || (receiverNode.type !== 'identifier' && receiverNode.type !== 'field_identifier')) return;
+    const receiver = getNodeText(receiverNode, this.source);
+    if (!/^[A-Za-z_]\w*$/.test(receiver) || receiver === 'this') return;
+
+    this.unresolvedReferences.push({
+      fromNodeId: callerId,
+      referenceName: `${receiver}.${operatorName}`,
+      referenceKind: 'calls',
+      line: node.startPosition.row + 1,
+      column: node.startPosition.column,
+    });
+  }
+
   private extractCall(node: SyntaxNode): void {
     if (this.nodeStack.length === 0) return;
 
@@ -8292,7 +8354,9 @@ export class TreeSitterExtractor {
         this.extractImport(node);
       }
 
-      if (this.extractor!.callTypes.includes(nodeType)) {
+      if (this.language === 'cpp' && (nodeType === 'binary_expression' || nodeType === 'subscript_expression')) {
+        this.extractCppInfixOperatorCall(node);
+      } else if (this.extractor!.callTypes.includes(nodeType)) {
         this.extractCall(node);
       } else if (INSTANTIATION_KINDS.has(nodeType) || this.isVbnetConstructorShapedArrayCreation(node)) {
         // `new Foo()` inside a function body — emit an `instantiates`
