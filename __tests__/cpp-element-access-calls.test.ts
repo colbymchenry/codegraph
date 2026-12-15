@@ -160,7 +160,7 @@ describe('a C++ call on a subscripted element', () => {
       ),
     });
     try {
-      expect(calls(cg, 'Show')).toEqual(['Cell::Print']);
+      expect(calls(cg, 'Show')).toEqual(['Cell::Print', 'Row::operator[]']);
       expect(calls(cg, 'Named')).toEqual(['Buffer::Flush']);
       expect(calls(cg, 'Length')).toEqual([]);
     } finally {

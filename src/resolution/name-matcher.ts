@@ -29663,6 +29663,9 @@ function matchMethodCallOn(
   ) {
     const cppDecl: CppReceiverDeclaration = {};
     if (!inferCppReceiverType(objectOrClass!, ref, context, 0, cppDecl)) return null;
+    // Array subscript/arithmetic uses C++'s own operation after decay; only a
+    // class object itself can dispatch to a member operator.
+    if (cppDecl.array) return null;
     const declared = nmTimedT('mc-cppinfix', ref, () =>
       matchCppDeclaredTypeCall(objectOrClass!, methodName!, cppDecl, ref, context, '.'));
     return declared && typeof declared === 'object' ? declared : null;
