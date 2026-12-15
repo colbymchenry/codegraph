@@ -17,7 +17,8 @@ import {
   type GraphSnapshot,
   type SnapNode,
 } from './graph-diff';
-import { analyzeMerge, type SemanticConflict } from './merge-conflicts';
+import { analyzeMerge, mayOnlyHaveMoved, type MergeAnalysis, type SemanticConflict } from './merge-conflicts';
+import { dependencyCheck, keyAfterRename, type MergedTree } from './merged-tree';
 
 export type MissingKind =
   | 'absent' // the commit uses a symbol the target does not have
@@ -38,13 +39,23 @@ export interface CherryPickAnalysis {
   missing: MissingDependency[];
   /** Conflicts that are not already explained by a missing dependency. */
   conflicts: SemanticConflict[];
+  /** The commit (side a) and the target (side b) as a merge based on the parent. */
+  merge: MergeAnalysis;
 }
 
+/**
+ * `merged` is the tree the cherry-pick makes, when git applies it cleanly and
+ * the caller has indexed it: what the target lacks is then missing only if the
+ * commit's code doesn't reach it there. Its renames are `a` the commit's and
+ * `b` the target's, since the parent.
+ */
 export function analyzeCherryPick(
   parent: GraphSnapshot,
   commit: GraphSnapshot,
   onto: GraphSnapshot,
+  merged?: MergedTree,
 ): CherryPickAnalysis {
+  const holds = merged ? dependencyCheck(commit, merged.snapshot, merged.renames.b) : null;
   const change = diffGraphs(parent, commit);
   const missing: MissingDependency[] = [];
 
@@ -55,6 +66,7 @@ export function analyzeCherryPick(
   for (const e of change.edgesAdded) {
     const { source, kind, target } = parseEdgeKey(e);
     if (introduced.has(target) || !parent.nodes.has(target)) continue;
+    if (!onto.nodes.has(target) && holds?.(e)) continue;
     const list = usedBy.get(target) ?? [];
     list.push({ source, kind });
     usedBy.set(target, list);
@@ -72,18 +84,40 @@ export function analyzeCherryPick(
     }
   }
   for (const c of change.changed) {
-    if (!onto.nodes.has(c.key)) missing.push({ kind: 'edits-absent', key: c.key, usedBy: [] });
+    if (onto.nodes.has(c.key)) continue;
+    // git made the edit in the file's new place.
+    if (merged?.snapshot.nodes.has(keyAfterRename(c.key, merged.renames.b))) continue;
+    missing.push({ kind: 'edits-absent', key: c.key, usedBy: [] });
   }
   missing.sort((a, b) => a.key.localeCompare(b.key) || a.kind.localeCompare(b.kind));
 
   // The target as "side b": it removing or re-contracting something the
   // commit starts using is the same finding as a missing dependency.
   const covered = new Set(missing.map((m) => m.key));
-  const conflicts = analyzeMerge(parent, commit, onto).conflicts.filter(
+  const merge = analyzeMerge(parent, commit, onto, merged);
+  const conflicts = merge.conflicts.filter(
     (c) => !(c.kind === 'broken-caller' && c.side === 'b') || !covered.has(c.key),
   );
 
-  return { change, missing, conflicts };
+  return { change, missing, conflicts, merge };
+}
+
+/**
+ * The analysis, with a second look at what may only have moved. `look` indexes
+ * the tree the cherry-pick makes (null when git can't make it), so it is called
+ * only when that could change the answer; what it gave is returned too.
+ */
+export async function analyzeCherryPickTwice(
+  parent: GraphSnapshot,
+  commit: GraphSnapshot,
+  onto: GraphSnapshot,
+  look: () => Promise<MergedTree | null>,
+): Promise<{ analysis: CherryPickAnalysis; merged: MergedTree | null }> {
+  const analysis = analyzeCherryPick(parent, commit, onto);
+  const unsure =
+    analysis.missing.some((m) => m.kind === 'edits-absent') || mayOnlyHaveMoved(analysis.merge, commit, onto);
+  const merged = unsure ? await look() : null;
+  return { analysis: merged ? analyzeCherryPick(parent, commit, onto, merged) : analysis, merged };
 }
 
 /** Signature and visibility are the parts a caller depends on; the body is not. */

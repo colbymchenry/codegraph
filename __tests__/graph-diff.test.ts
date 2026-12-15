@@ -154,8 +154,8 @@ describe('textOutsideMembers', () => {
 });
 
 describe('replayCommits', () => {
-  it('lets a later commit use what an earlier one introduced, and names the first break', () => {
-    // Base has `run`. Commit 1 adds `helper`; commit 2 calls it; commit 3 calls a symbol that never exists.
+  it('lets a later commit use what an earlier one introduced, and names the first break', async () => {
+    // Base has `run`. Commit 1 adds `helper`; commit 2 calls it.
     const run = () => fn('a.ts', 'run', 1);
     const base = buildSnapshot([run()], []);
     const h = fn('a.ts', 'helper', 5);
@@ -163,12 +163,8 @@ describe('replayCommits', () => {
     const r2 = run();
     const h2 = fn('a.ts', 'helper', 5);
     const s2 = buildSnapshot([r2, h2], [{ source: r2.id, target: h2.id, kind: 'calls' }]);
-    const gone = fn('a.ts', 'gone', 9);
-    const r3 = run();
-    const h3 = fn('a.ts', 'helper', 5);
-    const s3 = buildSnapshot([r3, h3, gone], [{ source: r3.id, target: h3.id, kind: 'calls' }]);
     const onto = buildSnapshot([run()], []);
-    const ok = replayCommits(base, onto, s2, [
+    const ok = await replayCommits(onto, [
       { sha: 'c1', subject: 'add helper', parent: base, commit: s1 },
       { sha: 'c2', subject: 'use helper', parent: s1, commit: s2 },
     ]);
@@ -176,7 +172,7 @@ describe('replayCommits', () => {
     expect(ok.firstBreaking).toBeNull();
 
     // Skip commit 1's introduction on the target: commit 2 alone is missing `helper`.
-    const broken = replayCommits(base, onto, s3, [{ sha: 'c2', subject: 'use helper', parent: s1, commit: s2 }]);
+    const broken = await replayCommits(onto, [{ sha: 'c2', subject: 'use helper', parent: s1, commit: s2 }]);
     expect(broken.firstBreaking?.sha).toBe('c2');
     expect(broken.firstBreaking?.analysis.missing[0]?.kind).toBe('absent');
   });

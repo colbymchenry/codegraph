@@ -90,11 +90,22 @@ export function subjectOf(cwd: string, sha: string): string {
 /**
  * What `git merge` of `other` into `ours` would make, without making it: the
  * tree when the merge is clean, and whether it conflicts textually. Uses
- * `git merge-tree --write-tree` (git >= 2.38); both null when unavailable.
+ * `git merge-tree --write-tree` (git >= 2.38), which touches neither the working
+ * tree nor any ref; both null when unavailable.
+ *
+ * With `mergeBase` (git >= 2.40) it is the change from there to `other` that is
+ * applied: a cherry-pick, when that is the commit's parent.
  */
-export function mergedTree(cwd: string, ours: string, other: string): { tree: string | null; conflict: boolean | null } {
+export function mergedTree(
+  cwd: string,
+  ours: string,
+  other: string,
+  mergeBase?: string,
+): { tree: string | null; conflict: boolean | null } {
+  const from = mergeBase ? [`--merge-base=${mergeBase}`] : [];
   try {
-    const out = git(cwd, ['merge-tree', '--write-tree', '--no-messages', ours, other]).toString('utf8').trim();
+    const args = ['merge-tree', '--write-tree', '--no-messages', ...from, ours, other];
+    const out = git(cwd, args).toString('utf8').trim();
     return { tree: /^[0-9a-f]{40,64}$/.test(out) ? out : null, conflict: false };
   } catch (err) {
     const status = (err as { status?: number }).status;
@@ -102,9 +113,18 @@ export function mergedTree(cwd: string, ours: string, other: string): { tree: st
   }
 }
 
-/** Would `git merge` of `other` into `ours` conflict textually? Null when it can't be told. */
-export function textualMergeConflicts(cwd: string, ours: string, other: string): boolean | null {
-  return mergedTree(cwd, ours, other).conflict;
+/**
+ * A commit holding `tree`, on no branch, for git to merge onto: `merge-tree`
+ * takes a bare tree only from git 2.45. Nothing refers to it, so git's own
+ * cleanup removes it. Null when it can't be made.
+ */
+export function commitOfTree(cwd: string, tree: string, parent: string): string | null {
+  try {
+    const who = ['-c', 'user.name=codegraph', '-c', 'user.email=codegraph@localhost'];
+    return git(cwd, [...who, 'commit-tree', tree, '-p', parent, '-m', 'codegraph diff']).toString('utf8').trim() || null;
+  } catch {
+    return null;
+  }
 }
 
 /** Files renamed between two commits, old path to new, as a merge would detect them. */
@@ -118,23 +138,6 @@ export function renamedFiles(cwd: string, from: string, to: string): Map<string,
     // No renames known: a moved file then reads as deleted, and is reported.
   }
   return renames;
-}
-
-/**
- * Would cherry-picking `commit` onto `onto` conflict textually? Simulated with
- * `git merge-tree --write-tree --merge-base=<parent>` (git >= 2.38), which
- * touches neither the working tree nor any ref. Null when it cannot be told.
- */
-export function textualCherryPickConflicts(cwd: string, onto: string, commit: string): boolean | null {
-  const parent = parentOf(cwd, commit);
-  if (!parent) return null;
-  try {
-    git(cwd, ['merge-tree', '--write-tree', '--no-messages', `--merge-base=${parent}`, onto, commit]);
-    return false;
-  } catch (err) {
-    const status = (err as { status?: number }).status;
-    return status === 1 ? true : null;
-  }
 }
 
 /** Number of parents of a commit (2+ means a merge commit). */

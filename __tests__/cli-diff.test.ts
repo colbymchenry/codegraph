@@ -233,6 +233,75 @@ describe('codegraph diff', () => {
         });
       });
 
+      describe('and it is applied commit by commit', () => {
+        const second = '\nexport function second(items: string[]) { return under(items).length; }\n';
+        const third = '\nexport function third(items: string[]) { return second(items) + 1; }\n';
+        const late = "\nimport { size } from './nodes';\nexport function total(items: string[]) { return size(items); }\n";
+        const verdict = (...args: string[]) => {
+          const res = run(...args, '--json');
+          const out = JSON.parse(res.stdout);
+          expect(out.textualConflict).toBe(false);
+          const ok = out.verdict === 'safe' || out.status === 'safe';
+          expect(res.status).toBe(ok ? 0 : 1);
+          return out;
+        };
+
+        it('accepts a commit whose file or callee moved on the target, unless it breaks there', () => {
+          movePage();
+          const old = "import { under } from './nodes';";
+          branch('edit', { 'page.ts': page(old, second) });
+          // An edit inside a function the target only has at the new path.
+          branch('edit-body', { 'page.ts': page(old).replace("', '", "'; '") });
+          branch('edit-import', { 'page.ts': page(old, late) });
+          branch('caller', caller);
+          branch('re-export', { 'under.ts': under(), 'nodes.ts': `export { under } from './under';\n\n${rest}` });
+          branch('no-re-export', { 'under.ts': under(), 'nodes.ts': rest, 'page.ts': page("import { under } from './under';") });
+
+          expect(verdict('--cherry-pick', 'edit', '--onto', 'move-file').verdict).toBe('safe');
+          expect(verdict('--cherry-pick', 'edit-body', '--onto', 'move-file').verdict).toBe('safe');
+          expect(verdict('--cherry-pick', 'edit-import', '--onto', 'move-file').verdict).toBe('conflicts');
+          expect(verdict('--cherry-pick', 'caller', '--onto', 're-export').verdict).toBe('safe');
+          const missing = verdict('--cherry-pick', 'caller', '--onto', 'no-re-export');
+          expect(missing.verdict).toBe('missing-dependencies');
+          expect(missing.missing.map((m: { kind: string; symbol: string }) => [m.kind, m.symbol])).toEqual([
+            ['absent', 'under (function, nodes.ts)'],
+          ]);
+        });
+
+        it('rebases commits that build on each other in a moved file, and names the one that breaks', () => {
+          movePage();
+          const old = "import { under } from './nodes';";
+          git('checkout', '-q', '-b', 'topic', 'main');
+          write('page.ts', page(old, second));
+          commitAll('second');
+          write('page.ts', page(old, second + third));
+          commitAll('third, on second');
+          write('page.ts', page(old, second.replace('.length', '.length + 1') + third));
+          commitAll('edit second');
+          const good = git('rev-parse', 'HEAD').trim();
+          write('page.ts', page(old, second.replace('.length', '.length + 1') + third + late));
+          commitAll('an import for the old folder');
+          const bad = git('rev-parse', 'HEAD').trim();
+          write('other.ts', 'export function other() { return 3; }\n');
+          commitAll('unrelated');
+          git('branch', 'topic-good', good);
+          git('checkout', '-q', 'main');
+
+          const fine = verdict('--rebase', 'topic-good', '--onto', 'move-file');
+          expect(fine.commits.map((c: { verdict: string }) => c.verdict)).toEqual(['safe', 'safe', 'safe']);
+          expect(fine.endConflicts).toEqual([]);
+
+          const refs = git('for-each-ref');
+          const broken = verdict('--rebase', 'topic', '--onto', 'move-file');
+          expect(broken.firstBreaking).toBe(bad);
+          expect(broken.commits.map((c: { verdict: string }) => c.verdict)).toEqual(['safe', 'safe', 'safe', 'conflicts', 'safe']);
+          expect(broken.endConflicts).toHaveLength(1);
+          // The trees it merged are on no branch, and nothing is checked out.
+          expect(git('for-each-ref')).toBe(refs);
+          expect(git('status', '--porcelain')).toBe('');
+        });
+      });
+
       it('indexes the merged tree only when something may have moved', () => {
         branch('caller', caller);
         branch('rename', {

@@ -4,12 +4,13 @@
  */
 import {
   commitsIntroducing,
+  mergedTree,
   parentCount,
   parentOf,
+  renamedFiles,
   resolveRef,
-  textualCherryPickConflicts,
 } from '../sync/git-refs';
-import { analyzeCherryPick, verdictOf, type CherryPickAnalysis, type CherryPickVerdict } from './cherry-pick';
+import { analyzeCherryPickTwice, verdictOf, type CherryPickAnalysis, type CherryPickVerdict } from './cherry-pick';
 import { snapshotOfCommit } from './ref-graph';
 
 export interface Prerequisite {
@@ -50,8 +51,15 @@ export async function runCherryPick(
   const changed = await snapshotOfCommit(repoRoot, commitSha, onProgress);
   const target = await snapshotOfCommit(repoRoot, ontoSha, onProgress);
 
-  const analysis = analyzeCherryPick(parent, changed, target);
-  const textualConflict = textualCherryPickConflicts(repoRoot, ontoSha, commitSha);
+  const { tree, conflict: textualConflict } = mergedTree(repoRoot, ontoSha, commitSha, parentSha);
+  const { analysis } = await analyzeCherryPickTwice(parent, changed, target, async () =>
+    tree
+      ? {
+          snapshot: await snapshotOfCommit(repoRoot, tree, onProgress),
+          renames: { a: renamedFiles(repoRoot, parentSha, commitSha), b: renamedFiles(repoRoot, parentSha, ontoSha) },
+        }
+      : null,
+  );
 
   const prerequisites: Prerequisite[] = [];
   for (const m of analysis.missing) {
