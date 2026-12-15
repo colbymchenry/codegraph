@@ -128,6 +128,16 @@ A very large hierarchy is cut off with a note that more exist. `--json` gives th
 
 Traces import dependencies transitively to find which test files are affected by changed source files. It stops at a process boundary (an HTTP call, a queue or an event), since a test on the other side mocks that boundary: a change to a Spring controller doesn't select the specs of the Angular app that calls it. `--cross-tier` follows those links too. `--filter` replaces the built-in test detection with a glob matched against the whole path, so `tests/**/*.py` also takes the files directly in `tests/`. See [Affected Tests in CI](/codegraph/guides/affected-tests/) for options and a CI example.
 
+## select-tests
+
+`codegraph select-tests --base HEAD --depth 5 --limit 10` compares the current working tree to a Git commit, including staged, unstaged, and non-ignored untracked changes. Run `codegraph sync` after editing so the indexed symbol locations match the working tree. The command emits JSON.
+
+Candidates include a reason and a call path or file dependency path when available. Graph-based selection is available for any indexed language. Named-case recognition covers common Python pytest and unittest, Go testing, JavaScript and TypeScript test callbacks, Java and Kotlin JUnit, Scala MUnit and ScalaTest, C# test attributes and registered executable-harness cases, Rust test attributes, C++ GoogleTest, Ruby RSpec and Minitest, PHP PHPUnit and Pest, and Swift XCTest and Swift Testing conventions.
+
+Named cases and assertion excerpts are inferred from source. Frameworks may register additional cases at runtime. Unsupported declaration styles can still produce symbol- or file-level candidates. A `source-match` is weaker evidence based on a matching identifier or test name. The selector prioritizes cases whose assertions mention a changed symbol linked by the call path. Candidates carry static evidence and no execution result.
+
+The command reports stale or unavailable symbol evidence and caps the work it does. Renames appear as removal plus addition. Deleted files and deletions between declarations fall back to file dependencies when available. A missing candidate can reflect incomplete graph coverage.
+
 ## cycles
 
 Lists circular imports: groups of files that all import each other, directly or through others. Each group is reported once with every file in it, smallest group first, and `--json` prints the whole list.

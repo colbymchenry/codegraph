@@ -80,6 +80,7 @@ import { buildTypeHierarchy, canHaveHierarchy, MAX_DESCENDANTS, MAX_DESCENDANT_D
 import { isTestCode, testCodeReading } from '../graph/test-code';
 import type { Node, Edge, Language } from '../types';
 import { isTestPath } from '../search/query-utils';
+import { validatePathWithinRoot } from '../utils';
 
 // Decided once, before `--color`/`--no-color` are stripped from argv below
 // (#1281). Piped/redirected stdout, NO_COLOR, or --no-color -> plain output.
@@ -3124,6 +3125,50 @@ program
     } catch (err) {
       error(`implementations failed: ${err instanceof Error ? err.message : String(err)}`);
       process.exit(1);
+    }
+  });
+
+program
+  .command('select-tests')
+  .description('Rank candidate tests for Git changes and show the supporting evidence as JSON')
+  .option('-p, --path <path>', 'Indexed project path')
+  .option('--base <ref>', 'Compare the working tree against this commit', 'HEAD')
+  .option('--depth <number>', 'Maximum call or dependency hops (1–8)', '5')
+  .option('--limit <number>', 'Maximum test candidates (1–30)', '10')
+  .action(async (options: { path?: string; base: string; depth: string; limit: string }) => {
+    const projectPath = resolveProjectPath(options.path);
+    try {
+      const depth = Number(options.depth);
+      const limit = Number(options.limit);
+      if (!Number.isInteger(depth) || depth < 1 || depth > 8 || !Number.isInteger(limit) || limit < 1 || limit > 30) {
+        throw new Error('--depth must be 1–8 and --limit must be 1–30');
+      }
+      const { changedSince, selectTests } = await import('../graph/test-selection');
+      const { fileDrift } = await import('../graph/file-drift');
+      const readSource = (path: string): string | undefined => {
+        const absolute = validatePathWithinRoot(projectPath, path, { readOnly: true });
+        if (!absolute) return undefined;
+        try {
+          const stat = fs.statSync(absolute);
+          if (!stat.isFile() || stat.size > Math.min(1024 * 1024, MAX_SOURCE_FILE_SIZE_BYTES)) return undefined;
+          const source = fs.readFileSync(absolute, 'utf8');
+          return source.includes('\0') ? undefined : source;
+        } catch { return undefined; }
+      };
+      const { base, changes, omittedFiles } = changedSince(projectPath, options.base, readSource);
+      const cg = await openIndexToRead(projectPath);
+      try {
+        const evidence = selectTests(cg, changes, {
+          depth, limit, readSource, isTest: testCodeReading(projectPath), isTestPath,
+          isCurrent: (path, content) => fileDrift(cg, path, content) === 'current',
+        });
+        console.log(JSON.stringify({ base, omittedFiles, ...evidence }));
+      } finally {
+        cg.destroy();
+      }
+    } catch (err) {
+      error(`Test selection failed: ${err instanceof Error ? err.message : String(err)}`);
+      process.exitCode = 1;
     }
   });
 
