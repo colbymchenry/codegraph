@@ -266,6 +266,17 @@ export const CASES: { name: string; files: Files; expect: [string, string, strin
     expect: [],
   },
   {
+    // A Java construction written through a qualifier is no construction of a bare name the file
+    // imports: `new Eval.Tag(n)` under `import x.Tag` is Eval's `Tag` (#3722).
+    name: 'Java: `new Outer.Inner(...)` beside a single-type import of another `Inner` (javaConstructionQualifier)',
+    files: {
+      'src/x/Tag.java': 'package x;\npublic class Tag {\n  public Tag(String n) { }\n}\n',
+      'src/c/Eval.java': 'package c;\npublic abstract class Eval {\n  public static final class Tag extends Eval {\n    public Tag(String n) { }\n  }\n}\n',
+      'src/b/Doc.java': 'package b;\nimport c.Eval;\nimport x.Tag;\npublic class Doc {\n  Object qualified(String n) { return new Eval.Tag(n); }\n  Object bare(String n) { return new Tag(n); }\n}\n',
+    },
+    expect: [['qualified', 'Tag@src/c/Eval.java', 'instantiates'], ['bare', 'Tag@src/x/Tag.java', 'instantiates']],
+  },
+  {
     // pickJvmDeclaration and pickClosestJvmCandidate: an `expect` class and its `actual`s, imported from a
     // JVM source set, from Java in a plain `main` (kmpJvmTarget) and from Kotlin.
     name: 'Kotlin Multiplatform: an expect class and two actuals, imported from a JVM set, from Java and from Kotlin (pickJvmDeclaration)',

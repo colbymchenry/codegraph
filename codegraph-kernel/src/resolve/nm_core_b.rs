@@ -224,7 +224,7 @@ fn index_of_name(t: &[u16], name: &[u16]) -> i64 {
 
 /// The text of the file's line `line` (1-based, as the reference's `?.[line - 1]`), the way
 /// `context.getFileLines?.(f)?.[line - 1] ?? context.readFile(f)?.split('\n')[line - 1]` reads it.
-fn file_line_at(ctx: &dyn Context, file: &str, line: f64) -> Option<U> {
+pub(crate) fn file_line_at(ctx: &dyn Context, file: &str, line: f64) -> Option<U> {
     let index = line - 1.0;
     if ctx.has(Member::GetFileLines) {
         if let Some(Some(lines)) = ctx.get_file_lines(file) {

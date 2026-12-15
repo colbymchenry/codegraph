@@ -86,6 +86,117 @@ public class Element {
 `,
 };
 
+/**
+ * The qualifier is the type its name means in the file, and the member type is
+ * the nearest one on its way up: the review shapes of #3722.
+ */
+const INHERITED: Record<string, string> = {
+  // Two `Sub`s: the file imports x.Sub, whose own `Attribute` it means, not c.Sub's inherited one.
+  'src/c/Eval.java': `package c;
+
+public abstract class Eval {
+    public static class Attribute { public Attribute(String k) { } }
+    public static class Tag { public Tag(String k) { } }
+}
+`,
+  'src/c/Sub.java': `package c;
+
+public abstract class Sub extends Eval {
+}
+`,
+  'src/x/Sub.java': `package x;
+
+public class Sub {
+    public static class Attribute { public Attribute(String k) { } }
+}
+`,
+  'src/w/ImportsX.java': `package w;
+
+import x.Sub;
+
+public class ImportsX {
+    Object viaImport(String k) { return new Sub.Attribute(k); }
+}
+`,
+  'src/w/ImportsC.java': `package w;
+
+import c.Sub;
+
+public class ImportsC {
+    Object viaInherited(String k) { return new Sub.Attribute(k); }
+}
+`,
+  // A nearer supertype's member type hides a farther one's.
+  'src/m/Mid.java': `package m;
+
+public abstract class Mid extends c.Eval {
+    public static class Attribute { public Attribute(String k) { } }
+}
+`,
+  'src/m/Leaf.java': `package m;
+
+public abstract class Leaf extends Mid {
+}
+`,
+  'src/m/UsesLeaf.java': `package m;
+
+public class UsesLeaf {
+    Object hidden(String k) { return new Leaf.Attribute(k); }
+    Object farther(String k) { return new Leaf.Tag(k); }
+}
+`,
+  // Two packages each declare an `Eval` with an `Attribute`: the supertype is the one the header's file sees.
+  'src/b/Eval.java': `package b;
+
+public abstract class Eval {
+    public static class Attribute { public Attribute(String k) { } }
+}
+`,
+  'src/d/Eval.java': `package d;
+
+public abstract class Eval {
+    public static class Attribute { public Attribute(String k) { } }
+}
+`,
+  'src/d/DSub.java': `package d;
+
+public abstract class DSub extends Eval {
+}
+`,
+  'src/u/UsesD.java': `package u;
+
+import d.DSub;
+
+public class UsesD {
+    Object samePackageSuper(String k) { return new DSub.Attribute(k); }
+}
+`,
+  // A member type of an inherited member type.
+  'src/o/Outer.java': `package o;
+
+public class Outer {
+    public static class Inner {
+        public static class Deep { }
+    }
+}
+`,
+  'src/o/OSub.java': `package o;
+
+public class OSub extends Outer {
+}
+`,
+  'src/o/Deep.java': `package o;
+
+public class Deep { }
+`,
+  'src/o/UsesDeep.java': `package o;
+
+public class UsesDeep {
+    Object deepThroughSub() { return new OSub.Inner.Deep(); }
+}
+`,
+};
+
 describe('Java: new Outer.Inner(...) builds Outer\'s Inner (#3722)', () => {
   it('honours the qualifier against same-package, imported and other nested namesakes', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-java-qualified-new-'));
@@ -119,6 +230,30 @@ describe('Java: new Outer.Inner(...) builds Outer\'s Inner (#3722)', () => {
       expect(built('packageQualified')).toEqual(['a::Attribute']);
       expect(built('insideOwner')).toEqual(['c::Eval::Attribute']);
       expect(built('inOther')).toEqual(['d::Other::Attribute']);
+    } finally {
+      cg.close();
+    }
+  });
+
+  it('reads the qualifier as the file sees it and takes the nearest member type', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-java-qualified-new-inherited-'));
+    roots.push(root);
+    for (const [rel, content] of Object.entries(INHERITED)) {
+      fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+      fs.writeFileSync(path.join(root, rel), content);
+    }
+    const cg = await CodeGraph.init(root, { index: true });
+    try {
+      const built = (method: string): string[] => {
+        const from = cg.getNodesByName(method).find((n) => n.kind === 'method')!;
+        return cg.getOutgoingEdgesFrom([from.id], ['instantiates']).map((e) => cg.getNode(e.target)!.qualifiedName).sort();
+      };
+      expect(built('viaImport')).toEqual(['x::Sub::Attribute']);
+      expect(built('viaInherited')).toEqual(['c::Eval::Attribute']);
+      expect(built('hidden')).toEqual(['m::Mid::Attribute']);
+      expect(built('farther')).toEqual(['c::Eval::Tag']);
+      expect(built('samePackageSuper')).toEqual(['d::Eval::Attribute']);
+      expect(built('deepThroughSub')).toEqual(['o::Outer::Inner::Deep']);
     } finally {
       cg.close();
     }
