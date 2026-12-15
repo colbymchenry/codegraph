@@ -197,6 +197,63 @@ public class UsesDeep {
 `,
 };
 
+/**
+ * The member-type walk follows a supertype only where the header's own file
+ * sees it, or by the package the header writes.
+ */
+const SUPERTYPE_REACH: Record<string, string> = {
+  // A library supertype: an unrelated project class of its name is no supertype.
+  'src/com/other/Base.java': `package com.other;
+
+public class Base {
+    public static class Tag { public Tag() { } }
+}
+`,
+  'src/com/app/Sub.java': `package com.app;
+
+import org.lib.Base;
+
+public class Sub extends Base {
+}
+`,
+  'src/com/app/UsesSub.java': `package com.app;
+
+public class UsesSub {
+    Object libraryTag() { return new Sub.Tag(); }
+}
+`,
+  // A supertype written with its package, beside two other packages' types of its name.
+  'src/b/Eval.java': `package b;
+
+public abstract class Eval {
+    public static class Attribute { public Attribute(String k) { } }
+}
+`,
+  'src/c/Eval.java': `package c;
+
+public abstract class Eval {
+    public static class Attribute { public Attribute(String k) { } }
+}
+`,
+  'src/d/Eval.java': `package d;
+
+public abstract class Eval {
+    public static class Attribute { public Attribute(String k) { } }
+}
+`,
+  'src/m/Mid2.java': `package m;
+
+public abstract class Mid2 extends c.Eval {
+}
+`,
+  'src/m/UsesMid2.java': `package m;
+
+public class UsesMid2 {
+    Object writtenPackage(String k) { return new Mid2.Attribute(k); }
+}
+`,
+};
+
 describe('Java: new Outer.Inner(...) builds Outer\'s Inner (#3722)', () => {
   it('honours the qualifier against same-package, imported and other nested namesakes', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-java-qualified-new-'));
@@ -254,6 +311,26 @@ describe('Java: new Outer.Inner(...) builds Outer\'s Inner (#3722)', () => {
       expect(built('farther')).toEqual(['c::Eval::Tag']);
       expect(built('samePackageSuper')).toEqual(['d::Eval::Attribute']);
       expect(built('deepThroughSub')).toEqual(['o::Outer::Inner::Deep']);
+    } finally {
+      cg.close();
+    }
+  });
+
+  it('follows only the supertypes the header\'s file can see', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-java-qualified-new-reach-'));
+    roots.push(root);
+    for (const [rel, content] of Object.entries(SUPERTYPE_REACH)) {
+      fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+      fs.writeFileSync(path.join(root, rel), content);
+    }
+    const cg = await CodeGraph.init(root, { index: true });
+    try {
+      const built = (method: string): string[] => {
+        const from = cg.getNodesByName(method).find((n) => n.kind === 'method')!;
+        return cg.getOutgoingEdgesFrom([from.id], ['instantiates']).map((e) => cg.getNode(e.target)!.qualifiedName).sort();
+      };
+      expect(built('libraryTag')).toEqual([]);
+      expect(built('writtenPackage')).toEqual(['c::Eval::Attribute']);
     } finally {
       cg.close();
     }

@@ -4913,17 +4913,78 @@ function javaMemberTypesNearest(owner: Node, name: string, context: ResolutionCo
     if (found.length > 0) return uniqueNodes(found);
     const next: Node[] = [];
     for (const t of level) {
-      for (const base of javaHeaderSupertypes(t, context)) {
-        for (const s of javaSupertypeDecls(base, t, context)) {
-          if (seen.has(s.id)) continue;
-          seen.add(s.id);
-          next.push(s);
-        }
+      for (const s of javaSupertypesInReach(t, context)) {
+        if (seen.has(s.id)) continue;
+        seen.add(s.id);
+        next.push(s);
       }
     }
     level = next;
   }
   return [];
+}
+
+/** The supertypes a Java type's own header writes, as written (`c.Eval`, `Base`), type arguments and annotations dropped. */
+function javaHeaderSupertypesWritten(decl: Node, context: ResolutionContext): string[] {
+  const lines = context.getFileLines?.(decl.filePath) ?? context.readFile(decl.filePath)?.split(/\r?\n/) ?? [];
+  let header = '';
+  for (let i = decl.startLine - 1; i < Math.min(lines.length, decl.startLine + 6) && !header.includes('{'); i++) header += `${lines[i] ?? ''} `;
+  const list = /\b(?:extends|implements)\b([^{]*)/.exec(header.split('{')[0]!)?.[1] ?? '';
+  const written: string[] = [];
+  for (const part of list.replace(/<[^<>]*(?:<[^<>]*>[^<>]*)*>/g, '').replace(/@[\w.]+(?:\([^)]*\))?/g, ' ').split(/,|\bimplements\b|\bextends\b/)) {
+    const name = part.replace(/\s+/g, '');
+    if (/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(name)) written.push(name);
+  }
+  return written;
+}
+
+/**
+ * The project types a Java type's header names as supertypes, only those its
+ * own file can see: a name written with its package is that type exactly; a
+ * simple name is a type of the header's file, else the single-type import of
+ * that name (one of a type outside the project hides the package's), else the
+ * header's package's, else an on-demand import's. Never every type of the
+ * name: `Sub extends Base` under `import org.lib.Base` inherits nothing of an
+ * unrelated project `Base` (#3722).
+ */
+function javaSupertypesInReach(decl: Node, context: ResolutionContext): Node[] {
+  const here = javaFileScope(decl.filePath, context);
+  const out: Node[] = [];
+  for (const w of javaHeaderSupertypesWritten(decl, context)) {
+    const segs = w.split('.');
+    const last = segs[segs.length - 1]!;
+    const named = context.getNodesByName(last).filter((n) => isJavaType(n) && n.id !== decl.id);
+    if (segs.length > 1) {
+      // `extends c.Eval` (a package) or `extends Outer.Inner` (a type in reach, then its member).
+      const exact = named.filter((n) => javaDottedFqn(n, context) === w);
+      if (exact.length > 0) { out.push(...exact); continue; }
+      const heads = javaSimpleTypeInReach(segs[0]!, decl.filePath, here, context);
+      for (const h of heads) {
+        const fqn = `${javaDottedFqn(h, context)}.${segs.slice(1).join('.')}`;
+        out.push(...named.filter((n) => javaDottedFqn(n, context) === fqn));
+      }
+      continue;
+    }
+    out.push(...javaSimpleTypeInReach(w, decl.filePath, here, context));
+  }
+  return uniqueNodes(out);
+}
+
+/** A simple Java type name as `filePath` sees it at its top level (see javaSupertypesInReach): its own types, a single-type import, its package, an on-demand import. */
+function javaSimpleTypeInReach(name: string, filePath: string, here: { pkg: string; single: Set<string>; demand: Set<string> }, context: ResolutionContext): Node[] {
+  const named = context.getNodesByName(name).filter(isJavaType);
+  const own = named.filter((n) => n.filePath === filePath);
+  if (own.length > 0) return own;
+  const imports = [...here.single].filter((fqn) => fqn === name || fqn.endsWith(`.${name}`));
+  if (imports.length > 0) return named.filter((n) => imports.includes(javaDottedFqn(n, context)));
+  const pkgOf = (n: Node): string => javaFileScope(n.filePath, context).pkg;
+  const topLevel = named.filter((n) => javaDottedFqn(n, context) === (pkgOf(n) ? `${pkgOf(n)}.${name}` : name));
+  const local = topLevel.filter((n) => pkgOf(n) === here.pkg);
+  if (local.length > 0) return local;
+  return named.filter((n) => {
+    const fqn = javaDottedFqn(n, context);
+    return here.demand.has(fqn.slice(0, fqn.lastIndexOf('.')));
+  });
 }
 
 /**
