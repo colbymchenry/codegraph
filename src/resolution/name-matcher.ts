@@ -973,21 +973,28 @@ function pythonTopLevelAs(code: string, from: number, to: number): number {
  * not a shadow: it binds the same module the file imports.
  */
 function pythonBindsLocally(name: string, ref: UnresolvedRef, context: ResolutionContext, importsBind: boolean): boolean {
-  const lines = pythonMemberLines(ref.filePath, context);
-  const statements = pythonStatementStarts(ref.filePath, context);
-  const param = new RegExp(`[(,]\\s*\\*{0,2}${escapeRegExp(name)}\\s*[:=,)]`);
   const scopes = pythonScopesAround(ref, context);
-  for (const scope of scopes) {
-    const own = pythonOwnLines(scope, ref.filePath, context);
-    const bindings = own.flatMap(i => pythonLineBindings(lines, i, statements, name));
-    if (bindings.some(b => b.kind === 'global')) return false;
-    const def = own.find(i => /^\s*(?:async\s+)?def\b/.test(lines[i]!));
-    let header = scope.signature ?? '';
-    for (let j = def ?? lines.length; j < lines.length && (j === def || !statements[j]); j++) header += lines[j];
-    if (param.test(header)) return true;
-    if (bindings.some(b => b.kind !== 'global' && (b.kind !== 'import' || importsBind))) return true;
-  }
-  return false;
+  if (scopes.length === 0) return false;
+  // What the defs around the line bind is the same for every line they hold:
+  // read once per those defs and name, not once per reference (#3723: a
+  // local of a def-local class asked this of the def for every call on it).
+  const key = `bindslocally\0${scopes.map((s) => s.id).join('\0')}\0${name}\0${importsBind ? 1 : 0}`;
+  return pythonNameScan(context, key, () => {
+    const lines = pythonMemberLines(ref.filePath, context);
+    const statements = pythonStatementStarts(ref.filePath, context);
+    const param = new RegExp(`[(,]\\s*\\*{0,2}${escapeRegExp(name)}\\s*[:=,)]`);
+    for (const scope of scopes) {
+      const own = pythonOwnLines(scope, ref.filePath, context);
+      const bindings = own.flatMap(i => pythonLineBindings(lines, i, statements, name));
+      if (bindings.some(b => b.kind === 'global')) return false;
+      const def = own.find(i => /^\s*(?:async\s+)?def\b/.test(lines[i]!));
+      let header = scope.signature ?? '';
+      for (let j = def ?? lines.length; j < lines.length && (j === def || !statements[j]); j++) header += lines[j];
+      if (param.test(header)) return true;
+      if (bindings.some(b => b.kind !== 'global' && (b.kind !== 'import' || importsBind))) return true;
+    }
+    return false;
+  });
 }
 
 /**
@@ -35684,7 +35691,9 @@ function pythonLocalMethodResult(
 ): PythonTypeAnswer {
   const scope = pythonBindingScope(call.head, at, context);
   if (!scope) return null;
-  const owner = pythonLocalClassUncached(scope, call.head, at, context, read, false);
+  // As main reads it (#3723): the method's result is read by the class's name
+  // from the module, where a def-local class's name finds its namesake.
+  const owner = pythonLocalClassUncached(scope, call.head, at, context, read, false, false);
   if (!owner || owner === 'runtime') return null;
   return pythonFactoryType(`${owner.name}.${call.method}`, call.awaited, owner.filePath, context, read);
 }
@@ -35945,7 +35954,8 @@ function pythonCalledDef(
   if (pythonBindsLocally(head, at, context, false)) {
     if (segs.length !== 2) return null;
     const binder = pythonBindingScope(head, at, context);
-    const owner = binder ? pythonLocalClassUncached(binder, head, at, context, read, false) : null;
+    // As main reads it (#3723): a def-local class's bases would be looked up from the module.
+    const owner = binder ? pythonLocalClassUncached(binder, head, at, context, read, false, false) : null;
     return owner && owner !== 'runtime' ? onClass(owner) : null;
   }
   if (segs.length > 1 && /^[A-Z]/.test(segs[segs.length - 2]!)) return onClass(pythonClassNamed(segs.slice(0, -1).join('.'), scope.filePath, context));
@@ -36079,7 +36089,9 @@ function pythonYieldedClass(
     const here: UnresolvedRef = { ...at, filePath: fn.filePath, line: yieldLine };
     if (/^[A-Za-z_]\w*$/.test(expr)) {
       // A local of the generator: what its own bindings there make.
-      answers.push(pythonLocalClassUncached(fn, expr, here, context, read, false));
+      // As main reads it (#3723): what a target holds is kept per def and
+      // source (pythonTargetClass) for both readings of a local.
+      answers.push(pythonLocalClassUncached(fn, expr, here, context, read, false, false));
       continue;
     }
     const ev = pythonValueEvidence(expr, null);
@@ -36103,15 +36115,13 @@ function matchPythonFactoryChain(ref: UnresolvedRef, context: ResolutionContext)
   if (!m) return null;
   const [, callee, methodName] = m as unknown as [string, string, string];
   // `MySchema().dump()` where a def around the call declares `class
-  // MySchema` itself: a method of that class (#3723).
-  // Only a method the class itself declares: one found through its bases
-  // would be looked up from the module, not the def (no edge, as before).
+  // MySchema` itself: a method of that class (#3723). A method only its
+  // bases supply is read below as main reads it; one it has nowhere is none.
   const local = callee.includes('.') ? null : pythonDefLocalClass(callee, ref, context);
   if (local && local !== 'other') {
     const hit = pythonFindMethod(local, methodName, context, new Set<string>());
-    return hit && !hit.inherited
-      ? { original: ref, targetNodeId: hit.method.id, confidence: 0.85, resolvedBy: 'instance-method' }
-      : null;
+    if (!hit) return null;
+    if (!hit.inherited) return { original: ref, targetNodeId: hit.method.id, confidence: 0.85, resolvedBy: 'instance-method' };
   }
   // `Backend = load(); Backend().run()`, or a `make` parameter: the name the
   // call spells is a local there, not the module's class or factory.
