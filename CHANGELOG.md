@@ -84,7 +84,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Text passed in directly that holds half of a surrogate pair is now read the same way by the native engine and the TypeScript engine.
 - Indexing a C, C++ or Objective-C file made of thousands of macro invocations, or of macros alone on their lines, no longer slows down with the square of its size.
 - Indexing a project that ships a large compiled JavaScript bundle, such as a Flutter web build, no longer takes minutes.
-- Python: a class defined inside a function, such as a schema a pytest test declares, is now what that function's calls reach: it is no longer mistaken for a class of the same name the module imports or another test declares, and calls on a new instance of it (`MySchema().dump()`) now link its method (#3723).
+- Python: a class defined inside a function, such as a schema a pytest test declares, is now what that function's own calls reach: creating it no longer links a class of the same name the module imports, and calls to a method it declares, on a local made from it or on a new instance (`MySchema().dump()`), link that method instead of another test's class of the same name (#3723).
 
 
 ## [1.6.7] - 2026-11-30

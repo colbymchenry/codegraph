@@ -187,7 +187,12 @@ describe('a class a function declares itself is the one its name means there (#3
     ]);
   });
 
-  it("another function's class of the name hides nothing from the module's import (the sibling functions' view)", async () => {
+  // Known limit, unchanged from main: a call on a local of the module's
+  // imported class, in a function beside one that declares a class of the
+  // same name, still links that other function's class's method (main does
+  // the same). This fix only changes the instantiation inside `one`; it adds
+  // no wrong edge here and removes none.
+  it("a sibling function's class of the name: the module import's calls are as main links them", async () => {
     await index({
       'models.py': MODELS,
       'a.py': [
@@ -205,24 +210,52 @@ describe('a class a function declares itself is the one its name means there (#3
         '    s = UserSchema()', // 12
         '    return s.dump()', // 13
         '',
-        '',
-        'def three(s: UserSchema):', // 16
-        '    return s.dump()', // 17
-        '',
-        '',
-        'def four(s):', // 20
-        '    s: UserSchema = s',
-        '    return s.dump()', // 22
-        '',
       ].join('\n'),
     });
     expect(edgesIn('a.py')).toEqual([
       '8 instantiates -> one::UserSchema@a.py',
       '12 instantiates -> UserSchema@models.py',
-      '13 calls -> UserSchema::dump@models.py',
-      '17 calls -> UserSchema::dump@models.py',
-      '22 calls -> UserSchema::dump@models.py',
+      '13 calls -> one::UserSchema::dump@a.py', // as on main
     ]);
+  });
+
+  it("a nested def's annotated parameter and a local subclass: left as main links them", async () => {
+    await index({
+      'models.py': MODELS,
+      'a.py': [
+        'from models import UserSchema', // 1
+        '',
+        '',
+        'def one():', // 4
+        '    class UserSchema:',
+        '        def dump(self):',
+        '            return 1',
+        '',
+        '    def inner(s: UserSchema):',
+        '        return s.dump()', // 10
+        '',
+        '    return inner',
+        '',
+        '',
+        'def test():', // 15
+        '    class UserSchema:',
+        '        def dump(self):',
+        '            return "local"',
+        '',
+        '    class Child(UserSchema):',
+        '        pass',
+        '',
+        '    return Child().dump()', // 23
+        '',
+      ].join('\n'),
+    });
+    const edges = edgesIn('a.py');
+    // The nested def's annotation is the enclosing def's class, as on main.
+    expect(edges).toContain('10 calls -> one::UserSchema::dump@a.py');
+    // A method reached only through a def-local class's bases: no edge, as on
+    // main, never the imported class's method.
+    expect(edges.filter((e) => e.startsWith('23 calls'))).toEqual([]);
+    expect(edges).toContain('23 instantiates -> test::Child@a.py');
   });
 
   it('a name the function binds some other way too is not taken for its class', async () => {

@@ -30296,34 +30296,19 @@ function matchMethodCallOn(
       ref.language === 'cpp'
         ? inferCppReceiverType(objectOrClass!, ref, context, 0, cppDecl)
         : inferLocalReceiverType(objectOrClass!, ref, context, decl));
-    // A Python local whose type's name the file also gives a class declared
-    // in a function (`s = MySchema()` beside a sibling test's own `class
-    // MySchema`, or the module's imported `UserSchema` beside one test's
-    // local class of the name, #3723): the type's name finds every class of
-    // the name, the nested one first, so the binding decides. Where a def
-    // around the call declares the class itself, nothing else may guess.
+    // A Python local of a class a def around the call declares itself (`s =
+    // MySchema()` beside a sibling test's own `class MySchema`, #3723): the
+    // type's name finds every class of the name, so the binding decides.
     if (ref.language === 'python' && dotMatch && inferredType && /^[A-Za-z_]\w*$/.test(inferredType) &&
-        /^[A-Za-z_]\w*$/.test(objectOrClass!) && objectOrClass !== 'self' && objectOrClass !== 'cls' &&
-        pythonNestedClassesNamed(inferredType, ref.filePath, context)) {
+        /^[A-Za-z_]\w*$/.test(objectOrClass!) && objectOrClass !== 'self' && objectOrClass !== 'cls') {
+      // Only a method that class itself declares is taken here; anything else
+      // (an inherited method, a binding typed as another class) is left to
+      // the path below, as before.
       const local = pythonDefLocalClass(inferredType, ref, context);
-      if (local !== 'other') {
+      if (local && local !== 'other') {
         const typed = matchPythonLocalClassCall(objectOrClass!, methodName!, ref, context);
-        if (typed !== undefined) return typed;
-        if (local) inferredType = null;
-        else {
-          // No def around the call declares it: the name is the module's, the
-          // class its import or its own top level gives (`def f(s): s:
-          // UserSchema = s`, whose untyped parameter leaves the binding unread).
-          const cls = pythonClassNamed(inferredType, ref.filePath, context);
-          if (cls && (cls.filePath !== ref.filePath || cls.qualifiedName === cls.name)) {
-            const read = new Set<string>();
-            const hit = pythonMethodOnClass(cls, methodName!, ref, context, read);
-            if (hit) {
-              read.delete(ref.filePath);
-              return read.size > 0 ? { ...hit, metadata: { typeFrom: [...read].sort() } } : hit;
-            }
-          }
-        }
+        const target = typed ? context.getNodeById?.(typed.targetNodeId) : null;
+        if (typed && target && target.filePath === local.filePath && target.qualifiedName === `${local.qualifiedName}::${methodName}`) return typed;
       }
     }
     // A Python local built through a module (`client = pkg.b.AsyncClient()`) is
@@ -36091,13 +36076,14 @@ function matchPythonFactoryChain(ref: UnresolvedRef, context: ResolutionContext)
   const [, callee, methodName] = m as unknown as [string, string, string];
   // `MySchema().dump()` where a def around the call declares `class
   // MySchema` itself: a method of that class (#3723).
+  // Only a method the class itself declares: one found through its bases
+  // would be looked up from the module, not the def (no edge, as before).
   const local = callee.includes('.') ? null : pythonDefLocalClass(callee, ref, context);
   if (local && local !== 'other') {
-    const read = new Set<string>();
-    const hit = pythonMethodOnClass(local, methodName, ref, context, read);
-    if (!hit) return null;
-    read.delete(ref.filePath);
-    return read.size > 0 ? { ...hit, metadata: { typeFrom: [...read].sort() } } : hit;
+    const hit = pythonFindMethod(local, methodName, context, new Set<string>());
+    return hit && !hit.inherited
+      ? { original: ref, targetNodeId: hit.method.id, confidence: 0.85, resolvedBy: 'instance-method' }
+      : null;
   }
   // `Backend = load(); Backend().run()`, or a `make` parameter: the name the
   // call spells is a local there, not the module's class or factory.
