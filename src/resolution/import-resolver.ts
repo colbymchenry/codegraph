@@ -46,6 +46,7 @@ import {
   isRustNameFromStd,
   isKotlinExtensionInScope,
   retargetSelfOverload,
+  javaConstructionQualifier,
 } from './name-matcher';
 import { JS_ARRAY_METHODS } from './js-builtins';
 import { nodesNamed } from './nodes-around';
@@ -4682,6 +4683,8 @@ function resolveJavaImportedReference(
     const matchesBare = imp.localName === ref.referenceName;
     const matchesQualified = ref.referenceName.startsWith(imp.localName + '.');
     if (!matchesBare && !matchesQualified) continue;
+    // `new Eval.Tag(n)` under `import x.Tag` builds Eval's `Tag` (#3722).
+    if (matchesBare && javaConstructionQualifier(ref, context) !== null) continue;
     const memberPath = matchesBare ? [] : ref.referenceName.substring(imp.localName.length + 1).split('.');
 
     // An imported type, and what its name reaches: its members and nested

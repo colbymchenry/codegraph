@@ -4664,6 +4664,12 @@ interface JavaNameRead {
   qualifiers: string[];
   /** What is written right before this very reference, when its column is on the name. */
   written: string | null;
+  /**
+   * What a construction writes before the name, read from its `new`: `Eval` in
+   * `new Eval.Attribute(key)`, `c.Eval` in `new c.Eval.Attribute(key)`. Null
+   * for a bare `new Attribute(key)` and for any other reference (#3722).
+   */
+  newQualifier: string | null;
   /** Whether a type of the name is nested in `written`, read when a nested candidate needs it. */
   nestedThere?: boolean;
   /** The types around the reference, read when a nested candidate needs them. */
@@ -4679,6 +4685,20 @@ const JAVA_INNER_NEW_OF = /^([^\0]*)\0[\s\S]*?\.\s*new\s+\1\b/;
 const JAVA_QUALIFIER_BEFORE = /([A-Za-z_$][\w$.]*)\s*\.\s*(?:@[\w.]+(?:\([^)]*\))?\s+)*$/;
 /** What's written before the name: group 2. (A type annotation may sit between: jsoup's `Range.@Nullable Spans`.) */
 const JAVA_QUALIFIER_OF = /^([^\0]*)\0[\s\S]*?([A-Za-z_$][\w$.]*)\s*\.\s*(?:@[\w.]+(?:\([^)]*\))?\s+)*\1\b/;
+
+/**
+ * A construction's type as written from its `new`, type annotations allowed
+ * before any part: group 1 is what precedes the last name (with its dots),
+ * group 2 the last name. A type argument list ends it (`new Outer.Inner<T>(`).
+ */
+const JAVA_NEW_QUALIFIED = /^new\s+(?:@[\w.]+(?:\([^)]*\))?\s+)*((?:[A-Za-z_$][\w$]*\s*\.\s*(?:@[\w.]+(?:\([^)]*\))?\s+)*)+)([A-Za-z_$][\w$]*)/;
+
+/** What `new Q.Name(` writes before `name` at `column`, as `Q` with no spaces or annotations; null when nothing is. */
+function javaNewQualifier(line: string, column: number, name: string): string | null {
+  const m = JAVA_NEW_QUALIFIED.exec(line.slice(column, column + 400));
+  if (!m || m[2] !== name) return null;
+  return m[1]!.replace(/@[\w.]+(?:\([^)]*\))?\s+/g, '').replace(/\s+/g, '').replace(/\.$/, '');
+}
 
 function javaQualifiersOf(line: string, name: string): string[] {
   const found: string[] = [];
@@ -4698,6 +4718,7 @@ function javaNameRead(ref: UnresolvedRef, context: ResolutionContext): JavaNameR
     innerNew: JAVA_INNER_NEW_OF.test(`${name}\0${line}`),
     qualifiers: javaQualifiersOf(line, name),
     written: line.startsWith(name, ref.column) ? JAVA_QUALIFIER_BEFORE.exec(line.slice(Math.max(0, ref.column - 240), ref.column))?.[1] ?? null : null,
+    newQualifier: ref.referenceKind === 'instantiates' && ref.column !== undefined ? javaNewQualifier(line, ref.column, name) : null,
   };
   lastJavaNameRead = { ref, context, read };
   return read;
@@ -4760,6 +4781,11 @@ function isJavaTypeVisible(candidate: Node, ref: UnresolvedRef, context: Resolut
   if (ownerNode && !JAVA_TYPE_KINDS_VISIBLE.has(ownerNode.kind)) return true;
   const nested = ownerNode !== undefined;
   const ownerName = nested ? ownerNode.name : '';
+  // `new Q.Name(…)` constructs a member type of `Q` (or of a type `Q`
+  // inherits), or the top-level `Name` of package `Q`: never a type the line
+  // merely has in reach. jsoup's `new Evaluator.Tag("title")` is no
+  // `org.jsoup.parser.Tag` (#3722).
+  if (named.newQualifier !== null) return javaQualifiedNewMeans(candidate, fqn, ownerName, named.newQualifier, ref.referenceName, context);
   if (qualifiers.some((q) => (nested && (q === ownerName || q.endsWith(`.${ownerName}`))) || (!nested && q === candidateScope.pkg))) return true;
   // Through a package it is that package's: `java.io.Reader` is no
   // `Writeable.Reader` the class inherits. And through a type that declares one
@@ -4836,6 +4862,42 @@ function javaQualifiedReceiverType(written: string, context: ResolutionContext):
 }
 
 /** Whether a type of `ref`'s name is nested in the type `qualifier` ends in. */
+/**
+ * What a Java construction writes before its type's name (`Eval` in `new
+ * Eval.Attribute(key)`), or null for a bare one or any other reference. An
+ * import of the bare name says nothing of a name written through a qualifier.
+ */
+export function javaConstructionQualifier(ref: UnresolvedRef, context: ResolutionContext): string | null {
+  if (ref.language !== 'java' || ref.referenceKind !== 'instantiates' || !/^[A-Za-z_$][\w$]*$/.test(ref.referenceName)) return null;
+  return javaNameRead(ref, context).newQualifier;
+}
+
+/**
+ * Whether `new <qualifier>.<name>(…)` can construct `candidate`, a Java type
+ * whose fully qualified name is `fqn` (dotted), nested in a type named
+ * `ownerName` ('' when top-level). It does when the qualifier and the name
+ * end the candidate's own qualified name (`Eval.Attribute`, `c.Eval.Attribute`,
+ * `a.Attribute`), or when the qualifier's last part is a project type that
+ * inherits the candidate's owner and declares no type of the name itself
+ * (`new Sub.Attribute()` with `Sub extends Eval`).
+ */
+function javaQualifiedNewMeans(candidate: Node, fqn: string, ownerName: string, qualifier: string, name: string, context: ResolutionContext): boolean {
+  if (`.${fqn}`.endsWith(`.${qualifier}.${name}`)) return true;
+  if (ownerName === '') return false;
+  const last = qualifier.slice(qualifier.lastIndexOf('.') + 1);
+  if (!/^[A-Z]/.test(last)) return false;
+  for (const t of context.getNodesByName(last)) {
+    if (t.language !== 'java' || !JAVA_TYPE_KINDS_VISIBLE.has(t.kind)) continue;
+    const tPkg = javaFileScope(t.filePath, context).pkg;
+    const tSegs = t.qualifiedName.split('::');
+    const tFqn = [tPkg, ...(tPkg && tSegs[0] === tPkg ? tSegs.slice(1) : tSegs)].filter((p) => p !== '').join('.');
+    if (!`.${tFqn}`.endsWith(`.${qualifier}`)) continue;
+    if (context.getNodesByQualifiedName(`${t.qualifiedName}::${name}`).some((n) => n.language === 'java' && JAVA_TYPE_KINDS_VISIBLE.has(n.kind))) continue;
+    if (javaAncestorNames(t.qualifiedName, context).has(ownerName)) return candidate.language === 'java';
+  }
+  return false;
+}
+
 function javaNestedInQualifier(ref: UnresolvedRef, qualifier: string, context: ResolutionContext): boolean {
   const owner = qualifier.slice(qualifier.lastIndexOf('.') + 1);
   return context.getNodesByName(ref.referenceName).some((n) => {
