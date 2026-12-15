@@ -88,17 +88,36 @@ export function subjectOf(cwd: string, sha: string): string {
 }
 
 /**
- * Would `git merge` of `other` into `ours` conflict textually? Uses
- * `git merge-tree --write-tree` (git >= 2.38); null when unavailable.
+ * What `git merge` of `other` into `ours` would make, without making it: the
+ * tree when the merge is clean, and whether it conflicts textually. Uses
+ * `git merge-tree --write-tree` (git >= 2.38); both null when unavailable.
  */
-export function textualMergeConflicts(cwd: string, ours: string, other: string): boolean | null {
+export function mergedTree(cwd: string, ours: string, other: string): { tree: string | null; conflict: boolean | null } {
   try {
-    git(cwd, ['merge-tree', '--write-tree', '--no-messages', ours, other]);
-    return false;
+    const out = git(cwd, ['merge-tree', '--write-tree', '--no-messages', ours, other]).toString('utf8').trim();
+    return { tree: /^[0-9a-f]{40,64}$/.test(out) ? out : null, conflict: false };
   } catch (err) {
     const status = (err as { status?: number }).status;
-    return status === 1 ? true : null;
+    return { tree: null, conflict: status === 1 ? true : null };
   }
+}
+
+/** Would `git merge` of `other` into `ours` conflict textually? Null when it can't be told. */
+export function textualMergeConflicts(cwd: string, ours: string, other: string): boolean | null {
+  return mergedTree(cwd, ours, other).conflict;
+}
+
+/** Files renamed between two commits, old path to new, as a merge would detect them. */
+export function renamedFiles(cwd: string, from: string, to: string): Map<string, string> {
+  const renames = new Map<string, string>();
+  try {
+    const out = git(cwd, ['diff', '--name-status', '-z', '-M', '-l7000', '--diff-filter=R', from, to]).toString('utf8');
+    const parts = out.split('\0');
+    for (let i = 0; i + 2 < parts.length; i += 3) renames.set(parts[i + 1]!, parts[i + 2]!);
+  } catch {
+    // No renames known: a moved file then reads as deleted, and is reported.
+  }
+  return renames;
 }
 
 /**
@@ -157,7 +176,7 @@ export function commitsIntroducing(
 }
 
 /**
- * Export the tree of a commit into `destDir` (must exist). Plain git, no
+ * Export a commit, or a bare tree, into `destDir` (must exist). Plain git, no
  * `tar`: a throwaway index file holds the commit's tree and `checkout-index`
  * writes it out, which behaves the same on Windows, macOS and Linux.
  */

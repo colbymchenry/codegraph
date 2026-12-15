@@ -3538,9 +3538,9 @@ program
         process.exit(1);
       }
       const { gitWorktreeRoot } = await import('../sync/worktree');
-      const { resolveRef, mergeBase, isShallowRepo, textualMergeConflicts } = await import('../sync/git-refs');
+      const { resolveRef, mergeBase, isShallowRepo } = await import('../sync/git-refs');
       const { snapshotOfCommit } = await import('../graph/ref-graph');
-      const { analyzeMerge } = await import('../graph/merge-conflicts');
+      const { runMerge } = await import('../graph/merge-run');
       const { describeKey } = await import('../graph/graph-diff');
 
       const repoRoot = gitWorktreeRoot(projectPath);
@@ -3565,11 +3565,11 @@ program
       }
 
       const progress = options.json ? undefined : (m: string) => console.error(chalk.dim(`  ${m}`));
-      const base = await snapshotOfCommit(repoRoot, shaBase, progress);
-      const a = await snapshotOfCommit(repoRoot, shaA, progress);
-      const b = await snapshotOfCommit(repoRoot, shaB, progress);
-      const analysis = analyzeMerge(base, a, b);
-      const textual = textualMergeConflicts(repoRoot, shaA, shaB);
+      const { analysis, textualConflict: textual } = await runMerge(
+        repoRoot,
+        { base: shaBase, a: shaA, b: shaB },
+        (sha) => snapshotOfCommit(repoRoot, sha, progress),
+      );
 
       if (options.json) {
         const sideJson = (d: typeof analysis.a) => ({

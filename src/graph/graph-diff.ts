@@ -32,6 +32,8 @@ export interface SnapshotEdgeInput {
   source: string;
   target: string;
   kind: string;
+  /** As the index stores it; `resolvedBy` says how the link was found. */
+  metadata?: Record<string, unknown>;
 }
 
 export interface SnapNode {
@@ -52,6 +54,12 @@ export interface GraphSnapshot {
    * one per call site. The source is a file's key for top-level code.
    */
   edges: Map<string, number>;
+  /**
+   * Those of `edges` that some call site reaches otherwise than through an
+   * import, by name for one. Only the snapshot of an indexed tree has it right:
+   * `applyDiff` doesn't keep it up.
+   */
+  notByImport: ReadonlySet<string>;
 }
 
 /** Kinds that describe structure rather than a symbol someone edits. */
@@ -135,6 +143,7 @@ export function buildSnapshot(
     });
   }
   const edgeCounts = new Map<string, number>();
+  const notByImport = new Set<string>();
   for (const e of edges) {
     if (NON_DEPENDENCY_EDGES.has(e.kind)) continue;
     const s = idToKey.get(e.source) ?? fileKeys.get(e.source);
@@ -142,8 +151,9 @@ export function buildSnapshot(
     if (!s || !t || s === t) continue;
     const key = edgeKey(s, e.kind, t);
     edgeCounts.set(key, (edgeCounts.get(key) ?? 0) + 1);
+    if (e.metadata?.resolvedBy !== 'import') notByImport.add(key);
   }
-  return { nodes: out, edges: edgeCounts };
+  return { nodes: out, edges: edgeCounts, notByImport };
 }
 
 export interface ChangedSymbol {
@@ -223,7 +233,7 @@ export function applyDiff(snap: GraphSnapshot, diff: GraphDiff): GraphSnapshot {
     if (count > 0) edges.set(e, count);
     else edges.delete(e);
   }
-  return { nodes, edges };
+  return { nodes, edges, notByImport: snap.notByImport };
 }
 
 function changedFields(a: Record<string, string>, b: Record<string, string>): string[] {
@@ -235,12 +245,13 @@ function changedFields(a: Record<string, string>, b: Record<string, string>): st
 export const CONTRACT_FIELDS = ['signature', 'returnType', 'visibility', 'exported', 'static', 'abstract', 'async'];
 
 /**
- * The attributes of `c` whose change breaks code written against it. A
- * function's signature that only gains optional parameters is not among them.
+ * The attributes whose change from `before` to `after` breaks code written
+ * against it. A function's signature that only gains optional parameters is not
+ * among them.
  */
-export function brokenContractFields(c: ChangedSymbol): string[] {
-  return c.fields.filter(
-    (f) => CONTRACT_FIELDS.includes(f) && !(f === 'signature' && signatureStillFits(c.before, c.after)),
+export function contractBreaks(before: SnapNode, after: SnapNode): string[] {
+  return changedFields(before.shape, after.shape).filter(
+    (f) => CONTRACT_FIELDS.includes(f) && !(f === 'signature' && signatureStillFits(before, after)),
   );
 }
 

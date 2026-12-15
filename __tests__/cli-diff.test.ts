@@ -166,6 +166,85 @@ describe('codegraph diff', () => {
       expect(report.conflicts.map((c: { symbol: string }) => c.symbol)).toEqual(['Store::one (method, store.ts)']);
     });
 
+    describe('when one side moves what the other builds on', () => {
+      const rest = 'export function size(items: string[]) { return items.length; }\n';
+      const under = (params = 'items: string[]') =>
+        `export function under(${params}) {\n  return items.filter((i) => i.startsWith('a'));\n}\n`;
+      const page = (imports: string, more = '') =>
+        `${imports}\n\nexport function page(items: string[]) {\n  const found = under(items);\n  return found.join(', ');\n}\n${more}`;
+      const caller = { 'count.ts': "import { under } from './nodes';\nexport function count(i: string[]) { return under(i).length; }\n" };
+
+      beforeEach(() => {
+        write('nodes.ts', under() + '\n' + rest);
+        write('page.ts', page("import { under } from './nodes';"));
+        commitAll('nodes and a page');
+      });
+      /** A branch that moves page.ts into a folder, fixing its import. */
+      function movePage(): void {
+        git('checkout', '-q', '-b', 'move-file', 'main');
+        fs.mkdirSync(path.join(dir, 'lib'));
+        git('mv', 'page.ts', 'lib/page.ts');
+        write('lib/page.ts', page("import { under } from '../nodes';"));
+        commitAll('move page');
+        git('checkout', '-q', 'main');
+      }
+      const report = (a: string, b: string) => {
+        const res = run(a, b, '--json');
+        const out = JSON.parse(res.stdout);
+        // Each of these is a merge git makes by itself: there is a tree to look at.
+        expect(out.textualConflict).toBe(false);
+        expect(res.status).toBe(out.conflicts.length > 0 ? 1 : 0);
+        return out.conflicts.map((c: { kind: string; symbol: string }) => `${c.kind} ${c.symbol}`);
+      };
+
+      it('accepts an edit to a file the other side moved, unless what it adds breaks there', () => {
+        movePage();
+        const more = '\nexport function second(items: string[]) { return under(items).length; }\n';
+        branch('edit', { 'page.ts': page("import { under } from './nodes';", more) });
+        // Its own import line, written for the old folder.
+        const late = "\nimport { size } from './nodes';\nexport function total(items: string[]) { return size(items); }\n";
+        branch('edit-import', { 'page.ts': page("import { under } from './nodes';", late) });
+
+        expect(report('move-file', 'edit')).toEqual([]);
+        expect(report('edit', 'move-file')).toEqual([]);
+        expect(report('move-file', 'edit-import')).toEqual(['delete-vs-edit page.ts (file)']);
+      });
+
+      it('accepts a caller of a function that moved behind a re-export, and no other', () => {
+        branch('caller', caller);
+        branch('re-export', { 'under.ts': under(), 'nodes.ts': `export { under } from './under';\n\n${rest}` });
+        branch('no-re-export', {
+          'under.ts': under(),
+          'nodes.ts': rest,
+          'page.ts': page("import { under } from './under';"),
+        });
+        branch('changed-too', {
+          'under.ts': under('items: string[], limit: number'),
+          'nodes.ts': `export { under } from './under';\n\n${rest}`,
+        });
+
+        expect(report('re-export', 'caller')).toEqual([]);
+        expect(report('no-re-export', 'caller')).toEqual(['broken-caller under (function, nodes.ts)']);
+        expect(report('changed-too', 'caller')).toEqual(['broken-caller under (function, nodes.ts)']);
+        const sweep = JSON.parse(run('--sweep', 'caller', '--branches', '*re-export', '--json').stdout);
+        expect(Object.fromEntries(sweep.branches.map((b: { branch: string; status: string }) => [b.branch, b.status]))).toEqual({
+          're-export': 'clean',
+          'no-re-export': 'semantic-conflict',
+        });
+      });
+
+      it('indexes the merged tree only when something may have moved', () => {
+        branch('caller', caller);
+        branch('rename', {
+          'nodes.ts': (under() + '\n' + rest).replace('under', 'beneath'),
+          'page.ts': page("import { beneath as under } from './nodes';"),
+        });
+        const res = run('rename', 'caller');
+        expect(res.status).toBe(1);
+        expect(res.stderr.match(/indexing/g)).toHaveLength(3);
+      });
+    });
+
     it('indexes a commit again when another version of CodeGraph indexed it', () => {
       branch('one', { 'one.ts': 'export function one() { return 1; }\n' });
       expect(run('one', 'main').stderr).toContain('indexing');

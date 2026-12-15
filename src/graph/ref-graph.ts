@@ -58,7 +58,7 @@ function sha1(text: string): string {
   return crypto.createHash('sha1').update(text).digest('hex').slice(0, 16);
 }
 
-/** Index `sha` (once) and return a snapshot of its graph. */
+/** Index `sha`, a commit or the tree of a merge, once, and return a snapshot of its graph. */
 export async function snapshotOfCommit(
   repoRoot: string,
   sha: string,

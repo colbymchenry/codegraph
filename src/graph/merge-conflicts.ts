@@ -5,7 +5,7 @@
  * other adds a call to it. Pure over snapshots, like `graph-diff.ts`.
  */
 import {
-  brokenContractFields,
+  contractBreaks,
   dependentKeys,
   describeKey,
   diffGraphs,
@@ -15,6 +15,7 @@ import {
   type GraphDiff,
   type GraphSnapshot,
 } from './graph-diff';
+import { dependencyCheck, keyAfterRename, nameOf, symbolsByName, type MergedTree } from './merged-tree';
 
 export type ConflictKind =
   | 'both-changed' // same symbol edited differently on both sides
@@ -38,18 +39,58 @@ export interface MergeAnalysis {
   conflicts: SemanticConflict[];
 }
 
-export function analyzeMerge(base: GraphSnapshot, a: GraphSnapshot, b: GraphSnapshot): MergeAnalysis {
+/**
+ * `merged` is the tree git's clean merge makes, when the caller has indexed it:
+ * what is removed or deleted on one side is then a conflict only if the other
+ * side's code doesn't reach it there.
+ */
+export function analyzeMerge(
+  base: GraphSnapshot,
+  a: GraphSnapshot,
+  b: GraphSnapshot,
+  merged?: MergedTree,
+): MergeAnalysis {
   const da = diffGraphs(base, a);
   const db = diffGraphs(base, b);
+  const second = (writer: GraphSnapshot, breaker: 'a' | 'b'): SecondLook | null => {
+    if (!merged) return null;
+    const renames = merged.renames[breaker];
+    return { merged: merged.snapshot, renames, holds: dependencyCheck(writer, merged.snapshot, renames) };
+  };
+  const [lookA, lookB] = [second(b, 'a'), second(a, 'b')];
   const conflicts: SemanticConflict[] = [
     ...bothChanged(da, db),
-    ...brokenCallers(da, db, 'a'),
-    ...brokenCallers(db, da, 'b'),
-    ...deleteVsEdit(base, a, da, db, 'a'),
-    ...deleteVsEdit(base, b, db, da, 'b'),
+    ...brokenCallers(da, db, 'a', lookA),
+    ...brokenCallers(db, da, 'b', lookB),
+    ...deleteVsEdit(base, a, da, db, 'a', lookA),
+    ...deleteVsEdit(base, b, db, da, 'b', lookB),
   ];
   conflicts.sort((x, y) => x.key.localeCompare(y.key) || x.kind.localeCompare(y.kind));
   return { a: da, b: db, conflicts };
+}
+
+interface SecondLook {
+  merged: GraphSnapshot;
+  /** Files the breaking side moved. */
+  renames: ReadonlyMap<string, string>;
+  /** Whether an edge the other side added is still there in the merged tree. */
+  holds: (edge: string) => boolean;
+}
+
+/** Whether indexing the merged tree could clear one of the conflicts found without it. */
+export function mayOnlyHaveMoved(m: MergeAnalysis, a: GraphSnapshot, b: GraphSnapshot): boolean {
+  const elsewhere = (side: 'a' | 'b'): ((key: string) => boolean) => {
+    const removed = new Map(m[side].removed.map((n) => [n.key, n]));
+    const names = symbolsByName(side === 'a' ? a : b);
+    return (key) => {
+      const gone = removed.get(key);
+      return gone !== undefined && names.has(nameOf(gone));
+    };
+  };
+  const moved = { a: elsewhere('a'), b: elsewhere('b') };
+  return m.conflicts.some(
+    (c) => c.kind === 'delete-vs-edit' || (c.kind === 'broken-caller' && c.side !== 'both' && moved[c.side](c.key)),
+  );
 }
 
 function bothChanged(da: GraphDiff, db: GraphDiff): SemanticConflict[] {
@@ -77,14 +118,23 @@ function bothChanged(da: GraphDiff, db: GraphDiff): SemanticConflict[] {
  * The new dependency exists only in `other`'s graph, so it is found among the
  * edges `other` added, not among the edges of the breaker's graph.
  */
-function brokenCallers(breaker: GraphDiff, other: GraphDiff, side: 'a' | 'b'): SemanticConflict[] {
+function brokenCallers(
+  breaker: GraphDiff,
+  other: GraphDiff,
+  side: 'a' | 'b',
+  look: SecondLook | null,
+): SemanticConflict[] {
   /** How it changed, and whether an import of it breaks too, not only a use. */
-  const broken = new Map<string, { how: string; breaksImport: boolean }>();
-  for (const r of breaker.removed) broken.set(r.key, { how: 'removed', breaksImport: true });
+  const broken = new Map<string, { how: string; breaksImport: boolean; mayHaveMoved: boolean }>();
+  for (const r of breaker.removed) broken.set(r.key, { how: 'removed', breaksImport: true, mayHaveMoved: true });
   for (const c of breaker.changed) {
-    const fields = brokenContractFields(c);
+    const fields = contractBreaks(c.before, c.after);
     if (fields.length === 0) continue;
-    broken.set(c.key, { how: `changed (${c.fields.join(', ')})`, breaksImport: fields.includes('exported') });
+    broken.set(c.key, {
+      how: `changed (${c.fields.join(', ')})`,
+      breaksImport: fields.includes('exported'),
+      mayHaveMoved: false,
+    });
   }
   if (broken.size === 0) return [];
 
@@ -93,6 +143,7 @@ function brokenCallers(breaker: GraphDiff, other: GraphDiff, side: 'a' | 'b'): S
     const { source, kind, target } = parseEdgeKey(e);
     const change = broken.get(target);
     if (!change || (kind === 'imports' && !change.breaksImport)) continue;
+    if (change.mayHaveMoved && look?.holds(e)) continue;
     const list = dependents.get(target) ?? [];
     list.push({ source, kind });
     dependents.set(target, list);
@@ -117,6 +168,7 @@ function deleteVsEdit(
   deleter: GraphDiff,
   editor: GraphDiff,
   side: 'a' | 'b',
+  look: SecondLook | null,
 ): SemanticConflict[] {
   const baseFiles = new Map<string, number>();
   for (const n of base.nodes.values()) baseFiles.set(n.filePath, (baseFiles.get(n.filePath) ?? 0) + 1);
@@ -131,14 +183,26 @@ function deleteVsEdit(
   for (const n of editor.added) editedFiles.add(n.filePath);
   for (const c of editor.changed) editedFiles.add(c.after.filePath);
 
+  // git carried the edit to where the file went, and it still works from there.
+  const landed = (file: string): boolean => {
+    if (!look) return false;
+    const edited = [...editor.added, ...editor.changed.map((c) => c.after)].filter((n) => n.filePath === file);
+    const uses = editor.edgesAdded.filter((e) => parseEdgeKey(e).source.split('\0')[0] === file);
+    return edited.every((n) => look.merged.nodes.has(keyAfterRename(n.key, look.renames))) && uses.every(look.holds);
+  };
+
   const out: SemanticConflict[] = [];
   for (const [file, removed] of removedPerFile) {
     if (removed !== baseFiles.get(file) || filesLeft.has(file) || !editedFiles.has(file)) continue;
+    if (landed(file)) continue;
+    const to = look?.renames.get(file);
     out.push({
       kind: 'delete-vs-edit',
       key: fileKey(file),
       side,
-      message: `${file} loses all its symbols on side ${side}, but the other side edits it`,
+      message: to
+        ? `${file} moves to ${to} on side ${side}, and what the other side adds to it doesn't all resolve from there`
+        : `${file} loses all its symbols on side ${side}, but the other side edits it`,
       dependents: [],
     });
   }

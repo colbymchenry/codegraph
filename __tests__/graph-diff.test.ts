@@ -3,6 +3,7 @@ import { applyDiff, buildSnapshot, diffGraphs, type SnapshotNodeInput } from '..
 import { replayCommits } from '../src/graph/rebase';
 import { analyzeMerge } from '../src/graph/merge-conflicts';
 import { analyzeCherryPick } from '../src/graph/cherry-pick';
+import { keyAfterRename } from '../src/graph/merged-tree';
 import { acceptsSameCalls } from '../src/graph/signature-compat';
 import { textOutsideMembers } from '../src/graph/member-text';
 
@@ -297,6 +298,43 @@ describe('analyzeMerge', () => {
       expect(m.conflicts[0]!.dependents).toHaveLength(1);
       expect(m.conflicts[0]!.dependents[0]).toContain('helper');
       expect(m.conflicts[0]!.message).toContain('adds 1 use(s)');
+    });
+  });
+
+  describe('with the merged tree to look at', () => {
+    const by = (s: SnapshotNodeInput, t: SnapshotNodeInput, resolvedBy: string) => ({ ...call(s, t), metadata: { resolvedBy } });
+    /** `f` moves from one file to another; the other side adds `g`, which calls it. */
+    const conflicts = (from: string, to: string, before: string, after: string, callerImports = false) => {
+      const base = buildSnapshot([fn(from, 'f', 1, { qualifiedName: 'f' })], []);
+      const a = buildSnapshot([fn(to, 'f', 1, { qualifiedName: 'f' })], []);
+      const [bf, bg] = [fn(from, 'f', 1, { qualifiedName: 'f' }), fn('app/g.go', 'g', 1)];
+      const b = buildSnapshot([bf, bg], [by(bg, bf, before)]);
+      const [mf, mg, other] = [fn(to, 'f', 1, { qualifiedName: 'f' }), fn('app/g.go', 'g', 1), fn(to, 'T', 9)];
+      const gFile = file('app/g.go');
+      const snapshot = buildSnapshot(
+        [mf, mg, other, gFile],
+        [by(mg, mf, after), ...(callerImports ? [{ ...by(gFile, other, 'import'), kind: 'imports' }] : [])],
+      );
+      return analyzeMerge(base, a, b, { snapshot, renames: { a: new Map(), b: new Map() } }).conflicts.length;
+    };
+
+    it('believes a link that an import made, not one the name was enough for', () => {
+      expect(conflicts('app/a.ts', 'lib/b.ts', 'import', 'import')).toBe(0);
+      expect(conflicts('app/a.ts', 'app/b.ts', 'import', 'exact-match')).toBe(1);
+    });
+
+    it('believes a link by name that always was one, inside a folder or into an imported file', () => {
+      expect(conflicts('app/a.go', 'app/b.go', 'exact-match', 'exact-match')).toBe(0);
+      expect(conflicts('app/a.go', 'lib/b.go', 'exact-match', 'exact-match')).toBe(1);
+      expect(conflicts('app/a.go', 'lib/b.go', 'exact-match', 'exact-match', true)).toBe(0);
+    });
+
+    it('follows a renamed file, in the name of a component too', () => {
+      const renames = new Map([['a.svelte', 'ui/a.svelte']]);
+      expect(keyAfterRename('a.svelte\0component\0a.svelte::a', renames)).toBe('ui/a.svelte\0component\0ui/a.svelte::a');
+      expect(keyAfterRename('a.svelte\0function\0load', renames)).toBe('ui/a.svelte\0function\0load');
+      expect(keyAfterRename('a.svelte\0file\0a.svelte', renames)).toBe('ui/a.svelte\0file\0ui/a.svelte');
+      expect(keyAfterRename('c.ts\0function\0load', renames)).toBe('c.ts\0function\0load');
     });
   });
 

@@ -4,9 +4,10 @@
  * into main" is one command. Snapshots are memoized by sha for the run: the
  * target and any shared merge-base are built once however many branches use them.
  */
-import { listLocalBranches, mergeBase, resolveRef, textualMergeConflicts } from '../sync/git-refs';
+import { listLocalBranches, mergeBase, resolveRef } from '../sync/git-refs';
 import { describeKey, type GraphSnapshot } from './graph-diff';
-import { analyzeMerge, type SemanticConflict } from './merge-conflicts';
+import type { SemanticConflict } from './merge-conflicts';
+import { runMerge } from './merge-run';
 import { snapshotOfCommit } from './ref-graph';
 
 export type SweepStatus =
@@ -95,9 +96,7 @@ export async function sweepBranches(repoRoot: string, target: string, options: S
       entries.push({ branch, sha, status: 'up-to-date', textualConflict: false, added: 0, removed: 0, changed: 0, conflicts: [] });
       continue;
     }
-    const [baseSnap, targetSnap, branchSnap] = [await snap(base), await snap(targetSha), await snap(sha)];
-    const analysis = analyzeMerge(baseSnap, targetSnap, branchSnap);
-    const textual = textualMergeConflicts(repoRoot, targetSha, sha);
+    const { analysis, textualConflict: textual } = await runMerge(repoRoot, { base, a: targetSha, b: sha }, snap);
     const status: SweepStatus =
       analysis.conflicts.length > 0 ? 'semantic-conflict' : textual ? 'textual-conflict' : 'clean';
     entries.push({
