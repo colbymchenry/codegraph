@@ -258,6 +258,51 @@ describe('a class a function declares itself is the one its name means there (#3
     expect(edges).toContain('23 instantiates -> test::Child@a.py');
   });
 
+  it("a def-local subclass's inherited method, from a nested def's closure: the base's method, as on main", async () => {
+    // marshmallow's tests/test_decorators.py: `schema = ExampleSchema()` with
+    // `class ExampleSchema(Schema)` declared in the test (and another test's
+    // class of the name), `schema.load(…)` in a nested `make_item`. Only a
+    // method the local class declares itself is read from it; for `load` the
+    // local is typed as main types it, and the call links the base's method.
+    await index({
+      'pyproject.toml': '[project]\nname = "pkg"\n',
+      'src/pkg/__init__.py': 'from pkg.schema import Schema\n\n__all__ = ["Schema"]\n',
+      'src/pkg/schema.py': 'class Schema:\n    def load(self, data):\n        return data\n',
+      'tests/__init__.py': '',
+      'tests/test_a.py': [
+        'from pkg import Schema', // 1
+        '',
+        '',
+        'def test_hooks():', // 4
+        '    class ExampleSchema(Schema):',
+        '        def own(self):',
+        '            return 1',
+        '',
+        '    def make_item(foo):',
+        '        return schema.load({"foo": foo})', // 10
+        '',
+        '    schema = ExampleSchema()', // 12
+        '    schema.load({})', // 13
+        '    schema.own()', // 14
+        '    return make_item(1)',
+        '',
+        '',
+        'def test_other():', // 18
+        '    class ExampleSchema(Schema):',
+        '        def own(self):',
+        '            return 2',
+        '',
+        '    return ExampleSchema()',
+        '',
+      ].join('\n'),
+    });
+    const edges = edgesIn('tests/test_a.py');
+    expect(edges).toContain('10 calls -> Schema::load@src/pkg/schema.py');
+    expect(edges).toContain('13 calls -> Schema::load@src/pkg/schema.py');
+    expect(edges).toContain('14 calls -> test_hooks::ExampleSchema::own@tests/test_a.py');
+    expect(edges).toContain('12 instantiates -> test_hooks::ExampleSchema@tests/test_a.py');
+  });
+
   it('a name the function binds some other way too is not taken for its class', async () => {
     await index({
       'models.py': MODELS,

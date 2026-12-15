@@ -34927,6 +34927,22 @@ function pythonHierarchyKnown(cls: Node, context: ResolutionContext, seen: Set<s
 }
 
 /**
+ * The method `methodName` that class `cls` declares itself: the one its
+ * qualified name owns, else one written in its body. A namesake class in a
+ * sibling def (`test_one::MySchema` beside `test_two::MySchema`, #3723)
+ * shares the last names but not the body.
+ */
+function pythonOwnMethod(cls: Node, methodName: string, context: ResolutionContext): Node | undefined {
+  const named = context
+    .getNodesByName(methodName)
+    .filter((m) =>
+      m.kind === 'method' && m.language === 'python' && m.filePath === cls.filePath &&
+      (m.qualifiedName === `${cls.name}::${methodName}` || m.qualifiedName.endsWith(`::${cls.name}::${methodName}`)));
+  return named.find((m) => m.qualifiedName === `${cls.qualifiedName}::${methodName}`) ??
+    named.find((m) => m.startLine > cls.startLine && m.endLine <= cls.endLine);
+}
+
+/**
  * `method` on class `cls`, or on a base its own `class` line names, with
  * whether it was inherited. Files whose text was read are added to `read`.
  */
@@ -34939,16 +34955,7 @@ function pythonFindMethod(
 ): { method: Node; inherited: boolean } | null {
   if (seen.has(cls.id) || seen.size >= 5) return null;
   seen.add(cls.id);
-  // `cls`'s own method: the one its qualified name owns, else one written in
-  // its body. A namesake class in a sibling def (`test_one::MySchema` beside
-  // `test_two::MySchema`, #3723) shares the last names but not the body.
-  const named = context
-    .getNodesByName(methodName)
-    .filter((m) =>
-      m.kind === 'method' && m.language === 'python' && m.filePath === cls.filePath &&
-      (m.qualifiedName === `${cls.name}::${methodName}` || m.qualifiedName.endsWith(`::${cls.name}::${methodName}`)));
-  const own = named.find((m) => m.qualifiedName === `${cls.qualifiedName}::${methodName}`) ??
-    named.find((m) => m.startLine > cls.startLine && m.endLine <= cls.endLine);
+  const own = pythonOwnMethod(cls, methodName, context);
   if (own) return { method: own, inherited: false };
 
   read.add(cls.filePath);
@@ -35361,7 +35368,7 @@ export function matchPythonTypedLocalCall(ref: UnresolvedRef, context: Resolutio
   const scope = pythonBindingScope(receiver, ref, context);
   if (!scope) return null;
   const read = new Set<string>();
-  const cls = pythonLocalClass(scope, receiver, ref, context, read);
+  const cls = pythonLocalClassForMethod(scope, receiver, m[2]!, ref, context, read);
   if (!cls || cls === 'runtime') return null;
   const hit = pythonMethodOnClass(cls, m[2]!, ref, context, read);
   if (!hit) return null;
@@ -35381,7 +35388,7 @@ function matchPythonLocalClassCall(receiver: string, methodName: string, ref: Un
   const scope = pythonBindingScope(receiver, ref, context);
   if (!scope) return undefined;
   const read = new Set<string>();
-  const cls = pythonLocalClass(scope, receiver, ref, context, read);
+  const cls = pythonLocalClassForMethod(scope, receiver, methodName, ref, context, read);
   if (cls === null) return undefined;
   if (cls === 'runtime') return null;
   const hit = pythonMethodOnClass(cls, methodName, ref, context, read) ?? pythonSubclassMethod(cls, methodName, ref, context);
@@ -35519,19 +35526,39 @@ const PY_LOCAL_CLASS_MEMO = new WeakMap<ResolutionContext, Map<string, { answer:
  * are unknown — and a callee the scope or a def around it rebinds (`Store =
  * load(); reg = Store()`).
  */
+/**
+ * pythonLocalClass, for a call of `methodName` on the local: a class a def
+ * declares itself (#3723) answers only for a method that class declares
+ * itself. For anything its bases would have to supply, the answer is the one
+ * read without that rule, as before it.
+ */
+function pythonLocalClassForMethod(
+  scope: Node,
+  name: string,
+  methodName: string,
+  ref: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): PythonTypeAnswer {
+  const cls = pythonLocalClass(scope, name, ref, context, read);
+  if (!cls || cls === 'runtime' || cls.qualifiedName === cls.name) return cls;
+  return pythonOwnMethod(cls, methodName, context) ? cls : pythonLocalClass(scope, name, ref, context, read, false);
+}
+
 function pythonLocalClass(
   scope: Node,
   name: string,
   ref: UnresolvedRef,
   context: ResolutionContext,
   read: Set<string>,
+  defLocal = true,
 ): PythonTypeAnswer {
   const memo = pyMemo(PY_LOCAL_CLASS_MEMO, context);
-  const key = `${scope.id}\0${name}`;
+  const key = `${scope.id}\0${name}${defLocal ? '' : '\0main'}`;
   let hit = memo.get(key);
   if (!hit) {
     const own = new Set<string>();
-    hit = { answer: pythonLocalClassUncached(scope, name, ref, context, own), read: [...own] };
+    hit = { answer: pythonLocalClassUncached(scope, name, ref, context, own, true, defLocal), read: [...own] };
     if (memo.size >= PY_MEMO_CAP) memo.clear();
     memo.set(key, hit);
   }
@@ -35546,6 +35573,7 @@ function pythonLocalClassUncached(
   context: ResolutionContext,
   read: Set<string>,
   viaLocalCalls = true,
+  defLocal = true,
 ): PythonTypeAnswer {
   const filePath = scope.filePath;
   const { param, bindings } = pythonScopeBindings(scope, name, context);
@@ -35573,7 +35601,7 @@ function pythonLocalClassUncached(
     // declares `class MySchema` itself: that class, not a namesake the file
     // imports or a sibling def declares (#3723).
     const written = b.type ?? (b.value && b.value !== 'None' ? pythonConstructorCall(b.value) : null);
-    if (written && /^[A-Za-z_]\w*$/.test(written)) {
+    if (defLocal && written && /^[A-Za-z_]\w*$/.test(written)) {
       const constructor = b.type && b.value && b.value !== 'None' ? pythonConstructorCall(b.value) : null;
       const local = constructor && constructor !== written ? null : pythonDefLocalClass(written, { ...ref, line: b.line + 1 }, context);
       if (local && local !== 'other') {
