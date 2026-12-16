@@ -34949,19 +34949,31 @@ function pythonOwnMethod(cls: Node, methodName: string, context: ResolutionConte
     named.find((m) => m.startLine > cls.startLine && m.endLine <= cls.endLine);
 }
 
+/** Whether a def other than `node` itself holds `node`'s first line: a class or method declared in a function (#3723). */
+function pythonInDef(node: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  return pythonScopesAround({ ...ref, filePath: node.filePath, line: node.startLine }, context).some((s) => s.id !== node.id);
+}
+
 /**
  * Whether the bases pythonClassBases finds for `cls` are the ones its `class`
- * line means. It reads their names from the module: right for a module-level
- * class, and for a class a def declares only when no def around its line
- * binds a base's name and each base found is a module-level class (#3723).
+ * line means. It reads their names from the module: right for a class no def
+ * declares, and for one a def declares only when each base's name is either
+ * bound by no def around that line and found outside any def, or is a class
+ * a def around the line declares and the very one found (#3723).
  */
-function pythonBasesReadAsWritten(cls: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
-  if (cls.qualifiedName === cls.name) return true;
+function pythonBasesReadAsWritten(cls: Node, ref: UnresolvedRef, context: ResolutionContext, depth = 0): boolean {
+  if (!pythonInDef(cls, ref, context)) return true;
+  if (depth >= 5) return false;
   const at: UnresolvedRef = { ...ref, filePath: cls.filePath, line: cls.startLine };
-  return pythonClassBaseNames(cls, context).every((name) => {
+  const bases = pythonClassBases(cls, context);
+  return pythonClassBaseNames(cls, context).every((name, i) => {
     const head = name.split('.')[0]!;
-    return pythonDefLocalClass(head, at, context) === null && !pythonBindsLocally(head, at, context, false);
-  }) && pythonClassBases(cls, context).every((b) => !b || b.qualifiedName === b.name);
+    const base = bases[i];
+    const local = pythonDefLocalClass(head, at, context);
+    if (local === 'other') return false;
+    if (local) return name === head && !!base && base.id === local.id && pythonBasesReadAsWritten(base, ref, context, depth + 1);
+    return !pythonBindsLocally(head, at, context, false) && (!base || !pythonInDef(base, ref, context));
+  });
 }
 
 /**
@@ -35799,7 +35811,9 @@ function pythonReturnedElementClass(
   if (!pythonDecoratorsOf(fn, context).every((d) => PYTHON_SAME_RESULT_DECORATOR.test(d))) return null;
   const returns = /->\s*(.+)$/.exec(fn.signature ?? '');
   const element = returns ? pythonElementAnnotation(returns[1]!, fn.filePath, context) : null;
-  return element ? pythonAnnotationClass(element, fn.filePath, context) : null;
+  const cls = element ? pythonAnnotationClass(element, fn.filePath, context) : null;
+  // A class a def declares, found by its name at file scope: none (#3723).
+  return cls && cls !== 'runtime' && pythonInDef(cls, at, context) ? null : cls;
 }
 
 /** Decorators under which a call still returns what the def's annotation says. */
@@ -35960,11 +35974,18 @@ function pythonCalledDef(
   const segs = callee.split('.');
   const head = segs[0]!;
   const last = segs[segs.length - 1]!;
+  // A class a def declares, as the receiver's class or the method's, is no
+  // answer (#3723): what the method returns or yields is read by names looked
+  // up at file scope, where a namesake would win over the def's own class.
   const onClass = (owner: Node | null): { fn: Node; owner: Node | null } | null => {
-    const hit = owner ? pythonFindMethod(owner, last, context, read) : null;
-    if (hit) read.add(hit.method.filePath);
-    return hit ? { fn: hit.method, owner } : null;
+    if (!owner || pythonInDef(owner, at, context)) return null;
+    const hit = pythonFindMethod(owner, last, context, read);
+    if (!hit || pythonInDef(hit.method, at, context)) return null;
+    read.add(hit.method.filePath);
+    return { fn: hit.method, owner };
   };
+  // Nor is a name a def around the call declares a class of (#3723).
+  if (head !== 'self' && head !== 'cls' && pythonDefLocalClass(head, at, context) !== null) return null;
   if (head === 'self' || head === 'cls') {
     // The first parameter of a method is the instance, or the class for a classmethod.
     if (segs.length !== 2 || scope.kind !== 'method' || !new RegExp(`^\\(\\s*${head}\\s*[,):]`).test(scope.signature ?? '')) return null;
@@ -35974,17 +35995,10 @@ function pythonCalledDef(
     if (segs.length !== 2) return null;
     const binder = pythonBindingScope(head, at, context);
     if (!binder) return null;
-    // A method a def-local class declares itself is that class's (#3723);
-    // one its bases supply, on the local as read before that rule, as
-    // pythonLocalClassForMethod reads a call.
-    const local = pythonLocalClassUncached(binder, head, at, context, read, false);
-    const own = local && local !== 'runtime' && local.qualifiedName !== local.name ? pythonOwnMethod(local, last, context) : undefined;
-    if (own) {
-      read.add(own.filePath);
-      return { fn: own, owner: local as Node };
-    }
-    const owner = pythonLocalClassUncached(binder, head, at, context, read, false, false);
-    return owner && owner !== 'runtime' && pythonBasesReadAsWritten(owner, at, context) ? onClass(owner) : null;
+    // Read with #3723's rule: a local of a class a def declares is that class,
+    // which onClass refuses; any other answer is the one main reads.
+    const owner = pythonLocalClassUncached(binder, head, at, context, read, false);
+    return owner && owner !== 'runtime' ? onClass(owner) : null;
   }
   if (segs.length > 1 && /^[A-Z]/.test(segs[segs.length - 2]!)) return onClass(pythonClassNamed(segs.slice(0, -1).join('.'), scope.filePath, context));
   const fn = pythonClassNamed(callee, scope.filePath, context, 'function');
@@ -36062,7 +36076,10 @@ function pythonManagedClass(
   // file of thousands, asks the same thing of the same body.
   const hit = pythonNameScan(context, `yields\0${fn.id}\0${index ?? ''}`, () => {
     const own = new Set<string>();
-    const answer = pythonYieldedClass(fn, lines, index, at, context, own);
+    const yielded = pythonYieldedClass(fn, lines, index, at, context, own);
+    // A class a def declares is no answer (#3723): the yield's names are
+    // read at file scope, where a namesake would win over the def's own.
+    const answer = yielded && yielded !== 'runtime' && pythonInDef(yielded, at, context) ? null : yielded;
     return { answer, read: [...own] };
   });
   for (const f of hit.read) read.add(f);
@@ -36117,8 +36134,8 @@ function pythonYieldedClass(
     const here: UnresolvedRef = { ...at, filePath: fn.filePath, line: yieldLine };
     if (/^[A-Za-z_]\w*$/.test(expr)) {
       // A local of the generator: what its own bindings there make.
-      // A def-local class included (#3723): a call on the target takes only
-      // a method it declares itself (pythonLocalClassForMethod).
+      // Read with #3723's rule, so a local of a class a def declares is that
+      // class, which pythonManagedClass refuses, and never the namesake main reads.
       answers.push(pythonLocalClassUncached(fn, expr, here, context, read, false));
       continue;
     }

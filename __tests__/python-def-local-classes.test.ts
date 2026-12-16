@@ -423,6 +423,48 @@ describe("a def-local class's inherited method on a new instance in a nested def
     expect(edges).not.toContain('9 calls -> UserSchema::load@models.py');
     expect(edges).toContain('9 instantiates -> test::UserSchema@a.py');
   });
+
+  it("a def-local base the def around the subclass declares, and the only one of its name: the base's method, as on main", async () => {
+    await index({
+      'other.py': OTHER + '\n    def get(self):\n        return 2\n',
+      'a.py': [
+        'def mod():', // 1
+        '    class A:',
+        '        def get(self):',
+        '            return 1',
+        '',
+        '    class B(A):',
+        '        pass',
+        '',
+        '    def inner():',
+        '        z = B()', // 10
+        '        z.get()', // 11
+        '',
+        '    return inner',
+        '',
+        '',
+        'def test():', // 16
+        '    class C:',
+        '        def dump(self):',
+        '            return 1',
+        '',
+        '    def mid():',
+        '        class D(C):',
+        '            pass',
+        '',
+        '        def inner():',
+        '            D().dump()', // 26
+        '',
+        '        return inner',
+        '',
+        '    return mid',
+        '',
+      ].join('\n'),
+    });
+    const edges = edgesIn('a.py');
+    expect(edges).toContain('11 calls -> mod::A::get@a.py');
+    expect(edges).toContain('26 calls -> test::C::dump@a.py');
+  });
 });
 
 /**
@@ -557,7 +599,10 @@ describe("a local's class is read as main reads it where only the module's names
     expect(edges).toContain('14 instantiates -> make::UserSchema@c.py');
   });
 
-  it("a loop over a def-local class's own method: typed by that method's own annotation", async () => {
+  // Known limit (#3723): a loop or `with` target read through a def-local
+  // class is left untyped. Those readers look names up at file scope, where an
+  // import or a module class of the name would win over the def's own class.
+  it("a loop over a def-local class's own method: no edge (Known limit)", async () => {
     await index({
       'models.py': MODELS2,
       'other.py': OTHER,
@@ -582,11 +627,39 @@ describe("a local's class is read as main reads it where only the module's names
     });
     const edges = edgesIn('b.py');
     expect(edges).toContain('14 calls -> test_loop::Store::items@b.py');
-    expect(edges).toContain('15 calls -> test_loop::Fake::run@b.py');
+    expect(edges.filter((e) => e.startsWith('15 '))).toEqual([]);
     expect(edges.filter((e) => e.includes('@models.py'))).toEqual([]);
   });
 
-  it("a `with` target a generator yields from its own def-local class: that class's own method", async () => {
+  it("a loop over a def-local class's own method whose element annotation names a def-local class the file also imports: no edge", async () => {
+    await index({
+      'models.py': MODELS2 + '\n\nclass Fake:\n    def run(self):\n        return 3\n',
+      'other.py': OTHER,
+      'b.py': [
+        'from models import Store, Fake', // 1
+        '',
+        '',
+        'def test_loop():', // 4
+        '    class Fake:',
+        '        def run(self):',
+        '            return 1',
+        '',
+        '    class Store:',
+        '        def items(self) -> list[Fake]:',
+        '            return [Fake()]',
+        '',
+        '    st = Store()', // 13
+        '    for it in st.items():', // 14
+        '        it.run()', // 15
+        '',
+      ].join('\n'),
+    });
+    const edges = edgesIn('b.py');
+    expect(edges.filter((e) => e.startsWith('15 '))).toEqual([]);
+    expect(edges.filter((e) => e.includes('@models.py'))).toEqual([]);
+  });
+
+  it("a `with` target a generator yields from its own def-local class: no edge (Known limit)", async () => {
     await index({
       'models.py': MODELS2.replace('class UserSchema:\n    def other(self):', 'class UserSchema:\n    def dump(self):'),
       'other.py': OTHER,
@@ -612,7 +685,7 @@ describe("a local's class is read as main reads it where only the module's names
       ].join('\n'),
     });
     const edges = edgesIn('c.py');
-    expect(edges).toContain('17 calls -> make::UserSchema::dump@c.py');
+    expect(edges.filter((e) => e.startsWith('17 '))).toEqual([]);
     expect(edges.filter((e) => e.includes('@models.py'))).toEqual([]);
   });
 });
