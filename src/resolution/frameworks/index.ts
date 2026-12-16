@@ -8,6 +8,7 @@ import { FrameworkResolver, ResolutionContext } from '../types';
 import type { Language } from '../../types';
 import { codeigniterResolver } from './codeigniter';
 import { drupalResolver } from './drupal';
+import { symfonyResolver } from './symfony';
 import { laravelResolver } from './laravel';
 import { expressResolver } from './express';
 import { elysiaResolver } from './elysia';
@@ -47,6 +48,7 @@ const FRAMEWORK_RESOLVERS: FrameworkResolver[] = [
   laravelResolver,
   drupalResolver,
   codeigniterResolver,
+  symfonyResolver,
   // JavaScript/TypeScript
   expressResolver,
   // Elysia (Bun) — chained `.get('/x', …)` on `new Elysia({ prefix })`, `.group()`, `.use(plugin)` → route nodes
@@ -183,6 +185,7 @@ export function registerFrameworkResolver(resolver: FrameworkResolver): void {
 // Re-export framework resolvers
 export { codeigniterResolver } from './codeigniter';
 export { drupalResolver } from './drupal';
+export { symfonyResolver } from './symfony';
 export { laravelResolver, FACADE_MAPPINGS } from './laravel';
 export { expressResolver } from './express';
 export { elysiaResolver } from './elysia';
