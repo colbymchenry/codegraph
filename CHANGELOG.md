@@ -63,6 +63,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Objective-C files with syntax errors are now read by the native engine as well, with the same results as before.
 - Solidity files with syntax errors are now read by the native engine as well, with the same results as before.
 - Python, Java, Go, C, Objective-C and Pascal files with syntax errors are now parsed once instead of twice, so projects with many of them, Pascal and Delphi code most of all, index faster.
+- New `codegraph clone` command copies an existing index into a git worktree, so a fresh worktree has code intelligence after a quick `codegraph sync` instead of a full `codegraph init`. `--auto` finds the main checkout's index, and the copy is a consistent snapshot even while that checkout's daemon is writing. Thanks @Lint111. (#1236)
 
 ### Fixes
 

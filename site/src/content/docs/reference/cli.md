@@ -11,6 +11,7 @@ codegraph init [path]             # Initialize a project + build its graph (--lo
 codegraph uninit [path]           # Remove CodeGraph from a project (--force to skip prompt)
 codegraph index [path]            # Rebuild the full index from scratch (--quiet, --verbose, --force)
 codegraph sync [path]             # Incremental update (--quiet)
+codegraph clone [target]          # Copy another checkout's index into a git worktree (--source, --auto, --force)
 codegraph status [path]           # Show statistics (--json, --strict)
 codegraph ui [path]               # Open the browser viewer (not released yet — see below)
 codegraph unlock [path]           # Remove a stale lock file that's blocking indexing
@@ -63,6 +64,10 @@ Status also names indexed files that are missing their symbols, up to three of t
 While `codegraph index` rebuilds the project in another process, status says so, and its numbers are a snapshot of the rebuild (`rebuildInProgress` in `--json`). Running status, or any other command that only reads the index, doesn't disturb the rebuild.
 
 When the index was built by an older CodeGraph engine, status names the version that built it and tells you to run `codegraph index`. With `--json`, `index.builtWithVersion` is the version that built the index and `version` the one you're running.
+
+## clone
+
+A new git worktree starts without an index. `codegraph clone --auto`, run in the worktree, copies the main checkout's index into it; `--source <path>` copies from any other project instead. The copy is a consistent snapshot, so it is safe while that checkout's daemon is running. It reflects the source's branch, so run `codegraph sync` afterwards to bring it up to date with the worktree. A target that already has an index is left alone unless you pass `--force`.
 
 ## Query commands
 
