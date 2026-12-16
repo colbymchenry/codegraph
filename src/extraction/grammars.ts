@@ -384,7 +384,7 @@ export async function initGrammars(): Promise<void> {
  * (codegraph-kernel/Cargo.toml), so the kernel path and the wasm fallback
  * parse identically and per-language routing stays graph-neutral:
  *   - tree-sitter/tree-sitter-typescript v0.23.2 (f975a62) → typescript + tsx
- *   - tree-sitter/tree-sitter-javascript v0.25.0 (44c892e) → javascript + jsx
+ *   - tree-sitter/tree-sitter-javascript v0.25.0 (44c892e) + patch → javascript + jsx
  *     (this release refuses a reserved word as a JSX name, `<div class="x">`
  *     or `<this.props.as />`: the JavaScript extractor's preParse reads those
  *     under a stand-in, languages/jsx-reserved-names.ts, #3498, and its test
@@ -394,7 +394,11 @@ export async function initGrammars(): Promise<void> {
  *   - tree-sitter/tree-sitter-go v0.23.4 (3c3775f) → go
  * Built from each repo's CHECKED-IN parser.c (no `generate`) with
  * tree-sitter-cli 0.25.10 `build --wasm` — the same tables crates.io compiles
- * (parser.c sha-matched against the crates.io tarball).
+ * (parser.c sha-matched against the crates.io tarball). Exception:
+ * javascript + jsx carry a patch (a bare `\x` or `\u` in a template string,
+ * #3807, docs/grammars/tree-sitter-javascript.md), so they are REGENERATED
+ * with tree-sitter-cli 0.25.10 (ABI 15) and the kernel compiles the same
+ * generated C from codegraph-kernel/grammars/javascript instead of the crate.
  * The kernel-grammar-parity test asserts this alignment; bump the crate and
  * the vendored wasm together.
  */

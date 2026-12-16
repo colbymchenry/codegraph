@@ -1,0 +1,116 @@
+diff --git a/grammar.js b/grammar.js
+index 7ca23ff..c61b0c9 100644
+--- a/grammar.js
++++ b/grammar.js
+@@ -22,6 +22,8 @@ module.exports = grammar({
+     $.escape_sequence,
+     $.regex_pattern,
+     $.jsx_text,
++    // A bare `\x` or `\u` in a template string; see template_string.
++    $._template_bare_escape,
+   ],
+ 
+   extras: $ => [
+@@ -1053,11 +1055,20 @@ module.exports = grammar({
+       ),
+     )),
+ 
++    // A tagged template may contain escapes that are invalid elsewhere (ES2018), e.g.
++    // String.raw`\usepackage`. escape_sequence rejects a bare `\x` or `\u` (no hex
++    // digits after it), so template strings also take this external token, under the
++    // same node name. The scanner yields it only where `\x` or `\u` does not begin a
++    // valid escape, which stays an escape_sequence, and never during error recovery,
++    // so a file that was already broken keeps its tree. Strings keep the stricter rule.
++    // A token cannot see the tag, so an untagged template accepts the bare form too,
++    // though an engine rejects it there.
+     template_string: $ => seq(
+       '`',
+       repeat(choice(
+         alias($._template_chars, $.string_fragment),
+         $.escape_sequence,
++        alias($._template_bare_escape, $.escape_sequence),
+         $.template_substitution,
+       )),
+       '`',
+diff --git a/src/scanner.c b/src/scanner.c
+index 795916d..3475719 100644
+--- a/src/scanner.c
++++ b/src/scanner.c
+@@ -12,6 +12,7 @@ enum TokenType {
+     ESCAPE_SEQUENCE,
+     REGEX_PATTERN,
+     JSX_TEXT,
++    TEMPLATE_BARE_ESCAPE,
+ };
+ 
+ void *tree_sitter_javascript_external_scanner_create() { return NULL; }
+@@ -49,6 +50,55 @@ static bool scan_template_chars(TSLexer *lexer) {
+     }
+ }
+ 
++static bool is_hex_digit(int32_t c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
++
++/**
++ * A `\x` or `\u` in a template string that does not begin a valid escape
++ * (`\x` + 2 hex digits, `\u` + 4 hex digits, `\u{` hex digits `}`): ES2018
++ * allows it in a tagged template, String.raw`\usepackage`. The token is the
++ * two characters; what follows them is template text. A valid escape is left
++ * to the grammar's escape_sequence (returning false resets the lexer).
++ */
++static bool scan_template_bare_escape(TSLexer *lexer) {
++    if (lexer->lookahead != '\\') {
++        return false;
++    }
++    advance(lexer);
++    int32_t kind = lexer->lookahead;
++    if (kind != 'x' && kind != 'u') {
++        return false;
++    }
++    advance(lexer);
++    lexer->mark_end(lexer);
++    lexer->result_symbol = TEMPLATE_BARE_ESCAPE;
++    if (kind == 'x') {
++        for (int i = 0; i < 2; i++) {
++            if (!is_hex_digit(lexer->lookahead)) {
++                return true;
++            }
++            advance(lexer);
++        }
++        return false;
++    }
++    if (lexer->lookahead == '{') {
++        advance(lexer);
++        if (!is_hex_digit(lexer->lookahead)) {
++            return true;
++        }
++        while (is_hex_digit(lexer->lookahead)) {
++            advance(lexer);
++        }
++        return lexer->lookahead != '}';
++    }
++    for (int i = 0; i < 4; i++) {
++        if (!is_hex_digit(lexer->lookahead)) {
++            return true;
++        }
++        advance(lexer);
++    }
++    return false;
++}
++
+ typedef enum {
+     REJECT,     // Semicolon is illegal, ie a syntax error occurred
+     NO_NEWLINE, // Unclear if semicolon will be legal, continue
+@@ -335,7 +385,12 @@ bool tree_sitter_javascript_external_scanner_scan(void *payload, TSLexer *lexer,
+         if (valid_symbols[AUTOMATIC_SEMICOLON]) {
+             return false;
+         }
+-        return scan_template_chars(lexer);
++        if (scan_template_chars(lexer)) {
++            return true;
++        }
++        // scan_template_chars stops without advancing when the template
++        // continues with `\`, `${`, `` ` `` or the end of input.
++        return valid_symbols[TEMPLATE_BARE_ESCAPE] && scan_template_bare_escape(lexer);
+     }
+ 
+     if (valid_symbols[JSX_TEXT] && scan_jsx_text(lexer)) {
