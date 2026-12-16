@@ -266,6 +266,17 @@ export const CASES: { name: string; files: Files; expect: [string, string, strin
     expect: [],
   },
   {
+    // A Java construction written through a qualifier is no construction of a bare name the file
+    // imports: `new Eval.Tag(n)` under `import x.Tag` is Eval's `Tag` (#3722).
+    name: 'Java: `new Outer.Inner(...)` beside a single-type import of another `Inner` (javaConstructionQualifier)',
+    files: {
+      'src/x/Tag.java': 'package x;\npublic class Tag {\n  public Tag(String n) { }\n}\n',
+      'src/c/Eval.java': 'package c;\npublic abstract class Eval {\n  public static final class Tag extends Eval {\n    public Tag(String n) { }\n  }\n}\n',
+      'src/b/Doc.java': 'package b;\nimport c.Eval;\nimport x.Tag;\npublic class Doc {\n  Object qualified(String n) { return new Eval.Tag(n); }\n  Object bare(String n) { return new Tag(n); }\n}\n',
+    },
+    expect: [['qualified', 'Tag@src/c/Eval.java', 'instantiates'], ['bare', 'Tag@src/x/Tag.java', 'instantiates']],
+  },
+  {
     // pickJvmDeclaration and pickClosestJvmCandidate: an `expect` class and its `actual`s, imported from a
     // JVM source set, from Java in a plain `main` (kmpJvmTarget) and from Kotlin.
     name: 'Kotlin Multiplatform: an expect class and two actuals, imported from a JVM set, from Java and from Kotlin (pickJvmDeclaration)',
@@ -325,7 +336,7 @@ run('resolveViaImport in the native kernel', () => {
   it('the binary lists the routed function and the name matcher\'s helpers it calls back', () => {
     const info = kernel!.contractInfo!();
     expect(info.resolve).toContain('resolveViaImport');
-    for (const h of ['goRefQualifier', 'isKotlinExtensionInScope', 'localReceiverTypePatterns', 'pythonFunctionImportKeys', 'pythonFunctionModuleAlias', 'pythonModuleImportKeys', 'pythonReceiverBinding', 'resolveMethodOnType', 'resolveObjectLiteralBinding', 'resolveObjectLiteralMember', 'retargetSelfOverload', 'rustPathTarget', 'tsImportedTypeFile']) {
+    for (const h of ['goRefQualifier', 'isKotlinExtensionInScope', 'localReceiverTypePatterns', 'pythonFunctionImportKeys', 'pythonFunctionModuleAlias', 'pythonModuleImportKeys', 'pythonReceiverBinding', 'resolveMethodOnType', 'resolveObjectLiteralBinding', 'resolveObjectLiteralMember', 'retargetSelfOverload', 'rustPathTarget', 'tsImportedTypeFile', 'javaNewQualified']) {
       expect(info.resolveHelpers).toContain(h);
     }
     expect(REEXPORT_MAX_DEPTH).toBe(8);
@@ -460,7 +471,7 @@ run('resolveViaImport in the native kernel', () => {
 
   it('every host helper crossed in the check-mode indexes above, each answer the reference\'s', () => {
     // The checks above compared every answer that rested on these crossings (a difference throws).
-    for (const h of ['goRefQualifier', 'isKotlinExtensionInScope', 'localReceiverTypePatterns', 'pythonFunctionImportKeys', 'pythonFunctionModuleAlias', 'pythonModuleImportKeys', 'pythonReceiverBinding', 'resolveMethodOnType', 'resolveObjectLiteralBinding', 'resolveObjectLiteralMember', 'retargetSelfOverload', 'rustPathTarget', 'tsImportedTypeFile']) {
+    for (const h of ['goRefQualifier', 'isKotlinExtensionInScope', 'localReceiverTypePatterns', 'pythonFunctionImportKeys', 'pythonFunctionModuleAlias', 'pythonModuleImportKeys', 'pythonReceiverBinding', 'resolveMethodOnType', 'resolveObjectLiteralBinding', 'resolveObjectLiteralMember', 'retargetSelfOverload', 'rustPathTarget', 'tsImportedTypeFile', 'javaNewQualified']) {
       expect(crossed[h] ?? 0, h).toBeGreaterThan(0);
     }
   });

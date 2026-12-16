@@ -194,6 +194,8 @@ describe.skipIf(!kernelBuilt)('resolution in the native kernel', () => {
       'retargetSelfOverload', 'rustPathTarget', 'tsImportedTypeFile',
       // The rest of the import resolver (import_rest.rs).
       'tsGlobalScope', 'isRustNameFromStd', 'jsReceiverTypeFile', 'inferLocalReceiverType',
+      // Java's branch of resolveViaImport (via_import_jvm.rs): whether a construction writes a qualifier (#3722).
+      'javaNewQualified',
     ]);
     for (const name of info.resolve!) expect(kernelResolveId(name)).toBe(info.resolve!.indexOf(name));
   });
