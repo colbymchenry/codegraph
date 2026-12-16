@@ -1083,7 +1083,9 @@ export function pythonDefLocalClass(name: string, ref: UnresolvedRef, context: R
   const declared = pythonNestedClassesNamed(name, ref.filePath, context);
   if (!declared) return null;
   if (pythonStatementBindsAt(name, ref, context)) return 'other';
-  for (const scope of pythonScopesAround(ref, context)) {
+  const scopes = pythonScopesAround(ref, context);
+  if (scopes.length > 0 && pythonClassBodyBinds(name, ref, scopes[0]!, context)) return 'other';
+  for (const scope of scopes) {
     const binding = pythonNameScan(context, `binding\0${scope.id}\0${name}`, () => pythonScopeBinding(scope, name, context));
     if (binding === null) continue;
     if (binding === 'module') return null;
@@ -1104,6 +1106,26 @@ export function pythonDefLocalClass(name: string, ref: UnresolvedRef, context: R
     });
   }
   return null;
+}
+
+/**
+ * Whether a class body the reference sits in, between it and `innermost` (the
+ * def around it), binds `name`: a nested class, def or assignment of it there.
+ * A class body is a scope for the names read in it (not for its methods), so
+ * there the name is not the def's class (#3723). Kept per class and name.
+ */
+function pythonClassBodyBinds(name: string, ref: UnresolvedRef, innermost: Node, context: ResolutionContext): boolean {
+  for (const cls of nodesAroundLine(context, ref.filePath, ref.line)) {
+    if (cls.kind !== 'class' || cls.startLine >= ref.line || cls.endLine < ref.line || cls.startLine <= innermost.startLine) continue;
+    const binds = pythonNameScan(context, `classbody\0${cls.id}\0${name}`, () => {
+      if (nodesNamed(context, cls.filePath, name).some((n) => n.qualifiedName === `${cls.qualifiedName}::${name}`)) return true;
+      const lines = pythonMemberLines(cls.filePath, context);
+      const statements = pythonStatementStarts(cls.filePath, context);
+      return pythonOwnLines(cls, cls.filePath, context).some((i) => i >= cls.startLine && pythonLineBindings(lines, i, statements, name).length > 0);
+    });
+    if (binds) return true;
+  }
+  return false;
 }
 
 /**
@@ -34972,7 +34994,9 @@ function pythonBasesReadAsWritten(cls: Node, ref: UnresolvedRef, context: Resolu
     const local = pythonDefLocalClass(head, at, context);
     if (local === 'other') return false;
     if (local) return name === head && !!base && base.id === local.id && pythonBasesReadAsWritten(base, ref, context, depth + 1);
-    return !pythonBindsLocally(head, at, context, false) && (!base || !pythonInDef(base, ref, context));
+    // Bound outside any def: a class at the module's top level, not one the
+    // file nests elsewhere that only shares the name.
+    return !pythonBindsLocally(head, at, context, false) && (!base || base.qualifiedName === base.name);
   });
 }
 

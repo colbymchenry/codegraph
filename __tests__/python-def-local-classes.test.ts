@@ -368,6 +368,43 @@ describe('a class a function declares itself is the one its name means there (#3
   });
 });
 
+describe('a class body between the reference and the def is a scope of its own (#3723)', () => {
+  it("a name a class body binds itself is not the def's class of the name", async () => {
+    await index({
+      'models.py': 'class Row:\n    def check(self):\n        return 1\n',
+      'q3.py': [
+        'def test():', // 1
+        '    class Row:',
+        '        pass',
+        '    class K2:',
+        '        class Row:',
+        '            pass',
+        '        b = Row()', // 7
+        '        def m(self):',
+        '            return Row()', // 9
+        '',
+      ].join('\n'),
+      'q1.py': [
+        'from models import Row', // 1
+        '',
+        'def test():', // 3
+        '    class Row:',
+        '        pass',
+        '    class K:',
+        '        Row = int',
+        '        a = Row()', // 8
+        '',
+      ].join('\n'),
+    });
+    const q3 = edgesIn('q3.py');
+    // The class body's own `Row`, as on main; a method of it skips the body.
+    expect(q3).toContain('7 instantiates -> test::K2::Row@q3.py');
+    expect(q3).toContain('9 instantiates -> test::Row@q3.py');
+    // `Row = int` in the body: never the def's class.
+    expect(edgesIn('q1.py').filter((e) => e.startsWith('8 ') && e.includes('test::Row'))).toEqual([]);
+  });
+});
+
 describe("a def-local class's inherited method on a new instance in a nested def: only where main reads the same class (#3723)", () => {
   // `Other` makes each method name ambiguous, so no edge below is a guess by name.
   const OTHER = 'class Other:\n    def dump(self):\n        return 2\n\n    def load(self, d):\n        return 2\n';
