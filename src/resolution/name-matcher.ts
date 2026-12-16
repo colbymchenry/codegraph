@@ -34950,6 +34950,21 @@ function pythonOwnMethod(cls: Node, methodName: string, context: ResolutionConte
 }
 
 /**
+ * Whether the bases pythonClassBases finds for `cls` are the ones its `class`
+ * line means. It reads their names from the module: right for a module-level
+ * class, and for a class a def declares only when no def around its line
+ * binds a base's name and each base found is a module-level class (#3723).
+ */
+function pythonBasesReadAsWritten(cls: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  if (cls.qualifiedName === cls.name) return true;
+  const at: UnresolvedRef = { ...ref, filePath: cls.filePath, line: cls.startLine };
+  return pythonClassBaseNames(cls, context).every((name) => {
+    const head = name.split('.')[0]!;
+    return pythonDefLocalClass(head, at, context) === null && !pythonBindsLocally(head, at, context, false);
+  }) && pythonClassBases(cls, context).every((b) => !b || b.qualifiedName === b.name);
+}
+
+/**
  * `method` on class `cls`, or on a base its own `class` line names, with
  * whether it was inherited. Files whose text was read are added to `read`.
  */
@@ -35537,7 +35552,9 @@ const PY_LOCAL_CLASS_MEMO = new WeakMap<ResolutionContext, Map<string, { answer:
  * pythonLocalClass, for a call of `methodName` on the local: a class a def
  * declares itself (#3723) answers only for a method that class declares
  * itself. For anything its bases would have to supply, the answer is the one
- * read without that rule, as before it.
+ * read without that rule, as before it, unless that is still a def's class
+ * whose bases are not read as written (a loop or `with` target's class is
+ * kept per def and source, for both readings).
  */
 function pythonLocalClassForMethod(
   scope: Node,
@@ -35549,7 +35566,9 @@ function pythonLocalClassForMethod(
 ): PythonTypeAnswer {
   const cls = pythonLocalClass(scope, name, ref, context, read);
   if (!cls || cls === 'runtime' || cls.qualifiedName === cls.name) return cls;
-  return pythonOwnMethod(cls, methodName, context) ? cls : pythonLocalClass(scope, name, ref, context, read, false);
+  if (pythonOwnMethod(cls, methodName, context)) return cls;
+  const before = pythonLocalClass(scope, name, ref, context, read, false);
+  return before && before !== 'runtime' && !pythonBasesReadAsWritten(before, ref, context) ? null : before;
 }
 
 function pythonLocalClass(
@@ -35954,9 +35973,18 @@ function pythonCalledDef(
   if (pythonBindsLocally(head, at, context, false)) {
     if (segs.length !== 2) return null;
     const binder = pythonBindingScope(head, at, context);
-    // As main reads it (#3723): a def-local class's bases would be looked up from the module.
-    const owner = binder ? pythonLocalClassUncached(binder, head, at, context, read, false, false) : null;
-    return owner && owner !== 'runtime' ? onClass(owner) : null;
+    if (!binder) return null;
+    // A method a def-local class declares itself is that class's (#3723);
+    // one its bases supply, on the local as read before that rule, as
+    // pythonLocalClassForMethod reads a call.
+    const local = pythonLocalClassUncached(binder, head, at, context, read, false);
+    const own = local && local !== 'runtime' && local.qualifiedName !== local.name ? pythonOwnMethod(local, last, context) : undefined;
+    if (own) {
+      read.add(own.filePath);
+      return { fn: own, owner: local as Node };
+    }
+    const owner = pythonLocalClassUncached(binder, head, at, context, read, false, false);
+    return owner && owner !== 'runtime' && pythonBasesReadAsWritten(owner, at, context) ? onClass(owner) : null;
   }
   if (segs.length > 1 && /^[A-Z]/.test(segs[segs.length - 2]!)) return onClass(pythonClassNamed(segs.slice(0, -1).join('.'), scope.filePath, context));
   const fn = pythonClassNamed(callee, scope.filePath, context, 'function');
@@ -36089,9 +36117,9 @@ function pythonYieldedClass(
     const here: UnresolvedRef = { ...at, filePath: fn.filePath, line: yieldLine };
     if (/^[A-Za-z_]\w*$/.test(expr)) {
       // A local of the generator: what its own bindings there make.
-      // As main reads it (#3723): what a target holds is kept per def and
-      // source (pythonTargetClass) for both readings of a local.
-      answers.push(pythonLocalClassUncached(fn, expr, here, context, read, false, false));
+      // A def-local class included (#3723): a call on the target takes only
+      // a method it declares itself (pythonLocalClassForMethod).
+      answers.push(pythonLocalClassUncached(fn, expr, here, context, read, false));
       continue;
     }
     const ev = pythonValueEvidence(expr, null);
@@ -36116,12 +36144,14 @@ function matchPythonFactoryChain(ref: UnresolvedRef, context: ResolutionContext)
   const [, callee, methodName] = m as unknown as [string, string, string];
   // `MySchema().dump()` where a def around the call declares `class
   // MySchema` itself: a method of that class (#3723). A method only its
-  // bases supply is read below as main reads it; one it has nowhere is none.
+  // bases supply is read below as main reads it, where main reads this same
+  // class and its bases are read as written; otherwise none.
   const local = callee.includes('.') ? null : pythonDefLocalClass(callee, ref, context);
   if (local && local !== 'other') {
     const hit = pythonFindMethod(local, methodName, context, new Set<string>());
     if (!hit) return null;
     if (!hit.inherited) return { original: ref, targetNodeId: hit.method.id, confidence: 0.85, resolvedBy: 'instance-method' };
+    if (pythonClassNamed(callee, ref.filePath, context)?.id !== local.id || !pythonBasesReadAsWritten(local, ref, context)) return null;
   }
   // `Backend = load(); Backend().run()`, or a `make` parameter: the name the
   // call spells is a local there, not the module's class or factory.

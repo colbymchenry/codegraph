@@ -368,6 +368,63 @@ describe('a class a function declares itself is the one its name means there (#3
   });
 });
 
+describe("a def-local class's inherited method on a new instance in a nested def: only where main reads the same class (#3723)", () => {
+  // `Other` makes each method name ambiguous, so no edge below is a guess by name.
+  const OTHER = 'class Other:\n    def dump(self):\n        return 2\n\n    def load(self, d):\n        return 2\n';
+
+  it("a base the def declares itself: not the imported namesake's method", async () => {
+    await index({
+      'models.py': 'class UserSchema:\n    def dump(self):\n        return 0\n',
+      'other.py': OTHER,
+      'a.py': [
+        'from models import UserSchema', // 1
+        '',
+        '',
+        'def test():', // 4
+        '    class UserSchema:',
+        '        pass',
+        '',
+        '    class Child(UserSchema):',
+        '        pass',
+        '',
+        '    def inner():',
+        '        return Child().dump()', // 12
+        '',
+        '    return inner',
+        '',
+      ].join('\n'),
+    });
+    const edges = edgesIn('a.py');
+    // The def's `UserSchema` has no `dump`.
+    expect(edges.filter((e) => e.startsWith('12 calls'))).toEqual([]);
+    expect(edges).toContain('12 instantiates -> test::Child@a.py');
+  });
+
+  it("a def-local class the module imports a namesake of: not the namesake's method", async () => {
+    await index({
+      'models.py': 'class Schema:\n    def load(self, d):\n        return 0\n\n\nclass UserSchema:\n    def load(self, d):\n        return 1\n',
+      'other.py': OTHER,
+      'a.py': [
+        'from models import Schema, UserSchema', // 1
+        '',
+        '',
+        'def test():', // 4
+        '    class UserSchema(Schema):',
+        '        pass',
+        '',
+        '    def inner():',
+        '        return UserSchema().load({})', // 9
+        '',
+        '    return inner',
+        '',
+      ].join('\n'),
+    });
+    const edges = edgesIn('a.py');
+    expect(edges).not.toContain('9 calls -> UserSchema::load@models.py');
+    expect(edges).toContain('9 instantiates -> test::UserSchema@a.py');
+  });
+});
+
 /**
  * What a method of a def-local class returns, and what a loop or `with`
  * target of one holds, are read as main reads them (#3723): those readers look
@@ -498,6 +555,65 @@ describe("a local's class is read as main reads it where only the module's names
     // The def's `Base` has no `dump`.
     expect(edges.filter((e) => e.startsWith('20 '))).toEqual([]);
     expect(edges).toContain('14 instantiates -> make::UserSchema@c.py');
+  });
+
+  it("a loop over a def-local class's own method: typed by that method's own annotation", async () => {
+    await index({
+      'models.py': MODELS2,
+      'other.py': OTHER,
+      'b.py': [
+        'from models import Store', // 1
+        '',
+        '',
+        'def test_loop():', // 4
+        '    class Fake:',
+        '        def run(self):',
+        '            return 1',
+        '',
+        '    class Store:',
+        '        def items(self) -> list[Fake]:',
+        '            return [Fake()]',
+        '',
+        '    st = Store()', // 13
+        '    for it in st.items():', // 14
+        '        it.run()', // 15
+        '',
+      ].join('\n'),
+    });
+    const edges = edgesIn('b.py');
+    expect(edges).toContain('14 calls -> test_loop::Store::items@b.py');
+    expect(edges).toContain('15 calls -> test_loop::Fake::run@b.py');
+    expect(edges.filter((e) => e.includes('@models.py'))).toEqual([]);
+  });
+
+  it("a `with` target a generator yields from its own def-local class: that class's own method", async () => {
+    await index({
+      'models.py': MODELS2.replace('class UserSchema:\n    def other(self):', 'class UserSchema:\n    def dump(self):'),
+      'other.py': OTHER,
+      'c.py': [
+        'from contextlib import contextmanager', // 1
+        'from models import UserSchema', // 2
+        '',
+        '',
+        '@contextmanager', // 5
+        'def make():', // 6
+        '    class UserSchema:',
+        '        def dump(self):',
+        '            return 1',
+        '',
+        '    c = UserSchema()', // 11
+        '    yield c', // 12
+        '',
+        '',
+        'def test_with():', // 15
+        '    with make() as c:', // 16
+        '        c.dump()', // 17
+        '',
+      ].join('\n'),
+    });
+    const edges = edgesIn('c.py');
+    expect(edges).toContain('17 calls -> make::UserSchema::dump@c.py');
+    expect(edges.filter((e) => e.includes('@models.py'))).toEqual([]);
   });
 });
 
