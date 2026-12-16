@@ -16,6 +16,27 @@ let root = '';
 let cg: CodeGraph;
 
 const FILES: Record<string, string> = {
+  // A field inherited from another package, whose type has a namesake beside the caller.
+  'src/h/lib/Result.java': `package h.lib;
+public class Result { }
+`,
+  'src/h/lib/Formatter.java': `package h.lib;
+public class Formatter { public Result format() { return null; } }
+`,
+  'src/h/lib/Base.java': `package h.lib;
+public class Base { protected Formatter fmt; }
+`,
+  'src/h/app/Formatter.java': `package h.app;
+public class Formatter { }
+`,
+  'src/h/app/Sub.java': `package h.app;
+public class Sub extends h.lib.Base {
+    void run() { fmt.format(); }
+    void pass() { take(fmt.format()); }
+    void take(String s) { }
+    void take(h.lib.Result r) { }
+}
+`,
   // The four files of the report.
   'src/a/HelpFormatter.java': `package a;
 
@@ -191,11 +212,11 @@ afterAll(() => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-/** The methods `calls` edges from `caller` reach, by qualified name or by file. */
-function calls(caller: string, by: 'qualified_name' | 'file_path' = 'qualified_name'): string[] {
+/** The methods `calls` edges from `caller` reach, by qualified name, by file or by line. */
+function calls(caller: string, by: 'qualified_name' | 'file_path' | 'start_line' = 'qualified_name'): string[] {
   const db = (cg as unknown as { db: { getDb(): { prepare(sql: string): { all(...a: unknown[]): Array<{ q: string }> } } } }).db;
   return db.getDb().prepare(`
-    SELECT t.${by} q FROM edges e
+    SELECT CAST(t.${by} AS TEXT) q FROM edges e
     JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
     WHERE e.kind = 'calls' AND t.kind = 'method' AND s.qualified_name = ?`).all(caller).map((r) => r.q).sort();
 }
@@ -243,5 +264,10 @@ describe('a Java call on a class that inherits the method, beside a namesake tha
 
   it("stays in the calling file's module where each has a copy of the classes", () => {
     expect(calls('g::Limiter::create', 'file_path')).toEqual(['android/src/g/Limiter.java', 'jre/src/g/Limiter.java']);
+  });
+
+  it('reads the type of a field the class inherits where the field is declared', () => {
+    expect(calls('h.app::Sub::run')).toEqual(['h.lib::Formatter::format']);
+    expect(calls('h.app::Sub::pass', 'start_line')).toEqual(['2', '6']);
   });
 });

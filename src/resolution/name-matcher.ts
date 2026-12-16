@@ -17470,14 +17470,33 @@ function javaFieldType(field: Node): string | null {
 
 /** The declared type of a field of a class around `ref`, its own or one it inherits, the tightest class first. */
 function javaFieldDeclaredType(name: string, ref: UnresolvedRef, context: ResolutionContext): string | null {
+  const field = javaFieldAround(name, ref, context);
+  return field ? javaFieldType(field) : null;
+}
+
+/** The field `name` of a class around `ref`, its own or one it inherits, the tightest class first. */
+function javaFieldAround(name: string, ref: UnresolvedRef, context: ResolutionContext): Node | undefined {
   const around = nodesAroundLine(context, ref.filePath, ref.line)
     .filter((n) => JAVA_TYPE_KINDS_VISIBLE.has(n.kind) && n.startLine <= ref.line && n.endLine >= ref.line)
     .sort((a, b) => b.startLine - a.startLine);
   for (const cls of around) {
     const field = javaStaticField(cls, name, context);
-    if (field) return javaFieldType(field);
+    if (field) return field;
   }
-  return null;
+  return undefined;
+}
+
+/**
+ * The class a field's type names, read in the file that declares the field: a
+ * field the class inherits may come from another package, where the name means
+ * another class. Null when there is no such field, or it isn't typed `type`
+ * (a type parameter the subclass fills in is written in the subclass).
+ */
+function javaFieldTypeRef(name: string, type: string, ref: UnresolvedRef, context: ResolutionContext): JavaTypeRef | null {
+  const field = javaFieldAround(name, ref, context);
+  const written = field && javaTypeName(javaFieldType(field) ?? '');
+  return field && written && written.split(/[.:]+/).pop() === type.split(/[.:]+/).pop()
+    ? javaTypeRef(written, field.filePath, context) : null;
 }
 
 /** The type a Java name holds: a local's or a parameter's, else a field's. (A `var` hides the field and says nothing.) */
@@ -17527,7 +17546,10 @@ function javaCalledType(arg: string, ref: UnresolvedRef, context: ResolutionCont
   if (!call || close !== arg.length - 1) return null;
   const declared = javaReceiverType(call[1]!, ref, context);
   const written = declared && javaTypeName(declared);
-  const type = written ? javaTypeRef(written, ref.filePath, context) : null;
+  const isField = !/^[A-Z].*[a-z]/.test(call[1]!) && !javaLocalDeclaredType(call[1]!, ref, context);
+  const type = written
+    ? (isField ? javaFieldTypeRef(call[1]!, written, ref, context) : null) ?? javaTypeRef(written, ref.filePath, context)
+    : null;
   const found = type ? resolveOnJavaType(type, call[2]!, ref, context) : null;
   const method = found ? context.getNodeById?.(found.targetNodeId) : undefined;
   if (!method) return null;
@@ -30235,6 +30257,8 @@ function matchMethodCallOn(
   let localInferred = false;
   // Java: what javaReceiverDeclaredType read for the receiver, once it ran.
   let javaDeclared: ReturnType<typeof javaReceiverDeclaredType> | undefined;
+  // Java: whether the receiver is typed by a field the caller's class inherits.
+  let javaInheritedField = false;
   // A declaration read for the receiver, so its name names no class (Strategy 2).
   let declaredReceiver = false;
   // A Python receiver that names a `def` where the call reads it: the name is
@@ -30390,6 +30414,7 @@ function matchMethodCallOn(
       inferredType = nmTimedT('mc-member', ref, () => inferMemberReceiverType(objectOrClass!, ref, context));
       // A field of a built-in type (`string _name`, `int count`) has no project method.
       if (inferredType && /^[a-z]/.test(inferredType)) return null;
+      javaInheritedField = ref.language === 'java' && !!inferredType;
     }
     // A type parameter is its bound; with none, only `Object`'s methods.
     if (inferredType && MEMBER_TYPED_LANGUAGES.has(ref.language) &&
@@ -30524,7 +30549,9 @@ function matchMethodCallOn(
       // has none of the project's methods — neither a same-named nested
       // project type's (`Iterator<T> it` beside `UByteArray.Iterator`) nor
       // whatever the name-only strategies below would bind the call to.
-      const type = javaTypeRef(inferredType, ref.filePath, context);
+      const inheritedType = javaInheritedField
+        ? javaFieldTypeRef(objectOrClass!.replace(/^this\./, ''), inferredType, ref, context) : null;
+      const type = inheritedType ?? javaTypeRef(inferredType, ref.filePath, context);
       if (!type) return null;
       const typedMatch = nmTimedT('mc-rmot', ref, () => resolveOnJavaType(type, methodName!, ref, context));
       if (typedMatch) return typedMatch;
