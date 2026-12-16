@@ -8,7 +8,7 @@
 //! The name matcher's `retargetSelfOverload` (a result crosses as JSON without
 //! `original`, which is the run's reference; its answer the same way) and
 //! `isKotlinExtensionInScope` (the node by its handle) are host helpers, and so
-//! is `javaNewOfProjectType` (#3722).
+//! is `javaNewQualified` (#3722).
 //!
 //! Patterns, by hand: `/^\w+Kt$/`, `/(?:^|\/)src\/([^/]+)\//`,
 //! `/(?:Main|(?:Unit|Instrumented|Device|Host)?Test)$/` (removed where it
@@ -282,13 +282,13 @@ fn java_simple_construction(r: &Ref) -> bool {
         && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'$')
 }
 
-/// `javaNewOfProjectType(ref, context)` (name-matcher.ts), a host helper: whether
-/// the construction `new Q.Name(…)` has a qualifier `Q` that is a project type
-/// where it is written, which then says which `Name` it is (#3722).
-fn java_new_of_project_type(cx: &Cx) -> X<bool> {
-    match cx.helper(Helper::JavaNewOfProjectType, "null")? {
+/// `javaNewQualified(ref, context)` (name-matcher.ts), a host helper: whether the
+/// construction writes a qualifier before its type's name, `new Q.Name(…)`, which
+/// then says which `Name` it is, whatever the file imports by that name (#3722).
+fn java_new_qualified(cx: &Cx) -> X<bool> {
+    match cx.helper(Helper::JavaNewQualified, "null")? {
         Some(Json::Bool(b)) => Ok(b),
-        _ => Err("javaNewOfProjectType answered no boolean".into()),
+        _ => Err("javaNewQualified answered no boolean".into()),
     }
 }
 
@@ -306,7 +306,7 @@ pub fn resolve_java_imported_reference(cx: &Cx, imports: &Mappings) -> X<Option<
             continue;
         }
         // `new Eval.Tag(n)` under `import x.Tag` builds Eval's `Tag` (#3722).
-        if matches_bare && java_simple_construction(r) && java_new_of_project_type(cx)? {
+        if matches_bare && java_simple_construction(r) && java_new_qualified(cx)? {
             continue;
         }
         let member_path: Vec<&str> = if matches_bare { Vec::new() } else { name[imp.local_name.len() + 1..].split('.').collect() };

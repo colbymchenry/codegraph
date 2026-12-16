@@ -456,8 +456,8 @@ pub const HELPERS: [&str; 21] = [
     "isRustNameFromStd",
     "jsReceiverTypeFile",
     "inferLocalReceiverType",
-    // Java's branch of resolveViaImport (via_import_jvm.rs): a qualified construction's qualifier (#3722).
-    "javaNewOfProjectType",
+    // Java's branch of resolveViaImport (via_import_jvm.rs): whether a construction writes a qualifier (#3722).
+    "javaNewQualified",
 ];
 pub const HELPER_BASE: u32 = 64;
 
@@ -483,7 +483,7 @@ pub enum Helper {
     IsRustNameFromStd,
     JsReceiverTypeFile,
     InferLocalReceiverType,
-    JavaNewOfProjectType,
+    JavaNewQualified,
 }
 
 impl Helper {
@@ -510,7 +510,7 @@ impl Helper {
             IsRustNameFromStd,
             JsReceiverTypeFile,
             InferLocalReceiverType,
-            JavaNewOfProjectType,
+            JavaNewQualified,
         ]
         .into_iter()
         .find(|h| h.name() == name)

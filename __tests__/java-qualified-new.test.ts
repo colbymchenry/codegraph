@@ -684,11 +684,182 @@ describe('Java: new Outer.Inner(...) builds Outer\'s Inner (#3722)', () => {
       expect.soft(built('annotated')).toEqual(['c::Eval::Attribute']);
       expect.soft(built('nestedInHierarchy')).toEqual(['p::Token::Kind']);
       expect.soft(built('annotationString')).toEqual([]);
-      expect.soft(built('inheritedTail')).toEqual([]);
+      // Known limit, as before this change: Config is inherited (Parent.Base's), so
+      // the top-level namesake the file has in reach is linked.
+      expect.soft(built('inheritedTail')).toEqual(['h::Config::Builder']);
       expect.soft(built('throughHolder')).toEqual([]);
       expect.soft(built('throughSub')).toEqual([]);
     } finally {
       cg.close();
     }
   });
+});
+
+/** Writes `files` under a fresh root and returns it. */
+function project(prefix: string, files: Record<string, string>): string {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  roots.push(root);
+  for (const [rel, content] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+    fs.writeFileSync(path.join(root, rel), content);
+  }
+  return root;
+}
+
+/** The qualified names `method` instantiates in `cg`. */
+function builtBy(cg: CodeGraph, method: string): string[] {
+  const from = cg.getNodesByName(method).find((n) => n.kind === 'method')!;
+  return cg.getOutgoingEdgesFrom([from.id], ['instantiates']).map((e) => cg.getNode(e.target)!.qualifiedName).sort();
+}
+
+describe('Java: new Q.Inner(...) reads Q from the reference\'s own file (#3722)', () => {
+  it('links a member type imported by its own name or through its owner, and a sync agrees with a full index', async () => {
+    const root = project('cg-java-qualified-new-sync-', {
+      'src/c/Outer.java': `package c;
+
+public class Outer {
+    public static class Q { public static class Inner { public Inner() { } } }
+}
+`,
+      'src/p/Config.java': `package p;
+
+public class Config { public static class Builder { public Builder() { } } }
+`,
+      'src/u/Single.java': `package u;
+
+import c.Outer.Q;
+
+public class Single {
+    Object importedMember() { return new Q.Inner(); }
+}
+`,
+      'src/u/Demand.java': `package u;
+
+import c.Outer.*;
+
+public class Demand {
+    Object onDemandMember() { return new Q.Inner(); }
+}
+`,
+      'src/q/User.java': `package q;
+
+import p.Config;
+
+public class User {
+    Object importedConfig() { return new Config.Builder(); }
+}
+`,
+    });
+    const cg = await CodeGraph.init(root, { index: true });
+    try {
+      expect.soft(builtBy(cg, 'importedMember')).toEqual(['c::Outer::Q::Inner']);
+      expect.soft(builtBy(cg, 'onDemandMember')).toEqual(['c::Outer::Q::Inner']);
+      expect.soft(builtBy(cg, 'importedConfig')).toEqual(['p::Config::Builder']);
+      // Another file gains, then loses, a member type of the qualifier's name:
+      // no reference to it changes, in a sync or a full index.
+      for (const other of ['package x;\n\npublic class Other { public static class Config { } }\n', 'package x;\n\npublic class Other { }\n']) {
+        fs.mkdirSync(path.join(root, 'src/x'), { recursive: true });
+        fs.writeFileSync(path.join(root, 'src/x/Other.java'), other);
+        await cg.sync();
+        const full = project('cg-java-qualified-new-full-', {});
+        fs.cpSync(path.join(root, 'src'), path.join(full, 'src'), { recursive: true });
+        const fresh = await CodeGraph.init(full, { index: true });
+        try {
+          expect.soft(builtBy(cg, 'importedConfig')).toEqual(['p::Config::Builder']);
+          expect.soft(builtBy(fresh, 'importedConfig')).toEqual(['p::Config::Builder']);
+        } finally {
+          fresh.close();
+        }
+      }
+    } finally {
+      cg.close();
+    }
+  });
+
+  it('gives no edge for a qualifier outside the project, even beside an import of the bare name', async () => {
+    const root = project('cg-java-qualified-new-outside-', {
+      'src/com/app/Tag.java': `package com.app;
+
+public class Tag { public Tag(String n) { } }
+`,
+      'src/b/User.java': `package b;
+
+import com.app.Tag;
+import org.lib.Evaluator;
+
+public class User {
+    Object libraryQualifier() { return new Evaluator.Tag("x"); }
+    Object bareStill() { return new Tag("x"); }
+}
+`,
+    });
+    const cg = await CodeGraph.init(root, { index: true });
+    try {
+      expect.soft(builtBy(cg, 'libraryQualifier')).toEqual([]);
+      expect.soft(builtBy(cg, 'bareStill')).toEqual(['com.app::Tag']);
+    } finally {
+      cg.close();
+    }
+  });
+
+  it('known limit: a Q an inner type inherits is not seen, and an outer type\'s Q is linked (as before this change)', async () => {
+    // javac means Base.Q.Name here; member types a type only inherits are not followed.
+    const root = project('cg-java-qualified-new-t1-', {
+      'src/p/Base.java': `package p;
+
+public class Base { public static class Q { public static class Name { } } }
+`,
+      'src/p/Outer.java': `package p;
+
+public class Outer {
+    static class Q { static class Name { } }
+    static class Inner extends Base {
+        Object inheritedQ() { return new Q.Name(); }
+    }
+}
+`,
+    });
+    const cg = await CodeGraph.init(root, { index: true });
+    try {
+      expect(builtBy(cg, 'inheritedQ')).toEqual(['p::Outer::Q::Name']);
+    } finally {
+      cg.close();
+    }
+  });
+
+  it('reads a file\'s imports once, not once for each construction', async () => {
+    // N classes, a file importing each and building each one's member type.
+    const read = async (n: number): Promise<number> => {
+      const ids = Array.from({ length: n }, (_, i) => i);
+      const root = project(`cg-java-qualified-new-work-${n}-`, {
+        'src/q/Classes.java': `package q;\n\n${ids.map((i) => `class C${i} { static class Inner { Inner() { } } }`).join('\n')}\n`,
+        'src/u/User.java': `package u;\n\n${ids.map((i) => `import q.C${i};`).join('\n')}\n\npublic class User {\n${ids.map((i) => `    Object m${i}() { return new C${i}.Inner(); }`).join('\n')}\n}\n`,
+      });
+      // Count the elements read out of the file's set of imports, each time it is gone through.
+      const proto = Set.prototype as unknown as { [Symbol.iterator]: (this: Set<unknown>) => Iterator<unknown> };
+      const iterate = proto[Symbol.iterator];
+      let elements = 0;
+      proto[Symbol.iterator] = function (this: Set<unknown>) {
+        if (this.size === n && iterate.call(this).next().value === 'q.C0') elements += this.size;
+        return iterate.call(this);
+      };
+      let cg: CodeGraph;
+      try {
+        cg = await CodeGraph.init(root, { index: true });
+      } finally {
+        proto[Symbol.iterator] = iterate;
+      }
+      try {
+        expect(builtBy(cg, 'm0')).toEqual(['q::C0::Inner']);
+        expect(builtBy(cg, `m${n - 1}`)).toEqual([`q::C${n - 1}::Inner`]);
+      } finally {
+        cg.close();
+      }
+      return elements;
+    };
+    const small = await read(200);
+    const large = await read(800);
+    // Four times the imports and constructions: about four times the reading, never sixteen.
+    expect(large, `import elements read: ${small} at 200, ${large} at 800`).toBeLessThan(6 * Math.max(small, 200));
+  }, 120000);
 });

@@ -4562,11 +4562,12 @@ function isPhpClassVisible(candidate: Node, ref: UnresolvedRef, context: Resolut
 }
 
 const JAVA_TYPE_KINDS_VISIBLE: ReadonlySet<string> = new Set(['class', 'interface', 'enum', 'record', 'annotation']);
-const JAVA_FILE_SCOPES = new WeakMap<ResolutionContext, Map<string, { pkg: string; single: Set<string>; demand: Set<string> }>>();
+const JAVA_FILE_SCOPES = new WeakMap<ResolutionContext, Map<string, { pkg: string; single: Set<string>; demand: Set<string>; singleByName: Map<string, string[]> }>>();
 const JAVA_ANCESTORS = new WeakMap<ResolutionContext, Map<string, Set<string>>>();
 
 /** A Java file's package, its single-type imports and its on-demand (`.*`) imports, static ones included. */
-function javaFileScope(file: string, context: ResolutionContext): { pkg: string; single: Set<string>; demand: Set<string> } {
+/** A Java file's package and imports; `singleByName` keys its single-type imports by their last name. */
+function javaFileScope(file: string, context: ResolutionContext): { pkg: string; single: Set<string>; demand: Set<string>; singleByName: Map<string, string[]> } {
   let memo = JAVA_FILE_SCOPES.get(context);
   if (!memo) JAVA_FILE_SCOPES.set(context, (memo = new Map()));
   const hit = memo.get(file);
@@ -4576,7 +4577,14 @@ function javaFileScope(file: string, context: ResolutionContext): { pkg: string;
   const single = new Set<string>();
   const demand = new Set<string>();
   for (const m of text.matchAll(/^\s*import\s+(?:static\s+)?([\w.]+?)(\.\*)?\s*;/gm)) (m[2] ? demand : single).add(m[1]!);
-  const scope = { pkg, single, demand };
+  const singleByName = new Map<string, string[]>();
+  for (const fqn of single) {
+    const last = fqn.slice(fqn.lastIndexOf('.') + 1);
+    const named = singleByName.get(last);
+    if (named) named.push(fqn);
+    else singleByName.set(last, [fqn]);
+  }
+  const scope = { pkg, single, demand, singleByName };
   memo.set(file, scope);
   return scope;
 }
@@ -4781,8 +4789,14 @@ function isJavaTypeVisible(candidate: Node, ref: UnresolvedRef, context: Resolut
   // `new Q.Name(…)` with `Q` a project type where it is written builds the
   // member type `Name` that `Q` declares, never a type the line merely has in
   // reach: jsoup's `new Evaluator.Tag("title")` is no `org.jsoup.parser.Tag`.
-  // One `Q` only inherits gets none. Any other `Q` reads as below (#3722).
-  if (javaNewOfProjectType(ref, context)) return named.newTargets!.has(candidate.id);
+  // One `Q` only inherits gets none. Any other `Q` is a package, whose own
+  // `Name` it is (`new a.Attribute(k)`), or a type outside the project, whose
+  // member no project type is (#3722).
+  if (javaNewQualified(ref, context)) {
+    if (named.newTargets === undefined) named.newTargets = javaNewTargets(ref, named.newQualifier!, context);
+    if (named.newTargets !== null) return named.newTargets.has(candidate.id);
+    return /^[a-z_]/.test(named.newQualifier!) && fqn === `${named.newQualifier}.${ref.referenceName}`;
+  }
   // Nested only inside a type the file declares; a class local to a method is
   // the lexical rule's to judge.
   const ownerQn = segs.slice(0, -1).join('::');
@@ -4873,16 +4887,12 @@ export function isJavaSimpleConstruction(ref: UnresolvedRef): boolean {
 }
 
 /**
- * Whether `ref` is a Java construction `new Q.Name(…)` whose qualifier `Q` is
- * a project type where it is written (javaNewTargets). Then `Q` says which
- * `Name` it is, and an import of the bare name says nothing of it (#3722).
+ * Whether `ref` is a Java construction that writes a qualifier before its
+ * type's name, `new Q.Name(…)`: then `Q` says which `Name` it is, and an
+ * import of the bare name says nothing of it (#3722).
  */
-export function javaNewOfProjectType(ref: UnresolvedRef, context: ResolutionContext): boolean {
-  if (!isJavaSimpleConstruction(ref)) return false;
-  const named = javaNameRead(ref, context);
-  if (named.newQualifier === null) return false;
-  if (named.newTargets === undefined) named.newTargets = javaNewTargets(ref, named.newQualifier, context);
-  return named.newTargets !== null;
+export function javaNewQualified(ref: UnresolvedRef, context: ResolutionContext): boolean {
+  return isJavaSimpleConstruction(ref) && javaNameRead(ref, context).newQualifier !== null;
 }
 
 const isJavaType = (n: Node): boolean => n.language === 'java' && JAVA_TYPE_KINDS_VISIBLE.has(n.kind);
@@ -4912,11 +4922,9 @@ function javaMemberTypesDeclared(owner: Node, name: string, context: ResolutionC
  * the file; the single-type import of the name (one of a type outside the
  * project hides the package's); a top-level type of the file's package; an
  * on-demand import. No header or supertype is read, so a member type a type
- * around the reference only inherits is not found; when a project type
- * declares a member type of the name, a type around the reference may inherit
- * it, which would hide the rest, and the answer is null. Empty when none.
+ * around the reference only inherits is not found. Empty when none.
  */
-function javaTypesNamedAt(name: string, ref: UnresolvedRef, context: ResolutionContext): Node[] | null {
+function javaTypesNamedAt(name: string, ref: UnresolvedRef, context: ResolutionContext): Node[] {
   const around = nodesAroundLine(context, ref.filePath, ref.line)
     .filter((p) => isJavaType(p) && p.startLine <= ref.line && p.endLine >= ref.line)
     .sort((a, b) => (b.startLine - a.startLine) || (a.endLine - b.endLine));
@@ -4928,14 +4936,10 @@ function javaTypesNamedAt(name: string, ref: UnresolvedRef, context: ResolutionC
   if (all.length === 0) return [];
   const pkgOf = (n: Node): string => javaFileScope(n.filePath, context).pkg;
   const topLevel = all.filter((n) => javaDottedFqn(n, context) === (pkgOf(n) ? `${pkgOf(n)}.${name}` : name));
-  // `class Sub extends Holder.Base { … new Config.Builder() }` with `Config`
-  // declared in Base: Sub inherits it, and a top-level `Config` is not it.
-  const isTopLevel = new Set(topLevel.map((n) => n.id));
-  if (all.some((n) => !isTopLevel.has(n.id) && javaIsMemberType(n, context))) return null;
   const own = topLevel.filter((n) => n.filePath === ref.filePath);
   if (own.length > 0) return own;
   const here = javaFileScope(ref.filePath, context);
-  const imports = [...here.single].filter((fqn) => fqn === name || fqn.endsWith(`.${name}`));
+  const imports = here.singleByName.get(name) ?? [];
   if (imports.length > 0) return all.filter((n) => imports.includes(javaDottedFqn(n, context)));
   const local = topLevel.filter((n) => pkgOf(n) === here.pkg);
   if (local.length > 0) return local;
@@ -4945,13 +4949,6 @@ function javaTypesNamedAt(name: string, ref: UnresolvedRef, context: ResolutionC
   });
 }
 
-/** Whether a Java type is a member of another type (not a top-level type, nor one local to a method). */
-function javaIsMemberType(n: Node, context: ResolutionContext): boolean {
-  const qn = n.qualifiedName;
-  const owner = qn.slice(0, Math.max(0, qn.lastIndexOf('::')));
-  return owner !== '' && context.getNodesByQualifiedName(owner).some((o) => isJavaType(o) && o.filePath === n.filePath);
-}
-
 /**
  * The ids of the project types `new <qualifier>.<ref name>(…)` builds, when
  * the qualifier is a project type: its first name read as a type in scope at
@@ -4959,15 +4956,13 @@ function javaIsMemberType(n: Node, context: ResolutionContext): boolean {
  * later name a member type the one before declares, and the constructed name
  * a member type the last declares. Empty when one of them doesn't declare it
  * (it may inherit it, which is not followed: no edge rather than a
- * namesake's), or when the qualifier's first name may be a member type a type
- * around the reference inherits. Null when the qualifier is no project type:
+ * namesake's). Null when the qualifier is no project type:
  * a package (`new a.Attribute()`), a type outside the project, a name that
  * doesn't resolve.
  */
 function javaNewTargets(ref: UnresolvedRef, qualifier: string, context: ResolutionContext): Set<string> | null {
   const segs = qualifier.split('.');
   let types = javaTypesNamedAt(segs[0]!, ref, context);
-  if (types === null) return new Set();
   let next = 1;
   for (let k = 1; types.length === 0 && k <= segs.length; k++) {
     const prefix = segs.slice(0, k).join('.');
