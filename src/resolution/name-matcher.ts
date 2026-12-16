@@ -4867,13 +4867,18 @@ function javaQualifiedReceiverType(written: string, context: ResolutionContext):
   return types.length === 1 ? types[0] : undefined;
 }
 
+/** Whether `ref` is a Java construction of a simple name (`new Name(…)`, `new Q.Name(…)`), read from the reference alone. */
+export function isJavaSimpleConstruction(ref: UnresolvedRef): boolean {
+  return ref.language === 'java' && ref.referenceKind === 'instantiates' && /^[A-Za-z_$][\w$]*$/.test(ref.referenceName);
+}
+
 /**
  * Whether `ref` is a Java construction `new Q.Name(…)` whose qualifier `Q` is
  * a project type where it is written (javaNewTargets). Then `Q` says which
  * `Name` it is, and an import of the bare name says nothing of it (#3722).
  */
 export function javaNewOfProjectType(ref: UnresolvedRef, context: ResolutionContext): boolean {
-  if (ref.language !== 'java' || ref.referenceKind !== 'instantiates' || !/^[A-Za-z_$][\w$]*$/.test(ref.referenceName)) return false;
+  if (!isJavaSimpleConstruction(ref)) return false;
   const named = javaNameRead(ref, context);
   if (named.newQualifier === null) return false;
   if (named.newTargets === undefined) named.newTargets = javaNewTargets(ref, named.newQualifier, context);

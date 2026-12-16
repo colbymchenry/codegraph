@@ -47,6 +47,7 @@ import {
   isKotlinExtensionInScope,
   retargetSelfOverload,
   javaNewOfProjectType,
+  isJavaSimpleConstruction,
 } from './name-matcher';
 import { JS_ARRAY_METHODS } from './js-builtins';
 import { nodesNamed } from './nodes-around';
@@ -3639,6 +3640,7 @@ const asJson = (v: unknown): string | undefined => (v === undefined ? undefined 
 registerHostHelper('goRefQualifier', (_a, ref, context) => asJson(goRefQualifier(ref, context)));
 registerHostHelper('isKotlinExtensionInScope', (a, ref, context) =>
   JSON.stringify(isKotlinExtensionInScope(nodeOfHelperArg(JSON.parse(a!)), ref, context)));
+registerHostHelper('javaNewOfProjectType', (_a, ref, context) => JSON.stringify(javaNewOfProjectType(ref, context)));
 registerHostHelper('localReceiverTypePatterns', (a) => {
   const [language, receiver] = helperArgs(a) as [Language, string];
   return JSON.stringify(localReceiverTypePatterns(language, receiver).map((p) => [p.source, p.flags]));
@@ -4684,7 +4686,7 @@ function resolveJavaImportedReference(
     const matchesQualified = ref.referenceName.startsWith(imp.localName + '.');
     if (!matchesBare && !matchesQualified) continue;
     // `new Eval.Tag(n)` under `import x.Tag` builds Eval's `Tag` (#3722).
-    if (matchesBare && javaNewOfProjectType(ref, context)) continue;
+    if (matchesBare && isJavaSimpleConstruction(ref) && javaNewOfProjectType(ref, context)) continue;
     const memberPath = matchesBare ? [] : ref.referenceName.substring(imp.localName.length + 1).split('.');
 
     // An imported type, and what its name reaches: its members and nested

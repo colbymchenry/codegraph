@@ -336,7 +336,7 @@ run('resolveViaImport in the native kernel', () => {
   it('the binary lists the routed function and the name matcher\'s helpers it calls back', () => {
     const info = kernel!.contractInfo!();
     expect(info.resolve).toContain('resolveViaImport');
-    for (const h of ['goRefQualifier', 'isKotlinExtensionInScope', 'localReceiverTypePatterns', 'pythonFunctionImportKeys', 'pythonFunctionModuleAlias', 'pythonModuleImportKeys', 'pythonReceiverBinding', 'resolveMethodOnType', 'resolveObjectLiteralBinding', 'resolveObjectLiteralMember', 'retargetSelfOverload', 'rustPathTarget', 'tsImportedTypeFile']) {
+    for (const h of ['goRefQualifier', 'isKotlinExtensionInScope', 'localReceiverTypePatterns', 'pythonFunctionImportKeys', 'pythonFunctionModuleAlias', 'pythonModuleImportKeys', 'pythonReceiverBinding', 'resolveMethodOnType', 'resolveObjectLiteralBinding', 'resolveObjectLiteralMember', 'retargetSelfOverload', 'rustPathTarget', 'tsImportedTypeFile', 'javaNewOfProjectType']) {
       expect(info.resolveHelpers).toContain(h);
     }
     expect(REEXPORT_MAX_DEPTH).toBe(8);
@@ -471,7 +471,7 @@ run('resolveViaImport in the native kernel', () => {
 
   it('every host helper crossed in the check-mode indexes above, each answer the reference\'s', () => {
     // The checks above compared every answer that rested on these crossings (a difference throws).
-    for (const h of ['goRefQualifier', 'isKotlinExtensionInScope', 'localReceiverTypePatterns', 'pythonFunctionImportKeys', 'pythonFunctionModuleAlias', 'pythonModuleImportKeys', 'pythonReceiverBinding', 'resolveMethodOnType', 'resolveObjectLiteralBinding', 'resolveObjectLiteralMember', 'retargetSelfOverload', 'rustPathTarget', 'tsImportedTypeFile']) {
+    for (const h of ['goRefQualifier', 'isKotlinExtensionInScope', 'localReceiverTypePatterns', 'pythonFunctionImportKeys', 'pythonFunctionModuleAlias', 'pythonModuleImportKeys', 'pythonReceiverBinding', 'resolveMethodOnType', 'resolveObjectLiteralBinding', 'resolveObjectLiteralMember', 'retargetSelfOverload', 'rustPathTarget', 'tsImportedTypeFile', 'javaNewOfProjectType']) {
       expect(crossed[h] ?? 0, h).toBeGreaterThan(0);
     }
   });
