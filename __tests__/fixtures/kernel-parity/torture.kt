@@ -406,3 +406,12 @@ class ByQualified(x: api.IFoo) : api.IFoo by x {
 class ByGeneric<E>(c: Channel<E>) : Channel<E> by c
 
 class ByFunction(f: (Int) -> Unit) : (Int) -> Unit by f
+
+// A parameter's default is the function's code, with a body or without (#3776).
+fun defaults(a: Int = initA(), vararg b: Int, c: () -> Int = { initB() }, d: Int = /* why */ seed()): Int = a
+
+fun String.defaultsExt(a: Int = length.plus(initA()), f: (Int) -> Int = ::twice): Int = a
+
+interface DefaultsApi {
+    fun get(a: Int = initA(), listener: Listener = object : Listener { override fun on() { seed() } }): Int
+}

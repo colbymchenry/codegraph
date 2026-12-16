@@ -347,6 +347,14 @@ export interface LanguageExtractor {
   classHeaderCode?: (node: SyntaxNode) => SyntaxNode[];
 
   /**
+   * A function's parameter default values, in source order, for a language
+   * whose grammar doesn't hold them in fields (Kotlin). They are walked with
+   * the function in scope, and also when it has no body: an interface method's
+   * default runs when a call leaves the argument out.
+   */
+  parameterDefaults?: (node: SyntaxNode) => SyntaxNode[];
+
+  /**
    * Extract import information from an import node.
    * Return null if the node isn't a recognized import form.
    */
