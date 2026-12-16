@@ -37,6 +37,27 @@ public class Sub extends h.lib.Base {
     void take(h.lib.Result r) { }
 }
 `,
+  // The same, with another package's `Base` the superclass written in full does not mean.
+  'src/i/aaa/Formatter.java': `package i.aaa;
+public class Formatter { public String format() { return null; } }
+`,
+  'src/i/aaa/Root.java': `package i.aaa;
+public class Root { protected Formatter fmt; }
+`,
+  'src/i/lib/Formatter.java': `package i.lib;
+public class Formatter { public String format() { return null; } }
+`,
+  'src/i/lib/Root.java': `package i.lib;
+public class Root { protected Formatter fmt; }
+`,
+  'src/i/app/Formatter.java': `package i.app;
+public class Formatter { }
+`,
+  'src/i/app/Sub.java': `package i.app;
+public class Sub extends i.lib.Root {
+    void run() { fmt.format(); }
+}
+`,
   // The four files of the report.
   'src/a/HelpFormatter.java': `package a;
 
@@ -269,5 +290,9 @@ describe('a Java call on a class that inherits the method, beside a namesake tha
   it('reads the type of a field the class inherits where the field is declared', () => {
     expect(calls('h.app::Sub::run')).toEqual(['h.lib::Formatter::format']);
     expect(calls('h.app::Sub::pass', 'start_line')).toEqual(['2', '6']);
+  });
+
+  it('reads the field from the superclass written with its package, beside a namesake of it', () => {
+    expect(calls('i.app::Sub::run')).toEqual(['i.lib::Formatter::format']);
   });
 });

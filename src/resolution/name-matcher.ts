@@ -24785,7 +24785,11 @@ function javaStaticField(owner: Node, name: string, context: ResolutionContext):
         const decls = ref?.decl ? [ref.decl]
           : ref ? jvmTypeDecls(tail.split('::').pop()!, context).filter((d) => d.qualifiedName === ref.name || d.qualifiedName.endsWith(`::${ref.name}`))
           : [];
-        for (const decl of decls) {
+        // The head's names carry no package (`extends lib.Base` reads `Base`), so
+        // of several types of the name, the one the `extends` edge reached.
+        const reached = decls.length > 1 ? context.getSupertypeNodes?.(type.id).map((n) => n.id) ?? [] : [];
+        const meant = decls.filter((d) => reached.includes(d.id));
+        for (const decl of meant.length > 0 ? meant : decls) {
           if (seen.has(decl.id)) continue;
           seen.add(decl.id);
           next.push(decl);
