@@ -4917,8 +4917,20 @@ function javaMemberTypesDeclared(owner: Node, name: string, context: ResolutionC
 }
 
 /**
+ * The local classes named `name` the Java method `method` declares before
+ * `ref` (a local class is in scope from its declaration on). An overload's
+ * share its qualified name, so they are kept to the method's own lines.
+ */
+function javaLocalTypesBefore(method: Node, name: string, ref: UnresolvedRef, context: ResolutionContext): Node[] {
+  return context.getNodesByQualifiedName(`${method.qualifiedName}::${name}`)
+    .filter((n) => isJavaType(n) && n.filePath === method.filePath &&
+      n.startLine >= method.startLine && n.endLine <= method.endLine && n.startLine <= ref.line);
+}
+
+/**
  * The project's Java types a simple type name means at `ref`: a member type a
- * type around the reference declares, innermost first; a top-level type of
+ * type around the reference declares, or a local class a method around it
+ * declares before it, innermost first; a top-level type of
  * the file; the single-type import of the name (one of a type outside the
  * project hides the package's); a top-level type of the file's package; an
  * on-demand import. No header or supertype is read, so a member type a type
@@ -4926,10 +4938,10 @@ function javaMemberTypesDeclared(owner: Node, name: string, context: ResolutionC
  */
 function javaTypesNamedAt(name: string, ref: UnresolvedRef, context: ResolutionContext): Node[] {
   const around = nodesAroundLine(context, ref.filePath, ref.line)
-    .filter((p) => isJavaType(p) && p.startLine <= ref.line && p.endLine >= ref.line)
+    .filter((p) => (isJavaType(p) || p.kind === 'method' || p.kind === 'function') && p.startLine <= ref.line && p.endLine >= ref.line)
     .sort((a, b) => (b.startLine - a.startLine) || (a.endLine - b.endLine));
   for (const e of around) {
-    const members = javaMemberTypesDeclared(e, name, context);
+    const members = isJavaType(e) ? javaMemberTypesDeclared(e, name, context) : javaLocalTypesBefore(e, name, ref, context);
     if (members.length > 0) return members;
   }
   const all = context.getNodesByName(name).filter(isJavaType);

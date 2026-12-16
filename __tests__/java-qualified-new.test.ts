@@ -802,6 +802,46 @@ public class User {
     }
   });
 
+  it('reads Q as a local class of the method around the reference before any top-level, imported or package type', async () => {
+    const root = project('cg-java-qualified-new-local-', {
+      'src/p/Config.java': `package p;
+
+public class Config { public static class Builder { public Builder() { } } }
+`,
+      'src/p/U.java': `package p;
+
+public class U {
+    void declares() {
+        class Config { class Builder { } }
+        Object localBuilder = new Config.Builder();
+    }
+    void lacks() {
+        class Config { class Other { } }
+        Object noLocalBuilder = new Config.Builder();
+    }
+    void after() {
+        Object topLevelBuilder = new Config.Builder();
+        class Config { class Builder { } }
+    }
+    void none() {
+        Object plainBuilder = new Config.Builder();
+    }
+}
+`,
+    });
+    const cg = await CodeGraph.init(root, { index: true });
+    try {
+      expect.soft(builtBy(cg, 'declares')).toEqual(['p::U::declares::Config::Builder']);
+      // The local Config declares no Builder: no edge, never the top-level one's.
+      expect.soft(builtBy(cg, 'lacks')).toEqual([]);
+      // A local class is in scope only from its declaration on.
+      expect.soft(builtBy(cg, 'after')).toEqual(['p::Config::Builder']);
+      expect.soft(builtBy(cg, 'none')).toEqual(['p::Config::Builder']);
+    } finally {
+      cg.close();
+    }
+  });
+
   it('known limit: a Q an inner type inherits is not seen, and an outer type\'s Q is linked (as before this change)', async () => {
     // javac means Base.Q.Name here; member types a type only inherits are not followed.
     const root = project('cg-java-qualified-new-t1-', {
