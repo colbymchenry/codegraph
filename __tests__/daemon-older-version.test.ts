@@ -470,6 +470,7 @@ describe('a launcher meeting a daemon of another version (#2335)', () => {
       jsonrpc: '2.0', id: 1, method: 'initialize',
       params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '0.0.0' }, rootUri: `file://${tempDir}` },
     });
+    send(session, { jsonrpc: '2.0', id: 'activate', method: 'tools/call', params: { name: 'codegraph_status', arguments: {} } });
     return session;
   }
 
