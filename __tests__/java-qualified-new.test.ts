@@ -1,7 +1,8 @@
 /**
- * `new Outer.Inner(...)` in Java builds a member type of `Outer` (or of a type
- * `Outer` inherits), never another class named `Inner` the file has in reach:
- * one in its own package, one it imports, or another type's nested one.
+ * `new Outer.Inner(...)` in Java builds the member type `Outer` declares,
+ * never another class named `Inner` the file has in reach: one in its own
+ * package, one it imports, or another type's nested one. One `Outer` only
+ * inherits is not followed: no edge rather than a namesake's.
  * jsoup's `new Evaluator.Tag("title")` linked `org.jsoup.parser.Tag` (#3722).
  */
 import { describe, it, expect, afterAll } from 'vitest';
@@ -87,8 +88,8 @@ public class Element {
 };
 
 /**
- * The qualifier is the type its name means in the file, and the member type is
- * the nearest one on its way up: the review shapes of #3722.
+ * The qualifier is the type its name means in the file; a member type it only
+ * inherits, however near, gets no edge: the review shapes of #3722.
  */
 const INHERITED: Record<string, string> = {
   // Two `Sub`s: the file imports x.Sub, whose own `Attribute` it means, not c.Sub's inherited one.
@@ -198,8 +199,8 @@ public class UsesDeep {
 };
 
 /**
- * The member-type walk follows a supertype only where the header's own file
- * sees it, or by the package the header writes.
+ * A member type of a supertype, a library's or one written with its package,
+ * gets no edge, never an unrelated project namesake's.
  */
 const SUPERTYPE_REACH: Record<string, string> = {
   // A library supertype: an unrelated project class of its name is no supertype.
@@ -255,10 +256,9 @@ public class UsesMid2 {
 };
 
 /**
- * A supertype is read from a header only where the header reads exactly: a
- * type-parameter bound, a `permits` list, a type argument or another
- * declaration on the same line is no supertype, and a nested type's
- * supertype is first a member type its enclosing types have (#3722).
+ * No class header is read: a type-parameter bound, a `permits` list, a type
+ * argument or another declaration on the same line can't make an inherited
+ * member type link a namesake (#3722).
  */
 const HEADERS: Record<string, string> = {
   // X2: a type parameter's bound is no supertype.
@@ -454,6 +454,109 @@ public class UsesN {
 `,
 };
 
+/**
+ * Round-5 review shapes: a direct member type is found however the class
+ * around the construction is written, and no inherited one gives a namesake.
+ */
+const DIRECT: Record<string, string> = {
+  // Seven annotation lines before the class: the qualifier still reads.
+  'src/c/Eval.java': `package c;
+
+public class Eval { public static class Attribute { public Attribute(String k) { } } }
+`,
+  'src/a/Attribute.java': `package a;
+
+public class Attribute { public Attribute(String k) { } }
+`,
+  'src/a/Annotated.java': `package a;
+
+import c.Eval;
+
+@A
+@B
+@C
+@D
+@E
+@F
+@G
+public class Annotated {
+    Object annotated() { return new Eval.Attribute("k"); }
+}
+`,
+  // A nested class in a hierarchy: Token is no member of Expr or Node.
+  'src/p/Node.java': `package p;
+
+public abstract class Node { }
+`,
+  'src/p/Token.java': `package p;
+
+public class Token {
+    public static class Kind { public Kind() { } }
+}
+`,
+  'src/p/Expr.java': `package p;
+
+public abstract class Expr extends Node {
+    static final class Binary extends Expr {
+        Object nestedInHierarchy() { return new Token.Kind(); }
+    }
+}
+`,
+  // A class phrase inside an annotation string, before a class whose Tag is inherited.
+  'src/kw/Foo.java': `package kw;
+
+public @interface Foo { String a(); }
+`,
+  'src/kw/Bar.java': `package kw;
+
+public class Bar { public static class Tag { public Tag() { } } }
+`,
+  'src/kw/Base.java': `package kw;
+
+public class Base { public static class Tag { public Tag() { } } }
+`,
+  'src/kw/Sub.java': `package kw;
+
+@Foo(a = "class Sub extends Bar {") public class Sub extends Base { }
+`,
+  'src/kw/UsesKw.java': `package kw;
+
+public class UsesKw {
+    Object annotationString() { return new Sub.Tag(); }
+}
+`,
+  // A member type inherited through a dotted supertype's tail, beside a top-level namesake.
+  'src/h/Parent.java': `package h;
+
+public class Parent {
+    public static class Base {
+        public static class Config { public static class Builder { public Builder() { } } }
+    }
+}
+`,
+  'src/h/Holder.java': `package h;
+
+public class Holder extends Parent { }
+`,
+  'src/h/Config.java': `package h;
+
+public class Config { public static class Builder { public Builder() { } } }
+`,
+  'src/h/Sub.java': `package h;
+
+public class Sub extends Holder.Base {
+    Object inheritedTail() { return new Config.Builder(); }
+}
+`,
+  'src/h/UsesH.java': `package h;
+
+public class UsesH {
+    Object throughHolder() { return new Holder.Base.Config.Builder(); }
+    Object throughSub() { return new Sub.Config.Builder(); }
+}
+`,
+};
+
 describe('Java: new Outer.Inner(...) builds Outer\'s Inner (#3722)', () => {
   it('honours the qualifier against same-package, imported and other nested namesakes', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-java-qualified-new-'));
@@ -477,8 +580,8 @@ describe('Java: new Outer.Inner(...) builds Outer\'s Inner (#3722)', () => {
       // Fully qualified, from a file with its own nested namesake.
       expect(built('fullyQualified')).toEqual(['c::Eval::Attribute']);
       expect(built('qualifiedInOther')).toEqual(['c::Eval::Attribute']);
-      // A member type inherited through the qualifier.
-      expect(built('inherited')).toEqual(['c::Eval::Attribute']);
+      // A member type the qualifier only inherits: no edge (not followed).
+      expect(built('inherited')).toEqual([]);
       // A type outside the project names nothing in it.
       expect(built('external')).toEqual([]);
       // Unchanged: bare names, a package qualifier, inside the owner or a subtype.
@@ -492,7 +595,7 @@ describe('Java: new Outer.Inner(...) builds Outer\'s Inner (#3722)', () => {
     }
   });
 
-  it('reads the qualifier as the file sees it and takes the nearest member type', async () => {
+  it('reads the qualifier as the file sees it, and gives no edge for a member type it only inherits', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-java-qualified-new-inherited-'));
     roots.push(root);
     for (const [rel, content] of Object.entries(INHERITED)) {
@@ -506,17 +609,18 @@ describe('Java: new Outer.Inner(...) builds Outer\'s Inner (#3722)', () => {
         return cg.getOutgoingEdgesFrom([from.id], ['instantiates']).map((e) => cg.getNode(e.target)!.qualifiedName).sort();
       };
       expect(built('viaImport')).toEqual(['x::Sub::Attribute']);
-      expect(built('viaInherited')).toEqual(['c::Eval::Attribute']);
-      expect(built('hidden')).toEqual(['m::Mid::Attribute']);
-      expect(built('farther')).toEqual(['c::Eval::Tag']);
-      expect(built('samePackageSuper')).toEqual(['d::Eval::Attribute']);
-      expect(built('deepThroughSub')).toEqual(['o::Outer::Inner::Deep']);
+      // Inherited member types are not followed: no edge, never a namesake.
+      expect(built('viaInherited')).toEqual([]);
+      expect(built('hidden')).toEqual([]);
+      expect(built('farther')).toEqual([]);
+      expect(built('samePackageSuper')).toEqual([]);
+      expect(built('deepThroughSub')).toEqual([]);
     } finally {
       cg.close();
     }
   });
 
-  it('follows only the supertypes the header\'s file can see', async () => {
+  it('gives no edge for a member type of a supertype, in the project or outside it', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-java-qualified-new-reach-'));
     roots.push(root);
     for (const [rel, content] of Object.entries(SUPERTYPE_REACH)) {
@@ -530,12 +634,12 @@ describe('Java: new Outer.Inner(...) builds Outer\'s Inner (#3722)', () => {
         return cg.getOutgoingEdgesFrom([from.id], ['instantiates']).map((e) => cg.getNode(e.target)!.qualifiedName).sort();
       };
       expect(built('libraryTag')).toEqual([]);
-      expect(built('writtenPackage')).toEqual(['c::Eval::Attribute']);
+      expect(built('writtenPackage')).toEqual([]);
     } finally {
       cg.close();
     }
   });
-  it('reads a supertype only where the header reads exactly', async () => {
+  it('gives no edge for an inherited member type, whatever the class header says', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-java-qualified-new-headers-'));
     roots.push(root);
     for (const [rel, content] of Object.entries(HEADERS)) {
@@ -549,17 +653,40 @@ describe('Java: new Outer.Inner(...) builds Outer\'s Inner (#3722)', () => {
         return cg.getOutgoingEdgesFrom([from.id], ['instantiates']).map((e) => cg.getNode(e.target)!.qualifiedName).sort();
       };
       expect.soft(built('typeParameterBound')).toEqual([]);
-      expect.soft(built('typeParametersSkipped')).toEqual(['k::Base2::Tag']);
+      expect.soft(built('typeParametersSkipped')).toEqual([]);
       expect.soft(built('recordBound')).toEqual([]);
       expect.soft(built('nestedOnOneLine')).toEqual([]);
       expect.soft(built('secondOnOneLine')).toEqual([]);
-      expect.soft(built('firstOnOneLine')).toEqual(['q::Holder::Tag']);
-      expect.soft(built('importNotHidden')).toEqual(['l.c::Base::Tag']);
-      expect.soft(built('headFirst')).toEqual(['m.c::Outer5::Base::Tag']);
+      expect.soft(built('firstOnOneLine')).toEqual([]);
+      expect.soft(built('importNotHidden')).toEqual([]);
+      expect.soft(built('headFirst')).toEqual([]);
       expect.soft(built('permitted')).toEqual([]);
       expect.soft(built('deepTypeArgument')).toEqual([]);
-      expect.soft(built('enclosingInherits')).toEqual(['n.c::Holder::Base::Tag']);
+      expect.soft(built('enclosingInherits')).toEqual([]);
       expect.soft(built('enclosingUnknown')).toEqual([]);
+    } finally {
+      cg.close();
+    }
+  });
+  it('links a declared member type however the class is written, and never an inherited one\'s namesake', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-java-qualified-new-direct-'));
+    roots.push(root);
+    for (const [rel, content] of Object.entries(DIRECT)) {
+      fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+      fs.writeFileSync(path.join(root, rel), content);
+    }
+    const cg = await CodeGraph.init(root, { index: true });
+    try {
+      const built = (method: string): string[] => {
+        const from = cg.getNodesByName(method).find((n) => n.kind === 'method')!;
+        return cg.getOutgoingEdgesFrom([from.id], ['instantiates']).map((e) => cg.getNode(e.target)!.qualifiedName).sort();
+      };
+      expect.soft(built('annotated')).toEqual(['c::Eval::Attribute']);
+      expect.soft(built('nestedInHierarchy')).toEqual(['p::Token::Kind']);
+      expect.soft(built('annotationString')).toEqual([]);
+      expect.soft(built('inheritedTail')).toEqual([]);
+      expect.soft(built('throughHolder')).toEqual([]);
+      expect.soft(built('throughSub')).toEqual([]);
     } finally {
       cg.close();
     }

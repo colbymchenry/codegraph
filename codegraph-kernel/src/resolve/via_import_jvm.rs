@@ -282,9 +282,9 @@ thread_local! {
     );
 }
 
-/// `javaConstructionQualifier(ref, context) !== null` (name-matcher.ts): a Java
-/// construction that writes a qualifier before its type's name, `new
-/// Eval.Attribute(key)`, read from its `new` on the reference's line (#3722).
+/// Whether a Java construction writes a qualifier before its type's name, `new
+/// Eval.Attribute(key)`, read from its `new` on the reference's line: the first
+/// half of `javaNewOfProjectType` (name-matcher.ts), whose second half defers (#3722).
 fn java_construction_qualified(cx: &Cx) -> bool {
     let r = cx.r;
     if r.language != "java" || r.reference_kind != "instantiates" {
@@ -325,9 +325,11 @@ pub fn resolve_java_imported_reference(cx: &Cx, imports: &Mappings) -> X<Option<
         if !matches_bare && !matches_qualified {
             continue;
         }
-        // `new Eval.Tag(n)` under `import x.Tag` builds Eval's `Tag` (#3722).
+        // `new Eval.Tag(n)` under `import x.Tag`: whether `Eval` is a project type there, so
+        // that it says which `Tag` (`javaNewOfProjectType`), takes the name matcher's scope
+        // reading, which is not ported: the reference answers (#3722).
         if matches_bare && *construction_qualified.get_or_insert_with(|| java_construction_qualified(cx)) {
-            continue;
+            return Err("a qualified Java construction beside an import of its bare name (javaNewOfProjectType)".into());
         }
         let member_path: Vec<&str> = if matches_bare { Vec::new() } else { name[imp.local_name.len() + 1..].split('.').collect() };
         let named = jvm_imported_declarations(cx, &imp.source);
