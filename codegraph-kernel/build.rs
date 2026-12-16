@@ -187,6 +187,29 @@ fn main() {
     swift.compile("tree-sitter-swift");
     println!("cargo:rerun-if-changed=grammars/swift");
 
+    // JavaScript grammar (javascript + jsx) — vendored C, compiled here in
+    // place of the tree-sitter-javascript 0.25.0 crate: tag v0.25.0
+    // (44c892e) with docs/grammars/tree-sitter-javascript.patch applied to
+    // grammar.js and src/scanner.c (a bare `\x` or `\u` in a template
+    // string, #3807), REGENERATED with tree-sitter-cli 0.25.10 (ABI 15).
+    // src/extraction/wasm/tree-sitter-javascript.wasm is built from the same
+    // sources; tree_sitter/ and LICENSE are the tag's, unchanged
+    // (docs/grammars/tree-sitter-javascript.md has every file's sha256):
+    //   parser.c  71234138f744e40981d843cbcfed694d393bb1482b964fb7d0de4bcf0fe27751
+    //   scanner.c 71c72b70ed1b144a143f8384db0c7e1e61ff1213f222f90b10e23d078dd50e06
+    // Flags crib the crate's bindings/rust/build.rs (c11). parser.c is ~3 MB.
+    let mut js = c_build();
+    js.std("c11");
+    js.include("grammars/javascript");
+    js.file("grammars/javascript/parser.c");
+    js.file("grammars/javascript/scanner.c");
+    js.flag_if_supported("-Wno-unused-parameter");
+    js.flag_if_supported("-Wno-unused-but-set-variable");
+    js.flag_if_supported("-Wno-trigraphs");
+    js.flag_if_supported("-utf-8"); // msvc
+    js.compile("tree-sitter-javascript");
+    println!("cargo:rerun-if-changed=grammars/javascript");
+
     // Ruby grammar — vendored C. The crates.io tree-sitter-ruby 0.23.1
     // tarball's src/ (tag v0.23.1, 71bd32fb76), with scanner.c taken from
     // upstream commit ad907a69da0c8a4f7a943a7fe012712208da6dee ("scanner: fix

@@ -39,6 +39,12 @@ extern "C" {
 extern "C" {
     fn tree_sitter_swift() -> *const ();
 }
+// Vendored javascript grammar, also jsx (build.rs-compiled C — tag v0.25.0 with
+// docs/grammars/tree-sitter-javascript.patch, regenerated; see grammars/javascript
+// and docs/grammars/tree-sitter-javascript.md).
+extern "C" {
+    fn tree_sitter_javascript() -> *const ();
+}
 // Vendored ruby grammar (build.rs-compiled C — crate 0.23.1's src/ with
 // upstream's heredoc-word scanner fix ad907a69, which no release carries yet;
 // see grammars/ruby and docs/grammars/tree-sitter-ruby.md).
@@ -117,7 +123,11 @@ pub fn grammar_for(language: &str) -> Option<Language> {
     match language {
         "typescript" => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
         "tsx" => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
-        "javascript" | "jsx" => Some(tree_sitter_javascript::LANGUAGE.into()),
+        // v0.25.0 + patch, regenerated; vendored C compiled in build.rs,
+        // the same sources as the vendored wasm.
+        "javascript" | "jsx" => Some(
+            unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_javascript) }.into(),
+        ),
         "java" => Some(tree_sitter_java::LANGUAGE.into()),
         "python" => Some(tree_sitter_python::LANGUAGE.into()),
         "go" => Some(tree_sitter_go::LANGUAGE.into()),

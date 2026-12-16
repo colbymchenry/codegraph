@@ -27,7 +27,10 @@ regress = { version = "0.12", features = ["utf16"] }
 # kernel-grammar-parity test asserts node-kind-table equality at test time;
 # bump these together with the wasm side or that gate fails.
 tree-sitter-typescript = "0.23"
-tree-sitter-javascript = "0.25"
+# javascript + jsx: NOT a crate dep — the kernel compiles tree-sitter-javascript
+# v0.25.0 with docs/grammars/tree-sitter-javascript.patch, regenerated, itself
+# (grammars/javascript, build.rs). The vendored wasm is built from the same
+# sources (docs/grammars/tree-sitter-javascript.md).
 tree-sitter-java = "0.23"
 tree-sitter-python = "0.23"
 tree-sitter-go = "0.23"
