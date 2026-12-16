@@ -17470,14 +17470,33 @@ function javaFieldType(field: Node): string | null {
 
 /** The declared type of a field of a class around `ref`, its own or one it inherits, the tightest class first. */
 function javaFieldDeclaredType(name: string, ref: UnresolvedRef, context: ResolutionContext): string | null {
+  const field = javaFieldAround(name, ref, context);
+  return field ? javaFieldType(field) : null;
+}
+
+/** The field `name` of a class around `ref`, its own or one it inherits, the tightest class first. */
+function javaFieldAround(name: string, ref: UnresolvedRef, context: ResolutionContext): Node | undefined {
   const around = nodesAroundLine(context, ref.filePath, ref.line)
     .filter((n) => JAVA_TYPE_KINDS_VISIBLE.has(n.kind) && n.startLine <= ref.line && n.endLine >= ref.line)
     .sort((a, b) => b.startLine - a.startLine);
   for (const cls of around) {
     const field = javaStaticField(cls, name, context);
-    if (field) return javaFieldType(field);
+    if (field) return field;
   }
-  return null;
+  return undefined;
+}
+
+/**
+ * The class a field's type names, read in the file that declares the field: a
+ * field the class inherits may come from another package, where the name means
+ * another class. Null when there is no such field, or it isn't typed `type`
+ * (a type parameter the subclass fills in is written in the subclass).
+ */
+function javaFieldTypeRef(name: string, type: string, ref: UnresolvedRef, context: ResolutionContext): JavaTypeRef | null {
+  const field = javaFieldAround(name, ref, context);
+  const written = field && javaTypeName(javaFieldType(field) ?? '');
+  return field && written && written.split(/[.:]+/).pop() === type.split(/[.:]+/).pop()
+    ? javaTypeRef(written, field.filePath, context) : null;
 }
 
 /** The type a Java name holds: a local's or a parameter's, else a field's. (A `var` hides the field and says nothing.) */
@@ -17527,7 +17546,10 @@ function javaCalledType(arg: string, ref: UnresolvedRef, context: ResolutionCont
   if (!call || close !== arg.length - 1) return null;
   const declared = javaReceiverType(call[1]!, ref, context);
   const written = declared && javaTypeName(declared);
-  const type = written ? javaTypeRef(written, ref.filePath, context) : null;
+  const isField = !/^[A-Z].*[a-z]/.test(call[1]!) && !javaLocalDeclaredType(call[1]!, ref, context);
+  const type = written
+    ? (isField ? javaFieldTypeRef(call[1]!, written, ref, context) : null) ?? javaTypeRef(written, ref.filePath, context)
+    : null;
   const found = type ? resolveOnJavaType(type, call[2]!, ref, context) : null;
   const method = found ? context.getNodeById?.(found.targetNodeId) : undefined;
   if (!method) return null;
@@ -24666,7 +24688,9 @@ function javaTypeRef(written: string, filePath: string, context: ResolutionConte
 
 /**
  * Resolve a method on a Java receiver type: the pinned declaration's own
- * method first, then resolveMethodOnType on the class chain, then — for a
+ * method first, then one it inherits (javaInheritedMethod), then, unless only
+ * a namesake of it declares the method (isJavaNamesakeMethod),
+ * resolveMethodOnType on the class chain, then — for a
  * nested chain, which the supertype walk there cannot look up — the
  * supertypes of its simple name. A Scala or Kotlin declaration pinned by an
  * import is not followed further than its own methods: the class chain alone
@@ -24685,6 +24709,9 @@ function resolveOnJavaType(
       .find((n) => n.kind === 'method' && n.qualifiedName === `${decl.qualifiedName}::${methodName}`);
     if (own) return { original: ref, targetNodeId: own.id, confidence: 0.9, resolvedBy: 'instance-method' };
     if (decl.language !== 'java') return null;
+    const inherited = isSoleDeclaration(decl, context) ? javaInheritedMethod(decl, methodName, context) : undefined;
+    if (inherited) return { original: ref, targetNodeId: inherited.id, confidence: 0.9, resolvedBy: 'instance-method' };
+    if (isJavaNamesakeMethod(type, methodName, context)) return null;
   }
   const fqn = type.decl ? type.decl.qualifiedName.replace(/::/g, '.') : undefined;
   const direct = resolveMethodOnType(type.name, methodName, ref, context, 0.9, 'instance-method', fqn);
@@ -24694,6 +24721,43 @@ function resolveOnJavaType(
     if (via) return via;
   }
   return null;
+}
+
+/**
+ * The method `name` Java class `decl` inherits, climbing from the declaration
+ * itself along its resolved `extends` / `implements` edges, as many levels as
+ * resolveMethodOnType climbs. That climb goes by the class's name, and so
+ * never starts when a class of the name in another package declares the
+ * method: commons-cli's `cli.help.HelpFormatter` inherits the `printHelp`
+ * that `cli.HelpFormatter` declares (#3730).
+ */
+function javaInheritedMethod(decl: Node, name: string, context: ResolutionContext, depth = 0): Node | undefined {
+  if (depth >= 4) return undefined;
+  for (const sup of context.getSupertypeNodes?.(decl.id) ?? []) {
+    const found = context.getNodesByQualifiedName(`${sup.qualifiedName}::${name}`).find((n) => n.kind === 'method' && n.filePath === sup.filePath) ??
+      javaInheritedMethod(sup, name, context, depth + 1);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+/**
+ * Whether the methods `<type>::<methodName>` are all a namesake's, asked of a
+ * type whose own declaration is known not to have or inherit the method: the
+ * call is then to a method from outside the project, and no guess.
+ */
+function isJavaNamesakeMethod(type: JavaTypeRef, methodName: string, context: ResolutionContext): boolean {
+  return type.decl?.language === 'java' && isSoleDeclaration(type.decl, context) &&
+    (context.getMethodMatches?.(type.name, methodName, 'java').length ?? 0) > 0;
+}
+
+/**
+ * Whether no other type has `decl`'s fully qualified name. Guava keeps a copy
+ * of each class for Android: the file can mean either, and `decl` is only the
+ * first of them.
+ */
+function isSoleDeclaration(decl: Node, context: ResolutionContext): boolean {
+  return context.getNodesByQualifiedName(decl.qualifiedName).filter((n) => JVM_DECLARED_TYPE_KINDS.has(n.kind)).length === 1;
 }
 
 /** `Type.FIELD`, `Outer.Inner.FIELD`, `pkg.Type.FIELD`: a value a type holds, as a call's receiver. */
@@ -24721,7 +24785,11 @@ function javaStaticField(owner: Node, name: string, context: ResolutionContext):
         const decls = ref?.decl ? [ref.decl]
           : ref ? jvmTypeDecls(tail.split('::').pop()!, context).filter((d) => d.qualifiedName === ref.name || d.qualifiedName.endsWith(`::${ref.name}`))
           : [];
-        for (const decl of decls) {
+        // The head's names carry no package (`extends lib.Base` reads `Base`), so
+        // of several types of the name, the one the `extends` edge reached.
+        const reached = decls.length > 1 ? context.getSupertypeNodes?.(type.id).map((n) => n.id) ?? [] : [];
+        const meant = decls.filter((d) => reached.includes(d.id));
+        for (const decl of meant.length > 0 ? meant : decls) {
           if (seen.has(decl.id)) continue;
           seen.add(decl.id);
           next.push(decl);
@@ -30193,6 +30261,8 @@ function matchMethodCallOn(
   let localInferred = false;
   // Java: what javaReceiverDeclaredType read for the receiver, once it ran.
   let javaDeclared: ReturnType<typeof javaReceiverDeclaredType> | undefined;
+  // Java: whether the receiver is typed by a field the caller's class inherits.
+  let javaInheritedField = false;
   // A declaration read for the receiver, so its name names no class (Strategy 2).
   let declaredReceiver = false;
   // A Python receiver that names a `def` where the call reads it: the name is
@@ -30348,6 +30418,7 @@ function matchMethodCallOn(
       inferredType = nmTimedT('mc-member', ref, () => inferMemberReceiverType(objectOrClass!, ref, context));
       // A field of a built-in type (`string _name`, `int count`) has no project method.
       if (inferredType && /^[a-z]/.test(inferredType)) return null;
+      javaInheritedField = ref.language === 'java' && !!inferredType;
     }
     // A type parameter is its bound; with none, only `Object`'s methods.
     if (inferredType && MEMBER_TYPED_LANGUAGES.has(ref.language) &&
@@ -30482,7 +30553,9 @@ function matchMethodCallOn(
       // has none of the project's methods — neither a same-named nested
       // project type's (`Iterator<T> it` beside `UByteArray.Iterator`) nor
       // whatever the name-only strategies below would bind the call to.
-      const type = javaTypeRef(inferredType, ref.filePath, context);
+      const inheritedType = javaInheritedField
+        ? javaFieldTypeRef(objectOrClass!.replace(/^this\./, ''), inferredType, ref, context) : null;
+      const type = inheritedType ?? javaTypeRef(inferredType, ref.filePath, context);
       if (!type) return null;
       const typedMatch = nmTimedT('mc-rmot', ref, () => resolveOnJavaType(type, methodName!, ref, context));
       if (typedMatch) return typedMatch;
@@ -30491,6 +30564,8 @@ function matchMethodCallOn(
       // type parameter, an enum whose `name()` / `equals()` are Java's — is
       // past guessing (kestra's `URI file; file.toString()`).
       if (isUndeclaredTypeName(inferredType.split(/[.:]+/).pop()!, ref, context)) return null;
+      // Nor a method only a same-named class of another package declares (#3730).
+      if (isJavaNamesakeMethod(type, methodName!, context)) return null;
     } else if (inferredType) {
       localInferred = true;
       // A Go local bound from a type assertion calls a method of the type Go
@@ -30774,13 +30849,14 @@ function matchMethodCallOn(
     if (declared) {
       const typedMatch = nmTimedT('mc-rmot', ref, () => resolveOnJavaType(declared, methodName!, ref, context));
       if (typedMatch) return typedMatch;
-      if (isUndeclaredTypeName(declared.name.split('::').pop()!, ref, context)) return null;
+      if (isUndeclaredTypeName(declared.name.split('::').pop()!, ref, context) || isJavaNamesakeMethod(declared, methodName!, context)) return null;
     } else {
       const lambda = javaLambdaParameterType(objectOrClass!, ref, context);
       const written = lambda && javaTypeName(lambda);
       const type = written ? javaTypeRef(written, ref.filePath, context) : null;
       const typedMatch = type ? resolveOnJavaType(type, methodName!, ref, context) : null;
       if (typedMatch) return typedMatch;
+      if (type && isJavaNamesakeMethod(type, methodName!, context)) return null;
     }
   }
 
