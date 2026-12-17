@@ -1,9 +1,10 @@
+import * as path from 'path';
 import { describe, expect, it } from 'vitest';
 import { applyDiff, buildSnapshot, diffGraphs, type SnapshotNodeInput } from '../src/graph/graph-diff';
 import { replayCommits } from '../src/graph/rebase';
 import { analyzeMerge } from '../src/graph/merge-conflicts';
 import { analyzeCherryPick } from '../src/graph/cherry-pick';
-import { reachedPath, relativeImports } from '../src/graph/local-imports';
+import { importsIn, reachedPath } from '../src/graph/local-imports';
 import { keyAfterRename } from '../src/graph/merged-tree';
 import { acceptsSameCalls } from '../src/graph/signature-compat';
 import { textOutsideMembers } from '../src/graph/member-text';
@@ -116,12 +117,14 @@ describe('acceptsSameCalls', () => {
   ])('is not fooled by %s', (_why, before, after) => expect(acceptsSameCalls(before, after)).toBe(false));
 });
 
-describe('relative imports', () => {
-  it('reads each way to write one, and no package', () => {
+describe('imports of project files', () => {
+  it('reads each way to write one', () => {
     const text = `import a from './a.json';\nimport {\n  b,\n} from "../b";\nimport './c.css';\nexport * from './d';
 const e = require('./e.json');\nconst f = await import('./f');\nnew URL('./g.png', import.meta.url);
 import fs from 'fs';\nimport x from '@/x.json';\nconst path = './not-an-import.json';`;
-    expect([...relativeImports(text)]).toEqual(['./a.json', '../b', './c.css', './d', './e.json', './f', './g.png']);
+    expect([...importsIn(text)]).toEqual([
+      './a.json', '../b', './c.css', './d', './e.json', './f', './g.png', 'fs', '@/x.json',
+    ]);
   });
 
   it.each([
@@ -138,8 +141,27 @@ import fs from 'fs';\nimport x from '@/x.json';\nconst path = './not-an-import.j
     ['./gone/data.json', null],
     ['../../outside.json', null],
   ])('%s from src/app.ts', (spec, found) => {
-    const tree = new Set(['top.css', 'src/app.ts', 'src/data.json', 'src/view.tsx', 'src/sub/index.ts']);
-    expect(reachedPath('src/app.ts', spec, tree)).toBe(found);
+    const files = new Set(['top.css', 'src/app.ts', 'src/data.json', 'src/view.tsx', 'src/sub/index.ts']);
+    expect(reachedPath('src/app.ts', spec, { files, aliases: new Map() })).toBe(found);
+  });
+
+  it('reads an alias from the nearest config, then the top one, then by custom', () => {
+    const files = new Set(['src/a.json', 'lib/a.json', 'lib/b.json', 'web/app/a.json', 'web/app/x.ts', 'web/fs/index.ts']);
+    const at = (folder: string, replacement: string, declaresBaseUrl = false) => ({
+      baseUrl: path.resolve('/', folder),
+      declaresBaseUrl,
+      patterns: [{ prefix: '@/', suffix: '', hasWildcard: true, replacements: [replacement] }],
+    });
+    const aliases = new Map([['.', at('.', 'lib/*')], ['web', at('web', './app/*', true)]]);
+    const reach = (spec: string, from = 'web/app/x.ts', by: typeof aliases = aliases) =>
+      reachedPath(from, spec, { files, aliases: by });
+    expect(reach('@/a.json')).toBe('web/app/a.json');
+    expect(reach('@/b.json')).toBe('lib/b.json');
+    expect(reach('@/a.json', 'lib/y.ts')).toBe('lib/a.json');
+    expect(reach('app/a.json')).toBe('web/app/a.json');
+    expect(reach('@/a.json', 'lib/y.ts', new Map())).toBe('src/a.json');
+    expect(reach('react')).toBeNull();
+    expect(reach('@/gone.json')).toBeNull();
   });
 });
 

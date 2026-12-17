@@ -105,7 +105,7 @@ export function dependencyCheck(
   };
 }
 
-/** Whether every relative import `writer` has in `file` that works there still does where the file went. */
+/** Whether every import of a project file `writer` has in `file` that works there still does where the file went. */
 export function importsStillReach(
   file: string,
   writer: GraphSnapshot,

@@ -278,6 +278,47 @@ describe('codegraph diff', () => {
         expect(JSON.parse(run('--rebase', 'topic', '--onto', 'main', '--json').stdout).status).toBe('safe');
       });
 
+      it('reads an import through a path alias by the config each side has', () => {
+        const config = (folder: string) => `{ "compilerOptions": { /* ours */ "paths": { "@/*": ["./${folder}/*"], "#x/*": ["./data/*"] } } }\n`;
+        const use = (spec: string) => `import * as fs from 'fs';\nimport d from '${spec}';\nexport const used = [fs, d];\n`;
+        write('tsconfig.json', config('data'));
+        write('data/k.json', '{"k":1}\n');
+        commitAll('data behind an alias');
+        branch('use-alias', { 'use.ts': use('@/k.json') });
+        branch('use-other', { 'use.ts': use('#x/k.json') });
+        const move = (name: string, newConfig?: string) => {
+          git('checkout', '-q', '-b', name, 'main');
+          fs.mkdirSync(path.join(dir, 'store'));
+          git('mv', 'data/k.json', 'store/k.json');
+          if (newConfig) write('tsconfig.json', newConfig);
+          commitAll(name);
+          git('checkout', '-q', 'main');
+        };
+        move('move');
+        move('move-and-config', config('store'));
+        branch('config-only', { 'tsconfig.json': config('elsewhere') });
+
+        expect(report('move', 'use-alias')).toEqual(['broken-caller data/k.json (file)']);
+        expect(report('move-and-config', 'use-alias')).toEqual([]);
+        expect(report('move-and-config', 'use-other')).toEqual(['broken-caller data/k.json (file)']);
+        const res = run('config-only', 'use-alias', '--json');
+        expect(JSON.parse(res.stdout).conflicts[0].message).toContain('no longer reached by that path');
+      });
+
+      it('rebases a commit that imports through an alias an earlier one sets', () => {
+        write('data/k.json', '{"k":1}\n');
+        commitAll('data');
+        git('checkout', '-q', '-b', 'topic', 'main');
+        write('tsconfig.json', '{ "compilerOptions": { "paths": { "@/*": ["./data/*"] } } }\n');
+        commitAll('an alias');
+        write('use.ts', "import d from '@/k.json';\nexport const used = d;\n");
+        commitAll('use it');
+        git('checkout', '-q', 'main');
+        write('unrelated.ts', 'export const unrelated = 1;\n');
+        commitAll('main moves on');
+        expect(JSON.parse(run('--rebase', 'topic', '--onto', 'main', '--json').stdout).status).toBe('safe');
+      });
+
       it('follows a moved test file, which has no symbols of its own', () => {
         const tests = (from: string, more = '') =>
           `import { it, expect } from 'vitest';\nimport { compute } from '${from}';\n\nit('one', () => {\n  expect(compute(1)).toBe(2);\n});\n\nit('two', () => {\n  expect(compute(2)).toBe(4);\n});\n${more}`;

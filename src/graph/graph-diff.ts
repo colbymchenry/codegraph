@@ -7,6 +7,8 @@
  * overloads that share one. This module is a pure function of plain snapshots,
  * so it needs neither git nor SQLite to test.
  */
+import type { AliasMap } from '../resolution/path-aliases';
+import type { FileTree } from './local-imports';
 import { acceptsSameCalls } from './signature-compat';
 
 export interface SnapshotNodeInput {
@@ -47,7 +49,7 @@ export interface SnapNode {
   shape: Record<string, string>;
 }
 
-export interface GraphSnapshot {
+export interface GraphSnapshot extends FileTree {
   nodes: Map<string, SnapNode>;
   /**
    * Edge keys (see `edgeKey`) over symbol keys, with how many times each occurs:
@@ -61,12 +63,10 @@ export interface GraphSnapshot {
    */
   notByImport: ReadonlySet<string>;
   /**
-   * Relative imports by `importKey`, and the path each reaches in the tree, code
-   * or not, or null. Like `notByImport`, not kept up by `applyDiff`.
+   * Imports by `importKey`, and the path each reaches in the tree, code or not;
+   * null for one that reaches none, as a package doesn't. Like `notByImport`, not kept up by `applyDiff`.
    */
   localImports: ReadonlyMap<string, string | null>;
-  /** Every file of the tree, code or not. */
-  files: ReadonlySet<string>;
 }
 
 export function importKey(file: string, spec: string): string {
@@ -124,7 +124,7 @@ function shapeOf(n: SnapshotNodeInput): Record<string, string> {
 export function buildSnapshot(
   nodes: readonly SnapshotNodeInput[],
   edges: readonly SnapshotEdgeInput[],
-  tree: { localImports?: ReadonlyMap<string, string | null>; files?: ReadonlySet<string> } = {},
+  tree: Partial<FileTree & Pick<GraphSnapshot, 'localImports'>> = {},
 ): GraphSnapshot {
   const idToKey = new Map<string, string>();
   // Files are not symbols anyone edits, but a call written at the top level of
@@ -165,7 +165,14 @@ export function buildSnapshot(
     edgeCounts.set(key, (edgeCounts.get(key) ?? 0) + 1);
     if (e.metadata?.resolvedBy !== 'import') notByImport.add(key);
   }
-  return { nodes: out, edges: edgeCounts, notByImport, localImports: tree.localImports ?? new Map(), files: tree.files ?? new Set() };
+  return {
+    nodes: out,
+    edges: edgeCounts,
+    notByImport,
+    localImports: tree.localImports ?? new Map(),
+    files: tree.files ?? new Set(),
+    aliases: tree.aliases ?? new Map(),
+  };
 }
 
 export interface ChangedSymbol {
@@ -191,6 +198,8 @@ export interface GraphDiff {
   /** Files of any kind, code or not, that are new or gone. */
   filesAdded: string[];
   filesRemoved: string[];
+  /** Folders whose path aliases differ, with the new ones, or null where they are gone. */
+  aliasesChanged: Map<string, AliasMap | null>;
 }
 
 export function diffGraphs(before: GraphSnapshot, after: GraphSnapshot): GraphDiff {
@@ -219,6 +228,11 @@ export function diffGraphs(before: GraphSnapshot, after: GraphSnapshot): GraphDi
   for (const [e, count] of before.edges) if (!after.edges.has(e)) edgeDelta.set(e, -count);
   const edgesAdded = [...edgeDelta.keys()].filter((e) => edgeDelta.get(e)! > 0).sort();
   const edgesRemoved = [...edgeDelta.keys()].filter((e) => edgeDelta.get(e)! < 0).sort();
+  const aliasesChanged = new Map<string, AliasMap | null>();
+  for (const folder of new Set([...before.aliases.keys(), ...after.aliases.keys()])) {
+    const now = after.aliases.get(folder) ?? null;
+    if (JSON.stringify(now) !== JSON.stringify(before.aliases.get(folder) ?? null)) aliasesChanged.set(folder, now);
+  }
   const byKey = (a: { key: string }, b: { key: string }) => a.key.localeCompare(b.key);
   return {
     added: added.sort(byKey),
@@ -230,6 +244,7 @@ export function diffGraphs(before: GraphSnapshot, after: GraphSnapshot): GraphDi
     edgeDelta,
     filesAdded: [...after.files].filter((f) => !before.files.has(f)),
     filesRemoved: [...before.files].filter((f) => !after.files.has(f)),
+    aliasesChanged,
   };
 }
 
@@ -253,7 +268,12 @@ export function applyDiff(snap: GraphSnapshot, diff: GraphDiff): GraphSnapshot {
   const files = new Set(snap.files);
   for (const f of diff.filesRemoved) files.delete(f);
   for (const f of diff.filesAdded) files.add(f);
-  return { nodes, edges, notByImport: snap.notByImport, localImports: snap.localImports, files };
+  const aliases = new Map(snap.aliases);
+  for (const [folder, now] of diff.aliasesChanged) {
+    if (now) aliases.set(folder, now);
+    else aliases.delete(folder);
+  }
+  return { nodes, edges, notByImport: snap.notByImport, localImports: snap.localImports, files, aliases };
 }
 
 function changedFields(a: Record<string, string>, b: Record<string, string>): string[] {

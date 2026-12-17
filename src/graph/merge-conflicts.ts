@@ -185,7 +185,7 @@ function fileOf(key: string): string {
 }
 
 /**
- * Relative imports `writer` adds of a file the other side moved or deleted. For
+ * Imports `writer` adds, by path or alias, of a file the other side moved or deleted. For
  * a JSON or CSS file, or code imported only to run it, no symbol says so.
  */
 function brokenImports(
@@ -202,8 +202,8 @@ function brokenImports(
   for (const [key, reached] of writer.localImports) {
     if (reached === null || base.localImports.has(key)) continue;
     const [file = '', spec = ''] = key.split('\0');
-    const was = reachedPath(file, spec, base.files);
-    if (was === null || reachedPath(file, spec, breaker.files) !== null) continue;
+    const was = reachedPath(file, spec, base);
+    if (was === null || reachedPath(file, spec, breaker) !== null) continue;
     if (known.has(`${was}\0${file}`)) continue;
     if (look && look.merged.localImports.get(importKey(look.renames.get(file) ?? file, spec))) continue;
     const list = importers.get(was);
@@ -214,7 +214,9 @@ function brokenImports(
     kind: 'broken-caller' as const,
     key: fileKey(file),
     side,
-    message: `${file} is moved or deleted on side ${side}, but the other side adds ${from.size} import(s) of it`,
+    message: breaker.files.has(file)
+      ? `${file} is no longer reached by that path on side ${side}, but the other side adds ${from.size} import(s) of it`
+      : `${file} is moved or deleted on side ${side}, but the other side adds ${from.size} import(s) of it`,
     dependents: [...from].sort(),
   }));
 }
