@@ -7,8 +7,7 @@
  * overloads that share one. This module is a pure function of plain snapshots,
  * so it needs neither git nor SQLite to test.
  */
-import type { AliasMap } from '../resolution/path-aliases';
-import type { FileTree } from './local-imports';
+import type { FileTree, FolderAliases } from './local-imports';
 import { acceptsSameCalls } from './signature-compat';
 
 export interface SnapshotNodeInput {
@@ -199,7 +198,7 @@ export interface GraphDiff {
   filesAdded: string[];
   filesRemoved: string[];
   /** Folders whose path aliases differ, with the new ones, or null where they are gone. */
-  aliasesChanged: Map<string, AliasMap | null>;
+  aliasesChanged: Map<string, FolderAliases | null>;
 }
 
 export function diffGraphs(before: GraphSnapshot, after: GraphSnapshot): GraphDiff {
@@ -228,7 +227,7 @@ export function diffGraphs(before: GraphSnapshot, after: GraphSnapshot): GraphDi
   for (const [e, count] of before.edges) if (!after.edges.has(e)) edgeDelta.set(e, -count);
   const edgesAdded = [...edgeDelta.keys()].filter((e) => edgeDelta.get(e)! > 0).sort();
   const edgesRemoved = [...edgeDelta.keys()].filter((e) => edgeDelta.get(e)! < 0).sort();
-  const aliasesChanged = new Map<string, AliasMap | null>();
+  const aliasesChanged = new Map<string, FolderAliases | null>();
   for (const folder of new Set([...before.aliases.keys(), ...after.aliases.keys()])) {
     const now = after.aliases.get(folder) ?? null;
     if (JSON.stringify(now) !== JSON.stringify(before.aliases.get(folder) ?? null)) aliasesChanged.set(folder, now);
