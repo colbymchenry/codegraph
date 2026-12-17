@@ -305,6 +305,54 @@ describe('codegraph diff', () => {
         expect(JSON.parse(res.stdout).conflicts[0].message).toContain('no longer reached by that path');
       });
 
+      it('reads an alias of a bundler, a manifest and a workspace package, and a stylesheet', () => {
+        const vite = (folder: string) =>
+          `import path from 'path';\nexport default { resolve: { alias: { '@': path.resolve(__dirname, './${folder}') } } };\n`;
+        const use = (spec: string) => ({ 'use.ts': `import d from '${spec}';\nexport const used = d;\n` });
+        write('vite.config.ts', vite('data'));
+        write('package.json', '{ "name": "root", "imports": { "#data/*": "./data/*" } }\n');
+        write('packages/ui/package.json', '{ "name": "@acme/ui" }\n');
+        write('packages/ui/k.json', '{ "ui": true }\n');
+        write('data/k.json', '{"k":1}\n');
+        write('data/bg.png', 'png\n');
+        commitAll('four ways in');
+        branch('by-vite', use('@/k.json'));
+        branch('by-manifest', use('#data/k.json'));
+        branch('by-package', use('@acme/ui/k.json'));
+        branch('by-style', { 'a.css': 'a { background: url(data/bg.png); }\n' });
+        git('checkout', '-q', '-b', 'move', 'main');
+        // Where `@/` would look without the config.
+        fs.mkdirSync(path.join(dir, 'src'));
+        git('mv', 'data/k.json', 'src/k.json');
+        git('mv', 'data/bg.png', 'src/bg.png');
+        git('mv', 'packages/ui/k.json', 'packages/ui/moved.json');
+        commitAll('move all');
+        git('branch', 'move-only');
+        write('vite.config.ts', vite('src'));
+        commitAll('and the alias');
+        git('checkout', '-q', 'main');
+
+        expect(report('move-only', 'by-vite')).toEqual(['broken-caller data/k.json (file)']);
+        expect(report('move', 'by-vite')).toEqual([]);
+        expect(report('move', 'by-manifest')).toEqual(['broken-caller data/k.json (file)']);
+        expect(report('move', 'by-package')).toEqual(['broken-caller packages/ui/k.json (file)']);
+        expect(report('move', 'by-style')).toEqual(['broken-caller data/bg.png (file)']);
+      });
+
+      it('reads a tsconfig alias when webpack also lists folders to look in', () => {
+        write('tsconfig.json', '{ "compilerOptions": { "baseUrl": ".", "paths": { "@/*": ["src/*"] } } }\n');
+        write('webpack.config.js', "const path = require('path');\nmodule.exports = { resolve: { modules: [path.resolve(__dirname, 'src'), 'node_modules'] } };\n");
+        write('src/data/d.json', '{"k":1}\n');
+        commitAll('an alias and a webpack folder');
+        git('checkout', '-q', '-b', 'move', 'main');
+        git('mv', 'src/data', 'src/fixtures');
+        commitAll('move the data');
+        git('checkout', '-q', 'main');
+        branch('use', { 'src/use.ts': "import d from '@/data/d.json';\nexport const k = d;\n" });
+
+        expect(report('move', 'use')).toEqual(['broken-caller src/data/d.json (file)']);
+      });
+
       it('rebases a commit that imports through an alias an earlier one sets', () => {
         write('data/k.json', '{"k":1}\n');
         commitAll('data');

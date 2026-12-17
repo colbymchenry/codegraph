@@ -4,6 +4,7 @@ import { applyDiff, buildSnapshot, diffGraphs, type SnapshotNodeInput } from '..
 import { replayCommits } from '../src/graph/rebase';
 import { analyzeMerge } from '../src/graph/merge-conflicts';
 import { analyzeCherryPick } from '../src/graph/cherry-pick';
+import { aliasPatterns, configuredFolder, toolAliases } from '../src/graph/config-aliases';
 import { importsIn, reachedPath } from '../src/graph/local-imports';
 import { keyAfterRename } from '../src/graph/merged-tree';
 import { acceptsSameCalls } from '../src/graph/signature-compat';
@@ -122,7 +123,7 @@ describe('imports of project files', () => {
     const text = `import a from './a.json';\nimport {\n  b,\n} from "../b";\nimport './c.css';\nexport * from './d';
 const e = require('./e.json');\nconst f = await import('./f');\nnew URL('./g.png', import.meta.url);
 import fs from 'fs';\nimport x from '@/x.json';\nconst path = './not-an-import.json';`;
-    expect([...importsIn(text)]).toEqual([
+    expect([...importsIn(text, 'a.ts')]).toEqual([
       './a.json', '../b', './c.css', './d', './e.json', './f', './g.png', 'fs', '@/x.json',
     ]);
   });
@@ -166,16 +167,128 @@ import fs from 'fs';\nimport x from '@/x.json';\nconst path = './not-an-import.j
       declaresBaseUrl,
       patterns: [{ prefix: '@/', suffix: '', hasWildcard: true, replacements: [replacement] }],
     });
-    const aliases = new Map([['.', at('.', 'lib/*')], ['web', at('web', './app/*', true)]]);
+    const aliases = new Map([
+      ['.', { typescript: at('.', 'lib/*') }],
+      ['web', { typescript: at('web', './app/*', true) }],
+    ]);
     const reach = (spec: string, from = 'web/app/x.ts', by: typeof aliases = aliases) =>
       reachedPath(from, spec, { files, aliases: by });
     expect(reach('@/a.json')).toBe('web/app/a.json');
-    expect(reach('@/b.json')).toBe('lib/b.json');
+    // The nearest config that sets it decides, as it does for the compiler.
+    expect(reach('@/b.json')).toBeNull();
     expect(reach('@/a.json', 'lib/y.ts')).toBe('lib/a.json');
     expect(reach('app/a.json')).toBe('web/app/a.json');
     expect(reach('@/a.json', 'lib/y.ts', new Map())).toBe('src/a.json');
     expect(reach('react')).toBeNull();
     expect(reach('@/gone.json')).toBeNull();
+  });
+});
+
+describe('aliases of a tool config', () => {
+  const reach = (file: string, text: string, spec: string, files: string[]): string | null => {
+    const patterns = toolAliases(file, text).sort((a, b) => b.prefix.length - a.prefix.length);
+    const aliases = new Map([[configuredFolder(file)!, { tools: { baseUrl: path.resolve('/'), patterns } }]]);
+    return reachedPath('src/app.ts', spec, { files: new Set(files), aliases });
+  };
+
+  it.each([
+    ['vite.config.ts', "resolve: { alias: { '@': path.resolve(__dirname, './lib') } }"],
+    ['vite.config.ts', "resolve: {\n  alias: {\n    '@': path.resolve(__dirname, 'lib'),\n  },\n}"],
+    ['vite.config.mts', "resolve: { alias: { '@': fileURLToPath(new URL('./lib', import.meta.url)) } }"],
+    ['vite.config.ts', "resolve: { alias: [{ find: '@', replacement: resolve(__dirname, 'lib') }] }"],
+    ['vite.config.ts', "resolve: { alias: [{ find: /^@\\//, replacement: '/lib/' }] }"],
+    ['vite.config.ts', "resolve: { alias: { '@/': '/lib/' } }"],
+    ['vite.config.js', 'resolve: { alias: { "@": `${__dirname}/lib` } }'],
+    ['vite.config.js', "resolve: { alias: { '@': __dirname + '/lib' } }"],
+    ['vite.config.ts', "const root = path.resolve(__dirname, 'lib')\nexport default { resolve: { alias: { '@': root } } }"],
+    ['vite.config.ts', "const alias = {\n  // '@': 'no',\n  '@': './lib',\n}\nexport default { resolve: { alias } }"],
+    ['rollup.config.js', "plugins: [alias({ entries: [{ find: '@', replacement: './lib' }] })]"],
+    ['webpack.config.js', "module.exports = { resolve: { alias: { '@': path.join(process.cwd(), 'lib') } } }"],
+    [
+      'build/webpack.base.conf.js',
+      "const path = require('path')\nfunction resolve (dir) {\n  return path.join(__dirname, '..', dir)\n}\nmodule.exports = { resolve: { alias: { '@': resolve('lib') } } }",
+    ],
+    [
+      'build/webpack.base.js',
+      "const resolve = (dir) => path.join(__dirname, '..', dir);\nmodule.exports = { resolve: { alias: { '@': resolve('lib') } } }",
+    ],
+    [
+      'config/webpack.config.js',
+      "const root = path.dirname(__dirname);\nmodule.exports = { resolve: { alias: { '@': path.join(root, 'lib') } } }",
+    ],
+    ['vue.config.js', "chainWebpack: (config) => { config.resolve.alias.set('x', dir('x')).set('@', path.resolve('lib')) }"],
+    ['next.config.js', "webpack(config) { config.resolve.alias['@'] = path.join(__dirname, 'lib'); return config; }"],
+    ['svelte.config.js', "kit: { alias: { '@/*': 'lib/*' } }"],
+    ['.babelrc', '{ "plugins": [["module-resolver", { "alias": { "@": "./lib" } }]] }'],
+    ['jest.config.js', "moduleNameMapper: { '\\\\.css$': 'x', '^@/(.*)$': '<rootDir>/lib/$1' }"],
+  ])('%s: %s', (file, text) => {
+    expect(reach(file, text, '@/k.json', ['lib/k.json', 'src/app.ts'])).toBe('lib/k.json');
+  });
+
+  it('leaves out what is not a fixed path', () => {
+    for (const text of [
+      "alias: { '@': isTest ? './a' : './b' }",
+      "alias: { '@': require.resolve('x') }",
+      "import { root } from './paths';\nexport default { alias: { '@': path.join(root, 'lib') } }",
+      "const at = (dir) => path.join(unknown, dir);\nexport default { alias: { '@': at('lib') } }",
+      'alias: { ...shared }',
+      'alias: getAliases()',
+      "alias: { '@': path.resolve(__dirname, '../../outside') }",
+    ]) {
+      expect(toolAliases('vite.config.ts', text), text).toEqual([]);
+    }
+    expect(configuredFolder('src/vue-utils.ts')).toBeNull();
+    expect(configuredFolder('src/webpack/app.ts')).toBeNull();
+  });
+
+  it('reads an exact key, webpack folders, and Nuxt without a word', () => {
+    const files = ['lib/k.json'];
+    expect(reach('webpack.config.js', "alias: { 'cfg$': './lib/k.json' }", 'cfg', files)).toBe('lib/k.json');
+    expect(reach('webpack.config.js', "alias: { 'cfg$': './lib' }", 'cfg/k.json', files)).toBeNull();
+    const modules = "modules: [path.resolve(__dirname, 'lib'), 'node_modules']";
+    expect(reach('webpack.config.js', modules, 'k.json', files)).toBe('lib/k.json');
+    expect(reach('nuxt.config.ts', 'export default {}', '~/k.json', ['app/k.json'])).toBe('app/k.json');
+  });
+
+  it('needs the compiler and the bundler both to reach it', () => {
+    const map = (folder: string) => ({ baseUrl: path.resolve('/'), patterns: aliasPatterns('@', [folder]) });
+    const at = (typescript: string, tools: string) =>
+      reachedPath('a.ts', '@/k.json', {
+        files: new Set(['new/k.json']),
+        aliases: new Map([['.', { typescript: map(typescript), tools: map(tools) }]]),
+      });
+    expect(at('new', 'new')).toBe('new/k.json');
+    expect(at('new', 'old')).toBeNull();
+    expect(at('old', 'new')).toBeNull();
+  });
+
+  it('looks in webpack folders after every alias, not instead of one', () => {
+    const map = (patterns: ReturnType<typeof aliasPatterns>) => ({ baseUrl: path.resolve('/'), patterns });
+    const aliases = new Map([
+      ['.', { typescript: map(aliasPatterns('@', ['src'])), tools: map(aliasPatterns('', ['src'])) }],
+    ]);
+    const reach = (spec: string, files: string[]) => reachedPath('src/a.ts', spec, { files: new Set(files), aliases });
+    expect(reach('@/data/d.json', ['src/fixtures/d.json'])).toBeNull();
+    expect(reach('@/data/d.json', ['src/data/d.json'])).toBe('src/data/d.json');
+    expect(reach('data/d.json', ['src/data/d.json'])).toBe('src/data/d.json');
+  });
+
+  it('does not let a default stand in for an alias that is set', () => {
+    const aliases = new Map([['.', { tools: { baseUrl: path.resolve('/'), patterns: aliasPatterns('@', ['data']) } }]]);
+    expect(reachedPath('a.ts', '@/k.json', { files: new Set(['src/k.json']), aliases })).toBeNull();
+  });
+
+  it('reads what a stylesheet and a template refer to', () => {
+    const css = `@import './a.css'; @use "b"; @import url("e.css");
+x { background: url(img/c.png) url('./d.svg#i') url(data:abc) url(https://x/y.png) url(/z.png) }`;
+    expect([...importsIn(css, 'x.scss')]).toEqual(['./a.css', 'b', 'e.css', 'img/c.png', './d.svg#i']);
+    // `:src` holds a variable, not a path.
+    expect([...importsIn('<img src="./a.png"><img :src="b">', 'x.vue')]).toEqual(['./a.png']);
+    const tree = { files: new Set(['s/_b.scss', 's/img/c.png', 's/d.svg', 'src/e.png']), aliases: new Map() };
+    expect(reachedPath('s/x.scss', 'b', tree)).toBe('s/_b.scss');
+    expect(reachedPath('s/x.scss', 'img/c.png', tree)).toBe('s/img/c.png');
+    expect(reachedPath('s/x.scss', './d.svg#i', tree)).toBe('s/d.svg');
+    expect(reachedPath('s/x.scss', '~@/e.png', tree)).toBe('src/e.png');
   });
 });
 

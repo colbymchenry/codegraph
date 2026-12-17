@@ -16,7 +16,7 @@ import { CodeGraphPackageVersion } from '../mcp/version';
 import { archiveCommit, filesOfTree } from '../sync/git-refs';
 import type { Node } from '../types';
 import { buildSnapshot, importKey, isSymbolKind, type GraphSnapshot, type SnapshotNodeInput } from './graph-diff';
-import { aliasesOfTree, importsIn, reachedPath } from './local-imports';
+import { aliasesOfTree, importsIn, isStylesheet, reachedPath } from './local-imports';
 import { textOutsideMembers } from './member-text';
 
 const DONE_MARKER = '.codegraph-ref-done';
@@ -139,10 +139,11 @@ export async function snapshotOfCommit(
     const files = filesOfTree(repoRoot, sha);
     const tree = { files, aliases: aliasesOfTree(dir, files) };
     const localImports = new Map<string, string | null>();
-    for (const n of nodes) {
-      if (n.kind !== 'file') continue;
-      for (const spec of importsIn(linesOf(n.filePath)?.join('\n') ?? '')) {
-        localImports.set(importKey(n.filePath, spec), reachedPath(n.filePath, spec, tree));
+    const importers = new Set(nodes.filter((n) => n.kind === 'file').map((n) => n.filePath));
+    for (const f of files) if (isStylesheet(f)) importers.add(f);
+    for (const file of importers) {
+      for (const spec of importsIn(linesOf(file)?.join('\n') ?? '', file)) {
+        localImports.set(importKey(file, spec), reachedPath(file, spec, tree));
       }
     }
     return buildSnapshot(inputs, edges, { localImports, ...tree });
