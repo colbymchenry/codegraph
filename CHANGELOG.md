@@ -14,6 +14,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### New Features
 
+- New `codegraph diff <refA> <refB>` compares what two git branches, tags or commits change, as code rather than text, and finds places where merging them would break the program even though git merges the files cleanly, such as one branch renaming a function while the other adds a call to it. Neither branch has to be checked out, and it exits 1 when it finds a conflict so it can gate a pull request in CI. `codegraph diff --sweep main` does the same for every local branch at once and ranks them from most to least risky to merge, and `codegraph diff --cherry-pick <commit> --onto <branch>` checks that a commit's dependencies exist on the branch you are moving it to, naming the earlier commits to pick first when they don't. `codegraph diff --rebase <branch> --onto <base>` replays a branch's commits one by one against the new base and tells you the first commit that would break, even when git itself applies every commit without a conflict.
 - Svelte components are now read by the native engine, with the same results as before.
 - Vue single-file components are now read by the native engine, with the same results as before.
 - Astro components are now read by the native engine, with the same results as before.
