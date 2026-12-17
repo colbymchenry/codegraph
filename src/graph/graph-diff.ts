@@ -60,6 +60,15 @@ export interface GraphSnapshot {
    * `applyDiff` doesn't keep it up.
    */
   notByImport: ReadonlySet<string>;
+  /**
+   * Relative imports by `importKey`, and whether each reaches a file of the tree,
+   * code or not. Like `notByImport`, not kept up by `applyDiff`.
+   */
+  localImports: ReadonlyMap<string, boolean>;
+}
+
+export function importKey(file: string, spec: string): string {
+  return `${file}\0${spec}`;
 }
 
 /** Kinds that describe structure rather than a symbol someone edits. */
@@ -113,6 +122,7 @@ function shapeOf(n: SnapshotNodeInput): Record<string, string> {
 export function buildSnapshot(
   nodes: readonly SnapshotNodeInput[],
   edges: readonly SnapshotEdgeInput[],
+  localImports: ReadonlyMap<string, boolean> = new Map(),
 ): GraphSnapshot {
   const idToKey = new Map<string, string>();
   // Files are not symbols anyone edits, but a call written at the top level of
@@ -153,7 +163,7 @@ export function buildSnapshot(
     edgeCounts.set(key, (edgeCounts.get(key) ?? 0) + 1);
     if (e.metadata?.resolvedBy !== 'import') notByImport.add(key);
   }
-  return { nodes: out, edges: edgeCounts, notByImport };
+  return { nodes: out, edges: edgeCounts, notByImport, localImports };
 }
 
 export interface ChangedSymbol {
@@ -233,7 +243,7 @@ export function applyDiff(snap: GraphSnapshot, diff: GraphDiff): GraphSnapshot {
     if (count > 0) edges.set(e, count);
     else edges.delete(e);
   }
-  return { nodes, edges, notByImport: snap.notByImport };
+  return { nodes, edges, notByImport: snap.notByImport, localImports: snap.localImports };
 }
 
 function changedFields(a: Record<string, string>, b: Record<string, string>): string[] {

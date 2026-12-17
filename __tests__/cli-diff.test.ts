@@ -210,6 +210,44 @@ describe('codegraph diff', () => {
         expect(report('move-file', 'edit-import')).toEqual(['delete-vs-edit page.ts (file)']);
       });
 
+      it('reports an import of a file that is not code when it breaks where the file went', () => {
+        const old = "import { under } from './nodes';";
+        const json = "\nimport data from './data.json';\nexport const k: number = data.k;\n";
+        write('theme.css', 'a {}\n');
+        commitAll('a stylesheet');
+        movePage();
+        branch('json', { 'data.json': '{"k":1}\n', 'page.ts': page(old, json) });
+        branch('css-only', { 'page.ts': page(old, "\nimport './theme.css';\n") });
+        // Reaches a file from either folder.
+        branch('fine', {
+          'lib/data.json': '{"k":1}\n',
+          'data.json': '{"k":1}\n',
+          'page.ts': page(old, json + "import * as fs from 'fs';\nexport const f = fs;\n"),
+        });
+
+        expect(report('move-file', 'json')).toEqual(['delete-vs-edit page.ts (file)']);
+        expect(report('json', 'move-file')).toEqual(['delete-vs-edit page.ts (file)']);
+        expect(report('move-file', 'css-only')).toEqual(['delete-vs-edit page.ts (file)']);
+        expect(report('move-file', 'fine')).toEqual([]);
+        expect(JSON.parse(run('--cherry-pick', 'json', '--onto', 'move-file', '--json').stdout).verdict).toBe('conflicts');
+        expect(JSON.parse(run('--rebase', 'json', '--onto', 'move-file', '--json').stdout).status).toBe('breaks-at-commit');
+      });
+
+      it('reports a call of a removed method that another class of that name still has', () => {
+        const store = (body: string) => `export class Store {\n${body}  size() { return 0; }\n}\n`;
+        const one = "  one(id: string) { return id; }\n";
+        write('store.ts', store(one));
+        write('other.ts', `export class Store {\n${one}}\n`);
+        commitAll('two stores');
+        branch('remove', { 'store.ts': store('') });
+        branch('move', { 'kept.ts': store(one), 'store.ts': "export { Store } from './kept';\n" });
+        branch('call', { 'use.ts': "import { Store } from './store';\nexport function use(s: Store) { return s.one('x'); }\n" });
+
+        expect(report('remove', 'call')).toEqual(['broken-caller Store::one (method, store.ts)']);
+        expect(report('move', 'call')).toEqual([]);
+        expect(JSON.parse(run('--cherry-pick', 'call', '--onto', 'remove', '--json').stdout).verdict).toBe('missing-dependencies');
+      });
+
       it('accepts a caller of a function that moved behind a re-export, and no other', () => {
         branch('caller', caller);
         branch('re-export', { 'under.ts': under(), 'nodes.ts': `export { under } from './under';\n\n${rest}` });

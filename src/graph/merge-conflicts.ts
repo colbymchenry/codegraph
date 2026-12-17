@@ -15,7 +15,7 @@ import {
   type GraphDiff,
   type GraphSnapshot,
 } from './graph-diff';
-import { dependencyCheck, keyAfterRename, nameOf, symbolsByName, type MergedTree } from './merged-tree';
+import { dependencyCheck, importsStillReach, keyAfterRename, nameOf, symbolsByName, type MergedTree } from './merged-tree';
 
 export type ConflictKind =
   | 'both-changed' // same symbol edited differently on both sides
@@ -55,15 +55,20 @@ export function analyzeMerge(
   const second = (writer: GraphSnapshot, breaker: 'a' | 'b'): SecondLook | null => {
     if (!merged) return null;
     const renames = merged.renames[breaker];
-    return { merged: merged.snapshot, renames, holds: dependencyCheck(writer, merged.snapshot, renames) };
+    return {
+      merged: merged.snapshot,
+      renames,
+      holds: dependencyCheck(writer, merged.snapshot, renames),
+      importsReach: (file) => importsStillReach(file, writer, merged.snapshot, renames),
+    };
   };
   const [lookA, lookB] = [second(b, 'a'), second(a, 'b')];
   const conflicts: SemanticConflict[] = [
     ...bothChanged(da, db),
     ...brokenCallers(da, db, 'a', lookA),
     ...brokenCallers(db, da, 'b', lookB),
-    ...deleteVsEdit(base, a, da, db, 'a', lookA),
-    ...deleteVsEdit(base, b, db, da, 'b', lookB),
+    ...deleteVsEdit(base, a, b, da, db, 'a', lookA),
+    ...deleteVsEdit(base, b, a, db, da, 'b', lookB),
   ];
   conflicts.sort((x, y) => x.key.localeCompare(y.key) || x.kind.localeCompare(y.kind));
   return { a: da, b: db, conflicts };
@@ -75,6 +80,8 @@ interface SecondLook {
   renames: ReadonlyMap<string, string>;
   /** Whether an edge the other side added is still there in the merged tree. */
   holds: (edge: string) => boolean;
+  /** Whether the relative imports the other side has in a file work where it went. */
+  importsReach: (file: string) => boolean;
 }
 
 /** Whether indexing the merged tree could clear one of the conflicts found without it. */
@@ -165,6 +172,7 @@ function brokenCallers(
 function deleteVsEdit(
   base: GraphSnapshot,
   deleterAfter: GraphSnapshot,
+  editorAfter: GraphSnapshot,
   deleter: GraphDiff,
   editor: GraphDiff,
   side: 'a' | 'b',
@@ -182,13 +190,21 @@ function deleteVsEdit(
   const editedFiles = new Set<string>();
   for (const n of editor.added) editedFiles.add(n.filePath);
   for (const c of editor.changed) editedFiles.add(c.after.filePath);
+  // An import on its own edits no symbol, and is what a move breaks.
+  for (const [key, reached] of editorAfter.localImports) {
+    if (reached && !base.localImports.has(key)) editedFiles.add(key.split('\0')[0]!);
+  }
 
   // git carried the edit to where the file went, and it still works from there.
   const landed = (file: string): boolean => {
     if (!look) return false;
     const edited = [...editor.added, ...editor.changed.map((c) => c.after)].filter((n) => n.filePath === file);
     const uses = editor.edgesAdded.filter((e) => parseEdgeKey(e).source.split('\0')[0] === file);
-    return edited.every((n) => look.merged.nodes.has(keyAfterRename(n.key, look.renames))) && uses.every(look.holds);
+    return (
+      edited.every((n) => look.merged.nodes.has(keyAfterRename(n.key, look.renames))) &&
+      uses.every(look.holds) &&
+      look.importsReach(file)
+    );
   };
 
   const out: SemanticConflict[] = [];

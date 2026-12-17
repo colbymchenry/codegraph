@@ -3,6 +3,7 @@ import { applyDiff, buildSnapshot, diffGraphs, type SnapshotNodeInput } from '..
 import { replayCommits } from '../src/graph/rebase';
 import { analyzeMerge } from '../src/graph/merge-conflicts';
 import { analyzeCherryPick } from '../src/graph/cherry-pick';
+import { reachesFile, relativeImports } from '../src/graph/local-imports';
 import { keyAfterRename } from '../src/graph/merged-tree';
 import { acceptsSameCalls } from '../src/graph/signature-compat';
 import { textOutsideMembers } from '../src/graph/member-text';
@@ -113,6 +114,31 @@ describe('acceptsSameCalls', () => {
     ['no parameter list', 'x', 'y'],
     ['an unbalanced one', '(a: string', '(a: string, b?: number'],
   ])('is not fooled by %s', (_why, before, after) => expect(acceptsSameCalls(before, after)).toBe(false));
+});
+
+describe('relative imports', () => {
+  it('reads each way to write one, and no package', () => {
+    const text = `import a from './a.json';\nimport {\n  b,\n} from "../b";\nimport './c.css';\nexport * from './d';
+const e = require('./e.json');\nconst f = await import('./f');\nnew URL('./g.png', import.meta.url);
+import fs from 'fs';\nimport x from '@/x.json';\nconst path = './not-an-import.json';`;
+    expect([...relativeImports(text)]).toEqual(['./a.json', '../b', './c.css', './d', './e.json', './f', './g.png']);
+  });
+
+  it.each([
+    ['./data.json', true],
+    ['./data.json?raw', true],
+    ['./view', true],
+    ['./view.js', true],
+    ['./sub', true],
+    ['..', true],
+    ['../top.css', true],
+    ['./top.css', false],
+    ['./dat', false],
+    ['./gone/data.json', false],
+  ])('%s from src/app.ts', (spec, found) => {
+    const tree: Record<string, string[]> = { '.': ['src', 'top.css'], src: ['app.ts', 'data.json', 'view.tsx', 'sub'] };
+    expect(reachesFile('src/app.ts', spec, (dir) => tree[dir] ?? [])).toBe(found);
+  });
 });
 
 describe('textOutsideMembers', () => {
@@ -323,6 +349,27 @@ describe('analyzeMerge', () => {
       expect(conflicts('app/a.go', 'app/b.go', 'exact-match', 'exact-match')).toBe(0);
       expect(conflicts('app/a.go', 'lib/b.go', 'exact-match', 'exact-match')).toBe(1);
       expect(conflicts('app/a.go', 'lib/b.go', 'exact-match', 'exact-match', true)).toBe(0);
+    });
+
+    it('tells a method that moved from one of another class with the same name', () => {
+      const member = (f: string) => fn(f, 'one', 3, { kind: 'method', qualifiedName: 'Store::one' });
+      const type = (f: string) => fn(f, 'Store', 1, { kind: 'class', qualifiedName: 'Store' });
+      /** Side a takes `one` out of app/a, leaving `left` there and `there` in app/b; `before` was in app/b already. */
+      const conflicts = (before: SnapshotNodeInput[], left: SnapshotNodeInput[], there: SnapshotNodeInput[]) => {
+        const was = [type('app/a'), ...before];
+        const base = buildSnapshot([...was, member('app/a')], []);
+        const a = buildSnapshot([...left, ...there], []);
+        const [one, g] = [member('app/a'), fn('app/g', 'g', 1)];
+        const b = buildSnapshot([...was, one, g], [by(g, one, 'instance-method')]);
+        const target = there.find((n) => n.name === 'one')!;
+        const snapshot = buildSnapshot([...left, ...there, g], [by(g, target, 'instance-method')]);
+        return analyzeMerge(base, a, b, { snapshot, renames: { a: new Map(), b: new Map() } }).conflicts.length;
+      };
+      const other = [type('app/b'), member('app/b')];
+      expect(conflicts(other, [type('app/a')], other)).toBe(1); // it was always there
+      expect(conflicts([], [type('app/a')], other)).toBe(1); // new, but another class
+      expect(conflicts([], [], other)).toBe(0); // the class moved, and the method with it
+      expect(conflicts([], [type('app/a')], [member('app/b')])).toBe(0); // a Go method, its type left behind
     });
 
     it('follows a renamed file, in the name of a component too', () => {
