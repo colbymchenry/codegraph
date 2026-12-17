@@ -127,6 +127,11 @@ export function commitOfTree(cwd: string, tree: string, parent: string): string 
   }
 }
 
+/** Every file of a commit, or of a bare tree. */
+export function filesOfTree(cwd: string, sha: string): Set<string> {
+  return new Set(git(cwd, ['ls-tree', '-r', '-z', '--name-only', sha]).toString('utf8').split('\0').filter(Boolean));
+}
+
 /** Files renamed between two commits, old path to new, as a merge would detect them. */
 export function renamedFiles(cwd: string, from: string, to: string): Map<string, string> {
   const renames = new Map<string, string>();

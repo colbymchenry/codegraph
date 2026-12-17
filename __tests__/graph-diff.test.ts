@@ -3,7 +3,7 @@ import { applyDiff, buildSnapshot, diffGraphs, type SnapshotNodeInput } from '..
 import { replayCommits } from '../src/graph/rebase';
 import { analyzeMerge } from '../src/graph/merge-conflicts';
 import { analyzeCherryPick } from '../src/graph/cherry-pick';
-import { reachesFile, relativeImports } from '../src/graph/local-imports';
+import { reachedPath, relativeImports } from '../src/graph/local-imports';
 import { keyAfterRename } from '../src/graph/merged-tree';
 import { acceptsSameCalls } from '../src/graph/signature-compat';
 import { textOutsideMembers } from '../src/graph/member-text';
@@ -125,19 +125,21 @@ import fs from 'fs';\nimport x from '@/x.json';\nconst path = './not-an-import.j
   });
 
   it.each([
-    ['./data.json', true],
-    ['./data.json?raw', true],
-    ['./view', true],
-    ['./view.js', true],
-    ['./sub', true],
-    ['..', true],
-    ['../top.css', true],
-    ['./top.css', false],
-    ['./dat', false],
-    ['./gone/data.json', false],
+    ['./data.json', 'src/data.json'],
+    ['./data.json?raw', 'src/data.json'],
+    ['./view', 'src/view.tsx'],
+    ['./view.js', 'src/view.tsx'],
+    ['./sub', 'src/sub'],
+    ['./sub/', 'src/sub'],
+    ['../', '.'],
+    ['../top.css', 'top.css'],
+    ['./top.css', null],
+    ['./dat', null],
+    ['./gone/data.json', null],
+    ['../../outside.json', null],
   ])('%s from src/app.ts', (spec, found) => {
-    const tree: Record<string, string[]> = { '.': ['src', 'top.css'], src: ['app.ts', 'data.json', 'view.tsx', 'sub'] };
-    expect(reachesFile('src/app.ts', spec, (dir) => tree[dir] ?? [])).toBe(found);
+    const tree = new Set(['top.css', 'src/app.ts', 'src/data.json', 'src/view.tsx', 'src/sub/index.ts']);
+    expect(reachedPath('src/app.ts', spec, tree)).toBe(found);
   });
 });
 

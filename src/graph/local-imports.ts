@@ -17,18 +17,40 @@ export function relativeImports(text: string): Set<string> {
 }
 
 /**
- * Whether `spec`, written in `fromFile`, names something in the tree. It may
- * leave out the extension, name a folder, carry a bundler's `?raw`, or say
- * `.js` for the `.ts` it is compiled from. `entries` lists a folder of the
- * tree, or gives nothing when there is none.
+ * The path in the tree that `spec`, written in `fromFile`, names, or null. It
+ * may leave out the extension, name a folder, carry a bundler's `?raw`, or say
+ * `.js` for the `.ts` it is compiled from. `files` is every file of the tree.
  */
-export function reachesFile(fromFile: string, spec: string, entries: (dir: string) => readonly string[]): boolean {
-  const target = path.posix.join(path.posix.dirname(fromFile), spec.replace(/\?.*$/, ''));
-  // `..` from the top, or a folder spelled with its slash.
-  if (target === '.' || target.endsWith('/')) return entries(target).length > 0;
+export function reachedPath(fromFile: string, spec: string, files: ReadonlySet<string>): string | null {
+  const folders = foldersOf(files);
+  const target = path.posix.join(path.posix.dirname(fromFile), spec.replace(/\?.*$/, '')).replace(/(.)\/$/, '$1');
+  if (folders.has(target)) return target;
+  const folder = path.posix.dirname(target);
   const name = path.posix.basename(target);
   const source = name.replace(/\.([cm]?)jsx?$/, '.$1ts');
-  return entries(path.posix.dirname(target)).some(
-    (e) => e === name || e.startsWith(`${name}.`) || (source !== name && (e === source || e === `${source}x`)),
-  );
+  const entries = folders.get(folder) ?? new Set<string>();
+  const found = entries.has(name)
+    ? name
+    : [...entries].find((e) => e.startsWith(`${name}.`) || (source !== name && (e === source || e === `${source}x`)));
+  return found === undefined ? null : path.posix.join(folder, found);
+}
+
+const foldersByTree = new WeakMap<ReadonlySet<string>, Map<string, Set<string>>>();
+
+/** What each folder of the tree holds, the top one being `.`. */
+function foldersOf(files: ReadonlySet<string>): Map<string, Set<string>> {
+  let folders = foldersByTree.get(files);
+  if (folders) return folders;
+  folders = new Map();
+  for (const file of files) {
+    for (let at = file; at !== '.'; at = path.posix.dirname(at)) {
+      const folder = path.posix.dirname(at);
+      const held = folders.get(folder);
+      if (held?.has(path.posix.basename(at))) break;
+      if (held) held.add(path.posix.basename(at));
+      else folders.set(folder, new Set([path.posix.basename(at)]));
+    }
+  }
+  foldersByTree.set(files, folders);
+  return folders;
 }

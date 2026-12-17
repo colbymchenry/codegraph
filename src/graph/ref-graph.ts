@@ -13,10 +13,10 @@ import * as path from 'path';
 import { EXTRACTION_VERSION } from '../extraction/extraction-version';
 import { CodeGraph } from '../index';
 import { CodeGraphPackageVersion } from '../mcp/version';
-import { archiveCommit } from '../sync/git-refs';
+import { archiveCommit, filesOfTree } from '../sync/git-refs';
 import type { Node } from '../types';
 import { buildSnapshot, importKey, isSymbolKind, type GraphSnapshot, type SnapshotNodeInput } from './graph-diff';
-import { reachesFile, relativeImports } from './local-imports';
+import { reachedPath, relativeImports } from './local-imports';
 import { textOutsideMembers } from './member-text';
 
 const DONE_MARKER = '.codegraph-ref-done';
@@ -136,27 +136,15 @@ export async function snapshotOfCommit(
         bodyHash,
       };
     });
-    const folders = new Map<string, string[]>();
-    const entries = (folder: string): string[] => {
-      let names = folders.get(folder);
-      if (!names) {
-        try {
-          names = fs.readdirSync(path.join(dir, folder));
-        } catch {
-          names = [];
-        }
-        folders.set(folder, names);
-      }
-      return names;
-    };
-    const localImports = new Map<string, boolean>();
+    const files = filesOfTree(repoRoot, sha);
+    const localImports = new Map<string, string | null>();
     for (const n of nodes) {
       if (n.kind !== 'file') continue;
       for (const spec of relativeImports(linesOf(n.filePath)?.join('\n') ?? '')) {
-        localImports.set(importKey(n.filePath, spec), reachesFile(n.filePath, spec, entries));
+        localImports.set(importKey(n.filePath, spec), reachedPath(n.filePath, spec, files));
       }
     }
-    return buildSnapshot(inputs, edges, localImports);
+    return buildSnapshot(inputs, edges, { localImports, files });
   } finally {
     cg.destroy();
   }

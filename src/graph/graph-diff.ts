@@ -61,10 +61,12 @@ export interface GraphSnapshot {
    */
   notByImport: ReadonlySet<string>;
   /**
-   * Relative imports by `importKey`, and whether each reaches a file of the tree,
-   * code or not. Like `notByImport`, not kept up by `applyDiff`.
+   * Relative imports by `importKey`, and the path each reaches in the tree, code
+   * or not, or null. Like `notByImport`, not kept up by `applyDiff`.
    */
-  localImports: ReadonlyMap<string, boolean>;
+  localImports: ReadonlyMap<string, string | null>;
+  /** Every file of the tree, code or not. */
+  files: ReadonlySet<string>;
 }
 
 export function importKey(file: string, spec: string): string {
@@ -122,7 +124,7 @@ function shapeOf(n: SnapshotNodeInput): Record<string, string> {
 export function buildSnapshot(
   nodes: readonly SnapshotNodeInput[],
   edges: readonly SnapshotEdgeInput[],
-  localImports: ReadonlyMap<string, boolean> = new Map(),
+  tree: { localImports?: ReadonlyMap<string, string | null>; files?: ReadonlySet<string> } = {},
 ): GraphSnapshot {
   const idToKey = new Map<string, string>();
   // Files are not symbols anyone edits, but a call written at the top level of
@@ -163,7 +165,7 @@ export function buildSnapshot(
     edgeCounts.set(key, (edgeCounts.get(key) ?? 0) + 1);
     if (e.metadata?.resolvedBy !== 'import') notByImport.add(key);
   }
-  return { nodes: out, edges: edgeCounts, notByImport, localImports };
+  return { nodes: out, edges: edgeCounts, notByImport, localImports: tree.localImports ?? new Map(), files: tree.files ?? new Set() };
 }
 
 export interface ChangedSymbol {
@@ -186,6 +188,9 @@ export interface GraphDiff {
   edgesRemoved: string[];
   /** How many more (or, below zero, fewer) times each of those edges occurs. */
   edgeDelta: Map<string, number>;
+  /** Files of any kind, code or not, that are new or gone. */
+  filesAdded: string[];
+  filesRemoved: string[];
 }
 
 export function diffGraphs(before: GraphSnapshot, after: GraphSnapshot): GraphDiff {
@@ -223,6 +228,8 @@ export function diffGraphs(before: GraphSnapshot, after: GraphSnapshot): GraphDi
     edgesAdded,
     edgesRemoved,
     edgeDelta,
+    filesAdded: [...after.files].filter((f) => !before.files.has(f)),
+    filesRemoved: [...before.files].filter((f) => !after.files.has(f)),
   };
 }
 
@@ -243,7 +250,10 @@ export function applyDiff(snap: GraphSnapshot, diff: GraphDiff): GraphSnapshot {
     if (count > 0) edges.set(e, count);
     else edges.delete(e);
   }
-  return { nodes, edges, notByImport: snap.notByImport, localImports: snap.localImports };
+  const files = new Set(snap.files);
+  for (const f of diff.filesRemoved) files.delete(f);
+  for (const f of diff.filesAdded) files.add(f);
+  return { nodes, edges, notByImport: snap.notByImport, localImports: snap.localImports, files };
 }
 
 function changedFields(a: Record<string, string>, b: Record<string, string>): string[] {

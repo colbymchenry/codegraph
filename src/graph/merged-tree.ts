@@ -116,7 +116,7 @@ export function importsStillReach(
   for (const [key, reached] of writer.localImports) {
     const [from = '', spec = ''] = key.split('\0');
     // One the merged file doesn't have was rewritten by the side that moved it.
-    if (from === file && reached && merged.localImports.get(importKey(to, spec)) === false) return false;
+    if (from === file && reached !== null && merged.localImports.get(importKey(to, spec)) === null) return false;
   }
   return true;
 }

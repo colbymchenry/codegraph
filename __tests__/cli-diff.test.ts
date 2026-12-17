@@ -233,6 +233,70 @@ describe('codegraph diff', () => {
         expect(JSON.parse(run('--rebase', 'json', '--onto', 'move-file', '--json').stdout).status).toBe('breaks-at-commit');
       });
 
+      it('reports an import of a file the other side moved or deleted, unless both went together', () => {
+        const old = "import { under } from './nodes';";
+        const json = "\nimport data from './data.json';\nexport const k: number = data.k;\n";
+        write('data.json', '{"k":1}\n');
+        write('setup.ts', 'console.log(1);\n');
+        commitAll('data');
+        branch('import-json', { 'page.ts': page(old, json) });
+        branch('import-setup', { 'app.ts': "import './setup';\nimport { compute } from './lib';\nexport function main() { return compute(1); }\n" });
+        const move = (name: string, ...files: string[]) => {
+          git('checkout', '-q', '-b', name, 'main');
+          fs.mkdirSync(path.join(dir, 'lib'));
+          for (const f of files) git('mv', f, `lib/${f}`);
+          if (files.includes('page.ts')) write('lib/page.ts', page("import { under } from '../nodes';"));
+          commitAll(name);
+          git('checkout', '-q', 'main');
+        };
+        move('move-json', 'data.json');
+        move('move-setup', 'setup.ts');
+        move('move-both', 'data.json', 'page.ts');
+        git('checkout', '-q', '-b', 'delete-json', 'main');
+        git('rm', '-q', 'data.json');
+        commitAll('delete json');
+        git('checkout', '-q', 'main');
+
+        expect(report('move-json', 'import-json')).toEqual(['broken-caller data.json (file)']);
+        expect(report('import-json', 'delete-json')).toEqual(['broken-caller data.json (file)']);
+        expect(report('move-setup', 'import-setup')).toEqual(['broken-caller setup.ts (file)']);
+        expect(report('move-both', 'import-json')).toEqual([]);
+        expect(report('move-setup', 'import-json')).toEqual([]);
+        expect(JSON.parse(run('--cherry-pick', 'import-json', '--onto', 'move-json', '--json').stdout).verdict).toBe('conflicts');
+        expect(JSON.parse(run('--rebase', 'import-json', '--onto', 'move-json', '--json').stdout).status).toBe('breaks-at-commit');
+      });
+
+      it('rebases a commit that imports a file an earlier one adds', () => {
+        git('checkout', '-q', '-b', 'topic', 'main');
+        write('late.json', '{"k":1}\n');
+        commitAll('add json');
+        write('late.ts', "import data from './late.json';\nexport const k: number = data.k;\n");
+        commitAll('import it');
+        git('checkout', '-q', 'main');
+        write('unrelated.ts', 'export const unrelated = 1;\n');
+        commitAll('main moves on');
+        expect(JSON.parse(run('--rebase', 'topic', '--onto', 'main', '--json').stdout).status).toBe('safe');
+      });
+
+      it('follows a moved test file, which has no symbols of its own', () => {
+        const tests = (from: string, more = '') =>
+          `import { it, expect } from 'vitest';\nimport { compute } from '${from}';\n\nit('one', () => {\n  expect(compute(1)).toBe(2);\n});\n\nit('two', () => {\n  expect(compute(2)).toBe(4);\n});\n${more}`;
+        write('lib.test.ts', tests('./lib'));
+        write('data.json', '{"k":1}\n');
+        commitAll('a test');
+        git('checkout', '-q', '-b', 'move-test', 'main');
+        fs.mkdirSync(path.join(dir, 'tests'));
+        git('mv', 'lib.test.ts', 'tests/lib.test.ts');
+        write('tests/lib.test.ts', tests('../lib'));
+        commitAll('move the test');
+        git('checkout', '-q', 'main');
+        branch('more', { 'lib.test.ts': tests('./lib', "\nit('three', () => {\n  expect(compute(3)).toBe(6);\n});\n") });
+        branch('more-json', { 'lib.test.ts': tests('./lib', "\nimport data from './data.json';\nit('k', () => {\n  expect(compute(data.k)).toBe(2);\n});\n") });
+
+        expect(report('move-test', 'more')).toEqual([]);
+        expect(report('move-test', 'more-json')).toEqual(['delete-vs-edit lib.test.ts (file)']);
+      });
+
       it('reports a call of a removed method that another class of that name still has', () => {
         const store = (body: string) => `export class Store {\n${body}  size() { return 0; }\n}\n`;
         const one = "  one(id: string) { return id; }\n";

@@ -10,16 +10,18 @@ import {
   describeKey,
   diffGraphs,
   fileKey,
+  importKey,
   parseEdgeKey,
   type Dependent,
   type GraphDiff,
   type GraphSnapshot,
 } from './graph-diff';
+import { reachedPath } from './local-imports';
 import { dependencyCheck, importsStillReach, keyAfterRename, nameOf, symbolsByName, type MergedTree } from './merged-tree';
 
 export type ConflictKind =
   | 'both-changed' // same symbol edited differently on both sides
-  | 'broken-caller' // one side removes / re-contracts a symbol the other starts using
+  | 'broken-caller' // one side removes / re-contracts a symbol, or removes a file, the other starts using
   | 'delete-vs-edit'; // one side deletes a file's symbols, the other edits them
 
 export interface SemanticConflict {
@@ -63,10 +65,14 @@ export function analyzeMerge(
     };
   };
   const [lookA, lookB] = [second(b, 'a'), second(a, 'b')];
+  const callersOfA = brokenCallers(da, db, 'a', lookA);
+  const callersOfB = brokenCallers(db, da, 'b', lookB);
   const conflicts: SemanticConflict[] = [
     ...bothChanged(da, db),
-    ...brokenCallers(da, db, 'a', lookA),
-    ...brokenCallers(db, da, 'b', lookB),
+    ...callersOfA,
+    ...callersOfB,
+    ...brokenImports(base, a, b, 'a', lookA, callersOfA),
+    ...brokenImports(base, b, a, 'b', lookB, callersOfB),
     ...deleteVsEdit(base, a, b, da, db, 'a', lookA),
     ...deleteVsEdit(base, b, a, db, da, 'b', lookB),
   ];
@@ -95,8 +101,13 @@ export function mayOnlyHaveMoved(m: MergeAnalysis, a: GraphSnapshot, b: GraphSna
     };
   };
   const moved = { a: elsewhere('a'), b: elsewhere('b') };
+  // The importing file may have moved along with what it imports.
+  const importerGone = (c: SemanticConflict): boolean =>
+    c.key === fileKey(fileOf(c.key)) && c.dependents.some((d) => !(c.side === 'a' ? a : b).files.has(fileOf(d)));
   return m.conflicts.some(
-    (c) => c.kind === 'delete-vs-edit' || (c.kind === 'broken-caller' && c.side !== 'both' && moved[c.side](c.key)),
+    (c) =>
+      c.kind === 'delete-vs-edit' ||
+      (c.kind === 'broken-caller' && c.side !== 'both' && (moved[c.side](c.key) || importerGone(c))),
   );
 }
 
@@ -169,6 +180,45 @@ function brokenCallers(
   return out;
 }
 
+function fileOf(key: string): string {
+  return key.split('\0')[0] ?? '';
+}
+
+/**
+ * Relative imports `writer` adds of a file the other side moved or deleted. For
+ * a JSON or CSS file, or code imported only to run it, no symbol says so.
+ */
+function brokenImports(
+  base: GraphSnapshot,
+  breaker: GraphSnapshot,
+  writer: GraphSnapshot,
+  side: 'a' | 'b',
+  look: SecondLook | null,
+  /** Already found: an import of a symbol of that file is the same break. */
+  callers: readonly SemanticConflict[],
+): SemanticConflict[] {
+  const known = new Set(callers.flatMap((c) => c.dependents.map((d) => `${fileOf(c.key)}\0${fileOf(d)}`)));
+  const importers = new Map<string, Set<string>>();
+  for (const [key, reached] of writer.localImports) {
+    if (reached === null || base.localImports.has(key)) continue;
+    const [file = '', spec = ''] = key.split('\0');
+    const was = reachedPath(file, spec, base.files);
+    if (was === null || reachedPath(file, spec, breaker.files) !== null) continue;
+    if (known.has(`${was}\0${file}`)) continue;
+    if (look && look.merged.localImports.get(importKey(look.renames.get(file) ?? file, spec))) continue;
+    const list = importers.get(was);
+    if (list) list.add(fileKey(file));
+    else importers.set(was, new Set([fileKey(file)]));
+  }
+  return [...importers].map(([file, from]) => ({
+    kind: 'broken-caller' as const,
+    key: fileKey(file),
+    side,
+    message: `${file} is moved or deleted on side ${side}, but the other side adds ${from.size} import(s) of it`,
+    dependents: [...from].sort(),
+  }));
+}
+
 function deleteVsEdit(
   base: GraphSnapshot,
   deleterAfter: GraphSnapshot,
@@ -192,14 +242,16 @@ function deleteVsEdit(
   for (const c of editor.changed) editedFiles.add(c.after.filePath);
   // An import on its own edits no symbol, and is what a move breaks.
   for (const [key, reached] of editorAfter.localImports) {
-    if (reached && !base.localImports.has(key)) editedFiles.add(key.split('\0')[0]!);
+    if (reached !== null && !base.localImports.has(key)) editedFiles.add(fileOf(key));
   }
+  // So does a call in top-level code: a test file often has nothing else.
+  for (const e of editor.edgesAdded) editedFiles.add(fileOf(parseEdgeKey(e).source));
 
   // git carried the edit to where the file went, and it still works from there.
   const landed = (file: string): boolean => {
     if (!look) return false;
     const edited = [...editor.added, ...editor.changed.map((c) => c.after)].filter((n) => n.filePath === file);
-    const uses = editor.edgesAdded.filter((e) => parseEdgeKey(e).source.split('\0')[0] === file);
+    const uses = editor.edgesAdded.filter((e) => fileOf(parseEdgeKey(e).source) === file);
     return (
       edited.every((n) => look.merged.nodes.has(keyAfterRename(n.key, look.renames))) &&
       uses.every(look.holds) &&
@@ -208,9 +260,12 @@ function deleteVsEdit(
   };
 
   const out: SemanticConflict[] = [];
-  for (const [file, removed] of removedPerFile) {
-    if (removed !== baseFiles.get(file) || filesLeft.has(file) || !editedFiles.has(file)) continue;
-    if (landed(file)) continue;
+  for (const file of editedFiles) {
+    const symbols = baseFiles.get(file);
+    const gone = symbols
+      ? removedPerFile.get(file) === symbols && !filesLeft.has(file)
+      : base.files.has(file) && !deleterAfter.files.has(file);
+    if (!gone || landed(file)) continue;
     const to = look?.renames.get(file);
     out.push({
       kind: 'delete-vs-edit',
@@ -218,7 +273,7 @@ function deleteVsEdit(
       side,
       message: to
         ? `${file} moves to ${to} on side ${side}, and what the other side adds to it doesn't all resolve from there`
-        : `${file} loses all its symbols on side ${side}, but the other side edits it`,
+        : `${file} ${symbols ? 'loses all its symbols' : 'is moved or deleted'} on side ${side}, but the other side edits it`,
       dependents: [],
     });
   }
