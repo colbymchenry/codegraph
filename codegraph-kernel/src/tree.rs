@@ -58,7 +58,7 @@ pub enum Policy {
 ///   space or a letter (`iswspace`, `iswalpha`, `iswalnum`, `iswdigit`,
 ///   `towlower`, …) gets the platform's answer natively and the wasm runtime's
 ///   in the reference, and they differ outside ASCII. Scanners that ask the
-///   platform nothing: c, go, java, pascal, python, erlang, nix, objc,
+///   platform nothing: c, go, java, pascal, python, erlang, nix, objc, gdscript,
 ///   solidity (and the grammars without a scanner). Scanners that answer from
 ///   tables taken from the wasm runtime (`cg_wctype.h`): cobol, cfscript,
 ///   cfquery. Everything else (typescript, tsx, javascript, jsx, arkts, cpp,
@@ -108,6 +108,7 @@ pub fn policy_for(language: &str) -> Policy {
         "cobol" => Policy::All,        // wasm's tables; walker at parity on error trees
         "cfscript" => Policy::All,     // wasm's tables; walker at parity on error trees
         "cfquery" => Policy::All,      // wasm's tables; walker at parity on error trees
+        "gdscript" => Policy::All,     // no platform calls; walker at parity on error trees
         _ => Policy::Defer,
     }
 }

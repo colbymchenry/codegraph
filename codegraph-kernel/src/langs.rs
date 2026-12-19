@@ -103,7 +103,7 @@ extern "C" {
 
 /// Languages this kernel binary can extract (reported by contractInfo;
 /// TS-side routing policy decides what actually routes).
-pub const LANGUAGES: [&str; 31] = [
+pub const LANGUAGES: [&str; 32] = [
     "typescript", "tsx", "javascript", "jsx", "java", "python", "go", "c", "cpp", "rust",
     "csharp", "ruby", "php", "swift", "kotlin", "r", "lua", "luau", "scala", "dart",
     "nix",
@@ -117,6 +117,7 @@ pub const LANGUAGES: [&str; 31] = [
     "cobol",
     "cfscript",
     "cfquery",
+    "gdscript",
 ];
 
 pub fn grammar_for(language: &str) -> Option<Language> {

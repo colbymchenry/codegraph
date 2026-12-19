@@ -481,6 +481,16 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // 1.63x, cfwheels 1.83x, farcrycore 1.25x.
   'cfscript',
   'cfquery',
+  // GDScript: the walker (codegraph-kernel/src/gdscript.rs) reproduces
+  // languages/gdscript.ts and the shared walks it runs through, in emission
+  // order, on the grammar the shipped wasm is a straight compile of (the
+  // vendored PrestonKnopp 8ecb27e sources). Parity 0-diff on Lorien,
+  // Pixelorama and godot-demo-projects + full-init dumps byte-identical. A
+  // file with a parse error is read natively too (policy All: the grammar's
+  // scanner asks the platform nothing), at parity in emission order on
+  // damaged and scrambled files (docs/design/kernel-error-trees.md): no
+  // GDScript file defers for a parse error.
+  'gdscript',
   // Documents (docs/design/kernel-documents.md): a template format read
   // whole by the kernel, its embedded scripts through the same walkers.
   // Svelte (2026-12-07) is at parity in emission order with the TypeScript
