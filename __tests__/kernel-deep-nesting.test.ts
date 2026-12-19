@@ -67,6 +67,7 @@ const CANDIDATES: Language[] = [
   'cobol',
   'cfscript',
   'cfquery',
+  'gdscript',
 ];
 
 /**
@@ -91,6 +92,7 @@ const EXT: Record<string, string> = {
   cobol: 'cbl',
   cfscript: 'cfs',
   cfquery: 'sql',
+  gdscript: 'gd',
 };
 
 /** A function `f` whose body is a `depth`-deep parenthesized expression. */
@@ -174,6 +176,8 @@ function deepParens(language: Language, depth: number): string {
     case 'cfquery':
       // A `<cfquery>` body declares nothing: its `f` is the call it reads.
       return `SELECT #f(${open}1${close})# FROM t\n`;
+    case 'gdscript':
+      return `extends Node\nfunc f():\n\treturn ${open}1${close}\n`;
     default:
       throw new Error(`no deep fixture for ${language}`);
   }
