@@ -56,6 +56,7 @@ import { MyBatisExtractor } from '../src/extraction/mybatis-extractor';
 import { LiquidExtractor } from '../src/extraction/liquid-extractor';
 import { DfmExtractor } from '../src/extraction/dfm-extractor';
 import { RazorExtractor } from '../src/extraction/razor-extractor';
+import { GodotResourceExtractor } from '../src/extraction/godot-resource-extractor';
 import { blankRazorComments, blankRazorInScript } from '../src/extraction/razor-script';
 import {
   sfcMarkupElements,
@@ -632,7 +633,7 @@ describe.skipIf(!kernelBuilt)('kernel document parity: Svelte', () => {
   describe('the entry', () => {
     it('takes a kind and a language: the contract lists kinds, and a kind it does not read is an error, not a deferral', () => {
       const info = kernel.contractInfo();
-      expect(info.documents).toEqual(['svelte', 'vue', 'astro', 'cfml', 'mybatis', 'liquid', 'dfm', 'razor', 'objcpp']);
+      expect(info.documents).toEqual(['svelte', 'vue', 'astro', 'cfml', 'mybatis', 'liquid', 'dfm', 'razor', 'objcpp', 'godot_resource']);
       expect(info.refLanguages).toEqual([...REF_LANGUAGE_IDS]);
       // A Delphi form is read now (kind `dfm` in a `pascal` file); the same kind in another language is not.
       expect(() => kernel.extractDocument!('a.dfm', 'object A: TA end', 'dfm', 'svelte', BUDGET_MS)).toThrow(/reads no document of kind dfm in a svelte file/);
@@ -3361,5 +3362,207 @@ describe('kernel document wire (ABI 3)', () => {
     const carried = decodeExtractBuffers(buffers({ extraJson: '{"language":"cpp"}', refs: [] }), 'src/a.mm', 'objc');
     expect(carried.nodes[0]!.language).toBe('cpp');
     expect(carried.nodes[0]!.filePath).toBe('src/a.mm');
+  });
+});
+
+/**
+ * Godot text resources: a `.tscn` scene, a `.tres` resource and
+ * `project.godot` are documents of kind `godot_resource` in a
+ * `godot_resource` file (godot-resource-extractor.ts,
+ * codegraph-kernel/src/doc/godot.rs). No parts: the kernel reads the lines
+ * itself and must give what the GodotResourceExtractor gives, in emission
+ * order. The edges' metadata (a connection's signal and method) is compared
+ * as its own JSON too: the ordered form keeps only the edge's own keys.
+ */
+const GODOT_INLINE: Array<[string, string]> = [
+  ['empty file', ''],
+  ['one newline', '\n'],
+  ['a lone section', '[gd_scene format=3]'],
+  ['a node without a name', '[node type="Node2D"]\n[node parent="."]\n'],
+  ['empty attributes', '[node name="" type="" parent=""]\n[sub_resource id="" type=""]\n[ext_resource path="" id="1"]\n[gd_resource script_class=""]\n'],
+  ['attributes of every shape', '[node name=\'Single\' type=Bare parent="." x=\"open instance=ExtResource( 1 ) 9bad=1 a.b=2 c= 3]\n'],
+  ['section lookalikes', '[center]\n[true, false]\n[1abc]\n[node name="a"] x\n[node  ]\n[ node name="b"]\n[a b=[1] c=2] \n'],
+  ['spaces of every kind', '[node name="N"\ttype="T"]　\n[node name="M" parent="."]﻿\n'],
+  ['U+2028 inside a header', '[node name="a b"]\n[node name="c" parent="."] \n'],
+  ['scene paths', '[node name="Root"]\n[node name="A" parent="."]\n[node name="B" parent="A"]\n[node name="C" parent="./A/B"]\n[node name="D" parent="Root/A"]\n[node name="E" parent="Nope"]\n[node name="Root2"]\n'],
+  ['children before any root', '[node name="A" parent="."]\n[node name="B" parent="A"]\n[node name="Root"]\n[node name="C" parent="A"]\n'],
+  ['instances and scripts', '[ext_resource path="res://a.gd" id="1"]\n[ext_resource path="res://b.tscn" id="2_b"]\n[node name="R" instance=ExtResource("2_b")]\nscript = ExtResource( 1 )\n  script=ExtResource("missing")\nscripts = ExtResource("1")\n[node name="S" parent="." instance=ExtResource("nope")]\n'],
+  ['a later script line wins the return type', '[ext_resource path="res://a.gd" id="1"]\n[ext_resource path="res://b.gd" id="2"]\n[node name="R"]\nscript = ExtResource("1")\nscript = ExtResource("2")\nscript = ExtResource("1")\n'],
+  ['an ext_resource without a path keeps the owner', '[ext_resource path="res://a.gd" id="1"]\n[node name="R"]\n[ext_resource type="Script" id="2"]\nscript = ExtResource("1")\n'],
+  ['connections', '[ext_resource path="res://a.gd" id="1"]\n[node name="R"]\nscript = ExtResource("1")\n[node name="C" parent="."]\n[connection signal="s" from="C" to="." method="m"]\n[connection signal="s" from="C" to="." method="m"]\n[connection from="X" to="C" method="n"]\n[connection signal="t" from="." to="." ]\n[connection signal="" from="." to="." method="o"]\n'],
+  ['a connection with no scene node', '[connection signal="s" from="." method="m"]\n'],
+  ['multi-line strings', '[resource]\ntext = "a [node name=\\"X\\"]\n[node name=\\"Y\\"]\nb"\n[node name="Z"]\nescaped = "\\\\"\n[node name="W"]\n; "comment quote\n[node name="V"]\n'],
+  ['project.godot comments and autoloads', '; "a quote in a comment\nconfig_version=5\n[autoload]\nA="*res://a.gd"\n[input]\nx={\n"events": []\n}\n'],
+  ['inline paths', 'a = "res://x.png"\nb = \'res://y.png\'\nc = "res://mixed.png\'\nd = "res://" e = "res://after.png"\nf = "res://a"res://b"\ng = "res://multi\nline.png"\nh = "res://unclosed\n'],
+  ['inline paths repeated and outside the BMP', '😀 a = "res://😀/é.png" b = "res://😀/é.png" 𝒳 c = "res://second.png"\n"res://line2.png"\n'],
+  ['lone CR line ends', '[node name="R"]\r[node name="C" parent="."]\rpath = "res://cr.png"\r'],
+  ['a last line outside the BMP', '[node name="R"]\n😀𝒳'],
+];
+
+const GODOT_FIXTURES = ['torture.tscn', 'torture.tres', 'torture-project.godot'];
+
+describe.skipIf(!kernelBuilt)('kernel document parity: Godot resources', () => {
+  let kernel: KernelModule;
+
+  beforeEach(() => {
+    savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+    delete process.env.CODEGRAPH_KERNEL;
+    delete process.env.CODEGRAPH_KERNEL_LANGS;
+    resetKernelForTests();
+    kernel = getKernel()!;
+  });
+
+  afterEach(() => {
+    for (const k of ENV_KEYS) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+    resetKernelForTests();
+  });
+
+  const metadata = (r: ExtractionResult): string[] => r.edges.map((e) => JSON.stringify(e.metadata ?? null));
+
+  /** The kernel reads `source` (no deferral) and its result is the reference's, alone and through extractFromSource. */
+  function assertParity(filePath: string, source: string): ExtractionResult {
+    expect(() => kernel.extractDocument!(filePath, source, 'godot_resource', 'godot_resource', BUDGET_MS), `${filePath}: kernel read`).not.toThrow();
+    const viaKernel = tryKernelExtract(filePath, source, 'godot_resource');
+    expect(viaKernel, `kernel extraction failed for ${filePath}`).not.toBeNull();
+    const reference = new GodotResourceExtractor(filePath, source).extract();
+    expectSame(filePath, viaKernel!, reference);
+    expect(metadata(viaKernel!), `${filePath}: edge metadata`).toEqual(metadata(reference));
+
+    const routed = extractFromSource(filePath, source, 'godot_resource');
+    process.env.CODEGRAPH_KERNEL = '0';
+    const unrouted = extractFromSource(filePath, source, 'godot_resource');
+    delete process.env.CODEGRAPH_KERNEL;
+    expectSame(`${filePath} (extractFromSource)`, routed, unrouted);
+    expect(metadata(routed), `${filePath} (extractFromSource): edge metadata`).toEqual(metadata(unrouted));
+    return viaKernel!;
+  }
+
+  function deferral(filePath: string, source: string): string {
+    try {
+      kernel.extractDocument!(filePath, source, 'godot_resource', 'godot_resource', BUDGET_MS);
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
+    return '(read)';
+  }
+
+  describe('fixtures', () => {
+    for (const name of GODOT_FIXTURES) {
+      it(`${name}: every shape, as written, CRLF and BOM`, () => {
+        const text = lf(fixture(name));
+        const result = assertParity(`game/${name}`, text);
+        assertParity(`game/crlf-${name}`, crlf(text));
+        assertParity(`game/bom-${name}`, '﻿' + text);
+        expect(result.unresolvedReferences.length).toBeGreaterThan(1);
+      });
+    }
+
+    it('torture.tscn: the scene tree, scripts and connections, pinned on the kernel', () => {
+      const filePath = 'game/torture.tscn';
+      const result = assertParity(filePath, lf(fixture('torture.tscn')));
+      const component = (name: string) => result.nodes.find((n) => n.kind === 'component' && n.name === name);
+      const idOf = (name: string) => component(name)!.id;
+      expect(result.nodes[0]!.id).toBe(`file:${filePath}`);
+      // What runs on a node: its script, or the scene it instances.
+      expect(component('Player')?.returnType).toBe('res://player/player.gd');
+      expect(component('HUD')?.returnType).toBe('res://ui/hud.tscn');
+      expect(component('Deep')?.qualifiedName).toBe(`${filePath}::node:HUD/Label/Deep`);
+      expect(component('<unnamed_node>')).toBeTruthy();
+      // A string's lines are its value: no node `Fake`.
+      expect(component('Fake')).toBeUndefined();
+      // A connection calls the handler on the `to` node's script, from the `from` node.
+      const calls = result.unresolvedReferences.filter((r) => r.referenceKind === 'calls');
+      expect(calls.map((r) => r.referenceName)).toContain('res://player/player.gd::_on_hud_pressed');
+      expect(calls.find((r) => r.referenceName.endsWith('::_on_hud_pressed'))?.fromNodeId).toBe(idOf('HUD'));
+      const edge = result.edges.find((e) => e.kind === 'references' && e.source === idOf('Collision'));
+      expect(edge?.provenance).toBe('heuristic');
+      expect(edge?.metadata).toEqual({ signal: 'body_entered', method: '_on_body' });
+      // References carry the file's path and language.
+      for (const r of result.unresolvedReferences) {
+        expect(r.filePath).toBe(filePath);
+        expect(r.language).toBe('godot_resource');
+      }
+    });
+  });
+
+  describe('inline texts', () => {
+    for (const [label, text] of GODOT_INLINE) {
+      it(label, () => {
+        assertParity('game/inline.tscn', text);
+        assertParity('game/inline-crlf.tres', crlf(text));
+        assertParity('project.godot', '﻿' + text);
+      });
+    }
+  });
+
+  describe('deferral classes', () => {
+    it('negative-column: a connection whose line holds no `to=` while the scene has a root', () => {
+      const text = '[node name="R"]\n[connection signal="s" from="." method="m"]\n';
+      expect(deferral('game/neg.tscn', text)).toMatch(/^defer: negative-column: /);
+      expect(tryKernelExtract('game/neg.tscn', text, 'godot_resource')).toBeNull();
+      const reference = new GodotResourceExtractor('game/neg.tscn', text).extract();
+      expect(reference.edges.find((e) => e.kind === 'references')?.column).toBe(-1);
+      expectSame('fallback', extractFromSource('game/neg.tscn', text, 'godot_resource'), reference);
+    });
+  });
+
+  describe('routing', () => {
+    const text = '[node name="R"]\n[node name="C" parent="."]\n';
+
+    it('Godot resources are routed by default, and the contract lists them as a document', () => {
+      expect(kernelRoutes('godot_resource')).toBe(true);
+      const info = kernel.contractInfo();
+      expect(info.documents).toContain('godot_resource');
+      expect(info.languages).not.toContain('godot_resource');
+      expect(tryKernelExtract('game/R.tscn', text, 'godot_resource')).not.toBeNull();
+    });
+
+    it('the kill switch keeps the TypeScript path', () => {
+      process.env.CODEGRAPH_KERNEL = '0';
+      expect(kernelRoutes('godot_resource')).toBe(false);
+      expect(tryKernelExtract('game/R.tscn', text, 'godot_resource')).toBeNull();
+    });
+
+    it('a binary whose contract lists no godot_resource document keeps the TypeScript path', () => {
+      const mod = kernel as unknown as { contractInfo: () => Record<string, unknown> };
+      const original = mod.contractInfo;
+      try {
+        mod.contractInfo = () => {
+          const info = original.call(kernel);
+          info.documents = (info.documents as string[]).filter((d) => d !== 'godot_resource');
+          return info;
+        };
+        resetKernelForTests();
+        expect(getKernel()).not.toBeNull();
+        expect(kernelRoutes('godot_resource')).toBe(false);
+        expect(tryKernelExtract('game/R.tscn', text, 'godot_resource')).toBeNull();
+        expectSame('older contract', extractFromSource('game/R.tscn', text, 'godot_resource'), new GodotResourceExtractor('game/R.tscn', text).extract());
+      } finally {
+        mod.contractInfo = original;
+        resetKernelForTests();
+      }
+      expect(kernelRoutes('godot_resource')).toBe(true);
+    });
+
+    it('the undecoded fast path decodes to the decoded result', () => {
+      for (const t of [lf(fixture('torture.tscn')), lf(fixture('torture.tres')), text]) {
+        const raw = tryKernelExtractRaw('game/Fast.tscn', t, 'godot_resource');
+        expect(raw).not.toBeNull();
+        const decoded = decodeExtractBuffers(raw!.buffers as Parameters<typeof decodeExtractBuffers>[0], 'game/Fast.tscn', 'godot_resource');
+        const viaKernel = tryKernelExtract('game/Fast.tscn', t, 'godot_resource')!;
+        expectSame('fast path', decoded, viaKernel);
+        expect(metadata(decoded)).toEqual(metadata(viaKernel));
+      }
+    });
+  });
+
+  describe('the entry', () => {
+    it('reads kind godot_resource in a godot_resource file only', () => {
+      expect(() => kernel.extractDocument!('a.tscn', '[node name="R"]', 'godot_resource', 'svelte', BUDGET_MS)).toThrow(/reads no document of kind godot_resource in a svelte file/);
+      expect(() => kernel.extractFile('a.tscn', '[node name="R"]', 'godot_resource', BUDGET_MS)).toThrow(/language: godot_resource/);
+    });
   });
 });

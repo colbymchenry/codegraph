@@ -267,10 +267,12 @@ const DOC_STRAY = new Map([
   ['liquid', ['{%', '%}', '{%-', '-%}', '{% liquid', '{% comment %}', '{% endcomment %}', '{% raw %}', '{% endraw %}', '{% schema %}', '{% endschema %}', "{% render 'a' %}", '{% include "b" %}', "{% section 'c' %}", "{% sections 'd' %}", '{% assign x = ', '{% capture y %}', "{% capture 'z'-%}", '{{', '}}', '{"name": "n"}', '{"name": {"en": "n"}}', '/*', '*/', '//', '"sections": {', '"type": "t"', ',}', '"']],
   // A Delphi form's own delimiters: component and block lines, event bindings, multi-line property starts and ends, CR, tabs.
   ['dfm', ['object ', 'inherited ', 'inline ', 'end', '\nend\n', ': T', 'OnClick = ', '= (', '= <', ')', '>', 'item', '\r', '\t', '  ', "Caption = 'x'", 'Strings = (', '0123456789ABCDEF0123456789ABCDEF']],
+  // Godot text resources: section headers and their attributes, scripts, strings, paths.
+  ['godot_resource', ['[gd_scene load_steps=2 format=3]', '[ext_resource type="Script" path="res://a.gd" id="1_a"]', '[sub_resource type="X" id="2"]', '[node name="N" type="Node" parent="."]', '[node name="M" parent="N" instance=ExtResource("1_a")]', '[connection signal="s" from="." to="N" method="m"]', '[resource]', '[gd_resource type="Resource" script_class="C"]', 'script = ExtResource("1_a")', 'ExtResource( 1 )', '"res://b.tscn"', "'res://c.png'", '"', '\\"', '[', ']', ';', '\n', '\r']],
   ['razor', ['@model ', '@inherits ', '@inject ', '@typeof(', '@code {', '@functions {', '@{', '}', '@*', '*@', '@:', '<text>', '</text>', '@if (', '@foreach (var x in y) {', 'else', '@(', '@Model.', '@await ', '@@', '<script>', '<script type="text/template">', '</script>', '<Grid TItem="A.B">', '<Router>', '"', "'", '@"', '//', '/*', '*/', '#if X', '#endif']],
 ]);
 /** Document extensions and the file's language; the kind is the language's, a `.cfs` file's `cfml`. */
-const DOC_EXTS = new Map([['.svelte', 'svelte'], ['.vue', 'vue'], ['.astro', 'astro'], ['.cfc', 'cfml'], ['.cfm', 'cfml'], ['.cfs', 'cfscript'], ['.xml', 'xml'], ['.liquid', 'liquid'], ['.dfm', 'pascal'], ['.fmx', 'pascal'], ['.cshtml', 'razor'], ['.razor', 'razor']]);
+const DOC_EXTS = new Map([['.svelte', 'svelte'], ['.vue', 'vue'], ['.astro', 'astro'], ['.cfc', 'cfml'], ['.cfm', 'cfml'], ['.cfs', 'cfscript'], ['.xml', 'xml'], ['.liquid', 'liquid'], ['.dfm', 'pascal'], ['.fmx', 'pascal'], ['.cshtml', 'razor'], ['.razor', 'razor'], ['.tscn', 'godot_resource'], ['.tres', 'godot_resource'], ['.godot', 'godot_resource']]);
 /** The kernel's document kind of a document file's language: a `.cfs` file's `cfml`, an `.xml` file's `mybatis`, a `.dfm` or `.fmx` file's `dfm`, any other language itself. */
 const DOC_KIND = new Map([['cfscript', 'cfml'], ['xml', 'mybatis'], ['pascal', 'dfm']]);
 const docKind = (lang) => DOC_KIND.get(lang) ?? lang;
@@ -491,6 +493,7 @@ function documentParts(lang, source, rel) {
   if (docKind(lang) === 'mybatis') return {};
   if (docKind(lang) === 'liquid') return {};
   if (docKind(lang) === 'dfm') return {};
+  if (docKind(lang) === 'godot_resource') return {};
   if (lang === 'razor') {
     const parts = { csharp: 0, javascript: 0, typescript: 0 };
     for (const b of new RazorExtractor('view.razor', source).extractCodeBlocks()) if (b.content.trim()) parts.csharp++;

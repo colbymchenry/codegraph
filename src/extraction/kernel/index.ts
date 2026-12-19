@@ -47,6 +47,8 @@
  * lists none, and every template file stays with the TypeScript extractor.
  * A MyBatis or iBatis mapper is kind `mybatis` in an `xml` file: every XML
  * file is one, and one that holds no mapper gives its file node alone.
+ * A Godot scene, resource or project file is kind `godot_resource` in a
+ * `godot_resource` file.
  * A Liquid template (and a Shopify theme's JSON file, `liquid` by
  * detectLanguage) is kind `liquid` in a `liquid` file, and has no parts.
  *
@@ -559,6 +561,13 @@ const DEFAULT_ROUTED: ReadonlySet<Language> = new Set<Language>([
   // JavaScript scripts as written on the tree of the text JavaScript's
   // preParse writes, each hook applied by the kernel.
   'razor',
+  // Godot text resources (`.tscn` scenes, `.tres` resources, `project.godot`):
+  // a document of kind `godot_resource`, read whole by the kernel
+  // (codegraph-kernel/src/doc/godot.rs) in emission order with the
+  // GodotResourceExtractor. It has no parts. A document where the reference
+  // would store a column of -1 (a connection whose line holds no `to=`)
+  // defers and the TypeScript extractor reads it.
+  'godot_resource',
 ]);
 
 /**
@@ -578,6 +587,7 @@ const DOCUMENT_KINDS: Partial<Record<Language, string>> = {
   xml: 'mybatis',
   liquid: 'liquid',
   razor: 'razor',
+  godot_resource: 'godot_resource',
 };
 
 /** The document kind the kernel reads `filePath` of `language` as, or undefined for a language's file. */
@@ -605,6 +615,7 @@ const DOCUMENT_PART_GRAMMARS: Record<string, readonly Language[]> = {
   razor: ['csharp', 'javascript', 'typescript'],
   // An Objective-C++ file's reads: its C++ items, its Objective-C, its message sends.
   objcpp: ['cpp', 'objc'],
+  godot_resource: [],
 };
 
 /** Whether the kernel reads documents of `kind` now: in the binary, and the reference's grammars for its parts loaded. */
