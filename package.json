@@ -49,8 +49,10 @@
   ],
   "author": "",
   "license": "MIT",
+  "bundledDependencies": ["@mattbusel/throng-review"],
   "dependencies": {
     "@clack/prompts": "^1.3.0",
+    "@mattbusel/throng-review": "https://github.com/Mattbusel/throng/releases/download/review-npm-v0.2.0/mattbusel-throng-review-0.2.0.tgz",
     "commander": "^14.0.2",
     "fast-string-width": "^3.0.2",
     "fast-wrap-ansi": "^0.2.0",

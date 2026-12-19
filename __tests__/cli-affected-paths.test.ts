@@ -60,4 +60,13 @@ describe('codegraph affected — input path normalization (#825)', () => {
     expect(affected(tempDir, './src/util.ts')).toEqual(expected);
     expect(affected(tempDir, path.join(tempDir, 'src/util.ts'))).toEqual(expected);
   });
+
+  it('reads Git patches and reports the first changed lines alongside affected tests', () => {
+    const input = 'diff --git a/src/util.ts b/src/util.ts\n--- a/src/util.ts\n+++ b/src/util.ts\n@@ -2 +2 @@\n-old\n+++x\n';
+    const result = JSON.parse(execFileSync(process.execPath, [BIN, 'affected', '--patch', '--json', '-p', tempDir], {
+      input, encoding: 'utf-8', env: { ...process.env, CODEGRAPH_NO_DAEMON: '1', CODEGRAPH_WASM_RELAUNCHED: '1' },
+    }));
+    expect(result.affectedTests).toEqual(['src/helper.test.ts']);
+    expect(result.changes).toEqual([{ path: 'src/util.ts', firstAdded: 2, firstRemoved: 2 }]);
+  });
 });
