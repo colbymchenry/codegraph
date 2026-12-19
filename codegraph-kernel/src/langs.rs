@@ -67,6 +67,12 @@ extern "C" {
 extern "C" {
     fn tree_sitter_solidity() -> *const ();
 }
+// Vendored GDScript grammar (build.rs-compiled C — PrestonKnopp 8ecb27e, the
+// sources the shipped wasm is a straight compile of; see grammars/gdscript and
+// docs/grammars/tree-sitter-gdscript.md).
+extern "C" {
+    fn tree_sitter_gdscript() -> *const ();
+}
 // Vendored objc grammar (build.rs-compiled C — tree-sitter-objc 2.1.0's
 // parser.c, the wasm's revision; the 2.1.0 crate pins tree-sitter 0.20; see
 // grammars/objc and the objc checklist).
@@ -225,6 +231,12 @@ pub fn grammar_for(language: &str) -> Option<Language> {
         }
         "cfquery" => {
             Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_cfquery) }.into())
+        }
+        // PrestonKnopp 8ecb27e vendored C compiled in build.rs: upstream's
+        // checked-in parser.c and scanner.c, which the shipped wasm is built
+        // from unchanged (docs/grammars/tree-sitter-gdscript.md).
+        "gdscript" => {
+            Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_gdscript) }.into())
         }
         // The tag grammar: grammar_info and debug_tree take it; extract_file
         // does not (it is not in LANGUAGES), the CFML document reader does.
