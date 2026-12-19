@@ -19,6 +19,7 @@ import { ToolHandler } from './tools';
 import { WslSharedIndexError } from '../db/wsl-shared-index';
 import { DatabaseOpenError, isDatabaseOpenFailure } from '../db/open-error';
 import type { NodeSqliteUnavailableError } from '../db/node-sqlite';
+import { InstallChangedError, assertInstallUnchangedBeforeLoad } from './version';
 import {
   RebuildInProgressError,
   assertNoRebuild,
@@ -40,8 +41,11 @@ import { acquireProject, ProjectLease } from './project-lifecycle';
 // the daemon it spawns) bind + register tools in ~Node-startup time instead of
 // ~800ms, closing the "No such tool available" cold-start race that made headless
 // agents flounder. require() is sync + cached on the CommonJS build.
-const loadCodeGraph = (): typeof import('../index').default =>
-  (require('../index') as typeof import('../index')).default;
+const loadCodeGraph = (): typeof import('../index').default => {
+  const resolved = require.resolve('../index');
+  assertInstallUnchangedBeforeLoad(resolved);
+  return (require(resolved) as typeof import('../index')).default;
+};
 
 /** How often the per-tool-call retry may re-run the sub-project down-scan. */
 const RETRY_SUBSCAN_TTL_MS = 5_000;
@@ -52,8 +56,8 @@ const RETRY_SUBSCAN_TTL_MS = 5_000;
  * index that exists but SQLite could not open, or no node:sqlite at all, or
  * one another process is building right now.
  */
-function reportableOpenFailure(err: unknown): WslSharedIndexError | DatabaseOpenError | NodeSqliteUnavailableError | RebuildInProgressError | null {
-  return err instanceof WslSharedIndexError || err instanceof RebuildInProgressError || isDatabaseOpenFailure(err) ? err : null;
+function reportableOpenFailure(err: unknown): InstallChangedError | WslSharedIndexError | DatabaseOpenError | NodeSqliteUnavailableError | RebuildInProgressError | null {
+  return err instanceof InstallChangedError || err instanceof WslSharedIndexError || err instanceof RebuildInProgressError || isDatabaseOpenFailure(err) ? err : null;
 }
 
 export interface MCPEngineOptions {

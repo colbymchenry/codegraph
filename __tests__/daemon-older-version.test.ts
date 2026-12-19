@@ -733,7 +733,19 @@ describe('a launcher meeting a daemon of another version (#2335)', () => {
         10000, 'the session to lose its daemon',
       );
 
-      await status(before.session, 3, 'a tool call after the daemon exited');
+      // The session has not loaded dist/index.js yet (it proxied to the daemon
+      // the whole time), so after the install changes it refuses to load the
+      // new version's index module into its old require.cache and returns
+      // success-shaped restart guidance instead of mixing versions (#3812).
+      send(before.session, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'codegraph_status', arguments: {} } });
+      const upgradedReply = await waitFor(
+        () => findResponse(before.session.stdout, 3),
+        20000, 'a tool call after the daemon exited',
+      );
+      expect(upgradedReply.error).toBeUndefined();
+      expect(upgradedReply.result?.isError).not.toBe(true);
+      expect(JSON.stringify(upgradedReply.result)).toContain('replaced by v0.0.3');
+      expect(JSON.stringify(upgradedReply.result)).toMatch(/Restart this MCP session/i);
       const stderr = before.session.stderr.join('\n');
       expect(stderr).toContain("this session's CodeGraph install was upgraded or removed");
       expect(stderr).not.toContain('File watcher active');
@@ -747,6 +759,78 @@ describe('a launcher meeting a daemon of another version (#2335)', () => {
       expect(writerLock()).toMatchObject({ pid: lock.pid, mode: 'daemon' });
     } finally {
       // On Windows a process still running from the install blocks its removal.
+      for (const { child } of sessions) {
+        if (child.exitCode === null && child.signalCode === null) {
+          const exited = once(child, 'exit');
+          child.kill('SIGKILL');
+          await exited;
+        }
+      }
+      try { fs.unlinkSync(path.join(install, 'node_modules')); } catch { /* not created */ }
+      await fs.promises.rm(install, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }, 90000);
+
+  it('refuses to mix old cached query-utils with newly upgraded context/index on codegraph_explore (#3812)', async () => {
+    // Reproduces the #3812 upgrade-in-place skew (e.g. npm global or Windows
+    // bundle swap): the proxy starts when query-utils lacks a newly added
+    // export (blankNonAsciiWords was added in 1.6.3) and caches it at startup
+    // without loading dist/index.js. After the install is replaced in place
+    // and the old daemon exits, calling codegraph_explore must not lazily load
+    // the new dist/context/index.js against the old cached query-utils.js.
+    const install = makeInstall('0.0.2');
+    try {
+      const quPath = path.join(install, 'dist', 'search', 'query-utils.js');
+      const ctxPath = path.join(install, 'dist', 'context', 'index.js');
+      const newQu = fs.readFileSync(quPath, 'utf8');
+      const newCtx = fs.readFileSync(ctxPath, 'utf8');
+      // Stand in for pre-1.6.3: query-utils has no blankNonAsciiWords export,
+      // and context/index does not call it yet. Unlink first because
+      // makeInstall hard-links files from this checkout's dist/.
+      fs.unlinkSync(quPath);
+      fs.unlinkSync(ctxPath);
+      fs.writeFileSync(quPath, newQu.replace(/exports\.blankNonAsciiWords\s*=\s*blankNonAsciiWords;/, '// absent before 1.6.3'));
+      fs.writeFileSync(ctxPath, newCtx.replace(/\(0,\s*query_utils_1\.blankNonAsciiWords\)\(query\)/g, 'query'));
+      fs.writeFileSync(path.join(tempDir, 'query.ts'), 'export const baseQuery = () => 1;\nexport const otherQuery = () => baseQuery();\n');
+      const cg = await CodeGraph.open(tempDir);
+      try { await cg.indexAll(); } finally { cg.close(); }
+
+      const before = await sessionWithDaemon(install, '0.0.2', {
+        CODEGRAPH_DAEMON_INSTALL_CHECK_MS: '200',
+        CODEGRAPH_DAEMON_RETRY_MS: '0',
+      });
+
+      // Upgrade the install in place to 0.0.3 (restoring blankNonAsciiWords
+      // in both files, leaving a completely coherent install on disk).
+      fs.writeFileSync(quPath, newQu);
+      fs.writeFileSync(ctxPath, newCtx);
+      fs.writeFileSync(path.join(install, 'package.json'), JSON.stringify({ name: '@colbymchenry/codegraph', version: '0.0.3' }) + '\n');
+      expect(await waitProcessExit(before.pid, 10000)).toBe(true);
+      await waitFor(
+        () => before.session.stderr.some((l) => l.includes('Shared daemon connection lost')),
+        10000, 'the session to lose its daemon',
+      );
+
+      // Use a multi-symbol query so explore reaches ContextBuilder.findRelevantContext
+      // -> extractSymbolsFromQuery -> blankNonAsciiWords.
+      send(before.session, {
+        jsonrpc: '2.0', id: 3, method: 'tools/call',
+        params: { name: 'codegraph_explore', arguments: { query: 'baseQuery otherQuery' } },
+      });
+      const reply = await waitFor(
+        () => findResponse(before.session.stdout, 3),
+        20000, 'codegraph_explore after in-place upgrade',
+      );
+      const text = JSON.stringify(reply.result);
+      expect(reply.error).toBeUndefined();
+      expect(reply.result?.isError, text).not.toBe(true);
+      expect(text).not.toContain('blankNonAsciiWords');
+      expect(text).not.toContain('internal codegraph error');
+      expect(text).toContain('replaced by v0.0.3');
+      expect(text).toMatch(/Restart this MCP session/i);
+      expect(before.session.stderr.join('\n')).not.toContain('File watcher active');
+      expect(writerLock()).toBeNull();
+    } finally {
       for (const { child } of sessions) {
         if (child.exitCode === null && child.signalCode === null) {
           const exited = once(child, 'exit');
