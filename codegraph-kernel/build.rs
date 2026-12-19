@@ -235,6 +235,26 @@ fn main() {
     nix.flag_if_supported("-utf-8"); // msvc
     nix.compile("tree-sitter-nix");
     println!("cargo:rerun-if-changed=grammars/nix");
+    // GDScript grammar — vendored C. PrestonKnopp/tree-sitter-gdscript at
+    // 8ecb27ed77c09edd7cca123bbecebd44930b765c, unpatched: upstream checks in
+    // its generated parser.c (ABI 14), and the shipped
+    // src/extraction/wasm/tree-sitter-gdscript.wasm is a straight compile of
+    // these same files (docs/grammars/tree-sitter-gdscript.md). crates.io
+    // tree-sitter-gdscript 6.1.0 is 13 commits older and is not used:
+    //   parser.c  48a64c3b52b48dc544be2625c6f4b2f007d52075339a24ea95c3cbde4afb0922
+    //   scanner.c 175188924474f3265c49ac364695036136eb69ced21ac5e6a23e3a9d9c4a2e75
+    let mut gdscript = c_build();
+    gdscript.include("grammars/gdscript");
+    gdscript.file("grammars/gdscript/parser.c");
+    gdscript.file("grammars/gdscript/scanner.c");
+    gdscript.flag_if_supported("-Wno-unused-parameter");
+    gdscript.flag_if_supported("-Wno-unused-but-set-variable");
+    gdscript.flag_if_supported("-Wno-unused-variable"); // upstream scanner's `within_brackets`
+    gdscript.flag_if_supported("-Wno-unused-function"); // upstream scanner's `delimiter_string`
+    gdscript.flag_if_supported("-Wno-trigraphs");
+    gdscript.flag_if_supported("-utf-8"); // msvc
+    gdscript.compile("tree-sitter-gdscript");
+    println!("cargo:rerun-if-changed=grammars/gdscript");
     // VB.NET grammar — vendored C. govindbanura/tree-sitter-vbnet at
     // 538b7087bf80e86004531b392fe1186379c0a2b5 with
     // docs/grammars/tree-sitter-vbnet.patch applied (grammar.js edits + a new
