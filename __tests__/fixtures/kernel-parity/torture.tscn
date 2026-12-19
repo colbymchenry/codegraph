@@ -1,0 +1,55 @@
+[gd_scene load_steps=8 format=3 uid="uid://b1x2y3"]
+
+[ext_resource type="Script" uid="uid://c1" path="res://player/player.gd" id="1_abc"]
+[ext_resource type="PackedScene" path="res://ui/hud.tscn" id="2_hud"]
+[ext_resource type="Texture2D" path="res://art/icon.png" id="3"]
+[ext_resource type="Script" id="4_nopath"]
+[ext_resource path='res://single.gd' type='Script' id='5_single']
+
+[sub_resource type="RectangleShape2D" id="RectangleShape2D_1"]
+size = Vector2(16, 16)
+
+[sub_resource type="GDScript" id="GDScript_inline"]
+script/source = "extends Node
+[node name=\"Fake\" parent=\".\"]
+func f():
+	print(\"[connection signal=\\\"x\\\"]\")
+"
+
+[sub_resource id="noType"]
+
+[sub_resource type="Gradient"]
+offsets = PackedFloat32Array(0, 1)
+
+[node name="Player" type="CharacterBody2D"]
+script = ExtResource("1_abc")
+metadata/_edit_group_ = true
+
+[node name="Sprite" type="Sprite2D" parent="."]
+texture = ExtResource("3")
+
+[node name="HUD" parent="." instance=ExtResource("2_hud")]
+
+[node name="Label" type="Label" parent="HUD"]
+text = "[center]Score[/center]"
+
+[node name="Deep" parent="HUD/Label"]
+script = ExtResource( "5_single" )
+
+[node name="Dot" parent="./Sprite"]
+
+[node parent="."]
+
+[node name="Collision" type="CollisionShape2D" parent="."]
+shape = SubResource("RectangleShape2D_1")
+
+[node name="Orphan" parent="Missing/Path"]
+
+[connection signal="pressed" from="HUD" to="." method="_on_hud_pressed"]
+[connection signal="body_entered" from="Collision" to="Sprite" method="_on_body"]
+[connection signal="ready" from="." to="HUD/Label/Deep" method="_on_ready" flags=3]
+[connection signal="gone" from="Nowhere" to="Nowhere" method="_on_gone"]
+[connection from="." to="." method="_no_signal"]
+[connection signal="x" from="." to="."]
+
+[editable path="HUD"]

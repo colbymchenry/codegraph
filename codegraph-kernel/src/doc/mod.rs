@@ -31,6 +31,8 @@
 //! - `preview-surrogate`: a MyBatis statement's 200-unit docstring cuts a
 //!   character outside the BMP in half (`mybatis.rs`);
 //! - Liquid's own: `json-depth`, `schema-name`, `lone-surrogate` (`liquid.rs`);
+//! - `negative-column`: a Godot resource row whose column the reference
+//!   would store as `-1` (`godot.rs`);
 //! - the stack guard's and the arena budget's own messages, for the whole
 //!   document, which runs under the same guards as a walker.
 //!
@@ -42,6 +44,7 @@ pub mod astro;
 pub mod cfml;
 pub mod dfm;
 pub mod fold;
+pub mod godot;
 pub mod liquid;
 pub mod liquid_json;
 pub mod mybatis;
@@ -63,7 +66,8 @@ use crate::buffers::EmitOut;
 
 /// The document kinds this binary reads (`contract_info().documents`).
 /// `objcpp`: an Objective-C++ file (`.mm`), in an `objc` file (`objcpp.rs`).
-pub const DOCUMENTS: [&str; 9] = ["svelte", "vue", "astro", "cfml", "mybatis", "liquid", "dfm", "razor", "objcpp"];
+/// `godot_resource`: a Godot scene, resource or project file (`godot.rs`).
+pub const DOCUMENTS: [&str; 10] = ["svelte", "vue", "astro", "cfml", "mybatis", "liquid", "dfm", "razor", "objcpp", "godot_resource"];
 
 /// Read a document of kind `kind` in a file of language `language` whole.
 /// The caller (`extract_document`) runs it under the guards `extract_file`
@@ -85,6 +89,7 @@ pub fn extract(file_path: &str, content: &str, kind: &str, language: &str) -> Re
         ("liquid", "liquid") => liquid::extract(file_path, content)?,
         ("dfm", "pascal") => dfm::extract(file_path, content)?,
         ("razor", "razor") => razor::extract(file_path, content)?,
+        ("godot_resource", "godot_resource") => godot::extract(file_path, content)?,
         _ => return Err(format!("the kernel reads no document of kind {kind} in a {language} file")),
     };
     Ok(values::emit(&values, t0.elapsed().as_secs_f64() * 1000.0))

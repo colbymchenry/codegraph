@@ -11076,9 +11076,11 @@ export function extractFromSource(
     result = tryKernelExtract(filePath, source, 'liquid') ?? new LiquidExtractor(filePath, source).extract();
   } else if (detectedLanguage === 'godot_resource') {
     // Use custom extractor for Godot text scenes/resources (.tscn/.tres/project.godot):
-    // scene nodes, script attachments and signal connections.
-    const extractor = new GodotResourceExtractor(filePath, source);
-    result = extractor.extract();
+    // scene nodes, script attachments and signal connections. Read whole by
+    // the native kernel where it routes (a document of kind `godot_resource`,
+    // kernel/index.ts), and by the GodotResourceExtractor otherwise, the
+    // reference and the fallback when the kernel defers.
+    result = tryKernelExtract(filePath, source, 'godot_resource') ?? new GodotResourceExtractor(filePath, source).extract();
   } else if (detectedLanguage === 'razor') {
     // ASP.NET Razor (.cshtml) / Blazor (.razor) markup: read whole by the
     // native kernel where it routes (a document, kernel/index.ts), and by the

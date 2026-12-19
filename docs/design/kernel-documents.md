@@ -34,6 +34,10 @@ that kind, since the extractor decides from the text whether it holds a mapper; 
 (a `pom.xml`, Spring beans, an Android layout) gives its file node alone. The format has no parts:
 its reader scans the text itself (`doc/mybatis.rs`).
 
+A Godot text resource (a `.tscn` scene, a `.tres` resource, `project.godot`) is kind
+`godot_resource` in a `godot_resource` file. It has no parts either: the GDScript a scene names is a
+file of its own, and the reader goes over the resource's lines itself (`doc/godot.rs`).
+
 A document's text is read in three steps:
 
 1. **Scan.** The format's own scanner reads the markup (for Svelte, `sfcMarkupElements` in
@@ -58,7 +62,7 @@ before documents lists none, and every template file stays with its TypeScript e
 On the TypeScript side (`src/extraction/kernel/index.ts`):
 
 - `DOCUMENT_KINDS` maps a language to the kind its files are read as (`svelte → svelte`, `vue → vue`,
-  `astro → astro`, `xml → mybatis`), and
+  `astro → astro`, `xml → mybatis`, `godot_resource → godot_resource`), and
   `documentKindOf(filePath, language)` is where a kind that depends on the path is decided: a
   `pascal` file whose extension, lowercased, is `.dfm` or `.fmx` is kind `dfm`.
 - A caller may name the kind instead (`tryKernelExtract`'s `documentKind`): a `.cfs` file is a CFML
@@ -111,6 +115,7 @@ counted by the parity sweep (`scripts/kernel-parity.mjs`, documents mode) and pi
 | `tag-depth` | CFML: the tag walk passed 1,000 levels of nested tags. The reference recurses on the JavaScript stack and overflowed it at 6,000 nested `<div>` and between 8,000 and 10,000 nested `<cfif>` on the main thread; the walk defers well before. |
 | `tag-range` | CFML: a line below 1 or a column below 0, which the reference's arithmetic could give and the walk's positions do not. No text is known to reach it. |
 | `preview-surrogate` | MyBatis: a statement's docstring, the first 200 UTF-16 units of its SQL, cuts a character outside the BMP in half. The reference keeps the half; a Rust string cannot hold it. |
+| `negative-column` | Godot resources: a `[connection]` line with a `method` that holds no `to=` while the scene has a root. The reference resolves the missing `to` as `.`, the root, and takes the edge's column from `line.indexOf('to=')`, which is -1; a row's absent column is that same -1 on the wire, so the kernel cannot write the reference's value and defers. The same check stands behind every reference column, though none can be -1 (each names text of its own line). |
 | `json-depth` | Liquid: a theme JSON file, or a `{% schema %}` body, nested more than 256 containers deep. The reference's JSON reader for theme files (`jsonc-parser`'s `parseTree`) recurses and runs out of stack a few thousand deep; the kernel's readers recurse too, so they stop well before. |
 | `schema-name` | Liquid: the value a `{% schema %}`'s name is read from is not a string (`{"name": {"en": 5}}`, `{"name": [true]}`), or a number was consulted on the way to it (`{"en": 0, "fr": "F"}`). The reference would put that value in a node's name as it is, or decide by a number's truthiness; the kernel does neither. |
 | `lone-surrogate` | Liquid: a section type, a schema name or a snippet or section name the result would hold has half of a surrogate pair (`"\ud800"`), which the wire's UTF-8 strings cannot carry, or U+FFFD, which half of a pair written in the text itself becomes on its way into the kernel (so the kernel cannot tell which the reference holds). |
@@ -120,6 +125,8 @@ On the Svelte projects below, 75 of 6,963 documents deferred, all of them `part-
 `VARIANCE_HINT`. Porting the `preParse` hooks reads them too.
 On the MyBatis projects, none of 5,191 XML files deferred; `preview-surrogate` was met only in
 random and hand-built texts.
+On the Godot projects, none of 833 resource files deferred; `negative-column` was met only in
+damaged and scrambled texts.
 
 A Delphi form has no parts and no scan that rescans a line, so it adds no class: a form defers
 only under the guards (the arena budget, pinned by a test with a form whose names and paths pass
@@ -596,6 +603,41 @@ server repository's views, aspnetcore, eShop, blazor-samples) and roslyn's views
   `@{ }` blocks 81 / 312 / 1,004 ms against 459 / 5,512 / 53,252 ms. The kernel grows with the
   file's size in every shape; the reference does not in the last (it counts a block's line from
   the start of the file). Whole projects were not timed for this change.
+
+## Godot resources results
+
+The reader (`doc/godot.rs`) ports `godot-resource-extractor.ts` line for line: the line-end
+normalization (`\r\n` and a lone `\r` are both line ends), the multi-line string state, in which a
+line is a value and never a section, with `project.godot`'s rule that a line starting with `;`
+outside a string is a comment whose quotes open nothing; the section header pattern, whose
+attribute group's `.*` backs off to the last `]` that only spaces follow; the attribute pattern and its alternatives (double-quoted, single-quoted,
+`ExtResource(…)`, bare); ExtResource ids in the Godot 4 (`ExtResource("1_a")`) and Godot 3
+(`ExtResource( 1 )`) forms; the `script = ExtResource(…)` line, of which the last one sets the
+owner's return type; scene paths and their resolution against the root, a child met before any
+root included; nodes, external resources, sub-resources, the resource and its `script_class`;
+connections, with their `calls` reference to `<script>::<method>` when the `to` node runs a script
+and their heuristic `references` edge whose metadata holds the signal and the method; the
+reference dedup (once per source, kind and name); and the closing pass over every quoted `res://`
+path. `\s` and `trim()` are JavaScript's, `\w` is ASCII, and columns are UTF-16 units of the
+normalized line, as `indexOf` counts them. The reference finds each path's line by counting the
+newlines before its offset and the line's start by summing the lines before it, for every path;
+the reader keeps the line starts once and is linear. The quirks are pinned by `torture.tscn`,
+`torture.tres` and `torture-project.godot` and by 22 inline texts, each as written, with CRLF and
+with a BOM; a connection's metadata is compared as its own JSON as well. The one class of its
+own, `negative-column`, is above.
+
+Three projects, every `.tscn`, `.tres` and `project.godot` file: Lorien (`17e32227`),
+Pixelorama (`3bfdc273`) and godot-demo-projects (`b761b4cd`):
+
+- **Documents:** 833, all read by the kernel, none deferred; 0 differences from the reference,
+  0 kernel failures (17,680 nodes, 18,107 edges and 6,757 references on the reference's side).
+- **Graphs:** each project indexed with the kernel and with `CODEGRAPH_KERNEL=0`
+  (`scripts/dump-graph.mjs` after a full init) gives byte-identical dumps.
+- **Damaged and scrambled texts** (each file, three damaged copies and three scrambled texts of
+  its own tokens and the format's delimiters, seeds 101, 202, 11 and 23): 23,324 texts with the
+  files as written, 23,321 read, 0 differences, 0 failures, 0 timeouts; 3 deferred
+  `negative-column` (one each for seeds 101, 11 and 23, none for 202).
+- **Speed:** not measured for this change; the reader is linear where the reference rescans.
 
 ## A recipe for the next format
 
