@@ -10,13 +10,24 @@ import { findNearestCodeGraphRoot, isSameIndexRoot } from '../directory';
 import { WslSharedIndexError } from '../db/wsl-shared-index';
 import { DatabaseOpenError, isDatabaseOpenFailure } from '../db/open-error';
 import type { NodeSqliteUnavailableError } from '../db/node-sqlite';
+import {
+  CodeGraphPackageJsonPath,
+  CodeGraphPackageVersion,
+  InstallChangedError,
+  assertInstallUnchangedBeforeLoad,
+  installChangedReason,
+} from './version';
 // Lazy-load the heavy CodeGraph chain off the MCP startup path — see the same
 // helper in engine.ts. ToolHandler must load to answer tools/list (static
 // schemas), but it must NOT drag in sqlite/query layers before the daemon binds;
 // CodeGraph is pulled in only when a tool actually opens a project. require() is
 // sync + cached (CommonJS build).
-const loadCodeGraph = (): typeof import('../index').default =>
-  loadCodeGraphForTests ?? (require('../index') as typeof import('../index')).default;
+const loadCodeGraph = (): typeof import('../index').default => {
+  if (loadCodeGraphForTests) return loadCodeGraphForTests;
+  const resolved = require.resolve('../index');
+  assertInstallUnchangedBeforeLoad(resolved);
+  return (require(resolved) as typeof import('../index')).default;
+};
 // Test seam (same pattern as the watcher's `__setFsWatchForTests`): vitest's
 // module transform can't service the lazy `require('../index')` above, so
 // in-process tests that exercise a genuine cross-project open (an explicit
@@ -2304,7 +2315,7 @@ export class ToolHandler {
   // agent instead of "no project loaded": the Windows/WSL shared-index error
   // (#995), or an index that exists but could not be opened (SQLite's own
   // failure, or no node:sqlite, or a rebuild running). Engine-maintained; cleared by a successful open.
-  private defaultOpenFailure: WslSharedIndexError | DatabaseOpenError | NodeSqliteUnavailableError | RebuildInProgressError | null = null;
+  private defaultOpenFailure: InstallChangedError | WslSharedIndexError | DatabaseOpenError | NodeSqliteUnavailableError | RebuildInProgressError | null = null;
   // Why the default project was refused: the folder it resolved to, or was
   // searched for from, is a sensitive one (the guard a `projectPath` gets).
   // Engine-maintained; cleared by a successful open.
@@ -2390,7 +2401,7 @@ export class ToolHandler {
    * call that needs it answers with that fix rather than "no project loaded".
    * `null` clears it.
    */
-  setDefaultOpenFailure(err: WslSharedIndexError | DatabaseOpenError | NodeSqliteUnavailableError | RebuildInProgressError | null): void {
+  setDefaultOpenFailure(err: InstallChangedError | WslSharedIndexError | DatabaseOpenError | NodeSqliteUnavailableError | RebuildInProgressError | null): void {
     this.defaultOpenFailure = err;
   }
 
@@ -3512,7 +3523,7 @@ export class ToolHandler {
       // A running `codegraph index` rebuild is the same kind of expected,
       // temporary condition (#1325), whether it was met opening the project
       // or by the fence of an engine that stepped aside for it.
-      if (err instanceof NotIndexedError || err instanceof RebuildInProgressError) {
+      if (err instanceof NotIndexedError || err instanceof RebuildInProgressError || err instanceof InstallChangedError) {
         return this.textResult((err as Error).message);
       }
       // Windows and WSL sharing one index (#995): the user's fix, not a malfunction.
@@ -3526,6 +3537,11 @@ export class ToolHandler {
       // An index that exists but could not be opened: a malfunction, said as what it is.
       if (isDatabaseOpenFailure(err)) {
         return this.errorResult(databaseOpenFailureText(err));
+      }
+      // A late lazy load after an in-place upgrade can fail inside already-loaded code (#3812).
+      if (CodeGraphPackageVersion !== '0.0.0-unknown') {
+        const changed = installChangedReason(CodeGraphPackageJsonPath, CodeGraphPackageVersion);
+        if (changed !== null) return this.textResult(new InstallChangedError(changed).message);
       }
       return this.errorResult(
         `Tool execution failed: ${err instanceof Error ? err.message : String(err)}. ` +
@@ -3611,7 +3627,7 @@ export class ToolHandler {
     try {
       return await this.dispatchTool(toolName, args);
     } catch (err) {
-      if (err instanceof NotIndexedError) {
+      if (err instanceof NotIndexedError || err instanceof InstallChangedError) {
         return this.textResult(err.message);
       }
       if (err instanceof WslSharedIndexError) {
@@ -3622,6 +3638,10 @@ export class ToolHandler {
       }
       if (isDatabaseOpenFailure(err)) {
         return this.errorResult(databaseOpenFailureText(err));
+      }
+      if (CodeGraphPackageVersion !== '0.0.0-unknown') {
+        const changed = installChangedReason(CodeGraphPackageJsonPath, CodeGraphPackageVersion);
+        if (changed !== null) return this.textResult(new InstallChangedError(changed).message);
       }
       return this.errorResult(
         `Tool execution failed: ${err instanceof Error ? err.message : String(err)}. ` +

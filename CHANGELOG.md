@@ -98,6 +98,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - In projects with Windows (CRLF) line endings, a call on a Go or TypeScript field is no longer linked to the wrong class because a comment beside the field names another type, and calls on a parameter of a Ruby method whose parameter list runs over several lines with a bracket in a comment, and Python methods passed as values, are no longer left without a link; re-index such projects to pick it up.
 - Swift files with Windows (CRLF) line endings no longer lose types and functions around a multi-line string that continues a line with a backslash; re-index such projects to pick them up.
 - COBOL files with Windows (CRLF) line endings no longer lose the paragraphs and `PERFORM` calls below an `EXEC SQL INCLUDE … END-EXEC` written without a period; re-index such projects to pick them up.
+- After an upgrade replaces CodeGraph on disk while an MCP session is still running, that session no longer loads files from the new version alongside cached code from the old one and instead asks you to restart the session. (#3812)
 
 ## [1.6.7] - 2026-11-30
 
