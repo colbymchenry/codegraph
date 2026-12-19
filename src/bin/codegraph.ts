@@ -3127,6 +3127,37 @@ program
     }
   });
 
+/** Read text patches without opening any path supplied by the patch. */
+async function affectedPatch(input: string) {
+  const { patchCoordinates } = await importESM('@mattbusel/throng-review/coordinates') as unknown as
+    typeof import('@mattbusel/throng-review/coordinates.mjs');
+  const changes: Array<{ path: string; firstAdded: number | null; firstRemoved: number | null }> = [];
+  if (!input.trim()) return changes;
+  if (!input.startsWith('diff --git ')) throw new Error('Expected a Git patch on stdin.');
+  for (const section of input.split(/\n(?=diff --git )/)) {
+    const hunk = section.indexOf('\n@@ ');
+    const header = section.slice(0, hunk);
+    const oldPath = /^--- (.+)$/m.exec(header)?.[1]?.replace(/\t$/, '');
+    const newPath = /^\+\+\+ (.+)$/m.exec(header)?.[1]?.replace(/\t$/, '');
+    if (hunk < 0 || !oldPath || !newPath ||
+        !(oldPath === '/dev/null' || oldPath.startsWith('a/')) ||
+        !(newPath === '/dev/null' || newPath.startsWith('b/')) ||
+        (oldPath !== '/dev/null' && newPath !== '/dev/null' && oldPath.slice(2) !== newPath.slice(2))) {
+      throw new Error('Expected ordinary text patches with unquoted paths and --no-renames. Use --stdin for a name list.');
+    }
+    let firstAdded: number | null = null;
+    let firstRemoved: number | null = null;
+    for (const row of patchCoordinates(section)) {
+      if (row.type === 'added') firstAdded ??= row.newLine;
+      if (row.type === 'removed') firstRemoved ??= row.oldLine;
+      if (firstAdded !== null && firstRemoved !== null) break;
+    }
+    if (firstAdded === null && firstRemoved === null) throw new Error('No edited lines found in patch section.');
+    changes.push({ path: (newPath === '/dev/null' ? oldPath : newPath).slice(2), firstAdded, firstRemoved });
+  }
+  return changes;
+}
+
 /**
  * codegraph affected [files...]
  *
@@ -3141,13 +3172,14 @@ program
   .command('affected [files...]')
   .description('Find test files affected by changed source files')
   .option('-p, --path <path>', 'Project path')
+  .option('--patch', 'Read Git text patches from stdin and include the first edited lines in JSON')
   .option('--stdin', 'Read file list from stdin (one per line)')
   .option('-d, --depth <number>', 'Max dependency traversal depth', '5')
   .option('-f, --filter <glob>', 'Glob for the files that count as tests, matched against the whole name: "*_test.go" matches the file name at any depth, "e2e/*.spec.ts" that folder at any depth, "/tests/**/*.py" from the project root only')
   .option('-j, --json', 'Output as JSON')
   .option('-q, --quiet', 'Only output file paths, no decoration')
   .option('--cross-tier', "Also follow links across a process boundary: a client's HTTP call to its server's route, a queue job to its consumer, an event to its handler")
-  .action(async (fileArgs: string[], options: { path?: string; stdin?: boolean; depth?: string; filter?: string; json?: boolean; quiet?: boolean; crossTier?: boolean }) => {
+  .action(async (fileArgs: string[], options: { path?: string; stdin?: boolean; patch?: boolean; depth?: string; filter?: string; json?: boolean; quiet?: boolean; crossTier?: boolean }) => {
     const projectPath = resolveProjectPath(options.path);
 
     try {
@@ -3159,6 +3191,9 @@ program
       // Collect changed files from args or stdin
       let changedFiles: string[] = [...(fileArgs || [])];
 
+      if (options.patch && options.stdin) throw new Error('Choose either --patch or --stdin.');
+      const changes = options.patch ? await affectedPatch(fs.readFileSync(0, 'utf-8')) : undefined;
+      if (changes) changedFiles.push(...changes.map(change => change.path));
       if (options.stdin) {
         const stdinData = fs.readFileSync(0, 'utf-8');
         const stdinFiles = stdinData.split('\n').map(f => f.trim()).filter(Boolean);
@@ -3246,6 +3281,7 @@ program
       if (options.json) {
         console.log(JSON.stringify({
           changedFiles,
+          ...(changes ? { changes } : {}),
           affectedTests: sortedTests,
           totalDependentsTraversed: allDependents.size,
         }, null, 2));

@@ -11,6 +11,14 @@ git diff --name-only | codegraph affected --stdin    # pipe from git diff
 codegraph affected src/auth.ts --filter "e2e/*"      # custom test-file pattern
 ```
 
+If a review job already has a text patch, pass it to `--patch` instead of generating a separate file list.
+
+```bash
+git -c core.quotePath=false diff --no-color --default-prefix --no-renames HEAD | codegraph affected --patch --json
+```
+
+The JSON includes `changes` alongside `affectedTests`. Each entry gives the file path and the first one-based `firstAdded` and `firstRemoved` lines, with `null` for an absent side. Test selection still follows file dependencies. Use `--stdin` with a name list for binary files, metadata-only changes, or quoted paths.
+
 ## Options
 
 | Option | Description | Default |
