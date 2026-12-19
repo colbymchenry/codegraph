@@ -7,11 +7,15 @@ import type { ExtractorContext, LanguageExtractor } from '../tree-sitter-types';
 // to rebuild it: docs/grammars/tree-sitter-gdscript.md.
 const text = (node: SyntaxNode, ctx: ExtractorContext): string => getNodeText(node, ctx.source);
 
-/** Only a complete literal is static: never search inside a nested expression. */
-function stringValue(node: SyntaxNode | null | undefined, ctx: ExtractorContext): string | null {
-  if (node?.type !== 'string') return null;
+/**
+ * Only a complete literal is static: never search inside a nested expression.
+ * A StringName `&"x"` names what a string does; a NodePath `^"x"` only where a
+ * node path is read.
+ */
+function stringValue(node: SyntaxNode | null | undefined, ctx: ExtractorContext, nodePath = false): string | null {
+  if (node?.type !== 'string' && node?.type !== 'string_name' && !(nodePath && node?.type === 'node_path')) return null;
   const value = text(node, ctx);
-  const match = /^(?:&)?(["'])([^\r\n\\]*?)\1$/.exec(value);
+  const match = /^[&^]?(["'])([^\r\n\\]*?)\1$/.exec(value);
   return match?.[2] ?? null;
 }
 
@@ -207,7 +211,7 @@ function expression(node: SyntaxNode, ctx: ExtractorContext): boolean {
         }
       }
     } else if (name === 'get_node' || name === 'get_node_or_null' || name === 'has_node') {
-      const nodePath = stringValue(args[0], ctx);
+      const nodePath = stringValue(args[0], ctx, true);
       if (nodePath) addNodePathRef(ctx, node, nodePath);
     } else if (name === 'emit_signal' || name === 'connect') {
       const signal = stringValue(args[0], ctx);

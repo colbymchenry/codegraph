@@ -217,6 +217,33 @@ func on_done():
     const handler = graph.getNodesInFile('signals.gd').find((n) => n.name === 'on_done')!;
     expect(graph.getOutgoingEdges(fire.id)).toContainEqual(expect.objectContaining({ target: handler.id, provenance: 'heuristic' }));
   });
+
+  it('reads a StringName literal like the string it names', async () => {
+    const graph = await index({
+      'signals.gd': `extends Node
+signal done
+func wire():
+\tconnect(&"done", Callable(self, &"on_done"))
+func fire():
+\tself.emit_signal(&"done")
+func on_done():
+\tpass`,
+    });
+    const fire = graph.getNodesInFile('signals.gd').find((n) => n.name === 'fire')!;
+    const handler = graph.getNodesInFile('signals.gd').find((n) => n.name === 'on_done')!;
+    expect(graph.getOutgoingEdges(fire.id)).toContainEqual(expect.objectContaining({ target: handler.id, provenance: 'heuristic' }));
+
+    const refs = (source: string) => extract(source).unresolvedReferences.map((r) => [r.referenceName, r.referenceKind]);
+    const body = (q: string) => `extends Node\nfunc run(obj):\n\tobj.call(${q})\n\tobj.call_deferred(${q})\n\temit_signal(${q})`;
+    expect(refs(body('&"m"'))).toEqual(refs(body('"m"')));
+  });
+
+  it('reads a NodePath literal only where a node path is read', () => {
+    const refs = (source: string) => extract(source).unresolvedReferences.map((r) => [r.referenceName, r.referenceKind]);
+    expect(refs('extends Control\nfunc run():\n\tget_node(^"Panel/Label")\n\thas_node(^"Solo")'))
+      .toEqual(refs('extends Control\nfunc run():\n\tget_node("Panel/Label")\n\thas_node("Solo")'));
+    expect(refs('extends Node\nfunc run():\n\temit_signal(^"done")').some(([name]) => name === 'done')).toBe(false);
+  });
 });
 
 describe('Godot project wiring', () => {
