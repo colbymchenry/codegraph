@@ -13,6 +13,7 @@ language, and none is needed.
 | Patch | none |
 | Vendored wasm | 338,854 bytes, **ABI 14** (`LANGUAGE_VERSION 14` in that commit's `src/parser.c`) |
 | wasm sha256 | `5c65071d058206320fd9d38d55748e268b71cb7b3586cde0fd68f94ffea5728a` |
+| Native copy | `codegraph-kernel/grammars/gdscript/`: that commit's `src/parser.c`, `src/scanner.c` and `src/tree_sitter/*.h`, byte for byte, with its `LICENSE`, compiled by `codegraph-kernel/build.rs` for the native kernel; `kernel-grammar-parity` asserts its ABI and node-kind and field tables equal the wasm's |
 
 ## Why the git commit and not the npm release
 
