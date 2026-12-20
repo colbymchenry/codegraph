@@ -277,6 +277,7 @@ enum ParseDirective {
 
 struct ScannerState {
     uint32_t ongoing_raw_str_hash_count;
+    bool ongoing_raw_str_multiline;
 };
 
 void *tree_sitter_swift_external_scanner_create() {
@@ -290,6 +291,7 @@ void tree_sitter_swift_external_scanner_destroy(void *payload) {
 void tree_sitter_swift_external_scanner_reset(void *payload) {
     struct ScannerState *state = (struct ScannerState *)payload;
     state->ongoing_raw_str_hash_count = 0;
+    state->ongoing_raw_str_multiline = false;
 }
 
 unsigned tree_sitter_swift_external_scanner_serialize(void *payload, char *buffer) {
@@ -299,7 +301,8 @@ unsigned tree_sitter_swift_external_scanner_serialize(void *payload, char *buffe
     buffer[1] = (hash_count >> 16) & 0xff;
     buffer[2] = (hash_count >> 8) & 0xff;
     buffer[3] = (hash_count) & 0xff;
-    return 4;
+    buffer[4] = state->ongoing_raw_str_multiline ? 1 : 0;
+    return 5;
 }
 
 void tree_sitter_swift_external_scanner_deserialize(
@@ -307,6 +310,8 @@ void tree_sitter_swift_external_scanner_deserialize(
     const char *buffer,
     unsigned length
 ) {
+    struct ScannerState *state = (struct ScannerState *)payload;
+    state->ongoing_raw_str_multiline = length >= 5 && buffer[4];
     if (length < 4) {
         return;
     }
@@ -317,7 +322,6 @@ void tree_sitter_swift_external_scanner_deserialize(
                               (((uint32_t) buffer[2]) << 8) |
                               (((uint32_t) buffer[3]))
                           );
-    struct ScannerState *state = (struct ScannerState *)payload;
     state->ongoing_raw_str_hash_count = hash_count;
 }
 
@@ -962,10 +966,12 @@ static bool eat_raw_str_part(
     enum TokenType *symbol_result
 ) {
     uint32_t hash_count = state->ongoing_raw_str_hash_count;
+    bool multiline = state->ongoing_raw_str_multiline;
+    int32_t prev2 = 0, prev1 = 0, last_char = 0;
     if (!valid_symbols[RAW_STR_PART]) {
         return false;
     } else if (hash_count == 0) {
-        // If this is a raw_str_part, it's the first one - look for hashes
+        multiline = false;
         while (lexer->lookahead == '#') {
             hash_count += 1;
             advance(lexer);
@@ -977,6 +983,15 @@ static bool eat_raw_str_part(
 
         if (lexer->lookahead == '"') {
             advance(lexer);
+            if (lexer->lookahead == '"') {
+                advance(lexer);
+                if (lexer->lookahead == '"') {
+                    advance(lexer);
+                    multiline = true;
+                } else {
+                    last_char = '"';
+                }
+            }
         } else if (hash_count == 1) {
             lexer->mark_end(lexer);
             *symbol_result = find_possible_compiler_directive(lexer);
@@ -984,65 +999,43 @@ static bool eat_raw_str_part(
         } else {
             return false;
         }
-
-    } else if (valid_symbols[RAW_STR_CONTINUING_INDICATOR]) {
-        // This is the end of an interpolation - now it's another raw_str_part. This is a synthetic
-        // marker to tell us that the grammar just consumed a `(` symbol to close a raw
-        // interpolation (since we don't want to fire on every `(` in existence). We don't have
-        // anything to do except continue.
-    } else {
+    } else if (!valid_symbols[RAW_STR_CONTINUING_INDICATOR]) {
         return false;
     }
 
-    // We're in a state where anything other than `hash_count` hash symbols in a row should be eaten
-    // and is part of a string.
-    // The last character _before_ the hashes will tell us what happens next.
-    // Matters are also complicated by the fact that we don't want to consume every character we
-    // visit; if we see a `\#(`, for instance, with the appropriate number of hash symbols, we want
-    // to end our parsing _before_ that sequence. This allows highlighting tools to treat that as a
-    // separate token.
     while (lexer->lookahead != '\0') {
-        uint8_t last_char = '\0';
-        lexer->mark_end(lexer); // We always want to parse thru the start of the string so far
-        // Advance through anything that isn't a hash symbol, because we want to count those.
+        lexer->mark_end(lexer);
         while (lexer->lookahead != '#' && lexer->lookahead != '\0') {
+            prev2 = prev1;
+            prev1 = last_char;
             last_char = lexer->lookahead;
             advance(lexer);
             if (last_char != '\\' || lexer->lookahead == '\\') {
-                // Mark a new end, but only if we didn't just advance past a `\` symbol, since we
-                // don't want to consume that. Exception: if this is a `\` that happens _right
-                // after_ another `\`, we for some reason _do_ want to consume that, because
-                // apparently that is parsed as a literal `\` followed by something escaped.
                 lexer->mark_end(lexer);
             }
         }
 
-        // We hit at least one hash - count them and see if they match.
         uint32_t current_hash_count = 0;
         while (lexer->lookahead == '#' && current_hash_count < hash_count) {
             current_hash_count += 1;
             advance(lexer);
         }
 
-        // If we saw exactly the right number of hashes, one of three things is true:
-        // 1. We're trying to interpolate into this string.
-        // 2. The string just ended.
-        // 3. This was just some hash characters doing nothing important.
         if (current_hash_count == hash_count) {
             if (last_char == '\\' && lexer->lookahead == '(') {
-                // Interpolation case! Don't consume those chars; they get saved for grammar.js.
                 *symbol_result = RAW_STR_PART;
                 state->ongoing_raw_str_hash_count = hash_count;
+                state->ongoing_raw_str_multiline = multiline;
                 return true;
-            } else if (last_char == '"') {
-                // The string is finished! Mark the end here, on the very last hash symbol.
+            } else if (last_char == '"' && (!multiline || (prev1 == '"' && prev2 == '"'))) {
                 lexer->mark_end(lexer);
                 *symbol_result = RAW_STR_END_PART;
                 state->ongoing_raw_str_hash_count = 0;
+                state->ongoing_raw_str_multiline = false;
                 return true;
             }
-            // Nothing special happened - let the string continue.
         }
+        prev2 = prev1 = last_char = '#';
     }
 
     return false;

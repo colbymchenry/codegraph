@@ -172,7 +172,7 @@ fn main() {
     // `try!`.)
     //   parser.c  1d332e60ec28e6b398db36e06bf05414061dfbbd3e981b33ff1edfd5159e3e08
     //   scanner.c b0abca0bb8d9e34da210ef0fac14f67c4fb40cb2625c4e51bd42ea80ac59d1b1
-    //   scanner.c c4f30429af024fbb1f5641bf98c1dfcf1857f390a9699634e4d4baba80c222c5 (patched)
+    //   scanner.c a1fcf66ad208b0e52c69ee6e0dfe5f5dfd6ecc3eafab9a4716af5c9d818797e9 (patched)
     // Flags crib the tarball's own bindings/rust/build.rs (c11). parser.c is
     // ~20 MB.
     let mut swift = c_build();

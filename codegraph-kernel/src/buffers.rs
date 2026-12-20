@@ -79,7 +79,15 @@ pub const NONE: u32 = 0xFFFF_FFFF;
 
 pub const META_SIZE: usize = 36;
 pub const NODE_ROW_SIZE: usize = 96;
+#[cfg(test)]
+pub const NODE_KIND_OFFSET: usize = 0;
+pub const NODE_NAME_OFFSET: usize = 20;
+pub const STR_REF_LEN_OFFSET: usize = 4;
 pub const EDGE_ROW_SIZE: usize = 44;
+#[cfg(test)]
+pub const EDGE_SOURCE_OFFSET: usize = 0;
+pub const EDGE_TARGET_OFFSET: usize = 4;
+pub const EDGE_KIND_OFFSET: usize = 8;
 pub const REF_ROW_SIZE: usize = 40;
 
 /// Mirror of NODE_KINDS in src/types.ts — order is the wire contract.
@@ -307,7 +315,9 @@ pub struct RefRow {
 }
 
 fn push_str_ref(buf: &mut Vec<u8>, r: StrRef) {
+    let start = buf.len();
     buf.extend_from_slice(&r.0.to_le_bytes());
+    debug_assert_eq!(buf.len() - start, STR_REF_LEN_OFFSET);
     buf.extend_from_slice(&r.1.to_le_bytes());
 }
 
@@ -336,6 +346,7 @@ impl Default for Tables {
 impl Tables {
     pub fn push_node(&mut self, r: &NodeRow) -> u32 {
         let buf = &mut self.nodes;
+        let start = buf.len();
         buf.push(r.kind);
         buf.push(r.visibility);
         buf.extend_from_slice(&r.flags.0.to_le_bytes());
@@ -343,6 +354,7 @@ impl Tables {
         buf.extend_from_slice(&r.end_line.to_le_bytes());
         buf.extend_from_slice(&r.start_column.to_le_bytes());
         buf.extend_from_slice(&r.end_column.to_le_bytes());
+        debug_assert_eq!(buf.len() - start, NODE_NAME_OFFSET);
         push_str_ref(buf, r.name);
         push_str_ref(buf, r.qualified_name);
         push_str_ref(buf, r.id);
@@ -353,6 +365,7 @@ impl Tables {
         push_str_ref(buf, r.return_type);
         push_str_ref(buf, r.extra_json);
         buf.extend_from_slice(&0u32.to_le_bytes()); // metrics slot (Arc 3.2)
+        debug_assert_eq!(buf.len() - start, NODE_ROW_SIZE);
         let idx = self.node_count;
         self.node_count += 1;
         idx
@@ -369,8 +382,11 @@ impl Tables {
 
     pub fn push_edge(&mut self, r: &EdgeRow) {
         let buf = &mut self.edges;
+        let start = buf.len();
         buf.extend_from_slice(&r.source_idx.to_le_bytes());
+        debug_assert_eq!(buf.len() - start, EDGE_TARGET_OFFSET);
         buf.extend_from_slice(&r.target_idx.to_le_bytes());
+        debug_assert_eq!(buf.len() - start, EDGE_KIND_OFFSET);
         buf.push(r.kind);
         buf.push(r.provenance);
         buf.extend_from_slice(&0u16.to_le_bytes()); // pad
@@ -379,6 +395,7 @@ impl Tables {
         push_str_ref(buf, r.metadata_json);
         push_str_ref(buf, r.source_id_str);
         push_str_ref(buf, r.target_id_str);
+        debug_assert_eq!(buf.len() - start, EDGE_ROW_SIZE);
         self.edge_count += 1;
     }
 
