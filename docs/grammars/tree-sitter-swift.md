@@ -6,14 +6,14 @@ the [alex-pinkus/tree-sitter-swift](https://github.com/alex-pinkus/tree-sitter-s
 `src/extraction/wasm/tree-sitter-swift.wasm` is built from (see
 `docs/design/swift-kernel-port-checklist.md` §Grammar prep for why the
 tarball and not the tag) — with the patch in `tree-sitter-swift.patch`
-applied to `src/scanner.c`: one change of CodeGraph's own and upstream's
+applied to `src/scanner.c`: two changes of CodeGraph's own and upstream's
 commit `0c5444e4`, which is in no release yet. Both the kernel's copy and the
 wasm are built from the patched scanner.
 
 | file | upstream sha256 | patched sha256 |
 |---|---|---|
 | `src/parser.c` | `1d332e60ec28e6b398db36e06bf05414061dfbbd3e981b33ff1edfd5159e3e08` | unchanged |
-| `src/scanner.c` | `b0abca0bb8d9e34da210ef0fac14f67c4fb40cb2625c4e51bd42ea80ac59d1b1` | `c4f30429af024fbb1f5641bf98c1dfcf1857f390a9699634e4d4baba80c222c5` |
+| `src/scanner.c` | `b0abca0bb8d9e34da210ef0fac14f67c4fb40cb2625c4e51bd42ea80ac59d1b1` | `a1fcf66ad208b0e52c69ee6e0dfe5f5dfd6ecc3eafab9a4716af5c9d818797e9` |
 
 (sha256 of the files as the tarball ships them, LF line endings. The
 `tree_sitter/` headers and `LICENSE` are the tarball's, unchanged.)
@@ -37,8 +37,8 @@ call wrapper like `try` and `await`). Both engines handle them.
 
 ## What the patch fixes
 
-The patch makes two changes to `src/scanner.c`: one of CodeGraph's own, and
-one that is upstream's, taken verbatim.
+The patch makes three changes to `src/scanner.c`: two of CodeGraph's own,
+and one that is upstream's, taken verbatim.
 
 **The out-of-memory report** (CodeGraph's). 0.7.4's
 `tree_sitter_swift_external_scanner_create` reports a failed `calloc` with
@@ -87,6 +87,18 @@ dropped on its terminator whatever the text holds, so a word still in play at
 index `k` matched a character other than 0 at `k - 1`; `RESERVED_OPS[i][k + 1]`
 is read only when `RESERVED_OPS[i][k]` is not the terminator.
 
+**A raw multi-line string** (CodeGraph's). A Swift raw multi-line string
+opens with `#"""` and closes with `"""#`. 0.7.4's `eat_raw_str_part` ended
+every raw string at the first `"` followed by its number of `#`, multi-line
+ones included, so a `#"""` string holding `"#` (a JSON line such as
+`{"body":"# A"}`) ended early and the rest of the file was misread: a method
+declared in the same type was no longer inside it. The patch records whether
+a raw string opened with `"""` (`ongoing_raw_str_multiline`); such a string
+ends only at `"""` followed by the same number of `#`. The flag is kept
+across `\#(...)` interpolation and saved with the scanner state, which grows
+from four bytes to five. Single-line raw strings end as before. The hunk also
+removes `eat_raw_str_part`'s comments. Upstream's `main` has the same bug.
+
 ## Known about the scanner
 
 `deserialize` reads the saved number of `#` of an open raw string from `const
@@ -126,12 +138,13 @@ parse the same.
 The wasm: tree-sitter-cli 0.25.10 and emsdk 4.0.4 (what the CLI's Docker
 fallback pins), on macOS (Apple silicon); never `tree-sitter generate`. Two
 builds give the same bytes: sha256
-`4ccbc2609c9f2041c05ba65d3e679a03421175ff78a69a89d06c19a249e94cbd`, 4,149,243
-bytes. The wasm it replaces (4,149,238 bytes, sha256
-`32fc07d236e211d06807e77ed0c39ceb83325a9002b4886de8b4684f33af4838`, the
-tarball with the first change alone) is rebuilt byte for byte by the same
-toolchain from those files, and every table of the new wasm
-equals its own (read through web-tree-sitter: ABI 15, 11,522 states, every node
+`6d89657debe7e155549927e4327712d236d3ad8e09cbbdcc41023956b5eef74d`, 4,149,436
+bytes. The wasm it replaces (4,149,243 bytes, sha256
+`4ccbc2609c9f2041c05ba65d3e679a03421175ff78a69a89d06c19a249e94cbd`, the
+tarball with the out-of-memory and directive changes, scanner sha256
+`c4f30429af024fbb1f5641bf98c1dfcf1857f390a9699634e4d4baba80c222c5`) is
+rebuilt byte for byte by the same toolchain from those files, and every table
+of the new wasm equals its own (read through web-tree-sitter: ABI 15, 11,522 states, every node
 kind with its named and visible flags, every field, the supertypes, and every
 next-state entry and lookahead set of every state): only the scanner's code
 differs.
@@ -153,8 +166,17 @@ differs.
   and a word) and passes the rest; on Windows the old native parser's tree
   also differed from the wasm tree on a NUL followed by a line end or by
   code.
-- The trees did not move. Over every `.swift` file of Alamofire,
-  IceCubesApp, GRDB.swift, swift-crypto, swift-composable-architecture,
+- `codegraph-kernel/src/swift_raw_string_tests.rs`: nine Swift sources with a
+  raw string before and after a method (one and two `#`, `"#` and `""##`
+  inside the string, interpolation, a plain `"""` string, single-line raw
+  strings), each extracted by the kernel; the type must still contain the
+  method. The old scanner fails the `#"""` string holding `"#`, after and
+  before the method. Through web-tree-sitter, the old wasm puts `ERROR` nodes
+  in the tree of that string (and of a `##"""` string holding `""##`, and a
+  `#"""` string holding `"#` and an interpolation); the new wasm parses all of
+  them with no error, the method inside its type.
+- The trees did not move for the directive change (#3653). Over every
+  `.swift` file of Alamofire, IceCubesApp, GRDB.swift, swift-crypto, swift-composable-architecture,
   swift-protobuf and the Swift compiler's `test` folder, and the 10 such files
   of repositories of other languages, 4,426 files in all, 636 of them with an
   error in their tree: the new wasm's tree equals the old wasm's on every
@@ -170,8 +192,9 @@ differs.
 ## When the patch can shrink
 
 When upstream releases a version that holds `0c5444e4` (a tag after 0.7.4,
-and the crate of the same version), the patch's second hunk goes with the
-move to that version, and the wasm is rebuilt from that release's tarball in
-the same change; the out-of-memory hunk stays until upstream drops its stdio
-report. A release that regenerates `parser.c` is a grammar bump with its own
-gates, not this hunk's removal.
+and the crate of the same version), upstream's hunk goes with the move to
+that version, and the wasm is rebuilt from that release's tarball in the same
+change; the out-of-memory hunk stays until upstream drops its stdio report,
+and the raw multi-line string hunks until upstream ends such a string only at
+`"""` and its `#`. A release that regenerates `parser.c` is a grammar bump
+with its own gates, not this hunk's removal.
