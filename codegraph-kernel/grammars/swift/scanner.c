@@ -987,7 +987,11 @@ static bool eat_raw_str_part(
                 advance(lexer);
                 if (lexer->lookahead == '"') {
                     advance(lexer);
-                    multiline = true;
+                    if (lexer->lookahead == '\n' || lexer->lookahead == '\r') {
+                        multiline = true;
+                    } else {
+                        last_char = '"';
+                    }
                 } else {
                     last_char = '"';
                 }

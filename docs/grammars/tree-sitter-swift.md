@@ -13,7 +13,7 @@ wasm are built from the patched scanner.
 | file | upstream sha256 | patched sha256 |
 |---|---|---|
 | `src/parser.c` | `1d332e60ec28e6b398db36e06bf05414061dfbbd3e981b33ff1edfd5159e3e08` | unchanged |
-| `src/scanner.c` | `b0abca0bb8d9e34da210ef0fac14f67c4fb40cb2625c4e51bd42ea80ac59d1b1` | `a1fcf66ad208b0e52c69ee6e0dfe5f5dfd6ecc3eafab9a4716af5c9d818797e9` |
+| `src/scanner.c` | `b0abca0bb8d9e34da210ef0fac14f67c4fb40cb2625c4e51bd42ea80ac59d1b1` | `745347561abece3e5d647f2a0c89ff94861da66ddaa6584a0eb2f84f540e41d9` |
 
 (sha256 of the files as the tarball ships them, LF line endings. The
 `tree_sitter/` headers and `LICENSE` are the tarball's, unchanged.)
@@ -96,7 +96,10 @@ declared in the same type was no longer inside it. The patch records whether
 a raw string opened with `"""` (`ongoing_raw_str_multiline`); such a string
 ends only at `"""` followed by the same number of `#`. The flag is kept
 across `\#(...)` interpolation and saved with the scanner state, which grows
-from four bytes to five. Single-line raw strings end as before. The hunk also
+from four bytes to five. As in Swift, `#"""` opens a multi-line string only
+when a line break follows the three quotes; otherwise the quotes are content
+of a single-line raw string, so `#"""#` and `#""""#` end on their own line.
+Single-line raw strings otherwise end as before. The hunk also
 removes `eat_raw_str_part`'s comments. Upstream's `main` has the same bug.
 
 ## Known about the scanner
@@ -138,11 +141,11 @@ parse the same.
 The wasm: tree-sitter-cli 0.25.10 and emsdk 4.0.4 (what the CLI's Docker
 fallback pins), on macOS (Apple silicon); never `tree-sitter generate`. Two
 builds give the same bytes: sha256
-`6d89657debe7e155549927e4327712d236d3ad8e09cbbdcc41023956b5eef74d`, 4,149,436
-bytes. The wasm it replaces (4,149,243 bytes, sha256
-`4ccbc2609c9f2041c05ba65d3e679a03421175ff78a69a89d06c19a249e94cbd`, the
-tarball with the out-of-memory and directive changes, scanner sha256
-`c4f30429af024fbb1f5641bf98c1dfcf1857f390a9699634e4d4baba80c222c5`) is
+`c60f358e2cc894f0cd9f590f1782c9cf1c0011ac97563e16430e8d285ff233bc`, 4,149,469
+bytes. The wasm it replaces (4,149,436 bytes, sha256
+`6d89657debe7e155549927e4327712d236d3ad8e09cbbdcc41023956b5eef74d`, scanner
+sha256 `a1fcf66ad208b0e52c69ee6e0dfe5f5dfd6ecc3eafab9a4716af5c9d818797e9`,
+which opened a multi-line string on any `#"""`) is
 rebuilt byte for byte by the same toolchain from those files, and every table
 of the new wasm equals its own (read through web-tree-sitter: ABI 15, 11,522 states, every node
 kind with its named and visible flags, every field, the supertypes, and every
@@ -174,7 +177,12 @@ differs.
   before the method. Through web-tree-sitter, the old wasm puts `ERROR` nodes
   in the tree of that string (and of a `##"""` string holding `""##`, and a
   `#"""` string holding `"#` and an interpolation); the new wasm parses all of
-  them with no error, the method inside its type.
+  them with no error, the method inside its type. A `#"""#`, `#""""#` or
+  `##"""##` before a method: the wasm built from scanner `a1fcf66a…` puts
+  `ERROR` nodes in the tree and the method outside its type; the new wasm
+  reads each as a one-line raw string with no error, the method inside its
+  type, and still opens a multi-line string at `#"""` and a line break (LF
+  and CRLF).
 - The trees did not move for the directive change (#3653). Over every
   `.swift` file of Alamofire, IceCubesApp, GRDB.swift, swift-crypto, swift-composable-architecture,
   swift-protobuf and the Swift compiler's `test` folder, and the 10 such files

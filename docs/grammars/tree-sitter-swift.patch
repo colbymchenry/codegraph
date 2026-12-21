@@ -16,9 +16,11 @@ tree-sitter-swift 0.7.4 (the crates.io tarball): the changes CodeGraph applies t
    The scanner records whether a raw string opened with """ (ongoing_raw_str_multiline),
    keeps the flag across \#(...) interpolation and saves it with the scanner state, which
    grows from four bytes to five. 0.7.4 ended every raw string at the first " followed by its
-   number of #, so a #""" string holding "# ended early. Single-line raw strings are
-   unchanged. eat_raw_str_part's comments are removed with this change. CodeGraph's own
-   change; upstream's main has the same bug.
+   number of #, so a #""" string holding "# ended early. As in Swift, #""" opens a
+   multi-line string only when a line break follows the three quotes; otherwise the quotes
+   are content of a single-line raw string, so #"""# and #""""# end on their own line.
+   Single-line raw strings are otherwise unchanged. eat_raw_str_part's comments are removed
+   with this change. CodeGraph's own change; upstream's main has the same bug.
 
 --- a/src/scanner.c
 +++ b/src/scanner.c
@@ -101,7 +103,7 @@ tree-sitter-swift 0.7.4 (the crates.io tarball): the changes CodeGraph applies t
          while (lexer->lookahead == '#') {
              hash_count += 1;
              advance(lexer);
-@@ -977,6 +983,15 @@
+@@ -977,6 +983,19 @@
  
          if (lexer->lookahead == '"') {
              advance(lexer);
@@ -109,7 +111,11 @@ tree-sitter-swift 0.7.4 (the crates.io tarball): the changes CodeGraph applies t
 +                advance(lexer);
 +                if (lexer->lookahead == '"') {
 +                    advance(lexer);
-+                    multiline = true;
++                    if (lexer->lookahead == '\n' || lexer->lookahead == '\r') {
++                        multiline = true;
++                    } else {
++                        last_char = '"';
++                    }
 +                } else {
 +                    last_char = '"';
 +                }
@@ -117,7 +123,7 @@ tree-sitter-swift 0.7.4 (the crates.io tarball): the changes CodeGraph applies t
          } else if (hash_count == 1) {
              lexer->mark_end(lexer);
              *symbol_result = find_possible_compiler_directive(lexer);
-@@ -984,65 +999,43 @@
+@@ -984,65 +1003,43 @@
          } else {
              return false;
          }
