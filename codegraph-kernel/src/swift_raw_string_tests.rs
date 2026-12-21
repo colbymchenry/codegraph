@@ -85,6 +85,23 @@ fn raw_strings_preserve_method_ownership() {
     private static let oracle = #"a \#(x) b"#
 }
 "####),
+        ("one_line_three_quotes", r####"struct PassageTests {
+    private static let oracle = #"""#
+    func explicitFirst() { let x = 1 }
+}
+"####),
+        ("one_line_four_quotes", r####"struct PassageTests {
+    private static let oracle = #""""#
+    func explicitFirst() { let x = 1 }
+}
+"####),
+        ("multiline_after_newline", r####"struct PassageTests {
+    private static let oracle = #"""
+    a "# b
+    """#
+    func explicitFirst() { let x = 1 }
+}
+"####),
     ];
     let mut failures = Vec::new();
     for (name, source) in cases {
