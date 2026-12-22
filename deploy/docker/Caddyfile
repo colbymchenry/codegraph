@@ -13,6 +13,8 @@
     basic_auth {
       {$CODEGRAPH_UI_USER} {$CODEGRAPH_UI_PASS_HASH}
     }
-    reverse_proxy 127.0.0.1:7318
+    reverse_proxy 127.0.0.1:7318 {
+      header_up Host 127.0.0.1:7318
+    }
   }
 }
