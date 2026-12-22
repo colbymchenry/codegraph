@@ -5130,6 +5130,28 @@ const JS_TS = new Set<string>(['typescript', 'tsx', 'javascript', 'jsx']);
 /** Languages whose identifiers resolve regardless of case. */
 export const CASE_INSENSITIVE_LANGUAGES = new Set<string>(['php', 'pascal', 'cfml', 'cfscript', 'cfquery', 'cobol', 'vbnet']);
 
+/** Languages whose methods the lookups by class (fileMethodsNamed, findOwnMethod) find in any letter case: PHP (#3297) and Pascal (#3823). */
+const CASELESS_METHOD_LANGUAGES: readonly Language[] = ['php', 'pascal'];
+
+const PASCAL_NODES_IN_ORDER = new WeakMap<Node[], Node[]>();
+
+/**
+ * The nodes a Pascal call's method name may name: those spelled so, and the
+ * Pascal ones spelled so in another case (#3823). They come in getNodesByName's
+ * order, by file and line, which decides between overloads the arguments don't
+ * tell apart; getNodesByLowerName keeps none.
+ */
+export function pascalNodesNamed(name: string, context: ResolutionContext): Node[] {
+  const found = context.getNodesByLowerName(name.toLowerCase());
+  let ordered = PASCAL_NODES_IN_ORDER.get(found);
+  if (!ordered) {
+    const before = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+    ordered = [...found].sort((a, b) => before(a.filePath, b.filePath) || a.startLine - b.startLine || before(a.id, b.id));
+    PASCAL_NODES_IN_ORDER.set(found, ordered);
+  }
+  return ordered.filter((n) => n.name === name || n.language === 'pascal');
+}
+
 /**
  * Whether a JS/TS `calls` ref is a RECEIVER-LESS call — `serialize(x)`, not
  * `this.serialize(x)` / `obj.serialize(x)`. The extractor emits `this.m()`
@@ -19354,13 +19376,14 @@ export function resolveMethodOnType(
   if (context.getMethodMatches) {
     matches = context.getMethodMatches(typeName, methodName, ref.language);
   } else {
-    const methodCandidates = context.getNodesByName(methodName);
-    const want = `${typeName}::${methodName}`;
+    const pascal = ref.language === 'pascal';
+    const methodCandidates = pascal ? pascalNodesNamed(methodName, context) : context.getNodesByName(methodName);
+    const want = pascal ? `${typeName}::${methodName}`.toLowerCase() : `${typeName}::${methodName}`;
     matches = [];
     for (const m of methodCandidates) {
       if (m.kind !== 'method') continue;
       if (!sameLanguageFamily(m.language, ref.language)) continue;
-      const qn = m.qualifiedName;
+      const qn = pascal ? m.qualifiedName.toLowerCase() : m.qualifiedName;
       if (qn === want || qn.endsWith(`::${want}`)) {
         matches.push(m);
       }
@@ -23473,14 +23496,17 @@ function lookupCalleeReturnType(
     method = parts[parts.length - 1] ?? callee;
     cls = parts.slice(0, -1).join('::');
   }
-  const candidates = context.getNodesByName(method).filter(
+  // Pascal names ignore case (#3823): `TFoo.getbar.Fill` calls `Fill` on what `GetBar` returns.
+  const pascal = ref.language === 'pascal';
+  const named = (qualifiedName: string): string => (pascal ? qualifiedName.toLowerCase() : qualifiedName);
+  const candidates = (pascal ? pascalNodesNamed(method, context) : context.getNodesByName(method)).filter(
     (n) =>
       (n.kind === 'method' || n.kind === 'function') &&
       n.language === ref.language &&
       !!n.returnType,
   );
   if (cls) {
-    const want = `${cls}::${method}`;
+    const want = named(`${cls}::${method}`);
     // The call site may name the class with MORE namespace qualification than
     // the stored node (`details::registry::instance` at the call vs
     // `registry::instance` on the node — the receiver type only carries the
@@ -23489,9 +23515,9 @@ function lookupCalleeReturnType(
     // it specific.
     const m = candidates.find(
       (n) =>
-        n.qualifiedName === want ||
-        n.qualifiedName.endsWith(`::${want}`) ||
-        want.endsWith(`::${n.qualifiedName}`),
+        named(n.qualifiedName) === want ||
+        named(n.qualifiedName).endsWith(`::${want}`) ||
+        want.endsWith(`::${named(n.qualifiedName)}`),
     );
     return m?.returnType ?? null;
   }
@@ -26350,16 +26376,16 @@ const FILE_METHODS = new WeakMap<ResolutionContext, Map<string, Map<string, Node
 
 /**
  * A file's methods named `name`. The walk up a class's supertypes asks this of
- * each one, for each method name. A PHP method's name ignores case (#3297), so
- * a PHP file answers with every spelling of it (findOwnMethod prefers the
- * exact one).
+ * each one, for each method name. A PHP or Pascal method's name ignores case
+ * (#3297, #3823), so such a file answers with every spelling of it
+ * (findOwnMethod prefers the exact one).
  */
 function fileMethodsNamed(file: string, name: string, context: ResolutionContext): Node[] {
   const methods = fileMethodMap(file, context);
   return methods.get(`\0${name.toLowerCase()}`) ?? methods.get(name) ?? [];
 }
 
-/** A file's methods by name, and a PHP one's also by `\0` and its name in lower case. */
+/** A file's methods by name, and a PHP or Pascal one's also by `\0` and its name in lower case. */
 function fileMethodMap(file: string, context: ResolutionContext): Map<string, Node[]> {
   let files = FILE_METHODS.get(context);
   if (!files) FILE_METHODS.set(context, (files = new Map()));
@@ -26375,7 +26401,7 @@ function fileMethodMap(file: string, context: ResolutionContext): Map<string, No
       if (n.kind !== 'method') continue;
       add(n.name, n);
       // Keyed apart from any real name: `\0` starts no identifier.
-      if (n.language === 'php') add(`\0${n.name.toLowerCase()}`, n);
+      if (CASELESS_METHOD_LANGUAGES.includes(n.language)) add(`\0${n.name.toLowerCase()}`, n);
     }
   }
   return methods;
@@ -26451,8 +26477,8 @@ interface SupertypeWalks {
   fileOwners: Map<string, Map<string, Set<string>>>;
   /** By method name: whether any file can hold a method under a key fileMethodsNamed reads for it (methodMayExist). */
   mayExist: Map<string, boolean>;
-  /** The names of the project's PHP methods, in lower case; null when the context cannot list them. */
-  phpMethods?: Set<string> | null;
+  /** The names of the project's PHP and Pascal methods, in lower case; null when the context cannot list them. */
+  caselessMethods?: Set<string> | null;
 }
 const SUPERTYPE_WALKS = new WeakMap<ResolutionContext, SupertypeWalks>();
 /** How many supertypes up the walk looks. */
@@ -26477,11 +26503,11 @@ function supertypeWalks(context: ResolutionContext): SupertypeWalks {
 /**
  * Whether any file can answer fileMethodsNamed(file, name) with a method: it
  * holds one of that name (getNodesByName gives it, by the same filters as
- * getNodesInFile, from which fileMethodMap reads), or a PHP one whose name in
- * lower case is name's (fileMethodMap's other key). The name is asked first;
- * the PHP methods only when it has none, and read once, through the language
- * index, all of them (the same rows as getNodeNamesOfKinds, so none is
- * missed): a project with no PHP pays nothing that grows with its size. When
+ * getNodesInFile, from which fileMethodMap reads), or a PHP or Pascal one
+ * whose name in lower case is name's (fileMethodMap's other key). The name is
+ * asked first; those methods only when it has none, and read once, through the
+ * language index, all of them (the same rows as getNodeNamesOfKinds, so none
+ * is missed): a project with neither pays nothing that grows with its size. When
  * no file can, no supertype has the method, wherever the walk goes. True when
  * the context cannot say.
  */
@@ -26490,11 +26516,13 @@ function methodMayExist(state: SupertypeWalks, name: string, context: Resolution
   if (known !== undefined) return known;
   let may = context.getNodesByName(name).some((n) => n.kind === 'method');
   if (!may) {
-    if (state.phpMethods === undefined) {
-      const php = context.getNodeNamesOfLanguageKinds?.('php', ['method']);
-      state.phpMethods = php ? new Set(php.map((n) => n.toLowerCase())) : null;
+    if (state.caselessMethods === undefined) {
+      state.caselessMethods = context.getNodeNamesOfLanguageKinds ? new Set() : null;
+      for (const language of CASELESS_METHOD_LANGUAGES) {
+        for (const n of context.getNodeNamesOfLanguageKinds?.(language, ['method']) ?? []) state.caselessMethods?.add(n.toLowerCase());
+      }
     }
-    may = state.phpMethods === null || state.phpMethods.has(name.toLowerCase());
+    may = state.caselessMethods === null || state.caselessMethods.has(name.toLowerCase());
   }
   state.mayExist.set(name, may);
   return may;
@@ -31144,7 +31172,7 @@ function matchMethodCallOn(
   // names like permissionEngine → PermissionRuleEngine.
   if (methodName) {
     const strat3 = nmTimedT('mc-byname', ref, (): ResolvedRef | null => {
-    const methodCandidates = context.getNodesByName(methodName!);
+    const methodCandidates = ref.language === 'pascal' ? pascalNodesNamed(methodName!, context) : context.getNodesByName(methodName!);
     // Ubiquitous-method ceiling (#999): a method name re-declared across a
     // vendored theme/SDK (Metronic's `init`/`update`/… on every widget) yields
     // K candidates that receiver-word overlap can't reliably disambiguate —
@@ -31158,7 +31186,7 @@ function matchMethodCallOn(
     // another package with neither it nor its package imported, is no
     // candidate at all: as if no method had its name there.
     const methods = methodCandidates.filter(
-      (n) => n.kind === 'method' && n.name === methodName &&
+      (n) => n.kind === 'method' && (n.name === methodName || ref.language === 'pascal') &&
         !(ref.language === 'kotlin' && !isKotlinExtensionInScope(n, ref, context))
     );
 
@@ -38012,12 +38040,12 @@ function findOwnMethod(nodesInFile: Node[], classNode: Node, methodName: string,
   const found =
     methods.find((n) => n.qualifiedName === exact) ??
     methods.find((n) => n.qualifiedName === byName || n.qualifiedName.endsWith(`::${byName}`));
-  if (found || classNode.language !== 'php') return found;
-  // PHP reads a method name without regard to case (#3297): `$c->GetRate()`
-  // calls `getRate()`. Try each spelling the file declares for it.
+  if (found || !CASELESS_METHOD_LANGUAGES.includes(classNode.language)) return found;
+  // PHP and Pascal read a method name without regard to case (#3297, #3823):
+  // `$c->GetRate()` calls `getRate()`. Try each spelling the file declares for it.
   const lower = methodName.toLowerCase();
   const spellings = new Set(nodesInFile
-    .filter((n) => n.kind === 'method' && n.language === 'php' && n.name !== methodName && n.name.toLowerCase() === lower)
+    .filter((n) => n.kind === 'method' && n.language === classNode.language && n.name !== methodName && n.name.toLowerCase() === lower)
     .map((n) => n.name));
   for (const declared of spellings) {
     const own = findOwnMethod(nodesInFile, classNode, declared, kind);
