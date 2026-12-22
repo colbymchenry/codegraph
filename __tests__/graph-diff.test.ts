@@ -140,8 +140,22 @@ import fs from 'fs';\nimport x from '@/x.json';\nconst path = './not-an-import.j
     ['./dat', null],
     ['./gone/data.json', null],
     ['../../outside.json', null],
+    // A name another file only begins with: a test, or a copy kept beside it.
+    ['./view.test', null],
+    ['./data', 'src/data.json'],
+    ['./data.json.bak', null],
+    ['./polyfill', null],
+    ['./native', 'src/native.ios.ts'],
+    ['./types', 'src/types.d.ts'],
+    // A folder without an index or a manifest is no module.
+    ['./config', null],
+    ['./config/', 'src/config'],
+    ['./pkg', 'src/pkg'],
   ])('%s from src/app.ts', (spec, found) => {
-    const files = new Set(['top.css', 'src/app.ts', 'src/data.json', 'src/view.tsx', 'src/sub/index.ts']);
+    const files = new Set([
+      'top.css', 'src/app.ts', 'src/data.json', 'src/view.tsx', 'src/sub/index.ts', 'src/polyfill.test.js',
+      'src/native.ios.ts', 'src/types.d.ts', 'src/config/dev.json', 'src/pkg/package.json',
+    ]);
     expect(reachedPath('src/app.ts', spec, { files, aliases: new Map() })).toBe(found);
   });
 

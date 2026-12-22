@@ -338,6 +338,33 @@ describe('codegraph diff', () => {
         expect(report('move-test', 'more-json')).toEqual(['delete-vs-edit lib.test.ts (file)']);
       });
 
+      it('does not take a file of a longer name, or a folder with no index, for the one imported', () => {
+        const need = (spec: string) => ({ 'worker.js': `require('${spec}');\nmodule.exports = 1;\n` });
+        write('polyfill.js', 'global.ready = true;\n');
+        write('polyfill.test.js', "console.log('test');\n");
+        write('config.json', '{"port":1}\n');
+        commitAll('a polyfill and a config');
+        git('checkout', '-q', '-b', 'move-polyfill', 'main');
+        fs.mkdirSync(path.join(dir, 'lib'));
+        git('mv', 'polyfill.js', 'lib/polyfill.js');
+        commitAll('move the polyfill, not its test');
+        git('checkout', '-q', '-b', 'split-config', 'main');
+        fs.mkdirSync(path.join(dir, 'config'));
+        git('mv', 'config.json', 'config/dev.json');
+        write('config/prod.json', '{"port":2}\n');
+        commitAll('split the config');
+        git('checkout', '-q', '-b', 'config-index', 'split-config');
+        write('config/index.js', "module.exports = require('./dev.json');\n");
+        commitAll('and give it an index');
+        git('checkout', '-q', 'main');
+        branch('need-polyfill', need('./polyfill'));
+        branch('need-config', need('./config'));
+
+        expect(report('move-polyfill', 'need-polyfill')).toEqual(['broken-caller polyfill.js (file)']);
+        expect(report('split-config', 'need-config')).toEqual(['broken-caller config.json (file)']);
+        expect(report('config-index', 'need-config')).toEqual([]);
+      });
+
       it('reports a call of a removed method that another class of that name still has', () => {
         const store = (body: string) => `export class Store {\n${body}  size() { return 0; }\n}\n`;
         const one = "  one(id: string) { return id; }\n";

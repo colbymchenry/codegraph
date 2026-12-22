@@ -85,16 +85,27 @@ export function reachedPath(fromFile: string, spec: string, tree: FileTree): str
 function pathAt(at: string, files: ReadonlySet<string>): string | null {
   const folders = foldersOf(files);
   const target = at.replace(/(.)\/$/, '$1');
-  if (folders.has(target)) return target;
+  const inside = folders.get(target);
+  // A folder is imported through its index or its manifest; `../` and `./dir/` name the folder itself.
+  const asFolder = at === '.' || at.endsWith('/');
+  if (inside && (asFolder || [...inside].some((e) => e === 'package.json' || /^index\.[^.]+$/.test(e)))) return target;
   const folder = path.posix.dirname(target);
   const name = path.posix.basename(target);
   const source = name.replace(/\.([cm]?)jsx?$/, '.$1ts');
   const entries = folders.get(folder) ?? new Set<string>();
-  const found = entries.has(name)
-    ? name
-    : [...entries].find((e) => e.startsWith(`${name}.`) || (source !== name && (e === source || e === `${source}x`)));
+  const found =
+    entries.has(name) && !inside
+      ? name
+      : [...entries].find(
+          (e) =>
+            (e.startsWith(`${name}.`) && LEFT_OUT.test(e.slice(name.length))) ||
+            (source !== name && (e === source || e === `${source}x`)),
+        );
   return found === undefined ? null : path.posix.join(folder, found);
 }
+
+/** What an import may leave out of a file's name: one extension, maybe after a platform (`.ios.js`) or `.d`. */
+const LEFT_OUT = /^(?:\.(?:ios|android|native|web|d))?\.[^.]+$/;
 
 const foldersByTree = new WeakMap<ReadonlySet<string>, Map<string, Set<string>>>();
 
