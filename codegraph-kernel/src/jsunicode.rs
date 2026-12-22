@@ -15,6 +15,7 @@
 //! to the reference. A pattern compiled into a static (`jsre!`) keeps what it
 //! was compiled with, so the version is set before the first one is reached.
 
+use crate::jsunicode_canon as canon_gen;
 use crate::jsunicode_tables as gen;
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -28,6 +29,28 @@ pub struct Tables {
     upper: Vec<(u32, String)>,
     props: Vec<(&'static str, Vec<(u32, u32)>)>,
     space: Vec<(u32, u32)>,
+    /// Canonicalize of every unit (`i` without `u`), when a table is held for this version.
+    canon: Option<Vec<u16>>,
+    /// The culprits of this version (`jsunicode_canon`): see `culprits`.
+    culprits: &'static [u16],
+}
+
+/// The table `jsunicode_canon` holds for `version`; None when it holds none (it refuses the
+/// `i` sets with a non-ASCII unit, as for a V8 the proof has not run under).
+fn canon_version(version: &str) -> Option<&'static canon_gen::CanonVersion> {
+    canon_gen::VERSIONS.iter().find(|v| v.version == version)
+}
+
+/// The Canonicalize table of `version`, expanded to one entry per unit.
+fn canon_for(version: &str) -> Option<Vec<u16>> {
+    let held = canon_version(version)?;
+    let mut table: Vec<u16> = (0..=0xFFFF).collect();
+    for &(lo, hi, delta) in held.ranges {
+        for x in lo..=hi {
+            table[x as usize] = (x as i32 + delta) as u16;
+        }
+    }
+    Some(table)
 }
 
 fn toggle(base: &[(u32, u32)], flips: &[(u32, u32)]) -> Vec<(u32, u32)> {
@@ -76,6 +99,8 @@ fn build(version: &str) -> Option<Tables> {
             upper: own(gen::BASE_UPPER),
             props: gen::PROPS.iter().zip(gen::BASE_PROPS).map(|(&n, &r)| (n, r.to_vec())).collect(),
             space: gen::BASE_SPACE.to_vec(),
+            canon: canon_for(gen::BASE_VERSION),
+            culprits: canon_version(gen::BASE_VERSION).map_or(&[], |v| v.culprits),
         });
     }
     let d = gen::DIFFS.iter().find(|d| d.version == version)?;
@@ -85,6 +110,8 @@ fn build(version: &str) -> Option<Tables> {
         upper: apply_map(gen::BASE_UPPER, d.upper),
         props: gen::PROPS.iter().zip(gen::BASE_PROPS).zip(d.props).map(|((&n, &r), &f)| (n, toggle(r, f))).collect(),
         space: toggle(gen::BASE_SPACE, d.space),
+        canon: canon_for(d.version),
+        culprits: canon_version(d.version).map_or(&[], |v| v.culprits),
     })
 }
 
@@ -146,6 +173,16 @@ impl Tables {
     /// JavaScript's `\s` in this version.
     pub fn space(&self) -> &[(u32, u32)] {
         &self.space
+    }
+    /// Canonicalize (`i` without `u`) of every unit, one entry per unit (index
+    /// = unit); None when no table is held for this version.
+    pub fn canon_table(&self) -> Option<&[u16]> {
+        self.canon.as_deref()
+    }
+    /// The culprits of this version: the units whose V8 match class is themselves alone, and
+    /// which regress (with its own `i`) disagrees with V8 about in a back reference; ascending.
+    pub fn culprits(&self) -> &'static [u16] {
+        self.culprits
     }
     /// The properties held.
     pub fn property_names(&self) -> Vec<&'static str> {

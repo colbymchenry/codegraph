@@ -57,6 +57,9 @@ const namesakes = (extension, file) => {
   return { files, main: `test/t0.${extension}` };
 };
 const hex = () => '0f3a'.repeat(Math.floor(bytes / 4));
+// A Go package with a method Add and a method Done on T, for the cases that call them.
+const GO_MOD = 'module example.com/big\n\ngo 1.22\n';
+const GO_HEAD = 'package big\n\ntype T struct{}\n\nfunc (t *T) Add(x any) {}\nfunc (t *T) Done() {}\nfunc (t *T) Run(name string, f func(t *T)) {}\nfunc newB(p *T) *T { return p }\n\n';
 
 const CASES = {
   // --- languages -----------------------------------------------------------------------------
@@ -468,6 +471,13 @@ Object.assign(CASES, {
     const parts = Array.from({ length: holders }, (_, k) => `${name(k)}={${Array.from({ length: Math.max(0, Math.min(per, n - k * per)) }, (_, x) => member(k * per + x)).join('')}z:0}`);
     return { files: { 'package.json': '{"name":"big"}\n', 'web/main.dart.js': `(function dartProgram(){var ${parts.join(',')}\n${name(1)}.m${per}(0)})()\n` }, main: 'web/main.dart.js' };
   },
+  // Go functions that each declare a local of the same name and call methods on it. Each use
+  // found every declaration of the name, and each declaration's scope was a search that ran on
+  // to the end of the file: a file of them grew as declarations times size. The same shape with
+  // a parameter of the same name in each function, and with closures that each declare one.
+  'go/same-named-locals': () => ({ files: { 'go.mod': GO_MOD, 'big.go': fill((i) => `func F${i}(p *T) {\n\tb := newB(p)\n\tb.Add(p)\n\tb.Done()\n}\n\n`, GO_HEAD) }, main: 'big.go' }),
+  'go/same-named-params': () => ({ files: { 'go.mod': GO_MOD, 'big.go': fill((i) => `func Test${i}(t *T) {\n\tt.Add(${i})\n\tt.Done()\n}\n\n`, GO_HEAD) }, main: 'big.go' }),
+  'go/subtests': () => ({ files: { 'go.mod': GO_MOD, 'big.go': fill((i) => `\tt.Run("c${i}", func(t *T) {\n\t\tt.Add(${i})\n\t})\n`, GO_HEAD + 'func TestAll(t *T) {\n', '}\n') }, main: 'big.go' }),
   'c/fnptr-table': () => {
     const n = count(75);
     return one('src/big.c', `struct op { const char *name; int (*run)(int); };\n\n${Array.from({ length: n }, (_, i) => `static int op${i}(int x) { return x + ${i}; }\n`).join('')}\nstatic const struct op OPS[] = {\n${Array.from({ length: n }, (_, i) => `  {"op${i}", op${i}},\n`).join('')}};\n\nint dispatch(int i, int x) {\n  return OPS[i].run(x);\n}\n`);

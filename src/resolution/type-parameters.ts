@@ -18,6 +18,7 @@ import type { Node } from '../types';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
 import { escapeRegExp } from '../utils';
 import { nodesAroundLine } from './nodes-around';
+import { dropKernelSeamMemos, routedGate } from './kernel-route';
 
 const GENERIC_LANGUAGES: ReadonlySet<string> = new Set([
   'scala', 'java', 'kotlin', 'csharp', 'typescript', 'tsx', 'swift', 'rust', 'dart', 'go', 'cpp', 'vbnet', 'arkts',
@@ -40,6 +41,7 @@ const memos = new WeakMap<ResolutionContext, Map<string, ReadonlyMap<string, str
 export function clearTypeParameterMemos(context: ResolutionContext): void {
   memos.delete(context);
   valueMemos.delete(context);
+  dropKernelSeamMemos(context, 1);
 }
 
 /**
@@ -48,7 +50,7 @@ export function clearTypeParameterMemos(context: ResolutionContext): void {
  * parameter of the enclosing `def` (`f(a)` where `f: A => B` is the def's own
  * argument; cats bound 846 such calls to a case class's `f` field).
  */
-export function gateTypeParameter(resolved: ResolvedRef | null, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+export function gateTypeParameterReference(resolved: ResolvedRef | null, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   if (!resolved) return resolved;
   let result = resolved;
   if (ref.language === 'scala' && (ref.referenceKind === 'calls' || ref.referenceKind === 'references') &&
@@ -96,6 +98,29 @@ export function gateTypeParameter(resolved: ResolvedRef | null, ref: UnresolvedR
   }
   return result;
 }
+
+/**
+ * Whether `gateTypeParameterReference` can answer anything but `resolved`
+ * itself, from the reference alone: a Scala reference always (its value
+ * parameters, members out of scope); a C++ name qualified by a name; a type
+ * reference of a generic language whose name is capitalized. Every other call
+ * returns `result`, which is `resolved` for every language but Scala.
+ */
+function mayGateTypeParameter(resolved: ResolvedRef | null, ref: UnresolvedRef): boolean {
+  if (!resolved) return false;
+  if (ref.language === 'scala') return true;
+  if (ref.language === 'cpp' && /^[A-Za-z_]\w*::/.test(ref.referenceName)) return true;
+  return GENERIC_LANGUAGES.has(ref.language) && TYPE_REF_KINDS.has(ref.referenceKind) && /^[A-Z][A-Za-z0-9_]*$/.test(ref.referenceName);
+}
+
+/**
+ * `gateTypeParameterReference`, answered by the native kernel's port where it
+ * has one (codegraph-kernel/src/resolve/type_parameters.rs; the gate form of
+ * kernel-route.ts). The gate is its first refusals that read the reference
+ * alone (`mayGateTypeParameter`); check mode holds every call it keeps back to
+ * the very object.
+ */
+export const gateTypeParameter = routedGate('gateTypeParameter', mayGateTypeParameter, gateTypeParameterReference);
 
 /** Whether the resolved target is a member of the class a C++ template parameter defaults to (`= TcParser`, `= std::allocator<T>`). */
 function isMemberOfDefault(result: ResolvedRef, fallback: string | undefined, context: ResolutionContext): boolean {

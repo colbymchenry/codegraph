@@ -29,6 +29,7 @@ import type { Node } from '../types';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
 import { escapeRegExp, maxOf } from '../utils';
 import { nodesAroundLine, nodesNamed } from './nodes-around';
+import { dropKernelSeamMemos, routed, routedGate } from './kernel-route';
 
 const TYPE_KINDS: ReadonlySet<Node['kind']> = new Set<Node['kind']>(['class', 'struct', 'enum', 'interface', 'protocol', 'type_alias']);
 
@@ -57,6 +58,7 @@ function memoFor(context: ResolutionContext): Memo {
 /** Drop the memos (see ReferenceResolver.clearCaches). */
 export function clearSwiftTypeVisibility(context: ResolutionContext): void {
   memos.delete(context);
+  dropKernelSeamMemos(context, 4);
 }
 
 /** Is this Swift node an `extension` of a type rather than its declaration? */
@@ -390,7 +392,7 @@ function declarationFor(name: string, written: string, ref: UnresolvedRef, from:
  * to the type on that path, and a bare name of a nested type out of its
  * scope to one in scope — or the reference is left unresolved.
  */
-export function gateSwiftTypeTarget(result: ResolvedRef | null, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+export function gateSwiftTypeTargetReference(result: ResolvedRef | null, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   if (!result || ref.language !== 'swift' || ref.referenceKind === 'imports') return result;
   const target = context.getNodeById?.(result.targetNodeId);
   if (!target || target.language !== 'swift' || !TYPE_KINDS.has(target.kind)) return result;
@@ -408,6 +410,18 @@ export function gateSwiftTypeTarget(result: ResolvedRef | null, ref: UnresolvedR
   if (!declared) return null;
   return declared.id === result.targetNodeId ? result : { ...result, targetNodeId: declared.id };
 }
+
+/**
+ * `gateSwiftTypeTargetReference`, answered by the native kernel's port where
+ * it has one (codegraph-kernel/src/resolve/swift_type_visibility.rs; the gate
+ * form of kernel-route.ts). The gate is its first refusal: a null result, a
+ * reference that is not Swift, or an import.
+ */
+export const gateSwiftTypeTarget = routedGate(
+  'gateSwiftTypeTarget',
+  (result, ref) => !!result && ref.language === 'swift' && ref.referenceKind !== 'imports',
+  gateSwiftTypeTargetReference,
+);
 
 /**
  * A call through a type path, `API.PackageController.GetRoute.query` — at
@@ -428,7 +442,7 @@ const PATH_MEMBER_KINDS: ReadonlySet<Node['kind']> = new Set<Node['kind']>(['met
  * qualifier (`Vapor.HTTPStatus`) still fits. No type on the path, or two,
  * leaves the call unresolved.
  */
-export function resolveSwiftTypePathCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+export function resolveSwiftTypePathCallReference(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   const name = ref.referenceName;
   const dot = name.lastIndexOf('.');
   const member = name.slice(dot + 1);
@@ -467,6 +481,14 @@ export function resolveSwiftTypePathCall(ref: UnresolvedRef, context: Resolution
   const target = fit.reduce((a, b) => (a.filePath < b.filePath || (a.filePath === b.filePath && a.startLine <= b.startLine) ? a : b));
   return { original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: 'qualified-name' };
 }
+
+/**
+ * `resolveSwiftTypePathCallReference`, answered by the native kernel's port
+ * where it has one (swift_type_visibility.rs). No first refusal reads the
+ * reference alone (every answer asks the context), so the gate passes every
+ * call; the name matcher calls it only for a name `SWIFT_TYPE_PATH_CALL` matches.
+ */
+export const resolveSwiftTypePathCall = routed('resolveSwiftTypePathCall', () => true, resolveSwiftTypePathCallReference, null);
 
 /** Is this case declared in a `@Reducer enum`? */
 function isReducerEnum(member: Node, context: ResolutionContext): boolean {

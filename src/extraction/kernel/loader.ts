@@ -373,6 +373,31 @@ export interface KernelModule {
     c: string,
     host: (code: number, a: string | null, b: string | null, c: string | null) => unknown
   ): Buffer;
+  /**
+   * Run a JSON-form function (the rest of the import resolver, `routedJson` in kernel-route.ts) with its
+   * arguments past the reference and the context as a JSON list: `serial` the
+   * hand-over of a function of a reference, 0 for one of none. The record:
+   * a tag (0 a value, 1 `undefined`, 5 defer), the JSON or the reason, the effects.
+   */
+  resolveRunJson?(
+    session: number,
+    serial: number,
+    keeps: boolean,
+    view: number,
+    textView: number,
+    epoch: number,
+    generation: number,
+    presence: number,
+    id: number,
+    args: string,
+    host: (code: number, a: string | null, b: string | null, c: string | null) => unknown
+  ): Buffer;
+  /** Test support: the rest of the import resolver's branch counts since the last read (read and reset), when `CODEGRAPH_KERNEL_RESOLVE_BRANCHES=1` was set at load; `{}` otherwise. */
+  debugResolveRestBranches?(): string;
+  /** Test support (the rest of the import resolver): the functions on a context given as data, call after call (see lib.rs). */
+  debugResolveRestOnData?(context: string, calls: string): string;
+  /** Test support (the rest of the import resolver): the milliseconds those calls take on data, `[ms, answers]`. */
+  debugResolveRestTime?(context: string, calls: string): number[];
   /** The reference dropped the import resolver's memos of a context object (`clearImportResolverMemos`). */
   resolveDropImportMemos?(session: number, view: number): void;
   /** The resolver dropped every view of a session but its own context (`clearCaches`). */
@@ -387,6 +412,77 @@ export interface KernelModule {
   resolveCheckSwap?(session: number): void;
   /** Check mode, after the kernel's run: the entries taken out come back (`keepReference`) or go. */
   resolveCheckEnd?(session: number, keepReference: boolean): void;
+  // The gate form (`routedGate`) and the seam gates' memos.
+  /**
+   * Run a gate (`routedGate`: a function of a resolved result, the reference
+   * and a context) on the result's target, confidence and `resolvedBy`, for
+   * the session's current reference. The record: a tag (0 keep, 1 null, 6 a
+   * retarget, 5 defer), then the retarget's id, flags, confidence and
+   * `resolvedBy`, or the reason; then the writes and the effects.
+   */
+  resolveRunGate?(
+    session: number,
+    serial: number,
+    keeps: boolean,
+    view: number,
+    textView: number,
+    epoch: number,
+    generation: number,
+    presence: number,
+    id: number,
+    targetNodeId: string,
+    confidence: number,
+    resolvedBy: string,
+    host: (code: number, a: string | null, b: string | null, c: string | null) => unknown
+  ): Buffer;
+  /** The reference dropped one gate module's memos of a context object (`mask`: 1 type parameters, 2 Python overloads, 4 Swift types). */
+  resolveDropSeamMemos?(session: number, view: number, mask: number): void;
+  /** The resolver let go of every view of a session but its own context: their seam memos go. */
+  resolveDropSeamMemosExcept?(session: number, keepView: number): void;
+  /** Test support: how often each branch of the seam gates answered on this thread, JSON; `reset` starts again. */
+  debugResolveSeamBranches?(reset: boolean): string;
+  /** Count the seam gates' branches on the calling thread (off by default). */
+  resolveSeamBranchCounting?(on: boolean): void;
+  /** Test support: each view's seam memo entries, JSON `[[view, [typeParameters, python, swift]], …]`. */
+  debugResolveSeamMemoSizes?(session: number): string;
+  /** Test support: a gate on a context given as data, a list of `[reference, result]` calls on one context; the answers as JSON. */
+  debugResolveGateOnData?(id: number, calls: string, context: string): string;
+  /** Test support: a seam gates' leaf (`swiftExtendedConformances`, `isSwiftExtension`, `typeParametersInScope`) on data, a JSON list of node ids on one context. */
+  debugResolveLeafOnData?(name: string, ids: string, context: string): string;
+  /** Test support: override filters (override_parameters.rs) run through a host context or on data. */
+  debugResolveOverrideFilterNew?(): number;
+  debugResolveOverrideFilterCall?(
+    id: number,
+    presence: number,
+    nodes: Buffer,
+    host: (code: number, a: string | null, b: string | null, c: string | null) => unknown
+  ): string;
+  debugResolveOverrideFilterDrop?(id: number): number[];
+  debugResolveOverrideFilterOnData?(context: string, calls: string): string;
+  // ---- pascal-scope.ts ----
+  /** A Pascal call of a view deferred: the view is marked (its later calls defer); with `exportHistory`, its history memos as JSON. */
+  resolvePascalHandOver?(session: number, view: number, exportHistory: boolean): string;
+  /** The reference dropped the Pascal scope's memos of a context object (`clearPascalScopeMemos`). */
+  resolveDropPascalMemos?(session: number, view: number): void;
+  /** The resolver dropped every view of a session but its own context: their Pascal memos go. */
+  resolveDropPascalMemosExcept?(session: number, keepView: number): void;
+  /** Test support: per view of a session, the entries its Pascal memos hold, JSON `[[view, entries], …]`. */
+  debugResolvePascalMemos?(session: number): string;
+  /** Proof support: the branches the Pascal port answered through on this thread since the last call, JSON (then reset). */
+  debugResolvePascalBranches?(): string;
+  /** `gatePascalCall` in the kernel for the session's current reference (a debug step beside the route's `resolveRunGate`: the test file's and the replay's tool), JSON. */
+  debugResolvePascalGate?(
+    session: number,
+    serial: number,
+    keeps: boolean,
+    view: number,
+    textView: number,
+    epoch: number,
+    generation: number,
+    presence: number,
+    result: string,
+    host: (code: number, a: string | null, b: string | null, c: string | null) => unknown
+  ): string;
   /** Test support: `resolveViaImport`'s memos of a session, `[views holding any, entries]`. */
   debugResolveViaMemoSize?(session: number): number[];
   /** Test support: the keys of `resolveViaImport`'s keyed memos per view of a session, JSON `[[view, [key, …]], …]`. */

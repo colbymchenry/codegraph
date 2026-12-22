@@ -406,6 +406,26 @@ pub trait Context {
     fn failed(&self) -> bool {
         false
     }
+
+    // ---- The seam gates (resolve/seam_gates.rs) ----
+
+    /// The memos of type-parameters.ts, python-overloads.ts and
+    /// swift-type-visibility.ts for this context object, kept as long as the
+    /// reference keeps its own (until the module's clear function, or the
+    /// resolver lets go of the view); `None` for a context that keeps none
+    /// (each call then starts from empty memos).
+    fn seam_memos(&self) -> Option<Rc<super::seam_gates::SeamMemos>> {
+        None
+    }
+
+    // ---- pascal-scope.ts (resolve/pascal_scope.rs) ----
+
+    /// The Pascal scope's memos of this context object (`PascalMemos`), kept
+    /// as long as the reference keeps its own (until `clearPascalScopeMemos`,
+    /// or the view goes); `None` for a context that keeps nothing.
+    fn pascal_memos(&self) -> Option<Rc<super::pascal_scope::PascalMemos>> {
+        None
+    }
 }
 
 /// The host functions (unported dependencies, and the process values a port
@@ -414,7 +434,7 @@ pub trait Context {
 /// `process.cwd()` and `process.env['=' + device]` for Node's `path` (jspath.rs).
 /// The rest are the name matcher's functions `resolveViaImport` calls (RES-5),
 /// until the name-matching packages port them.
-pub const HELPERS: [&str; 16] = [
+pub const HELPERS: [&str; 20] = [
     "resolveCppAliasedType",
     "processCwd",
     "driveCwd",
@@ -431,6 +451,11 @@ pub const HELPERS: [&str; 16] = [
     "retargetSelfOverload",
     "rustPathTarget",
     "tsImportedTypeFile",
+    // The rest of the import resolver (import_rest.rs): what it calls of the name matcher.
+    "tsGlobalScope",
+    "isRustNameFromStd",
+    "jsReceiverTypeFile",
+    "inferLocalReceiverType",
 ];
 pub const HELPER_BASE: u32 = 64;
 
@@ -451,6 +476,11 @@ pub enum Helper {
     RetargetSelfOverload,
     RustPathTarget,
     TsImportedTypeFile,
+    // The rest of the import resolver.
+    TsGlobalScope,
+    IsRustNameFromStd,
+    JsReceiverTypeFile,
+    InferLocalReceiverType,
 }
 
 impl Helper {
@@ -473,6 +503,10 @@ impl Helper {
             RetargetSelfOverload,
             RustPathTarget,
             TsImportedTypeFile,
+            TsGlobalScope,
+            IsRustNameFromStd,
+            JsReceiverTypeFile,
+            InferLocalReceiverType,
         ]
         .into_iter()
         .find(|h| h.name() == name)
