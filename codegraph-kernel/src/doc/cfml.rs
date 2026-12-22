@@ -998,17 +998,50 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// `delegateQueryTag`: a `<cfquery>` body's references, read as a cfquery part.
+    /// `delegateQueryTag`: a `<cfquery>` body's nodes and references, read as a cfquery part.
     fn delegate_query_tag(&mut self, tag: ts::Node, parent: u32) -> Result<(), String> {
         let Some(content) = first_named(tag, &["cf_query_content"]) else { return Ok(()) };
         let (a, b) = js_substring(si(content), ei(content));
         let start_line = row(content);
+        let start_col = col(content);
         let sql = self.text.string(a, b);
         let part = read_part(self.file_path, &sql, "cfquery")?.result;
         let file_kind = self.k.file;
         let ids: Vec<String> = part.nodes.iter().map(|n| n.id.clone()).collect();
         let inner_file: Option<String> = part.nodes.iter().find(|n| n.kind == file_kind).map(|n| n.id.clone());
+
+        let scope_id = &self.out.nodes[parent as usize].id;
+        let found = &self.out.nodes[self.first_row[scope_id] as usize];
+        let prefix = if found.kind == self.k.file {
+            String::new()
+        } else if found.kind == self.k.method {
+            found.qualified_name.clone()
+        } else {
+            found.name.clone()
+        };
+
+        for mut node in part.nodes {
+            if node.kind == file_kind {
+                continue;
+            }
+            if node.start_line == 1 {
+                node.start_column += start_col as u32;
+            }
+            if node.end_line == 1 {
+                node.end_column += start_col as u32;
+            }
+            node.start_line += start_line as u32;
+            node.end_line += start_line as u32;
+            node.qualified_name = if prefix.is_empty() { node.name.clone() } else { format!("{prefix}::{}", node.name) };
+            let kind_name = crate::buffers::NODE_KINDS[node.kind as usize];
+            node.id = self.ids.generate(self.file_path, kind_name, &node.name, node.start_line, node.start_column);
+            let r = self.push_node(node);
+            self.contains(parent, r);
+        }
         for mut rf in part.refs {
+            if rf.line == 1 && rf.kind == self.k.imports {
+                rf.column += start_col as u32;
+            }
             rf.line += start_line as u32;
             rf.file_path = true;
             rf.language = REF_LANG_FILE;

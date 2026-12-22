@@ -491,8 +491,7 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
     // TreeSitterExtractor.extract: a tree with an error that gave no symbol
     // carries the reference's parse warning. Every node but the file node is
     // a symbol (an import too); cfscript and cfquery have no re-export
-    // imports to discount. A cfquery part never makes a symbol, so every one
-    // whose tree has an error carries it.
+    // imports to discount.
     let errors = if tree.root_node().has_error() && w.tables.node_count <= 1 {
         w.arena.put(&crate::tree::no_symbols_warning(file_path))
     } else {
@@ -676,8 +675,9 @@ impl<'t> Walker<'t> {
         // object literals outside TS/JS (ownsObjectLiterals), and
         // extractModuleValueMembers stops at the same test — a no-op.
         if self.query {
-            // cfqueryExtractor: every type list empty but callTypes.
+            // cfqueryExtractor: importTypes (`<cfinclude>`), callTypes, instantiations.
             match kind {
+                "cf_selfclose_tag" => self.extract_import(node),
                 "call_expression" => self.extract_call(node),
                 _ if is_instantiation_kind(kind) => self.extract_instantiation(node),
                 _ => {}
@@ -1085,6 +1085,93 @@ impl<'t> Walker<'t> {
                     (None, Some(a)) => self.template_argument(a),
                     _ => None,
                 }
+            }
+            "cf_selfclose_tag" => {
+                // `<cfinclude template="path/to/file.cfm">` inside a `<cfquery>` body (#3817).
+                let text = self.text(node);
+                let bytes = text.as_bytes();
+                if bytes.len() < 10
+                    || !bytes[..10].eq_ignore_ascii_case(b"<cfinclude")
+                    || bytes.get(10).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                {
+                    return None;
+                }
+                let mut attrs: Vec<Node<'t>> = Vec::new();
+                let mut cursor = node.walk();
+                if cursor.goto_first_child() {
+                    loop {
+                        let child = cursor.node();
+                        if child.is_named() {
+                            match child.kind() {
+                                "cf_attribute" => attrs.push(child),
+                                "cf_tag_attributes" => {
+                                    let mut inner = child.walk();
+                                    if inner.goto_first_child() {
+                                        loop {
+                                            let c = inner.node();
+                                            if c.is_named() && c.kind() == "cf_attribute" {
+                                                attrs.push(c);
+                                            }
+                                            if !inner.goto_next_sibling() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !cursor.goto_next_sibling() {
+                            break;
+                        }
+                    }
+                }
+                for attr in attrs {
+                    let mut name_node: Option<Node<'t>> = None;
+                    let mut wrapper: Option<Node<'t>> = None;
+                    let mut c = attr.walk();
+                    if c.goto_first_child() {
+                        loop {
+                            let ch = c.node();
+                            if ch.is_named() {
+                                if name_node.is_none() && ch.kind() == "cf_attribute_name" {
+                                    name_node = Some(ch);
+                                }
+                                if wrapper.is_none()
+                                    && matches!(ch.kind(), "quoted_cf_attribute_value" | "cf_attribute_value")
+                                {
+                                    wrapper = Some(ch);
+                                }
+                            }
+                            if !c.goto_next_sibling() {
+                                break;
+                            }
+                        }
+                    }
+                    let Some(name_node) = name_node else { continue };
+                    if !lower_eq(self.text(name_node), "template") {
+                        continue;
+                    }
+                    let Some(wrapper) = wrapper else { return None };
+                    if wrapper.named_child_count() != 1 {
+                        return None;
+                    }
+                    let mut wc = wrapper.walk();
+                    if wc.goto_first_child() {
+                        loop {
+                            let ch = wc.node();
+                            if ch.is_named() && ch.kind() == "attribute_value" {
+                                let template = js_trim(self.text(ch));
+                                return if template.is_empty() { None } else { Some(template.to_string()) };
+                            }
+                            if !wc.goto_next_sibling() {
+                                break;
+                            }
+                        }
+                    }
+                    return None;
+                }
+                None
             }
             "call_expression" => {
                 if self.is_cf_include_call(node) {

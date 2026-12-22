@@ -933,12 +933,10 @@ export class CfmlExtractor {
   /**
    * Delegate a `<cfquery>...</cfquery>` tag's SQL body to the `cfquery` grammar.
    * `#hash#` expressions inside the SQL (e.g. `#getCurrentUser().getId()#` in a
-   * WHERE clause) are real CFML calls/references — tree-sitter-cfml's `cfquery`
-   * grammar parses them structurally (same `call_expression`/`member_expression`
-   * shape as cfscript), so without this delegation they're silently dropped as
-   * opaque SQL text. The grammar models no other symbols, so only call/reference
-   * extraction is relevant here — unlike `delegateScriptTag`, there are no nodes
-   * or contains-edges to merge.
+   * WHERE clause) are real CFML calls/references, and `<cfinclude template="…">`
+   * tags inside the SQL (#3817) are real template includes — tree-sitter-cfml's
+   * `cfquery` grammar parses both structurally, so without this delegation
+   * they're silently dropped as opaque SQL text.
    */
   private delegateQueryTag(queryTag: SyntaxNode, parentId: string | undefined): void {
     const content = queryTag.namedChildren.find((c: SyntaxNode) => c.type === 'cf_query_content');
@@ -946,11 +944,29 @@ export class CfmlExtractor {
 
     const sql = this.source.substring(content.startIndex, content.endIndex);
     const startLine = content.startPosition.row;
+    const startColumn = content.startPosition.column;
 
     const result = this.extractGrammar(sql, 'cfquery');
 
     const innerFileNodeId = result.nodes.find((n) => n.kind === 'file')?.id;
+    const scope = parentId ? this.nodes.find((n) => n.id === parentId) : undefined;
+    const prefix = !scope || scope.kind === 'file' ? '' : scope.kind === 'method' ? scope.qualifiedName : scope.name;
+    for (const node of result.nodes) {
+      if (node.kind === 'file') continue;
+      if (node.startLine === 1) node.startColumn += startColumn;
+      if (node.endLine === 1) node.endColumn += startColumn;
+      node.startLine += startLine;
+      node.endLine += startLine;
+      node.language = this.language;
+      node.qualifiedName = prefix ? `${prefix}::${node.name}` : node.name;
+      node.id = this.nodeIds.generate(this.filePath, node.kind, node.name, node.startLine, node.startColumn);
+      this.nodes.push(node);
+      if (parentId) {
+        this.edges.push({ source: parentId, target: node.id, kind: 'contains' });
+      }
+    }
     for (const ref of result.unresolvedReferences) {
+      if (ref.line === 1 && ref.referenceKind === 'imports') ref.column += startColumn;
       ref.line += startLine;
       ref.filePath = this.filePath;
       ref.language = this.language;
