@@ -50,6 +50,18 @@ services:
         CODEGRAPH_UI=1 exec codegraph ui "/repos/$${REPO}" --port 7318 --no-open --read-only
     restart: unless-stopped
 
+  codegraph-gateway:
+    image: caddy:2-alpine
+    container_name: codegraph-gateway
+    network_mode: "service:codegraph-mcp"
+    depends_on:
+      - codegraph-mcp
+    env_file:
+      - .env
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    restart: unless-stopped
+
   codegraph-tailscale:
     image: tailscale/tailscale:stable
     container_name: codegraph-tailscale
