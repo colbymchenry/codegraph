@@ -80,6 +80,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Linux ARM, a Ruby file with an accented letter in a heredoc's end word, like `<<'é'`, a Terraform file with a heredoc whose name is longer than 127 characters, and a Swift file with a raw string written with 128 or more `#` are now read the same way as on every other platform.
 - A Swift file with a NUL character right after `#if`, `#elseif`, `#else` or `#endif` is now read the same way on every platform.
 - In a long-running session, an edited Erlang module could keep the exported flags it had before the edit, and a module with a single function could lose that function and its calls when the file was synced again; an edited Erlang file is now indexed as if it were read for the first time.
+- In a Pascal project, a call written without an object and in another letter case than the routine, like `printit(nil)` for `PrintIt`, is now linked when several routines have that name: to the one the call's class, unit or used units declare. (#3823)
 - Indexing no longer stalls on projects that reuse the same class names across many files, such as a compiler's test suite.
 - Text passed in directly that holds half of a surrogate pair is now read the same way by the native engine and the TypeScript engine.
 - Indexing a C, C++ or Objective-C file made of thousands of macro invocations, or of macros alone on their lines, no longer slows down with the square of its size.

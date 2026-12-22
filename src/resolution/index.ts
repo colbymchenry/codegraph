@@ -34,7 +34,7 @@ import { clearDartLibraryMemos } from './dart-libraries';
 import { clearVbnetReceiverMemos, isVbMemberRead, isVbPathCall, matchVbMemberRead, matchVbPathCall } from './vbnet-receivers';
 import {
   clearPascalScopeMemos, gatePascalCall, isPascalInheritedCall, isPascalParenlessRef, isPascalSystemCall, matchPascalHelperCall,
-  matchPascalInheritedCall, matchPascalNestedCall, matchPascalParenlessRef, matchPascalSystemCall,
+  matchPascalCallInScope, matchPascalInheritedCall, matchPascalNestedCall, matchPascalParenlessRef, matchPascalSystemCall,
 } from './pascal-scope';
 import { gateTypeParameter, clearTypeParameterMemos } from './type-parameters';
 import { gateDartLocal, clearDartLocalScopeMemos } from './dart-local-scope';
@@ -2332,6 +2332,10 @@ export class ReferenceResolver {
     }
 
     if (candidates.length === 0) {
+      // A bare Pascal call in another case than the routine's, whose name
+      // several routines have (#3823): its scope says which one it runs.
+      const inScope = matchPascalCallInScope(ref, this.context);
+      if (inScope) return inScope;
       // Defer a chained static-factory/fluent call the first pass couldn't
       // resolve — its method may live on a supertype the receiver conforms to,
       // resolvable once implements/extends edges exist (the conformance pass).
