@@ -23,6 +23,7 @@ const HOLDS_NO_PROJECT_STATE: ReadonlyMap<string, string> = new Map([
   ['CALLABLE_NODES', 'keyed by the array of nodes the context handed out, and dropped with it'],
   ['CALLABLE_SPANS', 'keyed by the array of nodes the context handed out, and dropped with it'],
   ['NAMESAKE_PLACES', 'keyed by the array of nodes the context handed out, and dropped with it'],
+  ['PASCAL_NODES_IN_ORDER', 'keyed by the array of nodes the context handed out, and dropped with it'],
 ]);
 
 /** A module-level collection that starts empty; one built from a literal (`new Map([`) is a constant. */

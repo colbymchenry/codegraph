@@ -22,7 +22,7 @@ import {
   CPP_DEFINE_SIGNATURE,
 } from './types';
 import { cargoManifestFields, isPythonSelfCall, matchJsStoreBindingCall, isUnresolvedJsMemberCall, matchObjectPathCall, thisScopeCaller, isVisibleAcrossFiles, matchReference, matchByFilePath, matchFunctionRef, matchDottedCallChain, matchScopedCallChain, matchMethodCall, sameLanguageFamily, crossesCodeBoundary, gateLanguageMatch, dumpNameMatcherProfile, clearNameMatcherMemos, isRustNameInScope, isRustForeignImplCallable, isRustCallUnreachable, isRustTraitImplMember, isRustOtherTypesMethod, isRustPathCallReachable, rustChainedCallByName, matchRustUseBoundName, CASE_INSENSITIVE_LANGUAGES, isDartMemberRead, matchDartMemberRead, isDartChainLink, matchDartChainLink, isDartAnnotation, matchDartAnnotation, isStdMethodName, isGoUnknownQualified, isGoProjectLocalCall, GO_STDLIB_PACKAGES, isGoBareName, goTypePositionTarget, goDotImportedSupertype, GO_TYPE_KINDS, matchGoAssertedCall, matchGoBuiltinReceiverCall, matchGoIndexedCall, matchGoChainedCall, preferGoBuildTwin, isGoAssertedLocal, isGoLocallyBound, isPythonFromImportModule, pythonFunctionModuleAlias, pythonAttrRefResolves, matchPythonTypedLocalCall, isImportShadowedByJsBinding, isImportShadowedByPythonBinding, crossesWorkspaceRoot, isManualMockPath, isTestSuitePath, matchNewReceiverCall, newReceiverClass, NEW_RECEIVER_SHAPE, isGuessedRecordAccessor, matchKotlinReceiverChain } from './name-matcher';
-import { isPythonImportStatementModule } from './name-matcher';
+import { isPythonImportStatementModule, pascalNodesNamed } from './name-matcher';
 import { isJsThisCall } from './name-matcher';
 import { isVisibleCppMacro, clearCppMacroVisibility } from './cpp-macro-visibility';
 import { isCppConstructorRef, matchCppConstructor } from './cpp-constructor';
@@ -1123,10 +1123,17 @@ export class ReferenceResolver {
       isAbsentName: (name: string) => this.knownNames !== null && !this.knownNames.has(name),
 
       getMethodMatches: (typeName: string, methodName: string, language: Language) => {
+        // Pascal names ignore case (#3823): `S.fill` is `TSquare::Fill`, so the
+        // type, the method and the names below are compared in lower case.
+        const caseless = language === 'pascal';
+        if (caseless) {
+          typeName = typeName.toLowerCase();
+          methodName = methodName.toLowerCase();
+        }
         const key = `${language} ${typeName}::${methodName}`;
         const cached = this.methodMatchCache.get(key);
         if (cached !== undefined) return cached;
-        let candidates = this.nameCache.get(methodName);
+        let candidates = caseless ? pascalNodesNamed(methodName, this.context) : this.nameCache.get(methodName);
         if (candidates === undefined) {
           candidates = withoutObjectDataMembers(this.queries.getNodesByName(methodName));
           this.nameCache.set(methodName, candidates);
@@ -1143,7 +1150,7 @@ export class ReferenceResolver {
           for (const m of candidates) {
             if (m.kind !== 'method') continue;
             if (!sameLanguageFamily(m.language, language)) continue;
-            const qn = m.qualifiedName;
+            const qn = caseless ? m.qualifiedName.toLowerCase() : m.qualifiedName;
             if (qn === want || qn.endsWith(`::${want}`)) matches.push(m);
           }
         } else {
@@ -1166,7 +1173,7 @@ export class ReferenceResolver {
             for (const m of candidates) {
               if (m.kind !== 'method') continue;
               if (!sameLanguageFamily(m.language, language)) continue;
-              const qn = m.qualifiedName;
+              const qn = caseless ? m.qualifiedName.toLowerCase() : m.qualifiedName;
               const i2 = qn.lastIndexOf('::');
               if (i2 < 0) continue; // single-segment qn can never match `T::m`
               const i1 = qn.lastIndexOf('::', i2 - 1);
