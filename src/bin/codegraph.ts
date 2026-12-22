@@ -66,6 +66,7 @@ import { installCommandSupervision, watchParent } from './command-supervision';
 import { canAskInTerminal, offerReindex, type ReindexReason } from './reindex-offer';
 import { EXTRACTION_VERSION } from '../extraction/extraction-version';
 import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
+import { readSourceFileSync } from '../source-encoding';
 import { getTelemetry, TELEMETRY_DOCS, recordIndexEvent } from '../telemetry';
 // Value import, but dependency-free by design so `--help` text can name the
 // default port without dragging node:http into every other subcommand; the
@@ -3064,7 +3065,7 @@ program
         const sources = new Map<string, string | undefined>();
         const sourceOf = (filePath: string): string | undefined => {
           if (!sources.has(filePath)) {
-            try { sources.set(filePath, fs.readFileSync(path.join(projectPath, filePath), 'utf-8')); } catch { sources.set(filePath, undefined); }
+            try { sources.set(filePath, readSourceFileSync(path.join(projectPath, filePath))); } catch { sources.set(filePath, undefined); }
           }
           return sources.get(filePath);
         };

@@ -11,7 +11,7 @@
  * `#[cfg(test)] mod tests;` in `src/store.rs`, which only the parent shows.
  */
 
-import { readFileSync } from 'fs';
+import { readSourceFileSync } from '../source-encoding';
 import type { Node } from '../types';
 import { validatePathWithinRoot } from '../utils';
 import { blankRustCode } from '../resolution/rust-scopes';
@@ -48,7 +48,7 @@ export function testCodeReading(projectRoot: string): (node: Node) => boolean {
       let text: string | undefined;
       try {
         const abs = validatePathWithinRoot(projectRoot, filePath);
-        text = abs === null ? undefined : readFileSync(abs, 'utf-8');
+        text = abs === null ? undefined : readSourceFileSync(abs);
       } catch { /* unreadable → not known to be test code */ }
       sources.set(filePath, text);
     }

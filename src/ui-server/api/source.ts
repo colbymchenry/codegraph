@@ -35,6 +35,7 @@
 
 import { createHash } from 'crypto';
 import * as fs from 'fs';
+import { readSourceFileSync } from '../../source-encoding';
 import * as path from 'path';
 import type { FileRecord } from '../../types';
 import type { CodeGraph } from '../../index';
@@ -181,7 +182,7 @@ export function readIndexedFileText(
     const absolute = resolveProjectFile(projectRoot, found.storedPath);
     const stats = fs.statSync(absolute);
     if (!stats.isFile() || stats.size > maxBytes) return null;
-    return fs.readFileSync(absolute, 'utf8');
+    return readSourceFileSync(absolute);
   } catch {
     return null;
   }
@@ -214,7 +215,7 @@ export function hasDriftedOnDisk(
     }
     // A file over the index's size limit is stored as its size stamp (#1910),
     // so it is compared as one — without reading it.
-    const hashed = indexedHashInput(stats.size, () => fs.readFileSync(absolute, 'utf-8'));
+    const hashed = indexedHashInput(stats.size, () => readSourceFileSync(absolute));
     return createHash('sha256').update(hashed).digest('hex') !== record.contentHash;
   } catch {
     return false;
@@ -253,7 +254,7 @@ export function readFileShape(
     if (stats.size > MAX_SOURCE_BYTES) {
       return { drift: false, totalLines: null, reason: 'The file is too large to read here.' };
     }
-    const content = fs.readFileSync(absolute, 'utf-8');
+    const content = readSourceFileSync(absolute);
     const hashed = indexedHashInput(stats.size, () => content);
     const drift = createHash('sha256').update(hashed).digest('hex') !== record.contentHash;
     return {
@@ -388,7 +389,7 @@ export async function buildSource(
 
   let content: string;
   try {
-    content = fs.readFileSync(absolute, 'utf-8');
+    content = readSourceFileSync(absolute);
   } catch (err) {
     throw new ApiError(
       'internal',

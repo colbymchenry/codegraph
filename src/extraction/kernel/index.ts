@@ -74,7 +74,8 @@
  * change it the same way. An Objective-C++ file's C++ part, read one by one
  * through extractWithGrammar, is a `cpp` text like any other: handed over as
  * written, with the `.mm` file's path, which the hook reads as the reference
- * does.
+ * does. An MQL5 file (`.mq5`, `.mqh`), read as `cpp`, is the exception: the
+ * route declines it (readInTypeScriptOnly).
  * Objective-C's hook (`objc`, listed too: React Native extern shims, then the
  * Foundation enum macros and the lone macro lines it shares with C) keeps the
  * text's length and reads nothing as written; an Objective-C++ file's
@@ -126,6 +127,7 @@ import type { ExtractionResult, Language } from '../../types';
 import { commonJsRequireRefs } from '../commonjs-requires';
 import { indexParseBudgetMs, parseTimeoutResult, resolveParseTimeoutMs } from '../parse-budget';
 import { EXTRACTORS } from '../languages';
+import { isMql5File } from '../languages/mql5';
 import { isGrammarLoaded } from '../grammars';
 import {
   getKernel,
@@ -784,6 +786,16 @@ export function kernelRoutes(language: Language): boolean {
 }
 
 /**
+ * Whether a file is the TypeScript extractor's whatever the binary reads: an
+ * MQL5 file, a dialect read as `cpp` whose source rewrite and whose inputs and
+ * globals (extractVariable in tree-sitter.ts) the kernel's C++ walker has no
+ * part of. Handed over, it would lose both.
+ */
+function readInTypeScriptOnly(filePath: string, language: Language): boolean {
+  return language === 'cpp' && isMql5File(filePath);
+}
+
+/**
  * Run the kernel on one file: a document by its kind (`extractDocument`),
  * any other file by its language, from the source as written where the
  * kernel applies the language's hook itself (`pre` undefined,
@@ -985,6 +997,7 @@ export function tryKernelExtractRaw(
   documentKind?: string
 ): KernelRawResult | null {
   if (documentKind !== undefined ? !namedDocumentRoutes(documentKind) || POST_PASSES[language] : !kernelRoutes(language) || POST_PASSES[language] || unreadDocument(filePath, language)) return null;
+  if (readInTypeScriptOnly(filePath, language)) return null;
   const kind = documentKind ?? documentKindOf(filePath, language);
   if (!source.isWellFormed()) return null; // a lone surrogate half: the reference's (see tryKernelExtract)
   const kernel = getKernel();
@@ -1099,6 +1112,7 @@ export function tryKernelExtract(
   mintCppMacroMethods = false
 ): ExtractionResult | null {
   if (documentKind !== undefined ? !namedDocumentRoutes(documentKind) : !kernelRoutes(language) || unreadDocument(filePath, language)) return null;
+  if (readInTypeScriptOnly(filePath, language)) return null;
   const kind = documentKind ?? documentKindOf(filePath, language);
   if (!source.isWellFormed()) return null;
   const kernel = getKernel();

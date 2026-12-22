@@ -1,6 +1,7 @@
 import type { Node as SyntaxNode } from 'web-tree-sitter';
 import { getChildByField, getNodeText, namedChildrenOf } from '../tree-sitter-helpers';
 import type { LanguageExtractor } from '../tree-sitter-types';
+import { isMql5File, normalizeMql5Source } from './mql5';
 
 /** Per tree, by a parent's id: what cppExtractor.getVisibility found among its children. */
 const CPP_VISIBILITY_SEEN = new WeakMap<object, Map<number, 'public' | 'private' | 'protected' | undefined>>();
@@ -33,6 +34,15 @@ export function cDeclaratorIdentifier(node: SyntaxNode | null): SyntaxNode | nul
     }
   }
   return null;
+}
+
+/** The identifier a C++ parameter declares, through the reference it may be passed by (`double &prices[]`). */
+export function cppParameterName(parameter: SyntaxNode): SyntaxNode | null {
+  let declarator = getChildByField(parameter, 'declarator');
+  while (declarator && (declarator.type === 'reference_declarator' || declarator.type === 'array_declarator')) {
+    declarator = getChildByField(declarator, 'declarator') ?? declarator.namedChild(0);
+  }
+  return cDeclaratorIdentifier(declarator);
 }
 
 /**
@@ -2072,6 +2082,9 @@ export function rewriteFoundationEnumMacros(source: string): string {
 }
 
 function preParseCppSource(source: string, filePath?: string): string {
+  // First, so every pass below reads C++ (and restoreDirectiveLines keeps the
+  // include paths as rewritten).
+  if (isMql5File(filePath)) source = normalizeMql5Source(source);
   const rawStrings = maskCppRawStrings(source);
   source = flattenMidStatementConditionals(rewriteCppAccessMacros(rewriteFoundationEnumMacros(rawStrings.source)));
   // blankCLeadingAttrMacros runs AFTER the api-prefix blank so a stacked

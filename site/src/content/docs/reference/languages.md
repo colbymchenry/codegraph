@@ -23,6 +23,7 @@ Language support is automatic from the file extension — there's nothing to con
 | Objective-C | `.m`, `.mm`, `.h` | Partial support (classes, protocols, methods, `@property`, `#import`, message sends; `.mm` ObjC++ may parse incompletely) |
 | Metal | `.metal` | Full support (vertex/fragment/kernel functions, structs, type aliases, call edges — MSL parses as C++, with `[[attribute]]` annotations handled) |
 | CUDA | `.cu`, `.cuh` | Full support (kernels and device/host functions, structs, classes, host → kernel calls through `<<<grid, block>>>` launches; CUDA in a plain `.h` / `.hpp` header is recognized by its content) |
+| MQL5 | `.mq5`, `.mqh` | Full support (MetaTrader 5 experts, indicators, scripts and headers: classes, methods, functions, enums, `input` parameters, globals and call edges; `#include` paths link as MetaEditor finds them, in the nearest `Include` folder and ignoring case; the standard library's event maps link to their handlers; UTF-16 files are read) |
 | Swift | `.swift` | Full support |
 | Kotlin | `.kt`, `.kts` | Full support |
 | Scala | `.scala`, `.sc` | Full support (classes, traits, methods, type aliases, Scala 3 enums) |

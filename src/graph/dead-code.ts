@@ -100,6 +100,8 @@
  */
 
 import fs from 'fs';
+import { readSourceFileSync } from '../source-encoding';
+import { isMql5File } from '../extraction/languages/mql5';
 import type CodeGraph from '../index';
 import type { EdgeKind, Node, NodeKind } from '../types';
 import { isTestFile } from '../search/query-utils';
@@ -238,6 +240,28 @@ const IMPLICIT_ENTRY_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * The functions the MetaTrader terminal calls in an MQL5 program: the fixed
+ * list the language defines, spelled exactly so. Read for MQL5 files alone,
+ * since a function named `OnStart` or `OnTimer` elsewhere is an ordinary one.
+ */
+const MQL5_EVENT_HANDLERS: ReadonlySet<string> = new Set([
+  'OnStart',
+  'OnInit',
+  'OnDeinit',
+  'OnTick',
+  'OnCalculate',
+  'OnTimer',
+  'OnTrade',
+  'OnTradeTransaction',
+  'OnBookEvent',
+  'OnChartEvent',
+  'OnTester',
+  'OnTesterInit',
+  'OnTesterDeinit',
+  'OnTesterPass',
+]);
+
+/**
  * Qualified-name segments that mean "inside a test scope the file path does not
  * reveal" — a Rust `#[cfg(test)] mod tests`, a nested `Tests` class in C#, a
  * Go `TestMain` helper block. `isTestFile` only reads paths, and an in-file test
@@ -289,6 +313,7 @@ const HEADER_EXTENSIONS: ReadonlyArray<string> = [
   '.hh',
   '.hpp',
   '.hxx',
+  '.mqh',
   '.h++',
   '.inc',
   '.d.ts',
@@ -525,7 +550,7 @@ export function buildDeadCodeReport(cg: CodeGraph, query: DeadCodeQuery = {}): D
       excluded.declarations += 1;
       continue;
     }
-    if (isImplicitEntryName(node.name)) {
+    if (isImplicitEntryName(node.name) || isMql5EventHandler(node)) {
       excluded.implicit += 1;
       continue;
     }
@@ -719,7 +744,7 @@ function defaultSourceReader(cg: CodeGraph): (filePath: string) => string | null
       if (absolute === null) return null;
       const stat = fs.statSync(absolute);
       if (!stat.isFile() || stat.size > MAX_CORROBORATION_BYTES) return null;
-      return fs.readFileSync(absolute, 'utf8');
+      return readSourceFileSync(absolute);
     } catch {
       return null;
     }
@@ -796,6 +821,11 @@ export function isVendoredPath(filePath: string): boolean {
 /** A name the language calls by itself, so no source file could name it. */
 export function isImplicitEntryName(name: string): boolean {
   return DUNDER.test(name) || IMPLICIT_ENTRY_NAMES.has(name.toLowerCase());
+}
+
+/** Whether the MetaTrader terminal calls this function by its name — see {@link MQL5_EVENT_HANDLERS}. */
+export function isMql5EventHandler(node: Pick<Node, 'kind' | 'name' | 'filePath'>): boolean {
+  return node.kind === 'function' && MQL5_EVENT_HANDLERS.has(node.name) && isMql5File(node.filePath);
 }
 
 function normalizeKinds(requested: readonly NodeKind[] | undefined): NodeKind[] {

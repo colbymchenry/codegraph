@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as fsp from 'fs/promises';
+import { decodeSource } from './source-encoding';
 
 /**
  * Largest source file CodeGraph will parse or read during resolution. Generated
@@ -43,14 +44,15 @@ export function indexedHashInput(size: number, content: () => string): string {
  * a regular file, or a file over the limit, which decoding could multiply into
  * gigabytes of heap. Checked on the open file: looking the path up twice is a
  * quarter of the read. O_NONBLOCK keeps a FIFO with no writer from parking the
- * open itself. Throws what a failed open or read throws.
+ * open itself. `encoding` is for a file that declares none (see decodeSource).
+ * Throws what a failed open or read throws.
  */
 export function readSourceText(file: string, encoding: BufferEncoding = 'utf-8'): string | null {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
   try {
     const stats = fs.fstatSync(fd);
     if (!stats.isFile() || stats.size > MAX_SOURCE_FILE_SIZE_BYTES) return null;
-    return fs.readFileSync(fd, encoding);
+    return decodeSource(fs.readFileSync(fd), encoding);
   } finally {
     fs.closeSync(fd);
   }

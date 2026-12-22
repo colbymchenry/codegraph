@@ -38,6 +38,7 @@ import { resurrectRefFromDroppedEdge } from '../resolution/resurrect-ref';
 import { createImportReader, reopenReferencesThroughRemovedFiles } from '../resolution/module-importers';
 import { manifestEvidence, type ManifestEvidence } from '../resolution/workspace-packages';
 import { MAX_SOURCE_FILE_SIZE_BYTES, oversizeStamp, readBoundedSource, readBoundedSourceSync, readRegularFileSync } from '../file-limits';
+import { decodeSource } from '../source-encoding';
 export { oversizeStamp };
 
 /**
@@ -217,7 +218,7 @@ export function hashContent(content: string): string {
 function readSourceOrStamp(fullPath: string): string | null {
   const { stats, bytes } = readBoundedSourceSync(fullPath);
   if (bytes === null) return oversizeStamp(stats.size);
-  return isMpegTsBytes(fullPath, bytes) ? null : bytes.toString('utf8');
+  return isMpegTsBytes(fullPath, bytes) ? null : decodeSource(bytes);
 }
 
 /**
@@ -2470,7 +2471,8 @@ export class ExtractionOrchestrator {
           try {
             // Framework detectors scan source by name; a file over the size
             // limit was never indexed and must not be decoded here either (#1910).
-            known.content = readBoundedSourceSync(known.full).bytes?.toString('utf8') ?? null;
+            const { bytes } = readBoundedSourceSync(known.full);
+            known.content = bytes === null ? null : decodeSource(bytes);
           } catch {
             known.content = null;
           }
@@ -3053,7 +3055,7 @@ export class ExtractionOrchestrator {
             if (isMpegTsBytes(fp, bytes)) {
               return { filePath: fp, content: null as string | null, stats: null as fs.Stats | null, error: null as Error | null, skipped: true };
             }
-            const content = bytes.toString('utf-8');
+            const content = decodeSource(bytes);
             return { filePath: fp, content, stats, error: null as Error | null };
           } catch (err) {
             // Nothing at the path is not a file that could not be read (#2904):
@@ -3223,7 +3225,7 @@ export class ExtractionOrchestrator {
           // Bounded like the first read: the file may have grown since (#1910).
           const bytes = (await readBoundedSource(fullPath)).bytes;
           if (bytes === null) continue;
-          content = bytes.toString('utf8');
+          content = decodeSource(bytes);
         } catch {
           continue;
         }
@@ -3277,7 +3279,7 @@ export class ExtractionOrchestrator {
             if (!fullPath) continue;
             const bytes = (await readBoundedSource(fullPath)).bytes;
             if (bytes === null) continue;
-            fullContent = bytes.toString('utf8');
+            fullContent = decodeSource(bytes);
           } catch {
             continue;
           }
@@ -3416,7 +3418,7 @@ export class ExtractionOrchestrator {
       if (read.bytes !== null && isMpegTsBytes(relativePath, read.bytes)) {
         return { nodes: [], edges: [], unresolvedReferences: [], errors: [], durationMs: 0 };
       }
-      content = read.bytes === null ? oversizeStamp(stats.size) : read.bytes.toString('utf8');
+      content = read.bytes === null ? oversizeStamp(stats.size) : decodeSource(read.bytes);
     } catch (error) {
       // Nothing at the path: nothing to index, and not a read failure (#2904).
       if (isMissingPathError(error)) {
