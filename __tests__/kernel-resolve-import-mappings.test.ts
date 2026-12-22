@@ -206,12 +206,13 @@ describe.skipIf(!kernelBuilt)('import mappings and re-exports in the native kern
   // Texts of megabytes, one test per shape. The port's time at four million units against one
   // million: about four times for a linear pass, sixteen for one that grows with the square
   // (each the least of two runs, under 8 times plus 20 ms for timer noise); and an absolute
-  // bound (LARGEST_4M_MS). One measurement can be slowed by the machine (a pause of tens of
-  // milliseconds inside one call): a ratio or a bound that looks at or over its limit has that
-  // size, and the one before it, measured twice more, and is judged by the least of each, which a
-  // quadratic port does not escape: every one of its readings at four million units is about
-  // sixteen times its reading at one million, so the least of four is still about sixteen times
-  // the least of four, never under eight. The reference only answers a copy of 5,000 units:
+  // bound (LARGEST_4M_MS). A measurement can be slowed by the machine (a pause of tens of
+  // milliseconds inside one call, or a machine under a load of sixty): a ratio or a bound that
+  // looks at or over its limit has that size, and the one before it, measured again until it does
+  // not, six times more at most, and is judged by the least of each, which a quadratic port does
+  // not escape: every one of its readings at four million units is about sixteen times its
+  // reading at one million, so the least at four million is still about sixteen times the least
+  // at one million, never under eight. The reference only answers a copy of 5,000 units:
   // several shapes cost it the square of the size.
   // The largest least time at four million units measured on a Mac with a load average of 22:
   // 208.6 ms (goImports; pythonImports 122.8, imports 85.6, every other shape under 80). Twenty
@@ -257,7 +258,7 @@ describe.skipIf(!kernelBuilt)('import mappings and re-exports in the native kern
         const least = (xs: number[]): number => Math.min(...xs);
         const over = (): boolean => least(times[1]!) >= 8 * least(times[0]!) + 20 || least(times[1]!) >= LARGEST_4M_MS;
         for (let k = 0; k < 2; k++) (measure(0), measure(1));
-        if (over()) for (let again = 0; again < 2; again++) (measure(0), measure(1));
+        for (let again = 0; again < 6 && over(); again++) (measure(0), measure(1));
         const shown = `${fn} ${shape}: ${times[0]!.map((x) => x.toFixed(1)).join(', ')} ms, then ${times[1]!.map((x) => x.toFixed(1)).join(', ')} ms`;
         expect(least(times[1]!), shown).toBeLessThan(8 * least(times[0]!) + 20);
         expect(least(times[1]!), shown).toBeLessThan(LARGEST_4M_MS);

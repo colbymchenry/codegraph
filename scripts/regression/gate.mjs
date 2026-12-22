@@ -102,6 +102,12 @@ const REAL_FILES = [
     url: 'https://raw.githubusercontent.com/rust-lang/rustfmt/2105c0021af8129eec928dae7590c6f32a99a852/tests/source/imports/imports_granularity_crate.rs',
     sha256: 'a50bbc8e126ef64b4e540c1b3394955ee984e0a87fed38fe633e24f892140e7d',
   },
+  {
+    project: 'real/get-it-devtools-bundle',
+    why: "get_it's DevTools extension, a compiled Flutter web build: its code is a few object literals called through tens of thousands of times (`A.m(…)`), and each call read its literal's whole text again",
+    url: 'https://raw.githubusercontent.com/fluttercommunity/get_it/f4c447fc8d3fc2425dc43efe86905ef86905442e/extension/devtools/build/main.dart.js',
+    sha256: '4f8b1344e171aa7f56c84c104f90a90558605fd94fc79f0d6c507ec44fd4998c',
+  },
 ];
 /** A project may take this many times what it took when its budget was set, and never under 5 s. */
 const BUDGET_TIMES = 5;
