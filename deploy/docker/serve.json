@@ -1,0 +1,19 @@
+{
+  "TCP": {
+    "443": {
+      "HTTPS": true
+    }
+  },
+  "Web": {
+    "${TS_CERT_DOMAIN}:443": {
+      "Handlers": {
+        "/mcp": {
+          "Proxy": "http://127.0.0.1:8000/mcp"
+        },
+        "/": {
+          "Proxy": "http://127.0.0.1:7318"
+        }
+      }
+    }
+  }
+}
