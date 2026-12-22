@@ -4,6 +4,10 @@ services:
       context: ../..
       dockerfile: deploy/docker/Dockerfile
     container_name: codegraph-mcp
+    ports:
+      - "${CODEGRAPH_BIND_HOST:-127.0.0.1}:${CODEGRAPH_HTTP_PORT:-8080}:8080"
+    environment:
+      - CODEGRAPH_REPOS_DIR=/repos
     volumes:
       - codegraph_repos:/repos
     command:
@@ -45,9 +49,7 @@ services:
       - bash
       - -c
       - |
-        REPO="$${DEFAULT_UI_REPO:-warpact}"
-        while [ ! -d "/repos/$${REPO}/.codegraph" ]; do sleep 2; done
-        CODEGRAPH_UI=1 exec codegraph ui "/repos/$${REPO}" --port 7318 --no-open --read-only
+        CODEGRAPH_UI=1 exec codegraph ui --repos-dir /repos $${DEFAULT_UI_REPO:+--default-repo "$${DEFAULT_UI_REPO}"} --port 7318 --no-open --read-only
     restart: unless-stopped
 
   codegraph-gateway:
@@ -65,12 +67,14 @@ services:
   codegraph-tailscale:
     image: tailscale/tailscale:stable
     container_name: codegraph-tailscale
+    profiles:
+      - tailscale
     network_mode: "service:codegraph-mcp"
     depends_on:
       - codegraph-mcp
     environment:
       - TS_USERSPACE=true
-      - TS_HOSTNAME=codegraph-hub
+      - TS_HOSTNAME=${TS_HOSTNAME:-codegraph-hub}
       - TS_STATE_DIR=/var/lib/tailscale
       - TS_SERVE_CONFIG=/config/serve.json
     volumes:

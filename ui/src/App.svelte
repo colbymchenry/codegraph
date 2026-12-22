@@ -30,6 +30,73 @@
   import { project } from './lib/project.svelte';
   import { live } from './lib/live.svelte';
   import { toast } from './lib/toast.svelte';
+  import { fetchRepos } from './lib/api';
+  import { createHttpAdapter, setGraphAdapter } from './lib/adapter';
+
+  const REPO_STORAGE_KEY = 'codegraph.ui.repo';
+
+  function readInitialRepo(): string | null {
+    if (typeof window === 'undefined') return null;
+    const fromQuery = new URLSearchParams(window.location.search).get('repo')?.trim();
+    if (fromQuery) return fromQuery;
+    try {
+      const fromStorage = window.localStorage.getItem(REPO_STORAGE_KEY)?.trim();
+      return fromStorage || null;
+    } catch {
+      return null;
+    }
+  }
+
+  const initialRepo = readInitialRepo();
+  if (initialRepo) {
+    setGraphAdapter(createHttpAdapter({ repo: initialRepo }));
+  }
+
+  let multiRepo = $state(false);
+  let repos = $state<string[]>([]);
+  let activeRepo = $state<string | null>(initialRepo);
+
+  function applyRepo(next: string, opts: { navigateHome: boolean }): void {
+    activeRepo = next;
+    try {
+      window.localStorage.setItem(REPO_STORAGE_KEY, next);
+    } catch {
+      // Ignore storage errors (e.g. private browsing restrictions).
+    }
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.set('repo', next);
+      if (opts.navigateHome) url.hash = '#/';
+      window.history.replaceState(null, '', url.toString());
+    }
+    if (opts.navigateHome) navigate('#/');
+    setGraphAdapter(createHttpAdapter({ repo: next }));
+    trail.reset();
+    live.restart();
+    void project.reload();
+    void palette.reloadEntries();
+    void trails.reload();
+  }
+
+  function selectRepo(next: string): void {
+    if (!next || next === activeRepo) return;
+    applyRepo(next, { navigateHome: true });
+  }
+
+  $effect(() => {
+    void fetchRepos()
+      .then((res) => {
+        if (!res?.multiRepo) return;
+        multiRepo = true;
+        repos = res.repos.map((r) => r.name);
+        if (res.active && res.active !== activeRepo) {
+          applyRepo(res.active, { navigateHome: false });
+        }
+      })
+      .catch(() => {
+        // Non-fatal: single-repo or custom host adapters do not require /api/repos.
+      });
+  });
 
   // One `/api/stats` for the whole app: the top bar's counts and the Symbol
   // view's blast-radius denominator come out of the same payload.
@@ -155,7 +222,17 @@
 
 <svelte:window {onkeydown} />
 
-<TopBar bind:this={topbar} project={project.name} stats={project.summary} showScreens={hasScreens} />
+<TopBar
+  bind:this={topbar}
+  project={project.name}
+  stats={project.summary}
+  showScreens={hasScreens}
+  {repos}
+  {multiRepo}
+  {activeRepo}
+  onSelectRepo={selectRepo}
+/>
+{#key activeRepo ?? ''}
 <TrailBar />
 <main>
   {#if route.view === 'symbol' && route.id !== null}
@@ -189,6 +266,7 @@
     <HomeView project={project.name} />
   {/if}
 </main>
+{/key}
 <Toast />
 
 <style>

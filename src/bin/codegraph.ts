@@ -2444,6 +2444,8 @@ program
   .option('--port <number>', `Port to listen on (default: ${DEFAULT_UI_PORT}, or the next free one)`)
   .option('--no-open', 'Print the URL instead of opening a browser')
   .option('--read-only', 'Refuse every write — saved trails can be opened but not saved or deleted')
+  .option('--repos-dir <dir>', 'Serve multiple indexed repositories from a parent directory')
+  .option('--default-repo <name>', 'Default repository name when using --repos-dir')
   .addHelpText(
     'after',
     `
@@ -2489,7 +2491,7 @@ Set ${BROWSER_ENV}=<command> to choose which browser opens, or
 ${BROWSER_ENV}=none to never open one.
 `
   )
-  .action(async (pathArg: string | undefined, options: { port?: string; open?: boolean; readOnly?: boolean }) => {
+  .action(async (pathArg: string | undefined, options: { port?: string; open?: boolean; readOnly?: boolean; reposDir?: string; defaultRepo?: string }) => {
     // An explicit --port stays explicit: a scripted `--port 8080` that quietly
     // lands on 8081 is worse than one that says the port is busy. The default
     // port is the only one we're free to walk away from.
@@ -2502,7 +2504,8 @@ ${BROWSER_ENV}=none to never open one.
       }
     }
 
-    const projectPath = resolveProjectPath(pathArg);
+    const reposDir = options.reposDir ? resolveProjectPath(options.reposDir) : undefined;
+    const projectPath = reposDir ?? resolveProjectPath(pathArg);
 
     // Sensitive-directory refusal before anything opens: the same guard the MCP
     // entry points use, so `codegraph ui /etc` is turned away here rather than
@@ -2514,7 +2517,12 @@ ${BROWSER_ENV}=none to never open one.
       process.exit(1);
     }
 
-    if (!isInitialized(projectPath)) {
+    if (reposDir) {
+      if (!fs.existsSync(reposDir) || !fs.statSync(reposDir).isDirectory()) {
+        error(`--repos-dir must point to an existing directory (got "${reposDir}").`);
+        process.exit(1);
+      }
+    } else if (!isInitialized(projectPath)) {
       printNoIndexGuidance(projectPath);
       process.exit(1);
     }
@@ -2529,6 +2537,8 @@ ${BROWSER_ENV}=none to never open one.
     const readOnly = options.readOnly === true;
     const api = createGraphApi({
       projectRoot: projectPath,
+      reposDir,
+      defaultRepo: options.defaultRepo,
       readOnly,
       readOnlyReason: readOnly
         ? 'This viewer was started with --read-only, so trails cannot be saved.'
@@ -2554,7 +2564,7 @@ ${BROWSER_ENV}=none to never open one.
     console.log('');
     console.log(chalk.bold('CodeGraph viewer'));
     console.log('');
-    console.log(`  ${chalk.dim('Reading')}  ${projectPath}`);
+    console.log(`  ${chalk.dim('Reading')}  ${reposDir ? `${reposDir} (multi-repo)` : projectPath}`);
     console.log(`  ${chalk.dim('URL')}      ${chalk.cyan(handle.url)}`);
     console.log(
       `  ${chalk.dim('Access')}   this machine only ${getGlyphs().dash} ` +
@@ -2603,8 +2613,12 @@ program
   .option('--mcp', 'Run as MCP server (stdio transport)')
   .option('--no-watch', 'Disable the file watcher (no auto-sync; useful on slow filesystems like WSL2 /mnt drives)')
   .option('--no-telemetry', 'Send no usage telemetry from this server (same as CODEGRAPH_TELEMETRY=0)')
-  .action(async (options: { path?: string; mcp?: boolean; watch?: boolean; telemetry?: boolean }) => {
+  .option('--repos-dir <dir>', 'Directory of indexed repositories for multi-repo MCP serving (same as CODEGRAPH_REPOS_DIR)')
+  .action(async (options: { path?: string; mcp?: boolean; watch?: boolean; telemetry?: boolean; reposDir?: string }) => {
     const projectPath = options.path ? resolveProjectPath(options.path) : undefined;
+    if (options.reposDir) {
+      process.env.CODEGRAPH_REPOS_DIR = resolveProjectPath(options.reposDir);
+    }
 
     // Commander sets watch=false when --no-watch is passed. Route it through
     // the same env-var chokepoint the watcher and MCP server already honor.
