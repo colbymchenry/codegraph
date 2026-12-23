@@ -14939,6 +14939,8 @@ function readRustMethodReturn(
   else return null;
   if (!written) return null;
   const read = rustReadType(written, ref, context);
+  const guard = awaits === 0 ? rustStdGuard(read, method, context) : null;
+  if (guard) return unwraps > 0 ? rustUnwrapped(guard, unwraps) : guard;
   const result = rustTypedMethodCall(read, method, ref, context);
   if (!result || result === 'unread') return null;
   const target = context.getNodeById?.(result.targetNodeId);
@@ -14951,6 +14953,30 @@ function readRustMethodReturn(
   if (awaits > 1 || (awaits === 0 && isAsync)) return null;
   if (awaits === 1 && !isAsync) made = rustFutureOutput(made);
   return made && unwraps > 0 ? rustUnwrapped(made, unwraps) : made;
+}
+
+/** The methods of std's lock and cell types that hand out a guard of what the type holds: true where in a `Result`. */
+const RUST_STD_GUARDS: Readonly<Record<string, Readonly<Record<string, boolean>>>> = {
+  'std::sync::Mutex': { lock: true, try_lock: true },
+  'std::sync::RwLock': { read: true, try_read: true, write: true, try_write: true },
+  'std::cell::RefCell': { borrow: false, try_borrow: true, borrow_mut: false, try_borrow_mut: true },
+};
+
+/**
+ * What `m.lock()` is on a std `Mutex<Store>` (#3482): a guard of the `Store`,
+ * read as the `Store`, since std's guards add no methods to it. Named
+ * `MutexGuard`, it would be taken for a project's type of that name. Only for
+ * a type written, or brought in by a `use`, by its std path: tokio's and
+ * parking_lot's `Mutex` hand out their guard in another shape.
+ */
+function rustStdGuard(read: RustTypeRead, method: string, context: ResolutionContext): RustWrittenType | null {
+  if (read.kind !== 'named' || read.args === '') return null;
+  const { written } = read;
+  const head = rustUsePath(read.path[0] ?? read.name, written.file, written.at, context);
+  const path = [...(head ?? [read.path[0] ?? read.name]), ...(read.path.length > 0 ? [...read.path.slice(1), read.name] : [])];
+  const guards = RUST_STD_GUARDS[path.join('::').replace(/^core::/, 'std::')];
+  if (!guards || !Object.hasOwn(guards, method)) return null;
+  return { ...written, text: guards[method] ? `std::result::Result<${read.args}>` : read.args, wrappers: undefined };
 }
 
 /**
