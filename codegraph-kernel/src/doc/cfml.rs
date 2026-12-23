@@ -750,6 +750,11 @@ impl<'a> Walk<'a> {
                         self.add_tag_expression(condition, container);
                     }
                 }
+                if self.cf_tag_name_is(node, "module") {
+                    self.extract_include_tag(self.cf_start_tag(node).unwrap_or(node), container);
+                } else {
+                    self.extract_custom_tag(node, container);
+                }
             }
             _ => {
                 if TAG_EXPRESSION_PARENTS.contains(&parent_type) && TAG_EXPRESSION_TYPES.contains(&kind) {
@@ -872,9 +877,26 @@ impl<'a> Walk<'a> {
             }
             _ => String::new(),
         };
-        if template.is_empty() {
+        if !template.is_empty() {
+            self.add_template_import(tag, template, scope);
+        }
+    }
+
+    /// `extractCustomTag`, for a tag whose name starts with `_`.
+    fn extract_custom_tag(&mut self, tag: ts::Node, scope: u32) {
+        let Some(start) = self.cf_start_tag(tag) else { return };
+        let Some(name) = first_named(start, &["cf_tag_name"]) else { return };
+        let (a, b) = js_substring(si(name), ei(name));
+        let units = &self.text.units()[a..b];
+        if units.len() < 2 || units[0] != b'_' as u16 {
             return;
         }
+        let template = format!("{}.cfm", String::from_utf16_lossy(&units[1..]));
+        self.add_template_import(start, template, scope);
+    }
+
+    /// `addTemplateImport`.
+    fn add_template_import(&mut self, tag: ts::Node, template: String, scope: u32) {
         // `this.nodes.find((n) => n.id === scopeId)`.
         let scope_id = &self.out.nodes[scope as usize].id;
         let found = &self.out.nodes[self.first_row[scope_id] as usize];
