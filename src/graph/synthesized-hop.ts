@@ -65,6 +65,10 @@ export function describeSynthesizedHop(edge: Edge | null | undefined): Synthesiz
       const direction = m.tier === 'server→client' ? ' → frontend' : m.tier === 'client→server' ? ' → Rust' : '';
       return hop(`Tauri event ${quoted(m.event, 'an event')}`, direction);
     }
+    case 'vertx-event-bus': {
+      const direction = m.tier === 'client→server' ? ' → server' : m.tier === 'server→client' ? ' → browser' : '';
+      return hop(`Vert.x event bus ${quoted(m.event, 'an address')}`, direction);
+    }
     case 'react-render':
       return hop('React re-render via setState');
     case 'jsx-render':

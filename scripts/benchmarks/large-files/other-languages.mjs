@@ -395,6 +395,14 @@ Object.assign(CASES, {
     'ios/BigViewManager.m': fill((i) => `RCT_EXPORT_VIEW_PROPERTY(prop${i}, NSString)\n`, '#import <React/RCTViewManager.h>\n\n@interface BigViewManager : RCTViewManager\n@end\n\n@implementation BigViewManager\nRCT_EXPORT_MODULE(BigView)\n\n', '\n@end\n'),
     'src/BigView.js': "import { requireNativeComponent } from 'react-native';\nexport default requireNativeComponent('BigView');\n",
   }, main: 'ios/BigViewManager.m' }),
+  'vertx/event-bus': () => {
+    const n = count(420);
+    return { files: {
+      'pom.xml': '<project><dependencies><dependency><groupId>io.vertx</groupId><artifactId>vertx-core</artifactId></dependency></dependencies></project>\n',
+      'src/main/java/x/Events.java': 'package x;\n\nimport io.vertx.core.eventbus.EventBus;\n\npublic class Events {\n  static EventBus bus;\n\n  static String topic(int i, String id) { return "item." + i + "." + id; }\n\n  static void push(String address, Object body) {\n    bus.publish(address, body);\n  }\n}\n',
+      'src/main/java/x/Big.java': `package x;\n\nimport io.vertx.core.eventbus.EventBus;\n\npublic class Big {\n${Array.from({ length: n }, (_, i) => `  void send${i}(EventBus bus) {\n    bus.publish("big.x${i}", ${i});\n  }\n\n  void push${i}(String id) {\n    String address = "item.x${i}." + id;\n    Events.push(address, ${i});\n  }\n\n  void on${i}(EventBus bus, String id) {\n    bus.consumer("big.x${i}", message -> {\n    });\n    bus.consumer("item.x${i}." + id, message -> {\n    });\n  }\n\n`).join('')}}\n`,
+    }, main: 'src/main/java/x/Big.java' };
+  },
   'tauri/commands': () => {
     const n = count(110);
     return { files: {
