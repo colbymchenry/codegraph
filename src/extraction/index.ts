@@ -3836,13 +3836,16 @@ export class ExtractionOrchestrator {
    * resolution sweep to bind against the post-sync graph — the same input a
    * full rebuild resolves from, which is what makes the two converge.
    *
-   * Deliberately conservative in three ways, because a wrong deletion is a
+   * Deliberately conservative in four ways, because a wrong deletion is a
    * permanent edge loss while a missed rebind is only residual drift:
    * - an edge with no refName stamp (synthesized, or built by an engine older
    *   than the stamp) is left ALONE rather than reconstructed from the target's
    *   plain name, same rule as `resurrectRefFromDroppedEdge`;
    * - edges whose source is in a file this sync already re-extracted are
    *   skipped — their references were re-resolved from scratch moments ago;
+   * - an edge a parameter flow placed is skipped: resolution alone would put
+   *   back the guess the flow replaced, and the flow pass takes its own edges
+   *   back when the flow is gone;
    * - very common names are skipped by the per-name ceiling in
    *   `getResolutionEdgesByTargetName`, counted over the edges up to
    *   `countedUpToEdgeId` when given (those before the sync's failed-ref retry).
@@ -3858,6 +3861,7 @@ export class ExtractionOrchestrator {
     const refs: UnresolvedReference[] = [];
     for (const e of candidates) {
       if (alreadyFresh.has(e.sourceFilePath)) continue;
+      if (e.metadata?.parameterFlow !== undefined) continue;
       const ref = resurrectRefFromDroppedEdge(e);
       if (!ref) continue; // no stamp — never delete what we cannot restore
       edgeIds.push(e.edgeId);

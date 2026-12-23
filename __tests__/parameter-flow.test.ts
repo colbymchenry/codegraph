@@ -759,6 +759,39 @@ end
       expect(addToCalls(cg)).toEqual(FLOWED);
     }, FRESH_TIMEOUT);
 
+    it('looks only at the change when a script gains, renames and loses a local variable', async () => {
+      const script = `count = 1\nputs count\n`;
+      const first = { ...WITH_CALLER, 'bin/run.rb': script };
+      for (const now of [`${script}_total = 2\n`, script.replaceAll('count', 'size'), 'puts 1\n']) {
+        const { cg, looked } = await synced(first, (root) => write(root, { 'bin/run.rb': now }));
+        expect(looked).toBe('the change');
+        expect(addToCalls(cg)).toEqual(FLOWED);
+      }
+    }, FRESH_TIMEOUT);
+
+    it.each(['column', 'index'])('keeps the flow when a script gains, renames and loses a local named %s, as a method it reached', async (name) => {
+      const script = `${name} = 1\nputs ${name}\n`;
+      const other = script.replaceAll(name, 'size');
+      for (const [was, now] of [[other, script], [script, other], [script, 'puts 1\n']] as const) {
+        const { cg, looked } = await synced({ ...WITH_CALLER, 'bin/run.rb': was }, (root) => write(root, { 'bin/run.rb': now }));
+        expect(looked).toBe('the change');
+        expect(addToCalls(cg)).toEqual(FLOWED);
+      }
+    }, FRESH_TIMEOUT);
+
+    it('leaves a guess the flow ruled out when a script gains a local of that name', async () => {
+      const tables = TABLES.replace('  def index(name)\n    name\n  end\nend\n\nclass OtherDefinition', 'end\n\nclass OtherDefinition')
+        .replace('class TableDefinition\n', 'class TableDefinition\n  attr_reader :index\n\n');
+      const first = { ...WITH_CALLER, 'lib/tables.rb': tables, 'bin/run.rb': 'puts 1\n' };
+      const { cg } = await synced(first, (root) => write(root, { 'bin/run.rb': 'index = 1\nputs index\n' }));
+      expect(addToCalls(cg)).toEqual({ 'table.column': ['TableDefinition::column'] });
+    }, FRESH_TIMEOUT);
+
+    it('starts over when a file gains a constant', async () => {
+      const { looked } = await synced(WITH_CALLER, (root) => write(root, { 'lib/caller.rb': `LIMIT = 3\n${CALLER}` }));
+      expect(looked).toBe('the project');
+    }, FRESH_TIMEOUT);
+
     it('puts a flow back on an edit that lands its edges elsewhere', async () => {
       // The method and its edges are re-extracted, so they come back as guesses.
       const { cg, looked } = await synced(WITH_CALLER, (root) => write(root, { 'lib/reference.rb': `# a note\n${REFERENCE}` }));
