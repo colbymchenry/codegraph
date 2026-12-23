@@ -53,6 +53,7 @@ import { connectWithHello, DAEMON_HELLO_TIMEOUT_MS, runLocalHandshakeProxy } fro
 import { CodeGraphPackageJsonPath, CodeGraphPackageVersion } from './version';
 import {
   readWriterLock,
+  isLockHolderAlive,
   assertNoRebuild,
   releaseWriterLock,
   tryAcquireWriterLock,
@@ -146,7 +147,7 @@ function makeFallbackEngine(root: string): MCPEngine {
     );
   }
   const writer = readWriterLock(root);
-  if (writer && writer.pid > 0 && isProcessAlive(writer.pid)) {
+  if (writer && writer.pid > 0 && isLockHolderAlive(writer)) {
     // Another process owns updates. A fallback may still serve read-only WAL
     // queries without claiming a second writer or starting a watcher (#1963).
     return readOnlyFallback(root, `writer lock held by PID ${writer.pid} (${writer.mode} mode)`);
