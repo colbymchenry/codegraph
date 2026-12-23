@@ -1770,6 +1770,32 @@ export class QueryBuilder {
   }
 
   /**
+   * Stream nodes of one kind whose `signature` equals `signature`, in the same
+   * canonical `idx_nodes_kind` order as {@link iterateNodesByKind}. Filtering
+   * in SQL avoids materializing JS `Node` objects for non-matching rows while
+   * remaining language-agnostic (e.g. SFC scripts rewritten to `vue`/`svelte`/`astro`).
+   */
+  *iterateNodesByKindWithSignature(kind: NodeKind, signature: string): IterableIterator<Node> {
+    yield* prepareNodeStatement(
+      this.db,
+      'SELECT * FROM nodes WHERE kind = ? AND signature = ? ORDER BY file_path, start_line, id'
+    ).iterate(kind, signature);
+  }
+
+  /**
+   * Stream nodes of one kind whose `signature` contains any of `substrings`
+   * (exact case-sensitive match via `instr()`), in canonical `idx_nodes_kind` order.
+   */
+  *iterateNodesByKindWithSignatureContaining(kind: NodeKind, substrings: readonly string[]): IterableIterator<Node> {
+    if (substrings.length === 0) return;
+    const filter = substrings.map(() => 'instr(signature, ?) > 0').join(' OR ');
+    yield* prepareNodeStatement(
+      this.db,
+      `SELECT * FROM nodes WHERE kind = ? AND (${filter}) ORDER BY file_path, start_line, id`
+    ).iterate(kind, ...substrings);
+  }
+
+  /**
    * The `signature` of each top-level node of these kinds and languages whose
    * text holds one of `names`. A sync asks this about the definitions it changed,
    * so no node is built and nothing is sorted; `names` is the caller's to keep short.
@@ -5039,6 +5065,18 @@ export class QueryBuilder {
     }
     const rows = this.stmts.getAllFilePaths.all() as Array<{ path: string }>;
     return rows.map((r) => r.path);
+  }
+
+  /**
+   * Tracked file paths and indexed languages for a given set of languages,
+   * ordered by path (honors `codegraph.json` extension overrides and content-detected languages).
+   */
+  getFilesByLanguages(languages: readonly string[]): Array<{ path: string; language: Language }> {
+    if (languages.length === 0) return [];
+    const rows = this.db.prepare(
+      `SELECT path, language FROM files WHERE language IN (${languages.map(() => '?').join(', ')}) ORDER BY path`
+    ).all(...languages) as Array<{ path: string; language: Language }>;
+    return rows;
   }
 
   /**

@@ -2540,7 +2540,7 @@ function skipSpace(code: string, at: number, step: 1 | -1): number {
  * `const { t } = useI18n()` is that function more often than not — but a
  * tag's is a component the props or a library hand in, which is no node here.
  */
-async function reactJsxChildEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+async function reactJsxChildEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   let scannedFiles = 0;
   const edges: Edge[] = [];
   const seen = new Set<string>();
@@ -2560,12 +2560,12 @@ async function reactJsxChildEdges(ctx: ResolutionContext, onYield: MaybeYield): 
     return node;
   };
   let scanned = 0;
-  for (const file of ctx.getAllFiles()) {
+  for (const { path: file, language } of queries.getFilesByLanguages(JS_FAMILY)) {
     if ((++scannedFiles & 15) === 0) await onYield();
     if ((++scanned & 255) === 0) await onYield(); // #1091: yield mid-scan on huge graphs
     const content = ctx.readFile(file);
     if (!content) continue;
-    const hasTags = content.includes('</') || content.includes('/>');
+    const hasTags = JSX_FAMILY.includes(language) && (content.includes('</') || content.includes('/>'));
     const wraps = WRAPPER_CALL_RE.test(content);
     if (!hasTags && !wraps) continue; // JSX-file gate
     // File-level language gate, not merely a project-level one: mixed C/JS
@@ -2997,6 +2997,8 @@ function constantEventName(expr: string, file: string, ctx: ResolutionContext, m
   return value;
 }
 
+const RN_JS_EXT = /\.(?:[cm]?js|jsx|tsx?)$/;
+
 async function rnEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   let scannedFiles = 0;
   const constants = new Map<string, string | null>();
@@ -3008,13 +3010,27 @@ async function rnEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promis
 
   for (const file of ctx.getAllFiles()) {
     if ((++scannedFiles & 15) === 0) await onYield();
+    const isObjc = file.endsWith('.m') || file.endsWith('.mm');
+    const isSwift = file.endsWith('.swift');
+    const isJvm = file.endsWith('.java') || file.endsWith('.kt');
+    const isJs = RN_JS_EXT.test(file);
+    if (!isObjc && !isSwift && !isJvm && !isJs) continue;
+
     const content = ctx.readFile(file);
     if (!content) continue;
 
-    const nodesInFile = ctx.getNodesInFile(file);
-    const lineOf = makeLineAt(content, 1);
+    // Cheap literal pre-filters before regexes, node queries, and line-offset tables.
+    if (isObjc && !content.includes('sendEventWithName')) continue;
+    if (isSwift && !content.includes('sendEvent')) continue;
+    if (isJvm && !content.includes('.emit') && !content.includes('sendEvent')) continue;
+    if (isJs && !content.includes('.on(') && !content.includes('.once(') && !content.includes('.addListener(')) continue;
+
+    let cachedNodes: Node[] | null = null;
+    const getNodes = () => (cachedNodes ??= ctx.getNodesInFile(file));
+    let cachedLineOf: ((index: number) => number) | null = null;
+    const lineOf = (index: number) => (cachedLineOf ??= makeLineAt(content, 1))(index);
     const addDispatcher = (event: string, line: number) => {
-      const disp = enclosingFn(nodesInFile, line);
+      const disp = enclosingFn(getNodes(), line);
       if (!disp) return;
       const set = nativeDispatchersByEvent.get(event) ?? new Set<string>();
       set.add(disp.id);
@@ -3023,7 +3039,7 @@ async function rnEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promis
 
     // ObjC side: `sendEventWithName:@"X"` only fires inside `.m`/`.mm`
     // files (RCTEventEmitter subclasses).
-    if (file.endsWith('.m') || file.endsWith('.mm')) {
+    if (isObjc) {
       RN_OBJC_SEND_RE.lastIndex = 0;
       let m: RegExpExecArray | null;
       while ((m = RN_OBJC_SEND_RE.exec(content))) {
@@ -3034,10 +3050,8 @@ async function rnEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promis
         const event = constantEventName(m[1]!, file, ctx, constants);
         if (event) addDispatcher(event, lineOf(m.index));
       }
-    }
-
-    // Swift side: same RCTEventEmitter method, parens/named-args syntax.
-    if (file.endsWith('.swift')) {
+    } else if (isSwift) {
+      // Swift side: same RCTEventEmitter method, parens/named-args syntax.
       RN_SWIFT_SEND_RE.lastIndex = 0;
       let m: RegExpExecArray | null;
       while ((m = RN_SWIFT_SEND_RE.exec(content))) {
@@ -3052,13 +3066,11 @@ async function rnEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promis
         const event = constantEventName(m[1]!, file, ctx, constants);
         if (event) addDispatcher(event, lineOf(m.index));
       }
-    }
-
-    // JVM side: `.emit("X", …)` in Java/Kotlin, plus the common
-    // `sendEvent(ctx, "X", body)` wrapper. (We pattern-match anywhere in the
-    // file; the JS in-language path uses a separate emitter object pattern and
-    // is already handled by eventEmitterEdges.)
-    if (file.endsWith('.java') || file.endsWith('.kt')) {
+    } else if (isJvm) {
+      // JVM side: `.emit("X", …)` in Java/Kotlin, plus the common
+      // `sendEvent(ctx, "X", body)` wrapper. (We pattern-match anywhere in the
+      // file; the JS in-language path uses a separate emitter object pattern and
+      // is already handled by eventEmitterEdges.)
       let m: RegExpExecArray | null;
       RN_JVM_EMIT_RE.lastIndex = 0;
       while ((m = RN_JVM_EMIT_RE.exec(content))) {
@@ -3075,20 +3087,11 @@ async function rnEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promis
           if (event) addDispatcher(event, lineOf(m.index));
         }
       }
-    }
-
-    // JS subscribers (.addListener("X", handler)). Restrict to JS-family
-    // files so a native file's `addListener:` (the ObjC method) doesn't
-    // get mistaken for a JS subscription — they're entirely different
-    // things despite sharing a name.
-    if (
-      file.endsWith('.js') ||
-      file.endsWith('.jsx') ||
-      file.endsWith('.ts') ||
-      file.endsWith('.tsx') ||
-      file.endsWith('.mjs') ||
-      file.endsWith('.cjs')
-    ) {
+    } else if (isJs) {
+      // JS subscribers (.addListener("X", handler)). Restrict to JS-family
+      // files so a native file's `addListener:` (the ObjC method) doesn't
+      // get mistaken for a JS subscription — they're entirely different
+      // things despite sharing a name.
       // Match BOTH the named-handler form (`.addListener('x', fn)`) and
       // an unnamed-handler form (`.addListener('x', listener)` where
       // `listener` is a parameter — common in RN wrapper APIs like
@@ -3116,7 +3119,7 @@ async function rnEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promis
           // Fall back to the enclosing function — the subscribe-wrapper
           // pattern means the event fires THROUGH this function on its
           // way to user code. Reachability-correct attribution.
-          const enclosing = enclosingFn(nodesInFile, lineOf(m.index));
+          const enclosing = enclosingFn(getNodes(), lineOf(m.index));
           targetId = enclosing?.id ?? null;
         }
         if (!targetId) {
@@ -3128,6 +3131,7 @@ async function rnEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promis
           // the API surface a downstream caller would `import` and
           // invoke. Reachability-correct.
           const line = lineOf(m.index);
+          const nodesInFile = getNodes();
           let smallest: typeof nodesInFile[number] | null = null;
           for (const n of nodesInFile) {
             if (n.kind !== 'constant' && n.kind !== 'variable') continue;
@@ -3154,7 +3158,7 @@ async function rnEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promis
       while ((m = ADDLISTENER_INLINE.exec(content))) {
         const event = m[1];
         if (!event) continue;
-        const enclosing = enclosingFn(nodesInFile, lineOf(m.index));
+        const enclosing = enclosingFn(getNodes(), lineOf(m.index));
         if (!enclosing) continue;
         const map = jsHandlersByEvent.get(event) ?? new Map<string, string>();
         if (!map.has(enclosing.id)) map.set(enclosing.id, `${file}:${lineOf(m.index)}`);
@@ -3171,7 +3175,7 @@ async function rnEventEdges(ctx: ResolutionContext, onYield: MaybeYield): Promis
         const line = lineOf(m.index);
         // The handler this file names — never a same-named function elsewhere.
         const named = bare ? nodesNamed(ctx, file, bare).find((n) => (n.kind === 'function' || n.kind === 'method') && n.name === bare) : undefined;
-        const target = named ?? enclosingFn(nodesInFile, line);
+        const target = named ?? enclosingFn(getNodes(), line);
         if (!target) continue;
         const map = jsHandlersByEvent.get(event) ?? new Map<string, string>();
         if (!map.has(target.id)) map.set(target.id, `${file}:${line}`);
@@ -3249,7 +3253,7 @@ async function expoCrossPlatformEdges(queries: QueryBuilder, onYield: MaybeYield
   const edges: Edge[] = [];
   const seen = new Set<string>();
   const byKey = new Map<string, Node[]>();
-  for (const m of queries.iterateNodesByKind('method')) {
+  for (const m of queries.iterateNodesByKindIn('method', ['swift', 'kotlin'])) {
     if ((++scanned255 & 63) === 0) await onYield();
     if (!m.id.startsWith('expo-module:')) continue;
     const key = m.qualifiedName.split('::').pop(); // `<module>.<method>`
@@ -3724,11 +3728,10 @@ async function reduxThunkEdges(queries: QueryBuilder, ctx: ResolutionContext, on
   let scanned255 = 0;
   const edges: Edge[] = [];
   const seen = new Set<string>();
-  for (const node of queries.iterateNodesByKind('constant')) {
+  // Filter by signature in SQL so non-thunk constants are never materialized as JS objects,
+  // while keeping SFC script nodes (language rewritten to vue/svelte/astro) included.
+  for (const node of queries.iterateNodesByKindWithSignatureContaining('constant', ['createThunk', 'createAsyncThunk'])) {
     if ((++scanned255 & 63) === 0) await onYield();
-    // Cheap gate: the initializer (captured in `signature`) must be a create(Async)Thunk call —
-    // avoids reading every constant's body on a large repo.
-    if (!node.signature || !THUNK_DECL_RE.test(node.signature)) continue;
     const content = ctx.readFile(node.filePath);
     const src = content && sliceLines(content, node.startLine, node.endLine);
     if (!src) continue;
@@ -3989,10 +3992,10 @@ async function rtkQueryEdges(queries: QueryBuilder, ctx: ResolutionContext, onYi
   let scanned255 = 0;
   const edges: Edge[] = [];
   const seen = new Set<string>();
-  for (const hook of queries.iterateNodesByKind('function')) {
+  // Filter by the exact generated-hook sentinel in SQL so unrelated functions are never
+  // materialized as JS objects, while keeping SFC script nodes (vue/svelte/astro) included.
+  for (const hook of queries.iterateNodesByKindWithSignature('function', RTK_GENERATED_HOOK_SIGNATURE)) {
     if ((++scanned255 & 63) === 0) await onYield();
-    // Only our extracted generated-hook bindings (sentinel) — not a real hook fn.
-    if (hook.signature !== RTK_GENERATED_HOOK_SIGNATURE) continue;
     const endpointName = rtkEndpointNameFromHook(hook.name);
     if (!endpointName) continue;
     // The endpoint is a same-file function by the derived name (RTK colocates the
@@ -5369,10 +5372,10 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'testRequestEdges', gate: (has) => has('java', 'kotlin', 'php'), run: (_q, c, y) => testRequestEdges(c, y) },
   { name: 'emitterEdges', gate: ALWAYS, run: (q, c, y) => eventEmitterEdges(q, c, y) },
   { name: 'renderEdges', gate: ALWAYS, run: (q, c, y) => reactRenderEdges(q, c, y) },
-  { name: 'jsxEdges', gate: (has) => has(...JS_FAMILY), run: (_q, c, y) => reactJsxChildEdges(c, y) },
+  { name: 'jsxEdges', gate: (has) => has(...JS_FAMILY), run: (q, c, y) => reactJsxChildEdges(q, c, y) },
   { name: 'vueEdges', gate: (has) => has('vue'), run: (_q, c, y) => vueTemplateEdges(c, y) },
   { name: 'svelteKitEdges', gate: (has) => has('svelte'), run: (_q, c, y) => svelteKitLoadEdges(c, y) },
-  { name: 'pascalEdges', gate: ALWAYS, run: (_q, c, y) => pascalFormEdges(c, y) },
+  { name: 'pascalEdges', gate: (has) => has('pascal'), run: (_q, c, y) => pascalFormEdges(c, y) },
   { name: 'flutterEdges', gate: (has) => has('dart'), run: (q, c, y) => flutterBuildEdges(q, c, y) },
   { name: 'arkuiStateEdges', gate: (has) => has('arkts'), run: (q, c, y) => arkuiStateBuildEdges(q, c, y) },
   { name: 'arkuiEmitter', gate: (has) => has('arkts'), run: (_q, c, y) => arkuiEmitterEdges(c, y) },
@@ -5385,17 +5388,32 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   },
   { name: 'kotlinExpectActual', gate: (has) => has('kotlin'), run: (q, _c, y) => kotlinExpectActualEdges(q, y) },
   { name: 'goGrpcEdges', gate: (has) => has('go'), run: (q, _c, y) => goGrpcStubImplEdges(q, y) },
-  { name: 'rnEventEdgesList', gate: (has) => has(...JS_FAMILY), run: (_q, c, y) => rnEventEdges(c, y) },
-  { name: 'fabricNativeEdges', gate: ALWAYS, run: (_q, c, y) => fabricNativeImplEdges(c, y) },
+  // Pairs native event dispatchers (.m/.mm/.swift/.java/.kt) with JS listeners.
+  {
+    name: 'rnEventEdgesList',
+    gate: (has) => has(...JS_FAMILY) && has('objc', 'swift', 'java', 'kotlin'),
+    run: (_q, c, y) => rnEventEdges(c, y),
+  },
+  // Links fabric-component nodes to native ObjC/Kotlin/Java/C++ view classes.
+  {
+    name: 'fabricNativeEdges',
+    gate: (has) => has('objc', 'kotlin', 'java', 'cpp'),
+    run: (_q, c, y) => fabricNativeImplEdges(c, y),
+  },
   // Expo module nodes (`expo-module:` ids) are emitted only from .swift/.kt
   // files, and a pair needs BOTH platforms — so without both languages the
   // pass's only collection loop is provably empty (it was streaming every
   // method row on pure-Java repos to find nothing).
   { name: 'expoXPlatEdges', gate: (has) => has('swift') && has('kotlin'), run: (q, _c, y) => expoCrossPlatformEdges(q, y) },
-  // An RN cross-platform edge requires a JS-language caller on the native
-  // method (`isBridge`) — no JS-family files means no JS-language nodes, so
-  // the result is provably empty.
-  { name: 'rnXPlatEdges', gate: (has) => has(...JS_FAMILY), run: (q, _c, y) => rnCrossPlatformEdges(q, y) },
+  // An RN cross-platform edge requires a JS-language caller on a native method
+  // implemented in at least TWO native languages (`java`, `kotlin`, `objc`, `cpp`).
+  // An Objective-C++ (`.mm`) file is recorded as `objc` in `files` but can emit both
+  // `objc` and `cpp` nodes, so `has('objc')` alone is kept open.
+  {
+    name: 'rnXPlatEdges',
+    gate: (has) => has(...JS_FAMILY) && (has('objc') || ['java', 'kotlin', 'cpp'].filter((l) => has(l)).length >= 2),
+    run: (q, _c, y) => rnCrossPlatformEdges(q, y),
+  },
   {
     name: 'mybatisEdges',
     gate: (has) => has('java', 'kotlin') && has('xml'),
@@ -5405,7 +5423,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'thunkEdges', gate: (has) => has(...JS_FAMILY), run: (q, c, y) => reduxThunkEdges(q, c, y) },
   // `export const extname = isWin ? win32.extname : posix.extname` onto each function it can hold.
   { name: 'constAliasEdges', gate: (has) => has(...JS_FAMILY), run: (q, c, y) => constAliasEdges(q, c, y) },
-  { name: 'registryEdges', gate: ALWAYS, run: (_q, c, y) => objectRegistryEdges(c, y) },
+  { name: 'registryEdges', gate: (has) => has(...JS_FAMILY), run: (_q, c, y) => objectRegistryEdges(c, y) },
   { name: 'rtkEdges', gate: (has) => has(...JS_FAMILY), run: (q, c, y) => rtkQueryEdges(q, c, y) },
   { name: 'piniaEdges', gate: (has) => has('vue', ...JS_FAMILY), run: (_q, c, y) => piniaStoreEdges(c, y) },
   { name: 'vuexEdges', gate: (has) => has('vue', ...JS_FAMILY), run: (_q, c, y) => vuexDispatchEdges(c, y) },
