@@ -14,7 +14,8 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import type CodeGraph from '../index';
-import { resolveServerRoot } from '../directory';
+import { getCodeGraphDir, resolveServerRoot } from '../directory';
+import { memoryBudgetBytes } from '../resolution/memory-budget';
 import { ToolHandler } from './tools';
 import { WslSharedIndexError } from '../db/wsl-shared-index';
 import { DatabaseOpenError, isDatabaseOpenFailure } from '../db/open-error';
@@ -230,7 +231,11 @@ export class MCPEngine {
     if (this.opts.readOnly || !this.opts.queryPool || this.queryPool || this.closed) return;
     if (this.handover && this.handover.phase !== 'returning') return;
     const envSize = process.env.CODEGRAPH_QUERY_POOL_SIZE;
-    let size = resolvePoolSize(envSize, os.cpus().length);
+    let dbSizeBytes = 0;
+    try {
+      if (root) dbSizeBytes = fs.statSync(path.join(getCodeGraphDir(root), 'codegraph.db')).size;
+    } catch { /* not there yet: the base estimate applies */ }
+    let size = resolvePoolSize(envSize, os.cpus().length, { budget: memoryBudgetBytes(), dbSizeBytes });
     if ((envSize === undefined || envSize === '') && this.opts.queryPoolDefaultMax !== undefined) {
       size = Math.min(size, this.opts.queryPoolDefaultMax);
     }

@@ -24,7 +24,8 @@
  *     conservative rollback: set `CODEGRAPH_PARSE_WORKERS=1`.
  *
  * Memory: peak scales with pool size (≈ size × a worker's pre-recycle heap), so
- * the default is capped and the env var lets constrained machines dial it down.
+ * the default is capped, by cores and by the memory there is (#2527), and the
+ * env var overrides both.
  */
 
 import { Worker } from 'worker_threads';
@@ -58,6 +59,14 @@ export interface ParseTask {
 
 /** Default upper bound on the pool size derived from the core count. */
 const DEFAULT_PARSE_POOL_CAP = 8;
+/**
+ * What the default size allows each worker. Measured on 7,000 TypeScript files
+ * (macOS, peak footprint): each further worker adds about 80 MB with the native
+ * kernel and about 240 MB parsing with wasm.
+ */
+const PARSE_WORKER_MEMORY_BYTES = 256 * 1024 * 1024;
+/** The share of the memory budget the workers may take; the main thread keeps the rest. */
+const PARSE_MEMORY_SHARE = 0.7;
 /** Hard ceiling on pool size regardless of an explicit env override. */
 const MAX_PARSE_POOL_SIZE = 16;
 /** Parses a worker performs before it's recycled to reclaim WASM heap. */
@@ -110,14 +119,15 @@ const MAX_CONCURRENT_SPAWN = 2;
 const CRASH_BUDGET = 100;
 
 /**
- * Resolve the pool size from the `CODEGRAPH_PARSE_WORKERS` override and the
- * machine's core count.
+ * Resolve the pool size from the `CODEGRAPH_PARSE_WORKERS` override, the
+ * machine's core count and its memory budget (`memoryBudgetBytes`).
  *   - explicit `0` or `1` → 1 worker (the old single-worker path; the rollback).
  *   - explicit `N` → N, clamped to [1, 16].
  *   - unset / blank / non-numeric → `clamp(cores - 1, 1, 8)` (leave a core for
- *     the main thread + UI; never zero — parsing always needs a worker).
+ *     the main thread + UI; never zero — parsing always needs a worker), and no
+ *     more than the budget carries.
  */
-export function resolveParsePoolSize(envVal: string | undefined, cpuCount: number): number {
+export function resolveParsePoolSize(envVal: string | undefined, cpuCount: number, memoryBudget = Infinity): number {
   if (envVal !== undefined && envVal !== '') {
     const n = Number(envVal);
     if (Number.isFinite(n) && n >= 0) {
@@ -125,7 +135,8 @@ export function resolveParsePoolSize(envVal: string | undefined, cpuCount: numbe
     }
     // non-numeric / negative → fall through to the default
   }
-  return Math.max(1, Math.min(cpuCount - 1, DEFAULT_PARSE_POOL_CAP));
+  const carried = Math.floor((memoryBudget * PARSE_MEMORY_SHARE) / PARSE_WORKER_MEMORY_BYTES);
+  return Math.max(1, Math.min(cpuCount - 1, DEFAULT_PARSE_POOL_CAP, carried));
 }
 
 /**
