@@ -89,6 +89,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - When CodeGraph's shared background server is unavailable, an agent session now resumes watching for edits between questions after a failed connection attempt.
 - If the session updating the index closes, another session on the same project can take over automatic updates.
 - Agent sessions that ask their first question at the same time no longer get a writer lock error when the shared background server is unavailable.
+- In Rust, a call through the guard of a standard library `Mutex`, `RwLock` or `RefCell`, such as `guard.insert(v)` after `m.lock().unwrap()`, now links, where the lock's type is written out (a parameter, a field or a function's return type), to the method of the type it holds instead of to nothing or to another type's method of the same name. (#3482)
 - In a JavaScript or JSX file, the value shown for a constant that holds a JSX element no longer has a `$` in place of a reserved attribute name (`for`, `class`) where the value is cut short; re-index such projects to correct it.
 - Indexing no longer runs out of memory on a file with an extremely long chain of nested calls.
 - A doc comment that begins or ends with an invisible character such as a byte-order mark is now indexed without it.
