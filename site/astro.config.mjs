@@ -19,7 +19,7 @@ export default defineConfig({
 					// lets a visitor switch to (and persist) the dark / ink theme.
 					tag: 'script',
 					content:
-						"if(!localStorage.getItem('starlight-theme')){try{localStorage.setItem('starlight-theme','light')}catch(e){}document.documentElement.dataset.theme='light';document.documentElement.style.colorScheme='light'}",
+						"if(localStorage.getItem('starlight-theme')===null){try{localStorage.setItem('starlight-theme','light')}catch(e){}document.documentElement.dataset.theme='light';document.documentElement.style.colorScheme='light'}",
 				},
 			],
 			social: [
