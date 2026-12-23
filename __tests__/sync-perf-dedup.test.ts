@@ -14,6 +14,7 @@ import { execFileSync } from 'child_process';
 import CodeGraph from '../src/index';
 import type { ExtractionOrchestrator } from '../src/extraction';
 import type { QueryBuilder } from '../src/db/queries';
+import { MAX_SOURCE_FILE_SIZE_BYTES } from '../src/file-limits';
 
 // Pass-through module object so `existsSync` / `statSync` calls can be counted.
 vi.mock('fs', async (importOriginal) => ({ ...await importOriginal<typeof import('fs')>() }));
@@ -185,5 +186,73 @@ describe('orchestrator.sync() deduplication', () => {
     expect(barrelRes.filesModified).toBe(1);
     expect(barrelRes.reExportsChangedFilePaths).toEqual(['src/barrel.ts']);
     expect(reExportSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('reuses pre-read content/stats/hash via indexFileWithContent instead of re-reading through indexFile', async () => {
+    fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'src', 'a.ts'), 'export function greet() { return "hi"; }\n');
+    fs.writeFileSync(path.join(root, 'src', 'b.ts'), 'export function farewell() { return "bye"; }\n');
+
+    cg = CodeGraph.initSync(root);
+    await cg.indexAll();
+
+    const { orchestrator, queries } = getInternals(cg);
+    const indexFileSpy = vi.spyOn(orchestrator, 'indexFile');
+    const indexWithContentSpy = vi.spyOn(orchestrator, 'indexFileWithContent');
+
+    const nextContent = 'export function greet() { return "hello"; }\nexport function wave() { return 1; }\n';
+    fs.writeFileSync(path.join(root, 'src', 'a.ts'), nextContent);
+    fs.writeFileSync(path.join(root, 'src', 'c.ts'), 'export function added() { return 3; }\n');
+
+    const res = await cg.sync();
+    expect(res.filesModified).toBe(1);
+    expect(res.filesAdded).toBe(1);
+    expect(res.filesRemoved).toBe(0);
+
+    expect(indexFileSpy).not.toHaveBeenCalled();
+    expect(indexWithContentSpy).toHaveBeenCalledTimes(2);
+    for (const call of indexWithContentSpy.mock.calls) {
+      expect(call[3]?.contentHash).toMatch(/^[0-9a-f]{64}$/);
+      expect(call[3]?.extensionOverrides).toBeDefined();
+    }
+
+    expect(cg.searchNodes('wave').length).toBeGreaterThan(0);
+    expect(cg.searchNodes('added').length).toBeGreaterThan(0);
+    expect(queries.getFileByPath('src/a.ts')!.contentHash).toBe(
+      indexWithContentSpy.mock.calls.find((c) => c[0] === 'src/a.ts')![3]!.contentHash
+    );
+  });
+
+  it('preserves oversize-file skip markers and custom extension re-export detection through the pre-read path', async () => {
+    fs.writeFileSync(
+      path.join(root, 'codegraph.json'),
+      JSON.stringify({ extensions: { '.customts': 'typescript' } })
+    );
+    fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'src', 'x.ts'), 'export function x() { return 1; }\n');
+    fs.writeFileSync(path.join(root, 'src', 'y.ts'), 'export function x() { return 2; }\n');
+    fs.writeFileSync(path.join(root, 'src', 'reexp.customts'), "export { x } from './x';\n");
+
+    cg = CodeGraph.initSync(root);
+    await cg.indexAll();
+
+    const bigPath = path.join(root, 'src', 'huge.ts');
+    fs.writeFileSync(bigPath, 'a'.repeat(MAX_SOURCE_FILE_SIZE_BYTES + 10));
+    fs.writeFileSync(path.join(root, 'src', 'reexp.customts'), "export { x } from './y';\n");
+
+    const res = await cg.sync();
+    expect(res.filesAdded).toBe(1);
+    expect(res.filesModified).toBe(1);
+    expect(res.reExportsChangedFilePaths).toEqual(['src/reexp.customts']);
+
+    const { queries } = getInternals(cg);
+    const bigRec = queries.getFileByPath('src/huge.ts');
+    expect(bigRec?.nodeCount).toBe(0);
+    expect(bigRec?.errors?.[0]?.code).toBe('size_exceeded');
+
+    const second = await cg.sync();
+    expect(second.filesAdded).toBe(0);
+    expect(second.filesModified).toBe(0);
+    expect(second.filesRemoved).toBe(0);
   });
 });

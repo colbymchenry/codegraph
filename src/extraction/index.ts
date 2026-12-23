@@ -214,10 +214,14 @@ export function hashContent(content: string): string {
  * and runs only for a file that is new or changed — never once per `.ts` file
  * at discovery, which on a slow disk is a random read per file per scan.
  */
-function readSourceOrStamp(fullPath: string): string | null {
+function readSourceOrStampWithStats(fullPath: string): { content: string | null; stats: fs.Stats } {
   const { stats, bytes } = readBoundedSourceSync(fullPath);
-  if (bytes === null) return oversizeStamp(stats.size);
-  return isMpegTsBytes(fullPath, bytes) ? null : bytes.toString('utf8');
+  if (bytes === null) return { content: oversizeStamp(stats.size), stats };
+  return { content: isMpegTsBytes(fullPath, bytes) ? null : bytes.toString('utf8'), stats };
+}
+
+function readSourceOrStamp(fullPath: string): string | null {
+  return readSourceOrStampWithStats(fullPath).content;
 }
 
 /**
@@ -3391,7 +3395,10 @@ export class ExtractionOrchestrator {
   /**
    * Index a single file
    */
-  async indexFile(relativePath: string): Promise<ExtractionResult> {
+  async indexFile(
+    relativePath: string,
+    extensionOverrides?: Record<string, Language>
+  ): Promise<ExtractionResult> {
     // Indexing read: follow in-root symlinks (the `../` guard still applies), #935.
     const fullPath = validatePathWithinRoot(this.rootDir, relativePath, { allowSymlinkEscape: true });
 
@@ -3438,17 +3445,21 @@ export class ExtractionOrchestrator {
       };
     }
 
-    return this.indexFileWithContent(relativePath, content, stats);
+    return this.indexFileWithContent(relativePath, content, stats, { extensionOverrides });
   }
 
   /**
    * Index a single file with pre-read content and stats.
-   * Used by the parallel batch reader to avoid redundant file I/O.
+   * Used by the parallel batch reader and sync() to avoid redundant file I/O.
    */
   async indexFileWithContent(
     relativePath: string,
     content: string,
-    stats: fs.Stats
+    stats: fs.Stats,
+    options?: {
+      contentHash?: string;
+      extensionOverrides?: Record<string, Language>;
+    }
   ): Promise<ExtractionResult> {
     // Prevent `../` traversal; follow in-root symlinks like the directory walk (#935).
     const fullPath = validatePathWithinRoot(this.rootDir, relativePath, { allowSymlinkEscape: true });
@@ -3463,7 +3474,12 @@ export class ExtractionOrchestrator {
       };
     }
 
-    const language = detectLanguage(relativePath, content, loadExtensionOverrides(this.rootDir), this.rootDir);
+    const language = detectLanguage(
+      relativePath,
+      content,
+      options?.extensionOverrides ?? loadExtensionOverrides(this.rootDir),
+      this.rootDir
+    );
 
     // Check file size
     if (stats.size > MAX_SOURCE_FILE_SIZE_BYTES) {
@@ -3481,7 +3497,7 @@ export class ExtractionOrchestrator {
         ],
         durationMs: 0,
       };
-      await this.storeExtractionResult(relativePath, content, language, stats, result, createYielder());
+      await this.storeExtractionResult(relativePath, content, language, stats, result, createYielder(), options?.contentHash);
       return result;
     }
 
@@ -3503,7 +3519,7 @@ export class ExtractionOrchestrator {
     const result = extractFromSource(relativePath, content, language, frameworkNames);
 
     // Store in database
-    await this.storeExtractionResult(relativePath, content, language, stats, result, createYielder());
+    await this.storeExtractionResult(relativePath, content, language, stats, result, createYielder(), options?.contentHash);
 
     return result;
   }
@@ -3553,7 +3569,8 @@ export class ExtractionOrchestrator {
     language: Language,
     stats: fs.Stats,
     result: ExtractionResult,
-    onYield?: MaybeYield
+    onYield?: MaybeYield,
+    precomputedHash?: string
   ): Promise<void> {
     // The file was never parsed: its grammar failed to load (#2335). Storing
     // this would replace the file's symbols with an empty row under the new
@@ -3574,7 +3591,7 @@ export class ExtractionOrchestrator {
     // its own), and the files-table record still lands last, so a
     // partially-stored file has no record and re-indexes.
     const STORE_CHUNK = 2000;
-    const contentHash = hashContent(content);
+    const contentHash = precomputedHash ?? hashContent(content);
 
     // Check if file already exists and hasn't changed. A skip/failure MARKER
     // row (zero nodes + recorded errors, #1557) never blocks a store carrying
@@ -4037,7 +4054,6 @@ export class ExtractionOrchestrator {
     /** Inspect changed inputs before deletion/re-extraction cascades their edges. */
     onFileChange?: (filePath: string, content?: string) => void
   ): Promise<SyncResult> {
-    await initGrammars(); // Initialize WASM runtime (grammars loaded lazily below)
     const startTime = Date.now();
     let filesChecked = 0;
     let filesAdded = 0;
@@ -4079,6 +4095,7 @@ export class ExtractionOrchestrator {
     const tSyncScan = Date.now();
     let currentFiles: string[];
     let trackedFiles: FileRecord[];
+    let overrides: Record<string, Language> | undefined;
     let scopedStats: Map<string, fs.Stats> | null = null;
     if (scopedPaths && scopedPaths.length > 0) {
       // Scoped reconcile: stat only the reported paths. filesChecked counts
@@ -4097,7 +4114,7 @@ export class ExtractionOrchestrator {
       // sync would treat it. (`include`-forced paths pass: ScopeIgnore
       // applies the include precedence itself.)
       const scope = this.scopedSyncMatcher();
-      const overrides = loadExtensionOverrides(this.rootDir);
+      overrides = loadExtensionOverrides(this.rootDir);
       scopedStats = new Map();
       currentFiles = [];
       for (const p of unique) {
@@ -4232,6 +4249,12 @@ export class ExtractionOrchestrator {
     }
 
     // Adds / modifications.
+    // Reuse content, stats, and SHA-256 already computed here so the index loop
+    // below skips re-reading, re-decoding, re-sniffing, and re-hashing every
+    // changed file. Bounded so a massive branch switch falls back to disk reads.
+    const MAX_PREREAD_CACHE_CHARS = 32 * 1024 * 1024;
+    const preRead = new Map<string, { content: string; stats: fs.Stats; contentHash: string }>();
+    let preReadChars = 0;
     for (const filePath of currentFiles) {
       // Same cooperative yield as the removals loop — this is the other O(files)
       // reconcile loop on a large repo (#905). Yield at the top of the body so
@@ -4252,8 +4275,9 @@ export class ExtractionOrchestrator {
       // New, or size/mtime changed — read + hash to confirm a real content change.
       // (An oversize file hashes as its size stamp, unread — #1910.)
       let content: string | null;
+      let stats: fs.Stats;
       try {
-        content = readSourceOrStamp(fullPath);
+        ({ content, stats } = readSourceOrStampWithStats(fullPath));
       } catch (error) {
         logDebug('Skipping unreadable file during sync', { filePath, error: String(error) });
         failedFilePaths.push(filePath);
@@ -4270,19 +4294,22 @@ export class ExtractionOrchestrator {
       }
       const contentHash = hashContent(content);
 
-      if (!tracked) {
+      if (!tracked || tracked.contentHash !== contentHash || neverParsed) {
         onFileChange?.(filePath, content);
         filesToIndex.push(filePath);
         changedFilePaths.push(filePath);
-        addedFilePaths.push(filePath);
-        filesAdded++;
-      } else if (tracked.contentHash !== contentHash || neverParsed) {
-        onFileChange?.(filePath, content);
-        filesToIndex.push(filePath);
-        changedFilePaths.push(filePath);
-        modifiedFilePaths.push(filePath);
-        if (tracked.nodeCount === 0 && (tracked.errors?.length ?? 0) > 0) indexedFromSkip.push(filePath);
-        filesModified++;
+        if (!tracked) {
+          addedFilePaths.push(filePath);
+          filesAdded++;
+        } else {
+          modifiedFilePaths.push(filePath);
+          if (tracked.nodeCount === 0 && (tracked.errors?.length ?? 0) > 0) indexedFromSkip.push(filePath);
+          filesModified++;
+        }
+        if (preReadChars + content.length <= MAX_PREREAD_CACHE_CHARS) {
+          preRead.set(filePath, { content, stats, contentHash });
+          preReadChars += content.length;
+        }
       }
     }
 
@@ -4306,9 +4333,9 @@ export class ExtractionOrchestrator {
       console.error(`[phase-timing] sync-framework-detect: ${Date.now() - tDetect}ms (${detectedFrameworks ? 'detected again' : 'unchanged'})`);
     }
 
-    // Load only grammars needed for changed files
+    // Initialize WASM runtime and load only grammars needed for changed files
     if (filesToIndex.length > 0) {
-      const overrides = loadExtensionOverrides(this.rootDir);
+      overrides ??= loadExtensionOverrides(this.rootDir);
       await loadGrammarsForLanguages(preloadLanguagesForFiles(filesToIndex, overrides, this.rootDir));
     }
 
@@ -4323,7 +4350,14 @@ export class ExtractionOrchestrator {
         currentFile: filePath,
       });
 
-      const result = await this.indexFile(filePath);
+      const cached = preRead.get(filePath);
+      preRead.delete(filePath);
+      const result = cached
+        ? await this.indexFileWithContent(filePath, cached.content, cached.stats, {
+            contentHash: cached.contentHash,
+            extensionOverrides: overrides,
+          })
+        : await this.indexFile(filePath, overrides);
       if (result.errors.some(e => e.severity === 'error')) failedFilePaths.push(filePath);
       if (!hasGrammarLoadFailure(result.errors)) nodesUpdated += result.nodes.length; // else nothing was stored (#2335)
 
