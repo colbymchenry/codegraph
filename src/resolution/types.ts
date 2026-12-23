@@ -129,8 +129,16 @@ export interface ResolutionContext {
   fileExists(filePath: string): boolean;
   /** Read file content */
   readFile(filePath: string): string | null;
+  /** Record a project-relative file resolution read its answer from, for sync to watch (see `getModuleConfigSnapshot`). */
+  noteModuleConfigFile?(filePath: string): void;
   /** `readFile(filePath)?.includes(needle) ?? false` for an ASCII `needle`, without decoding a file that lacks it. */
   fileContains?(filePath: string, needle: string): boolean;
+  /**
+   * An indexed file's text for a walk over all of them, which keeps none: it
+   * stays out of the content cache, and each byte is a character, so anything
+   * outside ASCII reads wrongly. Null when the file can't be read.
+   */
+  scanFile?(filePath: string): string | null;
   /**
    * `readFile(filePath)` split into lines, LRU-cached per file. Receiver-type
    * inference scans source lines for EVERY `receiver.method()` ref; splitting
@@ -163,6 +171,12 @@ export interface ResolutionContext {
    * contexts.
    */
   getNodeNamesOfKinds?(language: Language, kinds: readonly Node['kind'][]): string[];
+  /**
+   * The same names, read through the language index: a project with no node
+   * of the language pays nothing for the question. Optional for
+   * external/test contexts.
+   */
+  getNodeNamesOfLanguageKinds?(language: Language, kinds: readonly Node['kind'][]): string[];
   /**
    * Hands the resolver a node a resolution found by other means, so the gates
    * after it don't fetch it again by id. Optional for external/test contexts.
@@ -248,6 +262,13 @@ export interface ResolutionContext {
    * `@/*`, a nested Vite app's `"baseUrl": "src"` — or null.
    */
   getNearestAliases?(fromFile: string): import('./path-aliases').AliasMap | null;
+  /**
+   * The folder `$_SERVER['DOCUMENT_ROOT']` names for a PHP include in
+   * `fromFile` (#3298): the project's `codegraph.json` `webRoot`, else the one
+   * the project's own includes agree on (see php-web-root.ts), else null.
+   * Project-relative, `/`-separated, '' for the project root.
+   */
+  getPhpWebRoot?(fromFile: string): string | null;
   /**
    * The project-relative directory (`/`-separated, `.` for the root) of
    * the Go package an import path names, when it is a package of one of the

@@ -22,7 +22,13 @@ import * as path from 'path';
 import { CodeGraph } from '../src';
 import { extractFromSource } from '../src/extraction';
 import { initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
-import { tryKernelExtract, tryKernelExtractRaw, resetKernelForTests } from '../src/extraction/kernel';
+import {
+  tryKernelExtract,
+  tryKernelExtractRaw,
+  resetKernelForTests,
+  kernelAppliesPreParse,
+  decodeExtractBuffers,
+} from '../src/extraction/kernel';
 import { blankExportTypeStar, blanksExportTypeStar } from '../src/extraction/languages/typescript';
 import type { ExtractionResult, Language } from '../src/types';
 
@@ -119,7 +125,7 @@ describe('a type-only star re-export parses in both engines', () => {
     }
     delete process.env.CODEGRAPH_KERNEL;
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
-    // Null when the kernel defers the file to the wasm parser, as it does every file with a parse error.
+    // Null when the kernel defers the file to the wasm parser (a file with a parse error outside ASCII).
     const result = tryKernelExtract(file, source, language);
     expect(result, `kernel extraction of ${file}`).not.toBeNull();
     return result!;
@@ -160,8 +166,10 @@ describe('a type-only star re-export parses in both engines', () => {
   }
 
   it.runIf(kernelAvailable)('keeps a re-export as written in a file the kernel hands to the wasm parser', () => {
-    // `export const = ;` is an error, so the kernel defers the whole file.
-    const source = 'export type * from "./types.js";\nexport const = ;\n';
+    // `export const = ;` is an error, and the comment holds a character outside
+    // ASCII, so the kernel defers the whole file (policy Ascii: a file with a
+    // parse error is read natively only when it is all ASCII).
+    const source = '// café\nexport type * from "./types.js";\nexport const = ;\n';
     delete process.env.CODEGRAPH_KERNEL;
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     expect(tryKernelExtract('src/broken.ts', source, 'typescript')).toBeNull();
@@ -171,11 +179,34 @@ describe('a type-only star re-export parses in both engines', () => {
     ]);
   });
 
+  it.runIf(kernelAvailable)('keeps a re-export as written in an ASCII file with a parse error, which the kernel reads', () => {
+    // `export const = ;` is an error; the text is all ASCII, so the kernel reads
+    // it from its UTF-16 tree, the reference's own, and agrees with the wasm extractor.
+    const source = 'export type * from "./types.js";\nexport const = ;\n';
+    const viaKernel = extract('kernel', 'src/broken.ts', source, 'typescript');
+    expect(viaKernel.nodes.filter((n) => n.kind === 'import').map((n) => n.signature)).toEqual([
+      'export type * from "./types.js";',
+    ]);
+    const viaWasm = extract('wasm', 'src/broken.ts', source, 'typescript');
+    const key = (o: object): string => JSON.stringify(o, Object.keys(o).sort());
+    expect(viaKernel.nodes.map(({ updatedAt: _u, ...n }) => key(n))).toEqual(viaWasm.nodes.map(({ updatedAt: _u, ...n }) => key(n)));
+    expect(viaKernel.unresolvedReferences.map(key)).toEqual(viaWasm.unresolvedReferences.map(key));
+    expect(viaKernel.errors.map(key)).toEqual(viaWasm.errors.map(key));
+  });
+
   it.runIf(kernelAvailable)('leaves the undecoded kernel path to files with nothing to keep as written', () => {
     delete process.env.CODEGRAPH_KERNEL;
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
-    // Its import nodes' text is restored on the decoded path, which the parse worker falls back to.
-    expect(tryKernelExtractRaw('src/index.ts', BARREL, 'typescript')).toBeNull();
+    // A kernel that applies TypeScript's preParse itself reads the import nodes'
+    // statements as written, so the barrel takes the undecoded path too, with
+    // the reference's result. (A binary that does not, whose output the route
+    // hoists, restores them on the decoded path, and the undecoded one steps
+    // aside: kernel-preparse-parity.test.ts.)
+    expect(kernelAppliesPreParse('typescript')).toBe(true);
+    const raw = tryKernelExtractRaw('src/index.ts', BARREL, 'typescript');
+    expect(raw).not.toBeNull();
+    const decoded = decodeExtractBuffers(raw!.buffers as Parameters<typeof decodeExtractBuffers>[0], 'src/index.ts', 'typescript');
+    expect(decoded.nodes.filter((n) => n.kind === 'import').map((n) => n.signature)).toEqual(BARREL_STATEMENTS);
     const plain = 'export { FooClient } from "./client.js";\nexport * from "./types.js";\n';
     expect(tryKernelExtractRaw('src/plain.ts', plain, 'typescript')).not.toBeNull();
     expect(blanksExportTypeStar(BARREL)).toBe(true);

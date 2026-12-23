@@ -15,6 +15,8 @@ let liveMeasurements = 0;
 const active = new Map<string, Promise<PendingChangeCounts | null>>();
 /** Every measurement worker not yet terminated, with its load — for {@link endFreshnessMeasurements}. */
 const live = new Map<Worker, Promise<void>>();
+/** The measurement worker running for each project root, by resolved root — for {@link endFreshnessMeasurement}. */
+const byRoot = new Map<string, Worker>();
 
 export function measurePendingChanges(root: string, timeoutMs = MEASURE_TIMEOUT_MS): Promise<PendingChangeCounts | null> {
   const key = path.resolve(root);
@@ -37,6 +39,23 @@ export async function endFreshnessMeasurements(): Promise<void> {
   await Promise.all([...live].map(([worker, loaded]) => terminateOnceStarted(worker, loaded)));
 }
 
+/**
+ * Terminate the measurement running for one project, if any, once it has
+ * loaded its modules: it holds a connection to that project's database, which
+ * a server closing the project for a `codegraph index` rebuild must let go of.
+ * The status call it was measuring for reports the count as unknown.
+ */
+export async function endFreshnessMeasurement(root: string): Promise<void> {
+  const worker = byRoot.get(path.resolve(root));
+  const loaded = worker && live.get(worker);
+  if (worker && loaded) await terminateOnceStarted(worker, loaded);
+}
+
+/** Whether a measurement for `root` is running, so has its database open. */
+export function isMeasuringFreshness(root: string): boolean {
+  return byRoot.has(path.resolve(root));
+}
+
 function runMeasurement(root: string, timeoutMs: number): Promise<PendingChangeCounts | null> {
   // The compiled sibling is beside us in production; Vitest loads src/ but
   // builds dist/ before the tests, so use that copy for the worker there.
@@ -57,6 +76,7 @@ function runMeasurement(root: string, timeoutMs: number): Promise<PendingChangeC
   // it before then can crash the whole process on Windows (worker-teardown.ts).
   const loaded = workerStarted(worker);
   live.set(worker, loaded);
+  byRoot.set(root, worker);
   liveMeasurements++;
   return new Promise(resolve => {
     let settled = false;
@@ -69,6 +89,7 @@ function runMeasurement(root: string, timeoutMs: number): Promise<PendingChangeC
       // unknown on deadline, but keep its concurrency slot until it is gone.
       void terminateOnceStarted(worker, loaded).finally(() => {
         live.delete(worker);
+        if (byRoot.get(root) === worker) byRoot.delete(root);
         liveMeasurements--;
       });
       resolve(counts);

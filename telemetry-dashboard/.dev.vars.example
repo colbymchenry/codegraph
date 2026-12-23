@@ -5,3 +5,8 @@
 #   wrangler secret put SESSION_SECRET
 ADMIN_PASSWORD="dev-password"
 SESSION_SECRET="dev-session-secret-not-the-real-one"
+
+# The fixture the local checks seed is from July 2026, before the records the deployed
+# page reads begin. The rule that leaves out the first month of cohorts after
+# USER_RECORDS_FROM (wrangler.jsonc) is therefore switched off for local development.
+USER_RECORDS_FROM=""

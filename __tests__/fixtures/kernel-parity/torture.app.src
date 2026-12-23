@@ -1,0 +1,17 @@
+%% -*- mode: erlang -*-
+{application, myapp,
+ [{description, "x"},
+  {vsn, "1.0"},
+  {mod, {myapp_app, []}},
+  {mod, notatuple},
+  {registered, [myapp_sup]},
+  {applications, [kernel, stdlib, 'quoted app', '', {x, y}, cowlib]},
+  {included_applications, [inc_app]},
+  {env, [{k, v}]},
+  single,
+  {applications}
+ ]}.
+{application, second, [{mod, {second_app, []}}]}.
+other_call(1).
+{application, % a comment counts as namedChildren[1]
+ commented, [{mod, {commented_app, []}}]}.

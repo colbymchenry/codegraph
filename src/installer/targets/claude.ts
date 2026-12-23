@@ -33,7 +33,9 @@ import {
 import {
   getCodeGraphPermissions,
   getMcpServerConfig,
+  isPromptHookCommand,
   jsonDeepEqual,
+  PROMPT_HOOK_FORMS,
   readJsonFile,
   removeFileUnlessLinked,
   removeMarkedSection,
@@ -104,6 +106,7 @@ class ClaudeCodeTarget implements AgentTarget {
   readonly id = 'claude' as const;
   readonly displayName = 'Claude Code';
   readonly docsUrl = 'https://docs.claude.com/en/docs/claude-code';
+  readonly supportsPromptHook = true;
 
   supportsLocation(_loc: Location): boolean {
     return true;
@@ -334,16 +337,6 @@ function isLegacyCodegraphHookCommand(command: unknown): boolean {
 const PROMPT_HOOK_COMMAND = process.platform === 'win32'
   ? 'codegraph.cmd prompt-hook'
   : 'codegraph prompt-hook';
-
-/**
- * Every spelling the installer has ever written (a settings.json can carry
- * the other platform's form across a sync). Matched by substring so an
- * `npx @colbymchenry/codegraph prompt-hook` form is recognized too.
- */
-const PROMPT_HOOK_FORMS = ['codegraph prompt-hook', 'codegraph.cmd prompt-hook'];
-function isPromptHookCommand(command: unknown): boolean {
-  return typeof command === 'string' && PROMPT_HOOK_FORMS.some((f) => command.includes(f));
-}
 
 /**
  * Remove stale codegraph auto-sync hooks from Claude `settings.json`.

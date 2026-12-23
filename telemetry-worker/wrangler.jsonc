@@ -17,18 +17,28 @@
 
   "observability": { "enabled": true, "head_sampling_rate": 1 },
 
-  // Nightly rollup + retention purge (src/rollup.ts). 00:30 UTC — half an hour after
-  // the day it rolls up closed, so straggling writes for it have landed. It also
-  // re-runs the two days before that, because offline clients ship completed-day
-  // rollups late; the writes are idempotent upserts, so re-running is free.
-  "triggers": { "crons": ["30 0 * * *"] },
+  // Rollups + retention purge (src/rollup.ts), every hour at half past. The run at
+  // 00:30 UTC — half an hour after the day it rolls up closed, so straggling writes
+  // for it have landed — does the day's work; it also re-runs the two days before
+  // that, because offline clients ship completed-day rollups late. The other runs
+  // carry on with whatever an earlier one could not finish (a backlog, a night D1
+  // refused it) and otherwise cost a few small queries. The writes are idempotent
+  // upserts, so re-running is free.
+  "triggers": { "crons": ["30 * * * *"] },
 
   // How many days of RAW events are kept. Rollups are kept forever, so shortening
   // this costs ad-hoc drill-back, never a chart. 90 is a storage limit, not a policy
   // one: raw events grow ≈74 MB/day, so 90 days ≈ 6.7 GB against D1's 10 GB
   // per-database cap — the arithmetic is in migrations/0001_init.sql's footer.
   // Measure real row size after cutover before widening it.
-  "vars": { "RETENTION_DAYS": 90 },
+  //
+  // USER_RECORDS_FROM is the day the records now held begin: ingest stored nothing
+  // from 2026-08-12 until then. A machine first seen before it has been a user
+  // since its first day, if it is one at all, because the rows that could say when
+  // it was installed are gone (src/rollup.ts, installedDayOf). Move it only if the
+  // records are lost again: the cron then works every installed day, and every
+  // count of users, out again. The dashboard reads the same day, from its own config.
+  "vars": { "RETENTION_DAYS": 90, "USER_RECORDS_FROM": "2026-10-01" },
 
   // Telemetry storage. Schema + the chart each table serves: migrations/0001_init.sql.
   // Apply with `npm run db:migrate:local` (local state) / `npm run db:migrate` (remote).

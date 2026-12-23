@@ -11,6 +11,7 @@ import * as path from 'path';
 import { isWslWindowsDrive } from './sync/watch-policy';
 import { loadNodeSqlite } from './db/node-sqlite';
 import { sensitiveDirectoryRefusal } from './utils';
+import { readRegularFileSync, writeRegularFileSync } from './file-limits';
 
 /** The default per-project data directory name. */
 export const DEFAULT_CODEGRAPH_DIR = '.codegraph';
@@ -942,14 +943,14 @@ function isStaleDefaultGitignore(content: string): boolean {
 function ensureGitignore(gitignorePath: string): boolean {
   let existing: string | null;
   try {
-    existing = fs.readFileSync(gitignorePath, 'utf-8');
+    existing = readRegularFileSync(gitignorePath, 'utf-8');
   } catch {
-    existing = null; // absent (ENOENT) or unreadable — (re)create below
+    existing = null; // absent (ENOENT), unreadable, or no regular file — (re)create below
   }
   // Current default or a user-authored file: nothing to do.
   if (existing !== null && !isStaleDefaultGitignore(existing)) return true;
   try {
-    fs.writeFileSync(gitignorePath, GITIGNORE_CONTENT, 'utf-8');
+    writeRegularFileSync(gitignorePath, GITIGNORE_CONTENT);
     return true;
   } catch {
     return false;
@@ -999,7 +1000,7 @@ export function makeGitignoreLocalOnly(projectRoot: string): LocalOnlyGitignoreR
   const gitignorePath = path.join(getCodeGraphDir(projectRoot), '.gitignore');
   let existing: string | null;
   try {
-    existing = fs.readFileSync(gitignorePath, 'utf-8').replace(/\r\n/g, '\n');
+    existing = readRegularFileSync(gitignorePath, 'utf-8').replace(/\r\n/g, '\n');
   } catch {
     existing = null;
   }
@@ -1008,7 +1009,7 @@ export function makeGitignoreLocalOnly(projectRoot: string): LocalOnlyGitignoreR
     if (existing !== GITIGNORE_CONTENT && !isStaleDefaultGitignore(existing)) return 'customized';
     if (isTrackedByGit(gitignorePath)) return 'tracked';
   }
-  fs.writeFileSync(gitignorePath, LOCAL_ONLY_GITIGNORE_CONTENT, 'utf-8');
+  writeRegularFileSync(gitignorePath, LOCAL_ONLY_GITIGNORE_CONTENT);
   return 'written';
 }
 

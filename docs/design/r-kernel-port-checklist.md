@@ -527,6 +527,10 @@ Sweep policy: default `--max-deferral 0.1`; expect deferral counts of
   (§arch-4) but trust the flag regardless; wasm recovery is canonical for
   the two genuinely-broken shapes (MISSING-node incompletes, stray-paren
   ERRORs).
+  Since 2026-12-04 R is on policy `Ascii` (docs/design/kernel-error-trees.md):
+  an all-ASCII file whose tree has an error is read natively at parity, the
+  parse warning of a file with no symbol included; only one with a character
+  outside ASCII still defers.
 - **The `undefined`-signature nuance**: r.ts passes `signature: undefined`
   explicitly for parameterless generics — object-identical to omission in
   JSON/store/wire; emit NONE.

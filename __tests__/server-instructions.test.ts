@@ -1,9 +1,10 @@
 /**
  * Server Instructions Tests
  *
- * Claude Code truncates each MCP server's `instructions` and each tool's
- * description at 2,048 characters by default
- * (https://code.claude.com/docs/en/mcp). Text past the cut never reaches the
+ * Claude Code truncates each MCP server's `instructions`, and the description of
+ * a tool that loads upfront, at 4,096 characters by default, and at 2,048 before
+ * v2.1.296 (https://code.claude.com/docs/en/mcp). The budget here is the older,
+ * smaller cap, so every version gets the whole text. Text past the cut never reaches the
  * agent, so these pin a hard budget rather than a soft "keep it tight":
  *  - the instructions INCLUDING the update notice `initializeInstructions`
  *    appends after them,
@@ -17,13 +18,15 @@ import {
   SERVER_INSTRUCTIONS,
   SERVER_INSTRUCTIONS_NO_ROOT_INDEX,
 } from '../src/mcp/server-instructions';
+import { INDEX_VERSION_WARNING_PREFIX } from '../src/mcp/index-version-warning';
 import { initializeInstructions } from '../src/mcp/session';
 import { formatUpdateNotice } from '../src/upgrade/update-check';
 import { tools, exploreGuidanceSuffix } from '../src/mcp/tools';
 
 const CLAUDE_CODE_MAX_CHARS = 2048;
-// Longest plausible notice: pre-release tags on both sides.
-const LONG_NOTICE = formatUpdateNotice('99.99.99-beta.99', '99.99.99-beta.99');
+// Longest plausible notice: pre-release tags on both sides, `v`-prefixed as
+// `canonicalVersionTag` hands them over.
+const LONG_NOTICE = formatUpdateNotice('v1.6.2-nightly.20261114.abcdef0', 'v99.99.99-beta.99');
 
 describe('server instructions', () => {
   it('fit Claude Code\'s 2,048-char cap, update notice included', () => {
@@ -37,6 +40,7 @@ describe('server instructions', () => {
       '⚠️ Some files referenced below were edited since the last index sync',
       '⚠️ CodeGraph auto-sync is DISABLED',
       'RECOVERING',
+      INDEX_VERSION_WARNING_PREFIX.replace(/:$/, ''),
       '⚠ changed on disk after the last index sync',
       '⚠️ CodeGraph cannot answer from this index',
       'Already sent earlier in this conversation',
@@ -50,6 +54,7 @@ describe('server instructions', () => {
     expect(SERVER_INSTRUCTIONS).toContain('## How to query');
     expect(SERVER_INSTRUCTIONS).toMatch(/no `\.codegraph\/`, stop calling codegraph/);
     expect(SERVER_INSTRUCTIONS).toContain('codegraph init');
+    expect(SERVER_INSTRUCTIONS).toMatch(/only on a yes, run `codegraph index`/);
     expect(SERVER_INSTRUCTIONS).toContain('advisory, never a quota');
       expect(SERVER_INSTRUCTIONS).toContain('## Anti-patterns');
       for (const rule of [

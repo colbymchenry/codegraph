@@ -614,7 +614,10 @@ each reader scan; isGeneratedFile skip.
   gated off (ruby ∉ TYPE_ANNOTATION_LANGUAGES:5752); no cpp fn-ptr/stack
   paths; no INSTANTIATION_KINDS.
 - Parse errors: `has_error()` → `defer:` (expect ~0% incidence, §Grammar
-  prep). tree.delete()/source-release are wasm-side concerns.
+  prep). tree.delete()/source-release are wasm-side concerns. **Since
+  2026-12-03 an all-ASCII file with a parse error is read from its UTF-16
+  tree (error-tree policy `Ascii`); only a broken file with a character
+  outside ASCII still defers** (docs/design/kernel-error-trees.md, Ruby).
 - CRLF hazards inventory for the ruby path: the ONLY multiline regex ruby
   exercises is cleanCommentMarkers' strip set — already CRLF-correct via
   `js_multiline_strip` (docstring.rs, #1329). ruby.ts itself has no

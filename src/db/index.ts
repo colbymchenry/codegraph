@@ -1041,11 +1041,27 @@ export function getDatabasePath(projectRoot: string): string {
  * that is thrown for the caller to surface ("stop the other process and retry").
  * The `-wal`/`-shm` sidecars are best-effort: SQLite recreates them on the next
  * open, so a leftover sidecar is harmless.
+ *
+ * `heldRetryMs`, on Windows only, keeps trying the main file for that long
+ * while a holder still has it open (EBUSY/EPERM/EACCES). `codegraph index`
+ * passes it: a server that holds the project only to read it (another
+ * session's in-process fallback) has no writer lock for the rebuild to wait
+ * on, and closes the database within about a second of seeing the rebuild.
  */
-export function removeDatabaseFiles(dbPath: string): void {
+export function removeDatabaseFiles(dbPath: string, opts: { heldRetryMs?: number } = {}): void {
   // The main DB file first — its removal is the operation that must succeed (or
   // report why it couldn't). force:true treats an already-missing file as done.
-  fs.rmSync(dbPath, { force: true });
+  const deadline = Date.now() + (process.platform === 'win32' ? opts.heldRetryMs ?? 0 : 0);
+  for (;;) {
+    try {
+      fs.rmSync(dbPath, { force: true });
+      break;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code ?? '';
+      if (!['EBUSY', 'EPERM', 'EACCES'].includes(code) || Date.now() >= deadline) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    }
+  }
   for (const suffix of WAL_SIDECAR_SUFFIXES) {
     try {
       fs.rmSync(dbPath + suffix, { force: true });

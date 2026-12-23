@@ -52,6 +52,7 @@ import { Command } from 'commander';
 import * as path from 'path';
 import * as fs from 'fs';
 import { getCodeGraphDir, makeGitignoreLocalOnly, isInitialized, hasSchemalessDb, hasForeignDbFile, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, hasStructuralKeyword, extractCodeTokens, capPromptHookInjection, codeGraphDirName, DEFAULT_CODEGRAPH_DIR } from '../directory';
+import { LockUnavailableError } from '../errors';
 import { extractProseCandidates } from '../search/identifier-segments';
 import { detectWorktreeIndexMismatch, worktreeMismatchWarning } from '../sync/worktree';
 import { createShimmerProgress } from '../ui/shimmer-progress';
@@ -62,7 +63,9 @@ import { buildNode25BlockBanner, buildNodeTooOldBanner, MIN_NODE_MAJOR } from '.
 import { installFatalHandlers } from './fatal-handler';
 import { relaunchWithWasmRuntimeFlagsIfNeeded } from '../extraction/wasm-runtime-flags';
 import { installCommandSupervision, watchParent } from './command-supervision';
+import { canAskInTerminal, offerReindex, type ReindexReason } from './reindex-offer';
 import { EXTRACTION_VERSION } from '../extraction/extraction-version';
+import { MAX_SOURCE_FILE_SIZE_BYTES } from '../file-limits';
 import { getTelemetry, TELEMETRY_DOCS, recordIndexEvent } from '../telemetry';
 // Value import, but dependency-free by design so `--help` text can name the
 // default port without dragging node:http into every other subcommand; the
@@ -70,11 +73,11 @@ import { getTelemetry, TELEMETRY_DOCS, recordIndexEvent } from '../telemetry';
 import { BROWSER_ENV, DEFAULT_UI_PORT } from '../ui-server/constants';
 import type { UiServerHandle } from '../ui-server';
 import { lookupSymbolNodes, describeSymbolNode, groupDefinitions } from '../graph/symbol-lookup';
-import { callSiteLines, formatCallSiteLines } from '../graph/call-sites';
+import { callSiteLines, formatCallSiteLines, nonTestFirst } from '../graph/call-sites';
 import { goPackageReaderFor } from '../graph/go-package';
 import { groupFilesByPackage, packageGroupTitle, packageListingTitle } from '../graph/owning-package';
 import { buildTypeHierarchy, canHaveHierarchy, MAX_DESCENDANTS, MAX_DESCENDANT_DEPTH } from '../graph/type-hierarchy';
-import { isTestCode } from '../graph/test-code';
+import { isTestCode, testCodeReading } from '../graph/test-code';
 import type { Node, Edge, Language } from '../types';
 import { isTestPath } from '../search/query-utils';
 
@@ -406,6 +409,25 @@ async function openIndexToRead(projectPath: string): Promise<import('../index').
   return cg;
 }
 
+/**
+ * Say which files of an answer changed on disk after they were last indexed
+ * (#3260). A CLI answer comes straight from the index with no watcher behind
+ * it, so the line numbers of an edited file can point at other code; `node`
+ * and `explore` already flag such a file, and `callers`, `callees` and
+ * `impact` say it too. Under `--json` the warning goes to stderr, as the
+ * rebuild notice does, so stdout stays parseable; the answer lists the files
+ * as `changedOnDisk`.
+ */
+function warnChangedOnDisk(changed: string[], json: boolean | undefined): void {
+  if (changed.length === 0) return;
+  const named = changed.slice(0, 5).join(', ') + (changed.length > 5 ? ` and ${changed.length - 5} more` : '');
+  const message = changed.length === 1
+    ? `${named} changed on disk after it was last indexed, so line numbers from it may be off. Run "codegraph sync" to update the index.`
+    : `${changed.length} files changed on disk after they were last indexed (${named}), so line numbers from them may be off. Run "codegraph sync" to update the index.`;
+  if (json) console.error(`${chalk.yellow(getGlyphs().warn)} ${message}`);
+  else warn(message);
+}
+
 /** "not found" (+ optional did-you-mean) when no exact symbol matches. */
 function formatSymbolNotFound(symbol: string, fuzzyNames: string[]): string {
   const suggestions = [...new Set(fuzzyNames.filter((n) => n !== symbol))].slice(0, 3);
@@ -490,6 +512,15 @@ function printIndexResult(clack: typeof import('@clack/prompts'), result: IndexR
     // failures are indexed but possibly incomplete — say so here, or the run
     // reads as fully clean and the index quietly disagrees with a later
     // re-parse of the same bytes (#1565).
+    // Files over the size limit are stored without being parsed. That is on
+    // purpose, and it used to be silent: "Indexed 1,678 files" with one of
+    // them, 37,000 lines of hand-written source, holding no symbol at all.
+    const oversize = describeOversizeFiles(
+      result.errors
+        .filter((e) => e.code === 'size_exceeded' && e.filePath)
+        .map((e) => ({ path: e.filePath!, size: Number(/\((\d+) > \d+\)/.exec(e.message)?.[1] ?? 0) })),
+    );
+    if (oversize) clack.log.warn(oversize);
     const salvaged = result.errors.filter((e) => e.code === 'salvaged_stripped');
     if (salvaged.length > 0) {
       const sample = salvaged.slice(0, 3).map((e) => e.filePath).filter(Boolean).join(', ');
@@ -726,6 +757,47 @@ function applyLocalOnlyGitignore(
 }
 
 /**
+ * What `status` and `init` say about an index whose last run didn't end well:
+ * null for a complete index, and for one another process is rebuilding right
+ * now, whose `indexing` is that run's own, not an interrupted one's.
+ */
+function unfinishedIndexWarning(indexState: string | null, rebuildInProgress: boolean): string | null {
+  if (rebuildInProgress) return null;
+  switch (indexState) {
+    case 'indexing':
+      return 'The last index run never finished (killed mid-index?) — the index is truncated. Re-run "codegraph index".';
+    case 'partial':
+      return 'The last index run silently dropped files — the index is partial. Re-run "codegraph index".';
+    case 'failed':
+      return 'The last index run failed — results may be incomplete. Re-run "codegraph index".';
+    default:
+      return null;
+  }
+}
+
+/**
+ * How the last index run of an initialized project ended, read the way
+ * `status` reads it: read-only, and with a rebuild running in another process
+ * told apart from a run that died. An index that can't be opened reads as
+ * finished, so `init` says what it always said.
+ */
+async function readLastIndexRun(projectPath: string): Promise<{ unfinished: string | null; rebuildInProgress: boolean }> {
+  const { isRebuildInProgress } = await import('../mcp/writer-lock');
+  const rebuildInProgress = isRebuildInProgress(projectPath);
+  let indexState: string | null = null;
+  try {
+    const { default: CodeGraph } = await loadCodeGraph();
+    const cg = await CodeGraph.open(projectPath, { readOnly: true });
+    try {
+      indexState = cg.getIndexState();
+    } finally {
+      cg.destroy();
+    }
+  } catch { /* unreadable index: nothing to add */ }
+  return { unfinished: unfinishedIndexWarning(indexState, rebuildInProgress), rebuildInProgress };
+}
+
+/**
  * The `init` flow — shared by `codegraph init` and `codegraph install --init`
  * (#1578): refuse an unsafe root, create `.codegraph/`, build the initial
  * index under supervision, then the post-index offers. `yes` makes every
@@ -755,8 +827,20 @@ async function runInit(
     }
 
     if (isInitialized(projectPath)) {
-      clack.log.warn(`Already initialized in ${projectPath}`);
-      clack.log.info('Use "codegraph index" to re-index or "codegraph sync" to update');
+      // `.codegraph/` alone isn't a working index: a first run that was killed
+      // or failed partway leaves it behind, and "Already initialized" then reads
+      // like a setup that only needs a sync (#3228). Say how the last run ended,
+      // as `status` does.
+      const { unfinished, rebuildInProgress } = await readLastIndexRun(projectPath);
+      if (unfinished) {
+        clack.log.warn(`Initialized in ${projectPath}, but its index is incomplete.`);
+        clack.log.warn(unfinished);
+      } else {
+        clack.log.warn(`Already initialized in ${projectPath}`);
+        clack.log.info(rebuildInProgress
+          ? 'An index rebuild ("codegraph index") is running in another process.'
+          : 'Use "codegraph index" to re-index or "codegraph sync" to update');
+      }
       if (options.localOnly) applyLocalOnlyGitignore(clack, projectPath);
       try {
         const { offerWatchFallback } = await import('../installer');
@@ -955,99 +1039,140 @@ program
         process.exit(1);
       }
 
-      const { tryAcquireWriterLock, releaseWriterLock, writerLockHeldMessage } = await import('../mcp/writer-lock');
-      const rebuild = tryAcquireWriterLock(projectPath, 'rebuild', 'rebuild.pid');
-      if (rebuild.kind === 'taken') throw new Error('Another index rebuild is already in progress.');
-      try {
-        // A live MCP daemon keeps SQLite handles open. Verify it by its socket
-        // before stopping it so a stale pidfile can never signal another process.
-        // A lock left naming a process that isn't CodeGraph is cleared (#2770).
-        const { stopDaemonAt, daemonStopFailureMessage } = await import('../mcp/daemon-registry');
-        const realRoot = fs.realpathSync(projectPath);
-        const daemonStop = await stopDaemonAt(realRoot, { preserveUnverified: true });
-        if (daemonStop.outcome === 'unverified' || daemonStop.outcome === 'still-running') {
-          throw new Error(await daemonStopFailureMessage(realRoot, daemonStop));
-        }
-
-        // Keep the writer slot through recreation AND indexing. A reconnecting
-        // proxy/daemon must not open the replacement database halfway through.
-        const writer = tryAcquireWriterLock(projectPath, 'rebuild');
-        if (writer.kind === 'taken') throw new Error(writerLockHeldMessage(writer.existing, writer.pidPath));
-        try {
-          const { default: CodeGraph, getDatabasePath } = await loadCodeGraph();
-          // `index` is a FULL re-index — identical to a fresh `init`. RECREATE the
-          // database from scratch (discard .codegraph/codegraph.db + its WAL) rather
-          // than opening the old graph and DELETE-ing every row. The clear-then-index
-          // approach reported "0 nodes" without the clear (#874); the recreate keeps
-          // that fixed AND avoids the failure mode where, on a large or pre-fix
-          // poisoned index, the per-row FTS delete churn wedged the main thread long
-          // enough to trip the liveness watchdog before scanning even began (#1067).
-          // recreate() hands back a fresh, empty instance — no clear() needed. For
-          // fast incremental updates use `sync`.
-          const cg = await CodeGraph.recreate(projectPath);
-
-          // Supervise the indexer: self-terminate if orphaned (parent shim killed)
-          // or if the main thread wedges — neither was guarded on this path (#999).
-          // The DB + WAL paths let the liveness watchdog tell a slow store on
-          // degraded storage from a true wedge (#1231).
-          const dbPath = getDatabasePath(projectPath);
-          const supervision = installCommandSupervision('index', { progressPaths: [dbPath, `${dbPath}-wal`] });
-          try {
-            if (options.quiet) {
-              // Quiet mode: no UI, just run against the freshly-recreated graph.
-              const result = await cg.indexAll();
-              if (!result.success) process.exit(1);
-              return;
-            }
-
-            const clack = await importESM('@clack/prompts');
-            clack.intro('Indexing project');
-
-            // A closure so a re-index (after opting gitignored child repos in, #1156)
-            // renders identically. Supervision already wraps the whole command.
-            const renderIndex = async (): Promise<IndexResult> => {
-              if (options.verbose) {
-                return await cg.indexAll({ onProgress: createVerboseProgress(), verbose: true });
-              }
-              process.stdout.write(`${colors.dim}${getGlyphs().rail}${colors.reset}\n`);
-              const progress = createShimmerProgress();
-              const r = await cg.indexAll({ onProgress: progress.onProgress });
-              await progress.stop();
-              return r;
-            };
-
-            const result = await renderIndex();
-
-            printIndexResult(clack, result, projectPath);
-            await recordIndexTelemetry(cg, result);
-
-            // Empty graph at a git super-repo → likely `.gitignore`d child repos;
-            // name them and offer to opt in instead of a silent 0-node result (#1156).
-            let finalResult = result;
-            if (result.nodesCreated === 0) {
-              finalResult = (await offerIndexIgnoredRepos(clack, projectPath, renderIndex, { interactive: true })) ?? result;
-            }
-
-            if (!finalResult.success) {
-              process.exit(1);
-            }
-
-            clack.outro('Done');
-          } finally {
-            supervision.stop();
-            cg.destroy();
-          }
-        } finally {
-          releaseWriterLock(projectPath);
-        }
-      } finally {
-        releaseWriterLock(projectPath, 'rebuild.pid');
-      }
+      await rebuildIndex(projectPath, options);
     } catch (err) {
+      // The rebuild now takes the write lock before it replaces the database,
+      // so a busy lock is reported here instead of from indexAll's result.
+      if (err instanceof LockUnavailableError) {
+        if (!options.quiet) error(err.message);
+        process.exit(1);
+      }
       error(`Failed to index: ${err instanceof Error ? err.message : String(err)}`);
       process.exit(1);
     }
   });
+
+/**
+ * The full rebuild behind `codegraph index`, for an initialized project whose
+ * root has already been checked: stop the project's daemon, recreate the
+ * database and index every file, with the progress display and result lines.
+ * `codegraph status` runs it too, when the user says yes to rebuilding an
+ * out-of-date index, so both print the same thing. Exits 1 when the index
+ * fails; throws when a lock or the daemon stands in the way. A server holding
+ * the project without the daemon is waited for, a bounded time, while it steps
+ * aside.
+ */
+async function rebuildIndex(projectPath: string, options: { quiet?: boolean; verbose?: boolean }): Promise<void> {
+  const {
+    tryAcquireWriterLock, releaseWriterLock, writerLockHeldMessage,
+    acquireWriterLockForRebuild, rebuildHandoverWaitMs, writerBlockingRebuild,
+  } = await import('../mcp/writer-lock');
+  const rebuild = tryAcquireWriterLock(projectPath, 'rebuild', 'rebuild.pid');
+  if (rebuild.kind === 'taken') throw new Error('Another index rebuild is already in progress.');
+  try {
+    // A live MCP daemon keeps SQLite handles open. Verify it by its socket
+    // before stopping it so a stale pidfile can never signal another process.
+    // A lock left naming a process that isn't CodeGraph is cleared (#2770).
+    const { stopDaemonAt, daemonStopFailureMessage } = await import('../mcp/daemon-registry');
+    const realRoot = fs.realpathSync(projectPath);
+    const daemonStop = await stopDaemonAt(realRoot, { preserveUnverified: true });
+    if (daemonStop.outcome === 'unverified' || daemonStop.outcome === 'still-running') {
+      throw new Error(await daemonStopFailureMessage(realRoot, daemonStop));
+    }
+
+    // Keep the writer slot through recreation AND indexing. A reconnecting
+    // proxy/daemon must not open the replacement database halfway through.
+    // A direct-mode or fallback server is the MCP host's own process, so it is
+    // never stopped: it sees rebuild.pid, closes the index and lets the slot
+    // go, and comes back once the rebuild is done. So does any server holding
+    // the project as one it opened by `projectPath` (its lease holds the slot
+    // in fallback mode), the daemon of another project included. Wait a
+    // bounded time for it.
+    const waitMs = rebuildHandoverWaitMs();
+    const writer = await acquireWriterLockForRebuild(projectPath, waitMs, (holder) => {
+      if (!options.quiet) {
+        info(`Waiting up to ${Math.round(waitMs / 1000)}s for the CodeGraph server with PID ${holder.pid} (${holder.mode} mode) to step aside for the rebuild...`);
+      }
+    });
+    if (writer.kind === 'taken') {
+      const held = writerLockHeldMessage(writer.existing, writer.pidPath);
+      const blocker = writerBlockingRebuild(projectPath);
+      throw new Error(blocker
+        ? `${held}. It did not step aside for the rebuild within ${Math.round(waitMs / 1000)}s: it may be a CodeGraph server ` +
+          'older than this one, which never steps aside, or one still finishing a long tool call or sync.'
+        : held);
+    }
+    try {
+      const { default: CodeGraph, getDatabasePath } = await loadCodeGraph();
+      // `index` is a FULL re-index — identical to a fresh `init`. RECREATE the
+      // database from scratch (discard .codegraph/codegraph.db + its WAL) rather
+      // than opening the old graph and DELETE-ing every row. The clear-then-index
+      // approach reported "0 nodes" without the clear (#874); the recreate keeps
+      // that fixed AND avoids the failure mode where, on a large or pre-fix
+      // poisoned index, the per-row FTS delete churn wedged the main thread long
+      // enough to trip the liveness watchdog before scanning even began (#1067).
+      // recreate() hands back a fresh, empty instance — no clear() needed. For
+      // fast incremental updates use `sync`.
+      const cg = await CodeGraph.recreate(projectPath);
+
+      // Supervise the indexer: self-terminate if orphaned (parent shim killed)
+      // or if the main thread wedges — neither was guarded on this path (#999).
+      // The DB + WAL paths let the liveness watchdog tell a slow store on
+      // degraded storage from a true wedge (#1231).
+      const dbPath = getDatabasePath(projectPath);
+      const supervision = installCommandSupervision('index', { progressPaths: [dbPath, `${dbPath}-wal`] });
+      try {
+        if (options.quiet) {
+          // Quiet mode: no UI, just run against the freshly-recreated graph.
+          const result = await cg.indexAll();
+          if (!result.success) process.exit(1);
+          return;
+        }
+
+        const clack = await importESM('@clack/prompts');
+        clack.intro('Indexing project');
+
+        // A closure so a re-index (after opting gitignored child repos in, #1156)
+        // renders identically. Supervision already wraps the whole command.
+        const renderIndex = async (): Promise<IndexResult> => {
+          if (options.verbose) {
+            return await cg.indexAll({ onProgress: createVerboseProgress(), verbose: true });
+          }
+          process.stdout.write(`${colors.dim}${getGlyphs().rail}${colors.reset}\n`);
+          const progress = createShimmerProgress();
+          const r = await cg.indexAll({ onProgress: progress.onProgress });
+          await progress.stop();
+          return r;
+        };
+
+        const result = await renderIndex();
+
+        printIndexResult(clack, result, projectPath);
+        await recordIndexTelemetry(cg, result);
+
+        // Empty graph at a git super-repo → likely `.gitignore`d child repos;
+        // name them and offer to opt in instead of a silent 0-node result (#1156).
+        let finalResult = result;
+        if (result.nodesCreated === 0) {
+          finalResult = (await offerIndexIgnoredRepos(clack, projectPath, renderIndex, { interactive: true })) ?? result;
+        }
+
+        if (!finalResult.success) {
+          process.exit(1);
+        }
+
+        clack.outro('Done');
+      } finally {
+        supervision.stop();
+        cg.destroy();
+      }
+    } finally {
+      releaseWriterLock(projectPath);
+    }
+  } finally {
+    releaseWriterLock(projectPath, 'rebuild.pid');
+  }
+}
 
 /**
  * codegraph sync [path]
@@ -1114,6 +1239,11 @@ program
           clack.log.warn('This index was built by an older CodeGraph engine, and sync only re-reads changed files. Run "codegraph index" for a full rebuild.');
         }
 
+        // Up to date and still not whole: the files left out for their size,
+        // whether or not this sync touched them.
+        const oversize = describeOversizeFiles(cg.getIndexHealth().oversize);
+        if (oversize) clack.log.warn(oversize);
+
         clack.outro('Done');
       } finally {
         cg.destroy();
@@ -1129,6 +1259,31 @@ program
 /** Up to three of `paths`, and how many more there are. */
 function samplePaths(paths: string[]): string {
   return paths.slice(0, 3).join(', ') + (paths.length > 3 ? ` (+${formatNumber(paths.length - 3)} more)` : '');
+}
+
+/** A file size as people say it: "1.9 MB", "640 KB". */
+function formatFileSize(bytes: number): string {
+  return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.ceil(bytes / 1024)} KB`;
+}
+
+/**
+ * One line naming the source files left out of the graph for their size, or
+ * null when there are none. `init`, `index`, `sync` and `status` all say it:
+ * a file over the limit is tracked but never parsed, and until this line the
+ * only sign of that was a search that came back without it.
+ *
+ * The smallest are named first. A generated parser of 30 MB is what the limit
+ * is for; a file just over it is the one most likely to be written by hand,
+ * and the one a reader needs to see.
+ */
+function describeOversizeFiles(files: { path: string; size: number }[]): string | null {
+  if (files.length === 0) return null;
+  const smallest = [...files].sort((a, b) => a.size - b.size);
+  const named = smallest.slice(0, 3).map((f) => `${f.path} (${formatFileSize(f.size)})`).join(', ');
+  const more = files.length > 3 ? ` (+${formatNumber(files.length - 3)} more)` : '';
+  const one = files.length === 1;
+  return `${formatNumber(files.length)} source ${one ? 'file is' : 'files are'} over the ${formatFileSize(MAX_SOURCE_FILE_SIZE_BYTES)} size limit and not in the graph ${getGlyphs().dash} ` +
+    `${one ? 'its' : 'their'} symbols, callers and impact are missing from every answer: ${named}${more}`;
 }
 
 /**
@@ -1297,6 +1452,12 @@ program
             // Files with a recorded parse error and no symbols from it
             // (#2336); unchanged until the file or the parser changes.
             filesWithParseErrors: health.parseErrors.length,
+            // Source files over the size limit: tracked, never parsed, so
+            // nothing in them is in the graph. The smallest come first: the
+            // ones nearest the limit are the likeliest to be hand-written.
+            filesOverSizeLimit: health.oversize.length,
+            oversizeFiles: [...health.oversize].sort((a, b) => a.size - b.size).slice(0, 50),
+            sizeLimitBytes: MAX_SOURCE_FILE_SIZE_BYTES,
           },
         }));
         cg.destroy();
@@ -1310,14 +1471,11 @@ program
       if (worktreeMismatch) {
         warn(worktreeMismatchWarning(worktreeMismatch));
       }
+      const unfinished = unfinishedIndexWarning(indexState, rebuildInProgress);
       if (rebuildInProgress) {
         warn('An index rebuild ("codegraph index") is running in another process — the statistics below are a snapshot of it.');
-      } else if (indexState === 'indexing') {
-        warn('The last index run never finished (killed mid-index?) — the index is truncated. Re-run "codegraph index".');
-      } else if (indexState === 'partial') {
-        warn('The last index run silently dropped files — the index is partial. Re-run "codegraph index".');
-      } else if (indexState === 'failed') {
-        warn('The last index run failed — results may be incomplete. Re-run "codegraph index".');
+      } else if (unfinished) {
+        warn(unfinished);
       }
       // A running rebuild's references are its own work in progress, not an
       // interrupted run's.
@@ -1418,29 +1576,69 @@ program
       const missingSymbols = describeFilesMissingSymbols(health);
       for (const line of missingSymbols) warn(line);
       if (totalChanges === 0 && missingSymbols.length === 0) {
-        success('Index is up to date');
+        // Not "up to date" above a warning that says it isn't: no file has
+        // changed, but a full index is recommended. Sync tells "No files
+        // changed" from "Already up to date" the same way. --strict and
+        // --json read the same facts as before.
+        if (reindexRecommended || frameworkChanges) info('No files changed since the last sync');
+        else success('Index is up to date');
       }
+      // Up to date and still not whole: files left out for their size.
+      const oversize = describeOversizeFiles(health.oversize);
+      if (oversize) warn(oversize);
       console.log();
 
-      // Re-index hint: the index was built by an older engine than the one now
-      // running, so a rebuild would add data a migration can't backfill.
+      // A full index is recommended for two reasons: the index was built by an
+      // older engine than the one now running (a rebuild adds data a migration
+      // can't backfill), or the project's frameworks changed since the last
+      // full index. One question covers both.
+      const reasons: ReindexReason[] = [];
       if (reindexRecommended) {
         const builtWith = buildInfo.version ? `v${buildInfo.version.replace(/^v/, '')}` : 'an earlier version';
-        warn(`Index was built by ${builtWith}; re-index to pick up this engine's improvements.`);
-        info('Run "codegraph index" for a full rebuild');
-        console.log();
+        reasons.push({
+          warning: `Index was built by ${builtWith}; re-index to pick up this engine's improvements.`,
+          hint: 'Run "codegraph index" for a full rebuild',
+        });
       }
       if (frameworkChanges) {
         const changed = [
           ...(frameworkChanges.added.length > 0 ? [`added ${frameworkChanges.added.join(', ')}`] : []),
           ...(frameworkChanges.removed.length > 0 ? [`removed ${frameworkChanges.removed.join(', ')}`] : []),
         ].join('; ');
-        warn(`Frameworks changed since the last full index (${changed}); files indexed before then were read without the change.`);
-        info('Run "codegraph index" to re-index every file with them');
-        console.log();
+        reasons.push({
+          warning: `Frameworks changed since the last full index (${changed}); files indexed before then were read without the change.`,
+          hint: 'Run "codegraph index" to re-index every file with them',
+        });
       }
 
+      // The rebuild recreates the database: this read-only handle must be
+      // closed first (on Windows an open handle keeps the file from going).
       cg.destroy();
+
+      // Never offered for a root `codegraph index` itself refuses without --force.
+      const interactive = canAskInTerminal(options) && !unsafeIndexRootReason(projectPath);
+      await offerReindex(reasons, {
+        interactive,
+        fileCount: stats.fileCount,
+        // Worded, defaulted and cancelled like the offer to index gitignored child repos.
+        confirm: async (message) => {
+          const clack = await importESM('@clack/prompts');
+          const answer = await clack.confirm({ message, initialValue: true });
+          return !clack.isCancel(answer) && answer === true;
+        },
+        // What `codegraph index` runs, and fails as it fails.
+        rebuild: async () => {
+          try {
+            await rebuildIndex(projectPath, {});
+          } catch (err) {
+            error(`Failed to index: ${err instanceof Error ? err.message : String(err)}`);
+            process.exit(1);
+          }
+        },
+        warn,
+        info,
+        gap: () => console.log(),
+      });
     } catch (err) {
       error(`Failed to get status: ${err instanceof Error ? err.message : String(err)}`);
       process.exit(1);
@@ -1474,6 +1672,8 @@ program
         // long-standing bare-array contract of `query --json` (#1639).
         limit: limit + 1,
         kinds: options.kind ? [options.kind as any] : undefined,
+        // As `codegraph_search` does: the fields object literals list by name (#3408).
+        listedMembers: true,
       });
 
       // Mirror the MCP search down-rank so the CLI also surfaces the
@@ -1629,12 +1829,13 @@ program
 /**
  * codegraph prompt-hook  (hidden)
  *
- * A Claude Code `UserPromptSubmit` hook entry point. Reads `{prompt, cwd}` JSON
- * on stdin; for a structural/flow/impact prompt it runs `codegraph_explore` on
- * the indexed project and prints the result to stdout, which Claude injects into
- * the agent's context — so the agent's reflex grep/read has nothing left to find
- * and reliably uses CodeGraph (the adoption problem). Installed by the installer
- * into Claude's settings.json (opt-in, default-yes).
+ * A `UserPromptSubmit` hook entry point, for Claude Code and for Codex CLI
+ * (#3335): both pipe `{prompt, cwd, …}` JSON to the hook and add what it prints
+ * to the agent's context. For a structural/flow/impact prompt it runs
+ * `codegraph_explore` on the indexed project and prints the result to stdout —
+ * so the agent's reflex grep/read has nothing left to find and reliably uses
+ * CodeGraph (the adoption problem). Installed by the installer into Claude's
+ * settings.json or Codex's hooks.json (opt-in, default-yes).
  *
  * LOAD-BEARING: this must NEVER break the user's prompt. Every failure path —
  * kill-switch, non-structural prompt, no index, engine error — exits 0 with no
@@ -1642,7 +1843,7 @@ program
  */
 program
   .command('prompt-hook', { hidden: true })
-  .description('Claude UserPromptSubmit hook: inject CodeGraph context for structural prompts (reads {prompt,cwd} JSON on stdin)')
+  .description('UserPromptSubmit hook (Claude Code, Codex CLI): inject CodeGraph context for structural prompts (reads {prompt,cwd} JSON on stdin)')
   .action(async () => {
     try {
       // Kill-switch: lets a user disable the nudge without uninstalling /
@@ -1731,11 +1932,21 @@ program
           // keyword is signal enough.
           const tokenVerified = !keyworded && codeTokens.some((t) => cg.getNodesByName(t).length > 0);
           if (keyworded || tokenVerified) {
-            const { ToolHandler } = await import('../mcp/tools');
-            const handler = new ToolHandler(cg);
-            const result = await handler.execute('codegraph_explore', { query: prompt });
-            const text = result.content[0]?.text ?? '';
-            if (!result.isError && text.trim()) {
+            const exploreHere = async (): Promise<string> => {
+              const { ToolHandler } = await import('../mcp/tools');
+              const result = await new ToolHandler(cg).execute('codegraph_explore', { query: prompt });
+              return result.isError ? '' : result.content[0]?.text ?? '';
+            };
+            // A daemon already running for this project answers from memory
+            // what an explore here reads from disk again on every prompt
+            // (#3284). One that is exploring but has not answered by the
+            // deadline gets no second explore here, and nothing is injected.
+            const { exploreViaDaemon, promptHookDaemonTimeoutMs } = await import('../mcp/hook-client');
+            const viaDaemon = await exploreViaDaemon(plan.exploreRoot, prompt, promptHookDaemonTimeoutMs());
+            const text = viaDaemon.status === 'answered' ? viaDaemon.text
+              : viaDaemon.status === 'unavailable' ? await exploreHere()
+              : '';
+            if (text.trim()) {
               // Cap the injection so a large-repo explore can't flood the prompt.
               // Claude Code shows hook stdout inline only up to 10,000 characters;
               // above that it persists the output to a file and the model sees a
@@ -2533,6 +2744,10 @@ for (const direction of ['callers', 'callees'] as const) {
             : undefined;
           // Every site of each neighbour (#2909): a caller that calls the symbol on
           // two lines has both, and a symbol that calls itself is a row of its own.
+          // Callers outside tests come first, so --limit never shows tests in
+          // their place, by the same reading of a test as codegraph_callers.
+          const isTest = testCodeReading(projectPath);
+          const ordered = (nodes: Node[]) => (direction === 'callers' ? nonTestFirst(nodes, isTest) : nodes);
           const collected = groups.map((group) => {
             const nodes = new Map<string, Node>();
             const edges = new Map<string, Edge>();
@@ -2546,7 +2761,7 @@ for (const direction of ['callers', 'callees'] as const) {
                 }
               }
             }
-            return { group, nodes: [...nodes.values()], edges: [...edges.values()], recursive };
+            return { group, nodes: ordered([...nodes.values()]), edges: [...edges.values()], recursive };
           });
 
           const ownEdges = (node: Node, edges: Edge[]) =>
@@ -2565,6 +2780,14 @@ for (const direction of ['callers', 'callees'] as const) {
             lines: callSiteLines(ownEdges(node, edges)),
             recursive,
           });
+          // The files whose lines this answer prints: each definition's and each
+          // neighbour's shown.
+          const { filesChangedSinceIndexed } = await import('../graph/file-drift');
+          const changedOnDisk = filesChangedSinceIndexed(cg, [
+            ...groups.flat().map((node) => node.filePath),
+            ...collected.flatMap(({ nodes }) => nodes.slice(0, limit).map((node) => node.filePath)),
+          ]);
+          warnChangedOnDisk(changedOnDisk, options.json);
           if (options.json) {
             const definitions = collected.map(({ group, nodes, edges, recursive }) => {
               const limited = nodes.slice(0, limit);
@@ -2592,6 +2815,7 @@ for (const direction of ['callers', 'callees'] as const) {
               file: options.file,
               filteredOut,
               note,
+              ...(changedOnDisk.length > 0 ? { changedOnDisk } : {}),
               definitions,
               [direction]: [...union.values()].slice(0, limit).map((node) =>
                 row(node, allEdges, collected.some((entry) => entry.recursive.has(node.id)))),
@@ -2686,6 +2910,12 @@ program
           return { group, nodes, edges, truncated };
         });
         const truncated = collected.some((c) => c.truncated);
+        const { filesChangedSinceIndexed } = await import('../graph/file-drift');
+        const changedOnDisk = filesChangedSinceIndexed(cg, [
+          ...groups.flat().map((node) => node.filePath),
+          ...collected.flatMap(({ nodes }) => [...nodes.values()].map((node) => node.filePath)),
+        ]);
+        warnChangedOnDisk(changedOnDisk, options.json);
 
         if (options.json) {
           const unionNodes = new Map<string, Node>();
@@ -2711,6 +2941,7 @@ program
             file: options.file,
             filteredOut,
             note,
+            ...(changedOnDisk.length > 0 ? { changedOnDisk } : {}),
             definitions,
             nodeCount: unionNodes.size,
             edgeCount: unionEdges.size,
@@ -2850,7 +3081,7 @@ program
             relation: e.relation,
             depth: e.depth,
             via: e.depth > 1 ? nameOf.get(e.parentId) : undefined,
-            test: isTestCode(e.node, e.node.language === 'rust' ? sourceOf(e.node.filePath) : undefined),
+            test: isTestCode(e.node, sourceOf),
             synthesized: e.synthesized,
           }));
           return { group, implementations, directSubtypes: hierarchy?.directSubtypes ?? 0, bounded: hierarchy?.bounded ?? false };
@@ -2915,7 +3146,8 @@ program
   .option('-f, --filter <glob>', 'Glob for the files that count as tests, matched against the whole name: "*_test.go" matches the file name at any depth, "e2e/*.spec.ts" that folder at any depth, "/tests/**/*.py" from the project root only')
   .option('-j, --json', 'Output as JSON')
   .option('-q, --quiet', 'Only output file paths, no decoration')
-  .action(async (fileArgs: string[], options: { path?: string; stdin?: boolean; depth?: string; filter?: string; json?: boolean; quiet?: boolean }) => {
+  .option('--cross-tier', "Also follow links across a process boundary: a client's HTTP call to its server's route, a queue job to its consumer, an event to its handler")
+  .action(async (fileArgs: string[], options: { path?: string; stdin?: boolean; depth?: string; filter?: string; json?: boolean; quiet?: boolean; crossTier?: boolean }) => {
     const projectPath = resolveProjectPath(options.path);
 
     try {
@@ -2991,7 +3223,9 @@ program
           const current = queue.shift()!;
           if (current.depth >= maxDepth) continue;
 
-          const dependents = cg.getFileDependents(current.file);
+          // A test on the other side of an HTTP call, queue or event mocks
+          // that boundary, so it isn't affected by default (#3320).
+          const dependents = cg.getFileDependents(current.file, { skipTiers: !options.crossTier });
           for (const dep of dependents) {
             if (visited.has(dep)) continue;
             visited.add(dep);
@@ -3269,6 +3503,11 @@ program
           `The ${effective.decidedBy} environment variable overrides this choice — ` +
           `effective state right now: ${effective.enabled ? 'enabled' : 'disabled'}.`
         );
+      } else if (effective.decidedBy === 'dev-build') {
+        warn(
+          'This is a development build (it runs from a source checkout), which sends no telemetry. ' +
+          'The choice is saved for the releases on this machine; CODEGRAPH_TELEMETRY=1 switches this build on for a test.'
+        );
       }
       return;
     }
@@ -3282,6 +3521,7 @@ program
     const decidedBy: Record<typeof s.decidedBy, string> = {
       DO_NOT_TRACK: 'DO_NOT_TRACK environment variable',
       CODEGRAPH_TELEMETRY: 'CODEGRAPH_TELEMETRY environment variable',
+      'dev-build': 'development build: a source checkout sends nothing',
       config: 'your saved choice',
       default: 'default',
     };

@@ -30,7 +30,7 @@ import type { AgentTarget, Location, TargetId, WriteResult } from './targets/typ
 // installer must stay importable even when native modules can't load).
 import { watchDisabledReason } from '../sync/watch-policy';
 import { isGitRepo, isSyncHookInstalled, installGitSyncHook } from '../sync/git-hooks';
-import { getCodeGraphDir } from '../directory';
+import { getCodeGraphDir, unsafeIndexRootReason } from '../directory';
 import { getTelemetry, TELEMETRY_DOCS } from '../telemetry';
 import { maybeOfferBetaSignup } from './beta-signup';
 
@@ -208,21 +208,21 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
     }
   }
 
-  // Step 4¾: front-load prompt hook (Claude Code only). A UserPromptSubmit hook
-  // that runs `codegraph prompt-hook` — it injects codegraph_explore context on
+  // Step 4¾: front-load prompt hook. A UserPromptSubmit hook that runs
+  // `codegraph prompt-hook` — it injects codegraph_explore context on
   // structural ("how / where / trace / impact") prompts so the agent reliably
-  // reaches for the graph instead of grepping. Opt-in, default-yes. Only Claude
-  // Code has UserPromptSubmit, so it's offered only when Claude is a target;
-  // other targets ignore the option. `undefined` (no Claude / not asked) leaves
-  // any existing hook untouched.
+  // reaches for the graph instead of grepping. Opt-in, default-yes. Offered
+  // only when a chosen target has such a hook (Claude Code, Codex CLI: #3335);
+  // other targets ignore the option. `undefined` (none of them / not asked)
+  // leaves any existing hook untouched.
   let promptHook: boolean | undefined;
-  if (targets.some((t) => t.id === 'claude')) {
+  const hookQuestion = promptHookQuestion(targets);
+  if (hookQuestion !== null) {
     if (useDefaults) {
       promptHook = true; // --yes → on
     } else {
       const ans = await clack.confirm({
-        message:
-          'Front-load CodeGraph on “how / where / trace” prompts? Auto-injects structural context so answers need fewer steps (adds a moment to those prompts; Claude Code only).',
+        message: hookQuestion,
         initialValue: true,
       });
       if (clack.isCancel(ans)) {
@@ -403,6 +403,17 @@ export interface RefreshReport {
 }
 
 /**
+ * The front-load question, naming the chosen agents it applies to, or null
+ * when none of them has a prompt hook and there is nothing to ask.
+ */
+export function promptHookQuestion(targets: readonly AgentTarget[]): string | null {
+  const names = targets.filter((t) => t.supportsPromptHook).map((t) => t.displayName);
+  if (names.length === 0) return null;
+  const where = names.length === 1 ? `${names[0]} only` : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+  return `Front-load CodeGraph on “how / where / trace” prompts? Auto-injects structural context so answers need fewer steps (adds a moment to those prompts; ${where}).`;
+}
+
+/**
  * Pure refresh sweep — re-runs `install()` for every target that is
  * ALREADY configured at `location`, so the surfaces a previous version
  * wrote (the marker-fenced instructions section, the MCP server entry,
@@ -414,7 +425,10 @@ export interface RefreshReport {
  *   - targets that aren't `alreadyConfigured` are skipped untouched;
  *   - permissions are not written (`autoAllow: false`) and the prompt
  *     hook is left as-is (`promptHook: undefined`), so choices the user
- *     made at install time — or by hand since — are preserved.
+ *     made at install time — or by hand since — are preserved;
+ *   - a `local` sweep from a folder that holds no project — the home
+ *     folder, a folder above it, a filesystem root: the folders `init`
+ *     refuses — finds nothing configured there (see below).
  *
  * Every write underneath is the targets' own idempotent upsert, so a
  * re-run on an already-current machine reports `unchanged` everywhere.
@@ -425,12 +439,21 @@ export function refreshTargets(
   targets: readonly AgentTarget[],
   location: Location,
 ): RefreshReport[] {
+  // A local install belongs to the project the command runs in. `codegraph
+  // upgrade` sweeps both locations from wherever the terminal is, and a new
+  // terminal opens in the home folder, where an agent's project file and its
+  // user-wide one are the same file (`./.cursor/mcp.json` is
+  // `~/.cursor/mcp.json`). Detection there takes the global install for a
+  // local one, and re-installing it as local rewrites the user's own setup:
+  // Cursor's server gets pinned to the home folder, and `~/AGENTS.md`,
+  // `~/GEMINI.md` and `~/QWEN.md` appear (#3234). No project, no local install.
+  const noProjectHere = location === 'local' && unsafeIndexRootReason(process.cwd()) !== null;
   return targets.map((target) => {
     const base = { id: target.id, displayName: target.displayName, location };
     if (!target.supportsLocation(location)) {
       return { ...base, status: 'unsupported' as const, changedPaths: [] };
     }
-    if (!target.detect(location).alreadyConfigured) {
+    if (noProjectHere || !target.detect(location).alreadyConfigured) {
       return { ...base, status: 'not-configured' as const, changedPaths: [] };
     }
     let result: WriteResult;

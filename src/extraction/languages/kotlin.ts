@@ -1,11 +1,10 @@
 import type { Node as SyntaxNode } from 'web-tree-sitter';
-import { getNodeText } from '../tree-sitter-helpers';
+import { getNodeText, childrenOf, namedChildrenOf } from '../tree-sitter-helpers';
 import type { LanguageExtractor } from '../tree-sitter-types';
 
 /** The visibility a Kotlin declaration's `modifiers` child spells out; public by default. */
-function kotlinVisibility(node: { childCount: number; child(i: number): { type: string; text: string } | null }): 'public' | 'private' | 'protected' | 'internal' {
-  for (let i = 0; i < node.childCount; i++) {
-    const child = node.child(i);
+function kotlinVisibility(node: SyntaxNode): 'public' | 'private' | 'protected' | 'internal' {
+  for (const child of childrenOf(node)) {
     if (child?.type === 'modifiers') {
       const text = child.text;
       if (text.includes('public')) return 'public';
@@ -31,8 +30,7 @@ const KOTLIN_NON_CLASS_RETURN = new Set(['Unit', 'Nothing']);
  */
 function extractKotlinReturnType(node: SyntaxNode, source: string): string | undefined {
   let seenParams = false;
-  for (let i = 0; i < node.namedChildCount; i++) {
-    const child = node.namedChild(i);
+  for (const child of namedChildrenOf(node)) {
     if (!child) continue;
     if (child.type === 'function_value_parameters') {
       seenParams = true;
@@ -59,10 +57,11 @@ function extractKotlinReturnType(node: SyntaxNode, source: string): string | und
 
 /**
  * A property's CODE children: the named child right after the `=` token, a
- * `property_delegate` (`by lazy { … }`), and an accessor the grammar nested
- * under the declaration (`val x: Int get() = compute()` — written on ONE line;
- * an accessor on its own line parses as a SIBLING of the property and is not
- * reachable from here). What stays unwalked is the declaration itself —
+ * `property_delegate` (`by lazy { … }`), an explicit backing field (`val state:
+ * StateFlow<S>` then `field = MutableStateFlow(S())`, Kotlin 2.x), and an
+ * accessor the grammar nested under the declaration (`val x: Int get() =
+ * compute()` — written on ONE line; an accessor on its own line parses as a
+ * SIBLING of the property and is not reachable from here). What stays unwalked is the declaration itself —
  * modifiers, the `val`/`var` keyword, the name+type, and an extension
  * receiver's type and type parameters. (Go's #693 fix walks the `value` field
  * for the same reason; tree-sitter-kotlin exposes no fields at all, hence the
@@ -71,8 +70,7 @@ function extractKotlinReturnType(node: SyntaxNode, source: string): string | und
 function kotlinPropertyInitializers(node: SyntaxNode): SyntaxNode[] {
   const out: SyntaxNode[] = [];
   let afterEq = false;
-  for (let i = 0; i < node.childCount; i++) {
-    const c = node.child(i);
+  for (const c of node.children) {
     if (!c) continue;
     if (!c.isNamed) {
       if (c.type === '=') afterEq = true;
@@ -81,7 +79,7 @@ function kotlinPropertyInitializers(node: SyntaxNode): SyntaxNode[] {
     if (afterEq) {
       out.push(c);
       afterEq = false;
-    } else if (c.type === 'property_delegate' || c.type === 'getter' || c.type === 'setter') {
+    } else if (c.type === 'property_delegate' || c.type === 'getter' || c.type === 'setter' || c.type === 'backing_field') {
       out.push(c);
     }
   }
@@ -150,12 +148,55 @@ function kotlinFollowingAccessors(node: SyntaxNode): SyntaxNode[] {
   return out;
 }
 
+/** The named child right after the first `token` child of `node`, if any. */
+function namedChildAfter(node: SyntaxNode, token: string): SyntaxNode | null {
+  let seen = false;
+  for (const c of childrenOf(node)) {
+    if (!c) continue;
+    if (!c.isNamed) {
+      if (c.type === token) seen = true;
+      continue;
+    }
+    if (seen) return c;
+  }
+  return null;
+}
+
+/**
+ * The code a class, object or enum header holds, in source order: each
+ * constructor parameter's default value (`c: Clock = SystemClock()`), the
+ * arguments of the superclass constructor it calls (`: Base(load())`), and the
+ * expression after `by` it delegates an interface to (`I by Impl()`). The
+ * class walks it as its own code before its body (classHeaderCode). The types
+ * and annotations around it are left alone, as they are for a property.
+ */
+function kotlinClassHeaderCode(node: SyntaxNode): SyntaxNode[] {
+  const out: SyntaxNode[] = [];
+  for (const child of node.namedChildren) {
+    if (child?.type === 'primary_constructor') {
+      for (const param of child.namedChildren) {
+        const value = param?.type === 'class_parameter' ? namedChildAfter(param, '=') : null;
+        if (value) out.push(value);
+      }
+    } else if (child?.type === 'delegation_specifier') {
+      const spec = child.namedChild(0);
+      if (spec?.type === 'constructor_invocation') {
+        const args = spec.namedChildren.find((c) => c.type === 'value_arguments');
+        if (args) out.push(args);
+      } else if (spec?.type === 'explicit_delegation') {
+        const delegate = namedChildAfter(spec, 'by');
+        if (delegate) out.push(delegate);
+      }
+    }
+  }
+  return out;
+}
+
 /** Check if a node matches the `fun interface` misparse pattern */
 function isFunInterfaceNode(node: SyntaxNode): boolean {
   let hasFun = false;
   let hasInterfaceType = false;
-  for (let i = 0; i < node.childCount; i++) {
-    const child = node.child(i);
+  for (const child of node.children) {
     if (!child) continue;
     if (child.type === 'fun' && !child.isNamed) hasFun = true;
     if (child.type === 'user_type') {
@@ -164,8 +205,7 @@ function isFunInterfaceNode(node: SyntaxNode): boolean {
     }
     // Pattern 2b: user_type("interface") is inside an ERROR child
     if (child.type === 'ERROR') {
-      for (let j = 0; j < child.childCount; j++) {
-        const gc = child.child(j);
+      for (const gc of child.children) {
         if (gc && gc.type === 'user_type') {
           const typeId = gc.namedChildren.find((c: SyntaxNode) => c.type === 'type_identifier');
           if (typeId && typeId.text === 'interface') hasInterfaceType = true;
@@ -237,12 +277,15 @@ export function joinKotlinSplitConstructors(source: string): string {
  *   becomes a second condition, `is H2Dialect,   dialect.mode == X ->`, so
  *   the guard's references are kept;
  * - an open-ended range (1.9), `1..<n`, becomes `1.. n`;
- * - a multi-dollar string (2.1), `$$"?(@.a == $x)"`, loses its prefix;
  * - a nullable receiver in a function type, `Op<Boolean>?.() -> Op<Boolean>`,
  *   becomes `Op<Boolean>.( ) -> …`.
+ *
+ * A multi-dollar string (2.1), `$$"?(@.a == $x)"`, lost its prefix here too
+ * until #3410. The grammar since reads it, and dropping the prefix turned its
+ * literal `${…}` back into interpolation: Spring's `@Value($$"${app.flag:false}")`
+ * then parsed as an expression and broke the file.
  */
 const WHEN_GUARD = /^([ \t]*!?(?:is|in)[ \t]+(?:(?!->)[^\n])*?[\w>?)\]'"])([ \t]+)if(?=[ \t(])/gm;
-const MULTI_DOLLAR_STRING = /(?<![\w$"])\$\$+(?=")/g;
 const NULLABLE_RECEIVER_FN = /([\w>])\?\.\(\)(?=\s*->)/g;
 
 export function rewriteNewerKotlinSyntax(source: string): string {
@@ -252,11 +295,17 @@ export function rewriteNewerKotlinSyntax(source: string): string {
     out = out.replace(WHEN_GUARD, (_m, cond: string, gap: string) => `${cond},${' '.repeat(gap.length + 1)}`);
   }
   if (out.includes('..<')) out = out.replace(/\.\.</g, '.. ');
-  if (out.includes('$$')) out = out.replace(MULTI_DOLLAR_STRING, (m) => ' '.repeat(m.length));
   if (out.includes('?.()')) out = out.replace(NULLABLE_RECEIVER_FN, '$1.( )');
   return out;
 }
 
+/**
+ * The rewrites above work around tree-sitter-kotlin 0.3.8. The grammar vendored
+ * since #3410 (fwcd main@d6af96d) reads each of those forms itself; the
+ * rewrites keep every offset and still parse (the multi-dollar one did not, and
+ * is gone), so extraction is unchanged with them, and dropping them is a change
+ * of its own.
+ */
 function preParseKotlin(source: string): string {
   return rewriteNewerKotlinSyntax(joinKotlinSplitConstructors(blankKotlinQualifiedReceivers(blankKotlinFunInterface(source))));
 }
@@ -379,11 +428,9 @@ export const kotlinExtractor: LanguageExtractor = {
     // an ERROR child — direct simple_identifier children are the misparsed method name.
     let nameText: string | null = null;
     if (node.type === 'function_declaration') {
-      for (let i = 0; i < node.childCount; i++) {
-        const child = node.child(i);
+      for (const child of childrenOf(node)) {
         if (child && child.type === 'ERROR') {
-          for (let j = 0; j < child.childCount; j++) {
-            const gc = child.child(j);
+          for (const gc of childrenOf(child)) {
             if (gc && gc.type === 'simple_identifier') {
               nameText = gc.text;
               break;
@@ -395,8 +442,7 @@ export const kotlinExtractor: LanguageExtractor = {
     }
     // Fallback: direct simple_identifier child (Pattern 1: ERROR node at top level)
     if (!nameText) {
-      for (let i = 0; i < node.childCount; i++) {
-        const child = node.child(i);
+      for (const child of childrenOf(node)) {
         if (child && child.type === 'simple_identifier') {
           nameText = child.text;
           break;
@@ -415,11 +461,9 @@ export const kotlinExtractor: LanguageExtractor = {
       // Pattern 1: body is in the next sibling lambda_literal
       const nextSibling = node.nextSibling;
       if (nextSibling && nextSibling.type === 'lambda_literal') {
-        for (let i = 0; i < nextSibling.namedChildCount; i++) {
-          const child = nextSibling.namedChild(i);
+        for (const child of nextSibling.namedChildren) {
           if (child && child.type === 'statements') {
-            for (let j = 0; j < child.namedChildCount; j++) {
-              const stmt = child.namedChild(j);
+            for (const stmt of child.namedChildren) {
               if (stmt) ctx.visitNode(stmt);
             }
           }
@@ -445,8 +489,7 @@ export const kotlinExtractor: LanguageExtractor = {
     // misparsed the parent's body as an ERROR node (starting with `{`) and creates
     // a class_body sibling for the nested interface's body. Prefer the ERROR body
     // so the parent's methods are extracted.
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const child = node.namedChild(i);
+    for (const child of namedChildrenOf(node)) {
       if (child && child.type === 'ERROR') {
         const firstChild = child.child(0);
         if (firstChild && firstChild.type === '{') {
@@ -459,14 +502,14 @@ export const kotlinExtractor: LanguageExtractor = {
     }
     return null;
   },
+  classHeaderCode: kotlinClassHeaderCode,
   classifyClassNode: (node) => {
     // Kotlin reuses class_declaration for classes, interfaces, and enums.
     // Detect by checking for keyword children:
     //   interface Foo { }       → has 'interface' keyword child
     //   enum class Level { }    → has 'enum' keyword child
     //   class / data class / abstract class → default 'class'
-    for (let i = 0; i < node.childCount; i++) {
-      const child = node.child(i);
+    for (const child of childrenOf(node)) {
       if (!child) continue;
       if (child.type === 'interface') return 'interface';
       if (child.type === 'enum') return 'enum';
@@ -475,22 +518,19 @@ export const kotlinExtractor: LanguageExtractor = {
   },
   getReceiverType: (node, source) => {
     // Kotlin extension functions: fun Type.method() { }
-    // AST: function_declaration > user_type, ".", simple_identifier
-    // The user_type before the dot is the receiver type.
-    let foundUserType: SyntaxNode | null = null;
-    for (let i = 0; i < node.childCount; i++) {
-      const child = node.child(i);
+    // AST: function_declaration > receiver_type > user_type, then ".", simple_identifier.
+    // Only a plain user_type receiver counts (a nullable or function-type one
+    // gives none), and a qualified one names its FIRST type_identifier.
+    for (const child of childrenOf(node)) {
       if (!child) continue;
-      if (child.type === 'user_type') {
-        foundUserType = child;
-      } else if (child.type === '.' && foundUserType) {
-        // The user_type before the dot is the receiver type
-        const typeId = foundUserType.namedChildren.find((c: SyntaxNode) => c.type === 'type_identifier');
-        return typeId ? getNodeText(typeId, source) : getNodeText(foundUserType, source);
-      } else if (child.type === 'simple_identifier' || child.type === 'function_value_parameters') {
-        // Past the function name — no receiver
-        break;
+      if (child.type === 'receiver_type') {
+        const userType = child.namedChildren.find((c: SyntaxNode) => c.type === 'user_type');
+        if (!userType) return undefined;
+        const typeId = userType.namedChildren.find((c: SyntaxNode) => c.type === 'type_identifier');
+        return typeId ? getNodeText(typeId, source) : getNodeText(userType, source);
       }
+      // Past the function name — no receiver
+      if (child.type === 'simple_identifier' || child.type === 'function_value_parameters') break;
     }
     return undefined;
   },
@@ -501,8 +541,7 @@ export const kotlinExtractor: LanguageExtractor = {
     // child, then the type node that follows it before the body.
     let params: SyntaxNode | null = null;
     let returnType: SyntaxNode | null = null;
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const child = node.namedChild(i);
+    for (const child of namedChildrenOf(node)) {
       if (!child) continue;
       if (child.type === 'function_value_parameters') {
         params = child;
@@ -529,8 +568,7 @@ export const kotlinExtractor: LanguageExtractor = {
   },
   isAsync: (node) => {
     // Kotlin uses suspend keyword for coroutines
-    for (let i = 0; i < node.childCount; i++) {
-      const child = node.child(i);
+    for (const child of childrenOf(node)) {
       if (child?.type === 'modifiers' && child.text.includes('suspend')) {
         return true;
       }
@@ -546,14 +584,11 @@ export const kotlinExtractor: LanguageExtractor = {
     // to the `expect`). Match the AST node, not raw text, so an annotation
     // argument or identifier named "actual" can't false-positive.
     const mods: string[] = [];
-    for (let i = 0; i < node.childCount; i++) {
-      const child = node.child(i);
+    for (const child of node.children) {
       if (child?.type !== 'modifiers') continue;
-      for (let j = 0; j < child.childCount; j++) {
-        const pm = child.child(j);
+      for (const pm of child.children) {
         if (pm?.type !== 'platform_modifier') continue;
-        for (let k = 0; k < pm.childCount; k++) {
-          const kw = pm.child(k);
+        for (const kw of pm.children) {
           if (kw && (kw.type === 'expect' || kw.type === 'actual')) mods.push(kw.type);
         }
       }

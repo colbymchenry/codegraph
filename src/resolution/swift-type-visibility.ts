@@ -27,7 +27,9 @@
  */
 import type { Node } from '../types';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
-import { escapeRegExp } from '../utils';
+import { escapeRegExp, maxOf } from '../utils';
+import { nodesAroundLine, nodesNamed } from './nodes-around';
+import { dropKernelSeamMemos, routed, routedGate } from './kernel-route';
 
 const TYPE_KINDS: ReadonlySet<Node['kind']> = new Set<Node['kind']>(['class', 'struct', 'enum', 'interface', 'protocol', 'type_alias']);
 
@@ -56,6 +58,7 @@ function memoFor(context: ResolutionContext): Memo {
 /** Drop the memos (see ReferenceResolver.clearCaches). */
 export function clearSwiftTypeVisibility(context: ResolutionContext): void {
   memos.delete(context);
+  dropKernelSeamMemos(context, 4);
 }
 
 /** Is this Swift node an `extension` of a type rather than its declaration? */
@@ -83,8 +86,69 @@ export function declaresExtension(lines: readonly string[], node: Pick<Node, 'st
   return DECLARATION_KEYWORD.exec(head)?.[1] === 'extension';
 }
 
-/** A declaration's inheritance clause: `struct HomeView: View, Sendable {` → `View, Sendable`. */
-const INHERITANCE_CLAUSE = /\b(?:class|struct|enum|actor|protocol|extension)\s+[A-Za-z_][\w.]*\s*(?:<[^{}]*?>)?\s*:\s*([^{]*?)\s*(?:\bwhere\b[^{]*)?\{/;
+/**
+ * A declaration's header, from its keyword to the brace that opens its body,
+ * with its inheritance clause if it has one: `struct HomeView: View, Sendable {`
+ * → `View, Sendable`. Matched from the declaration's own keyword only: the
+ * first lines of a type with no clause hold its members, and a nested type's
+ * clause there (`struct User { enum CodingKeys: String, CodingKey {`) is not
+ * the outer type's (#3213).
+ */
+const INHERITANCE_CLAUSE = /^(?:class|struct|enum|actor|protocol|extension)\s+[A-Za-z_][\w.]*\s*(?:<[^{}]*?>)?\s*(?::\s*([^{]*?))?\s*(?:\bwhere\b[^{]*)?\{/;
+
+/**
+ * `text` with its Swift comments and string literals blanked, newlines kept:
+ * line comments, block comments (which nest), `"…"`, multi-line `"""…"""` and
+ * raw `#"…"#` strings. A keyword, colon or brace written in a comment or in an
+ * attribute's message is no part of a declaration's header.
+ */
+function blankSwiftCommentsAndStrings(text: string): string {
+  const out = text.split('');
+  const blank = (from: number, to: number): void => {
+    for (let k = from; k < to; k++) if (out[k] !== '\n' && out[k] !== '\r') out[k] = ' ';
+  };
+  let i = 0;
+  while (i < text.length) {
+    if (text.startsWith('//', i)) {
+      const end = text.indexOf('\n', i);
+      const stop = end < 0 ? text.length : end;
+      blank(i, stop);
+      i = stop;
+      continue;
+    }
+    if (text.startsWith('/*', i)) {
+      let depth = 0;
+      let j = i;
+      do {
+        if (text.startsWith('/*', j)) { depth++; j += 2; }
+        else if (text.startsWith('*/', j)) { depth--; j += 2; }
+        else j++;
+      } while (depth > 0 && j < text.length);
+      blank(i, j);
+      i = j;
+      continue;
+    }
+    let hashes = 0;
+    while (text[i + hashes] === '#') hashes++;
+    if (text[i + hashes] !== '"') {
+      i += Math.max(hashes, 1);
+      continue;
+    }
+    // A raw string (`#"…"#`) ends only at its own count of `#`s, and its
+    // backslashes escape nothing.
+    const multiline = text.startsWith('"""', i + hashes);
+    const close = (multiline ? '"""' : '"') + '#'.repeat(hashes);
+    let j = i + hashes + (multiline ? 3 : 1);
+    while (j < text.length && !text.startsWith(close, j)) {
+      if (!multiline && text[j] === '\n') break;
+      j += hashes === 0 && text[j] === '\\' ? 2 : 1;
+    }
+    j = text.startsWith(close, j) ? j + close.length : Math.min(j, text.length);
+    blank(i, j);
+    i = j;
+  }
+  return out.join('');
+}
 
 /** The supertypes a Swift type node's own declaration names: `View`, `Sendable` for `struct HomeView: View, Sendable {`. */
 function declaredSupertypes(node: Node, context: ResolutionContext): string[] {
@@ -94,8 +158,12 @@ function declaredSupertypes(node: Node, context: ResolutionContext): string[] {
   let names: string[] = [];
   const lines = linesOf(node.filePath, context);
   if (lines) {
-    const head = [(lines[node.startLine - 1] ?? '').slice(node.startColumn), ...lines.slice(node.startLine, Math.min(node.endLine, node.startLine + 6))].join(' ');
-    const clause = INHERITANCE_CLAUSE.exec(head.replace(/"(?:[^"\\\n]|\\.)*"/g, '""'))?.[1];
+    const head = blankSwiftCommentsAndStrings(
+      [(lines[node.startLine - 1] ?? '').slice(node.startColumn), ...lines.slice(node.startLine, Math.min(node.endLine, node.startLine + 6))].join('\n'),
+    ).replace(/\s+/g, ' ');
+    // The declaration's keyword comes after its attributes and modifiers.
+    const keyword = DECLARATION_KEYWORD.exec(head);
+    const clause = keyword ? INHERITANCE_CLAUSE.exec(head.slice(keyword.index))?.[1] : undefined;
     if (clause) {
       names = clause
         .split(',')
@@ -258,7 +326,7 @@ function fitsPath(node: Node, path: string, context: ResolutionContext): boolean
   // level — the grammar ends `enum NIOBSDSocket {` at an `#if` right inside
   // it, so `typealias Handle` loses its parent. It still shares a file with a
   // declaration or extension of the parent the site names.
-  if (context.getNodesInFile(node.filePath).some((p) => p.name === parentName && TYPE_KINDS.has(p.kind) && p.id !== node.id)) return true;
+  if (nodesNamed(context, node.filePath, parentName).some((p) => p.name === parentName && TYPE_KINDS.has(p.kind) && p.id !== node.id)) return true;
   // `App.Build`: a top-level type under a qualifier that names no type — a module.
   return !head.includes('::') && !context.getNodesByName(head).some((n) => n.language === 'swift' && TYPE_KINDS.has(n.kind));
 }
@@ -309,7 +377,7 @@ function declarationFor(name: string, written: string, ref: UnresolvedRef, from:
     // over another package's. A tie is left unresolved.
     found = declarations.find((n) => n.filePath === ref.filePath) ?? null;
     if (!found) {
-      const near = Math.max(...declarations.map((n) => sharedDirs(n.filePath, ref.filePath)));
+      const near = maxOf(declarations.map((n) => sharedDirs(n.filePath, ref.filePath)));
       const nearest = declarations.filter((n) => sharedDirs(n.filePath, ref.filePath) === near);
       found = nearest.length === 1 ? nearest[0]! : null;
     }
@@ -324,7 +392,7 @@ function declarationFor(name: string, written: string, ref: UnresolvedRef, from:
  * to the type on that path, and a bare name of a nested type out of its
  * scope to one in scope — or the reference is left unresolved.
  */
-export function gateSwiftTypeTarget(result: ResolvedRef | null, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+export function gateSwiftTypeTargetReference(result: ResolvedRef | null, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   if (!result || ref.language !== 'swift' || ref.referenceKind === 'imports') return result;
   const target = context.getNodeById?.(result.targetNodeId);
   if (!target || target.language !== 'swift' || !TYPE_KINDS.has(target.kind)) return result;
@@ -342,6 +410,18 @@ export function gateSwiftTypeTarget(result: ResolvedRef | null, ref: UnresolvedR
   if (!declared) return null;
   return declared.id === result.targetNodeId ? result : { ...result, targetNodeId: declared.id };
 }
+
+/**
+ * `gateSwiftTypeTargetReference`, answered by the native kernel's port where
+ * it has one (codegraph-kernel/src/resolve/swift_type_visibility.rs; the gate
+ * form of kernel-route.ts). The gate is its first refusal: a null result, a
+ * reference that is not Swift, or an import.
+ */
+export const gateSwiftTypeTarget = routedGate(
+  'gateSwiftTypeTarget',
+  (result, ref) => !!result && ref.language === 'swift' && ref.referenceKind !== 'imports',
+  gateSwiftTypeTargetReference,
+);
 
 /**
  * A call through a type path, `API.PackageController.GetRoute.query` — at
@@ -362,7 +442,7 @@ const PATH_MEMBER_KINDS: ReadonlySet<Node['kind']> = new Set<Node['kind']>(['met
  * qualifier (`Vapor.HTTPStatus`) still fits. No type on the path, or two,
  * leaves the call unresolved.
  */
-export function resolveSwiftTypePathCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+export function resolveSwiftTypePathCallReference(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   const name = ref.referenceName;
   const dot = name.lastIndexOf('.');
   const member = name.slice(dot + 1);
@@ -402,10 +482,17 @@ export function resolveSwiftTypePathCall(ref: UnresolvedRef, context: Resolution
   return { original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: 'qualified-name' };
 }
 
+/**
+ * `resolveSwiftTypePathCallReference`, answered by the native kernel's port
+ * where it has one (swift_type_visibility.rs). No first refusal reads the
+ * reference alone (every answer asks the context), so the gate passes every
+ * call; the name matcher calls it only for a name `SWIFT_TYPE_PATH_CALL` matches.
+ */
+export const resolveSwiftTypePathCall = routed('resolveSwiftTypePathCall', () => true, resolveSwiftTypePathCallReference, null);
+
 /** Is this case declared in a `@Reducer enum`? */
 function isReducerEnum(member: Node, context: ResolutionContext): boolean {
-  const owner = context
-    .getNodesInFile(member.filePath)
+  const owner = nodesAroundLine(context, member.filePath, member.startLine)
     .filter((t) => t.kind === 'enum' && t.startLine <= member.startLine && t.endLine >= member.endLine)
     .reduce<Node | null>((inner, t) => (!inner || t.startLine >= inner.startLine ? t : inner), null);
   if (!owner) return false;
@@ -437,8 +524,7 @@ function ownerPath(member: Node, context: ResolutionContext): string | null {
   let path: string | null = cut < 0 ? null : member.qualifiedName.slice(0, cut);
   if (path !== null) {
     const first = path.split('::')[0]!;
-    const outer = context
-      .getNodesInFile(member.filePath)
+    const outer = nodesAroundLine(context, member.filePath, member.startLine)
       .filter((t) => t.name === first && TYPE_KINDS.has(t.kind) && t.startLine <= member.startLine && t.endLine >= member.endLine)
       .reduce<Node | null>((out, t) => (!out || t.startLine < out.startLine ? t : out), null);
     const extended = outer ? extendedPath(outer, context) : null;

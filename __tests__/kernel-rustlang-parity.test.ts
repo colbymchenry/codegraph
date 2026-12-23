@@ -189,6 +189,142 @@ impl Svc {
     }
   });
 
+  it('a function passed through its path is a function_ref, in both extractors (#3254)', () => {
+    const source = `
+pub struct Graph { n: u32 }
+impl Graph {
+    pub fn counts(&self) -> u32 { self.n }
+    fn all(v: Vec<u32>) -> Vec<u32> { v.into_iter().map(Self::double).collect() }
+    fn double(x: u32) -> u32 { x * 2 }
+}
+fn report(g: Option<&Graph>, v: Vec<u32>, mut h: Holder) {
+    let _ = g.map(Graph::counts); let _ = v.iter().map(crate::util::helper);
+    register(m::helper2); h.cb = other::handler; let s = Holder { cb: r#mod::r#fn };
+    let arr = [m::cb_a, m::cb_b]; let _ = "ü"; let _ = g.map(m ::  spaced);
+    let _ = v.iter().map(Kind::Wrap); let _ = v.iter().map(Limits::MAX);
+    let _ = v.iter().map(Vec::<u8>::new); let _ = v.iter().map(m::/* c */commented);
+    let _ = Graph::counts(&Graph { n: 1 });
+}
+`;
+    assertParity('path-values.rs', source);
+    assertParity('path-values.rs', source.replace(/\n/g, '\r\n'));
+
+    // Not vacuous: the kernel itself emits each path value, at its last segment.
+    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+    delete process.env.CODEGRAPH_KERNEL;
+    const viaKernel = tryKernelExtract('path-values.rs', source, 'rust')!;
+    const lines = source.split('\n');
+    const values = viaKernel.unresolvedReferences
+      .filter((r) => r.referenceKind === 'function_ref' && r.referenceName.includes('::'))
+      .map((r) => `${r.referenceName}@${lines[r.line - 1]!.slice(r.column).match(/^\w+/)?.[0]}`);
+    expect(values.sort()).toEqual([
+      'Graph::counts@counts', 'Self::double@double', 'crate::util::helper@helper', 'm::cb_a@cb_a', 'm::cb_b@cb_b',
+      'm::helper2@helper2', 'm::spaced@spaced', 'other::handler@handler', 'r#mod::r#fn@r',
+    ]);
+  });
+
+  it('calls and variant paths in expression macros, in both extractors (#3251)', () => {
+    const source = `
+impl Code {
+    fn is_known(self) -> bool { matches!(self, Code::Bad | Code::Good(_) | m::Code::Odd { .. }) }
+}
+fn shapes(f: &mut Formatter, v: &Vis, x: Option<u8>) {
+    write!(f, "{} {}", self.code.as_str(), v.a.b().c.d());
+    let _ = "ü"; println!("{e} {}", label(), crate::util::take::<u8>(3), ::std::mem::take(&mut y));
+    assert_eq!(Foo::new().a().b(), u8::max(1, 2), "{}", (j).k());
+    let _ = vec![false; size()]; let _ = vec![a(), b.c()];
+    let _ = serde_json::json!({"k": v(), "n": [w(), x?.y()], "z": Mode::A});
+    assert!(matches!(x, Some(n) if n.ok()), "{}", format!("{}", inner()).len());
+    debug_assert!(v.get::<u8>(1).put(2) && z.await.h() && "s".len() > 0 && 1.5.s() == 0.0);
+    dsl!(hidden() => other()); println!("{}", dsl!(hidden2()));
+    let _ = format!("{}", |q| q.r(), );
+    let _ = format!("{:?}", Foo { a: t(), ..Default::default() });
+    let _ = format!("{:?} {:?} {:?}", a.union(b), x.default(), gen());
+}
+`;
+    assertParity('macros.rs', source);
+    assertParity('macros.rs', source.replace(/\n/g, '\r\n'));
+
+    // Not vacuous: the kernel itself reads the macros' arguments, the
+    // expression macros' only, each where its expression starts.
+    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+    delete process.env.CODEGRAPH_KERNEL;
+    const viaKernel = tryKernelExtract('macros.rs', source, 'rust')!;
+    const lines = source.split('\n');
+    const got = viaKernel.unresolvedReferences
+      .filter((r) => r.referenceKind === 'calls' || r.referenceKind === 'references')
+      .map((r) => `${r.referenceKind === 'calls' ? 'C' : 'R'} ${r.referenceName}@${lines[r.line - 1]!.slice(r.column).match(/^(?:::)?\w+/)?.[0]}`);
+    for (const ref of [
+      'R Code@Code', 'C self.code.as_str@self', 'C v.a.b().c.d@v', 'C label@label', 'C crate::util::take@crate',
+      'C ::std::mem::take@::std', 'C Foo::new().a@Foo', 'C b@Foo', 'C u8::max@u8', 'C size@size', 'C a@a', 'C b.c@b',
+      'C v@v', 'C w@w', 'C y@x', 'R Mode@Mode', 'C n.ok@n', 'C inner@inner', 'C len@format', 'C v.get@v',
+      'C v.get().put@v', 'C h@z', 'C q.r@q', 'C t@t', 'C Default::default@Default', 'C a.union@a', 'C x.default@x',
+      'C gen@gen',
+    ]) {
+      expect(got, ref).toContain(ref);
+    }
+    for (const ref of ['C hidden@hidden', 'C other@other', 'C hidden2@hidden2', 'C Some@Some', 'C len@undefined', 'C s@1']) {
+      expect(got, ref).not.toContain(ref);
+    }
+  });
+
+  it('function values in expression macros and in macros the file declares, in both extractors (#3484)', () => {
+    const source = `
+// Not ASCII, ahead of the declarations the readers look up by offset: é ✓ 🚀
+macro_rules! wrap { ($($t:tt)*) => { $($t)* }; }
+macro_rules! check {
+    ($e:expr) => { if !$e { return false; } };
+    ($e:expr, $($arg:tt)+) => { if !$e { eprintln!($($arg)+); return false; } };
+}
+macro_rules! text { ($($t:tt)*) => { stringify!($($t)*) }; }
+macro_rules! dropped { ($($t:tt)*) => {}; }
+macro_rules! keyed { ($k:ident => $($t:tt)*) => { $($t)* }; }
+macro_rules! munch { () => { 0 }; ($h:tt $($t:tt)*) => { 1 + munch!($($t)*) }; }
+macro_rules! twice { ($($t:tt)*) => { $($t)* }; }
+macro_rules! twice { ($t:ty) => { 0 }; }
+// macro_rules! commented { ($e:expr) => { $e }; }
+const TEXT: &str = "macro_rules! quoted { ($e:expr) => { $e }; }";
+fn row() {} fn pred() {} fn label() {} fn on_a() {} fn on_b() {} fn seen() {} fn short() {}
+fn not_text() {} fn not_dropped() {} fn not_keyed() {} fn not_munched() {} fn not_twice() {}
+fn not_other() {} fn not_rooted() {} fn not_commented() {} fn not_quoted() {}
+fn shapes(items: Vec<u64>, opt: Option<u64>) -> bool {
+    let _ = serde_json::json!({ "rows": items.iter().filter_map(row).collect::<Vec<_>>(), "k": [on_a, on_b] });
+    assert!(items.iter().all(pred) && items.iter().any(m::helper) && call(Self::double, crate::util::take, r#mod::r#fn));
+    let _ = vec![on_a, on_b]; let _ = vec![on_a; 3]; let _ = std::vec![m::cb];
+    let _ = dbg!([on_a, m::cb_b].len());
+    let _ = vec![Route { path: "/", handler: on_a, 0: on_b, other: m :: spaced , short }];
+    let _ = format!("{} {}", seen, wrap(Some(seen), None, self, Vec::<u8>::new, Kind::Variant, a.b, f(), &on_a, u8::max));
+    let _ = matches!(opt, Some(seen) if take(seen));
+    let _ = dbg!(match opt { Some(seen) => keep(seen), None => 0 });
+    wrap!(items.iter().map(label).count()); crate::wrap!(reg(on_a)); self::check!(reg(on_b));
+    check!(items.iter().all(pred), "{}", items.iter().map(label).count());
+    println!("{}", wrap!(reg(row)));
+    text!(reg(not_text)); dropped!(reg(not_dropped)); keyed!(k => reg(not_keyed)); munch!(reg(not_munched));
+    twice!(reg(not_twice)); other::wrap!(reg(not_other)); ::wrap!(reg(not_rooted));
+    commented!(reg(not_commented)); quoted!(reg(not_quoted));
+    true
+}
+`;
+    assertParity('macro-values.rs', source);
+    assertParity('macro-values.rs', source.replace(/\n/g, '\r\n'));
+
+    // Not vacuous: the kernel itself reads the values, each at its name (a
+    // path's at its last segment), and the calls of a macro the file declares.
+    process.env.CODEGRAPH_KERNEL_LANGS = 'all';
+    delete process.env.CODEGRAPH_KERNEL;
+    const viaKernel = tryKernelExtract('macro-values.rs', source, 'rust')!;
+    const lines = source.split('\n');
+    const values = viaKernel.unresolvedReferences
+      .filter((r) => r.referenceKind === 'function_ref')
+      .map((r) => `${r.referenceName}@${lines[r.line - 1]!.slice(r.column).match(/^\w+/)?.[0]}`);
+    expect(values.sort()).toEqual([
+      'Self::double@double', 'crate::util::take@take', 'label@label', 'm::cb@cb', 'm::cb_b@cb_b', 'm::helper@helper',
+      'm::spaced@spaced', 'on_a@on_a', 'on_b@on_b', 'pred@pred', 'r#mod::r#fn@r', 'row@row', 'seen@seen', 'u8::max@max',
+    ]);
+    const calls = viaKernel.unresolvedReferences.filter((r) => r.referenceKind === 'calls').map((r) => r.referenceName);
+    expect(calls.filter((c) => c === 'reg')).toHaveLength(3);
+  });
+
   it('torture fixture: impl/trait quirks, use bindings, chains, fn-refs, value-refs, route macros', () => {
     const file = path.join(FIXTURE_DIR, 'torture.rs');
     assertParity('fixtures/torture.rs', fs.readFileSync(file, 'utf8'), 20);
@@ -203,14 +339,31 @@ impl Svc {
     assertParity('fixtures/torture.rs (crlf)', crlf, 20);
   });
 
-  it('files with parse errors defer to the wasm extractor (recovery is encoding-dependent)', () => {
+  // A file with parse errors: the kernel reads an all-ASCII one itself
+  // (policy Ascii, docs/design/kernel-error-trees.md), at parity with the
+  // wasm extractor; one with a character outside ASCII still defers to it.
+  it('files with parse errors: an all-ASCII one at parity, one outside ASCII defers to the wasm extractor', () => {
     const broken = 'fn f( {\n  return }} 12 (\n';
     process.env.CODEGRAPH_KERNEL_LANGS = 'all';
     delete process.env.CODEGRAPH_KERNEL;
-    expect(tryKernelExtract('src/broken.rs', broken, 'rust')).toBeNull();
+    const viaKernel = tryKernelExtract('src/broken.rs', broken, 'rust');
+    expect(viaKernel).not.toBeNull();
     process.env.CODEGRAPH_KERNEL = '0';
     const viaWasm = extractFromSource('src/broken.rs', broken, 'rust');
     delete process.env.CODEGRAPH_KERNEL;
     expect(viaWasm.nodes.some((n) => n.kind === 'file')).toBe(true);
+    const k = canon(viaKernel!);
+    const w = canon(viaWasm);
+    expect(k.nodes).toEqual(w.nodes);
+    expect(k.edges).toEqual(w.edges);
+    expect(k.refs).toEqual(w.refs);
+    expect(viaKernel!.errors).toEqual(viaWasm.errors);
+
+    const wide = 'fn f( {\n  return }} "é" 12 (\n';
+    expect(tryKernelExtract('src/broken-wide.rs', wide, 'rust')).toBeNull();
+    process.env.CODEGRAPH_KERNEL = '0';
+    const wideViaWasm = extractFromSource('src/broken-wide.rs', wide, 'rust');
+    delete process.env.CODEGRAPH_KERNEL;
+    expect(wideViaWasm.nodes.some((n) => n.kind === 'file')).toBe(true);
   });
 });

@@ -29,10 +29,15 @@
  * receiver isn't `this`/`self` (`pool.submit(obj.method)`, `Submit(c.store.Fetch)`)
  * retain their receiver (#1820), so resolution can use type/import scope
  * before considering a unique method name.
+ *
+ * A Rust macro's arguments are a flat token tree with none of these
+ * containers in it: the values written there are read from the tokens by
+ * `languages/rust-macro-calls.ts` (#3484) and join the candidates here.
  */
 
 import type { Node as SyntaxNode } from 'web-tree-sitter';
-import { getNodeText, getChildByField } from './tree-sitter-helpers';
+import { getNodeText, getChildByField, namedChildrenOf, childrenOf } from './tree-sitter-helpers';
+import { pushAll } from '../utils';
 
 export interface FnRefCandidate {
   name: string;
@@ -120,7 +125,7 @@ export interface FnRefSpec {
 }
 
 /** Names that are never function references even when grammars call them identifiers. */
-const NAME_STOPLIST = new Set([
+export const NAME_STOPLIST: ReadonlySet<string> = new Set([
   'this',
   'self',
   'super',
@@ -246,6 +251,9 @@ const RUST_SPEC: FnRefSpec = {
     ['static_item', { mode: 'varinit', field: 'value' }],
     ['let_declaration', { mode: 'varinit', field: 'value' }],
   ]),
+  // `g.map(Graph::counts)`, `map(Self::helper)`, `or_else(fs::default_sep)`:
+  // a function passed through its path (#3254), resolved as that path's call.
+  special: new Set(['scoped_identifier']),
 };
 
 const JAVA_SPEC: FnRefSpec = {
@@ -442,8 +450,7 @@ export function captureFnRefCandidates(
   switch (rule.mode) {
     case 'args':
     case 'list': {
-      for (let i = 0; i < container.namedChildCount; i++) {
-        const child = container.namedChild(i);
+      for (const child of container.namedChildren) {
         if (child) valueNodes.push(child);
       }
       break;
@@ -586,9 +593,8 @@ function normalizeValue(
       return inner ? normalizeValue(inner, spec, source, depth + 1) : [];
     }
     const results: NormalizedRef[] = [];
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const child = node.namedChild(i);
-      if (child) results.push(...normalizeValue(child, spec, source, depth + 1));
+    for (const child of node.namedChildren) {
+      if (child) pushAll(results, normalizeValue(child, spec, source, depth + 1));
     }
     return results;
   }
@@ -625,8 +631,7 @@ function normalizeValue(
 /** Rightmost descendant-or-self named child of one of the given types. */
 function lastNamedOfType(node: SyntaxNode, types: Set<string>): SyntaxNode | null {
   let found: SyntaxNode | null = null;
-  for (let i = 0; i < node.namedChildCount; i++) {
-    const child = node.namedChild(i);
+  for (const child of node.namedChildren) {
     if (!child) continue;
     if (types.has(child.type)) found = child;
     const deeper = lastNamedOfType(child, types);
@@ -650,8 +655,7 @@ function normalizeSpecial(
     //     the deferred obj.method class)
     case 'method_reference': {
       let last: SyntaxNode | null = null;
-      for (let i = 0; i < node.namedChildCount; i++) {
-        const child = node.namedChild(i);
+      for (const child of node.namedChildren) {
         if (child && child.type === 'identifier') last = child;
       }
       if (!last) return [];
@@ -669,14 +673,26 @@ function normalizeSpecial(
       return [];
     }
 
+    // Rust `Graph::counts`, `crate::graph::Graph::counts`, `Self::helper`
+    // (#3254): a function named through its path. The whole path is kept;
+    // resolution reads it as the same path written as a call would be, so the
+    // module, `use` and `Self` rules of a call decide what it names. Only a
+    // function-like last segment qualifies (a capitalized one is a variant or
+    // a constant); a generic path (`Vec::<u8>::new`) is left alone.
+    case 'scoped_identifier': {
+      const name = getChildByField(node, 'name');
+      if (!name || name.type !== 'identifier' || !/^(?:r#)?[a-z_]/.test(getNodeText(name, source))) return [];
+      const text = getNodeText(node, source).replace(/\s+/g, '');
+      return /^[A-Za-z_][\w:#]*$/.test(text) ? [{ name: text, node: name }] : [];
+    }
+
     // Kotlin `::targetCb` (one part) / `OtherClass::handle` (two parts —
     // receiver is a type_identifier; lowercase receivers are variables, the
     // deferred obj.method class).
     case 'callable_reference': {
       let receiver: SyntaxNode | null = null;
       let member: SyntaxNode | null = null;
-      for (let i = 0; i < node.namedChildCount; i++) {
-        const child = node.namedChild(i);
+      for (const child of node.namedChildren) {
         if (!child) continue;
         if (child.type === 'type_identifier') receiver = child;
         if (child.type === 'simple_identifier') member = child;
@@ -696,8 +712,7 @@ function normalizeSpecial(
     // nothing.
     case 'navigation_expression': {
       if (!getNodeText(node, source).startsWith('this::')) return [];
-      for (let i = 0; i < node.namedChildCount; i++) {
-        const child = node.namedChild(i);
+      for (const child of namedChildrenOf(node)) {
         if (child && child.type === 'navigation_suffix' && getNodeText(child, source).startsWith('::')) {
           const id = child.namedChild(child.namedChildCount - 1);
           if (id) return [{ name: `this.${getNodeText(id, source)}`, node: id }];
@@ -774,7 +789,14 @@ function normalizeSpecial(
       const isThisReceiver = expr
         ? expr.type === 'this_expression' || expr.type === 'this'
         : getNodeText(node, source).startsWith('this.');
-      return isThisReceiver ? [{ name: getNodeText(name, source), node: name }] : [];
+      if (isThisReceiver) return [{ name: getNodeText(name, source), node: name }];
+      // A method group through a receiver — `Task.Run(worker.Run)`, `Action
+      // later = worker.Run;` (#2906): keep the receiver, as Go and Python
+      // member values do, and let resolution type it; a `this.` before a
+      // field is no part of it. Its name is no file's own, so it skips the
+      // name gate. Mirrored in the kernel (csharp.rs normalize_fn_ref_value).
+      const value = getNodeText(node, source).replace(/\s+/g, '').replace(/^this\./, '');
+      return /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$/.test(value) ? [{ name: value, node: name, skipGate: true }] : [];
     }
 
     // PHP string callable — trustworthy ONLY as an argument to a known
@@ -843,8 +865,7 @@ function normalizeSpecial(
 
 /** Content of a PHP string literal node (single- or double-quoted). */
 function phpStringContent(node: SyntaxNode, source: string): string | null {
-  for (let i = 0; i < node.namedChildCount; i++) {
-    const child = node.namedChild(i);
+  for (const child of namedChildrenOf(node)) {
     if (child?.type === 'string_content') return getNodeText(child, source).trim();
   }
   return null;
@@ -942,8 +963,7 @@ export function goLocalBindings(
       if (names.has(name)) out.add(`${unit.id}|${name}`);
     };
     const declares = (n: SyntaxNode): boolean => {
-      for (let i = 0; i < n.childCount; i++) {
-        const c = n.child(i);
+      for (const c of childrenOf(n)) {
         if (c && !c.isNamed && c.type === ':=') return true;
       }
       return false;

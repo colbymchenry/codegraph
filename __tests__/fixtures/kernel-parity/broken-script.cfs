@@ -1,0 +1,49 @@
+// A top-level script with errors in it, each one kept local.
+import com.app.Util;
+
+/* first */
+var configured = configure( ;
+var cfg = loadConfig();
+
+// a function whose body breaks
+function handle( event ) {
+	var rc = event.getCollection( ;
+	return render( rc );
+}
+
+/** documented, after the break */
+function documented() {
+	return helper.run();
+}
+
+var Button = memo( function( props ) { return draw( props ; } );
+var api = createApi( { endpoints: function( build ) { return { getUser: build.query( { query: function( id ) { return fetchUser( id ); } } ), : 1 }; } } );
+var store = defineStore( "s", { actions: { load() { loadAll(); }, save: function() { saveAll( ; } } } );
+var actions = { run: function() { runAll(); }, stop() { stopAll(); } };
+x = { // comment
+	a: function() { b( ; },
+	/* doc */ c() { d(); }
+};
+
+@trace function traced() { tracedCall(); }
+@a.b( 1 )
+// between
+function afterComment() {}
+@first @second
+function twoDecorators() { two(); }
+
+component {
+	function insideComponent() { inside( ; }
+	@x( 1 ) function decoratedMember() {}
+	property ;
+}
+
+interface extends="IBase" {
+	function bodiless( a ;
+}
+
+include "views/x.cfm" ;;
+cfinclude( template = "views/y.cfm" ) ) ;
+queryExecute( "SELECT 1", { id = } );
+obj.method( 1 ).other( ;
+( new models.Thing( ) ).go( ;

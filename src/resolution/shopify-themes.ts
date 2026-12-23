@@ -18,6 +18,7 @@
  */
 import { shopifyThemeRoot } from '../extraction/grammars';
 import type { ResolvedRef, ResolutionContext, UnresolvedRef } from './types';
+import { routed } from './kernel-route';
 
 /**
  * The file a section or snippet reference made inside a Shopify theme names:
@@ -26,7 +27,7 @@ import type { ResolvedRef, ResolutionContext, UnresolvedRef } from './types';
  * undefined means the reference is not one, or is made outside any theme;
  * null means the theme has no such file, so no other strategy may guess one.
  */
-export function matchShopifyThemeFile(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+export function matchShopifyThemeFileReference(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
   if (ref.language !== 'liquid' || !/^(sections|snippets)\//.test(ref.referenceName)) return undefined;
   const theme = shopifyThemeRoot(ref.filePath, (relativePath) => context.fileExists(relativePath));
   if (theme === undefined) return undefined;
@@ -39,3 +40,11 @@ export function matchShopifyThemeFile(ref: UnresolvedRef, context: ResolutionCon
   // theme at the project root, a path tail for one in a folder.
   return { original: ref, targetNodeId: file.id, confidence: theme === '' ? 0.95 : 0.85, resolvedBy: 'file-path' };
 }
+
+/** matchShopifyThemeFileReference, answered by the native kernel's port where it has one (kernel-route.ts); its first refusal is a reference that is not a Liquid section or snippet. */
+export const matchShopifyThemeFile = routed(
+  'matchShopifyThemeFile',
+  (ref) => ref.language === 'liquid' && /^(sections|snippets)\//.test(ref.referenceName),
+  matchShopifyThemeFileReference,
+  undefined,
+);

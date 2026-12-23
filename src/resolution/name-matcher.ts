@@ -4,14 +4,17 @@
  * Handles symbol name matching for reference resolution.
  */
 
+import { importsBoundTo } from './import-lookup';
 import * as fs from 'fs';
 import * as path from 'path';
+import { MAX_SOURCE_FILE_SIZE_BYTES, readRegularFileSync } from '../file-limits';
 import { Language, Node, IMPLICIT_RECORD_ACCESSOR_DOC } from '../types';
-import { escapeRegExp, escapesRoot } from '../utils';
+import { escapeRegExp, escapesRoot, maxOf, minOf } from '../utils';
 import { UnresolvedRef, ResolvedRef, ResolutionContext, ImportMapping, isSupertypeTarget, CPP_DEFINE_SIGNATURE, isInheritanceRef, isImportableKind } from './types';
 import { blankStringContents, stripCommentsForRegex } from './strip-comments';
 import { isJsSuperCallSite } from './js-super-calls';
-import { JS_ARRAY_METHODS, JS_BROWSER_HOST_GLOBALS, JS_BUILT_INS, JS_BUILTIN_METHODS, TS_PRIMITIVE_TYPES } from './js-builtins';
+import { routedGate } from './kernel-route';
+import { JS_ARRAY_METHODS, JS_BROWSER_HOST_GLOBALS, JS_BUILT_INS, JS_BUILTIN_METHODS, JS_STANDARD_GLOBALS, TS_PRIMITIVE_TYPES } from './js-builtins';
 import { SWIFT_TYPE_PATH_CALL, resolveSwiftTypePathCall } from './swift-type-visibility';
 import { dartImportPrefixes, dartLibrarySees, dartPrefixSees, dartPrivateVisible, inSameDartLibrary } from './dart-libraries';
 import { isDartLocallyBound } from './dart-local-scope';
@@ -27,7 +30,9 @@ import { ambientModuleDeclarations, declaringFileAnswers, inBlock, isDeclaration
 import { leavesWorkspaceRoot } from './workspace-packages';
 import { isMinifiedContent } from '../extraction/generated-detection';
 import { getCargoWorkspaceCrateMap, parsePackageName, parseTargetPaths, parseWorkspaceMembers } from './frameworks/cargo-workspace';
-import { blankRustCode, readRustScopes, rustBindingAt, rustInnerBlockAt, rustBoundsOf, rustFnAt, rustImplAt, splitRustTopLevel, type RustBinding, type RustPatternSite, type RustScopes } from './rust-scopes';
+import { blankRustCode, readRustScopes, rustBindingAt, rustBindsNameAt, rustInnerBlockAt, rustBoundsOf, rustFnAt, rustImplAt, splitRustTopLevel, type RustBinding, type RustClosureCallee, type RustPatternSite, type RustScopes } from './rust-scopes';
+import { lineAt, linesOf } from './synth-utils';
+import { nodesAroundLine, nodesNamed, nodesNamedIn, nodesAroundLineIn } from './nodes-around';
 /**
  * Ceiling on how many same-named definitions a FUZZY name-match strategy will
  * score. A name defined more times than this is "ubiquitous" — a method/symbol
@@ -171,6 +176,17 @@ const LANGUAGE_FAMILY: Record<string, string> = {
   svelte: 'web', vue: 'web', astro: 'web',
   cfml: 'cfml', cfscript: 'cfml',
 };
+/**
+ * One language written in two kinds of file: TypeScript in `.ts` and `.tsx`,
+ * JavaScript in `.js` and `.jsx`. Narrower than a family, whose members only
+ * share a runtime.
+ */
+function sameScriptLanguage(a: string, b: string): boolean {
+  if (a === b) return true;
+  return (a === 'typescript' || a === 'tsx') ? (b === 'typescript' || b === 'tsx')
+    : (a === 'javascript' || a === 'jsx') && (b === 'javascript' || b === 'jsx');
+}
+
 export function sameLanguageFamily(a: string, b: string): boolean {
   if (a === b) return true;
   const fa = LANGUAGE_FAMILY[a];
@@ -291,6 +307,31 @@ export function gateLanguageMatch(
   return result;
 }
 
+/**
+ * A C# method group through a receiver, `worker.Run` in `Task.Run(worker.Run)`
+ * or `Action later = worker.Run;` (#2906): the method of the type the
+ * receiver's declaration gives it (a local, a parameter, a field, a property),
+ * or of the type the receiver names (`Worker.Run`, a static method). Null when
+ * the receiver can't be typed, is typed by a keyword type (its methods are
+ * .NET's), or the type has no method of that name: a property read
+ * (`person.Name`) is captured the same way and links nothing.
+ */
+function matchCsharpMethodGroup(receiver: string, member: string, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+  // Most such values are a property or an enum member (`x.Name`,
+  // `StringComparison.Ordinal`): no project method has the name, so there is
+  // no receiver to type.
+  if (!context.getNodesByName(member).some((n) => n.kind === 'method' && n.language === 'csharp')) return null;
+  let type = /^[A-Za-z_]\w*$/.test(receiver)
+    ? inferLocalReceiverType(receiver, ref, context) ?? inferMemberReceiverType(receiver, ref, context)
+    : null;
+  if (!type && /^[A-Z]\w*$/.test(receiver) &&
+      context.getNodesByName(receiver).some((n) => n.language === 'csharp' && CSHARP_TYPE_KINDS.has(n.kind))) type = receiver;
+  if (!type || /^[a-z]/.test(type)) return null;
+  const found = resolveMethodOnType(type, member, ref, context, 0.9, 'function-ref');
+  const target = found ? context.getNodeById?.(found.targetNodeId) : undefined;
+  return found && target?.kind === 'method' && target.id !== ref.fromNodeId ? found : null;
+}
+
 /** Member values retain their receiver; never break ties by file order (#1820). */
 function matchMemberFunctionRef(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   const dot = ref.referenceName.lastIndexOf('.');
@@ -326,6 +367,10 @@ function matchMemberFunctionRef(ref: UnresolvedRef, context: ResolutionContext):
     const node = imported && context.getNodeById?.(imported.targetNodeId);
     return node ? result(context.getNodesByQualifiedName(node.qualifiedName).filter(n => n.filePath === node.filePath)) : null;
   }
+  // A C# method group through a receiver (`Task.Run(worker.Run)`, #2906) is a
+  // method of the receiver's declared type, or of the type it names
+  // (`Worker.Run`), or nothing: never one found by its name alone.
+  if (ref.language === 'csharp') return matchCsharpMethodGroup(receiver, member, ref, context);
   if (ref.language === 'go') {
     if (receiver.includes('.')) return matchGoFieldChainCall(receiver, member, ref, context);
     const decl: GoReceiverDecl = {};
@@ -386,9 +431,34 @@ function matchMemberFunctionRef(ref: UnresolvedRef, context: ResolutionContext):
   // `device=self.parent.device` is a model field, not the project's one
   // `device` method (a GraphQL filter's). A veto, never a filter — filtering
   // first would promote some other lone match into a new guess.
+  //
+  // A lone function likewise stands only when the receiver is the module that
+  // declares it: `option.prompt`, an attribute a parameter carries, is not the
+  // project's one `prompt()` function, which code reaches as `termui.prompt`
+  // or by its bare name.
   const unique = result(context.getNodesByName(member), 0.8);
   const target = unique ? context.getNodeById?.(unique.targetNodeId) : null;
-  return target && target.kind === 'method' && !sharesReceiverWord(receiverLink(receiver), target) ? null : unique;
+  if (target?.kind === 'method') return sharesReceiverWord(receiverLink(receiver), target) ? unique : null;
+  if (target?.kind === 'function') return namesModuleOf(receiver, target, context) ? unique : null;
+  return unique;
+}
+
+/**
+ * Whether a dotted receiver's last link is the module that declares the
+ * function `fn`, the only thing a module-level function is a member of: in
+ * Python the file (`termui.prompt` for `termui.py`) or, for a package's
+ * `__init__.py`, its folder; in Go the package, by its `package` clause or
+ * else its directory. A function declared inside another is no module's
+ * member.
+ */
+function namesModuleOf(receiver: string, fn: Node, context: ResolutionContext): boolean {
+  if (fn.qualifiedName.includes('::')) return false;
+  const last = receiver.slice(receiver.lastIndexOf('.') + 1);
+  const parts = fn.filePath.split(/[\\/]/).filter(Boolean);
+  const folder = parts[parts.length - 2];
+  if (fn.language === 'go') return last === (goPackageClause(fn.filePath, context) ?? folder);
+  const stem = (parts[parts.length - 1] ?? '').replace(/\.[^.]*$/, '');
+  return last === (stem === '__init__' ? folder : stem);
 }
 
 function pythonRefClass(name: string, ref: UnresolvedRef, context: ResolutionContext): Node | null {
@@ -409,6 +479,53 @@ function pythonRefClass(name: string, ref: UnresolvedRef, context: ResolutionCon
   }
   const classes = context.getNodesByName(name).filter(n => n.kind === 'class' && n.filePath === ref.filePath);
   return classes.length === 1 ? classes[0]! : null;
+}
+
+/**
+ * Whether a Python local the receiver patterns typed holds an instance of the
+ * class they read (#2957). Built through its module, `client =
+ * pkg.AsyncClient()`, the path must name a project class: an outside module's
+ * class says nothing of a project class sharing its last name. Bound by `with
+ * … as client` (or `async with`), the local holds what the class's `__enter__`
+ * (`__aenter__`) returns: the instance, unless the project's own method, the
+ * class's or a base's, returns anything but `self` (`with Pool() as conn`
+ * hands out a connection). An outside class's `with` says nothing either.
+ */
+function pythonPatternTypeHolds(match: string, raw: string, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  const withItem = /(?:^|[\s;:\0])(async\s+)?with\s[\s\S]*\sas\s+\w+$/.exec(match);
+  const throughModule = /^[a-z_]\w*\./.test(raw);
+  if (!withItem && !throughModule) return true;
+  const cls = pythonRefClass(raw, ref, context);
+  if (!cls) return false;
+  if (!withItem) return true;
+  const enter = pythonClassMethod(cls, withItem[1] ? '__aenter__' : '__enter__', ref, context);
+  return !enter || pythonReturnsOnlySelf(enter, context);
+}
+
+/** A Python class's own method of that name, or else the nearest project base's. */
+function pythonClassMethod(cls: Node, name: string, ref: UnresolvedRef, context: ResolutionContext): Node | null {
+  const queue: Node[] = [cls];
+  const seen = new Set<string>();
+  while (queue.length > 0 && seen.size < 16) {
+    const c = queue.shift()!;
+    if (seen.has(c.id)) continue;
+    seen.add(c.id);
+    const own = context.getNodesByQualifiedName(`${c.qualifiedName}::${name}`).find(n => n.kind === 'method' && n.filePath === c.filePath);
+    if (own) return own;
+    queue.push(...pythonBases(c, ref, context));
+  }
+  return null;
+}
+
+/** Whether a Python method returns, and every `return` in it gives `self` (a body on the `def` line too). */
+function pythonReturnsOnlySelf(method: Node, context: ResolutionContext): boolean {
+  const body = pythonMemberLines(method.filePath, context).slice(method.startLine - 1, method.endLine);
+  const values = body.flatMap(l => {
+    // `\s*$`, not `.*$`: a line of a CRLF file ends in `\r`, which `.` doesn't match.
+    const m = /(?:^|[:;])\s*return\b(.*?)\s*$/.exec(pythonBlankStrings(l));
+    return m ? [m[1]!.trim()] : [];
+  });
+  return values.length > 0 && values.every(v => v === 'self');
 }
 
 /**
@@ -554,12 +671,28 @@ function isPythonModuleGlobal(node: Node, context: ResolutionContext): boolean {
       n.startLine <= node.startLine && n.endLine >= node.startLine);
 }
 
-/** How one line binds a name: `global`, a plain `name = value` / `name: T`, an import, or any other binding. */
+/**
+ * What a `for` or `with` target takes its value from, where the statement
+ * gives one plain name one value: the iterable of `for name in <iterable>` (a
+ * loop statement or a comprehension clause), or the context manager of `with
+ * <manager> as name` / `as (a, name)` and the name's place in that tuple.
+ */
+type PythonTargetSource =
+  | { kind: 'loop'; iterable: string }
+  | { kind: 'with'; manager: string; index: number | null };
+
+/**
+ * How one line binds a name: `global`, a plain `name = value` / `name: T`, an
+ * import, or any other binding. A loop or `with` target says what it is bound
+ * from when that can be read (`from`, on the statement's first line), and
+ * `repeated` marks one read again on a continuation line of its statement,
+ * whose first line has already reported it.
+ */
 type PythonBinding =
   | { kind: 'global' }
   | { kind: 'assign'; type: string | null; value: string; line: number }
   | { kind: 'import'; key: string }
-  | { kind: 'other' };
+  | { kind: 'other'; from?: PythonTargetSource; line?: number; repeated?: boolean };
 
 const PYTHON_STATEMENT_STARTS = new WeakMap<ResolutionContext, Map<string, boolean[]>>();
 /** Per line: does it start a statement (bracket depth 0, no `\` continuation)? String contents are skipped. */
@@ -587,8 +720,16 @@ function pythonStatementStarts(filePath: string, context: ResolutionContext): bo
   return starts;
 }
 
-/** Line indexes that belong to `scope` itself (null: the module), not to a def or class nested in it. */
+/**
+ * Line indexes that belong to `scope` itself (null: the module), not to a def
+ * or class nested in it. Read once per scope: every name a def's calls are
+ * typed by asks it again (pythonScopeBindings).
+ */
 function pythonOwnLines(scope: Node | null, filePath: string, context: ResolutionContext): number[] {
+  return pythonNameScan(context, `ownlines\0${filePath}\0${scope?.id ?? ''}`, () => pythonOwnLinesUncached(scope, filePath, context));
+}
+
+function pythonOwnLinesUncached(scope: Node | null, filePath: string, context: ResolutionContext): number[] {
   const count = pythonMemberLines(filePath, context).length;
   const from = scope ? scope.startLine : 1;
   const to = scope ? Math.min(scope.endLine, count) : count;
@@ -632,9 +773,12 @@ function pythonAssignment(line: string): { targets: string[]; value: string; aug
 /**
  * Every way the statement starting at line `index` binds `name`, read across
  * its continuation lines. Only statement lines can assign or import; any line
- * can bind through `as`, a loop, a lambda or the walrus.
+ * can bind through `as`, a loop, a lambda or the walrus. With `sources`, a
+ * loop or `with` target also says what it is bound from: only the reader that
+ * types a local asks (pythonScopeBindings, kept per def and name), since
+ * whether a name is bound at all is asked for every reference.
  */
-function pythonLineBindings(lines: string[], index: number, statements: boolean[], name: string): PythonBinding[] {
+function pythonLineBindings(lines: string[], index: number, statements: boolean[], name: string, sources = false): PythonBinding[] {
   let line = lines[index]!;
   if (statements[index]) for (let j = index + 1; j < lines.length && !statements[j]; j++) line += '\n' + lines[j];
   const out: PythonBinding[] = [];
@@ -679,10 +823,147 @@ function pythonLineBindings(lines: string[], index: number, statements: boolean[
       else if (new RegExp(`^\\s*del\\b`).test(line)) out.push({ kind: 'other' });
     }
   }
-  if (new RegExp(`\\b${escapeRegExp(name)}[ \\t]*:=|\\bas[ \\t]+${escapeRegExp(name)}\\b`).test(line)) out.push({ kind: 'other' });
-  for (const loop of line.matchAll(/\bfor\s+([^:]+?)\s+in\b/g)) if (word.test(loop[1]!)) out.push({ kind: 'other' });
+  const n = escapeRegExp(name);
+  // A target read from its statement's first line says what it is bound from;
+  // on a continuation line it is that same binding, read a second time.
+  const first = statements[index] === true;
+  const target = (from: PythonTargetSource | undefined): PythonBinding =>
+    first ? (from ? { kind: 'other', from, line: index } : { kind: 'other' }) : { kind: 'other', repeated: true };
+  if (new RegExp(`\\b${n}[ \\t]*:=`).test(line)) out.push({ kind: 'other' });
+  // `as name`, and `as (a, name)` / `as [a, name]`, which a `with` gives one value each.
+  if (new RegExp(`\\bas[ \\t]+${n}\\b|\\bas\\s*[(\\[][^)\\]]*(?<![\\w.])${n}\\b`).test(line)) {
+    out.push(target(sources && first ? pythonWithSource(line, name) : undefined));
+  }
+  // (Only a statement's first few loops over the name are read for what they bind it from.)
+  let read = 0;
+  for (const loop of line.matchAll(/\bfor\s+([^:]+?)\s+in\b/g)) {
+    if (!word.test(loop[1]!)) continue;
+    const plain = sources && first && loop[1]!.trim() === name && read++ < 4;
+    out.push(target(plain ? pythonLoopSource(line, loop.index!, loop.index! + loop[0].length) : undefined));
+  }
   for (const lambda of line.matchAll(/\blambda\b([^:]*):/g)) if (word.test(lambda[1]!)) out.push({ kind: 'other' });
   return out;
+}
+
+/**
+ * The iterable of the `for <name> in` clause at `forAt` of a statement, the
+ * text after its `in` (at `afterIn`): a loop statement's runs to the `:` that
+ * ends its header, a comprehension's to its next `if` / `for` clause or to the
+ * bracket that closes it. Undefined when it cannot be cut out whole, and for
+ * a clause that is text in a string.
+ *
+ * Read a physical line at a time from the clause on, strings blanked as it
+ * goes: a statement can be a table of ten thousand rows, and each of them a
+ * clause.
+ */
+function pythonLoopSource(statement: string, forAt: number, afterIn: number): PythonTargetSource | undefined {
+  let base = statement.lastIndexOf('\n', forAt) + 1;
+  let stop = statement.indexOf('\n', forAt);
+  if (stop < 0) stop = statement.length;
+  if (afterIn > stop) return undefined;
+  let code = pythonBlankStrings(statement.slice(base, stop));
+  if (!code.startsWith('for', forAt - base)) return undefined;
+  const isStatement = base === 0 && /^\s*(?:async\s+)?$/.test(code.slice(0, forAt));
+  let depth = 0;
+  let end = -1;
+  for (let i = afterIn, rows = 0; end < 0; i++) {
+    if (i >= stop) {
+      // The clause goes on, on the next line of the statement.
+      if (stop >= statement.length || ++rows > 64) return undefined;
+      base = stop + 1;
+      stop = statement.indexOf('\n', base);
+      if (stop < 0) stop = statement.length;
+      code = pythonBlankStrings(statement.slice(base, stop));
+      i = base - 1;
+      continue;
+    }
+    const c = code[i - base]!;
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') {
+      if (depth === 0) {
+        if (isStatement) return undefined;
+        end = i;
+      } else depth--;
+    } else if (depth === 0) {
+      if (isStatement ? c === ':' : (i === base || /\s/.test(code[i - base - 1]!)) && /^(?:if|for|async)\b/.test(code.slice(i - base, i - base + 6))) end = i;
+    }
+  }
+  const iterable = statement.slice(afterIn, end).trim();
+  return iterable ? { kind: 'loop', iterable } : undefined;
+}
+
+/**
+ * What a `with` statement binds `name` from: the context manager of the item
+ * whose target is the name itself (`with open(p) as name`), or a flat tuple or
+ * list of plain names holding it once (`as (out, name)`), with its place
+ * there. Undefined for any other statement, and for a target of another
+ * shape (a nested or starred one) or a name the statement binds twice.
+ */
+function pythonWithSource(statement: string, name: string): PythonTargetSource | undefined {
+  const head = /^\s*(?:async\s+)?with\b/.exec(statement);
+  if (!head || statement.length > 4000) return undefined;
+  const code = pythonBlankStrings(statement);
+  // The header runs to the `:` at bracket depth 0.
+  let depth = 0;
+  let end = -1;
+  for (let i = head[0].length; i < code.length && end < 0; i++) {
+    const c = code[i]!;
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (c === ':' && depth === 0) end = i;
+  }
+  if (end < 0) return undefined;
+  let from = head[0].length;
+  let to = end;
+  while (from < to && /\s/.test(code[from]!)) from++;
+  while (to > from && /\s/.test(code[to - 1]!)) to--;
+  // `with (a() as x, b() as y):` wraps its items in one pair of parentheses.
+  if (code[from] === '(' && pythonClosingParen(code, from) === to - 1 && /\sas\s/.test(code.slice(from + 1, to - 1)) &&
+      pythonTopLevelAs(code, from, to) < 0) {
+    from++;
+    to--;
+  }
+  let found: Extract<PythonTargetSource, { kind: 'with' }> | undefined;
+  let start = from;
+  depth = 0;
+  for (let i = from; i <= to; i++) {
+    const c = i < to ? code[i]! : ',';
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    if (c !== ',' || depth !== 0) continue;
+    const as = pythonTopLevelAs(code, start, i);
+    if (as >= 0) {
+      const written = code.slice(as + 2, i).trim();
+      let place: number | null | undefined;
+      if (written === name) place = null;
+      else if (/^[(\[][\s\S]*[)\]]$/.test(written)) {
+        const parts = pythonTopLevelParts(written.slice(1, -1)).map((p) => p.trim());
+        if (parts[parts.length - 1] === '') parts.pop();
+        if (parts.every((p) => /^[A-Za-z_]\w*$/.test(p)) && parts.filter((p) => p === name).length === 1) place = parts.indexOf(name);
+      }
+      if (place !== undefined) {
+        if (found) return undefined;
+        found = { kind: 'with', manager: statement.slice(start, as).trim(), index: place };
+      } else if (pythonTargetBinds(written, name)) {
+        return undefined;
+      }
+    }
+    start = i + 1;
+  }
+  return found && found.manager ? found : undefined;
+}
+
+/** Where the last ` as ` at bracket depth 0 of `code[from, to)` starts, or -1. */
+function pythonTopLevelAs(code: string, from: number, to: number): number {
+  let depth = 0;
+  let at = -1;
+  for (let i = from; i < to; i++) {
+    const c = code[i]!;
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (depth === 0 && c === 'a' && code[i + 1] === 's' && /\s/.test(code[i - 1] ?? '') && /[\s(\[]/.test(code[i + 2] ?? '')) at = i;
+  }
+  return at;
 }
 
 /**
@@ -695,9 +976,7 @@ function pythonBindsLocally(name: string, ref: UnresolvedRef, context: Resolutio
   const lines = pythonMemberLines(ref.filePath, context);
   const statements = pythonStatementStarts(ref.filePath, context);
   const param = new RegExp(`[(,]\\s*\\*{0,2}${escapeRegExp(name)}\\s*[:=,)]`);
-  const scopes = context.getNodesInFile(ref.filePath).filter(n =>
-    (n.kind === 'function' || n.kind === 'method') && n.startLine <= ref.line && n.endLine >= ref.line)
-    .sort((a, b) => b.startLine - a.startLine);
+  const scopes = pythonScopesAround(ref, context);
   for (const scope of scopes) {
     const own = pythonOwnLines(scope, ref.filePath, context);
     const bindings = own.flatMap(i => pythonLineBindings(lines, i, statements, name));
@@ -723,9 +1002,7 @@ export function pythonFunctionModuleAlias(name: string, ref: UnresolvedRef, cont
   if (ref.language !== 'python' || !/^\w+$/.test(name)) return null;
   const lines = pythonMemberLines(ref.filePath, context);
   const statements = pythonStatementStarts(ref.filePath, context);
-  const scopes = context.getNodesInFile(ref.filePath).filter(n =>
-    (n.kind === 'function' || n.kind === 'method') && n.startLine <= ref.line && n.endLine >= ref.line)
-    .sort((a, b) => b.startLine - a.startLine);
+  const scopes = pythonScopesAround(ref, context);
   for (const scope of scopes) {
     const bindings = pythonOwnLines(scope, ref.filePath, context).flatMap(i => pythonLineBindings(lines, i, statements, name));
     if (bindings.length === 0) continue;
@@ -773,6 +1050,35 @@ export function pythonReceiverBinding(name: string, ref: UnresolvedRef, context:
     if (binding !== null) return binding;
   }
   return 'module';
+}
+
+/**
+ * The functions and methods around a Python reference, innermost first: the
+ * ones that hold its line, by where they start, the latest first. Read from
+ * the file's index of them when its functions nest one inside another and
+ * no two start on a line, as written code's do; found among all of the
+ * file's symbols otherwise, as it was for every reference before.
+ */
+function pythonScopesAround(ref: UnresolvedRef, context: ResolutionContext): Node[] {
+  const { functions, innermost, parent } = pythonFunctionIndex(ref.filePath, context);
+  const nest = pythonNameScan(context, `functionsnest\0${ref.filePath}`, () => {
+    const open: Node[] = [];
+    for (const f of functions) {
+      while (open.length && open[open.length - 1]!.endLine < f.startLine) open.pop();
+      const around = open[open.length - 1];
+      if (around && (f.startLine <= around.startLine || f.endLine > around.endLine)) return false;
+      open.push(f);
+    }
+    return true;
+  });
+  if (!nest) {
+    return context.getNodesInFile(ref.filePath).filter(n =>
+      (n.kind === 'function' || n.kind === 'method') && n.startLine <= ref.line && n.endLine >= ref.line)
+      .sort((a, b) => b.startLine - a.startLine);
+  }
+  const scopes: Node[] = [];
+  for (let i = ref.line >= 0 ? innermost[ref.line] ?? -1 : -1; i >= 0; i = parent[i]!) scopes.push(functions[i]!);
+  return scopes;
 }
 
 /**
@@ -997,21 +1303,65 @@ function pythonCaseCaptures(statement: string, name: string): boolean {
  * bind only there, so the rest of the function still reads the module.
  */
 function pythonStatementBindsAt(name: string, ref: UnresolvedRef, context: ResolutionContext): boolean {
-  const lines = pythonMemberLines(ref.filePath, context);
-  const starts = pythonStatementStarts(ref.filePath, context);
   const at = ref.line - 1;
-  if (at < 0 || at >= lines.length) return false;
-  let first = at;
-  while (first > 0 && !starts[first]) first--;
-  let end = at;
-  while (end + 1 < lines.length && !starts[end + 1]) end++;
-  let text = '';
-  let offset = 0;
-  for (let i = first; i <= end; i++) {
-    if (i === at) offset = text.length + Math.max(0, ref.column ?? 0);
-    text += pythonBlankStrings(lines[i]!) + '\n';
+  const spans = pythonStatementSpans(ref.filePath, context);
+  if (at < 0 || at >= spans.first.length) return false;
+  const first = spans.first[at]!;
+  const binders = pythonNameScan(context, `statement\0${ref.filePath}\0${first}`, () =>
+    pythonStatementBinders(pythonMemberLines(ref.filePath, context), first, spans.last[at]!));
+  if (!binders) return false;
+  const offset = binders.lineStarts[at - first]! + Math.max(0, ref.column ?? 0);
+  // Those that open before the reference, nearest first, for as long as one
+  // of them or of those before it still reaches past the reference.
+  const holds = <T extends { from: number; to: number; reach: number }>(all: T[], binds: (one: T) => boolean): boolean => {
+    let low = 0;
+    let high = all.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (all[mid]!.from < offset) low = mid + 1;
+      else high = mid;
+    }
+    for (let i = low - 1; i >= 0 && all[i]!.reach > offset; i--) {
+      if (all[i]!.to > offset && binds(all[i]!)) return true;
+    }
+    return false;
+  };
+  return holds(binders.lambdas, (lambda) => lambda.params.includes(name)) ||
+    holds(binders.loops, (loop) => pythonTargetBinds(loop.targets, name));
+}
+
+/**
+ * What one Python statement's lambdas and comprehensions bind, read once for
+ * the statement: a lambda's parameters hold from its `:` to where its body
+ * ends, a comprehension's `for` targets inside the brackets around it. Each
+ * is `from`…`to` in the statement's text (strings blanked), both ends out;
+ * `reach` is the furthest `to` of it and those before it. Null when the
+ * statement has neither.
+ *
+ * A reference asked about read its whole statement again, and one list of
+ * rows is one statement: a table of ten thousand rows, each calling a helper,
+ * took thirty-seven seconds at a third of a megabyte.
+ */
+interface PythonStatementBinders {
+  /** Where each of the statement's lines starts in its text. */
+  lineStarts: number[];
+  lambdas: Array<{ params: string[]; from: number; to: number; reach: number }>;
+  loops: Array<{ targets: string; from: number; to: number; reach: number }>;
+}
+
+function pythonStatementBinders(lines: string[], first: number, last: number): PythonStatementBinders | null {
+  const lineStarts: number[] = [];
+  const parts: string[] = [];
+  let length = 0;
+  for (let i = first; i <= last; i++) {
+    lineStarts.push(length);
+    const part = pythonBlankStrings(lines[i]!) + '\n';
+    parts.push(part);
+    length += part.length;
   }
-  if (!/\b(?:lambda|for)\b/.test(text)) return false;
+  const text = parts.join('');
+  if (!/\b(?:lambda|for)\b/.test(text)) return null;
+  const lambdas: PythonStatementBinders['lambdas'] = [];
   // A lambda's body runs from its `:` to the first comma or closing bracket of
   // its own level.
   for (const m of text.matchAll(/\blambda\b/g)) {
@@ -1024,7 +1374,7 @@ function pythonStatementBindsAt(name: string, ref: UnresolvedRef, context: Resol
       else if (c === ')' || c === ']' || c === '}') { if (depth === 0) break; depth--; }
       else if (c === ':' && depth === 0) colon = i;
     }
-    if (colon < 0 || offset <= colon || !pythonParamNames(text.slice(from, colon)).includes(name)) continue;
+    if (colon < 0) continue;
     let stop = text.length;
     depth = 0;
     for (let i = colon + 1; i < text.length; i++) {
@@ -1033,24 +1383,49 @@ function pythonStatementBindsAt(name: string, ref: UnresolvedRef, context: Resol
       else if (c === ')' || c === ']' || c === '}') { if (depth === 0) { stop = i; break; } depth--; }
       else if (c === ',' && depth === 0) { stop = i; break; }
     }
-    if (offset < stop) return true;
+    lambdas.push({ params: pythonParamNames(text.slice(from, colon)), from: colon, to: stop, reach: stop });
   }
-  // A comprehension's `for` sits inside the brackets it binds in.
+  // A comprehension's `for` sits inside the brackets it binds in: the nearest
+  // still open where it stands.
+  const fors = [...text.matchAll(/\bfor\b/g)].map((m) => m.index!);
+  const around: number[] = [];
+  const closes = new Map<number, number>();
   const opens: number[] = [];
-  const pairs: Array<[number, number]> = [];
-  for (let i = 0; i < text.length; i++) {
+  for (let i = 0, next = 0; i < text.length && (next < fors.length || opens.length); i++) {
+    if (i === fors[next]) {
+      around.push(opens.length ? opens[opens.length - 1]! : -1);
+      next++;
+      continue;
+    }
     const c = text[i]!;
     if (c === '(' || c === '[' || c === '{') opens.push(i);
-    else if ((c === ')' || c === ']' || c === '}') && opens.length) pairs.push([opens.pop()!, i]);
+    else if ((c === ')' || c === ']' || c === '}') && opens.length) closes.set(opens.pop()!, i);
   }
-  for (const o of opens) pairs.push([o, text.length]);
-  for (const m of text.matchAll(/\bfor\b/g)) {
-    const around = pairs.filter(([o, c]) => o < m.index! && c > m.index!).sort((a, b) => b[0] - a[0])[0];
-    if (!around || offset <= around[0] || offset >= around[1]) continue;
-    const targets = /^\s*([\s\S]+?)\s+in\b/.exec(text.slice(m.index! + 3, around[1]));
-    if (targets && pythonTargetBinds(targets[1]!, name)) return true;
+  const loops: PythonStatementBinders['loops'] = [];
+  fors.forEach((at, i) => {
+    const open = around[i]!;
+    if (open < 0) return;
+    const close = closes.get(open) ?? text.length;
+    const targets = /^\s*([\s\S]+?)\s+in\b/.exec(text.slice(at + 3, close));
+    if (targets) loops.push({ targets: targets[1]!, from: open, to: close, reach: close });
+  });
+  for (const all of [lambdas, loops]) {
+    all.sort((a, b) => a.from - b.from);
+    for (let i = 1; i < all.length; i++) all[i]!.reach = Math.max(all[i]!.reach, all[i - 1]!.reach);
   }
-  return false;
+  return { lineStarts, lambdas, loops };
+}
+
+/** For each line of a Python file, the first and the last line of the statement it belongs to. Read once per file. */
+function pythonStatementSpans(filePath: string, context: ResolutionContext): { first: Int32Array; last: Int32Array } {
+  return pythonNameScan(context, `statementspans\0${filePath}`, () => {
+    const starts = pythonStatementStarts(filePath, context);
+    const first = new Int32Array(starts.length);
+    const last = new Int32Array(starts.length);
+    for (let i = 1; i < starts.length; i++) first[i] = starts[i] ? i : first[i - 1]!;
+    for (let i = starts.length - 1; i >= 0; i--) last[i] = i + 1 < starts.length && !starts[i + 1] ? last[i + 1]! : i;
+    return { first, last };
+  });
 }
 
 /**
@@ -1060,6 +1435,39 @@ function pythonStatementBindsAt(name: string, ref: UnresolvedRef, context: Resol
  */
 export function pythonModuleImportKeys(name: string, filePath: string, context: ResolutionContext): Set<string> {
   return new Set(pythonGlobalBindings(name, filePath, context).flatMap((b) => (b.kind === 'import' ? [b.key] : [])));
+}
+
+/**
+ * The imports binding `name` inside a function or method of `filePath`, keyed
+ * as pythonLineBindings keys them: `def reverts(raw): from pkg.core import
+ * reverts` → `pkg.core:reverts`. Such an import binds the name in that
+ * function only (#3229).
+ */
+export function pythonFunctionImportKeys(name: string, filePath: string, context: ResolutionContext): Set<string> {
+  return pythonNameScan(context, `fnimports\0${filePath}\0${name}`, () => {
+    const lines = pythonMemberLines(filePath, context);
+    const statements = pythonStatementStarts(filePath, context);
+    const keys = new Set<string>();
+    for (const i of pythonFunctionImportLines(filePath, context)) {
+      for (const b of pythonLineBindings(lines, i, statements, name)) if (b.kind === 'import') keys.add(b.key);
+    }
+    return keys;
+  });
+}
+
+/** The statement lines of a Python file that import something inside a function or method, read once per file. */
+function pythonFunctionImportLines(filePath: string, context: ResolutionContext): number[] {
+  return pythonNameScan(context, `fnimportlines\0${filePath}`, () => {
+    const lines = pythonMemberLines(filePath, context);
+    const statements = pythonStatementStarts(filePath, context);
+    const inDef = new Uint8Array(lines.length + 1);
+    for (const def of context.getNodesInFile(filePath)) {
+      if (def.kind === 'function' || def.kind === 'method') inDef.fill(1, def.startLine, Math.min(def.endLine, lines.length));
+    }
+    const out: number[] = [];
+    for (let i = 0; i < lines.length; i++) if (inDef[i] && statements[i] && /\bimport\b/.test(lines[i]!)) out.push(i);
+    return out;
+  });
 }
 
 /** Distinct sources a file imports `name` from, at any scope (`from a import x` → `a:x`). */
@@ -1387,16 +1795,16 @@ function pythonGlobalReceiverTarget(
   receiver: string, member: string, ref: UnresolvedRef, context: ResolutionContext, call = false,
 ): Node | null | undefined {
   const global = pythonNameScan(context, `global\0${ref.filePath}\0${receiver}`, () =>
-    context.getNodesInFile(ref.filePath).find(n => n.name === receiver && isPythonModuleGlobal(n, context)) ?? null);
+    nodesNamed(context, ref.filePath, receiver).find(n => n.name === receiver && isPythonModuleGlobal(n, context)) ?? null);
   if (!global || pythonBindsLocally(receiver, ref, context, true)) return undefined;
   // A `def _svc` / `class _svc` nested in an enclosing function binds the name there.
   const nodes = context.getNodesInFile(ref.filePath);
-  const scopes = nodes.filter(n => (n.kind === 'function' || n.kind === 'method') && n.startLine <= ref.line && n.endLine >= ref.line);
+  const scopes = nodesAroundLine(context, ref.filePath, ref.line).filter(n => (n.kind === 'function' || n.kind === 'method') && n.startLine <= ref.line && n.endLine >= ref.line);
   const innermost = (n: Node) => nodes
     .filter(c => c.id !== n.id && (c.kind === 'function' || c.kind === 'method' || c.kind === 'class') &&
       c.startLine < n.startLine && c.endLine >= n.startLine)
     .sort((a, b) => b.startLine - a.startLine)[0];
-  if (nodes.some(n => n.name === receiver && (n.kind === 'class' || n.kind === 'function') &&
+  if (nodesNamed(context, ref.filePath, receiver).some(n => n.name === receiver && (n.kind === 'class' || n.kind === 'function') &&
       scopes.some(f => f.id === innermost(n)?.id))) return undefined;
   if (!pythonOwnGlobalWrites(global, context) || pythonExternalWrites(global, context).writers.has(ref.filePath)) {
     return null;
@@ -1525,7 +1933,7 @@ export function matchFunctionRef(
   // resolveOne (resolveThisMemberFnRef) — never by name matching here.
   if (ref.referenceName.startsWith('this.')) return null;
 
-  if ((ref.language === 'python' || ref.language === 'go') && ref.referenceName.includes('.')) {
+  if ((ref.language === 'python' || ref.language === 'go' || ref.language === 'csharp') && ref.referenceName.includes('.')) {
     return matchMemberFunctionRef(ref, context);
   }
 
@@ -1612,6 +2020,18 @@ export function matchFunctionRef(
   // test's parameter of its name receives.
   if (ref.language === 'python' && !candidates.some((n) => isFixtureInReach(n, ref.filePath, context)) &&
       isPythonLocallyBound(ref.referenceName, ref, context)) return null;
+  // That scan leaves a name the file imports to the import. Where the code
+  // around the reference binds such a name itself, the import was refused
+  // (isImportShadowedByPythonBinding), and no module-level namesake is meant
+  // either. A def nested where the reference can see it is that binding (#3430).
+  // A class keeps its link: a local named like a class the file imports is
+  // that class as a rule (`BaseModel = import_cached_base_model()`).
+  if (ref.language === 'python' && pythonFromImports(ref.filePath, context).has(ref.referenceName) &&
+      !candidates.some((n) => isFixtureInReach(n, ref.filePath, context)) &&
+      pythonReceiverBinding(ref.referenceName, ref, context) === 'local') {
+    candidates = candidates.filter((n) => n.kind !== 'function' || n.qualifiedName.includes('::'));
+    if (candidates.length === 0) return null;
+  }
   // Likewise a JS/TS parameter or local: lodash's `baseHas(object, key)` passes its own `object`.
   const jsLocal = jsFunctionLocalScope(ref.referenceName, ref, context);
   if (jsLocal) {
@@ -1832,7 +2252,7 @@ function localDeclarationScope(candidate: Node, context: ResolutionContext): { s
   if (hit !== undefined) return hit;
   let scope: { start: number; end: number } | null = null;
   if (!((candidate.language === 'lua' || candidate.language === 'luau') && !isLuaLocal(candidate, context))) {
-    for (const n of context.getNodesInFile(candidate.filePath)) {
+    for (const n of nodesAroundLine(context, candidate.filePath, candidate.startLine)) {
       if ((n.kind !== 'function' && n.kind !== 'method') || n.id === candidate.id) continue;
       if (n.startLine > candidate.startLine || n.endLine < candidate.startLine || n.startLine === n.endLine) continue;
       if (n.startLine === candidate.startLine && (n.startColumn ?? 0) >= (candidate.startColumn ?? 0)) continue;
@@ -2070,6 +2490,77 @@ function isTsTypeInScope(n: Node, ref: UnresolvedRef, context: ResolutionContext
   const declaration = isDeclarationFile(n.filePath) || (isFlowLibrary(n.filePath, scope) && !/\.[cm]?tsx?$/i.test(ref.filePath));
   if ((scope.script && !declaration) || (isTestFile(n.filePath) && !isTestFile(ref.filePath))) return false;
   return scope.globalWords.has(`${n.startLine}:${n.startColumn}`);
+}
+
+/**
+ * The packages that make a project's own exports callable by a bare name with
+ * no import written: Nuxt's auto-imports of `composables/` and `utils/`, and
+ * unplugin-auto-import's.
+ */
+const JS_AUTO_IMPORT_PACKAGES = ['nuxt', 'nuxt3', '@nuxt/kit', 'unplugin-auto-import'];
+
+/**
+ * Whether `ref` calls or constructs a standard global (JS_STANDARD_GLOBALS)
+ * that its ES module neither declares nor imports (#3238): `parseInt(s)`,
+ * `new Response(body)` are the runtime's, never another module's export,
+ * which is reached only through an import that the import resolver has
+ * followed already. Any other name keeps the name match as a fallback. Not
+ * in a script, a file with no import or export, whose top level other scripts
+ * share; nor in a project whose build auto-imports its own exports.
+ */
+function isJsBareGlobalName(ref: UnresolvedRef, context: ResolutionContext): boolean {
+  if ((ref.referenceKind !== 'calls' && ref.referenceKind !== 'instantiates') || !JS_FAMILY.has(ref.language) ||
+      !JS_STANDARD_GLOBALS.has(ref.referenceName) || !TS_JS_FILE.test(ref.filePath) ||
+      context.getImportMappings?.(ref.filePath, ref.language)?.some((m) => m.localName === ref.referenceName)) return false;
+  const scope = tsGlobalScope(ref.filePath, context);
+  return !!scope && !scope.script && !scope.importAliases.has(ref.referenceName) &&
+    !JS_AUTO_IMPORT_PACKAGES.some((p) => context.isDeclaredPackage?.(p, ref.filePath) === true) &&
+    isJsWrittenBare(ref, context) && !isJsBoundAtRef(ref, context);
+}
+
+/**
+ * Whether a binding of the name holds where `ref` is written: a declaration,
+ * a parameter, a destructured one (`.then(({ encode }) => encode(x))` after a
+ * dynamic import), as jsBindingAt reads them. Such a name is no global, and
+ * this leaves its call as it was.
+ */
+function isJsBoundAtRef(ref: UnresolvedRef, context: ResolutionContext): boolean {
+  const file = jsScopeFile(ref.filePath, context);
+  if (!file) return isLocallyBoundJsName(ref.referenceName, ref.filePath, context);
+  const at = (file.lineStarts[ref.line - 1] ?? file.code.length) + ref.column;
+  return jsBindingAt(ref.referenceName, file, at) !== null;
+}
+
+/**
+ * Whether a call or `new` recorded by a bare name was written so: `parseInt(…)`,
+ * `new Response(…)`. A member recorded by its last name, `this.set(…)` or
+ * `new ctx.Request(…)`, is some object's, which isJsBareGlobalName doesn't
+ * read; nor is a name its column doesn't find.
+ */
+function isJsWrittenBare(ref: UnresolvedRef, context: ResolutionContext): boolean {
+  const line = context.getFileLines?.(ref.filePath)?.[ref.line - 1] ?? context.readFile(ref.filePath)?.split(/\r?\n/)[ref.line - 1] ?? '';
+  if (ref.referenceKind === 'instantiates') {
+    const made = /^new\s+([\w$.]+)/.exec(line.slice(ref.column));
+    if (made) return made[1] === ref.referenceName;
+  }
+  return line.startsWith(ref.referenceName, ref.column) && !isWrittenQualified(ref, context);
+}
+
+/**
+ * Whether a value a bare global name (isJsBareGlobalName) may be `n`: one of
+ * the file's own, or a global declaration — at a script's top level, directly
+ * inside `declare global`, or one the code hangs on the global object
+ * (`window.helper = …`). A test's or fixture's globals are its tests' only.
+ */
+function isJsValueInScope(n: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  if (n.filePath === ref.filePath || !TS_JS_FILE.test(n.filePath)) return true;
+  const scope = tsGlobalScope(n.filePath, context);
+  if (!scope) return true;
+  if (isTestFile(n.filePath) && !isTestFile(ref.filePath)) return false;
+  if (scope.globalWords.has(`${n.startLine}:${n.startColumn}`)) return true;
+  // `window.helper = function helper() {…}`: a global wherever it is written.
+  const line = context.getFileLines?.(n.filePath)?.[n.startLine - 1] ?? context.readFile(n.filePath)?.split(/\r?\n/)[n.startLine - 1] ?? '';
+  return new RegExp(`(?:^|[^\\w$.])(?:window|globalThis|global|self)\\s*\\.\\s*${escapeRegExp(n.name)}\\s*=(?!=)`).test(line);
 }
 
 /**
@@ -2456,7 +2947,7 @@ export function isJavaOutsideImport(name: string, ref: UnresolvedRef, context: R
   // `TypeAdapters`' field `URI`, as a type always is beside a value.
   const call = ref.referenceKind === 'calls' && name === ref.referenceName;
   const kinds = call ? JVM_CALLABLE_KINDS : JVM_TYPE_KINDS;
-  if ((context.getNodesInFileNamed?.(ref.filePath, name) ?? context.getNodesInFile(ref.filePath).filter((n) => n.name === name))
+  if ((context.getNodesInFileNamed?.(ref.filePath, name) ?? nodesNamed(context, ref.filePath, name).filter((n) => n.name === name))
     .some((n) => kinds.has(n.kind))) return false;
   let packages = JVM_PACKAGES.get(context);
   if (!packages) {
@@ -2480,6 +2971,9 @@ export function isJavaOutsideImport(name: string, ref: UnresolvedRef, context: R
  * `Modifier::pad` — that the call site can see (its file, its package, an
  * import of it by name or `.*`) and whose own file imports the same type.
  * Compose's own `Modifier.fillMaxSize()` matches none and stays unlinked.
+ * Either file may name the type through an import alias (#3084): `fun
+ * DeclAlias.pad()`, indexed as `DeclAlias::pad`, extends the type its file
+ * imports as `DeclAlias`, whatever the calling file calls it.
  */
 function kotlinExtensionOnImportedType(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   const call = /^(\w+)\.(\w+)$/.exec(ref.referenceName);
@@ -2487,8 +2981,13 @@ function kotlinExtensionOnImportedType(ref: UnresolvedRef, context: ResolutionCo
   const binding = context.getImportMappings(ref.filePath, ref.language).find((m) => m.localName === call[1]);
   if (!binding) return null;
   const pkg = binding.source.slice(0, binding.source.lastIndexOf('.'));
-  const extensions = context.getNodesByQualifiedName(`${binding.exportedName}::${call[2]}`).filter((n) => {
-    if (n.kind !== 'method' || n.language !== 'kotlin' || !isKotlinTopLevelVisible(n, ref, context)) return false;
+  const extensions = context.getNodesByName(call[2]!).filter((n) => {
+    if (n.kind !== 'method' || n.language !== 'kotlin') return false;
+    const receiver = n.qualifiedName.slice(0, Math.max(0, n.qualifiedName.lastIndexOf('::')));
+    const alias = context.getImportMappings(n.filePath, 'kotlin').find((m) => m.localName === receiver && m.localName !== m.exportedName);
+    if (alias ? alias.source !== binding.source : receiver !== binding.exportedName) return false;
+    if (!isKotlinTopLevelVisible(n, ref, context)) return false;
+    if (alias) return true;
     const scope = kotlinFileScope(n.filePath, context);
     return scope.imports.has(binding.source) || scope.stars.has(pkg);
   });
@@ -2524,7 +3023,7 @@ const LUA_NAME_ALIAS = /^([A-Za-z_]\w*)((?:\s*\.\s*[A-Za-z_]\w*)*)\s*$/;
 function luaAliasTarget(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
   const decl = luaLocalDecl(ref.referenceName, ref.filePath, ref.line, context);
   if (!decl) return undefined;
-  const target = luaAliasOf(decl, context, 0);
+  const target = luaAliasOf(decl, context);
   if (target === undefined) return undefined;
   if (target === null) return null;
   return { original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: 'import' };
@@ -2532,11 +3031,10 @@ function luaAliasTarget(ref: UnresolvedRef, context: ResolutionContext): Resolve
 
 /** The `local name = …` in scope at `line` of `file`: the nearest one above it that no other function holds. */
 function luaLocalDecl(name: string, file: string, line: number, context: ResolutionContext): Node | null {
-  const nodes = context.getNodesInFile(file);
-  const fns = nodes.filter((n) => n.kind === 'function' || n.kind === 'method');
+  const { fns, variables, around, fileNode } = luaFileLocals(file, context);
   let best: Node | null = null;
-  for (const n of nodes) {
-    if (n.name !== name || n.kind !== 'variable' || n.startLine > line || !n.signature) continue;
+  for (const n of variables.get(name) ?? []) {
+    if (n.startLine > line) continue;
     if (fns.some((f) => f.startLine <= n.startLine && n.startLine <= f.endLine && !(f.startLine <= line && line <= f.endLine))) continue;
     if (!isLuaLocal(n, context)) continue;
     if (!best || n.startLine > best.startLine) best = n;
@@ -2544,20 +3042,93 @@ function luaLocalDecl(name: string, file: string, line: number, context: Resolut
   // A function's own locals are not nodes: kong's `local clear_header =
   // kong.response.clear_header` inside an access handler. Read the nearest
   // one above the call within the innermost function around it.
-  const fn = fns.filter((f) => f.startLine <= line && line <= f.endLine && f.startLine < line)
-    .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine))[0];
-  if (fn && (!best || best.startLine < fn.startLine)) {
-    const lines = context.getFileLines?.(file) ?? context.readFile(file)?.split(/\r?\n/) ?? [];
-    const decl = new RegExp(`^\\s*local\\s+${escapeRegExp(name)}\\s*=\\s*(.+?)\\s*$`);
-    for (let at = line - 1; at > fn.startLine; at--) {
-      const m = decl.exec(lines[at - 1] ?? '');
-      if (!m) continue;
-      const fileNode = nodes.find((n) => n.kind === 'file');
-      if (!fileNode) break;
-      return { ...fileNode, name, kind: 'variable', signature: `= ${m[1]}`, startLine: at, endLine: at };
-    }
+  const fn = line >= 0 ? around[line] : undefined;
+  if (fn && fileNode && (!best || best.startLine < fn.startLine)) {
+    const decl = luaLocalLineAbove(name, file, line, fn.startLine, context);
+    if (decl) return { ...fileNode, name, kind: 'variable', signature: `= ${decl.value}`, startLine: decl.line, endLine: decl.line };
   }
   return best;
+}
+
+/**
+ * What luaLocalDecl asks of a file, read once for it: its functions, its
+ * variables that have a value by name, the narrowest function around each
+ * line (its own first line apart), and its file node. Read for every call,
+ * a file of some thousand functions that call each other went through all
+ * of its symbols once for each call.
+ */
+function luaFileLocals(file: string, context: ResolutionContext): { fns: Node[]; variables: Map<string, Node[]>; around: Array<Node | undefined>; fileNode: Node | undefined } {
+  return fileScan(context, `lua-locals\0${file}`, () => {
+    const nodes = context.getNodesInFile(file);
+    const fns = nodes.filter((n) => n.kind === 'function' || n.kind === 'method');
+    const variables = new Map<string, Node[]>();
+    for (const n of nodes) {
+      if (n.kind !== 'variable' || !n.signature) continue;
+      const same = variables.get(n.name);
+      if (same) same.push(n);
+      else variables.set(n.name, [n]);
+    }
+    return { fns, variables, around: narrowestAround(fns, false), fileNode: nodes.find((n) => n.kind === 'file') };
+  });
+}
+
+/**
+ * The nearest `local name = value` line above `line` and below `floor`. A
+ * plain name is looked up among the file's `local` lines, read once; any
+ * other is looked for line by line.
+ */
+function luaLocalLineAbove(name: string, file: string, line: number, floor: number, context: ResolutionContext): { line: number; value: string } | null {
+  const lines = context.getFileLines?.(file) ?? context.readFile(file)?.split(/\r?\n/) ?? [];
+  if (!/^[A-Za-z_]\w*$/.test(name)) {
+    const decl = new RegExp(`^\\s*local\\s+${escapeRegExp(name)}\\s*=\\s*(.+?)\\s*$`);
+    for (let at = line - 1; at > floor; at--) {
+      const m = decl.exec(lines[at - 1] ?? '');
+      if (m) return { line: at, value: m[1]! };
+    }
+    return null;
+  }
+  const locals = fileScan(context, `lua-local-lines\0${file}`, () => {
+    const byName = new Map<string, { at: number[]; values: string[] }>();
+    const decl = /^\s*local\s+([A-Za-z_]\w*)\s*=\s*(.+?)\s*$/;
+    for (let i = 0; i < lines.length; i++) {
+      if (!lines[i]!.includes('local')) continue;
+      const m = decl.exec(lines[i]!);
+      if (!m) continue;
+      let own = byName.get(m[1]!);
+      if (!own) byName.set(m[1]!, (own = { at: [], values: [] }));
+      own.at.push(i + 1);
+      own.values.push(m[2]!);
+    }
+    return byName;
+  }).get(name);
+  if (!locals) return null;
+  // The last at or above the line before the reference's.
+  let low = 0;
+  let high = locals.at.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (locals.at[mid]! <= line - 1) low = mid + 1;
+    else high = mid;
+  }
+  return low > 0 && locals.at[low - 1]! > floor ? { line: locals.at[low - 1]!, value: locals.values[low - 1]! } : null;
+}
+
+/**
+ * For each line, the narrowest of `nodes` that holds it, and of those equally
+ * narrow the first: what `nodes.filter(holds the line).sort(by length)[0]`
+ * picks, read for every line at once. `ownLine` false leaves a node off its
+ * own first line.
+ */
+function narrowestAround(nodes: readonly Node[], ownLine = true): Array<Node | undefined> {
+  const around: Array<Node | undefined> = new Array(nodes.reduce((most, n) => Math.max(most, n.endLine), 0) + 2);
+  const length = (n: Node): number => n.endLine - n.startLine;
+  // The widest first, and of equals the last first: the one a sort picks is written last.
+  const order = nodes.map((_, i) => i).sort((a, b) => length(nodes[b]!) - length(nodes[a]!) || b - a);
+  for (const i of order) {
+    const n = nodes[i]!;
+    around.fill(n, Math.max(0, n.startLine + (ownLine ? 0 : 1)), n.endLine + 1);
+  }
+  return around;
 }
 
 /** Where a Lua alias is written: its file, line and name, and a node there to resolve `require`s from. */
@@ -2568,26 +3139,52 @@ interface LuaSite { file: string; line: number; name: string; node: Node }
  * global), null for the standard library or an outside module, `undefined`
  * for an initializer that is not an alias.
  */
-function luaAliasOf(decl: Node, context: ResolutionContext, depth: number): Node | null | undefined {
+function luaAliasOf(decl: Node, context: ResolutionContext): Node | null | undefined {
+  return luaFollow(luaAliasOfStep(decl, context), context);
+}
+
+function luaAliasOfStep(decl: Node, context: ResolutionContext): LuaStep {
   const rhs = decl.signature!.replace(/^\s*=\s*/, '').trim();
-  return luaAliasExpr(rhs, { file: decl.filePath, line: decl.startLine, name: decl.name, node: decl }, context, depth);
+  return luaAliasStep(rhs, { file: decl.filePath, line: decl.startLine, name: decl.name, node: decl }, context);
 }
 
 const luaMembers = (chain: string): string[] => chain.split('.').map((s) => s.trim()).filter(Boolean);
 
-function luaAliasExpr(rhs: string, site: LuaSite, context: ResolutionContext, depth: number): Node | null | undefined {
+/**
+ * One step of a Lua alias: what it names, or the module member it leads to,
+ * which the walk in luaModuleMember takes next. Steps rather than calls keep a
+ * chain of re-exports from taking a stack frame per module.
+ */
+type LuaStep = { done: Node | null | undefined } | { member: { name: string; path: string[]; decl: Node } };
+
+function luaFollow(step: LuaStep, context: ResolutionContext): Node | null | undefined {
+  return 'member' in step ? luaModuleMember(step.member.name, step.member.path, step.member.decl, context) : step.done;
+}
+
+/** `require(name)` from `decl`'s file, then `path`: a member to walk to, or, with no path, the module itself. */
+function luaMemberStep(name: string, path: string[], decl: Node, context: ResolutionContext): LuaStep {
+  // `require "kong.conf_loader"` called directly: the module's returned value.
+  if (path.length === 0) return { done: luaModuleFile(name, decl, context) ? undefined : null };
+  return { member: { name, path, decl } };
+}
+
+function luaAliasStep(rhs: string, site: LuaSite, context: ResolutionContext): LuaStep {
   const req = LUA_REQUIRE_ALIAS.exec(rhs);
-  if (req) return luaModuleMember(req[2]!, luaMembers(req[3]!), site.node, context, depth);
+  if (req) return luaMemberStep(req[2]!, luaMembers(req[3]!), site.node, context);
   const named = LUA_NAME_ALIAS.exec(rhs);
-  if (!named) return undefined;
+  if (!named) return { done: undefined };
   const root = named[1]!;
   const path = luaMembers(named[2]!);
   const rootDecl = root === site.name ? null : luaLocalDecl(root, site.file, site.line - 1, context);
   if (rootDecl) {
     const module = LUA_REQUIRE_ALIAS.exec(rootDecl.signature!.replace(/^\s*=\s*/, '').trim());
-    if (module && path.length > 0) return luaModuleMember(module[2]!, [...luaMembers(module[3]!), ...path], rootDecl, context, depth);
-    return undefined;
+    return module && path.length > 0 ? luaMemberStep(module[2]!, [...luaMembers(module[3]!), ...path], rootDecl, context) : { done: undefined };
   }
+  return { done: luaGlobalAlias(root, path, site, context) };
+}
+
+/** An alias of a name no local in reach holds: a host table's method, a library function the project patches, or nothing of the project's. */
+function luaGlobalAlias(root: string, path: string[], site: LuaSite, context: ResolutionContext): Node | null | undefined {
   if (path.length === 0) return LUA_GLOBAL_FUNCTIONS.has(root) ? null : undefined;
   if (!LUA_LIBRARY_TABLES.has(root)) {
     // A member of a global table the host provides — kong's `local clear_header =
@@ -2611,33 +3208,64 @@ function luaAliasExpr(rhs: string, site: LuaSite, context: ResolutionContext, de
 /** Per-context memo: `file\0a.b` → what that module member is. */
 const LUA_MEMBERS = new WeakMap<ResolutionContext, Map<string, Node | null | undefined>>();
 
-/** `member` of the module `require(name)` returns, from `decl`'s file: its function of that name. */
-function luaModuleMember(name: string, path: string[], decl: Node, context: ResolutionContext, depth: number): Node | null | undefined {
-  const file = luaModuleFile(name, decl, context);
-  if (!file) return null;
-  // `require "kong.conf_loader"` called directly: the module's returned value.
-  if (path.length === 0) return undefined;
+/**
+ * `member` of the module `require(name)` returns, from `decl`'s file: its
+ * function of that name. A member a module re-exports from another is followed
+ * to its end, in a loop: each module leads to one place, so a chain has one
+ * answer wherever it's entered, which every module the walk passes gets, and a
+ * chain that comes back to itself has none.
+ */
+function luaModuleMember(name: string, path: string[], decl: Node, context: ResolutionContext): Node | null | undefined {
   let memo = LUA_MEMBERS.get(context);
   if (!memo) LUA_MEMBERS.set(context, (memo = new Map()));
-  const key = `${file}\0${path.join('.')}`;
-  if (memo.has(key)) return memo.get(key);
-  memo.set(key, null); // a cycle of re-exports names nothing
-  const found = luaMemberIn(file, path, context, depth);
-  memo.set(key, found);
+  const walked = new Set<string>();
+  let found: Node | null | undefined = null;
+  let at: { name: string; path: string[]; decl: Node } | null = { name, path, decl };
+  while (at) {
+    const file = luaModuleFile(at.name, at.decl, context);
+    if (!file) {
+      found = null;
+      break;
+    }
+    if (at.path.length === 0) {
+      found = undefined;
+      break;
+    }
+    const key = `${file}\0${at.path.join('.')}`;
+    if (memo.has(key)) {
+      found = memo.get(key);
+      break;
+    }
+    if (walked.has(key)) {
+      found = null;
+      break;
+    }
+    walked.add(key);
+    const step = luaMemberIn(file, at.path, context);
+    if ('member' in step) {
+      at = step.member;
+    } else {
+      found = step.done;
+      at = null;
+    }
+  }
+  for (const key of walked) memo.set(key, found);
   return found;
 }
 
-function luaMemberIn(file: string, path: string[], context: ResolutionContext, depth: number): Node | null | undefined {
+/** What module `file` has as `path`: a function of its own, or the step to where it re-exports it from. */
+function luaMemberIn(file: string, path: string[], context: ResolutionContext): LuaStep {
   const member = path[path.length - 1]!;
   const nodes = context.getNodesInFile(file);
-  const inFile = nodes.filter((n) => n.name === member);
+  const inFile = nodesNamed(context, file, member).filter((n) => n.name === member);
   const fns = inFile.filter((n) => n.kind === 'function' || n.kind === 'method');
   if (fns.length > 0) {
     const owner = path.length > 1 ? path[path.length - 2]! : null;
-    return fns.find((n) => owner !== null && n.qualifiedName.endsWith(`${owner}::${member}`)) ??
-      fns.find((n) => n.kind === 'method') ?? fns[0]!;
+    return {
+      done: fns.find((n) => owner !== null && n.qualifiedName.endsWith(`${owner}::${member}`)) ??
+        fns.find((n) => n.kind === 'method') ?? fns[0]!,
+    };
   }
-  if (depth >= 3) return null;
   // The module exports something under this name: `return { check = check_phase }`,
   // `_M.check = check_phase`, `kong_exec = cmd.kong_exec,` (spec helpers' table).
   const source = (context.readFile(file) ?? '')
@@ -2646,23 +3274,24 @@ function luaMemberIn(file: string, path: string[], context: ResolutionContext, d
   const exported = new RegExp(`(?:^|[\\s{,.])${escapeRegExp(member)}\\s*=\\s*([A-Za-z_]\\w*(?:\\s*\\.\\s*[A-Za-z_]\\w*)*)\\s*(?:[,;}]|$)`, 'm').exec(source);
   if (exported && exported[1] !== member) {
     const rhs = exported[1]!;
-    const line = source.slice(0, exported.index).split('\n').length + 1;
+    const line = lineAt(source, exported.index) + 1;
     if (/^[A-Za-z_]\w*$/.test(rhs)) {
-      const fn = nodes.find((n) => n.name === rhs && (n.kind === 'function' || n.kind === 'method'));
-      if (fn) return fn;
+      const fn = nodesNamed(context, file, rhs).find((n) => n.name === rhs && (n.kind === 'function' || n.kind === 'method'));
+      if (fn) return { done: fn };
     }
     const at = nodes.find((n) => n.kind === 'file') ?? nodes[0];
-    const next = at ? luaAliasExpr(rhs, { file, line, name: member, node: at }, context, depth + 1) : undefined;
-    if (next !== undefined) return next;
+    // (A member to walk to always ends in an answer: only no step at all falls through.)
+    const next: LuaStep = at ? luaAliasStep(rhs, { file, line, name: member, node: at }, context) : { done: undefined };
+    if (!('done' in next) || next.done !== undefined) return next;
   }
   // The module re-exports an alias of its own (`local splitn = require(…).splitn`).
   const alias = inFile.find((n) => n.kind === 'variable' && n.signature && isLuaLocal(n, context));
   if (alias) {
-    const next = luaAliasOf(alias, context, depth + 1);
-    if (next !== undefined) return next;
+    const next = luaAliasOfStep(alias, context);
+    if (!('done' in next) || next.done !== undefined) return next;
   }
   const global = inFile.find((n) => n.kind === 'variable' && !isLuaLocal(n, context));
-  return global ?? null;
+  return { done: global ?? null };
 }
 
 /** The project file `require(name)` loads from `decl`'s file, or null for a module outside it. */
@@ -3186,7 +3815,7 @@ export function isGoUnknownQualified(ref: UnresolvedRef, context: ResolutionCont
  * that name when there is one: prometheus's `prompb` builds its own
  * `Histogram_CountInt`, not the `write/v2` one.
  */
-export function goTypePositionTarget(result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+export function goTypePositionTargetReference(result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   const target = context.getNodeById?.(result.targetNodeId);
   if (!target || target.language !== 'go') return result;
   const isType = GO_TYPE_KINDS.has(target.kind);
@@ -3213,6 +3842,19 @@ export function goTypePositionTarget(result: ResolvedRef, ref: UnresolvedRef, co
   if (types.length > 0) return { ...result, targetNodeId: preferCallSiteFile(types, ref.filePath)[0]!.id };
   return isType ? result : null;
 }
+
+/**
+ * `goTypePositionTargetReference`, answered by the native kernel's port where it has one
+ * (codegraph-kernel/src/resolve/go_type_positions.rs; the gate form of kernel-route.ts). The
+ * gate is open for every reference: the reference's own first refusal reads the target's language,
+ * which the gate form cannot see, and the seam calls it for Go references only.
+ */
+export const goTypePositionTarget: (result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null =
+  routedGate(
+    'goTypePositionTarget',
+    () => true,
+    goTypePositionTargetReference as (resolved: ResolvedRef | null, ref: UnresolvedRef, context: ResolutionContext) => ResolvedRef | null,
+  );
 
 /**
  * Whether a Go reference is written through an imported package from outside
@@ -3313,6 +3955,31 @@ interface GoScopeIndex {
   scopes: Map<string, Array<[number, number, GoDecl]>>;
   /** Whether the file declares a generic function or method, read on demand. */
   generic?: boolean;
+  /**
+   * Each block's `case` / `default` clause lines, by the block's opening brace, read on demand:
+   * the offset of the line feed before each, in order.
+   */
+  clauses?: Map<number, number[]>;
+  /** Each name's scopes arranged for {@link goLocalDeclAt}, read on demand. */
+  finders?: Map<string, GoScopeFinder>;
+  /** Each name's parameters and locals with their scopes, by the block that declares them, read on demand. */
+  blockScopes?: Map<string, Map<number, Array<[number, number, GoDecl]>>>;
+}
+
+/**
+ * A name's scopes arranged so that the one around an offset is found without reading them all:
+ * a file whose every function declares `err` has as many scopes of it as functions.
+ */
+interface GoScopeFinder {
+  /** The scopes by start; of two that start together, the one {@link goScopesOf} lists first comes last. */
+  sorted: Array<[number, number, GoDecl]>;
+  /** The least power of two that holds them all. */
+  size: number;
+  /**
+   * A tree of the greatest end: `ends[size + k]` is `sorted[k]`'s, and `ends[i]` the greater of
+   * `ends[2 * i]` and `ends[2 * i + 1]`.
+   */
+  ends: number[];
 }
 
 interface GoDecl {
@@ -3363,11 +4030,85 @@ function goLocalDecl(name: string, ref: Pick<UnresolvedRef, 'filePath' | 'line' 
 
 /** {@link goLocalDecl}, at an offset of the file `index` reads. */
 function goLocalDeclAt(index: GoScopeIndex, name: string, at: number): GoDecl | undefined {
-  let found: [number, number, GoDecl] | undefined;
-  for (const scope of goScopesOf(index, name)) {
-    if (at > scope[0] && at < scope[1] && (!found || scope[0] > found[0])) found = scope;
+  // Of the scopes around `at`, the one that starts last; of several that start together, the
+  // first goScopesOf lists. Those that start before `at` are the first `count` of the sorted
+  // ones, and the last of them that ends after `at` is that scope.
+  const { sorted, size, ends } = goScopeFinder(index, name);
+  let count = 0;
+  for (let hi = sorted.length; count < hi;) {
+    const mid = (count + hi) >> 1;
+    if (sorted[mid]![0] < at) count = mid + 1;
+    else hi = mid;
   }
-  return found?.[2];
+  if (count === 0) return undefined;
+  let i = size + count - 1;
+  if (ends[i]! > at) return sorted[count - 1]![2];
+  for (; i > 1; i >>= 1) {
+    if ((i & 1) === 0 || !(ends[i - 1]! > at)) continue;
+    // The scopes under the node to the left all start earlier: down to the last that ends after `at`.
+    i -= 1;
+    while (i < size) i = ends[2 * i + 1]! > at ? 2 * i + 1 : 2 * i;
+    return sorted[i - size]![2];
+  }
+  return undefined;
+}
+
+/** {@link GoScopeFinder} of `name`, built once a file. */
+function goScopeFinder(index: GoScopeIndex, name: string): GoScopeFinder {
+  const hit = index.finders?.get(name);
+  if (hit) return hit;
+  const scopes = goScopesOf(index, name);
+  const order = scopes.map((_, k) => k).sort((a, b) => scopes[a]![0] - scopes[b]![0] || b - a);
+  const sorted = order.map((k) => scopes[k]!);
+  let size = 1;
+  while (size < sorted.length) size *= 2;
+  const ends = new Array<number>(2 * size).fill(-Infinity);
+  for (let k = 0; k < sorted.length; k++) ends[size + k] = sorted[k]![1];
+  for (let i = size - 1; i >= 1; i--) ends[i] = Math.max(ends[2 * i]!, ends[2 * i + 1]!);
+  const finder: GoScopeFinder = { sorted, size, ends };
+  (index.finders ??= new Map()).set(name, finder);
+  return finder;
+}
+
+/**
+ * The declaration a Go `:=` assigns to rather than declares. A short variable
+ * declaration only declares the names that are new: one declared earlier in
+ * the same block — the function's parameters and results, for the block that
+ * is its body — is assigned, and keeps its type. `f, err := CreateTemp(…)` in
+ * `func newFile(t *testing.T) (f *File) {…}` assigns the result `f`.
+ * Undefined when `local` is the name's first declaration in its block.
+ */
+function goRedeclared(index: GoScopeIndex, name: string, local: GoDecl): GoDecl | undefined {
+  if (local.kind !== 'local' || !local.value) return undefined;
+  const block = goBlockAt(index, local.at);
+  if (!block) return undefined;
+  let found: GoDecl | undefined;
+  for (const [from, to, d] of goBlockScopes(index, name).get(block[0]) ?? []) {
+    if (d === local || local.at <= from || local.at >= to) continue;
+    if (!found || d.at > found.at) found = d;
+  }
+  return found;
+}
+
+/**
+ * `name`'s parameters and locals with their scopes, by the block that declares them (a
+ * parameter's is its function's body), each block's in the order {@link goScopesOf} lists them:
+ * a redeclaration is looked for among its own block's, not among every scope of the name.
+ */
+function goBlockScopes(index: GoScopeIndex, name: string): Map<number, Array<[number, number, GoDecl]>> {
+  const hit = index.blockScopes?.get(name);
+  if (hit) return hit;
+  const byBlock = new Map<number, Array<[number, number, GoDecl]>>();
+  for (const scope of goScopesOf(index, name)) {
+    const d = scope[2];
+    const block = d.kind === 'param' ? d.body : d.kind === 'local' ? goBlockAt(index, d.at)?.[0] : undefined;
+    if (block === undefined) continue;
+    const list = byBlock.get(block);
+    if (list) list.push(scope);
+    else byBlock.set(block, [scope]);
+  }
+  (index.blockScopes ??= new Map()).set(name, byBlock);
+  return byBlock;
 }
 
 /**
@@ -3469,8 +4210,19 @@ function readGoScopes(code: string): GoScopeIndex {
     // declare; `x := pkg.New(…)` the package its value comes from, `x :=
     // newStore(…)` the function of its own package.
     const rhs = code.slice(i + 2, i + 160);
-    const literal = /^[ \t]*&?[ \t]*((?:[A-Za-z_]\w*\.)?[A-Za-z_]\w*)[ \t]*\{/.exec(rhs)?.[1] ??
-      /^[ \t]*new\([ \t]*((?:[A-Za-z_]\w*\.)?[A-Za-z_]\w*)[ \t]*\)/.exec(rhs)?.[1];
+    const written = /^[ \t]*&?[ \t]*((?:[A-Za-z_]\w*\.)?[A-Za-z_]\w*)[ \t]*\{/.exec(rhs) ??
+      /^[ \t]*new\([ \t]*((?:[A-Za-z_]\w*\.)?[A-Za-z_]\w*)[ \t]*\)/.exec(rhs);
+    // A selector after the literal or the `new(T)` makes it the start of a
+    // chain, `new(Route).Host("x").Subrouter()`: the local has the type the
+    // chain gives, read with its value like any call's result (#3447). So
+    // does one at a line's end, the way gofmt breaks a long chain: the value
+    // is read on past a line that ends at a `.` (#3455).
+    let after = i + 1 + (written?.[0].length ?? 0);
+    if (written && code[after] === '{') after = close.get(after) ?? code.length;
+    do after++; while (code[after] === ' ' || code[after] === '\t');
+    const onward = /\.\s*\S/y;
+    onward.lastIndex = after;
+    const literal = onward.test(code) ? undefined : written?.[1];
     const type = names.length === 1 && literal && !GO_TYPE_KEYWORDS.has(literal) ? literal : undefined;
     const from = /^[ \t]*&?[ \t]*([A-Za-z_]\w*)\.[A-Za-z_]\w*[ \t]*[({]/.exec(rhs)?.[1];
     const call = from ? undefined : /^[ \t]*([A-Za-z_]\w*)[ \t]*(?:\[(?:[^[\]\n]|\[[^[\]\n]*\])*\][ \t]*)?\(/.exec(rhs)?.[1];
@@ -3640,14 +4392,21 @@ function goBlockAt(index: GoScopeIndex, offset: number): [number, number] | null
   return open < 0 ? null : [open, index.close.get(open) ?? index.code.length];
 }
 
-/** Where the statement declaring at `at` ends: its line's end, or a `;`, outside brackets. */
+/** A trailing selector dot does not trigger Go's implicit semicolon. */
+function goContinuesAfterDot(code: string, start: number, newline: number): boolean {
+  let i = newline - 1;
+  while (i >= start && /[ \t\r\n]/.test(code[i]!)) i--;
+  return i >= start && code[i] === '.';
+}
+
+/** Where the declaration ends: a newline or semicolon outside brackets, accounting for line continuations. */
 function goStatementEnd(code: string, at: number): number {
   let depth = 0;
   for (let i = at; i < code.length; i++) {
     const c = code[i];
     if (c === '(' || c === '[' || c === '{') depth++;
     else if (c === ')' || c === ']' || c === '}') { if (--depth < 0) return i; }
-    else if ((c === '\n' || c === ';') && depth === 0) return i;
+    else if (depth === 0 && (c === ';' || (c === '\n' && !goContinuesAfterDot(code, at, i)))) return i;
   }
   return code.length;
 }
@@ -3698,18 +4457,41 @@ function goScopesOf(index: GoScopeIndex, name: string): Array<[number, number, G
     }
     const from = goStatementEnd(index.code, d.at);
     let to = block[1];
-    // A `case` clause's names, header or body, end at the next clause.
-    {
-      const clause = /\n[ \t]*(?:case\b|default[ \t]*:)/g;
-      clause.lastIndex = from;
-      for (let m = clause.exec(index.code); m && m.index < to; m = clause.exec(index.code)) {
-        if (goBlockAt(index, m.index + 1)?.[0] === block[0]) { to = m.index; break; }
+    // A `case` clause's names, header or body, end at the next clause of their block.
+    const lines = goClauseLines(index).get(block[0]);
+    if (lines) {
+      let k = 0;
+      for (let hi = lines.length; k < hi;) {
+        const mid = (k + hi) >> 1;
+        if (lines[mid]! < from) k = mid + 1;
+        else hi = mid;
       }
+      if (k < lines.length && lines[k]! < to) to = lines[k]!;
     }
     if (from < to) scopes.push([from, to, d]);
   }
   index.scopes.set(name, scopes);
   return scopes;
+}
+
+/**
+ * Each block's `case` / `default` clause lines, by the block's opening brace: the offset of the
+ * line feed before each, in order. Read once a file: a search from each declaration ran to the
+ * next clause line anywhere in the file, so a file with none was read once a declaration.
+ */
+function goClauseLines(index: GoScopeIndex): Map<number, number[]> {
+  if (index.clauses) return index.clauses;
+  const clauses = new Map<number, number[]>();
+  const clause = /\n[ \t]*(?:case\b|default[ \t]*:)/g;
+  for (let m = clause.exec(index.code); m; m = clause.exec(index.code)) {
+    const block = goBlockAt(index, m.index + 1)?.[0];
+    if (block === undefined) continue;
+    const list = clauses.get(block);
+    if (list) list.push(m.index);
+    else clauses.set(block, [m.index]);
+  }
+  index.clauses = clauses;
+  return clauses;
 }
 
 /**
@@ -3989,7 +4771,7 @@ function isJavaTypeVisible(candidate: Node, ref: UnresolvedRef, context: Resolut
     return here.single.has(fqn) || here.demand.has(candidateScope.pkg);
   }
   // Nested: inside its owner, a subtype of it, or imported.
-  const enclosing = (named.enclosing ??= context.getNodesInFile(ref.filePath)
+  const enclosing = (named.enclosing ??= nodesAroundLine(context, ref.filePath, ref.line)
     .filter((p) => JAVA_TYPE_KINDS_VISIBLE.has(p.kind) && p.startLine <= ref.line && p.endLine >= ref.line));
   if (enclosing.some((p) => p.qualifiedName === ownerQn || p.qualifiedName.startsWith(`${ownerQn}::`))) return true;
   // An anonymous class (`new NodeFilter() { … }`, named `<NodeFilter$anon@N>`) derives from what it instantiates.
@@ -4003,6 +4785,54 @@ function isJavaTypeVisible(candidate: Node, ref: UnresolvedRef, context: Resolut
   if (enclosing.some((p) => supertypesAround(p).includes(ownerName))) return true;
   const ownerFqn = fqn.slice(0, fqn.lastIndexOf('.'));
   return here.single.has(fqn) || here.demand.has(ownerFqn);
+}
+
+/**
+ * The project's Java class a simple type name means in `filePath`, the way
+ * javac looks it up: a top-level type the file declares, a single-type import,
+ * the file's own package, then the packages its on-demand (`.*`) imports name
+ * (#2976, #3291). Null when two on-demand packages each supply one: javac
+ * rejects such a name as ambiguous. Undefined when this decides nothing — no
+ * project class of the name is in reach that way, a nested type has the name
+ * (isJavaTypeVisible's to judge), or one step holds two classes of one
+ * fully qualified name (copies in two modules).
+ */
+function javaClassInScope(name: string, filePath: string, context: ResolutionContext): Node | null | undefined {
+  const all = context.getNodesByName(name).filter((n) => n.language === 'java' && JAVA_TYPE_KINDS_VISIBLE.has(n.kind));
+  if (all.length === 0) return undefined;
+  const pkgOf = (n: Node): string => javaFileScope(n.filePath, context).pkg;
+  if (all.some((n) => n.qualifiedName !== (pkgOf(n) ? `${pkgOf(n)}::${name}` : name))) return undefined;
+  const one = (found: Node[]): Node | undefined => (found.length === 1 ? found[0] : undefined);
+  const own = all.filter((n) => n.filePath === filePath);
+  if (own.length > 0) return one(own);
+  const here = javaFileScope(filePath, context);
+  const imported = all.filter((n) => here.single.has(pkgOf(n) ? `${pkgOf(n)}.${name}` : name));
+  if (imported.length > 0) return one(imported);
+  const local = all.filter((n) => pkgOf(n) === here.pkg);
+  if (local.length > 0) return one(local);
+  const onDemand = all.filter((n) => here.demand.has(pkgOf(n)));
+  if (onDemand.length === 0) return undefined;
+  return new Set(onDemand.map(pkgOf)).size > 1 ? null : one(onDemand);
+}
+
+/** A Java type's fully qualified name, `com.x.b.Util` for `com.x.b::Util`. */
+function javaTypeFqn(n: Node): string {
+  return n.qualifiedName.replace(/::/g, '.');
+}
+
+/**
+ * The project's Java type a receiver written with its package names,
+ * `com.x.b.Util` or `com.x.c.Outer.Inner` (#3290): the package is the
+ * lowercase segments before the first capitalized one. Undefined when the
+ * text isn't written that way, or the project declares no such type.
+ */
+function javaQualifiedReceiverType(written: string, context: ResolutionContext): Node | undefined {
+  const segs = written.split('.');
+  const first = segs.findIndex((s) => /^[A-Z]/.test(s));
+  if (first < 1 || !segs.slice(0, first).every((s) => /^[a-z_][\w]*$/.test(s)) || !segs.slice(first).every((s) => /^[A-Z][\w$]*$/.test(s))) return undefined;
+  const qn = `${segs.slice(0, first).join('.')}::${segs.slice(first).join('::')}`;
+  const types = context.getNodesByQualifiedName(qn).filter((n) => n.language === 'java' && JAVA_TYPE_KINDS_VISIBLE.has(n.kind));
+  return types.length === 1 ? types[0] : undefined;
 }
 
 /** Whether a type of `ref`'s name is nested in the type `qualifier` ends in. */
@@ -4418,6 +5248,183 @@ export function isPythonSelfCall(ref: UnresolvedRef, context: ResolutionContext)
   return ref.language === 'python' && bareCallReceiver(ref, context)?.receiver === 'self';
 }
 
+/**
+ * Whether a JS/TS call recorded by its bare name was written on the instance,
+ * `this.findAll(q)` (or `super.…`). The extractor drops the `this.`, so the
+ * file's `import { findAll }` would otherwise claim the method call (#2954).
+ */
+export function isJsThisCall(ref: UnresolvedRef, context: ResolutionContext): boolean {
+  return JS_FAMILY.has(ref.language) && bareCallReceiver(ref, context)?.receiver === 'self';
+}
+
+/**
+ * Whether a Python `self.x()` or `cls.x()` call, recorded by its bare name,
+ * can mean `target`, the answer a strategy gave by that name (#2958). The call
+ * names a member of the instance or the class: a method the class has or
+ * inherits, or an attribute holding a callable. So:
+ * - a method of the class, of a project base or of a subclass is the call;
+ * - when the class or a base binds `x` itself (`self.x = …`, `cls.x = …`, `x =
+ *   …` in its body), the call is that value, and `target` only when the value
+ *   names it under its own name: `self.x = x` with a module-level `x`, `x =
+ *   staticmethod(x)`, `self.Graph = nx.Graph`. flask's `self.create_app = create_app`
+ *   takes the parameter, and `self.out = Layer()` an instance: neither is a
+ *   function named `create_app` or `out` elsewhere;
+ * - otherwise a module-level function or variable is out of reach, but for a
+ *   function of the caller's own file, which the file can put on the class;
+ * - a class stays (an attribute holds one under its own name), and so does
+ *   another class's method when nothing binds `x`: a mixin calls one of the
+ *   class it is mixed into.
+ */
+export function pythonSelfCallReaches(target: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  if (ref.language !== 'python' || ref.referenceKind !== 'calls' || target.kind === 'class') return true;
+  if (!/^[A-Za-z_]\w*$/.test(ref.referenceName)) return true;
+  const receiver = bareCallReceiver(ref, context)?.receiver;
+  if (receiver !== 'self' && receiver !== 'cls') return true;
+  const owner = nodesAroundLine(context, ref.filePath, ref.line)
+    .filter((n) => n.kind === 'class' && n.startLine <= ref.line && n.endLine >= ref.line)
+    .sort((a, b) => b.startLine - a.startLine)[0];
+  if (!owner) return true;
+  if (target.kind === 'method') {
+    const cut = target.qualifiedName.lastIndexOf('::');
+    const holderName = cut > 0 ? target.qualifiedName.slice(0, cut) : '';
+    if (holderName && pythonClassLineage(owner, ref, context).has(`${target.filePath}\0${holderName}`)) return true;
+    // A subclass's override is what the call runs on its instances: django's
+    // ListMixin calls `self._set_single()`, which LineString defines.
+    const holder = holderName ? context.getNodesByQualifiedName(holderName).find((n) => n.kind === 'class' && n.filePath === target.filePath) : undefined;
+    if (holder && pythonDerivesFrom(holder, owner, ref, context)) return true;
+  }
+  const member = ref.referenceName;
+  const values = pythonNameScan(context, `attribute\0${owner.id}\0${member}`, () => pythonAttributeValues(owner, member, ref, context));
+  if (values.length > 0) return values.some((v) => pythonValueNames(v, target, ref, context));
+  if (target.qualifiedName.includes('::')) return true;
+  return target.kind === 'function' && target.filePath === ref.filePath;
+}
+
+/** `file\0qualifiedName` of a Python class and of each project class it derives from. */
+function pythonClassLineage(cls: Node, ref: UnresolvedRef, context: ResolutionContext): Set<string> {
+  return pythonNameScan(context, `lineage\0${cls.id}`, () =>
+    new Set([cls, ...pythonClassLineageNodes(cls, ref, context)].map((c) => `${c.filePath}\0${c.qualifiedName}`)));
+}
+
+/**
+ * The values a Python class, or a project base of it, binds to its attribute
+ * `member`: `self.member = value` / `cls.member = value` in any method, or
+ * `member = value` in the class body. A tuple target (`self.repo, self.run =
+ * f()`) gives each name a value nothing can name: ''.
+ */
+function pythonAttributeValues(cls: Node, member: string, ref: UnresolvedRef, context: ResolutionContext): Array<{ value: string; filePath: string; line: number }> {
+  const out: Array<{ value: string; filePath: string; line: number }> = [];
+  const attr = new RegExp(`^\\(?\\s*(?:self|cls)\\s*\\.\\s*${escapeRegExp(member)}\\s*\\)?$`);
+  for (const c of [cls, ...pythonClassLineageNodes(cls, ref, context)]) {
+    const lines = pythonMemberLines(c.filePath, context);
+    const starts = pythonStatementStarts(c.filePath, context);
+    const own = new Set(pythonOwnLines(c, c.filePath, context));
+    for (let i = c.startLine; i < Math.min(c.endLine, lines.length); i++) {
+      if (!starts[i] || !lines[i]!.includes(member)) continue;
+      const assignment = pythonAssignment(pythonBlankStrings(lines[i]!));
+      if (!assignment || assignment.augmented) continue;
+      for (const target of assignment.targets) {
+        const t = target.split(':')[0]!.trim();
+        const parts = pythonTopLevelParts(t.replace(/^\((.*)\)$/, '$1')).map((p) => p.trim());
+        const binds = parts.some((p) => attr.test(p)) || (own.has(i) && parts.includes(member));
+        if (binds) out.push({ value: parts.length === 1 ? assignment.value.trim() : '', filePath: c.filePath, line: i + 1 });
+      }
+    }
+  }
+  return out;
+}
+
+/** The project classes a Python class derives from, nearest first, without the class itself. */
+function pythonClassLineageNodes(cls: Node, ref: UnresolvedRef, context: ResolutionContext): Node[] {
+  return pythonNameScan(context, `bases\0${cls.id}`, () => {
+    const out: Node[] = [];
+    const queue = pythonBases(cls, ref, context);
+    const seen = new Set<string>([cls.id]);
+    while (queue.length > 0 && seen.size < 32) {
+      const c = queue.shift()!;
+      if (seen.has(c.id)) continue;
+      seen.add(c.id);
+      out.push(c);
+      queue.push(...pythonBases(c, ref, context));
+    }
+    return out;
+  });
+}
+
+/**
+ * Whether an attribute's value names `target` under the target's own name:
+ * `create_app`, `mod.create_app`, `staticmethod(create_app)`. A bare name the
+ * function around the binding binds itself (a parameter, a local) is that
+ * value, not the module-level one.
+ */
+function pythonValueNames(bound: { value: string; filePath: string; line: number }, target: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  const value = bound.value.replace(/^(?:static|class)method\s*\(\s*([\s\S]*?)\s*\)$/, '$1');
+  const m = /^((?:[A-Za-z_]\w*\s*\.\s*)*)([A-Za-z_]\w*)$/.exec(value);
+  if (!m || m[2] !== target.name) return false;
+  if (m[1]) return true;
+  return pythonReceiverBinding(target.name, { ...ref, filePath: bound.filePath, line: bound.line, column: 0 }, context) !== 'local';
+}
+
+/**
+ * Whether `target` is a lexical binding, which a JS/TS call written on `this`
+ * never names. `this.cast(x)` (or `super.cast(x)`, or fields deep,
+ * `this.a.b.cast(x)`) is recorded by the bare name `cast` and reads a
+ * property of the object: no `const`/`let`/`var` (a `require` binding among
+ * them) and no `function` declaration, in this file or another, is that
+ * property. Since #3345 such a call skips the file's imports, so name matching
+ * reached the file's own `const cast = require('./cast')`. A function
+ * assigned to a property (`app.set = function set (…)`), an object literal's
+ * member and a class's member are properties, and stay answers, as does a
+ * declared function the calling file hands to a property of its name:
+ * fastify's `fastify.ready = ready`, then `this.ready()` in the instance's
+ * methods.
+ */
+export function isLexicalBindingOfJsThisCall(target: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  if (!JS_FAMILY.has(ref.language) || ref.referenceKind !== 'calls') return false;
+  if (target.kind !== 'function' && target.kind !== 'constant' && target.kind !== 'variable') return false;
+  // What the call is written on is read from its own line, so it is asked
+  // first: most calls are written on nothing, and the file was searched for
+  // each of them all the same.
+  const written = bareCallReceiver(ref, context);
+  if (written === null || !(written.receiver === 'self' || written.links.length > 0)) return false;
+  if (target.kind !== 'function') return true;
+  return isJsDeclaredFunction(target, context) && !jsFileHandsNameToProperty(target.name, ref.filePath, context);
+}
+
+/** Per context, by `file\0name`: whether the file assigns the name to a property of that name. */
+const JS_NAME_TO_PROPERTY = new WeakMap<ResolutionContext, Map<string, boolean>>();
+
+/** Whether `filePath` hands `name` to a property of its name: `fastify.ready = ready`. Read once for a name. */
+function jsFileHandsNameToProperty(name: string, filePath: string, context: ResolutionContext): boolean {
+  let memo = JS_NAME_TO_PROPERTY.get(context);
+  if (!memo) JS_NAME_TO_PROPERTY.set(context, (memo = new Map()));
+  const key = `${filePath}\0${name}`;
+  let hands = memo.get(key);
+  if (hands === undefined) {
+    const n = name.replace(/\$/g, '\\$');
+    hands = new RegExp(String.raw`\.\s*${n}\s*=\s*${n}(?![\w$])`).test(context.readFile(filePath) ?? '');
+    memo.set(key, hands);
+  }
+  return hands;
+}
+
+/**
+ * Whether a JS/TS function node binds its name lexically, as read where it
+ * starts: a `function` declaration (`export default async function m (…)`,
+ * `declare function m (…)`) or a `const`/`let`/`var` declarator's value
+ * (`const m = (…) =>`, `let m: Fn = function (…)`), not a function assigned
+ * to a property or written as an object's or a class's member.
+ */
+function isJsDeclaredFunction(n: Node, context: ResolutionContext): boolean {
+  const line = (context.getFileLines?.(n.filePath) ?? context.readFile(n.filePath)?.split(/\r?\n/))?.[n.startLine - 1];
+  if (line === undefined) return false;
+  // What a minified line holds before the function is read only as far back as a declarator reaches.
+  const head = line.slice(Math.max(0, n.startColumn - 200), n.startColumn);
+  if (n.startColumn <= 200 && /^\s*(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:async\s+)?$/.test(head) &&
+      /^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:async\s+)?function\b/.test(line.slice(n.startColumn, n.startColumn + 64))) return true;
+  return /(?:^|[^\w$.])(?:const|let|var)\s+[\w$]+\s*(?::[^=]*)?=\s*(?:async\s*)?$/.test(head);
+}
+
 /** Whether a call recorded by its bare name is written on something other than the caller's own object. */
 function isCollapsedNonRecursion(ref: UnresolvedRef, context: ResolutionContext): boolean {
   const written = bareCallReceiver(ref, context);
@@ -4445,6 +5452,41 @@ function isCollapsedSelfRecursion(chain: { root: string; links: string[] }, ref:
 
 function isBareJsCall(ref: UnresolvedRef, context: ResolutionContext): boolean {
   return JS_FAMILY.has(ref.language) && isReceiverLessCall(ref, context);
+}
+
+/**
+ * Whether `result` is no answer for a JS/TS call written two or more fields
+ * deep from `this` or `super` — `this.cache.list.push(1)`,
+ * `this.extractor.functionTypes.includes(t)` — which the extractor records by
+ * its method's bare name, keeping no receiver anything could type (#2948). It
+ * is matched by that name alone, so a property, a field or an enum member is
+ * no call's target, a method of one of JavaScript's own method names (`push`,
+ * `includes`, `has`, `set`) is the built-in's, as for `o.data.push()` on a
+ * parameter, and the file's import of the name is no member of anything.
+ */
+export function isRefusedDeepThisTarget(result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  if (!JS_FAMILY.has(ref.language) || ref.referenceKind !== 'calls' || !/^[A-Za-z_$][\w$]*$/.test(ref.referenceName)) return false;
+  const links = bareCallReceiver(ref, context)?.links ?? [];
+  if (links.length < 2) return false;
+  if (result.resolvedBy === 'import') return true;
+  const target = context.getNodeById?.(result.targetNodeId);
+  if (!target) return false;
+  // The field the call is made on naming the method's class, as excalidraw's
+  // `this.app.cursor.set(…)` names `AppCursor`'s `set`, is evidence enough.
+  if (JS_BUILTIN_METHODS.has(ref.referenceName) && !(target.kind === 'method' && receiverNamesOwner(links[links.length - 1]!, target, context))) return true;
+  return target.kind === 'enum_member' || ((target.kind === 'property' || target.kind === 'field') && !tsMayBeCallable(target));
+}
+
+/**
+ * Whether a TS property or field may hold something callable, as its declared
+ * type reads on the node (`Event<IScrollEvent> onDidScrollChange`, `() => void
+ * dispose`): anything but an array, a primitive or a built-in collection,
+ * whose member a call can't be (`string[] includes`).
+ */
+function tsMayBeCallable(n: Node): boolean {
+  const type = (n.signature ?? '').trim().slice(0, Math.max(0, (n.signature ?? '').trim().length - n.name.length)).trim();
+  if (type === '') return true;
+  return !/(?:\[\]|^(?:string|number|boolean|bigint|symbol|undefined|null|(?:Readonly)?(?:Array|Map|Set|WeakMap|WeakSet)<.*>))$/.test(type);
 }
 
 /**
@@ -4557,6 +5599,9 @@ function isReceiverLessCall(ref: UnresolvedRef, context: ResolutionContext): boo
   // closes a statement header — `if (open) setOpen()`, `for (…) f()`, a header
   // that wraps lines or holds a `)` in a string — and the call is bare (#2585).
   if (line[end - 1] === ')' && JS_FAMILY.has(ref.language)) return true;
+  // Nor is a spread's or a rest's `...`: `{...register('email')}` calls
+  // `register` as bare as `register('email')` does (#2962).
+  if (end >= 3 && line.startsWith('...', end - 3) && JS_FAMILY.has(ref.language)) return true;
   let start = end;
   while (start > 0 && WORD_CHAR.test(line[start - 1]!)) start--;
   return BARE_CALL_KEYWORDS.has(line.slice(start, end));
@@ -4660,12 +5705,19 @@ function pythonCallShape(ref: UnresolvedRef, context: ResolutionContext): Python
 function fitsPythonCallShape(n: Node, shape: PythonCallShape, ref: UnresolvedRef, context: ResolutionContext): boolean {
   if (shape.kind === 'bare') {
     if (n.kind === 'method') return false;
-    if (n.filePath === ref.filePath) return true;
     // `from django.shortcuts import render`: the call is the package's.
-    if (isPythonNameImportedFromOutside(ref.referenceName, ref, context)) return false;
-    // `view = UserView.as_view()` … `view(request)`: the file's own value —
-    // unless it is a pytest fixture, which a test takes as a parameter of that name.
-    return isFixtureInReach(n, ref.filePath, context) || !isPythonLocallyBound(ref.referenceName, ref, context);
+    if (n.filePath !== ref.filePath && isPythonNameImportedFromOutside(ref.referenceName, ref, context)) return false;
+    // A pytest fixture is what a test's parameter of its name receives.
+    if (isFixtureInReach(n, ref.filePath, context)) return true;
+    // A name the code around the call binds itself — a parameter or a local of
+    // the calling function or of a function enclosing it, a loop target, the
+    // call's own comprehension variable or lambda parameter — is that value,
+    // never a module-level namesake, the file's own included (#3037, #3230,
+    // #3231). A def nested where the call can see it is that binding.
+    if (!n.qualifiedName.includes('::') && isPythonBoundAroundCall(ref, context)) return false;
+    if (n.filePath === ref.filePath) return true;
+    // `view = UserView.as_view()` … `view(request)`: the file's own value.
+    return !isPythonLocallyBound(ref.referenceName, ref, context);
   }
   // A member of what the chain names: a method of a class of that name, or a
   // function / class in a module of that name (`helpers.slugify()`).
@@ -4797,6 +5849,24 @@ const PY_LOCAL_BINDS = new WeakMap<ResolutionContext, Map<string, number>>();
 const PY_LOCAL_FILE = new WeakMap<ResolutionContext, { filePath: string; lines: string[]; module: Map<string, boolean> }>();
 /** The ref isPythonLocallyBound last answered, and the answer. */
 const PY_LOCAL_LAST = new WeakMap<ResolutionContext, { ref: UnresolvedRef; name: string; bound: boolean }>();
+/** The ref isPythonBoundAroundCall last answered, and the answer. */
+const PY_BOUND_AROUND_LAST = new WeakMap<ResolutionContext, { ref: UnresolvedRef; bound: boolean }>();
+
+/**
+ * Whether a bare Python call's name is bound by the code around it rather than
+ * by the module (pythonReceiverBinding): the calling function or one enclosing
+ * it binds it (a parameter, an assignment, a `for`/`with`/`except` target, a
+ * nested `def`), or the call sits in a lambda or comprehension that does. Class
+ * bodies in between bind nothing a method can see. Asked once per call, since
+ * fitsPythonCallShape asks it of every same-named candidate.
+ */
+function isPythonBoundAroundCall(ref: UnresolvedRef, context: ResolutionContext): boolean {
+  const last = PY_BOUND_AROUND_LAST.get(context);
+  if (last?.ref === ref) return last.bound;
+  const bound = pythonReceiverBinding(ref.referenceName, ref, context) === 'local';
+  PY_BOUND_AROUND_LAST.set(context, { ref, bound });
+  return bound;
+}
 
 /**
  * Whether the function around a Python call — or its module, at top level —
@@ -4822,7 +5892,7 @@ function isPythonLocallyBound(name: string, ref: UnresolvedRef, context: Resolut
  * yes or no would be the answer of whichever reference asked first.
  */
 function pythonLocalBinding(name: string, ref: UnresolvedRef, context: ResolutionContext): boolean {
-  const fn = context.getNodesInFile(ref.filePath)
+  const fn = nodesAroundLine(context, ref.filePath, ref.line)
     .filter((f) => (f.kind === 'function' || f.kind === 'method') && f.startLine <= ref.line && f.endLine >= ref.line)
     .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine))[0];
   let memo = PY_LOCAL_BINDS.get(context);
@@ -4963,7 +6033,7 @@ function isPythonOutsideModuleName(name: string, filePath: string, context: Reso
     const keys = pythonImportKeys(name, filePath, context);
     if (keys.size === 0) return false;
     if (pythonGlobalBindings(name, filePath, context).some((b) => b.kind !== 'import')) return false;
-    if (context.getNodesInFile(filePath).some((n) => n.name === name && (n.kind === 'class' || n.kind === 'function'))) return false;
+    if (nodesNamed(context, filePath, name).some((n) => n.name === name && (n.kind === 'class' || n.kind === 'function'))) return false;
     // `import a.b as x` keys as `a.b:*`; `from a import x` as `a:x`, where only
     // the module `a` tells that `x` comes from outside.
     return [...keys].every((key) => {
@@ -5002,8 +6072,7 @@ function isJavaMethodInScope(method: Node, ref: UnresolvedRef, context: Resoluti
   const owner = method.qualifiedName.slice(0, cut).split('::').pop()!;
   const imports = javaStaticImportsOf(ref.filePath, context);
   if (imports.owners.has(owner) || imports.members.has(`${owner}.${ref.referenceName}`)) return true;
-  const around = context
-    .getNodesInFile(ref.filePath)
+  const around = nodesAroundLine(context, ref.filePath, ref.line)
     .filter((n) => JAVA_TYPE_KINDS.has(n.kind) && n.startLine <= ref.line && n.endLine >= ref.line);
   const seen = new Set<string>();
   const queue = around.map((n) => n.name);
@@ -5083,7 +6152,9 @@ const DART_CONSTRUCTORS = new WeakMap<ResolutionContext, Map<string, boolean>>()
  * Foo.of(…)`, `const Foo.value(…)`, `const factory Foo.x() = _X;` — read from
  * its declaration. Dart reaches one only through its class (`Foo.value(…)`,
  * the tear-off `Foo.value`), never by a bare name: a parameter `value` passed
- * on is not `const BlocProvider.value(…)`.
+ * on is not `const BlocProvider.value(…)`. Dart 3.13 also writes one without
+ * its class: `new named(…)`, `factory make(…)`, and a primary constructor's
+ * `class Point.origin(…)`, whose method starts at `.origin` (#3270).
  */
 function isDartConstructor(n: Node, context: ResolutionContext): boolean {
   if (n.language !== 'dart' || n.kind !== 'method') return false;
@@ -5095,8 +6166,10 @@ function isDartConstructor(n: Node, context: ResolutionContext): boolean {
   const owner = cut > 0 ? n.qualifiedName.slice(0, cut).split('::').pop()! : '';
   const lines = context.getFileLines?.(n.filePath) ?? context.readFile(n.filePath)?.split(/\r?\n/) ?? [];
   const head = (lines[n.startLine - 1] ?? '').slice(n.startColumn);
-  const constructor = owner !== '' &&
-    new RegExp(String.raw`^(?:(?:const|factory|external)\s+)*${escapeRegExp(owner)}\s*\.\s*${escapeRegExp(n.name)}(?![\w$])`).test(head);
+  const name = escapeRegExp(n.name);
+  const constructor = owner !== '' && (
+    new RegExp(String.raw`^(?:(?:const|factory|external)\s+)*${escapeRegExp(owner)}\s*\.\s*${name}(?![\w$])`).test(head) ||
+    new RegExp(String.raw`^(?:(?:const|external)\s+)*(?:new|factory)\s+${name}(?![\w$])|^\.\s*${name}\s*\(`).test(head));
   memo.set(n.id, constructor);
   return constructor;
 }
@@ -5116,8 +6189,7 @@ function dartMemberDepth(method: Node, ref: UnresolvedRef, context: ResolutionCo
   const hierarchy = dartHierarchyAt(ref, context);
   const own = hierarchy.get(owner);
   if (own !== undefined) return own;
-  const decl = context
-    .getNodesInFile(method.filePath)
+  const decl = nodesAroundLine(context, method.filePath, method.startLine)
     .find((n) => n.name === owner && DART_TYPE_KINDS.has(n.kind) && n.startLine <= method.startLine && n.endLine >= method.endLine);
   if (!decl) return Infinity;
   const head = dartHeadOf(decl, context);
@@ -5142,8 +6214,7 @@ function dartHierarchyAt(ref: UnresolvedRef, context: ResolutionContext): Map<st
   const hit = memo.get(ref);
   if (hit) return hit;
   const depths = new Map<string, number>();
-  const queue: Array<[string, number]> = context
-    .getNodesInFile(ref.filePath)
+  const queue: Array<[string, number]> = nodesAroundLine(context, ref.filePath, ref.line)
     .filter((n) => DART_TYPE_KINDS.has(n.kind) && n.startLine <= ref.line && n.endLine >= ref.line)
     .map((n) => [n.name, 0]);
   while (queue.length > 0 && depths.size < 40) {
@@ -5857,7 +6928,7 @@ function dartReturnType(fn: Node, typeArgs: string[], context: ResolutionContext
       // `static T of<T …>(…)` in `BlocProvider<T …>`: the function's own parameter is the one meant.
       const own = declaredTypeParameters(fn, context);
       const cut = fn.qualifiedName.lastIndexOf('::');
-      const owner = cut > 0 && !own.includes(type) ? context.getNodesInFile(fn.filePath).find((n) => DART_TYPE_KINDS.has(n.kind) &&
+      const owner = cut > 0 && !own.includes(type) ? nodesAroundLine(context, fn.filePath, fn.startLine).find((n) => DART_TYPE_KINDS.has(n.kind) &&
         n.qualifiedName === fn.qualifiedName.slice(0, cut) && n.startLine <= fn.startLine && n.endLine >= fn.endLine) : undefined;
       if (!owner || !declaredTypeParameters(owner, context).includes(type)) info = { type, own };
     }
@@ -5872,7 +6943,7 @@ function dartReturnType(fn: Node, typeArgs: string[], context: ResolutionContext
 /** The innermost Dart class, mixin, enum or extension a reference sits in. */
 function dartEnclosingType(ref: UnresolvedRef, context: ResolutionContext): Node | null {
   let own: Node | null = null;
-  for (const n of context.getNodesInFile(ref.filePath)) {
+  for (const n of nodesAroundLine(context, ref.filePath, ref.line)) {
     if (DART_TYPE_KINDS.has(n.kind) && n.startLine <= ref.line && n.endLine >= ref.line && (!own || n.startLine >= own.startLine)) own = n;
   }
   return own;
@@ -6246,7 +7317,7 @@ function dartExtensionOwner(member: Node, context: ResolutionContext): DartExten
   const cut = member.qualifiedName.lastIndexOf('::');
   if (cut > 0) {
     const ownerQn = member.qualifiedName.slice(0, cut);
-    const owner = context.getNodesInFile(member.filePath).find((n) => n.qualifiedName === ownerQn && n.kind === 'class' &&
+    const owner = nodesAroundLine(context, member.filePath, member.startLine).find((n) => n.qualifiedName === ownerQn && n.kind === 'class' &&
       n.startLine <= member.startLine && n.endLine >= member.startLine);
     const decl = owner ? dartExtensionDecl(owner, context) : null;
     if (owner && decl) {
@@ -6813,6 +7884,25 @@ function receiverLink(receiver: string): string {
   return links.length > 1 && /^[A-Z][A-Z0-9_]+$/.test(last) ? links[links.length - 2]! : last;
 }
 
+/**
+ * Is a TS/JS receiver, by its last link, at best an instance of `method`'s
+ * owner, never the owner itself (#3429)? A lower-case name that only
+ * resembles the owner's (`ky` beside `class Ky`, `userService` beside
+ * `UserService`) is: JavaScript looks a member up on the instance's
+ * prototype chain, where no static method is. The owner's own name is the
+ * owner (`Ky.create()`, and `ky.extend()` for a member assigned on a function
+ * `ky`), a capitalised name may be the class under another, and `this`,
+ * `super`, `self` and `x.constructor` are whatever the code around them makes
+ * them.
+ */
+function jsNamesAtBestAnInstance(link: string, method: Node): boolean {
+  if (/^(?:this|super|self|constructor)$/.test(link)) return false;
+  const first = link.charAt(0);
+  if (first === first.toUpperCase()) return false;
+  const cut = method.qualifiedName.lastIndexOf('::');
+  return cut <= 0 || method.qualifiedName.slice(0, cut).split(/::|\./).pop() !== link;
+}
+
 /** The standard-library method names of a language whose receiver-less guesses need the receiver to name the owner. */
 function stdMethodNames(language: string): ReadonlySet<string> | null {
   switch (language) {
@@ -6916,7 +8006,7 @@ function isDartUnnamedExtensionMember(method: Node, context: ResolutionContext):
   const cut = method.qualifiedName.lastIndexOf('::');
   if (cut <= 0) return false;
   const ownerQn = method.qualifiedName.slice(0, cut);
-  const owner = context.getNodesInFile(method.filePath).find((n) => n.qualifiedName === ownerQn && n.kind === 'class' &&
+  const owner = nodesAroundLine(context, method.filePath, method.startLine).find((n) => n.qualifiedName === ownerQn && n.kind === 'class' &&
     n.startLine <= method.startLine && n.endLine >= method.startLine);
   return owner !== undefined && dartExtensionDecl(owner, context)?.named === false;
 }
@@ -7100,7 +8190,7 @@ function kotlinHierarchyAt(ref: UnresolvedRef, context: ResolutionContext): Set<
   const hit = memo.get(ref);
   if (hit) return hit;
   const queue: string[] = [];
-  for (const n of context.getNodesInFile(ref.filePath)) {
+  for (const n of nodesAroundLine(context, ref.filePath, ref.line)) {
     if (n.startLine > ref.line || n.endLine < ref.line) continue;
     if (MEMBER_CLASS_KINDS.has(n.kind)) queue.push(n.name);
     // `fun Foo.bar() { baz() }`: Foo is the implicit receiver.
@@ -7481,8 +8571,7 @@ function swiftHierarchyAt(ref: UnresolvedRef, context: ResolutionContext): Map<s
   const hit = memo.get(ref);
   if (hit) return hit;
   const depths = new Map<string, number>();
-  const queue: Array<[string, number]> = context
-    .getNodesInFile(ref.filePath)
+  const queue: Array<[string, number]> = nodesAroundLine(context, ref.filePath, ref.line)
     .filter((n) => SWIFT_TYPE_KINDS.has(n.kind) && n.startLine <= ref.line && n.endLine >= ref.line)
     .map((n) => [n.name.split('.').pop()!, 0]);
   while (queue.length > 0 && depths.size < 40) {
@@ -7523,7 +8612,7 @@ function nearestSwiftMembers(candidates: Node[], ref: UnresolvedRef, context: Re
   };
   const depths = candidates.map(depthOf).filter((d): d is number => d !== undefined);
   if (depths.length < 2) return candidates;
-  const nearest = Math.min(...depths);
+  const nearest = minOf(depths);
   return candidates.filter((n) => {
     const d = depthOf(n);
     return d === undefined || d === nearest;
@@ -7696,8 +8785,7 @@ function isScalaMemberInScope(n: Node, ref: UnresolvedRef, context: ResolutionCo
   // An imported object's inherited members: `import sttp.client4._` is
   // `package object client4 extends SttpApi`, so `multipart(…)` is SttpApi's.
   if (scalaImportedSupertypes(ref.filePath, imports, context).has(owner)) return true;
-  const around = context
-    .getNodesInFile(ref.filePath)
+  const around = nodesAroundLine(context, ref.filePath, ref.line)
     .filter((t) => SCALA_TYPE_KINDS.has(t.kind) && t.startLine <= ref.line && t.endLine >= ref.line);
   if (around.length === 0) return true;
   const seen = new Set<string>();
@@ -7775,37 +8863,105 @@ function isScalaExtensionMethod(n: Node, context: ResolutionContext): boolean {
  * `val` / `var` / `def`, a lambda or `for` parameter — or null.
  */
 function scalaLocalBinder(name: string, ref: UnresolvedRef, context: ResolutionContext): Node | null {
-  const nodes = context.getNodesInFile(ref.filePath);
-  const innermost = (kinds: ReadonlySet<string>) => nodes
-    .filter((f) => kinds.has(f.kind) && f.startLine <= ref.line && f.endLine >= ref.line)
-    .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine))[0];
-  const fn = innermost(SCALA_FUNCTION_KINDS);
+  if (ref.line < 0) return null;
+  const around = fileScan(context, `scala-scopes\0${ref.filePath}`, () => {
+    const nodes = context.getNodesInFile(ref.filePath);
+    return {
+      functions: narrowestAround(nodes.filter((f) => SCALA_FUNCTION_KINDS.has(f.kind))),
+      types: narrowestAround(nodes.filter((f) => SCALA_TYPE_KINDS.has(f.kind))),
+    };
+  });
+  const fn = around.functions[ref.line];
   // A test suite's body runs in its class: `test("…") { forAll { (e: E, f: A => B) => f(1) } }`.
-  const scope = fn ?? innermost(SCALA_TYPE_KINDS);
+  const scope = fn ?? around.types[ref.line];
   if (!scope) return null;
-  const lines = context.getFileLines?.(ref.filePath) ?? context.readFile(ref.filePath)?.split('\n') ?? [];
-  const text = lines.slice(scope.startLine - 1, ref.line).join('\n');
   const n = escapeRegExp(name);
-  const binder = new RegExp(`(?:[(,\\[]\\s*(?:implicit\\s+|using\\s+)?${n}\\s*:)|(?:\\b(?:val|var|def|lazy\\s+val)\\s+${n}\\b)|(?:(?<![\\w$.])${n}\\s*(?:=>|<-))|(?:\\(\\s*${n}\\s*(?:,[^)]*)?\\)\\s*=>)`, 'g');
-  if (fn) return binder.test(text) ? fn : null;
+  const binder = (): RegExp => new RegExp(`(?:[(,\\[]\\s*(?:implicit\\s+|using\\s+)?${n}\\s*:)|(?:\\b(?:val|var|def|lazy\\s+val)\\s+${n}\\b)|(?:(?<![\\w$.])${n}\\s*(?:=>|<-))|(?:\\(\\s*${n}\\s*(?:,[^)]*)?\\)\\s*=>)`, 'g');
+  const code = scalaScopeCode(scope, ref.filePath, context);
+  const last = Math.min(ref.line, scope.startLine - 1 + code.lineEnds.length) - scope.startLine;
+  if (last < 0) return null;
+  if (fn) {
+    // Every way the pattern matches ends on what it read, so a binder in the
+    // function's lines through one line is one through any later line: the
+    // first such line is found by halving, once for the function and the name.
+    const first = fileScan(context, `scala-binder\0${ref.filePath}\0${scope.startLine}\0${scope.endLine}\0${name}`, () => {
+      const through = (index: number): boolean => binder().test(code.text.slice(0, code.lineEnds[index]!));
+      let at = code.lineEnds.length - 1;
+      if (!through(at)) return Infinity;
+      let before = -1;
+      while (at - before > 1) {
+        const mid = (at + before) >> 1;
+        if (through(mid)) at = mid;
+        else before = mid;
+      }
+      return at;
+    });
+    return last >= first ? fn : null;
+  }
   // In a class body, a binder counts only inside a block still open at the site —
   // not a sibling test's `val f`, not the class's own members at its body's depth.
-  const blockAt: number[] = new Array(text.length);
+  // Such a block lies inside the outermost one still open there, so only the
+  // text from that one's brace is read: from the `)` before it, which no
+  // match of the pattern reaches across.
+  const outer = code.openBlock[last]!;
+  if (outer < 0) return null;
+  const end = code.lineEnds[last]!;
+  const text = code.text.slice(0, end);
+  const blockAt: number[] = new Array(end - outer);
   const open: number[] = [];
-  let next = 0;
-  let depth = 0;
-  for (let i = 0; i < text.length; i++) {
+  for (let i = outer; i < end; i++) {
     const ch = text[i];
-    if (ch === '{') { open.push(++next); depth++; }
-    else if (ch === '}') { open.pop(); depth--; }
-    blockAt[i] = open.length > 1 ? open[open.length - 1]! : 0;
+    if (ch === '{') open.push(i);
+    else if (ch === '}') open.pop();
+    blockAt[i - outer] = open[open.length - 1] ?? -1;
   }
-  const live = new Set(open.slice(1));
-  for (const m of text.matchAll(binder)) {
-    const block = blockAt[m.index!] ?? 0;
-    if (block !== 0 && live.has(block)) return scope;
+  const live = new Set(open);
+  const pattern = binder();
+  pattern.lastIndex = text.lastIndexOf(')', outer) + 1;
+  for (let m = pattern.exec(text); m; m = pattern.exec(text)) {
+    if (m.index > outer && live.has(blockAt[m.index - outer]!)) return scope;
   }
   return null;
+}
+
+/** Per context: the text of the Scala scopes scalaLocalBinder read last, most recent last. */
+const SCALA_SCOPE_CODE = new WeakMap<ResolutionContext, Map<string, { text: string; lineEnds: number[]; openBlock: Int32Array }>>();
+
+/**
+ * A Scala scope's lines as one text, where each line ends in it, and for each
+ * line where the second-outermost `{` still open at its end stands (-1 for
+ * none): the outermost block inside the scope's own body.
+ */
+function scalaScopeCode(scope: Node, filePath: string, context: ResolutionContext): { text: string; lineEnds: number[]; openBlock: Int32Array } {
+  let scopes = SCALA_SCOPE_CODE.get(context);
+  if (!scopes) SCALA_SCOPE_CODE.set(context, (scopes = new Map()));
+  const key = `${filePath}\0${scope.startLine}\0${scope.endLine}`;
+  let own = scopes.get(key);
+  if (own) {
+    scopes.delete(key);
+  } else {
+    const lines = (context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split('\n') ?? [])
+      .slice(scope.startLine - 1, scope.endLine);
+    let end = -1;
+    const lineEnds = lines.map((line) => (end += line.length + 1));
+    const text = lines.join('\n');
+    const openBlock = new Int32Array(lines.length);
+    const open: number[] = [];
+    let at = 0;
+    for (let i = 0; i < lines.length; i++) {
+      for (; at < lineEnds[i]!; at++) {
+        const ch = text[at];
+        if (ch === '{') open.push(at);
+        else if (ch === '}') open.pop();
+      }
+      openBlock[i] = open.length > 1 ? open[1]! : -1;
+      at++;
+    }
+    own = { text, lineEnds, openBlock };
+    if (scopes.size >= JS_FN_CODE_KEEP) scopes.delete(scopes.keys().next().value!);
+  }
+  scopes.set(key, own);
+  return own;
 }
 
 const SCALA_FUNCTION_KINDS: ReadonlySet<string> = new Set(['method', 'function']);
@@ -7928,11 +9084,20 @@ function isCsharpMemberInScope(n: Node, ref: UnresolvedRef, context: ResolutionC
   if (cut < 0 || !hasNoReceiverOnLine(ref, context)) return true;
   const owner = n.qualifiedName.slice(0, cut).split(/::|\./).pop()!;
   if (csharpStaticUsings(ref.filePath, context).has(owner)) return true;
-  const around = context
-    .getNodesInFile(ref.filePath)
+  return csharpTypesAround(ref, context, owner) !== false;
+}
+
+/**
+ * Whether the C# type named `owner` is one written around `ref` (an enclosing
+ * type, outer ones included) or a base of theirs: the types whose members a
+ * bare name, or one after `this.` / `base.`, reaches. Undefined when no type
+ * declaration around the reference was recovered, so there is nothing to
+ * judge by.
+ */
+function csharpTypesAround(ref: UnresolvedRef, context: ResolutionContext, owner: string): boolean | undefined {
+  const around = nodesAroundLine(context, ref.filePath, ref.line)
     .filter((t) => CSHARP_TYPE_KINDS.has(t.kind) && t.startLine <= ref.line && t.endLine >= ref.line);
-  // No type around the name: the declaration wasn't recovered — nothing to judge by.
-  if (around.length === 0) return true;
+  if (around.length === 0) return undefined;
   const seen = new Set<string>();
   const queue = around.map((t) => t.name);
   while (queue.length > 0 && seen.size < 40) {
@@ -7943,6 +9108,34 @@ function isCsharpMemberInScope(n: Node, ref: UnresolvedRef, context: ResolutionC
     queue.push(...csharpSupertypesOf(name, context));
   }
   return false;
+}
+
+/**
+ * A C# call written on what a bare call returns — `GetMailer().Send("c")`,
+ * `this.GetMailer().Send("c")` — encoded `GetMailer().Send` (#2906). C# reads
+ * the bare call as one of a method of the types around it or their bases, or
+ * of a `using static` type (not after `this.` / `base.`). The receiver is the
+ * type that method's declaration returns, and the call is to that type's
+ * method or to nothing (resolveMethodOnType checks it is there). Null when no
+ * such method is found, or the ones found don't declare one return type.
+ */
+function matchCsharpCallResultCall(inner: string, method: string, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+  const self = /^(?:this|base)\s*\.\s*/.exec(inner);
+  // A generic method's type arguments are no part of its name (`Get<Mailer>`).
+  const name = (self ? inner.slice(self[0].length) : inner).replace(/<[\s\S]*>$/, '');
+  if (!/^[A-Za-z_]\w*$/.test(name)) return null;
+  const statics = self ? new Set<string>() : csharpStaticUsings(ref.filePath, context);
+  const returnTypes = new Set<string>();
+  for (const n of context.getNodesByName(name)) {
+    if (n.language !== 'csharp' || n.kind !== 'method' || !n.returnType) continue;
+    const cut = n.qualifiedName.lastIndexOf('::');
+    if (cut < 0) continue;
+    const owner = n.qualifiedName.slice(0, cut).split(/::|\./).pop()!;
+    if (statics.has(owner) || csharpTypesAround(ref, context, owner) === true) returnTypes.add(n.returnType);
+  }
+  if (returnTypes.size !== 1) return null;
+  const ret = [...returnTypes][0]!;
+  return resolveMethodOnType(ret, method, ref, context, 0.85, 'instance-method', importedFqnOf(ret, ref, context));
 }
 
 /** The simple names a C# type's declarations (every `partial` one) derive from. */
@@ -8015,7 +9208,7 @@ function csharpProjectStaticUsings(dir: string, context: ResolutionContext, memo
     if (!/\.(?:csproj|props)$/i.test(entry)) continue;
     let text = '';
     try {
-      text = fs.readFileSync(path.join(context.getProjectRoot(), dir === '.' ? '' : dir, entry), 'utf8');
+      text = readRegularFileSync(path.join(context.getProjectRoot(), dir === '.' ? '' : dir, entry), 'utf8');
     } catch {
       continue;
     }
@@ -8081,7 +9274,7 @@ function csharpProjectUsings(dir: string, context: ResolutionContext, memo: Map<
     if (!/\.(?:csproj|props)$/i.test(entry)) continue;
     let text = '';
     try {
-      text = fs.readFileSync(path.join(context.getProjectRoot(), root ? '' : dir, entry), 'utf8');
+      text = readRegularFileSync(path.join(context.getProjectRoot(), root ? '' : dir, entry), 'utf8');
     } catch {
       continue;
     }
@@ -8251,7 +9444,7 @@ function isCsharpNestedTypeInScope(n: Node, ref: UnresolvedRef, context: Resolut
   const ownerType = context.getNodesInFile(n.filePath).find((p) => CSHARP_TYPE_KINDS.has(p.kind) && p.qualifiedName === owner);
   // Declared in a namespace, not a type.
   if (!ownerType) return true;
-  const enclosing = context.getNodesInFile(ref.filePath)
+  const enclosing = nodesAroundLine(context, ref.filePath, ref.line)
     .filter((p) => CSHARP_TYPE_KINDS.has(p.kind) && p.startLine <= ref.line && p.endLine >= ref.line);
   if (enclosing.some((p) => p.qualifiedName === owner || p.qualifiedName.startsWith(`${owner}::`))) return true;
   // Inherited: a type around the ref derives from the owner (`class SourceA :
@@ -8336,14 +9529,13 @@ function objcCallShape(ref: UnresolvedRef, context: ResolutionContext): 'c-call'
  * the class they extend). Null outside any class.
  */
 function objcHierarchyAt(ref: UnresolvedRef, context: ResolutionContext): Set<string> | null {
-  const inFile = context.getNodesInFile(ref.filePath);
-  let here = inFile
+  let here = nodesAroundLine(context, ref.filePath, ref.line)
     .filter((c) => c.kind === 'class' && c.startLine <= ref.line && c.endLine >= ref.line)
     .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine))[0]?.name;
   // An `@implementation` whose range the index lost still names its class in
   // its methods: `SDWebImageDownloaderDecryptor::initWithBlock:`.
   if (!here) {
-    const method = inFile.find((c) => c.kind === 'method' && c.startLine <= ref.line && c.endLine >= ref.line && c.qualifiedName.includes('::'));
+    const method = nodesAroundLine(context, ref.filePath, ref.line).find((c) => c.kind === 'method' && c.startLine <= ref.line && c.endLine >= ref.line && c.qualifiedName.includes('::'));
     here = method?.qualifiedName.slice(0, method.qualifiedName.lastIndexOf('::'));
   }
   if (!here) return null;
@@ -8837,6 +10029,67 @@ function readNoReceiverOnLine(ref: UnresolvedRef, context: ResolutionContext): b
 
 const RUBY_ANCESTRY = new WeakMap<ResolutionContext, Map<string, Set<string>>>();
 
+/** A Ruby test suite's folder, `test/` (minitest) or `spec/` (RSpec), at the start of a path or after a `/`. */
+const RUBY_SUITE_DIR = /(?:^|\/)(?:tests?|specs?)\//;
+/** The folders a Ruby library or app keeps its own code in. */
+const RUBY_CODE_DIR = /(?:^|\/)(?:lib|app)\//;
+
+/** rubyTestSuite's answers by path: it is asked of every candidate a Ruby lookup weighs. */
+const RUBY_TEST_SUITES = new Map<string, string | null>();
+
+/**
+ * The test suite a Ruby file runs in: its path up to the first `test`,
+ * `tests`, `spec` or `specs` folder, or null for a file in none (production
+ * code, and the test helpers a library ships, like `lib/…/testing/`). A
+ * folder of that name inside `lib/` or `app/` is code: railties'
+ * `lib/rails/commands/test/` is the `rails test` command.
+ */
+function rubyTestSuite(filePath: string): string | null {
+  const hit = RUBY_TEST_SUITES.get(filePath);
+  if (hit !== undefined) return hit;
+  const m = RUBY_SUITE_DIR.exec(filePath);
+  const suite = m && !RUBY_CODE_DIR.test(filePath.slice(0, m.index + 1)) ? filePath.slice(0, m.index + m[0].length - 1) : null;
+  RUBY_TEST_SUITES.set(filePath, suite);
+  return suite;
+}
+
+/**
+ * Whether a Ruby declaration is one that code in `filePath` runs with. What a
+ * test suite declares exists only in that suite's runs: rails' activemodel
+ * tests load their own `Topic`, never activerecord's `Topic < ActiveRecord::Base`,
+ * and production code none of them. The test helpers a library ships
+ * (`ActiveSupport::Testing::Assertions`, `ActionView::TestCase`) are no suite's.
+ */
+export function isRubyDeclarationVisible(decl: Node, filePath: string): boolean {
+  const suite = rubyTestSuite(decl.filePath);
+  return suite === null || suite === rubyTestSuite(filePath);
+}
+
+/** isRubyDeclarationVisible from `filePath`, its suite read once, for a filter over many candidates. */
+function rubyVisibleFrom(filePath: string): (decl: Node) => boolean {
+  const here = rubyTestSuite(filePath);
+  return (decl) => {
+    const suite = rubyTestSuite(decl.filePath);
+    return suite === null || suite === here;
+  };
+}
+
+/** Which declarations code in `filePath` runs with (isRubyDeclarationVisible), as a memo key. */
+function rubyRunOf(filePath: string): string {
+  return rubyTestSuite(filePath) ?? '';
+}
+
+/**
+ * The Ruby classes and modules of the qualified name `qn`. One written from
+ * the top level, `class ::ApplicationController`, is indexed with its `::`
+ * (`::ApplicationController`, or `Outer::::Foo` inside a namespace), and is
+ * the top-level constant all the same.
+ */
+function rubyNamespacesNamed(qn: string, context: ResolutionContext): Node[] {
+  const found = context.getNodesByQualifiedName(qn).filter(isRubyNamespace);
+  return qn.includes('::') ? found : [...found, ...context.getNodesByName(`::${qn}`).filter(isRubyNamespace)];
+}
+
 /**
  * Whether a bare Ruby call written inside a class body can mean `method`: a
  * receiver-less call is a call on `self`, so it reaches the class's own
@@ -8851,12 +10104,50 @@ const RUBY_ANCESTRY = new WeakMap<ResolutionContext, Map<string, Set<string>>>()
 function isRubyMethodInScope(method: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
   const cut = method.qualifiedName.lastIndexOf('::');
   if (cut < 0) return true;
-  const here = context
-    .getNodesInFile(ref.filePath)
-    .filter((n) => (n.kind === 'class' || n.kind === 'module') && n.startLine <= ref.line && n.endLine >= ref.line)
-    .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine))[0];
+  const here = rubyInnermostScope(ref, context);
   if (!here || here.kind !== 'class') return true;
-  return rubyAncestry(here.qualifiedName, context).has(method.qualifiedName.slice(0, cut));
+  return isRubyDeclarationVisible(method, ref.filePath) &&
+    rubyAncestry(here.qualifiedName, context, false, ref.filePath).has(method.qualifiedName.slice(0, cut));
+}
+
+/**
+ * Of the methods a bare Ruby call in an instance method can mean, the one
+ * Ruby runs: a bare call is a call on `self`, and Ruby takes the method from
+ * the first of the class's ancestors that declares it. rails' `render` in an
+ * `ActionView::TestCase` is `TestCase::Behavior`'s, which comes before the
+ * `RenderingHelper` that `Behavior` includes. Only when that order holds
+ * whatever order the files load in: the first owner has every other one among
+ * its own ancestors. Two modules mixed into one class from two files
+ * (actionpack's tests reopen `ActionController::TestCase` to include
+ * `SharedRoutes`) leave the choice to the other rules. Null when the call is
+ * in no instance method of a class, or no candidate is a method of its
+ * ancestry.
+ */
+function rubyFirstInAncestry(candidates: Node[], ref: UnresolvedRef, context: ResolutionContext): Node | null {
+  if (candidates.length < 2) return null;
+  const caller = context.getNodeById?.(ref.fromNodeId);
+  if (!caller || caller.kind !== 'method' || caller.language !== 'ruby' || caller.isStatic === true) return null;
+  const here = rubyInnermostScope(ref, context);
+  if (!here || here.kind !== 'class') return null;
+  // One the reference may not link to (production code to a test helper's
+  // `test_case.rb`, a test to another suite's) is out of the running.
+  const byOwner = new Map<string, Node[]>();
+  for (const c of candidates) {
+    const cut = c.qualifiedName.lastIndexOf('::');
+    if (c.kind !== 'method' || c.isStatic === true || cut < 0) return null;
+    if (!isVisibleAcrossFiles(c, ref, context) || !isRubyDeclarationVisible(c, ref.filePath)) continue;
+    const owner = c.qualifiedName.slice(0, cut);
+    byOwner.set(owner, [...(byOwner.get(owner) ?? []), c]);
+  }
+  for (const owner of rubyAncestry(here.qualifiedName, context, true, ref.filePath)) {
+    const methods = byOwner.get(owner);
+    if (!methods) continue;
+    const below = rubyAncestry(owner, context, true, ref.filePath);
+    return [...byOwner.keys()].every((other) => below.has(other))
+      ? methods.find((m) => m.filePath === ref.filePath) ?? methods[0]!
+      : null;
+  }
+  return null;
 }
 
 /**
@@ -8893,6 +10184,8 @@ interface RubyMixins {
   prepended: string[];
   included: string[];
   extended: string[];
+  /** What a concern's `included do … end` extends the class that includes it with. */
+  extendedWhenIncluded: string[];
   superclass: string | null;
 }
 
@@ -8908,20 +10201,39 @@ function rubyMixinsOf(decl: Node, context: ResolutionContext): RubyMixins {
   const hit = memo.get(decl.id);
   if (hit) return hit;
   const q = decl.qualifiedName;
-  const found: RubyMixins = { prepended: [], included: [], extended: [], superclass: null };
+  const found: RubyMixins = { prepended: [], included: [], extended: [], extendedWhenIncluded: [], superclass: null };
   const lines = context.getFileLines?.(decl.filePath) ?? context.readFile(decl.filePath)?.split(/\r?\n/) ?? [];
   const sup = /^\s*class\s+[\w:]+\s*<\s*(::)?([A-Z][\w:]*)/.exec(lines[decl.startLine - 1] ?? '');
   if (sup) found.superclass = rubyConstantQn(sup[2]!, sup[1] || !q.includes('::') ? '' : q.slice(0, q.lastIndexOf('::')), context);
   const nested = context.getNodesInFile(decl.filePath).filter((n) => (n.kind === 'class' || n.kind === 'module') && n.id !== decl.id &&
     n.startLine > decl.startLine && n.endLine < decl.endLine);
+  const inNested = (i: number): boolean => nested.some((n) => n.startLine <= i + 1 && n.endLine >= i + 1);
+  // The `end` of the `included do` block the loop is in, -1 outside one: a
+  // concern's block runs in the class that includes it, so what it `extend`s
+  // there gives that class class methods (ActiveModel's `Validations` brings
+  // `validates_length_of` from `HelperMethods` so).
+  let includedEnd = -1;
   for (let i = decl.startLine; i < decl.endLine && i < lines.length; i++) {
+    if (i === includedEnd) includedEnd = -1;
+    const opener = includedEnd < 0 ? /^(\s*)included\s+do\b/.exec(lines[i]!) : null;
+    if (opener && !inNested(i)) {
+      const close = new RegExp(`^${opener[1]}end\\b`);
+      for (let j = i + 1; j < decl.endLine - 1 && j < lines.length; j++) {
+        if (close.test(lines[j]!)) {
+          includedEnd = j;
+          break;
+        }
+      }
+      continue;
+    }
     // A module a call returns (`include RouteSet.new.tap { … }.url_helpers`,
     // actionpack's tests) is no mixin of the constant the call starts at.
     const mix = /^\s*(include|extend|prepend)\s+([A-Z:][\w:]*(?:\s*,\s*[A-Z:][\w:]*)*)(?![\w:]|\s*[.(])/.exec(lines[i]!);
-    if (!mix || nested.some((n) => n.startLine <= i + 1 && n.endLine >= i + 1)) continue;
+    if (!mix || inNested(i)) continue;
     const names = mix[2]!.split(/\s*,\s*/).map((name) => name.startsWith('::') ? rubyConstantQn(name.slice(2), '', context) : rubyConstantQn(name, q, context));
     const list = mix[1] === 'include' ? found.included : mix[1] === 'prepend' ? found.prepended : found.extended;
     list.unshift(...names);
+    if (mix[1] === 'extend' && includedEnd > i) found.extendedWhenIncluded.unshift(...names);
   }
   memo.set(decl.id, found);
   return found;
@@ -8931,12 +10243,13 @@ function rubyMixinsOf(decl: Node, context: ResolutionContext): RubyMixins {
  * A Ruby class's qualified name, those of its superclasses, and of every
  * module mixed into any of them, in the order Ruby looks a method up. For
  * what an instance answers (`instance`), a module the class `extend`s is
- * left out: its methods are the class's own.
+ * left out: its methods are the class's own. Read `from` a file, only the
+ * declarations that file runs with count (isRubyDeclarationVisible).
  */
-export function rubyAncestry(qn: string, context: ResolutionContext, instance = false): Set<string> {
+export function rubyAncestry(qn: string, context: ResolutionContext, instance = false, from?: string): Set<string> {
   let memo = RUBY_ANCESTRY.get(context);
   if (!memo) RUBY_ANCESTRY.set(context, (memo = new Map()));
-  const key = instance ? `instance ${qn}` : qn;
+  const key = `${instance ? 'instance ' : ''}${from === undefined ? '' : `${rubyRunOf(from)}\0`}${qn}`;
   const hit = memo.get(key);
   if (hit) return hit;
   const seen = new Set<string>();
@@ -8944,8 +10257,8 @@ export function rubyAncestry(qn: string, context: ResolutionContext, instance = 
   const visit = (q: string): void => {
     if (seen.has(q) || seen.size >= 250) return;
     seen.add(q);
-    const mixins = context.getNodesByQualifiedName(q)
-      .filter((decl) => decl.language === 'ruby' && (decl.kind === 'class' || decl.kind === 'module'))
+    const mixins = rubyNamespacesNamed(q, context)
+      .filter((decl) => from === undefined || isRubyDeclarationVisible(decl, from))
       .map((decl) => rubyMixinsOf(decl, context));
     for (const m of mixins) m.prepended.forEach(visit);
     order.add(q);
@@ -8974,8 +10287,8 @@ function rubyInstanceMethodOf(typeName: string, name: string, ref: UnresolvedRef
   const classes = context.getNodesByQualifiedName(looked).some(isRubyNamespace) ? [looked]
     : [...new Set(context.getNodesByName(typeName.split('::').pop()!).filter(isRubyNamespace).map((n) => n.qualifiedName))];
   for (const qn of classes) {
-    for (const owner of rubyAncestry(qn, context, true)) {
-      const methods = rubyMethodsOf(owner, name, context);
+    for (const owner of rubyAncestry(qn, context, true, ref.filePath)) {
+      const methods = rubyMethodsOf(owner, name, context, ref.filePath);
       if (methods.length > 0) return rubyMethodsOfKindFirst(methods, 'instance')[0]!;
     }
   }
@@ -8984,8 +10297,12 @@ function rubyInstanceMethodOf(typeName: string, name: string, ref: UnresolvedRef
 
 const RUBY_METHOD_OWNERS = new WeakMap<ResolutionContext, Map<string, Map<string, Node[]>>>();
 
-/** The Ruby methods `name` of the class or module `owner`. A walk up a class's ancestors asks this of each one, for each method name. */
-export function rubyMethodsOf(owner: string, name: string, context: ResolutionContext): Node[] {
+/**
+ * The Ruby methods `name` of the class or module `owner`, only those code in
+ * `from` runs with when given. A walk up a class's ancestors asks this of
+ * each one, for each method name.
+ */
+export function rubyMethodsOf(owner: string, name: string, context: ResolutionContext, from?: string): Node[] {
   let memo = RUBY_METHOD_OWNERS.get(context);
   if (!memo) RUBY_METHOD_OWNERS.set(context, (memo = new Map()));
   let owners = memo.get(name);
@@ -9001,7 +10318,8 @@ export function rubyMethodsOf(owner: string, name: string, context: ResolutionCo
       else owners.set(of, [n]);
     }
   }
-  return owners.get(owner) ?? [];
+  const methods = owners.get(owner) ?? [];
+  return from === undefined || methods.length === 0 ? methods : methods.filter((n) => isRubyDeclarationVisible(n, from));
 }
 
 function isRubyNamespace(n: Node): boolean {
@@ -9012,6 +10330,11 @@ const RUBY_FILE_SCOPES = new WeakMap<ResolutionContext, Map<string, Node[]>>();
 
 /** The qualified name of the innermost class or module around `ref`, or '' at the top of its file. */
 function rubyScopeAt(ref: UnresolvedRef, context: ResolutionContext): string {
+  return rubyInnermostScope(ref, context)?.qualifiedName ?? '';
+}
+
+/** The classes and modules of `ref`'s file, smallest first (a file's are read once). */
+function rubyFileScopes(ref: UnresolvedRef, context: ResolutionContext): Node[] {
   let memo = RUBY_FILE_SCOPES.get(context);
   if (!memo) RUBY_FILE_SCOPES.set(context, (memo = new Map()));
   let scopes = memo.get(ref.filePath);
@@ -9020,8 +10343,25 @@ function rubyScopeAt(ref: UnresolvedRef, context: ResolutionContext): string {
       .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine));
     memo.set(ref.filePath, scopes);
   }
-  return scopes.find((n) => n.startLine <= ref.line && n.endLine >= ref.line)?.qualifiedName ?? '';
+  return scopes;
 }
+
+/** The innermost class or module around `ref`, if any. */
+function rubyInnermostScope(ref: UnresolvedRef, context: ResolutionContext): Node | undefined {
+  return rubyFileScopes(ref, context).find((n) => n.startLine <= ref.line && n.endLine >= ref.line);
+}
+
+/**
+ * The classes and modules written around `ref`, innermost first: Ruby's
+ * `Module.nesting` there. A compact `class ActivityPub::Activity::Create`
+ * opens that class alone, not `ActivityPub` around it.
+ */
+function rubyNestingAt(ref: UnresolvedRef, context: ResolutionContext): Node[] {
+  return rubyFileScopes(ref, context).filter((n) => n.startLine <= ref.line && n.endLine >= ref.line);
+}
+
+/** rubyClassMethodOf's answers by run, class and name: rails' tests call `Topic.create` hundreds of times. */
+const RUBY_CLASS_METHODS = new WeakMap<ResolutionContext, Map<string, Node | null>>();
 
 /**
  * The class method `name` a Ruby class answers past its own: up its
@@ -9029,15 +10369,28 @@ function rubyScopeAt(ref: UnresolvedRef, context: ResolutionContext): string {
  * them `extend`s, or of the `ClassMethods` a module they include brings along
  * (ActiveSupport::Concern). Never an instance method of a module they
  * include, nor a `def self.` of one, which stays that module's:
- * rails' `Topic.create` is no `Reflection.create`.
+ * rails' `Topic.create` is no `Reflection.create`. Read `from` a file, only
+ * the declarations that file runs with count (isRubyDeclarationVisible).
  */
-export function rubyClassMethodOf(qn: string, name: string, context: ResolutionContext): Node | null {
+export function rubyClassMethodOf(qn: string, name: string, context: ResolutionContext, from?: string): Node | null {
+  let memo = RUBY_CLASS_METHODS.get(context);
+  if (!memo) RUBY_CLASS_METHODS.set(context, (memo = new Map()));
+  // Of the file it's asked from, only the run it's in changes the answer.
+  const key = `${from === undefined ? '' : `${rubyRunOf(from)}\0`}${qn}\0${name}`;
+  const hit = memo.get(key);
+  if (hit !== undefined) return hit;
+  const found = findRubyClassMethod(qn, name, context, from);
+  memo.set(key, found);
+  return found;
+}
+
+function findRubyClassMethod(qn: string, name: string, context: ResolutionContext, from?: string): Node | null {
   const named = (owner: string, isStatic: boolean): Node | undefined =>
-    rubyMethodsOf(owner, name, context).find((n) => (n.isStatic === true) === isStatic);
+    rubyMethodsOf(owner, name, context, from).find((n) => (n.isStatic === true) === isStatic);
   const seen = new Set<string>();
   for (let cls: string | null = qn; cls !== null && !seen.has(cls);) {
     seen.add(cls);
-    const decls: Node[] = context.getNodesByQualifiedName(cls).filter(isRubyNamespace);
+    const decls: Node[] = rubyNamespacesNamed(cls, context).filter((d) => from === undefined || isRubyDeclarationVisible(d, from));
     if (cls !== qn) {
       const own = named(cls, true);
       if (own) return own;
@@ -9045,13 +10398,24 @@ export function rubyClassMethodOf(qn: string, name: string, context: ResolutionC
     for (const decl of decls) {
       const mixins = rubyMixinsOf(decl, context);
       for (const module of mixins.extended) {
-        for (const owner of rubyAncestry(module, context, true)) {
+        for (const owner of rubyAncestry(module, context, true, from)) {
           const method = named(owner, false);
           if (method) return method;
         }
       }
       for (const module of mixins.included) {
-        for (const owner of rubyAncestry(module, context, true)) {
+        for (const owner of rubyAncestry(module, context, true, from)) {
+          // A concern extends the class with its `included do` block's
+          // modules after its `ClassMethods`, so they are asked first.
+          for (const extra of context.getNodesByQualifiedName(owner)) {
+            if (!isRubyNamespace(extra) || (from !== undefined && !isRubyDeclarationVisible(extra, from))) continue;
+            for (const extension of rubyMixinsOf(extra, context).extendedWhenIncluded) {
+              for (const up of rubyAncestry(extension, context, true, from)) {
+                const method = named(up, false);
+                if (method) return method;
+              }
+            }
+          }
           const method = named(`${owner}::ClassMethods`, false);
           if (method) return method;
         }
@@ -9068,11 +10432,11 @@ export function rubyClassMethodOf(qn: string, name: string, context: ResolutionC
  * Ruby's constant lookup. A base's bare name finds a namesake's method:
  * `ActiveRecord::Base` is every `Base` in rails.
  */
-function rubyAncestorMethod(qn: string, name: string, context: ResolutionContext, kind?: RubyMethodKind): Node | null {
-  if (kind === 'class') return rubyClassMethodOf(qn, name, context);
-  for (const owner of rubyAncestry(qn, context)) {
+function rubyAncestorMethod(qn: string, name: string, context: ResolutionContext, kind?: RubyMethodKind, from?: string): Node | null {
+  if (kind === 'class') return rubyClassMethodOf(qn, name, context, from);
+  for (const owner of rubyAncestry(qn, context, false, from)) {
     if (owner === qn) continue;
-    const methods = rubyMethodsOf(owner, name, context);
+    const methods = rubyMethodsOf(owner, name, context, from);
     // A module's `def self.` stays the module's: rails' `topic.create` is no
     // `Reflection.create`.
     const reached = methods.find((n) => n.isStatic !== true) ??
@@ -9089,6 +10453,203 @@ export function rubyConstantQn(name: string, scope: string, context: ResolutionC
     if (context.getNodesByQualifiedName(qn).some((n) => n.language === 'ruby' && (n.kind === 'class' || n.kind === 'module'))) return qn;
     if (!prefix) return name;
   }
+}
+
+/**
+ * The declarations of the class or module a bare Ruby constant names where
+ * `ref` is written, found the way Ruby's lookup finds it: in the namespaces
+ * around the reference, innermost first, then in the ancestors of the
+ * innermost one (a constant of a module its class includes), then at the
+ * top level; at each place, only the declarations the file runs with
+ * (isRubyDeclarationVisible). Undefined when what the lookup finds first is
+ * a value (`Key = ActiveRecord::Key`), or nothing the project declares; an
+ * empty list when the project declares the constant only where that run
+ * never looks: rails' railties tests load none of the other gems' `Topic`.
+ * `place.othersHidden` says whether the place the declarations were found at
+ * also holds ones another run declares.
+ */
+export function rubyBareConstantDeclarations(
+  name: string, ref: UnresolvedRef, context: ResolutionContext, place?: { othersHidden: boolean },
+): Node[] | undefined {
+  const pool = rubyConstantsEnding(name, context);
+  // No class, module or value of the name anywhere: no place has it.
+  if (pool !== null && pool.byQn.size === 0) return undefined;
+  const visible = rubyVisibleFrom(ref.filePath);
+  let hidden = false;
+  const at = (qn: string): Node[] | 'value' | null => {
+    let found: Node[];
+    if (pool === null) {
+      found = [...rubyNamespacesNamed(qn, context),
+        ...context.getNodesByQualifiedName(qn).filter((n) => n.language === 'ruby' && (n.kind === 'variable' || n.kind === 'constant'))];
+    } else {
+      const exact = pool.byQn.get(qn) ?? [];
+      found = qn.includes('::') ? exact
+        : [...exact.filter(isRubyNamespace), ...pool.topLevel, ...exact.filter((n) => !isRubyNamespace(n))];
+    }
+    if (found.length === 0) return null;
+    const seen = found.filter((n) => visible(n) && isLexicallyReachable(n, ref, context));
+    if (seen.length === 0) {
+      hidden = true;
+      return null;
+    }
+    if (place) place.othersHidden = found.some((n) => !visible(n));
+    return seen.some(isRubyNamespace) ? seen.filter(isRubyNamespace) : 'value';
+  };
+  // The constant in the class or module `owner`; none where nothing of the
+  // name is declared.
+  const inside = (owner: string): Node[] | 'value' | null =>
+    pool !== null && !pool.owners.has(owner) ? null : at(`${owner}::${name}`);
+  const nesting = rubyNestingAt(ref, context);
+  const scope = nesting[0]?.qualifiedName ?? '';
+  for (const n of nesting) {
+    const found = inside(n.qualifiedName);
+    if (found !== null) return found === 'value' ? undefined : found;
+  }
+  if (scope) {
+    for (const owner of rubyAncestry(scope, context, true, ref.filePath)) {
+      if (owner === scope) continue;
+      const found = inside(owner);
+      if (found !== null) return found === 'value' ? undefined : found;
+    }
+  }
+  const found = at(name);
+  if (found !== null) return found === 'value' ? undefined : found;
+  return hidden ? [] : undefined;
+}
+
+/** The kinds of node a Ruby constant names: a class or module, or a value (`Key = ActiveRecord::Key`). */
+const RUBY_CONSTANT_KINDS: readonly Node['kind'][] = ['class', 'module', 'variable', 'constant'];
+
+/** Per context, the names with a `::` (a compact `class A::B`, a `class ::B`) of Ruby classes, modules and values, by their last segment; null when the context lists no names. */
+const RUBY_CONSTANT_NAMES = new WeakMap<ResolutionContext, Map<string, Set<string>> | null>();
+const RUBY_CONSTANTS_ENDING = new WeakMap<ResolutionContext, Map<string, RubyConstantsEnding>>();
+
+/** The Ruby classes, modules and values whose qualified names end in one constant's name. */
+interface RubyConstantsEnding {
+  /** By qualified name: its classes and modules, then its values, each in the order a lookup by qualified name returns them. */
+  byQn: Map<string, Node[]>;
+  /** The classes and modules written from the top level (`class ::B`), as rubyNamespacesNamed adds them to `B`. */
+  topLevel: Node[];
+  /** The qualified names of the classes and modules that declare one, `A` for `A::B`. */
+  owners: Set<string>;
+}
+
+/**
+ * Every Ruby class, module and value whose qualified name ends in the
+ * constant `name`: the nodes named `name`, and those a compact `class A::B`
+ * or a `class ::B` names whole. A constant lookup tries a place for each
+ * class and module around the reference and for each ancestor of the
+ * innermost one, dozens for a reference in a rails model; read once, these
+ * answer every place without a query. Null when the context lists no names,
+ * for the lookup to query each place.
+ */
+function rubyConstantsEnding(name: string, context: ResolutionContext): RubyConstantsEnding | null {
+  let names = RUBY_CONSTANT_NAMES.get(context);
+  if (names === undefined) {
+    const all = context.getNodeNamesOfKinds?.('ruby', RUBY_CONSTANT_KINDS);
+    names = all ? new Map() : null;
+    for (const n of all ?? []) {
+      const cut = n.lastIndexOf('::');
+      if (cut < 0) continue;
+      const last = n.slice(cut + 2);
+      const list = names!.get(last);
+      if (list) list.add(n);
+      else names!.set(last, new Set([n]));
+    }
+    RUBY_CONSTANT_NAMES.set(context, names);
+  }
+  if (names === null) return null;
+  let memo = RUBY_CONSTANTS_ENDING.get(context);
+  if (!memo) RUBY_CONSTANTS_ENDING.set(context, (memo = new Map()));
+  const hit = memo.get(name);
+  if (hit) return hit;
+  const byQn = new Map<string, Node[]>();
+  const topLevel: Node[] = [];
+  // Qualified names two lookups by name contribute to, to put back in the
+  // order one lookup by qualified name returns.
+  const merged = new Set<string>();
+  for (const source of [name, ...(names.get(name) ?? [])]) {
+    const here = new Set<string>();
+    for (const n of context.getNodesByName(source)) {
+      if (n.language !== 'ruby' || !RUBY_CONSTANT_KINDS.includes(n.kind)) continue;
+      if (isRubyNamespace(n) && n.name === `::${name}`) topLevel.push(n);
+      const group = byQn.get(n.qualifiedName);
+      if (!group) byQn.set(n.qualifiedName, [n]);
+      else {
+        if (!here.has(n.qualifiedName)) merged.add(n.qualifiedName);
+        group.push(n);
+      }
+      here.add(n.qualifiedName);
+    }
+  }
+  const order = (a: Node, b: Node): number =>
+    (a.filePath < b.filePath ? -1 : a.filePath > b.filePath ? 1 : 0) || a.startLine - b.startLine || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  const owners = new Set<string>();
+  for (const [qn, group] of byQn) {
+    if (merged.has(qn)) group.sort(order);
+    byQn.set(qn, [...group.filter(isRubyNamespace), ...group.filter((n) => !isRubyNamespace(n))]);
+    if (qn.endsWith(`::${name}`)) owners.add(qn.slice(0, qn.length - name.length - 2));
+  }
+  const found = { byQn, topLevel, owners };
+  memo.set(name, found);
+  return found;
+}
+
+/**
+ * What a bare Ruby constant can name, of the candidates for a reference to
+ * it: the declarations of the class or module Ruby's lookup finds where it
+ * is written (rubyBareConstantDeclarations), the ones a call on it reaches.
+ * Of rails' `Topic`s an activerecord test means its suite's top-level one,
+ * not the `SerializedAttributeTest::Topic` a folder nearer declares, and a
+ * railties test none. The candidates as they are when the nearest of them is
+ * already one of those, for any other reference, or for a constant the
+ * lookup doesn't find. Nor when the nearest is another run's, beside this
+ * run's at the place the lookup finds, and this run's are only scripts (no
+ * suite's, outside `lib/` and `app/`): what decides then is which program
+ * the reference is part of, which no folder says (actionmailbox's
+ * `ApplicationMailbox` is its test app's, or a guide's script's), so the
+ * nearest is refused as before.
+ */
+function rubyConstantPool(candidates: Node[], ref: UnresolvedRef, context: ResolutionContext): Node[] {
+  if (ref.referenceKind !== 'references' || !/^[A-Z]\w*$/.test(ref.referenceName) || !candidates.some(isRubyNamespace)) return candidates;
+  const place = { othersHidden: false };
+  const decls = rubyBareConstantDeclarations(ref.referenceName, ref, context, place);
+  if (decls === undefined) return candidates;
+  const ids = new Set(decls.map((d) => d.id));
+  const named = candidates.filter((c) => ids.has(c.id));
+  if (named.length === candidates.length) return candidates;
+  const nearest = candidates.length > 1 && candidates.length <= AMBIGUOUS_NAME_CEILING ? findBestMatch(ref, candidates, context) : null;
+  if (nearest && ids.has(nearest.id)) return candidates;
+  if (nearest && place.othersHidden && !isRubyDeclarationVisible(nearest, ref.filePath) &&
+      decls.every((d) => rubyTestSuite(d.filePath) === null && !RUBY_CODE_DIR.test(d.filePath))) return candidates;
+  // One the name doesn't find (`class ::ApplicationController`, indexed as
+  // `::ApplicationController`) is no less the class.
+  return named.length > 0 ? named : decls;
+}
+
+/**
+ * The method a call on a Ruby class reaches, the class being `decls`, the
+ * declarations of it the calling file runs with: a class method of its own
+ * (`def self.`, or in `class << self`), from the calling file's declaration
+ * first, then the nearest, else one its ancestry gives it
+ * (rubyClassMethodOf), before an instance method of its own: rails'
+ * `Relation.create(…)` is the `create` its `Delegation` concern's
+ * `ClassMethods` declares, not the `def create` of a relation. An instance
+ * method answers only when nothing else does, for a class that hands calls
+ * to an instance (`delegate :collect?, to: :instance`).
+ */
+function rubyClassCallTarget(decls: Node[], name: string, ref: UnresolvedRef, context: ResolutionContext): Node | null {
+  const classes = decls.filter((d) => d.kind === 'class')
+    .sort((a, b) => Number(b.filePath === ref.filePath) - Number(a.filePath === ref.filePath) ||
+      sharedDirDepth(ref.filePath, b.filePath) - sharedDirDepth(ref.filePath, a.filePath));
+  if (classes.length === 0) return null;
+  let instance: Node | undefined;
+  for (const decl of classes) {
+    const own = findOwnMethod(context.getNodesInFile(decl.filePath), decl, name, 'class');
+    if (own?.isStatic === true) return own;
+    instance ??= own;
+  }
+  return rubyClassMethodOf(classes[0]!.qualifiedName, name, context, ref.filePath) ?? instance ?? null;
 }
 
 const KOTLIN_FILE_SCOPES = new WeakMap<ResolutionContext, Map<string, { pkg: string; imports: Set<string>; stars: Set<string> }>>();
@@ -9132,14 +10693,45 @@ function kotlinFileScope(file: string, context: ResolutionContext): { pkg: strin
  */
 function isKotlinTopLevelVisible(n: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
   if (n.language !== 'kotlin' || n.filePath === ref.filePath) return true;
-  const enclosed = context
-    .getNodesInFile(n.filePath)
+  const enclosed = nodesAroundLine(context, n.filePath, n.startLine)
     .some((o) => o.id !== n.id && KOTLIN_ENCLOSING_KINDS.has(o.kind) && o.startLine <= n.startLine && o.endLine >= n.endLine &&
       (o.startLine < n.startLine || o.endLine > n.endLine));
   if (enclosed) return true;
   const pkg = kotlinFileScope(n.filePath, context).pkg;
   const here = kotlinFileScope(ref.filePath, context);
   return pkg === here.pkg || here.stars.has(pkg) || here.imports.has(pkg ? `${pkg}.${n.name}` : n.name) || KOTLIN_DEFAULT_IMPORTS.has(pkg);
+}
+
+/**
+ * Whether a bare Kotlin supertype name (`: Listener`, `: Listener by impl`) can
+ * mean `candidate`, a Kotlin type, the way Kotlin looks a type name up. A
+ * top-level type is in reach from its own file and package, through an import
+ * of it or a star import of its package, and from Kotlin's default imports. A
+ * type nested in a class is in reach inside that class or a type that inherits
+ * it (kotlinHierarchyAt), or through an import of it or a star import of its
+ * owner. mihon's `FilterList : List<Filter<*>> by list` delegates Kotlin's
+ * `List`, not the `object List` a display mode declares in another module, and
+ * ktor's `DelegateHeaders : Headers` under `import io.ktor.http.*` is that
+ * package's `Headers`, not the JS client's.
+ */
+function isKotlinSupertypeVisible(candidate: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  if (ref.language !== 'kotlin' || candidate.language !== 'kotlin') return true;
+  if (!/^[A-Za-z_]\w*$/.test(ref.referenceName) || candidate.filePath === ref.filePath) return true;
+  const pkg = kotlinFileScope(candidate.filePath, context).pkg;
+  const here = kotlinFileScope(ref.filePath, context);
+  const segs = candidate.qualifiedName.split('::');
+  const path = pkg && segs[0] === pkg ? segs.slice(1) : segs;
+  const fqn = [pkg, ...path].filter((p) => p !== '').join('.');
+  const ownerQn = segs.slice(0, -1).join('::');
+  const owner = path.length > 1
+    ? context.getNodesInFile(candidate.filePath).find((n) => n.qualifiedName === ownerQn && MEMBER_CLASS_KINDS.has(n.kind))
+    : undefined;
+  if (path.length > 1 && !owner) return true;
+  if (owner) {
+    if (kotlinHierarchyAt(ref, context).has(owner.name)) return true;
+    return here.imports.has(fqn) || here.stars.has(fqn.slice(0, fqn.lastIndexOf('.')));
+  }
+  return pkg === here.pkg || here.imports.has(fqn) || here.stars.has(pkg) || KOTLIN_DEFAULT_IMPORTS.has(pkg);
 }
 
 /**
@@ -9188,24 +10780,214 @@ function isPhpMethodInScope(method: Node, ref: UnresolvedRef, via: 'self' | 'par
   const cut = method.qualifiedName.lastIndexOf('::');
   if (cut < 0) return true;
   const ownerQn = method.qualifiedName.slice(0, cut);
-  const enclosing = context
-    .getNodesInFile(ref.filePath)
+  // Inside `new class … { … }` the class is that anonymous one, which the
+  // index holds no node for: what it extends and the traits it uses.
+  const anonymous = phpAnonymousClassAt(ref, context);
+  const enclosing = anonymous ? undefined : nodesAroundLine(context, ref.filePath, ref.line)
     .filter((n) => PHP_TYPE_KINDS.has(n.kind) && n.startLine <= ref.line && n.endLine >= ref.line)
     .sort((a, b) => b.startLine - a.startLine)[0];
   // Inside a trait, `$this` is whichever class uses it: Laravel's
   // ValidatesAttributes calls the Validator's `getValue()`.
-  if (!enclosing || enclosing.kind === 'trait') return true;
-  const up = phpAncestry(via === 'parent' ? phpSupertypeQns(enclosing, context) : [enclosing.qualifiedName], context);
+  if (!anonymous && (!enclosing || enclosing.kind === 'trait')) return true;
+  const up = phpAncestry(anonymous ? anonymous.supers : via === 'parent' ? phpSupertypeQns(enclosing!, context) : [enclosing!.qualifiedName], context);
   if (up.qns.has(ownerQn)) return true;
   // A base class may call what a subclass defines (BookStack's Entity calls
   // `$this->chapter()`, a Page method): the owner descends from the caller.
-  if (via === 'self' && phpAncestry([ownerQn], context).qns.has(enclosing.qualifiedName)) return true;
+  if (via === 'self' && enclosing && phpAncestry([ownerQn], context).qns.has(enclosing.qualifiedName)) return true;
   // Past an ancestor outside the repository (Orchestra's TestCase) that
   // ancestor's members are unseen — the repository's traits it uses among
   // them. A trait's method may still be the one meant; an unrelated class's
   // (Drupal's comparator `assertEquals`) never is. Nor a trait's, for a call
   // written `parent::x()`: that is what the outside parent declares.
   return via === 'self' && up.leavesRepo && context.getNodesByQualifiedName(ownerQn).some((d) => d.kind === 'trait');
+}
+
+/**
+ * PHP source with its comments, string contents and heredoc bodies blanked,
+ * offsets kept, so the braces and keywords left are code. (`#[` opens an
+ * attribute, not a comment.)
+ */
+function phpCodeText(text: string): string {
+  const parts: string[] = [];
+  let copied = 0;
+  const blank = (from: number, to: number): void => {
+    parts.push(text.slice(copied, from), text.slice(from, to).replace(/[^\n]/g, ' '));
+    copied = to;
+  };
+  const n = text.length;
+  for (let i = 0; i < n;) {
+    const c = text[i]!;
+    if (c === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      const stop = end < 0 ? n : end + 2;
+      blank(i, stop);
+      i = stop;
+    } else if ((c === '/' && text[i + 1] === '/') || (c === '#' && text[i + 1] !== '[')) {
+      const end = text.indexOf('\n', i);
+      const stop = end < 0 ? n : end;
+      blank(i, stop);
+      i = stop;
+    } else if (c === '<' && text.startsWith('<<<', i)) {
+      const head = /^<<<[ \t]*(["']?)([A-Za-z_]\w*)\1\r?\n/.exec(text.slice(i, i + 80));
+      if (!head) { i += 3; continue; }
+      const from = i + head[0].length;
+      const end = new RegExp(String.raw`^[ \t]*${head[2]}\b`, 'm').exec(text.slice(from));
+      const stop = end ? from + end.index : n;
+      blank(from, stop);
+      i = stop;
+    } else if (c === '"' || c === "'" || c === '`') {
+      let j = i + 1;
+      while (j < n && text[j] !== c) j += text[j] === '\\' ? 2 : 1;
+      blank(i + 1, Math.min(j, n));
+      i = j + 1;
+    } else {
+      i++;
+    }
+  }
+  parts.push(text.slice(copied));
+  return parts.join('');
+}
+
+/** Where the bracket opened at `open` closes in blanked code, or -1. */
+function closingBracket(code: string, open: number): number {
+  const opener = code[open]!;
+  const closer = opener === '(' ? ')' : opener === '[' ? ']' : '}';
+  let depth = 0;
+  for (let i = open; i < code.length; i++) {
+    if (code[i] === opener) depth++;
+    else if (code[i] === closer && --depth === 0) return i;
+  }
+  return -1;
+}
+
+type PhpAnonymousClass = {
+  fromLine: number; fromCol: number; toLine: number; toCol: number;
+  /** What it extends and the traits it uses, as the file names them, the traits first. */
+  supers: string[];
+  traits: string[];
+  parent: string | null;
+  /** The methods its body declares, lowercased: the index holds no node for them. */
+  own: Set<string>;
+};
+const PHP_ANONYMOUS_CLASSES = new WeakMap<ResolutionContext, Map<string, PhpAnonymousClass[]>>();
+
+/**
+ * A PHP file's anonymous classes (`new class($x) extends Base implements I {
+ * use T; … }`): where each body runs, what it extends and uses, and the
+ * methods it declares.
+ */
+function phpAnonymousClasses(file: string, context: ResolutionContext): PhpAnonymousClass[] {
+  let memo = PHP_ANONYMOUS_CLASSES.get(context);
+  if (!memo) PHP_ANONYMOUS_CLASSES.set(context, (memo = new Map()));
+  const hit = memo.get(file);
+  if (hit) return hit;
+  const found: PhpAnonymousClass[] = [];
+  const text = context.readFile(file) ?? '';
+  if (/\bnew\s+(?:#\[[^\]]*\]\s*)*(?:readonly\s+)?class\b/i.test(text)) {
+    const code = phpCodeText(text);
+    const lineStarts = [0];
+    for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) lineStarts.push(i + 1);
+    const position = (offset: number): [number, number] => {
+      let lo = 0;
+      let hi = lineStarts.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (lineStarts[mid]! <= offset) lo = mid;
+        else hi = mid - 1;
+      }
+      return [lo + 1, offset - lineStarts[lo]!];
+    };
+    for (const m of code.matchAll(/\bnew\s+(?:#\[[^\]]*\]\s*)*(?:readonly\s+)?class\b/gi)) {
+      let at = m.index + m[0].length;
+      while (/\s/.test(code[at] ?? '')) at++;
+      if (code[at] === '(') {
+        const args = closingBracket(code, at);
+        if (args < 0) continue;
+        at = args + 1;
+      }
+      const open = code.indexOf('{', at);
+      if (open < 0) continue;
+      const head = code.slice(at, open);
+      const shape = /^\s*(?:extends\s+(\\?[A-Za-z_][\w\\]*)\s*)?(?:implements\s+[\w\\,\s]+)?$/i.exec(head);
+      if (!shape) continue;
+      const close = closingBracket(code, open);
+      if (close < 0) continue;
+      // The class's own statements: its body with every nested block taken out.
+      let level = '';
+      let depth = 0;
+      for (let i = open + 1; i < close; i++) {
+        const c = code[i]!;
+        if (c === '{') depth++;
+        else if (c === '}') {
+          if (--depth === 0) level += '}';
+        } else if (depth === 0) level += c;
+      }
+      const traits: string[] = [];
+      for (const used of level.matchAll(/(?<=^|[;}])\s*use\s+([\w\\,\s]+?)\s*(?=[;}])/g)) {
+        for (const t of used[1]!.split(',')) if (t.trim()) traits.push(phpTypeQn(t.trim(), file, context));
+      }
+      const own = new Set([...level.matchAll(/\bfunction\s+&?\s*([A-Za-z_]\w*)\s*\(/g)].map((f) => f[1]!.toLowerCase()));
+      const parent = shape[1] ? phpTypeQn(shape[1], file, context) : null;
+      const [fromLine, fromCol] = position(open);
+      const [toLine, toCol] = position(close);
+      found.push({ fromLine, fromCol, toLine, toCol, supers: parent ? [...traits, parent] : traits, traits, parent, own });
+    }
+  }
+  memo.set(file, found);
+  return found;
+}
+
+/**
+ * The PHP anonymous class whose body holds the reference, the innermost, or
+ * null when none does: there `$this`, `self`, `static` and `parent` are that
+ * class, what it extends and its traits, never the named class whose method
+ * writes `new class`.
+ */
+function phpAnonymousClassAt(ref: UnresolvedRef, context: ResolutionContext): PhpAnonymousClass | null {
+  const col = Math.max(0, ref.column);
+  let inner: PhpAnonymousClass | null = null;
+  for (const a of phpAnonymousClasses(ref.filePath, context)) {
+    const after = ref.line > a.fromLine || (ref.line === a.fromLine && col > a.fromCol);
+    const before = ref.line < a.toLine || (ref.line === a.toLine && col < a.toCol);
+    if (after && before && (!inner || a.fromLine > inner.fromLine || (a.fromLine === inner.fromLine && a.fromCol > inner.fromCol))) inner = a;
+  }
+  return inner;
+}
+
+/**
+ * `parent::x()`, `self::x()`, `static::x()` or `$this->x()` inside a PHP
+ * anonymous class, looked up as PHP does: `parent::` in what the class
+ * extends, the others in the class's own methods (which the index holds no
+ * node for), then its traits, then what it extends. framework's
+ * `parent::many($keys)` in `new class extends ArrayStore` is ArrayStore's
+ * trait `RetrievesMultipleKeys::many`, and a `parent::__construct($app)` above
+ * `QueueFake` is QueueFake's own, not the `QueueManager` one it overrides.
+ * Undefined outside an anonymous class, or past a parent from outside the
+ * project, where the name strategies decide as for a named class. The
+ * anonymous classes come first: they are read once a file, and most files
+ * have none, so most calls skip the receiver's regular expressions.
+ */
+function matchPhpAnonymousClassCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+  const anonymous = phpAnonymousClassAt(ref, context);
+  if (!anonymous) return undefined;
+  const via = phpSelfReceiver(ref, context);
+  if (!via) return undefined;
+  const name = ref.referenceName;
+  const found = (hit: { method: Node | null } | undefined): ResolvedRef | null =>
+    hit?.method ? { original: ref, targetNodeId: hit.method.id, confidence: 0.9, resolvedBy: 'exact-match' } : null;
+  if (via === 'self') {
+    if (anonymous.own.has(name.toLowerCase())) return null;
+    for (const trait of anonymous.traits) {
+      const hit = found(phpTypeMethod(trait, name, context));
+      if (hit) return hit;
+    }
+  }
+  if (!anonymous.parent) return via === 'parent' || anonymous.traits.every((t) => phpTypeMethod(t, name, context) !== undefined) ? null : undefined;
+  const onParent = phpTypeMethod(anonymous.parent, name, context);
+  const hit = found(onParent);
+  if (hit) return hit;
+  // A parent the project declares, through ancestors it declares too, lacks it.
+  return onParent !== undefined && !phpAncestry([anonymous.parent], context).leavesRepo ? null : undefined;
 }
 
 /**
@@ -9352,6 +11134,66 @@ function phpAncestorMethod(decl: Node, name: string, context: ResolutionContext,
   return null;
 }
 
+const PHP_CLASS_IMPORTS = new WeakMap<ResolutionContext, Map<string, Map<string, string>>>();
+
+/**
+ * The fully qualified name that a PHP file's `use` gives the short class name
+ * `name`, matched without regard to case as PHP does; undefined when none
+ * does. (`use function` and `use const` name no class.)
+ */
+function phpImportedAs(name: string, file: string, context: ResolutionContext): string | undefined {
+  let memo = PHP_CLASS_IMPORTS.get(context);
+  if (!memo) PHP_CLASS_IMPORTS.set(context, (memo = new Map()));
+  let imports = memo.get(file);
+  if (!imports) {
+    imports = new Map();
+    const text = context.readFile(file) ?? '';
+    const header = text.slice(0, text.search(/^\s*(?:(?:abstract|final|readonly)\s+)*(?:class|trait|interface|enum)\s/m) >>> 0 || text.length);
+    const others = new Set<string>();
+    for (const m of header.matchAll(/^\s*use\s+(?:function|const)\s+([\w\\]+)(?:\s+as\s+(\w+))?\s*;/gm)) others.add((m[2] ?? m[1]!.split('\\').pop()!).toLowerCase());
+    for (const m of header.matchAll(/^\s*use\s+(?:function|const)\s+[\w\\]+\\\{([^}]*)\}\s*;/gm)) {
+      for (const item of m[1]!.split(',')) {
+        const named = /^\s*([\w\\]+)(?:\s+as\s+(\w+))?\s*$/.exec(item);
+        if (named) others.add((named[2] ?? named[1]!.split('\\').pop()!).toLowerCase());
+      }
+    }
+    for (const [alias, fqn] of phpFileScope(file, context).uses) if (!others.has(alias.toLowerCase())) imports.set(alias.toLowerCase(), fqn);
+    memo.set(file, imports);
+  }
+  return imports.get(name.toLowerCase());
+}
+
+/**
+ * Whether a PHP class is a Laravel facade: a static proxy, whose name a
+ * variable holding what it hands out (`$validator = Validator::make(…)`)
+ * shares without being one.
+ */
+function isPhpFacadeName(fqn: string, context: ResolutionContext): boolean {
+  return context.getNodesByQualifiedName(phpTypeQn(`\\${fqn}`, '', context))
+    .some((n) => n.language === 'php' && n.kind === 'class' && phpSupertypeQns(n, context).some((qn) => qn.endsWith('::Facade')));
+}
+
+const PHP_IMPORTED_CLASSES = new WeakMap<ResolutionContext, Map<string, { facade: boolean; nodes: Node[] }>>();
+
+/**
+ * A class a PHP file imports, by its fully qualified name, once per
+ * resolution pass: whether it is a Laravel facade, and its nodes in the
+ * project (none when it comes from outside).
+ */
+function phpImportedClass(fqn: string, context: ResolutionContext): { facade: boolean; nodes: Node[] } {
+  let memo = PHP_IMPORTED_CLASSES.get(context);
+  if (!memo) PHP_IMPORTED_CLASSES.set(context, (memo = new Map()));
+  let hit = memo.get(fqn);
+  if (!hit) {
+    hit = {
+      facade: isPhpFacadeName(fqn, context),
+      nodes: context.getNodesByQualifiedName(phpTypeQn(`\\${fqn}`, '', context)).filter((n) => n.language === 'php' && isMethodOwnerKind(n)),
+    };
+    memo.set(fqn, hit);
+  }
+  return hit;
+}
+
 /**
  * Whether a PHP file names a class by its short name, under any alias: one of
  * its own namespace, or one a `use` imports. A variable named after a class
@@ -9377,6 +11219,12 @@ function phpFileNamesClass(candidate: Node, file: string, context: ResolutionCon
 function phpUnnamedClassMethod(cls: Node, name: string, onlyOfName: boolean, context: ResolutionContext): Node | undefined {
   const own = findOwnMethod(fileMethodsNamed(cls.filePath, name, context), cls, name);
   return own ?? (onlyOfName ? phpAncestorMethod(cls, name, context) ?? undefined : undefined);
+}
+
+/** Whether a PHP class has `method` from a parent class, not declaring it nor taking it from a trait. */
+function isPhpInheritedFromParent(method: Node, cls: Node, context: ResolutionContext): boolean {
+  const owner = method.qualifiedName.slice(0, Math.max(0, method.qualifiedName.lastIndexOf('::')));
+  return owner !== cls.qualifiedName && !context.getNodesByQualifiedName(owner).some((n) => n.language === 'php' && n.kind === 'trait');
 }
 
 /**
@@ -9415,8 +11263,80 @@ function phpTypeMethod(qn: string, name: string, context: ResolutionContext): { 
 
 const PHP_TYPE_METHODS = new WeakMap<ResolutionContext, Map<string, { method: Node | null } | undefined>>();
 
-/** Eloquent's static methods that hand back a model of the class they are called on. */
-const ELOQUENT_FACTORY_CALL = /^\s*(?:(?:\$\w+\s*=\s*)*)(\\?[A-Z][\w\\]*)::(?:query\(\)\s*->\s*)?(?:create|forceCreate|firstOrCreate|firstOrNew|updateOrCreate|find|findOrFail)\s*\(/;
+/** The index of the `)` closing the `(` at `open` in PHP code, quoted strings skipped; -1 when it doesn't close. */
+function phpClosingParen(text: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    const c = text[i]!;
+    if (c === '"' || c === "'") {
+      for (i++; i < text.length && text[i] !== c; i++) if (text[i] === '\\') i++;
+    } else if (c === '(') depth++;
+    else if (c === ')' && --depth === 0) return i;
+  }
+  return -1;
+}
+
+/**
+ * `(new Foo(…)).bar`, `(new \A\Foo).bar`, `(new static).bar`, the way the
+ * extractor records `(new Foo(…))->bar()`: the class as written and the
+ * method. Null for any other shape, such as a call further down a chain,
+ * `(new Foo())->a().b`, or an anonymous class.
+ */
+function phpNewReceiverShape(name: string): { written: string; method: string } | null {
+  if (!/^\(\s*new\s/i.test(name)) return null;
+  const close = phpClosingParen(name, 0);
+  if (close < 0) return null;
+  const method = /^\.(\w+)$/.exec(name.slice(close + 1))?.[1];
+  if (!method) return null;
+  const inner = name.slice(1, close);
+  const head = /^\s*new\s+(\\?[A-Za-z_]\w*(?:\\[A-Za-z_]\w*)*)\s*/i.exec(inner);
+  if (!head || /^class$/i.test(head[1]!)) return null;
+  // After the class name, only its argument list: `(new Foo($a) . 'x')` builds nothing to call.
+  const args = inner.slice(head[0].length).trimEnd();
+  if (args !== '' && !(args.startsWith('(') && phpClosingParen(args, 0) === args.length - 1)) return null;
+  return { written: head[1]!, method };
+}
+
+/**
+ * A PHP call on a freshly built object, `(new SettingClient())->getSet(1)`
+ * (#3244): the method of the class the written name means where the call is
+ * written — through the file's namespace and `use` imports, or the class
+ * around the call for `new self` / `new static` — its own or one it inherits,
+ * as for a variable holding that object. A class the project doesn't declare
+ * has no project method to link: `(new \ReflectionFunction($f))->getParameters()`.
+ * Undefined for any other shape, and inside an anonymous class.
+ */
+function matchPhpNewReceiverCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+  const shape = phpNewReceiverShape(ref.referenceName);
+  if (!shape) return undefined;
+  let qn: string;
+  if (/^(?:self|static|parent)$/i.test(shape.written)) {
+    if (phpAnonymousClassAt(ref, context)) return undefined;
+    const enclosing = nodesAroundLine(context, ref.filePath, ref.line)
+      .filter((n) => PHP_TYPE_KINDS.has(n.kind) && n.startLine <= ref.line && n.endLine >= ref.line)
+      .sort((a, b) => b.startLine - a.startLine)[0];
+    if (!enclosing) return null;
+    if (/^parent$/i.test(shape.written)) {
+      // The class it extends: its supertypes past the traits it uses.
+      const parent = phpSupertypeQns(enclosing, context).find((qn) =>
+        context.getNodesByQualifiedName(qn).some((d) => d.language === 'php' && d.kind === 'class'));
+      if (!parent) return null;
+      qn = parent;
+    } else {
+      qn = enclosing.qualifiedName;
+    }
+  } else {
+    qn = phpTypeQn(shape.written, ref.filePath, context);
+  }
+  const method = phpTypeMethod(qn, shape.method, context)?.method;
+  return method ? { original: ref, targetNodeId: method.id, confidence: 0.9, resolvedBy: 'instance-method' } : null;
+}
+
+/**
+ * Eloquent's static methods that hand back a model of the class they are
+ * called on, through Laravel's `tap(…)`, which hands back what it is given.
+ */
+const ELOQUENT_FACTORY_CALL = /^\s*(?:(?:\$\w+\s*=\s*)*)(?:tap\s*\(\s*)?(\\?[A-Z][\w\\]*)::(?:query\(\)\s*->\s*)?(?:create|createQuietly|forceCreate|forceCreateQuietly|createOrFirst|firstOrCreate|firstOrNew|updateOrCreate|incrementOrCreate|find|findOrFail|findOrNew|findSole|firstOrFail|sole)\s*\(/;
 
 /**
  * The model a PHP local holds when the nearest assignment to it above the
@@ -9474,6 +11394,12 @@ interface RustUses {
   pathMods: Set<string>;
   /** Modules it declares out of line with no `#[path]` (`mod name;`): the files the regular rules name. */
   mods: Set<string>;
+  /**
+   * Every module it declares, inline or not, by the inline module it is
+   * declared in (`${block's open | -1}\0${name}`) → whether it is `pub` (of
+   * any reach): what a glob of that module passes on.
+   */
+  modDecls: Map<string, boolean>;
   /** Whether it starts a binary of its own: a top-level `fn main` or `#![no_main]` (a trybuild case, a fuzz target). */
   main: boolean;
   /** Whether every brace closes, so `blocks` can be trusted to say what is inside them. */
@@ -9755,7 +11681,7 @@ function rustUsesOf(filePath: string, context: ResolutionContext): RustUses {
   if (hit) return hit;
   const uses: RustUses = {
     names: new Set(), globs: new Set(), external: new Set(), bound: new Set(), boundFrom: new Map(),
-    paths: new Map(), stdPaths: new Map(), globPaths: [], blocks: [], pathMods: new Set(), mods: new Set(), main: false, balanced: true, lineStarts: [],
+    paths: new Map(), stdPaths: new Map(), globPaths: [], blocks: [], pathMods: new Set(), mods: new Set(), modDecls: new Map(), main: false, balanced: true, lineStarts: [],
   };
   const leaves = (tree: string): string[] => [
     ...[...tree.matchAll(/([A-Za-z_]\w*)\s*(?=[,}]|$|\s+as\b)|\bas\s+([A-Za-z_]\w*)/g)]
@@ -9830,6 +11756,12 @@ function rustUsesOf(filePath: string, context: ResolutionContext): RustUses {
   // `mod name;` with no `#[path]` of its own.
   for (const m of text.matchAll(/\bmod\s+(?:r#)?([A-Za-z_]\w*)\s*;/g)) {
     if (!pathModAt.has(m.index!)) uses.mods.add(m[1]!);
+  }
+  // Every module declaration, `mod name;` or `mod name {`, by the inline module it is in, and whether it is `pub`.
+  for (const m of text.matchAll(/\bmod\s+(?:r#)?([A-Za-z_]\w*)\s*[;{]/g)) {
+    const key = `${rustBlockAt(layout.blocks, m.index!)?.open ?? -1}\0${m[1]!}`;
+    const pub = /\bpub(?:\s*\([^()]*\))?\s*$/.test(text.slice(Math.max(0, m.index! - 48), m.index!));
+    uses.modDecls.set(key, pub || uses.modDecls.get(key) === true);
   }
   uses.main = /^(?:pub\s+)?(?:async\s+)?fn\s+main\s*\(|^[ \t]*#!\[\s*no_main\s*\]/m.test(text);
   for (let at = 0; at !== -1; at = text.indexOf('\n', at) + 1 || -1) uses.lineStarts.push(at);
@@ -10370,12 +12302,17 @@ function rustLibModule(crateDir: string, context: ResolutionContext): RustModule
  * else loads that file too (a helper several tests load is each test's);
  * cfg alternatives that name a file each (tokio's `process::imp` is
  * `unix/mod.rs` or `windows.rs`) are all of them (rustCfgChoiceItems); null
- * when a `cfg_attr` sets the path, as for one with no file.
+ * when a `cfg_attr` sets the path, as for one with no file. `publicOnly` is a
+ * glob's view of `m` from outside it: only a module `m` declares `pub`, or
+ * passes on with a `pub use`.
  */
-function rustSubmodule(m: RustModule, name: string, context: ResolutionContext, depth = 0): RustModule | null {
-  if (m.choices) return rustCfgChoice(m.choices.map((c) => rustSubmodule(c, name, context, depth)).filter((c) => c !== null));
+function rustSubmodule(m: RustModule, name: string, context: ResolutionContext, depth = 0, publicOnly = false, walk?: RustWalk): RustModule | null {
+  if (m.choices) return rustCfgChoice(m.choices.map((c) => rustSubmodule(c, name, context, depth, publicOnly, walk)).filter((c) => c !== null));
   const dir = rustJoin(m.dir, name);
   const layout = rustUsesOf(m.file, context);
+  // A `mod name;` without `pub` keeps the name to `m` and the modules in it.
+  const declared = layout.modDecls.get(`${m.block?.open ?? -1}\0${name}`);
+  if (publicOnly && declared === false) return null;
   if (layout.pathMods.has(name)) {
     const decls = rustPathDeclsIn(m.file, context).filter((d) => d.name === name && rustBlockAt(layout.blocks, d.at) === m.block);
     const files = new Set<string>();
@@ -10387,16 +12324,105 @@ function rustSubmodule(m: RustModule, name: string, context: ResolutionContext, 
   }
   const block = layout.blocks.find((b) => b.name === name && b.parent === m.block);
   if (block) return { file: m.file, dir, block, root: false };
-  for (const file of [`${dir}.rs`, `${dir}/mod.rs`]) {
+  // (From outside, a file is the module only when `m` declares it.)
+  for (const file of !publicOnly || declared ? [`${dir}.rs`, `${dir}/mod.rs`] : []) {
     if (context.fileExists(file)) return { file, dir, block: null, root: false };
   }
   if (depth >= 8) return null;
-  for (const p of layout.paths.get(name) ?? []) {
-    if (p.scope || rustBlockAt(layout.blocks, p.at) !== m.block) continue;
-    const passed = rustWalkModules(p.segs, m, context, depth + 1);
-    if (passed !== null && passed !== 'outside') return passed;
+  const paths = layout.paths.get(name);
+  if (!paths) return null;
+  // Only here can a lookup lead back to itself, so only here is it kept (RustWalk).
+  let table = walk;
+  let key: string | null | undefined;
+  let found: RustModule | null = null;
+  for (const p of paths) {
+    if (p.scope || (publicOnly && !p.pub) || rustBlockAt(layout.blocks, p.at) !== m.block) continue;
+    if (key === undefined) {
+      table ??= new Map();
+      key = depth > 0 ? `s\0${rustWalkKey(m)}\0${name}\0${depth}\0${publicOnly ? 1 : 0}` : null;
+      const hit = key === null ? undefined : table.get(key);
+      if (hit !== undefined) return hit;
+    }
+    const passed = rustWalkModules(p.segs, m, context, depth + 1, true, table);
+    if (passed !== null && passed !== 'outside') {
+      found = passed;
+      break;
+    }
   }
-  return null;
+  if (key) table!.set(key, found);
+  return found;
+}
+
+/**
+ * The lookups one walk of a `use` path has made that can lead back to
+ * themselves, by module, name and depth (rustWalkKey): the `use`s that pass a
+ * name on (rustSubmodule) and the globs a walk looks a first segment up in
+ * (rustGlobbedSubmodule). Each answers the same whenever it is asked again, so
+ * it is made once. A path that starts with the name it brings in — rustfmt's
+ * import tests write `use a::{d, e, b, a, f};`, `use g::a;`, `use h::{a};` —
+ * looks itself up through every such `use` at every depth down to the cut, and
+ * without this the walk was those `use`s to the eighth power. Made only when a
+ * walk reaches such a lookup; one at depth 0 is asked once a segment of the
+ * path, so it is not kept.
+ */
+type RustWalk = Map<string, RustModule | null>;
+
+/** A module, not a choice of cfg alternatives, as a key of the walk's lookups: everything a lookup in it reads of it. */
+function rustWalkKey(m: RustModule): string {
+  return `${m.file}\0${m.dir}\0${m.block?.open ?? -1}\0${m.root ? 1 : 0}\0${m.alt ?? ''}`;
+}
+
+/**
+ * The module `name` that a glob `m` writes at its own level brings in, as Rust
+ * looks a name up past a module's own items and `use`s (#3253): a test's
+ * `use super::*` sees its parent's `mod gzip;`, `pub` or not, and a glob of
+ * any other module only the modules that one makes public — through its own
+ * globs too, when they are `pub use …::*`. A glob's path is walked without
+ * globs, so modules that glob each other end the walk, as `seen` (the lookups
+ * under way) does for a module reached twice.
+ */
+function rustGlobbedSubmodule(
+  m: RustModule,
+  name: string,
+  context: ResolutionContext,
+  depth: number,
+  publicOnly: boolean,
+  seen: Set<string>,
+  walk?: RustWalk,
+  first = false,
+): RustModule | null {
+  if (m.choices) {
+    return rustCfgChoice(m.choices.map((c) => rustGlobbedSubmodule(c, name, context, depth, publicOnly, seen, walk)).filter((c) => c !== null));
+  }
+  if (depth >= 8) return null;
+  const layout = rustUsesOf(m.file, context);
+  if (layout.globPaths.length === 0) return null;
+  const key = `${m.file}\0${m.block?.open ?? -1}\0${name}\0${publicOnly ? 1 : 0}`;
+  if (seen.has(key)) return null;
+  seen.add(key);
+  // The lookup a walk starts with a set of its own (`first`) answers the same
+  // each time it is asked: below depth 0 it is kept (RustWalk).
+  let table = walk;
+  let kept: string | null | undefined;
+  let found: RustModule | null = null;
+  for (const g of layout.globPaths) {
+    if (g.scope || (publicOnly && !g.pub) || rustBlockAt(layout.blocks, g.at) !== m.block) continue;
+    if (kept === undefined) {
+      table ??= new Map();
+      kept = first && depth > 0 ? `g\0${rustWalkKey(m)}\0${name}\0${depth}` : null;
+      const hit = kept === null ? undefined : table.get(kept);
+      if (hit !== undefined) return hit;
+    }
+    const globbed = rustWalkModules(g.segs, m, context, depth + 1, false, table);
+    if (globbed === null || globbed === 'outside') continue;
+    // What a glob brings in is what its module lets `m` see: all of it from inside.
+    const outside = !rustModuleWithin(m, globbed, context);
+    found = rustSubmodule(globbed, name, context, depth + 1, outside, table) ??
+      rustGlobbedSubmodule(globbed, name, context, depth + 1, outside, seen, table);
+    if (found) break;
+  }
+  if (kept) table!.set(kept, found);
+  return found;
 }
 
 /** One module for the cfg alternatives `mods`; null for none. */
@@ -10430,9 +12456,17 @@ function rustSuperModule(m: RustModule, context: ResolutionContext): RustModule 
  * module `from` declares (2018 paths start from the current module); a project
  * crate by the name its manifest gives the file's crate, or by its own.
  * 'outside' for the standard library and every other crate; null when a step
- * finds no module the project holds.
+ * finds no module the project holds. Without `globs`, a first segment that
+ * only a glob of `from` brings in is none.
  */
-function rustWalkModules(segs: readonly string[], from: RustModule, context: ResolutionContext, depth = 0): RustModule | 'outside' | null {
+function rustWalkModules(
+  segs: readonly string[],
+  from: RustModule,
+  context: ResolutionContext,
+  depth = 0,
+  globs = true,
+  walk?: RustWalk,
+): RustModule | 'outside' | null {
   const [first, ...rest] = segs;
   if (first === undefined) return from;
   let at: RustModule | null;
@@ -10441,7 +12475,9 @@ function rustWalkModules(segs: readonly string[], from: RustModule, context: Res
   else if (first === 'super') at = rustSuperModule(from, context);
   else if (RUST_STD_ROOTS.has(first)) return 'outside';
   else {
-    at = rustSubmodule(from, first, context, depth);
+    at = rustSubmodule(from, first, context, depth, false, walk);
+    // One a glob of `from` brings in: `gzip::write()` under `use super::*` (#3253).
+    if (at === null && globs) at = rustGlobbedSubmodule(from, first, context, depth, false, new Set(), walk, true);
     if (at === null) {
       const graph = rustCrateGraph(context);
       const own = rustCrateDirOf(from.file, graph);
@@ -10453,7 +12489,7 @@ function rustWalkModules(segs: readonly string[], from: RustModule, context: Res
   }
   for (const seg of rest) {
     if (at === null) return null;
-    at = seg === 'self' ? at : seg === 'super' ? rustSuperModule(at, context) : rustSubmodule(at, seg, context, depth);
+    at = seg === 'self' ? at : seg === 'super' ? rustSuperModule(at, context) : rustSubmodule(at, seg, context, depth, false, walk);
   }
   return at;
 }
@@ -10468,7 +12504,7 @@ function rustDeclaredItems(m: RustModule, name: string, context: ResolutionConte
   for (const file of m.alt ? [m.file, m.alt] : [m.file]) {
     const layout = rustUsesOf(file, context);
     const block = file === m.file ? m.block : null;
-    for (const n of context.getNodesInFileNamed?.(file, name) ?? context.getNodesInFile(file).filter((c) => c.name === name)) {
+    for (const n of context.getNodesInFileNamed?.(file, name) ?? nodesNamed(context, file, name).filter((c) => c.name === name)) {
       // An item in a function body is qualified by it (`outer::Inner`); an inline module adds nothing.
       if (n.language !== 'rust' || n.qualifiedName !== name || !RUST_MODULE_ITEM_KINDS.has(n.kind)) continue;
       if (publicOnly && n.visibility === 'private') continue;
@@ -11018,6 +13054,14 @@ export function matchRustUseBoundName(ref: UnresolvedRef, context: ResolutionCon
       return { original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: 'import' };
     }
   }
+  // A value read back from a macro's tokens (#3484) may be the name a pattern
+  // binds there, which the tokens can't tell from a call's argument: the
+  // `count` of `assert!(xs.iter().all(|x| if let Some(count) = x { … }))`.
+  // A name written to bind it is no function's.
+  if (ref.referenceKind === 'function_ref') {
+    const scopes = rustScopesOf(ref.filePath, context);
+    if (scopes && rustBindsNameAt(scopes, name, offset)) return null;
+  }
   const visible = rustVisibleUse(name, ref.filePath, offset, context);
   const local = ref.referenceKind === 'references' ? null : rustShadowingLocal(name, ref, offset, visible, context);
   let target: Node | null | undefined;
@@ -11121,7 +13165,8 @@ const RUST_PATH_TARGETS = new WeakMap<ResolutionContext, Map<string, string | nu
 /**
  * The item a Rust path written in `ref`'s file names — `crate::util::take`,
  * `super::Item` (from an inline `mod tests { }` too), `util::take` through a
- * module a `use` binds, a project crate's by its name — walking the modules as
+ * module a `use` binds (one in the function first) or a glob brings in
+ * (`use super::*`), a project crate's by its name — walking the modules as
  * Rust does from the one the path is written in (rustWalkModules), else, as a
  * 2015 path, from its crate's root, to what the last module declares, passes
  * on (`pub use`) or globs in (rustModuleItems): a function, a type, a trait —
@@ -11148,15 +13193,20 @@ export function rustPathTarget(ref: UnresolvedRef, context: ResolutionContext): 
   const from = rustModuleAt(ref.filePath, offset, context);
   const head = segs[0]!;
   const bare = head !== 'crate' && head !== 'self' && head !== 'super';
+  // A `use` in the function, or in a block of it, binds the head there alone,
+  // ahead of the module's own: `fn f() { use crate::store::gzip; gzip::write() }`.
+  let headUse: RustVisibleUse | undefined;
   if (bare) {
     const bound = rustVisibleUse(head, ref.filePath, offset, context);
     if (bound && bound.std.length > 0 && bound.paths.length === 0) return null;
+    if (bound && bound.block >= 0 && bound.paths.length > 0) headUse = bound;
   }
   let memo = RUST_PATH_TARGETS.get(context);
   if (!memo) RUST_PATH_TARGETS.set(context, (memo = new Map()));
-  // (A type a `use` binds is that `use`'s, wherever it is written.)
+  // (A type a `use` binds is that `use`'s, wherever it is written; so is a head.)
   const scope = ownerUse ? `${ownerUse.block}\0${ownerUse.paths[0]!.at}` : '';
-  const key = `${ref.filePath}\0${from.block?.open ?? -1}\0${variants ? 1 : 0}\0${scope}\0${segs.join('::')}`;
+  const headScope = headUse ? `${headUse.block}\0${headUse.paths[0]!.at}` : '';
+  const key = `${ref.filePath}\0${from.block?.open ?? -1}\0${variants ? 1 : 0}\0${scope}\0${headScope}\0${segs.join('::')}`;
   const hit = memo.get(key);
   if (hit !== undefined) return hit === null ? null : context.getNodeById?.(hit) ?? null;
   // The items the path's segments name — up to its type's, for a typed one.
@@ -11165,6 +13215,16 @@ export function rustPathTarget(ref: UnresolvedRef, context: ResolutionContext): 
     if (path.length === 1) {
       const ids = rustUseItemsAt(path[0]!, ref, context);
       return ids === null ? null : [...ids].map((id) => context.getNodeById?.(id)).filter((n): n is Node => !!n);
+    }
+    // A head a `use` in the function binds: the path through that `use`'s, from where it is written.
+    if (headUse) {
+      const found: Node[] = [];
+      for (const p of headUse.paths) {
+        const items = rustUsePathItems([...p.segs, ...path.slice(1)], rustModuleAt(ref.filePath, p.at, context), context, new Set());
+        if (items === null) return null;
+        found.push(...items);
+      }
+      return found;
     }
     let items = rustUsePathItems(path, from, context, new Set());
     // As a 2015 path, from the crate's root — unless the module declares the
@@ -11524,6 +13584,241 @@ export function isRustForeignImplCallable(target: Node, ref: UnresolvedRef, cont
   if (isRustProjectNamed(impl.trait, RUST_TRAIT_KIND, context)) return isRustTraitInScope(impl.trait, ref, target, context);
   const local = impl.traitArgs.find((t) => isRustProjectNamed(t, RUST_DECLARED_TYPE_KINDS, context));
   return local === undefined || rustFirstArgIs(local, ref, context);
+}
+
+/**
+ * Whether a Rust path value `S::m` (#3254) reached an inherent method of
+ * another type than the project's `S` names: `S::new` resolved to `T::new`
+ * when `S`'s own `new` is derived or macro-written. A trait's own method
+ * (`F::fold_x` with `F: Fold`) and a path through a renamed import or an
+ * alias (`G::counts`, `use … as G`) name no project type of their own.
+ */
+export function isRustOtherTypesMethod(target: Node, type: string, context: ResolutionContext): boolean {
+  if (target.language !== 'rust' || target.kind !== 'method' || type === 'Self') return false;
+  if (target.qualifiedName.split('::').slice(-2, -1)[0] === type || rustTraitOf(target, context) !== null) return false;
+  return context.getNodesByName(type).some((n) => n.language === 'rust' && (n.kind === 'struct' || n.kind === 'enum' || n.kind === 'union'));
+}
+
+/**
+ * Whether a Rust method passed as a value through its path (`map(T::m)`,
+ * #3254) sits in an `impl Trait for T` block, where the index can't say it is
+ * the one Rust picks: a derived or macro-written impl it doesn't hold
+ * (`#[derive(Default)]`, thiserror's `#[from]`), another impl the argument's
+ * type would choose (`From<A>` beside `From<B>`, std's own `From<&str> for
+ * String`), or the type's own method of the name (`Path::exists` beside a
+ * project trait's). The block is the innermost `impl` or `trait` around the
+ * method in the file's code, comments and strings blanked, its header read
+ * whole: `for` on a later line, an attribute before it, a one-line impl.
+ */
+export function isRustTraitImplMember(method: Node, context: ResolutionContext): boolean {
+  if (method.language !== 'rust' || method.kind !== 'method') return false;
+  const scopes = rustScopesOf(method.filePath, context);
+  const start = scopes?.lineStarts[method.startLine - 1];
+  if (!scopes || start === undefined) return isRustTraitImplMethod(method, context);
+  // No block around a method: its header was misread (a `{ N }` const
+  // argument taken for the body). Which impl it is can't be said.
+  const block = rustImplAt(scopes, start + Math.max(0, method.startColumn));
+  if (!block) return true;
+  if (block.kind === 'trait') return false;
+  // `impl<G> Trait<A> for T where … {`: past the generics, a `for` outside
+  // the brackets before `where` or the body (`->` closes none).
+  let p = block.at + 4;
+  while (/\s/.test(scopes.code[p] ?? '')) p++;
+  if (scopes.code[p] === '<') p += block.generics.length + 2;
+  const head = scopes.code.slice(p, block.from).replace(/\bwhere\b[\s\S]*$/, '');
+  let depth = 0;
+  for (let i = 0; i < head.length; i++) {
+    const c = head[i]!;
+    if (c === '<' || c === '(' || c === '[') depth++;
+    else if (c === ')' || c === ']' || (c === '>' && head[i - 1] !== '-')) depth--;
+    // `impl dyn for<'a> Tr<'a>` is a bound's `for`, not a trait impl's.
+    else if (depth === 0 && c === 'f' && /^for\b(?!\s*<)/.test(head.slice(i)) && !/\w/.test(head[i - 1] ?? '')) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether a Rust method takes `self` in any form — `self`, `&self`, `&'a mut
+ * self`, `mut self`, `self: Pin<&mut Self>` — read off its signature; true
+ * when there is no signature to read.
+ */
+function rustTakesSelf(method: Node): boolean {
+  const signature = method.signature ?? '';
+  return !signature.startsWith('(') || /^\(\s*(?:&\s*(?:'\w+\s+)?)?(?:mut\s+)?self\b/.test(signature);
+}
+
+/** Kinds a Rust type the project declares with methods of its own is extracted as. */
+const RUST_OWNER_TYPE_KINDS = new Set(['struct', 'enum', 'union']);
+
+/**
+ * The trait the `impl Trait for T` block around a Rust method implements, by
+ * the last segment of its path (`fmt::Display` → `Display`); '' for an
+ * inherent impl, a trait's own body or no block. Read from the innermost
+ * `impl` around the method in the file's code (rustImplAt), so a local `impl
+ * Drop for Guard` in an earlier method's body is no part of it, and a header
+ * that rustfmt wraps is read whole.
+ */
+function rustImplTraitOf(method: Node, context: ResolutionContext): string {
+  const scopes = rustScopesOf(method.filePath, context);
+  const block = scopes ? rustImplAt(scopes, rustNodeOffset(method, context)) : undefined;
+  if (!scopes || !block || block.kind !== 'impl') return '';
+  return parseRustImplHeader(scopes.code.slice(block.at, block.from))?.trait ?? '';
+}
+
+/**
+ * Whether a Rust call can't mean `target`, a project method, in a way the
+ * name alone shows (#3252):
+ * - an associated function without `self` (`Graph::build(n)`) is called only
+ *   through its path, never as `x.build()` (an outside builder's chain) or a
+ *   bare `build()`;
+ * - a guess by the name (`guessed`: no type was read for the receiver) never
+ *   takes a method of an `impl Trait for T` whose trait is not the project's
+ *   (`impl Write for Log`), unless the receiver is named after `T`
+ *   (`log.flush()`): std's `Write`, `Default` or `Iterator` is implemented by
+ *   types outside the project too, so `enc.finish()?.flush()`, a std
+ *   builder's `.write(true)` or `stdout.flush()` on an outside crate's value
+ *   says nothing of `Log`;
+ * - a guess for `Type::m` where `Type` is a project struct, enum or union
+ *   never takes another type's own method: its `m` comes from a derive or a
+ *   macro (`Rules::default()` on a `#[derive(Default)] struct Rules`).
+ */
+export function isRustCallUnreachable(target: Node, ref: UnresolvedRef, guessed: boolean, context: ResolutionContext): boolean {
+  if (target.language !== 'rust' || target.kind !== 'method' || ref.referenceKind !== 'calls') return false;
+  const path = ref.referenceName.includes('::');
+  if (!path && !rustTakesSelf(target)) return true;
+  if (!guessed) return false;
+  const cut = target.qualifiedName.lastIndexOf('::');
+  const owner = cut < 0 ? '' : target.qualifiedName.slice(0, cut).split('::').pop()!;
+  if (path) {
+    const segments = ref.referenceName.split('::');
+    const named = segments[segments.length - 2]!;
+    return /^[A-Z]/.test(named) && named !== 'Self' && named !== owner && rustTraitOf(target, context) === null &&
+      isRustProjectNamed(named, RUST_OWNER_TYPE_KINDS, context);
+  }
+  const trait = rustImplTraitOf(target, context);
+  if (trait === '') return rustTraitOf(target, context) === null && rustReceiverIsOutsideOnly(target, ref, context);
+  if (isRustProjectNamed(trait, RUST_TRAIT_KIND, context)) return false;
+  // The receiver: the last link of a kept chain, else the one written before the name.
+  const chain = RUST_CHAINED_CALLS.get(ref);
+  const dot = ref.referenceName.lastIndexOf('.');
+  const receiver = chain ? chain[chain.length - 1]!.replace(/\(\)$/, '') : dot > 0 ? receiverLink(ref.referenceName.slice(0, dot)) : '';
+  // (`self` is the impl's own type, which the self strategies read.)
+  return receiver !== 'self' && (receiver === '' || !sharesReceiverWord(receiver, target));
+}
+
+/**
+ * Whether the receiver of a Rust method call holds only what std or a
+ * dependency makes, so a project type's own (inherent) method can't be what
+ * the call reaches (#3483): `resp.status().is_success()` on a `resp:
+ * reqwest::blocking::Response`, or `status.is_success()` after `let status =
+ * resp.status();`, is reqwest's `StatusCode::is_success`, never a project
+ * `LocalResp::is_success`. An outside crate can't name the project's types,
+ * so a value of an outside type that isn't generic, and what its methods
+ * return when a chain calls them with no arguments and no turbofish, holds
+ * none of them: a link in a chain has its type where it is written, so a
+ * generic return (`s.parse()`, `r.into()`) can't be fixed by a later use
+ * there, as it can for a `let` local, which is read only by the type it is
+ * written with. A link a project trait could provide (`resp.local()` through
+ * `impl Wrap for Response`) may hand out a project value, and ends the
+ * reading; so does a crate the manifests depend on by `path`, which may be
+ * one of the project's own, a module the file declares under the crate's
+ * name (`mod ext { … }` beside an `ext` dependency), which Rust reads the
+ * path through, and a `target` in a dependency's source indexed with the
+ * project (a `[patch]`ed or vendored copy, or a crate one depends on).
+ */
+function rustReceiverIsOutsideOnly(target: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  const scopes = rustScopesOf(ref.filePath, context);
+  const lineStart = scopes?.lineStarts[ref.line - 1];
+  if (!scopes || lineStart === undefined || ref.column < 0) return false;
+  const start = lineStart + ref.column;
+  const chain = RUST_CHAINED_CALLS.get(ref);
+  const dot = ref.referenceName.lastIndexOf('.');
+  const receiver = chain ? rustChainedReceiver(scopes, start, chain, ref.referenceName) : dot > 0 ? ref.referenceName.slice(0, dot) : null;
+  return receiver !== null && rustOutsideOnlyValue(receiver, start, scopes, target, ref, context, 0);
+}
+
+/** Whether a Rust value, as written at `at`, holds only std's or a dependency's types (rustReceiverIsOutsideOnly). */
+function rustOutsideOnlyValue(value: string, at: number, scopes: RustScopes, target: Node, ref: UnresolvedRef, context: ResolutionContext, depth: number): boolean {
+  if (depth > 6) return false;
+  const v = value.trim().replace(/\?$/, '').trimEnd();
+  const call = /^([\s\S]+?)\s*\.\s*([a-z_]\w*)\s*\(\s*\)$/.exec(v);
+  if (call) {
+    const name = call[2]!;
+    const projectTrait = context.getNodesByName(name).some((n) => n.language === 'rust' && n.kind === 'method' && n.name === name &&
+      (rustTraitOf(n, context) !== null || isRustTraitImplMethod(n, context)));
+    return !projectTrait && rustOutsideOnlyValue(call[1]!, at, scopes, target, ref, context, depth + 1);
+  }
+  if (!/^[a-z_]\w*$/.test(v) || v === 'self') return false;
+  const found = rustBindingAt(scopes, v, at);
+  if (!found || found.ambiguous || found.binding.type === undefined) return false;
+  if (rustInDependencySource(target, context)) return false;
+  const { binding } = found;
+  const read = rustReadType({ text: binding.type!, file: ref.filePath, at: binding.at }, ref, context);
+  if (read.kind !== 'named' || read.args !== '' || read.wrappers.length > 0) return false;
+  const root = read.path.length > 0
+    ? rustUsePath(read.path[0]!, ref.filePath, binding.at, context)?.[0] ?? read.path[0]
+    : rustUsePath(read.name, ref.filePath, binding.at, context)?.[0];
+  if (root !== undefined) {
+    if (rustPathDependencies(context).has(root)) return false;
+    if ([...rustUsesOf(ref.filePath, context).modDecls.keys()].some((k) => k.endsWith(`\0${root}`))) return false;
+  }
+  return rustTypeLookup(read.name, read.path, read.written.file, context, read.written.at).outside;
+}
+
+const RUST_PATH_DEPENDENCIES = new WeakMap<ResolutionContext, Set<string>>();
+
+const RUST_DEPENDENCY_SOURCE = new WeakMap<ResolutionContext, Map<string, boolean>>();
+
+/**
+ * Whether `node` lies in a crate indexed with the project that isn't one of
+ * the project's own — a `[patch]`ed or vendored dependency checked out in
+ * the tree, or one such a crate depends on — by the package of the nearest
+ * manifest above its file. Such a crate's types are what a dependency's
+ * value holds, so a call on that value can reach them.
+ */
+function rustInDependencySource(node: Node, context: ResolutionContext): boolean {
+  let memo = RUST_DEPENDENCY_SOURCE.get(context);
+  if (!memo) RUST_DEPENDENCY_SOURCE.set(context, (memo = new Map()));
+  const start = path.posix.dirname(node.filePath.replace(/\\/g, '/'));
+  const hit = memo.get(start);
+  if (hit !== undefined) return hit;
+  let found = false;
+  for (let dir = start; ; dir = path.posix.dirname(dir)) {
+    const top = dir === '.' || dir === '' || dir === '/';
+    const text = context.readFile(top ? 'Cargo.toml' : `${dir}/Cargo.toml`);
+    if (text) {
+      const name = parsePackageName(text)?.replace(/-/g, '_');
+      found = name !== undefined && !rustProjectCrates(context).has(name);
+      break;
+    }
+    if (top) break;
+  }
+  memo.set(start, found);
+  return found;
+}
+
+/**
+ * The crates the project's manifests depend on by a `path` inside the
+ * project, by the name code writes them: one that is no workspace member
+ * (`shared = { path = "shared" }`) or a member under another key (`core2 = {
+ * package = "mycore", path = "core" }`) is indexed with the project, though
+ * the crates it counts as its own leave it out. A `path` that leaves the
+ * project (`../ext`) is a dependency like any other.
+ */
+function rustPathDependencies(context: ResolutionContext): Set<string> {
+  const hit = RUST_PATH_DEPENDENCIES.get(context);
+  if (hit) return hit;
+  const deps = new Set<string>();
+  const manifests = ['Cargo.toml', ...[...getCargoWorkspaceCrateMap(context).values()].map((dir) => `${dir}/Cargo.toml`)];
+  for (const manifest of new Set(manifests)) {
+    for (const dep of rustManifestDependencies(context.readFile(manifest) ?? '')) {
+      if (dep.path === undefined) continue;
+      const at = path.posix.normalize(path.posix.join(path.posix.dirname(manifest), dep.path));
+      if (at !== '..' && !at.startsWith('../') && !path.posix.isAbsolute(at)) deps.add(dep.key);
+    }
+  }
+  RUST_PATH_DEPENDENCIES.set(context, deps);
+  return deps;
 }
 
 /**
@@ -12227,7 +14522,7 @@ function rustTypeLookup(name: string, writtenPath: string[], file: string, conte
     // `Handle` deeper down.
     if (within.length > 1 && root !== undefined && (root === 'crate' || crates.has(root))) {
       const depth = (n: Node): number => rustModulePath(n.filePath).length;
-      const nearest = Math.min(...within.map(depth));
+      const nearest = minOf(within.map(depth));
       within = within.filter((n) => depth(n) === nearest);
     }
     if (within.length > 0) nodes = within;
@@ -12343,9 +14638,57 @@ function rustBindingType(binding: RustBinding, scopes: RustScopes, ref: Unresolv
     if (!element || !binding.site) return element;
     return binding.site.path === '' && binding.site.index !== undefined ? rustTupleField(element, binding.site.index) : null;
   }
+  if (binding.kind === 'closure') {
+    // `xs.iter().for_each(|x| …)`: what the call hands its closure; `|(k, v)|` a field of that.
+    const item = binding.callee ? rustClosureItem(binding.callee, binding.at, scopes, ref, context, depth) : null;
+    if (!item || !binding.site) return item;
+    return binding.site.path === '' && binding.site.index !== undefined ? rustTupleField(item, binding.site.index) : null;
+  }
   if (binding.init !== undefined) return rustValueType(binding.init, binding.at, scopes, ref, context, depth);
   if (binding.site) return rustSiteType(binding.site, binding.scrutinee, binding.at, scopes, ref, context, depth);
   return null;
+}
+
+/** Std methods whose one-parameter closure is handed an item of what they are called on: an iterator's, an `Option`'s, a `Result`'s `Ok`. */
+const RUST_ITEM_CLOSURES: ReadonlySet<string> = new Set([
+  'map', 'and_then', 'filter', 'for_each', 'try_for_each', 'any', 'all', 'find', 'find_map', 'filter_map', 'flat_map',
+  'position', 'rposition', 'inspect', 'take_while', 'skip_while', 'map_while', 'partition', 'retain', 'retain_mut',
+  'max_by_key', 'min_by_key', 'sort_by_key', 'sort_by_cached_key', 'sort_unstable_by_key', 'dedup_by_key',
+  'is_some_and', 'is_none_or', 'is_ok_and', 'map_or', 'map_or_else',
+]);
+/** Std methods whose one-parameter closure is handed a `Result`'s error. */
+const RUST_ERROR_CLOSURES: ReadonlySet<string> = new Set(['map_err', 'or_else', 'is_err_and', 'inspect_err', 'unwrap_or_else']);
+
+/**
+ * What a closure's only parameter is, from the std method the closure is
+ * handed to and the value that method is called on: `rpc.as_mut()
+ * .is_none_or(|r| …)` with `rpc: Option<Rpc>` an `Rpc`, `self.items.iter()
+ * .for_each(|x| …)` an item of the field, `res.map_err(|e| …)` the `Result`'s
+ * error. Written with no type, such a parameter was unread, and a call on it
+ * stayed unlinked wherever two types share the method's name — the one caller
+ * a change to `Rpc::stop` broke was `|r| r.stop()`, beside a `Control::stop`.
+ *
+ * Only where that value's type is read and is std's own (rustItemOf): a
+ * project type's `map` takes whatever its own signature says. A closure with
+ * more parameters, one bound to a name, or one handed to a free function
+ * never gets here (closureCallee in rust-scopes.ts).
+ */
+function rustClosureItem(callee: RustClosureCallee, at: number, scopes: RustScopes, ref: UnresolvedRef, context: ResolutionContext, depth: number): RustWrittenType | null {
+  if (depth > 3) return null;
+  // `res.map_or_else(|e| …, |v| …)`: the error first, then the value.
+  const side = callee.method === 'map_or_else' ? (callee.arg === 0 ? 'err' : 'ok')
+    : RUST_ERROR_CLOSURES.has(callee.method) ? 'err' : RUST_ITEM_CLOSURES.has(callee.method) ? 'ok' : null;
+  if (!side || (callee.method === 'map_or' && callee.arg !== 1)) return null;
+  if (side === 'ok') {
+    const item = rustIteratedElement(callee.receiver, at, scopes, ref, context, depth);
+    if (item) return item;
+  }
+  const value = rustValueType(callee.receiver, at, scopes, ref, context, depth + 1);
+  const head = value && rustPathHead(value.text.replace(/^(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)+/, ''));
+  if (!value || !head || head.name !== 'Result' || isRustProjectNamed('Result', RUST_DECLARED_TYPE_KINDS, context)) return null;
+  const args = splitRustTopLevel(head.args, ',').map((a) => a.trim()).filter((a) => a !== '' && !a.startsWith("'"));
+  const held = side === 'ok' ? args[0] : args.length === 2 ? args[1] : undefined;
+  return held ? { ...value, text: held, wrappers: undefined } : null;
 }
 
 /** The type of another local, as its binding in scope at `at` writes it. */
@@ -12429,7 +14772,17 @@ function rustValueType(value: string, at: number, scopes: RustScopes, ref: Unres
     if (cloned) return unwrapped(rustLocalType(cloned[1]!, at, scopes, ref, context, depth));
     // `x.m(…)`, `self.m(…)`, `x.m(…)?.n(…)`: what the method it reaches returns.
     const method = /^([\s\S]+?)\s*\.\s*([a-z_]\w*)\s*(?:::\s*<([^()]*)>)?$/.exec(call.callee);
-    return method ? rustMethodReturn(method[1]!, method[2]!, method[3], unwraps, awaits, at, scopes, ref, context, depth) : null;
+    if (!method) return null;
+    const returned = rustMethodReturn(method[1]!, method[2]!, method[3], unwraps, awaits, at, scopes, ref, context, depth);
+    if (returned || awaits > 0 || call.args.trim() !== '' || !RUST_SAME_SHAPE_ADAPTERS.has(method[2]!)) return returned;
+    // `opt.as_mut()`, `res.as_ref()`, `opt.take()`: std's own, and still the
+    // `Option` or `Result` it is called on, borrowed or moved out.
+    const held = rustValueType(method[1]!, at, scopes, ref, context, depth + 1);
+    // Read past the borrow it is held through: `rpc: &mut Option<Rpc>`.
+    const bare = held ? held.text.replace(/^(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)+/, '') : '';
+    const head = held && rustPathHead(bare);
+    if (!held || !head || (head.name !== 'Option' && head.name !== 'Result') || isRustProjectNamed(head.name, RUST_DECLARED_TYPE_KINDS, context)) return null;
+    return unwrapped({ ...held, text: bare });
   }
   // `self.items`, `opts.config.port`, `pair.0`: the field's type as its struct declares it.
   const access = /^([\s\S]+?)\s*\.\s*([A-Za-z_]\w*|\d+)$/.exec(v);
@@ -12453,6 +14806,9 @@ function rustValueType(value: string, at: number, scopes: RustScopes, ref: Unres
   }
   return null;
 }
+
+/** Std methods of `Option` and `Result` that hand back the same `Option` or `Result`: borrowed, dereferenced, copied or taken. */
+const RUST_SAME_SHAPE_ADAPTERS: ReadonlySet<string> = new Set(['as_mut', 'as_ref', 'as_deref', 'as_deref_mut', 'take', 'cloned', 'copied']);
 
 /** Where a node starts in its file, as an offset into rustScopesOf's text. */
 function rustNodeOffset(n: Node, context: ResolutionContext): number {
@@ -13550,69 +15906,230 @@ function jsFunctionLocalScope(name: string, ref: UnresolvedRef, context: Resolut
 }
 
 /**
- * Per context, by `file\0first line\0reference line\0name`: whether the code
- * from a function's first line through a reference's binds the name. Every
- * function that starts on the same line has that code — all of a minified
- * script's do — so they share the answer (#2334).
+ * Where a function's code binds one name: enough to say, for any line,
+ * whether the code from the function's first line through that one binds it.
  */
-const JS_CODE_BINDS = new WeakMap<ResolutionContext, Map<string, boolean>>();
+interface JsNameBinding {
+  /**
+   * Each `const`/`let`/`var NAME` in order, up to the first that declares
+   * the name outright: where it ends, and where the first character after it
+   * that is not a blank sits. One followed by `,`, `]` or `}` declares
+   * nothing, unless the code read stops before that character.
+   */
+  ends: number[];
+  nexts: number[];
+  /** The end of the first that declares the name outright, or Infinity. */
+  plain: number;
+  /**
+   * Each `(` that opens a list the name stands in as a parameter might, in
+   * order; null for a name the code's words are not read for, whose lists
+   * are searched for in the whole code.
+   */
+  lists: number[] | null;
+  /**
+   * The first of the function's lines (0 for its first) through which a
+   * parameter list names it; Infinity when none does, null until asked.
+   */
+  parameterLine: number | null;
+}
+
+/**
+ * Per context, by `file\0first line\0last line\0name`: where the code of a
+ * function binds the name. Every function on the same lines has that code —
+ * all of a minified script's do — so they share the answer (#2334).
+ */
+const JS_CODE_BINDS = new WeakMap<ResolutionContext, Map<string, JsNameBinding>>();
 
 /**
  * Whether the function's code in `filePath`, from its first line through
  * `line` (a reference's, or a JSX tag's), declares `name`, or names it in a
  * parameter list.
+ *
+ * The function's code is read once for all the names asked of it, and each
+ * name's patterns are tried only where a word of the code is that name.
+ * Read again from the function's first line for each line asked about, a
+ * function of twenty thousand calls took the square of its length; searched
+ * whole for each name, a script minified to one line took the number of its
+ * names times its length.
  */
 export function jsCodeBindsName(name: string, fn: Node, filePath: string, line: number, context: ResolutionContext): boolean {
+  const own = jsFunctionCode(fn, filePath, context);
+  // Through `line`, or the function's last when it ends sooner.
+  const last = Math.min(line, fn.startLine - 1 + own.lineEnds.length) - fn.startLine;
+  if (last < 0) return false;
+  const end = own.lineEnds[last]!;
   let memo = JS_CODE_BINDS.get(context);
   if (!memo) JS_CODE_BINDS.set(context, (memo = new Map()));
-  const key = `${filePath}\0${fn.startLine}\0${line}\0${name}`;
-  let binds = memo.get(key);
-  if (binds === undefined) {
-    const text = jsFunctionCodeThrough(fn, filePath, line, context);
-    const n = escapeRegExp(name);
-    // A plain declaration. Destructuring re-binds what a call returns under
-    // the same name — `const { t } = useI18n()`, `const { getLabel } =
-    // useProps(props)` — which is the same-named function more often than not.
-    const sites = jsNameSites(text, name);
-    const declared = sites.declaration && new RegExp(`\\b(?:const|let|var)\\s+${n}(?![\\w$])(?!\\s*[,\\]}])`).test(text);
-    binds = declared || (sites.parameter && jsParameterListPattern(name, '').test(text));
-    memo.set(key, binds);
-  }
-  return binds;
+  const key = `${filePath}\0${fn.startLine}\0${fn.endLine}\0${name}`;
+  let binding = memo.get(key);
+  if (!binding) memo.set(key, (binding = jsNameBinding(own, name)));
+  // A plain declaration. Destructuring re-binds what a call returns under
+  // the same name — `const { t } = useI18n()`, `const { getLabel } =
+  // useProps(props)` — which is the same-named function more often than not.
+  if (binding.plain <= end) return true;
+  // The last one the code read holds, when the code stops before what follows it.
+  const before = lastAtOrBelow(binding.ends, end);
+  if (before >= 0 && binding.nexts[before]! >= end) return true;
+  if (binding.parameterLine === null) binding.parameterLine = jsParameterLine(own, name, binding.lists);
+  return last >= binding.parameterLine;
 }
 
-/** ASCII `s`. Past ASCII, `s` is left to the patterns. */
+/** The index of the last of `sorted` that is `limit` or less, or -1. */
+function lastAtOrBelow(sorted: number[], limit: number): number {
+  let low = 0;
+  let high = sorted.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (sorted[mid]! <= limit) low = mid + 1;
+    else high = mid;
+  }
+  return low - 1;
+}
+
+/** Where `own`, a whole function's code, binds `name` (see JsNameBinding). */
+function jsNameBinding(own: JsFunctionCode, name: string): JsNameBinding {
+  const { code } = own;
+  // A name of other than word characters is no word of the code: its patterns search the whole of it.
+  const words = JS_BINDING_NAME.test(name);
+  const sites = words ? (own.sites ??= jsCodeWordSites(code)).get(name) : undefined;
+  const binding: JsNameBinding = { ends: [], nexts: [], plain: Infinity, lists: words ? sites?.lists ?? [] : null, parameterLine: null };
+  const declaration = new RegExp(`\\b(?:const|let|var)\\s+${escapeRegExp(name)}(?![\\w$])`, words ? 'y' : 'g');
+  const blanks = /\s*/y;
+  /** Notes one declaration; true when it declares the name outright, and no later one matters. */
+  const note = (m: RegExpExecArray): boolean => {
+    const end = m.index + m[0].length;
+    blanks.lastIndex = end;
+    blanks.exec(code);
+    const next = blanks.lastIndex;
+    binding.ends.push(end);
+    binding.nexts.push(next);
+    const after = code[next];
+    if (after === ',' || after === ']' || after === '}') return false;
+    binding.plain = end;
+    return true;
+  };
+  if (words) {
+    for (const at of sites?.declared ?? []) {
+      declaration.lastIndex = at;
+      const m = declaration.exec(code);
+      if (m && note(m)) break;
+    }
+  } else {
+    for (let m = declaration.exec(code); m && !note(m); m = declaration.exec(code)) {
+      // One may start inside the last: a name that is itself `let`.
+      declaration.lastIndex = m.index + 1;
+    }
+  }
+  return binding;
+}
+
+/**
+ * The first of a function's lines (0 for its first) through which a
+ * parameter list names `name`, or Infinity. A list that matches in the code
+ * through one line matches in the code through any later one: the pattern
+ * ends on the `{` or `=>` it reads, and looks no further. So the first line
+ * is found by halving: for each `(` of `lists`, or over the whole code.
+ */
+function jsParameterLine(own: JsFunctionCode, name: string, lists: number[] | null): number {
+  const { code, lineEnds } = own;
+  const pattern = jsParameterListPattern(name, lists ? 'y' : '');
+  const firstThrough = (from: number, at: number): number => {
+    const through = (index: number): boolean => {
+      pattern.lastIndex = at;
+      return pattern.test(code.slice(0, lineEnds[index]!));
+    };
+    let first = lineEnds.length - 1;
+    if (first < from || !through(first)) return Infinity;
+    let before = from - 1;
+    while (first - before > 1) {
+      const mid = (first + before) >> 1;
+      if (through(mid)) first = mid;
+      else before = mid;
+    }
+    return first;
+  };
+  if (!lists) return firstThrough(0, 0);
+  let best = Infinity;
+  for (const at of lists) {
+    // The line the list opens on; a list that opens on a later line than the best found cannot beat it.
+    const from = lastAtOrBelow(lineEnds, at) + 1;
+    if (from >= best) continue;
+    best = Math.min(best, firstThrough(from, at));
+  }
+  return best;
+}
+
+/** Where the words of a function's code could bind a name: see jsCodeWordSites. */
+interface JsWordSites {
+  /** Where each `const`, `let` or `var` that a blank and then the name follow starts. */
+  declared: number[];
+  /** Each `(` still open where the name stands as a parameter's might, without repeats. */
+  lists: number[];
+}
+
+/**
+ * For each word of `code` (a run of `[\w$]`), where it could be what
+ * jsCodeBindsName's two patterns look for: a declaration's name, after a
+ * `const`, `let` or `var` and blanks, or a parameter's, with `(`, `,`, a
+ * blank or a `.` before it and `?`, `:`, `=`, `,` or `)` after. Nearly
+ * all of a function's mentions of a name it doesn't bind are calls and
+ * member reads, and trying the patterns for those was most of what asking
+ * cost. A character past ASCII is taken for a blank; the patterns decide.
+ */
+function jsCodeWordSites(code: string): Map<string, JsWordSites> {
+  const sites = new Map<string, JsWordSites>();
+  const own = (word: string): JsWordSites => {
+    let found = sites.get(word);
+    if (!found) sites.set(word, (found = { declared: [], lists: [] }));
+    return found;
+  };
+  const isWord = (c: number): boolean => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+  const open: number[] = [];
+  // The word before, when only blanks stand between it and here: where it ends, and which keyword ends it.
+  let keywordEnd = -1;
+  let keywordLength = 0;
+  let blankSince = -1;
+  for (let i = 0; i < code.length; i++) {
+    const c = code.charCodeAt(i);
+    if (!isWord(c)) {
+      if (c === 40) open.push(i);
+      else if (c === 41) open.pop();
+      if (!(isJsBlank(c) || c >= 128)) keywordEnd = -1;
+      else if (blankSince < 0) blankSince = i;
+      continue;
+    }
+    const start = i;
+    while (i + 1 < code.length && isWord(code.charCodeAt(i + 1))) i++;
+    const end = i + 1;
+    const before = start === 0 ? 0 : code.charCodeAt(start - 1);
+    let word: string | null = null;
+    if (keywordEnd >= 0 && blankSince === keywordEnd) {
+      own((word = code.slice(start, end))).declared.push(keywordEnd - keywordLength);
+    }
+    if ((start === 0 || before >= 128 || before === 40 || before === 44 || before === 46 || isJsBlank(before)) &&
+        open.length > 0 && jsParameterMayFollow(code, end)) {
+      const lists = own((word ??= code.slice(start, end))).lists;
+      const list = open[open.length - 1]!;
+      if (lists[lists.length - 1] !== list) lists.push(list);
+    }
+    // `const`, `let` or `var` ends this word: what follows it after blanks may be a declaration's name.
+    keywordLength = end - start >= 5 && code.startsWith('const', end - 5) ? 5
+      : end - start >= 3 && (code.startsWith('let', end - 3) || code.startsWith('var', end - 3)) ? 3 : 0;
+    keywordEnd = keywordLength ? end : -1;
+    blankSince = -1;
+  }
+  return sites;
+}
+
+/** ASCII `\s`. Past ASCII, `\s` is left to the patterns. */
 const isJsBlank = (code: number): boolean => code === 32 || (code >= 9 && code <= 13);
 
-/** Whether the mention of `name` at `[at, end)` is followed as a parameter's name is: `?`, `:`, `=`, `,` or `)`. */
+/** Whether the mention of `name` that ends at `end` is followed as a parameter's name is: `?`, `:`, `=`, `,` or `)`. */
 function jsParameterMayFollow(text: string, end: number): boolean {
   let after = end;
   while (after < text.length && isJsBlank(text.charCodeAt(after))) after++;
   const next = text.charCodeAt(after);
   return next >= 128 || next === 63 || next === 58 || next === 61 || next === 44 || next === 41;
-}
-
-/**
- * Whether any mention of `name` in `text` could be what jsCodeBindsName's two
- * patterns look for: a declaration's name, a word and blanks before it, or a
- * parameter's, with `(`, `,`, a blank or a `.` before it. Nearly all of a
- * function's mentions of a name it doesn't bind are calls and member reads, and
- * compiling those patterns for each name was most of what asking cost.
- */
-function jsNameSites(text: string, name: string): { declaration: boolean; parameter: boolean } {
-  if (!JS_BINDING_NAME.test(name)) return { declaration: true, parameter: true };
-  let declaration = false;
-  let parameter = false;
-  for (let at = text.indexOf(name); at >= 0; at = text.indexOf(name, at + 1)) {
-    const end = at + name.length;
-    const before = at === 0 ? 0 : text.charCodeAt(at - 1);
-    if (isJsBlank(before) || before >= 128) declaration = true;
-    if (at === 0 || before >= 128 || before === 40 || before === 44 || before === 46 || isJsBlank(before)) {
-      if (jsParameterMayFollow(text, end)) parameter = true;
-    }
-    if (declaration && parameter) break;
-  }
-  return { declaration, parameter };
 }
 
 /**
@@ -13757,6 +16274,28 @@ function jsForStatementOpenAtEnd(code: string, at: number): boolean {
 }
 
 /**
+ * Whether an import-resolved `result` is the file's import of a Python name
+ * read as a value while the code around the reference binds that name itself
+ * (pythonReceiverBinding): a parameter or a local of the function it is
+ * written in or of one enclosing it, a loop / `with` / `except` target, a
+ * nested `def`, or a lambda parameter or comprehension variable on its own
+ * statement. click's `Option.__init__(self, prompt=False)` reads its parameter
+ * at `prompt_text = prompt`, not the `termui.prompt` its file imports (#3430).
+ * The import answers before matchFunctionRef, whose own rule for this (#2219)
+ * leaves an imported name to the import. Only a function is refused. A local
+ * named like a class the file imports is that class as a rule: pydantic's
+ * `BaseModel = import_cached_base_model()` under an `if TYPE_CHECKING:` import
+ * of `BaseModel`, read by `issubclass(b, BaseModel)`. And a pytest fixture is
+ * what a test's parameter of its name receives, so it stays linked.
+ */
+export function isImportShadowedByPythonBinding(result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  if (ref.language !== 'python' || ref.referenceKind !== 'function_ref' || !/^[A-Za-z_]\w*$/.test(ref.referenceName)) return false;
+  const target = context.getNodeById?.(result.targetNodeId);
+  if (!target || target.kind !== 'function' || isPytestFixture(target, context)) return false;
+  return pythonReceiverBinding(ref.referenceName, ref, context) === 'local';
+}
+
+/**
  * Whether an import-resolved `result` is the file's import of the reference's
  * name while the calling JS/TS function binds that name itself, in a scope
  * that holds at the reference (jsBindingEnclosesReference): bitwarden's
@@ -13766,24 +16305,49 @@ function jsForStatementOpenAtEnd(code: string, at: number): boolean {
  * function's whole text — too coarse for an import, whose link is usually right.
  */
 export function isImportShadowedByJsBinding(result: ResolvedRef, ref: UnresolvedRef, context: ResolutionContext): boolean {
-  if (!JS_FAMILY.has(ref.language) || !JS_LOCAL_REF_KINDS.has(ref.referenceKind) || !/^[A-Za-z_$][\w$]*$/.test(ref.referenceName)) return false;
+  if (!JS_FAMILY.has(ref.language) || !JS_LOCAL_REF_KINDS.has(ref.referenceKind)) return false;
+  // A member call, `stream.onAbort()`, is answered through the import of its
+  // receiver, which is read where the call is written as a bare name is (#2953).
+  const head = /^([A-Za-z_$][\w$]*)(\.[A-Za-z_$][\w$]*)*$/.exec(ref.referenceName);
+  if (!head) return false;
+  const name = head[1]!;
+  const member = name.length < ref.referenceName.length;
+  if (member && ref.referenceKind !== 'calls') return false;
   const target = context.getNodeById?.(result.targetNodeId);
   // (A parameter or local is a value: it hides no interface or type alias, `let coords: Bounds`.)
-  if (!target || target.name !== ref.referenceName || target.kind === 'interface' || target.kind === 'type_alias') return false;
-  const fn = context.getNodeById?.(ref.fromNodeId);
-  if (!fn || (fn.kind !== 'function' && fn.kind !== 'method') || fn.startLine > ref.line || fn.endLine < ref.line) return false;
-  if (target.filePath === ref.filePath && target.startLine >= fn.startLine && target.startLine <= fn.endLine) return false;
+  if (!target || (!member && target.name !== name) || target.kind === 'interface' || target.kind === 'type_alias') return false;
+  if (member && context.getImportMappings?.(ref.filePath, ref.language)?.some((m) => m.localName === name) !== true) return false;
   // No function binds a name its file never does (read once per file and name).
-  if (!isLocallyBoundJsName(ref.referenceName, ref.filePath, context)) return false;
-  if (ref.referenceKind === 'calls' && bareCallReceiver(ref, context) !== null) return false;
-  return jsBindingEnclosesReference(ref.referenceName, fn, ref, context);
+  if (!isLocallyBoundJsName(name, ref.filePath, context)) return false;
+  if (!member && ref.referenceKind === 'calls' && bareCallReceiver(ref, context) !== null) return false;
+  return jsBindingAroundReference(name, ref, context, target);
+}
+
+/**
+ * Whether a binding of `name` holds at a JS/TS reference in the function it is
+ * made in or in any function around that one (#2949: `skipValue`'s call of the
+ * `skipString` its enclosing function declares), read innermost first, each
+ * through jsBindingEnclosesReference. A function holding `target`, the
+ * declaration the import resolved to, ends the walk: what it binds is that.
+ */
+function jsBindingAroundReference(name: string, ref: UnresolvedRef, context: ResolutionContext, target?: Node): boolean {
+  const scopes = context.getNodesInFile(ref.filePath)
+    .filter((n) => (n.kind === 'function' || n.kind === 'method') &&
+      (n.startLine < ref.line || (n.startLine === ref.line && (n.startColumn ?? 0) <= ref.column)) &&
+      (n.endLine > ref.line || (n.endLine === ref.line && (n.endColumn ?? Infinity) >= ref.column)))
+    .sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine) || b.startLine - a.startLine);
+  for (const fn of scopes) {
+    if (target && target.filePath === ref.filePath && target.startLine >= fn.startLine && target.startLine <= fn.endLine) return false;
+    if (jsBindingEnclosesReference(name, fn, ref, context)) return true;
+  }
+  return false;
 }
 
 /**
  * Per context: the comment-stripped lines of the functions jsCodeBindsName
  * read last, and where each line ends in that text, most recent last.
  */
-const JS_FN_CODE = new WeakMap<ResolutionContext, Map<string, { code: string; lineEnds: number[] }>>();
+const JS_FN_CODE = new WeakMap<ResolutionContext, Map<string, JsFunctionCode>>();
 const JS_FN_CODE_KEEP = 64;
 
 /**
@@ -13796,6 +16360,17 @@ const JS_FN_CODE_KEEP = 64;
  * line (#2334).
  */
 function jsFunctionCodeThrough(fn: Node, filePath: string, line: number, context: ResolutionContext): string {
+  const own = jsFunctionCode(fn, filePath, context);
+  // Through `line`, or the file's last when it ends sooner.
+  const last = Math.min(line, fn.startLine - 1 + own.lineEnds.length) - fn.startLine;
+  return last < 0 ? '' : own.code.slice(0, own.lineEnds[last]);
+}
+
+/** A function's lines, comments blanked, where each ends in that text, and where its words could bind a name (read on first use). */
+interface JsFunctionCode { code: string; lineEnds: number[]; sites?: Map<string, JsWordSites> }
+
+/** A function's lines, comments blanked, and where each ends in that text (see jsFunctionCodeThrough). */
+function jsFunctionCode(fn: Node, filePath: string, context: ResolutionContext): JsFunctionCode {
   let fns = JS_FN_CODE.get(context);
   if (!fns) JS_FN_CODE.set(context, (fns = new Map()));
   const key = `${filePath}\0${fn.startLine}\0${fn.endLine}`;
@@ -13810,9 +16385,7 @@ function jsFunctionCodeThrough(fn: Node, filePath: string, line: number, context
     if (fns.size >= JS_FN_CODE_KEEP) fns.delete(fns.keys().next().value!);
   }
   fns.set(key, own);
-  // Through `line`, or the file's last when it ends sooner.
-  const last = Math.min(line, fn.startLine - 1 + own.lineEnds.length) - fn.startLine;
-  return last < 0 ? '' : own.code.slice(0, own.lineEnds[last]);
+  return own;
 }
 
 const LOCAL_BINDING_MEMO = new WeakMap<ResolutionContext, Map<string, boolean>>();
@@ -13859,7 +16432,12 @@ const LOCAL_BINDING_PATTERNS = new Map<string, LocalBindingPatterns>();
 const LOCAL_BINDING_PATTERNS_CAP = 4096;
 const JS_BINDING_NAME = /^[\w$]+$/;
 const ARROW_HEAD_CHAR = /[\w$.]/;
-const IMPORT_BINDING_VALUE = /^\s*(?:await\s+)?(?:require|import)\s*\(/;
+/**
+ * A declaration's value that binds an import: `require('./m')`, `await
+ * import('./m')`. Not a required module's export called on the spot,
+ * `require('./app')(opts)`: that is a local holding the call's result.
+ */
+const IMPORT_BINDING_VALUE = /^\s*(?:await\s+)?(?:import\s*\(|require\s*\((?!\s*(['"])[^'"\n]*\1\s*\)\s*\())/;
 
 // The balanced groups a parameter's type or default can hold, two levels deep.
 const PARAM_PAREN = '\\((?:[^()]|\\([^()]*\\))*\\)';
@@ -14013,6 +16591,43 @@ function bindsAtSites(source: string, name: string, sites: LocalBindingSites): b
 }
 
 /**
+ * A bare JS/TS call's candidates without the calling file's declarations of
+ * the name that are out of scope where the call is written, when the file
+ * declares the name more than once: two `setup` helpers, each in its own
+ * `describe(…)` callback, which is no node, so neither has a container that
+ * isLexicallyReachable could read, and the nearer one took both blocks' calls
+ * (#2944). A declaration is the `function`, `class` or `const`/`let` of the
+ * name alone written on the node's first line (jsBindingSites), in scope
+ * through the block it is written in. A `var` (scoped to its function, not
+ * its block) or a declaration the reader doesn't find stays a candidate.
+ */
+function jsDeclarationsInScope(candidates: Node[], ref: UnresolvedRef, context: ResolutionContext): Node[] {
+  if (candidates.filter((n) => n.filePath === ref.filePath).length < 2) return candidates;
+  const file = jsScopeFile(ref.filePath, context);
+  if (!file) return candidates;
+  const sites = jsBindingSites(ref.referenceName, file);
+  const at = (file.lineStarts[ref.line - 1] ?? file.code.length) + ref.column;
+  return candidates.filter((n) => {
+    if (n.filePath !== ref.filePath) return true;
+    const site = sites.find((s) => (s.kind === 'function' || s.kind === 'declaration') && jsLineOf(file, s.at) === n.startLine);
+    if (!site || file.code.startsWith('var', site.decl ?? site.at) || (site.kind === 'function' && isJsExpressionAt(file.code, site.at))) return true;
+    return site.from <= at && site.to >= at;
+  });
+}
+
+/**
+ * Whether the `function` or `class` keyword at `at` starts an expression, whose
+ * name binds only inside it: `readBinary = function readBinary(f) {…}`,
+ * `(function x() {…})`, `return class Y {…}` — an operand's place, after an
+ * operator, an opening bracket, a comma, a colon or a keyword that takes a value.
+ */
+function isJsExpressionAt(code: string, at: number): boolean {
+  let before = code.slice(Math.max(0, at - 64), at).replace(/\s+$/, '');
+  if (/(?:^|[^\w$])async$/.test(before)) before = before.slice(0, -5).replace(/\s+$/, '');
+  return /(?:[=(,:?[!&|+\-*/%<>~^]|=>|(?:^|[^\w$.])(?:return|yield|await|new|typeof|void|delete|in|of|case))$/.test(before);
+}
+
+/**
  * The calling file's declarations of an out-of-repo imported name that sit
  * inside a function or method — only those can shadow the import. A top-level
  * one is the import's own binding (`request = require('supertest')`), not a
@@ -14129,6 +16744,17 @@ function matchEnclosingScopeMember(
       : callableFirst(byOwner.get(owner) ?? []);
   const typesNamed = (qn: string): Node[] =>
     context.getNodesByQualifiedName(qn).filter((n) => MEMBER_OWNER_KINDS.has(n.kind) && sameLanguageFamily(n.language, ref.language));
+  // JS/TS also hang members on what is no type declaration (#2966): a
+  // constructor function given methods (`Ctor.prototype.m = function () {…}`,
+  // `Ctor.m = …`), and an object literal's owner (`const api = { load() {…} }`,
+  // `module.exports = {…}`). Such an owner is its members' `this`, read like a
+  // class's own scope, when the caller's file holds both it and the member.
+  const ownsMember = (scope: string): boolean =>
+    JS_FAMILY.has(ref.language) &&
+    members(scope).some((c) => c.filePath === ref.filePath && (c.kind === 'method' || c.kind === 'function')) &&
+    context.getNodesByQualifiedName(scope).some((n) => n.filePath === ref.filePath &&
+      (n.kind === 'variable' || n.kind === 'constant' ||
+        (n.kind === 'function' && members(scope).some((c) => c.kind === 'method' && c.filePath === ref.filePath))));
   // One member of `owner`: the caller's file first; another file only when a
   // single type in the index carries that qualified name.
   const pick = (owner: string, isType: boolean): Node | null => {
@@ -14227,12 +16853,21 @@ function matchEnclosingScopeMember(
 
   const segments = caller.qualifiedName.split('::');
   // A method's scopes start at its owner; a class caller (a field initializer)
-  // is its own scope.
-  const start = MEMBER_OWNER_KINDS.has(caller.kind) ? segments.length : segments.length - 1;
+  // is its own scope, and so is a constructor function's own `this.m()`.
+  const start = MEMBER_OWNER_KINDS.has(caller.kind) ||
+    (receiver === 'self' && caller.kind === 'function' && ownsMember(caller.qualifiedName))
+    ? segments.length
+    : segments.length - 1;
   for (let i = start; i > 0; i--) {
     const scope = segments.slice(0, i).join('::');
     const isType = typesNamed(scope).length > 0;
     if (!isType) {
+      // `this.m()` in a member of a JS/TS owner that is no type declaration:
+      // the owner's own `m`, as a class's would be.
+      if (receiver === 'self' && i === start && ownsMember(scope)) {
+        const own = pick(scope, false);
+        if (own) return own;
+      }
       // `this.`/`super.` name a class member; only a bare call sees locals.
       if (receiver !== 'bare') continue;
       const localFn = members(scope).find((c) => c.filePath === ref.filePath && (c.kind === 'method' || c.kind === 'function'));
@@ -14326,6 +16961,33 @@ function matchEnclosingScopeMember(
  */
 const RAZOR_VIEW = /\.(?:cshtml|razor)$/i;
 
+/** By a name's nodes, as the context hands them out: those that are not import statements. */
+const NOT_IMPORT_NODES = new WeakMap<Node[], Node[]>();
+
+/** `nodes` without its import statements, which no reference names (see matchByExactName); `nodes` itself when it has none. */
+function withoutImportNodes(nodes: Node[]): Node[] {
+  let kept = NOT_IMPORT_NODES.get(nodes);
+  if (!kept) {
+    kept = nodes.some((n) => n.kind === 'import') ? nodes.filter((n) => n.kind !== 'import') : nodes;
+    NOT_IMPORT_NODES.set(nodes, kept);
+  }
+  return kept;
+}
+
+/** By a name's nodes, as the context hands them out: the functions, methods and classes among them. */
+const CALLABLE_NODES = new WeakMap<Node[], Node[]>();
+
+/** The functions, methods and classes of `nodes`, which are all matchFuzzy answers with; `nodes` itself when it holds nothing else. */
+function callableNodes(nodes: Node[]): Node[] {
+  let kept = CALLABLE_NODES.get(nodes);
+  if (!kept) {
+    const callable = (n: Node): boolean => n.kind === 'function' || n.kind === 'method' || n.kind === 'class';
+    kept = nodes.every(callable) ? nodes : nodes.filter(callable);
+    CALLABLE_NODES.set(nodes, kept);
+  }
+  return kept;
+}
+
 export function matchByExactName(
   ref: UnresolvedRef,
   context: ResolutionContext
@@ -14373,10 +17035,14 @@ export function matchByExactName(
   // Every candidate uses the same binding key. Keep this check lazy.
   let locallyBoundJsName: boolean | undefined;
   const tsBareTypeName = (): boolean => (bareTypeName ??= isTsBareTypeName(ref, context));
+  let bareGlobalName: boolean | undefined;
+  const jsBareGlobalName = (): boolean => (bareGlobalName ??= isJsBareGlobalName(ref, context));
   const ambientDeclarations = ambientModuleDeclarations(context);
-  const sameName = outOfRepoCall
-    ? innerScopeShadows(context.getNodesByName(ref.referenceName), ref, context)
-    : context.getNodesByName(ref.referenceName);
+  // Import statements are dropped from the name's nodes once, not for each
+  // reference to it: every `use crate::…` of a Rust project is an import
+  // named `crate`, and each of them went through all the others.
+  const named = withoutImportNodes(context.getNodesByName(ref.referenceName));
+  const sameName = outOfRepoCall ? innerScopeShadows(named, ref, context) : named;
   // `NAME(...)` where NAME is a function-like macro somewhere in the project is
   // an expansion or a call to a same-named function — never the macro itself
   // (#1839), and never a type that happens to share the name (#2070: expat's
@@ -14412,6 +17078,13 @@ export function matchByExactName(
   const swiftShape = ref.language === 'swift' && ref.referenceKind === 'calls' && /^[A-Za-z_]\w*$/.test(ref.referenceName)
     ? swiftCallShape(ref, context) : null;
   const phpSelf = phpSelfReceiver(ref, context);
+  // A Ruby test suite's declarations exist only in that suite's runs, so one
+  // the reference's run can't see is never what it links to. It is ruled out
+  // as the one candidate picked, not from the candidates: rails' production
+  // `send(…)` and `Concurrent::Map.new` would otherwise be left one project
+  // `send` or `Map` once the tests' were gone, and take it.
+  const rubyVisible = ref.language === 'ruby' ? rubyVisibleFrom(ref.filePath) : null;
+  const rubyHidden = (n: Node): boolean => rubyVisible !== null && n.language === 'ruby' && !rubyVisible(n);
   const filtered = sameName.filter((n) =>
     !(kotlinStdChain !== null && !isKotlinStdChainTarget(n, kotlinStdChain)) &&
     !(swiftShape && !isSwiftCallTarget(n, swiftShape, ref, context)) &&
@@ -14485,6 +17158,9 @@ export function matchByExactName(
     // its own or a global, never another module's — ahead of the ranking, so
     // a global `interface Window` in a `declare global` still wins.
     !(n.filePath !== ref.filePath && tsBareTypeName() && !isTsTypeInScope(n, ref, context)) &&
+    // So is a call or `new` of a bare name the module doesn't import: a
+    // global's, `parseInt` or `Response`, never another module's export (#3238).
+    !(n.filePath !== ref.filePath && jsBareGlobalName() && !isJsValueInScope(n, ref, context)) &&
     // Nor is a `declare module` block a file can't see any candidate, ahead of
     // the ranking, where the gate on the winner would drop the reference: a
     // sibling's test stub's `createRef` is no rival to `packages/react`'s own.
@@ -14505,6 +17181,9 @@ export function matchByExactName(
     // Likewise a bare Java type name: retrofit's tests' `new Builder()` is not
     // a wire converter test's nested `CrashingPhone.Builder`.
     isJavaTypeVisible(n, ref, context) &&
+    // And a bare Kotlin supertype, a type the file can see the way Kotlin looks
+    // one up: a `List<T> by list` is Kotlin's `List`, not a sealed class's `object List`.
+    !(inheritanceRef && !isKotlinSupertypeVisible(n, ref, context)) &&
     // And a Go name that isn't exported, only its own package's: prometheus
     // tsdb's `[]*memSeries` is head.go's, not `tsdb/agent`'s, which scored the
     // same (a child package's directory shares as much of the path) and won.
@@ -14526,11 +17205,13 @@ export function matchByExactName(
     // file's symbol of that name, so a bare call has no cross-file candidate.
     !(bareJs && n.filePath !== ref.filePath && (locallyBoundJsName ??= isLocallyBoundJsName(ref.referenceName, ref.filePath, context)))
   );
-  const ranked = dartBare ? nearestDartMembers(preferOwnDartLibrary(filtered, ref, context), ref, context)
+  const ranked = bareJs ? jsDeclarationsInScope(filtered, ref, context)
+    : dartBare ? nearestDartMembers(preferOwnDartLibrary(filtered, ref, context), ref, context)
     : dartTypeRef && dartPrefix === null ? preferOwnDartLibrary(filtered, ref, context)
     : swiftShape && swiftShape.shape !== 'chained' ? nearestSwiftMembers(filtered, ref, context)
     : kotlinBare ? lexicalKotlinMembers(filtered, ref, context)
     : rubyBare ? rubyMethodsOfCallerKind(filtered, ref, context)
+    : ref.language === 'ruby' ? rubyConstantPool(filtered, ref, context)
     : objcDeclaredType ? objcTypeDeclarations(filtered, ref) : cppSpecializationPool(filtered, ref, context);
   // (Above the ceiling below nothing is picked, so no translation unit is read.)
   const candidates = ranked.length <= AMBIGUOUS_NAME_CEILING ? withinCppTranslationUnit(ranked, ref, context, true) : ranked;
@@ -14542,7 +17223,7 @@ export function matchByExactName(
   // If only one match, use it — but penalize a match in another language
   // family (a `.tsx` component calling a `.ts` helper is not one, #1662)
   if (candidates.length === 1) {
-    if (!isCrossFileReachable(candidates[0]!, ref, context)) return null;
+    if (!isCrossFileReachable(candidates[0]!, ref, context) || rubyHidden(candidates[0]!)) return null;
     const isCrossLanguage = !sameLanguageFamily(candidates[0]!.language, ref.language);
     return {
       original: ref,
@@ -14557,18 +17238,28 @@ export function matchByExactName(
   // call written on `super`: the one in a class expression's method gets here
   // (js-super-calls declines to place it), and its `super` is that
   // expression's parent, never the enclosing class's (#2497).
-  const member = isJsSuperCallSite(ref, context) ? null : matchEnclosingScopeMember(ref, candidates, context);
+  const member = isJsSuperCallSite(ref, context) ? null
+    : (rubyBare ? rubyFirstInAncestry(candidates, ref, context) : null) ?? matchEnclosingScopeMember(ref, candidates, context);
   // The scope names the member, not the overload: when the class declares
   // the name more than once, the one the arguments fit, else the nearest, is
   // chosen below — among those overloads only, so a sibling class's namesake
   // stays out of it.
   let pool = candidates;
   if (member) {
+    if (rubyHidden(member)) return null;
     const overloads = candidates.filter((c) => c.qualifiedName === member.qualifiedName && c.filePath === member.filePath);
     if (overloads.length <= 1) {
       return { original: ref, targetNodeId: member.id, confidence: 0.9, resolvedBy: 'exact-match' };
     }
     pool = overloads;
+  }
+  // A Pascal call written through a receiver is not the routine making it
+  // (matchReference drops that answer): SynEdit's `Attribute[i].Assign(…)`
+  // in `TSynCustomHighlighter.Assign`, whose node now spans the call (#3453),
+  // is one of the others.
+  if (ref.language === 'pascal' && pool.length > 1 && pool.some((c) => c.id === ref.fromNodeId) &&
+      isCollapsedNonRecursion(ref, context)) {
+    pool = pool.filter((c) => c.id !== ref.fromNodeId);
   }
 
   // Ubiquitous-name ceiling (#999): above it, picking one target among K
@@ -14583,6 +17274,7 @@ export function matchByExactName(
   // Multiple matches - try to narrow down
   const nearest = findBestMatch(ref, pool, context);
   const bestMatch = nearest && cppFunctionOverload(nearest, pool, ref, context);
+  if (bestMatch && rubyHidden(bestMatch)) return null;
   if (bestMatch && isCrossFileReachable(bestMatch, ref, context)) {
     // Lower confidence when the match is from a distant/unrelated module
     const proximity = computePathProximity(ref.filePath, bestMatch.filePath);
@@ -14735,7 +17427,7 @@ function javaLambdaParameterType(name: string, ref: UnresolvedRef, context: Reso
     if (!called) return null;
     const position = m[1] ? m[1].split(',').length - 1 : 0;
     const found = new Set<string>();
-    for (const method of context.getNodesInFile(ref.filePath)) {
+    for (const method of nodesNamed(context, ref.filePath, called)) {
       if (method.kind !== 'method' || method.name !== called) continue;
       const written = javaParameters(method.signature)?.[index]?.written;
       if (written === undefined) continue;
@@ -14778,7 +17470,7 @@ function javaFieldType(field: Node): string | null {
 
 /** The declared type of a field of a class around `ref`, its own or one it inherits, the tightest class first. */
 function javaFieldDeclaredType(name: string, ref: UnresolvedRef, context: ResolutionContext): string | null {
-  const around = context.getNodesInFile(ref.filePath)
+  const around = nodesAroundLine(context, ref.filePath, ref.line)
     .filter((n) => JAVA_TYPE_KINDS_VISIBLE.has(n.kind) && n.startLine <= ref.line && n.endLine >= ref.line)
     .sort((a, b) => b.startLine - a.startLine);
   for (const cls of around) {
@@ -14874,7 +17566,7 @@ function javaArgumentType(arg: string, ref: UnresolvedRef, context: ResolutionCo
   const cast = /^\(\s*([\w$.]+(?:\s*<[^()]*>)?(?:\s*\[\s*\])*)\s*\)\s*[\w$("']/.exec(arg);
   if (cast) return javaBareType(cast[1]!);
   if (arg === 'this') {
-    const around = context.getNodesInFile(ref.filePath)
+    const around = nodesAroundLine(context, ref.filePath, ref.line)
       .filter((n) => JAVA_TYPE_KINDS_VISIBLE.has(n.kind) && n.startLine <= ref.line && n.endLine >= ref.line)
       .sort((a, b) => b.startLine - a.startLine)[0];
     return around && !isAnonymousClass(around) ? around.name : null;
@@ -15246,6 +17938,224 @@ function rangeWithin(inner: Node, outer: Node): boolean {
   return true;
 }
 
+/** Under this many nodes around a line, the object-literal lookups read them as they always did. */
+const FEW_AROUND = 64;
+
+/**
+ * A file's functions and methods by where they start, for asking which of them
+ * holds a range: on a line of thousands of nodes (a script minified to one
+ * line) every node of the file is "around" each candidate, and reading them
+ * all for each call through a holder is the square of the file.
+ *
+ * A place is (line, column) as one number, line * 2^23 + column, which orders
+ * as rangeWithin compares; `ends` is each callable's end (`endLine ??
+ * startLine`, `endColumn`). `tree` is a segment tree over the callables in
+ * start order: each of its nodes holds its callables' ends, sorted.
+ */
+interface CallableSpans {
+  nodes: Node[];
+  starts: number[];
+  ends: number[];
+  /** Each callable's index, by id. */
+  ids: Map<string, number>;
+  size: number;
+  tree: number[][];
+}
+
+/** By a file's nodes, as the context hands them out (dropped with them). */
+const CALLABLE_SPANS = new WeakMap<readonly Node[], CallableSpans | null>();
+
+const PLACE_LINE = 2 ** 23;
+/** A place as one number, or null for one that does not fit (not whole, negative, too large): the caller then reads the nodes. */
+function placeOf(line: number | null | undefined, column: number): number | null {
+  if (!Number.isInteger(line) || !Number.isInteger(column) || line! < 0 || column < 0 || column >= PLACE_LINE || line! >= 2 ** 29) return null;
+  return line! * PLACE_LINE + column;
+}
+
+/** CallableSpans of a file's nodes; null when an id is repeated or a callable's place does not fit (the caller then reads the nodes). */
+function callableSpansOf(nodes: readonly Node[]): CallableSpans | null {
+  let spans = CALLABLE_SPANS.get(nodes);
+  if (spans !== undefined) return spans;
+  spans = null;
+  const all = new Set<string>();
+  const callables: Array<{ node: Node; start: number; end: number }> = [];
+  let fits = true;
+  for (const n of nodes) {
+    if (all.has(n.id)) { fits = false; break; }
+    all.add(n.id);
+    if (n.kind !== 'function' && n.kind !== 'method') continue;
+    const start = placeOf(n.startLine, n.startColumn);
+    const end = placeOf(n.endLine ?? n.startLine, n.endColumn);
+    if (start === null || end === null) { fits = false; break; }
+    callables.push({ node: n, start, end });
+  }
+  if (fits) {
+    callables.sort((a, b) => a.start - b.start);
+    let size = 1;
+    while (size < callables.length) size *= 2;
+    const tree: number[][] = new Array(2 * size);
+    for (let i = 0; i < size; i++) tree[size + i] = i < callables.length ? [callables[i]!.end] : [];
+    for (let k = size - 1; k >= 1; k--) {
+      const a = tree[2 * k]!;
+      const b = tree[2 * k + 1]!;
+      const merged: number[] = new Array(a.length + b.length);
+      let i = 0, j = 0, o = 0;
+      while (i < a.length && j < b.length) merged[o++] = a[i]! <= b[j]! ? a[i++]! : b[j++]!;
+      while (i < a.length) merged[o++] = a[i++]!;
+      while (j < b.length) merged[o++] = b[j++]!;
+      tree[k] = merged;
+    }
+    spans = {
+      nodes: callables.map((c) => c.node),
+      starts: callables.map((c) => c.start),
+      ends: callables.map((c) => c.end),
+      ids: new Map(callables.map((c, i) => [c.node.id, i])),
+      size,
+      tree,
+    };
+  }
+  CALLABLE_SPANS.set(nodes, spans);
+  return spans;
+}
+
+/** The first index whose start is at least `place` (or past it, with `after`). */
+function startIndex(spans: CallableSpans, place: number, after = false): number {
+  let low = 0;
+  let high = spans.starts.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (after ? spans.starts[mid]! <= place : spans.starts[mid]! < place) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+/** Whether a callable of index [from, to) ends within [low, high]. */
+function someEndBetween(spans: CallableSpans, from: number, to: number, low: number, high: number): boolean {
+  if (from >= to || low > high) return false;
+  const holds = (k: number): boolean => {
+    const ends = spans.tree[k]!;
+    let a = 0;
+    let b = ends.length;
+    while (a < b) {
+      const mid = (a + b) >> 1;
+      if (ends[mid]! < low) a = mid + 1;
+      else b = mid;
+    }
+    return a < ends.length && ends[a]! <= high;
+  };
+  for (let l = from + spans.size, r = to + spans.size; l < r; l >>= 1, r >>= 1) {
+    if (l & 1 && holds(l++)) return true;
+    if (r & 1 && holds(--r)) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether a callable inside `container` (and not it) holds `c` with another
+ * range than c's own: what `nodesAroundLine(…).some((b) => inside(b) &&
+ * callable(b) && b.id !== c.id && !sameRange(b, c) && rangeWithin(c, b))`
+ * answers, asked of the file's callables by range. Undefined when it can't be
+ * asked that way (see callableSpansOf; a place that does not fit; an id of the
+ * container's or of c's among the callables with another range): the caller
+ * reads the nodes.
+ */
+function callableHolds(nodes: readonly Node[], container: Node, c: Node): boolean | undefined {
+  const spans = callableSpansOf(nodes);
+  if (!spans || spans.ids.has(container.id)) return undefined;
+  const outerStart = placeOf(container.startLine, container.startColumn);
+  const outerEnd = placeOf(container.endLine ?? container.startLine, container.endColumn);
+  const start = placeOf(c.startLine, c.startColumn);
+  const end = placeOf(c.endLine ?? c.startLine, c.endColumn);
+  if (outerStart === null || outerEnd === null || start === null || end === null || start < outerStart) return undefined;
+  const own = spans.ids.get(c.id);
+  if (own !== undefined && (spans.starts[own] !== start || spans.ends[own] !== end)) return undefined;
+  // A holder starts at or after the container's start and at or before c's, and ends at or
+  // after c's end and at or before the container's. One with c's very range is no body: those
+  // start where c starts, so a holder starting there must end past c's end.
+  const first = startIndex(spans, outerStart);
+  const atStart = startIndex(spans, start);
+  const pastStart = startIndex(spans, start, true);
+  return someEndBetween(spans, first, atStart, end, outerEnd) || someEndBetween(spans, atStart, pastStart, end + 1, outerEnd);
+}
+
+/**
+ * The callables that may hold `container` (each starts at or before it and
+ * ends at or after it): a superset of those the caller's test keeps, which it
+ * applies to these as it did to the nodes around the container's line.
+ * Undefined when they can't be asked that way: the caller reads the nodes.
+ */
+function callablesHolding(nodes: readonly Node[], container: Node): Node[] | undefined {
+  const spans = callableSpansOf(nodes);
+  if (!spans) return undefined;
+  const start = placeOf(container.startLine, container.startColumn);
+  const end = placeOf(container.endLine ?? container.startLine, container.endColumn);
+  if (start === null || end === null) return undefined;
+  const found: Node[] = [];
+  const to = startIndex(spans, start, true);
+  const walk = (k: number, from: number, upTo: number): void => {
+    // Tree node k covers [from, upTo); its largest end is its last.
+    const ends = spans.tree[k]!;
+    if (from >= to || ends.length === 0 || ends[ends.length - 1]! < end) return;
+    if (k >= spans.size) { found.push(spans.nodes[k - spans.size]!); return; }
+    const mid = (from + upTo) >> 1;
+    walk(2 * k, from, mid);
+    walk(2 * k + 1, mid, upTo);
+  };
+  walk(1, 0, spans.size);
+  return found;
+}
+
+/** By a file's nodes, as the context hands them out: for a name held many times, its nodes' first places in order (see namesakesWithin). */
+const NAMESAKE_PLACES = new WeakMap<readonly Node[], Map<string, { places: number[]; order: number[] } | null>>();
+
+/**
+ * The nodes of `container`'s file named `member` that start within its range,
+ * in the order nodesNamed gives them: every one of them that can lie inside
+ * it (each starts no later than it ends), for a caller that filters them as it
+ * filtered all the nodes of the name. Undefined for a name held a few dozen
+ * times or fewer, or when a place does not fit or a node ends before it
+ * starts: the caller then reads them all, as before.
+ */
+function namesakesWithin(context: ResolutionContext, container: Node, member: string): readonly Node[] | undefined {
+  const nodes = context.getNodesInFile(container.filePath);
+  const named = nodesNamedIn(nodes, member);
+  if (named.length <= FEW_AROUND || named === nodes) return undefined;
+  let byName = NAMESAKE_PLACES.get(nodes);
+  if (!byName) NAMESAKE_PLACES.set(nodes, (byName = new Map()));
+  let entry = byName.get(member);
+  if (entry === undefined) {
+    entry = null;
+    const starts: number[] = [];
+    let fits = true;
+    for (const n of named) {
+      const start = placeOf(n.startLine, n.startColumn);
+      const end = placeOf(n.endLine ?? n.startLine, n.endColumn);
+      if (start === null || end === null || end < start) { fits = false; break; }
+      starts.push(start);
+    }
+    if (fits) {
+      const order = starts.map((_, i) => i).sort((a, b) => starts[a]! - starts[b]! || a - b);
+      entry = { places: order.map((i) => starts[i]!), order };
+    }
+    byName.set(member, entry);
+  }
+  if (!entry) return undefined;
+  const low = placeOf(container.startLine, container.startColumn);
+  const high = placeOf(container.endLine ?? container.startLine, container.endColumn);
+  if (low === null || high === null) return undefined;
+  let from = 0;
+  let to = entry.places.length;
+  while (from < to) {
+    const mid = (from + to) >> 1;
+    if (entry.places[mid]! < low) from = mid + 1;
+    else to = mid;
+  }
+  const picked: number[] = [];
+  for (let i = from; i < entry.places.length && entry.places[i]! <= high; i++) picked.push(entry.order[i]!);
+  return picked.sort((a, b) => a - b).map((i) => named[i]!);
+}
+
 function sameRange(a: Node, b: Node): boolean {
   return (
     a.startLine === b.startLine &&
@@ -15281,26 +18191,36 @@ export function resolveObjectLiteralMember(
   if (!OBJECT_LITERAL_LANGUAGES.has(container.language)) return null;
   if (!sameLanguageFamily(container.language, ref.language)) return null;
 
-  const inFile = context.getNodesInFile(container.filePath);
   const callable = (n: Node) => n.kind === 'function' || n.kind === 'method';
   const valueMember = (n: Node) =>
     callable(n) || n.kind === 'property' || n.kind === 'variable' || n.kind === 'constant';
   const accepts = ref.referenceKind === 'calls' ? callable : valueMember;
 
-  const inside = inFile.filter((n) => n.id !== container.id && rangeWithin(n, container));
+  // What the literal holds: looked for among the file's nodes of the member's
+  // name, and around a candidate's line, not among all of the file's nodes
+  // for each reference.
+  const inside = (n: Node): boolean => n.id !== container.id && rangeWithin(n, container);
   const property = objectLiteralProperty(container, member, context);
   if (property === null || property?.binding) return null;
-  let candidates = inside.filter((n) => n.name === member && accepts(n) && (!property || property.contains(n)));
+  // A name a file holds thousands of times (`a` in each of thousands of small holders) is
+  // asked by range: only those starting within the holder can be inside it.
+  let candidates = (namesakesWithin(context, container, member) ?? nodesNamed(context, container.filePath, member))
+    .filter((n) => inside(n) && n.name === member && accepts(n) && (!property || property.contains(n)));
   if (candidates.length === 0) return null;
 
   // Drop a candidate nested inside ANOTHER callable's body within the literal
   // (`{ run() { const call = () => {}; } }` — `call` is `run`'s local, not a
   // member). Strict containment: an identically-ranged sibling node for the
   // same member (a property node over an arrow function) is not a body.
-  const bodies = inside.filter(callable);
-  candidates = candidates.filter(
-    (c) => !bodies.some((b) => b.id !== c.id && !sameRange(b, c) && rangeWithin(c, b))
-  );
+  // A body a candidate is nested in holds the candidate's first line.
+  // On a line of many nodes (a holder minified to one line) every node of the
+  // file is around every candidate: the file's callables are asked by range.
+  candidates = candidates.filter((c) => {
+    const around = nodesAroundLine(context, container.filePath, c.startLine);
+    const held = around.length > FEW_AROUND ? callableHolds(context.getNodesInFile(container.filePath), container, c) : undefined;
+    if (held !== undefined) return !held;
+    return !around.some((b) => inside(b) && callable(b) && b.id !== c.id && !sameRange(b, c) && rangeWithin(c, b));
+  });
   if (candidates.length === 0) return null;
 
   // Several survivors (a property AND a function for one arrow member, say):
@@ -15340,6 +18260,11 @@ export function objectLiteralMemberBinding(
 function holderExtent(container: Node, context: ResolutionContext): { lines: string[]; extent: string; code: string } | null {
   const lines = context.getFileLines?.(container.filePath) ?? context.readFile(container.filePath)?.split('\n');
   if (!lines) return null;
+  return holderExtentOf(container, lines);
+}
+
+/** {@link holderExtent} of a holder in `lines`, its file's text. */
+function holderExtentOf(container: Node, lines: string[]): { lines: string[]; extent: string; code: string } | null {
   const extentLines = lines.slice(container.startLine - 1, container.endLine);
   if (!extentLines.length) return null;
   extentLines[extentLines.length - 1] = extentLines[extentLines.length - 1]!.slice(0, container.endColumn);
@@ -15348,17 +18273,16 @@ function holderExtent(container: Node, context: ResolutionContext): { lines: str
   return { lines, extent, code: blankStringContents(extent) };
 }
 
-/** The last own property wins; an unknown spread/computed key invalidates earlier evidence. */
-function objectLiteralProperty(
-  container: Node,
-  member: string,
-  context: ResolutionContext,
-): { binding: string | null; contains: (node: Node) => boolean } | null | undefined {
-  const read = holderExtent(container, context);
-  if (!read) return undefined;
-  const { lines, extent, code } = read;
+/**
+ * The own members of the object literal a holder's `code` (see holderExtent)
+ * initializes it with, as spans of that text, one per top-level comma;
+ * undefined unless the holder is written `name = { … }` (optionally inside
+ * `Object.freeze(…)` / `Object.seal(…)`) or is the object a module
+ * default-exports, `export default { … }` (#3393).
+ */
+function objectLiteralMemberSpans(code: string): Array<{ start: number; end: number }> | undefined {
   // Start at THIS declarator, including its columns, never a sibling on the same line.
-  const open = /^[^=]*=\s*(?:(?:Object\.(?:freeze|seal)\s*)?\(\s*)*\{/.exec(code);
+  const open = /^(?:export\s+default\s*|[^=]*=\s*)(?:(?:Object\.(?:freeze|seal)\s*)?\(\s*)*\{/.exec(code);
   if (!open) return undefined;
 
   const members: Array<{ start: number; end: number }> = [];
@@ -15379,25 +18303,280 @@ function objectLiteralProperty(
       start = i + 1;
     }
   }
+  return members;
+}
 
-  let selected: { start: number; end: number; binding: string | null } | null = null;
-  for (const part of members) {
-    const text = extent.slice(part.start, part.end).trim();
-    if (/^(?:\.\.\.|\[)/.test(text)) { selected = null; continue; }
-    const key = /^(?:(?:async|get|set)\s+)?\*?\s*(?:([A-Za-z_$][\w$]*)|['"]([^'"\\]*)['"])(?=\s*(?:[:(<,=]|$))/.exec(text);
-    if ((key?.[1] ?? key?.[2]) !== member) continue;
-    const value = text.slice(key![0].length).trim();
-    const binding = value === '' ? member : /^:\s*([A-Za-z_$][\w$]*)$/.exec(value)?.[1] ?? null;
-    selected = { ...part, binding };
+/** A member's key and what its value names: the identifier of a shorthand or `key: ident` member, else null. */
+const MEMBER_KEY = /^(?:(?:async|get|set)\s+)?\*?\s*(?:([A-Za-z_$][\w$]*)|['"]([^'"\\]*)['"])(?=\s*(?:[:(<,=]|$))/;
+function objectLiteralMemberOf(text: string): { key: string; binding: string | null } | null {
+  const key = MEMBER_KEY.exec(text);
+  const name = key?.[1] ?? key?.[2];
+  if (name === undefined) return null;
+  const value = text.slice(key![0].length).trim();
+  return { key: name, binding: value === '' ? name : /^:\s*([A-Za-z_$][\w$]*)$/.exec(value)?.[1] ?? null };
+}
+
+/**
+ * Every own member of the object literal `holder` is initialized with, read
+ * from `lines` (its file's text) the way a call through it resolves one:
+ * key → the identifier a shorthand or `key: ident` member names, or null for
+ * any other value; the last of a key wins. Null when the holder isn't such a
+ * literal, or a spread or computed key leaves its members unknowable.
+ */
+export function objectLiteralMembers(holder: Node, lines: string[]): Map<string, string | null> | null {
+  const read = holderExtentOf(holder, lines);
+  if (!read) return null;
+  const spans = objectLiteralMemberSpans(read.code);
+  if (!spans) return null;
+  const members = new Map<string, string | null>();
+  for (const part of spans) {
+    const text = read.extent.slice(part.start, part.end).trim();
+    if (text === '') continue;
+    if (/^(?:\.\.\.|\[)/.test(text)) return null;
+    const member = objectLiteralMemberOf(text);
+    if (member) members.set(member.key, member.binding);
   }
-  if (!selected) return null;
-  const offset = (node: Node): number => {
-    let result = node.startColumn - container.startColumn;
-    for (let line = container.startLine; line < node.startLine; line++) result += lines[line - 1]!.length + 1;
-    return result;
+  return members;
+}
+
+/**
+ * A holder's text as the object-literal lookups read it (holderExtentOf),
+ * read once for all the references through it. A bundle's holder is an
+ * object of megabytes with tens of thousands of calls through it, and its
+ * text was sliced, joined and stripped again for each of them: a compiled
+ * Flutter web build of 2.7 MB took a minute and a half.
+ */
+interface HolderRead {
+  /** The file's lines the extent was cut from: the array getFileLines handed out, or readFile's text split. */
+  lines: string[];
+  /** readFile's text, when the lines are its split (a context with no getFileLines); else null. */
+  source: string | null;
+  extent: string;
+  code: string;
+  /** The literal's own members (objectLiteralMemberSpans), undefined when the holder is no `name = { … }`. */
+  spans: Array<{ start: number; end: number }> | undefined;
+  /** Built on first use: for each key, the member a lookup of it selects (see holderMembers). */
+  members?: Map<string, { start: number; end: number; binding: string | null }>;
+  /** Built as far as asked: where each of the holder's lines starts in the extent, from its first. */
+  lineStarts?: number[];
+}
+
+/** Per context: the holders read, most recent last, by file and extent (holderReadKey), and the length of the text they hold together. */
+const HOLDER_READS = new WeakMap<ResolutionContext, { reads: Map<string, HolderRead>; chars: number }>();
+
+/**
+ * How much is kept. A file's references arrive together, and a bundle calls
+ * through its holders in any order (`A.f()`, then `K.g()`, then `C.h()`), so
+ * every holder of the file being resolved must stay, however many it has:
+ * a count of holders is the wrong bound (with eight kept, sixteen holders
+ * called in turn were each read again for nearly every call). The bound is
+ * the text held: the holders of one file are no longer together than the
+ * file, and twice the largest file the engine indexes leaves room for a
+ * holder written inside another. A file of thousands of small holders is
+ * bounded by their count. The holder just read always stays.
+ */
+const HOLDER_READS_KEEP_CHARS = 2 * MAX_SOURCE_FILE_SIZE_BYTES;
+const HOLDER_READS_KEEP_COUNT = 4096;
+
+/** What holderExtentOf reads of a holder: its file, and the four ends of its range, each as it is (undefined included). */
+function holderReadKey(container: Node): string {
+  return `${container.filePath}\u0000${container.startLine}:${container.startColumn}:${container.endLine}:${container.endColumn}`;
+}
+
+/**
+ * holderExtent of `container`, with its members' spans, read once while its
+ * file's text stays the text it was read from: a kept read is used only when
+ * the context hands out the very lines array it was cut from (getFileLines),
+ * or, with no getFileLines, the same text (readFile). Anything else reads it
+ * again, as every reference did before, so an answer is what reading it again
+ * would give. A holder that can't be read (no text, no extent) is not kept.
+ */
+function holderRead(container: Node, context: ResolutionContext): HolderRead | null {
+  // What holderExtent reads: the lines getFileLines hands out, else readFile's text split.
+  const given = context.getFileLines?.(container.filePath);
+  const handed = given !== null && given !== undefined;
+  const text = handed ? null : context.readFile(container.filePath);
+  let held = HOLDER_READS.get(context);
+  if (!held) HOLDER_READS.set(context, (held = { reads: new Map(), chars: 0 }));
+  const { reads } = held;
+  const key = holderReadKey(container);
+  const kept = reads.get(key);
+  if (kept && (handed ? kept.lines === given : typeof text === 'string' && kept.source === text)) {
+    reads.delete(key);
+    reads.set(key, kept);
+    return kept;
+  }
+  const lines = given ?? text?.split('\n');
+  if (!lines) return null;
+  const extent = holderExtentOf(container, lines);
+  if (!extent) return null;
+  const read: HolderRead = {
+    lines,
+    source: handed ? null : text!,
+    extent: extent.extent,
+    code: extent.code,
+    spans: objectLiteralMemberSpans(extent.code),
   };
-  const property = selected;
-  return { binding: property.binding, contains: (node) => offset(node) >= property.start && offset(node) < property.end };
+  if (kept) {
+    reads.delete(key);
+    held.chars -= kept.extent.length;
+  }
+  reads.set(key, read);
+  held.chars += read.extent.length;
+  // The oldest go while too much is held; the one just read stays.
+  while (reads.size > 1 && (held.chars > HOLDER_READS_KEEP_CHARS || reads.size > HOLDER_READS_KEEP_COUNT)) {
+    const oldest = reads.keys().next().value!;
+    held.chars -= reads.get(oldest)!.extent.length;
+    reads.delete(oldest);
+  }
+  return read;
+}
+
+/**
+ * For each key of a holder's literal, the member a lookup of it selects:
+ * the last own member of that key, unless a spread or a computed key comes
+ * after it, which throws away what came before (its members are unknowable).
+ */
+function holderMembers(read: HolderRead): Map<string, { start: number; end: number; binding: string | null }> {
+  if (read.members) return read.members;
+  const members = new Map<string, { start: number; end: number; binding: string | null }>();
+  for (const part of read.spans ?? []) {
+    const text = read.extent.slice(part.start, part.end).trim();
+    if (/^(?:\.\.\.|\[)/.test(text)) { members.clear(); continue; }
+    const found = objectLiteralMemberOf(text);
+    if (found) members.set(found.key, { start: part.start, end: part.end, binding: found.binding });
+  }
+  return (read.members = members);
+}
+
+/**
+ * Where `node` starts in a holder's extent: its column less the holder's,
+ * plus the length of each of the holder's lines before the node's, each with
+ * its line break. The sums are kept per line of the holder, built as far as
+ * asked. A range that is no whole line of the lines read (a line before the
+ * first, past the last, a fraction) is added up line by line as it always
+ * was, and fails as it always did.
+ */
+function holderOffset(read: HolderRead, container: Node, node: Node): number {
+  const result = node.startColumn - container.startColumn;
+  const first = container.startLine;
+  const before = node.startLine - first;
+  if (!(before > 0)) return result;
+  const { lines } = read;
+  if (!Number.isInteger(first) || !Number.isInteger(node.startLine) || first < 1 || node.startLine - 1 > lines.length ||
+      !Number.isInteger(node.startColumn) || !Number.isInteger(container.startColumn)) {
+    let sum = result;
+    for (let line = first; line < node.startLine; line++) sum += lines[line - 1]!.length + 1;
+    return sum;
+  }
+  const starts = (read.lineStarts ??= [0]);
+  for (let i = starts.length - 1; i < before; i++) starts.push(starts[i]! + lines[first - 1 + i]!.length + 1);
+  return result + starts[before]!;
+}
+
+/** The last own property wins; an unknown spread/computed key invalidates earlier evidence. */
+function objectLiteralProperty(
+  container: Node,
+  member: string,
+  context: ResolutionContext,
+): { binding: string | null; contains: (node: Node) => boolean } | null | undefined {
+  const read = holderRead(container, context);
+  if (!read?.spans) return undefined;
+  const property = holderMembers(read).get(member);
+  if (!property) return null;
+  return {
+    binding: property.binding,
+    contains: (node) => {
+      const at = holderOffset(read, container, node);
+      return at >= property.start && at < property.end;
+    },
+  };
+}
+
+/**
+ * A file's braces, read once: where each `{` or `}` of its code stands
+ * (comments and strings blanked), which `{` is the innermost one open after
+ * it, and for each `{` the one open around it. What says, for any place in
+ * the file, which blocks are open there.
+ */
+interface JsFileBraces {
+  /** Where each line starts in the code. */
+  offsets: number[];
+  length: number;
+  /** Each `{` and `}` in order: where it is, and the innermost `{` open after it, as an index into `opens` (-1 for none). */
+  at: number[];
+  top: number[];
+  /** Each `{`: where it is, and the index of the one open around it (-1 for none). */
+  opens: number[];
+  parents: number[];
+}
+
+/** Per context: the braces of the last few files resolveObjectLiteralBinding read, most recent last. */
+const JS_FILE_BRACES = new WeakMap<ResolutionContext, Map<string, JsFileBraces | null>>();
+
+/**
+ * The braces of `filePath` (see JsFileBraces), or null for a file that can't
+ * be read. Kept while the file is the one being resolved: read again for
+ * each call through an object literal's alias, with the whole file stripped
+ * and its braces counted from the top each time, a bundle of 3.8 MB took
+ * forty-five seconds.
+ */
+function jsFileBraces(filePath: string, context: ResolutionContext): JsFileBraces | null {
+  let files = JS_FILE_BRACES.get(context);
+  if (!files) JS_FILE_BRACES.set(context, (files = new Map()));
+  let braces = files.get(filePath);
+  if (braces !== undefined) {
+    files.delete(filePath);
+    files.set(filePath, braces);
+    return braces;
+  }
+  const lines = context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split('\n');
+  if (!lines) {
+    braces = null;
+  } else {
+    const code = blankStringContents(stripCommentsForRegex(lines.join('\n'), 'typescript'));
+    braces = { offsets: [0], length: code.length, at: [], top: [], opens: [], parents: [] };
+    let open = -1;
+    for (let i = 0; i < code.length; i++) {
+      const c = code.charCodeAt(i);
+      if (c === 10) {
+        braces.offsets.push(i + 1);
+      } else if (c === 123) {
+        braces.opens.push(i);
+        braces.parents.push(open);
+        open = braces.opens.length - 1;
+        braces.at.push(i);
+        braces.top.push(open);
+      } else if (c === 125) {
+        // A `}` with nothing open closes nothing.
+        if (open >= 0) open = braces.parents[open]!;
+        braces.at.push(i);
+        braces.top.push(open);
+      }
+    }
+  }
+  if (files.size >= JS_FILE_BRACES_KEEP) files.delete(files.keys().next().value!);
+  files.set(filePath, braces);
+  return braces;
+}
+
+/** How many files' braces are kept: the one being resolved, and one it reads through. */
+const JS_FILE_BRACES_KEEP = 2;
+
+/** Where each `{` still open where `node` starts is, outermost first. */
+function jsBracesOpenAt(braces: JsFileBraces, node: Node): number[] {
+  const end = (braces.offsets[node.startLine - 1] ?? braces.length) + node.startColumn;
+  // The last brace before the node, and what it left open.
+  let low = 0;
+  let high = braces.at.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (braces.at[mid]! < end) low = mid + 1;
+    else high = mid;
+  }
+  const scope: number[] = [];
+  for (let open = low > 0 ? braces.top[low - 1]! : -1; open >= 0; open = braces.parents[open]!) scope.push(braces.opens[open]!);
+  return scope.reverse();
 }
 
 /**
@@ -15419,25 +18598,17 @@ export function resolveObjectLiteralBinding(
   if (!binding) return null;
   const at: UnresolvedRef = { ...ref, filePath: container.filePath, language: container.language,
     fromNodeId: container.id, line: container.startLine, column: container.startColumn };
-  const inFile = context.getNodesInFile(container.filePath);
-  if (inFile.some((n) => (n.kind === 'function' || n.kind === 'method') &&
+  // A function around the literal holds its first line. On a line of many
+  // nodes (a script minified to one line) the file's callables are asked by range.
+  const around = nodesAroundLine(context, container.filePath, container.startLine);
+  const holding = around.length > FEW_AROUND ? callablesHolding(context.getNodesInFile(container.filePath), container) : undefined;
+  if ((holding ?? around).some((n) => (n.kind === 'function' || n.kind === 'method') &&
       rangeWithin(container, n) && n.signature &&
       hasParameterBinding(`${n.signature} {`, binding.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))) return null;
 
-  const lines = context.getFileLines?.(container.filePath) ?? context.readFile(container.filePath)?.split('\n');
-  if (!lines) return null;
-  const code = blankStringContents(stripCommentsForRegex(lines.join('\n'), 'typescript'));
-  const offsets = [0];
-  for (let i = 0; i < code.length; i++) if (code[i] === '\n') offsets.push(i + 1);
-  const scopeAt = (node: Node): number[] => {
-    const end = (offsets[node.startLine - 1] ?? code.length) + node.startColumn;
-    const scope: number[] = [];
-    for (let i = 0; i < end; i++) {
-      if (code[i] === '{') scope.push(i);
-      else if (code[i] === '}') scope.pop();
-    }
-    return scope;
-  };
+  const braces = jsFileBraces(container.filePath, context);
+  if (!braces) return null;
+  const scopeAt = (node: Node): number[] => jsBracesOpenAt(braces, node);
   const scope = scopeAt(container);
 
   const callable = (n: Node) => n.kind === 'function' || n.kind === 'method' || n.kind === 'class';
@@ -15446,8 +18617,9 @@ export function resolveObjectLiteralBinding(
       ? callable
       : (n: Node) => callable(n) || n.kind === 'constant' || n.kind === 'variable' || n.kind === 'component';
 
-  const locals = inFile
-    .filter((n) => n.name === binding && n.id !== container.id &&
+  const locals = (context.getNodesInFileNamed?.(container.filePath, binding) ??
+      nodesNamed(context, container.filePath, binding).filter((n) => n.name === binding))
+    .filter((n) => n.id !== container.id &&
       ['function', 'class', 'constant', 'variable', 'component'].includes(n.kind))
     .map((node) => ({ node, scope: scopeAt(node) }))
     .filter((entry) => entry.scope.every((position, i) => scope[i] === position))
@@ -17378,7 +20550,7 @@ const CPP_CALLERS_MEMBERS = new WeakMap<ResolutionContext, Map<string, CppWritte
  * `TEST_F(Fixture, Name)` or `TEST_P` body is a method of a class derived
  * from `Fixture`. Null when none of them declares it.
  */
-function cppCallersMember(name: string, caller: Node, ref: UnresolvedRef, context: ResolutionContext): CppWrittenType | null {
+export function cppCallersMember(name: string, caller: Node, ref: UnresolvedRef, context: ResolutionContext): CppWrittenType | null {
   let memo = CPP_CALLERS_MEMBERS.get(context);
   if (!memo) CPP_CALLERS_MEMBERS.set(context, (memo = new Map()));
   const key = `${caller.id}\u0000${name}`;
@@ -18512,7 +21684,7 @@ function cppBasesKnown(cls: Node, context: ResolutionContext, depth = 0, seen = 
  * `inner(…).name(…)` keeps the first: the arguments at its position are the
  * inner call's.)
  */
-function cppMethodOf(cls: Node, name: string, ref: UnresolvedRef, context: ResolutionContext, depth = 0, seen = new Set<string>()): Node | null {
+export function cppMethodOf(cls: Node, name: string, ref: UnresolvedRef, context: ResolutionContext, depth = 0, seen = new Set<string>()): Node | null {
   const want = `${cls.qualifiedName}::${name}`;
   const named = context.getMethodMatches?.(cls.name, name, ref.language) ??
     context.getNodesByName(name).filter((n) => n.kind === 'method' && sameLanguageFamily(n.language, ref.language));
@@ -19003,7 +22175,7 @@ function cppOverloadFor(candidates: Node[], name: string, ref: UnresolvedRef, co
   const args = cppCallArguments(ref, name, context);
   if (!args) return overloads[0]!;
   const fits = overloads.map((n) => cppOverloadFit(n, name, args, context));
-  const top = Math.max(...fits);
+  const top = maxOf(fits);
   return cppArgumentTypeChoice(overloads.filter((_, i) => fits[i] === top), name, args, ref, context);
 }
 
@@ -19033,7 +22205,7 @@ function cppArgumentTypeChoice(tied: Node[], name: string, args: string[], ref: 
   }
   if (types.every((t) => t === null)) return tied[0]!;
   const fits = tied.map((n) => cppArgumentTypeFit(n, name, types, context));
-  const top = Math.max(...fits);
+  const top = maxOf(fits);
   const best = tied[fits.indexOf(top)]!;
   return cppConstTwinChoice(best, tied.filter((n, i) => fits[i] === top && n !== best), name, types, context);
 }
@@ -19260,7 +22432,7 @@ export function cppSpecializationArguments(n: Node, context: ResolutionContext):
  * calls — `unsigned short` for fmt's `num_bits<unsigned short>()` — or null
  * when it writes none, leaving them to be deduced.
  */
-function cppCallTemplateArguments(ref: UnresolvedRef, context: ResolutionContext): string[] | null {
+export function cppCallTemplateArguments(ref: UnresolvedRef, context: ResolutionContext): string[] | null {
   const lines = context.getFileLines?.(ref.filePath) ?? context.readFile(ref.filePath)?.split(/\r?\n/) ?? [];
   const text = lines.slice(ref.line - 1, ref.line + 3).join('\n');
   return cppTemplateArgumentsAfter(text, ref.referenceName.split(/::|\.|->/).pop()!, Math.max(0, ref.column));
@@ -19336,7 +22508,7 @@ type CppArgumentType =
  * `TryLock(column_family[i], keys[i], …)` on a `std::vector<Slice>`. Null
  * otherwise. (String literals are cppOverloadFit's.)
  */
-function cppArgumentType(arg: string, ref: UnresolvedRef, context: ResolutionContext): CppArgumentType | null {
+export function cppArgumentType(arg: string, ref: UnresolvedRef, context: ResolutionContext): CppArgumentType | null {
   const text = arg.trim();
   if (/^(?:u8|u|U|L)?'(?:[^'\\]|\\.)+'$/.test(text)) return { kind: 'char' };
   if (text === 'true' || text === 'false') return { kind: 'bool' };
@@ -19653,7 +22825,7 @@ function isCppDependentBase(decl: Node, base: Node, context: ResolutionContext):
  * declaration in an earlier block the call is outside of counts too: the
  * name strategies decide, as before.
  */
-function isCppLocalName(name: string, caller: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
+export function isCppLocalName(name: string, caller: Node, ref: UnresolvedRef, context: ResolutionContext): boolean {
   if (caller.filePath !== ref.filePath || CPP_CLASS_KINDS.has(caller.kind)) return false;
   const lines = context.getFileLines?.(ref.filePath) ?? context.readFile(ref.filePath)?.split(/\r?\n/);
   if (!lines) return false;
@@ -20834,6 +24006,9 @@ export function matchDottedCallChain(
       const bareMatch = matchByExactName(bareRef, context) ?? matchFuzzy(bareRef, context);
       return bareMatch ? { ...bareMatch, original: ref } : null;
     }
+    // C#: a bare call — `GetMailer().Send()` — is to a method of the types
+    // around it; the receiver is what that method returns (#2906).
+    if (ref.language === 'csharp') return matchCsharpCallResultCall(inner, method, ref, context);
     // Constructor receiver `Foo(args).method()` (encoded `Foo().method`): a bare,
     // capitalized inner is a class construction, so the receiver's type is the
     // class itself — resolve the method on it. Only in languages where an
@@ -20843,6 +24018,11 @@ export function matchDottedCallChain(
     // whose type we can't recover — bail.
     if (!CONSTRUCTS_VIA_BARE_CALL.has(ref.language) || !/^[A-Z]/.test(inner)) return null;
     return resolveMethodOnType(inner, method, ref, context, 0.85, 'instance-method', importedFqnOf(inner, ref, context));
+  }
+
+  // C#: `this.GetMailer().Send()` / `base.GetMailer().Send()` likewise.
+  if (ref.language === 'csharp' && /^(?:this|base)\s*\.\s*[A-Za-z_]\w*(?:<[\s\S]*>)?$/.test(inner)) {
+    return matchCsharpCallResultCall(inner, method, ref, context);
   }
 
   // Factory/fluent receiver `Receiver.factory(args).method()`: the receiver's
@@ -20909,7 +24089,13 @@ function importedFqnOf(
   context: ResolutionContext,
 ): string | undefined {
   const imports = context.getImportMappings(ref.filePath, ref.language);
-  return imports.find((i) => i.localName === typeName)?.source;
+  const imported = imports.find((i) => i.localName === typeName)?.source;
+  if (imported !== undefined || ref.language !== 'java' || !/^[A-Z][\w$]*$/.test(typeName)) return imported;
+  // A Java class the file names without importing it by name: its own
+  // package's, or the one its on-demand imports supply (#3291), which the
+  // import mappings don't list.
+  const scoped = javaClassInScope(typeName, ref.filePath, context);
+  return scoped ? javaTypeFqn(scoped) : undefined;
 }
 
 /** How many lines past its first a Kotlin call is read for its arguments. */
@@ -21173,11 +24359,16 @@ export function tsImportedTypeFile(written: string, ref: UnresolvedRef, context:
  *
  * Returns the bare type name (generics stripped, dotted package stripped) or
  * null when no matching field is in the enclosing class.
+ *
+ * `depth` is how many Kotlin aliases (`val a = b`) were followed to get here
+ * (kotlinDeclaredTypeIn), handed on so a property's initializer goes on
+ * counting where the caller stopped.
  */
 function inferJavaFieldReceiverType(
   receiverName: string,
   ref: UnresolvedRef,
   context: ResolutionContext,
+  depth = 0,
 ): string | null {
   const inFile = context.getNodesInFile(ref.filePath);
   if (inFile.length === 0) return null;
@@ -21203,7 +24394,7 @@ function inferJavaFieldReceiverType(
     const anon: Node = enclosing;
     const own = inFile.find((n) => (n.kind === 'field' || n.kind === 'constant' || n.kind === 'variable') &&
       n.qualifiedName === `${anon.qualifiedName}::${receiverName}`);
-    if (own) return inferKotlinPropertyType(receiverName, own, anon, inFile, ref, context);
+    if (own) return inferKotlinPropertyType(receiverName, own, anon, inFile, ref, context, depth);
     let outer: Node | null = null;
     for (const n of inFile) {
       if ((n.kind !== 'class' && n.kind !== 'interface') || n.language !== ref.language) continue;
@@ -21232,7 +24423,7 @@ function inferJavaFieldReceiverType(
   // property (`class A(private val repo: Repo)`) is no node at all, so the
   // declared type has to be read from the declaration itself.
   if (ref.language === 'kotlin') {
-    return inferKotlinPropertyType(receiverName, field ?? null, enclosing, inFile, ref, context);
+    return inferKotlinPropertyType(receiverName, field ?? null, enclosing, inFile, ref, context, depth);
   }
   return field ? fieldSignatureType(field) : null;
 }
@@ -21295,7 +24486,7 @@ function javaEnclosingFieldType(receiverName: string, ref: UnresolvedRef, inFile
   const m = receiverName.match(/^(?:(?:(\w+)\.)?this\.)?(\w+)$/);
   if (!m) return null;
   const [, outer, fieldName] = m;
-  const enclosing = inFile
+  const enclosing = nodesAroundLineIn(inFile, ref.line)
     .filter(
       (n) =>
         (n.kind === 'class' || n.kind === 'interface' || n.kind === 'enum') &&
@@ -21446,6 +24637,12 @@ function javaTypeRef(written: string, filePath: string, context: ResolutionConte
   const pins = pkg
     ? [`${pkg}.${outer}`]
     : context.getImportMappings(filePath, 'java').filter((i) => i.localName === outer).map((i) => i.source);
+  // A class the file's own package or an on-demand import supplies, which the
+  // import mappings don't list (#3291).
+  if (pins.length === 0 && /^[A-Z][\w$]*$/.test(outer)) {
+    const scoped = javaClassInScope(outer, filePath, context);
+    if (scoped) pins.push(javaTypeFqn(scoped));
+  }
   if (pins.length === 0) {
     if (!decls.some((d) => isJavaTypeNameable(d, filePath, context))) return null;
     if (chain.length === 1) return { name: outer };
@@ -21679,6 +24876,13 @@ function javaReceiverDeclaredType(
  * header is the class's lines before its first member, so a same-named local
  * inside a method body is never read as the property. Returns null when no
  * declaration names a type; resolveMethodOnType still validates the method.
+ *
+ * The declaration is read where it is written, not where the call is: what
+ * `private val _prefs = prefs` names is the class's `prefs` (a constructor
+ * parameter), whatever local a method calling through `_prefs` has under
+ * that name. Read from the call, a local `val prefs = _prefs` there and the
+ * property named each other without end (#3527). `depth` is the count of
+ * aliases followed so far, which the initializer goes on from.
  */
 function inferKotlinPropertyType(
   name: string,
@@ -21687,15 +24891,17 @@ function inferKotlinPropertyType(
   inFile: Node[],
   ref: UnresolvedRef,
   context: ResolutionContext,
+  depth = 0,
 ): string | null {
   const lines = kotlinFileLines(ref.filePath, context);
   if (!lines) return null;
 
   if (property) {
     const text = lines.slice(Math.max(0, property.startLine - 1), Math.min(lines.length, property.endLine ?? property.startLine));
-    return kotlinDeclaredTypeIn(text.join('\n'), name, ref, context);
+    const at: UnresolvedRef = property.startLine === ref.line ? ref : { ...ref, line: property.startLine };
+    return kotlinDeclaredTypeIn(text.join('\n'), name, at, context, depth);
   }
-  return kotlinDeclaredTypeIn(kotlinClassHeader(owner, inFile, lines), name, ref, context);
+  return kotlinDeclaredTypeIn(kotlinClassHeader(owner, inFile, lines), name, ref, context, depth);
 }
 
 /** A file's lines through the context's per-file cache; null when unreadable. */
@@ -21774,6 +24980,7 @@ function kotlinOwnPropertyType(
   owner: Node,
   ref: UnresolvedRef,
   context: ResolutionContext,
+  depth = 0,
 ): string | null | undefined {
   const inFile = context.getNodesInFile(owner.filePath);
   const qualified = `${owner.qualifiedName}::${name}`;
@@ -21789,7 +24996,7 @@ function kotlinOwnPropertyType(
   }
   // Read the declaration in the owner's file, as if the ref sat there.
   const at: UnresolvedRef = { ...ref, filePath: owner.filePath, line: property?.startLine ?? owner.startLine };
-  return inferKotlinPropertyType(name, property, owner, inFile, at, context);
+  return inferKotlinPropertyType(name, property, owner, inFile, at, context, depth);
 }
 
 /**
@@ -21804,10 +25011,11 @@ function kotlinInheritedPropertyType(
   owner: Node,
   ref: UnresolvedRef,
   context: ResolutionContext,
+  depth = 0,
 ): string | null {
   const seen = new Set<string>([owner.id]);
   let level: Node[] = [owner];
-  for (let depth = 0; depth < 4 && level.length > 0; depth++) {
+  for (let up = 0; up < 4 && level.length > 0; up++) {
     const next: Node[] = [];
     for (const cls of level) {
       const lines = kotlinFileLines(cls.filePath, context);
@@ -21822,7 +25030,7 @@ function kotlinInheritedPropertyType(
         if (supers.length !== 1 || seen.has(supers[0]!.id)) continue;
         const sup = supers[0]!;
         seen.add(sup.id);
-        const type = kotlinOwnPropertyType(name, sup, ref, context);
+        const type = kotlinOwnPropertyType(name, sup, ref, context, depth);
         if (type !== undefined) return type;
         next.push(sup);
       }
@@ -21878,6 +25086,12 @@ export const KOTLIN_EXTERNAL_TYPE = '\u0000external';
  * constructor call `name = Type(…)`, or a call `name = Owner.fn(…)` /
  * `name = fn(…)`, typed by `fn`'s declared return type. KOTLIN_EXTERNAL_TYPE
  * when the owner is not a project type; null when nothing names a type.
+ *
+ * `ref` sits on the declaration's line: an alias (`val old = ws`) is read
+ * from there, as the value in scope where it is written. `depth` counts the
+ * aliases followed to reach this declaration, and at most three are, on
+ * every path: each one that goes through a property or a superclass (#3527)
+ * counts with those that go through a local.
  */
 function kotlinDeclaredTypeIn(
   text: string,
@@ -21959,7 +25173,7 @@ function kotlinQualifiedCallResultType(
   if (owner) {
     candidates = candidates.filter((n) => n.qualifiedName.endsWith(`${owner}::${fn}`));
   } else {
-    const ownClass = context.getNodesInFile(ref.filePath)
+    const ownClass = nodesAroundLine(context, ref.filePath, ref.line)
       .filter((n) => (n.kind === 'class' || n.kind === 'interface') && n.startLine <= ref.line && (n.endLine ?? n.startLine) >= ref.line)
       .sort((a, b) => b.startLine - a.startLine)[0];
     const inOwnClass = ownClass
@@ -22013,13 +25227,15 @@ function kotlinReceiverDeclaredType(
     for (const i of kotlinLocalScanLines(ref, context, lines.length)) {
       const line = lines[i];
       if (!line || line.length > 10_000 || !declares.test(line)) continue;
-      const local = kotlinDeclaredTypeIn(line, name, ref, context, depth);
+      // Read where it is written: what `val a = b` names is the `b` in scope
+      // on that line, not a local `b` declared between it and the call.
+      const local = kotlinDeclaredTypeIn(line, name, i + 1 === ref.line ? ref : { ...ref, line: i + 1 }, context, depth);
       if (local) return local;
       localDeclared = true;
       break;
     }
   }
-  const property = inferJavaFieldReceiverType(name, ref, context);
+  const property = inferJavaFieldReceiverType(name, ref, context, depth);
   if (property) return property;
   // A typed parameter of the enclosing function or lambda (`webSocket:
   // WebSocket` in an overridden callback).
@@ -22031,13 +25247,13 @@ function kotlinReceiverDeclaredType(
   // declares the name itself.
   const around = kotlinEnclosingClasses(ref, context);
   const owner = around[around.length - 1];
-  if (!owner || around.some((c) => kotlinOwnPropertyType(name, c, ref, context) !== undefined)) return null;
-  return kotlinInheritedPropertyType(name, owner, ref, context);
+  if (!owner || around.some((c) => kotlinOwnPropertyType(name, c, ref, context, depth) !== undefined)) return null;
+  return kotlinInheritedPropertyType(name, owner, ref, context, depth);
 }
 
 /** The tightest Kotlin class or interface enclosing `ref`'s line. */
 function kotlinEnclosingClass(ref: UnresolvedRef, context: ResolutionContext): Node | undefined {
-  return context.getNodesInFile(ref.filePath)
+  return nodesAroundLine(context, ref.filePath, ref.line)
     .filter((n) => (n.kind === 'class' || n.kind === 'interface') && n.language === 'kotlin' &&
       n.startLine <= ref.line && (n.endLine ?? n.startLine) >= ref.line)
     .sort((a, b) => b.startLine - a.startLine)[0];
@@ -22049,7 +25265,7 @@ function kotlinEnclosingClass(ref: UnresolvedRef, context: ResolutionContext): N
  * scope it is written in, through the first named class.
  */
 function kotlinEnclosingClasses(ref: UnresolvedRef, context: ResolutionContext): Node[] {
-  const around = context.getNodesInFile(ref.filePath)
+  const around = nodesAroundLine(context, ref.filePath, ref.line)
     .filter((n) => (n.kind === 'class' || n.kind === 'interface') && n.language === 'kotlin' &&
       n.startLine <= ref.line && (n.endLine ?? n.startLine) >= ref.line)
     .sort((a, b) => b.startLine - a.startLine);
@@ -22061,6 +25277,48 @@ function kotlinEnclosingClasses(ref: UnresolvedRef, context: ResolutionContext):
   return out;
 }
 
+/** Node kinds whose lines are a Kotlin class's own. */
+const KOTLIN_CLASS_KINDS = new Set<Node['kind']>(['class', 'interface', 'enum']);
+
+/**
+ * A Kotlin file's lines by scope: whether each (0-based) is inside a
+ * function, and the innermost class around each (1-based, as latestAround
+ * gives them). Read once per file.
+ */
+function kotlinLineScopes(filePath: string, context: ResolutionContext): { inFunction: Uint8Array; classAt: Array<Node | undefined> } {
+  return fileScan(context, `kotlin-line-scopes\0${filePath}`, () => {
+    const nodes = context.getNodesInFile(filePath).filter((n) => n.language === 'kotlin');
+    const fns = nodes.filter((n) => n.kind === 'function' || n.kind === 'method');
+    const inFunction = new Uint8Array(fns.reduce((most, n) => Math.max(most, n.endLine ?? n.startLine), 0) + 1);
+    for (const n of fns) inFunction.fill(1, Math.max(0, n.startLine - 1), n.endLine ?? n.startLine);
+    return { inFunction, classAt: latestAround(nodes.filter((n) => KOTLIN_CLASS_KINDS.has(n.kind))) };
+  });
+}
+
+/**
+ * For Kotlin code on `ref`'s line that is in no function — a property's
+ * initializer, a class header, top-level code — whether a (0-based) line
+ * above it declares nothing such code can name: a line inside a function
+ * (its parameters and locals are its own) or inside a class that isn't one
+ * around the code (its constructor parameters and properties are that
+ * class's). Null when `ref` is inside a function, whose scans are bounded by
+ * the function.
+ *
+ * A property's initializer is read on the property's line (#3527), so these
+ * are the lines `private val held = item` can take `item` from: the class's
+ * header and the properties above, not `fun first(item: Other)` written
+ * above the property, nor `class Before(val item: Other)` above the class.
+ */
+function kotlinHiddenOutsideFunctions(ref: UnresolvedRef, context: ResolutionContext): ((i: number) => boolean) | null {
+  const { inFunction, classAt } = kotlinLineScopes(ref.filePath, context);
+  if (ref.line < 1 || inFunction[ref.line - 1]) return null;
+  return (i: number): boolean => {
+    if (inFunction[i]) return true;
+    const cls = classAt[i + 1];
+    return cls !== undefined && !(cls.startLine <= ref.line && (cls.endLine ?? cls.startLine) >= ref.line);
+  };
+}
+
 /**
  * The 0-based lines a Kotlin local visible at `ref` may be declared on,
  * nearest first: the enclosing function above the call, then — when that
@@ -22068,7 +25326,9 @@ function kotlinEnclosingClasses(ref: UnresolvedRef, context: ResolutionContext):
  * function) — each outer function above the nested one, whose locals it
  * captures. Lines of a function nested in a scanned one that does not
  * enclose `ref` are skipped: its locals are not visible. Outside any
- * function, every line above the call.
+ * function (a property's initializer, top-level code), the lines above the
+ * call that such code sees (kotlinHiddenOutsideFunctions): a property of its
+ * class above it, never a local of a method written above it.
  */
 function kotlinLocalScanLines(ref: UnresolvedRef, context: ResolutionContext, lineCount: number): number[] {
   const callIdx = Math.max(0, Math.min(lineCount - 1, ref.line - 1));
@@ -22080,7 +25340,8 @@ function kotlinLocalScanLines(ref: UnresolvedRef, context: ResolutionContext, li
     .sort((a, b) => b.startLine - a.startLine);
   const out: number[] = [];
   if (enclosing.length === 0) {
-    for (let i = callIdx; i >= 0; i--) out.push(i);
+    const hidden = kotlinHiddenOutsideFunctions(ref, context);
+    for (let i = callIdx; i >= 0; i--) if (!hidden?.(i)) out.push(i);
     return out;
   }
   let hi = callIdx;
@@ -22390,6 +25651,8 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   RUST_GLOB_ITEMS.delete(context);
   RUST_CRATES.delete(context);
   RUST_DEPENDENCIES.delete(context);
+  RUST_PATH_DEPENDENCIES.delete(context);
+  RUST_DEPENDENCY_SOURCE.delete(context);
   RUST_CRATE_GRAPHS.delete(context);
   RUST_IMPL_HEADERS.delete(context);
   RUST_SCOPES.delete(context);
@@ -22449,6 +25712,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   JAVA_FILE_ANCESTORS.delete(context);
   INHERITED_METHODS.delete(context);
   FILE_METHODS.delete(context);
+  SUPERTYPE_WALKS.delete(context);
   MEMBER_SHADOWS.delete(context);
   MEMBER_WALKS.delete(context);
   MEMBER_LINES.delete(context);
@@ -22460,12 +25724,24 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   RUBY_ANCESTRY.delete(context);
   PHP_TYPE_METHODS.delete(context);
   PHP_ANCESTRIES.delete(context);
+  PHP_ANONYMOUS_CLASSES.delete(context);
+  PHP_CLASS_IMPORTS.delete(context);
+  PHP_IMPORTED_CLASSES.delete(context);
   RUBY_MIXINS.delete(context);
   RUBY_METHOD_OWNERS.delete(context);
   RUBY_FILE_SCOPES.delete(context);
+  RUBY_CONSTANT_NAMES.delete(context);
+  RUBY_CONSTANTS_ENDING.delete(context);
+  RUBY_CLASS_METHODS.delete(context);
+  RUBY_TEST_SUITES.clear();
   CSHARP_TYPE_ARITY.delete(context);
   CSHARP_EXTENSION_METHODS.delete(context);
+  CSHARP_PARAMETERS.delete(context);
+  CSHARP_EXTENSION_THIS.delete(context);
+  CSHARP_FILE_BASENAMES.delete(context);
   JS_ASSIGNED_MEMBERS.delete(context);
+  MODULE_DEFAULTS_STATED.delete(context);
+  JS_CONSTRUCTOR_METHODS.delete(context);
   CFML_CHAINS.delete(context);
   NO_RECEIVER_LINES.delete(context);
   OBJC_SUPERS.delete(context);
@@ -22509,6 +25785,7 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   PY_LOCAL_BINDS.delete(context);
   PY_LOCAL_FILE.delete(context);
   PY_LOCAL_LAST.delete(context);
+  PY_BOUND_AROUND_LAST.delete(context);
   OVERLOAD_SETS.delete(context);
   SWIFT_PARAMETERS.delete(context);
   PHP_FILE_SCOPES.delete(context);
@@ -22525,9 +25802,20 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   DESTRUCTURED_FILES.delete(context);
   JS_FN_LOCAL_MEMO.delete(context);
   JS_CODE_BINDS.delete(context);
+  JS_FILE_BRACES.delete(context);
+  HOLDER_READS.delete(context);
+  SCALA_SCOPE_CODE.delete(context);
+  JS_NAME_TO_PROPERTY.delete(context);
   JS_FN_CODE.delete(context);
   JS_SCOPE_FILES.delete(context);
   JS_MODULE_VALUES.delete(context);
+  JS_RECEIVER_CANDIDATES.delete(context);
+  JS_READER_TEXT.delete(context);
+  JS_FUNCTION_WRITTEN_TWICE.delete(context);
+  TS_RETURNED_TYPES.delete(context);
+  JS_FILE_NAMES_TYPE.delete(context);
+  JS_GUARDED_NAMES.delete(context);
+  TS_TYPE_GUARD_NAMES.delete(context);
   REACT_LIFECYCLE_MEMO.delete(context);
   TS_FIELD_DECL_MEMO.delete(context);
   TS_CLASS_LINES.delete(context);
@@ -22543,7 +25831,6 @@ export function clearNameMatcherMemos(context: ResolutionContext): void {
   PY_BASES_MEMO.delete(context);
   PY_FILE_CLASSES.delete(context);
   PY_ATTR_CALL_MEMO.delete(context);
-  PY_FILE_DEFS.delete(context);
   PY_SCOPE_BINDINGS.delete(context);
   PY_LOCAL_CLASS_MEMO.delete(context);
   SFC_SCRIPT_RANGES.delete(context);
@@ -22627,8 +25914,14 @@ function buildLocalReceiverTypePatterns(language: Language, r: string): RegExp[]
         // returns one instance of the model (not `filter`/`all`, a QuerySet).
         new RegExp(`(?:^|;)\\s*${r}\\s*=(?!=)\\s*([A-Z]\\w*)\\.objects\\.(?:create|get|first|last|latest|earliest|get_by_natural_key)\\s*\\(`),
         // lg = Logger(...) — a statement of its own: `prefix=IPNetwork(…),`
-        // inside a call's arguments is a keyword argument, not a binding.
-        new RegExp(`(?:^|;)\\s*${r}\\s*=(?!=)\\s*([A-Z][\\w.]*)\\s*\\((?![^\\n]*,\\s*$)`),
+        // inside a call's arguments is a keyword argument, not a binding. The
+        // class may be reached through its module (`lg = log.Logger(…)`), when
+        // that path names a project class (pythonPatternTypeHolds, #2957).
+        new RegExp(`(?:^|;)\\s*${r}\\s*=(?!=)\\s*((?:[a-z_]\\w*\\.)*[A-Z][\\w.]*)\\s*\\((?![^\\n]*,\\s*$)`),
+        // with Logger(…) as lg: / async with log.Logger(…) as lg: — one item of
+        // several too. The local holds what `__enter__` / `__aenter__` returns,
+        // the instance unless the project's own says otherwise (#2957).
+        new RegExp(`(?:^|;)\\s*(?:async\\s+)?with\\s+(?:[^#]*?,\\s*)?((?:[a-z_]\\w*\\.)*[A-Z]\\w*)\\s*\\((?:[^()]|\\([^()]*\\))*\\)\\s+as\\s+${r}\\b`),
         // A quoted forward reference (`lg: "Logger"`, `lg: 'pkg.Logger'`) is the
         // same annotation — and what every file under `from __future__ import
         // annotations` or with a not-yet-defined class writes. The unquoted
@@ -22818,14 +26111,17 @@ const MEMBER_TYPE_NON_TYPES: ReadonlySet<string> = new Set([
 function inferMemberReceiverType(receiver: string, ref: UnresolvedRef, context: ResolutionContext): string | null {
   const name = receiver.replace(/^(?:this|self)\./, '');
   if (!/^[A-Za-z_]\w*$/.test(name)) return null;
-  const inFile = context.getNodesInFile(ref.filePath).filter((n) => n.language === ref.language);
-  let cls: Node | undefined;
-  let fn: Node | undefined;
-  for (const n of inFile) {
-    if (n.startLine > ref.line || n.endLine < ref.line) continue;
-    if (MEMBER_CLASS_KINDS.has(n.kind) && (!cls || n.startLine >= cls.startLine)) cls = n;
-    else if ((n.kind === 'method' || n.kind === 'function') && (!fn || n.startLine >= fn.startLine)) fn = n;
-  }
+  // The class and the function around each line, read once for the file.
+  const { inFile, classes, functions } = fileScan(context, `member-scopes\0${ref.filePath}\0${ref.language}`, () => {
+    const inFile = context.getNodesInFile(ref.filePath).filter((n) => n.language === ref.language);
+    return {
+      inFile,
+      classes: latestAround(inFile.filter((n) => MEMBER_CLASS_KINDS.has(n.kind))),
+      functions: latestAround(inFile.filter((n) => !MEMBER_CLASS_KINDS.has(n.kind) && (n.kind === 'method' || n.kind === 'function'))),
+    };
+  });
+  const cls = ref.line >= 0 ? classes[ref.line] : undefined;
+  const fn = ref.line >= 0 ? functions[ref.line] : undefined;
   if (!cls) return null;
   let found = memberTypeThroughHierarchy(cls, name, context);
   // A Kotlin object expression's code sees the class it is written in, as
@@ -22878,12 +26174,24 @@ function memberTypeThroughHierarchy(cls: Node, name: string, context: Resolution
   const key = `${cls.id}|${name}`;
   if (memo.has(key)) return memo.get(key)!;
   let result: string | null = null;
+  // At most eight classes are visited, each the first time it is reached.
+  // So a class already queued or visited is not queued again (its first
+  // entry is the one visited), nothing is queued once the classes waiting
+  // are enough to reach eight (none queued after them is ever visited), and
+  // what a class's type parameters stand for is read when it is visited: a
+  // supertype name that every file of a project declares queued them all,
+  // reading the head of each.
   const seen = new Set<string>();
-  const queue: Array<{ type: Node; args: Map<string, string> }> = [{ type: cls, args: new Map() }];
+  const queued = new Set<string>([cls.id]);
+  const queue: Array<{ type: Node; given: string[] | null }> = [{ type: cls, given: null }];
   while (queue.length > 0 && seen.size < 8) {
-    const { type, args } = queue.shift()!;
+    const { type, given: passed } = queue.shift()!;
     if (seen.has(type.id)) continue;
     seen.add(type.id);
+    queued.delete(type.id);
+    const args = new Map<string, string>(passed
+      ? declaredTypeParameters(type, context).map((p, i) => [p, passed[i] ?? ''] as [string, string]).filter(([, a]) => a !== '')
+      : []);
     const found = classMemberType(type, name, context);
     if (found) {
       if (type === cls) {
@@ -22903,11 +26211,14 @@ function memberTypeThroughHierarchy(cls: Node, name: string, context: Resolution
       break;
     }
     for (const sup of classHeadSupertypes(type, context)) {
+      if (seen.size + queued.size >= 8) break;
       const given = headTypeArguments(type, sup, context).map((a) => args.get(a) ?? a);
       for (const decl of context.getNodesByName(sup)) {
+        if (seen.size + queued.size >= 8) break;
         if (decl.language !== type.language || !MEMBER_CLASS_KINDS.has(decl.kind)) continue;
-        const params = declaredTypeParameters(decl, context);
-        queue.push({ type: decl, args: new Map(params.map((p, i) => [p, given[i] ?? ''] as [string, string]).filter(([, a]) => a !== '')) });
+        if (seen.has(decl.id) || queued.has(decl.id)) continue;
+        queued.add(decl.id);
+        queue.push({ type: decl, given });
       }
     }
   }
@@ -23029,50 +26340,489 @@ function tsClassHead(lines: readonly string[], cls: Node): string {
   return head;
 }
 
-/** A method named `name` on a supertype of the given classes, nearest first. */
+/** A method named `name` on a supertype of the given classes, nearest first (findInheritedClassMethod). */
 function inheritedClassMethod(classes: Node[], name: string, context: ResolutionContext, kind?: RubyMethodKind): Node | null {
   if (classes.length === 0) return null;
-  let memo = INHERITED_METHODS.get(context);
-  if (!memo) INHERITED_METHODS.set(context, (memo = new Map()));
-  const key = `${classes.map((c) => c.id).join(',')}|${name}|${kind ?? ''}`;
-  if (memo.has(key)) return memo.get(key)!;
-  const found = findInheritedClassMethod(classes, name, context, kind);
-  memo.set(key, found);
-  return found;
+  return findInheritedClassMethod(classes, name, context, kind);
 }
 
 const FILE_METHODS = new WeakMap<ResolutionContext, Map<string, Map<string, Node[]>>>();
 
-/** A file's methods named `name`. The walk up a class's supertypes asks this of each one, for each method name. */
+/**
+ * A file's methods named `name`. The walk up a class's supertypes asks this of
+ * each one, for each method name. A PHP method's name ignores case (#3297), so
+ * a PHP file answers with every spelling of it (findOwnMethod prefers the
+ * exact one).
+ */
 function fileMethodsNamed(file: string, name: string, context: ResolutionContext): Node[] {
+  const methods = fileMethodMap(file, context);
+  return methods.get(`\0${name.toLowerCase()}`) ?? methods.get(name) ?? [];
+}
+
+/** A file's methods by name, and a PHP one's also by `\0` and its name in lower case. */
+function fileMethodMap(file: string, context: ResolutionContext): Map<string, Node[]> {
   let files = FILE_METHODS.get(context);
   if (!files) FILE_METHODS.set(context, (files = new Map()));
   let methods = files.get(file);
   if (!methods) {
     files.set(file, (methods = new Map()));
+    const add = (key: string, n: Node): void => {
+      const named = methods!.get(key);
+      if (named) named.push(n);
+      else methods!.set(key, [n]);
+    };
     for (const n of context.getNodesInFile(file)) {
       if (n.kind !== 'method') continue;
-      const named = methods.get(n.name);
-      if (named) named.push(n);
-      else methods.set(n.name, [n]);
+      add(n.name, n);
+      // Keyed apart from any real name: `\0` starts no identifier.
+      if (n.language === 'php') add(`\0${n.name.toLowerCase()}`, n);
     }
   }
-  return methods.get(name) ?? [];
+  return methods;
 }
 
+/** The name of the type a method's qualified name puts it in: `Base` for `Base::run` and `a.Base::run`. */
+function methodOwnerName(method: Node): string | undefined {
+  return method.qualifiedName.slice(0, Math.max(0, method.qualifiedName.lastIndexOf('::'))).split(/::|\./).pop();
+}
+
+/** The method `name` a supertype declaration has in its own file, of the Ruby kind first. */
+function ownMethodOfSupertype(decl: Node, name: string, context: ResolutionContext, kind?: RubyMethodKind): Node | undefined {
+  return rubyMethodsOfKindFirst(fileMethodsNamed(decl.filePath, name, context).filter((n) => methodOwnerName(n) === decl.name), kind)[0];
+}
+
+/**
+ * The walk for an inherited method, by supertype name (findInheritedClassMethod).
+ * Everything here is read from the nodes and the files, and dropped with the
+ * other memos (clearNameMatcherMemos).
+ */
+interface SupertypeName {
+  /** The declarations of the name the walk takes, in the order getNodesByName gives them. */
+  decls: Node[];
+  /** The supertype names those declarations name, in their order, each once. */
+  supers: string[];
+  /** The ids of `decls`. */
+  ids: Set<string>;
+  /** By file, the places in `decls` of its declarations of the name, in order. */
+  files: Map<string, number[]>;
+  /**
+   * By key of fileMethodMap, the files that hold a method of this name's under
+   * it, in the order of their first declaration of the name: only those can
+   * answer. A file's answer is the same for each of its declarations
+   * (ownMethodOfSupertype reads the file and the name), so it is kept per file.
+   */
+  keys: Map<string, string[]>;
+  /** Whether every declaration getNodesByName gave carries the name: the walk by name assumes it. */
+  regular: boolean;
+  /** By method name and Ruby kind: the files that may have it, in order, and each one's answer once read. */
+  methods: Map<string, { files: string[]; found: Map<string, Node | null> }>;
+}
+/**
+ * A walk, read a level at a time as far as a question needs (growWalk): a
+ * method found one level up needs no more.
+ */
+interface SupertypeWalk {
+  language: string;
+  /** The supertype names in the order the walk reaches them, as far as read: nearest first. */
+  names: string[];
+  /** Each name's entry, in the same order. */
+  entries: SupertypeName[];
+  /** Each name's place in `names`. */
+  at: Map<string, number>;
+  /** Where each level read ends in `names`. */
+  levelEnds: number[];
+  /** The names of the next level, not read yet; null once the walk is read whole. */
+  next: string[] | null;
+  /** The first level read with an entry that is not regular (SupertypeName.regular), if any. */
+  irregularFrom: number;
+  /** By method name and Ruby kind: the method found when no receiver is passed over, and the place of its name (the walk's length for none). */
+  found: Map<string, { method: Node | null; at: number }>;
+}
+interface SupertypeWalks {
+  /** By language, then name. */
+  names: Map<string, Map<string, SupertypeName>>;
+  /** By language and the supertype names the receivers name. */
+  walks: Map<string, SupertypeWalk>;
+  /** What `walks` holds: their names, places tried and answers (see SUPERTYPE_WALKS_KEPT). */
+  kept: number;
+  /** By language and a key of fileMethodMap: the supertype names that have a method under it. */
+  owners: Map<string, string[]>;
+  /** By file: the owner names of its methods, each with the keys of fileMethodMap it has methods under. */
+  fileOwners: Map<string, Map<string, Set<string>>>;
+  /** By method name: whether any file can hold a method under a key fileMethodsNamed reads for it (methodMayExist). */
+  mayExist: Map<string, boolean>;
+  /** The names of the project's PHP methods, in lower case; null when the context cannot list them. */
+  phpMethods?: Set<string> | null;
+}
+const SUPERTYPE_WALKS = new WeakMap<ResolutionContext, SupertypeWalks>();
+/** How many supertypes up the walk looks. */
+const INHERITED_METHOD_DEPTH = 5;
+/**
+ * How much the kept walks may hold, counted in names, places tried and
+ * answers: a million is some 60 MB. Past it they are all dropped and made
+ * again when asked for. A walk is a function of the nodes alone, so that
+ * costs only time, and one a caller holds stays right for that call. A
+ * project with a few thousand classes of one name, each naming a supertype
+ * of its own (protobuf's generated `Builder`s), has as many walks as classes,
+ * each about as long.
+ */
+const SUPERTYPE_WALKS_KEPT = 1000000;
+
+function supertypeWalks(context: ResolutionContext): SupertypeWalks {
+  let walks = SUPERTYPE_WALKS.get(context);
+  if (!walks) SUPERTYPE_WALKS.set(context, (walks = { names: new Map(), walks: new Map(), kept: 0, owners: new Map(), fileOwners: new Map(), mayExist: new Map() }));
+  return walks;
+}
+
+/**
+ * Whether any file can answer fileMethodsNamed(file, name) with a method: it
+ * holds one of that name (getNodesByName gives it, by the same filters as
+ * getNodesInFile, from which fileMethodMap reads), or a PHP one whose name in
+ * lower case is name's (fileMethodMap's other key). The name is asked first;
+ * the PHP methods only when it has none, and read once, through the language
+ * index, all of them (the same rows as getNodeNamesOfKinds, so none is
+ * missed): a project with no PHP pays nothing that grows with its size. When
+ * no file can, no supertype has the method, wherever the walk goes. True when
+ * the context cannot say.
+ */
+function methodMayExist(state: SupertypeWalks, name: string, context: ResolutionContext): boolean {
+  const known = state.mayExist.get(name);
+  if (known !== undefined) return known;
+  let may = context.getNodesByName(name).some((n) => n.kind === 'method');
+  if (!may) {
+    if (state.phpMethods === undefined) {
+      const php = context.getNodeNamesOfLanguageKinds?.('php', ['method']);
+      state.phpMethods = php ? new Set(php.map((n) => n.toLowerCase())) : null;
+    }
+    may = state.phpMethods === null || state.phpMethods.has(name.toLowerCase());
+  }
+  state.mayExist.set(name, may);
+  return may;
+}
+
+/** Count `size` more held by the kept walks; past the bound, drop them (SUPERTYPE_WALKS_KEPT). */
+function keepInWalks(state: SupertypeWalks, size: number): void {
+  state.kept += size;
+  if (state.kept <= SUPERTYPE_WALKS_KEPT) return;
+  state.walks.clear();
+  state.kept = 0;
+}
+
+function supertypeName(language: string, name: string, context: ResolutionContext): SupertypeName {
+  const state = supertypeWalks(context);
+  let ofLanguage = state.names.get(language);
+  if (!ofLanguage) state.names.set(language, (ofLanguage = new Map()));
+  const known = ofLanguage.get(name);
+  if (known) return known;
+  const decls: Node[] = [];
+  const files = new Map<string, number[]>();
+  const keys = new Map<string, string[]>();
+  let regular = true;
+  for (const decl of context.getNodesByName(name)) {
+    if (decl.name !== name) regular = false;
+    if (decl.language !== language || !isMethodOwnerKind(decl)) continue;
+    decls.push(decl);
+    const places = files.get(decl.filePath);
+    if (places) {
+      places.push(decls.length - 1);
+      continue;
+    }
+    files.set(decl.filePath, [decls.length - 1]);
+    let owners = state.fileOwners.get(decl.filePath);
+    if (!owners) {
+      state.fileOwners.set(decl.filePath, (owners = new Map()));
+      for (const [key, methods] of fileMethodMap(decl.filePath, context)) {
+        for (const method of methods) {
+          const owner = methodOwnerName(method);
+          if (owner === undefined) continue;
+          let ownerKeys = owners.get(owner);
+          if (!ownerKeys) owners.set(owner, (ownerKeys = new Set()));
+          ownerKeys.add(key);
+        }
+      }
+    }
+    for (const key of owners.get(name) ?? []) {
+      const holders = keys.get(key);
+      if (holders) holders.push(decl.filePath);
+      else keys.set(key, [decl.filePath]);
+    }
+  }
+  const supers: string[] = [];
+  const given = new Set<string>();
+  for (const decl of decls) {
+    for (const sup of declaredSupertypes(decl, context)) {
+      if (given.has(sup)) continue;
+      given.add(sup);
+      supers.push(sup);
+    }
+  }
+  const entry: SupertypeName = { decls, supers, ids: new Set(decls.map((d) => d.id)), files, keys, regular, methods: new Map() };
+  for (const key of keys.keys()) {
+    const ownerId = `${language}\0${key}`;
+    const list = state.owners.get(ownerId);
+    if (list) list.push(name);
+    else state.owners.set(ownerId, [name]);
+  }
+  ofLanguage.set(name, entry);
+  return entry;
+}
+
+/**
+ * The method `name` of the first of a supertype name's declarations, in the
+ * order of `decls`, that has one of its own (ownMethodOfSupertype), passing
+ * over those in `drop`. A declaration's answer is its file's, so the files
+ * that may have one are read, in the order of their first declaration, each
+ * once: the first declaration of a file with the method that is not passed
+ * over is a candidate, the earliest one wins, and the reading stops at a file
+ * whose first declaration comes after the best candidate.
+ */
+function supertypeNameMethod(entry: SupertypeName, name: string, context: ResolutionContext, kind?: RubyMethodKind, drop?: ReadonlySet<string>): Node | null {
+  const id = `${name}\0${kind ?? ''}`;
+  let read = entry.methods.get(id);
+  if (!read) {
+    const holders = new Set([...(entry.keys.get(name) ?? []), ...(entry.keys.get(`\0${name.toLowerCase()}`) ?? [])]);
+    const files = [...holders].sort((a, b) => entry.files.get(a)![0]! - entry.files.get(b)![0]!);
+    entry.methods.set(id, (read = { files, found: new Map() }));
+  }
+  let best: { at: number; method: Node } | null = null;
+  for (const file of read.files) {
+    const places = entry.files.get(file)!;
+    if (best && places[0]! > best.at) break;
+    let method = read.found.get(file);
+    if (method === undefined) {
+      method = ownMethodOfSupertype(entry.decls[places[0]!]!, name, context, kind) ?? null;
+      read.found.set(file, method);
+    }
+    if (!method) continue;
+    const at = drop ? places.find((p) => !drop.has(entry.decls[p]!.id)) : places[0];
+    if (at !== undefined && (!best || at < best.at)) best = { at, method };
+  }
+  return best?.method ?? null;
+}
+
+/** The walk from `start` (the receivers' supertype names, in order), kept per language and starting list; read lazily. */
+function supertypeWalk(language: string, start: string[], context: ResolutionContext): SupertypeWalk {
+  const state = supertypeWalks(context);
+  const id = `${language}\0${start.join('\0')}`;
+  const known = state.walks.get(id);
+  if (known) return known;
+  const walk: SupertypeWalk = { language, names: [], entries: [], at: new Map(), levelEnds: [], next: start, irregularFrom: Infinity, found: new Map() };
+  keepInWalks(state, 1);
+  state.walks.set(id, walk);
+  return walk;
+}
+
+/**
+ * Read the next level of a walk: its names, then the names of the level after
+ * it, which are the supertype names its names' declarations give, in order,
+ * first given first, less those already on the walk. Five levels at most.
+ * False when the walk is read whole.
+ */
+function growWalk(walk: SupertypeWalk, context: ResolutionContext): boolean {
+  const level = walk.next;
+  if (!level || level.length === 0) {
+    walk.next = null;
+    return false;
+  }
+  const state = supertypeWalks(context);
+  // A walk is made for each starting list, so a name already read is found without a call.
+  const ofLanguage = state.names.get(walk.language);
+  const entries = level.map((name) => ofLanguage?.get(name) ?? supertypeName(walk.language, name, context));
+  level.forEach((name, i) => {
+    walk.at.set(name, walk.names.length);
+    walk.names.push(name);
+    walk.entries.push(entries[i]!);
+  });
+  walk.levelEnds.push(walk.names.length);
+  const next: string[] = [];
+  if (walk.levelEnds.length < INHERITED_METHOD_DEPTH) {
+    const queued = new Set<string>();
+    for (const entry of entries) {
+      for (const sup of entry.supers) {
+        if (walk.at.has(sup) || queued.has(sup)) continue;
+        queued.add(sup);
+        next.push(sup);
+      }
+    }
+  }
+  if (walk.irregularFrom === Infinity && entries.some((entry) => !entry.regular)) walk.irregularFrom = walk.levelEnds.length - 1;
+  walk.next = next;
+  keepInWalks(state, level.length);
+  return true;
+}
+
+/**
+ * A method `name` on a supertype of `classes`, nearest first: up to five
+ * levels up, a supertype being every declaration of a name a class's head
+ * gives it (declaredSupertypes), of the class's language.
+ *
+ * A project that reuses a few names across thousands of files (a compiler's
+ * test suite: hundreds of protocols named `P`) makes that a walk over a large
+ * share of its classes, and the walk is asked for every reference. So it is
+ * made by NAME, and what it can share, it does:
+ *
+ * - A name's declarations are all taken together, the first time any class
+ *   names it, in the order getNodesByName gives them, and are then in `seen`:
+ *   a later class naming it adds nothing. So the walk is a walk over names,
+ *   level by level, each name once, and what a level adds is the supertype
+ *   names its names' declarations give, in order, first given first. None of
+ *   that depends on who asks or which method is sought: it is kept per name
+ *   (supertypeName) and per starting list of names (supertypeWalk, within a
+ *   bound: SUPERTYPE_WALKS_KEPT), and read a level at a time, as far as a
+ *   question needs (growWalk).
+ * - The method found is the first one on that walk: the first name, in the
+ *   walk's order, whose first declaration having it has it (ownMethodOfSupertype,
+ *   the same test as before: the Ruby kind first, PHP's case, the owner by
+ *   qualified name). A name is only tried when one of its declarations' files
+ *   has a method of its own under the key fileMethodMap would read
+ *   (`owners`): the others cannot have it. When no file of the project can
+ *   hold the method at all (methodMayExist), no walk is read.
+ * - The receivers are seen from the start, so a receiver that is a
+ *   declaration of a name the walk reaches is passed over there: its own
+ *   methods are no candidates, and its supertypes are not added. The second
+ *   changes nothing: every supertype name of every receiver is in `start`,
+ *   on the walk before any level is read, so it is passed over when a later
+ *   level is made whether a receiver gives it or not, and the names the other
+ *   declarations give first keep their order. So the walk is the same, and
+ *   the receivers are only passed over when the method is looked up, which
+ *   matters only when one of their names comes no later than the answer.
+ * - A level with an entry that is not regular (below) is where reading by
+ *   name stops being the old walk; an answer found on an earlier level is
+ *   the old one, since nothing after it decides it.
+ *
+ * Where reading by name would not give the old result, the walk class by
+ * class runs (inheritedMethodByClass), with its answer kept per list of
+ * receivers: receivers of several languages, and a context whose
+ * getNodesByName gives a node of another name. Python always takes it: it
+ * skips a declaration when the base is imported from outside the project,
+ * which depends on the class naming it.
+ */
 function findInheritedClassMethod(classes: Node[], name: string, context: ResolutionContext, kind?: RubyMethodKind): Node | null {
+  if (!methodMayExist(supertypeWalks(context), name, context)) return null;
+  const byName = inheritedMethodByName(classes, name, context, kind);
+  if (byName !== undefined) return byName;
+  let memo = INHERITED_METHODS.get(context);
+  if (!memo) INHERITED_METHODS.set(context, (memo = new Map()));
+  const key = `${classes.map((c) => c.id).join(',')}|${name}|${kind ?? ''}`;
+  if (memo.has(key)) return memo.get(key)!;
+  const found = inheritedMethodByClass(classes, name, context, kind);
+  memo.set(key, found);
+  return found;
+}
+
+/** findInheritedClassMethod's answer from the walk by name, or undefined where that walk cannot give it. */
+function inheritedMethodByName(classes: Node[], name: string, context: ResolutionContext, kind?: RubyMethodKind): Node | null | undefined {
+  const language = classes[0]!.language;
+  if (language === 'python') return undefined;
+  const start: string[] = [];
+  const started = new Set<string>();
+  let previous: string[] | undefined;
+  for (const cls of classes) {
+    if (cls.language !== language) return undefined;
+    const supers = declaredSupertypes(cls, context);
+    // Same-named classes of a language that reads supertypes by name share one list.
+    if (supers === previous) continue;
+    previous = supers;
+    for (const sup of supers) {
+      if (started.has(sup)) continue;
+      started.add(sup);
+      start.push(sup);
+    }
+  }
+  const walk = supertypeWalk(language, start, context);
+  const id = `${name}\0${kind ?? ''}`;
+  let found = walk.found.get(id);
+  if (!found) {
+    const first = firstOnWalk(walk, name, context, kind);
+    if (!first) return undefined;
+    keepInWalks(supertypeWalks(context), 1);
+    walk.found.set(id, (found = first));
+  }
+  // A receiver that is a declaration of a name the walk reaches is passed
+  // over there. That only matters when the name comes no later than the
+  // answer found without the receivers.
+  let drop: Map<string, Set<string>> | undefined;
+  for (const cls of classes) {
+    if (!isMethodOwnerKind(cls)) continue;
+    const at = walk.at.get(cls.name);
+    if (at === undefined || at > found.at) continue;
+    drop ??= new Map();
+    let ids = drop.get(cls.name);
+    if (!ids) drop.set(cls.name, (ids = new Set()));
+    ids.add(cls.id);
+  }
+  return drop ? firstOnWalk(walk, name, context, kind, drop)?.method : found.method;
+}
+
+/**
+ * The first method `name` on a walk, passing over the declarations `drop`
+ * names (by name), and the place of the name it is found at (the walk's
+ * length when none is). The walk is read a level at a time, as far as the
+ * answer needs. Undefined when a level read has an entry that is not regular.
+ */
+function firstOnWalk(walk: SupertypeWalk, name: string, context: ResolutionContext, kind?: RubyMethodKind, drop?: ReadonlyMap<string, ReadonlySet<string>>): { method: Node | null; at: number } | undefined {
+  const state = supertypeWalks(context);
+  const exact = name;
+  const folded = `\0${name.toLowerCase()}`;
+  for (let level = 0, from = 0; ; level++) {
+    if (level >= walk.levelEnds.length && !growWalk(walk, context)) return { method: null, at: walk.names.length };
+    if (level >= walk.irregularFrom) return undefined;
+    const end = walk.levelEnds[level]!;
+    // The places on this level of the names that may have it: from the
+    // owners when they are fewer, else from the level. Every name read has
+    // its entry, so the owners hold every one of them that may have it.
+    let tried: number[] = [];
+    const byExact = state.owners.get(`${walk.language}\0${exact}`) ?? [];
+    const byFolded = state.owners.get(`${walk.language}\0${folded}`) ?? [];
+    if (byExact.length + byFolded.length < end - from) {
+      for (const owner of byExact) {
+        const at = walk.at.get(owner);
+        if (at !== undefined && at >= from && at < end) tried.push(at);
+      }
+      for (const owner of byFolded) {
+        const at = walk.at.get(owner);
+        if (at !== undefined && at >= from && at < end) tried.push(at);
+      }
+      tried = [...new Set(tried)].sort((a, b) => a - b);
+    } else {
+      for (let at = from; at < end; at++) {
+        const keys = walk.entries[at]!.keys;
+        if (keys.has(exact) || keys.has(folded)) tried.push(at);
+      }
+    }
+    for (const at of tried) {
+      const method = supertypeNameMethod(walk.entries[at]!, name, context, kind, drop?.get(walk.names[at]!));
+      if (method) return { method, at };
+    }
+    from = end;
+  }
+}
+
+/**
+ * The walk class by class, as it was written first, but for a name taken twice:
+ * each supertype name's declarations are taken once per walk and language,
+ * the first time a class names it (they are all in `seen` after that, so a
+ * later class naming it would add nothing). Not in Python, whose test of a
+ * base imported from outside depends on the class naming it.
+ */
+function inheritedMethodByClass(classes: Node[], name: string, context: ResolutionContext, kind?: RubyMethodKind): Node | null {
   const seen = new Set<string>(classes.map((c) => c.id));
+  const expanded = new Set<string>();
   let frontier = classes;
-  for (let depth = 0; depth < 5 && frontier.length > 0; depth++) {
+  for (let depth = 0; depth < INHERITED_METHOD_DEPTH && frontier.length > 0; depth++) {
     const next: Node[] = [];
     for (const cls of frontier) {
       for (const sup of declaredSupertypes(cls, context)) {
+        if (cls.language !== 'python') {
+          const id = `${cls.language}\0${sup}`;
+          if (expanded.has(id)) continue;
+          expanded.add(id);
+        }
         for (const decl of context.getNodesByName(sup)) {
           if (decl.language !== cls.language || !isMethodOwnerKind(decl) || seen.has(decl.id)) continue;
           if (cls.language === 'python' && isPythonBaseFromOutside(cls, sup, decl, context)) continue;
           seen.add(decl.id);
-          const method = rubyMethodsOfKindFirst(fileMethodsNamed(decl.filePath, name, context).filter((n) =>
-            n.qualifiedName.slice(0, Math.max(0, n.qualifiedName.lastIndexOf('::'))).split(/::|\./).pop() === decl.name), kind)[0];
+          const method = ownMethodOfSupertype(decl, name, context, kind);
           if (method) return method;
           next.push(decl);
         }
@@ -23183,7 +26933,7 @@ function classMemberLines(cls: Node, context: ResolutionContext): Array<{ text: 
  * undefined when it is not a type parameter there at all.
  */
 function typeParameterBound(typeName: string, ref: UnresolvedRef, context: ResolutionContext): string | null | undefined {
-  const around = context.getNodesInFile(ref.filePath).filter((n) => n.startLine <= ref.line && n.endLine >= ref.line &&
+  const around = nodesAroundLine(context, ref.filePath, ref.line).filter((n) => n.startLine <= ref.line && n.endLine >= ref.line &&
     (MEMBER_CLASS_KINDS.has(n.kind) || n.kind === 'method' || n.kind === 'function'));
   return typeParameterBoundIn(typeName, around, context);
 }
@@ -23292,16 +27042,33 @@ function pascalNestedRoutineLines(filePath: string, startIdx: number, context: R
 
 /** 1-based start line of the tightest function/method enclosing the call. */
 function enclosingScopeStartLine(ref: UnresolvedRef, context: ResolutionContext): number {
-  let start = 1;
-  for (const n of context.getNodesInFile(ref.filePath)) {
-    if (n.kind !== 'function' && n.kind !== 'method') continue;
-    if (n.language !== ref.language) continue;
-    const end = n.endLine ?? n.startLine;
-    if (n.startLine <= ref.line && end >= ref.line && n.startLine >= start) {
-      start = n.startLine;
-    }
+  const around = fileScan(context, `scope-starts\0${ref.filePath}\0${ref.language}`, () =>
+    latestAround(context.getNodesInFile(ref.filePath).filter((n) =>
+      (n.kind === 'function' || n.kind === 'method') && n.language === ref.language &&
+      // Pascal fields precede separately implemented methods; only nested routines bound this scan.
+      !(n.language === 'pascal' && (n.kind !== 'function' || !n.qualifiedName.includes('::'))))));
+  return (ref.line >= 0 ? around[ref.line]?.startLine : undefined) ?? 1;
+}
+
+/** What `scan` reads from a file, kept for the context under `key` and shared by every reference of the file (pythonNameScan, for any language). */
+const fileScan = pythonNameScan;
+
+/**
+ * For each line, the one of `nodes` that holds it and starts latest, and of
+ * those that start together the last: what a pass over `nodes` that keeps
+ * each one starting no earlier than the one it has picks, read for every
+ * line at once. Found by such a pass for each reference, the function around
+ * a call cost a file of some thousand methods all of its symbols per call.
+ */
+function latestAround(nodes: readonly Node[]): Array<Node | undefined> {
+  const around: Array<Node | undefined> = new Array(nodes.reduce((most, n) => Math.max(most, n.endLine ?? n.startLine), 0) + 2);
+  // By start, and of equals in the order given: the one such a pass ends on is written last.
+  const order = nodes.map((_, i) => i).sort((a, b) => nodes[a]!.startLine - nodes[b]!.startLine || a - b);
+  for (const i of order) {
+    const n = nodes[i]!;
+    around.fill(n, Math.max(0, n.startLine), (n.endLine ?? n.startLine) + 1);
   }
-  return start;
+  return around;
 }
 
 /**
@@ -23379,15 +27146,7 @@ export function inferLocalReceiverType(
     // *v1.Pod`), which the patterns below don't read, each name of `a, b
     // rest.Interface`, a `var (…)` spec. The patterns scan back for the name
     // with no block scope, so they can also read another declaration of it.
-    const local = /^[A-Za-z_]\w*$/.test(scanReceiver) ? goLocalDecl(scanReceiver, ref, context) : undefined;
-    const type = local?.type;
-    if (type !== undefined) {
-      const named = goNamedType(type);
-      decl.declared = named;
-      if (!named) return null;
-      decl.raw = named;
-      return named.slice(named.indexOf('.') + 1);
-    }
+    //
     // A local its declaration in scope gives the result of a call or a
     // conversion — `r := newRing()`, `e, err := NewEngine(1)`, `v1 :=
     // router.Group(…)`, `list := web.Users(names)` — has the type of that
@@ -23398,8 +27157,29 @@ export function inferLocalReceiverType(
     // package hands it out (`c, _ := net.Dial(…)`) or a project function
     // returns it (`*os.File`, `http.RoundTripper`, a `reflect.Value`): a
     // guess by the method's name took a namesake's (#1954).
-    const index = local?.value ? goScopeIndex(ref.filePath, context) : null;
-    if (local?.value && index && goValueIsCall(local, index)) {
+    //
+    // A call whose result can't be read leaves the local untyped. The
+    // patterns below read a literal's type, a `var`'s or a parameter's, never
+    // what a call returns, so what they find for the name is another
+    // declaration of it: for `_, r := split(x)`, the `r *Route` of the
+    // closure `split := func(r *Route) (*Route, *Router) {…}` above (#3448).
+    // One declaration is the same variable's: the one a `:=` assigns to
+    // (goRedeclared), read in its turn.
+    let local = /^[A-Za-z_]\w*$/.test(scanReceiver) ? goLocalDecl(scanReceiver, ref, context) : undefined;
+    for (let assigned = false; local; assigned = true) {
+      const type = local.type;
+      if (type !== undefined) {
+        const named = goNamedType(type);
+        decl.declared = named;
+        if (!named) return null;
+        decl.raw = named;
+        return named.slice(named.indexOf('.') + 1);
+      }
+      const index = local.value ? goScopeIndex(ref.filePath, context) : null;
+      if (!local.value || !index || !goValueIsCall(local, index)) {
+        if (assigned) return null;
+        break;
+      }
       const valued = goDeclaredValueType(local, ref.filePath, index, context, 0);
       if (valued !== undefined) {
         const named = valued && goNamedType(valued.text);
@@ -23412,6 +27192,8 @@ export function inferLocalReceiverType(
         decl.file = valued.file;
         return named.slice(named.indexOf('.') + 1);
       }
+      local = goRedeclared(index, scanReceiver, local);
+      if (!local) return null;
     }
   }
 
@@ -23436,7 +27218,10 @@ export function inferLocalReceiverType(
   // A Pascal routine nested in another declares its names for itself, and the
   // calling routine's own declarations name a receiver in a name list too
   // (`Doc, Doc2: TDocVariantData`), unlike another routine's above it (#2550).
-  const nestedElsewhere = ref.language === 'pascal' ? pascalNestedRoutineLines(ref.filePath, startIdx, context) : null;
+  // Kotlin code in no function is scanned from the top of the file, and sees
+  // only its own class's lines there (kotlinHiddenOutsideFunctions).
+  const nestedElsewhere = ref.language === 'pascal' ? pascalNestedRoutineLines(ref.filePath, startIdx, context)
+    : ref.language === 'kotlin' ? kotlinHiddenOutsideFunctions(ref, context) : null;
   const ownFrom = ref.language === 'pascal'
     ? Math.max(startIdx, pascalRoutineHeaderIndex(ref.filePath, lines, callIdx, context))
     : -1;
@@ -23464,6 +27249,7 @@ export function inferLocalReceiverType(
     for (const re of i >= ownFrom ? withListed : patterns) {
       const m = re.exec(input);
       if (m && m[2]) {
+        if (ref.language === 'python' && !pythonPatternTypeHolds(m[0], m[2], ref, context)) continue;
         let type = ref.language === 'java' ? javaTypeName(m[2]) : normalizeInferredTypeName(m[2]);
         // Delphi dereferences a pointer for a member (`P.Method` is
         // `P^.Method`), and a class reference reaches its class's methods.
@@ -23492,7 +27278,13 @@ export function inferLocalReceiverType(
   // semantics.
   if (!componentScoped) {
     const states = getInferScanStates(context);
-    const key = `${ref.filePath}|${startIdx}|${ref.language}|${scanReceiver}`;
+    // What Kotlin code outside any function sees depends on the class it is
+    // in, so its scans are kept by that class, apart from a function's that
+    // starts on the file's first line.
+    const outside = nestedElsewhere && ref.language === 'kotlin'
+      ? `|outside:${kotlinLineScopes(ref.filePath, context).classAt[ref.line]?.startLine ?? 0}`
+      : '';
+    const key = `${ref.filePath}|${startIdx}|${ref.language}|${scanReceiver}${outside}`;
     // query(hi) over [lo..hi] under one memo key (see above).
     const scan = (stateKey: string, lo: number, hi: number): string | null => {
       const state = states.get(stateKey);
@@ -23522,6 +27314,20 @@ export function inferLocalReceiverType(
           }
         }
         state.hi = hi;
+        if (state.ansIdx < lo) return null;
+        if (decl) {
+          decl.raw = state.ansRaw;
+          decl.line = state.ansIdx + 1;
+        }
+        return state.ansType;
+      }
+      // A line above the last one asked about. Nothing between the answer and
+      // that last line matched, so when the answer is at or above this line
+      // it is this line's answer too, and no answer is none. Scanned again
+      // from this line down, a file of some thousand route handlers, each
+      // calling a method on a parameter nothing declares, went through every
+      // line above each of them: 58 seconds for 1.2 MB.
+      if (state.ansIdx <= hi) {
         if (state.ansIdx < lo) return null;
         if (decl) {
           decl.raw = state.ansRaw;
@@ -23683,7 +27489,7 @@ function resolveAwaitedCallType(
   if (new RegExp(`\\b(?:const|let|var|function|class)\\s+(?:${escaped}\\b|\\{[^}]*\\b${escaped}\\b)`).test(rest) ||
       new RegExp(`\\b${escaped}\\s*=(?!=)`).test(rest) || hasParameterBinding(rest, escaped)) return unknown;
 
-  const bindingLine = file.code.slice(0, binding.index!).split('\n').length;
+  const bindingLine = lineAt(file.code, binding.index!);
   const bindingRef = { ...ref, line: bindingLine, column: binding.index! - file.offsets[bindingLine - 1]! };
   const callee = call[1]!;
   const calleeEscaped = callee.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -23709,7 +27515,7 @@ function resolveAwaitedCallType(
     for (const shadow of beforeBinding.matchAll(shadows)) {
       if (!visibleAt(shadow.index!, binding.index)) continue;
       // A typed arrow function may itself be the declared local factory.
-      const line = file.code.slice(0, shadow.index!).split('\n').length;
+      const line = lineAt(file.code, shadow.index!);
       if (line !== declaring.startLine || shadow.index! - file.offsets[line - 1]! > declaring.startColumn) return unknown;
     }
   }
@@ -23752,7 +27558,22 @@ interface JsScopeFile {
   fnDecls: number[];
   arrows: number[];
   bindings: Map<string, JsBindingSite[]>;
+  /** Per name, the type guards that test it (jsGuardsOf), read when first asked. */
+  guards?: Map<string, JsGuard[]>;
+  /** Where the body of the arrow at an offset ends (jsFunctionHolds), read when first asked. */
+  arrowEnds?: Map<number, number>;
+  /** Per callback's parameter list offset, its callee and argument position (jsCallbackCall + jsCalledFunction). */
+  callees?: Map<number, { callee: Node; index: number } | null>;
+  /** Per name, what every `const`/`let`/`var` of the file declares (jsDeclaredNames), read when first asked. */
+  declared?: Map<string, JsDeclaredName[]>;
 }
+
+/**
+ * A name a `const`/`let`/`var` declares: its own offset (`at`), the keyword's
+ * (`decl`), whether the declarator is the name alone (`plain`, not a
+ * destructuring) and where its `=` value starts, or null without one.
+ */
+type JsDeclaredName = { at: number; decl: number; plain: boolean; value: number | null };
 
 /**
  * A binding of a name: where it holds (`from`, its block's `{` or its body's
@@ -23768,7 +27589,20 @@ interface JsBindingSite {
   to: number;
   at: number;
   kind: 'declaration' | 'parameter' | 'function' | 'other';
+  /** A later declarator's declaration keyword (jsDeclaredNames), whose `at` is the declarator's own name. */
+  decl?: number;
   reading?: JsBindingReading | null;
+  /** What jsReceiverReadElsewhere reads for the binding, and where an assignment would start to matter. */
+  elsewhere?: { read: JsReadElsewhere; from: number } | null;
+  /** Where the binding's name is assigned within its extent (jsAssignedBetween), read once. */
+  assigns?: number[];
+  /**
+   * Whether the declaration's value is one from outside the project
+   * (jsOutsideCallValue), read once for the locals a value is followed
+   * through: where the value starts, and the other file the reading
+   * consulted, when it read one.
+   */
+  outside?: { is: boolean; valueAt: number; from?: string };
 }
 
 /**
@@ -23794,9 +27628,21 @@ function jsScopeFile(filePath: string, context: ResolutionContext): JsScopeFile 
     // A bundle's names are nothing a person declares a receiver with.
     if (source !== null && source.length <= 1_000_000 && !isMinifiedContent(filePath, source)) {
       const regexes: number[] = [];
-      const chars = blankStringContents(stripCommentsForRegex(source, 'javascript'), regexes).split('');
-      for (let r = 0; r + 1 < regexes.length; r += 2) chars.fill(' ', regexes[r]! + 1, regexes[r + 1]!);
-      const code = chars.join('');
+      let code = blankStringContents(stripCommentsForRegex(source, 'javascript'), regexes);
+      if (regexes.length > 1) {
+        // A regex literal's contents are blanked too, the text between copied by the slice.
+        const parts: string[] = [];
+        let from = 0;
+        for (let r = 0; r + 1 < regexes.length; r += 2) {
+          const start = regexes[r]! + 1;
+          const end = regexes[r + 1]!;
+          if (end <= start) continue;
+          parts.push(code.slice(from, start), ' '.repeat(end - start));
+          from = end;
+        }
+        parts.push(code.slice(from));
+        code = parts.join('');
+      }
       const lineStarts = [0];
       const scopes = [{ start: -1, end: code.length, parent: -1 }];
       const open = [0];
@@ -23855,14 +27701,17 @@ function jsBindingSites(name: string, file: JsScopeFile): JsBindingSite[] {
     const scope = file.scopes[jsScopeAt(file, at)]!;
     return { from: scope.start, to: scope.end };
   };
+  const inForHead = (at: number) => /\bfor\s*(?:await\s*)?\(\s*$/.test(code.slice(Math.max(0, at - 16), at));
   let resume = 0;
+  const matched = new Set<number>();
   for (const at of file.varDecls) {
     if (at < resume) continue;
     decl.lastIndex = at;
     const m = decl.exec(code);
     if (!m) continue;
     resume = at + m[0].length;
-    if (/\bfor\s*(?:await\s*)?\(\s*$/.test(code.slice(Math.max(0, at - 16), at))) {
+    matched.add(at);
+    if (inForHead(at)) {
       // A `for` head's binding holds in the head and the statement after it.
       sites.push({ from: code.lastIndexOf('(', at), to: jsForStatementEnd(code, at), at, kind: 'other' });
       continue;
@@ -23870,6 +27719,19 @@ function jsBindingSites(name: string, file: JsScopeFile): JsBindingSite[] {
     // `const x = require('./x')` binds an import, which the file's imports answer for.
     const plain = !/^(?:const|let|var)\s+[{[]/.test(m[0]) && !IMPORT_BINDING_VALUE.test(m[1] ?? '');
     sites.push({ ...blockOf(at), at, kind: plain ? 'declaration' : 'other' });
+  }
+  // What the pattern reads only from the keyword, the name as the first
+  // declarator or in a destructuring with no default, misses: a later
+  // declarator (`let n = 0, ob = make()`) and a destructured name beside a
+  // default (`const { ob = make() } = o`). Each is written at its own offset.
+  for (const d of jsDeclaredNames(file).get(name) ?? []) {
+    if (matched.has(d.decl)) continue;
+    if (inForHead(d.decl)) {
+      sites.push({ from: code.lastIndexOf('(', d.decl), to: jsForStatementEnd(code, d.decl), at: d.at, kind: 'other', decl: d.decl });
+      continue;
+    }
+    const plain = d.plain && !(d.value !== null && IMPORT_BINDING_VALUE.test(code.slice(d.value, d.value + 40)));
+    sites.push({ ...blockOf(d.decl), at: d.at, kind: plain ? 'declaration' : 'other', decl: d.decl });
   }
   for (const at of file.fnDecls) {
     fn.lastIndex = at;
@@ -23915,6 +27777,266 @@ function jsBindingSites(name: string, file: JsScopeFile): JsBindingSite[] {
   }
   file.bindings.set(name, sites);
   return sites;
+}
+
+/**
+ * Every name the file's `const`/`let`/`var` declarations declare, by name
+ * (JsDeclaredName), read once per file. A declaration is read declarator by
+ * declarator: a name or a destructuring pattern, an optional type and `=`
+ * value, then a comma for the next one (#3293). It stops where the reading
+ * can't follow the code — a value holding a JSX element, whose text can hold
+ * commas of its own — keeping what it read before.
+ */
+function jsDeclaredNames(file: JsScopeFile): Map<string, JsDeclaredName[]> {
+  if (file.declared) return file.declared;
+  const declared = new Map<string, JsDeclaredName[]>();
+  const add = (name: string, d: JsDeclaredName) => {
+    const list = declared.get(name);
+    if (list) list.push(d); else declared.set(name, [d]);
+  };
+  const { code } = file;
+  for (const decl of file.varDecls) {
+    let i = decl;
+    while (i < code.length && /[a-z]/.test(code[i]!)) i++;
+    // Each declarator reads at least its name and the comma after it.
+    while (true) {
+      i = jsSkipSpace(code, i);
+      const found: { name: string; at: number }[] = [];
+      let plain = false;
+      if (code[i] === '{' || code[i] === '[') {
+        const close = jsMatchingBracket(code, i);
+        if (close < 0 || !jsPatternNames(code, i, close, found)) break;
+        i = close + 1;
+      } else {
+        JS_NAME_AT.lastIndex = i;
+        const id = JS_NAME_AT.exec(code);
+        if (!id) break;
+        found.push({ name: id[0], at: i });
+        plain = true;
+        i += id[0].length;
+      }
+      // What follows a declarator's name or pattern on its line: its type, its
+      // value, a comma before the next one, or the end of the declaration.
+      i = jsSkipSpace(code, i, false);
+      if (code[i] === '!' && code[jsSkipSpace(code, i + 1, false)] === ':') i = jsSkipSpace(code, i + 1, false);
+      if (code[i] === '\n' || code[i] === '\r') {
+        // The next line carries the declaration on only with a comma or a value.
+        const next = jsSkipSpace(code, i);
+        if (code[next] === ',' || (code[next] === '=' && !/[=>]/.test(code[next + 1] ?? ''))) i = next;
+      }
+      if (code[i] === ':') {
+        i = jsTypeEnd(code, i + 1);
+        if (i < 0) break;
+      }
+      let value: number | null = null;
+      if (code[i] === '=' && !/[=>]/.test(code[i + 1] ?? '')) {
+        value = i + 1;
+        i = jsDeclaratorValueEnd(file, value);
+        if (i < 0) {
+          for (const f of found) add(f.name, { at: f.at, decl, plain, value });
+          break;
+        }
+      } else if (!(i >= code.length || /[,;)\r\n}]/.test(code[i]!) || /^(?:of|in)(?![\w$])/.test(code.slice(i, i + 3)))) {
+        break;
+      }
+      for (const f of found) add(f.name, { at: f.at, decl, plain, value });
+      if (code[i] !== ',') break;
+      i++;
+    }
+  }
+  file.declared = declared;
+  return declared;
+}
+
+const JS_NAME_AT = /[A-Za-z_$][\w$]*/y;
+const JS_KEY_AT = /[\w$]+/y;
+
+/** The first offset at or after `i` that holds no whitespace (no line break either, when `lines` is false). */
+function jsSkipSpace(code: string, i: number, lines = true): number {
+  while (i < code.length) {
+    const c = code[i]!;
+    if (c === ' ' || c === '\t' || (lines && (c === '\n' || c === '\r'))) i++;
+    else break;
+  }
+  return i;
+}
+
+/** Where the `(`, `[` or `{` at `open` closes, counting all three kinds, or -1 when it doesn't. */
+function jsMatchingBracket(code: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < code.length; i++) {
+    const c = code[i];
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if ((c === ')' || c === ']' || c === '}') && --depth === 0) return i;
+  }
+  return -1;
+}
+
+/**
+ * The names a destructuring pattern `code[open..close]` binds, into `out`:
+ * shorthand and renamed properties, elements, rest names and nested patterns,
+ * past each default (`{ ob = make(), b: [c] }` binds `ob` and `c`). False when
+ * the pattern holds something it doesn't read.
+ */
+function jsPatternNames(code: string, open: number, close: number, out: { name: string; at: number }[], depth = 0): boolean {
+  if (depth > 32) return false;
+  const object = code[open] === '{';
+  let i = open + 1;
+  while (true) {
+    i = jsSkipSpace(code, i);
+    while (code[i] === ',') i = jsSkipSpace(code, i + 1);
+    if (i >= close) return true;
+    if (code.startsWith('...', i)) i = jsSkipSpace(code, i + 3);
+    if (object) {
+      // The property's key: a name, a quoted or computed key, or a number.
+      let key: string | null = null;
+      const keyAt = i;
+      if (code[i] === '[') {
+        i = jsMatchingBracket(code, i);
+        if (i < 0 || i > close) return false;
+        i++;
+      } else if (code[i] === '"' || code[i] === "'") {
+        const end = code.indexOf(code[i]!, i + 1);
+        if (end < 0 || end > close) return false;
+        i = end + 1;
+      } else {
+        JS_KEY_AT.lastIndex = i;
+        const k = JS_KEY_AT.exec(code);
+        if (!k) return false;
+        key = k[0];
+        i += key.length;
+      }
+      i = jsSkipSpace(code, i);
+      if (code[i] === ':') {
+        i = jsSkipSpace(code, i + 1);
+      } else {
+        // Shorthand: the key is the name it binds.
+        if (key === null || !/^[A-Za-z_$]/.test(key)) return false;
+        out.push({ name: key, at: keyAt });
+        i = jsPatternDefaultEnd(code, i, close);
+        if (i < 0) return false;
+        continue;
+      }
+    }
+    // The binding target: a name or a nested pattern.
+    if (code[i] === '{' || code[i] === '[') {
+      const end = jsMatchingBracket(code, i);
+      if (end < 0 || end > close || !jsPatternNames(code, i, end, out, depth + 1)) return false;
+      i = end + 1;
+    } else {
+      JS_NAME_AT.lastIndex = i;
+      const id = JS_NAME_AT.exec(code);
+      if (!id) return false;
+      out.push({ name: id[0], at: i });
+      i += id[0].length;
+    }
+    i = jsPatternDefaultEnd(code, i, close);
+    if (i < 0) return false;
+  }
+}
+
+/**
+ * Past an element's default (`= make()`) at `i` in a destructuring pattern
+ * that closes at `close`: the offset of the comma or the close that follows
+ * the element, or -1 when something else does.
+ */
+function jsPatternDefaultEnd(code: string, i: number, close: number): number {
+  i = jsSkipSpace(code, i);
+  if (code[i] === '=' && !/[=>]/.test(code[i + 1] ?? '')) {
+    let depth = 0;
+    for (i++; i < close; i++) {
+      const c = code[i];
+      if (c === '(' || c === '[' || c === '{') depth++;
+      else if (c === ')' || c === ']' || c === '}') depth--;
+      else if (c === ',' && depth === 0) break;
+    }
+  }
+  return i >= close || code[i] === ',' ? i : -1;
+}
+
+/**
+ * Past a declarator's type annotation that starts at `i` (after its `:`):
+ * the `=` before its value, or the comma, semicolon or line break that ends
+ * it, with brackets, angle brackets and a function type's `=>` read as part
+ * of the type. A line starting with `|`, `&` or `=` carries it on. -1 when
+ * it doesn't end.
+ */
+function jsTypeEnd(code: string, i: number): number {
+  let depth = 0;
+  for (; i < code.length; i++) {
+    const c = code[i]!;
+    if (c === '=' && code[i + 1] === '>') i++;
+    else if (c === '=' && depth === 0) return i;
+    else if (c === '(' || c === '[' || c === '{' || c === '<') depth++;
+    else if (c === ')' || c === ']' || c === '}' || c === '>') {
+      if (--depth < 0) return i;
+    } else if (depth === 0 && (c === ',' || c === ';')) return i;
+    else if (depth === 0 && c === '\n') {
+      const next = jsSkipSpace(code, i);
+      if (!/[|&=]/.test(code[next] ?? '')) return i;
+      i = next - 1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Where the `=` value of a declarator that starts at `i` ends: at the comma
+ * before the next declarator, the semicolon, the bracket closing around the
+ * declaration (a `for` head's `)`, a block's `}`), or the line break that
+ * ends the statement where no semicolon does (as jsBodyEnd reads it). A `{`
+ * is skipped to its scope's end, type arguments before a call's `(` are read
+ * past. -1 when the value can't be read: an element (`<p>Hi, ob</p>`) or an
+ * unclosed bracket.
+ */
+function jsDeclaratorValueEnd(file: JsScopeFile, i: number): number {
+  const { code } = file;
+  let depth = 0;
+  for (; i < code.length; i++) {
+    const c = code[i]!;
+    if (c === '{') {
+      const end = jsScopeEnd(file, i);
+      if (end < 0) return -1;
+      i = end;
+    } else if (c === '(' || c === '[') {
+      depth++;
+    } else if (c === ')' || c === ']' || c === '}') {
+      if (depth === 0) return i;
+      depth--;
+    } else if (depth > 0) {
+      continue;
+    } else if (c === ',' || c === ';') {
+      return i;
+    } else if (c === '<') {
+      const before = jsPrevNonSpace(code, i);
+      if (before < 0 || !JS_OPERAND_END.test(code[before]!)) return -1;
+      JS_CALL_TYPE_ARGUMENTS.lastIndex = i;
+      const typed = JS_CALL_TYPE_ARGUMENTS.exec(code);
+      if (typed) i += typed[0].length - 1;
+    } else if (c === '\n') {
+      const before = jsPrevNonSpace(code, i);
+      const after = jsSkipSpace(code, i);
+      if (JS_OPERAND_END.test(code[before] ?? '') && (after === code.length || JS_OPERAND_START.test(code[after]!))) return i;
+      i = after - 1;
+    }
+  }
+  return code.length;
+}
+
+/** Type arguments on one line before a call's or `new`'s `(`: `<string, number>`, one level of nesting. */
+const JS_CALL_TYPE_ARGUMENTS = /<(?:[\w$. \t,|&[\]'"?]|<[\w$. \t,|&[\]'"?]{0,200}>){0,200}>(?=[ \t]*\()/y;
+
+/** Where the scope the `{` at `open` starts ends, or -1 when it doesn't close. */
+function jsScopeEnd(file: JsScopeFile, open: number): number {
+  const { scopes } = file;
+  let lo = 1, hi = scopes.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const start = scopes[mid]!.start;
+    if (start === open) return scopes[mid]!.end < file.code.length ? scopes[mid]!.end : -1;
+    if (start < open) lo = mid + 1; else hi = mid - 1;
+  }
+  return -1;
 }
 
 /** Where a `for` statement whose head holds `at` ends: past the statement after its head. */
@@ -24024,7 +28146,8 @@ function jsParameterReading(name: string, site: JsBindingSite, file: JsScopeFile
  */
 function jsDeclarationReading(name: string, site: JsBindingSite, file: JsScopeFile): JsBindingReading | null {
   const { code } = file;
-  const head = new RegExp(`(?:const|let|var)\\s+${escapeRegExp(name)}(?![\\w$])\\s*(?:!?\\s*:\\s*${TS_ANNOTATED_TYPE})?`, 'y');
+  // At the keyword, or at a later declarator's own name (jsDeclaredNames).
+  const head = new RegExp(`(?:(?:const|let|var)\\s+)?${escapeRegExp(name)}(?![\\w$])\\s*(?:!?\\s*:\\s*${TS_ANNOTATED_TYPE})?`, 'y');
   head.lastIndex = site.at;
   const m = head.exec(code);
   if (!m) return null;
@@ -24038,6 +28161,11 @@ function jsDeclarationReading(name: string, site: JsBindingSite, file: JsScopeFi
   if (m[1]) {
     const type = normalizeInferredTypeName(m[1]);
     return type ? { type, raw: m[1], line } : null;
+  }
+  const cast = jsCastValueType(rest);
+  if (cast) {
+    const type = normalizeInferredTypeName(cast);
+    return type ? { type, raw: cast, line } : null;
   }
   const made = /^\s*=\s*new\s+([A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*)\s*(?:<[^;(){}]*>\s*)?\(/.exec(rest);
   if (!made) return null;
@@ -24102,6 +28230,1643 @@ function jsReceiverBindingReading(receiver: string, ref: UnresolvedRef, context:
   if (!file) return null;
   const site = jsBindingAt(receiver, file, (file.lineStarts[ref.line - 1] ?? file.code.length) + ref.column);
   return site ? jsBindingReading(receiver, site, file) : null;
+}
+
+/**
+ * A receiver's type read in another file than the call's: the type as
+ * written there (`raw`), on `line` of `file`, which is read as `language`;
+ * `bound` is the line of the call's file where the receiver's binding is
+ * written, and `from` lists every file other than the call's that the
+ * reading consulted, for a sync to re-open the answer when one of them
+ * changes (`typeFrom`).
+ */
+type JsReadElsewhere = JsBindingReading & { file: string; language: Language; bound: number; from: string[] };
+
+/**
+ * Where the `(`, `[` or `{` at `open` closes in `code`, counting only those
+ * brackets, or -1 when it doesn't within `limit` characters.
+ */
+function jsCloseOf(code: string, open: number, limit = 20_000): number {
+  let depth = 0;
+  for (let i = open, end = Math.min(code.length, open + limit); i < end; i++) {
+    const c = code[i];
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if ((c === ')' || c === ']' || c === '}') && --depth === 0) return i;
+  }
+  return -1;
+}
+
+/**
+ * A TS parameter list's (or type argument list's) top-level parts, split at
+ * the commas outside every bracket: `a: Map<K, V>, cb: (x: X) => void` is two.
+ * A function type's `=>` closes nothing. Null when the brackets don't
+ * balance, which no well-formed list gives.
+ */
+function tsTopLevelParts(text: string): string[] | null {
+  const parts: string[] = [];
+  let depth = 0;
+  let from = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '(' || c === '[' || c === '{' || c === '<') depth++;
+    else if (c === ')' || c === ']' || c === '}' || (c === '>' && text[i - 1] !== '=')) {
+      if (--depth < 0) return null;
+    } else if (c === ',' && depth === 0) {
+      parts.push(text.slice(from, i));
+      from = i + 1;
+    }
+  }
+  if (depth !== 0) return null;
+  const last = text.slice(from);
+  if (last.trim() !== '' || parts.length > 0) parts.push(last);
+  return parts.map((p) => p.trim());
+}
+
+/**
+ * The type a TS parameter declaration is written with (`cb?: (x: X) => void`
+ * gives `(x: X) => void`, a default after it cut off), or null for none, a
+ * rest parameter or a `this` parameter.
+ */
+function tsParameterType(param: string): string | null {
+  const head = /^(?:(?:public|private|protected|readonly|override)\s+)*([A-Za-z_$][\w$]*)\s*\??\s*:/.exec(param);
+  if (!head || head[1] === 'this') return null;
+  const text = param.slice(head[0].length);
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '(' || c === '[' || c === '{' || c === '<') depth++;
+    else if (c === ')' || c === ']' || c === '}' || (c === '>' && text[i - 1] !== '=')) depth--;
+    else if (c === '=' && depth === 0 && text[i + 1] !== '>') return text.slice(0, i).trim() || null;
+  }
+  return text.trim() || null;
+}
+
+/**
+ * The parameters of the function type a TS type is written as, `(a: A, b:
+ * B) => R` (in parentheses, or with `| undefined` or `| null` beside it: a
+ * callback that may be left out), or null for any other type: a named type,
+ * a generic or constructor signature, a union of functions.
+ */
+function tsFunctionTypeParameters(type: string): string[] | null {
+  let text = type.trim();
+  for (let unwrap = 0; unwrap < 4 && text.startsWith('('); unwrap++) {
+    const close = jsCloseOf(text, 0);
+    if (close < 0) return null;
+    const after = text.slice(close + 1).trim();
+    if (/^=>/.test(after)) return tsTopLevelParts(text.slice(1, close));
+    // `(F) | undefined`: the function type F, which an argument fills.
+    if (after !== '' && !/^(?:\|\s*(?:undefined|null)\s*)+$/.test(after)) return null;
+    text = text.slice(1, close).trim();
+  }
+  return null;
+}
+
+/** The type parameters a TS function's head declares (`function f<T, K extends keyof T>(`), or null when it can't be read. */
+function tsFunctionTypeParameterNames(fn: Node, context: ResolutionContext): Set<string> | null {
+  const lines = context.getFileLines?.(fn.filePath) ?? context.readFile(fn.filePath)?.split(/\r?\n/) ?? [];
+  const head = lines.slice(fn.startLine - 1, fn.startLine + 2).join('\n');
+  const named = new RegExp(`\\bfunction\\s*\\*?\\s*${escapeRegExp(fn.name)}\\s*(<)?`).exec(head);
+  if (!named) return null;
+  if (!named[1]) return new Set();
+  const open = named.index + named[0].length - 1;
+  let depth = 0;
+  for (let i = open; i < head.length; i++) {
+    const c = head[i];
+    if (c === '<' || c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}' || (c === '>' && head[i - 1] !== '=')) {
+      if (--depth === 0) {
+        const parts = tsTopLevelParts(head.slice(open + 1, i));
+        return parts ? new Set(parts.map((p) => p.replace(/^(?:in|out|const)\s+/, '').split(/[\s=]/)[0]!)) : null;
+      }
+    }
+  }
+  return null;
+}
+
+/** Words before a `(` that make it no call: a control-flow head, a declaration, an operator keyword. */
+const JS_NOT_CALLEE = new Set(['if', 'for', 'while', 'switch', 'catch', 'with', 'function', 'return', 'typeof', 'void', 'delete', 'in', 'of', 'instanceof', 'yield', 'await', 'new', 'super', 'import', 'class', 'async']);
+
+/** The last non-space offset in `code` before `at`, or -1. */
+function jsPrevNonSpace(code: string, at: number): number {
+  let i = at - 1;
+  while (i >= 0 && WHITESPACE.test(code[i]!)) i--;
+  return i;
+}
+
+/** The word (`[\w$]+`) that ends at `end` in `code`, with where it starts. */
+function jsWordEndingAt(code: string, end: number): { word: string; start: number } {
+  let s = end;
+  while (s >= 0 && /[\w$]/.test(code[s]!)) s--;
+  return { word: code.slice(s + 1, end + 1), start: s + 1 };
+}
+
+/**
+ * Where the JS/TS function whose parameter list is `code[list..close]`
+ * starts, when it is an arrow (`(a) =>`, `async (a) =>`) or a function
+ * expression (`function (a) {`, `function name(a) {`, `async function* (a)
+ * {`), or -1 for anything else, such as a method or a function declaration
+ * (whose parameters the callback reader doesn't type: none is an argument),
+ * or a generic arrow.
+ */
+function jsFunctionExpressionStart(code: string, list: number, close: number): number {
+  const after = code.slice(close + 1, close + 400);
+  const p = jsPrevNonSpace(code, list);
+  const { word, start } = jsWordEndingAt(code, p);
+  if (/^\s*(?::[^=;{]*)?=>/.test(after)) {
+    if (word === '') return code[p] === '.' || code[p] === '>' ? -1 : list;
+    if (word !== 'async' || code[jsPrevNonSpace(code, start)] === '.') return -1;
+    return start;
+  }
+  if (!/^\s*(?::[^=;{]*)?\{/.test(after)) return -1;
+  // Where `function` starts: right before the list, or before the
+  // function's name, with a generator's `*` maybe between.
+  let at: number;
+  if (word === 'function') {
+    at = start;
+  } else {
+    let q = word === '' ? p : jsPrevNonSpace(code, start);
+    if (code[q] === '*') q = jsPrevNonSpace(code, q);
+    const fn = jsWordEndingAt(code, q);
+    if (fn.word !== 'function') return -1;
+    at = fn.start;
+  }
+  const lead = jsWordEndingAt(code, jsPrevNonSpace(code, at));
+  return lead.word === 'async' && code[jsPrevNonSpace(code, lead.start)] !== '.' ? lead.start : at;
+}
+
+/**
+ * The call a JS/TS function written at `fnStart` (an arrow's or a function
+ * expression's first character) is passed straight to as an argument: the
+ * callee's name, where its argument list opens, and the argument's
+ * position. Null when the function is anything else — an object's or an
+ * array's member, a spread or generic call's argument (where a position or
+ * a type argument can't be read), a member, optional or `new` call.
+ */
+function jsCallbackCall(code: string, fnStart: number): { callee: string; open: number; index: number } | null {
+  let i = jsPrevNonSpace(code, fnStart);
+  if (code[i] !== '(' && code[i] !== ',') return null;
+  let index = 0;
+  let depth = 0;
+  for (let limit = Math.max(0, fnStart - 100_000); i >= limit; i--) {
+    const c = code[i]!;
+    if (c === ')' || c === ']' || c === '}') depth++;
+    else if (c === '(' || c === '[' || c === '{') {
+      if (depth > 0) {
+        depth--;
+        continue;
+      }
+      if (c !== '(') return null;
+      // The callee: a name right before the `(`, not a member's, a `new`'s or a keyword.
+      const { word, start } = jsWordEndingAt(code, jsPrevNonSpace(code, i));
+      if (!/^[A-Za-z_$][\w$]*$/.test(word) || JS_NOT_CALLEE.has(word)) return null;
+      const b = jsPrevNonSpace(code, start);
+      if (code[b] === '.' || jsWordEndingAt(code, b).word === 'new') return null;
+      return { callee: word, open: i, index };
+    } else if (depth === 0) {
+      if (c === ',') index++;
+      else if (c === ';' || c === '<' || (c === '>' && code[i - 1] !== '=') || (c === '.' && code.startsWith('...', i - 2))) return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * The one project function a bare call's name means where the call is: the
+ * declaration of the name in scope at `at`, or the file's import of it. Null
+ * for any other binding (a local or a parameter holding a function), a name
+ * the file neither declares nor imports, and a function declared more than
+ * once (overloads), whose signature for the call can't be told.
+ */
+function jsCalledFunction(name: string, at: number, file: JsScopeFile, ref: UnresolvedRef, context: ResolutionContext): Node | null {
+  const site = jsBindingAt(name, file, at);
+  if (site) {
+    // Overloads are declarations of the name in one block; another block's helper of the name is another function.
+    if (site.kind !== 'function' || jsBindingSites(name, file).filter((s) => s.kind === 'function' && s.from === site.from).length !== 1) return null;
+    const line = jsLineOf(file, site.at);
+    const own = nodesNamed(context, ref.filePath, name).find((n) => n.kind === 'function' && n.name === name && n.startLine === line);
+    return own && own.signature && ESM_FAMILY.has(own.language) ? own : null;
+  }
+  if (!(context.getImportMappings?.(ref.filePath, ref.language) ?? []).some((m) => m.localName === name)) return null;
+  const line = jsLineOf(file, at);
+  const resolved = context.resolveImport?.({ ...ref, referenceName: name, referenceKind: 'calls', line, column: at - file.lineStarts[line - 1]! });
+  const fn = resolved ? context.getNodeById?.(resolved.targetNodeId) : undefined;
+  if (!fn || fn.kind !== 'function' || !fn.signature || !ESM_FAMILY.has(fn.language)) return null;
+  // An exported function declared more than once is overloaded.
+  const named = (context.getNodesInFileNamed?.(fn.filePath, fn.name) ?? context.getNodesInFile(fn.filePath))
+    .filter((n) => n.kind === 'function' && n.name === fn.name && n.qualifiedName === fn.qualifiedName);
+  return named.length === 1 && !jsFunctionWrittenTwice(fn, context) ? fn : null;
+}
+
+/** Per context: `<file>\0<name>` → whether the file writes `function <name>` more than once. */
+/** Per context: a file → how many times it writes `function <name>`, per name (null: the file can't be read). */
+const JS_FUNCTION_WRITTEN_TWICE = new WeakMap<ResolutionContext, Map<string, Map<string, number> | null>>();
+
+/** `function <name>` (`function*`, `async function`) followed by its parameter list or type parameters, on one line. */
+const JS_FUNCTION_WRITTEN = /(?<![\w$.])function\s*\*?\s*([A-Za-z_$][\w$]*)\s*[<(]/g;
+
+/**
+ * Whether `fn`'s file writes `function <its name>` more than once: an
+ * overload's signatures (`export function timeout(millis: number):
+ * CancelablePromise<void>;` above the implementation), which the index keeps
+ * no node for. A caller sees the signature its arguments match, never the
+ * implementation's, so the function is no one signature to read. Each file
+ * is counted once, through its cached lines (getFileLines), as receiver
+ * inference reads them.
+ */
+function jsFunctionWrittenTwice(fn: Node, context: ResolutionContext): boolean {
+  let files = JS_FUNCTION_WRITTEN_TWICE.get(context);
+  if (!files) JS_FUNCTION_WRITTEN_TWICE.set(context, (files = new Map()));
+  let written = files.get(fn.filePath);
+  if (written === undefined) {
+    const lines = context.getFileLines?.(fn.filePath) ?? context.readFile(fn.filePath)?.split(/\r?\n/) ?? null;
+    written = lines ? new Map() : null;
+    for (const line of lines ?? []) {
+      if (!line.includes('function')) continue;
+      for (const m of line.matchAll(JS_FUNCTION_WRITTEN)) written!.set(m[1]!, (written!.get(m[1]!) ?? 0) + 1);
+    }
+    if (files.size >= PATTERN_MEMO_CAP) files.delete(files.keys().next().value!);
+    files.set(fn.filePath, written);
+  }
+  return written === null || (written.get(fn.name) ?? 0) > 1;
+}
+
+/**
+ * A JS/TS file's text for the readers' per-file scans (jsReceiverCandidates,
+ * jsGuardedNames): its cached lines (getFileLines), as receiver inference
+ * reads them (#1122), with a generated or minified line (over 10,000
+ * characters) read as empty. Only a context without lines gives the raw
+ * source. The scans keep names only, never offsets into the file.
+ */
+function jsReaderText(filePath: string, context: ResolutionContext): string {
+  if (!context.getFileLines) return context.readFile(filePath) ?? '';
+  // Both scans read a file on its first reference, one after the other: the last text joined is kept for the second.
+  const last = JS_READER_TEXT.get(context);
+  if (last?.filePath === filePath) return last.text;
+  const lines = context.getFileLines(filePath);
+  const text = !lines ? ''
+    : (lines.some((line) => line.length > 10_000) ? lines.map((line) => (line.length > 10_000 ? '' : line)) : lines).join('\n');
+  JS_READER_TEXT.set(context, { filePath, text });
+  return text;
+}
+
+/** Per context: the last file jsReaderText joined, and its text. */
+const JS_READER_TEXT = new WeakMap<ResolutionContext, { filePath: string; text: string }>();
+
+/** Per context and file: jsReceiverCandidates' answer. */
+const JS_RECEIVER_CANDIDATES = new WeakMap<ResolutionContext, Map<string, { params: Set<string>; calls: Set<string> }>>();
+
+/**
+ * A `const`/`let`/`var` of a name whose value is a bare call (`x = f(`) or a
+ * member call (`x = store.add(f(`, `x = Db.initialize(`, `x =
+ * net.createServer(`) on a receiver other than `this` or `super`, the shapes
+ * jsCallResultReading and jsOutsideCallValue read, matched at a declaration's
+ * keyword.
+ */
+const JS_CALL_DECLARATION = /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:([A-Za-z_$][\w$]*)\s*\(|(?!(?:this|super)\s*\.)[A-Za-z_$][\w$]*\s*\.\s*[A-Za-z_$][\w$]*\s*\()/y;
+
+/** Bare calls whose value no project function's signature gives. */
+const JS_NOT_TYPED_CALLEE = new Set(['require', 'import', 'await', 'typeof', 'new', 'function', 'async', 'super']);
+
+/** `require('./app')(` opening a value: a project module's export, called. Group 2 is the specifier. */
+const JS_CALLED_REQUIRE = /^require\s*\(\s*(['"])(\.[^'"]*)\1\s*\)\s*\(/;
+
+/**
+ * The function a project module exports as the whole module or its default
+ * (`module.exports = create`, `export default function create`), which
+ * `require('./m')(…)` calls; null unless the index holds one function of the
+ * name there.
+ */
+function requiredModuleFunction(specifier: string, where: UnresolvedRef, context: ResolutionContext): Node | null {
+  const file = context.resolveModuleFile?.(specifier, where.filePath, where.language);
+  if (!file) return null;
+  const source = context.readFile(file) ?? '';
+  const name = /(?:^|[^\w$.])module\.exports\s*=\s*(?:(?:async\s+)?function\s*\*?\s*)?([A-Za-z_$][\w$]*)\s*[;(\r\n]/m.exec(source)?.[1] ??
+    /^[ \t]*export\s+default\s+(?:(?:async\s+)?function\s*\*?\s*)?([A-Za-z_$][\w$]*)/m.exec(source)?.[1];
+  if (!name) return null;
+  const fns = (context.getNodesInFileNamed?.(file, name) ?? context.getNodesInFile(file)).filter((n) => n.kind === 'function' && n.name === name);
+  return fns.length === 1 && fns[0]!.signature && ESM_FAMILY.has(fns[0]!.language) ? fns[0]! : null;
+}
+
+/**
+ * The names a JS/TS file may type from another declaration's signature
+ * (jsReceiverReadElsewhere), read off the raw text at the file's arrows,
+ * `function` keywords and declarations (localBindingSites): `params`, those
+ * written with no type in the parameter list of an arrow or a `function`
+ * passed to a call by a bare name the file imports or declares,
+ * `run((editor, model) => …)`, `run(editor => …)`, `run(function (editor)
+ * {…})`; `calls`, those a declaration gives a call's value in the shapes
+ * jsCallResultReading reads. More than the readers take — a string can hold
+ * an arrow — and seldom less (a bracket in a string before a callback), so
+ * a name not among them costs them no scope reading of the file.
+ */
+function jsReceiverCandidates(filePath: string, language: Language, context: ResolutionContext): { params: Set<string>; calls: Set<string> } {
+  let files = JS_RECEIVER_CANDIDATES.get(context);
+  if (!files) JS_RECEIVER_CANDIDATES.set(context, (files = new Map()));
+  const known = files.get(filePath);
+  if (known) return known;
+  const names = new Set<string>();
+  const calls = new Set<string>();
+  const source = jsReaderText(filePath, context);
+  // The sites of this text (not localBindingSites' memo, which holds the raw source's offsets for #2589's reader).
+  const arrows: number[] = [];
+  for (let a = source.indexOf('=>'); a !== -1; a = source.indexOf('=>', a + 2)) arrows.push(a);
+  const sites = {
+    varDecls: Array.from(source.matchAll(VAR_DECL_SITE), (m) => m.index!),
+    fnDecls: Array.from(source.matchAll(FN_DECL_SITE), (m) => m.index!),
+    arrows,
+  };
+  // A bare callee is one of the project's only when the file imports or declares it.
+  const callees = new Set((context.getImportMappings?.(filePath, language) ?? []).map((m) => m.localName));
+  for (const m of source.matchAll(/\bfunction\s*\*?\s*([A-Za-z_$][\w$]*)\s*[<(]/g)) callees.add(m[1]!);
+  for (const at of sites.varDecls) {
+    JS_CALL_DECLARATION.lastIndex = at;
+    const m = JS_CALL_DECLARATION.exec(source);
+    // `require('./app')(opts)`: what the module's function returns (tsValueType).
+    const calledRequire = m?.[2] === 'require' &&
+      JS_CALLED_REQUIRE.test(source.slice(at + m[0].lastIndexOf('require'), at + m[0].length + 300));
+    if (m && (calledRequire || !(m[2] && (JS_NOT_TYPED_CALLEE.has(m[2]) || !callees.has(m[2]))))) calls.add(m[1]!);
+  }
+  const typedDeclarations = language === 'typescript' || language === 'tsx';
+  // A function at `fnStart` with parameters in source[open..close], when a
+  // call by a bare name the file imports or declares takes it: its untyped
+  // ones. The call is read only for a list with one not yet found.
+  const add = (fnStart: number, open: number, close: number): void => {
+    const list = source.slice(open + 1, close);
+    // A function that is the value of a declaration written with a type
+    // (`const f: OnChange = ({ scene }) => …`, #3443): every name in its
+    // list, the ones an object pattern takes included. Only TypeScript
+    // writes one, so a script (a minified bundle's thousands of `a=function(`)
+    // is not read back for it.
+    if (typedDeclarations && jsIsTypedDeclarationValue(source, fnStart)) {
+      for (const m of list.matchAll(/[A-Za-z_$][\w$]*/g)) names.add(m[0]);
+      return;
+    }
+    let found: string[] | undefined;
+    for (const part of list.split(',')) {
+      const m = /^\s*([A-Za-z_$][\w$]*)\s*\??\s*$/.exec(part);
+      if (m) (found ??= []).push(m[1]!);
+    }
+    if (!found || found.every((n) => names.has(n))) return;
+    const call = jsCallbackCall(source, fnStart);
+    if (!call || !callees.has(call.callee)) return;
+    for (const n of found) names.add(n);
+  };
+  const asyncBefore = (at: number): number => {
+    const lead = jsWordEndingAt(source, jsPrevNonSpace(source, at));
+    return lead.word === 'async' ? lead.start : at;
+  };
+  for (const arrow of sites.arrows) {
+    let i = jsPrevNonSpace(source, arrow);
+    if (/[\w$]/.test(source[i] ?? '')) {
+      // A lone parameter, `editor =>`.
+      const lone = jsWordEndingAt(source, i);
+      add(asyncBefore(lone.start), lone.start - 1, lone.start + lone.word.length);
+    }
+    // Past a return type, `(editor): void =>`.
+    if (source[i] !== ')') {
+      const typed = /\)\s*:[^=;{}()]*$/.exec(source.slice(Math.max(0, arrow - 200), arrow));
+      if (!typed) continue;
+      i = arrow - typed[0].length;
+    }
+    let depth = 0;
+    for (let j = i; j >= 0 && i - j <= 2000; j--) {
+      if (source[j] === ')') depth++;
+      else if (source[j] === '(' && --depth === 0) {
+        add(asyncBefore(j), j, i);
+        break;
+      }
+    }
+  }
+  for (const at of sites.fnDecls) {
+    if (!source.startsWith('function', at)) continue;
+    const open = source.indexOf('(', at);
+    if (open < 0 || open - at > 200) continue;
+    let depth = 0;
+    for (let i = open; i < source.length && i - open <= 2000; i++) {
+      if (source[i] === '(') depth++;
+      else if (source[i] === ')' && --depth === 0) {
+        add(asyncBefore(at), open, i);
+        break;
+      }
+    }
+  }
+  const found = { params: names, calls };
+  if (files.size >= 64) files.delete(files.keys().next().value!);
+  files.set(filePath, found);
+  return found;
+}
+
+/**
+ * A JS/TS receiver whose binding in scope at the call says its type through
+ * another declaration's signature: a callback's untyped parameter, by its
+ * callee's (jsCallbackParameterReading), or a local a call's value
+ * initializes, by what the called function returns (jsCallResultReading).
+ * Null when it says nothing so; the receiver is then read as before.
+ */
+function jsReceiverReadElsewhere(name: string, ref: UnresolvedRef, context: ResolutionContext): JsReadElsewhere | null {
+  const candidates = jsReceiverCandidates(ref.filePath, ref.language, context);
+  const param = candidates.params.has(name);
+  if (!param && !candidates.calls.has(name)) return null;
+  const file = jsScopeFile(ref.filePath, context);
+  if (!file) return null;
+  const callAt = (file.lineStarts[ref.line - 1] ?? file.code.length) + ref.column;
+  const site = jsBindingAt(name, file, callAt);
+  if (!site) return null;
+  // Read once per binding: every call on it reads the same declaration.
+  if (site.elsewhere === undefined) {
+    const read = site.kind === 'declaration'
+      ? (candidates.calls.has(name) ? jsCallResultReading(name, site, file, ref, context) : null)
+      : (param ? jsCallbackParameterReading(name, site, file, ref, context) ?? jsDeclaredFunctionParameterReading(name, site, file, ref, context) : null);
+    site.elsewhere = read;
+  }
+  // An assignment between the binding and the call gives the receiver what it assigns, which this doesn't read.
+  const known = site.elsewhere;
+  return known && !jsAssignedBetween(name, site, file, known.from, callAt) ? known.read : null;
+}
+
+/**
+ * The file a JS/TS member call's receiver type is read from, when a reader
+ * of its binding (jsReceiverReadElsewhere) types it there and not in the
+ * call's own file: for a call that links nothing to wait for that file
+ * (importBindingTail), whose next edit may give the receiver a project type.
+ * Read with matchMethodCall's precedence: a type the scan read on or after
+ * the binding's line is the scan's. A member no node is named is none: the
+ * matcher reads no receiver for it, and its own name is the key a sync
+ * retries it by once a node of that name appears.
+ */
+export function jsReceiverTypeFile(receiver: string, ref: UnresolvedRef, context: ResolutionContext): string | undefined {
+  if (ref.language !== 'typescript' && ref.language !== 'tsx' && ref.language !== 'javascript' && ref.language !== 'jsx') return undefined;
+  if (!/^[A-Za-z_$][\w$]*$/.test(receiver) || receiver === 'this' || receiver === 'super') return undefined;
+  if (context.isAbsentName?.(ref.referenceName.slice(ref.referenceName.lastIndexOf('.') + 1))) return undefined;
+  if (typeof context.getImportMappings !== 'function') return undefined;
+  const reading = jsReceiverReadElsewhere(receiver, ref, context);
+  // A local holding a value from outside the project, by what a project
+  // function in another file says it returns (#3444): that file's.
+  if (!reading) return jsOutsideValueBinding(receiver, ref, context)?.from;
+  const decl: GoReceiverDecl = {};
+  if (inferLocalReceiverType(receiver, ref, context, decl) && decl.line !== undefined && decl.line >= reading.bound) return undefined;
+  return reading.file !== ref.filePath ? reading.file : reading.from[0];
+}
+
+/**
+ * A TS/JS callback's own parameter with no type written, as the TypeScript
+ * checker types it from the call it is passed to: `withTestCodeEditor(text,
+ * (editor, viewModel) => …)`, whose callee declares `callback: (editor:
+ * ITestCodeEditor, viewModel: ViewModel) => void`, makes `editor` an
+ * `ITestCodeEditor`. Read only where that is exact: the callback is an arrow
+ * or a function expression passed straight to a call, at a position the
+ * argument list says; the callee is one project function, the declaration
+ * of its name in scope or the file's import of it (jsCalledFunction); the
+ * callee's signature writes that parameter as a function type, whose own
+ * parameter at the callback parameter's position is written with a type.
+ * A rest parameter on either side, a type parameter of the callee's, a
+ * default value or any other shape reads as nothing, and the receiver is
+ * read as before. The type is the callee's file's to name (`file`).
+ */
+function jsCallbackParameterReading(
+  name: string, site: JsBindingSite, file: JsScopeFile, ref: UnresolvedRef, context: ResolutionContext,
+): { read: JsReadElsewhere; from: number } | null {
+  const { code } = file;
+  // The callback's parameter list (its `(`), its position in it, where the function starts, and where its body does.
+  let list = -1;
+  let position = 0;
+  let fnStart: number;
+  let body: number;
+  if (site.kind === 'parameter') {
+    list = enclosingOpenParen(code, site.at);
+    const close = list < 0 ? -1 : jsCloseOf(code, list);
+    if (close < site.at) return null;
+    body = close + 1;
+    const params = tsTopLevelParts(code.slice(list + 1, close));
+    if (!params) return null;
+    // The parameter, written alone: no type (the reading above had it), default or rest.
+    position = params.findIndex((p) => p === name || p === `${name}?`);
+    if (position < 0 || params.slice(0, position).some((p) => p.startsWith('...') || /^this\s*[?:]/.test(p))) return null;
+    fnStart = jsFunctionExpressionStart(code, list, close);
+    if (fnStart < 0) return null;
+  } else if (site.kind === 'other' && code.startsWith(name, site.at) && /^\s*=>/.test(code.slice(site.at + name.length, site.at + name.length + 40))) {
+    // A lone arrow parameter, `editor => …` or `async editor => …`.
+    body = code.indexOf('=>', site.at) + 2;
+    const lead = jsWordEndingAt(code, jsPrevNonSpace(code, site.at));
+    fnStart = lead.word === 'async' && code[jsPrevNonSpace(code, lead.start)] !== '.' ? lead.start : site.at;
+    list = site.at;
+  } else {
+    return null;
+  }
+  const callees = (file.callees ??= new Map());
+  let called = callees.get(list);
+  if (called === undefined) {
+    const call = jsCallbackCall(code, fnStart);
+    const callee = call ? jsCalledFunction(call.callee, call.open, file, ref, context) : null;
+    called = callee && call ? { callee, index: call.index } : null;
+    callees.set(list, called);
+  }
+  if (!called) return null;
+  const { callee, index } = called;
+  const signature = stripCommentsForRegex(callee.signature!, 'typescript').trim();
+  if (!signature.startsWith('(')) return null;
+  const sigClose = jsCloseOf(signature, 0);
+  const declared = sigClose < 0 ? null : tsTopLevelParts(signature.slice(1, sigClose));
+  if (!declared) return null;
+  const params = /^this\s*[?:]/.test(declared[0] ?? '') ? declared.slice(1) : declared;
+  if (index >= params.length || params.slice(0, index + 1).some((p) => p.startsWith('...'))) return null;
+  const cbType = tsParameterType(params[index]!);
+  const inner = cbType ? tsFunctionTypeParameters(cbType) : null;
+  if (!inner || position >= inner.length || inner.slice(0, position + 1).some((p) => p.startsWith('...'))) return null;
+  const type = tsParameterType(inner[position]!);
+  const raw = type && !tsHidesMembers(type, context) ? new RegExp(`^${TS_ANNOTATED_TYPE}`).exec(type)?.[1] : undefined;
+  // An array or an indexed type is read through the call's file's names (matchMethodCall), not the callee's.
+  if (!raw || raw.endsWith(']') || !tsOneType(type!, raw)) return null;
+  const typeParameters = tsFunctionTypeParameterNames(callee, context);
+  if (!typeParameters || typeParameters.has(raw.split(/[.<\s]/)[0]!)) return null;
+  const resolvedType = normalizeInferredTypeName(raw);
+  if (!resolvedType) return null;
+  return {
+    read: {
+      type: resolvedType,
+      raw,
+      line: callee.startLine,
+      file: callee.filePath,
+      language: callee.language,
+      bound: jsLineOf(file, site.at),
+      from: callee.filePath === ref.filePath ? [] : [callee.filePath],
+    },
+    from: body,
+  };
+}
+
+/**
+ * Whether the function written at `fnStart` is the whole value of a
+ * `const`/`let`/`var` written with a type, `const f: OnChange = (…) => …`:
+ * read back over the `=` to a declaration's annotation, in one statement.
+ * More than jsTypedDeclarationOf accepts, for the names to look at.
+ */
+function jsIsTypedDeclarationValue(code: string, fnStart: number): boolean {
+  const eq = jsPrevNonSpace(code, fnStart);
+  if (code[eq] !== '=' || /[=!<>+\-*/%&|^?]/.test(code[eq - 1] ?? '')) return false;
+  return /\b(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*:[^;]*$/.test(code.slice(Math.max(0, eq - JS_TYPED_DECLARATION_SPAN), eq));
+}
+
+/** How far before its function a typed declaration's keyword may be: the length of the name and the type between them. */
+const JS_TYPED_DECLARATION_SPAN = 600;
+
+/** A `const`/`let`/`var` of one name written with a type, matched at the keyword, up to the type. */
+const JS_TYPED_DECLARATION_HEAD = /(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*:\s*/y;
+
+/**
+ * The type a `const`/`let`/`var` is written with when the function at
+ * `fnStart` is its whole value (`const f: OnChange = (…) => …`), with the
+ * declaration's offset; null for anything else. The declaration is the
+ * file's last before the function, and its type runs to the `=` right
+ * before the function, outside every bracket.
+ */
+function jsTypedDeclarationOf(file: JsScopeFile, fnStart: number): { type: string; at: number } | null {
+  const { code, varDecls } = file;
+  const eq = jsPrevNonSpace(code, fnStart);
+  if (code[eq] !== '=' || /[=!<>+\-*/%&|^?]/.test(code[eq - 1] ?? '')) return null;
+  let lo = 0, hi = varDecls.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (varDecls[mid]! <= eq) lo = mid + 1; else hi = mid;
+  }
+  const at = lo > 0 ? varDecls[lo - 1]! : -1;
+  if (at < 0 || eq - at > JS_TYPED_DECLARATION_SPAN) return null;
+  JS_TYPED_DECLARATION_HEAD.lastIndex = at;
+  const head = JS_TYPED_DECLARATION_HEAD.exec(code);
+  if (!head) return null;
+  let depth = 0;
+  for (let i = at + head[0].length; i <= eq; i++) {
+    const c = code[i];
+    if (c === '(' || c === '[' || c === '{' || c === '<') depth++;
+    else if (c === ')' || c === ']' || c === '}' || (c === '>' && code[i - 1] !== '=')) depth--;
+    else if (c === ';' && depth === 0) return null;
+    else if (c === '=' && depth === 0 && code[i + 1] !== '>') {
+      return i === eq ? { type: code.slice(at + head[0].length, eq).trim(), at } : null;
+    }
+  }
+  return null;
+}
+
+/**
+ * The members of a TS object type written out, `{ scene: Scene; value?:
+ * number }`, by name, each with its type as written: split at the `;`, `,`
+ * and line ends outside every bracket (a line end only where the member
+ * neither goes on past it nor is gone on with). Null when `type` is no
+ * object type written out, or its brackets don't balance. A member that is
+ * no `name: Type` (a method, an index signature, a computed key) is left out.
+ */
+function tsObjectTypeMembers(type: string): Map<string, string> | null {
+  const text = type.trim();
+  if (!text.startsWith('{') || jsCloseOf(text, 0) !== text.length - 1) return null;
+  const body = text.slice(1, -1);
+  const members = new Map<string, string>();
+  const take = (part: string): void => {
+    const m = /^\s*(?:readonly\s+)?([A-Za-z_$][\w$]*)\s*\??\s*:\s*([\s\S]*\S)\s*$/.exec(part);
+    if (m) members.set(m[1]!, m[2]!);
+  };
+  let depth = 0;
+  let from = 0;
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i]!;
+    if (c === '(' || c === '[' || c === '{' || c === '<') depth++;
+    else if (c === ')' || c === ']' || c === '}' || (c === '>' && body[i - 1] !== '=')) {
+      if (--depth < 0) return null;
+    } else if (depth === 0 && (c === ';' || c === ',' ||
+        (c === '\n' && !/[:|&=<,(?]\s*$/.test(body.slice(from, i)) && !/^\s*[|&=<.[?:]/.test(body.slice(i + 1, i + 80))))) {
+      take(body.slice(from, i));
+      from = i + 1;
+    }
+  }
+  if (depth !== 0) return null;
+  take(body.slice(from));
+  return members;
+}
+
+/**
+ * The property an object pattern, `{ scene, value: v = 1, ...rest }`, takes
+ * `name` from: `scene` for `scene`, `value` for `v`. Null when the pattern
+ * binds the name no such way (in a nested pattern, as the rest, under a
+ * computed key) or is no object pattern alone.
+ */
+function jsObjectPatternKey(pattern: string, name: string): string | null {
+  const text = pattern.trim();
+  if (!text.startsWith('{') || jsCloseOf(text, 0) !== text.length - 1) return null;
+  for (const entry of tsTopLevelParts(text.slice(1, -1)) ?? []) {
+    const m = /^([A-Za-z_$][\w$]*)\s*(?::\s*([A-Za-z_$][\w$]*)\s*)?(?:=(?!>)[\s\S]*)?$/.exec(entry);
+    if (m && (m[2] ?? m[1]) === name) return m[1]!;
+  }
+  return null;
+}
+
+/**
+ * The value a TS type alias is declared with, as written (`(props: Props) =>
+ * void` of `type OnChange<P> = (props: Props) => void;`), past its own type
+ * parameters; null when it can't be read.
+ */
+function tsAliasValueText(alias: Node, context: ResolutionContext): string | null {
+  const lines = (context.getFileLines?.(alias.filePath) ?? context.readFile(alias.filePath)?.split(/\r?\n/) ?? [])
+    .slice(alias.startLine - 1, alias.endLine);
+  if (lines.length === 0) return null;
+  lines[lines.length - 1] = lines[lines.length - 1]!.slice(0, alias.endColumn);
+  const text = stripCommentsForRegex(lines.join('\n').slice(alias.startColumn), 'typescript');
+  const named = new RegExp(`\\btype\\s+${escapeRegExp(alias.name)}\\s*`).exec(text);
+  if (!named) return null;
+  let depth = 0;
+  for (let i = named.index + named[0].length; i < text.length; i++) {
+    const c = text[i];
+    if (c === '<') depth++;
+    else if (c === '>' && text[i - 1] !== '=') depth--;
+    else if (c === '=' && depth === 0) return text.slice(i + 1).replace(/;\s*$/, '').trim() || null;
+  }
+  return null;
+}
+
+/**
+ * A TS callback's own parameter with no type written, as the checker types
+ * it from the function type its function is declared with (#3443): `const
+ * onScene: OnScene = (scene) => …` with `type OnScene = (scene: Scene) =>
+ * void` makes `scene` a `Scene`, and `const onChange: OnChange = ({ scene })
+ * => …` with `type OnChange = (props: { scene: Scene }) => void` does too.
+ * Read only where that is exact: the function is an arrow or a function
+ * expression that is the whole value of a `const`/`let`/`var` written with
+ * a type (jsTypedDeclarationOf); the type is a function type written there,
+ * or one type alias, which the file imports or declares, whose value is
+ * (tsAliasValueText; type arguments at the use are the alias's own, and a
+ * parameter typed by one of its type parameters is not read); the parameter
+ * is a plain name, typed by the function type's parameter at its position,
+ * or a name an object pattern alone takes from a property of an object type
+ * written out at that position (jsObjectPatternKey, tsObjectTypeMembers). A
+ * rest parameter on either side, a nested pattern, a named props type, a
+ * union of functions or any other shape reads as nothing, and the receiver
+ * is read as before. The type is the alias's file's to name (`file`).
+ */
+function jsDeclaredFunctionParameterReading(
+  name: string, site: JsBindingSite, file: JsScopeFile, ref: UnresolvedRef, context: ResolutionContext,
+): { read: JsReadElsewhere; from: number } | null {
+  const { code } = file;
+  // The function's parameter list, the parameter's position in it, the property a pattern takes it from, and where the function starts.
+  let position = 0;
+  let key: string | null = null;
+  let fnStart: number;
+  if (site.kind === 'other' && code.startsWith(name, site.at) && /^\s*=>/.test(code.slice(site.at + name.length, site.at + name.length + 40))) {
+    // A lone arrow parameter, `scene => …` or `async scene => …`.
+    const lead = jsWordEndingAt(code, jsPrevNonSpace(code, site.at));
+    fnStart = lead.word === 'async' && code[jsPrevNonSpace(code, lead.start)] !== '.' ? lead.start : site.at;
+  } else if (site.kind === 'parameter' || site.kind === 'other') {
+    // In the list itself, or in an object pattern that is one of its parameters.
+    let list = enclosingOpenParen(code, site.at);
+    if (list < 0 && site.kind === 'other') {
+      let depth = 0;
+      for (let i = site.at - 1; i >= 0 && site.at - i <= 2000; i--) {
+        const c = code[i];
+        if (c === ')' || c === ']' || c === '}') depth++;
+        else if (c === '(' || c === '[' || c === '{') {
+          if (depth > 0) depth--;
+          else if (c === '(') {
+            list = i;
+            break;
+          }
+        } else if (c === ';' && depth === 0) break;
+      }
+    }
+    const close = list < 0 ? -1 : jsCloseOf(code, list);
+    if (close < site.at) return null;
+    const params = tsTopLevelParts(code.slice(list + 1, close));
+    if (!params) return null;
+    if (site.kind === 'parameter') {
+      position = params.findIndex((p) => p === name || p === `${name}?`);
+    } else {
+      position = params.findIndex((p) => (key = jsObjectPatternKey(p, name)) !== null);
+    }
+    if (position < 0 || params.slice(0, position).some((p) => p.startsWith('...') || /^this\s*[?:]/.test(p))) return null;
+    fnStart = jsFunctionExpressionStart(code, list, close);
+    if (fnStart < 0) return null;
+  } else {
+    return null;
+  }
+  const declared = jsTypedDeclarationOf(file, fnStart);
+  if (!declared) return null;
+  // The function type: written at the declaration, or the value of the alias named there.
+  let written = declared.type;
+  let alias: Node | undefined;
+  const named = /^([A-Za-z_$][\w$]*)\s*(?:<[\s\S]*>)?$/.exec(written);
+  if (named) {
+    const aliasFile = tsImportedTypeFile(named[1]!, ref, context) ?? ref.filePath;
+    const aliases = nodesNamed(context, aliasFile, named[1]!).filter((n) => n.name === named[1] && n.kind === 'type_alias');
+    if (aliases.length !== 1) return null;
+    alias = aliases[0]!;
+    const value = tsAliasValueText(alias, context);
+    if (!value) return null;
+    written = value;
+  }
+  const inner = tsFunctionTypeParameters(written);
+  if (!inner || position >= inner.length || inner.slice(0, position + 1).some((p) => p.startsWith('...') || /^this\s*[?:]/.test(p))) return null;
+  let type = tsParameterType(inner[position]!);
+  if (type && key !== null) type = tsObjectTypeMembers(type)?.get(key) ?? null;
+  const raw = type && !tsHidesMembers(type, context) ? new RegExp(`^${TS_ANNOTATED_TYPE}`).exec(type)?.[1] : undefined;
+  // An array or an indexed type is read through the call's file's names (matchMethodCall), not the alias's.
+  if (!raw || raw.endsWith(']') || !tsOneType(type!, raw)) return null;
+  if (alias && tsClassTypeParameter(alias, raw.split(/[.<\s]/)[0]!, context)) return null;
+  const resolvedType = normalizeInferredTypeName(raw);
+  if (!resolvedType) return null;
+  return {
+    read: {
+      type: resolvedType,
+      raw,
+      line: alias ? alias.startLine : jsLineOf(file, declared.at),
+      file: alias ? alias.filePath : ref.filePath,
+      language: alias ? alias.language : ref.language,
+      bound: jsLineOf(file, site.at),
+      from: alias && alias.filePath !== ref.filePath ? [alias.filePath] : [],
+    },
+    from: site.from,
+  };
+}
+
+/** A type as a file of the project writes it (`raw`, on `line` of `file`, read as `language`), and every file the reading looked at (`from`); `args` when a declaration wrote it with type arguments, which `raw` leaves out. */
+type TsTypeRead = { raw: string; file: string; language: Language; line: number; from: string[]; args?: boolean };
+
+/** Per context: `<file>\0<start line>\0<name>` → tsReturnedType's answer. */
+const TS_RETURNED_TYPES = new WeakMap<ResolutionContext, Map<string, TsTypeRead | null>>();
+
+/** How many functions' returns and pass-through calls one value's type is followed through. */
+const TS_VALUE_DEPTH = 12;
+
+/** Where the JS/TS expression a reading follows stops: the statement, an argument or a block ends, or a line no operator continues. */
+const JS_WHOLE_VALUE_END = /^[ \t]*(?:[;,)}]|\r?\n(?![ \t]*(?:[.(\[?:]|\?\?|\|\||&&|as\b|satisfies\b))|$)/;
+
+/**
+ * The type a TS project function returns, as the checker reads it, where
+ * that is exact: the type its signature writes, unless it is one of the
+ * function's own type parameters or a type predicate; with none written,
+ * the type of what the body's one `return` gives (tsValueType), when the
+ * function is generic in nothing. `walk.capped` is set when the depth ran
+ * out below, and such an answer is not kept: what a function returns
+ * doesn't depend on who asked first (#3215).
+ */
+function tsReturnedType(fn: Node, context: ResolutionContext, walk: { depth: number; capped: boolean }): TsTypeRead | null {
+  let memo = TS_RETURNED_TYPES.get(context);
+  if (!memo) TS_RETURNED_TYPES.set(context, (memo = new Map()));
+  const key = `${fn.filePath}\0${fn.startLine}\0${fn.name}`;
+  const known = memo.get(key);
+  if (known !== undefined) return known;
+  if (walk.depth >= TS_VALUE_DEPTH) {
+    walk.capped = true;
+    return null;
+  }
+  // A function that returns what it is reading returns nothing this reads.
+  memo.set(key, null);
+  const capped = walk.capped;
+  walk.capped = false;
+  walk.depth++;
+  const read = tsReturnedTypeOf(fn, context, walk);
+  walk.depth--;
+  if (walk.capped) memo.delete(key);
+  else {
+    if (memo.size >= PATTERN_MEMO_CAP) memo.delete(memo.keys().next().value!);
+    memo.set(key, read);
+  }
+  walk.capped = walk.capped || capped;
+  return read;
+}
+
+function tsReturnedTypeOf(fn: Node, context: ResolutionContext, walk: { depth: number; capped: boolean }): TsTypeRead | null {
+  const signature = stripCommentsForRegex(fn.signature ?? '', 'typescript').trim();
+  const close = signature.startsWith('(') ? jsCloseOf(signature, 0) : -1;
+  const typeParameters = close < 0 ? null : tsFunctionTypeParameterNames(fn, context);
+  if (!typeParameters) return null;
+  const annotation = /^\s*:\s*([\s\S]*\S)\s*$/.exec(signature.slice(close + 1))?.[1];
+  if (annotation !== undefined) {
+    // A type predicate (`x is T`, `asserts x`) says what a boolean means.
+    if (/^(?:asserts\b|(?:this|[A-Za-z_$][\w$]*)\s+is\b)/.test(annotation) || tsHidesMembers(annotation, context)) return null;
+    const raw = new RegExp(`^${TS_ANNOTATED_TYPE}`).exec(annotation)?.[1];
+    if (!raw || raw.endsWith(']') || !tsOneType(annotation, raw) || typeParameters.has(raw.split(/[.<\s]/)[0]!)) return null;
+    return { raw, file: fn.filePath, language: fn.language, line: fn.startLine, from: [fn.filePath], ...(annotation.includes('<') ? { args: true } : {}) };
+  }
+  if (typeParameters.size > 0) return null;
+  // No type written: the body's one `return`, at the body's own level.
+  const file = jsScopeFile(fn.filePath, context);
+  if (!file) return null;
+  const { code } = file;
+  const listOpen = code.indexOf('(', (file.lineStarts[fn.startLine - 1] ?? code.length) + fn.startColumn);
+  const listClose = listOpen < 0 ? -1 : jsCloseOf(code, listOpen);
+  const brace = listClose < 0 ? null : /^\s*\{/.exec(code.slice(listClose + 1, listClose + 200));
+  if (!brace) return null;
+  const bodyOpen = listClose + brace[0].length;
+  const bodyClose = jsCloseOf(code, bodyOpen, 200_000);
+  if (bodyClose < 0) return null;
+  const body = code.slice(bodyOpen + 1, bodyClose);
+  const returns = [...body.matchAll(/(?<![\w$.])return\b/g)];
+  if (returns.length !== 1) return null;
+  const at = returns[0]!.index!;
+  let depth = 0;
+  for (let i = 0; i < at; i++) {
+    const c = body[i];
+    if (c === '{' || c === '(' || c === '[') depth++;
+    else if (c === '}' || c === ')' || c === ']') depth--;
+  }
+  if (depth !== 0) return null;
+  const where: UnresolvedRef = { fromNodeId: fn.id, referenceName: fn.name, referenceKind: 'calls', line: fn.startLine, column: fn.startColumn, filePath: fn.filePath, language: fn.language };
+  const read = tsValueType(file, bodyOpen + 1 + at + 'return'.length, where, context, walk, false);
+  return read && { ...read, from: [...read.from, fn.filePath] };
+}
+
+/**
+ * The type of the JS/TS value written at `at` in `file`, read the way the
+ * checker infers it, where that is exact: a call of one project function
+ * (jsCalledFunction) whose return type is read (tsReturnedType); a call of
+ * a method that returns its one argument (`disposables.add(x)`, its
+ * declaration `add<T>(o: T): T`, on a receiver its binding types) as that
+ * argument's; `new X()` of a class the file names. Each is the whole value.
+ * `where` locates `file` for its imports. A `new` is no answer at the top
+ * (`top`), where the declaration's own reader has it.
+ */
+function tsValueType(file: JsScopeFile, at: number, where: UnresolvedRef, context: ResolutionContext, walk: { depth: number; capped: boolean }, top: boolean): TsTypeRead | null {
+  const { code } = file;
+  const text = code.slice(at, at + 300);
+  const lead = /^\s*/.exec(text)![0].length;
+  const made = /^new\s+([A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*)\s*\(/.exec(text.slice(lead));
+  const called = /^([A-Za-z_$][\w$]*)(?:\s*\.\s*([A-Za-z_$][\w$]*))?\s*\(/.exec(text.slice(lead));
+  const match = made ?? called;
+  if (!match || (top && made)) return null;
+  const open = at + lead + match[0].length - 1;
+  const close = jsCloseOf(code, open);
+  if (close < 0) return null;
+  // `require('./app')(opts)`: what the function the module exports returns.
+  if (!made && called![1] === 'require' && !called![2]) {
+    const required = JS_CALLED_REQUIRE.exec((context.readFile(where.filePath) ?? '').slice(at + lead, at + lead + 300));
+    const callOpen = required ? at + lead + required[0].length - 1 : -1;
+    const callClose = callOpen < 0 ? -1 : jsCloseOf(code, callOpen);
+    if (callClose < 0 || !JS_WHOLE_VALUE_END.test(code.slice(callClose + 1, callClose + 200))) return null;
+    const fn = requiredModuleFunction(required![2]!, where, context);
+    const read = fn ? tsReturnedType(fn, context, walk) : null;
+    return read && { ...read, from: [...read.from, fn!.filePath] };
+  }
+  if (!JS_WHOLE_VALUE_END.test(code.slice(close + 1, close + 200))) return null;
+  if (made) {
+    const raw = made[1]!.replace(/\s+/g, '');
+    // `new Backend(root)` of a parameter or a local names no class (jsDeclarationReading).
+    const bound = jsBindingAt(raw.split('.')[0]!, file, at);
+    if (bound && bound.kind !== 'function') return null;
+    return { raw, file: where.filePath, language: where.language, line: jsLineOf(file, at), from: [] };
+  }
+  const [, head, member] = called!;
+  if (JS_NOT_CALLEE.has(head!)) return null;
+  if (!member) {
+    const fn = jsCalledFunction(head!, open, file, where, context);
+    const read = fn ? tsReturnedType(fn, context, walk) : null;
+    return read && { ...read, from: [...read.from, fn!.filePath] };
+  }
+  // `recv.w(x)`: w's declaration returns its one argument, on the class recv's binding types.
+  if (head === 'this' || head === 'super') return null;
+  const site = jsBindingAt(head!, file, at);
+  // `Class.factory(x)`, with nothing in scope binding the class's name: what
+  // the class's one static method of the name says it returns (#2946).
+  if (!site && /^[A-Z]/.test(head!)) {
+    const cls = tsNamedType(head!, { filePath: where.filePath, language: where.language, id: '' }, where, context);
+    if (!cls || cls === 'outside' || cls.kind !== 'class') return null;
+    const read = tsStaticReturnedType(cls, member!, where, context);
+    return read && { ...read, from: [...read.from, cls.filePath] };
+  }
+  const reading = site ? jsBindingReading(head!, site, file) : null;
+  if (!reading) return null;
+  const typeName = reading.raw.replace(/\s*<[\s\S]*$/, '');
+  const owner = tsNamedType(typeName, { filePath: where.filePath, language: where.language, id: '' }, where, context);
+  if (owner === 'outside') return null;
+  if (owner?.kind === 'class') {
+    const methods = tsClassMethods(owner, member!, where, context, 0);
+    const args = tsTopLevelParts(code.slice(open + 1, close));
+    if (methods.length === 1 && tsReturnsItsArgument(methods[0]!, context) && args && args.length === 1) {
+      const inner = tsValueType(file, open + 1, where, context, walk, false);
+      return inner && { ...inner, from: [...inner.from, owner.filePath, methods[0]!.filePath] };
+    }
+  }
+  // `recv.make()`: what the one declaration of `make` on recv's type says it returns (#3422).
+  return tsMemberReturnedType(typeName, owner, member!, where, context);
+}
+
+/**
+ * A JS/TS local a call's value initializes, `const editor =
+ * createCodeEditorWithBrackets(…)`, with no type written: the type the
+ * checker infers for it, what the called function returns (tsValueType).
+ * The type is the file's that writes it (`file`). A local `new` makes, or an
+ * awaited one, is the readers' before this one.
+ */
+function jsCallResultReading(
+  name: string, site: JsBindingSite, file: JsScopeFile, ref: UnresolvedRef, context: ResolutionContext,
+): { read: JsReadElsewhere; from: number } | null {
+  JS_DECLARATION_HEAD.lastIndex = site.at;
+  const head = JS_DECLARATION_HEAD.exec(file.code);
+  if (!head || head[1] !== name) return null;
+  const valueAt = site.at + head[0].length;
+  const read = tsValueType(file, valueAt, ref, context, { depth: 0, capped: false }, true);
+  const type = read ? normalizeInferredTypeName(read.raw) : null;
+  if (!read || !type) return null;
+  return {
+    read: {
+      type,
+      raw: read.raw,
+      line: read.line,
+      file: read.file,
+      language: read.language,
+      bound: jsLineOf(file, site.at),
+      from: [...new Set(read.from)].filter((f) => f !== ref.filePath),
+    },
+    from: valueAt,
+  };
+}
+
+/**
+ * A `const`/`let`/`var` of one name and its `=`, matched at the keyword, or
+ * at a later declarator's own name: the head jsCallResultReading reads past.
+ */
+const JS_DECLARATION_HEAD = /(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*=\s*/y;
+
+/**
+ * The type a TS class's static method `name` says it returns, read where that
+ * is exact (#2946): the class (or a class it extends) declares one static
+ * method of the name, not generic, written once, with a return type that is
+ * one type — not a type predicate, an array, a union of two types, a type
+ * parameter of the class or `this`. Null for anything else, and the call
+ * reads as before.
+ */
+function tsStaticReturnedType(cls: Node, name: string, at: UnresolvedRef, context: ResolutionContext): TsTypeRead | null {
+  const methods = tsClassMethods(cls, name, at, context, 0);
+  const method = methods.length === 1 && methods[0]!.isStatic ? methods[0]! : null;
+  if (!method) return null;
+  const lines = context.getFileLines?.(method.filePath) ?? context.readFile(method.filePath)?.split(/\r?\n/) ?? [];
+  const head = lines.slice(method.startLine - 1, method.startLine + 2).join('\n');
+  const written = head.match(new RegExp(`(?<![\\w$.])${escapeRegExp(name)}\\s*([<(])`, 'g')) ?? [];
+  if (written.length !== 1 || written[0]!.endsWith('<')) return null;
+  const signature = stripCommentsForRegex(method.signature ?? '', 'typescript').trim();
+  const close = signature.startsWith('(') ? jsCloseOf(signature, 0) : -1;
+  const annotation = close < 0 ? undefined : /^\s*:\s*([\s\S]*\S)\s*$/.exec(signature.slice(close + 1))?.[1];
+  const raw = tsOneWrittenType(annotation, context);
+  if (!raw) return null;
+  const owner = nodesAroundLine(context, method.filePath, method.startLine).find((n) => n.kind === 'class' && n.startLine <= method.startLine && n.endLine >= method.endLine);
+  if (owner && tsClassTypeParameter(owner, raw.split(/[.<\s]/)[0]!, context)) return null;
+  return { raw, file: method.filePath, language: method.language, line: method.startLine, from: [method.filePath], ...(annotation!.includes('<') ? { args: true } : {}) };
+}
+
+/**
+ * The one type a written return type names, as tsStaticReturnedType and
+ * tsMemberReturnedType take it: not a type predicate, an array, a union of
+ * two types, `this`, or a type whose members a lookup by its head misses
+ * (tsHidesMembers). Null for anything else, or for none written.
+ */
+function tsOneWrittenType(annotation: string | undefined, context: ResolutionContext): string | null {
+  if (annotation === undefined || /^(?:asserts\b|(?:this|[A-Za-z_$][\w$]*)\s+is\b)/.test(annotation) || tsHidesMembers(annotation, context)) return null;
+  const raw = new RegExp(`^${TS_ANNOTATED_TYPE}`).exec(annotation)?.[1];
+  return !raw || raw.endsWith(']') || !tsOneType(annotation, raw) || raw === 'this' ? null : raw;
+}
+
+/**
+ * The type a TS member `name` says it returns when called on a value of the
+ * type `typeName`, as `at`'s file writes that type (#3422): `const s =
+ * m.make()` with `m: Maker`. Read where that is exact, with
+ * tsStaticReturnedType's limits: the type declares the member once, as an
+ * instance method or a function-typed property, not generic, with a return
+ * type that is one type (tsOneWrittenType) and no type parameter of the
+ * declaring type. `owner` is the class or interface the name names
+ * (tsNamedType), when it names one: the method is its own or the nearest a
+ * supertype declares (tsMethodUpChain), a function-typed property its own.
+ * Otherwise the name is a type alias the file imports or declares: one that
+ * stands for a class or interface (tsAliasedType) is read as that, and any
+ * other for the member it declares itself (`type MakerFn = { make: () =>
+ * Shape }`). Null for anything else, and the local is untyped, as before.
+ */
+function tsMemberReturnedType(typeName: string, owner: Node | null, name: string, at: UnresolvedRef, context: ResolutionContext): TsTypeRead | null {
+  let type = owner;
+  let alias: Node | undefined;
+  if (!type) {
+    if (typeName.includes('.')) return null;
+    const file = tsImportedTypeFile(typeName, at, context) ?? at.filePath;
+    alias = nodesNamed(context, file, typeName).find((n) => n.name === typeName && n.kind === 'type_alias');
+    if (!alias) return null;
+    type = tsAliasedType(typeName, file, at, context);
+  }
+  const from = [...new Set([type?.filePath, alias?.filePath].filter((f): f is string => f !== undefined))];
+  const within = (n: Node, of: Node): boolean =>
+    n.filePath === of.filePath && n.startLine >= of.startLine && n.endLine <= of.endLine &&
+    n.qualifiedName.slice(0, Math.max(0, n.qualifiedName.lastIndexOf('::'))).split(/::|\./).pop() === of.name;
+  let member: Node | undefined;
+  let annotation: string | undefined;
+  if (type) {
+    if (!TS_MEMBER_OWNER_KINDS.has(type.kind)) return null;
+    const method = tsMethodUpChain(type, name, at, context, 0, true).method;
+    if (method) {
+      // Written once and not generic, as tsStaticReturnedType reads it; an accessor is no call.
+      if (fileMethodsNamed(method.filePath, name, context).filter((n) => n.qualifiedName === method.qualifiedName && !n.isStatic).length !== 1) return null;
+      const lines = context.getFileLines?.(method.filePath) ?? context.readFile(method.filePath)?.split(/\r?\n/) ?? [];
+      const head = lines.slice(method.startLine - 1, method.startLine + 2).join('\n');
+      const written = head.match(new RegExp(`(?<![\\w$.])${escapeRegExp(name)}\\s*\\??\\s*([<(])`, 'g')) ?? [];
+      if (written.length !== 1 || written[0]!.endsWith('<') || new RegExp(`\\b(?:get|set)\\s+${escapeRegExp(name)}\\s*\\(`).test(head)) return null;
+      const signature = stripCommentsForRegex(method.signature ?? '', 'typescript').trim();
+      const close = signature.startsWith('(') ? jsCloseOf(signature, 0) : -1;
+      annotation = close < 0 ? undefined : /^\s*:\s*([\s\S]*\S)\s*$/.exec(signature.slice(close + 1))?.[1];
+      member = method;
+    } else {
+      // A function-typed property the type itself declares: `make: () => Shape`,
+      // which the extractor writes as its type and then its name.
+      const properties = nodesNamed(context, type.filePath, name).filter((n) => n.name === name && n.kind === 'property' && !n.isStatic && within(n, type!));
+      if (properties.length !== 1) return null;
+      const signature = stripCommentsForRegex(properties[0]!.signature ?? '', 'typescript').trim();
+      const written = signature.endsWith(name) ? signature.slice(0, -name.length).trim() : '';
+      const close = written.startsWith('(') ? jsCloseOf(written, 0) : -1;
+      annotation = close < 0 ? undefined : /^\s*=>\s*([\s\S]*\S)\s*$/.exec(written.slice(close + 1))?.[1];
+      member = properties[0];
+    }
+  } else {
+    // An alias's own member, whose signature is its text: `make: () => Shape`, `make(): Shape`.
+    const members = fileMethodsNamed(alias!.filePath, name, context).filter((n) => within(n, alias!));
+    if (members.length !== 1) return null;
+    const signature = stripCommentsForRegex(members[0]!.signature ?? '', 'typescript').trim().replace(/[;,]$/, '').trim();
+    const lead = new RegExp(`^(?:readonly\\s+)?${escapeRegExp(name)}\\s*\\??\\s*(:\\s*)?\\(`).exec(signature);
+    const close = lead ? jsCloseOf(signature, lead[0].length - 1) : -1;
+    annotation = close < 0 ? undefined : (lead![1] ? /^\s*=>\s*([\s\S]*\S)\s*$/ : /^\s*:\s*([\s\S]*\S)\s*$/).exec(signature.slice(close + 1))?.[1];
+    member = members[0];
+  }
+  const raw = tsOneWrittenType(annotation, context);
+  if (!raw || !member) return null;
+  // A type parameter of the type that declares the member is whatever the receiver was written with.
+  const declaring = alias && !type ? alias
+    : nodesAroundLine(context, member.filePath, member.startLine).find((n) => TS_MEMBER_OWNER_KINDS.has(n.kind) && within(member!, n));
+  if (!declaring || tsClassTypeParameter(declaring, raw.split(/[.<\s]/)[0]!, context)) return null;
+  return { raw, file: member.filePath, language: member.language, line: member.startLine, from: [...new Set([member.filePath, ...from])], ...(annotation!.includes('<') ? { args: true } : {}) };
+}
+
+/**
+ * Whether the JS/TS value written at `at` is a call whose result is a value
+ * from outside the project, so no project method is a method of it (#2947):
+ * - a function the file imports from a package (`createRoot(el)` from
+ *   react-dom, `createServer()` from `net`);
+ * - a member of a module or value the file imports from one
+ *   (`net.createServer()`);
+ * - a method of one of the browser's own objects that the file doesn't bind
+ *   (`document.createElement('canvas')`, JS_OUTSIDE_HOST_OBJECTS);
+ * - a method of a parameter or local written with a type no project file
+ *   declares, with no type arguments (`canvas.getContext('2d')` on an
+ *   `HTMLCanvasElement`), past a non-null `!`;
+ * - a method of a local with no type written whose own value is one of these,
+ *   or a project call that says it returns such a type (`const canvas =
+ *   createCanvas()`, jsLocalHoldsOutsideValue), and that nothing assigns
+ *   before the call (#3444).
+ * Calls chained on such a call are that value's own, and what they give is
+ * from outside the project too (`document.createElement('canvas')
+ * .getContext('2d')!`). The whole value is the chain; a generic call
+ * (`get<Svc>(…)`), a JS built-in container's method, a link handed something
+ * of the project's (jsCallMayHandBack) and anything else is not read.
+ * `walk.from` is set to the other file the reading consulted, when it read
+ * one.
+ */
+function jsOutsideCallValue(file: JsScopeFile, at: number, where: UnresolvedRef, context: ResolutionContext, walk: JsOutsideWalk): boolean {
+  const { code } = file;
+  const text = code.slice(at, at + 300);
+  const lead = /^\s*/.exec(text)![0].length;
+  const called = /^([A-Za-z_$][\w$]*)(?:\s*\.\s*([A-Za-z_$][\w$]*))?\s*\(/.exec(text.slice(lead));
+  if (!called) return false;
+  const open = at + lead + called[0].length - 1;
+  const close = jsCloseOf(code, open);
+  if (close < 0) return false;
+  const [, head, member] = called;
+  if (JS_NOT_CALLEE.has(head!) || head === 'this' || head === 'super') return false;
+  if (jsCallMayHandBack(member ?? head!, code.slice(open + 1, close), context)) return false;
+  // The calls chained on it, each past a non-null `!` or through a `?.`.
+  let end = close + 1;
+  for (let links = 0; ; links++) {
+    const link = /^\s*!?\s*\??\.\s*([A-Za-z_$][\w$]*)\s*\(/.exec(code.slice(end, end + 200));
+    if (!link) break;
+    if (links >= JS_OUTSIDE_CHAIN_LINKS) return false;
+    const linkOpen = end + link[0].length - 1;
+    const linkClose = jsCloseOf(code, linkOpen);
+    if (linkClose < 0 || jsCallMayHandBack(link[1]!, code.slice(linkOpen + 1, linkClose), context)) return false;
+    end = linkClose + 1;
+  }
+  if (!JS_WHOLE_VALUE_END.test(code.slice(end, end + 200).replace(/^\s*!/, ''))) return false;
+  const local = jsBindingAt(head!, file, at);
+  if (!local) {
+    return isOutOfRepoBinding(head!, where, context) ||
+      (member !== undefined && JS_OUTSIDE_HOST_OBJECTS.has(head!) && isBrowserHostGlobal(head!, where, context));
+  }
+  if (!member) return false;
+  const reading = jsBindingReading(head!, local, file);
+  if (!reading) return jsLocalHoldsOutsideValue(head!, local, file, at, where, context, walk);
+  const raw = reading.raw.trim();
+  if (!/^[A-Za-z_$][\w$]*$/.test(raw) || JS_BUILT_INS.has(raw) || TS_PRIMITIVE_TYPES.has(raw)) return false;
+  // A type written with type arguments (`ReadonlyMap<Language, Rules>`) may hand one back: read as before.
+  if (new RegExp(`(?:\\bnew\\s+|:\\s*)${escapeRegExp(raw)}\\s*<`).test(code.slice(local.at, local.at + 300))) return false;
+  return tsImportedTypeFile(raw, where, context) === undefined && isUndeclaredTypeName(raw, where, context);
+}
+
+/** How far a reading of an outside value has gone through locals' own values, whether it ran out, and the other file it read. */
+type JsOutsideWalk = { depth: number; capped: boolean; from?: string };
+
+/** How many locals' own values an outside value is followed through: `context` from `canvas` from `createCanvas()`. */
+const JS_OUTSIDE_VALUE_DEPTH = 4;
+
+/** How many calls may be chained on the first of an outside value. */
+const JS_OUTSIDE_CHAIN_LINKS = 8;
+
+/**
+ * The browser's objects whose methods are the browser's own, so that what
+ * one returns is too: `document.createElement(…)`, `navigator.…`. Not the
+ * global object under its names (`window`, `self`, `globalThis`), whose
+ * members include whatever a project hangs on it.
+ */
+const JS_OUTSIDE_HOST_OBJECTS: ReadonlySet<string> = new Set(
+  [...JS_BROWSER_HOST_GLOBALS].filter((name) => name !== 'window' && name !== 'self' && name !== 'globalThis'));
+
+/**
+ * Whether a call from outside the project may hand back something of the
+ * project's, by what it is handed: a container's lookup of a class
+ * (`moduleRef.get(Service)`, `TestBed.inject(Service)`,
+ * `accessor.get(IEditorService)`), a context (`useContext(StoreContext)`),
+ * or a hook's callback whose result it returns (`useMemo(() => new Store(),
+ * [])`). Such a call is read as before.
+ */
+function jsCallMayHandBack(name: string, argText: string, context: ResolutionContext): boolean {
+  if (/^use[A-Z]/.test(name) && /=>|\bfunction\b/.test(argText)) return true;
+  const args: string[] = [];
+  for (let depth = 0, from = 0, i = 0; i <= argText.length; i++) {
+    const c = argText[i];
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if ((c === ',' && depth === 0) || i === argText.length) {
+      args.push(argText.slice(from, i));
+      from = i + 1;
+    }
+  }
+  return args.some((a) => /^\s*[A-Z][\w$]*\s*$/.test(a) &&
+    context.getNodesByName(a.trim()).some((n) => n.qualifiedName === n.name && n.kind !== 'import' && n.kind !== 'file'));
+}
+
+/**
+ * Whether the local `name`, bound at `site` with no type written, holds a
+ * value from outside the project where it is used at `at` (#3444): its
+ * declaration's whole value is an outside call (jsOutsideCallValue: `const
+ * canvas = document.createElement('canvas')`), or a project call whose
+ * result the checker types (tsValueType) as a type no project file declares,
+ * written with no type arguments (`const canvas = createCanvas()`, declared
+ * `(): HTMLCanvasElement`), and nothing assigns the local between there and
+ * the use. Read once per binding, unless the walk ran out of depth below it.
+ */
+function jsLocalHoldsOutsideValue(
+  name: string, site: JsBindingSite, file: JsScopeFile, at: number, where: UnresolvedRef, context: ResolutionContext, walk: JsOutsideWalk,
+): boolean {
+  if (site.kind !== 'declaration') return false;
+  if (site.outside === undefined) {
+    if (walk.depth >= JS_OUTSIDE_VALUE_DEPTH) {
+      walk.capped = true;
+      return false;
+    }
+    JS_DECLARATION_HEAD.lastIndex = site.at;
+    const head = JS_DECLARATION_HEAD.exec(file.code);
+    if (!head || head[1] !== name) return false;
+    const valueAt = site.at + head[0].length;
+    const inner: JsOutsideWalk = { depth: walk.depth + 1, capped: false };
+    let is = jsOutsideCallValue(file, valueAt, where, context, inner);
+    if (!is && !inner.capped) {
+      const read = tsValueType(file, valueAt, where, context, { depth: 0, capped: false }, true);
+      if (read && !read.args && /^[A-Za-z_$][\w$]*$/.test(read.raw) && !JS_BUILT_INS.has(read.raw) && !TS_PRIMITIVE_TYPES.has(read.raw)) {
+        const there: UnresolvedRef = { ...where, filePath: read.file, language: read.language };
+        is = tsImportedTypeFile(read.raw, there, context) === undefined && isUndeclaredTypeName(read.raw, there, context);
+        if (is) inner.from = [read.file, ...read.from].find((f) => f !== where.filePath);
+      }
+    }
+    if (inner.capped) {
+      walk.capped = true;
+      return false;
+    }
+    site.outside = { is, valueAt, ...(inner.from ? { from: inner.from } : {}) };
+  }
+  if (!site.outside.is || jsAssignedBetween(name, site, file, site.outside.valueAt, at)) return false;
+  walk.from ??= site.outside.from;
+  return true;
+}
+
+/**
+ * A JS/TS receiver whose binding in scope at the call is a `const`/`let`/`var`
+ * with no type written that a call of a value from outside the project
+ * initializes (jsOutsideCallValue): the line of that binding, and the other
+ * file the reading consulted when it read one; or null.
+ */
+function jsOutsideValueBinding(name: string, ref: UnresolvedRef, context: ResolutionContext): { line: number; from?: string } | null {
+  if (!jsReceiverCandidates(ref.filePath, ref.language, context).calls.has(name)) return null;
+  const file = jsScopeFile(ref.filePath, context);
+  if (!file) return null;
+  const site = jsBindingAt(name, file, (file.lineStarts[ref.line - 1] ?? file.code.length) + ref.column);
+  if (!site || site.kind !== 'declaration') return null;
+  JS_DECLARATION_HEAD.lastIndex = site.at;
+  const head = JS_DECLARATION_HEAD.exec(file.code);
+  if (!head || head[1] !== name) return null;
+  const walk: JsOutsideWalk = { depth: 0, capped: false };
+  return jsOutsideCallValue(file, site.at + head[0].length, ref, context, walk)
+    ? { line: jsLineOf(file, site.at), ...(walk.from ? { from: walk.from } : {}) } : null;
+}
+
+/**
+ * The type a declaration's whole value is cast to on its line, `= fn as
+ * Matcher;` (`rest` starting at the `=`), as the checker reads it (#3035): a
+ * plain type name, no type arguments. Null for anything else.
+ */
+function jsCastValueType(rest: string): string | null {
+  return /^\s*=\s*[^;\n]*?\sas\s+([A-Z][\w.$]*)\s*;?[ \t]*(?:\r?\n|$)/.exec(rest)?.[1] ?? null;
+}
+
+/**
+ * A TS local cast where it is declared, `const matcher = fn as Matcher;`,
+ * with no type written: the type it is cast to, read at its binding in scope
+ * at the call (#3035). Null for anything else.
+ */
+function jsCastLocalReading(name: string, ref: UnresolvedRef, context: ResolutionContext): JsBindingReading | null {
+  const file = jsScopeFile(ref.filePath, context);
+  if (!file) return null;
+  const site = jsBindingAt(name, file, (file.lineStarts[ref.line - 1] ?? file.code.length) + ref.column);
+  if (!site || site.kind !== 'declaration') return null;
+  JS_DECLARATION_HEAD.lastIndex = site.at;
+  const head = JS_DECLARATION_HEAD.exec(file.code);
+  if (!head || head[1] !== name) return null;
+  const eq = site.at + head[0].lastIndexOf('=');
+  const raw = jsCastValueType(file.code.slice(eq, eq + 400));
+  const type = raw ? normalizeInferredTypeName(raw) : null;
+  return raw && type ? { type, raw, line: jsLineOf(file, site.at) } : null;
+}
+
+/** `if (!x.m())`, `if (x.m())`, `if (!f(x))`, `if (f(x))`: a type guard's whole condition, the name it tests and the guard captured. */
+const JS_GUARD_CONDITION = /\bif\s*\(\s*!?\s*(?:([A-Za-z_$][\w$]*)\s*\.\s*([A-Za-z_$][\w$]*)\s*\(\s*\)|([A-Za-z_$][\w$]*)\s*\(\s*([A-Za-z_$][\w$]*)\s*\))\s*\)/g;
+
+/** Per context and file: the names a guard's condition tests, each with the guards that test it (jsGuardedNames). */
+const JS_GUARDED_NAMES = new WeakMap<ResolutionContext, Map<string, Map<string, Set<string>>>>();
+
+/** Per context: whether a method or function of a name declares a type predicate (`): x is T`, `): this is T`). */
+const TS_TYPE_GUARD_NAMES = new WeakMap<ResolutionContext, Map<string, boolean>>();
+
+const TS_PREDICATE_SIGNATURE = /\)\s*:\s*(?:this|[A-Za-z_$][\w$]*)\s+is\s/;
+
+/**
+ * The names a JS/TS file tests in an `if` whose whole condition is a call of
+ * a type guard, read off the raw text, each with the guards' names: those a
+ * project method or function declares with a type predicate.
+ */
+function jsGuardedNames(filePath: string, context: ResolutionContext): Map<string, Set<string>> {
+  let files = JS_GUARDED_NAMES.get(context);
+  if (!files) JS_GUARDED_NAMES.set(context, (files = new Map()));
+  let names = files.get(filePath);
+  if (names) return names;
+  names = new Map();
+  let guards = TS_TYPE_GUARD_NAMES.get(context);
+  if (!guards) TS_TYPE_GUARD_NAMES.set(context, (guards = new Map()));
+  for (const m of jsReaderText(filePath, context).matchAll(JS_GUARD_CONDITION)) {
+    const tested = m[1] ?? m[4]!;
+    const guard = m[2] ?? m[3]!;
+    let isGuard = guards.get(guard);
+    if (isGuard === undefined) {
+      isGuard = context.getNodesByName(guard).some((n) => (n.kind === 'method' || n.kind === 'function') && TS_PREDICATE_SIGNATURE.test(n.signature ?? ''));
+      guards.set(guard, isGuard);
+    }
+    if (!isGuard) continue;
+    let set = names.get(tested);
+    if (!set) names.set(tested, (set = new Set()));
+    set.add(guard);
+  }
+  if (files.size >= 64) files.delete(files.keys().next().value!);
+  files.set(filePath, names);
+  return names;
+}
+
+/**
+ * An `if` that tests a name with a call that can be a type guard, in a
+ * JS/TS file's code: where it starts (`at`) and ends (`end`, past its
+ * then-branch), whether its condition is negated, the guard (`x.method()`
+ * or `fn(x)`, `fnAt` its `(`), the then-branch's extent, whether that
+ * branch only leaves (`return …;` or `throw …;`), and whether an `else`
+ * follows.
+ */
+interface JsGuard {
+  at: number; end: number; negated: boolean; method?: string; fn?: string; fnAt: number;
+  thenFrom: number; thenTo: number; exits: boolean; elseAfter: boolean;
+  /** What the guard narrows to, per declared type (jsGuardNarrows). */
+  resolved?: Map<string, JsReadElsewhere | null>;
+}
+
+/** A name's guards in a scope file, in order, read once per file and name (`file.guards`). */
+function jsGuardsOf(name: string, file: JsScopeFile): JsGuard[] {
+  const byName = (file.guards ??= new Map());
+  const known = byName.get(name);
+  if (known) return known;
+  const { code } = file;
+  const n = escapeRegExp(name);
+  const re = new RegExp(`\\bif\\s*\\(\\s*(!\\s*)?(?:(?<![\\w$.])${n}\\s*\\.\\s*([A-Za-z_$][\\w$]*)\\s*\\(\\s*\\)|([A-Za-z_$][\\w$]*)\\s*\\(\\s*${n}\\s*\\))\\s*\\)`, 'g');
+  const guards: JsGuard[] = [];
+  for (const m of code.matchAll(re)) {
+    let i = m.index! + m[0].length;
+    while (i < code.length && WHITESPACE.test(code[i]!)) i++;
+    let thenTo: number;
+    let body: string;
+    if (code[i] === '{') {
+      thenTo = jsCloseOf(code, i, 200_000);
+      if (thenTo < 0) continue;
+      body = code.slice(i + 1, thenTo);
+    } else {
+      let depth = 0;
+      for (thenTo = i; thenTo < code.length; thenTo++) {
+        const c = code[thenTo]!;
+        if (c === '(' || c === '[' || c === '{') depth++;
+        else if ((c === ')' || c === ']' || c === '}') && --depth < 0) break;
+        else if (c === ';' && depth === 0) break;
+      }
+      if (code[thenTo] !== ';') continue;
+      body = code.slice(i, thenTo);
+    }
+    const end = thenTo + 1;
+    guards.push({
+      at: m.index!, end, negated: !!m[1], method: m[2], fn: m[3],
+      fnAt: m[3] ? code.indexOf('(', m.index! + m[0].indexOf(m[3], 3)) : -1,
+      thenFrom: i, thenTo, exits: /^\s*(?:return\b[^;{}]*|throw\b[^;{}]*);?\s*$/.test(body),
+      elseAfter: /^\s*else\b/.test(code.slice(end, end + 40)),
+    });
+  }
+  byName.set(name, guards);
+  return guards;
+}
+
+/**
+ * Whether a function — an arrow, a `function`, a method's body — starts in
+ * `code[from..to)` and holds `to`, so a guard before it doesn't narrow there.
+ */
+function jsFunctionHolds(file: JsScopeFile, from: number, to: number): boolean {
+  const { code } = file;
+  const ends = (file.arrowEnds ??= new Map());
+  for (let a = code.indexOf('=>', from); a !== -1 && a < to; a = code.indexOf('=>', a + 2)) {
+    let end = ends.get(a);
+    if (end === undefined) ends.set(a, (end = jsBodyEnd(code, a + 2)));
+    if (end >= to) return true;
+  }
+  for (const m of code.slice(from, to).matchAll(/(?<![\w$.])function\b/g)) {
+    const brace = code.indexOf('{', from + m.index!);
+    if (brace >= 0 && brace < to && jsBlockEnd(code, brace + 1) >= to) return true;
+  }
+  // A block after a parameter list a name heads (`render() {`, `get x() {`), not a control-flow head's.
+  for (let s = jsScopeAt(file, to); s > 0 && file.scopes[s]!.start >= from; s = file.scopes[s]!.parent) {
+    const close = jsPrevNonSpace(code, file.scopes[s]!.start);
+    if (code[close] !== ')') continue;
+    let depth = 0;
+    let open = close;
+    for (; open >= 0; open--) {
+      if (code[open] === ')') depth++;
+      else if (code[open] === '(' && --depth === 0) break;
+    }
+    const head = jsWordEndingAt(code, jsPrevNonSpace(code, open)).word;
+    if (head !== '' && !/^(?:if|for|while|switch|catch|with)$/.test(head)) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether the binding `site` of `name` is assigned in `code[from..to)`: `=`,
+ * a compound `+=`, `++`/`--`, or a `for … of/in` head. The binding's
+ * assignments are found once, in its extent (`site.assigns`).
+ */
+function jsAssignedBetween(name: string, site: JsBindingSite, file: JsScopeFile, from: number, to: number): boolean {
+  if (!site.assigns) {
+    const n = escapeRegExp(name);
+    const re = new RegExp(`(?<![\\w$.])${n}\\s*(?:(?:[-+*/%&|^]|\\*\\*|<<|>>>?|&&|\\|\\||\\?\\?)?=(?![=>])|\\+\\+|--|\\s(?:of|in)\\b)|(?:\\+\\+|--)\\s*${n}(?![\\w$])`, 'g');
+    const start = Math.max(0, site.from);
+    site.assigns = Array.from(file.code.slice(start, site.to + 1).matchAll(re), (m) => start + m.index!);
+  }
+  return site.assigns.some((at) => at >= from && at < to);
+}
+
+/**
+ * Whether the TS/JS class or interface `sub` is `sup` or extends it, through
+ * the supertypes each one's head names as its file names them (tsNamedType).
+ */
+function tsIsSubtypeOf(sub: Node, sup: Node, at: UnresolvedRef, context: ResolutionContext): boolean {
+  const seen = new Set<string>();
+  const todo = [sub];
+  while (todo.length > 0 && seen.size < 64) {
+    const cls = todo.pop()!;
+    if (cls.id === sup.id) return true;
+    if (seen.has(cls.id)) continue;
+    seen.add(cls.id);
+    for (const written of tsHeadSupertypes(cls, context) ?? []) {
+      const base = tsNamedType(written, cls, at, context);
+      if (base && base !== 'outside') todo.push(base);
+    }
+  }
+  return false;
+}
+
+/** The class or interface `type` names as `at`'s file names it: its own declaration, or the one its import leads to. */
+function tsTypeNode(type: string, raw: string | undefined, at: UnresolvedRef, context: ResolutionContext): Node | null {
+  const file = tsImportedTypeFile(raw ?? type, at, context) ?? at.filePath;
+  const own = tsTypeDeclaredIn(file, type, context);
+  if (own) return own;
+  const named = tsNamedType((raw ?? type).replace(/\s*<[\s\S]*$/, ''), { filePath: at.filePath, language: at.language, id: '' }, at, context);
+  return named && named !== 'outside' ? named : null;
+}
+
+/**
+ * A TS/JS receiver a type guard narrows where the call is, as the checker
+ * narrows it: after `if (!editor.hasModel()) { return; }`, in the block
+ * that holds the call, `editor` is what `hasModel(): this is
+ * IActiveCodeEditor` says, and so inside `if (editor.hasModel()) { … }`;
+ * a guard function narrows its argument the same way, `if (isCodeEditor(x))`
+ * with `isCodeEditor(thing: unknown): thing is ICodeEditor`. Read only for
+ * those shapes, where the guard's call is the whole condition and the
+ * receiver's binding is the same at both, no assignment to it and no
+ * function boundary between them, and the guarded type is the receiver's
+ * declared one or narrower (`t0`, read for the binding in scope: by a reader
+ * of its own, `typedBinding`, or by the scan on the binding's line). A guard
+ * method is the one the receiver's type has (tsKnownTypeCall). Null for
+ * anything else; the receiver keeps its type.
+ */
+function jsNarrowedReading(
+  name: string, t0: string | null, t0Raw: string | undefined, t0Line: number | undefined, typedBinding: boolean,
+  at: UnresolvedRef, ref: UnresolvedRef, context: ResolutionContext,
+): JsReadElsewhere | null {
+  if (!jsGuardedNames(ref.filePath, context).has(name)) return null;
+  if (t0 && (t0.endsWith(']') || /[^\w$.]/.test(t0))) return null;
+  const file = jsScopeFile(ref.filePath, context);
+  if (!file) return null;
+  const { code } = file;
+  const callAt = (file.lineStarts[ref.line - 1] ?? code.length) + ref.column;
+  const site = jsBindingAt(name, file, callAt);
+  if (!site) return null;
+  if (t0 && !typedBinding && t0Line !== jsLineOf(file, site.at)) return null;
+  let guard: JsGuard | undefined;
+  for (const g of jsGuardsOf(name, file)) {
+    if (g.at >= callAt) break;
+    const scope = file.scopes[jsScopeAt(file, g.at)]!;
+    const applies = g.negated
+      ? g.exits && !g.elseAfter && callAt >= g.end && callAt <= scope.end
+      : callAt > g.thenFrom && callAt < g.thenTo;
+    if (applies) guard = g;
+  }
+  if (!guard || jsBindingAt(name, file, guard.at) !== site) return null;
+  if (jsAssignedBetween(name, site, file, guard.at, callAt) || jsFunctionHolds(file, guard.negated ? guard.end : guard.thenFrom, callAt)) return null;
+  // What the guard narrows the binding's type to, read once per guard and type.
+  const key = `${t0 ?? ''}\0${t0Raw ?? ''}\0${at.filePath}`;
+  const resolved = (guard.resolved ??= new Map());
+  let narrowedTo = resolved.get(key);
+  if (narrowedTo === undefined) {
+    narrowedTo = jsGuardNarrows(guard, t0, t0Raw, at, site, file, ref, context);
+    resolved.set(key, narrowedTo);
+  }
+  return narrowedTo;
+}
+
+/** The narrowing jsNarrowedReading reads for one guard of a binding whose declared type is `t0` (null: unknown). */
+function jsGuardNarrows(
+  guard: JsGuard, t0: string | null, t0Raw: string | undefined, at: UnresolvedRef, site: JsBindingSite, file: JsScopeFile,
+  ref: UnresolvedRef, context: ResolutionContext,
+): JsReadElsewhere | null {
+  // The guard's declaration, and the type its predicate names.
+  let declaration: Node | null | undefined;
+  let predicate: RegExpExecArray | null = null;
+  if (guard.method) {
+    if (!t0) return null;
+    const known = tsKnownTypeCall(t0, tsImportedTypeFile(t0Raw ?? t0, at, context) ?? at.filePath, guard.method, ref, at, context, 0.9, true);
+    declaration = known ? context.getNodeById?.(known.targetNodeId) : null;
+    if (!declaration || declaration.kind !== 'method') return null;
+    predicate = /^\(\s*\)\s*:\s*this\s+is\s+([\s\S]+)$/.exec(stripCommentsForRegex(declaration.signature ?? '', 'typescript').trim());
+  } else {
+    // A guard function generic in nothing, whose predicate names its first parameter, the one the receiver fills.
+    declaration = jsCalledFunction(guard.fn!, guard.fnAt, file, ref, context);
+    if (!declaration || tsFunctionTypeParameterNames(declaration, context)?.size !== 0) return null;
+    const signature = stripCommentsForRegex(declaration.signature ?? '', 'typescript').trim();
+    const close = signature.startsWith('(') ? jsCloseOf(signature, 0) : -1;
+    const first = close < 0 ? undefined : tsTopLevelParts(signature.slice(1, close))?.[0];
+    const param = first ? /^([A-Za-z_$][\w$]*)\s*\??\s*:/.exec(first)?.[1] : undefined;
+    if (!param || param === 'this') return null;
+    predicate = new RegExp(`^\\s*:\\s*${escapeRegExp(param)}\\s+is\\s+([\\s\\S]+)$`).exec(signature.slice(close + 1));
+  }
+  // The type the predicate names: one type (`IActiveCodeEditor`), or one with type arguments (`OkImpl<T>`), read by its
+  // name as a written annotation's is, since the arguments don't change which declaration a member call reaches.
+  const written = predicate?.[1]!.trim();
+  const raw = written && !tsHidesMembers(written, context)
+    ? new RegExp(`^${TS_ANNOTATED_TYPE}\\s*$`).exec(written)?.[1] ?? tsGenericTypeName(written)
+    : undefined;
+  const type = raw && !raw.endsWith(']') ? normalizeInferredTypeName(raw) : null;
+  if (!raw || !type || !declaration) return null;
+  const guardAt: UnresolvedRef = { ...ref, filePath: declaration.filePath, language: declaration.language };
+  const narrowed = tsTypeNode(type, raw, guardAt, context);
+  if (!narrowed) return null;
+  // Narrower than the receiver's declared type, or no narrowing the checker does.
+  if (t0) {
+    const declared = tsTypeNode(t0, t0Raw, at, context);
+    if (!declared || declared.id === narrowed.id || !tsIsSubtypeOf(narrowed, declared, guardAt, context)) return null;
+  }
+  return {
+    type,
+    raw,
+    line: declaration.startLine,
+    file: declaration.filePath,
+    language: declaration.language,
+    bound: jsLineOf(file, site.at),
+    from: declaration.filePath === ref.filePath ? [] : [declaration.filePath],
+  };
+}
+
+/**
+ * Whether a TS type as written is the one type its leading name `raw` names:
+ * `raw` alone or with its type arguments (`Result<T, E>`), beside at most
+ * `null` and `undefined` (`Foo | undefined`). A union of two types (`Foo |
+ * Bar`), an intersection or anything else after the name is no one type: the
+ * checker answers a call on it with each member's declaration, or another.
+ */
+function tsOneType(text: string, raw: string): boolean {
+  const members: string[] = [];
+  let depth = 0;
+  let from = 0;
+  for (let i = 0; i <= text.length; i++) {
+    const c = text[i];
+    if (c === '<' || c === '(' || c === '{' || c === '[') depth++;
+    else if ((c === '>' && text[i - 1] !== '=') || c === ')' || c === '}' || c === ']') depth--;
+    else if (i === text.length || (c === '|' && depth === 0)) {
+      const member = text.slice(from, i).trim();
+      if (member !== '') members.push(member);
+      from = i + 1;
+    }
+  }
+  const types = members.filter((m) => m !== 'null' && m !== 'undefined');
+  return types.length === 1 && (types[0] === raw || tsGenericTypeName(types[0]!) === raw);
+}
+
+/**
+ * The name of a TS type written as one named type with type arguments
+ * (`OkImpl<T>`, `Map<K, Array<V>>`) when that is all of `text`: no union,
+ * intersection or array around it. Undefined otherwise.
+ */
+function tsGenericTypeName(text: string): string | undefined {
+  const head = /^([A-Z][\w.$]*)\s*</.exec(text);
+  if (!head) return undefined;
+  let depth = 0;
+  for (let i = head[0].length - 1; i < text.length; i++) {
+    const c = text[i];
+    if (c === '<') depth++;
+    else if (c === '>' && text[i - 1] !== '=' && --depth === 0) return text.slice(i + 1).trim() === '' ? head[1] : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Whether a type read for a receiver has members this can't see: one with
+ * type arguments whose head is no class, interface or alias of the project,
+ * like the utility types `Pick<DisposableStore, 'add'>` and `Omit<…>`, which
+ * keep members of their argument that a lookup by the head (`Pick`) misses.
+ */
+function tsHidesMembers(raw: string, context: ResolutionContext): boolean {
+  const head = /^([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*</.exec(raw)?.[1];
+  if (!head) return false;
+  const last = head.slice(head.lastIndexOf('.') + 1);
+  return !context.getNodesByName(last).some((n) => ESM_FAMILY.has(n.language) && (TS_MEMBER_OWNER_KINDS.has(n.kind) || n.kind === 'type_alias'));
+}
+
+/** `hit` carrying the files its receiver's type was read from besides the call's own (`typeFrom`), when there are any. */
+function withTypeFrom(hit: ResolvedRef | null, from: string[] | undefined): ResolvedRef | null {
+  if (!hit || !from || from.length === 0) return hit;
+  return { ...hit, metadata: { ...hit.metadata, typeFrom: [...new Set(from)].sort() } };
 }
 
 /**
@@ -24210,14 +29975,31 @@ function matchPythonElementCall(ref: UnresolvedRef, context: ResolutionContext):
 }
 
 /**
- * Try to resolve by method name on a class/object
+ * Try to resolve by method name on a class/object. A TS/JS call whose
+ * receiver a reader typed in another file, and which the guesses answer
+ * because that type had no such method, records that file too (`typeFrom`):
+ * what the guesses stood in for was read there.
  */
-export function matchMethodCall(
+export function matchMethodCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
+  const read: { from?: string[] } = {};
+  const hit = matchMethodCallOn(ref, context, read);
+  return read.from ? withTypeFrom(hit, read.from) : hit;
+}
+
+/** `readers`: whether the TS/JS binding readers (jsReceiverReadElsewhere, jsNarrowedReading) type the receiver. */
+function matchMethodCallOn(
   ref: UnresolvedRef,
-  context: ResolutionContext
+  context: ResolutionContext,
+  read: { from?: string[] },
+  readers = true,
 ): ResolvedRef | null {
   if (ref.language === 'python' && ref.referenceKind === 'calls' && /\]\.\w+$/.test(ref.referenceName)) {
     return matchPythonElementCall(ref, context);
+  }
+  // A C# call on a literal (`"hi".Shout()`): an extension method of its type, or nothing.
+  if (ref.language === 'csharp') {
+    const literal = matchCsharpLiteralCall(ref, context);
+    if (literal !== undefined) return literal;
   }
   // Parse method call patterns like "obj.method" or "Class::method". The method
   // part allows trailing `:` keywords so Objective-C selectors resolve
@@ -24413,6 +30195,13 @@ export function matchMethodCall(
   let javaDeclared: ReturnType<typeof javaReceiverDeclaredType> | undefined;
   // A declaration read for the receiver, so its name names no class (Strategy 2).
   let declaredReceiver = false;
+  // A Python receiver that names a `def` where the call reads it: the name is
+  // the function's, and says nothing of a class (Strategy 2, Strategy 3's scoring).
+  let pythonDefReceiver = false;
+  // The TS/JS type the receiver is declared with, when its member of the
+  // method's name is a property (tsPropertyOwner): Strategy 3 guesses only
+  // among the classes that extend or implement it.
+  let propertyOwner: Node | null = null;
   // A C# keyword type: an extension method is the only project method it has.
   let csharpBuiltInReceiver = false;
   if (inferableReceiver) {
@@ -24430,6 +30219,14 @@ export function matchMethodCall(
       ref.language === 'cpp'
         ? inferCppReceiverType(objectOrClass!, ref, context, 0, cppDecl)
         : inferLocalReceiverType(objectOrClass!, ref, context, decl));
+    // A Python local built through a module (`client = pkg.b.AsyncClient()`) is
+    // of the class that path names, which its last name alone doesn't pick: the
+    // project may have another `AsyncClient` in another module (#2957).
+    if (ref.language === 'python' && dotMatch && inferredType && decl.raw && /^[a-z_]\w*\./.test(decl.raw)) {
+      const cls = pythonRefClass(decl.raw, ref, context);
+      const method = cls ? pythonClassMethod(cls, methodName!, ref, context) : null;
+      if (method) return { original: ref, targetNodeId: method.id, confidence: 0.9, resolvedBy: 'instance-method' };
+    }
     // Read on another line than the binding the call sees, it is another
     // binding's type: the strategies below guess, unless no project type has
     // that name — as before the binding was read.
@@ -24487,6 +30284,33 @@ export function matchMethodCall(
     // `subprocess.run(…)` after `import subprocess`: a function of a module
     // from outside the project, not a same-named project method (#2599).
     if (!inferredType && ref.language === 'python' && dotMatch && isPythonOutsideModuleReceiver(objectOrClass!, ref, context)) return null;
+    // A local or parameter the calling def binds, which no pattern above typed:
+    // the class every binding of it gives (pythonLocalClass), read from a
+    // factory's or another local's method's `-> T` too (`made = make(q)`, `s =
+    // store.stage()`). A builtin or a class from outside the project has no
+    // project method; unknown or contested, the strategies below guess as
+    // before (#3038, #3240).
+    if (!inferredType && ref.language === 'python' && dotMatch && /^[A-Za-z_]\w*$/.test(objectOrClass!) &&
+        objectOrClass !== 'self' && objectOrClass !== 'cls') {
+      const typed = matchPythonLocalClassCall(objectOrClass!, methodName!, ref, context);
+      if (typed !== undefined) return typed;
+      // A receiver that names a `def` is what the def's decorator made of the
+      // function: the class a project decorator's `-> T` names, when it has
+      // one such decorator (#3445). Any other def is a function, or whatever
+      // its decorators return, and a class that only shares a word with the
+      // function's name is no likelier for it: click's `cli.invoke(ctx)` on a
+      // decorated `def cli` reached `CliRunner.invoke`.
+      const read = new Set<string>();
+      const made = pythonDefReceiverClass(objectOrClass!, ref, context, read);
+      if (made === 'runtime') return null;
+      if (made === 'unread') pythonDefReceiver = true;
+      else if (made) {
+        const hit = pythonMethodOnClass(made, methodName!, ref, context, read) ?? pythonSubclassMethod(made, methodName!, ref, context);
+        if (!hit) return null;
+        read.delete(ref.filePath);
+        return read.size > 0 ? { ...hit, metadata: { typeFrom: [...read].sort() } } : hit;
+      }
+    }
     // A module-level instance of this file — `_svc = SceneService()` — called
     // from a function: the method its class has or inherits (#2582), as for a
     // method value through the same global (#2074). Otherwise the call goes on
@@ -24532,6 +30356,52 @@ export function matchMethodCall(
       if (bound === null) return null;
       if (bound !== undefined) inferredType = bound;
     }
+    // A TS/JS receiver its binding types through another declaration's
+    // signature (jsReceiverReadElsewhere): a callback's parameter its
+    // function writes no type for has the type its callee gives it, and a
+    // local a call initializes what the called function returns. The names
+    // are the file's that writes the type (`typedAt`). The scan above reads
+    // the name's lines with no scope, so a type it read above the binding is
+    // another binding's, one this hides: a test file's `(editor) =>` below
+    // another helper's `editor: ICodeEditor`. One it read from the binding's
+    // line on, an assignment to it, is left to decide.
+    let typedAt: UnresolvedRef | undefined;
+    let typedFrom: string[] | undefined;
+    // A TS/JS receiver written as a plain name the file doesn't import: the
+    // one the binding readers below read. They name callees and types through
+    // the file's imports, so a context that keeps none (a bare test context)
+    // reads receivers as before.
+    const readersOn = readers && typeof context.getImportMappings === 'function';
+    const jsPlainReceiver = !!dotMatch && /^[A-Za-z_$][\w$]*$/.test(objectOrClass!) &&
+      (ref.language === 'typescript' || ref.language === 'tsx' || ref.language === 'javascript' || ref.language === 'jsx') &&
+      objectOrClass !== 'this' && objectOrClass !== 'super' && !isImportBinding(objectOrClass!, ref, context);
+    if (jsPlainReceiver && readersOn) {
+      const reading = nmTimedT('mc-jselsewhere', ref, () => jsReceiverReadElsewhere(objectOrClass!, ref, context));
+      if (reading && (!inferredType || decl.line === undefined || decl.line < reading.bound)) {
+        inferredType = reading.type;
+        decl.raw = reading.raw;
+        decl.line = reading.line;
+        decl.file = reading.file;
+        typedAt = { ...ref, filePath: reading.file, language: reading.language };
+        typedFrom = reading.from;
+      }
+    }
+    // A local a library call initializes holds the library's value (#2947):
+    // `createRoot(el)` from react-dom, `net.createServer()`,
+    // `canvas.getContext('2d')!` on an `HTMLCanvasElement`. No project method
+    // is the call's, whatever shares its name.
+    if (jsPlainReceiver && readersOn && typedAt === undefined) {
+      const outside = nmTimedT('mc-jsoutside', ref, () => jsOutsideValueBinding(objectOrClass!, ref, context));
+      if (outside !== null && (!inferredType || decl.line === undefined || decl.line < outside.line)) return null;
+      // A local cast where it is declared, `const matcher = fn as Matcher;`,
+      // has the type it is cast to (#3035).
+      const cast = inferredType ? null : jsCastLocalReading(objectOrClass!, ref, context);
+      if (cast) {
+        inferredType = cast.type;
+        decl.raw = cast.raw;
+        decl.line = cast.line;
+      }
+    }
     const awaited = !inferredType && ESM_FAMILY.has(ref.language)
       ? inferEsmAwaitedCallType(objectOrClass!, ref, context) : null;
     if (awaited) {
@@ -24543,15 +30413,27 @@ export function matchMethodCall(
     // null`, a `let popupRoot: Root` in the function around the one calling,
     // or an outer function's typed parameter types it, as the calling
     // function's own declaration would.
-    if (!inferredType && !awaited && dotMatch && /^[A-Za-z_$][\w$]*$/.test(objectOrClass!) &&
-        (ref.language === 'typescript' || ref.language === 'tsx' || ref.language === 'javascript' || ref.language === 'jsx') &&
-        objectOrClass !== 'this' && objectOrClass !== 'super' && !isImportBinding(objectOrClass!, ref, context) &&
-        isLocallyBoundJsName(objectOrClass!, ref.filePath, context)) {
+    if (!inferredType && !awaited && jsPlainReceiver && isLocallyBoundJsName(objectOrClass!, ref.filePath, context)) {
       const reading = nmTimedT('mc-jsbinding', ref, () => jsReceiverBindingReading(objectOrClass!, ref, context));
       if (reading) {
         inferredType = reading.type;
         decl.raw = reading.raw;
         decl.line = reading.line;
+      }
+    }
+    // A TS/JS receiver a type guard narrows where the call is has the type
+    // the guard's predicate names (jsNarrowedReading): `editor: ICodeEditor`
+    // after `if (!editor.hasModel()) { return; }` is an `IActiveCodeEditor`.
+    if (!awaited && jsPlainReceiver && readersOn) {
+      const narrowed = nmTimedT('mc-jsnarrow', ref, () =>
+        jsNarrowedReading(objectOrClass!, inferredType, decl.raw, decl.line, typedAt !== undefined, typedAt ?? ref, ref, context));
+      if (narrowed) {
+        inferredType = narrowed.type;
+        decl.raw = narrowed.raw;
+        decl.line = narrowed.line;
+        decl.file = narrowed.file;
+        typedAt = { ...ref, filePath: narrowed.file, language: narrowed.language };
+        typedFrom = [...(typedFrom ?? []), ...narrowed.from];
       }
     }
     // A TS annotation with brackets after the type. An array of it (`items:
@@ -24632,22 +30514,26 @@ export function matchMethodCall(
       // TS/JS: the file declaring the class the file imports under that name.
       // Other languages disambiguate by call-site file.
       let importedFqn =
-        ref.language === 'java' || ref.language === 'kotlin'
+        ref.language === 'java'
+          ? importedFqnOf(inferredType, ref, context)
+          : ref.language === 'kotlin'
           ? context
               .getImportMappings(ref.filePath, ref.language)
               .find((i) => i.localName === inferredType)?.source
           : ref.language === 'go'
             ? goDeclaredTypePackage(decl.raw, decl.file ?? ref.filePath, context)
             : ESM_FAMILY.has(ref.language) && !awaited
-              ? nmTimedT('mc-tsimport', ref, () => tsImportedTypeFile(decl.raw ?? inferredType!, ref, context))
+              ? nmTimedT('mc-tsimport', ref, () => tsImportedTypeFile(decl.raw ?? inferredType!, typedAt ?? ref, context))
               : undefined;
       // A TS/JS type the file imports from a package outside the project has
       // no project method, whatever project class shares its name, unless a
-      // project file declares the package (tsOutsideTypeDeclaration).
+      // project file declares the package (tsOutsideTypeDeclaration). A type
+      // read in another file is that file's to name, as a field's is
+      // (tsFieldCall).
       if (ESM_FAMILY.has(ref.language) && !awaited && importedFqn === undefined) {
-        const outside = nmTimedT('mc-tsoutside', ref, () => tsOutsideTypeDeclaration(decl.raw ?? inferredType!, inferredType!, ref, context));
+        const outside = nmTimedT('mc-tsoutside', ref, () => tsOutsideTypeDeclaration(decl.raw ?? inferredType!, inferredType!, typedAt ?? ref, context));
         if (outside === null) return null;
-        importedFqn = outside;
+        importedFqn = outside ?? typedAt?.filePath;
       }
       // The class the file names, through its own supertypes
       // (tsKnownTypeCall), before any same-named class elsewhere. Only a
@@ -24655,8 +30541,34 @@ export function matchMethodCall(
       // that can find another function's `agent: IAgent`, so one without
       // the method mustn't rule out what follows, as a field's does.
       if (ESM_FAMILY.has(ref.language) && !awaited) {
-        const known = tsKnownTypeCall(inferredType, importedFqn ?? ref.filePath, methodName!, ref, ref, context, 0.9);
-        if (known) return known;
+        const known = tsKnownTypeCall(inferredType, importedFqn ?? ref.filePath, methodName!, ref, typedAt ?? ref, context, 0.9, typedAt !== undefined);
+        if (known) return withTypeFrom(known, typedFrom);
+        // A type whose member of the name is a property (`snapshot?: () =>
+        // …`) is called through that property, or through a class that
+        // extends or implements it, never another class's method (#3035).
+        if (known === undefined) propertyOwner = tsPropertyOwner(inferredType, importedFqn ?? ref.filePath, methodName!, typedAt ?? ref, context);
+        // A type a reader gave (`typedAt`) with no method of the name up its
+        // chain. A lookup by the type's name counts only on the type the
+        // reading's file names, as a type alias's member does (outline's
+        // `Action`, `BaseAction & { perform: (…) => unknown }`): on another
+        // file's type of that name, as outline's `LazyComponent` interface,
+        // whose `preload` is a function-typed property, against the other
+        // `LazyComponent`'s, it is no answer, and the call is read as it was
+        // before the readers, the files the type was read from recorded for a
+        // sync. A built-in type, or one no class or interface of the project
+        // is named, has no project method at all.
+        if (typedAt) {
+          if (JS_BUILT_INS.has(inferredType) || TS_PRIMITIVE_TYPES.has(inferredType)) return null;
+          const named = nmTimedT('mc-rmot', ref, () => resolveMethodOnType(inferredType!, methodName!, ref, context, 0.9, 'instance-method', importedFqn));
+          const target = named ? context.getNodeById?.(named.targetNodeId) : undefined;
+          const declaredIn = tsImportedTypeFile(decl.raw ?? inferredType, typedAt, context) ?? typedAt.filePath;
+          if (named && target && !target.isStatic && target.filePath === declaredIn && target.qualifiedName.startsWith(`${inferredType}::`)) {
+            return withTypeFrom(named, typedFrom);
+          }
+          if (isUndeclaredTypeName(inferredType.split('.').pop()!, ref, context)) return null;
+          if (typedFrom && typedFrom.length > 0) read.from = typedFrom;
+          return matchMethodCallOn(ref, context, read, false);
+        }
       }
       // A PHP type is the class its name means in the file, and its supertypes
       // are read from source: the first pass has no `extends` edges yet, so
@@ -24695,10 +30607,17 @@ export function matchMethodCall(
         // A Scala call never lands on another language's constructor here: a
         // `def f(): T = T.Inner(...)` return annotation reads as `T`'s type and
         // hands `Inner::Inner` over. Fall through to the Scala type lookup.
-        const target = ref.language === 'scala' ? context.getNodeById?.(typedMatch.targetNodeId) : null;
-        if (!target || !isOtherLanguageConstructor(target, ref.language)) return typedMatch;
+        const target = ref.language === 'scala' || typedAt ? context.getNodeById?.(typedMatch.targetNodeId) : null;
+        // An instance a reader typed (`typedAt`) calls no static method.
+        if (!(typedAt && target?.isStatic) && (!target || !isOtherLanguageConstructor(target, ref.language))) return withTypeFrom(typedMatch, typedFrom);
       }
       if (awaited) return null;
+      // A C# method the receiver's type lacks is an extension method that
+      // takes that type, or none of the project's for a keyword type (#2906).
+      if (ref.language === 'csharp') {
+        const extension = nmTimedT('mc-csext', ref, () => matchCsharpExtensionCall(inferredType!, methodName!, ref, context));
+        if (extension !== undefined) return extension;
+      }
       // A known JS/TS builtin receiver is external when it has no project
       // method (#1566). Inference already strips generics (`Map<K, V>` →
       // `Map`); do not let Strategy 3 guess an unrelated `get`/`set`/`has`.
@@ -24735,6 +30654,9 @@ export function matchMethodCall(
       // (Only a type name — `java.util.List`, not a call chain like Python's
       // `Device.objects.create(…)` the initializer pattern also captures.)
       if (isUndeclaredTypeName(inferredType.split('.').pop()!, ref, context)) return null;
+      // A type read in another file had no such method: the guesses below
+      // answer instead, and what they stand in for was read in that file.
+      if (typedFrom && typedFrom.length > 0) read.from = typedFrom;
     }
     if (cppDecl.aliased) {
       // A C++ receiver the calling function or its class declares through an
@@ -24942,7 +30864,28 @@ export function matchMethodCall(
   // with a `Logger` in both `a/` and `b/`), try the class in the call site's
   // own file first — otherwise the first-indexed class wins and a call in `b/`
   // resolves to `a/`'s method (#1079).
+  // A Java class named at the call is the one the calling file can see
+  // (#2976), or, written with its package, the one that names (#3290). A name
+  // two on-demand imports both supply is ambiguous, which javac rejects: no
+  // class's method is meant.
+  const javaClass = ref.language === 'java' && dotMatch
+    ? objectOrClass!.includes('.')
+      ? javaQualifiedReceiverType(objectOrClass!, context)
+      : /^[A-Z][\w$]*$/.test(objectOrClass!) ? javaClassInScope(objectOrClass!, ref.filePath, context) : undefined
+    : undefined;
+  if (javaClass === null) return null;
   const strat1 = nmTimedT('mc-class', ref, (): ResolvedRef | null => {
+    // A Ruby constant is the class Ruby's lookup finds where the call is
+    // written, as the calling file's run declares it, never a namesake:
+    // rails' activemodel tests call their own `Topic`, whose ancestry has no
+    // `validates_length_of` of activerecord's `Topic < ActiveRecord::Base`.
+    if (ref.language === 'ruby' && /^[A-Z]\w*$/.test(objectOrClass!)) {
+      const decls = rubyBareConstantDeclarations(objectOrClass!, ref, context);
+      if (decls !== undefined) {
+        const method = rubyClassCallTarget(decls, methodName!, ref, context);
+        return method ? { original: ref, targetNodeId: method.id, confidence: 0.85, resolvedBy: 'qualified-name' } : null;
+      }
+    }
     let classCandidates = preferCallSiteFile(
       withinCppTranslationUnit(context.getNodesByName(objectOrClass!).filter(isMethodOwnerKind), ref, context),
       ref.filePath,
@@ -24963,6 +30906,8 @@ export function matchMethodCall(
       const named = classCandidates.filter((c) => phpFileNamesClass(c, ref.filePath, context));
       classCandidates = [...named, ...classCandidates.filter((c) => !named.includes(c))];
     }
+    // The Java class the file sees under that name, or the one its package names.
+    if (javaClass) classCandidates = [javaClass];
 
     const productionCaller = !isTestPath(ref.filePath);
     for (const classNode of classCandidates) {
@@ -24975,6 +30920,8 @@ export function matchMethodCall(
       // `manager.check()` in `Model._check_managers` is no test app's
       // `Manager` model (whose `check` it inherits from `Model`).
       if (productionCaller && isTestPath(classNode.filePath)) continue;
+      // Nor, in Ruby, another test suite's class (isRubyDeclarationVisible).
+      if (ref.language === 'ruby' && !isRubyDeclarationVisible(classNode, ref.filePath)) continue;
 
       // C++'s `Outer::Count()` is the member C++ looks up in `Outer`: its
       // own, else one a base declares (cppMethodOf), never one of a class
@@ -24988,7 +30935,8 @@ export function matchMethodCall(
 
       // A Ruby call on a class is a call of its class method: `Widget.build`
       // reaches `def self.build`, not `def build`, whichever comes first.
-      const methodNode = classStrategyMethod(classNode, methodName!, context, ref.language === 'ruby' ? 'class' : undefined);
+      const methodNode = ref.language === 'ruby' ? classStrategyMethod(classNode, methodName!, context, 'class', ref.filePath)
+        : classStrategyMethod(classNode, methodName!, context);
 
       // A Kotlin extension beside the class (`fun Modes.shared()`) needs an
       // import of its own from another package.
@@ -25032,8 +30980,15 @@ export function matchMethodCall(
   // import resolver placed what it could, and a method picked by name alone is
   // wrong: zod's `z.string()` (`import * as z from "zod/v4"`) bound 3,207 calls
   // to a test helper's `string` getter, trpc's `z.record()` another class's.
-  if (ref.referenceKind === 'calls' && JS_FAMILY.has(ref.language) && isImportedModuleReceiver(objectOrClass!, ref, context)) {
+  if (ref.referenceKind === 'calls' && JS_FAMILY.has(ref.language) &&
+      (isImportedModuleReceiver(objectOrClass!, ref, context) || isImportedFunctionReceiver(objectOrClass!, ref, context))) {
     return null;
+  }
+  // So is the default binding of a module of the project's own (#3272).
+  if (ref.referenceKind === 'calls' && JS_FAMILY.has(ref.language)) {
+    const ownModule = projectModuleDefaultBinding(objectOrClass!, ref, context);
+    const settled = ownModule ? projectModuleMemberCall(ownModule, methodName!, ref, context) : undefined;
+    if (settled !== undefined) return settled;
   }
 
   // A receiver written as a type name the project doesn't declare
@@ -25080,15 +31035,33 @@ export function matchMethodCall(
   // Strategy 2: Instance variable receiver - try capitalized form to find class
   // e.g., "permissionEngine" → look for a class named "PermissionEngine"
   const capitalizedReceiver = objectOrClass!.charAt(0).toUpperCase() + objectOrClass!.slice(1);
-  if (capitalizedReceiver !== objectOrClass && !declaredReceiver) {
+  if (capitalizedReceiver !== objectOrClass && !declaredReceiver && !pythonDefReceiver) {
     const strat2 = nmTimedT('mc-capital', ref, (): ResolvedRef | null => {
       let fuzzyClassCandidates = preferCallSiteFile(
         withinCppTranslationUnit(context.getNodesByName(capitalizedReceiver).filter(isMethodOwnerKind), ref, context),
         ref.filePath,
       );
-      // A class the PHP file can name comes first.
+      // A class the PHP file can name comes first. A name its `use` imports
+      // means that class there: the one the call reaches when it has the
+      // method, before namesakes the file may also import under an alias
+      // (`use …\Eloquent\Builder as EloquentBuilder; use …\Query\Builder;`).
+      // A class from outside the project leaves no namesake: Drupal's `$url`
+      // under `use Drupal\Core\Url;` is no views field plugin `Url`. (A
+      // Laravel facade's name is shared by what it hands out, so it says
+      // nothing, nor does an imported class without the method.)
       const phpNamed = ref.language === 'php' ? fuzzyClassCandidates.filter((c) => phpFileNamesClass(c, ref.filePath, context)) : [];
-      if (ref.language === 'php') fuzzyClassCandidates = [...phpNamed, ...fuzzyClassCandidates.filter((c) => !phpNamed.includes(c))];
+      if (ref.language === 'php') {
+        fuzzyClassCandidates = [...phpNamed, ...fuzzyClassCandidates.filter((c) => !phpNamed.includes(c))];
+        const imported = phpImportedAs(capitalizedReceiver, ref.filePath, context);
+        const meant = imported === undefined ? undefined : phpImportedClass(imported, context);
+        if (meant && !meant.facade) {
+          if (meant.nodes.length === 0) fuzzyClassCandidates = [];
+          else if (meant.nodes.some((c) => classStrategyMethod(c, methodName!, context))) {
+            fuzzyClassCandidates = [...meant.nodes];
+            phpNamed.push(...meant.nodes);
+          }
+        }
+      }
       // In Ruby, the class constant lookup finds from the call comes first.
       if (ref.language === 'ruby' && fuzzyClassCandidates.length > 1) {
         const looked = rubyConstantQn(capitalizedReceiver, rubyScopeAt(ref, context), context);
@@ -25102,6 +31075,8 @@ export function matchMethodCall(
         // class from production code (see Strategy 1).
         if (!isLexicallyReachable(classNode, ref, context)) continue;
         if (productionCaller && isTestPath(classNode.filePath)) continue;
+        // Nor, in Ruby, another test suite's class (isRubyDeclarationVisible).
+        if (ref.language === 'ruby' && !isRubyDeclarationVisible(classNode, ref.filePath)) continue;
 
         // A Ruby receiver named after a class may hold the class as well as an
         // instance of it (rubocop's `cop.cop_name` runs over its registry's
@@ -25109,11 +31084,26 @@ export function matchMethodCall(
         // two methods of the name is preferred: the first declared is taken.
         // (A standard name a class only inherits, `ToString` on C#'s `year`, says
         // nothing of a receiver that shares a word with the class.)
-        const methodNode = ref.language === 'php' && !phpNamed.includes(classNode)
+        let methodNode = ref.language === 'php' && !phpNamed.includes(classNode)
           ? phpUnnamedClassMethod(classNode, methodName!, fuzzyClassCandidates.filter((c) => c.language === 'php').length === 1, context)
           : ref.language === 'csharp' && isStdMethodName('csharp', methodName!)
             ? findOwnMethod(context.getNodesInFile(classNode.filePath), classNode, methodName!)
-            : classStrategyMethod(classNode, methodName!, context);
+            : classStrategyMethod(classNode, methodName!, context, undefined, ref.language === 'ruby' ? ref.filePath : undefined);
+        // A TS/JS value named like a class is at best an instance of it, and
+        // an instance reaches no static method (#3429): ky's `ky.create(…)`,
+        // a `KyInstance`, went to the static `Ky.create`. What the instance
+        // does reach is the class's instance method of the name, or a base's.
+        if (methodNode?.isStatic === true && JS_FAMILY.has(ref.language)) {
+          methodNode = tsMethodUpChain(classNode, methodName!, ref, context, 0, true).method ?? undefined;
+        }
+        // Inside the class a PHP variable is named after, it is another
+        // instance of that class by its name alone, for what the class declares
+        // or takes from its traits: `$model->fill()` in `Model`. Not for what it
+        // inherits from a parent class, which is no likelier than what another
+        // class has: `$view` inside the views area plugin `View` holds a
+        // `ViewExecutable`, and reached `HandlerBase::access` three classes up.
+        if (methodNode && ref.language === 'php' && classNode.filePath === ref.filePath &&
+            classNode.startLine <= ref.line && classNode.endLine >= ref.line && isPhpInheritedFromParent(methodNode, classNode, context)) continue;
 
         if (methodNode && !(ref.language === 'kotlin' && !isKotlinExtensionInScope(methodNode, ref, context))) {
           if (throughCppNamespace()) return null;
@@ -25172,8 +31162,18 @@ export function matchMethodCall(
         !(ref.language === 'kotlin' && !isKotlinExtensionInScope(n, ref, context))
     );
 
-    // Filter to same-language candidates first
-    const sameLanguageMethods = methods.filter(m => m.language === ref.language);
+    // Filter to same-language candidates first. TypeScript in a `.tsx` file
+    // is the language it is in a `.ts` one, as JavaScript is in `.jsx`
+    // (sameScriptLanguage, #3443): told apart, a `.tsx` component's
+    // `scene.mutateElement()` saw only the one `.tsx` class with the method,
+    // excalidraw's `App`, and took it as the only one there is, past the
+    // `Scene` a `.ts` file declares. So the methods of the caller's own kind
+    // of file are joined by the other kind's; where the caller's kind has
+    // none, every method of the name is scored as before (rnmapbox's
+    // `locationManager.setRequestsAlwaysUse()` in a `.tsx` component is
+    // still the `.ts` `LocationManager`'s by its name).
+    const sameLanguageMethods = methods.some((m) => m.language === ref.language)
+      ? methods.filter((m) => sameScriptLanguage(m.language, ref.language)) : [];
     let targetMethods = sameLanguageMethods.length > 0 ? sameLanguageMethods : methods;
     if (csharpBuiltInReceiver) targetMethods = targetMethods.filter((m) => isCsharpExtensionMethod(m, context));
     // A receiver the file imports is another module's value: never a method
@@ -25208,6 +31208,32 @@ export function matchMethodCall(
     // rest_framework/renderers.py's `view.reverse_action(…)` is not a test's
     // `DummyView`. The test's methods were never in the running.
     if (!isTestPath(ref.filePath)) targetMethods = targetMethods.filter((m) => !isTestPath(m.filePath));
+    // Nor a Ruby test another suite's: its classes exist only in that suite's
+    // runs (isRubyDeclarationVisible). The ones left are scored as they were
+    // with it among them, never taken as the one method of the name:
+    // `ActiveRecord.after_all_transactions_commit` in activerecord's tests is
+    // still `ActiveRecord`'s once activejob's test double is out of the
+    // running, but `self.class.send` no lone project `send`.
+    let rubySuiteNarrowed = false;
+    if (ref.language === 'ruby') {
+      const visible = rubyVisibleFrom(ref.filePath);
+      const kept = targetMethods.filter((m) => m.language !== 'ruby' || visible(m));
+      rubySuiteNarrowed = kept.length !== targetMethods.length;
+      targetMethods = kept;
+    }
+    // A receiver declared with a type whose member of the name is a property
+    // calls a class that extends or implements that type, or one whose file
+    // names it — excalidraw's `Collab` builds the `CollabAPI` object out of
+    // its own methods — or none (#3035). A lone subtype is the call's as a
+    // lone method of the name is; ruling others out leaves no lone class that
+    // merely names the type to take that way.
+    if (propertyOwner) {
+      const owner = propertyOwner;
+      const subtypes = targetMethods.filter((m) => tsMethodOwnerIsSubtype(m, owner, ref, context));
+      const naming = targetMethods.filter((m) => !subtypes.includes(m) && jsFileNamesType(m.filePath, owner, context));
+      narrowed ||= naming.length > 0 && subtypes.length + naming.length !== targetMethods.length;
+      targetMethods = [...subtypes, ...naming];
+    }
     // Nor is it a method of a class another function declares: Django's
     // `file.write(…)` in one test is not the `File` a serializer test
     // declares in its body. The one method such a filter may leave is still
@@ -25237,6 +31263,15 @@ export function matchMethodCall(
       narrowed ||= kept.length !== targetMethods.length;
       targetMethods = kept;
     }
+    // A test file's own constructor (`function Server () {}`, `Server.prototype
+    // .close = …`, #2966) is that file's helper, never another file's
+    // `server.close()`.
+    if (JS_FAMILY.has(ref.language)) {
+      const kept = targetMethods.filter((m) =>
+        m.filePath === ref.filePath || !isTestPath(m.filePath) || !isConstructorFunctionMethod(m, context));
+      narrowed ||= kept.length !== targetMethods.length;
+      targetMethods = kept;
+    }
 
     // A python attribute chain nothing typed (matchPythonAttrCall) is guessed
     // only by the name of its last link, in the scoring below — Django's
@@ -25250,8 +31285,16 @@ export function matchMethodCall(
     // (`web_push_request.legacy_encrypt` → WebPushRequest). rubocop's
     // `node.loc` on a rubocop-ast node went to the one `loc` in the project
     // 1,201 times; lobsters' `value.to_s` to a short-id class's.
-    if (targetMethods.length === 1 && !narrowed && !scopedOut && !pythonChain && targetMethods[0]!.language === ref.language &&
+    if (targetMethods.length === 1 && !narrowed && !rubySuiteNarrowed && !scopedOut && !pythonChain && targetMethods[0]!.language === ref.language &&
         !(JS_FAMILY.has(ref.language) && targetMethods[0]!.filePath !== ref.filePath && jsFileAssignsMember(ref.filePath, methodName!, context)) &&
+        // A JS constructor function's method (`Ctor.prototype.m = function`,
+        // `Ctor.m = …`, #2966) is the one of that name only for a receiver
+        // that names its constructor, as in the untyped languages below: an
+        // example's `User.all` is no `app.all()`, a test's own
+        // `Instance.prototype.test` no `t.test()`.
+        !(JS_FAMILY.has(ref.language) && targetMethods[0]!.filePath !== ref.filePath &&
+          !/^(?:this|self|super)$/.test(objectOrClass!) && !sharesReceiverWord(objectOrClass!, targetMethods[0]!) &&
+          isConstructorFunctionMethod(targetMethods[0]!, context)) &&
         // A test double is only what a test names — as in the scoring below:
         // allauth's `resp.json()` on a Django test response is not the one
         // `json` of its `MockedResponse`.
@@ -25287,8 +31330,8 @@ export function matchMethodCall(
     // `body.respond_to?` to `RackBody#respond_to?`. A constant receiver
     // (`MarshalWithFallback.dumped?`) still names its owner.
     const rubyBangOrPredicate = ref.language === 'ruby' && /[!?]$/.test(methodName!) && /^[a-z_]/.test(receiverLink(objectOrClass!));
-    if (!rubyBangOrPredicate &&
-        (targetMethods.length > 1 || (targetMethods.length === 1 && (scopedOut || pythonChain) && !narrowed))) {
+    if (!rubyBangOrPredicate && !pythonDefReceiver &&
+        (targetMethods.length > 1 || (targetMethods.length === 1 && (scopedOut || pythonChain || rubySuiteNarrowed) && !narrowed))) {
       // What the receiver is named after is its last link: `builder.tokeniser`
       // is a Tokeniser, `table.Columns` no kind of table. In a python chain the
       // last link as written: Django's `request.META` and `request.GET` are
@@ -25349,6 +31392,22 @@ export function matchMethodCall(
       // decides. staxrip's main app and its AutoCrop tool each declare a
       // `ColorHSL`, and the first indexed took about 90 of the app's calls.
       if (ref.language === 'vbnet' && tied.length > 1 && bestScore >= 2) bestMatch = breakVbTie(tied, ref, context) ?? undefined;
+      // Nor does a TS/JS receiver's name hand an instance a static method
+      // (#3429): an equally good instance method is the call's, and otherwise
+      // none is. The class the name points at has no such method for its
+      // instances, and the next class down the scores was never the likelier.
+      if (bestMatch?.isStatic === true && JS_FAMILY.has(ref.language) && jsNamesAtBestAnInstance(link, bestMatch)) {
+        bestMatch = tied.find((m) => m.isStatic !== true);
+      }
+      // A C# extension method's overloads tie on the receiver's words; the
+      // arguments decide, before the caller is ruled out: jellyfin's
+      // `path.NormalizePath(Path.DirectorySeparatorChar)` inside the overload
+      // taking none is the one taking a `char`.
+      if (bestMatch && bestScore >= 2 && ref.language === 'csharp') {
+        const overload = csharpExtensionOverload(bestMatch, ref, context);
+        if (overload === null) return null;
+        if (overload) bestMatch = overload;
+      }
 
       // A wrapper handing its call on — BookStack's `FileStorage::delete` doing
       // `$storage->delete($path)`, `CommentRepo::delete` doing
@@ -25388,7 +31447,96 @@ function isImportedModuleReceiver(receiver: string, ref: UnresolvedRef, context:
   const root = receiver.split('.')[0]!;
   const binding = context.getImportMappings?.(ref.filePath, ref.language)?.find((m) => m.localName === root);
   if (!binding) return false;
-  return binding.isNamespace || context.isOutOfRepoImport?.(binding.source, ref.filePath, ref.language) === true;
+  if (binding.isNamespace || context.isOutOfRepoImport?.(binding.source, ref.filePath, ref.language) === true) return true;
+  // So is a name the module exports as a module namespace, `import { z }` of
+  // zod's `export { z }` of `import * as z` (#2951): the import resolver links
+  // what imports it to that module's file.
+  if (binding.isDefault || !JS_FAMILY.has(ref.language)) return false;
+  const bound = context.resolveImport?.({ ...ref, referenceName: root, referenceKind: 'imports' });
+  return !!bound && context.getNodeById?.(bound.targetNodeId)?.kind === 'file';
+}
+
+/**
+ * The project module a member call's receiver is the default binding of,
+ * called on directly: `utils` in `utils.missing()` after `const utils =
+ * require('./utils')`, or a default import of the module. Null for any other
+ * receiver.
+ */
+function projectModuleDefaultBinding(receiver: string, ref: UnresolvedRef, context: ResolutionContext): string | null {
+  if (receiver.includes('.')) return null;
+  const binding = context.getImportMappings?.(ref.filePath, ref.language)?.find((m) => m.localName === receiver);
+  if (!binding?.isDefault || binding.isNamespace) return null;
+  // A parameter or local of the name in scope at the call is the receiver
+  // instead, as isImportBinding reads it (#2953).
+  if (isLocallyBoundJsName(receiver, ref.filePath, context) && jsBindingAroundReference(receiver, ref, context)) return null;
+  const file = context.resolveModuleFile?.(binding.source, ref.filePath, ref.language);
+  return file && (context.isIndexedFile?.(file) ?? context.fileExists(file)) ? file : null;
+}
+
+/** `module.exports = …`, not `module.exports.x = …`: the module states a default. */
+const MODULE_EXPORTS_DEFAULT = /(?:^|[^\w$.])module\.exports\s*=(?![=>])\s*(new\s+([A-Za-z_$][\w$]*)\s*[(<;\r\n]|\{)?/m;
+/** An ES module's default: `export default …`, `export { x as default }`, `export = …`. */
+const ESM_DEFAULT_EXPORT_STATEMENT = /^[ \t]*export\s+(?:default\b|=)|\bas\s+default\b/m;
+
+/**
+ * A member called on a project module's default binding that the import
+ * resolver didn't place (#3272), when that settles it: `undefined` leaves the
+ * call to the guesses below, as before. The resolver has read what the
+ * module exports under the name, so where the module states no default — a
+ * bag of `exports.x = …`, which the binding is the whole of — or states an
+ * object literal, whose members it reads, the member is none of the
+ * module's, and a method of some class elsewhere, picked by its name alone,
+ * is no answer: `utils.missing()` linked a `Decoy` class's `missing`. A
+ * default the module makes with `new` (`module.exports = new Panel()`) has
+ * the members of its class, which the module file declares or imports.
+ */
+function projectModuleMemberCall(file: string, methodName: string, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+  const stated = moduleDefaultStated(file, context);
+  if (stated.made) {
+    const language = context.getNodesInFile(file)[0]?.language ?? ref.language;
+    const declaring = tsImportedTypeFile(stated.made, { ...ref, filePath: file, language }, context) ?? file;
+    return resolveMethodOnType(stated.made, methodName, ref, context, 0.85, 'instance-method', declaring);
+  }
+  if (stated.commonJs) return stated.literal ? null : undefined;
+  return stated.esmDefault ? undefined : null;
+}
+
+/** What a module's file states as its default: see projectModuleMemberCall. */
+interface ModuleDefaultStated {
+  /** It says `module.exports = …`. */
+  commonJs: boolean;
+  /** The class of `module.exports = new Class(…)`. */
+  made: string | undefined;
+  /** `module.exports = {`. */
+  literal: boolean;
+  /** No `module.exports = …`, and an ES default: `export default …`, `export { x as default }`, `export = …`. */
+  esmDefault: boolean;
+}
+const MODULE_DEFAULTS_STATED = new WeakMap<ResolutionContext, Map<string, ModuleDefaultStated>>();
+
+/**
+ * What `file` states as its default, read once for the file. Read for each
+ * member called on the module's default binding, a module that says neither
+ * `module.exports` nor `default` was searched to its end for both, every
+ * time: a file of eight thousand calls on one native module's binding took
+ * four seconds.
+ */
+function moduleDefaultStated(file: string, context: ResolutionContext): ModuleDefaultStated {
+  let memo = MODULE_DEFAULTS_STATED.get(context);
+  if (!memo) MODULE_DEFAULTS_STATED.set(context, (memo = new Map()));
+  let stated = memo.get(file);
+  if (!stated) {
+    const source = context.readFile(file) ?? '';
+    const commonJs = source.includes('module.exports') ? MODULE_EXPORTS_DEFAULT.exec(source) : null;
+    stated = {
+      commonJs: commonJs !== null,
+      made: commonJs?.[2],
+      literal: commonJs?.[1] === '{',
+      esmDefault: commonJs === null && (source.includes('default') || source.includes('export =')) && ESM_DEFAULT_EXPORT_STATEMENT.test(source),
+    };
+    memo.set(file, stated);
+  }
+  return stated;
 }
 
 const JS_ASSIGNED_MEMBERS = new WeakMap<ResolutionContext, Map<string, ReadonlySet<string>>>();
@@ -25454,10 +31602,31 @@ function isThisCallInOwnFile(n: Node, ref: UnresolvedRef, context: ResolutionCon
   return new RegExp(String.raw`\bthis\s*\??\.\s*${escapeRegExp(n.name)}\s*\(`).test(line);
 }
 
-/** Is the root of a member call's receiver (`CameraManager` in `CameraManager.x`) one of the file's imports? */
+/**
+ * Is the root of a member call's receiver (`CameraManager` in
+ * `CameraManager.x`) one of the file's imports where the call is written? A
+ * parameter or a local of that name in scope there is the receiver instead:
+ * hono's `stream(c, async (stream) => { stream.write(…) })` (#2953).
+ */
 function isImportBinding(receiver: string, ref: UnresolvedRef, context: ResolutionContext): boolean {
   const root = receiver.split('.')[0]!;
-  return context.getImportMappings?.(ref.filePath, ref.language)?.some((m) => m.localName === root) === true;
+  if (context.getImportMappings?.(ref.filePath, ref.language)?.some((m) => m.localName === root) !== true) return false;
+  return !(JS_FAMILY.has(ref.language) && isLocallyBoundJsName(root, ref.filePath, context) && jsBindingAroundReference(root, ref, context));
+}
+
+/**
+ * Is a member call's receiver a plain name the file imports by name from a
+ * project module, bound to a FUNCTION there, where the call is written? A
+ * member of a function object is no method of any class: `(stream as
+ * any).onAbort()` is not `StreamApi.onAbort`, whatever the one `onAbort` is
+ * (#2953). The import resolver links `fn.call(…)` and `fn.apply(…)`.
+ */
+function isImportedFunctionReceiver(receiver: string, ref: UnresolvedRef, context: ResolutionContext): boolean {
+  if (!/^[A-Za-z_$][\w$]*$/.test(receiver) || !isImportBinding(receiver, ref, context)) return false;
+  const binding = context.getImportMappings?.(ref.filePath, ref.language)?.find((m) => m.localName === receiver);
+  if (!binding || binding.isNamespace || binding.isDefault || context.isOutOfRepoImport?.(binding.source, ref.filePath, ref.language) === true) return false;
+  const bound = context.resolveImport?.({ ...ref, referenceName: receiver });
+  return !!bound && context.getNodeById?.(bound.targetNodeId)?.kind === 'function';
 }
 
 /**
@@ -25484,7 +31653,8 @@ export function reExportSource(name: string, ref: UnresolvedRef, context: Resolu
  * binding does.
  */
 function isOutOfRepoBinding(name: string, ref: UnresolvedRef, context: ResolutionContext): boolean {
-  const binding = context.getImportMappings?.(ref.filePath, ref.language)?.find((m) => m.localName === name);
+  const mappings = context.getImportMappings?.(ref.filePath, ref.language);
+  const binding = mappings ? importsBoundTo(mappings, name)[0] : undefined;
   const source = dynamicImportSource(name, ref, context) ?? binding?.source ??
     (ref.referenceKind === 'imports' ? reExportSource(name, ref, context) : undefined);
   return source !== undefined && context.isOutOfRepoImport?.(source, ref.filePath, ref.language) === true;
@@ -25675,6 +31845,261 @@ function isCsharpExtensionMethod(method: Node, context: ResolutionContext): bool
   }
   memo.set(method.id, extension);
   return extension;
+}
+
+/** A C# parameter as a call binds to it: its name, how an argument is passed (`out`, `ref`, `in`, `ref readonly`, '' by value), a default, `params`. */
+type CsharpParameter = { name: string; passing: string; optional: boolean; variadic: boolean };
+
+const CSHARP_PARAMETERS = new WeakMap<ResolutionContext, Map<string, CsharpParameter[] | null>>();
+
+/** A C# method's parameters, `this` among them, read past their attributes; null when the list can't be read. */
+function csharpParameters(method: Node, context: ResolutionContext): CsharpParameter[] | null {
+  let memo = CSHARP_PARAMETERS.get(context);
+  if (!memo) CSHARP_PARAMETERS.set(context, (memo = new Map()));
+  const hit = memo.get(method.id);
+  if (hit !== undefined) return hit;
+  const source = csharpDeclarationSource(method, context);
+  const list = cppParenListIn(source, 0, method.name);
+  const params = list === null ? null : list.trim() === '' ? [] : splitCppTopLevel(cppWithoutComments(list)).map((p): CsharpParameter => {
+    const written = p.slice(csharpPastAttributes(p, 0)).replace(/^(?:this\s+)?(?:scoped\s+)?/, '');
+    const passing = /^(ref\s+readonly|out|ref|in)\s/.exec(written)?.[1]?.replace(/\s+/, ' ') ?? '';
+    const head = written.split('=')[0]!.trim();
+    return { name: /([A-Za-z_]\w*)$/.exec(head)?.[1] ?? '', passing, optional: written.includes('='), variadic: /^params\s/.test(written) };
+  });
+  memo.set(method.id, params);
+  return params;
+}
+
+/** How a C# argument is passed, as written at the call site: `out var x` → out, `ref x` → ref, `in x` → in, '' by value. */
+function csharpArgumentPassing(arg: string): string {
+  return /^(out|ref|in)\s/.exec(arg)?.[1] ?? '';
+}
+
+/**
+ * Whether a C# call's arguments can bind to `params`: as many as it takes
+ * (defaults and a `params` array aside), each passed the way its parameter
+ * declares (`out` to `out`, `ref` to `ref`, a plain value to neither). A named
+ * argument (`separator: out var s`) binds by its name.
+ */
+function csharpArgumentsFit(params: CsharpParameter[], args: string[]): boolean {
+  const variadic = params.length > 0 && params[params.length - 1]!.variadic;
+  const required = params.filter((p) => !p.optional && !p.variadic).length;
+  if (args.length < required || (!variadic && args.length > params.length)) return false;
+  return args.every((arg, i) => {
+    const named = /^([A-Za-z_]\w*)\s*:(?!:)\s*/.exec(arg);
+    const param = named ? params.find((p) => p.name === named[1]) : params[Math.min(i, params.length - 1)];
+    if (!param) return false;
+    const passing = param.variadic ? '' : param.passing;
+    const written = csharpArgumentPassing(named ? arg.slice(named[0].length) : arg);
+    if (written === 'out') return passing === 'out';
+    if (written === 'ref') return passing === 'ref' || passing === 'ref readonly';
+    if (written === 'in') return passing === 'in' || passing === 'ref readonly';
+    return passing !== 'out' && passing !== 'ref';
+  });
+}
+
+/**
+ * Of a C# extension method's overloads — its class's methods of its name —
+ * the one a call can bind to. The `this` parameter is the receiver of
+ * `path.NormalizePath('/')`, not an argument, so that call takes the overload
+ * with one parameter past it; through the class or bare inside it
+ * (`PathExtensions.NormalizePath(path, '/')`) the receiver is the first
+ * argument. Then an `out` or `ref` at the call site picks the overload that
+ * declares it. Undefined when `picked` is no such method or the call can't be
+ * read; null when no overload fits, or several do and `picked` is none of
+ * them. Of several that fit, `picked` stays: the arguments say nothing more.
+ */
+function csharpExtensionOverload(picked: Node, ref: UnresolvedRef, context: ResolutionContext): Node | null | undefined {
+  if (picked.language !== 'csharp' || picked.kind !== 'method' || ref.referenceKind !== 'calls') return undefined;
+  const owner = picked.qualifiedName.slice(0, Math.max(0, picked.qualifiedName.lastIndexOf('::')));
+  const overloads = (context.getNodesInFileNamed?.(picked.filePath, picked.name) ?? nodesNamed(context, picked.filePath, picked.name).filter((n) => n.name === picked.name))
+    .filter((n) => n.kind === 'method' && n.qualifiedName === picked.qualifiedName);
+  if (overloads.length < 2 || !isCsharpExtensionMethod(picked, context)) return undefined;
+  // The receiver is written before the name, unless it is the class itself.
+  const cut = ref.referenceName.lastIndexOf('.');
+  const throughValue = cut > 0 && ref.referenceName.slice(0, cut).split('.').pop() !== owner.split(/::|\./).pop();
+  const pool = throughValue ? overloads.filter((n) => isCsharpExtensionMethod(n, context)) : overloads;
+  const list = cppParenListAfter(ref.filePath, ref.line, Math.max(0, ref.column), picked.name, context);
+  if (list === null) return undefined;
+  const args = list.trim() === '' ? [] : splitCppTopLevel(cppWithoutComments(list));
+  const fitting: Node[] = [];
+  for (const n of pool) {
+    const params = csharpParameters(n, context);
+    if (!params) return undefined;
+    if (csharpArgumentsFit(throughValue ? params.slice(1) : params, args)) fitting.push(n);
+  }
+  if (fitting.length === 1) return fitting[0]!;
+  return fitting.some((n) => n.id === picked.id) ? picked : null;
+}
+
+/** C#'s keyword types and the .NET type each one names. */
+const CSHARP_KEYWORD_TYPES: ReadonlyMap<string, string> = new Map([
+  ['string', 'String'], ['object', 'Object'], ['bool', 'Boolean'], ['char', 'Char'], ['byte', 'Byte'], ['sbyte', 'SByte'],
+  ['short', 'Int16'], ['ushort', 'UInt16'], ['int', 'Int32'], ['uint', 'UInt32'], ['long', 'Int64'], ['ulong', 'UInt64'],
+  ['nint', 'IntPtr'], ['nuint', 'UIntPtr'], ['float', 'Single'], ['double', 'Double'], ['decimal', 'Decimal'],
+]);
+
+/** A C# call on a literal, `"hi".Shout`, `21.Twice`, `2.5m.Round`: the literal and the method. */
+const CSHARP_LITERAL_CALL = /^(@?"(?:[^"\\]|\\.|"")*"|'(?:[^'\\]|\\.)+'|\d[\w.]*?|true|false)\.([A-Za-z_]\w*)$/;
+
+/** The keyword type of a C# literal: `"hi"` string, `'c'` char, `21` int, `21L` long, `2.5` double, `2.5f` float, `2.5m` decimal, `true` bool. */
+function csharpLiteralType(literal: string): string | null {
+  if (literal.startsWith('"') || literal.startsWith('@')) return 'string';
+  if (literal.startsWith("'")) return 'char';
+  if (literal === 'true' || literal === 'false') return 'bool';
+  const number = literal.toLowerCase().replace(/_/g, '');
+  if (/^0x[\da-f]+(?:ul|lu|u|l)?$/.test(number) || /^0b[01]+(?:ul|lu|u|l)?$/.test(number) || /^\d+(?:ul|lu|u|l)?$/.test(number)) {
+    if (/(?:ul|lu)$/.test(number)) return 'ulong';
+    if (number.endsWith('l')) return 'long';
+    if (number.endsWith('u')) return 'uint';
+    return 'int';
+  }
+  if (/^(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?[fdm]?$/.test(number)) {
+    if (number.endsWith('f')) return 'float';
+    if (number.endsWith('m')) return 'decimal';
+    return 'double';
+  }
+  return null;
+}
+
+const CSHARP_EXTENSION_THIS = new WeakMap<ResolutionContext, Map<string, { type: string; generic: boolean } | null>>();
+
+/**
+ * The type a C# extension method's `this` parameter declares, as its last
+ * name without generic arguments, nullability or namespace (`IEnumerable`,
+ * `Mailer`, `string`); `generic` when it is one of the method's own type
+ * parameters (`Each<T>(this T item)`). Null for an array or a type that
+ * can't be read.
+ */
+function csharpExtensionThisType(method: Node, context: ResolutionContext): { type: string; generic: boolean } | null {
+  let memo = CSHARP_EXTENSION_THIS.get(context);
+  if (!memo) CSHARP_EXTENSION_THIS.set(context, (memo = new Map()));
+  const hit = memo.get(method.id);
+  if (hit !== undefined) return hit;
+  let found: { type: string; generic: boolean } | null = null;
+  const source = csharpDeclarationSource(method, context);
+  const head = new RegExp(String.raw`\b${escapeRegExp(method.name)}\s*(?:<([^()]*)>\s*)?\(`).exec(source);
+  if (head) {
+    const at = csharpPastAttributes(source, head.index + head[0].length);
+    const param = /^(?:(?:ref|in|scoped|readonly)\s+)*this\s+(?:(?:ref|in|scoped|readonly)\s+)*((?:global::)?[A-Za-z_][\w.]*)\s*(<[^()]*?>)?\s*(\[[\s,]*\])?\s*\??\s+@?[A-Za-z_]\w*/.exec(source.slice(at));
+    if (param && !param[3]) {
+      const type = param[1]!.split(/::|\./).pop()!;
+      const typeParams = (head[1] ?? '').split(',').map((t) => t.trim());
+      found = { type, generic: !param[2] && typeParams.includes(type) };
+    }
+  }
+  memo.set(method.id, found);
+  return found;
+}
+
+/**
+ * Whether the C# extension method `n` is one a call in `file` can see: its
+ * static class's namespace is the global one, one the file is in (or a
+ * namespace around that), or one a `using` brings in.
+ */
+function isCsharpExtensionVisible(n: Node, file: string, context: ResolutionContext): boolean {
+  const segments = n.qualifiedName.split('::');
+  if (segments.length < 3) return true;
+  const namespace = segments.slice(0, -2).join('.');
+  const scope = csharpNamespaceScope(file, context);
+  if (scope.usings.has(namespace)) return true;
+  return scope.namespaces.some((ns) => ns === namespace || ns.startsWith(`${namespace}.`));
+}
+
+/**
+ * A C# call of a method its receiver's type doesn't declare, on a receiver
+ * of known type — a literal (`"hi".Shout()`), or a value its declaration
+ * types (`_mailer.Shout()`, `string s; s.Shout()`) — is a call of the
+ * extension method whose `this` parameter takes that type (#2906): the type
+ * itself first, then a base type or interface the project declares it to
+ * derive from, then `object` or a type parameter of the method's own. Of
+ * several in the first such group, the one the call's arguments fit. Null
+ * when the receiver's type is a C# keyword type and no project extension
+ * takes it: its methods are .NET's. Undefined otherwise, which leaves the
+ * call to the strategies after it.
+ */
+function matchCsharpExtensionCall(receiverType: string, methodName: string, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+  const bare = receiverType.replace(/<[\s\S]*>$/, '').replace(/\?$/, '').split(/::|\./).pop()!;
+  const keyword = CSHARP_KEYWORD_TYPES.get(bare);
+  const names = new Set([bare, keyword ?? bare]);
+  for (const [k, v] of CSHARP_KEYWORD_TYPES) if (v === bare) names.add(k);
+  // (An extension calling itself through its own receiver is far rarer than
+  // one handing the call to an overload outside the project: jellyfin's
+  // `WaitForExitAsync(this Process, TimeSpan)` awaits Process's own.)
+  const candidates = context.getNodesByName(methodName).filter((n) =>
+    n.language === 'csharp' && n.kind === 'method' && n.id !== ref.fromNodeId &&
+    isCsharpExtensionMethod(n, context) && isCsharpExtensionVisible(n, ref.filePath, context));
+  const outside = keyword !== undefined || CSHARP_KEYWORD_TYPES.has(bare.toLowerCase());
+  if (candidates.length === 0) return outside ? null : undefined;
+  // A project type the index couldn't read (serilog's `#if`-split ILogger.cs)
+  // may declare the method itself, and C# calls a type's own method first.
+  const types = context.getNodesByName(bare).filter((t) => t.language === 'csharp' && CSHARP_TYPE_KINDS.has(t.kind));
+  if (!outside && types.length === 0 && csharpFileBasenames(context).has(`${bare}.cs`)) return undefined;
+  // The types the receiver's own type derives from, as the project declares them.
+  const ancestors = new Set<string>();
+  for (const t of types) for (const a of csharpAncestorNames(t.qualifiedName, context)) ancestors.add(a);
+  const tiers: Node[][] = [[], [], []];
+  for (const n of candidates) {
+    const self = csharpExtensionThisType(n, context);
+    if (!self) continue;
+    if (!self.generic && names.has(self.type)) tiers[0]!.push(n);
+    else if (!self.generic && ancestors.has(self.type)) tiers[1]!.push(n);
+    else if (self.generic || self.type === 'object' || self.type === 'Object') tiers[2]!.push(n);
+  }
+  // The ones the call's arguments fit, past the `this` receiver.
+  const list = cppParenListAfter(ref.filePath, ref.line, Math.max(0, ref.column), methodName, context);
+  const args = list === null ? null : list.trim() === '' ? [] : splitCppTopLevel(cppWithoutComments(list));
+  const fits = (n: Node): boolean => {
+    const params = args === null ? null : csharpParameters(n, context);
+    return args === null || (!!params && csharpArgumentsFit(params.slice(1), args));
+  };
+  const tier = tiers.map((t) => t.filter(fits)).find((t) => t.length > 0);
+  if (!tier) return outside ? null : undefined;
+  // C# prefers an overload the arguments fill without defaults.
+  if (args !== null && tier.length > 1) {
+    const exact = (n: Node): boolean => (csharpParameters(n, context) ?? []).slice(1).filter((p) => !p.optional && !p.variadic).length === args.length;
+    tier.sort((a, b) => Number(exact(b)) - Number(exact(a)));
+  }
+  // Overloads of one class are told apart after this (csharpExtensionOverload).
+  // Copies of one class in several projects share its qualified name
+  // (ardalis's three ServiceDefaults `Extensions`): take the caller's own
+  // project's, the copy whose directory the calling file shares most of.
+  if (!tier.every((n) => n.qualifiedName === tier[0]!.qualifiedName)) return undefined;
+  let pick = tier[0]!;
+  let nearest = -1;
+  for (const n of tier) {
+    const shared = n.filePath === ref.filePath ? Number.MAX_SAFE_INTEGER : sharedDirDepth(ref.filePath, n.filePath);
+    if (shared > nearest) {
+      nearest = shared;
+      pick = n;
+    }
+  }
+  return { original: ref, targetNodeId: pick.id, confidence: 0.85, resolvedBy: 'instance-method' };
+}
+
+const CSHARP_FILE_BASENAMES = new WeakMap<ResolutionContext, Set<string>>();
+
+/** The names of the project's `.cs` files, `ILogger.cs`. */
+function csharpFileBasenames(context: ResolutionContext): Set<string> {
+  let names = CSHARP_FILE_BASENAMES.get(context);
+  if (!names) {
+    names = new Set(context.getAllFiles().filter((f) => f.endsWith('.cs')).map((f) => path.posix.basename(f)));
+    CSHARP_FILE_BASENAMES.set(context, names);
+  }
+  return names;
+}
+
+/**
+ * A C# call on a literal — `"hi".Shout()`, `21.Twice()` — is to an extension
+ * method that takes the literal's type, or to none of the project's (#2906).
+ * Undefined for any other ref.
+ */
+export function matchCsharpLiteralCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+  if (ref.language !== 'csharp' || ref.referenceKind !== 'calls') return undefined;
+  const m = CSHARP_LITERAL_CALL.exec(ref.referenceName);
+  const type = m ? csharpLiteralType(m[1]!) : null;
+  if (!m || !type) return undefined;
+  return matchCsharpExtensionCall(type, m[2]!, ref, context) ?? null;
 }
 
 /** The directory of a Go file, which is its package: Go keeps one package per directory. */
@@ -25879,6 +32304,28 @@ export function isPythonFromImportModule(ref: UnresolvedRef, context: Resolution
   const name = text.trimStart();
   return name.length < text.length && name.startsWith(ref.referenceName) &&
     /^\s+import\b/.test(name.slice(ref.referenceName.length));
+}
+
+/**
+ * A module a Python `import …` statement names — `import time`, `import os.path
+ * as p`, either of `import a, b` — which the extractor refs where the module's
+ * name starts. Like a from-import's module, it names a module or package, never
+ * a function, class or variable: `import time` is the standard library's module,
+ * not a project function that happens to be named `time` (#3239). The names a
+ * `from X import a` takes are not this: those may be any symbol.
+ */
+export function isPythonImportStatementModule(ref: UnresolvedRef, context: ResolutionContext): boolean {
+  if (ref.language !== 'python' || ref.referenceKind !== 'imports') return false;
+  const lines = context.getFileLines?.(ref.filePath) ?? context.readFile(ref.filePath)?.split(/\r?\n/);
+  const line = lines?.[ref.line - 1];
+  if (line === undefined) return false;
+  let before = line.slice(0, ref.column);
+  // `import os, \` continues the statement on the next line.
+  for (let above = ref.line - 2; above >= 0 && above >= ref.line - 4 && /\\\s*$/.test(lines![above] ?? ''); above--) {
+    before = lines![above]!.replace(/\\\s*$/, ' ') + before;
+  }
+  // The statement starts the line, or follows `;` or a compound statement's `:`.
+  return /(?:^|[;:])\s*import\s+(?:[\w.]+(?:\s+as\s+\w+)?\s*,\s*)*$/.test(before);
 }
 
 /**
@@ -26766,9 +33213,10 @@ export function matchGoIndexedCall(ref: UnresolvedRef, context: ResolutionContex
  * goMethodResultType), a conversion `T(x)` and a composite literal their
  * type. The method is then the one Go selects on that type, or nothing when
  * the type comes from outside the project. A receiver that can't be typed
- * — a func value's call, a generic result, a receiver the index doesn't
- * hold — links nothing either: guessing by the name is what picked the
- * wrong query type. Undefined only when the call is not such a chain link.
+ * — a call of a func value of a named type, a generic result, a receiver
+ * the index doesn't hold — links nothing either: guessing by the name is
+ * what picked the wrong query type. Undefined only when the call is not such
+ * a chain link.
  */
 export function matchGoChainedCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
   if (ref.language !== 'go' || ref.referenceKind !== 'calls' || !/^[A-Za-z_]\w*$/.test(ref.referenceName)) return undefined;
@@ -26792,6 +33240,34 @@ export function matchGoChainedCall(ref: UnresolvedRef, context: ResolutionContex
   if (k < 0) return undefined;
   const receiver = goReceiverChainType(links.slice(0, k), code[at] === '(', at, ref.filePath, index, context, 0);
   return receiver ? goMethodOnElement(receiver, ref, context) ?? null : null;
+}
+
+/**
+ * A Go call on what `new(T)` or `make(T, …)` hands back, which the extractor
+ * keeps with the named type the builtin writes: `new(Route).Host("x")`
+ * arrives as `new(Route).Host` (#3237). It was `new().Host`, a package
+ * factory's shape, and with no `new` function to type it the method went to
+ * the `Host` that sorted nearest: gorilla/mux's route tests reached
+ * `Router`'s methods instead of `Route`'s.
+ */
+const GO_BUILTIN_RECEIVER_CALL = /^(?:new|make)\((.+)\)\.([A-Za-z_]\w*)$/;
+
+/**
+ * Resolve a {@link GO_BUILTIN_RECEIVER_CALL} on the type written, read where
+ * the call is (its package, an import, a type parameter's constraint): that
+ * type's method, its interface's, or one embedding promotes into it. Null —
+ * never a guess by the name — for a type from outside the project or one the
+ * index can't tell. Undefined for any other ref.
+ */
+export function matchGoBuiltinReceiverCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+  if (ref.language !== 'go' || ref.referenceKind !== 'calls') return undefined;
+  const m = GO_BUILTIN_RECEIVER_CALL.exec(ref.referenceName);
+  if (!m) return undefined;
+  const index = goScopeIndex(ref.filePath, context);
+  const at = index && ref.line > 0 ? (index.lineStarts[ref.line - 1] ?? index.code.length) + Math.max(ref.column, 0) : 0;
+  // `new(T)` is a `*T` and `make(T, …)` a `T`: T's methods either way.
+  const found = goMethodOnElement(goTypeTextAt(m[1]!, ref.filePath, at, index, context), { ...ref, referenceName: m[2]! }, context);
+  return found ? { ...found, original: ref } : null;
 }
 
 /**
@@ -26822,8 +33298,9 @@ function goMethodOnElement(t: GoTypeText, ref: UnresolvedRef, context: Resolutio
 /**
  * Whether the value a Go declaration gives its name is a call or a
  * conversion: `f(…)`, `pkg.F(…)`, `x.M(…)`, `T(x)`, `a.b().C(…)`, alone or
- * as this name's place among several values (`a, b := f(), g()`). Not a
- * `range` clause, a builtin's `make`/`new`/`append`, an assertion
+ * as this name's place among several values (`a, b := f(), g()`), a chain
+ * from a builtin's call too (`new(T).M()`). Not a `range` clause, a
+ * builtin's `make`/`new`/`append` that is the whole value, an assertion
  * (goAssertedLocalType reads those) or a type switch's guard.
  */
 function goValueIsCall(local: GoDecl, index: GoScopeIndex): boolean {
@@ -26836,7 +33313,10 @@ function goValueIsCall(local: GoDecl, index: GoScopeIndex): boolean {
   // A type switch's guard (`switch v := x.(type)`) has each case's type, and
   // an assertion (`v := x.(T)`) is goAssertedLocalType's to read.
   if (/\.\s*\([^()]*(?:\([^()]*\)[^()]*)*\)\s*$/.test(value)) return false;
-  return /^\s*[A-Za-z_(][\s\S]*\)\s*$/.test(value) && !/^\s*(?:new|make|append)\s*\(/.test(value);
+  // A builtin's call that is the whole value; a chain from one is a call (#3447).
+  const builtin = /^\s*(?:new|make|append)\s*\(/.exec(value);
+  if (builtin && goClosingBracket(value, builtin[0].length - 1) === value.trimEnd().length - 1) return false;
+  return /^\s*[A-Za-z_(][\s\S]*\)\s*$/.test(value);
 }
 
 /**
@@ -26999,9 +33479,11 @@ function goReceiverChainType(
     t = goExprType(head.text, at, filePath, index, context, depth + 1);
   } else {
     const decl = index ? goLocalDeclAt(index, head.text, at) : undefined;
-    if (decl && index) {
-      // A func value's call (`run(x).M()`) is not typed here.
-      if (links[1]?.kind === 'call') return undefined;
+    if (decl && index && links[1]?.kind === 'call') {
+      // A call of a local that holds a function: `split(x)`, `mk().M()`.
+      t = goFuncValueResultType(decl, filePath, index, context, resultOf(1));
+      i = 2;
+    } else if (decl && index) {
       t = goDeclaredValueType(decl, filePath, index, context, depth + 1);
     } else if (context.getImportMappings(filePath, 'go').some((m) => m.localName === head.text)) {
       // `pkg.Var`, `pkg.New(…)`, `pkg.T{…}`, `pkg.T(x)`: a package-level
@@ -27145,6 +33627,37 @@ function goFuncFieldResultType(t: GoTypeText, name: string, context: ResolutionC
 }
 
 /**
+ * What calling a Go local that holds a function gives: result `result` of
+ * the `func` literal its declaration gives it (`split := func(r *Route)
+ * (*Route, *Router) {…}`, `var mk = func() *Router {…}`), or of the func type
+ * a parameter is declared with (`mk func() *Router`). Go types the variable
+ * by that signature, so whatever it is assigned later returns the same
+ * (#3448). Only the signature is read, never the literal's body. Undefined
+ * for any other local: one of a named func type, a `var` that writes its
+ * type, one of several a declaration names, and a literal called where it is
+ * written (`func() T {…}()`), which gives the local a T and not a function.
+ */
+function goFuncValueResultType(decl: GoDecl, filePath: string, index: GoScopeIndex, context: ResolutionContext, result = 0): GoTyped {
+  const code = index.code;
+  let signature: string | undefined;
+  if (decl.kind === 'param') {
+    if (decl.type !== undefined && /^func\s*\(/.test(decl.type)) signature = decl.type.replace(/^func\s*/, '');
+  } else if (decl.value?.n === 1) {
+    let p = decl.value.at;
+    while (code[p] === ' ' || code[p] === '\t') p++;
+    if (!code.startsWith('func', p) || isGoIdentChar(code.charCodeAt(p + 4))) return undefined;
+    const sig = goSignature(code, p + 4);
+    if (!sig) return undefined;
+    let end = (index.close.get(sig.body) ?? code.length) + 1;
+    while (code[end] === ' ' || code[end] === '\t' || code[end] === '\r') end++;
+    if (end < code.length && code[end] !== '\n' && code[end] !== ';' && code[end] !== '}') return undefined;
+    signature = code.slice(p + 4, sig.body);
+  }
+  const text = signature === undefined ? undefined : goResultText(signature, result);
+  return text === undefined ? undefined : goTypeTextAt(text, filePath, decl.at, index, context);
+}
+
+/**
  * The first result type of a Go function or method node, read in its own
  * file: `CardDo` of `(value int) CardDo`, `*Response` of `(ctx context.Context)
  * (*Response, error)`, `int` of `() (n int, err error)`. Undefined for none.
@@ -27227,11 +33740,11 @@ function goExprType(
     if (!t) return t;
     return t.text.startsWith('*') ? { ...t, text: t.text.slice(1) } : undefined;
   }
-  // `make(T, …)`, `new(T)`, `append(xs, …)`.
+  // `make(T, …)`, `new(T)`, `append(xs, …)`; a chain from one (`new(T).M()`)
+  // is read with the chains below.
   const builtin = /^(make|new|append)\s*\(/.exec(s);
-  if (builtin) {
+  if (builtin && goClosingBracket(s, builtin[0].length - 1) === s.length - 1) {
     const open = builtin[0].length - 1;
-    if (goClosingBracket(s, open) !== s.length - 1) return undefined;
     const first = goSplitTopLevel(s.slice(open + 1, -1), ',')[0]?.trim();
     if (!first) return undefined;
     if (builtin[1] === 'make') return goTypeTextAt(first, filePath, at, index, context);
@@ -27665,7 +34178,7 @@ function goHeaderValueEnd(code: string, at: number): number {
     const c = code[i];
     if (c === '(' || c === '[') depth++;
     else if (c === ')' || c === ']') { if (--depth < 0) return i; }
-    else if (depth === 0 && (c === ';' || c === '{' || c === '\n')) return i;
+    else if (depth === 0 && (c === ';' || c === '{' || (c === '\n' && !goContinuesAfterDot(code, at, i)))) return i;
   }
   return code.length;
 }
@@ -27838,6 +34351,8 @@ function pythonConditionalArms(raw: string): [string, string] | null {
  */
 function pythonValueEvidence(raw: string, signature: string | null): PythonAttrEvidence {
   let v = raw.trim();
+  // `(a if c else b)`, a value wrapped over lines: the shape reads it as a tuple.
+  for (let inner = pythonParenthesized(v); inner !== null; inner = pythonParenthesized(v)) v = inner;
   const arms = pythonConditionalArms(v);
   if (arms) {
     const [a, b] = arms.map((arm) => pythonValueEvidence(arm, signature));
@@ -27892,11 +34407,26 @@ function pythonJoinedValue(lines: string[], ln: number, first: string, lastLine:
  * wrong.
  */
 function pythonValueCallees(value: string): string[] {
-  const arms = pythonConditionalArms(value.trim());
+  let v = value.trim();
+  for (let inner = pythonParenthesized(v); inner !== null; inner = pythonParenthesized(v)) v = inner;
+  const arms = pythonConditionalArms(v);
   if (arms) return arms.flatMap(pythonValueCallees);
-  const shape = pythonExprShape(value.trim().replace(/^await\s+/, ''));
+  const shape = pythonExprShape(v.replace(/^await\s+/, ''));
   const call = shape && /^([A-Za-z_][\w.]*) ?\(\)$/.exec(shape);
   return call ? [call[1]!] : [];
+}
+
+/**
+ * The expression a pair of parentheses wraps whole — `(a if c else b)`, or a
+ * value wrapped over lines — or null for anything else: `()`, a tuple, a
+ * generator expression, a call on what the parentheses hold.
+ */
+function pythonParenthesized(v: string): string | null {
+  if (!v.startsWith('(') || !v.endsWith(')') || pythonExprShape(v) !== '()') return null;
+  const inner = v.slice(1, -1).trim();
+  if (!inner || pythonTopLevelParts(inner).length > 1) return null;
+  const shape = pythonExprShape(inner);
+  return shape === null || /(?:^|\s)for\s/.test(shape) ? null : inner;
 }
 
 /**
@@ -28476,7 +35006,10 @@ function pythonFactoryTypeUncached(
     if (ann === 'runtime') return 'runtime';
     if (!ann || !('type' in ann)) return null;
     if (/^(?:typing(?:_extensions)?\.)?Self$/.test(ann.type)) return receiver;
-    return pythonClassNamed(ann.type, fn.filePath, context);
+    // `-> Path` after `from pathlib import Path`: a class from outside the
+    // project, which no project method belongs to (#3038).
+    return pythonClassNamed(ann.type, fn.filePath, context) ??
+      (isPythonOutsideModuleName(ann.type.split('.')[0]!, fn.filePath, context) ? 'runtime' : null);
   }
 
   // No annotation: every `return` in the body, outside nested defs/classes.
@@ -28739,20 +35272,25 @@ export function matchPythonTypedLocalCall(ref: UnresolvedRef, context: Resolutio
   return read.size > 0 ? { ...hit, metadata: { typeFrom: [...read].sort() } } : hit;
 }
 
-/** Per context: a python file's functions and methods, the latest-starting first, for the defs around a call. */
-const PY_FILE_DEFS = new WeakMap<ResolutionContext, Map<string, Node[]>>();
-
-function pythonFileDefs(filePath: string, context: ResolutionContext): Node[] {
-  const memo = pyMemo(PY_FILE_DEFS, context);
-  let hit = memo.get(filePath);
-  if (!hit) {
-    hit = context.getNodesInFile(filePath)
-      .filter((n) => n.kind === 'function' || n.kind === 'method')
-      .sort((a, b) => b.startLine - a.startLine);
-    if (memo.size >= PY_MEMO_CAP) memo.clear();
-    memo.set(filePath, hit);
-  }
-  return hit;
+/**
+ * A method call on a Python local or parameter, typed by what the def that
+ * binds it gives it everywhere (pythonLocalClass): that class's method, its
+ * own or a base's, else the one subclass that defines it. Null when the local
+ * holds a builtin or a class from outside the project, or a project class with
+ * no such method; undefined when its class is unknown or contested, and the
+ * name strategies decide as before.
+ */
+function matchPythonLocalClassCall(receiver: string, methodName: string, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
+  const scope = pythonBindingScope(receiver, ref, context);
+  if (!scope) return undefined;
+  const read = new Set<string>();
+  const cls = pythonLocalClass(scope, receiver, ref, context, read);
+  if (cls === null) return undefined;
+  if (cls === 'runtime') return null;
+  const hit = pythonMethodOnClass(cls, methodName, ref, context, read) ?? pythonSubclassMethod(cls, methodName, ref, context);
+  if (!hit) return null;
+  read.delete(ref.filePath);
+  return read.size > 0 ? { ...hit, metadata: { typeFrom: [...read].sort() } } : hit;
 }
 
 /**
@@ -28787,7 +35325,7 @@ function pythonScopeBindings(scope: Node, name: string, context: ResolutionConte
     };
     const bindings: PythonBinding[] = [];
     for (const i of pythonOwnLines(scope, scope.filePath, context)) {
-      if (names(i)) bindings.push(...pythonLineBindings(lines, i, statements, name));
+      if (names(i)) bindings.push(...pythonLineBindings(lines, i, statements, name, true));
     }
     hit = { param: pythonParamAnnotation(scope.signature ?? '', name), bindings };
     if (memo.size >= PY_MEMO_CAP) memo.clear();
@@ -28803,8 +35341,8 @@ function pythonScopeBindings(scope: Node, name: string, context: ResolutionConte
  * declares it `global`.
  */
 function pythonBindingScope(name: string, ref: UnresolvedRef, context: ResolutionContext): Node | null {
-  for (const scope of pythonFileDefs(ref.filePath, context)) {
-    if (scope.startLine > ref.line || scope.endLine < ref.line) continue;
+  // The defs around the reference, innermost first: those of the file's defs that hold its line.
+  for (const scope of pythonScopesAround(ref, context)) {
     const { param, bindings } = pythonScopeBindings(scope, name, context);
     if (param !== undefined) return scope;
     if (bindings.some((b) => b.kind === 'global')) return null;
@@ -28870,14 +35408,19 @@ const PY_LOCAL_CLASS_MEMO = new WeakMap<ResolutionContext, Map<string, { answer:
  * copies holds; `name = None` says nothing either way. Each class is the one
  * the file's imports name (pythonClassNamed), so one from outside the project,
  * as `from queue import Queue` gives, is none of the project's ('runtime').
+ * A loop or comprehension target holds an element of an iterable whose
+ * elements are written out or whose annotation names them (`list[T]`, a
+ * callee's `-> list[T]`), and a `with` target what a `contextmanager`
+ * generator yields (pythonTargetClass, #3446, #3445).
  *
  * Anything else that binds the name leaves its type unknown (null): a
- * parameter without an annotation, a `for` / `with` / `except` / comprehension
- * target, a tuple or augmented assignment, a walrus, an import, `del`, a
- * nested `def` or `class` of the name, a `nonlocal` write from a def nested in
- * the scope. So does a value that names no class — `{}` is a dict, and
- * `json.load(p)`, `Foo().data()` or a union are unknown — and a callee the
- * scope or a def around it rebinds (`Store = load(); reg = Store()`).
+ * parameter without an annotation, a loop or `with` target bound from
+ * anything else, an `except` target, a tuple or augmented assignment, a
+ * walrus, an import, `del`, a nested `def` or `class` of the name, a
+ * `nonlocal` write from a def nested in the scope. So does a value that names
+ * no class — `{}` is a dict, and `json.load(p)`, `Foo().data()` or a union
+ * are unknown — and a callee the scope or a def around it rebinds (`Store =
+ * load(); reg = Store()`).
  */
 function pythonLocalClass(
   scope: Node,
@@ -28905,16 +35448,28 @@ function pythonLocalClassUncached(
   ref: UnresolvedRef,
   context: ResolutionContext,
   read: Set<string>,
+  viaLocalCalls = true,
 ): PythonTypeAnswer {
   const filePath = scope.filePath;
   const { param, bindings } = pythonScopeBindings(scope, name, context);
   const evidence: PythonEvidence[] = [];
+  // Answers read through another local's method (`s = store.stage()`), already classes.
+  const made: PythonTypeAnswer[] = [];
   if (param !== undefined) {
     const ev = param === null ? null : pythonAnnotationEvidence(param);
     if (!ev) return null;
     evidence.push(ev);
   }
   for (const b of bindings) {
+    if (b.kind === 'other') {
+      if (b.repeated) continue;
+      // A loop or `with` target holds one value of what it is bound from,
+      // where that says what it makes (pythonTargetClass).
+      const held = b.from && viaLocalCalls ? pythonTargetClass(b.from, scope, { ...ref, line: (b.line ?? scope.startLine - 1) + 1 }, context, read) : null;
+      if (held === null) return null;
+      made.push(held);
+      continue;
+    }
     if (b.kind !== 'assign') return null;
     let ev: PythonAttrEvidence;
     if (b.type) {
@@ -28931,6 +35486,15 @@ function pythonLocalClassUncached(
       ev = pythonAnnotationEvidence(copied.param);
     } else {
       const at: UnresolvedRef = { ...ref, line: b.line + 1 };
+      // `s = store.stage()` on a local `store`: what `stage` returns on the
+      // class the local holds (#3240).
+      const call = viaLocalCalls ? pythonLocalMethodCall(b.value) : null;
+      if (call && call.head !== name && pythonBindsLocally(call.head, at, context, false)) {
+        const result = pythonLocalMethodResult(call, at, context, read);
+        if (result === null) return null;
+        made.push(result);
+        continue;
+      }
       if (pythonValueCallees(b.value).some((c) => pythonBindsLocally(c.split('.')[0]!, at, context, false))) return null;
       ev = pythonValueEvidence(b.value, null);
     }
@@ -28938,24 +35502,455 @@ function pythonLocalClassUncached(
     evidence.push(ev);
   }
   // Nothing here can be a project class: a builtin, or no evidence.
-  if (!evidence.some((ev) => ev !== 'runtime')) return evidence.length > 0 ? 'runtime' : null;
+  if (!evidence.some((ev) => ev !== 'runtime') && !made.some((m) => m !== 'runtime')) {
+    return evidence.length + made.length > 0 ? 'runtime' : null;
+  }
 
-  // A def or class of the name nested in the scope binds it there, a def
-  // nested in it can rebind the scope's own through `nonlocal`, and `with … as
-  // (a, name)` binds it in a way pythonLineBindings doesn't read.
-  if (pythonFileDefs(filePath, context).some((n) => n.id !== scope.id && n.name === name &&
-      n.startLine > scope.startLine && n.endLine <= scope.endLine) ||
-      pythonFileClasses(filePath, context).some((n) => n.name === name &&
+  // A def or class of the name nested in the scope binds it there, and a def
+  // nested in it can rebind the scope's own through `nonlocal`.
+  if (nodesNamed(context, filePath, name).some((n) => n.name === name && n.id !== scope.id &&
+      (n.kind === 'function' || n.kind === 'method' || n.kind === 'class') &&
       n.startLine > scope.startLine && n.endLine <= scope.endLine)) return null;
   const lines = pythonMemberLines(filePath, context);
-  const n = escapeRegExp(name);
-  const nonlocal = new RegExp(`^\\s*nonlocal\\b.*(?<![\\w.])${n}\\b`);
-  const asTuple = new RegExp(`\\bas\\s*\\([^)]*(?<![\\w.])${n}\\b`);
-  for (let i = scope.startLine - 1; i < Math.min(scope.endLine, lines.length); i++) {
-    const line = lines[i]!;
-    if (line.includes(name) && (nonlocal.test(line) || asTuple.test(line))) return null;
+  if (pythonNameScan(context, `nonlocal\0${filePath}`, () => lines.some((line) => line.includes('nonlocal')))) {
+    const n = escapeRegExp(name);
+    const nonlocal = new RegExp(`^\\s*nonlocal\\b.*(?<![\\w.])${n}\\b`);
+    for (let i = scope.startLine - 1; i < Math.min(scope.endLine, lines.length); i++) {
+      const line = lines[i]!;
+      if (line.includes(name) && nonlocal.test(line)) return null;
+    }
   }
-  return pythonAgree(evidence.map((ev) => pythonEvidenceClass(ev, filePath, context, read, 0, null)));
+  return pythonAgree([...evidence.map((ev) => pythonEvidenceClass(ev, filePath, context, read, 0, null)), ...made]);
+}
+
+/** A whole value `head.method(…)` (awaited or not) on a plain name other than `self` / `cls`. */
+function pythonLocalMethodCall(value: string): { head: string; method: string; awaited: boolean } | null {
+  let v = value.trim();
+  const awaited = /^await\s/.test(v);
+  if (awaited) v = v.replace(/^await\s+/, '');
+  const shape = pythonExprShape(v);
+  const m = shape ? /^([A-Za-z_]\w*)\.([A-Za-z_]\w*) ?\(\)$/.exec(shape) : null;
+  return m && m[1] !== 'self' && m[1] !== 'cls' ? { head: m[1]!, method: m[2]!, awaited } : null;
+}
+
+/**
+ * What `head.method(…)` returns, `head` a local of a project class: the
+ * method's (own or a base's) `-> T`, or the class its returns agree on
+ * (pythonFactoryType). The local's own class is read without going through
+ * another local's method, so a chain of them stops after one link.
+ */
+function pythonLocalMethodResult(
+  call: { head: string; method: string; awaited: boolean },
+  at: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): PythonTypeAnswer {
+  const scope = pythonBindingScope(call.head, at, context);
+  if (!scope) return null;
+  const owner = pythonLocalClassUncached(scope, call.head, at, context, read, false);
+  if (!owner || owner === 'runtime') return null;
+  return pythonFactoryType(`${owner.name}.${call.method}`, call.awaited, owner.filePath, context, read);
+}
+
+/**
+ * The class a loop or `with` target of `scope` holds, read from what it is
+ * bound from (#3446): one element of an iterable whose elements are written
+ * out, or what a context manager hands to `as`. Null when that cannot be read
+ * exactly, and the target stays as unknown as it was.
+ */
+function pythonTargetClass(
+  from: PythonTargetSource,
+  scope: Node,
+  at: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): PythonTypeAnswer {
+  // Kept per def and source: a long body that binds many targets from one
+  // iterable or manager reads it once. Every binding line of the def reads
+  // the same scopes around it, so where it sits changes nothing.
+  const source = from.kind === 'loop' ? `loop\0${from.iterable}` : `with\0${from.index ?? ''}\0${from.manager}`;
+  const hit = pythonNameScan(context, `target\0${scope.id}\0${source}`, () => {
+    const own = new Set<string>();
+    const answer = from.kind === 'loop'
+      ? pythonElementClass(from.iterable, scope, at, context, own)
+      : pythonManagedClass(from.manager, from.index, scope, at, context, own);
+    return { answer, read: [...own] };
+  });
+  for (const f of hit.read) read.add(f);
+  return hit.answer;
+}
+
+/**
+ * The class of each element of `iterable`, an expression of `scope` read at
+ * `at`: a list, tuple or set written out or built by a comprehension, in place
+ * (`for t in [Thread(), Thread()]`) or as the one value of a local the def
+ * never rebinds or adds to (`threads = [Thread(target=f) for f in fs]`), whose
+ * element expressions all make one class; or what an annotation says iterating
+ * it gives (#3445): a parameter's `items: list[T]`, or the `-> list[T]` of the
+ * def a call runs, written in place or assigned once to a local.
+ */
+function pythonElementClass(
+  iterable: string,
+  scope: Node,
+  at: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): PythonTypeAnswer {
+  let v = iterable.trim();
+  for (let inner = pythonParenthesized(v); inner !== null; inner = pythonParenthesized(v)) v = inner;
+  const shown = pythonDisplayElements(v);
+  if (shown) return pythonValuesClass(shown, at, context, read);
+  if (!/^[A-Za-z_]\w*$/.test(v)) return pythonReturnedElementClass(v, scope, at, context, read);
+  const { param, bindings } = pythonScopeBindings(scope, v, context);
+  if (param !== undefined) {
+    // A parameter the def never rebinds: one element of what its annotation says it holds.
+    const element = param && bindings.length === 0 ? pythonElementAnnotation(param, scope.filePath, context) : null;
+    return element ? pythonAnnotationClass(element, scope.filePath, context) : null;
+  }
+  const only = bindings.length === 1 ? bindings[0]! : null;
+  if (!only || only.kind !== 'assign' || only.type) return null;
+  const elements = pythonDisplayElements(only.value);
+  if (elements) return pythonContainerChanged(scope, v, context) ? null : pythonValuesClass(elements, { ...at, line: only.line + 1 }, context, read);
+  return pythonReturnedElementClass(only.value, scope, { ...at, line: only.line + 1 }, context, read);
+}
+
+/**
+ * The class of each element of what a whole call returns (#3445): the `->
+ * list[T]` of the def it runs (pythonCalledDef, pythonElementAnnotation), read
+ * from that def's file. Null for a callee without such an annotation, an
+ * `async def` (it returns a coroutine), and one under a decorator that may
+ * return something else.
+ */
+function pythonReturnedElementClass(
+  value: string,
+  scope: Node,
+  at: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): PythonTypeAnswer {
+  const fn = pythonCalledDef(value, scope, at, context, read)?.fn;
+  const lines = fn ? pythonLines(context, fn.filePath) : null;
+  if (!fn || !lines || /^\s*async\s+def\b/.test(lines[fn.startLine - 1] ?? '')) return null;
+  if (!pythonDecoratorsOf(fn, context).every((d) => PYTHON_SAME_RESULT_DECORATOR.test(d))) return null;
+  const returns = /->\s*(.+)$/.exec(fn.signature ?? '');
+  const element = returns ? pythonElementAnnotation(returns[1]!, fn.filePath, context) : null;
+  return element ? pythonAnnotationClass(element, fn.filePath, context) : null;
+}
+
+/** Decorators under which a call still returns what the def's annotation says. */
+const PYTHON_SAME_RESULT_DECORATOR = /^(?:staticmethod|classmethod|(?:abc\.)?abstractmethod|(?:typing\.|typing_extensions\.|t\.)?(?:override|final)|(?:functools\.)?(?:cache|lru_cache)(?:\(.*\))?)$/;
+
+/**
+ * The decorators written above a def, nearest first, each without its `@` and
+ * joined over the lines it spans. A blank or comment line between them is
+ * skipped, as Python skips it.
+ */
+function pythonDecoratorsOf(fn: Node, context: ResolutionContext): string[] {
+  return pythonNameScan(context, `decorators\0${fn.id}`, () => {
+    const lines = pythonMemberLines(fn.filePath, context);
+    const starts = pythonStatementStarts(fn.filePath, context);
+    const out: string[] = [];
+    for (let end = fn.startLine - 2; end >= 0 && out.length < 16; ) {
+      if (!(lines[end] ?? '').trim()) { end--; continue; }
+      let first = end;
+      while (first > 0 && starts[first] === false) first--;
+      const text = lines.slice(first, end + 1).map((l) => l.trim()).join(' ');
+      if (!text.startsWith('@')) break;
+      out.push(text.slice(1).trim());
+      end = first - 1;
+    }
+    return out;
+  });
+}
+
+/**
+ * The `def` a plain receiver names where a call reads it: the one function of
+ * that name written directly in the innermost def around the call that binds
+ * the name, or else the module's own or the one it imports from a project
+ * module. Null when the name is bound any other way there: a parameter, an
+ * assignment or another target, a class, two defs, a module-level rebinding.
+ */
+function pythonDefNamed(receiver: string, ref: UnresolvedRef, context: ResolutionContext): Node | null {
+  const named = nodesNamed(context, ref.filePath, receiver).filter((n) => n.name === receiver && (n.kind === 'function' || n.kind === 'class'));
+  // Most receivers name no def of the file and no import: nothing more is read for those.
+  if (named.length === 0 && importsBoundTo(context.getImportMappings(ref.filePath, 'python'), receiver).length === 0) return null;
+  // A lambda parameter or comprehension variable of the call's own statement is the receiver instead.
+  if (pythonStatementBindsAt(receiver, ref, context)) return null;
+  for (const scope of pythonScopesAround(ref, context)) {
+    const { param, bindings } = pythonScopeBindings(scope, receiver, context);
+    if (bindings.some((b) => b.kind === 'global')) break;
+    if (param !== undefined || bindings.length > 0) return null;
+    const nested = named.filter((n) => n.qualifiedName === `${scope.qualifiedName}::${receiver}`);
+    if (nested.length > 0) return nested.length === 1 && nested[0]!.kind === 'function' ? nested[0]! : null;
+  }
+  if (pythonGlobalBindings(receiver, ref.filePath, context).some((b) => b.kind !== 'import')) return null;
+  if (named.some((n) => n.kind === 'class' && n.qualifiedName === receiver)) return null;
+  return pythonClassNamed(receiver, ref.filePath, context, 'function');
+}
+
+/**
+ * What a receiver that names a `def` holds (pythonDefNamed): the class the
+ * `-> T` of its one decorator names, when that decorator is written bare and
+ * is a project function (`@command` over `def command(f) -> Command`), with
+ * the files read for it. 'unread' for any other def: undecorated, under a
+ * decorator factory (`@click.command()` returns a callable), several
+ * decorators, or one whose return says nothing usable. Undefined when the
+ * receiver names no def.
+ */
+function pythonDefReceiverClass(
+  receiver: string,
+  ref: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): PythonTypeAnswer | 'unread' | undefined {
+  const fn = pythonDefNamed(receiver, ref, context);
+  if (!fn) return undefined;
+  const decorators = pythonDecoratorsOf(fn, context);
+  if (decorators.length !== 1 || !/^[A-Za-z_][\w.]*$/.test(decorators[0]!)) return 'unread';
+  const decorator = pythonClassNamed(decorators[0]!, fn.filePath, context, 'function');
+  const returns = decorator ? /->\s*(.+)$/.exec(decorator.signature ?? '') : null;
+  if (!decorator || !returns) return 'unread';
+  if (/^\s*async\s+def\b/.test(pythonLines(context, decorator.filePath)?.[decorator.startLine - 1] ?? '')) return 'unread';
+  read.add(fn.filePath);
+  read.add(decorator.filePath);
+  return pythonAnnotationClass(returns[1]!, decorator.filePath, context) ?? 'unread';
+}
+
+/**
+ * The element expressions of a list, tuple or set that is the whole of
+ * `value`: each one written out (`[A(), B()]`), or the one a comprehension
+ * builds (`[A(x) for x in xs]` → `A(x)`). Null for anything else: a dict, a
+ * starred element, a parenthesized expression, an empty display, a long one.
+ */
+function pythonDisplayElements(value: string): string[] | null {
+  const v = value.trim();
+  const code = pythonBlankStrings(v);
+  const open = code[0];
+  if ((open !== '[' && open !== '(' && open !== '{') || pythonClosingParen(code, 0) !== code.length - 1) return null;
+  const cuts: number[] = [0];
+  let depth = 0;
+  for (let i = 1; i < code.length - 1; i++) {
+    const c = code[i]!;
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (depth !== 0) continue;
+    else if (c === ',') cuts.push(i);
+    else if (c === ':') return null; // a dict, a lambda, a walrus
+    else if (/\s/.test(code[i - 1]!) && /^(?:async\s+for|for)\s/.test(code.slice(i, i + 12))) {
+      return cuts.length === 1 && v.slice(1, i).trim() ? [v.slice(1, i).trim()] : null;
+    }
+  }
+  cuts.push(code.length - 1);
+  const parts = cuts.slice(1).map((cut, k) => v.slice(cuts[k]! + 1, cut).trim());
+  if (parts.length > 1 && parts[parts.length - 1] === '') parts.pop();
+  else if (open === '(' && parts.length === 1) return null; // `(a)` is `a`
+  if (parts.length === 0 || parts.length > 32 || parts.some((p) => p === '' || p.startsWith('*'))) return null;
+  return parts;
+}
+
+/** The one class every one of these expressions makes, each read at `at`; null when any is unknown or they differ. */
+function pythonValuesClass(values: string[], at: UnresolvedRef, context: ResolutionContext, read: Set<string>): PythonTypeAnswer {
+  const answers: PythonTypeAnswer[] = [];
+  for (const value of values) {
+    const ev = pythonValueEvidence(value, null);
+    if (!ev) return null;
+    if (pythonValueCallees(value).some((c) => pythonBindsLocally(c.split('.')[0]!, at, context, false))) return null;
+    answers.push(pythonEvidenceClass(ev, at.filePath, context, read, 0, null));
+  }
+  return pythonAgree(answers);
+}
+
+/**
+ * Whether `scope`'s own lines add to or store into the container `name`
+ * (`name.append(x)`, `name[0] = x`): its elements are then not only the ones
+ * its one assignment wrote.
+ */
+function pythonContainerChanged(scope: Node, name: string, context: ResolutionContext): boolean {
+  return pythonNameScan(context, `container\0${scope.id}\0${name}`, () => {
+    const lines = pythonMemberLines(scope.filePath, context);
+    const changed = new RegExp(`(?<![\\w.])${escapeRegExp(name)}\\s*(?:\\.\\s*(?:append|extend|insert|add|update|appendleft|extendleft)\\b|\\[[^\\]]*\\]\\s*=(?!=))`);
+    return pythonOwnLines(scope, scope.filePath, context).some((i) => lines[i]!.includes(name) && changed.test(lines[i]!));
+  });
+}
+
+/**
+ * The def a whole call expression of `scope` runs, read at `at`, with the
+ * class it was found on: a module-level function or `Class.method` as the
+ * file's imports name them (as pythonFactoryType reads a factory), a method of
+ * the class around the calling method (`self.method(…)`), or a method of the
+ * class a local of the def holds (`runner.isolation()`), each the class's own
+ * or a declared base's. Null for any other callee and for one the code around
+ * the call rebinds.
+ */
+function pythonCalledDef(
+  value: string,
+  scope: Node,
+  at: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): { fn: Node; owner: Node | null } | null {
+  const shape = pythonExprShape(value.trim());
+  const callee = shape ? /^([A-Za-z_][\w.]*) ?\(\)$/.exec(shape)?.[1] : undefined;
+  if (!callee) return null;
+  const segs = callee.split('.');
+  const head = segs[0]!;
+  const last = segs[segs.length - 1]!;
+  const onClass = (owner: Node | null): { fn: Node; owner: Node | null } | null => {
+    const hit = owner ? pythonFindMethod(owner, last, context, read) : null;
+    if (hit) read.add(hit.method.filePath);
+    return hit ? { fn: hit.method, owner } : null;
+  };
+  if (head === 'self' || head === 'cls') {
+    // The first parameter of a method is the instance, or the class for a classmethod.
+    if (segs.length !== 2 || scope.kind !== 'method' || !new RegExp(`^\\(\\s*${head}\\s*[,):]`).test(scope.signature ?? '')) return null;
+    return onClass(pythonFileClasses(scope.filePath, context).find((c) => scope.qualifiedName === `${c.qualifiedName}::${scope.name}`) ?? null);
+  }
+  if (pythonBindsLocally(head, at, context, false)) {
+    if (segs.length !== 2) return null;
+    const binder = pythonBindingScope(head, at, context);
+    const owner = binder ? pythonLocalClassUncached(binder, head, at, context, read, false) : null;
+    return owner && owner !== 'runtime' ? onClass(owner) : null;
+  }
+  if (segs.length > 1 && /^[A-Z]/.test(segs[segs.length - 2]!)) return onClass(pythonClassNamed(segs.slice(0, -1).join('.'), scope.filePath, context));
+  const fn = pythonClassNamed(callee, scope.filePath, context, 'function');
+  if (fn) read.add(fn.filePath);
+  return fn ? { fn, owner: null } : null;
+}
+
+/** The typing names whose one type argument is what iterating them gives. */
+const PYTHON_ELEMENT_CONTAINERS: ReadonlySet<string> = new Set([
+  'list', 'List', 'set', 'Set', 'frozenset', 'FrozenSet', 'AbstractSet', 'MutableSet', 'Sequence', 'MutableSequence',
+  'Collection', 'Iterable', 'Iterator', 'Reversible', 'deque', 'Deque', 'AsyncIterable', 'AsyncIterator',
+]);
+
+/**
+ * What iterating a value of the annotation `raw` gives, as written:
+ * `list[T]`, `Sequence[T]`, `t.Iterator[T]`, `tuple[T, ...]`, a generator's
+ * `Generator[T, S, R]`. The container must be the typing or builtin one: a
+ * project class of that name read from `fromFile` is its own business. Null
+ * for anything else, a dict and a fixed-length tuple included.
+ */
+function pythonElementAnnotation(raw: string, fromFile: string, context: ResolutionContext): string | null {
+  const t = raw.trim().replace(/^['"]|['"]$/g, '').trim();
+  const m = /^((?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*)\s*\[([\s\S]*)\]$/.exec(t);
+  // (`list[A] | list[B]` ends in a bracket that is not the first one's.)
+  if (!m || pythonClosingParen(t, t.indexOf('[', m[1]!.length)) !== t.length - 1) return null;
+  const head = m[1]!.split('.').pop()!;
+  const args = pythonTopLevelParts(m[2]!).map((a) => a.trim());
+  if (args[args.length - 1] === '') args.pop();
+  let element: string | null = null;
+  if (PYTHON_ELEMENT_CONTAINERS.has(head) && args.length === 1) element = args[0]!;
+  else if ((head === 'tuple' || head === 'Tuple') && args.length === 2 && args[1] === '...') element = args[0]!;
+  else if ((head === 'Generator' || head === 'AsyncGenerator') && args.length >= 1 && args.length <= 3) element = args[0]!;
+  if (!element || pythonClassNamed(m[1]!, fromFile, context)) return null;
+  return element;
+}
+
+/** The class an annotation written in `fromFile` names: a project class, 'runtime' for a builtin or one from outside, else null. */
+function pythonAnnotationClass(raw: string, fromFile: string, context: ResolutionContext): PythonTypeAnswer {
+  const ann = pythonAnnotationEvidence(raw);
+  if (ann === 'runtime') return 'runtime';
+  if (!ann || !('type' in ann)) return null;
+  return pythonClassNamed(ann.type, fromFile, context) ??
+    (isPythonOutsideModuleName(ann.type.split('.')[0]!, fromFile, context) ? 'runtime' : null);
+}
+
+/**
+ * The class `with <manager> as …` binds, the whole value (`index` null) or
+ * the element at `index` of the tuple it is: what a generator the standard
+ * library's `contextmanager` wraps yields. Its `-> Iterator[T]` annotation
+ * decides when it has one (`Iterator[tuple[A, B]]` for a tuple target); else
+ * every `yield` of its body, which must agree, each a value that says what it
+ * makes or a local of the generator that does. Any other manager is unknown:
+ * a class's `__enter__` returns what it likes, and a function from outside
+ * the project may hand back a value of the project's (`closing(thing)`).
+ */
+function pythonManagedClass(
+  manager: string,
+  index: number | null,
+  scope: Node,
+  at: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): PythonTypeAnswer {
+  const fn = pythonCalledDef(manager, scope, at, context, read)?.fn;
+  const lines = fn ? pythonLines(context, fn.filePath) : null;
+  if (!fn || !lines) return null;
+  // Its one decorator is `contextmanager`, the name its file imports from
+  // outside the project (contextlib's), not a project function called that.
+  const decorators = pythonDecoratorsOf(fn, context);
+  const decorator = decorators.length === 1 ? /^((?:[A-Za-z_]\w*\.)*)((?:async)?contextmanager)$/.exec(decorators[0]!) : null;
+  if (!decorator) return null;
+  if (!isPythonOutsideModuleName(decorator[1] ? decorator[1].split('.')[0]! : decorator[2]!, fn.filePath, context)) return null;
+
+  // Kept per generator and place: every `with` over it, in every def of a
+  // file of thousands, asks the same thing of the same body.
+  const hit = pythonNameScan(context, `yields\0${fn.id}\0${index ?? ''}`, () => {
+    const own = new Set<string>();
+    const answer = pythonYieldedClass(fn, lines, index, at, context, own);
+    return { answer, read: [...own] };
+  });
+  for (const f of hit.read) read.add(f);
+  return hit.answer;
+}
+
+/** pythonManagedClass, once the generator `fn` is known: what it yields, whole or at `index`. */
+function pythonYieldedClass(
+  fn: Node,
+  lines: string[],
+  index: number | null,
+  at: UnresolvedRef,
+  context: ResolutionContext,
+  read: Set<string>,
+): PythonTypeAnswer {
+  const returns = /->\s*(.+)$/.exec(fn.signature ?? '');
+  if (returns) {
+    const yielded = pythonElementAnnotation(returns[1]!, fn.filePath, context);
+    if (!yielded) return null;
+    if (index === null) return pythonAnnotationClass(yielded, fn.filePath, context);
+    const tuple = /^(?:[A-Za-z_]\w*\.)*[Tt]uple\s*\[([\s\S]*)\]$/.exec(yielded.replace(/^['"]|['"]$/g, '').trim());
+    const parts = tuple ? pythonTopLevelParts(tuple[1]!).map((p) => p.trim()) : [];
+    if (index >= parts.length || parts.includes('...')) return null;
+    return pythonAnnotationClass(parts[index]!, fn.filePath, context);
+  }
+
+  const nested = context
+    .getNodesInFile(fn.filePath)
+    .filter((n) => n.id !== fn.id && n.startLine > fn.startLine && n.endLine <= fn.endLine &&
+      (n.kind === 'function' || n.kind === 'method' || n.kind === 'class'));
+  const answers: PythonTypeAnswer[] = [];
+  for (let ln = fn.startLine + 1; ln <= fn.endLine; ln++) {
+    if (nested.some((n) => ln >= n.startLine && ln <= n.endLine)) continue;
+    const text = (lines[ln - 1] ?? '').trim();
+    const code = pythonBlankStrings(text);
+    if (!/\byield\b/.test(code)) continue;
+    // Only a `yield` statement hands a value to `as`; one used as an expression, and `yield from`, are not read.
+    const stmt = /^yield\b(?!\s+from\b)\s*/.exec(code);
+    if (!stmt) return null;
+    const yieldLine = ln;
+    const joined = pythonJoinedValue(lines, ln, text.slice(stmt[0].length), fn.endLine);
+    ln = joined.end;
+    let expr = joined.text.trim();
+    if (index !== null) {
+      // The tuple yielded, written with or without its parentheses.
+      const wrapped = expr.startsWith('(') && pythonClosingParen(pythonBlankStrings(expr), 0) === expr.length - 1;
+      const elements = pythonDisplayElements(wrapped ? expr : `(${expr})`);
+      if (!elements || index >= elements.length) return null;
+      expr = elements[index]!;
+    }
+    if (expr === '' || expr === 'None') { answers.push('runtime'); continue; }
+    const here: UnresolvedRef = { ...at, filePath: fn.filePath, line: yieldLine };
+    if (/^[A-Za-z_]\w*$/.test(expr)) {
+      // A local of the generator: what its own bindings there make.
+      answers.push(pythonLocalClassUncached(fn, expr, here, context, read, false));
+      continue;
+    }
+    const ev = pythonValueEvidence(expr, null);
+    if (!ev) return null;
+    if (pythonValueCallees(expr).some((c) => c !== 'cls' && pythonBoundInDef(lines, fn.startLine, yieldLine, c.split('.')[0]!))) return null;
+    answers.push(pythonEvidenceClass(ev, fn.filePath, context, read, 1, null));
+  }
+  return pythonAgree(answers);
 }
 
 /**
@@ -28974,7 +35969,7 @@ function matchPythonFactoryChain(ref: UnresolvedRef, context: ResolutionContext)
   // call spells is a local there, not the module's class or factory.
   const lines = pythonLines(context, ref.filePath);
   let fn: Node | null = null;
-  for (const n of context.getNodesInFile(ref.filePath)) {
+  for (const n of nodesAroundLine(context, ref.filePath, ref.line)) {
     if ((n.kind !== 'function' && n.kind !== 'method') || n.startLine > ref.line || n.endLine < ref.line) continue;
     if (!fn || n.startLine > fn.startLine) fn = n;
   }
@@ -29361,12 +36356,17 @@ function matchRustPinnedCall(receiver: string, name: string, ref: UnresolvedRef,
 
 /**
  * Rust's lookup through a `Pin` (rustThroughWrapper) for `name`, on the type
- * it pins. A type parameter's own methods are its bound's, which the call
- * doesn't name: tokio's `read.poll_read(…)` on `read: Pin<&mut R>` went to
- * its `impl AsyncRead for Pin<P>`.
+ * it pins. A type parameter's own methods are its bounds', which no project
+ * impl on `Pin` stands for: tokio's `read.poll_read(…)` on `read: Pin<&mut R>`
+ * went to its `impl AsyncRead for Pin<P>`, and is `AsyncRead::poll_read` for
+ * an `R: AsyncRead`, as for a call on the parameter's own path
+ * (matchRustGenericPath). `BufWriter`'s `me.inner.as_mut().start_seek(pos)`,
+ * on a `#[pin] inner: W` under `impl<W: AsyncWrite + AsyncSeek>`, is
+ * `AsyncSeek::start_seek`.
  */
 function rustPinnedCallOn(pointee: string | null, name: string, ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
-  const inner = pointee !== null && !isRustTypeParam(pointee, ref, context) ? pointee : null;
+  const param = pointee !== null && isRustTypeParam(pointee, ref, context);
+  const inner = pointee !== null && !param ? pointee : null;
   const own = inner === null ? [] : context.getNodesByName(name).filter((n) => n.language === 'rust' && n.kind === 'method' &&
     (n.qualifiedName === `${inner}::${name}` || n.qualifiedName.endsWith(`::${inner}::${name}`)));
   const through = rustThroughWrapper('Pin', name, own, inner, ref, context);
@@ -29375,7 +36375,8 @@ function rustPinnedCallOn(pointee: string | null, name: string, ref: UnresolvedR
     const inherent = through.filter((n) => !isRustTraitImplMethod(n, context));
     target = preferCallSiteFile(inherent.length > 0 ? inherent : through, ref.filePath)[0] ?? null;
   }
-  return target ? { original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: 'instance-method' } : null;
+  if (target) return { original: ref, targetNodeId: target.id, confidence: 0.9, resolvedBy: 'instance-method' };
+  return param ? matchRustGenericPath(pointee!, name, ref, context) ?? null : null;
 }
 
 /**
@@ -30345,7 +37346,7 @@ const TS_MEMBER_OWNER_KINDS = new Set<string>(['class', 'interface']);
 
 /** The class or interface named `name` that `file` declares. */
 function tsTypeDeclaredIn(file: string, name: string, context: ResolutionContext): Node | undefined {
-  return context.getNodesInFile(file).find((n) => n.name === name && TS_MEMBER_OWNER_KINDS.has(n.kind));
+  return nodesNamed(context, file, name).find((n) => n.name === name && TS_MEMBER_OWNER_KINDS.has(n.kind));
 }
 
 /**
@@ -30416,7 +37417,7 @@ function tsNamedType(
     found = !node || isMergedAmbientDeclaration(node, context) ? null
       : TS_MEMBER_OWNER_KINDS.has(node.kind) ? node : tsTypeDeclaredIn(node.filePath, node.name, context) ?? null;
   } else if (!written.includes('.')) {
-    found = context.getNodesInFile(from.filePath).find((n) => n.id !== from.id && n.name === written && TS_MEMBER_OWNER_KINDS.has(n.kind)) ?? null;
+    found = nodesNamed(context, from.filePath, written).find((n) => n.id !== from.id && n.name === written && TS_MEMBER_OWNER_KINDS.has(n.kind)) ?? null;
   }
   memo.set(key, found);
   return found;
@@ -30431,10 +37432,12 @@ function tsNamedType(
  * or a property of that name (a function-typed field), leaves the answer
  * incomplete.
  */
-function tsMethodUpChain(cls: Node, name: string, at: UnresolvedRef, context: ResolutionContext, depth = 0): { method: Node | null; complete: boolean } {
+function tsMethodUpChain(cls: Node, name: string, at: UnresolvedRef, context: ResolutionContext, depth = 0, instanceOnly = false): { method: Node | null; complete: boolean } {
   const members = context.getNodesInFile(cls.filePath).filter((n) =>
     n.name === name && n.startLine >= cls.startLine && n.endLine <= cls.endLine &&
-    n.qualifiedName.slice(0, Math.max(0, n.qualifiedName.lastIndexOf('::'))).split(/::|\./).pop() === cls.name);
+    n.qualifiedName.slice(0, Math.max(0, n.qualifiedName.lastIndexOf('::'))).split(/::|\./).pop() === cls.name &&
+    // A call on an instance (`instanceOnly`) never reaches a static method: `edit.compose(other)` is the inherited one.
+    !(instanceOnly && n.isStatic));
   const own = members.find((n) => n.kind === 'method');
   if (own) return { method: own, complete: true };
   // A property of that name is what the call calls — bitwarden's `abstract
@@ -30452,11 +37455,81 @@ function tsMethodUpChain(cls: Node, name: string, at: UnresolvedRef, context: Re
       complete = false;
       continue;
     }
-    const up = tsMethodUpChain(base, name, at, context, depth + 1);
+    const up = tsMethodUpChain(base, name, at, context, depth + 1, instanceOnly);
     if (up.method) return up;
     if (!up.complete) complete = false;
   }
   return { method: null, complete };
+}
+
+/**
+ * The class or interface, `typeName` or one up its chain (as tsMethodUpChain
+ * walks it), whose member `name` is a property rather than a method:
+ * `Matcher`'s `snapshot?: () => …`, bitwarden's `abstract getAuthStatus: (…)
+ * => Promise<…>` (#3035). A call through it is the property's, or a method of
+ * a class that extends or implements that type: never an unrelated class's
+ * method of the name. Null when the type isn't found or has a method of the
+ * name.
+ */
+function tsPropertyOwner(typeName: string, file: string, name: string, at: UnresolvedRef, context: ResolutionContext): Node | null {
+  let known: Node | null | undefined = tsTypeDeclaredIn(file, typeName, context);
+  if (!known) {
+    const named = tsNamedType(typeName, { filePath: at.filePath, language: at.language, id: '' }, at, context);
+    known = named && named !== 'outside' ? named : !named ? tsAliasedType(typeName, file, at, context) : null;
+  }
+  return known ? tsPropertyUpChain(known, name, at, context, 0) : null;
+}
+
+function tsPropertyUpChain(cls: Node, name: string, at: UnresolvedRef, context: ResolutionContext, depth: number): Node | null {
+  const members = context.getNodesInFile(cls.filePath).filter((n) =>
+    n.name === name && n.startLine >= cls.startLine && n.endLine <= cls.endLine &&
+    n.qualifiedName.slice(0, Math.max(0, n.qualifiedName.lastIndexOf('::'))).split(/::|\./).pop() === cls.name);
+  if (members.some((n) => n.kind === 'method')) return null;
+  if (members.some((n) => n.kind === 'property' || n.kind === 'field')) return cls;
+  if (depth >= TS_BASE_WALK_DEPTH) return null;
+  for (const written of tsHeadSupertypes(cls, context) ?? []) {
+    const base = tsNamedType(written, cls, at, context);
+    if (!base || base === 'outside' || base.id === cls.id) continue;
+    const found = tsPropertyUpChain(base, name, at, context, depth + 1);
+    if (found) return found;
+  }
+  return null;
+}
+
+/** Per context: `<file>\0<type name>` → whether the file's code writes the name. */
+const JS_FILE_NAMES_TYPE = new WeakMap<ResolutionContext, Map<string, boolean>>();
+
+/** Whether `file` is the one declaring `type`, or its code writes `type`'s name (comments and strings blanked). */
+function jsFileNamesType(file: string, type: Node, context: ResolutionContext): boolean {
+  if (file === type.filePath) return true;
+  let memo = JS_FILE_NAMES_TYPE.get(context);
+  if (!memo) JS_FILE_NAMES_TYPE.set(context, (memo = new Map()));
+  const key = `${file}\0${type.name}`;
+  let hit = memo.get(key);
+  if (hit === undefined) {
+    const code = jsScopeFile(file, context)?.code ?? '';
+    hit = new RegExp(`(?<![\\w$.])${escapeRegExp(type.name)}(?![\\w$])`).test(code);
+    if (memo.size >= PATTERN_MEMO_CAP) memo.delete(memo.keys().next().value!);
+    memo.set(key, hit);
+  }
+  return hit;
+}
+
+/** Whether the class or interface declaring `method` is `type` or extends or implements it, read up the heads as tsMethodUpChain does. */
+function tsMethodOwnerIsSubtype(method: Node, type: Node, at: UnresolvedRef, context: ResolutionContext): boolean {
+  const ownerName = method.qualifiedName.slice(0, Math.max(0, method.qualifiedName.lastIndexOf('::'))).split(/::|\./).pop();
+  const owner = context.getNodesInFile(method.filePath).find((n) =>
+    TS_MEMBER_OWNER_KINDS.has(n.kind) && n.name === ownerName && n.startLine <= method.startLine && n.endLine >= method.endLine);
+  const walk = (cls: Node, depth: number): boolean => {
+    if (cls.id === type.id) return true;
+    if (depth >= TS_BASE_WALK_DEPTH) return false;
+    for (const written of tsHeadSupertypes(cls, context) ?? []) {
+      const base = tsNamedType(written, cls, at, context);
+      if (base && base !== 'outside' && base.id !== cls.id && walk(base, depth + 1)) return true;
+    }
+    return false;
+  };
+  return !!owner && walk(owner, 0);
 }
 
 /**
@@ -30495,27 +37568,39 @@ const TS_ALIASED_TYPES = new WeakMap<ResolutionContext, Map<string, Node | null>
  * The class or interface a type alias `file` declares stands for: react's
  * `export type BackendBridge = Bridge<BackendEvents, FrontendEvents>`, through
  * an alias of an alias, each name read the way the alias's own file reads it.
+ * An alias names one thing, so the walk is a loop that follows the chain to
+ * its end, however long, and every alias it passes gets that one answer; a
+ * chain that comes back to itself has none.
  */
-function tsAliasedType(name: string, file: string, at: UnresolvedRef, context: ResolutionContext, depth = 0): Node | null {
+function tsAliasedType(name: string, file: string, at: UnresolvedRef, context: ResolutionContext): Node | null {
   let memo = TS_ALIASED_TYPES.get(context);
   if (!memo) TS_ALIASED_TYPES.set(context, (memo = new Map()));
-  const key = file + '\0' + name;
-  const hit = memo.get(key);
-  if (hit !== undefined) return hit;
+  const walked = new Set<string>();
   let found: Node | null = null;
-  const alias = (context.getNodesInFileNamed?.(file, name) ?? context.getNodesInFile(file).filter((n) => n.name === name))
-    .find((n) => n.kind === 'type_alias');
-  const written = alias && depth < 4 ? tsAliasValueName(alias, context) : null;
-  // `type Box<T> = T | null` holds whatever its argument is.
-  if (alias && written && !tsClassTypeParameter(alias, written, context)) {
-    const named = tsNamedType(written, alias, at, context);
-    if (named && named !== 'outside') found = named;
-    else if (!named) {
-      const there = { ...at, filePath: alias.filePath, language: alias.language };
-      found = tsAliasedType(written.split('.').pop()!, tsImportedTypeFile(written, there, context) ?? alias.filePath, at, context, depth + 1);
+  for (;;) {
+    const key = file + '\0' + name;
+    const hit = memo.get(key);
+    if (hit !== undefined) {
+      found = hit;
+      break;
     }
+    if (walked.has(key)) break;
+    walked.add(key);
+    const alias = (context.getNodesInFileNamed?.(file, name) ?? nodesNamed(context, file, name).filter((n) => n.name === name))
+      .find((n) => n.kind === 'type_alias');
+    const written = alias ? tsAliasValueName(alias, context) : null;
+    // `type Box<T> = T | null` holds whatever its argument is.
+    if (!alias || !written || tsClassTypeParameter(alias, written, context)) break;
+    const named = tsNamedType(written, alias, at, context);
+    if (named) {
+      if (named !== 'outside') found = named;
+      break;
+    }
+    const there = { ...at, filePath: alias.filePath, language: alias.language };
+    name = written.split('.').pop()!;
+    file = tsImportedTypeFile(written, there, context) ?? alias.filePath;
   }
-  memo.set(key, found);
+  for (const key of walked) memo.set(key, found);
   return found;
 }
 
@@ -30538,6 +37623,8 @@ function tsKnownTypeCall(
   at: UnresolvedRef,
   context: ResolutionContext,
   confidence: number,
+  /** A call on an instance only: no static method answers it (tsMethodUpChain). */
+  instanceOnly = false,
 ): ResolvedRef | null | undefined {
   let known: Node | null | undefined = tsTypeDeclaredIn(file, typeName, context);
   if (!known) {
@@ -30546,7 +37633,7 @@ function tsKnownTypeCall(
     else if (!named) known = tsAliasedType(typeName, file, at, context);
   }
   if (!known) return undefined;
-  const up = nmTimedT('mc-tsknown', ref, () => tsMethodUpChain(known, methodName, at, context));
+  const up = nmTimedT('mc-tsknown', ref, () => tsMethodUpChain(known, methodName, at, context, 0, instanceOnly));
   if (up.method) return { original: ref, targetNodeId: up.method.id, confidence, resolvedBy: 'instance-method' };
   return up.complete ? null : undefined;
 }
@@ -30765,7 +37852,7 @@ function tsNamedClass(name: string, from: Node, ref: UnresolvedRef, context: Res
     const node = imported ? context.getNodeById?.(imported.targetNodeId) : undefined;
     if (node && (node.kind === 'class' || node.kind === 'component') && !isMergedAmbientDeclaration(node, context)) found = node;
   } else {
-    found = context.getNodesInFile(from.filePath).find((n) => n.kind === 'class' && n.name === name) ?? null;
+    found = nodesNamed(context, from.filePath, name).find((n) => n.kind === 'class' && n.name === name) ?? null;
   }
   memo.set(key, found);
   return found;
@@ -30922,10 +38009,21 @@ function findOwnMethod(nodesInFile: Node[], classNode: Node, methodName: string,
   const methods = rubyMethodsOfKindFirst(nodesInFile.filter((n) => n.kind === 'method' && n.name === methodName), kind);
   const exact = `${classNode.qualifiedName}::${methodName}`;
   const byName = `${classNode.name}::${methodName}`;
-  return (
+  const found =
     methods.find((n) => n.qualifiedName === exact) ??
-    methods.find((n) => n.qualifiedName === byName || n.qualifiedName.endsWith(`::${byName}`))
-  );
+    methods.find((n) => n.qualifiedName === byName || n.qualifiedName.endsWith(`::${byName}`));
+  if (found || classNode.language !== 'php') return found;
+  // PHP reads a method name without regard to case (#3297): `$c->GetRate()`
+  // calls `getRate()`. Try each spelling the file declares for it.
+  const lower = methodName.toLowerCase();
+  const spellings = new Set(nodesInFile
+    .filter((n) => n.kind === 'method' && n.language === 'php' && n.name !== methodName && n.name.toLowerCase() === lower)
+    .map((n) => n.name));
+  for (const declared of spellings) {
+    const own = findOwnMethod(nodesInFile, classNode, declared, kind);
+    if (own) return own;
+  }
+  return undefined;
 }
 
 /**
@@ -30933,12 +38031,13 @@ function findOwnMethod(nodesInFile: Node[], classNode: Node, methodName: string,
  * its own (findOwnMethod), else the nearest one a declared supertype has, as a
  * call on an instance of the class finds it. Django's `form.is_valid()` on
  * `Form` reaches `BaseForm::is_valid`, which the substring test this replaced
- * only found because `BaseForm` contains `Form`.
+ * only found because `BaseForm` contains `Form`. Read `from` a file, a Ruby
+ * class's ancestors are the declarations that file runs with.
  */
-function classStrategyMethod(classNode: Node, methodName: string, context: ResolutionContext, kind?: RubyMethodKind): Node | undefined {
+function classStrategyMethod(classNode: Node, methodName: string, context: ResolutionContext, kind?: RubyMethodKind, from?: string): Node | undefined {
   const own = findOwnMethod(context.getNodesInFile(classNode.filePath), classNode, methodName, kind);
   if (own) return own;
-  if (classNode.language === 'ruby') return rubyAncestorMethod(classNode.qualifiedName, methodName, context, kind) ?? undefined;
+  if (classNode.language === 'ruby') return rubyAncestorMethod(classNode.qualifiedName, methodName, context, kind, from) ?? undefined;
   if (classNode.language === 'php') return phpAncestorMethod(classNode, methodName, context) ?? undefined;
   return inheritedClassMethod([classNode], methodName, context, kind) ?? undefined;
 }
@@ -31017,7 +38116,7 @@ export function newReceiverClass(ref: UnresolvedRef, context: ResolutionContext)
     return imported.exportedName;
   }
   if (!imported && !written.includes('.') && JS_BUILT_INS.has(last) &&
-      !context.getNodesInFile(ref.filePath).some((n) => n.kind === 'class' && n.name === last)) {
+      !nodesNamed(context, ref.filePath, last).some((n) => n.kind === 'class' && n.name === last)) {
     return null;
   }
   return last;
@@ -31074,10 +38173,13 @@ function matchJavaCsharpNewReceiverCall(cls: string, written: string, method: st
     const visible = twins.filter((n) => isCsharpTypeVisible(n, ref, context));
     if (visible.length === 1) chosen = visible[0];
   } else {
+    // The written package's class, the imported one, or the one the file's
+    // own package or on-demand imports supply (importedFqnOf, #2976).
     const fqn = written.includes('.') ? written : importedFqnOf(cls, ref, context);
     const byPath = (n: Node) => n.filePath.replace(/\.java$/, '').endsWith('/' + fqn!.replace(/\./g, '/'));
     const ownPackage = twins.filter((n) => dirOf(n.filePath) === dirOf(ref.filePath));
-    chosen = fqn ? twins.find(byPath) : ownPackage.length === 1 ? ownPackage[0] : undefined;
+    chosen = fqn ? twins.find((n) => n.language === 'java' && javaTypeFqn(n) === fqn) ?? twins.find(byPath)
+      : ownPackage.length === 1 ? ownPackage[0] : undefined;
   }
   if (!chosen) return null;
   const own = context.getNodesInFile(chosen.filePath).find((n) =>
@@ -31148,7 +38250,7 @@ function matchDestructuredStoreCall(ref: UnresolvedRef, context: ResolutionConte
   if (!eligible) return null;
   source ??= context.readFile(ref.filePath);
   if (!source) return null;
-  const lines = source.split('\n');
+  const lines = linesOf(source);
   const start = enclosingScopeStartLine(ref, context) - 1;
   const before = lines.slice(start, ref.line - 1).concat(lines[ref.line - 1]!.slice(0, ref.column)).join('\n');
   const code = blankStringContents(stripCommentsForRegex(before, 'typescript'));
@@ -31405,7 +38507,7 @@ function blocksThrough(text: string, enclosing: number): { enclosing: number; op
 
 /** matchDestructuredCallResult by scanning the text above the call, where the whole file's reading may not hold. */
 function matchDestructuredCallAbove(ref: UnresolvedRef, source: string, context: ResolutionContext): ResolvedRef | null {
-  const lines = source.split('\n');
+  const lines = linesOf(source);
   const before = lines.slice(0, ref.line - 1).concat(lines[ref.line - 1]?.slice(0, ref.column) ?? '').join('\n');
   const code = blankStringContents(stripCommentsForRegex(before, 'typescript'));
   const stackAt = (end: number): number[] => {
@@ -31456,10 +38558,10 @@ function destructuredKeyTarget(calleeName: string, key: string, ref: UnresolvedR
   if (!new RegExp(`\\breturn\\s*\\{[^]*?\\b${escapeRegExp(key)}\\b`).test(calleeText)) return null;
   const callable = (n: Node) => n.kind === 'function' || n.kind === 'method' || n.kind === 'constant' || n.kind === 'variable';
   const inFile = context.getNodesInFile(callee.filePath);
-  const inner = inFile.filter((n) => n.name === key && callable(n) && n.id !== callee.id && rangeWithin(n, callee) &&
+  const inner = nodesNamed(context, callee.filePath, key).filter((n) => n.name === key && callable(n) && n.id !== callee.id && rangeWithin(n, callee) &&
     !inFile.some((f) => f.id !== callee.id && f.id !== n.id && (f.kind === 'function' || f.kind === 'method') &&
       rangeWithin(f, callee) && rangeWithin(n, f) && !sameRange(f, n)));
-  const top = inner.length > 0 ? inner : inFile.filter((n) => n.name === key && callable(n) && !n.qualifiedName.includes('::') &&
+  const top = inner.length > 0 ? inner : nodesNamed(context, callee.filePath, key).filter((n) => n.name === key && callable(n) && !n.qualifiedName.includes('::') &&
     !inFile.some((f) => (f.kind === 'function' || f.kind === 'method') && f.id !== n.id && rangeWithin(n, f) && !sameRange(f, n)));
   const target = top.sort((a, b) => Number(b.kind === 'function') - Number(a.kind === 'function'))[0];
   if (!target) return null;
@@ -31489,18 +38591,23 @@ const SELECTOR_NAMES = new WeakMap<ResolutionContext, Map<string, Set<string>>>(
  * lexical block identity so closures may capture it but sibling scopes and
  * shadowing parameters/declarations cannot donate a binding. */
 function matchSelectedStoreCall(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
-  const source = context.readFile(ref.filePath);
-  if (!source?.includes('=>')) return null;
   let files = SELECTOR_NAMES.get(context);
   if (!files) { files = new Map(); SELECTOR_NAMES.set(context, files); }
   let names = files.get(ref.filePath);
   if (!names) {
-    names = new Set([...source.matchAll(/\bconst\s+([\w$]+)\s*=\s*[\w$]+\s*\(\s*(?:\(\s*[\w$]+\s*\)|[\w$]+)\s*=>/g)].map(m => m[1]!));
+    // Read once for the file: a file with no arrow in it was searched to its
+    // end for one, for each of its calls.
+    const text = context.readFile(ref.filePath);
+    names = new Set(text?.includes('=>')
+      ? [...text.matchAll(/\bconst\s+([\w$]+)\s*=\s*[\w$]+\s*\(\s*(?:\(\s*[\w$]+\s*\)|[\w$]+)\s*=>/g)].map(m => m[1]!)
+      : []);
     files.set(ref.filePath, names);
   }
   if (!names.has(ref.referenceName)) return null;
+  const source = context.readFile(ref.filePath);
+  if (!source) return null;
   const name = ref.referenceName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const lines = source.split('\n');
+  const lines = linesOf(source);
   const before = lines.slice(0, ref.line - 1).concat(lines[ref.line - 1]!.slice(0, ref.column)).join('\n');
   const code = blankStringContents(stripCommentsForRegex(before, 'typescript'));
   const binding = new RegExp(`\\bconst\\s+${name}\\s*=\\s*([\\w$]+)\\s*\\(\\s*(?:\\(\\s*([\\w$]+)\\s*\\)|([\\w$]+))\\s*=>\\s*([\\w$]+)\\.([\\w$]+)\\s*\\)`, 'g');
@@ -31532,7 +38639,7 @@ function importShadowedAt(name: string, ref: UnresolvedRef, context: ResolutionC
     if ((fn.kind === 'function' || fn.kind === 'method') && fn.startLine <= ref.line && fn.endLine >= ref.line &&
         fn.signature && hasParameterBinding(`${fn.signature} {`, escaped)) return true;
   }
-  const lines = (context.readFile(ref.filePath) ?? '').split('\n');
+  const lines = linesOf(context.readFile(ref.filePath) ?? '');
   const before = lines.slice(0, ref.line - 1).concat(lines[ref.line - 1]?.slice(0, ref.column) ?? '').join('\n');
   const code = blankStringContents(stripCommentsForRegex(before, 'typescript'));
   const stackAt = (end: number): number[] => {
@@ -31643,6 +38750,27 @@ function namesOwnerType(receiver: string, method: Node): boolean {
   const cut = method.qualifiedName.lastIndexOf('::');
   if (cut < 0) return false;
   return flatWord(receiver.split('.').pop()!) === flatWord(method.qualifiedName.slice(0, cut).split(/::|\./).pop()!);
+}
+
+/** Per context: a method's id → whether a JS constructor function owns it. */
+const JS_CONSTRUCTOR_METHODS = new WeakMap<ResolutionContext, Map<string, boolean>>();
+
+/**
+ * A method a JS constructor function owns (`Ctor.prototype.m = function () {…}`,
+ * `Ctor.m = …`, #2966): its owner is a function declared in its file.
+ */
+function isConstructorFunctionMethod(method: Node, context: ResolutionContext): boolean {
+  const cut = method.qualifiedName.lastIndexOf('::');
+  if (method.kind !== 'method' || cut <= 0) return false;
+  let memo = JS_CONSTRUCTOR_METHODS.get(context);
+  if (!memo) JS_CONSTRUCTOR_METHODS.set(context, (memo = new Map()));
+  let owned = memo.get(method.id);
+  if (owned === undefined) {
+    owned = context.getNodesByQualifiedName(method.qualifiedName.slice(0, cut))
+      .some((n) => n.kind === 'function' && n.filePath === method.filePath);
+    memo.set(method.id, owned);
+  }
+  return owned;
 }
 
 /** A name's letters and digits, lowercased, a trailing number dropped: `executor1` → `executor`. */
@@ -31925,10 +39053,9 @@ export function matchFuzzy(
   const lowerName = ref.referenceName.toLowerCase();
 
   // Use pre-built lowercase index for O(1) lookup instead of scanning all nodes
-  const candidates = context.getNodesByLowerName(lowerName);
+  const candidates = callableNodes(context.getNodesByLowerName(lowerName));
 
   // Filter to callable kinds only (function, method, class)
-  const callableKinds = new Set(['function', 'method', 'class']);
   const typeRef = isDotNetTypeRef(ref, context);
   const rustBare = ref.language === 'rust' && /^[A-Za-z_]\w*$/.test(ref.referenceName);
   const pythonShape = pythonCallShape(ref, context);
@@ -31964,7 +39091,7 @@ export function matchFuzzy(
   // lowercase index is for.
   const bareR = isBareRCall(ref, context);
   const solidityBare = isReceiverLessSolidityCall(ref, context);
-  const callableCandidates = candidates.filter((n) => callableKinds.has(n.kind) && !(typeRef && !canNameInTypePosition(n)) &&
+  const callableCandidates = candidates.filter((n) => !(typeRef && !canNameInTypePosition(n)) &&
     !(bareR && n.kind === 'method') &&
     !(solidityBare && !isSolidityMemberInScope(n, ref, context)) &&
     // `new …MockData()` makes an instance of a type; a method is never what it names.
@@ -32030,11 +39157,16 @@ export function matchFuzzy(
         (finalCandidates[0]!.filePath !== ref.filePath && isLocallyBoundJsName(ref.referenceName, ref.filePath, context)))) &&
     !(JS_FAMILY.has(ref.language) && isOutOfRepoBinding(ref.referenceName, ref, context)) &&
     !(finalCandidates[0]!.filePath !== ref.filePath && isTsBareTypeName(ref, context) && !isTsTypeInScope(finalCandidates[0]!, ref, context)) &&
+    !(finalCandidates[0]!.filePath !== ref.filePath && isJsBareGlobalName(ref, context) && !isJsValueInScope(finalCandidates[0]!, ref, context)) &&
     !(finalCandidates[0]!.kind === 'method' && isBareGoCall(ref, context)) &&
     // A bare PHP call is a function call (case-insensitive, so fuzzy may find
     // one) — never the class `View` for `view(…)`, never a method.
     !(finalCandidates[0]!.kind !== 'function' && isBarePhpCall(ref, context)) &&
-    isLexicallyReachable(finalCandidates[0]!, ref, context)
+    isLexicallyReachable(finalCandidates[0]!, ref, context) &&
+    // Nor another Ruby test suite's: its declarations exist only in its runs.
+    !(ref.language === 'ruby' && finalCandidates[0]!.language === 'ruby' && !isRubyDeclarationVisible(finalCandidates[0]!, ref.filePath)) &&
+    // Nor a Kotlin type the supertype written here can't see.
+    !(isInheritanceRef(ref) && !isKotlinSupertypeVisible(finalCandidates[0]!, ref, context))
   ) {
     const isCrossLanguage = !sameLanguageFamily(finalCandidates[0]!.language, ref.language);
     return {
@@ -32147,6 +39279,13 @@ export function matchReference(
   // basicRequest.get(…).response(asStringAlways)` is a request's `response`.
   if (result && result.targetNodeId === ref.fromNodeId && ref.referenceKind === 'calls' &&
       VALUE_KINDS.has(context.getNodeById?.(ref.fromNodeId)?.kind ?? '')) return null;
+  // Of a C# extension method's overloads, the one the call binds to.
+  if (result && ref.language === 'csharp' && ref.referenceKind === 'calls') {
+    const target = context.getNodeById?.(result.targetNodeId);
+    const overload = target ? csharpExtensionOverload(target, ref, context) : undefined;
+    if (overload === null) return null;
+    if (overload) return overload.id === result.targetNodeId ? result : { ...result, targetNodeId: overload.id };
+  }
   return result ? retargetSelfOverload(result, ref, context) : result;
 }
 
@@ -32385,7 +39524,7 @@ function overloadSetOf(id: string, context: ResolutionContext): { name: string; 
   if (!self || (self.kind !== 'method' && self.kind !== 'function')) return null;
   const name = self.name;
   const owner = self.qualifiedName.slice(0, Math.max(0, self.qualifiedName.lastIndexOf('::')));
-  const siblings = (context.getNodesInFileNamed?.(self.filePath, name) ?? context.getNodesInFile(self.filePath).filter((n) => n.name === name))
+  const siblings = (context.getNodesInFileNamed?.(self.filePath, name) ?? nodesNamed(context, self.filePath, name).filter((n) => n.name === name))
     .filter((n) => n.id !== self.id && (n.kind === 'method' || n.kind === 'function') &&
       n.qualifiedName.slice(0, Math.max(0, n.qualifiedName.lastIndexOf('::'))) === owner);
   if (siblings.length === 0) return null;
@@ -32409,6 +39548,16 @@ function matchReferenceInner(
   // worse than none).
   if (ref.referenceKind === 'function_ref') {
     return matchFunctionRef(ref, context);
+  }
+
+  // `parent::x()`, `self::x()` or `$this->x()` inside a PHP anonymous class:
+  // what that class reaches, as PHP looks it up.
+  if (ref.language === 'php' && ref.referenceKind === 'calls') {
+    const anonymous = matchPhpAnonymousClassCall(ref, context);
+    if (anonymous !== undefined) return anonymous;
+    // `(new Foo())->bar()`: a method of the class built there, or nothing.
+    const constructed = matchPhpNewReceiverCall(ref, context);
+    if (constructed !== undefined) return constructed;
   }
 
   // A python name imported from a module the project does not provide — `from
@@ -32474,7 +39623,7 @@ function matchReferenceInner(
     // `ipairs(t)` is Lua's, unless the file defines its own: telescope's 122
     // `for _, v in ipairs(…)` went to a linked list's `ipairs` method.
     if (LUA_GLOBAL_FUNCTIONS.has(ref.referenceName) &&
-        !context.getNodesInFile(ref.filePath).some((n) => n.name === ref.referenceName && n.kind === 'function')) return null;
+        !nodesNamed(context, ref.filePath, ref.referenceName).some((n) => n.name === ref.referenceName && n.kind === 'function')) return null;
   }
 
   // Erlang `-behaviour(m)` refs target a MODULE. Letting them fall through to
@@ -32773,7 +39922,7 @@ function isSolidityMemberInScope(n: Node, ref: UnresolvedRef, context: Resolutio
   let names = memo.get(ref);
   if (!names) {
     names = new Set<string>();
-    const queue = context.getNodesInFile(ref.filePath)
+    const queue = nodesAroundLine(context, ref.filePath, ref.line)
       .filter((c) => SOLIDITY_TYPE_KINDS.has(c.kind) && c.startLine <= ref.line && c.endLine >= ref.line)
       .map((c) => c.name);
     while (queue.length > 0 && names.size < 60) {
@@ -32843,14 +39992,14 @@ function matchCppMacroNamespaced(ref: UnresolvedRef, context: ResolutionContext)
   // not color.h's `format(const text_style&, …)`.
   const args = pool.length > 1 && ref.referenceKind === 'calls' ? cppCallArguments(ref, name, context) : null;
   const scores = pool.map((n) => (isTestPath(n.filePath) ? -10 : 0) + (args ? cppOverloadFit(n, name, args, context) : 0));
-  const top = Math.max(...scores);
+  const top = maxOf(scores);
   const tied = pool.filter((_, i) => scores[i] === top);
   const best = args ? cppArgumentTypeChoice(tied, name, args, ref, context) : tied[0]!;
   return { original: ref, targetNodeId: best.id, confidence: 0.8, resolvedBy: 'qualified-name' };
 }
 
 /** Split `a, f(b, c), d<e, f>` at its top-level commas. */
-function splitCppTopLevel(text: string): string[] {
+export function splitCppTopLevel(text: string): string[] {
   const out: string[] = [];
   let depth = 0;
   // Where each template argument list open around the current character closes.
@@ -32967,7 +40116,7 @@ function cppWithoutComments(text: string): string {
   return out;
 }
 
-function cppCallArguments(ref: UnresolvedRef, name: string, context: ResolutionContext): string[] | null {
+export function cppCallArguments(ref: UnresolvedRef, name: string, context: ResolutionContext): string[] | null {
   const list = cppParenListAfter(ref.filePath, ref.line, Math.max(0, ref.column), name, context);
   return list === null ? null : splitCppTopLevel(cppWithoutComments(list));
 }
@@ -32985,7 +40134,7 @@ const CPP_OVERLOAD_PARAMETERS = new WeakMap<ResolutionContext, Map<string, strin
  * declares the method with the same parameter types and no default, or
  * not at all. A method a macro defines writes its list in its expansion.
  */
-function cppOverloadParameters(n: Node, name: string, context: ResolutionContext): string | null {
+export function cppOverloadParameters(n: Node, name: string, context: ResolutionContext): string | null {
   let memo = CPP_OVERLOAD_PARAMETERS.get(context);
   if (!memo) CPP_OVERLOAD_PARAMETERS.set(context, (memo = new Map()));
   const key = `${n.id}\u0000${name}`;
