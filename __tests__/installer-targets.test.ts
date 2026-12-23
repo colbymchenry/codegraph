@@ -2929,6 +2929,106 @@ describe('Installer — detection never writes (#1870)', () => {
   });
 });
 
+describe('Installer — JSON configs that start with a byte order mark', () => {
+  const BOM = '\uFEFF';
+  let tmpHome: string;
+  let tmpCwd: string;
+  let origCwd: string;
+  let homeRestore: { restore: () => void };
+
+  function plant(file: string, content: string): void {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content);
+  }
+
+  /** The object in `file`, which must still start with its byte order mark. */
+  function readBomJson(file: string): Record<string, any> {
+    const text = fs.readFileSync(file, 'utf-8');
+    expect(text.startsWith(BOM)).toBe(true);
+    return JSON.parse(text.slice(1));
+  }
+
+  beforeEach(() => {
+    tmpHome = mkTmpDir('bom-home');
+    tmpCwd = mkTmpDir('bom-cwd');
+    origCwd = process.cwd();
+    process.chdir(tmpCwd);
+    homeRestore = setHome(tmpHome);
+  });
+
+  afterEach(() => {
+    homeRestore.restore();
+    process.chdir(origCwd);
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(tmpCwd, { recursive: true, force: true });
+  });
+
+  for (const id of ['claude', 'cursor', 'gemini', 'antigravity', 'kiro', 'copilot-cli'] as const) {
+    const target = getTarget(id)!;
+    for (const location of (['global', 'local'] as const).filter((l) => target.supportsLocation(l))) {
+      it(`${id} (${location}): install keeps the user's other servers, and uninstall gives the file back`, () => {
+        const file = target.describePaths(location)[0]!;
+        const content = `${BOM}${JSON.stringify({ theme: 'dark', mcpServers: { other: { command: 'x' } } }, null, 2)}\n`;
+        plant(file, content);
+
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+          target.install(location, { autoAllow: false });
+          expect(warn).not.toHaveBeenCalled();
+        } finally {
+          warn.mockRestore();
+        }
+
+        const installed = readBomJson(file);
+        expect(installed.theme).toBe('dark');
+        expect(Object.keys(installed.mcpServers)).toEqual(['other', 'codegraph']);
+        expect(fs.existsSync(`${file}.backup`)).toBe(false);
+        expect(target.detect(location).alreadyConfigured).toBe(true);
+
+        const again = target.install(location, { autoAllow: false });
+        expect(again.files.find((f) => f.path === file)?.action).toBe('unchanged');
+
+        const removed = target.uninstall(location);
+        expect(removed.files.find((f) => f.path === file)?.action).toBe('removed');
+        expect(fs.readFileSync(file, 'utf-8')).toBe(content);
+      });
+    }
+  }
+
+  it('claude: settings.json keeps the user\'s permissions and hooks', () => {
+    const claude = getTarget('claude')!;
+    const file = path.join(tmpHome, '.claude', 'settings.json');
+    const hook = { hooks: [{ type: 'command', command: 'my-hook' }] };
+    plant(file, BOM + JSON.stringify({ permissions: { allow: ['Bash(ls)'] }, hooks: { UserPromptSubmit: [hook] } }));
+
+    claude.install('global', { autoAllow: true, promptHook: true });
+
+    const settings = readBomJson(file);
+    expect(settings.permissions.allow).toEqual(['Bash(ls)', 'mcp__codegraph__*']);
+    expect(settings.hooks.UserPromptSubmit).toHaveLength(2);
+    expect(settings.hooks.UserPromptSubmit[0]).toEqual(hook);
+    expect(fs.existsSync(`${file}.backup`)).toBe(false);
+  });
+
+  for (const [what, rest] of [['nothing', ''], ['half a config', '{ half a config']] as const) {
+    it(`a byte order mark followed by ${what} is backed up, and replaced by a file without the mark`, () => {
+      const file = path.join(tmpHome, '.gemini', 'settings.json');
+      plant(file, BOM + rest);
+
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        getTarget('gemini')!.install('global', { autoAllow: false });
+        expect(warn).toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+      }
+
+      expect(fs.readFileSync(`${file}.backup`, 'utf-8')).toBe(BOM + rest);
+      expect(JSON.parse(fs.readFileSync(file, 'utf-8')).mcpServers.codegraph).toBeDefined();
+    });
+  }
+});
+
 describe('Installer — Cursor rules file cleanup on uninstall', () => {
   let tmpHome: string;
   let tmpCwd: string;
