@@ -33,7 +33,7 @@ import {
 import { DatabaseConnection, getDatabasePath, removeDatabaseFiles } from './db';
 import { WalCheckpointValve, resolveWalValveMb } from './db/wal-valve';
 import { logWarn } from './errors';
-import { QueryBuilder, type DeprioritizedPathMatcher, type ObjectMemberScanBudget } from './db/queries';
+import { QueryBuilder, DOMINANT_FILE_SQL, type DeprioritizedPathMatcher, type ObjectMemberScanBudget } from './db/queries';
 import { importPathKeys, moduleReferenceKeys } from './db/reference-tail';
 import {
   isInitialized,
@@ -217,6 +217,9 @@ export class CodeGraph {
   // (#2911). Per instance: the daemon's watcher is what syncs on every edit.
   private lastSynthesisAt = 0;
   private deferredSynthesisTimer: NodeJS.Timeout | null = null;
+
+  // How long the last read for the recorded dominant file took.
+  private dominantFileMs = 0;
 
   private constructor(
     db: DatabaseConnection,
@@ -934,6 +937,7 @@ export class CodeGraph {
         if (result.success) this.stampWorkspaceManifests(this.orchestrator.takeManifestEvidence());
         if (result.success) this.stampModuleConfigSnapshot();
         if (result.success) this.stampIndexedFrameworks();
+        if (result.success) await this.recordDominantFile();
 
         if (result.success && result.filesIndexed > 0) {
           try {
@@ -1981,6 +1985,7 @@ export class CodeGraph {
         // The config files this sync's resolution read join the snapshot, and
         // a changed one is recorded as it is now (#2977).
         this.stampModuleConfigSnapshotIfMoved();
+        await this.recordDominantFile(options.paths !== undefined);
         // The whole sync, as for indexAll: resolution and linking included (#2334).
         result.durationMs = Date.now() - startedAt;
         return result;
@@ -2003,6 +2008,24 @@ export class CodeGraph {
    */
   isIndexing(): boolean {
     return this.indexMutex.isLocked();
+  }
+
+  /**
+   * Record the dominant file in the database, where a process that only reads
+   * finds it (#3837); without a record, explore computes it from every edge in
+   * each new process. Best-effort. A watcher's sync no longer waits for it once
+   * the read has taken seconds here: the next full sync records it.
+   */
+  private async recordDominantFile(watching = false): Promise<void> {
+    if (watching && this.dominantFileMs > 5_000) return;
+    try {
+      await this.queries.refreshDominantFile(async () => {
+        const startedAt = Date.now();
+        const rows = await this.db.readOffThread<{ file_path: string; edge_count: number }>(DOMINANT_FILE_SQL);
+        this.dominantFileMs = Date.now() - startedAt;
+        return rows;
+      });
+    } catch { /* a read computes it */ }
   }
 
   /**
@@ -2094,6 +2117,7 @@ export class CodeGraph {
       this.queries.setMetadata('synthesis_pending', '0');
       this.lastSynthesisAt = Date.now();
       await this.db.runMaintenance();
+      await this.recordDominantFile(true);
     } finally {
       if (walValve) { walValve.stop(); await walValve.drain(); }
       if (deferWal) {
