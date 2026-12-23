@@ -3522,9 +3522,14 @@ export class ExtractionOrchestrator {
    * deleting the row lets the normal add path repair it. File-level-only
    * languages (yaml, twig, properties) are left alone. Deleting a zero-node
    * row cascades nothing: it has no nodes, so no edges or refs either.
+   *
+   * When `files` is provided (from sync()'s single `getAllFiles()` load),
+   * returns the surviving records without issuing a second full-table query.
    */
-  private healZeroNodeRows(): void {
-    for (const f of this.queries.getAllFiles()) {
+  private healZeroNodeRows(files?: FileRecord[]): FileRecord[] {
+    const candidates = files ?? this.queries.getAllFiles();
+    let healed: Set<string> | null = null;
+    for (const f of candidates) {
       // A zero-node row WITH recorded errors is a deliberate skip marker
       // (#1557: oversized / repeatedly-unparseable files are persisted with
       // their reason so syncs stop retrying them) — leave those alone. The
@@ -3535,8 +3540,11 @@ export class ExtractionOrchestrator {
         (f.errors === undefined || f.errors.length === 0)
       ) {
         this.queries.deleteFile(f.path);
+        (healed ??= new Set()).add(f.path);
       }
     }
+    if (!files) return [];
+    return healed ? files.filter((f) => !healed!.has(f.path)) : files;
   }
 
   private async storeExtractionResult(
@@ -4038,6 +4046,7 @@ export class ExtractionOrchestrator {
     let nodesUpdated = 0;
     const changedFilePaths: string[] = [];
     const addedFilePaths: string[] = [];
+    const modifiedFilePaths: string[] = [];
     // Tracked with no nodes and the reason recorded (over the size limit, a
     // parse or grammar failure): if this sync stores nodes for one, it is new
     // to its importers, so it joins `addedFilePaths` once stored.
@@ -4070,6 +4079,7 @@ export class ExtractionOrchestrator {
     const tSyncScan = Date.now();
     let currentFiles: string[];
     let trackedFiles: FileRecord[];
+    let scopedStats: Map<string, fs.Stats> | null = null;
     if (scopedPaths && scopedPaths.length > 0) {
       // Scoped reconcile: stat only the reported paths. filesChecked counts
       // the PATHS examined (not the files found) — it must stay non-zero even
@@ -4088,12 +4098,21 @@ export class ExtractionOrchestrator {
       // applies the include precedence itself.)
       const scope = this.scopedSyncMatcher();
       const overrides = loadExtensionOverrides(this.rootDir);
-      currentFiles = unique.filter(
-        (p) =>
-          isSourceFile(p, overrides, this.rootDir) &&
-          !scope.ignores(p) &&
-          fs.existsSync(path.join(this.rootDir, p))
-      );
+      scopedStats = new Map();
+      currentFiles = [];
+      for (const p of unique) {
+        if (!isSourceFile(p, overrides, this.rootDir) || scope.ignores(p)) continue;
+        let stat: fs.Stats | undefined;
+        try {
+          stat = fs.statSync(path.join(this.rootDir, p), { throwIfNoEntry: false });
+        } catch {
+          stat = undefined;
+        }
+        if (stat) {
+          currentFiles.push(p);
+          scopedStats.set(p, stat);
+        }
+      }
       trackedFiles = [];
       for (const p of unique) {
         const rec = this.queries.getFileByPath(p);
@@ -4111,12 +4130,11 @@ export class ExtractionOrchestrator {
       if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] sync-scan: ${Date.now() - tSyncScan}ms (${currentFiles.length} files)`);
       filesChecked = currentFiles.length;
 
-      // Full reconcile only (scoped syncs must not touch rows outside their
-      // scope): drop zero-node rows so the wiped files re-index as adds below.
-      this.healZeroNodeRows();
-
       const tTracked = Date.now();
-      trackedFiles = this.queries.getAllFiles();
+      // Full reconcile only (scoped syncs must not touch rows outside their
+      // scope): drop zero-node rows so the wiped files re-index as adds below,
+      // reusing the single `getAllFiles()` load.
+      trackedFiles = this.healZeroNodeRows(this.queries.getAllFiles());
       if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] sync-tracked-load: ${Date.now() - tTracked}ms (${trackedFiles.length} tracked)`);
     }
     const currentSet = new Set(currentFiles);
@@ -4125,13 +4143,16 @@ export class ExtractionOrchestrator {
       trackedMap.set(f.path, f);
     }
 
-    // Removals: tracked in the DB but no longer a present source file. Check the
-    // filesystem directly — `scanDirectory` (via `git ls-files`) still lists a
-    // file deleted from disk but not yet staged, so set membership alone misses it.
-    // `reconcileChecks` drives the cooperative yield shared with the adds/mods loop
-    // below (see SYNC_RECONCILE_YIELD_INTERVAL / issue #905).
+    // Removals + single-stat pre-filter: tracked in the DB but no longer a
+    // present source file. Check the filesystem directly — `scanDirectory`
+    // (via `git ls-files`) still lists a file deleted from disk but not yet
+    // staged, so set membership alone misses it. Using one `statSync` here
+    // settles both existence AND the (size, mtime) unchanged fast-path,
+    // avoiding a second `statSync` per tracked file in the adds/mods loop.
+    // `reconcileChecks` drives the cooperative yield shared with the adds/mods
+    // loop below (see SYNC_RECONCILE_YIELD_INTERVAL / issue #905).
     let reconcileChecks = 0;
-    const removeTracked = (tracked: FileRecord): void => {
+    const removeTracked = (tracked: FileRecord, skipPairsBefore = false): void => {
       // Before the cascade deletes them, resurrect incoming cross-file
       // resolution edges as their original refs (#1240 removal case): the
       // callers live in files this sync will NOT revisit, so this is their
@@ -4141,7 +4162,9 @@ export class ExtractionOrchestrator {
       // in this loop and take the resurrected rows with them.)
       // Every name this file defined is about to stop existing here, which
       // narrows the candidate set for that name repo-wide (CG-33).
-      for (const pair of this.queries.getNodeNamePairsByFiles([tracked.path])) pairsBefore.add(pair);
+      if (!skipPairsBefore) {
+        for (const pair of this.queries.getNodeNamePairsByFiles([tracked.path])) pairsBefore.add(pair);
+      }
       const incoming = this.queries.getCrossFileIncomingEdgesWithTarget(tracked.path);
       if (incoming.length > 0) {
         const resurrected = incoming
@@ -4157,9 +4180,34 @@ export class ExtractionOrchestrator {
       filesRemoved++;
     };
     const removed: FileRecord[] = [];
+    const removedSet = new Set<string>();
+    const unchangedPaths = new Set<string>();
     for (const tracked of trackedFiles) {
-      if (!currentSet.has(tracked.path) || !fs.existsSync(path.join(this.rootDir, tracked.path))) {
+      if (!currentSet.has(tracked.path)) {
         removed.push(tracked);
+      } else {
+        let stat = scopedStats?.get(tracked.path);
+        if (!stat) {
+          try {
+            stat = fs.statSync(path.join(this.rootDir, tracked.path), { throwIfNoEntry: false });
+          } catch {
+            stat = undefined;
+          }
+        }
+        if (!stat) {
+          removed.push(tracked);
+          removedSet.add(tracked.path);
+        } else if (
+          // Cheap pre-filter: an already-indexed file whose size AND mtime both
+          // match the DB is unchanged — skip it without reading or hashing.
+          // Rows with a grammar load failure (#2335) hold no parse of these
+          // bytes and are always retried.
+          !hasGrammarLoadFailure(tracked.errors) &&
+          stat.size === tracked.size &&
+          Math.floor(stat.mtimeMs) === Math.floor(tracked.modifiedAt)
+        ) {
+          unchangedPaths.add(tracked.path);
+        }
       }
       if (++reconcileChecks % SYNC_RECONCILE_YIELD_INTERVAL === 0) {
         await new Promise<void>((resolve) => setImmediate(resolve));
@@ -4171,12 +4219,13 @@ export class ExtractionOrchestrator {
     // fresh index of the tree without these files binds them differently or
     // not at all. Before any of them is deleted, and for all of them at once.
     if (removed.length > 0) {
+      for (const pair of this.queries.getNodeNamePairsByFiles(removed.map((f) => f.path))) pairsBefore.add(pair);
       const tImporters = Date.now();
       const reopened = reopenReferencesThroughRemovedFiles(this.queries, importReader, removed);
       if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] sync-removed-module-importers: ${Date.now() - tImporters}ms (${reopened} refs re-opened)`);
     }
     for (const tracked of removed) {
-      removeTracked(tracked);
+      removeTracked(tracked, true);
       if (++reconcileChecks % SYNC_RECONCILE_YIELD_INTERVAL === 0) {
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
@@ -4185,11 +4234,13 @@ export class ExtractionOrchestrator {
     // Adds / modifications.
     for (const filePath of currentFiles) {
       // Same cooperative yield as the removals loop — this is the other O(files)
-      // synchronous-stat loop that wedges the main thread on a large repo (#905).
-      // Yield at the top of the body so the `continue` fast-paths below still hit it.
+      // reconcile loop on a large repo (#905). Yield at the top of the body so
+      // the `continue` fast-paths below still hit it.
       if (++reconcileChecks % SYNC_RECONCILE_YIELD_INTERVAL === 0) {
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
+      if (unchangedPaths.has(filePath) || removedSet.has(filePath)) continue;
+
       const fullPath = path.join(this.rootDir, filePath);
       const tracked = trackedMap.get(filePath);
       // A row an older engine stored while the file's grammar could not load
@@ -4197,24 +4248,6 @@ export class ExtractionOrchestrator {
       // size, mtime and hash all match. Rows with a real parse error are
       // deterministic and are not retried.
       const neverParsed = tracked !== undefined && hasGrammarLoadFailure(tracked.errors);
-
-      // Cheap pre-filter: an already-indexed file whose size AND mtime both match
-      // the DB is unchanged — skip it without reading or hashing. (A content
-      // change that preserves both exactly is the blind spot every mtime-based
-      // incremental tool accepts; `index --force` is the escape hatch. Git bumps
-      // mtime on every file it writes during checkout/merge, so pulls are caught.)
-      if (tracked && !neverParsed) {
-        try {
-          const stat = fs.statSync(fullPath);
-          if (stat.size === tracked.size && Math.floor(stat.mtimeMs) === Math.floor(tracked.modifiedAt)) {
-            continue;
-          }
-        } catch (error) {
-          logDebug('Skipping unstattable file during sync', { filePath, error: String(error) });
-          failedFilePaths.push(filePath);
-          continue;
-        }
-      }
 
       // New, or size/mtime changed — read + hash to confirm a real content change.
       // (An oversize file hashes as its size stamp, unread — #1910.)
@@ -4247,6 +4280,7 @@ export class ExtractionOrchestrator {
         onFileChange?.(filePath, content);
         filesToIndex.push(filePath);
         changedFilePaths.push(filePath);
+        modifiedFilePaths.push(filePath);
         if (tracked.nodeCount === 0 && (tracked.errors?.length ?? 0) > 0) indexedFromSkip.push(filePath);
         filesModified++;
       }
@@ -4255,13 +4289,13 @@ export class ExtractionOrchestrator {
     // Sampled here — after the add/modify classification, before any file is
     // re-extracted — because `storeExtractionResult` deletes a file's nodes
     // before inserting the new ones, so this is the last point the pre-edit
-    // definition set is readable (CG-33).
-    if (filesToIndex.length > 0) {
-      for (const pair of this.queries.getNodeNamePairsByFiles(filesToIndex)) pairsBefore.add(pair);
+    // definition set is readable (CG-33). Newly added files have no DB rows yet.
+    if (modifiedFilePaths.length > 0) {
+      for (const pair of this.queries.getNodeNamePairsByFiles(modifiedFilePaths)) pairsBefore.add(pair);
     }
-    // The `export … from` statements of each file, before the store replaces
-    // its import nodes (#2978).
-    const reExportsBefore = filesToIndex.length > 0 ? this.queries.getReExportStatementsByFiles(filesToIndex) : new Set<string>();
+    // The `export … from` statements of each modified file, before the store
+    // replaces its import nodes (#2978). Added files are skipped below anyway.
+    const reExportsBefore = modifiedFilePaths.length > 0 ? this.queries.getReExportStatementsByFiles(modifiedFilePaths) : new Set<string>();
 
     // The frameworks every file below is extracted with, current (#2516).
     if (addedFilePaths.length > 0 || removedFilePaths.length > 0) this.detectionFileListChanged = true;
@@ -4326,8 +4360,8 @@ export class ExtractionOrchestrator {
     // edit passes nothing on. An added module's importers are read by the
     // added-files pass.
     const reExportsChanged: string[] = [];
-    if (filesToIndex.length > 0) {
-      const reExportsAfter = this.queries.getReExportStatementsByFiles(filesToIndex);
+    if (modifiedFilePaths.length > 0) {
+      const reExportsAfter = this.queries.getReExportStatementsByFiles(modifiedFilePaths);
       const fileOf = (pair: string) => pair.slice(0, pair.indexOf('\0'));
       const changed = new Set<string>();
       for (const pair of reExportsBefore) if (!reExportsAfter.has(pair)) changed.add(fileOf(pair));
