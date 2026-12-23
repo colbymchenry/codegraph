@@ -224,6 +224,25 @@ function readSourceOrStamp(fullPath: string): string | null {
   return readSourceOrStampWithStats(fullPath).content;
 }
 
+type StatProbe =
+  | { kind: 'ok'; stat: fs.Stats }
+  | { kind: 'missing' }
+  | { kind: 'error'; error: unknown };
+
+/**
+ * Stat a path while distinguishing true absence (`ENOENT`/`ENOTDIR`) from
+ * transient or permission errors (`EIO`, `EACCES`, `ESTALE`, …) so sync never
+ * mistakes an unreadable mount/file for a deletion.
+ */
+function probePathStat(fullPath: string): StatProbe {
+  try {
+    const stat = fs.statSync(fullPath, { throwIfNoEntry: false });
+    return stat ? { kind: 'ok', stat } : { kind: 'missing' };
+  } catch (error) {
+    return isMissingPathError(error) ? { kind: 'missing' } : { kind: 'error', error };
+  }
+}
+
 /**
  * What framework detection found at a path, to tell later whether it changed:
  * a file's size and modification time, a folder's sub-folders, or '-' when
@@ -4097,6 +4116,7 @@ export class ExtractionOrchestrator {
     let trackedFiles: FileRecord[];
     let overrides: Record<string, Language> | undefined;
     let scopedStats: Map<string, fs.Stats> | null = null;
+    const statFailedPaths = new Set<string>();
     if (scopedPaths && scopedPaths.length > 0) {
       // Scoped reconcile: stat only the reported paths. filesChecked counts
       // the PATHS examined (not the files found) — it must stay non-zero even
@@ -4119,15 +4139,16 @@ export class ExtractionOrchestrator {
       currentFiles = [];
       for (const p of unique) {
         if (!isSourceFile(p, overrides, this.rootDir) || scope.ignores(p)) continue;
-        let stat: fs.Stats | undefined;
-        try {
-          stat = fs.statSync(path.join(this.rootDir, p), { throwIfNoEntry: false });
-        } catch {
-          stat = undefined;
-        }
-        if (stat) {
+        const probe = probePathStat(path.join(this.rootDir, p));
+        if (probe.kind === 'ok') {
           currentFiles.push(p);
-          scopedStats.set(p, stat);
+          scopedStats.set(p, probe.stat);
+        } else if (probe.kind === 'error') {
+          // Non-missing stat failure (EIO/EACCES/ESTALE): keep any existing
+          // index rows intact and report for retry rather than deleting.
+          logDebug('Skipping unstattable file during sync', { filePath: p, error: String(probe.error) });
+          failedFilePaths.push(p);
+          statFailedPaths.add(p);
         }
       }
       trackedFiles = [];
@@ -4200,28 +4221,32 @@ export class ExtractionOrchestrator {
     const removedSet = new Set<string>();
     const unchangedPaths = new Set<string>();
     for (const tracked of trackedFiles) {
-      if (!currentSet.has(tracked.path)) {
+      if (statFailedPaths.has(tracked.path)) {
+        // Scoped stat hit a non-missing error: preserve existing index rows.
+      } else if (!currentSet.has(tracked.path)) {
         removed.push(tracked);
       } else {
-        let stat = scopedStats?.get(tracked.path);
-        if (!stat) {
-          try {
-            stat = fs.statSync(path.join(this.rootDir, tracked.path), { throwIfNoEntry: false });
-          } catch {
-            stat = undefined;
-          }
-        }
-        if (!stat) {
+        const cachedStat = scopedStats?.get(tracked.path);
+        const probe: StatProbe = cachedStat
+          ? { kind: 'ok', stat: cachedStat }
+          : probePathStat(path.join(this.rootDir, tracked.path));
+        if (probe.kind === 'missing') {
           removed.push(tracked);
           removedSet.add(tracked.path);
+        } else if (probe.kind === 'error') {
+          // Non-missing stat failure (EIO/EACCES/ESTALE): preserve existing
+          // index rows and record for retry instead of treating as deleted.
+          logDebug('Skipping unstattable file during sync', { filePath: tracked.path, error: String(probe.error) });
+          failedFilePaths.push(tracked.path);
+          statFailedPaths.add(tracked.path);
         } else if (
           // Cheap pre-filter: an already-indexed file whose size AND mtime both
           // match the DB is unchanged — skip it without reading or hashing.
           // Rows with a grammar load failure (#2335) hold no parse of these
           // bytes and are always retried.
           !hasGrammarLoadFailure(tracked.errors) &&
-          stat.size === tracked.size &&
-          Math.floor(stat.mtimeMs) === Math.floor(tracked.modifiedAt)
+          probe.stat.size === tracked.size &&
+          Math.floor(probe.stat.mtimeMs) === Math.floor(tracked.modifiedAt)
         ) {
           unchangedPaths.add(tracked.path);
         }
@@ -4262,7 +4287,7 @@ export class ExtractionOrchestrator {
       if (++reconcileChecks % SYNC_RECONCILE_YIELD_INTERVAL === 0) {
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
-      if (unchangedPaths.has(filePath) || removedSet.has(filePath)) continue;
+      if (unchangedPaths.has(filePath) || removedSet.has(filePath) || statFailedPaths.has(filePath)) continue;
 
       const fullPath = path.join(this.rootDir, filePath);
       const tracked = trackedMap.get(filePath);
@@ -4316,9 +4341,11 @@ export class ExtractionOrchestrator {
     // Sampled here — after the add/modify classification, before any file is
     // re-extracted — because `storeExtractionResult` deletes a file's nodes
     // before inserting the new ones, so this is the last point the pre-edit
-    // definition set is readable (CG-33). Newly added files have no DB rows yet.
-    if (modifiedFilePaths.length > 0) {
-      for (const pair of this.queries.getNodeNamePairsByFiles(modifiedFilePaths)) pairsBefore.add(pair);
+    // definition set is readable (CG-33). Query all `filesToIndex` (not only
+    // tracked files) in case a prior interrupted chunked store left orphan
+    // nodes without a `files` row.
+    if (filesToIndex.length > 0) {
+      for (const pair of this.queries.getNodeNamePairsByFiles(filesToIndex)) pairsBefore.add(pair);
     }
     // The `export … from` statements of each modified file, before the store
     // replaces its import nodes (#2978). Added files are skipped below anyway.
@@ -4352,12 +4379,32 @@ export class ExtractionOrchestrator {
 
       const cached = preRead.get(filePath);
       preRead.delete(filePath);
-      const result = cached
-        ? await this.indexFileWithContent(filePath, cached.content, cached.stats, {
+      let result: ExtractionResult;
+      if (cached) {
+        // Re-check only the changed file before trusting pre-read bytes: if
+        // another process deleted it during reconcile/grammar-load, do not
+        // write ghost rows (#2904); if it changed again or stat failed, fall
+        // back to indexFile() for fresh bytes or a proper read_error.
+        const probe = probePathStat(path.join(this.rootDir, filePath));
+        if (probe.kind === 'missing') {
+          result = { nodes: [], edges: [], unresolvedReferences: [], errors: [], durationMs: 0 };
+        } else if (
+          probe.kind === 'ok' &&
+          probe.stat.size === cached.stats.size &&
+          probe.stat.mtimeMs === cached.stats.mtimeMs &&
+          probe.stat.ctimeMs === cached.stats.ctimeMs &&
+          probe.stat.ino === cached.stats.ino
+        ) {
+          result = await this.indexFileWithContent(filePath, cached.content, cached.stats, {
             contentHash: cached.contentHash,
             extensionOverrides: overrides,
-          })
-        : await this.indexFile(filePath, overrides);
+          });
+        } else {
+          result = await this.indexFile(filePath, overrides);
+        }
+      } else {
+        result = await this.indexFile(filePath, overrides);
+      }
       if (result.errors.some(e => e.severity === 'error')) failedFilePaths.push(filePath);
       if (!hasGrammarLoadFailure(result.errors)) nodesUpdated += result.nodes.length; // else nothing was stored (#2335)
 

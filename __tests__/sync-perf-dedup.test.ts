@@ -255,4 +255,116 @@ describe('orchestrator.sync() deduplication', () => {
     expect(second.filesModified).toBe(0);
     expect(second.filesRemoved).toBe(0);
   });
+
+  it('does not write ghost rows if a newly pre-read file is deleted before parsing', async () => {
+    fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'src', 'base.ts'), 'export function baseFn() { return 1; }\n');
+
+    cg = CodeGraph.initSync(root);
+    await cg.indexAll();
+
+    const ephemeralPath = path.join(root, 'src', 'ephemeral.ts');
+    fs.writeFileSync(ephemeralPath, 'export function ghostFn() { return 42; }\n');
+
+    const { orchestrator, queries } = getInternals(cg);
+    const indexWithContentSpy = vi.spyOn(orchestrator, 'indexFileWithContent');
+
+    await cg.sync({
+      onProgress: (p) => {
+        if (p.phase === 'parsing' && p.currentFile === 'src/ephemeral.ts' && fs.existsSync(ephemeralPath)) {
+          fs.unlinkSync(ephemeralPath);
+        }
+      },
+    });
+
+    expect(indexWithContentSpy).not.toHaveBeenCalled();
+    expect(queries.getFileByPath('src/ephemeral.ts')).toBeNull();
+    expect(cg.searchNodes('ghostFn')).toHaveLength(0);
+  });
+
+  it('falls back to indexFile when a pre-read file is modified again before parsing', async () => {
+    fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+    const targetPath = path.join(root, 'src', 'changing.ts');
+    fs.writeFileSync(targetPath, 'export function v0Fn() { return 0; }\n');
+
+    cg = CodeGraph.initSync(root);
+    await cg.indexAll();
+
+    fs.writeFileSync(targetPath, 'export function v1Fn() { return 1; }\n');
+
+    const { orchestrator } = getInternals(cg);
+    const indexFileSpy = vi.spyOn(orchestrator, 'indexFile');
+    let rewrote = false;
+
+    await cg.sync({
+      onProgress: (p) => {
+        if (p.phase === 'parsing' && p.currentFile === 'src/changing.ts' && !rewrote) {
+          rewrote = true;
+          // Distinct length so size changes deterministically even within the same mtime tick.
+          fs.writeFileSync(targetPath, 'export function v2FnAfterPreRead() { return 200; }\n');
+        }
+      },
+    });
+
+    expect(indexFileSpy).toHaveBeenCalledWith('src/changing.ts', expect.anything());
+    expect(cg.searchNodes('v2FnAfterPreRead').length).toBeGreaterThan(0);
+    expect(cg.searchNodes('v1Fn')).toHaveLength(0);
+  });
+
+  it('preserves existing index rows and reports failedFilePaths on non-missing statSync errors (full and scoped)', async () => {
+    fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+    const keepPath = path.join(root, 'src', 'keep.ts');
+    fs.writeFileSync(keepPath, 'export function keepFn() { return 1; }\n');
+    fs.writeFileSync(path.join(root, 'src', 'other.ts'), 'export function otherFn() { return 2; }\n');
+
+    cg = CodeGraph.initSync(root);
+    await cg.indexAll();
+
+    const realStatSync = fs.statSync;
+    const makeIoError = () => Object.assign(new Error('EIO: i/o error, stat'), { code: 'EIO' });
+    const statSpy = vi.spyOn(fs, 'statSync').mockImplementation(((p: fs.PathLike, opts?: fs.StatSyncOptions) => {
+      if (String(p) === keepPath) throw makeIoError();
+      return realStatSync(p, opts);
+    }) as typeof fs.statSync);
+
+    try {
+      const fullRes = await cg.sync();
+      expect(fullRes.filesRemoved).toBe(0);
+      expect(fullRes.failedFilePaths).toContain('src/keep.ts');
+      expect(cg.searchNodes('keepFn').length).toBeGreaterThan(0);
+
+      const scopedRes = await cg.sync({ paths: ['src/keep.ts'] });
+      expect(scopedRes.filesRemoved).toBe(0);
+      expect(scopedRes.failedFilePaths).toContain('src/keep.ts');
+      expect(cg.searchNodes('keepFn').length).toBeGreaterThan(0);
+    } finally {
+      statSpy.mockRestore();
+    }
+  });
+
+  it('falls back to indexFile cleanly once the 32 MiB pre-read cache budget is exceeded', async () => {
+    fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'src', 'seed.ts'), 'export function seedFn() { return 0; }\n');
+
+    cg = CodeGraph.initSync(root);
+    await cg.indexAll();
+
+    // 9 files * ~3.9M chars = ~35.1M chars > 32M cap; each stays under the 4 MB file limit.
+    const pad = `/* ${'x'.repeat(3_900_000)} */\n`;
+    for (let i = 0; i < 9; i++) {
+      fs.writeFileSync(path.join(root, 'src', `big_${i}.ts`), `export function bigFn_${i}() { return ${i}; }\n${pad}`);
+    }
+
+    const { orchestrator } = getInternals(cg);
+    const indexFileSpy = vi.spyOn(orchestrator, 'indexFile');
+    const indexWithContentSpy = vi.spyOn(orchestrator, 'indexFileWithContent');
+
+    const res = await cg.sync();
+    expect(res.filesAdded).toBe(9);
+    // First 8 fit within 32M chars (~31.2M); the 9th falls back to indexFile().
+    expect(indexFileSpy).toHaveBeenCalledTimes(1);
+    expect(indexWithContentSpy).toHaveBeenCalledTimes(9);
+    expect(cg.searchNodes('bigFn_0').length).toBeGreaterThan(0);
+    expect(cg.searchNodes('bigFn_8').length).toBeGreaterThan(0);
+  }, 30_000);
 });
