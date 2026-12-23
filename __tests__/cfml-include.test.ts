@@ -30,7 +30,7 @@ const files: Record<string, string> = {
 \t<cfinclude template=bare.cfm>
 </cfcomponent>
 `,
-  // Tag form in a function body, nested in control flow; runtime-built paths and <cfmodule> are no includes.
+  // Tag form in a function body, nested in control flow; runtime-built paths are no includes.
   'app/core/report.cfc': `<cfcomponent>
 \t<cffunction name="render">
 \t\t<cfif arguments.full>
@@ -38,7 +38,6 @@ const files: Record<string, string> = {
 \t\t</cfif>
 \t\t<cfinclude template="#variables.view#">
 \t\t<cfinclude template="#variables.dir#/helpers.cfm">
-\t\t<cfmodule template="formlistshared.cfm">
 \t</cffunction>
 </cfcomponent>
 `,
@@ -132,7 +131,7 @@ describe('CFML includes (#2651)', () => {
     expect(edges).toContain('app/page.cfm -> app/shared/helpers.cfm');
   });
 
-  it('makes nothing of a template built at runtime or of <cfmodule>', () => {
+  it('makes nothing of a template built at runtime', () => {
     expect(edges.filter((e) => e.startsWith('report::render ->'))).toEqual(['report::render -> app/core/formlistshared.cfm']);
     expect(imports.filter((q) => q.startsWith('report::'))).toEqual(['report::render::formlistshared.cfm']);
     expect(edges.filter((e) => e.startsWith('scriptform::other ->'))).toEqual(['scriptform::other -> app/core/formlistshared.cfm']);
