@@ -2540,11 +2540,7 @@ function skipSpace(code: string, at: number, step: 1 | -1): number {
  * `const { t } = useI18n()` is that function more often than not — but a
  * tag's is a component the props or a library hand in, which is no node here.
  */
-/** File extensions belonging to JS_FAMILY (the only files reactJsxChildEdges can emit from). */
-const JSX_PASS_FILE = /\.(?:[cm]?[jt]sx?|xsjs(?:lib)?)$/i;
-const TS_NO_JSX_FILE = /\.[cm]?ts$/i;
-
-async function reactJsxChildEdges(ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
+async function reactJsxChildEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   let scannedFiles = 0;
   const edges: Edge[] = [];
   const seen = new Set<string>();
@@ -2564,13 +2560,12 @@ async function reactJsxChildEdges(ctx: ResolutionContext, onYield: MaybeYield): 
     return node;
   };
   let scanned = 0;
-  for (const file of ctx.getAllFiles()) {
+  for (const { path: file, language } of queries.getFilesByLanguages(JS_FAMILY)) {
     if ((++scannedFiles & 15) === 0) await onYield();
-    if (!JSX_PASS_FILE.test(file)) continue;
     if ((++scanned & 255) === 0) await onYield(); // #1091: yield mid-scan on huge graphs
     const content = ctx.readFile(file);
     if (!content) continue;
-    const hasTags = !TS_NO_JSX_FILE.test(file) && (content.includes('</') || content.includes('/>'));
+    const hasTags = JSX_FAMILY.includes(language) && (content.includes('</') || content.includes('/>'));
     const wraps = WRAPPER_CALL_RE.test(content);
     if (!hasTags && !wraps) continue; // JSX-file gate
     // File-level language gate, not merely a project-level one: mixed C/JS
@@ -3733,11 +3728,10 @@ async function reduxThunkEdges(queries: QueryBuilder, ctx: ResolutionContext, on
   let scanned255 = 0;
   const edges: Edge[] = [];
   const seen = new Set<string>();
-  for (const node of queries.iterateNodesByKindIn('constant', JS_FAMILY)) {
+  // Filter by signature in SQL so non-thunk constants are never materialized as JS objects,
+  // while keeping SFC script nodes (language rewritten to vue/svelte/astro) included.
+  for (const node of queries.iterateNodesByKindWithSignatureContaining('constant', ['createThunk', 'createAsyncThunk'])) {
     if ((++scanned255 & 63) === 0) await onYield();
-    // Cheap gate: the initializer (captured in `signature`) must be a create(Async)Thunk call —
-    // avoids reading every constant's body on a large repo.
-    if (!node.signature || !THUNK_DECL_RE.test(node.signature)) continue;
     const content = ctx.readFile(node.filePath);
     const src = content && sliceLines(content, node.startLine, node.endLine);
     if (!src) continue;
@@ -3998,10 +3992,10 @@ async function rtkQueryEdges(queries: QueryBuilder, ctx: ResolutionContext, onYi
   let scanned255 = 0;
   const edges: Edge[] = [];
   const seen = new Set<string>();
-  for (const hook of queries.iterateNodesByKindIn('function', JS_FAMILY)) {
+  // Filter by the exact generated-hook sentinel in SQL so unrelated functions are never
+  // materialized as JS objects, while keeping SFC script nodes (vue/svelte/astro) included.
+  for (const hook of queries.iterateNodesByKindWithSignature('function', RTK_GENERATED_HOOK_SIGNATURE)) {
     if ((++scanned255 & 63) === 0) await onYield();
-    // Only our extracted generated-hook bindings (sentinel) — not a real hook fn.
-    if (hook.signature !== RTK_GENERATED_HOOK_SIGNATURE) continue;
     const endpointName = rtkEndpointNameFromHook(hook.name);
     if (!endpointName) continue;
     // The endpoint is a same-file function by the derived name (RTK colocates the
@@ -5378,7 +5372,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   { name: 'testRequestEdges', gate: (has) => has('java', 'kotlin', 'php'), run: (_q, c, y) => testRequestEdges(c, y) },
   { name: 'emitterEdges', gate: ALWAYS, run: (q, c, y) => eventEmitterEdges(q, c, y) },
   { name: 'renderEdges', gate: ALWAYS, run: (q, c, y) => reactRenderEdges(q, c, y) },
-  { name: 'jsxEdges', gate: (has) => has(...JS_FAMILY), run: (_q, c, y) => reactJsxChildEdges(c, y) },
+  { name: 'jsxEdges', gate: (has) => has(...JS_FAMILY), run: (q, c, y) => reactJsxChildEdges(q, c, y) },
   { name: 'vueEdges', gate: (has) => has('vue'), run: (_q, c, y) => vueTemplateEdges(c, y) },
   { name: 'svelteKitEdges', gate: (has) => has('svelte'), run: (_q, c, y) => svelteKitLoadEdges(c, y) },
   { name: 'pascalEdges', gate: (has) => has('pascal'), run: (_q, c, y) => pascalFormEdges(c, y) },
@@ -5412,10 +5406,12 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   // method row on pure-Java repos to find nothing).
   { name: 'expoXPlatEdges', gate: (has) => has('swift') && has('kotlin'), run: (q, _c, y) => expoCrossPlatformEdges(q, y) },
   // An RN cross-platform edge requires a JS-language caller on a native method
-  // implemented in at least TWO native platforms (`java`, `kotlin`, `objc`, `cpp`).
+  // implemented in at least TWO native languages (`java`, `kotlin`, `objc`, `cpp`).
+  // An Objective-C++ (`.mm`) file is recorded as `objc` in `files` but can emit both
+  // `objc` and `cpp` nodes, so `has('objc')` alone is kept open.
   {
     name: 'rnXPlatEdges',
-    gate: (has) => has(...JS_FAMILY) && ['java', 'kotlin', 'objc', 'cpp'].filter((l) => has(l)).length >= 2,
+    gate: (has) => has(...JS_FAMILY) && (has('objc') || ['java', 'kotlin', 'cpp'].filter((l) => has(l)).length >= 2),
     run: (q, _c, y) => rnCrossPlatformEdges(q, y),
   },
   {
