@@ -276,6 +276,43 @@ describe('an engine that holds the project on its own', () => {
     expect(engine.getToolHandler().hasDefaultCodeGraph()).toBe(true);
   });
 
+  it('remembers the path its session started from through two rebuilds back to back', async () => {
+    const root = await project('twiceSymbol');
+    const from = path.join(root, 'sub');
+    fs.mkdirSync(from);
+    engine = new MCPEngine({ rebuildHandover: { root } });
+    await engine.ensureInitialized(from);
+    expect(engine.hasDefaultCodeGraph()).toBe(true);
+
+    // The second rebuild starts as the engine reopens after the first.
+    const inside = engine as unknown as { doInitialize(from: string): Promise<void>; searchedFrom: string };
+    const open = inside.doInitialize.bind(engine);
+    let second: ReturnType<typeof rebuildHolding> | null = null;
+    let met = false;
+    inside.doInitialize = async (searchFrom) => {
+      if (!second) {
+        second = rebuildHolding(root);
+        await until(() => second!.said().includes('holding'));
+        await open(searchFrom);
+        met = true;
+        return;
+      }
+      await open(searchFrom);
+    };
+    const first = rebuildHolding(root);
+    await until(() => first.said().includes('holding'));
+    await until(() => engine!.isSteppedAside());
+    first.kill('SIGKILL');
+    await until(() => met);
+    await new Promise((r) => setTimeout(r, 50));
+    // What a session without a path of its own searches from on its next call.
+    expect(engine.hasDefaultCodeGraph()).toBe(false);
+    expect(engine.getProjectPath()).toBe(from);
+    second!.kill('SIGKILL');
+    await until(() => engine!.hasDefaultCodeGraph() && !engine!.isSteppedAside());
+    expect(inside.searchedFrom).toBe(from);
+  });
+
   it('releases everything when stopped while aside, and never comes back', async () => {
     const root = await project('stoppedSymbol');
     engine = new MCPEngine({ writerLockRoot: root, rebuildHandover: { root } });

@@ -160,8 +160,17 @@ export class MCPEngine {
   private handover: RebuildHandover | null = null;
   /** The writer slot this engine took again after a rebuild; released on stop. */
   private returnedWriterRoot: string | null = null;
-  /** The default project, when opening it met a rebuild: opened once that is over, without waiting for a call. */
-  private openAfterRebuild: string | null = null;
+  /**
+   * The default project, when opening it met a rebuild: opened once that is
+   * over, without waiting for a call, from the path it was searched from.
+   */
+  private openAfterRebuild: { root: string; searchedFrom: string } | null = null;
+  /**
+   * Where the default project was last searched from. Coming back from a
+   * rebuild must not replace it with the root: a session in a git worktree
+   * that borrows the main checkout's index is told so by this path (#155).
+   */
+  private searchedFrom: string | null = null;
   private stopPromise: Promise<void> | null = null;
   // Off-loop read-tool pool. Workers each hold their own WAL read connections;
   // sessions without a default index open projects lazily via projectPath.
@@ -347,7 +356,7 @@ export class MCPEngine {
   retryInitializeSync(searchFrom: string): void {
     if (this.closed || this.handover) return;
     if (this.toolHandler.hasDefaultCodeGraph()) return;
-    this.toolHandler.setDefaultProjectHint(searchFrom);
+    this.noteSearchedFrom(searchFrom);
     // Same resolution `doInitialize` used: up-walk, then the bounded workspace
     // down-scan (#1606) — this retry is exactly the path that picks up a
     // project (root or child) `codegraph init`'d after the server started. The
@@ -393,7 +402,7 @@ export class MCPEngine {
       }
     } catch (err) {
       // Still failing — caller will try again on the next tool call.
-      if (err instanceof RebuildInProgressError) this.openAfterRebuild = resolvedRoot;
+      if (err instanceof RebuildInProgressError) this.openAfterRebuild = { root: resolvedRoot, searchedFrom: searchFrom };
       this.toolHandler.setDefaultOpenFailure(reportableOpenFailure(err));
     }
   }
@@ -459,10 +468,12 @@ export class MCPEngine {
     // Started during a rebuild, so the project never opened: open it now if
     // that is over, or stop saying it runs if it left no index to open.
     const waiting = this.openAfterRebuild;
-    if (waiting && !this.initPromise && !isRebuildRunning(waiting)) {
+    if (waiting && !this.initPromise && !isRebuildRunning(waiting.root)) {
       this.openAfterRebuild = null;
       this.toolHandler.setDefaultOpenFailure(null);
-      this.retryInitializeSync(waiting);
+      // The search below an unindexed folder is throttled; this one is due.
+      this.lastRetrySubScanAt = 0;
+      this.retryInitializeSync(waiting.searchedFrom);
     }
     // The default project of a direct-mode or fallback engine.
     if (this.opts.rebuildHandover) {
@@ -665,8 +676,15 @@ export class MCPEngine {
       }
       handover.phase = 'returning';
       if (wasOpen) {
+        const searchedFrom = this.searchedFrom ?? root;
         this.initPromise = this.doInitialize(root).finally(() => { this.initPromise = null; });
         await this.initPromise;
+        this.noteSearchedFrom(searchedFrom);
+        if (this.openAfterRebuild) {
+          // A second rebuild met on the way back: still from the same path.
+          this.openAfterRebuild.searchedFrom = searchedFrom;
+          this.projectPath = searchedFrom;
+        }
       }
       if (this.closed || this.handover !== handover) return;
       // A second rebuild that began before the reopen fenced it out: step
@@ -756,8 +774,13 @@ export class MCPEngine {
     };
   }
 
-  private async doInitialize(searchFrom: string): Promise<void> {
+  private noteSearchedFrom(searchFrom: string): void {
+    this.searchedFrom = searchFrom;
     this.toolHandler.setDefaultProjectHint(searchFrom);
+  }
+
+  private async doInitialize(searchFrom: string): Promise<void> {
+    this.noteSearchedFrom(searchFrom);
 
     // Up-walk first; when nothing is indexed at or above searchFrom, a bounded
     // down-scan may adopt a SINGLE indexed sub-project as the default (#1606 —
@@ -808,7 +831,11 @@ export class MCPEngine {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       process.stderr.write(`[CodeGraph MCP] Failed to open project at ${resolvedRoot}: ${msg}\n`);
-      if (err instanceof RebuildInProgressError) this.openAfterRebuild = resolvedRoot;
+      if (err instanceof RebuildInProgressError) {
+        this.openAfterRebuild = { root: resolvedRoot, searchedFrom: searchFrom };
+        // What a session without a path of its own retries from.
+        this.projectPath = searchFrom;
+      }
       // The agent otherwise hears only "no project loaded" (#995).
       this.toolHandler.setDefaultOpenFailure(reportableOpenFailure(err));
     }

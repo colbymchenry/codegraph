@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'child_process';
+import { execFileSync, spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -512,8 +512,8 @@ function holdFile(): string {
 }
 
 /** Start a server on `root` while the project is being indexed, and return its answers' text. */
-async function startDuringIndex(serverEnv: NodeJS.ProcessEnv, preloads: string[] = []) {
-  const server = start(['serve', '--mcp', '--path', root], serverEnv, preloads);
+async function startDuringIndex(serverEnv: NodeJS.ProcessEnv, preloads: string[] = [], where: { args: string[]; cwd: string } = { args: ['--path', root], cwd: root }) {
+  const server = start(['serve', '--mcp', ...where.args], serverEnv, preloads, where.cwd);
   let id = 0;
   const request = async (method: string, params: unknown) => {
     send(server, ++id, method, params);
@@ -609,6 +609,50 @@ it('a launcher without a daemon that starts while `codegraph index` runs answers
     await expectBackByItself(session);
   } finally { await index.finish(); }
 }, 120000);
+/** `root` as a git repository, with a linked worktree in it that borrows its index. */
+function linkedWorktree(): string {
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: root, stdio: 'ignore' });
+  fs.writeFileSync(path.join(root, 'app.ts'), 'export function originalSymbol() { return helperSymbol(); }\nexport function helperSymbol() {}\n');
+  git('init', '-q');
+  git('add', '-A');
+  git('commit', '-qm', 'first');
+  const worktree = path.join(root, '.claude', 'worktrees', 'x');
+  git('worktree', 'add', '-q', worktree);
+  return worktree;
+}
+
+const OTHER_WORKTREE = 'come from a different git worktree';
+
+it('a session in another git worktree is still told so after its server stepped aside for `codegraph index`', async () => {
+  const worktree = linkedWorktree();
+  const session = await startDuringIndex({ CODEGRAPH_NO_DAEMON: '1' }, [], { args: [], cwd: worktree });
+  expect(await session.ask('originalSymbol')).toContain(OTHER_WORKTREE);
+  const index = await indexHeld();
+  try {
+    await until(() => session.server.errors().includes('Stepped aside for the rebuild'), 30000);
+  } finally { await index.finish(); }
+  expect(index.child.exitCode).toBe(0);
+  await until(() => readWriterLock(root)?.pid === session.server.child.pid && readWriterLock(root)?.ready, 30000);
+  const answer = await session.ask('originalSymbol');
+  expect(answer).toContain('function originalSymbol');
+  expect(answer).toContain(OTHER_WORKTREE);
+}, 120000);
+
+it('a session in another git worktree that starts during `codegraph index` is told so once it is served', async () => {
+  const worktree = linkedWorktree();
+  const index = await indexHeld();
+  let session: Awaited<ReturnType<typeof startDuringIndex>>;
+  try {
+    session = await startDuringIndex({ CODEGRAPH_NO_DAEMON: '1' }, [], { args: [], cwd: worktree });
+    expect(await session.ask('originalSymbol')).toContain('rebuild is in progress');
+  } finally { await index.finish(); }
+  // Reopened by itself, before the next call.
+  await until(() => readWriterLock(root)?.pid === session.server.child.pid && readWriterLock(root)?.ready, 30000);
+  const answer = await session.ask('originalSymbol');
+  expect(answer).toContain('function originalSymbol');
+  expect(answer).toContain(OTHER_WORKTREE);
+}, 120000);
+
 function writeUnindexedProject(dir: string): void {
   for (let i = 0; i < 12; i++) {
     const next = (i + 1) % 12;
