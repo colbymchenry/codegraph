@@ -54,6 +54,7 @@ import { CodeGraphPackageJsonPath, CodeGraphPackageVersion } from './version';
 import {
   readWriterLock,
   assertNoRebuild,
+  isRebuildRunning,
   releaseWriterLock,
   tryAcquireWriterLock,
   writerLockHeldMessage,
@@ -597,15 +598,19 @@ export class MCPServer {
     // #1740: refuse a second direct writer on an initialized project. Daemon
     // mode multiplexes clients; direct mode is single-writer-per-project.
     const writerRoot = resolveDaemonRoot(this.projectPath);
-    if (writerRoot) {
-      assertNoRebuild(writerRoot);
+    // While the project is being indexed the slot is the indexer's: start
+    // without it, and the engine answers with that guidance until the index is
+    // done, then opens the project and takes the slot itself. A second server
+    // started meanwhile stays too, reading until the slot is free: leaving once
+    // the index is done would take its tools from a session under way.
+    if (writerRoot && !isRebuildRunning(writerRoot)) {
       const writer = tryAcquireWriterLock(writerRoot, 'direct');
-      if (writer.kind === 'taken') {
+      if (writer.kind === 'taken' && !isRebuildRunning(writerRoot)) {
         const msg = writerLockHeldMessage(writer.existing, writer.pidPath);
         process.stderr.write(`[CodeGraph MCP] ${msg}\n`);
         process.exit(1);
       }
-      this.writerLockRoot = writerRoot;
+      if (writer.kind === 'acquired') this.writerLockRoot = writerRoot;
     }
 
     this.engine = new MCPEngine({
@@ -618,7 +623,8 @@ export class MCPServer {
       onWorkBegins: () => this.armLivenessWatchdog(),
       // This process is the MCP host's own: `codegraph index` cannot stop it as
       // it stops the shared daemon, so it steps aside for the rebuild (closing
-      // the index, releasing the writer lock taken above) and comes back after.
+      // the index, releasing the writer lock if it was taken above) and comes
+      // back after.
       rebuildHandover: { root: writerRoot },
     });
     const transport = new StdioTransport({ exitOnClose: false, onClose: () => { void this.stop(); } });
