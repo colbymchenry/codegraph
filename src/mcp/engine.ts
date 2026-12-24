@@ -164,13 +164,15 @@ export class MCPEngine {
    * The default project, when opening it met a rebuild: opened once that is
    * over, without waiting for a call, from the path it was searched from.
    */
-  private openAfterRebuild: { root: string; searchedFrom: string } | null = null;
+  private openAfterRebuild: { root: string; searchedFrom: string; tried?: boolean } | null = null;
   /**
    * Where the default project was last searched from. Coming back from a
    * rebuild must not replace it with the root: a session in a git worktree
    * that borrows the main checkout's index is told so by this path (#155).
    */
   private searchedFrom: string | null = null;
+  /** The reopen failure last written to stderr, so trying again every second doesn't repeat it. */
+  private loggedReopenFailure: string | null = null;
   private stopPromise: Promise<void> | null = null;
   // Off-loop read-tool pool. Workers each hold their own WAL read connections;
   // sessions without a default index open projects lazily via projectPath.
@@ -471,9 +473,26 @@ export class MCPEngine {
     if (waiting && !this.initPromise && !isRebuildRunning(waiting.root)) {
       this.openAfterRebuild = null;
       this.toolHandler.setDefaultOpenFailure(null);
-      // The search below an unindexed folder is throttled; this one is due.
-      this.lastRetrySubScanAt = 0;
-      this.retryInitializeSync(waiting.searchedFrom);
+      // The search below an unindexed folder is throttled. The first try after
+      // the rebuild is due; the ones after a failure wait their turn.
+      if (!waiting.tried) this.lastRetrySubScanAt = 0;
+      waiting.tried = true;
+      const scanDue = Date.now() - this.lastRetrySubScanAt >= RETRY_SUBSCAN_TTL_MS;
+      try {
+        this.retryInitializeSync(waiting.searchedFrom);
+        this.loggedReopenFailure = null;
+      } catch (err) {
+        // On a timer an exception would end the server. The folder can go or
+        // change under the search; the next tick or call tries again.
+        this.openAfterRebuild = waiting;
+        // A search that throws never gets to note that it ran.
+        if (scanDue) this.lastRetrySubScanAt = Date.now();
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg !== this.loggedReopenFailure) {
+          this.loggedReopenFailure = msg;
+          process.stderr.write(`[CodeGraph MCP] Could not open ${waiting.root} after its rebuild yet: ${msg}\n`);
+        }
+      }
     }
     // The default project of a direct-mode or fallback engine.
     if (this.opts.rebuildHandover) {

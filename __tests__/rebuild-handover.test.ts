@@ -276,6 +276,43 @@ describe('an engine that holds the project on its own', () => {
     expect(engine.getToolHandler().hasDefaultCodeGraph()).toBe(true);
   });
 
+  it('tries again when opening the project after the rebuild throws, instead of ending the server', async () => {
+    const root = await project('laterSymbol');
+    const rebuild = rebuildHolding(root);
+    await until(() => rebuild.said().includes('holding'));
+    engine = new MCPEngine({ rebuildHandover: { root } });
+    await engine.ensureInitialized(root);
+    expect(engine.hasDefaultCodeGraph()).toBe(false);
+
+    // The search for the project throws, as when its folder goes between two looks at it.
+    const directory = require(path.join(DIST, 'directory.js')) as typeof import('../src/directory');
+    const search = directory.resolveServerRoot;
+    const scannedBelow: (boolean | undefined)[] = [];
+    directory.resolveServerRoot = (from, options) => {
+      scannedBelow.push(options?.subprojectScan);
+      if (scannedBelow.length <= 2) throw new Error('the folder went away');
+      return search(from, options);
+    };
+    const uncaught: unknown[] = [];
+    const listeners = process.listeners('uncaughtException');
+    process.removeAllListeners('uncaughtException');
+    process.on('uncaughtException', (err) => { uncaught.push(err); });
+    try {
+      rebuild.kill('SIGKILL');
+      await until(() => engine!.hasDefaultCodeGraph() || uncaught.length > 0);
+    } finally {
+      directory.resolveServerRoot = search;
+      process.removeAllListeners('uncaughtException');
+      for (const listener of listeners) process.on('uncaughtException', listener);
+    }
+    expect(uncaught).toEqual([]);
+    // Only the first try after the rebuild searches below the folder at once.
+    expect(scannedBelow).toEqual([true, false, false]);
+    // Cleared, so a later rebuild's failure is said again.
+    expect((engine as unknown as { loggedReopenFailure: string | null }).loggedReopenFailure).toBeNull();
+    expect(text(await engine.getToolHandler().execute('codegraph_search', { query: 'laterSymbol' }))).toContain('laterSymbol');
+  });
+
   it('remembers the path its session started from through two rebuilds back to back', async () => {
     const root = await project('twiceSymbol');
     const from = path.join(root, 'sub');
