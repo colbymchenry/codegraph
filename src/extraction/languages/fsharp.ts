@@ -2,8 +2,8 @@ import type { Node as SyntaxNode, Tree } from 'web-tree-sitter';
 import { getNodeText } from '../tree-sitter-helpers';
 import type { ExtractorContext, LanguageExtractor } from '../tree-sitter-types';
 import {
-  bindingOf, codeChildren, declaredTypeParameters, expressionType, expressionTypeArguments, isLocalName, isUnit, literalType, parentOf, pathOf,
-  receiverPath, typeName, typePath,
+  bindingOf, codeChildren, declaredTypeParameters, expressionType, expressionTypeArguments, isLocalName, isNameAlone, isUnit, literalType, parentOf, pathOf,
+  prefixedType, receiverPath, tupleItems, typeName, typePath,
 } from './fsharp-bindings';
 import {
   type ArgumentType,
@@ -24,6 +24,21 @@ const FILE_FACTS = new WeakMap<Tree, FileFacts>();
 /** Keep what the tree shows where a reference of `kind` is written at `at`. */
 function recordSite(at: SyntaxNode, kind: string, site: FsharpSite): void {
   FILE_FACTS.get(at.tree)?.sites.push({ key: { line: at.startPosition.row + 1, column: at.startPosition.column, kind, name: referenceName(site) }, site });
+}
+
+/**
+ * `parameters` of a member with `head` — its type parameters, arguments and
+ * result — without the type variables where a constraint there limits what one
+ * of them can be (`'T when 'T :> IShape`): then not any type is taken.
+ */
+function withoutConstrained(parameters: FsharpParameter[], head: readonly SyntaxNode[]): FsharpParameter[] {
+  if (!head.some((n) => n.descendantsOfType(['constraint', 'constrained_type']).length > 0)) return parameters;
+  return parameters.map(({ type, ...rest }) => (type && type.kind !== 'variable' ? { ...rest, type } : rest));
+}
+
+/** Keep that the member `nodeId`, written at `at`, is one its type has only as what implements an interface. */
+function recordInterfaceMember(at: SyntaxNode, nodeId: string): void {
+  FILE_FACTS.get(at.tree)?.interfaceMembers.push(nodeId);
 }
 
 /** Keep the parameters the declaration `nodeId`, written at `at`, has. */
@@ -253,15 +268,19 @@ function callArguments(group: SyntaxNode, source: string): FsharpArgument[] {
   if (isUnit(group)) return [];
   const inner = group.type === 'paren_expression' ? codeChildren(group)[0] : group;
   if (!inner) return [];
-  return tupleItems(inner).map((item) => argumentOf(item, source));
+  return tupleItems(inner, source).map(({ item, prefix }) => (prefix === null ? argumentOf(item, source) : prefixedArgument(prefix, item, source)));
 }
 
-/** The items of a tuple, which the grammar nests to the right: `a, b, c` is `(a, (b, c))`. */
-function tupleItems(node: SyntaxNode): SyntaxNode[] {
-  if (node.type !== 'tuple_expression') return [node];
-  const items = codeChildren(node);
-  const last = items[items.length - 1];
-  return last?.type === 'tuple_expression' ? [...items.slice(0, -1), ...tupleItems(last)] : items;
+/** An argument written after a prefix operator: `&state`, `-1`, `new Repo()`. */
+function prefixedArgument(prefix: string, operand: SyntaxNode, source: string): FsharpArgument {
+  // `?size = given` fills the optional parameter `size` with an option.
+  const label = prefix === '?' ? namedArgumentLabel(operand, source) : null;
+  if (label) return { named: label.name };
+  const literal = literalType(operand);
+  const path = prefixedType(prefix, operand, source);
+  const type: ArgumentType | undefined = path === null ? undefined
+    : literal !== null ? { kind: 'written', type: { kind: 'name', name: literal } } : { kind: isNameAlone(operand, source) ? 'value' : 'of', path };
+  return { ...(type ? { type } : {}), ...(prefix === '&' ? { byAddress: true as const } : {}) };
 }
 
 /** One argument: `size = 2` may name the parameter it fills; otherwise its type, as far as the tree shows it. */
@@ -306,7 +325,7 @@ function argumentType(node: SyntaxNode, source: string): ArgumentType | undefine
     if (field) return { kind: 'field', casePath: field.path.join('.'), index: field.index };
   }
   const of = expressionType(node, source);
-  return of ? { kind: 'of', path: of } : undefined;
+  return of ? { kind: isNameAlone(node, source) ? 'value' : 'of', path: of } : undefined;
 }
 
 /** A member on an expression that is no name path (`(f x).Add`, `Box().Add`), as `_.Add`, on what the expression evaluates to. */
@@ -551,7 +570,29 @@ function parameterOf(node: SyntaxNode, source: string, attributes: readonly stri
     ...(type ? { type } : {}),
     optional,
     paramArray: hasAttribute(attributes, 'ParamArray'),
+    ...(hasAttribute(attributes, 'Out') ? { out: true as const } : {}),
   };
+}
+
+/** The parameters one argument group of a member's signature declares: `unit` none, `int * ?key: string` two. */
+function signatureParameters(group: SyntaxNode, source: string): FsharpParameter[] {
+  const parameters = codeChildren(group).filter((c) => c.type === 'argument_spec').map((spec): FsharpParameter => {
+    const parts = codeChildren(spec);
+    const named = parts.find((c) => c.type === 'argument_name_spec');
+    const name = named?.childForFieldName('name');
+    const typeNode = parts.find((c) => isTypeNode(c));
+    const type = typeNode ? writtenType(typeNode, source) : null;
+    const attributes = attributeNames(childOfTypes(spec, 'attributes'), source);
+    return {
+      ...(name ? { name: txt(name, source) } : {}),
+      ...(type ? { type } : {}),
+      optional: (named ? hasToken(named, '?') : false) || hasAttribute(attributes, 'Optional'),
+      paramArray: hasAttribute(attributes, 'ParamArray'),
+      ...(hasAttribute(attributes, 'Out') ? { out: true as const } : {}),
+    };
+  });
+  const [only] = parameters;
+  return parameters.length === 1 && only!.name === undefined && only!.type?.kind === 'name' && only!.type.name === 'unit' ? [] : parameters;
 }
 
 /** A union case's fields, as parameters of the case: `Tag of string`, `Pair of x: int * y: string`. */
@@ -592,7 +633,8 @@ function writtenType(node: SyntaxNode, source: string): WrittenType | null {
     case 'compound_type':
       return { kind: 'compound' };
     case 'type_argument':
-      return { kind: 'variable' };
+      // `^t` takes the types with the members its body calls.
+      return hasToken(node, '^') ? null : { kind: 'variable' };
     default:
       return null;
   }
@@ -858,7 +900,7 @@ function visitBodyExpressions(children: readonly SyntaxNode[], ctx: ExtractorCon
  * The node is created in the current scope, so the caller must have pushed the
  * owning class/union.
  */
-function handleMemberDefn(node: SyntaxNode, ctx: ExtractorContext): void {
+function handleMemberDefn(node: SyntaxNode, ctx: ExtractorContext, implementsInterface = false): void {
   const { source } = ctx;
   // `member private this.X` — the access modifier is a sibling ahead of the definition.
   const inner = node.namedChildren.find((c) => c.type !== 'access_modifier' && c.type !== 'attributes');
@@ -919,13 +961,15 @@ function handleMemberDefn(node: SyntaxNode, ctx: ExtractorContext): void {
     // `(a: int) : Result` above it is the typed pattern's own first part.
     const firstArg = argNodes[0];
     const group = firstArg?.type === 'typed_pattern' && firstArg.namedChild(0)?.type !== 'identifier_pattern' ? firstArg.namedChild(0) : firstArg;
-    const parameters = !isProperty && group ? parametersOf(group, source) : null;
+    const typeParameters = children.filter((c) => c.type === 'type_arguments');
+    const parameters = !isProperty && group ? withoutConstrained(parametersOf(group, source), [...typeParameters, ...argNodes, ...(retNode ? [retNode] : [])]) : null;
     const result = retNode ? typePath(retNode, source) : expressionType(body ?? null, source);
     Object.assign(extra, returnTypeOf(result));
 
     const memberNode = ctx.createNode(kind, symbolName, node, extra);
     recordResultType(node, memberNode?.id, result);
     if (memberNode) {
+      if (implementsInterface) recordInterfaceMember(node, memberNode.id);
       if (parameters) recordParameters(node, memberNode.id, parameters);
       for (const a of argNodes) addTypeReferences(ctx, memberNode.id, a);
       for (const c of children) if (isTypeNode(c)) addTypeReferences(ctx, memberNode.id, c);
@@ -1020,6 +1064,8 @@ function handleMemberDefn(node: SyntaxNode, ctx: ExtractorContext): void {
       ...returnTypeOf(abstractResult),
     });
     recordResultType(node, abstractNode?.id, abstractResult);
+    const taken = isMethod && curried ? childOfTypes(curried, 'arguments_spec') : null;
+    if (abstractNode && taken) recordParameters(node, abstractNode.id, withoutConstrained(signatureParameters(taken, source), [inner]));
     if (abstractNode && curried) addTypeReferences(ctx, abstractNode.id, curried);
   }
 }
@@ -1206,11 +1252,11 @@ function visitTypeElement(c: SyntaxNode, ctx: ExtractorContext, typeId: string):
     }
     case 'interface_implementation': {
       // `interface I with member ...`: the type implements I, and the members
-      // are the type's own.
+      // are declared in the type.
       const iface = c.namedChildren.find((cc) => isTypeNode(cc));
       if (iface) addTypeRef(ctx, typeId, iface, 'implements');
       for (const member of c.namedChildren) {
-        if (member.type === 'member_defn') handleMemberDefn(member, ctx);
+        if (member.type === 'member_defn') handleMemberDefn(member, ctx, true);
       }
       return;
     }
@@ -1415,7 +1461,7 @@ export const fsharpExtractor: LanguageExtractor = {
     // --- The file: its declarations are walked here, so what the tree shows is kept once the file is done ---
 
     if (node.equals(node.tree.rootNode) && !FILE_FACTS.has(node.tree)) {
-      const facts: FileFacts = { sites: [], parameters: [], typeParameters: [], resultTypes: [] };
+      const facts: FileFacts = { sites: [], parameters: [], typeParameters: [], resultTypes: [], interfaceMembers: [] };
       FILE_FACTS.set(node.tree, facts);
       try {
         for (const child of node.namedChildren) ctx.visitNode(child);

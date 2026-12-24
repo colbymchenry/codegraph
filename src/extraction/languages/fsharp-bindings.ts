@@ -21,14 +21,51 @@ import type { Node as SyntaxNode, Tree } from 'web-tree-sitter';
 import { getNodeText } from '../tree-sitter-helpers';
 import { withTypeArguments } from './fsharp-store';
 
-/** The node's named children that are not comments, which the grammar places anywhere among them. */
+/**
+ * The node's children that are code: not its punctuation and keywords, nor the
+ * comments the grammar places anywhere among them. `null` is an expression the
+ * grammar gives as a bare token.
+ */
 export function codeChildren(node: SyntaxNode): SyntaxNode[] {
-  return node.namedChildren.filter((c) => c.type !== 'block_comment' && c.type !== 'line_comment');
+  return node.children.filter((c) => (c.isNamed ? c.type !== 'block_comment' && c.type !== 'line_comment' : c.type === 'null'));
 }
 
 /** Whether `node` is `()`, which the grammar reads as a constant in parentheses or in a pattern, and bare as an argument. */
 export function isUnit(node: SyntaxNode): boolean {
   return node.type === 'unit' || (node.type === 'const' && codeChildren(node)[0]?.type === 'unit');
+}
+
+/**
+ * The items of a tuple, `[node]` for anything else, each with the operator it
+ * is written after. The grammar nests a tuple to the right — `a, b, c` is
+ * `(a, (b, c))` — and takes a prefix operator to stand before all of it: F#
+ * reads `&a, b` as `(&a), b`.
+ */
+export function tupleItems(node: SyntaxNode, source: string): Array<{ item: SyntaxNode; prefix: string | null }> {
+  if (node.type === 'prefixed_expression') {
+    const operand = codeChildren(node).find((c) => c.type !== 'prefix_op');
+    const items = operand ? tupleItems(operand, source) : [];
+    if (items.length === 0) return [{ item: node, prefix: null }];
+    return [{ item: items.length === 1 ? operand! : items[0]!.item, prefix: prefixOf(node, source) }, ...items.slice(1)];
+  }
+  if (node.type !== 'tuple_expression') return [{ item: node, prefix: null }];
+  const children = codeChildren(node);
+  const last = children[children.length - 1];
+  return children.flatMap((c) => (c === last || c.type === 'prefixed_expression' ? tupleItems(c, source) : [{ item: c, prefix: null }]));
+}
+
+/** What a `prefixed_expression` puts before its operand: `&`, `-`, `new`. */
+function prefixOf(node: SyntaxNode, source: string): string {
+  const op = node.namedChildren.find((c) => c.type === 'prefix_op');
+  return op ? getNodeText(op, source) : getNodeText(node.child(0)!, source);
+}
+
+/** The prefixes that give a value of their operand's type; `!x` and `&&x` give one of another. */
+const TYPE_KEEPING_PREFIXES: ReadonlySet<string> = new Set(['new', '-', '+']);
+
+/** The type of `operand` written after `prefix`, as `expressionType` gives it; that of what is pointed to for `&x`. */
+export function prefixedType(prefix: string | null, operand: SyntaxNode, source: string, depth = 0): string | null {
+  return prefix === null || prefix === '&' || TYPE_KEEPING_PREFIXES.has(prefix) ? expressionType(operand, source, depth) : null;
 }
 
 /** Node types that are a name path. */
@@ -129,11 +166,13 @@ export class Binding {
 
   /**
    * `compute` says what the binding holds; `field`, for a name a union case's
-   * pattern binds (`s` of `Tag s`), which of the case's fields it holds.
+   * pattern binds (`s` of `Tag s`), which of the case's fields it holds;
+   * `initializer`, for a `let` or `use` without an annotation, its right side.
    */
   constructor(
     private readonly compute: (depth: number) => string | null,
     readonly field?: { path: string[]; index: number },
+    readonly initializer?: SyntaxNode | null,
   ) {}
 
   type(depth = 0): string | null {
@@ -240,7 +279,7 @@ function readScopeTable(p: SyntaxNode, source: string): ScopeTable | null {
         // `use r = new Repo()` / `use! c = conn ()`: the name, then its initializer, straight under the declaration.
         if (c.type === 'identifier') {
           const init = children[i + 1] ?? null;
-          names.set(getNodeText(c, source), new Binding((depth) => expressionType(init, source, depth + 1)));
+          names.set(getNodeText(c, source), new Binding((depth) => expressionType(init, source, depth + 1), undefined, init));
         } else if (c.type === 'function_or_value_defn') {
           collectDefn(c, source, names);
         }
@@ -339,9 +378,9 @@ function collectDefn(defn: SyntaxNode, source: string, into: Map<string, Binding
       collectPattern(pattern, source, into);
       continue;
     }
-    const annotation = defn.namedChildren.find((c) => !c.equals(left) && typePath(c, source) !== null);
     const body = defn.childForFieldName('body');
-    if (!into.has(name)) into.set(name, annotation ? typed(typePath(annotation, source)) : new Binding((depth) => expressionType(body, source, depth + 1)));
+    const annotation = defn.namedChildren.find((c) => !c.equals(left) && !(body && c.equals(body)) && typePath(c, source) !== null);
+    if (!into.has(name)) into.set(name, annotation ? typed(typePath(annotation, source)) : new Binding((depth) => expressionType(body, source, depth + 1), undefined, body));
   }
 }
 
@@ -435,9 +474,11 @@ export function expressionType(expr: SyntaxNode | null, source: string, depth = 
   if (!expr || depth > MAX_DEPTH) return null;
   switch (expr.type) {
     case 'paren_expression':
-    case 'prefixed_expression':
-      // `(e)`, `new Repo()`.
       return expressionType(expr.namedChild(expr.namedChildCount - 1), source, depth);
+    case 'prefixed_expression': {
+      const [first, ...rest] = tupleItems(expr, source);
+      return first && rest.length === 0 && first.prefix !== '&' ? prefixedType(first.prefix, first.item, source, depth) : null;
+    }
     case 'typecast_expression': {
       // `e :> T`, `e :?> T`.
       const type = expr.namedChildren.find((c, i) => i > 0 && typePath(c, source) !== null);
@@ -463,6 +504,20 @@ export function expressionType(expr: SyntaxNode | null, source: string, depth = 
     default:
       return valuePath(expr, source, depth);
   }
+}
+
+/**
+ * Whether `expr` is a name path and nothing applied to it, itself or through
+ * the local it names: `r.Load`, or `load` after `let load = r.Load`. Where
+ * the path names a function, that function is the value, not what it returns.
+ */
+export function isNameAlone(expr: SyntaxNode | null, source: string, depth = 0): boolean {
+  if (!expr || depth > MAX_DEPTH) return false;
+  if (expr.type === 'paren_expression') return isNameAlone(codeChildren(expr)[0] ?? null, source, depth + 1);
+  const path = pathOf(expr, source);
+  if (!path) return expr.type === 'dot_expression';
+  const local = path.segments.length === 1 ? bindingOf(path.segments[0]!, expr, source) : undefined;
+  return local === undefined || (local.initializer != null && isNameAlone(local.initializer, source, depth + 1));
 }
 
 /** The path a name or member-access expression stands for, its head replaced by the type a local binding states. */

@@ -39,9 +39,13 @@ import type { Node } from '../types';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
 import { fsharpNames } from '../extraction/fsharp-lexer';
 import { releaseCsharpUnits } from './csharp-syntax';
-import { csharpTypeParameterCount, csharpYieldedType } from './dotnet-lookup';
-import { vbRootNamespace } from './dotnet-projects';
+import {
+  csharpBasesOf, csharpMethodOf, csharpTypeConverts, csharpTypeParameterCount, csharpValueTypeOf, csharpYieldedType, type DeclaredBases,
+} from './dotnet-lookup';
+import { fsharpProjectFiles, isFsharpFileSeenByFsharp, vbRootNamespace } from './dotnet-projects';
+import { basicTypeNamed, FSHARP_BASIC_TYPES, fsharpTypeRules, UNKNOWN, type DotnetType } from './dotnet-type';
 import { fsprojCompileItems } from './msbuild';
+import { chooseMethod, type Method, type Parameter, type Passing, type TypeRules } from './overload-choice';
 import {
   readFileFacts,
   siteKeyOf,
@@ -185,8 +189,14 @@ function typeParameterCountOf(type: Node, context: ResolutionContext): number | 
 
 /** A type's path, told from its namesakes' by how many type parameters it has: `App.Log`, `` App.Log`1 ``. */
 function typePathOf(type: Node, context: ResolutionContext): string {
-  return withTypeArguments(pathOfNode(type, context), typeParameterCountOf(type, context) ?? 0);
+  let perContext = TYPE_PATHS.get(context);
+  if (!perContext) TYPE_PATHS.set(context, (perContext = new Map()));
+  let path = perContext.get(type.id);
+  if (path === undefined) perContext.set(type.id, (path = withTypeArguments(pathOfNode(type, context), typeParameterCountOf(type, context) ?? 0)));
+  return path;
 }
+
+const TYPE_PATHS = new WeakMap<ResolutionContext, Map<string, string>>();
 
 /** The type whose body `member` is written in, or null. */
 function holdingType(member: Node, context: ResolutionContext): Node | null {
@@ -639,7 +649,7 @@ function typeAndAncestors(types: readonly Node[], context: ResolutionContext): s
       const path = typePathOf(type, context);
       if (paths.includes(path)) continue;
       paths.push(path);
-      next.push(...(context.getSupertypeNodes?.(type.id) ?? []));
+      next.push(...basesOf(type, context).types);
     }
     level = next;
   }
@@ -667,21 +677,22 @@ function typesOfPath(path: string, scope: FsharpRefScope, context: ResolutionCon
 
 /** The declarations named `name` that `prefix.name` (bare when `prefix` is empty) can mean as a value where `scope` is. */
 function valuesAt(name: string, prefix: string, scope: FsharpRefScope, context: ResolutionContext, depth: number): Node[] {
-  const named = context.getNodesByName(name).filter((n) => SCOPED_LANGUAGES.has(n.language) && VALUE_KINDS.has(n.kind) && isSeenFrom(n, scope, context));
+  const seen = (n: Node): boolean => VALUE_KINDS.has(n.kind) && isSeenFrom(n, scope, context);
   const at = (qualifiers: string[]): FsharpRefScope => atPath(scope, qualifiers);
   const reach = (qualifiers: string[]) => (n: Node): boolean =>
     isFsharpCandidateReachable(at(qualifiers), scopeOfCandidate(n, context), n.filePath === scope.filePath);
-  if (prefix === '') return latestVisible(named.filter((n) => n.language === 'fsharp' && reach([])(n)), at([]), context);
+  if (prefix === '') return latestVisible(declarationsNamed(name, context).bare.filter((n) => n.language === 'fsharp' && seen(n) && reach([])(n)), at([]), context);
   // Through a module or a type: `Settings.Current`, `Repo.Default`.
-  const through = named.filter(reach([withoutTypeArguments(prefix)]));
+  const path = withoutTypeArguments(prefix);
+  const through = declarationsThrough(name, [path], [], context).filter((n) => seen(n) && reach([path])(n));
   if (through.length > 0) {
     const held = ofTypeArguments(through, typeArgumentsOf(prefix), (n) => holdingType(n, context), context);
-    return latestVisible(held, at([withoutTypeArguments(prefix)]), context);
+    return latestVisible(held, at([path]), context);
   }
   // On a value: a member of what the prefix evaluates to, the nearest type's first.
   const owners = typeAndAncestors(typesOfPath(prefix, scope, context, depth + 1), context);
   const depthOf = (n: Node): number => owners.indexOf(ownerPathOf(n, context));
-  const members = named.filter((n) => MEMBER_KINDS.has(n.kind) && depthOf(n) >= 0);
+  const members = declarationsThrough(name, [], owners, context).filter(seen);
   const nearest = Math.min(...members.map(depthOf));
   return members.filter((n) => depthOf(n) === nearest);
 }
@@ -727,6 +738,11 @@ const FSHARP_TYPE_ABBREVIATIONS: Readonly<Record<string, string>> = {
   float: 'Double', double: 'Double', float32: 'Single', single: 'Single', decimal: 'Decimal', bool: 'Boolean',
   char: 'Char', byte: 'Byte', sbyte: 'SByte', obj: 'Object', bigint: 'BigInteger', unit: 'Unit',
 };
+
+/** The line `path` was last opened on before the code `scope` is of, read relative to the scopes around it; -1 where it was not. */
+function openedLineOf(path: string, scope: FsharpRefScope): number {
+  return Math.max(-1, ...(scope.openedPaths ?? []).filter((o) => o.path === path).map((o) => o.line));
+}
 
 /** Whether a node is an F# type extension (`type T with …`), which declares no type of its own. */
 function isTypeExtension(node: Node): boolean {
@@ -1058,6 +1074,63 @@ function containsLine(node: Node, line: number): boolean {
 
 const CANDIDATE_SCOPES = new WeakMap<ResolutionContext, Map<string, FsharpCandidateScope>>();
 
+/** A declaration with its place among those of its name, whose order is kept. */
+interface Placed {
+  node: Node;
+  place: number;
+}
+
+/** The declarations of one name, by what an F# name can reach each through. */
+interface NamedDeclarations {
+  /** Those a bare name can mean: all but members written on a type or a value. */
+  bare: Node[];
+  /** By the last name of the path of what holds them: `helper` of `Calc.helper` under `Calc`. */
+  byHolder: Map<string, Placed[]>;
+  /** Members by the path of their type (`typePathOf`). */
+  byOwner: Map<string, Placed[]>;
+}
+
+const NAMED_DECLARATIONS = new WeakMap<ResolutionContext, Map<string, NamedDeclarations>>();
+
+const lastName = (path: string): string => path.slice(path.lastIndexOf('.') + 1);
+
+/**
+ * The declarations named `name`, told apart once: a method name such as `Run`
+ * has one in every other type, and each use of it can only mean its own type's.
+ */
+function declarationsNamed(name: string, context: ResolutionContext): NamedDeclarations {
+  let perContext = NAMED_DECLARATIONS.get(context);
+  if (!perContext) NAMED_DECLARATIONS.set(context, (perContext = new Map()));
+  let named = perContext.get(name);
+  if (named) return named;
+  named = { bare: [], byHolder: new Map(), byOwner: new Map() };
+  const add = (to: Map<string, Placed[]>, key: string, placed: Placed): void => {
+    const list = to.get(key);
+    if (list) list.push(placed);
+    else to.set(key, [placed]);
+  };
+  context.getNodesByName(name).forEach((node, place) => {
+    if (!SCOPED_LANGUAGES.has(node.language) || NON_SYMBOL_KINDS.has(node.kind)) return;
+    const scope = scopeOfCandidate(node, context);
+    const isMember = MEMBER_KINDS.has(node.kind);
+    if (!isMember || scope.classLet === true || scope.isStatic === true || scope.container === GLOBAL_NAMESPACE) named!.bare.push(node);
+    const holders = node.kind === 'enum_member' ? [scope.container, ...scope.holders] : [scope.container];
+    for (const holder of new Set(holders.map(lastName))) add(named!.byHolder, holder, { node, place });
+    if (isMember) add(named!.byOwner, scope.owner ?? scope.container, { node, place });
+  });
+  perContext.set(name, named);
+  return named;
+}
+
+/** The declarations named `name` that one of `qualifiers`, or a value of one of the types `owners`, may reach: no other can be meant. */
+function declarationsThrough(name: string, qualifiers: readonly string[], owners: readonly string[], context: ResolutionContext): Node[] {
+  const { byHolder, byOwner } = declarationsNamed(name, context);
+  const found = new Map<string, Placed>();
+  for (const qualifier of qualifiers) for (const placed of byHolder.get(lastName(qualifier)) ?? []) found.set(placed.node.id, placed);
+  for (const owner of owners) for (const placed of byOwner.get(owner) ?? []) found.set(placed.node.id, placed);
+  return [...found.values()].sort((a, b) => a.place - b.place).map((p) => p.node);
+}
+
 /** Forget what was read from files and candidates; called when the resolver drops its caches after a sync. */
 export function clearFsharpScopeCaches(context: ResolutionContext): void {
   DOTNET_DECLARATIONS.delete(context);
@@ -1075,6 +1148,13 @@ export function clearFsharpScopeCaches(context: ResolutionContext): void {
   DECLARED_NAMESPACES.delete(context);
   CANDIDATE_SCOPES.delete(context);
   FACTS.delete(context);
+  NAMED_DECLARATIONS.delete(context);
+  TYPE_PATHS.delete(context);
+  DECLARED_BASES.delete(context);
+  BASE_PATHS.delete(context);
+  DECLARED_METHODS.delete(context);
+  TYPE_RULES.delete(context);
+  VALUE_TYPES.delete(context);
 }
 
 /** Where a candidate is declared, read once per candidate. */
@@ -1124,30 +1204,18 @@ function isAssemblyInternal(candidate: Node, context: ResolutionContext): boolea
 const ASSEMBLY_INTERNAL = new WeakMap<ResolutionContext, Map<string, boolean>>();
 
 /**
- * Of the declarations an F# name can mean, the ones F# takes: the name binds to
- * what became visible last before it. An `open` makes what it opens visible from
+ * Of the declarations a name written in `scope` reaches, the ones F# takes: the
+ * name binds to what became visible last before it. An `open` makes what it opens visible from
  * its line — so of two opened modules that both define `pick`, the one opened
  * later is meant — and a declaration of a scope around the reference from its
  * own line in that file, or from the top of any other file. Several equally late
  * stay: the caller does not guess between them.
  */
-export function latestFsharpBindings(candidates: Node[], ref: UnresolvedRef, context: ResolutionContext): Node[] {
-  if (ref.language !== 'fsharp') return candidates;
-  const visible = latestVisible(candidates, scopeOfRef(ref, context), context);
-  return visible.length > 1 && visible.every((n) => isTypeMember(n) && n.qualifiedName === visible[0]!.qualifiedName)
-    ? overloadsFitting(visible, ref, context)
-    : visible;
-}
-
-/** Of the declarations a name written in `scope` reaches, the ones that became visible last before it. */
 function latestVisible(candidates: Node[], scope: FsharpRefScope, context: ResolutionContext): Node[] {
   if (candidates.length < 2) return candidates;
-  // Where each path became visible through an `open` read relative to the scopes around the reference.
-  const openedAt = new Map<string, number>();
-  for (const { path, line } of scope.openedPaths ?? []) openedAt.set(path, Math.max(openedAt.get(path) ?? -1, line));
   const visibleFrom = (path: string, declaredAt: number, sameFile: boolean): number => {
     if (path === '' || path === GLOBAL_NAMESPACE) return 0;
-    const opened = openedAt.get(path) ?? -1;
+    const opened = openedLineOf(path, scope);
     const around = isPathPrefix(path, scope.container) ? (sameFile ? declaredAt : 0) : -1;
     return Math.max(opened, around);
   };
@@ -1174,111 +1242,354 @@ function latestVisible(candidates: Node[], scope: FsharpRefScope, context: Resol
   return visible;
 }
 
-/** What a type is, for matching an argument to a parameter: a .NET primitive by its name, the project's declarations, or nothing known. */
-type ArgumentTypeShape = { dotnet: string } | { project: Node[] } | null;
+const DECLARED_BASES = new WeakMap<ResolutionContext, Map<string, DeclaredBases>>();
+const BASE_PATHS = new WeakMap<ResolutionContext, Map<string, ReadonlyMap<string, string[]>>>();
 
-/** A written type as overload matching compares it: `int` → Int32, `Repo` → the project's `Repo`, `'T` → anything. */
-function shapeOfWritten(type: WrittenType, scope: FsharpRefScope, context: ResolutionContext): ArgumentTypeShape | 'any' {
-  if (type.kind === 'variable') return 'any';
-  if (type.kind === 'compound') return null;
-  // `float<m>` is a `float`: a unit of measure makes no other .NET type.
-  const name = withoutTypeArguments(type.name);
-  const dotnet = FSHARP_TYPE_ABBREVIATIONS[name] ?? (DOTNET_PRIMITIVES.has(lastSegmentOf(name)) ? lastSegmentOf(name) : null);
-  if (dotnet) return { dotnet };
-  const project = reachableTypes(type.name, scope, context);
-  return project.length > 0 ? { project } : null;
+/** The paths each type of F# file `file` names its bases with, by the type's id: a base stands in the innermost type around it. */
+function basePathsIn(file: string, context: ResolutionContext): ReadonlyMap<string, string[]> {
+  let perContext = BASE_PATHS.get(context);
+  if (!perContext) BASE_PATHS.set(context, (perContext = new Map()));
+  const cached = perContext.get(file);
+  if (cached) return cached;
+  const before = (a: { line: number; column: number }, b: { line: number; column: number }): number => a.line - b.line || a.column - b.column;
+  const types = context.getNodesInFile(file).filter((n) => TYPE_KINDS.has(n.kind))
+    .map((node) => ({ node, line: node.startLine, column: node.startColumn })).sort(before);
+  const paths = new Map<string, string[]>();
+  const around: Node[] = [];
+  let next = 0;
+  for (const base of [...factsOf(file, context).bases].sort(before)) {
+    for (; next < types.length && before(types[next]!, base) <= 0; next++) {
+      while (around.length > 0 && !containsPosition(around[around.length - 1]!, types[next]!.line, types[next]!.column)) around.pop();
+      around.push(types[next]!.node);
+    }
+    while (around.length > 0 && !containsPosition(around[around.length - 1]!, base.line, base.column)) around.pop();
+    const type = around[around.length - 1];
+    if (type) paths.set(type.id, [...(paths.get(type.id) ?? []), base.path]);
+  }
+  perContext.set(file, paths);
+  return paths;
 }
 
-/** The .NET primitive types an F# abbreviation names, by their own names. */
-const DOTNET_PRIMITIVES: ReadonlySet<string> = new Set([
-  'String', 'Char', 'Boolean', 'SByte', 'Byte', 'Int16', 'UInt16', 'Int32', 'UInt32', 'Int64', 'UInt64',
-  'IntPtr', 'UIntPtr', 'Single', 'Double', 'Decimal', 'BigInteger', 'Object', 'Unit',
-]);
+/** What the declaration of type `type` names as its bases, read where it is written. */
+function basesOf(type: Node, context: ResolutionContext): DeclaredBases {
+  if (type.language === 'csharp') return csharpBasesOf(type, context);
+  if (type.language !== 'fsharp') return { types: context.getSupertypeNodes?.(type.id) ?? [], whole: false, outside: true };
+  let perContext = DECLARED_BASES.get(context);
+  if (!perContext) DECLARED_BASES.set(context, (perContext = new Map()));
+  let bases = perContext.get(type.id);
+  if (!bases) {
+    const scope = scopeAtNode(type, context);
+    const found = (basePathsIn(type.filePath, context).get(type.id) ?? []).map((path) => ({ path, types: reachableTypes(path, scope, context) }));
+    bases = {
+      types: found.flatMap((b) => b.types),
+      // One no lookup finds is another assembly's, unless the project has a type of that name.
+      whole: found.every((b) => b.types.length > 0 || !context.getNodesByName(lastSegmentOf(withoutTypeArguments(b.path))).some((n) => TYPE_KINDS.has(n.kind) && n.kind !== 'module')),
+      outside: found.some((b) => b.types.length === 0),
+    };
+    perContext.set(type.id, bases);
+  }
+  return bases;
+}
+
+const TYPE_RULES = new WeakMap<ResolutionContext, TypeRules<DotnetType>>();
+
+/** F#'s conversions between types, over what the project declares. */
+function typeRulesOf(context: ResolutionContext): TypeRules<DotnetType> {
+  let rules = TYPE_RULES.get(context);
+  if (rules) return rules;
+  const ancestors = new Map<string, Ancestors>();
+  const converting = new Set(context.getNodesByName('op_Implicit').map((n) => ownerPathOf(n, context)));
+  rules = fsharpTypeRules({
+    identity: (type) => typePathOf(type, context),
+    isGeneric: (type) => (typeParameterCountOf(type, context) ?? 1) > 0,
+    ancestors: (type) => {
+      let found = ancestors.get(type.id);
+      if (!found) ancestors.set(type.id, (found = ancestorsOf([type], context)));
+      return found;
+    },
+    convertsOtherwise: (type) => {
+      if (type.kind === 'type_alias' || (type.language !== 'csharp' && type.language !== 'fsharp')) return true;
+      if (type.language === 'csharp') return csharpTypeConverts(type, context);
+      return converting.has(typePathOf(type, context));
+    },
+  });
+  TYPE_RULES.set(context, rules);
+  return rules;
+}
+
+/** What a type is besides itself. */
+interface Ancestors extends Omit<DeclaredBases, 'types'> {
+  /** Their paths (`typePathOf`). */
+  identities: ReadonlySet<string>;
+}
+
+/** `types` and everything they inherit or implement. */
+function ancestorsOf(types: readonly Node[], context: ResolutionContext): Ancestors {
+  const identities = new Set<string>();
+  const pending = [...types];
+  let whole = true;
+  let outside = false;
+  while (pending.length > 0) {
+    const type = pending.pop()!;
+    const path = typePathOf(type, context);
+    if (identities.has(path)) continue;
+    identities.add(path);
+    const bases = basesOf(type, context);
+    whole &&= bases.whole;
+    outside ||= bases.outside;
+    pending.push(...bases.types);
+  }
+  return { identities, whole, outside };
+}
+
+/** The one type `types` all are; unknown when there is none, or more than one. */
+function commonType(types: readonly DotnetType[], context: ResolutionContext): DotnetType {
+  const [first, ...rest] = types;
+  return first && rest.every((t) => typeRulesOf(context).compare(first, t) === 'same') ? first : UNKNOWN;
+}
+
+/** The type `declarations` declare, when it is one. */
+function declaredType(declarations: readonly Node[], context: ResolutionContext): DotnetType {
+  const [first, ...rest] = declarations;
+  return first && rest.every((t) => typePathOf(t, context) === typePathOf(first, context)) ? { is: 'declared', declarations: [first, ...rest] } : UNKNOWN;
+}
+
+/** The type a type path names where `scope` is; null when it names none known. */
+function namedType(path: string, scope: FsharpRefScope, context: ResolutionContext): DotnetType | null {
+  const project = reachableTypes(path, scope, context);
+  if (project.length > 0) return declaredType(project, context);
+  // `float<m>` is a `float`: a unit of measure makes no other .NET type.
+  const name = withoutTypeArguments(path);
+  const basic = Object.hasOwn(FSHARP_BASIC_TYPES, name) ? FSHARP_BASIC_TYPES[name]!
+    : basicTypeNamed(name) ?? scope.opens.map((open) => basicTypeNamed(joinPath(open, name))).find((t) => t !== null);
+  return basic ? { is: 'basic', name: basic } : null;
+}
+
+/** The type an annotation writes where `scope` is; a type variable is the method's own to choose where `chosen` says so. */
+function writtenTypeAt(type: WrittenType | undefined, scope: FsharpRefScope, chosen: boolean, context: ResolutionContext): DotnetType {
+  if (type?.kind === 'variable') return chosen ? { is: 'chosen' } : UNKNOWN;
+  return type?.kind === 'name' ? (namedType(type.name, scope, context) ?? UNKNOWN) : UNKNOWN;
+}
+
+/**
+ * The type of what `path` evaluates to where `scope` is: the type it names,
+ * else what the values and members it can mean give, when they agree. With
+ * `alone`, nothing is applied to the path, so a function it names is the value.
+ */
+function typeAtPath(path: string, alone: boolean, scope: FsharpRefScope, context: ResolutionContext): DotnetType {
+  if (path === '') return UNKNOWN;
+  const named = alone ? null : namedType(path, scope, context);
+  if (named?.is === 'declared') return named;
+  const segments = pathSegments(path);
+  const last = segments.pop()!;
+  const given = valuesAt(withoutTypeArguments(last), segments.join('.'), scope, context, 0).map((value): DotnetType => {
+    if (alone && (value.kind === 'function' || value.kind === 'method' || (value.kind === 'enum_member' && (parametersOf(value, context)?.length ?? 0) > 0))) return UNKNOWN;
+    return typeOfValue(value, context);
+  });
+  // `string x` calls the project's own `string` where it declares one.
+  return commonType(named ? [named, ...given] : given, context);
+}
+
+const VALUE_TYPES = new WeakMap<ResolutionContext, Map<string, DotnetType>>();
+
+/** The type of what a read of value or member `value`, or a call of it, gives, read where it is declared. */
+function typeOfValue(value: Node, context: ResolutionContext): DotnetType {
+  let perContext = VALUE_TYPES.get(context);
+  if (!perContext) VALUE_TYPES.set(context, (perContext = new Map()));
+  let type = perContext.get(value.id);
+  if (!type) {
+    // One whose type is read through itself states none.
+    perContext.set(value.id, UNKNOWN);
+    perContext.set(value.id, (type = readTypeOfValue(value, context)));
+  }
+  return type;
+}
+
+function readTypeOfValue(value: Node, context: ResolutionContext): DotnetType {
+  if (value.kind === 'enum_member') {
+    const holder = holdingType(value, context);
+    return holder ? declaredType([holder], context) : UNKNOWN;
+  }
+  if (value.language === 'csharp') return csharpValueTypeOf(value, context);
+  if (value.language !== 'fsharp') return UNKNOWN;
+  const type = factsOf(value.filePath, context).resultTypes.get(value.id) ?? value.returnType;
+  return type ? typeAtPath(type, false, scopeAtNode(value, context), context) : UNKNOWN;
+}
 
 /** What an argument's type is, as the extractor read it from the tree and the project's declarations state it. */
-function shapeOfArgument(type: ArgumentType | undefined, scope: FsharpRefScope, context: ResolutionContext): ArgumentTypeShape | 'any' {
-  if (!type) return null;
+function typeOfArgument(type: ArgumentType | undefined, scope: FsharpRefScope, context: ResolutionContext): DotnetType {
+  if (!type) return UNKNOWN;
   switch (type.kind) {
     case 'written':
-      return shapeOfWritten(type.type, scope, context);
-    case 'of': {
-      const dotnet = FSHARP_TYPE_ABBREVIATIONS[withoutTypeArguments(type.path)];
-      if (dotnet) return { dotnet };
-      const project = typesOfPath(type.path, scope, context, 0);
-      return project.length > 0 ? { project } : null;
-    }
+      return writtenTypeAt(type.type, scope, false, context);
+    case 'of':
+    case 'value':
+      return typeAtPath(type.path, type.kind === 'value', scope, context);
     case 'field': {
       // A name a union case's pattern binds holds that case's field.
       const dot = type.casePath.lastIndexOf('.');
       const qualifier = dot < 0 ? '' : type.casePath.slice(0, dot);
       const cases = context.getNodesByName(type.casePath.slice(dot + 1)).filter((n) => n.kind === 'enum_member' &&
         isFsharpCandidateReachable(atPath(scope, qualifier === '' ? [] : [qualifier]), scopeOfCandidate(n, context)));
-      const fields = cases.map((c) => parametersOf(c, context)?.[type.index]?.type);
-      const field = fields[0];
-      const sameType = (a: WrittenType | undefined): boolean =>
-        a !== undefined && field !== undefined && a.kind === field.kind && (a.kind !== 'name' || field.kind !== 'name' || a.name === field.name);
-      return field !== undefined && fields.every(sameType) ? shapeOfWritten(field, scope, context) : null;
+      return commonType(cases.map((c) => writtenTypeAt(parametersOf(c, context)?.[type.index]?.type, scopeAtNode(c, context), false, context)), context);
     }
   }
 }
 
-/**
- * How a parameter of type `param` takes an argument of type `arg`, as F# picks
- * between a method's overloads: 2 exactly, 1 through a conversion F# applies
- * to a method argument (an `int` where an `int64`, a `float` or an `obj` is
- * taken; a type where one it inherits is), 0 when either is unknown, -1 never.
- */
-function argumentFits(arg: ArgumentTypeShape | 'any', param: ArgumentTypeShape | 'any', context: ResolutionContext): number {
-  if (arg === null || param === null || arg === 'any' || param === 'any') return 0;
-  if ('dotnet' in param && param.dotnet === 'Object') return 1;
-  if ('dotnet' in arg && 'dotnet' in param) {
-    if (arg.dotnet === param.dotnet) return 2;
-    return arg.dotnet === 'Int32' && (param.dotnet === 'Int64' || param.dotnet === 'Double' || param.dotnet === 'IntPtr') ? 1 : -1;
+/** A method as its declaration states it, in either language. */
+interface DeclaredMethod {
+  node: Node;
+  /** Each with its type as written; null where the declaration cannot be read. */
+  parameters: ReadonlyArray<Parameter<DotnetType> & { written: string }> | null;
+  typeParameters: number;
+  overrides: boolean;
+  /** Reached through the interface it implements alone. */
+  implementsInterface: boolean;
+}
+
+const DECLARED_METHODS = new WeakMap<ResolutionContext, Map<string, DeclaredMethod>>();
+
+/** What the declaration of method `node` states, read where it is written. */
+function declaredMethod(node: Node, context: ResolutionContext): DeclaredMethod {
+  let perContext = DECLARED_METHODS.get(context);
+  if (!perContext) DECLARED_METHODS.set(context, (perContext = new Map()));
+  let method = perContext.get(node.id);
+  if (!method) perContext.set(node.id, (method = readDeclaredMethod(node, context)));
+  return method;
+}
+
+/** How F# passes a parameter of type `byref<T>`, `outref<T>` or `inref<T>`. */
+const REFERENCE_TYPES: ReadonlyMap<string, Passing> = new Map([['byref', 'ref'], ['outref', 'out'], ['inref', 'in']]);
+
+function readDeclaredMethod(node: Node, context: ResolutionContext): DeclaredMethod {
+  if (node.language === 'csharp') {
+    const read = csharpMethodOf(node, context);
+    if (read) return { node, ...read };
   }
-  // A project type may convert from a primitive (`op_Implicit`); a primitive takes no project type.
-  if ('dotnet' in arg) return 0;
-  if ('dotnet' in param) return -1;
-  const wanted = new Set(param.project.map((t) => t.id));
-  if (arg.project.some((t) => wanted.has(t.id))) return 2;
-  const inherited = new Set(typeAndAncestors(arg.project, context));
-  return param.project.some((t) => inherited.has(typePathOf(t, context))) ? 1 : -1;
+  const parameters = parametersOf(node, context);
+  if (!parameters) return { node, parameters: null, typeParameters: 0, overrides: false, implementsInterface: false };
+  const facts = factsOf(node.filePath, context);
+  const scope = scopeAtNode(node, context);
+  // A variable of a generic type's member can be the type's: only one of a type without any is surely the method's.
+  const holder = holdingType(node, context);
+  const chosen = holder !== null && typeParameterCountOf(holder, context) === 0;
+  return {
+    node,
+    parameters: parameters.map((p) => {
+      const passing = p.type?.kind === 'name' ? REFERENCE_TYPES.get(withoutTypeArguments(p.type.name)) : undefined;
+      const type = passing ? UNKNOWN : writtenTypeAt(p.type, scope, chosen, context);
+      return {
+        ...(p.name !== undefined ? { name: p.name } : {}),
+        type,
+        written: p.type?.kind === 'name' ? p.type.name : '',
+        passing: passing === undefined ? 'value' : p.out ? 'out' : passing,
+        optional: p.optional,
+        ...(p.paramArray ? { elementType: UNKNOWN } : {}),
+      };
+    }),
+    typeParameters: chosen && parameters.some((p) => p.type?.kind === 'variable') ? 1 : 0,
+    overrides: node.decorators?.some((d) => d === 'override' || d === 'default') === true,
+    implementsInterface: facts.interfaceMembers.has(node.id),
+  };
+}
+
+/** Whether two methods take the same: true and false where the declarations show it, null where they do not. */
+function sameSignature(a: DeclaredMethod, b: DeclaredMethod, context: ResolutionContext): boolean | null {
+  if (a.parameters === null || b.parameters === null) return null;
+  if (a.parameters.length !== b.parameters.length) return false;
+  const sameFile = a.node.filePath === b.node.filePath;
+  let same: boolean | null = true;
+  for (let i = 0; i < a.parameters.length; i++) {
+    const [p, q] = [a.parameters[i]!, b.parameters[i]!];
+    if ((p.passing === 'value') !== (q.passing === 'value')) return false;
+    if (sameFile && p.written !== '' && p.written === q.written) continue;
+    const compared = typeRulesOf(context).compare(p.type, q.type);
+    if (compared === 'unknown') same = null;
+    else if (compared !== 'same') return false;
+  }
+  return same;
+}
+
+/** The methods of one name a call can mean, and whether there may be more, of a type the project does not declare. */
+interface MethodGroup {
+  /** Each with the declarations of it: the branches of an `#if`. */
+  methods: DeclaredMethod[][];
+  open: boolean;
 }
 
 /**
- * Of a type's overloads of one method, the ones the call's arguments fit, as
- * F# picks between them: by how many arguments the call passes, by the names
- * it passes some by, then by the arguments' types. All of them when the call
- * says too little.
+ * The methods among `members` that are there to be called on a type: those no
+ * nearer type hides or overrides, and none that is an interface's alone.
+ * `owners` are the types looked through, nearest first.
  */
-function overloadsFitting(overloads: Node[], ref: UnresolvedRef, context: ResolutionContext): Node[] {
-  const args = writtenOf(ref, context)?.args;
-  if (!args) return overloads;
+function methodGroup(members: readonly Node[], owners: readonly string[], open: boolean, context: ResolutionContext): MethodGroup {
+  const depth = (n: Node): number => owners.indexOf(ownerPathOf(n, context));
+  const all = members.map((n) => declaredMethod(n, context)).sort((a, b) => depth(a.node) - depth(b.node));
+  // What a class implements is called through the interface: the class itself has the members it declares and inherits.
+  const isInterfaces = (m: DeclaredMethod): boolean => holdingType(m.node, context)?.kind === 'interface';
+  const ofClass = all.filter((m) => !m.implementsInterface && !(isInterfaces(m) && !isInterfaces(all[0]!)));
+  const declared = ofClass.length > 0 ? ofClass : all;
+
+  const methods: DeclaredMethod[][] = [];
+  for (const method of declared) {
+    const owner = ownerPathOf(method.node, context);
+    const twin = methods.find((m) => ownerPathOf(m[0]!.node, context) === owner && m[0]!.typeParameters === method.typeParameters && sameSignature(m[0]!, method, context) === true);
+    if (twin) twin.push(method);
+    else methods.push([method]);
+  }
+
+  const hidden = new Set<DeclaredMethod[]>();
+  for (const [nearer] of methods) {
+    const holder = holdingType(nearer!.node, context);
+    if (!holder || isTypeExtension(holder)) continue;
+    const inherited = ancestorsOf([holder], context).identities;
+    const below = methods.filter((m) => {
+      const owner = ownerPathOf(m[0]!.node, context);
+      return owner !== typePathOf(holder, context) && inherited.has(owner);
+    });
+    const same = below.filter((m) => sameSignature(nearer!, m[0]!, context) === true);
+    const possible = below.filter((m) => sameSignature(nearer!, m[0]!, context) !== false);
+    for (const m of same) hidden.add(m);
+    // An override takes the place of one method: the only one it can be.
+    if (nearer!.overrides && same.length === 0 && possible.length === 1) hidden.add(possible[0]!);
+  }
+  return { methods: methods.filter((m) => !hidden.has(m)), open };
+}
+
+/** Whether what `method` returns may have a property `name`, which `M(name = value)` then sets. */
+function mayReturnSettable(method: DeclaredMethod, name: string, context: ResolutionContext): boolean {
+  const returned = typeOfValue(method.node, context);
+  if (returned.is !== 'declared') return returned.is === 'unknown' || returned.is === 'chosen';
+  const { identities, whole } = ancestorsOf(returned.declarations, context);
+  return !whole || context.getNodesByName(name).some((n) => MEMBER_KINDS.has(n.kind) && identities.has(ownerPathOf(n, context)));
+}
+
+/** Which methods of `group` the call `ref` means, each by its declarations; none where it means one the project does not declare. */
+function methodsMeant(group: MethodGroup, ref: UnresolvedRef, context: ResolutionContext): Node[][] {
   const scope = scopeOfRef(ref, context);
-  const argShapes = args.map((a) => shapeOfArgument(a.type, scope, context));
-  const scored = overloads.map((n) => {
-    const params = parametersOf(n, context);
-    if (!params) return { n, score: 0 };
-    const variadic = params.length > 0 && params[params.length - 1]!.paramArray === true;
-    const required = params.filter((p, i) => !p.optional && !(variadic && i === params.length - 1)).length;
-    if (args.length < required || (!variadic && args.length > params.length)) return { n, score: -1 };
-    let score = 1;
-    for (let i = 0; i < args.length; i++) {
-      const named = args[i]!.named;
-      // A named argument fills the parameter of its name, wherever it stands.
-      const param = named !== undefined ? params.find((p) => p.name === named) : variadic && i >= params.length - 1 ? undefined : params[i];
-      if (named !== undefined && param === undefined) return { n, score: -1 };
-      if (!param) continue;
-      const fit = argumentFits(argShapes[i]!, param.type ? shapeOfWritten(param.type, scope, context) : null, context);
-      if (fit < 0) return { n, score: -1 };
-      score += fit;
-    }
-    // Of overloads the call fits equally, F# prefers the one it fills without optional arguments left out.
-    if (args.length < params.length) score -= 0.5;
-    return { n, score };
+  const written = writtenOf(ref, context)?.args;
+  let args = written?.map((a) => ({ ...(a.named !== undefined ? { name: a.named } : {}), byAddress: a.byAddress === true, type: typeOfArgument(a.type, scope, context) })) ?? null;
+  const methods = group.methods.map((declarations): Method<Node, DotnetType> => {
+    const [method] = declarations;
+    const holder = holdingType(method!.node, context);
+    return {
+      declarations: declarations.map((d) => d.node),
+      parameters: method!.parameters,
+      typeParameters: method!.typeParameters,
+      extension: holder && isTypeExtension(holder) ? { openedAt: openedLineOf(scopeOfCandidate(holder, context).container, scope) } : null,
+      mayReturnSettable: (name) => mayReturnSettable(method!, name, context),
+    };
   });
-  const best = Math.max(...scored.map((s) => s.score));
-  if (best < 0) return overloads;
-  return scored.filter((s) => s.score === best).map((s) => s.n);
+  // The one method there is takes what is passed as one value where it has one parameter: `M(a, b)` a tuple, `M()` a unit.
+  const only = methods.length === 1 ? methods[0]!.parameters : null;
+  if (args && only?.length === 1 && args.length !== 1 && args.every((a) => a.name === undefined)) args = [{ byAddress: false, type: UNKNOWN }];
+  const choice = chooseMethod(methods, args, typeRulesOf(context));
+  switch (choice.is) {
+    case 'one': return [[...choice.declarations]];
+    case 'undecided': return choice.methods.map((m) => [...m]);
+    // Code that compiles calls one of a type's methods: where every one is ruled out, what ruled it out was misread.
+    case 'none': return group.open ? [] : methods.map((m) => [...m.declarations]);
+  }
 }
 
 const FACTS = new WeakMap<ResolutionContext, Map<string, ReturnType<typeof readFileFacts>>>();
@@ -1315,11 +1626,13 @@ export function isFsharpSymbolReference(ref: UnresolvedRef): boolean {
 /**
  * The declaration an F# name means, by F#'s lookup: the declarations of its
  * name that its scope can reach (`isFsharpCandidateInScope`), the one that
- * became visible last (`latestFsharpBindings`), and of a member written on a
+ * became visible last (`latestVisible`), and of a member written on a
  * value, the one of the value's own type before those of the types it
  * inherits. What it can be at all is where the tree places it: a type where a
  * type is written; a case or a literal in a pattern; elsewhere a value, which
- * no module or union type is. Null unless one declaration is meant: silent beats wrong.
+ * no module or union type is. Null unless one declaration is meant — but for a
+ * method, where the call's arguments do not settle which of its overloads it
+ * reaches, every one left is linked and marked (`resolvedToMethods`).
  */
 export function matchFsharpReference(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null {
   const written = writtenOf(ref, context);
@@ -1338,20 +1651,54 @@ export function matchFsharpReference(ref: UnresolvedRef, context: ResolutionCont
       case 'value': return n.kind !== 'union';
     }
   };
-  const reached = context.getNodesByName(written.path[written.path.length - 1]!).filter((n) => meant(n) && isFsharpCandidateInScope(n, ref, context));
-  const receivers = scopeOfRef(ref, context).receivers;
+  const { qualifiers, receivers } = scopeOfRef(ref, context);
+  const name = written.path[written.path.length - 1]!;
+  const named = qualifiers.length === 0 ? declarationsNamed(name, context).bare : declarationsThrough(name, qualifiers, receivers ?? [], context);
+  const reached = named.filter((n) => meant(n) && isFsharpCandidateInScope(n, ref, context));
   // `Log<int>(1)` and `Log()` name two types; in `Log.Make 1` the type is written with no arguments.
   const types = ofTypeArguments(reached.filter((n) => TYPE_KINDS.has(n.kind)), written.typeArguments ?? 0, (n) => n, context);
   const others = reached.filter((n) => !TYPE_KINDS.has(n.kind));
-  let ranked = latestFsharpBindings([...types, ...(receivers ? others : ofTypeArguments(others, 0, (n) => holdingType(n, context), context))], ref, context);
+  const reachable = [...types, ...(receivers ? others : ofTypeArguments(others, 0, (n) => holdingType(n, context), context))];
   // A member on a value is looked up in the value's type, then in what that type inherits.
-  if (receivers && ranked.length > 1) {
-    const depth = (n: Node): number => (MEMBER_KINDS.has(n.kind) ? receivers.indexOf(ownerPathOf(n, context)) : -1);
-    const nearest = Math.min(...ranked.map(depth).filter((d) => d >= 0));
-    if (Number.isFinite(nearest)) ranked = ranked.filter((n) => depth(n) === nearest);
+  const depth = (n: Node): number => (receivers && MEMBER_KINDS.has(n.kind) ? receivers.indexOf(ownerPathOf(n, context)) : -1);
+  const members = reachable.filter((n) => depth(n) >= 0).sort((a, b) => depth(a) - depth(b));
+  const nearest = members.length > 0 ? members.filter((n) => depth(n) === depth(members[0]!)) : latestVisible(reachable, scopeOfRef(ref, context), context);
+  const [first] = nearest;
+  if (!first) return null;
+  const isMethod = (n: Node): boolean => n.kind === 'method' && isTypeMember(n);
+  const owner = ownerPathOf(first, context);
+  if (nearest.every((n) => isMethod(n) && ownerPathOf(n, context) === owner)) {
+    const methods = members.length > 0 ? members.filter(isMethod) : nearest;
+    const group = methodGroup(methods, members.length > 0 ? receivers! : [owner], mayHaveOthers(methods, context), context);
+    return resolvedToMethods(methodsMeant(group, ref, context), ref);
   }
-  if (ranked.length === 0 || ranked.some((n) => n.qualifiedName !== ranked[0]!.qualifiedName)) return null;
-  return { original: ref, targetNodeId: ranked[0]!.id, confidence: 0.9, resolvedBy: 'exact-match' };
+  if (nearest.some((n) => n.qualifiedName !== first.qualifiedName)) return null;
+  return { original: ref, targetNodeId: first.id, confidence: 0.9, resolvedBy: 'exact-match' };
+}
+
+/** A link to each declaration of the methods a call can mean; where they are several, each says it is one of so many. */
+function resolvedToMethods(methods: ReadonlyArray<readonly Node[]>, ref: UnresolvedRef): ResolvedRef | null {
+  const [first, ...rest] = methods.flat();
+  if (!first) return null;
+  const metadata = methods.length > 1 ? { metadata: { oneOf: methods.length } } : {};
+  return {
+    original: ref,
+    targetNodeId: first.id,
+    confidence: 0.9,
+    resolvedBy: 'exact-match',
+    ...metadata,
+    ...(rest.length > 0 ? { alsoTargets: rest.map((n) => ({ targetNodeId: n.id, ...metadata })) } : {}),
+  };
+}
+
+/** Whether the type `methods` are of may have others the project does not declare: a type it only extends, or one with such a base. */
+function mayHaveOthers(methods: readonly Node[], context: ResolutionContext): boolean {
+  const types = methods.flatMap((n) => {
+    const holder = holdingType(n, context);
+    if (!holder) return [];
+    return isTypeExtension(holder) ? reachableTypes(holder.name, scopeAtNode(holder, context), context) : [holder];
+  });
+  return types.length === 0 || ancestorsOf(types, context).outside;
 }
 
 /**
@@ -1366,8 +1713,12 @@ function labelsParameter(name: string, call: { line: number; column: number; nam
   if (!writtenOf(callRef, context)) return true;
   const resolved = matchFsharpReference(callRef, context);
   const target = resolved ? (context.getNodeById?.(resolved.targetNodeId) ?? null) : null;
-  if (!target) return true;
+  if (!resolved || !target) return true;
   if (target.kind === 'function') return false;
+  if (target.kind === 'method') {
+    const targets = [target, ...(resolved.alsoTargets ?? []).flatMap((t) => context.getNodeById?.(t.targetNodeId) ?? [])];
+    return targets.some((n) => declaredMethod(n, context).parameters?.some((p) => p.name === name) === true);
+  }
   if (parametersOf(target, context)?.some((p) => p.name === name)) return true;
   if (!TYPE_KINDS.has(target.kind)) return false;
   const built = typePathOf(target, context);
@@ -1407,7 +1758,7 @@ export function matchFsharpRecordConstruction(ref: UnresolvedRef, context: Resol
   }
   const hasField = (type: Node, label: string): boolean =>
     context.getNodesByName(label).some((f) => f.kind === 'field' && holdingType(f, context)?.id === type.id);
-  const built = latestFsharpBindings(types.filter((t) => labels.every((label) => hasField(t, label))), ref, context);
+  const built = latestVisible(types.filter((t) => labels.every((label) => hasField(t, label))), scope, context);
   if (built.length === 0 || built.some((t) => t.qualifiedName !== built[0]!.qualifiedName)) return null;
   return { original: ref, targetNodeId: built[0]!.id, confidence: 0.9, resolvedBy: 'exact-match' };
 }
@@ -1556,7 +1907,7 @@ export function signatureNames(text: string): string[] {
 
 /**
  * The files outside the index that decide what F# names see, project-relative:
- * the `.fsproj` files in the folders around each F# file (the compile order),
+ * the `.fsproj` files (the compile order, and which projects see which),
  * and each `.fs` file's `.fsi` signature where there is one. A signature that
  * appears is listed from then on and one that goes stays in the snapshot it
  * was in, so both read as a change. A sync re-resolves F# — and the C# that
@@ -1565,22 +1916,10 @@ export function signatureNames(text: string): string[] {
 export function fsharpConfigFiles(context: ResolutionContext): string[] {
   const root = context.getProjectRoot();
   const out = new Set<string>();
-  const seenDirs = new Set<string>();
   // Listed afresh, not from the memo: a sync asks after files came or went.
-  for (const file of indexedFsharpFiles(context)) {
-    if (/\.fs$/i.test(file) && fs.existsSync(path.join(root, `${file}i`))) out.add(`${file}i`);
-    for (let dir = path.posix.dirname(file); !seenDirs.has(dir); dir = path.posix.dirname(dir)) {
-      seenDirs.add(dir);
-      let entries: string[] = [];
-      try {
-        entries = fs.readdirSync(path.join(root, dir === '.' ? '' : dir));
-      } catch {
-        entries = [];
-      }
-      for (const e of entries) if (/\.fsproj$/i.test(e)) out.add(dir === '.' ? e : `${dir}/${e}`);
-      if (dir === '.' || dir === '/' || dir === '') break;
-    }
-  }
+  const files = indexedFsharpFiles(context);
+  for (const file of files) if (/\.fs$/i.test(file) && fs.existsSync(path.join(root, `${file}i`))) out.add(`${file}i`);
+  if (files.length > 0) for (const project of fsharpProjectFiles(root)) out.add(project);
   return [...out];
 }
 
@@ -1630,7 +1969,7 @@ function isSeenFrom(candidate: Node, scope: FsharpRefScope, context: ResolutionC
   const at = { filePath: scope.filePath, line: scope.line ?? 0, column: scope.column ?? 0 };
   return (candidate.filePath === at.filePath
     ? !isNotYetInScope(candidate, at, context)
-    : !isCompiledLater(candidate, at.filePath, context) && !isHiddenBySignature(candidate, context)) &&
+    : isFsharpFileSeenByFsharp(candidate.filePath, at.filePath, context) && !isCompiledLater(candidate, at.filePath, context) && !isHiddenBySignature(candidate, context)) &&
     isPrivateAccessible(candidate, at.filePath, scope.container, context);
 }
 

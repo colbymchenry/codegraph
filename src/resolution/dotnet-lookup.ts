@@ -43,6 +43,8 @@ import {
   type CsharpUnit,
   type SyntaxNode,
 } from './csharp-syntax';
+import { CSHARP_BASIC_TYPES, UNKNOWN, type DotnetType } from './dotnet-type';
+import type { Parameter, Passing } from './overload-choice';
 import { clearDotnetProjects, dotnetProjectOf, isFsharpFileVisibleFrom } from './dotnet-projects';
 import {
   fsharpDeclarationsNamed,
@@ -295,6 +297,53 @@ function treeMemoOf(node: SyntaxNode): TreeMemo {
 }
 const NO_ALIASES: ReadonlySet<string> = new Set();
 
+/** A method as its C# declaration states it. */
+export interface CsharpMethod {
+  /** Each with its type as written, which tells two declarations of one method in one file alike whatever the type is. */
+  parameters: Array<Parameter<DotnetType> & { written: string }>;
+  typeParameters: number;
+  overrides: boolean;
+  /** Written `void IQueue.Push(int x)`: reached through the interface alone. */
+  implementsInterface: boolean;
+}
+
+/** What a type's declarations name as its bases. */
+export interface DeclaredBases {
+  /** Those the project declares. */
+  types: Node[];
+  /** False where one it does not find may still be the project's. */
+  whole: boolean;
+  /** Whether one of them is another assembly's, whose members the type then has too. */
+  outside: boolean;
+}
+
+/** What was read of C# declarations, by node id: it holds no syntax, so it outlives the trees. */
+interface CsharpFacts {
+  methods: Map<string, CsharpMethod | null>;
+  values: Map<string, DotnetType>;
+  bases: Map<string, DeclaredBases>;
+  converts: Map<string, boolean>;
+}
+
+const CSHARP_FACTS = new WeakMap<ResolutionContext, CsharpFacts>();
+
+function csharpFactsOf(context: ResolutionContext): CsharpFacts {
+  let facts = CSHARP_FACTS.get(context);
+  if (!facts) CSHARP_FACTS.set(context, (facts = { methods: new Map(), values: new Map(), bases: new Map(), converts: new Map() }));
+  return facts;
+}
+
+/** `read`'s answer for `id`, kept in `memo`. */
+function once<T>(memo: Map<string, T>, id: string, read: () => T): T {
+  if (!memo.has(id)) memo.set(id, read());
+  return memo.get(id)!;
+}
+
+/** Whether a declaration is written with modifier `word`. */
+function hasModifier(declaration: SyntaxNode, word: string): boolean {
+  return namedChildrenOf(declaration).some((c) => c.type === 'modifier' && c.text === word);
+}
+
 /** The namespaces C# code declares, and those around them, by dotted path. */
 function csharpNamespaces(context: ResolutionContext): Set<string> {
   let paths = CSHARP_NAMESPACES.get(context);
@@ -327,6 +376,7 @@ export function clearDotnetLookupCaches(context: ResolutionContext): void {
   PROJECT_USINGS.delete(context);
   FILE_ALIASES.delete(context);
   TYPES_IN.delete(context);
+  CSHARP_FACTS.delete(context);
   clearCsharpUnits(context);
   clearDotnetProjects(context);
 }
@@ -505,6 +555,128 @@ class Lookup {
     const found = this.csharpDeclarationOf(member);
     const meaning = found ? this.csharpMemberSyntax(found.declaration, found.unit, true, 0) : null;
     return meaning?.is === 'member' ? meaning.yields : null;
+  }
+
+  /** The type C# type syntax `type` states; `chosen` are the type parameters of the method it is written in. */
+  private statedType(type: SyntaxNode | null, unit: CsharpUnit, chosen: ReadonlySet<string>): DotnetType {
+    if (!type) return UNKNOWN;
+    switch (type.type) {
+      case 'predefined_type': {
+        const name = CSHARP_BASIC_TYPES[type.text];
+        return name ? { is: 'basic', name } : UNKNOWN;
+      }
+      case 'array_type': {
+        const rank = fieldOf(type, 'rank');
+        return rank && !hasToken(rank, ',') ? { is: 'array', of: this.statedType(fieldOf(type, 'type'), unit, chosen) } : UNKNOWN;
+      }
+      case 'pointer_type':
+        return { is: 'pointer', of: this.statedType(fieldOf(type, 'type'), unit, chosen) };
+      case 'nullable_type': {
+        // `Repo?` is a `Repo`; `int?` is a type of its own.
+        const inner = this.statedType(fieldOf(type, 'type'), unit, chosen);
+        const isReference = inner.is === 'array' || (inner.is === 'basic' && (inner.name === 'System.String' || inner.name === 'System.Object')) ||
+          (inner.is === 'declared' && (inner.declarations[0].kind === 'class' || inner.declarations[0].kind === 'interface'));
+        return isReference ? inner : UNKNOWN;
+      }
+      case 'identifier':
+        if (chosen.has(type.text)) return { is: 'chosen' };
+    }
+    const named = this.typeOf(this.meaningOf(type, unit, 0));
+    return named ? { is: 'declared', declarations: [named, ...this.partsOf(named).filter((p) => p.id !== named.id)] } : UNKNOWN;
+  }
+
+  /** What the C# method `member` takes; null where its declaration cannot be read. */
+  csharpMethod(member: Node): CsharpMethod | null {
+    const found = this.csharpDeclarationOf(member);
+    const list = found ? fieldOf(found.declaration, 'parameters') : null;
+    if (!found || !list || list.hasError) return null;
+    const { declaration, unit } = found;
+    const own = this.typeParameterNames(declaration);
+    // What a constrained type parameter takes is not read: it is no type to conclude from.
+    const constrained = new Set(namedChildrenOf(declaration).filter((c) => c.type === 'type_parameter_constraints_clause')
+      .map((c) => namedChildrenOf(c)[0]?.text));
+    const chosen = new Set(own.filter((name) => !constrained.has(name)));
+    const parameters = namedChildrenOf(list).filter((c) => c.type === 'parameter').map((p): CsharpMethod['parameters'][number] => {
+      const type = fieldOf(p, 'type');
+      const passing = (['ref', 'out', 'in'] as const).find((word) => hasModifier(p, word));
+      return {
+        name: fieldOf(p, 'name')?.text ?? '',
+        type: this.statedType(type, unit, chosen),
+        written: type?.text ?? '',
+        passing: passing ?? (hasModifier(p, 'readonly') ? 'in' : 'value') satisfies Passing,
+        optional: hasToken(p, '='),
+      };
+    });
+    // The grammar writes `params T[] rest` straight into the list, without a node of its own.
+    if (hasToken(list, 'params')) {
+      const type = this.statedType(fieldOf(list, 'type'), unit, chosen);
+      parameters.push({
+        name: fieldOf(list, 'name')?.text ?? '',
+        type,
+        written: fieldOf(list, 'type')?.text ?? '',
+        passing: 'value',
+        optional: false,
+        elementType: type.is === 'array' ? type.of : UNKNOWN,
+      });
+    }
+    return { parameters, typeParameters: own.length, overrides: hasModifier(declaration, 'override'),
+      implementsInterface: namedChildrenOf(declaration).some((c) => c.type === 'explicit_interface_specifier') };
+  }
+
+  /** The type of what a read or a call of C# declaration `member` gives. */
+  csharpValueType(member: Node): DotnetType {
+    const found = this.csharpDeclarationOf(member);
+    if (!found) return UNKNOWN;
+    const { declaration, unit } = found;
+    const type = declaration.type === 'method_declaration' ? fieldOf(declaration, 'returns')
+      : declaration.type === 'variable_declarator' ? (declaration.parent ? fieldOf(declaration.parent, 'type') : null)
+        : fieldOf(declaration, 'type');
+    const stated = this.statedType(type, unit, new Set(this.typeParameterNames(declaration)));
+    return stated.is === 'chosen' ? UNKNOWN : stated;
+  }
+
+  /** What the declarations of C# type `type` name as its bases. */
+  csharpBases(type: Node): DeclaredBases {
+    const types: Node[] = [];
+    let whole = true;
+    let outside = false;
+    for (const part of this.partsOf(type)) {
+      const found = this.csharpDeclarationOf(part);
+      if (!found) {
+        whole = false;
+        continue;
+      }
+      const list = namedChildrenOf(found.declaration).find((c) => c.type === 'base_list');
+      for (const entry of list ? namedChildrenOf(list) : []) {
+        if (entry.type === 'argument_list') continue;
+        const written = entry.type === 'primary_constructor_base_type' ? fieldOf(entry, 'type') : entry;
+        const base = written ? this.typeOf(this.meaningOf(written, found.unit, 0)) : null;
+        if (base) {
+          types.push(base);
+          continue;
+        }
+        outside = true;
+        if (!written || this.mayBeDeclared(written, part.filePath)) whole = false;
+      }
+    }
+    return { types, whole, outside };
+  }
+
+  /** Whether the project may declare the type `written` names, which its lookup did not find: it has a type of that name, or the file an alias. */
+  private mayBeDeclared(written: SyntaxNode, file: string): boolean {
+    const name = finalNameOf(written);
+    if (name === null || this.aliasesIn(file).has(name)) return true;
+    return this.context.getNodesByName(name).some((n) => CSHARP_TYPE_KINDS.has(n.kind) || n.kind === 'type_alias') || isFsharpDotnetName(name, this.context);
+  }
+
+  /** Whether C# type `type` declares an implicit conversion, or cannot be read. */
+  csharpConverts(type: Node): boolean {
+    return this.partsOf(type).some((part) => {
+      const found = this.csharpDeclarationOf(part);
+      const body = found ? fieldOf(found.declaration, 'body') : null;
+      if (!found) return true;
+      return body !== null && namedChildrenOf(body).some((c) => c.type === 'conversion_operator_declaration' && hasToken(c, 'implicit'));
+    });
   }
 
   private fsharpMember(member: Node, onValue: boolean): Meaning {
@@ -1229,6 +1401,26 @@ class Lookup {
 /** How many type parameters C# type `type` declares; null where its declaration cannot be read. */
 export function csharpTypeParameterCount(type: Node, context: ResolutionContext): number | null {
   return new Lookup(context).csharpTypeParameters(type);
+}
+
+/** What the C# method `member` takes, by C#'s lookup where it is declared; null where its declaration cannot be read. */
+export function csharpMethodOf(member: Node, context: ResolutionContext): CsharpMethod | null {
+  return once(csharpFactsOf(context).methods, member.id, () => new Lookup(context).csharpMethod(member));
+}
+
+/** The type of what a read or a call of C# declaration `member` gives. */
+export function csharpValueTypeOf(member: Node, context: ResolutionContext): DotnetType {
+  return once(csharpFactsOf(context).values, member.id, () => new Lookup(context).csharpValueType(member));
+}
+
+/** What the declarations of C# type `type` name as its bases. */
+export function csharpBasesOf(type: Node, context: ResolutionContext): DeclaredBases {
+  return once(csharpFactsOf(context).bases, type.id, () => new Lookup(context).csharpBases(type));
+}
+
+/** Whether C# type `type` declares an implicit conversion, or cannot be read. */
+export function csharpTypeConverts(type: Node, context: ResolutionContext): boolean {
+  return once(csharpFactsOf(context).converts, type.id, () => new Lookup(context).csharpConverts(type));
 }
 
 /** The project type a read or a call of C# declaration `member` gives, by C#'s lookup where it is declared; null when it gives none. */

@@ -5,6 +5,9 @@
  * name, wherever they stand, as MSBuild evaluates a project without conditions.
  */
 
+import * as path from 'path';
+import picomatch from 'picomatch';
+
 /** An element of an MSBuild file: its attributes by lower-cased name, and the text between its tags. */
 export interface MsbuildElement {
   name: string;
@@ -35,13 +38,19 @@ export function msbuildElements(xml: string, names: ReadonlySet<string>): Msbuil
   return found;
 }
 
-/** The paths an item's `Include` names, with `/` separators: `A.fs;B.fs` names two; a wildcard or a property names no one file. */
+/** What an item's `Include` lists, with `/` separators: `A.fs;B.fs` lists two. */
+function included(element: MsbuildElement): string[] {
+  return (element.attributes.get('include') ?? '').split(';').map((i) => i.trim().replace(/\\/g, '/')).filter((i) => i !== '');
+}
+
+/** Whether an included path names no one file as written: a wildcard, a property, a list of items. */
+function isPattern(included: string): boolean {
+  return ['*', '?', '$(', '@(', '%('].some((mark) => included.includes(mark));
+}
+
+/** The files an item's `Include` names by their paths. */
 function includedPaths(element: MsbuildElement): string[] {
-  const include = element.attributes.get('include');
-  if (include === undefined) return [];
-  return include.split(';').map((i) => i.trim())
-    .filter((i) => i !== '' && !/[*?]|\$\(/.test(i))
-    .map((i) => i.replace(/\\/g, '/'));
+  return included(element).filter((i) => !isPattern(i));
 }
 
 const COMPILE_ITEMS: ReadonlySet<string> = new Set(['compilebefore', 'compile', 'compileafter']);
@@ -55,6 +64,33 @@ export function fsprojCompileItems(xml: string): string[] {
   const groups = new Map<string, string[]>([...COMPILE_ITEMS].map((name) => [name, []]));
   for (const element of msbuildElements(xml, COMPILE_ITEMS)) groups.get(element.name.toLowerCase())!.push(...includedPaths(element));
   return [...groups.get('compilebefore')!, ...groups.get('compile')!, ...groups.get('compileafter')!];
+}
+
+/** The compile items that name no one file as written: `Samples/*.fs`, `$(Shared)/Log.fs`, `@(Linked)`. */
+export function fsprojCompilePatterns(xml: string): string[] {
+  return msbuildElements(xml, COMPILE_ITEMS).flatMap(included).filter(isPattern);
+}
+
+/** Whether what a build evaluates (`$(Root)`, `@(Files)`) stands in `text`. */
+function isEvaluated(text: string): boolean {
+  return ['$(', '@(', '%('].some((mark) => text.includes(mark));
+}
+
+/** MSBuild's wildcards are `*`, `?` and `**`; a bracket is a bracket. */
+const WILDCARDS = { nocase: true, nobrace: true, nobracket: true, noextglob: true, dot: true } as const;
+
+/**
+ * Whether `pattern`, relative to folder `dir`, may name `file`: as MSBuild
+ * matches its wildcards, and of a path with a part only the build knows, by
+ * what is written after that part.
+ */
+export function mayInclude(pattern: string, dir: string, file: string): boolean {
+  const parts = pattern.split('/');
+  const evaluated = parts.reduce((last, part, i) => (isEvaluated(part) ? i : last), -1);
+  if (evaluated === parts.length - 1) return true;
+  const whole = evaluated < 0 ? path.posix.join(dir, pattern)
+    : ['**', ...parts.slice(evaluated + 1).filter((p) => p !== '..' && p !== '.')].join('/');
+  return picomatch.isMatch(file, whole, WILDCARDS);
 }
 
 /** A `<Using Include="X" [Static="true"] [Alias="A"] />` item: the `global using` directive it stands for. */
@@ -91,6 +127,21 @@ export function msbuildProjectReferences(xml: string): string[] {
   return msbuildElements(xml, new Set(['projectreference'])).flatMap(includedPaths);
 }
 
+/** The `<ProjectReference>` items with a part only the build knows: `$(Root)/Shop/Shop.fsproj`. */
+export function msbuildProjectReferencePatterns(xml: string): string[] {
+  return msbuildElements(xml, new Set(['projectreference'])).flatMap(included).filter(isPattern);
+}
+
+/** The assemblies and packages a project references by name: `<PackageReference Include="Expecto" />`, `<Reference Include="Shop, Version=1.0" />`. */
+export function msbuildNamedReferences(xml: string): string[] {
+  return msbuildElements(xml, new Set(['packagereference', 'reference'])).flatMap(included).map((name) => name.split(',')[0]!.trim());
+}
+
+/** The names a project gives what it builds: its `<AssemblyName>` and `<PackageId>`. */
+export function msbuildOutputNames(xml: string): string[] {
+  return msbuildElements(xml, new Set(['assemblyname', 'packageid'])).map((e) => e.text.trim()).filter((name) => name !== '' && !isEvaluated(name));
+}
+
 /** What resolution reads from a project file, as text: what a sync compares to tell whether it changed. */
 export function msbuildDigestText(xml: string): string {
   return [
@@ -101,5 +152,10 @@ export function msbuildDigestText(xml: string): string {
     JSON.stringify(msbuildRootNamespace(xml)),
     '',
     ...msbuildProjectReferences(xml),
+    '',
+    ...fsprojCompilePatterns(xml),
+    ...msbuildProjectReferencePatterns(xml),
+    ...msbuildNamedReferences(xml),
+    ...msbuildOutputNames(xml),
   ].join('\n');
 }
