@@ -600,7 +600,9 @@ export class MCPServer {
     const writerRoot = resolveDaemonRoot(this.projectPath);
     // While the project is being indexed the slot is the indexer's: start
     // without it, and the engine answers with that guidance until the index is
-    // done, then opens the project and takes the slot itself.
+    // done, then opens the project and takes the slot itself. A second server
+    // started meanwhile stays too, reading until the slot is free: leaving once
+    // the index is done would take its tools from a session under way.
     if (writerRoot && !isRebuildRunning(writerRoot)) {
       const writer = tryAcquireWriterLock(writerRoot, 'direct');
       if (writer.kind === 'taken' && !isRebuildRunning(writerRoot)) {

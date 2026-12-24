@@ -609,6 +609,45 @@ it('a launcher without a daemon that starts while `codegraph index` runs answers
     await expectBackByItself(session);
   } finally { await index.finish(); }
 }, 120000);
+it('of two direct-mode servers that start during one `codegraph index`, one writes and watches, both answer, and the other takes over', async () => {
+  fs.writeFileSync(path.join(root, 'app.ts'), 'export function originalSymbol() { return helperSymbol(); }\nexport function helperSymbol() {}\n');
+  const index = await indexHeld();
+  const sessions: Awaited<ReturnType<typeof startDuringIndex>>[] = [];
+  try {
+    for (let i = 0; i < 2; i++) sessions.push(await startDuringIndex({ CODEGRAPH_NO_DAEMON: '1' }));
+    for (const { ask } of sessions) expect(await ask('originalSymbol')).toContain('rebuild is in progress');
+  } finally { await index.finish(); }
+  expect(index.child.exitCode).toBe(0);
+  const count = (session: typeof sessions[number], line: string) => session.server.errors().split(line).length - 1;
+  const both = (line: string) => count(sessions[0]!, line) + count(sessions[1]!, line);
+
+  await until(() => readWriterLock(root)?.ready, 30000);
+  for (const { ask } of sessions) expect(await ask('originalSymbol')).toContain('function originalSymbol');
+  // Longer than the retry of the one that did not get the slot.
+  await new Promise(r => setTimeout(r, 2500));
+  const holder = sessions.find(s => s.server.child.pid === readWriterLock(root)?.pid)!;
+  const reader = sessions.find(s => s !== holder)!;
+  expect(holder).toBeDefined();
+  expect(readWriterLock(root)?.mode).toBe('fallback'); // taken on the way back, not at the start
+  expect([count(holder, 'File watcher active'), count(reader, 'File watcher active')]).toEqual([1, 0]);
+
+  fs.writeFileSync(path.join(root, 'later.ts'), 'export function addedAfterRebuild() {}\n');
+  await until(() => both('Auto-synced') > 0, 30000);
+  await new Promise(r => setTimeout(r, 3000));
+  expect([count(holder, 'Auto-synced'), count(reader, 'Auto-synced')]).toEqual([1, 0]);
+  for (const { ask } of sessions) expect(await ask('addedAfterRebuild')).toContain('later.ts');
+  expect(readWriterLock(root)?.pid).toBe(holder.server.child.pid);
+
+  holder.server.child.stdin.end();
+  await until(() => holder.server.child.exitCode !== null, 30000);
+  await until(() => readWriterLock(root)?.pid === reader.server.child.pid && readWriterLock(root)?.ready, 30000);
+  expect(readWriterLock(root)?.mode).toBe('fallback');
+  expect(count(reader, 'File watcher active')).toBe(1);
+  fs.writeFileSync(path.join(root, 'last.ts'), 'export function addedAfterTakeover() {}\n');
+  await until(() => count(reader, 'Auto-synced') > 0, 30000);
+  expect(await reader.ask('addedAfterTakeover')).toContain('last.ts');
+}, 150000);
+
 /** `root` as a git repository, with a linked worktree in it that borrows its index. */
 function linkedWorktree(): string {
   const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: root, stdio: 'ignore' });
