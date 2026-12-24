@@ -280,14 +280,15 @@ export function writerLockHeldMessage(
 /** Rebuild intent is separate from writer ownership: acquire BEFORE stopping
  * the daemon, so its disconnected proxies cannot reopen SQLite in the gap. */
 /**
- * An index rebuild (`codegraph index`) owns the database. Expected and brief,
+ * An index rebuild (`codegraph index`, or the first index of `codegraph init`)
+ * owns the database. Expected and brief,
  * so the MCP layer answers it as guidance, never as a tool error (#1325): an
  * agent that has just run the rebuild often calls a tool right away.
  */
 export class RebuildInProgressError extends Error {
   constructor() {
     super(
-      "This project's CodeGraph index is being rebuilt (`codegraph index`); the rebuild is in progress, " +
+      "This project's CodeGraph index is being built (`codegraph init` or `codegraph index`); the rebuild is in progress, " +
       'so this call was not answered. Ask again in a few seconds: once the rebuild finishes, answers come ' +
       'from the rebuilt index.'
     );
@@ -319,7 +320,7 @@ export function writerBlockingRebuild(root: string): WriterLockInfo | null {
   return lock.pid === process.pid || isProcessAlive(lock.pid) ? lock : null;
 }
 
-/** Whether another live process holds the project's rebuild lock (`codegraph index`). */
+/** Whether another live process holds the project's rebuild lock (`codegraph index`, or a first `codegraph init`). */
 export function isRebuildInProgress(root: string): boolean {
   const lock = readWriterLock(root, 'rebuild.pid');
   return !!lock && lock.pid !== process.pid && isProcessAlive(lock.pid);

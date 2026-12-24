@@ -307,6 +307,54 @@ describe('an engine that holds the project on its own', () => {
   });
 });
 
+describe('a first `codegraph init` under an engine that found no index', () => {
+  let engine: InstanceType<typeof MCPEngine> | null = null;
+  afterEach(async () => {
+    await engine?.stop();
+    engine = null;
+  });
+
+  it('is left alone while it indexes, answered for with the guidance, and opened once it is done', async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cg-handover-init-')));
+    roots.push(root);
+    fs.writeFileSync(path.join(root, 'app.ts'), 'export function firstSymbol() { return secondSymbol(); }\nexport function secondSymbol() { return 1; }\n');
+    // As a direct-mode server starts where there is no `.codegraph/` yet.
+    engine = new MCPEngine({ rebuildHandover: { root: null } });
+    await engine.ensureInitialized(root);
+    expect(engine.hasDefaultCodeGraph()).toBe(false);
+
+    const hold = path.join(root, 'hold');
+    const init = spawn(process.execPath, ['--liftoff-only', '--require', path.join(__dirname, 'fixtures', 'hold-index.cjs'),
+      path.join(DIST, 'bin', 'codegraph.js'), 'init', '--yes'], {
+      cwd: root, stdio: ['ignore', 'pipe', 'inherit'],
+      env: { ...process.env, CODEGRAPH_TELEMETRY: '0', DO_NOT_TRACK: '1', CODEGRAPH_PARALLEL_RESOLVE_MIN: '0', CG_TEST_HOLD: hold },
+    });
+    children.push(init);
+    let said = '';
+    init.stdout!.on('data', (b) => { said += b; });
+    const ask = async (): Promise<string> => {
+      // What a session does before each call that finds no project open.
+      engine!.retryInitializeSync(root);
+      const result = await engine!.getToolHandler().execute('codegraph_search', { query: 'firstSymbol' });
+      expect(result.isError).not.toBe(true);
+      return text(result);
+    };
+    await until(() => fs.existsSync(`${hold}.held`));
+    const during = await ask();
+    fs.writeFileSync(`${hold}.go`, '');
+    await until(() => init.exitCode !== null);
+
+    expect(said).not.toContain('database is locked');
+    expect(init.exitCode, said).toBe(0);
+    expect(during).toContain('rebuild is in progress');
+    expect(await ask()).toContain('app.ts');
+    expect(engine.hasDefaultCodeGraph()).toBe(true);
+    const cg = CodeGraph.openSync(root);
+    try { expect(cg.getIndexState()).toBe('complete'); } finally { cg.close(); }
+    await until(() => readWriterLock(root)?.pid === process.pid);
+  });
+});
+
 describe('a project held by projectPath', () => {
   let engine: InstanceType<typeof MCPEngine> | null = null;
   afterEach(async () => {

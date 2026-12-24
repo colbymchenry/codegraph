@@ -609,3 +609,147 @@ it('a launcher without a daemon that starts while `codegraph index` runs answers
     await expectBackByItself(session);
   } finally { await index.finish(); }
 }, 120000);
+function writeUnindexedProject(dir: string): void {
+  for (let i = 0; i < 12; i++) {
+    const next = (i + 1) % 12;
+    fs.writeFileSync(path.join(dir, `m${i}.ts`),
+      `import { step${next} } from './m${next}';\nexport function step${i}() { return step${next}(); }\n`);
+  }
+}
+
+/** What a finished index holds, to compare one that was disturbed with one that was not. */
+function indexOf(dir: string) {
+  const cg = CodeGraph.openSync(dir);
+  try {
+    const { fileCount, nodeCount, edgeCount } = cg.getStats();
+    return { state: cg.getIndexState(), pending: cg.getPendingReferenceCount(), fileCount, nodeCount, edgeCount };
+  } finally { cg.close(); }
+}
+
+/**
+ * The first index of a project, held halfway by the preload while `during`
+ * runs. It must end as if nobody had been there: exit 0, the graph of an
+ * undisturbed `init`, and no lock left behind.
+ */
+async function initHeldWhile(during: () => Promise<void>): Promise<void> {
+  const env = { CODEGRAPH_PARALLEL_RESOLVE_MIN: '0' };
+  const undisturbed = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cg-rebuild-init-')));
+  extraDirs.push(undisturbed);
+  writeUnindexedProject(undisturbed);
+  const alone = start(['init', '--yes'], env, [], undisturbed);
+  await until(() => alone.child.exitCode !== null, 60000);
+  expect(alone.child.exitCode, alone.output()).toBe(0);
+  const whole = indexOf(undisturbed);
+  expect(whole).toMatchObject({ state: 'complete', pending: 0, fileCount: 12 });
+
+  const hold = holdFile();
+  const init = start(['init', '--yes'], { ...env, CG_TEST_HOLD: hold }, [HOLD_INDEX]);
+  try {
+    await until(() => fs.existsSync(`${hold}.held`), 60000);
+    await during();
+    expect(init.child.exitCode).toBeNull();
+  } finally {
+    fs.writeFileSync(`${hold}.go`, '');
+  }
+  await until(() => init.child.exitCode !== null, 60000);
+  expect(init.output()).not.toContain('database is locked');
+  expect(init.child.exitCode, init.output()).toBe(0);
+  expect(indexOf(root)).toEqual(whole);
+  expect(readWriterLock(root, 'rebuild.pid')).toBeNull();
+}
+
+/** `root` with a dozen files that call each other, and no index. */
+function withoutIndex(): void {
+  fs.rmSync(path.join(root, '.codegraph'), { recursive: true, force: true });
+  fs.rmSync(path.join(root, 'app.ts'));
+  writeUnindexedProject(root);
+}
+
+it.each([
+  ['the shared daemon', {}],
+  ['a direct-mode server', { CODEGRAPH_NO_DAEMON: '1' }],
+])('a first `codegraph init` is not disturbed by %s that starts and is asked while it indexes', async (_name, serverEnv) => {
+  withoutIndex();
+  let session!: Awaited<ReturnType<typeof startDuringIndex>>;
+  let told = '';
+  await initHeldWhile(async () => {
+    session = await startDuringIndex(serverEnv);
+    told = await session.ask('step3');
+  });
+  expect(told).toContain('being built (`codegraph init` or `codegraph index`); the rebuild is in progress');
+  expect(told).not.toContain(INDEX_VERSION_WARNING_PREFIX);
+  // The same session answers from the finished index.
+  const end = Date.now() + 30000;
+  for (;;) {
+    const answer = await session.ask('step3');
+    if (answer.includes('function step3')) break;
+    if (Date.now() > end) throw new Error(`Never answered from the index: ${answer}`);
+    await new Promise(r => setTimeout(r, 200));
+  }
+}, 150000);
+
+it.each(['SIGINT', 'SIGKILL'] as const)('a first `codegraph init` ended by %s leaves no server waiting for it', async (signal) => {
+  withoutIndex();
+  const hold = holdFile();
+  const init = start(['init', '--yes'], { CODEGRAPH_PARALLEL_RESOLVE_MIN: '0', CG_TEST_HOLD: hold }, [HOLD_INDEX]);
+  try {
+    await until(() => fs.existsSync(`${hold}.held`), 60000);
+    const session = await startDuringIndex({ CODEGRAPH_NO_DAEMON: '1' });
+    expect(await session.ask('step3')).toContain('rebuild is in progress');
+    init.child.kill(signal);
+    fs.writeFileSync(`${hold}.go`, '');
+    await until(() => init.child.exitCode !== null || init.child.signalCode !== null, 60000);
+    expect(init.child.exitCode).not.toBe(0);
+    await expectBackByItself(session);
+    expect(await session.ask('step3')).toContain('function step3');
+  } finally { fs.writeFileSync(`${hold}.go`, ''); }
+  // The next full index clears what the dead one left.
+  await rebuild();
+  expect(indexOf(root)).toMatchObject({ state: 'complete', pending: 0, fileCount: 13 });
+}, 150000);
+
+it('a server already running in a folder with no index leaves its first `codegraph init` alone, and serves it afterward', async () => {
+  withoutIndex();
+  const server = start(['serve', '--mcp', '--path', root]);
+  let id = 1;
+  send(server, id, 'initialize', { protocolVersion: '2024-11-05', capabilities: {},
+    clientInfo: { name: 'rebuild-test', version: '1' } });
+  await response(server, id);
+  const ask = async (args: Record<string, unknown> = {}): Promise<string> => {
+    send(server, ++id, 'tools/call', { name: 'codegraph_explore', arguments: { query: 'step3', ...args } });
+    const reply = await response(server, id, 30000);
+    expectSuccessShaped(reply);
+    return reply.result.content[0].text;
+  };
+  expect(await ask()).toContain('No CodeGraph project is loaded');
+  const told: string[] = [];
+  await initHeldWhile(async () => {
+    told.push(await ask(), await ask({ projectPath: root }));
+  });
+  for (const answer of told) expect(answer).toContain('rebuild is in progress');
+  const end = Date.now() + 30000;
+  while (!(await ask()).includes('function step3')) {
+    if (Date.now() > end) throw new Error('Never answered from the index');
+    await new Promise(r => setTimeout(r, 200));
+  }
+}, 150000);
+
+it('a first `codegraph init` that cannot get the project leaves no lock, and the next one builds the index', async () => {
+  fs.rmSync(path.join(root, '.codegraph'), { recursive: true, force: true });
+  // This process stands in for a server that never steps aside.
+  expect(tryAcquireWriterLock(root, 'direct').kind).toBe('acquired');
+  try {
+    const refused = start(['init', '--yes'], { CODEGRAPH_REBUILD_WAIT_MS: '1000' });
+    await until(() => refused.child.exitCode !== null, 30000);
+    expect(refused.child.exitCode).toBe(1);
+    expect(refused.output()).toContain('did not step aside for the rebuild within 1s');
+    expect(readWriterLock(root, 'rebuild.pid')).toBeNull();
+    expect(readWriterLock(root)?.pid).toBe(process.pid);
+    expect(CodeGraph.isInitialized(root)).toBe(false);
+  } finally { releaseWriterLock(root); }
+  const next = start(['init', '--yes']);
+  await until(() => next.child.exitCode !== null, 60000);
+  expect(next.child.exitCode, next.output()).toBe(0);
+  expect(indexOf(root)).toMatchObject({ state: 'complete', fileCount: 1 });
+  expect(readWriterLock(root)).toBeNull();
+}, 90000);
