@@ -226,8 +226,8 @@ describe('calls while the server has stepped aside', () => {
     for (const args of [{ query: 'rebuiltOne' }, { query: 'rebuiltOne', projectPath: rebuilt }, { query: 'rebuiltOne', projectPath: path.join(rebuilt, 'app.ts') }]) {
       const result = await handler.execute('codegraph_search', args);
       expect(result.isError).not.toBe(true);
-      expect(text(result)).toContain('rebuild is in progress');
-      expect(text(result)).toContain('Ask again in a few seconds');
+      expect(text(result)).toContain('index is being built right now');
+      expect(text(result)).toContain('Ask again a little later');
     }
     const elsewhere = await handler.execute('codegraph_search', { query: 'otherOne', projectPath: other });
     expect(elsewhere.isError).not.toBe(true);
@@ -238,7 +238,7 @@ describe('calls while the server has stepped aside', () => {
     handler.setRebuildFence(null);
     const back = await handler.execute('codegraph_search', { query: 'rebuiltOne' });
     expect(text(back)).toContain('rebuiltOne');
-    expect(text(back)).not.toContain('rebuild is in progress');
+    expect(text(back)).not.toContain('index is being built right now');
   });
 });
 
@@ -261,7 +261,7 @@ describe('an engine that holds the project on its own', () => {
     // Noticed on the next call even before the monitor looks.
     const during = await engine.getToolHandler().execute('codegraph_search', { query: 'heldSymbol' });
     expect(during.isError).not.toBe(true);
-    expect(text(during)).toContain('rebuild is in progress');
+    expect(text(during)).toContain('index is being built right now');
     expect(engine.isSteppedAside()).toBe(true);
     // Nothing is held for the rebuild to wait on.
     await until(() => readWriterLock(root) === null);
@@ -420,7 +420,7 @@ describe('a first `codegraph init` under an engine that found no index', () => {
 
     expect(said).not.toContain('database is locked');
     expect(init.exitCode, said).toBe(0);
-    expect(during).toContain('rebuild is in progress');
+    expect(during).toContain('index is being built right now');
     expect(await ask()).toContain('app.ts');
     expect(engine.hasDefaultCodeGraph()).toBe(true);
     const cg = CodeGraph.openSync(root);
@@ -461,7 +461,7 @@ describe('a project held by projectPath', () => {
     expect(text(ownDuring)).toContain('ownSymbol');
     const during = await handler.execute('codegraph_search', { query: 'secondSymbol', projectPath: second });
     expect(during.isError).not.toBe(true);
-    expect(text(during)).toContain('rebuild is in progress');
+    expect(text(during)).toContain('index is being built right now');
 
     rebuild.kill('SIGKILL');
     await until(() => rebuild.exitCode !== null || rebuild.signalCode !== null);
@@ -484,7 +484,7 @@ describe('a project held by projectPath', () => {
     await until(() => rebuild.said().includes('holding'));
     const during = await handler.execute('codegraph_search', { query: 'secondSymbol', projectPath: second });
     expect(during.isError).not.toBe(true);
-    expect(text(during)).toContain('rebuild is in progress');
+    expect(text(during)).toContain('index is being built right now');
     await until(() => readWriterLock(second) === null, 20000);
   });
 });

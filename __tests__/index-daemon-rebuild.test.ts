@@ -126,7 +126,7 @@ it('keeps an active client from reopening SQLite during rebuild and serves the n
   const during = await response(server, 3);
   expect(during.error).toBeUndefined();
   expect(during.result.isError).not.toBe(true);
-  expect(during.result.content[0].text).toContain('rebuild is in progress');
+  expect(during.result.content[0].text).toContain('index is being built right now');
   expect(readWriterLock(root)?.mode).not.toBe('fallback');
   releaseWriterLock(root, 'rebuild.pid');
   fs.writeFileSync(path.join(root, 'app.ts'), 'export function replacementSymbol() {}\n');
@@ -270,7 +270,7 @@ async function stepsAsideAndComesBack(server: Server, mode: 'direct' | 'fallback
     send(server, 3, 'tools/call', { name: 'codegraph_explore', arguments: { query: 'originalSymbol' } });
     const during = await response(server, 3);
     expectSuccessShaped(during);
-    expect(during.result.content[0].text).toContain('rebuild is in progress');
+    expect(during.result.content[0].text).toContain('index is being built right now');
   } finally {
     releaseWriterLock(root, 'rebuild.pid');
   }
@@ -348,7 +348,7 @@ it('comes back after a rebuild that is killed halfway', async () => {
     send(server, 3, 'tools/call', { name: 'codegraph_explore', arguments: { query: 'originalSymbol' } });
     const during = await response(server, 3);
     expectSuccessShaped(during);
-    expect(during.result.content[0].text).toContain('rebuild is in progress');
+    expect(during.result.content[0].text).toContain('index is being built right now');
   } finally {
     killed.kill('SIGKILL');
   }
@@ -424,7 +424,7 @@ async function projectPathStepsAside(
     expect(databaseHandles(pid, rebuilt) ?? []).toEqual([]);
     const during = await call('codegraph_explore', { query: 'rebuiltMain', projectPath: rebuilt });
     expectSuccessShaped(during);
-    expect(during.result.content[0].text).toContain('rebuild is in progress');
+    expect(during.result.content[0].text).toContain('index is being built right now');
     // The other project is served meanwhile.
     const elsewhere = await call('codegraph_explore', otherArgs);
     expectSuccessShaped(elsewhere);
@@ -536,7 +536,7 @@ async function expectWaiting({ server, ask }: Awaited<ReturnType<typeof startDur
   // Twice around the monitor's second, before and after it steps aside.
   for (let round = 0; round < 2; round++) {
     for (const answer of [await ask(query), await ask(query, { projectPath: root }), await ask(query, {}, 'codegraph_status')]) {
-      expect(answer).toContain('rebuild is in progress');
+      expect(answer).toContain('index is being built right now');
       expect(answer).not.toContain(INDEX_VERSION_WARNING_PREFIX);
     }
     expect(databaseHandles(server.child.pid!) ?? []).toEqual([]);
@@ -585,7 +585,7 @@ it('a direct-mode server that starts while `codegraph index` runs is not left wa
   const index = await indexHeld();
   try {
     const session = await startDuringIndex({ CODEGRAPH_NO_DAEMON: '1' });
-    expect(await session.ask('originalSymbol')).toContain('rebuild is in progress');
+    expect(await session.ask('originalSymbol')).toContain('index is being built right now');
     index.child.kill('SIGKILL');
     await index.finish();
     // Its marker is still there, naming a process that is gone.
@@ -615,7 +615,7 @@ it('of two direct-mode servers that start during one `codegraph index`, one writ
   const sessions: Awaited<ReturnType<typeof startDuringIndex>>[] = [];
   try {
     for (let i = 0; i < 2; i++) sessions.push(await startDuringIndex({ CODEGRAPH_NO_DAEMON: '1' }));
-    for (const { ask } of sessions) expect(await ask('originalSymbol')).toContain('rebuild is in progress');
+    for (const { ask } of sessions) expect(await ask('originalSymbol')).toContain('index is being built right now');
   } finally { await index.finish(); }
   expect(index.child.exitCode).toBe(0);
   const count = (session: typeof sessions[number], line: string) => session.server.errors().split(line).length - 1;
@@ -683,7 +683,7 @@ it('a session in another git worktree that starts during `codegraph index` is to
   let session: Awaited<ReturnType<typeof startDuringIndex>>;
   try {
     session = await startDuringIndex({ CODEGRAPH_NO_DAEMON: '1' }, [], { args: [], cwd: worktree });
-    expect(await session.ask('originalSymbol')).toContain('rebuild is in progress');
+    expect(await session.ask('originalSymbol')).toContain('index is being built right now');
   } finally { await index.finish(); }
   // Reopened by itself, before the next call.
   await until(() => readWriterLock(root)?.pid === session.server.child.pid && readWriterLock(root)?.ready, 30000);
@@ -759,7 +759,7 @@ it.each([
     session = await startDuringIndex(serverEnv);
     told = await session.ask('step3');
   });
-  expect(told).toContain('being built (`codegraph init` or `codegraph index`); the rebuild is in progress');
+  expect(told).toContain('index is being built right now (`codegraph init` or `codegraph index`)');
   expect(told).not.toContain(INDEX_VERSION_WARNING_PREFIX);
   // The same session answers from the finished index.
   const end = Date.now() + 30000;
@@ -778,7 +778,7 @@ it.each(['SIGINT', 'SIGKILL'] as const)('a first `codegraph init` ended by %s le
   try {
     await until(() => fs.existsSync(`${hold}.held`), 60000);
     const session = await startDuringIndex({ CODEGRAPH_NO_DAEMON: '1' });
-    expect(await session.ask('step3')).toContain('rebuild is in progress');
+    expect(await session.ask('step3')).toContain('index is being built right now');
     init.child.kill(signal);
     fs.writeFileSync(`${hold}.go`, '');
     await until(() => init.child.exitCode !== null || init.child.signalCode !== null, 60000);
@@ -809,7 +809,7 @@ it('a server already running in a folder with no index leaves its first `codegra
   await initHeldWhile(async () => {
     told.push(await ask(), await ask({ projectPath: root }));
   });
-  for (const answer of told) expect(answer).toContain('rebuild is in progress');
+  for (const answer of told) expect(answer).toContain('index is being built right now');
   const end = Date.now() + 30000;
   while (!(await ask()).includes('function step3')) {
     if (Date.now() > end) throw new Error('Never answered from the index');

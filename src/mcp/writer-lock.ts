@@ -288,9 +288,9 @@ export function writerLockHeldMessage(
 export class RebuildInProgressError extends Error {
   constructor() {
     super(
-      "This project's CodeGraph index is being built (`codegraph init` or `codegraph index`); the rebuild is in progress, " +
-      'so this call was not answered. Ask again in a few seconds: once the rebuild finishes, answers come ' +
-      'from the rebuilt index.'
+      "This project's CodeGraph index is being built right now (`codegraph init` or `codegraph index`), " +
+      'so this call was not answered. That takes seconds on a small project and can take minutes on a large ' +
+      'one. Ask again a little later: once the index is finished, calls are answered from it.'
     );
     this.name = 'RebuildInProgressError';
   }
