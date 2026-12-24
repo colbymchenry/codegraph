@@ -158,13 +158,13 @@ export class Binding {
 
   /**
    * `compute` says what the binding holds; `field`, for a name a union case's
-   * pattern binds (`s` of `Tag s`), which of the case's fields it holds;
+   * pattern binds (`s` of `Tag s`), which of the items the pattern takes out of the case it holds;
    * `initializer`, for a `let` or `use` without an annotation, its right side;
    * `annotation`, the type node written for it.
    */
   constructor(
     private readonly compute: (depth: number) => string | null,
-    readonly field?: { path: string[]; index: number },
+    readonly field?: { path: string[]; index: number; of: number },
     readonly initializer?: SyntaxNode | null,
     readonly annotation?: SyntaxNode,
   ) {}
@@ -290,8 +290,9 @@ function readScopeTable(p: SyntaxNode, source: string): ScopeTable | null {
       collectPattern(pattern, source, names);
       return { names, hiddenIn: [pattern.id] };
     }
-    case 'for_expression': {
-      // `for x in xs do g x`, `for i = 0 to n do g i`: what the loop binds is in scope in its body alone.
+    case 'for_expression':
+    case 'short_comp_expression': {
+      // `for x in xs do g x`, `for i = 0 to n do g i`, `[ for x in xs -> g x ]`: what the loop binds is in scope in its body alone.
       const parts = codeChildren(p);
       const [bound] = parts;
       const body = parts[parts.length - 1];
@@ -368,6 +369,11 @@ function collectDefn(defn: SyntaxNode, source: string, into: Map<string, Binding
   for (const left of defn.namedChildren) {
     if (left.type === 'function_declaration_left') {
       const own = ownName(left, source);
+      if (own === 'struct') {
+        // The keyword of `let struct (a, b) = …`, which the grammar takes for a function's name.
+        for (const taken of left.namedChildren) if (taken.type === 'argument_patterns') collectPattern(taken, source, into);
+        continue;
+      }
       if (own !== null && !into.has(own)) into.set(own, UNTYPED);
       continue;
     }
@@ -431,7 +437,7 @@ function collectPattern(pattern: SyntaxNode, source: string, into: Map<string, B
       const items = fields.length === 1 && fields[0]!.type === 'paren_pattern' ? tuplePatternItems(fields[0]!) : fields;
       items.forEach((item, index) => {
         const name = item.type === 'identifier_pattern' && item.namedChildCount === 1 ? singleName(item.namedChild(0), source) : null;
-        if (name !== null && casePath) add(name, new Binding(() => null, { path: casePath.segments, index }));
+        if (name !== null && casePath) add(name, new Binding(() => null, { path: casePath.segments, index, of: items.length }));
         else collectPattern(item, source, into);
       });
       return;
@@ -571,7 +577,7 @@ export function statedType(expr: SyntaxNode | null, source: string, depth = 0): 
   const path = pathOf(expr, source);
   const local = path?.segments.length === 1 ? bindingOf(path.segments[0]!, expr, source) : undefined;
   if (local) {
-    if (local.field) return { kind: 'field', casePath: local.field.path.join('.'), index: local.field.index };
+    if (local.field) return { kind: 'field', casePath: local.field.path.join('.'), index: local.field.index, of: local.field.of };
     if (local.annotation) return written(writtenType(local.annotation, source));
     if (local.initializer) return statedType(local.initializer, source, depth + 1);
     const type = local.type(depth);

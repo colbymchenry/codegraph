@@ -54,7 +54,7 @@ export interface Parameter<T> {
 }
 
 export interface Method<M, T> {
-  /** One method can have several declarations: the branches of an `#if`. */
+  /** One method can have several declarations: the branches of an `#if`. None for a method of another assembly. */
   declarations: readonly M[];
   /** Null where the declaration cannot be read. */
   parameters: readonly Parameter<T>[] | null;
@@ -75,7 +75,8 @@ export interface Argument<T> {
 }
 
 export type Choice<M> =
-  | { is: 'one'; declarations: readonly M[] }
+  /** `converts`: an argument is known to be of another type than it takes, so a method that takes that type would be preferred to it. */
+  | { is: 'one'; declarations: readonly M[]; converts: boolean }
   /** Every method of the group is ruled out. */
   | { is: 'none' }
   /** The methods left, two or more, by their declarations. */
@@ -103,22 +104,23 @@ type Preference = 'first' | 'second' | 'neither' | 'unknown';
 
 /** The method of `group` a call passing `args` means; `args` is null for a method handed on as a value. */
 export function chooseMethod<M, T>(group: readonly Method<M, T>[], args: readonly Argument<T>[] | null, rules: TypeRules<T>): Choice<M> {
-  if (args === null) return choiceOf(group);
+  if (args === null) return choiceOf(group, new Set());
   const possible = group.flatMap((method) => {
     if (method.parameters === null) return [unread(method, args)];
     return applicationsOf(method, method.parameters, args, rules);
   });
+  const converting = new Set(possible.filter((a) => a.conversions.some((c) => c === 'directed' || c === 'subtype')).map((a) => a.method));
   // F# takes the one method that takes the arguments as they are, before its rules prefer any.
   const exact = possible.filter((a) => takesAsTheyAre(a) === 'yes');
   const maybeExact = possible.filter((a) => takesAsTheyAre(a) === 'unknown');
-  if (exact.length === 1 && maybeExact.length === 0) return choiceOf([exact[0]!.method]);
+  if (exact.length === 1 && maybeExact.length === 0) return choiceOf([exact[0]!.method], converting);
   const onlyExact = exact.length === 0 ? maybeExact : exact.length === 1 ? exact : [];
 
   const isCertain = (a: Application<M, T>): boolean => a.method.parameters !== null && !a.conversions.includes('unknown');
   const isBeaten = (a: Application<M, T>): boolean =>
     possible.some((b) => b !== a && isCertain(b) && preferenceOf(b, a, rules) === 'first');
   const left = new Set([...onlyExact, ...possible.filter((a) => !isBeaten(a))].map((a) => a.method));
-  return choiceOf(group.filter((method) => left.has(method)));
+  return choiceOf(group.filter((method) => left.has(method)), converting);
 }
 
 /** Whether every argument is of the very type taken, or one F# converts by itself to it. */
@@ -127,9 +129,9 @@ function takesAsTheyAre<M, T>(application: Application<M, T>): 'yes' | 'no' | 'u
   return application.method.parameters === null || application.conversions.includes('unknown') ? 'unknown' : 'yes';
 }
 
-function choiceOf<M, T>(left: readonly Method<M, T>[]): Choice<M> {
+function choiceOf<M, T>(left: readonly Method<M, T>[], converting: ReadonlySet<Method<M, T>>): Choice<M> {
   if (left.length === 0) return { is: 'none' };
-  if (left.length === 1) return { is: 'one', declarations: left[0]!.declarations };
+  if (left.length === 1) return { is: 'one', declarations: left[0]!.declarations, converts: converting.has(left[0]!) };
   return { is: 'undecided', methods: left.map((m) => m.declarations) };
 }
 

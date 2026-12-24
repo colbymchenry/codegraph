@@ -62,6 +62,20 @@ function parseCsharp(text: string): Tree {
   return tree;
 }
 
+/** The assemblies a C# text's `InternalsVisibleTo` attributes name; null for one named by something else than a string, which can be any. */
+export function csharpFriendAssemblies(text: string): Array<string | null> {
+  if (!text.includes('InternalsVisibleTo')) return [];
+  const tree = parseCsharp(text);
+  const attributes = tree.rootNode.descendantsOfType('attribute').filter((n) => n !== null && /(?:^|\W)InternalsVisibleTo(?:Attribute)?$/.test(n.childForFieldName('name')?.text ?? ''));
+  const friends = attributes.map((attribute) => {
+    const argument = attribute!.descendantsOfType('attribute_argument')[0]?.namedChildren[0];
+    const written = argument?.type === 'string_literal' ? argument.namedChildren[0]?.text : undefined;
+    return written === undefined ? null : written.split(',')[0]!.trim();
+  });
+  tree.delete();
+  return friends;
+}
+
 function csharpFileUnit(file: string, tree: Tree): CsharpUnit {
   const root = tree.rootNode;
   return {

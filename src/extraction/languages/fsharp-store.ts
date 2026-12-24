@@ -68,8 +68,8 @@ export type StatedType =
    * constructed; a function is called only by as many as it declares.
    */
   | { kind: 'path'; path: string; applied: number }
-  /** Field `index` of the union case written `casePath`, which a pattern binds. */
-  | { kind: 'field'; casePath: string; index: number }
+  /** Item `index` of the `of` items a pattern takes out of the union case written `casePath`. */
+  | { kind: 'field'; casePath: string; index: number; of: number }
   /** `-x`: a number of the type of `x`; of a type with an operator of its own, whatever that gives. */
   | { kind: 'signed'; of: StatedType };
 
@@ -131,6 +131,13 @@ export interface SiteKey {
   name: string;
 }
 
+/** An `#if` with an `#else`, by the lines of its directives: a build has what is written before `otherwise`, or what is after it. */
+export interface Conditional {
+  start: number;
+  otherwise: number;
+  end: number;
+}
+
 /** What the extractor records for one file. */
 export interface FileFacts {
   sites: Array<{ key: SiteKey; site: FsharpSite }>;
@@ -147,6 +154,7 @@ export interface FileFacts {
   interfaceMembers: string[];
   /** How many argument groups each function and member takes: `f a b` 2, `x.M(a, b)` 1. */
   argumentGroups: Array<{ nodeId: string; count: number }>;
+  conditionals: Conditional[];
 }
 
 const SCHEMA = `
@@ -183,6 +191,8 @@ CREATE TABLE IF NOT EXISTS interface_members (file TEXT NOT NULL, node_id TEXT P
 CREATE INDEX IF NOT EXISTS interface_members_file ON interface_members(file);
 CREATE TABLE IF NOT EXISTS argument_groups (file TEXT NOT NULL, node_id TEXT PRIMARY KEY, count INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS argument_groups_file ON argument_groups(file);
+CREATE TABLE IF NOT EXISTS conditionals (file TEXT NOT NULL, start_line INTEGER NOT NULL, else_line INTEGER NOT NULL, end_line INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS conditionals_file ON conditionals(file);
 `;
 
 /**
@@ -219,7 +229,7 @@ export function keepFileFacts(root: string, file: string, facts: FileFacts): voi
       const stored = db.prepare("SELECT value FROM meta WHERE key = 'generation'").get() as { value: string } | undefined;
       if (generation !== null && stored?.value !== generation) {
         db.exec(`DELETE FROM declared_parameters; DELETE FROM sites; DELETE FROM site_labels; DELETE FROM site_arguments; DELETE FROM site_type_arguments;
-          DELETE FROM site_addresses; DELETE FROM interface_members; DELETE FROM out_parameters; DELETE FROM without_parameters; DELETE FROM type_parameters; DELETE FROM declared_type_parameters; DELETE FROM stated_types; DELETE FROM argument_groups;`);
+          DELETE FROM site_addresses; DELETE FROM interface_members; DELETE FROM out_parameters; DELETE FROM without_parameters; DELETE FROM type_parameters; DELETE FROM declared_type_parameters; DELETE FROM stated_types; DELETE FROM argument_groups; DELETE FROM conditionals;`);
         db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('generation', ?)").run(generation);
       }
       replaceFileFacts(db, file, facts);
@@ -251,6 +261,7 @@ function replaceFileFacts(db: SqliteDatabase, file: string, facts: FileFacts): v
     db.prepare('DELETE FROM argument_groups WHERE file = ?').run(file);
     db.prepare('DELETE FROM out_parameters WHERE file = ?').run(file);
     db.prepare('DELETE FROM without_parameters WHERE file = ?').run(file);
+    db.prepare('DELETE FROM conditionals WHERE file = ?').run(file);
 
     const addCompiled = db.prepare('INSERT OR REPLACE INTO type_parameters (file, node_id, count) VALUES (?, ?, ?)');
     const addDeclared = db.prepare('INSERT OR REPLACE INTO declared_type_parameters (file, node_id, count) VALUES (?, ?, ?)');
@@ -266,6 +277,9 @@ function replaceFileFacts(db: SqliteDatabase, file: string, facts: FileFacts): v
 
     const addGroups = db.prepare('INSERT OR REPLACE INTO argument_groups (file, node_id, count) VALUES (?, ?, ?)');
     for (const { nodeId, count } of facts.argumentGroups) addGroups.run(file, nodeId, count);
+
+    const addConditional = db.prepare('INSERT INTO conditionals (file, start_line, else_line, end_line) VALUES (?, ?, ?, ?)');
+    for (const { start, otherwise, end } of facts.conditionals) addConditional.run(file, start, otherwise, end);
 
     const addParameter = db.prepare(
       'INSERT OR REPLACE INTO declared_parameters (file, node_id, idx, name, type, optional, param_array) VALUES (?, ?, ?, ?, ?, ?, ?)');
@@ -350,6 +364,7 @@ export interface StoredFacts {
   interfaceMembers: Set<string>;
   /** How many argument groups its functions and members take, by node id. */
   argumentGroups: Map<string, number>;
+  conditionals: Conditional[];
 }
 
 /** What the store holds for `file` (see `StoredFacts`). */
@@ -362,6 +377,7 @@ export function readFileFacts(root: string, file: string): StoredFacts {
   const interfaceMembers = new Set<string>();
   const argumentGroups = new Map<string, number>();
   const bases: StoredFacts['bases'] = [];
+  const conditionals: Conditional[] = [];
   readStore(root, (db) => {
     readSites(db, file, sites);
     readParameters(db, file, parameters);
@@ -378,12 +394,15 @@ export function readFileFacts(root: string, file: string): StoredFacts {
       argumentGroups.set(r.node_id, r.count);
     }
     for (const r of db.prepare('SELECT node_id FROM interface_members WHERE file = ?').all(file) as Array<{ node_id: string }>) interfaceMembers.add(r.node_id);
+    for (const r of db.prepare('SELECT start_line, else_line, end_line FROM conditionals WHERE file = ?').all(file) as Array<{ start_line: number; else_line: number; end_line: number }>) {
+      conditionals.push({ start: r.start_line, otherwise: r.else_line, end: r.end_line });
+    }
     for (const r of db.prepare("SELECT s.line, s.col, s.path, s.kind, t.count FROM sites s LEFT JOIN site_type_arguments t ON t.site = s.id WHERE s.file = ? AND s.kind IN ('extends', 'implements') ORDER BY s.line, s.col")
       .all(file) as Array<{ line: number; col: number; path: string; kind: string; count: number | null }>) {
       bases.push({ line: r.line, column: r.col, inherits: r.kind === 'extends', path: withTypeArguments(splitPath(r.path).join('.'), r.count ?? 0) });
     }
   });
-  return { sites, parameters, typeParameters, declaredTypeParameters, resultTypes, interfaceMembers, argumentGroups, bases };
+  return { sites, parameters, typeParameters, declaredTypeParameters, resultTypes, interfaceMembers, argumentGroups, bases, conditionals };
 }
 
 function readSites(db: SqliteDatabase, file: string, out: Map<string, FsharpSite>): void {

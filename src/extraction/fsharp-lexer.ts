@@ -20,6 +20,29 @@ export function fsharpNames(text: string): string[] {
   return names;
 }
 
+/**
+ * The assemblies an F# text's `InternalsVisibleTo` attributes name; null for
+ * one named by something else than a string, which can be any.
+ */
+export function friendAssemblies(text: string): Array<string | null> {
+  const friends: Array<string | null> = [];
+  if (!text.includes('InternalsVisibleTo')) return friends;
+  // What an attribute's name is followed by: `(`, then the assembly.
+  let awaited: 'parenthesis' | 'assembly' | null = null;
+  const other = (code: string): void => {
+    if (awaited === 'parenthesis') awaited = code === '(' ? 'assembly' : null;
+    else if (awaited === 'assembly') {
+      friends.push(code.includes('"') ? code.slice(code.indexOf('"'), code.lastIndexOf('"')).replace(/^"+/, '').split(',')[0]!.trim() : null);
+      awaited = null;
+    }
+  };
+  lex(text, (name) => {
+    if (name === 'InternalsVisibleTo' || name === 'InternalsVisibleToAttribute') awaited = 'parenthesis';
+    else other(name);
+  }, other);
+  return friends;
+}
+
 /** Whether an F# text has anything but comments and blank space. */
 export function hasFsharpCode(text: string): boolean {
   let found = false;
@@ -27,8 +50,8 @@ export function hasFsharpCode(text: string): boolean {
   return found;
 }
 
-/** Walk `text`, calling `onName` for each name and `onOther` for any other code. */
-function lex(text: string, onName: (name: string) => void, onOther: () => void = () => {}): void {
+/** Walk `text`, calling `onName` for each name and `onOther` for any other code, a literal whole. */
+function lex(text: string, onName: (name: string) => void, onOther: (code: string) => void = () => {}): void {
   let i = 0;
   const n = text.length;
   while (i < n) {
@@ -43,13 +66,15 @@ function lex(text: string, onName: (name: string) => void, onOther: () => void =
       continue;
     }
     if (ch === '"' || ((ch === '@' || ch === '$') && text[i + 1] === '"') || (ch === '$' && text[i + 1] === '@' && text[i + 2] === '"') || (ch === '@' && text[i + 1] === '$' && text[i + 2] === '"')) {
-      i = skipString(text, i);
-      onOther();
+      const end = skipString(text, i);
+      onOther(text.slice(i, end));
+      i = end;
       continue;
     }
     if (ch === "'" && isCharLiteral(text, i)) {
-      i = skipCharLiteral(text, i);
-      onOther();
+      const end = skipCharLiteral(text, i);
+      onOther(text.slice(i, end));
+      i = end;
       continue;
     }
     if (ch === '`' && text[i + 1] === '`') {
@@ -75,7 +100,7 @@ function lex(text: string, onName: (name: string) => void, onOther: () => void =
         continue;
       }
     }
-    onOther();
+    onOther(ch);
     i++;
   }
 }

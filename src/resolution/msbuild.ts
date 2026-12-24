@@ -15,7 +15,7 @@ export interface MsbuildElement {
   text: string;
 }
 
-const START_TAG = /<([A-Za-z][\w.-]*)\b((?:[^>"']|"[^"]*"|'[^']*')*?)(\/?)>/g;
+const START_TAG = /<([A-Za-z_][\w.-]*)\b((?:[^>"']|"[^"]*"|'[^']*')*?)(\/?)>/g;
 const ATTRIBUTE = /([\w.:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
 
 const ENTITIES: Readonly<Record<string, string>> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
@@ -82,6 +82,11 @@ function included(element: MsbuildElement): string[] {
   return listed(element.attributes.get('include') ?? '');
 }
 
+/** What an item's `Exclude` leaves out of its `Include`, but for what only the build knows. */
+function excluded(element: MsbuildElement): string[] {
+  return listed(element.attributes.get('exclude') ?? '').filter(isKnownPath);
+}
+
 /** Whether an included path names no one file as written: a wildcard, a property, a list of items. */
 function isPattern(included: string): boolean {
   return ['*', '?', EVALUATED].some((mark) => included.includes(mark));
@@ -106,13 +111,23 @@ const COMPILE_ITEMS: ReadonlySet<string> = new Set(['compilebefore', 'compile', 
  */
 export function fsprojCompileItems(xml: string): string[] {
   const groups = new Map<string, string[]>([...COMPILE_ITEMS].map((name) => [name, []]));
-  for (const element of msbuildElements(xml, COMPILE_ITEMS)) groups.get(element.name.toLowerCase())!.push(...includedPaths(element));
+  for (const element of msbuildElements(xml, COMPILE_ITEMS)) {
+    const left = excluded(element).map((e) => includeMatcher(e, ''));
+    groups.get(element.name.toLowerCase())!.push(...includedPaths(element).filter((item) => !left.some((matches) => matches(pathFrom('', item)))));
+  }
   return [...groups.get('compilebefore')!, ...groups.get('compile')!, ...groups.get('compileafter')!];
 }
 
-/** The compile items that name no one file as written: `Samples/*.fs`, `$(Shared)/Log.fs`, `@(Linked)`. */
-export function fsprojCompilePatterns(xml: string): string[] {
-  return msbuildElements(xml, COMPILE_ITEMS).flatMap(included).filter(isPattern);
+/** A compile item that names no one file as written: `Samples/*.fs`, `$(Shared)/Log.fs`, `@(Linked)`. */
+export interface CompilePattern {
+  pattern: string;
+  /** What its `Exclude` leaves out, where that is known as written. */
+  except: string[];
+}
+
+export function fsprojCompilePatterns(xml: string): CompilePattern[] {
+  return msbuildElements(xml, COMPILE_ITEMS).flatMap((element) =>
+    included(element).filter(isPattern).map((pattern) => ({ pattern, except: excluded(element) })));
 }
 
 /** Whether what a build evaluates (`$(Root)`, `@(Files)`) stands in `text`. */
@@ -181,7 +196,9 @@ export function includeMatcher(written: string, dir: string): (file: string) => 
   const evaluated = parts.reduce((last, part, i) => (isEvaluated(part) ? i : last), -1);
   if (evaluated === parts.length - 1) return () => true;
   const whole = evaluated < 0 ? pathFrom(dir, written) : ['**', ...parts.slice(evaluated + 1).filter((p) => p !== '..' && p !== '.')].join('/');
-  return picomatch(whole, WILDCARDS);
+  const matches = picomatch(whole, WILDCARDS);
+  // Its own second parameter asks for a result object, so it is no callback of an array.
+  return (file) => matches(file);
 }
 
 /** A `<Using Include="X" [Static="true"] [Alias="A"] />` item: the `global using` directive it stands for. */
@@ -253,6 +270,19 @@ export function msbuildOutputNames(xml: string): string[] {
   return msbuildElements(xml, new Set(['assemblyname', 'packageid'])).flatMap((e) => listed(e.text));
 }
 
+/**
+ * The assemblies a project shows its `internal` declarations to: its
+ * `<InternalsVisibleTo>` items, and the attribute written as an
+ * `<AssemblyAttribute>` with the assembly as its first parameter.
+ */
+export function msbuildFriends(xml: string): string[] {
+  const attributes = msbuildElements(xml, new Set(['assemblyattribute'])).filter((e) => included(e).some((name) => /(?:^|\.)InternalsVisibleTo(?:Attribute)?$/.test(name)));
+  return [
+    ...msbuildElements(xml, new Set(['internalsvisibleto'])).flatMap(included),
+    ...attributes.flatMap((e) => msbuildElements(e.text, new Set(['_parameter1']))).flatMap((e) => listed(e.text)),
+  ].map((name) => name.split(',')[0]!.trim());
+}
+
 /** What resolution reads from a project file, as text: what a sync compares to tell whether it changed. */
 export function msbuildDigestText(xml: string): string {
   return [
@@ -264,10 +294,12 @@ export function msbuildDigestText(xml: string): string {
     '',
     ...msbuildProjectReferences(xml),
     '',
-    ...fsprojCompilePatterns(xml),
+    ...fsprojCompilePatterns(xml).map(({ pattern, except }) => [pattern, ...except].join(' - ')),
     ...msbuildProjectReferencePatterns(xml),
     ...msbuildNamedReferences(xml),
     ...msbuildOutputNames(xml),
     ...msbuildImports(xml),
+    '',
+    ...msbuildFriends(xml),
   ].join('\n');
 }

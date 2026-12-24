@@ -73,6 +73,16 @@ export const FSHARP_CORE_TYPES: Readonly<Record<string, CoreType>> = {
   'ResizeArray`1': 'System.Collections.Generic.List`1', exn: 'System.Exception',
 };
 
+/** The methods every .NET type has of System.Object, by name; each takes objects. */
+export const OBJECT_METHODS: ReadonlyMap<string, ReadonlyArray<{ isStatic: boolean; takes: number }>> = new Map([
+  ['Equals', [{ isStatic: false, takes: 1 }, { isStatic: true, takes: 2 }]],
+  ['GetHashCode', [{ isStatic: false, takes: 0 }]],
+  ['GetType', [{ isStatic: false, takes: 0 }]],
+  ['MemberwiseClone', [{ isStatic: false, takes: 0 }]],
+  ['ReferenceEquals', [{ isStatic: true, takes: 2 }]],
+  ['ToString', [{ isStatic: false, takes: 0 }]],
+]);
+
 /** The known types another type can inherit or implement. */
 const OPEN_TYPES: ReadonlySet<BasicType | CoreType> = new Set(['System.Object', 'System.Collections.Generic.IEnumerable`1', 'System.Collections.Generic.List`1', 'System.Exception']);
 
@@ -100,7 +110,7 @@ const CONVERTED_FROM: ReadonlyMap<BasicType | CoreType, ReadonlySet<BasicType | 
   ['System.IntPtr', new Set(['System.Int32'])],
   ['System.Double', new Set(['System.Int32'])],
   ['System.Decimal', new Set([...INTEGERS, 'System.Char'])],
-  ['System.Numerics.BigInteger', new Set([...INTEGERS, 'System.IntPtr', 'System.UIntPtr'])],
+  ['System.Numerics.BigInteger', new Set([...INTEGERS, 'System.IntPtr', 'System.UIntPtr', 'System.Char'])],
 ]);
 
 /** What the rules have to be told about the types a project declares. */

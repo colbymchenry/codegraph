@@ -7,6 +7,7 @@ import {
 } from './fsharp-bindings';
 import {
   keepFileFacts,
+  type Conditional,
   type FileFacts,
   type FsharpArgument,
   type FsharpParameter,
@@ -82,6 +83,14 @@ function recordResultType(at: SyntaxNode, nodeId: string | undefined, annotation
 /** Keep how many argument groups the function or member `nodeId`, written at `at`, takes. */
 function recordArgumentGroups(at: SyntaxNode, nodeId: string | undefined, count: number): void {
   if (nodeId !== undefined) FILE_FACTS.get(at.tree)?.argumentGroups.push({ nodeId, count });
+}
+
+/** Every `#if` of the file that has an `#else`. */
+function conditionalsOf(root: SyntaxNode): Conditional[] {
+  return root.descendantsOfType('preproc_else').flatMap((otherwise) => {
+    const whole = otherwise?.parent;
+    return otherwise && whole ? [{ start: whole.startPosition.row + 1, otherwise: otherwise.startPosition.row + 1, end: whole.endPosition.row + 1 }] : [];
+  });
 }
 
 /** What a node says it holds or returns, for a declaration that states type `type`. */
@@ -1537,7 +1546,7 @@ export const fsharpExtractor: LanguageExtractor = {
     // --- The file: its declarations are walked here, so what the tree shows is kept once the file is done ---
 
     if (node.equals(node.tree.rootNode) && !FILE_FACTS.has(node.tree)) {
-      const facts: FileFacts = { sites: [], parameters: [], typeParameters: [], resultTypes: [], interfaceMembers: [], argumentGroups: [] };
+      const facts: FileFacts = { sites: [], parameters: [], typeParameters: [], resultTypes: [], interfaceMembers: [], argumentGroups: [], conditionals: conditionalsOf(node) };
       FILE_FACTS.set(node.tree, facts);
       try {
         for (const child of node.namedChildren) ctx.visitNode(child);

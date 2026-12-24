@@ -11,8 +11,9 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { buildDefaultIgnore } from '../extraction';
+import { friendAssemblies } from '../extraction/fsharp-lexer';
 import {
-  fsprojCompileItems, fsprojCompilePatterns, includeMatcher, isKnownPath, mayBeName, msbuildImports, msbuildNamedReferences, msbuildOutputNames,
+  fsprojCompileItems, fsprojCompilePatterns, includeMatcher, isKnownPath, mayBeName, msbuildFriends, msbuildImports, msbuildNamedReferences, msbuildOutputNames,
   msbuildProjectReferencePatterns, msbuildProjectReferences, msbuildRootNamespace, msbuildUsings, paketReferences, pathFrom, withFilesAbove, withReservedProperties,
   type MsbuildUsing,
 } from './msbuild';
@@ -39,6 +40,8 @@ interface ProjectIndex {
   builds: Map<string, string[]> | null;
   /** The projects that build what a name refers to, by the name. */
   buildersOf: Map<string, readonly string[]>;
+  /** The projects that see the `internal` declarations of each. */
+  friends: Map<string, ReadonlySet<string>>;
   /** Every MSBuild file of the repository, project-relative. */
   msbuildFiles: readonly string[] | null;
   /** The files each project file is read with. */
@@ -72,7 +75,7 @@ const INDEXES = new WeakMap<ResolutionContext, ProjectIndex>();
 
 function indexOf(context: ResolutionContext): ProjectIndex {
   let index = INDEXES.get(context);
-  if (!index) INDEXES.set(context, (index = { projects: new Map(), compiledBy: null, builds: null, buildersOf: new Map(), msbuildFiles: null, parts: new Map(), referenced: new Map(), texts: new Map(), vbRoots: new Map() }));
+  if (!index) INDEXES.set(context, (index = { projects: new Map(), compiledBy: null, builds: null, buildersOf: new Map(), friends: new Map(), msbuildFiles: null, parts: new Map(), referenced: new Map(), texts: new Map(), vbRoots: new Map() }));
   return index;
 }
 
@@ -89,15 +92,19 @@ function listDir(root: string, dir: string): string[] {
   }
 }
 
+function readText(file: string, context: ResolutionContext): string {
+  try {
+    return fs.readFileSync(path.join(context.getProjectRoot(), file), 'utf8');
+  } catch {
+    return '';
+  }
+}
+
 function projectText(file: string, context: ResolutionContext): string {
   const index = indexOf(context);
   let text = index.texts.get(file);
   if (text === undefined) {
-    try {
-      text = fs.readFileSync(path.join(context.getProjectRoot(), file), 'utf8');
-    } catch {
-      text = '';
-    }
+    text = readText(file, context);
     index.texts.set(file, text);
   }
   return text;
@@ -175,6 +182,11 @@ export function fsharpProjectFiles(root: string): string[] {
 /** Files that are MSBuild's by their extension: a project, or what one imports. */
 const MSBUILD_FILE = /\.(?:fsproj|csproj|vbproj|proj|props|targets|projitems)$/i;
 const PROJECT_FILE = /\.(?:fsproj|csproj|vbproj)$/i;
+
+/** Whether `file` is one a .NET project is read from (see `dotnetProjectFiles`). */
+export function isDotnetProjectFile(file: string): boolean {
+  return MSBUILD_FILE.test(file) || /(?:^|\/)paket\.references$/i.test(file);
+}
 
 /** `msbuildFilesIn` the repository, read once per context. */
 function msbuildFiles(context: ResolutionContext): readonly string[] {
@@ -254,7 +266,7 @@ function partsOf(project: string, context: ResolutionContext): readonly ProjectP
   return all;
 }
 
-/** The F# projects that compile each F# file, by the items of every project file. */
+/** The F# projects that compile each F# file, by the items of every project file: none for a file that projects only leave out. */
 function compiledBy(context: ResolutionContext): Map<string, Compilers> {
   const index = indexOf(context);
   if (index.compiledBy) return index.compiledBy;
@@ -274,11 +286,23 @@ function compiledBy(context: ResolutionContext): Map<string, Compilers> {
         const file = byName.get(pathFrom(dir, item).toLowerCase());
         if (file !== undefined) compilersOf(file)[isKnown ? 'known' : 'possible'].add(project);
       }
-      for (const pattern of fsprojCompilePatterns(xml)) for (const file of namedFrom(dir, pattern, files)) compilersOf(file).possible.add(project);
+      for (const { pattern, except } of fsprojCompilePatterns(xml)) {
+        const left = new Set(except.flatMap((e) => namedFrom(dir, e, files)));
+        for (const file of namedFrom(dir, pattern, files)) {
+          const compilers = compilersOf(file);
+          if (!left.has(file)) compilers.possible.add(project);
+        }
+      }
     }
   }
   index.compiledBy = byFile;
   return byFile;
+}
+
+/** The projects that compile F# file `file`, or may; null where nothing says which. */
+function compilersOfCode(file: string, context: ResolutionContext): Compilers | null {
+  const compilers = compiledBy(context).get(file);
+  return compilers && compilers.known.size + compilers.possible.size > 0 ? compilers : null;
 }
 
 /** The F# projects that build, or may build, an assembly or a package named `name`. */
@@ -344,6 +368,49 @@ export function isFsharpFileVisibleFrom(fsharpFile: string, from: string, contex
   return [...owners.known, ...owners.possible].some((owner) => seen.has(owner));
 }
 
+/** The assemblies the code of a file shows its assembly's `internal` declarations to; null for one it does not name as written. */
+export type FriendsIn = (text: string) => Array<string | null>;
+
+/**
+ * The F# projects that see the `internal` declarations of `project`, which
+ * compiles `files`: itself, and those an `InternalsVisibleTo` of its project
+ * files or of its code names.
+ */
+function friendsOf(project: string, files: () => string[], friendsIn: FriendsIn, context: ResolutionContext): ReadonlySet<string> {
+  const index = indexOf(context);
+  let friends = index.friends.get(project);
+  if (!friends) {
+    const named = [...partsOf(project, context).flatMap(({ xml }) => msbuildFriends(xml)), ...files().flatMap((file) => friendsIn(readText(file, context)))];
+    const every = named.includes(null) ? msbuildFiles(context).filter((f) => /\.fsproj$/i.test(f)) : [];
+    friends = new Set([project, ...every, ...named.flatMap((name) => (name === null ? [] : projectsBuilding(name, context)))]);
+    index.friends.set(project, friends);
+  }
+  return friends;
+}
+
+/** Whether F# file `from` sees what F# file `fsharpFile` declares `internal`; where no project compiles one of them, nothing says it does not. */
+export function seesInternalsOf(fsharpFile: string, from: string, context: ResolutionContext): boolean {
+  if (fsharpFile === from) return true;
+  const [declaring, using] = [compiledBy(context).get(fsharpFile), compilersOfCode(from, context)];
+  if (!declaring || !using) return true;
+  const users = [...using.known, ...using.possible];
+  return [...declaring.known, ...declaring.possible].some((owner) => {
+    const compiled = (): string[] => [...compiledBy(context)].filter(([, { known, possible }]) => known.has(owner) || possible.has(owner)).map(([file]) => file);
+    const friends = friendsOf(owner, compiled, friendAssemblies, context);
+    return users.some((user) => friends.has(user));
+  });
+}
+
+/** Whether F# file `from` sees what C# file `csharpFile` declares `internal`; where one of them is in no project, nothing says it does not. */
+export function seesCsharpInternalsOf(csharpFile: string, from: string, friendsIn: FriendsIn, context: ResolutionContext): boolean {
+  const owner = dotnetProjectOf(dirOf(csharpFile), context).file;
+  const using = compilersOfCode(from, context);
+  if (owner === null || !using) return true;
+  const compiled = (): string[] => (context.getFilePathsOfLanguage?.('csharp') ?? []).filter((file) => dotnetProjectOf(dirOf(file), context).file === owner);
+  const friends = friendsOf(owner, compiled, friendsIn, context);
+  return [...using.known, ...using.possible].some((user) => friends.has(user));
+}
+
 /** Whether one file sees what another declares: `possible` where only the build knows. */
 export type Sight = 'known' | 'possible' | 'none';
 
@@ -355,7 +422,7 @@ export type Sight = 'known' | 'possible' | 'none';
  */
 export function sightOfFsharp(fsharpFile: string, from: string, context: ResolutionContext): Sight {
   if (fsharpFile === from) return 'known';
-  const [declaring, using] = [compiledBy(context).get(fsharpFile), compiledBy(context).get(from)];
+  const [declaring, using] = [compiledBy(context).get(fsharpFile), compilersOfCode(from, context)];
   if (!declaring) return /\.fsx$/i.test(fsharpFile) && using && using.known.size > 0 ? 'none' : 'possible';
   if (!using) return 'possible';
   const sight = (users: ReadonlySet<string>, owners: ReadonlySet<string>): Sight => {

@@ -47,7 +47,7 @@ import { isObjcDeclaredTypeRef, matchByExactName } from './name-matcher';
 import { pythonSelfCallReaches } from './name-matcher';
 import { fsharpConfigFiles, isFsharpSymbolReference, matchFsharpReference, signatureNames } from './fsharp-scope';
 import { matchDotnetReferenceInFsharp, prepareDotnetLookup } from './dotnet-lookup';
-import { dotnetProjectFiles } from './dotnet-projects';
+import { dotnetProjectFiles, isDotnetProjectFile } from './dotnet-projects';
 import { msbuildDigestText, paketReferences, withReservedProperties } from './msbuild';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
 import { clearAmbientModuleMemos, ambientModuleDeclarations } from './ambient-modules';
@@ -448,12 +448,11 @@ export function changedModuleConfigs(was: ModuleConfigSnapshot, now: ModuleConfi
 /**
  * The languages whose imports a changed config file governs: the ES-module
  * family for a tsconfig / jsconfig, Go for a go.mod, Rust for a Cargo manifest,
- * C and C++ for a compile database, F# for an `.fsproj`'s compile order, and
- * C# and Razor for what an `.fsproj` compiles and a `.csproj` or `.props`
- * references or imports, which decide the F# they see, and F# for the root
- * namespace a `.vbproj` gives. An F# signature file decides only which names of
- * its own `.fs` are seen: the sync re-opens what is written with those names
- * instead (see `CodeGraph.sync`).
+ * C and C++ for a compile database, and F#, C# and Razor for any file an
+ * MSBuild project is read from: together they say which project compiles a
+ * file, and which projects it sees. An F# signature file decides only which
+ * names of its own `.fs` are seen: the sync re-opens what is written with those
+ * names instead (see `CodeGraph.sync`).
  */
 export function moduleConfigLanguages(changed: readonly string[]): Set<Language> {
   const languages = new Set<Language>();
@@ -462,9 +461,7 @@ export function moduleConfigLanguages(changed: readonly string[]): Set<Language>
     else if (rel === PROJECT_CONFIG_FILENAME) languages.add('php');
     else if (/(?:^|\/)Cargo\.toml$/.test(rel)) languages.add('rust');
     else if (/(?:^|\/)compile_commands\.json$/.test(rel)) for (const language of ['c', 'cpp'] as const) languages.add(language);
-    else if (/\.fsproj$/i.test(rel)) for (const language of ['fsharp', 'csharp', 'razor'] as const) languages.add(language);
-    else if (/\.vbproj$/i.test(rel)) languages.add('fsharp');
-    else if (/\.(csproj|props)$/i.test(rel)) for (const language of ['csharp', 'razor'] as const) languages.add(language);
+    else if (isDotnetProjectFile(rel)) for (const language of ['fsharp', 'csharp', 'razor'] as const) languages.add(language);
     else for (const language of ESM_IMPORT_LANGUAGES) languages.add(language);
   }
   return languages;

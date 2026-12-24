@@ -38,7 +38,7 @@ const CASES: Array<[string, Case]> = [
   ]),
   fsharp('Order', []),
   fsharp('Literals', [
-    'ub', 'l15', 'l22', 'st',
+    'ub', 'ubi', 'l15', 'l22', 'st',
   ]),
   fsharp('Overrides', [
     'f4',

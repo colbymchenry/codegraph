@@ -337,6 +337,10 @@ export interface DeclaredBases {
   whole: boolean;
   /** Whether one of them is another assembly's, whose members the type then has too. */
   outside: boolean;
+  /** The names of those, without a namespace. */
+  outsideNames: readonly string[];
+  /** Whether its members are the type's own to call: a class's base class, any base of an interface. */
+  inheritsOutside: boolean;
   /** Whether such a one may be a class with an `op_Implicit`, which the type inherits. */
   mayConvert: boolean;
 }
@@ -686,7 +690,9 @@ class Lookup {
   csharpBases(type: Node): DeclaredBases {
     const types: Node[] = [];
     let whole = true;
+    const outsideNames: string[] = [];
     let outside = false;
+    let inheritsOutside = false;
     let mayConvert = false;
     for (const part of this.partsOf(type)) {
       const found = this.csharpDeclarationOf(part);
@@ -704,12 +710,15 @@ class Lookup {
           continue;
         }
         outside = true;
+        const name = written ? finalNameOf(written) : null;
+        if (name !== null) outsideNames.push(name);
+        if (part.kind === 'interface' || (entry === entries[0] && part.kind === 'class')) inheritsOutside = true;
         if (!written || this.mayBeDeclared(written, part.filePath)) whole = false;
         // A class names its base class first; every other base is an interface.
         if (entry === entries[0] && part.kind === 'class' && !(written && this.statedType(written, found.unit, new Set()).is === 'known')) mayConvert = true;
       }
     }
-    return { types, whole, outside, mayConvert };
+    return { types, whole, outside, outsideNames, inheritsOutside, mayConvert };
   }
 
   /** Whether the project may declare the type `written` names, which its lookup did not find: it has a type of that name, or the file an alias. */

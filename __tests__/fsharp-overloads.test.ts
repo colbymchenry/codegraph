@@ -343,3 +343,369 @@ describe('F# declarations of a project that is not referenced', () => {
     expect(reached('tests/A/Use.fs', 'use2')).toEqual([]);
   });
 });
+
+describe('F# calls of a type that has methods the project does not declare', () => {
+  const calls = indexed({
+    'App.fs': `module App
+open System.IO
+open System.Text
+type StringBuilder with
+    member sb.Append(x: int64, y: string) = sb
+type Writer() =
+    inherit StringWriter()
+    member _.WriteLine(x: int64) = ()
+    member _.WriteLine(x: int, y: int) = ()
+type Plain() =
+    member _.Equals(x: int64) = true
+    member _.ToString(x: int) = "x"
+type Shown() =
+    override _.ToString() = "shown"
+let append (sb: StringBuilder) = sb.Append(1, "s")
+let converted (w: Writer) = w.WriteLine 1
+let exact (w: Writer) = w.WriteLine 1L
+let impossible (w: Writer) = w.WriteLine "s"
+let shown (p: Plain) = p.ToString()
+let equal (p: Plain) = p.Equals("s")
+let equalNumber (p: Plain) = p.Equals(1L)
+let overridden (s: Shown) = s.ToString()
+`,
+  });
+
+  it('are one of what the call may mean, where it takes an argument only converted', () => {
+    expect(calls('App.fs', 'append')).toEqual(['Append@5 one of 2']);
+    expect(calls('App.fs', 'converted')).toEqual(['WriteLine@8 one of 2']);
+  });
+
+  it('are not what it means where a method of the project takes the arguments as they are', () => {
+    expect(calls('App.fs', 'exact')).toEqual(['WriteLine@8']);
+  });
+
+  it('are what it means where no method of the project takes them', () => {
+    expect(calls('App.fs', 'impossible')).toEqual([]);
+  });
+
+  it('are the ones of System.Object for every type', () => {
+    expect(calls('App.fs', 'shown')).toEqual([]);
+    expect(calls('App.fs', 'equal')).toEqual([]);
+    expect(calls('App.fs', 'equalNumber')).toEqual(['Equals@11']);
+    expect(calls('App.fs', 'overridden')).toEqual(['ToString@14']);
+  });
+});
+
+describe('F# calls of what extends a base type', () => {
+  const calls = indexed({
+    'App.fs': `module App
+type Der() =
+    member _.Walk(x: obj) = 1
+type Der2() =
+    inherit Der()
+type Der3() =
+    inherit System.IO.StringWriter()
+[<AutoOpen>]
+module Extensions =
+    type Der with
+        member _.Walk(x: int) = 2
+        member _.Fresh(x: string) = 3
+    type System.IO.StringWriter with
+        member _.Shout(x: string) = 4
+    type System.Object with
+        member _.Anything() = 5
+let walk (d: Der2) = d.Walk 1
+let fresh (d: Der2) = d.Fresh "s"
+let shout (d: Der3) = d.Shout "s"
+let anything (d: Der2) = d.Anything()
+`,
+  });
+
+  it('are found on a value of a type that inherits it', () => {
+    expect(calls('App.fs', 'walk')).toEqual(['Walk@11']);
+    expect(calls('App.fs', 'fresh')).toEqual(['Fresh@12']);
+    expect(calls('App.fs', 'shout')).toEqual(['Shout@14']);
+    expect(calls('App.fs', 'anything')).toEqual(['Anything@16']);
+  });
+});
+
+describe('F# declarations marked `internal`', () => {
+  const friendly = (assembly: string): string =>
+    `module Shop.${assembly}\n[<assembly: System.Runtime.CompilerServices.InternalsVisibleTo("App")>]\ndo ()\ntype T() =\n  member internal _.M(x: int) = "int"\n  member _.M(x: obj) = "obj"\n`;
+  const calls = indexed({
+    'Lib/Lib.fsproj': project(['Lib.fs', 'Own.fs']),
+    'Lib/Lib.fs': `module Shop.Lib
+type T() =
+  member internal _.M(x: int) = "int"
+  member _.M(x: obj) = "obj"
+[<AutoOpen>]
+module Shown =
+  let pick x = x
+[<AutoOpen>]
+module Hidden =
+  let internal pick x = x
+module internal Inner =
+  let deep x = x
+`,
+    'Lib/Own.fs': 'module Shop.Own\nlet own () = Shop.Lib.T().M 1\nlet ownDeep () = Shop.Lib.Inner.deep 1\n',
+    'Friend/Friend.fsproj': project(['Friend.fs']),
+    'Friend/Friend.fs': friendly('Friend'),
+    'Listed/Listed.fsproj': '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><Compile Include="Listed.fs" /><InternalsVisibleTo Include="App" /></ItemGroup></Project>',
+    'Listed/Listed.fs': friendly('Listed').replace(/\[<assembly.*\n.*\n/, ''),
+    'Other/Other.fsproj': project(['Other.fs']),
+    'Other/Other.fs': friendly('Other').replace('"App"', '"Else"'),
+    'App/App.fsproj': project(['App.fs'], ['../Lib/Lib.fsproj', '../Friend/Friend.fsproj', '../Listed/Listed.fsproj', '../Other/Other.fsproj']),
+    'App/App.fs': `module App
+open Shop.Lib
+let foreign () = Shop.Lib.T().M 1
+let picked () = pick 1
+let deep () = Shop.Lib.Inner.deep 1
+let friend () = Shop.Friend.T().M 1
+let listed () = Shop.Listed.T().M 1
+let other () = Shop.Other.T().M 1
+`,
+  }, ({ filePath, startLine }) => `${filePath}@${startLine}`);
+
+  it('are seen by the project that declares them', () => {
+    expect(calls('Lib/Own.fs', 'own')).toEqual(['Lib/Lib.fs@3']);
+    expect(calls('Lib/Own.fs', 'ownDeep')).toEqual(['Lib/Lib.fs@12']);
+  });
+
+  it('are not seen by another', () => {
+    expect(calls('App/App.fs', 'foreign')).toEqual(['Lib/Lib.fs@4']);
+    expect(calls('App/App.fs', 'picked')).toEqual(['Lib/Lib.fs@7']);
+    expect(calls('App/App.fs', 'deep')).toEqual([]);
+    expect(calls('App/App.fs', 'other')).toEqual(['Other/Other.fs@6']);
+  });
+
+  it('are seen by one their own names in `InternalsVisibleTo`', () => {
+    expect(calls('App/App.fs', 'friend')).toEqual(['Friend/Friend.fs@5']);
+    expect(calls('App/App.fs', 'listed')).toEqual(['Listed/Listed.fs@3']);
+  });
+});
+
+describe('C# declarations F# code does not see', () => {
+  const shop = (assembly: string, attribute = ''): string => `using System.Runtime.CompilerServices;
+${attribute}
+namespace ${assembly};
+public class T {
+  private int Hidden(int x) => 1;
+  public int Hidden(object x) => 2;
+  internal int Own(int x) => 1;
+  public int Own(object x) => 2;
+  int Unmarked(int x) => 1;
+  public int Unmarked(object x) => 2;
+}
+`;
+  const empty = '<Project Sdk="Microsoft.NET.Sdk" />\n';
+  const calls = indexed({
+    'Lib/Lib.csproj': empty,
+    'Lib/T.cs': shop('Lib'),
+    'Lib/Parts.cs': 'namespace Lib;\npublic partial class Parts {\n  public int First() => 1;\n}\n',
+    'Lib/Rest.cs': 'namespace Lib;\npartial class Parts {\n  public int Second() => 1;\n}\n',
+    'Friend/Friend.csproj': empty,
+    'Friend/T.cs': shop('Friend', '[assembly: System.CLSCompliant(true), InternalsVisibleTo("App, PublicKey=00")]'),
+    'Listed/Listed.csproj': '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo"><_Parameter1>App</_Parameter1></AssemblyAttribute></ItemGroup></Project>\n',
+    'Listed/T.cs': shop('Listed'),
+    'App/App.fsproj': project(['App.fs'], ['../Lib/Lib.csproj', '../Friend/Friend.csproj', '../Listed/Listed.csproj']),
+    'App/App.fs': `module App
+let hidden (t: Lib.T) = t.Hidden 1
+let unmarked (t: Lib.T) = t.Unmarked 1
+let own (t: Lib.T) = t.Own 1
+let friend (t: Friend.T) = t.Own 1
+let listed (t: Listed.T) = t.Own 1
+let second (t: Lib.Parts) = t.Second()
+`,
+  }, ({ filePath, startLine }) => `${filePath}@${startLine}`);
+
+  it('are not what a call means: `private` ones', () => {
+    expect(calls('App/App.fs', 'hidden')).toEqual(['Lib/T.cs@6']);
+    expect(calls('App/App.fs', 'unmarked')).toEqual(['Lib/T.cs@10']);
+  });
+
+  it('are not what a call means: `internal` ones, but of an assembly that shows them', () => {
+    expect(calls('App/App.fs', 'own')).toEqual(['Lib/T.cs@8']);
+    expect(calls('App/App.fs', 'friend')).toEqual(['Friend/T.cs@7']);
+    expect(calls('App/App.fs', 'listed')).toEqual(['Listed/T.cs@7']);
+  });
+
+  it('are none of a type one part of which is `public`', () => {
+    expect(calls('App/App.fs', 'second')).toEqual(['Lib/Rest.cs@3']);
+  });
+});
+
+describe('F# files that declare no module', () => {
+  const calls = indexed({
+    'tool.fsx': `type Base() =
+    member _.Run(x: int) = 1
+type Der() =
+    inherit Base()
+    member _.Run(x: int64) = 2
+    member this.Speak() = this.Run 1
+let helper x = x
+module Inner =
+    let nested () = helper 1
+type Uses() =
+    member _.Go() = helper 1
+let run () = Der().Run 1
+let inner () = Inner.nested ()
+`,
+  });
+
+  it('are read as the module F# makes of them', () => {
+    expect(calls('tool.fsx', 'run').filter((c) => c.startsWith('Run'))).toEqual(['Run@2']);
+    expect(calls('tool.fsx', 'Speak')).toEqual(['Run@2']);
+    expect(calls('tool.fsx', 'nested')).toEqual(['helper@7']);
+    expect(calls('tool.fsx', 'Go')).toEqual(['helper@7']);
+    expect(calls('tool.fsx', 'inner')).toEqual(['nested@9']);
+    expect(calls('tool.fsx', 'Der', 'extends')).toEqual(['Base@1']);
+  });
+});
+
+describe('F# names that a local value takes', () => {
+  const calls = indexed({
+    'App.fs': `module App
+type S =
+    static member M(x: int) = 1
+    static member M(x: string) = 2
+    static member M(x: int * string) = 3
+type U =
+    | X of (int * string)
+    | Y of int * string
+let s = 1
+let inList () = [ for s in ["x"] -> S.M s ]
+let inArray () = [| for s in ["x"] -> S.M s |]
+let inSeq () = seq { for s in ["x"] -> S.M s }
+let overStruct () =
+    let struct (s, _) = struct ("a", 1)
+    S.M s
+let ofTuple u =
+    match u with
+    | X (a, b) -> S.M b
+    | Y (a, b) -> S.M b
+let whole u =
+    match u with
+    | X a -> S.M a
+    | Y _ -> 0
+`,
+  });
+
+  it('are not the module\'s', () => {
+    for (const name of ['inList', 'inArray', 'inSeq', 'overStruct']) {
+      expect(calls('App.fs', name).filter((c) => c.startsWith('M@'))).toEqual(['M@3 one of 3', 'M@4 one of 3', 'M@5 one of 3']);
+    }
+  });
+
+  it('hold what the pattern takes out of a case\'s one field', () => {
+    expect(calls('App.fs', 'ofTuple').filter((c) => c.startsWith('M@'))).toEqual(['M@4', 'M@4']);
+    expect(calls('App.fs', 'whole').filter((c) => c.startsWith('M@'))).toEqual(['M@5']);
+  });
+});
+
+describe('F# declarations written for more than one build', () => {
+  const calls = indexed({
+    'App.fsproj': `<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>
+<Compile Include="Net6.fs" Condition="'$(TargetFramework)' == 'net6.0'" /><Compile Include="Net10.fs" Condition="'$(TargetFramework)' == 'net10.0'" />
+<Compile Include="App.fs" /></ItemGroup></Project>`,
+    'Net6.fs': 'module Clock\nlet now () = 6\n',
+    'Net10.fs': 'module Clock\nlet now () = 10\n',
+    'App.fs': `module App
+#if FABLE
+type IRow =
+    abstract Next: unit -> int
+#else
+type IRow =
+    abstract Next: unit -> int
+#endif
+#if FAST
+let cycle x = x + 1
+#else
+let cycle x = x
+#endif
+let twice x = 1
+let twice x = 2
+#if FABLE
+type Rows =
+    abstract Walk: unit -> int
+#else
+type Rows = System.Collections.Generic.IAsyncEnumerable<int>
+type System.Collections.Generic.IAsyncEnumerable<'T> with
+    member _.Walk() = 1
+#endif
+let walked (r: Rows) = r.Walk()
+let next (r: IRow) = r.Next()
+let cycled () = cycle 1
+let shadowed () = twice 1
+let timed () = Clock.now ()
+`,
+  }, ({ filePath, startLine }) => `${filePath}@${startLine}`);
+
+  it('are all what a name means, in the branches of an `#if`', () => {
+    expect(calls('App.fs', 'next')).toEqual(['App.fs@4', 'App.fs@7']);
+    expect(calls('App.fs', 'cycled')).toEqual(['App.fs@10', 'App.fs@12']);
+    expect(calls('App.fs', 'walked')).toEqual(['App.fs@18', 'App.fs@22']);
+  });
+
+  it('are the last one where one follows the other', () => {
+    expect(calls('App.fs', 'shadowed')).toEqual(['App.fs@15']);
+  });
+
+  it('are one of so many where they are files of one project', () => {
+    expect(calls('App.fs', 'timed')).toEqual(['Net10.fs@2 one of 2', 'Net6.fs@2 one of 2']);
+  });
+});
+
+describe('F# modules beside a type of their name', () => {
+  const calls = indexed({
+    'Bag.fsx': 'type Bag = Bag of int with\n  static member Make x = Bag x\n',
+    'App.fsproj': project(['Shop.fs']),
+    'Shop.fs': `module Shop
+let map f x = 0
+type Box = { Value: int }
+module Box =
+    let map f b = 1
+    let twice b = map id (map id b)
+type Box with
+    member b.Mapped = map id b
+    member b.Through = Box.map id b
+`,
+  });
+
+  it('are not around what the type holds', () => {
+    expect(calls('Shop.fs', 'twice')).toEqual(['map@5', 'map@5']);
+    expect(calls('Shop.fs', 'Mapped')).toEqual(['map@2']);
+    expect(calls('Shop.fs', 'Through')).toEqual(['map@5']);
+  });
+
+  it('are not a script\'s own, which is around all it holds', () => {
+    expect(calls('Bag.fsx', 'Make')).toEqual(['Bag@1']);
+  });
+});
+
+describe('F# modules opened by themselves', () => {
+  const calls = indexed({
+    'App.fsproj': project(['Z.fs', 'A.fs', 'App.fs']),
+    'Z.fs': 'namespace Shop\n[<AutoOpen>]\nmodule First =\n  let pick x = 1\n',
+    'A.fs': 'namespace Shop\n[<AutoOpen>]\nmodule Second =\n  let pick x = 2\n',
+    'App.fs': 'module App\nopen Shop\nlet picked () = pick 1\n',
+  }, ({ filePath, startLine }) => `${filePath}@${startLine}`);
+
+  it('shadow one another in the order the project compiles them', () => {
+    expect(calls('App.fs', 'picked')).toEqual(['A.fs@4']);
+  });
+});
+
+describe('F# files a project takes by a pattern', () => {
+  const calls = indexed({
+    'Lib/Lib.fsproj': project(['AssemblyInfo.fs', 'Log.fs']),
+    'Lib/AssemblyInfo.fs': 'module AssemblyInfo\nlet version = 1\n',
+    'Lib/Log.fs': 'module Common\nlet helper x = x\n',
+    'App/App.fsproj': project(['Samples/*.fs" Exclude="Samples/Old.fs;Samples/None.fs', 'App.fs']),
+    'App/Samples/Old.fs': 'module Samples\nlet first x = x + 1\n',
+    'App/Samples/First.fs': 'module Samples\nlet first x = x\n',
+    'App/Samples/Second.fs': 'module MoreSamples\nlet second x = x\n',
+    'App/App.fs': 'module App\nlet unseen () = Common.helper 1\nlet seen () = Samples.first 1\nlet seenToo () = MoreSamples.second 1\n',
+  });
+
+  it('are those the pattern names, and no others', () => {
+    expect(calls('App/App.fs', 'seen')).toEqual(['first@2']);
+    expect(calls('App/App.fs', 'seenToo')).toEqual(['second@2']);
+    expect(calls('App/App.fs', 'unseen')).toEqual([]);
+  });
+});

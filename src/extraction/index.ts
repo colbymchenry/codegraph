@@ -4030,13 +4030,13 @@ export class ExtractionOrchestrator {
   }
 
   /**
-   * Re-open the F# references a choice between overloads decided, outside
-   * `resolved` (files whose references were just resolved): the choice rests
-   * on what the types of the arguments are and inherit, which any F# or C#
-   * file can declare. The files they are in.
+   * Re-open the F# references to members of types, outside `resolved` (files
+   * whose references were just resolved): which member one means rests on what
+   * the types of the value and of the arguments are and inherit, which any F#
+   * or C# file can declare. The files they are in.
    */
-  resurrectFsharpOverloadEdges(resolved: ReadonlySet<string>): string[] {
-    const { names, edges } = this.queries.getOverloadEdges('fsharp', ['fsharp', 'csharp']);
+  resurrectFsharpMemberEdges(resolved: ReadonlySet<string>): string[] {
+    const { names, edges } = this.queries.getMemberEdges('fsharp', ['fsharp', 'csharp']);
     const reopened = edges.filter((e) => !resolved.has(e.sourceFilePath));
     const files = new Set(reopened.map((e) => e.sourceFilePath));
     this.reopenEdges(reopened);
