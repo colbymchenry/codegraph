@@ -430,8 +430,10 @@ export async function initGrammars(): Promise<void> {
  * after the first); we vendor the upstream ABI-15 wasm instead. C#: the
  * tree-sitter-wasms build (ABI 13) has no primary-constructor support and
  * parses `class Foo(...)` as an ERROR that swallows the whole class (#237); we
- * vendor the upstream ABI-15 tree-sitter-c-sharp 0.23.5 wasm, which parses
- * primary constructors natively. Terraform: tree-sitter-wasms does not ship
+ * vendor tree-sitter-c-sharp 0.23.5 (ABI 15), which parses primary constructors
+ * natively, with a patch that lets `*` stand before any unary expression
+ * (`*(p + 1)`, `*p++ = x`) and a call be assigned to (`F(ref x) = v`;
+ * docs/grammars/tree-sitter-csharp.md). Terraform: tree-sitter-wasms does not ship
  * HCL/Terraform at all, so we vendor the prebuilt tree-sitter-terraform.wasm
  * from @tree-sitter-grammars/tree-sitter-hcl 1.2.0 (Apache-2.0) —
  * byte-identical to the npm package's artifact. ArkTS: tree-sitter-wasms

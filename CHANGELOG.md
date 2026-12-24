@@ -241,6 +241,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A number, boolean, or object in the `extends` setting of a TypeScript or JavaScript project no longer stops indexing.
 - Looking up a function again right after an edit no longer shows another function’s code under its name.
 - Opening or initializing a project preserves linked ignore files in the index directory and leaves their targets untouched.
+- In C#, a class with pointer code such as `*(p + 1)`, `*(int*)p` or `*p++ = x` no longer loses its methods from the index, and a call that is dereferenced or assigned to, like `*reader.Next()` or `Unsafe.Add(ref x, i) = v`, now links to its method.
 
 ## [1.6.7] - 2026-11-30
 

@@ -58,7 +58,6 @@ dependencies = [
  "tree-sitter",
  "tree-sitter-arkts",
  "tree-sitter-c",
- "tree-sitter-c-sharp",
  "tree-sitter-cpp",
  "tree-sitter-erlang",
  "tree-sitter-go",
@@ -521,16 +520,6 @@ name = "tree-sitter-c"
 version = "0.24.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a9b2eb57a55fed6b00812912e730b7a275cf4fe98bfd6a5d76263d4438371728"
-dependencies = [
- "cc",
- "tree-sitter-language",
-]
-
-[[package]]
-name = "tree-sitter-c-sharp"
-version = "0.23.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1aac67f1ad71de1d6d39708d34811081c26dfa495658de6c14c34200849357c"
 dependencies = [
  "cc",
  "tree-sitter-language",

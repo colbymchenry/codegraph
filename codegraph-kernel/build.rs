@@ -191,6 +191,29 @@ fn main() {
     swift.compile("tree-sitter-swift");
     println!("cargo:rerun-if-changed=grammars/swift");
 
+    // C# grammar — vendored C. The crates.io tree-sitter-c-sharp 0.23.5
+    // tarball (tag v0.23.5, cac6d5fb) with docs/grammars/tree-sitter-csharp.patch
+    // on its grammar.js, regenerated: 0.23.5 takes only an lvalue after `*`, so
+    // `*(p + 1)`, `*(int*)p` and `*p++ = x` are errors that can take the
+    // whole class with them, and so is an assignment to a call (`F(x) = v`). src/extraction/wasm/tree-sitter-c_sharp.wasm is
+    // built from the same files (docs/grammars/tree-sitter-csharp.md).
+    // scanner.c is the tarball's, unchanged:
+    //   parser.c  7640f8cb0db5c3c00856122a3e080ce556ee6335cf0e17c6392b0d9553d68a39
+    //   scanner.c 00920daa0fdf3050d441475e8effe996b60ee8acc1bdbcbbc4c83d56a6987705
+    // Flags crib the tarball's own bindings/rust/build.rs (c11). parser.c is
+    // ~31 MB.
+    let mut csharp = c_build();
+    csharp.std("c11");
+    csharp.include("grammars/csharp");
+    csharp.file("grammars/csharp/parser.c");
+    csharp.file("grammars/csharp/scanner.c");
+    csharp.flag_if_supported("-Wno-unused-parameter");
+    csharp.flag_if_supported("-Wno-unused-but-set-variable");
+    csharp.flag_if_supported("-Wno-trigraphs");
+    csharp.flag_if_supported("-utf-8"); // msvc
+    csharp.compile("tree-sitter-c-sharp");
+    println!("cargo:rerun-if-changed=grammars/csharp");
+
     // Ruby grammar — vendored C. The crates.io tree-sitter-ruby 0.23.1
     // tarball's src/ (tag v0.23.1, 71bd32fb76), with scanner.c based on
     // upstream commit ad907a69da0c8a4f7a943a7fe012712208da6dee ("scanner: fix

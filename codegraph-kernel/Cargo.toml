@@ -37,10 +37,12 @@ tree-sitter-go = "0.23"
 tree-sitter-c = "=0.24.2"
 tree-sitter-cpp = "=0.23.4"
 tree-sitter-rust = "=0.24.2"
-# csharp: the vendored wasm (#717) predates the kernel and was verified
-# table-identical to this crate's tarball (ABI 15, STATE_COUNT 8053, node-kind
-# and field tables — csharp checklist header). Bump crate + wasm together.
-tree-sitter-c-sharp = "=0.23.5"
+# csharp: NOT a crate dep — the kernel compiles tree-sitter-c-sharp 0.23.5's
+# grammar itself (grammars/csharp, build.rs), regenerated with the patch that
+# lets `*` stand before any unary expression and a call be assigned to, which
+# the crate cannot carry
+# (docs/grammars/tree-sitter-csharp.md). The vendored wasm is built from the
+# same files.
 # ruby: NOT a crate dep — the kernel compiles tree-sitter-ruby 0.23.1's
 # tarball src/ itself (grammars/ruby, build.rs), with upstream's scanner fix
 # for a heredoc word of 256 characters or more (ad907a69, in no release yet;
