@@ -1065,10 +1065,12 @@ program
 async function rebuildIndex(projectPath: string, options: { quiet?: boolean; verbose?: boolean }): Promise<void> {
   const {
     tryAcquireWriterLock, releaseWriterLock, writerLockHeldMessage,
-    acquireWriterLockForRebuild, rebuildHandoverWaitMs, writerBlockingRebuild,
+    acquireWriterLockForRebuild, rebuildHandoverWaitMs, writerBlockingRebuild, rebuildLockHolder,
   } = await import('../mcp/writer-lock');
   const rebuild = tryAcquireWriterLock(projectPath, 'rebuild', 'rebuild.pid');
-  if (rebuild.kind === 'taken') throw new Error('Another index rebuild is already in progress.');
+  if (rebuild.kind === 'taken') {
+    throw new Error(`Another index rebuild is already in progress: ${rebuildLockHolder(projectPath)}.`);
+  }
   try {
     // A live MCP daemon keeps SQLite handles open. Verify it by its socket
     // before stopping it so a stale pidfile can never signal another process.
@@ -2695,8 +2697,15 @@ program
       }
       const { clearStaleDaemonArtifacts } = await import('../mcp/daemon-registry');
       removed = await clearStaleDaemonArtifacts(projectPath) || removed;
+      // A killed `codegraph index` leaves rebuild.pid behind (#3839); a running one keeps it.
+      const { clearStaleWriterLock, isRebuildInProgress, rebuildLockHolder } = await import('../mcp/writer-lock');
+      removed = clearStaleWriterLock(projectPath, 'rebuild.pid') || removed;
       if (removed) success('Removed stale lock artifacts. You can now run indexing again.');
-      else info(`No stale lock files found ${getGlyphs().dash} nothing to do`);
+      if (isRebuildInProgress(projectPath)) {
+        warn(`Left the rebuild lock, held by ${rebuildLockHolder(projectPath)}, which may be a running index rebuild. If none is, delete that file.`);
+      } else if (!removed) {
+        info(`No stale lock files found ${getGlyphs().dash} nothing to do`);
+      }
     } catch (err) {
       error(`Failed to remove lock: ${err instanceof Error ? err.message : String(err)}`);
       process.exit(1);

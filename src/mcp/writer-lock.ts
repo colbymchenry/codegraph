@@ -16,6 +16,8 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { getCodeGraphDir } from '../directory';
+import { inspectProcessSync, mayBeRebuild, type ProcessEvidence } from './process-identity';
+
 /** Signal-0 liveness (EPERM ⇒ alive). Local copy to avoid a daemon↔writer cycle. */
 function isProcessAlive(pid: number): boolean {
   try {
@@ -28,6 +30,50 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
+
+/**
+ * How long after a record was written its holder's process may seem to have
+ * started before it is taken for another process: room for the OS's
+ * whole-second answers.
+ */
+const PID_REUSE_MARGIN_MS = 10_000;
+
+/** How long an answer that did not show a reused PID stands before the OS is asked again. */
+const PID_RECHECK_MS = 60_000;
+
+/** What the OS has already said of a PID: the checks below run on every tool call during a rebuild. */
+const inspected = new Map<number, ProcessEvidence & { at: number }>();
+
+/**
+ * Whether the OS shows that `lock.pid` now belongs to another process (#3839):
+ * one that started after the record was written, and that cannot be a rebuild.
+ * The start alone is not enough. On Linux it is worked out from the wall clock,
+ * so a clock set forward during a rebuild would make the rebuild itself look
+ * newer than its record.
+ */
+function isPidReused(lock: WriterLockInfo): boolean {
+  if (lock.startedAt <= 0) return false;
+  const reused = (e: ProcessEvidence): boolean =>
+    e.startedMs !== null && e.startedMs > lock.startedAt + PID_REUSE_MARGIN_MS && !mayBeRebuild(e.commandLine);
+  let seen = inspected.get(lock.pid);
+  // What shows a reused PID holds for good: a later owner of the PID started later still.
+  if (seen && (reused(seen) || Date.now() - seen.at < PID_RECHECK_MS)) return reused(seen);
+  seen = { ...inspectProcessSync(lock.pid), at: Date.now() };
+  if (inspected.size >= 64) inspected.clear();
+  inspected.set(lock.pid, seen);
+  return reused(seen);
+}
+
+/**
+ * Whether the process a record names is still there to hold the lock: it is
+ * running and, for a rebuild's record, is not another process that was given
+ * the same PID since. A rebuild has no socket to prove itself with, and a
+ * killed one leaves its records behind (#3839). What the OS won't say counts
+ * as still held.
+ */
+export function isLockHolderAlive(lock: WriterLockInfo): boolean {
+  return isProcessAlive(lock.pid) && !(lock.mode === 'rebuild' && isPidReused(lock));
+}
 
 /** Absolute path to the writer pid lockfile for `projectRoot`. */
 export function getWriterPidPath(projectRoot: string, lockName: 'writer.pid' | 'rebuild.pid' = 'writer.pid'): string {
@@ -128,27 +174,35 @@ export function tryAcquireWriterLock(
   };
 
   let result = attempt();
-  if (result.kind === 'taken' && result.existing && result.existing.pid === process.pid) {
+  if (result.kind === 'taken' && result.existing && result.existing.pid === process.pid &&
+      isLockHolderAlive(result.existing)) {
     // Same process already holds it (daemon acquired before engine watch).
     return { kind: 'acquired', pidPath: result.pidPath, info: result.existing };
   }
   if (result.kind === 'taken') {
     const existing = result.existing;
-    if (!existing || existing.pid <= 0 || !isProcessAlive(existing.pid)) {
-      // Stale — clear (pid-verified) and retry once.
-      try {
-        const raw = fs.readFileSync(pidPath, 'utf8');
-        const cur = decodeWriterLockInfo(raw);
-        if (!cur || cur.pid === existing?.pid) {
-          if (!cur || cur.pid <= 0 || !isProcessAlive(cur.pid)) {
-            fs.unlinkSync(pidPath);
-          }
-        }
-      } catch { /* ENOENT ok */ }
+    if (!existing || existing.pid <= 0 || !isLockHolderAlive(existing)) {
+      clearStaleWriterLock(projectRoot, lockName);
       result = attempt();
     }
   }
   return result;
+}
+
+/**
+ * Remove a lock record whose holder is gone, read again just before so that a
+ * live holder's is never taken. Returns whether one was removed.
+ */
+export function clearStaleWriterLock(projectRoot: string, lockName: 'writer.pid' | 'rebuild.pid' = 'writer.pid'): boolean {
+  const pidPath = getWriterPidPath(projectRoot, lockName);
+  try {
+    const cur = decodeWriterLockInfo(fs.readFileSync(pidPath, 'utf8'));
+    if (cur && cur.pid > 0 && isLockHolderAlive(cur)) return false;
+    fs.unlinkSync(pidPath);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -285,18 +339,24 @@ export function writerLockHeldMessage(
  * agent that has just run the rebuild often calls a tool right away.
  */
 export class RebuildInProgressError extends Error {
-  constructor() {
+  constructor(holder?: string) {
     super(
       "This project's CodeGraph index is being rebuilt (`codegraph index`); the rebuild is in progress, " +
       'so this call was not answered. Ask again in a few seconds: once the rebuild finishes, answers come ' +
-      'from the rebuilt index.'
+      'from the rebuilt index.' + (holder ? ` The rebuild lock is held by ${holder}.` : '')
     );
     this.name = 'RebuildInProgressError';
   }
 }
 
+/** Who holds the rebuild lock and in which file, for an error someone has to act on. */
+export function rebuildLockHolder(root: string): string {
+  const pid = readWriterLock(root, 'rebuild.pid')?.pid;
+  return `${pid ? `PID ${pid}` : 'another process'} (${getWriterPidPath(root, 'rebuild.pid')})`;
+}
+
 export function assertNoRebuild(root: string): void {
-  if (isRebuildInProgress(root)) throw new RebuildInProgressError();
+  if (isRebuildInProgress(root)) throw new RebuildInProgressError(rebuildLockHolder(root));
 }
 
 /**
@@ -322,7 +382,7 @@ export function writerBlockingRebuild(root: string): WriterLockInfo | null {
 /** Whether another live process holds the project's rebuild lock (`codegraph index`). */
 export function isRebuildInProgress(root: string): boolean {
   const lock = readWriterLock(root, 'rebuild.pid');
-  return !!lock && lock.pid !== process.pid && isProcessAlive(lock.pid);
+  return !!lock && lock.pid !== process.pid && isLockHolderAlive(lock);
 }
 
 /**
@@ -335,7 +395,7 @@ export function isRebuildInProgress(root: string): boolean {
 export function isRebuildRunning(root: string): boolean {
   if (isRebuildInProgress(root)) return true;
   const writer = readWriterLock(root);
-  return !!writer && writer.mode === 'rebuild' && writer.pid !== process.pid && isProcessAlive(writer.pid);
+  return !!writer && writer.mode === 'rebuild' && writer.pid !== process.pid && isLockHolderAlive(writer);
 }
 
 /**

@@ -197,7 +197,7 @@ describe('the rebuild waits for a server to step aside', () => {
     const rebuild = liveProcess();
     writeWriterLock(root, rebuild.pid!, 'rebuild');
     expect(isRebuildRunning(root)).toBe(true);
-    fs.writeFileSync(getWriterPidPath(root, 'rebuild.pid'), JSON.stringify({ pid: rebuild.pid, mode: 'rebuild', startedAt: 1 }) + '\n');
+    fs.writeFileSync(getWriterPidPath(root, 'rebuild.pid'), JSON.stringify({ pid: rebuild.pid, mode: 'rebuild', startedAt: Date.now() }) + '\n');
     fs.unlinkSync(getWriterPidPath(root));
     expect(isRebuildRunning(root)).toBe(true);
   });

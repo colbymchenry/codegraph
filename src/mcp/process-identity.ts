@@ -14,9 +14,13 @@
  * Lookups are bounded and best-effort. What the OS won't say is `null`, and
  * `null` is never evidence either way: such a holder stays `unknown`, and its
  * lock is kept.
+ *
+ * The rebuild lock (#3839), whose holder is no server, is judged by two things
+ * together: a process that started after the lock was written did not write it,
+ * and the command line guards that against a clock that has been set since.
  */
 
-import { execFile } from 'child_process';
+import { execFile, execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -60,6 +64,94 @@ function query(file: string, args: string[]): Promise<string | null> {
 
 function windowsTool(...parts: string[]): string {
   return path.join(process.env.SystemRoot || process.env.windir || 'C:\\Windows', 'System32', ...parts);
+}
+
+/** {@link query}, blocking: for the lock checks, which are synchronous. */
+function querySync(file: string, args: string[]): string | null {
+  try {
+    return execFileSync(file, args, {
+      encoding: 'utf8', timeout: lookupTimeoutMs(), windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * What a rebuild lock check reads of a process: when it started, in epoch
+ * milliseconds to the second or so, and its command line. Null where the OS
+ * won't say.
+ */
+export interface ProcessEvidence {
+  startedMs: number | null;
+  commandLine: string | null;
+}
+
+/** Linux counts a process's start in ticks of 1/100 s since boot (USER_HZ). */
+const LINUX_TICKS_PER_SECOND = 100;
+
+function inspectLinuxProcess(pid: number): ProcessEvidence {
+  const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+  // Field 22. The command name, field 2, may hold spaces and parentheses, so
+  // count from its closing one; field 3 follows it.
+  const ticks = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]);
+  const boot = /^btime (\d+)$/m.exec(fs.readFileSync('/proc/stat', 'utf8'));
+  return {
+    startedMs: boot && Number.isFinite(ticks) ? (Number(boot[1]) + ticks / LINUX_TICKS_PER_SECOND) * 1000 : null,
+    commandLine: describeLinuxProcess(pid).commandLine,
+  };
+}
+
+function inspectWindowsProcess(pid: number): ProcessEvidence {
+  const script =
+    "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; " +
+    `$p = Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}'; ` +
+    'if ($p) { [Console]::Out.Write((ConvertTo-Json -Compress @{ ' +
+    'startedMs = ([DateTimeOffset]$p.CreationDate).ToUnixTimeMilliseconds(); commandLine = $p.CommandLine })) }';
+  const json = querySync(windowsTool('WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    ['-NoProfile', '-NonInteractive', '-NoLogo', '-Command', script]);
+  const found = json?.trim() ? JSON.parse(json) as { startedMs?: unknown; commandLine?: unknown } : {};
+  return {
+    startedMs: typeof found.startedMs === 'number' ? found.startedMs : null,
+    commandLine: typeof found.commandLine === 'string' && found.commandLine.trim() ? found.commandLine : null,
+  };
+}
+
+/** macOS and the BSDs: `ps` gives the time since the start as `[[dd-]hh:]mm:ss`. */
+function inspectPsProcess(pid: number): ProcessEvidence {
+  const line = querySync('ps', ['-ww', '-o', 'etime=', '-o', 'args=', '-p', String(pid)])?.trim() ?? '';
+  const found = /^(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)(?:\s+(.*))?$/.exec(line);
+  if (!found) return { startedMs: null, commandLine: null };
+  const [days, hours, minutes, seconds] = found.slice(1, 5).map((part) => Number(part ?? 0));
+  return {
+    startedMs: Date.now() - ((((days! * 24 + hours!) * 60) + minutes!) * 60 + seconds!) * 1000,
+    commandLine: found[5]?.trim() || null,
+  };
+}
+
+/**
+ * {@link ProcessEvidence} on process `pid`. Linux reads `/proc`; elsewhere it
+ * runs a command and waits for it, so a caller on a hot path keeps the answer.
+ * Never throws.
+ */
+export function inspectProcessSync(pid: number): ProcessEvidence {
+  try {
+    if (Number.isSafeInteger(pid) && pid > 0) {
+      if (process.platform === 'linux') return inspectLinuxProcess(pid);
+      if (process.platform === 'win32') return inspectWindowsProcess(pid);
+      return inspectPsProcess(pid);
+    }
+  } catch { /* gone, or withheld */ }
+  return { startedMs: null, commandLine: null };
+}
+
+/**
+ * Whether a process could be the rebuild behind a lock: its command line names
+ * CodeGraph and is no MCP server's, which never rebuilds. One the OS won't show
+ * could be.
+ */
+export function mayBeRebuild(commandLine: string | null): boolean {
+  return commandLine === null || (/codegraph/i.test(commandLine) && !isCodeGraphServerCommandLine(commandLine));
 }
 
 async function describeWindowsProcess(pid: number): Promise<ProcessDescription> {
