@@ -500,3 +500,112 @@ it('preserves a foreign writer and the existing database', async () => {
     expect(fs.readFileSync(path.join(root, '.codegraph/codegraph.db'))).toEqual(before);
   } finally { releaseWriterLock(root); }
 }, 30000);
+
+/** Preload that stops a `codegraph index` or `init` in the middle until the test lets it go on. */
+const HOLD_INDEX = path.resolve(__dirname, 'fixtures/hold-index.cjs');
+
+/** Where a held index says it is held, and waits to be let go: beside the project. */
+function holdFile(): string {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cg-rebuild-hold-')));
+  extraDirs.push(dir);
+  return path.join(dir, 'hold');
+}
+
+/** Start a server on `root` while the project is being indexed, and return its answers' text. */
+async function startDuringIndex(serverEnv: NodeJS.ProcessEnv, preloads: string[] = []) {
+  const server = start(['serve', '--mcp', '--path', root], serverEnv, preloads);
+  let id = 0;
+  const request = async (method: string, params: unknown) => {
+    send(server, ++id, method, params);
+    const n = id;
+    await until(() => server.child.exitCode !== null || server.output().includes(`"id":${n}`), 30000);
+    expect(server.child.exitCode, server.errors()).toBeNull();
+    return response(server, n);
+  };
+  const ask = async (query: string, args: Record<string, unknown> = {}, tool = 'codegraph_explore'): Promise<string> => {
+    const reply = await request('tools/call', { name: tool, arguments: { ...(tool === 'codegraph_explore' ? { query } : {}), ...args } });
+    expectSuccessShaped(reply);
+    return reply.result.content[0].text;
+  };
+  await request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'rebuild-test', version: '1' } });
+  return { server, ask };
+}
+
+/** Every call is told of the rebuild, and nothing of the server's has the database open. */
+async function expectWaiting({ server, ask }: Awaited<ReturnType<typeof startDuringIndex>>, query: string): Promise<void> {
+  // Twice around the monitor's second, before and after it steps aside.
+  for (let round = 0; round < 2; round++) {
+    for (const answer of [await ask(query), await ask(query, { projectPath: root }), await ask(query, {}, 'codegraph_status')]) {
+      expect(answer).toContain('rebuild is in progress');
+      expect(answer).not.toContain(INDEX_VERSION_WARNING_PREFIX);
+    }
+    expect(databaseHandles(server.child.pid!) ?? []).toEqual([]);
+    expect(readWriterLock(root)?.pid).not.toBe(server.child.pid);
+    await new Promise(r => setTimeout(r, 1500));
+  }
+}
+
+/** With no call to prompt it, the server opens the project again and syncs an edit. */
+async function expectBackByItself({ server, ask }: Awaited<ReturnType<typeof startDuringIndex>>): Promise<void> {
+  await until(() => readWriterLock(root)?.pid === server.child.pid && readWriterLock(root)?.ready, 30000);
+  const synced = server.errors().split('Auto-synced').length;
+  fs.writeFileSync(path.join(root, 'later.ts'), 'export function addedAfterRebuild() {}\n');
+  await until(() => server.errors().split('Auto-synced').length > synced, 30000);
+  expect(await ask('addedAfterRebuild')).toContain('later.ts');
+  expect(server.child.exitCode).toBeNull();
+}
+
+/** `codegraph index` on `root`, stopped halfway; `finish` lets it go on and waits for it. */
+async function indexHeld(): Promise<{ child: ChildProcessWithoutNullStreams; finish: () => Promise<void> }> {
+  const hold = holdFile();
+  const index = start(['index', '--quiet'], { CODEGRAPH_PARALLEL_RESOLVE_MIN: '0', CG_TEST_HOLD: hold }, [HOLD_INDEX]);
+  await until(() => fs.existsSync(`${hold}.held`), 60000);
+  return { child: index.child, finish: async () => {
+    fs.writeFileSync(`${hold}.go`, '');
+    await until(() => index.child.exitCode !== null || index.child.signalCode !== null, 60000);
+  } };
+}
+
+it('a direct-mode server that starts while `codegraph index` runs answers with the guidance, and serves and watches once it is done', async () => {
+  fs.writeFileSync(path.join(root, 'app.ts'), 'export function originalSymbol() { return helperSymbol(); }\nexport function helperSymbol() {}\n');
+  const index = await indexHeld();
+  try {
+    const session = await startDuringIndex({ CODEGRAPH_NO_DAEMON: '1' });
+    await expectWaiting(session, 'originalSymbol');
+    expect(index.child.exitCode).toBeNull();
+    await index.finish();
+    expect(index.child.exitCode).toBe(0);
+    await expectBackByItself(session);
+    expect(await session.ask('originalSymbol')).toContain('function originalSymbol');
+  } finally { await index.finish(); }
+}, 120000);
+
+it('a direct-mode server that starts while `codegraph index` runs is not left waiting by one that is killed', async () => {
+  fs.writeFileSync(path.join(root, 'app.ts'), 'export function originalSymbol() { return helperSymbol(); }\nexport function helperSymbol() {}\n');
+  const index = await indexHeld();
+  try {
+    const session = await startDuringIndex({ CODEGRAPH_NO_DAEMON: '1' });
+    expect(await session.ask('originalSymbol')).toContain('rebuild is in progress');
+    index.child.kill('SIGKILL');
+    await index.finish();
+    // Its marker is still there, naming a process that is gone.
+    expect(readWriterLock(root, 'rebuild.pid')?.pid).toBe(index.child.pid);
+    await expectBackByItself(session);
+    expect(await session.ask('originalSymbol')).toContain('function originalSymbol');
+  } finally { await index.finish(); }
+  await rebuild();
+}, 120000);
+
+it('a launcher without a daemon that starts while `codegraph index` runs answers with the guidance, and serves once it is done', async () => {
+  fs.writeFileSync(path.join(root, 'app.ts'), 'export function originalSymbol() { return helperSymbol(); }\nexport function helperSymbol() {}\n');
+  const index = await indexHeld();
+  try {
+    // It has no engine to wait with: each call makes one, once the rebuild is over.
+    const session = await startDuringIndex({ CODEGRAPH_DAEMON_RETRY_MS: '0' }, [REFUSE_DAEMON_SPAWNS]);
+    await expectWaiting(session, 'originalSymbol');
+    await index.finish();
+    expect(index.child.exitCode).toBe(0);
+    expect(await session.ask('originalSymbol')).toContain('function originalSymbol');
+    await expectBackByItself(session);
+  } finally { await index.finish(); }
+}, 120000);

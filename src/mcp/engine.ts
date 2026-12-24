@@ -20,6 +20,7 @@ import { WslSharedIndexError } from '../db/wsl-shared-index';
 import { DatabaseOpenError, isDatabaseOpenFailure } from '../db/open-error';
 import type { NodeSqliteUnavailableError } from '../db/node-sqlite';
 import {
+  RebuildInProgressError,
   assertNoRebuild,
   getWriterPidPath,
   isRebuildInProgress,
@@ -48,10 +49,11 @@ const RETRY_SUBSCAN_TTL_MS = 5_000;
 /**
  * Why the default project failed to open, when a tool call should say so
  * rather than "no project loaded": the Windows/WSL shared index (#995), or an
- * index that exists but SQLite could not open, or no node:sqlite at all.
+ * index that exists but SQLite could not open, or no node:sqlite at all, or
+ * one another process is building right now.
  */
-function reportableOpenFailure(err: unknown): WslSharedIndexError | DatabaseOpenError | NodeSqliteUnavailableError | null {
-  return err instanceof WslSharedIndexError || isDatabaseOpenFailure(err) ? err : null;
+function reportableOpenFailure(err: unknown): WslSharedIndexError | DatabaseOpenError | NodeSqliteUnavailableError | RebuildInProgressError | null {
+  return err instanceof WslSharedIndexError || err instanceof RebuildInProgressError || isDatabaseOpenFailure(err) ? err : null;
 }
 
 export interface MCPEngineOptions {
@@ -158,6 +160,8 @@ export class MCPEngine {
   private handover: RebuildHandover | null = null;
   /** The writer slot this engine took again after a rebuild; released on stop. */
   private returnedWriterRoot: string | null = null;
+  /** The default project, when opening it met a rebuild: opened once that is over, without waiting for a call. */
+  private openAfterRebuild: string | null = null;
   private stopPromise: Promise<void> | null = null;
   // Off-loop read-tool pool. Workers each hold their own WAL read connections;
   // sessions without a default index open projects lazily via projectPath.
@@ -368,6 +372,7 @@ export class MCPEngine {
         try { this.cg.close(); } catch { /* ignore */ }
         this.cg = null;
       }
+      this.openAfterRebuild = null;
       assertNoRebuild(resolvedRoot);
       // Indexes an interrupted bulk load dropped are rebuilt off this thread
       // (#1887); the catch-up and tool calls wait for them.
@@ -388,6 +393,7 @@ export class MCPEngine {
       }
     } catch (err) {
       // Still failing — caller will try again on the next tool call.
+      if (err instanceof RebuildInProgressError) this.openAfterRebuild = resolvedRoot;
       this.toolHandler.setDefaultOpenFailure(reportableOpenFailure(err));
     }
   }
@@ -450,6 +456,14 @@ export class MCPEngine {
   private checkForRebuild(): void {
     // While the whole engine is aside it holds no project at all.
     if (this.closed || this.handover) return;
+    // Started during a rebuild, so the project never opened: open it now if
+    // that is over, or stop saying it runs if it left no index to open.
+    const waiting = this.openAfterRebuild;
+    if (waiting && !this.initPromise && !isRebuildRunning(waiting)) {
+      this.openAfterRebuild = null;
+      this.toolHandler.setDefaultOpenFailure(null);
+      this.retryInitializeSync(waiting);
+    }
     // The default project of a direct-mode or fallback engine.
     if (this.opts.rebuildHandover) {
       const root = this.cg?.getProjectRoot() ?? this.opts.rebuildHandover.root ?? this.writerLockRoot;
@@ -780,6 +794,7 @@ export class MCPEngine {
     // Opening a project, and the catch-up after it, is work (#3250).
     this.workBegins();
     try {
+      this.openAfterRebuild = null;
       assertNoRebuild(resolvedRoot);
       const opened = await loadCodeGraph().open(resolvedRoot, { readOnly: this.opts.readOnly });
       // Stepping aside for a rebuild that started while this opened: close it
@@ -793,6 +808,7 @@ export class MCPEngine {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       process.stderr.write(`[CodeGraph MCP] Failed to open project at ${resolvedRoot}: ${msg}\n`);
+      if (err instanceof RebuildInProgressError) this.openAfterRebuild = resolvedRoot;
       // The agent otherwise hears only "no project loaded" (#995).
       this.toolHandler.setDefaultOpenFailure(reportableOpenFailure(err));
     }
