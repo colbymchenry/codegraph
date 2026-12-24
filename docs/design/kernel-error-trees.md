@@ -449,7 +449,7 @@ compiler folds into constants, were searched for by name:
 | every other | nothing: a `char` is compared only with ASCII, with another `char`, through `memchr` / `memcmp` / `strcmp`, or holds a value under 0x80, and saved state is read back through an unsigned type | — |
 
 The other scanners: kotlin, lua, scala, swift, dart, nix, vbnet, cobol,
-cfscript, cfquery (vendored); arkts, c-sharp, cpp (its raw-string delimiter
+cfscript, cfquery, c-sharp (vendored); arkts, cpp (its raw-string delimiter
 is `wchar_t`), erlang, javascript, luau, php (its heredoc word is
 `int32_t`), python, r, rust, typescript and tsx (crates). c, go, java,
 pascal, solidity and objc have no scanner. Terraform's other `CHAR_MAX` test
