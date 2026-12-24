@@ -42,20 +42,21 @@ import { releaseCsharpUnits } from './csharp-syntax';
 import {
   csharpBasesOf, csharpMethodOf, csharpTypeConverts, csharpTypeParameterCount, csharpValueTypeOf, csharpYieldedType, type DeclaredBases,
 } from './dotnet-lookup';
-import { fsharpProjectFiles, isFsharpFileSeenByFsharp, vbRootNamespace } from './dotnet-projects';
-import { basicTypeNamed, FSHARP_BASIC_TYPES, fsharpTypeRules, UNKNOWN, type DotnetType } from './dotnet-type';
+import { fsharpProjectFiles, sightOfFsharp, vbRootNamespace } from './dotnet-projects';
+import { basicType, FSHARP_BASIC_TYPES, FSHARP_CORE_TYPES, fsharpTypeRules, knownTypeNamed, OPTION, UNKNOWN, type DotnetType, type FsharpTypeRules } from './dotnet-type';
 import { fsprojCompileItems } from './msbuild';
-import { chooseMethod, type Method, type Parameter, type Passing, type TypeRules } from './overload-choice';
+import { chooseMethod, type Method, type Parameter, type Passing } from './overload-choice';
 import {
+  pathOfStated,
   readFileFacts,
   siteKeyOf,
   typeArgumentsOf,
   withoutTypeArguments,
   withTypeArguments,
-  type ArgumentType,
   type FsharpParameter,
   type FsharpPosition,
   type FsharpSite,
+  type StatedType,
   type WrittenType,
 } from '../extraction/languages/fsharp-store';
 
@@ -669,7 +670,10 @@ const VALUE_KINDS: ReadonlySet<string> = new Set(['function', 'method', 'propert
 function typesOfPath(path: string, scope: FsharpRefScope, context: ResolutionContext, depth: number): Node[] {
   if (depth > MAX_TYPE_DEPTH || path === '') return [];
   const asType = reachableTypes(path, scope, context);
-  if (asType.length > 0) return asType;
+  if (asType.length > 0) return asType.flatMap((type) => {
+    const meant = abbreviatedBy(type, context);
+    return meant?.is === 'declared' ? meant.declarations : [type];
+  });
   const segments = pathSegments(path);
   const last = segments.pop()!;
   return valuesAt(last, segments.join('.'), scope, context, depth).flatMap((value) => resultTypes(value, context, depth + 1));
@@ -707,8 +711,9 @@ function resultTypes(value: Node, context: ResolutionContext, depth: number): No
     const yielded = csharpYieldedType(value, context);
     return yielded ? [yielded] : [];
   }
-  const type = factsOf(value.filePath, context).resultTypes.get(value.id) ?? value.returnType;
-  return type ? typesOfPath(type, scopeAtNode(value, context), context, depth) : [];
+  const stated = factsOf(value.filePath, context).resultTypes.get(value.id);
+  const path = (stated && pathOfStated(stated)) ?? value.returnType;
+  return path ? typesOfPath(path, scopeAtNode(value, context), context, depth) : [];
 }
 
 const NODE_SCOPES = new WeakMap<ResolutionContext, Map<string, FsharpRefScope>>();
@@ -1155,6 +1160,8 @@ export function clearFsharpScopeCaches(context: ResolutionContext): void {
   DECLARED_METHODS.delete(context);
   TYPE_RULES.delete(context);
   VALUE_TYPES.delete(context);
+  ABBREVIATIONS.delete(context);
+  METHOD_GROUPS.delete(context);
 }
 
 /** Where a candidate is declared, read once per candidate. */
@@ -1243,10 +1250,16 @@ function latestVisible(candidates: Node[], scope: FsharpRefScope, context: Resol
 }
 
 const DECLARED_BASES = new WeakMap<ResolutionContext, Map<string, DeclaredBases>>();
-const BASE_PATHS = new WeakMap<ResolutionContext, Map<string, ReadonlyMap<string, string[]>>>();
+const BASE_PATHS = new WeakMap<ResolutionContext, Map<string, ReadonlyMap<string, BasePath[]>>>();
+
+/** A base as a type names it: `isClass` for what it inherits, not one of the interfaces it implements. */
+interface BasePath {
+  path: string;
+  isClass: boolean;
+}
 
 /** The paths each type of F# file `file` names its bases with, by the type's id: a base stands in the innermost type around it. */
-function basePathsIn(file: string, context: ResolutionContext): ReadonlyMap<string, string[]> {
+function basePathsIn(file: string, context: ResolutionContext): ReadonlyMap<string, BasePath[]> {
   let perContext = BASE_PATHS.get(context);
   if (!perContext) BASE_PATHS.set(context, (perContext = new Map()));
   const cached = perContext.get(file);
@@ -1254,7 +1267,7 @@ function basePathsIn(file: string, context: ResolutionContext): ReadonlyMap<stri
   const before = (a: { line: number; column: number }, b: { line: number; column: number }): number => a.line - b.line || a.column - b.column;
   const types = context.getNodesInFile(file).filter((n) => TYPE_KINDS.has(n.kind))
     .map((node) => ({ node, line: node.startLine, column: node.startColumn })).sort(before);
-  const paths = new Map<string, string[]>();
+  const paths = new Map<string, BasePath[]>();
   const around: Node[] = [];
   let next = 0;
   for (const base of [...factsOf(file, context).bases].sort(before)) {
@@ -1264,7 +1277,7 @@ function basePathsIn(file: string, context: ResolutionContext): ReadonlyMap<stri
     }
     while (around.length > 0 && !containsPosition(around[around.length - 1]!, base.line, base.column)) around.pop();
     const type = around[around.length - 1];
-    if (type) paths.set(type.id, [...(paths.get(type.id) ?? []), base.path]);
+    if (type) paths.set(type.id, [...(paths.get(type.id) ?? []), { path: base.path, isClass: base.inherits && type.kind !== 'interface' }]);
   }
   perContext.set(file, paths);
   return paths;
@@ -1273,44 +1286,54 @@ function basePathsIn(file: string, context: ResolutionContext): ReadonlyMap<stri
 /** What the declaration of type `type` names as its bases, read where it is written. */
 function basesOf(type: Node, context: ResolutionContext): DeclaredBases {
   if (type.language === 'csharp') return csharpBasesOf(type, context);
-  if (type.language !== 'fsharp') return { types: context.getSupertypeNodes?.(type.id) ?? [], whole: false, outside: true };
+  if (type.language !== 'fsharp') return { types: context.getSupertypeNodes?.(type.id) ?? [], whole: false, outside: true, mayConvert: true };
   let perContext = DECLARED_BASES.get(context);
   if (!perContext) DECLARED_BASES.set(context, (perContext = new Map()));
   let bases = perContext.get(type.id);
   if (!bases) {
     const scope = scopeAtNode(type, context);
-    const found = (basePathsIn(type.filePath, context).get(type.id) ?? []).map((path) => ({ path, types: reachableTypes(path, scope, context) }));
+    const found = (basePathsIn(type.filePath, context).get(type.id) ?? []).map((base) => ({ ...base, types: reachableTypes(base.path, scope, context) }));
     bases = {
       types: found.flatMap((b) => b.types),
       // One no lookup finds is another assembly's, unless the project has a type of that name.
       whole: found.every((b) => b.types.length > 0 || !context.getNodesByName(lastSegmentOf(withoutTypeArguments(b.path))).some((n) => TYPE_KINDS.has(n.kind) && n.kind !== 'module')),
       outside: found.some((b) => b.types.length === 0),
+      mayConvert: found.some((b) => b.types.length === 0 && b.isClass && namedType(b.path, null, scope, context)?.is !== 'known'),
     };
     perContext.set(type.id, bases);
   }
   return bases;
 }
 
-const TYPE_RULES = new WeakMap<ResolutionContext, TypeRules<DotnetType>>();
+const TYPE_RULES = new WeakMap<ResolutionContext, FsharpTypeRules>();
 
 /** F#'s conversions between types, over what the project declares. */
-function typeRulesOf(context: ResolutionContext): TypeRules<DotnetType> {
+function typeRulesOf(context: ResolutionContext): FsharpTypeRules {
   let rules = TYPE_RULES.get(context);
   if (rules) return rules;
   const ancestors = new Map<string, Ancestors>();
+  const conversions = new Map<string, boolean>();
   const converting = new Set(context.getNodesByName('op_Implicit').map((n) => ownerPathOf(n, context)));
   rules = fsharpTypeRules({
     identity: (type) => typePathOf(type, context),
-    isGeneric: (type) => (typeParameterCountOf(type, context) ?? 1) > 0,
+    isGeneric: (type) => {
+      for (let t: Node | null = type; t; t = holdingType(t, context)) if (t.kind !== 'module' && (typeParameterCountOf(t, context) ?? 1) > 0) return true;
+      return false;
+    },
     ancestors: (type) => {
       let found = ancestors.get(type.id);
       if (!found) ancestors.set(type.id, (found = ancestorsOf([type], context)));
       return found;
     },
     convertsOtherwise: (type) => {
-      if (type.kind === 'type_alias' || (type.language !== 'csharp' && type.language !== 'fsharp')) return true;
-      if (type.language === 'csharp') return csharpTypeConverts(type, context);
-      return converting.has(typePathOf(type, context));
+      let known = conversions.get(type.id);
+      if (known === undefined) {
+        const { nodes, whole, mayConvert } = ancestorsOf([type], context);
+        const own = (t: Node): boolean => t.decorators?.includes('delegate') === true ||
+          (t.language === 'csharp' ? csharpTypeConverts(t, context) : t.language !== 'fsharp' || t.kind === 'type_alias' || converting.has(typePathOf(t, context)));
+        conversions.set(type.id, (known = !whole || mayConvert || nodes.some(own)));
+      }
+      return known;
     },
   });
   TYPE_RULES.set(context, rules);
@@ -1319,6 +1342,7 @@ function typeRulesOf(context: ResolutionContext): TypeRules<DotnetType> {
 
 /** What a type is besides itself. */
 interface Ancestors extends Omit<DeclaredBases, 'types'> {
+  nodes: readonly Node[];
   /** Their paths (`typePathOf`). */
   identities: ReadonlySet<string>;
 }
@@ -1326,65 +1350,127 @@ interface Ancestors extends Omit<DeclaredBases, 'types'> {
 /** `types` and everything they inherit or implement. */
 function ancestorsOf(types: readonly Node[], context: ResolutionContext): Ancestors {
   const identities = new Set<string>();
+  const nodes: Node[] = [];
   const pending = [...types];
   let whole = true;
   let outside = false;
+  let mayConvert = false;
   while (pending.length > 0) {
     const type = pending.pop()!;
     const path = typePathOf(type, context);
     if (identities.has(path)) continue;
     identities.add(path);
+    nodes.push(type);
     const bases = basesOf(type, context);
     whole &&= bases.whole;
     outside ||= bases.outside;
+    mayConvert ||= bases.mayConvert;
     pending.push(...bases.types);
   }
-  return { identities, whole, outside };
+  return { nodes, identities, whole, outside, mayConvert };
 }
 
 /** The one type `types` all are; unknown when there is none, or more than one. */
 function commonType(types: readonly DotnetType[], context: ResolutionContext): DotnetType {
   const [first, ...rest] = types;
-  return first && rest.every((t) => typeRulesOf(context).compare(first, t) === 'same') ? first : UNKNOWN;
+  return first && rest.every((t) => typeRulesOf(context).isSame(first, t) === true) ? first : UNKNOWN;
 }
 
-/** The type `declarations` declare, when it is one. */
-function declaredType(declarations: readonly Node[], context: ResolutionContext): DotnetType {
+/** The type `declarations` declare, when it is one, with `args` for its type arguments: null where they are not read. */
+function declaredType(declarations: readonly Node[], args: readonly DotnetType[] | null, context: ResolutionContext): DotnetType {
   const [first, ...rest] = declarations;
-  return first && rest.every((t) => typePathOf(t, context) === typePathOf(first, context)) ? { is: 'declared', declarations: [first, ...rest] } : UNKNOWN;
+  if (!first || !rest.every((t) => typePathOf(t, context) === typePathOf(first, context))) return UNKNOWN;
+  return abbreviatedBy(first, context) ?? { is: 'declared', declarations: [first, ...rest], arguments: args };
 }
 
-/** The type a type path names where `scope` is; null when it names none known. */
-function namedType(path: string, scope: FsharpRefScope, context: ResolutionContext): DotnetType | null {
+const ABBREVIATIONS = new WeakMap<ResolutionContext, Map<string, DotnetType | null>>();
+
+/** What F# type `type` is another name of (`type Id = int`); null for a type of its own. */
+function abbreviatedBy(type: Node, context: ResolutionContext): DotnetType | null {
+  if (type.language !== 'fsharp') return type.kind === 'type_alias' ? UNKNOWN : null;
+  let perContext = ABBREVIATIONS.get(context);
+  if (!perContext) ABBREVIATIONS.set(context, (perContext = new Map()));
+  let meant = perContext.get(type.id);
+  if (meant === undefined) {
+    // One that is read through itself is not told.
+    perContext.set(type.id, UNKNOWN);
+    perContext.set(type.id, (meant = readAbbreviation(type, context)));
+  }
+  return meant;
+}
+
+function readAbbreviation(type: Node, context: ResolutionContext): DotnetType | null {
+  const stated = factsOf(type.filePath, context).resultTypes.get(type.id);
+  if (type.kind === 'type_alias') return stated ? typeStated(stated, scopeAtNode(type, context), context) : UNKNOWN;
+  // `type A = B` is a union of one case `B` where no type is called so, or `B` is its own name.
+  const name = stated && pathOfStated(stated);
+  if (name === undefined || name === type.name) return null;
+  const meant = typeStated(stated!, scopeAtNode(type, context), context);
+  return meant.is === 'outside' ? UNKNOWN : meant;
+}
+
+/** The type a type path names where `scope` is, with type arguments `args` (null: not read); null when it names none known. */
+function namedType(path: string, args: readonly DotnetType[] | null, scope: FsharpRefScope, context: ResolutionContext): DotnetType | null {
   const project = reachableTypes(path, scope, context);
-  if (project.length > 0) return declaredType(project, context);
+  if (project.length > 0) return declaredType(project, args, context);
+  const known = scope.opens.map((open) => knownTypeNamed(joinPath(open, path))).find((t) => t !== null) ?? knownTypeNamed(path)
+    ?? (Object.hasOwn(FSHARP_CORE_TYPES, path) ? FSHARP_CORE_TYPES[path]! : null);
+  if (known) return { is: 'known', name: known, arguments: args ?? Array.from({ length: typeArgumentsOf(path) }, () => UNKNOWN) };
   // `float<m>` is a `float`: a unit of measure makes no other .NET type.
   const name = withoutTypeArguments(path);
-  const basic = Object.hasOwn(FSHARP_BASIC_TYPES, name) ? FSHARP_BASIC_TYPES[name]!
-    : basicTypeNamed(name) ?? scope.opens.map((open) => basicTypeNamed(joinPath(open, name))).find((t) => t !== null);
-  return basic ? { is: 'basic', name: basic } : null;
+  return Object.hasOwn(FSHARP_BASIC_TYPES, name) ? basicType(FSHARP_BASIC_TYPES[name]!) : null;
 }
 
 /** The type an annotation writes where `scope` is; a type variable is the method's own to choose where `chosen` says so. */
 function writtenTypeAt(type: WrittenType | undefined, scope: FsharpRefScope, chosen: boolean, context: ResolutionContext): DotnetType {
-  if (type?.kind === 'variable') return chosen ? { is: 'chosen' } : UNKNOWN;
-  return type?.kind === 'name' ? (namedType(type.name, scope, context) ?? UNKNOWN) : UNKNOWN;
+  if (!type) return UNKNOWN;
+  const read = (t: WrittenType): DotnetType => writtenTypeAt(t, scope, chosen, context);
+  switch (type.kind) {
+    case 'variable': return chosen ? { is: 'chosen' } : UNKNOWN;
+    case 'unread': return UNKNOWN;
+    case 'array': return { is: 'array', of: read(type.of) };
+    case 'tuple': return { is: 'tuple', items: type.items.map(read) };
+    case 'function': return { is: 'function', from: read(type.from), to: read(type.to) };
+    case 'name': {
+      const args = type.arguments?.map(read) ?? (typeArgumentsOf(type.name) === 0 ? [] : null);
+      const named = namedType(type.name, args, scope, context);
+      if (named || args === null) return named ?? UNKNOWN;
+      const isDeclared = context.getNodesByName(lastSegmentOf(withoutTypeArguments(type.name))).some((n) => TYPE_KINDS.has(n.kind) && n.kind !== 'module');
+      // One name written in two places is one type where what is open there is the same.
+      return isDeclared ? UNKNOWN : { is: 'outside', name: type.name, opened: ['F#', scope.namespace, ...scope.opens].join('\n'), arguments: args };
+    }
+  }
+}
+
+/** What applying `count` more argument groups to a value of type `type` gives. */
+function appliedTo(type: DotnetType, count: number): DotnetType {
+  return count === 0 ? type : type.is === 'function' ? appliedTo(type.to, count - 1) : UNKNOWN;
+}
+
+const SOME_FUNCTION: DotnetType = { is: 'function', from: UNKNOWN, to: UNKNOWN };
+
+/** How many argument groups value or member `value` is declared to take. */
+function argumentGroupsOf(value: Node, context: ResolutionContext): number {
+  if (value.kind === 'enum_member') return (parametersOf(value, context)?.length ?? 0) > 0 ? 1 : 0;
+  if (value.language === 'fsharp') return factsOf(value.filePath, context).argumentGroups.get(value.id) ?? 0;
+  return value.kind === 'method' ? 1 : 0;
 }
 
 /**
- * The type of what `path` evaluates to where `scope` is: the type it names,
- * else what the values and members it can mean give, when they agree. With
- * `alone`, nothing is applied to the path, so a function it names is the value.
+ * The type of what `path`, applied to `applied` argument groups, evaluates to
+ * where `scope` is: the type it names, constructed, else what the values and
+ * members it can mean give, when they agree.
  */
-function typeAtPath(path: string, alone: boolean, scope: FsharpRefScope, context: ResolutionContext): DotnetType {
+function typeAtPath(path: string, applied: number, scope: FsharpRefScope, context: ResolutionContext): DotnetType {
   if (path === '') return UNKNOWN;
-  const named = alone ? null : namedType(path, scope, context);
-  if (named?.is === 'declared') return named;
+  const constructed = namedType(path, null, scope, context);
+  const named = constructed && (applied === 0 ? SOME_FUNCTION : appliedTo(constructed, applied - 1));
+  if (named && constructed.is === 'declared') return named;
   const segments = pathSegments(path);
   const last = segments.pop()!;
   const given = valuesAt(withoutTypeArguments(last), segments.join('.'), scope, context, 0).map((value): DotnetType => {
-    if (alone && (value.kind === 'function' || value.kind === 'method' || (value.kind === 'enum_member' && (parametersOf(value, context)?.length ?? 0) > 0))) return UNKNOWN;
-    return typeOfValue(value, context);
+    const groups = argumentGroupsOf(value, context);
+    return applied < groups ? SOME_FUNCTION : appliedTo(typeOfValue(value, context), applied - groups);
   });
   // `string x` calls the project's own `string` where it declares one.
   return commonType(named ? [named, ...given] : given, context);
@@ -1408,23 +1494,26 @@ function typeOfValue(value: Node, context: ResolutionContext): DotnetType {
 function readTypeOfValue(value: Node, context: ResolutionContext): DotnetType {
   if (value.kind === 'enum_member') {
     const holder = holdingType(value, context);
-    return holder ? declaredType([holder], context) : UNKNOWN;
+    return holder ? declaredType([holder], null, context) : UNKNOWN;
   }
   if (value.language === 'csharp') return csharpValueTypeOf(value, context);
   if (value.language !== 'fsharp') return UNKNOWN;
-  const type = factsOf(value.filePath, context).resultTypes.get(value.id) ?? value.returnType;
-  return type ? typeAtPath(type, false, scopeAtNode(value, context), context) : UNKNOWN;
+  return typeStated(factsOf(value.filePath, context).resultTypes.get(value.id), scopeAtNode(value, context), context);
 }
 
-/** What an argument's type is, as the extractor read it from the tree and the project's declarations state it. */
-function typeOfArgument(type: ArgumentType | undefined, scope: FsharpRefScope, context: ResolutionContext): DotnetType {
+/** The type the extractor read from the tree where `scope` is, as the project's declarations state it. */
+function typeStated(type: StatedType | undefined, scope: FsharpRefScope, context: ResolutionContext): DotnetType {
   if (!type) return UNKNOWN;
   switch (type.kind) {
     case 'written':
       return writtenTypeAt(type.type, scope, false, context);
-    case 'of':
-    case 'value':
-      return typeAtPath(type.path, type.kind === 'value', scope, context);
+    case 'path':
+      return typeAtPath(type.path, type.applied, scope, context);
+    case 'signed': {
+      // A type of the project, or of another assembly, has an operator of its own, which can give any type.
+      const operand = typeStated(type.of, scope, context);
+      return operand.is === 'known' ? operand : UNKNOWN;
+    }
     case 'field': {
       // A name a union case's pattern binds holds that case's field.
       const dot = type.casePath.lastIndexOf('.');
@@ -1439,8 +1528,8 @@ function typeOfArgument(type: ArgumentType | undefined, scope: FsharpRefScope, c
 /** A method as its declaration states it, in either language. */
 interface DeclaredMethod {
   node: Node;
-  /** Each with its type as written; null where the declaration cannot be read. */
-  parameters: ReadonlyArray<Parameter<DotnetType> & { written: string }> | null;
+  /** Null where the declaration cannot be read. */
+  parameters: readonly Parameter<DotnetType>[] | null;
   typeParameters: number;
   overrides: boolean;
   /** Reached through the interface it implements alone. */
@@ -1476,36 +1565,47 @@ function readDeclaredMethod(node: Node, context: ResolutionContext): DeclaredMet
   return {
     node,
     parameters: parameters.map((p) => {
-      const passing = p.type?.kind === 'name' ? REFERENCE_TYPES.get(withoutTypeArguments(p.type.name)) : undefined;
-      const type = passing ? UNKNOWN : writtenTypeAt(p.type, scope, chosen, context);
+      const reference = p.type?.kind === 'name' ? REFERENCE_TYPES.get(withoutTypeArguments(p.type.name)) : undefined;
+      const written = reference && p.type?.kind === 'name' ? p.type.arguments?.[0] : p.type;
+      const type = writtenTypeAt(written, scope, chosen, context);
       return {
         ...(p.name !== undefined ? { name: p.name } : {}),
         type,
-        written: p.type?.kind === 'name' ? p.type.name : '',
-        passing: passing === undefined ? 'value' : p.out ? 'out' : passing,
+        ...(p.asOption ? { declaredAs: { is: 'known', name: OPTION, arguments: [type] } as const } : {}),
+        passing: reference === undefined ? 'value' : p.out ? 'out' : reference,
         optional: p.optional,
-        ...(p.paramArray ? { elementType: UNKNOWN } : {}),
+        ...(p.paramArray ? { elementType: type.is === 'array' ? type.of : UNKNOWN } : {}),
       };
     }),
-    typeParameters: chosen && parameters.some((p) => p.type?.kind === 'variable') ? 1 : 0,
+    typeParameters: chosen && parameters.some((p) => p.type && hasVariable(p.type)) ? 1 : 0,
     overrides: node.decorators?.some((d) => d === 'override' || d === 'default') === true,
     implementsInterface: facts.interfaceMembers.has(node.id),
   };
+}
+
+/** Whether `type` writes a type variable. */
+function hasVariable(type: WrittenType): boolean {
+  switch (type.kind) {
+    case 'variable': return true;
+    case 'unread': return false;
+    case 'name': return type.arguments?.some(hasVariable) === true;
+    case 'array': return hasVariable(type.of);
+    case 'tuple': return type.items.some(hasVariable);
+    case 'function': return hasVariable(type.from) || hasVariable(type.to);
+  }
 }
 
 /** Whether two methods take the same: true and false where the declarations show it, null where they do not. */
 function sameSignature(a: DeclaredMethod, b: DeclaredMethod, context: ResolutionContext): boolean | null {
   if (a.parameters === null || b.parameters === null) return null;
   if (a.parameters.length !== b.parameters.length) return false;
-  const sameFile = a.node.filePath === b.node.filePath;
   let same: boolean | null = true;
   for (let i = 0; i < a.parameters.length; i++) {
     const [p, q] = [a.parameters[i]!, b.parameters[i]!];
     if ((p.passing === 'value') !== (q.passing === 'value')) return false;
-    if (sameFile && p.written !== '' && p.written === q.written) continue;
-    const compared = typeRulesOf(context).compare(p.type, q.type);
-    if (compared === 'unknown') same = null;
-    else if (compared !== 'same') return false;
+    const compared = typeRulesOf(context).isSame(p.declaredAs ?? p.type, q.declaredAs ?? q.type);
+    if (compared === false) return false;
+    if (compared === null) same = null;
   }
   return same;
 }
@@ -1517,14 +1617,48 @@ interface MethodGroup {
   open: boolean;
 }
 
+/** The type `extension` (`type T with …`) adds members to, where the project declares it. */
+function extendedType(extension: Node, context: ResolutionContext): Node | null {
+  return reachableTypes(extension.name, scopeAtNode(extension, context), context)[0] ?? null;
+}
+
+/**
+ * The type `member` is a member of: the one around it, or the one an
+ * extension adds it to in the file and the module that declare that type,
+ * which makes it the type's own.
+ */
+function homeOf(member: Node, context: ResolutionContext): Node | null {
+  const holder = holdingType(member, context);
+  if (!holder || !isTypeExtension(holder)) return holder;
+  const extended = extendedType(holder, context);
+  return extended && extended.filePath === holder.filePath && containerOfNode(extended) === containerOfNode(holder) ? extended : holder;
+}
+
+const METHOD_GROUPS = new WeakMap<ResolutionContext, Map<string, DeclaredMethod[][]>>();
+
+/** `methodsOf`, read once for each set of members and types looked through. */
+function methodGroup(members: readonly Node[], owners: readonly string[], open: boolean, context: ResolutionContext): MethodGroup {
+  let perContext = METHOD_GROUPS.get(context);
+  if (!perContext) METHOD_GROUPS.set(context, (perContext = new Map()));
+  const key = [...owners, '', ...members.map((n) => n.id).sort()].join('\n');
+  let methods = perContext.get(key);
+  if (!methods) perContext.set(key, (methods = methodsOf(members, owners, context)));
+  return { methods, open };
+}
+
 /**
  * The methods among `members` that are there to be called on a type: those no
  * nearer type hides or overrides, and none that is an interface's alone.
  * `owners` are the types looked through, nearest first.
  */
-function methodGroup(members: readonly Node[], owners: readonly string[], open: boolean, context: ResolutionContext): MethodGroup {
-  const depth = (n: Node): number => owners.indexOf(ownerPathOf(n, context));
-  const all = members.map((n) => declaredMethod(n, context)).sort((a, b) => depth(a.node) - depth(b.node));
+function methodsOf(members: readonly Node[], owners: readonly string[], context: ResolutionContext): DeclaredMethod[][] {
+  const homePath = (n: Node): string => {
+    const home = homeOf(n, context);
+    return home ? typePathOf(home, context) : ownerPathOf(n, context);
+  };
+  const paths = new Map(members.map((n) => [n.id, homePath(n)]));
+  const pathOf = (m: DeclaredMethod): string => paths.get(m.node.id)!;
+  const all = members.map((n) => declaredMethod(n, context)).sort((a, b) => owners.indexOf(pathOf(a)) - owners.indexOf(pathOf(b)));
   // What a class implements is called through the interface: the class itself has the members it declares and inherits.
   const isInterfaces = (m: DeclaredMethod): boolean => holdingType(m.node, context)?.kind === 'interface';
   const ofClass = all.filter((m) => !m.implementsInterface && !(isInterfaces(m) && !isInterfaces(all[0]!)));
@@ -1532,28 +1666,25 @@ function methodGroup(members: readonly Node[], owners: readonly string[], open: 
 
   const methods: DeclaredMethod[][] = [];
   for (const method of declared) {
-    const owner = ownerPathOf(method.node, context);
-    const twin = methods.find((m) => ownerPathOf(m[0]!.node, context) === owner && m[0]!.typeParameters === method.typeParameters && sameSignature(m[0]!, method, context) === true);
+    const twin = methods.find((m) => pathOf(m[0]!) === pathOf(method) && m[0]!.typeParameters === method.typeParameters && sameSignature(m[0]!, method, context) === true);
     if (twin) twin.push(method);
     else methods.push([method]);
   }
 
+  // From the farthest type to the nearest: what an override takes the place of is one of the methods left by those it overrides.
   const hidden = new Set<DeclaredMethod[]>();
-  for (const [nearer] of methods) {
-    const holder = holdingType(nearer!.node, context);
-    if (!holder || isTypeExtension(holder)) continue;
-    const inherited = ancestorsOf([holder], context).identities;
-    const below = methods.filter((m) => {
-      const owner = ownerPathOf(m[0]!.node, context);
-      return owner !== typePathOf(holder, context) && inherited.has(owner);
-    });
+  for (const [nearer] of [...methods].reverse()) {
+    const home = homeOf(nearer!.node, context);
+    if (!home || isTypeExtension(home)) continue;
+    const inherited = ancestorsOf([home], context).identities;
+    const below = methods.filter((m) => !hidden.has(m) && pathOf(m[0]!) !== pathOf(nearer!) && inherited.has(pathOf(m[0]!)));
     const same = below.filter((m) => sameSignature(nearer!, m[0]!, context) === true);
     const possible = below.filter((m) => sameSignature(nearer!, m[0]!, context) !== false);
     for (const m of same) hidden.add(m);
     // An override takes the place of one method: the only one it can be.
     if (nearer!.overrides && same.length === 0 && possible.length === 1) hidden.add(possible[0]!);
   }
-  return { methods: methods.filter((m) => !hidden.has(m)), open };
+  return methods.filter((m) => !hidden.has(m));
 }
 
 /** Whether what `method` returns may have a property `name`, which `M(name = value)` then sets. */
@@ -1568,21 +1699,26 @@ function mayReturnSettable(method: DeclaredMethod, name: string, context: Resolu
 function methodsMeant(group: MethodGroup, ref: UnresolvedRef, context: ResolutionContext): Node[][] {
   const scope = scopeOfRef(ref, context);
   const written = writtenOf(ref, context)?.args;
-  let args = written?.map((a) => ({ ...(a.named !== undefined ? { name: a.named } : {}), byAddress: a.byAddress === true, type: typeOfArgument(a.type, scope, context) })) ?? null;
+  let args = written?.map((a) => ({ ...(a.named !== undefined ? { name: a.named } : {}), byAddress: a.byAddress === true, type: typeStated(a.type, scope, context) })) ?? null;
   const methods = group.methods.map((declarations): Method<Node, DotnetType> => {
     const [method] = declarations;
-    const holder = holdingType(method!.node, context);
+    const home = homeOf(method!.node, context);
     return {
       declarations: declarations.map((d) => d.node),
       parameters: method!.parameters,
       typeParameters: method!.typeParameters,
-      extension: holder && isTypeExtension(holder) ? { openedAt: openedLineOf(scopeOfCandidate(holder, context).container, scope) } : null,
+      extension: home && isTypeExtension(home)
+        ? { openedAt: openedLineOf(scopeOfCandidate(home, context).container, scope), of: namedType(home.name, null, scopeAtNode(home, context), context) ?? UNKNOWN }
+        : null,
       mayReturnSettable: (name) => mayReturnSettable(method!, name, context),
     };
   });
   // The one method there is takes what is passed as one value where it has one parameter: `M(a, b)` a tuple, `M()` a unit.
-  const only = methods.length === 1 ? methods[0]!.parameters : null;
-  if (args && only?.length === 1 && args.length !== 1 && args.every((a) => a.name === undefined)) args = [{ byAddress: false, type: UNKNOWN }];
+  const [only, ...others] = methods.length === 1 ? (methods[0]!.parameters ?? []) : [];
+  const mustBeGiven = only !== undefined && others.length === 0 && !only.optional && only.passing !== 'out' && only.elementType === undefined;
+  if (args && mustBeGiven && args.length !== 1 && args.every((a) => a.name === undefined)) {
+    args = [{ byAddress: false, type: args.length === 0 ? basicType('Microsoft.FSharp.Core.Unit') : { is: 'tuple', items: args.map((a) => a.type) } }];
+  }
   const choice = chooseMethod(methods, args, typeRulesOf(context));
   switch (choice.is) {
     case 'one': return [[...choice.declarations]];
@@ -1958,6 +2094,19 @@ function isHiddenBySignature(candidate: Node, context: ResolutionContext): boole
 }
 
 /**
+ * Whether F# file `file` sees the file of `candidate`. One it only may see is
+ * not seen past a declaration of the same path in a file it does see: two
+ * projects with a `module Data` each mean their own.
+ */
+function isFileSeenFrom(candidate: Node, file: string, context: ResolutionContext): boolean {
+  const sight = sightOfFsharp(candidate.filePath, file, context);
+  if (sight !== 'possible') return sight === 'known';
+  const container = scopeOfCandidate(candidate, context).container;
+  return !context.getNodesByName(candidate.name).some((n) => n.language === 'fsharp' && n.filePath !== candidate.filePath && n.filePath !== file &&
+    scopeOfCandidate(n, context).container === container && sightOfFsharp(n.filePath, file, context) === 'known');
+}
+
+/**
  * Whether `candidate` exists for code where `scope` is, whatever name would
  * reach it. A file sees only what the files compiled before it declare, of a
  * file with a signature only what the signature declares, of its own only what
@@ -1969,7 +2118,7 @@ function isSeenFrom(candidate: Node, scope: FsharpRefScope, context: ResolutionC
   const at = { filePath: scope.filePath, line: scope.line ?? 0, column: scope.column ?? 0 };
   return (candidate.filePath === at.filePath
     ? !isNotYetInScope(candidate, at, context)
-    : isFsharpFileSeenByFsharp(candidate.filePath, at.filePath, context) && !isCompiledLater(candidate, at.filePath, context) && !isHiddenBySignature(candidate, context)) &&
+    : isFileSeenFrom(candidate, at.filePath, context) && !isCompiledLater(candidate, at.filePath, context) && !isHiddenBySignature(candidate, context)) &&
     isPrivateAccessible(candidate, at.filePath, scope.container, context);
 }
 

@@ -12,8 +12,9 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { buildDefaultIgnore } from '../extraction';
 import {
-  fsprojCompileItems, fsprojCompilePatterns, mayInclude, msbuildNamedReferences, msbuildOutputNames, msbuildProjectReferencePatterns,
-  msbuildProjectReferences, msbuildRootNamespace, msbuildUsings, type MsbuildUsing,
+  fsprojCompileItems, fsprojCompilePatterns, includeMatcher, isKnownPath, mayBeName, msbuildImports, msbuildNamedReferences, msbuildOutputNames,
+  msbuildProjectReferencePatterns, msbuildProjectReferences, msbuildRootNamespace, msbuildUsings, paketReferences, pathFrom, withFilesAbove, withReservedProperties,
+  type MsbuildUsing,
 } from './msbuild';
 import type { ResolutionContext } from './types';
 
@@ -34,14 +35,29 @@ interface ProjectIndex {
   projects: Map<string, DotnetProject>;
   /** The F# projects that compile each F# file. */
   compiledBy: Map<string, Compilers> | null;
-  /** The `.fsproj` files by the names of what they build, lower-cased. */
+  /** The names of what each `.fsproj` file builds, as written. */
   builds: Map<string, string[]> | null;
-  /** Each project file and those it references, directly or through another. */
-  referenced: Map<string, ReadonlySet<string>>;
+  /** The projects that build what a name refers to, by the name. */
+  buildersOf: Map<string, readonly string[]>;
+  /** Every MSBuild file of the repository, project-relative. */
+  msbuildFiles: readonly string[] | null;
+  /** The files each project file is read with. */
+  parts: Map<string, readonly ProjectPart[]>;
+  /** Each project file and those it references, directly or through another: true for one it is known to. */
+  referenced: Map<string, ReadonlyMap<string, boolean>>;
   /** Each project file's text. */
   texts: Map<string, string>;
   /** The root namespace of the VB.NET project the files of each folder belong to. */
   vbRoots: Map<string, string>;
+}
+
+/** An MSBuild file as a project reads it. */
+interface ProjectPart {
+  file: string;
+  /** Its text, with the properties MSBuild sets by itself replaced by their values. */
+  xml: string;
+  /** False for one only the build knows to be imported. */
+  isKnown: boolean;
 }
 
 /** The projects that compile a file. */
@@ -56,7 +72,7 @@ const INDEXES = new WeakMap<ResolutionContext, ProjectIndex>();
 
 function indexOf(context: ResolutionContext): ProjectIndex {
   let index = INDEXES.get(context);
-  if (!index) INDEXES.set(context, (index = { projects: new Map(), compiledBy: null, builds: null, referenced: new Map(), texts: new Map(), vbRoots: new Map() }));
+  if (!index) INDEXES.set(context, (index = { projects: new Map(), compiledBy: null, builds: null, buildersOf: new Map(), msbuildFiles: null, parts: new Map(), referenced: new Map(), texts: new Map(), vbRoots: new Map() }));
   return index;
 }
 
@@ -153,6 +169,21 @@ export function razorRootNamespace(dir: string, context: ResolutionContext): str
 
 /** Every `.fsproj` file of the repository, project-relative, but for those in folders the index leaves out. */
 export function fsharpProjectFiles(root: string): string[] {
+  return msbuildFilesIn(root).filter((file) => /\.fsproj$/i.test(file));
+}
+
+/** Files that are MSBuild's by their extension: a project, or what one imports. */
+const MSBUILD_FILE = /\.(?:fsproj|csproj|vbproj|proj|props|targets|projitems)$/i;
+const PROJECT_FILE = /\.(?:fsproj|csproj|vbproj)$/i;
+
+/** `msbuildFilesIn` the repository, read once per context. */
+function msbuildFiles(context: ResolutionContext): readonly string[] {
+  const index = indexOf(context);
+  return (index.msbuildFiles ??= msbuildFilesIn(context.getProjectRoot()));
+}
+
+/** Every MSBuild file of the repository, project-relative, but for those in folders the index leaves out. */
+function msbuildFilesIn(root: string): string[] {
   const ignored = buildDefaultIgnore(root);
   const found: string[] = [];
   const pending = [''];
@@ -168,12 +199,59 @@ export function fsharpProjectFiles(root: string): string[] {
       const rel = joinRelative(dir, entry.name);
       if (entry.isDirectory()) {
         if (!entry.name.startsWith('.') && !ignored.ignores(`${rel}/`)) pending.push(rel);
-      } else if (/\.fsproj$/i.test(entry.name)) {
+      } else if (MSBUILD_FILE.test(entry.name)) {
         found.push(rel);
       }
     }
   }
   return found.sort();
+}
+
+/** The files `written` names from folder `dir`, of `files`, or may name where only the build knows; paths match as Windows matches them. */
+function namedFrom(dir: string, written: string, files: readonly string[]): string[] {
+  return files.filter(includeMatcher(written, dir));
+}
+
+/** The file `name` in folder `dir` or the nearest one above that holds it, of `files`. */
+function nearestAbove(name: string, dir: string, files: readonly string[]): string | null {
+  const found = files.find((f) => f.toLowerCase() === joinRelative(dir, name).toLowerCase());
+  return found ?? (dir === '' ? null : nearestAbove(name, parentDir(dir), files));
+}
+
+/**
+ * The files project file `project` is read with: itself, the nearest
+ * `Directory.Build.props` and `Directory.Build.targets` above it, and what
+ * each imports. An import from outside the repository is not among them.
+ */
+function partsOf(project: string, context: ResolutionContext): readonly ProjectPart[] {
+  const index = indexOf(context);
+  const cached = index.parts.get(project);
+  if (cached) return cached;
+  const files = msbuildFiles(context);
+  const parts = new Map<string, ProjectPart>();
+  const pending: Array<{ file: string; isKnown: boolean }> = [{ file: project, isKnown: true }];
+  for (const name of ['directory.build.props', 'directory.build.targets']) {
+    const found = nearestAbove(name, dirOf(project), files);
+    if (found !== null) pending.push({ file: found, isKnown: true });
+  }
+  while (pending.length > 0) {
+    const { file, isKnown } = pending.pop()!;
+    const read = parts.get(file);
+    if (read && (read.isKnown || !isKnown)) continue;
+    const xml = withFilesAbove(withReservedProperties(projectText(file, context), file, project), file,
+      (name, dir) => (MSBUILD_FILE.test(name) ? nearestAbove(name, dir, files) : undefined));
+    parts.set(file, { file, xml, isKnown });
+    for (const written of msbuildImports(xml)) {
+      const direct = pathFrom(dirOf(file), written).toLowerCase();
+      for (const imported of namedFrom(dirOf(file), written, files)) {
+        // What a project imports is written to be: a project only where one is named.
+        if (!PROJECT_FILE.test(imported) || PROJECT_FILE.test(written)) pending.push({ file: imported, isKnown: isKnown && imported.toLowerCase() === direct });
+      }
+    }
+  }
+  const all = [...parts.values()];
+  index.parts.set(project, all);
+  return all;
 }
 
 /** The F# projects that compile each F# file, by the items of every project file. */
@@ -187,50 +265,64 @@ function compiledBy(context: ResolutionContext): Map<string, Compilers> {
     return compilers;
   };
   const files = context.getFilePathsOfLanguage?.('fsharp') ?? [];
-  for (const project of files.length > 0 ? fsharpProjectFiles(context.getProjectRoot()) : []) {
+  const byName = new Map(files.map((f) => [f.toLowerCase(), f]));
+  for (const project of files.length > 0 ? msbuildFiles(context).filter((f) => /\.fsproj$/i.test(f)) : []) {
+    // An item is named from the project's folder, whichever file it is written in.
     const dir = dirOf(project);
-    const xml = projectText(project, context);
-    for (const item of fsprojCompileItems(xml)) compilersOf(path.posix.normalize(joinRelative(dir, item))).known.add(project);
-    for (const pattern of fsprojCompilePatterns(xml)) {
-      for (const file of files) if (mayInclude(pattern, dir, file)) compilersOf(file).possible.add(project);
+    for (const { xml, isKnown } of partsOf(project, context)) {
+      for (const item of fsprojCompileItems(xml)) {
+        const file = byName.get(pathFrom(dir, item).toLowerCase());
+        if (file !== undefined) compilersOf(file)[isKnown ? 'known' : 'possible'].add(project);
+      }
+      for (const pattern of fsprojCompilePatterns(xml)) for (const file of namedFrom(dir, pattern, files)) compilersOf(file).possible.add(project);
     }
   }
   index.compiledBy = byFile;
   return byFile;
 }
 
-/** The F# projects that build an assembly or a package named `name`. */
+/** The F# projects that build, or may build, an assembly or a package named `name`. */
 function projectsBuilding(name: string, context: ResolutionContext): readonly string[] {
   const index = indexOf(context);
-  if (!index.builds) {
-    index.builds = new Map();
-    for (const project of fsharpProjectFiles(context.getProjectRoot())) {
-      const file = project.slice(project.lastIndexOf('/') + 1).replace(/\.fsproj$/i, '');
-      for (const built of new Set([file, ...msbuildOutputNames(projectText(project, context))].map((n) => n.toLowerCase()))) {
-        index.builds.set(built, [...(index.builds.get(built) ?? []), project]);
-      }
-    }
+  index.builds ??= new Map(msbuildFiles(context).filter((f) => /\.fsproj$/i.test(f)).map((project) => {
+    const file = project.slice(project.lastIndexOf('/') + 1).replace(/\.fsproj$/i, '');
+    return [project, [file, ...partsOf(project, context).flatMap(({ xml }) => msbuildOutputNames(xml))]];
+  }));
+  let builders = index.buildersOf.get(name);
+  if (!builders) {
+    builders = [...index.builds].filter(([, names]) => names.some((built) => mayBeName(name, built))).map(([project]) => project);
+    index.buildersOf.set(name, builders);
   }
-  return index.builds.get(name.toLowerCase()) ?? [];
+  return builders;
 }
 
-/** Project file `project` and every project it references, directly or through a referenced one. */
-function referencedFrom(project: string, context: ResolutionContext): ReadonlySet<string> {
+/** The `paket.references` file that lists the packages of project file `project`. */
+function paketFileOf(project: string): string {
+  return joinRelative(dirOf(project), 'paket.references');
+}
+
+/** Project file `project` and every project it references or may reference, directly or through another: true for one it is known to. */
+function referencedFrom(project: string, context: ResolutionContext): ReadonlyMap<string, boolean> {
   const index = indexOf(context);
   const cached = index.referenced.get(project);
   if (cached) return cached;
-  const seen = new Set<string>();
-  const pending = [project];
+  const projects = msbuildFiles(context).filter((f) => PROJECT_FILE.test(f));
+  const seen = new Map<string, boolean>();
+  const pending = [{ project, isKnown: true }];
   while (pending.length > 0) {
     const next = pending.pop()!;
-    if (seen.has(next)) continue;
-    seen.add(next);
-    const [dir, xml] = [dirOf(next), projectText(next, context)];
-    for (const reference of msbuildProjectReferences(xml)) pending.push(path.posix.normalize(joinRelative(dir, reference)));
-    for (const name of msbuildNamedReferences(xml)) pending.push(...projectsBuilding(name, context));
-    for (const pattern of msbuildProjectReferencePatterns(xml)) {
-      const file = pattern.slice(pattern.lastIndexOf('/') + 1);
-      pending.push(...projectsBuilding(file.replace(/\.fsproj$/i, ''), context));
+    if (seen.has(next.project) && (seen.get(next.project) === true || !next.isKnown)) continue;
+    seen.set(next.project, next.isKnown);
+    for (const { xml, isKnown } of partsOf(next.project, context)) {
+      for (const written of [...msbuildProjectReferences(xml), ...msbuildProjectReferencePatterns(xml)]) {
+        for (const named of namedFrom(dirOf(next.project), written, projects)) pending.push({ project: named, isKnown: next.isKnown && isKnown && isKnownPath(written) });
+      }
+      for (const name of new Set(msbuildNamedReferences(xml))) {
+        for (const builder of projectsBuilding(name, context)) pending.push({ project: builder, isKnown: next.isKnown && isKnown && isKnownPath(name) });
+      }
+    }
+    for (const name of paketReferences(projectText(paketFileOf(next.project), context))) {
+      for (const builder of projectsBuilding(name, context)) pending.push({ project: builder, isKnown: next.isKnown });
     }
   }
   index.referenced.set(project, seen);
@@ -252,32 +344,43 @@ export function isFsharpFileVisibleFrom(fsharpFile: string, from: string, contex
   return [...owners.known, ...owners.possible].some((owner) => seen.has(owner));
 }
 
+/** Whether one file sees what another declares: `possible` where only the build knows. */
+export type Sight = 'known' | 'possible' | 'none';
+
 /**
- * Whether F# file `from` can see what F# file `fsharpFile` declares: a project
+ * Whether F# file `from` sees what F# file `fsharpFile` declares: a project
  * that compiles the one is, or references, a project that compiles the other.
- * Where no project compiles one of them (a script), nothing says which
- * assemblies meet, and it can.
+ * Where no project compiles one of them, nothing says which assemblies meet;
+ * but a script is only for scripts, not for what a project compiles.
  */
-export function isFsharpFileSeenByFsharp(fsharpFile: string, from: string, context: ResolutionContext): boolean {
-  if (fsharpFile === from) return true;
+export function sightOfFsharp(fsharpFile: string, from: string, context: ResolutionContext): Sight {
+  if (fsharpFile === from) return 'known';
   const [declaring, using] = [compiledBy(context).get(fsharpFile), compiledBy(context).get(from)];
-  if (!declaring || !using) return true;
-  const meet = (users: ReadonlySet<string>, owners: ReadonlySet<string>): boolean => [...users].some((project) => {
-    const seen = referencedFrom(project, context);
-    return [...owners].some((owner) => seen.has(owner));
-  });
+  if (!declaring) return /\.fsx$/i.test(fsharpFile) && using && using.known.size > 0 ? 'none' : 'possible';
+  if (!using) return 'possible';
+  const sight = (users: ReadonlySet<string>, owners: ReadonlySet<string>): Sight => {
+    const met = [...users].flatMap((project) => {
+      const seen = referencedFrom(project, context);
+      return [...owners].map((owner) => seen.get(owner));
+    });
+    return met.includes(true) ? 'known' : met.includes(false) ? 'possible' : 'none';
+  };
+  const certain = sight(using.known, declaring.known);
+  if (certain !== 'none') return certain;
   // That one project may compile both says nothing of either.
-  return meet(using.known, declaring.known) || meet(using.possible, declaring.known) || meet(using.known, declaring.possible);
+  return sight(using.possible, declaring.known) !== 'none' || sight(using.known, declaring.possible) !== 'none' ? 'possible' : 'none';
 }
 
 /**
  * The project files that decide what C# and Razor code sees of F#, and where
  * F# sees VB.NET code, project-relative: the `.csproj`, `.vbproj` and
- * `.props` files in the folders at and above each C#, Razor and VB.NET file. The `.fsproj` files are F#'s own
- * (`fsharpConfigFiles`).
+ * `.props` files in the folders at and above each C#, Razor and VB.NET file,
+ * and every project file with what it imports.
  */
 export function dotnetProjectFiles(context: ResolutionContext): string[] {
   const root = context.getProjectRoot();
+  // Read afresh: a sync asks after files came or went.
+  clearDotnetProjects(context);
   const out = new Set<string>();
   const seenDirs = new Set<string>();
   const files = (['csharp', 'razor', 'vbnet'] as const).flatMap((language) => context.getFilePathsOfLanguage?.(language) ?? []);
@@ -287,6 +390,12 @@ export function dotnetProjectFiles(context: ResolutionContext): string[] {
       for (const entry of listDir(root, dir)) if (/\.(csproj|vbproj|props)$/i.test(entry)) out.add(joinRelative(dir, entry));
       if (dir === '') break;
     }
+  }
+  // What an F# file sees is read from its projects, what they are read with, and the projects those reference.
+  for (const project of msbuildFiles(context).filter((f) => PROJECT_FILE.test(f))) {
+    for (const part of partsOf(project, context)) out.add(part.file);
+    const paket = paketFileOf(project);
+    if (fs.existsSync(path.join(root, paket))) out.add(paket);
   }
   return [...out];
 }

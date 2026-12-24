@@ -46,29 +46,42 @@ export function typeArgumentsOf(path: string): number {
   return Number(/`(\d+)$/.exec(path)?.[1] ?? 0);
 }
 
-/** A type as a declaration writes it, as far as overloads are told apart by it. */
+/** A type as F# code writes it. */
 export type WrittenType =
-  /** `int`, `Repo`, `` Map`2 ``: a dotted path (see `withTypeArguments`). */
-  | { kind: 'name'; name: string }
+  /** `int`, `Repo`, `` Map`2 ``: a dotted path (see `withTypeArguments`), and the type arguments the path counts. */
+  | { kind: 'name'; name: string; arguments?: WrittenType[] }
   /** `'T`: any type. */
-  | { kind: 'variable' }
-  /** `int[]`, `int -> int`, `int * string`: no single named type. */
-  | { kind: 'compound' };
+  | { kind: 'variable'; name: string }
+  | { kind: 'array'; of: WrittenType }
+  | { kind: 'tuple'; items: WrittenType[] }
+  | { kind: 'function'; from: WrittenType; to: WrittenType }
+  /** One the tree does not show whole, or that takes more than one type: `#seq<int>`, `'T` with a constraint. */
+  | { kind: 'unread' };
 
-/** What an argument's type is, as far as the tree shows it. */
-export type ArgumentType =
-  /** A literal's type, or a type an annotation writes. */
+/** What the type of an expression or of a declaration's value is, as far as the tree shows it. */
+export type StatedType =
+  /** A literal's or a list's type, or one an annotation or a cast writes. */
   | { kind: 'written'; type: WrittenType }
-  /** What a path evaluates to, read by F#'s scope rules: a type, or a value or function whose declaration states its type. */
-  | { kind: 'of'; path: string }
-  /** The same of a path nothing is applied to: a function it names is itself the value. */
-  | { kind: 'value'; path: string }
+  /**
+   * What a path evaluates to, read by F#'s scope rules, with how many argument
+   * groups are applied to it: `f` 0, `f x` 1. A type applied to one is
+   * constructed; a function is called only by as many as it declares.
+   */
+  | { kind: 'path'; path: string; applied: number }
   /** Field `index` of the union case written `casePath`, which a pattern binds. */
-  | { kind: 'field'; casePath: string; index: number };
+  | { kind: 'field'; casePath: string; index: number }
+  /** `-x`: a number of the type of `x`; of a type with an operator of its own, whatever that gives. */
+  | { kind: 'signed'; of: StatedType };
+
+/** The path `type` is stated with, where it is one name path; undefined for any other. */
+export function pathOfStated(type: StatedType): string | undefined {
+  if (type.kind === 'path') return type.path;
+  return type.kind === 'written' && type.type.kind === 'name' ? type.type.name : undefined;
+}
 
 export interface FsharpArgument {
   /** Absent when the tree does not show it. */
-  type?: ArgumentType;
+  type?: StatedType;
   /** `size = 2`: the parameter or property named `size`, or an equality when the callee has none. */
   named?: string;
   /** Written `&x`: the address of what `type` is the type of. */
@@ -78,10 +91,12 @@ export interface FsharpArgument {
 /** A declared parameter, as a call's arguments are matched against it. */
 export interface FsharpParameter {
   name?: string;
-  /** Absent when no type is written, or a type variable that a constraint limits. */
+  /** Absent when no type is written. */
   type?: WrittenType;
   /** A call may leave it out: `?b`, `[<Optional>]`. */
   optional: boolean;
+  /** Written `?b: int`: the method takes an `int option`, and a call may pass an `int`. */
+  asOption?: true;
   /** It takes any number of trailing arguments: `[<ParamArray>]`. */
   paramArray: boolean;
   /** The call may leave it out and get it back among the results: `[<Out>] x: byref<int>`. */
@@ -126,20 +141,22 @@ export interface FileFacts {
    * the tree shows it.
    */
   typeParameters: Array<{ nodeId: string; declared: number; compiled: number }>;
-  /** The types declarations state for what they hold or return (see `withTypeArguments`), where type arguments are among what they write. */
-  resultTypes: Array<{ nodeId: string; type: string }>;
+  /** The types declarations state for what they hold or return, and an abbreviation (`type Id = int`) for what it stands for. */
+  resultTypes: Array<{ nodeId: string; type: StatedType }>;
   /** The members a type has only as what implements an interface: `interface I with member …`. */
   interfaceMembers: string[];
+  /** How many argument groups each function and member takes: `f a b` 2, `x.M(a, b)` 1. */
+  argumentGroups: Array<{ nodeId: string; count: number }>;
 }
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS parameters (
+CREATE TABLE IF NOT EXISTS declared_parameters (
   file TEXT NOT NULL, node_id TEXT NOT NULL, idx INTEGER NOT NULL, name TEXT,
-  type_kind TEXT, type_name TEXT, optional INTEGER NOT NULL, param_array INTEGER NOT NULL,
+  type TEXT, optional INTEGER NOT NULL, param_array INTEGER NOT NULL,
   PRIMARY KEY (node_id, idx)
 );
-CREATE INDEX IF NOT EXISTS parameters_file ON parameters(file);
+CREATE INDEX IF NOT EXISTS declared_parameters_file ON declared_parameters(file);
 CREATE TABLE IF NOT EXISTS sites (
   id INTEGER PRIMARY KEY, file TEXT NOT NULL, line INTEGER NOT NULL, col INTEGER NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL,
   path TEXT NOT NULL, position TEXT NOT NULL, on_value INTEGER NOT NULL, receiver_type TEXT, has_args INTEGER NOT NULL,
@@ -148,17 +165,14 @@ CREATE TABLE IF NOT EXISTS sites (
 );
 CREATE TABLE IF NOT EXISTS site_labels (site INTEGER NOT NULL, idx INTEGER NOT NULL, path TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS site_labels_site ON site_labels(site);
-CREATE TABLE IF NOT EXISTS site_args (
-  site INTEGER NOT NULL, idx INTEGER NOT NULL, named TEXT,
-  type_kind TEXT, written_kind TEXT, type_text TEXT, field_index INTEGER
-);
-CREATE INDEX IF NOT EXISTS site_args_site ON site_args(site);
+CREATE TABLE IF NOT EXISTS site_arguments (site INTEGER NOT NULL, idx INTEGER NOT NULL, named TEXT, type TEXT);
+CREATE INDEX IF NOT EXISTS site_arguments_site ON site_arguments(site);
 CREATE TABLE IF NOT EXISTS type_parameters (file TEXT NOT NULL, node_id TEXT PRIMARY KEY, count INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS type_parameters_file ON type_parameters(file);
 CREATE TABLE IF NOT EXISTS declared_type_parameters (file TEXT NOT NULL, node_id TEXT PRIMARY KEY, count INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS declared_type_parameters_file ON declared_type_parameters(file);
-CREATE TABLE IF NOT EXISTS result_types (file TEXT NOT NULL, node_id TEXT PRIMARY KEY, type TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS result_types_file ON result_types(file);
+CREATE TABLE IF NOT EXISTS stated_types (file TEXT NOT NULL, node_id TEXT PRIMARY KEY, type TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS stated_types_file ON stated_types(file);
 CREATE TABLE IF NOT EXISTS site_type_arguments (site INTEGER PRIMARY KEY, count INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS site_addresses (site INTEGER NOT NULL, idx INTEGER NOT NULL, PRIMARY KEY (site, idx));
 CREATE TABLE IF NOT EXISTS out_parameters (file TEXT NOT NULL, node_id TEXT NOT NULL, idx INTEGER NOT NULL, PRIMARY KEY (node_id, idx));
@@ -167,6 +181,8 @@ CREATE TABLE IF NOT EXISTS without_parameters (file TEXT NOT NULL, node_id TEXT 
 CREATE INDEX IF NOT EXISTS without_parameters_file ON without_parameters(file);
 CREATE TABLE IF NOT EXISTS interface_members (file TEXT NOT NULL, node_id TEXT PRIMARY KEY);
 CREATE INDEX IF NOT EXISTS interface_members_file ON interface_members(file);
+CREATE TABLE IF NOT EXISTS argument_groups (file TEXT NOT NULL, node_id TEXT PRIMARY KEY, count INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS argument_groups_file ON argument_groups(file);
 `;
 
 /**
@@ -202,8 +218,8 @@ export function keepFileFacts(root: string, file: string, facts: FileFacts): voi
       const generation = codegraphGeneration(root);
       const stored = db.prepare("SELECT value FROM meta WHERE key = 'generation'").get() as { value: string } | undefined;
       if (generation !== null && stored?.value !== generation) {
-        db.exec(`DELETE FROM parameters; DELETE FROM sites; DELETE FROM site_labels; DELETE FROM site_args; DELETE FROM site_type_arguments;
-          DELETE FROM site_addresses; DELETE FROM interface_members; DELETE FROM out_parameters; DELETE FROM without_parameters; DELETE FROM type_parameters; DELETE FROM declared_type_parameters; DELETE FROM result_types;`);
+        db.exec(`DELETE FROM declared_parameters; DELETE FROM sites; DELETE FROM site_labels; DELETE FROM site_arguments; DELETE FROM site_type_arguments;
+          DELETE FROM site_addresses; DELETE FROM interface_members; DELETE FROM out_parameters; DELETE FROM without_parameters; DELETE FROM type_parameters; DELETE FROM declared_type_parameters; DELETE FROM stated_types; DELETE FROM argument_groups;`);
         db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('generation', ?)").run(generation);
       }
       replaceFileFacts(db, file, facts);
@@ -217,7 +233,7 @@ function replaceFileFacts(db: SqliteDatabase, file: string, facts: FileFacts): v
   {
     const old = db.prepare('SELECT id FROM sites WHERE file = ?').all(file) as Array<{ id: number }>;
     const dropLabels = db.prepare('DELETE FROM site_labels WHERE site = ?');
-    const dropArgs = db.prepare('DELETE FROM site_args WHERE site = ?');
+    const dropArgs = db.prepare('DELETE FROM site_arguments WHERE site = ?');
     const dropTypeArguments = db.prepare('DELETE FROM site_type_arguments WHERE site = ?');
     const dropAddresses = db.prepare('DELETE FROM site_addresses WHERE site = ?');
     for (const { id } of old) {
@@ -227,11 +243,12 @@ function replaceFileFacts(db: SqliteDatabase, file: string, facts: FileFacts): v
       dropTypeArguments.run(id);
     }
     db.prepare('DELETE FROM sites WHERE file = ?').run(file);
-    db.prepare('DELETE FROM parameters WHERE file = ?').run(file);
+    db.prepare('DELETE FROM declared_parameters WHERE file = ?').run(file);
     db.prepare('DELETE FROM type_parameters WHERE file = ?').run(file);
     db.prepare('DELETE FROM declared_type_parameters WHERE file = ?').run(file);
-    db.prepare('DELETE FROM result_types WHERE file = ?').run(file);
+    db.prepare('DELETE FROM stated_types WHERE file = ?').run(file);
     db.prepare('DELETE FROM interface_members WHERE file = ?').run(file);
+    db.prepare('DELETE FROM argument_groups WHERE file = ?').run(file);
     db.prepare('DELETE FROM out_parameters WHERE file = ?').run(file);
     db.prepare('DELETE FROM without_parameters WHERE file = ?').run(file);
 
@@ -241,28 +258,29 @@ function replaceFileFacts(db: SqliteDatabase, file: string, facts: FileFacts): v
       addCompiled.run(file, nodeId, compiled);
       addDeclared.run(file, nodeId, declared);
     }
-    const addResultType = db.prepare('INSERT OR REPLACE INTO result_types (file, node_id, type) VALUES (?, ?, ?)');
-    for (const { nodeId, type } of facts.resultTypes) addResultType.run(file, nodeId, type);
+    const addResultType = db.prepare('INSERT OR REPLACE INTO stated_types (file, node_id, type) VALUES (?, ?, ?)');
+    for (const { nodeId, type } of facts.resultTypes) addResultType.run(file, nodeId, JSON.stringify(type));
 
     const addInterfaceMember = db.prepare('INSERT OR REPLACE INTO interface_members (file, node_id) VALUES (?, ?)');
     for (const nodeId of facts.interfaceMembers) addInterfaceMember.run(file, nodeId);
 
+    const addGroups = db.prepare('INSERT OR REPLACE INTO argument_groups (file, node_id, count) VALUES (?, ?, ?)');
+    for (const { nodeId, count } of facts.argumentGroups) addGroups.run(file, nodeId, count);
+
     const addParameter = db.prepare(
-      'INSERT OR REPLACE INTO parameters (file, node_id, idx, name, type_kind, type_name, optional, param_array) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+      'INSERT OR REPLACE INTO declared_parameters (file, node_id, idx, name, type, optional, param_array) VALUES (?, ?, ?, ?, ?, ?, ?)');
     const addOut = db.prepare('INSERT OR REPLACE INTO out_parameters (file, node_id, idx) VALUES (?, ?, ?)');
     const addWithout = db.prepare('INSERT OR REPLACE INTO without_parameters (file, node_id) VALUES (?, ?)');
     for (const { nodeId, parameters } of facts.parameters) {
       if (parameters.length === 0) addWithout.run(file, nodeId);
       parameters.forEach((p, idx) => p.out && addOut.run(file, nodeId, idx));
-      parameters.forEach((p, idx) => addParameter.run(file, nodeId, idx, p.name ?? null, p.type?.kind ?? null,
-        p.type?.kind === 'name' ? p.type.name : null, p.optional ? 1 : 0, p.paramArray ? 1 : 0));
+      parameters.forEach((p, idx) => addParameter.run(file, nodeId, idx, p.name ?? null, asStored(p.type), p.asOption ? 2 : p.optional ? 1 : 0, p.paramArray ? 1 : 0));
     }
 
     const addSite = db.prepare(`INSERT OR IGNORE INTO sites (file, line, col, kind, name, path, position, on_value, receiver_type, has_args,
       is_copy, copy_type, label_line, label_col, label_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
     const addLabel = db.prepare('INSERT INTO site_labels (site, idx, path) VALUES (?, ?, ?)');
-    const addArg = db.prepare(
-      'INSERT INTO site_args (site, idx, named, type_kind, written_kind, type_text, field_index) VALUES (?, ?, ?, ?, ?, ?, ?)');
+    const addArg = db.prepare('INSERT INTO site_arguments (site, idx, named, type) VALUES (?, ?, ?, ?)');
     const addTypeArguments = db.prepare('INSERT INTO site_type_arguments (site, count) VALUES (?, ?)');
     const addAddress = db.prepare('INSERT INTO site_addresses (site, idx) VALUES (?, ?)');
     for (const { key, site } of facts.sites) {
@@ -273,11 +291,7 @@ function replaceFileFacts(db: SqliteDatabase, file: string, facts: FileFacts): v
       if (site.typeArguments !== undefined) addTypeArguments.run(id, site.typeArguments);
       (site.labels ?? []).forEach((label, idx) => addLabel.run(id, idx, joinPath(label)));
       (site.args ?? []).forEach((arg, idx) => {
-        const t = arg.type;
-        addArg.run(id, idx, arg.named ?? null, t?.kind ?? null,
-          t?.kind === 'written' ? t.type.kind : null,
-          t?.kind === 'written' ? (t.type.kind === 'name' ? t.type.name : null) : t?.kind === 'of' || t?.kind === 'value' ? t.path : t?.kind === 'field' ? t.casePath : null,
-          t?.kind === 'field' ? t.index : null);
+        addArg.run(id, idx, arg.named ?? null, asStored(arg.type));
         if (arg.byAddress) addAddress.run(id, idx);
       });
     }
@@ -303,8 +317,8 @@ function readStore(root: string, read: (db: SqliteDatabase) => void): void {
   }
 }
 
-const writtenType = (kind: string | null, name: string | null): WrittenType | undefined =>
-  kind === 'name' && name !== null ? { kind: 'name', name } : kind === 'variable' ? { kind: 'variable' } : kind === 'compound' ? { kind: 'compound' } : undefined;
+/** A type as one column. */
+const asStored = (type: WrittenType | StatedType | undefined): string | null => (type === undefined ? null : JSON.stringify(type));
 
 /**
  * A name path as one column: its names one per line. No F# name holds a line
@@ -328,12 +342,14 @@ export interface StoredFacts {
   typeParameters: Map<string, number>;
   /** How many type parameters its types declare, units of measure among them, by node id. */
   declaredTypeParameters: Map<string, number>;
-  /** What its declarations hold or return, where type arguments are written, by node id. */
-  resultTypes: Map<string, string>;
+  /** What its declarations hold or return, and its abbreviations stand for, by node id. */
+  resultTypes: Map<string, StatedType>;
   /** Where a type of the file names a base type or an interface, and the path it is written with. */
-  bases: Array<{ line: number; column: number; path: string }>;
+  bases: Array<{ line: number; column: number; path: string; inherits: boolean }>;
   /** The node ids of the members its types have only as what implements an interface. */
   interfaceMembers: Set<string>;
+  /** How many argument groups its functions and members take, by node id. */
+  argumentGroups: Map<string, number>;
 }
 
 /** What the store holds for `file` (see `StoredFacts`). */
@@ -342,8 +358,9 @@ export function readFileFacts(root: string, file: string): StoredFacts {
   const parameters = new Map<string, FsharpParameter[]>();
   const typeParameters = new Map<string, number>();
   const declaredTypeParameters = new Map<string, number>();
-  const resultTypes = new Map<string, string>();
+  const resultTypes = new Map<string, StatedType>();
   const interfaceMembers = new Set<string>();
+  const argumentGroups = new Map<string, number>();
   const bases: StoredFacts['bases'] = [];
   readStore(root, (db) => {
     readSites(db, file, sites);
@@ -354,16 +371,19 @@ export function readFileFacts(root: string, file: string): StoredFacts {
     for (const r of db.prepare('SELECT node_id, count FROM declared_type_parameters WHERE file = ?').all(file) as Array<{ node_id: string; count: number }>) {
       declaredTypeParameters.set(r.node_id, r.count);
     }
-    for (const r of db.prepare('SELECT node_id, type FROM result_types WHERE file = ?').all(file) as Array<{ node_id: string; type: string }>) {
-      resultTypes.set(r.node_id, r.type);
+    for (const r of db.prepare('SELECT node_id, type FROM stated_types WHERE file = ?').all(file) as Array<{ node_id: string; type: string }>) {
+      resultTypes.set(r.node_id, JSON.parse(r.type) as StatedType);
+    }
+    for (const r of db.prepare('SELECT node_id, count FROM argument_groups WHERE file = ?').all(file) as Array<{ node_id: string; count: number }>) {
+      argumentGroups.set(r.node_id, r.count);
     }
     for (const r of db.prepare('SELECT node_id FROM interface_members WHERE file = ?').all(file) as Array<{ node_id: string }>) interfaceMembers.add(r.node_id);
-    for (const r of db.prepare("SELECT s.line, s.col, s.path, t.count FROM sites s LEFT JOIN site_type_arguments t ON t.site = s.id WHERE s.file = ? AND s.kind IN ('extends', 'implements') ORDER BY s.line, s.col")
-      .all(file) as Array<{ line: number; col: number; path: string; count: number | null }>) {
-      bases.push({ line: r.line, column: r.col, path: withTypeArguments(splitPath(r.path).join('.'), r.count ?? 0) });
+    for (const r of db.prepare("SELECT s.line, s.col, s.path, s.kind, t.count FROM sites s LEFT JOIN site_type_arguments t ON t.site = s.id WHERE s.file = ? AND s.kind IN ('extends', 'implements') ORDER BY s.line, s.col")
+      .all(file) as Array<{ line: number; col: number; path: string; kind: string; count: number | null }>) {
+      bases.push({ line: r.line, column: r.col, inherits: r.kind === 'extends', path: withTypeArguments(splitPath(r.path).join('.'), r.count ?? 0) });
     }
   });
-  return { sites, parameters, typeParameters, declaredTypeParameters, resultTypes, interfaceMembers, bases };
+  return { sites, parameters, typeParameters, declaredTypeParameters, resultTypes, interfaceMembers, argumentGroups, bases };
 }
 
 function readSites(db: SqliteDatabase, file: string, out: Map<string, FsharpSite>): void {
@@ -373,8 +393,8 @@ function readSites(db: SqliteDatabase, file: string, out: Map<string, FsharpSite
   if (rows.length === 0) return;
   const labels = db.prepare(`SELECT l.site, l.idx, l.path FROM site_labels l JOIN sites s ON s.id = l.site
     WHERE s.file = ? ORDER BY l.site, l.idx`).all(file) as Array<{ site: number; idx: number; path: string }>;
-  const args = db.prepare(`SELECT a.* FROM site_args a JOIN sites s ON s.id = a.site WHERE s.file = ? ORDER BY a.site, a.idx`).all(file) as Array<{
-    site: number; idx: number; named: string | null; type_kind: string | null; written_kind: string | null; type_text: string | null; field_index: number | null }>;
+  const args = db.prepare(`SELECT a.* FROM site_arguments a JOIN sites s ON s.id = a.site WHERE s.file = ? ORDER BY a.site, a.idx`).all(file) as Array<{
+    site: number; idx: number; named: string | null; type: string | null }>;
   const typeArguments = new Map((db.prepare('SELECT t.site, t.count FROM site_type_arguments t JOIN sites s ON s.id = t.site WHERE s.file = ?')
     .all(file) as Array<{ site: number; count: number }>).map((t) => [t.site, t.count]));
   const addresses = new Set((db.prepare('SELECT a.site, a.idx FROM site_addresses a JOIN sites s ON s.id = a.site WHERE s.file = ?')
@@ -402,13 +422,7 @@ function readSites(db: SqliteDatabase, file: string, out: Map<string, FsharpSite
   for (const a of args) {
     const site = byId.get(a.site);
     if (!site?.args) continue;
-    const written = writtenType(a.written_kind, a.type_text);
-    const type: ArgumentType | undefined =
-      a.type_kind === 'written' && written ? { kind: 'written', type: written }
-        : (a.type_kind === 'of' || a.type_kind === 'value') && a.type_text !== null ? { kind: a.type_kind, path: a.type_text }
-          : a.type_kind === 'field' && a.type_text !== null && a.field_index !== null ? { kind: 'field', casePath: a.type_text, index: a.field_index }
-            : undefined;
-    site.args.push({ ...(type ? { type } : {}), ...(a.named !== null ? { named: a.named } : {}), ...(addresses.has(`${a.site}:${a.idx}`) ? { byAddress: true as const } : {}) });
+    site.args.push({ ...(a.type !== null ? { type: JSON.parse(a.type) as StatedType } : {}), ...(a.named !== null ? { named: a.named } : {}), ...(addresses.has(`${a.site}:${a.idx}`) ? { byAddress: true as const } : {}) });
   }
 }
 
@@ -418,12 +432,11 @@ function readParameters(db: SqliteDatabase, file: string, out: Map<string, Fshar
   for (const r of db.prepare('SELECT node_id FROM without_parameters WHERE file = ?').all(file) as Array<{ node_id: string }>) out.set(r.node_id, []);
   const outs = new Set((db.prepare('SELECT node_id, idx FROM out_parameters WHERE file = ?').all(file) as Array<{ node_id: string; idx: number }>)
     .map((o) => `${o.node_id}:${o.idx}`));
-  const rows = db.prepare('SELECT * FROM parameters WHERE file = ? ORDER BY node_id, idx').all(file) as Array<{
-    node_id: string; idx: number; name: string | null; type_kind: string | null; type_name: string | null; optional: number; param_array: number }>;
+  const rows = db.prepare('SELECT * FROM declared_parameters WHERE file = ? ORDER BY node_id, idx').all(file) as Array<{
+    node_id: string; idx: number; name: string | null; type: string | null; optional: number; param_array: number }>;
   for (const r of rows) {
-    const type = writtenType(r.type_kind, r.type_name);
     const list = out.get(r.node_id) ?? [];
-    list.push({ ...(r.name !== null ? { name: r.name } : {}), ...(type ? { type } : {}), optional: r.optional === 1, paramArray: r.param_array === 1, ...(outs.has(`${r.node_id}:${r.idx}`) ? { out: true as const } : {}) });
+    list.push({ ...(r.name !== null ? { name: r.name } : {}), ...(r.type !== null ? { type: JSON.parse(r.type) as WrittenType } : {}), optional: r.optional !== 0, ...(r.optional === 2 ? { asOption: true as const } : {}), paramArray: r.param_array === 1, ...(outs.has(`${r.node_id}:${r.idx}`) ? { out: true as const } : {}) });
     out.set(r.node_id, list);
   }
 }

@@ -2,11 +2,10 @@ import type { Node as SyntaxNode, Tree } from 'web-tree-sitter';
 import { getNodeText } from '../tree-sitter-helpers';
 import type { ExtractorContext, LanguageExtractor } from '../tree-sitter-types';
 import {
-  bindingOf, codeChildren, declaredTypeParameters, expressionType, expressionTypeArguments, isLocalName, isNameAlone, isUnit, literalType, parentOf, pathOf,
-  prefixedType, receiverPath, tupleItems, typeName, typePath,
+  bindingOf, codeChildren, declaredTypeParameters, expressionType, expressionTypeArguments, isLocalName, isUnit, parentOf, pathOf,
+  prefixedType, receiverPath, statedType, tupleItems, typeName, typePath, writtenType,
 } from './fsharp-bindings';
 import {
-  type ArgumentType,
   keepFileFacts,
   type FileFacts,
   type FsharpArgument,
@@ -28,12 +27,25 @@ function recordSite(at: SyntaxNode, kind: string, site: FsharpSite): void {
 
 /**
  * `parameters` of a member with `head` — its type parameters, arguments and
- * result — without the type variables where a constraint there limits what one
- * of them can be (`'T when 'T :> IShape`): then not any type is taken.
+ * result — without the type variables a constraint there limits
+ * (`'T when 'T :> IShape`): not any type can stand for one.
  */
-function withoutConstrained(parameters: FsharpParameter[], head: readonly SyntaxNode[]): FsharpParameter[] {
-  if (!head.some((n) => n.descendantsOfType(['constraint', 'constrained_type']).length > 0)) return parameters;
-  return parameters.map(({ type, ...rest }) => (type && type.kind !== 'variable' ? { ...rest, type } : rest));
+function withoutConstrained(parameters: FsharpParameter[], head: readonly SyntaxNode[], source: string): FsharpParameter[] {
+  const constraints = head.flatMap((n) => n.descendantsOfType(['constraint', 'constrained_type']));
+  if (constraints.length === 0) return parameters;
+  const limited = new Set(constraints.flatMap((c) => c?.descendantsOfType('type_argument') ?? [])
+    .map((variable) => (variable ? codeChildren(variable)[0] : undefined)).map((name) => (name ? getNodeText(name, source) : '')));
+  const read = (type: WrittenType): WrittenType => {
+    switch (type.kind) {
+      case 'variable': return limited.has(type.name) ? { kind: 'unread' } : type;
+      case 'name': return type.arguments ? { ...type, arguments: type.arguments.map(read) } : type;
+      case 'array': return { ...type, of: read(type.of) };
+      case 'tuple': return { ...type, items: type.items.map(read) };
+      case 'function': return { ...type, from: read(type.from), to: read(type.to) };
+      case 'unread': return type;
+    }
+  };
+  return parameters.map((p) => (p.type ? { ...p, type: read(p.type) } : p));
 }
 
 /** Keep that the member `nodeId`, written at `at`, is one its type has only as what implements an interface. */
@@ -59,9 +71,17 @@ function recordTypeParameters(named: SyntaxNode, nodeId: string, source: string)
   FILE_FACTS.get(named.tree)?.typeParameters.push({ nodeId, declared: parameters.length, compiled });
 }
 
-/** Keep the type the declaration `nodeId`, written at `at`, states for what it holds or returns, where its node's `returnType` leaves type arguments out. */
-function recordResultType(at: SyntaxNode, nodeId: string | undefined, type: string | null): void {
-  if (nodeId !== undefined && type !== null && withoutTypeArguments(type) !== type) FILE_FACTS.get(at.tree)?.resultTypes.push({ nodeId, type });
+/** Keep the type the declaration `nodeId`, written at `at`, states for what it holds or returns: by `annotation`, else by the expression that gives it. */
+function recordResultType(at: SyntaxNode, nodeId: string | undefined, annotation: SyntaxNode | null | undefined, given: SyntaxNode | null, source: string): void {
+  if (nodeId === undefined) return;
+  const written = annotation ? writtenType(annotation, source) : null;
+  const type = written ? { kind: 'written' as const, type: written } : annotation ? undefined : statedType(given, source);
+  if (type) FILE_FACTS.get(at.tree)?.resultTypes.push({ nodeId, type });
+}
+
+/** Keep how many argument groups the function or member `nodeId`, written at `at`, takes. */
+function recordArgumentGroups(at: SyntaxNode, nodeId: string | undefined, count: number): void {
+  if (nodeId !== undefined) FILE_FACTS.get(at.tree)?.argumentGroups.push({ nodeId, count });
 }
 
 /** What a node says it holds or returns, for a declaration that states type `type`. */
@@ -253,7 +273,7 @@ function callOf(node: SyntaxNode, source: string): { written: Written; args: Fsh
   if (!fn) return null;
   const written = writtenReference(fn, source);
   if (!written || isStandardOperator(written)) return null;
-  return { written, args: args.length > 0 ? callArguments(args[0]!, source) : [] };
+  return { written, args: args.length > 0 ? callArguments(args[0]!, hasToken(current, '('), source) : [] };
 }
 
 /** `(=)` and `(+)` handed around as values name no project function. */
@@ -263,8 +283,9 @@ function isStandardOperator(written: Written): boolean {
   return STANDARD_OPERATORS.has(name.startsWith('(') && name.endsWith(')') ? name.slice(1, -1) : name);
 }
 
-/** The arguments one argument group passes: `()` none, `(a, b)` two, `x` one. */
-function callArguments(group: SyntaxNode, source: string): FsharpArgument[] {
+/** The arguments one argument group passes: `()` none, `(a, b)` two, `x` one; `inParentheses` when `group` is what stands between them. */
+function callArguments(group: SyntaxNode, inParentheses: boolean, source: string): FsharpArgument[] {
+  if (inParentheses) return tupleItems(group, source).map(({ item, prefix }) => (prefix === null ? argumentOf(item, source) : prefixedArgument(prefix, item, source)));
   if (isUnit(group)) return [];
   const inner = group.type === 'paren_expression' ? codeChildren(group)[0] : group;
   if (!inner) return [];
@@ -276,10 +297,7 @@ function prefixedArgument(prefix: string, operand: SyntaxNode, source: string): 
   // `?size = given` fills the optional parameter `size` with an option.
   const label = prefix === '?' ? namedArgumentLabel(operand, source) : null;
   if (label) return { named: label.name };
-  const literal = literalType(operand);
-  const path = prefixedType(prefix, operand, source);
-  const type: ArgumentType | undefined = path === null ? undefined
-    : literal !== null ? { kind: 'written', type: { kind: 'name', name: literal } } : { kind: isNameAlone(operand, source) ? 'value' : 'of', path };
+  const type = prefixedType(prefix, operand, source);
   return { ...(type ? { type } : {}), ...(prefix === '&' ? { byAddress: true as const } : {}) };
 }
 
@@ -288,10 +306,10 @@ function argumentOf(node: SyntaxNode, source: string): FsharpArgument {
   const label = namedArgumentLabel(node, source);
   if (label) {
     const value = label.infix.namedChildren[label.infix.namedChildCount - 1];
-    const type = label.whole.equals(label.infix) && value ? argumentType(value, source) : undefined;
+    const type = label.whole.equals(label.infix) && value ? statedType(value, source) : undefined;
     return { named: label.name, ...(type ? { type } : {}) };
   }
-  const type = argumentType(node, source);
+  const type = statedType(node, source);
   return type ? { type } : {};
 }
 
@@ -309,23 +327,6 @@ function namedArgumentLabel(node: SyntaxNode, source: string): { name: string; i
   const left = codeChildren(infix)[0];
   const path = left ? pathOf(left, source) : null;
   return path && path.segments.length === 1 ? { name: path.segments[0]!, infix, whole: node } : null;
-}
-
-/** What an argument's type is, as far as the tree shows it: a literal's, a local's, or what a value path holds. */
-function argumentType(node: SyntaxNode, source: string): ArgumentType | undefined {
-  if (node.type === 'paren_expression') {
-    const inner = codeChildren(node)[0];
-    return inner ? argumentType(inner, source) : undefined;
-  }
-  const literal = literalType(node);
-  if (literal) return { kind: 'written', type: { kind: 'name', name: literal } };
-  const path = pathOf(node, source);
-  if (path && path.segments.length === 1) {
-    const field = bindingOf(path.segments[0]!, node, source)?.field;
-    if (field) return { kind: 'field', casePath: field.path.join('.'), index: field.index };
-  }
-  const of = expressionType(node, source);
-  return of ? { kind: isNameAlone(node, source) ? 'value' : 'of', path: of } : undefined;
 }
 
 /** A member on an expression that is no name path (`(f x).Add`, `Box().Add`), as `_.Add`, on what the expression evaluates to. */
@@ -569,6 +570,7 @@ function parameterOf(node: SyntaxNode, source: string, attributes: readonly stri
     ...(path && path.segments.length === 1 ? { name: path.segments[0]! } : {}),
     ...(type ? { type } : {}),
     optional,
+    ...(pattern.type === 'optional_pattern' ? { asOption: true as const } : {}),
     paramArray: hasAttribute(attributes, 'ParamArray'),
     ...(hasAttribute(attributes, 'Out') ? { out: true as const } : {}),
   };
@@ -587,6 +589,7 @@ function signatureParameters(group: SyntaxNode, source: string): FsharpParameter
       ...(name ? { name: txt(name, source) } : {}),
       ...(type ? { type } : {}),
       optional: (named ? hasToken(named, '?') : false) || hasAttribute(attributes, 'Optional'),
+      ...(named && hasToken(named, '?') ? { asOption: true as const } : {}),
       paramArray: hasAttribute(attributes, 'ParamArray'),
       ...(hasAttribute(attributes, 'Out') ? { out: true as const } : {}),
     };
@@ -604,40 +607,6 @@ function caseFields(fields: SyntaxNode, source: string): FsharpParameter[] {
     const type = typeNode ? writtenType(typeNode, source) : null;
     return { ...(name ? { name: getNodeText(name, source) } : {}), ...(type ? { type } : {}), optional: false, paramArray: false };
   });
-}
-
-/**
- * A type as the tree writes it, as far as overloads are told apart by it: a
- * named type (`int`, `Repo`, `Map<string, int>` and `int list` by their
- * generic type and its number of arguments), a type variable (`'T`), or one no single name stands for
- * (`int[]`, `int -> int`, `int * string`). Null for one it does not spell out.
- */
-function writtenType(node: SyntaxNode, source: string): WrittenType | null {
-  const parts = codeChildren(node);
-  switch (node.type) {
-    case 'simple_type':
-    case 'paren_type':
-    case 'atomic_type':
-    case 'type_attribute':
-      return parts[0] ? writtenType(parts[0], source) : null;
-    case 'long_identifier':
-    case 'long_identifier_or_op':
-    case 'identifier':
-    case 'generic_type':
-    case 'postfix_type': {
-      const name = typePath(node, source);
-      return name === null ? null : { kind: 'name', name };
-    }
-    case 'list_type':
-    case 'function_type':
-    case 'compound_type':
-      return { kind: 'compound' };
-    case 'type_argument':
-      // `^t` takes the types with the members its body calls.
-      return hasToken(node, '^') ? null : { kind: 'variable' };
-    default:
-      return null;
-  }
 }
 
 /**
@@ -816,7 +785,7 @@ function objectExpression(ctx: ExtractorContext, node: SyntaxNode, ownerId: stri
   const ref = typeReference(typeNode, ctx.source);
   if (!ref) return;
   const name = ref.path[ref.path.length - 1]!;
-  addReference(ctx, ownerId, ref.at, referenceOf(ref, 'call', constructed ? { args: callArguments(codeChildren(head)[1] ?? head, ctx.source) } : { args: [] }), 'instantiates');
+  addReference(ctx, ownerId, ref.at, referenceOf(ref, 'call', constructed ? { args: callArguments(codeChildren(head)[1] ?? head, hasToken(head, '('), ctx.source) } : { args: [] }), 'instantiates');
   // The base class's constructor arguments are evaluated where the object is built.
   if (constructed) for (const arg of head.namedChildren.slice(1)) visitBody(ctx, arg, ownerId);
   const anon = ctx.createNode('class', `<${name}$anon@${node.startPosition.row + 1}>`, node, {});
@@ -895,6 +864,16 @@ function visitBodyExpressions(children: readonly SyntaxNode[], ctx: ExtractorCon
   ctx.popScope();
 }
 
+/** The constants `node`'s attributes are given, `[<Obsolete(Message)>]`, as references of the symbol they are written on. */
+function visitAttributes(attributes: SyntaxNode | null, ctx: ExtractorContext, id: string | undefined): void {
+  if (!attributes || id === undefined) return;
+  ctx.pushScope(id);
+  for (const attribute of attributes.namedChildren) {
+    for (const given of attribute.namedChildren) if (!isTypeNode(given)) visitBody(ctx, given, id);
+  }
+  ctx.popScope();
+}
+
 /**
  * Handle a `member_defn` (wraps `method_or_prop_defn` or `member_signature`).
  * The node is created in the current scope, so the caller must have pushed the
@@ -905,6 +884,7 @@ function handleMemberDefn(node: SyntaxNode, ctx: ExtractorContext, implementsInt
   // `member private this.X` — the access modifier is a sibling ahead of the definition.
   const inner = node.namedChildren.find((c) => c.type !== 'access_modifier' && c.type !== 'attributes');
   if (!inner) return;
+  const attributes = childOfTypes(node, 'attributes');
 
   if (inner.type === 'method_or_prop_defn') {
     const nameNode = inner.childForFieldName('name');
@@ -962,12 +942,14 @@ function handleMemberDefn(node: SyntaxNode, ctx: ExtractorContext, implementsInt
     const firstArg = argNodes[0];
     const group = firstArg?.type === 'typed_pattern' && firstArg.namedChild(0)?.type !== 'identifier_pattern' ? firstArg.namedChild(0) : firstArg;
     const typeParameters = children.filter((c) => c.type === 'type_arguments');
-    const parameters = !isProperty && group ? withoutConstrained(parametersOf(group, source), [...typeParameters, ...argNodes, ...(retNode ? [retNode] : [])]) : null;
+    const parameters = !isProperty && group ? withoutConstrained(parametersOf(group, source), [...typeParameters, ...argNodes, ...(retNode ? [retNode] : [])], source) : null;
     const result = retNode ? typePath(retNode, source) : expressionType(body ?? null, source);
     Object.assign(extra, returnTypeOf(result));
 
     const memberNode = ctx.createNode(kind, symbolName, node, extra);
-    recordResultType(node, memberNode?.id, result);
+    recordResultType(node, memberNode?.id, retNode, body ?? null, source);
+    if (!isProperty) recordArgumentGroups(node, memberNode?.id, argNodes.length);
+    visitAttributes(attributes, ctx, memberNode?.id);
     if (memberNode) {
       if (implementsInterface) recordInterfaceMember(node, memberNode.id);
       if (parameters) recordParameters(node, memberNode.id, parameters);
@@ -988,6 +970,7 @@ function handleMemberDefn(node: SyntaxNode, ctx: ExtractorContext, implementsInt
       signature: args && !isTypeNode(args) ? txt(args, source).slice(0, 100) : '()',
       isExported: true,
     });
+    visitAttributes(attributes, ctx, ctor?.id);
     if (ctor) {
       recordParameters(node, ctor.id, args && !isTypeNode(args) ? parametersOf(args, source) : []);
       ctx.pushScope(ctor.id);
@@ -1007,7 +990,8 @@ function handleMemberDefn(node: SyntaxNode, ctx: ExtractorContext, implementsInt
       isExported: accessOf(node, source) !== 'private',
       ...returnTypeOf(held),
     });
-    recordResultType(node, field?.id, held);
+    recordResultType(node, field?.id, typeNode, null, source);
+    visitAttributes(attributes, ctx, field?.id);
     if (field && typeNode) addTypeReferences(ctx, field.id, typeNode);
   } else if (inner.type === 'property_or_ident') {
     // `member val Name = name` — the member_defn holds a bare property_or_ident
@@ -1018,14 +1002,16 @@ function handleMemberDefn(node: SyntaxNode, ctx: ExtractorContext, implementsInt
     const keywords = keywordsOf(node);
     const access = accessOf(node, source);
     const annotation = node.namedChildren.find((c) => isTypeNode(c));
-    const result = annotation ? typePath(annotation, source) : expressionType(node.namedChildren.find((c, i) => i > 0 && !isTypeNode(c)) ?? null, source);
+    const initializer = node.namedChildren.find((c, i) => i > 0 && !isTypeNode(c)) ?? null;
+    const result = annotation ? typePath(annotation, source) : expressionType(initializer, source);
     const propNode = ctx.createNode('property', symbolName, node, {
       isStatic: keywords.includes('static') || undefined,
       isExported: access !== 'private',
       ...(access ? { visibility: access } : {}),
       ...returnTypeOf(result),
     });
-    recordResultType(node, propNode?.id, result);
+    recordResultType(node, propNode?.id, annotation, initializer, source);
+    visitAttributes(attributes, ctx, propNode?.id);
     if (propNode) {
       ctx.pushScope(propNode.id);
       for (let i = 1; i < node.namedChildren.length; i++) {
@@ -1043,9 +1029,11 @@ function handleMemberDefn(node: SyntaxNode, ctx: ExtractorContext, implementsInt
     const curried = childOfTypes(inner, 'curried_spec');
     let signature: string | undefined;
     let abstractResult: string | null = null;
+    let resultNode: SyntaxNode | undefined;
     if (curried) {
       const argsSpec = childOfTypes(curried, 'arguments_spec');
       const retNode = curried.namedChildren.find((c) => isTypeNode(c));
+      resultNode = retNode;
       abstractResult = retNode ? typePath(retNode, source) : null;
       const argsText = argsSpec ? txt(argsSpec, source).replace(/^\(/, '').replace(/\)$/, '') : '';
       const retText = retNode ? txt(retNode, source) : undefined;
@@ -1063,25 +1051,66 @@ function handleMemberDefn(node: SyntaxNode, ctx: ExtractorContext, implementsInt
       isExported: true,
       ...returnTypeOf(abstractResult),
     });
-    recordResultType(node, abstractNode?.id, abstractResult);
+    recordResultType(node, abstractNode?.id, resultNode, null, source);
+    visitAttributes(attributes, ctx, abstractNode?.id);
+    if (isMethod && curried) recordArgumentGroups(node, abstractNode?.id, curried.namedChildren.filter((c) => c.type === 'arguments_spec').length);
     const taken = isMethod && curried ? childOfTypes(curried, 'arguments_spec') : null;
-    if (abstractNode && taken) recordParameters(node, abstractNode.id, withoutConstrained(signatureParameters(taken, source), [inner]));
+    if (abstractNode && taken) recordParameters(node, abstractNode.id, withoutConstrained(signatureParameters(taken, source), [inner], source));
     if (abstractNode && curried) addTypeReferences(ctx, abstractNode.id, curried);
   }
 }
 
-/** Whether the type body around an `abstract` member also has a `default` of that name. */
+/** The first argument groups of a type's `abstract` members and of its `default` ones, by the member's name. */
+interface VirtualMembers {
+  abstracts: Array<{ node: SyntaxNode; parameters: FsharpParameter[] }>;
+  defaults: FsharpParameter[][];
+}
+
+/** Per parse tree, the virtual members each type body holds, by the body's id and their name. */
+const VIRTUAL_MEMBERS = new WeakMap<Tree, Map<number, Map<string, VirtualMembers>>>();
+
+function virtualMembersOf(body: SyntaxNode, source: string): Map<string, VirtualMembers> {
+  let perTree = VIRTUAL_MEMBERS.get(body.tree);
+  if (!perTree) VIRTUAL_MEMBERS.set(body.tree, (perTree = new Map()));
+  const cached = perTree.get(body.id);
+  if (cached) return cached;
+  const byName = new Map<string, VirtualMembers>();
+  const named = (name: string): VirtualMembers => {
+    let members = byName.get(name);
+    if (!members) byName.set(name, (members = { abstracts: [], defaults: [] }));
+    return members;
+  };
+  for (const member of body.descendantsOfType('member_defn')) {
+    if (!member) continue;
+    const inner = member.namedChildren.find((c) => c.type === 'method_or_prop_defn' || c.type === 'member_signature');
+    if (inner?.type === 'member_signature') {
+      const nameNode = inner.namedChildren.find((c) => NAME_NODES.has(c.type));
+      const curried = childOfTypes(inner, 'curried_spec');
+      const taken = curried ? childOfTypes(curried, 'arguments_spec') : null;
+      if (nameNode) named(txt(nameNode, source)).abstracts.push({ node: member, parameters: taken ? signatureParameters(taken, source) : [] });
+    } else if (inner && hasToken(member, 'default')) {
+      const nameNode = inner.childForFieldName('name');
+      const own = nameNode?.childForFieldName('method') ?? nameNode?.namedChild(0) ?? null;
+      const group = inner.childForFieldName('args');
+      named(own ? txt(own, source) : nameNode ? lastName(nameNode, source) : '').defaults.push(group ? parametersOf(group, source) : []);
+    }
+  }
+  perTree.set(body.id, byName);
+  return byName;
+}
+
+/** Whether the type body around `abstract` member `memberDefn` has the `default` of it: of several of that name, the one `default` its types allow. */
 function hasDefaultBeside(memberDefn: SyntaxNode, name: string, source: string): boolean {
   let body = memberDefn.parent;
   while (body && body.type === 'type_extension_elements') body = body.parent;
   if (!body) return false;
-  return body.descendantsOfType('member_defn').some((m) => {
-    if (m.equals(memberDefn)) return false;
-    const inner = m.namedChildren.find((c) => c.type === 'method_or_prop_defn');
-    if (!inner || !hasToken(m, 'default')) return false;
-    const nameNode = inner.childForFieldName('name');
-    const own = nameNode?.childForFieldName('method') ?? nameNode?.namedChild(0) ?? null;
-    return (own ? txt(own, source) : nameNode ? lastName(nameNode, source) : '') === name;
+  const { abstracts, defaults } = virtualMembersOf(body, source).get(name) ?? { abstracts: [], defaults: [] };
+  if (defaults.length >= abstracts.length) return defaults.length > 0;
+  const mayBe = (taken: FsharpParameter[], signature: FsharpParameter[]): boolean =>
+    taken.length === signature.length && taken.every((p, i) => !p.type || JSON.stringify(p.type) === JSON.stringify(signature[i]!.type));
+  return defaults.some((taken) => {
+    const possible = abstracts.filter((a) => mayBe(taken, a.parameters));
+    return possible.length === 1 && possible[0]!.node.equals(memberDefn);
   });
 }
 
@@ -1121,10 +1150,11 @@ function handleTypeDefn(
     hasAttribute(attributeList, 'Interface');
   const isStructKeyword = defnNode.type === 'anon_type_defn' && hasToken(defnNode, 'struct');
 
+  const abbreviated = abbreviatedType(defnNode, source);
   let kind: NodeKind;
   switch (defnNode.type) {
     case 'union_type_defn':
-      kind = 'union';
+      kind = abbreviated ? 'type_alias' : 'union';
       break;
     case 'record_type_defn':
       // A record is a class unless `[<Struct>]` makes it a value type.
@@ -1167,11 +1197,15 @@ function handleTypeDefn(
   const typeNode = ctx.createNode(kind, typeName, positionNode, extra);
   if (!typeNode) return true;
   if (typeNameNode) recordTypeParameters(typeNameNode, typeNode.id, source);
+  visitAttributes(attributes, ctx, typeNode.id);
+  const standsFor = abbreviated ?? loneCaseName(defnNode);
+  if (standsFor) recordResultType(defnNode, typeNode.id, standsFor, null, source);
   ctx.pushScope(typeNode.id);
   if (constrArgs) addTypeReferences(ctx, typeNode.id, constrArgs);
 
   for (const child of defnNode.namedChildren) {
     if (child.type === 'type_name' || isTypeNode(child)) continue;
+    if (abbreviated && child.type === 'union_type_cases') continue;
 
     if (child.type === 'union_type_cases' || child.type === 'enum_type_cases') {
       for (const c of child.namedChildren) {
@@ -1187,6 +1221,7 @@ function handleTypeDefn(
             });
             if (member && fields) recordParameters(c, member.id, caseFields(fields, source));
             if (member) addTypeReferences(ctx, member.id, c);
+            visitAttributes(childOfTypes(c, 'attributes'), ctx, member?.id);
           }
         }
       }
@@ -1205,6 +1240,8 @@ function handleTypeDefn(
             const fieldType = fieldTypeNode ? typePath(fieldTypeNode, source) : null;
             if (fieldType) fieldExtra.returnType = fieldType;
             const field = ctx.createNode('field', fieldName, c, fieldExtra);
+            recordResultType(c, field?.id, fieldTypeNode, null, source);
+            visitAttributes(childOfTypes(c, 'attributes'), ctx, field?.id);
             if (field && fieldTypeNode) addTypeReferences(ctx, field.id, fieldTypeNode);
           }
         }
@@ -1225,12 +1262,39 @@ function handleTypeDefn(
   return true;
 }
 
+/** How many argument groups a lambda takes: `fun a b -> …` 2, `function | …` 1. */
+function lambdaGroups(lambda: SyntaxNode): number {
+  return lambda.type === 'function_expression' ? 1 : lambda.namedChildren.filter((c) => c.type === 'argument_patterns').flatMap(codeChildren).length;
+}
+
+/** The type `type Id = int` is another name of; null for a type of its own, or one the file alone does not tell. */
+function abbreviatedType(defnNode: SyntaxNode, source: string): SyntaxNode | null {
+  if (defnNode.type === 'type_abbrev_defn') return defnNode.namedChildren.find((c) => isTypeNode(c)) ?? null;
+  const name = loneCaseName(defnNode);
+  return name && FSHARP_CORE_ABBREVIATIONS.has(txt(name, source)) ? name : null;
+}
+
+/**
+ * The name of `type A = B`, which the grammar reads as a union of one case.
+ * F# reads another name of the type `B` where there is one, else that union:
+ * the declarations in scope say which.
+ */
+function loneCaseName(defnNode: SyntaxNode): SyntaxNode | null {
+  const cases = defnNode.type === 'union_type_defn' ? childOfTypes(defnNode, 'union_type_cases') : null;
+  if (!cases || cases.children.length !== 1 || childOfTypes(defnNode, 'type_extension_elements')) return null;
+  const parts = codeChildren(cases.child(0)!);
+  return parts.length === 1 && NAME_NODES.has(parts[0]!.type) ? parts[0]! : null;
+}
+
 /** `private` / `internal` written on a declaration (an `access_modifier` child), if any. */
 function accessOf(node: SyntaxNode, source: string): 'private' | 'internal' | undefined {
   const modifier = childOfTypes(node, 'access_modifier');
   const text = modifier ? txt(modifier, source) : '';
   return text === 'private' || text === 'internal' ? text : undefined;
 }
+
+/** Nodes that hold a type's elements: its body, and the branches of an `#if` in it. */
+const TYPE_ELEMENT_HOLDERS: ReadonlySet<string> = new Set(['type_extension_elements', 'preproc_if', 'preproc_else']);
 
 /**
  * One element of a type body: a member, an `inherit` / `interface ... with`
@@ -1260,6 +1324,12 @@ function visitTypeElement(c: SyntaxNode, ctx: ExtractorContext, typeId: string):
       }
       return;
     }
+    case 'type_extension_elements':
+    case 'preproc_if':
+    case 'preproc_else':
+      // Each branch of an `#if` holds members of the type.
+      for (const member of codeChildren(c)) if (TYPE_ELEMENT_HOLDERS.has(member.type) || member.type === 'member_defn') visitTypeElement(member, ctx, typeId);
+      return;
     case 'function_or_value_defn':
       // A `let` in a class is private to it: a method or a field.
       handleDefn(c, ctx, { function: 'method', value: 'field' }, true);
@@ -1336,7 +1406,8 @@ function handleBinding(
   // A binding joined by `and` is in scope where its group starts when the group is `let rec`.
   if (!first) decorators.push('and');
   const attrs = first && defn.parent ? childOfTypes(defn.parent, 'attributes') : null;
-  decorators.push(...attributeNames(attrs, source), ...attributeNames(patternHolder ? childOfTypes(patternHolder, 'attributes') : null, source));
+  const patternAttributes = patternHolder ? childOfTypes(patternHolder, 'attributes') : null;
+  decorators.push(...attributeNames(attrs, source), ...attributeNames(patternAttributes, source));
 
   const extra: Record<string, unknown> = {
     isExported: access !== 'private',
@@ -1355,9 +1426,8 @@ function handleBinding(
   if (decorators.length > 0) extra.decorators = decorators;
   // What the binding evaluates to (a function: what a call of it returns): its annotation, else its body's value.
   const annotation = rest.find((c) => isTypeNode(c));
-  const result = boundNames.length !== 1 ? null
-    : annotation ? typePath(annotation, source)
-      : expressionType(lambda ? lambda.namedChild(lambda.namedChildCount - 1) : body, source);
+  const given = lambda ? lambda.namedChild(lambda.namedChildCount - 1) : body;
+  const result = boundNames.length !== 1 ? null : annotation ? typePath(annotation, source) : expressionType(given, source);
   Object.assign(extra, returnTypeOf(result));
 
   // The first binding sits where its `let` does; the ones joined by `and` where their own name does.
@@ -1365,7 +1435,13 @@ function handleBinding(
   // `[<Literal>] let Limit = 10` is a compile-time constant.
   const isLiteral = !isFunction && hasAttribute(decorators, 'Literal');
   const created = ctx.createNode(isFunction ? kinds.function : isLiteral && !classLocal ? 'constant' : kinds.value, symbolName, anchor, extra);
-  recordResultType(defn, created?.id, result);
+  if (boundNames.length === 1) recordResultType(defn, created?.id, annotation, given, source);
+  visitAttributes(attrs, ctx, created?.id);
+  visitAttributes(patternAttributes, ctx, created?.id);
+  if (isFunction) {
+    const own = left.type === 'function_declaration_left' ? left.namedChildren.filter((c) => c.type === 'argument_patterns').flatMap(codeChildren).length : patternParams.length;
+    recordArgumentGroups(defn, created?.id, own + (lambda ? lambdaGroups(lambda) : 0));
+  }
   // `let (|Even|Odd|) n = …` defines the cases `Even` and `Odd`, which a `match` uses by name.
   const activePattern = findFirst(left, (c) => c.type === 'active_pattern');
   if (created && activePattern) {
@@ -1448,7 +1524,7 @@ export const fsharpExtractor: LanguageExtractor = {
       const [fn, ...args] = codeChildren(node);
       const written = fn && (NAME_NODES.has(fn.type) || fn.type === 'dot_expression') ? writtenReference(fn, source) : null;
       if (!written) return undefined;
-      const site = referenceOf(written, 'call', { args: args[0] ? callArguments(args[0], source) : [] });
+      const site = referenceOf(written, 'call', { args: args[0] ? callArguments(args[0], hasToken(node, '('), source) : [] });
       recordSite(written.at, 'calls', site);
       return { name: referenceName(site), at: written.at };
     }
@@ -1461,7 +1537,7 @@ export const fsharpExtractor: LanguageExtractor = {
     // --- The file: its declarations are walked here, so what the tree shows is kept once the file is done ---
 
     if (node.equals(node.tree.rootNode) && !FILE_FACTS.has(node.tree)) {
-      const facts: FileFacts = { sites: [], parameters: [], typeParameters: [], resultTypes: [], interfaceMembers: [] };
+      const facts: FileFacts = { sites: [], parameters: [], typeParameters: [], resultTypes: [], interfaceMembers: [], argumentGroups: [] };
       FILE_FACTS.set(node.tree, facts);
       try {
         for (const child of node.namedChildren) ctx.visitNode(child);

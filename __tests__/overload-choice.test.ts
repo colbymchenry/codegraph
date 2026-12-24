@@ -6,21 +6,27 @@
 import { describe, it, expect } from 'vitest';
 import { chooseMethod, type Argument, type Choice, type Method, type TypeRules } from '../src/resolution/overload-choice';
 
-/** Types of the tests: `Cat` inherits `Animal`, `int` converts to `int64`, `'T` is a method's own, `?` is not known. */
+/**
+ * Types of the tests: `Cat` inherits `Animal`, `int` converts to `int64` and
+ * `float`, `'T` is a method's own, `?` is not known, `ref int` is a reference
+ * cell. Which method each call means is what the F# compiler says.
+ */
 const rules: TypeRules<string> = {
   convert: (from, to) => {
+    if (to === "'T") return 'inferred';
     if (from === '?' || to === '?') return 'unknown';
-    if (from === to || to === "'T") return 'same';
+    if (from === to) return 'same';
     if (to === 'obj' || (from === 'Cat' && to === 'Animal')) return 'subtype';
-    if (from === 'int' && to === 'int64') return 'directed';
+    if (from === 'int' && (to === 'int64' || to === 'float')) return 'directed';
     return 'impossible';
   },
   compare: (a, b) => {
-    if (a === b) return 'same';
+    if (a === b || a === "'T" || b === "'T") return 'same';
     if (a === '?' || b === '?') return 'unknown';
-    const wider = (x: string, y: string): boolean => x === "'T" || (x === 'obj' && y !== "'T") || (x === 'Animal' && y === 'Cat');
+    const wider = (x: string, y: string): boolean => x === 'obj' || (x === 'Animal' && y === 'Cat');
     return wider(b, a) ? 'first' : wider(a, b) ? 'second' : 'neither';
   },
+  cellContent: (type) => (type === '?' ? 'unknown' : type.startsWith('ref ') ? { of: type.slice(4) } : 'none'),
 };
 
 type Written = string | { type: string; name?: string; passing?: 'ref' | 'out' | 'in'; optional?: true; elementType?: string };
@@ -106,9 +112,39 @@ describe('an unknown type', () => {
   });
 });
 
+describe('the one method that takes the arguments as they are', () => {
+  it('before one that takes them as a wider type, whatever else it has', () => {
+    expect(choose([method('text', ['string', { type: 'int', optional: true }]), method('any', ['obj'])], args('string'))).toBe('text');
+    expect(choose([method('many', ['string', { type: 'obj[]', elementType: 'obj' }]), method('any', ['obj'])], args('string'))).toBe('many');
+    expect(choose([method('cat', ['Cat', { type: 'int', optional: true }]), method('animal', ['Animal'])], args('Cat'))).toBe('cat');
+    expect(choose([method('left', ['obj', 'string']), method('right', ['string', 'obj']), method('both', ['string', 'string', { type: 'int', optional: true }])], args('string', 'string'))).toBe('both');
+  });
+
+  it('a number converted as F# converts one among them', () => {
+    expect(choose([method('long', ['int64']), method('any', ['obj'])], args('int'))).toBe('long');
+    expect(choose([method('float', ['float']), method('generic', ["'T"], { typeParameters: 1 })], args('int'))).toBe('float');
+    expect(choose([method('any', ['int64', 'obj']), method('floats', ['int64', 'float'])], args('int', 'int'))).toBe('floats');
+  });
+
+  it('is not known where one more may be such a method', () => {
+    const group = [method('text', ['string', { type: 'int', optional: true }]), method('any', ['obj'])];
+    expect(choose(group, args('?'))).toBe('? text any');
+    expect(choose([method('cat', ['Cat', 'obj']), method('open', ['Cat', '?', { type: 'int', optional: true }])], args('Cat', 'int'))).toBe('? cat open');
+  });
+
+  it('is none where two are', () => {
+    expect(choose([method('long', ['int64']), method('float', ['float'])], args('int'))).toBe('? long float');
+    expect(choose([method('exact', ['int']), method('long', ['int64'])], args('int'))).toBe('exact');
+  });
+});
+
 describe('preferring one of several that take the call', () => {
   it('the one without a type-directed conversion', () => {
-    expect(choose([method('long', ['int64']), method('any', ['obj'])], args('int'))).toBe('any');
+    expect(choose([method('long', ['int64', 'Animal']), method('any', ['obj', 'Animal'])], args('int', 'Cat'))).toBe('any');
+  });
+
+  it('neither for a conversion both make', () => {
+    expect(choose([method('one', ['int64', 'float', 'Animal']), method('two', ['int64', 'int', 'Animal'])], args('int', 'int', 'Cat'))).toBe('? one two');
   });
 
   it('the one that does not collect the arguments in a ParamArray', () => {
@@ -120,7 +156,12 @@ describe('preferring one of several that take the call', () => {
 
   it('of two ParamArray methods, the one with the more precise element', () => {
     const of = (id: string, elementType: string): Method<string, string> => method(id, [{ type: `${elementType}[]`, elementType }]);
-    expect(choose([of('animals', 'Animal'), of('cats', 'Cat')], args('Cat', 'Cat'))).toBe('cats');
+    expect(choose([of('things', 'obj'), of('animals', 'Animal')], args('Cat', 'Cat'))).toBe('animals');
+  });
+
+  it('neither where they leave a different number to the ParamArray', () => {
+    const rest = { type: 'obj[]', elementType: 'obj' };
+    expect(choose([method('first', ['int', rest]), method('all', [rest])], args('int', 'int'))).toBe('? first all');
   });
 
   it('the one that returns no `out` argument', () => {
@@ -133,15 +174,28 @@ describe('preferring one of several that take the call', () => {
   });
 
   it('the one with the more specific parameters', () => {
-    expect(choose([method('animal', ['Animal']), method('cat', ['Cat'])], args('Cat'))).toBe('cat');
+    expect(choose([method('any', ['obj', 'string']), method('animal', ['Animal', 'obj'])], args('Cat', 'string'))).toBe('? any animal');
+    expect(choose([method('any', ['obj', 'obj']), method('animal', ['Animal', 'obj'])], args('Cat', 'string'))).toBe('animal');
     expect(choose([method('left', ['Cat', 'Animal']), method('right', ['Animal', 'Cat'])], args('Cat', 'Cat'))).toBe('? left right');
   });
 
+  it('a type parameter as no less specific than any type', () => {
+    expect(choose([method('generic', ["'T", 'string'], { typeParameters: 1 }), method('any', ['obj', 'obj'])], args('string', 'string'))).toBe('generic');
+    expect(choose([method('generic', ["'T"], { typeParameters: 1 }), method('any', ['obj'])], args('string'))).toBe('any');
+    expect(choose([method('generic', ["'T"], { typeParameters: 1 }), method('animal', ['Animal'])], args('Cat'))).toBe('animal');
+  });
+
   it('a type\'s own method before an extension, and the extension opened last', () => {
-    const early = method('early', ['int'], { extension: { openedAt: 2 } });
-    const late = method('late', ['int'], { extension: { openedAt: 5 } });
+    const early = method('early', ['int'], { extension: { openedAt: 2, of: 'Cat' } });
+    const late = method('late', ['int'], { extension: { openedAt: 5, of: 'Cat' } });
     expect(choose([early, late, method('own', ['int'])], args('int'))).toBe('own');
     expect(choose([late, early], args('int'))).toBe('late');
+  });
+
+  it('the extension of the more specific type', () => {
+    const ofCat = method('cat', ['int'], { extension: { openedAt: 2, of: 'Cat' } });
+    const ofAnimal = method('animal', ['int'], { extension: { openedAt: 5, of: 'Animal' } });
+    expect(choose([ofAnimal, ofCat], args('int'))).toBe('cat');
   });
 
   it('the one that is not generic', () => {
@@ -157,6 +211,16 @@ describe('preferring one of several that take the call', () => {
 
   it('only when that one is known to take the call', () => {
     expect(choose([method('cat', ['Cat', 'string']), method('animal', ['Animal', 'string'])], args('Cat', '?'))).toBe('? cat animal');
+  });
+});
+
+describe('a reference', () => {
+  const group = [method('value', ['int']), method('ref', [{ type: 'int', passing: 'ref' }])];
+
+  it('takes a reference cell of the type, and no value', () => {
+    expect(choose(group, args('ref int'))).toBe('ref');
+    expect(choose(group, args('int'))).toBe('value');
+    expect(choose(group, args('?'))).toBe('? value ref');
   });
 });
 

@@ -1830,6 +1830,21 @@ export class CodeGraph {
           if (before !== now) this.stampPythonRootFingerprint(now);
         }
 
+        // Which of a method's overloads an F# call means rests on declarations
+        // anywhere: what an argument's value returns, what its type inherits,
+        // which type converts to which. An edit to any of them can move a call
+        // in a file this sync never touched.
+        {
+          const changed = result.changedFilePaths ?? [];
+          if ((changed.some((f) => /\.(?:fs|fsi|fsx|cs)$/i.test(f)) || result.filesRemoved > 0) && this.queries.getFilePathsOfLanguage('fsharp').length > 0) {
+            const tOverloads = Date.now();
+            this.resolver.clearCaches();
+            const files = this.orchestrator.resurrectFsharpOverloadEdges(new Set(changed));
+            if (files.length > 0) this.resolver.resolveAndPersist(this.queries.getUnresolvedReferencesByFiles(files));
+            if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] sync-fsharp-overloads: ${Date.now() - tOverloads}ms (${files.length} files)`);
+          }
+        }
+
         // PHP's web root, which an include of `$_SERVER['DOCUMENT_ROOT'] .
         // '/x.php'` goes under when codegraph.json names none, is read from
         // every such include in the project and the files their paths name

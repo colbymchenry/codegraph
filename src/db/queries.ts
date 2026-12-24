@@ -5977,6 +5977,42 @@ export class QueryBuilder {
   }
 
   /**
+   * The resolution edges of `source` code that a choice between overloads made
+   * or can change: into a method that is one of several of its name among the
+   * `declaring` languages, or marked as one of several a call may mean. With
+   * the names that several methods have.
+   */
+  getOverloadEdges(source: Language, declaring: readonly Language[]): {
+    names: string[];
+    edges: Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }>;
+  } {
+    const names = (
+      this.db
+        .prepare(`SELECT name FROM nodes WHERE kind = 'method' AND language IN (${declaring.map(() => '?').join(',')}) GROUP BY name HAVING COUNT(*) > 1`)
+        .all(...declaring) as Array<{ name: string }>
+    ).map((r) => r.name);
+    const overloaded = new Set(names);
+    const rows = this.db
+      .prepare(
+        `SELECT e.*, src.file_path AS source_file_path, src.language AS source_language, tgt.name AS target_name
+           FROM nodes src
+           JOIN edges e ON e.source = src.id
+           JOIN nodes tgt ON tgt.id = e.target
+          WHERE src.language = ?
+            AND tgt.kind = 'method'
+            AND e.kind != 'contains'
+            AND (e.provenance IS NULL OR e.provenance != 'heuristic')
+          ORDER BY e.id`
+      )
+      .all(source) as Array<EdgeRow & { source_file_path: string; source_language: Language; target_name: string }>;
+    const edges = rows
+      .map((row) => ({ name: row.target_name, edge: { ...rowToEdge(row), edgeId: row.id, sourceFilePath: row.source_file_path, sourceLanguage: row.source_language } }))
+      .filter(({ name, edge }) => overloaded.has(name) || edge.metadata?.oneOf !== undefined)
+      .map(({ edge }) => edge);
+    return { names, edges };
+  }
+
+  /**
    * Return a language's parked (status='failed') refs to the pending set —
    * all of them, or only those naming one of `segments` as a dotted part
    * (`x`, `a.x`, `x.b`, `.x`).

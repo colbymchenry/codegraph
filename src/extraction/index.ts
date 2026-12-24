@@ -4029,6 +4029,21 @@ export class ExtractionOrchestrator {
     return this.reopenEdges(this.queries.getResolutionEdgesByTargetName(names, Number.MAX_SAFE_INTEGER).filter((e) => e.sourceLanguage === language));
   }
 
+  /**
+   * Re-open the F# references a choice between overloads decided, outside
+   * `resolved` (files whose references were just resolved): the choice rests
+   * on what the types of the arguments are and inherit, which any F# or C#
+   * file can declare. The files they are in.
+   */
+  resurrectFsharpOverloadEdges(resolved: ReadonlySet<string>): string[] {
+    const { names, edges } = this.queries.getOverloadEdges('fsharp', ['fsharp', 'csharp']);
+    const reopened = edges.filter((e) => !resolved.has(e.sourceFilePath));
+    const files = new Set(reopened.map((e) => e.sourceFilePath));
+    this.reopenEdges(reopened);
+    this.queries.requeueFailedReferencesByLanguage('fsharp', names, files);
+    return [...files];
+  }
+
   private reopenEdges(edges: Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }>): number {
     const edgeIds: number[] = [];
     const refs: UnresolvedReference[] = [];

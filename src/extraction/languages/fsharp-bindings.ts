@@ -19,7 +19,7 @@
  */
 import type { Node as SyntaxNode, Tree } from 'web-tree-sitter';
 import { getNodeText } from '../tree-sitter-helpers';
-import { withTypeArguments } from './fsharp-store';
+import { withTypeArguments, type StatedType, type WrittenType } from './fsharp-store';
 
 /**
  * The node's children that are code: not its punctuation and keywords, nor the
@@ -58,14 +58,6 @@ export function tupleItems(node: SyntaxNode, source: string): Array<{ item: Synt
 function prefixOf(node: SyntaxNode, source: string): string {
   const op = node.namedChildren.find((c) => c.type === 'prefix_op');
   return op ? getNodeText(op, source) : getNodeText(node.child(0)!, source);
-}
-
-/** The prefixes that give a value of their operand's type; `!x` and `&&x` give one of another. */
-const TYPE_KEEPING_PREFIXES: ReadonlySet<string> = new Set(['new', '-', '+']);
-
-/** The type of `operand` written after `prefix`, as `expressionType` gives it; that of what is pointed to for `&x`. */
-export function prefixedType(prefix: string | null, operand: SyntaxNode, source: string, depth = 0): string | null {
-  return prefix === null || prefix === '&' || TYPE_KEEPING_PREFIXES.has(prefix) ? expressionType(operand, source, depth) : null;
 }
 
 /** Node types that are a name path. */
@@ -167,12 +159,14 @@ export class Binding {
   /**
    * `compute` says what the binding holds; `field`, for a name a union case's
    * pattern binds (`s` of `Tag s`), which of the case's fields it holds;
-   * `initializer`, for a `let` or `use` without an annotation, its right side.
+   * `initializer`, for a `let` or `use` without an annotation, its right side;
+   * `annotation`, the type node written for it.
    */
   constructor(
     private readonly compute: (depth: number) => string | null,
     readonly field?: { path: string[]; index: number },
     readonly initializer?: SyntaxNode | null,
+    readonly annotation?: SyntaxNode,
   ) {}
 
   type(depth = 0): string | null {
@@ -187,6 +181,8 @@ export class Binding {
 const UNTYPED = new Binding(() => null);
 
 const typed = (type: string | null): Binding => (type === null ? UNTYPED : new Binding(() => type));
+
+const annotated = (type: SyntaxNode, source: string): Binding => new Binding(() => typePath(type, source), undefined, undefined, type);
 
 /**
  * What a scope node binds: its names, and the one child they are visible in
@@ -279,7 +275,8 @@ function readScopeTable(p: SyntaxNode, source: string): ScopeTable | null {
         // `use r = new Repo()` / `use! c = conn ()`: the name, then its initializer, straight under the declaration.
         if (c.type === 'identifier') {
           const init = children[i + 1] ?? null;
-          names.set(getNodeText(c, source), new Binding((depth) => expressionType(init, source, depth + 1), undefined, init));
+          if (hasKeyword(p, 'use!')) names.set(getNodeText(c, source), UNTYPED);
+          else names.set(getNodeText(c, source), new Binding((depth) => expressionType(init, source, depth + 1), undefined, init));
         } else if (c.type === 'function_or_value_defn') {
           collectDefn(c, source, names);
         }
@@ -327,6 +324,11 @@ function readScopeTable(p: SyntaxNode, source: string): ScopeTable | null {
       return names.size > 0 ? { names } : null;
     }
   }
+}
+
+/** Whether `node` is written with keyword `word` of its own. */
+function hasKeyword(node: SyntaxNode, word: string): boolean {
+  return node.children.some((c) => !c.isNamed && c.type === word);
 }
 
 /** Whether a `let` is local to an expression, rather than a module's or a class's declaration. */
@@ -379,8 +381,9 @@ function collectDefn(defn: SyntaxNode, source: string, into: Map<string, Binding
       continue;
     }
     const body = defn.childForFieldName('body');
-    const annotation = defn.namedChildren.find((c) => !c.equals(left) && !(body && c.equals(body)) && typePath(c, source) !== null);
-    if (!into.has(name)) into.set(name, annotation ? typed(typePath(annotation, source)) : new Binding((depth) => expressionType(body, source, depth + 1), undefined, body));
+    const annotation = defn.namedChildren.find((c) => !c.equals(left) && !(body && c.equals(body)) && writtenType(c, source) !== null);
+    // `let! x = work` binds what running `work` gives, which its builder decides.
+    if (!into.has(name)) into.set(name, annotation ? annotated(annotation, source) : hasKeyword(defn, 'let!') ? UNTYPED : new Binding((depth) => expressionType(body, source, depth + 1), undefined, body));
   }
 }
 
@@ -403,8 +406,8 @@ function collectPattern(pattern: SyntaxNode, source: string, into: Map<string, B
       // `r: Repo` types the name. Around anything else — `(x: int, y) : Result`, a member's
       // arguments and its result type — the annotation is not the name's: what is inside says.
       if (inner.type === 'identifier_pattern' && inner.namedChildCount === 1) {
-        const type = pattern.namedChildren.find((c, i) => i > 0 && typePath(c, source) !== null);
-        add(singleName(inner.namedChild(0), source), typed(type ? typePath(type, source) : null));
+        const type = pattern.namedChildren.find((c, i) => i > 0 && writtenType(c, source) !== null);
+        add(singleName(inner.namedChild(0), source), type ? annotated(type, source) : UNTYPED);
       } else {
         collectPattern(inner, source, into);
       }
@@ -448,7 +451,7 @@ function collectPattern(pattern: SyntaxNode, source: string, into: Map<string, B
 
 /** F#'s names for the types of its literals, by the node the grammar reads each as. */
 const LITERAL_TYPES: Readonly<Record<string, string>> = {
-  int: 'int', int64: 'int64', int16: 'int16', uint16: 'uint16', uint32: 'uint32', uint64: 'uint64',
+  int: 'int', xint: 'int', int64: 'int64', int16: 'int16', uint16: 'uint16', uint32: 'uint32', uint64: 'uint64',
   sbyte: 'sbyte', byte: 'byte', nativeint: 'nativeint', unativeint: 'unativeint', bignum: 'bigint',
   float: 'float', ieee32: 'float32', ieee64: 'float', decimal: 'decimal',
   string: 'string', verbatim_string: 'string', triple_quoted_string: 'string', bytearray: 'byte[]',
@@ -457,11 +460,14 @@ const LITERAL_TYPES: Readonly<Record<string, string>> = {
 
 
 /** The F# type of a literal (`1` → `int`, `"a"` → `string`); null for anything else. */
-export function literalType(node: SyntaxNode): string | null {
+export function literalType(node: SyntaxNode, source: string): string | null {
   if (isUnit(node)) return 'unit';
   if (node.type !== 'const') return null;
   const literal = node.namedChildren.find((c) => c.type !== 'block_comment' && c.type !== 'line_comment');
-  return (literal && LITERAL_TYPES[literal.type]) ?? null;
+  if (!literal) return null;
+  // `'a'B` is a byte; the grammar has one token for it and for `'a'`.
+  if (literal.type === 'char' && getNodeText(literal, source).endsWith('B')) return 'byte';
+  return LITERAL_TYPES[literal.type] ?? null;
 }
 
 /**
@@ -477,7 +483,7 @@ export function expressionType(expr: SyntaxNode | null, source: string, depth = 
       return expressionType(expr.namedChild(expr.namedChildCount - 1), source, depth);
     case 'prefixed_expression': {
       const [first, ...rest] = tupleItems(expr, source);
-      return first && rest.length === 0 && first.prefix !== '&' ? prefixedType(first.prefix, first.item, source, depth) : null;
+      return first && rest.length === 0 && (first.prefix === null || first.prefix === 'new') ? expressionType(first.item, source, depth) : null;
     }
     case 'typecast_expression': {
       // `e :> T`, `e :?> T`.
@@ -485,9 +491,8 @@ export function expressionType(expr: SyntaxNode | null, source: string, depth = 
       return type ? typePath(type, source) : null;
     }
     case 'application_expression': {
-      let fn = expr.namedChild(0);
-      while (fn && fn.type === 'application_expression') fn = fn.namedChild(0);
-      return fn ? valuePath(fn, source, depth) : null;
+      const applied = applicationOf(expr);
+      return applied ? valuePath(applied.fn, source, depth) : null;
     }
     case 'typed_expression': {
       // `Repo<int>()` and `Factory.make<int> ()`: the name beside its type arguments.
@@ -500,24 +505,163 @@ export function expressionType(expr: SyntaxNode | null, source: string, depth = 
       return expressionType(expr.namedChild(expr.namedChildCount - 1), source, depth);
     case 'const':
     case 'unit':
-      return literalType(expr);
+      return literalType(expr, source);
     default:
       return valuePath(expr, source, depth);
   }
 }
 
+/** What an application applies, and to how many argument groups; null for `xs[0]`, which takes an item out of what it is written after. */
+function applicationOf(expr: SyntaxNode): { fn: SyntaxNode; groups: number } | null {
+  let [fn, groups] = [expr, 0];
+  while (fn.type === 'application_expression') {
+    const [head, ...args] = codeChildren(fn);
+    if (!head || args.some((a) => a.type === 'list_expression' && a.startIndex === head.endIndex)) return null;
+    [fn, groups] = [head, groups + args.length];
+  }
+  return { fn, groups };
+}
+
 /**
- * Whether `expr` is a name path and nothing applied to it, itself or through
- * the local it names: `r.Load`, or `load` after `let load = r.Load`. Where
- * the path names a function, that function is the value, not what it returns.
+ * What the type of the value `expr` gives is, as far as the tree shows it: a
+ * type written there or where the local it names is bound, or the path of the
+ * declaration that states it.
  */
-export function isNameAlone(expr: SyntaxNode | null, source: string, depth = 0): boolean {
-  if (!expr || depth > MAX_DEPTH) return false;
-  if (expr.type === 'paren_expression') return isNameAlone(codeChildren(expr)[0] ?? null, source, depth + 1);
+export function statedType(expr: SyntaxNode | null, source: string, depth = 0): StatedType | undefined {
+  if (!expr || depth > MAX_DEPTH) return undefined;
+  const written = (type: WrittenType | null | undefined): StatedType | undefined => (type ? { kind: 'written', type } : undefined);
+  const literal = literalType(expr, source);
+  if (literal !== null) return written(namedType(literal));
+  switch (expr.type) {
+    case 'paren_expression':
+      return statedType(codeChildren(expr)[0] ?? null, source, depth);
+    case 'declaration_expression':
+      return statedType(expr.childForFieldName('in'), source, depth);
+    case 'sequential_expression': {
+      const parts = codeChildren(expr);
+      return statedType(parts[parts.length - 1] ?? null, source, depth);
+    }
+    case 'typecast_expression': {
+      // `e :> T`, `e :?> T`, `(e : T)`.
+      const type = codeChildren(expr).slice(1).map((c) => writtenType(c, source)).find((t) => t !== null);
+      return written(type);
+    }
+    case 'prefixed_expression': {
+      const [first, ...rest] = tupleItems(expr, source);
+      if (!first || rest.length > 0) return undefined;
+      return first.prefix === null ? undefined : prefixedType(first.prefix, first.item, source, depth);
+    }
+    case 'list_expression':
+      return written({ kind: 'name', name: 'list`1', arguments: [itemType(expr, source)] });
+    case 'array_expression':
+      return written({ kind: 'array', of: itemType(expr, source) });
+    case 'tuple_expression':
+      return written({ kind: 'tuple', items: tupleItems(expr, source).map(({ item, prefix }) => {
+        const type = prefix === null ? statedType(item, source, depth + 1) : prefixedType(prefix, item, source, depth + 1);
+        return type?.kind === 'written' ? type.type : UNREAD;
+      }) });
+    case 'fun_expression':
+      return written(functionType(expr, source));
+    case 'application_expression': {
+      const applied = applicationOf(expr);
+      const path = applied ? valuePath(applied.fn, source, depth) : null;
+      return applied && path !== null ? { kind: 'path', path, applied: applied.groups } : undefined;
+    }
+  }
   const path = pathOf(expr, source);
-  if (!path) return expr.type === 'dot_expression';
-  const local = path.segments.length === 1 ? bindingOf(path.segments[0]!, expr, source) : undefined;
-  return local === undefined || (local.initializer != null && isNameAlone(local.initializer, source, depth + 1));
+  const local = path?.segments.length === 1 ? bindingOf(path.segments[0]!, expr, source) : undefined;
+  if (local) {
+    if (local.field) return { kind: 'field', casePath: local.field.path.join('.'), index: local.field.index };
+    if (local.annotation) return written(writtenType(local.annotation, source));
+    if (local.initializer) return statedType(local.initializer, source, depth + 1);
+    const type = local.type(depth);
+    return type === null ? undefined : written(namedType(type));
+  }
+  const value = valuePath(expr, source, depth);
+  return value === null ? undefined : { kind: 'path', path: value, applied: 0 };
+}
+
+/** The type of `operand` written after `prefix`: `new Repo()`, `-1`; of what is pointed to for `&x`. */
+export function prefixedType(prefix: string, operand: SyntaxNode, source: string, depth = 0): StatedType | undefined {
+  const type = statedType(operand, source, depth);
+  if (prefix === 'new' || prefix === '&') return type;
+  return type && (prefix === '-' || prefix === '+') ? { kind: 'signed', of: type } : undefined;
+}
+
+/** The type of the items written in a list or an array, where every one is a literal of that type. */
+function itemType(list: SyntaxNode, source: string): WrittenType {
+  const [first, ...rest] = codeChildren(list).map((item) => literalType(item, source));
+  return first != null && rest.every((type) => type === first) ? namedType(first) : UNREAD;
+}
+
+/** The type of `fun (x: int) y -> …`: what it gives is not read. */
+function functionType(lambda: SyntaxNode, source: string): WrittenType {
+  const parameters = codeChildren(lambda).filter((c) => c.type === 'argument_patterns').flatMap(codeChildren);
+  return parameters.reduceRight<WrittenType>((to, parameter) => {
+    const type = parameter.type === 'typed_pattern' ? codeChildren(parameter).slice(1).map((c) => writtenType(c, source)).find((t) => t !== null) : undefined;
+    return { kind: 'function', from: type ?? UNREAD, to };
+  }, UNREAD);
+}
+
+const UNREAD: WrittenType = { kind: 'unread' };
+
+/** The type a path without type arguments names (`int`), or one whose type arguments are only counted (`` Repo`1 ``). */
+function namedType(name: string): WrittenType {
+  return name.endsWith('[]') ? { kind: 'array', of: namedType(name.slice(0, -2)) } : { kind: 'name', name };
+}
+
+/** A type as the tree writes it; null for a node that is no type. */
+export function writtenType(node: SyntaxNode, source: string): WrittenType | null {
+  const parts = codeChildren(node);
+  const read = (type: SyntaxNode | undefined): WrittenType => (type ? (writtenType(type, source) ?? UNREAD) : UNREAD);
+  switch (node.type) {
+    case 'simple_type':
+    case 'paren_type':
+    case 'atomic_type':
+    case 'type_attribute':
+      return parts.length === 1 ? writtenType(parts[0]!, source) : null;
+    case 'long_identifier':
+    case 'long_identifier_or_op':
+    case 'identifier': {
+      const name = typePath(node, source);
+      return name === null ? null : { kind: 'name', name };
+    }
+    case 'generic_type':
+    case 'postfix_type': {
+      const name = typePath(node, source);
+      if (name === null) return UNREAD;
+      const list = node.type === 'generic_type' ? parts.find((c) => c.type === 'type_attributes') : undefined;
+      return { kind: 'name', name, arguments: (node.type === 'postfix_type' ? parts.slice(0, 1) : list ? codeChildren(list) : []).map(read) };
+    }
+    case 'list_type':
+      // `int[,]` is another type than `int[]`.
+      return node.children.some((c) => !c.isNamed && c.type === '[]') ? { kind: 'array', of: read(parts[0]) } : UNREAD;
+    case 'function_type':
+      return { kind: 'function', from: read(parts[0]), to: read(parts[1]) };
+    case 'compound_type': {
+      const items = compoundItems(node);
+      const last = items[items.length - 1]!;
+      // The grammar takes `a * b -> c` for `a * (b -> c)`; F# reads `(a * b) -> c`.
+      if (last.type !== 'function_type') return { kind: 'tuple', items: items.map(read) };
+      const [lastItem, to] = codeChildren(last);
+      return { kind: 'function', from: { kind: 'tuple', items: [...items.slice(0, -1), lastItem].map((c) => read(c)) }, to: read(to) };
+    }
+    case 'type_argument':
+      // `^t` takes the types with the members its body calls.
+      return hasKeyword(node, '^') || parts.length === 0 ? UNREAD : { kind: 'variable', name: getNodeText(parts[0]!, source) };
+    case 'flexible_type':
+    case 'struct_type':
+    case 'anon_record_type':
+    case 'constrained_type':
+      return UNREAD;
+    default:
+      return null;
+  }
+}
+
+/** The items of `a * b * c`, which the grammar nests to the right. */
+function compoundItems(node: SyntaxNode): SyntaxNode[] {
+  return codeChildren(node).flatMap((c) => (c.type === 'compound_type' ? compoundItems(c) : [c]));
 }
 
 /** The path a name or member-access expression stands for, its head replaced by the type a local binding states. */

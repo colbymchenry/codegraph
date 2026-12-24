@@ -222,7 +222,7 @@ type Box() =
   const storedFiles = (): string[] => {
     const { db } = createDatabase(path.join(dir, '.codegraph', 'fsharp.db'), { readOnly: true });
     try {
-      const rows = db.prepare('SELECT file FROM sites UNION SELECT file FROM parameters ORDER BY file').all() as Array<{ file: string }>;
+      const rows = db.prepare('SELECT file FROM sites UNION SELECT file FROM declared_parameters ORDER BY file').all() as Array<{ file: string }>;
       return rows.map((r) => r.file);
     } finally {
       db.close();

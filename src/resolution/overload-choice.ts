@@ -16,6 +16,8 @@
 /** How an argument of one type is passed where another is taken. */
 export type Conversion =
   | 'same'
+  /** To a type parameter of the method, which then stands for it. */
+  | 'inferred'
   /** To what the type inherits or implements. */
   | 'subtype'
   /** By a conversion F# inserts: `int` to `int64`, `op_Implicit`. */
@@ -23,19 +25,27 @@ export type Conversion =
   | 'impossible'
   | 'unknown';
 
-/** Which of two types is the more specific: `Cat` of `Animal` and `Cat`. */
+/**
+ * Which of two types is the more specific: `Cat` of `Animal` and `Cat`. A type
+ * parameter of a method is as specific as whatever it is compared with.
+ */
 export type Specificity = 'same' | 'first' | 'second' | 'neither' | 'unknown';
 
 export interface TypeRules<T> {
   convert(from: T, to: T): Conversion;
   compare(first: T, second: T): Specificity;
+  /** What a value of `type` holds when it is a reference cell, which F# passes where a reference is taken. */
+  cellContent(type: T): { of: T } | 'none' | 'unknown';
 }
 
 export type Passing = 'value' | 'ref' | 'out' | 'in';
 
 export interface Parameter<T> {
   name?: string;
+  /** The type of what a call passes for it. */
   type: T;
+  /** Its type as the method declares it, where that is another: `int option` for the `int` of `?size: int`. */
+  declaredAs?: T;
   passing: Passing;
   /** A call may leave it out. */
   optional: boolean;
@@ -50,8 +60,8 @@ export interface Method<M, T> {
   parameters: readonly Parameter<T>[] | null;
   /** How many type parameters of its own it has. */
   typeParameters: number;
-  /** Set for an extension member, with the line its module was opened on. */
-  extension: { openedAt: number } | null;
+  /** Set for an extension member: the line its module was opened on, and the type it extends. */
+  extension: { openedAt: number; of: T } | null;
   /** Whether what the method returns may have a property `name`, which `M(name = value)` then sets. */
   mayReturnSettable?: (name: string) => boolean;
 }
@@ -74,6 +84,10 @@ export type Choice<M> =
 /** One way a method takes a call (a "prospective method call" of the specification). */
 interface Application<M, T> {
   method: Method<M, T>;
+  /** Every parameter of the method. */
+  parameters: readonly Parameter<T>[];
+  /** Those the arguments without a name fill one by one. */
+  filled: readonly Parameter<T>[];
   /** What each argument is passed to, in the order of the call; null for one that sets a property. */
   taken: ReadonlyArray<T | null>;
   conversions: readonly Conversion[];
@@ -83,7 +97,6 @@ interface Application<M, T> {
   returnsOut: boolean;
   /** Optional parameters the call leaves out. */
   leavesOptional: boolean;
-  certain: boolean;
 }
 
 type Preference = 'first' | 'second' | 'neither' | 'unknown';
@@ -95,10 +108,23 @@ export function chooseMethod<M, T>(group: readonly Method<M, T>[], args: readonl
     if (method.parameters === null) return [unread(method, args)];
     return applicationsOf(method, method.parameters, args, rules);
   });
-  const beaten = (a: Application<M, T>): boolean =>
-    possible.some((b) => b !== a && b.certain && preferenceOf(b, a, args, rules) === 'first');
-  const left = possible.filter((a) => !beaten(a));
-  return choiceOf(group.filter((method) => left.some((a) => a.method === method)));
+  // F# takes the one method that takes the arguments as they are, before its rules prefer any.
+  const exact = possible.filter((a) => takesAsTheyAre(a) === 'yes');
+  const maybeExact = possible.filter((a) => takesAsTheyAre(a) === 'unknown');
+  if (exact.length === 1 && maybeExact.length === 0) return choiceOf([exact[0]!.method]);
+  const onlyExact = exact.length === 0 ? maybeExact : exact.length === 1 ? exact : [];
+
+  const isCertain = (a: Application<M, T>): boolean => a.method.parameters !== null && !a.conversions.includes('unknown');
+  const isBeaten = (a: Application<M, T>): boolean =>
+    possible.some((b) => b !== a && isCertain(b) && preferenceOf(b, a, rules) === 'first');
+  const left = new Set([...onlyExact, ...possible.filter((a) => !isBeaten(a))].map((a) => a.method));
+  return choiceOf(group.filter((method) => left.has(method)));
+}
+
+/** Whether every argument is of the very type taken, or one F# converts by itself to it. */
+function takesAsTheyAre<M, T>(application: Application<M, T>): 'yes' | 'no' | 'unknown' {
+  if (application.conversions.some((c) => c === 'subtype' || c === 'inferred')) return 'no';
+  return application.method.parameters === null || application.conversions.includes('unknown') ? 'unknown' : 'yes';
 }
 
 function choiceOf<M, T>(left: readonly Method<M, T>[]): Choice<M> {
@@ -108,7 +134,7 @@ function choiceOf<M, T>(left: readonly Method<M, T>[]): Choice<M> {
 }
 
 function unread<M, T>(method: Method<M, T>, args: readonly Argument<T>[]): Application<M, T> {
-  return { method, taken: [], conversions: args.map(() => 'unknown'), collected: null, returnsOut: false, leavesOptional: false, certain: false };
+  return { method, parameters: [], filled: [], taken: [], conversions: args.map(() => 'unknown'), collected: null, returnsOut: false, leavesOptional: false };
 }
 
 /** The ways `method` can take `args`: none when a fact rules it out, two when a ParamArray is filled by an array or by separate arguments. */
@@ -136,11 +162,10 @@ function applicationsOf<M, T>(
   if (last?.elementType !== undefined) forms.push({ formal: formal.slice(0, -1), collected: last.elementType });
 
   return forms.flatMap((form): Application<M, T>[] => {
-    if (form.collected === null ? unnamed.length > form.formal.length : unnamed.length < form.formal.length) return [];
+    if (form.collected === null && unnamed.length > form.formal.length) return [];
+    const filled = form.formal.slice(0, unnamed.length);
     const omitted = form.formal.slice(unnamed.length);
-    const returnsOut = omitted.length > 0 && omitted.every((p) => p.passing === 'out');
-    const leavesOptional = !returnsOut && omitted.length > 0;
-    if (leavesOptional && !omitted.every((p) => p.optional)) return [];
+    if (!omitted.every((p) => p.optional || p.passing === 'out')) return [];
 
     const taken: Array<T | null> = [];
     const conversions: Conversion[] = [];
@@ -151,58 +176,75 @@ function applicationsOf<M, T>(
         conversions.push('unknown');
         continue;
       }
-      const parameter = named.get(arg) ?? form.formal[position++];
+      const parameter = named.get(arg) ?? filled[position++];
       const type = parameter ? parameter.type : form.collected!;
       taken.push(type);
       conversions.push(passed(arg, type, parameter?.passing ?? 'value', rules));
     }
     if (conversions.includes('impossible')) return [];
-    return [{ method, taken, conversions, collected: form.collected, returnsOut, leavesOptional, certain: !conversions.includes('unknown') }];
+    return [{
+      method, parameters, filled, taken, conversions, collected: form.collected,
+      returnsOut: omitted.some((p) => !p.optional), leavesOptional: omitted.some((p) => p.optional),
+    }];
   });
 }
 
 /** How `arg` is passed to a parameter of `type`. */
 function passed<T>(arg: Argument<T>, type: T, passing: Passing, rules: TypeRules<T>): Conversion {
-  const converted = rules.convert(arg.type, type);
   if (arg.byAddress) {
     // A pointer to a `T` fills no parameter that takes a `T`, and only one to the very type fills a reference.
-    if (passing === 'value') return 'impossible';
-    return converted === 'subtype' || converted === 'directed' ? 'impossible' : converted;
+    return passing === 'value' ? 'impossible' : ofTheType(rules.convert(arg.type, type));
   }
-  if (passing === 'value' || passing === 'in') return converted;
-  // Without `&`, a reference takes a reference cell of the type, which the type itself is not.
-  return converted === 'unknown' ? 'unknown' : 'impossible';
+  if (passing === 'value' || passing === 'in') return rules.convert(arg.type, type);
+  const content = rules.cellContent(arg.type);
+  switch (content) {
+    case 'none': return 'impossible';
+    case 'unknown': return 'unknown';
+    default: return ofTheType(rules.convert(content.of, type));
+  }
+}
+
+/** How what is passed by reference, not by value, is taken: no conversion of the value applies. */
+function ofTheType(converted: Conversion): Conversion {
+  return converted === 'subtype' || converted === 'directed' ? 'impossible' : converted;
 }
 
 /** Which of two applicable methods F# prefers, by the first of its rules that tells them apart. */
-function preferenceOf<M, T>(a: Application<M, T>, b: Application<M, T>, args: readonly Argument<T>[], rules: TypeRules<T>): Preference {
+function preferenceOf<M, T>(a: Application<M, T>, b: Application<M, T>, rules: TypeRules<T>): Preference {
   if (a.method === b.method) return 'neither';
   if (a.method.parameters === null || b.method.parameters === null) return 'unknown';
-  const compared = args.map((_, i): Specificity => {
-    const [first, second] = [a.taken[i] ?? null, b.taken[i] ?? null];
-    return first === null || second === null ? (first === second ? 'same' : 'unknown') : rules.compare(first, second);
-  });
-
-  // F# RFC FS-1093: a method that takes the call without a type-directed conversion comes first.
-  const directed = (x: Application<M, T>): 'yes' | 'no' | 'unknown' => {
-    const where = x.conversions.filter((_, i) => compared[i] !== 'same');
-    return where.includes('directed') ? 'yes' : where.includes('unknown') ? 'unknown' : 'no';
-  };
-  const conversions = [directed(a), directed(b)];
-  if (conversions.includes('unknown')) return 'unknown';
+  const conversions = withoutConversion(a, b, rules);
+  if (conversions !== 'neither') return conversions;
+  // What an extension extends is compared as an argument is.
+  const extended = a.method.extension !== null && b.method.extension !== null ? [rules.compare(a.method.extension.of, b.method.extension.of)] : [];
   const steps: Preference[] = [
-    without(conversions[0] === 'yes', conversions[1] === 'yes'),
     a.collected !== null && b.collected !== null
       ? preferenceBy(rules.compare(a.collected, b.collected))
       : without(a.collected !== null, b.collected !== null),
     without(a.returnsOut, b.returnsOut),
     without(a.leavesOptional, b.leavesOptional),
-    moreSpecific(compared.filter((_, i) => args[i]!.name === undefined)),
+    a.filled.length === b.filled.length ? moreSpecific([...extended, ...comparisons(a.filled, b.filled, rules)]) : 'neither',
     without(a.method.extension !== null, b.method.extension !== null),
     lastOpened(a.method.extension, b.method.extension),
     without(a.method.typeParameters > 0, b.method.typeParameters > 0),
+    moreSpecific(comparisons(a.parameters, b.parameters, rules)),
   ];
   return steps.find((s) => s !== 'neither') ?? 'neither';
+}
+
+/** F# RFC FS-1093: the one that takes the call without a type-directed conversion. */
+function withoutConversion<M, T>(a: Application<M, T>, b: Application<M, T>, rules: TypeRules<T>): Preference {
+  // An argument both take as one type is converted for both or for neither.
+  const alike = a.taken.map((type, i) => type !== null && b.taken[i] != null && rules.compare(type, b.taken[i]!) === 'same' && a.conversions[i] === b.conversions[i]);
+  if (alike.some((same, i) => same && a.conversions[i] === 'directed')) return 'neither';
+  const converts = (x: Application<M, T>): boolean | null => {
+    const own = x.conversions.filter((_, i) => !alike[i]);
+    return own.includes('directed') ? true : own.includes('unknown') ? null : false;
+  };
+  const [first, second] = [converts(a), converts(b)];
+  if (first === null || second === null) return 'unknown';
+  // Where a conversion both may make is not known, neither is what theirs decides.
+  return first !== second && alike.some((same, i) => same && a.conversions[i] === 'unknown') ? 'unknown' : without(first, second);
 }
 
 /** The one that does not have what F# would rather do without. */
@@ -214,10 +256,24 @@ function preferenceBy(specificity: Specificity): Preference {
   return specificity === 'same' ? 'neither' : specificity;
 }
 
-/** The method whose every parameter is at least as specific, and one more so. */
+/** How the parameters of two methods compare, one by one; nothing where they are not as many. */
+function comparisons<T>(first: readonly Parameter<T>[], second: readonly Parameter<T>[], rules: TypeRules<T>): Specificity[] {
+  if (first.length !== second.length) return [];
+  return first.map((p, i) => {
+    const q = second[i]!;
+    const compared = rules.compare(p.declaredAs ?? p.type, q.declaredAs ?? q.type);
+    if (p.passing === q.passing) return compared;
+    // A reference is of no type a value is; of a `T` and an `inref<T>` F# prefers the `T`.
+    if (compared === 'unknown') return 'unknown';
+    if (compared !== 'same') return 'neither';
+    return p.passing === 'value' && q.passing === 'in' ? 'first' : p.passing === 'in' && q.passing === 'value' ? 'second' : 'neither';
+  });
+}
+
+/** The method with a parameter more specific than the other's, and none less so. */
 function moreSpecific(compared: readonly Specificity[]): Preference {
   const has = (s: Specificity): boolean => compared.includes(s);
-  if (has('neither') || (has('first') && has('second'))) return 'neither';
+  if (has('first') && has('second')) return 'neither';
   if (has('unknown')) return 'unknown';
   return has('first') ? 'first' : has('second') ? 'second' : 'neither';
 }

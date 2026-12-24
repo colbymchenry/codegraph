@@ -43,7 +43,8 @@ import {
   type CsharpUnit,
   type SyntaxNode,
 } from './csharp-syntax';
-import { CSHARP_BASIC_TYPES, UNKNOWN, type DotnetType } from './dotnet-type';
+import { withTypeArguments } from '../extraction/languages/fsharp-store';
+import { basicType, CSHARP_BASIC_TYPES, knownTypeNamed, UNKNOWN, type DotnetType } from './dotnet-type';
 import type { Parameter, Passing } from './overload-choice';
 import { clearDotnetProjects, dotnetProjectOf, isFsharpFileVisibleFrom } from './dotnet-projects';
 import {
@@ -158,6 +159,28 @@ function finalNameOf(node: SyntaxNode): string | null {
     default:
       return null;
   }
+}
+
+/** Syntax that writes a type as a name. */
+const NAME_SYNTAX: ReadonlySet<string> = new Set(['identifier', 'generic_name', 'qualified_name', 'alias_qualified_name']);
+
+/** The type arguments a name-like node writes with its last name: `int` of `System.Collections.Generic.List<int>`. */
+function typeArgumentsWritten(node: SyntaxNode): SyntaxNode[] {
+  if (node.type === 'qualified_name' || node.type === 'alias_qualified_name') {
+    const name = fieldOf(node, 'name');
+    return name ? typeArgumentsWritten(name) : [];
+  }
+  const list = node.type === 'generic_name' ? namedChildrenOf(node).find((c) => c.type === 'type_argument_list') : undefined;
+  return list ? namedChildrenOf(list) : [];
+}
+
+/** The dotted path a name-like node writes, without type arguments. */
+function pathWritten(node: SyntaxNode): string {
+  if (node.type !== 'qualified_name' && node.type !== 'alias_qualified_name') return simpleNameOf(node)?.name ?? node.text;
+  // `global::System` is `System`, looked up from the global namespace.
+  if (fieldOf(node, 'alias')?.text === 'global') return pathWritten(fieldOf(node, 'name') ?? node);
+  // The names of a qualified name are its children in order; the last is its `name`.
+  return namedChildrenOf(node).map(pathWritten).join('.');
 }
 
 const OPENERS = '([{<';
@@ -299,8 +322,7 @@ const NO_ALIASES: ReadonlySet<string> = new Set();
 
 /** A method as its C# declaration states it. */
 export interface CsharpMethod {
-  /** Each with its type as written, which tells two declarations of one method in one file alike whatever the type is. */
-  parameters: Array<Parameter<DotnetType> & { written: string }>;
+  parameters: Array<Parameter<DotnetType>>;
   typeParameters: number;
   overrides: boolean;
   /** Written `void IQueue.Push(int x)`: reached through the interface alone. */
@@ -315,6 +337,8 @@ export interface DeclaredBases {
   whole: boolean;
   /** Whether one of them is another assembly's, whose members the type then has too. */
   outside: boolean;
+  /** Whether such a one may be a class with an `op_Implicit`, which the type inherits. */
+  mayConvert: boolean;
 }
 
 /** What was read of C# declarations, by node id: it holds no syntax, so it outlives the trees. */
@@ -563,7 +587,7 @@ class Lookup {
     switch (type.type) {
       case 'predefined_type': {
         const name = CSHARP_BASIC_TYPES[type.text];
-        return name ? { is: 'basic', name } : UNKNOWN;
+        return name ? basicType(name) : UNKNOWN;
       }
       case 'array_type': {
         const rank = fieldOf(type, 'rank');
@@ -574,7 +598,7 @@ class Lookup {
       case 'nullable_type': {
         // `Repo?` is a `Repo`; `int?` is a type of its own.
         const inner = this.statedType(fieldOf(type, 'type'), unit, chosen);
-        const isReference = inner.is === 'array' || (inner.is === 'basic' && (inner.name === 'System.String' || inner.name === 'System.Object')) ||
+        const isReference = inner.is === 'array' || (inner.is === 'known' && (inner.name === 'System.String' || inner.name === 'System.Object')) ||
           (inner.is === 'declared' && (inner.declarations[0].kind === 'class' || inner.declarations[0].kind === 'interface'));
         return isReference ? inner : UNKNOWN;
       }
@@ -582,7 +606,32 @@ class Lookup {
         if (chosen.has(type.text)) return { is: 'chosen' };
     }
     const named = this.typeOf(this.meaningOf(type, unit, 0));
-    return named ? { is: 'declared', declarations: [named, ...this.partsOf(named).filter((p) => p.id !== named.id)] } : UNKNOWN;
+    const args = typeArgumentsWritten(type).map((a) => this.statedType(a, unit, chosen));
+    if (named) return { is: 'declared', declarations: [named, ...this.partsOf(named).filter((p) => p.id !== named.id)], arguments: this.isInGeneric(type, named) ? null : args };
+    if (!NAME_SYNTAX.has(type.type) || this.isTypeParameter(type) || this.mayBeDeclared(type, unit.file)) return UNKNOWN;
+    const levels = this.levelsAt(type);
+    const name = withTypeArguments(pathWritten(type), args.length);
+    const opened = [...levels.map((l) => l.path), ...levels.flatMap((l) => l.usings.filter((u) => u.alias === null && !u.isStatic).map((u) => pathWritten(u.target)))];
+    const known = [name, ...opened.map((path) => joinPath(path, name))].map(knownTypeNamed).find((n) => n !== null);
+    if (known) return { is: 'known', name: known, arguments: args };
+    // One name written in two places is one type where what is open there is the same.
+    const project = dotnetProjectOf(unit.file.includes('/') ? unit.file.slice(0, unit.file.lastIndexOf('/')) : '', this.context);
+    return { is: 'outside', name, opened: [`C# ${project.dir ?? ''}`, ...opened].join('\n'), arguments: args };
+  }
+
+  /** Whether `type`, which names `named`, leaves type arguments of a type around it unsaid here: `Outer<int>.Inner`, or `Inner` in `Outer<T>`. */
+  private isInGeneric(type: SyntaxNode, named: Node): boolean {
+    if (type.type !== 'identifier' && type.type !== 'generic_name' && (fieldOf(type, 'qualifier')?.text.includes('<') ?? false)) return true;
+    const found = named.language === 'csharp' ? this.csharpDeclarationOf(named) : null;
+    for (let n = found?.declaration.parent ?? null; n; n = n.parent) if (TYPE_DECLARATIONS.has(n.type) && this.typeParameterCount(n) > 0) return true;
+    return false;
+  }
+
+  /** Whether `type` is a type parameter of a declaration around it. */
+  private isTypeParameter(type: SyntaxNode): boolean {
+    if (type.type !== 'identifier') return false;
+    for (let n = type.parent; n; n = n.parent) if (this.typeParameterNames(n).includes(type.text)) return true;
+    return false;
   }
 
   /** What the C# method `member` takes; null where its declaration cannot be read. */
@@ -602,7 +651,6 @@ class Lookup {
       return {
         name: fieldOf(p, 'name')?.text ?? '',
         type: this.statedType(type, unit, chosen),
-        written: type?.text ?? '',
         passing: passing ?? (hasModifier(p, 'readonly') ? 'in' : 'value') satisfies Passing,
         optional: hasToken(p, '='),
       };
@@ -613,7 +661,6 @@ class Lookup {
       parameters.push({
         name: fieldOf(list, 'name')?.text ?? '',
         type,
-        written: fieldOf(list, 'type')?.text ?? '',
         passing: 'value',
         optional: false,
         elementType: type.is === 'array' ? type.of : UNKNOWN,
@@ -640,6 +687,7 @@ class Lookup {
     const types: Node[] = [];
     let whole = true;
     let outside = false;
+    let mayConvert = false;
     for (const part of this.partsOf(type)) {
       const found = this.csharpDeclarationOf(part);
       if (!found) {
@@ -647,8 +695,8 @@ class Lookup {
         continue;
       }
       const list = namedChildrenOf(found.declaration).find((c) => c.type === 'base_list');
-      for (const entry of list ? namedChildrenOf(list) : []) {
-        if (entry.type === 'argument_list') continue;
+      const entries = list ? namedChildrenOf(list).filter((entry) => entry.type !== 'argument_list') : [];
+      for (const entry of entries) {
         const written = entry.type === 'primary_constructor_base_type' ? fieldOf(entry, 'type') : entry;
         const base = written ? this.typeOf(this.meaningOf(written, found.unit, 0)) : null;
         if (base) {
@@ -657,9 +705,11 @@ class Lookup {
         }
         outside = true;
         if (!written || this.mayBeDeclared(written, part.filePath)) whole = false;
+        // A class names its base class first; every other base is an interface.
+        if (entry === entries[0] && part.kind === 'class' && !(written && this.statedType(written, found.unit, new Set()).is === 'known')) mayConvert = true;
       }
     }
-    return { types, whole, outside };
+    return { types, whole, outside, mayConvert };
   }
 
   /** Whether the project may declare the type `written` names, which its lookup did not find: it has a type of that name, or the file an alias. */

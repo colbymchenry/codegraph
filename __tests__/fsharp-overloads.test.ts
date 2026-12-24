@@ -6,14 +6,14 @@ import { describe, it, expect, afterAll, beforeAll } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { CodeGraph } from '../src';
+import { CodeGraph, type Node } from '../src';
 
 const project = (files: string[], references: string[] = []): string =>
   `<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>${files.map((f) => `<Compile Include="${f}" />`).join('')}` +
   `${references.map((r) => `<ProjectReference Include="${r}" />`).join('')}</ItemGroup></Project>\n`;
 
 /** An indexed project: what a declaration of a file calls, as `Name@line`, with how many it is one of where that is not settled. */
-function indexed(files: Record<string, string>): (file: string, name: string, kind?: string) => string[] {
+function indexed(files: Record<string, string>, shown = ({ name, startLine }: Node): string => `${name}@${startLine}`): (file: string, name: string, kind?: string) => string[] {
   let dir = '';
   let cg: CodeGraph;
   beforeAll(async () => {
@@ -35,7 +35,7 @@ function indexed(files: Record<string, string>): (file: string, name: string, ki
       .map((e) => {
         const to = cg.getNode(e.target)!;
         const oneOf = e.metadata?.oneOf;
-        return `${to.name}@${to.startLine}${oneOf === undefined ? '' : ` one of ${String(oneOf)}`}`;
+        return `${shown(to)}${oneOf === undefined ? '' : ` one of ${String(oneOf)}`}`;
       })
       .sort();
   };
@@ -208,7 +208,8 @@ let negative (r: Repo) = r.Go(-1, 2)
 let half (r: Repo) name = r.Go(name, 1)
 let ofType () = Repo.Go("a")
 let constrained (b: Bag) = b.Put(1)
-let generic (b: Bag) = b.Add(1)
+let generic (b: Bag) = b.Add("a")
+let exact (b: Bag) = b.Add(1)
 let own () = Uri.Make(Item())
 let outside () = Uri.Make(1)
 `,
@@ -249,6 +250,8 @@ let outside () = Uri.Make(1)
 
   it('takes a type parameter for any type only where nothing constrains it', () => {
     expect(at('generic')).toEqual(['Add@45']);
+    // F# takes the method an `int` converts to before one whose type parameter stands for it.
+    expect(at('exact')).toEqual(['Add@46']);
     expect(at('constrained')).toEqual(['Put@43 one of 2', 'Put@44 one of 2']);
   });
 
@@ -304,5 +307,39 @@ describe('F# declarations of a project that is not referenced', () => {
   it('are not what a name means', () => {
     expect(calls('One/Tests.fs', 'one')).toEqual(['TryCreate@4']);
     expect(calls('Two/Tests.fs', 'two')).toEqual(['TryCreate@5']);
+  });
+
+  const text = (body: string): string => `<Project>${body}</Project>\n`;
+  const above = "$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)../'))";
+  const compiled = '<ItemGroup><Compile Include="Data.fs" /><Compile Include="Use.fs" /></ItemGroup>';
+  const data = 'module Data\n\ntype Point = { X: int }\nlet place = 1\nlet make x = x\n';
+  const use = 'module Use\nopen Data\n\nlet use1 () = make place\nlet use2 () = Result.twice 1\n';
+  const files = (dir: string, project: string): Record<string, string> => ({ [`${dir}/Tests.fsproj`]: project, [`${dir}/Data.fs`]: data, [`${dir}/Use.fs`]: use });
+  const reached = indexed({
+    // Every project is read with the props file above the one beside it, which names no project.
+    'Directory.Build.props': text(''),
+    'tests/Directory.Build.props': text(`<Import Project="${above}" />`),
+    ...files('tests/A', text(compiled)),
+    ...files('tests/B', text(compiled)),
+    // What only the build knows may bring anything, and is no reason to prefer what it may bring.
+    ...files('tests/C', text(`<Import Project="$(Shared)" /><ItemGroup><ProjectReference Include="$(Other)" /></ItemGroup>${compiled}`)),
+    ...files('tests/D', text(compiled)),
+    'play.fsx': 'module Result =\n    let twice x = x\n',
+    'perf.fsx': 'let make x = Data.make x\n',
+  }, ({ filePath, name }) => `${filePath} ${name}`);
+
+  it('are not what a name means where a project of its own declares it, whatever the build may add', () => {
+    for (const dir of ['A', 'B', 'C', 'D']) {
+      expect(reached(`tests/${dir}/Use.fs`, 'use1')).toEqual([`tests/${dir}/Data.fs make`]);
+      expect(reached(`tests/${dir}/Use.fs`, 'use1', 'references')).toEqual([`tests/${dir}/Data.fs place`]);
+    }
+  });
+
+  it('are found from a script, past what the script calls the same', () => {
+    expect(reached('perf.fsx', 'make').length).toBeGreaterThan(0);
+  });
+
+  it('a script\'s neither, in a file a project compiles', () => {
+    expect(reached('tests/A/Use.fs', 'use2')).toEqual([]);
   });
 });

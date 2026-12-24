@@ -48,7 +48,7 @@ import { pythonSelfCallReaches } from './name-matcher';
 import { fsharpConfigFiles, isFsharpSymbolReference, matchFsharpReference, signatureNames } from './fsharp-scope';
 import { matchDotnetReferenceInFsharp, prepareDotnetLookup } from './dotnet-lookup';
 import { dotnetProjectFiles } from './dotnet-projects';
-import { msbuildDigestText } from './msbuild';
+import { msbuildDigestText, paketReferences, withReservedProperties } from './msbuild';
 import { clearCFeatureVariantMemos } from './c-feature-variants';
 import { clearAmbientModuleMemos, ambientModuleDeclarations } from './ambient-modules';
 import { matchShopifyThemeFile } from './shopify-themes';
@@ -384,7 +384,8 @@ function moduleConfigDigest(abs: string, projectRoot: string): string {
     : file === 'Cargo.toml' ? cargoManifestDigestText(abs)
     : file === 'compile_commands.json' ? (readCompileDbIncludeDirs(abs, projectRoot) ?? []).join('\n')
     : file === 'package.json' ? packageJsonMainOf(abs)
-    : /\.(fsproj|csproj|vbproj|props)$/i.test(file) ? msbuildDigestText(readTextOrEmpty(abs))
+    : /\.(fsproj|csproj|vbproj|proj|props|targets|projitems)$/i.test(file) ? msbuildDigestText(withReservedProperties(readTextOrEmpty(abs), file, file))
+    : file === 'paket.references' ? paketReferences(readTextOrEmpty(abs)).join('\n')
     : /\.fsi$/i.test(file) ? signatureNames(readTextOrEmpty(abs)).join('\n')
     : aliasConfigFields(abs) ?? '';
   return createHash('sha256').update(read).digest('hex').slice(0, 16);
