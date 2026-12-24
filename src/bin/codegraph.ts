@@ -1224,6 +1224,18 @@ program
         process.exit(1);
       }
 
+      // Before opening: opened to write, the index gets its open-time repairs,
+      // which recreate the indexes a full index has dropped for its bulk load,
+      // and that index then fails with "database is locked" (#2913). The git
+      // hooks run this command, so a commit was enough.
+      const { isRebuildInProgress } = await import('../mcp/writer-lock');
+      if (isRebuildInProgress(projectPath)) {
+        if (!options.quiet) {
+          info('A full index of this project ("codegraph init" or "codegraph index") is running in another process, so nothing was synced. Run "codegraph sync" once it finishes to pick up later changes.');
+        }
+        return;
+      }
+
       const { default: CodeGraph } = await loadCodeGraph();
       const cg = await CodeGraph.open(projectPath);
 

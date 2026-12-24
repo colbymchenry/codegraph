@@ -869,3 +869,28 @@ it.each([
   expect(next.child.exitCode, next.output()).toBe(0);
   expect(indexOf(root)).toMatchObject({ state: 'complete', fileCount: 1 });
 }, 120000);
+
+it.each([
+  ['index', ['sync']], ['index', ['sync', '--quiet']],
+  ['init', ['sync']], ['init', ['sync', '--quiet']],
+] as const)('a running `codegraph %s` is not disturbed by `codegraph %s`', async (command, sync) => {
+  const syncDuring = async () => {
+    const cmd = start([...sync]);
+    await until(() => cmd.child.exitCode !== null, 60000);
+    expect(cmd.child.exitCode, cmd.output() + cmd.errors()).toBe(0);
+    if (sync.length === 1) expect(cmd.output()).toContain('is running in another process, so nothing was synced');
+    else expect(cmd.output()).toBe('');
+  };
+  if (command === 'init') {
+    withoutIndex();
+    await initHeldWhile(syncDuring);
+    return;
+  }
+  fs.writeFileSync(path.join(root, 'app.ts'), 'export function originalSymbol() { return helperSymbol(); }\nexport function helperSymbol() {}\n');
+  await rebuild();
+  const whole = indexOf(root);
+  const index = await indexHeld();
+  try { await syncDuring(); } finally { await index.finish(); }
+  expect(index.child.exitCode).toBe(0);
+  expect(indexOf(root)).toEqual(whole);
+}, 120000);
