@@ -216,6 +216,13 @@ describe('Language Detection', () => {
     expect(detectLanguage('entry/src/main/ets/common/utils.ts')).toBe('typescript');
   });
 
+  it('should detect Blood files', () => {
+    expect(detectLanguage('src/cart.blood')).toBe('blood');
+    expect(isSourceFile('src/cart.blood')).toBe(true);
+    expect(isLanguageSupported('blood')).toBe(true);
+    expect(getSupportedLanguages()).toContain('blood');
+  });
+
   it('should detect Nix files', () => {
     expect(detectLanguage('default.nix')).toBe('nix');
     expect(detectLanguage('pkgs/development/tools/misc/codegraph/default.nix')).toBe('nix');
@@ -14607,5 +14614,203 @@ describe('C++ COM interface declarations (#1519)', () => {
     const expected = source.replace('interface IDerived', 'struct    IDerived').replace('interface IStandalone', 'struct    IStandalone');
     expect(cppExtractor.preParse!(source, 'com.hpp')).toBe(expected);
     expect(Buffer.byteLength(expected)).toBe(Buffer.byteLength(source));
+  });
+});
+
+describe('Blood Extraction', () => {
+  // Both files are accepted by `blood check`.
+  const cart = `namespace shop.cart
+
+/// The most lines one cart can hold.
+pub const LIMIT: u64 = 3
+
+/// One product and how many of it.
+@derive(std.Eq)
+pub struct Line {
+    pub sku: str,
+    priv count: u64 = 1,
+}
+
+pub enum Outcome {
+    Added(Line),
+    Refused { reason: str },
+    Full,
+}
+
+pub type Count = u64 where allowed(self)
+
+pub trait Priced {
+    fn price(x: Self) -> u64;
+}
+
+pub service Store {
+    fn load(id: u64) -> Vec<Line>;
+}
+
+pub layer Store.Memory: Store {
+    fn load(id: u64) -> Vec<Line> { [Line.new("a"), Line.new("b")] }
+}
+
+impl Priced for Line {
+    fn price(x: Self) -> u64 { x.count * 2 }
+}
+
+pub fn Line.new(sku: str) -> Line { Line { sku: sku.clone() } }
+
+pub fn Line.total(line: Line) -> u64 { line.price() }
+
+/// Adds up a cart.
+pub fn total(id: u64) -> u64 needs { Store } {
+    let sum: u64 = 0
+    for line in Store.load(id) {
+        sum = sum + line.total()
+    }
+    clamp(sum)
+}
+
+priv fn allowed(n: u64) -> bool { n > 0 }
+
+priv fn clamp(n: u64) -> u64 { if n > LIMIT { LIMIT } else { n } }
+
+test "a cart has a limit" {
+    assert clamp(9) == LIMIT
+}
+`;
+  const parts = `namespace shop.parts
+
+pub struct Part { pub id: u64 }
+
+pub fn Part.weight(p: Part) -> u64 { p.id }
+
+fn heavy(parts: Vec<Part>) -> u64 { parts.filter { p => p.weight() > 2 }.len() }
+
+pub fn sum(parts: Vec<Part>, f: |Part| -> u64) -> u64 {
+    let n: u64 = 0
+    for part in parts { n = n + f(part) }
+    n
+}
+
+namespace shop.stock
+
+pub fn shop.parts.spare() -> shop.parts.Part { shop.parts.Part { id: 7 } }
+
+fn stock(parts: Vec<shop.parts.Part>) -> u64 {
+    shop.parts.sum(parts) { p => p.weight() } + shop.parts.spare().weight()
+}
+`;
+  const byName = (result: ReturnType<typeof extractFromSource>, qualifiedName: string) =>
+    result.nodes.find((n) => n.qualifiedName === qualifiedName);
+  const uses = (result: ReturnType<typeof extractFromSource>, kind: string, from: string) =>
+    result.unresolvedReferences
+      .filter((r) => r.referenceKind === kind && r.fromNodeId === byName(result, from)?.id)
+      .map((r) => r.referenceName);
+
+  it('should extract every kind of declaration under its namespace', () => {
+    const result = extractFromSource('src/cart.blood', cart);
+    expect(result.errors).toEqual([]);
+    const kinds = Object.fromEntries(result.nodes.filter((n) => n.kind !== 'file').map((n) => [n.qualifiedName, n.kind]));
+    expect(kinds).toEqual({
+      'shop::cart': 'namespace',
+      'shop::cart::LIMIT': 'constant',
+      'shop::cart::Line': 'struct',
+      'shop::cart::Line::sku': 'field',
+      'shop::cart::Line::count': 'field',
+      'shop::cart::Outcome': 'enum',
+      'shop::cart::Outcome::Added': 'enum_member',
+      'shop::cart::Outcome::Refused': 'enum_member',
+      'shop::cart::Outcome::Refused::reason': 'field',
+      'shop::cart::Outcome::Full': 'enum_member',
+      'shop::cart::Count': 'type_alias',
+      'shop::cart::Priced': 'trait',
+      'shop::cart::Priced::price': 'method',
+      'shop::cart::Store': 'interface',
+      'shop::cart::Store::load': 'method',
+      'shop::cart::Store::Memory': 'class',
+      'shop::cart::Store::Memory::load': 'method',
+      'shop::cart::Line::price': 'method',
+      'shop::cart::Line::new': 'method',
+      'shop::cart::Line::total': 'method',
+      'shop::cart::total': 'function',
+      'shop::cart::allowed': 'function',
+      'shop::cart::clamp': 'function',
+      'shop::cart::test::a cart has a limit': 'function',
+    });
+  });
+
+  it('should extract signatures, doc comments and visibility', () => {
+    const result = extractFromSource('src/cart.blood', cart);
+    expect(byName(result, 'shop::cart::total')).toMatchObject({
+      signature: '(id: u64) -> u64 needs { Store }', docstring: 'Adds up a cart.', visibility: 'public', isExported: true,
+    });
+    expect(byName(result, 'shop::cart::clamp')).toMatchObject({ visibility: 'private', isExported: false });
+    expect(byName(result, 'shop::cart::Line')).toMatchObject({ docstring: 'One product and how many of it.', visibility: 'public' });
+    expect(byName(result, 'shop::cart::Line::count')).toMatchObject({ signature: 'u64', visibility: 'private' });
+    expect(byName(result, 'shop::cart::Outcome::Added')?.signature).toBe('Added(Line)');
+    expect(byName(result, 'shop::cart::Count')?.signature).toBe('= u64 where allowed(self)');
+  });
+
+  it('should contain a function of a type in the type, and implement traits and services', () => {
+    const result = extractFromSource('src/cart.blood', cart);
+    const parent = (qualifiedName: string) => {
+      const edge = result.edges.find((e) => e.kind === 'contains' && e.target === byName(result, qualifiedName)?.id);
+      return result.nodes.find((n) => n.id === edge?.source)?.qualifiedName;
+    };
+    expect(parent('shop::cart::Line::total')).toBe('shop::cart::Line');
+    expect(parent('shop::cart::Line::price')).toBe('shop::cart::Line');
+    expect(parent('shop::cart::total')).toBe('shop::cart');
+    expect(uses(result, 'implements', 'shop::cart::Line')).toEqual(['Priced']);
+    expect(uses(result, 'implements', 'shop::cart::Store::Memory')).toEqual(['Store']);
+  });
+
+  it('should record a call on a value under the type of the value', () => {
+    const result = extractFromSource('src/cart.blood', cart);
+    expect(uses(result, 'calls', 'shop::cart::total')).toEqual(['Store.load', 'Store.load()[].total', 'clamp']);
+    expect(uses(result, 'calls', 'shop::cart::Line::total')).toEqual(['Line.price']);
+    expect(uses(result, 'calls', 'shop::cart::Count')).toEqual(['allowed']);
+    expect(uses(result, 'calls', 'shop::cart::test::a cart has a limit')).toEqual(['clamp']);
+    expect(uses(result, 'instantiates', 'shop::cart::Line::new')).toEqual(['Line']);
+    expect(uses(result, 'references', 'shop::cart::clamp')).toEqual(['LIMIT']);
+  });
+
+  it('should read several namespaces in one file and a declaration of another namespace', () => {
+    const result = extractFromSource('src/parts.blood', parts);
+    const spaces = result.nodes.filter((n) => n.kind === 'namespace').map((n) => [n.name, n.startLine, n.endLine]);
+    expect(spaces).toEqual([['shop.parts', 1, 14], ['shop.stock', 15, 22]]);
+    expect(byName(result, 'shop::stock::stock')?.kind).toBe('function');
+    expect(byName(result, 'shop::parts::spare')?.kind).toBe('function');
+  });
+
+  it('should join a closure written with no parentheses to its call, and the call written after it', () => {
+    const result = extractFromSource('src/parts.blood', parts);
+    expect(uses(result, 'calls', 'shop::parts::heavy')).toEqual(['Vec<Part>.filter', 'Vec<Part>.filter#0.weight', 'Vec<Part>.filter().len']);
+  });
+
+  it('should keep a doc comment written between an attribute and the item', () => {
+    const result = extractFromSource('src/a.blood', '/// One.\n@derive(Eq)\n/// Two.\npub enum Lock {\n    /// Not of the enum.\n    Key,\n}\n');
+    expect(byName(result, 'Lock')?.docstring).toBe('One.\nTwo.');
+  });
+
+  it('should record a constant named in a string or that a member is read from', () => {
+    const source = 'const NAME: str = "a"\nfn one(n: u64) -> str { "$NAME $n ${NAME}" }\nfn two() -> u64 { NAME.len() }\nfn three() -> str { r"$NAME" }\n';
+    const result = extractFromSource('src/a.blood', source);
+    // One use for each function and line.
+    expect(uses(result, 'references', 'one')).toEqual(['NAME']);
+    expect(uses(result, 'references', 'two')).toEqual(['NAME']);
+    expect(uses(result, 'references', 'three')).toEqual([]);
+  });
+
+  it('should record .Variant under what is expected in its place, and not at all when that is unknown', () => {
+    const source = 'fn one(k: Kind) -> bool { k == .Open }\nfn two() { let k = .Open }\nfn three() { set(1, .Shut) }\nfn four() { set(1, a: 2, b: .Shut) }\n';
+    const result = extractFromSource('src/a.blood', source);
+    expect(uses(result, 'references', 'one')).toEqual(['Kind', 'Kind.Open']);
+    expect(uses(result, 'references', 'two')).toEqual([]);
+    expect(uses(result, 'references', 'three')).toEqual(['set@1.Shut']);
+    expect(uses(result, 'references', 'four')).toEqual(['set@1.b.Shut']);
+  });
+
+  it('should keep the declarations around a test name the grammar cannot read (anomalyco/blood#2195)', () => {
+    const result = extractFromSource('src/a.blood', 'fn one() -> u64 { 1 }\n\ntest "wraps in ${...}" { assert one() == 1 }\n\nfn two() -> u64 { one() }\n');
+    expect(byName(result, 'one')?.kind).toBe('function');
+    expect(uses(result, 'calls', 'two')).toEqual(['one']);
   });
 });

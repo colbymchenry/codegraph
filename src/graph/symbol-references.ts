@@ -152,6 +152,7 @@ const SYNTAX: Partial<Record<string, Syntax>> = {
   r: { line: ['#'], block: [], quotes: ['"', "'"] },
   nix: { line: ['#'], block: [['/*', '*/']], quotes: ['"'] },
   terraform: { line: ['#', '//'], block: [['/*', '*/']], quotes: ['"'] },
+  blood: { line: ['//'], block: [['"""', '"""']], quotes: ['"'] },
   lua: { line: ['--'], block: [['--[[', ']]']], quotes: ['"', "'"] },
   luau: { line: ['--'], block: [['--[[', ']]']], quotes: ['"', "'"] },
   erlang: { line: ['%'], block: [], quotes: ['"'] },

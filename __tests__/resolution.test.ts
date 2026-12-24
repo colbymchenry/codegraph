@@ -6254,6 +6254,280 @@ in
     });
   });
 
+  describe('Blood path resolution', () => {
+    // A package that `blood check` accepts.
+    const project = {
+      'package.blood': `Package {
+    name: "shop",
+    version: "0.1.0",
+    entry: "shop.app.main",
+}
+`,
+      'src/cart.blood': `namespace shop.cart
+
+/// The most lines one cart can hold.
+pub const LIMIT: u64 = 3
+
+/// One product and how many of it.
+@derive(std.Eq)
+pub struct Line {
+    pub sku: str,
+    priv count: u64 = 1,
+}
+
+pub enum Outcome {
+    Added(Line),
+    Refused { reason: str },
+    Full,
+}
+
+pub type Count = u64 where allowed(self)
+
+pub trait Priced {
+    fn price(x: Self) -> u64;
+}
+
+pub service Store {
+    fn load(id: u64) -> Vec<Line>;
+}
+
+pub layer Store.Memory: Store {
+    fn load(id: u64) -> Vec<Line> { [Line.new("a"), Line.new("b")] }
+}
+
+impl Priced for Line {
+    fn price(x: Self) -> u64 { x.count * 2 }
+}
+
+pub fn Line.new(sku: str) -> Line { Line { sku: sku.clone() } }
+
+pub fn Line.total(line: Line) -> u64 { line.price() }
+
+/// Adds up a cart.
+pub fn total(id: u64) -> u64 needs { Store } {
+    let sum: u64 = 0
+    for line in Store.load(id) {
+        sum = sum + line.total()
+    }
+    clamp(sum)
+}
+
+priv fn allowed(n: u64) -> bool { n > 0 }
+
+priv fn clamp(n: u64) -> u64 { if n > LIMIT { LIMIT } else { n } }
+
+test "a cart has a limit" {
+    assert clamp(9) == LIMIT
+}
+`,
+      'src/app.blood': `namespace shop.app
+
+pub struct Report {
+    pub first: Option<shop.cart.Line>,
+    pub lines: Vec<shop.cart.Line>,
+}
+
+/// The same name as the one in shop.cart.
+pub fn total(report: Report) -> u64 { report.lines.len() }
+
+pub fn Report.total(report: Report) -> u64 { 0 }
+
+fn report() -> Report needs { shop.cart.Store } {
+    Report { first: .None, lines: shop.cart.Store.load(1) }
+}
+
+fn priced(outcome: shop.cart.Outcome) -> u64 {
+    match outcome {
+        .Added(line) => line.total(),
+        .Refused { reason } => 0,
+        .Full => shop.cart.LIMIT,
+    }
+}
+
+fn first(report: Report) -> u64 {
+    if report.first is .Some(line) { line.total() } else { 0 }
+}
+
+fn each(report: Report) -> Vec<u64> {
+    report.lines.map { line => line.total() }
+}
+
+fn main() {
+    provide { shop.cart.Store.Memory } {
+        let made = report()
+        let n = total(made) + made.total() + shop.cart.total(1)
+        let rest = first(made) + priced(.Full)
+        let _ = n + rest
+    }
+}
+`,
+      'src/parts.blood': `namespace shop.parts
+
+pub struct Part { pub id: u64 }
+
+pub fn Part.weight(p: Part) -> u64 { p.id }
+
+fn heavy(parts: Vec<Part>) -> u64 { parts.filter { p => p.weight() > 2 }.len() }
+
+pub fn sum(parts: Vec<Part>, f: |Part| -> u64) -> u64 {
+    let n: u64 = 0
+    for part in parts { n = n + f(part) }
+    n
+}
+
+namespace shop.stock
+
+pub fn shop.parts.spare() -> shop.parts.Part { shop.parts.Part { id: 7 } }
+
+fn stock(parts: Vec<shop.parts.Part>) -> u64 {
+    shop.parts.sum(parts) { p => p.weight() } + shop.parts.spare().weight()
+}
+`,
+    };
+
+    const index = async (files: Record<string, string>) => {
+      for (const [file, text] of Object.entries(files)) {
+        fs.mkdirSync(path.dirname(path.join(tempDir, file)), { recursive: true });
+        fs.writeFileSync(path.join(tempDir, file), text);
+      }
+      cg = await CodeGraph.init(tempDir, { index: true });
+    };
+    const node = (qualifiedName: string, file = '') =>
+      [...cg.getNodesByKind('function'), ...cg.getNodesByKind('method'), ...cg.getNodesByKind('class'), ...cg.getNodesByKind('struct'), ...cg.getNodesByKind('namespace'), ...cg.getNodesByKind('constant')]
+        .find((n) => n.qualifiedName === qualifiedName && n.filePath.includes(file))!;
+    const targets = (qualifiedName: string, kind: string, file = '') =>
+      cg.getOutgoingEdges(node(qualifiedName, file).id)
+        .filter((e) => e.kind === kind)
+        .map((e) => cg.getNode(e.target)!)
+        .map((n) => (file ? n.filePath : n.qualifiedName))
+        .sort();
+
+    it('should resolve dotted paths, and a bare name in the namespace it is written in', async () => {
+      await index(project);
+      // Three functions named `total`: the namespace's, the type's, and the other namespace's.
+      expect(targets('shop::app::main', 'calls')).toEqual(expect.arrayContaining([
+        'shop::app::total', 'shop::app::Report::total', 'shop::cart::total', 'shop::app::report',
+      ]));
+      expect(targets('shop::app::main', 'references')).toContain('shop::cart::Store::Memory');
+      expect(targets('shop::cart::test::a cart has a limit', 'calls')).toEqual(['shop::cart::clamp']);
+      // `entry: "shop.app.main"` in package.blood.
+      expect(cg.getIncomingEdges(node('shop::app::main').id).map((e) => cg.getNode(e.source)!.filePath)).toContain('package.blood');
+    });
+
+    it('should resolve a call on a value through the declared type, across files', async () => {
+      await index(project);
+      expect(targets('shop::app::priced', 'calls')).toEqual(['shop::cart::Line::total']);
+      expect(targets('shop::app::first', 'calls')).toEqual(['shop::cart::Line::total']);
+      expect(targets('shop::cart::total', 'calls')).toEqual(['shop::cart::Line::total', 'shop::cart::Store::load', 'shop::cart::clamp']);
+      expect(targets('shop::app::report', 'calls')).toEqual(['shop::cart::Store::load']);
+      // The parameter of a closure is what the function it is passed to says.
+      expect(targets('shop::stock::stock', 'calls')).toEqual([
+        'shop::parts::Part::weight', 'shop::parts::Part::weight', 'shop::parts::spare', 'shop::parts::sum',
+      ]);
+    });
+
+    it('should link a service to its layer and a trait to its impl', async () => {
+      await index(project);
+      expect(targets('shop::cart::Store::Memory', 'implements')).toEqual(['shop::cart::Store']);
+      expect(targets('shop::cart::Line', 'implements')).toEqual(['shop::cart::Priced']);
+      expect(targets('shop::cart::Store::load', 'calls')).toEqual(['shop::cart::Store::Memory::load']);
+    });
+
+    it('should leave a call unresolved rather than take a function of the same name', async () => {
+      await index(project);
+      // `report.lines.len()` is the standard library's, and `std` is not in the index.
+      expect(targets('shop::app::total', 'calls')).toEqual([]);
+      expect(targets('shop::parts::heavy', 'calls')).toEqual([]);
+    });
+
+    it('should resolve .Variant and a constant through what is expected or declared, across files', async () => {
+      // Also accepted by `blood check`.
+      await index({
+        'package.blood': 'Package { name: "door", version: "0.1.0", entry: "door.main" }\n',
+        'src/kinds.blood': `namespace door.kinds
+
+pub const NAME: str = "door"
+pub const OPEN_AT: u64 = 7
+
+@derive(Eq, Copy)
+/// Where the door is.
+pub enum State { Open, Shut, Ajar { by: u64 }, Locked(Lock), Lost }
+
+@derive(Eq, Copy)
+pub enum Lock { Key, Code }
+
+pub struct Door { pub state: State }
+
+pub enum Stuck { Rust, Ice }
+
+pub enum Broken { Hinge }
+
+pub fn Door.set(mut door: Door, times: u64, to: State) { if times > 0 { door.state = to } }
+
+pub struct Turn { pub quiet: bool = true, pub to: State = .Shut }
+
+pub fn turns(times: u64, turn: Turn) -> u64 { if turn.to == .Open { times } else { 0 } }
+`,
+        'src/main.blood': `namespace door
+
+fn label() -> str { "\$NAME, \${door.kinds.NAME}" }
+
+const NAME: str = "main"
+
+fn size() -> u64 { door.kinds.NAME.len() }
+
+fn matched(state: door.kinds.State) -> u64 {
+    match state {
+        .Open => 0,
+        .Ajar { by } => by,
+        .Locked(.Key) => 1,
+        _ => 2,
+    }
+}
+
+fn compared(door: door.kinds.Door) -> bool { door.state == .Shut || door.state is .Lost }
+
+fn made(early: bool) -> door.kinds.State {
+    if early { return .Ajar { by: 1 } }
+    .Locked(.Code)
+}
+
+fn passed() -> u64 {
+    let one = door.kinds.Door { state: .Open }
+    one.set(1, .Shut)
+    door.kinds.turns(2, quiet: false, to: .Lost) + matched(.Ajar { by: 3 })
+}
+
+fn failed(cold: bool) -> u64 fails { door.kinds.Stuck, door.kinds.Broken } {
+    if cold { fail .Ice }
+    fail .Hinge
+}
+
+fn main() {}
+`,
+      });
+      const used = (name: string) => [...targets(`door::${name}`, 'references'), ...targets(`door::${name}`, 'instantiates')]
+        .filter((n) => /::[A-Z]\w*::|NAME$/.test(n)).map((n) => n.replace('door::kinds::', '')).sort();
+      expect(used('label')).toEqual(['NAME', 'door::NAME']);
+      expect(used('size')).toEqual(['NAME']);
+      expect(used('matched')).toEqual(['Lock::Key', 'State::Ajar', 'State::Locked', 'State::Open']);
+      expect(used('compared')).toEqual(['State::Lost', 'State::Shut']);
+      expect(used('made')).toEqual(['Lock::Code', 'State::Ajar', 'State::Locked']);
+      // A field, an argument of a call on a value, a labelled argument, and an argument.
+      expect(used('passed')).toEqual(['State::Ajar', 'State::Lost', 'State::Open', 'State::Shut']);
+      // The one of the two error types that has it.
+      expect(used('failed')).toEqual(['Broken::Hinge', 'Stuck::Ice']);
+    });
+
+    it('should take the declaration of its own package when two packages declare the same path', async () => {
+      const main = 'namespace app\n\nfn main() { let _ = step() }\n';
+      const step = 'namespace app\n\npub fn step() -> u64 { 1 }\n';
+      await index({ 'examples/a/main.blood': main, 'examples/a/step.blood': step, 'examples/b/main.blood': main, 'examples/b/step.blood': step });
+      expect(targets('app::main', 'calls', 'examples/a')).toEqual(['examples/a/step.blood']);
+      expect(targets('app::main', 'calls', 'examples/b')).toEqual(['examples/b/step.blood']);
+    });
+  });
+
   describe('Bindings in a module that exports nothing (#1719)', () => {
     it('does not treat documentation headings as package imports', () => {
       // Inject the planned Markdown node shape without depending on its extractor.
