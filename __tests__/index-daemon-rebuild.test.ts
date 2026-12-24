@@ -894,3 +894,44 @@ it.each([
   expect(index.child.exitCode).toBe(0);
   expect(indexOf(root)).toEqual(whole);
 }, 120000);
+
+/** Preload that has a command ask its questions although stdin is a pipe. */
+const FAKE_TTY = path.resolve(__dirname, 'fixtures/fake-tty.cjs');
+
+it.each([['init'], ['index']])('a call made while `codegraph %s` waits for an answer about ignored repositories gets the guidance', async (command) => {
+  // All the code is in a nested repository the root ignores, so the index is empty.
+  fs.rmSync(path.join(root, '.codegraph'), { recursive: true, force: true });
+  fs.rmSync(path.join(root, 'app.ts'));
+  const nested = path.join(root, 'nested');
+  fs.mkdirSync(nested);
+  fs.writeFileSync(path.join(nested, 'inner.ts'), 'export function innerSymbol() { return 1; }\n');
+  for (const dir of [root, nested]) execFileSync('git', ['init', '-q'], { cwd: dir, stdio: 'ignore' });
+  fs.writeFileSync(path.join(root, '.gitignore'), 'nested/\n');
+  if (command === 'index') {
+    const first = start(['init', '--yes']);
+    await until(() => first.child.exitCode !== null, 60000);
+    expect(first.child.exitCode, first.output()).toBe(0);
+  }
+
+  // The project stays taken: the answer may start a second index on the same open database.
+  const asking = start([command], {}, [FAKE_TTY]);
+  try {
+    await until(() => asking.output().includes('Index it now?') || asking.child.exitCode !== null, 60000);
+    expect(asking.child.exitCode, asking.output()).toBeNull();
+    const session = await startDuringIndex({ CODEGRAPH_NO_DAEMON: '1' });
+    expect(await session.ask('innerSymbol')).toContain('index is being built right now');
+    expect(readWriterLock(root, 'rebuild.pid')?.pid).toBe(asking.child.pid);
+
+    asking.child.stdin.write('y');
+    await until(() => asking.output().includes('Done') || asking.child.exitCode !== null, 60000);
+    asking.child.stdin.end(); // a pipe, unlike a terminal, keeps the process up while it is open
+    await until(() => asking.child.exitCode !== null, 60000);
+    expect(asking.child.exitCode, asking.output() + asking.errors()).toBe(0);
+    await until(() => readWriterLock(root)?.pid === session.server.child.pid && readWriterLock(root)?.ready, 30000);
+    expect(await session.ask('innerSymbol')).toContain('function innerSymbol');
+  } finally {
+    // In every outcome: nothing promises that the end of its input ends the question.
+    if (asking.child.exitCode === null && asking.child.signalCode === null) asking.child.kill('SIGKILL');
+    await until(() => asking.child.exitCode !== null || asking.child.signalCode !== null);
+  }
+}, 120000);
