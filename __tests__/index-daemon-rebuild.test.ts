@@ -771,7 +771,7 @@ it.each([
   }
 }, 150000);
 
-it.each(['SIGINT', 'SIGKILL'] as const)('a first `codegraph init` ended by %s leaves no server waiting for it', async (signal) => {
+async function initEndedBy(signal: 'SIGINT' | 'SIGKILL'): Promise<void> {
   withoutIndex();
   const hold = holdFile();
   const init = start(['init', '--yes'], { CODEGRAPH_PARALLEL_RESOLVE_MIN: '0', CG_TEST_HOLD: hold }, [HOLD_INDEX]);
@@ -789,7 +789,12 @@ it.each(['SIGINT', 'SIGKILL'] as const)('a first `codegraph init` ended by %s le
   // The next full index clears what the dead one left.
   await rebuild();
   expect(indexOf(root)).toMatchObject({ state: 'complete', pending: 0, fileCount: 13 });
-}, 150000);
+}
+
+it('a first `codegraph init` that is killed leaves no server waiting for it', () => initEndedBy('SIGKILL'), 150000);
+
+// On Windows kill('SIGINT') ends the process outright, as SIGKILL does: the case above.
+it.runIf(process.platform !== 'win32')('a first `codegraph init` stopped with Ctrl-C leaves no server waiting for it', () => initEndedBy('SIGINT'), 150000);
 
 it('a server already running in a folder with no index leaves its first `codegraph init` alone, and serves it afterward', async () => {
   withoutIndex();

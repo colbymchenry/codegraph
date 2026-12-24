@@ -1,8 +1,8 @@
 /**
  * Preloaded with `--require` into a `codegraph index` or `init`, to stop it at
- * the moment another process can do it the most harm: in the bulk edge load, whose
- * indexes are dropped, inside an edge transaction that has read its endpoints and
- * not yet written. It says so by creating `<CG_TEST_HOLD>.held` and goes on once
+ * the moment another process can do it the most harm: while the indexes it drops
+ * for its bulk load are gone, inside its first edge transaction, which has read
+ * its endpoints and not yet written. It says so by creating `<CG_TEST_HOLD>.held` and goes on once
  * `<CG_TEST_HOLD>.go` exists. `CODEGRAPH_PARALLEL_RESOLVE_MIN=0` gives a small
  * project the bulk edge load of a large one.
  */

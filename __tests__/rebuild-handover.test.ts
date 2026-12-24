@@ -397,7 +397,10 @@ describe('a first `codegraph init` under an engine that found no index', () => {
     await engine.ensureInitialized(root);
     expect(engine.hasDefaultCodeGraph()).toBe(false);
 
-    const hold = path.join(root, 'hold');
+    // Outside the project: `hold.go` in it would be indexed as a Go file.
+    const holdDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cg-handover-hold-')));
+    roots.push(holdDir);
+    const hold = path.join(holdDir, 'hold');
     const init = spawn(process.execPath, ['--liftoff-only', '--require', path.join(__dirname, 'fixtures', 'hold-index.cjs'),
       path.join(DIST, 'bin', 'codegraph.js'), 'init', '--yes'], {
       cwd: root, stdio: ['ignore', 'pipe', 'inherit'],

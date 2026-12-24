@@ -623,7 +623,8 @@ export class MCPServer {
       onWorkBegins: () => this.armLivenessWatchdog(),
       // This process is the MCP host's own: `codegraph index` cannot stop it as
       // it stops the shared daemon, so it steps aside for the rebuild (closing
-      // the index, releasing the writer lock taken above) and comes back after.
+      // the index, releasing the writer lock if it was taken above) and comes
+      // back after.
       rebuildHandover: { root: writerRoot },
     });
     const transport = new StdioTransport({ exitOnClose: false, onClose: () => { void this.stop(); } });

@@ -95,9 +95,9 @@ export interface MCPEngineOptions {
    * back when it is done. For a server that is the MCP host's own process — a
    * direct-mode session or a launcher serving in-process — which the rebuild
    * must not stop the way it stops the shared daemon. `root` is the project
-   * whose writer slot this process holds (direct mode claims it before the
-   * engine exists), watched before the project is open; the default project is
-   * watched once it is open.
+   * the server started on, watched before the project is open: direct mode
+   * claims its writer slot before the engine exists, unless a rebuild was
+   * running by then. The default project is watched once it is open.
    */
   rebuildHandover?: { root: string | null };
 }
