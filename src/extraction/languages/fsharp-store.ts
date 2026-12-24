@@ -27,9 +27,28 @@ export type FsharpPosition =
   /** A record expression: `{ Name = n; Email = e }`. */
   | 'record';
 
+/**
+ * A type's path with how many type arguments it is written with after a
+ * backtick, as .NET's metadata names a generic type: `Shop.Repo` for `Repo`,
+ * `` Map`2 `` for `Map<string, int>`. `Log` and `Log<int>` are two types.
+ */
+export function withTypeArguments(path: string, count: number): string {
+  return count > 0 ? `${path}\`${count}` : path;
+}
+
+/** `path` as F# writes it, without what `withTypeArguments` adds to any of its names. */
+export function withoutTypeArguments(path: string): string {
+  return path.replace(/`\d+(?=\.|$)/g, '');
+}
+
+/** How many type arguments the last name of `path` is written with. */
+export function typeArgumentsOf(path: string): number {
+  return Number(/`(\d+)$/.exec(path)?.[1] ?? 0);
+}
+
 /** A type as a declaration writes it, as far as overloads are told apart by it. */
 export type WrittenType =
-  /** `int`, `Repo`, `Map<string, int>` (its arguments left out), as a dotted path. */
+  /** `int`, `Repo`, `` Map`2 ``: a dotted path (see `withTypeArguments`). */
   | { kind: 'name'; name: string }
   /** `'T`: any type. */
   | { kind: 'variable' }
@@ -67,6 +86,8 @@ export interface FsharpParameter {
 export interface FsharpSite {
   /** The name path as written: `['Calc', 'helper']`, `['_', 'Add']` for a member on an expression. */
   path: string[];
+  /** How many type arguments are written after it: 1 for `Log<int>`. Absent for none. */
+  typeArguments?: number;
   position: FsharpPosition;
   /** Written on a local value; `receiverType` is that value's type when the source states it. */
   onValue: boolean;
@@ -93,8 +114,14 @@ export interface SiteKey {
 export interface FileFacts {
   sites: Array<{ key: SiteKey; site: FsharpSite }>;
   parameters: Array<{ nodeId: string; parameters: FsharpParameter[] }>;
-  /** How many type parameters each type of the file has as .NET compiles it (`Box<'T>` 1), where the tree shows it. */
-  typeParameters: Array<{ nodeId: string; count: number }>;
+  /**
+   * How many type parameters each type of the file declares (`Box<'T>` 1), and
+   * how many .NET compiles it with, which leaves units of measure out, where
+   * the tree shows it.
+   */
+  typeParameters: Array<{ nodeId: string; declared: number; compiled: number }>;
+  /** The types declarations state for what they hold or return (see `withTypeArguments`), where type arguments are among what they write. */
+  resultTypes: Array<{ nodeId: string; type: string }>;
 }
 
 const SCHEMA = `
@@ -120,6 +147,11 @@ CREATE TABLE IF NOT EXISTS site_args (
 CREATE INDEX IF NOT EXISTS site_args_site ON site_args(site);
 CREATE TABLE IF NOT EXISTS type_parameters (file TEXT NOT NULL, node_id TEXT PRIMARY KEY, count INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS type_parameters_file ON type_parameters(file);
+CREATE TABLE IF NOT EXISTS declared_type_parameters (file TEXT NOT NULL, node_id TEXT PRIMARY KEY, count INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS declared_type_parameters_file ON declared_type_parameters(file);
+CREATE TABLE IF NOT EXISTS result_types (file TEXT NOT NULL, node_id TEXT PRIMARY KEY, type TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS result_types_file ON result_types(file);
+CREATE TABLE IF NOT EXISTS site_type_arguments (site INTEGER PRIMARY KEY, count INTEGER NOT NULL);
 `;
 
 /**
@@ -155,7 +187,8 @@ export function keepFileFacts(root: string, file: string, facts: FileFacts): voi
       const generation = codegraphGeneration(root);
       const stored = db.prepare("SELECT value FROM meta WHERE key = 'generation'").get() as { value: string } | undefined;
       if (generation !== null && stored?.value !== generation) {
-        db.exec('DELETE FROM parameters; DELETE FROM sites; DELETE FROM site_labels; DELETE FROM site_args; DELETE FROM type_parameters;');
+        db.exec(`DELETE FROM parameters; DELETE FROM sites; DELETE FROM site_labels; DELETE FROM site_args; DELETE FROM site_type_arguments;
+          DELETE FROM type_parameters; DELETE FROM declared_type_parameters; DELETE FROM result_types;`);
         db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('generation', ?)").run(generation);
       }
       replaceFileFacts(db, file, facts);
@@ -170,16 +203,26 @@ function replaceFileFacts(db: SqliteDatabase, file: string, facts: FileFacts): v
     const old = db.prepare('SELECT id FROM sites WHERE file = ?').all(file) as Array<{ id: number }>;
     const dropLabels = db.prepare('DELETE FROM site_labels WHERE site = ?');
     const dropArgs = db.prepare('DELETE FROM site_args WHERE site = ?');
+    const dropTypeArguments = db.prepare('DELETE FROM site_type_arguments WHERE site = ?');
     for (const { id } of old) {
       dropLabels.run(id);
       dropArgs.run(id);
+      dropTypeArguments.run(id);
     }
     db.prepare('DELETE FROM sites WHERE file = ?').run(file);
     db.prepare('DELETE FROM parameters WHERE file = ?').run(file);
     db.prepare('DELETE FROM type_parameters WHERE file = ?').run(file);
+    db.prepare('DELETE FROM declared_type_parameters WHERE file = ?').run(file);
+    db.prepare('DELETE FROM result_types WHERE file = ?').run(file);
 
-    const addTypeParameters = db.prepare('INSERT OR REPLACE INTO type_parameters (file, node_id, count) VALUES (?, ?, ?)');
-    for (const { nodeId, count } of facts.typeParameters) addTypeParameters.run(file, nodeId, count);
+    const addCompiled = db.prepare('INSERT OR REPLACE INTO type_parameters (file, node_id, count) VALUES (?, ?, ?)');
+    const addDeclared = db.prepare('INSERT OR REPLACE INTO declared_type_parameters (file, node_id, count) VALUES (?, ?, ?)');
+    for (const { nodeId, declared, compiled } of facts.typeParameters) {
+      addCompiled.run(file, nodeId, compiled);
+      addDeclared.run(file, nodeId, declared);
+    }
+    const addResultType = db.prepare('INSERT OR REPLACE INTO result_types (file, node_id, type) VALUES (?, ?, ?)');
+    for (const { nodeId, type } of facts.resultTypes) addResultType.run(file, nodeId, type);
 
     const addParameter = db.prepare(
       'INSERT OR REPLACE INTO parameters (file, node_id, idx, name, type_kind, type_name, optional, param_array) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
@@ -193,11 +236,13 @@ function replaceFileFacts(db: SqliteDatabase, file: string, facts: FileFacts): v
     const addLabel = db.prepare('INSERT INTO site_labels (site, idx, path) VALUES (?, ?, ?)');
     const addArg = db.prepare(
       'INSERT INTO site_args (site, idx, named, type_kind, written_kind, type_text, field_index) VALUES (?, ?, ?, ?, ?, ?, ?)');
+    const addTypeArguments = db.prepare('INSERT INTO site_type_arguments (site, count) VALUES (?, ?)');
     for (const { key, site } of facts.sites) {
       const inserted = addSite.run(file, key.line, key.column, key.kind, key.name, joinPath(site.path), site.position, site.onValue ? 1 : 0, site.receiverType ?? null,
         site.args ? 1 : 0, site.copy ? 1 : 0, site.copy?.type ?? null, site.labelOf?.line ?? null, site.labelOf?.column ?? null, site.labelOf?.name ?? null);
       if (inserted.changes === 0) continue;
       const id = Number(inserted.lastInsertRowid);
+      if (site.typeArguments !== undefined) addTypeArguments.run(id, site.typeArguments);
       (site.labels ?? []).forEach((label, idx) => addLabel.run(id, idx, joinPath(label)));
       (site.args ?? []).forEach((arg, idx) => {
         const t = arg.type;
@@ -250,8 +295,12 @@ export interface StoredFacts {
   sites: Map<string, FsharpSite>;
   /** The parameters of its declarations, by node id. */
   parameters: Map<string, FsharpParameter[]>;
-  /** The type parameter count of its types, by node id. */
+  /** How many type parameters .NET compiles its types with, by node id. */
   typeParameters: Map<string, number>;
+  /** How many type parameters its types declare, units of measure among them, by node id. */
+  declaredTypeParameters: Map<string, number>;
+  /** What its declarations hold or return, where type arguments are written, by node id. */
+  resultTypes: Map<string, string>;
 }
 
 /** What the store holds for `file` (see `StoredFacts`). */
@@ -259,14 +308,22 @@ export function readFileFacts(root: string, file: string): StoredFacts {
   const sites = new Map<string, FsharpSite>();
   const parameters = new Map<string, FsharpParameter[]>();
   const typeParameters = new Map<string, number>();
+  const declaredTypeParameters = new Map<string, number>();
+  const resultTypes = new Map<string, string>();
   readStore(root, (db) => {
     readSites(db, file, sites);
     readParameters(db, file, parameters);
     for (const r of db.prepare('SELECT node_id, count FROM type_parameters WHERE file = ?').all(file) as Array<{ node_id: string; count: number }>) {
       typeParameters.set(r.node_id, r.count);
     }
+    for (const r of db.prepare('SELECT node_id, count FROM declared_type_parameters WHERE file = ?').all(file) as Array<{ node_id: string; count: number }>) {
+      declaredTypeParameters.set(r.node_id, r.count);
+    }
+    for (const r of db.prepare('SELECT node_id, type FROM result_types WHERE file = ?').all(file) as Array<{ node_id: string; type: string }>) {
+      resultTypes.set(r.node_id, r.type);
+    }
   });
-  return { sites, parameters, typeParameters };
+  return { sites, parameters, typeParameters, declaredTypeParameters, resultTypes };
 }
 
 function readSites(db: SqliteDatabase, file: string, out: Map<string, FsharpSite>): void {
@@ -278,10 +335,14 @@ function readSites(db: SqliteDatabase, file: string, out: Map<string, FsharpSite
     WHERE s.file = ? ORDER BY l.site, l.idx`).all(file) as Array<{ site: number; idx: number; path: string }>;
   const args = db.prepare(`SELECT a.* FROM site_args a JOIN sites s ON s.id = a.site WHERE s.file = ? ORDER BY a.site, a.idx`).all(file) as Array<{
     site: number; idx: number; named: string | null; type_kind: string | null; written_kind: string | null; type_text: string | null; field_index: number | null }>;
+  const typeArguments = new Map((db.prepare('SELECT t.site, t.count FROM site_type_arguments t JOIN sites s ON s.id = t.site WHERE s.file = ?')
+    .all(file) as Array<{ site: number; count: number }>).map((t) => [t.site, t.count]));
   const byId = new Map<number, FsharpSite>();
   for (const r of rows) {
+    const written = typeArguments.get(r.id);
     const site: FsharpSite = {
       path: splitPath(r.path),
+      ...(written !== undefined ? { typeArguments: written } : {}),
       position: r.position,
       onValue: r.on_value === 1,
       ...(r.receiver_type !== null ? { receiverType: r.receiver_type } : {}),

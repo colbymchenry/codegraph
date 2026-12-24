@@ -34,13 +34,15 @@ interface ProjectIndex {
   referenced: Map<string, ReadonlySet<string>>;
   /** Each project file's text. */
   texts: Map<string, string>;
+  /** The root namespace of the VB.NET project the files of each folder belong to. */
+  vbRoots: Map<string, string>;
 }
 
 const INDEXES = new WeakMap<ResolutionContext, ProjectIndex>();
 
 function indexOf(context: ResolutionContext): ProjectIndex {
   let index = INDEXES.get(context);
-  if (!index) INDEXES.set(context, (index = { projects: new Map(), compiledBy: null, referenced: new Map(), texts: new Map() }));
+  if (!index) INDEXES.set(context, (index = { projects: new Map(), compiledBy: null, referenced: new Map(), texts: new Map(), vbRoots: new Map() }));
   return index;
 }
 
@@ -108,6 +110,22 @@ export function dotnetProjectOf(dir: string, context: ResolutionContext): Dotnet
   }
   projects.set(key, project);
   return project;
+}
+
+/** The namespace everything VB.NET file `file` declares is inside: its project's root namespace, else the project's name; `''` outside any project. */
+export function vbRootNamespace(file: string, context: ResolutionContext): string {
+  const roots = indexOf(context).vbRoots;
+  const rootOf = (dir: string): string => {
+    let root = roots.get(dir);
+    if (root === undefined) {
+      const project = listDir(context.getProjectRoot(), dir).sort().find((e) => /\.vbproj$/i.test(e));
+      root = project !== undefined ? (msbuildRootNamespace(projectText(joinRelative(dir, project), context)) ?? project.replace(/\.vbproj$/i, ''))
+        : dir === '' ? '' : rootOf(parentDir(dir));
+      roots.set(dir, root);
+    }
+    return root;
+  };
+  return rootOf(dirOf(file));
 }
 
 /** The namespace Razor gives a component in folder `dir` that no `@namespace` names: the project's root namespace, then the folders below the project. */
@@ -182,20 +200,20 @@ export function isFsharpFileVisibleFrom(fsharpFile: string, from: string, contex
 }
 
 /**
- * The project files that decide what C# and Razor code sees of F#,
- * project-relative: the `.csproj` and `.props` files in the folders at and
- * above each C# and Razor file. The `.fsproj` files are F#'s own
+ * The project files that decide what C# and Razor code sees of F#, and where
+ * F# sees VB.NET code, project-relative: the `.csproj`, `.vbproj` and
+ * `.props` files in the folders at and above each C#, Razor and VB.NET file. The `.fsproj` files are F#'s own
  * (`fsharpConfigFiles`).
  */
 export function dotnetProjectFiles(context: ResolutionContext): string[] {
   const root = context.getProjectRoot();
   const out = new Set<string>();
   const seenDirs = new Set<string>();
-  const files = [...(context.getFilePathsOfLanguage?.('csharp') ?? []), ...(context.getFilePathsOfLanguage?.('razor') ?? [])];
+  const files = (['csharp', 'razor', 'vbnet'] as const).flatMap((language) => context.getFilePathsOfLanguage?.(language) ?? []);
   for (const file of files) {
     for (let dir = dirOf(file); !seenDirs.has(dir); dir = parentDir(dir)) {
       seenDirs.add(dir);
-      for (const entry of listDir(root, dir)) if (/\.(csproj|props)$/i.test(entry)) out.add(joinRelative(dir, entry));
+      for (const entry of listDir(root, dir)) if (/\.(csproj|vbproj|props)$/i.test(entry)) out.add(joinRelative(dir, entry));
       if (dir === '') break;
     }
   }

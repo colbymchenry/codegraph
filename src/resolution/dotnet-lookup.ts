@@ -173,7 +173,7 @@ function chainNames(referenceName: string): string[] {
   let start = -1;
   for (let i = 0; i <= referenceName.length; i++) {
     const c = i < referenceName.length ? referenceName[i]! : '';
-    if (c !== '' && /[\p{L}\p{N}_]/u.test(c)) {
+    if (c !== '' && /\p{ID_Continue}/u.test(c)) {
       if (start < 0) start = i;
       continue;
     }
@@ -397,7 +397,7 @@ class Lookup {
   }
 
   /** How many type parameters a C# type declares; null where its declaration cannot be read. */
-  private csharpTypeParameters(type: Node): number | null {
+  csharpTypeParameters(type: Node): number | null {
     const found = this.csharpDeclarationOf(type);
     return found ? this.typeParameterCount(found.declaration) : null;
   }
@@ -498,6 +498,13 @@ class Lookup {
     return found
       ? this.csharpMemberSyntax(found.declaration, found.unit, onValue, depth)
       : { is: 'member', member: null, yields: null, invocable: member.kind === 'method', onValue };
+  }
+
+  /** The project type a read or a call of C# declaration `member` gives; null when it gives none or the source does not say. */
+  csharpYields(member: Node): Node | null {
+    const found = this.csharpDeclarationOf(member);
+    const meaning = found ? this.csharpMemberSyntax(found.declaration, found.unit, true, 0) : null;
+    return meaning?.is === 'member' ? meaning.yields : null;
   }
 
   private fsharpMember(member: Node, onValue: boolean): Meaning {
@@ -1217,6 +1224,16 @@ class Lookup {
         return { node: meaning.type, resolvedBy: 'qualified-name' };
     }
   }
+}
+
+/** How many type parameters C# type `type` declares; null where its declaration cannot be read. */
+export function csharpTypeParameterCount(type: Node, context: ResolutionContext): number | null {
+  return new Lookup(context).csharpTypeParameters(type);
+}
+
+/** The project type a read or a call of C# declaration `member` gives, by C#'s lookup where it is declared; null when it gives none. */
+export function csharpYieldedType(member: Node, context: ResolutionContext): Node | null {
+  return new Lookup(context).csharpYields(member);
 }
 
 /**

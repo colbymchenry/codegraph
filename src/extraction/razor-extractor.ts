@@ -247,6 +247,11 @@ export class RazorExtractor {
   }
 
   /** `@code { … }` / `@functions { … }` (Blazor) and `@{ … }` (Razor) C# blocks. */
+  private extractCodeBlocks(): Array<{ content: string; lineOffset: number }> {
+    return this.codeBlocks().map(({ content, lineOffset }) => ({ content, lineOffset }));
+  }
+
+  /** The same blocks, with where each starts in the file and what it holds. */
   codeBlocks(): RazorCodeBlock[] {
     const blocks: RazorCodeBlock[] = [];
     const re = /@(?:code|functions)\b\s*\{|@\{/g;
@@ -276,7 +281,7 @@ export class RazorExtractor {
    */
   private processCodeBlocks(componentId: string): void {
     if (!isLanguageSupported('csharp')) return;
-    for (const block of this.codeBlocks()) {
+    for (const block of this.extractCodeBlocks()) {
       if (!block.content.trim()) continue;
       let result: ExtractionResult;
       try {

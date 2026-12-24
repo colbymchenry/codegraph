@@ -80,9 +80,9 @@ export function msbuildUsings(xml: string): MsbuildUsing[] {
   return usings;
 }
 
-/** The namespace a project's `<RootNamespace>` names; null where it names none. */
+/** What a project's `<RootNamespace>` says, `''` when it is written empty; null where the project has none. */
 export function msbuildRootNamespace(xml: string): string | null {
-  const named = msbuildElements(xml, new Set(['rootnamespace'])).map((e) => e.text.trim()).filter((t) => /^[\w.]+$/.test(t));
+  const named = msbuildElements(xml, new Set(['rootnamespace'])).map((e) => e.text.trim()).filter((t) => /^[\w.]*$/.test(t));
   return named.length > 0 ? named[named.length - 1]! : null;
 }
 
@@ -98,7 +98,7 @@ export function msbuildDigestText(xml: string): string {
     '',
     ...msbuildUsings(xml).map((u) => `${u.isStatic ? 'static ' : ''}${u.alias === null ? '' : `${u.alias} = `}${u.path}`),
     '',
-    msbuildRootNamespace(xml) ?? '',
+    JSON.stringify(msbuildRootNamespace(xml)),
     '',
     ...msbuildProjectReferences(xml),
   ].join('\n');

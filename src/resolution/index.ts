@@ -384,7 +384,7 @@ function moduleConfigDigest(abs: string, projectRoot: string): string {
     : file === 'Cargo.toml' ? cargoManifestDigestText(abs)
     : file === 'compile_commands.json' ? (readCompileDbIncludeDirs(abs, projectRoot) ?? []).join('\n')
     : file === 'package.json' ? packageJsonMainOf(abs)
-    : /\.(fsproj|csproj|props)$/i.test(file) ? msbuildDigestText(readTextOrEmpty(abs))
+    : /\.(fsproj|csproj|vbproj|props)$/i.test(file) ? msbuildDigestText(readTextOrEmpty(abs))
     : /\.fsi$/i.test(file) ? signatureNames(readTextOrEmpty(abs)).join('\n')
     : aliasConfigFields(abs) ?? '';
   return createHash('sha256').update(read).digest('hex').slice(0, 16);
@@ -449,9 +449,10 @@ export function changedModuleConfigs(was: ModuleConfigSnapshot, now: ModuleConfi
  * family for a tsconfig / jsconfig, Go for a go.mod, Rust for a Cargo manifest,
  * C and C++ for a compile database, F# for an `.fsproj`'s compile order, and
  * C# and Razor for what an `.fsproj` compiles and a `.csproj` or `.props`
- * references or imports, which decide the F# they see. An F# signature file
- * governs only its own `.fs`: the sync re-opens what points there instead
- * (see `CodeGraph.sync`).
+ * references or imports, which decide the F# they see, and F# for the root
+ * namespace a `.vbproj` gives. An F# signature file decides only which names of
+ * its own `.fs` are seen: the sync re-opens what is written with those names
+ * instead (see `CodeGraph.sync`).
  */
 export function moduleConfigLanguages(changed: readonly string[]): Set<Language> {
   const languages = new Set<Language>();
@@ -461,6 +462,7 @@ export function moduleConfigLanguages(changed: readonly string[]): Set<Language>
     else if (/(?:^|\/)Cargo\.toml$/.test(rel)) languages.add('rust');
     else if (/(?:^|\/)compile_commands\.json$/.test(rel)) for (const language of ['c', 'cpp'] as const) languages.add(language);
     else if (/\.fsproj$/i.test(rel)) for (const language of ['fsharp', 'csharp', 'razor'] as const) languages.add(language);
+    else if (/\.vbproj$/i.test(rel)) languages.add('fsharp');
     else if (/\.(csproj|props)$/i.test(rel)) for (const language of ['csharp', 'razor'] as const) languages.add(language);
     else for (const language of ESM_IMPORT_LANGUAGES) languages.add(language);
   }

@@ -4024,6 +4024,11 @@ export class ExtractionOrchestrator {
     return [...moved.keys()];
   }
 
+  /** Re-open every resolution edge of a language into a declaration named one of `names`: what those names mean changed, not what is declared. */
+  resurrectResolutionEdgesNaming(language: Language, names: string[]): number {
+    return this.reopenEdges(this.queries.getResolutionEdgesByTargetName(names, Number.MAX_SAFE_INTEGER).filter((e) => e.sourceLanguage === language));
+  }
+
   private reopenEdges(edges: Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }>): number {
     const edgeIds: number[] = [];
     const refs: UnresolvedReference[] = [];

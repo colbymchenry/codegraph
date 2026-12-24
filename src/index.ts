@@ -1396,8 +1396,9 @@ export class CodeGraph {
           if (changed.length > 0) {
             this.resolver.resetModuleConfig();
             let reopened = 0;
-            // An F# signature decides only what its own `.fs` shows: re-open the edges into that file, from
-            // F# and C#, and the parked references naming what it declares — not every reference.
+            // An F# signature decides which names of its own `.fs` are seen: re-open the edges into that file,
+            // the F# and C# edges that name what it declares, wherever they lead — a name it hides or shows means
+            // another declaration — and the parked references naming it. Not every reference.
             const signatures = changed.filter((rel) => /\.fsi$/i.test(rel));
             for (const language of moduleConfigLanguages(changed.filter((rel) => !/\.fsi$/i.test(rel)))) {
               reopened += this.orchestrator.resurrectResolutionEdgesForLanguage(language);
@@ -1407,6 +1408,7 @@ export class CodeGraph {
               const declared = [...new Set(implementations.flatMap((file) => this.queries.getNodesByFile(file).map((n) => n.name)))];
               for (const language of ['fsharp', 'csharp'] as const) {
                 reopened += this.orchestrator.resurrectResolutionEdgesTouching(language, { targetFiles: implementations, sourceDirs: [], moduleLeaves: declared }).length;
+                reopened += this.orchestrator.resurrectResolutionEdgesNaming(language, declared);
               }
             }
             refreshSynthesis = true;

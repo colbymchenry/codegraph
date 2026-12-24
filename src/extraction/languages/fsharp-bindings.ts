@@ -13,11 +13,23 @@
  *   scope rules: `Repo` for `Repo()` or `new Repo()`, `Repo.Load` for
  *   `repo.Load()` when `repo` is a `Repo`, `T` for `e :> T`.
  *
- * A type is written as the path the source gives it, without type arguments.
+ * A type is written as the path the source gives it, with how many type
+ * arguments it has (`withTypeArguments`): `Log` and `Log<int>` are two types.
  * What each scope node binds is read once per parse tree.
  */
 import type { Node as SyntaxNode, Tree } from 'web-tree-sitter';
 import { getNodeText } from '../tree-sitter-helpers';
+import { withTypeArguments } from './fsharp-store';
+
+/** The node's named children that are not comments, which the grammar places anywhere among them. */
+export function codeChildren(node: SyntaxNode): SyntaxNode[] {
+  return node.namedChildren.filter((c) => c.type !== 'block_comment' && c.type !== 'line_comment');
+}
+
+/** Whether `node` is `()`, which the grammar reads as a constant in parentheses or in a pattern, and bare as an argument. */
+export function isUnit(node: SyntaxNode): boolean {
+  return node.type === 'unit' || (node.type === 'const' && codeChildren(node)[0]?.type === 'unit');
+}
 
 /** Node types that are a name path. */
 const PATH_NODES: ReadonlySet<string> = new Set(['long_identifier_or_op', 'long_identifier', 'identifier', 'op_identifier']);
@@ -52,23 +64,55 @@ function singleName(node: SyntaxNode | null, source: string): string | null {
   return path && path.segments.length === 1 ? path.segments[0]! : null;
 }
 
-/** A type node's path as written, without type arguments: `Shop.Repo<int>` → `Shop.Repo`. Null for a function, tuple or other compound type. */
-export function typePath(node: SyntaxNode, source: string): string | null {
+/**
+ * The name a type node writes, and how many type arguments with it: `Shop.Repo`
+ * and 1 of `Shop.Repo<int>` and of `int Shop.Repo`. Null for a function, tuple
+ * or other compound type.
+ */
+export function typeName(node: SyntaxNode): { name: SyntaxNode; typeArguments: number } | null {
+  const parts = codeChildren(node);
   switch (node.type) {
     case 'simple_type':
-    case 'generic_type':
     case 'paren_type':
-    case 'atomic_type': {
-      const first = node.namedChild(0);
-      return first ? typePath(first, source) : null;
+    case 'atomic_type':
+      return parts[0] ? typeName(parts[0]) : null;
+    case 'generic_type': {
+      const generic = parts[0] ? typeName(parts[0]) : null;
+      const list = parts.find((c) => c.type === 'type_attributes');
+      return generic && { name: generic.name, typeArguments: list ? codeChildren(list).length : 0 };
+    }
+    case 'postfix_type': {
+      // `int list`: the generic type written after its argument.
+      const generic = parts.length > 1 ? typeName(parts[parts.length - 1]!) : null;
+      return generic && { name: generic.name, typeArguments: 1 };
     }
     case 'long_identifier':
     case 'long_identifier_or_op':
     case 'identifier':
-      return pathOf(node, source)?.segments.join('.') ?? null;
+      return { name: node, typeArguments: 0 };
     default:
       return null;
   }
+}
+
+/** The path of the type a type node writes (see `withTypeArguments`). Null for a function, tuple or other compound type. */
+export function typePath(node: SyntaxNode, source: string): string | null {
+  const written = typeName(node);
+  const path = written ? pathOf(written.name, source) : null;
+  return written && path ? withTypeArguments(path.segments.join('.'), written.typeArguments) : null;
+}
+
+/** How many type arguments `Log<int>` writes beside its name in an expression. */
+export function expressionTypeArguments(node: SyntaxNode): number {
+  const list = node.type === 'typed_expression' ? codeChildren(node).find((c) => c.type === 'types') : undefined;
+  return list ? codeChildren(list).length : 0;
+}
+
+/** How many type parameters a type definition's `type_name` declares: `Box<'T>` and the postfix `'T Tree` 1. */
+export function declaredTypeParameters(typeNameNode: SyntaxNode): SyntaxNode[] {
+  const parts = codeChildren(typeNameNode);
+  const list = parts.find((c) => c.type === 'type_arguments');
+  return list ? codeChildren(list).filter((c) => c.type === 'type_argument_defn') : parts.filter((c) => c.type === 'type_argument');
 }
 
 /** How deep `expressionType` follows one binding to another (`let b = a` with `let a = Repo()`). */
@@ -203,13 +247,22 @@ function readScopeTable(p: SyntaxNode, source: string): ScopeTable | null {
       });
       return { names, visibleIn: continuation.id };
     }
-    case 'rule':
-    case 'for_expression': {
-      // `| Some v -> g v`, `for x in xs do g x`: what the pattern binds is in scope past it.
-      const pattern = p.type === 'rule' ? p.childForFieldName('pattern') : p.namedChildren.find((c) => c.type.endsWith('_pattern'));
+    case 'rule': {
+      // `| Some v -> g v`: what the pattern binds is in scope past it.
+      const pattern = p.childForFieldName('pattern');
       if (!pattern) return null;
       collectPattern(pattern, source, names);
       return { names, hiddenIn: [pattern.id] };
+    }
+    case 'for_expression': {
+      // `for x in xs do g x`, `for i = 0 to n do g i`: what the loop binds is in scope in its body alone.
+      const parts = codeChildren(p);
+      const [bound] = parts;
+      const body = parts[parts.length - 1];
+      if (!bound || !body || parts.length < 3) return null;
+      if (bound.type === 'identifier') names.set(getNodeText(bound, source), typed('int'));
+      else collectPattern(bound, source, names);
+      return { names, visibleIn: body.id };
     }
     case 'method_or_prop_defn': {
       // `member this.M (r: Repo) = …`: the self identifier is the type the member is declared in.
@@ -262,11 +315,11 @@ function enclosingTypeName(at: SyntaxNode, source: string): string | null {
   return null;
 }
 
-/** The name of the type a type definition declares. */
+/** The type a type definition declares, by its name and how many type parameters it has (see `withTypeArguments`). */
 function ownTypeName(defn: SyntaxNode, source: string): string | null {
-  const typeName = defn.namedChildren.find((c) => c.type === 'type_name');
-  const id = typeName?.childForFieldName('type_name') ?? typeName?.namedChild(0);
-  return id ? getNodeText(id, source) : null;
+  const declared = defn.namedChildren.find((c) => c.type === 'type_name');
+  const id = declared?.childForFieldName('type_name') ?? declared?.namedChild(0);
+  return declared && id ? withTypeArguments(getNodeText(id, source), declaredTypeParameters(declared).length) : null;
 }
 
 /** What a local `let name … = body` binds: `name` typed by its annotation, else by its body's value; a function's own name untyped. */
@@ -366,6 +419,7 @@ const LITERAL_TYPES: Readonly<Record<string, string>> = {
 
 /** The F# type of a literal (`1` → `int`, `"a"` → `string`); null for anything else. */
 export function literalType(node: SyntaxNode): string | null {
+  if (isUnit(node)) return 'unit';
   if (node.type !== 'const') return null;
   const literal = node.namedChildren.find((c) => c.type !== 'block_comment' && c.type !== 'line_comment');
   return (literal && LITERAL_TYPES[literal.type]) ?? null;
@@ -394,14 +448,17 @@ export function expressionType(expr: SyntaxNode | null, source: string, depth = 
       while (fn && fn.type === 'application_expression') fn = fn.namedChild(0);
       return fn ? valuePath(fn, source, depth) : null;
     }
-    case 'typed_expression':
+    case 'typed_expression': {
       // `Repo<int>()` and `Factory.make<int> ()`: the name beside its type arguments.
-      return expr.namedChild(0) ? valuePath(expr.namedChild(0)!, source, depth) : null;
+      const path = expr.namedChild(0) ? valuePath(expr.namedChild(0)!, source, depth) : null;
+      return path === null ? null : withTypeArguments(path, expressionTypeArguments(expr));
+    }
     case 'declaration_expression':
       return expressionType(expr.childForFieldName('in'), source, depth);
     case 'sequential_expression':
       return expressionType(expr.namedChild(expr.namedChildCount - 1), source, depth);
     case 'const':
+    case 'unit':
       return literalType(expr);
     default:
       return valuePath(expr, source, depth);
