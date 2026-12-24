@@ -51,7 +51,7 @@ import '../compile-cache';
 import { Command } from 'commander';
 import * as path from 'path';
 import * as fs from 'fs';
-import { getCodeGraphDir, makeGitignoreLocalOnly, isInitialized, hasSchemalessDb, hasForeignDbFile, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, hasStructuralKeyword, extractCodeTokens, capPromptHookInjection, codeGraphDirName, DEFAULT_CODEGRAPH_DIR } from '../directory';
+import { createDirectory, getCodeGraphDir, makeGitignoreLocalOnly, isInitialized, hasSchemalessDb, hasForeignDbFile, unsafeIndexRootReason, findNearestCodeGraphRoot, planFrontload, isTaskNotification, isAgentMessage, isCrossSessionMessage, stripSystemReminders, hasStructuralKeyword, extractCodeTokens, capPromptHookInjection, codeGraphDirName, DEFAULT_CODEGRAPH_DIR } from '../directory';
 import { LockUnavailableError } from '../errors';
 import { extractProseCandidates } from '../search/identifier-segments';
 import { detectWorktreeIndexMismatch, worktreeMismatchWarning } from '../sync/worktree';
@@ -738,9 +738,10 @@ async function recordIndexTelemetry(
 function applyLocalOnlyGitignore(
   clack: { log: { success(message: string): void; info(message: string): void; warn(message: string): void } },
   projectPath: string,
+  result = makeGitignoreLocalOnly(projectPath),
 ): void {
   const file = `${path.basename(getCodeGraphDir(projectPath))}/.gitignore`;
-  switch (makeGitignoreLocalOnly(projectPath)) {
+  switch (result) {
     case 'written':
       clack.log.success(`${file} now ignores itself, so nothing of CodeGraph's shows in git.`);
       break;
@@ -863,13 +864,18 @@ async function runInit(
       clack.log.warn(`Found a codegraph.db without the codegraph schema in ${getCodeGraphDir(projectPath)} (left by an interrupted init?) — rebuilding it.`);
     }
     const { default: CodeGraph, getDatabasePath } = await loadCodeGraph();
+    // The folder's .gitignore first, so the lock files below never show in git;
+    // with --local-only the one that hides itself too, from the start.
+    fs.mkdirSync(getCodeGraphDir(projectPath), { recursive: true });
+    const localOnly = options.localOnly ? makeGitignoreLocalOnly(projectPath) : undefined;
+    createDirectory(projectPath);
     // Held from before the database exists until the index is whole: a server
     // that opened it in between repaired the indexes this run drops for its
     // bulk load, and the run failed with "database is locked".
     release = await holdProjectForIndexing(projectPath);
     const cg = await CodeGraph.init(projectPath, { index: false });
     clack.log.success(`Initialized in ${projectPath}`);
-    if (options.localOnly) applyLocalOnlyGitignore(clack, projectPath);
+    if (localOnly) applyLocalOnlyGitignore(clack, projectPath, localOnly);
     // A fresh index on a Windows drive under WSL gets its own directory (#995).
     // It isn't the documented name, so say where it went and why.
     const dataDir = path.basename(getCodeGraphDir(projectPath));

@@ -797,3 +797,31 @@ it('a first `codegraph init` that cannot get the project leaves no lock, and the
   expect(indexOf(root)).toMatchObject({ state: 'complete', fileCount: 1 });
   expect(readWriterLock(root)).toBeNull();
 }, 90000);
+
+it.each([
+  ['', [], ['?? .codegraph/.gitignore']],
+  [' --local-only', ['--local-only'], []],
+])('a first `codegraph init%s` killed before it starts to index leaves nothing for git but its own .gitignore', async (_name, flags, shown) => {
+  fs.rmSync(path.join(root, '.codegraph'), { recursive: true, force: true });
+  execFileSync('git', ['init', '-q'], { cwd: root, stdio: 'ignore' });
+  const untracked = () => execFileSync('git', ['status', '--porcelain', '-uall'], { cwd: root, encoding: 'utf8' })
+    .split(/\r?\n/).filter(l => l.includes('.codegraph'));
+  // Held at its earliest: it has taken rebuild.pid and waits for this process's writer slot.
+  expect(tryAcquireWriterLock(root, 'direct').kind).toBe('acquired');
+  const init = start(['init', '--yes', ...flags]);
+  try {
+    await until(() => init.output().includes('to step aside'), 60000);
+    expect(readWriterLock(root, 'rebuild.pid')?.pid).toBe(init.child.pid);
+    expect(untracked()).toEqual(shown);
+    // A folder with no database is no project yet, to this check and so to servers and a second init.
+    expect(CodeGraph.isInitialized(root)).toBe(false);
+    init.child.kill('SIGKILL');
+    await until(() => init.child.exitCode !== null || init.child.signalCode !== null);
+    expect(fs.existsSync(path.join(root, '.codegraph', 'rebuild.pid'))).toBe(true);
+    expect(untracked()).toEqual(shown);
+  } finally { releaseWriterLock(root); }
+  const next = start(['init', '--yes']);
+  await until(() => next.child.exitCode !== null, 60000);
+  expect(next.child.exitCode, next.output()).toBe(0);
+  expect(indexOf(root)).toMatchObject({ state: 'complete', fileCount: 1 });
+}, 120000);
