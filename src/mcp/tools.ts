@@ -60,6 +60,7 @@ import { describeSynthesizedHop } from '../graph/synthesized-hop';
 import { callSiteLines, formatCallSiteLines, nonTestFirst } from '../graph/call-sites';
 import { DEFAULT_IMPACT_MAX_EDGES, DEFAULT_IMPACT_MAX_NODES, type CallSiteRow } from '../graph/traversal';
 import { isCopybookInclude, MAX_COPYBOOK_INCLUDES, type NamedCopybook } from '../graph/cobol-copybooks';
+import { fileGlobMatcher } from '../graph/file-glob';
 import { groupFilesByPackage, packageGroupTitle, packageListingTitle } from '../graph/owning-package';
 import {
   findAllSymbols,
@@ -2043,7 +2044,7 @@ export const tools: ToolDefinition[] = [
         },
         pattern: {
           type: 'string',
-          description: 'Filter files matching this glob pattern (e.g., "*.tsx", "**/*.test.ts")',
+          description: 'Match whole file names at any depth (e.g., "*.tsx", "**/*.test.ts"). Start with "./" to match from the project root.',
         },
         format: {
           type: 'string',
@@ -9342,8 +9343,8 @@ export class ToolHandler {
 
     // Filter by glob pattern
     if (pattern) {
-      const regex = this.globToRegex(pattern);
-      files = files.filter(f => regex.test(f.path));
+      const matches = await fileGlobMatcher(pattern);
+      files = files.filter(f => matches(f.path));
     }
 
     if (files.length === 0) {
@@ -9369,19 +9370,6 @@ export class ToolHandler {
     }
 
     return this.textResult(this.truncateOutput(output));
-  }
-
-  /**
-   * Convert glob pattern to regex
-   */
-  private globToRegex(pattern: string): RegExp {
-    const escaped = pattern
-      .replace(/[.+^${}()|[\]\\]/g, '\\$&')  // Escape special regex chars except * and ?
-      .replace(/\*\*/g, '{{GLOBSTAR}}')       // Temp placeholder for **
-      .replace(/\*/g, '[^/]*')                // * matches anything except /
-      .replace(/\?/g, '[^/]')                 // ? matches single char except /
-      .replace(/\{\{GLOBSTAR\}\}/g, '.*');    // ** matches anything including /
-    return new RegExp(escaped);
   }
 
   /**
