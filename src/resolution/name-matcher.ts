@@ -40101,8 +40101,8 @@ function kotlinArgumentCount(file: string, line: number, column: number, name: s
     at = text.indexOf(name, at + 1);
   }
   if (at < 0) return null;
-  const after = /[ \t]*(?:<[^<>()]*>)?[ \t]*([({])/y;
-  after.lastIndex = at + name.length;
+  const after = /[ \t]*([({])/y;
+  after.lastIndex = kotlinTypeArgumentsEnd(text, at + name.length);
   const open = after.exec(text);
   if (!open) return null;
   if (open[1] === '{') return 1;
@@ -40116,6 +40116,26 @@ function kotlinArgumentCount(file: string, line: number, column: number, name: s
   const list = text.slice(from + 1, close);
   const argc = list.trim() === '' ? 0 : splitCppTopLevel(list).length;
   return /^[ \t]*\{/.test(text.slice(close + 1)) ? argc + 1 : argc;
+}
+
+/**
+ * Where the type argument list standing at `from` ends, whatever it nests
+ * (`<Map<String, List<Int?>>>`, `<() -> Unit>`), or `from` when none does: a
+ * `<` that compares meets a character no type is written with, or never closes.
+ */
+function kotlinTypeArgumentsEnd(text: string, from: number): number {
+  let i = from;
+  while (text[i] === ' ' || text[i] === '\t') i++;
+  if (text[i] !== '<') return from;
+  for (let depth = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (c === '<') depth++;
+    else if (c === '-' && text[i + 1] === '>') i++;
+    else if (c === '>') {
+      if (--depth === 0) return i + 1;
+    } else if (!/[\w\s.,?*():@`]/.test(c) && c.charCodeAt(0) < 128) return from;
+  }
+  return from;
 }
 
 /** Whether a Swift parameter (`_ body: @escaping (Int) -> Void`) takes a function: its type has a `->` outside any brackets of the type's own. */

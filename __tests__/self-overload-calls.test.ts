@@ -192,6 +192,22 @@ class Book(val p: Pager) {
     }
 }
 `,
+    'src/main/kotlin/app/Parser.kt': `package app
+
+class Parser {
+    fun <T> parse(kind: Int, text: String): T? = null
+    fun <T> parse(text: String): T? = null
+    fun <T> parse(kind: Int, text: String, build: () -> T): T? = null
+}
+
+class ParserUser(val p: Parser) {
+    fun nested() = p.parse<List<String>>("a")
+    fun deeper() = p.parse<Map<String, List<Int?>>>("a")
+    fun typed() = p.parse<() -> Unit>("a")
+    fun lambda() = p.parse<List<Pair<Int, Int>>>(1, "a") { emptyList() }
+    fun less(parse: Int) = parse < 3 && listOf(1, 2).size > (1)
+}
+`,
     'src/main/kotlin/app/Walker.kt': `package app
 
 object Walker {
@@ -309,6 +325,15 @@ describe('a method calling its own name', () => {
     expect(callsFrom('src/main/kotlin/app/Dsl.kt', 'setup', 'route')).toEqual([4]);
     expect(callsFrom('src/main/kotlin/app/Pager.kt', 'open', 'page')).toEqual([5]);
     expect(selfNamed('src/main/kotlin/app/Walker.kt', 'walk')).toEqual(['4 -> 4']);
+  });
+
+  it('Kotlin: type arguments that take type arguments, or are a function type, stand before the argument list', () => {
+    const file = 'src/main/kotlin/app/Parser.kt';
+    expect(callsFrom(file, 'nested', 'parse')).toEqual([5]);
+    expect(callsFrom(file, 'deeper', 'parse')).toEqual([5]);
+    expect(callsFrom(file, 'typed', 'parse')).toEqual([5]);
+    expect(callsFrom(file, 'lambda', 'parse')).toEqual([6]);
+    expect(callsFrom(file, 'less', 'parse')).toEqual([]);
   });
 
   it('Kotlin: a call of only a lambda takes no parentheses from the next line', () => {
