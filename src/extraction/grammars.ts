@@ -435,7 +435,8 @@ const VENDORED_WASM_LANGS: ReadonlySet<GrammarLanguage> = new Set([
   // construction. Both carry docs/grammars/tree-sitter-swift.patch (the
   // scanner's out-of-memory report uses stdio, which a wasm parser lacks; and
   // upstream's unreleased 0c5444e4: a directive word at the end of the input
-  // or before a NUL made it read past the word's string) — see that doc's .md.
+  // or before a NUL made it read past the word's string; and one rule: a
+  // backslash before a carriage return is an escape) — see that doc's .md.
   'swift',
   // fwcd/tree-sitter-kotlin main@d6af96d2e23e (untagged; 0.3.8, the newest
   // tag, read a call named after a modifier keyword as a modifier, #3410),
