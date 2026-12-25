@@ -25,10 +25,11 @@ export function godotAutoloadSection(config: string): string {
 /**
  * What a script's references read besides its own text and the names they bind
  * to: which Godot files exist, what runs on each scene node, and what each script
- * class is called and extends, its signals, and its typed bindings. `extends
- * "res://base.gd"` waits for a file, `$Panel` and an autoload scene for what is
- * attached where, `Types.save()` for a class_name, and `Bus.fired.connect` for a
- * signal. Null without Godot files.
+ * class is called and extends, its signals, its typed bindings and what its
+ * methods return. `extends "res://base.gd"` waits for a file, `$Panel` and an
+ * autoload scene for what is attached where, `Types.save()` for a class_name,
+ * `Bus.fired.connect` for a signal, and `_make().plan()` for what `_make`
+ * returns. Null without Godot files.
  */
 export function godotStructureText(queries: Pick<QueryBuilder, 'getFilePathsByLanguages' | 'getNodesByKindAndLanguage'>): string | null {
   const files = queries.getFilePathsByLanguages(['gdscript', 'godot_resource']);
@@ -43,7 +44,11 @@ export function godotStructureText(queries: Pick<QueryBuilder, 'getFilePathsByLa
     .flatMap((kind) => queries.getNodesByKindAndLanguage(kind, 'gdscript'))
     .filter((n) => n.returnType || n.decorators?.includes('signal'))
     .map((n) => `${n.qualifiedName}:${n.returnType ?? 'signal'}`);
-  return [...files.sort(), ...attached.sort(), ...classes.sort(), ...members.sort()].join('\n');
+  // A call's result is a receiver, so what a method returns is read by its callers' chains.
+  const returns = (['method', 'function'] as const)
+    .flatMap((kind) => queries.getNodesByKindAndLanguage(kind, 'gdscript'))
+    .filter((n) => n.returnType).map((n) => `${n.qualifiedName}():${n.returnType}`);
+  return [...files.sort(), ...attached.sort(), ...classes.sort(), ...members.sort(), ...returns.sort()].join('\n');
 }
 
 /** Godot's scene nodes, read once per generation of the node list. */
@@ -159,7 +164,10 @@ function scriptClass(file: string, ctx: ResolutionContext): Node | undefined {
 
 const isBinding = (n: Node): boolean => n.kind === 'constant' || n.kind === 'field' || n.kind === 'property';
 
-/** The class a binding's type says: a script path, or a name as seen from the binding's own file. */
+/**
+ * The class a binding's type or a method's return type says: a script path, or
+ * a name as seen from where it is declared.
+ */
 function bindingClass(binding: Node, ref: UnresolvedRef, ctx: ResolutionContext): Node | undefined {
   const type = binding.returnType;
   if (!type) return undefined;
@@ -232,6 +240,45 @@ function parentOf(cls: Node, ref: UnresolvedRef, ctx: ResolutionContext): Node |
   return classNamed(literal ? literal[2]! + literal[3]!.trim() : written, { ...ref, fromNodeId: cls.id, filePath: cls.filePath }, ctx, false);
 }
 
+/** What `name` read on an object of `cls` is: an inner class, or the type of a binding, its bases' included. */
+function memberClass(cls: Node, name: string, ref: UnresolvedRef, ctx: ResolutionContext): Node | undefined {
+  const seen = new Set<string>();
+  for (let base: Node | undefined = cls; base && !seen.has(base.id) && seen.size < 32; base = parentOf(base, ref, ctx)) {
+    seen.add(base.id);
+    const qualified = `${base.qualifiedName}::${name}`;
+    const found = ctx.getNodesInFile(base.filePath).find((n) => n.qualifiedName === qualified && (n.kind === 'class' || isBinding(n)));
+    if (found) return found.kind === 'class' ? found : bindingClass(found, ref, ctx);
+  }
+  return undefined;
+}
+
+/** A receiver chain longer than this, in links after its head, is never walked. */
+const MAX_RECEIVER_LINKS = 8;
+
+/**
+ * The class a receiver as the extractor files it is: a head, then `.field` for
+ * a member read and `.method()` for what a call returns (`Play.battle`,
+ * `self._make()`, `res://a.gd.Inner`). A link that ends in an engine or
+ * unknown type ends the walk with nothing.
+ */
+function receiverClass(receiver: string, ref: UnresolvedRef, ctx: ResolutionContext): Node | undefined {
+  const scriptPath = /^(.*\.gd)((?:\.\w+(?:\(\))?)*)$/.exec(receiver);
+  if (!scriptPath && receiver.includes('/')) return classNamed(receiver, ref, ctx);
+  const [head, ...links] = scriptPath ? [scriptPath[1]!, ...scriptPath[2]!.split('.').slice(1)] : receiver.split('.');
+  if (links.length > MAX_RECEIVER_LINKS) return undefined;
+  const own = ownerOf(ref, ctx);
+  let cls = head === 'self' ? own : head === 'super' ? own && parentOf(own, ref, ctx) : classNamed(head!, ref, ctx);
+  for (const link of links) {
+    if (!cls) return undefined;
+    if (!link.endsWith('()')) cls = memberClass(cls, link, ref, ctx);
+    else {
+      const method = memberOf(cls, link.slice(0, -2), { ...ref, referenceKind: 'calls' }, ctx);
+      cls = method && bindingClass(method, ref, ctx);
+    }
+  }
+  return cls;
+}
+
 function memberOf(cls: Node | undefined, name: string, ref: UnresolvedRef, ctx: ResolutionContext, seen = new Set<string>()): Node | undefined {
   if (!cls || seen.has(cls.id) || seen.size >= 32) return undefined;
   seen.add(cls.id);
@@ -295,9 +342,7 @@ function matchScopedReference(ref: UnresolvedRef, ctx: ResolutionContext): Resol
   const dot = written.lastIndexOf('.');
   const receiver = dot < 0 ? 'self' : written.slice(0, dot);
   const name = written.slice(dot + 1);
-  const own = ownerOf(ref, ctx);
-  const cls = receiver === 'self' ? own : receiver === 'super' ? own && parentOf(own, ref, ctx) : classNamed(receiver, ref, ctx);
-  const target = memberOf(cls, name, ref, ctx);
+  const target = memberOf(receiverClass(receiver, ref, ctx), name, ref, ctx);
   return resolved(ref, target ? [target] : []);
 }
 

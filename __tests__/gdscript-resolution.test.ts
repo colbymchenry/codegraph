@@ -422,3 +422,154 @@ describe('inner classes and the script around them', () => {
     expect(callees(graph, 'a.gd')).toEqual(['calls:helper.gd:help']);
   });
 });
+
+describe('receivers a call infers, casts or reaches through a field', () => {
+  const callers = (graph: CodeGraph, file: string, method: string) => {
+    const target = graph.getNodesInFile(file).find((n) => n.name === method && n.kind === 'method')!;
+    return graph.getCallers(target.id).filter((c) => c.edge.kind === 'calls').map((c) => c.node.name).sort();
+  };
+  const battle = 'class_name Battle\nextends RefCounted\nfunc plan() -> int:\n\treturn 1';
+  const play = 'class_name Play\nextends RefCounted\nvar battle: Battle';
+
+  it('reaches the method from all eight forms', async () => {
+    const graph = await index({
+      'battle.gd': battle,
+      'play.gd': play,
+      'caller.gd': [
+        'extends Node',
+        'var play: Play',
+        'func _make() -> Battle:',
+        '\treturn Battle.new()',
+        'func direct_new() -> void:',
+        '\tvar b := Battle.new()',
+        '\tb.plan()',
+        'func explicit_type() -> void:',
+        '\tvar b: Battle = _make()',
+        '\tb.plan()',
+        'func typed_loop(all: Array[Battle]) -> void:',
+        '\tfor b in all:',
+        '\t\tb.plan()',
+        'func inferred_return() -> void:',
+        '\tvar b := _make()',
+        '\tb.plan()',
+        'func chained_member() -> void:',
+        '\tplay.battle.plan()',
+        'func chained_param(p: Play) -> void:',
+        '\tp.battle.plan()',
+        'func chained_call() -> void:',
+        '\t_make().plan()',
+        'func cast_local(o: Object) -> void:',
+        '\tvar b := o as Battle',
+        '\tb.plan()',
+      ].join('\n'),
+    });
+    expect(callers(graph, 'battle.gd', 'plan')).toEqual([
+      'cast_local', 'chained_call', 'chained_member', 'chained_param', 'direct_new', 'explicit_type', 'inferred_return', 'typed_loop',
+    ]);
+  });
+
+  it('takes an instance of the class new() is called on, an inner class included', async () => {
+    const graph = await index({
+      'battle.gd': battle,
+      'outer.gd': 'class_name Outer\nextends RefCounted\nclass Inner:\n\tfunc plan() -> int:\n\t\treturn 2',
+      'caller.gd': [
+        'extends Node',
+        'func new_chained() -> void:',
+        '\tBattle.new().plan()',
+        'func inner_local() -> void:',
+        '\tvar i := Outer.Inner.new()',
+        '\ti.plan()',
+        'func inner_assigned() -> void:',
+        '\tvar i = Outer.Inner.new()',
+        '\ti.plan()',
+        'func inner_chained() -> void:',
+        '\tOuter.Inner.new().plan()',
+      ].join('\n'),
+    });
+    expect(callers(graph, 'battle.gd', 'plan')).toEqual(['new_chained']);
+    expect(callers(graph, 'outer.gd', 'plan')).toEqual(['inner_assigned', 'inner_chained', 'inner_local']);
+  });
+
+  it('reaches it through self, a cast in parentheses, a typed receiver\'s call and a local chained from a local', async () => {
+    const graph = await index({
+      'battle.gd': battle,
+      'play.gd': `${play}\nfunc current() -> Battle:\n\treturn battle`,
+      'caller.gd': [
+        'extends Node',
+        'func _make() -> Battle:',
+        '\treturn Battle.new()',
+        'func on_self() -> void:',
+        '\tself._make().plan()',
+        'func in_parentheses(o: Object) -> void:',
+        '\t(o as Battle).plan()',
+        'func typed_call(p: Play) -> void:',
+        '\tvar b := p.current()',
+        '\tb.plan()',
+        'func local_chain() -> void:',
+        '\tvar p := Play.new()',
+        '\tvar b := p.current()',
+        '\tb.plan()',
+        'func local_field() -> void:',
+        '\tvar p := Play.new()',
+        '\tp.battle.plan()',
+      ].join('\n'),
+    });
+    expect(callers(graph, 'battle.gd', 'plan')).toEqual(['in_parentheses', 'local_chain', 'local_field', 'on_self', 'typed_call']);
+  });
+
+  it('reads no type into `=` without a colon, an untyped or Variant result, or an engine type', async () => {
+    const graph = await index({
+      'battle.gd': battle,
+      'caller.gd': [
+        'extends Node',
+        'func _make() -> Battle:',
+        '\treturn Battle.new()',
+        'func _any():',
+        '\treturn Battle.new()',
+        'func _variant() -> Variant:',
+        '\treturn Battle.new()',
+        'func _node() -> Node:',
+        '\treturn null',
+        'func assigned() -> void:',
+        '\tvar b = _make()',
+        '\tb.plan()',
+        'func untyped() -> void:',
+        '\t_any().plan()',
+        'func variant() -> void:',
+        '\tvar b := _variant()',
+        '\tb.plan()',
+        'func engine() -> void:',
+        '\t_node().plan()',
+        'func unknown_method() -> void:',
+        '\t_missing().plan()',
+      ].join('\n'),
+    });
+    expect(callers(graph, 'battle.gd', 'plan')).toEqual([]);
+  });
+
+  it('keeps a namesake method of another class out, and reaches a base class method through `-> Base`', async () => {
+    const graph = await index({
+      'base.gd': 'class_name Base\nextends RefCounted\nfunc plan() -> int:\n\treturn 0',
+      'battle.gd': 'class_name Battle\nextends Base\nfunc plan() -> int:\n\treturn 1',
+      'other.gd': 'class_name Other\nextends RefCounted\nfunc plan() -> int:\n\treturn 2',
+      'caller.gd': [
+        'extends Node',
+        'func _base() -> Base:',
+        '\treturn Battle.new()',
+        'func _battle() -> Battle:',
+        '\treturn Battle.new()',
+        'func through_base() -> void:',
+        '\t_base().plan()',
+        'func explicit_base() -> void:',
+        '\tvar b: Base = _battle()',
+        '\tb.plan()',
+        'func through_battle() -> void:',
+        '\tvar b := _battle()',
+        '\tb.plan()',
+      ].join('\n'),
+    });
+    expect(callers(graph, 'base.gd', 'plan')).toEqual(['explicit_base', 'through_base']);
+    expect(callers(graph, 'battle.gd', 'plan')).toEqual(['through_battle']);
+    expect(callers(graph, 'other.gd', 'plan')).toEqual([]);
+  });
+});
