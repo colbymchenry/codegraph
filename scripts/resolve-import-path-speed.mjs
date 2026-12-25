@@ -37,8 +37,7 @@ async function main() {
     for (const m of ctx.getImportMappings(f, lang)) calls.push([m.source, f, lang]);
   }
   const time = (mode) => {
-    if (mode === 'off') process.env.CODEGRAPH_KERNEL_RESOLVE = '0';
-    else delete process.env.CODEGRAPH_KERNEL_RESOLVE;
+    process.env.CODEGRAPH_KERNEL_RESOLVE = mode === 'off' ? '0' : '1';
     resolver.clearCaches();
     resetKernelRouteCounts();
     let found = 0;

@@ -81,6 +81,9 @@ pub struct ViaMemos {
     pub ambient: ambient_modules::Memo,
     /// dart-libraries.ts' `memos` (what `dartDirectiveFile` reads of it).
     pub dart: super::dart_libraries::Memo,
+    /// `PROJECT_FOLDER_SUFFIXES` (the rest of the import resolver, `importBindingTail`): every trailing run
+    /// of folder names of the project's files.
+    pub folders: RefCell<Option<Rc<HashSet<String>>>>,
 }
 
 impl ViaMemos {
@@ -92,6 +95,7 @@ impl ViaMemos {
             + self.python_star.borrow().len()
             + self.ambient.entries()
             + self.dart.entries()
+            + self.folders.borrow().as_ref().map_or(0, |f| f.len())
     }
     pub fn clear(&self) {
         self.exported.borrow_mut().clear();
@@ -103,6 +107,8 @@ impl ViaMemos {
         self.ambient.declarations.borrow_mut().clear();
         self.ambient.namespaces.borrow_mut().clear();
         self.ambient.manifests.borrow_mut().clear();
+        self.ambient.other_blocks.borrow_mut().clear();
+        *self.folders.borrow_mut() = None;
         self.dart.package_of_dir.borrow_mut().clear();
         *self.dart.packages.borrow_mut() = None;
         self.dart.path_dependencies.borrow_mut().clear();
@@ -561,7 +567,7 @@ pub fn has_namespace(cx: &Cx, file: &str, path: &[u16]) -> bool {
     })
 }
 
-fn join_dots(parts: &[Vec<u16>]) -> Vec<u16> {
+pub(crate) fn join_dots(parts: &[Vec<u16>]) -> Vec<u16> {
     let mut out = Vec::new();
     for (i, p) in parts.iter().enumerate() {
         if i > 0 {
@@ -572,17 +578,17 @@ fn join_dots(parts: &[Vec<u16>]) -> Vec<u16> {
     out
 }
 
-const STATIC_MEMBER_CONTAINERS: [&str; 7] = ["class", "struct", "union", "interface", "enum", "trait", "protocol"];
-const MEMBER_DECLARATION_KINDS: [&str; 9] = ["class", "interface", "type_alias", "enum", "struct", "function", "component", "constant", "variable"];
+pub(crate) const STATIC_MEMBER_CONTAINERS: [&str; 7] = ["class", "struct", "union", "interface", "enum", "trait", "protocol"];
+pub(crate) const MEMBER_DECLARATION_KINDS: [&str; 9] = ["class", "interface", "type_alias", "enum", "struct", "function", "component", "constant", "variable"];
 const TYPE_DECLARATION_KINDS: [&str; 6] = ["class", "interface", "type_alias", "enum", "enum_member", "struct"];
 
 /// `typesFirst`: a stable sort, types before values.
-fn types_first(v: &mut [Rc<Node>]) {
+pub(crate) fn types_first(v: &mut [Rc<Node>]) {
     v.sort_by_key(|n| !TYPE_DECLARATION_KINDS.contains(&n.kind) as u8);
 }
 
 /// `innermostBlock(node, blocks)`.
-fn innermost_block<'b>(n: &Node, blocks: &'b [ambient_modules::NamespaceBlock]) -> Option<&'b ambient_modules::NamespaceBlock> {
+pub(crate) fn innermost_block<'b>(n: &Node, blocks: &'b [ambient_modules::NamespaceBlock]) -> Option<&'b ambient_modules::NamespaceBlock> {
     let mut inner: Option<&ambient_modules::NamespaceBlock> = None;
     for b in blocks {
         if !ambient_modules::node_in_namespace(n, b) {
@@ -596,7 +602,7 @@ fn innermost_block<'b>(n: &Node, blocks: &'b [ambient_modules::NamespaceBlock]) 
 }
 
 /// `declarationsIn(file, scope, name, context)`.
-fn declarations_in(cx: &Cx, file: &str, scope: &[Vec<u16>], name: &str) -> Vec<Rc<Node>> {
+pub(crate) fn declarations_in(cx: &Cx, file: &str, scope: &[Vec<u16>], name: &str) -> Vec<Rc<Node>> {
     let blocks = ambient_modules::namespace_blocks(&cx.via.ambient, cx.ctx, file);
     let want = join_dots(scope);
     let mut out: Vec<Rc<Node>> = exports::nodes_in_file_named(cx, file, name)
@@ -608,7 +614,7 @@ fn declarations_in(cx: &Cx, file: &str, scope: &[Vec<u16>], name: &str) -> Vec<R
 }
 
 /// `containerMember(container, path, context)`.
-fn container_member(cx: &Cx, container: &Node, path: &[&str]) -> Option<Rc<Node>> {
+pub(crate) fn container_member(cx: &Cx, container: &Node, path: &[&str]) -> Option<Rc<Node>> {
     if path.is_empty() {
         return None;
     }
@@ -618,7 +624,7 @@ fn container_member(cx: &Cx, container: &Node, path: &[&str]) -> Option<Rc<Node>
 }
 
 /// `typeMemberIn(file, scope, path, context)`.
-fn type_member_in(cx: &Cx, file: &str, scope: &[Vec<u16>], path: &[&str]) -> X<Option<Rc<Node>>> {
+pub(crate) fn type_member_in(cx: &Cx, file: &str, scope: &[Vec<u16>], path: &[&str]) -> X<Option<Rc<Node>>> {
     let Some((name, rest)) = path.split_first() else { return Ok(None) };
     let mut inner: Vec<Vec<u16>> = scope.to_vec();
     inner.push(units(name));

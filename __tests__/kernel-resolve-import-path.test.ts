@@ -52,6 +52,17 @@ const kernel = getKernel();
 const ready = !!kernel?.debugResolveImportPathOnData && !!kernel?.resolveRunStrings;
 const run = ready ? describe : describe.skip;
 
+// The route is opt-in (unset is the reference). These tests mean the route on, so each one sets it
+// (and puts the file's own value back after), unless it sets the switch itself.
+const routeSwitchBeforeFile = process.env.CODEGRAPH_KERNEL_RESOLVE;
+beforeEach(() => {
+  process.env.CODEGRAPH_KERNEL_RESOLVE = '1';
+});
+afterEach(() => {
+  if (routeSwitchBeforeFile === undefined) delete process.env.CODEGRAPH_KERNEL_RESOLVE;
+  else process.env.CODEGRAPH_KERNEL_RESOLVE = routeSwitchBeforeFile;
+});
+
 type Call = [string, string, string];
 type Data = Record<string, unknown>;
 
@@ -519,7 +530,7 @@ run('resolveImportPath in the native kernel', () => {
     });
 
     it('on: the kernel answers and the route performs its effects; off: the reference', () => {
-      delete process.env.CODEGRAPH_KERNEL_RESOLVE;
+      process.env.CODEGRAPH_KERNEL_RESOLVE = '1';
       const { ctx, noted } = bound(DATA);
       expect(CALLS.map(([a, b, c]) => resolveImportPath(a, b, c as never, ctx))).toEqual(['index.js', 'src/a.ts', 'src/a.ts', null, 'index.js']);
       expect(noted).toEqual(['package.json']);
@@ -629,10 +640,12 @@ run('resolveImportPath in the native kernel', () => {
           counts.push(views());
         }
         // After the index: the resolver's own context and its class-expression-free view (2). After
-        // each sync: 1, the view the sync made (clearCaches dropped the base's memos and every view's;
-        // the changed file's references are resolved through the new view). Never growing.
+        // each sync: the view the sync made (clearCaches dropped the base's memos and every view's;
+        // the changed file's references are resolved through the new view), and the resolver's own
+        // context, whose module index the sync's pythonScriptModuleScope builds (the rest of the import resolver: the port, as
+        // the reference's pythonModuleIndex does on that context). Never growing.
         expect(counts[0]).toBeLessThanOrEqual(2);
-        expect(counts.slice(1)).toEqual(Array(25).fill(1));
+        expect(counts.slice(1)).toEqual(Array(25).fill(2));
         // The answers after the last sync are still right.
         const from = cg.getNodesByKind('function').find((x) => x.name === 'main')!;
         const callees = cg.getOutgoingEdges(from.id).filter((e) => e.kind === 'calls').map((e) => `${cg!.getNode(e.target)!.name}@${cg!.getNode(e.target)!.filePath}`).sort();

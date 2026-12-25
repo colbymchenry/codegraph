@@ -48,6 +48,7 @@ mod jstext;
 mod jsre;
 #[allow(dead_code)]
 mod jsstring;
+mod jsunicode_canon;
 mod jsunicode_tables;
 mod jsunicode;
 // Node's `path` and `JSON.parse` on UTF-16 units (resolveImportPath, RES-3).
@@ -104,15 +105,97 @@ fn crt_errors_to_stderr() {
     unsafe { cg_crt_errors_to_stderr() }
 }
 
+/// Bytes handed to JavaScript as a Buffer whose memory V8 owns: a copy, made
+/// with `napi_create_buffer_copy`, where napi's `Buffer` made from a `Vec`
+/// lends the Vec to V8 as an external buffer.
+///
+/// An external buffer is freed through a deleter that V8 may run on one of
+/// its background threads (the concurrent ArrayBuffer sweeper), and Node's
+/// deleter then posts the free callback to the buffer's environment with
+/// `SetImmediateThreadsafe`. While a worker's environment is torn down,
+/// Node closes the async handle that call signals before it marks the handle
+/// unusable, so a buffer of the worker swept in between signals a closing
+/// handle, and libuv ends the process (`Assertion failed: !(handle->flags &
+/// UV_HANDLE_CLOSING)`, exit 0xC0000409 on Windows). The parse workers make
+/// five buffers a file and are ended on recycle and when the parse ends; a
+/// buffer V8 owns has no deleter, so none of them can take that path.
+pub struct OwnedBuffer(Vec<u8>);
+
+impl From<Vec<u8>> for OwnedBuffer {
+    fn from(bytes: Vec<u8>) -> Self {
+        OwnedBuffer(bytes)
+    }
+}
+
+impl std::ops::Deref for OwnedBuffer {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl TypeName for OwnedBuffer {
+    fn type_name() -> &'static str {
+        "Vec<u8>"
+    }
+    fn value_type() -> ValueType {
+        ValueType::Object
+    }
+}
+
+impl ToNapiValue for OwnedBuffer {
+    unsafe fn to_napi_value(env: napi::sys::napi_env, val: Self) -> Result<napi::sys::napi_value> {
+        let mut out = std::ptr::null_mut();
+        let status = if val.0.is_empty() {
+            unsafe { napi::sys::napi_create_buffer(env, 0, std::ptr::null_mut(), &mut out) }
+        } else {
+            unsafe {
+                napi::sys::napi_create_buffer_copy(env, val.0.len(), val.0.as_ptr().cast(), std::ptr::null_mut(), &mut out)
+            }
+        };
+        napi::check_status!(status, "Failed to create a Buffer")?;
+        Ok(out)
+    }
+}
+
+impl FromNapiValue for OwnedBuffer {
+    unsafe fn from_napi_value(env: napi::sys::napi_env, napi_val: napi::sys::napi_value) -> Result<Self> {
+        let mut data = std::ptr::null_mut();
+        let mut len = 0usize;
+        napi::check_status!(
+            unsafe { napi::sys::napi_get_buffer_info(env, napi_val, &mut data, &mut len) },
+            "Expected a Buffer value"
+        )?;
+        if len == 0 || data.is_null() {
+            return Ok(OwnedBuffer(Vec::new()));
+        }
+        Ok(OwnedBuffer(unsafe { std::slice::from_raw_parts(data as *const u8, len) }.to_vec()))
+    }
+}
+
+impl ValidateNapiValue for OwnedBuffer {
+    unsafe fn validate(env: napi::sys::napi_env, napi_val: napi::sys::napi_value) -> Result<napi::sys::napi_value> {
+        let mut is_buffer = false;
+        napi::check_status!(
+            unsafe { napi::sys::napi_is_buffer(env, napi_val, &mut is_buffer) },
+            "Failed to validate a Buffer"
+        )?;
+        if !is_buffer {
+            return Err(Error::new(Status::InvalidArg, "Expected a Buffer value".to_owned()));
+        }
+        Ok(std::ptr::null_mut())
+    }
+}
+
 /// The five flat tables for one file. See buffers.rs for the byte layout;
 /// `src/extraction/kernel/layout.ts` is the TS mirror.
 #[napi(object)]
 pub struct ExtractBuffers {
-    pub meta: Buffer,
-    pub nodes: Buffer,
-    pub edges: Buffer,
-    pub refs: Buffer,
-    pub arena: Buffer,
+    pub meta: OwnedBuffer,
+    pub nodes: OwnedBuffer,
+    pub edges: OwnedBuffer,
+    pub refs: OwnedBuffer,
+    pub arena: OwnedBuffer,
 }
 
 /// Wire-contract description — the TS loader verifies this against
@@ -909,7 +992,7 @@ pub fn resolve_run(
     presence: f64,
     id: u32,
     host: resolve::js_context::HostFn<'_>,
-) -> Result<Buffer> {
+) -> Result<OwnedBuffer> {
     if keeps {
         resolve::js_context::enter(session, epoch, generation);
     }
@@ -937,6 +1020,8 @@ pub fn resolve_run(
     if keeps {
         if matches!(outcome, resolve::outcome::Outcome::Defer(_)) {
             resolve::js_context::memo_rollback(session, view);
+            // The seam gates' memos of the view too (resolveSwiftTypePathCall fills them).
+            resolve::js_context::seam_rollback(session, view);
         } else {
             resolve::js_context::memo_commit(session);
         }
@@ -979,7 +1064,7 @@ pub fn resolve_run_strings(
     b: String,
     c: String,
     host: resolve::js_context::HostFn<'_>,
-) -> Result<Buffer> {
+) -> Result<OwnedBuffer> {
     if keeps {
         resolve::js_context::enter(session, epoch, generation);
     }
@@ -1010,6 +1095,326 @@ pub fn resolve_run_strings(
     Ok(resolve::encode_strings(&outcome, &effects).into())
 }
 
+// ---------------------------------------------------------------------------
+// The gate form: a function of the result another step resolved
+// ---------------------------------------------------------------------------
+
+/// Run the gate `RESOLVE[id]` (`resolve::GATE_FORM`) on the result the route
+/// hands over (`target_node_id`, `confidence`, `resolved_by`: what a gate
+/// reads of it) for the session's current reference, the hand-over `serial`,
+/// reading the graph through `host` as `resolve_run` does. The answer is the
+/// record of `resolve::seam_gates::encode_gate` (keep, null, retarget or a
+/// defer), then the effects the port returned, as `resolve_run`'s record ends.
+#[napi]
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_run_gate(
+    env: Env,
+    session: u32,
+    serial: u32,
+    keeps: bool,
+    view: u32,
+    text_view: u32,
+    epoch: u32,
+    generation: u32,
+    presence: f64,
+    id: u32,
+    target_node_id: String,
+    confidence: f64,
+    resolved_by: String,
+    host: resolve::js_context::HostFn<'_>,
+) -> Result<OwnedBuffer> {
+    use resolve::seam_gates::{encode_gate, GateInput, GateOutcome};
+    if keeps {
+        resolve::js_context::enter(session, epoch, generation);
+    }
+    let current = resolve::js_context::with_session(session, |s| s.current.as_ref().filter(|c| c.0 == serial).map(|c| c.1.clone()));
+    let Some(current) = current else {
+        return Ok(encode_gate(&GateOutcome::Defer("the session holds no such hand-over".into())).into());
+    };
+    let ctx = resolve::js_context::JsContext::new(&env, &host, session, keeps, view, text_view, presence as u64, current.clone());
+    if keeps {
+        resolve::js_context::memo_mark(session);
+    }
+    let input = GateInput { target_node_id, confidence, resolved_by };
+    let outcome = resolve::guarded_run_gate(id, &input, &current, &ctx);
+    let outcome = match (outcome, ctx.deferred()) {
+        (Err(e), _) => {
+            if keeps {
+                resolve::js_context::memo_rollback(session, view);
+                resolve::js_context::seam_rollback(session, view);
+            }
+            return Err(Error::from_reason(e));
+        }
+        (Ok(_), Some(why)) => GateOutcome::Defer(why),
+        (Ok(o), None) => o,
+    };
+    let deferred = matches!(outcome, GateOutcome::Defer(_));
+    if keeps {
+        if deferred {
+            resolve::js_context::memo_rollback(session, view);
+            resolve::js_context::seam_rollback(session, view);
+        } else {
+            resolve::js_context::memo_commit(session);
+        }
+    }
+    let mut record = encode_gate(&outcome);
+    let effects = ctx.effects.borrow();
+    if !effects.is_empty() && !deferred {
+        record.extend_from_slice(&(effects.len() as u32).to_le_bytes());
+        for (m, arg) in effects.iter() {
+            record.push(*m as u8);
+            record.extend_from_slice(&(arg.len() as u32).to_le_bytes());
+            record.extend_from_slice(arg.as_bytes());
+        }
+    }
+    Ok(record.into())
+}
+
+/// The reference dropped one gate module's memos of a context object
+/// (`clearTypeParameterMemos`, `clearPythonOverloadMemos`,
+/// `clearSwiftTypeVisibility`; `mask` the `seam_gates::DROP_*` bits): the
+/// kernel's of that view go too.
+#[napi]
+pub fn resolve_drop_seam_memos(session: u32, view: u32, mask: u32) {
+    resolve::js_context::drop_seam_memos(session, view, mask);
+}
+
+/// The resolver let go of every view of a session but its own context: their seam memos go.
+#[napi]
+pub fn resolve_drop_seam_memos_except(session: u32, keep_view: u32) {
+    resolve::js_context::drop_seam_memos_except(session, keep_view);
+}
+
+/// Test support: the entries of each view's seam memos, as JSON `[[view, [typeParameters, python, swift]], …]`.
+#[napi]
+pub fn debug_resolve_seam_memo_sizes(session: u32) -> String {
+    let parts: Vec<String> = resolve::js_context::seam_memo_sizes(session).iter().map(|(v, s)| format!("[{v},[{},{},{}]]", s[0], s[1], s[2])).collect();
+    format!("[{}]", parts.join(","))
+}
+
+/// Test support: the gate `RESOLVE[id]` on a context given as data, for a
+/// list of calls on that one context (its memos kept from one to the next, as
+/// one context object keeps them): `calls` is `[[reference, result], …]`, a
+/// result `{"targetNodeId", "confidence", "resolvedBy"}`. The answers as JSON:
+/// `{"keep":true}`, `null`, `{"targetNodeId", ["confidence"], ["resolvedBy"]}` or `{"defer": why}`.
+#[napi]
+pub fn debug_resolve_gate_on_data(id: u32, calls: String, context: String) -> Result<String> {
+    use resolve::json::Json;
+    use resolve::seam_gates::GateOutcome;
+    let run = || -> std::result::Result<String, String> {
+        let ctx = resolve::data_context::DataContext::from_json(&resolve::json::parse(&context)?)?;
+        let calls = resolve::json::parse(&calls)?;
+        let mut out = Vec::new();
+        for call in calls.as_arr().ok_or("calls: a list")? {
+            let c = call.as_arr().ok_or("a call: a list")?;
+            let r = resolve::data_context::ref_from_json(&c[0])?;
+            let j = &c[1];
+            let input = resolve::seam_gates::GateInput {
+                target_node_id: j.get("targetNodeId").and_then(Json::as_str).ok_or("no targetNodeId")?.to_string(),
+                confidence: j.get("confidence").and_then(Json::as_f64).ok_or("no confidence")?,
+                resolved_by: j.get("resolvedBy").and_then(Json::as_str).ok_or("no resolvedBy")?.to_string(),
+            };
+            out.push(match resolve::guarded_run_gate(id, &input, &r, &ctx)? {
+                GateOutcome::Keep => "{\"keep\":true}".to_string(),
+                GateOutcome::Null => "null".to_string(),
+                GateOutcome::Defer(why) => format!("{{\"defer\":{}}}", Json::Str(why).to_text()),
+                GateOutcome::Retarget { target_node_id, confidence, resolved_by } => {
+                    let mut f = vec![format!("\"targetNodeId\":{}", Json::Str(target_node_id).to_text())];
+                    if let Some(c) = confidence {
+                        f.push(format!("\"confidence\":{}", resolve::json::number_text(c)));
+                    }
+                    if let Some(b) = resolved_by {
+                        f.push(format!("\"resolvedBy\":\"{b}\""));
+                    }
+                    format!("{{{}}}", f.join(","))
+                }
+            });
+        }
+        Ok(format!("[{}]", out.join(",")))
+    };
+    panic_guard::catch(run).map_err(Error::from_reason)
+}
+
+/// Test support: the seam gates' leaves on a context given as data, one
+/// context for every node (its memos live across them): `name` is
+/// `swiftExtendedConformances` (a list of names), `isSwiftExtension` (a
+/// boolean) or `typeParametersInScope` (the names in the order first seen);
+/// `ids` a JSON list of node ids. An id the context does not know answers null.
+#[napi]
+pub fn debug_resolve_leaf_on_data(name: String, ids: String, context: String) -> Result<String> {
+    use resolve::context::Context;
+    use resolve::json::Json;
+    use resolve::strip::json_units;
+    let run = || -> std::result::Result<String, String> {
+        let ctx = resolve::data_context::DataContext::from_json(&resolve::json::parse(&context)?)?;
+        let ids = resolve::json::parse(&ids)?;
+        let mut out = Vec::new();
+        for id in ids.as_arr().ok_or("ids: a list")? {
+            let id = id.as_str().ok_or("an id: a string")?;
+            let Some(Some(node)) = ctx.get_node_by_id(id) else {
+                out.push("null".to_string());
+                continue;
+            };
+            out.push(match name.as_str() {
+                "swiftExtendedConformances" => {
+                    let names = resolve::swift_type_visibility::swift_extended_conformances(&node, &ctx);
+                    format!("[{}]", names.iter().map(|n| Json::Str(n.clone()).to_text()).collect::<Vec<_>>().join(","))
+                }
+                "isSwiftExtension" => resolve::swift_type_visibility::is_swift_extension(&node, &ctx).to_string(),
+                "typeParametersInScope" => {
+                    let names = resolve::type_parameters::type_parameters_in_scope(&node, &ctx);
+                    format!("[{}]", names.iter().map(|n| json_units(n)).collect::<Vec<_>>().join(","))
+                }
+                other => return Err(format!("no leaf {other}")),
+            });
+        }
+        Ok(format!("[{}]", out.join(",")))
+    };
+    panic_guard::catch(run).map_err(Error::from_reason)
+}
+
+/// Test support: how often each branch of the seam gates answered on this
+/// thread, as JSON `{"function:branch": n}` (`reset`: start again).
+#[napi]
+pub fn debug_resolve_seam_branches(reset: bool) -> String {
+    resolve::seam_gates::branch_counts(reset)
+}
+
+/// Count the seam gates' branches on the calling thread from now (`on`), or stop
+/// (off by default: the proof and the counts file ask for it).
+#[napi]
+pub fn resolve_seam_branch_counting(on: bool) {
+    resolve::seam_gates::set_branch_counting(on);
+}
+
+/// Test support: a new override filter (`overrideFilter(context)`, override_parameters.rs), its id.
+#[napi]
+pub fn debug_resolve_override_filter_new() -> u32 {
+    resolve::override_parameters::debug_filter_new()
+}
+
+/// Test support: one call of a filter, reading through `host` (a context no
+/// resolver made: nothing kept but the filter's own maps). `nodes` is a packed
+/// list (`writeNodes`): the base, then the methods. The answer: the places of
+/// the methods kept, as JSON.
+#[napi]
+pub fn debug_resolve_override_filter_call(env: Env, id: u32, presence: f64, nodes: Buffer, host: resolve::js_context::HostFn<'_>) -> Result<String> {
+    let list = resolve::node::decode_nodes(&nodes).map_err(Error::from_reason)?;
+    let current = std::rc::Rc::new(resolve::outcome::Ref::new("", "", "calls", 1.0, 0.0, "", "unknown"));
+    let ctx = resolve::js_context::JsContext::new(&env, &host, 0, false, 0, 0, presence as u64, current);
+    let out = panic_guard::catch(|| resolve::override_parameters::debug_filter_call(id, &ctx, &list)).map_err(Error::from_reason)?;
+    if let Some(why) = ctx.deferred() {
+        return Err(Error::from_reason(format!("deferred: {why}")));
+    }
+    Ok(format!("[{}]", out.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(",")))
+}
+
+/// Test support: drop a filter; how many entries its maps held, `[types, scopes]`.
+#[napi]
+pub fn debug_resolve_override_filter_drop(id: u32) -> Vec<u32> {
+    let [a, b] = resolve::override_parameters::debug_filter_drop(id);
+    vec![a as u32, b as u32]
+}
+
+/// Test support: one filter on a context given as data, for a list of calls
+/// (`[[baseId, [methodId, …]], …]`, nodes by id): the places kept per call, as JSON.
+#[napi]
+pub fn debug_resolve_override_filter_on_data(context: String, calls: String) -> Result<String> {
+    let run = || -> std::result::Result<String, String> {
+        let ctx = resolve::data_context::DataContext::from_json(&resolve::json::parse(&context)?)?;
+        let calls = resolve::json::parse(&calls)?;
+        let by_id: std::collections::HashMap<&str, &std::rc::Rc<resolve::node::Node>> = ctx.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        let mut filter = resolve::override_parameters::OverrideFilter::new();
+        let mut out = Vec::new();
+        for call in calls.as_arr().ok_or("calls: a list")? {
+            let c = call.as_arr().ok_or("a call: a list")?;
+            let base = by_id.get(c[0].as_str().ok_or("a base id")?).ok_or("an unknown base")?;
+            let methods: Vec<std::rc::Rc<resolve::node::Node>> = c[1]
+                .as_arr()
+                .ok_or("methods: a list")?
+                .iter()
+                .map(|m| m.as_str().and_then(|id| by_id.get(id)).map(|n| (*n).clone()).ok_or_else(|| "an unknown method".to_string()))
+                .collect::<std::result::Result<_, _>>()?;
+            let kept = filter.call(&ctx, base, &methods);
+            out.push(format!("[{}]", kept.iter().map(|k| k.to_string()).collect::<Vec<_>>().join(",")));
+        }
+        Ok(format!("[{}]", out.join(",")))
+    };
+    panic_guard::catch(run).map_err(Error::from_reason)
+}
+
+/// Run the JSON-form function `RESOLVE[id]` (`resolve::JSON_FORM`, the rest of the import resolver) with
+/// `args` (the JSON list of its arguments past the reference and the context),
+/// reading the graph through `host` as `resolve_run` does. `serial` names the
+/// hand-over of the session's current reference for a function of a reference
+/// (`resolve_run`'s rule: another one, or none held, defers); 0 for a function
+/// of none, which runs on a probe reference. The record is
+/// `resolve::encode_json`: the answer's JSON, `undefined` or a defer, then the
+/// effects the port returned.
+#[napi]
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_run_json(
+    env: Env,
+    session: u32,
+    serial: u32,
+    keeps: bool,
+    view: u32,
+    text_view: u32,
+    epoch: u32,
+    generation: u32,
+    presence: f64,
+    id: u32,
+    args: String,
+    host: resolve::js_context::HostFn<'_>,
+) -> Result<OwnedBuffer> {
+    if keeps {
+        resolve::js_context::enter(session, epoch, generation);
+    }
+    let current = if serial == 0 {
+        Some(std::rc::Rc::new(resolve::outcome::Ref::new("", "", "calls", 1.0, 0.0, "", "unknown")))
+    } else {
+        resolve::js_context::with_session(session, |s| s.current.as_ref().filter(|c| c.0 == serial).map(|c| c.1.clone()))
+    };
+    let Some(current) = current else {
+        return Ok(resolve::encode_json(&resolve::JsonOutcome::Defer("the session holds no such hand-over".into()), &[]).into());
+    };
+    let args = match resolve::json::parse(&args) {
+        Ok(a) => a,
+        Err(e) => return Ok(resolve::encode_json(&resolve::JsonOutcome::Defer(format!("arguments that are no JSON: {e}")), &[]).into()),
+    };
+    let ctx = resolve::js_context::JsContext::new(&env, &host, session, keeps, view, text_view, presence as u64, current.clone());
+    if keeps {
+        resolve::js_context::memo_mark(session);
+    }
+    let outcome = resolve::guarded_run_json(id, &current, &args, &ctx);
+    let outcome = match (outcome, ctx.deferred()) {
+        (Err(e), _) => {
+            if keeps {
+                resolve::js_context::memo_rollback(session, view);
+            }
+            return Err(Error::from_reason(e));
+        }
+        (Ok(_), Some(why)) => resolve::JsonOutcome::Defer(why),
+        (Ok(o), None) => o,
+    };
+    if keeps {
+        if matches!(outcome, resolve::JsonOutcome::Defer(_)) {
+            resolve::js_context::memo_rollback(session, view);
+        } else {
+            resolve::js_context::memo_commit(session);
+        }
+    }
+    let effects = ctx.effects.borrow();
+    Ok(resolve::encode_json(&outcome, &effects).into())
+}
+
+/// Test support: the rest of the import resolver's branch counts since the last read, as a JSON object
+/// (read and reset; empty unless `CODEGRAPH_KERNEL_RESOLVE_BRANCHES=1`).
+#[napi]
+pub fn debug_resolve_rest_branches() -> String {
+    resolve::import_rest::take_branches()
+}
+
 /// The reference dropped the import resolver's memos of a context object
 /// (`clearImportResolverMemos`): the kernel's of that view (`view`) go too.
 #[napi]
@@ -1022,6 +1427,85 @@ pub fn resolve_drop_import_memos(session: u32, view: u32) {
 #[napi]
 pub fn resolve_drop_import_memos_except(session: u32, keep_view: u32) {
     resolve::js_context::drop_import_memos_except(session, keep_view);
+}
+
+// ---- pascal-scope.ts ----
+
+/// The reference dropped the Pascal scope's memos of a context object
+/// (`clearPascalScopeMemos`): the kernel's of that view (`view`) go too.
+#[napi]
+pub fn resolve_drop_pascal_memos(session: u32, view: u32) {
+    resolve::js_context::drop_pascal_memos(session, view);
+}
+
+/// A Pascal call of a view deferred (`handOverPascal` in kernel-route.ts): the
+/// view is marked so its later calls defer, and with `export` its
+/// `nestedInScope` and `subjectTypes` entries come back as JSON for the
+/// reference's memos of that context object to adopt.
+#[napi]
+pub fn resolve_pascal_hand_over(session: u32, view: u32, export: bool) -> String {
+    resolve::js_context::pascal_hand_over(session, view, export)
+}
+
+/// The resolver dropped every view of a session but its own context
+/// (`clearCaches`, `releaseKernelViews`): their Pascal memos go (`keep_view` 0: none kept).
+#[napi]
+pub fn resolve_drop_pascal_memos_except(session: u32, keep_view: u32) {
+    resolve::js_context::drop_pascal_memos_except(session, keep_view);
+}
+
+/// Test support: per view of a session, the entries its Pascal memos hold, as `[[view, entries], …]`.
+#[napi]
+pub fn debug_resolve_pascal_memos(session: u32) -> String {
+    let v = resolve::js_context::pascal_memo_sizes(session);
+    format!("[{}]", v.iter().map(|(a, b)| format!("[{a},{b}]")).collect::<Vec<_>>().join(","))
+}
+
+/// Proof support: the branches the Pascal port answered through on this
+/// thread since the last call, as a JSON object (then reset).
+#[napi]
+pub fn debug_resolve_pascal_branches() -> String {
+    resolve::pascal_scope::take_branches()
+}
+
+/// `gatePascalCall(result, ref, context)` in the kernel, for the session's
+/// current reference (the hand-over `serial`), as `resolve_run` reads the
+/// context: `result` is the result as the route writes it (no `original`).
+/// The answer as JSON: `{"answer": "same" | null | {…result…} | {"defer": why},
+/// "effects": [[member, arg], …]}`. A debug step beside the gate form's
+/// `resolveRunGate` (the test file's and the replay's tool: the answer as
+/// the reference writes it, the route's encoding aside).
+#[napi]
+#[allow(clippy::too_many_arguments)]
+pub fn debug_resolve_pascal_gate(
+    env: Env,
+    session: u32,
+    serial: u32,
+    keeps: bool,
+    view: u32,
+    text_view: u32,
+    epoch: u32,
+    generation: u32,
+    presence: f64,
+    result: String,
+    host: resolve::js_context::HostFn<'_>,
+) -> Result<String> {
+    if keeps {
+        resolve::js_context::enter(session, epoch, generation);
+    }
+    let current = resolve::js_context::with_session(session, |s| s.current.as_ref().filter(|c| c.0 == serial).map(|c| c.1.clone()));
+    let Some(current) = current else {
+        return Ok("{\"answer\":{\"defer\":\"the session holds no such hand-over\"},\"effects\":[]}".into());
+    };
+    let ctx = resolve::js_context::JsContext::new(&env, &host, session, keeps, view, text_view, presence as u64, current.clone());
+    let out = crate::panic_guard::catch(|| crate::stack::run_guarded(0, || Ok(resolve::pascal_steps::gate_run(&current, &ctx, &result))))
+        .map_err(Error::from_reason)?;
+    let out = match ctx.deferred() {
+        Some(why) => Err(why),
+        None => out,
+    };
+    let effects = if out.is_ok() { ctx.effects.borrow().clone() } else { Vec::new() };
+    Ok(resolve::pascal_steps::gate_json(&out, &effects))
 }
 
 /// Check mode, before the reference's run of a routed function: a journal
@@ -1212,6 +1696,108 @@ pub fn debug_resolve_via_import_on_data(context: String, refs: String) -> Result
     panic_guard::catch(run).map_err(Error::from_reason)
 }
 
+/// Test support (the rest of the import resolver): the functions of `import_rest.rs` and
+/// `import_rest_python.rs` on a context given as data (`resolve::data_context`),
+/// one call after another on the same context (its memos kept between them).
+/// `calls`: a JSON list of `{"fn": name, "ref": reference | null, "args": [...]}`
+/// (`args` as the route writes them). The answers: a JSON list of `{"answer":
+/// …, "effects": [path…], "trace": […]}`; an answer is `{"undefined": true}`,
+/// `null`, a boolean, `{"targetNodeId", "confidence", "resolvedBy"}` (a matcher's
+/// result), the JSON-form value (a node as `{"node": id}`), or `{"defer": why}`.
+/// The time of such calls, without the answers, is `debugResolveRestTime`'s.
+#[napi]
+pub fn debug_resolve_rest_on_data(context: String, calls: String) -> Result<String> {
+    let run = || -> std::result::Result<String, String> {
+        use resolve::json::Json;
+        let ctx = resolve::data_context::DataContext::from_json(&resolve::json::parse(&context)?)?;
+        let calls = resolve::json::parse(&calls)?;
+        let calls = calls.as_arr().ok_or("calls that are not a list")?;
+        let q = |s: &str| String::from_utf16_lossy(&jsstring::json_stringify(&s.encode_utf16().collect::<Vec<u16>>()));
+        let probe = resolve::outcome::Ref::new("", "", "calls", 1.0, 0.0, "", "unknown");
+        let mut out = Vec::with_capacity(calls.len());
+        for (i, call) in calls.iter().enumerate() {
+            let name = call.get("fn").and_then(Json::as_str).ok_or("a call with no fn")?;
+            let r = match call.get("ref") {
+                Some(Json::Null) | None => probe.clone(),
+                Some(j) => resolve::data_context::ref_from_json(j)?,
+            };
+            let empty = Json::Arr(Vec::new());
+            let args = call.get("args").unwrap_or(&empty);
+            ctx.current_run.set(i);
+            ctx.effects.borrow_mut().clear();
+            if let Some(t) = ctx.trace.borrow_mut().as_mut() {
+                t.clear();
+            }
+            let id = resolve::RESOLVE.iter().position(|n| *n == name).ok_or_else(|| format!("no function {name}"))? as u32;
+            let answer = if resolve::JSON_FORM.contains(&name) {
+                match resolve::guarded_run_json(id, &r, args, &ctx)? {
+                    resolve::JsonOutcome::Value(None) => "{\"undefined\":true}".to_string(),
+                    resolve::JsonOutcome::Value(Some(v)) => match (v.get("$node"), v.get("id").and_then(Json::as_str)) {
+                        (Some(_), Some(id)) => format!("{{\"node\":{}}}", q(id)),
+                        _ => v.to_text(),
+                    },
+                    resolve::JsonOutcome::Defer(why) => format!("{{\"defer\":{}}}", q(&why)),
+                }
+            } else {
+                match resolve::guarded_run(id, &r, &ctx)? {
+                    resolve::outcome::Outcome::NotMine => "{\"undefined\":true}".to_string(),
+                    resolve::outcome::Outcome::Stop => "null".to_string(),
+                    resolve::outcome::Outcome::Bool(b) => b.to_string(),
+                    resolve::outcome::Outcome::Resolved(res) => {
+                        format!("{{\"targetNodeId\":{},\"confidence\":{},\"resolvedBy\":{}}}", q(&res.target_node_id), jsstring::number_to_string(res.confidence), q(res.resolved_by))
+                    }
+                    resolve::outcome::Outcome::Defer(why) => format!("{{\"defer\":{}}}", q(&why)),
+                }
+            };
+            let effects: Vec<String> = ctx.effects.borrow().iter().map(|(_, a)| q(a)).collect();
+            let trace = match ctx.trace.borrow().as_ref() {
+                Some(t) => format!(",\"trace\":[{}]", t.iter().map(|x| q(x)).collect::<Vec<_>>().join(",")),
+                None => String::new(),
+            };
+            out.push(format!("{{\"answer\":{answer},\"effects\":[{}]{trace}}}", effects.join(",")));
+        }
+        Ok(format!("[{}]", out.join(",")))
+    };
+    panic_guard::catch(run).map_err(Error::from_reason)
+}
+
+/// Test support (the rest of the import resolver): the milliseconds the calls of `debugResolveRestOnData`
+/// take on a context given as data, in order, the context read and the calls
+/// parsed before the clock starts: `[ms, answers that are neither undefined nor null nor false]`.
+#[napi]
+pub fn debug_resolve_rest_time(context: String, calls: String) -> Result<Vec<f64>> {
+    let run = || -> std::result::Result<Vec<f64>, String> {
+        use resolve::json::Json;
+        let ctx = resolve::data_context::DataContext::from_json(&resolve::json::parse(&context)?)?;
+        let calls = resolve::json::parse(&calls)?;
+        let probe = resolve::outcome::Ref::new("", "", "calls", 1.0, 0.0, "", "unknown");
+        let mut parsed: Vec<(u32, bool, resolve::outcome::Ref, Json)> = Vec::new();
+        for call in calls.as_arr().ok_or("calls that are not a list")? {
+            let name = call.get("fn").and_then(Json::as_str).ok_or("a call with no fn")?;
+            let id = resolve::RESOLVE.iter().position(|n| *n == name).ok_or_else(|| format!("no function {name}"))? as u32;
+            let r = match call.get("ref") {
+                Some(Json::Null) | None => probe.clone(),
+                Some(j) => resolve::data_context::ref_from_json(j)?,
+            };
+            parsed.push((id, resolve::JSON_FORM.contains(&name), r, call.get("args").cloned().unwrap_or(Json::Arr(Vec::new()))));
+        }
+        let t0 = std::time::Instant::now();
+        let mut found = 0.0;
+        for (id, json_form, r, args) in &parsed {
+            let some = if *json_form {
+                matches!(resolve::guarded_run_json(*id, r, args, &ctx)?, resolve::JsonOutcome::Value(Some(ref v)) if *v != Json::Null && *v != Json::Bool(false))
+            } else {
+                matches!(resolve::guarded_run(*id, r, &ctx)?, resolve::outcome::Outcome::Resolved(_) | resolve::outcome::Outcome::Bool(true))
+            };
+            if some {
+                found += 1.0;
+            }
+        }
+        Ok(vec![t0.elapsed().as_secs_f64() * 1000.0, found])
+    };
+    panic_guard::catch(run).map_err(Error::from_reason)
+}
+
 /// Test support: the milliseconds `resolveViaImport` takes on a context given
 /// as data for every reference in order (`refs` as for
 /// `debugResolveViaImportOnData`), the context read and the references parsed
@@ -1297,14 +1883,14 @@ pub fn debug_resolve_session(session: u32) -> Vec<u32> {
 /// Test support: `RESOLVE[id]` run on a context given as data (`resolve::data_context`),
 /// with no callback: the reference and the context as JSON. The outcome's record.
 #[napi]
-pub fn debug_resolve_run_on_data(id: u32, reference: String, context: String) -> Result<Buffer> {
+pub fn debug_resolve_run_on_data(id: u32, reference: String, context: String) -> Result<OwnedBuffer> {
     let run = || -> std::result::Result<Vec<u8>, String> {
         let r = resolve::data_context::ref_from_json(&resolve::json::parse(&reference)?)?;
         let ctx = resolve::data_context::DataContext::from_json(&resolve::json::parse(&context)?)?;
         let outcome = resolve::guarded_run(id, &r, &ctx)?;
         Ok(resolve::outcome::encode(&outcome, &[]))
     };
-    run().map(Buffer::from).map_err(Error::from_reason)
+    run().map(OwnedBuffer::from).map_err(Error::from_reason)
 }
 
 /// Test support: members of a context called by name through the callbacks
@@ -1546,6 +2132,20 @@ pub fn debug_js_regex_time(source: String, flags: String, tier: String, text: Bu
 #[napi]
 pub fn set_unicode_version(version: String) -> bool {
     jsunicode::set_runtime(&version)
+}
+
+/// Test support: Canonicalize (`i` without `u`) of every code unit under
+/// `version`'s table, one number per unit; empty when no table is held for it.
+#[napi]
+pub fn debug_js_canonicalize(version: String) -> Vec<u32> {
+    jsunicode::tables_for(&version).and_then(|t| t.canon_table()).map_or(Vec::new(), |c| c.iter().map(|&u| u32::from(u)).collect())
+}
+
+/// Test support: the culprits of `version` (the units the back-reference tier substitutes; see
+/// `jsre::translate::subst_gate`), ascending; empty when none is held for it.
+#[napi]
+pub fn debug_js_culprits(version: String) -> Vec<u32> {
+    jsunicode::tables_for(&version).map_or(Vec::new(), |t| t.culprits().iter().map(|&u| u32::from(u)).collect())
 }
 
 /// Test support: the versions held, and one version's tables as JSON

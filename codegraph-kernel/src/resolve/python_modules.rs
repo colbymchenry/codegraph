@@ -123,6 +123,8 @@ impl OrderedMap {
 /// `PythonModuleIndex`.
 pub struct PythonModuleIndex {
     pub files: HashSet<String>,
+    /// `files` in the `Set`'s order (first insertion), which `pythonReopenScope` walks, in the rest of the import resolver.
+    pub file_order: Vec<String>,
     pub package_dirs: Ordered,
     pub dirs: Ordered,
     pub project_roots: Ordered,
@@ -164,7 +166,7 @@ fn is_within(dir: &str, scope: Option<&str>) -> bool {
 }
 
 /// `pythonModuleIndex(context)`.
-fn python_module_index(run: &Run) -> X<Rc<PythonModuleIndex>> {
+pub(crate) fn python_module_index(run: &Run) -> X<Rc<PythonModuleIndex>> {
     if let Some(i) = run.memos.python.borrow().clone() {
         return Ok(i);
     }
@@ -179,9 +181,10 @@ fn is_non_project(name: &str) -> bool {
 }
 
 /// `buildPythonModuleIndex(context)`.
-fn build_python_module_index(run: &Run) -> X<PythonModuleIndex> {
+pub(crate) fn build_python_module_index(run: &Run) -> X<PythonModuleIndex> {
     let ctx = run.ctx;
     let mut files = HashSet::new();
+    let mut file_order = Vec::new();
     let mut package_dirs = Ordered::default();
     let mut dirs = Ordered::default();
     dirs.add(String::new());
@@ -199,7 +202,9 @@ fn build_python_module_index(run: &Run) -> X<PythonModuleIndex> {
             dirs.add(d.to_string());
             d = parent_dir(d);
         }
-        files.insert(norm);
+        if files.insert(norm.clone()) {
+            file_order.push(norm);
+        }
     }
 
     let service_reach = |service: &str| -> Option<String> {
@@ -320,7 +325,7 @@ fn build_python_module_index(run: &Run) -> X<PythonModuleIndex> {
     for root in project_roots.iter() {
         local_roots.delete(root);
     }
-    Ok(PythonModuleIndex { files, package_dirs, dirs, project_roots, local_roots, heads_by_name: RefCell::new(HashMap::new()) })
+    Ok(PythonModuleIndex { files, file_order, package_dirs, dirs, project_roots, local_roots, heads_by_name: RefCell::new(HashMap::new()) })
 }
 
 fn re(r: Option<&'static JsRegex>) -> X<&'static JsRegex> {

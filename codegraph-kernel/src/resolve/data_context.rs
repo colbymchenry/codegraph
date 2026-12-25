@@ -12,6 +12,7 @@
 //!   "superclasses": { id: [id…] }         getSuperclassNodes (getSupertypeNodes too)
 //!   "aliased": { rawType: null | {…} }    resolveCppAliasedType's answers (absent: undefined)
 //!   "lacks": [member…]                    members the context does not have
+//!   "outOfRepo": [source…]                the import sources `isOutOfRepoImport` answers true for
 //!   "answers": { "member\u0001arg…": v } } answers recorded from a real context, first
 //! ```
 //! A recorded answer is used before the model above (the fixtures record what
@@ -55,6 +56,8 @@ pub struct DataContext {
     pub superclasses: HashMap<String, Vec<String>>,
     pub aliased: HashMap<String, Option<CppAliasedType>>,
     pub lacks: HashSet<Member>,
+    /// The import sources `isOutOfRepoImport` answers `true` for (`"outOfRepo"`; absent: none).
+    pub out_of_repo: HashSet<String>,
     pub answers: HashMap<String, Json>,
     /// What ports keep per file (`Context::file_memo`), as one context object keeps it.
     pub memos: std::cell::RefCell<HashMap<(&'static str, String), Rc<dyn std::any::Any>>>,
@@ -82,6 +85,10 @@ pub struct DataContext {
     /// reference) → the answer's JSON (`{"$undefined": true}` for `undefined`): `"helpers": {…}`.
     /// A helper asked otherwise is not answered.
     pub helpers: HashMap<String, Json>,
+    /// Each file's lines and text as answered (`getFileLines`, `readFile`), once per file, in the rest of the import resolver.
+    pub lines_memo: std::cell::RefCell<HashMap<String, Option<Lines>>>,
+    pub text_memo: std::cell::RefCell<HashMap<String, Option<Text>>>,
+    pub nodes_memo: std::cell::RefCell<HashMap<String, Nodes>>,
     /// The number of the reference being run (`debugResolveViaImportOnData` sets it).
     pub current_run: std::cell::Cell<usize>,
     /// `getPhpWebRoot`'s answer for every file (`"phpWebRoot"`; absent: `null`).
@@ -90,8 +97,12 @@ pub struct DataContext {
     index: std::cell::OnceCell<NodeIndex>,
     /// The import resolver's memos of this context object.
     pub import_memo: std::cell::RefCell<Option<Rc<super::import_path::ImportMemos>>>,
+    /// The seam gates' memos, as one context object keeps them.
+    pub seam: Rc<super::seam_gates::SeamMemos>,
     /// The effects ports returned, in order.
     pub effects: std::cell::RefCell<Vec<(Member, String)>>,
+    /// The Pascal scope's memos of this context object.
+    pub pascal_memo: std::cell::RefCell<Option<Rc<super::pascal_scope::PascalMemos>>>,
     /// With `"trace": true`, every member the port asks, `name(args…)`, in order
     /// (the TypeScript harness records the reference's the same way).
     pub trace: std::cell::RefCell<Option<Vec<String>>>,
@@ -103,6 +114,9 @@ struct NodeIndex {
     by_file: HashMap<String, Vec<Rc<Node>>>,
     by_name: HashMap<String, Vec<Rc<Node>>>,
     by_qualified: HashMap<String, Vec<Rc<Node>>>,
+    // pascal-scope.ts: lowercased names and ids, so a generated project's growth is the port's, not this context's.
+    by_lower: HashMap<String, Vec<Rc<Node>>>,
+    by_id: HashMap<String, Rc<Node>>,
 }
 
 /// A helper's argument with every node (`{"$node":…,"id":…}`) written as its id.
@@ -129,12 +143,23 @@ impl DataContext {
                 ix.by_file.entry(n.file_path.clone()).or_default().push(n.clone());
                 ix.by_name.entry(n.name.clone()).or_default().push(n.clone());
                 ix.by_qualified.entry(n.qualified_name.clone()).or_default().push(n.clone());
+                ix.by_lower.entry(n.name.to_ascii_lowercase()).or_default().push(n.clone());
+                ix.by_id.entry(n.id.clone()).or_insert_with(|| n.clone());
             }
             ix
         })
     }
     fn indexed_list(&self, list: Option<&Vec<Rc<Node>>>, keep: impl Fn(&Node) -> bool) -> Nodes {
         Rc::new(list.map(|l| l.iter().filter(|n| keep(n)).cloned().collect()).unwrap_or_else(|| super::node::NodeList::new(Vec::new())))
+    }
+    /// `getNodesInFile`'s list without a trace (a member's own reading).
+    fn get_nodes_in_file_untraced(&self, file_path: &str) -> Nodes {
+        if let Some(hit) = self.nodes_memo.borrow().get(file_path) {
+            return hit.clone();
+        }
+        let list = self.indexed_list(self.ix().by_file.get(file_path), |_| true);
+        self.nodes_memo.borrow_mut().insert(file_path.to_string(), list.clone());
+        list
     }
     fn traced(&self, member: &str, args: &[&str]) {
         // A member the context lacks is never asked (`context.m?.(…)`).
@@ -354,6 +379,9 @@ impl DataContext {
         if j.get("trace").and_then(Json::as_bool) == Some(true) {
             *c.trace.borrow_mut() = Some(Vec::new());
         }
+        if let Some(list) = j.get("outOfRepo").and_then(Json::strings) {
+            c.out_of_repo = list.into_iter().map(|x| x.to_string()).collect();
+        }
         if let Some(list) = j.get("lacks").and_then(Json::strings) {
             for name in list {
                 let i = MEMBERS.iter().position(|m| *m == name).ok_or_else(|| format!("no member {name}"))?;
@@ -401,7 +429,14 @@ impl Context for DataContext {
         if let Some(n) = self.recorded_nodes(Member::GetNodesInFile, &[file_path]) {
             return n;
         }
-        self.indexed_list(self.ix().by_file.get(file_path), |_| true)
+        // One list per file, as a resolver hands out its cached array (the rest of the import resolver: a file's every
+        // reference asks for it; a list made anew each call would be read whole each call).
+        if let Some(hit) = self.nodes_memo.borrow().get(file_path) {
+            return hit.clone();
+        }
+        let list = self.indexed_list(self.ix().by_file.get(file_path), |_| true);
+        self.nodes_memo.borrow_mut().insert(file_path.to_string(), list.clone());
+        list
     }
     fn file_has_exported_node(&self, file_path: &str) -> Option<bool> {
         self.present(Member::FileHasExportedNode, || self.nodes.iter().any(|n| n.file_path == file_path && n.is_exported == Some(true)))
@@ -412,7 +447,12 @@ impl Context for DataContext {
     }
     fn get_nodes_in_file_named(&self, file_path: &str, name: &str) -> Option<Nodes> {
         self.traced("getNodesInFileNamed", &[file_path, name]);
-        self.present(Member::GetNodesInFileNamed, || self.indexed_list(self.ix().by_file.get(file_path), |n| n.name == name))
+        self.present(Member::GetNodesInFileNamed, || {
+            // By the file's name index, in the file's order (as the database's index answers it).
+            let list = self.get_nodes_in_file_untraced(file_path);
+            let picked: Vec<Rc<Node>> = super::nodes_around::nodes_named_in(&list, Some(name)).iter().filter(|n| n.name == name).cloned().collect();
+            Rc::new(super::node::NodeList::new(picked))
+        })
     }
     fn get_nodes_by_name(&self, name: &str) -> Nodes {
         self.traced("getNodesByName", &[name]);
@@ -453,7 +493,13 @@ impl Context for DataContext {
         if let Some(v) = self.recorded(Member::ReadFile, &[file_path]) {
             return v.as_str().map(|t| Rc::new(super::synth_utils::SourceText::from_str(t)));
         }
-        self.files.get(file_path).map(|t| Rc::new(super::synth_utils::SourceText::from_str(t)))
+        // Read once per file, as a resolver keeps a file's text.
+        if let Some(hit) = self.text_memo.borrow().get(file_path) {
+            return hit.clone();
+        }
+        let text = self.files.get(file_path).map(|t| Rc::new(super::synth_utils::SourceText::from_str(t)));
+        self.text_memo.borrow_mut().insert(file_path.to_string(), text.clone());
+        text
     }
     fn note_module_config_file(&self, _file_path: &str) -> Option<()> {
         self.present(Member::NoteModuleConfigFile, || ())
@@ -471,11 +517,16 @@ impl Context for DataContext {
             return Some(v.strings().map(|l| Rc::new(l.iter().map(|s| s.encode_utf16().collect()).collect())));
         }
         self.present(Member::GetFileLines, || {
+            if let Some(l) = self.lines_memo.borrow().get(file_path) {
+                return l.clone();
+            }
             let text = match self.recorded(Member::ReadFile, &[file_path]) {
                 Some(v) => v.as_str().map(str::to_string),
                 None => self.files.get(file_path).cloned(),
             };
-            text.map(|t| Rc::new(split_lines(&t.encode_utf16().collect::<Vec<u16>>())))
+            let l = text.map(|t| Rc::new(split_lines(&t.encode_utf16().collect::<Vec<u16>>())));
+            self.lines_memo.borrow_mut().insert(file_path.to_string(), l.clone());
+            l
         })
     }
     fn get_method_matches(&self, type_name: &str, method_name: &str, _language: &str) -> Option<Nodes> {
@@ -498,8 +549,7 @@ impl Context for DataContext {
         Rc::new(files)
     }
     fn get_nodes_by_lower_name(&self, lower_name: &str) -> Nodes {
-        let l = lower_name.to_ascii_lowercase();
-        self.filter(|n| n.name.to_ascii_lowercase() == l)
+        self.indexed_list(self.ix().by_lower.get(&lower_name.to_ascii_lowercase()), |_| true)
     }
     fn get_node_names_of_kinds(&self, language: &str, kinds: &[&str]) -> Option<Strings> {
         self.present(Member::GetNodeNamesOfKinds, || {
@@ -541,7 +591,7 @@ impl Context for DataContext {
                 n => Some(Rc::new(node_from_json(n, 0).expect("a recorded node"))),
             });
         }
-        self.present(Member::GetNodeById, || self.nodes.iter().find(|n| n.id == id).cloned())
+        self.present(Member::GetNodeById, || self.ix().by_id.get(id).cloned())
     }
     fn get_import_mappings(&self, file_path: &str, language: &str) -> Mappings {
         self.traced("getImportMappings", &[file_path, language]);
@@ -551,10 +601,12 @@ impl Context for DataContext {
     fn resolve_import(&self, _r: &Ref) -> Option<Option<Resolved>> {
         self.present(Member::ResolveImport, || None)
     }
-    fn is_out_of_repo_import(&self, _source: &str, _from_file: &str, _language: &str) -> Option<bool> {
-        self.present(Member::IsOutOfRepoImport, || false)
+    fn is_out_of_repo_import(&self, source: &str, from_file: &str, language: &str) -> Option<bool> {
+        self.traced("isOutOfRepoImport", &[source, from_file, language]);
+        self.present(Member::IsOutOfRepoImport, || self.out_of_repo.contains(source))
     }
-    fn resolve_module_file(&self, _source: &str, _from_file: &str, _language: &str) -> Option<Option<String>> {
+    fn resolve_module_file(&self, source: &str, from_file: &str, language: &str) -> Option<Option<String>> {
+        self.traced("resolveModuleFile", &[source, from_file, language]);
         self.present(Member::ResolveModuleFile, || None)
     }
     fn is_declared_package(&self, source: &str, from_file: &str) -> Option<bool> {
@@ -640,6 +692,12 @@ impl Context for DataContext {
     }
     fn import_memos(&self) -> Option<Rc<super::import_path::ImportMemos>> {
         Some(self.import_memo.borrow_mut().get_or_insert_with(Default::default).clone())
+    }
+    fn seam_memos(&self) -> Option<Rc<super::seam_gates::SeamMemos>> {
+        Some(self.seam.clone())
+    }
+    fn pascal_memos(&self) -> Option<Rc<super::pascal_scope::PascalMemos>> {
+        Some(self.pascal_memo.borrow_mut().get_or_insert_with(Default::default).clone())
     }
     fn push_effect(&self, member: Member, arg: &str) {
         self.effects.borrow_mut().push((member, arg.to_string()));
