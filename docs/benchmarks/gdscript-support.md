@@ -39,9 +39,9 @@ when the node has no script.
 
 | Repository | Revision | `.gd` / resource files | Errors | Calls | Signal edges | Script to scene edges | Scene connections |
 |---|---|---:|---:|---:|---:|---:|---:|
-| mbrlabs/Lorien | `17e32227` | 50 / 34 | 0 | 603 | 52 | 154 | 0 |
-| Orama-Interactive/Pixelorama | `3bfdc273` | 249 / 127 | 0 | 4,320 | 156 | 1,035 | 657 |
-| godotengine/godot-demo-projects | `b761b4cd` | 461 / 671 | 0 | 1,491 | 38 | 1,864 | 571 |
+| mbrlabs/Lorien | `17e32227` | 50 / 34 | 0 | 606 | 52 | 154 | 0 |
+| Orama-Interactive/Pixelorama | `3bfdc273` | 249 / 127 | 0 | 4,739 | 161 | 1,035 | 657 |
+| godotengine/godot-demo-projects | `b761b4cd` | 461 / 672 | 0 | 1,509 | 38 | 1,891 | 571 |
 
 Lorien's `Main._save_project` reaches `ProjectManager.save_project`, and the
 multiplayer bomber's `_on_start_pressed` reaches `begin_game` and then `load_world`.
@@ -77,7 +77,7 @@ match a fresh index.
 ## Not done
 
 The explore-call budget and the large-repository tier are open: the demo projects
-are the largest here, at 1,132 indexed GDScript and resource files, under the
+are the largest here, at 1,133 indexed GDScript and resource files, under the
 1,500 that tier asks for. The agent A/B below has no control-repository verdict.
 
 ## Exploratory retrieval study
