@@ -153,12 +153,15 @@ import fs from 'fs';\nimport x from '@/x.json';\nconst path = './not-an-import.j
     // A folder without an index or a manifest is no module.
     ['./config', null],
     ['./config/', 'src/config'],
+    // Nor is one whose only index is a stylesheet.
+    ['./skin', null],
+    ['./skin/', 'src/skin'],
     ['./pkg', 'src/pkg'],
   ])('%s from src/app.ts', (spec, found) => {
     const files = new Set([
       'top.css', 'src/app.ts', 'src/data.json', 'src/view.tsx', 'src/sub/index.ts', 'src/polyfill.test.js',
       'src/native.ios.ts', 'src/types.d.ts', 'src/config/dev.json', 'src/pkg/package.json',
-      'src/shim.css', 'src/shim.md', 'src/theme.css', 'src/theme.luau',
+      'src/skin/index.css', 'src/shim.css', 'src/shim.md', 'src/theme.css', 'src/theme.luau',
     ]);
     expect(reachedPath('src/app.ts', spec, { files, aliases: new Map() })).toBe(found);
   });
