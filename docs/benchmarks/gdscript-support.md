@@ -7,7 +7,8 @@ properties, enums and inner classes have that owner. Calls go by that ownership,
 declared receiver types, the elements of a typed `Array[T]` or `Dictionary[K, V]`,
 literal script imports, inheritance, a script's and its outer classes' constants,
 and enabled autoloads, `.gd` or `.tscn`. `T.new()` reaches the class and the
-`_init` it runs. A named RPC call keeps the method it invokes.
+`_init` it runs. A named RPC call keeps the method it invokes, and so do
+`call("m")`, `call_deferred("m")` and `callv("m", args)`.
 
 A signal's emissions and subscriptions are joined by the signal's declaration, so
 same-named signals in different classes stay apart. Those edges are heuristic and
@@ -27,7 +28,8 @@ when the node has no script.
 - Engine signals, and a signal behind a chain longer than one member, are not
   bridged. A named handler still gets a reference from where it was registered,
   whatever comes before `connect`.
-- An anonymous handler has no reference.
+- An anonymous handler has no reference of its own. When it is the first
+  argument of `connect`, an emit reaches the methods it calls.
 - An autoload written as `*uid://...` is not followed: a script's uid is in a
   `.gd.uid` file beside it, which isn't indexed.
 - `var x: A` and `func f(p: A) -> A` make no reference to `A`. A type is only read

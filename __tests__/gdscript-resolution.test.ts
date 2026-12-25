@@ -663,7 +663,7 @@ describe('a method held as a Callable', () => {
     for (const from of ['bare', 'on_self', 'on_field', 'on_chain', 'on_class']) expect(targets(graph, from, 'calls')).toEqual([]);
   });
 
-  it('calls the method `call`, `call_deferred` or `callv` is called on, and not one an object\'s call names', async () => {
+  it('calls the method `call`, `call_deferred` or `callv` is called on, and the one an object\'s call names', async () => {
     const graph = await index({
       'service.gd': service,
       'other.gd': other,
@@ -684,7 +684,8 @@ describe('a method held as a Callable', () => {
       ].join('\n'),
     });
     expect(targets(graph, 'run', 'calls')).toEqual(['service.gd:undo', 'service.gd:undo', 'service.gd:undo']);
-    expect(targets(graph, 'by_string', 'calls')).toEqual([]);
+    // Object's `call("undo")` and `callv("undo", args)` run that method; a name in a variable is not followed.
+    expect(targets(graph, 'by_string', 'calls')).toEqual(['service.gd:undo', 'service.gd:undo']);
   });
 
   it('makes no edge for a field holding a Callable, or a binding that shadows a method', async () => {

@@ -334,11 +334,11 @@ describe('gdscript resolution', () => {
         '\tpass',
       ),
     });
-    for (const h of ['_b', '_c', '_e']) {
+    for (const h of ['_b', '_c']) {
       expect(g.callers(`user::${h}`), h).toEqual(['user::wire']);
     }
     // Handlers of Emitter.fired also run when fire() emits it.
-    for (const h of ['_a', '_d']) {
+    for (const h of ['_a', '_d', '_e']) {
       expect(g.callers(`user::${h}`), h).toEqual(['Emitter::fire', 'user::wire']);
     }
     const synth = g.cg.getCallers(g.node('user::_a').id).find((c) => c.node.name === 'fire')!.edge;
@@ -728,7 +728,7 @@ describe('gdscript resolution: chaos regressions', () => {
     ]);
   });
 
-  it('call_deferred and call on a method run it; on an object with a name they do not', async () => {
+  it('call_deferred and call on a method run it; with a name they run that method of the object', async () => {
     const g = await index({
       'pen.gd': lines('class_name Pen', 'func clean() -> void:', '\tpass'),
       'user.gd': lines(
@@ -744,16 +744,60 @@ describe('gdscript resolution: chaos regressions', () => {
         '\t_go.call_deferred()',
         'func named() -> void:',
         '\tself.call_deferred("_go")',
-        '\tself.call_deferred(&"_go")',
+        'func named_bare() -> void:',
+        '\tcall_deferred(&"_go", amount())',
+        'func amount() -> int:',
+        '\treturn 1',
+        'func named_other() -> void:',
+        '\tpen.call("clean")',
+        '\tpen.call("missing")',
+        'func with_text() -> void:',
+        '\t_go.call("clean")',
         'func _go() -> void:',
         '\tpass',
       ),
     });
     expect(g.edges('calls')).toEqual([
       'user::direct -> user::_go',
+      'user::named -> user::_go',
+      'user::named_bare -> user::_go',
+      'user::named_bare -> user::amount',
+      'user::named_other -> Pen::clean',
       'user::other -> Pen::clean',
       'user::run -> user::_go',
+      'user::with_text -> user::_go',
     ]);
+  });
+
+  it('an emit reaches what a lambda handler calls, not what is around it or registered in it', async () => {
+    const g = await index({
+      'card.gd': lines(
+        'class_name Card', 'extends Node', 'signal dropped(id: String)', 'signal lost',
+        'func let_go() -> void:', '\tdropped.emit("x")',
+        'func lose() -> void:', '\tlost.emit()',
+      ),
+      'screen.gd': lines(
+        'extends Node',
+        'func build(c: Card) -> void:',
+        '\tbefore()',
+        '\tc.dropped.connect(func(id: String) -> void:',
+        '\t\tprint("a ) in a string", id) # and ) in a comment',
+        '\t\tif id:',
+        '\t\t\tsow(id)',
+        '\t\tc.lost.connect(func() -> void: close())',
+        '\t\tdone())',
+        '\tc.lost.connect(func() -> void: shut()); after()',
+        'func before() -> void:', '\tpass',
+        'func after() -> void:', '\tpass',
+        'func sow(_id: String) -> void:', '\tpass',
+        'func done() -> void:', '\tpass',
+        'func close() -> void:', '\tpass',
+        'func shut() -> void:', '\tpass',
+      ),
+    });
+    const from = (name: string) => g.edges('calls').filter((e) => e.startsWith(`Card::${name} `));
+    expect(from('let_go')).toEqual(['Card::let_go -> screen::done', 'Card::let_go -> screen::sow']);
+    expect(from('lose')).toEqual(['Card::lose -> screen::close', 'Card::lose -> screen::shut']);
   });
 
   it('reads `&"x"` as the string it names', async () => {

@@ -106,16 +106,27 @@ const GDSCRIPT_BUILTIN_CALLS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * A method held as a Callable: `m.bind(x)` refers to `m`, and `m.call()`,
- * `m.call_deferred()` and `m.callv(args)` run it. `object.call("m")` names
- * another method, and so does `object.callv(name, args)`: a Callable's `callv`
- * takes the arguments alone.
+ * A method held as a Callable: `m.bind(x)` refers to `m`, and `m.call(...)`,
+ * `m.call_deferred(...)` and `m.callv(args)` run it, whatever the arguments.
+ * A Callable's `callv` takes the arguments alone, so `object.callv(name, args)`
+ * is Object's.
  */
 function callableUse(name: string, call: SyntaxNode, ctx: ExtractorContext): 'function_ref' | 'calls' | null {
   const args = argumentsOf(call);
   if (name === 'bind') return 'function_ref';
   if (name === 'callv') return args.length === 1 && stringValue(args[0], ctx) === null ? 'calls' : null;
-  return (name === 'call' || name === 'call_deferred') && stringValue(args[0], ctx) === null ? 'calls' : null;
+  return name === 'call' || name === 'call_deferred' ? 'calls' : null;
+}
+
+/**
+ * The method Object's `call("m")`, `call_deferred(&"m")` or `callv("m", args)`
+ * runs on what it is called on. On a method held as a Callable the string is an
+ * argument instead: each is filed, and only the one that is a method resolves.
+ */
+function namedCall(name: string, call: SyntaxNode, ctx: ExtractorContext): string | null {
+  if (name !== 'call' && name !== 'call_deferred' && name !== 'callv') return null;
+  const method = stringValue(argumentsOf(call)[0], ctx);
+  return method && /^[\p{L}_][\p{L}\p{N}_]*$/u.test(method) ? method : null;
 }
 
 /** A chain longer than this, in links after its head, is left without a receiver. */
@@ -413,6 +424,8 @@ function expression(node: SyntaxNode, ctx: ExtractorContext): boolean {
       // `Callable(o, "m")` holds o's method m, wherever it is written.
       const method = callableMethod(node, ctx);
       if (method) addRef(ctx, node, method, 'function_ref');
+    } else if (namedCall(name, node, ctx)) {
+      addRef(ctx, node, namedCall(name, node, ctx)!, 'calls');
     } else {
       addRef(ctx, node, name, 'calls');
     }
@@ -428,17 +441,23 @@ function expression(node: SyntaxNode, ctx: ExtractorContext): boolean {
       const name = text(method, ctx);
       const receiver = children[0]!;
       const held = callableUse(name, call, ctx);
+      const named = namedCall(name, call, ctx);
+      const addNamedCall = (on: string | null): void => {
+        if (named && on) addRef(ctx, call, `${on}.${named}`, 'calls');
+      };
       // `a.b.m.bind(x)`: the method is the last member read, on what the links before it make.
       // Only resolution tells a method from a field, and a field's Callable leads nowhere.
       if (held && i >= 2 && children[i - 1]!.type === 'identifier') {
         const type = chainType(children, i - 1, node, ctx);
         if (type) addRef(ctx, call, `${type}.${text(children[i - 1]!, ctx)}`, held);
+        addNamedCall(chainType(children, i, node, ctx));
         continue;
       }
       const owner = receiverName(receiver, node, ctx);
       // An unknown receiver or a long chain hides which signal this is, but not its handler.
       if (!owner || i > 2) {
         if (name === 'connect') addConnectHandlers(ctx, call, argumentsOf(call));
+        else if (named) addNamedCall(chainType(children, i, node, ctx));
         else if (name !== 'emit') addChainCall(ctx, call, name, chainType(children, i, node, ctx));
         continue;
       }
@@ -447,6 +466,11 @@ function expression(node: SyntaxNode, ctx: ExtractorContext): boolean {
       const head = text(receiver, ctx);
       if (i === 1 && held && owner === head && head !== 'self' && head !== 'super') {
         addRef(ctx, call, head, held);
+        addNamedCall(head);
+        continue;
+      }
+      if (named) {
+        addNamedCall(i === 1 ? owner : chainType(children, i, node, ctx));
         continue;
       }
       // Godot 4's named RPC callable executes that method on remote peers.
