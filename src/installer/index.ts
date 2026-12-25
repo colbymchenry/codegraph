@@ -646,12 +646,17 @@ export async function runUninstaller(opts: RunUninstallerOptions): Promise<void>
 
   // Step 5: summary.
   const cliNote = cliRemoved ? ' The CLI is removed too — this was its last run.' : '';
+  // Agents with a note are the ones whose config still names CodeGraph: the
+  // target couldn't take it out, and the note above says how to.
+  const leftAlone = reports.filter((r) => r.status === 'not-configured' && r.notes.length > 0);
   if (removed.length > 0) {
     const names = removed.map((r) => r.displayName).join(', ');
     clack.outro(
       `Removed CodeGraph from ${removed.length} agent${removed.length > 1 ? 's' : ''}: ${names}. ` +
       `Restart ${removed.length > 1 ? 'them' : 'it'} to apply.` + cliNote,
     );
+  } else if (leftAlone.length > 0) {
+    clack.outro(`No agent config was changed. Left alone, see above: ${leftAlone.map((r) => r.displayName).join(', ')}.` + cliNote);
   } else if (cliRemoved) {
     clack.outro(`No ${location} agent had CodeGraph configured.` + cliNote);
   } else {

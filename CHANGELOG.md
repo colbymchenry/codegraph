@@ -89,6 +89,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Fixed `codegraph init` and `codegraph index` failing with "database is locked", and leaving an incomplete or empty index, when your agent started or made a CodeGraph call, or another CodeGraph command checked the project, while the index was being built.
 - Fixed a fault where `codegraph index` or `codegraph init` could fail with "database is locked", and leave an incomplete index, when `codegraph sync` ran at the same time, for example from the git hooks after a commit.
 - `codegraph install` no longer writes into a VS Code, JetBrains or opencode config file that has a syntax error, such as a missing brace, where CodeGraph's server ended up in the wrong place: it leaves the file as it is, tells you which file to fix, still sets up your other agents, and exits with code 1.
+- `codegraph uninstall` no longer ends by saying CodeGraph was not configured when it had to leave an agent's config as it was; it names that agent.
 
 
 ## [1.6.7] - 2026-11-30

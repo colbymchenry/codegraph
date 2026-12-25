@@ -4541,6 +4541,23 @@ describe('codegraph install — one agent\'s config has a syntax error', () => {
     expect(r.status, r.stdout + r.stderr).toBe(1);
   });
 
+  it('an uninstall that left such a file alone does not end by saying CodeGraph was not configured', () => {
+    const file = plantBroken();
+    const withServer = BROKEN.replace('"other"', '"codegraph"');
+    fs.writeFileSync(file, withServer);
+
+    const r = run('uninstall', '--yes', '--location', 'local');
+
+    expect(fs.readFileSync(file, 'utf-8')).toBe(withServer);
+    expect(r.stdout).toContain('No agent config was changed. Left alone, see above: VS Code (Copilot Chat).');
+    expect(r.stdout).not.toContain('CodeGraph was not configured in any');
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+
+    // With nothing of CodeGraph's anywhere, that is still what it says.
+    fs.writeFileSync(file, BROKEN);
+    expect(run('uninstall', '--yes', '--location', 'local').stdout).toContain('CodeGraph was not configured in any local agent');
+  });
+
   it('with --init the index is still built, and the exit code is still 1', () => {
     const file = plantBroken();
     fs.writeFileSync(path.join(dirs.cwd(), 'a.ts'), 'export function a() { return 1; }\n');
