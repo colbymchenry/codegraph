@@ -18,6 +18,7 @@ import { blankStringContents, stripCommentsForRegex, templateLiteralTextAt } fro
 import { makeLineAt } from './synth-utils';
 import { dartDirectiveFile } from './dart-libraries';
 import { ambientModuleDeclares, declaringFileAnswers, findAmbientModuleExport, findAmbientModuleFile, inBlock, isDeclarationFile, isInModuleBlock, namespaceBlocks, type NamespaceBlock } from './ambient-modules';
+import { logDebug } from '../errors';
 import { isTestFile } from '../search/query-utils';
 import { moduleReferenceKeys, moduleTail } from '../db/reference-tail';
 import { PHP_DOCUMENT_ROOT } from '../extraction/languages/php';
@@ -2089,7 +2090,16 @@ export const CPP_COMPILE_DB_FILES = [
 export function loadCppIncludeDirsFromCompileDB(projectRoot: string): string[] | null {
   for (const file of CPP_COMPILE_DB_FILES) {
     const dbPath = path.join(projectRoot, file);
-    if (fs.statSync(dbPath, { throwIfNoEntry: false })?.isFile()) return readCompileDbIncludeDirs(dbPath, projectRoot);
+    let stat: fs.Stats | undefined;
+    try {
+      stat = fs.statSync(dbPath, { throwIfNoEntry: false });
+    } catch (error) {
+      // One that can't be looked at is not there, whatever the reason: a build
+      // folder the user may not enter, a link to itself. The sync's snapshot of
+      // these files counts it the same way (`moduleConfigEntry`).
+      logDebug('Skipping a compile database that cannot be looked at', { file, error: String(error) });
+    }
+    if (stat?.isFile()) return readCompileDbIncludeDirs(dbPath, projectRoot);
   }
   return null;
 }
