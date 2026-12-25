@@ -93,7 +93,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `codegraph uninstall` could leave an agent's JSON config with a stray comma, so that it no longer parsed, when CodeGraph was the only thing in it and a trailing comma followed; the comma is now removed too.
 - `codegraph install` no longer breaks a VS Code, JetBrains or opencode config that holds a byte order mark and only a comment.
 - `codegraph uninstall` now ends by naming the agents whose config it had to leave as it was, where it said CodeGraph was removed or had not been configured.
-
+- C and C++ files with Windows (CRLF) line endings no longer lose code below a line that ends in a `//` comment: the `#else` branch of a conditional in C++, and a C function whose return type is written as a macro; re-index such projects to pick it up.
 
 ## [1.6.7] - 2026-11-30
 
