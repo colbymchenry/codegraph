@@ -145,6 +145,9 @@ import fs from 'fs';\nimport x from '@/x.json';\nconst path = './not-an-import.j
     ['./data', 'src/data.json'],
     ['./data.json.bak', null],
     ['./polyfill', null],
+    // Nor is a stylesheet or a note beside it what the import loads.
+    ['./shim', null],
+    ['./theme', 'src/theme.luau'],
     ['./native', 'src/native.ios.ts'],
     ['./types', 'src/types.d.ts'],
     // A folder without an index or a manifest is no module.
@@ -155,6 +158,7 @@ import fs from 'fs';\nimport x from '@/x.json';\nconst path = './not-an-import.j
     const files = new Set([
       'top.css', 'src/app.ts', 'src/data.json', 'src/view.tsx', 'src/sub/index.ts', 'src/polyfill.test.js',
       'src/native.ios.ts', 'src/types.d.ts', 'src/config/dev.json', 'src/pkg/package.json',
+      'src/shim.css', 'src/shim.md', 'src/theme.css', 'src/theme.luau',
     ]);
     expect(reachedPath('src/app.ts', spec, { files, aliases: new Map() })).toBe(found);
   });

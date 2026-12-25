@@ -4,6 +4,7 @@
  * graph, and moving the importing file breaks it unseen.
  */
 import * as path from 'path';
+import { isSourceFile } from '../extraction/grammars';
 import { aliasAndBaseUrlCandidates, loadProjectAliases, type AliasMap } from '../resolution/path-aliases';
 import { escapesRoot } from '../utils';
 
@@ -98,7 +99,7 @@ function pathAt(at: string, files: ReadonlySet<string>): string | null {
       ? name
       : [...entries].find(
           (e) =>
-            (e.startsWith(`${name}.`) && LEFT_OUT.test(e.slice(name.length))) ||
+            (e.startsWith(`${name}.`) && LEFT_OUT.test(e.slice(name.length)) && isImportable(e)) ||
             (source !== name && (e === source || e === `${source}x`)),
         );
   return found === undefined ? null : path.posix.join(folder, found);
@@ -106,6 +107,9 @@ function pathAt(at: string, files: ReadonlySet<string>): string | null {
 
 /** What an import may leave out of a file's name: one extension, maybe after a platform (`.ios.js`) or `.d`. */
 const LEFT_OUT = /^(?:\.(?:ios|android|native|web|d))?\.[^.]+$/;
+
+/** A `polyfill.css` or `polyfill.md` beside `polyfill.js` is not what `./polyfill` loads. */
+const isImportable = (file: string): boolean => isSourceFile(file) || /\.(?:json|node)$/.test(file);
 
 const foldersByTree = new WeakMap<ReadonlySet<string>, Map<string, Set<string>>>();
 
