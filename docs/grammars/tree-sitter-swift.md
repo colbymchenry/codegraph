@@ -7,14 +7,15 @@ the [alex-pinkus/tree-sitter-swift](https://github.com/alex-pinkus/tree-sitter-s
 `docs/design/swift-kernel-port-checklist.md` §Grammar prep for why the
 tarball and not the tag) — with the patch in `tree-sitter-swift.patch`
 applied: in `src/scanner.c` one change of CodeGraph's own and upstream's
-commit `0c5444e4`, which is in no release yet; in `src/grammar.json` and
-`src/parser.c` one rule, CodeGraph's own. Both the kernel's copy and the
-wasm are built from the patched sources.
+commit `0c5444e4`, which is in no release yet; in `src/grammar.json` two
+rules, CodeGraph's own. `src/parser.c` is generated from the patched
+`src/grammar.json`. Both the kernel's copy and the wasm are built from these
+sources.
 
 | file | upstream sha256 | patched sha256 |
 |---|---|---|
-| `src/parser.c` | `1d332e60ec28e6b398db36e06bf05414061dfbbd3e981b33ff1edfd5159e3e08` | `1b61ceb2a8f07d126aa3931ab8767ff405897f7e486330269cd007f739bfd8ac` |
-| `src/grammar.json` (not vendored) | `d53a541b8aab32c84138a1be8360a9ad2f6e6a6823a79e69c7cc8b957ebbcdb1` | `abd1e59a3cf5d2b6a41653fe9cebb562f234cac8235122f17c3110fa087eedbc` |
+| `src/parser.c` | `1d332e60ec28e6b398db36e06bf05414061dfbbd3e981b33ff1edfd5159e3e08` | `88317a165007d85b979fa6856ca10696872fc6a9b891b894c5adc01ac8d64f4f` |
+| `src/grammar.json` (not vendored) | `d53a541b8aab32c84138a1be8360a9ad2f6e6a6823a79e69c7cc8b957ebbcdb1` | `80d2b795b9cffc4fc04ba90c2ad696ccaa5f54055959dd6d57fe45867fc76b0d` |
 | `src/scanner.c` | `b0abca0bb8d9e34da210ef0fac14f67c4fb40cb2625c4e51bd42ea80ac59d1b1` | `c4f30429af024fbb1f5641bf98c1dfcf1857f390a9699634e4d4baba80c222c5` |
 
 (sha256 of the files as the tarball ships them, LF line endings. The
@@ -40,8 +41,8 @@ call wrapper like `try` and `await`). Both engines handle them.
 ## What the patch fixes
 
 The patch makes two changes to `src/scanner.c`, one of CodeGraph's own and one
-that is upstream's, taken verbatim, and one to a rule of the grammar, CodeGraph's
-own.
+that is upstream's, taken verbatim, and one to each of two rules of the grammar,
+CodeGraph's own.
 
 **The out-of-memory report** (CodeGraph's). 0.7.4's
 `tree_sitter_swift_external_scanner_create` reports a failed `calloc` with
@@ -101,13 +102,29 @@ string's text, as any other. In a raw string (`#"""`) the scanner reads the
 text, and a backslash there stays text. A file with no carriage return right
 after a backslash gets the tree it got before.
 
-The change to `src/parser.c` is the one entry it takes in the lexer's table
-(`'\r', 1805,`), written by hand so that the rest stays the file upstream
-ships. `tree-sitter generate --abi 15 src/grammar.json` with tree-sitter-cli
-0.25.10 is its proof: from the tarball's `src/grammar.json` it writes the
-tarball's `src/parser.c` but for the first line, where the CLI now names its
-version, and from the patched one the patched `src/parser.c` but for the same
-line.
+**A regex literal over several lines, in a file with CRLF line endings**
+(CodeGraph's). `_multiline_regex_literal` opened with a slash and a line feed
+(`#/` at the end of a line); it now opens with a slash and a line feed or a
+carriage return. With CRLF line endings the literal broke at its first line,
+and the type around it and the members below it could be lost. The line feed
+after the carriage return is the literal's text. The pattern `\/\r?\n` was
+built and compared too: over 11,760 written and random texts the two give the
+same CRLF tree wherever the LF text has no error (819 texts), and differ only on
+texts that are broken with LF as well (among them an empty literal, `#/`, a
+line end and `/#`, which is taken with CRLF and refused with LF). The other
+pattern renumbers nearly every lexer state: its `parser.c` and wasm add 116,462
+bytes to the repository as a push sends them, against 34,688.
+
+**`src/parser.c`** is what `tree-sitter generate --abi 15 src/grammar.json`
+writes with tree-sitter-cli 0.25.10 from the patched `src/grammar.json`, with
+the tarball's first line kept (the CLI now names its version there). The same
+command on the tarball's own `src/grammar.json` writes the tarball's
+`src/parser.c`, that line aside. Against the tarball's file only the lexer
+differs, which has one state more, so that many states are numbered one higher,
+and the eleven parse actions for that opening token, which are marked not
+reusable. The mark has no effect here: the runtime looks at it only in a parse
+state whose external lexer state is 0, and none of the 17 states that take this
+token is one. No action itself differs.
 
 ## Known about the scanner
 
@@ -131,11 +148,15 @@ at 128 changes with it.
 curl -sL https://crates.io/api/v1/crates/tree-sitter-swift/0.7.4/download -o ts-swift-0.7.4.crate
 tar xzf ts-swift-0.7.4.crate && cd tree-sitter-swift-0.7.4
 git apply /path/to/codegraph/docs/grammars/tree-sitter-swift.patch
-cp src/parser.c src/scanner.c /path/to/codegraph/codegraph-kernel/grammars/swift/
-cp src/tree_sitter/*.h /path/to/codegraph/codegraph-kernel/grammars/swift/tree_sitter/
 # The crate tarball has no tree-sitter.json (metadata only, no effect on the
 # tables; the build takes the grammar's name from src/grammar.json): write one
-# naming the grammar `swift`, then, with emsdk 4.0.4 active (emsdk_env):
+# naming the grammar `swift`, version 0.7.4. Then src/parser.c, its first line kept:
+head -1 src/parser.c > first-line
+npx --package tree-sitter-cli@0.25.10 tree-sitter generate --abi 15 src/grammar.json
+{ cat first-line; tail -n +2 src/parser.c; } > parser.c && mv parser.c src/parser.c
+cp src/parser.c src/scanner.c /path/to/codegraph/codegraph-kernel/grammars/swift/
+cp src/tree_sitter/*.h /path/to/codegraph/codegraph-kernel/grammars/swift/tree_sitter/
+# With emsdk 4.0.4 active (emsdk_env):
 npx --package tree-sitter-cli@0.25.10 tree-sitter build --wasm -o tree-sitter-swift.wasm .
 cp tree-sitter-swift.wasm /path/to/codegraph/src/extraction/wasm/
 ```
@@ -146,14 +167,12 @@ Then rebuild the kernel (`npm run build:kernel`) and run
 parse the same.
 
 The wasm: tree-sitter-cli 0.25.10 and emsdk 4.0.4 (what the CLI's Docker
-fallback pins), on macOS (Apple silicon); `tree-sitter generate` is run only as
-the proof described above, never for the files that ship. Two builds give the
-same bytes: sha256
-`15fc9924daac06916b9472e28b5e5a5082b7095ab9228fb7fede66d086fc345d`, 4,149,243
-bytes. The wasm it replaces (the same size, sha256
-`4ccbc2609c9f2041c05ba65d3e679a03421175ff78a69a89d06c19a249e94cbd`, the patch
-without the escaped-character rule) is rebuilt byte for byte by the same
-toolchain from those files, and every table of the new wasm equals its own
+fallback pins), on macOS (Apple silicon). Two builds give the same bytes:
+sha256 `e57c47cbfe511e55eded76b137e21437631d5aafccbe2d351a6080a1d3747dbc`,
+4,149,386 bytes. The wasm it replaces (4,149,243 bytes, sha256
+`15fc9924daac06916b9472e28b5e5a5082b7095ab9228fb7fede66d086fc345d`, the patch
+without the regex rule) is rebuilt byte for byte by the same toolchain from
+those files, and every table of the new wasm equals its own
 (read through web-tree-sitter: ABI 15, 11,522 states, every node kind with its
 named and visible flags, every field, the supertypes, and every next-state
 entry and lookahead set of every state): only the lexer's code differs.
@@ -161,8 +180,8 @@ entry and lookahead set of every state): only the lexer's code differs.
 ## Re-verify
 
 - `git apply tree-sitter-swift.patch` on the 0.7.4 tarball gives the vendored
-  `scanner.c` and `parser.c` (sha256 above); every other vendored file is the
-  tarball's.
+  `scanner.c`, and generating as above the vendored `parser.c` (sha256 above);
+  every other vendored file is the tarball's.
 - `__tests__/kernel-grammar-parity.test.ts`: the kernel's and the wasm's ABI,
   node-kind and field tables are equal.
 - `__tests__/swift-directive-nul.test.ts`: a NUL right after each of the four
@@ -175,6 +194,10 @@ entry and lookahead set of every state): only the lexer's code differs.
   and a word) and passes the rest; on Windows the old native parser's tree
   also differed from the wasm tree on a NUL followed by a line end or by
   code.
+- `__tests__/swift-crlf-multiline-regex.test.ts`: a regex literal over several
+  lines as a field, a local and an argument, and literals on one line, LF
+  against CRLF, with the kernel and without it, and no error in any of their
+  trees. With the grammar before the regex rule seven of its twelve tests fail.
 - `__tests__/swift-crlf-string-continuation.test.ts`: strings continued with a
   backslash, raw strings and the other escapes, LF against CRLF, with the kernel
   and without it, and no error in any of their trees. With the old grammar five
