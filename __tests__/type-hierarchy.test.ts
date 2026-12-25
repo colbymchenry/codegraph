@@ -25,6 +25,7 @@ import {
   canHaveHierarchy,
   countImplementers,
   DISPATCH_MIN_IMPLEMENTERS,
+  MAX_DESCENDANT_DEPTH,
   MAX_DESCENDANTS,
 } from '../src/graph/type-hierarchy';
 import { buildHierarchy } from '../src/ui-server/api/hierarchy';
@@ -325,7 +326,7 @@ describe('the /api/node block', () => {
  * rather than extraction: that the cap stops materialising rows, keeps counting
  * the direct ones, and says it was bounded.
  */
-function stubGraph(childCount: number): any {
+function stubGraph(childCount: number, linkKinds: string[] = ['extends']): any {
   const type = (id: string, name: string): Node =>
     ({
       id,
@@ -347,7 +348,7 @@ function stubGraph(childCount: number): any {
   return {
     getIncomingEdgesTo: (ids: string[]) =>
       ids.includes('root')
-        ? children.map((c) => ({ source: c.id, target: 'root', kind: 'extends' }))
+        ? linkKinds.flatMap((kind) => children.map((c) => ({ source: c.id, target: 'root', kind })))
         : [],
     getOutgoingEdgesFrom: () => [],
     getNodesByIds: (ids: string[]) =>
@@ -372,6 +373,59 @@ describe('the descendant bound', () => {
     // The number of subtypes is not the number of rows, and says so.
     expect(hierarchy.directSubtypes).toBe(MAX_DESCENDANTS + 37);
     expect(hierarchy.bounded).toBe(true);
+  });
+
+  // A Rust trait implemented for two instances of one generic struct is two
+  // `implements` edges from the same type.
+  it.each([
+    ['two links of one kind', ['implements', 'implements'], MAX_DESCENDANTS + 37],
+    ['an extends and an implements', ['extends', 'implements'], 0],
+  ])('counts a subtype past the cap once: %s', (_name, linkKinds, implementers) => {
+    const cgStub = stubGraph(MAX_DESCENDANTS + 37, linkKinds);
+    const hierarchy = buildTypeHierarchy(cgStub, cgStub.root)!;
+    expect(hierarchy.descendants.length).toBe(MAX_DESCENDANTS);
+    expect(hierarchy.directSubtypes).toBe(MAX_DESCENDANTS + 37);
+    expect(hierarchy.directImplementers).toBe(implementers);
+  });
+
+  it('counts a hidden subtype once for each parent it is hidden under', () => {
+    // Two parents under the root, then more children than the cap, each tied
+    // twice to both parents.
+    const cgStub = stubGraph(2);
+    const parents = ['c0', 'c1'];
+    const leaves = Array.from({ length: MAX_DESCENDANTS + 8 }, (_, i) => ({ ...cgStub.root, id: `leaf${i}`, name: `Leaf${i}` }));
+    const rootEdges = cgStub.getIncomingEdgesTo;
+    const rootNodes = cgStub.getNodesByIds;
+    cgStub.getIncomingEdgesTo = (ids: string[]) =>
+      ids.includes('c0')
+        ? leaves.flatMap((l) => parents.flatMap((p) => ['implements', 'implements'].map((kind) => ({ source: l.id, target: p, kind }))))
+        : rootEdges(ids);
+    cgStub.getNodesByIds = (ids: string[]) =>
+      ids.some((id) => id.startsWith('leaf')) ? new Map(leaves.map((l) => [l.id, l])) : rootNodes(ids);
+    const hierarchy = buildTypeHierarchy(cgStub, cgStub.root)!;
+    // 398 leaves have a row; the other 10 are hidden under both parents.
+    expect(hierarchy.descendants.length).toBe(MAX_DESCENDANTS);
+    expect(hierarchy.descendants.filter((e) => e.depth === 1).map((e) => e.hiddenSubtypes)).toEqual([10, 10]);
+  });
+
+  it('counts a subtype below the deepest level once, however many links it has', () => {
+    // A chain as deep as the walk goes, then one type tied three times to its end.
+    const node = (id: string) => ({ ...stubGraph(0).root, id, name: id });
+    const parentOf = (id: string) => (id === 't1' ? 'root' : `t${Number(id.slice(1)) - 1}`);
+    const chain = Array.from({ length: MAX_DESCENDANT_DEPTH }, (_, i) => `t${i + 1}`);
+    const deepest = chain[chain.length - 1]!;
+    const edges = [
+      ...chain.map((id) => ({ source: id, target: parentOf(id), kind: 'extends' })),
+      ...[1, 2, 3].map(() => ({ source: 'below', target: deepest, kind: 'implements' })),
+    ];
+    const cgStub: any = {
+      getIncomingEdgesTo: (ids: string[]) => edges.filter((e) => ids.includes(e.target)),
+      getOutgoingEdgesFrom: () => [],
+      getNodesByIds: (ids: string[]) => new Map(ids.map((id) => [id, node(id)])),
+    };
+    const hierarchy = buildTypeHierarchy(cgStub, node('root'))!;
+    expect(hierarchy.bounded).toBe(true);
+    expect(hierarchy.descendants.find((e) => e.node.id === deepest)!.hiddenSubtypes).toBe(1);
   });
 
   it('reports the cap through the wire block as a truncated list', () => {

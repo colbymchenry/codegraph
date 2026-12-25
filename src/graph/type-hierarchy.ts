@@ -253,6 +253,15 @@ function walkDescendants(cg: CodeGraph, focus: Node): {
   let directTotal = 0;
   let directImplementers = 0;
   let bounded = false;
+  // Subtypes without a row, per parent. Types, not links: one subtype can hold
+  // several edges to the same parent (a Rust trait implemented for two instances
+  // of a generic).
+  const unlisted = new Map<string, Set<string>>();
+  const hide = (edge: Edge): void => {
+    const hidden = unlisted.get(edge.target);
+    if (hidden) hidden.add(edge.source);
+    else unlisted.set(edge.target, new Set([edge.source]));
+  };
 
   for (let depth = 1; depth <= MAX_DESCENDANT_DEPTH && frontier.length > 0; depth++) {
     const edges = hierarchyEdges(cg, frontier, 'down');
@@ -263,16 +272,16 @@ function walkDescendants(cg: CodeGraph, focus: Node): {
     // a parsed `extends` and a synthesized `implements` is ONE implementation.
     // `extends` wins the relation because it is the one written in the file.
     const level: HierarchyEntry[] = [];
-    const overflow = new Map<string, number>();
     const levelSeen = new Set<string>();
     for (const edge of edges) {
       const node = nodes.get(edge.source);
       if (!node || seen.has(node.id)) continue;
-      const existing = levelSeen.has(node.id)
-        ? level.find((e) => e.node.id === node.id)
-        : undefined;
-      if (existing) {
-        if (existing.relation === 'implements' && edge.kind === 'extends') {
+      if (levelSeen.has(node.id)) {
+        // Counted already, whether it got a row or fell past the cap.
+        const existing = level.find((e) => e.node.id === node.id);
+        if (!existing) {
+          hide(edge);
+        } else if (existing.relation === 'implements' && edge.kind === 'extends') {
           existing.relation = 'extends';
           existing.edge = edge;
           existing.synthesized = edge.provenance === 'heuristic';
@@ -287,7 +296,7 @@ function walkDescendants(cg: CodeGraph, focus: Node): {
         // Stop materialising rows, but keep counting depth 1 so
         // `directSubtypes` stays the true number.
         bounded = true;
-        overflow.set(edge.target, (overflow.get(edge.target) ?? 0) + 1);
+        hide(edge);
         levelSeen.add(node.id);
         continue;
       }
@@ -300,10 +309,6 @@ function walkDescendants(cg: CodeGraph, focus: Node): {
       entries.push(entry);
       byId.set(entry.node.id, entry);
     }
-    for (const [parentId, count] of overflow) {
-      const parent = byId.get(parentId);
-      if (parent) parent.hiddenSubtypes += count;
-    }
     if (bounded) break;
 
     frontier = level.map((e) => e.node.id);
@@ -313,10 +318,13 @@ function walkDescendants(cg: CodeGraph, focus: Node): {
       for (const edge of hierarchyEdges(cg, frontier, 'down')) {
         if (seen.has(edge.source)) continue;
         bounded = true;
-        const parent = byId.get(edge.target);
-        if (parent) parent.hiddenSubtypes++;
+        hide(edge);
       }
     }
+  }
+  for (const [parentId, hidden] of unlisted) {
+    const parent = byId.get(parentId);
+    if (parent) parent.hiddenSubtypes = hidden.size;
   }
 
   return { entries, directTotal, directImplementers, bounded };
