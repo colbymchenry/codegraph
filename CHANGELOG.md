@@ -88,6 +88,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A CodeGraph server without the shared daemon (`CODEGRAPH_NO_DAEMON=1`) that your agent starts while `codegraph index` is running no longer exits: it says the index is being built, and serves the project as soon as that is done.
 - Fixed `codegraph init` and `codegraph index` failing with "database is locked", and leaving an incomplete or empty index, when your agent started or made a CodeGraph call, or another CodeGraph command checked the project, while the index was being built.
 - Fixed a fault where `codegraph index` or `codegraph init` could fail with "database is locked", and leave an incomplete index, when `codegraph sync` ran at the same time, for example from the git hooks after a commit.
+- `codegraph install` no longer writes into a VS Code, JetBrains or opencode config file that has a syntax error, such as a missing brace, where CodeGraph's server ended up in the wrong place: it leaves the file as it is, tells you which file to fix, still sets up your other agents, and exits with code 1.
 
 
 ## [1.6.7] - 2026-11-30

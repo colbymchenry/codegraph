@@ -54,6 +54,7 @@ import {
   getMcpServerConfig,
   jsonDeepEqual,
 } from './shared';
+import { assertParses, hasSyntaxError, leftInPlaceNotes } from './syntax-error';
 
 /**
  * The `github-copilot` config root, resolved the way the Copilot
@@ -160,7 +161,9 @@ class CopilotJetbrainsTarget implements AgentTarget {
 
   uninstall(loc: Location): WriteResult {
     if (loc !== 'global') return { files: [] };
-    return { files: [removeMcpEntry()] };
+    const file = mcpJsonPath();
+    const notes = leftInPlaceNotes(file, readConfigText(file));
+    return { files: [removeMcpEntry()], notes };
   }
 
   printConfig(loc: Location): string {
@@ -191,6 +194,8 @@ function writeMcpEntry(): WriteResult['files'][number] {
     return { path: file, action: 'unchanged' };
   }
 
+  assertParses(file, text);
+
   // Surgical edit — preserves comments, formatting, and sibling
   // servers ("servers" is created when missing).
   const edits = modify(text, ['servers', 'codegraph'], after, {
@@ -208,6 +213,7 @@ function removeMcpEntry(): WriteResult['files'][number] {
   const text = readConfigText(file);
   const config = parseConfig(text);
   if (!config.servers?.codegraph) return { path: file, action: 'not-found' };
+  if (hasSyntaxError(text)) return { path: file, action: 'kept' };
 
   let edits = modify(text, ['servers', 'codegraph'], undefined, {
     formattingOptions: FORMATTING,

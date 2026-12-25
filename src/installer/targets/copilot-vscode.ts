@@ -59,6 +59,7 @@ import {
   getMcpServerConfig,
   jsonDeepEqual,
 } from './shared';
+import { assertParses, hasSyntaxError, leftInPlaceNotes } from './syntax-error';
 
 function vscodeUserDir(): string {
   const home = os.homedir();
@@ -144,7 +145,9 @@ class CopilotVscodeTarget implements AgentTarget {
   }
 
   uninstall(loc: Location): WriteResult {
-    return { files: [removeMcpEntry(loc)] };
+    const file = mcpJsonPath(loc);
+    const notes = leftInPlaceNotes(file, readConfigText(file));
+    return { files: [removeMcpEntry(loc)], notes };
   }
 
   printConfig(loc: Location): string {
@@ -172,6 +175,8 @@ function writeMcpEntry(loc: Location): WriteResult['files'][number] {
     return { path: file, action: 'unchanged' };
   }
 
+  assertParses(file, text);
+
   // Surgical edit — preserves comments, formatting, and sibling
   // servers ("servers" is created when missing).
   const edits = modify(text, ['servers', 'codegraph'], after, {
@@ -189,6 +194,7 @@ function removeMcpEntry(loc: Location): WriteResult['files'][number] {
   const text = readConfigText(file);
   const config = parseConfig(text);
   if (!config.servers?.codegraph) return { path: file, action: 'not-found' };
+  if (hasSyntaxError(text)) return { path: file, action: 'kept' };
 
   let edits = modify(text, ['servers', 'codegraph'], undefined, {
     formattingOptions: FORMATTING,

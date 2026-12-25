@@ -4364,6 +4364,195 @@ describe('Installer targets — agents with a JSON mcpServers file', () => {
   });
 });
 
+// ---------------------------------------------------------------------------
+// A config file that is edited in place has to parse. In one that doesn't, the
+// place of an edit is a guess: with a missing brace, CodeGraph's server went in
+// beside the list of servers instead of inside it.
+// ---------------------------------------------------------------------------
+
+interface InPlaceCase {
+  id: 'copilot-vscode' | 'copilot-jetbrains' | 'opencode';
+  location: 'global' | 'local';
+  /** The object that lists the servers, given its members' text; every line break is the caller's. */
+  wrap: (servers: string) => string;
+}
+
+const vscodeShape = (servers: string) => `{\n  // mine\n  "servers": {\n${servers}\n  }\n}\n`;
+const opencodeShape = (servers: string) => `{\n  // mine\n  "mcp": {\n    "servers": {\n${servers}\n    }\n  }\n}\n`;
+
+const IN_PLACE_TARGETS: InPlaceCase[] = [
+  { id: 'copilot-vscode', location: 'global', wrap: vscodeShape },
+  { id: 'copilot-vscode', location: 'local', wrap: vscodeShape },
+  { id: 'copilot-jetbrains', location: 'global', wrap: vscodeShape },
+  { id: 'opencode', location: 'global', wrap: opencodeShape },
+  { id: 'opencode', location: 'local', wrap: opencodeShape },
+];
+
+describe('Installer targets — a config edited in place is never written while it has a syntax error', () => {
+  const dirs = useTmpDirs('syntaxerr');
+
+  for (const c of IN_PLACE_TARGETS) {
+    describe(`${c.id} (${c.location})`, () => {
+      const target = getTarget(c.id)!;
+      const file = () => target.describePaths(c.location)[0]!;
+      const plant = (content: string) => {
+        fs.mkdirSync(path.dirname(file()), { recursive: true });
+        fs.writeFileSync(file(), content);
+      };
+      const everyFile = () => listAllFiles(dirs.home()).concat(listAllFiles(dirs.cwd())).sort();
+      const install = () => target.install(c.location, { autoAllow: false });
+      /** The entry this target writes, as text, taken from a real install. */
+      const entryText = () => {
+        const parsed = JSON.parse(target.printConfig(c.location).replace(/^#.*$/gm, ''));
+        return JSON.stringify((parsed.mcp ?? parsed).servers.codegraph);
+      };
+
+      it.each<[string, (whole: string) => string, RegExp]>([
+        ['a missing closing brace', (whole) => whole.replace('"x" }', '"x"'), /ends before/],
+        ['a missing comma', (whole) => whole.replace('},', '}'), /line \d+/],
+        ['a string that is never closed', (whole) => whole.replace('"x"', '"x'), /line \d+/],
+        ['text after the end', (whole) => `${whole}oops\n`, /line \d+/],
+      ])('%s: install changes no file and says which one to fix', (_what, damage, where) => {
+        const whole = c.wrap('      "other": { "command": "x" },\n      "third": { "command": "y" }');
+        const broken = damage(whole);
+        expect(broken).not.toBe(whole);
+        plant(broken);
+        const filesBefore = everyFile();
+
+        let message = '';
+        try {
+          install();
+        } catch (err) {
+          message = (err as Error).message;
+        }
+
+        expect(fs.readFileSync(file(), 'utf-8')).toBe(broken);
+        expect(everyFile()).toEqual(filesBefore);
+        expect(message).toContain(file());
+        expect(message).toContain('syntax error');
+        expect(message).toMatch(where);
+        expect(message).toContain('codegraph install');
+
+        // Once repaired, the same install puts the server among the user's own.
+        fs.writeFileSync(file(), whole);
+        install();
+        const repaired = parseJsonc(fs.readFileSync(file(), 'utf-8'));
+        expect(Object.keys((repaired.mcp ?? repaired).servers)).toEqual(['other', 'third', 'codegraph']);
+      });
+
+      it('a refresh leaves an out-of-date entry in such a file alone, and reports it', () => {
+        const broken = c.wrap('      "codegraph": { "command": "old" }\n      "other": { "command": "x" }');
+        plant(broken);
+
+        const [report] = refreshTargets([target], c.location);
+
+        expect(fs.readFileSync(file(), 'utf-8')).toBe(broken);
+        expect(report!.status).toBe('failed');
+        expect(report!.error).toContain(file());
+      });
+
+      it('an entry that is already current needs no write, so such a file is no obstacle', () => {
+        const broken = c.wrap(`      "codegraph": ${entryText()}\n      "other": { "command": "x" }`);
+        plant(broken);
+
+        expect(install().files[0]!.action).toBe('unchanged');
+        expect(fs.readFileSync(file(), 'utf-8')).toBe(broken);
+      });
+
+      it('uninstall changes nothing in such a file, and says what is left in it', () => {
+        const broken = c.wrap(`      "codegraph": ${entryText()}\n      "other": { "command": "x" }`);
+        plant(broken);
+
+        const [report] = uninstallTargets([target], c.location);
+
+        expect(fs.readFileSync(file(), 'utf-8')).toBe(broken);
+        expect(report!.removedPaths).toEqual([]);
+        expect(report!.notes.join('\n')).toContain(file());
+        expect(report!.notes.join('\n')).toContain('syntax error');
+      });
+
+      it('uninstall has nothing to say about such a file when CodeGraph is not in it', () => {
+        const broken = c.wrap('      "other": { "command": "x"');
+        plant(broken);
+
+        const [report] = uninstallTargets([target], c.location);
+
+        expect(fs.readFileSync(file(), 'utf-8')).toBe(broken);
+        expect(report).toMatchObject({ status: 'not-configured', notes: [] });
+      });
+
+      it.each([
+        ['comments and a trailing comma', '{\n  // mine\n  "theme": "dark", /* why */\n}\n'],
+        ['a byte order mark', '\uFEFF{\n  "theme": "dark"\n}\n'],
+        ['only a comment', '// nothing here yet\n'],
+        ['nothing', ''],
+      ])('a file with %s is no syntax error: it is edited as before', (_what, content) => {
+        plant(content);
+
+        install();
+
+        const text = fs.readFileSync(file(), 'utf-8');
+        const parsed = parseJsonc(text);
+        expect((parsed.mcp ?? parsed).servers.codegraph).toBeDefined();
+        if (content.includes('theme')) expect(parsed.theme).toBe('dark');
+        for (const comment of content.match(/\/\/.*|\/\*.*\*\//g) ?? []) expect(text).toContain(comment);
+        expect(text.startsWith('\uFEFF')).toBe(content.startsWith('\uFEFF'));
+      });
+    });
+  }
+});
+
+describe('codegraph install — one agent\'s config has a syntax error', () => {
+  const dirs = useTmpDirs('syntaxerr-cli');
+  const BROKEN = '{\n  "servers": {\n    "other": {"command": "x"\n  }\n}\n';
+
+  /** The built CLI, in the test's throwaway home and project (`useTmpDirs` points both variables and cwd there). */
+  function run(...args: string[]): { status: number | null; stdout: string; stderr: string } {
+    const bin = path.resolve(__dirname, '../dist/bin/codegraph.js');
+    return spawnSync(process.execPath, [bin, ...args], {
+      cwd: dirs.cwd(),
+      encoding: 'utf-8',
+      env: { ...process.env, CODEGRAPH_NO_DAEMON: '1', CODEGRAPH_TELEMETRY: '0', DO_NOT_TRACK: '1', CODEGRAPH_NO_UPDATE_CHECK: '1', NO_COLOR: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 120_000,
+    });
+  }
+
+  function plantBroken(): string {
+    const file = path.join(dirs.cwd(), '.vscode', 'mcp.json');
+    fs.mkdirSync(path.dirname(file));
+    fs.writeFileSync(file, BROKEN);
+    return file;
+  }
+
+  it('the others are installed, that one is named, and the exit code is 1', () => {
+    const file = plantBroken();
+
+    const r = run('install', '--yes', '--location', 'local', '--target', 'cursor,copilot-vscode,pi');
+
+    expect(fs.readFileSync(file, 'utf-8')).toBe(BROKEN);
+    for (const other of [['.cursor', 'mcp.json'], ['.pi', 'mcp.json']]) {
+      const config = JSON.parse(fs.readFileSync(path.join(dirs.cwd(), ...other), 'utf-8'));
+      expect(config.mcpServers.codegraph).toBeDefined();
+    }
+    expect(r.stdout).toContain('VS Code (Copilot Chat): not installed');
+    expect(r.stdout).toContain('Left alone: VS Code (Copilot Chat)');
+    expect(r.stdout).not.toContain('Done!');
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+  });
+
+  it('with --init the index is still built, and the exit code is still 1', () => {
+    const file = plantBroken();
+    fs.writeFileSync(path.join(dirs.cwd(), 'a.ts'), 'export function a() { return 1; }\n');
+
+    const r = run('install', '--yes', '--location', 'local', '--target', 'copilot-vscode', '--init');
+
+    expect(fs.readFileSync(file, 'utf-8')).toBe(BROKEN);
+    expect(fs.existsSync(path.join(dirs.cwd(), '.codegraph', 'codegraph.db'))).toBe(true);
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+  });
+});
+
 describe('Installer targets — settings files that hold comments', () => {
   const dirs = useTmpDirs('jsonc');
 

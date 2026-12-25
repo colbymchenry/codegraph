@@ -62,6 +62,7 @@ import {
   removeMarkedSection,
   upsertInstructionsEntry,
 } from './shared';
+import { assertParses, hasSyntaxError, leftInPlaceNotes } from './syntax-error';
 import {
   CODEGRAPH_SECTION_END,
   CODEGRAPH_SECTION_START,
@@ -193,10 +194,12 @@ class OpencodeTarget implements AgentTarget {
 
   uninstall(loc: Location): WriteResult {
     const files: WriteResult['files'] = [];
-    files.push(removeMcpEntryAt(configPath(loc)));
+    const file = configPath(loc);
+    const notes = leftInPlaceNotes(file, readConfigText(file));
+    files.push(removeMcpEntryAt(file));
     files.push(removeInstructionsEntry(loc));
     if (loc === 'global') files.push(...cleanupLegacyWindowsState());
-    return { files };
+    return { files, notes };
   }
 
   printConfig(loc: Location): string {
@@ -234,6 +237,8 @@ function writeMcpEntry(loc: Location): WriteResult['files'][number] {
   if (jsonDeepEqual(before, after) && !hasLegacy) {
     return { path: file, action: 'unchanged' };
   }
+
+  assertParses(file, text);
 
   // Add $schema if the user's existing file is missing it.
   if (!config.$schema) {
@@ -275,6 +280,7 @@ function removeMcpEntryAt(file: string): WriteResult['files'][number] {
   let text = readConfigText(file);
   const config = parseConfig(text);
   if (!hasCodegraphEntry(config)) return { path: file, action: 'not-found' };
+  if (hasSyntaxError(text)) return { path: file, action: 'kept' };
 
   let updated = text;
   if (config.mcp?.servers?.codegraph) {
