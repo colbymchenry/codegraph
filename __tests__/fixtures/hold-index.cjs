@@ -5,6 +5,9 @@
  * its endpoints and not yet written. It says so by creating `<CG_TEST_HOLD>.held` and goes on once
  * `<CG_TEST_HOLD>.go` exists. `CODEGRAPH_PARALLEL_RESOLVE_MIN=0` gives a small
  * project the bulk edge load of a large one.
+ *
+ * `CG_TEST_HOLD_AT=start` stops it earlier instead: with the database open, as it
+ * counts the nodes to learn whether this is a first index.
  */
 const fs = require('fs');
 const path = require('path');
@@ -13,10 +16,11 @@ const { isMainThread } = require('worker_threads');
 const hold = process.env.CG_TEST_HOLD;
 if (hold && isMainThread) {
   const { QueryBuilder } = require(path.resolve(__dirname, '../../dist/db/queries.js'));
-  const readEndpoints = QueryBuilder.prototype.getExistingNodeIds;
-  QueryBuilder.prototype.getExistingNodeIds = function heldAfterReading(ids) {
-    const existing = readEndpoints.call(this, ids);
-    QueryBuilder.prototype.getExistingNodeIds = readEndpoints;
+  const heldCall = process.env.CG_TEST_HOLD_AT === 'start' ? 'getNodeAndEdgeCount' : 'getExistingNodeIds';
+  const read = QueryBuilder.prototype[heldCall];
+  QueryBuilder.prototype[heldCall] = function heldAfterReading(...args) {
+    const existing = read.apply(this, args);
+    QueryBuilder.prototype[heldCall] = read;
     fs.writeFileSync(`${hold}.held`, '');
     const pause = new Int32Array(new SharedArrayBuffer(4));
     // Bounded, so a test that failed cannot leave this process behind.
