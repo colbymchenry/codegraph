@@ -254,10 +254,11 @@ first in `dispatchNode` (tree-sitter.ts:1756) for every node:
    (`cobol-surrogate-cut.cbl`).
 10. `EXEC SQL INCLUDE ÜBER` mints nothing: the member pattern is ASCII.
 11. preParse (TS-side, unchanged): a free-format file's positions are those
-    of the shifted text, 7 columns right of the file; on a CRLF file
-    `terminateSqlIncludes` never matches (`([ \t]|$)` meets the `\r`), so a
-    period-less single-line SQL include stays a parse error there (CardDemo
-    as CRLF: 2 erroring files where LF has 1).
+    of the shifted text, 7 columns right of the file. (On a CRLF file
+    `terminateSqlIncludes` never matched, `([ \t]|$)` meeting the `\r`, so a
+    period-less single-line SQL include stayed a parse error there: CardDemo
+    as CRLF had 2 erroring files where LF has 1. Fixed since, on both sides:
+    `([ \t]|\r?$)`.)
 
 ## Error incidence on the gate repos (wasm, after preParse)
 
@@ -278,7 +279,7 @@ preprocessor test inputs plus NIST programs.
 
 ## Reference findings worth a follow-up (neither side changed)
 
-- The CRLF gap in `terminateSqlIncludes` (quirk 11).
+- The CRLF gap in `terminateSqlIncludes` (quirk 11): fixed since.
 - Upstream scanner: `start_with_word` reads its keyword pointers past their
   terminators once a keyword has stopped matching (a few bytes past a string
   literal, bounded by the longest keyword, values unused) and spells one

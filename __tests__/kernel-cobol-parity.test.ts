@@ -168,7 +168,7 @@ describe.skipIf(!kernelBuilt)('kernel COBOL extraction parity', () => {
   const MICROS: Array<{ name: string; source: string; minNodes: number }> = [
     {
       // terminateSqlIncludes (preParse) writes the period a DB2 single-line
-      // include lacks; on a CRLF line it does not (`$` stops at the \r).
+      // include lacks, on a CRLF line before its \r.
       name: 'period-less EXEC SQL INCLUDE between paragraphs',
       source: program([
         '       PARA-1.',
@@ -221,8 +221,6 @@ describe.skipIf(!kernelBuilt)('kernel COBOL extraction parity', () => {
       assertParity(`micro/${m.name.replace(/[^a-z0-9]+/gi, '-')}.cbl`, m.source, m.minNodes);
     });
     it(`micro (crlf): ${m.name}`, () => {
-      // The CRLF form of the period-less include has a parse error on both
-      // arms; the kernel reads that tree too and the result is the reference's.
       const source = crlf(m.source);
       process.env.CODEGRAPH_KERNEL_LANGS = 'cobol';
       const routed = canon(extractFromSource(`micro/${m.name}.cbl`, source, 'cobol'));
