@@ -69,6 +69,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - In a JavaScript or JSX file, the value shown for a constant that holds a JSX element no longer has a `$` in place of a reserved attribute name (`for`, `class`) where the value is cut short; re-index such projects to correct it.
 - Indexing no longer runs out of memory on a file with an extremely long chain of nested calls.
 - A doc comment that begins or ends with an invisible character such as a byte-order mark is now indexed without it.
+- `codegraph install` no longer drops your other MCP servers and settings from an agent's JSON config that starts with a byte-order mark, as some Windows tools save it, and `codegraph uninstall` now finds its entry there.
 - A file that uses a rare character in a name, such as a mathematical letter or an uncommon CJK character, could be indexed with a parse error and lose symbols depending on where the character fell in the file; it now parses correctly.
 - Indexing a large Go file whose functions reuse the same variable names, such as `err` or `t`, no longer slows down sharply as the file grows.
 - Indexing a ColdFusion project could stall for over a minute on, and then skip, a file that calls `queryExecute` with a single-quoted string, and a sync or the file watcher could stop on it for good; such files now index with their symbols.
@@ -84,7 +85,10 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Text passed in directly that holds half of a surrogate pair is now read the same way by the native engine and the TypeScript engine.
 - Indexing a C, C++ or Objective-C file made of thousands of macro invocations, or of macros alone on their lines, no longer slows down with the square of its size.
 - Indexing a project that ships a large compiled JavaScript bundle, such as a Flutter web build, no longer takes minutes.
-- `codegraph install` no longer drops your other MCP servers and settings from an agent's JSON config that starts with a byte-order mark, as some Windows tools save it, and `codegraph uninstall` now finds its entry there.
+- Fixed a rare crash on Windows where indexing could stop partway with exit code 0xC0000409 and a `UV_HANDLE_CLOSING` assertion.
+- A CodeGraph server without the shared daemon (`CODEGRAPH_NO_DAEMON=1`) that your agent starts while `codegraph index` is running no longer exits: it says the index is being built, and serves the project as soon as that is done.
+- Fixed `codegraph init` failing with "database is locked", and leaving an incomplete index, when your agent started or made a CodeGraph call while the first index was still running.
+- Fixed a fault where `codegraph index` or `codegraph init` could fail with "database is locked", and leave an incomplete index, when `codegraph sync` ran at the same time, for example from the git hooks after a commit.
 
 
 ## [1.6.7] - 2026-11-30
