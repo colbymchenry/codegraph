@@ -88,6 +88,11 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A CodeGraph server without the shared daemon (`CODEGRAPH_NO_DAEMON=1`) that your agent starts while `codegraph index` is running no longer exits: it says the index is being built, and serves the project as soon as that is done.
 - Fixed `codegraph init` and `codegraph index` failing with "database is locked", and leaving an incomplete or empty index, when your agent started or made a CodeGraph call, or another CodeGraph command checked the project, while the index was being built.
 - Fixed a fault where `codegraph index` or `codegraph init` could fail with "database is locked", and leave an incomplete index, when `codegraph sync` ran at the same time, for example from the git hooks after a commit.
+- `codegraph install`, `install --refresh` and `uninstall` no longer write into a VS Code, JetBrains or opencode config file that has a syntax error, such as a missing brace, where CodeGraph's server could end up in the wrong place: they leave the file as it is and name it, and an install still sets up your other agents and exits with code 1.
+- A VS Code, JetBrains or opencode config that is not a JSON object, such as an empty list, no longer stops `codegraph install` for every agent after it: that agent is skipped and its file named.
+- `codegraph uninstall` could leave an agent's JSON config with a stray comma, so that it no longer parsed, when CodeGraph was the only thing in it and a trailing comma followed; the comma is now removed too.
+- `codegraph install` no longer breaks a VS Code, JetBrains or opencode config that holds a byte order mark and only a comment.
+- `codegraph uninstall` now ends by naming the agents whose config it had to leave as it was, where it said CodeGraph was removed or had not been configured.
 
 
 ## [1.6.7] - 2026-11-30
