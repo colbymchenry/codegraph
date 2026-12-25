@@ -75,6 +75,7 @@ import type { UiServerHandle } from '../ui-server';
 import { lookupSymbolNodes, describeSymbolNode, groupDefinitions } from '../graph/symbol-lookup';
 import { callSiteLines, formatCallSiteLines, nonTestFirst } from '../graph/call-sites';
 import { goPackageReaderFor } from '../graph/go-package';
+import { fileGlobMatcher } from '../graph/file-glob';
 import { groupFilesByPackage, packageGroupTitle, packageListingTitle } from '../graph/owning-package';
 import { buildTypeHierarchy, canHaveHierarchy, MAX_DESCENDANTS, MAX_DESCENDANT_DEPTH } from '../graph/type-hierarchy';
 import { isTestCode, testCodeReading } from '../graph/test-code';
@@ -2147,7 +2148,7 @@ program
   .description('Show project file structure from the index')
   .option('-p, --path <path>', 'Project path')
   .option('--filter <dir>', 'Filter to files under this directory')
-  .option('--pattern <glob>', 'Filter files matching this glob pattern')
+  .option('--pattern <glob>', 'Match whole file names at any depth, e.g. *.ts or tests/**/*.py. Start with ./ to match from the project root.')
   .option('--tests', 'Show only test files')
   .option('--no-tests', 'Exclude test files')
   .option('--format <format>', 'Output format (tree, flat, grouped, package)', 'tree')
@@ -2172,6 +2173,7 @@ program
         process.exit(1);
       }
 
+      const matches = options.pattern ? await fileGlobMatcher(options.pattern) : undefined;
       const cg = await openIndexToRead(projectPath);
       let files = cg.getFiles();
 
@@ -2187,11 +2189,7 @@ program
         files = files.filter(f => f.path.startsWith(filter) || f.path.startsWith('./' + filter));
       }
 
-      // Filter by glob pattern
-      if (options.pattern) {
-        const regex = globToRegex(options.pattern);
-        files = files.filter(f => regex.test(f.path));
-      }
+      if (matches) files = files.filter(f => matches(f.path));
 
       if (options.tests !== undefined) {
         files = files.filter(f => isTestPath(f.path) === options.tests);
@@ -2311,19 +2309,6 @@ function normalizeIndexPath(filePath: string, projectPath: string): string {
   // `./` (path.normalize already strips it on POSIX; explicit for Windows).
   f = path.normalize(f).replace(/\\/g, '/').replace(/^\.\//, '');
   return f;
-}
-
-/**
- * Convert glob pattern to regex
- */
-function globToRegex(pattern: string): RegExp {
-  const escaped = pattern
-    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-    .replace(/\*\*/g, '{{GLOBSTAR}}')
-    .replace(/\*/g, '[^/]*')
-    .replace(/\?/g, '[^/]')
-    .replace(/\{\{GLOBSTAR\}\}/g, '.*');
-  return new RegExp(escaped);
 }
 
 /**
@@ -3030,37 +3015,6 @@ program
     }
   });
 
-// The matcher for `affected --filter <glob>`, tested against the
-// project-relative, forward-slash paths the index stores (#1273).
-//
-// - No slash (`*_test.go`, `test_*.py`): the file name, at any depth.
-// - A slash (`e2e/*.spec.ts`, `tests/**/*.py`): the path from any folder
-//   boundary, so `e2e/*.spec.ts` also matches `apps/web/e2e/login.spec.ts`
-//   (an implicit leading `**/`), as the filter always has.
-// - A leading `/` or `./`: from the project root only.
-// - A trailing `/` (`tests/`): everything under that folder.
-//
-// The whole name must match: `tests/*.py` no longer takes `tests/x.py.bak`,
-// nor `e2e/*.spec.ts` an `xe2e/` folder, and `tests/**/*.py` now takes
-// `tests/x.py` (`**` matches zero folders). Dotfiles count. picomatch is
-// loaded here, not at startup, since only this command needs it.
-async function affectedFilterMatcher(pattern: string): Promise<(filePath: string) => boolean> {
-  const { default: picomatch } = await import('picomatch');
-  // `windows: false`: the stored paths always use `/`, so the glob reads the
-  // same on every platform (picomatch otherwise follows the host OS).
-  const options = { dot: true, windows: false };
-  let glob = pattern.trim();
-  if (glob.endsWith('/')) glob += '**';
-  if (!glob.includes('/')) {
-    const matchName = picomatch(glob, options);
-    return (filePath) => matchName(path.posix.basename(filePath));
-  }
-  const anchored = /^\.?\//.test(glob);
-  glob = glob.replace(/^\.?\/+/, '');
-  if (!anchored && !glob.startsWith('**/')) glob = `**/${glob}`;
-  return picomatch(glob, options);
-}
-
 /**
  * codegraph implementations <symbol>
  *
@@ -3227,7 +3181,7 @@ program
       let customFilter: ((filePath: string) => boolean) | null = null;
       if (options.filter) {
         try {
-          customFilter = await affectedFilterMatcher(options.filter);
+          customFilter = await fileGlobMatcher(options.filter.trim());
         } catch (err) {
           error(`Invalid --filter pattern "${options.filter}": ${err instanceof Error ? err.message : String(err)}`);
           process.exit(1);
