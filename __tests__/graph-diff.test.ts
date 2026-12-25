@@ -282,6 +282,18 @@ describe('aliases of a tool config', () => {
     expect(reachedPath('a.ts', '@/k.json', { files: new Set(['src/k.json']), aliases })).toBeNull();
   });
 
+  it('takes only what the importing file can load for an import without its extension', () => {
+    const reach = (from: string, ...files: string[]) =>
+      reachedPath(from, './theme', { files: new Set(files), aliases: new Map() });
+    expect(reach('a.ts', 'theme.css', '_theme.scss', 'theme.md')).toBeNull();
+    expect(reach('a.scss', 'theme.js', 'theme.json', 'theme.md')).toBeNull();
+    expect(reach('a.scss', 'theme.js', 'theme.scss')).toBe('theme.scss');
+    expect(reach('a.scss', 'theme.js', '_theme.scss')).toBe('_theme.scss');
+    // A component's import may be of its script or of its styles.
+    expect(reach('a.vue', 'theme.md', 'theme.scss')).toBe('theme.scss');
+    expect(reach('a.vue', 'theme.md', 'theme.ts')).toBe('theme.ts');
+  });
+
   it('reads what a stylesheet and a template refer to', () => {
     const css = `@import './a.css'; @use "b"; @import url("e.css");
 x { background: url(img/c.png) url('./d.svg#i') url(data:abc) url(https://x/y.png) url(/z.png) }`;

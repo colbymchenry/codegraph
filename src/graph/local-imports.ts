@@ -60,6 +60,9 @@ function isModuleFolder(p: AliasPattern): boolean {
   return p.prefix === '' && p.hasWildcard;
 }
 
+/** Code, a template and styles in one file. */
+const SINGLE_FILE_COMPONENT = /\.(?:vue|svelte|astro)$/;
+
 export function isStylesheet(file: string): boolean {
   return /\.(?:css|scss|sass|less|styl|pcss)$/.test(file);
 }
@@ -72,7 +75,7 @@ export function importsIn(text: string, file: string): Set<string> {
     [...text.matchAll(STYLE_IMPORT)].map((m) => m[2]!).filter((s) => !/^(?:[a-z][\w+.-]*:|[/#])/i.test(s));
   if (isStylesheet(file)) return new Set(inStyles());
   for (const m of text.matchAll(IMPORT)) out.add(m[2]!);
-  if (/\.(?:vue|svelte|astro)$/.test(file)) {
+  if (SINGLE_FILE_COMPONENT.test(file)) {
     for (const m of text.matchAll(TEMPLATE_SOURCE)) out.add(m[2]!);
     for (const spec of inStyles()) if (spec.startsWith('.')) out.add(spec);
   }
@@ -145,17 +148,17 @@ function readText(file: string): string {
 export function reachedPath(fromFile: string, spec: string, tree: FileTree): string | null {
   let bare = spec.replace(/(?<=.)[?#].*$/, '');
   const folder = path.posix.dirname(fromFile);
-  if (/^\.{1,2}(?:\/|$)/.test(bare)) return pathAt(path.posix.join(folder, bare), tree.files);
+  if (/^\.{1,2}(?:\/|$)/.test(bare)) return pathAt(path.posix.join(folder, bare), tree.files, fromFile);
   if (isStylesheet(fromFile)) {
     // A path beside the stylesheet needs no `./`, and `~` only marks an import.
-    const beside = pathAt(path.posix.join(folder, bare), tree.files);
+    const beside = pathAt(path.posix.join(folder, bare), tree.files, fromFile);
     if (beside !== null) return beside;
     bare = bare.replace(/^~(?!\/)/, '');
   }
 
   const first = (candidates: readonly string[]): string | null => {
     for (const c of candidates) {
-      const found = pathAt(c || '.', tree.files);
+      const found = pathAt(c || '.', tree.files, fromFile);
       if (found !== null) return found;
     }
     return null;
@@ -200,7 +203,7 @@ export function reachedPath(fromFile: string, spec: string, tree: FileTree): str
  * What an import of the path `at` gets: that file or folder, the file whose
  * extension it leaves out, or the `.ts` its `.js` is compiled from.
  */
-function pathAt(at: string, files: ReadonlySet<string>): string | null {
+function pathAt(at: string, files: ReadonlySet<string>, fromFile: string): string | null {
   const folders = foldersOf(files);
   const target = at.replace(/(.)\/$/, '$1');
   const inside = folders.get(target);
@@ -215,11 +218,11 @@ function pathAt(at: string, files: ReadonlySet<string>): string | null {
   const found =
     entries.has(name) && !inside
       ? name
-      : entries.has(partial)
+      : entries.has(partial) && isImportable(partial, fromFile)
         ? partial
         : [...entries].find(
             (e) =>
-              (e.startsWith(`${name}.`) && LEFT_OUT.test(e.slice(name.length)) && isImportable(e)) ||
+              (e.startsWith(`${name}.`) && LEFT_OUT.test(e.slice(name.length)) && isImportable(e, fromFile)) ||
               (source !== name && (e === source || e === `${source}x`)),
           );
   return found === undefined ? null : path.posix.join(folder, found);
@@ -228,8 +231,17 @@ function pathAt(at: string, files: ReadonlySet<string>): string | null {
 /** What an import may leave out of a file's name: one extension, maybe after a platform (`.ios.js`) or `.d`. */
 const LEFT_OUT = /^(?:\.(?:ios|android|native|web|d))?\.[^.]+$/;
 
-/** A `polyfill.css` or `polyfill.md` beside `polyfill.js` is not what `./polyfill` loads. */
-const isImportable = (file: string): boolean => isSourceFile(file) || /\.(?:json|node)$/.test(file);
+/**
+ * Whether `fromFile` may import `file` without its extension. A `polyfill.css` or
+ * `polyfill.md` beside `polyfill.js` is not what `./polyfill` loads, but a
+ * stylesheet's `@import './theme'` loads only a stylesheet. A component holds both
+ * code and styles, and its import doesn't say which of them wrote it.
+ */
+function isImportable(file: string, fromFile: string): boolean {
+  if (isStylesheet(fromFile)) return isStylesheet(file);
+  if (isStylesheet(file)) return SINGLE_FILE_COMPONENT.test(fromFile);
+  return isSourceFile(file) || /\.(?:json|node)$/.test(file);
+}
 
 const foldersByTree = new WeakMap<ReadonlySet<string>, Map<string, Set<string>>>();
 
