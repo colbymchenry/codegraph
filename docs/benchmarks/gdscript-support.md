@@ -21,7 +21,8 @@ when the node has no script.
   and calls, nor a subscript of anything but a typed `Array` or `Dictionary`.
   `var b = f()` takes what `f` returns, as `var b := f()` does, unless the
   variable is given something of another type: in its block for a local,
-  anywhere in its class for a member. Then it is a Variant.
+  anywhere in its class for a member. Then it is a Variant; `:=` keeps the type
+  whatever is assigned later.
 - A type test does not narrow: `if o is T: o.m()` has no edge.
 - Engine signals, and a signal behind a chain longer than one member, are not
   bridged. A named handler still gets a reference from where it was registered,

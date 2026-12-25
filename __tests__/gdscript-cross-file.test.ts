@@ -681,6 +681,32 @@ describe('gdscript resolution: chaos regressions', () => {
     expect(g.edges('calls')).toEqual(['machine::_process -> IdleState::update']);
   });
 
+  it('`:=` fixes the type: a later assignment does not make it a Variant', async () => {
+    const g = await index({
+      'idle.gd': lines('class_name IdleState', 'func update(dt: float) -> void:', '\tpass'),
+      'machine.gd': lines(
+        'extends Node',
+        'var state := IdleState.new()',
+        'func restore(old: Dictionary) -> void:',
+        '\tstate = old["state"]',
+        'func member() -> void:',
+        '\tstate.update(0.0)',
+        'func local(old: Dictionary) -> void:',
+        '\tvar x := IdleState.new()',
+        '\tx = old["state"]',
+        '\tx.update(0.0)',
+        'func param(old: Dictionary, p := IdleState.new()) -> void:',
+        '\tp = old["state"]',
+        '\tp.update(0.0)',
+      ),
+    });
+    expect(g.edges('calls')).toEqual([
+      'machine::local -> IdleState::update',
+      'machine::member -> IdleState::update',
+      'machine::param -> IdleState::update',
+    ]);
+  });
+
   it('a local enum shadows a global class; an inner class cannot call the outer instance', async () => {
     const g = await index({
       'door.gd': lines('class_name Door', 'func open() -> void:', '\tpass'),

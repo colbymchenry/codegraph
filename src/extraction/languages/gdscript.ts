@@ -236,8 +236,8 @@ function isReassigned(binding: SyntaxNode, made: string, ctx: ExtractorContext):
  * A static binding's type, or the exact script a preload/load names. Without a
  * written type, a binding is what its initializer makes, as a receiver the
  * resolver walks from where the binding is: a class, a cast, a call's result,
- * an element of a typed collection. A variable given a value of another type
- * later is a Variant.
+ * an element of a typed collection. A variable declared with a plain `=` and
+ * given a value of another type later is a Variant.
  */
 function bindingType(node: SyntaxNode, ctx: ExtractorContext): string | null {
   const type = getChildByField(node, 'type');
@@ -248,8 +248,9 @@ function bindingType(node: SyntaxNode, ctx: ExtractorContext): string | null {
   try {
     // The binding's own statement: it is not in view of its value.
     const made = loadedPath(value, ctx) ?? expressionType(value, node, ctx);
-    const variable = node.type === 'variable_statement' || node.parent?.type === 'parameters';
-    return made && variable && isReassigned(node, made, ctx) ? null : made;
+    // `:=` fixes the type for good; only a plain `=` leaves a variable open to another.
+    const open = type?.type !== 'inferred_type' && (node.type === 'variable_statement' || node.parent?.type === 'parameters');
+    return made && open && isReassigned(node, made, ctx) ? null : made;
   } finally {
     typingBindings.delete(node.id);
   }
