@@ -601,6 +601,27 @@ describe('gdscript resolution: incremental sync converges with a full index', { 
     expect(r.synced).toEqual(r.fresh);
   });
 
+  it('follows a scene connection when the script on its `to` node changes', async () => {
+    const scene = (script: string) => lines(
+      '[gd_scene format=3]',
+      `[ext_resource type="Script" path="res://${script}" id="1"]`,
+      '[node name="Root" type="Control"]',
+      'script = ExtResource("1")',
+      '[node name="Ok" type="Button" parent="."]',
+      '[connection signal="pressed" from="Ok" to="." method="serve"]',
+    );
+    const files = { ...base, 'main.tscn': scene('svc_a.gd') };
+    const swapped = await syncedVsFresh(files, (dir) => fs.writeFileSync(path.join(dir, 'main.tscn'), scene('svc_b.gd')));
+    expect(swapped.synced).toContain('main.tscn::node:Root/Ok -> svc_b::serve');
+    expect(swapped.synced).toEqual(swapped.fresh);
+    // The scene itself is untouched: only what its script extends moves.
+    const moved = await syncedVsFresh(files, (dir) => {
+      fs.writeFileSync(path.join(dir, 'svc_a.gd'), lines('extends "res://svc_b.gd"'));
+    });
+    expect(moved.synced).toContain('main.tscn::node:Root/Ok -> svc_b::serve');
+    expect(moved.synced).toEqual(moved.fresh);
+  });
+
   it('drops edges onto a renamed class_name', async () => {
     const r = await syncedVsFresh(base, (dir) =>
       fs.writeFileSync(path.join(dir, 'wall.gd'), lines('class_name Barrier', 'func hit() -> void:', '\tpass')));
@@ -707,6 +728,52 @@ describe('gdscript resolution: chaos regressions', () => {
     ]);
   });
 
+  it('call_deferred and call on a method run it; on an object with a name they do not', async () => {
+    const g = await index({
+      'pen.gd': lines('class_name Pen', 'func clean() -> void:', '\tpass'),
+      'user.gd': lines(
+        'extends Node',
+        'var pen: Pen',
+        'func run() -> void:',
+        '\t_go.call_deferred()',
+        'func direct() -> void:',
+        '\t_go.call(1)',
+        'func other() -> void:',
+        '\tpen.clean.call_deferred()',
+        'func shadowed(_go: Callable) -> void:',
+        '\t_go.call_deferred()',
+        'func named() -> void:',
+        '\tself.call_deferred("_go")',
+        '\tself.call_deferred(&"_go")',
+        'func _go() -> void:',
+        '\tpass',
+      ),
+    });
+    expect(g.edges('calls')).toEqual([
+      'user::direct -> user::_go',
+      'user::other -> Pen::clean',
+      'user::run -> user::_go',
+    ]);
+  });
+
+  it('reads `&"x"` as the string it names', async () => {
+    const g = await index({
+      'user.gd': lines(
+        'extends Node',
+        'signal done',
+        'func wire() -> void:',
+        '\tconnect(&"done", Callable(self, &"_on_done"))',
+        'func fire() -> void:',
+        '\temit_signal(&"done")',
+        'func fire_self() -> void:',
+        '\tself.emit_signal(&"done")',
+        'func _on_done() -> void:',
+        '\tpass',
+      ),
+    });
+    expect(g.edges('calls')).toEqual(['user::fire -> user::_on_done', 'user::fire_self -> user::_on_done']);
+  });
+
   it('a local enum shadows a global class; an inner class cannot call the outer instance', async () => {
     const g = await index({
       'door.gd': lines('class_name Door', 'func open() -> void:', '\tpass'),
@@ -773,5 +840,63 @@ describe('gdscript resolution: chaos regressions', () => {
     expect(g.callers('user::_on_c')).toEqual(['user::emitter', 'user::not_emitter']);
     const synth = g.cg.getCallers(g.node('user::_on_c').id).filter((c) => c.edge.provenance === 'heuristic');
     expect(synth.map((c) => c.node.name)).toEqual(['emitter']);
+  });
+});
+
+describe('scene connections', () => {
+  const scene = (...body: string[]) => lines('[gd_scene format=3]', ...body);
+  const press = (to: string, method = '_on_press') => `[connection signal="pressed" from="Ok" to="${to}" method="${method}"]`;
+  const script = lines('extends Control', 'func _on_press() -> void:', '\tpass');
+
+  it('reach the script on the `to` node, not a namesake, and nothing without a script', async () => {
+    const g = await index({
+      'project.godot': 'config_version=5\n',
+      'a.gd': script,
+      'b.gd': script,
+      'b.tscn': scene(
+        '[ext_resource type="Script" path="res://b.gd" id="1_b"]',
+        '[node name="Root" type="Control"]',
+        'script = ExtResource("1_b")',
+        '[node name="Ok" type="Button" parent="." groups=["ui", "big"]]',
+        press('.'),
+      ),
+      'bare.tscn': scene('[node name="Root" type="Control"]', '[node name="Ok" type="Button" parent="."]', press('.')),
+      'lacks.tscn': scene(
+        '[ext_resource type="Script" path="res://b.gd" id="1_b"]',
+        '[node name="Root" type="Control"]',
+        'script = ExtResource("1_b")',
+        '[node name="Ok" type="Button" parent="."]',
+        press('.', '_missing'),
+      ),
+    });
+    expect(g.edges('calls')).toEqual(['b.tscn::node:Root/Ok -> b::_on_press']);
+  });
+
+  it('reach an inherited method, the root script of an instanced scene, and a Godot 3 scene', async () => {
+    const g = await index({
+      'project.godot': 'config_version=5\n',
+      'base.gd': script,
+      'panel.gd': lines('extends "res://base.gd"'),
+      'panel.tscn': scene(
+        '[ext_resource path="res://panel.gd" type="Script" id=1]',
+        '[node name="Panel" type="Control"]',
+        'script = ExtResource( 1 )',
+        '[node name="Ok" type="Button" parent="."]',
+        press('.'),
+      ),
+      // Instances panel.tscn as its own root, with no script of its own.
+      'fancy.tscn': scene('[ext_resource type="PackedScene" path="res://panel.tscn" id="1"]', '[node name="Fancy" instance=ExtResource("1")]'),
+      'main.tscn': scene(
+        '[ext_resource type="PackedScene" path="res://fancy.tscn" id="1"]',
+        '[node name="Main" type="Control"]',
+        '[node name="Ok" type="Button" parent="."]',
+        '[node name="Inst" parent="." groups=["ui"] instance=ExtResource("1")]',
+        press('Inst'),
+      ),
+    });
+    expect(g.edges('calls')).toEqual([
+      'main.tscn::node:Main/Ok -> base::_on_press',
+      'panel.tscn::node:Panel/Ok -> base::_on_press',
+    ]);
   });
 });
