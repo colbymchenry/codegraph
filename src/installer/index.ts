@@ -25,7 +25,7 @@ import {
   resolveTargetFlag,
 } from './targets/registry';
 import type { AgentTarget, Location, TargetId, WriteResult } from './targets/types';
-import { ConfigSyntaxError } from './targets/syntax-error';
+import { ConfigNotEditableError } from './targets/in-place-config';
 // Import the lightweight submodules directly (not the ../sync barrel, which
 // re-exports FileWatcher and would transitively pull in ../extraction — the
 // installer must stay importable even when native modules can't load).
@@ -78,7 +78,7 @@ export interface RunInstallerOptions {
 }
 
 export interface InstallOutcome {
-  /** Display names of the chosen agents whose config has a syntax error, so nothing was written for them. */
+  /** Display names of the chosen agents whose config can't be edited, so nothing was written for them. */
   notInstalled: string[];
 }
 
@@ -256,9 +256,9 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
     try {
       result = target.install(location, { autoAllow, promptHook });
     } catch (err) {
-      // A syntax error in one agent's config must not cost the others their
+      // One agent's config that can't be edited must not cost the others their
       // install. Any other failure still ends the run.
-      if (!(err instanceof ConfigSyntaxError)) throw err;
+      if (!(err instanceof ConfigNotEditableError)) throw err;
       clack.log.warn(`${target.displayName}: not installed — ${err.message}`);
       notInstalled.push(target.displayName);
       continue;
@@ -645,23 +645,34 @@ export async function runUninstaller(opts: RunUninstallerOptions): Promise<void>
   }
 
   // Step 5: summary.
+  clack.outro(uninstallSummary(reports, location, cliRemoved));
+}
+
+/**
+ * The closing line of an uninstall. An agent with a note is one whose config
+ * still has CodeGraph's server in it: the target couldn't take it out, and the
+ * note, printed above, says how to. So it doesn't count as removed, whatever
+ * else of its was (opencode's AGENTS.md block, say).
+ */
+export function uninstallSummary(
+  reports: readonly UninstallReport[],
+  location: Location,
+  cliRemoved: boolean,
+): string {
   const cliNote = cliRemoved ? ' The CLI is removed too — this was its last run.' : '';
-  // Agents with a note are the ones whose config still names CodeGraph: the
-  // target couldn't take it out, and the note above says how to.
-  const leftAlone = reports.filter((r) => r.status === 'not-configured' && r.notes.length > 0);
-  if (removed.length > 0) {
-    const names = removed.map((r) => r.displayName).join(', ');
-    clack.outro(
-      `Removed CodeGraph from ${removed.length} agent${removed.length > 1 ? 's' : ''}: ${names}. ` +
-      `Restart ${removed.length > 1 ? 'them' : 'it'} to apply.` + cliNote,
-    );
-  } else if (leftAlone.length > 0) {
-    clack.outro(`No agent config was changed. Left alone, see above: ${leftAlone.map((r) => r.displayName).join(', ')}.` + cliNote);
-  } else if (cliRemoved) {
-    clack.outro(`No ${location} agent had CodeGraph configured.` + cliNote);
-  } else {
-    clack.outro(`CodeGraph was not configured in any ${location} agent — nothing to remove.`);
+  const names = (list: readonly UninstallReport[]) => list.map((r) => r.displayName).join(', ');
+  const done = reports.filter((r) => r.status === 'removed' && r.notes.length === 0);
+  const left = reports.filter((r) => r.status !== 'unsupported' && r.notes.length > 0);
+
+  const said: string[] = [];
+  if (done.length > 0) {
+    const [s, them] = done.length > 1 ? ['s', 'them'] : ['', 'it'];
+    said.push(`Removed CodeGraph from ${done.length} agent${s}: ${names(done)}. Restart ${them} to apply.`);
   }
+  if (left.length > 0) said.push(`CodeGraph is still in the config of ${names(left)}, see above.`);
+  if (said.length > 0) return said.join(' ') + cliNote;
+  if (cliRemoved) return `No ${location} agent had CodeGraph configured.${cliNote}`;
+  return `CodeGraph was not configured in any ${location} agent — nothing to remove.`;
 }
 
 /**

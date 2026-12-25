@@ -46,7 +46,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { parse as parseJsonc, modify, applyEdits } from 'jsonc-parser';
+import { parse as parseJsonc } from 'jsonc-parser';
 import {
   AgentTarget,
   DetectionResult,
@@ -59,7 +59,7 @@ import {
   getMcpServerConfig,
   jsonDeepEqual,
 } from './shared';
-import { assertParses, hasSyntaxError, leftInPlaceNotes } from './syntax-error';
+import { assertEditable, hasSyntaxError, leftInPlaceNotes, removeInPlace, setInPlace } from './in-place-config';
 
 function vscodeUserDir(): string {
   const home = os.homedir();
@@ -113,7 +113,7 @@ function parseConfig(text: string): Record<string, any> {
   return result as Record<string, any>;
 }
 
-const FORMATTING = { tabSize: 2, insertSpaces: true, eol: '\n' };
+const SERVER_PATH = ['servers', 'codegraph'];
 
 class CopilotVscodeTarget implements AgentTarget {
   readonly id = 'copilot-vscode' as const;
@@ -146,7 +146,7 @@ class CopilotVscodeTarget implements AgentTarget {
 
   uninstall(loc: Location): WriteResult {
     const file = mcpJsonPath(loc);
-    const notes = leftInPlaceNotes(file, readConfigText(file));
+    const notes = leftInPlaceNotes(file, readConfigText(file), 'servers');
     return { files: [removeMcpEntry(loc)], notes };
   }
 
@@ -175,15 +175,11 @@ function writeMcpEntry(loc: Location): WriteResult['files'][number] {
     return { path: file, action: 'unchanged' };
   }
 
-  assertParses(file, text);
+  assertEditable(file, text, SERVER_PATH);
 
   // Surgical edit — preserves comments, formatting, and sibling
   // servers ("servers" is created when missing).
-  const edits = modify(text, ['servers', 'codegraph'], after, {
-    formattingOptions: FORMATTING,
-  });
-  const updated = applyEdits(text, edits);
-  atomicWriteFileSync(file, updated);
+  atomicWriteFileSync(file, setInPlace(text, SERVER_PATH, after));
 
   return { path: file, action: existed ? 'updated' : 'created' };
 }
@@ -196,10 +192,7 @@ function removeMcpEntry(loc: Location): WriteResult['files'][number] {
   if (!config.servers?.codegraph) return { path: file, action: 'not-found' };
   if (hasSyntaxError(text)) return { path: file, action: 'kept' };
 
-  let edits = modify(text, ['servers', 'codegraph'], undefined, {
-    formattingOptions: FORMATTING,
-  });
-  let updated = applyEdits(text, edits);
+  let updated = removeInPlace(text, SERVER_PATH);
 
   // Drop an emptied `servers` wrapper; the file itself is left in
   // place — VS Code recreates/reads it and siblings like `inputs`
@@ -207,8 +200,7 @@ function removeMcpEntry(loc: Location): WriteResult['files'][number] {
   const afterParsed = parseConfig(updated);
   if (afterParsed.servers && typeof afterParsed.servers === 'object' &&
       Object.keys(afterParsed.servers).length === 0) {
-    edits = modify(updated, ['servers'], undefined, { formattingOptions: FORMATTING });
-    updated = applyEdits(updated, edits);
+    updated = removeInPlace(updated, ['servers']);
   }
 
   atomicWriteFileSync(file, updated);
