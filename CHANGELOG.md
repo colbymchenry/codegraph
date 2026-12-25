@@ -69,6 +69,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - In a JavaScript or JSX file, the value shown for a constant that holds a JSX element no longer has a `$` in place of a reserved attribute name (`for`, `class`) where the value is cut short; re-index such projects to correct it.
 - Indexing no longer runs out of memory on a file with an extremely long chain of nested calls.
 - A doc comment that begins or ends with an invisible character such as a byte-order mark is now indexed without it.
+- `codegraph install` no longer drops your other MCP servers and settings from an agent's JSON config that starts with a byte-order mark, as some Windows tools save it, and `codegraph uninstall` now finds its entry there.
 - A file that uses a rare character in a name, such as a mathematical letter or an uncommon CJK character, could be indexed with a parse error and lose symbols depending on where the character fell in the file; it now parses correctly.
 - Indexing a large Go file whose functions reuse the same variable names, such as `err` or `t`, no longer slows down sharply as the file grows.
 - Indexing a ColdFusion project could stall for over a minute on, and then skip, a file that calls `queryExecute` with a single-quoted string, and a sync or the file watcher could stop on it for good; such files now index with their symbols.

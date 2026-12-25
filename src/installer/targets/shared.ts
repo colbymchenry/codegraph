@@ -73,6 +73,9 @@ export function getCodeGraphPermissions(): string[] {
   return ['mcp__codegraph__*'];
 }
 
+/** A leading byte order mark, as some Windows tools write. `JSON.parse` rejects it. */
+const LEADING_BOM = /^\uFEFF/;
+
 /**
  * Read a JSON file, returning `{}` when missing or unparseable.
  *
@@ -92,7 +95,7 @@ export function readJsonFile(filePath: string): Record<string, any> {
     return {};
   }
   try {
-    return JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+    return JSON.parse(fs.readFileSync(filePath, 'utf-8').replace(LEADING_BOM, ''));
   } catch {
     return {};
   }
@@ -223,12 +226,14 @@ export function removeFileUnlessLinked(filePath: string, emptied: string): void 
  * parseable JSON — `readJsonFile` handed the caller `{}` for it, so the
  * write is a replacement, not an edit, and without this the user's
  * config would be gone. No-op when the file is absent or parses fine.
+ * Returns the text of a file that parses, `undefined` for any other.
  */
-export function backupUnparseableJson(filePath: string): void {
-  if (!fs.existsSync(filePath)) return;
+export function backupUnparseableJson(filePath: string): string | undefined {
+  if (!fs.existsSync(filePath)) return undefined;
   try {
-    JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-    return;
+    const text = fs.readFileSync(filePath, 'utf-8');
+    JSON.parse(text.replace(LEADING_BOM, ''));
+    return text;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.warn(`  Warning: Could not parse ${path.basename(filePath)}: ${msg}`);
@@ -237,19 +242,23 @@ export function backupUnparseableJson(filePath: string): void {
   try {
     fs.copyFileSync(filePath, filePath + '.backup');
   } catch { /* ignore backup failure */ }
+  return undefined;
 }
 
 /**
  * Atomic JSON write. Trailing newline matches the convention every
- * existing target had — preserves diff-friendly file shape.
+ * existing target had — preserves diff-friendly file shape. A byte
+ * order mark is kept if the file parsed, and left out when an
+ * unparseable file is replaced.
  *
  * The single point where a target replaces a JSON config, so it is also
  * where an unparseable one gets preserved (issue #1870) — reading a
  * config no longer has that side effect.
  */
 export function writeJsonFile(filePath: string, data: Record<string, any>): void {
-  backupUnparseableJson(filePath);
-  atomicWriteFileSync(filePath, JSON.stringify(data, null, 2) + '\n');
+  const before = backupUnparseableJson(filePath);
+  const bom = before?.match(LEADING_BOM)?.[0] ?? '';
+  atomicWriteFileSync(filePath, bom + JSON.stringify(data, null, 2) + '\n');
 }
 
 /**
