@@ -94,6 +94,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `codegraph install` no longer breaks a VS Code, JetBrains or opencode config that holds a byte order mark and only a comment.
 - `codegraph uninstall` now ends by naming the agents whose config it had to leave as it was, where it said CodeGraph was removed or had not been configured.
 - C and C++ files with Windows (CRLF) line endings no longer lose code below a line that ends in a `//` comment: the `#else` branch of a conditional in C++, and a C function whose return type is written as a macro; re-index such projects to pick it up.
+- Fixed `codegraph init` and `codegraph sync` failing with "EACCES: permission denied" (on Windows, "EPERM: operation not permitted") in a C or C++ project that has a `build`, `out`, `cmake-build-debug` or `cmake-build-release` folder you don't have permission to open.
 
 ## [1.6.7] - 2026-11-30
 
