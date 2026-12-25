@@ -251,6 +251,34 @@ describe('fixture shape — if this rots, the gates below mean nothing', () => {
   });
 });
 
+describe('a basename with more matches than can be pinned', () => {
+  it('shows candidate paths so a caller can retry with a specific path', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-ambiguous-path-'));
+    try {
+      for (const folder of ['a', 'b', 'c', 'd']) {
+        fs.mkdirSync(path.join(root, folder));
+        fs.writeFileSync(path.join(root, folder, 'entry.ts'), 'export function createHandler() { return true; }\n');
+      }
+      const graph = CodeGraph.initSync(root);
+      try {
+        await graph.indexAll();
+        const result = await new ToolHandler(graph).execute('codegraph_explore', {
+          query: 'entry.ts createHandler',
+        });
+        const text = result.content?.[0]?.text ?? '';
+        expect(text).toMatch(/Candidates for .entry\.ts./);
+        expect(text).toContain('a/entry.ts');
+        expect(text).toContain('1 more');
+        expect(text).not.toContain('No indexed file uniquely matches');
+      } finally {
+        graph.destroy();
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('a basename two directories share', () => {
   it('pins only the file defining the named symbols, and names the one it set aside', async () => {
     const { text, report } = await explore(`editorOptions.ts ${NAMED.join(' ')}`);
