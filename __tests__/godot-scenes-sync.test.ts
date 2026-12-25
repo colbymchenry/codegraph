@@ -368,6 +368,23 @@ describe('a sync gives what a fresh index gives', () => {
     await expectSameAsFresh(graph, dir);
   });
 
+  it('follows what a method in another file returns', async () => {
+    const factory = (type: string) => `class_name Factory\nextends Node\nfunc make() -> ${type}:\n\treturn null`;
+    const { graph, dir } = await index({
+      'project.godot': '[application]',
+      'x.gd': 'class_name X\nextends Node\nfunc go():\n\tpass',
+      'y.gd': 'class_name Y\nextends Node\nfunc go():\n\tpass',
+      'factory.gd': factory('X'),
+      'user.gd': 'extends Node\nfunc run(f: Factory):\n\tf.make().go()\n\tvar made := f.make()\n\tmade.go()',
+    });
+    const made = ['calls user.gd:run -> factory.gd:make', 'calls user.gd:run -> factory.gd:make'];
+    expect(edges(graph, `'calls'`)).toEqual([...made, 'calls user.gd:run -> x.gd:go', 'calls user.gd:run -> x.gd:go']);
+    write(dir, { 'factory.gd': factory('Y') });
+    await graph.sync();
+    expect(edges(graph, `'calls'`)).toEqual([...made, 'calls user.gd:run -> y.gd:go', 'calls user.gd:run -> y.gd:go']);
+    await expectSameAsFresh(graph, dir);
+  });
+
   it('binds scene and script paths when a project.godot appears in a subfolder', async () => {
     const { graph, dir } = await index({
       'game/menu.tscn': scene('Menu', 'menu.gd', [connection]),
