@@ -209,7 +209,7 @@ function pathAt(at: string, files: ReadonlySet<string>, fromFile: string): strin
   const inside = folders.get(target);
   // A folder is imported through its index or its manifest; `../` and `./dir/` name the folder itself.
   const asFolder = at === '.' || at.endsWith('/');
-  if (inside && (asFolder || [...inside].some((e) => e === 'package.json' || /^_?index\.[^.]+$/.test(e)))) return target;
+  if (inside && (asFolder || [...inside].some((e) => e === 'package.json' || (/^_?index\.[^.]+$/.test(e) && isImportable(e, fromFile))))) return target;
   const folder = path.posix.dirname(target);
   const name = path.posix.basename(target);
   const source = name.replace(/\.([cm]?)jsx?$/, '.$1ts');

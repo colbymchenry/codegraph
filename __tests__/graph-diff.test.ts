@@ -154,12 +154,15 @@ import fs from 'fs';\nimport x from '@/x.json';\nconst path = './not-an-import.j
     // A folder without an index or a manifest is no module.
     ['./config', null],
     ['./config/', 'src/config'],
+    // Nor is one whose only index is a stylesheet.
+    ['./skin', null],
+    ['./skin/', 'src/skin'],
     ['./pkg', 'src/pkg'],
   ])('%s from src/app.ts', (spec, found) => {
     const files = new Set([
       'top.css', 'src/app.ts', 'src/data.json', 'src/view.tsx', 'src/sub/index.ts', 'src/polyfill.test.js',
       'src/native.ios.ts', 'src/types.d.ts', 'src/config/dev.json', 'src/pkg/package.json',
-      'src/shim.css', 'src/shim.md', 'src/theme.css', 'src/theme.luau',
+      'src/skin/index.css', 'src/shim.css', 'src/shim.md', 'src/theme.css', 'src/theme.luau',
     ]);
     expect(reachedPath('src/app.ts', spec, { files, aliases: new Map() })).toBe(found);
   });
@@ -289,6 +292,11 @@ describe('aliases of a tool config', () => {
     expect(reach('a.scss', 'theme.js', 'theme.json', 'theme.md')).toBeNull();
     expect(reach('a.scss', 'theme.js', 'theme.scss')).toBe('theme.scss');
     expect(reach('a.scss', 'theme.js', '_theme.scss')).toBe('_theme.scss');
+    // The same goes for the index of a folder.
+    expect(reach('a.ts', 'theme/index.css', 'theme/_index.scss')).toBeNull();
+    expect(reach('a.ts', 'theme/index.css', 'theme/index.js')).toBe('theme');
+    expect(reach('a.scss', 'theme/index.js')).toBeNull();
+    expect(reach('a.scss', 'theme/index.js', 'theme/_index.scss')).toBe('theme');
     // A component's import may be of its script or of its styles.
     expect(reach('a.vue', 'theme.md', 'theme.scss')).toBe('theme.scss');
     expect(reach('a.vue', 'theme.md', 'theme.ts')).toBe('theme.ts');
