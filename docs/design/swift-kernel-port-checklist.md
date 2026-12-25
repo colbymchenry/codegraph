@@ -50,11 +50,13 @@ at survey time: exactly 348) ride it (§Dedicated property branch).
 > unchanged.
 >
 > **Later:** the grammar is now the 0.7.4 tarball (#3212), and the patch
-> carries two changes, both in the kernel's scanner and in the wasm's: the
-> out-of-memory report without stdio, and upstream's unreleased commit
-> `0c5444e4`: a compiler directive's word ends at its terminator (a directive
-> at the end of the input, or a NUL right after `#endif`, made the scanner read
-> past the word's string). The hashes and the rebuild are in
+> carries three changes, all in the kernel's copy and in the wasm's: in the
+> scanner, the out-of-memory report without stdio, and upstream's unreleased
+> commit `0c5444e4`: a compiler directive's word ends at its terminator (a
+> directive at the end of the input, or a NUL right after `#endif`, made the
+> scanner read past the word's string); and in the grammar's rules, a backslash
+> before a carriage return is an escape, as one before a line feed is. The
+> hashes and the rebuild are in
 > `docs/grammars/tree-sitter-swift.md`; the ones below are 0.7.3's.
 
 swift is **not** in `VENDORED_WASM_LANGS` (grammars.ts:291) — production loads
