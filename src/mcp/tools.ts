@@ -54,7 +54,7 @@ import {
 import { clamp, validatePathWithinRoot, validateProjectPath, isConfigLeafNode, CONFIG_LEAF_LANGUAGES } from '../utils';
 import { guardLabel, guardsForFileSync, siteKey, supportsBranchGuards, warmBranchGuardGrammars } from '../graph/branch-guards';
 import { findDynamicBoundaries, type BoundarySite } from '../graph/dynamic-boundary-report';
-import { countImplementers } from '../graph/type-hierarchy';
+import { countImplementers, directTypeRelations, type HierarchyEntry, type HierarchyRelation } from '../graph/type-hierarchy';
 import { testCodeReading } from '../graph/test-code';
 import { describeSynthesizedHop } from '../graph/synthesized-hop';
 import { callSiteLines, formatCallSiteLines, nonTestFirst } from '../graph/call-sites';
@@ -9039,7 +9039,7 @@ export class ToolHandler {
         code = await cg.getCode(node.id);
       }
     }
-    return this.formatNodeDetails(node, code, outline) + this.formatTrail(cg, node);
+    return this.formatNodeDetails(node, code, outline, this.typeRelationLines(cg, node)) + this.formatTrail(cg, node);
   }
 
   // Whole-file fallback caps for a drifted file (#1474): small enough to fit
@@ -9068,6 +9068,7 @@ export class ToolHandler {
     if (node.signature) {
       lines.push(`**Signature:** \`${node.signature}\``);
     }
+    lines.push(...this.typeRelationLines(cg, node));
     lines.push('');
     let embedded = false;
     if (includeCode) {
@@ -9100,6 +9101,35 @@ export class ToolHandler {
       );
     }
     return lines.join('\n') + this.formatTrail(cg, node);
+  }
+
+  /**
+   * What a type is declared on and what is declared on it, one step each way,
+   * as header lines (#1328). In the header rather than the trail, so the member
+   * list of a large class can't push them past the output cap. A supertype the
+   * index doesn't hold (a library's class) has no edge and isn't named.
+   */
+  private typeRelationLines(cg: CodeGraph, node: Node): string[] {
+    const RELATION_CAP = 12;
+    const { supertypes, subtypes } = directTypeRelations(cg, node);
+    const line = (label: string, all: HierarchyEntry[], relation: HierarchyRelation): string[] => {
+      const entries = all.filter((e) => e.relation === relation);
+      if (entries.length === 0) return [];
+      const shown = entries.slice(0, RELATION_CAP).map((e) => {
+        // Not the trail's `dynamic:` note: nothing is dispatched here, and the
+        // wiring site of an inferred subtype is the location already printed.
+        const inferred = describeSynthesizedHop(e.edge);
+        return `${e.node.name} (${e.node.filePath}:${e.node.startLine})${inferred ? ` [inferred: ${inferred.summary}]` : ''}`;
+      });
+      const more = entries.length - shown.length;
+      return [`**${label}:** ${shown.join(', ')}${more > 0 ? `, +${more} more` : ''}`];
+    };
+    return [
+      ...line('Extends', supertypes, 'extends'),
+      ...line('Implements', supertypes, 'implements'),
+      ...line('Extended by', subtypes, 'extends'),
+      ...line('Implemented by', subtypes, 'implements'),
+    ];
   }
 
   /**
@@ -9736,7 +9766,7 @@ export class ToolHandler {
     return lines.join('\n');
   }
 
-  private formatNodeDetails(node: Node, code: string | null, outline?: string | null): string {
+  private formatNodeDetails(node: Node, code: string | null, outline: string | null, relations: string[]): string {
     const location = node.startLine ? `:${node.startLine}` : '';
     const lines: string[] = [
       `**${node.name}** (${node.kind})`,
@@ -9747,6 +9777,7 @@ export class ToolHandler {
     if (node.signature) {
       lines.push(`**Signature:** \`${node.signature}\``);
     }
+    lines.push(...relations);
 
     // Only include docstring if it's short and useful
     if (node.docstring && node.docstring.length < 200) {

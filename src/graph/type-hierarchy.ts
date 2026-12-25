@@ -322,6 +322,51 @@ function walkDescendants(cg: CodeGraph, focus: Node): {
   return { entries, directTotal, directImplementers, bounded };
 }
 
+/**
+ * Kinds outside {@link HIERARCHY_KINDS} that hold these edges all the same: a
+ * Ruby module is included and a Scala object extends (`module`), and an Erlang
+ * module implements a behaviour (`namespace`).
+ */
+const MODULE_KINDS_WITH_RELATIONS: ReadonlySet<NodeKind> = new Set<NodeKind>(['module', 'namespace']);
+
+/** A type's own supertypes and subtypes, one step each way, every one of them. */
+export interface DirectTypeRelations {
+  supertypes: HierarchyEntry[];
+  subtypes: HierarchyEntry[];
+}
+
+/**
+ * One step up and one step down, uncapped, so a caller that prints a count
+ * prints the true one: {@link buildTypeHierarchy} stops at
+ * {@link MAX_DESCENDANTS} and walks levels a one-step answer never shows.
+ *
+ * A type tied to the other by both edge kinds, or by several edges of one kind
+ * (a Rust trait implemented for two instances of a generic), is one entry, and
+ * `extends` wins. {@link MODULE_KINDS_WITH_RELATIONS} are asked too, though the
+ * tree is never drawn from one.
+ */
+export function directTypeRelations(cg: CodeGraph, focus: Node): DirectTypeRelations {
+  if (!canHaveHierarchy(focus) && !MODULE_KINDS_WITH_RELATIONS.has(focus.kind)) return { supertypes: [], subtypes: [] };
+  const step = (direction: 'up' | 'down'): HierarchyEntry[] => {
+    const byId = new Map<string, Edge>();
+    for (const edge of hierarchyEdges(cg, [focus.id], direction)) {
+      const id = direction === 'up' ? edge.target : edge.source;
+      if (id === focus.id) continue;
+      const known = byId.get(id);
+      if (!known || (known.kind === 'implements' && edge.kind === 'extends')) byId.set(id, edge);
+    }
+    const nodes = cg.getNodesByIds([...byId.keys()]);
+    const entries: HierarchyEntry[] = [];
+    for (const [id, edge] of byId) {
+      const node = nodes.get(id);
+      if (node) entries.push(toEntry(node, 1, focus.id, edge));
+    }
+    sortLevel(entries);
+    return entries;
+  };
+  return { supertypes: step('up'), subtypes: step('down') };
+}
+
 /** One batched edge read per level, filtered to the two hierarchy kinds. */
 function hierarchyEdges(cg: CodeGraph, ids: readonly string[], direction: 'up' | 'down'): Edge[] {
   const kinds = [...HIERARCHY_EDGE_KINDS];
