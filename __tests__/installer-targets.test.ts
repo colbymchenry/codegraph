@@ -4200,6 +4200,34 @@ describe('Installer targets — agents with a JSON mcpServers file', () => {
           expect(target.uninstall(location).files.find((f) => f.path === file())?.action).toBe('not-found');
         });
 
+        it.each([
+          ['a comma after the servers', '{\n  "mcpServers": {},\n}\n', null],
+          ['a comma and a comment after the servers', '{\n  "mcpServers": {}, // mine\n}\n', '// mine'],
+          ['a comma after another key', '{\n  "mcpServers": {},\n  "theme": "dark",\n}\n', '"theme": "dark"'],
+        ])('install, uninstall and install again leave no stray comma, with %s', (_what, content, kept) => {
+          fs.mkdirSync(path.dirname(file()), { recursive: true });
+          fs.writeFileSync(file(), content);
+          const target = getTarget(c.id)!;
+          const read = () => fs.readFileSync(file(), 'utf-8');
+
+          target.install(location, { autoAllow: true });
+          const first = parsesAs(read());
+          expect(first.mcpServers.codegraph).toEqual(c.entry);
+
+          target.uninstall(location);
+          // With nothing of the user's left in it, the file goes, as after any uninstall.
+          expect(fs.existsSync(file())).toBe(kept !== null);
+          if (kept !== null) {
+            expect(read()).toContain(kept);
+            expect(read()).not.toContain('codegraph');
+            parsesAs(read());
+          }
+
+          target.install(location, { autoAllow: true });
+          expect(parsesAs(read())).toEqual(first);
+          expect(fs.existsSync(`${file()}.backup`)).toBe(false);
+        });
+
         it('a config that does not parse is backed up before it is replaced', () => {
           fs.mkdirSync(path.dirname(file()), { recursive: true });
           fs.writeFileSync(file(), '{ half a config');

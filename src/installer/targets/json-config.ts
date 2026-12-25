@@ -17,6 +17,7 @@
 import * as fs from 'fs';
 import { applyEdits, modify, parse, type ParseError } from 'jsonc-parser';
 import type { WriteResult } from './types';
+import { withoutStrayComma } from './in-place-config';
 import { atomicWriteFileSync, backupUnparseableJson, removeFileUnlessLinked } from './shared';
 
 type FileResult = WriteResult['files'][number];
@@ -52,10 +53,11 @@ export function editJson(
   const eol = text.includes('\r\n') ? '\r\n' : '\n';
   const indent = /^([ \t]+)\S/m.exec(text)?.[1] ?? '  ';
   const insertSpaces = !indent.startsWith('\t');
-  return applyEdits(text, modify(text, jsonPath, value, {
+  const edited = applyEdits(text, modify(text, jsonPath, value, {
     ...options,
     formattingOptions: { tabSize: insertSpaces ? indent.length : 1, insertSpaces, eol },
   }));
+  return value === undefined ? withoutStrayComma(text, edited) : edited;
 }
 
 /**

@@ -82,20 +82,25 @@ export function setInPlace(text: string, jsonPath: string[], value: unknown): st
   return bom + applyEdits(body, modify(body, jsonPath, value, { formattingOptions: FORMATTING }));
 }
 
-/**
- * `text` without the key at `jsonPath`. `modify` leaves a trailing comma behind
- * when it takes out an object's only key, and `{ , }` doesn't parse.
- */
+/** `text` without the key at `jsonPath`. */
 export function removeInPlace(text: string, jsonPath: string[]): string {
-  const [bom] = splitBom(text);
-  const updated = setInPlace(text, jsonPath, undefined);
-  const { body, error } = read(updated);
-  if (!error || body[error.offset] !== ',' || hasSyntaxError(text)) return updated;
-  const before = body.slice(0, error.offset);
-  const after = body.slice(error.offset + 1);
+  return withoutStrayComma(text, setInPlace(text, jsonPath, undefined));
+}
+
+/**
+ * `after`, what `before` became when `modify` took a key out of it, without the
+ * trailing comma that is left when the key was its object's only one:
+ * `{ , }` doesn't parse.
+ */
+export function withoutStrayComma(before: string, after: string): string {
+  const [bom] = splitBom(after);
+  const { body, error } = read(after);
+  if (!error || body[error.offset] !== ',' || hasSyntaxError(before)) return after;
+  const head = body.slice(0, error.offset);
+  const tail = body.slice(error.offset + 1);
   // The comma's own line goes with it, unless a comment ends on that line break.
-  const tidy = bom + before.trimEnd() + after;
-  return hasSyntaxError(tidy) ? bom + before + after : tidy;
+  const tidy = bom + head.trimEnd() + tail;
+  return hasSyntaxError(tidy) ? bom + head + tail : tidy;
 }
 
 /**
