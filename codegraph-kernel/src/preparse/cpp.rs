@@ -389,15 +389,6 @@ fn directive_word<T: Unit>(v: &[T], a: usize, b: usize) -> Option<(usize, usize)
     (e > t).then_some((t, e))
 }
 
-/// Where `replace(/\/\/.*$/, '')` cuts the line `[a, b)`: at its first `//`
-/// with no line terminator after it (`.` stops at one, and `$` without `m`
-/// is the end of the line's text), which is the first `//` after the line's
-/// last terminator (a lone `\r`, U+2028 or U+2029 inside it); `b` when none.
-fn line_comment_cut<T: Unit>(v: &[T], a: usize, b: usize) -> usize {
-    let after_lt = (a..b).rev().find(|&k| lt_at(v, k)).map_or(a, |k| k + 1);
-    find_ascii(&v[..b], after_lt, b"//").unwrap_or(b)
-}
-
 /// From a `/*` at `q`: the end of `\/\*.*?\*\/` (the first `*/` from
 /// `q + 2` with no line terminator before it), or `None` (a terminator or
 /// the end of `[.., b)` first).
@@ -416,7 +407,7 @@ fn block_comment_end<T: Unit>(v: &[T], q: usize, b: usize) -> Option<usize> {
 }
 
 /// `code(i)` of `flattenMidStatementConditionals`: the line `[a, b)` with its
-/// line comment cut (`replace(/\/\/.*$/, '')`), every `/*…*/` with no line
+/// line comment cut (`line_comment_cut`), every `/*…*/` with no line
 /// terminator inside removed (`replace(/\/\*.*?\*\//g, '')`: a match is
 /// looked for from each `/*`, and the scan resumes after it), trimmed.
 fn line_code<T: Unit>(v: &[T], a: usize, b: usize, out: &mut Vec<T>) {
@@ -438,7 +429,7 @@ fn line_code<T: Unit>(v: &[T], a: usize, b: usize, out: &mut Vec<T>) {
     out.drain(..x);
 }
 
-/// `/\/\*(?!.*\*\/)/.test(text.replace(/\/\/.*$/, ''))`: a `/*` in the line
+/// `/\/\*(?!.*\*\/)/.test(text.replace(LINE_COMMENT_RE, ''))`: a `/*` in the line
 /// (its line comment cut) whose `.*\*\/` finds no `*/` before a line
 /// terminator or the end.
 fn opens_block_comment<T: Unit>(v: &[T], a: usize, b: usize) -> bool {
@@ -496,8 +487,7 @@ fn statement_macro<T: Unit>(s: &[T]) -> bool {
 /// place, as the reference edits its array of lines (it reads only the line
 /// it is at, which it may blank afterwards; `lastCode` is a line it left as
 /// it was): whether it changed it. A blanked line keeps its `\r` and nothing
-/// else (`replace(/[^\r]/g, ' ')`). The comment strip of `code(i)` keeps the
-/// reference's fault: on a line that keeps a `\r`, `//.*$` strips nothing.
+/// else (`replace(/[^\r]/g, ' ')`).
 pub fn flatten_mid_statement_conditionals<T: Unit>(v: &mut [T]) -> bool {
     if find(v, 0, |c| c == 0x23).is_none() {
         return false;
@@ -2434,7 +2424,9 @@ mod tests {
         ("rewrite_cpp_access_macros", "_:", "", "_:"),
         ("rewrite_cpp_access_macros", "x A_PUBLIC:", "", "x A_PUBLIC:"),
         ("flatten_mid_statement_conditionals", "int a = 1; // done\n#ifdef X\n a\n#else\n b\n#endif\n", "", "int a = 1; // done\n#ifdef X\n a\n#else\n b\n#endif\n"),
-        ("flatten_mid_statement_conditionals", "int a = 1; // done\r\n#ifdef X\r\n a\r\n#else\r\n b\r\n#endif\r\n", "", "int a = 1; // done\r\n        \r\n a\r\n     \r\n  \r\n      \r\n"),
+        ("flatten_mid_statement_conditionals", "int a = 1; // done\r\n#ifdef X\r\n a\r\n#else\r\n b\r\n#endif\r\n", "", "int a = 1; // done\r\n#ifdef X\r\n a\r\n#else\r\n b\r\n#endif\r\n"),
+        ("flatten_mid_statement_conditionals", "a; // b/*.c\r\nx\r\n#if A\r\ny\r\n#endif\r\n", "", "a; // b/*.c\r\nx\r\n     \r\ny\r\n      \r\n"),
+        ("flatten_mid_statement_conditionals", "a; // b\r\r\n#if A\r\ny\r\n#endif\r\n", "", "a; // b\r\r\n     \r\ny\r\n      \r\n"),
         ("flatten_mid_statement_conditionals", "foo(a,\n#if A\n b,\n#else\n c,\n#endif\n d);\n", "", "foo(a,\n     \n b,\n     \n   \n      \n d);\n"),
         ("flatten_mid_statement_conditionals", "f()\n#if A \\\n && B\n x\n#elif C\n y\n#endif\n", "", "f()\n#if A \\\n && B\n x\n#elif C\n y\n#endif\n"),
         ("flatten_mid_statement_conditionals", "template <typename T>\n#if defined(X)\nconstexpr\n#endif\nauto get();\n", "", "template <typename T>\n              \nconstexpr\n      \nauto get();\n"),
@@ -2650,7 +2642,7 @@ mod tests {
         ("pre_parse_cpp_source_wide", "__global__ void __launch_bounds__\n(256) k();\n#define AB 1\nint y;\n#define LONGER 2\nint z;\n", "a.h", "           void                         k();\n#define AB 1\n#define AB 1\n#define LONGER 2\n#define LONGER 2\n"),
         ("pre_parse_cpp_source_wide", "struct V { float4 p [[\nposition]];\n#define AB 1\nint y;\n#define LONGER 2\n};\n", "a.metal", "struct V { float4 p              ;\n#define AB 1\n#define AB 1\n#define LONGER 2\n#define LONGER 2\n"),
         ("pre_parse_cpp_source_wide", "struct V { float4 p [[\nposition]];\n#define AB 1\nint y;\n#define LONGER 2\n};\nauto r = R\"(x)\";\n", "a.metal", "struct V { float4 p [[\nposition]];\n#define AB 1\nint y;\n#define LONGER 2\n};\nauto r = R\"(x)\";\n"),
-        ("pre_parse_cpp_source_wide", "class FOO_API X {};\nint x; // done\r\n#ifdef X\r\n a\r\n#else\r\n b\r\n#endif\r\n", "a.cpp", "class         X {};\nint x; // done\r\n        \r\n a\r\n     \r\n  \r\n      \r\n"),
+        ("pre_parse_cpp_source_wide", "class FOO_API X {};\nint x; // done\r\n#ifdef X\r\n a\r\n#else\r\n b\r\n#endif\r\n", "a.cpp", "class         X {};\nint x; // done\r\n#ifdef X\r\n a\r\n#else\r\n b\r\n#endif\r\n"),
         ("pre_parse_cpp_source_wide", "class FOO_API X {};\nint x; // done\n#ifdef X\n a\n#else\n b\n#endif\n", "a.cpp", "class         X {};\nint x; // done\n#ifdef X\n a\n#else\n b\n#endif\n"),
         ("pre_parse_cpp_source_wide", "x [[a]]", "A.METAL", "x      "),
         ("pre_parse_cpp_source_wide", "x [[a]]", "a.metalx", "x [[a]]"),

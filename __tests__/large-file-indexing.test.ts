@@ -199,6 +199,17 @@ describe('a large file indexes in the time its size asks for', () => {
     }
   });
 
+  it('C and C++ files with CRLF line endings, a comment at the end of the line above each macro and each #ifdef', async () => {
+    // The comment read as code, so C's return-type macro was blanked and left a function with no
+    // type, each looking for a macro of its name in everything above it: six seconds for 140 KB,
+    // and the square of that here. C++ lost what each #else holds.
+    const c = fill(1.2 * MB, (i) => `static int v${i}; // note ${i}\r\nAPI(int) thing${i}(void) { return v${i}; }\r\n`, '#define API(type) type\r\n');
+    const cpp = fill(1.2 * MB, (i) => `int v${i} = ${i}; // note ${i}\r\n#ifdef WIDE\r\nint wide${i}() { return 1; }\r\n#else\r\nint thing${i}() { return v${i}; }\r\n#endif\r\n`);
+    expect(await index({ 'src/big.c': c.text, 'src/big.cpp': cpp.text })).toBeLessThan(ALLOWED_MS);
+    expect(inFile('src/big.c', 'function')).toHaveLength(c.count);
+    expect(inFile('src/big.cpp', 'function').filter((n) => /^thing\d+$/.test(n.name))).toHaveLength(cpp.count);
+  });
+
   it('a TypeScript function of many calls: a name is the local\'s once the function has declared it, the module\'s before', async () => {
     const calls = (bytes: number) => fill(bytes, (i) => `  helper(${i}, "name${i}");\n`).text;
     const text = [

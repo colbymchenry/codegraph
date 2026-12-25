@@ -40,7 +40,7 @@
  *   3d. C++: `preParseCppSource` and each of its functions alone (with the
  *      memo the composition gives a span pass, and the mask it keeps), the
  *      Metal and CUDA dialects by path and by content, the line shift that
- *      changes the length, the text the hook cannot hold, the CRLF fault,
+ *      changes the length, the text the hook cannot hold, a CRLF file,
  *      the scanners, the path's lowercasing, the parse budget.
  *   3e. Objective-C: `rewriteRctExternShims` and its functions alone (the
  *      reference's module-local ones too), the two rewrites it shares with C
@@ -1346,13 +1346,13 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
       expectSame('ill-formed', routed.value, reference('src/ill.c', text, 'c'));
     });
 
-    it('a line that keeps its \\r reads a comment as code above a return-type macro (the reference\'s, kept)', () => {
+    it('a comment that ends the line above a return-type macro is no code, in a CRLF file as in an LF one', () => {
       const lf = 'int x; // done\nAPI(int) k(void);\n';
       const crlf = lf.replace(/\n/g, '\r\n');
       expect(refHook(lf)).toBe(lf);
-      expect(refHook(crlf)).not.toBe(crlf);
+      expect(refHook(crlf)).toBe(crlf);
       expect(kernelHook('c', 'src/a.c', lf)).toBe(lf);
-      expect(kernelHook('c', 'src/a.c', crlf)).toBe(refHook(crlf));
+      expect(kernelHook('c', 'src/a.c', crlf)).toBe(crlf);
     });
 
     it('maskCppCode reused while the text is unchanged gives what a fresh mask gives, at both of its calls', () => {
@@ -1566,13 +1566,13 @@ describe.skipIf(!kernelBuilt)('pre-parse hooks in the kernel', () => {
       expectSame('ill-formed', routed.value, reference('src/ill.cu', text, 'cpp'));
     });
 
-    it('a line that keeps its \\r strips no line comment, so a CRLF file\'s #else branch is blanked (the reference\'s, kept)', () => {
+    it('a comment that ends the line above an #if is no code, in a CRLF file as in an LF one', () => {
       const lf = 'int a = 1; // done\n#ifdef X\nint b;\n#else\nint c;\n#endif\n';
       const crlf = lf.replace(/\n/g, '\r\n');
       expect(refHook(lf, 'src/a.cpp')).toBe(lf);
-      expect(refHook(crlf, 'src/a.cpp')).not.toBe(crlf);
+      expect(refHook(crlf, 'src/a.cpp')).toBe(crlf);
       expect(kernelHook('cpp', 'src/a.cpp', lf)).toBe(lf);
-      expect(kernelHook('cpp', 'src/a.cpp', crlf)).toBe(refHook(crlf, 'src/a.cpp'));
+      expect(kernelHook('cpp', 'src/a.cpp', crlf)).toBe(crlf);
     });
 
     it('a span pass reads the mask the memo holds for its text, and keeps the mask it blanked', () => {
