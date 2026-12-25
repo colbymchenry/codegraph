@@ -641,7 +641,7 @@ function pythonMemberLines(filePath: string, context: ResolutionContext): string
   if (!files) { files = new Map(); PYTHON_MEMBER_LINES.set(context, files); }
   let lines = files.get(filePath);
   if (!lines) {
-    lines = stripCommentsForRegex(context.readFile(filePath) ?? '', 'python').split('\n');
+    lines = stripCommentsForRegex(context.readFile(filePath) ?? '', 'python').split(/\r?\n/);
     files.set(filePath, lines);
   }
   return lines;
@@ -34228,7 +34228,7 @@ function pythonLines(context: ResolutionContext, filePath: string): string[] | n
   const memo = pyMemo(PY_LINES, context);
   if (memo.has(filePath)) return memo.get(filePath)!;
   const source = context.readFile(filePath);
-  const lines = source === null ? null : stripCommentsForRegex(source, 'python').split('\n');
+  const lines = source === null ? null : stripCommentsForRegex(source, 'python').split(/\r?\n/);
   if (memo.size >= PY_LINES_CAP) memo.delete(memo.keys().next().value!);
   memo.set(filePath, lines);
   return lines;
@@ -36075,14 +36075,14 @@ function matchGoFieldChainCall(
   if (declared.length > 0 || asserted) structs = declared;
   structs = preferCallSiteFile(structs, ref.filePath);
   for (const s of structs) {
-    const source = context.readFile(s.filePath);
-    if (!source) continue;
+    const lines = context.getFileLines?.(s.filePath) ?? context.readFile(s.filePath)?.split(/\r?\n/);
+    if (!lines) continue;
     // Only the struct's own declaration lines — a same-named identifier
     // elsewhere in the file can't donate a type. Matched LINE BY LINE with
     // comments stripped: chi's `Mux` has a doc comment reading "the tree
     // router" right above `tree *node`, and a whole-block match captured
     // `router` from the prose instead of `node` from the field.
-    const declLines = source.split('\n').slice(Math.max(0, s.startLine - 1), s.endLine);
+    const declLines = lines.slice(Math.max(0, s.startLine - 1), s.endLine);
     for (const rawLine of declLines) {
       const line = rawLine.replace(/\/\/.*$/, '').replace(/\/\*.*?\*\//g, '');
       const m = line.match(fieldTypeRe);
@@ -36861,12 +36861,12 @@ function matchRustSelfFieldCall(
   // refuses anyway.
   const fieldRe = new RegExp(`\\b${fieldEsc}\\s*:\\s*([^,{}]+)`);
   for (const s of owners) {
-    const source = context.readFile(s.filePath);
-    if (!source) continue;
+    const lines = context.getFileLines?.(s.filePath) ?? context.readFile(s.filePath)?.split(/\r?\n/);
+    if (!lines) continue;
     // Only the struct's own declaration lines, comment-stripped line by line —
     // same discipline as the Go helper: prose or a same-named identifier
     // elsewhere in the file can never donate a type.
-    const declLines = source.split('\n').slice(Math.max(0, s.startLine - 1), s.endLine);
+    const declLines = lines.slice(Math.max(0, s.startLine - 1), s.endLine);
     for (const rawLine of declLines) {
       const line = rawLine.replace(/\/\/.*$/, '').replace(/\/\*.*?\*\//g, '');
       const m = line.match(fieldRe);
@@ -36942,11 +36942,10 @@ function tsClassDecl(cls: Node, context: ResolutionContext): TsClassDecl | null 
   }
   const hit = cache.get(cls.id);
   if (hit !== undefined) return hit;
-  const source = context.readFile(cls.filePath);
-  const decl = source
+  const lines = context.getFileLines?.(cls.filePath) ?? context.readFile(cls.filePath)?.split(/\r?\n/);
+  const decl = lines
     ? {
-        lines: source
-          .split('\n')
+        lines: lines
           .slice(Math.max(0, cls.startLine - 1), cls.endLine)
           .map((rawLine) => rawLine.replace(/\/\/.*$/, '').replace(/\/\*.*?\*\//g, '')),
         lookups: 0,

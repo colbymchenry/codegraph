@@ -1,4 +1,5 @@
-tree-sitter-swift 0.7.4 (the crates.io tarball): the changes CodeGraph applies to src/scanner.c
+tree-sitter-swift 0.7.4 (the crates.io tarball): the changes CodeGraph applies to src/scanner.c,
+src/grammar.json and src/parser.c
 (docs/grammars/tree-sitter-swift.md has the hashes, the reasons and the rebuild).
 
 1. tree_sitter_swift_external_scanner_create returns calloc's result instead of reporting a
@@ -11,6 +12,12 @@ tree-sitter-swift 0.7.4 (the crates.io tarball): the changes CodeGraph applies t
    in full. Upstream's message covers the end of the input; the same lines also cover a NUL
    character in the text right after #if, #elseif, #else or #endif, where the scanner read past
    the directive's string in the same way.
+
+3. A backslash before a carriage return is an escaped character, as one before a line feed is: the
+   class of the rule _escaped_identifier in src/grammar.json, and the one entry in src/parser.c that
+   `tree-sitter generate` writes for it (the line numbers are the generated file's). In a file with
+   CRLF line endings a line of a multi-line string that ends in a backslash broke the string.
+   CodeGraph's own change; upstream has the same rule.
 
 --- a/src/scanner.c
 +++ b/src/scanner.c
@@ -40,3 +47,24 @@ tree-sitter-swift 0.7.4 (the crates.io tarball): the changes CodeGraph applies t
              }
  
              if (expected_char != lexer->lookahead) {
+--- a/src/grammar.json
++++ b/src/grammar.json
+@@ -1114,7 +1114,7 @@
+     },
+     "_escaped_identifier": {
+       "type": "PATTERN",
+-      "value": "\\\\[0\\\\tnr\"'\\n]"
++      "value": "\\\\[0\\\\tnr\"'\\n\\r]"
+     },
+     "multi_line_str_text": {
+       "type": "PATTERN",
+--- a/src/parser.c
++++ b/src/parser.c
+@@ -34381,6 +34381,7 @@
+       ADVANCE_MAP(
+         '(', 1803,
+         '\n', 1805,
++        '\r', 1805,
+         '"', 1805,
+         '\'', 1805,
+         '0', 1805,

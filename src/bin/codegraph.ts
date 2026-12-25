@@ -151,7 +151,9 @@ installFatalHandlers();
 if (process.argv.length === 2) {
   import('../installer').then(({ runInstaller }) =>
     runInstaller()
-  ).catch((err) => {
+  ).then(({ notInstalled }) => {
+    if (notInstalled.length > 0) process.exitCode = 1;
+  }).catch((err) => {
     console.error('Installation failed:', err instanceof Error ? err.message : String(err));
     process.exit(1);
   });
@@ -3461,12 +3463,14 @@ program
           ? true
           : undefined;
 
-      await runInstallerWithOptions({
+      const { notInstalled } = await runInstallerWithOptions({
         target: opts.target,
         location: opts.location as 'global' | 'local' | undefined,
         autoAllow,
         yes: opts.yes,
       });
+      // The other agents were installed, and --init below still runs.
+      if (notInstalled.length > 0) process.exitCode = 1;
     } catch (err) {
       error(err instanceof Error ? err.message : String(err));
       process.exit(1);

@@ -34381,6 +34381,7 @@ static bool ts_lex(TSLexer *lexer, TSStateId state) {
       ADVANCE_MAP(
         '(', 1803,
         '\n', 1805,
+        '\r', 1805,
         '"', 1805,
         '\'', 1805,
         '0', 1805,

@@ -48,7 +48,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { parse as parseJsonc, modify, applyEdits } from 'jsonc-parser';
+import { parse as parseJsonc } from 'jsonc-parser';
 import {
   AgentTarget,
   DetectionResult,
@@ -62,6 +62,7 @@ import {
   removeMarkedSection,
   upsertInstructionsEntry,
 } from './shared';
+import { assertEditable, hasSyntaxError, leftInPlaceNotes, removeInPlace, setInPlace } from './in-place-config';
 import {
   CODEGRAPH_SECTION_END,
   CODEGRAPH_SECTION_START,
@@ -148,7 +149,7 @@ function hasCodegraphEntry(config: Record<string, any>): boolean {
   return !!(config.mcp?.servers?.codegraph || config.mcp?.codegraph);
 }
 
-const FORMATTING = { tabSize: 2, insertSpaces: true, eol: '\n' };
+const SERVER_PATH = ['mcp', 'servers', 'codegraph'];
 
 class OpencodeTarget implements AgentTarget {
   readonly id = 'opencode' as const;
@@ -193,10 +194,12 @@ class OpencodeTarget implements AgentTarget {
 
   uninstall(loc: Location): WriteResult {
     const files: WriteResult['files'] = [];
-    files.push(removeMcpEntryAt(configPath(loc)));
+    const file = configPath(loc);
+    const notes = leftInPlaceNotes(file, readConfigText(file), 'mcp');
+    files.push(removeMcpEntryAt(file));
     files.push(removeInstructionsEntry(loc));
     if (loc === 'global') files.push(...cleanupLegacyWindowsState());
-    return { files };
+    return { files, notes };
   }
 
   printConfig(loc: Location): string {
@@ -235,30 +238,22 @@ function writeMcpEntry(loc: Location): WriteResult['files'][number] {
     return { path: file, action: 'unchanged' };
   }
 
+  assertEditable(file, text, SERVER_PATH);
+
   // Add $schema if the user's existing file is missing it.
   if (!config.$schema) {
-    const schemaEdits = modify(text, ['$schema'], 'https://opencode.ai/config.json', {
-      formattingOptions: FORMATTING,
-    });
-    text = applyEdits(text, schemaEdits);
+    text = setInPlace(text, ['$schema'], 'https://opencode.ai/config.json');
   }
 
   // Migrate pre-#1698 `mcp.codegraph` (+ enabled) off the file so OpenCode 2
   // keeps only the native entry where `codemode` survives normalization.
   if (hasLegacy) {
-    const legacyEdits = modify(text, ['mcp', 'codegraph'], undefined, {
-      formattingOptions: FORMATTING,
-    });
-    text = applyEdits(text, legacyEdits);
+    text = removeInPlace(text, ['mcp', 'codegraph']);
   }
 
   // Surgical edit — preserves comments, formatting, and order of
   // every key we don't touch.
-  const edits = modify(text, ['mcp', 'servers', 'codegraph'], after, {
-    formattingOptions: FORMATTING,
-  });
-  const updated = applyEdits(text, edits);
-  atomicWriteFileSync(file, updated);
+  atomicWriteFileSync(file, setInPlace(text, SERVER_PATH, after));
 
   return { path: file, action: existed ? 'updated' : 'created' };
 }
@@ -275,40 +270,31 @@ function removeMcpEntryAt(file: string): WriteResult['files'][number] {
   let text = readConfigText(file);
   const config = parseConfig(text);
   if (!hasCodegraphEntry(config)) return { path: file, action: 'not-found' };
+  if (hasSyntaxError(text)) return { path: file, action: 'kept' };
 
   let updated = text;
   if (config.mcp?.servers?.codegraph) {
-    const edits = modify(updated, ['mcp', 'servers', 'codegraph'], undefined, {
-      formattingOptions: FORMATTING,
-    });
-    updated = applyEdits(updated, edits);
+    updated = removeInPlace(updated, SERVER_PATH);
   }
   // Re-parse after the native removal so a file that held BOTH shapes
   // (unusual, but possible mid-migration) still drops the v1 leftover.
   const mid = parseConfig(updated);
   if (mid.mcp?.codegraph) {
-    const edits = modify(updated, ['mcp', 'codegraph'], undefined, {
-      formattingOptions: FORMATTING,
-    });
-    updated = applyEdits(updated, edits);
+    updated = removeInPlace(updated, ['mcp', 'codegraph']);
   }
 
   // If `mcp.servers` is now an empty object, drop that wrapper.
   let afterParsed = parseConfig(updated);
   if (afterParsed.mcp?.servers && typeof afterParsed.mcp.servers === 'object' &&
       Object.keys(afterParsed.mcp.servers).length === 0) {
-    const edits = modify(updated, ['mcp', 'servers'], undefined, {
-      formattingOptions: FORMATTING,
-    });
-    updated = applyEdits(updated, edits);
+    updated = removeInPlace(updated, ['mcp', 'servers']);
     afterParsed = parseConfig(updated);
   }
 
   // If `mcp` is now an empty object, drop the wrapper too.
   if (afterParsed.mcp && typeof afterParsed.mcp === 'object' &&
       Object.keys(afterParsed.mcp).length === 0) {
-    const edits = modify(updated, ['mcp'], undefined, { formattingOptions: FORMATTING });
-    updated = applyEdits(updated, edits);
+    updated = removeInPlace(updated, ['mcp']);
   }
 
   atomicWriteFileSync(file, updated);

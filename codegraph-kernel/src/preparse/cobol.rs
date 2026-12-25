@@ -183,9 +183,9 @@ pub fn free_format_shift(u: &[u16]) -> Vec<u16> {
 /// holds `END-EXEC` and no `END-EXEC\s*\.` (in either case, anywhere on the
 /// line; `\s*` is greedy, and a space given back is no `.`) and matches
 /// [`include_head`] gets a period: written over the space or tab after
-/// `END-EXEC`, or appended when the line ends there (`$` without `m` is the
-/// end of the LINE's text, so a `\r` after `END-EXEC` is neither, and no
-/// match). Lines never merge or split: the period appended is the only unit
+/// `END-EXEC`, or added when the line ends there (`\r?$`, and `$` without `m`
+/// is the end of the LINE's text), before the `\r` a CRLF file has at the
+/// line's end. Lines never merge or split: the period added is the only unit
 /// added.
 pub fn terminate_sql_includes(u: &[u16]) -> Option<Vec<u16>> {
     let mut out: Option<Vec<u16>> = None;
@@ -200,8 +200,9 @@ pub fn terminate_sql_includes(u: &[u16]) -> Option<Vec<u16>> {
                 let o = out.get_or_insert_with(|| Vec::with_capacity(u.len() + 16));
                 o.extend_from_slice(&u[copied..b + head]);
                 o.push(DOT);
-                // Over the space or tab, or at the line's end.
-                copied = if head < line.len() { b + head + 1 } else { b + head };
+                // Over the space or tab, or before the line's end.
+                let over = head < line.len() && (line[head] == 0x20 || line[head] == 0x09);
+                copied = b + head + usize::from(over);
             }
         }
         if e == u.len() {
@@ -238,9 +239,9 @@ fn is_member(u: u16) -> bool {
     u < 0x80 && (u8::try_from(u).is_ok_and(|c| c.is_ascii_alphanumeric()) || matches!(u, 0x24 | 0x23 | 0x40 | 0x2D))
 }
 
-/// `/^([ \t]*(?:[0-9]{6})?[ \t]+EXEC\s+SQL\s+INCLUDE\s+[A-Za-z0-9$#@-]+\s+END-EXEC)([ \t]|$)/i.exec(line)`:
+/// `/^([ \t]*(?:[0-9]{6})?[ \t]+EXEC\s+SQL\s+INCLUDE\s+[A-Za-z0-9$#@-]+\s+END-EXEC)([ \t]|\r?$)/i.exec(line)`:
 /// the length of `m[1]`, or `None`. `m[2]` is the unit after it when that is
-/// a space or tab, and the line's end otherwise.
+/// a space or tab, and the line's end otherwise, with the `\r` before it.
 ///
 /// The head's first part backtracks. `[ \t]*` takes the indent's whole run,
 /// to `a`; the optional `[0-9]{6}` is tried first: six digits at `a`, then
@@ -276,8 +277,8 @@ pub fn include_head(l: &[u16]) -> Option<usize> {
     None
 }
 
-/// `EXEC\s+SQL\s+INCLUDE\s+[A-Za-z0-9$#@-]+\s+END-EXEC([ \t]|$)` at `q`: the
-/// end of the part before `([ \t]|$)`.
+/// `EXEC\s+SQL\s+INCLUDE\s+[A-Za-z0-9$#@-]+\s+END-EXEC([ \t]|\r?$)` at `q`:
+/// the end of the part before `([ \t]|\r?$)`.
 fn include_rest(l: &[u16], q: usize) -> Option<usize> {
     let n = l.len();
     let word = |at: usize, w: &[u8]| -> Option<usize> { has_ci(l, at, w).then_some(at + w.len()) };
@@ -299,7 +300,8 @@ fn include_rest(l: &[u16], q: usize) -> Option<usize> {
         return None;
     }
     let head = word(spaces(k)?, b"END-EXEC")?;
-    (head == n || l[head] == 0x20 || l[head] == 0x09).then_some(head)
+    let ends = head == n || (head + 1 == n && l[head] == 0x0D);
+    (ends || l[head] == 0x20 || l[head] == 0x09).then_some(head)
 }
 
 #[cfg(test)]
@@ -371,7 +373,9 @@ mod tests {
             ("000100EXEC SQL INCLUDE X END-EXEC", None),
             ("00010 EXEC SQL INCLUDE X END-EXEC", None),
             ("EXEC SQL INCLUDE X END-EXEC", None),
-            (" EXEC SQL INCLUDE X END-EXEC\r", None),
+            (" EXEC SQL INCLUDE X END-EXEC\r", Some(28)),
+            (" EXEC SQL INCLUDE X END-EXEC\r\r", None),
+            (" EXEC SQL INCLUDE X END-EXEC\rX", None),
             (" EXEC SQL INCLUDE X END-EXECX", None),
             (" EXEC SQL INCLUDE X END-EXEC.", None),
             (" EXEC\u{A0}SQL\u{2028}INCLUDE\u{FEFF}A-$#@9\rEND-EXEC", Some(33)),
@@ -391,7 +395,9 @@ mod tests {
         assert_eq!(term(" EXEC SQL INCLUDE SQLCA END-EXEC\n EXEC SQL INCLUDE B END-EXEC  X\r\n"), " EXEC SQL INCLUDE SQLCA END-EXEC.\n EXEC SQL INCLUDE B END-EXEC. X\r\n");
         // A period anywhere after an END-EXEC on the line: left.
         assert_eq!(term(" EXEC SQL INCLUDE A END-EXEC  END-EXEC \u{A0}."), " EXEC SQL INCLUDE A END-EXEC  END-EXEC \u{A0}.");
-        assert_eq!(terminate_sql_includes(&u(" EXEC SQL INCLUDE A END-EXEC\r")), None);
+        assert_eq!(term(" EXEC SQL INCLUDE A END-EXEC\r\n EXEC SQL INCLUDE B END-EXEC \r\nc"), " EXEC SQL INCLUDE A END-EXEC.\r\n EXEC SQL INCLUDE B END-EXEC.\r\nc");
+        assert_eq!(term(" EXEC SQL INCLUDE A END-EXEC\r"), " EXEC SQL INCLUDE A END-EXEC.\r");
+        assert_eq!(terminate_sql_includes(&u(" EXEC SQL INCLUDE A END-EXEC\r\r\n")), None);
         assert_eq!(terminate_sql_includes(&u("")), None);
         assert_eq!(term("a\n EXEC SQL INCLUDE A END-EXEC"), "a\n EXEC SQL INCLUDE A END-EXEC.");
     }

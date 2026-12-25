@@ -61,9 +61,13 @@ class SourceLines {
     this.length = count;
   }
 
-  /** Line `index`, 0-based, without its newline; undefined past the last. */
+  /** Line `index`, 0-based, without its line ending (`\n` or `\r\n`); undefined past the last. */
   at(index: number): string | undefined {
-    return index < 0 || index >= this.length ? undefined : this.source.slice(this.starts[index]!, this.starts[index + 1]! - 1);
+    if (index < 0 || index >= this.length) return undefined;
+    const start = this.starts[index]!;
+    const end = this.starts[index + 1]! - 1;
+    const ended = index + 1 < this.length && end > start && this.source.charCodeAt(end - 1) === 13;
+    return this.source.slice(start, ended ? end - 1 : end);
   }
 
   /** Lines `from` to `to`, `to` left out. */

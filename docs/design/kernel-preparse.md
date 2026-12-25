@@ -563,9 +563,9 @@ a final `\r`, which no match reaches and which `\b` reads as the line's end), on
 bytes alike (`Seq`). A free-format file's first line gets `CGWIDE ` in front and every other line
 that is not empty seven spaces (a line of only `\r` is not empty). Then each line (split by `\n`,
 so a `\r` stays) that holds `END-EXEC`, holds no `END-EXEC\s*\.`, and matches
-`^([ \t]*(?:[0-9]{6})?[ \t]+EXEC\s+SQL\s+INCLUDE\s+[A-Za-z0-9$#@-]+\s+END-EXEC)([ \t]|$)`
-gets a period over the space or tab after `END-EXEC`, or appended at the line's end (`$` without
-`m`: a `\r` after `END-EXEC` is no match). The head's indent backtracks: `[ \t]*` gives a unit
+`^([ \t]*(?:[0-9]{6})?[ \t]+EXEC\s+SQL\s+INCLUDE\s+[A-Za-z0-9$#@-]+\s+END-EXEC)([ \t]|\r?$)`
+gets a period over the space or tab after `END-EXEC`, or at the line's end, before the `\r` a CRLF
+file has there (`$` without `m` is the end of the line's text). The head's indent backtracks: `[ \t]*` gives a unit
 back to `[ \t]+` when no six digits follow it, so an include with no sequence number needs at
 least one space or tab before `EXEC`. Every pattern has the `i` flag and no `u` flag: checked in
 Node over all 65,536 units, no unit from U+0080 up matches any letter, word or class of them
@@ -746,11 +746,11 @@ without `m` is the end of the string it is tested on; `^` under `m` holds after 
   space or tab before the parenthesis.
 - When the length changed and the file holds a raw string, the last `restore` gives back the text
   as written, every rewrite dropped.
-- A line that keeps its `\r` (a CRLF file) is read whole by `opensCDeclaration`'s `//.*$`, which
-  then strips no comment (`.` stops at the `\r`, and `$` is the end of the string): `int x; //
-  done\r` "ends in a type", and the return-type macro on the next line is blanked where the LF file
-  keeps it. The same with U+2028 after a `//`, and in `blankLoneMacroLines`' look at the line above
-  (whose own trailing `\r` is stripped there, but not a lone `\r` or U+2028 inside it).
+- A line with U+2028 or a lone `\r` after its `//` is read whole by `opensCDeclaration`'s
+  `//.*\r?$`, which then strips no comment (`.` stops there, and `$` is the end of the string): it
+  "ends in a type", and the return-type macro on the next line is blanked. The same in
+  `blankLoneMacroLines`' look at the line above. The `\r` that ends each line of a CRLF file is
+  not one of these: both sides cut the comment before it (`line_comment_cut`).
 - The code-point fault can leave half of a surrogate pair: a blank that lands on one NUL of a masked
   pair, and the restore gives back the other. The kernel cannot hold that text and defers
   (`preparse-ill-formed`), and the reference reads the file, as the route did when it hoisted such a
@@ -997,10 +997,11 @@ a later macro of the same run is the rest of it and ends there, and a macro insi
 arguments starts no macro of that run and is read on its own. Reading each run whole from every
 `)` before a macro took the square of a file of macro lines.
 
-**The CRLF fault, kept.** `flattenMidStatementConditionals` strips a line's comment with
-`/\/\/.*$/`; `.` stops at a `\r` and `$` is the end of the line's text, so on a CRLF file no line
-comment is stripped, and `int a = 1; // done` above a `#ifdef` reads as a statement left open: the
-directives and every branch after the first are blanked where the LF file is left alone.
+**CRLF files.** `flattenMidStatementConditionals` cuts a line's comment with `/\/\/.*\r?$/`. The
+`\r?` matters: `.` stops at a `\r` and `$` is the end of the line's text, so without it no line
+comment of a CRLF file was cut, `int a = 1; // done` above a `#ifdef` read as a statement left
+open, and the directives and every branch after the first were blanked where the LF file is left
+alone. The kernel's twin is `line_comment_cut`, shared with C's `opensCDeclaration`.
 
 **Lengths.** Every pass keeps the length. Metal's attribute pattern and CUDA's `__launch_bounds__`
 take a line feed with `\s*` and blank it; `restoreDirectiveLines` pairs the lines of `source` and the
@@ -1077,10 +1078,11 @@ rapidjson, DirectXTK, MetalPetal, an Unreal sample project and an Unreal plugin,
 - **Planted faults** (in a copy of the port, never in it): a class one unit short (the pointer
   lookahead without `~`), a run that no longer gives back (the leading run, and the export run), an
   anchor dropped (the access macro's `$` read as the end only), a cheap test narrower (`class` and
-  `struct` left out), a limit off by one (the template arguments' 4,000), the CRLF fault fixed, and a
-  resume point off by one (the pointer pass): each refused by the random texts, the hand-built texts
-  or the real files, most by all three, once the random vocabulary held the shape (the export run's
-  give-back, the 4,000-unit template list and the short texts without `_ ( ) #` were added for it).
+  `struct` left out), a limit off by one (the template arguments' 4,000), a line comment cut in a CRLF
+  file where the reference then did not (it does now, see "CRLF files"), and a resume point off by
+  one (the pointer pass): each refused by the random texts, the hand-built texts or the real files,
+  most by all three, once the random vocabulary held the shape (the export run's give-back, the
+  4,000-unit template list and the short texts without `_ ( ) #` were added for it).
   Two planted changes were refused by nothing and cannot be: the trailing pass resuming one unit
   later (the unit there is always `{`, `;`, `=`, `:`, `-` or a keyword's first letter, never the `)`
   a candidate starts at), and a span pass masking afresh instead of taking the memo's mask (the two
