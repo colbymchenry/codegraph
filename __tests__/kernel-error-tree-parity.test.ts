@@ -190,10 +190,11 @@ const SNIPPETS: Record<string, string> = {
   cobol: '       IDENTIFICATION DIVISION.\n       PROGRAM-ID. A.\n       PROCEDURE DIVISION.\n           DISPLAY "X".\n           CALL "B".\n           STOP RUN.\n',
   cfscript: 'component {\n  function f(a) {\n    return g(a);\n  }\n}\n',
   cfquery: 'SELECT a, b FROM t WHERE c = 1 AND d IN (1, 2)\n',
+  gdscript: 'extends Node\n\nfunc f(a):\n\treturn g(a).h()\n\n\nclass A:\n\tfunc m():\n\t\treturn run()\n',
 };
 
 /** Languages whose scanner asks the platform nothing (or answers from the wasm's tables). */
-const PLATFORM_FREE = new Set(['c', 'go', 'java', 'pascal', 'python', 'erlang', 'nix', 'objc', 'solidity', 'cobol', 'cfscript', 'cfquery']);
+const PLATFORM_FREE = new Set(['c', 'go', 'java', 'pascal', 'python', 'erlang', 'nix', 'objc', 'solidity', 'cobol', 'cfscript', 'cfquery', 'gdscript']);
 
 /** Deterministic damages of a text: a closing bracket dropped, stray tokens, a cut. */
 function damaged(text: string, wide: boolean): string[] {
@@ -3491,9 +3492,70 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
     });
   });
 
+  describe('2y. GDScript reads its trees with errors natively', () => {
+    /** Kernel against reference, full objects in emission order, errors included. */
+    function assertGdParity(filePath: string, source: string, minNodes = 1): ExtractionResult {
+      process.env.CODEGRAPH_KERNEL_LANGS = 'gdscript';
+      delete process.env.CODEGRAPH_KERNEL;
+      expect(kernel.debugTree('gdscript', source, 'utf8', BUDGET_MS)[0], `${filePath}: a tree with an error`).toBe('E');
+      const viaKernel = tryKernelExtract(filePath, source, 'gdscript');
+      expect(viaKernel, `${filePath}: the kernel extracts it, no deferral`).not.toBeNull();
+
+      process.env.CODEGRAPH_KERNEL = '0';
+      const viaWasm = extractFromSource(filePath, source, 'gdscript');
+      delete process.env.CODEGRAPH_KERNEL;
+
+      const k = canon(viaKernel!);
+      const w = canon(viaWasm);
+      expect(k.nodes, `${filePath}: nodes`).toEqual(w.nodes);
+      expect(k.edges, `${filePath}: edges`).toEqual(w.edges);
+      expect(k.refs, `${filePath}: refs`).toEqual(w.refs);
+      expect(k.errors, `${filePath}: errors`).toEqual(w.errors);
+      expect(viaWasm.nodes.length).toBeGreaterThanOrEqual(minNodes);
+      return viaKernel!;
+    }
+    const crlf = (s: string): string => s.replace(/(?<!\r)\n/g, '\r\n');
+
+    // One shape per text (kernel-error-trees.md, GDScript's table).
+    const SHAPES: Record<string, string> = {
+      'extends with nothing after it, a function whose parameters never close': 'extends\nfunc (:\n\tg()\n',
+      'a class without a name': 'class :\n\tfunc f():\n\t\th()\n',
+      'a function and a class without names in a body': 'func f():\n\tfunc ():\n\t\tg()\n\tclass :\n\t\tvar x = \n',
+      'an enum, a preload and a load that never close': 'enum {A, B\nvar x = preload(\nconst Y = load("res://a.gd"\n',
+      'a signal, accessors and a return type that are missing': 'signal s(\nvar hp: int = 3: set = , get = \nfunc g() -> :\n\ts.emit(\n',
+      'annotations without a declaration, a node path without a name': '@export\nvar\n@onready var l = $\nfunc f(\n\t$A/B.connect(_on, \n',
+      'class_name with nothing, a quoted extends cut short, a super call that never closes': 'class_name\nextends "res://x.gd".\nfunc f():\n\tsuper(\n\tself.call_deferred(\n',
+      'a for loop without a collection, a constructor that never closes': 'func f():\n\tfor x in :\n\t\tx.fire()\n\tvar b = Bullet.new(\n\tb.fire()\n',
+      'a function and a class nested in a match arm, then a call that never closes': 'func f():\n\tmatch x:\n\t\t1:\n\t\t\tfunc g(): pass\n\t\t\tclass C: extends Node\n\th(\n',
+      'an annotation without a name, a doc before a broken annotation': '@rpc\n@\nfunc f():\n\tpass\n## doc\n@tool(\nclass X:\n\tpass\n',
+      'characters outside ASCII beside an error': 'var é = "😀" (\nfunc 😀():\n\tg()\n',
+      'nothing but an error': ')))((( func\n',
+    };
+    for (const [shape, text] of Object.entries(SHAPES)) {
+      it(`shape: ${shape}`, () => {
+        assertGdParity('game/shape.gd', text);
+        assertGdParity('game/shape-crlf.gd', crlf(text));
+      });
+    }
+
+    it("the parse warning of a file with no symbol is the reference's; the script's class is a symbol", () => {
+      // The script's class is named by the file: only a path that names it
+      // with nothing (`/`) leaves a broken file without a symbol.
+      const result = assertGdParity('/', ')))((( func\n');
+      expect(result.errors).toEqual([
+        {
+          message: '/: parse produced no symbols (tree has errors) — the file is indexed but contributes nothing to the graph',
+          severity: 'warning',
+          code: 'parse_error',
+        },
+      ]);
+      expect(assertGdParity('game/only-errors.gd', ')))((( func\n').errors).toEqual([]);
+    });
+  });
+
   describe('3. policy Defer, set on this thread for each language in turn, defers a broken file', () => {
     /** The policy each language id ships with (tree::policy_for). */
-    const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii', php: 'ascii', csharp: 'ascii', ruby: 'ascii', swift: 'ascii', kotlin: 'ascii', scala: 'ascii', dart: 'ascii', r: 'ascii', lua: 'ascii', luau: 'ascii', vbnet: 'ascii', terraform: 'ascii' };
+    const shipped: Record<string, string> = { python: 'all', java: 'all', go: 'all', c: 'all', cpp: 'ascii', objc: 'all', pascal: 'all', solidity: 'all', nix: 'all', cobol: 'all', erlang: 'all', rust: 'ascii', cfscript: 'all', cfquery: 'all', typescript: 'ascii', tsx: 'ascii', javascript: 'ascii', jsx: 'ascii', arkts: 'ascii', php: 'ascii', csharp: 'ascii', ruby: 'ascii', swift: 'ascii', kotlin: 'ascii', scala: 'ascii', dart: 'ascii', r: 'ascii', lua: 'ascii', luau: 'ascii', vbnet: 'ascii', terraform: 'ascii', gdscript: 'all' };
 
     // No language ships on Defer, but the path is live: it is where a language added later
     // starts (the table's last arm), and the same `defer:` return is what policy Ascii gives a
@@ -3639,7 +3701,7 @@ describe.skipIf(!kernelBuilt)('kernel reads trees with errors', () => {
 
   describe('6. which parse comes first under policy All', () => {
     /** The first parse each language on policy All ships with (tree::first_parse_for). */
-    const SHIPPED_FIRST: Record<string, string> = { python: 'utf16', java: 'utf16', go: 'utf16', c: 'utf16', objc: 'utf16', pascal: 'utf16', solidity: 'utf8', nix: 'utf8', cobol: 'utf8', erlang: 'utf8', cfscript: 'utf8', cfquery: 'utf8' };
+    const SHIPPED_FIRST: Record<string, string> = { python: 'utf16', java: 'utf16', go: 'utf16', c: 'utf16', objc: 'utf16', pascal: 'utf16', solidity: 'utf8', nix: 'utf8', cobol: 'utf8', erlang: 'utf8', cfscript: 'utf8', cfquery: 'utf8', gdscript: 'utf8' };
     /**
      * A clean text per language outside ASCII: letters, an astral character,
      * a line of CJK before a call. Under UTF-16 only such a clean file is
